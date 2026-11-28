@@ -59,6 +59,10 @@ pub struct HandoverPrompt {
 	pub run_id: String,
 	/// The Scratch Space whose Execution Pod runs it.
 	pub scratch_space_id: String,
+	/// The Pod's routing token for this Run's screen, returned by the Runner
+	/// when the browser started. The Preview gateway serves it only to the
+	/// person asked; on its own it opens nothing.
+	pub screen_token: String,
 }
 
 /// The answer to a `BROWSER_HANDOVER` request: `done` is true when the person

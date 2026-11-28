@@ -353,6 +353,8 @@ pub const TABLES: &[Table] = &[
 	// Tenant Secret metadata (ADR 0051); the values are in the Secret Store
 	table("identity", "tenant_secrets", TenantOwned),
 	table("identity", "oauth_clients", TenantOwned),
+	// Saved Site Sign-in metadata (ADR 0164); the values are in the Secret Store
+	table("identity", "site_signins", TenantOwned),
 	table("identity", "connection_scope_ceilings", TenantOwned),
 	// Tenant Deletions outlive purge and are read while the Tenant refuses everyone (ADR 0060)
 	table("identity", "tenant_deletions", DeploymentWide),

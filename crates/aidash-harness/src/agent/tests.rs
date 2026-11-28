@@ -6704,6 +6704,7 @@ mod batch;
 mod decider;
 mod degraded;
 mod estimate;
+mod handover;
 mod mcp;
 mod native;
 mod plugins;

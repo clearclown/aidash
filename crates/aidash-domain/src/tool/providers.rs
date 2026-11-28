@@ -89,6 +89,8 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		"file_save" | "file_remove" | "file_copy" => "core.scratch@1",
 		"process_list" | "process_log" | "process_stop" => "core.processes@1",
 		"mcp_stdio" => "core.mcp_stdio@1",
+		// The Agent Browser's tools and its handover (ADR 0163).
+		op if crate::browser::is_browser_tool(op) => crate::browser::PROVIDER,
 		"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify" => {
 			"core.duties@1"
 		}
@@ -178,29 +180,8 @@ pub fn research_contract(_operation: ResearchOperation) -> ToolContract {
 	}
 }
 pub fn requires_runner(operation: &str) -> bool {
-	matches!(
-		operation,
-		"shell"
-			| "shell_poll"
-			| "shell_cancel"
-			| "code_interpreter"
-			| "python_poll"
-			| "python_cancel"
-			| "live_preview_start"
-			| "live_preview_stop"
-			| "file_save"
-			| "file_remove"
-			| "file_copy"
-			| "process_list"
-			| "process_log"
-			| "process_stop"
-			| "mcp_stdio"
-	)
-}
-pub fn tier(operation: &str) -> Option<ToolTier> {
-	core_provider(operation)?;
-	Some(
-		if matches!(
+	crate::browser::is_browser_tool(operation)
+		|| matches!(
 			operation,
 			"shell"
 				| "shell_poll"
@@ -208,9 +189,6 @@ pub fn tier(operation: &str) -> Option<ToolTier> {
 				| "code_interpreter"
 				| "python_poll"
 				| "python_cancel"
-				| "outbound_get"
-				| "apply_patch"
-				| "file_share"
 				| "live_preview_start"
 				| "live_preview_stop"
 				| "file_save"
@@ -220,7 +198,27 @@ pub fn tier(operation: &str) -> Option<ToolTier> {
 				| "process_log"
 				| "process_stop"
 				| "mcp_stdio"
-		) {
+		)
+}
+pub fn tier(operation: &str) -> Option<ToolTier> {
+	core_provider(operation)?;
+	Some(
+		if crate::browser::is_browser_tool(operation)
+			|| matches!(
+				operation,
+				"shell"
+					| "shell_poll" | "shell_cancel"
+					| "code_interpreter"
+					| "python_poll" | "python_cancel"
+					| "outbound_get"
+					| "apply_patch" | "file_share"
+					| "live_preview_start"
+					| "live_preview_stop"
+					| "file_save" | "file_remove"
+					| "file_copy" | "process_list"
+					| "process_log" | "process_stop"
+					| "mcp_stdio"
+			) {
 			ToolTier::Sandboxed
 		} else {
 			ToolTier::Builtin

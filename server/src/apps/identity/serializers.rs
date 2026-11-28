@@ -68,3 +68,4 @@ pub mod oauth_clients;
 pub(crate) mod standing_instructions;
 
 pub mod oauth_connections;
+pub mod site_signins;

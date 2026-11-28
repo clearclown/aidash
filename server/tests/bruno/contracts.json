@@ -49055,6 +49055,37 @@
   },
   {
     "json": false,
+    "method": "POST",
+    "name": "core_human_request_handover",
+    "path": "/api/human-requests/{id}/handover",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "PreviewTicket": {
+            "properties": {
+              "expires_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": ["url", "expires_at"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/PreviewTicket"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/capabilities/views/live_previews.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
     "method": "GET",
     "name": "core_preview_limits",
     "path": "/api/preview-limits/{tenant}",

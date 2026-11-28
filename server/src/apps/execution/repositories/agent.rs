@@ -1554,6 +1554,8 @@ impl ExecutionEnvironment for Environment<'_> {
 		use aidash_application::ports::tools::PluginSessions;
 		self.federation.store.plugin_sessions.close(run).await;
 		self.federation.store.stdio_sessions.close(run).await;
+		// The Run's Agent Browser ends with it and its state is saved for the person (ADR 0164).
+		self.federation.store.browser_sessions.close(run).await;
 	}
 	async fn approval_decider(
 		&self,

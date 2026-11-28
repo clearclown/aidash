@@ -97,6 +97,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"authorization_credentials"
 		| "oauth_connections"
 		| "oauth_authorizations"
+		| "site_signins"
 		| "identity_approval_preferences"
 		| "identity_approval_rules" => Subject("subject"),
 		"registry_requests" | "core_requests" => Subject("principal"),

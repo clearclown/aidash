@@ -1,0 +1,384 @@
+use super::*;
+use serde_json::json;
+use std::sync::Mutex;
+
+#[derive(Clone, Default)]
+struct Memory {
+	rows: Arc<Mutex<Vec<SiteSignin>>>,
+	// resource -> version number -> value
+	values: Arc<Mutex<BTreeMap<String, BTreeMap<u32, String>>>>,
+}
+struct Rows(Memory, String, String);
+#[async_trait]
+impl Scope for Rows {
+	async fn list(&mut self) -> Result<Vec<SiteSignin>> {
+		Ok(self
+			.0
+			.rows
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|r| r.tenant == self.1 && r.subject == self.2)
+			.cloned()
+			.collect())
+	}
+	async fn upsert(&mut self, row: &SiteSignin) -> Result<()> {
+		let mut rows = self.0.rows.lock().unwrap();
+		rows.retain(|r| r.id != row.id);
+		rows.push(row.clone());
+		Ok(())
+	}
+	async fn remove(&mut self, id: Uuid) -> Result<()> {
+		self.0.rows.lock().unwrap().retain(|r| r.id != id);
+		Ok(())
+	}
+	async fn commit(self: Box<Self>) -> Result<()> {
+		Ok(())
+	}
+}
+#[async_trait]
+impl Repository for Memory {
+	async fn begin(&self, tenant: &str, subject: &str) -> Result<Box<dyn Scope>> {
+		Ok(Box::new(Rows(self.clone(), tenant.into(), subject.into())))
+	}
+	async fn subjects(&self, tenant: &str) -> Result<Vec<String>> {
+		let mut subjects: Vec<_> = self
+			.rows
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|r| r.tenant == tenant)
+			.map(|r| r.subject.clone())
+			.collect();
+		subjects.sort();
+		subjects.dedup();
+		Ok(subjects)
+	}
+}
+#[async_trait]
+impl Store for Memory {
+	fn resource(&self, id: Uuid) -> String {
+		format!("test/{id}")
+	}
+	async fn create(&self, _: &str, _: Uuid) -> Result<()> {
+		unreachable!()
+	}
+	async fn create_site_signin(&self, _: &str, id: Uuid) -> Result<()> {
+		self.values
+			.lock()
+			.unwrap()
+			.insert(self.site_signin_resource(id), BTreeMap::new());
+		Ok(())
+	}
+	async fn add_version(&self, _: &str, resource: &str, value: &SecretString) -> Result<String> {
+		let mut values = self.values.lock().unwrap();
+		let versions = values.get_mut(resource).unwrap();
+		let n = versions.keys().max().map_or(1, |n| n + 1);
+		versions.insert(n, value.expose_secret().to_owned());
+		Ok(format!("{resource}/versions/{n}"))
+	}
+	async fn versions(&self, _: &str, resource: &str) -> Result<Vec<String>> {
+		Ok(self
+			.values
+			.lock()
+			.unwrap()
+			.get(resource)
+			.map(|v| {
+				v.keys()
+					.map(|n| format!("{resource}/versions/{n}"))
+					.collect()
+			})
+			.unwrap_or_default())
+	}
+	async fn disable(&self, _: &str, _: &str) -> Result<()> {
+		Ok(())
+	}
+	async fn destroy(&self, _: &str, version: &str) -> Result<()> {
+		let (resource, n) = version.rsplit_once("/versions/").unwrap();
+		if let Some(v) = self.values.lock().unwrap().get_mut(resource) {
+			v.remove(&n.parse().unwrap());
+		}
+		Ok(())
+	}
+	async fn delete(&self, _: &str, resource: &str) -> Result<()> {
+		self.values.lock().unwrap().remove(resource);
+		Ok(())
+	}
+}
+#[async_trait]
+impl KeyMaterialReader for Memory {
+	async fn read(&self, _: &str, resource: &str, version: &str) -> Result<SecretString> {
+		let n: u32 = version.rsplit('/').next().unwrap().parse().unwrap();
+		self.values
+			.lock()
+			.unwrap()
+			.get(resource)
+			.and_then(|v| v.get(&n))
+			.map(|v| SecretString::from(v.clone()))
+			.ok_or_else(|| Error::Invalid("missing".into()))
+	}
+}
+
+fn service() -> (Service, Memory) {
+	let memory = Memory::default();
+	(
+		Service {
+			repository: Arc::new(memory.clone()),
+			store: Arc::new(memory.clone()),
+			reader: Some(Arc::new(memory.clone())),
+		},
+		memory,
+	)
+}
+fn cookie(name: &str, domain: &str, value: &str) -> Value {
+	json!({"name":name,"value":value,"domain":domain,"path":"/","expires":-1,
+		"httpOnly":true,"secure":true,"sameSite":"Lax"})
+}
+fn state(cookies: Vec<Value>) -> Value {
+	json!({"cookies":cookies,"origins":[]})
+}
+fn names(state: &Value) -> Vec<String> {
+	let mut names: Vec<_> = state["cookies"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|c| {
+			format!(
+				"{}={}",
+				c["name"].as_str().unwrap(),
+				c["value"].as_str().unwrap()
+			)
+		})
+		.collect();
+	names.sort();
+	names
+}
+
+#[tokio::test]
+async fn nothing_is_loaded_for_a_person_without_sign_ins() {
+	// Arrange
+	let (service, _) = service();
+	// Act
+	let loaded = service.load("t", "alice").await.unwrap();
+	// Assert
+	assert!(loaded.is_none());
+}
+
+#[tokio::test]
+async fn a_saved_state_loads_for_that_person_only() {
+	// Arrange
+	let (service, _) = service();
+	let current = state(vec![
+		cookie("a", "example.com", "1"),
+		cookie("b", "other.org", "2"),
+	]);
+	// Act
+	service.save("t", "alice", None, &current).await.unwrap();
+	let alice = service.load("t", "alice").await.unwrap().unwrap();
+	// Assert
+	assert_eq!(names(&alice), ["a=1", "b=2"]);
+	assert!(service.load("t", "bob").await.unwrap().is_none());
+	assert!(
+		service
+			.load("other-tenant", "alice")
+			.await
+			.unwrap()
+			.is_none()
+	);
+}
+
+#[tokio::test]
+async fn list_names_domains_and_never_values() {
+	// Arrange
+	let (service, _) = service();
+	service
+		.save(
+			"t",
+			"alice",
+			None,
+			&state(vec![cookie("a", ".login.example.com", "SECRET")]),
+		)
+		.await
+		.unwrap();
+	// Act
+	let listed = service.list("t", "alice").await.unwrap();
+	// Assert
+	assert_eq!(listed.len(), 1);
+	assert_eq!(listed[0].domain, "example.com");
+	assert!(!serde_json::to_string(&listed).unwrap().contains("SECRET"));
+}
+
+#[tokio::test]
+async fn saving_merges_with_what_another_run_saved_and_drops_removed_cookies() {
+	// Arrange
+	let (service, _) = service();
+	let first = state(vec![
+		cookie("a", "example.com", "1"),
+		cookie("gone", "example.com", "x"),
+	]);
+	service.save("t", "alice", None, &first).await.unwrap();
+	let loaded = service.load("t", "alice").await.unwrap().unwrap();
+	// another Run saves a new cookie meanwhile
+	service
+		.save(
+			"t",
+			"alice",
+			Some(&loaded),
+			&state(vec![
+				cookie("a", "example.com", "1"),
+				cookie("gone", "example.com", "x"),
+				cookie("other-run", "example.com", "y"),
+			]),
+		)
+		.await
+		.unwrap();
+	// Act: this Run's browser lost `gone` and renewed `a`
+	service
+		.save(
+			"t",
+			"alice",
+			Some(&loaded),
+			&state(vec![cookie("a", "example.com", "2")]),
+		)
+		.await
+		.unwrap();
+	let merged = service.load("t", "alice").await.unwrap().unwrap();
+	// Assert
+	assert_eq!(names(&merged), ["a=2", "other-run=y"]);
+}
+
+#[tokio::test]
+async fn a_save_keeps_one_version_per_site() {
+	// Arrange
+	let (service, memory) = service();
+	// Act
+	for value in ["1", "2", "3"] {
+		service
+			.save(
+				"t",
+				"alice",
+				None,
+				&state(vec![cookie("a", "example.com", value)]),
+			)
+			.await
+			.unwrap();
+	}
+	// Assert
+	let values = memory.values.lock().unwrap();
+	assert_eq!(values.len(), 1);
+	assert_eq!(values.values().next().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_state_over_the_cap_is_refused_and_changes_nothing() {
+	// Arrange
+	let (service, memory) = service();
+	let big = "x".repeat(model::MAX_STATE_BYTES);
+	// Act
+	let refused = service
+		.save(
+			"t",
+			"alice",
+			None,
+			&state(vec![cookie("a", "example.com", &big)]),
+		)
+		.await;
+	// Assert
+	assert!(matches!(refused, Err(Error::Invalid(_))));
+	assert!(memory.rows.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_value_that_is_not_a_storage_state_is_refused_without_echoing_it() {
+	// Arrange
+	let (service, _) = service();
+	// Act
+	let refused = service
+		.save("t", "alice", None, &json!({"cookies":"SECRET"}))
+		.await
+		.unwrap_err();
+	// Assert
+	assert!(!refused.to_string().contains("SECRET"));
+}
+
+#[tokio::test]
+async fn deleting_a_domain_destroys_its_value_and_keeps_other_sites() {
+	// Arrange
+	let (service, memory) = service();
+	service
+		.save(
+			"t",
+			"alice",
+			None,
+			&state(vec![
+				cookie("a", "example.com", "1"),
+				cookie("b", "other.org", "2"),
+			]),
+		)
+		.await
+		.unwrap();
+	// Act
+	let deleted = service
+		.delete_domain("t", "alice", "Login.Example.com")
+		.await
+		.unwrap();
+	// Assert
+	assert_eq!(deleted.deleted, 1);
+	assert_eq!(memory.values.lock().unwrap().len(), 1);
+	let kept = service.load("t", "alice").await.unwrap().unwrap();
+	assert_eq!(names(&kept), ["b=2"]);
+}
+
+#[tokio::test]
+async fn deleting_a_person_or_a_tenant_removes_every_value() {
+	// Arrange
+	let (service, memory) = service();
+	for person in ["alice", "bob"] {
+		service
+			.save(
+				"t",
+				person,
+				None,
+				&state(vec![cookie("a", "example.com", "1")]),
+			)
+			.await
+			.unwrap();
+	}
+	service
+		.save(
+			"u",
+			"alice",
+			None,
+			&state(vec![cookie("a", "example.com", "1")]),
+		)
+		.await
+		.unwrap();
+	// Act
+	let person = service.delete_person("t", "alice").await.unwrap();
+	let tenant = service.delete_tenant("t").await.unwrap();
+	// Assert
+	assert_eq!((person.deleted, tenant.deleted), (1, 1));
+	assert_eq!(memory.rows.lock().unwrap().len(), 1);
+	assert_eq!(memory.values.lock().unwrap().len(), 1);
+	assert!(service.load("u", "alice").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn without_a_reader_nothing_is_loaded_or_saved() {
+	// Arrange
+	let (mut service, memory) = service();
+	service.reader = None;
+	// Act
+	service
+		.save(
+			"t",
+			"alice",
+			None,
+			&state(vec![cookie("a", "example.com", "1")]),
+		)
+		.await
+		.unwrap();
+	// Assert
+	assert!(service.load("t", "alice").await.unwrap().is_none());
+	assert!(memory.rows.lock().unwrap().is_empty());
+}

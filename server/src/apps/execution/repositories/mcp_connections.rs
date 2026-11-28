@@ -463,6 +463,7 @@ impl PluginSessions for Sessions {
 	async fn close(&self, run: Uuid) {
 		self.store.plugin_sessions.close(run).await;
 		self.store.stdio_sessions.close(run).await;
+		self.store.browser_sessions.close(run).await;
 	}
 	fn stdio(&self) -> Option<Arc<dyn aidash_application::ports::tools::StdioPluginSessions>> {
 		self.stdio.clone()

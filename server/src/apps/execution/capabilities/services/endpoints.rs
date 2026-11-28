@@ -1748,6 +1748,59 @@ pub(crate) async fn preview_live_ticket(
 	access.finish(result.map_err(Into::into)).await
 }
 
+/// Issue a one-time ticket for the Agent Browser's screen of one open Browser
+/// Handover. Only the person at the root of the Run's chain gets one, while the
+/// request is unanswered and before its deadline (ADR 0163).
+pub(crate) async fn handover_ticket(
+	f: Federation,
+	actor: Actor,
+	request: Uuid,
+	origin: String,
+) -> Result<aidash_application::preview::Issued> {
+	use crate::apps::execution::repositories::previews::{Scope, usable_pod_address};
+	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime as _;
+	let preview = f.config.preview.as_ref();
+	let port = preview
+		.map(|preview| preview.handover_port)
+		.unwrap_or(aidash_domain::browser::DEFAULT_HANDOVER_POD_PORT);
+	// First decide who may open the screen, then ask the Runner for the Pod's
+	// current address outside any transaction, then record the screen.
+	let screen = {
+		let mut access = access(&f, actor.clone()).await?;
+		let mut scope = Scope {
+			access: &mut access,
+			store: &f.store,
+			domain: preview.map(|preview| preview.domain.as_str()),
+			public_port: preview.and_then(|preview| preview.public_port),
+			origin: &origin,
+			peer: None,
+		};
+		let result = scope.check_handover(request).await;
+		access.finish(result).await?
+	};
+	let runner = crate::bootstrap::operation_runner(&f.store)?;
+	let address = runner
+		.browser_address(&screen.scratch_space_id, &screen.run_id)
+		.await
+		.map_err(|_| Error::Conflict("BROWSER_UNAVAILABLE".into()))?;
+	let pod_host = usable_pod_address(&address)
+		.ok_or_else(|| Error::Conflict("BROWSER_UNAVAILABLE".into()))?
+		.to_string();
+	let mut access = access(&f, actor).await?;
+	let result = {
+		let mut scope = Scope {
+			access: &mut access,
+			store: &f.store,
+			domain: preview.map(|preview| preview.domain.as_str()),
+			public_port: preview.and_then(|preview| preview.public_port),
+			origin: &origin,
+			peer: None,
+		};
+		aidash_application::preview::issue_handover(&mut scope, request, port, &pod_host).await
+	};
+	access.finish(result.map_err(Into::into)).await
+}
+
 /// A Tenant's stored Live preview limits and the Deployment's ceilings.
 pub(crate) async fn preview_limits(
 	f: Federation,

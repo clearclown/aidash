@@ -183,6 +183,7 @@ pub async fn initialize_as(
 		role,
 	)?;
 	configure_tenant_secrets(&mut store, &settings.provider_credentials, role)?;
+	configure_site_signins(&mut store);
 	let registry = Registry::new(store.pool.clone(), &store.deployment)?
 		.with_keyless_origins(store.keyless.clone())
 		.with_provider_credentials(store.provider_credentials.is_some())
@@ -3081,6 +3082,25 @@ pub(crate) fn admitted_semantic_transport(
 		inference: None,
 	};
 	transport
+}
+
+/// Installs Saved Site Sign-ins (ADR 0164) wherever a Secret Store exists. The
+/// server reads a storage state itself, so only a Store with a local reader (a
+/// PostgreSQL Store) loads and saves; on Cloud, whose Secret Manager adapter
+/// is write-only, the service lists and deletes metadata but holds no value.
+pub fn configure_site_signins(store: &mut Store) {
+	let Some(credentials) = store.provider_credentials.as_ref() else {
+		return;
+	};
+	store.site_signins = Some(Arc::new(aidash_application::site_signins::Service {
+		repository: Arc::new(
+			crate::apps::identity::repositories::site_signins::NativeRepository {
+				pool: store.control_pool.clone(),
+			},
+		),
+		store: credentials.store.clone(),
+		reader: store.provider_key_material_reader.clone(),
+	}));
 }
 
 /// Installs per-person Connections with a local reader on self-hosted or the

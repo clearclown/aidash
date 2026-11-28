@@ -224,6 +224,10 @@ name = "oauth_connections"
 path = "src/apps/identity/tests/oauth_connections.rs"
 
 [[test]]
+name = "site_signins"
+path = "src/apps/identity/tests/site_signins.rs"
+
+[[test]]
 name = "plan_connections"
 path = "src/apps/identity/tests/plan_connections.rs"
 

@@ -180,3 +180,33 @@ fn a_session_stops_at_its_cookie_lifetime() {
 		.is_err()
 	);
 }
+
+#[test]
+fn a_handover_screen_opens_the_novnc_client_with_its_token() {
+	assert_eq!(
+		handover_landing("a-b_c"),
+		"/vnc.html?autoconnect=1&resize=scale&path=websockify%3Ftoken%3Da-b_c"
+	);
+	assert_eq!(
+		PreviewKind::Handover {
+			request_id: Uuid::nil()
+		}
+		.name(),
+		"handover"
+	);
+}
+
+#[test]
+fn a_landing_path_stays_on_the_preview_origin() {
+	assert!(landing_path_is_safe("/vnc.html?autoconnect=1"));
+	for next in [
+		"//evil.example",
+		"https://evil.example",
+		"/a\\b",
+		"/a\nb",
+		"/\u{e9}",
+		"",
+	] {
+		assert!(!landing_path_is_safe(next), "{next:?}");
+	}
+}

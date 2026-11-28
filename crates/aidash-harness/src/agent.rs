@@ -57,6 +57,7 @@ struct BatchStep<'a> {
 
 mod connections;
 mod context_sources;
+mod handover;
 use context_sources::{collect_data_phase, read_planned_source};
 
 pub struct Executor<'a> {
@@ -3640,16 +3641,22 @@ connection: None,
 				match framework {
 					FrameworkResult::Human(request_id) => {
 						// Only a model's question of a person on this Node has an
-						// Answer Deadline; the person's settings are read now.
-						let seconds = match guard {
-							Some(guard) if home.local() => guard.answer_deadline(run).await?,
-							_ => None,
+						// Answer Deadline; the person's settings are read now. A Browser
+						// Handover waits as long as its tool announced, whatever they say.
+						let answer_by = match handover::answer_by(&output) {
+							Some(answer_by) => Some(answer_by),
+							None => {
+								let seconds = match guard {
+									Some(guard) if home.local() => guard.answer_deadline(run).await?,
+									_ => None,
+								};
+								seconds.map(|seconds| chrono::Utc::now() + chrono::Duration::seconds(seconds))
+							}
 						};
 						run.step += 1;
 						run.state = RunState::Waiting(Box::new(WaitingState::Human {
 							request_id,
-							answer_by: seconds
-								.map(|seconds| chrono::Utc::now() + chrono::Duration::seconds(seconds)),
+							answer_by,
 							resume: ResumeState::Thinking(ThinkingState::default()),
 						}));
 					}
@@ -3705,6 +3712,8 @@ connection: None,
                                 Err(Error::Conflict(_)) => home.human_request_by_id(id).await?,
                                 result => result?,
                             }
+                        } else if handover::is_handover(&h.kind) {
+                            handover::close_at_deadline(home.as_ref(), id).await?
                         } else { answer_at_deadline(home.as_ref(), id).await? };
 					}
 					let response = h.response.ok_or_else(||Error::Conflict("human request has not been answered".into()))?;
@@ -3759,13 +3768,19 @@ connection: None,
 					if !connection_answered && h.kind != "MCP_ELICITATION"
 						&& !matches!(waiting, WaitingState::Reconciliation { .. })
 					{
-						run.context.push(ContextEvent::Human {
-							response: if h.kind == aidash_domain::setting_requests::KIND && response == answer_deadline_response() {
-                                serde_json::from_str::<aidash_domain::setting_requests::Form>(&h.prompt)?.outcome("unanswered")
-                            } else {answer_for_model(response)},
-                            request: h.prompt,
-                            request_kind: h.kind,
-						});
+						// A Browser Handover's prompt holds the screen's routing token, which
+						// the model never reads.
+						let (request, response) = if handover::is_handover(&h.kind) {
+							handover::model_view(&h.prompt, &response)
+						} else {
+							(
+								h.prompt.clone(),
+								if h.kind == aidash_domain::setting_requests::KIND && response == answer_deadline_response() {
+									serde_json::from_str::<aidash_domain::setting_requests::Form>(&h.prompt)?.outcome("unanswered")
+								} else { answer_for_model(response) },
+							)
+						};
+						run.context.push(ContextEvent::Human { response, request, request_kind: h.kind });
 					}
 				}
 				run.state = match waiting {

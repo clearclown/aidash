@@ -95,7 +95,7 @@ pub(crate) async fn create_in(
 	prompt: &str,
 	key: &str,
 ) -> Result<HumanRequest> {
-	crate::apps::execution::services::human_interaction::validate_request(kind, prompt)?;
+	crate::apps::execution::services::human_interaction::validate_request(kind, prompt, admission)?;
 	if prompt.len() > 64_000 {
 		return Err(Error::Invalid("human prompt exceeds 64 KiB".into()));
 	}

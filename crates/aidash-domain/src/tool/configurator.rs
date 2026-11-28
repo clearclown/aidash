@@ -14,6 +14,25 @@ pub const SANDBOX: &[&str] = &[
 	"process_list",
 	"process_log",
 	"process_stop",
+	// The Agent Browser (ADR 0163), so it creates service keys itself; its tools are
+	// `crate::browser::FORWARDED_TOOLS` and the handover, checked by a test.
+	"browser_navigate",
+	"browser_navigate_back",
+	"browser_snapshot",
+	"browser_click",
+	"browser_type",
+	"browser_fill_form",
+	"browser_press_key",
+	"browser_select_option",
+	"browser_hover",
+	"browser_drag",
+	"browser_file_upload",
+	"browser_handle_dialog",
+	"browser_wait_for",
+	"browser_tabs",
+	"browser_take_screenshot",
+	"browser_close",
+	"browser_handover",
 ];
 pub fn sandbox_operation<'a>(agent: &QualifiedRef, target: &'a QualifiedRef) -> Option<&'a str> {
 	let operation = target.id.strip_prefix("aidash.")?;
@@ -147,5 +166,22 @@ mod tests {
 		] {
 			assert!(!permits("mine", "POST", path), "{path}");
 		}
+	}
+
+	#[test]
+	fn the_configurator_binds_every_agent_browser_tool() {
+		for name in crate::browser::FORWARDED_TOOLS
+			.iter()
+			.chain([&crate::browser::HANDOVER_TOOL])
+		{
+			assert!(SANDBOX.contains(name), "{name}");
+		}
+		assert_eq!(
+			SANDBOX
+				.iter()
+				.filter(|name| crate::browser::is_browser_tool(name))
+				.count(),
+			crate::browser::FORWARDED_TOOLS.len() + 1
+		);
 	}
 }

@@ -153,3 +153,27 @@ fn media_types_strip_parameters() {
 	assert_eq!(media_type("text/html; charset=utf-8"), "text/html");
 	assert_eq!(media_type("application/pdf"), "application/pdf");
 }
+
+#[test]
+fn a_ticket_url_can_name_where_the_exchange_lands() {
+	let secret = PreviewSecret::parse("A".repeat(43)).unwrap();
+	let plain = ticket_url("x.example", Some(8443), &secret, None);
+	assert_eq!(
+		plain,
+		format!("https://x.example:8443{TICKET_PATH}?t={}", "A".repeat(43))
+	);
+	let landing = aidash_domain::preview::handover_landing("tok");
+	let url = ticket_url("x.example", None, &secret, Some(&landing));
+	assert!(url.ends_with(
+		"&next=%2Fvnc.html%3Fautoconnect%3D1%26resize%3Dscale%26path%3Dwebsockify%253Ftoken%253Dtok"
+	));
+}
+
+#[tokio::test]
+async fn a_handover_ticket_needs_a_scope_that_offers_it() {
+	let mut scope = fixture("text/html");
+	assert!(matches!(
+		issue_handover(&mut scope, Uuid::new_v4(), 6080, "10.0.0.1").await,
+		Err(Error::NotFound(_))
+	));
+}

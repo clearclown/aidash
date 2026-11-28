@@ -593,3 +593,88 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 	drop(runner);
 	c.close().await;
 }
+
+async fn insert_handover(c: &CoreFixture, run: &aidash_server::domain::Run, age: Duration) -> Uuid {
+	let id = Uuid::new_v4();
+	let prompt = json!({
+		"reason": "X にログインしてください",
+		"run_id": run.id,
+		"scratch_space_id": Uuid::new_v4(),
+		"screen_token": "0123456789abcdefghij-_ABCDEF",
+	})
+	.to_string();
+	sqlx::query(
+		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key, created_at)
+		 VALUES ($1, 'acme', $2, $3, 'BROWSER_HANDOVER', $4, $1::text, now() - $5 * interval '1 second')",
+	)
+	.bind(id)
+	.bind(run.thread_id)
+	.bind(run.id)
+	.bind(prompt)
+	.bind(age.num_seconds() as f64)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	id
+}
+
+/// A Browser Handover screen opens only for the person at the root of the
+/// Run's chain, only while the request is open (ADR 0163). The fixture has no
+/// Runner, so the last check that passes is the Pod lookup: 409 RUNTIME_UNAVAILABLE.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_handover_screen_opens_only_for_the_root_person_while_the_request_is_open(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let run = admit(&c).await;
+	let path = |id: Uuid| format!("/api/human-requests/{id}/handover");
+
+	let open = insert_handover(&c, &run, Duration::seconds(5)).await;
+	let bob = common::BrowserMapping::new(&c.f, "acme", "bob").await;
+	let (status, body) = bob.send("POST", &path(open), Value::Null).await;
+	assert_eq!(status, 403, "another member is refused: {body}");
+	let (status, body) = request(&c.app, &c.token, "POST", &path(open), Value::Null).await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(body["error"]["code"], "PREVIEW_UNAVAILABLE");
+
+	let (status, body) =
+		request(&c.app, &c.token, "POST", &path(Uuid::new_v4()), Value::Null).await;
+	assert_eq!(status, 404, "{body}");
+
+	let expired = insert_handover(&c, &run, Duration::seconds(30 * 60 + 5)).await;
+	let (status, body) = request(&c.app, &c.token, "POST", &path(expired), Value::Null).await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(body["error"]["code"], "BROWSER_HANDOVER_EXPIRED");
+
+	let answered = insert_handover(&c, &run, Duration::seconds(5)).await;
+	sqlx::query("UPDATE human_requests SET response = '{\"done\":true}'::jsonb, answered_by = 'alice' WHERE id = $1")
+		.bind(answered)
+		.execute(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let (status, body) = request(&c.app, &c.token, "POST", &path(answered), Value::Null).await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(body["error"]["code"], "BROWSER_HANDOVER_ANSWERED");
+}
+
+/// Only the root person answers a Browser Handover, and only with `{"done": bool}`.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_handover_is_answered_by_its_root_person_with_done_only(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let run = admit(&c).await;
+	let id = insert_handover(&c, &run, Duration::seconds(5)).await;
+	let path = format!("/api/human-requests/{id}/answer");
+	let bob = common::BrowserMapping::new(&c.f, "acme", "bob").await;
+	let (status, body) = bob.send("POST", &path, json!({"done": true})).await;
+	assert_eq!(status, 403, "{body}");
+	let (status, body) = request(&c.app, &c.token, "POST", &path, json!({"done": "yes"})).await;
+	assert!(matches!(status, 400 | 422), "{status} {body}");
+	let (status, body) = request(&c.app, &c.token, "POST", &path, json!({"done": true})).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = request(&c.app, &c.token, "POST", &path, json!({"done": false})).await;
+	assert_eq!(status, 409, "{body}");
+}

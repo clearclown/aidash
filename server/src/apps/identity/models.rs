@@ -121,5 +121,7 @@ pub mod oauth_clients;
 
 pub mod oauth_connections;
 
+pub mod site_signins;
+
 mod remote_connection_calls;
 pub use remote_connection_calls::RemoteConnectionCall;

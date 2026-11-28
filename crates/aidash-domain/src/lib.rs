@@ -32,6 +32,7 @@ pub mod run_input;
 pub mod run_state;
 pub mod safety_stop;
 pub mod scratch;
+pub mod site_signins;
 pub mod subnodes;
 pub mod unassigned;
 

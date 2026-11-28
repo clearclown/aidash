@@ -49,7 +49,7 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 		"description":{"en":"Configure this Tenant at its administrator's request."},
 		"tags":["system"],"languages":[],"capabilities":[],"schema":{},
 		// #1154 supplies the Task Model when this definition is admitted.
-		"config":{"schema_version":1,"instructions":"Respond in the person's language from your first message. Follow the Tenant configuration guide. Build and test missing capabilities in the Scratch Space.",
+		"config":{"schema_version":1,"instructions":"Respond in the person's language from your first message. Follow the Tenant configuration guide. Build and test missing capabilities in the Scratch Space. For a service that gives keys only on its website, create them yourself in the Agent Browser first: have the person sign in with browser_handover, then save each key with tenant_secret_set. Ask with setting_request only if that fails.",
 			"bindings":bindings}});
 	Ok([
 		serde_json::from_value(guide)?,
@@ -86,4 +86,34 @@ pub fn install_subject(
 		},
 	);
 	true
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn the_configurator_binds_the_agent_browser_and_is_told_to_create_keys_in_it_first() {
+		let [guide, agent] = definitions("aidash://node").unwrap();
+		let bindings = agent.config["bindings"].as_array().unwrap();
+		for tool in aidash_domain::browser::FORWARDED_TOOLS
+			.iter()
+			.chain([&aidash_domain::browser::HANDOVER_TOOL])
+		{
+			assert!(
+				bindings
+					.iter()
+					.any(|binding| binding["alias"] == *tool && binding["kind"] == "tool"),
+				"{tool}"
+			);
+		}
+		let instructions = agent.config["instructions"].as_str().unwrap();
+		let guidance = guide.config["instructions"].as_str().unwrap();
+		for text in [instructions, guidance] {
+			assert!(text.contains("browser_handover") && text.contains("tenant_secret_set"));
+			assert!(text.contains("setting_request"));
+		}
+		// The fallback is last: the guide asks for a key only after the browser failed.
+		assert!(guidance.contains("Only if creating or saving the key fails"));
+	}
 }
