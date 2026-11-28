@@ -4,7 +4,7 @@ use aidash_domain::Event;
 use async_trait::async_trait;
 use uuid::Uuid;
 
-/// A claimed batch owns its visibility lease until it is dropped. Finishing a
+/// A claimed batch keeps its Visibility Epoch until it is dropped. Finishing a
 /// publication must compare the original claim, so a late response cannot
 /// overwrite a newer publisher's result.
 #[async_trait]

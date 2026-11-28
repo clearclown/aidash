@@ -181,7 +181,7 @@ async fn oversized_plugin_tool_definitions_stop_before_inference(mut fixture: Fi
 
 #[rstest]
 #[tokio::test]
-async fn listing_holds_neither_the_authority_scope_nor_the_visibility_lock(mut fixture: Fixture) {
+async fn listing_rechecks_visibility_before_reacquiring_authority(mut fixture: Fixture) {
 	with_plugin(&mut fixture, Some(pinned(false)));
 	state(&mut fixture).scoped = true;
 
@@ -189,11 +189,9 @@ async fn listing_holds_neither_the_authority_scope_nor_the_visibility_lock(mut f
 
 	let calls = fixture.backend.calls();
 	let listed = position(&calls, "plugins.list");
-	assert_eq!(
-		position(&calls, "authority.suspend") + 1,
-		position(&calls, "visibility.suspend")
-	);
-	assert!(position(&calls, "visibility.suspend") < listed);
+	let suspended = position(&calls, "visibility.suspend");
+	assert!(position(&calls, "authority.suspend") < suspended);
+	assert!(suspended < listed);
 	assert!(listed < position(&calls, "visibility.resume"));
 	assert!(position(&calls, "visibility.resume") < position(&calls, "authority.resume"));
 	assert!(position(&calls, "authority.resume") < position(&calls, "save"));

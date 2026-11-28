@@ -219,16 +219,10 @@ async fn slow_publication_ack_does_not_hold_the_visibility_gate(
 		panic!("publication did not reach the broker: {obligations:?}");
 	}
 	reached.unwrap().unwrap();
-	let lock = sqlx::query(
-		&Query::select()
-			.column(a("singleton"))
-			.from(a("atomic_gate"))
-			.lock(reinhardt::query::LockType::Update)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(f.store.control_pool.fixture_driver())
-	.await;
+	// A participant could take the gate's exclusive lock now (ADR 0153).
+	let lock: Result<bool, _> = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(71153001)")
+		.fetch_one(f.store.control_pool.fixture_driver())
+		.await;
 	release.notify_one();
 	stop.send_replace(true);
 	task.await.unwrap().unwrap();
@@ -240,7 +234,7 @@ async fn slow_publication_ack_does_not_hold_the_visibility_gate(
 		.unwrap();
 	cleanup(f, &url, &schema).await;
 	assert!(
-		lock.is_ok(),
+		matches!(lock, Ok(true)),
 		"publication retained the visibility lock: {lock:?}"
 	);
 }

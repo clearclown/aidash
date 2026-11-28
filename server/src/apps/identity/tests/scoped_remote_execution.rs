@@ -7829,7 +7829,6 @@ async fn remote_reconciliation_releases_atomic_visibility_before_peer_io(
 	),
 	#[case] kind: &str,
 ) {
-	use reinhardt::query::{LockBehavior, LockType};
 	let p = scoped_pair;
 	let local = if kind == "finalization" {
 		for _ in 0..4 {
@@ -7900,17 +7899,11 @@ async fn remote_reconciliation_releases_atomic_visibility_before_peer_io(
 		.begin()
 		.await
 		.unwrap();
-	let exclusive: Result<bool, _> = sqlx::query_scalar(
-		&Query::select()
-			.column(Alias::new("singleton"))
-			.from(Alias::new("atomic_gate"))
-			.and_where(Expr::col(Alias::new("singleton")).eq(Expr::value(true)))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut *tx)
-	.await;
+	// A participant could take the gate's exclusive lock now (ADR 0153).
+	let exclusive: Result<bool, _> =
+		sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(71153001)")
+			.fetch_one(&mut *tx)
+			.await;
 	tx.rollback().await.unwrap();
 	release.notify_one();
 	let result = tokio::time::timeout(std::time::Duration::from_secs(5), reconcile)
@@ -7919,7 +7912,7 @@ async fn remote_reconciliation_releases_atomic_visibility_before_peer_io(
 		.unwrap();
 	drop(server);
 	assert!(
-		exclusive.is_ok(),
+		matches!(exclusive, Ok(true)),
 		"peer I/O must not retain the shared atomic gate: {exclusive:?}"
 	);
 	result.unwrap();

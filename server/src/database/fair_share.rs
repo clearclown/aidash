@@ -21,6 +21,10 @@ tokio::task_local! {
 }
 
 pub(super) fn pool_busy(name: &str, size: usize) -> Error {
+	// Step Admission should make this impossible; a count above zero is a bug
+	// in admission, not a shortage to tune away (ADR 0153).
+	metrics::counter!("aidash_database_acquire_timeouts_total", "pool" => name.to_owned())
+		.increment(1);
 	DatabaseError::new(
 		DatabaseErrorKind::Timeout,
 		format!("The {name} database pool is busy ({size} connections). Retry."),

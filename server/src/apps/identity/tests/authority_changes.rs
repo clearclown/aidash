@@ -387,7 +387,7 @@ async fn revoking_a_credential_in_use_is_refused_at_the_limit(#[future] endpoint
 
 #[rstest]
 #[tokio::test]
-async fn a_resume_waits_at_the_entrance_before_it_holds_a_visibility_lease(
+async fn resuming_runs_wait_at_the_entrance_without_blocking_other_tenants(
 	#[future] endpoint: EndpointFixture,
 ) {
 	short_limit();
@@ -401,8 +401,8 @@ async fn a_resume_waits_at_the_entrance_before_it_holds_a_visibility_lease(
 	let change = replacing(&pool, "resuming", 1);
 	raised(&pool, "resuming").await;
 
-	// More resumes than the visibility pool has connections (16). Each one that
-	// waited under its lease would pin one, and no other request could get one.
+	// More resumes than Control connections. A bystander still has to read its
+	// Visibility Epoch while all the resumes wait at the entrance.
 	let unknown = Uuid::new_v4();
 	let mut resuming = tokio::task::JoinSet::new();
 	for _ in 0..24 {
@@ -426,7 +426,7 @@ async fn a_resume_waits_at_the_entrance_before_it_holds_a_visibility_lease(
 	// catches a change that finished first (#1017).
 	let reader = tokio::time::timeout(Duration::from_secs(3), bystander.get("/api/state"))
 		.await
-		.expect("resumes waiting at the entrance took the visibility pool from another Tenant")
+		.expect("resumes waiting at the entrance blocked another Tenant")
 		.unwrap();
 	assert_eq!(reader.status_code(), 200);
 	assert!(

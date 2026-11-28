@@ -115,7 +115,7 @@ unbounded buffered event queues. The Run inference stream
 heartbeat, per-frame authorization and backpressure close, so the
 `aidash_sse_*` series below also cover it.
 
-The existing four worker slots, durable leases, inference timeouts, cancellation,
+Worker slots and Step Admission, durable leases, inference timeouts, cancellation,
 retry rules and execution budgets remain independent of HTTP admission.
 
 ## Prometheus

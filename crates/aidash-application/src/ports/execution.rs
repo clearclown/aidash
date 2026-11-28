@@ -685,6 +685,7 @@ pub trait ExecutionAuthority: Send + Sync {
 }
 #[async_trait]
 pub trait ExecutionVisibility: Send {
+	/// Pause visibility checks until the Epoch is resumed.
 	async fn suspend(&mut self) -> Result<()>;
 	async fn resume(&mut self) -> Result<()>;
 }
@@ -770,8 +771,8 @@ pub trait ExecutionEnvironment: Send + Sync {
 	}
 	fn binding_resolver(&self) -> &dyn super::bindings::BindingResolver;
 	/// Lists the remote servers of the Run's Agent Plugins and decides which tools the Run pins.
-	/// Network I/O: the caller holds no transaction or visibility lock. `None` means this
-	/// environment has no plugin support, so the Run pins nothing.
+	/// The caller releases its authority transaction and pauses visibility checks
+	/// during network I/O. `None` means the environment has no plugin support.
 	async fn pin_plugin_tools(
 		&self,
 		_run: &Run,

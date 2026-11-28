@@ -42,7 +42,7 @@ pub enum Error {
 	#[error("{}", .0.code())]
 	Connection(aidash_domain::agent_plugin::ConnectionCause),
 	#[error("{0}")]
-	Framework(#[from] FrameworkError),
+	Framework(FrameworkError),
 	#[error("{0}")]
 	Invalid(String),
 	#[error("PROJECTION_RETIRED: {0}")]
@@ -124,7 +124,12 @@ pub enum Error {
 	/// which was not applied (503). The same request can be sent again.
 	#[error("POLICY_BUSY")]
 	PolicyBusy { retry_after: u64 },
-	#[error("an atomic transaction committed during inference; retrying from fresh state")]
+	/// An Atomic Transaction committed while the work was in progress, or a
+	/// newer input arrived during inference: the work starts again from fresh
+	/// state (ADR 0153). Over HTTP it is a 503 with code `visibility_changed`.
+	#[error(
+		"an atomic transaction committed while this work was in progress; retrying from fresh state"
+	)]
 	StaleInference,
 	#[error("semantic backend unavailable or invalid; inspect index status and retry")]
 	SemanticUnavailable,
@@ -178,6 +183,18 @@ pub enum Error {
 	Io(#[from] std::io::Error),
 }
 
+impl From<FrameworkError> for Error {
+	fn from(error: FrameworkError) -> Self {
+		// A transaction refused by its Visibility Epoch check (ADR 0153).
+		if error.database_error().is_some_and(|error| {
+			error.code() == Some(crate::database::visibility::VISIBILITY_CHANGED_CODE)
+		}) {
+			return Self::StaleInference;
+		}
+		Self::Framework(error)
+	}
+}
+
 impl Error {
 	pub fn http_response(self) -> HttpResponse {
 		let transaction_pending =
@@ -185,6 +202,7 @@ impl Error {
 		let pool_refusal = [
 			crate::database::fair_share::FAIR_SHARE_CODE,
 			crate::database::fair_share::POOL_BUSY_CODE,
+			crate::database::limits::CONNECTIONS_EXHAUSTED_CODE,
 		]
 		.into_iter()
 		.find(|code| self.has_database_code(code));
@@ -258,7 +276,13 @@ impl Error {
 				},
 				self.to_string(),
 			),
-			Self::StaleInference => (StatusCode::CONFLICT, self.to_string()),
+			Self::StaleInference => (
+				StatusCode::SERVICE_UNAVAILABLE,
+				format!(
+					"{}: {self}",
+					crate::database::visibility::VISIBILITY_CHANGED_CODE
+				),
+			),
 			Self::Context(_) => (StatusCode::CONFLICT, self.to_string()),
 			Self::DeciderOutage | Self::NodeUnreachable { .. } => {
 				(StatusCode::SERVICE_UNAVAILABLE, self.to_string())
@@ -461,7 +485,7 @@ impl Error {
 }
 
 impl Error {
-	pub(crate) fn has_database_code(&self, expected: &str) -> bool {
+	pub fn has_database_code(&self, expected: &str) -> bool {
 		match self {
 			Self::Database(error) => error
 				.as_database_error()
@@ -655,6 +679,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Plan(failure) => Self::Plan(failure),
 			ApplicationError::InferenceStalled => Self::InferenceStalled,
 			ApplicationError::TransactionPending => Self::TransactionPending,
+			ApplicationError::VisibilityChanged => Self::StaleInference,
 			ApplicationError::PolicyBusy { retry_after } => Self::PolicyBusy { retry_after },
 			ApplicationError::RunLockContended => Self::External("Run row lock contended".into()),
 			// The broker fault keeps its generic Deployment Administrator message and correlation.
@@ -758,6 +783,7 @@ impl From<Error> for aidash_application::Error {
 			Error::AccountSuspended { epoch } => Self::AccountSuspended { epoch },
 			Error::ConnectionStoreUnavailable => Self::ConnectionStoreUnavailable,
 			Error::TransactionPending => Self::TransactionPending,
+			Error::StaleInference => Self::VisibilityChanged,
 			Error::PolicyBusy { retry_after } => Self::PolicyBusy { retry_after },
 			Error::InferenceStalled => Self::InferenceStalled,
 			Error::ToolNotDelivered {

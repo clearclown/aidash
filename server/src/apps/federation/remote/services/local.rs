@@ -21,8 +21,8 @@ use crate::{
 	apps::federation::transactions::{
 		Share, serializers::authority::Preflight, services::protocol::Transactions,
 	},
+	database::visibility::VisibilityEpoch,
 	federation::Federation,
-	transactions::gate::ReadLease,
 };
 use aidash_application::federation::inbound::{Admitted, Inbound, Proof, RequestDigest};
 use aidash_domain::{federation::route::Route, semantic::Failure};
@@ -182,8 +182,8 @@ pub(crate) async fn call(
 	let _visibility = if super::inbound::is_transaction_protocol(&request) {
 		None
 	} else {
-		match ReadLease::begin(&f.store).await {
-			Ok(lease) => Some(lease),
+		match VisibilityEpoch::begin_for(&f.store, "peer").await {
+			Ok(visibility) => Some(visibility),
 			Err(error) => return Ok(error.into()),
 		}
 	};

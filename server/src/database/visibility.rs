@@ -1,0 +1,364 @@
+//! Visibility Epochs (ADR 0153).
+//!
+//! An Atomic Transaction's changes become visible all at once, when the
+//! `atomic_gate` row's `commit_epoch` moves forward. A unit of work remembers
+//! the epoch it started at. Every transaction it opens then takes a shared
+//! advisory lock on the gate, without waiting, and compares the epoch: a
+//! pending commit refuses the transaction as `TransactionPending`, and a moved
+//! epoch refuses it as Stale, so the unit starts again from fresh state.
+//!
+//! The unit itself holds no connection. A commit takes the advisory lock
+//! exclusively, so it waits only for transactions in flight, never for a unit
+//! that is idle between them (a model call, a handler waiting on I/O).
+//!
+//! The epoch is found through the current Tokio task, the way a task-local
+//! would be, but without a scope at every task root: a unit registers itself
+//! under its task's ID and leaves when dropped. Work that a unit moves to
+//! another task is not covered, so debug builds stop when a unit is used from
+//! a task other than the one that began it.
+//!
+//! A unit that suspends stops looking until it resumes, as the read lease did:
+//! transactions in between, such as the progress a step records during a model
+//! call, are not checked, and `resume` reports a commit that happened meanwhile.
+//! Once a transaction is refused as Stale, every later one of the unit is too,
+//! until the unit's holder acknowledges it through `resume`: a caller that
+//! swallowed the refusal cannot go on as if nothing had committed.
+use crate::{Error, Result};
+use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind, Error as FrameworkError};
+use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::db::backends::error::Result as DriverResult;
+use reinhardt::db::orm::execution::convert_values;
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SimpleExpr,
+};
+use std::{
+	collections::HashMap,
+	sync::{
+		LazyLock, Mutex,
+		atomic::{AtomicU64, Ordering},
+	},
+	time::Duration,
+};
+
+/// The gate's advisory lock key, in the one-key space (the Authority Change
+/// flags use the two-key space, which does not overlap).
+pub(crate) const GATE_KEY: i64 = 71_153_001;
+/// A transaction refused because an Atomic Transaction committed since its
+/// unit began.
+pub(crate) const VISIBILITY_CHANGED_CODE: &str = "visibility_changed";
+/// The same SQLSTATE as a `NOWAIT` lock refusal, so existing retry paths treat
+/// a pending commit as they did before.
+const PENDING_CODE: &str = "55P03";
+
+/// One holder of a Visibility Epoch in a task. Nested holders, such as a tool's
+/// unit inside a step's, each remember their own epoch.
+struct Holder {
+	id: u64,
+	epoch: i64,
+	label: &'static str,
+	/// Not looking until it resumes; its task's transactions are not checked
+	/// against it meanwhile.
+	suspended: bool,
+	/// A transaction was refused as Stale; refused again until `resume`.
+	stale: bool,
+}
+
+static UNITS: LazyLock<Mutex<HashMap<tokio::task::Id, Vec<Holder>>>> =
+	LazyLock::new(Default::default);
+static NEXT_HOLDER: AtomicU64 = AtomicU64::new(0);
+
+fn units() -> std::sync::MutexGuard<'static, HashMap<tokio::task::Id, Vec<Holder>>> {
+	UNITS
+		.lock()
+		.unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+tokio::task_local! {
+	static EXEMPT: ();
+}
+
+/// Run `work` with no visibility check, for the gate's own reads and for
+/// probes whose result does not depend on what they see.
+pub(crate) async fn exempt<F: Future>(work: F) -> F::Output {
+	EXEMPT.scope((), work).await
+}
+
+/// This task and the label of a holder that is looking, if any: whether a
+/// transaction opened now is checked.
+pub(crate) fn current() -> Option<(tokio::task::Id, &'static str)> {
+	if EXEMPT.try_with(|_| ()).is_ok() {
+		return None;
+	}
+	let task = tokio::task::try_id()?;
+	units()
+		.get(&task)?
+		.iter()
+		.find(|holder| !holder.suspended)
+		.map(|holder| (task, holder.label))
+}
+
+/// Mark every looking holder of `task` whose epoch is not `epoch` as stale,
+/// and say whether any is (including ones already marked).
+fn mark_stale(task: tokio::task::Id, epoch: Option<i64>) -> bool {
+	let mut units = units();
+	let Some(holders) = units.get_mut(&task) else {
+		return false;
+	};
+	let mut stale = false;
+	for holder in holders.iter_mut().filter(|holder| !holder.suspended) {
+		if epoch.is_some_and(|epoch| holder.epoch != epoch) {
+			holder.stale = true;
+		}
+		stale |= holder.stale;
+	}
+	stale
+}
+
+fn pending() -> FrameworkError {
+	DatabaseError::new(
+		DatabaseErrorKind::Transaction,
+		"atomic transaction visibility pending; retry after recovery",
+	)
+	.with_code(PENDING_CODE)
+	.into()
+}
+
+fn changed() -> FrameworkError {
+	DatabaseError::new(
+		DatabaseErrorKind::Transaction,
+		"an atomic transaction committed while this work was in progress; retry from fresh state",
+	)
+	.with_code(VISIBILITY_CHANGED_CODE)
+	.into()
+}
+
+fn gate_row() -> (String, reinhardt::query::Values) {
+	Query::select()
+		.expr_as(
+			Expr::col(Alias::new("transaction_id")).is_not_null(),
+			Alias::new("pending"),
+		)
+		.column(Alias::new("commit_epoch"))
+		.from(Alias::new("atomic_gate"))
+		.and_where(Expr::col(Alias::new("singleton")).eq(Expr::value(true)))
+		.build(PostgresQueryBuilder)
+}
+
+fn gate_lock(function: &'static str) -> (String, reinhardt::query::Values) {
+	Query::select()
+		.expr_as(
+			SimpleExpr::FunctionCall(function.into_iden(), vec![Expr::value(GATE_KEY).into()]),
+			Alias::new("locked"),
+		)
+		.build(PostgresQueryBuilder)
+}
+
+/// Take the gate's shared lock in `tx` without waiting and read the epoch.
+/// `None` means a commit is pending or holds the lock. The lock lasts until
+/// `tx` ends, so no commit can become visible inside it.
+pub(crate) async fn share_in(tx: &mut dyn TransactionExecutor) -> DriverResult<Option<i64>> {
+	let (sql, values) = gate_lock("pg_try_advisory_xact_lock_shared");
+	let locked = tx
+		.fetch_one(&sql, convert_values(values))
+		.await?
+		.get::<bool>("locked")
+		.map_err(FrameworkError::from)?;
+	if !locked {
+		return Ok(None);
+	}
+	// A second statement: a READ COMMITTED snapshot taken before the lock
+	// could miss a commit that finished while the lock was being taken.
+	let (sql, values) = gate_row();
+	let row = tx.fetch_optional(&sql, convert_values(values)).await?;
+	let Some(row) = row else {
+		return Ok(None);
+	};
+	if row.get::<bool>("pending").map_err(FrameworkError::from)? {
+		return Ok(None);
+	}
+	Ok(Some(
+		row.get::<i64>("commit_epoch")
+			.map_err(FrameworkError::from)?,
+	))
+}
+
+/// How long a participant tries the exclusive lock without queueing for it.
+const WRITER_TRIES: Duration = Duration::from_secs(5);
+const WRITER_RETRY: Duration = Duration::from_millis(200);
+
+/// Take the gate's exclusive lock in `tx`. Only an Atomic Transaction's
+/// participant takes it; it waits only for transactions in flight.
+///
+/// It first tries without queueing for up to five seconds, because a queued
+/// exclusive request makes every new shared request fail: while it waits, new
+/// transactions under a unit are refused. Only if the lock stays taken that
+/// long does it queue, so that a steady stream of overlapping transactions
+/// cannot keep a commit out for ever (ADR 0153).
+pub(crate) async fn exclude_in(tx: &mut dyn TransactionExecutor) -> DriverResult<()> {
+	let started = std::time::Instant::now();
+	while started.elapsed() < WRITER_TRIES {
+		let (sql, values) = gate_lock("pg_try_advisory_xact_lock");
+		if tx
+			.fetch_one(&sql, convert_values(values))
+			.await?
+			.get::<bool>("locked")
+			.map_err(FrameworkError::from)?
+		{
+			return Ok(());
+		}
+		tokio::time::sleep(WRITER_RETRY).await;
+	}
+	metrics::counter!("aidash_visibility_writer_queued_total").increment(1);
+	let (sql, values) = gate_lock("pg_advisory_xact_lock");
+	tx.execute(&sql, convert_values(values)).await?;
+	Ok(())
+}
+
+/// The check a transaction opened under a unit runs first (ADR 0153).
+pub(crate) async fn check_in(
+	tx: &mut dyn TransactionExecutor,
+	task: tokio::task::Id,
+	label: &'static str,
+) -> DriverResult<()> {
+	metrics::counter!("aidash_visibility_checks_total", "unit" => label).increment(1);
+	if mark_stale(task, None) {
+		return Err(changed());
+	}
+	match share_in(tx).await? {
+		None => Err(pending()),
+		Some(current) if mark_stale(task, Some(current)) => {
+			metrics::counter!("aidash_visibility_changes_total", "unit" => label).increment(1);
+			Err(changed())
+		}
+		Some(_) => Ok(()),
+	}
+}
+
+/// The unit of work's view of Atomic Transactions: the epoch it began at.
+/// It holds no connection.
+pub struct VisibilityEpoch {
+	task: Option<tokio::task::Id>,
+	id: u64,
+	commit_epoch: i64,
+}
+
+impl VisibilityEpoch {
+	/// Begin a unit labelled `unit` (for `aidash_visibility_checks_total`).
+	/// Inside another unit of the same task that is looking, it fails as Stale
+	/// if an Atomic Transaction committed since that unit last looked.
+	pub async fn begin_for(store: &crate::store::Store, unit: &'static str) -> Result<Self> {
+		let commit_epoch = exempt(read(&store.control_pool)).await?;
+		let task = tokio::task::try_id();
+		let id = NEXT_HOLDER.fetch_add(1, Ordering::Relaxed);
+		if let Some(task) = task {
+			if mark_stale(task, Some(commit_epoch)) {
+				return Err(Error::StaleInference);
+			}
+			units().entry(task).or_default().push(Holder {
+				id,
+				epoch: commit_epoch,
+				label: unit,
+				suspended: false,
+				stale: false,
+			});
+		}
+		Ok(Self {
+			task,
+			id,
+			commit_epoch,
+		})
+	}
+
+	pub fn commit_epoch(&self) -> i64 {
+		self.commit_epoch
+	}
+
+	fn same_task(&self) {
+		debug_assert!(
+			self.task.is_none() || self.task == tokio::task::try_id(),
+			"a Visibility Epoch was used outside the task that began it, so its checks would be skipped"
+		);
+	}
+
+	fn update(&self, change: impl FnOnce(&mut Holder)) -> Option<bool> {
+		let mut units = units();
+		let holder = units
+			.get_mut(&self.task?)?
+			.iter_mut()
+			.find(|holder| holder.id == self.id)?;
+		let was_stale = holder.stale;
+		change(holder);
+		Some(was_stale)
+	}
+
+	/// Stop looking until [`Self::resume`]: transactions in between, such as a
+	/// step's progress during a model call, are not checked against this unit.
+	pub async fn suspend(&mut self) -> Result<()> {
+		self.same_task();
+		self.update(|holder| holder.suspended = true);
+		Ok(())
+	}
+
+	/// Look again. Fails as Stale if an Atomic Transaction committed since the
+	/// unit last looked, or if one of its transactions was refused as Stale;
+	/// either way the unit then goes on from the fresh epoch. A pending commit
+	/// is waited out.
+	pub async fn resume(&mut self, store: &crate::store::Store) -> Result<()> {
+		self.same_task();
+		let mut delay = Duration::from_millis(250);
+		let epoch = loop {
+			match exempt(read(&store.control_pool)).await {
+				Ok(epoch) => break epoch,
+				Err(Error::TransactionPending) => {
+					tokio::time::sleep(Duration::from_millis(250)).await;
+				}
+				Err(error) if error.is_transient_database() => {
+					tracing::warn!(%error, "retrying the visibility check after a transient database error");
+					tokio::time::sleep(delay).await;
+					delay = delay.saturating_mul(2).min(Duration::from_secs(2));
+				}
+				Err(error) => return Err(error),
+			}
+		};
+		let remembered = self.commit_epoch;
+		let was_stale = self
+			.update(|holder| {
+				holder.epoch = epoch;
+				holder.suspended = false;
+				holder.stale = false;
+			})
+			.unwrap_or(false);
+		self.commit_epoch = epoch;
+		if was_stale || epoch != remembered {
+			return Err(Error::StaleInference);
+		}
+		Ok(())
+	}
+}
+
+impl Drop for VisibilityEpoch {
+	fn drop(&mut self) {
+		let Some(task) = self.task else { return };
+		let mut units = units();
+		if let Some(holders) = units.get_mut(&task) {
+			holders.retain(|holder| holder.id != self.id);
+			if holders.is_empty() {
+				units.remove(&task);
+			}
+		}
+	}
+}
+
+/// Read the epoch in a short transaction on `pool` that tries the gate's
+/// shared lock, as every checked transaction does: a participant holding the
+/// exclusive lock, mid-commit, reads as pending, so a unit beginning or
+/// resuming waits for its commit rather than meeting it at its next
+/// transaction. Nothing is held once this returns.
+#[allow(clippy::disallowed_methods)] // The gate is Deployment-wide and reads no Tenant row.
+async fn read(pool: &crate::database::native::Pool) -> Result<i64> {
+	let mut tx = pool.connection().begin().await?;
+	let epoch = share_in(tx.as_mut()).await;
+	let _ = tx.rollback().await;
+	epoch?.ok_or(Error::TransactionPending)
+}

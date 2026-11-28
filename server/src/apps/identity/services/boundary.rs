@@ -6,8 +6,8 @@ use crate::{
 	authorization::{Authorization, identity::Actor},
 	config::{PROTOCOL_VERSION, same_secret},
 	dashboard_auth,
+	database::visibility::VisibilityEpoch,
 	federation::Federation,
-	transactions::gate::ReadLease,
 };
 use aidash_application::{
 	federation::inbound::{Inbound, Proof},
@@ -119,8 +119,7 @@ impl AccessBoundary {
 	}
 	/// [`Self::stops_work`] for a route that also starts work again, such as one
 	/// that resumes a Run. `starts_work` tells those requests, which wait at the
-	/// entrance like any new work, before the visibility lease begins: a wait
-	/// under the lease would keep one of the few visibility connections.
+	/// entrance like any new work, before starting their Visibility Epoch.
 	pub fn stops_work_unless(mut self, starts_work: fn(&Request) -> bool) -> Self {
 		self.entrance = Entrance::OpenUnlessStarting(starts_work);
 		self
@@ -215,9 +214,9 @@ impl Middleware for AccessBoundary {
 				return Ok(Response::new(reinhardt::StatusCode::TOO_MANY_REQUESTS)
 					.with_header("Retry-After", "1"));
 			}
-			// New work waits behind an Authority Change here, before it holds a
-			// visibility lease or anything else. A peer's request does not wait: it
-			// may be a call back from work this Node is running (ADR 0121).
+			// New work waits behind an Authority Change before starting its
+			// Visibility Epoch. A peer request may be a callback from work this
+			// Node is running, so it skips the wait (ADR 0121).
 			if self.entrance.waits(&request)
 				&& let Some(Actor::Subject(identity)) = actor.as_ref()
 			{
@@ -284,7 +283,7 @@ impl Middleware for AccessBoundary {
 					None
 				};
 			let _visibility = if self.visibility {
-				Some(ReadLease::begin(&runtime.store).await?)
+				Some(VisibilityEpoch::begin_for(&runtime.store, "http").await?)
 			} else {
 				None
 			};

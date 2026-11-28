@@ -118,7 +118,9 @@ worker:
   serviceAccount:
     annotations: {}
   existingSecret: ""
-  slots: 4
+  # An upper bound; Step Admission decides how many steps run at once from the
+  # Work pool (ADR 0153).
+  slots: 64
   replicas: 1
   resources:
     requests: { cpu: 100m, memory: 128Mi }

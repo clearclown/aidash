@@ -1,5 +1,7 @@
 # An Authority Change raises a flag, and new work checks it at its entrance
 
+Amended by ADR 0153 (2026-11-28): the `atomic_gate` writer tries an exclusive advisory lock for 5 s and then queues for it; once it queues, new transactions under a Visibility Epoch are refused as pending and retried until it gets the lock.
+
 Decided on 2026-11-07 (#768). An Authority Change returns only once nothing admitted under the old rules is still running (ADR 0010), so it waits on row locks that running work holds. A waiting `FOR UPDATE` does not stop new `FOR SHARE` requests, so while work overlaps the change never gets its turn. Now a change raises a flag for its Tenant, an exclusive advisory lock its transaction holds, and then waits on the row within a limit. New work holds no advisory lock. At its entrance it tests the flag with `pg_try_advisory_xact_lock_shared`, which answers false while a writer waits or holds. If so, it gives its connection back and tests again about every 200 ms. Code inside an open hold never tests.
 
 ## Considered Options

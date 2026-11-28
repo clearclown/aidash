@@ -50,7 +50,7 @@ Cargo fetching crates for the first build. It
    named `aidash-fte-<hex>-*`, removed on exit even after a failure;
 3. runs `manage migrate` and `manage memory-recovery init-if-missing` on a
    private recovery directory, then starts one Node in the `serve` role (HTTP
-   plus four worker slots that consume activation) with
+   plus worker slots that consume activation) with
    `AIDASH_ACTIVATION_BOOTSTRAP=true`, a random Deployment Administrator token and a random
    Cache Salt Key for Run inference;
 4. serves the scripted provider (`scripts/fixed_task_fixture.py`): the model at

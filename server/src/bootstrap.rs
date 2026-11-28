@@ -774,6 +774,19 @@ impl RuntimeTasks {
 				),
 			);
 		}
+		if worker_count > 0 {
+			let admission = &worker_runtime.store.step_admission;
+			let effective = worker_count.min(admission.steps());
+			tracing::info!(
+				worker_count,
+				effective,
+				work_pool = worker_runtime.store.pool.usage().max,
+				step_connections = admission.weight(),
+				"worker slots: {effective} steps run at once (Step Admission: {} Work connections at {} per step)",
+				worker_runtime.store.pool.usage().max,
+				admission.weight(),
+			);
+		}
 		for _ in 0..worker_count {
 			let harness = Harness {
 				federation: worker_runtime.clone(),
@@ -2768,7 +2781,7 @@ pub(crate) fn terminal_repository(
 pub(crate) fn worker_step(
 	federation: &Federation,
 	run: aidash_domain::Run,
-	visibility: crate::transactions::gate::ReadLease,
+	visibility: crate::database::visibility::VisibilityEpoch,
 ) -> Box<dyn aidash_application::ports::execution::worker::WorkerStep> {
 	Box::new(crate::apps::execution::repositories::worker::Step {
 		guard: None,

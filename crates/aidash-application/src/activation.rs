@@ -421,11 +421,11 @@ pub async fn publish(
 	if transport.disconnected() {
 		return Err(unavailable());
 	}
-	let mut visibility = repository.visibility().await?;
+	let visibility = repository.visibility().await?;
 	let token = Uuid::new_v4();
 	let rows = repository.publish_batch(token).await?;
-	// A broker acknowledgement never retains the ordinary-state visibility lock.
-	visibility.suspend().await?;
+	// Record broker acknowledgements outside the Visibility Epoch.
+	drop(visibility);
 	let count = rows.len();
 	let mut sends = futures_util::stream::iter(rows.into_iter().map(|row| async move {
 		if !transport
@@ -444,7 +444,6 @@ pub async fn publish(
 	while let Some(result) = sends.next().await {
 		backpressured |= !result?;
 	}
-	drop(visibility);
 	Ok(if backpressured {
 		Publication::Backpressured
 	} else {
@@ -452,7 +451,7 @@ pub async fn publish(
 	})
 }
 
-/// Retain visibility after committing responsibility until ACK and the worker step finish.
+/// Retain the Visibility Epoch from the responsibility commit through ACK and execution.
 pub struct DeliveryHandoff {
 	pub claimed: Option<(Box<Run>, Uuid, Box<dyn VisibilityScope>)>,
 	pub progressed: bool,

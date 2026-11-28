@@ -3,7 +3,7 @@ use crate::{Error, Result};
 
 const BUDGET_ENV: &str = "AIDASH_DATABASE_CONNECTION_BUDGET";
 const REPLICAS_ENV: &str = "AIDASH_DATABASE_CONNECTION_REPLICAS";
-// Twelve connections leave three Control, seven Work and two Recovery slots.
+// Twelve connections leave two Control, eight Work and two Recovery slots.
 const MINIMUM: u32 = 12;
 // Local/Compose keep the former process maximum: main and control (16 each),
 // restoration (4), scratch upload (5), and three worker/recovery pools (8 each).
@@ -41,12 +41,15 @@ impl Budget {
 				"{BUDGET_ENV} must be at least {MINIMUM} per process and {REPLICAS_ENV} must be positive",
 			)));
 		}
-		// A quarter isolates state transitions and advisory locks from data work.
-		let control = total / 4;
-		// Three fifths serve Tenant data, including requests, uploads and workers.
-		let work = (u64::from(total) * 60 / 100) as u32;
-		// The remaining 15%, including integer rounding, serves background recovery.
-		let recovery = total - control - work;
+		// An eighth isolates state transitions and advisory locks from data work.
+		// Nothing holds a Control connection through a unit of work any more,
+		// only for single short statements (ADR 0153).
+		let control = (total / 8).max(2);
+		// 15%, rounded up, serves background recovery.
+		let recovery = (total * 15).div_ceil(100);
+		// The rest serves Tenant data, including requests, uploads and worker
+		// steps, which are admitted against it (ADR 0153).
+		let work = total - control - recovery;
 		Ok(Self {
 			control,
 			work,
@@ -69,14 +72,14 @@ mod tests {
 		assert_eq!(
 			Budget::split(65, 4).unwrap(),
 			Budget {
-				control: 16,
-				work: 39,
+				control: 8,
+				work: 47,
 				recovery: 10,
 				replicas: 4
 			},
 		);
 		let minimum = Budget::split(12, 3).unwrap();
-		assert_eq!((minimum.control, minimum.work, minimum.recovery), (3, 7, 2));
+		assert_eq!((minimum.control, minimum.work, minimum.recovery), (2, 8, 2));
 		assert_eq!(minimum.planned_connections(), 36);
 		assert!(Budget::split(11, 3).is_err());
 	}

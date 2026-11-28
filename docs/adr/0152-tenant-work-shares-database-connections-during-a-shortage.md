@@ -1,5 +1,7 @@
 # Tenant work shares database connections during a shortage
 
+Amended by ADR 0153 (2026-11-28): the split is `max(2, total / 8)` Control, 15 % Recovery rounded up and the rest Work, and worker steps are admitted against the Work pool before they claim a Run.
+
 Decided on 2026-11-27 in the #1117 limits grilling (#1111). Each server or worker process opened a
 main pool of 16 connections, a control pool of 16, lazy pools of 4 and 5, two recovery pools of 8
 and a worker pool of 8, about 65 connections at rest. Knowledge search and federation recovery

@@ -40,7 +40,9 @@ pub struct DeploymentSettings {
 	#[setting(default = "30")]
 	#[validate(range(min = 3, max = 3600))]
 	pub lease_seconds: i32,
-	#[setting(default = "4")]
+	/// Worker slots: an upper bound. How many steps run at once is decided by
+	/// Step Admission against the Work pool (ADR 0153), and startup logs it.
+	#[setting(default = "64")]
 	#[validate(range(min = 0, max = 64))]
 	pub worker_count: usize,
 	#[setting(default = "true")]

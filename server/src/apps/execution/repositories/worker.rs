@@ -3,9 +3,9 @@ use super::{RecoveryRepository, store::run_state::FailureDelivery};
 use crate::{
 	Error as NativeError,
 	authorization::execution::{self, DeliveryGuard, Guard, GuardEntry},
+	database::visibility::VisibilityEpoch,
 	federation::{Federation, Home},
 	store::Store,
-	transactions::gate::ReadLease,
 };
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
@@ -59,13 +59,13 @@ impl WorkerLeases for Leases {
 		)
 	}
 	async fn control(&self, run: Uuid) -> Result<RunControl> {
-		self.store
-			.pool
-			.atomic(&claimed(), async |tx| {
-				super::super::models::Run::committed_control(tx, run).await
-			})
-			.await
-			.map_err(Into::into)
+		// A cancellation poll beside the step: it must not swallow the step's
+		// one Stale report (ADR 0153).
+		crate::database::visibility::exempt(self.store.pool.atomic(&claimed(), async |tx| {
+			super::super::models::Run::committed_control(tx, run).await
+		}))
+		.await
+		.map_err(Into::into)
 	}
 }
 
@@ -76,7 +76,7 @@ pub(crate) struct Step {
 	pub(crate) federation: Federation,
 	pub(crate) recovery: RecoveryRepository,
 	pub(crate) _active: crate::http::ActiveExecution,
-	pub(crate) visibility: ReadLease,
+	pub(crate) visibility: VisibilityEpoch,
 	/// The Run's Tenant, known once the step is admitted.
 	pub(crate) tenant: Option<String>,
 	pub(crate) offloaded: Vec<aidash_application::context::offload::JournalRange>,
@@ -189,9 +189,8 @@ impl WorkerStep for Step {
 			.map_err(Into::into)
 	}
 	async fn admit(&mut self) -> Result<Admission> {
-		// A new step is new work: it waits behind an Authority Change, giving up
-		// its visibility lease while it does (ADR 0121). A Run whose Tenant cannot
-		// be read goes on to `Guard::begin`, which meets the same failure itself.
+		// A new step waits behind an Authority Change and rechecks its Visibility
+		// Epoch (ADR 0121). If the Tenant read fails, `Guard::begin` checks it again.
 		if let Ok(tenant) = self.federation.store.run_tenant(self.run.id).await {
 			crate::database::authority_change::enter_releasing(
 				&self.federation.store,
@@ -287,7 +286,7 @@ struct Failure {
 	record: FailureDelivery,
 	federation: Federation,
 	token: Uuid,
-	_visibility: ReadLease,
+	_visibility: VisibilityEpoch,
 }
 #[async_trait]
 impl TerminalRepository for Terminal {
@@ -296,7 +295,8 @@ impl TerminalRepository for Terminal {
 		token: Uuid,
 		seconds: i32,
 	) -> Result<Option<Box<dyn FailureScope>>> {
-		let visibility = ReadLease::begin(&self.federation.store).await?;
+		let visibility =
+			VisibilityEpoch::begin_for(&self.federation.store, "failure_delivery").await?;
 		let Some(record) = self
 			.federation
 			.store

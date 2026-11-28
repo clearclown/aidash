@@ -1091,7 +1091,7 @@ impl<'a> Executor<'a> {
 			}
 			return blocked;
 		}
-		// Like inference, release visibility and authorization locks during I/O.
+		// Release the authority transaction and pause visibility checks during provider I/O.
 		if let Some(guard) = guard {
 			guard.suspend().await?;
 		}
@@ -1381,7 +1381,7 @@ impl<'a> Executor<'a> {
 		if !declares_plugins || run.context.plugin_tools.is_some() {
 			return Ok(());
 		}
-		// Like inference, release visibility and authorization locks during I/O.
+		// Release the authority transaction and pause visibility checks during plugin discovery.
 		if let Some(guard) = guard {
 			guard.suspend().await?;
 		}
@@ -2372,8 +2372,8 @@ impl<'a> Executor<'a> {
 					)
 					.await?;
 				// Race only inference, not replay-unsafe tools or durable transitions.
-				// Release node-wide visibility and authorization row locks while the
-				// provider waits; both boundaries are reacquired before accepting output.
+				// Release the authority transaction and pause visibility checks during inference.
+				// Recheck the Visibility Epoch and authority before accepting output.
 				if let Some(guard) = guard {
 					guard.suspend().await?;
 				}
@@ -3454,8 +3454,8 @@ connection: None,
 					}
 					let (invoked, note) = refusal_note::scoped(tool.invoke(run, call.arguments.clone(), &key)).await;
 					if (contract.behavior.authority_change || runner_file) && let Some(guard) = guard {
-						// The file tool reacquired authority to settle. Release it before
-						// the visibility gate so a waiting Authority Change can proceed.
+						// Release the file tool's settlement transaction before the
+						// visibility recheck, which can wait behind an Authority Change.
 						if runner_file {
 							guard.suspend().await?;
 						}

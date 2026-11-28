@@ -6,7 +6,7 @@ use crate::apps::knowledge::{
 		service::{self, Lease},
 	},
 };
-use crate::{Error, store::Store, transactions::gate::ReadLease};
+use crate::{Error, database::visibility::VisibilityEpoch, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{Result, ports::semantic::*};
 use aidash_domain::semantic::indexing::{IndexingEntry, IndexingPlan};
@@ -29,7 +29,7 @@ pub(crate) struct NativeIndexing {
 	pub store: Store,
 }
 struct Visibility {
-	_lease: ReadLease,
+	_visibility: VisibilityEpoch,
 }
 #[async_trait]
 impl SemanticVisibility for Visibility {}
@@ -78,7 +78,7 @@ impl SemanticIndexingRepository for NativeIndexing {
 	}
 	async fn begin_visibility(&self) -> Result<Box<dyn SemanticVisibility>> {
 		Ok(Box::new(Visibility {
-			_lease: ReadLease::begin(&self.store).await?,
+			_visibility: VisibilityEpoch::begin_for(&self.store, "indexing").await?,
 		}))
 	}
 	async fn due(&self) -> Result<Vec<Uuid>> {

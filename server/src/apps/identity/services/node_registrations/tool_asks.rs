@@ -12,6 +12,7 @@ use crate::apps::identity::serializers::tool_asks::{
 	ToolAskAnswerInput, ToolAskAnswered, ToolAskRecord, ToolAsks,
 };
 use crate::authorization::identity::Actor;
+use crate::database::visibility::VisibilityEpoch;
 use crate::{Error, Result};
 use aidash_domain::RunControlAction;
 use aidash_domain::federation::execution::admission::{Activation, RemoteExecutionControlState};
@@ -430,7 +431,7 @@ impl NodeRegistrations {
 				// transactions.
 				let _visibility = match choice {
 					AskChoice::RunOnly => None,
-					_ => Some(crate::transactions::gate::ReadLease::begin(&f.store).await?),
+					_ => Some(VisibilityEpoch::begin_for(&f.store, "registration").await?),
 				};
 				f.store
 					.pool
@@ -567,9 +568,9 @@ impl NodeRegistrations {
 			choice => {
 				let pattern = answered_pattern(&key, input.pattern.as_deref())?;
 				listed = Some(pattern.as_str().to_owned());
-				let _visibility = match choice {
+				let visibility = match choice {
 					AskChoice::RunOnly => None,
-					_ => Some(crate::transactions::gate::ReadLease::begin(&f.store).await?),
+					_ => Some(VisibilityEpoch::begin_for(&f.store, "registration").await?),
 				};
 				f.store
 					.pool
@@ -597,6 +598,9 @@ impl NodeRegistrations {
 						audit(tx, &by, tenant).await
 					})
 					.await?;
+				// The unit ends with the saved list: telling the Run is a unit of its
+				// own, so a commit after the save cannot fail it half-done (ADR 0153).
+				drop(visibility);
 				// The list is saved before the Run is told, so its next describe carries it.
 				aidash_application::authorization::home::resume_after_tool_answer(
 					&repository,

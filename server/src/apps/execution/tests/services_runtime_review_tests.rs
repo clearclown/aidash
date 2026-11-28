@@ -86,6 +86,7 @@ async fn interruption_store(
 		recovery_cursors: Default::default(),
 		tenancies: Default::default(),
 		tool_slots: aidash_application::ports::execution::ToolSlots::new(1),
+		step_admission: std::sync::Arc::new(crate::database::admission::StepAdmission::new(8, 1)),
 		cache_salt: None,
 		usage: std::sync::Arc::new(aidash_application::usage::NoUsage),
 		admission: std::sync::Arc::new(aidash_application::usage::AlwaysAdmit),
