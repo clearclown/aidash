@@ -262,7 +262,6 @@ async fn register_agent(c: &CoreFixture, version: &str, deferred: bool, memory: 
 			.push(json!({"kind":"memory","target":target("native-semantic-memory"),"narrow":{}}));
 	}
 	agent.config["remove_default"] = json!([]);
-	agent.config["max_steps"] = json!(80);
 	if deferred {
 		agent.config["exposure"] = json!({"version":"deferred@1","metadata_bytes":METADATA_BYTES,"schema_bytes":SCHEMA_BYTES,"skill_bytes":SKILL_BYTES});
 	}

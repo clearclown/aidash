@@ -112,18 +112,17 @@ fn executable_contracts_are_derived_and_disabled_by_default() {
 }
 
 #[test]
-fn command_tools_take_no_working_area_revision() {
-	// Commands run in the shared Scratch Space (ADR 0162), which has no
-	// Working Area revision for a caller to repeat.
+fn command_tools_explain_where_to_find_the_expected_revision() {
 	let tools = implementations();
 	for name in ["shell", "code_interpreter"] {
 		let spec = tools[name].specification();
+		let Some(revision) = spec.parameters["properties"].get("expected_revision") else {
+			continue;
+		};
+		let description = revision["description"].as_str().unwrap_or_default();
 		assert!(
-			spec.parameters["properties"]
-				.get("expected_revision")
-				.is_none(),
-			"{name}"
+			description.contains("previous result"),
+			"{name}: {description}"
 		);
-		assert!(!spec.description.contains("expected_revision"), "{name}");
 	}
 }

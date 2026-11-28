@@ -72,8 +72,6 @@ pub(super) async fn bind_agent(c: &mut CoreFixture, sources: &[(&str, Value)]) {
 		.as_array_mut()
 		.unwrap()
 		.extend(bindings);
-	// Each tool call of a scripted Run spends about ten worker steps.
-	agent.config["max_steps"] = json!(200);
 	let (status, saved) = request(&c.app, &c.token, "POST", "/api/registry", json!(agent)).await;
 	assert_eq!(status, 200, "{saved}");
 	let subject = agent_subject(c, "1.2.0");
