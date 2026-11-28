@@ -2,36 +2,7 @@
 // Model state of 0185: the two Preview columns and the BROWSER_HANDOVER kind.
 use reinhardt::db::migrations::prelude::*;
 
-fn kinds(handover: bool) -> Vec<ModelEnumValue> {
-	let mut values = vec![
-		"APPROVAL_REQUIRED",
-		"CONFIRMATION",
-		"INFORMATION_REQUEST",
-		"MCP_CONNECTION",
-		"MCP_ELICITATION",
-		"QUESTION",
-		"SETTING_REQUEST",
-	];
-	if handover {
-		values.insert(1, "BROWSER_HANDOVER");
-	}
-	values
-		.into_iter()
-		.map(|value| ModelEnumValue::String(value.into()))
-		.collect()
-}
-
-fn domain(handover: bool) -> Constraint {
-	Constraint::EnumDomain {
-		name: "human_requests_kind_model_enum_check".into(),
-		column: "kind".into(),
-		domain: FieldDomain::Enum {
-			repr: ModelEnumRepr::String,
-			values: kinds(handover),
-		},
-	}
-}
-
+// The migration source parser reads each constraint as a literal.
 pub(super) fn migration() -> Migration {
 	Migration::new("0186_handover_previews_state", "execution")
 		.add_dependency("execution", "0185_handover_previews")
@@ -54,10 +25,41 @@ pub(super) fn migration() -> Migration {
 		})
 		.add_operation(Operation::DropConstraintDefinition {
 			table: "human_requests".into(),
-			constraint: domain(false),
+			constraint: Constraint::EnumDomain {
+				name: "human_requests_kind_model_enum_check".into(),
+				column: "kind".into(),
+				domain: FieldDomain::Enum {
+					repr: ModelEnumRepr::String,
+					values: vec![
+						ModelEnumValue::String("APPROVAL_REQUIRED".into()),
+						ModelEnumValue::String("CONFIRMATION".into()),
+						ModelEnumValue::String("INFORMATION_REQUEST".into()),
+						ModelEnumValue::String("MCP_CONNECTION".into()),
+						ModelEnumValue::String("MCP_ELICITATION".into()),
+						ModelEnumValue::String("QUESTION".into()),
+						ModelEnumValue::String("SETTING_REQUEST".into()),
+					],
+				},
+			},
 		})
 		.add_operation(Operation::AddConstraintDefinition {
 			table: "human_requests".into(),
-			constraint: domain(true),
+			constraint: Constraint::EnumDomain {
+				name: "human_requests_kind_model_enum_check".into(),
+				column: "kind".into(),
+				domain: FieldDomain::Enum {
+					repr: ModelEnumRepr::String,
+					values: vec![
+						ModelEnumValue::String("APPROVAL_REQUIRED".into()),
+						ModelEnumValue::String("BROWSER_HANDOVER".into()),
+						ModelEnumValue::String("CONFIRMATION".into()),
+						ModelEnumValue::String("INFORMATION_REQUEST".into()),
+						ModelEnumValue::String("MCP_CONNECTION".into()),
+						ModelEnumValue::String("MCP_ELICITATION".into()),
+						ModelEnumValue::String("QUESTION".into()),
+						ModelEnumValue::String("SETTING_REQUEST".into()),
+					],
+				},
+			},
 		})
 }

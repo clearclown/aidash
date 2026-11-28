@@ -2,9 +2,8 @@
 // Browser Handover screens (ADR 0163): a Preview row of kind `handover` names
 // its human request and the Pod port the gateway forwards to, and the human
 // request kind list gains BROWSER_HANDOVER. 0186 records the model state.
+// The migration source parser reads constraint expressions as string literals.
 use reinhardt::db::migrations::prelude::*;
-
-const KINDS: &str = "'QUESTION','APPROVAL_REQUIRED','CONFIRMATION','INFORMATION_REQUEST','MCP_ELICITATION','MCP_CONNECTION','SETTING_REQUEST'";
 
 pub(super) fn migration() -> Migration {
 	Migration::new("0185_handover_previews", "execution")
@@ -57,14 +56,14 @@ pub(super) fn migration() -> Migration {
 			table: "human_requests".into(),
 			constraint: Constraint::Check {
 				name: "human_requests_kind_check".into(),
-				expression: format!("kind IN ({KINDS})"),
+				expression: "kind IN ('QUESTION','APPROVAL_REQUIRED','CONFIRMATION','INFORMATION_REQUEST','MCP_ELICITATION','MCP_CONNECTION','SETTING_REQUEST')".into(),
 			},
 		})
 		.add_operation(Operation::AddConstraintDefinition {
 			table: "human_requests".into(),
 			constraint: Constraint::Check {
 				name: "human_requests_kind_check".into(),
-				expression: format!("kind IN ({KINDS},'BROWSER_HANDOVER')"),
+				expression: "kind IN ('QUESTION','APPROVAL_REQUIRED','CONFIRMATION','INFORMATION_REQUEST','MCP_ELICITATION','MCP_CONNECTION','SETTING_REQUEST','BROWSER_HANDOVER')".into(),
 			},
 		})
 }

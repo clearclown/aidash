@@ -1,11 +1,14 @@
 // reinhardt-migration-source: 1
 // Saved Site Sign-ins (ADR 0164): metadata only, the values are in the Secret Store.
+// The physical reference and check stay database-only; 0126 records the ORM state,
+// following the 0045/0046 precedent.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
 	Migration::new("0124_site_signins", "identity")
 		.add_dependency("identity", "0117_oauth_client_provider")
 		.atomic(true)
+		.database_only(true)
 		.add_operation(Operation::CreateTable {
 			name: "site_signins".into(),
 			columns: vec![

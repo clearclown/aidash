@@ -208,6 +208,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0117_oauth_client_provider"),
 	("identity", "0124_site_signins"),
 	("identity", "0125_site_signins_rls"),
+	("identity", "0126_site_signins_state"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
 	("federation", "0030_threads"),
@@ -297,6 +298,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0117_oauth_client_provider"),
 	("identity", "0124_site_signins"),
 	("identity", "0125_site_signins_rls"),
+	("identity", "0126_site_signins_state"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
 	("federation", "0030_threads"),
@@ -423,7 +425,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		139
+		141
 	);
 	let tables = migrations
 		.iter()
@@ -813,6 +815,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("identity", "0117_oauth_client_provider"),
 			("identity", "0124_site_signins"),
 			("identity", "0125_site_signins_rls"),
+			("identity", "0126_site_signins_state"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("federation", "0030_threads"),
@@ -1004,7 +1007,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 	let generated = after
 		.iter()
 		.find(|migration| {
-			migration.app_label == "workspaces" && migration.name == "0068_content_probe"
+			migration.app_label == "workspaces" && migration.name == "0069_content_probe"
 		})
 		.unwrap();
 	assert_eq!(
@@ -1299,7 +1302,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		139
+		141
 	);
 }
 
@@ -1569,6 +1572,7 @@ async fn budget_notice_delivery_preserves_sent_windows_on_upgrade_and_rollback(
 			("identity", "0117_oauth_client_provider"),
 			("identity", "0124_site_signins"),
 			("identity", "0125_site_signins_rls"),
+			("identity", "0126_site_signins_state"),
 		])
 		.await;
 	fixture.tenant_root("notice-upgrade").await;
@@ -2586,6 +2590,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("identity", "0117_oauth_client_provider"),
 			("identity", "0124_site_signins"),
 			("identity", "0125_site_signins_rls"),
+			("identity", "0126_site_signins_state"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("federation", "0030_threads"),
@@ -5274,6 +5279,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0117_oauth_client_provider"),
 	("identity", "0124_site_signins"),
 	("identity", "0125_site_signins_rls"),
+	("identity", "0126_site_signins_state"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
 	("federation", "0030_threads"),
@@ -5880,6 +5886,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("identity", "0117_oauth_client_provider"),
 			("identity", "0124_site_signins"),
 			("identity", "0125_site_signins_rls"),
+			("identity", "0126_site_signins_state"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("federation", "0030_threads"),
@@ -5997,6 +6004,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("identity", "0117_oauth_client_provider"),
 			("identity", "0124_site_signins"),
 			("identity", "0125_site_signins_rls"),
+			("identity", "0126_site_signins_state"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("federation", "0030_threads"),
@@ -6122,6 +6130,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("identity", "0117_oauth_client_provider"),
 			("identity", "0124_site_signins"),
 			("identity", "0125_site_signins_rls"),
+			("identity", "0126_site_signins_state"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("federation", "0030_threads"),
@@ -7039,6 +7048,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("identity", "0117_oauth_client_provider"),
 			("identity", "0124_site_signins"),
 			("identity", "0125_site_signins_rls"),
+			("identity", "0126_site_signins_state"),
 			("execution", "0150_task_executions"),
 			("execution", "0151_task_executions_state"),
 			("execution", "0152_stint_leases"),
@@ -7243,6 +7253,7 @@ async fn default_member_policy_upgrade_preserves_authorization_history(
 			("identity", "0117_oauth_client_provider"),
 			("identity", "0124_site_signins"),
 			("identity", "0125_site_signins_rls"),
+			("identity", "0126_site_signins_state"),
 		])
 		.await;
 
@@ -7562,6 +7573,7 @@ async fn task_model_approval_migration_widens_only_within_the_tenant(
 			("identity", "0117_oauth_client_provider"),
 			("identity", "0124_site_signins"),
 			("identity", "0125_site_signins_rls"),
+			("identity", "0126_site_signins_state"),
 		])
 		.await;
 	for tenant in ["acme", "other"] {
