@@ -613,6 +613,18 @@ _Avoid_: snapshot, history, backup, pinned file
 The dashboard's display of one exact File version as a document rather than as bytes.
 _Avoid_: preview (unqualified), artifact preview, rendered file
 
+**Agent Browser**:
+A real browser an Agent drives inside its Scratch Space's Execution Pod, to work on Web pages for which no API exists. It reaches any public host, ends with its Run, and is not a boundary: other code in the same Execution Pod can use it.
+_Avoid_: browser session (a person's sign-in to Aidash), headless browser, Live preview (a person's view of a Web server)
+
+**Browser Handover**:
+A Run's wait while one person operates its Agent Browser on their own screen, typically to sign in, pass a second factor or solve a CAPTCHA. Only the person asked may see or operate it, and the Agent does not touch the browser until they finish or the wait ends.
+_Avoid_: takeover (a Duty's change of owner), remote desktop, Live preview
+
+**Saved Site Sign-in**:
+What a person's sign-in to one site leaves in the Agent Browser, kept per person and Tenant so that later Runs acting for that person, including Duties, stay signed in for as long as the site allows. It is never used for another person's Run or a Run delegated through Federation.
+_Avoid_: browser sign-in (signing in to Aidash), session cookie, Tenant Secret
+
 **Live preview**:
 A person's view, in their own browser, of a Web server that Sandboxed code runs in an Execution Pod. It belongs to the Run that started it and outlives that Run's completion only within its limits.
 _Avoid_: preview (unqualified), preview environment (an Environment), port forward, tunnel

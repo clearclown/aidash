@@ -30,6 +30,7 @@ pub mod research;
 pub mod route_refusal;
 pub mod safety_stop;
 pub mod scratch;
+pub mod site_signins;
 pub mod tenancy;
 pub mod tenant_secrets;
 pub mod usage;
