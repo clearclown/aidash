@@ -108,6 +108,26 @@ fn node_approval(tenant: &str, id: &str, version: &str, enabled: bool) -> Value 
 	json!({"node":aidash_domain::nodes::NodeName::derived(tenant),"entry":{"id":id,"version":version},"enabled":enabled,"expected_revision":0})
 }
 /// The versions list, with the approvals of the default Node of `tenant`.
+/// Every page of the versions list: system declarations alone fill the first.
+async fn all_versions(client: &APIClient, tenant: &str) -> Value {
+	let mut versions = Vec::new();
+	let mut offset = 0;
+	loop {
+		let page = assert_json(
+			client
+				.get(&format!("{}&offset={offset}", versions_path(tenant)))
+				.await
+				.unwrap(),
+			200,
+		);
+		versions.extend(page["versions"].as_array().unwrap().iter().cloned());
+		match page["next_offset"].as_u64() {
+			Some(next) => offset = next,
+			None => return json!({"versions": versions}),
+		}
+	}
+}
+
 fn versions_path(tenant: &str) -> String {
 	format!(
 		"/api/registry/versions?node={}",
@@ -650,9 +670,9 @@ async fn the_versions_list_decides_each_version_and_shows_agent_subjects_to_appr
 	let reader = credential(&fixture, "acme", "reader").await;
 	let member = credential(&fixture, "acme", "member").await;
 	// Act
-	let read = assert_json(reader.get(&versions_path("acme")).await.unwrap(), 200);
-	let approving = assert_json(member.get(&versions_path("acme")).await.unwrap(), 200);
-	let administered = assert_json(owner.get(&versions_path("acme")).await.unwrap(), 200);
+	let read = all_versions(&reader, "acme").await;
+	let approving = all_versions(&member, "acme").await;
+	let administered = all_versions(&owner, "acme").await;
 	// Assert
 	let find = |page: &Value, id: &str| {
 		page["versions"]

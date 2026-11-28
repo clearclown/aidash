@@ -526,11 +526,12 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 			*entry
 		);
 	}
-	for operation in [
-		"subnode_task",
-		"memory_mutate",
-		"workspace_message",
-		"workspace_search",
+	// The Scratch Space file declarations moved these past 1.1.0 (#1020).
+	for (operation, version) in [
+		("subnode_task", "1.2.0"),
+		("memory_mutate", "1.1.0"),
+		("workspace_message", "1.2.0"),
+		("workspace_search", "1.2.0"),
 	] {
 		let current = QualifiedRef::builtin("aidash://node", operation);
 		assert_eq!(
@@ -539,7 +540,7 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 				.await
 				.unwrap()
 				.version,
-			"1.1.0"
+			version
 		);
 	}
 }
