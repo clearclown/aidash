@@ -87,7 +87,11 @@ fn context(
 	let settings = pod_settings(space, tenant, policy, image)?;
 	let authority = ScratchAuthority::new(store.clone(), policy.clone());
 	let credential = authority.credential(tenant, space.id, run)?;
-	let browser_credential = authority.browser_credential(tenant, space.id, run)?;
+	// Only the Agent Browser needs it; without one, browser tools refuse and every other Pod
+	// use goes on (ADR 0163).
+	let browser_credential = authority
+		.browser_credential(tenant, space.id, run)
+		.unwrap_or_default();
 	let runtime: Arc<dyn ExecutionPodRuntime> =
 		Arc::new(crate::bootstrap::operation_runner(store)?);
 	Ok(PodContext {

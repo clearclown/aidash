@@ -58,6 +58,7 @@ const ERROR_KEYS: Record<string, string> = {
   BROWSER_HANDOVER_ANSWERED: "handoverAnswered",
   BROWSER_HANDOVER_EXPIRED: "handoverExpired",
   BROWSER_UNAVAILABLE: "handoverBrowserUnavailable",
+  RUNTIME_UNAVAILABLE: "handoverBrowserUnavailable",
   PREVIEW_UNAVAILABLE: "handoverPreviewUnavailable",
 };
 

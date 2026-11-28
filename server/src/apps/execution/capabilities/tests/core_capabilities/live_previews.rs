@@ -636,7 +636,8 @@ async fn a_handover_screen_opens_only_for_the_root_person_while_the_request_is_o
 	assert_eq!(status, 403, "another member is refused: {body}");
 	let (status, body) = request(&c.app, &c.token, "POST", &path(open), Value::Null).await;
 	assert_eq!(status, 409, "{body}");
-	assert_eq!(body["error"]["code"], "PREVIEW_UNAVAILABLE");
+	// The fixture runs no Runner, so the Pod address cannot be found.
+	assert_eq!(body["error"]["code"], "RUNTIME_UNAVAILABLE");
 
 	let (status, body) =
 		request(&c.app, &c.token, "POST", &path(Uuid::new_v4()), Value::Null).await;
