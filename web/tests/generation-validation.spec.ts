@@ -199,7 +199,6 @@ for (const context of [
         template: {
           config: {
             instructions: context.accepted ? "" : "Use this context.",
-            schema_version: 1,
             remove_default: context.accepted
               ? []
               : ["skill_list", "skill_load", "skill_read"],

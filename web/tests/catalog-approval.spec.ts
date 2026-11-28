@@ -134,7 +134,7 @@ for (const locale of ["en-US", "ja-JP"] as const) {
       (value) => localStorage.setItem("aidash-locale", value),
       locale,
     );
-    for (const view of ["registry", "agents", "clusters"]) {
+    for (const view of ["registry", "agents"]) {
       await page.goto(`/settings?view=${view}`);
       await expect(
         page.getByRole("status").filter({

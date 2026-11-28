@@ -316,7 +316,7 @@ def entity(kind, identifier, config, capability="web.search"):
         "name": {"en": identifier.replace("-", " ").title(), "ja": {"coordinator": "調査コーディネーター", "researcher": "調査エージェント"}.get(identifier, identifier)},
         "description": {"en": "Golden path protocol fixture", "ja": "受入試験用のプロトコルフィクスチャ"},
         "capabilities": [capability], "tags": ["acceptance"], "languages": ["ja", "en"],
-        "skills": [], "schema": {}, "config": config,
+        "schema": {}, "config": config,
     }
 
 
@@ -995,9 +995,8 @@ def main():
         tool["schema"] = {"type": "object", "required": ["topic"], "properties": {"topic": {"type": "string"}}, "additionalProperties": False}
         register(base_a, [
             model, tool,
-            entity("agent", "coordinator", {"model": {"id": "fixture-model", "version": "1.0.0"}, "instructions": "Discover researchers, decompose the goal, delegate, wait and synthesize.", "bindings": [], "remove_default": [], "max_steps": 128}, capability="task.coordinate"),
-            entity("cluster", "research-cluster", {"coordinator": {"id": "coordinator", "version": "1.0.0"}}),
-            entity("agent", "researcher", {"model": {"id": "fixture-model", "version": "1.0.0"}, "instructions": "Research one framework and publish your findings.", "bindings": [tool_binding(node_a, "research-http")], "remove_default": [], "max_steps": 64}),
+            entity("agent", "coordinator", {"model": {"id": "fixture-model", "version": "1.0.0"}, "instructions": "Discover researchers, decompose the goal, delegate, wait and synthesize.", "bindings": [], "remove_default": []}, capability="task.coordinate"),
+            entity("agent", "researcher", {"model": {"id": "fixture-model", "version": "1.0.0"}, "instructions": "Research one framework and publish your findings.", "bindings": [tool_binding(node_a, "research-http")], "remove_default": []}),
         ])
         register(base_b, [model])
         discovered = api_request(base_a, "/api/discover", {"capability": "web.search", "language": "ja"}, token=tokens[base_a])
@@ -1020,7 +1019,7 @@ def main():
         if args.dashboard:
             created = json.loads(subprocess.check_output(["node", "web/scripts/start-goal.mjs"], cwd=ROOT, text=True, env={**os.environ, "AIDASH_E2E_URL": base_a, "AIDASH_E2E_TOKEN": tokens[base_a], "AIDASH_E2E_TENANT": tenant_a, "AIDASH_E2E_SUBJECT": "alice"}))
         else:
-            created = api_request(base_a, "/api/threads", {"title": "Rustフレームワークの競合調査", "request": "Rust製Webフレームワークについて競合調査して", "target": {"id": "research-cluster", "version": "1.0.0"}, "target_kind": "cluster"}, token=tokens[base_a])
+            created = api_request(base_a, "/api/threads", {"title": "Rustフレームワークの競合調査", "request": "Rust製Webフレームワークについて競合調査して", "target": {"id": "coordinator", "version": "1.0.0"}, "target_kind": "agent"}, token=tokens[base_a])
         thread = created["id"]
         # Reaching Actix takes the coordinator's delegation and the Axum
         # researcher's whole Run first, each step authorized for a Tenant

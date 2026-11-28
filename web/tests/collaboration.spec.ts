@@ -3090,26 +3090,6 @@ for (const locale of ["en-US", "ja-JP"] as const) {
       .toBeLessThanOrEqual(1);
   });
 
-  test(`conversation header warns about an expired Scratch Space in ${locale}`, async ({
-    page,
-  }) => {
-    await setup(page, { subject: true, locale });
-    await page.route(`**${boundSpace}`, (route) =>
-      route.fulfill({ json: { ...namedSpace, expired: true } }),
-    );
-    await page.goto("/collaboration?channel=thread-one");
-    await expect(
-      page.getByRole("link", { name: "Tabechao build", exact: true }),
-    ).toBeVisible();
-    await expect(
-      page.getByText(
-        ja
-          ? "期限切れ。次の実行時に内容が消去されます"
-          : "Expired; contents will be cleared on the next Run",
-      ),
-    ).toBeVisible();
-  });
-
   test(`conversation header follows its Scratch Space as the event stream reports changes in ${locale}`, async ({
     page,
   }) => {
@@ -3134,16 +3114,8 @@ for (const locale of ["en-US", "ja-JP"] as const) {
     await expect(
       page.getByRole("link", { name: "Tabechao build", exact: true }),
     ).toBeVisible();
-    const expired = page.getByText(
-      ja
-        ? "期限切れ。次の実行時に内容が消去されます"
-        : "Expired; contents will be cleared on the next Run",
-    );
-    await expect(expired).toHaveCount(0);
-    // The space expires; the warning appears without a reload.
-    current = { status: 200, body: { ...namedSpace, expired: true } };
-    await expect(expired).toBeVisible();
-    // Another member deletes it; the name gives way to the unavailable label.
+    // Another member deletes it; the name gives way to the unavailable label
+    // without a reload.
     current = { status: 404, body: { error: "gone" } };
     await expect(
       page.getByText(
@@ -3220,7 +3192,6 @@ for (const locale of ["en-US", "ja-JP"] as const) {
       wipe_generation: 0,
       created_at: "2026-01-01T00:00:00Z",
       last_used_at: "2026-01-01T00:00:00Z",
-      expired: true,
       settings: {
         capacity_bytes: 1073741824,
         idle_expiry_days: 14,
@@ -3252,8 +3223,10 @@ for (const locale of ["en-US", "ja-JP"] as const) {
           },
         });
       if (url.pathname.endsWith("/clear")) {
-        cleared++;
-        return route.fulfill({ status: 204 });
+        // The first request asks which Tasks are running; only the
+        // confirmed one clears the Scratch Space.
+        if (route.request().postDataJSON()?.confirmed_tasks) cleared++;
+        return route.fulfill({ json: { running_tasks: [] } });
       }
       if (route.request().method() === "DELETE") {
         deleted++;
@@ -3282,11 +3255,10 @@ for (const locale of ["en-US", "ja-JP"] as const) {
       })
       .click();
     await expect(
-      page.getByText(
-        ja
-          ? "期限切れ。次の実行時に内容が消去されます"
-          : "Expired; contents will be cleared on the next Run",
-      ),
+      page.getByRole("button", {
+        name: ja ? "スクラッチスペースを消去" : "Clear Scratch Space",
+        exact: true,
+      }),
     ).toBeVisible();
     page.once("dialog", (dialog) => dialog.dismiss());
     await page

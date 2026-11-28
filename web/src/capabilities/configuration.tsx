@@ -92,7 +92,7 @@ export function OriginalReferences({
     refetchInterval: 2000,
     retry: false,
   });
-  const references = query.data?.pages.flatMap((p) => p.items) ?? [];
+  const references = query.data?.pages.flatMap((p) => p.items ?? []) ?? [];
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const generation = useRef(0);

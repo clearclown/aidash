@@ -199,7 +199,7 @@ async function core(page: Page) {
   return { ...fixture, calls };
 }
 
-test("Binding setup saves explicit Sources, Memory and Host packages in a new immutable version", async ({
+test("Binding setup saves explicit Sources and Host packages in a new immutable version", async ({
   page,
 }, info) => {
   const { errors } = await core(page);
@@ -242,6 +242,12 @@ test("Binding setup saves explicit Sources, Memory and Host packages in a new im
       config.getByRole("checkbox", { name: operation, exact: true }),
     ).toBeVisible();
   }
+  // Memory is built in (#1022), so the picker offers no memory definition.
+  await expect(
+    config
+      .getByLabel("Item to add")
+      .locator('option[value="memory:conversation-memory@1.0.0"]'),
+  ).toHaveCount(0);
   await expect(
     config.getByText("bundle: aidash://home/approved-shell@1.0.0", {
       exact: true,
@@ -249,7 +255,6 @@ test("Binding setup saves explicit Sources, Memory and Host packages in a new im
   ).toHaveCount(0);
   for (const target of [
     "source:skill-source@1.0.0",
-    "memory:conversation-memory@1.0.0",
     "bundle:approved-shell@1.0.0",
   ]) {
     await config.getByLabel("Item to add").selectOption(target);
@@ -280,15 +285,6 @@ test("Binding setup saves explicit Sources, Memory and Host packages in a new im
         target: {
           registry_deployment: "aidash://home",
           id: "skill-source",
-          version: "1.0.0",
-        },
-        narrow: {},
-      },
-      {
-        kind: "memory",
-        target: {
-          registry_deployment: "aidash://home",
-          id: "conversation-memory",
           version: "1.0.0",
         },
         narrow: {},
@@ -325,7 +321,7 @@ test("Binding setup saves explicit Sources, Memory and Host packages in a new im
   await expect(config.getByRole("status")).toHaveText(
     "Saved 1.2.0. It becomes available after catalog approval.",
   );
-  expect(saved?.bindings).toHaveLength(2);
+  expect(saved?.bindings).toHaveLength(1);
   await page.screenshot({
     path: info.outputPath("binding-setup.png"),
     fullPage: true,

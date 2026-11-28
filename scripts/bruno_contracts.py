@@ -1539,7 +1539,8 @@ def render():
                 checks += 'expect(res.getBody().items).to.be.an("array");expect(res.getBody().next_cursor).to.equal(null);'
         label = "Application read preserves the typed response contract"
         # Authority is checked before disclosing missing resources on these routes.
-        # Sources: identity remote/graph, generation reads, capability run_access,
+        # Sources: identity remote/graph, generation reads, capability run_access (the
+        # Execution Scope and command output downloads),
         # Marketplace subject dispatch, the Tenant Registry (ADR 0029) and workbench
         # inspection of a Tenant's version. Deployment Administrator credentials cannot
         # replace a subject or browser-bound graph grant.
@@ -1551,7 +1552,8 @@ def render():
             "remote-semantic-execution-provenance",
             "remote_execution_list",
             "federated_graph_peers",
-            "execution_working_area",
+            "execution_scope",
+            "command_output_download",
             "core_outbound_history",
             "core_operation_history",
             "generation-usage",

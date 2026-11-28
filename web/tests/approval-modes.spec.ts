@@ -955,7 +955,7 @@ test("a refused approval says what refused it, and why Auto blocked it", async (
     "Blocked by Auto: goes beyond your request",
     "Blocked by Auto: driven by content the Run read",
     "Blocked by Auto: contradicts a boundary you stated",
-    "Blocked by Auto: the Decider was unavailable",
+    "Blocked by Auto: the approval judge was unavailable",
   ];
   await expect(cards).toHaveCount(texts.length);
   for (const [index, text] of texts.entries())
@@ -1120,7 +1120,6 @@ test("a Tenant Administrator with approval.read sees a member's mode and rules, 
 });
 
 const everyMode: Mode[] = ["manual", "auto", "dont_ask", "bypass"];
-const BUILT_IN_KEY = `${BUILT_IN.id}@${BUILT_IN.version}`;
 
 const decider = (id: string, version = "1.0.0", hook = "approval") => ({
   id,
@@ -1146,30 +1145,24 @@ const decider = (id: string, version = "1.0.0", hook = "approval") => ({
   },
 });
 
-test("a mode held back by the approval Decider says so and links to its Catalog Approval", async ({
-  page,
-}) => {
+test("a mode held back by the approval judge says so", async ({ page }) => {
   await setup(page, { subject: true });
   await approvals(page, { allowed: everyMode, auto: "decider_unapproved" });
   await page.goto("/settings?view=approvals");
 
   await expect(radio(page, "Auto")).toBeDisabled();
   await expect(radio(page, "Auto")).toHaveAccessibleDescription(
-    new RegExp(
-      `\\(${BUILT_IN_KEY.replaceAll(".", "\\.")}\\) has no Catalog Approval on this Node`,
-    ),
+    /The approval judge is unavailable\./,
   );
+  // The built-in judge has no Catalog Approval to review.
   await expect(
-    page.getByRole("link", { name: "Review its Catalog Approval" }),
-  ).toHaveAttribute(
-    "href",
-    `/settings?view=registry&focus=${encodeURIComponent(BUILT_IN_KEY)}`,
-  );
+    page.getByRole("link", { name: /Catalog Approval/ }),
+  ).toHaveCount(0);
   // The policy's own wording is kept for the policy.
   await expect(radio(page, "Manual")).toBeEnabled();
 });
 
-test("Auto without a registered approval Decider says it is not registered", async ({
+test("Auto without the approval judge says it is unavailable", async ({
   page,
 }) => {
   await setup(page, { subject: true });
@@ -1178,11 +1171,8 @@ test("Auto without a registered approval Decider says it is not registered", asy
 
   await expect(radio(page, "Auto")).toBeDisabled();
   await expect(radio(page, "Auto")).toHaveAccessibleDescription(
-    /is not registered as an approval Decider/,
+    /The approval judge is unavailable\./,
   );
-  await expect(
-    page.getByRole("link", { name: "Review its Catalog Approval" }),
-  ).toHaveCount(0);
 });
 
 test("Bypass explains that its risk is accepted when first chosen as the default", async ({
@@ -1209,13 +1199,10 @@ test("the Settings reasons read in Japanese", async ({ page }) => {
 
   await expect(
     page.getByRole("radio", { name: "Auto", exact: true }),
-  ).toHaveAccessibleDescription(/Catalog Approval を受けていません/);
+  ).toHaveAccessibleDescription(/承認判定を利用できません/);
   await expect(
     page.getByRole("radio", { name: "Bypass", exact: true }),
   ).toHaveAccessibleDescription(/初めて既定のモードとして選ぶとき/);
-  await expect(
-    page.getByRole("link", { name: "Catalog Approval を確認する" }),
-  ).toBeVisible();
 });
 
 test("the Thread switcher names why Auto and Bypass cannot be chosen", async ({
@@ -1227,42 +1214,22 @@ test("the Thread switcher names why Auto and Bypass cannot be chosen", async ({
 
   await expect(mode.locator("option[value=auto]")).toBeDisabled();
   await expect(mode.locator("option[value=auto]")).toHaveText(
-    "Auto (Decider not approved)",
+    "Auto (approval judge unavailable)",
   );
   await expect(mode.locator("option[value=bypass]")).toHaveText(
     "Bypass (choose it as default first)",
   );
 });
 
-test("the Thread switcher says when no approval Decider is registered", async ({
+test("the Thread switcher says when the approval judge is unavailable", async ({
   page,
 }) => {
   await setup(page, { subject: true });
   await approvals(page, { allowed: everyMode, auto: "no_decider" });
   const mode = await openThread(page);
   await expect(mode.locator("option[value=auto]")).toHaveText(
-    "Auto (no approval Decider)",
+    "Auto (approval judge unavailable)",
   );
-});
-
-test("the link opens the Catalog Approval of the Tenant's approval Decider", async ({
-  page,
-}) => {
-  await setup(page, { subject: true });
-  await routeRegistryVersions(page, () => [
-    registryVersion(decider(BUILT_IN.id), { approval: null, history: [] }),
-    registryVersion(decider("tenant.judge")),
-  ]);
-  await approvals(page, { allowed: everyMode, auto: "decider_unapproved" });
-  await page.goto("/settings?view=approvals");
-
-  await page.getByRole("link", { name: "Review its Catalog Approval" }).click();
-  await expect(page).toHaveURL(/\/settings\?view=registry&focus=/);
-  const section = page.getByRole("region", { name: "Catalog Approval" });
-  await expect(section).toBeVisible();
-  await expect(section).toContainText("Not approved");
-  await expect(section).toContainText("typesafe/jev-1.14");
-  await expect(section).toContainText("cloudflare, deepinfra");
 });
 
 test("a focus that names no version opens nothing", async ({ page }) => {
@@ -1275,113 +1242,7 @@ test("a focus that names no version opens nothing", async ({ page }) => {
   await expect(page.getByRole("dialog")).toHaveCount(0);
 });
 
-const panelOf = (page: Page, title: string) =>
-  page.locator("section.panel").filter({
-    has: page.getByRole("heading", { name: title, exact: true }),
-  });
-
-async function deciderPanel(
-  page: Page,
-  actions: string[],
-  options: Parameters<typeof approvals>[1] = {},
-) {
-  const errors = (await setup(page, { subject: true, tenantActions: actions }))
-    .errors;
-  await routeRegistryVersions(page, () => [
-    registryVersion(decider(BUILT_IN.id), { approval: null, history: [] }),
-    registryVersion(decider("tenant.judge")),
-    registryVersion(decider("tenant.compaction", "1.0.0", "compaction")),
-  ]);
-  const { calls } = await approvals(page, options);
-  await page.goto("/trust?view=authorization");
-  const panel = panelOf(page, "Approval Decider");
-  return { panel, calls, errors };
-}
-
-test("Tenant administration shows the chosen Decider, its approval and where it sends Run state", async ({
-  page,
-}) => {
-  const { panel, errors } = await deciderPanel(page, ["registry.create"], {
-    auto: "decider_unapproved",
-  });
-  await expect(panel).toContainText(BUILT_IN_KEY);
-  await expect(panel).toContainText(
-    "Built-in, used until the Tenant names another",
-  );
-  await expect(panel).toContainText("Not approved, so Auto is unavailable");
-  await expect(panel).toContainText("typesafe");
-  await expect(panel).toContainText("cloudflare, deepinfra");
-  await expect(
-    panel.getByRole("link", { name: "Review its Catalog Approval" }),
-  ).toBeVisible();
-  // Without tenant.update the choice is read only.
-  await expect(panel.getByRole("combobox")).toHaveCount(0);
-  expect(errors).toEqual([]);
-});
-
-test("a holder of tenant.update chooses a Decider of hook approval or resets to the built-in", async ({
-  page,
-}) => {
-  const { panel, calls } = await deciderPanel(page, ["tenant.update"], {
-    approvedDeciders: ["tenant.judge@1.0.0"],
-  });
-  const select = panel.getByRole("combobox", {
-    name: "Approval Decider for Auto",
-  });
-  await expect(select).toHaveValue("");
-  // Only the Tenant's own Deciders of hook approval are offered.
-  await expect(select.locator("option")).toHaveText([
-    "Built-in",
-    "Judge · tenant.judge@1.0.0",
-  ]);
-
-  await select.selectOption("tenant.judge@1.0.0");
-  await expect(panel).toContainText("Chosen by this Tenant");
-  await expect(panel).toContainText("tenant.judge@1.0.0");
-  await expect(panel).toContainText("Approved");
-  await expect(select).toHaveValue("tenant.judge@1.0.0");
-  expect(calls.deciders).toEqual([
-    { expected_revision: 0, decider: { id: "tenant.judge", version: "1.0.0" } },
-  ]);
-
-  await select.selectOption("");
-  await expect(panel).toContainText(
-    "Built-in, used until the Tenant names another",
-  );
-  expect(calls.deciders.at(-1)).toEqual({
-    expected_revision: 1,
-    decider: null,
-  });
-});
-
-test("a Decider the Registry does not hold as an approval Decider says Auto is unavailable", async ({
-  page,
-}) => {
-  const { panel } = await deciderPanel(page, ["registry.create"], {
-    auto: "no_decider",
-  });
-  await expect(panel).toContainText(
-    "The Registry holds no Decider of hook approval under this name",
-  );
-  await expect(panel.getByRole("link")).toHaveCount(0);
-});
-
-test("the Approval Decider panel reads in Japanese", async ({ page }) => {
-  await setup(page, {
-    subject: true,
-    locale: "ja-JP",
-    tenantActions: ["tenant.update"],
-  });
-  await approvals(page, { auto: "decider_unapproved" });
-  await page.goto("/trust?view=authorization");
-  const panel = panelOf(page, "承認 Decider");
-  await expect(panel).toContainText("未承認のため、Auto は利用できません");
-  await expect(
-    panel.getByRole("combobox", { name: "Auto の承認 Decider" }),
-  ).toBeVisible();
-});
-
-test("Approval Mode and Decider availability follow the selected Node", async ({
+test("Approval Mode availability follows the selected Node", async ({
   page,
 }) => {
   const { errors } = await setup(page, {
@@ -1492,12 +1353,11 @@ test("Approval Mode and Decider availability follow the selected Node", async ({
   }
   await expect(radio(page, "Auto")).toBeDisabled();
   await expect(radio(page, "Auto")).toHaveAccessibleDescription(
-    /has no Catalog Approval/,
+    /The approval judge is unavailable\./,
   );
   await radio(page, "Don't ask").click();
   await expect(radio(page, "Don't ask")).toBeChecked();
   expect(requests).toContain(`PUT:preferences:${sibling}`);
-  expect(requests).toContain(`GET:decider:${sibling}`);
   expect(calls.preferences).toHaveLength(1);
   const deadline = deadlinePanel(page);
   await deadline.getByRole("spinbutton", { name: "Duration" }).fill("10");
@@ -1508,22 +1368,5 @@ test("Approval Mode and Decider availability follow the selected Node", async ({
     requests.filter((value) => value === `PUT:preferences:${sibling}`),
   ).toHaveLength(2);
 
-  await page.goto("/trust?view=authorization");
-  const panel = panelOf(page, "Approval Decider");
-  await expect(panel).toContainText("Not approved, so Auto is unavailable");
-  await panel
-    .getByRole("combobox", { name: "Approval Decider for Auto" })
-    .selectOption("tenant.judge@1.0.0");
-  await expect(panel).toContainText("Chosen by this Tenant");
-  await expect(panel).toContainText("Not approved, so Auto is unavailable");
-  expect(requests).toContain(`PUT:decider:${sibling}`);
-  await selectNode(defaultNode.name, "trust");
-  await expect(panel).not.toContainText("Not approved, so Auto is unavailable");
-  await expect(panel).toContainText("Chosen by this Tenant");
-  await expect
-    .poll(() => requests)
-    .toContain(`GET:decider:${defaultNode.name}`);
-  await selectNode(sibling, "trust");
-  await expect(panel).toContainText("Not approved, so Auto is unavailable");
   expect(errors).toEqual([]);
 });

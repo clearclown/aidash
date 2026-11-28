@@ -274,41 +274,6 @@ test("agent tool uses fixed task arguments", async ({ page }) => {
   });
 });
 
-test("cluster chooses an exact agent version", async ({ page }) => {
-  const dialog = page.getByRole("dialog");
-  await dialog.getByLabel("Entity type").selectOption("cluster");
-  await dialog
-    .getByLabel("Coordinator agent")
-    .selectOption("coordinator@2.0.0");
-  const posted = page.waitForRequest(
-    (request) =>
-      request.url().endsWith("/api/registry") && request.method() === "POST",
-  );
-  await dialog
-    .getByRole("button", { name: "Register entity", exact: true })
-    .click();
-  expect((await posted).postDataJSON().config).toEqual({
-    coordinator: { id: "coordinator", version: "2.0.0" },
-  });
-});
-
-test("context sources are explicit immutable definitions", async ({ page }) => {
-  const dialog = page.getByRole("dialog");
-  await dialog.getByLabel("Entity type").selectOption("memory");
-  await dialog.getByLabel("Context source").selectOption("conversation_memory");
-  const posted = page.waitForRequest(
-    (request) =>
-      request.url().endsWith("/api/registry") && request.method() === "POST",
-  );
-  await dialog
-    .getByRole("button", { name: "Register entity", exact: true })
-    .click();
-  expect((await posted).postDataJSON().config).toEqual({
-    schema_version: 1,
-    source: { adapter: "conversation_memory" },
-  });
-});
-
 test("MCP settings and nested arguments serialize without JSON input", async ({
   page,
 }, testInfo) => {
@@ -826,12 +791,6 @@ test("source declarations preserve exact tools and prevent mandatory Home filter
   await expect(
     dialog.getByLabel("Pin policy").locator('option[value="on_demand"]'),
   ).toBeDisabled();
-  await dialog.getByLabel("Pin policy").selectOption("scored");
-  await expect(
-    dialog.getByLabel("Selection mode").locator('option[value="enforce"]'),
-  ).toBeDisabled();
-  await expect(dialog.getByLabel("Selection mode")).toHaveValue("shadow");
-  await dialog.getByLabel("Pin policy").selectOption("always");
   await dialog
     .getByLabel("Query policy")
     .selectOption("accepted-inputs-first@1");
@@ -865,75 +824,5 @@ test("source declarations preserve exact tools and prevent mandatory Home filter
     query: "accepted-inputs-first@1",
     volatility: "step",
     required_home: true,
-  });
-});
-
-test("ordinary Agents can bind the exact context-selection Decider", async ({
-  page,
-}) => {
-  const dialog = page.getByRole("dialog");
-  await dialog.getByLabel("Entity type").selectOption("agent");
-  await dialog
-    .getByLabel("Model", { exact: true })
-    .selectOption("fixture-model@1.0.0");
-  await dialog
-    .getByLabel("Additional instructions (optional)")
-    .fill("Select relevant context for the task.");
-  await expect(
-    dialog
-      .getByLabel("Item to add")
-      .locator('option[value="decider:source-selector@2.0.0"]'),
-  ).toHaveCount(1);
-  await dialog
-    .getByLabel("Item to add")
-    .selectOption("decider:source-selector@2.0.0");
-  await dialog
-    .getByRole("button", { name: "Add to this Agent", exact: true })
-    .click();
-  await dialog
-    .getByLabel("Description", { exact: true })
-    .fill("Agent with scored context");
-  const posted = page.waitForRequest(
-    (request) =>
-      request.url().endsWith("/api/registry") && request.method() === "POST",
-  );
-  await dialog
-    .getByRole("button", { name: "Register entity", exact: true })
-    .click();
-  expect((await posted).postDataJSON().config.bindings).toContainEqual({
-    kind: "decider",
-    target: {
-      registry_deployment: "aidash://test",
-      id: "source-selector",
-      version: "2.0.0",
-    },
-    narrow: {},
-  });
-});
-
-test("new observation Deciders pin their own contract and remain Shadow", async ({
-  page,
-}) => {
-  const dialog = page.getByRole("dialog");
-  await dialog.getByLabel("Entity type").selectOption("decider");
-  await dialog.getByLabel("Decision hook").selectOption("approval_observation");
-  await expect(dialog.locator('[name="decider_mode"]')).toHaveValue("shadow");
-  await expect(dialog.locator('[name="decider_mode"]')).toBeDisabled();
-  await dialog.getByLabel("Jev Route threshold").fill("0.2");
-  const posted = page.waitForRequest(
-    (request) =>
-      request.url().endsWith("/api/registry") && request.method() === "POST",
-  );
-  await dialog
-    .getByRole("button", { name: "Register entity", exact: true })
-    .click();
-  expect((await posted).postDataJSON().config).toMatchObject({
-    hook: "approval_observation",
-    mode: "shadow",
-    builder: "aidash.approval-observation/1",
-    option_source: "pending_action/1",
-    rule: "approval.observe/1",
-    state_retention: { enabled: false },
-    routes: [{ threshold: "3fc999999999999a" }],
   });
 });

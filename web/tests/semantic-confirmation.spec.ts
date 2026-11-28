@@ -1,7 +1,9 @@
 import { expect, test } from "@playwright/test";
 import { setup } from "./collaboration-fixture";
 
-for (const action of ["deletes", "recomputes"] as const) {
+// A Thread index no longer carries its own embedding: the Tenant chooses it,
+// so only disabling the index touches this Thread's memory embeddings.
+for (const action of ["deletes"] as const) {
   test(`semantic configuration confirms before it ${action} memory embeddings`, async ({
     page,
   }) => {
@@ -73,11 +75,7 @@ for (const action of ["deletes", "recomputes"] as const) {
       "Revision 4",
     );
     await page.getByRole("button", { name: "Configure index" }).click();
-    if (action === "deletes") {
-      await page.getByLabel("Enable index", { exact: true }).uncheck();
-    } else {
-      await page.getByLabel("Model version", { exact: true }).fill("v2");
-    }
+    await page.getByLabel("Enable index", { exact: true }).uncheck();
 
     const modal = page.getByRole("dialog");
     const save = modal.getByRole("button", { name: "Save" });
@@ -92,10 +90,8 @@ for (const action of ["deletes", "recomputes"] as const) {
     expect(requests).toHaveLength(1);
     expect(requests[0].expected_revision).toBe(4);
     expect(requests[0].acknowledge_memory_embeddings).toBeUndefined();
-    expect(requests[0].spec.enabled).toBe(action !== "deletes");
-    expect(requests[0].spec.embedding.model_version).toBe(
-      action === "recomputes" ? "v2" : "v1",
-    );
+    expect(requests[0].spec.enabled).toBe(false);
+    expect(requests[0].spec).not.toHaveProperty("embedding");
 
     page.once("dialog", (dialog) => dialog.accept());
     await save.click();

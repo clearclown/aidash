@@ -171,7 +171,8 @@ async function createGenerationScenario(
       {
         id: memoryDescriptor,
         version: "1.0.0",
-        kind: "memory",
+        // Memory is built in (#1022); semantic retrieval is a Source.
+        kind: "source",
         name: { en: "Approved semantic memory", ja: "承認済みメモリ" },
         description: {
           en: "Explicit semantic retrieval for the generated Agent",
@@ -327,7 +328,7 @@ async function createGenerationScenario(
       .selectOption(`${id}@1.0.0`);
     await dialog
       .getByLabel("追加するもの", { exact: true })
-      .selectOption(`memory:${memoryDescriptor}@1.0.0`);
+      .selectOption(`source:${memoryDescriptor}@1.0.0`);
     await dialog
       .getByRole("button", { name: "このエージェントに追加", exact: true })
       .click();
