@@ -94,7 +94,7 @@ pub(super) async fn retry_learning(store: &Store, bank: &Bank, proof: &Evidence)
 		&administrator(store).await,
 		memory::Operation {
 			operation_id: Uuid::now_v7(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: bank.clone(),
 			action: memory::Action::Review {
 				id: queued,
@@ -126,7 +126,7 @@ pub(super) async fn retry_learning(store: &Store, bank: &Bank, proof: &Evidence)
 		&administrator(store).await,
 		memory::Operation {
 			operation_id: Uuid::now_v7(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: bank.clone(),
 			action: memory::Action::Candidates,
 		},

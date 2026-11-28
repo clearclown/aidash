@@ -33,10 +33,6 @@ mod budgets;
 mod builtin_semantic;
 #[path = "native_memory/change_matrix.rs"]
 mod change_matrix;
-#[path = "native_memory/decay.rs"]
-mod decay;
-#[path = "native_memory/diversity.rs"]
-mod diversity;
 #[path = "native_memory/maintenance_review.rs"]
 mod maintenance_review;
 #[path = "native_memory/memory_authority.rs"]
@@ -51,8 +47,6 @@ mod purge;
 mod recovery_deployment;
 #[path = "native_memory/recovery_history.rs"]
 mod recovery_history;
-#[path = "native_memory/recovery_policy.rs"]
-mod recovery_policy;
 #[path = "native_memory/recovery_publications.rs"]
 mod recovery_publications;
 #[path = "native_memory/remote_prune_review.rs"]
@@ -133,7 +127,7 @@ async fn native_memory_banks_cannot_spoof_the_threads_home_node(
 			&store,
 			&administrator(&store).await,
 			memory::ReadBank {
-				provider: reference("p"),
+				provider: builtin_memory(),
 				bank: spoofed,
 			},
 		)
@@ -147,7 +141,7 @@ async fn native_memory_banks_cannot_spoof_the_threads_home_node(
 		&store,
 		&administrator(&store).await,
 		memory::ReadBank {
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank,
 		},
 	)
@@ -242,7 +236,7 @@ async fn memory_ttl_withholds_units_and_dependents_before_cleanup_and_after_rest
 	.unwrap();
 	tx.commit().await.unwrap();
 	let read = memory::ReadBank {
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: bank.clone(),
 	};
 	assert!(
@@ -264,7 +258,7 @@ async fn memory_ttl_withholds_units_and_dependents_before_cleanup_and_after_rest
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: Uuid::now_v7(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: bank.clone(),
 			action: memory::Action::History {
 				id: source,
@@ -429,7 +423,7 @@ async fn memory_restore_withholds_removed_primary_messages_and_prunes_expired_ar
 			&store,
 			&administrator(&store).await,
 			memory::ReadBank {
-				provider: reference("p"),
+				provider: builtin_memory(),
 				bank: participant.bank,
 			}
 		)
@@ -617,7 +611,7 @@ async fn memory_restore_process_sigkill_keeps_the_external_gate_closed_until_val
 				std::fs::read_to_string(&log_path).unwrap()
 			);
 			let read = memory::ReadBank {
-				provider: reference("p"),
+				provider: builtin_memory(),
 				bank: participant.bank.clone(),
 			};
 			if matches!(
@@ -648,7 +642,7 @@ async fn memory_restore_process_sigkill_keeps_the_external_gate_closed_until_val
 		.await
 		.unwrap();
 	let read = memory::ReadBank {
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: participant.bank,
 	};
 	assert!(
@@ -693,7 +687,7 @@ async fn an_agent_with_a_thread_scoped_native_memory_source_registers(
 				entry(
 					"source",
 					id,
-					json!({"scope":scope,"memory":reference("p"),"max_tokens":8192}),
+					json!({"scope":scope,"memory":builtin_memory(),"max_tokens":8192}),
 				),
 			)
 			.await
@@ -803,7 +797,7 @@ async fn old_memory_archive_cannot_revive_deleted_corrected_or_dependent_bodies(
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: operation.operation_id,
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: shared.clone(),
 			action: memory::Action::Publish {
 				source: first.evidence(),
@@ -820,7 +814,7 @@ async fn old_memory_archive_cannot_revive_deleted_corrected_or_dependent_bodies(
 	// external revision. A valid subsequent backup must still be possible.
 	let failed = Mutation {
 		operation_id: Uuid::now_v7(),
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: bank.clone(),
 		changes: vec![
 			Change::Correct {
@@ -966,7 +960,7 @@ async fn old_memory_archive_cannot_revive_deleted_corrected_or_dependent_bodies(
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: Uuid::now_v7(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank,
 			action: memory::Action::Settings,
 		},
@@ -1048,7 +1042,7 @@ async fn memory_restore_rebuilds_missing_vectors_and_checks_open_epoch_reads(
 	tx.commit().await.unwrap();
 	let read = memory::ReadBank {
 		bank: bank.clone(),
-		provider: reference("p"),
+		provider: builtin_memory(),
 	};
 	assert!(
 		matches!(
@@ -1073,7 +1067,7 @@ async fn memory_restore_rebuilds_missing_vectors_and_checks_open_epoch_reads(
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: Uuid::now_v7(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank,
 			action: memory::Action::Recall {
 				query: RecallQuery {
@@ -1119,7 +1113,7 @@ async fn memory_restore_gate_survives_reopen_and_missing_external_state_never_in
 		memory::Operation {
 			operation_id: Uuid::now_v7(),
 			bank: bank.clone(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 			action: memory::Action::Candidates,
 		},
 	)
@@ -1131,7 +1125,7 @@ async fn memory_restore_gate_survives_reopen_and_missing_external_state_never_in
 		.unwrap();
 	let query = || memory::Operation {
 		operation_id: Uuid::now_v7(),
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: bank.clone(),
 		action: memory::Action::Settings,
 	};
@@ -1218,7 +1212,7 @@ async fn shared_policy_changes_are_idempotent_and_compare_the_observed_revision(
 	};
 	let input = memory::Operation {
 		operation_id: Uuid::now_v7(),
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: bank.clone(),
 		action: memory::Action::ConfigureBank {
 			expected_revision: 0,
@@ -1310,13 +1304,13 @@ async fn crash_recovery_preserves_japanese_search_and_purge_erases_shared_quotes
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: operation,
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: shared.clone(),
 			action: memory::Action::Publish {
 				source: original.evidence(),
 				mutation: Mutation {
 					operation_id: operation,
-					provider: reference("p"),
+					provider: builtin_memory(),
 					bank: shared.clone(),
 					changes: vec![Change::Add {
 						id: published_id,
@@ -1370,7 +1364,7 @@ async fn crash_recovery_preserves_japanese_search_and_purge_erases_shared_quotes
 		&store,
 		&administrator(&store).await,
 		memory::ReadBank {
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: shared,
 		},
 	)
@@ -1484,7 +1478,7 @@ async fn extracted_causal_batch_is_atomic_and_replays_stable_admitted_identities
 	.remove(0);
 	let operation = memory::Operation {
 		operation_id: Uuid::now_v7(),
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: bank.clone(),
 		action: memory::Action::Retain {
 			text: "Heavy rain delayed the train. 大雨で列車が遅れた。".into(),
@@ -1542,7 +1536,7 @@ async fn extracted_causal_batch_is_atomic_and_replays_stable_admitted_identities
 	});
 	let failed = Mutation {
 		operation_id: Uuid::now_v7(),
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: bank.clone(),
 		changes: vec![
 			Change::Add {
@@ -1570,7 +1564,7 @@ async fn extracted_causal_batch_is_atomic_and_replays_stable_admitted_identities
 		&administrator(&store).await,
 		memory::ReadBank {
 			bank,
-			provider: reference("p"),
+			provider: builtin_memory(),
 		},
 	)
 	.await
@@ -1647,7 +1641,7 @@ async fn unit_cas_receipts_participant_separation_and_derived_fences(
 			&store,
 			&administrator(&store).await,
 			memory::ReadBank {
-				provider: reference("p"),
+				provider: builtin_memory(),
 				bank: clone.bank
 			}
 		)
@@ -1706,7 +1700,7 @@ async fn unit_cas_receipts_participant_separation_and_derived_fences(
 		&store,
 		&administrator(&store).await,
 		memory::ReadBank {
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: bank.clone(),
 		},
 	)
@@ -1756,7 +1750,7 @@ async fn unit_cas_receipts_participant_separation_and_derived_fences(
 			&store,
 			&administrator(&store).await,
 			memory::ReadBank {
-				provider: reference("p"),
+				provider: builtin_memory(),
 				bank: foreign
 			}
 		)
@@ -1797,7 +1791,7 @@ async fn unit_cas_receipts_participant_separation_and_derived_fences(
 			&store,
 			&administrator(&store).await,
 			memory::ReadBank {
-				provider: reference("p"),
+				provider: builtin_memory(),
 				bank
 			}
 		)
@@ -1985,7 +1979,7 @@ async fn four_arm_recall_is_native_bounded_and_model_calls_are_memoized(
 	.expect("the native vector projection must become ready");
 	let operation = memory::Operation {
 		operation_id: Uuid::now_v7(),
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: bank.clone(),
 		action: memory::Action::Recall {
 			query: RecallQuery {
@@ -2019,7 +2013,7 @@ async fn four_arm_recall_is_native_bounded_and_model_calls_are_memoized(
 	);
 	let no_space = memory::Operation {
 		operation_id: Uuid::now_v7(),
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: bank.clone(),
 		action: memory::Action::Recall {
 			query: RecallQuery {
@@ -2064,7 +2058,7 @@ async fn four_arm_recall_is_native_bounded_and_model_calls_are_memoized(
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: publish.operation_id,
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: shared.clone(),
 			action: memory::Action::Publish {
 				source: added[0].evidence(),
@@ -2094,7 +2088,7 @@ async fn four_arm_recall_is_native_bounded_and_model_calls_are_memoized(
 			&store,
 			&administrator(&store).await,
 			memory::ReadBank {
-				provider: reference("p"),
+				provider: builtin_memory(),
 				bank: shared
 			}
 		)
@@ -2202,7 +2196,7 @@ async fn native_recall_types_vector_and_embedding_outages_as_transient(
 	}
 	let recall = memory::Operation {
 		operation_id: Uuid::now_v7(),
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank,
 		action: memory::Action::Recall {
 			query: RecallQuery {
@@ -2503,7 +2497,7 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 		)
 		.await
 		.unwrap();
-	for id in ["m", "e", "r", "t", "p", "a"] {
+	for id in ["m", "e", "a"] {
 		authorization
 			.set_catalog(
 				"acme",
@@ -3189,7 +3183,7 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 	.unwrap();
 	let reindex = memory::Operation {
 		operation_id: Uuid::now_v7(),
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: participant.bank.clone(),
 		action: memory::Action::Reindex {
 			expected_index_revision: index.revision + 1,
@@ -3215,7 +3209,7 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 			&actor,
 			memory::ReadBank {
 				bank: participant.bank.clone(),
-				provider: reference("p"),
+				provider: builtin_memory(),
 			},
 		)
 		.await
@@ -3249,7 +3243,7 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 		&actor,
 		memory::ReadBank {
 			bank: participant.bank,
-			provider: reference("p"),
+			provider: builtin_memory(),
 		},
 	)
 	.await
@@ -3429,7 +3423,7 @@ async fn durable_derived_jobs_refresh_questions_and_never_revive_deleted_sources
 		&store,
 		&administrator(&store).await,
 		memory::ReadBank {
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: bank.clone(),
 		},
 	)
@@ -3451,14 +3445,14 @@ async fn durable_derived_jobs_refresh_questions_and_never_revive_deleted_sources
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: operation,
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: bank.clone(),
 			action: memory::Action::Derive {
 				kind: Kind::MentalModel,
 				sources: vec![first.evidence()],
 				mutation: Mutation {
 					operation_id: operation,
-					provider: reference("p"),
+					provider: builtin_memory(),
 					bank: bank.clone(),
 					changes: vec![Change::Add {
 						id: target,
@@ -3552,7 +3546,7 @@ async fn durable_derived_jobs_refresh_questions_and_never_revive_deleted_sources
 		&store,
 		&administrator(&store).await,
 		memory::ReadBank {
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: bank.clone(),
 		},
 	)
@@ -3595,7 +3589,7 @@ async fn durable_derived_jobs_refresh_questions_and_never_revive_deleted_sources
 		&store,
 		&administrator(&store).await,
 		memory::ReadBank {
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: bank.clone(),
 		},
 	)
@@ -3610,7 +3604,7 @@ async fn durable_derived_jobs_refresh_questions_and_never_revive_deleted_sources
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: Uuid::now_v7(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank,
 			action: memory::Action::Jobs { after: None },
 		},
@@ -3685,7 +3679,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 		"1.0.0",
 	);
 	authorization.replace("acme",1,serde_json::from_value(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},owner:{"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")}},"policies":[{"id":"learning","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).unwrap(),"deployment_administrator").await.unwrap();
-	for id in ["m", "e", "r", "t", "p", "a"] {
+	for id in ["m", "e", "a"] {
 		authorization
 			.set_catalog(
 				"acme",
@@ -3968,7 +3962,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	};
 	let operation = memory::Operation {
 		operation_id: Uuid::now_v7(),
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: participant.bank.clone(),
 		action: memory::Action::Learn { run: proof.clone() },
 	};
@@ -4073,7 +4067,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 			&store,
 			&administrator(&store).await,
 			memory::ReadBank {
-				provider: reference("p"),
+				provider: builtin_memory(),
 				bank: participant.bank.clone()
 			}
 		)
@@ -4086,7 +4080,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	let actor = authorization.authenticate(&credential.token).await.unwrap();
 	let mut review = memory::Operation {
 		operation_id: Uuid::now_v7(),
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: participant.bank.clone(),
 		action: memory::Action::Review {
 			id: candidates[0].id,
@@ -4275,7 +4269,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 			&administrator(&store).await,
 			memory::Operation {
 				operation_id: Uuid::now_v7(),
-				provider: reference("p"),
+				provider: builtin_memory(),
 				bank: participant.bank.clone(),
 				action: memory::Action::Learn { run: proof }
 			}
@@ -4294,7 +4288,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: Uuid::now_v7(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: participant.bank.clone(),
 			action: memory::Action::Candidates,
 		},
@@ -4313,7 +4307,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	assert!(hidden[0].content.text.is_empty());
 	let rejection = memory::Operation {
 		operation_id: Uuid::now_v7(),
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: participant.bank,
 		action: memory::Action::Review {
 			id: hidden[0].id,
@@ -4416,7 +4410,7 @@ async fn observation_consolidation_keeps_conflicts_and_recomputes_surviving_evid
 			&administrator(&store).await,
 			memory::ReadBank {
 				bank: bank.clone(),
-				provider: reference("p"),
+				provider: builtin_memory(),
 			},
 		)
 		.await
@@ -4478,7 +4472,7 @@ async fn observation_consolidation_keeps_conflicts_and_recomputes_surviving_evid
 		&administrator(&store).await,
 		memory::ReadBank {
 			bank: bank.clone(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 		},
 	)
 	.await
@@ -4511,7 +4505,7 @@ async fn observation_consolidation_keeps_conflicts_and_recomputes_surviving_evid
 		&administrator(&store).await,
 		memory::ReadBank {
 			bank: bank.clone(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 		},
 	)
 	.await
@@ -4604,7 +4598,7 @@ async fn listing_enforces_the_provenance_budget_separately_from_bank_unit_count(
 		.await
 		.unwrap();
 	let read = memory::ReadBank {
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank,
 	};
 	assert!(matches!(
@@ -4719,7 +4713,7 @@ async fn participant_upgrade_to_builtin_preserves_indexed_bank_until_cleared(
 	let retained = memory::list(
 		&store,
 		&actor,
-		read(participant.bank.clone(), reference("p")),
+		read(participant.bank.clone(), builtin_memory()),
 	)
 	.await
 	.unwrap();
@@ -4751,7 +4745,7 @@ async fn participant_upgrade_to_builtin_preserves_indexed_bank_until_cleared(
 	);
 	for bank in [initial.bank, upgraded.bank] {
 		assert!(matches!(
-			memory::list(&store, &actor, read(bank.clone(), reference("p"))).await,
+			memory::list(&store, &actor, read(bank.clone(), builtin_memory())).await,
 			Err(aidash_server::Error::Conflict(_))
 		));
 		assert!(matches!(
@@ -4775,7 +4769,7 @@ async fn participant_upgrade_to_builtin_preserves_indexed_bank_until_cleared(
 				&actor,
 				memory::Operation {
 					operation_id: Uuid::now_v7(),
-					provider: reference("p"),
+					provider: builtin_memory(),
 					bank,
 					action: memory::Action::Recall {
 						query: RecallQuery {
@@ -5303,7 +5297,7 @@ async fn memory_mutate_after_the_subnode_ended_is_refused(
 		)
 		.await
 		.unwrap();
-	for id in ["m", "e", "r", "t", "p", "a"] {
+	for id in ["m", "e", "a"] {
 		authorization
 			.set_catalog(
 				"acme",

@@ -48,7 +48,7 @@ async fn local_archive_maintenance_reuses_verified_history_during_an_object_outa
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: Uuid::now_v7(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: bank.clone(),
 			action: memory::Action::ConfigureBank {
 				expected_revision: 1,
@@ -76,7 +76,7 @@ async fn local_archive_maintenance_reuses_verified_history_during_an_object_outa
 		&store,
 		&administrator(&store).await,
 		memory::ReadBank {
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank,
 		},
 	)

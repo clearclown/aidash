@@ -114,7 +114,7 @@ async fn every_unit_change_fences_a_dependent_run_regardless_of_its_shape(
 		&store,
 		&administrator(&store).await,
 		memory::ReadBank {
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: bank.clone(),
 		},
 	)
@@ -227,7 +227,7 @@ async fn concurrent_writers_on_one_unit_have_a_single_winner_and_fence_readers(
 		&store,
 		&administrator(&store).await,
 		memory::ReadBank {
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank,
 		},
 	)
@@ -443,7 +443,7 @@ async fn an_identical_write_fails_when_its_batch_changes_what_it_cites(
 		&store,
 		&actor,
 		memory::ReadBank {
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank,
 		},
 	)
@@ -618,7 +618,7 @@ async fn impact_lists_visible_dependents_before_and_after_a_change(
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: derivation.operation_id,
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: bank.clone(),
 			action: memory::Action::Derive {
 				kind: Kind::Observation,
@@ -634,7 +634,7 @@ async fn impact_lists_visible_dependents_before_and_after_a_change(
 	let (scope, run) = recorded_run(&store, &bank, &[source.id]).await;
 	let actor = Actor::Subject(scope.identity.clone());
 	let query = ImpactQuery {
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: bank.clone(),
 		units: vec![source.id],
 	};
@@ -773,7 +773,7 @@ async fn impact_answers_a_foreign_unit_like_an_unknown_id(
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: Uuid::now_v7(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: Bank {
 				participant: None,
 				..bank.clone()
@@ -796,7 +796,7 @@ async fn impact_answers_a_foreign_unit_like_an_unknown_id(
 		&store,
 		&actor,
 		ImpactQuery {
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: shared,
 			units: vec![foreign.id, unknown],
 		},
@@ -905,7 +905,7 @@ async fn impact_reports_only_live_units_and_fences_expired_reads(
 	let (scope, run) = recorded_run(&store, &bank, &[source.id, supported.id]).await;
 	let actor = Actor::Subject(scope.identity.clone());
 	let query = ImpactQuery {
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: bank.clone(),
 		units: vec![source.id],
 	};

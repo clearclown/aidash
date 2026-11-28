@@ -23,7 +23,7 @@ async fn remote_prune_preserves_archives_created_after_its_cut(
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: Uuid::now_v7(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: bank.clone(),
 			action: memory::Action::ConfigureBank {
 				expected_revision: 0,
@@ -78,7 +78,7 @@ async fn remote_prune_preserves_archives_created_after_its_cut(
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: Uuid::now_v7(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank,
 			action: memory::Action::ConfigureBank {
 				expected_revision: 1,

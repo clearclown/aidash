@@ -227,7 +227,7 @@ async fn derived_corrections_preserve_kind_and_require_derive_authority(
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: input.operation_id,
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: bank.clone(),
 			action: memory::Action::Derive {
 				kind,
@@ -256,7 +256,7 @@ async fn derived_corrections_preserve_kind_and_require_derive_authority(
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: reviewed.operation_id,
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: bank.clone(),
 			action: memory::Action::Review {
 				id: candidate,
@@ -277,7 +277,7 @@ async fn derived_corrections_preserve_kind_and_require_derive_authority(
         {"id":"allow","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},
         {"id":"write-only","effect":"deny","subjects":{"ids":["alice"]},"actions":["memory.read","memory.derive"],"resources":{"kinds":["*"]}}
     ]})).unwrap(), "deployment_administrator").await.unwrap();
-	for entry in ["m", "e", "r", "t", "p", "a"] {
+	for entry in ["m", "e", "a"] {
 		authorization
 			.set_catalog(
 				"acme",
@@ -325,7 +325,7 @@ async fn derived_corrections_preserve_kind_and_require_derive_authority(
 		&store,
 		&subject_actor(&store, "reader").await,
 		memory::ReadBank {
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank,
 		},
 	)
@@ -406,7 +406,7 @@ async fn run_journal_above_1024_checks_revisions_on_later_pages(
 			&administrator(&store).await,
 			Mutation {
 				operation_id: Uuid::now_v7(),
-				provider: reference("p"),
+				provider: builtin_memory(),
 				bank: bank.clone(),
 				changes: batch
 					.iter()
@@ -459,7 +459,7 @@ async fn restore_propagates_withholding_beyond_recall_hop_limit(
 		pool: store.pool.clone(),
 	};
 	authorization.replace("acme", 1, serde_json::from_value(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"}},"policies":[{"id":"allow","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).unwrap(), "deployment_administrator").await.unwrap();
-	for entry in ["m", "e", "r", "t", "p", "a"] {
+	for entry in ["m", "e", "a"] {
 		authorization
 			.set_catalog(
 				"acme",
@@ -569,7 +569,7 @@ async fn restore_propagates_withholding_beyond_recall_hop_limit(
 			&store,
 			&subject_actor(&store, "reader").await,
 			memory::ReadBank {
-				provider: reference("p"),
+				provider: builtin_memory(),
 				bank
 			}
 		)
@@ -902,7 +902,7 @@ async fn stale_ordinary_dependents_retire_without_ttl_and_release_live_capacity(
 			&store,
 			&administrator(&store).await,
 			memory::ReadBank {
-				provider: reference("p"),
+				provider: builtin_memory(),
 				bank
 			}
 		)

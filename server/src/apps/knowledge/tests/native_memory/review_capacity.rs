@@ -1,6 +1,6 @@
 //! Accepted capacities preserve configuration, source mutation, and recovery.
 use super::*;
-use aidash_server::semantic::{service, services::memory_recovery};
+use aidash_server::semantic::services::memory_recovery;
 
 async fn bank(store: &Store, thread: Uuid, participant: bool) -> Bank {
 	if participant {
@@ -28,7 +28,7 @@ async fn bank(store: &Store, thread: Uuid, participant: bool) -> Bank {
 			&administrator(store).await,
 			memory::Operation {
 				operation_id: Uuid::now_v7(),
-				provider: reference("p"),
+				provider: builtin_memory(),
 				bank: bank.clone(),
 				action: memory::Action::ConfigureBank {
 					expected_revision: 0,
@@ -57,124 +57,6 @@ async fn add(store: &Store, bank: &Bank, evidence: Vec<Evidence>) -> Unit {
 	.await
 	.unwrap()
 	.remove(0)
-}
-
-#[rstest]
-#[case(false, false)]
-#[case(false, true)]
-#[case(true, false)]
-#[case(true, true)]
-#[tokio::test]
-async fn index_configuration_preserves_every_pinned_bank_embedding(
-	#[future] database: DatabaseFixture,
-	bounds: Bounds,
-	#[case] participant: bool,
-	#[case] populated: bool,
-) {
-	let database = database.await;
-	let (store, registry, thread) = setup(&database, bounds).await;
-	let bank = bank(&store, thread, participant).await;
-	if populated {
-		add(&store, &bank, vec![]).await;
-	}
-	let before = service::get_index(&store, &administrator(&store).await, thread)
-		.await
-		.unwrap();
-	let mut disabled = before.configuration().unwrap();
-	disabled.enabled = false;
-	assert!(
-		matches!(service::configure(&store, &administrator(&store).await, thread, aidash_server::semantic::ConfigureIndex {
-		expected_revision: before.revision, acknowledge_memory_embeddings: false, spec: disabled }).await,
-		Err(aidash_server::Error::Conflict(message)) if message.contains("remain enabled"))
-	);
-	let mut spec = before.configuration().unwrap();
-	spec.embedding.model = "incompatible-model".into();
-	assert!(
-		matches!(service::configure(&store, &administrator(&store).await, thread, aidash_server::semantic::ConfigureIndex { expected_revision: before.revision, acknowledge_memory_embeddings: false, spec }).await,
-		Err(aidash_server::Error::Conflict(message)) if message.contains("pinned memory bank"))
-	);
-	let unchanged = service::get_index(&store, &administrator(&store).await, thread)
-		.await
-		.unwrap();
-	assert_eq!(unchanged.revision, before.revision);
-	assert_eq!(unchanged.collection, before.collection);
-	assert_eq!(unchanged.spec, before.spec);
-	let mut spec = before.configuration().unwrap();
-	spec.max_results = 2;
-	let compatible = service::configure(
-		&store,
-		&administrator(&store).await,
-		thread,
-		aidash_server::semantic::ConfigureIndex {
-			expected_revision: before.revision,
-			acknowledge_memory_embeddings: false,
-			spec,
-		},
-	)
-	.await
-	.unwrap();
-	assert_eq!(compatible.revision, before.revision + 1);
-	assert_ne!(compatible.collection, before.collection);
-
-	let mut embedding = registry
-		.get(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			"e",
-			"1.0.0",
-		)
-		.await
-		.unwrap();
-	embedding.id = "different-embedding".into();
-	embedding.config["model"] = json!("different-model");
-	registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			embedding,
-		)
-		.await
-		.unwrap();
-	let mut provider = registry
-		.get(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			"p",
-			"1.0.0",
-		)
-		.await
-		.unwrap();
-	provider.id = "different-provider".into();
-	provider.config["policy"]["embedding"] = json!(reference("different-embedding"));
-	registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			provider,
-		)
-		.await
-		.unwrap();
-	// The same invariant also applies when pinning a bank against an existing index.
-	let shared = Bank {
-		participant: None,
-		..bank.clone()
-	};
-	assert!(
-		matches!(memory::operate(&store, &administrator(&store).await, memory::Operation {
-		operation_id: Uuid::now_v7(), provider: reference("different-provider"), bank: shared,
-		action: memory::Action::ConfigureBank { expected_revision: if participant { 0 } else { 1 } },
-	}).await, Err(aidash_server::Error::Conflict(message)) if message.contains("Thread index"))
-	);
-	assert_eq!(
-		memory::list(
-			&store,
-			&administrator(&store).await,
-			memory::ReadBank {
-				provider: reference("p"),
-				bank
-			}
-		)
-		.await
-		.unwrap()
-		.len(),
-		usize::from(populated)
-	);
 }
 
 #[rstest]
@@ -220,7 +102,7 @@ async fn dependency_admission_keeps_roots_correctable_and_deletable(
 		&store,
 		&administrator(&store).await,
 		memory::ReadBank {
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: bank.clone(),
 		},
 	)
@@ -253,7 +135,7 @@ async fn dependency_admission_keeps_roots_correctable_and_deletable(
 		&store,
 		&administrator(&store).await,
 		memory::ReadBank {
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank,
 		},
 	)
@@ -286,7 +168,7 @@ async fn batched_root_corrections_each_keep_their_bounded_impact(
 		&administrator(&store).await,
 		Mutation {
 			operation_id: Uuid::now_v7(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: bank.clone(),
 			changes: [a.id, b.id]
 				.into_iter()
@@ -305,7 +187,7 @@ async fn batched_root_corrections_each_keep_their_bounded_impact(
 		&store,
 		&administrator(&store).await,
 		memory::ReadBank {
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank,
 		},
 	)
@@ -316,67 +198,6 @@ async fn batched_root_corrections_each_keep_their_bounded_impact(
 		current
 			.iter()
 			.all(|unit| unit.content.text == "Batch corrected root")
-	);
-}
-
-#[rstest]
-#[tokio::test]
-async fn policy_replacement_cannot_shrink_below_existing_reverse_impact(
-	#[future] database: DatabaseFixture,
-	bounds: Bounds,
-) {
-	let database = database.await;
-	let (store, registry, thread) = setup(&database, bounds).await;
-	let bank = bank(&store, thread, false).await;
-	let root = add(&store, &bank, vec![]).await;
-	add(&store, &bank, vec![root.evidence()]).await;
-	add(&store, &bank, vec![root.evidence()]).await;
-	let mut provider = registry
-		.get(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			"p",
-			"1.0.0",
-		)
-		.await
-		.unwrap();
-	provider.id = "small-impact".into();
-	provider.config["policy"]["bounds"]["max_graph_visits"] = json!(2);
-	registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			provider,
-		)
-		.await
-		.unwrap();
-	assert!(
-		matches!(memory::operate(&store, &administrator(&store).await, memory::Operation { operation_id: Uuid::now_v7(), provider: reference("small-impact"), bank: bank.clone(), action: memory::Action::ConfigureBank { expected_revision: 1 } }).await,
-		Err(aidash_server::Error::Conflict(message)) if message.contains("dependency impact"))
-	);
-	memory::mutate(
-		&store,
-		&administrator(&store).await,
-		mutation(
-			&bank,
-			Change::Delete {
-				id: root.id,
-				expected_revision: 1,
-			},
-		),
-	)
-	.await
-	.unwrap();
-	assert!(
-		memory::list(
-			&store,
-			&administrator(&store).await,
-			memory::ReadBank {
-				provider: reference("p"),
-				bank
-			}
-		)
-		.await
-		.unwrap()
-		.is_empty()
 	);
 }
 
@@ -474,7 +295,7 @@ async fn recovery_shards_keep_home_ledgers_above_64_mib_writable(
 			&store,
 			&administrator(&store).await,
 			memory::ReadBank {
-				provider: reference("p"),
+				provider: builtin_memory(),
 				bank
 			}
 		)

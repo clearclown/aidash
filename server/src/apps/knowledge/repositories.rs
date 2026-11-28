@@ -29,9 +29,6 @@ pub(crate) mod publications;
 pub(crate) mod receiver_caches;
 pub(crate) mod remote_memory_reads;
 pub(crate) mod remote_participants;
-#[cfg(test)]
-#[path = "tests/native_memory/retry_cycle.rs"]
-mod retry_cycle_tests;
 pub(crate) mod sharing;
 pub(crate) mod storage;
 pub(crate) mod units;

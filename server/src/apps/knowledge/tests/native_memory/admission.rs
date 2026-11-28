@@ -60,7 +60,7 @@ async fn full_bank_replacement_uses_the_final_live_count(
 	}
 	let input = Mutation {
 		operation_id: Uuid::now_v7(),
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: bank.clone(),
 		changes,
 	};
@@ -74,7 +74,7 @@ async fn full_bank_replacement_uses_the_final_live_count(
 		saved
 	);
 	let read = memory::ReadBank {
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: bank.clone(),
 	};
 	let current = memory::list(&store, &administrator(&store).await, read.clone())
@@ -92,183 +92,6 @@ async fn full_bank_replacement_uses_the_final_live_count(
 			.unwrap(),
 		current
 	);
-}
-
-#[rstest]
-#[case(false)]
-#[case(true)]
-#[tokio::test]
-async fn smaller_provenance_policy_rolls_back_shared_and_participant_changes(
-	#[future] database: DatabaseFixture,
-	bounds: Bounds,
-	#[case] participant: bool,
-) {
-	let database = database.await;
-	let (store, registry, thread) = setup(&database, bounds).await;
-	let bank = if participant {
-		memory::create_participant(
-			&store,
-			&administrator(&store).await,
-			thread,
-			memory::CreateParticipant {
-				agent: reference("a"),
-			},
-		)
-		.await
-		.unwrap()
-		.bank
-	} else {
-		Bank {
-			home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
-				.to_string(),
-			tenant: "acme".into(),
-			thread,
-			participant: None,
-		}
-	};
-	let mut chain: Vec<Unit> = Vec::new();
-	for _ in 0..3 {
-		let mut body = content("Current provenance fixture");
-		if let Some(parent) = chain.last() {
-			body.evidence = vec![parent.evidence()];
-		}
-		chain.extend(
-			memory::mutate(
-				&store,
-				&administrator(&store).await,
-				mutation(
-					&bank,
-					Change::Add {
-						id: Uuid::now_v7(),
-						content: body,
-					},
-				),
-			)
-			.await
-			.unwrap(),
-		);
-	}
-	let mut provider = registry
-		.get(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			"p",
-			"1.0.0",
-		)
-		.await
-		.unwrap();
-	provider.id = "small-graph".into();
-	provider.config["policy"]["bounds"]["max_graph_visits"] = json!(1);
-	registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			provider,
-		)
-		.await
-		.unwrap();
-	let result = if participant {
-		let mut agent = registry
-			.get(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"a",
-				"1.0.0",
-			)
-			.await
-			.unwrap();
-		agent.version = "1.1.0".into();
-		replace_memory_binding(&mut agent, reference("small-graph"));
-		registry
-			.register(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				agent,
-			)
-			.await
-			.unwrap();
-		approve_entry(&store, &reference("small-graph")).await;
-		approve_entry(
-			&store,
-			&EntityRef {
-				id: "a".into(),
-				version: "1.1.0".into(),
-			},
-		)
-		.await;
-		memory::upgrade_participant(
-			&store,
-			&administrator(&store).await,
-			bank.clone(),
-			memory::UpgradeParticipant {
-				agent: EntityRef {
-					id: "a".into(),
-					version: "1.1.0".into(),
-				},
-				expected_revision: 1,
-			},
-		)
-		.await
-		.map(|_| ())
-	} else {
-		approve_entry(&store, &reference("small-graph")).await;
-		memory::operate(
-			&store,
-			&administrator(&store).await,
-			memory::Operation {
-				operation_id: Uuid::now_v7(),
-				provider: reference("small-graph"),
-				bank: bank.clone(),
-				action: memory::Action::ConfigureBank {
-					expected_revision: 1,
-				},
-			},
-		)
-		.await
-		.map(|_| ())
-	};
-	assert!(
-		matches!(result, Err(aidash_server::Error::Conflict(message)) if message == "replacement memory policy is below existing provenance")
-	);
-	let mut current = memory::list(
-		&store,
-		&administrator(&store).await,
-		memory::ReadBank {
-			provider: reference("p"),
-			bank: bank.clone(),
-		},
-	)
-	.await
-	.unwrap();
-	current.sort_by_key(|unit| unit.id);
-	chain.sort_by_key(|unit| unit.id);
-	assert_eq!(current, chain);
-	let memory::Outcome::Settings(Some(settings)) = memory::operate(
-		&store,
-		&administrator(&store).await,
-		memory::Operation {
-			operation_id: Uuid::now_v7(),
-			provider: reference("p"),
-			bank: bank.clone(),
-			action: memory::Action::Settings,
-		},
-	)
-	.await
-	.unwrap() else {
-		panic!("retained policy")
-	};
-	assert_eq!(settings.provider, reference("p"));
-	assert_eq!(settings.revision, 1);
-	if participant {
-		let retained = memory::upgrade_participant(
-			&store,
-			&administrator(&store).await,
-			bank,
-			memory::UpgradeParticipant {
-				agent: reference("a"),
-				expected_revision: 1,
-			},
-		)
-		.await
-		.unwrap();
-		assert_eq!(retained.agent, reference("a"));
-	}
 }
 
 #[rstest]
@@ -343,7 +166,7 @@ async fn direct_writes_cannot_create_derived_memory_or_transition_a_base_kind(
 		&store,
 		&administrator(&store).await,
 		memory::ReadBank {
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank,
 		},
 	)

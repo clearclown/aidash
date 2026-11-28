@@ -20,6 +20,15 @@ pub(super) fn reference(id: &str) -> EntityRef {
 		version: "1.0.0".into(),
 	}
 }
+/// The built-in memory provider every Agent uses (ADR 0126); Tenants no
+/// longer register their own memory, reranker or tokenizer definitions.
+pub(super) fn builtin_memory() -> EntityRef {
+	use aidash_domain::registry::bindings::memory_defaults;
+	EntityRef {
+		id: memory_defaults::MEMORY_ID.into(),
+		version: memory_defaults::VERSION.into(),
+	}
+}
 pub(super) fn replace_memory_binding(agent: &mut Entry, provider: EntityRef) {
 	agent.binding_normalization = None;
 	let binding = agent.config["bindings"]
@@ -191,6 +200,16 @@ async fn setup_endpoint_policy_with_window(
 	diversity_lambda_millionths: Option<u32>,
 ) -> (Store, Registry, Uuid) {
 	let (flags, context_window, thread_owner) = settings;
+	// Built-in Memory fixes its policy (ADR 0126) and Tenants can no longer
+	// register their own, so these policy values configure nothing; they stay
+	// only for the call sites written against Tenant memory policies.
+	let _ = (
+		bounds,
+		flags,
+		unit_max_age_days,
+		decay,
+		diversity_lambda_millionths,
+	);
 	let cache_salt = CacheSaltSettings {
 		keys: Vec::new(),
 		current: None,
@@ -240,7 +259,8 @@ async fn setup_endpoint_policy_with_window(
 	registry.seed_system().await.unwrap();
 	// A Bank's home is a Node address, which lengthens every recalled Unit. The
 	// window leaves the Run's memory budget room for the two Units the
-	// provenance-bound cases read.
+	// provenance-bound cases read. The Agent binds no memory: every Agent uses
+	// Built-in Memory.
 	for (kind, id, config) in [
 		(
 			"model",
@@ -252,71 +272,10 @@ async fn setup_endpoint_policy_with_window(
 			"e",
 			json!({"provider":"openai","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3}),
 		),
-		("reranker", "r", json!({"provider":"rrf"})),
-		("tokenizer", "t", json!({"provider":"utf8_upper_bound"})),
-		(
-			"memory",
-			"p",
-			serde_json::to_value(ProviderConfig {
-				context_source: None,
-				engine: EngineKind::HindsightRust,
-				policy: Policy {
-					extraction: RoleModel::Entry(reference("m")),
-					derivation: RoleModel::Entry(reference("m")),
-					reflection: RoleModel::Entry(reference("m")),
-					embedding: Some(reference("e")),
-					reranker: reference("r"),
-					tokenizer: reference("t"),
-					semantic_link_min_similarity_millionths: 700_000,
-					decay,
-					diversity_lambda_millionths,
-					retention: Retention {
-						unit_max_age_days,
-						candidate_days: 7,
-						history_days: 30,
-						history_versions: 16,
-						model_result_days: 7,
-						backup_days: 7,
-						purge_after_seconds: 60,
-						purge_batch: 32,
-						max_unit_records: 128.max(bounds.max_units),
-						max_model_operations: 1024,
-					},
-					prices: Prices {
-						extraction: Rate {
-							input_per_million: 0,
-							output_per_million: 0,
-						},
-						derivation: Rate {
-							input_per_million: 0,
-							output_per_million: 0,
-						},
-						reflection: Rate {
-							input_per_million: 0,
-							output_per_million: 0,
-						},
-						embedding: Rate {
-							input_per_million: 0,
-							output_per_million: 0,
-						},
-						reranker: Rate {
-							input_per_million: 0,
-							output_per_million: 0,
-						},
-					},
-					bounds,
-					learn_from_runs: flags.0,
-					maintain_observations: flags.1,
-					refresh_mental_models: flags.2,
-					thread_index_embedding: false,
-				},
-			})
-			.unwrap(),
-		),
 		(
 			"agent",
 			"a",
-			json!({"model":reference("m"),"instructions":"Use current evidence","tools":[],"skills":[],"memory":reference("p"),"allow_memory_write":true}),
+			json!({"model":reference("m"),"instructions":"Use current evidence"}),
 		),
 	] {
 		registry
@@ -378,7 +337,7 @@ pub(super) fn content(text: &str) -> Content {
 pub(super) fn mutation(bank: &Bank, change: Change) -> Mutation {
 	Mutation {
 		operation_id: Uuid::now_v7(),
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: bank.clone(),
 		changes: vec![change],
 	}
@@ -426,20 +385,36 @@ pub(super) async fn subject_actor(
 	authorization.authenticate(&issued.token).await.unwrap()
 }
 
-/// Approves a registered entry in the Tenant's Catalog, as a Tenant Subject
-/// needs before it may use the entry (#484).
-pub(super) async fn approve_entry(store: &Store, entry: &EntityRef) {
-	aidash_server::authorization::Authorization {
-		pool: store.pool.clone(),
-	}
-	.set_catalog(
-		"acme",
-		&aidash_domain::nodes::NodeName::derived("acme"),
-		entry,
-		0,
-		true,
-		"fixture",
+/// Records one Journal entry for the completed `run` and returns its range.
+/// Built-in Memory admits a fact only with Journal provenance.
+pub(super) async fn journal_range(store: &Store, run: Uuid) -> Evidence {
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let event = json!({"source":"journal fixture"});
+	let digest = aidash_domain::registry::rules::digest(&event);
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::native::query(
+		&Query::insert()
+			.into_table(Alias::new("run_context_events"))
+			.columns(["run_id", "seq", "origin", "event", "digest", "tenant"].map(Alias::new))
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(run))
+					.expr(Expr::value(1_i64))
+					.expr(Expr::value("appended"))
+					.expr(Expr::value(event))
+					.expr(Expr::value(digest))
+					.expr(Expr::value("acme"))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
 	)
+	.execute(&mut *tx)
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
+	Evidence::JournalRange {
+		run_id: run,
+		from_seq: 1,
+		through_seq: 1,
+	}
 }

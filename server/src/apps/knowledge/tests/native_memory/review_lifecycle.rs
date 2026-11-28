@@ -22,37 +22,7 @@ pub(super) async fn journal_proof_with_bank(store: &Store, thread: Uuid) -> (Evi
 	.unwrap();
 	let (visibility, run) = super::policy_bounds::recorded_run(store, &participant.bank, &[]).await;
 	assert!(super::policy_bounds::run_visible(&visibility, store, run).await);
-	let event = json!({"source":"journal fixture"});
-	let digest = aidash_domain::registry::rules::digest(&event);
-	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("run_context_events"))
-			.columns(["run_id", "seq", "origin", "event", "digest", "tenant"].map(Alias::new))
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(run))
-					.expr(Expr::value(1_i64))
-					.expr(Expr::value("appended"))
-					.expr(Expr::value(event))
-					.expr(Expr::value(digest))
-					.expr(Expr::value("acme"))
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
-	(
-		Evidence::JournalRange {
-			run_id: run,
-			from_seq: 1,
-			through_seq: 1,
-		},
-		participant.bank,
-	)
+	(journal_range(store, run).await, participant.bank)
 }
 
 #[rstest]
@@ -158,7 +128,7 @@ async fn journal_evidence_requires_current_run_read_authority(
 	.await
 	.unwrap();
 	let read = || memory::ReadBank {
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: bank.clone(),
 	};
 	assert!(
@@ -537,165 +507,6 @@ async fn builtin_keyword_bank_serves_without_a_recovery_ledger(
 }
 
 #[rstest]
-#[tokio::test]
-async fn keyword_only_bank_can_write_and_recall_without_a_thread_index(
-	#[future] database: DatabaseFixture,
-	bounds: Bounds,
-) {
-	let database = database.await;
-	let (store, registry, thread) = setup(&database, bounds).await;
-	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut provider = registry.get(&tenant, "p", "1.0.0").await.unwrap();
-	provider.id = "keyword-only".into();
-	provider.config["policy"]["embedding"] = serde_json::Value::Null;
-	registry.register(&tenant, provider).await.unwrap();
-	let actor = administrator(&store).await;
-	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	for table in ["semantic_collections", "semantic_indexes"] {
-		native::query(
-			&Query::delete()
-				.from_table(Alias::new(table))
-				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	}
-	tx.commit().await.unwrap();
-	let bank = Bank {
-		home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
-			.to_string(),
-		tenant: "acme".into(),
-		thread,
-		participant: None,
-	};
-	let provider = reference("keyword-only");
-	memory::operate(
-		&store,
-		&actor,
-		memory::Operation {
-			operation_id: Uuid::now_v7(),
-			provider: provider.clone(),
-			bank: bank.clone(),
-			action: memory::Action::ConfigureBank {
-				expected_revision: 0,
-			},
-		},
-	)
-	.await
-	.unwrap();
-	let id = Uuid::now_v7();
-	memory::mutate(
-		&store,
-		&actor,
-		Mutation {
-			operation_id: Uuid::now_v7(),
-			provider: provider.clone(),
-			bank: bank.clone(),
-			changes: vec![Change::Add {
-				id,
-				content: content("Mercury mission launch details"),
-			}],
-		},
-	)
-	.await
-	.unwrap();
-	let result = memory::operate(
-		&store,
-		&actor,
-		memory::Operation {
-			operation_id: Uuid::now_v7(),
-			provider,
-			bank,
-			action: memory::Action::Recall {
-				query: RecallQuery {
-					text: "Mercury".into(),
-					time: None,
-					kinds: vec![],
-					max_tokens: 8192,
-				},
-			},
-		},
-	)
-	.await
-	.unwrap();
-	let memory::Outcome::Recall(Recall::Ready { units }) = result else {
-		panic!("keyword recall must return the admitted Unit")
-	};
-	assert_eq!(
-		units.iter().map(|unit| unit.id).collect::<Vec<_>>(),
-		vec![id]
-	);
-}
-
-#[rstest]
-#[tokio::test]
-async fn keyword_only_upgrade_refuses_a_nonempty_indexed_bank(
-	#[future] database: DatabaseFixture,
-	bounds: Bounds,
-) {
-	let database = database.await;
-	let (store, registry, thread) = setup(&database, bounds).await;
-	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut provider = registry.get(&tenant, "p", "1.0.0").await.unwrap();
-	provider.id = "keyword-only".into();
-	provider.config["policy"]["embedding"] = serde_json::Value::Null;
-	registry.register(&tenant, provider).await.unwrap();
-	let actor = administrator(&store).await;
-	let bank = Bank {
-		home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
-			.to_string(),
-		tenant: "acme".into(),
-		thread,
-		participant: None,
-	};
-	memory::operate(
-		&store,
-		&actor,
-		memory::Operation {
-			operation_id: Uuid::now_v7(),
-			provider: reference("p"),
-			bank: bank.clone(),
-			action: memory::Action::ConfigureBank {
-				expected_revision: 0,
-			},
-		},
-	)
-	.await
-	.unwrap();
-	memory::mutate(
-		&store,
-		&actor,
-		mutation(
-			&bank,
-			Change::Add {
-				id: Uuid::now_v7(),
-				content: content("Indexed before the policy change"),
-			},
-		),
-	)
-	.await
-	.unwrap();
-	let result = memory::operate(
-		&store,
-		&actor,
-		memory::Operation {
-			operation_id: Uuid::now_v7(),
-			provider: reference("keyword-only"),
-			bank,
-			action: memory::Action::ConfigureBank {
-				expected_revision: 1,
-			},
-		},
-	)
-	.await;
-	assert!(
-		matches!(result, Err(aidash_server::Error::Conflict(message)) if message.contains("clear the bank"))
-	);
-}
-
-#[rstest]
 #[case(false)]
 #[case(true)]
 #[tokio::test]
@@ -736,7 +547,7 @@ async fn missing_index_rejects_bank_pinning_without_admitting_content(
 			&administrator(&store).await,
 			memory::Operation {
 				operation_id: Uuid::now_v7(),
-				provider: reference("p"),
+				provider: builtin_memory(),
 				bank: Bank {
 					home: aidash_domain::nodes::NodeAddress::derived(
 						store.deployment.as_str(),
@@ -851,7 +662,7 @@ async fn stale_manual_derivations_retire_without_age_expiry(
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: input.operation_id,
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: bank.clone(),
 			action: memory::Action::Derive {
 				kind,
@@ -1246,66 +1057,13 @@ async fn purge_pages_reader_and_publication_journals_beyond_graph_capacity(
 		&administrator(&store).await,
 		memory::ReadBank {
 			bank,
-			provider: reference("p"),
+			provider: builtin_memory(),
 		},
 	)
 	.await
 	.unwrap();
 	assert_eq!(remaining.len(), 2 * page + 3);
 	assert!(remaining.iter().all(|unit| !unit.content.text.is_empty()));
-}
-
-#[rstest]
-#[tokio::test]
-async fn registry_rejects_a_memory_policy_above_the_semantic_compute_allowance(
-	#[future] database: DatabaseFixture,
-	bounds: Bounds,
-) {
-	let database = database.await;
-	let (_, registry, _) = setup(&database, bounds).await;
-	let mut embedding = registry
-		.get(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			"e",
-			"1.0.0",
-		)
-		.await
-		.unwrap();
-	embedding.id = "large-embedding".into();
-	embedding.config["dimensions"] = json!(3072);
-	registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			embedding,
-		)
-		.await
-		.unwrap();
-	let mut provider = registry
-		.get(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			"p",
-			"1.0.0",
-		)
-		.await
-		.unwrap();
-	provider.id = "oversized-memory".into();
-	provider.config["policy"]["embedding"] = json!(reference("large-embedding"));
-	provider.config["policy"]["bounds"]["max_units"] = json!(2048);
-	provider.config["policy"]["retention"]["max_unit_records"] = json!(2048);
-	assert!(
-		matches!(registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), provider).await,
-        Err(aidash_server::Error::Invalid(message)) if message.contains("compute allowance"))
-	);
-	assert!(
-		registry
-			.get(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"oversized-memory",
-				"1.0.0"
-			)
-			.await
-			.is_err()
-	);
 }
 
 #[fixture]

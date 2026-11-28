@@ -67,7 +67,7 @@ async fn ledger(store: &Store) -> (i64, i64) {
 fn reflect(bank: &Bank) -> memory::Operation {
 	memory::Operation {
 		operation_id: Uuid::now_v7(),
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: bank.clone(),
 		action: memory::Action::Reflect {
 			query: RecallQuery {

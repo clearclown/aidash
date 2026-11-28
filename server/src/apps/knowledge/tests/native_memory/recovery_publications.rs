@@ -40,7 +40,7 @@ async fn read_only_backup_revalidates_selected_publishers_through_credentialless
 		)
 		.await
 		.unwrap();
-	for id in ["m", "e", "r", "t", "p", "a"] {
+	for id in ["m", "e", "a"] {
 		authorization
 			.set_catalog(
 				"acme",
@@ -180,7 +180,7 @@ async fn publish(store: &Store, actor: &Actor, bank: &Bank, source: &Unit) -> Un
 		actor,
 		memory::Operation {
 			operation_id: mutation.operation_id,
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: bank.clone(),
 			action: memory::Action::Publish {
 				source: source.evidence(),

@@ -52,7 +52,7 @@ async fn nanosecond_occurrence_is_canonical_across_admission_replay_and_restore(
 		})
 	);
 	let read = memory::ReadBank {
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: bank.clone(),
 	};
 	let persisted = memory::list(&store, &administrator(&store).await, read.clone())

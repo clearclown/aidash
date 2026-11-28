@@ -33,7 +33,7 @@ async fn a_protected_home_never_silently_downgrades_to_local_only_memory(
 	.await
 	.unwrap();
 	let read = memory::ReadBank {
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank,
 	};
 	assert_eq!(
@@ -239,7 +239,7 @@ async fn uncertain_floor_publication_stays_closed_across_restart_and_preserves_t
 		.unwrap();
 	let store = management::protect(&store, directory).await.unwrap();
 	let read = memory::ReadBank {
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: bank.clone(),
 	};
 	assert_eq!(
@@ -376,7 +376,7 @@ async fn an_unavailable_preflight_rejects_writes_without_closing_proven_reads(
 	);
 	assert!(!directory.join("publication-pending.cbor").exists());
 	let read = memory::ReadBank {
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank,
 	};
 	assert_eq!(
@@ -544,7 +544,7 @@ async fn a_failed_sql_commit_is_preserved_in_independent_history(
 			.await
 			.unwrap();
 	let read = memory::ReadBank {
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank,
 	};
 	assert!(
@@ -640,7 +640,7 @@ async fn lost_ledger_recovery_uses_current_bodies_and_never_revives_an_old_archi
 		.await
 		.unwrap();
 	let read = memory::ReadBank {
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank,
 	};
 	assert!(
@@ -739,7 +739,7 @@ async fn all_bank_archives_continue_after_a_failure_and_prune_without_the_ledger
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: Uuid::now_v7(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: shared.clone(),
 			action: memory::Action::ConfigureBank {
 				expected_revision: 0,
@@ -794,7 +794,7 @@ async fn all_bank_archives_continue_after_a_failure_and_prune_without_the_ledger
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: Uuid::now_v7(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: shared,
 			action: memory::Action::ConfigureBank {
 				expected_revision: 1,
@@ -991,7 +991,7 @@ async fn lost_ledger_reconciliation_fills_a_matching_missing_body_from_its_off_d
 		&administrator(&store).await,
 		memory::ReadBank {
 			bank,
-			provider: reference("p"),
+			provider: builtin_memory(),
 		},
 	)
 	.await
@@ -1040,7 +1040,7 @@ async fn interrupted_protection_seeding_can_finish_without_reopening_an_unrelate
 	history.lose_reply.store(true, Ordering::SeqCst);
 	assert!(management::protect(&store, directory).await.is_err());
 	let read = memory::ReadBank {
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank,
 	};
 	assert!(
@@ -1088,7 +1088,7 @@ async fn a_killed_archive_temporary_cannot_bypass_spool_bounds_or_block_policy_e
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: Uuid::now_v7(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank: bank.clone(),
 			action: memory::Action::ConfigureBank {
 				expected_revision: 0,
@@ -1144,7 +1144,7 @@ async fn a_killed_archive_temporary_cannot_bypass_spool_bounds_or_block_policy_e
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: Uuid::now_v7(),
-			provider: reference("p"),
+			provider: builtin_memory(),
 			bank,
 			action: memory::Action::ConfigureBank {
 				expected_revision: 1,
@@ -1193,7 +1193,7 @@ async fn scheduled_backup_revalidates_subject_authority_with_the_actual_read_onl
 	let home = aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme");
 	let owner = aidash_domain::qualified_agent(&home, "a", "1.0.0");
 	authorization.replace("acme", 1, serde_json::from_value(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},owner:{"kind":"agent","node":&home.node}},"policies":[{"id":"backup-proof","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).unwrap(), "deployment_administrator").await.unwrap();
-	for id in ["m", "e", "r", "t", "p", "a"] {
+	for id in ["m", "e", "a"] {
 		authorization
 			.set_catalog(
 				"acme",
