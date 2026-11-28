@@ -30,6 +30,7 @@ pub enum ExecutionPodErrorCode {
 	RequestRejected,
 	RunnerUnavailable,
 	PythonUnavailable,
+	SessionReset,
 	InvalidPath,
 	PreviewStartFailed,
 	/// The operation id was refused before the Runner accepted it.
@@ -64,6 +65,7 @@ impl From<&str> for ExecutionPodErrorCode {
 			"request_rejected" => Self::RequestRejected,
 			"runner_unavailable" => Self::RunnerUnavailable,
 			"python_unavailable" => Self::PythonUnavailable,
+			"session_reset" => Self::SessionReset,
 			"invalid_path" => Self::InvalidPath,
 			"preview_start_failed" => Self::PreviewStartFailed,
 			"command_refused" => Self::CommandRefused,
@@ -99,6 +101,7 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 			Self::RequestRejected => "request_rejected",
 			Self::RunnerUnavailable => "runner_unavailable",
 			Self::PythonUnavailable => "python_unavailable",
+			Self::SessionReset => "session_reset",
 			Self::InvalidPath => "invalid_path",
 			Self::PreviewStartFailed => "preview_start_failed",
 			Self::CommandRefused => "command_refused",
@@ -158,11 +161,15 @@ pub struct CommandRequest {
 	pub run_id: String,
 	pub code: String,
 	#[serde(skip_serializing_if = "Option::is_none")]
+	pub expected_session_id: Option<uuid::Uuid>,
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub cwd: Option<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub timeout_seconds: Option<u32>,
 	#[serde(default)]
 	pub background: bool,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub notify_on_exit: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub proxy_credential: Option<EgressCredential>,
 }
@@ -170,6 +177,8 @@ pub struct CommandRequest {
 pub struct CommandResult {
 	pub operation_id: String,
 	pub status: String,
+	/// UID from the Runner journal at command admission.
+	pub pod_uid: Option<String>,
 	pub scratch_space_id: Option<String>,
 	pub run_id: Option<String>,
 	pub background: Option<bool>,
@@ -182,12 +191,24 @@ pub struct CommandResult {
 	pub error_code: Option<String>,
 	pub message: Option<String>,
 	pub python_result: Option<Value>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<uuid::Uuid>,
 	pub left_running: Option<String>,
+	pub stop_reason: Option<String>,
+	/// Base64-encoded tail of the output, from both streams.
+	pub output_tail: Option<String>,
 	/// The Run's Python interpreter was started afresh for this cell (the Pod
 	/// was replaced), so earlier variables are gone.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub session_replaced: Option<bool>,
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStopReason {
+	RunCancelled,
+	RunAuthorityRevoked,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct BackgroundProcesses {
 	pub processes: Vec<CommandResult>,
@@ -264,6 +285,9 @@ pub struct FileSearchResult {
 pub struct FilePatchRequest {
 	pub scratch_space_id: String,
 	pub run_id: String,
+	pub claim_id: uuid::Uuid,
+	/// Only the original admission can apply the patch. Retries reconcile its receipt.
+	pub apply: bool,
 	pub patch: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -391,7 +415,12 @@ pub trait ExecutionPodRuntime: Send + Sync {
 	async fn backgrounds(&self, scratch_space_id: &str) -> Result<BackgroundProcesses>;
 	async fn stop_background(&self, operation_id: &str) -> Result<CommandResult>;
 	async fn python_start(&self, request: &PythonStartRequest) -> Result<PythonSession>;
-	async fn stop_run(&self, scratch_space_id: &str, run_id: &str) -> Result<Vec<String>>;
+	async fn stop_run(
+		&self,
+		scratch_space_id: &str,
+		run_id: &str,
+		reason: RunStopReason,
+	) -> Result<Vec<String>>;
 	async fn background_log(&self, request: &LogRequest) -> Result<LogChunk>;
 	async fn file_read(&self, request: &FileReadRequest) -> Result<FileChunk>;
 	async fn file_search(&self, request: &FileSearchRequest) -> Result<FileSearchResult>;

@@ -2,6 +2,7 @@
 use super::*;
 use aidash_application::capabilities::approvals::JudgeRequest;
 use aidash_application::ports::{InferenceProgressSink, ModelProvider};
+use aidash_application::recovery::ExecutionFailure;
 use aidash_domain::capabilities::skills::SkillMetadata;
 use aidash_domain::context::recovery::{Attempt, Outcome, Settlement};
 use aidash_domain::context::sources::{RetrievalKey, RetrievalScope};
@@ -772,7 +773,6 @@ impl ExecutionStore for Backend {
 	async fn calibration_samples(
 		&self,
 		upstream_model: &str,
-		_projection_version: u8,
 	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
 		assert_eq!(upstream_model, "fixture");
 		self.record("calibration.samples");
@@ -1258,7 +1258,6 @@ impl ExecutionAuthority for Backend {
 		&self,
 		messages: &[(i64, Uuid, usize)],
 		model: &ModelConfig,
-		_projection: aidash_domain::projection::ProjectionVersion,
 	) -> Result<HumanMediaBatch> {
 		let _ = model;
 		if !self.0.human_media_pending {
@@ -1866,6 +1865,7 @@ fn fixture() -> Fixture {
 			created_by: "human".into(),
 			dependencies: vec![],
 			parent_id: None,
+			started_by_duty: None,
 			revision: 0,
 			created_at: now,
 		}),
@@ -2235,45 +2235,136 @@ async fn remote_human_poll_preserves_waiting_until_home_answers(mut fixture: Fix
 	);
 	assert!(!calls.contains(&"provider.infer"));
 }
-/// An Outage Wait wakes with the short retries its outage spent still spent, so
-/// a failure of the woken step waits again instead of retrying for another
-/// minute. A Decider or Node outage keeps its own count, and its wait no
-/// generic one (ADR 0129).
 #[rstest]
-#[case::service(Some(aidash_domain::semantic::OUTAGE_RETRIES))]
-#[case::decider_or_node(None)]
+#[case::service(ExecutionFailure::ServiceOutage("Native memory".into()), "Native memory", false)]
+#[case::legacy_service(ExecutionFailure::ServiceOutage("Native memory".into()), "Native memory", true)]
+#[case::semantic(
+	ExecutionFailure::Semantic(aidash_domain::semantic::Failure::Unavailable),
+	"Semantic context",
+	false
+)]
+#[case::decider_after_node_retries(ExecutionFailure::DeciderOutage, "Decider", false)]
 #[tokio::test]
-async fn an_outage_wake_keeps_the_short_retries_its_wait_spent(
+async fn inference_failure_after_outage_wake_gets_its_first_retry(
 	mut fixture: Fixture,
-	#[case] spent: Option<u32>,
+	#[case] outage: ExecutionFailure,
+	#[case] service: &str,
+	#[case] legacy: bool,
 ) {
-	let wake_at = chrono::Utc::now();
-	fixture.run.state = RunState::Waiting(Box::new(WaitingState::Outage {
-		service: "Native memory".into(),
-		started_at: wake_at - chrono::Duration::minutes(5),
+	use aidash_domain::semantic::OUTAGE_RETRIES;
+	use chrono::{Duration, Utc};
+
+	let backend = fixture.backend.clone();
+	let token = backend.0.token;
+	let now = Utc::now();
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	if matches!(outage, ExecutionFailure::DeciderOutage) {
+		fixture.run.recovery.decider_retry = OUTAGE_RETRIES;
+	} else {
+		fixture.run.recovery.retry = Some(aidash_domain::RetryState {
+			count: OUTAGE_RETRIES,
+			at: now,
+		});
+	}
+	backend
+		.persist(&fixture.run, "fixture.saved", None)
+		.unwrap();
+	crate::recovery::recover(&backend, token, outage, now)
+		.await
+		.unwrap();
+	let (_, mut waiting) = last_write(&fixture);
+	let RunState::Waiting(wait) = &waiting.state else {
+		panic!("expected an Outage Wait");
+	};
+	let WaitingState::Outage {
+		service: waiting_for,
 		wake_at,
-		cadence: aidash_domain::run_state::OutageCadence::Service,
-		resume: ResumeState::Ready(ReadyState::default()),
-	}));
-	fixture.run.recovery.retry =
-		spent.map(|count| aidash_domain::RetryState { count, at: wake_at });
-	Executor::new(&fixture.backend)
-		.advance(
-			&mut fixture.run,
-			fixture.backend.0.token,
-			&mut fixture.backend.clone(),
+		..
+	} = wait.as_ref()
+	else {
+		panic!("expected an Outage Wait");
+	};
+	assert_eq!(waiting_for, service);
+	let mut check_at = *wake_at;
+	if legacy {
+		// Previously the same wait stored its spent retries in recovery.retry.
+		let outage = waiting.recovery.outage.as_mut().unwrap();
+		outage.short_retries_exhausted = false;
+		waiting.recovery.retry = Some(aidash_domain::RetryState {
+			count: OUTAGE_RETRIES,
+			at: now,
+		});
+		backend.persist(&waiting, "fixture.saved", None).unwrap();
+	}
+	if service == "Decider" {
+		// A Node can fail the visibility check before the Decider wait wakes.
+		for _ in 0..OUTAGE_RETRIES {
+			crate::recovery::recover(
+				&backend,
+				token,
+				ExecutionFailure::NodeUnreachable {
+					node: "aidash://other/sibling".into(),
+					retry: true,
+				},
+				check_at,
+			)
+			.await
+			.unwrap();
+			let (event, saved) = last_write(&fixture);
+			assert_eq!(event, "execution.node_retrying");
+			check_at = saved.recovery.retry.unwrap().at;
+		}
+	}
+	fixture.run = last_write(&fixture).1;
+	Executor::new(&backend)
+		.advance(&mut fixture.run, token, &mut backend.clone())
+		.await
+		.unwrap();
+	let (event, resumed) = last_write(&fixture);
+	assert_eq!(event, "execution.outage_resumed");
+	assert_eq!(resumed.phase(), RunPhase::Thinking);
+	if legacy {
+		// With the original service still down, the old wait keeps its cadence.
+		crate::recovery::recover(
+			&backend,
+			token,
+			ExecutionFailure::ServiceOutage(service.into()),
+			check_at,
 		)
 		.await
 		.unwrap();
-	assert_eq!(fixture.run.phase(), RunPhase::Ready);
-	let writes = fixture.backend.0.writes.lock().unwrap();
-	let (event, saved) = writes.last().unwrap();
-	assert_eq!(event, "execution.outage_resumed");
-	assert_eq!(
-		saved.recovery.retry.as_ref().map(|retry| retry.count),
-		spent
-	);
+		let (event, waited) = last_write(&fixture);
+		assert_eq!(event, "execution.outage_waiting");
+		check_at += Duration::minutes(5);
+		assert!(matches!(&waited.state, RunState::Waiting(wait)
+			if wait.reason() == "outage" && wait.deadline() == Some(check_at)));
+		fixture.run = waited;
+		Executor::new(&backend)
+			.advance(&mut fixture.run, token, &mut backend.clone())
+			.await
+			.unwrap();
+	}
+
+	crate::recovery::recover(
+		&backend,
+		token,
+		ExecutionFailure::Inference {
+			transport: true,
+			status: None,
+			message: "connection reset".into(),
+		},
+		check_at,
+	)
+	.await
+	.unwrap();
+	let (event, retried) = last_write(&fixture);
+	assert_eq!(event, "execution.retrying");
+	assert_eq!(retried.phase(), RunPhase::Thinking);
+	let retry = retried.recovery.retry.unwrap();
+	assert_eq!(retry.count, 1);
+	assert_eq!(retry.at, check_at + Duration::seconds(2));
 }
+
 #[rstest]
 #[case(TaskStatus::Completed, RunPhase::Completed)]
 #[case(TaskStatus::Failed, RunPhase::Failed)]
@@ -3961,6 +4052,19 @@ async fn truncated_summary_retries_once_with_a_smaller_range(
 			.collect::<Vec<_>>()
 	);
 	assert!(!reserved.contains(&fixture.backend.0.token));
+	let usage = fixture.backend.0.usage.lock().unwrap();
+	let summaries: Vec<_> = usage
+		.iter()
+		.filter(|(attempt, _)| attempt.purpose == UsagePurpose::Summary)
+		.collect();
+	let [(first, _), (retry, _)] = summaries.as_slice() else {
+		panic!("expected two summary dispatches");
+	};
+	assert_ne!(first.attempt, retry.attempt);
+	let first_call = first.model_call.as_ref().unwrap();
+	let retry_call = retry.model_call.as_ref().unwrap();
+	assert!(first_call.retry_key.is_some());
+	assert_eq!(first_call.retry_key, retry_call.retry_key);
 }
 
 #[rstest]
@@ -6252,6 +6356,7 @@ async fn capability_descriptions_are_recorded_whole_or_deferred(
 struct RefusedEarlyRead {
 	tool: Arc<dyn ExecutionTool>,
 	noted: bool,
+	invalid_input: Option<&'static str>,
 }
 
 #[async_trait]
@@ -6266,6 +6371,11 @@ impl ExecutionTool for RefusedEarlyRead {
 
 	fn replay_safe(&self) -> bool {
 		self.tool.replay_safe()
+	}
+
+	fn validate_input(&self, _: &Value) -> Result<()> {
+		self.invalid_input
+			.map_or(Ok(()), |message| Err(Error::Invalid(message.into())))
 	}
 
 	async fn invoke(&self, _: &Run, _: Value, key: &str) -> Result<Value> {
@@ -6305,6 +6415,7 @@ async fn early_read_refusals_reach_the_next_model_request(
 		Arc::new(RefusedEarlyRead {
 			tool: Advertised::builtin(name),
 			noted: false,
+			invalid_input: None,
 		}),
 	);
 	respond(
@@ -6335,6 +6446,44 @@ async fn early_read_refusals_reach_the_next_model_request(
 }
 
 #[rstest]
+#[case::record("thread_read", json!({"kind":"message","id":Uuid::new_v4(),"extra":true}))]
+#[case::observation("thread_observe", json!({"extra":true}))]
+#[tokio::test]
+async fn fitted_reads_return_the_argument_error(
+	mut fixture: Fixture,
+	#[case] name: &'static str,
+	#[case] arguments: Value,
+) {
+	let message = "The argument extra is not declared.";
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.tools_by_alias
+		.insert(
+			name.into(),
+			Arc::new(RefusedEarlyRead {
+				tool: Advertised::builtin(name),
+				noted: false,
+				invalid_input: Some(message),
+			}),
+		);
+	respond(
+		&mut fixture.run,
+		vec![call("invalid-read", name, arguments)],
+	);
+	fixture.run.state.tool_mut().unwrap().request_window = 120_000;
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.tool_recorded");
+	assert_eq!(
+		original_tool_result(&fixture, &saved),
+		json!({"error":message})
+	);
+	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
+}
+
+#[rstest]
 #[tokio::test]
 async fn an_early_read_with_a_refusal_note_names_the_stopped_call(mut fixture: Fixture) {
 	let name = "skill_read";
@@ -6346,6 +6495,7 @@ async fn an_early_read_with_a_refusal_note_names_the_stopped_call(mut fixture: F
 			Arc::new(RefusedEarlyRead {
 				tool: Advertised::builtin(name),
 				noted: true,
+				invalid_input: None,
 			}),
 		);
 	let stopped = call("refused-read", name, json!({"skill":"testing@1.0.0"}));

@@ -295,6 +295,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "budgets"
 		| "budget_notices"
 		| "budget_spend"
+		| "egress_usage_daily"
 		| "budget_lineage"
 		| "agent_knowledge"
 		| "agent_plugin_copies"

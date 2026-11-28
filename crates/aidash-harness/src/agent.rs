@@ -837,7 +837,7 @@ impl<'a> Executor<'a> {
 		harness_contract: aidash_domain::harness_contract::HarnessContract,
 		mut plan: aidash_application::context::SummaryPlan,
 		tools: &Tools,
-		retry_truncated: bool,
+		retry_key: Option<&str>,
 		cache_breakpoints: bool,
 	) -> Result<()> {
 		use aidash_application::context::{
@@ -978,6 +978,14 @@ impl<'a> Executor<'a> {
 		let (Some(first), Some(last)) = (plan.absorbed.first(), plan.absorbed.last()) else {
 			return Err(Error::Context(ContextFailure::ContextUnreducible));
 		};
+		let retry_truncated = retry_key.is_none();
+		let retry_key = retry_key.map(str::to_owned).unwrap_or_else(|| {
+			format!(
+				"{}:{}:{}:{}",
+				summarizer.definition_digest, first.seq, last.seq, model_call.request_digest
+			)
+		});
+		let model_call = model_call.with_retry_key(&retry_key);
 		// The candidate carries the previous summary's sources as well.
 		// A continued request shows the summarizer everything it renders, so
 		// the summary depends on all of it, not only what it folds.
@@ -1200,7 +1208,7 @@ impl<'a> Executor<'a> {
 							harness_contract,
 							plan,
 							tools,
-							false,
+							Some(&retry_key),
 							cache_breakpoints,
 						))
 						.await;
@@ -1452,9 +1460,7 @@ impl<'a> Executor<'a> {
 		// Read before the retry state is cleared: this attempt may degrade an
 		// unavailable thread slot when it is the last one (ADR 0059).
 		let degrade_on_outage = run.recovery.degrades_on_outage();
-		// An Outage Wait keeps the retry count its outage spent; waking it
-		// restores that count below.
-		let waited_retry = run.recovery.retry.take();
+		run.recovery.retry = None;
 		// The count survives lease-retaining checkpoints of this step; the save
 		// that ends the step resets it (see `Run::worker_snapshot`).
 		let lease_recoveries = run.recovery.lease_recoveries;
@@ -1623,7 +1629,7 @@ impl<'a> Executor<'a> {
 						&& !run.context.estimate.demoted =>
 					{
 						let samples = store
-							.calibration_samples(&model_cfg.model_id, ProjectionVersion::Native.number())
+							.calibration_samples(&model_cfg.model_id)
 							.await?;
 						let snapshot = EstimateSnapshot::choose(
 							run.step,
@@ -1976,7 +1982,6 @@ impl<'a> Executor<'a> {
 				}
 				let media = Box::pin(resolve_model_input_media(
 					self.environment,
-					ProjectionVersion::Native,
 					guard,
 					if run_message_catchup {
 						&[]
@@ -2023,7 +2028,6 @@ impl<'a> Executor<'a> {
 				let context_window = window.saturating_sub(
 					aidash_domain::provider::ModelRequest::content_parts_reservation(
 						&media.parts,
-						ProjectionVersion::Native,
 						input_format,
 					)?,
 				);
@@ -2295,7 +2299,7 @@ impl<'a> Executor<'a> {
                         // request fit (ADR 0125): a failed summary is dropped and
                         // the step goes on with the projection it already has.
                         let forced = plan.pruned.offload_reads.summary_pending && plan.before_tokens <= fitting.budget.window;
-                        return match Box::pin(self.summarize(run, token, guard, visibility, home.as_ref(), &fitting, &agent.model, agent.harness_contract, *plan, &tools, true, explicit_cache)).await {
+                        return match Box::pin(self.summarize(run, token, guard, visibility, home.as_ref(), &fitting, &agent.model, agent.harness_contract, *plan, &tools, None, explicit_cache)).await {
                             // Every exit of `summarize` settles its attempt first.
                             Err(Error::Context(_) | Error::ContextOverflow) if forced => {
                                 run.context.offload_reads.release();
@@ -3233,6 +3237,10 @@ connection: None,
 				}
 				let mut prepared_result = None;
 				if let Some(fitting) = contract.behavior.fitting_for(&call.arguments) {
+					if matches!(fitting, ResultFitting::ThreadRecord | ResultFitting::Observation) {
+						// These fitters read directly from Home.
+						tool_step!(call, async { tool.validate_input(&call.arguments) });
+					}
 					let (range, saved) = tool_step!(call, async {
 						tool_result_plan(run.state.tool()?, fitting, &call, run.step, cursor)
 					});
@@ -3432,16 +3440,25 @@ connection: None,
 				} else if let Some(output) = prepared_result {
 					output
 				} else {
-					// An Authority Change (such as creating a Node) takes the Tenant's
-					// policy exclusively; this Run's own shared lease would make it wait
-					// on itself, so the Run releases its locks while the call runs.
-					let releases_authority = contract.behavior.authority_change && guard.is_some();
-					if releases_authority && let Some(guard) = guard {
-						guard.suspend().await?;
-						visibility.suspend().await?;
+					// Authority Changes enter without the Run's policy locks. A Scratch
+					// Space file call keeps them through Binding admission and releases
+					// them at the tool's Runner boundary.
+					let runner_file = pod_file_call(run, &contract.identity, &call.arguments);
+					if let Some(guard) = guard {
+						if contract.behavior.authority_change {
+							guard.suspend().await?;
+						}
+						if contract.behavior.authority_change || runner_file {
+							visibility.suspend().await?;
+						}
 					}
 					let (invoked, note) = refusal_note::scoped(tool.invoke(run, call.arguments.clone(), &key)).await;
-					if releases_authority && let Some(guard) = guard {
+					if (contract.behavior.authority_change || runner_file) && let Some(guard) = guard {
+						// The file tool reacquired authority to settle. Release it before
+						// the visibility gate so a waiting Authority Change can proceed.
+						if runner_file {
+							guard.suspend().await?;
+						}
 						let resumed = visibility.resume().await;
 						guard.resume().await?;
 						resumed?;
@@ -3508,7 +3525,7 @@ connection: None,
 						selections = adjusted;
 					}
 					tool_step!(*call, async {
-						check_model_media_headroom(headroom, parts, &model, ProjectionVersion::Native)
+						check_model_media_headroom(headroom, parts, &model)
 					}, unfinished_key);
 					let progress = run.state.tool_mut()?;
 					progress.deferred_selected_media = selections[..deferred_count].to_vec();
@@ -3827,16 +3844,8 @@ connection: None,
 						run.recovery.home_poll.observe(true);
 						resume.into_state()
 					}
-					WaitingState::Outage { resume, .. } => {
-						// The short retries stay spent across the wake-up, so the
-						// next failure waits again instead of retrying for another
-						// minute (ADR 0129). The wait records a count only for an
-						// outage counted by `recovery.retry` (semantic context, a
-						// service); a Decider or Node outage keeps its own.
-						run.recovery.retry = waited_retry.map(|retry| aidash_domain::RetryState {
-							at: chrono::Utc::now(),
-							..retry
-						});
+					WaitingState::Outage { service, resume, .. } => {
+						crate::recovery::restore_outage_wait(run, &service);
 						resume.into_state()
 					}
 					WaitingState::Timer { resume, .. } | WaitingState::Human { resume, .. } => {
@@ -4273,7 +4282,6 @@ async fn prepare_tool_result(
 }
 async fn resolve_model_input_media(
 	environment: &dyn ExecutionEnvironment,
-	projection: ProjectionVersion,
 	guard: Option<&dyn ExecutionAuthority>,
 	selections: &[ModelMedia],
 	messages: &[(i64, Uuid, usize)],
@@ -4301,7 +4309,7 @@ async fn resolve_model_input_media(
 	} else {
 		guard
 			.ok_or(Error::Forbidden)?
-			.human_message_media(messages, model, projection)
+			.human_message_media(messages, model)
 			.await?
 	};
 	let batch_headroom = human
@@ -4319,7 +4327,6 @@ async fn resolve_model_input_media(
 		batch_headroom,
 		human.through_seq.is_some(),
 		model,
-		projection,
 	);
 	if !model.has_current_media_route_for_parts(&parts) {
 		return Err(Error::MediaRouteUnavailable {
@@ -4364,6 +4371,32 @@ fn remote_budget(guard: Option<&dyn ExecutionAuthority>, error: Error) -> Error 
 			Error::RemoteSemantic(Failure::ContextBudget)
 		}
 		error => error,
+	}
+}
+
+fn pod_file_call(run: &Run, identity: &ToolIdentity, input: &Value) -> bool {
+	use aidash_domain::tool::{concurrency, providers::core_provider};
+	let uses_runner =
+		|operation| operation == "attachment_copy" || concurrency::pod_file_call(operation, input);
+	match identity {
+		ToolIdentity::Builtin(name) => name.strip_prefix("builtin:").is_some_and(uses_runner),
+		ToolIdentity::Descriptor(identity) => run
+			.context
+			.binding_snapshot
+			.as_ref()
+			.and_then(|snapshot| {
+				snapshot
+					.bindings
+					.iter()
+					.find(|binding| binding.identity == *identity)
+			})
+			.is_some_and(|binding| {
+				let config = &binding.definition.config;
+				let operation = config["operation"].as_str().unwrap_or_default();
+				core_provider(operation).is_some_and(|provider| config["provider"] == provider)
+					&& uses_runner(operation)
+			}),
+		ToolIdentity::Registry(_) | ToolIdentity::AgentPlugin(_) => false,
 	}
 }
 

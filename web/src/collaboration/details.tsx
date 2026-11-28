@@ -78,6 +78,7 @@ import {
 import { collaborationCopy } from "./copy";
 import { threadCopy } from "./thread-copy";
 import { InferenceProgress } from "./inference-progress";
+import { OutageWait } from "./outage-wait";
 import { abandonable, resumableRun } from "./thread-model";
 import { isLocalRun } from "../node-selection";
 import {
@@ -525,27 +526,6 @@ export function OperationsDialog({
  * Steps that went without optional Thread semantic context (ADR 0059). Only a
  * Run local to its executing node degrades, which need not be the viewer's node.
  */
-function OutageWait({ run }: { run: Pick<Run, "state"> }) {
-  const { t } = useI18n();
-  const state = run.state;
-  if (state?.phase !== "WAITING" || state.data.reason !== "outage") return null;
-  const { service, started_at, wake_at } = state.data;
-  return (
-    <section className="grid min-w-0 gap-1.5" role="status">
-      <p className="text-xs font-medium text-foreground">
-        {t("runOutageWait")}: {service}
-      </p>
-      <Hint>{t("runOutageWaitHint")}</Hint>
-      <Facts
-        items={[
-          [t("runOutageWaitSince"), new Date(started_at).toLocaleString()],
-          [t("runOutageWaitNextTry"), new Date(wake_at).toLocaleString()],
-        ]}
-      />
-    </section>
-  );
-}
-
 function DegradedContext({ run }: { run: Pick<Run, "recovery"> }) {
   const { t } = useI18n();
   const degraded = run.recovery?.degraded;
@@ -600,6 +580,7 @@ function RunPanel({
     getNextPageParam: (last, pages) =>
       last.invocations.length === 100 ||
       last.egress_requests?.length === 100 ||
+      last.egress_waits?.length === 100 ||
       last.provider_tool_activity?.length === 100
         ? pages.length * 100
         : undefined,
@@ -960,6 +941,24 @@ function RunPanel({
                 <JsonView value={request} />
               </Disclosure>
             ))}
+        </Panel>
+      )}
+      {query.data?.pages.some((page) => page.egress_waits?.length) && (
+        <Panel
+          title={locale === "ja-JP" ? "外部接続の待ち時間" : "Egress waits"}
+        >
+          <ul className="space-y-1 text-sm">
+            {query.data.pages
+              .flatMap((page) => page.egress_waits ?? [])
+              .map((wait) => (
+                <li key={wait.id} className="flex justify-between gap-2">
+                  <span className="break-all">{wait.host}</span>
+                  <span className="shrink-0 tabular-nums">
+                    {wait.wait_ms.toLocaleString(locale)} ms
+                  </span>
+                </li>
+              ))}
+          </ul>
         </Panel>
       )}
       <Panel title={t("toolCalls")}>

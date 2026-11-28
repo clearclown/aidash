@@ -9,8 +9,7 @@ use crate::{
 	ports::capabilities::{
 		AcceptedOperation, OperationAdmissionScope,
 		execution_pod::{
-			CommandRequest, CommandResult, ExecutionPodError, ExecutionPodErrorCode,
-			PythonStartRequest,
+			CommandRequest, CommandResult, ExecutionPodError, ExecutionPodErrorCode, RunStopReason,
 		},
 		pod_operations::{PodContext, PodOperation, PodOperationRepository},
 	},
@@ -43,12 +42,18 @@ pub async fn accept<O: Send>(
 	scope: &mut dyn OperationAdmissionScope<O>,
 	run: &RunMetadata,
 	input: ShellRequest,
+	expected_session_id: Option<Uuid>,
 	kind: &str,
 	scratch_space_id: &str,
 ) -> Result<Value> {
-	let limits = scope.limits();
-	let seconds = input.seconds(limits)?;
-	let extra = json!({"runtime": POD_RUNTIME, "scratch_space_id": scratch_space_id});
+	let mut limits = scope.limits();
+	if input.background && kind != SHELL || input.notify_on_exit && !input.background {
+		return Err(Error::Invalid("INVALID_BACKGROUND_OPTIONS".into()));
+	}
+	let mut extra = json!({"runtime": POD_RUNTIME, "scratch_space_id": scratch_space_id});
+	if let Some(session_id) = expected_session_id {
+		extra["expected_session_id"] = json!(session_id);
+	}
 	let digest = input.digest(kind, run.id, &extra);
 	let key = input.key(run.id);
 	if let Some((previous, previous_digest)) = scope.previous(&key).await? {
@@ -57,6 +62,20 @@ pub async fn accept<O: Send>(
 		}
 		return scope.result(&previous, 0).await;
 	}
+	if input.background {
+		limits.maximum_seconds = scope.background_maximum_seconds().await?;
+		let requested = input.timeout_seconds.ok_or_else(|| {
+			Error::Invalid("BACKGROUND_TIME_LIMIT_REQUIRED: provide timeout_seconds".into())
+		})?;
+		if requested > limits.maximum_seconds {
+			return Err(Error::Invalid(format!(
+				"{}{}",
+				aidash_domain::capabilities::errors::BACKGROUND_LIMIT_PREFIX,
+				limits.maximum_seconds,
+			)));
+		}
+	}
+	let seconds = input.seconds(limits)?;
 	if !limits.admission {
 		return Err(Error::Conflict("CAPABILITIES_DISABLED".into()));
 	}
@@ -68,6 +87,8 @@ pub async fn accept<O: Send>(
 	let id = scope.operation_id();
 	let mut value = json!({
 		"command": input.command,
+		"background": input.background,
+		"notify_on_exit": input.notify_on_exit,
 		"seconds": seconds,
 		"maximum_seconds": limits.maximum_seconds,
 		"revision": scope.area().revision,
@@ -108,9 +129,13 @@ pub fn command_request(operation: &PodOperation, context: &PodContext) -> Result
 			.as_str()
 			.ok_or_else(|| Error::Invalid("Pod operation has no command".into()))?
 			.to_owned(),
+		expected_session_id: serde_json::from_value(
+			operation.input["expected_session_id"].clone(),
+		)?,
 		cwd: None,
 		timeout_seconds: Some(u32::try_from(seconds).unwrap_or(u32::MAX)),
-		background: false,
+		background: operation.input["background"] == true,
+		notify_on_exit: operation.input["notify_on_exit"] == true,
 		proxy_credential: context.credential.clone(),
 	})
 }
@@ -137,6 +162,10 @@ fn error_value(code: &str, message: &str) -> Value {
 	.expect("serializable error")
 }
 
+fn terminal_background_notice(operation: &PodOperation, status: &str) -> bool {
+	operation.input["notify_on_exit"] == true && !matches!(status, "queued" | "running")
+}
+
 /// The state and result a Runner report gives a Pod operation. `now` is
 /// seconds since the epoch, used as the start when the Runner first reports
 /// the command running; the Runner's `CommandResult` has no start time.
@@ -155,8 +184,36 @@ pub fn observe(operation: &PodOperation, reply: &CommandResult, now: f64) -> (St
 	if status != "queued" && !object.contains_key("started_at") {
 		object.insert("started_at".into(), json!(now));
 	}
+	if let Some(uid) = &reply.pod_uid {
+		object.insert("pod_uid".into(), json!(uid));
+	}
+	if let Some(reason) = &reply.stop_reason {
+		object.insert("stop_reason".into(), json!(reason));
+	}
+	if terminal_background_notice(operation, status) {
+		let mut tail = decode(reply.output_tail.as_deref());
+		if tail.is_empty() {
+			tail = decode(reply.stdout.as_deref());
+			tail.extend(decode(reply.stderr.as_deref()));
+		}
+		let tail = String::from_utf8_lossy(&tail[tail.len().saturating_sub(4096)..]);
+		let tail = &tail[tail.ceil_char_boundary(tail.len().saturating_sub(4096))..];
+		object.insert(
+			"background_exit".into(),
+			json!({
+				"operation_id": operation.id,
+				"status": status,
+				"exit_code": reply.exit_code,
+				"stop_reason": reply.stop_reason,
+				"output_tail": tail,
+			}),
+		);
+	}
 	if let Some(left) = &reply.left_running {
 		object.insert("left_running".into(), json!(left));
+	}
+	if python && let Some(session_id) = reply.session_id {
+		object.insert("session_id".into(), json!(session_id));
 	}
 	let terminal = !matches!(status, "queued" | "running");
 	let mut output = Vec::new();
@@ -272,7 +329,10 @@ pub fn observe(operation: &PodOperation, reply: &CommandResult, now: f64) -> (St
 	if terminal {
 		// A deadline is shown only while the command runs (#756).
 		object.remove("started_at");
-		object.insert("termination_confirmed".into(), json!(state != "uncertain"));
+		object.insert(
+			"termination_confirmed".into(),
+			json!(state != "uncertain" || reply.stop_reason.is_some()),
+		);
 		object.insert(
 			"effects_may_have_occurred".into(),
 			json!(reply.outcome.as_deref() != Some("not_started")),
@@ -342,24 +402,17 @@ async fn submit(
 	// A withdrawal or cancel may have moved the row since it was read; such a
 	// row is never sent.
 	let current = repository.load(operation.id).await?;
-	if current.state != operation.state || current.result["dispatch_pending"] != true {
+	if current.state != operation.state
+		|| current.result["dispatch_pending"] != true
+		|| current.run_finished
+		|| current.run_cancelled
+	{
 		return Ok(());
 	}
 	let reply = if operation.kind == PYTHON {
-		// The cell would start a session without the Run credential, so the
-		// session is started first with it (ADR 0136).
-		match context
-			.runtime
-			.python_start(&PythonStartRequest {
-				scratch_space_id: request.scratch_space_id.clone(),
-				run_id: request.run_id.clone(),
-				proxy_credential: context.credential.clone(),
-			})
-			.await
-		{
-			Ok(_) => context.runtime.python_cell(&request).await,
-			Err(error) => Err(error),
-		}
+		// The Runner selects the interpreter and queues the cell together.
+		// The credential authorizes a fresh interpreter (ADR 0136).
+		context.runtime.python_cell(&request).await
 	} else {
 		context.runtime.execute(&request).await
 	};
@@ -389,13 +442,12 @@ async fn submit(
 		}
 		Err(ExecutionPodError::Remote { code, message }) => {
 			// The Runner answered, so it holds nothing for this operation.
+			let mut result = refused(operation, &code.to_string(), &message);
+			if code == ExecutionPodErrorCode::SessionReset {
+				result["session_reset"] = json!(true);
+			}
 			repository
-				.save(
-					operation.id,
-					&operation.state,
-					"failed",
-					&refused(operation, &code.to_string(), &message),
-				)
+				.save(operation.id, &operation.state, "failed", &result)
 				.await?;
 			Ok(())
 		}
@@ -409,9 +461,29 @@ async fn submit(
 pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<()> {
 	let operation = repository.load(id).await?;
 	if !active(&operation.state) {
+		if operation.run_cancelled
+			&& operation.result["left_running"].is_string()
+			&& operation.result["run_stop_confirmed"] != true
+		{
+			let context = repository.context(&operation).await?;
+			context
+				.runtime
+				.stop_run(
+					context.scratch_space_id(),
+					&operation.run_id.to_string(),
+					RunStopReason::RunCancelled,
+				)
+				.await
+				.map_err(tool_error)?;
+			let mut result = operation.result.clone();
+			result["run_stop_confirmed"] = json!(true);
+			repository
+				.save(operation.id, &operation.state, &operation.state, &result)
+				.await?;
+		}
 		return Ok(());
 	}
-	if operation.state == "prepared" && operation.run_finished {
+	if operation.state == "prepared" && (operation.run_finished || operation.run_cancelled) {
 		let mut result = refused(
 			&operation,
 			"RUN_NOT_ACTIVE",
@@ -447,6 +519,17 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 		// Run's processes) or its Scratch Space is gone. Retrying would keep it
 		// active forever, so it ends with an unknown outcome.
 		Err(Error::Forbidden | Error::NotFound(_) | Error::Unauthorized) => {
+			if operation.input["background"] == true
+				&& let Some(reply) = repository.background_after_context_lost(&operation).await?
+			{
+				if !matches!(reply.status.as_str(), "queued" | "running") {
+					let (state, result) = observe(&operation, &reply, now());
+					repository
+						.save(operation.id, &operation.state, &state, &result)
+						.await?;
+				}
+				return Ok(());
+			}
 			let mut result = operation.result.clone();
 			if !result.is_object() {
 				result = json!({});
@@ -501,12 +584,24 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 			};
 			submit(repository, &submitted, &context).await
 		}
-		"submitted" if dispatch_pending && !operation.run_finished => {
+		"submitted" if dispatch_pending && !operation.run_finished && !operation.run_cancelled => {
 			submit(repository, &operation, &context).await
 		}
 		"cancelling" | "submitted" | "running" => {
-			let stopping = operation.state == "cancelling" || operation.run_finished;
-			if stopping && operation.run_finished {
+			let stopping = operation.state == "cancelling"
+				|| operation.run_cancelled
+				|| (operation.run_finished && operation.input["background"] != true);
+			if operation.run_cancelled {
+				context
+					.runtime
+					.stop_run(
+						context.scratch_space_id(),
+						&operation.run_id.to_string(),
+						RunStopReason::RunCancelled,
+					)
+					.await
+					.map_err(tool_error)?;
+			} else if stopping && operation.run_finished && operation.input["background"] != true {
 				// The Run ended: stop all its foreground work, leaving its
 				// Background processes and previews running.
 				context
@@ -517,11 +612,13 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 			} else if stopping {
 				// An explicit cancel stops only this command: a Run may have
 				// several foreground commands running at once.
-				match context
-					.runtime
-					.stop_command(&operation.id.to_string())
-					.await
-				{
+				let operation_id = operation.id.to_string();
+				let stop = if operation.input["background"] == true {
+					context.runtime.stop_background(&operation_id).await
+				} else {
+					context.runtime.stop_command(&operation_id).await
+				};
+				match stop {
 					Ok(_)
 					| Err(ExecutionPodError::Remote {
 						code: ExecutionPodErrorCode::CommandNotFound,

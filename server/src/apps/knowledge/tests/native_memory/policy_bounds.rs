@@ -995,6 +995,7 @@ async fn deleting_an_unprojected_unit_does_not_consume_full_search_capacity(
 		thread,
 		aidash_server::semantic::ConfigureIndex {
 			expected_revision: 0,
+			acknowledge_memory_embeddings: false,
 			spec,
 		},
 	)
@@ -1326,7 +1327,9 @@ pub(super) async fn run_visible(
 			tier_limits: Arc::new(aidash_application::ports::nodes::NoTierLimits),
 			preview: None,
 			dashboard_origin: "http://localhost:3000".into(),
+			transaction_seed_key: [7; 32],
 			scratch_policy: Default::default(),
+			egress_prices: Default::default(),
 			credential_max_seconds: 90 * 24 * 60 * 60,
 		},
 		client: reqwest::Client::new(),

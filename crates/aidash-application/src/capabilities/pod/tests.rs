@@ -5,7 +5,7 @@ use crate::ports::capabilities::execution_pod::{
 	FilePatchResult, FileReadRequest, FileSearchRequest, FileSearchResult, FileWriteRequest,
 	FileWriteResult, LogChunk, LogRequest, ManifestFile, McpCallRequest, McpCallResult, McpSession,
 	McpStartRequest, PodReceipt, PreviewStartRequest, PreviewTarget, PythonSession,
-	Result as PodResult,
+	PythonStartRequest, Result as PodResult,
 };
 use std::{
 	collections::VecDeque,
@@ -17,7 +17,6 @@ use std::{
 pub(crate) struct Runtime {
 	pub(crate) calls: Mutex<Vec<String>>,
 	pub(crate) requests: Mutex<Vec<CommandRequest>>,
-	pub(crate) starts: Mutex<Vec<PythonStartRequest>>,
 	pub(crate) replies: Mutex<VecDeque<PodResult<CommandResult>>>,
 	pub(crate) ensure_error: Mutex<Option<ExecutionPodError>>,
 	/// Scratch Space files by path, which file reads, writes and manifests use.
@@ -137,7 +136,6 @@ impl ExecutionPodRuntime for Runtime {
 	}
 	async fn python_start(&self, request: &PythonStartRequest) -> PodResult<PythonSession> {
 		self.call("python_start");
-		self.starts.lock().unwrap().push(request.clone());
 		Ok(PythonSession {
 			operation_id: "session".into(),
 			scratch_space_id: request.scratch_space_id.clone(),
@@ -145,8 +143,21 @@ impl ExecutionPodRuntime for Runtime {
 			socket_path: "/tmp/s".into(),
 		})
 	}
-	async fn stop_run(&self, _: &str, _: &str) -> PodResult<Vec<String>> {
-		unimplemented!()
+	async fn stop_run(
+		&self,
+		_: &str,
+		_: &str,
+		reason: crate::ports::capabilities::execution_pod::RunStopReason,
+	) -> PodResult<Vec<String>> {
+		match reason {
+			crate::ports::capabilities::execution_pod::RunStopReason::RunCancelled => {
+				self.call("run_cancelled")
+			}
+			crate::ports::capabilities::execution_pod::RunStopReason::RunAuthorityRevoked => {
+				self.call("run_authority_revoked")
+			}
+		}
+		Ok(vec![])
 	}
 	async fn background_log(&self, request: &LogRequest) -> PodResult<LogChunk> {
 		self.call("background_log");
@@ -350,6 +361,7 @@ fn operation(kind: &str, state: &str) -> PodOperation {
 			"runtime":"pod","scratch_space_id":"space"}),
 		result: json!({}),
 		run_finished: false,
+		run_cancelled: false,
 	}
 }
 
@@ -381,7 +393,11 @@ pub(crate) fn reply(status: &str) -> CommandResult {
 		error_code: None,
 		message: None,
 		python_result: None,
+		pod_uid: None,
+		session_id: None,
 		left_running: None,
+		stop_reason: None,
+		output_tail: None,
 		session_replaced: None,
 	}
 }
@@ -579,17 +595,46 @@ async fn a_pod_that_cannot_start_fails_the_command_before_it_is_sent() {
 }
 
 #[tokio::test]
-async fn a_python_cell_starts_the_session_with_the_run_credential_first() {
+async fn a_python_cell_carries_the_run_credential_and_returns_its_session() {
 	let (repository, runtime) = repository(operation(PYTHON, "prepared"));
-	runtime.reply(Ok(reply("queued")));
+	let session_id = Uuid::from_u128(12);
+	let mut accepted = reply("queued");
+	accepted.session_id = Some(session_id);
+	runtime.reply(Ok(accepted));
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
-	assert_eq!(runtime.calls(), ["ensure", "python_start", "python_cell"]);
-	let start = runtime.starts.lock().unwrap()[0].clone();
+	assert_eq!(runtime.calls(), ["ensure", "python_cell"]);
+	let request = runtime.requests.lock().unwrap()[0].clone();
 	assert_eq!(
-		start.proxy_credential,
+		request.proxy_credential,
 		Some(EgressCredential("run-credential".into()))
 	);
-	assert_eq!(start.run_id, Uuid::from_u128(9).to_string());
+	assert_eq!(request.run_id, Uuid::from_u128(9).to_string());
+	assert_eq!(
+		repository.operation.lock().unwrap().result["session_id"],
+		json!(session_id)
+	);
+}
+
+#[tokio::test]
+async fn a_stale_python_cell_reports_reset_without_effects() {
+	let mut operation = operation(PYTHON, "prepared");
+	let expected = Uuid::from_u128(12);
+	operation.input["expected_session_id"] = json!(expected);
+	let (repository, runtime) = repository(operation);
+	runtime.reply(Err(ExecutionPodError::Remote {
+		code: ExecutionPodErrorCode::SessionReset,
+		message: "Rebuild the Python session before retrying.".into(),
+	}));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	let saved = repository.operation.lock().unwrap();
+	assert_eq!(saved.state, "failed");
+	assert_eq!(saved.result["error"]["code"], "SESSION_RESET");
+	assert_eq!(saved.result["effects_may_have_occurred"], false);
+	assert_eq!(saved.result["session_reset"], true);
+	assert_eq!(
+		serde_json::to_value(&runtime.requests.lock().unwrap()[0]).unwrap()["expected_session_id"],
+		json!(expected)
+	);
 }
 
 #[tokio::test]
@@ -626,6 +671,39 @@ async fn a_finished_runs_command_stops_with_the_runs_foreground_work() {
 	runtime.reply(Ok(reply("stopped")));
 	drive(&repository, Uuid::from_u128(7)).await.unwrap();
 	assert_eq!(runtime.calls(), ["cancel_waiting", "result"]);
+}
+
+#[rstest::rstest]
+#[case::completed(false, vec!["result"])]
+#[case::cancelled(true, vec!["run_cancelled", "result"])]
+#[tokio::test]
+async fn background_settlement_distinguishes_run_completion_and_cancellation(
+	#[case] cancelled: bool,
+	#[case] calls: Vec<&str>,
+) {
+	let mut running = operation(SHELL, "running");
+	running.run_finished = true;
+	running.run_cancelled = cancelled;
+	running.input["background"] = json!(true);
+	running.input["notify_on_exit"] = json!(true);
+	let (repository, runtime) = repository(running);
+	let status = if cancelled { "stopped" } else { "completed" };
+	let mut result = reply(status);
+	result.exit_code = Some(if cancelled { -9 } else { 0 });
+	result.stop_reason = cancelled.then(|| "run_cancelled".to_owned());
+	result.output_tail = Some(STANDARD.encode(format!("{}exit", "x".repeat(4096))));
+	runtime.reply(Ok(result));
+	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	assert_eq!(runtime.calls(), calls);
+	let saved = repository.operation.lock().unwrap();
+	let notice = &saved.result["background_exit"];
+	assert_eq!(notice["status"], status);
+	assert_eq!(notice["exit_code"], if cancelled { -9 } else { 0 });
+	assert_eq!(
+		notice["stop_reason"].as_str(),
+		cancelled.then_some("run_cancelled")
+	);
+	assert_eq!(notice["output_tail"], format!("{}exit", "x".repeat(4092)));
 }
 
 #[tokio::test]

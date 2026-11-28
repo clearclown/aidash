@@ -347,12 +347,7 @@ impl ServiceSecrets {
 		if destination == aidash_domain::keyless::Destination::Forbidden {
 			return Err(Error::Forbidden);
 		}
-		// An External service may only lower the Deployment's maximums (ADR
-		// 0054). Registration checked them then; a version registered before
-		// they were lowered is not used above them now.
-		if let Some(limits) = definition.limits {
-			limits.lower_than(deployment_ceilings(store))?;
-		}
+		check_service_limits(store, &definition)?;
 		// The Space's daily allowance and the service's own daily share are
 		// read in the transaction that writes the request record, before any
 		// secret is attached. A spent budget, or a failed read, rolls back:
@@ -378,6 +373,8 @@ impl ServiceSecrets {
 			.status(0)
 			.sent_bytes(0)
 			.received_bytes(0)
+			.scope_charged_sent(0)
+			.scope_charged_received(0)
 			.duration_ms(0)
 			.admission_ms(None)
 			.settle_ms(None)
@@ -417,16 +414,23 @@ impl ServiceSecrets {
 	}
 }
 
-/// The Deployment's maximums for an External service's limits, the same ones
-/// registration validates against.
-fn deployment_ceilings(store: &Store) -> aidash_domain::egress::Limits {
-	store
+/// Registration checks limits against the Deployment maximums (ADR 0054).
+/// Check again when using a version because those maximums can be lowered.
+pub(crate) fn check_service_limits(
+	store: &Store,
+	definition: &ExternalService,
+) -> aidash_domain::Result<()> {
+	let ceilings = store
 		.capabilities
 		.0
 		.egress
 		.as_ref()
 		.map(|egress| egress.limits)
-		.unwrap_or_default()
+		.unwrap_or_default();
+	if let Some(limits) = definition.limits {
+		limits.lower_than(ceilings)?;
+	}
+	Ok(())
 }
 
 /// The host a request record names for a Tenant Secret, never its value. A
@@ -487,7 +491,12 @@ impl ServiceMeter {
 	/// Adds forwarded bytes to the request record, then rechecks, in one
 	/// transaction, so that a store failure leaves nothing half committed for
 	/// the gateway's retry to count twice.
-	async fn record_and_recheck(&self, direction: Direction, bytes: i64) -> Result<Result<()>> {
+	async fn record_and_recheck(
+		&self,
+		direction: Direction,
+		bytes: i64,
+		cumulative: bool,
+	) -> Result<Result<()>> {
 		let mut tx = self
 			.store
 			.pool
@@ -501,12 +510,15 @@ impl ServiceMeter {
 			.map_err(reinhardt::core::exception::Error::from)?
 			.pop()
 			.ok_or(Error::Forbidden)?;
-		match direction {
-			Direction::Sent => record.sent_bytes = record.sent_bytes.saturating_add(bytes),
-			Direction::Received => {
-				record.received_bytes = record.received_bytes.saturating_add(bytes)
-			}
-		}
+		let counter = match direction {
+			Direction::Sent => &mut record.sent_bytes,
+			Direction::Received => &mut record.received_bytes,
+		};
+		*counter = if cumulative {
+			(*counter).max(bytes)
+		} else {
+			counter.saturating_add(bytes)
+		};
 		RequestRecord::objects()
 			.save_with_executor(&mut *tx, &record)
 			.await
@@ -548,11 +560,25 @@ impl Meter for ServiceMeter {
 		let bytes = i64::try_from(bytes).map_err(|_| aidash_application::Error::Forbidden)?;
 		// The bytes already crossed the gateway, so they are recorded whatever
 		// the recheck decides.
-		self.record_and_recheck(direction, bytes)
+		self.record_and_recheck(direction, bytes, false)
 			.await
 			.map_err(aidash_application::Error::from)?
 			.map_err(aidash_application::Error::from)
 	}
+	async fn charge_cumulative(
+		&self,
+		direction: Direction,
+		_: usize,
+		cumulative: u64,
+	) -> aidash_application::Result<()> {
+		let cumulative =
+			i64::try_from(cumulative).map_err(|_| aidash_application::Error::Forbidden)?;
+		self.record_and_recheck(direction, cumulative, true)
+			.await
+			.map_err(aidash_application::Error::from)?
+			.map_err(aidash_application::Error::from)
+	}
+
 	async fn finish(
 		&self,
 		status: u16,
@@ -592,9 +618,7 @@ impl Meter for ServiceMeter {
 	}
 }
 
-/// Whether each of `services` is usable from a Scratch Space on `node` now: the
-/// approved registry entry, or the refusal code (#738). A thin wrapper so the
-/// Scratch Space settings and a Run's starting instructions apply the same rule.
+/// The newest approved version for each service, or the approval refusal code.
 pub(crate) async fn usable_services(
 	tx: &mut Transaction,
 	tenant: &str,

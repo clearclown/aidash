@@ -1,6 +1,7 @@
 //! Canonical built-in memory definitions. The bank holds at most 64 live units;
 //! retained identities and model operations are bounded to 4096 records each.
 //! History and model results expire after 30 days, backups after seven days.
+//! It searches by meaning only with its Thread index's embedding (#1123).
 use super::*;
 use crate::{context::source::*, memory::*};
 
@@ -113,14 +114,15 @@ pub fn definitions() -> Result<Vec<Entry>> {
 			max_results: 8,
 			max_context_tokens: 8192,
 			max_model_calls: 4,
-			max_model_tokens: 16384,
+			max_model_tokens: 65536,
 			max_cost_micros: 1_000_000,
 			max_retries: 2,
-			max_call_seconds: 30,
+			max_call_seconds: 180,
 		},
 		learn_from_runs: true,
 		maintain_observations: true,
 		refresh_mental_models: false,
+		thread_index_embedding: true,
 	};
 	policy.validate()?;
 	let provider = ProviderConfig {

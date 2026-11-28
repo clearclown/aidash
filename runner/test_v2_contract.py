@@ -8,7 +8,7 @@ from execution_pod import ExecutionPodController
 
 
 def test_image_proxy_is_not_inherited_without_process_credential(tmp_path, monkeypatch):
-    from sandbox_v2 import image_environment, save_image_environment
+    from pod_base import image_environment, save_image_environment
     root = tmp_path / 'rootfs'
     root.mkdir()
     save_image_environment(tmp_path, {'PATH': '/bin', 'HTTPS_PROXY': 'http://old:secret@proxy'})
@@ -19,7 +19,7 @@ def test_image_proxy_is_not_inherited_without_process_credential(tmp_path, monke
 def test_process_proxy_also_reaches_node_fetch(tmp_path, monkeypatch):
     # Node's built-in fetch, which corepack uses, ignores the proxy variables
     # unless asked to read them (#845).
-    from sandbox_v2 import image_environment, save_image_environment
+    from pod_base import image_environment, save_image_environment
     root = tmp_path / 'rootfs'
     root.mkdir()
     save_image_environment(tmp_path, {'PATH': '/bin', 'NODE_USE_ENV_PROXY': '0'})
@@ -38,7 +38,7 @@ def test_credential_is_sent_on_stdin_not_command_arguments_or_journal(tmp_path):
     controller = ExecutionPodController(backend, {}, admitted=True)
     record = {'operation_id': operation, 'scratch_space_id': 's', 'run_id': 'r', 'pod': 'pod',
               'pod_uid': 'uid', 'docker_enabled': False, 'background': False, 'timeout_seconds': 5,
-              'cwd': '.', 'code': 'true', 'status': 'queued', 'proxy_credential_given': True}
+              'cwd': '.', 'code': 'true', 'status': 'queued', 'kind': 'shell', 'proxy_credential_given': True}
     controller._command_path(operation).write_text(json.dumps(record))
     controller.process_proxies[operation] = 'http://aidash:secret@proxy:8080'
     controller._await_normal_result = Mock(return_value={
@@ -51,6 +51,11 @@ def test_credential_is_sent_on_stdin_not_command_arguments_or_journal(tmp_path):
     assert 'secret' not in repr(execute.call_args.args[0])
     assert 'secret' not in controller._command_path(operation).read_text()
     assert not controller.process_proxies
+
+    proof_key = controller._read_command(operation)['result_proof_key']
+    assert proof_key.encode() in execute.call_args.kwargs['input_data']
+    assert proof_key not in execute.call_args.args[0]
+    assert proof_key not in json.dumps(controller.command_result(operation))
 
 
 def test_stop_run_stops_only_active_processes_of_that_run():
@@ -69,9 +74,9 @@ def test_stop_run_stops_only_active_processes_of_that_run():
                 'background': background, 'status': status,
             }))
         stopped = []
-        def stop(operation):
+        def stop(operation, *, reason):
             stopped.append(operation)
-            controller._update_command(operation, status='stopped')
+            controller._update_command(operation, status='stopped', stop_reason=reason)
         controller._stop_command = stop
         assert controller.stop_run('space', 'run') == {'stopped': sorted(stopped)}
         assert set(stopped) == {records[0][0], records[1][0]}
@@ -86,10 +91,10 @@ def test_stop_run_waits_until_signalled_process_finishes(tmp_path):
     controller = ExecutionPodController(SimpleNamespace(root=tmp_path), {}, admitted=True)
     controller._command_path(operation).write_text(json.dumps({'operation_id': operation,
         'scratch_space_id': 's', 'run_id': 'r', 'status': 'running', 'background': True}))
-    def stop(op):
+    def stop(op, *, reason):
         def finish():
             time.sleep(.1)
-            controller._update_command(op, status='stopped')
+            controller._update_command(op, status='stopped', stop_reason=reason)
         threading.Thread(target=finish, daemon=True).start()
         return {'status': 'stopping'}
     controller._stop_command = stop
@@ -144,7 +149,10 @@ def test_python_start_uses_image_interpreter_and_passes_run_credential(tmp_path)
     controller.submit_command = Mock(return_value={'status': 'queued'})
     session = controller.start_python('s', 'r', 'run-token')
     request = controller.submit_command.call_args.args[0]
-    assert request['code'].startswith('exec python3 -I /.aidash-helpers/python_session.py serve ')
+    import shlex
+    command = shlex.split(request['code'])
+    assert command[:4] == ['exec', 'python3', '-I', '-c']
+    assert command[5:] == ['serve', session['socket_path']]
     assert request['proxy_credential'] == 'run-token'
     assert 'run-token' not in controller._python_session_path('s', 'r').read_text()
     assert session['run_id'] == 'r'
@@ -292,6 +300,63 @@ def test_preview_waits_for_port_and_returns_pod_address(tmp_path):
     assert command['proxy_credential'] == 'run-token'
 
 
+def test_stop_fences_a_preview_waiting_for_command_admission(tmp_path):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+    from execution_pod import ExecutionPodError, REFUSAL_RETENTION_SECONDS
+
+    operation = '00000000-0000-4000-8000-000000000001'
+    request = {'operation_id': operation, 'scratch_space_id': 's', 'run_id': 'r',
+               'code': 'serve', 'port': 8080}
+    pod = {'metadata': {'uid': 'uid'}, 'status': {'phase': 'Running', 'podIP': '10.2.3.4'},
+           'spec': {'containers': [{'name': 'execution', 'securityContext': {}}]}}
+    entered, resume = Event(), Event()
+
+    def wait_for_pod(*_):
+        entered.set()
+        assert resume.wait(5)
+        return pod
+
+    backend = SimpleNamespace(root=tmp_path)
+    controller = ExecutionPodController(backend, {'preview_port': 8080}, admitted=True)
+    lookups = iter((lambda: pod, wait_for_pod))
+    controller._get = lambda *_: next(lookups)()
+    controller._port_answers = Mock(return_value=False)
+    controller._old_helper_image = Mock(return_value=False)
+    controller._admitted_uid = Mock(return_value='uid')
+    submit = Mock(side_effect=AssertionError('the stopped preview reached the command queue'))
+    controller.queues['s'] = SimpleNamespace(submit=submit)
+
+    after_retention = time.time() + REFUSAL_RETENTION_SECONDS + 60
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        started = executor.submit(controller.start_preview, request)
+        try:
+            assert entered.wait(5)
+            stopped = controller.stop_preview(operation)
+            controller.stop_idle(now=after_retention)
+        finally:
+            resume.set()
+        assert stopped == {'operation_id': operation, 'status': 'cancelled', 'outcome': 'not_started'}
+        with pytest.raises(ExecutionPodError) as error:
+            started.result(timeout=5)
+        assert error.value.code == 'command_refused'
+    submit.assert_not_called()
+
+    restarted = ExecutionPodController(backend, {'preview_port': 8080}, admitted=True)
+    restarted._get = Mock(return_value=pod)
+    restarted._port_answers = Mock(return_value=False)
+    with pytest.raises(ExecutionPodError) as error:
+        restarted.start_preview(request)
+    assert error.value.code == 'command_refused'
+    assert restarted.stop_preview(operation) == stopped
+    restarted.stop_idle(now=after_retention)
+    with pytest.raises(ExecutionPodError) as error:
+        restarted.command_result(operation)
+    assert error.value.code == 'command_not_found'
+
+
 def test_mcp_routes_start_call_and_stop_a_run_owned_session(tmp_path):
     from types import SimpleNamespace
     operation = '00000000-0000-4000-8000-000000000001'
@@ -421,7 +486,10 @@ def test_file_routes_write_search_patch_and_manifest(tmp_path):
         assert post('search', {'pattern': 'hello', 'regex': False, 'max_results': 5})['matches'] == [
             {'path': 'x', 'line': 1, 'text': 'hello'}]
         patch = '*** Begin Patch\n*** Update File: x\n@@\n-hello\n+world\n*** End Patch\n'
-        assert post('patch', {'run_id': 'r', 'patch': patch}) == {'changed': ['x']}
+        request = {'run_id': 'r', 'patch': patch,
+                   'claim_id': '00000000-0000-4000-8000-000000000001', 'apply': True}
+        assert post('patch', request) == {'changed': ['x']}
+        assert post('patch', dict(request, apply=False)) == {'changed': ['x']}
         result = post('manifest', {'root': '.', 'ignore_files': [], 'exclude': [], 'include': [], 'max_files': 5})
         assert [(entry['path'], entry['size']) for entry in result['files']] == [('x', 6)]
         assert (root / 'x').read_bytes() == b'world\n'
@@ -472,7 +540,7 @@ def test_preview_and_mcp_http_routes(tmp_path):
     controller._read_command = lambda op: {'operation_id': op, 'pod': 'pod', 'pod_uid': 'uid',
         'status': 'running', 'background': True, 'docker_enabled': False,
         'kind': 'mcp_session' if op == mcp else 'preview'}
-    controller._stop_command = lambda op: {'operation_id': op, 'status': 'stopping'}
+    controller._stop_command = lambda op, *, reason: {'operation_id': op, 'status': 'stopping'}
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     server.runner = SimpleNamespace(token='x' * 32, execution_pods=controller)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -513,14 +581,14 @@ def test_run_stop_route_is_scoped_and_idempotent(tmp_path):
     controller = ExecutionPodController(SimpleNamespace(root=tmp_path), {}, admitted=True)
     controller._command_path(operation).write_text(json.dumps({'operation_id': operation, 'scratch_space_id': 's',
         'run_id': 'r', 'status': 'running', 'background': True}))
-    controller._stop_command = lambda op: controller._update_command(op, status='stopped')
+    controller._stop_command = lambda op, *, reason: controller._update_command(op, status='stopped', stop_reason=reason)
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     server.runner = SimpleNamespace(token='x' * 32, execution_pods=controller)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     def stop(run):
         connection = http.client.HTTPConnection('127.0.0.1', server.server_port)
-        connection.request('POST', '/v2/runs/stop', json.dumps({'scratch_space_id': 's', 'run_id': run}),
+        connection.request('POST', '/v2/runs/stop', json.dumps({'scratch_space_id': 's', 'run_id': run, 'reason': 'run_cancelled'}),
                            {'Authorization': 'Bearer ' + 'x' * 32})
         response = connection.getresponse()
         result = json.loads(response.read())
@@ -531,6 +599,7 @@ def test_run_stop_route_is_scoped_and_idempotent(tmp_path):
         assert stop('other') == {'stopped': []}
         assert stop('r') == {'stopped': [operation]}
         assert stop('r') == {'stopped': []}
+        assert controller.background_processes('s')['processes'][0]['stop_reason'] == 'run_cancelled'
     finally:
         server.shutdown()
         server.server_close()
@@ -553,10 +622,10 @@ def test_mcp_run_stop_route_stops_only_the_runs_stdio_sessions(tmp_path):
             'operation_id': operation, 'scratch_space_id': 's', 'run_id': run, 'kind': kind,
             'status': status, 'background': True}))
     stopped = []
-    def stop_command(op):
+    def stop_command(op, *, reason):
         stopped.append(op)
         # The watcher records the end a moment after the stop request.
-        threading.Timer(.2, lambda: controller._update_command(op, status='stopped')).start()
+        threading.Timer(.2, lambda: controller._update_command(op, status='stopped', stop_reason=reason)).start()
         return {'operation_id': op, 'status': 'stopping'}
     controller._stop_command = stop_command
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -678,11 +747,217 @@ def test_the_preview_stop_route_stops_only_live_previews(tmp_path):
     from types import SimpleNamespace
     from execution_pod import ExecutionPodError
     controller = ExecutionPodController(SimpleNamespace(root=tmp_path), {}, admitted=True)
-    kinds = {'preview': 'preview', 'shell': 'shell'}
+    preview = '00000000-0000-4000-8000-000000000001'
+    shell = '00000000-0000-4000-8000-000000000002'
+    kinds = {preview: 'preview', shell: 'shell'}
     controller._read_command = lambda operation: {'operation_id': operation, 'kind': kinds[operation],
-                                                  'background': True}
-    controller.stop_background = Mock(return_value={'operation_id': 'preview', 'status': 'stopping'})
-    assert controller.stop_preview('preview')['status'] == 'stopping'
-    with pytest.raises(ExecutionPodError):
-        controller.stop_preview('shell')
-    controller.stop_background.assert_called_once_with('preview')
+                                                  'background': True, 'status': 'running'}
+    controller.stop_background = Mock(return_value={'operation_id': preview, 'status': 'stopping'})
+    assert controller.stop_preview(preview)['status'] == 'stopping'
+    with pytest.raises(ExecutionPodError) as error:
+        controller.stop_preview(shell)
+    assert error.value.code == 'command_conflict'
+    controller.stop_background.assert_called_once_with(preview)
+
+
+@pytest.mark.parametrize(('record_uid', 'current_uid', 'terminated_uid', 'ended'), [
+    ('original', 'replacement', None, True),
+    ('original', 'original', None, False),
+    ('original', None, None, False),
+    ('original', None, 'other', False),
+    ('original', None, 'original', True),
+    (None, 'replacement', None, False),
+])
+def test_background_end_requires_pod_identity_evidence(tmp_path, record_uid, current_uid, terminated_uid, ended):
+    from types import SimpleNamespace
+    from control import scratch_resource_name
+
+    operation = '00000000-0000-4000-8000-000000000001'
+    controller = ExecutionPodController(SimpleNamespace(root=tmp_path), {}, admitted=True)
+    name = scratch_resource_name('s')
+    if terminated_uid:
+        directory = tmp_path / 'execution-v2-spaces'
+        directory.mkdir()
+        (directory / (name + '.json')).write_text(json.dumps({'terminated_pods': [terminated_uid]}))
+    if record_uid:
+        controller._command_path(operation).write_text(json.dumps({
+            'operation_id': operation, 'run_id': 'r', 'scratch_space_id': 's',
+            'pod_uid': record_uid, 'status': 'completed', 'left_running': operation + '.left',
+        }))
+    controller._get = Mock(return_value={'metadata': {'uid': current_uid}} if current_uid else None)
+    assert controller.background_ended('s', 'r', operation) == {'ended': ended}
+
+
+def test_python_stop_waits_for_run_session_termination(tmp_path):
+    from types import SimpleNamespace
+
+    controller = ExecutionPodController(SimpleNamespace(root=tmp_path), {}, admitted=True)
+    operation = '00000000-0000-4000-8000-000000000001'
+    controller._command_path(operation).write_text(json.dumps({
+        'operation_id': operation, 'scratch_space_id': 's', 'run_id': 'r', 'kind': 'python_session',
+        'status': 'running', 'background': True,
+    }))
+    controller._stop_command = Mock(side_effect=lambda op, *, reason: controller._update_command(op, status='stopped', stop_reason=reason))
+    assert controller.stop_python('s', 'r') == {'stopped': [operation]}
+    assert controller._read_command(operation)['status'] == 'stopped'
+
+
+def test_terminal_session_stop_fences_late_starts_and_retries_failed_stops(tmp_path):
+    from types import SimpleNamespace
+    from execution_pod import ExecutionPodError
+
+    controller = ExecutionPodController(SimpleNamespace(root=tmp_path), {}, admitted=True)
+    session, background = (f'00000000-0000-4000-8000-00000000000{n}' for n in range(1, 3))
+    for operation, kind in ((session, 'mcp_session'), (background, 'left')):
+        controller._command_path(operation).write_text(json.dumps({
+            'operation_id': operation, 'scratch_space_id': 's', 'run_id': 'r',
+            'kind': kind, 'status': 'running', 'background': True,
+        }))
+    controller._stop_command = Mock(side_effect=RuntimeError('unavailable'))
+    with pytest.raises(ExecutionPodError, match='unavailable'):
+        controller.stop_sessions('s', 'r')
+
+    # A delayed start cannot reopen a session after the fence is written,
+    # including when the retry goes to a restarted controller.
+    controller = ExecutionPodController(SimpleNamespace(root=tmp_path), {}, admitted=True)
+    with pytest.raises(ExecutionPodError, match='sessions have ended'):
+        controller.start_python('s', 'r')
+    with pytest.raises(ExecutionPodError, match='sessions have ended'):
+        controller.submit_command({'operation_id': session, 'scratch_space_id': 's',
+                                   'run_id': 'r', 'code': 'server'}, kind='mcp_session')
+    controller._stop_command = Mock(side_effect=lambda op, *, reason: controller._update_command(op, status='stopped', stop_reason=reason))
+    assert controller.stop_sessions('s', 'r') == {'stopped': [session]}
+    assert controller.stop_sessions('s', 'r') == {'stopped': []}
+    assert controller._read_command(background)['status'] == 'running'
+
+
+def test_space_purge_removes_its_session_fences_after_restart(tmp_path):
+    from types import SimpleNamespace
+
+    backend = SimpleNamespace(root=tmp_path)
+    controller = ExecutionPodController(backend, {}, admitted=True)
+    controller.stop_sessions('s', 'r')
+    controller.stop_sessions('other', 'r')
+
+    restarted = ExecutionPodController(backend, {}, admitted=True)
+    restarted._get = Mock(return_value=None)
+    restarted._stop = Mock()
+    restarted._delete = Mock()
+    restarted.delete('s')
+    assert not restarted._session_stop_path('s', 'r').exists()
+    assert restarted._session_stop_path('other', 'r').exists()
+
+
+def test_idle_maintenance_expires_only_old_session_fences(tmp_path):
+    import os
+    import time
+    from types import SimpleNamespace
+    from execution_pod import ExecutionPodError
+
+    backend = SimpleNamespace(root=tmp_path)
+    controller = ExecutionPodController(backend, {}, admitted=True)
+    controller.stop_sessions('s', 'old')
+    controller.stop_sessions('s', 'recent')
+    now = time.time()
+    old = now - 2 * 86400
+    expired = controller._session_stop_path('s', 'old')
+    os.utime(expired, (old, old))
+
+    restarted = ExecutionPodController(backend, {}, admitted=True)
+    restarted.stop_idle(now=now + 15 * 60)
+    assert not expired.exists()
+    with pytest.raises(ExecutionPodError, match='sessions have ended'):
+        restarted.start_python('s', 'recent')
+
+
+def test_background_end_on_same_pod_requires_authenticated_supervisor_evidence(tmp_path):
+    from types import SimpleNamespace
+    from sandbox_v2 import sign_result
+
+    operation = '00000000-0000-4000-8000-000000000001'
+    token = '1' * 64
+    outcome = {'operation_id': operation + '.left', 'run_id': 'r', 'status': 'completed'}
+    observed = SimpleNamespace(returncode=0, stdout=json.dumps(outcome).encode())
+    backend = SimpleNamespace(root=tmp_path, kube=Mock(return_value=observed))
+    controller = ExecutionPodController(backend, {}, admitted=True)
+    controller._command_path(operation).write_text(json.dumps({
+        'operation_id': operation, 'run_id': 'r', 'scratch_space_id': 's',
+        'pod_uid': 'same', 'status': 'completed', 'result_proof_key': token,
+    }))
+    controller._get = Mock(return_value={'metadata': {'uid': 'same'}})
+    assert controller.background_ended('s', 'r', operation, 'same') == {'ended': False}
+
+    outcome['auth'] = sign_result(outcome, token.encode('ascii'))
+    observed.stdout = json.dumps(outcome).encode()
+    assert controller.background_ended('s', 'r', operation, 'same') == {'ended': True}
+
+
+def test_background_retirement_survives_parent_journal_expiry(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    from execution_pod import JOURNAL_RETENTION_SECONDS
+    from sandbox_v2 import sign_result
+
+    operation = '00000000-0000-4000-8000-000000000001'
+    left = operation + '.left'
+    token = '1' * 64
+    backend = SimpleNamespace(root=tmp_path, kube=Mock())
+    controller = ExecutionPodController(backend, {}, admitted=True)
+    record = {'operation_id': operation, 'scratch_space_id': 's', 'run_id': 'r',
+              'pod': 'pod', 'pod_uid': 'same', 'status': 'running', 'background': False,
+              'result_proof_key': token}
+    controller._command_path(operation).write_text(json.dumps(record))
+    controller.queues['s'] = SimpleNamespace(submit=Mock(return_value=Future()))
+    with monkeypatch.context() as clock:
+        clock.setattr('time.time', lambda: 1)
+        controller._finish_command(record, {'status': 'completed', 'left_running': left},
+                                   {'stdout': '', 'stderr': '', 'truncated': False})
+
+    restarted = ExecutionPodController(backend, {}, admitted=True)
+    restarted._get = Mock(return_value={'metadata': {'uid': 'same'}})
+    restarted.prune_space('s', now=JOURNAL_RETENTION_SECONDS + 2)
+    assert not restarted._command_path(operation).exists()
+
+    result = {'operation_id': left, 'run_id': 'r', 'status': 'completed'}
+    reply = SimpleNamespace(returncode=0, stdout=json.dumps(result).encode())
+    backend.kube.return_value = reply
+    assert restarted.background_ended('s', 'r', operation, 'same') == {'ended': False}
+    result['auth'] = sign_result(result, token.encode('ascii'))
+    reply.stdout = json.dumps(result).encode()
+    assert restarted.background_ended('s', 'r', operation, 'same') == {'ended': True}
+
+
+@pytest.mark.parametrize('status', ['running', 'interrupted'])
+def test_recovered_signed_session_result_survives_missing_output(tmp_path, monkeypatch, status):
+    import time
+    from types import SimpleNamespace
+    from sandbox_v2 import sign_result
+
+    operation = '00000000-0000-4000-8000-000000000001'
+    token = '1' * 64
+    outcome = {'operation_id': operation, 'run_id': 'r', 'status': 'stopped', 'output_incomplete': False}
+    outcome['auth'] = sign_result(outcome, token.encode('ascii'))
+
+    def kube(args, **kwargs):
+        helper = args[args.index('/.aidash-helpers/sandbox_v2.py') + 1]
+        if helper == 'claim':
+            return SimpleNamespace(returncode=0, stdout=b'{"created":false}')
+        if helper == 'result':
+            return SimpleNamespace(returncode=0, stdout=json.dumps(outcome).encode())
+        raise FileNotFoundError('saved output missing')
+
+    controller = ExecutionPodController(SimpleNamespace(root=tmp_path, kube=kube), {}, admitted=True)
+    controller._get = Mock(return_value={'metadata': {'uid': 'same'}})
+    controller._command_path(operation).write_text(json.dumps({
+        'operation_id': operation, 'scratch_space_id': 's', 'run_id': 'r', 'pod': 'pod',
+        'pod_uid': 'same', 'kind': 'python_session', 'status': status, 'background': True,
+        'terminal_at': time.time(), 'result_proof_key': token, 'stdout': 'cGFydA==',
+    }))
+    monkeypatch.setattr('execution_pod.OUTPUT_RETRY_SECONDS', 0)
+    if status == 'running':
+        controller._resume_command(operation)
+    result = controller.command_result(operation)
+    assert result['status'] == 'stopped'
+    assert result['stdout'] == 'cGFydA=='
+    assert result['truncated'] is True
+    assert 'output was lost' in result['message'].lower()

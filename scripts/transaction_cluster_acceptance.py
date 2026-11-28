@@ -481,6 +481,8 @@ class Cluster:
         self.rollout("nats")
         # Servers read the issuer's discovery document when a person logs in.
         self.provision_issuer()
+        # Bind the issuer's local port before any Node forward allocates a port.
+        self.reach_issuer()
         for node in range(count):
             # Each node has its own database; there are no runtime cross-DB reads.
             self.provision_database(node)
@@ -685,6 +687,10 @@ class Cluster:
             if submission is not None and submission.done():
                 failure = submission.exception()
                 record["submission"] = repr(failure) if failure else submission.result()
+            # Keep each server's recent log: a refusal's reason is only there.
+            for node in range(count):
+                log = self.kube("logs", f"deployment/tx-{node}-server", "--tail=400", check=False)
+                (self.directory / f"{transaction}-tx-{node}-server.log").write_text(log.stdout + log.stderr)
             raise
         finally:
             record["observations"] = trace

@@ -1,6 +1,7 @@
 use super::{contracts::*, management::*, service, sessions};
 use crate::{
 	Error, Result,
+	apps::execution::repositories::store::DutyTaskStart,
 	authorization::{access::Access, execution, identity::Actor},
 	domain::{NewTask, Run},
 	federation::Federation,
@@ -159,27 +160,41 @@ async fn dispatch(
 	name: &str,
 	input: Value,
 ) -> Result<Envelope> {
+	use super::service::Invocation;
+	use crate::apps::execution::repositories::{files::ScratchStaging, subnodes};
+
+	let (mut access, run) = run_access(&f, actor.clone(), id).await?;
+	let key = Uuid::new_v4().to_string();
+	let writes = !matches!(
+		name,
+		"file_read" | "file_search" | "skill_list" | "skill_load" | "skill_read"
+	);
+	let result = async {
+		if writes {
+			subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
+		}
+		service::invoke(&f.store, &mut access, &run, name, input, &key).await
+	}
+	.await;
+	let tenant = access.identity.tenant.clone();
+	let policy_revision = access.snapshot.revision;
+	let request = match access.finish(result).await? {
+		Invocation::Complete(output) => return Ok(*output),
+		Invocation::Pod(request) => request,
+	};
+	let mut stage = ScratchStaging::new(&f.store, &tenant);
+	let ran = request.execute(&run.metadata(), &mut stage).await;
 	let (mut access, run) = run_access(&f, actor, id).await?;
 	let result = async {
-		if !matches!(
-			name,
-			"file_read" | "file_search" | "skill_list" | "skill_load" | "skill_read"
-		) {
-			crate::apps::execution::repositories::subnodes::require_writable(
-				access.tx.native_mut(),
-				run.thread_id,
-			)
-			.await?;
+		if access.snapshot.revision != policy_revision {
+			return Err(Error::Forbidden);
 		}
-		service::invoke(
-			&f.store,
-			&mut access,
-			&run,
-			name,
-			input,
-			&Uuid::new_v4().to_string(),
-		)
-		.await
+		if writes {
+			subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
+		}
+		let mut scope = crate::bootstrap::file_scope(Some(&f.store), &mut access, Some(&run));
+		let output = ran?.settle(&mut scope, &run.metadata(), name, &key).await?;
+		service::envelope(output)
 	}
 	.await;
 	access.finish(result).await
@@ -536,17 +551,15 @@ pub(crate) async fn readable_thread(access: &mut Access, thread: Uuid) -> Result
 
 /// Starts an Agent's Run in a Thread inside `access`'s transaction, as its
 /// subject: a Root Task and its delegation. Duties start their Tasks through
-/// it as their Requester (#557, #1011). The Task is None when the idempotency
-/// key returned an earlier start.
-/// Starts a Task in a Thread and claims its Run. A Duty's start names the
-/// Duty, which the Task records before the claim pins the Duty's mission
-/// and procedure (#1011).
+/// it as their Requester (#557, #1011). The Task records its Duty before the
+/// claim pins the Duty's mission and procedure. The Task ID is None when the
+/// idempotency key returned an earlier start.
 pub(crate) async fn start_in_thread(
 	f: &Federation,
 	access: &mut Access,
 	(thread, agent): (Uuid, String),
 	input: Enqueue,
-	duty: Option<Uuid>,
+	duty: Option<DutyTaskStart>,
 ) -> Result<(Area, Option<Uuid>)> {
 	// Thread deletion takes this same row lock before writing its
 	// tombstone, so a Run cannot commit behind a delete that already passed
@@ -563,7 +576,7 @@ pub(crate) async fn start_in_thread(
 	let creator = access.identity.subject.clone();
 	let task = f
 		.store
-		.create_task_in(
+		.create_task_with_duty_in(
 			&mut access.tx,
 			thread,
 			&NewTask {
@@ -575,18 +588,9 @@ pub(crate) async fn start_in_thread(
 			},
 			&creator,
 			None,
-		)
-		.await?;
-	if let Some(duty) = duty {
-		let tenant = access.identity.tenant.clone();
-		crate::apps::workspaces::repositories::duties::mark_task_duty(
-			&mut **access.tx,
-			&tenant,
-			task.id,
 			duty,
 		)
 		.await?;
-	}
 	let delegation = execution::delegate_in(
 		f,
 		access,
@@ -1781,10 +1785,20 @@ pub(crate) async fn preview_limits(
 	actions.record_denial(&f.store.pool).await?;
 	tx.commit().await?;
 	let ceilings = f.store.preview_limits.clone();
+	let ceiling_background_maximum_seconds = f.store.capabilities.0.background_maximum_seconds;
+	let background_maximum_seconds = stored
+		.as_ref()
+		.and_then(|row| row.background_maximum_seconds)
+		.and_then(|seconds| u64::try_from(seconds).ok())
+		.map_or(ceiling_background_maximum_seconds, |seconds| {
+			seconds.min(ceiling_background_maximum_seconds)
+		});
 	let (idle_seconds, absolute_seconds, revision) = stored
 		.map(|row| (row.idle_seconds, row.absolute_seconds, row.revision))
 		.unwrap_or((ceilings.idle_seconds, ceilings.absolute_seconds, 0));
 	Ok(TenantPreviewLimits {
+		background_maximum_seconds,
+		ceiling_background_maximum_seconds,
 		tenant,
 		idle_seconds,
 		absolute_seconds,
@@ -1808,6 +1822,17 @@ pub(crate) async fn set_preview_limits(
 	use reinhardt::db::orm::Model;
 	if input.tenant.is_empty() {
 		return Err(Error::Invalid("tenant is required".into()));
+	}
+	let ceiling_background_maximum_seconds = f.store.capabilities.0.background_maximum_seconds;
+	if input
+		.background_maximum_seconds
+		.is_some_and(|limit| !(1..=ceiling_background_maximum_seconds).contains(&limit))
+	{
+		return Err(Error::Invalid(format!(
+			"{}{}",
+			aidash_domain::capabilities::errors::BACKGROUND_LIMIT_PREFIX,
+			ceiling_background_maximum_seconds,
+		)));
 	}
 	let requested = Limits::new(input.idle_seconds, input.absolute_seconds)?;
 	let ceilings = f.store.preview_limits.clone();
@@ -1835,6 +1860,7 @@ pub(crate) async fn set_preview_limits(
 		.await?;
 	let stored = CorePreviewLimits::objects()
 		.filter(CorePreviewLimits::field_tenant().eq(&input.tenant))
+		.select_for_update()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?
@@ -1845,10 +1871,19 @@ pub(crate) async fn set_preview_limits(
 	{
 		return Err(Error::Conflict("PREVIEW_LIMITS_REVISION_CHANGED".into()));
 	}
+	let background_override = input
+		.background_maximum_seconds
+		.map(|seconds| seconds as i64)
+		.or_else(|| {
+			stored
+				.as_ref()
+				.and_then(|row| row.background_maximum_seconds)
+		});
 	let revision = stored.as_ref().map_or(1, |row| row.revision + 1);
 	if stored.is_some() {
 		let row = CorePreviewLimits::build()
 			.tenant(input.tenant.clone())
+			.background_maximum_seconds(background_override)
 			.idle_seconds(limits.idle_seconds)
 			.absolute_seconds(limits.absolute_seconds)
 			.revision(revision)
@@ -1861,6 +1896,7 @@ pub(crate) async fn set_preview_limits(
 	} else {
 		let row = CorePreviewLimits::build()
 			.tenant(input.tenant.clone())
+			.background_maximum_seconds(background_override)
 			.idle_seconds(limits.idle_seconds)
 			.absolute_seconds(limits.absolute_seconds)
 			.revision(revision)
@@ -1874,6 +1910,12 @@ pub(crate) async fn set_preview_limits(
 	actions.record_denial(&f.store.pool).await?;
 	tx.commit().await?;
 	Ok(TenantPreviewLimits {
+		background_maximum_seconds: background_override
+			.and_then(|seconds| u64::try_from(seconds).ok())
+			.map_or(ceiling_background_maximum_seconds, |seconds| {
+				seconds.min(ceiling_background_maximum_seconds)
+			}),
+		ceiling_background_maximum_seconds,
 		tenant: input.tenant,
 		idle_seconds: limits.idle_seconds,
 		absolute_seconds: limits.absolute_seconds,

@@ -286,11 +286,14 @@ impl ExecutionStore for RunStore {
 	async fn calibration_samples(
 		&self,
 		upstream_model: &str,
-		projection_version: u8,
 	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
-		Store::calibration_samples(&self.store, upstream_model, projection_version)
-			.await
-			.map_err(Into::into)
+		Store::calibration_samples(
+			&self.store,
+			upstream_model,
+			aidash_domain::projection::ProjectionVersion::Native.number(),
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
 		Store::save_run(&self.store, &self.scope, run, token, event)
@@ -959,10 +962,9 @@ impl ExecutionAuthority for Authority<'_> {
 		&self,
 		messages: &[(i64, Uuid, usize)],
 		model: &ModelConfig,
-		projection: aidash_domain::projection::ProjectionVersion,
 	) -> Result<HumanMediaBatch> {
 		self.guard
-			.human_message_media(&self.federation.store, messages, model, projection)
+			.human_message_media(&self.federation.store, messages, model)
 			.await
 			.map_err(Into::into)
 	}
@@ -1276,6 +1278,7 @@ impl ExecutionEnvironment for Environment<'_> {
 		};
 		let mut tx = store.pool.begin(scope).await?;
 		let lines = crate::apps::workspaces::repositories::scratch::usable_lines(
+			store,
 			&mut tx,
 			&tenant,
 			authority.guard.scratch_space_id,
@@ -1346,18 +1349,18 @@ impl ExecutionEnvironment for Environment<'_> {
 			lease.finish(result).await
 		};
 		let outcome = outcome.map_err(aidash_application::Error::from)?;
-		let sources = match &outcome {
+		let units = match outcome {
 			crate::semantic::native_memory::Outcome::Recall(
 				aidash_domain::memory::Recall::Ready { units },
-			) => units
+			) => units,
+			_ => Vec::new(),
+		};
+		Ok(Some(StartMemory {
+			sources: units
 				.iter()
 				.map(aidash_domain::memory::Unit::evidence)
 				.collect(),
-			_ => vec![],
-		};
-		Ok(Some(StartMemory {
-			sources,
-			content: serde_json::to_value(outcome)?,
+			content: aidash_application::memory::start_recall_content(&units),
 		}))
 	}
 
@@ -1955,7 +1958,7 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 						)));
 					}
 				}
-				tools.insert((*name).to_owned(), providers.coordination_tool(name)?);
+				tools.insert((*name).to_owned(), providers.coordination_tool(run, name)?);
 			}
 		}
 		if handed.is_some() || aidash_domain::context::journal_query::offloaded_any(&run.context) {
