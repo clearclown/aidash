@@ -385,6 +385,7 @@ impl Cloud {
 				&aidash_server::domain::NewTask {
 					title: "Task".into(),
 					description: "Admission".into(),
+					goal: None,
 					requirements: json!({}),
 					dependencies: vec![],
 					parent_id: None,
