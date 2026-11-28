@@ -1275,6 +1275,7 @@ impl Gateway {
 			session: session_id,
 			frame_ancestor: origin,
 			upstream: format!("{pod_host}:{}", live.port),
+			screen_token: None,
 		}))
 	}
 }
@@ -1359,7 +1360,7 @@ impl Gateway {
 				(sender, receiver, source, run_id),
 			)
 			.await?;
-		let outcome: NativeResult<()> = async {
+		let outcome: NativeResult<String> = async {
 			// The cookie is not authority: the request must still be open and
 			// the session's person must still be the Run's root person.
 			let row = handover_request(&mut access, request_id)
@@ -1378,10 +1379,12 @@ impl Gateway {
 			{
 				return Err(NativeError::Conflict("PREVIEW_EXPIRED".into()));
 			}
-			Ok(())
+			let screen =
+				crate::apps::execution::services::human_interaction::handover_screen(&row.prompt)?;
+			Ok(screen.screen_token)
 		}
 		.await;
-		access.finish(outcome).await?;
+		let screen_token = access.finish(outcome).await?;
 		// The address the server resolved when it issued the ticket.
 		let pod_host: std::net::IpAddr = resolved
 			.pod_host
@@ -1398,6 +1401,7 @@ impl Gateway {
 			session: session_id,
 			frame_ancestor: origin,
 			upstream,
+			screen_token: Some(screen_token),
 		})
 	}
 }

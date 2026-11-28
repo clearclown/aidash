@@ -239,6 +239,11 @@ impl SiteSignins for Service {
 		let mut writes = Vec::new();
 		for domain in domains {
 			let row = existing.get(domain.as_str()).copied();
+			// A site this browser loaded that the store no longer holds was deleted while
+			// the Run ran, by the person or a Tenant Administrator: it stays deleted (D15).
+			if row.is_none() && loaded.contains_key(domain) {
+				continue;
+			}
 			let saved = match row {
 				Some(row) => self
 					.read_slice(reader.as_ref(), row)

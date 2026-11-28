@@ -151,6 +151,10 @@ pub struct Proxy {
 	pub frame_ancestor: String,
 	/// `<pod address>:<declared port>`; only the gateway reaches it.
 	pub upstream: String,
+	/// For a Browser Handover screen, the token the Pod's screen router must be asked
+	/// for; the gateway refuses requests naming any other (ADR 0163). `None` for a
+	/// Live preview.
+	pub screen_token: Option<String>,
 }
 
 /// The gateway's authority: exchange a ticket once, then recheck every request.

@@ -72,6 +72,23 @@ pub struct HandoverAnswer {
 	pub done: bool,
 }
 
+/// Whether a request on a handover screen's origin may reach the Pod's shared screen
+/// router. The router picks a Run's screen by its `token` query parameter, so every
+/// request naming a token must name this screen's own, and the websocket must name one
+/// (ADR 0163). Static noVNC files carry no token.
+pub fn screen_request_admitted(path: &str, query: &str, screen_token: &str) -> bool {
+	let mut named = false;
+	for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+		if key == "token" {
+			if value != screen_token {
+				return false;
+			}
+			named = true;
+		}
+	}
+	named || !path.starts_with("/websockify")
+}
+
 /// Validates the reason an Agent gives for a handover.
 pub fn validate_reason(reason: &str) -> crate::Result<()> {
 	let trimmed = reason.trim();
@@ -92,6 +109,32 @@ mod tests {
 		assert!(is_browser_tool(HANDOVER_TOOL));
 		assert!(is_browser_tool("browser_navigate"));
 		assert!(!is_browser_tool("browser_evaluate"));
+	}
+
+	#[test]
+	fn a_screen_request_names_only_its_own_token() {
+		assert!(screen_request_admitted(
+			"/vnc.html",
+			"autoconnect=1",
+			"mine"
+		));
+		assert!(screen_request_admitted("/websockify", "token=mine", "mine"));
+		assert!(!screen_request_admitted(
+			"/websockify",
+			"token=theirs",
+			"mine"
+		));
+		assert!(!screen_request_admitted("/websockify", "", "mine"));
+		assert!(!screen_request_admitted(
+			"/websockify",
+			"token=mine&token=theirs",
+			"mine"
+		));
+		assert!(!screen_request_admitted(
+			"/vnc.html",
+			"token=theirs",
+			"mine"
+		));
 	}
 
 	#[test]

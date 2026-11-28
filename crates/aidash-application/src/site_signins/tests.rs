@@ -330,6 +330,39 @@ async fn deleting_a_domain_destroys_its_value_and_keeps_other_sites() {
 }
 
 #[tokio::test]
+async fn a_site_deleted_while_a_run_ran_is_not_saved_back_at_its_end() {
+	// Arrange: a Run loads two sites, and the person deletes one while it runs.
+	let (service, _memory) = service();
+	let first = state(vec![
+		cookie("a", "example.com", "1"),
+		cookie("b", "other.org", "2"),
+	]);
+	service.save("t", "alice", None, &first).await.unwrap();
+	let loaded = service.load("t", "alice").await.unwrap().unwrap();
+	service
+		.delete_domain("t", "alice", "example.com")
+		.await
+		.unwrap();
+	// Act: the Run ends with the browser still holding both, plus a new site.
+	service
+		.save(
+			"t",
+			"alice",
+			Some(&loaded),
+			&state(vec![
+				cookie("a", "example.com", "1"),
+				cookie("b", "other.org", "3"),
+				cookie("c", "new.net", "4"),
+			]),
+		)
+		.await
+		.unwrap();
+	// Assert
+	let kept = service.load("t", "alice").await.unwrap().unwrap();
+	assert_eq!(names(&kept), ["b=3", "c=4"]);
+}
+
+#[tokio::test]
 async fn deleting_a_person_or_a_tenant_removes_every_value() {
 	// Arrange
 	let (service, memory) = service();

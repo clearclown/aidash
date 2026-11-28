@@ -554,6 +554,11 @@ async fn respond(
 	};
 	match authority.live(&host, cookie, true).await {
 		Ok(Some(proxy)) => {
+			if let Some(token) = &proxy.screen_token
+				&& !aidash_domain::browser::screen_request_admitted(&path, &query, token)
+			{
+				return plain(StatusCode::FORBIDDEN, "preview forbidden");
+			}
 			if let Err(refusal) = admit(slots, connection, &host) {
 				return refused(refusal);
 			}

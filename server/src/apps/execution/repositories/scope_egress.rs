@@ -360,8 +360,10 @@ impl EgressScopes for DurableScopes {
 		// The Space's own settings carry no Run; the Home's hosts and the credential's
 		// all-hosts choice (the Agent Browser's, ADR 0163) come from the credential.
 		current.allowed_hosts.home_ceiling = scope.allowed_hosts.home_ceiling;
-		current.allowed_hosts.allow_all = scope.allowed_hosts.allow_all;
-		current.allowed_hosts.hosts = scope.allowed_hosts.hosts;
+		if authority::is_browser_credential(credential) {
+			current.allowed_hosts.allow_all = scope.allowed_hosts.allow_all;
+			current.allowed_hosts.hosts = scope.allowed_hosts.hosts;
+		}
 		Ok(current)
 	}
 	async fn admit_external(
@@ -436,8 +438,10 @@ impl EgressScopes for DurableScopes {
 		// Re-read on every check, so the 5 s tunnel monitor also ends a connection the Home's
 		// hosts no longer name, as far as the admission has seen the change.
 		current.allowed_hosts.home_ceiling = authenticated.allowed_hosts.home_ceiling;
-		current.allowed_hosts.allow_all = authenticated.allowed_hosts.allow_all;
-		current.allowed_hosts.hosts = authenticated.allowed_hosts.hosts;
+		if authority::is_browser_credential(credential) {
+			current.allowed_hosts.allow_all = authenticated.allowed_hosts.allow_all;
+			current.allowed_hosts.hosts = authenticated.allowed_hosts.hosts;
+		}
 		Ok(current)
 	}
 	async fn debit(

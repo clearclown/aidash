@@ -10,6 +10,8 @@ Aidash sets no expiry. A Saved Site Sign-in ends when the site invalidates it, w
 
 While it is loaded, other code in the same Scratch Space, including other people's, can read it, because the Execution Pod is shared and runs as root. The first Browser Handover screen says so once. This departs from the rule that no Tenant Secret enters an Execution Pod: a Saved Site Sign-in is not a Tenant Secret, but it is as sensitive as one.
 
+For now this works only where the server can read the Secret Store, that is on Self-hosted Deployments. On Cloud only the Credential Broker reads it, so there a Run keeps a sign-in only until it ends, until the broker gains a read route for Saved Site Sign-ins (#1186).
+
 ## Considered options
 
 - **Keep sign-in state only for the Run.** Rejected: every Duty would need a person to sign in again.

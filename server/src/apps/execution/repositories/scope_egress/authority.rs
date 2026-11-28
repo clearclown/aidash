@@ -26,6 +26,15 @@ const BROWSER_DOMAIN: &[u8] = b"aidash-browser-egress-v1\0";
 const PREFIX: &str = "aidash-run-v1";
 const BROWSER_PREFIX: &str = "aidash-browser-v1";
 
+/// Whether an already authenticated credential is an Agent Browser's (ADR 0163). Its
+/// all-hosts choice comes from the credential; every other credential takes its hosts
+/// from the Scratch Space's live settings on each check.
+pub(crate) fn is_browser_credential(credential: &str) -> bool {
+	credential
+		.strip_prefix(BROWSER_PREFIX)
+		.is_some_and(|rest| rest.starts_with('.'))
+}
+
 /// What a verified credential was issued for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CredentialKind {
@@ -359,6 +368,11 @@ mod tests {
 		let (space, run) = (Uuid::new_v4(), Uuid::new_v4());
 		let browser = issue(b"key", BROWSER_DOMAIN, "acme", space, run);
 		assert!(browser.starts_with("aidash-browser-v1."));
+		assert!(is_browser_credential(&browser));
+		assert!(!is_browser_credential(&issue(
+			b"key", RUN_DOMAIN, "acme", space, run
+		)));
+		assert!(!is_browser_credential("aidash-browser-v10.x"));
 		assert_eq!(
 			verify(b"key", &browser),
 			Some(("acme".into(), space, run, CredentialKind::Browser))
