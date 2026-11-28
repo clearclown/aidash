@@ -1857,13 +1857,14 @@ async fn a_run_reached_two_ways_in_one_walk_is_checked_once(#[future] database: 
 		})
 		.count();
 	assert_eq!(human_checks, 1, "{statements:#?}");
+	// The read walk binds its Run as a parameter, so count every walk: the
+	// reader, `between` and `shared` once each. Walking `shared` again on its
+	// second path would make four.
 	let walks = statements
 		.iter()
-		.filter(|statement| {
-			statement.contains("authorization_run_reads") && statement.contains(&shared.to_string())
-		})
+		.filter(|statement| statement.contains("authorization_run_reads"))
 		.count();
-	assert_eq!(walks, 1, "{statements:#?}");
+	assert_eq!(walks, 3, "{statements:#?}");
 	access.finish(Ok(())).await.unwrap();
 }
 

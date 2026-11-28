@@ -281,10 +281,7 @@ pub fn legacy_journal_entries(validation: &DefinitionValidation, node: &str) -> 
 }
 
 /// Keep the bytes of earlier immutable tool declarations already in the Registry.
-pub(crate) fn legacy_goal_entries(
-	validation: &DefinitionValidation,
-	node: &str,
-) -> Result<Vec<Entry>> {
+pub fn legacy_goal_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
 	let mut old = Vec::new();
 	for mut entry in entries(validation, node)? {
 		match entry.id.as_str() {

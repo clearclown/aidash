@@ -154,12 +154,17 @@ async fn space_and_settings_are_tenant_scoped_and_transactional(
 	}
 	assert!(position("conversations") < position("scratch_spaces"));
 	assert!(position("conversations") < position("nodes"));
-	assert_eq!(
-		ids_on_node(&mut *tx, "scratch-a", space.node.as_str())
-			.await
-			.unwrap(),
-		vec![space.id]
-	);
+	// The Node's shared default space sits beside the named one (ADR 0162).
+	let default = default_space_id(&mut *tx, "scratch-a", space.node.as_str())
+		.await
+		.unwrap();
+	let mut ids = ids_on_node(&mut *tx, "scratch-a", space.node.as_str())
+		.await
+		.unwrap();
+	ids.sort();
+	let mut expected = vec![default, space.id];
+	expected.sort();
+	assert_eq!(ids, expected);
 	delete(&mut *tx, "scratch-a", space.id).await.unwrap();
 	tx.commit().await.unwrap();
 	let mut tx = database.begin_in(&tenant_a).await;
@@ -503,6 +508,21 @@ async fn remote_runs_share_the_receiving_node_default(
 		let reloaded = load(&mut **access.tx, tenant, id).await.unwrap().unwrap();
 		assert_eq!(reloaded.wipe_generation as usize, spaces.len());
 		assert_eq!(reloaded.state, ScratchState::Active);
+		// Capability maintenance completes the requested wipe; until then a
+		// Run may not start in the space.
+		let mut record = SpaceRecord::objects()
+			.filter(SpaceRecord::field_tenant().eq(tenant))
+			.filter(SpaceRecord::field_id().eq(id))
+			.all_with_executor(&mut **access.tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		record.wipe_completed_generation = record.wipe_generation;
+		SpaceRecord::objects()
+			.save_with_executor(&mut **access.tx, &record)
+			.await
+			.unwrap();
 		access.finish(Ok(())).await.unwrap();
 	}
 	assert_eq!(spaces[0], spaces[1]);
@@ -678,7 +698,11 @@ async fn listing_filters_by_membership_and_loads_members(#[future] database: Dat
 	let result = list_visible(&mut *tx, "scratch-list", space.node.as_str(), "bob")
 		.await
 		.unwrap();
-	assert_eq!(result.len(), 1);
+	// The Node's default space is listed first for everyone who may give the
+	// Node work (ADR 0162); named spaces follow membership.
+	assert_eq!(result.len(), 2);
+	assert!(result[0].is_default);
+	let result = &result[1..];
 	assert_ne!(result[0].id, hidden);
 	assert_eq!(result[0].members, BTreeSet::from(["bob".into()]));
 	assert_eq!(result[0].id, space.id);

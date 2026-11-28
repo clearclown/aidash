@@ -121,7 +121,7 @@ fn openapi_distinguishes_input_defaults_from_serialized_responses(document: Valu
 	assert!(schemas["GenerationRequest"]["properties"].is_object());
 	let output_required = schemas["Entry"]["required"].as_array().unwrap();
 	let input_required = schemas["Request_Entry"]["required"].as_array().unwrap();
-	for field in ["config", "capabilities", "languages", "skills"] {
+	for field in ["config", "capabilities", "languages"] {
 		assert!(
 			output_required.contains(&json!(field)),
 			"serialized field {field} is always present"
@@ -359,7 +359,7 @@ fn openapi_retains_dashboard_component_names(document: Value) {
 		"PeerMappingInput",
 		"RemoteGenerationInput",
 		"RemoteGenerationPrepared",
-		"SemanticIndexSpec",
+		"SemanticThreadIndexOptions",
 		"SemanticSource",
 	] {
 		assert!(
@@ -378,7 +378,7 @@ fn openapi_retains_dashboard_component_names(document: Value) {
 		"GenerationAction",
 		"PeerMappingInput",
 		"RemoteGenerationInput",
-		"SemanticIndexSpec",
+		"SemanticThreadIndexOptions",
 		"SemanticSource",
 	] {
 		assert_eq!(

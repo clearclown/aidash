@@ -1353,7 +1353,7 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 	let (status, area) = common::get(
 		&app,
 		&token,
-		&format!("/api/executions/{}/working-area", run.id),
+		&format!("/api/executions/{}/execution-scope", run.id),
 	)
 	.await;
 	assert_eq!(status, 200, "{area}");
@@ -1799,7 +1799,7 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 	let (status, area) = common::get(
 		&app,
 		&token,
-		&format!("/api/executions/{}/working-area", run.id),
+		&format!("/api/executions/{}/execution-scope", run.id),
 	)
 	.await;
 	assert_eq!(status, 200, "{area}");

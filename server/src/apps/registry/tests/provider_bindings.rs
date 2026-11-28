@@ -295,6 +295,16 @@ async fn system_seed_is_discoverable_idempotent_and_rejects_owner_mutation(
 		"aidash://node",
 	)
 	.unwrap()
+	.len() + aidash_application::registry::system::legacy_goal_entries(
+		&validation,
+		"aidash://node",
+	)
+	.unwrap()
+	.len() + aidash_application::registry::system::pre_scratch_entries(
+		&validation,
+		"aidash://node",
+	)
+	.unwrap()
 	.len();
 	assert_eq!(listed.len(), operations.len() + offered + legacy);
 	for operation in operations {
@@ -435,7 +445,9 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 		.replace("aidash://local", "aidash://node");
 	let entries: Vec<Value> = serde_json::from_str(&fixture).unwrap();
 	let entries = entries.into_iter().filter_map(|mut entry| {
-		if entry["kind"] != "tool" {
+		// Node Drives retired the artifact tool (ADR 0160); its descriptor
+		// no longer passes the Registry contract.
+		if entry["kind"] != "tool" || entry["config"]["provider"] == "core.artifacts@1" {
 			return None;
 		}
 		entry.as_object_mut().unwrap().remove("skills");

@@ -370,7 +370,7 @@ impl Batching {
 		let (status, area) = common::get(
 			&self.app,
 			&self.token,
-			&format!("/api/executions/{}/working-area", run.id),
+			&format!("/api/executions/{}/execution-scope", run.id),
 		)
 		.await;
 		assert_eq!(status, 200, "{area}");
@@ -680,7 +680,7 @@ async fn run_area(b: &Batching, run: &Run) -> Value {
 	let (status, area) = common::get(
 		&b.app,
 		&b.token,
-		&format!("/api/executions/{}/working-area", run.id),
+		&format!("/api/executions/{}/execution-scope", run.id),
 	)
 	.await;
 	assert_eq!(status, 200, "{area}");
