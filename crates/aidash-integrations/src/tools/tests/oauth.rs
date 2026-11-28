@@ -3,11 +3,8 @@ use super::*;
 use aidash_application::ports::tools::{PluginServer, PluginSessions};
 use aidash_application::tenant_secrets::{BearerSource, ConnectionRecord};
 use aidash_domain::agent_plugin::{RemoteServer, schema_digest};
+use reinhardt_test::msw::{MockResponse, MockServiceWorker, UrlMatcher, rest};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use wiremock::{
-	Mock, MockServer, Request, ResponseTemplate,
-	matchers::{method, path, path_regex},
-};
 
 #[derive(Default)]
 struct Tokens {
@@ -50,45 +47,55 @@ async fn upstream(
 	status: u16,
 	permanent: bool,
 	modern: bool,
-) -> MockServer {
+) -> MockServiceWorker {
 	upstream_auth(refuse_at, status, permanent, modern, false).await
 }
+/// The loopback port of a started worker, for URLs that must name `localhost`.
+fn port_of(worker: &MockServiceWorker) -> String {
+	let url = worker.url();
+	url.rsplit_once(':')
+		.expect("worker URL has a port")
+		.1
+		.to_owned()
+}
+
 async fn upstream_auth(
 	refuse_at: &'static str,
 	status: u16,
 	permanent: bool,
 	modern: bool,
 	broker: bool,
-) -> MockServer {
-	let server = MockServer::start().await;
-	Mock::given(method("POST")).and(path_regex(if broker {"^/v1/forward(?:/mcp)?$"} else {"^/mcp$"})).respond_with(move |request: &Request| {
+) -> MockServiceWorker {
+	let server = MockServiceWorker::new();
+	server.handle(rest::post(UrlMatcher::regex(if broker {"^/v1/forward(?:/mcp)?$"} else {"^/mcp$"})).respond_with(move |request| {
 		let message: Value = request.body_json().unwrap();
 		let method = message["method"].as_str().unwrap_or_default();
-		let bearer = request.headers.get(if broker {"x-aidash-secret-call"}else{"authorization"}).and_then(|h| h.to_str().ok());
+		let bearer = request.headers.get(if broker {"x-aidash-secret-call"}else{"authorization"}).map(String::as_str);
         if broker {assert!(!request.headers.contains_key("authorization"));assert!(bearer.is_some());}
 		if refuse_at == "continuation" && method == "tools/call" {
 			if message["params"].get("requestState").is_some() {
-				return ResponseTemplate::new(401).insert_header("www-authenticate", "Bearer");
+				return MockResponse::empty().with_status(401).with_header("www-authenticate", "Bearer");
 			}
-			return ResponseTemplate::new(200).set_body_json(json!({"jsonrpc":"2.0","id":message["id"],"result":{
+			return MockResponse::json(json!({"jsonrpc":"2.0","id":message["id"],"result":{
 				"resultType":"input_required","requestState":"accepted-operation","inputRequests":{}}}));
 		}
 
 		if (refuse_at == "all" || method == refuse_at) && (permanent || bearer != Some(if broker {"token-1"}else{"Bearer token-1"})) {
-			return ResponseTemplate::new(status).insert_header("www-authenticate",
+			return MockResponse::empty().with_status(status).with_header("www-authenticate",
 				if status == 403 { "Bearer error=\"insufficient_scope\", scope=\"files.read files.write\"" } else { "Bearer resource_metadata=\"https://mcp.example/.well-known/oauth-protected-resource\"" });
 		}
 		let result = match method {
 			"server/discover" if modern => json!({"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"}),
-			"server/discover" => return ResponseTemplate::new(400).set_body_json(json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32601,"message":"legacy server"}})),
-			"initialize" => json!({"protocolVersion":message["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"wiremock","version":"1"}}),
+			"server/discover" => return MockResponse::json(json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32601,"message":"legacy server"}})).with_status(400),
+			"initialize" => json!({"protocolVersion":message["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"msw","version":"1"}}),
 			"tools/list" => json!({"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}),
 			"tools/call" if modern => json!({"resultType":"complete","content":[{"type":"text","text":"authenticated"}]}),
 			"tools/call" => json!({"content":[{"type":"text","text":"authenticated"}]}),
-			_ => return ResponseTemplate::new(202),
+			_ => return MockResponse::empty().with_status(202),
 		};
-		ResponseTemplate::new(200).set_body_json(json!({"jsonrpc":"2.0","id":message["id"],"result":result}))
-	}).mount(&server).await;
+		MockResponse::json(json!({"jsonrpc":"2.0","id":message["id"],"result":result}))
+	}));
+	server.start().await;
 	server
 }
 
@@ -103,7 +110,7 @@ async fn registry_mcp_challenges_are_typed_refusals(
 	#[case] code: &str,
 ) {
 	let server = upstream(phase, status, true, false).await;
-	let endpoint = format!("{}/mcp", server.uri());
+	let endpoint = format!("{}/mcp", server.url());
 	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
 	let error = tools
 		.invoke(&config(endpoint.clone()), json!({}), "call-key", None)
@@ -118,9 +125,7 @@ async fn registry_mcp_challenges_are_typed_refusals(
 
 	assert!(
 		server
-			.received_requests()
-			.await
-			.unwrap()
+			.all_calls()
 			.iter()
 			.all(|request| !request.headers.contains_key("authorization"))
 	);
@@ -136,7 +141,7 @@ async fn registry_mcp_refreshes_once_and_restarts_the_call(
 	#[case] permanent: bool,
 ) {
 	let server = upstream(phase, 401, permanent, false).await;
-	let endpoint = format!("{}/mcp", server.uri());
+	let endpoint = format!("{}/mcp", server.url());
 	let source = Arc::new(Tokens::default());
 	let auth = connection(&endpoint, source.clone());
 	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
@@ -154,7 +159,7 @@ async fn registry_mcp_refreshes_once_and_restarts_the_call(
 		assert_eq!(result.unwrap()["content"][0]["text"], "authenticated");
 	}
 	assert_eq!(source.invalidations.load(SeqCst), 1);
-	let requests = server.received_requests().await.unwrap();
+	let requests = server.all_calls();
 	let calls: Vec<_> = requests
 		.iter()
 		.filter(|r| r.body_json::<Value>().unwrap()["method"] == phase)
@@ -179,7 +184,7 @@ async fn registry_mcp_refreshes_once_and_restarts_the_call(
 #[tokio::test]
 async fn plugin_cached_session_reads_the_current_bearer_for_every_request(#[case] modern: bool) {
 	let server = upstream("never", 401, false, modern).await;
-	let endpoint = format!("{}/mcp", server.uri());
+	let endpoint = format!("{}/mcp", server.url());
 	let source = Arc::new(Tokens::default());
 	let auth = connection(&endpoint, source.clone());
 	let sessions = crate::plugin_sessions::McpPluginSessions::new(
@@ -219,7 +224,7 @@ async fn plugin_cached_session_reads_the_current_bearer_for_every_request(#[case
 			.unwrap();
 		assert_eq!(result["content"][0]["text"], "authenticated");
 	}
-	let requests = server.received_requests().await.unwrap();
+	let requests = server.all_calls();
 	let calls: Vec<_> = requests
 		.iter()
 		.filter(|r| r.body_json::<Value>().unwrap()["method"] == "tools/call")
@@ -256,7 +261,7 @@ async fn plugin_mcp_auth_challenges_preserve_context_and_retry_only_one_refused_
 	#[case] code: &str,
 ) {
 	let server = upstream(phase, status, permanent, true).await;
-	let endpoint = format!("{}/mcp", server.uri());
+	let endpoint = format!("{}/mcp", server.url());
 	let source = Arc::new(Tokens::default());
 	let auth = connected.then(|| connection(&endpoint, source.clone()));
 	let sessions = crate::plugin_sessions::McpPluginSessions::new(
@@ -317,7 +322,7 @@ async fn revoked_consent_before_sending_is_a_structured_error_without_invalidati
 		}
 	}
 	let server = upstream("never", 401, false, false).await;
-	let endpoint = format!("{}/mcp", server.uri());
+	let endpoint = format!("{}/mcp", server.url());
 	let auth = CallSecret::Connection {
 		record: ConnectionRecord {
 			id: uuid::Uuid::now_v7(),
@@ -336,13 +341,13 @@ async fn revoked_consent_before_sending_is_a_structured_error_without_invalidati
 		&endpoint,
 		None,
 	);
-	assert!(server.received_requests().await.unwrap().is_empty());
+	assert!(server.all_calls().is_empty());
 }
 
 #[tokio::test]
 async fn a_connection_cannot_send_its_bearer_to_another_resource() {
 	let server = upstream("never", 401, false, false).await;
-	let endpoint = format!("{}/mcp", server.uri());
+	let endpoint = format!("{}/mcp", server.url());
 	let auth = connection("https://other.example/mcp", Arc::new(Tokens::default()));
 	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
 	// The refusal is a Failed Call the model reads (ADR 0106); nothing was sent.
@@ -353,7 +358,7 @@ async fn a_connection_cannot_send_its_bearer_to_another_resource() {
 			.unwrap(),
 		crate::tools::tool_policy_refusal()
 	);
-	assert!(server.received_requests().await.unwrap().is_empty());
+	assert!(server.all_calls().is_empty());
 }
 
 #[rstest::rstest]
@@ -366,11 +371,11 @@ async fn plugin_auth_refusal_after_an_accepted_input_round_is_not_replayed(#[cas
 	let endpoint = if brokered {
 		"http://127.0.0.1:9/mcp".into()
 	} else {
-		format!("{}/mcp", server.uri())
+		format!("{}/mcp", server.url())
 	};
 	let source = Arc::new(Tokens::default());
 	let routes = Arc::new(BrokerTokens {
-		base: format!("{}/v1/forward", server.uri()).parse().unwrap(),
+		base: format!("{}/v1/forward", server.url()).parse().unwrap(),
 		generation: AtomicUsize::new(0),
 		invalidations: AtomicUsize::new(0),
 	});
@@ -449,7 +454,7 @@ async fn plugin_auth_refusal_after_an_accepted_input_round_is_not_replayed(#[cas
 		source.invalidations.load(SeqCst) + routes.invalidations.load(SeqCst),
 		0
 	);
-	let requests = server.received_requests().await.unwrap();
+	let requests = server.all_calls();
 	assert_eq!(
 		requests
 			.iter()
@@ -502,7 +507,7 @@ async fn brokered_connections_use_only_the_broker_and_preserve_replay_guards(
 		"http://127.0.0.1:9/mcp"
 	};
 	let source = Arc::new(BrokerTokens {
-		base: format!("{}/v1/forward", broker.uri()).parse().unwrap(),
+		base: format!("{}/v1/forward", broker.url()).parse().unwrap(),
 		generation: AtomicUsize::new(0),
 		invalidations: AtomicUsize::new(0),
 	});
@@ -571,7 +576,7 @@ async fn brokered_connections_use_only_the_broker_and_preserve_replay_guards(
 		assert_eq!(result.unwrap()["content"][0]["text"], "authenticated");
 		assert_eq!(source.invalidations.load(SeqCst), 1);
 	}
-	let requests = broker.received_requests().await.unwrap();
+	let requests = broker.all_calls();
 	let expected = if trailing {
 		"/v1/forward"
 	} else {
@@ -598,7 +603,7 @@ async fn a_public_endpoint_brokered_connection_reaches_a_private_broker(#[case] 
 	let endpoint = "https://mcp.example/mcp";
 	let source = Arc::new(BrokerTokens {
 		// A hostname, not an IP literal: only resolved names meet the public-only resolver.
-		base: format!("http://localhost:{}/v1/forward", broker.address().port())
+		base: format!("http://localhost:{}/v1/forward", port_of(&broker))
 			.parse()
 			.unwrap(),
 		generation: AtomicUsize::new(1),
@@ -646,7 +651,7 @@ async fn a_public_endpoint_brokered_connection_reaches_a_private_broker(#[case] 
 			.await
 	};
 	assert_eq!(result.unwrap()["content"][0]["text"], "authenticated");
-	let requests = broker.received_requests().await.unwrap();
+	let requests = broker.all_calls();
 	assert!(!requests.is_empty());
 	assert!(requests.iter().all(
 		|r| r.url.path() == "/v1/forward/mcp" && r.headers.contains_key("x-aidash-secret-call")
@@ -674,25 +679,24 @@ fn assert_connection(error: Error, code: &str, resource: &str, scope: Option<&st
 #[case::real_scope_refusal(403)]
 #[tokio::test]
 async fn http_connection_refusals_come_from_status_never_from_a_success_body(#[case] status: u16) {
-	let server = MockServer::start().await;
-	let endpoint = format!("{}/tool", server.uri());
+	let server = MockServiceWorker::new();
+	server.start().await;
+	let endpoint = format!("{}/tool", server.url());
 	let body = json!({"error":"connection_required","resource":endpoint});
-	Mock::given(method("POST"))
-		.and(path("/tool"))
-		.respond_with(
-			ResponseTemplate::new(status)
-				.insert_header(
+	server.handle(
+		rest::post("/tool").respond(
+			MockResponse::json(body.clone())
+				.with_status(status)
+				.with_header(
 					"www-authenticate",
 					if status == 403 {
 						"Bearer error=\"insufficient_scope\", scope=\"files.read\""
 					} else {
 						"Bearer"
 					},
-				)
-				.set_body_json(body.clone()),
-		)
-		.mount(&server)
-		.await;
+				),
+		),
+	);
 	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
 	let configuration = ToolConfig::Http {
 		endpoint: endpoint.clone(),
@@ -715,7 +719,7 @@ async fn http_connection_refusals_come_from_status_never_from_a_success_body(#[c
 			(status == 403).then_some("files.read"),
 		);
 	}
-	assert_eq!(server.received_requests().await.unwrap().len(), 1);
+	assert_eq!(server.all_calls().len(), 1);
 }
 
 /// A route source whose broker refuses to mint a token: the grant ended at refresh.
@@ -763,26 +767,23 @@ fn http_config(endpoint: &str) -> ToolConfig {
 #[case::real_scope_refusal(403)]
 #[tokio::test]
 async fn brokered_http_refusals_come_from_status_never_from_a_success_body(#[case] status: u16) {
-	let broker = MockServer::start().await;
+	let broker = MockServiceWorker::new();
 	let endpoint = "http://127.0.0.1:9/tool";
 	let body = json!({"error":"connection_required","resource":endpoint});
-	Mock::given(method("POST"))
-		.and(path_regex("^/v1/forward"))
-		.respond_with({
-			let template = ResponseTemplate::new(status).set_body_json(body.clone());
-			match status {
-				401 => template.insert_header("www-authenticate", "Bearer"),
-				403 => template.insert_header(
-					"www-authenticate",
-					"Bearer error=\"insufficient_scope\", scope=\"files.read\"",
-				),
-				_ => template,
-			}
-		})
-		.mount(&broker)
-		.await;
+	broker.handle(rest::post(UrlMatcher::regex("^/v1/forward")).respond({
+		let template = MockResponse::json(body.clone()).with_status(status);
+		match status {
+			401 => template.with_header("www-authenticate", "Bearer"),
+			403 => template.with_header(
+				"www-authenticate",
+				"Bearer error=\"insufficient_scope\", scope=\"files.read\"",
+			),
+			_ => template,
+		}
+	}));
+	broker.start().await;
 	let source = Arc::new(BrokerTokens {
-		base: format!("{}/v1/forward", broker.uri()).parse().unwrap(),
+		base: format!("{}/v1/forward", broker.url()).parse().unwrap(),
 		generation: AtomicUsize::new(0),
 		invalidations: AtomicUsize::new(0),
 	});
@@ -801,7 +802,7 @@ async fn brokered_http_refusals_come_from_status_never_from_a_success_body(#[cas
 			Some("files.read"),
 		),
 	}
-	assert_eq!(broker.received_requests().await.unwrap().len(), 1);
+	assert_eq!(broker.all_calls().len(), 1);
 }
 
 #[rstest::rstest]
@@ -858,7 +859,7 @@ async fn a_registry_mcp_tool_whose_pasted_secret_is_refused_answers_secret_rejec
 	#[case] status: u16,
 ) {
 	let server = upstream(phase, status, true, false).await;
-	let endpoint = format!("{}/mcp", server.uri());
+	let endpoint = format!("{}/mcp", server.url());
 	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
 
 	let value = tools
@@ -874,19 +875,20 @@ async fn a_registry_mcp_tool_whose_pasted_secret_is_refused_answers_secret_rejec
 #[case::scope(403)]
 #[tokio::test]
 async fn an_http_tool_whose_pasted_secret_is_refused_answers_secret_rejected(#[case] status: u16) {
-	let server = MockServer::start().await;
-	Mock::given(method("POST"))
-		.and(path("/tool"))
-		.respond_with(match status {
-			401 => ResponseTemplate::new(401).insert_header("www-authenticate", "Bearer"),
-			_ => ResponseTemplate::new(403).insert_header(
+	let server = MockServiceWorker::new();
+	server.handle(
+		rest::post("/tool").respond(match status {
+			401 => MockResponse::empty()
+				.with_status(401)
+				.with_header("www-authenticate", "Bearer"),
+			_ => MockResponse::empty().with_status(403).with_header(
 				"www-authenticate",
 				"Bearer error=\"insufficient_scope\", scope=\"files.write\"",
 			),
-		})
-		.mount(&server)
-		.await;
-	let endpoint = format!("{}/tool", server.uri());
+		}),
+	);
+	server.start().await;
+	let endpoint = format!("{}/tool", server.url());
 	let tools = HttpTools::new(permitting([endpoint.as_str()]), ToolClients::new().unwrap());
 
 	let value = tools

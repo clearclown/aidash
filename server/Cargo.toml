@@ -128,11 +128,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 cfg_aliases = "0.2"
 
 [dev-dependencies]
-wiremock = "0.6"
 # Keep the framework browser-fixture feature and locked test dependency versions
 # aligned with the standalone Pages projects in the Enterprise workspace.
-reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "b6a006a769ca340c22a51e67fef1bb4be1dc3039", default-features = false, features = [
+reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "b1941d9c2239319ce8cd93c1638b2fcee614fc27", default-features = false, features = [
   "e2e",
+  "msw",
 ] }
 rcgen = "0.14"
 tokio-stream = { version = "0.1", features = ["net"] }
