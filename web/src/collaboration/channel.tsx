@@ -35,7 +35,6 @@ import {
   readUnconfirmed,
   unconfirmedFor,
   type UnconfirmedKind,
-  type UnconfirmedLine,
 } from "../unconfirmed";
 import { UnconfirmedNotice } from "../unconfirmed-notice";
 import { isLocalRun } from "../node-selection";

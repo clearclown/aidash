@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { setup, fixture } from "./collaboration-fixture";
+import { setup } from "./collaboration-fixture";
 
 // UI contract fixtures; real execution/authorization is verified by the Rust
 // core_capabilities integration suite against PostgreSQL and gVisor.

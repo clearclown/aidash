@@ -9,11 +9,10 @@ import { useState, type ReactNode } from "react";
 import { ArrowUpRight, X } from "lucide-react";
 import type { Run, State } from "../types";
 import { cn } from "../lib/utils";
-import { JsonView, statusTone, useI18n } from "../ui";
+import { statusTone, useI18n } from "../ui";
 import { relatedChannels } from "./model";
 import { MeshIcon } from "./mesh-icons";
 import {
-  Disclosure,
   Dot,
   Facts,
   InspectorSection,
