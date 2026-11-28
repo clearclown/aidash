@@ -1,0 +1,13 @@
+{
+  "name": "aidash-agent-browser",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Pinned Playwright MCP and playwright-core for the Agent Browser (image only).",
+  "dependencies": {
+    "@playwright/mcp": "0.0.86"
+  },
+  "overrides": {
+    "playwright": "1.66.0-alpha-2026-11-18",
+    "playwright-core": "1.66.0-alpha-2026-11-18"
+  }
+}
