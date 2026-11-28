@@ -306,6 +306,24 @@ async fn projection_measurement_options_round_trip_without_changing_defaults(
 		"token_encoding":"o200k_base",
 		"calibrations":{"native":{"ratio_ppm":250000,"samples":20}}
 	});
+	// A Provider Route restricts OpenRouter routing, which needs a Provider
+	// Credential (#1169). This Node has no Secret Store, so the Keyless model
+	// refuses the route and round-trips only the estimate diagnostics.
+	let refused = assert_json(
+		registrar
+			.post("/api/registry", &entry, "json")
+			.await
+			.unwrap(),
+		400,
+	);
+	assert_eq!(
+		refused["error"],
+		"provider_route requires OpenRouter API usage"
+	);
+	entry["config"]
+		.as_object_mut()
+		.unwrap()
+		.remove("provider_route");
 	let created = assert_json(
 		registrar
 			.post("/api/registry", &entry, "json")

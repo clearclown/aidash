@@ -1156,7 +1156,7 @@ async fn dispose(f: aidash_server::federation::Federation, url: &str, schema: &s
 
 #[rstest::rstest]
 #[case::openai("openai")]
-#[case::openrouter("openrouter")]
+#[case::openai_compatible("openai_compatible")]
 #[tokio::test]
 async fn semantic_lifecycle_is_durable_revisioned_and_not_keyword_search(
 	#[case] provider: &str,
