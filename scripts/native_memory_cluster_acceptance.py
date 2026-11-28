@@ -127,7 +127,7 @@ class NativeMemory(RemoteMemory):
                 ("embedding", "home-embedding", self.embedding), ("reranker", "native-reranker", {"provider": "rrf"}),
                 ("tokenizer", "native-tokenizer", {"provider": "utf8_upper_bound"}), ("memory", "native-memory", policy),
                 ("source", "native-shared", {"memory": self.memory, "scope": "workspace", "max_tokens": 16384}),
-                ("agent", "research", {"model": reference("model"), "instructions": "Use current Home memory / 現在のHome記憶を参照", "schema_version": 1, "bindings": [binding("memory", self.memory), binding("source", reference("native-shared"))], "remove_default": ["file_search", "file_read"]}),
+                ("agent", "research", {"model": reference("model"), "instructions": "Use current Home memory / 現在のHome記憶を参照", "bindings": [binding("memory", self.memory), binding("source", reference("native-shared"))], "remove_default": ["file_search", "file_read"]}),
             ]:
                 self.register(node, kind, name, config)
             learning = copy.deepcopy(policy)
@@ -137,7 +137,7 @@ class NativeMemory(RemoteMemory):
             learning["policy"]["bounds"].update({"max_input_bytes": 262144, "max_model_tokens": 524288})
             self.register(node, "memory", "native-learning-memory", learning)
             self.register(node, "agent", "learning", {"model": reference("model"), "instructions": "Report fixture failures with their actual verification status / 検証状態を保持する",
-                "schema_version": 1, "bindings": [binding("memory", self.learning_memory)], "remove_default": ["file_search", "file_read", "memory_mutate"]}, ["native-learning-ordinary"])
+                "bindings": [binding("memory", self.learning_memory)], "remove_default": ["file_search", "file_read", "memory_mutate"]}, ["native-learning-ordinary"])
 
     def mutate(self, thread, bank, changes):
         return self.ok(self.user(0, f"/api/threads/{thread}/memory/units/mutate", {

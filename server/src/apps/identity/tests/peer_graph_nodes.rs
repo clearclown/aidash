@@ -188,7 +188,7 @@ async fn three_databases_enforce_two_subjects_and_no_transitive_graph(
 	}
 	let hidden = json!({"id":"hidden","version":"1.0.0","kind":"agent","name":{"en":"Hidden B Agent"},
 		"description":{"en":"private"},"capabilities":[],"languages":["en"],"schema":{"type":"object"},
-		"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"private","schema_version":1,"bindings":[],"remove_default":[]}});
+		"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"private","bindings":[],"remove_default":[]}});
 	b.f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),

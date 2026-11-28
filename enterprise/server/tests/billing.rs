@@ -406,7 +406,7 @@ impl Cloud {
 			(
 				"agent",
 				agent,
-				json!({"schema_version":1,"model":{"id":model,"version":"1.0.0"},"instructions":"Fixture","bindings":[],"remove_default":[]}),
+				json!({"model":{"id":model,"version":"1.0.0"},"instructions":"Fixture","bindings":[],"remove_default":[]}),
 			),
 		] {
 			registered = Some(

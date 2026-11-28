@@ -304,7 +304,7 @@ impl BudgetRig {
 				"agent",
 				"traffic-agent",
 				serde_json::json!({
-					"schema_version": 1, "model": {"id": "traffic-model", "version": "1.0.0"},
+					"model": {"id": "traffic-model", "version": "1.0.0"},
 					"instructions": "Test traffic accounting", "bindings": [], "remove_default": [],
 				}),
 			),
