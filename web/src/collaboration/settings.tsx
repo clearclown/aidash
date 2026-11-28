@@ -5,6 +5,7 @@ import {
   Bot,
   Boxes,
   CalendarClock,
+  LogIn,
   ChevronRight,
   Container,
   KeyRound,
@@ -64,6 +65,7 @@ import { cn } from "../lib/utils";
 import { MarketplaceAdministration, ScopedMarketplace } from "../marketplace";
 import { ModelSource } from "../model-source";
 import { PlanConnectionsPage } from "../plan-connections";
+import { SavedSignins } from "../site-signins";
 import { ProviderCredentialsPage } from "../provider-credentials";
 import { RecordView } from "../record-view";
 import { DutiesPanel } from "../duties";
@@ -96,6 +98,7 @@ const sectionIcons: Partial<Record<SettingsSection, LucideIcon>> = {
   marketplace: Store,
   approvals: ShieldCheck,
   schedules: CalendarClock,
+  siteSignins: LogIn,
 };
 
 const listCopy = {
@@ -722,6 +725,15 @@ export function Configuration({
                 key={`${data.node.id}:${data.access.tenant}:${data.access.subject}`}
                 scope={{ kind: "mine" }}
                 administrator={can("duty.administer")}
+              />
+            ) : (
+              <Notice role="status">{approvalCopy[locale].personalOnly}</Notice>
+            ))}
+          {section === "siteSignins" &&
+            (data.access.kind === "subject" ? (
+              <SavedSignins
+                key={`${data.node.id}:${data.access.tenant}:${data.access.subject}`}
+                tenant={data.access.tenant}
               />
             ) : (
               <Notice role="status">{approvalCopy[locale].personalOnly}</Notice>

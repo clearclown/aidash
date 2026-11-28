@@ -2,6 +2,7 @@ import { ProviderToolActivity } from "../provider-tools";
 import { SafetyStopPanel } from "./safety-stop";
 import { SettingRequest } from "./setting-request";
 import { ElicitationForm, elicitationMessage } from "./elicitation";
+import { BrowserHandover } from "./browser-handover";
 import { RunPlanUsage } from "../model-source";
 import { X } from "lucide-react";
 import { Button } from "../components/ui/button";
@@ -333,6 +334,12 @@ export function OperationsDialog({
                       submit={submit}
                     />
                   )
+                ) : request.kind === "BROWSER_HANDOVER" ? (
+                  <BrowserHandover
+                    key={request.id}
+                    request={request}
+                    submit={submit}
+                  />
                 ) : request.kind === "MCP_ELICITATION" ? (
                   <ElicitationForm request={request} submit={submit} />
                 ) : (

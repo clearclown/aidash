@@ -6,6 +6,7 @@ import { BudgetSettings } from "./budgets";
 import { OrgChartPanel } from "./org-chart";
 import { ExecutionSettings } from "./execution-settings";
 import { Connections } from "./connections/settings";
+import { SiteSigninAdministration } from "./site-signins";
 import { OAuthClients } from "./connections/clients";
 import { ScopeCeilings } from "./connections/ceilings";
 import { TenantSecrets } from "./tenant-secrets";
@@ -121,6 +122,12 @@ export function TenantAccess({
           key={`connections:${tenant}`}
           tenant={tenant}
           canAdminister={can("connection.administer")}
+        />
+      )}
+      {subject && can("connection.administer") && (
+        <SiteSigninAdministration
+          key={`site-signins:${tenant}`}
+          tenant={tenant}
         />
       )}
       {subject && (can("secret.use") || can("secret.manage")) && (
