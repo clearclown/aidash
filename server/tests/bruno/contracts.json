@@ -66427,5 +66427,100 @@
     },
     "source": "server/src/apps/identity/views/data_protection.rs",
     "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "DELETE",
+    "name": "site-signin-administer",
+    "path": "/api/tenants/{tenant}/site-signins",
+    "query_parameters": ["subject"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "SiteSigninDeletion": {
+            "properties": {
+              "deleted": {
+                "description": "Sites whose sign-in was deleted.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["deleted"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/SiteSigninDeletion"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/site_signins.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "DELETE",
+    "name": "site-signin-delete-mine",
+    "path": "/api/tenants/{tenant}/site-signins/mine/{domain}",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "SiteSigninDeletion": {
+            "properties": {
+              "deleted": {
+                "description": "Sites whose sign-in was deleted.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["deleted"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/SiteSigninDeletion"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/site_signins.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "site-signin-mine",
+    "path": "/api/tenants/{tenant}/site-signins/mine",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "SiteSignin": {
+            "description": "What a person sees of a Saved Site Sign-in: never a value.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "saved_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": ["domain", "saved_at"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/SiteSignin"
+          },
+          "type": "array"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/site_signins.rs",
+    "uuid_parameters": []
   }
 ]

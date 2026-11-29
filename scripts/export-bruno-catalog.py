@@ -52,6 +52,10 @@ ADDITIONS = {
     ("PUT", "/api/tenants/{tenant}/instructions"): ("tenant-instructions-update", "standing_instructions"),
     ("GET", NODE_PATH + "/instructions"): ("node-instructions", "standing_instructions"),
     ("PUT", NODE_PATH + "/instructions"): ("node-instructions-update", "standing_instructions"),
+    # Saved Site Sign-ins (ADR 0164).
+    ("GET", "/api/tenants/{tenant}/site-signins/mine"): ("site-signin-mine", "site_signins"),
+    ("DELETE", "/api/tenants/{tenant}/site-signins/mine/{domain}"): ("site-signin-delete-mine", "site_signins"),
+    ("DELETE", "/api/tenants/{tenant}/site-signins"): ("site-signin-administer", "site_signins"),
     ("GET", "/api/tenants/{tenant}/budgets"): ("budgets", "budgets"),
     ("POST", "/api/tenants/{tenant}/budgets"): ("budgets-create", "budgets"),
     ("PUT", "/api/tenants/{tenant}/budgets/{budget}"): ("budgets-update", "budgets"),
