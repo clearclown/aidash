@@ -171,13 +171,16 @@ async function createGenerationScenario(
       {
         id: memoryDescriptor,
         version: "1.0.0",
-        // Memory is built in (#1022); semantic retrieval is a Source.
+        // Memory is built in (#1022); Thread retrieval is a Source.
         kind: "source",
         name: { en: "Approved semantic memory", ja: "承認済みメモリ" },
         description: {
           en: "Explicit semantic retrieval for the generated Agent",
         },
-        config: { schema_version: 1, source: { adapter: "semantic_memory" } },
+        config: {
+          schema_version: 1,
+          source: { adapter: "workspace_retrieval" },
+        },
       },
       credential.token,
     );

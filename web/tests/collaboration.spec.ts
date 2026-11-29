@@ -3260,37 +3260,24 @@ for (const locale of ["en-US", "ja-JP"] as const) {
         exact: true,
       }),
     ).toBeVisible();
-    page.once("dialog", (dialog) => dialog.dismiss());
-    await page
-      .getByRole("button", {
-        name: ja ? "スクラッチスペースを消去" : "Clear Scratch Space",
-        exact: true,
-      })
-      .click();
+    // Clearing asks the server which Tasks are running before it confirms,
+    // so answer each dialog as it opens instead of racing a listener against it.
+    const answer = async (name: string, accept: boolean) => {
+      const handled = page
+        .waitForEvent("dialog")
+        .then((dialog) => (accept ? dialog.accept() : dialog.dismiss()));
+      await page.getByRole("button", { name, exact: true }).click();
+      await handled;
+    };
+    const clear = ja ? "スクラッチスペースを消去" : "Clear Scratch Space";
+    const remove = ja ? "スクラッチスペースを削除" : "Delete Scratch Space";
+    await answer(clear, false);
     expect(cleared).toBe(0);
-    page.once("dialog", (dialog) => dialog.accept());
-    await page
-      .getByRole("button", {
-        name: ja ? "スクラッチスペースを消去" : "Clear Scratch Space",
-        exact: true,
-      })
-      .click();
+    await answer(clear, true);
     await expect.poll(() => cleared).toBe(1);
-    page.once("dialog", (dialog) => dialog.dismiss());
-    await page
-      .getByRole("button", {
-        name: ja ? "スクラッチスペースを削除" : "Delete Scratch Space",
-        exact: true,
-      })
-      .click();
+    await answer(remove, false);
     expect(deleted).toBe(0);
-    page.once("dialog", (dialog) => dialog.accept());
-    await page
-      .getByRole("button", {
-        name: ja ? "スクラッチスペースを削除" : "Delete Scratch Space",
-        exact: true,
-      })
-      .click();
+    await answer(remove, true);
     await expect.poll(() => deleted).toBe(1);
   });
 }

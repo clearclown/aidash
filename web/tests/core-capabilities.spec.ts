@@ -340,11 +340,19 @@ test("failed-extraction originals stay private and downloadable", async ({
     if (route.request().method() === "POST") {
       writes.push({ path, body: route.request().postDataJSON() });
       if (path.endsWith("/commit")) uploaded = true;
+      // Each chunk receipt advances past the bytes it received.
+      const chunk = route.request().postDataJSON() as {
+        offset?: number;
+        data?: string;
+      } | null;
+      const uploaded_bytes = path.endsWith("/chunks")
+        ? (chunk?.offset ?? 0) + Buffer.from(chunk?.data ?? "", "base64").length
+        : 0;
       return route.fulfill({
         json: {
           reference_id: "uploaded-original",
           state: "uploading",
-          uploaded_bytes: 0,
+          uploaded_bytes,
         },
       });
     }
