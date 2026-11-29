@@ -342,6 +342,7 @@ impl BudgetRig {
 						requirements: serde_json::json!({}),
 						dependencies: vec![],
 						parent_id: None,
+						task_model: None,
 					},
 					"alice",
 					None,

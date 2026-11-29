@@ -2920,7 +2920,15 @@ mod tests {
 						)
 						.await
 					} else {
-						super::forward(request, scopes, manager, &settings, lease).await
+						super::forward(
+							request,
+							scopes,
+							manager,
+							&settings,
+							lease,
+							super::public_addresses,
+						)
+						.await
 					};
 					Ok::<_, std::convert::Infallible>(response)
 				}
