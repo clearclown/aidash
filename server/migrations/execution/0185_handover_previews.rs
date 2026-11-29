@@ -7,7 +7,7 @@ use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
 	Migration::new("0185_handover_previews", "execution")
-		.add_dependency("execution", "0166_artifact_file_retention")
+		.add_dependency("execution", "0169_artifact_file_retention")
 		.atomic(true)
 		.database_only(true)
 		.add_operation(Operation::AddColumn {

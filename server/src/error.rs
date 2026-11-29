@@ -340,6 +340,7 @@ impl Error {
 				value["error"] = json!(message);
 				value
 			}
+			Self::ProjectionRetired(_) => json!({"error": message, "code": "projection_retired"}),
 			Self::NodeUnreachable { node, after_effect } => {
 				json!({"error": message, "code": "node_unreachable", "node": node, "after_effect": after_effect})
 			}

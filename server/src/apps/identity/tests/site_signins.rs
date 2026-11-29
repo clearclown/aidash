@@ -1,7 +1,7 @@
 //! Saved Site Sign-ins through the production repository and the encrypted
 //! PostgreSQL Secret Store (ADR 0164).
 #![allow(clippy::disallowed_methods)] // Disposable fixture access only.
-#[path = "../../execution/tests/support/legacy.rs"]
+#[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 use aidash_application::site_signins::{Service, SiteSignins};
 use aidash_server::apps::identity::repositories::{
