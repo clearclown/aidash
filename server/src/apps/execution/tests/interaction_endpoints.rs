@@ -797,7 +797,16 @@ async fn setting_request_writes_only_to_the_named_secret_and_records_the_receipt
 		.task(&TEST_FIXTURE, execution.task)
 		.await
 		.unwrap();
-	let run = crate::endpoint::admitted_run(&app.runtime, "acme", &task, &agent).await;
+	// Only a Tenant Administrator's dashboard session admits the Tenant
+	// Configurator (ADR 0151), so the fixture queues its Run directly.
+	crate::endpoint::approve_agent(&app.runtime, "acme", &agent).await;
+	let run = crate::endpoint::local_run(
+		&app.runtime.store,
+		&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
+		&task,
+		&agent,
+	)
+	.await;
 	let prompt =
 		json!({"kind":"secret","name":"fixture-key","label":"API key","hosts":["api.example.com"]});
 	let request = app

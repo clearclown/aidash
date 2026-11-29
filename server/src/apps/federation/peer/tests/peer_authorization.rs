@@ -599,13 +599,23 @@ async fn node_closure_mapping_creation_requires_the_non_user_subjects_owning_nod
 	assert_eq!(status, 201, "{sibling}");
 	let sibling = sibling["name"].as_str().unwrap();
 	policy["subjects"]["owned-service"] = json!({"kind":"service", "node":sibling});
+	// Adding the sibling installed its Tenant Configurator subject, a new policy revision.
+	let (status, current) = request(
+		app,
+		&f.config.api_token,
+		"GET",
+		"/api/authorization/acme",
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{current}");
 	assert_eq!(
 		request(
 			app,
 			&f.config.api_token,
 			"POST",
 			"/api/authorization/acme",
-			json!({"expected_revision":1,"bundle":policy})
+			json!({"expected_revision":current["revision"],"bundle":policy})
 		)
 		.await
 		.0,
