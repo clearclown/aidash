@@ -61,6 +61,7 @@ pub(crate) async fn discover_from(
 	let mut result = Discovery {
 		agents: local
 			.into_iter()
+			.filter(discoverable)
 			.map(|entity| DiscoveredAgent {
 				node_id: own.to_string(),
 				entity,
@@ -142,7 +143,10 @@ pub(crate) async fn discover_from(
 			});
 			continue;
 		}
-		for entity in entries.into_iter().filter(|entry| query.matches(entry)) {
+		for entity in entries
+			.into_iter()
+			.filter(|entry| query.matches(entry) && discoverable(entry))
+		{
 			// The Tenant's own Agent keeps its id; another Tenant's is named by its Node (#856).
 			let resource = aidash_application::federation::registry_reads::remote_agent_resource(
 				catalog::resource(access, &entity),
@@ -172,4 +176,11 @@ pub(crate) async fn discover_from(
 		.sort_by(|left, right| left.node_id.cmp(&right.node_id));
 	access.track_discovery(&result.agents, &same_tenant).await?;
 	Ok(result)
+}
+
+/// Discovery offers delegation targets. The Tenant Configurator is never one:
+/// only a Tenant Administrator starts it, from the dashboard, and no other Run
+/// or Remote Grant can (ADR 0151), so no Node lists it.
+fn discoverable(entity: &Entry) -> bool {
+	entity.id != aidash_application::registry::system::configurator::ID
 }
