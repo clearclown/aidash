@@ -63,6 +63,20 @@ Account Status carries both `disabled` and `validSince`. A disabled/deleted acco
 
 The tenant-scoped effect of `firebaseauth.users.get`, applicability of the configured viewer role on tenants, and which password/account events advance `validSince` still require a GCP sandbox. The implementation consumes the returned timestamp without inferring those events. No unsigned/emulator token path exists.
 
+### MCP client sign-in
+
+An MCP client such as Claude Code or Codex signs in to the Deployment's `/mcp` resource with OAuth (#1207, ADR 0166). The token acts as the person who signed in and works only at `/mcp`. Every other API route refuses it, because its prefix (`aidash_mcp_`) matches neither the Desktop token nor a Subject Credential.
+
+- **Who issues tokens:** on Dedicated and Self-hosted Deployments the server is the authorization server and authenticates the person through its normal dashboard sign-in. On Cloud the shared Authentication Server issues the tokens, and the server's own endpoints answer 404.
+- **Discovery:** an unauthenticated `/mcp` request gets 401 with `WWW-Authenticate: Bearer resource_metadata="<origin>/.well-known/oauth-protected-resource/mcp"`. That document names the authorization server, whose metadata is at `/.well-known/oauth-authorization-server`.
+- **Client registration:** clients register only through Client ID Metadata Documents. The `client_id` is the HTTPS URL of the client's document. The server fetches the document under the Keyless rule: public addresses only unless `[keyless_endpoints] permitted_private_origins` permits the origin, no redirects, 5 s and at most 64 KiB. The document must name itself by that URL, be a public client and list the redirect URI. A loopback redirect URI matches on any port (RFC 8252).
+- **Flow:** `GET /oauth/authorize` (S256 PKCE, optional `resource` equal to `<origin>/mcp`) records the request and sends the browser to `/oauth/consent`. There the signed-in person allows or denies the named client. The client then exchanges the code at `POST /oauth/token`. Responses carry `iss` (RFC 9207).
+- **Lifetimes:** access tokens last 5 minutes, and a sign-in lasts 30 days idle and 90 days absolute. `AIDASH_MCP_ACCESS_SECONDS`, `AIDASH_MCP_IDLE_SECONDS` and `AIDASH_MCP_ABSOLUTE_SECONDS` override the values, within 60–900 s for access and 60 s–365 days for the others.
+- **Refresh:** every refresh issues a new refresh token. Presenting a token again while its successor is unused replaces the successor, which covers a lost response. Presenting it after the successor was used ends the sign-in.
+- **Revocation:** `POST /oauth/revoke` ends the sign-in behind a refresh or access token. The person sees their MCP clients in the account menu (`GET /api/mcp-clients`) and can revoke each one (`DELETE /api/mcp-clients/{id}`). Logging out on all devices ends MCP sign-ins too.
+
+Add the Deployment to Claude Code with `claude mcp add --transport http aidash https://<host>/mcp`, then sign in from `/mcp`. Add it to Codex with `codex mcp add aidash --url https://<host>/mcp`, then sign in with `codex mcp login aidash`. Until the MCP entrance (#1208) lands, a signed-in request to `/mcp` answers 501.
+
 ### Tenant Administrators
 
 A Tenant Administrator approves Registration Requests, manages Mappings, and reads and replaces the policy of its own Tenant, without a Deployment Administrator. It is not a separate account or grant record. It is an External Identity acting through one of its Mappings, whose subject the Tenant's policy permits to perform these actions:
