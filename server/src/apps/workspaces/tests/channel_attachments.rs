@@ -824,17 +824,25 @@ async fn posted_images_enter_the_index_with_the_description_only_their_writer_ed
 	let bob = crate::endpoint::subject_credential(&app.runtime.store, "acme", "bob").await;
 
 	// Act: configure a text-only index, post a second image, and index both.
-	let spec = json!({"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
+	// Over HTTP an index takes the Tenant's embedding; pin a text-only model
+	// through the service, as the semantic tests do.
+	let spec = json!({"embedding":{"provider":"openai","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},
+		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256});
-	let (status, index) = request(
-		&app,
-		&alice,
-		"POST",
-		&format!("/api/threads/{thread}/semantic/index"),
-		json!({"expected_revision":0,"spec":spec}),
+	let actor = aidash_server::authorization::Authorization {
+		pool: app.runtime.store.pool.clone(),
+	}
+	.authenticate(&alice)
+	.await
+	.unwrap();
+	let index = aidash_server::semantic::service::configure(
+		&app.runtime.store,
+		&actor,
+		thread.parse().unwrap(),
+		serde_json::from_value(json!({"expected_revision":0,"spec":spec})).unwrap(),
 	)
 	.await;
-	assert_eq!(status, 200, "{index}");
+	assert!(index.is_ok(), "{index:?}");
 	let backfilled = image_entry(&app, early_id).await;
 	let (status, late) = upload_image(&app, &alice, &thread, None).await;
 	assert_eq!(status, 200, "{late}");
