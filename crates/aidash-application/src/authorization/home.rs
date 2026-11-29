@@ -921,8 +921,9 @@ pub async fn delegate_with_model<R: HomeRepository>(
 			.find(|g| {
 				g.inspection["agent"]["id"] == agent.id
 					&& g.inspection["agent"]["version"] == agent.version
-					&& selection
-						.is_none_or(|m| g.inspection["binding_snapshot"]["task_model"] == json!(m))
+					// Inspection attests the selection even when a fixed-model
+					// Agent's binding snapshot does not consume a Task Model.
+					&& selection.is_none_or(|m| g.inspection["task_model"] == json!(m))
 			})
 			.map(|g| g.id))
 	}

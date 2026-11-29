@@ -630,20 +630,28 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	use std::time::Duration;
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (mut policy, token, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (policy, token, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	let builtin_count = aidash_application::registry::system::operations().count();
 	let (status, catalog) = request(&app, &token, "GET", "/api/registry", Value::Null).await;
 	assert_eq!(status, 200, "{catalog}");
 	// The Tenant's three approved definitions, current built-in declarations,
 	// thread observation Source, the approval Decider, and Built-in
-	// Memory's provider, reranker and tokenizer (#852), and the Tenant
-	// Configurator with its guide (#1155). Legacy versions are preserved for
-	// pinned Runs but are not automatically listed.
+	// Memory's provider, reranker and tokenizer (#852). Legacy versions are
+	// preserved for pinned Runs but are not automatically listed. The Tenant
+	// Configurator and its configuration guide add two release-pinned definitions.
 	assert_eq!(catalog.as_array().unwrap().len(), 10 + builtin_count);
 	for (id, version) in [
 		("aidash.workspace_read", "1.1.0"),
 		("aidash.workspace_search", "1.1.0"),
 		("aidash.attachment_copy", "1.0.1"),
+		(
+			aidash_application::registry::system::configurator::ID,
+			aidash_application::registry::system::configurator::VERSION,
+		),
+		(
+			aidash_application::registry::system::configurator::GUIDE,
+			aidash_application::registry::system::configurator::VERSION,
+		),
 	] {
 		assert!(
 			catalog
@@ -705,8 +713,8 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	let other_catalog = other_catalog.as_array().unwrap();
 	// The current declarations are listed for every Tenant: the built-in
 	// tools, the approval Decider, the thread observation Source and
-	// Built-in Memory's three definitions.
-	assert_eq!(other_catalog.len(), builtin_count + 5);
+	// Built-in Memory's three definitions, the Configurator and its guide.
+	assert_eq!(other_catalog.len(), builtin_count + 7);
 	assert!(
 		other_catalog
 			.iter()
@@ -927,6 +935,15 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 		)
 		.await
 		.unwrap();
+	// Catalog reads may have installed the Configurator's subject. Preserve it
+	// and use the resulting revision when narrowing the Run's read policy.
+	let snapshot = aidash_server::authorization::Authorization {
+		pool: f.store.pool.clone(),
+	}
+	.snapshot("acme")
+	.await
+	.unwrap();
+	let mut policy = serde_json::to_value(&snapshot.bundle).unwrap();
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"deny-run-read","effect":"deny","subjects":{"any":true},"actions":["run.read"],"resources":{"kinds":["run"],"ids":[run.id.to_string()]}}));
 	assert_eq!(
 		request(
@@ -934,7 +951,7 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 			&f.config.api_token,
 			"POST",
 			"/api/authorization/acme",
-			json!({"expected_revision":1,"bundle":policy})
+			json!({"expected_revision":snapshot.revision,"bundle":policy})
 		)
 		.await
 		.0,
