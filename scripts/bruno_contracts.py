@@ -1335,6 +1335,13 @@ def render():
                 add(endpoint, "Deployment Administrator cannot stop a missing Run", 403,
                     headers=DEPLOYMENT_ADMINISTRATOR)
                 add(endpoint, "Subject bearer cannot stop a missing Run", 404, headers=SUBJECT)
+            elif path.endswith("/handover"):
+                # A Browser Handover screen opens only for the asked person (ADR 0163).
+                add(endpoint, "Anonymous request is rejected", 401)
+                add(endpoint, "Deployment Administrator cannot open a missing handover", 403,
+                    headers=DEPLOYMENT_ADMINISTRATOR)
+                add(endpoint, "Subject bearer cannot open a missing handover", 404,
+                    headers=SUBJECT)
             elif path.endswith("/live-tickets"):
                 ticket = json.dumps({"live_preview_id": MISSING})
                 add(endpoint, "Anonymous request is rejected", 401)
