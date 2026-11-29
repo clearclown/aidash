@@ -66,7 +66,7 @@ The ChatGPT plan route (Sign in with ChatGPT, `api.openai.com/v1`) gets its own 
 | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | ChatGPT plan | No markers. The Tenant Cache Salt and the instructions go in a leading `developer` message, and `instructions` is sent empty (ADR 0016 amendment). The Sticky-routing id goes in a `session-id` header and in `prompt_cache_key`. |
 
-**Measurements.** Each Run replays the same skill-writer task on gpt-6.2-sol and is cut off at 25 model calls. The evidence is in #1188. The last column counts calls from the second one on. Model latency did not rise: the median call took 9.9 s with this change and 6 concurrent Runs, against 21.2 s before.
+**Measurements.** Each Run replays the same skill-writer task on gpt-6.2-sol and is cut off at 25 model calls. The evidence is in #1188. The last column counts calls from the second one on. The median call took 9.9 s with this change and 6 concurrent Runs, against 21.2 s before. Those Runs also produced shorter outputs (a median of 130 tokens against 934), so this shows no slowdown but does not measure the header's effect on latency.
 
 | Request                                                      | Runs (alone / concurrent) | Cache ratio   | Calls reading at least the previous input − 1,024 |
 | ------------------------------------------------------------ | ------------------------- | ------------- | ------------------------------------------------- |
