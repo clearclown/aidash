@@ -2281,7 +2281,9 @@ impl Store {
 			} else {
 				"task.completed"
 			},
-			json!({"task_id":t.id,"message_id":completion.message_id}),
+			// The dashboard reads the Task row from completion events, as it
+			// does from `task.updated` (notifications, Duty provenance).
+			json!({"task":t,"message_id":completion.message_id}),
 		)
 		.await?;
 		Ok((t, completion.clone()))
