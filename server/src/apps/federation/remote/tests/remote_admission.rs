@@ -115,6 +115,15 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 		409,
 		"another grant cannot replace the task's existing admission"
 	);
+	// Rebuilding the application seeds the Tenant Configurator subject (#1155),
+	// so the receiver's policy writes start from its live revision.
+	let b_revision = aidash_server::authorization::Authorization {
+		pool: b.store.pool.clone(),
+	}
+	.snapshot("acme")
+	.await
+	.unwrap()
+	.revision;
 	// Receiver policy scopes a foreign thread by its qualified source ID.
 	let mut denied = bp.clone();
 	denied["policies"].as_array_mut().unwrap().push(json!({"id":"deny-foreign-thread","effect":"deny","subjects":{"any":true},"actions":["thread.read"],"resources":{"kinds":["thread"]},"condition":{"op":"eq","left":{"source":"resource","path":"/source_node"},"right":{"source":"literal","value":default_node(&a.store,"acme").await}}}));
@@ -123,7 +132,7 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 			&ba,
 			&b.config.api_token,
 			"/api/authorization/acme",
-			json!({"expected_revision":1,"bundle":denied})
+			json!({"expected_revision":b_revision,"bundle":denied})
 		)
 		.await
 		.0,
@@ -138,7 +147,7 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 			&ba,
 			&b.config.api_token,
 			"/api/authorization/acme",
-			json!({"expected_revision":2,"bundle":bp})
+			json!({"expected_revision":b_revision + 1,"bundle":bp})
 		)
 		.await
 		.0,
@@ -155,7 +164,7 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 			&ba,
 			&b.config.api_token,
 			"/api/authorization/acme",
-			json!({"expected_revision":3,"bundle":denied_model})
+			json!({"expected_revision":b_revision + 2,"bundle":denied_model})
 		)
 		.await
 		.0,
@@ -171,7 +180,7 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 			&ba,
 			&b.config.api_token,
 			"/api/authorization/acme",
-			json!({"expected_revision":4,"bundle":bp})
+			json!({"expected_revision":b_revision + 3,"bundle":bp})
 		)
 		.await
 		.0,
