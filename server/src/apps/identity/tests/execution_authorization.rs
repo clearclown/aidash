@@ -7354,9 +7354,16 @@ impl SubnodeRig {
 					.or_insert_with(|| json!([]))
 					.as_array_mut()
 					.unwrap();
-				// Keep member defaults within the deliberately narrow test allowance.
+				// Keep member defaults within the deliberately narrow test allowance,
+				// including `drive_search`, a default tool since Node Drives (#1021).
 				let narrow: &[&str] = if files {
-					&["skill_list", "skill_load", "skill_read", "thread_search"]
+					&[
+						"skill_list",
+						"skill_load",
+						"skill_read",
+						"thread_search",
+						"drive_search",
+					]
 				} else {
 					&[
 						"skill_list",
@@ -7364,6 +7371,7 @@ impl SubnodeRig {
 						"skill_read",
 						"attachment_copy",
 						"thread_search",
+						"drive_search",
 					]
 				};
 				for name in narrow
