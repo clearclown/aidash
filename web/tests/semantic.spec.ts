@@ -5,14 +5,53 @@ import {
 } from "./auth-fixture";
 import { createServer } from "node:http";
 import { KeylessFixture, serveKeyless } from "./keyless-ports";
-import { acceptanceSubject } from "./tenant-fixture";
+import { randomUUID } from "node:crypto";
+import {
+  createTenant,
+  defaultNode,
+  issueSubjectCredential,
+  setTenantEmbedding,
+} from "./tenant-fixture";
 
-test("semantic dashboard configures, searches, migrates and deletes persistent sources in both languages", async ({
+test("semantic dashboard configures, searches, reconfigures and deletes persistent sources in both languages", async ({
   page,
   request,
 }) => {
   test.setTimeout(90000);
-  const subject = acceptanceSubject();
+  // A Thread index uses the Tenant embedding (#1020). A fresh Tenant has no
+  // index, so choosing the fixture embedding takes effect at once and no other
+  // spec's indexes are re-embedded.
+  const id = `semantic-${randomUUID()}`;
+  const tenant = await createTenant(
+    request,
+    "acceptance-access-token",
+    `tenant-${id}`,
+  );
+  const policy = await request.post(`/api/authorization/${tenant}`, {
+    headers: { authorization: "Bearer acceptance-access-token" },
+    data: {
+      expected_revision: 1,
+      bundle: {
+        tenant,
+        subjects: { alice: { kind: "user" } },
+        policies: [
+          {
+            id: "semantic-work",
+            effect: "allow",
+            subjects: { any: true },
+            actions: ["*"],
+            resources: { kinds: ["*"] },
+          },
+        ],
+      },
+    },
+  });
+  expect(policy.status(), await policy.text()).toBe(200);
+  const subject = {
+    tenant,
+    name: "alice",
+    token: issueSubjectCredential(tenant, "alice").token,
+  };
   const headers = { authorization: `Bearer ${subject.token}` };
   const api = async (path: string, data?: unknown) => {
     const response =
@@ -37,6 +76,28 @@ test("semantic dashboard configures, searches, migrates and deletes persistent s
   });
   const serverOrigin = await serveKeyless(server, KeylessFixture.semantic);
   const endpoint = `${serverOrigin}/v1`;
+  const embedding = { id: `${id}-embedding`, version: "1.0.0" };
+  await api("/api/registry", {
+    ...embedding,
+    kind: "embedding",
+    name: { en: "Semantic fixture embedding", ja: "意味検索の確認用埋め込み" },
+    description: { en: "Local semantic provider" },
+    config: {
+      provider: "openai",
+      endpoint,
+      model: "semantic-fixture",
+      model_version: "v1",
+      dimensions: 3,
+    },
+  });
+  const node = await defaultNode(request, subject.token, tenant);
+  await api(`/api/authorization/${tenant}/catalog`, {
+    entry: embedding,
+    expected_revision: 0,
+    enabled: true,
+    node: node.name,
+  });
+  expect(setTenantEmbedding(tenant, embedding).active).toEqual(embedding);
   // A Thread opened without a target takes a title alone (#1008).
   const thread = await api("/api/threads", { title: "Semantic dashboard" });
   const root = `/api/threads/${thread.id}/semantic`;
@@ -54,21 +115,10 @@ test("semantic dashboard configures, searches, migrates and deletes persistent s
     });
     await page.goto("/semantic");
     await page.getByLabel("Thread", { exact: true }).selectOption(thread.id);
+    // The index dialog sets only search limits; the embedding is the Tenant's.
     await page
       .getByRole("button", { name: "Configure index", exact: true })
       .click();
-    await page
-      .locator('select[name="embeddingProvider"]')
-      .selectOption("openai");
-    await page
-      .getByLabel("Embedding API endpoint", { exact: true })
-      .fill(endpoint);
-    await page
-      .getByLabel("Embedding model", { exact: true })
-      .fill("semantic-fixture");
-    await page.getByLabel("Model version", { exact: true }).fill("v1");
-    await page.getByLabel("Vector dimensions", { exact: true }).fill("3");
-
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await page
@@ -115,7 +165,7 @@ test("semantic dashboard configures, searches, migrates and deletes persistent s
     await page
       .getByRole("button", { name: "Configure index", exact: true })
       .click();
-    await page.getByLabel("Model version", { exact: true }).fill("v2");
+    await page.getByLabel("Maximum images", { exact: true }).fill("2");
     const saveIndex = page.getByRole("dialog").getByRole("button", {
       name: "Save",
       exact: true,
@@ -123,9 +173,9 @@ test("semantic dashboard configures, searches, migrates and deletes persistent s
     await expect(saveIndex).toBeDisabled();
     releaseRefresh();
     await expect(saveIndex).toBeEnabled();
-    await expect(page.getByLabel("Model version", { exact: true })).toHaveValue(
-      "v2",
-    );
+    await expect(
+      page.getByLabel("Maximum images", { exact: true }),
+    ).toHaveValue("2");
     let configureStarted = false;
     let holdConfigure = true;
     const configureGate = new Promise<void>((resolve) => {
@@ -156,15 +206,15 @@ test("semantic dashboard configures, searches, migrates and deletes persistent s
     await page
       .getByRole("button", { name: "Configure index", exact: true })
       .click();
-    await page.getByLabel("Model version", { exact: true }).fill("v3");
+    await page.getByLabel("Maximum images", { exact: true }).fill("3");
     releaseConfigure();
     await expect(page.locator(".semantic-summary").first()).toContainText(
       "Revision 2",
     );
     await expect(page.getByRole("dialog")).toBeVisible();
-    await expect(page.getByLabel("Model version", { exact: true })).toHaveValue(
-      "v3",
-    );
+    await expect(
+      page.getByLabel("Maximum images", { exact: true }),
+    ).toHaveValue("3");
     await page
       .getByRole("dialog")
       .getByRole("button", { name: "Close" })
@@ -176,9 +226,9 @@ test("semantic dashboard configures, searches, migrates and deletes persistent s
     await page
       .getByRole("button", { name: "Semantic search", exact: true })
       .click();
-    await expect(
-      page.locator('.semantic-page [aria-live="polite"]'),
-    ).toContainText("v2");
+    await expect(page.locator(".semantic-result")).toContainText(
+      "A car carries passengers.",
+    );
     await page.screenshot({
       path: "../private/dashboard-semantic-desktop.png",
       fullPage: true,

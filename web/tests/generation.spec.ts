@@ -9,6 +9,7 @@ import {
   createTenant,
   defaultNode,
   issueSubjectCredential,
+  setTenantEmbedding,
 } from "./tenant-fixture";
 import {
   installBearerDashboard,
@@ -311,6 +312,11 @@ async function createGenerationScenario(
         )
       ).config,
     ).toEqual(embeddingConfig);
+    // A Thread index uses the Tenant embedding (#1020); this Tenant has no
+    // index yet, so the choice is active at once.
+    expect(
+      setTenantEmbedding(tenant, { id: embedder, version: "1.0.0" }).active,
+    ).toEqual({ id: embedder, version: "1.0.0" });
     await page.reload();
     await navigate("Agent生成");
     await page
@@ -394,7 +400,6 @@ async function createGenerationScenario(
       {
         expected_revision: 0,
         spec: {
-          embedding: embeddingConfig,
           vector: {
             provider: "postgres",
             endpoint: "local",

@@ -22,6 +22,7 @@ pub mod approval_preferences;
 
 pub mod bootstrap_command;
 pub mod demo_data;
+pub mod embedding_settings_command;
 pub mod invitations;
 pub mod node_registrations;
 pub mod nodes;
