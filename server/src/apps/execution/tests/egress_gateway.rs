@@ -239,7 +239,8 @@ impl SecretCalls for Broker {
 }
 
 struct Rig {
-	f: EndpointFixture,
+	/// Keep the endpoint and its database alive for the gateway's lifetime.
+	_fixture: EndpointFixture,
 	/// The gateway's Store: the API's, with a Runner whose key signs proxy
 	/// credentials.
 	store: Store,
@@ -387,7 +388,7 @@ async fn rig(f: EndpointFixture, settings: ScratchSettings) -> Rig {
 		.credential(TENANT, space, run)
 		.unwrap();
 	Rig {
-		f,
+		_fixture: f,
 		store,
 		policy,
 		secrets,
