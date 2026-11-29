@@ -5,7 +5,7 @@ use crate::ports::capabilities::execution_pod::{
 	FileManifestRequest, FileManifestResult, FilePatchRequest, FilePatchResult, FileReadRequest,
 	FileSearchRequest, FileSearchResult, FileWriteRequest, FileWriteResult, LogChunk, LogRequest,
 	McpCallRequest, McpCallResult, McpSession, McpStartRequest, PodReceipt, PreviewStartRequest,
-	PreviewTarget, PythonSession, PythonStartRequest, Result as PodResult,
+	PreviewTarget, PythonSession, PythonStartRequest, Result as PodResult, RunStopReason,
 };
 use std::collections::VecDeque;
 
@@ -119,7 +119,7 @@ impl ExecutionPodRuntime for Pod {
 	async fn python_start(&self, _: &PythonStartRequest) -> PodResult<PythonSession> {
 		unimplemented!()
 	}
-	async fn stop_run(&self, _: &str, _: &str) -> PodResult<Vec<String>> {
+	async fn stop_run(&self, _: &str, _: &str, _: RunStopReason) -> PodResult<Vec<String>> {
 		unimplemented!()
 	}
 	async fn background_log(&self, _: &LogRequest) -> PodResult<LogChunk> {
