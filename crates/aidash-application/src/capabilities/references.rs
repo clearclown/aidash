@@ -342,6 +342,38 @@ pub async fn revoke(scope: &mut dyn ReferenceScope, id: Uuid, revision: i64) -> 
 	record.expires_at = Some(Utc::now());
 	scope.update(&mut record).await
 }
+/// Revoking one file refuses new Runs of every Agent version that binds it,
+/// and the error names the file's path, so a Run never starts with part of
+/// its Reference set missing (ADR 0114). Run start checks this; the file tools
+/// then read the set through [`bound_files`].
+pub async fn require_bound(scope: &mut dyn ReferenceScope, config: &AgentConfig) -> Result<()> {
+	if config.reference_attachments.is_empty() {
+		return Ok(());
+	}
+	let ids = config
+		.reference_attachments
+		.iter()
+		.map(|attachment| attachment.reference_id)
+		.collect::<Vec<_>>();
+	let records = scope
+		.load_many(&ids)
+		.await?
+		.into_iter()
+		.map(|record| (record.id, record))
+		.collect::<std::collections::BTreeMap<_, _>>();
+	for attachment in &config.reference_attachments {
+		let record = records
+			.get(&attachment.reference_id)
+			.filter(|record| !matches!(record.state.as_str(), "revoked" | "expired"))
+			.ok_or_else(|| {
+				Error::NotFound(format!("reference unavailable: {}", attachment.path))
+			})?;
+		if record.state != "ready" {
+			return Err(Error::Conflict("REFERENCE_NOT_READY".into()));
+		}
+	}
+	Ok(())
+}
 /// A Run reads the Reference files its Agent version binds. Run admission has
 /// already established that this person may run that version, whose Sources are
 /// approved, so neither the uploader nor a `reference.read` grant is asked for

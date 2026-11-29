@@ -86,6 +86,16 @@ pub(crate) async fn revoke(access: &mut Access, id: Uuid, revision: i64) -> Resu
 		.await
 		.map_err(Into::into)
 }
+pub(crate) async fn require_bound(
+	store: &Store,
+	access: &mut Access,
+	config: &AgentConfig,
+) -> Result<()> {
+	let mut scope = crate::bootstrap::reference_scope(Some(store), access);
+	aidash_application::capabilities::references::require_bound(&mut scope, config)
+		.await
+		.map_err(Into::into)
+}
 pub(crate) async fn bound_files(
 	store: &Store,
 	access: &mut Access,
