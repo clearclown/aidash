@@ -6,10 +6,11 @@ use aidash_application::tenancy::TEST_FIXTURE;
 
 /// The shape a caller chooses for a change is not an exemption. A correction
 /// that keeps the text byte-identical and only edits metadata still creates a
-/// new revision and fences every Run that read the old one. Withdrawal (a
-/// contradicted claim) and deletion fence it too. A write identical to the
-/// current revision is not a change (#127 decision 1): it keeps the revision
-/// and fences nothing.
+/// new revision, and so do withdrawal (a contradicted claim) and deletion. A
+/// write identical to the current revision is not a change (#127 decision 1):
+/// it keeps the revision. Built-in Memory forgives a Run that read the old
+/// revision instead of fencing it (#852 decision 8); the `memory_reads`
+/// repository tests cover that.
 #[rstest]
 #[case::text("text")]
 #[case::metadata_only("metadata_only")]
@@ -17,7 +18,7 @@ use aidash_application::tenancy::TEST_FIXTURE;
 #[case::withdrawal("withdrawal")]
 #[case::deletion("deletion")]
 #[tokio::test]
-async fn every_unit_change_fences_a_dependent_run_regardless_of_its_shape(
+async fn every_unit_change_takes_a_new_revision_regardless_of_its_shape(
 	#[future] database: DatabaseFixture,
 	bounds: Bounds,
 	#[case] shape: &str,
@@ -51,11 +52,6 @@ async fn every_unit_change_fences_a_dependent_run_regardless_of_its_shape(
 	)
 	.await
 	.unwrap();
-	let (scope, run) = recorded_run(&store, &bank, &[id]).await;
-	assert!(
-		run_visible(&scope, &store, run).await,
-		"the Run's read of revision 1 is valid before any change"
-	);
 
 	// Act
 	let change = match shape {
@@ -94,22 +90,12 @@ async fn every_unit_change_fences_a_dependent_run_regardless_of_its_shape(
 	.unwrap();
 
 	// Assert
-	if shape == "identical" {
-		assert_eq!(
-			written.iter().map(|unit| unit.revision).collect::<Vec<_>>(),
-			vec![1],
-			"an identical write keeps the revision it was checked against"
-		);
-		assert!(
-			run_visible(&scope, &store, run).await,
-			"an identical write changes nothing the Run read"
-		);
-	} else {
-		assert!(
-			!run_visible(&scope, &store, run).await,
-			"a {shape} change must fence the Run that consumed revision 1"
-		);
-	}
+	let expected = if shape == "identical" { 1 } else { 2 };
+	assert_eq!(
+		written.iter().map(|unit| unit.revision).collect::<Vec<_>>(),
+		vec![expected],
+		"a {shape} write is checked against revision 1 and returns revision {expected}"
+	);
 	let current = memory::list(
 		&store,
 		&administrator(&store).await,
@@ -140,9 +126,11 @@ async fn every_unit_change_fences_a_dependent_run_regardless_of_its_shape(
 
 /// A stale observed revision is rejected by compare-and-set: the caller cannot
 /// override another writer's change by restating the revision it last saw.
+/// Readers of revision 1 are forgiven by Built-in Memory, not fenced (#852
+/// decision 8).
 #[rstest]
 #[tokio::test]
-async fn concurrent_writers_on_one_unit_have_a_single_winner_and_fence_readers(
+async fn concurrent_writers_on_one_unit_have_a_single_winner(
 	#[future] database: DatabaseFixture,
 	bounds: Bounds,
 ) {
@@ -174,9 +162,6 @@ async fn concurrent_writers_on_one_unit_have_a_single_winner_and_fence_readers(
 	)
 	.await
 	.unwrap();
-	let (scope, first_reader) = recorded_run(&store, &bank, &[id]).await;
-	let second_reader = another_reader(&store, thread, first_reader).await;
-	assert!(run_visible(&scope, &store, second_reader).await);
 	let correct = |text: &str| {
 		mutation(
 			&bank,
@@ -217,12 +202,6 @@ async fn concurrent_writers_on_one_unit_have_a_single_winner_and_fence_readers(
 		matches!(loser, Err(aidash_server::Error::Conflict(_))),
 		"the losing writer observes a conflict, not a silent overwrite: {loser:?}"
 	);
-	for reader in [first_reader, second_reader] {
-		assert!(
-			!run_visible(&scope, &store, reader).await,
-			"every reader of revision 1 is fenced by the winning correction"
-		);
-	}
 	let current = memory::list(
 		&store,
 		&administrator(&store).await,
@@ -459,97 +438,10 @@ async fn an_identical_write_fails_when_its_batch_changes_what_it_cites(
 	assert_eq!(revisions, expected, "the failed batch changed nothing");
 }
 
-/// A second Run, for its own Task, with the same Binding and read journal as `run`.
-async fn another_reader(store: &Store, thread: Uuid, run: Uuid) -> Uuid {
-	use aidash_server::database::native;
-	let task = store
-		.create_task(
-			&TEST_FIXTURE,
-			thread,
-			&aidash_domain::NewTask {
-				title: "Second reader".into(),
-				description: "Read the same shared Unit".into(),
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: None,
-			},
-			"deployment_administrator",
-			None,
-		)
-		.await
-		.unwrap();
-	let reader = Uuid::now_v7();
-	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	for (table, key, fixed, columns) in [
-		(
-			"task_executions",
-			"id",
-			Some(("task_id", task.id)),
-			&[
-				"thread_id",
-				"home_node",
-				"node",
-				"agent_id",
-				"agent_version",
-				"phase",
-				"pending",
-				"revision",
-				"tenant",
-			][..],
-		),
-		(
-			"memory_run_bindings",
-			"run_id",
-			None,
-			&[
-				"participant_id",
-				"participant_revision",
-				"provider_id",
-				"provider_version",
-				"tenant",
-			][..],
-		),
-		(
-			"memory_run_reads",
-			"run_id",
-			None,
-			&["unit_id", "revision", "tenant"][..],
-		),
-	] {
-		let mut copied = Query::select();
-		copied.expr(Expr::value(reader));
-		let mut targets = vec![key];
-		if let Some((column, value)) = fixed {
-			copied.expr(Expr::value(value));
-			targets.push(column);
-		}
-		targets.extend(columns.iter().copied());
-		for column in columns {
-			copied.column(Alias::new(*column));
-		}
-		copied
-			.from(Alias::new(table))
-			.and_where(Expr::col(key).eq(Expr::value(run)));
-		native::query(
-			&Query::insert()
-				.into_table(Alias::new(table))
-				.columns(targets.into_iter().map(Alias::new))
-				.from_subquery(copied)
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	}
-	tx.commit().await.unwrap();
-	reader
-}
-
 /// Impact inspection is one content-free view: before a change it lists the
-/// visible Runs that would be fenced and the derived Units that depend on the
-/// Unit; after the change the same Runs are reported as fenced. A Run the
-/// requester cannot see is neither listed nor counted.
+/// visible Runs that would be fenced and the Units that rest on the Unit;
+/// after the change the same Runs are reported as fenced. A Run the requester
+/// cannot see is neither listed nor counted.
 #[rstest]
 #[tokio::test]
 async fn impact_lists_visible_dependents_before_and_after_a_change(
@@ -558,26 +450,12 @@ async fn impact_lists_visible_dependents_before_and_after_a_change(
 ) {
 	use aidash_domain::memory::impact::ImpactQuery;
 	use aidash_server::apps::knowledge::services::memory_impact::impact;
-	// Arrange: the derivation role answers with an Observation of its input.
-	let router = reinhardt::test::stub::StubRouter::new()
-		.route("/v1/chat/completions", http::Method::POST, |request| async move {
-			let input = request.json::<serde_json::Value>().unwrap();
-			let context: serde_json::Value =
-				serde_json::from_str(input["messages"][1]["content"].as_str().unwrap()).unwrap();
-			let units: Vec<Unit> = serde_json::from_value(context["units"].clone()).unwrap();
-			let mut output = content("Rollouts happen early in the week.");
-			output.kind = serde_json::from_value(context["kind"].clone()).unwrap();
-			output.mental_model = serde_json::from_value(context["mental_model"].clone()).unwrap();
-			output.evidence = units.iter().map(Unit::evidence).collect();
-			Ok(reinhardt::Response::ok()
-				.with_json(&json!({"choices":[{"finish_reason":"stop","message":{"content":serde_json::to_string(&output).unwrap()}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}))
-				.unwrap())
-		})
-		.into_server_router();
-	let server = reinhardt::test::fixtures::test_server_guard(router).await;
-	let endpoint = format!("{}/v1", server.url);
+	// Arrange: a Unit that rests on the source. Built-in Memory derives only
+	// inside a Run, whose Agent model is its derivation role (ADR 0126), so the
+	// dependent is an ordinary Unit citing the source; a change fences both
+	// kinds alike.
 	let database = database.await;
-	let (store, _, thread) = setup_endpoint(&database, bounds, &endpoint).await;
+	let (store, _, thread) = setup(&database, bounds).await;
 	let bank = memory::create_participant(
 		&store,
 		&administrator(&store).await,
@@ -604,33 +482,21 @@ async fn impact_lists_visible_dependents_before_and_after_a_change(
 	.unwrap()
 	.remove(0);
 	let mut draft = content("Rollouts happen early in the week.");
-	draft.kind = Kind::Observation;
 	draft.evidence = vec![source.evidence()];
-	let derivation = mutation(
-		&bank,
-		Change::Add {
-			id: Uuid::now_v7(),
-			content: draft,
-		},
-	);
-	let memory::Outcome::Units(derived) = memory::operate(
+	let dependent = memory::mutate(
 		&store,
 		&administrator(&store).await,
-		memory::Operation {
-			operation_id: derivation.operation_id,
-			provider: builtin_memory(),
-			bank: bank.clone(),
-			action: memory::Action::Derive {
-				kind: Kind::Observation,
-				sources: vec![source.evidence()],
-				mutation: derivation,
+		mutation(
+			&bank,
+			Change::Add {
+				id: Uuid::now_v7(),
+				content: draft,
 			},
-		},
+		),
 	)
 	.await
-	.unwrap() else {
-		panic!("derived unit");
-	};
+	.unwrap()
+	.remove(0);
 	let (scope, run) = recorded_run(&store, &bank, &[source.id]).await;
 	let actor = Actor::Subject(scope.identity.clone());
 	let query = ImpactQuery {
@@ -660,7 +526,7 @@ async fn impact_lists_visible_dependents_before_and_after_a_change(
 			.iter()
 			.map(|unit| unit.id)
 			.collect::<Vec<_>>(),
-		vec![derived[0].id]
+		vec![dependent.id]
 	);
 	assert!(
 		!serde_json::to_string(&before).unwrap().contains("rollout"),
@@ -697,7 +563,7 @@ async fn impact_lists_visible_dependents_before_and_after_a_change(
 	);
 	assert!(
 		after.units[0].derived.is_empty(),
-		"the derived Unit retired with its source revision: {:?}",
+		"the dependent went stale with its source revision: {:?}",
 		after.units[0].derived
 	);
 
@@ -725,7 +591,6 @@ async fn impact_lists_visible_dependents_before_and_after_a_change(
 		hidden.complete,
 		"a hidden Run within the scan bound leaves no trace, not even an incomplete flag"
 	);
-	drop(server);
 }
 
 /// Impact inspection cannot probe identities outside the authorized Bank: a
@@ -812,213 +677,5 @@ async fn impact_answers_a_foreign_unit_like_an_unknown_id(
 	assert_eq!(
 		serde_json::to_value(&view.units[0]).unwrap()["runs"],
 		serde_json::to_value(&view.units[1]).unwrap()["runs"]
-	);
-}
-
-/// Impact inspection applies the same live-read checks as listing and the Run
-/// recheck: a withdrawn derived Unit is not reported, an expired derived Unit
-/// disappears before the sweep, an expired root fences its readers, and so does
-/// a root whose support expired.
-#[rstest]
-#[tokio::test]
-async fn impact_reports_only_live_units_and_fences_expired_reads(
-	#[future] database: DatabaseFixture,
-	bounds: Bounds,
-) {
-	use aidash_domain::memory::impact::ImpactQuery;
-	use aidash_server::{apps::knowledge::services::memory_impact::impact, database::native};
-	// Arrange
-	let database = database.await;
-	let (store, _, thread) = setup_endpoint_retention(
-		&database,
-		bounds,
-		"http://127.0.0.1:9/v1",
-		(false, false, false),
-		Some(1),
-	)
-	.await;
-	let bank = memory::create_participant(
-		&store,
-		&administrator(&store).await,
-		thread,
-		memory::CreateParticipant {
-			agent: reference("a"),
-		},
-	)
-	.await
-	.unwrap()
-	.bank;
-	let add = |text: &str, evidence: Vec<Evidence>| {
-		let mut draft = content(text);
-		draft.kind = Kind::World;
-		draft.evidence = evidence;
-		mutation(
-			&bank,
-			Change::Add {
-				id: Uuid::now_v7(),
-				content: draft,
-			},
-		)
-	};
-	let source = memory::mutate(
-		&store,
-		&administrator(&store).await,
-		add("Root finding", vec![]),
-	)
-	.await
-	.unwrap()
-	.remove(0);
-	let mut derived = Vec::new();
-	for text in [
-		"Live dependent",
-		"Withdrawn dependent",
-		"Supported dependent",
-	] {
-		derived.push(
-			memory::mutate(
-				&store,
-				&administrator(&store).await,
-				add(text, vec![source.evidence()]),
-			)
-			.await
-			.unwrap()
-			.remove(0),
-		);
-	}
-	let mut withdrawn = derived[1].content.clone();
-	withdrawn.verification = Verification::Contradicted;
-	memory::mutate(
-		&store,
-		&administrator(&store).await,
-		mutation(
-			&bank,
-			Change::Correct {
-				id: derived[1].id,
-				expected_revision: 1,
-				content: withdrawn,
-			},
-		),
-	)
-	.await
-	.unwrap();
-	let supported = derived[2].clone();
-	let (scope, run) = recorded_run(&store, &bank, &[source.id, supported.id]).await;
-	let actor = Actor::Subject(scope.identity.clone());
-	let query = ImpactQuery {
-		provider: builtin_memory(),
-		bank: bank.clone(),
-		units: vec![source.id],
-	};
-	// Rebase the fixture clock in canonical storage and its recovery fence.
-	let age = |unit: &Unit| {
-		let mut unit = unit.clone();
-		unit.learned_at = chrono::DateTime::from_timestamp_micros(
-			(chrono::Utc::now() - chrono::Duration::days(2)).timestamp_micros(),
-		)
-		.unwrap();
-		let fence_path = database
-			.recovery_directory
-			.path()
-			.join("units")
-			.join(format!("{}.cbor", unit.id));
-		let bytes = std::fs::read(&fence_path).unwrap();
-		let mut record: RecoveryFence = ciborium::de::from_reader(&bytes[40..]).unwrap();
-		record.fence.digest = aidash_domain::memory::recovery::digest(&unit).unwrap();
-		write_fixture_archive(&fence_path, &record);
-		Query::update()
-			.table(Alias::new("memory_units"))
-			.value(Alias::new("learned_at"), unit.learned_at)
-			.and_where(Expr::col("id").eq(Expr::value(unit.id)))
-			.to_string(PostgresQueryBuilder)
-	};
-
-	// Act: everything is within retention
-	let fresh = impact(&store, &actor, query.clone()).await.unwrap();
-
-	// Assert
-	assert_eq!(fresh.units[0].readable_revision, Some(1));
-	assert_eq!(
-		fresh.units[0]
-			.derived
-			.iter()
-			.map(|unit| unit.id)
-			.collect::<Vec<_>>(),
-		vec![derived[0].id, supported.id],
-		"a withdrawn dependent is not live derived memory"
-	);
-
-	// Act: the live dependent expires before any sweep
-	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	native::query(&age(&derived[0]))
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	tx.commit().await.unwrap();
-	let dependent_expired = impact(&store, &actor, query.clone()).await.unwrap();
-
-	// Assert
-	assert_eq!(
-		dependent_expired.units[0]
-			.derived
-			.iter()
-			.map(|unit| unit.id)
-			.collect::<Vec<_>>(),
-		vec![supported.id]
-	);
-	assert_eq!(dependent_expired.units[0].readable_revision, Some(1));
-	assert_eq!(
-		dependent_expired.units[0]
-			.runs
-			.iter()
-			.map(|run| (run.id, run.fenced))
-			.collect::<Vec<_>>(),
-		vec![(run, false)]
-	);
-
-	// Act: the root expires before any sweep
-	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	native::query(&age(&source))
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	tx.commit().await.unwrap();
-	let root_expired = impact(&store, &actor, query.clone()).await.unwrap();
-
-	// Assert
-	assert_eq!(root_expired.units[0].readable_revision, None);
-	assert_eq!(
-		root_expired.units[0]
-			.runs
-			.iter()
-			.map(|run| (run.id, run.read_revision, run.fenced))
-			.collect::<Vec<_>>(),
-		vec![(run, 1, true)],
-		"the next Run boundary would stop with Invalidated"
-	);
-
-	// Act: the dependent is unexpired, but the Unit it rests on has expired
-	let unsupported = impact(
-		&store,
-		&actor,
-		ImpactQuery {
-			units: vec![supported.id],
-			..query
-		},
-	)
-	.await
-	.unwrap();
-
-	// Assert
-	assert_eq!(
-		unsupported.units[0].readable_revision, None,
-		"listing and the Run recheck reject a Unit without current support"
-	);
-	assert_eq!(
-		unsupported.units[0]
-			.runs
-			.iter()
-			.map(|run| (run.id, run.read_revision, run.fenced))
-			.collect::<Vec<_>>(),
-		vec![(run, 1, true)]
 	);
 }

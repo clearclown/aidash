@@ -25,6 +25,18 @@ pub(super) async fn journal_proof_with_bank(store: &Store, thread: Uuid) -> (Evi
 	(journal_range(store, run).await, participant.bank)
 }
 
+/// The fixed policy of Built-in Memory (ADR 0126). The fixture's `bounds`
+/// configure nothing now that a Tenant cannot register a memory provider.
+pub(super) fn builtin_policy() -> aidash_domain::memory::Policy {
+	use aidash_domain::registry::bindings::memory_defaults;
+	let entry = memory_defaults::definition(memory_defaults::MEMORY_ID, memory_defaults::VERSION)
+		.unwrap()
+		.unwrap();
+	serde_json::from_value::<aidash_domain::memory::ProviderConfig>(entry.config)
+		.unwrap()
+		.policy
+}
+
 #[rstest]
 #[tokio::test]
 async fn builtin_only_banks_do_not_prevent_initializing_a_recovery_ledger(
@@ -507,277 +519,19 @@ async fn builtin_keyword_bank_serves_without_a_recovery_ledger(
 }
 
 #[rstest]
-#[case(false)]
-#[case(true)]
-#[tokio::test]
-async fn missing_index_rejects_bank_pinning_without_admitting_content(
-	#[future] database: DatabaseFixture,
-	bounds: Bounds,
-	#[case] participant: bool,
-) {
-	let database = database.await;
-	let (store, _, thread) = setup(&database, bounds).await;
-	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	for table in ["semantic_collections", "semantic_indexes"] {
-		native::query(
-			&Query::delete()
-				.from_table(Alias::new(table))
-				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	}
-	tx.commit().await.unwrap();
-	let result = if participant {
-		memory::create_participant(
-			&store,
-			&administrator(&store).await,
-			thread,
-			memory::CreateParticipant {
-				agent: reference("a"),
-			},
-		)
-		.await
-		.map(|_| ())
-	} else {
-		memory::operate(
-			&store,
-			&administrator(&store).await,
-			memory::Operation {
-				operation_id: Uuid::now_v7(),
-				provider: builtin_memory(),
-				bank: Bank {
-					home: aidash_domain::nodes::NodeAddress::derived(
-						store.deployment.as_str(),
-						"acme",
-					)
-					.to_string(),
-					tenant: "acme".into(),
-					thread,
-					participant: None,
-				},
-				action: memory::Action::ConfigureBank {
-					expected_revision: 0,
-				},
-			},
-		)
-		.await
-		.map(|_| ())
-	};
-	assert!(
-		matches!(result, Err(aidash_server::Error::Conflict(message)) if message == "memory banks require an enabled Thread index")
-	);
-	for table in [
-		"memory_bank_settings",
-		"memory_participants",
-		"memory_units",
-	] {
-		let count: i64 = native::query_scalar(
-			&Query::select()
-				.expr(reinhardt::query::Func::count(
-					Expr::col(reinhardt::query::ColumnRef::Asterisk).into(),
-				))
-				.from(Alias::new(table))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(store.pool.in_scope(&TEST_FIXTURE))
-		.await
-		.unwrap();
-		assert_eq!(count, 0, "rejected admission must roll back {table}");
-	}
-}
-
-#[rstest]
-#[case(Kind::Observation, None)]
-#[case(Kind::MentalModel, None)]
-#[case(Kind::MentalModel, Some(false))]
-#[case(Kind::MentalModel, Some(true))]
-#[tokio::test]
-async fn stale_manual_derivations_retire_without_age_expiry(
-	#[future] database: DatabaseFixture,
-	mut bounds: Bounds,
-	#[case] kind: Kind,
-	#[case] exhausted_repair: Option<bool>,
-
-	#[future(awt)]
-	#[from(stale_manual_derivations_retire_without_age_expiry_provider)]
-	fixture: StaleManualDerivationsRetireWithoutAgeExpiryProvider,
-) {
-	let server = fixture.server;
-
-	bounds.max_units = 2;
-	bounds.max_candidates = 2;
-	bounds.max_results = 2;
-
-	let endpoint = format!("{}/v1", server.url);
-	let database = database.await;
-	let attempts = bounds.max_retries as i32;
-	let (store, _, thread) = setup_endpoint_flags(
-		&database,
-		bounds,
-		&endpoint,
-		(false, false, exhausted_repair.is_some()),
-	)
-	.await;
-	let bank = memory::create_participant(
-		&store,
-		&administrator(&store).await,
-		thread,
-		memory::CreateParticipant {
-			agent: reference("a"),
-		},
-	)
-	.await
-	.unwrap()
-	.bank;
-	let source = memory::mutate(
-		&store,
-		&administrator(&store).await,
-		mutation(
-			&bank,
-			Change::Add {
-				id: Uuid::now_v7(),
-				content: content("Admitted support"),
-			},
-		),
-	)
-	.await
-	.unwrap()
-	.remove(0);
-	let mut draft = content("Derived draft");
-	draft.kind = kind;
-	draft.evidence = vec![source.evidence()];
-	if kind == Kind::MentalModel {
-		draft.mental_model = Some(MentalModel {
-			question: "Recurring question?".into(),
-			automatic_refresh: exhausted_repair.is_some(),
-		});
-	}
-	let id = Uuid::now_v7();
-	let input = mutation(&bank, Change::Add { id, content: draft });
-	let memory::Outcome::Units(derived) = memory::operate(
-		&store,
-		&administrator(&store).await,
-		memory::Operation {
-			operation_id: input.operation_id,
-			provider: builtin_memory(),
-			bank: bank.clone(),
-			action: memory::Action::Derive {
-				kind,
-				sources: vec![source.evidence()],
-				mutation: input,
-			},
-		},
-	)
-	.await
-	.unwrap() else {
-		panic!("derived unit");
-	};
-
-	memory::mutate(
-		&store,
-		&administrator(&store).await,
-		mutation(
-			&bank,
-			Change::Correct {
-				id: source.id,
-				expected_revision: source.revision,
-				content: content("Corrected admitted support"),
-			},
-		),
-	)
-	.await
-	.unwrap();
-	if let Some(exhausted) = exhausted_repair {
-		let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-		native::query(
-			&Query::update()
-				.table(Alias::new("memory_engine_jobs"))
-				.value(Alias::new("state"), "running")
-				.value(
-					Alias::new("attempts"),
-					if exhausted { attempts } else { attempts - 1 },
-				)
-				.value(Alias::new("claim"), Uuid::now_v7())
-				.value(
-					Alias::new("next_attempt"),
-					chrono::Utc::now() - chrono::Duration::seconds(1),
-				)
-				.and_where(Expr::col("kind").eq("mental_model"))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-		tx.commit().await.unwrap();
-	}
-	aidash_server::semantic::worker::sweep(&store)
-		.await
-		.unwrap();
-	let row = native::query(
-		&Query::select()
-			.columns(["deleted", "stale"].map(Alias::new))
-			.from(Alias::new("memory_units"))
-			.and_where(Expr::col("id").eq(Expr::value(derived[0].id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(store.pool.in_scope(&TEST_FIXTURE))
-	.await
-	.unwrap();
-	assert!(
-		row.try_get::<bool>("deleted").unwrap() == (exhausted_repair != Some(false)),
-		"only expired claims with retry allowance preserve stale derived rows"
-	);
-	if exhausted_repair != Some(false) {
-		memory::mutate(
-			&store,
-			&administrator(&store).await,
-			mutation(
-				&bank,
-				Change::Add {
-					id: Uuid::now_v7(),
-					content: content("Replacement knowledge fits after stale retirement"),
-				},
-			),
-		)
-		.await
-		.unwrap();
-	}
-	drop(server);
-}
-
-#[rstest]
 #[tokio::test]
 async fn purge_pages_reader_and_publication_journals_beyond_graph_capacity(
 	#[future] database: DatabaseFixture,
-	mut bounds: Bounds,
+	bounds: Bounds,
 ) {
 	use aidash_domain::NewTask;
-	let page = bounds.max_graph_visits;
-	bounds.max_units = 2 * page + 4;
+	// Purge pages its journals by the bank's graph visit bound, which Built-in
+	// Memory fixes (ADR 0126). Its bank also evicts above 64 live Units, so
+	// only every fourth reader, including each page's first and the last one,
+	// leaves a Unit that quotes it.
+	let page = builtin_policy().bounds.max_graph_visits;
 	let database = database.await;
 	let (store, _, thread) = setup(&database, bounds).await;
-	let index =
-		aidash_server::semantic::service::get_index(&store, &administrator(&store).await, thread)
-			.await
-			.unwrap();
-	let mut spec = index.configuration().unwrap();
-	// Match this regression's admitted bank size within the public index bound.
-	spec.max_sources = 2 * page + 4;
-	aidash_server::semantic::service::configure(
-		&store,
-		&administrator(&store).await,
-		thread,
-		aidash_server::semantic::ConfigureIndex {
-			expected_revision: index.revision,
-			acknowledge_memory_embeddings: false,
-			spec,
-		},
-	)
-	.await
-	.unwrap();
 	let bank = memory::create_participant(
 		&store,
 		&administrator(&store).await,
@@ -823,6 +577,7 @@ async fn purge_pages_reader_and_publication_journals_beyond_graph_capacity(
 	.unwrap();
 	let mut last_publication = Uuid::nil();
 	let mut last_run = Uuid::nil();
+	let mut quoting = 0;
 	for ordinal in 0..(2 * page + 1) {
 		let task = store
 			.create_task(
@@ -927,6 +682,10 @@ async fn purge_pages_reader_and_publication_journals_beyond_graph_capacity(
 			native::query(&query).execute(&mut *tx).await.unwrap();
 		}
 		tx.commit().await.unwrap();
+		if !ordinal.is_multiple_of(4) {
+			continue;
+		}
+		quoting += 1;
 		let quoted = memory::mutate(
 			&store,
 			&administrator(&store).await,
@@ -1062,35 +821,10 @@ async fn purge_pages_reader_and_publication_journals_beyond_graph_capacity(
 	)
 	.await
 	.unwrap();
-	assert_eq!(remaining.len(), 2 * page + 3);
+	assert_eq!(
+		remaining.len(),
+		2 + quoting,
+		"every Unit but the purged one remains"
+	);
 	assert!(remaining.iter().all(|unit| !unit.content.text.is_empty()));
-}
-
-#[fixture]
-fn stale_manual_derivations_retire_without_age_expiry_router() -> std::sync::Arc<Router> {
-	std::sync::Arc::new(reinhardt::test::stub::StubRouter::new()
-.route("/v1/chat/completions", http::Method::POST, reply(|request: reinhardt::Request| {let input = request.json::<serde_json::Value>().unwrap();async move {
-        let context: serde_json::Value = serde_json::from_str(input["messages"][1]["content"].as_str().unwrap()).unwrap();
-        let units: Vec<Unit> = serde_json::from_value(context["units"].clone()).unwrap();
-        let mut output = content("Derived from admitted evidence");
-        output.kind = serde_json::from_value(context["kind"].clone()).unwrap();
-        output.mental_model = serde_json::from_value(context["mental_model"].clone()).unwrap();
-        output.evidence = units.iter().map(Unit::evidence).collect();
-        reinhardt::Response::ok().with_json(&json!({"choices":[{"finish_reason":"stop","message":{"content":serde_json::to_string(&output).unwrap()}}],"usage":{"prompt_tokens":1,"completion_tokens":1}})).unwrap()
-    }})).into_server_router())
-}
-struct StaleManualDerivationsRetireWithoutAgeExpiryProvider {
-	server: reinhardt::test::fixtures::server::TestServerGuard,
-}
-#[fixture]
-async fn stale_manual_derivations_retire_without_age_expiry_provider(
-	#[from(stale_manual_derivations_retire_without_age_expiry_router)] _router: std::sync::Arc<
-		Router,
-	>,
-	#[future(awt)]
-	#[from(upstream::upstream)]
-	#[with(_router.clone())]
-	server: reinhardt::test::fixtures::server::TestServerGuard,
-) -> StaleManualDerivationsRetireWithoutAgeExpiryProvider {
-	StaleManualDerivationsRetireWithoutAgeExpiryProvider { server }
 }

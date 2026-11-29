@@ -152,8 +152,15 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 	)
 	.await
 	.unwrap();
+	// Starting the conversation gave the Thread its index with the Tenant
+	// embedding, which Built-in Memory searches with (#1022, #1123). Point that
+	// index at the fixture endpoint instead of the default provider.
+	let index =
+		aidash_server::semantic::service::get_index(&f.store, &actor, conversation.thread.id)
+			.await
+			.unwrap();
 	aidash_server::semantic::service::configure(&f.store, &actor, conversation.thread.id, aidash_server::semantic::ConfigureIndex {
-        expected_revision: 0,
+        expected_revision: index.revision,
         acknowledge_memory_embeddings: false,
         spec: aidash_server::semantic::IndexSpec {
             embedding: serde_json::from_value(json!({"provider":"openai","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3})).unwrap(),

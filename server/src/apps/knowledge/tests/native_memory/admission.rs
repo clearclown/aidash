@@ -1,18 +1,19 @@
 //! Atomic admission preserves storage, provenance and derivation boundaries.
 use super::*;
 
+/// Built-in Memory evicts instead of refusing at its live cap (ADR 0126). A
+/// batch that adds one Unit and deletes another in a full bank leaves the live
+/// count where it was, so it evicts nothing, whatever the order of its changes.
 #[rstest]
 #[case(true)]
 #[case(false)]
 #[tokio::test]
 async fn full_bank_replacement_uses_the_final_live_count(
 	#[future] database: DatabaseFixture,
-	mut bounds: Bounds,
+	bounds: Bounds,
 	#[case] add_first: bool,
 ) {
-	bounds.max_units = 2;
-	bounds.max_candidates = 2;
-	bounds.max_results = 2;
+	let capacity = super::review_lifecycle::builtin_policy().bounds.max_units;
 	let database = database.await;
 	let (store, _, thread) = setup(&database, bounds).await;
 	let bank = memory::create_participant(
@@ -26,24 +27,31 @@ async fn full_bank_replacement_uses_the_final_live_count(
 	.await
 	.unwrap()
 	.bank;
+	let ids: Vec<_> = (0..capacity).map(|_| Uuid::now_v7()).collect();
 	let mut original = Vec::new();
-	for _ in 0..2 {
+	for chunk in ids.chunks(32) {
 		original.extend(
 			memory::mutate(
 				&store,
 				&administrator(&store).await,
-				mutation(
-					&bank,
-					Change::Add {
-						id: Uuid::now_v7(),
-						content: content("Original capacity fixture"),
-					},
-				),
+				Mutation {
+					operation_id: Uuid::now_v7(),
+					provider: builtin_memory(),
+					bank: bank.clone(),
+					changes: chunk
+						.iter()
+						.map(|id| Change::Add {
+							id: *id,
+							content: content("Original capacity fixture"),
+						})
+						.collect(),
+				},
 			)
 			.await
 			.unwrap(),
 		);
 	}
+	assert_eq!(original.len(), capacity, "the bank is full");
 	let target = Uuid::now_v7();
 	let mut changes = vec![
 		Change::Add {
@@ -73,24 +81,27 @@ async fn full_bank_replacement_uses_the_final_live_count(
 			.unwrap(),
 		saved
 	);
-	let read = memory::ReadBank {
-		provider: builtin_memory(),
-		bank: bank.clone(),
-	};
-	let current = memory::list(&store, &administrator(&store).await, read.clone())
-		.await
-		.unwrap();
-	assert_eq!(current.len(), 2);
-	assert!(current.iter().any(|unit| unit.id == target));
-	assert!(current.iter().any(|unit| unit.id == original[1].id));
-	assert!(
-		matches!(memory::mutate(&store, &administrator(&store).await, mutation(&bank, Change::Add { id: Uuid::now_v7(), content: content("Still over capacity") })).await, Err(aidash_server::Error::Conflict(message)) if message == "memory bank storage limit reached")
-	);
+	let current = memory::list(
+		&store,
+		&administrator(&store).await,
+		memory::ReadBank {
+			provider: builtin_memory(),
+			bank: bank.clone(),
+		},
+	)
+	.await
+	.unwrap();
+	let mut kept: Vec<_> = current.iter().map(|unit| unit.id).collect();
+	kept.sort();
+	let mut expected: Vec<_> = original[1..]
+		.iter()
+		.map(|unit| unit.id)
+		.chain([target])
+		.collect();
+	expected.sort();
 	assert_eq!(
-		memory::list(&store, &administrator(&store).await, read)
-			.await
-			.unwrap(),
-		current
+		kept, expected,
+		"the replacement is admitted and no original Unit is evicted"
 	);
 }
 

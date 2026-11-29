@@ -5,80 +5,6 @@ use aidash_server::database::native;
 
 #[rstest]
 #[tokio::test]
-async fn semantic_sources_allow_the_pinned_provenance_limit_above_1024(
-	#[future] database: DatabaseFixture,
-	mut bounds: Bounds,
-
-	#[future(awt)]
-	#[from(semantic_sources_allow_the_pinned_provenance_limit_above_1024_provider)]
-	fixture: SemanticSourcesAllowThePinnedProvenanceLimitAbove1024Provider,
-) {
-	let server = fixture.server;
-
-	let endpoint = format!("{}/v1", server.url);
-	bounds.max_units = 32;
-	bounds.max_graph_visits = 4096;
-	let database = database.await;
-	let (store, _, thread) = setup_endpoint(&database, bounds, &endpoint).await;
-	let bank = memory::create_participant(
-		&store,
-		&administrator(&store).await,
-		thread,
-		memory::CreateParticipant {
-			agent: reference("a"),
-		},
-	)
-	.await
-	.unwrap()
-	.bank;
-	let mut support = Vec::new();
-	let mut last = Uuid::nil();
-	// A small DAG requires 2046 exact support visits at its last layer.
-	for layer in 0..11 {
-		let mut next = Vec::new();
-		for _ in 0..2 {
-			let mut body = content("Pinned semantic provenance budget");
-			if layer > 0 {
-				body.kind = Kind::World;
-				body.evidence = support.clone();
-			}
-			last = Uuid::now_v7();
-			let unit = memory::mutate(
-				&store,
-				&administrator(&store).await,
-				mutation(
-					&bank,
-					Change::Add {
-						id: last,
-						content: body,
-					},
-				),
-			)
-			.await
-			.unwrap()
-			.remove(0);
-			next.push(unit.evidence());
-		}
-		support = next;
-	}
-	// Old semantic source reads fail here even though admission accepts the DAG.
-	aidash_server::semantic::worker::sweep(&store)
-		.await
-		.unwrap();
-	let entries =
-		aidash_server::semantic::service::entries(&store, &administrator(&store).await, thread)
-			.await
-			.unwrap();
-	assert_eq!(
-		entries.iter().find(|entry| entry.id == last).unwrap().state,
-		"READY"
-	);
-	assert_large_graph_run_is_readable(&store, &bank, last).await;
-	drop(server);
-}
-
-#[rstest]
-#[tokio::test]
 async fn deleting_an_unprojected_unit_does_not_consume_full_search_capacity(
 	#[future] database: DatabaseFixture,
 	bounds: Bounds,
@@ -137,8 +63,8 @@ async fn deleting_an_unprojected_unit_does_not_consume_full_search_capacity(
 	)
 	.await
 	.unwrap();
-	// Simulate a missing projection after valid bank admission. New banks now
-	// require an enabled matching index, while deletion must still repair gaps.
+	// Simulate a missing projection after valid bank admission. Deletion must
+	// still repair the gap.
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	native::query(
 		&Query::delete()
@@ -215,26 +141,37 @@ async fn deleting_an_unprojected_unit_does_not_consume_full_search_capacity(
 	.await
 	.unwrap();
 	assert_eq!(jobs, 1);
-	let denied = memory::mutate(
+	// The tombstone freed no search capacity. Built-in Memory admits a Unit the
+	// full index cannot take and leaves it reachable by keyword only, rather
+	// than refusing it as an explicit embedding provider did.
+	let unindexed = Uuid::now_v7();
+	memory::mutate(
 		&store,
 		&administrator(&store).await,
 		mutation(
 			&bank,
 			Change::Add {
-				id: Uuid::now_v7(),
+				id: unindexed,
 				content: content("Still over the visible source quota"),
 			},
 		),
 	)
-	.await;
-	assert!(
-		matches!(denied, Err(aidash_server::Error::Conflict(message)) if message == "Thread search source limit reached")
+	.await
+	.unwrap();
+	let entries =
+		aidash_server::semantic::service::entries(&store, &administrator(&store).await, thread)
+			.await
+			.unwrap();
+	let visible: Vec<_> = entries
+		.iter()
+		.filter(|entry| !entry.deleted)
+		.map(|entry| entry.id)
+		.collect();
+	assert_eq!(
+		visible,
+		vec![current],
+		"the full index keeps its one visible source"
 	);
-}
-
-async fn assert_large_graph_run_is_readable(store: &Store, bank: &Bank, unit: Uuid) {
-	let (scope, run) = recorded_run(store, bank, &[unit]).await;
-	assert!(run_visible(&scope, store, run).await);
 }
 
 pub(super) async fn recorded_run(
@@ -462,27 +399,4 @@ pub(super) async fn run_visible(
 		.await
 		.unwrap();
 	state.runs.iter().any(|inspection| inspection.id == run)
-}
-
-#[fixture]
-fn semantic_sources_allow_the_pinned_provenance_limit_above_1024_router() -> std::sync::Arc<Router>
-{
-	std::sync::Arc::new(reinhardt::test::stub::StubRouter::new()
-.route("/v1/embeddings", http::Method::POST, reply(|request: reinhardt::Request| {let input = request.json::<serde_json::Value>().unwrap();async move {
-			reinhardt::Response::ok().with_json(&json!({"model":input["model"],"data":[{"index":0,"embedding":[1.,0.1,0.]}],"usage":{"prompt_tokens":1}})).unwrap()
-		}})).into_server_router())
-}
-struct SemanticSourcesAllowThePinnedProvenanceLimitAbove1024Provider {
-	server: reinhardt::test::fixtures::server::TestServerGuard,
-}
-#[fixture]
-async fn semantic_sources_allow_the_pinned_provenance_limit_above_1024_provider(
-	#[from(semantic_sources_allow_the_pinned_provenance_limit_above_1024_router)]
-	_router: std::sync::Arc<Router>,
-	#[future(awt)]
-	#[from(upstream::upstream)]
-	#[with(_router.clone())]
-	server: reinhardt::test::fixtures::server::TestServerGuard,
-) -> SemanticSourcesAllowThePinnedProvenanceLimitAbove1024Provider {
-	SemanticSourcesAllowThePinnedProvenanceLimitAbove1024Provider { server }
 }

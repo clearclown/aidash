@@ -29,16 +29,6 @@ pub(super) fn builtin_memory() -> EntityRef {
 		version: memory_defaults::VERSION.into(),
 	}
 }
-pub(super) fn replace_memory_binding(agent: &mut Entry, provider: EntityRef) {
-	agent.binding_normalization = None;
-	let binding = agent.config["bindings"]
-		.as_array_mut()
-		.unwrap()
-		.iter_mut()
-		.find(|binding| binding["kind"] == "memory")
-		.unwrap();
-	binding["target"] = json!({"registry_deployment":"aidash://native-memory","id":provider.id,"version":provider.version});
-}
 pub(super) fn entry(kind: &str, id: &str, mut config: serde_json::Value) -> Entry {
 	if kind == "agent" {
 		let mut bindings = vec![];
@@ -403,20 +393,25 @@ pub(super) async fn with_provenance(store: &Store, mut mutation: Mutation) -> Mu
 		return mutation;
 	}
 	// One Run per bank learned its facts: a replayed or identical write then
-	// carries the same request and cites the same Journal range.
+	// carries the same request and cites the same Journal range. Concurrent
+	// first writes to one bank wait for the Run the first of them creates;
+	// other banks do not wait.
 	type Key = (Uuid, Option<Uuid>);
-	static PROOFS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<Key, Evidence>>> =
-		std::sync::LazyLock::new(Default::default);
-	let key = (mutation.bank.thread, mutation.bank.participant);
-	let known = PROOFS.lock().unwrap().get(&key).cloned();
-	let proof = match known {
-		Some(proof) => proof,
-		None => {
-			let proof = journal_range(store, completed_run(store, &mutation.bank).await).await;
-			PROOFS.lock().unwrap().insert(key, proof.clone());
-			proof
-		}
-	};
+	type Proof = std::sync::Arc<tokio::sync::OnceCell<Evidence>>;
+	type Proofs = std::sync::Mutex<std::collections::HashMap<Key, Proof>>;
+	static PROOFS: std::sync::LazyLock<Proofs> = std::sync::LazyLock::new(Default::default);
+	let cell = PROOFS
+		.lock()
+		.unwrap()
+		.entry((mutation.bank.thread, mutation.bank.participant))
+		.or_default()
+		.clone();
+	let proof = cell
+		.get_or_init(|| async {
+			journal_range(store, completed_run(store, &mutation.bank).await).await
+		})
+		.await
+		.clone();
 	for change in &mut mutation.changes {
 		if let Change::Add { content, .. } | Change::Correct { content, .. } = change
 			&& lacks(content)

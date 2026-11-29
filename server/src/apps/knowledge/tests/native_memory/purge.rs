@@ -4,15 +4,13 @@ use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::database::native;
 
 #[rstest]
-#[case(1)]
-#[case(2)]
 #[tokio::test]
 async fn physical_purge_failure_is_bounded_fair_and_survives_adapter_recreation(
 	#[future] database: DatabaseFixture,
-	mut bounds: Bounds,
-	#[case] max_attempts: usize,
+	bounds: Bounds,
 ) {
-	bounds.max_retries = max_attempts;
+	// Built-in Memory fixes its retry bound (memory_defaults.rs `max_retries`).
+	let max_attempts = 2;
 	let database = database.await;
 	let (store, _, thread) = setup(&database, bounds).await;
 	let bank = memory::create_participant(
@@ -104,19 +102,8 @@ async fn physical_purge_failure_is_bounded_fair_and_survives_adapter_recreation(
 		.unwrap();
 		tx.commit().await.unwrap();
 	}
-	due(&store).await;
-	// A ledger outage before policy loading must not exhaust the retry budget.
-	let fence_path = database
-		.recovery_directory
-		.path()
-		.join("units")
-		.join(format!("{protected}.cbor"));
-	let original_fence = std::fs::read(&fence_path).unwrap();
-	std::fs::remove_file(&fence_path).unwrap();
-	aidash_server::semantic::worker::sweep(&store)
-		.await
-		.unwrap();
-	std::fs::write(&fence_path, original_fence).unwrap();
+	// Built-in Units have no recovery ledger fence to lose (ADR 0126), so the
+	// first sweep is the first real attempt.
 	due(&store).await;
 	aidash_server::semantic::worker::sweep(&store)
 		.await
@@ -134,14 +121,7 @@ async fn physical_purge_failure_is_bounded_fair_and_survives_adapter_recreation(
 		.iter()
 		.find(|row| row.try_get::<Uuid>("unit_id").unwrap() == protected)
 		.unwrap();
-	assert_eq!(
-		failed.try_get::<String>("state").unwrap(),
-		if max_attempts == 1 {
-			"failed"
-		} else {
-			"pending"
-		}
-	);
+	assert_eq!(failed.try_get::<String>("state").unwrap(), "pending");
 	assert_eq!(failed.try_get::<i32>("attempts").unwrap(), 1);
 	assert_eq!(
 		failed.try_get::<String>("last_error").unwrap(),
@@ -208,16 +188,9 @@ async fn physical_purge_failure_is_bounded_fair_and_survives_adapter_recreation(
 	.fetch_one(reopened.pool.in_scope(&TEST_FIXTURE))
 	.await
 	.unwrap();
-	assert_eq!(
-		row.try_get::<String>("state").unwrap(),
-		if max_attempts == 1 {
-			"failed"
-		} else {
-			"purged"
-		}
-	);
-	assert_eq!(row.try_get::<i32>("attempts").unwrap(), max_attempts as i32);
-	// The pinned total attempt limit, including one, stops persistent failures
+	assert_eq!(row.try_get::<String>("state").unwrap(), "purged");
+	assert_eq!(row.try_get::<i32>("attempts").unwrap(), max_attempts);
+	// The pinned total attempt limit stops persistent failures
 	// from being scheduled after adapter recreation and repeated sweeps.
 	for _ in 0..2 {
 		due(&reopened).await;
@@ -236,10 +209,7 @@ async fn physical_purge_failure_is_bounded_fair_and_survives_adapter_recreation(
 	.await
 	.unwrap();
 	assert_eq!(exhausted.try_get::<String>("state").unwrap(), "failed");
-	assert_eq!(
-		exhausted.try_get::<i32>("attempts").unwrap(),
-		max_attempts as i32
-	);
+	assert_eq!(exhausted.try_get::<i32>("attempts").unwrap(), max_attempts);
 	assert_eq!(
 		exhausted.try_get::<String>("last_error").unwrap(),
 		"purge_storage_unavailable"
