@@ -1377,7 +1377,7 @@ fn discovered_registry_entries_remain_live_journal_dependencies_provider_router(
                 fields.sort();
                 assert_eq!(
                     fields,
-                    ["capabilities","description","id","kind","languages","model","name","skills","tags","version"],
+                    ["capabilities","description","id","kind","languages","model","name","tags","version"],
                     "{agent}"
                 );
             }

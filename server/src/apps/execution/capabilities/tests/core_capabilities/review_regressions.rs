@@ -1366,10 +1366,9 @@ async fn node_deletion_retries_original_terminal_writer_without_rewriting_output
 				expected["runner_acknowledged"] = json!(true);
 				let output = &result["stopped_output"];
 				assert!(result["stopped_output_digest"].is_string());
-				for (file, bytes) in [
-					(&output["files"][0], b"new".as_slice()),
-					(&output["output_file"], b"recovered partial".as_slice()),
-				] {
+				// Only the logs are kept (#1020).
+				assert!(output.get("files").is_none(), "{output}");
+				for (file, bytes) in [(&output["output_file"], b"recovered partial".as_slice())] {
 					let digest = file["digest"].as_str().unwrap();
 					let path = c
 						.root

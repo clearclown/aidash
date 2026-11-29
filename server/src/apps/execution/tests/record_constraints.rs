@@ -743,7 +743,7 @@ async fn registry_json_shapes_remain_deserializable(
 			"registry_metadata_shape",
 		);
 	}
-	for field in ["capabilities", "tags", "languages", "skills"] {
+	for field in ["capabilities", "tags", "languages"] {
 		for invalid in [
 			json!(7),
 			Value::Null,
@@ -766,7 +766,7 @@ async fn registry_json_shapes_remain_deserializable(
 		insert_entry(f.store.pool.fixture_driver(), &unknown).await,
 		"registry_metadata_shape",
 	);
-	for field in ["capabilities", "tags", "languages", "skills"] {
+	for field in ["capabilities", "tags", "languages"] {
 		unknown.as_object_mut().unwrap().remove(field);
 	}
 	unknown.as_object_mut().unwrap().remove("unexpected");
@@ -786,7 +786,7 @@ async fn registry_json_shapes_remain_deserializable(
 	);
 	let mut full = good;
 	full["id"] = json!("full");
-	for field in ["capabilities", "tags", "languages", "skills"] {
+	for field in ["capabilities", "tags", "languages"] {
 		full[field] = json!(["one", "two"]);
 	}
 	insert_entry(f.store.pool.fixture_driver(), &full)

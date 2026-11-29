@@ -240,8 +240,10 @@ async fn one_worker_boundary_writes_the_registry_read_rows_it_wrote_before(
 	println!("BOUNDARY_DECISIONS={total} PER_RESOURCE={written:?}");
 	// 48 on the commit before #769 (46 after: the Decider is decided once, not twice).
 	// 54 with the Schedule tools (#557): 46 plus four default tools, two rows each.
+	// 56 with Node Drives (#1019): drive_search and deliverable_note replace the
+	// artifact tool, one more default tool.
 	assert!(
-		total <= 54,
+		total <= 56,
 		"a boundary writes no more than before: {total} {written:?}"
 	);
 	assert!(total > 0, "the boundary decided nothing");

@@ -385,6 +385,107 @@ pub(super) async fn subject_actor(
 	authorization.authenticate(&issued.token).await.unwrap()
 }
 
+/// Gives every fact the mutation adds or corrects without Journal provenance
+/// a one-entry range of a completed Run in the bank's Thread, as a Run that
+/// learned it would. Derived kinds and facts that cite a Journal keep theirs.
+pub(super) async fn with_provenance(store: &Store, mut mutation: Mutation) -> Mutation {
+	let lacks = |content: &Content| {
+		!content.kind.derived()
+			&& !content
+				.evidence
+				.iter()
+				.any(|source| matches!(source, Evidence::JournalRange { .. }))
+	};
+	if !mutation.changes.iter().any(|change| match change {
+		Change::Add { content, .. } | Change::Correct { content, .. } => lacks(content),
+		Change::Delete { .. } => false,
+	}) {
+		return mutation;
+	}
+	let proof = journal_range(store, completed_run(store, mutation.bank.thread).await).await;
+	for change in &mut mutation.changes {
+		if let Change::Add { content, .. } | Change::Correct { content, .. } = change
+			&& lacks(content)
+		{
+			content.evidence.push(proof.clone());
+		}
+	}
+	mutation
+}
+
+/// A completed Run of Agent "a" in `thread`, which recorded nothing yet.
+pub(super) async fn completed_run(store: &Store, thread: Uuid) -> Uuid {
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let task = store
+		.create_task(
+			&TEST_FIXTURE,
+			thread,
+			&aidash_domain::NewTask {
+				title: "Learned facts".into(),
+				description: "The Run whose Journal the facts cite".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: None,
+			},
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let run = Uuid::now_v7();
+	let pending = aidash_domain::run_state::encode(
+		&aidash_domain::run_state::RunState::Completed(aidash_domain::run_state::TerminalState {}),
+		&aidash_domain::run_state::RecoveryState::default(),
+	)
+	.unwrap();
+	let columns = [
+		"id",
+		"task_id",
+		"thread_id",
+		"home_node",
+		"node",
+		"agent_id",
+		"agent_version",
+		"phase",
+		"pending",
+		"revision",
+		"tenant",
+	];
+	let mut row = Query::select();
+	for value in [
+		Expr::value(run),
+		Expr::value(task.id),
+		Expr::value(thread),
+		Expr::value(
+			aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
+				.to_string(),
+		),
+		Expr::value(aidash_domain::nodes::NodeName::derived("acme").to_string()),
+		Expr::value("a"),
+		Expr::value("1.0.0"),
+		Expr::value("COMPLETED"),
+		Expr::value(pending),
+		Expr::value(1_i64),
+		Expr::value("acme"),
+	] {
+		row.expr(value);
+	}
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::native::query(
+		&Query::insert()
+			.into_table(Alias::new("task_executions"))
+			.columns(columns.map(Alias::new))
+			.from_subquery(row)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	run
+}
+
 /// Records one Journal entry for the completed `run` and returns its range.
 /// Built-in Memory admits a fact only with Journal provenance.
 pub(super) async fn journal_range(store: &Store, run: Uuid) -> Evidence {

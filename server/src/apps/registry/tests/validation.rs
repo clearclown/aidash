@@ -38,7 +38,7 @@ async fn malformed_registry_contracts_leave_no_definitions_or_events(
 		entry["schema"] = schema;
 		invalid.push((entry, 400));
 	}
-	for field in ["capabilities", "tags", "languages", "skills"] {
+	for field in ["capabilities", "tags", "languages"] {
 		for value in [
 			json!(7),
 			Value::Null,
@@ -93,7 +93,7 @@ async fn malformed_registry_contracts_leave_no_definitions_or_events(
 			.is_empty()
 	);
 	let mut valid = skill;
-	for field in ["capabilities", "tags", "languages", "skills"] {
+	for field in ["capabilities", "tags", "languages"] {
 		valid[field] = json!(["one", "two"]);
 	}
 	let stored = assert_json(

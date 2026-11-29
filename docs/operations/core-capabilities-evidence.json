@@ -676,7 +676,7 @@
       "acceptance": ["AT23", "AT24"]
     },
     {
-      "name": "Binding setup saves explicit Sources, Memory and Host packages in a new immutable version",
+      "name": "Binding setup saves explicit Sources and Host packages in a new immutable version",
       "source": "web/tests/core-capabilities.spec.ts",
       "acceptance": ["AT02", "AT13", "AT23", "AT24"]
     },

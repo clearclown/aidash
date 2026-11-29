@@ -7,10 +7,21 @@ use crate::native_database::{DatabaseFixture, database};
 use aidash_application::ports::VectorIndex;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{memory::*, registry::EntityRef};
-use aidash_server::{
-	apps::knowledge::services::native_memory as memory, authorization::identity::Actor,
-	store::Store,
-};
+use aidash_server::{authorization::identity::Actor, store::Store};
+/// The native memory service, whose writes this suite gives Journal
+/// provenance first: Built-in Memory admits a fact only with it (#1022).
+mod memory {
+	pub use aidash_server::apps::knowledge::services::native_memory::*;
+	pub async fn mutate(
+		store: &aidash_server::store::Store,
+		actor: &aidash_server::authorization::identity::Actor,
+		mutation: aidash_domain::memory::Mutation,
+	) -> aidash_server::Result<Vec<aidash_domain::memory::Unit>> {
+		let mutation = super::fixture::with_provenance(store, mutation).await;
+		aidash_server::apps::knowledge::services::native_memory::mutate(store, actor, mutation)
+			.await
+	}
+}
 use reinhardt::ServerRouter as Router;
 use reinhardt::query::types::IntoIden;
 use reinhardt::{
