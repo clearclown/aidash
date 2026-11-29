@@ -45,8 +45,26 @@ async fn register(client: &APIClient, entry: Value) -> (u16, Value) {
 async fn a_provider_tool_binding_pins_caps_within_limits_on_an_eligible_openrouter_model(
 	#[future] endpoint: EndpointFixture,
 ) {
-	// Arrange
-	let fixture = endpoint.await;
+	// Arrange: a credential-backed model requires a configured Secret Store.
+	let mut fixture = endpoint.await;
+	let key = tempfile::NamedTempFile::new().unwrap();
+	std::fs::write(key.path(), "11".repeat(32)).unwrap();
+	aidash_server::bootstrap::configure_provider_credentials(
+		&mut fixture.runtime.store,
+		&serde_json::from_value(json!({
+			"store":{"kind":"postgres","master_key":{"file":key.path()}},
+			"fingerprint_key":{"file":key.path()}
+		}))
+		.unwrap(),
+	)
+	.await
+	.unwrap();
+	fixture.runtime.registry = fixture
+		.runtime
+		.registry
+		.clone()
+		.with_provider_credentials(true);
+	fixture.context.set_singleton(fixture.runtime.clone());
 	let (owner, _) = tenant(&fixture).await;
 	for (id, config) in [
 		("router-chat", openrouter("chat")),
@@ -60,6 +78,7 @@ async fn a_provider_tool_binding_pins_caps_within_limits_on_an_eligible_openrout
 		.as_object_mut()
 		.unwrap()
 		.remove("provider_credential");
+	keyless.as_object_mut().unwrap().remove("wire_api");
 	let (status, body) = register(&owner, model("router-keyless", keyless)).await;
 	assert_eq!(status, 200, "{body}");
 	let valid = json!({"engine":"exa","max_results":5,"max_total_results":15});
@@ -176,6 +195,21 @@ async fn a_provider_tool_binding_pins_caps_within_limits_on_an_eligible_openrout
 	.await;
 	assert_eq!(status, 200, "{searcher}");
 	assert_eq!(advisor_status, 200, "{advised}");
+	// The readable Catalog needs the model and Tool approved before the Agent.
+	for id in ["router-chat", "provider.openrouter.web_search", "searcher"] {
+		assert_json(
+			owner
+				.post(
+					"/api/authorization/acme/catalog",
+					&json!({"node":aidash_domain::nodes::NodeName::derived("acme"),
+						"entry":{"id":id,"version":"1.0.0"},"enabled":true,"expected_revision":0}),
+					"json",
+				)
+				.await
+				.unwrap(),
+			200,
+		);
+	}
 	let stored = assert_json(
 		owner.get("/api/registry/searcher/1.0.0").await.unwrap(),
 		200,
@@ -249,21 +283,54 @@ async fn a_risky_provider_tool_is_approved_only_with_its_disclosure_acknowledged
 	);
 	assert_eq!(advisor_status, 200, "{advisor_body}");
 	assert_eq!(reader_status, 403, "approving needs catalog authority");
-	let versions = assert_json(
-		owner
-			.get(&format!("/api/registry/versions?node={node}"))
-			.await
-			.unwrap(),
-		200,
-	);
-	let text = versions.to_string();
+	let mut versions = Vec::new();
+	let mut offset = 0;
+	loop {
+		let page = assert_json(
+			owner
+				.get(&format!(
+					"/api/registry/versions?node={node}&offset={offset}"
+				))
+				.await
+				.unwrap(),
+			200,
+		);
+		versions.extend(page["versions"].as_array().unwrap().iter().cloned());
+		let Some(next) = page["next_offset"].as_u64() else {
+			break;
+		};
+		assert!(next > offset, "the versions cursor advances");
+		offset = next;
+	}
+	let version = |id: &str| {
+		versions
+			.iter()
+			.find(|row| row["entry"]["id"] == format!("provider.openrouter.{id}"))
+			.unwrap_or_else(|| panic!("missing Provider tool {id}"))
+	};
 	let disclosure = warning_acknowledgment("provider.openrouter.advisor", "1.0.0").unwrap();
-	assert!(
-		text.contains(&serde_json::to_string(&disclosure).unwrap()[1..60]),
+	let advisor = version("advisor");
+	assert_eq!(advisor["approval"]["enabled"], true);
+	assert_eq!(advisor["history"].as_array().unwrap().len(), 1);
+	assert_eq!(
+		advisor["history"][0]["provider_warning_acknowledgment"], disclosure,
 		"the approval records the exact disclosure that was acknowledged"
 	);
-	assert!(
-		!text.contains("OpenRouter sleeps them after five idle minutes"),
-		"the refused shell approval recorded nothing"
+	let shell = version("shell");
+	assert_eq!(
+		shell["provider_warning"],
+		warning_acknowledgment("provider.openrouter.shell", "1.0.0").unwrap(),
+		"the warning is visible before approval"
 	);
+	for id in ["subagent", "tool_search", "shell"] {
+		let row = version(id);
+		assert!(
+			row["approval"].is_null(),
+			"the refused {id} approval recorded nothing"
+		);
+		assert!(
+			row["history"].as_array().unwrap().is_empty(),
+			"the refused {id} approval has no history"
+		);
+	}
 }

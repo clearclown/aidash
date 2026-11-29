@@ -1,5 +1,12 @@
 # Aidash native migration history
 
+`registry/0083_model_wire_api` (after `registry/0082_thread_source_scope`)
+admits the existing model `wire_api` declaration required by Provider tools
+(ADR 0103). It extends the current model-key allowlist without replacing earlier
+checks, and uses a typed check to limit the optional value to `chat`, `responses`
+or null. The catalog-derived allowlist edit requires SQL DDL. Rollback refuses
+while an immutable model Definition carries the key; no model data is rewritten.
+
 `federation/0031_transaction_parts` (after `federation/0030_threads`) adds the
 `text NOT NULL` column `seed` to `atomic_coordinators`: the coordinator's
 per-transaction secret that seals every participant's part (ADR 0146, #1107).
