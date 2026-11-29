@@ -2799,6 +2799,12 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 			assert!(!body["reasons"].as_array().unwrap().is_empty());
 		}
 	}
+	// An agent with its own model runs that model, so a selection it inherits
+	// or receives is not checked, even one that is not approved.
+	let fixed = json!({"title":"Fixed model","request":"Summarize.","target_kind":"agent",
+		"target":{"id":"research","version":"1.1.0"},"task_model":{"model":pending}});
+	let (status, body) = request(&c.app, &c.token, "POST", "/api/threads", fixed).await;
+	assert_eq!(status, 200, "{body}");
 	c.policy["policies"].as_array_mut().unwrap().push(json!({
 		"id":"cannot-approve-this-model", "effect":"deny", "subjects":{"ids":["alice"]},
 		"actions":["catalog.approve"], "resources":{"kinds":["registry"],"ids":[

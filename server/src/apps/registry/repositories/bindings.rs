@@ -191,12 +191,13 @@ pub(crate) async fn check_task_model(
 ) -> Result<()> {
 	use crate::apps::identity::repositories::catalog_approvals;
 	use aidash_domain::TaskModelRefusal::*;
+	// An agent with its own model ignores any supplied or inherited selection
+	// (`resolve_with_model`), so a model it will never run is not checked.
+	if !agent.config["model"].is_null() {
+		return Ok(());
+	}
 	let Some(selection) = selection else {
-		return if agent.config["model"].is_null() {
-			Err(TaskModelRequired.into())
-		} else {
-			Ok(())
-		};
+		return Err(TaskModelRequired.into());
 	};
 	selection.validate().map_err(|error| TaskModelUnusable {
 		reasons: vec![error.to_string()],
