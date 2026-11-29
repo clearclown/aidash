@@ -95,7 +95,12 @@ fn executable_contracts_are_derived_and_disabled_by_default() {
 			sharing: true,
 		},
 	);
-	assert_eq!(tools.len(), 23);
+	// 23 core tools plus the Agent Browser's forwarded tools and its handover, which the
+	// Shell permission grants (ADR 0163).
+	assert_eq!(
+		tools.len(),
+		23 + aidash_domain::browser::FORWARDED_TOOLS.len() + 1
+	);
 	for (name, tool) in &tools {
 		let schema = tool.specification().parameters;
 		assert!(!schema.to_string().contains("$ref"), "{name}");
