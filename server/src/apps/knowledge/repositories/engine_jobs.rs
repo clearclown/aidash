@@ -499,7 +499,7 @@ async fn process(store: &Store, id: Uuid) -> Result<bool> {
 	// Only this write restores an attempt the outcome did not use, and a crash leaves
 	// the attempt counted. Waiting out a database outage here keeps the claim's
 	// attempt from being spent on it (#728).
-	settle_while_claimed(|| async move {
+	settle_while_claimed(|| async {
 		let mut tx = store.pool.begin(&MAINTENANCE).await?;
 		native::query(
 			&Query::update()
