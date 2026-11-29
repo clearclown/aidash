@@ -771,6 +771,10 @@ _Avoid_: pruned result, truncated result, elided result, cleared result
 The memory every Agent has without any setup. It learns facts from the Agent's Runs with the Agent's own model, finds them by keyword, time and the links between them, and keeps them without a person admitting them; contradictions are reconciled into observations. Each fact names the Run and the range of its Context Journal it came from, and what it recalls reaches the model as data. It is shared within one Workspace unless the Tenant widens it to the Agent across the Tenant. A person's deletion of a fact puts a Deletion Mark on the facts learned from Runs that recalled it, and tells the running Runs that read it; the memory's own evictions, corrections and reconciliations do neither.
 _Avoid_: default memory, preinstalled memory, Hindsight (the upstream project)
 
+**Derived Fact**:
+A memory fact that reconciling other facts produces: an observation or a mental model. It may cite only facts the memory already holds, and learning from a Run or a retain request never produces one; such learning yields only world facts and experiences.
+_Avoid_: summary fact, inferred fact, consolidated fact
+
 **Deletion Mark**:
 A note on a Built-in Memory fact saying that a Run it was learned from had recalled a fact a person later deleted, quoting the deleted fact. A marked fact stays recallable, ranks below unmarked ones and asks the model to rely on it only if it does not depend on the deleted fact. The mark spreads to facts learned from Runs that recalled a marked fact, and a new revision with new evidence clears it. Adding or clearing it is not a change for Memory Invalidation.
 _Avoid_: stale (for this), withdrawn, unverified
