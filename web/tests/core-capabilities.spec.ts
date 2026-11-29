@@ -1404,6 +1404,9 @@ test("a Thread registers a chosen Task Model, approves it and retries the same s
             id: "openai/gpt-6.2-sol",
             name: "GPT Sol",
             supported_parameters: ["reasoning_effort"],
+            reasoning: {
+              supported_efforts: ["max", "xhigh", "high", "medium", "low"],
+            },
             context_length: 16000,
             top_provider: { max_completion_tokens: 1000 },
             pricing: { prompt: "0.000001", completion: "0.000002" },

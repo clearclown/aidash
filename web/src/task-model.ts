@@ -17,8 +17,12 @@ export function allowedEfforts(
   model?: Partial<Pick<CatalogModel, "supported_parameters" | "reasoning">>,
 ) {
   if (!model?.supported_parameters?.includes("reasoning_effort")) return [];
+  // Without a supported-effort list there is no selector: admission refuses
+  // any explicit effort the catalog does not list. A catalog that allows
+  // every level already arrives as the full list.
   const supported = model.reasoning?.supported_efforts;
-  return efforts.filter((e) => !supported || supported.includes(e));
+  if (!supported) return [];
+  return efforts.filter((e) => supported.includes(e));
 }
 
 export function defaultEffort(levels: Effort[], preferred: unknown) {
