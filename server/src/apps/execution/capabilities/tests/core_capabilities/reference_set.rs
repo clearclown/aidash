@@ -538,7 +538,7 @@ async fn source_versions_offer_reference_revocation_without_auditing_the_hint(
 			json!([{ "reference_id": id, "path": "plan.md", "may_revoke": true, "revision": reference["revision"] }]),
 		),
 	] {
-		let (status, page) = request(&c.app, token, "GET", &versions, Value::Null).await;
+		let (status, page) = common::registry_versions(&c.app, token, node.as_ref()).await;
 		assert_eq!(status, 200, "{page}");
 		let source = page["versions"]
 			.as_array()

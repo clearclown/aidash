@@ -559,7 +559,17 @@ async fn delegating_to_a_sibling_executes_on_that_receiving_node(
 /// Deployment Administrator, while Peer Mappings, Node registrations and
 /// revocations go through a Tenant Administrator Mapping (#484). The first
 /// credentials are issued from the host.
-async fn deployment_administrator(app: &EndpointFixture, path: &str, body: Value) -> Value {
+async fn deployment_administrator(app: &EndpointFixture, path: &str, mut body: Value) -> Value {
+	// A policy replacement here is setup, so it is written at the live revision:
+	// adding a Node installs that Node's Tenant Configurator subject, which is a
+	// revision the tests' own counts do not include (#1155).
+	if path.matches('/').count() == 3
+		&& path.starts_with("/api/authorization/")
+		&& body.get("bundle").is_some()
+	{
+		let current = assert_json(app.deployment_administrator.get(path).await.unwrap(), 200);
+		body["expected_revision"] = current["revision"].clone();
+	}
 	let tenant = path
 		.strip_prefix("/api/authorization/")
 		.or_else(|| path.strip_prefix("/api/tenants/"))

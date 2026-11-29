@@ -990,7 +990,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 	let generated = after
 		.iter()
 		.find(|migration| {
-			migration.app_label == "workspaces" && migration.name == "0068_content_probe"
+			migration.app_label == "workspaces" && migration.name == "0069_content_probe"
 		})
 		.unwrap();
 	assert_eq!(

@@ -886,13 +886,23 @@ async fn model_and_agent_configs_reject_unusable_shapes(
 	agent["kind"] = json!("agent");
 	agent["config"] =
 		json!({"schema_version":1,"bindings":[],"remove_default":[],"instructions":"Work"});
-	check_rejected(
-		insert_entry(f.store.pool.fixture_driver(), &agent).await,
-		"registry_agent_config",
-	);
 	insert_entry(f.store.pool.fixture_driver(), &good)
 		.await
 		.unwrap();
+	// An Agent may omit its model, or name none, and use the Task Model (#1154).
+	for (id, model) in [
+		("modelless-agent", None),
+		("null-model-agent", Some(Value::Null)),
+	] {
+		let mut modelless = agent.clone();
+		modelless["id"] = json!(id);
+		if let Some(model) = model {
+			modelless["config"]["model"] = model;
+		}
+		insert_entry(f.store.pool.fixture_driver(), &modelless)
+			.await
+			.unwrap();
+	}
 	let mut other_kind = serde_json::to_value(model()).unwrap();
 	other_kind["id"] = json!("not-a-model");
 	other_kind["kind"] = json!("tool");
@@ -908,7 +918,6 @@ async fn model_and_agent_configs_reject_unusable_shapes(
 		.await
 		.unwrap();
 	for invalid in [
-		Value::Null,
 		json!([]),
 		json!({}),
 		json!({"id":"m"}),

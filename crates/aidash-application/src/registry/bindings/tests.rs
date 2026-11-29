@@ -2779,7 +2779,9 @@ async fn provider_tools_bind_pinned_caps_and_only_loaded_tools_reach_requests() 
 			.await
 			.unwrap_err()
 			.to_string()
-			.contains("requires parameters")
+			.contains(
+				"PROVIDER_TOOL_PARAMETERS: openrouter:web_search: missing provider_tool object"
+			)
 	);
 	binding.narrow.provider_tool = Some(declaration.defaults());
 	*config.bindings.last_mut().unwrap() = binding;
