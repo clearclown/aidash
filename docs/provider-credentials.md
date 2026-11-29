@@ -61,8 +61,9 @@ it, and an embedding request carries no `provider` or `dimensions`. The Tenant
 Cache Salt still starts the system text, since it is content rather than a
 field. Stored Keyless definitions were rewritten to `openai_compatible` by
 registry migration 0083 (and semantic index embeddings by knowledge 0060),
-which also dropped a Keyless model's `provider_route` and explicit `cache_mode`.
-An embedding definition still accepts the older Keyless name `openai`. It may connect
+which also dropped a Keyless model's `provider_route` and explicit `cache_mode`
+and moved embeddings that said `openai`, a Keyless name registration now
+refuses. A Keyless endpoint may connect
 only to public addresses unless the Deployment Administrators list its exact
 origin in `[keyless_endpoints] permitted_private_origins` (Helm:
 `keylessEndpoints.permittedPrivateOrigins`; environment:

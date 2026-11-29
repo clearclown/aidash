@@ -1059,7 +1059,7 @@ impl EmbeddingFault {
 fn spec(endpoint: &str) -> IndexSpec {
 	IndexSpec {
 		embedding: EmbeddingConfig {
-			provider: "openai".into(),
+			provider: "openai_compatible".into(),
 			endpoint: format!("{endpoint}/v1"),
 			provider_credential: None,
 			model: "fixture".into(),
@@ -1155,7 +1155,6 @@ async fn dispose(f: aidash_server::federation::Federation, url: &str, schema: &s
 }
 
 #[rstest::rstest]
-#[case::openai("openai")]
 #[case::openai_compatible("openai_compatible")]
 #[tokio::test]
 async fn semantic_lifecycle_is_durable_revisioned_and_not_keyword_search(

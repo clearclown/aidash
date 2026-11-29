@@ -89,7 +89,7 @@ class NativeMemory(RemoteMemory):
         zero = {"input_per_million": 0, "output_per_million": 0}
         def reference(name):
             return {"id": name, "version": "1.0.0"}
-        self.embedding = {"provider": "openai", "endpoint": "http://provider:8080/v1", "model": "home-vector", "model_version": "1", "dimensions": 3}
+        self.embedding = {"provider": "openai_compatible", "endpoint": "http://provider:8080/v1", "model": "home-vector", "model_version": "1", "dimensions": 3}
         self.memory = reference("native-memory")
         self.learning_memory = reference("native-learning-memory")
         policy = {"engine": "hindsight_rust", "policy": {

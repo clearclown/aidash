@@ -150,7 +150,7 @@ async fn deletion_removes_administrator_data_access_but_keeps_restore_available(
 		.keyless
 		.permit_origin_of("http://localhost:9")
 		.unwrap();
-	let index = json!({"expected_revision":0,"spec":{"embedding":{"provider":"openai","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256}});
+	let index = json!({"expected_revision":0,"spec":{"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256}});
 	let (status, body) = d.delete(&alice, &context, &tenant).await;
 	assert_eq!(status, 200, "{body}");
 	let request = Uuid::new_v4();

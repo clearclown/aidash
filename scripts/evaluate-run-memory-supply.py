@@ -137,7 +137,7 @@ class Campaign:
         self.experiment = experiment
         self.corpus = corpus
         self.model = model
-        self.embedding = {"provider": "openai", "endpoint": embedding_endpoint,
+        self.embedding = {"provider": "openai_compatible", "endpoint": embedding_endpoint,
                           "model": f"{experiment.prefix}-embedding", "model_version": "1", "dimensions": 8}
         self.run_timeout = run_timeout
         self.agents = {}

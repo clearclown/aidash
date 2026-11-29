@@ -113,7 +113,7 @@ async fn persisted_semantic_authority_and_revision_counters_remain_constrained(
 fn spec() -> IndexSpec {
 	IndexSpec {
 		embedding: EmbeddingConfig {
-			provider: "openai".into(),
+			provider: "openai_compatible".into(),
 			endpoint: "http://localhost:9".into(),
 			provider_credential: None,
 			model: "fixture".into(),

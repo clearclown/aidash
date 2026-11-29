@@ -240,7 +240,7 @@ fn with_reference_embedding(scope: &mut Scope, available: bool) {
 		.iter()
 		.map(|d| d.definition.clone())
 		.collect::<Vec<_>>();
-	definitions.push(crate::test_support::entry("reference-embedding", "embedding", json!({"provider":"openai","endpoint":"https://example.com","model":"fixture","model_version":"1","dimensions":2,"inputs":["text","image"]})));
+	definitions.push(crate::test_support::entry("reference-embedding", "embedding", json!({"provider":"openai_compatible","endpoint":"https://example.com","model":"fixture","model_version":"1","dimensions":2,"inputs":["text","image"]})));
 	scope.snapshot = crate::test_support::resolve("aidash://local", &agent, false, definitions);
 	scope.reference_available = available;
 }

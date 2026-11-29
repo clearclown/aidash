@@ -164,7 +164,7 @@ async fn reference_images_are_embedded_before_the_private_index_is_written(
 	let mut scope = Scope::default();
 	scope.put_builtins("aidash://home");
 	scope.put(definition("model", "model", json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"https://example.test","context_window":131072,"max_output_tokens":1024,"modalities":["text"],"cost":{}})));
-	scope.put(definition("embed", "embedding", json!({"provider":"openai","endpoint":"https://example.com","model":"embed","model_version":"1.0.0","dimensions":2,"inputs":["text","image"]})));
+	scope.put(definition("embed", "embedding", json!({"provider":"openai_compatible","endpoint":"https://example.com","model":"embed","model_version":"1.0.0","dimensions":2,"inputs":["text","image"]})));
 	let mut entry = definition(
 		"",
 		"agent",
@@ -548,7 +548,7 @@ fn embedding_validation_needs_no_environment_credentials(#[case] local: bool) {
 	let embedding = definition(
 		"embedding",
 		"embedding",
-		json!({"provider":"openai","endpoint":"https://embedding.example.test","model":"text","model_version":"1","dimensions":3}),
+		json!({"provider":"openai_compatible","endpoint":"https://embedding.example.test","model":"text","model_version":"1","dimensions":3}),
 	);
 	// ADR 0006: embeddings name a Provider Catalog entry or no key at all.
 	assert!(validation.validate_in(&embedding, local).is_ok());
@@ -957,7 +957,7 @@ async fn dashboard_keyless_model_registration_uses_the_openai_compatible_contrac
 #[case::keyless_model_with_plan("model", json!({"provider":"openai_compatible","plan_connection":"chatgpt"}), Some("names neither"))]
 #[case::keyless_model_explicit_cache("model", json!({"provider":"openai_compatible","model_id":"anthropic/claude-fixture","cache_mode":"explicit"}), Some("explicit prompt caching"))]
 #[case::keyless_embedding("embedding", json!({"provider":"openai_compatible"}), None)]
-#[case::older_keyless_embedding("embedding", json!({"provider":"openai"}), None)]
+#[case::older_keyless_embedding_name("embedding", json!({"provider":"openai"}), Some("invalid embedding provider"))]
 #[case::keyless_embedding_named_openrouter("embedding", json!({"provider":"openrouter"}), Some("requires provider_credential"))]
 #[case::keyless_embedding_with_credential("embedding", json!({"provider":"openai_compatible","provider_credential":"openrouter"}), Some("names neither"))]
 fn keyless_definitions_name_openai_compatible(

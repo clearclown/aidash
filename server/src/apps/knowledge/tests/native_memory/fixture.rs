@@ -262,7 +262,7 @@ async fn setup_endpoint_policy_with_window(
 		(
 			"embedding",
 			"e",
-			json!({"provider":"openai","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3}),
+			json!({"provider":"openai_compatible","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3}),
 		),
 		("reranker", "r", json!({"provider":"rrf"})),
 		("tokenizer", "t", json!({"provider":"utf8_upper_bound"})),
@@ -365,7 +365,7 @@ async fn setup_endpoint_policy_with_window(
 			expected_revision: 0,
 			acknowledge_memory_embeddings: false,
 			spec: aidash_server::semantic::IndexSpec {
-				embedding: serde_json::from_value(json!({"provider":"openai","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3})).unwrap(),
+				embedding: serde_json::from_value(json!({"provider":"openai_compatible","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3})).unwrap(),
 				vector: aidash_domain::semantic::VectorConfig { provider: "postgres".into(), endpoint: "local".into(), credential_env: None },
 				enabled: true, auto_context: false, max_sources: 64, max_results: 4,
 				max_result_tokens: 8192, max_input_bytes: 16384, max_image_bytes: 8 * 1024 * 1024, max_images: 256,

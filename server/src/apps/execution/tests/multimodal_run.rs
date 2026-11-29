@@ -2246,7 +2246,7 @@ async fn a_posted_image_is_found_by_its_description_and_queried_only_after_selec
 		.into_iter()
 		.find(|run| run.thread_id.to_string() == thread)
 		.unwrap();
-	let spec = json!({"embedding":{"provider":"openai","endpoint":format!("{}/v1", server.url),"model":"fixture","model_version":"1","dimensions":3,"inputs":["text","image"]},
+	let spec = json!({"embedding":{"provider":"openai_compatible","endpoint":format!("{}/v1", server.url),"model":"fixture","model_version":"1","dimensions":3,"inputs":["text","image"]},
 		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":64,"max_results":10,"max_result_tokens":4096,"max_input_bytes":8192});
 	let (status, body) = common::post(
