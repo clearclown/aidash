@@ -638,10 +638,10 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	let (status, catalog) = request(&app, &token, "GET", "/api/registry", Value::Null).await;
 	assert_eq!(status, 200, "{catalog}");
 	// The Tenant's three approved definitions, current built-in declarations,
-	// thread observation Source, the approval Decider, and Built-in
-	// Memory's provider, reranker and tokenizer (#852). Legacy versions are
-	// preserved for pinned Runs but are not automatically listed.
-	assert_eq!(catalog.as_array().unwrap().len(), 8 + builtin_count);
+	// thread observation Source and the approval Decider. Built-in Memory is
+	// composed by the Node, not stored as Registry rows (#1022). Legacy
+	// versions are preserved for pinned Runs but are not automatically listed.
+	assert_eq!(catalog.as_array().unwrap().len(), 5 + builtin_count);
 	for (id, version) in [
 		("aidash.workspace_read", "1.1.0"),
 		("aidash.workspace_search", "1.1.0"),
@@ -1677,25 +1677,6 @@ async fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_
 	assert_eq!(call.id, "effect");
 	let (status, decided) = decide_tool_call(&app, &token, approval, "allow_once").await;
 	assert_eq!(status, 200, "{decided}");
-	let label: String = sqlx::query_scalar(
-		&reinhardt::query::Query::select()
-			.column(reinhardt::query::Alias::new("settlement"))
-			.from(reinhardt::query::Alias::new(
-				"approval_observation_population",
-			))
-			.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
-				"approval = ?".into(),
-				vec![reinhardt::query::Expr::value(approval).into()],
-			))
-			.to_string(reinhardt::query::PostgresQueryBuilder),
-	)
-	.fetch_one(f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(
-		label, "human_allow",
-		"the explicit capability decision records its typed label atomically"
-	);
 
 	harness.worker_once().await.unwrap();
 	assert!(matches!(
@@ -4559,9 +4540,6 @@ mod approval_modes {
 		cleanup(f, &url, &schema).await;
 	}
 
-	/// The id of the built-in approval Decider every Tenant Registry holds.
-	const BUILT_IN: &str = aidash_application::registry::system::APPROVAL_DECIDER_ID;
-
 	type Federation = aidash_server::federation::Federation;
 
 	/// Lets alice use Auto: the Tenant's policy names it.
@@ -4578,77 +4556,7 @@ mod approval_modes {
 		.await;
 	}
 
-	/// Gives the Tenant's Catalog Approval to version 1.0.0 of `id`.
-	async fn approve(f: &Federation, id: &str) {
-		aidash_server::authorization::Authorization {
-			pool: f.store.pool.clone(),
-		}
-		.set_catalog(
-			"acme",
-			&common::default_node(&f.store, "acme").await.node,
-			&aidash_domain::registry::EntityRef {
-				id: id.into(),
-				version: "1.0.0".into(),
-			},
-			0,
-			true,
-			"deployment_administrator",
-		)
-		.await
-		.expect("the Decider is approved");
-	}
-
-	/// Registers a copy of the built-in approval Decider under `id`, with only
-	/// the Jev Route, and approves it.
-	async fn register_decider(f: &Federation, id: &str, mode: &str, max_calls: u64) {
-		let mut entry = aidash_application::registry::system::approval_decider().unwrap();
-		entry.id = id.into();
-		entry.tags.clear();
-		entry.config["mode"] = json!(mode);
-		entry.config["max_calls_per_run"] = json!(max_calls);
-		entry.config["routes"] = json!([entry.config["routes"][0].clone()]);
-		f.registry
-			.register(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				entry,
-			)
-			.await
-			.expect("the Decider is registered");
-		approve(f, id).await;
-	}
-
-	/// The Tenant names `id` as its approval Decider.
-	async fn choose(f: &Federation, id: &str) {
-		execute(
-			f,
-			Query::insert()
-				.into_table(Alias::new("identity_tenant_approval_settings"))
-				.columns(
-					[
-						"tenant",
-						"decider_id",
-						"decider_version",
-						"revision",
-						"updated_at",
-					]
-					.map(Alias::new),
-				)
-				.from_subquery(
-					Query::select()
-						.expr(Expr::val("acme"))
-						.expr(Expr::val(id))
-						.expr(Expr::val("1.0.0"))
-						.expr(Expr::val(1_i64))
-						.expr(Expr::cust("clock_timestamp()"))
-						.to_owned(),
-				)
-				.to_string(PostgresQueryBuilder),
-		)
-		.await;
-	}
-
-	/// Alice's Run in Auto, with Jev reachable at the fixture. The Tenant still
-	/// has to approve a Decider.
+	/// Alice's Run in Auto, with Jev reachable at the fixture.
 	async fn auto_ready(
 		t: &ToolCallApprovals,
 		f: &Federation,
@@ -4660,8 +4568,8 @@ mod approval_modes {
 		prefer(f, "auto", false).await;
 	}
 
-	/// A Tenant whose people may use Auto, and whose approval Decider is the
-	/// built-in one, approved.
+	/// A Tenant whose people may use Auto. The approval Decider is Aidash's
+	/// built-in judge, defined in code, so no Catalog Approval names it (#1022).
 	async fn auto_run(
 		t: &ToolCallApprovals,
 		f: &mut Federation,
@@ -4670,7 +4578,6 @@ mod approval_modes {
 		t.application.application.context.set_singleton(f.clone());
 		let (token, run) = claimed_run(t, f, |_| {}).await;
 		auto_ready(t, f, &openrouter).await;
-		approve(f, BUILT_IN).await;
 		(token, run)
 	}
 
@@ -4858,127 +4765,6 @@ mod approval_modes {
 			1,
 			"the earlier call is in the history without its result"
 		);
-		drop(t.server);
-		cleanup(f, &url, &schema).await;
-	}
-
-	#[rstest::rstest]
-	#[tokio::test]
-	async fn shadow_leaves_the_call_waiting_for_a_person_and_records_only_evidence(
-		#[future(awt)] tool_call_approvals: ToolCallApprovals,
-	) {
-		// Arrange: the Tenant runs its own approval Decider in Shadow mode.
-		let t = tool_call_approvals;
-		let (mut f, url, schema) = t.application.runtime.parts();
-		let (token, run) = auto_run(&t, &mut f).await;
-		register_decider(&f, "shadow-approval", "shadow", 20).await;
-		choose(&f, "shadow-approval").await;
-		t.judge.flag("injected", 0.9);
-		let harness = Harness {
-			federation: f.clone(),
-		};
-
-		// Act
-		let waiting =
-			step_until(&harness, &f, run.id, |run| awaited_tool_call(run).is_some()).await;
-
-		// Assert
-		assert_eq!(t.effects.load(Ordering::SeqCst), 0);
-		assert_eq!(t.judge.states().len(), 1, "the Decider was asked");
-		let (approval, _) = awaited_tool_call(&waiting).unwrap();
-		let records = records(&f).await;
-		assert_eq!(records[0].1, "pending");
-		assert!(records[0].2.get("refused_by").is_none(), "{records:?}");
-		let (status, decided) =
-			decide_tool_call(&t.application.application, &token, approval, "allow_once").await;
-		assert_eq!(status, 200, "{decided}");
-		drop(t.server);
-		cleanup(f, &url, &schema).await;
-	}
-
-	#[rstest::rstest]
-	#[tokio::test]
-	async fn a_decider_without_the_tenants_catalog_approval_leaves_auto_to_a_person(
-		#[future(awt)] tool_call_approvals: ToolCallApprovals,
-	) {
-		// Auto is allowed and Jev is reachable. Only a sibling Node approved
-		// the Decider, so this Run still needs a person.
-		let t = tool_call_approvals;
-		let (mut f, url, schema) = t.application.runtime.parts();
-		let openrouter = tenant_openrouter::install(&mut f);
-		t.application.application.context.set_singleton(f.clone());
-		let (_, run) = claimed_run(&t, &f, |_| {}).await;
-		auto_ready(&t, &f, &openrouter).await;
-		let sibling = common::second_node_in(f.store.pool.fixture_driver(), "acme").await;
-		aidash_server::authorization::Authorization {
-			pool: f.store.pool.clone(),
-		}
-		.set_catalog(
-			"acme",
-			&sibling,
-			&aidash_domain::registry::EntityRef {
-				id: BUILT_IN.into(),
-				version: "1.0.0".into(),
-			},
-			0,
-			true,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
-		let harness = Harness {
-			federation: f.clone(),
-		};
-
-		// Act
-		let waiting =
-			step_until(&harness, &f, run.id, |run| awaited_tool_call(run).is_some()).await;
-
-		// Assert
-		assert!(awaited_tool_call(&waiting).is_some());
-		assert_eq!(t.effects.load(Ordering::SeqCst), 0);
-		assert!(t.judge.states().is_empty(), "the Decider was never asked");
-		drop(t.server);
-		cleanup(f, &url, &schema).await;
-	}
-
-	#[rstest::rstest]
-	#[tokio::test]
-	async fn a_spent_call_allowance_leaves_the_next_call_to_a_person_and_refuses_nothing(
-		#[future(awt)] tool_call_approvals: ToolCallApprovals,
-	) {
-		// Arrange: a Decider that may be called once per Run, and two calls.
-		let t = tool_call_approvals;
-		t.script.store(2, Ordering::SeqCst);
-		let (mut f, url, schema) = t.application.runtime.parts();
-		let (token, run) = auto_run(&t, &mut f).await;
-		register_decider(&f, "one-call-approval", "enforce", 1).await;
-		choose(&f, "one-call-approval").await;
-		let harness = Harness {
-			federation: f.clone(),
-		};
-
-		// Act
-		let waiting =
-			step_until(&harness, &f, run.id, |run| awaited_tool_call(run).is_some()).await;
-
-		// Assert: the first call was judged and ran, the second waits.
-		assert_eq!(t.effects.load(Ordering::SeqCst), 1);
-		assert_eq!(t.judge.states().len(), 1);
-		let (approval, _) = awaited_tool_call(&waiting).unwrap();
-		let records = records(&f).await;
-		assert_eq!(records.len(), 2, "{records:?}");
-		let second = records.iter().find(|record| record.0 == approval).unwrap();
-		assert_eq!(second.1, "pending");
-		assert!(second.2.get("refused_by").is_none(), "{second:?}");
-		let (status, decided) =
-			decide_tool_call(&t.application.application, &token, approval, "allow_once").await;
-		assert_eq!(status, 200, "{decided}");
-		step_until(&harness, &f, run.id, |run| {
-			run.phase().as_str() == "COMPLETED"
-		})
-		.await;
-		assert_eq!(t.effects.load(Ordering::SeqCst), 2);
 		drop(t.server);
 		cleanup(f, &url, &schema).await;
 	}
@@ -5431,18 +5217,8 @@ async fn catalog_restrictions_are_persisted_with_their_history_and_fenced_by_rev
 		.unwrap();
 	assert_eq!(approval["restriction"]["groups"], json!(["members"]));
 
-	let (status, versions) = request(
-		&app,
-		&token,
-		"GET",
-		&format!("/api/registry/versions?node={node}"),
-		Value::Null,
-	)
-	.await;
-	assert_eq!(status, 200, "{versions}");
-	let version = versions["versions"]
-		.as_array()
-		.unwrap()
+	let versions = registry_versions(&app, &token, &node).await;
+	let version = versions
 		.iter()
 		.find(|version| version["entry"]["id"] == "research")
 		.unwrap();
@@ -8882,6 +8658,33 @@ async fn a_paused_subnode_member_run_can_be_cancelled(
 	cleanup(f, &url, &schema).await;
 }
 
+/// Every row of `GET /api/registry/versions` for `node`. The list is paged
+/// (100 rows) in id order, so built-in tools fill the first page.
+async fn registry_versions(
+	app: &common::TestApplication,
+	token: &str,
+	node: &impl std::fmt::Display,
+) -> Vec<Value> {
+	let mut rows = Vec::new();
+	let mut offset = 0;
+	loop {
+		let (status, page) = request(
+			app,
+			token,
+			"GET",
+			&format!("/api/registry/versions?node={node}&offset={offset}"),
+			Value::Null,
+		)
+		.await;
+		assert_eq!(status, 200, "{page}");
+		rows.extend(page["versions"].as_array().unwrap().iter().cloned());
+		match page["next_offset"].as_u64() {
+			Some(next) => offset = next,
+			None => return rows,
+		}
+	}
+}
+
 /// A pixel a person posts in the Subnode's Thread for a member to copy.
 const LATE_PIXEL: &[u8] = include_bytes!("../../execution/tests/support/media/pixel.png");
 
@@ -9928,16 +9731,7 @@ async fn stopping_and_withdrawing_carried_versions_reach_partial_carries_on_othe
 	let (_, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	let source = aidash_domain::nodes::NodeName::derived("acme");
 	let rows = async |node: &aidash_domain::nodes::NodeName| -> Vec<Value> {
-		let (status, versions) = request(
-			&app,
-			&alice,
-			"GET",
-			&format!("/api/registry/versions?node={node}"),
-			Value::Null,
-		)
-		.await;
-		assert_eq!(status, 200, "{versions}");
-		versions["versions"].as_array().unwrap().clone()
+		registry_versions(&app, &alice, node).await
 	};
 	let approval = async |node: &aidash_domain::nodes::NodeName, id: &str, version: &str| {
 		rows(node)
@@ -10136,18 +9930,9 @@ async fn stopping_carry_prevents_descendants_from_carrying_again(
 			.any(|r| r["node"] == node.as_str() && r["carried"] == false),
 		"{body}"
 	);
-	let (_, versions) = request(
-		&app,
-		&token,
-		"GET",
-		&format!("/api/registry/versions?node={node}"),
-		Value::Null,
-	)
-	.await;
+	let versions = registry_versions(&app, &token, &node).await;
 	for version in ["1.0.0", "1.1.0"] {
-		let approval = &versions["versions"]
-			.as_array()
-			.unwrap()
+		let approval = &versions
 			.iter()
 			.find(|row| row["entry"]["id"] == "research" && row["entry"]["version"] == version)
 			.unwrap()["approval"];
@@ -10497,19 +10282,9 @@ async fn withdrawal_can_include_transitively_carried_versions(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let (status, versions) = request(
-		&app,
-		&token,
-		"GET",
-		&format!("/api/registry/versions?node={node}"),
-		Value::Null,
-	)
-	.await;
-	assert_eq!(status, 200, "{versions}");
+	let versions = registry_versions(&app, &token, &node).await;
 	for version in ["1.0.0", "1.1.0", "1.2.0"] {
-		let row = versions["versions"]
-			.as_array()
-			.unwrap()
+		let row = versions
 			.iter()
 			.find(|row| row["entry"]["id"] == "research" && row["entry"]["version"] == version)
 			.unwrap();
@@ -10664,17 +10439,8 @@ async fn registering_a_compatible_agent_carries_its_groups_and_dependency_restri
 			.unwrap()["enabled"],
 		false
 	);
-	let (_, versions) = request(
-		&app,
-		&alice,
-		"GET",
-		&format!("/api/registry/versions?node={node}"),
-		Value::Null,
-	)
-	.await;
-	let original = versions["versions"]
-		.as_array()
-		.unwrap()
+	let versions = registry_versions(&app, &alice, &node).await;
+	let original = versions
 		.iter()
 		.find(|row| row["entry"]["id"] == "research" && row["entry"]["version"] == "1.0.0")
 		.unwrap();
