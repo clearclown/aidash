@@ -942,6 +942,8 @@ async fn execute(
 			&Query::update()
 				.table(Alias::new("memory_engine_jobs"))
 				.value(Alias::new("state"), "complete")
+				.value(Alias::new("last_error"), None::<String>)
+				.value(Alias::new("last_error_detail"), None::<String>)
 				.value(
 					Alias::new("dropped_facts"),
 					i32::try_from(dropped).unwrap_or(i32::MAX),
