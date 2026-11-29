@@ -100,6 +100,14 @@ pub(crate) async fn tool_entry(
 /// This path neither acquires Catalog Approval nor records an invocation/read
 /// grant; the decision gate must separately authorize every disclosure.
 async fn read_definition(access: &mut Access, reference: &EntityRef) -> Result<Entry> {
+	// Built-in Memory is composed by the Node, not stored as a Registry row
+	// (#1022), so the state preload never finds it and must not refuse it.
+	if let Some(entry) = aidash_domain::registry::bindings::memory_defaults::definition(
+		&reference.id,
+		&reference.version,
+	)? {
+		return Ok(entry);
+	}
 	if let Some(entry) = access.state_definition(reference) {
 		return entry;
 	}
