@@ -311,17 +311,18 @@ pub fn check_creation(
 	Ok(())
 }
 
-/// The policy every Tenant created through Aidash starts with. Its Tenant
-/// Creator, if any, is the subject `owner` in `administrators`, which may do
-/// everything; both groups are Assignable, so Tenant Administrators can
-/// appoint each other and add members without a Deployment Administrator.
-pub fn initial_policy(tenant: &str, creator: bool) -> Result<PolicyBundle> {
-	identifier(tenant)?;
-	let assignable = || Group {
+/// A group Tenant Administrators may place subjects in, with no roles.
+fn assignable() -> Group {
+	Group {
 		roles: BTreeSet::new(),
 		assignable: true,
-	};
-	let group_policy = |id: &str, group: &str, actions: BTreeSet<String>| Policy {
+	}
+}
+
+/// An unconditional allow of `actions` on every resource to the members of
+/// `group`.
+fn group_policy(id: &str, group: &str, actions: BTreeSet<String>) -> Policy {
+	Policy {
 		id: id.into(),
 		effect: Effect::Allow,
 		subjects: SubjectSelector {
@@ -334,7 +335,15 @@ pub fn initial_policy(tenant: &str, creator: bool) -> Result<PolicyBundle> {
 			ids: BTreeSet::new(),
 		},
 		condition: None,
-	};
+	}
+}
+
+/// The policy every Tenant created through Aidash starts with. Its Tenant
+/// Creator, if any, is the subject `owner` in `administrators`, which may do
+/// everything; both groups are Assignable, so Tenant Administrators can
+/// appoint each other and add members without a Deployment Administrator.
+pub fn initial_policy(tenant: &str, creator: bool) -> Result<PolicyBundle> {
+	identifier(tenant)?;
 	let bundle = PolicyBundle {
 		tenant: tenant.into(),
 		subjects: if creator {
@@ -449,6 +458,80 @@ pub fn has_unconditional_administrator<'a>(
 				.allowed
 		})
 	})
+}
+
+/// Whether some group of `bundle` gives a user subject that belongs to it
+/// alone every administration action, judged as conservatively as
+/// [`has_unconditional_administrator`]. Approvals place new people only in
+/// groups, so without such a group no approval can make anyone a Tenant
+/// Administrator (#1170).
+pub fn has_administrator_group(bundle: &PolicyBundle) -> bool {
+	let probe = (0..)
+		.map(|n| format!("administrator-group-probe-{n}"))
+		.find(|name| !bundle.subjects.contains_key(name))
+		.expect("a policy holds finitely many subjects");
+	bundle.groups.keys().any(|group| {
+		let mut candidate = bundle.clone();
+		candidate.subjects.insert(
+			probe.clone(),
+			Subject {
+				kind: SubjectKind::User,
+				node: None,
+				groups: [group.clone()].into(),
+				roles: BTreeSet::new(),
+				attributes: json!({}),
+				enabled: true,
+				delegated_by: None,
+			},
+		);
+		has_unconditional_administrator(&candidate, [probe.as_str()])
+	})
+}
+
+/// Makes the subject Bootstrap chose a Tenant Administrator (#966, #1170):
+/// restores the Assignable Group [`ADMINISTRATORS`] when a policy replacement
+/// dropped it, adds a [`BootstrapSubject::New`] subject to it, and, when the
+/// subject still lacks an administration action, allows the group every
+/// action under the first free policy id of `administrators`,
+/// `administrators-2`, and so on. A deny is the Tenant's own choice and is
+/// never removed, so a subject it still blocks is refused with
+/// [`Error::Conflict`]. Returns whether `bundle` changed.
+pub fn make_bootstrap_administrator(
+	bundle: &mut PolicyBundle,
+	chosen: &BootstrapSubject,
+) -> Result<bool> {
+	let mut changed = false;
+	if !bundle.groups.contains_key(ADMINISTRATORS) {
+		bundle
+			.groups
+			.insert(ADMINISTRATORS.to_owned(), assignable());
+		changed = true;
+	}
+	if let BootstrapSubject::New(name) = chosen {
+		administration::add_bootstrap_administrator(bundle, name)?;
+		changed = true;
+	}
+	let subject = chosen.name();
+	if !has_unconditional_administrator(bundle, [subject]) {
+		let id = std::iter::once(ADMINISTRATORS.to_owned())
+			.chain((2..).map(|n| format!("{ADMINISTRATORS}-{n}")))
+			.find(|id| bundle.policies.iter().all(|policy| &policy.id != id))
+			.expect("a policy holds finitely many policies");
+		bundle
+			.policies
+			.push(group_policy(&id, ADMINISTRATORS, ["*".to_owned()].into()));
+		changed = true;
+		if !has_unconditional_administrator(bundle, [subject]) {
+			return Err(Error::Conflict(format!(
+				"the Tenant's policy denies subject {subject:?} an administration action; \
+				 remove that deny or replace the policy to make it a Tenant Administrator"
+			)));
+		}
+	}
+	if changed {
+		bundle.validate()?;
+	}
+	Ok(changed)
 }
 
 /// The base name of the subject Bootstrap makes an address the Tenant

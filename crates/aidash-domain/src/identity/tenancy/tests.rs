@@ -597,3 +597,150 @@ fn an_unusable_subject_is_skipped_for_the_next_free_name(#[case] spoil: fn(&mut 
 		BootstrapSubject::New(format!("{HOST_ADMINISTRATOR}-2"))
 	);
 }
+
+/// The bundle an integration writes when it keeps only its own subjects
+/// (#1170): the Initial Policy without `administrators` and what allows it.
+fn without_administrators(creator: bool) -> PolicyBundle {
+	let mut bundle = initial_policy("t", creator).unwrap();
+	bundle.subjects.remove(OWNER);
+	bundle.groups.remove(ADMINISTRATORS);
+	bundle.policies.retain(|policy| policy.id != ADMINISTRATORS);
+	bundle.validate().unwrap();
+	bundle
+}
+
+/// A deny of `policy.update` to everyone in `administrators`.
+fn deny_policy_update() -> Policy {
+	Policy {
+		id: "no-policy-writers".into(),
+		effect: Effect::Deny,
+		subjects: SubjectSelector {
+			groups: [ADMINISTRATORS.to_owned()].into(),
+			..Default::default()
+		},
+		actions: ["policy.update".to_owned()].into(),
+		resources: ResourceSelector {
+			kinds: ["*".into()].into(),
+			ids: BTreeSet::new(),
+		},
+		condition: None,
+	}
+}
+
+#[test]
+fn the_initial_policy_has_an_administrator_group() {
+	assert!(has_administrator_group(
+		&initial_policy("t", false).unwrap()
+	));
+}
+
+#[rstest]
+#[case::group_dropped(|b: &mut PolicyBundle| {
+	b.subjects.remove(OWNER);
+	b.groups.remove(ADMINISTRATORS);
+	b.policies.retain(|p| p.id != ADMINISTRATORS);
+})]
+#[case::allow_dropped(|b: &mut PolicyBundle| b.policies.retain(|p| p.id != ADMINISTRATORS))]
+#[case::denied(|b: &mut PolicyBundle| b.policies.push(deny_policy_update()))]
+#[case::conditional(|b: &mut PolicyBundle| {
+	let allow = b.policies.iter_mut().find(|p| p.id == ADMINISTRATORS).unwrap();
+	allow.condition = Some(
+		serde_json::from_value(json!({
+		"op":"eq","left":{"source":"environment","path":"/transport"},
+		"right":{"source":"literal","value":"api"}}))
+		.unwrap(),
+	);
+})]
+fn a_policy_without_an_unconditional_administrator_group_is_flagged(
+	#[case] spoil: fn(&mut PolicyBundle),
+) {
+	let mut bundle = initial_policy("t", true).unwrap();
+	spoil(&mut bundle);
+	assert!(!has_administrator_group(&bundle));
+}
+
+#[test]
+fn an_administrator_subject_outside_every_group_does_not_count_as_a_group() {
+	let mut bundle = without_administrators(false);
+	administration::add_user_subject(&mut bundle, "root", &BTreeSet::new()).unwrap();
+	bundle.policies.push(Policy {
+		id: "root-administers".into(),
+		effect: Effect::Allow,
+		subjects: SubjectSelector {
+			ids: ["root".into()].into(),
+			..Default::default()
+		},
+		actions: ["*".to_owned()].into(),
+		resources: ResourceSelector {
+			kinds: ["*".into()].into(),
+			ids: BTreeSet::new(),
+		},
+		condition: None,
+	});
+	assert!(has_unconditional_administrator(&bundle, ["root"]));
+	assert!(!has_administrator_group(&bundle));
+}
+
+#[test]
+fn bootstrap_leaves_a_working_policy_unchanged() {
+	let mut bundle = initial_policy("t", true).unwrap();
+	let before = bundle.clone();
+	let chosen = BootstrapSubject::Existing(OWNER.to_owned());
+	assert!(!make_bootstrap_administrator(&mut bundle, &chosen).unwrap());
+	assert_eq!(
+		serde_json::to_value(&bundle).unwrap(),
+		serde_json::to_value(&before).unwrap()
+	);
+}
+
+#[test]
+fn bootstrap_restores_a_dropped_administrators_group() {
+	let mut bundle = without_administrators(false);
+	let chosen = bootstrap_subject(&bundle, None, &BTreeSet::new());
+	assert_eq!(chosen, BootstrapSubject::New(OWNER.to_owned()));
+	assert!(make_bootstrap_administrator(&mut bundle, &chosen).unwrap());
+	assert!(bundle.groups[ADMINISTRATORS].assignable);
+	assert!(bundle.policies.iter().any(|p| p.id == ADMINISTRATORS));
+	assert!(has_unconditional_administrator(&bundle, [OWNER]));
+	assert!(has_administrator_group(&bundle));
+}
+
+#[test]
+fn bootstrap_does_not_restore_members() {
+	let mut bundle = without_administrators(false);
+	bundle.groups.remove(MEMBERS);
+	bundle
+		.policies
+		.retain(|p| p.id != MEMBERS && p.id != MEMBER_TOOL_APPROVAL);
+	bundle.validate().unwrap();
+	let chosen = bootstrap_subject(&bundle, None, &BTreeSet::new());
+	make_bootstrap_administrator(&mut bundle, &chosen).unwrap();
+	assert!(!bundle.groups.contains_key(MEMBERS));
+}
+
+#[test]
+fn bootstrap_allows_a_kept_group_under_the_next_free_policy_id() {
+	let mut bundle = initial_policy("t", true).unwrap();
+	// The group survived, but the policy named `administrators` now grants
+	// something else.
+	let allow = bundle
+		.policies
+		.iter_mut()
+		.find(|p| p.id == ADMINISTRATORS)
+		.unwrap();
+	allow.actions = ["tenant.update".to_owned()].into();
+	let chosen = BootstrapSubject::Existing(OWNER.to_owned());
+	assert!(!has_unconditional_administrator(&bundle, [OWNER]));
+	assert!(make_bootstrap_administrator(&mut bundle, &chosen).unwrap());
+	assert!(bundle.policies.iter().any(|p| p.id == "administrators-2"));
+	assert!(has_unconditional_administrator(&bundle, [OWNER]));
+}
+
+#[test]
+fn bootstrap_never_removes_a_deny() {
+	let mut bundle = initial_policy("t", true).unwrap();
+	bundle.policies.push(deny_policy_update());
+	let chosen = BootstrapSubject::Existing(OWNER.to_owned());
+	let error = make_bootstrap_administrator(&mut bundle, &chosen).unwrap_err();
+	assert!(matches!(error, Error::Conflict(reason) if reason.contains("denies")));
+}

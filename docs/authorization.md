@@ -116,6 +116,8 @@ A Tenant created through Aidash starts with two Assignable Groups: `administrato
 
 Subjects created, memberships changed and policies replaced by a Tenant Administrator advance the policy revision with the actor `oidc:<identity id>` and the Mapping it acted through (`actor_mapping_id`). A browser Deployment Administrator's replacement records `deployment_administrator:oidc:<identity id>`. A Deployment Administrator replacing the policy at an older `expected_revision` receives 409 and must reload.
 
+A successful replacement, by a Tenant Administrator or a Deployment Administrator, answers with `warnings`, which is empty when nothing is wrong. Warnings never refuse the replacement: they report what the saved policy makes impossible. `no_administrator_group` means that no group gives a user subject that belongs to it alone every administration action, judged as conservatively as the check above. Approvals place new people only in groups, so no approval can then make anyone a Tenant Administrator, and a Deployment Administrator's approval naming a group the policy lacks is refused. The dashboard's policy editor shows the warnings after saving (#1170).
+
 | Method | Path                                               | Body                                                                                                       |
 | ------ | -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | GET    | `/api/tenants/{tenant}/administration`             | Returns the permitted `actions`; for a Tenant Administrator also `assignable_groups` and `policy_revision` |
@@ -179,6 +181,16 @@ subjects skip names recorded in earlier policy revisions. A rerun keeps its
 reserved subject while it stays usable. The Deployment Administrator grant is
 made even when the Tenant cannot be recovered, for example because it is
 deleted; the command then reports the Tenant's refusal and exits non-zero (#966).
+
+A whole-policy replacement may drop `administrators`, or the policy that allows
+it, from a Tenant's Initial Policy. Bootstrap then puts back what its subject
+needs before reserving the address: the Assignable Group `administrators` when it
+is missing, and, when the subject still lacks an administration action, a policy
+allowing `administrators` every action, under the first free id of
+`administrators`, `administrators-2` and so on. It does not put back `members`.
+It never removes a deny: when one still keeps the subject from an administration
+action, the Tenant is refused with that reason and the Deployment Administrator
+grant is still made (#1170).
 
 Every Tenant starts with one default Node, labelled `Default`, which
 `tenants::create` writes with the root record for every creator, Personal Tenants
