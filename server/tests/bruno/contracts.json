@@ -5185,10 +5185,37 @@
               "revision": {
                 "format": "int64",
                 "type": "integer"
+              },
+              "warnings": {
+                "items": {
+                  "$ref": "#/components/schemas/PolicyWarning"
+                },
+                "type": "array"
               }
             },
-            "required": ["revision", "bundle", "pending_transactions"],
+            "required": [
+              "revision",
+              "bundle",
+              "pending_transactions",
+              "warnings"
+            ],
             "type": "object"
+          },
+          "PolicyWarning": {
+            "properties": {
+              "code": {
+                "$ref": "#/components/schemas/PolicyWarningCode"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": ["code", "message"],
+            "type": "object"
+          },
+          "PolicyWarningCode": {
+            "enum": ["no_administrator_group"],
+            "type": "string"
           },
           "ResourceSelector": {
             "additionalProperties": false,
@@ -5620,10 +5647,37 @@
               "revision": {
                 "format": "int64",
                 "type": "integer"
+              },
+              "warnings": {
+                "items": {
+                  "$ref": "#/components/schemas/PolicyWarning"
+                },
+                "type": "array"
               }
             },
-            "required": ["revision", "bundle", "pending_transactions"],
+            "required": [
+              "revision",
+              "bundle",
+              "pending_transactions",
+              "warnings"
+            ],
             "type": "object"
+          },
+          "PolicyWarning": {
+            "properties": {
+              "code": {
+                "$ref": "#/components/schemas/PolicyWarningCode"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": ["code", "message"],
+            "type": "object"
+          },
+          "PolicyWarningCode": {
+            "enum": ["no_administrator_group"],
+            "type": "string"
           },
           "ResourceSelector": {
             "additionalProperties": false,

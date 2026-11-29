@@ -235,11 +235,12 @@ pub(crate) struct PolicyWarning {
 	pub(crate) message: String,
 }
 
+/// `no_administrator_group`: no group gives its members every Tenant
+/// administration action, so no approval can make anyone a Tenant
+/// Administrator.
 #[derive(serde::Serialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum PolicyWarningCode {
-	/// No group gives its members every Tenant administration action, so no
-	/// approval can make anyone a Tenant Administrator.
 	NoAdministratorGroup,
 }
 
