@@ -505,14 +505,28 @@ async fn source_versions_offer_reference_revocation_without_auditing_the_hint(
 			json!([{ "reference_id": id, "path": "plan.md", "may_revoke": true, "revision": reference["revision"] }]),
 		),
 	] {
-		let (status, page) = request(&c.app, token, "GET", &versions, Value::Null).await;
-		assert_eq!(status, 200, "{page}");
-		let source = page["versions"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.find(|row| row["entry"]["id"] == source_id)
-			.unwrap();
+		// Built-in definitions fill the first page, so follow `next_offset`.
+		let mut offset = Some(0);
+		let mut source = None;
+		while let (None, Some(at)) = (&source, offset) {
+			let (status, page) = request(
+				&c.app,
+				token,
+				"GET",
+				&format!("{versions}&offset={at}"),
+				Value::Null,
+			)
+			.await;
+			assert_eq!(status, 200, "{page}");
+			source = page["versions"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.find(|row| row["entry"]["id"] == source_id)
+				.cloned();
+			offset = page["next_offset"].as_u64();
+		}
+		let source = source.expect("the Source is listed");
 		assert_eq!(source["reference_revocations"], expected);
 		let (status, scoped) = request(&c.app, token, "GET", &hints, Value::Null).await;
 		assert_eq!(status, 200, "{scoped}");

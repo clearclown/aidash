@@ -1469,11 +1469,25 @@ async fn native_remote_fixture(
 			.await
 			.unwrap();
 		}
-		let (status, body) = request(aa, &common::tenant_token(&a.store, "acme").await, "POST", &format!("/api/threads/{thread}/semantic/index"), json!({"expected_revision":0,"spec":{
+		// Thread indexes take the Tenant embedding over HTTP; this fixture pins
+		// its own model through the service, as the semantic tests do.
+		let actor = aidash_server::authorization::Authorization {
+			pool: a.store.pool.clone(),
+		}
+		.authenticate(&common::tenant_token(&a.store, "acme").await)
+		.await
+		.unwrap();
+		let configured = aidash_server::semantic::service::configure(
+			&a.store,
+			&actor,
+			thread,
+			serde_json::from_value(json!({"expected_revision":0,"spec":{
 			"embedding":embedding["config"],"vector":{"provider":"postgres","endpoint":"local","credential_env":null},
 			"enabled":true,"auto_context":false,"max_sources":100,"max_results":10,"max_result_tokens":32768,"max_input_bytes":32768
-		}})).await;
-		assert_eq!(status, 200, "{body}");
+		}})).unwrap(),
+		)
+		.await;
+		assert!(configured.is_ok(), "{configured:?}");
 	}
 	if !large_journal {
 		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -1550,11 +1564,25 @@ async fn configure_semantic(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let (status, body) = request(app, &common::tenant_token(&a.store, "acme").await, "POST", &format!("/api/threads/{thread}/semantic/index"), json!({"expected_revision":0,"spec":{
+	// Thread indexes take the Tenant embedding over HTTP; this fixture pins
+	// its own model through the service, as the semantic tests do.
+	let actor = aidash_server::authorization::Authorization {
+		pool: a.store.pool.clone(),
+	}
+	.authenticate(&common::tenant_token(&a.store, "acme").await)
+	.await
+	.unwrap();
+	let configured = aidash_server::semantic::service::configure(
+		&a.store,
+		&actor,
+		thread,
+		serde_json::from_value(json!({"expected_revision":0,"spec":{
 		"embedding":embedding,"vector":{"provider":"postgres","endpoint":"local","credential_env":null},
 		"enabled":true,"auto_context":!native,"max_sources":100,"max_results":10,"max_result_tokens":if native {32768} else {4096},"max_input_bytes":32768
-	}})).await;
-	assert_eq!(status, 200, "{body}");
+	}})).unwrap(),
+	)
+	.await;
+	assert!(configured.is_ok(), "{configured:?}");
 
 	let mut first = Uuid::nil();
 	// Every canonical bank requires an enabled index, including paged journals.
@@ -7204,7 +7232,10 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 	let index_path = format!("/api/threads/{}/semantic/index", task.thread_id);
 	let (status, index) = request(&p.aa, &p.token, "GET", &index_path, Value::Null).await;
 	assert_eq!(status, 200, "{index}");
-	let update = json!({"expected_revision":index["revision"],"spec":index["spec"]});
+	// The HTTP route takes the Thread options; the model is the Tenant's.
+	let mut options = index["spec"].clone();
+	options.as_object_mut().unwrap().remove("embedding");
+	let update = json!({"expected_revision":index["revision"],"spec":options});
 	let (status, refused) = request(
 		&p.aa,
 		&p.a.config.api_token,

@@ -1191,7 +1191,7 @@ async fn sibling_reads(
 	.unwrap();
 	sqlx::query("INSERT INTO memory_units (id,tenant,bank_id,revision,text,kind,learning,verification,entities,evidence,links,learned_at,updated_at,deleted,stale) VALUES ($1,$2,$3,1,'target knowledge','world','fact','supported','[]','[]','[]',clock_timestamp(),clock_timestamp(),false,false)").bind(unit).bind(tenant).bind(bank).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
 	let path = format!("/api/threads/{target_thread}/semantic");
-	let spec = json!({"embedding":{"provider":"openai","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256});
+	let spec = json!({"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256});
 	// Semantic indexes are Tenant content (#484): a Tenant member writes them.
 	let (status, index) = d
 		.as_person(

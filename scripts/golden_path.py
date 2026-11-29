@@ -1083,7 +1083,7 @@ def main():
             node = node_a if base == base_a else node_b
             register(base, [
                 entity("tool", tool_id, tool_descriptor(node, tool_config)),
-                entity("agent", agent_id, {"model": {"id": "fixture-model", "version": "1.0.0"}, "instructions": "Verify the registered plugin, then return its result.", "bindings": [tool_binding(node, tool_id)], "remove_default": [], "max_steps": 32}),
+                entity("agent", agent_id, {"model": {"id": "fixture-model", "version": "1.0.0"}, "instructions": "Verify the registered plugin, then return its result.", "bindings": [tool_binding(node, tool_id)], "remove_default": []}),
             ])
             plugin_conversation = api_request(base, "/api/threads", {"title": agent_id, "request": "Execute the configured plugin", "target": {"id": agent_id, "version": "1.0.0"}, "target_kind": "agent"}, token=tokens[base])
             plugin_thread = plugin_conversation["id"]

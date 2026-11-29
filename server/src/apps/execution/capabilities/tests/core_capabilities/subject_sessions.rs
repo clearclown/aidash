@@ -171,7 +171,7 @@ async fn inherited_child_admission_waits_for_deletion_and_rechecks_tombstone(
 	let app = f.c.app.clone();
 	let token = f.c.token.clone();
 	let path = format!("/api/threads/{}/delete", f.thread);
-	let input = json!({"idempotency_key":Uuid::new_v4(),"files":[{"area_id":f.areas[0]["id"],"expected_revision":f.areas[0]["revision"],"choice":"keep"}]});
+	let input = json!({"idempotency_key":Uuid::new_v4()});
 	let deleting = tokio::spawn(async move { common::post(&app, &token, &path, input).await });
 	let delete_pid = super::lifecycle_tests::wait_for_blocked_connection(
 		f.c.f.store.pool.fixture_driver(),

@@ -1177,10 +1177,10 @@ async fn stopped_uncertain_output_without_an_ack_flag_is_adopted_and_acknowledge
 		assert_eq!(result["error"], "sandbox lost");
 		if result["runner_acknowledged"] == true {
 			let output = &result["stopped_output"];
-			for (file, bytes) in [
-				(&output["files"][0], b"new".as_slice()),
-				(&output["output_file"], b"recovered partial".as_slice()),
-			] {
+			// Only the logs are kept; files left in the Execution Pod stay in
+			// its Scratch Space (#1020).
+			assert!(output.get("files").is_none(), "{output}");
+			for (file, bytes) in [(&output["output_file"], b"recovered partial".as_slice())] {
 				let digest = file["digest"].as_str().unwrap();
 				assert_eq!(digest, aidash_server::capabilities::objects::digest(bytes));
 				let blob = c
@@ -1295,15 +1295,21 @@ async fn node_deletion_retries_original_terminal_writer_without_rewriting_output
 				receiver,
 			)),
 		};
-		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
-		loop {
-			let reads = requests
+		// The saved logs exceed the constrained quota, so each attempt reads the
+		// stopped output again instead of acknowledging it.
+		let operation = format!("/v1/operations/{id}");
+		let reads = || {
+			requests
 				.lock()
 				.unwrap()
 				.iter()
-				.filter(|r| r["path"].as_str().is_some_and(|p| p.contains("/files/")))
-				.count();
-			if reads >= 2 {
+				.filter(|r| r["path"] == operation)
+				.count()
+		};
+		let before = reads();
+		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
+		loop {
+			if reads() >= before + 2 {
 				break;
 			}
 			assert!(

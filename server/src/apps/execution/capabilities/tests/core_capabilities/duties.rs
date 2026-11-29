@@ -298,26 +298,13 @@ async fn a_duty_works_in_its_own_thread_and_stops_when_it_is_deleted(
 			.await
 			.unwrap();
 	assert_eq!(threads, vec![own, own]);
-	// The Tasks left Working Areas in the Thread; the person keeps them.
-	let areas: Vec<(Uuid, i64)> =
-		sqlx::query_as("SELECT id, revision FROM core_execution_scopes WHERE thread_id = $1")
-			.bind(own)
-			.fetch_all(c.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
-	let files: Vec<Value> = areas
-		.iter()
-		.map(
-			|(area, revision)| json!({"area_id": area, "expected_revision": revision, "choice": "keep"}),
-		)
-		.collect();
 	// Act
 	let (status, deleted) = request(
 		&c.app,
 		&c.token,
 		"POST",
 		&format!("/api/threads/{own}/delete"),
-		json!({"idempotency_key": Uuid::new_v4(), "files": files}),
+		json!({"idempotency_key": Uuid::new_v4()}),
 	)
 	.await;
 	// Assert
@@ -2171,23 +2158,11 @@ async fn a_successor_takes_over_the_dutys_thread_and_its_bookings_go(
 		.send("GET", &format!("/api/threads/{own}"), Value::Null)
 		.await;
 	assert_ne!(status, 200, "alice no longer owns the Duty's Thread");
-	let areas: Vec<(Uuid, i64)> =
-		sqlx::query_as("SELECT id, revision FROM core_execution_scopes WHERE thread_id = $1")
-			.bind(own)
-			.fetch_all(driver)
-			.await
-			.unwrap();
-	let files: Vec<Value> = areas
-		.iter()
-		.map(
-			|(area, revision)| json!({"area_id": area, "expected_revision": revision, "choice": "keep"}),
-		)
-		.collect();
 	let (status, deleted) = bob
 		.send(
 			"POST",
 			&format!("/api/threads/{own}/delete"),
-			json!({"idempotency_key": Uuid::new_v4(), "files": files}),
+			json!({"idempotency_key": Uuid::new_v4()}),
 		)
 		.await;
 	assert_eq!(status, 200, "{deleted}");
@@ -2282,15 +2257,13 @@ async fn recovery_checks_permissions_on_the_replacements_duty_id(
 	c.close().await;
 }
 
-/// A deleted Thread can only be replaced in an admissible Scratch Space.
+/// A deleted Thread is replaced in the Node's default Scratch Space (ADR
+/// 0162), and only while that space is still admissible: a withdrawn image
+/// approval refuses the replacement and keeps the Duty paused.
 #[rstest::rstest]
-#[case::image_approval_withdrawn(false, "execution policy")]
-#[case::concurrent_deletion(true, "can no longer be used")]
 #[tokio::test]
-async fn recovery_refuses_an_unusable_scratch_space(
+async fn recovery_refuses_a_default_scratch_space_whose_image_was_withdrawn(
 	#[future] capability_fixture: CoreFixture,
-	#[case] deleting: bool,
-	#[case] reason: &str,
 ) {
 	let c = capability_fixture.await;
 	let duty = register(&c, thread(&c).await, definition("Weekly review", 604_800)).await;
@@ -2309,66 +2282,52 @@ async fn recovery_refuses_an_unusable_scratch_space(
 		.execute(driver)
 		.await
 		.unwrap();
-
-	let path = format!("/api/duties/{id}/resume");
-	let resume = request(&c.app, &c.token, "POST", &path, Value::Null);
-	let (status, refused) = if deleting {
-		// Hold the tombstone uncommitted so an unlocked read sees an active
-		// Space. Updating its state takes the same row lock as deletion.
-		let mut deletion = driver.begin().await.unwrap();
-		sqlx::query("UPDATE scratch_spaces SET state = 'cleared' WHERE id = $1")
-			.bind(space)
-			.execute(&mut *deletion)
-			.await
-			.unwrap();
-		let blocker = sqlx::query_scalar("SELECT pg_backend_pid()")
-			.fetch_one(&mut *deletion)
-			.await
-			.unwrap();
-		tokio::pin!(resume);
-		tokio::select! {
-			result = &mut resume => panic!("resume completed before deletion committed: {result:?}"),
-			_ = super::lifecycle_tests::wait_for_blocked_connection(driver, blocker) => {}
-		}
-		deletion.commit().await.unwrap();
-		resume.await
-	} else {
-		// The Space retains a pinned image that is absent from the operator's
-		// current allowlist, just as it would after an approval is withdrawn.
-		let image = format!("registry.example.invalid/retired@sha256:{}", "a".repeat(64));
-		sqlx::query(
-			"UPDATE scratch_space_settings \
-			 SET settings = jsonb_set(settings, '{execution_image}', to_jsonb($2::text)) \
-			 WHERE space_id = $1",
-		)
-		.bind(space)
-		.bind(image)
-		.execute(driver)
-		.await
-		.unwrap();
-		resume.await
-	};
-	assert_eq!(status, 400, "{refused}");
-	assert!(refused.to_string().contains(reason), "{refused}");
-	assert_eq!(halt(&c, id).await.as_deref(), Some("paused"));
-	assert_eq!(duty_thread(&c, id).await, own);
-	let live_threads: i64 = sqlx::query_scalar(
-		"SELECT count(*) FROM threads WHERE scratch_space_id = $1 AND deleted_at IS NULL",
+	// The Space retains a pinned image that is absent from the operator's
+	// current allowlist, just as it would after an approval is withdrawn.
+	let image = format!("registry.example.invalid/retired@sha256:{}", "a".repeat(64));
+	sqlx::query(
+		"UPDATE scratch_space_settings \
+		 SET settings = jsonb_set(settings, '{execution_image}', to_jsonb($2::text)) \
+		 WHERE space_id = $1",
 	)
 	.bind(space)
-	.fetch_one(driver)
+	.bind(image)
+	.execute(driver)
 	.await
 	.unwrap();
-	assert_eq!(live_threads, 1, "only the origin Thread remains live");
+	let live_threads = || {
+		sqlx::query_scalar::<_, i64>(
+			"SELECT count(*) FROM threads WHERE scratch_space_id = $1 AND deleted_at IS NULL",
+		)
+		.bind(space)
+		.fetch_one(driver)
+	};
+	let before = live_threads().await.unwrap();
+
+	let path = format!("/api/duties/{id}/resume");
+	let (status, refused) = request(&c.app, &c.token, "POST", &path, Value::Null).await;
+
+	assert_eq!(status, 400, "{refused}");
+	assert!(
+		refused.to_string().contains("execution policy"),
+		"{refused}"
+	);
+	assert_eq!(halt(&c, id).await.as_deref(), Some("paused"));
+	assert_eq!(duty_thread(&c, id).await, own);
+	assert_eq!(
+		live_threads().await.unwrap(),
+		before,
+		"no replacement Thread"
+	);
 	c.close().await;
 }
 
-/// Taking a Duty over grants no right to the Scratch Space its deleted
-/// Thread was in: a successor who cannot use it is refused a new Thread
-/// there and keeps the Duty paused (#991, ADR 0145).
+/// Taking a Duty over grants no right to a named Scratch Space, but its
+/// deleted Thread is replaced in the Node's default space, which everyone
+/// who may give the Node work may use (ADR 0145, ADR 0162).
 #[rstest::rstest]
 #[tokio::test]
-async fn a_successor_outside_the_scratch_space_gets_no_new_thread_there(
+async fn a_successor_gets_the_new_thread_in_the_nodes_default_scratch_space(
 	#[future] capability_fixture: CoreFixture,
 ) {
 	// Arrange: alice's Duty lost its Thread and its Requester; bob is named.
@@ -2379,11 +2338,13 @@ async fn a_successor_outside_the_scratch_space_gets_no_new_thread_there(
 	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
 	let own = duty_thread(&c, id).await;
 	let driver = c.f.store.pool.fixture_driver();
-	sqlx::query("UPDATE threads SET deleted_at = now() WHERE id = $1")
-		.bind(own)
-		.execute(driver)
-		.await
-		.unwrap();
+	let space: Uuid = sqlx::query_scalar(
+		"UPDATE threads SET deleted_at = now() WHERE id = $1 RETURNING scratch_space_id",
+	)
+	.bind(own)
+	.fetch_one(driver)
+	.await
+	.unwrap();
 	sqlx::query(
 		"UPDATE duties SET halt = 'requester_left', halted_at = now(), successor = 'bob' WHERE id = $1",
 	)
@@ -2398,14 +2359,34 @@ async fn a_successor_outside_the_scratch_space_gets_no_new_thread_there(
 		.await;
 	assert_eq!(status, 200, "{taken}");
 	assert_eq!(taken["thread_deleted"], true, "{taken}");
-	let (status, refused) = bob
-		.send("POST", &format!("/api/duties/{id}/resume"), Value::Null)
-		.await;
-	// Assert
-	assert_ne!(status, 200, "{refused}");
-	assert!(refused.to_string().contains("you cannot use"), "{refused}");
+	// Taking over grants no use of the Node: without it the replacement is
+	// refused and the Duty stays paused (#991).
+	let mut policy = c.policy.clone();
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id": "bob-may-not-use-the-node", "effect": "deny",
+		"subjects": {"ids": ["bob"]}, "actions": ["node.use", "node.administer"],
+		"resources": {"kinds": ["node"]},
+	}));
+	common::replace_policy(&c.f.store, "acme", policy).await;
+	let resume = format!("/api/duties/{id}/resume");
+	let (status, refused) = bob.send("POST", &resume, Value::Null).await;
+	assert_eq!(status, 400, "{refused}");
+	assert!(refused.to_string().contains("Node access"), "{refused}");
 	assert_eq!(halt(&c, id).await.as_deref(), Some("paused"));
 	assert_eq!(duty_thread(&c, id).await, own);
+	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
+	let (status, resumed) = bob.send("POST", &resume, Value::Null).await;
+	// Assert
+	assert_eq!(status, 200, "{resumed}");
+	let replacement = duty_thread(&c, id).await;
+	assert_ne!(replacement, own);
+	let replacement_space: Uuid =
+		sqlx::query_scalar("SELECT scratch_space_id FROM threads WHERE id = $1")
+			.bind(replacement)
+			.fetch_one(driver)
+			.await
+			.unwrap();
+	assert_eq!(replacement_space, space, "the Node's default Scratch Space");
 	c.close().await;
 }
 

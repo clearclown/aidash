@@ -604,9 +604,11 @@ async fn person_only_actions_reject_agent_tokens_even_with_explicit_grants_and_d
 	};
 	let bundle = serde_json::from_value(json!({"tenant":"acme","subjects":{"agent":{"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")},"reader":{"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")},"person":{"kind":"user"},"admin":{"kind":"user"}},"policies":[
         {"id":"explicit-agent","effect":"allow","subjects":{"ids":["agent"]},"actions":["*"],"resources":{"kinds":["*"]}},
-        {"id":"thread-admin","effect":"allow","subjects":{"ids":["admin"]},"actions":["thread.read","thread.update","run.read","memory.read","memory.pin","memory.reactivate","registry.read"],"resources":{"kinds":["*"]}},
+        {"id":"thread-admin","effect":"allow","subjects":{"ids":["admin"]},"actions":["thread.read","thread.update","run.read","task.read","file.read","human.read","memory.read","memory.pin","memory.reactivate","registry.read"],"resources":{"kinds":["*"]}},
         {"id":"default-read","effect":"allow","subjects":{"ids":["reader","person"]},"actions":["thread.read","memory.read","memory.pin","memory.reactivate","registry.read"],"resources":{"kinds":["*"]}}
     ]})).unwrap();
+	// Built-in Memory facts carry Journal provenance, so controlling one also
+	// needs the authority to read the Run that recorded it.
 	authorization
 		.replace("acme", 1, bundle, "deployment_administrator")
 		.await

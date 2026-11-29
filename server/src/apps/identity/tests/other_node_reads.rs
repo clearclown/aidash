@@ -270,8 +270,22 @@ async fn world(provider: Provider) -> World {
 		let (status, body) = request(&app, &token, "POST", "/api/authorization/acme/catalog", json!({"node":NodeName::derived("acme"),"entry":{"id":"home-embedding","version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
 		assert_eq!(status, 200, "{body}");
 		let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
-		let (status, body) = request(&app, &common::tenant_token(&f.store, "acme").await, "POST", &format!("/api/threads/{thread}/semantic/index"), json!({"expected_revision":0,"spec":{"embedding":embedding,"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":true,"max_sources":100,"max_results":10,"max_result_tokens":4096,"max_input_bytes":32768}})).await;
-		assert_eq!(status, 200, "{body}");
+		// Thread indexes take the Tenant embedding over HTTP; this fixture pins
+		// its own model through the service, as the semantic tests do.
+		let actor = aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.authenticate(&common::tenant_token(&f.store, "acme").await)
+		.await
+		.unwrap();
+		let configured = aidash_server::semantic::service::configure(
+			&f.store,
+			&actor,
+			thread,
+			serde_json::from_value(json!({"expected_revision":0,"spec":{"embedding":embedding,"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":true,"max_sources":100,"max_results":10,"max_result_tokens":4096,"max_input_bytes":32768}})).unwrap(),
+		)
+		.await;
+		assert!(configured.is_ok(), "{configured:?}");
 	}
 	// The second Node comes from the real route, as a Tenant Administrator uses it.
 	let (status, created) = administer_node(

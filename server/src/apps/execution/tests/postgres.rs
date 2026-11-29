@@ -2437,7 +2437,7 @@ async fn recovery_publishes_reconciliation_marker_with_the_request(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn agent_tools_attach_children_and_clusters_require_existing_agents(
+async fn agent_tools_attach_children_and_clusters_are_no_longer_registered(
 	#[from(store)] _store_fixture: StoreFuture,
 	#[from(federation)]
 	#[with(_store_fixture.clone())]
@@ -2446,7 +2446,8 @@ async fn agent_tools_attach_children_and_clusters_require_existing_agents(
 	let (store, url, schema) = _store_fixture.clone().await.parts();
 	let f = _federation.await.federation;
 	let agent = seed(&f.registry).await;
-	for coordinator in ["missing", "model"] {
+	// Clusters are retired (#1019): even one naming an existing Agent is refused.
+	for coordinator in ["missing", "model", "research"] {
 		assert!(
 			f.registry
 				.register(
@@ -2461,17 +2462,6 @@ async fn agent_tools_attach_children_and_clusters_require_existing_agents(
 				.is_err()
 		);
 	}
-	f.registry
-		.register(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			entry(
-				"cluster",
-				"valid-cluster",
-				json!({"coordinator":{"id":"research","version":"1.0.0"}}),
-			),
-		)
-		.await
-		.unwrap();
 	let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	f.registry
 		.register(

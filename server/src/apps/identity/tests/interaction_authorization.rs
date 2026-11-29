@@ -604,147 +604,29 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	cleanup(f, &url, &schema).await;
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn cluster_conversations_recheck_approval_at_worker_boundaries(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
-	let (f, url, schema) = fixture.runtime.parts();
-	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let cluster = json!({"id":"cluster","version":"1.0.0","kind":"cluster","name":{"en":"cluster"},"description":{"en":"fixture"},"schema":{},"config":{"coordinator":{"id":"research","version":"1.0.0"}}});
-	assert_eq!(
-		common::post(&app, &token, "/api/registry", cluster).await.0,
-		200
-	);
-	let mut input = conversation();
-	input["target"]["id"] = json!("cluster");
-	input["target_kind"] = json!("cluster");
-	assert_eq!(
-		common::post(&app, &token, "/api/threads", input.clone())
-			.await
-			.0,
-		403
-	);
-	assert_eq!(
-		common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"cluster","version":"1.0.0"},"expected_revision":0,"enabled":true}))
-		.await
-		.0,
-		200
-	);
-	let (status, created) = common::post(&app, &token, "/api/threads", input).await;
-	assert_eq!(status, 200, "{created}");
-	let task = created["task"]["id"]
-		.as_str()
-		.unwrap()
-		.parse::<Uuid>()
-		.unwrap();
-	assert_eq!(
-		common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"cluster","version":"1.0.0"},"expected_revision":1,"enabled":false}))
-		.await
-		.0,
-		200
-	);
-	aidash_server::harness::Harness {
-		federation: f.clone(),
-	}
-	.worker_once()
-	.await
-	.unwrap();
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|r| r.task_id == task)
-		.unwrap();
-	assert_eq!(run.control.as_str(), "PAUSED");
-	assert_eq!(run.phase().as_str(), "READY");
-	assert_eq!(
-		f.store
-			.task(&TEST_FIXTURE, task)
-			.await
-			.unwrap()
-			.status
-			.as_str(),
-		"CLAIMED"
-	);
-	cleanup(f, &url, &schema).await;
-}
-
 use reinhardt::query::QueryStatementBuilder as _;
 
 use reinhardt::query::SimpleExpr;
 
 use reinhardt::query::Expr;
 
-/// A conversation creates its new Thread, so it also creates the index the
-/// target's memory bank requires, from the memory policy's embedding (#647).
+/// A conversation creates its new Thread, so it also creates the index its
+/// target's Built-in Memory requires, from the Tenant's embedding (#647, #1022).
 #[rstest::rstest]
 #[tokio::test]
-async fn a_conversation_with_a_memory_target_creates_the_thread_index(
+async fn a_conversation_creates_the_thread_index_for_built_in_memory(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	// Arrange: an agent that binds a native memory provider.
+	// Arrange: the fixture Agent binds no memory, so it uses Built-in Memory.
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let endpoint = "http://127.0.0.1:9";
-	let (_, token, _) = bootstrap(&f, &app, endpoint).await;
-	let deployment = f.config.deployment.as_str();
-	let reference = |id: &str| json!({"id":id,"version":"1.0.0"});
-	let rate = json!({"input_per_million":0,"output_per_million":0});
-	let embedding = json!({"provider":"openai","endpoint":format!("{endpoint}/v1"),"model":"fixture","model_version":"1.0.0","dimensions":3});
-	let provider = json!({"engine":"hindsight_rust","policy":{
-		"extraction":reference("model"),"derivation":reference("model"),"reflection":reference("model"),
-		"embedding":reference("e"),"reranker":reference("r"),"tokenizer":reference("t"),
-		"semantic_link_min_similarity_millionths":700_000,
-		"prices":{"extraction":rate,"derivation":rate,"reflection":rate,"embedding":rate,"reranker":rate},
-		"retention":{"unit_max_age_days":null,"candidate_days":7,"history_days":30,"history_versions":16,"model_result_days":7,"backup_days":7,"purge_after_seconds":60,"purge_batch":32,"max_unit_records":128,"max_model_operations":1024},
-		"bounds":{"max_unit_bytes":8192,"max_input_bytes":16384,"max_units":16,"max_candidates":8,"max_entities":8,"max_evidence":8,"max_links":8,"max_graph_hops":3,"max_graph_visits":32,"max_results":4,"max_context_tokens":8192,"max_model_calls":4,"max_model_tokens":8192,"max_cost_micros":10000,"max_retries":2,"max_call_seconds":30},
-		"learn_from_runs":false,"maintain_observations":false,"refresh_mental_models":false,
-	}});
-	let agent = json!({"model":reference("model"),"instructions":"Remember approved work","bindings":[
-		{"kind":"memory","target":{"registry_deployment":deployment,"id":"p","version":"1.0.0"},"narrow":{}},
-	],"remove_default":["file_search","file_read"]});
-	for (kind, id, config) in [
-		("embedding", "e", embedding.clone()),
-		("reranker", "r", json!({"provider":"rrf"})),
-		("tokenizer", "t", json!({"provider":"utf8_upper_bound"})),
-		("memory", "p", provider),
-		("agent", "remembering", agent),
-	] {
-		let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"fixture"},"schema":{},"config":config});
-		let (status, body) = common::post(&app, &token, "/api/registry", entry).await;
-		assert_eq!(status, 200, "{id}: {body}");
-		let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":reference(id),"expected_revision":0,"enabled":true}))
-		.await;
-		assert_eq!(status, 200, "{id}: {body}");
-	}
-	// The memory provider and its embedding are approved for the agent that
-	// uses them, not for the person starting the conversation.
-	let agent_subject = aidash_domain::qualified_agent(
-		&aidash_domain::nodes::NodeAddress::derived(deployment, "acme"),
-		"remembering",
-		"1.0.0",
-	);
-	for id in ["e", "p"] {
-		let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":reference(id),"expected_revision":1,"enabled":true,
-				"restriction":{"subjects":[agent_subject],"groups":[]}}))
-		.await;
-		assert_eq!(status, 200, "{id}: {body}");
-	}
-	let mut input = conversation();
-	input["target"]["id"] = json!("remembering");
+	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	// Act
-	let (status, created) = common::post(&app, &token, "/api/threads", input).await;
-	// Assert: the agent was delegated, and the index carries the policy's embedding.
+	let (status, created) = common::post(&app, &token, "/api/threads", conversation()).await;
+	// Assert: the agent was delegated, and the event names Built-in Memory.
 	assert_eq!(status, 200, "{created}");
-	assert_eq!(created["task"]["status"], "CLAIMED");
 	let thread = created["id"].as_str().unwrap();
 	let (status, index) = common::get(
 		&app,
@@ -754,11 +636,7 @@ async fn a_conversation_with_a_memory_target_creates_the_thread_index(
 	.await;
 	assert_eq!(status, 200, "{index}");
 	assert_eq!(index["revision"], 1);
-	let mut expected_embedding = embedding.clone();
-	expected_embedding["inputs"] = json!(["text"]);
-	assert_eq!(index["spec"]["embedding"], expected_embedding);
 	assert_eq!(index["spec"]["enabled"], true);
-	assert_eq!(index["spec"]["auto_context"], false);
 	let event: Value = sqlx::query_scalar(
 		"SELECT data FROM events WHERE thread_id = $1 AND kind = 'conversation.index_created'",
 	)
@@ -767,7 +645,13 @@ async fn a_conversation_with_a_memory_target_creates_the_thread_index(
 	.await
 	.unwrap();
 	assert_eq!(event["id"], created["conversation"]["id"]);
-	assert_eq!(event["agent"], reference("remembering"));
-	assert_eq!(event["memory_provider"], reference("p"));
+	assert_eq!(event["agent"], json!({"id":"research","version":"1.0.0"}));
+	assert_eq!(
+		event["memory_provider"],
+		json!({
+			"id": aidash_domain::registry::bindings::memory_defaults::MEMORY_ID,
+			"version": aidash_domain::registry::bindings::memory_defaults::VERSION,
+		})
+	);
 	cleanup(f, &url, &schema).await;
 }

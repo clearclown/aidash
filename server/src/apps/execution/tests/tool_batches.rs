@@ -72,19 +72,13 @@ async fn registry_contract_bounds_tool_parallelism_and_concurrency_narrowing(
 	};
 	let accepts =
 		async |config| contract_accepts(&pool, "aidash_agent_bindings_is_valid", config).await;
-	// Act / Assert: a definition without the field keeps its meaning.
+	// Act / Assert: an Agent no longer sets its own Tool Parallelism (#1019);
+	// the Node's Tool Slots bound it, so any value of the field is refused.
 	assert!(accepts(agent(None, json!({}))).await);
-	// The maximum is 64 since #1009 (registry 0077).
-	for valid in [1, 2, 16, 17, 64] {
+	for retired in [json!(1), json!(64), json!(0), json!("2"), Value::Null] {
 		assert!(
-			accepts(agent(Some(json!(valid)), json!({}))).await,
-			"{valid}"
-		);
-	}
-	for invalid in [json!(0), json!(65), json!("2"), json!(2.5), Value::Null] {
-		assert!(
-			!accepts(agent(Some(invalid.clone()), json!({}))).await,
-			"{invalid}"
+			!accepts(agent(Some(retired.clone()), json!({}))).await,
+			"{retired}"
 		);
 	}
 	for valid in ["sequential", "shared_read"] {
@@ -111,7 +105,7 @@ async fn registry_contract_bounds_tool_parallelism_and_concurrency_narrowing(
 			"{kind}"
 		);
 	}
-	for kind in ["skill", "memory", "source"] {
+	for kind in ["skill", "source"] {
 		assert!(accepts(binding(kind, json!({}))).await, "{kind}");
 		assert!(
 			!accepts(binding(kind, json!({"concurrency":"sequential"}))).await,
@@ -243,12 +237,7 @@ struct Batching {
 const AGENT_VERSION: &str = "1.0.1";
 
 impl Batching {
-	async fn new(
-		runtime: RuntimeFixture,
-		model: ScriptedModel,
-		parallelism: u8,
-		slots: usize,
-	) -> Self {
+	async fn new(runtime: RuntimeFixture, model: ScriptedModel, slots: usize) -> Self {
 		let ScriptedModel {
 			server: provider,
 			responses,
@@ -284,11 +273,6 @@ impl Batching {
 			.unwrap();
 		agent.version = AGENT_VERSION.into();
 		agent.binding_normalization = None;
-		// A sequential Agent omits the field, as definitions written before it did.
-		if parallelism != 1 {
-			agent.config["tool_parallelism"] = json!(parallelism);
-		}
-		agent.config["max_steps"] = json!(1000);
 		let (status, body) = common::post(&app, &token, "/api/registry", json!(agent)).await;
 		assert_eq!(status, 200, "{body}");
 		let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":AGENT_VERSION},"expected_revision":0,"enabled":true}))
@@ -505,8 +489,8 @@ async fn model_response_reads_run_as_one_batch_and_are_adopted_in_call_order(
 	runtime: RuntimeFixture,
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
-	// Arrange: Agent and Node ceilings of two, one text file in the Working Area.
-	let b = Batching::new(runtime, scripted_model, 2, 2).await;
+	// Arrange: a Node ceiling of two, one text file in the Working Area.
+	let b = Batching::new(runtime, scripted_model, 2).await;
 	let run = b.delegate(b.task).await;
 	let file = b
 		.file(&run, "notes/東京.txt", &"東京の資料\n".repeat(4))
@@ -627,7 +611,7 @@ async fn batched_reads_share_the_working_area_row(
 		QueryStatementBuilder as _,
 	};
 	// Arrange: a Run positioned at a two-read model response.
-	let b = Batching::new(runtime, scripted_model, 2, 2).await;
+	let b = Batching::new(runtime, scripted_model, 2).await;
 	let run = b.delegate(b.task).await;
 	let file = b.file(&run, "notes/a.txt", "東京\n").await;
 	b.script(&[
@@ -740,7 +724,7 @@ async fn batch_admission_journals_every_call_with_the_run_and_replays_unchanged(
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
 	// Arrange
-	let b = Batching::new(runtime, scripted_model, 1, 1).await;
+	let b = Batching::new(runtime, scripted_model, 1).await;
 	let (run, worker) = leased_tool_run(&b).await;
 	let (keys, inputs) = batch_calls(&run);
 	// Act
@@ -818,7 +802,7 @@ async fn rejected_batch_admission_writes_nothing(
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
 	// Arrange
-	let b = Batching::new(runtime, scripted_model, 1, 1).await;
+	let b = Batching::new(runtime, scripted_model, 1).await;
 	let (run, mut worker) = leased_tool_run(&b).await;
 	let (keys, inputs) = batch_calls(&run);
 	let driver = b.f.store.pool.fixture_driver();
@@ -936,9 +920,9 @@ async fn tool_parallelism_rollback_refuses_unfinished_runs_pinning_shared_read_t
 		backends::{DatabaseConnection, dialect::PostgresBackend},
 		migrations::{DatabaseMigrationExecutor, FilesystemSource, MigrationSource},
 	};
-	// Arrange: a sequential Agent stores no parallelism field, yet its admitted
+	// Arrange: an Agent stores no parallelism field, yet its admitted
 	// Run pins the shared-read file tools' provider contracts.
-	let b = Batching::new(runtime, scripted_model, 1, 1).await;
+	let b = Batching::new(runtime, scripted_model, 1).await;
 	let run = b.delegate(b.task).await;
 	assert!(
 		run.context
@@ -1006,7 +990,7 @@ async fn tool_batch_latency_benchmark(
 ) {
 	const ITERATIONS: usize = 10;
 	const READS: usize = 4;
-	let b = Batching::new(runtime, scripted_model, 4, 4).await;
+	let b = Batching::new(runtime, scripted_model, 4).await;
 	let first = b.delegate(b.task).await;
 	complete(&b.f, first.id).await;
 	let mut sequential = b.f.clone();
@@ -1139,7 +1123,7 @@ async fn an_invocation_records_the_tenant_secret_it_carried_and_others_stay_null
 ) {
 	use sqlx::Row as _;
 	// Arrange
-	let b = Batching::new(runtime, scripted_model, 1, 1).await;
+	let b = Batching::new(runtime, scripted_model, 1).await;
 	let (run, worker) = leased_tool_run(&b).await;
 	let (keys, inputs) = batch_calls(&run);
 	admit(&b.f.store, &run, worker, &keys, &inputs)
@@ -1196,7 +1180,7 @@ async fn offloaded_result_enqueues_while_the_next_worker_step_runs(
 				.build()
 				.unwrap()
 				.block_on(async move {
-					let b = Batching::new(runtime, scripted_model, 1, 1).await;
+					let b = Batching::new(runtime, scripted_model, 1).await;
 					let run = b.delegate(b.task).await;
 					// JSON escaping makes this result exceed a quarter of the model window
 					// while remaining within the file tool's admitted byte limit.
@@ -1411,7 +1395,7 @@ async fn a_recalled_builtin_unit_leaving_the_bank_does_not_stop_the_run(
 				.unwrap()
 				.block_on(async move {
 					// Arrange: a fact learned in the Thread, recalled by a new Run.
-					let b = Batching::new(runtime, scripted_model, 1, 1).await;
+					let b = Batching::new(runtime, scripted_model, 1).await;
 					let pool = b.f.store.pool.fixture_driver().clone();
 					let gone = "The staging deploy key rotates every quarter.";
 					let source = b.delegate(b.task).await;
@@ -1544,7 +1528,7 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 				.unwrap()
 				.block_on(async move {
 					// Arrange: the research Agent learns a fact in its first Thread.
-					let b = Batching::new(runtime, scripted_model, 1, 1).await;
+					let b = Batching::new(runtime, scripted_model, 1).await;
 					let pool = b.f.store.pool.fixture_driver().clone();
 					let fact = "The staging deploy key rotates every quarter.";
 					let weaker = "Deploy jobs use rolling restarts.";
@@ -1634,7 +1618,7 @@ async fn narrowing_the_scope_stops_a_run_that_recalled_a_changed_foreign_fact(
 				.unwrap()
 				.block_on(async move {
 					// Arrange: a fact from another Thread, recalled at start.
-					let b = Batching::new(runtime, scripted_model, 1, 1).await;
+					let b = Batching::new(runtime, scripted_model, 1).await;
 					let pool = b.f.store.pool.fixture_driver().clone();
 					let source = b.delegate(b.task).await;
 					let unit = learn(

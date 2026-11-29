@@ -255,7 +255,7 @@ async fn a_published_duty_installs_as_the_installers_own_duty(
 		.bob(
 			"POST",
 			&format!("/api/threads/{own_thread}/delete"),
-			json!({"idempotency_key": Uuid::new_v4(), "files": []}),
+			json!({"idempotency_key": Uuid::new_v4()}),
 		)
 		.await;
 	assert_eq!(status, 200, "{deleted}");

@@ -624,7 +624,7 @@ async fn nonblank_constraints_match_rust_unicode_whitespace(
 				entry["config"]["model_id"] = json!(content);
 			} else {
 				entry["config"] = if kind == "agent" {
-					json!({"instructions":content, "model":{"id":"test-model", "version":"1.0.0"},"schema_version":1,"bindings":[],"remove_default":[]})
+					json!({"instructions":content, "model":{"id":"test-model", "version":"1.0.0"},"bindings":[],"remove_default":[]})
 				} else {
 					json!({"instructions":content})
 				};
@@ -838,8 +838,7 @@ async fn model_and_agent_configs_reject_unusable_shapes(
 	let mut agent = good.clone();
 	agent["id"] = json!("agent");
 	agent["kind"] = json!("agent");
-	agent["config"] =
-		json!({"schema_version":1,"bindings":[],"remove_default":[],"instructions":"Work"});
+	agent["config"] = json!({"bindings":[],"remove_default":[],"instructions":"Work"});
 	check_rejected(
 		insert_entry(f.store.pool.fixture_driver(), &agent).await,
 		"registry_agent_config",
@@ -903,30 +902,24 @@ async fn model_and_agent_configs_reject_unusable_shapes(
 			"registry_agent_config",
 		);
 	}
-	let mut fractional_steps = agent.clone();
-	fractional_steps["config"]["max_steps"] = json!(1.0);
-	check_rejected(
-		insert_entry(f.store.pool.fixture_driver(), &fractional_steps).await,
-		"registry_agent_config",
-	);
-	let mut integer_steps = agent.clone();
-	integer_steps["id"] = json!("integer-agent");
-	integer_steps["config"]["max_steps"] = json!(1);
-	let _: aidash_server::registry::AgentConfig =
-		serde_json::from_value(integer_steps["config"].clone()).unwrap();
-	insert_entry(f.store.pool.fixture_driver(), &integer_steps)
-		.await
-		.unwrap();
+	// Retired Agent fields are refused, whatever their value (#1019).
+	for (field, retired) in [
+		("schema_version", json!(1)),
+		("max_steps", json!(1)),
+		("tool_parallelism", json!(4)),
+		("cluster", json!({"id":"team","version":"1.0.0"})),
+	] {
+		let mut malformed = agent.clone();
+		malformed["id"] = json!(format!("retired-{field}"));
+		malformed["config"][field] = retired;
+		check_rejected(
+			insert_entry(f.store.pool.fixture_driver(), &malformed).await,
+			"registry_agent_config",
+		);
+	}
 	let _: aidash_server::registry::AgentConfig =
 		serde_json::from_value(agent["config"].clone()).unwrap();
 	insert_entry(f.store.pool.fixture_driver(), &agent)
-		.await
-		.unwrap();
-	let mut cluster = serde_json::to_value(model()).unwrap();
-	cluster["id"] = json!("test-cluster");
-	cluster["kind"] = json!("cluster");
-	cluster["config"] = json!({"coordinator":{"id":"agent","version":"1.0.0"}});
-	insert_entry(f.store.pool.fixture_driver(), &cluster)
 		.await
 		.unwrap();
 	let mut linked_agent_config = agent["config"].clone();
@@ -1075,34 +1068,37 @@ async fn tool_configs_reject_undecodable_shapes(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn the_decider_kind_replaces_compactors_and_embedding_configs_reject_undecodable_shapes(
+async fn retired_kinds_and_undecodable_embedding_configs_are_rejected(
 	#[future(awt)]
 	#[from(common::runtime)]
 	fixture: common::RuntimeFixture,
 ) {
 	let (f, url, schema) = fixture.parts();
 	let mut entry = serde_json::to_value(model()).unwrap();
-	// The compactor kind is gone; approval Deciders remain valid Registry entries.
-	entry["id"] = json!("compactor");
-	entry["kind"] = json!("compactor");
-	entry["config"] = json!({"provider_credential":"openrouter","model":"typesafe/jev-1.13"});
-	check_rejected(
-		insert_entry(f.store.pool.fixture_driver(), &entry).await,
-		"registry_kind_check",
-	);
-	entry["id"] = json!("decider");
-	entry["kind"] = json!("decider");
-	entry["config"] = json!({"hook":"compaction"});
-	check_rejected(
-		insert_entry(f.store.pool.fixture_driver(), &entry).await,
-		"registry_no_compaction_decider",
-	);
-	entry["config"] = aidash_application::registry::system::approval_decider()
-		.unwrap()
-		.config;
-	insert_entry(f.store.pool.fixture_driver(), &entry)
-		.await
-		.unwrap();
+	// Compactors went first; Deciders and the other retired kinds followed (#1019).
+	for (kind, config) in [
+		(
+			"compactor",
+			json!({"provider_credential":"openrouter","model":"typesafe/jev-1.13"}),
+		),
+		(
+			"decider",
+			aidash_application::registry::system::approval_decider()
+				.unwrap()
+				.config,
+		),
+		("memory", json!({})),
+		("reranker", json!({})),
+		("tokenizer", json!({})),
+	] {
+		entry["id"] = json!(kind);
+		entry["kind"] = json!(kind);
+		entry["config"] = config;
+		check_rejected(
+			insert_entry(f.store.pool.fixture_driver(), &entry).await,
+			"registry_active_kind",
+		);
+	}
 
 	entry["id"] = json!("embedding");
 	entry["kind"] = json!("embedding");
@@ -1197,7 +1193,7 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 			"tasks_content",
 		);
 	}
-	let valid = json!({"kind":null,"query":"text","capability":"code","language":"en","skill":"read","tag":"tag","model":"model"});
+	let valid = json!({"kind":null,"query":"text","capability":"code","language":"en","tag":"tag","model":"model"});
 	let _: aidash_server::registry::Search = serde_json::from_value(valid.clone()).unwrap();
 	update(
 		f.store.pool.fixture_driver(),
@@ -2267,32 +2263,21 @@ async fn concurrent_parent_cycle_checks_are_serialized(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn cluster_and_registry_identity_constraints_match_application_bounds(
+async fn retired_kinds_and_registry_identity_constraints_match_application_bounds(
 	#[future(awt)]
 	#[from(common::runtime)]
 	fixture: common::RuntimeFixture,
 ) {
 	let (f, url, schema) = fixture.parts();
+	// Clusters are no longer a Registry kind (#1019).
 	let mut cluster = serde_json::to_value(model()).unwrap();
 	cluster["id"] = json!("test-cluster");
 	cluster["kind"] = json!("cluster");
-	for config in [
-		json!({}),
-		json!({"coordinator":7}),
-		json!({"coordinator":{"id":"bad id","version":"1.0.0"}}),
-		json!({"coordinator":{"id":"agent","version":"not-semver"}}),
-	] {
-		let mut invalid = cluster.clone();
-		invalid["config"] = config;
-		check_rejected(
-			insert_entry(f.store.pool.fixture_driver(), &invalid).await,
-			"registry_cluster_config",
-		);
-	}
 	cluster["config"] = json!({"coordinator":{"id":"agent","version":"1.2.3+build.01"}});
-	insert_entry(f.store.pool.fixture_driver(), &cluster)
-		.await
-		.unwrap();
+	check_rejected(
+		insert_entry(f.store.pool.fixture_driver(), &cluster).await,
+		"registry_active_kind",
+	);
 
 	let mut build_only = serde_json::to_value(model()).unwrap();
 	build_only["id"] = json!("build-only");
@@ -2314,7 +2299,7 @@ async fn cluster_and_registry_identity_constraints_match_application_bounds(
 	agent["kind"] = json!("agent");
 	agent["config"] = json!({
 		"model":{"id":"test-model","version":"1.0.0"},
-		"instructions":"Work", "schema_version":1,"bindings":[],"remove_default":[]
+		"instructions":"Work","bindings":[],"remove_default":[]
 	});
 	check_rejected(
 		insert_entry(f.store.pool.fixture_driver(), &agent).await,

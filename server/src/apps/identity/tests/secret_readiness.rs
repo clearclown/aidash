@@ -78,7 +78,6 @@ fn agent(_node: &str, id: &str, bindings: Value) -> Entry {
 		"id":id,"version":"1.0.0","kind":"agent",
 		"name":{"en":id},"description":{"en":"Readiness fixture"},
 		"config":{
-			"schema_version":1,
 			"instructions":"Use the bound tools for readiness.",
 			"model":{"id":"model","version":"1.0.0"},
 			"bindings":bindings,
