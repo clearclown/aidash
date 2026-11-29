@@ -393,7 +393,7 @@
           "type": "object",
           "required": ["slots"],
           "properties": {
-            "slots": { "type": "integer", "minimum": 1, "maximum": 4 }
+            "slots": { "type": "integer", "minimum": 1, "maximum": 64 }
           }
         }
       ]
