@@ -356,7 +356,7 @@ pub(crate) async fn consent_page(
 	}
 	let redirect = mcp_clients::redirect_uri(&pending.redirect_uri)?;
 	let redirect_origin = redirect.origin().ascii_serialization();
-	let client_host = url::Url::parse(&pending.client_id)
+	let client_host = reqwest::Url::parse(&pending.client_id)
 		.ok()
 		.and_then(|url| url.host_str().map(str::to_owned))
 		.unwrap_or_default();
@@ -419,14 +419,14 @@ pub(crate) async fn consent(
 				Expr::cust("clock_timestamp()+interval '60 seconds'"),
 			)
 			.cond_where(mine)
-			.returning(Query::returning().columns(PENDING_COLUMNS.map(table)))
+			.returning(PENDING_COLUMNS.map(table))
 			.to_string(PostgresQueryBuilder);
 		query_as(&update).fetch_optional(&mut *tx).await?
 	} else {
 		let delete = Query::delete()
 			.from_table(table("mcp_authorization_requests"))
 			.cond_where(mine)
-			.returning(Query::returning().columns(PENDING_COLUMNS.map(table)))
+			.returning(PENDING_COLUMNS.map(table))
 			.to_string(PostgresQueryBuilder);
 		query_as(&delete).fetch_optional(&mut *tx).await?
 	}
@@ -566,7 +566,7 @@ async fn exchange(f: &Federation, input: TokenRequest) -> std::result::Result<To
 	let take = Query::delete()
 		.from_table(table("mcp_authorization_requests"))
 		.cond_where(proof)
-		.returning(Query::returning().columns(PENDING_COLUMNS.map(table)))
+		.returning(PENDING_COLUMNS.map(table))
 		.to_string(PostgresQueryBuilder);
 	let pending: Pending = query_as(&take)
 		.fetch_optional(&mut *tx)
