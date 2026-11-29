@@ -2643,7 +2643,7 @@ class JournalRetentionTest(unittest.TestCase):
                 operation = str(UUID(int=index))
                 controller._command_path(operation).write_text(json.dumps(dict(record, operation_id=operation)))
             operation = str(UUID(int=4096))
-            with patch('shutil.disk_usage', return_value=SimpleNamespace(used=30, total=100)):
+            with patch('shutil.disk_usage', return_value=SimpleNamespace(used=30, total=100, free=70 << 30)):
                 result = controller.submit_command({'operation_id': operation, 'scratch_space_id': 's',
                                                     'run_id': 'r', 'code': 'true'})
             self.assertEqual((result['operation_id'], result['status']), (operation, 'queued'))
@@ -2775,14 +2775,16 @@ class JournalRetentionTest(unittest.TestCase):
             controller = ExecutionPodController(Mock(root=Path(directory)), {}, admitted=True)
             controller._command_path(op).write_text(json.dumps({'operation_id': op, 'scratch_space_id': 's',
                 'run_id': 'r', 'status': 'completed', 'terminal_at': 1_000_000, 'request_digest': digest}))
-            with patch('shutil.disk_usage', return_value=SimpleNamespace(used=91, total=100)) as usage, \
+            # Plenty of the volume used, but what counts is the free space left.
+            with patch('shutil.disk_usage',
+                       return_value=SimpleNamespace(used=99, total=100, free=1 << 29)) as usage, \
                     patch('time.time', return_value=1_000_001):
                 self.assertEqual(controller.submit_command(request)['status'], 'completed')
                 with self.assertRaises(ExecutionPodError) as refused:
                     controller.submit_command(dict(request, operation_id='e6ded09d-f783-4ce8-98e9-dbfca68884f2'))
                 self.assertEqual(refused.exception.code, 'runner_disk_full')
-                self.assertIn('91.00%', refused.exception.message)
-                self.assertIn('90%', refused.exception.message)
+                self.assertIn('0.5 GiB free', refused.exception.message)
+                self.assertIn('needs at least 1.0 GiB', refused.exception.message)
                 usage.assert_called_once_with(controller._command_path(op).parent)
             controller.backend.kube.assert_not_called()
             controller._get = Mock(return_value={'metadata': {'uid': 'uid'}, 'status': {'phase': 'Running'},
@@ -2791,7 +2793,7 @@ class JournalRetentionTest(unittest.TestCase):
             queue = Mock()
             queue.submit.return_value = Future()
             controller.queues['s'] = queue
-            with patch('shutil.disk_usage', return_value=SimpleNamespace(used=90, total=100)), \
+            with patch('shutil.disk_usage', return_value=SimpleNamespace(used=99, total=100, free=1 << 30)), \
                     patch('time.time', return_value=1_000_000 + JOURNAL_RETENTION_SECONDS + 1):
                 new_request = dict(request, operation_id='e6ded09d-f783-4ce8-98e9-dbfca68884f2')
                 self.assertEqual(controller.submit_command(new_request)['status'], 'queued')

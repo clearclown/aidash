@@ -166,8 +166,9 @@ to deliver the exit status, exit code, stop reason and last 4 KiB of output
 as a Task input. A closed Task retains the operation record.
 Unsettled stops are kept while the Runner needs to confirm them. The Runner
 retains terminal foreground command records for 24 hours and 15 minutes. When
-its state volume is more than 90% used, the Runner refuses new commands with
-`runner_disk_full` and reports the used percentage.
+its state volume has less than 1 GiB free, the Runner refuses new commands with
+`runner_disk_full` and reports the free space and the floor. Set
+`AIDASH_RUNNER_MIN_FREE_BYTES` on the Runner to change the floor (ADR 0153).
 
 Python interpreters are per Run. Pass the last result's `session_id` as
 `expected_session_id` when a cell depends on that interpreter's state. If that

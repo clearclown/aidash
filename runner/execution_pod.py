@@ -16,7 +16,27 @@ JOURNAL_RETENTION_SECONDS = max(LATE_RESULT_SECONDS, STOP_RETRY_SECONDS) + STOP_
 SESSION_FENCE_RETENTION_SECONDS = 24 * 60 * 60
 REFUSAL_RETENTION_SECONDS = 7 * 86400
 # Keep 10% of the Runner state volume available for updates to accepted operations.
-RUNNER_DISK_LIMIT_PERCENT = 90
+# The free space the Runner keeps on its state volume so that journal records
+# and command output can still be written and the host disk is never filled
+# (ADR 0146). A journal record is a few KiB. A share of the volume would refuse
+# with tens of GB free on a large disk.
+RUNNER_MIN_FREE_BYTES = 1 << 30
+RUNNER_MIN_FREE_ENV = 'AIDASH_RUNNER_MIN_FREE_BYTES'
+
+
+def runner_min_free_bytes():
+    """The configured free-space floor in bytes, `RUNNER_MIN_FREE_BYTES` by default."""
+    import os
+    value = os.environ.get(RUNNER_MIN_FREE_ENV)
+    if value is None:
+        return RUNNER_MIN_FREE_BYTES
+    if not value.isdigit():
+        raise ValueError(f'{RUNNER_MIN_FREE_ENV} must be a whole number of bytes')
+    return int(value)
+
+
+def gibibytes(count):
+    return f'{count / (1 << 30):.1f} GiB'
 BACKGROUND_RETENTION_SECONDS = 7 * 86400
 # Allow the Pod supervisor to reap descendants and persist its result before sending a backup stop.
 BACKGROUND_STOP_GRACE_SECONDS = 60
@@ -1699,10 +1719,11 @@ print(json.dumps(r))'''
         self._check_run_open(scratch_id, run_id, kind)
         self.prune_space(scratch_id)
         disk = shutil.disk_usage(path.parent)
-        if disk.used * 100 > RUNNER_DISK_LIMIT_PERCENT * disk.total:
-            percent = disk.used * 100 / disk.total
+        floor = runner_min_free_bytes()
+        if disk.free < floor:
             raise ExecutionPodError('runner_disk_full',
-                                    f'Runner state volume is {percent:.2f}% used (limit {RUNNER_DISK_LIMIT_PERCENT}%)')
+                                    f'Runner state volume has {gibibytes(disk.free)} free '
+                                    f'(needs at least {gibibytes(floor)})')
         pod = self._get('pod', name)
         if self._pod_update_due(scratch_id, pod, time.time()):
             self.helper_checks.add(scratch_id)
