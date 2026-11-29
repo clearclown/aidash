@@ -6,22 +6,31 @@ fn idle_and_daily_budgets_have_bounded_positive_values() {
 	let limits = ScratchCeilings::default();
 	let hosts = HostAllowlist::All;
 	let mut settings = ScratchSettings::default();
+	assert_eq!(settings.daily_sent_bytes, None);
+	assert_eq!(settings.daily_received_bytes, None);
+	let json = serde_json::to_value(&settings).unwrap();
+	assert!(json.get("daily_sent_bytes").is_none());
+	assert!(json.get("daily_received_bytes").is_none());
+	assert_eq!(
+		serde_json::from_value::<ScratchSettings>(json).unwrap(),
+		settings
+	);
 	assert!(settings.validate(&limits, &hosts).is_ok());
 	settings.idle_expiry_days = Some(366);
 	assert!(settings.validate(&limits, &hosts).is_err());
 	settings.idle_expiry_days = None;
-	settings.daily_sent_bytes = 0;
+	settings.daily_sent_bytes = Some(0);
 	assert!(settings.validate(&limits, &hosts).is_err());
-	settings.daily_sent_bytes = 1024 * 1024 * 1024 * 1024 + 1;
+	settings.daily_sent_bytes = Some(1024 * 1024 * 1024 * 1024 + 1);
 	assert!(settings.validate(&limits, &hosts).is_err());
-	settings.daily_sent_bytes = 1024 * 1024 * 1024 * 1024;
-	settings.daily_received_bytes = 0;
+	settings.daily_sent_bytes = Some(1024 * 1024 * 1024 * 1024);
+	settings.daily_received_bytes = Some(0);
 	assert!(settings.validate(&limits, &hosts).is_err());
-	settings.daily_received_bytes = 1024 * 1024 * 1024 * 1024 + 1;
+	settings.daily_received_bytes = Some(1024 * 1024 * 1024 * 1024 + 1);
 	assert!(settings.validate(&limits, &hosts).is_err());
 	let mut tighter = limits;
 	tighter.daily_sent_bytes = 50 * 1024 * 1024 * 1024;
-	settings.daily_received_bytes = 1;
+	settings.daily_received_bytes = Some(1);
 	assert!(settings.validate(&tighter, &hosts).is_err());
 }
 
@@ -143,8 +152,8 @@ fn refusal_reports_every_numeric_violation_with_current_bounds() {
 		capacity_bytes: MAX_CAPACITY_BYTES + 1,
 		cpu_millis: 2000,
 		memory_bytes: 0,
-		daily_sent_bytes: 301,
-		daily_received_bytes: 401,
+		daily_sent_bytes: Some(301),
+		daily_received_bytes: Some(401),
 		idle_expiry_days: Some(366),
 		..ScratchSettings::default()
 	};
@@ -174,6 +183,22 @@ fn refusal_reports_every_numeric_violation_with_current_bounds() {
 		);
 	}
 	assert_eq!(refusal.violations.len(), 6);
+}
+
+#[test]
+fn unset_daily_allowances_are_not_checked_against_the_ceilings() {
+	let ceilings = ScratchCeilings {
+		daily_sent_bytes: 300,
+		daily_received_bytes: 400,
+		all_hosts_allowed: true,
+		..ScratchCeilings::default()
+	};
+	let settings = ScratchSettings {
+		daily_sent_bytes: None,
+		daily_received_bytes: None,
+		..ScratchSettings::default()
+	};
+	assert!(settings.validate(&ceilings, &HostAllowlist::All).is_ok());
 }
 
 #[test]

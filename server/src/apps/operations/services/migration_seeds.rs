@@ -101,6 +101,10 @@ fn assets() -> [(&'static str, String); 37] {
 			crate::apps::identity::services::data_protection_backfill::backward(),
 		),
 		(
+			"federation/sql/forward/0031_transaction_parts.sql",
+			crate::apps::federation::services::transaction_journal_reset::forward(),
+		),
+		(
 			"identity/sql/forward/0085_remove_research_approvals.sql",
 			crate::apps::identity::services::research_approval_cleanup::forward(),
 		),
@@ -332,6 +336,13 @@ mod tests {
 				"identity",
 				"0085_remove_research_approvals",
 				"0085_remove_research_approvals",
+				false,
+			),
+			// The journal reset of #1107 before the coordinator seed column.
+			(
+				"federation",
+				"0031_transaction_parts",
+				"0031_transaction_parts",
 				false,
 			),
 			(

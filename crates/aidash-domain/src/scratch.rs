@@ -74,8 +74,10 @@ pub struct ScratchSettings {
 	pub cpu_millis: u32,
 	pub memory_bytes: u64,
 	pub docker_enabled: bool,
-	pub daily_sent_bytes: u64,
-	pub daily_received_bytes: u64,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub daily_sent_bytes: Option<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub daily_received_bytes: Option<u64>,
 }
 
 impl Default for ScratchSettings {
@@ -89,8 +91,8 @@ impl Default for ScratchSettings {
 			cpu_millis: 4000,
 			memory_bytes: 16 * GIB,
 			docker_enabled: false,
-			daily_sent_bytes: 100 * GIB,
-			daily_received_bytes: 100 * GIB,
+			daily_sent_bytes: None,
+			daily_received_bytes: None,
 		}
 	}
 }
@@ -247,10 +249,12 @@ impl ScratchSettings {
 		effective.capacity_bytes = effective.capacity_bytes.min(ceilings.capacity_bytes);
 		effective.cpu_millis = effective.cpu_millis.min(ceilings.cpu_millis);
 		effective.memory_bytes = effective.memory_bytes.min(ceilings.memory_bytes);
-		effective.daily_sent_bytes = effective.daily_sent_bytes.min(ceilings.daily_sent_bytes);
+		effective.daily_sent_bytes = effective
+			.daily_sent_bytes
+			.map(|bytes| bytes.min(ceilings.daily_sent_bytes));
 		effective.daily_received_bytes = effective
 			.daily_received_bytes
-			.min(ceilings.daily_received_bytes);
+			.map(|bytes| bytes.min(ceilings.daily_received_bytes));
 		effective.allowed_hosts = effective.allowed_hosts.intersection(tenant_hosts);
 		effective
 	}
@@ -291,22 +295,24 @@ impl ScratchSettings {
 				}
 			}
 		}
+		// The daily Egress byte limits are optional: an unset limit means the
+		// Scratch Space has no daily cap of its own, so there is nothing to check.
 		for (field, value, ceiling, hard_max) in [
 			(
 				"capacity_bytes",
-				self.capacity_bytes,
+				Some(self.capacity_bytes),
 				ceilings.capacity_bytes,
 				MAX_CAPACITY_BYTES,
 			),
 			(
 				"cpu_millis",
-				self.cpu_millis.into(),
+				Some(self.cpu_millis.into()),
 				ceilings.cpu_millis.into(),
 				u32::MAX.into(),
 			),
 			(
 				"memory_bytes",
-				self.memory_bytes,
+				Some(self.memory_bytes),
 				ceilings.memory_bytes,
 				u64::MAX,
 			),
@@ -323,6 +329,9 @@ impl ScratchSettings {
 				u64::MAX,
 			),
 		] {
+			let Some(value) = value else {
+				continue;
+			};
 			let max = ceiling.min(hard_max);
 			if !(1..=max).contains(&value) {
 				violations.push(V::NumericLimit {
