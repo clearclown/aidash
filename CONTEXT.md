@@ -161,7 +161,7 @@ The closed, code-defined list of model providers Aidash calls with a grant, each
 _Avoid_: Provider allowlist
 
 **Keyless endpoint**:
-The endpoint of a model or embedding definition that Aidash calls without any grant. It lies outside the Provider Catalog, and Aidash promises nothing about what it retains. A Tenant's Keyless endpoint must be publicly reachable unless the Deployment Administrators of the Deployment making the call permit its private origin. No Data Protection Level governs it; a Tenant may forbid Keyless endpoints, and then no Run whose delegation chain carries that Tenant's content calls one, nor does a chain that includes a Tenant on another Deployment. A Deployment-hosted model is never forbidden this way, since nothing sent to it leaves the Deployment.
+The endpoint of a model or embedding definition that Aidash calls without any grant. It lies outside the Provider Catalog, and Aidash promises nothing about what it retains. Aidash calls it as an OpenAI-compatible API and sends it nothing that only OpenRouter understands. A Tenant's Keyless endpoint must be publicly reachable unless the Deployment Administrators of the Deployment making the call permit its private origin. No Data Protection Level governs it; a Tenant may forbid Keyless endpoints, and then no Run whose delegation chain carries that Tenant's content calls one, nor does a chain that includes a Tenant on another Deployment. A Deployment-hosted model is never forbidden this way, since nothing sent to it leaves the Deployment.
 _Avoid_: unauthenticated provider, local provider, open endpoint, self-hosted model
 
 **Data Protection Level**:
