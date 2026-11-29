@@ -1065,7 +1065,21 @@ async fn killed_embedding_worker_retains_uncertain_usage_and_restart_reserves_a_
 	.await
 	.expect("new worker must recover the original run and enforce the retained call limit");
 	drop(worker);
-	assert_eq!(fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().len(), 1);
+	// Recovery resumes the generated Run instead of starting another. The
+	// fixture's completed Run, whose Journal the shared fact cites, is not it.
+	let generated = fixture.job["agent_id"].as_str().unwrap();
+	assert_eq!(
+		fixture
+			.f
+			.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.iter()
+			.filter(|run| run.agent_id == generated)
+			.count(),
+		1
+	);
 	assert_eq!(fixture.embeddings.load(Ordering::SeqCst), 3);
 	assert_eq!(fixture.inference.load(Ordering::SeqCst), 1);
 	assert_eq!(fixture.usage().await["embedding_calls"], 2);
@@ -2015,6 +2029,133 @@ fn standalone_derivation(request: &Value) -> Option<Value> {
 	serde_json::from_str(text).ok()
 }
 
+/// Built-in Memory, which every Agent has and the Node composes without a
+/// Registry row (ADR 0126).
+fn builtin_memory() -> Value {
+	use aidash_domain::registry::bindings::memory_defaults;
+	json!({"id":memory_defaults::MEMORY_ID,"version":memory_defaults::VERSION})
+}
+
+/// The first Context Journal entry of the generated Run calling the model, as
+/// `journal_range` evidence. That Run is the only one neither paused nor
+/// terminal: nested scenarios pause the parent before the child remembers, and
+/// the Journal provenance Run of the shared fact has completed.
+async fn current_journal(pool: &sqlx::PgPool) -> Option<Value> {
+	use reinhardt::query::{Alias, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query};
+	let run: Option<Uuid> = sqlx::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("control").eq("ACTIVE"))
+			.and_where(Expr::col("phase").ne("COMPLETED"))
+			.and_where(Expr::col("phase").ne("FAILED"))
+			.and_where(Expr::col("phase").ne("CANCELLED"))
+			.order_by(Alias::new("updated_at"), Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(pool)
+	.await
+	.unwrap();
+	let run = run?;
+	let seq: Option<i64> = sqlx::query_scalar(
+		&Query::select()
+			.expr(Func::min(Expr::col("seq").into()))
+			.from(Alias::new("run_context_events"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	seq.map(|seq| json!({"kind":"journal_range","run_id":run,"from_seq":seq,"through_seq":seq}))
+}
+
+/// A person's Built-in Memory fact must cite a Context Journal range (ADR 0126:
+/// "Each fact names its Run and Context Journal range"). Records a completed Run
+/// of the bootstrap Task with one Journal entry, as the Run that learned the
+/// fact would have, and returns that range as evidence. The Run never updates
+/// again, so it sorts last in `Store::runs` (newest `updated_at` first).
+async fn journal_provenance(f: &Federation, task: Uuid, thread: Uuid) -> Value {
+	use aidash_domain::run_state::{RecoveryState, RunState, TerminalState};
+	use aidash_server::database::native;
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
+	let run = Uuid::now_v7();
+	let pending = aidash_domain::run_state::encode(
+		&RunState::Completed(TerminalState {}),
+		&RecoveryState::default(),
+	)
+	.unwrap();
+	let mut row = Query::select();
+	for value in [
+		Expr::value(run),
+		Expr::value(task),
+		Expr::value(thread),
+		Expr::value(
+			aidash_domain::nodes::NodeAddress::derived(f.store.deployment.as_str(), "acme")
+				.to_string(),
+		),
+		Expr::value(aidash_domain::nodes::NodeName::derived("acme").to_string()),
+		Expr::value("research"),
+		Expr::value("1.0.0"),
+		Expr::value("COMPLETED"),
+		Expr::value(pending),
+		Expr::value(1_i64),
+		Expr::value("acme"),
+	] {
+		row.expr(value);
+	}
+	let event = json!({"source":"generation semantic fixture"});
+	let digest = aidash_domain::registry::rules::digest(&event);
+	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("task_executions"))
+			.columns(
+				[
+					"id",
+					"task_id",
+					"thread_id",
+					"home_node",
+					"node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"pending",
+					"revision",
+					"tenant",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(row)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("run_context_events"))
+			.columns(["run_id", "seq", "origin", "event", "digest", "tenant"].map(Alias::new))
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(run))
+					.expr(Expr::value(1_i64))
+					.expr(Expr::value("appended"))
+					.expr(Expr::value(event))
+					.expr(Expr::value(digest))
+					.expr(Expr::value("acme"))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	json!({"kind":"journal_range","run_id":run,"from_seq":1,"through_seq":1})
+}
+
 #[rstest::fixture]
 fn semantic_router(
 	#[default(None)] allowance: Option<i64>,
@@ -2109,7 +2250,13 @@ let embedding_calls = embeddings.clone();
                     }
                     let (name, arguments) = if mode > 0 {
                         let id = remembered_id(mode);
-                        ("memory_mutate", serde_json::to_string(&json!({"changes":[{"operation":"add","id":id,"content":{"text":"Generated vehicle findings","kind":"experience","learning":"fact","verification":"unverified","occurred":null,"entities":[],"evidence":[],"links":[]}}]})).unwrap())
+                        // Built-in Memory admits a model's fact only with the calling
+                        // Run's Context Journal range (ADR 0126). Observe once more
+                        // while that Run has recorded no Journal entry yet.
+                        match current_journal(&pool).await {
+                            Some(provenance) => ("memory_mutate", serde_json::to_string(&json!({"changes":[{"operation":"add","id":id,"content":{"text":"Generated vehicle findings","kind":"experience","learning":"fact","verification":"unverified","occurred":null,"entities":[],"evidence":[provenance],"links":[]}}]})).unwrap()),
+                            None => ("workspace_observe", "{}".to_owned()),
+                        }
                     } else if query_turns.load(Ordering::SeqCst) {
                         ("task_wait", json!({"seconds":300}).to_string())
                     } else { ("workspace_observe", "{}".to_owned()) };
@@ -2128,12 +2275,16 @@ mod semantic_fixture_composition {
 	// Keep the distinct scenario inputs and owned infrastructure visible in this fixture graph.
 	#![allow(clippy::too_many_arguments)]
 	use super::*;
+	// `maintenance` still chooses the seed: a plain Thread index entry, or a
+	// person's fact in the Thread bank that Built-in Memory recalls.
+	// `learning` and `maintenance` no longer change any memory policy: Built-in
+	// Memory always learns from Runs and maintains observations (ADR 0126).
 	#[rstest::fixture]
 	pub(super) fn semantic_fixture(
 		#[default(None)] allowance: Option<i64>,
 		#[default(None)] _usage: Option<u64>,
 		#[default(false)] maintenance: bool,
-		#[default(false)] learning: bool,
+		#[default(false)] _learning: bool,
 		#[from(semantic_provider_state)] _state: SemanticProviderState,
 		recovery_directory: Arc<tempfile::TempDir>,
 		#[from(recovery_runtime)]
@@ -2177,57 +2328,51 @@ mod semantic_fixture_composition {
 				200
 			);
 		}
-		for (kind, id, config) in [
-			("reranker", "memory-reranker", json!({"provider":"rrf"})),
-			(
-				"tokenizer",
-				"memory-tokenizer",
-				json!({"provider":"utf8_upper_bound"}),
-			),
-			(
-				"memory",
-				"memory",
-				json!({"engine":"hindsight_rust","policy":{
-					"extraction":template["config"]["model"],"derivation":template["config"]["model"],"reflection":template["config"]["model"],
-					"embedding":{"id":"embedding","version":"1.0.0"},"reranker":{"id":"memory-reranker","version":"1.0.0"},"tokenizer":{"id":"memory-tokenizer","version":"1.0.0"},
-					"prices":{"extraction":{"input_per_million":0,"output_per_million":0},"derivation":{"input_per_million":0,"output_per_million":0},"reflection":{"input_per_million":0,"output_per_million":0},"embedding":{"input_per_million":0,"output_per_million":0},"reranker":{"input_per_million":0,"output_per_million":0}},
-					"retention":{"unit_max_age_days":null,"candidate_days":7,"history_days":30,"history_versions":16,"model_result_days":7,"backup_days":7,"purge_after_seconds":60,"purge_batch":32,"max_unit_records":128,"max_model_operations":1024},
-					"bounds":{"max_unit_bytes":8192,"max_input_bytes":8192,"max_units":16,"max_candidates":8,"max_entities":8,"max_evidence":8,"max_links":8,"max_graph_hops":3,"max_graph_visits":32,"max_results":4,"max_context_tokens":8192,"max_model_calls":4,"max_model_tokens":8192,"max_cost_micros":10000,"max_retries":2,"max_call_seconds":30},"semantic_link_min_similarity_millionths":700000,"learn_from_runs":learning,"maintain_observations":maintenance,"refresh_mental_models":false
-				}}),
-			),
-			(
-				"source",
-				"shared-memory",
-				json!({"scope":"thread","memory":{"id":"memory","version":"1.0.0"},"max_tokens":4096}),
-			),
-		] {
-			let (status, response) = common::post(&app, &token, "/api/registry", json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id,"ja":id},"description":{"en":"Native memory fixture"},"config":config})).await;
-			assert_eq!(status, 200, "{response}");
+		// Over HTTP a Thread index takes the Tenant's active embedding (#1123), and
+		// Built-in Memory searches by meaning with that index's embedding (ADR 0126,
+		// 2026-11-24). Select the approved fixture embedding before any index
+		// exists, so the switch is immediate and the index, the memory facts and
+		// the Generation Policy below all name this one Registry definition.
+		{
+			let admin = common::BrowserMapping::new(&f, "acme", "alice").await;
+			let (status, selected) = admin
+				.send(
+					"PUT",
+					"/api/tenants/acme/embedding-settings",
+					json!({"embedding":{"id":"embedding","version":"1.0.0"},"expected_revision":0,"confirm":true}),
+				)
+				.await;
+			assert_eq!(status, 200, "{selected}");
 			assert_eq!(
-				common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":id,"version":"1.0.0"},"expected_revision":0,"enabled":true}))
-				.await
-				.0,
-				200
+				selected["settings"]["active"],
+				json!({"id":"embedding","version":"1.0.0"}),
+				"{selected}"
 			);
 		}
-		template["config"]["bindings"] = json!([{"kind":"memory","target":{"registry_deployment":f.config.deployment,"id":"memory","version":"1.0.0"},"narrow":{}}]);
-		if !maintenance {
-			template["config"]["bindings"].as_array_mut().unwrap().push(json!({"kind":"source","target":{"registry_deployment":f.config.deployment,"id":"shared-memory","version":"1.0.0"},"narrow":{}}));
-		}
+		// Memory, reranker and tokenizer are no longer Registry kinds (#1022):
+		// every Agent has Built-in Memory, which recalls its Thread bank once at
+		// Run start, so the template binds no memory provider or memory Source.
+		template["config"]["bindings"] = json!([]);
 		let spec = json!({"enabled":true,"template":template,"permissions":{"roles":[],"groups":[],"attributes":{}},"approval_required":false,"limits":{"max_agents":2,"max_concurrent":2,"max_depth":2,"token_budget":1000000,"tokens_per_agent":400000,"lifetime_seconds":3600},"embedding":allowance.map(|calls| json!({"provider":{"id":"embedding","version":"1.0.0"},"calls_per_agent":calls,"call_budget":calls*2}))});
 		let (status, response) = common::post(&app, &token, "/api/generation/acme/policies/semantic", json!({"expected_revision":0,"spec":spec}))
 		.await;
 		assert_eq!(status, 200, "{response}");
-		let (status, index) = common::post(&app, &token, &format!("/api/threads/{thread}/semantic/index"), json!({"expected_revision":0,"spec":{"embedding":{"provider":"openai","endpoint":format!("{endpoint}/v1"),"model":"fixture-embedding","model_version":"1","dimensions":3},"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":true,"max_sources":64,"max_results":10,"max_result_tokens":4096,"max_input_bytes":8192}})).await;
+		let (status, index) = common::post(&app, &token, &format!("/api/threads/{thread}/semantic/index"), json!({"expected_revision":0,"spec":{"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":true,"max_sources":64,"max_results":10,"max_result_tokens":4096,"max_input_bytes":8192}})).await;
 		assert_eq!(status, 200, "{index}");
+		assert_eq!(
+			index["spec"]["embedding"]["model"], "fixture-embedding",
+			"the index must take the Tenant's fixture embedding: {index}"
+		);
 
 		if maintenance {
 			assert_eq!(common::post(&app, &token, &format!("/api/threads/{thread}/semantic/entries"), json!({"key":"reference","expected_revision":0,"source":{"kind":"memory","text":"A car carries passengers."},"metadata":{}})).await.0,200);
 		} else {
 			let bank = json!({"home":aidash_domain::nodes::NodeAddress::derived(f.store.deployment.as_str(),"acme").to_string(),"tenant":"acme","workspace":thread,"participant":null});
-			let (status,response)=common::post(&app, &token, &format!("/api/threads/{thread}/memory/operate"), json!({"operation_id":Uuid::now_v7(),"provider":{"id":"memory","version":"1.0.0"},"bank":bank,"action":{"action":"configure_bank","expected_revision":0}})).await;
+			let (status,response)=common::post(&app, &token, &format!("/api/threads/{thread}/memory/operate"), json!({"operation_id":Uuid::now_v7(),"provider":builtin_memory(),"bank":bank,"action":{"action":"configure_bank","expected_revision":0}})).await;
 			assert_eq!(status, 200, "{response}");
-			let (status,response)=common::post(&app, &token, &format!("/api/threads/{thread}/memory/units/mutate"), json!({"operation_id":Uuid::now_v7(),"provider":{"id":"memory","version":"1.0.0"},"bank":bank,"changes":[{"operation":"add","id":Uuid::now_v7(),"content":{"text":"A car carries passengers.","kind":"world","learning":"fact","verification":"unverified","occurred":null,"entities":[],"evidence":[],"links":[]}}]})).await;
+			// A person's Built-in Memory fact cites the Journal of the Run that learned it.
+			let provenance = journal_provenance(&f, original_task, thread).await;
+			let (status,response)=common::post(&app, &token, &format!("/api/threads/{thread}/memory/units/mutate"), json!({"operation_id":Uuid::now_v7(),"provider":builtin_memory(),"bank":bank,"changes":[{"operation":"add","id":Uuid::now_v7(),"content":{"text":"A car carries passengers.","kind":"world","learning":"fact","verification":"unverified","occurred":null,"entities":[],"evidence":[provenance],"links":[]}}]})).await;
 			assert_eq!(status, 200, "{response}");
 		}
 
