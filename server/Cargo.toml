@@ -367,6 +367,10 @@ name = "tool_dispatch"
 path = "src/apps/execution/tests/tool_dispatch.rs"
 
 [[test]]
+name = "tool_dispatch_runs"
+path = "src/apps/execution/tests/tool_dispatch_runs.rs"
+
+[[test]]
 name = "transaction_protocol"
 path = "src/apps/federation/transactions/tests/protocol_suite.rs"
 
