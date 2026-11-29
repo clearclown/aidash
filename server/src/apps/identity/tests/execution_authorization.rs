@@ -636,9 +636,10 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	assert_eq!(status, 200, "{catalog}");
 	// The Tenant's three approved definitions, current built-in declarations,
 	// thread observation Source, the approval Decider, and Built-in
-	// Memory's provider, reranker and tokenizer (#852). Legacy versions are
-	// preserved for pinned Runs but are not automatically listed.
-	assert_eq!(catalog.as_array().unwrap().len(), 8 + builtin_count);
+	// Memory's provider, reranker and tokenizer (#852), and the Tenant
+	// Configurator with its guide (#1155). Legacy versions are preserved for
+	// pinned Runs but are not automatically listed.
+	assert_eq!(catalog.as_array().unwrap().len(), 10 + builtin_count);
 	for (id, version) in [
 		("aidash.workspace_read", "1.1.0"),
 		("aidash.workspace_search", "1.1.0"),
