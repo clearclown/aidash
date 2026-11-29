@@ -296,10 +296,18 @@ impl DutyScope for Adapter<'_> {
 		deleted_at: DateTime<Utc>,
 		definition: &Definition,
 	) -> aidash_application::Result<Uuid> {
-		// Reopen the Duty in the same Node.
+		// Reopen the Duty in the same Node, in its default Scratch Space, where
+		// a Duty's Tasks work (ADR 0162).
 		let place = self.thread_place(deleted).await?;
+		let tenant = tenant(self.access);
 		let person = self.subject().to_owned();
 		let node = aidash_domain::nodes::NodeName::parse(&place.node)?;
+		let default_space = crate::apps::workspaces::repositories::scratch::default_space_id(
+			&mut **self.access.tx,
+			&tenant,
+			&place.node,
+		)
+		.await?;
 		let mut services = NativeScratchServices {
 			policy: self.scratch_policy,
 		};
@@ -308,9 +316,46 @@ impl DutyScope for Adapter<'_> {
 			services: &mut services,
 			person_override: None,
 		};
-		let scratch_space_id =
-			aidash_application::scratch::select_for_thread(&mut scope, &node, None, self.now)
+		let selection = aidash_application::scratch::select_for_thread(
+			&mut scope,
+			&node,
+			Some(default_space),
+			self.now,
+		)
+		.await;
+		let scratch_space_id = match selection {
+			Ok(id) => id,
+			// Explain why the replacement cannot open, as before the default
+			// space replaced the deleted Thread's own one (#991, ADR 0145).
+			Err(
+				error @ (aidash_application::Error::Forbidden
+				| aidash_application::Error::NotFound(_)),
+			) => {
+				let space = crate::apps::workspaces::repositories::scratch::read(
+					&mut **self.access.tx,
+					&tenant,
+					default_space,
+				)
 				.await?;
+				let reason = match space {
+					None => "the Node's default Scratch Space no longer exists",
+					Some(space) if space.state != aidash_domain::scratch::ScratchState::Active => {
+						"the Node's default Scratch Space can no longer be used"
+					}
+					Some(space) if !space.may_use(&person) => {
+						"the Duty's new Thread opens in the Node's default Scratch Space, which you \
+						 cannot use"
+					}
+					Some(_) if matches!(error, aidash_application::Error::Forbidden) => {
+						"the Node's default Scratch Space cannot be used with the current Node access \
+						 or execution policy"
+					}
+					Some(_) => return Err(error),
+				};
+				return Err(aidash_application::Error::Invalid(reason.into()));
+			}
+			Err(error) => return Err(error),
+		};
 		let place = ThreadPlace {
 			scratch_space_id,
 			..place
