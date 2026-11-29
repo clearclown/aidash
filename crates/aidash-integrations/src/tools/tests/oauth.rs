@@ -50,6 +50,11 @@ async fn upstream(
 ) -> MockServiceWorker {
 	upstream_auth(refuse_at, status, permanent, modern, false).await
 }
+/// The path of a recorded request URL, without its query.
+fn path_of(url: &str) -> &str {
+	url.split('?').next().unwrap_or(url)
+}
+
 /// The loopback port of a started worker, for URLs that must name `localhost`.
 fn port_of(worker: &MockServiceWorker) -> String {
 	let url = worker.url();
@@ -582,7 +587,7 @@ async fn brokered_connections_use_only_the_broker_and_preserve_replay_guards(
 	} else {
 		"/v1/forward/mcp"
 	};
-	assert!(requests.iter().all(|r| r.url.path() == expected));
+	assert!(requests.iter().all(|r| path_of(&r.url) == expected));
 	assert!(
 		requests
 			.iter()
@@ -653,9 +658,10 @@ async fn a_public_endpoint_brokered_connection_reaches_a_private_broker(#[case] 
 	assert_eq!(result.unwrap()["content"][0]["text"], "authenticated");
 	let requests = broker.all_calls();
 	assert!(!requests.is_empty());
-	assert!(requests.iter().all(
-		|r| r.url.path() == "/v1/forward/mcp" && r.headers.contains_key("x-aidash-secret-call")
-	));
+	assert!(
+		requests.iter().all(|r| path_of(&r.url) == "/v1/forward/mcp"
+			&& r.headers.contains_key("x-aidash-secret-call"))
+	);
 }
 
 fn assert_connection(error: Error, code: &str, resource: &str, scope: Option<&str>) {
