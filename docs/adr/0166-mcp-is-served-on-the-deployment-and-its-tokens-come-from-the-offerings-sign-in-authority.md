@@ -7,7 +7,7 @@ Decided on 2026-11-29 in the #121 grilling (Issues #1207, #1208 and #121). Outsi
 - **`/mcp` on the Deployment is the single outward entrance.** The MCP entrance lives on the Aidash server. The ACP entrance is a local command, `aidash-connect acp`, that is itself an MCP client of `/mcp`. There is no server-side ACP endpoint.
 - **Tokens come from the Offering's sign-in authority.**
   - **Cloud:** the shared Authentication Server issues `/mcp` tokens. ADR 0083's "initially accepts only first-party Aidash clients" is lifted for MCP clients only. First-party clients keep their current rules.
-  - **Dedicated and Self-hosted:** these keep independent sign-in (ADR 0090 for Desktop on Cloud), so the Deployment's own server is the authorization server for `/mcp`. It authenticates the person through its existing dashboard sign-in.
+  - **Dedicated and Self-hosted:** these keep independent sign-in, so the Deployment's own server is the authorization server for `/mcp`. It authenticates the person through its existing dashboard sign-in.
 - **Rules shared by every Offering**
   - Clients register only through Client ID Metadata Documents.
   - A token acts as the signed-in person and is valid only at that Deployment's `/mcp`.
