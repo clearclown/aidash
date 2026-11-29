@@ -9960,16 +9960,17 @@ async fn stopping_and_withdrawing_carried_versions_reach_partial_carries_on_othe
 		true
 	);
 
-	// The model is withdrawn on the source only, so 1.1.0 carries on the
-	// sibling alone and its row there is Node-scoped.
-	let revision = approval(&source, "model", "1.0.0").await["revision"].clone();
+	// The http tool is withdrawn on the source only (a model approval now
+	// spans every Node, #1154), so 1.1.0 carries on the sibling alone and
+	// its row there is Node-scoped.
+	let revision = approval(&source, "http", "1.0.0").await["revision"].clone();
 	let (status, body) = request(
 		&app,
 		&alice,
 		"POST",
 		"/api/authorization/acme/catalog",
 		json!({
-			"node": source, "entry": {"id": "model", "version": "1.0.0"}, "enabled": false,
+			"node": source, "entry": {"id": "http", "version": "1.0.0"}, "enabled": false,
 			"expected_revision": revision, "scope": "node",
 		}),
 	)
