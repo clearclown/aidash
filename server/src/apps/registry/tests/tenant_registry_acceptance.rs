@@ -252,11 +252,27 @@ async fn the_versions_list_reports_the_approvals_of_the_node_it_names(
 	tenant(&fixture, "acme").await;
 	let owner = credential(&fixture, "acme", "owner").await;
 	assert_eq!(register(&owner, &model("model")).await.0, 200);
+	assert_eq!(
+		register(&owner, &agent("assistant", "1.0.0", "model"))
+			.await
+			.0,
+		200
+	);
 	// A Node-scoped approval stays on its Node; a Deployment-wide one would be
-	// copied to the new Node (#873).
-	let mut node_scoped = approval("model", "1.0.0", true);
+	// copied to the new Node (#873). A model approval always spans every Node
+	// (#1154), so the Node-scoped one is the Agent's.
+	let mut node_scoped = approval("assistant", "1.0.0", true);
 	node_scoped["scope"] = json!("node");
-	assert_eq!(approve(&owner, "acme", json!([node_scoped])).await.0, 200);
+	assert_eq!(
+		approve(
+			&owner,
+			"acme",
+			json!([approval("model", "1.0.0", true), node_scoped])
+		)
+		.await
+		.0,
+		200
+	);
 	// Nodes are administered by a Tenant Administrator Mapping in a browser (#484).
 	let administrator = support::browser_mapping(&fixture, "acme", "owner").await;
 	let (status, second) = administrator
@@ -269,8 +285,8 @@ async fn the_versions_list_reports_the_approvals_of_the_node_it_names(
 			.as_array()
 			.unwrap()
 			.iter()
-			.find(|version| version["entry"]["id"] == "model")
-			.unwrap_or_else(|| panic!("the model is listed: {listed}"))["approval"]
+			.find(|version| version["entry"]["id"] == "assistant")
+			.unwrap_or_else(|| panic!("the Agent is listed: {listed}"))["approval"]
 			.clone()
 	};
 	// Act
