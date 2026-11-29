@@ -240,22 +240,7 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 	})
 	.await
 	.expect("coordinator delegates to the member");
-	let principal: String = aidash_server::database::native::query_scalar(
-		&Query::select()
-			.column(("memory_participants", "principal"))
-			.from(Alias::new("memory_run_bindings"))
-			.inner_join(
-				Alias::new("memory_participants"),
-				Expr::col(("memory_run_bindings", "participant_id"))
-					.equals(("memory_participants", "id")),
-			)
-			.and_where(Expr::col(("memory_run_bindings", "run_id")).eq(Expr::value(member.id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(f.store.pool.in_scope(&TEST_FIXTURE))
-	.await
-	.unwrap();
-	assert_eq!(principal, "alice");
+
 	f.store
 		.control(
 			&TEST_FIXTURE,
@@ -285,6 +270,23 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 	})
 	.await
 	.expect("member reaches its first tool calls");
+	// Built-in Memory admits its participant lazily at the first recall.
+	let principal: String = aidash_server::database::native::query_scalar(
+		&Query::select()
+			.column(("memory_participants", "principal"))
+			.from(Alias::new("memory_run_bindings"))
+			.inner_join(
+				Alias::new("memory_participants"),
+				Expr::col(("memory_run_bindings", "participant_id"))
+					.equals(("memory_participants", "id")),
+			)
+			.and_where(Expr::col(("memory_run_bindings", "run_id")).eq(Expr::value(member.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(f.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	assert_eq!(principal, "alice");
 	if let Some(revoke_run) = revoke_run {
 		let denial = if revoke_run {
 			json!({"id":"revoke-run","effect":"deny","subjects":{"ids":[member_subject]},"actions":["run.read"],"resources":{"kinds":["run"],"ids":[member.id.to_string()]}})

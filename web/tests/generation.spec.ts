@@ -85,14 +85,18 @@ async function createGenerationScenario(
       });
       if (current.ok()) {
         const index = await current.json();
+        // The read projection includes the Tenant-owned embedding; index
+        // mutations accept only the Thread's own options.
+        const spec = { ...index.spec, enabled: false };
+        delete spec.embedding;
         const response = await request.post(`${semanticRoot}/index`, {
           headers: cleanupHeaders,
           data: {
             expected_revision: index.revision,
-            spec: { ...index.spec, enabled: false },
+            spec,
           },
         });
-        expect(response.ok()).toBe(true);
+        expect(response.ok(), await response.text()).toBe(true);
       }
     }
   };
@@ -415,12 +419,18 @@ async function createGenerationScenario(
       },
       credential.token,
     );
+    // Workspace retrieval reads Thread records; Built-in Memory owns facts.
+    const message = await api(
+      `/api/threads/${thread.id}/channel-messages`,
+      { content: "A car carries passengers.", idempotency_key: randomUUID() },
+      credential.token,
+    );
     const memory = await api(
       `${semanticRoot}/entries`,
       {
         key: "vehicle",
         expected_revision: 0,
-        source: { kind: "memory", text: "A car carries passengers." },
+        source: { kind: "message", id: message.message.id },
         metadata: {},
       },
       credential.token,

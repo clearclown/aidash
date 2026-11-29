@@ -638,14 +638,14 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	let (status, catalog) = request(&app, &token, "GET", "/api/registry", Value::Null).await;
 	assert_eq!(status, 200, "{catalog}");
 	// The Tenant's three approved definitions, current built-in declarations,
-	// thread observation Source and the approval Decider. Built-in Memory is
+	// thread observation Source and the default embedding. Built-in Memory is
 	// composed by the Node, not stored as Registry rows (#1022). Legacy
 	// versions are preserved for pinned Runs but are not automatically listed.
 	assert_eq!(catalog.as_array().unwrap().len(), 5 + builtin_count);
 	for (id, version) in [
-		("aidash.workspace_read", "1.1.0"),
-		("aidash.workspace_search", "1.1.0"),
-		("aidash.attachment_copy", "1.0.1"),
+		("aidash.workspace_read", "1.3.0"),
+		("aidash.workspace_search", "1.2.0"),
+		("aidash.attachment_copy", "1.1.0"),
 	] {
 		assert!(
 			catalog
@@ -661,13 +661,13 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 			.as_array()
 			.unwrap()
 			.iter()
-			.any(|entry| entry["id"] == "aidash.approval-decider")
+			.any(|entry| entry["id"] == "aidash.embedding")
 	);
 	let (status, _) = request(
 		&app,
 		&token,
 		"GET",
-		"/api/registry/aidash.approval-decider/1.0.0",
+		"/api/registry/aidash.embedding/1.0.0",
 		Value::Null,
 	)
 	.await;
@@ -706,9 +706,8 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	assert_eq!(status, 200, "{other_catalog}");
 	let other_catalog = other_catalog.as_array().unwrap();
 	// The current declarations are listed for every Tenant: the built-in
-	// tools, the approval Decider, the thread observation Source and
-	// Built-in Memory's three definitions.
-	assert_eq!(other_catalog.len(), builtin_count + 5);
+	// tools, the thread observation Source and the default embedding.
+	assert_eq!(other_catalog.len(), builtin_count + 2);
 	assert!(
 		other_catalog
 			.iter()
@@ -7552,6 +7551,15 @@ async fn a_run_can_delegate_its_new_task_after_reading_a_failed_delegate_and_a_s
 	.await;
 	let evidence = rig.create_task(leader, "Gather evidence", &[]).await;
 	let member = rig.delegate(leader, evidence, "subnode-second").await;
+	// Reading a Task does not read its Run. Give the leader actual member
+	// output so the authorization dependency comes from delivered content.
+	rig.call(
+		member,
+		"thread_message",
+		json!({"content":"Evidence gathered by the member"}),
+		"member-evidence",
+	)
+	.await;
 	rig.call(
 		leader,
 		"thread_observe",
@@ -8532,7 +8540,7 @@ async fn subnode_member_cannot_read_the_creating_runs_thread(
 			"lead-copies-creator-attachment",
 			"attachment_copy",
 			json!({
-				"id":attachment,"path":"copied.png","expected_revision":0,"idempotency_key":Uuid::new_v4()
+				"id":attachment,"path":"copied.png","idempotency_key":Uuid::new_v4()
 			}),
 		),
 	]);
@@ -8803,51 +8811,111 @@ async fn post_pixel(rig: &SubnodeRig, thread: Uuid, content: &str) -> (Uuid, Uui
 	)
 }
 
-/// A member Run that holds a copy of a Thread Attachment in its Working Area.
+/// A member Run using a named Scratch Space and an owned Runner protocol peer.
 struct LateFiles {
 	late: LateSubnode,
-	area: Uuid,
+	space: Uuid,
 	attachment: Uuid,
+	files: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
+	_runner: reinhardt::test::fixtures::server::TestServerGuard,
 }
 
 impl LateFiles {
-	async fn new(rig: &SubnodeRig) -> Self {
+	async fn new(rig: &mut SubnodeRig) -> Self {
+		use base64::{Engine as _, engine::general_purpose::STANDARD};
+		use reinhardt::query::{PostgresQueryBuilder, Query};
+		use sha2::{Digest as _, Sha256};
+
 		let late = late_subnode(rig, &SUBNODE_FILE_TOOLS).await;
-		let (status, area) = request(
+		// A named space has the same human reader as the private Subnode. The
+		// Node's default space would disclose its attachments to other Agents.
+		let (status, space) = request(
 			&rig.app,
 			&rig.token,
-			"GET",
-			&format!("/api/executions/{}/execution-scope", late.member.id),
-			Value::Null,
+			"POST",
+			"/api/scratch-spaces",
+			json!({"node":rig.node.node,"name":"Late Subnode files"}),
 		)
 		.await;
-		assert_eq!(status, 200, "working area: {area}");
-		let area = Uuid::parse_str(area["id"].as_str().unwrap()).unwrap();
+		assert_eq!(status, 200, "scratch space: {space}");
+		let space: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
+		sqlx::query(
+			&Query::update()
+				.table("threads")
+				.value("scratch_space_id", space)
+				.and_where(Expr::col("id").eq(Expr::value(late.thread)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(rig.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		let files = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
+			String,
+			Vec<u8>,
+		>::new()));
+		let saved = files.clone();
+		let run = late.member.id;
+		let router = reinhardt::ServerRouter::new().handler("/{*rest}", upstream_fixtures::any_handler(move |request: reinhardt::Request| {
+			let input = request.json::<Value>().unwrap();
+			assert_eq!(input["scratch_space_id"], json!(space));
+			let mut files = saved.lock().unwrap();
+			let response = match request.uri.path() {
+				"/v2/files/write" => {
+					assert_eq!(input["run_id"], json!(run));
+					assert_eq!(input["offset"], 0);
+					assert_eq!(input["final"], true);
+					let bytes = STANDARD.decode(input["data"].as_str().unwrap()).unwrap();
+					assert_eq!(bytes, LATE_PIXEL);
+					let size = bytes.len();
+					files.insert(input["path"].as_str().unwrap().to_owned(), bytes);
+					json!({"size":size})
+				}
+				"/v2/files/manifest" => {
+					let path = input["root"].as_str().unwrap();
+					let bytes = files.get(path).expect("a copied file");
+					json!({"files":[{"path":path,"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}],"skipped_symlinks":[],"truncated":false})
+				}
+				"/v2/files/read" => {
+					let bytes = files.get(input["path"].as_str().unwrap()).expect("a copied file");
+					assert_eq!(input["offset"], 0);
+					json!({"data":STANDARD.encode(bytes),"size":bytes.len(),"next_offset":bytes.len(),"eof":true})
+				}
+				path => panic!("unexpected Runner request: {path}"),
+			};
+			async move { reinhardt::Response::ok().with_json(&response).unwrap() }
+		}));
+		let runner = upstream_fixtures::upstream(Arc::new(router)).await;
+		let mut profile = (*rig.f.store.capabilities.0).clone();
+		profile.runner = Some(
+			serde_json::from_value(json!({
+				"endpoint":runner.url,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+				"image":"fixture","runtime_class":"fixture","namespace":"fixture"
+			}))
+			.unwrap(),
+		);
+		rig.f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
 		let (_, attachment) = post_pixel(rig, late.thread, "A pixel").await;
 		Self {
 			late,
-			area,
+			space,
 			attachment,
+			files,
+			_runner: runner,
 		}
 	}
 
-	async fn area_revision(&self, rig: &SubnodeRig) -> i64 {
-		sqlx::query_scalar("SELECT revision FROM core_execution_scopes WHERE id = $1")
-			.bind(self.area)
-			.fetch_one(rig.f.store.pool.fixture_driver())
-			.await
-			.unwrap()
+	fn write_count(&self) -> usize {
+		self.files.lock().unwrap().len()
 	}
 
 	/// Copy the attachment to `sent.png` while the Subnode is active, so that
-	/// the Working Area holds a file to send.
+	/// the Scratch Space holds a file to send.
 	async fn copy_before_the_end(&self, rig: &SubnodeRig) {
-		let revision = self.area_revision(rig).await;
 		assert!(
 			rig.script(
 				self.late.member.id,
 				"attachment_copy",
-				json!({"id":self.attachment,"path":"sent.png","expected_revision":revision,"idempotency_key":Uuid::new_v4()}),
+				json!({"id":self.attachment,"path":"sent.png","idempotency_key":Uuid::new_v4()}),
 				"copy-before-the-end",
 			)
 			.await
@@ -8856,7 +8924,8 @@ impl LateFiles {
 			.result_of(self.late.member.id, "copy-before-the-end")
 			.await
 			.expect("the copy ran");
-		assert_eq!(copied["file"]["path"], "sent.png", "copy: {copied}");
+		assert_eq!(copied["status"], "completed", "copy: {copied}");
+		assert_eq!(copied["path"], "sent.png", "copy: {copied}");
 	}
 
 	/// Record the member's late call, as the model would have chosen it before
@@ -8869,7 +8938,7 @@ impl LateFiles {
 			),
 			LateCall::Copy => (
 				"attachment_copy",
-				json!({"id":self.attachment,"path":"late.png","expected_revision":self.area_revision(rig).await,"idempotency_key":Uuid::new_v4()}),
+				json!({"id":self.attachment,"path":"late.png","idempotency_key":Uuid::new_v4()}),
 			),
 		};
 		rig.stage(self.late.member.id, name, arguments, "late-call")
@@ -8877,8 +8946,8 @@ impl LateFiles {
 	}
 
 	/// What the call left behind: a message from the member, an attachment that
-	/// it posted, or a new Working Area revision.
-	async fn written(&self, rig: &SubnodeRig, call: LateCall, revision: i64) -> bool {
+	/// it posted, or a file written to the Runner.
+	async fn written(&self, rig: &SubnodeRig, call: LateCall, writes_before: usize) -> bool {
 		let driver = rig.f.store.pool.fixture_driver();
 		match call {
 			LateCall::Message => {
@@ -8900,7 +8969,7 @@ impl LateFiles {
 				// The person's attachment is the only one before a send.
 				messages > 0 || attachments > 1
 			}
-			LateCall::Copy => self.area_revision(rig).await != revision,
+			LateCall::Copy => self.write_count() != writes_before,
 		}
 	}
 }
@@ -8913,18 +8982,41 @@ enum LateCall {
 	Copy,
 }
 
-/// Hold `Working Area` row `area` in a test transaction, as a send or copy that
-/// has passed the tool's entrance and not yet written would wait on it.
-async fn hold_area(
+/// Block publication after its Subnode lock: a copy settles its Scratch Space,
+/// while a message inserts an attachment. The Thread itself is read earlier
+/// during authorization and cannot serve as this publication barrier.
+async fn hold_file_write(
 	rig: &SubnodeRig,
-	area: Uuid,
+	files: &LateFiles,
+	call: LateCall,
 ) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
+	use reinhardt::query::{LockType, PostgresQueryBuilder, Query};
+
 	let mut tx = rig.f.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SELECT id FROM core_execution_scopes WHERE id = $1 FOR UPDATE")
-		.bind(area)
-		.fetch_one(&mut *tx)
-		.await
-		.unwrap();
+	match call {
+		LateCall::Copy => {
+			sqlx::query(
+				&Query::select()
+					.column("id")
+					.from("scratch_spaces")
+					.and_where(Expr::col("id").eq(Expr::value(files.space)))
+					.lock(LockType::Update)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+		}
+		LateCall::Message => {
+			// Reinhardt Query has no table-lock statement. This fixture-only
+			// lock blocks INSERT without blocking earlier authorization reads.
+			sqlx::query("LOCK TABLE channel_attachments IN SHARE MODE")
+				.execute(&mut *tx)
+				.await
+				.unwrap();
+		}
+	}
+
 	let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
 		.fetch_one(&mut *tx)
 		.await
@@ -9057,23 +9149,28 @@ async fn the_end_waits_for_a_call_in_progress(
 	ending: Ending,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
-	let rig =
+	let mut rig =
 		SubnodeRig::with_working_areas(&f, &fixture.application, &["subnode-leader"], true).await;
-	let files = LateFiles::new(&rig).await;
+	let files = LateFiles::new(&mut rig).await;
 	if matches!(call, LateCall::Message) {
 		files.copy_before_the_end(&rig).await;
 	}
-	let revision = files.area_revision(&rig).await;
-	let (hold, holder) = hold_area(&rig, files.area).await;
+	let writes_before = files.write_count();
+	let (hold, holder) = hold_file_write(&rig, &files, call).await;
 	files.stage(&rig, call).await;
-	let worker = start_worker(&rig);
-	until_waiting(
-		&rig,
-		holder,
-		"the call to wait on the Working Area",
-		|(direct, _)| direct >= 1,
-	)
-	.await;
+	let mut worker = start_worker(&rig);
+	tokio::select! {
+		_ = until_waiting(
+			&rig,
+			holder,
+			"the file call to wait before publication",
+			|(direct, _)| direct >= 1,
+		) => {},
+		result = &mut worker => panic!(
+			"the held call finished early: {result:?}; receipt: {:?}",
+			rig.result_of(files.late.member.id, "late-call").await
+		),
+	}
 	let end = start_end(&rig, ending, files.late.subnode);
 	// Wait until the end queues behind the call, or finishes without waiting.
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -9088,13 +9185,13 @@ async fn the_end_waits_for_a_call_in_progress(
 		!end.is_finished(),
 		"the end must wait for the call in progress"
 	);
-	assert!(!files.written(&rig, call, revision).await);
+	assert!(!files.written(&rig, call, writes_before).await);
 	hold.rollback().await.unwrap();
 	worker.await.unwrap();
 	let (status, body) = end.await.unwrap();
 	assert_eq!(status, 200, "end: {body}");
 	assert!(
-		files.written(&rig, call, revision).await,
+		files.written(&rig, call, writes_before).await,
 		"the call committed before the end"
 	);
 	assert_eq!(subnode_state(&rig, files.late.subnode).await, "dissolved");
@@ -9105,13 +9202,13 @@ async fn the_end_waits_for_a_call_in_progress(
 /// and the Run ends as cancelled.
 async fn a_call_after_the_end_is_refused(fixture: common::ApplicationFixture, call: LateCall) {
 	let (f, url, schema) = fixture.runtime.parts();
-	let rig =
+	let mut rig =
 		SubnodeRig::with_working_areas(&f, &fixture.application, &["subnode-leader"], true).await;
-	let files = LateFiles::new(&rig).await;
+	let files = LateFiles::new(&mut rig).await;
 	if matches!(call, LateCall::Message) {
 		files.copy_before_the_end(&rig).await;
 	}
-	let revision = files.area_revision(&rig).await;
+	let writes_before = files.write_count();
 	let attachments_before: i64 =
 		sqlx::query_scalar("SELECT count(*) FROM channel_attachments WHERE thread_id = $1")
 			.bind(files.late.thread)
@@ -9167,7 +9264,7 @@ async fn a_call_after_the_end_is_refused(fixture: common::ApplicationFixture, ca
 	ending.commit().await.unwrap();
 	worker.await.unwrap();
 	assert!(
-		!files.written(&rig, call, revision).await,
+		!files.written(&rig, call, writes_before).await,
 		"a call after the end must write nothing"
 	);
 	let attachments_after: i64 =

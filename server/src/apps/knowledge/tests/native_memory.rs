@@ -808,29 +808,53 @@ async fn four_arm_recall_is_native_bounded_and_model_calls_are_memoized(
 	drop(server);
 }
 
-/// Every case runs the Agent's Built-in Memory. Its fixed policy and its
-/// forgiving read journal (#852 decision 8) leave no journal-bound, provider
-/// switch, OnDemand primary or invalidated-writer case to run.
+/// Built-in Memory selects facts once at Run start and rechecks them before
+/// inference. Its optional recall transaction and the accepted model-response
+/// transaction are separate; failure must not invent reads or accept a response.
+async fn wait_for_memory_unit_projection(store: &Store, id: Uuid) {
+	tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		loop {
+			aidash_server::semantic::worker::sweep(store).await.unwrap();
+			let state: String = aidash_server::database::native::query_scalar(
+				&Query::select()
+					.column("state")
+					.from("semantic_entries")
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(store.pool.in_scope(&TEST_FIXTURE))
+			.await
+			.unwrap();
+			assert_ne!(state, "ERROR", "Unit indexing failed");
+			assert_ne!(state, "REVOKED", "Unit indexing authority failed");
+			if state == "READY" {
+				break;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("the Unit must be indexed before testing delivery");
+}
+
 #[rstest]
 #[case::success("success")]
 #[case::reflection("reflection")]
-#[case::commit_failure("commit_failure")]
+#[case::recall_commit_failure("commit_failure")]
 #[case::accepted_save_failure("accepted_save_failure")]
 #[case::accepted_lease_lost("accepted_lease_lost")]
-#[case::shared_read_revoked("shared_read_revoked")]
-#[case::extra_on_demand("extra_on_demand")]
+#[case::recall_read_revoked("recall_read_revoked")]
+#[case::unrelated_bank_denied("unrelated_bank_denied")]
 #[tokio::test]
-async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own_correction(
+async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 	#[future] database: DatabaseFixture,
 	bounds: Bounds,
 	#[case] delivery: &str,
 
 	#[future(awt)]
-	#[from(
-		home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own_correction_provider
-	)]
+	#[from(initial_memory_reads_obey_commit_and_authority_boundaries_provider)]
 	#[with(delivery == "reflection")]
-	fixture: HomeRunReadsSurviveReindexButTheWriterIsInvalidatedByItsOwnCorrectionProvider,
+	fixture: InitialMemoryReadsObeyCommitAndAuthorityBoundariesProvider,
 	runtime_controls: RuntimeControls,
 ) {
 	let id = fixture.state.id;
@@ -855,111 +879,9 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 		65_536,
 	)
 	.await;
-	let mixed_on_demand = delivery == "extra_on_demand";
-	let shared_source = mixed_on_demand || delivery == "shared_read_revoked";
+	let unrelated_bank_denied = delivery == "unrelated_bank_denied";
 	let primary = builtin_memory();
-	let on_demand_declaration = || {
-		use aidash_domain::{
-			context::source::PinPolicy,
-			registry::bindings::{
-				QualifiedRef,
-				sources::{NativeContext, NativeSource},
-			},
-		};
-		let mut declaration = NativeContext {
-			schema_version: 1,
-			context_source: None,
-			source: NativeSource::SemanticMemory {},
-		}
-		.declaration(&QualifiedRef {
-			registry_deployment: store.deployment.to_string(),
-			id: primary.id.clone(),
-			version: primary.version.clone(),
-		});
-		declaration.pin = PinPolicy::OnDemand;
-		serde_json::to_value(declaration).unwrap()
-	};
-	let roomy_model = mixed_on_demand || delivery == "shared_read_revoked";
-	if roomy_model {
-		let mut model = registry
-			.get(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"m",
-				"1.0.0",
-			)
-			.await
-			.unwrap();
-		model.id = "two-bank-model".into();
-		model.binding_normalization = None;
-		// Both complete Banks must reach the provider for the revocation and
-		// OnDemand controls; a clipped shared Bank cannot exercise either guard.
-		model.config["context_window"] = json!(65_536);
-		registry
-			.register(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				model,
-			)
-			.await
-			.unwrap();
-	}
-	let agent_ref = if shared_source {
-		let mut shared_config = json!({"scope":"thread","memory":primary,"max_tokens":8192});
-		if delivery == "extra_on_demand" {
-			shared_config["context_source"] = on_demand_declaration();
-		}
-		registry
-			.register(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				entry("source", "shared-source", shared_config),
-			)
-			.await
-			.unwrap();
-		let shared = Bank {
-			home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
-				.to_string(),
-			tenant: "acme".into(),
-			thread,
-			participant: None,
-		};
-		memory::operate(
-			&store,
-			&administrator(&store).await,
-			memory::Operation {
-				operation_id: Uuid::now_v7(),
-				provider: primary.clone(),
-				bank: shared,
-				action: memory::Action::ConfigureBank {
-					expected_revision: 0,
-				},
-			},
-		)
-		.await
-		.unwrap();
-		let mut agent = registry
-			.get(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				"a",
-				"1.0.0",
-			)
-			.await
-			.unwrap();
-		agent.id = "late-agent".into();
-		agent.binding_normalization = None;
-		if roomy_model {
-			agent.config["model"] = json!(reference("two-bank-model"));
-		}
-		agent.config["bindings"].as_array_mut().unwrap().push(json!({"kind":"source","target":{"registry_deployment":"aidash://native-memory","id":"shared-source","version":"1.0.0"},"narrow":{}}));
-		registry
-			.register(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				agent,
-			)
-			.await
-			.unwrap();
-		reference("late-agent")
-	} else {
-		reference("a")
-	};
+	let agent_ref = reference("a");
 	let authorization = Authorization {
 		pool: store.pool.clone(),
 	};
@@ -968,7 +890,7 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 		&agent_ref.id,
 		&agent_ref.version,
 	);
-	let policy = json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},owner:{"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]});
+	let policy = json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},owner.clone():{"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]});
 	authorization
 		.replace(
 			"acme",
@@ -984,36 +906,6 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 				"acme",
 				&aidash_domain::nodes::NodeName::derived("acme"),
 				&reference(id),
-				0,
-				true,
-				"deployment_administrator",
-			)
-			.await
-			// The fixture Subject may have approved it already.
-			.ok();
-	}
-	if shared_source {
-		for reference in [&agent_ref, &reference("shared-source")] {
-			authorization
-				.set_catalog(
-					"acme",
-					&aidash_domain::nodes::NodeName::derived("acme"),
-					reference,
-					0,
-					true,
-					"deployment_administrator",
-				)
-				.await
-			// The fixture Subject may have approved it already.
-			.ok();
-		}
-	}
-	if roomy_model {
-		authorization
-			.set_catalog(
-				"acme",
-				&aidash_domain::nodes::NodeName::derived("acme"),
-				&reference("two-bank-model"),
 				0,
 				true,
 				"deployment_administrator",
@@ -1049,33 +941,28 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 	);
 	initial.provider = primary.clone();
 	memory::mutate(&store, &actor, initial).await.unwrap();
-	aidash_server::semantic::worker::sweep(&store)
-		.await
-		.unwrap();
-	let projections = aidash_server::database::native::query(
-		&Query::select()
-			.columns(["state", "last_error"].map(Alias::new))
-			.from(Alias::new("semantic_entries"))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(store.pool.in_scope(&TEST_FIXTURE))
-	.await
-	.unwrap();
-	for row in projections {
-		assert_eq!(
-			row.try_get::<String>("state").unwrap(),
-			"READY",
-			"initial Unit must be indexed before the delivery regression: {:?}",
-			row.try_get::<Option<String>>("last_error").unwrap()
-		);
-	}
+	wait_for_memory_unit_projection(&store, id).await;
 
 	let shared_unit = Uuid::now_v7();
-	if delivery == "shared_read_revoked" || mixed_on_demand {
+	if unrelated_bank_denied {
 		let shared = Bank {
 			participant: None,
 			..participant.bank.clone()
 		};
+		memory::operate(
+			&store,
+			&actor,
+			memory::Operation {
+				operation_id: Uuid::now_v7(),
+				provider: primary.clone(),
+				bank: shared.clone(),
+				action: memory::Action::ConfigureBank {
+					expected_revision: 0,
+				},
+			},
+		)
+		.await
+		.unwrap();
 		let mut addition = mutation(
 			&shared,
 			Change::Add {
@@ -1089,42 +976,24 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 			.await
 			.unwrap();
 	}
-	if reflect {
-		memory::mutate(
-			&store,
-			&actor,
-			mutation(
-				&participant.bank,
-				Change::Add {
-					id: reflection_id,
-					content: content("Reflection-only ancestor"),
-				},
-			),
-		)
-		.await
-		.unwrap();
-		aidash_server::semantic::worker::sweep(&store)
-			.await
-			.unwrap();
-	}
 	if matches!(delivery, "commit_failure" | "accepted_save_failure") {
-		// DDL exception: SeaQuery cannot express PostgreSQL deferred constraint
-		// triggers. Reject the enclosing task-snapshot commit after reads are
-		// staged, before inference, rather than failing the read insert. Only
-		// the table owner can add a trigger; the server role holds DML.
+		// DDL exception: Reinhardt Query cannot express deferred constraint
+		// triggers. Fail either the optional Run-start recall commit or the
+		// later transaction that accepts the model response into its Journal.
+		// Only the table owner can add a trigger; the server role holds DML.
 		let owner: aidash_server::database::native::Pool =
 			crate::native_database::owner_pool(store.pool.fixture_driver())
 				.await
 				.into();
 		let mut tx = owner.begin(&TEST_FIXTURE).await.unwrap();
-		let table = if delivery == "accepted_save_failure" {
-			"memory_run_reads"
+		let trigger = if delivery == "commit_failure" {
+			"AFTER INSERT ON memory_run_reads DEFERRABLE INITIALLY DEFERRED FOR EACH ROW"
 		} else {
-			"run_task_snapshots"
+			"AFTER UPDATE ON task_executions DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (jsonb_array_length(COALESCE(NEW.context->'source_deliveries', '[]'::jsonb)) > jsonb_array_length(COALESCE(OLD.context->'source_deliveries', '[]'::jsonb)))"
 		};
 		let ddl = [
 			"CREATE FUNCTION reject_context_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture context commit failure'; END $$".to_owned(),
-			format!("CREATE CONSTRAINT TRIGGER reject_context_commit AFTER INSERT ON {table} DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_context_commit()"),
+			format!("CREATE CONSTRAINT TRIGGER reject_context_commit {trigger} EXECUTE FUNCTION reject_context_commit()"),
 		];
 		for ddl in ddl {
 			aidash_server::database::native::query(&ddl)
@@ -1225,10 +1094,10 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 		.into_iter()
 		.find(|run| run.task_id == task.id)
 		.unwrap();
-	if delivery == "extra_on_demand" {
+	if delivery == "unrelated_bank_denied" {
 		let mut denied = policy.clone();
 		denied["policies"].as_array_mut().unwrap().push(json!({
-			"id":"deny-only-on-demand-bank","effect":"deny","subjects":{"any":true},
+			"id":"deny-unrelated-bank","effect":"deny","subjects":{"any":true},
 			"actions":["memory.read"],"resources":{"kinds":["memory"]},
 			"condition":{"op":"eq","left":{"source":"resource","path":"/shared"},"right":{"source":"literal","value":true}}
 		}));
@@ -1260,33 +1129,112 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 		);
 	}
 	if delivery == "accepted_lease_lost" {
-		*invalidate.lock().unwrap() = Some((f.store.clone(), run.id, None));
-	}
-	if delivery == "shared_read_revoked" {
-		let mut revoked = policy;
-		revoked["policies"].as_array_mut().unwrap().push(json!({"id":"shared-only-revocation","effect":"deny","subjects":{"any":true},"actions":["memory.read"],"resources":{"kinds":["memory"]},"condition":{"op":"eq","left":{"source":"resource","path":"/shared"},"right":{"source":"literal","value":true}}}));
-		*invalidate.lock().unwrap() = Some((f.store.clone(), run.id, Some(revoked)));
+		*invalidate.lock().unwrap() = Some((f.store.clone(), run.id));
 	}
 	let worker = aidash_server::harness::Harness {
 		federation: f.clone(),
 	};
-	let accepted_save_rejected = matches!(
-		delivery,
-		"accepted_save_failure" | "accepted_lease_lost" | "shared_read_revoked"
-	);
+	if reflect || delivery == "recall_read_revoked" {
+		worker.worker_once().await.unwrap();
+		let recalled = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		assert_eq!(recalled.phase().as_str(), "THINKING");
+		let sources: Vec<_> = recalled
+			.context
+			.history
+			.iter()
+			.filter_map(|entry| match &entry.event {
+				aidash_domain::context::ContextEvent::MemoryRecall {
+					sources,
+					unavailable: false,
+					..
+				} => Some(sources.as_slice()),
+				_ => None,
+			})
+			.flatten()
+			.collect();
+		assert_eq!(sources.len(), 1, "initial recall sources: {sources:?}");
+		assert!(matches!(sources[0], Evidence::Unit { id: source, .. } if *source == id));
+	}
+	// Introduce a new fact only after the successful initial recall. A failed
+	// reflection must not add it to the Run's already accepted read roots.
+	if reflect {
+		memory::mutate(
+			&f.store,
+			&actor,
+			mutation(
+				&participant.bank,
+				Change::Add {
+					id: reflection_id,
+					content: content("Reflection-only ancestor"),
+				},
+			),
+		)
+		.await
+		.unwrap();
+		wait_for_memory_unit_projection(&f.store, reflection_id).await;
+	}
+	if delivery == "recall_read_revoked" {
+		let mut revoked = policy;
+		revoked["policies"].as_array_mut().unwrap().push(json!({
+			"id":"recall-revocation","effect":"deny","subjects":{"ids":[owner]},
+			"actions":["memory.read"],"resources":{"kinds":["memory"]}
+		}));
+		authorization
+			.replace(
+				"acme",
+				2,
+				serde_json::from_value(revoked).unwrap(),
+				"deployment_administrator",
+			)
+			.await
+			.unwrap();
+		worker.worker_once().await.unwrap();
+		let stopped = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		assert!(
+			captured.lock().unwrap().is_empty(),
+			"revoked facts never reach inference"
+		);
+		assert_eq!(
+			stopped.control,
+			aidash_domain::RunControl::Paused,
+			"{:?}",
+			stopped.error
+		);
+		assert!(stopped.error.is_some(), "the authority refusal is recorded");
+		let reads: Vec<Uuid> = aidash_server::database::native::query_scalar(
+			&Query::select()
+				.column("unit_id")
+				.from("memory_run_reads")
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(f.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+		assert_eq!(
+			reads,
+			vec![id],
+			"revocation does not erase the accepted read history"
+		);
+		return;
+	}
+	let accepted_save_rejected =
+		matches!(delivery, "accepted_save_failure" | "accepted_lease_lost");
 	for _ in 0..4 {
 		let attempt =
 			tokio::time::timeout(std::time::Duration::from_secs(15), worker.worker_once())
 				.await
 				.expect("native inference and explicit recall must not deadlock");
-		if !matches!(delivery, "commit_failure" | "accepted_lease_lost") {
+		if !matches!(delivery, "accepted_save_failure" | "accepted_lease_lost") {
 			attempt.unwrap();
 		}
 
-		if accepted_save_rejected && !captured.lock().unwrap().is_empty() {
+		if (accepted_save_rejected || delivery == "commit_failure")
+			&& !captured.lock().unwrap().is_empty()
+		{
 			break;
 		}
-		if mixed_on_demand && !captured.lock().unwrap().is_empty() {
+		if unrelated_bank_denied && !captured.lock().unwrap().is_empty() {
 			break;
 		}
 		if (reflect && captured.lock().unwrap().len() > 1)
@@ -1302,7 +1250,7 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 			break;
 		}
 	}
-	if mixed_on_demand {
+	if unrelated_bank_denied {
 		let requests = captured.lock().unwrap().clone();
 		let accepted = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 		assert_eq!(
@@ -1314,30 +1262,19 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 		assert_eq!(accepted.error, None);
 		let primary_text = "東京の地下鉄を利用する。 Use the subway in Tokyo.";
 		let shared_text = "Shared Tokyo subway source";
-		// The Agent's own Built-in Memory is delivered Always; the extra
-		// Source's shared Bank is OnDemand.
-		let (delivered_text, excluded_text, delivered_unit, delivered_source) =
-			(primary_text, shared_text, id, primary.id.as_str());
 		let request = requests[0].to_string();
 		assert!(
-			request.contains(delivered_text),
-			"Always content must reach the model: {request}"
+			request.contains(primary_text),
+			"the selected fact must reach the model: {request}"
 		);
 		assert!(
-			!request.contains(excluded_text),
-			"OnDemand content must not reach the model: {request}"
+			!request.contains(shared_text),
+			"an unrelated denied bank must not be read: {request}"
 		);
-		let bank_deliveries = accepted
-			.context
-			.source_deliveries
-			.iter()
-			.filter(|receipt| {
-				receipt.identity.source.id == primary.id
-					|| receipt.identity.source.id == "shared-source"
-			})
-			.collect::<Vec<_>>();
-		assert_eq!(bank_deliveries.len(), 1);
-		assert_eq!(bank_deliveries[0].identity.source.id, delivered_source);
+		assert_eq!(
+			requests[0]["snapshot"]["memory_recall"]["facts"][0]["id"],
+			json!(id)
+		);
 		let reads: Vec<Uuid> = aidash_server::database::native::query_scalar(
 			&Query::select()
 				.column(Alias::new("unit_id"))
@@ -1348,69 +1285,84 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 		.scalar_all(f.store.pool.in_scope(&TEST_FIXTURE))
 		.await
 		.unwrap();
-		assert_eq!(
-			reads,
-			vec![delivered_unit],
-			"only accepted Always content earns a full read"
-		);
+		assert_eq!(reads, vec![id], "only the Run-start fact earns a full read");
 		drop(provider);
 		return;
 	}
 	if delivery == "commit_failure" || accepted_save_rejected {
-		assert_eq!(
-			captured.lock().unwrap().len(),
-			usize::from(accepted_save_rejected),
-			"only accepted-save failure reaches the provider; pre-read failure never does"
-		);
-		if delivery == "shared_read_revoked" {
-			let actual = captured.lock().unwrap()[0]["snapshot"]["semantic_memory"].clone();
-			assert_eq!(
-				actual["memory"]["banks"][1]["recall"]["units"][0]["id"],
-				json!(shared_unit),
-				"the shared Unit must actually reach the provider before its authority is revoked: {actual:?}"
-			);
-		}
-		let count: i64 = aidash_server::database::native::query_scalar(
+		let frames = captured.lock().unwrap().clone();
+		assert_eq!(frames.len(), 1, "the model was called exactly once");
+		let stored = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let reads: Vec<Uuid> = aidash_server::database::native::query_scalar(
 			&Query::select()
-				.expr(reinhardt::query::Func::count(
-					Expr::col(reinhardt::query::ColumnRef::Asterisk).into(),
-				))
-				.from(Alias::new("memory_run_reads"))
+				.column("unit_id")
+				.from("memory_run_reads")
 				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_one(f.store.pool.in_scope(&TEST_FIXTURE))
+		.scalar_all(f.store.pool.in_scope(&TEST_FIXTURE))
 		.await
 		.unwrap();
-		let stored = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
-		assert_eq!(
-			count,
-			0,
-			"earlier successful Bank must leave no phantom read; phase={:?}; deliveries={:?}",
-			stored.phase(),
-			stored.context.source_deliveries
-		);
-		assert!(
-			stored.context.source_deliveries.is_empty(),
-			"rejected save cannot adopt delivery evidence"
-		);
-		if delivery == "shared_read_revoked" {
-			assert_eq!(stored.control, aidash_domain::RunControl::Paused);
+		if delivery == "commit_failure" {
+			assert!(
+				reads.is_empty(),
+				"a rejected recall commit leaves no read: {reads:?}"
+			);
+			assert!(
+				stored.context.history.iter().any(|entry| matches!(
+					entry.event,
+					aidash_domain::context::ContextEvent::MemoryRecall {
+						unavailable: true,
+						..
+					}
+				)),
+				"the injected recall failure must be observed"
+			);
+		} else {
 			assert_eq!(
-				stored.error.as_deref(),
-				Some("model call: memory.read was denied")
+				reads,
+				vec![id],
+				"the successful Run-start recall remains durable"
 			);
 		}
-		if matches!(delivery, "commit_failure" | "accepted_save_failure") {
-			let error = f.store.run(&TEST_FIXTURE, run.id).await.unwrap().error;
+		if accepted_save_rejected {
+			assert_eq!(
+				frames[0]["snapshot"]["memory_recall"]["facts"][0]["id"],
+				json!(id)
+			);
 			assert!(
-				error
+				stored.context.source_deliveries.is_empty(),
+				"a rejected model response adopts no source deliveries"
+			);
+			assert!(
+				!stored.context.history.iter().any(|entry| matches!(
+					entry.event,
+					aidash_domain::context::ContextEvent::Assistant { .. }
+				)),
+				"a rejected model response is not journaled"
+			);
+		} else {
+			assert_eq!(
+				frames[0]["snapshot"]["memory_recall"]["status"],
+				"unavailable"
+			);
+			assert!(
+				!frames[0].to_string().contains("Use the subway in Tokyo"),
+				"unavailable memory must not disclose its facts"
+			);
+			assert_eq!(stored.control, aidash_domain::RunControl::Active);
+			assert_eq!(stored.error, None, "optional recall must not stop the Run");
+		}
+		if delivery == "accepted_save_failure" {
+			assert!(
+				stored
+					.error
 					.as_deref()
 					.is_some_and(|error| error.contains("fixture context")),
-				"the injected enclosing transaction failure must be reached: {error:?}"
+				"the injected acceptance failure must be reached: {:?}",
+				stored.error
 			);
 		}
-
 		drop(provider);
 		return;
 	}
@@ -1421,25 +1373,31 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 			2,
 			"inference followed by the failing reflection model call"
 		);
-		assert_eq!(
-			frames[1]["context"][0]["id"],
-			json!(reflection_id),
-			"reflection did recall the admitted Unit"
+		assert!(
+			frames[1]["context"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|unit| unit["id"] == json!(reflection_id)),
+			"reflection must recall the new Unit before failing: {:?}",
+			frames[1]["context"]
 		);
-		let reads = aidash_server::database::native::query(
+		let reads: Vec<Uuid> = aidash_server::database::native::query_scalar(
 			&Query::select()
-				.column(Alias::new("unit_id"))
-				.from(Alias::new("memory_run_reads"))
+				.column("unit_id")
+				.from("memory_run_reads")
 				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_all(f.store.pool.in_scope(&TEST_FIXTURE))
+		.scalar_all(f.store.pool.in_scope(&TEST_FIXTURE))
 		.await
 		.unwrap();
-		assert!(
-			reads.len() == 1 && reads[0].try_get::<Uuid>("unit_id").unwrap() == id,
-			"failed reflection must discard its new roots and retain successful inference reads"
+		assert_eq!(
+			reads,
+			vec![id],
+			"failed reflection must discard its new roots and retain the initial recall"
 		);
+
 		drop(provider);
 		return;
 	}
@@ -1449,15 +1407,24 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 		1,
 		"Run error: {run_error:?}"
 	);
-	let first = captured.lock().unwrap()[0]["snapshot"]["semantic_memory"].clone();
+	let first = captured.lock().unwrap()[0]["snapshot"]["memory_recall"].clone();
+	assert_eq!(first["status"], "ready", "initial recall: {first}");
 	assert_eq!(
-		first["memory"]["binding"]["bank"]["participant"],
-		json!(participant.id)
+		first["facts"][0]["id"],
+		json!(id),
+		"initial recall: {first}"
 	);
-	assert_eq!(
-		first["memory"]["banks"][0]["recall"]["units"][0]["id"],
-		json!(id)
-	);
+	let bound: Uuid = aidash_server::database::native::query_scalar(
+		&Query::select()
+			.column("participant_id")
+			.from("memory_run_bindings")
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(f.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	assert_eq!(bound, participant.id);
 	let index = aidash_server::semantic::service::get_index(&f.store, &actor, thread)
 		.await
 		.unwrap();
@@ -2146,20 +2113,20 @@ async fn four_arm_recall_is_native_bounded_and_model_calls_are_memoized_provider
 	FourArmRecallIsNativeBoundedAndModelCallsAreMemoizedProvider { state, server }
 }
 
-type InferenceInvalidation = (Store, Uuid, Option<serde_json::Value>);
+type InferenceInvalidation = (Store, Uuid);
 
 #[derive(Clone)]
-struct HomeRunReadsSurviveReindexButTheWriterIsInvalidatedByItsOwnCorrectionState {
+struct InitialMemoryReadsObeyCommitAndAuthorityBoundariesState {
 	id: Uuid,
 	invalidate: Arc<Mutex<Option<InferenceInvalidation>>>,
 	reflect: bool,
 	captured: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
 }
 #[fixture]
-fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own_correction_state(
+fn initial_memory_reads_obey_commit_and_authority_boundaries_state(
 	#[default(false)] reflect: bool,
-) -> HomeRunReadsSurviveReindexButTheWriterIsInvalidatedByItsOwnCorrectionState {
-	HomeRunReadsSurviveReindexButTheWriterIsInvalidatedByItsOwnCorrectionState {
+) -> InitialMemoryReadsObeyCommitAndAuthorityBoundariesState {
+	InitialMemoryReadsObeyCommitAndAuthorityBoundariesState {
 		id: Uuid::now_v7(),
 		invalidate: Arc::new(Mutex::new(None)),
 		reflect,
@@ -2167,11 +2134,9 @@ fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own_corre
 	}
 }
 #[fixture]
-fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own_correction_router(
-	#[from(
-		home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own_correction_state
-	)]
-	state: HomeRunReadsSurviveReindexButTheWriterIsInvalidatedByItsOwnCorrectionState,
+fn initial_memory_reads_obey_commit_and_authority_boundaries_router(
+	#[from(initial_memory_reads_obey_commit_and_authority_boundaries_state)]
+	state: InitialMemoryReadsObeyCommitAndAuthorityBoundariesState,
 ) -> std::sync::Arc<Router> {
 	let id = state.id;
 	let reflect = state.reflect;
@@ -2184,34 +2149,20 @@ fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own_corre
 			let received = received.clone();
 			let invalidation = invalidate.lock().unwrap().take();
 			async move {
-				if let Some((store, run, policy)) = invalidation {
-					if let Some(policy) = policy {
-						aidash_server::authorization::Authorization {
-							pool: store.pool.clone(),
-						}
-						.replace(
-							"acme",
-							2,
-							serde_json::from_value(policy).unwrap(),
-							"deployment_administrator",
-						)
-						.await
-						.unwrap();
-					} else {
-						aidash_server::database::native::query(
-							&Query::update()
-								.table(Alias::new("task_executions"))
-								.value(
-									Alias::new("lease_until"),
-									chrono::Utc::now() - chrono::Duration::seconds(1),
-								)
-								.and_where(Expr::col("id").eq(Expr::value(run)))
-								.to_string(PostgresQueryBuilder),
-						)
-						.execute(store.pool.in_scope(&TEST_FIXTURE))
-						.await
-						.unwrap();
-					}
+				if let Some((store, run)) = invalidation {
+					aidash_server::database::native::query(
+						&Query::update()
+							.table(Alias::new("task_executions"))
+							.value(
+								Alias::new("lease_until"),
+								chrono::Utc::now() - chrono::Duration::seconds(1),
+							)
+							.and_where(Expr::col("id").eq(Expr::value(run)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(store.pool.in_scope(&TEST_FIXTURE))
+					.await
+					.unwrap();
 				}
 				// A reflection Model Call sends its own JSON payload. Run steps
 				// provide the recalled context in Native envelopes.
@@ -2246,29 +2197,25 @@ fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own_corre
         }})).into_server_router()
 	})
 }
-struct HomeRunReadsSurviveReindexButTheWriterIsInvalidatedByItsOwnCorrectionProvider {
-	state: HomeRunReadsSurviveReindexButTheWriterIsInvalidatedByItsOwnCorrectionState,
+struct InitialMemoryReadsObeyCommitAndAuthorityBoundariesProvider {
+	state: InitialMemoryReadsObeyCommitAndAuthorityBoundariesState,
 	server: reinhardt::test::fixtures::server::TestServerGuard,
 }
 #[fixture]
-async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own_correction_provider(
+async fn initial_memory_reads_obey_commit_and_authority_boundaries_provider(
 	#[default(false)] _reflect: bool,
-	#[from(
-		home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own_correction_state
-	)]
+	#[from(initial_memory_reads_obey_commit_and_authority_boundaries_state)]
 	#[with(_reflect)]
-	state: HomeRunReadsSurviveReindexButTheWriterIsInvalidatedByItsOwnCorrectionState,
-	#[from(
-		home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own_correction_router
-	)]
+	state: InitialMemoryReadsObeyCommitAndAuthorityBoundariesState,
+	#[from(initial_memory_reads_obey_commit_and_authority_boundaries_router)]
 	#[with(state.clone())]
 	_router: std::sync::Arc<Router>,
 	#[future(awt)]
 	#[from(upstream::upstream)]
 	#[with(_router.clone())]
 	server: reinhardt::test::fixtures::server::TestServerGuard,
-) -> HomeRunReadsSurviveReindexButTheWriterIsInvalidatedByItsOwnCorrectionProvider {
-	HomeRunReadsSurviveReindexButTheWriterIsInvalidatedByItsOwnCorrectionProvider { state, server }
+) -> InitialMemoryReadsObeyCommitAndAuthorityBoundariesProvider {
+	InitialMemoryReadsObeyCommitAndAuthorityBoundariesProvider { state, server }
 }
 
 #[derive(Clone)]

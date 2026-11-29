@@ -260,42 +260,6 @@ async fn approval_activation_and_stop_are_atomic_and_audited(
 	.await;
 	assert_eq!(status, 200, "{stopped}");
 	assert_eq!(stopped["status"], "STOPPED");
-	let settlement: String = sqlx::query_scalar(
-		&Query::select()
-			.column(reinhardt::query::Alias::new("settlement"))
-			.from(reinhardt::query::Alias::new(
-				"approval_observation_population",
-			))
-			.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
-				"approval = ?".into(),
-				vec![
-					Expr::value(uuid::Uuid::parse_str(job["id"].as_str().unwrap()).unwrap()).into(),
-				],
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(
-		settlement, "human_allow",
-		"Stop must not turn the earlier explicit approval into a denial"
-	);
-	let attempts: i64 = sqlx::query_scalar(
-		&Query::select()
-			.expr(Expr::cust("COUNT(*)"))
-			.from(reinhardt::query::Alias::new(
-				"approval_observation_attempts",
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(
-		attempts, 0,
-		"the disabled default never dispatches an observer"
-	);
 
 	assert_eq!(
 		request(
@@ -340,7 +304,14 @@ async fn approval_activation_and_stop_are_atomic_and_audited(
 	.await;
 	assert_eq!(status, 200, "{history}");
 	assert_eq!(history.as_array().unwrap().len(), 4);
+	assert_eq!(history[0]["status"], "PENDING_APPROVAL");
+	assert_eq!(history[1]["status"], "QUEUED");
+	assert_eq!(history[1]["actor"], "alice");
+	assert_eq!(history[1]["reason"], "reviewed definition");
+	assert_eq!(history[2]["status"], "ACTIVE");
+	assert_eq!(history[3]["status"], "STOPPED");
 	assert_eq!(history[3]["actor"], "alice");
+	assert_eq!(history[3]["reason"], "no longer needed");
 	let subject = aidash_server::domain::qualified_agent(
 		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
 		job["agent_id"].as_str().unwrap(),
@@ -828,31 +799,20 @@ async fn concurrent_requests_obey_quota_and_denial_releases_it_once(
 		denied
 	);
 
-	let settlement: String = sqlx::query_scalar(
-		&Query::select()
-			.column(reinhardt::query::Alias::new("settlement"))
-			.from(reinhardt::query::Alias::new(
-				"approval_observation_population",
-			))
-			.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
-				"approval = ?".into(),
-				vec![
-					Expr::value(
-						uuid::Uuid::parse_str(accepted["generation"]["id"].as_str().unwrap())
-							.unwrap(),
-					)
-					.into(),
-				],
-			))
-			.to_string(PostgresQueryBuilder),
+	let (status, history) = request(
+		&app,
+		&token,
+		"GET",
+		&control.replace("/control", "/history"),
+		Value::Null,
 	)
-	.fetch_one(f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(
-		settlement, "human_deny",
-		"explicit Deny and its duplicate delivery keep one typed label"
-	);
+	.await;
+	assert_eq!(status, 200, "{history}");
+	assert_eq!(history.as_array().unwrap().len(), 2);
+	assert_eq!(history[0]["status"], "PENDING_APPROVAL");
+	assert_eq!(history[1]["status"], "DENIED");
+	assert_eq!(history[1]["actor"], "alice");
+	assert_eq!(history[1]["reason"], "unnecessary");
 	assert_eq!(request(&app, &token, "POST", &retry, body).await.0, 200);
 	let (_, policies) = request(
 		&app,
