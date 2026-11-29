@@ -410,7 +410,9 @@ export function OpenRouterModelPicker({
                     </button>
                     <button
                       type="button"
-                      tabIndex={-1}
+                      // One tab stop that follows the active row: Tab from the
+                      // search box lands here, Shift+Tab goes back to it.
+                      tabIndex={index === active ? 0 : -1}
                       aria-pressed={favorite}
                       aria-label={`${t(
                         favorite ? "modelFavoriteRemove" : "modelFavoriteAdd",
@@ -423,9 +425,16 @@ export function OpenRouterModelPicker({
                         // Keep the view put when the first favorite changes the start tab.
                         setChosenTab(tab);
                         toggleFavoriteSlug(model.id);
+                        // Unstarring on ★ removes the row; keep focus in the picker.
+                        if (favorite && !query && tab === FAVORITES_TAB) {
+                          setActive((i) =>
+                            Math.max(0, Math.min(i, matches.length - 2)),
+                          );
+                          searchRef.current?.focus();
+                        }
                       }}
                       className={cn(
-                        "mr-1 grid size-6 shrink-0 cursor-pointer place-items-center rounded-sm text-[13px] leading-none transition-colors hover:bg-accent hover:text-foreground",
+                        "mr-1 grid size-6 shrink-0 cursor-pointer place-items-center rounded-sm text-[13px] leading-none transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-brand-line",
                         favorite ? "text-warning" : "text-faint",
                       )}
                     >

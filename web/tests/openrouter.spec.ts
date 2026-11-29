@@ -335,6 +335,55 @@ test("retries a failed model catalog request", async ({ page }) => {
   await expect(page.getByRole("option", { name: /Other Model/ })).toBeVisible();
 });
 
+test("the favorite toggle of the active row is one Tab stop from the search box", async ({
+  page,
+}) => {
+  const search = await openPicker(page);
+  // Opens on "other" (the tie goes by slug); its only row is active.
+  await search.press("Tab");
+  const otherStar = page.getByRole("button", {
+    name: "お気に入りに追加: Other Model",
+  });
+  await expect(otherStar).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(
+    page.getByRole("button", { name: "お気に入りから外す: Other Model" }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await page.keyboard.press("Shift+Tab");
+  await expect(search).toBeFocused();
+  await search.press("ArrowRight");
+  await search.press("Tab");
+  await expect(
+    page.getByRole("button", { name: "お気に入りに追加: Fixture Chat" }),
+  ).toBeFocused();
+  await page.keyboard.press("Enter");
+  expect(
+    await page.evaluate(() =>
+      localStorage.getItem("aidash-model-favorites:acme:alice"),
+    ),
+  ).toBe('["vendor/fixture-model","other/model"]');
+  await page.keyboard.press("Shift+Tab");
+  await search.press("Escape");
+  // Reopens on ★; unstarring the active row keeps focus in the picker.
+  await openPicker(page);
+  // The tab stop follows the active row.
+  await search.press("ArrowDown");
+  await search.press("Tab");
+  await expect(
+    page.getByRole("button", { name: "お気に入りから外す: Other Model" }),
+  ).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(search).toBeFocused();
+  await expect(page.getByRole("option", { name: /Other Model/ })).toHaveCount(
+    0,
+  );
+  expect(
+    await page.evaluate(() =>
+      localStorage.getItem("aidash-model-favorites:acme:alice"),
+    ),
+  ).toBe('["vendor/fixture-model"]');
+});
+
 test("a picker opened while the catalog loads starts on the largest vendor", async ({
   page,
 }) => {
