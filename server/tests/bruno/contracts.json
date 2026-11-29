@@ -8258,6 +8258,9 @@
               },
               "writer_frozen": {
                 "type": "boolean"
+              },
+              "stop_reason": {
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -8506,6 +8509,9 @@
               },
               "writer_frozen": {
                 "type": "boolean"
+              },
+              "stop_reason": {
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -8700,6 +8706,9 @@
               },
               "writer_frozen": {
                 "type": "boolean"
+              },
+              "stop_reason": {
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -37235,6 +37244,13 @@
                   "$ref": "#/components/schemas/Stint"
                 },
                 "type": "array"
+              },
+              "egress_waits": {
+                "description": "Host connections that waited for their Egress fair share.",
+                "items": {
+                  "$ref": "#/components/schemas/EgressWait"
+                },
+                "type": "array"
               }
             },
             "required": [
@@ -38905,6 +38921,25 @@
               }
             },
             "required": ["model", "reasoning_effort"],
+            "type": "object"
+          },
+          "EgressWait": {
+            "description": "A Host connection that waited before the gateway admitted it.",
+            "properties": {
+              "host": {
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "wait_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["id", "host", "wait_ms"],
             "type": "object"
           }
         },
@@ -49121,9 +49156,21 @@
               },
               "tenant": {
                 "type": "string"
+              },
+              "background_maximum_seconds": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "ceiling_background_maximum_seconds": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "required": [
+              "background_maximum_seconds",
+              "ceiling_background_maximum_seconds",
               "tenant",
               "idle_seconds",
               "absolute_seconds",
@@ -49176,9 +49223,21 @@
               },
               "tenant": {
                 "type": "string"
+              },
+              "background_maximum_seconds": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "ceiling_background_maximum_seconds": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "required": [
+              "background_maximum_seconds",
+              "ceiling_background_maximum_seconds",
               "tenant",
               "idle_seconds",
               "absolute_seconds",
