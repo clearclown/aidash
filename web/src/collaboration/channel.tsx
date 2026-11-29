@@ -59,6 +59,7 @@ import { ArtifactFile, artifactFile } from "./artifact-file";
 import { RequestCanvas } from "./request/canvas";
 import {
   FilePreviewContextProvider,
+  FilePreviewHost,
   FilePreviewPane,
   type FilePreviewSelection,
   type LivePreviewSelection,
@@ -1082,12 +1083,16 @@ export function Channel({
               value="results"
               className="grid min-h-0 flex-1 content-start gap-5 overflow-y-auto px-5 py-4"
             >
-              <ArtifactList
-                artifacts={artifacts}
-                unconfirmed={missingArtifacts}
-                hasOlder={data.next_cursors.artifacts !== null}
-              />
-              <ChannelFiles thread={thread.id} />
+              {/* The sheet sits outside the Thread's preview provider, so it
+                  hosts its own File preview pane. */}
+              <FilePreviewHost>
+                <ArtifactList
+                  artifacts={artifacts}
+                  unconfirmed={missingArtifacts}
+                  hasOlder={data.next_cursors.artifacts !== null}
+                />
+                <ChannelFiles thread={thread.id} />
+              </FilePreviewHost>
             </TabsContent>
             <TabsContent
               value="activity"

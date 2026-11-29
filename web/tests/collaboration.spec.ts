@@ -386,6 +386,9 @@ for (const locale of ["en-US", "ja-JP"] as const) {
               {
                 id: "openai/gpt-6.2-sol",
                 supported_parameters: ["reasoning_effort"],
+                reasoning: {
+                  supported_efforts: ["max", "xhigh", "high", "medium", "low"],
+                },
               },
             ],
           },
@@ -2528,6 +2531,27 @@ test("shared files can be inspected without leaving the thread", async ({
   expect(errors).toEqual([]);
 });
 
+test("the progress sheet previews shared files in its own pane", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { messageAttachment: true });
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Show channel status", exact: true })
+    .click();
+  const sheet = page.getByRole("dialog", { name: "Request progress" });
+  await sheet.getByRole("tab", { name: "Artifacts", exact: true }).click();
+  const files = sheet.getByRole("region", { name: "Shared channel files" });
+  await files.getByRole("button", { name: "Preview: evidence.txt" }).click();
+  // The sheet is outside the Thread's preview provider, so it hosts the pane.
+  const preview = page.getByRole("complementary", { name: "File preview" });
+  await expect(
+    preview.getByRole("heading", { name: "evidence.txt" }),
+  ).toBeVisible();
+  await expect(preview.locator("pre")).toHaveText("Source evidence");
+  expect(errors).toEqual([]);
+});
+
 for (const width of [1440, 390]) {
   test(`remote execution reconciles controls and retries one instruction at ${width}px`, async ({
     page,
@@ -4041,6 +4065,9 @@ test("editing a Duty keeps its registered model and can override its default eff
             id: "anthropic/claude-sonnet-5.5",
             name: "Sonnet",
             supported_parameters: ["reasoning_effort"],
+            reasoning: {
+              supported_efforts: ["max", "xhigh", "high", "medium", "low"],
+            },
             architecture: {
               output_modalities: ["text"],
               input_modalities: ["text"],
