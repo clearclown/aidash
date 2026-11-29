@@ -16,6 +16,8 @@ mod receiver_material;
 mod sender_schedule;
 #[path = "../../execution/tests/support/tenant_openrouter.rs"]
 mod tenant_openrouter;
+#[path = "scoped_remote_execution/tool_discovery.rs"]
+mod tool_discovery;
 use aidash_server::{
 	domain::{NewTask, qualified_agent},
 	federation::{Federation, Home},

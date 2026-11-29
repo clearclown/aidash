@@ -363,6 +363,10 @@ name = "tool_batches"
 path = "src/apps/execution/tests/tool_batches.rs"
 
 [[test]]
+name = "tool_dispatch"
+path = "src/apps/execution/tests/tool_dispatch.rs"
+
+[[test]]
 name = "transaction_protocol"
 path = "src/apps/federation/transactions/tests/protocol_suite.rs"
 
@@ -445,6 +449,10 @@ path = "src/apps/registry/tests/provider_bindings.rs"
 [[test]]
 name = "tenant_registry_acceptance"
 path = "src/apps/registry/tests/tenant_registry_acceptance.rs"
+
+[[test]]
+name = "tool_registrations"
+path = "src/apps/registry/tests/tool_registrations.rs"
 
 
 [[test]]
