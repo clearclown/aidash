@@ -995,6 +995,10 @@ _Avoid_: completion approval, verification pause, escalation (unqualified)
 The ordered exchange inside one Workspace where a person requests work, answers questions, decides approvals, receives Deliverables and asks for corrections. Tasks, Runs, approvals and File versions are referred to from it, never copied into it. Each message records its sender: a person, or the Agent whose Run wrote it, never the person who started that Run.
 _Avoid_: conversation (starting one creates a Thread), chat, channel
 
+**Harness Bridge**:
+The way an outside agent harness, such as Claude Code, Codex or an ACP client, hands work to an Aidash Agent and follows it in the name of the person who signed the harness in: the Deployment's MCP entrance and the local ACP command that speaks to it. Answers it gives to approvals and questions count as that person's, and record that they came through it. It is neither Federation, which joins Nodes, nor a Host connection, which leaves the Deployment.
+_Avoid_: ACP server, MCP server (unqualified), outward adapter, connector
+
 **Thread Attachment**:
 A file a person or an Agent posts together with one message in a Thread. Every reader of the Thread sees that it is there; an Agent's model sees its content only after that Agent selects it, under its own Run's authority. It is neither a Working Area File nor a Reference Document.
 _Avoid_: attachment (unqualified), upload, channel attachment
