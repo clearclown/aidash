@@ -196,6 +196,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0165_background_time_limit"),
 	("execution", "0166_scope_connection_debits"),
 	("execution", "0167_activation_stream_position"),
+	("execution", "0168_activation_stream_model_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -276,6 +277,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0165_background_time_limit"),
 	("execution", "0166_scope_connection_debits"),
 	("execution", "0167_activation_stream_position"),
+	("execution", "0168_activation_stream_model_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -318,6 +320,7 @@ async fn reverse_task_executions(
 		"0165_background_time_limit",
 		"0166_scope_connection_debits",
 		"0167_activation_stream_position",
+		"0168_activation_stream_model_state",
 	] {
 		renamed.push(source.get_migration("execution", name).await.unwrap());
 	}
@@ -395,7 +398,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	};
 	assert_eq!(head("federation"), ["0032_transaction_parts_state"]);
 	assert_eq!(head("registry"), ["0082_thread_source_scope"]);
-	assert_eq!(head("execution"), ["0167_activation_stream_position"]);
+	assert_eq!(head("execution"), ["0168_activation_stream_model_state"]);
 	assert_eq!(head("knowledge"), ["0059_threads_state"]);
 	assert_eq!(head("workspaces"), ["0067_task_duty_start"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
@@ -409,7 +412,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		139
+		140
 	);
 	let tables = migrations
 		.iter()
@@ -677,14 +680,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0168_policy_probe")
+		.get_migration("execution", "0169_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0167_activation_stream_position".to_owned()
+			"0168_activation_stream_model_state".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -789,6 +792,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0165_background_time_limit"),
 			("execution", "0166_scope_connection_debits"),
 			("execution", "0167_activation_stream_position"),
+			("execution", "0168_activation_stream_model_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -1266,6 +1270,21 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 		"manage makemigrations failed: {output}"
 	);
 	assert!(output.contains("No changes detected"));
+	if apply_schema {
+		// A logical checkpoint must retain the live activation lookup in PostgreSQL.
+		let pool = fixture.connection.clone().into_postgres().unwrap();
+		let query = Query::select()
+			.column(Alias::new("indexdef"))
+			.from((Alias::new("pg_catalog"), Alias::new("pg_indexes")))
+			.and_where(Expr::col("schemaname").eq("public"))
+			.and_where(Expr::col("tablename").eq("run_activations"))
+			.and_where(Expr::col("indexname").eq("activation_published"))
+			.to_string(PostgresQueryBuilder);
+		let index: String = sqlx::query_scalar(&query).fetch_one(&pool).await.unwrap();
+		assert!(index.contains("(published_seq, generation)"), "{index}");
+		assert!(index.contains("state = 'pending'::text"), "{index}");
+		assert!(index.contains("published_at IS NOT NULL"), "{index}");
+	}
 	let applied = DatabaseMigrationRecorder::new(fixture.connection)
 		.get_applied_migrations_if_present()
 		.await
@@ -1283,7 +1302,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		139
+		140
 	);
 }
 
@@ -2554,6 +2573,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0165_background_time_limit"),
 			("execution", "0166_scope_connection_debits"),
 			("execution", "0167_activation_stream_position"),
+			("execution", "0168_activation_stream_model_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -5261,6 +5281,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0165_background_time_limit"),
 	("execution", "0166_scope_connection_debits"),
 	("execution", "0167_activation_stream_position"),
+	("execution", "0168_activation_stream_model_state"),
 ];
 
 struct SourceLifetimeMigration {
@@ -5836,6 +5857,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0165_background_time_limit"),
 			("execution", "0166_scope_connection_debits"),
 			("execution", "0167_activation_stream_position"),
+			("execution", "0168_activation_stream_model_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -5949,6 +5971,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0165_background_time_limit"),
 			("execution", "0166_scope_connection_debits"),
 			("execution", "0167_activation_stream_position"),
+			("execution", "0168_activation_stream_model_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6070,6 +6093,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0165_background_time_limit"),
 			("execution", "0166_scope_connection_debits"),
 			("execution", "0167_activation_stream_position"),
+			("execution", "0168_activation_stream_model_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6617,6 +6641,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0165_background_time_limit"),
 			("execution", "0166_scope_connection_debits"),
 			("execution", "0167_activation_stream_position"),
+			("execution", "0168_activation_stream_model_state"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -6745,6 +6770,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0165_background_time_limit"),
 			("execution", "0166_scope_connection_debits"),
 			("execution", "0167_activation_stream_position"),
+			("execution", "0168_activation_stream_model_state"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -7007,6 +7033,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0165_background_time_limit"),
 			("execution", "0166_scope_connection_debits"),
 			("execution", "0167_activation_stream_position"),
+			("execution", "0168_activation_stream_model_state"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -7406,6 +7433,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0165_background_time_limit"),
 			("execution", "0166_scope_connection_debits"),
 			("execution", "0167_activation_stream_position"),
+			("execution", "0168_activation_stream_model_state"),
 		])
 		.await;
 	let tenant = "call-owner";
