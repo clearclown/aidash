@@ -1089,6 +1089,7 @@ class ChartsTest(unittest.TestCase):
         self.assertEqual(env['AIDASH_PREVIEW_IN_PROCESS'], 'false')
         self.assertEqual(env['AIDASH_PREVIEW_PUBLIC_PORT'], '443')
         self.assertEqual(env['AIDASH_PREVIEW_POD_PORT'], '3000')
+        self.assertEqual(env['AIDASH_PREVIEW_HANDOVER_PORT'], '6080')
         self.assertTrue(container['securityContext']['readOnlyRootFilesystem'])
         ingress = select(objects, 'Ingress', '-preview')
         self.assertEqual(ingress['spec']['rules'][0]['host'], '*.aidashusercontent.app')
@@ -1098,7 +1099,9 @@ class ChartsTest(unittest.TestCase):
                       and value['metadata']['name'] == 'fixture-preview-sandbox')
         self.assertEqual(policy['metadata']['namespace'], 'fixture-sandbox')
         self.assertEqual(policy['spec']['podSelector']['matchLabels'], {'aidash-sandbox': 'true'})
-        self.assertEqual(policy['spec']['ingress'][0]['ports'], [{'protocol': 'TCP', 'port': 3000}])
+        # The Live preview port and the Agent Browser handover screen.
+        self.assertEqual(policy['spec']['ingress'][0]['ports'],
+                         [{'protocol': 'TCP', 'port': 3000}, {'protocol': 'TCP', 'port': 6080}])
         self.assertEqual(policy['spec']['ingress'][0]['from'][0]['podSelector']['matchLabels'],
                          {'app.kubernetes.io/instance': 'fixture',
                           'app.kubernetes.io/component': 'preview'})

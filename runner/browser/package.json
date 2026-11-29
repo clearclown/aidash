@@ -2,6 +2,7 @@
   "name": "aidash-agent-browser",
   "version": "0.0.0",
   "private": true,
+  "license": "Apache-2.0",
   "description": "Pinned Playwright MCP and playwright-core for the Agent Browser (image only).",
   "dependencies": {
     "@playwright/mcp": "0.0.86"

@@ -58,7 +58,7 @@ try {
     for (const page of context.pages()) {
       try {
         const snapshot = await page.evaluate(() => ({
-          origin: location.origin,
+          origin: globalThis.location.origin,
           localStorage: Object.entries(localStorage).map(([name, value]) => ({
             name,
             value,

@@ -157,4 +157,4 @@ if __name__ == '__main__':
     except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
         print(type(error).__name__ + ': ' + str(error)[:200] if not isinstance(error, ValueError) else 'invalid request',
               file=sys.stderr)
-        raise SystemExit(1)
+        raise SystemExit(1) from None
