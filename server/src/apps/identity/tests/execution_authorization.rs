@@ -5136,13 +5136,17 @@ async fn node_closure_fences_existing_authority_and_preserves_the_sibling(
 	assert_eq!(status, 200, "{thread}");
 	let thread = Uuid::parse_str(thread["id"].as_str().unwrap()).unwrap();
 	policy["subjects"]["node-service"] = json!({"kind":"service", "node":target});
+	// Adding the sibling installed its Tenant Configurator subject, a new policy revision.
+	let (status, current) =
+		request(&app, admin, "GET", "/api/authorization/acme", Value::Null).await;
+	assert_eq!(status, 200, "{current}");
 	assert_eq!(
 		request(
 			&app,
 			admin,
 			"POST",
 			"/api/authorization/acme",
-			json!({"expected_revision":1,"bundle":policy})
+			json!({"expected_revision":current["revision"],"bundle":policy})
 		)
 		.await
 		.0,
@@ -5429,14 +5433,7 @@ async fn catalog_restrictions_are_persisted_with_their_history_and_fenced_by_rev
 		.unwrap();
 	assert_eq!(approval["restriction"]["groups"], json!(["members"]));
 
-	let (status, versions) = request(
-		&app,
-		&token,
-		"GET",
-		&format!("/api/registry/versions?node={node}"),
-		Value::Null,
-	)
-	.await;
+	let (status, versions) = common::registry_versions(&app, &token, node.as_ref()).await;
 	assert_eq!(status, 200, "{versions}");
 	let version = versions["versions"]
 		.as_array()
@@ -9918,14 +9915,7 @@ async fn stopping_and_withdrawing_carried_versions_reach_partial_carries_on_othe
 	let (_, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	let source = aidash_domain::nodes::NodeName::derived("acme");
 	let rows = async |node: &aidash_domain::nodes::NodeName| -> Vec<Value> {
-		let (status, versions) = request(
-			&app,
-			&alice,
-			"GET",
-			&format!("/api/registry/versions?node={node}"),
-			Value::Null,
-		)
-		.await;
+		let (status, versions) = common::registry_versions(&app, &alice, node.as_ref()).await;
 		assert_eq!(status, 200, "{versions}");
 		versions["versions"].as_array().unwrap().clone()
 	};
@@ -10126,14 +10116,7 @@ async fn stopping_carry_prevents_descendants_from_carrying_again(
 			.any(|r| r["node"] == node.as_str() && r["carried"] == false),
 		"{body}"
 	);
-	let (_, versions) = request(
-		&app,
-		&token,
-		"GET",
-		&format!("/api/registry/versions?node={node}"),
-		Value::Null,
-	)
-	.await;
+	let (_, versions) = common::registry_versions(&app, &token, node.as_ref()).await;
 	for version in ["1.0.0", "1.1.0"] {
 		let approval = &versions["versions"]
 			.as_array()
@@ -10487,14 +10470,7 @@ async fn withdrawal_can_include_transitively_carried_versions(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let (status, versions) = request(
-		&app,
-		&token,
-		"GET",
-		&format!("/api/registry/versions?node={node}"),
-		Value::Null,
-	)
-	.await;
+	let (status, versions) = common::registry_versions(&app, &token, node.as_ref()).await;
 	assert_eq!(status, 200, "{versions}");
 	for version in ["1.0.0", "1.1.0", "1.2.0"] {
 		let row = versions["versions"]
@@ -10654,14 +10630,7 @@ async fn registering_a_compatible_agent_carries_its_groups_and_dependency_restri
 			.unwrap()["enabled"],
 		false
 	);
-	let (_, versions) = request(
-		&app,
-		&alice,
-		"GET",
-		&format!("/api/registry/versions?node={node}"),
-		Value::Null,
-	)
-	.await;
+	let (_, versions) = common::registry_versions(&app, &alice, node.as_ref()).await;
 	let original = versions["versions"]
 		.as_array()
 		.unwrap()

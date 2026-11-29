@@ -29,16 +29,7 @@ async fn sibling_file_transfers_require_their_own_node_authority(
 	assert_eq!(status, 201, "{second}");
 	let name = second["name"].as_str().unwrap();
 	let address = second["address"].as_str().unwrap();
-	let bindings = common::expect(
-		common::get(
-			&c.app,
-			&c.token,
-			&format!("/api/authorization/acme/catalog?node={}", home.node),
-		)
-		.await,
-		200,
-	);
-	let approvals: Vec<_> = bindings.as_array().unwrap().iter().filter(|binding| binding["enabled"] == true).map(|binding| json!({"entry":{"id":binding["entry_id"],"version":binding["entry_version"]},"expected_revision":0,"enabled":true,"scope":"node"})).collect();
+	let approvals = sibling_approvals(&c.app, &c.token, home.node.as_str(), name).await;
 	let (status, approved) = common::post(
 		&c.app,
 		&c.token,
@@ -1160,14 +1151,7 @@ async fn remote_recipients_use_the_sending_runs_node_and_its_registration(
 	assert_eq!(status, 201, "{sibling}");
 	let sibling_name = sibling["name"].as_str().unwrap();
 	let sibling_address = sibling["address"].as_str().unwrap();
-	let (status, catalog) = common::get(
-		&c.a.app,
-		&c.a.token,
-		&format!("/api/authorization/acme/catalog?node={}", home.node),
-	)
-	.await;
-	assert_eq!(status, 200, "{catalog}");
-	let approvals:Vec<_> = catalog.as_array().unwrap().iter().filter(|binding| binding["enabled"] == true).map(|binding|json!({"entry":{"id":binding["entry_id"],"version":binding["entry_version"]},"enabled":true,"expected_revision":0,"scope":"node"})).collect();
+	let approvals = sibling_approvals(&c.a.app, &c.a.token, home.node.as_str(), sibling_name).await;
 	let (status, body) = common::post(
 		&c.a.app,
 		&c.a.token,
@@ -1340,4 +1324,45 @@ async fn reserved_transfer_capacity_survives_unrelated_uploads_and_its_own_conve
 		commit_status, 200,
 		"reserved final object must be admitted: {committed}"
 	);
+}
+
+/// Approvals that copy the home Node's enabled catalog rows to `node`. A row
+/// that `node` already holds, such as one copied when it was created, keeps its
+/// revision, and one already enabled there is left out.
+async fn sibling_approvals(
+	app: &common::TestApplication,
+	token: &str,
+	home: &str,
+	node: &str,
+) -> Vec<Value> {
+	let catalog = |node: String| async move {
+		common::expect(
+			common::get(
+				app,
+				token,
+				&format!("/api/authorization/acme/catalog?node={node}"),
+			)
+			.await,
+			200,
+		)
+	};
+	let existing = catalog(node.to_owned()).await;
+	let row = |binding: &Value| {
+		existing.as_array().unwrap().iter().find(|row| {
+			row["entry_id"] == binding["entry_id"]
+				&& row["entry_version"] == binding["entry_version"]
+		})
+	};
+	catalog(home.to_owned())
+		.await
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|binding| binding["enabled"] == true)
+		.filter(|binding| row(binding).is_none_or(|row| row["enabled"] != true))
+		.map(|binding| {
+			let revision = row(binding).map_or(json!(0), |row| row["revision"].clone());
+			json!({"entry":{"id":binding["entry_id"],"version":binding["entry_version"]},"expected_revision":revision,"enabled":true,"scope":"node"})
+		})
+		.collect()
 }

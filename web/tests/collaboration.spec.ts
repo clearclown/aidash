@@ -4298,7 +4298,8 @@ test("Setting Request connects a configured OAuth provider for the displayed Scr
     setting: { kind: "oauth", label: "X account", target },
   });
   await page.route("**/connections/authorizations", async (route) => {
-    const { type: _type, ...expected } = target;
+    const expected: Partial<typeof target> = { ...target };
+    delete expected.type;
     expect(route.request().postDataJSON()).toMatchObject(expected);
     await route.fulfill({
       json: {

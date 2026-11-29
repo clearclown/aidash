@@ -515,13 +515,19 @@ async fn develop_system_definitions_and_removed_decider_survive_upgrade_seeding(
 		"workspace_search",
 	] {
 		let current = QualifiedRef::builtin("aidash://node", operation);
+		// subnode_task gained its Task Model fields in 1.2.0 (#1154).
+		let expected = if operation == "subnode_task" {
+			"1.2.0"
+		} else {
+			"1.1.0"
+		};
 		assert_eq!(
 			registry
 				.get(&tenant, &current.id, &current.version)
 				.await
 				.unwrap()
 				.version,
-			"1.1.0"
+			expected
 		);
 	}
 }
