@@ -495,6 +495,7 @@ async fn process(store: &Store, id: Uuid) -> Result<bool> {
 	)
 	.await;
 	let (state, error, consumed) = settled(&outcome, attempts + 1 >= limit);
+	let detail = outcome.as_ref().err().map(error_detail);
 	// Only this write restores an attempt the outcome did not use, and a crash leaves
 	// the attempt counted. Waiting out a database outage here keeps the claim's
 	// attempt from being spent on it (#728).
@@ -505,6 +506,7 @@ async fn process(store: &Store, id: Uuid) -> Result<bool> {
 				.table(Alias::new("memory_engine_jobs"))
 				.value(Alias::new("state"), state)
 				.value(Alias::new("last_error"), error)
+				.value(Alias::new("last_error_detail"), detail.clone())
 				.value(
 					Alias::new("attempts"),
 					(attempts + usize::from(consumed)) as i32,
@@ -549,6 +551,25 @@ where
 		tokio::time::sleep(wait).await;
 		wait = (wait * 2).min(std::time::Duration::from_secs(5));
 	}
+}
+
+/// The most bytes of an error's text a job keeps in `last_error_detail`.
+const ERROR_DETAIL_BYTES: usize = 512;
+
+/// The text of the error that ended an attempt, cut on a character boundary to
+/// at most [`ERROR_DETAIL_BYTES`]. `last_error` keeps only a fixed code, which
+/// cannot tell, for example, which extraction rule refused a model's answer
+/// (#1163).
+fn error_detail(error: &Error) -> String {
+	let mut text = error.to_string();
+	if text.len() > ERROR_DETAIL_BYTES {
+		let mut end = ERROR_DETAIL_BYTES;
+		while !text.is_char_boundary(end) {
+			end -= 1;
+		}
+		text.truncate(end);
+	}
+	text
 }
 
 /// The job state and error an execution outcome leaves, and whether it used up
@@ -690,6 +711,8 @@ async fn execute(
 			delivered: &mut Vec::new(),
 			start_keyword_scores: None,
 		};
+		// Extracted facts the host could not admit; only Run learning extracts.
+		let mut dropped = 0_usize;
 		match input {
 			Input::OffloadedRange {
 				run,
@@ -717,9 +740,10 @@ async fn execute(
 				let text = parts
 					.get(*part)
 					.ok_or_else(|| Error::Conflict("offloaded range part changed".into()))?;
-				engine
+				dropped = engine
 					.learn(&mut scope, bank, &proof, text, std::slice::from_ref(&proof))
-					.await?;
+					.await?
+					.dropped;
 			}
 			Input::Learn { run, revision } => {
 				if !policy.learn_from_runs {
@@ -754,9 +778,10 @@ async fn execute(
 				};
 				let (text, evidence) =
 					super::learning::input(scope.lease, bank, &proof, &policy.bounds).await?;
-				engine
+				dropped = engine
 					.learn(&mut scope, bank, &proof, &text, &evidence)
-					.await?;
+					.await?
+					.dropped;
 			}
 			Input::Observation { source, .. } => {
 				if !policy.maintain_observations {
@@ -917,6 +942,10 @@ async fn execute(
 			&Query::update()
 				.table(Alias::new("memory_engine_jobs"))
 				.value(Alias::new("state"), "complete")
+				.value(
+					Alias::new("dropped_facts"),
+					i32::try_from(dropped).unwrap_or(i32::MAX),
+				)
 				.value(Alias::new("updated_at"), Utc::now())
 				.and_where(Expr::col("id").eq(Expr::value(id)))
 				.and_where(Expr::col("claim").eq(Expr::value(claim)))
