@@ -12,7 +12,7 @@ pub struct McpRefreshCredential {
 	#[rel(
 		foreign_key,
 		db_constraint = "mcp_refresh_credentials_session_id_fkey",
-		db_index = false,
+		db_index = true,
 		on_delete = Cascade
 	)]
 	pub session: ForeignKeyField<crate::apps::identity::models::DashboardSession>,

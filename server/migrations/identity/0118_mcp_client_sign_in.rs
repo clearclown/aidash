@@ -7,18 +7,6 @@
 // authorization from the client's request to the code exchange.
 use reinhardt::db::migrations::prelude::*;
 
-fn session_key(table: &str) -> Constraint {
-	Constraint::ForeignKey {
-		name: format!("{table}_session_id_fkey"),
-		columns: vec!["session_id".into()],
-		referenced_table: "dashboard_sessions".into(),
-		referenced_columns: vec!["id".into()],
-		on_delete: ForeignKeyAction::Cascade,
-		on_update: ForeignKeyAction::NoAction,
-		deferrable: None,
-	}
-}
-
 pub(super) fn migration() -> Migration {
 	Migration::new("0118_mcp_client_sign_in", "identity")
 		.add_dependency("identity", "0115_suspension_resume_refusal")
@@ -66,7 +54,15 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("client_name", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("created_at", FieldType::TimestampTz).with_not_null(true),
 			],
-			constraints: vec![session_key("mcp_sessions")],
+			constraints: vec![Constraint::ForeignKey {
+                name: "mcp_sessions_session_id_fkey".into(),
+                columns: vec!["session_id".into()],
+                referenced_table: "dashboard_sessions".into(),
+                referenced_columns: vec!["id".into()],
+                on_delete: ForeignKeyAction::Cascade,
+                on_update: ForeignKeyAction::NoAction,
+                deferrable: None,
+            }],
 			without_rowid: None,
 			interleave_in_parent: None,
 			partition: None,
@@ -81,7 +77,15 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("successor_hash", FieldType::Binary).with_not_null(false),
 				ColumnDefinition::new("created_at", FieldType::TimestampTz).with_not_null(true),
 			],
-			constraints: vec![session_key("mcp_refresh_credentials")],
+			constraints: vec![Constraint::ForeignKey {
+                name: "mcp_refresh_credentials_session_id_fkey".into(),
+                columns: vec!["session_id".into()],
+                referenced_table: "dashboard_sessions".into(),
+                referenced_columns: vec!["id".into()],
+                on_delete: ForeignKeyAction::Cascade,
+                on_update: ForeignKeyAction::NoAction,
+                deferrable: None,
+            }],
 			without_rowid: None,
 			interleave_in_parent: None,
 			partition: None,
