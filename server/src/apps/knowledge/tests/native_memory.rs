@@ -3891,8 +3891,8 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 					.expr(Expr::value(id))
 					.expr(Expr::value(participant.id))
 					.expr(Expr::value(participant.revision))
-					.expr(Expr::value("p"))
-					.expr(Expr::value("1.0.0"))
+					.expr(Expr::value(builtin_memory().id))
+					.expr(Expr::value(builtin_memory().version))
 					.expr(Expr::value("acme"))
 					.to_owned(),
 			)

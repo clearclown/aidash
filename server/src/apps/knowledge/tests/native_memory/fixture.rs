@@ -402,7 +402,21 @@ pub(super) async fn with_provenance(store: &Store, mut mutation: Mutation) -> Mu
 	}) {
 		return mutation;
 	}
-	let proof = journal_range(store, completed_run(store, mutation.bank.thread).await).await;
+	// One Run per bank learned its facts: a replayed or identical write then
+	// carries the same request and cites the same Journal range.
+	type Key = (Uuid, Option<Uuid>);
+	static PROOFS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<Key, Evidence>>> =
+		std::sync::LazyLock::new(Default::default);
+	let key = (mutation.bank.thread, mutation.bank.participant);
+	let known = PROOFS.lock().unwrap().get(&key).cloned();
+	let proof = match known {
+		Some(proof) => proof,
+		None => {
+			let proof = journal_range(store, completed_run(store, &mutation.bank).await).await;
+			PROOFS.lock().unwrap().insert(key, proof.clone());
+			proof
+		}
+	};
 	for change in &mut mutation.changes {
 		if let Change::Add { content, .. } | Change::Correct { content, .. } = change
 			&& lacks(content)
@@ -413,8 +427,10 @@ pub(super) async fn with_provenance(store: &Store, mut mutation: Mutation) -> Mu
 	mutation
 }
 
-/// A completed Run of Agent "a" in `thread`, which recorded nothing yet.
-pub(super) async fn completed_run(store: &Store, thread: Uuid) -> Uuid {
+/// A completed Run of Agent "a" in the bank's Thread, bound to its
+/// participant when the bank has one, which recorded nothing yet.
+pub(super) async fn completed_run(store: &Store, bank: &Bank) -> Uuid {
+	let thread = bank.thread;
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
 	let task = store
 		.create_task(
@@ -482,6 +498,39 @@ pub(super) async fn completed_run(store: &Store, thread: Uuid) -> Uuid {
 	.execute(&mut *tx)
 	.await
 	.unwrap();
+	if let Some(participant) = bank.participant {
+		let mut binding = Query::select();
+		for value in [
+			Expr::value(run),
+			Expr::value(participant),
+			Expr::value(1_i64),
+			Expr::value(builtin_memory().id),
+			Expr::value(builtin_memory().version),
+			Expr::value("acme"),
+		] {
+			binding.expr(value);
+		}
+		aidash_server::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("memory_run_bindings"))
+				.columns(
+					[
+						"run_id",
+						"participant_id",
+						"participant_revision",
+						"provider_id",
+						"provider_version",
+						"tenant",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(binding)
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	}
 	tx.commit().await.unwrap();
 	run
 }
