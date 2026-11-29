@@ -343,7 +343,11 @@ pub(crate) async fn discover_for(
 		let mut search = input.search;
 		search.kind = Some("agent".into());
 		let mut visible = vec![];
-		for mut entry in catalog::list_in(&mut access, &search).await? {
+		for mut entry in catalog::list_in(&mut access, &search)
+			.await?
+			.into_iter()
+			.filter(discovery::discoverable)
+		{
 			if access
 				.decide(&catalog::resource(&access, &entry), "agent.execute")
 				.await?
