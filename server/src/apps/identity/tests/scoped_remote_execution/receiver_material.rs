@@ -9,7 +9,7 @@ fn registration_path(peer: &Federation) -> String {
 	format!("/api/tenants/acme/nodes/{node}/registrations/{peer}")
 }
 
-async fn set_lists(f: &Federation, peer: &Federation, tools: &[&str], revision: i64) {
+pub(super) async fn set_lists(f: &Federation, peer: &Federation, tools: &[&str], revision: i64) {
 	let administrator = common::BrowserMapping::new(f, "acme", "alice").await;
 	let path = format!("{}/tool-lists", registration_path(peer));
 	let (status, body) = administrator
@@ -173,7 +173,7 @@ fn result(run: &aidash_domain::Run, round: usize) -> Option<Value> {
 		})
 }
 
-async fn read_result(p: &Pair, round: usize) -> Value {
+pub(super) async fn read_result(p: &Pair, round: usize) -> Value {
 	for _ in 0..20 {
 		let run = p.run().await;
 		if let Some(found) = result(&run, round) {

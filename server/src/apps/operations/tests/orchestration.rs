@@ -208,3 +208,142 @@ async fn probe_fixture(
 		client: client.await,
 	}
 }
+
+async fn manage(root: &std::path::Path, args: &[&str]) -> std::process::Output {
+	// These commands must remain usable while the Deployment cannot load settings.
+	let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_manage"));
+	command
+		.args(args)
+		.env_clear()
+		.env("TOKIO_WORKER_THREADS", "2")
+		.env("REINHARDT_SETTINGS_DIR", root)
+		.current_dir(root)
+		.kill_on_drop(true);
+	if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+		command.env("LLVM_PROFILE_FILE", profile);
+	}
+	tokio::time::timeout(Duration::from_secs(90), command.output())
+		.await
+		.expect("the offline command must finish")
+		.unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn e2e_knowledge_migration_seed_check_detects_and_repairs_drift(
+	#[from(reinhardt::test::fixtures::temp_dir)] directory: tempfile::TempDir,
+) {
+	let root = directory.path();
+	std::fs::write(root.join("base.toml"), "invalid settings!").unwrap();
+	for app in
+		std::fs::read_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations")).unwrap()
+	{
+		let app = app.unwrap();
+		if app.file_type().unwrap().is_dir() {
+			for direction in ["forward", "backward"] {
+				std::fs::create_dir_all(root.join(app.file_name()).join("sql").join(direction))
+					.unwrap();
+			}
+		}
+	}
+	let root_arg = root.to_str().unwrap();
+	let write = ["migrationseeds", "--write", "--migration-dir", root_arg];
+	let check = ["migrationseeds", "--check", "--migration-dir", root_arg];
+	let generated = manage(root, &write).await;
+	assert!(
+		generated.status.success(),
+		"{}",
+		String::from_utf8_lossy(&generated.stderr)
+	);
+	assert!(manage(root, &check).await.status.success());
+
+	let asset = "knowledge/sql/forward/0061_keyless_openai_compatible.sql";
+	let path = root.join(asset);
+	let original = std::fs::read(&path).unwrap();
+	let drift = b"-- hand-edited fixture";
+	std::fs::write(&path, drift).unwrap();
+	let rejected = manage(root, &check).await;
+	assert!(!rejected.status.success());
+	let diagnostic = String::from_utf8_lossy(&rejected.stderr);
+	assert!(diagnostic.contains(asset), "{diagnostic}");
+	assert!(
+		diagnostic.contains("differs from its Reinhardt Query builder"),
+		"{diagnostic}"
+	);
+	assert_eq!(std::fs::read(&path).unwrap(), drift);
+
+	assert!(manage(root, &write).await.status.success());
+	assert_eq!(std::fs::read(path).unwrap(), original);
+	assert!(manage(root, &check).await.status.success());
+}
+
+#[rstest]
+#[tokio::test]
+async fn e2e_knowledge_evaluation_queries_read_run_counters_inside_tenant_scope(
+	#[future(awt)]
+	#[from(common::native_application)]
+	application: common::ApplicationFixture,
+	#[from(reinhardt::test::fixtures::temp_dir)] directory: tempfile::TempDir,
+) {
+	let (f, url, schema) = application.runtime.parts();
+	let app = application.application;
+	let (_, _, task) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let task = f.store.task(&TEST_FIXTURE, task).await.unwrap();
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let run = common::local_run(&f.store, &TEST_FIXTURE, &task, &agent).await;
+	common::tenant_root(&f, "other").await;
+	std::fs::write(directory.path().join("base.toml"), "invalid settings!").unwrap();
+
+	let exported = manage(directory.path(), &["diagnostics", "evaluation"]).await;
+	assert!(
+		exported.status.success(),
+		"{}",
+		String::from_utf8_lossy(&exported.stderr)
+	);
+	let document: Value = serde_json::from_slice(&exported.stdout).unwrap();
+	for tenant in ["acme", "other"] {
+		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant).unwrap();
+		let mut tx = f.store.pool.begin(&scope).await.unwrap();
+		aidash_server::database::native::query("SET TRANSACTION READ ONLY")
+			.execute(&mut **tx)
+			.await
+			.unwrap();
+		for name in [
+			"inference_usage",
+			"decision_attempts",
+			"memory_model_attempts",
+			"generation_embedding_usage",
+			"context_compaction_attempts",
+			"run_recovery",
+		] {
+			let mut rows: Vec<Value> =
+				aidash_server::database::native::query_scalar(document[name].as_str().unwrap())
+					.scalar_all(&mut **tx)
+					.await
+					.unwrap_or_else(|error| panic!("{name}: {error}"));
+			if tenant == "acme" && name == "run_recovery" {
+				assert_eq!(rows.len(), 1);
+				let mut row = rows.remove(0);
+				let updated_at: chrono::DateTime<chrono::Utc> = serde_json::from_value(
+					row.as_object_mut().unwrap().remove("updated_at").unwrap(),
+				)
+				.unwrap();
+				assert_eq!(updated_at, run.updated_at);
+				assert_eq!(
+					row,
+					json!({
+						"run_id":run.id, "task_id":task.id, "phase":run.phase().as_str(),
+						"control":run.control.as_str(), "step":run.step, "semantic_retry_cycle":0,
+						"compactions":0, "overflow_attempts":0, "overflow_request_tokens":null,
+						"window_permille":1000, "estimator_demoted":false, "context_reason":null,
+					})
+				);
+			} else {
+				assert!(rows.is_empty(), "{tenant} {name}: {rows:?}");
+			}
+		}
+		tx.rollback().await.unwrap();
+	}
+	common::cleanup(f, &url, &schema).await;
+}
