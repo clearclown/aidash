@@ -71,14 +71,98 @@ pub(crate) async fn render_wav(media_type: &str, bytes: &[u8]) -> Result<Vec<u8>
 	let bytes = bytes.to_vec();
 	decode(move || aidash_integrations::media::render_wav(&media_type, &bytes)).await
 }
-pub(crate) async fn upload(
+/// Media this large is attached without measuring it. Decoding reads it whole
+/// into API memory, whose basis is one tus part per request (ADR 0168); a
+/// provider that cannot take it says so when it is sent (decision 12 of #1168).
+const MEASURED_MEDIA_BYTES: u64 = aidash_application::capabilities::multipart::PATCH_BYTES as u64;
+
+/// Attach a finished upload (ADR 0168). Its bytes become the attachment's
+/// object as they are; an image or audio file small enough is decoded first,
+/// as an Agent's attachment is, to measure it and refuse one that does not
+/// decode. Taking the same upload again answers with the same attachment.
+pub(crate) async fn from_upload(
 	store: &Store,
 	lease: &mut Lease,
 	thread: Uuid,
-	input: ChannelAttachmentUploadQuery,
-	content: &[u8],
+	input: super::ChannelAttachmentFromUpload,
 ) -> Result<ChannelAttachment> {
-	upload_for_run(store, lease, thread, input, content, None).await
+	use aidash_application::threads::channels::{
+		AttachmentUpload, MediaMeasurements, replayed, upload_stored,
+	};
+	let file =
+		crate::apps::uploads::service::uploaded(store, lease.access_mut(), input.upload_id).await?;
+	let claim = serde_json::json!({"thread_id": thread});
+	if let Some(previous) = &file.claim {
+		if *previous != claim {
+			return Err(crate::Error::Conflict("UPLOAD_CLAIMED".into()));
+		}
+		let mut scope = crate::bootstrap::channel_scope(store, lease);
+		return replayed(&mut scope, thread, file.id)
+			.await
+			.map_err(Into::into);
+	}
+	let decodable = file.media_type.starts_with("image/") || file.media_type.starts_with("audio/");
+	let measured = if decodable && file.size <= MEASURED_MEDIA_BYTES {
+		let bytes = read_upload(store, lease, &file).await?;
+		let media_type = file.media_type.clone();
+		decode(move || aidash_integrations::media::validate(&media_type, &bytes)).await?
+	} else {
+		aidash_integrations::media::Measurements::default()
+	};
+	let (object_id, digest) = crate::apps::uploads::service::adopt(
+		store,
+		lease.access_mut(),
+		file.id,
+		"thread_attachment",
+		&claim,
+	)
+	.await?;
+	let mut scope = crate::bootstrap::channel_scope(store, lease);
+	upload_stored(
+		&mut scope,
+		thread,
+		AttachmentUpload {
+			filename: &file.filename,
+			media_type: &file.media_type,
+			idempotency_key: file.id,
+			measurements: MediaMeasurements {
+				width: measured.width,
+				height: measured.height,
+				duration_ms: measured.duration_ms,
+			},
+			description: input.description.as_deref(),
+		},
+		&digest,
+		object_id,
+		file.size,
+	)
+	.await
+	.map_err(Into::into)
+}
+
+async fn read_upload(
+	store: &Store,
+	lease: &mut Lease,
+	file: &aidash_application::ports::uploads::UploadedFile,
+) -> Result<Vec<u8>> {
+	use tokio::io::AsyncReadExt as _;
+	let digest = file
+		.digest
+		.parse()
+		.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
+	let reader = store
+		.capabilities
+		.blob_store()
+		.await?
+		.get(&lease.access_mut().identity.tenant, digest, None)
+		.await?
+		.ok_or_else(|| crate::Error::NotFound("upload unavailable".into()))?;
+	let mut bytes = Vec::new();
+	reader.take(file.size + 1).read_to_end(&mut bytes).await?;
+	if bytes.len() as u64 != file.size {
+		return Err(crate::Error::Conflict("OBJECT_INTEGRITY".into()));
+	}
+	Ok(bytes)
 }
 pub(crate) async fn upload_for_run(
 	store: &Store,

@@ -31,36 +31,19 @@ fn invalid_originals_are_rejected_with_the_existing_upload_code(
 		_ => panic!("unknown fixture"),
 	}
 	assert!(
-		matches!(validate_upload(&upload,16),Err(Error::Invalid(message)) if message=="REFERENCE_UPLOAD_LIMIT")
+		matches!(validate_upload(&upload),Err(Error::Invalid(message)) if message=="REFERENCE_UPLOAD_LIMIT")
 	);
 }
 
 #[rstest]
-fn upload_size_and_name_boundaries_do_not_change(upload: Upload) {
-	assert!(validate_upload(&upload, 7).is_ok());
-	assert!(validate_upload(&upload, 6).is_err());
+fn upload_names_keep_their_bounds_and_size_has_no_ceiling(upload: Upload) {
 	let mut input = upload;
+	input.size = u64::MAX;
+	assert!(validate_upload(&input).is_ok());
 	input.name = "a".repeat(255);
-	assert!(validate_upload(&input, 7).is_ok());
+	assert!(validate_upload(&input).is_ok());
 	input.name.push('a');
-	assert!(validate_upload(&input, 7).is_err());
-}
-
-#[rstest]
-#[case::single_final(0, 3, 3, true)]
-#[case::short_final(0, 3, 2, false)]
-#[case::final_after_full(4<<20,(4<<20)+3,3,true)]
-#[case::empty(0, 3, 0, false)]
-#[case::past_end(4, 3, 1, false)]
-#[case::full_chunk(0,(4<<20)+3,4<<20,true)]
-#[case::oversized(0,(4<<20)+3,(4<<20)+1,false)]
-fn chunk_admission_requires_exact_sequential_block_sizes(
-	#[case] offset: u64,
-	#[case] maximum: u64,
-	#[case] size: usize,
-	#[case] accepted: bool,
-) {
-	assert_eq!(valid_chunk(offset, maximum, &vec![0; size]), accepted);
+	assert!(validate_upload(&input).is_err());
 }
 
 #[fixture]
@@ -148,6 +131,15 @@ fn content_decides_how_a_file_is_read_whatever_its_declared_type() {
 	);
 	assert_eq!(readability(b"text\0with nul"), Readability::Unsupported);
 	assert_eq!(sniffed_media_type(b"%PDF-1.7"), "application/pdf");
+	// A prefix that cuts a character in two still reads as text, unless the
+	// file really ends there.
+	let cut = &"東京の資料".as_bytes()[..4];
+	assert_eq!(readability_of_prefix(cut, false), Readability::Text);
+	assert_eq!(readability_of_prefix(cut, true), Readability::Unsupported);
+	assert_eq!(
+		readability_of_prefix(&[0x93, 0xfa, 0x96, 0x7b], false),
+		Readability::Unsupported
+	);
 	assert_eq!(sniffed_media_type(b"# plan"), "text/plain");
 }
 

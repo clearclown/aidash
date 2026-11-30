@@ -2,7 +2,8 @@
 //! of routes declares the Offerings that serve it; an Offering mounts only
 //! its own, so a route it does not serve does not exist there.
 use crate::apps::{
-	execution, federation, identity, knowledge, marketplace, operations, registry, workspaces,
+	execution, federation, identity, knowledge, marketplace, operations, registry, uploads,
+	workspaces,
 };
 use aidash_domain::offering::Offering;
 use reinhardt::{UnifiedRouter, routes};
@@ -37,6 +38,7 @@ const GROUPS: &[Group] = &[
 	(EVERY_OFFERING, federation::transactions::urls::url_patterns),
 	(EVERY_OFFERING, registry::workbench::urls::url_patterns),
 	(EVERY_OFFERING, execution::urls::url_patterns),
+	(EVERY_OFFERING, uploads::urls::url_patterns),
 ];
 
 /// The routes this process serves for its Deployment's Offering.

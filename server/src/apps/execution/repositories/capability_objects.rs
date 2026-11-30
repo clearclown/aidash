@@ -788,6 +788,40 @@ impl Runtime {
 	fn object_path(&self, id: Uuid) -> PathBuf {
 		self.0.storage.join(id.simple().to_string())
 	}
+	/// Names an already stored, verified blob as a new object, without writing
+	/// its bytes again. The caller's transaction must hold another row naming
+	/// `digest` (an assembled upload), so collection cannot remove the blob
+	/// before this object commits.
+	pub(crate) async fn adopt_blob(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		tenant: &str,
+		kind: &str,
+		digest: &str,
+		size: u64,
+	) -> Result<Uuid> {
+		let id = Uuid::new_v4();
+		crate::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("core_objects"))
+				.columns(["id", "tenant", "area_id", "kind", "digest", "size"].map(Alias::new))
+				.values(vec![
+					id.into(),
+					tenant.to_owned().into(),
+					Option::<Uuid>::None.into_value(),
+					kind.to_owned().into(),
+					digest.to_owned().into(),
+					i64::try_from(size)
+						.map_err(|_| Error::Invalid("OBJECT_LIMIT".into()))?
+						.into(),
+				])
+				.map_err(Error::Invalid)?
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(tx)
+		.await?;
+		Ok(id)
+	}
 	pub(crate) async fn put(
 		&self,
 		access: &mut Access,

@@ -474,10 +474,15 @@ keeping the deployment's existing runner, storage and resource settings:
 }
 ```
 
-Reference uploads require sequential 4-MiB chunks, except for the final
-remainder; retries at the same offset remain idempotent. This bounds the number
-of staging objects. The 4-MiB chunk frame and bounded management pagination are
-protocol framing limits. Transfer negotiation advertises the Node's lowered file/count/total
+Files arrive through resumable uploads (tus 1.0, [ADR 0168](../adr/0168-uploads-use-tus-1-0.md)):
+`POST /api/uploads` with `Upload-Length` and `Upload-Metadata` (`filename`,
+`filetype`, `sha256`), then `PATCH` bodies of at most 16 MiB at the offset
+`HEAD` reports. The 16 MiB protects API memory: 128 concurrent requests × 16 MiB
+is the 2 GiB API memory limit (#1117). When the last byte arrives the server
+assembles the parts and checks the `sha256`; a mismatch removes the upload with 422. An unfinished upload is removed `[deployment] upload_expiry_seconds` (24 h by
+default) after its last part, and until then counts against Tenant storage.
+`POST /api/references` with the upload's id makes it a Reference file.
+Bounded management pagination is a protocol framing limit. Transfer negotiation advertises the Node's lowered file/count/total
 budgets. Configuration and Run admission both enforce reference-set limits;
 lowering a limit never rewrites a published Agent version or deletes originals.
 
@@ -526,12 +531,12 @@ reading a revoked file too: `file_read` and the copy refuse it, `file_search`
 skips it, and the set's other files stay readable. `file_share` refuses a
 Reference file, so no other Agent can keep a copy past its revocation.
 
-`POST /api/references/batch` adds several documents in one request of up to
-16 MiB and reports a result per file. The same person adding the same content
-gets the existing Reference, unless it is revoked or expired, and two paths with
-the same content in one request become one entry. Its `references` field can be
-pasted into a `reference_attachments` Source. The request creates no Source,
-because a Source needs approval. A larger file uses the chunked upload.
+`POST /api/references` takes a finished upload, with an optional `path` for its
+place in a Reference set, and answers with the Reference and an `attachment`
+entry that can be pasted into a `reference_attachments` Source. The same person
+adding the same content gets the existing Reference (`reused`), unless it is
+revoked or expired. Taking the same upload again answers with the same
+Reference. The request creates no Source, because a Source needs approval.
 
 The server decides how a file is read from its content, not its declared type.
 UTF-8 text without NUL is ready at once, with no Pod, and Agents read the
@@ -564,8 +569,8 @@ Searching a specific non-UTF-8 file returns `REPRESENTATION_UNAVAILABLE`.
 Scope searches report such files in a bounded `unavailable` list while searching
 the remaining text representations. Individual matches exceeding the configured
 page budget return an explicit error instead of a non-advancing cursor.
-The original remains downloadable by its authorized owner when the upload was
-accepted; committing it ends the upload staging expiry. OCR, formula recalculation and universal format preservation are not
+The original remains downloadable by its authorized owner once the upload
+became a Reference file. OCR, formula recalculation and universal format preservation are not
 provided.
 The desktop browser download flow accepts files up to 128 MiB and verifies their
 digest incrementally. Inline image preview is limited to 16 MiB; these browser

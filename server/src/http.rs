@@ -291,15 +291,16 @@ fn request_body_limit(method: &http::Method, path: &str) -> usize {
 		|| (method == http::Method::PUT && draft)
 	{
 		12 * 1024 * 1024
-	} else if path
-		.strip_prefix("/api/threads/")
-		.and_then(|rest| rest.strip_suffix("/attachments"))
-		.is_some_and(|thread| uuid::Uuid::parse_str(thread).is_ok())
+	} else if method == http::Method::PATCH
+		&& path
+			.strip_prefix("/api/uploads/")
+			.is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
 	{
-		aidash_domain::threads::channels::MAX_ATTACHMENT_BYTES
-	} else if method == http::Method::POST && path == "/api/references/batch" {
-		16 * 1024 * 1024
-	} else if path.contains("/chunks") || path.contains("/scoped/files/") {
+		// One tus part (ADR 0168); its basis is the same 2 GiB above.
+		aidash_application::capabilities::multipart::PATCH_BYTES
+	} else if path == "/federation/v0.1/scoped/execution/deliveries/chunks"
+		|| path.contains("/scoped/files/")
+	{
 		6 * 1024 * 1024
 	} else {
 		BODY_LIMIT

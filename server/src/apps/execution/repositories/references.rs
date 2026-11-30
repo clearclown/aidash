@@ -1,12 +1,8 @@
 //! Reference ports retain current authority transactions, object guards and unchanged queries.
 use super::capability_records::{domain, native};
 use crate::apps::execution::capabilities::{
-	serializers::{
-		contracts::FileEntry,
-		references::{Chunk as NativeChunk, Reference as NativeReference, Upload as NativeUpload},
-	},
+	serializers::{contracts::FileEntry, references::Reference as NativeReference},
 	services::{
-		objects::PendingObject,
 		operations,
 		records::{self, Record as NativeRecord},
 		sessions,
@@ -23,9 +19,7 @@ use aidash_application::{
 	ports::capabilities::references::{Limits, ReferenceRepository, ReferenceScope},
 };
 use aidash_domain::capabilities::{
-	operations::MountedFile,
-	records::Record,
-	references::lifecycle::{Chunk, Reference, Upload},
+	operations::MountedFile, records::Record, references::lifecycle::Reference,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -100,29 +94,9 @@ impl Authority<'_> {
 pub(crate) struct Scope<'a> {
 	pub(crate) store: Option<&'a Store>,
 	pub(crate) authority: Authority<'a>,
-	pub(crate) pending: Option<PendingObject>,
 }
 fn missing() -> Error {
 	Error::External("reference repository scope invariant".into())
-}
-impl From<NativeUpload> for Upload {
-	fn from(input: NativeUpload) -> Self {
-		Self {
-			idempotency_key: input.idempotency_key,
-			name: input.name,
-			media_type: input.media_type,
-			size: input.size,
-			digest: input.digest,
-		}
-	}
-}
-impl From<NativeChunk> for Chunk {
-	fn from(input: NativeChunk) -> Self {
-		Self {
-			offset: input.offset,
-			data: input.data,
-		}
-	}
 }
 impl From<Reference> for NativeReference {
 	fn from(value: Reference) -> Self {
@@ -143,25 +117,14 @@ impl From<Reference> for NativeReference {
 		}
 	}
 }
-impl From<aidash_domain::capabilities::references::lifecycle::BatchResult>
-	for crate::apps::execution::capabilities::serializers::references::BatchResult
+impl From<aidash_domain::capabilities::references::lifecycle::Added>
+	for crate::apps::execution::capabilities::serializers::references::Added
 {
-	fn from(value: aidash_domain::capabilities::references::lifecycle::BatchResult) -> Self {
+	fn from(value: aidash_domain::capabilities::references::lifecycle::Added) -> Self {
 		Self {
-			files: value
-				.files
-				.into_iter()
-				.map(|file| {
-					crate::apps::execution::capabilities::serializers::references::BatchOutcome {
-						path: file.path,
-						reference: file.reference.map(Into::into),
-						reused: file.reused,
-						duplicate_of: file.duplicate_of,
-						error: file.error,
-					}
-				})
-				.collect(),
-			references: value.references,
+			reference: value.reference.into(),
+			reused: value.reused,
+			attachment: value.attachment,
 		}
 	}
 }
@@ -204,7 +167,6 @@ impl ReferenceRepository for Repository<'_> {
 		Ok(Box::new(Scope {
 			store: Some(self.store),
 			authority: Authority::Owned(Box::new(access)),
-			pending: None,
 		}))
 	}
 	async fn active(&self, after: Uuid) -> Result<Vec<Uuid>> {
@@ -363,15 +325,33 @@ impl ReferenceScope for Scope<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn cached(&mut self, key: Uuid, digest: &str) -> Result<Option<Value>> {
-		sessions::cached(self.authority.get_mut(), key, digest)
+	async fn uploaded(
+		&mut self,
+		upload: Uuid,
+	) -> Result<aidash_application::ports::uploads::UploadedFile> {
+		crate::apps::uploads::service::uploaded(
+			self.store.ok_or_else(missing)?,
+			self.authority.get_mut(),
+			upload,
+		)
+		.await
+		.map_err(Into::into)
+	}
+	async fn claim_upload(&mut self, upload: Uuid, claim: &Value) -> Result<()> {
+		crate::apps::uploads::service::claim(self.authority.get_mut(), upload, claim)
 			.await
 			.map_err(Into::into)
 	}
-	async fn cache(&mut self, key: Uuid, digest: &str, value: &Value) -> Result<()> {
-		sessions::cache(self.authority.get_mut(), key, digest, value)
-			.await
-			.map_err(Into::into)
+	async fn adopt_upload(&mut self, upload: Uuid, claim: &Value) -> Result<(Uuid, String)> {
+		crate::apps::uploads::service::adopt(
+			self.store.ok_or_else(missing)?,
+			self.authority.get_mut(),
+			upload,
+			"reference_original",
+			claim,
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn insert(
 		&mut self,
@@ -424,32 +404,6 @@ impl ReferenceScope for Scope<'_> {
 				&FileEntry::from(file.clone()),
 				offset,
 			)
-			.await
-			.map_err(Into::into)
-	}
-	async fn begin_original(&mut self, size: u64) -> Result<()> {
-		self.pending = Some(
-			self.store
-				.ok_or_else(missing)?
-				.capabilities
-				.begin_object(self.authority.get_mut(), None, "reference_original", size)
-				.await?,
-		);
-		Ok(())
-	}
-	async fn write_original(&mut self, bytes: &[u8]) -> Result<()> {
-		self.pending
-			.as_mut()
-			.ok_or_else(missing)?
-			.write_block(bytes)
-			.await
-			.map_err(Into::into)
-	}
-	async fn finish_original(&mut self, digest: &str) -> Result<(Uuid, String)> {
-		self.pending
-			.take()
-			.ok_or_else(missing)?
-			.finish(self.authority.get_mut(), Some(digest))
 			.await
 			.map_err(Into::into)
 	}

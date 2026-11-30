@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  batches,
   folderFiles,
   mergeReferences,
   pagesWithoutTextNotice,
@@ -35,14 +34,6 @@ test("hidden files, hidden folders and empty files are never offered", () => {
   );
 });
 
-test("requests stay under the limit and a large file goes alone", () => {
-  const files = [{ size: 6 }, { size: 6 }, { size: 20 }, { size: 1 }];
-  assert.deepEqual(
-    batches(files, 12).map((batch) => batch.map((file) => file.size)),
-    [[6, 6], [20], [1]],
-  );
-});
-
 test("pages an Agent cannot read are named, and a scan says so", () => {
   assert.equal(pagesWithoutTextNotice([], 12, false), undefined);
   assert.equal(
@@ -50,14 +41,6 @@ test("pages an Agent cannot read are named, and a scan says so", () => {
     "12 ページ中 3, 5 ページは文字が読めません。",
   );
   assert.match(pagesWithoutTextNotice([1, 2], 2, false), /scanned PDF/);
-});
-
-test("many small files still split into requests the server accepts", () => {
-  const files = Array.from({ length: 5 }, () => ({ size: 1 }));
-  assert.deepEqual(
-    batches(files, 100, 2).map((batch) => batch.length),
-    [2, 2, 1],
-  );
 });
 
 test("a Source never holds a Reference or a path twice", () => {

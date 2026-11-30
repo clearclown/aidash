@@ -2223,7 +2223,6 @@ pub(crate) fn reference_scope<'a>(
 	Scope {
 		store,
 		authority: Authority::Borrowed(access),
-		pending: None,
 	}
 }
 

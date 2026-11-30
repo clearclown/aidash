@@ -5,10 +5,9 @@ import { Input } from "../components/ui/input";
 import { apiFetch } from "../transport";
 import { Field, useI18n } from "../ui";
 import { post } from "./client";
+import { uploadFile } from "../uploads";
 import {
-  batches,
   folderFiles,
-  MAX_FILE_BYTES,
   MAX_REFERENCE_FILES,
   mergeReferences,
   pagesWithoutTextNotice,
@@ -26,22 +25,12 @@ type AddedReference = {
   pages_without_text?: number[];
   page_count?: number | null;
 };
-type BatchResult = {
-  files: {
-    path: string;
-    reference: AddedReference | null;
-    duplicate_of: string | null;
-    error: string | null;
-  }[];
-  references: ReferenceEntry[];
+/** What `POST /api/references` answers for one finished upload. */
+type Added = {
+  reference: AddedReference;
+  reused: boolean;
+  attachment: ReferenceEntry;
 };
-
-async function base64(file: File) {
-  let text = "";
-  for (const byte of new Uint8Array(await file.arrayBuffer()))
-    text += String.fromCharCode(byte);
-  return btoa(text);
-}
 
 /** A PDF is read by the parser after the request returns; wait for its pages. */
 async function settled(reference: AddedReference) {
@@ -80,42 +69,30 @@ export function ReferenceFolder({
     let references: ReferenceEntry[] = [];
     const messages: string[] = [];
     try {
-      const accepted = chosen.filter((file) => {
-        if (file.size <= MAX_FILE_BYTES) return true;
-        messages.push(
-          ja
-            ? `${file.path}: 10 MiB を超えているので追加しませんでした。`
-            : `${file.path}: over 10 MiB, so it was not added.`,
-        );
-        return false;
-      });
-      for (const batch of batches(accepted)) {
-        const result = await post<BatchResult>("/references/batch", {
-          files: await Promise.all(
-            batch.map(async ({ path, file }) => ({
-              path,
-              data: await base64(file),
-            })),
-          ),
-        });
-        references = mergeReferences(references, result.references);
-        for (const file of result.files) {
-          if (file.duplicate_of)
-            messages.push(
-              ja
-                ? `${file.path}: ${file.duplicate_of} と同じ内容なので 1 件にまとめました。`
-                : `${file.path}: same content as ${file.duplicate_of}, so only that one was added.`,
-            );
-          else if (file.error) messages.push(`${file.path}: ${file.error}`);
-          if (!file.reference) continue;
-          const reference = await settled(file.reference);
-          const notice = pagesWithoutTextNotice(
-            reference.pages_without_text,
-            reference.page_count,
-            ja,
+      // One file at a time, each in resumable parts (tus 1.0), so a folder of
+      // any size never sits in memory and an interrupted file resumes.
+      const added = new Map<string, string>();
+      for (const { path, file } of chosen) {
+        const upload_id = await uploadFile(file);
+        const result = await post<Added>("/references", { upload_id, path });
+        const first = added.get(result.attachment.reference_id);
+        if (first) {
+          messages.push(
+            ja
+              ? `${path}: ${first} と同じ内容なので 1 件にまとめました。`
+              : `${path}: same content as ${first}, so only that one was added.`,
           );
-          if (notice) messages.push(`${file.path}: ${notice}`);
+          continue;
         }
+        added.set(result.attachment.reference_id, path);
+        references = mergeReferences(references, [result.attachment]);
+        const reference = await settled(result.reference);
+        const notice = pagesWithoutTextNotice(
+          reference.pages_without_text,
+          reference.page_count,
+          ja,
+        );
+        if (notice) messages.push(`${path}: ${notice}`);
       }
       setFiles([]);
       setExcluded(new Set());

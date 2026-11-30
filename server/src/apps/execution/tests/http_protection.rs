@@ -169,7 +169,12 @@ async fn production_router_enforces_auth_validation_rate_and_sse_resume(
 		("GET", "/api/dashboard/registrations", 1 << 20),
 		("POST", "/api/transactions", 1 << 20),
 		("POST", "/api/threads", 1 << 20),
-		("POST", "/api/references/uploads", 6 << 20),
+		// One tus part (ADR 0168) may carry 16 MiB, and no more.
+		(
+			"PATCH",
+			"/api/uploads/00000000-0000-0000-0000-000000000001",
+			16 << 20,
+		),
 	] {
 		let response = http_client
 			.request(method.parse().unwrap(), app.url(path))
@@ -182,10 +187,7 @@ async fn production_router_enforces_auth_validation_rate_and_sse_resume(
 		assert_eq!(response.status(), 413, "{method} {path}");
 		assert!(response.headers().contains_key("x-request-id"));
 	}
-	for (path, limit) in [
-		("/api/threads", 1 << 20),
-		("/api/references/uploads", 6 << 20),
-	] {
+	for (path, limit) in [("/api/threads", 1 << 20), ("/api/references", 1 << 20)] {
 		let body = reqwest::Body::wrap_stream(futures_util::stream::iter([
 			Ok::<_, std::io::Error>(Bytes::from(vec![b' '; limit])),
 			Ok(Bytes::from_static(b"{}")),

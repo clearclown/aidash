@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
 import { Alert, Hint, Loading, RowList } from "./components/patterns";
-import { hashUpload, uploadChunks } from "./capabilities/multipart";
+import { uploadFile } from "./uploads";
 import {
   FILE_PREVIEW_BYTE_LIMIT,
   FilePreviewRenderer,
@@ -117,35 +117,20 @@ export function NodeDrive({ node }: { node: string }) {
   async function upload(file: File, destination: string, index: boolean) {
     if (!data) return;
     const path = destination.replace(/^\/+/, "");
-    const digest = await hashUpload(file);
-    const key = `aidash:drive-upload:${JSON.stringify([url, path, digest, index])}`;
-    const saved = sessionStorage.getItem(key);
-    const upload: { idempotency_key: string; base_version: number | "new" } =
-      saved === null
-        ? {
-            idempotency_key: crypto.randomUUID(),
-            base_version: data.files.some((file) => file.path === path)
-              ? data.drive.head
-              : "new",
-          }
-        : JSON.parse(saved);
-    sessionStorage.setItem(key, JSON.stringify(upload));
-    const receipt = await apiFetch<{ id: string; uploaded_bytes: number }>(
+    const base_version: number | "new" = data.files.some(
+      (file) => file.path === path,
+    )
+      ? data.drive.head
+      : "new";
+    // Any size goes in resumable parts (tus 1.0); the Drive then publishes
+    // the finished upload without copying it.
+    const upload_id = await uploadFile(file, (sent, total) =>
+      setPending(`${number.format(sent)} / ${number.format(total)} B`),
+    );
+    const result = await apiFetch<Publication>(
       `${url}/uploads`,
-      json("POST", { ...upload, path, size: file.size, digest, index }),
+      json("POST", { upload_id, path, base_version, index }),
     );
-    const endpoint = `${url}/uploads/${receipt.id}`;
-    await uploadChunks(
-      file,
-      receipt.uploaded_bytes,
-      (chunk) => apiFetch(`${endpoint}/chunks`, json("POST", chunk)),
-      (bytes) =>
-        setPending(`${number.format(bytes)} / ${number.format(file.size)} B`),
-    );
-    const result = await apiFetch<Publication>(`${endpoint}/commit`, {
-      method: "POST",
-    });
-    sessionStorage.removeItem(key);
     record(result);
     setUploading(false);
   }

@@ -3,25 +3,6 @@ use serde::{Deserialize, Serialize};
 use crate::apps::execution::capabilities::services::core::contracts::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
-#[serde(deny_unknown_fields)]
-pub struct Upload {
-	pub idempotency_key: Uuid,
-	pub name: String,
-	pub media_type: String,
-	pub size: u64,
-	pub digest: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "ReferenceChunk")]
-pub struct Chunk {
-	pub offset: u64,
-	/// Base64 bytes: exactly 4 MiB per sequential chunk, except the final chunk.
-	pub data: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
 pub struct Reference {
 	pub reference_id: Uuid,
 	pub revision: i64,
@@ -39,41 +20,26 @@ pub struct Reference {
 	pub page_count: Option<u32>,
 }
 
+/// Make a finished upload (`POST /api/uploads`, tus 1.0) a Reference file.
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "ReferenceBatchFile")]
-pub struct BatchFile {
-	/// Where this document sits, such as `backend/api.md`.
-	pub path: String,
-	/// Base64 bytes.
-	pub data: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
-#[serde(deny_unknown_fields)]
-#[schemars(rename = "ReferenceBatch")]
-pub struct Batch {
-	pub files: Vec<BatchFile>,
+#[schemars(rename = "ReferenceFromUpload")]
+pub struct FromUpload {
+	/// The upload's id, the last segment of its `Location`.
+	pub upload_id: Uuid,
+	/// Where this document sits in a Reference set, such as `backend/api.md`.
+	/// Defaults to the uploaded file name.
+	pub path: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
-#[schemars(rename = "ReferenceBatchOutcome")]
-pub struct BatchOutcome {
-	pub path: String,
-	pub reference: Option<Reference>,
+#[schemars(rename = "ReferenceAdded")]
+pub struct Added {
+	pub reference: Reference,
 	/// An existing Reference with the same content was returned.
 	pub reused: bool,
-	/// Another path in this request holds the same content.
-	pub duplicate_of: Option<String>,
-	pub error: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
-#[schemars(rename = "ReferenceBatchResult")]
-pub struct BatchResult {
-	pub files: Vec<BatchOutcome>,
-	/// Entries ready to paste into a `reference_attachments` Source.
-	pub references: Vec<Attachment>,
+	/// The entry to paste into a `reference_attachments` Source.
+	pub attachment: Attachment,
 }
 
 use uuid::Uuid;

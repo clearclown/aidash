@@ -54,6 +54,12 @@ pub struct DeploymentSettings {
 	/// its key. Exchange between Nodes of this Deployment never depends on it.
 	#[setting(default = "true")]
 	pub federation: bool,
+	/// How long an unfinished upload is kept after its last part, in seconds
+	/// (ADR 0168). Until it is removed it counts against Tenant storage, so a
+	/// shorter time frees an abandoned upload's bytes sooner.
+	#[setting(default = "86400")]
+	#[validate(range(min = 60))]
+	pub upload_expiry_seconds: u64,
 	/// Effective Scratch Space capacity ceiling, in bytes.
 	#[setting(default = "1099511627776")]
 	pub scratch_capacity_bytes: u64,

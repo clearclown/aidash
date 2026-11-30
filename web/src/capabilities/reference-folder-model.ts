@@ -6,10 +6,7 @@ export type FolderFile<F = unknown> = {
   file: F;
 };
 
-/** Base64 grows 4/3, so this keeps a request under the server's 16 MiB limit. */
-export const MAX_BATCH_BYTES = 11 * 1024 * 1024;
-/** The server's limits for one Reference file and one Reference set. */
-export const MAX_FILE_BYTES = 10 * 1024 * 1024;
+/** The server's limit for one Reference set. */
 export const MAX_REFERENCE_FILES = 256;
 
 const isHidden = (path: string) =>
@@ -30,31 +27,6 @@ export function folderFiles<F>(
     }))
     .filter(({ path, size }) => path && size > 0 && !isHidden(path))
     .sort((a, b) => a.path.localeCompare(b.path));
-}
-
-/** Groups documents into requests the server accepts, keeping their order. */
-export function batches<T extends { size: number }>(
-  files: readonly T[],
-  maximum = MAX_BATCH_BYTES,
-  maximumFiles = MAX_REFERENCE_FILES,
-): T[][] {
-  const result: T[][] = [];
-  let current: T[] = [];
-  let bytes = 0;
-  for (const file of files) {
-    if (
-      current.length &&
-      (bytes + file.size > maximum || current.length >= maximumFiles)
-    ) {
-      result.push(current);
-      current = [];
-      bytes = 0;
-    }
-    current.push(file);
-    bytes += file.size;
-  }
-  if (current.length) result.push(current);
-  return result;
 }
 
 /** Tells a person which pages of a PDF an Agent cannot read. */

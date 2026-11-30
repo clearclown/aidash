@@ -14,12 +14,6 @@ pub struct Upload {
 	pub digest: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Chunk {
-	pub offset: u64,
-	pub data: String,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Reference {
 	pub reference_id: Uuid,
 	pub revision: i64,
@@ -36,49 +30,23 @@ pub struct Reference {
 	pub pages_without_text: Vec<u32>,
 	pub page_count: Option<u32>,
 }
-/// One document of a bulk add. The server works out its type and digest.
+/// Make a finished upload (ADR 0168) a Reference file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct BatchFile {
-	pub path: String,
-	pub data: String,
+pub struct FromUpload {
+	pub upload_id: Uuid,
+	/// Where this document sits in a Reference set, such as `backend/api.md`.
+	/// Defaults to the uploaded file name.
+	pub path: Option<String>,
 }
-/// What happened to one document of a bulk add.
+/// The Reference file a finished upload became.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct BatchOutcome {
-	pub path: String,
-	pub reference: Option<Reference>,
+pub struct Added {
+	pub reference: Reference,
 	/// An existing Reference with the same content was returned.
 	pub reused: bool,
-	/// Another path in this request holds the same content.
-	pub duplicate_of: Option<String>,
-	pub error: Option<String>,
-}
-impl BatchOutcome {
-	pub fn added(path: String, reference: Reference, reused: bool) -> Self {
-		Self {
-			path,
-			reference: Some(reference),
-			reused,
-			duplicate_of: None,
-			error: None,
-		}
-	}
-	pub fn refused(path: String, error: &str) -> Self {
-		Self {
-			path,
-			reference: None,
-			reused: false,
-			duplicate_of: None,
-			error: Some(error.to_owned()),
-		}
-	}
-}
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct BatchResult {
-	pub files: Vec<BatchOutcome>,
-	/// Entries ready to paste into a `reference_attachments` Source.
-	pub references: Vec<crate::capabilities::ReferenceAttachment>,
+	/// The entry to paste into a `reference_attachments` Source.
+	pub attachment: crate::capabilities::ReferenceAttachment,
 }
 /// How a committed original becomes readable, decided by its content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +66,16 @@ pub fn readability(bytes: &[u8]) -> Readability {
 		Readability::Text
 	} else {
 		Readability::Unsupported
+	}
+}
+/// [`readability`] of a file judged by its first bytes, as an upload of any
+/// size is: a character the prefix cuts in two does not make it unreadable.
+pub fn readability_of_prefix(prefix: &[u8], complete: bool) -> Readability {
+	match std::str::from_utf8(prefix) {
+		Err(error) if !complete && error.error_len().is_none() => {
+			readability(&prefix[..error.valid_up_to()])
+		}
+		_ => readability(prefix),
 	}
 }
 /// The type recorded for a file that arrived without a declared one.
@@ -120,9 +98,17 @@ pub fn text_bytes(data: &Value) -> u64 {
 		size(&data["extraction"])
 	}
 }
-pub fn validate_upload(input: &Upload, maximum: u64) -> Result<()> {
+/// The types a Reference original is recorded with.
+pub fn is_reference_media_type(media_type: &str) -> bool {
+	matches!(
+		media_type,
+		"application/pdf"
+			| "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+			| "text/plain"
+	)
+}
+pub fn validate_upload(input: &Upload) -> Result<()> {
 	if input.size == 0
-		|| input.size > maximum
 		|| input.name.is_empty()
 		|| input.name.len() > 255
 		|| input.name.chars().any(char::is_control)
@@ -133,24 +119,11 @@ pub fn validate_upload(input: &Upload, maximum: u64) -> Result<()> {
 			.digest
 			.bytes()
 			.all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-		|| !matches!(
-			input.media_type.as_str(),
-			"application/pdf"
-				| "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-				| "text/plain"
-		) {
+		|| !is_reference_media_type(&input.media_type)
+	{
 		return Err(Error::Invalid("REFERENCE_UPLOAD_LIMIT".into()));
 	}
 	Ok(())
-}
-pub const CHUNK_BYTES: u64 = 4 << 20;
-
-pub fn valid_chunk(offset: u64, maximum: u64, bytes: &[u8]) -> bool {
-	!bytes.is_empty()
-		&& bytes.len() as u64 == maximum.saturating_sub(offset).min(CHUNK_BYTES)
-		&& offset
-			.checked_add(bytes.len() as u64)
-			.is_some_and(|end| end <= maximum)
 }
 pub fn view(record: &Record) -> serde_json::Result<Reference> {
 	let input: Upload = serde_json::from_value(record.data["input"].clone())?;

@@ -300,48 +300,17 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 			views::management::python_cancel,
 		)?;
 	contracts.path(document, views::management::python_cancel, &["Uuid"])?;
-	contracts
-		.response::<_, crate::apps::execution::capabilities::serializers::references::Reference>(
-			document,
-			views::management::reference_upload,
-			200,
-			"application/json",
-		)?;
-	contracts.request::<_, crate::apps::execution::capabilities::serializers::references::Upload>(
+	contracts.response::<_, crate::apps::execution::capabilities::serializers::references::Added>(
 		document,
-		views::management::reference_upload,
+		views::management::reference_create,
+		200,
+		"application/json",
 	)?;
 	contracts
-		.response::<_, crate::apps::execution::capabilities::serializers::references::BatchResult>(
+		.request::<_, crate::apps::execution::capabilities::serializers::references::FromUpload>(
 			document,
-			views::management::reference_batch,
-			200,
-			"application/json",
+			views::management::reference_create,
 		)?;
-	contracts.request::<_, crate::apps::execution::capabilities::serializers::references::Batch>(
-		document,
-		views::management::reference_batch,
-	)?;
-	contracts
-		.response::<_, crate::apps::execution::capabilities::serializers::references::Reference>(
-			document,
-			views::management::reference_chunk,
-			200,
-			"application/json",
-		)?;
-	contracts.request::<_, crate::apps::execution::capabilities::serializers::references::Chunk>(
-		document,
-		views::management::reference_chunk,
-	)?;
-	contracts.path(document, views::management::reference_chunk, &["Uuid"])?;
-	contracts
-		.response::<_, crate::apps::execution::capabilities::serializers::references::Reference>(
-			document,
-			views::management::reference_commit,
-			200,
-			"application/json",
-		)?;
-	contracts.path(document, views::management::reference_commit, &["Uuid"])?;
 	contracts
 		.response::<_, crate::apps::execution::capabilities::serializers::references::Reference>(
 			document,

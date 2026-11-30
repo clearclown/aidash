@@ -1610,6 +1610,7 @@ async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
 		preview: None,
 		dashboard_origin: String::new(),
 		transaction_seed_key: [7; 32],
+		upload_expiry_seconds: 86_400,
 	};
 	let repository =
 		crate::apps::identity::repositories::dashboard::Repository(crate::federation::Federation {

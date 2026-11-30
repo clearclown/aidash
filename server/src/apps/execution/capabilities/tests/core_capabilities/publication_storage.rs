@@ -1,4 +1,3 @@
-use super::reference_set_tests::file;
 use super::*;
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 
@@ -289,15 +288,35 @@ async fn a_blocked_upload_does_not_lock_tenant_quota_and_failure_releases_reserv
 	c.app.context.set_singleton(c.f.clone());
 	let app = c.app.clone();
 	let token = c.token.clone();
+	let bytes = b"unique blocked bytes\n";
+	let metadata = tus_metadata("blocked.txt", "text/plain", bytes);
+	let length = bytes.len().to_string();
+	let created = tus_request(
+		&app,
+		&token,
+		"POST",
+		"/api/uploads",
+		&[("Upload-Length", &length), ("Upload-Metadata", &metadata)],
+		&[],
+	)
+	.await;
+	assert_eq!(created.status_code(), 201);
+	let location = created.header("Location").unwrap().to_owned();
+	// The part's bytes reach the object store inside the PATCH.
 	let task = tokio::spawn(async move {
-		request(
+		let response = tus_request(
 			&app,
 			&token,
-			"POST",
-			"/api/references/batch",
-			json!({"files":[file("blocked.txt", "unique blocked bytes\n")]}),
+			"PATCH",
+			&location,
+			&[
+				("Upload-Offset", "0"),
+				("Content-Type", "application/offset+octet-stream"),
+			],
+			bytes,
 		)
-		.await
+		.await;
+		(response.status_code(), ())
 	});
 	tokio::time::timeout(
 		std::time::Duration::from_secs(10),
@@ -323,10 +342,7 @@ async fn a_blocked_upload_does_not_lock_tenant_quota_and_failure_releases_reserv
 		matches!(available, Ok(Ok(_))),
 		"upload held the Tenant quota row or quota was unavailable"
 	);
-	assert_ne!(
-		status, 200,
-		"injected upload failure should abort publication"
-	);
+	assert_ne!(status, 204, "injected upload failure should abort the part");
 	let count = Query::select()
 		.expr(reinhardt::query::Func::count(
 			Expr::col(Alias::new("id")).into(),

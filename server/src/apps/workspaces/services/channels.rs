@@ -83,13 +83,20 @@ impl Channels {
 		};
 		lease.finish(result).await
 	}
-	pub async fn upload(
+	/// Attach a finished upload (ADR 0168). An upload whose last PATCH could
+	/// not assemble it is assembled first.
+	pub async fn attach_upload(
 		&self,
 		thread: Uuid,
-		input: ChannelAttachmentUploadQuery,
-		body: &[u8],
+		input: ChannelAttachmentFromUpload,
 	) -> Result<ChannelAttachment> {
 		crate::http::validate(&input)?;
+		crate::apps::uploads::views::ensure_assembled(
+			&self.runtime,
+			self.actor.clone(),
+			input.upload_id,
+		)
+		.await?;
 		let mut lease = Lease::begin(
 			&self.runtime.store,
 			self.actor.clone(),
@@ -97,8 +104,7 @@ impl Channels {
 			"message.create",
 		)
 		.await?;
-		let result =
-			attachments::upload(&self.runtime.store, &mut lease, thread, input, body).await;
+		let result = attachments::from_upload(&self.runtime.store, &mut lease, thread, input).await;
 		let result = match result {
 			Ok(mut attachment) => super::readability::annotate(
 				&mut lease,

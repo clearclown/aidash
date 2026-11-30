@@ -865,41 +865,16 @@ pub(crate) async fn python_cancel(
 	dispatch(f, actor, id, "python_cancel", json!(input)).await
 }
 
-pub(crate) async fn reference_upload(
+/// Make a finished upload a Reference file (ADR 0168). An upload whose last
+/// PATCH could not assemble it is assembled here first.
+pub(crate) async fn reference_create(
 	f: Federation,
 	actor: Actor,
-	input: super::references::Upload,
-) -> Result<super::references::Reference> {
+	input: super::references::FromUpload,
+) -> Result<super::references::Added> {
+	crate::apps::uploads::views::ensure_assembled(&f, actor.clone(), input.upload_id).await?;
 	let mut access = access(&f, actor).await?;
-	let result = super::references::start(&f.store, &mut access, input).await;
-	access.finish(result).await
-}
-pub(crate) async fn reference_batch(
-	f: Federation,
-	actor: Actor,
-	input: super::references::Batch,
-) -> Result<super::references::BatchResult> {
-	let mut access = access(&f, actor).await?;
-	let result = super::references::batch(&f.store, &mut access, input).await;
-	access.finish(result).await
-}
-pub(crate) async fn reference_chunk(
-	f: Federation,
-	actor: Actor,
-	id: Uuid,
-	input: super::references::Chunk,
-) -> Result<super::references::Reference> {
-	let mut access = access(&f, actor).await?;
-	let result = super::references::chunk(&f.store, &mut access, id, input).await;
-	access.finish(result).await
-}
-pub(crate) async fn reference_commit(
-	f: Federation,
-	actor: Actor,
-	id: Uuid,
-) -> Result<super::references::Reference> {
-	let mut access = access(&f, actor).await?;
-	let result = super::references::commit(&f.store, &mut access, id).await;
+	let result = super::references::from_upload(&f.store, &mut access, input).await;
 	access.finish(result).await
 }
 pub(crate) async fn reference_inspect(

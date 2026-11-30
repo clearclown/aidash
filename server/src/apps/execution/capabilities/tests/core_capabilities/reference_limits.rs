@@ -30,36 +30,18 @@ async fn reference_configuration_enforces_aggregate_and_lowered_limits_without_r
 	let mut bindings = vec![];
 	for index in 0..2 {
 		let bytes = "東京".repeat(5).into_bytes();
-		let digest = aidash_server::capabilities::objects::digest(&bytes);
-		let (status, upload) = request(&c.app,&c.token,"POST","/api/references/uploads",json!({"idempotency_key":Uuid::new_v4(),"name":format!("fixture-{index}.txt"),"media_type":"text/plain","size":bytes.len(),"digest":digest})).await;
-		assert_eq!(status, 200, "{upload}");
+		let (status, added) = tus_reference(
+			&c.app,
+			&c.token,
+			&format!("fixture-{index}.txt"),
+			"text/plain",
+			&bytes,
+		)
+		.await;
+		assert_eq!(status, 200, "{added}");
 		let path = format!(
 			"/api/references/{}",
-			upload["reference_id"].as_str().unwrap()
-		);
-		assert_eq!(
-			request(
-				&c.app,
-				&c.token,
-				"POST",
-				&format!("{path}/chunks"),
-				json!({"offset":0,"data":STANDARD.encode(&bytes)})
-			)
-			.await
-			.0,
-			200
-		);
-		assert_eq!(
-			request(
-				&c.app,
-				&c.token,
-				"POST",
-				&format!("{path}/commit"),
-				Value::Null
-			)
-			.await
-			.0,
-			200
+			added["reference"]["reference_id"].as_str().unwrap()
 		);
 		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 		let ready = loop {
@@ -181,34 +163,15 @@ async fn isolated_extraction_reports_limits_without_losing_authorized_original(
 ) {
 	let c = Box::pin(runtime_fixture).await;
 	let ExtractionCase { bytes, expected } = extraction_case;
-	let input = json!({"idempotency_key":Uuid::new_v4(),"name":"fixture.pdf","media_type":"application/pdf","size":bytes.len(),"digest":aidash_server::capabilities::objects::digest(&bytes)});
-	let (status, upload) =
-		request(&c.app, &c.token, "POST", "/api/references/uploads", input).await;
-	assert_eq!(status, 200, "{upload}");
+	let (status, added) =
+		tus_reference(&c.app, &c.token, "fixture.pdf", "application/pdf", &bytes).await;
+	assert_eq!(status, 200, "{added}");
 	let path = format!(
 		"/api/references/{}",
-		upload["reference_id"].as_str().unwrap()
+		added["reference"]["reference_id"].as_str().unwrap()
 	);
-	let (status, uploaded) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("{path}/chunks"),
-		json!({"offset":0,"data":STANDARD.encode(&bytes)}),
-	)
-	.await;
-	assert_eq!(status, 200, "{uploaded}");
-	let (status, committed) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("{path}/commit"),
-		Value::Null,
-	)
-	.await;
-	assert_eq!(status, 200, "{committed}");
 	let WorkerControl { stop, receiver: rx } = control_1;
-	// Act: start extraction after committing this case-specific uploaded PDF.
+	// Act: start extraction of this case-specific uploaded PDF.
 	let worker = tokio::spawn(aidash_server::capabilities::operations::run(
 		c.f.store.clone(),
 		rx,
@@ -244,9 +207,6 @@ async fn isolated_extraction_reports_limits_without_losing_authorized_original(
 		STANDARD.decode(original["data"].as_str().unwrap()).unwrap(),
 		bytes
 	);
-	let (status,oversized)=request(&c.app,&c.token,"POST","/api/references/uploads",json!({"idempotency_key":Uuid::new_v4(),"name":"too-big.pdf","media_type":"application/pdf","size":(10<<20)+1,"digest":"a".repeat(64)})).await;
-	assert_eq!(status, 400, "{oversized}");
-	assert_eq!(oversized["error"]["code"], "REFERENCE_UPLOAD_LIMIT");
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
 	c.close().await;

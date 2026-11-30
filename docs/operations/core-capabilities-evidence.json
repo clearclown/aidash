@@ -522,7 +522,7 @@
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/extraction_lifecycle.rs"
         },
         {
-          "name": "upload_bound_tests::tiny_upload_chunks_allocate_nothing_and_full_chunks_remain_idempotent",
+          "name": "upload_bound_tests::an_upload_resumes_at_the_server_offset_and_assembles_once",
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/upload_bounds.rs"
         },
         {

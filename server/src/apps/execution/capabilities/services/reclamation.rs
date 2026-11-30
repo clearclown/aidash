@@ -11,6 +11,7 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 			.map_err(crate::Error::from)
 		},
 		crate::apps::drives::maintenance::run(store.clone(), stopping.clone()),
+		crate::apps::uploads::maintenance::run(store.clone(), stopping.clone()),
 	)?;
 	Ok(())
 }

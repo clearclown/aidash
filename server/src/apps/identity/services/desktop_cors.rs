@@ -29,6 +29,11 @@ impl Middleware for DesktopCors {
 			"x-aidash-context",
 			"last-event-id",
 			"idempotency-key",
+			// Resumable uploads (tus 1.0, ADR 0168).
+			"tus-resumable",
+			"upload-length",
+			"upload-metadata",
+			"upload-offset",
 		]
 		.map(str::to_owned)
 		.to_vec();
@@ -50,7 +55,10 @@ impl Middleware for DesktopCors {
 		{
 			response.headers.insert(
 				http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
-				http::HeaderValue::from_static("x-aidash-event-cursor, x-aidash-next-offset"),
+				http::HeaderValue::from_static(
+					"x-aidash-event-cursor, x-aidash-next-offset, location, tus-resumable, \
+					 tus-version, tus-extension, upload-offset, upload-length, upload-expires",
+				),
 			);
 		}
 		Ok(response)

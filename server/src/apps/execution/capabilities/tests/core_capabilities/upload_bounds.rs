@@ -1,110 +1,314 @@
+//! Resumable uploads (tus 1.0, ADR 0168) through the real router.
 use super::*;
-use base64::{Engine, engine::general_purpose::STANDARD};
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 
-#[rstest::fixture]
-fn upload_fixture(
+async fn count(c: &CoreFixture, table: &str) -> i64 {
+	sqlx::query_scalar(
+		&Query::select()
+			.expr(reinhardt::query::Func::count(
+				Expr::col(Alias::new("id")).into(),
+			))
+			.from(Alias::new(table))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap()
+}
+
+fn body(response: &reinhardt::test::TestResponse) -> String {
+	String::from_utf8_lossy(response.body()).into_owned()
+}
+
+const OCTETS: (&str, &str) = ("Content-Type", "application/offset+octet-stream");
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_upload_resumes_at_the_server_offset_and_assembles_once(
 	#[future] capability_fixture: CoreFixture,
-) -> impl std::future::Future<Output = (CoreFixture, String, Vec<u8>)> {
-	let capability_fixture = Box::pin(capability_fixture);
-	async move {
-		let c = capability_fixture.await;
-		let bytes = vec![b'x'; (4 << 20) + 3];
-		let (status, upload) = request(&c.app, &c.token, "POST", "/api/references/uploads", json!({"idempotency_key":Uuid::new_v4(),"name":"bounded.txt","media_type":"text/plain","size":bytes.len(),"digest":aidash_server::capabilities::objects::digest(&bytes)})).await;
-		assert_eq!(status, 200, "{upload}");
-		let path = format!(
-			"/api/references/{}",
-			upload["reference_id"].as_str().unwrap()
-		);
-		(c, path, bytes)
-	}
+) {
+	// Arrange: a file larger than one part, named in Japanese as the books are.
+	let c = Box::pin(capability_fixture).await;
+	let bytes = [vec![b'x'; 4 << 20], b"end".to_vec()].concat();
+	let length = bytes.len().to_string();
+	let metadata = tus_metadata("ビジネス書.txt", "text/plain", &bytes);
+	let discovery = c
+		.app
+		.api_http
+		.request("OPTIONS".parse().unwrap(), "/api/uploads")
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(discovery.header("Tus-Version"), Some("1.0.0"));
+	assert_eq!(
+		discovery.header("Tus-Extension"),
+		Some("creation,termination,expiration")
+	);
+	let unversioned = c
+		.app
+		.api_http
+		.request("POST".parse().unwrap(), "/api/uploads")
+		.header("Authorization", format!("Bearer {}", c.token))
+		.header("Upload-Length", length.clone())
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(unversioned.status_code(), 412, "{}", body(&unversioned));
+
+	// Act + Assert: creation.
+	let created = tus_request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/uploads",
+		&[("Upload-Length", &length), ("Upload-Metadata", &metadata)],
+		&[],
+	)
+	.await;
+	assert_eq!(created.status_code(), 201, "{}", body(&created));
+	assert_eq!(created.header("Tus-Resumable"), Some("1.0.0"));
+	assert!(created.header("Upload-Expires").unwrap().ends_with(" GMT"));
+	let location = created.header("Location").unwrap().to_owned();
+	let upload_id: Uuid = location
+		.strip_prefix("/api/uploads/")
+		.unwrap()
+		.parse()
+		.unwrap();
+	let status = tus_request(&c.app, &c.token, "HEAD", &location, &[], &[]).await;
+	assert_eq!(status.status_code(), 200);
+	assert_eq!(status.header("Upload-Offset"), Some("0"));
+	assert_eq!(status.header("Upload-Length"), Some(length.as_str()));
+	assert_eq!(status.header("Cache-Control"), Some("no-store"));
+
+	// A PATCH must say what it carries and start where the server is.
+	let untyped = tus_request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&location,
+		&[("Upload-Offset", "0")],
+		b"x",
+	)
+	.await;
+	assert_eq!(untyped.status_code(), 415, "{}", body(&untyped));
+	let ahead = tus_request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&location,
+		&[("Upload-Offset", "5"), OCTETS],
+		b"x",
+	)
+	.await;
+	assert_eq!(ahead.status_code(), 409, "{}", body(&ahead));
+
+	let first = tus_request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&location,
+		&[("Upload-Offset", "0"), OCTETS],
+		&bytes[..4 << 20],
+	)
+	.await;
+	assert_eq!(first.status_code(), 204, "{}", body(&first));
+	assert_eq!(
+		first.header("Upload-Offset"),
+		Some((4 << 20).to_string().as_str())
+	);
+	assert_eq!(count(&c, "core_tus_upload_parts").await, 1);
+	// A replay of a part the server already has is not appended again.
+	let replay = tus_request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&location,
+		&[("Upload-Offset", "0"), OCTETS],
+		&bytes[..4 << 20],
+	)
+	.await;
+	assert_eq!(replay.status_code(), 409, "{}", body(&replay));
+	let past = tus_request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&location,
+		&[("Upload-Offset", &(4 << 20).to_string()), OCTETS],
+		b"end and more",
+	)
+	.await;
+	assert_eq!(past.status_code(), 400, "{}", body(&past));
+	let last = tus_request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&location,
+		&[("Upload-Offset", &(4 << 20).to_string()), OCTETS],
+		&bytes[4 << 20..],
+	)
+	.await;
+	assert_eq!(last.status_code(), 204, "{}", body(&last));
+	assert_eq!(last.header("Upload-Offset"), Some(length.as_str()));
+	// Assembly verified the digest and dropped the parts.
+	assert_eq!(count(&c, "core_tus_upload_parts").await, 0);
+	let digest: Option<String> = sqlx::query_scalar("SELECT digest FROM core_tus_uploads")
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(
+		digest.as_deref(),
+		Some(aidash_server::capabilities::objects::digest(&bytes).as_str())
+	);
+
+	// Another person of the same Tenant cannot see it.
+	let bob = common::issued_credential(&c.f.store, "acme", "bob").await;
+	let other = tus_request(
+		&c.app,
+		bob["token"].as_str().unwrap(),
+		"HEAD",
+		&location,
+		&[],
+		&[],
+	)
+	.await;
+	assert_eq!(other.status_code(), 404);
+
+	// A consumer takes it once; taking it again answers the same.
+	let take = json!({"upload_id": upload_id, "path": "books/ビジネス書.txt"});
+	let (status, added) = request(&c.app, &c.token, "POST", "/api/references", take.clone()).await;
+	assert_eq!(status, 200, "{added}");
+	assert_eq!(added["reused"], false);
+	assert_eq!(added["reference"]["state"], "ready");
+	assert_eq!(added["reference"]["name"], "ビジネス書.txt");
+	assert_eq!(added["reference"]["size"], bytes.len());
+	assert_eq!(added["attachment"]["path"], "books/ビジネス書.txt");
+	let (status, again) = request(&c.app, &c.token, "POST", "/api/references", take).await;
+	assert_eq!(status, 200, "{again}");
+	assert_eq!(
+		again["reference"]["reference_id"],
+		added["reference"]["reference_id"]
+	);
+	assert_eq!(
+		count(&c, "core_objects").await,
+		1,
+		"the original is adopted once"
+	);
+
+	// The same content uploaded again returns the existing Reference.
+	let (status, reused) = tus_reference(&c.app, &c.token, "copy.txt", "text/plain", &bytes).await;
+	assert_eq!(status, 200, "{reused}");
+	assert_eq!(reused["reused"], true);
+	assert_eq!(
+		reused["reference"]["reference_id"],
+		added["reference"]["reference_id"]
+	);
+
+	// Termination removes the upload.
+	let removed = tus_request(&c.app, &c.token, "DELETE", &location, &[], &[]).await;
+	assert_eq!(removed.status_code(), 204, "{}", body(&removed));
+	let gone = tus_request(&c.app, &c.token, "HEAD", &location, &[], &[]).await;
+	assert_eq!(gone.status_code(), 404);
+	c.close().await;
 }
 
 #[rstest::rstest]
 #[tokio::test]
-async fn tiny_upload_chunks_allocate_nothing_and_full_chunks_remain_idempotent(
-	#[future] upload_fixture: (CoreFixture, String, Vec<u8>),
+async fn an_upload_whose_bytes_miss_its_digest_is_removed(
+	#[future] capability_fixture: CoreFixture,
 ) {
-	let (c, path, bytes) = Box::pin(upload_fixture).await;
-	let chunk_path = format!("{path}/chunks");
-	let (status, rejected) = request(
+	let c = Box::pin(capability_fixture).await;
+	let metadata = tus_metadata("claimed.txt", "text/plain", b"what was promised");
+	let created = tus_request(
 		&c.app,
 		&c.token,
 		"POST",
-		&chunk_path,
-		json!({"offset":0,"data":STANDARD.encode(&bytes[..1])}),
+		"/api/uploads",
+		&[("Upload-Length", "8"), ("Upload-Metadata", &metadata)],
+		&[],
 	)
 	.await;
-	assert_eq!(status, 400, "{rejected}");
-	let count: i64 = sqlx::query_scalar(
-		&Query::select()
-			.expr(reinhardt::query::Func::count(
-				Expr::col(Alias::new("id")).into(),
-			))
-			.from(Alias::new("core_objects"))
-			.to_string(PostgresQueryBuilder),
+	let location = created.header("Location").unwrap().to_owned();
+	let mismatch = tus_request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&location,
+		&[("Upload-Offset", "0"), OCTETS],
+		b"tampered",
 	)
-	.fetch_one(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(count, 0);
-	let input = json!({"offset":0,"data":STANDARD.encode(&bytes[..4<<20])});
-	let (status, uploaded) = request(&c.app, &c.token, "POST", &chunk_path, input.clone()).await;
-	assert_eq!(status, 200, "{uploaded}");
-	assert_eq!(uploaded["uploaded_bytes"], 4 << 20);
-	assert_eq!(
-		request(&c.app, &c.token, "POST", &chunk_path, input).await,
-		(200, uploaded)
-	);
-	assert_eq!(
-		request(
-			&c.app,
-			&c.token,
-			"POST",
-			&chunk_path,
-			json!({"offset":4<<20,"data":STANDARD.encode(&bytes[..1])})
-		)
-		.await
-		.0,
-		400
-	);
-	let (status, uploaded) = request(
+	.await;
+	assert_eq!(mismatch.status_code(), 422, "{}", body(&mismatch));
+	assert!(body(&mismatch).contains("UPLOAD_DIGEST_MISMATCH"));
+	let gone = tus_request(&c.app, &c.token, "HEAD", &location, &[], &[]).await;
+	assert_eq!(gone.status_code(), 404);
+	assert_eq!(count(&c, "core_objects").await, 0);
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_empty_upload_is_assembled_at_once_but_is_no_reference(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = Box::pin(capability_fixture).await;
+	let upload_id = tus_upload(&c.app, &c.token, "empty.txt", "text/plain", b"").await;
+	let (status, refused) = request(
 		&c.app,
 		&c.token,
 		"POST",
-		&chunk_path,
-		json!({"offset":4<<20,"data":STANDARD.encode(&bytes[4<<20..])}),
+		"/api/references",
+		json!({"upload_id": upload_id}),
 	)
 	.await;
-	assert_eq!(status, 200, "{uploaded}");
-	assert_eq!(uploaded["uploaded_bytes"], bytes.len());
-	let count: i64 = sqlx::query_scalar(
-		&Query::select()
-			.expr(reinhardt::query::Func::count(
-				Expr::col(Alias::new("id")).into(),
-			))
-			.from(Alias::new("core_objects"))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(count, 2);
+	assert_eq!(status, 400, "{refused}");
+	assert_eq!(refused["error"]["code"], "REFERENCE_UPLOAD_LIMIT");
 	c.close().await;
 }
 
 #[rstest::rstest]
 #[case(".")]
 #[case("..")]
+#[case("nested/name.txt")]
 #[tokio::test]
 async fn reference_names_cannot_create_dot_segment_mounts(
 	#[future] capability_fixture: CoreFixture,
 	#[case] name: &str,
 ) {
 	let c = Box::pin(capability_fixture).await;
-	let (status, rejected) = request(&c.app, &c.token, "POST", "/api/references/uploads", json!({"idempotency_key":Uuid::new_v4(),"name":name,"media_type":"text/plain","size":1,"digest":aidash_server::capabilities::objects::digest(b"x")})).await;
-	assert_eq!(status, 400, "{rejected}");
-	assert_eq!(rejected["error"]["code"], "REFERENCE_UPLOAD_LIMIT");
+	let metadata = tus_metadata(name, "text/plain", b"x");
+	let refused = tus_request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/uploads",
+		&[("Upload-Length", "1"), ("Upload-Metadata", &metadata)],
+		&[],
+	)
+	.await;
+	assert_eq!(refused.status_code(), 400, "{}", body(&refused));
+	assert!(body(&refused).contains("UPLOAD_METADATA"));
+	assert_eq!(count(&c, "core_tus_uploads").await, 0);
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_large_file_arrives_in_many_parts(#[future] capability_fixture: CoreFixture) {
+	// 64 parts of 1 KiB stand in for a long book sent part by part.
+	let c = Box::pin(capability_fixture).await;
+	let bytes: Vec<u8> = (0..64 * 1024).map(|index| (index % 251) as u8).collect();
+	let upload_id = tus_upload_in_parts(&c.app, &c.token, "book.bin", "", &bytes, 1024).await;
+	let digest: Option<String> =
+		sqlx::query_scalar("SELECT digest FROM core_tus_uploads WHERE id = $1")
+			.bind(upload_id)
+			.fetch_one(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(
+		digest.as_deref(),
+		Some(aidash_server::capabilities::objects::digest(&bytes).as_str())
+	);
+	assert_eq!(count(&c, "core_tus_upload_parts").await, 0);
 	c.close().await;
 }
 

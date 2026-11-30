@@ -191,8 +191,9 @@ fn unreferenced_blobs_query() -> reinhardt::query::SelectStatement {
 		"core_blob_references",
 		"core_blob_uploads",
 		"drive_entries",
-		"drive_upload_parts",
 		"drive_job_blobs",
+		"core_tus_uploads",
+		"core_tus_upload_parts",
 	] {
 		query.and_where(Expr::not_exists(
 			Query::select()
@@ -318,8 +319,9 @@ pub(crate) async fn reclaim_blob(
 		"core_blob_references",
 		"core_blob_uploads",
 		"drive_entries",
-		"drive_upload_parts",
 		"drive_job_blobs",
+		"core_tus_uploads",
+		"core_tus_upload_parts",
 	] {
 		let id: Option<Uuid> = crate::database::native::query_scalar(
 			&Query::select()

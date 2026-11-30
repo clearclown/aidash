@@ -6,15 +6,95 @@ pub(super) fn file(path: &str, text: &str) -> Value {
 	json!({"path":path,"data":STANDARD.encode(text)})
 }
 
+/// Adds documents one by one, each through a resumable upload (ADR 0168) and
+/// `POST /api/references`, and reports them as a list: each file's outcome,
+/// and the entries for a `reference_attachments` Source. A file whose content
+/// another file of the same call already added is reported as its duplicate.
 pub(super) async fn add(c: &CoreFixture, token: &str, files: Vec<Value>) -> (u16, Value) {
-	request(
-		&c.app,
-		token,
-		"POST",
-		"/api/references/batch",
-		json!({"files":files}),
-	)
-	.await
+	let code = |body: &Value| {
+		body["error"]["code"]
+			.as_str()
+			.or_else(|| body["error"].as_str())
+			.unwrap_or_default()
+			.split(':')
+			.next()
+			.unwrap()
+			.to_owned()
+	};
+	let mut outcomes = Vec::new();
+	let mut references = Vec::new();
+	let mut first = std::collections::BTreeMap::<String, String>::new();
+	for file in files {
+		let path = file["path"].as_str().unwrap().to_owned();
+		let bytes = STANDARD.decode(file["data"].as_str().unwrap()).unwrap();
+		let name = path.rsplit('/').next().unwrap();
+		let length = bytes.len().to_string();
+		let metadata = tus_metadata(name, "", &bytes);
+		let created = tus_request(
+			&c.app,
+			token,
+			"POST",
+			"/api/uploads",
+			&[("Upload-Length", &length), ("Upload-Metadata", &metadata)],
+			&[],
+		)
+		.await;
+		if created.status_code() != 201 {
+			let body: Value = serde_json::from_slice(created.body()).unwrap_or_default();
+			outcomes.push(
+				json!({"path":path,"reference":null,"reused":false,"duplicate_of":null,"error":code(&body)}),
+			);
+			continue;
+		}
+		let location = created.header("Location").unwrap().to_owned();
+		if !bytes.is_empty() {
+			let sent = tus_request(
+				&c.app,
+				token,
+				"PATCH",
+				&location,
+				&[
+					("Upload-Offset", "0"),
+					("Content-Type", "application/offset+octet-stream"),
+				],
+				&bytes,
+			)
+			.await;
+			assert_eq!(sent.status_code(), 204);
+		}
+		let upload_id = location.strip_prefix("/api/uploads/").unwrap();
+		let (status, added) = request(
+			&c.app,
+			token,
+			"POST",
+			"/api/references",
+			json!({"upload_id": upload_id, "path": path}),
+		)
+		.await;
+		if matches!(status, 401 | 403) {
+			return (status, added);
+		}
+		if status != 200 {
+			outcomes.push(
+				json!({"path":path,"reference":null,"reused":false,"duplicate_of":null,"error":code(&added)}),
+			);
+			continue;
+		}
+		let id = added["reference"]["reference_id"]
+			.as_str()
+			.unwrap()
+			.to_owned();
+		if let Some(original) = first.get(&id) {
+			outcomes.push(
+				json!({"path":path,"reference":null,"reused":false,"duplicate_of":original,"error":null}),
+			);
+			continue;
+		}
+		first.insert(id, path.clone());
+		references.push(added["attachment"].clone());
+		outcomes.push(json!({"path":path,"reference":added["reference"],"reused":added["reused"],"duplicate_of":null,"error":null}));
+	}
+	(200, json!({"files": outcomes, "references": references}))
 }
 
 pub(super) fn agent_subject(c: &CoreFixture, version: &str) -> String {
@@ -283,7 +363,8 @@ async fn adding_documents_twice_creates_no_duplicates_and_reports_each_file(
 	assert_eq!(status, 200, "{second}");
 
 	assert_eq!(first["references"], second["references"]);
-	assert_eq!(first["references"].as_array().unwrap().len(), 2, "{first}");
+	// one.md, b/one.md and the second a/one.md, whose content differs.
+	assert_eq!(first["references"].as_array().unwrap().len(), 3, "{first}");
 	let outcome = &first["files"];
 	assert_eq!(outcome[0]["reference"]["state"], "ready", "{first}");
 	assert_eq!(outcome[0]["reference"]["extraction"], Value::Null);
@@ -292,8 +373,11 @@ async fn adding_documents_twice_creates_no_duplicates_and_reports_each_file(
 	assert_eq!(outcome[2]["duplicate_of"], "a/one.md");
 	assert_eq!(outcome[3]["error"], "INVALID_PATH");
 	assert_eq!(outcome[4]["error"], "REFERENCE_UPLOAD_LIMIT");
-	assert_eq!(outcome[5]["error"], "DUPLICATE_PATH");
-	assert_eq!(outcome[6]["error"], "REFERENCE_UPLOAD_LIMIT");
+	// One upload per file: a second file at a path is a new Reference, which
+	// the folder's Source entry replaces (`mergeReferences` in the web).
+	assert_eq!(outcome[5]["error"], Value::Null);
+	// A file name over 255 bytes is refused when its upload is created.
+	assert_eq!(outcome[6]["error"], "UPLOAD_METADATA");
 	assert_eq!(outcome[7]["error"], "INVALID_PATH");
 	c.close().await;
 }

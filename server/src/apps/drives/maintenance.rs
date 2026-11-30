@@ -83,10 +83,6 @@ async fn retain_tenant(
 		entry_id: Uuid,
 		drive_id: Uuid,
 	}
-	#[derive(Deserialize)]
-	struct Upload {
-		id: Uuid,
-	}
 	let drives = db::rows::<db::Drive>(tx, &db::select("drives", tenant)).await?;
 	for drive in drives {
 		let query = db::select("drives", tenant)
@@ -262,26 +258,5 @@ async fn retain_tenant(
 		Expr::not_exists(referenced).into(),
 	)
 	.await?;
-	let uploads = db::select("drive_uploads", tenant)
-		.and_where(db::col("expires_at").lte(Expr::value(now)))
-		.limit(256)
-		.lock(LockType::Update)
-		.to_owned();
-	for upload in db::rows::<Upload>(tx, &uploads).await? {
-		db::delete(
-			tx,
-			"drive_upload_parts",
-			tenant,
-			db::col("upload_id").eq(Expr::value(upload.id)),
-		)
-		.await?;
-		db::delete(
-			tx,
-			"drive_uploads",
-			tenant,
-			db::col("id").eq(Expr::value(upload.id)),
-		)
-		.await?;
-	}
 	Ok(())
 }
