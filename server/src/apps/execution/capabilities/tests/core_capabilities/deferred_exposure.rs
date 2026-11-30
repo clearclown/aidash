@@ -7,10 +7,12 @@ use aidash_server::{
 	domain::{Run, RunControl, RunPhase},
 	harness::Harness,
 };
-use reinhardt::ServerRouter as Router;
+use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use std::collections::BTreeSet;
-use tokio::sync::Mutex;
-use upstream_fixtures::reply;
+use std::sync::{
+	Mutex,
+	atomic::{AtomicUsize, Ordering},
+};
 
 const DEFERRED: &str = "2.0.0";
 const LEGACY: &str = "2.0.1";
@@ -46,109 +48,92 @@ type Script = Box<dyn FnMut(&Value, &Value) -> Reply + Send>;
 
 pub(super) struct Deferred {
 	pub(super) c: CoreFixture,
-	_provider: Arc<reinhardt::test::fixtures::server::TestServerGuard>,
-	requests: Arc<Mutex<Vec<Value>>>,
+	provider: Arc<MockServiceWorker>,
 	script: Arc<Mutex<Script>>,
 	/// 1-based request numbers the provider rejects with a retryable 503.
 	unavailable: Arc<Mutex<BTreeSet<usize>>>,
 }
 
-#[rstest::fixture]
-fn deferred_requests() -> Arc<Mutex<Vec<Value>>> {
-	Arc::new(Mutex::new(Vec::new()))
+pub(super) const CHAT: &str = "/v1/chat/completions";
+
+pub(super) fn chat_response(count: usize, reply: Reply) -> MockResponse {
+	let (finish, message) = match reply {
+		Reply::Call(name, arguments) => (
+			"tool_calls",
+			json!({
+				"role":"assistant","content":null,"tool_calls":[{"id":format!("call-{count}"),
+				"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]
+			}),
+		),
+		Reply::Text(text) => ("stop", json!({"role":"assistant","content":text})),
+	};
+	MockResponse::json(json!({
+		"choices":[{"index":0,"finish_reason":finish,"message":message}],
+		"usage":{"prompt_tokens":1,"completion_tokens":1}
+	}))
 }
+
 #[rstest::fixture]
 fn deferred_script() -> Arc<Mutex<Script>> {
 	Arc::new(Mutex::new(Box::new(|_: &Value, _: &Value| {
 		Reply::Text("No script.")
 	})))
 }
+
 #[rstest::fixture]
 fn deferred_unavailable() -> Arc<Mutex<BTreeSet<usize>>> {
 	Arc::new(Mutex::new(BTreeSet::new()))
 }
-/// Scripted provider: records every request, fails scheduled ones with a
-/// retryable 503 and otherwise answers with the current script's reply.
+
 #[rstest::fixture]
-fn deferred_router(
-	#[from(deferred_requests)] requests: Arc<Mutex<Vec<Value>>>,
+fn deferred_provider(
 	#[from(deferred_script)] script: Arc<Mutex<Script>>,
 	#[from(deferred_unavailable)] unavailable: Arc<Mutex<BTreeSet<usize>>>,
-) -> Arc<Router> {
-	let provider = reinhardt::test::stub::StubRouter::new()
-		.route(
-			"/v1/chat/completions",
-			http::Method::POST,
-			reply(move |request: reinhardt::Request| {
-				let body = request.json::<Value>().unwrap();
-				let (capture, scripted, failing) =
-					(requests.clone(), script.clone(), unavailable.clone());
-				async move {
-					let context: Value =
-						crate::common::captured_context(&body);
-					let count = {
-						let mut requests = capture.lock().await;
-						requests.push(body.clone());
-						requests.len()
-					};
-					if failing.lock().await.contains(&count) {
-						return reinhardt::Response::new(http::StatusCode::SERVICE_UNAVAILABLE)
-							.with_json(
-								&json!({"error":{"message":"provider temporarily unavailable"}}),
-							)
-							.unwrap();
-					}
-					let reply = {
-						let mut script = scripted.lock().await;
-						(*script)(&body, &context)
-					};
-					let message = match reply {
-						Reply::Call(name, arguments) => {
-							json!({"role":"assistant","content":null,"tool_calls":[{"id":format!("deferred-{count}"),"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]})
-						}
-						Reply::Text(text) => json!({"role":"assistant","content":text}),
-					};
-					let finish = if message.get("tool_calls").is_some() {
-						"tool_calls"
-					} else {
-						"stop"
-					};
-					reinhardt::Response::ok()
-						.with_json(
-							&json!({"choices":[{"index":0,"finish_reason":finish,"message":message}],"usage":{"prompt_tokens":1,"completion_tokens":1}}),
-						)
-						.unwrap()
-				}
-			}),
-		)
-		.into_server_router();
-	Arc::new(provider)
+) -> Shared<BoxFuture<'static, Arc<MockServiceWorker>>> {
+	async move {
+		let provider = MockServiceWorker::new();
+		let count = AtomicUsize::new(0);
+		provider.handle(rest::post(CHAT).respond_with(move |request| {
+			let count = count.fetch_add(1, Ordering::Relaxed) + 1;
+			if unavailable.lock().unwrap().contains(&count) {
+				return MockResponse::json(
+					json!({"error":{"message":"provider temporarily unavailable"}}),
+				)
+				.with_status(503);
+			}
+			let body = request.body_json::<Value>().unwrap();
+			let context = crate::common::captured_context(&body);
+			let reply = (*script.lock().unwrap())(&body, &context);
+			chat_response(count, reply)
+		}));
+		provider.start().await;
+		Arc::new(provider)
+	}
+	.boxed()
+	.shared()
 }
 
-/// The scripted provider and a Core fixture whose Agents call it, with no Agent
-/// version registered yet.
+pub(super) fn msw_endpoint(
+	provider: Shared<BoxFuture<'static, Arc<MockServiceWorker>>>,
+) -> EndpointFuture {
+	async move { provider.await.url() }.boxed().shared()
+}
+
+/// A Core fixture with a scripted provider, before registering test Agent versions.
 #[rstest::fixture]
 pub(super) async fn scripted_core(
-	#[from(deferred_requests)] requests: Arc<Mutex<Vec<Value>>>,
 	#[from(deferred_script)] script: Arc<Mutex<Script>>,
 	#[from(deferred_unavailable)] unavailable: Arc<Mutex<BTreeSet<usize>>>,
-	#[from(deferred_router)]
-	#[with(requests.clone(),script.clone(),unavailable.clone())]
-	_router: Arc<Router>,
-	#[from(upstream_fixtures::provider_transport)]
-	#[with(_router.clone())]
-	provider: upstream_fixtures::UpstreamFuture,
-	#[from(provider_endpoint)]
-	#[with(provider.clone())]
-	_endpoint: EndpointFuture,
+	#[from(deferred_provider)]
+	#[with(script.clone(),unavailable.clone())]
+	provider: Shared<BoxFuture<'static, Arc<MockServiceWorker>>>,
 	#[from(capability_fixture)]
-	#[with("aidash://deferred",_endpoint.clone())]
+	#[with("aidash://deferred",msw_endpoint(provider.clone()))]
 	core: CoreFuture,
 ) -> Deferred {
 	Deferred {
 		c: core.await,
-		_provider: provider.await,
-		requests,
+		provider: provider.await,
 		script,
 		unavailable,
 	}
@@ -158,8 +143,7 @@ pub(super) async fn scripted_core(
 async fn deferred_fixture(#[future] scripted_core: Deferred) -> Deferred {
 	let Deferred {
 		mut c,
-		_provider,
-		requests,
+		provider,
 		script,
 		unavailable,
 	} = scripted_core.await;
@@ -206,8 +190,7 @@ async fn deferred_fixture(#[future] scripted_core: Deferred) -> Deferred {
 	crate::common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
 	Deferred {
 		c,
-		_provider,
-		requests,
+		provider,
 		script,
 		unavailable,
 	}
@@ -272,13 +255,15 @@ async fn register_agent(c: &CoreFixture, version: &str, deferred: bool, memory: 
 impl Deferred {
 	/// Scripts are set before delegation, while no provider request is in flight.
 	pub(super) fn script(&self, script: impl FnMut(&Value, &Value) -> Reply + Send + 'static) {
-		*self
-			.script
-			.try_lock()
-			.expect("no provider request is in flight") = Box::new(script);
+		*self.script.lock().unwrap() = Box::new(script);
 	}
-	async fn requests(&self) -> Vec<Value> {
-		self.requests.lock().await.clone()
+	pub(super) fn requests(&self) -> Vec<Value> {
+		self.provider
+			.calls_to(CHAT)
+			.all()
+			.iter()
+			.map(|request| request.body_json().unwrap())
+			.collect()
 	}
 	pub(super) async fn delegate(&self, task: Uuid, version: &str) -> Run {
 		let (status, result) = request(
@@ -325,7 +310,7 @@ impl Deferred {
 		self.c.f.store.run(&TEST_FIXTURE, id).await.unwrap()
 	}
 	/// Step until the Run completes, fails, is cancelled or is paused.
-	async fn drive(&self, id: Uuid) -> Run {
+	pub(super) async fn drive(&self, id: Uuid) -> Run {
 		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
 		loop {
 			self.step().await;
@@ -344,7 +329,7 @@ impl Deferred {
 		}
 	}
 	pub(super) async fn close(self) {
-		drop(self._provider);
+		self.provider.verify();
 		self.c.close().await;
 	}
 }
@@ -492,7 +477,7 @@ async fn deferred_first_request_exposes_only_mandatory_and_eager_capabilities(
 	let run = d.delegate(d.c.task, DEFERRED).await;
 	let finished = d.drive(run.id).await;
 	completed(&finished);
-	let requests = d.requests().await;
+	let requests = d.requests();
 	let first = &requests[0];
 	let initial = expected_initial();
 	assert_eq!(tool_names(first), initial);
@@ -584,7 +569,7 @@ async fn native_memory_source_alone_falls_back_to_built_in_memory(
 	let second = d.task(legacy.thread_id).await;
 	let native = d.delegate(second, NATIVE_MEMORY).await;
 	completed(&d.drive(native.id).await);
-	let requests = d.requests().await;
+	let requests = d.requests();
 	let [legacy, native] = [&requests[0], &requests[requests.len() - 1]].map(tool_names);
 	for tool in aidash_domain::registry::bindings::MEMORY_TOOLS {
 		assert!(
@@ -626,7 +611,7 @@ async fn deferred_journey_searches_describes_loads_and_invokes_a_tool(
 	let run = d.delegate(d.c.task, DEFERRED).await;
 	let finished = d.drive(run.id).await;
 	completed(&finished);
-	let requests = d.requests().await;
+	let requests = d.requests();
 	assert_eq!(requests.len(), 5);
 	for (index, body) in requests.iter().enumerate() {
 		let names = tool_names(body);
@@ -723,7 +708,7 @@ async fn deferred_invocation_rejections_keep_unloaded_capabilities_unavailable(
 	assert_eq!(error(4), "MANDATORY_EXPOSURE");
 	assert!(error(5).contains("CAPABILITY_CHANGED"), "{outcomes:?}");
 	assert!(finished.context.exposure.is_empty());
-	for body in d.requests().await {
+	for body in d.requests() {
 		let names = tool_names(&body);
 		assert_eq!(names, expected_initial());
 	}
@@ -731,8 +716,13 @@ async fn deferred_invocation_rejections_keep_unloaded_capabilities_unavailable(
 }
 
 #[rstest::rstest]
+#[case::eager_tool("http")]
+#[case::unloaded_skill("guide-skill")]
 #[tokio::test]
-async fn deferred_revoked_binding_fails_the_step_like_legacy(#[future] deferred_fixture: Deferred) {
+async fn deferred_revoked_binding_pauses_the_step_like_legacy(
+	#[future] deferred_fixture: Deferred,
+	#[case] entry: &str,
+) {
 	let d = Box::pin(deferred_fixture).await;
 	d.script(|_, context| {
 		if events(context).is_empty() {
@@ -769,28 +759,32 @@ async fn deferred_revoked_binding_fails_the_step_like_legacy(#[future] deferred_
 		} else {
 			d.delegate(task, version).await
 		};
-		let sent = d.requests().await.len();
+		let sent = d.requests().len();
 		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 		// Run-start memory recall may add history before the first inference.
-		while d.requests().await.len() == sent {
+		while d.requests().len() == sent {
 			d.step().await;
 			assert!(tokio::time::Instant::now() < deadline);
 		}
-		assert_eq!(d.requests().await.len(), sent + 1);
-		// Withdraw the catalog approval of the bound external Tool. Under
-		// deferred@1 it is Eager here, and the step still fails before inference.
+		assert_eq!(d.requests().len(), sent + 1);
+		if version == DEFERRED {
+			assert!(d.run(run.id).await.context.exposure.is_empty());
+			assert!(!instructions(&d.requests()[sent]).contains(GUIDE_BODY));
+		}
+		// A Catalog withdrawal applies to the whole pinned Binding, even
+		// when its Skill body has never been loaded into the model context.
 		let (status, result) = request(
 			&d.c.app,
 			&d.c.token,
 			"POST",
 			"/api/authorization/acme/catalog",
-			json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"http","version":"1.0.0"},"expected_revision":1 + 2 * revision,"enabled":false}),
+			json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":entry,"version":"1.0.0"},"expected_revision":1 + 2 * revision,"enabled":false}),
 		)
 		.await;
 		assert_eq!(status, 200, "{result}");
 		let failed = d.drive(run.id).await;
 		assert_eq!(
-			d.requests().await.len(),
+			d.requests().len(),
 			sent + 1,
 			"no inference after revocation"
 		);
@@ -804,16 +798,13 @@ async fn deferred_revoked_binding_fails_the_step_like_legacy(#[future] deferred_
 			&d.c.token,
 			"POST",
 			"/api/authorization/acme/catalog",
-			json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"http","version":"1.0.0"},"expected_revision":2 + 2 * revision,"enabled":true}),
+			json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":entry,"version":"1.0.0"},"expected_revision":2 + 2 * revision,"enabled":true}),
 		)
 		.await;
 		assert_eq!(status, 200, "{result}");
 	}
-	assert_ne!(
-		outcomes[0].0,
-		RunPhase::Completed.to_string(),
-		"{outcomes:?}"
-	);
+	assert_eq!(outcomes[0].1, RunControl::Paused, "{outcomes:?}");
+	assert!(outcomes[0].2.is_some(), "{outcomes:?}");
 	assert_eq!(
 		outcomes[0], outcomes[1],
 		"deferred revocation matches legacy"
@@ -945,7 +936,7 @@ async fn deferred_discovery_never_reveals_foreign_unbound_or_unapproved_entries(
 		.unwrap()
 		.1;
 	assert_eq!(zebra_page["results"], json!([]), "{zebra_page}");
-	for body in d.requests().await {
+	for body in d.requests() {
 		let text = instructions(&body);
 		assert!(text.contains(INDEX_HEADER));
 		assert!(
@@ -1050,7 +1041,7 @@ async fn deferred_skills_load_once_and_read_assets_in_chunks(#[future] deferred_
 	assert_eq!(reads[2]["truncated"], true);
 	assert!(reads[3]["error"].is_string(), "path escape: {}", reads[3]);
 	let block = |alias: &Value| format!("\nSkill {} (", alias.as_str().unwrap());
-	for (index, body) in d.requests().await.iter().enumerate() {
+	for (index, body) in d.requests().iter().enumerate() {
 		let text = instructions(body);
 		// Request n follows n tool results: the guide is loaded by result 2 and
 		// the direct Skill by result 5.
@@ -1150,7 +1141,7 @@ async fn deferred_exposure_survives_fresh_harness_instances_without_duplication(
 			.collect::<Vec<_>>(),
 		["tool", "skill"]
 	);
-	let requests = d.requests().await;
+	let requests = d.requests();
 	assert_eq!(requests.len(), 6);
 	for (index, body) in requests.iter().enumerate() {
 		let text = instructions(body);
@@ -1251,7 +1242,7 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(
 		.unwrap();
 	let finished = d.drive(run.id).await;
 	completed(&finished);
-	let requests = d.requests().await;
+	let requests = d.requests();
 	let (catch_up, ordinary): (Vec<_>, Vec<_>) = requests.iter().partition(|body| {
 		common::captured_context(body)["snapshot"]["turn_instructions"]
 			.to_string()
@@ -1324,7 +1315,7 @@ async fn legacy_registry_skill_binding_does_not_require_mounted_skills(
 	});
 	let run = d.delegate(d.c.task, LEGACY).await;
 	let finished = d.drive(run.id).await;
-	let requests = d.requests().await;
+	let requests = d.requests();
 	d.close().await;
 
 	completed(&finished);
@@ -1358,7 +1349,7 @@ async fn legacy_agent_beside_deferred_keeps_legacy_tools_and_skill_record(
 	let run = d.delegate(d.c.task, LEGACY).await;
 	let finished = d.drive(run.id).await;
 	completed(&finished);
-	let requests = d.requests().await;
+	let requests = d.requests();
 	assert_eq!(requests.len(), 3);
 	for body in &requests {
 		let names = tool_names(body);
@@ -1414,7 +1405,7 @@ async fn deferred_skill_source_reenters_thinking_after_a_retryable_provider_erro
 	let d = Box::pin(deferred_fixture).await;
 	// The first boundary and the boundary after the direct Skill load are each
 	// retried once; the retry reuses the boundary's Source observation.
-	d.unavailable.lock().await.extend([1, 4]);
+	d.unavailable.lock().unwrap().extend([1, 4]);
 	d.script(|_, context| {
 		let direct = skill_named(context, "analysis");
 		match events(context).len() {
@@ -1429,7 +1420,7 @@ async fn deferred_skill_source_reenters_thinking_after_a_retryable_provider_erro
 	let run = d.delegate(d.c.task, DEFERRED).await;
 	let finished = d.drive(run.id).await;
 	completed(&finished);
-	let requests = d.requests().await;
+	let requests = d.requests();
 	assert_eq!(requests.len(), 5, "two rejected requests were retried");
 	for (failed, retried) in [(0, 1), (3, 4)] {
 		assert_eq!(
@@ -1447,5 +1438,143 @@ async fn deferred_skill_source_reenters_thinking_after_a_retryable_provider_erro
 	let loaded = results(&durable(&finished), "capability_load")[0].clone();
 	assert_eq!(loaded["status"], "loaded", "{loaded}");
 	assert_eq!(finished.context.exposure.loaded.len(), 1);
+	d.close().await;
+}
+
+/// A spent Budget fences the provider dispatch before it spends an attempt.
+#[rstest::rstest]
+#[case::stop("stop")]
+#[case::sleep("sleep")]
+#[tokio::test]
+async fn a_hard_budget_limit_fences_the_next_model_request(
+	#[future] scripted_core: Deferred,
+	#[case] policy: &str,
+) {
+	use aidash_domain::run_state::{RunState, WaitingState};
+
+	let d = Box::pin(scripted_core).await;
+	let run = d.delegate(d.c.task, "1.1.0").await;
+	let db = d.c.f.store.pool.fixture_driver();
+	let budget = Uuid::now_v7();
+	sqlx::query("INSERT INTO budgets (id, tenant, scope_kind, scope_key, period, hard_limit_nanocredits, on_hard_limit, recipients, revision, created_at, created_by, updated_at) VALUES ($1, 'acme', 'tenant', '', 'monthly', 10, $2, '{}', 1, now(), 'alice', now())")
+		.bind(budget)
+		.bind(policy)
+		.execute(db)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO budget_spend (tenant, day, node, root_subject, duty_id, spent_nanocredits, unpriced_calls) VALUES ('acme', date_trunc('day', now(), 'UTC'), $1, 'alice', $2, 10, 0)")
+		.bind(run.node.as_str())
+		.bind(Uuid::nil())
+		.execute(db)
+		.await
+		.unwrap();
+
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+	let stopped = loop {
+		d.step().await;
+		let current = d.run(run.id).await;
+		if settled(&current)
+			|| matches!(&current.state, RunState::Waiting(wait)
+				if matches!(wait.as_ref(), WaitingState::Outage { .. }))
+		{
+			break current;
+		}
+		assert!(tokio::time::Instant::now() < deadline, "{current:?}");
+	};
+	assert!(
+		stopped
+			.error
+			.as_deref()
+			.is_some_and(|message| message.contains(&budget.to_string())),
+		"{stopped:?}"
+	);
+	if policy == "stop" {
+		assert_eq!(stopped.control, RunControl::Paused);
+		let events =
+			d.c.f
+				.store
+				.events(&TEST_FIXTURE, 0, Some(run.thread_id), 100)
+				.await
+				.unwrap();
+		assert!(
+			events
+				.iter()
+				.any(|event| event.kind == "execution.budget_exhausted")
+		);
+	} else {
+		assert_eq!(stopped.control, run.control);
+		assert!(matches!(&stopped.state, RunState::Waiting(wait)
+			if matches!(wait.as_ref(), WaitingState::Outage { service, .. } if service == "Budget")));
+	}
+	assert_eq!(stopped.step, run.step);
+	assert!(stopped.recovery.retry.is_none());
+	assert!(d.requests().is_empty());
+	let dispatched: i64 =
+		sqlx::query_scalar("SELECT count(*) FROM inference_usage WHERE run_id = $1")
+			.bind(run.id)
+			.fetch_one(db)
+			.await
+			.unwrap();
+	assert_eq!(dispatched, 0);
+	d.close().await;
+}
+
+/// Two individually valid Sources may not mount the same Skill identity into
+/// one Run. Admission must reject the aggregate before either reaches a model.
+#[rstest::rstest]
+#[tokio::test]
+async fn repeated_skill_identity_across_sources_refuses_run_admission(
+	#[future] scripted_core: Deferred,
+) {
+	let d = Box::pin(scripted_core).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut duplicate =
+		d.c.f
+			.registry
+			.get(&tenant, "fixture-skills", "1.0.0")
+			.await
+			.unwrap();
+	duplicate.id = "duplicate-fixture-skills".into();
+	register_approved(&d.c, json!(duplicate)).await;
+
+	let mut agent =
+		d.c.f
+			.registry
+			.get(&tenant, "research", "1.1.0")
+			.await
+			.unwrap();
+	let version = "2.1.0";
+	agent.version = version.into();
+	agent.binding_normalization = None;
+	agent.config["bindings"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({
+			"kind":"source","target":{"registry_deployment":d.c.f.config.deployment,
+				"id":"duplicate-fixture-skills","version":"1.0.0"}
+		}));
+	register_approved(&d.c, json!(agent)).await;
+	let mut policy = d.c.policy.clone();
+	let node = aidash_domain::nodes::NodeAddress::derived(d.c.f.config.deployment.as_str(), "acme");
+	policy["subjects"][aidash_server::domain::qualified_agent(&node, "research", version)] =
+		json!({"kind":"agent","node":node.node});
+	common::replace_policy(&d.c.f.store, "acme", policy).await;
+	let (status, response) = request(
+		&d.c.app,
+		&d.c.token,
+		"POST",
+		&format!("/api/tasks/{}/delegate", d.c.task),
+		json!({"node_id":d.c.f.config.deployment,"agent":{"id":"research","version":version}}),
+	)
+	.await;
+	assert_eq!(status, 400, "{response}");
+	assert!(
+		response
+			.to_string()
+			.contains("ambiguous or excessive aggregate Skill Sources"),
+		"{response}"
+	);
+	assert!(d.c.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+	assert!(d.requests().is_empty());
 	d.close().await;
 }

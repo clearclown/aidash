@@ -1,6 +1,7 @@
 //! Duties (#1011, ADR 0142; from the Schedules of #557, ADR 0134):
 //! registration, the time triggers every replica runs, the Requester losing
 //! access, the Duty's own Thread and the Agent tools.
+use super::deferred_exposure_tests::scripted_core;
 use super::*;
 use aidash_server::apps::workspaces::services::duties::{agent_tool, pass};
 use chrono::{Duration as Span, Utc};
@@ -1221,6 +1222,67 @@ fn router_duty(title: &str) -> Value {
 		json!({"language": "python", "source": "import json, sys\nprint(json.dumps({'action': 'drop'}))\n"}),
 	);
 	body
+}
+
+/// The scheduler delegates the Router as the Requester. Without Python
+/// approval and a Binding, the Run's reason settles the originating event.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_router_run_without_bound_python_fails_without_calling_a_model(
+	#[future] scripted_core: super::deferred_exposure_tests::Deferred,
+) {
+	let d = Box::pin(scripted_core).await;
+	let c = &d.c;
+	let duty = register(c, thread(c).await, router_duty("CI router")).await;
+	let id = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(c, id, json!({"kind": "webhook"})).await;
+	let (status, receipt) = send_event(
+		c,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str(),
+		br#"{"requester":"bob","check_run":{"conclusion":"neutral"}}"#,
+	)
+	.await;
+	assert_eq!(status, 200, "{receipt}");
+	assert_eq!(receipt["outcome"], "routing");
+
+	let (task, _) = script_task(c, id, "router").await;
+	let run =
+		c.f.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| run.task_id == task)
+			.unwrap();
+	let requester: String =
+		sqlx::query_scalar("SELECT root_subject FROM authorization_execution WHERE run_id = $1")
+			.bind(run.id)
+			.fetch_one(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(json!(requester), duty["requester"]);
+	let failed = d.drive(run.id).await;
+	assert_eq!(
+		failed.phase(),
+		aidash_domain::RunPhase::Failed,
+		"{failed:?}"
+	);
+	let reason = failed.error.as_deref().unwrap();
+	assert!(reason.contains("cannot run python scripts"), "{reason}");
+	assert!(d.requests().is_empty());
+	assert_eq!(pass(&c.f, Utc::now()).await.unwrap().scripts_settled, 1);
+	let events = events_of(c, id).await;
+	let event = events
+		.iter()
+		.find(|event| event["id"] == receipt["event_id"])
+		.unwrap();
+	assert_eq!(event["outcome"], "failed", "{event}");
+	assert!(
+		event["reason"].as_str().unwrap().contains(reason),
+		"{event}"
+	);
+	d.close().await;
 }
 
 /// A Router decides what each event does instead of the default: drop it,
