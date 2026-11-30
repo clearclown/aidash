@@ -519,7 +519,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		144
+		145
 	);
 	let tables = migrations
 		.iter()
