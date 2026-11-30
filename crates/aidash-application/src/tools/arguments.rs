@@ -2,8 +2,9 @@
 //!
 //! An argument that is missing or has the wrong type makes the call a Rejected Call: the
 //! model gets an error naming the field and the Run goes on (#1165). The error names where
-//! the problem is and what the schema expects. It never repeats the argument's value, which
-//! may be long or hold something the model should not see echoed.
+//! the problem is and what the schema expects. A schema error never repeats the argument's
+//! value, which may be long; a typed read (`parse`) reports serde's message, which may quote
+//! a short scalar the model itself sent.
 use crate::{Error, Result};
 use jsonschema::{
 	ValidationError,
