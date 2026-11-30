@@ -262,6 +262,23 @@ async fn retain_tenant(
 		Expr::not_exists(referenced).into(),
 	)
 	.await?;
+	// Index states follow the same digest cache.
+	let referenced = Query::select()
+		.expr(Expr::value(1_i32))
+		.from(Alias::new("drive_entries"))
+		.and_where(db::col("tenant").eq(Expr::value(tenant)))
+		.and_where(db::col("digest").eq(Expr::col((
+			Alias::new("drive_index_files"),
+			Alias::new("digest"),
+		))))
+		.to_owned();
+	db::delete(
+		tx,
+		"drive_index_files",
+		tenant,
+		Expr::not_exists(referenced).into(),
+	)
+	.await?;
 	let uploads = db::select("drive_uploads", tenant)
 		.and_where(db::col("expires_at").lte(Expr::value(now)))
 		.limit(256)

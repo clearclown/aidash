@@ -366,6 +366,7 @@ pub const TABLES: &[Table] = &[
 	// Tenant root records: the Deployment's list of Tenants (ADR 0050)
 	table("identity", "tenants", DeploymentWide),
 	// knowledge
+	table("knowledge", "drive_index_files", TenantOwned),
 	table("knowledge", "drive_index_requests", TenantOwned),
 	table("knowledge", "drive_passages", TenantOwned),
 	table("knowledge", "memory_bank_decay", TenantOwned),

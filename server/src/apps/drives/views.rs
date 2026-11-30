@@ -54,6 +54,8 @@ pub struct Browse {
 	pub scratch_capacity_bytes: Option<u64>,
 	pub scratch_bytes: Option<u64>,
 	pub index_confirmations: Vec<index::Request>,
+	/// Why listed files are or are not indexed, such as waiting for a Runner.
+	pub index_states: Vec<index::FileIndexState>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -195,6 +197,7 @@ async fn browse_inner(
 		}
 		let index_confirmations =
 			index::confirmations(access.tx.as_mut(), drive.id, &grant).await?;
+		let index_states = index::file_states(access.tx.as_mut(), &grant.tenant, &files).await?;
 		let (scratch_capacity_bytes, scratch_spaces) =
 			scratch_capacity(&mut access, &drive, &grant).await?;
 		Ok((
@@ -210,6 +213,7 @@ async fn browse_inner(
 				can_write: grant.may_request_work,
 				can_administer: grant.administrator,
 				index_confirmations,
+				index_states,
 			},
 			scratch_spaces,
 		))

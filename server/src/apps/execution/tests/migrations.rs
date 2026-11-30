@@ -411,6 +411,8 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0179_drive_tool_contract"),
 	("knowledge", "0062_drive_index"),
 	("knowledge", "0063_drive_index_state"),
+	("knowledge", "0064_drive_index_files"),
+	("knowledge", "0065_drive_index_files_state"),
 ];
 
 async fn history_size() -> usize {
@@ -506,7 +508,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("registry"), ["0094_thread_target_kind_state"]);
 	assert_eq!(head("identity"), ["0123_goal_judge_model"]);
 	assert_eq!(head("execution"), ["0184_retire_area_holds"]);
-	assert_eq!(head("knowledge"), ["0063_drive_index_state"]);
+	assert_eq!(head("knowledge"), ["0065_drive_index_files_state"]);
 	assert_eq!(head("workspaces"), ["0074_thread_scratch_wipes"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(

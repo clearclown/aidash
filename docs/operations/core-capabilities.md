@@ -536,15 +536,25 @@ Anything else keeps its original and is marked `unsupported`.
 The parser extracts a PDF page by page with pypdf and writes the text to one
 `.extracted.txt`, a form feed (`\f`) between pages, so page N is always the
 Nth segment. The server fetches that file from the Runner in 4-MiB parts and
-stores it; neither side holds a whole book's text, and a 600-page PDF of a few
-megabytes needs no setting. Each page has 30 s. A page over it is skipped, its
-slot says so, and its number is listed in `skipped_pages`. The whole operation
-runs under the Runner's own `maximum_seconds`; the parser stops 30 s before it
-and lists the pages it had no time for in `skipped_pages` too. Word (`.docx`)
-and PowerPoint (`.pptx`) files are extracted as well as Excel, for Drive
-indexing. The same extractor serves Reference files, Drive indexing and
-Reference Documents. A file larger than the Runner's `working_bytes` is refused
-by the Runner and recorded as `runner_working_quota`.
+stores it; neither side holds a whole book's text. Each page has 30 s. A page
+over it is skipped, its slot says so, and its number is listed in
+`skipped_pages`. A short first operation counts the document's pages, slides or
+sheets; the extraction then gets 30 s for each plus a fixed 120 s to open the
+document and read its outline, so a 630-page book needs no setting. The Runner
+accepts that computed time beyond its own `maximum_seconds` for a document
+operation that declares its page count. A PDF's top-level bookmarks (title and
+page) are kept with the extraction for a Reference Document's table of
+contents. Word (`.docx`) and PowerPoint (`.pptx`) files are extracted as well
+as Excel, for Drive indexing. The same extractor serves Reference files, Drive
+indexing and Reference Documents.
+
+The original is staged on the Runner's state volume and mounted from a
+disk-backed volume in the sandbox, never from memory, so a document's size is
+bounded by disk. A stage that would pass 90 % of the Runner's state volume is
+refused as `runner_disk_full`, naming the volume and its usage; the Reference
+shows it in `extraction_reason` and retries. One-shot operations (counting,
+Drive and Reference Document extraction, page images) are removed from the
+Runner once their result is collected and their sandbox is gone.
 
 A PDF page with fewer than 16 non-whitespace characters is marked in the
 extracted text, such as `[Page 3: no text]`, and listed in the reference's
@@ -553,8 +563,17 @@ extracted text, such as `[Page 3: no text]`, and listed in the reference's
 figure. OCR is not performed (#742); instead `file_read` with
 `representation=page_image` and `page` draws one page of a Reference or Drive
 PDF with poppler's `pdftoppm` at 150 dpi on the Runner and sends it to the
-model as an image in the next inference. The image is kept by its digest in
-the Tenant's blob store.
+model as an image in the next inference. The image is a capability object the
+reading Tenant owns, counted against its storage and cached by the document's
+digest, page and resolution; the object reclamation removes it once it has
+gone unused for the Deployment's `recovery_seconds`.
+
+Drive indexing streams a document's extracted text, and a text file, in parts:
+once to estimate the embedding cost and once to embed, holding one part and one
+passage at a time. Each Drive file shows its index state (`indexed`,
+`waiting`, `not_indexed`) and the reason, such as waiting for a Runner to
+extract it. An image over 32 MiB is not indexed, because it is sent to the
+embedding model whole, and its file says so.
 
 ## Files, references, Skills and packages
 
