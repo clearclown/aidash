@@ -42,6 +42,8 @@ struct Scope {
 	/// The Run's Reference Documents, and the range reads made of them.
 	documents: Vec<FileEntry>,
 	document_ranges: Vec<(Uuid, u64, u64)>,
+	/// The Reference Document pages drawn; `None` where no page may be drawn.
+	rendered: Option<Vec<(Uuid, u32)>>,
 	pod: Option<PodContext>,
 }
 #[async_trait::async_trait]
@@ -97,8 +99,50 @@ impl FileScopePort for Scope {
 		}
 		Ok(())
 	}
-	async fn effective(&mut self, _reference: &EntityRef) -> Result<Entry> {
-		panic!("unexpected effective effect")
+	async fn effective(&mut self, reference: &EntityRef) -> Result<Entry> {
+		// Only a page image reads the Run's model; it sees images.
+		assert!(self.rendered.is_some(), "unexpected effective effect");
+		let mut entry = self
+			.binding_snapshot()?
+			.definitions
+			.iter()
+			.find(|saved| saved.identity.local() == *reference)
+			.unwrap()
+			.definition
+			.clone();
+		if entry.kind == "model" {
+			entry.config["modalities"] = json!(["text", "image"]);
+			let now = chrono::Utc::now();
+			entry.config["media_routes"] = json!([{
+				"tag": "fixture/png", "formats": ["image/png"], "source": "fixture",
+				"verified_at": now, "expires_at": now + chrono::Duration::hours(1)
+			}]);
+		}
+		Ok(entry)
+	}
+	async fn render_reference_document_page(
+		&mut self,
+		file: &FileEntry,
+		page: u32,
+	) -> Result<(
+		aidash_domain::registry::DocumentOriginal,
+		aidash_domain::capabilities::extraction::RenderedPage,
+	)> {
+		self.rendered
+			.as_mut()
+			.expect("a page image was drawn")
+			.push((file.file_id, page));
+		Ok((
+			aidash_domain::registry::DocumentOriginal {
+				digest: "b".repeat(64),
+				size: 4096,
+			},
+			aidash_domain::capabilities::extraction::RenderedPage {
+				digest: "c".repeat(64),
+				size: 120,
+				page_count: Some(9),
+			},
+		))
 	}
 	async fn require(&mut self, _resource: &Resource, _action: &str) -> Result<()> {
 		assert!(self.snapshot.is_some());
@@ -227,6 +271,7 @@ fn fixture(bytes: &[u8]) -> (Scope, Area, FileEntry) {
 			references: Vec::new(),
 			documents: Vec::new(),
 			document_ranges: Vec::new(),
+			rendered: None,
 			pod: None,
 		},
 		area,
@@ -982,6 +1027,35 @@ async fn a_reference_document_page_image_names_one_page_of_an_unchanged_document
 		"{changed:?}"
 	);
 	assert!(scope.document_ranges.is_empty());
+}
+
+#[tokio::test]
+async fn a_reference_document_page_names_its_agent_version_and_original() {
+	// Arrange
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let document = reference_document("scan.pdf", "");
+	scope.documents = vec![document.clone()];
+	scope.rendered = Some(Vec::new());
+	// Act
+	let result = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"scope":"reference_documents","file_id":document.file_id,"representation":"page_image","page":4}),
+		"request",
+	)
+	.await
+	.unwrap();
+	// Assert: the inference checks both before it sends the page (#1168).
+	assert_eq!(scope.rendered, Some(vec![(document.file_id, 4)]));
+	let selection = &result.result["selection"];
+	assert_eq!(selection["page"], 4);
+	assert_eq!(selection["source_digest"], "b".repeat(64));
+	assert_eq!(
+		selection["reference_document"],
+		json!({"agent_id": run.agent_id, "agent_version": run.agent_version})
+	);
+	assert_eq!(result.result["page_count"], 9);
 }
 
 #[tokio::test]

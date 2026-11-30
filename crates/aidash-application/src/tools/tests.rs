@@ -689,9 +689,7 @@ async fn thread_message_passes_image_descriptions_for_its_own_files(fixture: Fix
 
 #[rstest]
 #[tokio::test]
-async fn thread_message_passes_paths_to_the_snapshot_operation_and_enforces_count(
-	fixture: Fixture,
-) {
+async fn thread_message_passes_paths_to_the_snapshot_operation_with_no_count_cap(fixture: Fixture) {
 	let tool = builtins().remove("workspace_message").unwrap();
 	let context = ToolContext {
 		operations: &fixture.operations,
@@ -714,18 +712,18 @@ async fn thread_message_passes_paths_to_the_snapshot_operation_and_enforces_coun
 			json!({"content":"sharing","files":["image.png"]})
 		)
 	);
-	assert!(
-		tool.invoke(
-			&context,
-			json!({"content":"too many", "files":vec!["x";9]}),
-			"call-2"
-		)
-		.await
-		.is_err()
-	);
+	// A ninth file is no reason to refuse: Tenant storage bounds a message's
+	// attachments (#1168 decision 12).
+	tool.invoke(
+		&context,
+		json!({"content":"many", "files":vec!["x";9]}),
+		"call-2",
+	)
+	.await
+	.unwrap();
 	assert_eq!(
 		fixture.operations.calls.lock().unwrap().as_slice(),
-		&["message.files"]
+		&["message.files", "message.files"]
 	);
 }
 #[rstest]
