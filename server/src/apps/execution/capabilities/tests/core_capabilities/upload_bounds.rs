@@ -293,6 +293,33 @@ async fn reference_names_cannot_create_dot_segment_mounts(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn a_whole_book_is_accepted_without_a_reference_file_size_cap(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// #1168 decision 5: a 182 MB book starts an upload; Tenant storage, not a
+	// fixed size, bounds it.
+	let c = Box::pin(capability_fixture).await;
+	let length = (182_u64 << 20).to_string();
+	let metadata = tus_metadata("book.pdf", "application/pdf", b"");
+	let book = tus_request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/uploads",
+		&[("Upload-Length", &length), ("Upload-Metadata", &metadata)],
+		&[],
+	)
+	.await;
+	assert_eq!(book.status_code(), 201, "{}", body(&book));
+	let location = book.header("Location").unwrap().to_owned();
+	let removed = tus_request(&c.app, &c.token, "DELETE", &location, &[], &[]).await;
+	assert_eq!(removed.status_code(), 204, "{}", body(&removed));
+	assert_eq!(count(&c, "core_tus_uploads").await, 0);
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn a_large_file_arrives_in_many_parts(#[future] capability_fixture: CoreFixture) {
 	// 64 parts of 1 KiB stand in for a long book sent part by part.
 	let c = Box::pin(capability_fixture).await;

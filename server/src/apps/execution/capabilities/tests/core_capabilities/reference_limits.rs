@@ -184,22 +184,6 @@ async fn isolated_extraction_reports_its_state_without_losing_authorized_origina
 		STANDARD.decode(original["data"].as_str().unwrap()).unwrap(),
 		bytes
 	);
-	// A whole book is accepted: no Reference file size cap (#1168 decision 5).
-	let length = (182_u64 << 20).to_string();
-	let metadata = tus_metadata("book.pdf", "application/pdf", b"");
-	let book = tus_request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/uploads",
-		&[("Upload-Length", &length), ("Upload-Metadata", &metadata)],
-		&[],
-	)
-	.await;
-	assert_eq!(book.status_code(), 201, "{kind}");
-	let location = book.header("Location").unwrap().to_owned();
-	let removed = tus_request(&c.app, &c.token, "DELETE", &location, &[], &[]).await;
-	assert_eq!(removed.status_code(), 204, "{kind}");
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
 	c.close().await;
