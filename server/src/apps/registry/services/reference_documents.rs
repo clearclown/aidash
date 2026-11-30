@@ -27,6 +27,12 @@ use uuid::Uuid;
 /// The key of the claim a Reference Document records on the upload it takes.
 const CLAIM: &str = "reference_document";
 
+/// PostgreSQL holds at most 1 GiB in one field. A Reference Document's image
+/// or text is stored whole in one row (`agent_knowledge_images`,
+/// `agent_knowledge_texts`), so one past it could never be stored; it is
+/// refused before it is read (ADR 0146: a fixed resource, not a setting).
+const WHOLE_FIELD_BYTES: u64 = 1 << 30;
+
 const PDF: &str = "application/pdf";
 const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const TEXT: &str = "text/plain";
@@ -126,6 +132,10 @@ async fn fill(
 	let mut source =
 		extraction::BlobSource::new(store, tenant, &original.digest, original.size).await?;
 	let head = source.read_part(0).await?;
+	let parsed = head.starts_with(b"%PDF-") || head.starts_with(b"PK\x03\x04");
+	if !parsed && original.size > WHOLE_FIELD_BYTES {
+		return Err(too_large(document));
+	}
 	if let Some(media_type) = aidash_domain::provider::detect_image(&head) {
 		// An image is kept whole, as the image path stores it; the provider's
 		// own limits apply when the set is validated.
@@ -134,8 +144,11 @@ async fn fill(
 		document.data_base64 = Some(STANDARD.encode(bytes));
 		return Ok(());
 	}
-	if head.starts_with(b"%PDF-") || head.starts_with(b"PK\x03\x04") {
+	if parsed {
 		let (extracted, text) = extraction::extract_text(store, tenant, &mut source).await?;
+		if text.bytes.len() as u64 > WHOLE_FIELD_BYTES {
+			return Err(too_large(document));
+		}
 		document.media_type = if head.starts_with(b"%PDF-") {
 			PDF
 		} else {
@@ -203,6 +216,13 @@ fn settle(document: &mut ReferenceDocument, extracted: Extracted, text: Vec<u8>)
 		.collect();
 	document.bookmarks_omitted = extracted.bookmarks_omitted;
 	Ok(())
+}
+
+fn too_large(document: &ReferenceDocument) -> Error {
+	Error::Invalid(format!(
+		"REFERENCE_DOCUMENT_TOO_LARGE: {}: an image or text is stored whole in one PostgreSQL field, which holds at most 1 GiB; add it as a Reference file or a Drive file instead",
+		document.name
+	))
 }
 
 fn unreadable(document: &ReferenceDocument, reason: &str) -> Error {

@@ -11,7 +11,7 @@ use super::{repository as db, transfer};
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::{
 	capabilities::pod::files, ports::capabilities::pod_operations::PodContext,
-	scratch::copy_would_disclose,
+	scratch::copy_would_disclose, tenancy::TenancyScope,
 };
 use aidash_domain::{Run, nodes::NodeName};
 use schemars::JsonSchema;
@@ -67,29 +67,85 @@ pub(super) async fn copy(
 		Ok(Admission::Answer(value)) => return access.finish(Ok(value)).await,
 		Err(error) => return access.finish(Err(error)).await,
 	};
+	let tenant = access.identity.tenant.clone();
 	// A copy is a read of the Drive file; the read is recorded before a byte moves.
 	let recorded = db::record_reads(&mut access, run, [admitted.entry.id]).await;
 	access.finish(recorded).await?;
 
 	let size = u64::try_from(admitted.entry.file.size)
 		.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-	let reader = transfer::open(store, &admitted.grant, &admitted.entry, None).await?;
-	let written = files::write_stream(
-		&admitted.pod,
+	let copied = async {
+		let reader = transfer::open(store, &admitted.grant, &admitted.entry, None).await?;
+		files::write_stream(
+			&admitted.pod,
+			&run.id.to_string(),
+			&admitted.path,
+			reader,
+			size,
+			None,
+		)
+		.await
+		.map_err(Error::from)
+	}
+	.await;
+	let completed = match copied {
+		Ok(written) => finish(store, &tenant, run, &input, &admitted, written).await,
+		Err(error) => Err(error),
+	};
+	// Bytes that were not admitted a second time must not stay readable.
+	match completed {
+		Ok(value)
+			if value
+				.get("status")
+				.is_some_and(|status| status == "completed") =>
+		{
+			Ok(value)
+		}
+		other => {
+			if let Err(error) = empty(&admitted, run).await {
+				tracing::warn!(run = %run.id, path = %admitted.path, %error,
+					"a refused Drive copy could not be emptied");
+			}
+			other
+		}
+	}
+}
+
+/// Admit the finished copy again in a new transaction, on the Run as it is
+/// now rather than as it was when the copy began.
+async fn finish(
+	store: &Store,
+	tenant: &str,
+	run: &Run,
+	input: &Copy,
+	copied: &Admitted,
+	written: u64,
+) -> Result<Value> {
+	let current = store.run(&TenancyScope::tenant(tenant)?, run.id).await?;
+	let mut access = crate::apps::identity::services::execution::access_for_run(
+		store,
+		&current.metadata(),
+		false,
+	)
+	.await?
+	.ok_or(Error::Forbidden)?;
+	let result = complete(store, &mut access, &current, input, copied, written).await;
+	access.finish(result).await
+}
+
+/// Leave the destination empty, so a copy that was refused or failed after
+/// its bytes moved discloses nothing.
+async fn empty(copied: &Admitted, run: &Run) -> Result<u64> {
+	files::write_stream(
+		&copied.pod,
 		&run.id.to_string(),
-		&admitted.path,
-		reader,
-		size,
+		&copied.path,
+		tokio::io::empty(),
+		0,
 		None,
 	)
-	.await?;
-
-	let mut access =
-		crate::apps::identity::services::execution::access_for_run(store, &run.metadata(), false)
-			.await?
-			.ok_or(Error::Forbidden)?;
-	let result = complete(store, &mut access, run, &input, &admitted, written).await;
-	access.finish(result).await
+	.await
+	.map_err(Into::into)
 }
 
 /// Check the Run, the Drive read authority and the disclosure, and find an
@@ -175,8 +231,8 @@ async fn admit(store: &Store, access: &mut Access, run: &Run, input: &Copy) -> R
 }
 
 /// Admit the copy again now that its bytes are in place, and record its result.
-/// A copy that would now disclose the file is emptied and refused; a Drive
-/// file that changed meanwhile is reported, since the copy holds the old bytes.
+/// A copy that would now disclose the file is refused; a Drive file that
+/// changed meanwhile is reported, since the copy holds the old bytes.
 async fn complete(
 	store: &Store,
 	access: &mut Access,
@@ -188,25 +244,9 @@ async fn complete(
 	use crate::apps::execution::capabilities::sessions;
 	let now = match admit(store, access, run, input).await? {
 		Admission::Copy(now) => now,
-		Admission::Answer(value) => {
-			if value
-				.get("status")
-				.is_some_and(|status| status == "completed")
-			{
-				// Another call with the same key finished first.
-				return Ok(value);
-			}
-			files::write_stream(
-				&copied.pod,
-				&run.id.to_string(),
-				&copied.path,
-				tokio::io::empty(),
-				0,
-				None,
-			)
-			.await?;
-			return Ok(value);
-		}
+		// Another call with the same key finished first, or the copy would now
+		// disclose the file; the caller empties a refused copy.
+		Admission::Answer(value) => return Ok(value),
 	};
 	if now.entry.id != copied.entry.id || now.digest != copied.digest {
 		return Err(Error::Conflict(
