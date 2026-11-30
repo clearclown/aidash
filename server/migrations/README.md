@@ -1171,3 +1171,10 @@ position migration (#1203). It removes `activation_published` only from the
 logical ORM state; PostgreSQL retains the composite partial index for pending,
 published activations. The ORM does not declare this physical lookup index, so
 `makemigrations --check --dry-run` must not propose dropping it.
+
+`execution/0169_auxiliary_dispatch_deployment` records the dispatching
+Deployment on new auxiliary Usage Records. Recovery scopes attributed rows
+to that Deployment. Earlier Usage Records have no attribution and remain
+eligible for deadline-based recovery under their original single-Deployment
+database ownership. Recover those rows before sharing a database across
+Deployments.
