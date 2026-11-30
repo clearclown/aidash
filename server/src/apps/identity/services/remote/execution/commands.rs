@@ -252,22 +252,23 @@ pub(crate) async fn thread_attachment(
 				_ => return Err(crate::Error::Forbidden),
 			}
 		}
-		let size = record["size_bytes"]
-			.as_u64()
-			.ok_or_else(|| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
-		if input.offset > size {
-			return Err(crate::Error::Invalid("INVALID_READ_RANGE".into()));
-		}
 		let (attachment, _) = aidash_application::threads::channels::authorize_download(
 			&mut crate::bootstrap::channel_scope(&f.store, &mut lease),
 			thread,
 			input.attachment_id,
 		)
 		.await?;
-		if record["sha256"] != attachment.sha256 || attachment.size_bytes as u64 != size {
+		// The visible record names the attachment the grant may read; its size
+		// comes from the attachment row the bytes belong to.
+		if record["sha256"] != attachment.sha256 {
 			return Err(crate::Error::Conflict(
 				"attachment integrity check failed".into(),
 			));
+		}
+		let size = u64::try_from(attachment.size_bytes)
+			.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
+		if input.offset > size {
+			return Err(crate::Error::Invalid("INVALID_READ_RANGE".into()));
 		}
 		let end = input.offset.saturating_add(ATTACHMENT_PART_BYTES).min(size);
 		let bytes = crate::apps::workspaces::repositories::media::attachment_range(
