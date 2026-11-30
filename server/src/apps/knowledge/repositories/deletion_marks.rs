@@ -3,7 +3,7 @@ use super::{access::Lease, units};
 use crate::{Error, Result, database::native};
 use aidash_domain::memory::{Bank, DeletionMark, DeletionNotice, Evidence, MarkedFact, Unit};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use uuid::Uuid;
@@ -24,6 +24,10 @@ fn check_bound(visits: usize, cap: usize) -> Result<()> {
 }
 
 pub(crate) async fn impact(lease: &mut Lease<'_>, root: Uuid, cap: usize) -> Result<Impact> {
+	walk(lease, root, cap, false).await
+}
+
+async fn walk(lease: &mut Lease<'_>, root: Uuid, cap: usize, marking: bool) -> Result<Impact> {
 	let mut pending = VecDeque::from([root]);
 	let mut seen = BTreeSet::from([root]);
 	let mut readers = BTreeMap::<Uuid, BTreeSet<Uuid>>::new();
@@ -32,6 +36,20 @@ pub(crate) async fn impact(lease: &mut Lease<'_>, root: Uuid, cap: usize) -> Res
 	while let Some(id) = pending.pop_front() {
 		visits += 1;
 		check_bound(visits, cap)?;
+		if marking && id != root {
+			// Close this Unit's delivery boundary before enumerating its readers.
+			// A read that waits on the mark receives it with the Unit instead.
+			native::query(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("memory_units"))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.lock(LockType::Update)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut **lease.tx())
+			.await?;
+		}
 		let mut runs: Vec<Uuid> = native::query_scalar(
 			&Query::select()
 				.distinct()
@@ -141,7 +159,7 @@ pub(crate) async fn impact(lease: &mut Lease<'_>, root: Uuid, cap: usize) -> Res
 }
 
 pub(crate) async fn apply(lease: &mut Lease<'_>, root: &Unit, cap: usize) -> Result<()> {
-	let impact = impact(lease, root.id, cap).await?;
+	let impact = walk(lease, root.id, cap, true).await?;
 	let mark = DeletionMark::new(root.id, root.bank.clone(), root.content.text.clone());
 	let mut marked = BTreeMap::new();
 	for id in impact.facts {
@@ -473,6 +491,26 @@ pub(crate) async fn inherited(
 						Expr::col("grant_id").in_subquery(grant),
 					),
 				] {
+					let read_units = Query::select()
+						.column(Alias::new("unit_id"))
+						.from(Alias::new(table))
+						.and_where(scope.clone())
+						.to_owned();
+					// A cross-Thread learner shares the source boundary with recall.
+					// If deletion held that boundary, the next statement sees its causes.
+					let locked = native::query(
+						&Query::select()
+							.column(Alias::new("id"))
+							.from(Alias::new("memory_units"))
+							.and_where(Expr::col("id").in_subquery(read_units))
+							.order_by(Alias::new("id"), Order::Asc)
+							.limit(cap as u64 + 1)
+							.lock(LockType::Share)
+							.to_string(PostgresQueryBuilder),
+					)
+					.fetch_all(&mut **lease.tx())
+					.await?;
+					check_bound(locked.len(), cap)?;
 					let reads: Vec<Option<Vec<Uuid>>> = native::query_scalar(
 						&Query::select()
 							.column(Alias::new("deletion_causes"))

@@ -1858,9 +1858,11 @@ async fn person_deletion_marks_transitive_facts_and_notifies_the_active_reader(
 							.unwrap()
 							.contains(&json!({"id":learned[0],"text":quote}))
 					);
-					let requests = b.requests.lock().unwrap();
-					assert!(requests[request_start].to_string().contains(deleted));
-					drop(requests);
+					assert!(
+						b.requests.lock().unwrap()[request_start]
+							.to_string()
+							.contains(deleted)
+					);
 
 					let (status, listed) = common::post(
 						&b.app,
