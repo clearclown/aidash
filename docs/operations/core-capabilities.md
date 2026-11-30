@@ -440,8 +440,8 @@ When `partial` is true, another page is available immediately.
 | Run permission grant                   | At most 1 hour and no later than Run termination               |
 | Pending approval / uncommitted staging | 24 hours                                                       |
 | Cleanup recovery                       | 7 days                                                         |
-| Reference set                          | 256 files, 10 MiB each, 200 PDF pages, 32 MiB of text in total |
-| Extracted text of one PDF or Excel     | 1 MiB                                                          |
+| Reference set                          | No cap on files, size, pages or text; Tenant storage bounds it |
+| Extraction of one PDF page             | 30 s; a page over it is skipped and listed in `skipped_pages`  |
 | Shared snapshot                        | 64 files, 100 MiB each, 256 MiB total; 4 MiB transfer chunks   |
 
 Working storage cannot exceed the 1-GiB runner export ceiling.
@@ -449,8 +449,8 @@ The profile can lower applicable ceilings. Agent input cannot raise them. Disk
 and process enforcement is probed rather than inferred from manifest settings.
 Content budgets live in the same profile's `limits` object. Omitted keys retain
 their defaults; unknown keys, zero values and values above the supported wire
-ceilings are rejected. Legacy `skill_files` and `skill_bytes` keys are accepted
-and ignored. For example, this fragment lowers content budgets while
+ceilings are rejected. Legacy `skill_files`, `skill_bytes` and `reference_*`
+keys are accepted and ignored. For example, this fragment lowers content budgets while
 keeping the deployment's existing runner, storage and resource settings:
 
 ```json
@@ -462,11 +462,6 @@ keeping the deployment's existing runner, storage and resource settings:
     "search_bytes": 16384,
     "search_seconds": 3,
     "read_bytes": 8192,
-    "reference_files": 4,
-    "reference_bytes": 5242880,
-    "reference_pages": 100,
-    "reference_text_bytes": 32768,
-    "reference_file_text_bytes": 16384,
     "share_files": 32,
     "share_file_bytes": 52428800,
     "share_bytes": 134217728
@@ -478,8 +473,8 @@ Reference uploads require sequential 4-MiB chunks, except for the final
 remainder; retries at the same offset remain idempotent. This bounds the number
 of staging objects. The 4-MiB chunk frame and bounded management pagination are
 protocol framing limits. Transfer negotiation advertises the Node's lowered file/count/total
-budgets. Configuration and Run admission both enforce reference-set limits;
-lowering a limit never rewrites a published Agent version or deletes originals.
+budgets. A Reference set has no count, size, page or text cap (#1168): the
+Tenant's storage bounds its files.
 
 The working-file byte ceiling includes received files. These read-only mounts
 reserve capacity from the writable `/work` volume and from every export,
@@ -538,11 +533,28 @@ UTF-8 text without NUL is ready at once, with no Pod, and Agents read the
 original. A file starting with `%PDF-` or `PK` goes to the sandboxed parser.
 Anything else keeps its original and is marked `unsupported`.
 
+The parser extracts a PDF page by page with pypdf and writes the text to one
+`.extracted.txt`, a form feed (`\f`) between pages, so page N is always the
+Nth segment. The server fetches that file from the Runner in 4-MiB parts and
+stores it; neither side holds a whole book's text, and a 600-page PDF of a few
+megabytes needs no setting. Each page has 30 s. A page over it is skipped, its
+slot says so, and its number is listed in `skipped_pages`. The whole operation
+runs under the Runner's own `maximum_seconds`; the parser stops 30 s before it
+and lists the pages it had no time for in `skipped_pages` too. Word (`.docx`)
+and PowerPoint (`.pptx`) files are extracted as well as Excel, for Drive
+indexing. The same extractor serves Reference files, Drive indexing and
+Reference Documents. A file larger than the Runner's `working_bytes` is refused
+by the Runner and recorded as `runner_working_quota`.
+
 A PDF page with fewer than 16 non-whitespace characters is marked in the
 extracted text, such as `[Page 3: no text]`, and listed in the reference's
 `pages_without_text` and on screen. A PDF where every page lacks text is
 `non_extractable`. Adding it is not refused, because a page may hold only a
-figure. OCR is not performed (#742).
+figure. OCR is not performed (#742); instead `file_read` with
+`representation=page_image` and `page` draws one page of a Reference or Drive
+PDF with poppler's `pdftoppm` at 150 dpi on the Runner and sends it to the
+model as an image in the next inference. The image is kept by its digest in
+the Tenant's blob store.
 
 ## Files, references, Skills and packages
 
@@ -558,8 +570,8 @@ the area revision; patches require exact preimages and publish one complete
 revision. Unchanged execution exports reuse their immutable objects; publication
 marks superseded working objects for durable reclamation after commit. Outputs
 and independent recovery copies retain their own lifetimes. Binary original references stay private and read-only. Python edits a
-separate working copy. PDF encryption, unsupported formats, malformed content,
-page/text limits and non-extractable content are explicit extraction states.
+separate working copy. PDF encryption, unsupported formats, malformed content
+and non-extractable content are explicit extraction states.
 Searching a specific non-UTF-8 file returns `REPRESENTATION_UNAVAILABLE`.
 Scope searches report such files in a bounded `unavailable` list while searching
 the remaining text representations. Individual matches exceeding the configured
@@ -572,9 +584,9 @@ digest incrementally. Inline image preview is limited to 16 MiB; these browser
 limits do not remove an authorized original from storage.
 Extraction requires the current deployment resource profile to match its
 admission probe. A mismatch reports `runtime_unavailable` and waits for repair
-without dispatch. Extracted text is additionally bounded by the configured
-operation output budget, including JSON escaping; truncated or malformed terminal
-results are recorded and acknowledged without leaking the runner payload.
+without dispatch. The parser's standard output carries only a small summary;
+a truncated or malformed summary is recorded as `extraction_failed` and
+acknowledged without leaking the runner payload.
 Disabling admission also cancels pending or live reference extraction; it never
 starts a queued parser. The original remains available with `admission_disabled`.
 Acknowledging completed, failed or cancelled extraction releases the runner's

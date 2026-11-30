@@ -17,13 +17,23 @@ pub struct ContentLimits {
 	#[serde(rename = "skill_bytes", skip_serializing)]
 	#[schemars(skip)]
 	pub(crate) _legacy_skill_bytes: Option<usize>,
-	pub reference_files: usize,
-	pub reference_bytes: u64,
-	pub reference_pages: usize,
-	/// The text of a whole Reference set.
-	pub reference_text_bytes: usize,
-	/// The extracted text of one PDF or Excel file.
-	pub reference_file_text_bytes: usize,
+	// Reference file caps were removed (#1168 decision 5); a Deployment profile
+	// that still names them is accepted and the values are ignored.
+	#[serde(rename = "reference_files", skip_serializing)]
+	#[schemars(skip)]
+	pub(crate) _legacy_reference_files: Option<u64>,
+	#[serde(rename = "reference_bytes", skip_serializing)]
+	#[schemars(skip)]
+	pub(crate) _legacy_reference_bytes: Option<u64>,
+	#[serde(rename = "reference_pages", skip_serializing)]
+	#[schemars(skip)]
+	pub(crate) _legacy_reference_pages: Option<u64>,
+	#[serde(rename = "reference_text_bytes", skip_serializing)]
+	#[schemars(skip)]
+	pub(crate) _legacy_reference_text_bytes: Option<u64>,
+	#[serde(rename = "reference_file_text_bytes", skip_serializing)]
+	#[schemars(skip)]
+	pub(crate) _legacy_reference_file_text_bytes: Option<u64>,
 	pub share_files: usize,
 	pub share_file_bytes: u64,
 	pub share_bytes: u64,

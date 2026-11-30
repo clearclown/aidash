@@ -20,6 +20,9 @@ use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 const CONFIRM_MICROS: u64 = 10_000_000;
+/// A text or image Drive file is read whole into server memory to embed it;
+/// this bounds that memory per file (ADR 0146). Documents go to the Runner
+/// extractor instead and have no such bound (#1168 decision 7).
 const MAX_EXTRACT_BYTES: u64 = 32 * 1024 * 1024;
 const MAINTENANCE: TenancyScope =
 	TenancyScope::Deployment(DeploymentScopeReason::SemanticMaintenance);
@@ -126,7 +129,12 @@ pub(super) async fn tick(store: &Store) -> Result<()> {
 	rebuild_pending(store).await
 }
 
-async fn process(store: &Store, pending: &Pending) -> Result<()> {
+/// Lock the request and the Tenant's active embedding generation for one
+/// step. `None` when another worker settled the request meanwhile.
+async fn lock_request(
+	store: &Store,
+	pending: &Pending,
+) -> Result<Option<crate::database::native::Transaction>> {
 	let tenant = &pending.tenant;
 	let scope = TenancyScope::tenant(tenant)?;
 	let mut tx = store.pool.begin(&scope).await?;
@@ -147,8 +155,19 @@ async fn process(store: &Store, pending: &Pending) -> Result<()> {
 		.lock(LockType::Update)
 		.to_owned();
 	if db::rows::<Pending>(tx.as_mut(), &request).await?.is_empty() {
-		return Ok(());
+		return Ok(None);
 	}
+	Ok(Some(tx))
+}
+
+async fn process(store: &Store, pending: &Pending) -> Result<()> {
+	let tenant = &pending.tenant;
+	// First find what this version adds that has no passages yet. Documents are
+	// then extracted on the Runner with no transaction open, since a book can
+	// take minutes (#1168 decision 7); the second step embeds them.
+	let Some(mut tx) = lock_request(store, pending).await? else {
+		return Ok(());
+	};
 	let (key, embedding) = config(tx.as_mut(), tenant).await?;
 	let query = db::select("drive_entries", tenant)
 		.and_where(db::col("drive_id").eq(Expr::value(pending.drive_id)))
@@ -170,10 +189,19 @@ async fn process(store: &Store, pending: &Pending) -> Result<()> {
 			missing.push(entry);
 		}
 	}
+	tx.commit().await?;
+	let mut extracted = Vec::with_capacity(missing.len());
+	for entry in missing {
+		let bodies = extract(store, tenant, &entry.file, &embedding).await?;
+		extracted.push((entry, bodies));
+	}
+	let Some(mut tx) = lock_request(store, pending).await? else {
+		return Ok(());
+	};
 	// Apply the built-in memory rate to what the provider will actually see.
 	// Compressed documents can yield far more input tokens than their blob size.
 	let estimate = if pending.state == "pending" {
-		estimate_indexing(store, tenant, &embedding, &missing).await?
+		estimate_indexing(&extracted)?
 	} else {
 		0
 	};
@@ -195,7 +223,7 @@ async fn process(store: &Store, pending: &Pending) -> Result<()> {
 		tx.commit().await?;
 		return Ok(());
 	}
-	populate(store, tx.as_mut(), tenant, &key, &embedding, missing).await?;
+	populate(store, tx.as_mut(), tenant, &key, &embedding, extracted).await?;
 	db::update(
 		tx.as_mut(),
 		"drive_index_requests",
@@ -208,15 +236,10 @@ async fn process(store: &Store, pending: &Pending) -> Result<()> {
 	Ok(())
 }
 
-async fn estimate_indexing(
-	store: &Store,
-	tenant: &str,
-	embedding: &EmbeddingConfig,
-	entries: &[db::Entry],
-) -> Result<u64> {
+fn estimate_indexing(extracted: &[(db::Entry, Vec<Content>)]) -> Result<u64> {
 	let mut tokens = 0_u64;
-	for entry in entries {
-		for body in extract(store, tenant, &entry.file, embedding).await? {
+	for (entry, bodies) in extracted {
+		for body in bodies {
 			let input = body.input(&entry.file.media_type);
 			tokens = tokens.saturating_add(input.reservation_amount()? as u64);
 		}
@@ -234,7 +257,7 @@ async fn populate(
 	tenant: &str,
 	key: &str,
 	embedding: &EmbeddingConfig,
-	missing: Vec<db::Entry>,
+	extracted: Vec<(db::Entry, Vec<Content>)>,
 ) -> Result<()> {
 	let transport = crate::bootstrap::admitted_semantic_transport(
 		store,
@@ -242,9 +265,8 @@ async fn populate(
 		tenant.to_owned(),
 		Some(MaintenancePurpose::MemoryIndexing),
 	);
-	for entry in missing {
+	for (entry, bodies) in extracted {
 		let file = &entry.file;
-		let bodies = extract(store, tenant, file, embedding).await?;
 		if bodies.is_empty() {
 			record(tx, tenant, &file.digest, key, 0, None, vec![]).await?;
 		}
@@ -330,7 +352,13 @@ async fn rebuild_pending(store: &Store) -> Result<()> {
 	Ok(())
 }
 
-async fn rebuild_generation(store: &Store, tenant: &str, reference: &EmbeddingRef) -> Result<()> {
+/// The Tenant's settings row, locked, while `reference` is still the pending
+/// generation; `None` once another generation replaced it.
+async fn lock_pending(
+	store: &Store,
+	tenant: &str,
+	reference: &EmbeddingRef,
+) -> Result<Option<crate::database::native::Transaction>> {
 	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
 	let settings = db::select("tenant_embedding_settings", tenant)
 		.lock(LockType::Update)
@@ -343,13 +371,27 @@ async fn rebuild_generation(store: &Store, tenant: &str, reference: &EmbeddingRe
 		.await?
 		.pop()
 		.and_then(|row| row.pending);
-	if current.as_ref() != Some(reference) {
+	Ok((current.as_ref() == Some(reference)).then_some(tx))
+}
+
+async fn rebuild_generation(store: &Store, tenant: &str, reference: &EmbeddingRef) -> Result<()> {
+	let Some(mut tx) = lock_pending(store, tenant, reference).await? else {
 		return Ok(());
-	}
+	};
 	let (key, embedding) = config_for_reference(tx.as_mut(), tenant, reference).await?;
 	let missing =
 		db::rows::<db::Entry>(tx.as_mut(), &entries_for_pending(tenant, &key, 16)).await?;
-	populate(store, tx.as_mut(), tenant, &key, &embedding, missing).await?;
+	tx.commit().await?;
+	// Documents are extracted on the Runner with no transaction open (#1168).
+	let mut extracted = Vec::with_capacity(missing.len());
+	for entry in missing {
+		let bodies = extract(store, tenant, &entry.file, &embedding).await?;
+		extracted.push((entry, bodies));
+	}
+	let Some(mut tx) = lock_pending(store, tenant, reference).await? else {
+		return Ok(());
+	};
+	populate(store, tx.as_mut(), tenant, &key, &embedding, extracted).await?;
 	tx.commit().await?;
 	Ok(())
 }
@@ -459,55 +501,66 @@ fn supported(media: &str, file: &str) -> bool {
 		)
 }
 
+/// Whether the Runner extractor reads this file (#1168 decision 7): PDF and
+/// Office documents, which the server never parses itself.
+fn document(media: &str, file: &str) -> bool {
+	media == "application/pdf" || matches!(file.rsplit('.').next(), Some("docx" | "xlsx" | "pptx"))
+}
+
 async fn extract(
 	store: &Store,
 	tenant: &str,
 	file: &aidash_domain::drive::File,
 	config: &EmbeddingConfig,
 ) -> Result<Vec<Content>> {
-	if !supported(&file.media_type, &file.path) || file.size as u64 > MAX_EXTRACT_BYTES {
+	if !supported(&file.media_type, &file.path) {
 		return Ok(vec![]);
 	}
-	let digest = file
-		.digest
-		.parse()
-		.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-	let blobs = store.capabilities.blob_store().await?;
-	let reader = blobs
-		.get(tenant, digest, None)
-		.await?
-		.ok_or_else(|| Error::NotFound("Drive content missing".into()))?;
-	let mut bytes = Vec::new();
-	reader
-		.take(MAX_EXTRACT_BYTES)
-		.read_to_end(&mut bytes)
-		.await?;
-	let text = if file.media_type.starts_with("image/") {
-		return Ok(
-			if config.inputs.contains(&EmbeddingInputKind::Image) && !bytes.is_empty() {
-				vec![Content::Image(bytes)]
-			} else {
-				vec![]
-			},
-		);
-	} else if file.media_type == "application/pdf" {
-		use aidash_integrations::research::pdf::{ChildEngine, PdfEngine};
-		match ChildEngine::current_exe()?.extract(bytes).await {
-			Ok(pdf) => pdf
-				.lines
-				.into_iter()
-				.map(|line| line.text)
-				.collect::<Vec<_>>()
-				.join("\n"),
-			Err(_) => return Ok(vec![]),
+	let text = if document(&file.media_type, &file.path) {
+		use crate::apps::execution::capabilities::services::extraction;
+		// The Runner streams the document in parts and returns its text, so
+		// the document's size is bounded only by the Tenant's storage.
+		let mut source =
+			extraction::BlobSource::new(store, tenant, &file.digest, file.size as u64).await?;
+		match extraction::extract_text(store, tenant, &mut source).await {
+			Ok((_, text)) => text,
+			// A document the extractor cannot read gets no passages, like an
+			// unsupported type; it stays readable as a file.
+			Err(Error::Conflict(reason)) if reason == "EXTRACTION_FAILED" => {
+				tracing::warn!(digest = %file.digest, "Drive document has no extractable text");
+				return Ok(vec![]);
+			}
+			Err(error) => return Err(error),
 		}
-	} else if let Some(kind @ ("docx" | "xlsx" | "pptx")) = file.path.rsplit('.').next() {
-		let kind = kind.to_owned();
-		tokio::task::spawn_blocking(move || office_text(bytes, &kind))
-			.await
-			.map_err(|error| Error::External(error.to_string()))?
-			.unwrap_or_default()
 	} else {
+		// Text and images are read whole into server memory to embed them.
+		// This bounds that memory per file; larger ones are not indexed.
+		if file.size as u64 > MAX_EXTRACT_BYTES {
+			return Ok(vec![]);
+		}
+		let digest = file
+			.digest
+			.parse()
+			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+		let blobs = store.capabilities.blob_store().await?;
+		let reader = blobs
+			.get(tenant, digest, None)
+			.await?
+			.ok_or_else(|| Error::NotFound("Drive content missing".into()))?;
+		let mut bytes = Vec::new();
+		reader
+			.take(MAX_EXTRACT_BYTES)
+			.read_to_end(&mut bytes)
+			.await?;
+		if file.media_type.starts_with("image/") {
+			return Ok(
+				if config.inputs.contains(&EmbeddingInputKind::Image) && !bytes.is_empty() {
+					vec![Content::Image(bytes)]
+				} else {
+					vec![]
+				},
+			);
+		}
 		String::from_utf8(bytes).unwrap_or_default()
 	};
 	Ok(aidash_application::drive::passages(&text)
@@ -518,63 +571,6 @@ async fn extract(
 			end: passage.end_line as i64,
 		})
 		.collect())
-}
-
-fn office_text(bytes: Vec<u8>, kind: &str) -> Option<String> {
-	use quick_xml::events::Event;
-	use std::io::{BufReader, Cursor, Read};
-	let mut document = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
-	let mut names: Vec<_> = document
-		.file_names()
-		.filter(|name| match kind {
-			"docx" => *name == "word/document.xml",
-			"xlsx" => {
-				*name == "xl/sharedStrings.xml"
-					|| name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml")
-			}
-			_ => name.starts_with("ppt/slides/slide") && name.ends_with(".xml"),
-		})
-		.map(str::to_owned)
-		.collect();
-	names.sort_unstable();
-	let mut text = String::new();
-	let mut budget = MAX_EXTRACT_BYTES;
-	for name in names {
-		let item = document.by_name(&name).ok()?;
-		let size = item.size();
-		budget = budget.checked_sub(size)?;
-		let mut reader = quick_xml::Reader::from_reader(BufReader::new(item.take(size)));
-		let mut buffer = Vec::new();
-		let mut inside_text = false;
-		loop {
-			match reader.read_event_into(&mut buffer).ok()? {
-				Event::Start(element) => {
-					inside_text = matches!(element.local_name().as_ref(), "t" | "v")
-				}
-				Event::Text(value) if inside_text => text.push_str(value.as_ref()),
-				Event::GeneralRef(reference) if inside_text => {
-					if let Some(ch) = reference.resolve_char_ref().ok()? {
-						text.push(ch);
-					} else {
-						let name = reference.as_ref();
-						text.push_str(quick_xml::escape::resolve_predefined_entity(name)?);
-					}
-				}
-				Event::End(element) => {
-					inside_text = false;
-					if matches!(element.local_name().as_ref(), "p" | "row" | "si") {
-						text.push('\n');
-					} else if element.local_name().as_ref() == "c" {
-						text.push('\t');
-					}
-				}
-				Event::Eof => break,
-				_ => {}
-			}
-			buffer.clear();
-		}
-	}
-	Some(text)
 }
 
 #[derive(Deserialize, JsonSchema)]

@@ -120,7 +120,7 @@ async fn record(f: &DispatchFixture) -> Value {
 #[case("mismatch")]
 #[case("output")]
 #[tokio::test]
-async fn extraction_requires_current_runner_limits_and_respects_lower_output_budget(
+async fn extraction_requires_current_runner_limits_and_its_text_passes_any_output_budget(
 	#[case] case: &str,
 	#[with(case)]
 	#[future]
@@ -195,18 +195,9 @@ async fn extraction_requires_current_runner_limits_and_respects_lower_output_bud
 	loop {
 		let (_, state) = request(&f.c.app, &f.c.token, "GET", &f.path, Value::Null).await;
 		if state["state"] == "ready" {
-			assert_eq!(
-				state["extraction_state"],
-				if case == "output" {
-					"text_limit"
-				} else {
-					"ready"
-				},
-				"{state}"
-			);
-			if case == "output" {
-				assert!(state["extraction"]["size"].as_u64().unwrap() <= 640);
-			}
+			// The text is fetched as a file in parts, so a small command
+			// output budget no longer cuts it (#1168 decision 6).
+			assert_eq!(state["extraction_state"], "ready", "{state}");
 			break;
 		}
 		assert!(tokio::time::Instant::now() < deadline, "{state}");

@@ -27,7 +27,7 @@ fn defaults_and_lower_content_limits_preserve_wire_ceilings() {
 	let value = serde_json::to_value(&limits).unwrap();
 	assert_eq!(
 		value,
-		serde_json::json!({"command_bytes":65536,"patch_bytes":262144,"search_matches":50,"search_bytes":32768,"search_seconds":5,"read_bytes":16384,"reference_files":256,"reference_bytes":10485760,"reference_pages":200,"reference_text_bytes":33554432,"reference_file_text_bytes":1048576,"share_files":64,"share_file_bytes":104857600,"share_bytes":268435456})
+		serde_json::json!({"command_bytes":65536,"patch_bytes":262144,"search_matches":50,"search_bytes":32768,"search_seconds":5,"read_bytes":16384,"share_files":64,"share_file_bytes":104857600,"share_bytes":268435456})
 	);
 	for key in value.as_object().unwrap().keys() {
 		let mut invalid = value.clone();
@@ -47,11 +47,24 @@ fn defaults_and_lower_content_limits_preserve_wire_ceilings() {
 			"{key}"
 		);
 	}
-	let lower: ContentLimits = serde_json::from_value(
-		serde_json::json!({"read_bytes":64,"reference_text_bytes":1024,"share_files":1}),
-	)
-	.unwrap();
+	let lower: ContentLimits =
+		serde_json::from_value(serde_json::json!({"read_bytes":64,"share_files":1})).unwrap();
 	assert!(lower.valid());
+}
+
+#[test]
+fn removed_reference_caps_in_a_profile_are_ignored() {
+	// #1168 decision 5: a profile written before the caps were removed still loads.
+	let limits: ContentLimits = serde_json::from_value(serde_json::json!({
+		"reference_files": 4, "reference_bytes": 5242880, "reference_pages": 100,
+		"reference_text_bytes": 32768, "reference_file_text_bytes": 16384
+	}))
+	.unwrap();
+	assert!(limits.valid());
+	assert_eq!(
+		serde_json::to_value(limits).unwrap(),
+		serde_json::to_value(ContentLimits::default()).unwrap()
+	);
 }
 
 #[test]

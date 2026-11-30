@@ -9657,6 +9657,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "skipped_pages": {
+                "default": [],
+                "description": "Pages, counted from 1, that took longer than 30 s to extract or that the\nRunner's operation time left no room for; their slots say so.",
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
               "state": {
                 "type": "string"
               },
@@ -9801,6 +9811,16 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "skipped_pages": {
+                "default": [],
+                "description": "Pages, counted from 1, that took longer than 30 s to extract or that the\nRunner's operation time left no room for; their slots say so.",
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
               },
               "state": {
                 "type": "string"
@@ -9947,6 +9967,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "skipped_pages": {
+                "default": [],
+                "description": "Pages, counted from 1, that took longer than 30 s to extract or that the\nRunner's operation time left no room for; their slots say so.",
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
               "state": {
                 "type": "string"
               },
@@ -10091,6 +10121,16 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "skipped_pages": {
+                "default": [],
+                "description": "Pages, counted from 1, that took longer than 30 s to extract or that the\nRunner's operation time left no room for; their slots say so.",
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
               },
               "state": {
                 "type": "string"
@@ -10433,6 +10473,16 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "skipped_pages": {
+                "default": [],
+                "description": "Pages, counted from 1, that took longer than 30 s to extract or that the\nRunner's operation time left no room for; their slots say so.",
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
               },
               "state": {
                 "type": "string"
@@ -51102,6 +51152,16 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "skipped_pages": {
+                "default": [],
+                "description": "Pages, counted from 1, that took longer than 30 s to extract or that the\nRunner's operation time left no room for; their slots say so.",
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
               },
               "state": {
                 "type": "string"

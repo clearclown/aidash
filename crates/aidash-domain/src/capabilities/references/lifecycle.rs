@@ -34,6 +34,10 @@ pub struct Reference {
 	pub extraction_state: Option<String>,
 	/// Pages of a PDF, counted from 1, whose text an Agent cannot read.
 	pub pages_without_text: Vec<u32>,
+	/// Pages, counted from 1, that took longer than their time to extract and
+	/// were skipped; their slot in the extracted text says so (#1168 decision 6).
+	#[serde(default)]
+	pub skipped_pages: Vec<u32>,
 	pub page_count: Option<u32>,
 }
 /// One document of a bulk add. The server works out its type and digest.
@@ -100,6 +104,53 @@ pub fn readability(bytes: &[u8]) -> Readability {
 		Readability::Unsupported
 	}
 }
+/// Decides [`Readability`] from an original read in parts, so a large file is
+/// never held whole (#1168). The first part decides a parser file by its magic
+/// bytes; text must be UTF-8 without NUL across every part.
+#[derive(Debug, Default)]
+pub struct ReadabilityCheck {
+	started: bool,
+	decided: Option<Readability>,
+	/// The bytes of a UTF-8 character a part boundary cut.
+	tail: Vec<u8>,
+}
+impl ReadabilityCheck {
+	/// Feed the next part; `Some` once the answer no longer depends on the rest.
+	pub fn feed(&mut self, part: &[u8]) -> Option<Readability> {
+		if self.decided.is_some() {
+			return self.decided;
+		}
+		if !self.started {
+			self.started = true;
+			if part.starts_with(b"%PDF-") || part.starts_with(ZIP_MAGIC) {
+				self.decided = Some(Readability::Parser);
+				return self.decided;
+			}
+		}
+		if part.contains(&0) {
+			self.decided = Some(Readability::Unsupported);
+			return self.decided;
+		}
+		let mut bytes = std::mem::take(&mut self.tail);
+		bytes.extend_from_slice(part);
+		match std::str::from_utf8(&bytes) {
+			Ok(_) => {}
+			Err(error) if error.error_len().is_none() => {
+				self.tail = bytes[error.valid_up_to()..].to_vec();
+			}
+			Err(_) => self.decided = Some(Readability::Unsupported),
+		}
+		self.decided
+	}
+	/// The answer once every part was fed.
+	pub fn finish(self) -> Readability {
+		self.decided.unwrap_or(if self.tail.is_empty() {
+			Readability::Text
+		} else {
+			Readability::Unsupported
+		})
+	}
+}
 /// The type recorded for a file that arrived without a declared one.
 pub fn sniffed_media_type(bytes: &[u8]) -> &'static str {
 	if bytes.starts_with(b"%PDF-") {
@@ -120,9 +171,10 @@ pub fn text_bytes(data: &Value) -> u64 {
 		size(&data["extraction"])
 	}
 }
-pub fn validate_upload(input: &Upload, maximum: u64) -> Result<()> {
+/// A Reference file has no size cap: the Tenant's storage bounds it (#1168
+/// decision 5). The name, digest and type must still be ones a Source can bind.
+pub fn validate_upload(input: &Upload) -> Result<()> {
 	if input.size == 0
-		|| input.size > maximum
 		|| input.name.is_empty()
 		|| input.name.len() > 255
 		|| input.name.chars().any(char::is_control)
@@ -139,7 +191,7 @@ pub fn validate_upload(input: &Upload, maximum: u64) -> Result<()> {
 				| "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 				| "text/plain"
 		) {
-		return Err(Error::Invalid("REFERENCE_UPLOAD_LIMIT".into()));
+		return Err(Error::Invalid("INVALID_REFERENCE_UPLOAD".into()));
 	}
 	Ok(())
 }
@@ -168,6 +220,8 @@ pub fn view(record: &Record) -> serde_json::Result<Reference> {
 		extraction_state: record.data["extraction_state"].as_str().map(str::to_owned),
 		pages_without_text: serde_json::from_value(record.data["pages_without_text"].clone())
 			.unwrap_or_default(),
+		skipped_pages: serde_json::from_value(record.data["skipped_pages"].clone())
+			.unwrap_or_default(),
 		page_count: record.data["page_count"].as_u64().map(|pages| pages as u32),
 	})
 }
@@ -182,27 +236,9 @@ pub fn next_receipt_cursor(receipts: &[(Uuid, Value)]) -> Uuid {
 	receipts.last().map_or_else(Uuid::nil, |(id, _)| *id)
 }
 
-/// Room in the parser's output for everything except the escaped text: its
-/// state and the list of pages without text.
-pub const OUTPUT_OVERHEAD: u64 = 2048;
-pub fn text_budget(record: &Record, maximum: usize, output: u64) -> u64 {
-	record.data["text_budget"]
-		.as_u64()
-		.unwrap_or_else(|| (maximum as u64).min(output.saturating_sub(OUTPUT_OVERHEAD) / 6))
-}
+/// Whether an extraction state is one a Reference file settles in.
 pub fn extraction_state_supported(state: &str) -> bool {
-	matches!(
-		state,
-		"ready"
-			| "text_limit"
-			| "non_extractable"
-			| "unsupported"
-			| "malformed"
-			| "encrypted"
-			| "page_limit"
-			| "file_limit"
-			| "expanded_size_limit"
-	)
+	crate::capabilities::extraction::state_supported(state)
 }
 #[cfg(test)]
 mod tests;
