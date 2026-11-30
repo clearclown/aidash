@@ -367,3 +367,25 @@ def test_a_patch_over_one_mebibyte_applies(tmp_path):
     result = service.patch({'run_id': 'r', 'patch': patch, 'claim_id': str(uuid.uuid4()), 'apply': True})
     assert result == {'changed': ['big.txt']}
     assert (scratch / 'big.txt').stat().st_size == 1100 * 1024
+
+
+def test_search_order_is_path_component_order_and_pages_reach_every_file(tmp_path):
+    scratch = tmp_path / 'scratch'
+    (scratch / 'a').mkdir(parents=True)
+    (scratch / 'b').mkdir()
+    (scratch / 'a' / 'x').write_text('hit\n')
+    (scratch / 'a.txt').write_text('hit\n')
+    (scratch / 'b' / 'y').write_text('hit\n')
+    service = FileService(scratch, tmp_path / 'state')
+    request = {'pattern': 'hit', 'regex': False, 'max_results': 1, 'seconds': 5}
+    seen, after = [], None
+    while True:
+        page = service.search(dict(request, after=after) if after else request)
+        seen += [m['path'] for m in page['matches']]
+        after = page.get('next')
+        if after is None:
+            break
+    assert seen == ['a/x', 'a.txt', 'b/y']
+    # A path naming one file searches that file alone.
+    only = service.search({'path': 'a.txt', 'pattern': 'hit', 'regex': False, 'max_results': 5, 'seconds': 5})
+    assert [m['path'] for m in only['matches']] == ['a.txt']

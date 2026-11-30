@@ -277,6 +277,53 @@ class FileService:
         finally:
             os.close(fd)
 
+    def _ordered_files(self, root, after):
+        """Regular files under `root` as component tuples in lexicographic order,
+        from `after` on: a depth-first walk with each directory's names sorted."""
+        prefix = tuple(parts(root, allow_root=True))
+
+        def wanted(components):
+            # A subtree wholly before `after` is skipped without being listed.
+            return after is None or components >= after[:len(components)]
+
+        def walk(components):
+            fd = open_dir(self.root, list(components))
+            try:
+                names = sorted(os.listdir(fd))
+                entries = []
+                for name in names:
+                    try:
+                        entries.append((name, os.stat(name, dir_fd=fd, follow_symlinks=False)))
+                    except FileNotFoundError:
+                        continue
+            finally:
+                os.close(fd)
+            for name, info in entries:
+                child = components + (name,)
+                if not wanted(child):
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    try:
+                        yield from walk(child)
+                    except (FileNotFoundError, InvalidPath):
+                        continue
+                elif stat.S_ISREG(info.st_mode):
+                    yield child
+
+        if prefix:
+            parent = open_dir(self.root, list(prefix[:-1]))
+            try:
+                info = os.stat(prefix[-1], dir_fd=parent, follow_symlinks=False)
+            finally:
+                os.close(parent)
+            if stat.S_ISLNK(info.st_mode):
+                raise InvalidPath('symlinks are not allowed')
+            if stat.S_ISREG(info.st_mode):
+                if wanted(prefix):
+                    yield prefix
+                return
+        yield from walk(prefix)
+
     def usage(self, _request):
         # The Scratch Space lives on its own persistent volume.
         stats = os.statvfs(self.root)
@@ -286,7 +333,6 @@ class FileService:
         """Search lines in path order. With `seconds`, stop when the slice ends and
         answer with what was found and `next`, where the following slice continues
         (#1168 decision 10). `after` is the `next` of an earlier slice."""
-        import bisect
         import codecs
         import time
         pattern = request['pattern']
@@ -306,13 +352,10 @@ class FileService:
         deadline = None if seconds is None else time.monotonic() + seconds
         expression = re.compile(pattern) if regex else None
         glob = request.get('glob')
-        # Sort by path components so a position stays meaningful when files
-        # appear or disappear between slices.
-        paths = sorted(tuple(parts(path)) for path, _fd, _name, info in self._walk(request.get('path') or '.')
-                       if stat.S_ISREG(info.st_mode) and not (glob and not fnmatch.fnmatch(path, glob)))
-        start = 0
-        if after is not None:
-            start = bisect.bisect_left(paths, after_key)
+        # Files come in path-component order, so a position stays meaningful
+        # when files appear or disappear between slices. The walk is lazy and
+        # skips what lies before `after`, so a slice starts at once.
+        paths = self._ordered_files(request.get('path') or '.', after_key if after is not None else None)
         matches = []
         truncated = False
         scanned = False
@@ -320,7 +363,9 @@ class FileService:
         def stopped(path, line):
             return {'matches': matches, 'truncated': True, 'next': {'path': path, 'line': line}}
 
-        for components in paths[start:]:
+        for components in paths:
+            if glob and not fnmatch.fnmatch('/'.join(components), glob):
+                continue
             path = '/'.join(components)
             skip = after['line'] if after is not None and components == after_key else 0
             if scanned and deadline is not None and time.monotonic() > deadline:
