@@ -316,8 +316,25 @@ impl ModelConfig {
 
 	/// Decode a persisted definition without changing the JSON that is pinned
 	/// into its digest. New definitions use the strict deserializer directly.
+	///
+	/// A Keyless model copied into a Run's Binding snapshot before registry/0083
+	/// still says `openrouter` without a grant. It is read as
+	/// `openai_compatible` without its OpenRouter-only keys, as the migration
+	/// rewrote the Registry copy, so a resumed Run sends a Keyless endpoint only
+	/// Chat Completions fields (#1169).
 	pub fn from_stored(mut value: Value) -> Result<Self> {
 		if let Some(fields) = value.as_object_mut() {
+			let absent = |key: &str| fields.get(key).is_none_or(Value::is_null);
+			if fields.get("provider").and_then(Value::as_str) == Some("openrouter")
+				&& absent("provider_credential")
+				&& absent("plan_connection")
+			{
+				fields.insert("provider".into(), Value::from(OPENAI_COMPATIBLE));
+				fields.remove("provider_route");
+				if fields.get("cache_mode").and_then(Value::as_str) == Some("explicit") {
+					fields.remove("cache_mode");
+				}
+			}
 			fields.remove("projection_versions");
 			if let Some(calibrations) = fields
 				.get_mut("estimate_diagnostics")

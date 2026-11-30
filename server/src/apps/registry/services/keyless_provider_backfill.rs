@@ -8,7 +8,8 @@
 //! `provider_route` and an explicit `cache_mode`, which registration now
 //! refuses on `openai_compatible`. Registered versions are rewritten in
 //! place, Marketplace copies included (as registry/0054 did), and so are
-//! pending registration requests.
+//! pending registration requests. Agents on a migrated model lose
+//! `prompt_cache: explicit`, which such a model can no longer serve.
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
 
 const DEPLOYMENT_SCOPE: &str = "SET LOCAL aidash.scope = 'deployment';\n";
@@ -67,11 +68,42 @@ fn rewrite(holder: &Holder, kind: &str, from: &[&str], config: String) -> String
 		.to_string(PostgresQueryBuilder)
 }
 
+/// Drops `prompt_cache: explicit` from Agents whose model is now Keyless: a
+/// Keyless model cannot declare `cache_mode` explicit, so such an Agent would
+/// be refused at admission and at every step (`require_prompt_cache`). The
+/// model rewrite runs first, and before 0083 no model said
+/// `openai_compatible`, so the models matched here are exactly the migrated
+/// Keyless ones. A model still waiting in a registration request is not
+/// looked up; that Agent is checked again when it is approved.
+fn agent_cache_reset(holder: &Holder) -> String {
+	let (table, column) = (holder.table, holder.column);
+	Query::update()
+		.table(Alias::new(table))
+		.value_expr(
+			Alias::new(column),
+			Expr::cust(format!(
+				"jsonb_set(\"{column}\", '{{config}}', (\"{column}\" -> 'config') - 'prompt_cache')"
+			)),
+		)
+		.and_where(Expr::cust(format!("{} = 'agent'", holder.kind)))
+		.and_where(Expr::cust(format!(
+			"\"{column}\" #>> '{{config,prompt_cache}}' = 'explicit'"
+		)))
+		.and_where(Expr::cust(format!(
+			"EXISTS (SELECT 1 FROM public.registry AS m WHERE m.tenant = \"{table}\".tenant \
+			 AND m.kind = 'model' AND m.id = \"{table}\".\"{column}\" #>> '{{config,model,id}}' \
+			 AND m.version = \"{table}\".\"{column}\" #>> '{{config,model,version}}' \
+			 AND m.metadata #>> '{{config,provider}}' = 'openai_compatible')"
+		)))
+		.to_string(PostgresQueryBuilder)
+}
+
 fn statements(
 	model_from: &[&str],
 	model_config: impl Fn(&str) -> String,
 	embedding_from: &[&str],
 	embedding_to: &str,
+	reset_agent_cache: bool,
 ) -> String {
 	let mut sql = String::new();
 	for holder in &HOLDERS {
@@ -91,6 +123,10 @@ fn statements(
 			),
 		] {
 			sql.push_str(&statement);
+			sql.push_str(";\n");
+		}
+		if reset_agent_cache {
+			sql.push_str(&agent_cache_reset(holder));
 			sql.push_str(";\n");
 		}
 		if holder.table == "registry" {
@@ -113,6 +149,7 @@ pub(crate) fn forward() -> String {
 		},
 		&["openrouter", "openai"],
 		"openai_compatible",
+		true,
 	)
 }
 
@@ -126,6 +163,7 @@ pub(crate) fn backward() -> String {
 		|column| format!("jsonb_set(\"{column}\" -> 'config', '{{provider}}', '\"openrouter\"')"),
 		&["openai_compatible"],
 		"openai",
+		false,
 	)
 }
 
@@ -134,7 +172,9 @@ mod tests {
 	#[test]
 	fn only_grant_less_definitions_change() {
 		let forward = super::forward();
-		assert_eq!(forward.matches("UPDATE").count(), 4);
+		assert_eq!(forward.matches("UPDATE").count(), 6);
+		assert_eq!(forward.matches("- 'prompt_cache'").count(), 2);
+		assert!(!super::backward().contains("prompt_cache"));
 		assert_eq!(forward.matches("provider_credential").count(), 4);
 		assert!(forward.contains("- 'provider_route'"));
 		assert!(forward.contains("IN ('openrouter', 'openai')"));

@@ -501,3 +501,33 @@ fn keyless_routes_never_take_cache_breakpoints() {
 	gpt.model_id = "openai/gpt-6".into();
 	assert!(!gpt.explicit_cache_only());
 }
+
+/// A Keyless model copied into a Binding snapshot before registry/0083 reads as
+/// `openai_compatible` without its OpenRouter-only keys; granted models keep
+/// their provider (#1169).
+#[test]
+fn stored_keyless_openrouter_models_read_as_openai_compatible() {
+	let stored = |grant: Option<(&str, &str)>| {
+		let mut value = json!({
+			"provider": "openrouter",
+			"model_id": "anthropic/claude-fixture",
+			"endpoint": "https://example.com/v1",
+			"context_window": 128000,
+			"modalities": ["text"],
+			"cache_mode": "explicit",
+			"cost": {},
+		});
+		match grant {
+			Some((key, slot)) => value[key] = json!(slot),
+			// Removed before decoding, so its shape is never checked.
+			None => value["provider_route"] = json!({"legacy": true}),
+		}
+		value
+	};
+	let keyless = ModelConfig::from_stored(stored(None)).unwrap();
+	assert_eq!(keyless.provider, OPENAI_COMPATIBLE);
+	assert!(!keyless.is_openrouter());
+	assert!(!keyless.accepts_cache_breakpoints());
+	let granted = ModelConfig::from_stored(stored(Some(("provider_credential", "openrouter"))));
+	assert_eq!(granted.unwrap().provider, "openrouter");
+}
