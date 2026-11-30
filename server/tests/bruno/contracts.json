@@ -45609,7 +45609,7 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"],
-                "description": "`[deployment] scratch_capacity_bytes`, used when no row sets a Scratch Space ceiling."
+                "description": "`[deployment] scratch_capacity_bytes`, used when no row sets a Scratch\nSpace ceiling."
               }
             },
             "required": [
@@ -45757,7 +45757,6 @@
     "name": "capacity-limits-tenant-remove",
     "path": "/api/capacity-limits/tenants/{tenant}",
     "query_parameters": [],
-    "responses": {},
     "source": "server/src/apps/execution/capabilities/views/capacity.rs",
     "uuid_parameters": []
   },
@@ -50497,7 +50496,8 @@
               "capacity_bytes": {
                 "format": "uint64",
                 "minimum": 0,
-                "type": "integer"
+                "type": ["integer", "null"],
+                "description": "The largest capacity a Tenant may set; `None` is no ceiling (#1168\ndecision 4). It is checked when settings change and never shrinks a\nvolume that exists."
               },
               "cpu_millis": {
                 "format": "uint32",
