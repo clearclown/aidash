@@ -44,6 +44,21 @@ pub trait SelectedMediaScope: Send {
 	) -> Result<(String, String, Vec<u8>)> {
 		Err(crate::Error::Forbidden)
 	}
+	/// Whether this Run may see a page of a Reference Document of `source`:
+	/// only Runs of that Agent version read its Reference Documents.
+	async fn reference_document_readable(
+		&mut self,
+		_source: &aidash_domain::media::ReferenceDocumentSource,
+	) -> Result<bool> {
+		Ok(false)
+	}
+	/// The PNG of a page a `file_read` drew (#1168 decision 8), by its digest.
+	async fn page_image(
+		&mut self,
+		_selection: &aidash_domain::media::PageImageSelection,
+	) -> Result<Vec<u8>> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn read(&mut self, file: Uuid) -> Result<Vec<u8>>;
 	/// Resolve a Thread Attachment under current message authority, or None if deleted.
 	async fn thread_attachment(

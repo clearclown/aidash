@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -32,6 +33,23 @@ from execution_pod import (ExecutionPodController, ExecutionPodError, preview_in
                            v2_network_policy, v2_preview_ingress)
 
 TERMINAL = {"completed", "cancelled", "failed", "uncertain"}
+# A document operation's time follows its work (#1168 decision 6): this start-up
+# allowance plus PAGE_SECONDS per page, slide or sheet it declares. The
+# allowance covers opening the document and reading its outline, after the
+# sandbox has started (START_LIMIT_SECONDS bounds that separately). The server
+# computes the same value from the counted pages; see aidash-domain's
+# capabilities::extraction.
+DOCUMENT_START_SECONDS = 120
+PAGE_SECONDS = 30
+DOCUMENT_COMMAND = re.compile(r"python -I /opt/aidash/(extract\.py( --count| [1-9][0-9]*)?|render\.py [1-9][0-9]*)")
+# Staged originals live on the Runner's state volume and in a disk-backed
+# sandbox volume, never in memory; a stage that would pass this share of that
+# volume is refused by name, like an Execution Pod command (runner_disk_full).
+RUNNER_DISK_LIMIT_PERCENT = 90
+# A declared output is one file directly under /work.
+OUTPUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# The collector returns at most this much of a file per read.
+OUTPUT_PART = 4194304
 # The sandbox image's runner/probe.py must emit exactly this evidence contract.
 PROBE_PROTOCOL = "aidash-admission-probe/2"
 ALLOCATION_OBSERVATION_ATTEMPTS = 5
@@ -254,6 +272,8 @@ class Runner(AllocationJournal):
         for path in self.operation_files():
             try:
                 record = json.loads(path.read_bytes())
+                if self.release_collected(record):
+                    continue
                 if record.get('startup_cleanup_pending'):
                     self.cleanup_failed_start(record)
                     continue
@@ -511,7 +531,8 @@ class Runner(AllocationJournal):
         if not self.proven and not admission_probe:
             raise Rejected(503, "runner isolation is not proven; new work is refused")
         kind = request.get("kind")
-        optional = {"session_id", "usage_tenant"} | ({"runner_instance"} if kind == "journal" else set())
+        optional = ({"session_id", "usage_tenant"} | ({"runner_instance"} if kind == "journal" else set())
+                    | ({"outputs", "work_units", "release_on_ack"} if kind == "shell" else set()))
         if set(request) - optional != {"operation_id", "area_id", "epoch", "digest", "kind", "code", "seconds", "files"}:
             raise Rejected(400, "invalid runner contract")
         if not admission_probe and (not isinstance(request.get("usage_tenant"), str) or not request["usage_tenant"] or len(request["usage_tenant"].encode()) > 255):
@@ -525,11 +546,28 @@ class Runner(AllocationJournal):
             raise Rejected(400, "invalid command kind")
         if len(request["code"].encode()) > self.config.get("limits", {}).get("command_bytes", 65536):
             raise Rejected(400, "command byte limit")
+        # A shell operation may name files it writes under /work for the caller
+        # to fetch in parts after it ends: extracted text and page images (#1168).
+        outputs = request.get("outputs", [])
+        if (not isinstance(outputs, list) or len(outputs) > 4 or len(set(outputs)) != len(outputs)
+                or not all(isinstance(name, str) and OUTPUT_NAME.fullmatch(name) for name in outputs)):
+            raise Rejected(400, "invalid output names")
         if not isinstance(request["epoch"], int) or request["epoch"] < 1:
             raise Rejected(400, "invalid epoch")
         maximum = self.config["maximum_seconds"]
+        units = request.get("work_units")
+        if units is not None:
+            # Only the fixed extractor and renderer over one staged document may
+            # ask for time by their pages; any other command keeps the maximum.
+            if (type(units) is not int or units < 0 or not DOCUMENT_COMMAND.fullmatch(request["code"])
+                    or [f.get("scope") for f in request["files"]] != ["references"]):
+                raise Rejected(400, "invalid work units")
+            # A document operation is allowed the time its declared work needs.
+            maximum = max(maximum, DOCUMENT_START_SECONDS + units * PAGE_SECONDS)
         if not isinstance(request["seconds"], int) or not 1 <= request["seconds"] <= maximum:
             raise Rejected(400, "operation time limit")
+        if request.get("release_on_ack", False) is not True and "release_on_ack" in request:
+            raise Rejected(400, "invalid release flag")
         session = None
         if request["kind"] == "journal":
             if not self.config.get("node_guard"):
@@ -547,6 +585,7 @@ class Runner(AllocationJournal):
             raise Rejected(400, "Journal Query requires one journal input")
         size = 0
         mounted = 0
+        staged = 0
         identities = set()
         for file in request["files"]:
             if set(file) != {"file_id", "path", "scope", "size", "digest"}:
@@ -557,11 +596,17 @@ class Runner(AllocationJournal):
                     or not re.fullmatch(r"[0-9a-f]{64}", file["digest"])):
                 raise Rejected(400, "invalid input manifest")
             identities.add(file["file_id"])
+            if file["scope"] == "references":
+                # A document is staged on disk, not in the memory-backed area.
+                staged += file["size"]
+                continue
             size += file["size"]
             if file["scope"] != "working":
                 mounted += file["size"]
         if size > self.config["working_bytes"]:
             raise Rejected(413, "working quota")
+        if staged:
+            self.require_disk(staged)
         if self.config["working_bytes"] - mounted <= 0:
             raise Rejected(413, "working quota has no writable space")
         # The transport digest binds the complete request independently of the
@@ -600,7 +645,8 @@ class Runner(AllocationJournal):
                       "digest": request["digest"], "wire_digest": wire_digest, "status": "awaiting_files" if request["files"] and (not session or kind == "journal") else "accepted",
                       "request": request, "created_at": time.time(), "cancel_requested": False,
                       "termination_confirmed": False, "stdout": "", "truncated": False,
-                      "files": [], "error": None, "executed": False}
+                      "files": [], "error": None, "executed": False,
+                      "release_on_ack": request.get("release_on_ack") is True}
             # Only verify_isolation sets this; no request field can claim it.
             if admission_probe:
                 record["admission_probe"] = True
@@ -618,6 +664,15 @@ class Runner(AllocationJournal):
             if not request["files"] or (session and kind != "journal"):
                 self.start(operation)
             return self.public(record)
+
+    def require_disk(self, incoming):
+        """Refuse staging that would pass RUNNER_DISK_LIMIT_PERCENT of the volume
+        holding the Runner's state, naming the volume and its usage."""
+        disk = shutil.disk_usage(self.root)
+        if (disk.used + incoming) * 100 > RUNNER_DISK_LIMIT_PERCENT * disk.total:
+            percent = (disk.used + incoming) * 100 / disk.total
+            raise Rejected(507, f"runner_disk_full: the Runner state volume {self.root} would be "
+                                f"{percent:.2f}% used (limit {RUNNER_DISK_LIMIT_PERCENT}%)")
 
     def input_chunk(self, operation, file_id, offset, data):
         file_id = identity(file_id)
@@ -718,8 +773,39 @@ class Runner(AllocationJournal):
                     for path in directory.iterdir():
                         path.unlink()
                     directory.rmdir()
+            public = self.public(record)
+            self.release_collected(record)
             sync_directory(self.root)
-            return self.public(record)
+            return public
+
+    def drop_inputs(self, operation):
+        directory = self.root / (operation + ".inputs")
+        if directory.exists():
+            for path in directory.iterdir():
+                path.unlink()
+            directory.rmdir()
+
+    def release_collected(self, record):
+        """Remove a one-shot operation's record and area files once its result
+        was collected and its sandbox's allocation is closed. Until then the
+        allocation journal may still read the record; the periodic sweep
+        retries."""
+        if not (record.get('release_on_ack') and record.get('acknowledged')):
+            return False
+        uid = record.get('pod_uid')
+        allocation = self.allocations / (identity(uid) + '.json') if uid else None
+        # The allocation journal reads the record until its usage receipt was
+        # acknowledged; allocation files themselves are kept.
+        if allocation and allocation.exists() and not json.loads(allocation.read_bytes()).get('acknowledged'):
+            return False
+        operation = record['operation_id']
+        with self.lock:
+            area_path = self.root / f"area-{record['area_id']}.json"
+            if area_path.exists() and json.loads(area_path.read_bytes()).get('operation_id') == operation:
+                area_path.unlink()
+            self.path(operation).unlink(missing_ok=True)
+            self.aggregate.unsettled.discard(operation)
+        return True
 
     def start(self, operation):
         with self.lock:
@@ -736,7 +822,9 @@ class Runner(AllocationJournal):
         return "operation-" + operation
 
     def writable_bytes(self, record):
-        mounted = sum(file["size"] for file in record["request"]["files"] if file["scope"] != "working")
+        # References sit on a disk-backed volume; only received files share the
+        # memory-backed working allowance.
+        mounted = sum(file["size"] for file in record["request"]["files"] if file["scope"] == "received")
         remaining = self.config["working_bytes"] - mounted
         if remaining <= 0:
             raise Rejected(413, "working quota has no writable space")
@@ -785,9 +873,15 @@ class Runner(AllocationJournal):
         collector = container("collector", ["python", "-I", "/opt/aidash/collector.py", "serve"], "250m", "256Mi", collector_mounts)
         collector["env"].append({"name": "AIDASH_OUTPUT_BYTES", "value": str(profile["output_bytes"])})
         volumes = [{"name": name, "emptyDir": {"medium": "Memory", "sizeLimit": str(size)}} for name, size in (
-            ("work", self.writable_bytes(record)), ("references", profile["working_bytes"]),
+            ("work", self.writable_bytes(record)),
             ("received", profile["working_bytes"]), ("request", 1048576),
             ("temp", profile["temporary_bytes"]), ("control-temp", profile["output_bytes"] * 4 + 1048576))]
+        # A staged document is read from node disk, so a book never counts
+        # against the sandbox's memory (#1168).
+        references = sum(file["size"] for file in record["request"]["files"] if file["scope"] == "references")
+        # Filesystem blocks round a file up; 1/64 and 1 MiB of slack keep the
+        # staged copy from tripping its own limit.
+        volumes.insert(1, {"name": "references", "emptyDir": {"sizeLimit": str(references + references // 64 + 1048576)}})
         if record["request"]["kind"] == "journal":
             volumes.append({"name": "journal", "emptyDir": {"medium": "Memory", "sizeLimit": str(2 * profile["working_bytes"])}})
         labels = {"aidash-sandbox": "true", "aidash-area": record["area_id"]}
@@ -839,9 +933,9 @@ class Runner(AllocationJournal):
         # Leave evidence unchanged; the next poll can try the provider again.
         return pod
 
-    def exec_collector(self, operation, action, data=None, timeout=45):
+    def exec_collector(self, operation, action, data=None, timeout=45, check=True):
         return self.kube(["exec", "-i", self.pod_name(operation), "-c", "collector", "--",
-                          "python", "-I", "/opt/aidash/collector.py", *action], data=data, timeout=timeout)
+                          "python", "-I", "/opt/aidash/collector.py", *action], data=data, timeout=timeout, check=check)
 
     @staticmethod
     def file_identity(files):
@@ -1250,6 +1344,45 @@ class Runner(AllocationJournal):
         if not memory_live:
             self.close_allocation(record)
 
+    def harvest_outputs(self, record):
+        """Copy the files a shell operation declared from its stopped sandbox,
+        in parts, before Kubernetes resources are collected. A file the command
+        did not write is left out; the caller reads its own summary to tell."""
+        operation = record["operation_id"]
+        names = record["request"].get("outputs", [])
+        if not names:
+            return []
+        directory = self.root / (operation + ".files")
+        directory.mkdir(exist_ok=True, mode=0o700)
+        harvested = []
+        for name in names:
+            partial = directory / (name + ".partial")
+            digest = hashlib.sha256()
+            size = 0
+            with partial.open("wb") as output:
+                while True:
+                    result = self.exec_collector(operation, ["read", name, str(size)], timeout=120, check=False)
+                    if result.returncode:
+                        break
+                    data = result.stdout
+                    output.write(data)
+                    digest.update(data)
+                    size += len(data)
+                    if len(data) < OUTPUT_PART:
+                        break
+                output.flush()
+                os.fsync(output.fileno())
+            if result.returncode and size == 0:
+                partial.unlink()
+                continue
+            if result.returncode:
+                raise RuntimeError("declared output changed while it was read")
+            object_id = digest.hexdigest()
+            partial.replace(directory / object_id)
+            harvested.append({"path": name, "size": size, "object_id": object_id, "digest": object_id})
+        sync_directory(directory)
+        return harvested
+
     def recover_stopped_shell(self, record):
         # Collector RPCs can fail before the Sentry's death becomes observable.
         # Wait for exact-bound physical stop evidence; never replay the command
@@ -1506,6 +1639,7 @@ class Runner(AllocationJournal):
                     break
                 captured = json.loads(self.exec_collector(operation, ["logs", str(self.config["output_bytes"]), "final"]).stdout)
                 self.update(operation, stdout=captured['stdout'], truncated=captured['truncated'], output_fetched_at=time.time())
+                outputs = self.harvest_outputs(self.get(operation))
                 diagnostic = None
                 if terminal["exitCode"] != 0 and not captured["stdout"]:
                     log = self.kube(["logs", self.pod_name(operation), "-c", "execution", "--limit-bytes=16384"]).stdout.decode(errors="replace")
@@ -1515,8 +1649,11 @@ class Runner(AllocationJournal):
                 self.update(operation, status="cancelled" if current["cancel_requested"] else
                             ("completed" if terminal["exitCode"] == 0 else "failed"),
                             output_harvested=True, finished_at=time.time(), stdout=captured["stdout"],
-                            truncated=captured["truncated"], files=[], error=diagnostic,
+                            truncated=captured["truncated"], files=outputs, error=diagnostic,
                             deadline_expired=captured.get("deadline_expired"))
+                # The staged inputs are no longer needed once the command ended;
+                # removing them now frees the state volume while outputs wait.
+                self.drop_inputs(operation)
                 self.allocation_harvested(self.get(operation))
                 # Retain the terminal journal and files before collecting Kubernetes resources.
                 self.close_allocation(self.get(operation))

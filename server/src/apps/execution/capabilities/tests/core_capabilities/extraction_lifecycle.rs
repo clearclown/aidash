@@ -224,7 +224,7 @@ fn extraction_lifecycle_fixture(
 			operation,
 			original_file,
 			expected: if case == "truncated" {
-				"output_limit"
+				"extraction_failed"
 			} else if disabled {
 				"admission_disabled"
 			} else {

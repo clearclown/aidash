@@ -15,7 +15,10 @@ import { Field, useI18n } from "../ui";
 import { apiFetch } from "../transport";
 import { post, saveFile } from "./client";
 import { hashUpload, uploadChunks } from "./multipart";
-import { pagesWithoutTextNotice } from "./reference-folder-model";
+import {
+  pagesWithoutTextNotice,
+  skippedPagesNotice,
+} from "./reference-folder-model";
 export type ReferenceBinding = {
   reference_id: string;
   digest: string;
@@ -67,6 +70,8 @@ type Reference = Omit<ReferenceBinding, "path"> & {
   uploaded_bytes: number;
   extraction_state?: string;
   pages_without_text?: number[];
+  skipped_pages?: number[];
+  extraction_reason?: string | null;
   page_count?: number | null;
 };
 export function OriginalReferences({
@@ -199,6 +204,12 @@ export function OriginalReferences({
               {pagesWithoutTextNotice(r.pages_without_text, r.page_count, ja)}
             </Hint>
           )}
+          {r.extraction_reason && (
+            <Hint role="status">{r.extraction_reason}</Hint>
+          )}
+          {skippedPagesNotice(r.skipped_pages, ja) && (
+            <Hint role="status">{skippedPagesNotice(r.skipped_pages, ja)}</Hint>
+          )}
           <Facts
             items={[
               ["ID", r.reference_id, true],
@@ -219,7 +230,7 @@ export function OriginalReferences({
                 <Button
                   variant="outline"
                   type="button"
-                  disabled={r.state !== "ready" || attached.length >= 256}
+                  disabled={r.state !== "ready"}
                   onClick={() =>
                     onAttach({
                       reference_id: r.reference_id,

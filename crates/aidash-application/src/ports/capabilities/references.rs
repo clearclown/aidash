@@ -5,18 +5,11 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
+/// What the Runner and the Deployment allow a Reference upload and its
+/// extraction. A Reference file itself has no size, page, text or count cap:
+/// the Tenant's storage bounds it (#1168 decision 5).
 pub struct Limits {
 	pub admission: bool,
-	pub reference_bytes: u64,
-	pub reference_files: usize,
-	/// The whole Reference set of one Agent version.
-	pub reference_text_bytes: usize,
-	/// The extraction of one PDF or Excel file.
-	pub reference_file_text_bytes: usize,
-	pub reference_pages: usize,
-	pub working_bytes: u64,
-	pub output_bytes: u64,
-	pub operation_seconds: u64,
 	pub staging_seconds: u64,
 	pub runner_image: Option<String>,
 }
@@ -45,7 +38,12 @@ pub trait ReferenceScope: Send {
 	async fn put(&mut self, kind: &str, bytes: &[u8]) -> Result<(Uuid, String)>;
 	async fn read(&mut self, file: &MountedFile) -> Result<Vec<u8>>;
 	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>>;
-	async fn begin_original(&mut self, size: u64) -> Result<()>;
+	/// Start writing one stored object of `kind` and exactly `size` bytes, in
+	/// parts; `write_original` and `finish_original` then write and seal it.
+	async fn begin_object(&mut self, kind: &str, size: u64) -> Result<()>;
+	async fn begin_original(&mut self, size: u64) -> Result<()> {
+		self.begin_object("reference_original", size).await
+	}
 	async fn write_original(&mut self, bytes: &[u8]) -> Result<()>;
 	async fn finish_original(&mut self, digest: &str) -> Result<(Uuid, String)>;
 	async fn verified_health(&mut self) -> Result<Value>;

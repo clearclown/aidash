@@ -108,13 +108,15 @@ impl ReclamationRepository for Repository<'_> {
 let ids: Vec<Uuid> = {
 			let query_bind_1 = after;
 			crate::database::native::query_scalar(&Query::select().column(Alias::new("id")).from(Alias::new("core_records"))
-            .and_where(Expr::col(Alias::new("kind")).is_in(["transfer_in", "transfer_out", "reference"]))
+            .and_where(Expr::col(Alias::new("kind")).is_in(["transfer_in", "transfer_out", "reference", "page_images"]))
             .and_where(Expr::cust("COALESCE(data->>'objects_released','false') <> 'true'"))
             .and_where(Expr::col(Alias::new("data")).binary(reinhardt::query::BinOper::PgOperator(reinhardt::query::types::PgBinOper::Contains), Expr::value(serde_json::json!({"receipt_retained": true}))).not())
             .and_where(Condition::any()
                 .add(Expr::cust("kind = 'transfer_out' AND (state IN ('delivered','blocked') OR expires_at <= CURRENT_TIMESTAMP)"))
                 .add(Expr::cust("kind = 'transfer_in' AND (state = 'committed' OR expires_at <= CURRENT_TIMESTAMP)"))
-                .add(Expr::cust("kind = 'reference' AND (state = 'revoked' OR expires_at <= CURRENT_TIMESTAMP OR (state IN ('ready','extracting') AND jsonb_array_length(data->'chunks') > 0))")))
+                .add(Expr::cust("kind = 'reference' AND (state = 'revoked' OR expires_at <= CURRENT_TIMESTAMP OR (state IN ('ready','extracting') AND jsonb_array_length(data->'chunks') > 0))"))
+                // A cached page image is removed once it has gone unused for the Deployment's recovery window.
+                .add(Expr::cust("kind = 'page_images' AND state = 'ready' AND expires_at <= CURRENT_TIMESTAMP")))
             .and_where(Expr::col(Alias::new("id")).gt(Expr::value(query_bind_1.to_owned())))
             .order_by(Alias::new("id"), reinhardt::query::Order::Asc)
             .limit(8).to_string(PostgresQueryBuilder)).scalar_all(self.store.pool.in_scope(&MAINTENANCE)).await?

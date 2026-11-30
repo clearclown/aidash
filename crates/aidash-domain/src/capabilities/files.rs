@@ -26,6 +26,9 @@ pub enum Representation {
 	Text,
 	Metadata,
 	ModelInput,
+	/// One page of a PDF, drawn at 150 dpi on the Runner and sent to the model
+	/// as an image in the next inference (#1168 decision 8).
+	PageImage,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +38,9 @@ pub struct FileRead {
 	pub offset: Option<usize>,
 	pub max_bytes: Option<usize>,
 	pub expected_digest: Option<String>,
+	/// The page a `page_image` read draws, counted from 1.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub page: Option<u32>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,6 +78,10 @@ pub struct ScratchRead {
 	pub expected_digest: Option<String>,
 	pub offset: Option<u64>,
 	pub max_bytes: Option<usize>,
+	/// Accepted so a `page_image` read of a Scratch Space path is refused by
+	/// name rather than as an unknown field.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub page: Option<u32>,
 }
 /// A `file_search` of the Run's Scratch Space (#745). `path` narrows it to a
 /// directory or file and `glob` to matching paths.

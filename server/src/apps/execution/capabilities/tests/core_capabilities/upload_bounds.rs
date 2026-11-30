@@ -104,7 +104,7 @@ async fn reference_names_cannot_create_dot_segment_mounts(
 	let c = Box::pin(capability_fixture).await;
 	let (status, rejected) = request(&c.app, &c.token, "POST", "/api/references/uploads", json!({"idempotency_key":Uuid::new_v4(),"name":name,"media_type":"text/plain","size":1,"digest":aidash_server::capabilities::objects::digest(b"x")})).await;
 	assert_eq!(status, 400, "{rejected}");
-	assert_eq!(rejected["error"]["code"], "REFERENCE_UPLOAD_LIMIT");
+	assert_eq!(rejected["error"]["code"], "INVALID_REFERENCE_UPLOAD");
 	c.close().await;
 }
 

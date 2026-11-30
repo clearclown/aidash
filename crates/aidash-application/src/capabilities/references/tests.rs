@@ -6,11 +6,11 @@ use std::sync::Mutex;
 #[test]
 fn a_path_a_source_would_refuse_is_not_reported_as_added() {
 	assert_eq!(
-		prepare_batch_file("plan/api.md.extracted.txt", "aGk=", 1024),
+		prepare_batch_file("plan/api.md.extracted.txt", "aGk="),
 		Err("INVALID_PATH")
 	);
 	assert_eq!(
-		prepare_batch_file("plan/api.md", "aGk=", 1024),
+		prepare_batch_file("plan/api.md", "aGk="),
 		Ok(b"hi".to_vec())
 	);
 }
@@ -150,7 +150,7 @@ impl ReferenceScope for One {
 	async fn read_chunk(&mut self, _: &FileEntry, _: u64) -> Result<Vec<u8>> {
 		unreachable!()
 	}
-	async fn begin_original(&mut self, _: u64) -> Result<()> {
+	async fn begin_object(&mut self, _: &str, _: u64) -> Result<()> {
 		unreachable!()
 	}
 	async fn write_original(&mut self, _: &[u8]) -> Result<()> {

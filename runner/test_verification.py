@@ -541,6 +541,102 @@ class VerificationTest(unittest.TestCase):
         runner.close_allocation = Mock()
         return runner
 
+    def test_a_shell_operation_may_declare_files_to_fetch_after_it_ends(self):
+        with tempfile.TemporaryDirectory() as root:
+            runner = self.runner(root)
+            runner.kube_json = Mock(side_effect=Admitted)
+            with self.assertRaises(Admitted):
+                runner.accept(dict(request("shell"), outputs=["extracted.txt"]))
+            for outputs in (["../escape"], ["a/b"], ["x"] * 2, ["a", "b", "c", "d", "e"], "extracted.txt"):
+                with self.subTest(outputs=outputs), self.assertRaisesRegex(Rejected, "invalid output names"):
+                    runner.accept(dict(request("shell"), outputs=outputs))
+            with self.assertRaisesRegex(Rejected, "invalid runner contract"):
+                runner.accept(dict(request("journal"), outputs=["extracted.txt"]))
+
+    def test_declared_outputs_are_copied_in_parts_and_served_after_the_end(self):
+        with tempfile.TemporaryDirectory() as root:
+            runner = self.runner(root)
+            operation = str(uuid.uuid4())
+            body = b"x" * 4194304 + b"tail"
+            parts = {("extracted.txt", "0"): body[:4194304], ("extracted.txt", "4194304"): body[4194304:]}
+
+            def collector(_, action, **_kwargs):
+                key = (action[1], action[2])
+                return Mock(returncode=0, stdout=parts[key]) if key in parts else Mock(returncode=1, stdout=b"")
+
+            runner.exec_collector = Mock(side_effect=collector)
+            record = {"operation_id": operation, "status": "completed",
+                      "request": dict(request("shell"), outputs=["extracted.txt", "missing.png"])}
+            files = runner.harvest_outputs(record)
+            digest = hashlib.sha256(body).hexdigest()
+            self.assertEqual(files, [{"path": "extracted.txt", "size": len(body), "object_id": digest, "digest": digest}])
+            runner.get = Mock(return_value=dict(record, files=files))
+            served = runner.output_chunk(operation, digest, 4194304)
+            self.assertEqual(base64.b64decode(served["data"]), b"tail")
+            self.assertEqual(served["size"], len(body))
+
+    def test_a_document_operation_gets_the_time_its_pages_need(self):
+        with tempfile.TemporaryDirectory() as root:
+            runner = self.runner(root)
+            runner.kube_json = Mock(side_effect=Admitted)
+            book = {"file_id": str(uuid.uuid4()), "path": "original", "scope": "references",
+                    "size": 10, "digest": "a" * 64}
+            extract = dict(request("shell"), code="python -I /opt/aidash/extract.py 18990", files=[book])
+            # 630 pages need 120 + 630 x 30 s, far past the Runner's 600 s.
+            with patch("control.shutil.disk_usage", return_value=Mock(total=100, used=0)):
+                with self.assertRaises(Admitted):
+                    runner.accept(dict(extract, work_units=630, seconds=120 + 630 * 30))
+                with self.assertRaisesRegex(Rejected, "operation time limit"):
+                    runner.accept(dict(extract, work_units=630, seconds=120 + 630 * 30 + 1))
+            # Any other command keeps the Runner's maximum.
+            with self.assertRaisesRegex(Rejected, "invalid work units"):
+                runner.accept(dict(request("shell"), files=[book], work_units=630, seconds=120 + 630 * 30))
+            with self.assertRaisesRegex(Rejected, "operation time limit"):
+                runner.accept(dict(request("shell"), seconds=601))
+
+    def test_a_staged_document_needs_room_on_the_state_volume_not_in_memory(self):
+        with tempfile.TemporaryDirectory() as root:
+            runner = self.runner(root)
+            runner.kube_json = Mock(side_effect=Admitted)
+            book = {"file_id": str(uuid.uuid4()), "path": "original", "scope": "references",
+                    "size": 2 << 30, "digest": "a" * 64}
+            usage = Mock(total=100 << 30, used=10 << 30)
+            with patch("control.shutil.disk_usage", return_value=usage), self.assertRaises(Admitted):
+                # A 2 GiB book passes a 1 MiB working allowance: it is staged on disk.
+                runner.accept(dict(request("shell"), files=[book]))
+            usage = Mock(total=100 << 30, used=89 << 30)
+            with patch("control.shutil.disk_usage", return_value=usage), \
+                    self.assertRaisesRegex(Rejected, "runner_disk_full: the Runner state volume .* would be 91.00% used"):
+                runner.accept(dict(request("shell"), files=[book]))
+            record = {"operation_id": str(uuid.uuid4()), "area_id": str(uuid.uuid4()), "epoch": 1,
+                      "wire_digest": "w", "request": dict(request("shell"), files=[book])}
+            runner.config.update(image="image", cpu=1, memory_bytes=1 << 30, temporary_bytes=1 << 20,
+                                 output_bytes=1 << 20, runtime_class="gvisor")
+            volumes = {v["name"]: v["emptyDir"] for v in runner.manifest(record)["spec"]["volumes"]}
+            self.assertEqual(volumes["references"], {"sizeLimit": str((2 << 30) + (2 << 30) // 64 + (1 << 20))})
+            self.assertEqual(volumes["work"]["medium"], "Memory")
+
+    def test_a_one_shot_operation_leaves_nothing_once_collected_and_released(self):
+        with tempfile.TemporaryDirectory() as root:
+            runner = self.runner(root)
+            runner.allocations = Path(root) / "allocations"
+            runner.allocations.mkdir()
+            runner.aggregate = Mock(unsettled=set())
+            operation, area = str(uuid.uuid4()), str(uuid.uuid4())
+            uid = str(uuid.uuid4())
+            record = {"operation_id": operation, "area_id": area, "acknowledged": True,
+                      "release_on_ack": True, "pod_uid": uid}
+            save(runner.path(operation), record)
+            save(Path(root) / f"area-{area}.json", {"epoch": 1, "operation_id": operation})
+            (runner.allocations / f"{uid}.json").write_text('{"acknowledged": false}')
+            self.assertFalse(runner.release_collected(record))
+            (runner.allocations / f"{uid}.json").write_text('{"acknowledged": true}')
+            self.assertTrue(runner.release_collected(record))
+            self.assertFalse(runner.path(operation).exists())
+            self.assertFalse((Path(root) / f"area-{area}.json").exists())
+            kept = dict(record, operation_id=str(uuid.uuid4()), release_on_ack=False)
+            self.assertFalse(runner.release_collected(kept))
+
     def test_only_known_command_kinds_are_accepted(self):
         with tempfile.TemporaryDirectory() as root:
             runner = self.runner(root)
@@ -1210,6 +1306,23 @@ class StartStampTest(unittest.TestCase):
                 contextlib.redirect_stdout(stdout):
             collector.hydrate()
         return json.loads(stdout.getvalue())
+
+    def test_a_staged_document_larger_than_the_working_allowance_hydrates(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            data = b"%PDF-" + b"x" * 4096
+            (root / "original").write_bytes(data)
+            original = {"file_id": str(uuid.uuid4()), "path": "original", "scope": "references",
+                        "size": len(data), "digest": hashlib.sha256(data).hexdigest()}
+            incoming = {"digest": "d", "kind": "shell", "code": "python -I /opt/aidash/extract.py 150",
+                        "processes": 16, "files": [original], "working_bytes": 1024, "seconds": 180}
+            self.assertTrue(self.hydrate(root, incoming)["accepted"])
+            (root / "request.json").unlink()
+            (root / "work").mkdir()
+            (root / "work" / "big").write_bytes(data)
+            working = dict(original, path="big", scope="working")
+            with self.assertRaisesRegex(ValueError, "file integrity or quota"):
+                self.hydrate(root, dict(incoming, files=[working]))
 
     def test_a_repeated_hydrate_returns_the_original_start(self):
         with tempfile.TemporaryDirectory() as root:

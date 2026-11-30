@@ -1244,6 +1244,8 @@
   "drivePreview": "Preview",
   "driveDownload": "Download",
   "driveTrash": "Trash",
+  "driveIndexWaiting": "Not indexed yet",
+  "driveIndexNotIndexed": "Not indexed",
   "driveMore": "Next files",
   "driveRestore": "Restore",
   "driveIndexEstimate": "Estimated indexing cost for version",

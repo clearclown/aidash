@@ -138,7 +138,9 @@ impl From<Reference> for NativeReference {
 			original: value.original.map(Into::into),
 			extraction: value.extraction.map(Into::into),
 			extraction_state: value.extraction_state,
+			extraction_reason: value.extraction_reason,
 			pages_without_text: value.pages_without_text,
+			skipped_pages: value.skipped_pages,
 			page_count: value.page_count,
 		}
 	}
@@ -316,14 +318,6 @@ impl ReferenceScope for Scope<'_> {
 		let profile = &self.store.ok_or_else(missing)?.capabilities.0;
 		Ok(Limits {
 			admission: profile.admission,
-			reference_bytes: profile.limits.reference_bytes,
-			reference_files: profile.limits.reference_files,
-			reference_text_bytes: profile.limits.reference_text_bytes,
-			reference_file_text_bytes: profile.limits.reference_file_text_bytes,
-			reference_pages: profile.limits.reference_pages,
-			working_bytes: profile.working_bytes,
-			output_bytes: profile.output_bytes,
-			operation_seconds: profile.operation_seconds,
 			staging_seconds: profile.staging_seconds,
 			runner_image: profile.runner.as_ref().map(|runner| runner.image.clone()),
 		})
@@ -427,12 +421,12 @@ impl ReferenceScope for Scope<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn begin_original(&mut self, size: u64) -> Result<()> {
+	async fn begin_object(&mut self, kind: &str, size: u64) -> Result<()> {
 		self.pending = Some(
 			self.store
 				.ok_or_else(missing)?
 				.capabilities
-				.begin_object(self.authority.get_mut(), None, "reference_original", size)
+				.begin_object(self.authority.get_mut(), None, kind, size)
 				.await?,
 		);
 		Ok(())

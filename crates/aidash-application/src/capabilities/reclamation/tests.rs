@@ -407,3 +407,38 @@ async fn sweep_marks_expired_preview_tickets_and_sessions(
 		"the periodic sweep removes expired Preview tickets and sessions"
 	);
 }
+
+fn page_images(repository: &Repository) {
+	let mut state = repository.0.lock().unwrap();
+	state.record.kind = "page_images".into();
+	state.record.state = "ready".into();
+	state.record.data = json!({"source":"b".repeat(64),"images":{"3@150":file()}});
+	state.kind = "page_image".into();
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_unused_page_image_cache_releases_its_images_once_expired(repository: Repository) {
+	page_images(&repository);
+	reclaim(&repository, Uuid::from_u128(1)).await.unwrap();
+	let state = repository.0.lock().unwrap();
+	assert_eq!(state.record.state, "expired");
+	assert_eq!(state.record.data["images"], json!({}));
+	assert_eq!(state.record.data["objects_released"], true);
+	assert!(state.record.expires_at.is_none());
+	assert_eq!(
+		state.calls,
+		vec!["lock-record", "object-kind", "erase", "update", "commit"]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_page_image_cache_in_use_keeps_its_images(repository: Repository) {
+	page_images(&repository);
+	repository.0.lock().unwrap().record.expires_at = Some(Utc::now() + chrono::Duration::days(1));
+	reclaim(&repository, Uuid::from_u128(1)).await.unwrap();
+	let state = repository.0.lock().unwrap();
+	assert_eq!(state.calls, vec!["lock-record", "no-work"]);
+	assert_eq!(state.record.state, "ready");
+}

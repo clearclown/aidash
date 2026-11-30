@@ -53,6 +53,12 @@ pub(crate) use in_pod;
 /// character stops before it, and `next_offset` continues from there.
 pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -> Result<Value> {
 	aidash_domain::registry::rules::validate_path(&input.path)?;
+	if matches!(input.representation, Some(Representation::PageImage)) || input.page.is_some() {
+		return Err(Error::Invalid(
+			"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Reference, Reference Document and Drive PDF files"
+				.into(),
+		));
+	}
 	if matches!(
 		input.representation,
 		Some(Representation::Metadata | Representation::ModelInput)

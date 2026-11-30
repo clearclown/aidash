@@ -34,8 +34,15 @@ pub struct Reference {
 	pub original: Option<FileEntry>,
 	pub extraction: Option<FileEntry>,
 	pub extraction_state: Option<String>,
+	/// Why the extraction waits or failed, such as which Runner volume is full.
+	#[serde(default)]
+	pub extraction_reason: Option<String>,
 	/// Pages of a PDF, counted from 1, whose text an Agent cannot read.
 	pub pages_without_text: Vec<u32>,
+	/// Pages, counted from 1, that took longer than 30 s to extract or that the
+	/// Runner's operation time left no room for; their slots say so.
+	#[serde(default)]
+	pub skipped_pages: Vec<u32>,
 	pub page_count: Option<u32>,
 }
 

@@ -304,10 +304,11 @@ pub async fn selected(
 	// Only page images, the Run's own evidence, skip the file authority; an
 	// empty request still requires it.
 	let files = if selections.is_empty()
-		|| selections
-			.iter()
-			.any(|selection| matches!(selection, ModelMedia::File(_)))
-	{
+		|| selections.iter().any(|selection| {
+			matches!(selection, ModelMedia::File(_))
+				|| matches!(selection, ModelMedia::PageImage(page)
+					if page.drive_entry.is_none() && page.reference_document.is_none())
+		}) {
 		scope.current_files().await?
 	} else {
 		Vec::new()
@@ -357,6 +358,33 @@ pub async fn selected(
 					scope.drive_file(selection, 8 * 1024 * 1024 - total).await?;
 				total += bytes.len() as u64;
 				(format!("Selected Drive file: {path}"), media_type, bytes)
+			}
+			ModelMedia::PageImage(selection) => {
+				// The page shows a Reference file only while the Run can still
+				// read it, and a Reference Document only to Runs of its Agent
+				// version; a Drive source is checked by the scope (#1168).
+				let readable = match (&selection.reference_document, selection.drive_entry) {
+					(Some(source), _) => scope.reference_document_readable(source).await?,
+					(None, Some(_)) => true,
+					(None, None) => files
+						.iter()
+						.any(|file| file.digest == selection.source_digest),
+				};
+				if !readable {
+					return Err(Error::NotFound("file unavailable".into()));
+				}
+				let bytes = scope.page_image(selection).await?;
+				total = total.saturating_add(bytes.len() as u64);
+				(
+					format!(
+						"Page {} of {} (drawn at {} dpi)",
+						selection.page,
+						selection.source_path,
+						aidash_domain::capabilities::extraction::PAGE_IMAGE_DPI
+					),
+					aidash_domain::capabilities::extraction::PAGE_IMAGE_MEDIA_TYPE.to_owned(),
+					bytes,
+				)
 			}
 			ModelMedia::ThreadAttachment(selection) => {
 				let Some((filename, media_type, bytes)) =

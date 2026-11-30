@@ -9,9 +9,9 @@ import {
   batches,
   folderFiles,
   MAX_FILE_BYTES,
-  MAX_REFERENCE_FILES,
   mergeReferences,
   pagesWithoutTextNotice,
+  skippedPagesNotice,
   type FolderFile,
 } from "./reference-folder-model";
 
@@ -24,6 +24,7 @@ type AddedReference = {
   reference_id: string;
   state: string;
   pages_without_text?: number[];
+  skipped_pages?: number[];
   page_count?: number | null;
 };
 type BatchResult = {
@@ -115,6 +116,8 @@ export function ReferenceFolder({
             ja,
           );
           if (notice) messages.push(`${file.path}: ${notice}`);
+          const skipped = skippedPagesNotice(reference.skipped_pages, ja);
+          if (skipped) messages.push(`${file.path}: ${skipped}`);
         }
       }
       setFiles([]);
@@ -179,18 +182,9 @@ export function ReferenceFolder({
               </li>
             ))}
           </ul>
-          {chosen.length > MAX_REFERENCE_FILES && (
-            <Alert>
-              {ja
-                ? `1 つの Agent に渡せるのは ${MAX_REFERENCE_FILES} 件までです。`
-                : `One Agent can have at most ${MAX_REFERENCE_FILES} documents.`}
-            </Alert>
-          )}
           <Button
             type="button"
-            disabled={
-              busy || chosen.length === 0 || chosen.length > MAX_REFERENCE_FILES
-            }
+            disabled={busy || chosen.length === 0}
             onClick={() => void add()}
           >
             {ja

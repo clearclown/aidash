@@ -227,6 +227,7 @@ fn selection(
 		offset,
 		max_bytes,
 		expected_digest: Some(file.digest.clone()),
+		page: None,
 	}
 }
 #[tokio::test]

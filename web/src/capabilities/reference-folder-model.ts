@@ -8,9 +8,10 @@ export type FolderFile<F = unknown> = {
 
 /** Base64 grows 4/3, so this keeps a request under the server's 16 MiB limit. */
 export const MAX_BATCH_BYTES = 11 * 1024 * 1024;
-/** The server's limits for one Reference file and one Reference set. */
+/** The server's limit for one Reference file in a batch request. */
 export const MAX_FILE_BYTES = 10 * 1024 * 1024;
-export const MAX_REFERENCE_FILES = 256;
+/** Documents per batch request; a Reference set itself has no count cap (#1168). */
+export const MAX_BATCH_FILES = 256;
 
 const isHidden = (path: string) =>
   path.split("/").some((segment) => segment.startsWith("."));
@@ -36,7 +37,7 @@ export function folderFiles<F>(
 export function batches<T extends { size: number }>(
   files: readonly T[],
   maximum = MAX_BATCH_BYTES,
-  maximumFiles = MAX_REFERENCE_FILES,
+  maximumFiles = MAX_BATCH_FILES,
 ): T[][] {
   const result: T[][] = [];
   let current: T[] = [];
@@ -72,6 +73,18 @@ export function pagesWithoutTextNotice(
   return japanese
     ? `${pageCount ?? "?"} ページ中 ${list} ページは文字が読めません。`
     : `Pages ${list} of ${pageCount ?? "?"} have no text an Agent can read.`;
+}
+
+/** Tells a person which pages took too long to extract and were skipped. */
+export function skippedPagesNotice(
+  pages: readonly number[] | undefined,
+  japanese: boolean,
+): string | undefined {
+  if (!pages?.length) return undefined;
+  const list = pages.join(", ");
+  return japanese
+    ? `${list} ページは抽出に時間がかかりすぎたため読み飛ばしました。page_image で画像として読めます。`
+    : `Pages ${list} took too long to extract and were skipped; an Agent can still see them with page_image.`;
 }
 
 /**

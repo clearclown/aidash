@@ -20,7 +20,11 @@ use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 const CONFIRM_MICROS: u64 = 10_000_000;
-const MAX_EXTRACT_BYTES: u64 = 32 * 1024 * 1024;
+/// An image is one embedding input, read whole into server memory to send it;
+/// this bounds that memory per image (ADR 0146), and a larger image shows on
+/// its Drive file why it is not indexed. Text and documents are read in parts
+/// and have no such bound (#1168).
+const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAINTENANCE: TenancyScope =
 	TenancyScope::Deployment(DeploymentScopeReason::SemanticMaintenance);
 
@@ -66,6 +70,55 @@ struct Pending {
 	drive_id: Uuid,
 	version: i64,
 	state: String,
+}
+
+/// One Drive file's index state under the Tenant's current embedding model:
+/// `indexed`, `waiting` or `not_indexed`, with the reason (#1168).
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(rename = "DriveFileIndexState")]
+pub struct FileIndexState {
+	pub path: String,
+	pub state: String,
+	pub reason: Option<String>,
+}
+
+/// The index states of these files; none while the Tenant has no embedding model.
+pub(super) async fn file_states(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	files: &[aidash_domain::drive::File],
+) -> Result<Vec<FileIndexState>> {
+	if files.is_empty() {
+		return Ok(Vec::new());
+	}
+	let Ok((key, _)) = config(tx, tenant).await else {
+		return Ok(Vec::new());
+	};
+	#[derive(Deserialize)]
+	struct Row {
+		digest: String,
+		state: String,
+		reason: Option<String>,
+	}
+	let query = db::select("drive_index_files", tenant)
+		.and_where(db::col("embedding_key").eq(Expr::value(&key)))
+		.and_where(db::col("digest").is_in(files.iter().map(|file| file.digest.clone())))
+		.to_owned();
+	let rows: std::collections::BTreeMap<String, Row> = db::rows::<Row>(tx, &query)
+		.await?
+		.into_iter()
+		.map(|row| (row.digest.clone(), row))
+		.collect();
+	Ok(files
+		.iter()
+		.filter_map(|file| {
+			rows.get(&file.digest).map(|row| FileIndexState {
+				path: file.path.clone(),
+				state: row.state.clone(),
+				reason: row.reason.clone(),
+			})
+		})
+		.collect())
 }
 
 pub(super) async fn confirmations(
@@ -126,7 +179,12 @@ pub(super) async fn tick(store: &Store) -> Result<()> {
 	rebuild_pending(store).await
 }
 
-async fn process(store: &Store, pending: &Pending) -> Result<()> {
+/// Lock the request and the Tenant's active embedding generation for one
+/// step. `None` when another worker settled the request meanwhile.
+async fn lock_request(
+	store: &Store,
+	pending: &Pending,
+) -> Result<Option<crate::database::native::Transaction>> {
 	let tenant = &pending.tenant;
 	let scope = TenancyScope::tenant(tenant)?;
 	let mut tx = store.pool.begin(&scope).await?;
@@ -147,8 +205,19 @@ async fn process(store: &Store, pending: &Pending) -> Result<()> {
 		.lock(LockType::Update)
 		.to_owned();
 	if db::rows::<Pending>(tx.as_mut(), &request).await?.is_empty() {
-		return Ok(());
+		return Ok(None);
 	}
+	Ok(Some(tx))
+}
+
+async fn process(store: &Store, pending: &Pending) -> Result<()> {
+	let tenant = &pending.tenant;
+	// First find what this version adds that has no passages yet. Documents are
+	// then extracted on the Runner with no transaction open, since a book can
+	// take minutes (#1168 decision 7); the second step embeds them.
+	let Some(mut tx) = lock_request(store, pending).await? else {
+		return Ok(());
+	};
 	let (key, embedding) = config(tx.as_mut(), tenant).await?;
 	let query = db::select("drive_entries", tenant)
 		.and_where(db::col("drive_id").eq(Expr::value(pending.drive_id)))
@@ -170,12 +239,33 @@ async fn process(store: &Store, pending: &Pending) -> Result<()> {
 			missing.push(entry);
 		}
 	}
+	tx.commit().await?;
+	let prepared = prepare_all(store, tenant, &key, missing, &embedding).await?;
+	let result = index_prepared(store, pending, &key, &embedding, &prepared).await;
+	release_all(store, tenant, &prepared).await;
+	result
+}
+
+/// Embed what [`prepare_all`] found, unless the estimate asks the requester to
+/// confirm first. Text is streamed in parts twice: once to estimate, once to
+/// embed, so no text is held whole.
+async fn index_prepared(
+	store: &Store,
+	pending: &Pending,
+	key: &str,
+	embedding: &EmbeddingConfig,
+	prepared: &[Prepared],
+) -> Result<()> {
+	let tenant = &pending.tenant;
 	// Apply the built-in memory rate to what the provider will actually see.
 	// Compressed documents can yield far more input tokens than their blob size.
 	let estimate = if pending.state == "pending" {
-		estimate_indexing(store, tenant, &embedding, &missing).await?
+		estimate_indexing(store, tenant, prepared).await?
 	} else {
 		0
+	};
+	let Some(mut tx) = lock_request(store, pending).await? else {
+		return Ok(());
 	};
 	if estimate > CONFIRM_MICROS {
 		db::update(
@@ -195,7 +285,7 @@ async fn process(store: &Store, pending: &Pending) -> Result<()> {
 		tx.commit().await?;
 		return Ok(());
 	}
-	populate(store, tx.as_mut(), tenant, &key, &embedding, missing).await?;
+	populate(store, tx.as_mut(), tenant, key, embedding, prepared).await?;
 	db::update(
 		tx.as_mut(),
 		"drive_index_requests",
@@ -208,17 +298,23 @@ async fn process(store: &Store, pending: &Pending) -> Result<()> {
 	Ok(())
 }
 
-async fn estimate_indexing(
-	store: &Store,
-	tenant: &str,
-	embedding: &EmbeddingConfig,
-	entries: &[db::Entry],
-) -> Result<u64> {
+async fn estimate_indexing(store: &Store, tenant: &str, prepared: &[Prepared]) -> Result<u64> {
 	let mut tokens = 0_u64;
-	for entry in entries {
-		for body in extract(store, tenant, &entry.file, embedding).await? {
-			let input = body.input(&entry.file.media_type);
-			tokens = tokens.saturating_add(input.reservation_amount()? as u64);
+	for item in prepared {
+		match &item.body {
+			Body::Image(bytes) => {
+				let input = EmbeddingInput::Image {
+					media_type: &item.entry.file.media_type,
+					bytes,
+				};
+				tokens = tokens.saturating_add(input.reservation_amount()? as u64);
+			}
+			Body::Text(source) => {
+				let mut counter = Passages::counting();
+				stream(store, tenant, source, &mut counter).await?;
+				tokens = tokens.saturating_add(counter.tokens);
+			}
+			Body::Skip(_) => {}
 		}
 	}
 	let rate = aidash_domain::memory::Rate {
@@ -234,7 +330,7 @@ async fn populate(
 	tenant: &str,
 	key: &str,
 	embedding: &EmbeddingConfig,
-	missing: Vec<db::Entry>,
+	prepared: &[Prepared],
 ) -> Result<()> {
 	let transport = crate::bootstrap::admitted_semantic_transport(
 		store,
@@ -242,27 +338,100 @@ async fn populate(
 		tenant.to_owned(),
 		Some(MaintenancePurpose::MemoryIndexing),
 	);
-	for entry in missing {
-		let file = &entry.file;
-		let bodies = extract(store, tenant, file, embedding).await?;
-		if bodies.is_empty() {
-			record(tx, tenant, &file.digest, key, 0, None, vec![]).await?;
-		}
-		for (ordinal, body) in bodies.iter().enumerate() {
-			let input = body.input(&file.media_type);
-			let vector = transport.embed(embedding, input).await?.vector;
-			record(
-				tx,
-				tenant,
-				&file.digest,
-				key,
-				ordinal as i64,
-				Some(body),
-				vector,
-			)
-			.await?;
+	for item in prepared {
+		let file = &item.entry.file;
+		match &item.body {
+			Body::Skip(reason) => {
+				record(tx, tenant, &file.digest, key, 0, None, vec![]).await?;
+				record_state(tx, tenant, &file.digest, key, "not_indexed", Some(reason)).await?;
+			}
+			Body::Image(bytes) => {
+				let input = EmbeddingInput::Image {
+					media_type: &file.media_type,
+					bytes,
+				};
+				let vector = transport.embed(embedding, input).await?.vector;
+				record(tx, tenant, &file.digest, key, 0, None, vector).await?;
+				record_state(tx, tenant, &file.digest, key, "indexed", None).await?;
+			}
+			Body::Text(source) => {
+				let mut embedder = Passages {
+					embedding: Some(Embedding {
+						tx: &mut *tx,
+						transport: &transport,
+						config: embedding,
+						tenant,
+						digest: &file.digest,
+						key,
+					}),
+					..Passages::counting()
+				};
+				stream(store, tenant, source, &mut embedder).await?;
+				if embedder.ordinal == 0 {
+					record(tx, tenant, &file.digest, key, 0, None, vec![]).await?;
+				}
+				record_state(tx, tenant, &file.digest, key, "indexed", None).await?;
+			}
 		}
 	}
+	Ok(())
+}
+
+/// Record why a Drive file's content is or is not indexed under `key`; the
+/// Drive shows it on the file (#1168).
+async fn record_state(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	digest: &str,
+	key: &str,
+	state: &str,
+	reason: Option<&str>,
+) -> Result<()> {
+	let (sql, values) = Query::insert()
+		.into_table(Alias::new("drive_index_files"))
+		.columns(["id", "tenant", "digest", "embedding_key", "state", "reason"].map(Alias::new))
+		.values_panic::<_, reinhardt::query::Value>([
+			Uuid::new_v4().into(),
+			tenant.into(),
+			digest.into(),
+			key.into(),
+			state.into(),
+			reason.map(str::to_owned).into_value(),
+		])
+		.on_conflict(
+			OnConflict::columns(["tenant", "digest", "embedding_key"].map(Alias::new))
+				.update_columns(["state", "reason"].map(Alias::new))
+				.to_owned(),
+		)
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
+		.await?;
+	Ok(())
+}
+
+/// Record `state` for each of `entries` in its own transaction.
+async fn record_states(
+	store: &Store,
+	tenant: &str,
+	key: &str,
+	entries: &[&db::Entry],
+	state: &str,
+	reason: &str,
+) -> Result<()> {
+	let scope = TenancyScope::tenant(tenant)?;
+	let mut tx = store.pool.begin(&scope).await?;
+	for entry in entries {
+		record_state(
+			tx.as_mut(),
+			tenant,
+			&entry.file.digest,
+			key,
+			state,
+			Some(reason),
+		)
+		.await?;
+	}
+	tx.commit().await?;
 	Ok(())
 }
 
@@ -330,7 +499,13 @@ async fn rebuild_pending(store: &Store) -> Result<()> {
 	Ok(())
 }
 
-async fn rebuild_generation(store: &Store, tenant: &str, reference: &EmbeddingRef) -> Result<()> {
+/// The Tenant's settings row, locked, while `reference` is still the pending
+/// generation; `None` once another generation replaced it.
+async fn lock_pending(
+	store: &Store,
+	tenant: &str,
+	reference: &EmbeddingRef,
+) -> Result<Option<crate::database::native::Transaction>> {
 	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
 	let settings = db::select("tenant_embedding_settings", tenant)
 		.lock(LockType::Update)
@@ -343,15 +518,30 @@ async fn rebuild_generation(store: &Store, tenant: &str, reference: &EmbeddingRe
 		.await?
 		.pop()
 		.and_then(|row| row.pending);
-	if current.as_ref() != Some(reference) {
+	Ok((current.as_ref() == Some(reference)).then_some(tx))
+}
+
+async fn rebuild_generation(store: &Store, tenant: &str, reference: &EmbeddingRef) -> Result<()> {
+	let Some(mut tx) = lock_pending(store, tenant, reference).await? else {
 		return Ok(());
-	}
+	};
 	let (key, embedding) = config_for_reference(tx.as_mut(), tenant, reference).await?;
 	let missing =
 		db::rows::<db::Entry>(tx.as_mut(), &entries_for_pending(tenant, &key, 16)).await?;
-	populate(store, tx.as_mut(), tenant, &key, &embedding, missing).await?;
 	tx.commit().await?;
-	Ok(())
+	// Documents are extracted on the Runner with no transaction open (#1168).
+	let prepared = prepare_all(store, tenant, &key, missing, &embedding).await?;
+	let result = async {
+		let Some(mut tx) = lock_pending(store, tenant, reference).await? else {
+			return Ok(());
+		};
+		populate(store, tx.as_mut(), tenant, &key, &embedding, &prepared).await?;
+		tx.commit().await?;
+		Ok(())
+	}
+	.await;
+	release_all(store, tenant, &prepared).await;
+	result
 }
 
 #[derive(Deserialize)]
@@ -376,18 +566,173 @@ async fn passages(
 	db::rows(tx, &query).await
 }
 
-enum Content {
-	Text { text: String, start: i64, end: i64 },
+/// What indexing does with one entry's content.
+enum Body {
+	/// Text read in parts, never whole.
+	Text(TextSource),
 	Image(Vec<u8>),
+	/// Not indexed; the reason is shown on the Drive file.
+	Skip(String),
 }
 
-impl Content {
-	fn input<'a>(&'a self, media_type: &'a str) -> EmbeddingInput<'a> {
-		match self {
-			Self::Text { text, .. } => EmbeddingInput::Text(text),
-			Self::Image(bytes) => EmbeddingInput::Image { media_type, bytes },
+enum TextSource {
+	/// A Drive text file in the Tenant's blob store.
+	Blob { digest: String, size: u64 },
+	/// A document's extracted text, held on the Runner until released.
+	Held(aidash_application::capabilities::extraction::Held),
+}
+
+struct Prepared {
+	entry: db::Entry,
+	body: Body,
+}
+
+struct Embedding<'a> {
+	tx: &'a mut dyn TransactionExecutor,
+	transport: &'a crate::apps::knowledge::repositories::postgres_vector::Transport,
+	config: &'a EmbeddingConfig,
+	tenant: &'a str,
+	digest: &'a str,
+	key: &'a str,
+}
+
+/// Turns text arriving in parts into passages: counts their tokens, or embeds
+/// and records each one as it completes.
+struct Passages<'a> {
+	stream: Option<aidash_application::drive::PassageStream>,
+	embedding: Option<Embedding<'a>>,
+	tokens: u64,
+	ordinal: i64,
+}
+
+impl Passages<'_> {
+	fn counting() -> Self {
+		Self {
+			stream: Some(aidash_application::drive::PassageStream::new()),
+			embedding: None,
+			tokens: 0,
+			ordinal: 0,
 		}
 	}
+
+	async fn take(&mut self, passages: Vec<aidash_application::drive::OwnedPassage>) -> Result<()> {
+		for passage in passages {
+			if passage.text.trim().is_empty() {
+				continue;
+			}
+			let input = EmbeddingInput::Text(&passage.text);
+			match &mut self.embedding {
+				None => {
+					self.tokens = self
+						.tokens
+						.saturating_add(input.reservation_amount()? as u64);
+				}
+				Some(embedding) => {
+					let vector = embedding
+						.transport
+						.embed(embedding.config, input)
+						.await?
+						.vector;
+					let (digest, key, tenant) = (embedding.digest, embedding.key, embedding.tenant);
+					record_passage(
+						&mut *embedding.tx,
+						tenant,
+						digest,
+						key,
+						self.ordinal,
+						&passage,
+						vector,
+					)
+					.await?;
+				}
+			}
+			self.ordinal += 1;
+		}
+		Ok(())
+	}
+
+	async fn push(&mut self, part: &[u8]) -> Result<()> {
+		let passages = self
+			.stream
+			.as_mut()
+			.ok_or_else(|| Error::Conflict("passages already finished".into()))?
+			.push(part);
+		self.take(passages).await
+	}
+
+	async fn close(&mut self) -> Result<()> {
+		let passages = self
+			.stream
+			.take()
+			.map(|stream| stream.finish())
+			.unwrap_or_default();
+		self.take(passages).await
+	}
+}
+
+#[async_trait::async_trait]
+impl aidash_application::capabilities::extraction::OutputSink for Passages<'_> {
+	async fn begin(&mut self, _: u64) -> aidash_application::Result<()> {
+		Ok(())
+	}
+	async fn write(&mut self, bytes: &[u8]) -> aidash_application::Result<()> {
+		self.push(bytes).await.map_err(Into::into)
+	}
+	async fn finish(&mut self, _: &str) -> aidash_application::Result<()> {
+		self.close().await.map_err(Into::into)
+	}
+}
+
+/// Stream `source` into `passages` in parts.
+async fn stream(
+	store: &Store,
+	tenant: &str,
+	source: &TextSource,
+	passages: &mut Passages<'_>,
+) -> Result<()> {
+	use crate::apps::execution::capabilities::services::extraction;
+	match source {
+		TextSource::Held(held) => extraction::stream_text(store, tenant, held, passages).await,
+		TextSource::Blob { digest, size } => {
+			use aidash_application::capabilities::extraction::OriginalSource as _;
+			let mut source = extraction::BlobSource::new(store, tenant, digest, *size).await?;
+			let mut offset = 0;
+			while offset < *size {
+				let part = source.read_part(offset).await?;
+				if part.is_empty() {
+					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+				}
+				offset += part.len() as u64;
+				passages.push(&part).await?;
+			}
+			passages.close().await
+		}
+	}
+}
+
+async fn record_passage(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	digest: &str,
+	key: &str,
+	ordinal: i64,
+	passage: &aidash_application::drive::OwnedPassage,
+	vector: Vec<f32>,
+) -> Result<()> {
+	record(
+		tx,
+		tenant,
+		digest,
+		key,
+		ordinal,
+		Some((
+			passage.start_line as i64,
+			passage.end_line as i64,
+			passage.text.as_str(),
+		)),
+		vector,
+	)
+	.await
 }
 
 async fn record(
@@ -396,12 +741,12 @@ async fn record(
 	digest: &str,
 	key: &str,
 	ordinal: i64,
-	content: Option<&Content>,
+	content: Option<(i64, i64, &str)>,
 	vector: Vec<f32>,
 ) -> Result<()> {
 	let (start, end, text) = match content {
-		Some(Content::Text { text, start, end }) => (Some(*start), Some(*end), Some(text.clone())),
-		_ => (None, None, None),
+		Some((start, end, text)) => (Some(start), Some(end), Some(text.to_owned())),
+		None => (None, None, None),
 	};
 	let (sql, values) = Query::insert()
 		.into_table(Alias::new("drive_passages"))
@@ -459,122 +804,161 @@ fn supported(media: &str, file: &str) -> bool {
 		)
 }
 
-async fn extract(
+/// What indexing does with each entry, found with no transaction open
+/// (#1168). A batch with documents first checks that an admitted Runner can
+/// take them; if not, each document shows that it waits for a Runner and why,
+/// and the batch fails and is retried, so nothing is recorded as indexed
+/// without its text.
+async fn prepare_all(
 	store: &Store,
 	tenant: &str,
-	file: &aidash_domain::drive::File,
-	config: &EmbeddingConfig,
-) -> Result<Vec<Content>> {
-	if !supported(&file.media_type, &file.path) || file.size as u64 > MAX_EXTRACT_BYTES {
-		return Ok(vec![]);
+	key: &str,
+	missing: Vec<db::Entry>,
+	embedding: &EmbeddingConfig,
+) -> Result<Vec<Prepared>> {
+	let documents: Vec<_> = missing
+		.iter()
+		.filter(|entry| document(&entry.file.media_type, &entry.file.path))
+		.collect();
+	if !documents.is_empty()
+		&& let Err(error) =
+			crate::apps::execution::capabilities::services::extraction::ready(store).await
+	{
+		let reason = format!("waiting for a Runner to extract it: {error}");
+		record_states(store, tenant, key, &documents, "waiting", &reason).await?;
+		return Err(error);
 	}
-	let digest = file
-		.digest
-		.parse()
-		.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-	let blobs = store.capabilities.blob_store().await?;
-	let reader = blobs
-		.get(tenant, digest, None)
-		.await?
-		.ok_or_else(|| Error::NotFound("Drive content missing".into()))?;
-	let mut bytes = Vec::new();
-	reader
-		.take(MAX_EXTRACT_BYTES)
-		.read_to_end(&mut bytes)
-		.await?;
-	let text = if file.media_type.starts_with("image/") {
-		return Ok(
-			if config.inputs.contains(&EmbeddingInputKind::Image) && !bytes.is_empty() {
-				vec![Content::Image(bytes)]
-			} else {
-				vec![]
-			},
-		);
-	} else if file.media_type == "application/pdf" {
-		use aidash_integrations::research::pdf::{ChildEngine, PdfEngine};
-		match ChildEngine::current_exe()?.extract(bytes).await {
-			Ok(pdf) => pdf
-				.lines
-				.into_iter()
-				.map(|line| line.text)
-				.collect::<Vec<_>>()
-				.join("\n"),
-			Err(_) => return Ok(vec![]),
+	let mut prepared = Vec::with_capacity(missing.len());
+	for entry in missing {
+		match prepare(store, tenant, &entry, embedding).await {
+			Ok(body) => prepared.push(Prepared { entry, body }),
+			Err(error) => {
+				release_all(store, tenant, &prepared).await;
+				if let Some(reason) = waiting(&error) {
+					record_states(store, tenant, key, &[&entry], "waiting", &reason).await?;
+				}
+				return Err(error);
+			}
 		}
-	} else if let Some(kind @ ("docx" | "xlsx" | "pptx")) = file.path.rsplit('.').next() {
-		let kind = kind.to_owned();
-		tokio::task::spawn_blocking(move || office_text(bytes, &kind))
-			.await
-			.map_err(|error| Error::External(error.to_string()))?
-			.unwrap_or_default()
-	} else {
-		String::from_utf8(bytes).unwrap_or_default()
-	};
-	Ok(aidash_application::drive::passages(&text)
-		.filter(|passage| !passage.text.trim().is_empty())
-		.map(|passage| Content::Text {
-			text: passage.text.into(),
-			start: passage.start_line as i64,
-			end: passage.end_line as i64,
-		})
-		.collect())
+	}
+	Ok(prepared)
 }
 
-fn office_text(bytes: Vec<u8>, kind: &str) -> Option<String> {
-	use quick_xml::events::Event;
-	use std::io::{BufReader, Cursor, Read};
-	let mut document = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
-	let mut names: Vec<_> = document
-		.file_names()
-		.filter(|name| match kind {
-			"docx" => *name == "word/document.xml",
-			"xlsx" => {
-				*name == "xl/sharedStrings.xml"
-					|| name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml")
-			}
-			_ => name.starts_with("ppt/slides/slide") && name.ends_with(".xml"),
-		})
-		.map(str::to_owned)
-		.collect();
-	names.sort_unstable();
-	let mut text = String::new();
-	let mut budget = MAX_EXTRACT_BYTES;
-	for name in names {
-		let item = document.by_name(&name).ok()?;
-		let size = item.size();
-		budget = budget.checked_sub(size)?;
-		let mut reader = quick_xml::Reader::from_reader(BufReader::new(item.take(size)));
-		let mut buffer = Vec::new();
-		let mut inside_text = false;
-		loop {
-			match reader.read_event_into(&mut buffer).ok()? {
-				Event::Start(element) => {
-					inside_text = matches!(element.local_name().as_ref(), "t" | "v")
-				}
-				Event::Text(value) if inside_text => text.push_str(value.as_ref()),
-				Event::GeneralRef(reference) if inside_text => {
-					if let Some(ch) = reference.resolve_char_ref().ok()? {
-						text.push(ch);
-					} else {
-						let name = reference.as_ref();
-						text.push_str(quick_xml::escape::resolve_predefined_entity(name)?);
-					}
-				}
-				Event::End(element) => {
-					inside_text = false;
-					if matches!(element.local_name().as_ref(), "p" | "row" | "si") {
-						text.push('\n');
-					} else if element.local_name().as_ref() == "c" {
-						text.push('\t');
-					}
-				}
-				Event::Eof => break,
-				_ => {}
-			}
-			buffer.clear();
+/// A refusal that clears up on its own, such as a full Runner volume; the file
+/// shows it and the batch retries.
+fn waiting(error: &Error) -> Option<String> {
+	match error {
+		Error::External(reason) | Error::Conflict(reason)
+			if reason.contains("runner_disk_full") || reason.starts_with("RUNTIME_UNAVAILABLE") =>
+		{
+			Some(format!("waiting for a Runner to extract it: {reason}"))
+		}
+		_ => None,
+	}
+}
+
+async fn release_all(store: &Store, tenant: &str, prepared: &[Prepared]) {
+	for item in prepared {
+		if let Body::Text(TextSource::Held(held)) = &item.body {
+			crate::apps::execution::capabilities::services::extraction::release(
+				store, tenant, held,
+			)
+			.await;
 		}
 	}
-	Some(text)
+}
+
+/// Whether the Runner extractor reads this file (#1168 decision 7): PDF and
+/// Office documents, which the server never parses itself.
+fn document(media: &str, file: &str) -> bool {
+	media == "application/pdf" || matches!(file.rsplit('.').next(), Some("docx" | "xlsx" | "pptx"))
+}
+
+async fn prepare(
+	store: &Store,
+	tenant: &str,
+	entry: &db::Entry,
+	config: &EmbeddingConfig,
+) -> Result<Body> {
+	let file = &entry.file;
+	if !supported(&file.media_type, &file.path) {
+		return Ok(Body::Skip("this type of file is not indexed".into()));
+	}
+	if document(&file.media_type, &file.path) {
+		use crate::apps::execution::capabilities::services::extraction;
+		let mut source =
+			extraction::BlobSource::new(store, tenant, &file.digest, file.size as u64).await?;
+		let held = extraction::extract_held(store, tenant, &mut source).await?;
+		let state = held.extracted.summary.state.clone();
+		return Ok(if held.text_bytes().is_some() {
+			Body::Text(TextSource::Held(held))
+		} else {
+			extraction::release(store, tenant, &held).await;
+			Body::Skip(format!("its text could not be extracted: {state}"))
+		});
+	}
+	if file.media_type.starts_with("image/") {
+		if !config.inputs.contains(&EmbeddingInputKind::Image) {
+			return Ok(Body::Skip(
+				"the Tenant's embedding model does not take images".into(),
+			));
+		}
+		// An image is one embedding input, read whole to send it.
+		if file.size as u64 > MAX_IMAGE_BYTES {
+			return Ok(Body::Skip(format!(
+				"an image over {MAX_IMAGE_BYTES} bytes is not indexed: it is sent to the embedding model whole"
+			)));
+		}
+		let digest = file
+			.digest
+			.parse()
+			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+		let blobs = store.capabilities.blob_store().await?;
+		let mut reader = blobs
+			.get(tenant, digest, None)
+			.await?
+			.ok_or_else(|| Error::NotFound("Drive content missing".into()))?;
+		let mut bytes = Vec::new();
+		reader.read_to_end(&mut bytes).await?;
+		return Ok(Body::Image(bytes));
+	}
+	// Only UTF-8 text is embedded; another encoding would turn into
+	// replacement characters, so its file says it is not indexed instead.
+	if !utf8_text(store, tenant, file).await? {
+		return Ok(Body::Skip(
+			"it is not UTF-8 text, so its passages could not be read".into(),
+		));
+	}
+	Ok(Body::Text(TextSource::Blob {
+		digest: file.digest.clone(),
+		size: file.size as u64,
+	}))
+}
+
+/// Whether a Drive text file is UTF-8 without NUL, read in parts.
+async fn utf8_text(store: &Store, tenant: &str, file: &aidash_domain::drive::File) -> Result<bool> {
+	use aidash_application::capabilities::extraction::OriginalSource as _;
+	use aidash_domain::capabilities::references::lifecycle::{Readability, ReadabilityCheck};
+	let mut source = crate::apps::execution::capabilities::services::extraction::BlobSource::new(
+		store,
+		tenant,
+		&file.digest,
+		file.size as u64,
+	)
+	.await?;
+	let mut check = ReadabilityCheck::default();
+	let mut offset = 0;
+	while offset < file.size as u64 {
+		let part = source.read_part(offset).await?;
+		if part.is_empty() {
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		offset += part.len() as u64;
+		if check.feed(&part).is_some() {
+			break;
+		}
+	}
+	Ok(check.finish() == Readability::Text)
 }
 
 #[derive(Deserialize, JsonSchema)]

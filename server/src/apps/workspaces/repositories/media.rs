@@ -456,6 +456,45 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		})?;
 		Ok((media_type.to_owned(), bytes))
 	}
+	async fn reference_document_readable(
+		&mut self,
+		source: &aidash_domain::media::ReferenceDocumentSource,
+	) -> Result<bool> {
+		// Reference Documents are read only in Runs of their Agent version.
+		let run = self.run.metadata();
+		Ok(run.agent_id == source.agent_id && run.agent_version == source.agent_version)
+	}
+	async fn page_image(
+		&mut self,
+		selection: &aidash_domain::media::PageImageSelection,
+	) -> Result<Vec<u8>> {
+		// This Run drew the page under its own file authority; the image is
+		// kept by digest in its Tenant's store (#1168 decision 8).
+		if !self.run.is_local(self.store.deployment.as_str()) {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		if self.lease.is_none() {
+			self.lease = Some(self.access.clone().write_owned().await);
+		}
+		let access = self
+			.lease
+			.as_mut()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		// A Drive page is shown only while its source stays visible to the Run.
+		if let Some(entry) = selection.drive_entry
+			&& !crate::apps::drives::repository::source_visible(access, entry).await?
+		{
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let tenant = access.identity.tenant.clone();
+		crate::apps::execution::capabilities::services::extraction::page_image(
+			self.store,
+			&tenant,
+			&selection.page_image,
+		)
+		.await
+		.map_err(Into::into)
+	}
 	async fn read(&mut self, file: Uuid) -> Result<Vec<u8>> {
 		let access = self
 			.lease

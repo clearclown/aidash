@@ -291,9 +291,9 @@ async fn adding_documents_twice_creates_no_duplicates_and_reports_each_file(
 	assert_eq!(second["files"][0]["reused"], true);
 	assert_eq!(outcome[2]["duplicate_of"], "a/one.md");
 	assert_eq!(outcome[3]["error"], "INVALID_PATH");
-	assert_eq!(outcome[4]["error"], "REFERENCE_UPLOAD_LIMIT");
+	assert_eq!(outcome[4]["error"], "INVALID_REFERENCE_UPLOAD");
 	assert_eq!(outcome[5]["error"], "DUPLICATE_PATH");
-	assert_eq!(outcome[6]["error"], "REFERENCE_UPLOAD_LIMIT");
+	assert_eq!(outcome[6]["error"], "INVALID_REFERENCE_UPLOAD");
 	assert_eq!(outcome[7]["error"], "INVALID_PATH");
 	c.close().await;
 }

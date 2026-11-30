@@ -1244,6 +1244,8 @@
   "drivePreview": "プレビュー",
   "driveDownload": "ダウンロード",
   "driveTrash": "ゴミ箱",
+  "driveIndexWaiting": "索引待ち",
+  "driveIndexNotIndexed": "索引なし",
   "driveMore": "次のファイル",
   "driveRestore": "復元",
   "driveIndexEstimate": "インデックス作成の概算費用。対象バージョン",

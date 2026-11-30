@@ -1,7 +1,7 @@
 //! Agent Drive operations derive their scope from admitted executions.
 use super::{index, jobs, repository as db, transfer};
 use crate::apps::execution::capabilities::serializers::contracts::{
-	Representation, SearchMode, ToolFileRead,
+	ReadRepresentation as Representation, SearchMode, ToolFileRead,
 };
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
@@ -83,7 +83,15 @@ async fn read(store: &Store, access: &mut Access, run: &Run, input: Value) -> Re
 		return Err(Error::Conflict("Drive file digest changed".into()));
 	}
 	db::record_reads(access, run, [entry.id]).await?;
+	if input.page.is_some() && input.representation != Some(Representation::PageImage) {
+		return Err(Error::Invalid(
+			"page applies only to representation=page_image".into(),
+		));
+	}
 	match input.representation.unwrap_or(Representation::Text) {
+		Representation::PageImage => {
+			page_image(store, access, &grant, &entry, &location, input.page).await
+		}
 		Representation::Metadata => Ok(serde_json::to_value(entry.file)?),
 		Representation::Text => {
 			let offset = input.offset.unwrap_or(0) as u64;
@@ -130,6 +138,50 @@ async fn read(store: &Store, access: &mut Access, run: &Run, input: Value) -> Re
 			)
 		}
 	}
+}
+
+/// Draw one page of a Drive PDF on the Runner for the next inference (#1168
+/// decision 8). The image is a cached object the reading Run's Tenant owns.
+async fn page_image(
+	store: &Store,
+	access: &mut Access,
+	grant: &db::Grant,
+	entry: &db::Entry,
+	location: &aidash_domain::drive::FileLocation,
+	page: Option<u32>,
+) -> Result<Value> {
+	use crate::apps::execution::capabilities::services::extraction;
+	let page = page.filter(|page| *page >= 1).ok_or_else(|| {
+		Error::Invalid("PAGE_REQUIRED: page_image draws one page; give page, counted from 1".into())
+	})?;
+	if entry.file.media_type != "application/pdf" {
+		return Err(Error::Invalid(
+			"PAGE_IMAGE_UNSUPPORTED: page images are drawn from PDF files".into(),
+		));
+	}
+	let mut source = extraction::BlobSource::new(
+		store,
+		&grant.tenant,
+		&entry.file.digest,
+		entry.file.size as u64,
+	)
+	.await?;
+	let rendered = extraction::render_page(store, access, &mut source, page).await?;
+	let selection = aidash_domain::media::PageImageSelection {
+		page_image: rendered.digest.clone(),
+		page,
+		source_path: format!("Drive {}:{}", location.node, entry.file.path),
+		source_digest: entry.file.digest.clone(),
+		drive_entry: Some(entry.id),
+		reference_document: None,
+	};
+	Ok(
+		json!({"status":"completed","file":entry.file,"page":page,"page_count":rendered.page_count,
+		"image":{"media_type":aidash_domain::capabilities::extraction::PAGE_IMAGE_MEDIA_TYPE,
+			"size":rendered.size,"digest":rendered.digest,
+			"dpi":aidash_domain::capabilities::extraction::PAGE_IMAGE_DPI},
+		"selection":selection}),
+	)
 }
 
 async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> Result<Value> {

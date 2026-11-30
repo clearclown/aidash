@@ -37,6 +37,12 @@ type DriveView = {
     version: number;
     estimated_micros: number;
   }[];
+  /** Why a listed file is or is not indexed, such as waiting for a Runner. */
+  index_states?: {
+    path: string;
+    state: "indexed" | "waiting" | "not_indexed";
+    reason: string | null;
+  }[];
 };
 
 type Publication =
@@ -276,6 +282,24 @@ export function NodeDrive({ node }: { node: string }) {
                     <span className="text-xs text-muted-foreground">
                       {number.format(file.size)} B
                     </span>
+                    {data.index_states
+                      ?.filter(
+                        (state) =>
+                          state.path === file.path && state.state !== "indexed",
+                      )
+                      .map((state) => (
+                        <span
+                          key={state.path}
+                          role="status"
+                          className="text-xs text-muted-foreground"
+                          title={state.reason ?? undefined}
+                        >
+                          {state.state === "waiting"
+                            ? t("driveIndexWaiting")
+                            : t("driveIndexNotIndexed")}
+                          {state.reason ? `: ${state.reason}` : ""}
+                        </span>
+                      ))}
                     <Button
                       variant="ghost"
                       size="sm"

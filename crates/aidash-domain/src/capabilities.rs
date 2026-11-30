@@ -52,6 +52,7 @@ pub struct ReferenceAttachment {
 	pub path: String,
 }
 
+pub mod extraction;
 pub mod references;
 pub mod skills;
 

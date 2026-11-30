@@ -89,7 +89,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"drive_upload_parts" => Link("upload_id", DriveUpload),
 		"drive_job_blobs" => Link("job_id", DriveJob),
 		"drive_run_reads" => Link("run_id", Run),
-		"drive_passages" => Shared,
+		"drive_passages" | "drive_index_files" => Shared,
 		"nodes" => Audit,
 		"authorization_remote_terminal_receipts" => Recovery,
 		"node_registrations" => Registrations,

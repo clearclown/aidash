@@ -199,6 +199,25 @@ pub struct DriveIndexRequestsRow {
 	pub state: String,
 }
 
+/// Why a Drive file's content is or is not indexed under an embedding model:
+/// `indexed`, `waiting` (for example for a Runner) or `not_indexed` (#1168).
+#[model(app_label = "knowledge", table_name = "drive_index_files")]
+#[derive(Serialize, Deserialize)]
+pub struct DriveIndexFilesRow {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub digest: String,
+	#[field(field_type = "text")]
+	pub embedding_key: String,
+	#[field(field_type = "text")]
+	pub state: String,
+	#[field(field_type = "text", null = true)]
+	pub reason: Option<String>,
+}
+
 #[model(app_label = "knowledge", table_name = "drive_passages")]
 #[derive(Serialize, Deserialize)]
 pub struct DrivePassagesRow {

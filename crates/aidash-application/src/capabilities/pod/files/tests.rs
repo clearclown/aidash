@@ -11,6 +11,7 @@ fn scratch_read(path: &str, offset: Option<u64>, max_bytes: Option<usize>) -> Sc
 		path: path.into(),
 		offset,
 		max_bytes,
+		page: None,
 	}
 }
 

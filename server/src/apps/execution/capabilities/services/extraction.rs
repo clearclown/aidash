@@ -1,0 +1,287 @@
+//! Runner extraction and page images for documents held in the Tenant's blob
+//! store (#1168 decisions 6–8). Reference files, Drive files and Reference
+//! Documents are all stored there by digest, so one adapter serves them all.
+//! The caller authorizes the document before handing it here.
+use crate::{
+	Error, Result, apps::execution::repositories::core_records as records,
+	authorization::access::Access, store::Store,
+};
+use aidash_application::{
+	capabilities::extraction::{
+		self as use_cases, Collected, Held, OneShot, Original, OriginalSource, OutputSink,
+	},
+	ports::blob_store::BlobStore,
+};
+use aidash_domain::capabilities::{
+	extraction::{OUTPUT_PART_BYTES, PAGE_IMAGE_DPI, PAGE_IMAGE_MEDIA_TYPE, RenderedPage},
+	operations::{FileScope, MountedFile},
+};
+use serde_json::json;
+use std::sync::Arc;
+use tokio::io::AsyncReadExt;
+use uuid::Uuid;
+
+/// One document in the Tenant's blob store, read in parts.
+pub(crate) struct BlobSource {
+	blobs: Arc<dyn BlobStore>,
+	tenant: String,
+	original: Original,
+}
+
+impl BlobSource {
+	pub(crate) async fn new(store: &Store, tenant: &str, digest: &str, size: u64) -> Result<Self> {
+		Ok(Self {
+			blobs: store.capabilities.blob_store().await?,
+			tenant: tenant.to_owned(),
+			original: Original {
+				size,
+				digest: digest.to_owned(),
+			},
+		})
+	}
+}
+
+#[async_trait::async_trait]
+impl OriginalSource for BlobSource {
+	async fn read_part(&mut self, offset: u64) -> aidash_application::Result<Vec<u8>> {
+		let end = offset
+			.saturating_add(OUTPUT_PART_BYTES)
+			.min(self.original.size);
+		if end <= offset {
+			return Ok(Vec::new());
+		}
+		let digest = self
+			.original
+			.digest
+			.parse()
+			.map_err(|_| aidash_application::Error::Conflict("OBJECT_INTEGRITY".into()))?;
+		let mut reader = self
+			.blobs
+			.get(&self.tenant, digest, Some(offset..end))
+			.await?
+			.ok_or_else(|| aidash_application::Error::NotFound("document unavailable".into()))?;
+		let mut bytes = Vec::with_capacity((end - offset) as usize);
+		reader
+			.read_to_end(&mut bytes)
+			.await
+			.map_err(|error| aidash_application::Error::External(error.to_string()))?;
+		if bytes.len() as u64 != end - offset {
+			return Err(aidash_application::Error::Conflict(
+				"OBJECT_INTEGRITY".into(),
+			));
+		}
+		Ok(bytes)
+	}
+}
+
+/// The Runner, verified against this Deployment's execution profile. Like
+/// Reference extraction, nothing reaches it while admission is off.
+async fn runner(store: &Store) -> Result<aidash_integrations::runner::RunnerHttp> {
+	if !store.capabilities.0.admission {
+		return Err(Error::Conflict("CAPABILITIES_DISABLED".into()));
+	}
+	super::operations::verified_health(store, false).await?;
+	crate::bootstrap::operation_runner(store)
+}
+
+/// Whether an admitted Runner can take extraction now. Callers check this once
+/// before a batch, so a Runner that is down defers the batch instead of
+/// leaving its documents unindexed.
+pub(crate) async fn ready(store: &Store) -> Result<()> {
+	runner(store).await.map(|_| ())
+}
+
+/// Count and extract a document on the Runner and leave its text there to be
+/// streamed in parts (#1168 decisions 6, 7). The document is staged in parts
+/// and never held whole. Call [`release`] once done.
+pub(crate) async fn extract_held(
+	store: &Store,
+	tenant: &str,
+	source: &mut BlobSource,
+) -> Result<Held> {
+	let transport = runner(store).await?;
+	let shot = OneShot {
+		transport: &transport,
+		tenant,
+	};
+	let original = source.original.clone();
+	use_cases::extract_held(&shot, source, &original)
+		.await
+		.map_err(Into::into)
+}
+
+/// Stream a held extraction's text into `sink`.
+pub(crate) async fn stream_text(
+	store: &Store,
+	tenant: &str,
+	held: &Held,
+	sink: &mut dyn OutputSink,
+) -> Result<()> {
+	let transport = crate::bootstrap::operation_runner(store)?;
+	let shot = OneShot {
+		transport: &transport,
+		tenant,
+	};
+	use_cases::stream_text(&shot, held, sink)
+		.await
+		.map_err(Into::into)
+}
+
+/// Remove a held extraction from the Runner.
+pub(crate) async fn release(store: &Store, tenant: &str, held: &Held) {
+	if let Ok(transport) = crate::bootstrap::operation_runner(store) {
+		let shot = OneShot {
+			transport: &transport,
+			tenant,
+		};
+		use_cases::release(&shot, held).await;
+	}
+}
+
+/// The cache of one document's page images in the reading Tenant: a record
+/// keyed by the document's digest, holding one stored object per page and
+/// resolution (#1168 decision 8).
+fn cache_id(tenant: &str, digest: &str) -> Uuid {
+	Uuid::new_v5(
+		&Uuid::NAMESPACE_OID,
+		format!("page_images\0{tenant}\0{digest}").as_bytes(),
+	)
+}
+
+/// Draw one page on the Runner, or reuse the image drawn before, and keep it as
+/// an object the reading Tenant owns: it counts against the Tenant's storage
+/// like any capability object, and the object reclamation removes it once it
+/// has gone unused for the Deployment's recovery window.
+pub(crate) async fn render_page(
+	store: &Store,
+	access: &mut Access,
+	source: &mut BlobSource,
+	page: u32,
+) -> Result<RenderedPage> {
+	let tenant = access.identity.tenant.clone();
+	let source_digest = source.original.digest.clone();
+	let id = cache_id(&tenant, &source_digest);
+	let key = format!("{page}@{PAGE_IMAGE_DPI}");
+	let expires_at = chrono::Utc::now()
+		+ chrono::Duration::seconds(store.capabilities.0.recovery_seconds as i64);
+	// Serialize drawing one document's pages in this Tenant, so two Runs that
+	// draw its first page never insert the same cache record twice.
+	{
+		use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
+		let lock = format!("page-images:{id}");
+		crate::database::native::query(
+			&Query::select()
+				.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
+					"(pg_advisory_xact_lock(hashtextextended(?, 0)))".to_owned(),
+					vec![Expr::value(lock).into()],
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **access.tx)
+		.await?;
+	}
+	let cached = match records::get(access, id, "page_images").await {
+		Ok(record) => Some(record),
+		Err(Error::NotFound(_)) => None,
+		Err(error) => return Err(error),
+	};
+	if let Some(mut record) = cached.clone()
+		&& let Some(image) = record.data["images"].get(&key).cloned()
+	{
+		let image: MountedFile = serde_json::from_value(image)?;
+		let blobs = store.capabilities.blob_store().await?;
+		let digest = image
+			.digest
+			.parse()
+			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+		if blobs.exists(&tenant, digest).await? {
+			record.expires_at = Some(expires_at);
+			records::update(access, &mut record).await?;
+			return Ok(RenderedPage {
+				digest: image.digest,
+				size: image.size,
+				page_count: record.data["page_count"].as_u64().map(|pages| pages as u32),
+			});
+		}
+	}
+	let transport = runner(store).await?;
+	let shot = OneShot {
+		transport: &transport,
+		tenant: &tenant,
+	};
+	let original = source.original.clone();
+	let mut sink = Collected::default();
+	let summary = use_cases::render_once(&shot, source, &original, page, &mut sink).await?;
+	let digest = sink
+		.digest
+		.clone()
+		.ok_or_else(|| Error::Conflict("PAGE_IMAGE_FAILED".into()))?;
+	let size = sink.bytes.len() as u64;
+	let mut object = store
+		.capabilities
+		.begin_object(access, None, "page_image", size)
+		.await?;
+	object.write_block(&sink.bytes).await?;
+	let (file_id, digest) = object.finish(access, Some(&digest)).await?;
+	let image = MountedFile {
+		file_id,
+		path: format!("page-{page}.png"),
+		digest: digest.clone(),
+		size,
+		media_type: PAGE_IMAGE_MEDIA_TYPE.into(),
+		scope: FileScope::References,
+		provenance: json!({"kind":"page_image","source":source_digest,"page":page,"dpi":PAGE_IMAGE_DPI}),
+	};
+	match cached {
+		Some(mut record) => {
+			if !record.data["images"].is_object() {
+				record.data["images"] = json!({});
+			}
+			record.data["images"][&key] = json!(image);
+			record.data["page_count"] = json!(summary.page_count);
+			record.data["objects_released"] = json!(false);
+			record.state = "ready".into();
+			record.expires_at = Some(expires_at);
+			records::update(access, &mut record).await?;
+		}
+		None => {
+			records::insert(
+				access,
+				id,
+				None,
+				"page_images",
+				"ready",
+				json!({"source":source_digest,"images":{key:image},"page_count":summary.page_count}),
+				Some(expires_at),
+			)
+			.await?;
+		}
+	}
+	Ok(RenderedPage {
+		digest,
+		size,
+		page_count: summary.page_count,
+	})
+}
+
+/// The PNG of a page a `file_read` drew, checked against its digest.
+pub(crate) async fn page_image(store: &Store, tenant: &str, digest: &str) -> Result<Vec<u8>> {
+	let blobs = store.capabilities.blob_store().await?;
+	let mut reader = blobs
+		.get(
+			tenant,
+			digest
+				.parse()
+				.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?,
+			None,
+		)
+		.await?
+		.ok_or_else(|| Error::NotFound("page image unavailable; draw the page again".into()))?;
+	let mut bytes = Vec::new();
+	reader.read_to_end(&mut bytes).await?;
+	use sha2::Digest as _;
+	if format!("{:x}", sha2::Sha256::digest(&bytes)) != digest {
+		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+	}
+	Ok(bytes)
+}

@@ -1,7 +1,7 @@
 //! Upload, immutable mounts, parser dispatch and receipt recovery share current authority.
 use crate::{
 	Error, Result,
-	capabilities::multipart,
+	capabilities::{extraction, multipart},
 	ports::capabilities::references::{ReferenceRepository, ReferenceScope},
 };
 use aidash_domain::{
@@ -82,7 +82,7 @@ pub async fn start(scope: &mut dyn ReferenceScope, input: Upload) -> Result<Refe
 	if !limits.admission {
 		return Err(Error::Conflict("CAPABILITIES_DISABLED".into()));
 	}
-	lifecycle::validate_upload(&input, limits.reference_bytes)?;
+	lifecycle::validate_upload(&input)?;
 	scope.require_upload().await?;
 	let digest = aidash_domain::registry::rules::digest(&json!(["reference_upload", input]));
 	if let Some(previous) = scope.cached(input.idempotency_key, &digest).await? {
@@ -192,16 +192,33 @@ pub async fn commit(scope: &mut dyn ReferenceScope, id: Uuid) -> Result<Referenc
 		scope: FileScope::References,
 		provenance: json!({"kind":"reference","id":id}),
 	};
-	let bytes = scope.read(&original).await?;
-	settle(&mut record, &original, &bytes);
+	let readability = classify(scope, &original).await?;
+	settle(&mut record, &original, readability);
 	scope.update(&mut record).await?;
 	Ok(lifecycle::view(&record)?)
 }
+/// How the original is read, decided from its parts: a book is never held
+/// whole to look at its first bytes (#1168).
+async fn classify(scope: &mut dyn ReferenceScope, original: &FileEntry) -> Result<Readability> {
+	let mut check = lifecycle::ReadabilityCheck::default();
+	let mut offset = 0;
+	while offset < original.size {
+		let part = scope.read_chunk(original, offset).await?;
+		if part.is_empty() {
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		offset += part.len() as u64;
+		if check.feed(&part).is_some() {
+			break;
+		}
+	}
+	Ok(check.finish())
+}
 /// Text is ready at once. Only a file the parser must open waits for a Pod.
-fn settle(record: &mut Record, original: &FileEntry, bytes: &[u8]) {
+fn settle(record: &mut Record, original: &FileEntry, readability: Readability) {
 	record.data["original"] = json!(original);
 	record.expires_at = None;
-	match lifecycle::readability(bytes) {
+	match readability {
 		Readability::Parser => {
 			record.data["operation_id"] = json!(Uuid::new_v4());
 			record.state = "extracting".into();
@@ -227,8 +244,8 @@ pub async fn add_batch(
 	if !limits.admission {
 		return Err(Error::Conflict("CAPABILITIES_DISABLED".into()));
 	}
-	if files.is_empty() || files.len() > limits.reference_files {
-		return Err(Error::Invalid("REFERENCE_BATCH_LIMIT".into()));
+	if files.is_empty() {
+		return Err(Error::Invalid("REFERENCE_BATCH_EMPTY".into()));
 	}
 	scope.require_upload().await?;
 	let mut result = BatchResult::default();
@@ -242,7 +259,7 @@ pub async fn add_batch(
 				.push(BatchOutcome::refused(path, "DUPLICATE_PATH"));
 			continue;
 		}
-		let bytes = match prepare_batch_file(&path, &file.data, limits.reference_bytes) {
+		let bytes = match prepare_batch_file(&path, &file.data) {
 			Ok(bytes) => bytes,
 			Err(code) => {
 				result.files.push(BatchOutcome::refused(path, code));
@@ -278,19 +295,15 @@ pub async fn add_batch(
 fn file_name(path: &str) -> &str {
 	path.rsplit('/').next().unwrap_or(path)
 }
-fn prepare_batch_file(
-	path: &str,
-	data: &str,
-	maximum: u64,
-) -> std::result::Result<Vec<u8>, &'static str> {
+fn prepare_batch_file(path: &str, data: &str) -> std::result::Result<Vec<u8>, &'static str> {
 	// The Source refuses a path its extraction could collide with, so refuse it here
 	// rather than report a file as added that no Source can bind.
 	if !aidash_domain::capabilities::references::valid_path(path) {
 		return Err("INVALID_PATH");
 	}
 	let bytes = STANDARD.decode(data).map_err(|_| "INVALID_DATA")?;
-	if bytes.is_empty() || bytes.len() as u64 > maximum || file_name(path).len() > 255 {
-		return Err("REFERENCE_UPLOAD_LIMIT");
+	if bytes.is_empty() || file_name(path).len() > 255 {
+		return Err("INVALID_REFERENCE_UPLOAD");
 	}
 	Ok(bytes)
 }
@@ -307,7 +320,7 @@ async fn store_batch_file(
 		size: bytes.len() as u64,
 		digest: digest.to_owned(),
 	};
-	lifecycle::validate_upload(&input, scope.limits()?.reference_bytes)?;
+	lifecycle::validate_upload(&input)?;
 	let id = Uuid::new_v4();
 	let mut record = scope
 		.insert(
@@ -329,7 +342,7 @@ async fn store_batch_file(
 		scope: FileScope::References,
 		provenance: json!({"kind":"reference","id":id}),
 	};
-	settle(&mut record, &original, bytes);
+	settle(&mut record, &original, lifecycle::readability(bytes));
 	scope.update(&mut record).await?;
 	Ok(record)
 }
@@ -382,14 +395,12 @@ pub async fn bound_files(
 	scope: &mut dyn ReferenceScope,
 	config: &AgentConfig,
 ) -> Result<Vec<FileEntry>> {
-	let limits = scope.limits()?;
-	if config.reference_attachments.len() > limits.reference_files
-		|| (!config.reference_attachments.is_empty() && !config.core_capabilities.files)
-	{
-		return Err(Error::Invalid("REFERENCE_SET_LIMIT".into()));
+	// A Reference set has no count, size or text cap: the Tenant's storage
+	// bounds its files (#1168 decision 5). Its files are read with file tools.
+	if !config.reference_attachments.is_empty() && !config.core_capabilities.files {
+		return Err(Error::Invalid("REFERENCE_SET_REQUIRES_FILES".into()));
 	}
 	let mut files = Vec::new();
-	let mut text = 0;
 	let ids = config
 		.reference_attachments
 		.iter()
@@ -412,13 +423,9 @@ pub async fn bound_files(
 			continue;
 		};
 		let mut original: FileEntry = serde_json::from_value(record.data["original"].clone())?;
-		if original.size > limits.reference_bytes {
-			return Err(Error::Invalid("REFERENCE_SET_LIMIT".into()));
-		}
 		if original.digest != attachment.digest {
 			return Err(Error::Conflict("REFERENCE_CHANGED".into()));
 		}
-		text += lifecycle::text_bytes(&record.data);
 		let path = format!("{REFERENCE_SET_ROOT}/{}", attachment.path);
 		if let Some(mut extracted) =
 			serde_json::from_value::<Option<FileEntry>>(record.data["extraction"].clone())?
@@ -429,128 +436,286 @@ pub async fn bound_files(
 		original.path = path;
 		files.push(original);
 	}
-	if text > limits.reference_text_bytes as u64 {
-		return Err(Error::Invalid("REFERENCE_SET_LIMIT".into()));
-	}
 	if aidash_domain::capabilities::operations::has_input_path_collision(&files) {
 		return Err(Error::Invalid("REFERENCE_PATH_COLLISION".into()));
 	}
 	Ok(files)
 }
+/// A Reference file's extraction target: Runner requests with the uploader's
+/// authority, and the stored object its text is written to in parts.
+struct ExtractionTarget<'a> {
+	scope: &'a mut dyn ReferenceScope,
+	original: &'a FileEntry,
+	size: u64,
+	stored: Option<(Uuid, String)>,
+}
+
+#[async_trait::async_trait]
+impl extraction::OriginalSource for ExtractionTarget<'_> {
+	async fn read_part(&mut self, offset: u64) -> Result<Vec<u8>> {
+		if offset >= self.original.size {
+			return Ok(Vec::new());
+		}
+		self.scope.read_chunk(self.original, offset).await
+	}
+}
+
+/// Whether a Runner refusal says its state volume has no room for the
+/// document; the extraction waits and retries, naming the volume.
+fn disk_full(error: &Error) -> Option<String> {
+	match error {
+		Error::External(message) if message.contains("runner_disk_full") => Some(message.clone()),
+		_ => None,
+	}
+}
+
+#[async_trait::async_trait]
+impl extraction::OutputTransfer for ExtractionTarget<'_> {
+	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+		self.scope.request(method, path, body).await
+	}
+	async fn begin(&mut self, size: u64) -> Result<()> {
+		self.size = size;
+		self.scope.begin_object("reference_extraction", size).await
+	}
+	async fn write(&mut self, bytes: &[u8]) -> Result<()> {
+		self.scope.write_original(bytes).await
+	}
+	async fn finish(&mut self, digest: &str) -> Result<()> {
+		self.stored = Some(self.scope.finish_original(digest).await?);
+		Ok(())
+	}
+}
+
+/// Advance one Reference file's extraction by one step. The dispatch intent is
+/// committed before the Runner is asked, so a lost reply only observes or
+/// resumes the same parser. The extractor writes its text to a file that is
+/// fetched in parts (#1168 decision 6); nothing here holds the whole text.
 pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()> {
 	let snapshot = repository.snapshot(id).await?;
 	let mut scope = repository.begin(&snapshot).await?;
 	let limits = scope.limits()?;
-	let result=Box::pin(async {
-        let mut record=get(&mut *scope,id,"reference.upload").await?;
-        if record.state!="extracting" {return Ok(());}
-        let original:FileEntry=serde_json::from_value(record.data["original"].clone())?;
-        let operation:Uuid=serde_json::from_value(record.data["operation_id"].clone())?;
-        let path=format!("/v1/operations/{operation}");
-        let digest=aidash_domain::registry::rules::digest(&json!(["extract/1",id,original]));
-        if !limits.admission && record.data["instance"].is_null() {
-            // No dispatch intent was committed, so rollback can stop this
-            // upload without contacting or starting an execution environment.
-            record.state="ready".into();record.expires_at=None;
-            record.data["extraction_state"]=json!("admission_disabled");
-            return scope.update(&mut record).await;
-        }
-        // JSON can expand each text byte to six escaped bytes. Pin the budget
-        // with the dispatch intent so a lost reply never changes its request.
-        let text_budget=lifecycle::text_budget(&record,limits.reference_file_text_bytes,limits.output_bytes);
-        if limits.admission && text_budget<4 && record.data["instance"].is_null() {
-            record.state="ready".into();record.expires_at=None;
-            record.data["extraction_state"]=json!("output_limit");
-            return scope.update(&mut record).await;
-        }
-        let health=if limits.admission {
-            match scope.verified_health().await {
-                Ok(health)=>health,
-                Err(_)=>{
-                    // Keep the original and retry after whoever runs the Deployment repairs the
-                    // deployment; never start a parser under different limits.
-                    record.data["extraction_state"]=json!("runtime_unavailable");
-                    return scope.update(&mut record).await;
-                }
-            }
-        } else { scope.request("GET","/v1/health",None).await? };
-        let image=limits.runner_image.as_deref().ok_or(Error::Forbidden)?;
-        if health["verified"]!=true||health["image"]!=image {return Err(Error::Conflict("EXTRACTOR_UNAVAILABLE".into()));}
-        if record.data["instance"].is_null() {
-            // The admission intent survives a lost HTTP reply. Retrying this
-            // immutable operation identity only observes or resumes that parser.
-            record.data["instance"]=health["instance"].clone();
-            record.data["dispatch_pending"]=json!(true);
-            record.data["text_budget"]=json!(text_budget);
-            return scope.update(&mut record).await;
-        }
-        if record.data["instance"]!=health["instance"] {record.state="failed".into();record.data["extraction_state"]=json!("runtime_lost");return scope.update(&mut record).await;}
-        let observed=if !limits.admission {
-            // An intent may have reached the runner before a lost reply.
-            // Cancel by its immutable identity; never submit or stage anew.
-            scope.request("POST",&format!("{path}/cancel"),None).await?
-        } else if record.data["dispatch_pending"]==true {
-            scope.request("POST","/v1/operations",Some(json!({"operation_id":operation,"area_id":id,"epoch":1,"digest":digest,"kind":"shell","code":format!("python -I /opt/aidash/extract.py {} {} {}",text_budget,limits.reference_pages,limits.reference_bytes),"seconds":limits.operation_seconds,"files":[{"file_id":original.file_id,"path":"original","scope":"references","size":original.size,"digest":original.digest}]}))).await?
-        } else {scope.request("GET",&path,None).await?};
-        match observed["status"].as_str() {
-            Some("awaiting_files")=>{
-                let mut offset=0;
-                while offset<original.size {
-                    let bytes=scope.read_chunk(&original,offset).await?;
-                    scope.request("POST",&format!("{path}/inputs/{}?offset={offset}",original.file_id),Some(json!({"data":STANDARD.encode(&bytes)}))).await?;
-                    offset+=bytes.len() as u64;
-                }
-                scope.request("POST",&format!("{path}/start"),None).await?;
-                record.data["dispatch_pending"]=json!(false);
-            }
-            Some("completed") if observed["termination_confirmed"]==true=>{
-                if observed["truncated"]==true {
-                    finish_extraction(&mut record,"output_limit",&digest);
-                    return scope.update(&mut record).await;
-                }
-                if !limits.admission {
-                    finish_extraction(&mut record,"admission_disabled",&digest);
-                    return scope.update(&mut record).await;
-                }
-                let bytes=STANDARD.decode(observed["stdout"].as_str().ok_or(Error::Forbidden)?).map_err(|_|Error::Invalid("EXTRACTION_RESULT".into()))?;
-                let maximum=(limits.reference_file_text_bytes*6+lifecycle::OUTPUT_OVERHEAD as usize).min(limits.output_bytes as usize);
-                if bytes.len()>maximum {
-                    finish_extraction(&mut record,"output_limit",&digest);
-                    return scope.update(&mut record).await;
-                }
-                let extracted:Value=match serde_json::from_slice(&bytes) {
-                    Ok(value)=>value,
-                    Err(_)=>{
-                        finish_extraction(&mut record,"extraction_failed",&digest);
-                        return scope.update(&mut record).await;
-                    }
-                };
-                let (Some(text),Some(state))=(extracted["text"].as_str(),extracted["state"].as_str()) else {
-                    finish_extraction(&mut record,"extraction_failed",&digest);
-                    return scope.update(&mut record).await;
-                };
-                if text.len()>limits.reference_file_text_bytes || !lifecycle::extraction_state_supported(state) {
-                    finish_extraction(&mut record,"output_limit",&digest);
-                    return scope.update(&mut record).await;
-                }
-                if !text.is_empty() {
-                    let (file_id,digest)=scope.put("reference_extraction",text.as_bytes()).await?;
-                    record.data["extraction"]=json!(FileEntry{file_id,path:"extracted.txt".into(),size:text.len() as u64,digest,media_type:"text/plain; charset=utf-8".into(),scope:FileScope::References,provenance:json!({"kind":"reference","id":id,"locations":"page or sheet/cell labels in the extracted text"})});
-                }
-                let pages:Vec<u32>=serde_json::from_value(extracted["pages_without_text"].clone()).unwrap_or_default();
-                record.data["pages_without_text"]=json!(pages);
-                record.data["page_count"]=extracted["page_count"].clone();
-                finish_extraction(&mut record,state,&digest);
-            }
-            Some("failed"|"cancelled") if observed["termination_confirmed"]==true=>{
-                finish_extraction(&mut record,if limits.admission {"extraction_failed"} else {"admission_disabled"},&digest);
-            }
-            Some("uncertain"|"absent")=>{record.state="ready".into();record.expires_at=None;record.data["extraction_state"]=json!(if limits.admission {"extraction_failed"} else {"admission_disabled"});}
-            Some("accepted"|"starting"|"running"|"finishing"|"cancelling")=>{record.data["dispatch_pending"]=json!(false);}
-            _=>return Err(Error::Conflict("EXTRACTION_STATE_UNAVAILABLE".into())),
-        }
-        scope.update(&mut record).await
-    }).await;
+	let result = Box::pin(async {
+		let mut record = get(&mut *scope, id, "reference.upload").await?;
+		if record.state != "extracting" {
+			return Ok(());
+		}
+		let original: FileEntry = serde_json::from_value(record.data["original"].clone())?;
+		let operation: Uuid = serde_json::from_value(record.data["operation_id"].clone())?;
+		let path = format!("/v1/operations/{operation}");
+		let digest = aidash_domain::registry::rules::digest(&json!(["extract/1", id, original]));
+		if !limits.admission && record.data["instance"].is_null() {
+			// No dispatch intent was committed, so rollback can stop this
+			// upload without contacting or starting an execution environment.
+			record.state = "ready".into();
+			record.expires_at = None;
+			record.data["extraction_state"] = json!("admission_disabled");
+			return scope.update(&mut record).await;
+		}
+		let health = if limits.admission {
+			match scope.verified_health().await {
+				Ok(health) => health,
+				Err(_) => {
+					// Keep the original and retry after whoever runs the Deployment repairs the
+					// deployment; never start a parser under different limits.
+					record.data["extraction_state"] = json!("runtime_unavailable");
+					return scope.update(&mut record).await;
+				}
+			}
+		} else {
+			scope.request("GET", "/v1/health", None).await?
+		};
+		let image = limits.runner_image.as_deref().ok_or(Error::Forbidden)?;
+		if health["verified"] != true || health["image"] != image {
+			return Err(Error::Conflict("EXTRACTOR_UNAVAILABLE".into()));
+		}
+		if record.data["instance"].is_null() {
+			// Count the pages first: the extraction gets 30 s for each
+			// (#1168 decision 6). A document the count cannot open settles now.
+			let counted = {
+				let mut target = ExtractionTarget {
+					scope: &mut *scope,
+					original: &original,
+					size: 0,
+					stored: None,
+				};
+				extraction::count(
+					&mut target,
+					&extraction::Original {
+						size: original.size,
+						digest: original.digest.clone(),
+					},
+				)
+				.await
+			};
+			let units = match counted {
+				Ok(extraction::Counted::Units(units)) => units,
+				Ok(extraction::Counted::Settled(state)) => {
+					finish_extraction(&mut record, &state, &digest);
+					record.data["receipt_pending"] = json!(false);
+					return scope.update(&mut record).await;
+				}
+				Err(error) => {
+					let Some(reason) = disk_full(&error) else {
+						return Err(error);
+					};
+					record.data["extraction_state"] = json!("runner_disk_full");
+					record.data["extraction_reason"] = json!(reason);
+					return scope.update(&mut record).await;
+				}
+			};
+			// The admission intent survives a lost HTTP reply. Retrying this
+			// immutable operation identity only observes or resumes that parser.
+			// The command and its time, from the counted pages, are pinned with it.
+			let (code, seconds) = extraction::rules::extraction_command(units);
+			record.data["instance"] = health["instance"].clone();
+			record.data["dispatch_pending"] = json!(true);
+			record.data["command"] = json!({"code":code,"seconds":seconds,"units":units});
+			record.data["extraction_reason"] = Value::Null;
+			return scope.update(&mut record).await;
+		}
+		if record.data["instance"] != health["instance"] {
+			record.state = "failed".into();
+			record.data["extraction_state"] = json!("runtime_lost");
+			return scope.update(&mut record).await;
+		}
+		let observed = if !limits.admission {
+			// An intent may have reached the runner before a lost reply.
+			// Cancel by its immutable identity; never submit or stage anew.
+			scope
+				.request("POST", &format!("{path}/cancel"), None)
+				.await?
+		} else if record.data["dispatch_pending"] == true {
+			let code = record.data["command"]["code"]
+				.as_str()
+				.ok_or(Error::Forbidden)?;
+			let seconds = record.data["command"]["seconds"]
+				.as_u64()
+				.ok_or(Error::Forbidden)?;
+			let units = record.data["command"]["units"]
+				.as_u64()
+				.ok_or(Error::Forbidden)?;
+			let outputs = [
+				extraction::rules::EXTRACTION_OUTPUT,
+				extraction::rules::OUTLINE_OUTPUT,
+			];
+			let request = extraction::rules::OperationRequest {
+				operation,
+				area: id,
+				digest: &digest,
+				code,
+				seconds,
+				file: original.file_id,
+				size: original.size,
+				file_digest: &original.digest,
+				outputs: &outputs,
+				work_units: units,
+				// The receipt sweep acknowledges it; revocation may still ask.
+				release_on_ack: false,
+			};
+			match scope
+				.request("POST", "/v1/operations", Some(request.body()))
+				.await
+			{
+				Ok(observed) => observed,
+				Err(error) => {
+					// No room on the Runner's state volume: keep the intent and
+					// retry, showing the person which volume is full.
+					let Some(reason) = disk_full(&error) else {
+						return Err(error);
+					};
+					record.data["extraction_state"] = json!("runner_disk_full");
+					record.data["extraction_reason"] = json!(reason);
+					return scope.update(&mut record).await;
+				}
+			}
+		} else {
+			scope.request("GET", &path, None).await?
+		};
+		match observed["status"].as_str() {
+			Some("awaiting_files") => {
+				let mut offset = 0;
+				while offset < original.size {
+					let bytes = scope.read_chunk(&original, offset).await?;
+					scope
+						.request(
+							"POST",
+							&format!("{path}/inputs/{}?offset={offset}", original.file_id),
+							Some(json!({"data":STANDARD.encode(&bytes)})),
+						)
+						.await?;
+					offset += bytes.len() as u64;
+				}
+				scope
+					.request("POST", &format!("{path}/start"), None)
+					.await?;
+				record.data["dispatch_pending"] = json!(false);
+			}
+			Some("completed") if observed["termination_confirmed"] == true => {
+				if !limits.admission {
+					finish_extraction(&mut record, "admission_disabled", &digest);
+					return scope.update(&mut record).await;
+				}
+				let mut target = ExtractionTarget {
+					scope: &mut *scope,
+					original: &original,
+					size: 0,
+					stored: None,
+				};
+				let Some(extracted) =
+					extraction::settle_extraction(&mut target, operation, &observed).await?
+				else {
+					finish_extraction(&mut record, "extraction_failed", &digest);
+					return scope.update(&mut record).await;
+				};
+				let size = target.size;
+				if let Some((file_id, stored)) = target.stored.take() {
+					record.data["extraction"] = json!(FileEntry {
+						file_id,
+						path: "extracted.txt".into(),
+						size,
+						digest: stored,
+						media_type: "text/plain; charset=utf-8".into(),
+						scope: FileScope::References,
+						provenance: json!({"kind":"reference","id":id,"locations":"page, slide or sheet/cell labels; pages are separated by form feeds"}),
+					});
+				}
+				record.data["pages_without_text"] = json!(extracted.summary.pages_without_text);
+				record.data["skipped_pages"] = json!(extracted.summary.skipped_pages);
+				// Top-level PDF bookmarks, for a Reference Document's table of contents.
+				record.data["bookmarks"] = json!(extracted.bookmarks);
+				record.data["bookmarks_omitted"] = json!(extracted.bookmarks_omitted);
+				record.data["page_count"] = json!(extracted.summary.page_count);
+				finish_extraction(&mut record, &extracted.summary.state, &digest);
+			}
+			Some("failed" | "cancelled") if observed["termination_confirmed"] == true => {
+				finish_extraction(
+					&mut record,
+					if limits.admission {
+						"extraction_failed"
+					} else {
+						"admission_disabled"
+					},
+					&digest,
+				);
+			}
+			Some("uncertain" | "absent") => {
+				record.state = "ready".into();
+				record.expires_at = None;
+				record.data["extraction_state"] = json!(if limits.admission {
+					"extraction_failed"
+				} else {
+					"admission_disabled"
+				});
+			}
+			Some("accepted" | "starting" | "running" | "finishing" | "cancelling") => {
+				record.data["dispatch_pending"] = json!(false);
+			}
+			_ => return Err(Error::Conflict("EXTRACTION_STATE_UNAVAILABLE".into())),
+		}
+		scope.update(&mut record).await
+	})
+	.await;
 	scope.finish(result).await
 }
 #[derive(Default)]
@@ -601,5 +766,7 @@ pub async fn sweep(repository: &dyn ReferenceRepository, cursor: &mut Cursor) ->
 }
 use sha2::Digest as _;
 
+#[cfg(test)]
+mod extraction_tests;
 #[cfg(test)]
 mod tests;
