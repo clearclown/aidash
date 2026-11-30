@@ -87,14 +87,14 @@ async fn a_command_ensures_the_pod_and_records_what_the_runner_ran(#[future] pod
 #[derive(Debug, Clone, Copy)]
 enum Limit {
 	AboveMaximum,
-	BackgroundWithoutLimit,
+	BackgroundUnbounded,
 	NoticeWithoutBackground,
 }
 
 /// A time limit is checked at admission: nothing reaches the Runner (#756).
 #[rstest::rstest]
 #[case::above_the_maximum(Limit::AboveMaximum, "INVALID_SHELL_LIMIT")]
-#[case::background_without_a_limit(Limit::BackgroundWithoutLimit, "BACKGROUND_TIME_LIMIT_REQUIRED")]
+#[case::background_without_a_limit(Limit::BackgroundUnbounded, "BACKGROUND_TIME_LIMIT_REQUIRED")]
 #[case::notice_without_background(Limit::NoticeWithoutBackground, "INVALID_BACKGROUND_OPTIONS")]
 #[tokio::test]
 async fn an_invalid_time_limit_is_refused_before_the_runner(
@@ -108,7 +108,7 @@ async fn an_invalid_time_limit_is_refused_before_the_runner(
 	let mut input = shell_input("echo never");
 	match limit {
 		Limit::AboveMaximum => input["timeout_seconds"] = json!(10_000_000),
-		Limit::BackgroundWithoutLimit => {
+		Limit::BackgroundUnbounded => {
 			input["background"] = json!(true);
 			input.as_object_mut().unwrap().remove("timeout_seconds");
 		}
