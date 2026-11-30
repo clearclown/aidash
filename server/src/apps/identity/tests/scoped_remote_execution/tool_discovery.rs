@@ -69,15 +69,19 @@ async fn a_peer_discovers_the_allowance_minus_the_block_and_cannot_tell_blocked_
 	.await;
 	// Act
 	let blocked = offered(&p.a, &p.b).await;
-	let direct = common::peer_request(
-		&p.ba,
-		(&p.a, "acme"),
-		&node_of(&p.b).parse().unwrap(),
-		"",
-		"/federation/v0.1/scoped/tools/discover",
-		json!({}),
-	)
-	.await;
+	let receiver: aidash_domain::nodes::NodeAddress = node_of(&p.b).parse().unwrap();
+	let discover = |subject: &'static str| {
+		common::peer_request(
+			&p.ba,
+			(&p.a, "acme"),
+			&receiver,
+			subject,
+			"/federation/v0.1/scoped/tools/discover",
+			json!({}),
+		)
+	};
+	let anonymous = discover("").await;
+	let direct = discover("alice").await;
 	set_lists(
 		&p.b,
 		&p.a,
@@ -100,6 +104,11 @@ async fn a_peer_discovers_the_allowance_minus_the_block_and_cannot_tell_blocked_
 	assert!(
 		!listed.contains(&"python".to_owned()),
 		"a tool the Allowance never names is not offered: {blocked}"
+	);
+	assert_eq!(
+		anonymous.0, 403,
+		"a request that names no person of the peer sees nothing: {}",
+		anonymous.1
 	);
 	assert_eq!(direct.0, 200, "{}", direct.1);
 	assert_eq!(
