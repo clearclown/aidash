@@ -45347,17 +45347,17 @@
               "deployment": {
                 "$ref": "#/components/schemas/CapacityLimitsRow"
               },
+              "file_scratch_capacity_bytes": {
+                "description": "`[deployment] scratch_capacity_bytes`, used when no row sets a Scratch\nSpace ceiling.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
               "tenants": {
                 "items": {
                   "$ref": "#/components/schemas/CapacityLimitsRow"
                 },
                 "type": "array"
-              },
-              "file_scratch_capacity_bytes": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"],
-                "description": "`[deployment] scratch_capacity_bytes`, used when no row sets a Scratch\nSpace ceiling."
               }
             },
             "required": [
@@ -45370,15 +45370,7 @@
           "CapacityLimitsRow": {
             "description": "One row: the Deployment's (`tenant` absent) or a Tenant's override.",
             "properties": {
-              "tenant": {
-                "type": ["string", "null"]
-              },
               "retained_bytes": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "scratch_capacity_bytes": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
@@ -45387,6 +45379,14 @@
                 "description": "0 while nothing is stored.",
                 "format": "int64",
                 "type": "integer"
+              },
+              "scratch_capacity_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "tenant": {
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -45417,15 +45417,7 @@
           "CapacityLimitsRow": {
             "description": "One row: the Deployment's (`tenant` absent) or a Tenant's override.",
             "properties": {
-              "tenant": {
-                "type": ["string", "null"]
-              },
               "retained_bytes": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "scratch_capacity_bytes": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
@@ -45434,6 +45426,14 @@
                 "description": "0 while nothing is stored.",
                 "format": "int64",
                 "type": "integer"
+              },
+              "scratch_capacity_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "tenant": {
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -45464,15 +45464,7 @@
           "CapacityLimitsRow": {
             "description": "One row: the Deployment's (`tenant` absent) or a Tenant's override.",
             "properties": {
-              "tenant": {
-                "type": ["string", "null"]
-              },
               "retained_bytes": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "scratch_capacity_bytes": {
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
@@ -45481,6 +45473,14 @@
                 "description": "0 while nothing is stored.",
                 "format": "int64",
                 "type": "integer"
+              },
+              "scratch_capacity_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "tenant": {
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -50315,10 +50315,10 @@
                 "type": "boolean"
               },
               "capacity_bytes": {
+                "description": "The largest capacity a Tenant may set; `None` is no ceiling (#1168\ndecision 4). It is checked when settings change and never shrinks a\nvolume that exists.",
                 "format": "uint64",
                 "minimum": 0,
-                "type": ["integer", "null"],
-                "description": "The largest capacity a Tenant may set; `None` is no ceiling (#1168\ndecision 4). It is checked when settings change and never shrinks a\nvolume that exists."
+                "type": ["integer", "null"]
               },
               "cpu_millis": {
                 "format": "uint32",
