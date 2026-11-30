@@ -1197,7 +1197,7 @@ async fn an_unauthorized_policy_require_is_an_authority_pause_naming_the_tool(
 }
 #[rstest]
 #[tokio::test]
-async fn malformed_delegate_agent_keeps_the_json_error(
+async fn malformed_delegate_agent_is_a_rejected_call(
 	repository: Repository,
 	run: RunMetadata,
 	agent: AgentConfig,
@@ -1213,7 +1213,7 @@ async fn malformed_delegate_agent_keeps_the_json_error(
 			)
 		)
 		.await,
-		Err(Error::Json(_))
+		Err(Error::Invalid(message)) if message.starts_with("invalid arguments: /agent: ")
 	));
 	assert_eq!(repository.decisions().len(), 1);
 }

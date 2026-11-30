@@ -2658,7 +2658,7 @@ let forbidden_host = format!("http://localhost:{}/blocked", reqwest::Url::parse(
 						Some(forbidden_host)
 					}
 					4 => {
-						assert!(history[3]["result"]["error"].as_str().unwrap().contains("does not match"));
+						assert!(history[3]["result"]["error"].as_str().unwrap().contains("expected a string matching"));
 						None
 					}
 					_ => panic!("unexpected inference after final response"),

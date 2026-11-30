@@ -475,12 +475,9 @@ impl Plugin {
 		}
 	}
 }
-pub(crate) fn validate_arguments(schema: &Value, input: &Value) -> Result<()> {
-	jsonschema::validator_for(schema)
-		.map_err(|e| Error::Invalid(e.to_string()))?
-		.validate(input)
-		.map_err(|e| Error::Invalid(e.to_string()))
-}
+pub use arguments::check_call_arguments;
+use arguments::parse;
+pub(crate) use arguments::validate_arguments;
 
 fn child_task_model(run: &Run, input: &Value) -> Result<Option<aidash_domain::TaskModel>> {
 	let effort = input
@@ -524,10 +521,7 @@ impl Builtin {
 	}
 
 	pub async fn invoke(&self, ctx: &ToolContext<'_>, input: Value, key: &str) -> Result<Value> {
-		jsonschema::validator_for(&self.schema)
-			.map_err(|e| Error::Invalid(e.to_string()))?
-			.validate(&input)
-			.map_err(|e| Error::Invalid(e.to_string()))?;
+		validate_arguments(&self.schema, &input)?;
 		// A Workspace tool a saved Agent pins runs as the Thread tool that
 		// replaced it (#1008, ADR 0140).
 		match aidash_domain::tool::thread_tools::current(self.name) {
@@ -670,9 +664,7 @@ impl Builtin {
 				)
 			}
 			"agent_discover" => Ok(json!(
-				ctx.operations
-					.discover(&serde_json::from_value::<Search>(input)?)
-					.await?
+				ctx.operations.discover(&parse::<Search>(input)?).await?
 			)),
 			"task_create" => {
 				let assignee = input.get("assignee").cloned();
@@ -795,13 +787,12 @@ impl Builtin {
 			}
 			"artifact_publish" => Ok(json!(
 				ctx.operations
-					.artifact(key, &serde_json::from_value::<ArtifactInput>(input)?)
+					.artifact(key, &parse::<ArtifactInput>(input)?)
 					.await?
 			)),
 			"thread_message" => {
-				let files: Vec<String> = serde_json::from_value(
-					input.get("files").cloned().unwrap_or_else(|| json!([])),
-				)?;
+				let files: Vec<String> =
+					parse(input.get("files").cloned().unwrap_or_else(|| json!([])))?;
 				let descriptions: std::collections::BTreeMap<String, String> =
 					serde_json::from_value(
 						input
@@ -853,10 +844,16 @@ impl Builtin {
 							"file reads do not accept text ranges".into(),
 						));
 					}
+					// The fields come from a thread_search match. A model that browses with
+					// `path:"/"` or passes a document id leaves them out (#1165).
+					if FILE_SELECTION.iter().any(|field| input[*field].is_null()) {
+						return Err(Error::Invalid(FILE_SELECTION_HINT.into()));
+					}
 					let selection: aidash_domain::media::WorkingImageSelection =
-						serde_json::from_value(
+						parse(
 							json!({"file_id":id,"area_id":input["area_id"],"generation":input["generation"],"path":input["path"],"expected_digest":input["expected_digest"]}),
-						)?;
+						)
+						.map_err(|error| Error::Invalid(format!("{error}. {FILE_SELECTION_HINT}")))?;
 					let representation = input["representation"].as_str().unwrap_or("metadata");
 					return ctx
 						.operations
@@ -972,9 +969,8 @@ impl Builtin {
 				let resource = aidash_domain::oauth_connections::canonical_resource(required(
 					&input, "resource",
 				)?)?;
-				let scopes: Vec<String> = serde_json::from_value(
-					input.get("scopes").cloned().unwrap_or_else(|| json!([])),
-				)?;
+				let scopes: Vec<String> =
+					parse(input.get("scopes").cloned().unwrap_or_else(|| json!([])))?;
 				let scopes =
 					aidash_domain::oauth_connections::admissible_scopes(&scopes, None, None, None)?;
 				let prompt = json!({"resource":resource,"scopes":scopes,"reason":required(&input,"reason")?,"tool":"connection_request","message":format!("Connect to {resource} to continue this task.")}).to_string();
@@ -1024,6 +1020,9 @@ impl Builtin {
 		}
 	}
 }
+/// The fields of a `thread_read` with `kind=file`, all taken from a thread_search match.
+const FILE_SELECTION: [&str; 4] = ["area_id", "generation", "path", "expected_digest"];
+const FILE_SELECTION_HINT: &str = "kind=file opens one File version named by a thread_search match; pass its area_id, generation, path and expected_digest. It does not list directories.";
 pub fn required<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 	v[key]
 		.as_str()
@@ -1207,7 +1206,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "thread_read",
 			contract: aidash_domain::tool::builtin_contract("thread_read")
 				.expect("declared builtin"),
-			description: "Read an accessible record of this Thread or a Thread Attachment, or open a matched File using its exact Area, generation, path and digest. Use representation=model_input to select an attachment or image for the next inference; use attachment_copy to save an attachment in the Working Area. To read a record in a Subnode created by this Run, pass its thread_id. With kind=thread, the Subnode Thread ID alone also works. Members cannot read the creating Agent's Thread. Text records return bounded chunks with next_offset.",
+			description: "Read an accessible record of this Thread or a Thread Attachment, or open a File matched by thread_search using that match's exact Area, generation, path and digest. Use representation=model_input to select an attachment or image for the next inference; use attachment_copy to save an attachment in the Working Area. To read a record in a Subnode created by this Run, pass its thread_id. With kind=thread, the Subnode Thread ID alone also works. Members cannot read the creating Agent's Thread. Text records return bounded chunks with next_offset.",
 			schema: json!({"type":"object","required":["kind","id"],"properties":{"kind":{"enum":["thread","task","artifact","message","event","file","attachment"]},"id":string,"thread_id":string,"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":0,"maximum":16000},"area_id":{"type":"string"},"generation":{"type":"integer","minimum":1},"path":{"type":"string"},"expected_digest":{"type":"string"},"representation":{"enum":["metadata","model_input"]}},"additionalProperties":false}),
 		},
 		Builtin {
@@ -1362,6 +1361,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 }
 
 pub mod agent_plugin;
+mod arguments;
 pub mod configurator;
 pub mod exposure;
 #[cfg(test)]

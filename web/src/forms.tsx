@@ -853,11 +853,15 @@ export function EntityForm({
             <div key={modelSource} className="grid min-w-0 gap-4">
               {modelSource === "openrouter" ? (
                 <OpenRouterModelPicker
-                  entries={models}
                   onNameChange={setModelName}
                   tenant={
                     data.access.kind === "subject"
                       ? data.access.tenant
+                      : undefined
+                  }
+                  subject={
+                    data.access.kind === "subject"
+                      ? data.access.subject
                       : undefined
                   }
                 />

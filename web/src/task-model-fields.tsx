@@ -4,10 +4,7 @@ import { ApprovalReviewPanel } from "./approval-review";
 import { Dialog, DialogContent, DialogTitle } from "./components/ui/dialog";
 import { Hint, Alert } from "./components/patterns";
 import { NativeSelect } from "./components/ui/native-select";
-import {
-  OpenRouterModelPicker,
-  ReasoningSlider,
-} from "./openrouter-model-picker";
+import { TaskModelPicker, ReasoningSlider } from "./task-model-picker";
 import { useNodes } from "./nodes";
 import {
   openrouterModels,
@@ -226,7 +223,7 @@ export function useTaskModel(
     }
   };
   const fields = required && (
-    <OpenRouterModelPicker
+    <TaskModelPicker
       key={identity + generation}
       tenant={tenant}
       entries={data.registry}

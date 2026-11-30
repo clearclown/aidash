@@ -209,6 +209,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0117_oauth_client_provider"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
+	("knowledge", "0060_engine_job_error_detail"),
 	("federation", "0030_threads"),
 	("federation", "0031_transaction_parts"),
 	("federation", "0032_transaction_parts_state"),
@@ -299,6 +300,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0117_oauth_client_provider"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
+	("knowledge", "0060_engine_job_error_detail"),
 	("federation", "0030_threads"),
 	("federation", "0031_transaction_parts"),
 	("federation", "0032_transaction_parts_state"),
@@ -413,7 +415,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("federation"), ["0032_transaction_parts_state"]);
 	assert_eq!(head("registry"), ["0086_configurator_scratch_tool"]);
 	assert_eq!(head("execution"), ["0169_artifact_file_retention"]);
-	assert_eq!(head("knowledge"), ["0059_threads_state"]);
+	assert_eq!(head("knowledge"), ["0060_engine_job_error_detail"]);
 	assert_eq!(head("workspaces"), ["0068_task_models"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
@@ -819,6 +821,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("identity", "0117_oauth_client_provider"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
+			("knowledge", "0060_engine_job_error_detail"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -2591,6 +2594,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("identity", "0117_oauth_client_provider"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
+			("knowledge", "0060_engine_job_error_detail"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -5279,6 +5283,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0117_oauth_client_provider"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
+	("knowledge", "0060_engine_job_error_detail"),
 	("federation", "0030_threads"),
 	("federation", "0031_transaction_parts"),
 	("federation", "0032_transaction_parts_state"),
@@ -5887,6 +5892,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("identity", "0117_oauth_client_provider"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
+			("knowledge", "0060_engine_job_error_detail"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -6005,6 +6011,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("identity", "0117_oauth_client_provider"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
+			("knowledge", "0060_engine_job_error_detail"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -6131,6 +6138,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("identity", "0117_oauth_client_provider"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
+			("knowledge", "0060_engine_job_error_detail"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
