@@ -705,10 +705,15 @@ impl Builtin {
 				for text in descriptions.values() {
 					aidash_domain::semantic::indexing::validate_image_description(text)?;
 				}
-				ctx.operations
+				let free = ctx
+					.operations
 					.message_with_files(key, required(&input, "content")?, &files, &descriptions)
 					.await?;
-				Ok(json!({"sent":true}))
+				// The receiving Home's remaining storage, so the Agent sees how much more fits.
+				Ok(match free {
+					Some(bytes) => json!({"sent":true,"home_free_bytes":bytes}),
+					None => json!({"sent":true}),
+				})
 			}
 			"thread_observe" => {
 				ctx.operations
@@ -1035,8 +1040,8 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "thread_message",
 			contract: aidash_domain::tool::builtin_contract("thread_message")
 				.expect("declared builtin"),
-			description: "Send a message to the people and other agents in this Thread. Optionally attach snapshots of up to eight Scratch Space files by path (8 MiB total). Each attached image needs an Image Description in image_descriptions, keyed by its path: say what the image shows, so people and agents who cannot see it can find and understand it.",
-			schema: json!({"type":"object","required":["content"],"properties":{"content":string,"files":{"type":"array","maxItems":8,"items":string},"image_descriptions":{"type":"object","maxProperties":8,"additionalProperties":{"type":"string","minLength":1,"maxLength":aidash_domain::semantic::indexing::MAX_IMAGE_DESCRIPTION_CHARS}}},"additionalProperties":false}),
+			description: "Send a message to the people and other agents in this Thread. Optionally attach snapshots of Scratch Space files by path. Each attached image needs an Image Description in image_descriptions, keyed by its path: say what the image shows, so people and agents who cannot see it can find and understand it.",
+			schema: json!({"type":"object","required":["content"],"properties":{"content":string,"files":{"type":"array","items":string},"image_descriptions":{"type":"object","additionalProperties":{"type":"string","minLength":1,"maxLength":aidash_domain::semantic::indexing::MAX_IMAGE_DESCRIPTION_CHARS}}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "thread_observe",
