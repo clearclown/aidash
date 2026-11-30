@@ -1556,14 +1556,13 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 	] {
 		let page = if let (Some(parameter), Some(next)) = (parameter, next) {
 			let cursor = first[next].as_str().unwrap();
-			let query = url::form_urlencoded::Serializer::new(String::new())
-				.append_pair(parameter, cursor)
-				.finish();
+			let cursor =
+				percent_encoding::utf8_percent_encode(cursor, percent_encoding::NON_ALPHANUMERIC);
 			let (status, page) = request(
 				&world.app,
 				&world.token,
 				"GET",
-				&format!("{path}?{query}"),
+				&format!("{path}?{parameter}={cursor}"),
 				Value::Null,
 			)
 			.await;
