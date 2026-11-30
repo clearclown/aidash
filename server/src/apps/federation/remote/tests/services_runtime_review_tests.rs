@@ -13,17 +13,32 @@ fn part(message: Uuid, whole: &[u8], offset: usize, end: usize) -> Value {
 fn remote_attachment_joins_its_parts_and_checks_the_whole() {
 	// Arrange: an attachment sent in two parts (#1168 decision 13).
 	let message = Uuid::from_u128(7);
-	let whole = b"immutable bytes";
-	let digest = crate::apps::execution::repositories::capability_objects::digest(whole);
+	let whole: Vec<u8> = (0..MIN_ATTACHMENT_PART + 9)
+		.map(|index| index as u8)
+		.collect();
+	let digest = crate::apps::execution::repositories::capability_objects::digest(&whole);
+	let cut = MIN_ATTACHMENT_PART;
 	// Act
 	let parts = vec![
-		decode_attachment_part(part(message, whole, 0, 9), message, 0).unwrap(),
-		decode_attachment_part(part(message, whole, 9, whole.len()), message, 9).unwrap(),
+		decode_attachment_part(part(message, &whole, 0, cut), message, 0).unwrap(),
+		decode_attachment_part(part(message, &whole, cut, whole.len()), message, cut as u64)
+			.unwrap(),
 	];
 	// Assert
-	assert_eq!(parts[0].next_offset, Some(9));
+	assert_eq!(parts[0].next_offset, Some(cut as u64));
 	assert_eq!(parts[1].next_offset, None);
 	assert_eq!(join_attachment_parts(parts, &digest).unwrap().2, whole);
+}
+
+#[test]
+fn a_short_part_before_the_last_is_refused() {
+	// Tiny parts would turn one attachment into unbounded requests.
+	let message = Uuid::from_u128(7);
+	let whole = vec![1_u8; MIN_ATTACHMENT_PART + 9];
+	assert!(matches!(
+		decode_attachment_part(part(message, &whole, 0, 9), message, 0),
+		Err(Error::Conflict(_))
+	));
 }
 
 #[test]

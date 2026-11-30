@@ -788,6 +788,19 @@ impl Runtime {
 	fn object_path(&self, id: Uuid) -> PathBuf {
 		self.0.storage.join(id.simple().to_string())
 	}
+	/// Refuses with `STORAGE_QUOTA` when `additional` bytes would pass the
+	/// Tenant's retained storage (an assembled upload beyond its parts).
+	pub(crate) async fn check_capacity(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		tenant: &str,
+		additional: u64,
+	) -> Result<()> {
+		let additional =
+			i64::try_from(additional).map_err(|_| Error::Conflict("STORAGE_QUOTA".into()))?;
+		self.check_upload_quota(tx, tenant, additional, true, 0)
+			.await
+	}
 	/// Names an already stored, verified blob as a new object, without writing
 	/// its bytes again. The caller's transaction must hold another row naming
 	/// `digest` (an assembled upload), so collection cannot remove the blob

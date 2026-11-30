@@ -944,9 +944,15 @@ def render():
             tus = {"Tus-Resumable": "1.0.0"}
             name = route["name"]
             if method == "OPTIONS":
+                discovery = ('expect(res.getHeader("tus-version")).to.equal("1.0.0");'
+                             'expect(res.getHeader("tus-extension")).to.equal("creation,termination,expiration");'
+                             'expect(res.getHeader("tus-max-size")).to.equal(undefined);')
                 add(endpoint, "Discovery names the protocol without a credential", 204,
-                    checks='expect(res.getHeader("tus-version")).to.equal("1.0.0");'
-                    'expect(res.getHeader("tus-extension")).to.equal("creation,termination,expiration");')
+                    checks=discovery)
+                add(endpoint, "A Subject sees the same protocol", 204, headers=SUBJECT,
+                    checks=discovery)
+                add(endpoint, "A Deployment Administrator sees the same protocol", 204,
+                    headers=DEPLOYMENT_ADMINISTRATOR, checks=discovery)
                 continue
             add(endpoint, "Anonymous request is rejected", 401, headers=tus,
                 immutable=method != "GET")

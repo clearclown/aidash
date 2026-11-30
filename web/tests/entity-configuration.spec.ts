@@ -703,7 +703,7 @@ test("a folder of documents fills a Reference Source after a person reviews its 
       },
     });
   });
-  let sent: { path: string; data: string }[] = [];
+  const sent: { path: string; data: string }[] = [];
   await page.route("**/api/references", (route) => {
     const { upload_id, path } = route.request().postDataJSON();
     const index = sent.length;

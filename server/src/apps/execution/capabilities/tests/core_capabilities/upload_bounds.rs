@@ -312,4 +312,67 @@ async fn a_large_file_arrives_in_many_parts(#[future] capability_fixture: CoreFi
 	c.close().await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn a_whole_of_repeated_parts_cannot_pass_tenant_storage(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange: storage for 3 KiB more; identical parts are stored once.
+	let mut c = Box::pin(capability_fixture).await;
+	let used: i64 = sqlx::query_scalar("SELECT used_bytes FROM core_quotas WHERE tenant='acme'")
+		.fetch_optional(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap()
+		.unwrap_or(0);
+	let mut profile = (*c.f.store.capabilities.0).clone();
+	profile.retained_bytes = used as u64 + 3 * 1024;
+	profile.working_bytes = profile.retained_bytes;
+	c.f.store.capabilities = Runtime::new(profile).unwrap();
+	c.app.context.set_singleton(c.f.clone());
+	let whole = vec![b'r'; 8 * 1024];
+	let metadata = tus_metadata("repeated.bin", "", &whole);
+	let created = tus_request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/uploads",
+		&[("Upload-Length", "8192"), ("Upload-Metadata", &metadata)],
+		&[],
+	)
+	.await;
+	let location = created.header("Location").unwrap().to_owned();
+	// Act: seven parts fit, as each repeats the first.
+	for index in 0..7 {
+		let offset = (index * 1024).to_string();
+		let sent = tus_request(
+			&c.app,
+			&c.token,
+			"PATCH",
+			&location,
+			&[("Upload-Offset", &offset), OCTETS],
+			&whole[..1024],
+		)
+		.await;
+		assert_eq!(sent.status_code(), 204, "{}", body(&sent));
+	}
+	let last = tus_request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&location,
+		&[("Upload-Offset", "7168"), OCTETS],
+		&whole[..1024],
+	)
+	.await;
+	// Assert: the 8 KiB whole would add 7 KiB, more than storage holds.
+	assert_eq!(last.status_code(), 409, "{}", body(&last));
+	assert!(body(&last).contains("STORAGE_QUOTA"));
+	let digest: Option<String> = sqlx::query_scalar("SELECT digest FROM core_tus_uploads")
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(digest, None, "the whole was not assembled");
+	c.close().await;
+}
+
 use reinhardt::query::QueryStatementBuilder as _;

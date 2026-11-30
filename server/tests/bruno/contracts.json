@@ -9548,441 +9548,6 @@
     "uuid_parameters": ["id"]
   },
   {
-    "json": true,
-    "method": "POST",
-    "name": "reference_upload",
-    "path": "/api/references/uploads",
-    "query_parameters": [],
-    "responses": {
-      "200": {
-        "definitions": {
-          "FileEntry": {
-            "properties": {
-              "digest": {
-                "type": "string"
-              },
-              "file_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "media_type": {
-                "type": "string"
-              },
-              "path": {
-                "type": "string"
-              },
-              "provenance": {},
-              "scope": {
-                "$ref": "#/components/schemas/FileScope"
-              },
-              "size": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "file_id",
-              "path",
-              "digest",
-              "size",
-              "media_type",
-              "scope",
-              "provenance"
-            ],
-            "type": "object"
-          },
-          "FileScope": {
-            "enum": ["working", "references", "received"],
-            "type": "string"
-          },
-          "Reference": {
-            "properties": {
-              "digest": {
-                "type": "string"
-              },
-              "extraction": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/FileEntry"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "extraction_state": {
-                "type": ["string", "null"]
-              },
-              "media_type": {
-                "type": "string"
-              },
-              "name": {
-                "type": "string"
-              },
-              "original": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/FileEntry"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "page_count": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "pages_without_text": {
-                "description": "Pages of a PDF, counted from 1, whose text an Agent cannot read.",
-                "items": {
-                  "format": "uint32",
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "type": "array"
-              },
-              "reference_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "revision": {
-                "format": "int64",
-                "type": "integer"
-              },
-              "size": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "state": {
-                "type": "string"
-              },
-              "uploaded_bytes": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "reference_id",
-              "revision",
-              "state",
-              "name",
-              "media_type",
-              "size",
-              "digest",
-              "uploaded_bytes",
-              "original",
-              "extraction",
-              "extraction_state",
-              "pages_without_text",
-              "page_count"
-            ],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "$ref": "#/components/schemas/Reference"
-        }
-      }
-    },
-    "source": "server/src/apps/execution/capabilities/views/management.rs",
-    "uuid_parameters": []
-  },
-  {
-    "json": true,
-    "method": "POST",
-    "name": "reference_chunk",
-    "path": "/api/references/{id}/chunks",
-    "query_parameters": [],
-    "responses": {
-      "200": {
-        "definitions": {
-          "FileEntry": {
-            "properties": {
-              "digest": {
-                "type": "string"
-              },
-              "file_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "media_type": {
-                "type": "string"
-              },
-              "path": {
-                "type": "string"
-              },
-              "provenance": {},
-              "scope": {
-                "$ref": "#/components/schemas/FileScope"
-              },
-              "size": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "file_id",
-              "path",
-              "digest",
-              "size",
-              "media_type",
-              "scope",
-              "provenance"
-            ],
-            "type": "object"
-          },
-          "FileScope": {
-            "enum": ["working", "references", "received"],
-            "type": "string"
-          },
-          "Reference": {
-            "properties": {
-              "digest": {
-                "type": "string"
-              },
-              "extraction": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/FileEntry"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "extraction_state": {
-                "type": ["string", "null"]
-              },
-              "media_type": {
-                "type": "string"
-              },
-              "name": {
-                "type": "string"
-              },
-              "original": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/FileEntry"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "page_count": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "pages_without_text": {
-                "description": "Pages of a PDF, counted from 1, whose text an Agent cannot read.",
-                "items": {
-                  "format": "uint32",
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "type": "array"
-              },
-              "reference_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "revision": {
-                "format": "int64",
-                "type": "integer"
-              },
-              "size": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "state": {
-                "type": "string"
-              },
-              "uploaded_bytes": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "reference_id",
-              "revision",
-              "state",
-              "name",
-              "media_type",
-              "size",
-              "digest",
-              "uploaded_bytes",
-              "original",
-              "extraction",
-              "extraction_state",
-              "pages_without_text",
-              "page_count"
-            ],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "$ref": "#/components/schemas/Reference"
-        }
-      }
-    },
-    "source": "server/src/apps/execution/capabilities/views/management.rs",
-    "uuid_parameters": ["id"]
-  },
-  {
-    "json": false,
-    "method": "POST",
-    "name": "reference_commit",
-    "path": "/api/references/{id}/commit",
-    "query_parameters": [],
-    "responses": {
-      "200": {
-        "definitions": {
-          "FileEntry": {
-            "properties": {
-              "digest": {
-                "type": "string"
-              },
-              "file_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "media_type": {
-                "type": "string"
-              },
-              "path": {
-                "type": "string"
-              },
-              "provenance": {},
-              "scope": {
-                "$ref": "#/components/schemas/FileScope"
-              },
-              "size": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "file_id",
-              "path",
-              "digest",
-              "size",
-              "media_type",
-              "scope",
-              "provenance"
-            ],
-            "type": "object"
-          },
-          "FileScope": {
-            "enum": ["working", "references", "received"],
-            "type": "string"
-          },
-          "Reference": {
-            "properties": {
-              "digest": {
-                "type": "string"
-              },
-              "extraction": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/FileEntry"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "extraction_state": {
-                "type": ["string", "null"]
-              },
-              "media_type": {
-                "type": "string"
-              },
-              "name": {
-                "type": "string"
-              },
-              "original": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/FileEntry"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "page_count": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "pages_without_text": {
-                "description": "Pages of a PDF, counted from 1, whose text an Agent cannot read.",
-                "items": {
-                  "format": "uint32",
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "type": "array"
-              },
-              "reference_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "revision": {
-                "format": "int64",
-                "type": "integer"
-              },
-              "size": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "state": {
-                "type": "string"
-              },
-              "uploaded_bytes": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "reference_id",
-              "revision",
-              "state",
-              "name",
-              "media_type",
-              "size",
-              "digest",
-              "uploaded_bytes",
-              "original",
-              "extraction",
-              "extraction_state",
-              "pages_without_text",
-              "page_count"
-            ],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "$ref": "#/components/schemas/Reference"
-        }
-      }
-    },
-    "source": "server/src/apps/execution/capabilities/views/management.rs",
-    "uuid_parameters": ["id"]
-  },
-  {
     "json": false,
     "method": "GET",
     "name": "reference_inspect",
@@ -12265,11 +11830,11 @@
     "uuid_parameters": ["id"]
   },
   {
-    "json": false,
+    "json": true,
     "method": "POST",
     "name": "channel-attachment-upload",
     "path": "/api/threads/{id}/attachments",
-    "query_parameters": ["filename", "idempotency_key", "media_type"],
+    "query_parameters": [],
     "responses": {
       "200": {
         "definitions": {
@@ -50978,224 +50543,6 @@
   {
     "json": true,
     "method": "POST",
-    "name": "reference_batch",
-    "path": "/api/references/batch",
-    "query_parameters": [],
-    "responses": {
-      "200": {
-        "definitions": {
-          "Attachment": {
-            "additionalProperties": false,
-            "properties": {
-              "digest": {
-                "type": "string"
-              },
-              "path": {
-                "description": "Where an Agent sees this file, relative to its Reference set.",
-                "type": "string"
-              },
-              "reference_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": ["reference_id", "digest", "path"],
-            "type": "object"
-          },
-          "FileEntry": {
-            "properties": {
-              "digest": {
-                "type": "string"
-              },
-              "file_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "media_type": {
-                "type": "string"
-              },
-              "path": {
-                "type": "string"
-              },
-              "provenance": {},
-              "scope": {
-                "$ref": "#/components/schemas/FileScope"
-              },
-              "size": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "file_id",
-              "path",
-              "digest",
-              "size",
-              "media_type",
-              "scope",
-              "provenance"
-            ],
-            "type": "object"
-          },
-          "FileScope": {
-            "enum": ["working", "references", "received"],
-            "type": "string"
-          },
-          "Reference": {
-            "properties": {
-              "digest": {
-                "type": "string"
-              },
-              "extraction": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/FileEntry"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "extraction_state": {
-                "type": ["string", "null"]
-              },
-              "media_type": {
-                "type": "string"
-              },
-              "name": {
-                "type": "string"
-              },
-              "original": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/FileEntry"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "page_count": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "pages_without_text": {
-                "description": "Pages of a PDF, counted from 1, whose text an Agent cannot read.",
-                "items": {
-                  "format": "uint32",
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "type": "array"
-              },
-              "reference_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "revision": {
-                "format": "int64",
-                "type": "integer"
-              },
-              "size": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "state": {
-                "type": "string"
-              },
-              "uploaded_bytes": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "reference_id",
-              "revision",
-              "state",
-              "name",
-              "media_type",
-              "size",
-              "digest",
-              "uploaded_bytes",
-              "original",
-              "extraction",
-              "extraction_state",
-              "pages_without_text",
-              "page_count"
-            ],
-            "type": "object"
-          },
-          "ReferenceBatchOutcome": {
-            "properties": {
-              "duplicate_of": {
-                "description": "Another path in this request holds the same content.",
-                "type": ["string", "null"]
-              },
-              "error": {
-                "type": ["string", "null"]
-              },
-              "path": {
-                "type": "string"
-              },
-              "reference": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/Reference"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "reused": {
-                "description": "An existing Reference with the same content was returned.",
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "path",
-              "reference",
-              "reused",
-              "duplicate_of",
-              "error"
-            ],
-            "type": "object"
-          },
-          "ReferenceBatchResult": {
-            "properties": {
-              "files": {
-                "items": {
-                  "$ref": "#/components/schemas/ReferenceBatchOutcome"
-                },
-                "type": "array"
-              },
-              "references": {
-                "description": "Entries ready to paste into a `reference_attachments` Source.",
-                "items": {
-                  "$ref": "#/components/schemas/Attachment"
-                },
-                "type": "array"
-              }
-            },
-            "required": ["files", "references"],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "$ref": "#/components/schemas/ReferenceBatchResult"
-        }
-      }
-    },
-    "source": "server/src/apps/execution/capabilities/views/management.rs",
-    "uuid_parameters": []
-  },
-  {
-    "json": true,
-    "method": "POST",
     "name": "execution-decline-call",
     "path": "/api/executions/{id}/declined-calls",
     "query_parameters": [],
@@ -62866,74 +62213,8 @@
   {
     "json": true,
     "method": "POST",
-    "name": "drive-upload-start",
+    "name": "drive-upload",
     "path": "/api/nodes/{node}/drive/uploads",
-    "query_parameters": [],
-    "responses": {
-      "200": {
-        "definitions": {
-          "DriveUploadReceipt": {
-            "properties": {
-              "id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "uploaded_bytes": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": ["id", "uploaded_bytes"],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "$ref": "#/components/schemas/DriveUploadReceipt"
-        }
-      }
-    },
-    "source": "server/src/apps/drives/views.rs",
-    "uuid_parameters": []
-  },
-  {
-    "json": true,
-    "method": "POST",
-    "name": "drive-upload-part",
-    "path": "/api/nodes/{node}/drive/uploads/{id}/chunks",
-    "query_parameters": [],
-    "responses": {
-      "200": {
-        "definitions": {
-          "DriveUploadReceipt": {
-            "properties": {
-              "id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "uploaded_bytes": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": ["id", "uploaded_bytes"],
-            "type": "object"
-          }
-        },
-        "schema": {
-          "$ref": "#/components/schemas/DriveUploadReceipt"
-        }
-      }
-    },
-    "source": "server/src/apps/drives/views.rs",
-    "uuid_parameters": ["id"]
-  },
-  {
-    "json": false,
-    "method": "POST",
-    "name": "drive-upload-commit",
-    "path": "/api/nodes/{node}/drive/uploads/{id}/commit",
     "query_parameters": [],
     "responses": {
       "200": {
@@ -62941,55 +62222,55 @@
           "DrivePublication": {
             "oneOf": [
               {
+                "type": "object",
+                "required": ["status", "version"],
                 "properties": {
                   "status": {
-                    "enum": ["published"],
-                    "type": "string"
+                    "type": "string",
+                    "enum": ["published"]
                   },
                   "version": {
                     "$ref": "#/components/schemas/DriveVersionRef"
                   }
-                },
-                "required": ["status", "version"],
-                "type": "object"
+                }
               },
               {
+                "type": "object",
+                "required": ["status", "paths"],
                 "properties": {
                   "paths": {
+                    "type": "array",
                     "items": {
                       "type": "string"
-                    },
-                    "type": "array"
+                    }
                   },
                   "status": {
-                    "enum": ["conflict"],
-                    "type": "string"
+                    "type": "string",
+                    "enum": ["conflict"]
                   }
-                },
-                "required": ["status", "paths"],
-                "type": "object"
+                }
               }
             ]
           },
           "DriveVersionRef": {
+            "type": "object",
+            "required": ["drive_id", "version", "paths"],
             "properties": {
               "drive_id": {
-                "format": "uuid",
-                "type": "string"
+                "type": "string",
+                "format": "uuid"
               },
               "paths": {
+                "type": "array",
                 "items": {
                   "type": "string"
-                },
-                "type": "array"
+                }
               },
               "version": {
-                "format": "int64",
-                "type": "integer"
+                "type": "integer",
+                "format": "int64"
               }
-            },
-            "required": ["drive_id", "version", "paths"],
-            "type": "object"
+            }
           }
         },
         "schema": {
@@ -62998,7 +62279,7 @@
       }
     },
     "source": "server/src/apps/drives/views.rs",
-    "uuid_parameters": ["id"]
+    "uuid_parameters": []
   },
   {
     "json": false,
@@ -63123,5 +62404,230 @@
     },
     "source": "server/src/apps/identity/views/embedding_settings.rs",
     "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "reference_create",
+    "path": "/api/references",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "Attachment": {
+            "type": "object",
+            "required": ["reference_id", "digest", "path"],
+            "properties": {
+              "digest": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string",
+                "description": "Where an Agent sees this file, relative to its Reference set."
+              },
+              "reference_id": {
+                "type": "string",
+                "format": "uuid"
+              }
+            },
+            "additionalProperties": false
+          },
+          "FileEntry": {
+            "type": "object",
+            "required": [
+              "file_id",
+              "path",
+              "digest",
+              "size",
+              "media_type",
+              "scope",
+              "provenance"
+            ],
+            "properties": {
+              "digest": {
+                "type": "string"
+              },
+              "file_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "media_type": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "provenance": {},
+              "scope": {
+                "$ref": "#/components/schemas/FileScope"
+              },
+              "size": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            }
+          },
+          "FileScope": {
+            "type": "string",
+            "enum": ["working", "references", "received"]
+          },
+          "Reference": {
+            "type": "object",
+            "required": [
+              "reference_id",
+              "revision",
+              "state",
+              "name",
+              "media_type",
+              "size",
+              "digest",
+              "uploaded_bytes",
+              "original",
+              "extraction",
+              "extraction_state",
+              "pages_without_text",
+              "page_count"
+            ],
+            "properties": {
+              "digest": {
+                "type": "string"
+              },
+              "extraction": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/FileEntry"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "extraction_state": {
+                "type": ["string", "null"]
+              },
+              "media_type": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "original": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/FileEntry"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "page_count": {
+                "type": ["integer", "null"],
+                "format": "uint32",
+                "minimum": 0
+              },
+              "pages_without_text": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0
+                },
+                "description": "Pages of a PDF, counted from 1, whose text an Agent cannot read."
+              },
+              "reference_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "revision": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "size": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
+              "state": {
+                "type": "string"
+              },
+              "uploaded_bytes": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            }
+          },
+          "ReferenceAdded": {
+            "type": "object",
+            "required": ["reference", "reused", "attachment"],
+            "properties": {
+              "attachment": {
+                "$ref": "#/components/schemas/Attachment",
+                "description": "The entry to paste into a `reference_attachments` Source."
+              },
+              "reference": {
+                "$ref": "#/components/schemas/Reference"
+              },
+              "reused": {
+                "type": "boolean",
+                "description": "An existing Reference with the same content was returned."
+              }
+            }
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ReferenceAdded"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/capabilities/views/management.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "upload-create",
+    "path": "/api/uploads",
+    "query_parameters": [],
+    "source": "server/src/apps/uploads/views.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "OPTIONS",
+    "name": "upload-discovery",
+    "path": "/api/uploads",
+    "query_parameters": [],
+    "source": null,
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "upload-status",
+    "path": "/api/uploads/{id}",
+    "query_parameters": [],
+    "source": "server/src/apps/uploads/views.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "PATCH",
+    "name": "upload-append",
+    "path": "/api/uploads/{id}",
+    "query_parameters": [],
+    "source": "server/src/apps/uploads/views.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "DELETE",
+    "name": "upload-terminate",
+    "path": "/api/uploads/{id}",
+    "query_parameters": [],
+    "source": "server/src/apps/uploads/views.rs",
+    "uuid_parameters": ["id"]
   }
 ]

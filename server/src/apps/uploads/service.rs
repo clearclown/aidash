@@ -282,8 +282,24 @@ pub(crate) async fn assemble(store: &Store, access: Access, id: Uuid) -> Result<
 		let tenant = access.identity.tenant.clone();
 		let parts = db::parts(access.tx.as_mut(), &tenant, id).await?;
 		let blobs = store.capabilities.blob_store().await?;
-		// The parts already count against Tenant storage; the whole replaces
-		// them, so it is not refused for the bytes it briefly duplicates.
+		// The parts already count against Tenant storage, each distinct part
+		// once; the whole replaces them. Only what the whole adds beyond them
+		// must fit, so a whole made of repeated parts cannot pass storage, and
+		// a near-full Tenant is not refused for the bytes it briefly holds twice.
+		let charged = parts
+			.iter()
+			.map(|part| (part.digest.as_str(), part.size as u64))
+			.collect::<std::collections::BTreeMap<_, _>>()
+			.values()
+			.sum::<u64>();
+		store
+			.capabilities
+			.check_capacity(
+				access.tx.native_mut(),
+				&tenant,
+				(row.length as u64).saturating_sub(charged),
+			)
+			.await?;
 		let mut pending = store
 			.capabilities
 			.begin_object_for(

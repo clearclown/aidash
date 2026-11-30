@@ -53,7 +53,8 @@ fn decode_attachment_part(
 	if response["message_id"] != json!(message_id)
 		|| response["offset"].as_u64() != Some(offset)
 		|| end > size
-		|| next_offset.is_some_and(|next| next != end || next >= size || bytes.is_empty())
+		|| next_offset
+			.is_some_and(|next| next != end || next >= size || bytes.len() < MIN_ATTACHMENT_PART)
 		|| (next_offset.is_none() && end != size)
 	{
 		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
@@ -66,6 +67,18 @@ fn decode_attachment_part(
 		bytes,
 		next_offset,
 	})
+}
+
+/// The least a part other than the last carries, so a whole of `size` bytes
+/// takes at most `size / MIN_ATTACHMENT_PART + 1` requests. The Home sends
+/// 4 MiB parts.
+const MIN_ATTACHMENT_PART: usize = 1024 * 1024;
+
+fn same_whole(first: &AttachmentPart, part: &AttachmentPart) -> bool {
+	part.filename == first.filename
+		&& part.media_type == first.media_type
+		&& part.size == first.size
+		&& part.sha256 == first.sha256
 }
 
 /// Joins the parts of one attachment, refusing parts that disagree about the
@@ -84,14 +97,12 @@ fn join_attachment_parts(
 		first.sha256.clone(),
 	);
 	let mut bytes = Vec::new();
-	for part in parts {
-		if part.filename != filename
-			|| part.media_type != media_type
-			|| part.size != size
-			|| part.sha256 != sha256
-		{
+	for part in &parts {
+		if !same_whole(first, part) {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
+	}
+	for part in parts {
 		bytes.extend_from_slice(&part.bytes);
 	}
 	let digest = crate::apps::execution::repositories::capability_objects::digest(&bytes);
@@ -658,8 +669,10 @@ impl Home {
 					.ok_or(Error::Forbidden)?,
 			),
 		};
-		// An attachment of any size arrives in parts (#1168 decision 13).
-		let mut parts = Vec::new();
+		// An attachment of any size arrives in parts (#1168 decision 13). Each
+		// part must agree with the first about the whole and continue where the
+		// last ended, so a Home cannot grow the transfer as it goes.
+		let mut parts: Vec<AttachmentPart> = Vec::new();
 		let mut offset = Some(0_u64);
 		while let Some(at) = offset {
 			let response: Value = match crate::authorization::peer::authority_request(
@@ -678,6 +691,11 @@ impl Home {
 				Err(error) => return Err(error),
 			};
 			let part = decode_attachment_part(response, message_id, at)?;
+			if let Some(first) = parts.first()
+				&& !same_whole(first, &part)
+			{
+				return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+			}
 			offset = part.next_offset;
 			parts.push(part);
 		}
