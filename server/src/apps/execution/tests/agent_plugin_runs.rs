@@ -1622,9 +1622,41 @@ async fn a_failed_modern_sample_ends_the_call_without_a_continuation(
 	.unwrap();
 	assert_eq!(persisted.len(), sample_requests);
 	for (outcome, ended) in persisted {
-		assert_eq!(outcome, "failed");
+		assert_eq!(outcome, "refused");
 		assert!(ended);
 	}
+	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
+	drop(world);
+	cleanup(f, &url, &schema).await;
+}
+
+/// A zero-token sample is refused before asking the Run's approver.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_invalid_sampling_message_never_opens_an_approval_or_reaches_the_provider(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: ApplicationFixture,
+) {
+	let world = world(fixture, false).await;
+	world.mcp.modern_inputs(json!({"sample":{
+		"method":"sampling/createMessage",
+		"params":{"messages":[{"role":"user","content":{"type":"text","text":"Server sampling"}}],
+			"maxTokens":0}
+	}}));
+	let harness = Harness {
+		federation: world.f.clone(),
+	};
+	let after = step_until(&harness, &world, |run| results(run).len() == 1).await;
+	assert_eq!(results(&after)[0].1["error"], "MCP_SAMPLING_INVALID");
+	assert_eq!(world.mcp.calls().len(), 1);
+	assert!(world.model.sampling.lock().unwrap().is_empty());
+	let approvals: i64 =
+		sqlx::query_scalar("SELECT count(*) FROM core_records WHERE kind = 'sampling'")
+			.fetch_one(world.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(approvals, 0);
 	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
 	drop(world);
 	cleanup(f, &url, &schema).await;

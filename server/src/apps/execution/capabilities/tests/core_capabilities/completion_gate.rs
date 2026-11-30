@@ -1,9 +1,6 @@
-//! The Completion Gate (#112) through the real Harness, scheduler and this
-//! node's adapters. A scripted provider answers without tool calls, so every
-//! answer is a Completion Candidate. This profile has no runner, so its shell
-//! Binding never resolves and no Check can start here: such a candidate pauses
-//! for a Completion Review. Checks that do run are covered by the harness and
-//! the runner suites.
+//! Completion Gate evidence and reviews through the real Harness, scheduler
+//! and PostgreSQL. The model supplies candidate text and the runner reports
+//! Check results through their respective HTTP interfaces.
 use super::deferred_exposure_tests::{CHAT, Reply, chat_response, msw_endpoint, settled};
 use super::*;
 use aidash_server::{
