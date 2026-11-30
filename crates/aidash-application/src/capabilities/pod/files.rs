@@ -219,7 +219,15 @@ pub async fn search(
 		aidash_domain::registry::rules::validate_path(path)?;
 	}
 	let max_bytes = limits.search_bytes;
+	let query = search_digest(&input);
+	let after = input
+		.cursor
+		.as_deref()
+		.map(|cursor| decode_cursor(cursor, &query))
+		.transpose()?;
 	if matches!(input.mode, SearchMode::Path) {
+		// Paths are listed in the manifest's path order, so a cursor is the last
+		// path a page reached; each call looks at the next 10,000 files.
 		let request = FileManifestRequest {
 			scratch_space_id: context.scratch_space_id().to_owned(),
 			root: input.path.clone().unwrap_or_else(|| ".".into()),
@@ -227,27 +235,46 @@ pub async fn search(
 			exclude: vec![],
 			include: vec![],
 			max_files: Some(10_000),
-			after: None,
+			after: after.map(|position| position.path),
 			missing_ok: false,
 		};
 		let manifest = in_pod!(context, context.runtime.file_manifest(&request))?;
 		let glob = input.glob.as_deref().map(glob_matcher).transpose()?;
-		let mut matches = manifest
+		let found: Vec<_> = manifest
 			.files
 			.iter()
 			.filter(|file| file.path.contains(&input.query))
 			.filter(|file| glob.as_ref().is_none_or(|glob| glob.is_match(&file.path)))
-			.map(|file| json!({"path": file.path, "size": file.size}));
-		let (page, cut) = within_bytes(matches.by_ref().take(limit), max_bytes);
-		let truncated = cut || manifest.truncated || matches.next().is_some();
-		return Ok(json!({"matches": page, "truncated": truncated}));
+			.collect();
+		let (page, cut) = within_bytes(
+			found
+				.iter()
+				.take(limit)
+				.map(|file| json!({"path": file.path, "size": file.size})),
+			max_bytes,
+		);
+		let cut = cut || found.len() > page.len();
+		if cut && page.is_empty() {
+			return Err(Error::Invalid(
+				"SEARCH_RESULT_LIMIT: one path exceeds the page budget".into(),
+			));
+		}
+		// A cut page continues after its last path; a full manifest after the
+		// last file it looked at.
+		let next = if cut {
+			Some(found[page.len() - 1].path.clone())
+		} else if manifest.truncated {
+			manifest.files.last().map(|file| file.path.clone())
+		} else {
+			None
+		};
+		let next_cursor = next.map(|path| encode_cursor(&query, SearchPosition { path, line: 0 }));
+		return Ok(json!({
+			"matches": page,
+			"truncated": next_cursor.is_some(),
+			"next_cursor": next_cursor,
+		}));
 	}
-	let query = search_digest(&input);
-	let after = input
-		.cursor
-		.as_deref()
-		.map(|cursor| decode_cursor(cursor, &query))
-		.transpose()?;
 	let request = FileSearchRequest {
 		scratch_space_id: context.scratch_space_id().to_owned(),
 		pattern: input.query,

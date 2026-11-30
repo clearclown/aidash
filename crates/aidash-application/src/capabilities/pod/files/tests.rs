@@ -223,6 +223,31 @@ async fn a_path_search_lists_matching_paths_from_the_manifest() {
 		runtime.manifests.lock().unwrap()[0].ignore_files,
 		[".gitignore"]
 	);
+	// The cursor continues after the last path listed (#1168).
+	let first = result["matches"][0]["path"].as_str().unwrap().to_owned();
+	let rest = search(
+		&context,
+		ScratchSearch {
+			query: String::new(),
+			mode: SearchMode::Path,
+			scope: ScratchScope::Scratch,
+			path: None,
+			glob: Some("src/*.rs".into()),
+			cursor: result["next_cursor"].as_str().map(str::to_owned),
+			limit: Some(1),
+		},
+		limits(32_768),
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		runtime.manifests.lock().unwrap()[1].after,
+		Some(first.clone())
+	);
+	let second = rest["matches"][0]["path"].as_str().unwrap();
+	assert_ne!(second, first);
+	assert!(second.starts_with("src/"));
+	assert!(rest["next_cursor"].is_null(), "{rest}");
 }
 
 #[tokio::test]
