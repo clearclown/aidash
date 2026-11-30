@@ -173,10 +173,13 @@ def count(path):
             kind = office_kind(archive)
             if kind == 'pptx':
                 return 'counted', sum(1 for n in names if n.startswith('ppt/slides/slide') and n.endswith('.xml'))
+            # A sheet or document gets 30 s per started MiB of its XML too, the
+            # pace the read-only parsers keep, so a large single sheet has time.
             if kind == 'xlsx':
-                return 'counted', max(1, sum(1 for n in names if n.startswith('xl/worksheets/sheet') and n.endswith('.xml')))
+                sheets = [e for e in entries if e.filename.startswith('xl/worksheets/sheet') and e.filename.endswith('.xml')]
+                return 'counted', max(1, len(sheets)) + sum(e.file_size for e in sheets) // 1048576
             if kind == 'docx':
-                return 'counted', 1
+                return 'counted', 1 + archive.getinfo('word/document.xml').file_size // 1048576
     return 'unsupported', None
 
 

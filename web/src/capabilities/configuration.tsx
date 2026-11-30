@@ -71,6 +71,7 @@ type Reference = Omit<ReferenceBinding, "path"> & {
   extraction_state?: string;
   pages_without_text?: number[];
   skipped_pages?: number[];
+  extraction_reason?: string | null;
   page_count?: number | null;
 };
 export function OriginalReferences({
@@ -202,6 +203,9 @@ export function OriginalReferences({
             <Hint role="status">
               {pagesWithoutTextNotice(r.pages_without_text, r.page_count, ja)}
             </Hint>
+          )}
+          {r.extraction_reason && (
+            <Hint role="status">{r.extraction_reason}</Hint>
           )}
           {skippedPagesNotice(r.skipped_pages, ja) && (
             <Hint role="status">{skippedPagesNotice(r.skipped_pages, ja)}</Hint>

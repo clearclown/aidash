@@ -579,11 +579,18 @@ class VerificationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             runner = self.runner(root)
             runner.kube_json = Mock(side_effect=Admitted)
+            book = {"file_id": str(uuid.uuid4()), "path": "original", "scope": "references",
+                    "size": 10, "digest": "a" * 64}
+            extract = dict(request("shell"), code="python -I /opt/aidash/extract.py 18990", files=[book])
             # 630 pages need 120 + 630 x 30 s, far past the Runner's 600 s.
-            with self.assertRaises(Admitted):
-                runner.accept(dict(request("shell"), work_units=630, seconds=120 + 630 * 30))
-            with self.assertRaisesRegex(Rejected, "operation time limit"):
-                runner.accept(dict(request("shell"), work_units=630, seconds=120 + 630 * 30 + 1))
+            with patch("control.shutil.disk_usage", return_value=Mock(total=100, used=0)):
+                with self.assertRaises(Admitted):
+                    runner.accept(dict(extract, work_units=630, seconds=120 + 630 * 30))
+                with self.assertRaisesRegex(Rejected, "operation time limit"):
+                    runner.accept(dict(extract, work_units=630, seconds=120 + 630 * 30 + 1))
+            # Any other command keeps the Runner's maximum.
+            with self.assertRaisesRegex(Rejected, "invalid work units"):
+                runner.accept(dict(request("shell"), files=[book], work_units=630, seconds=120 + 630 * 30))
             with self.assertRaisesRegex(Rejected, "operation time limit"):
                 runner.accept(dict(request("shell"), seconds=601))
 
@@ -606,7 +613,7 @@ class VerificationTest(unittest.TestCase):
             runner.config.update(image="image", cpu=1, memory_bytes=1 << 30, temporary_bytes=1 << 20,
                                  output_bytes=1 << 20, runtime_class="gvisor")
             volumes = {v["name"]: v["emptyDir"] for v in runner.manifest(record)["spec"]["volumes"]}
-            self.assertEqual(volumes["references"], {"sizeLimit": str(2 << 30)})
+            self.assertEqual(volumes["references"], {"sizeLimit": str((2 << 30) + (2 << 30) // 64 + (1 << 20))})
             self.assertEqual(volumes["work"]["medium"], "Memory")
 
     def test_a_one_shot_operation_leaves_nothing_once_collected_and_released(self):
@@ -621,9 +628,9 @@ class VerificationTest(unittest.TestCase):
                       "release_on_ack": True, "pod_uid": uid}
             save(runner.path(operation), record)
             save(Path(root) / f"area-{area}.json", {"epoch": 1, "operation_id": operation})
-            (runner.allocations / f"{uid}.json").write_text("{}")
+            (runner.allocations / f"{uid}.json").write_text('{"acknowledged": false}')
             self.assertFalse(runner.release_collected(record))
-            (runner.allocations / f"{uid}.json").unlink()
+            (runner.allocations / f"{uid}.json").write_text('{"acknowledged": true}')
             self.assertTrue(runner.release_collected(record))
             self.assertFalse(runner.path(operation).exists())
             self.assertFalse((Path(root) / f"area-{area}.json").exists())
@@ -1299,6 +1306,23 @@ class StartStampTest(unittest.TestCase):
                 contextlib.redirect_stdout(stdout):
             collector.hydrate()
         return json.loads(stdout.getvalue())
+
+    def test_a_staged_document_larger_than_the_working_allowance_hydrates(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            data = b"%PDF-" + b"x" * 4096
+            (root / "original").write_bytes(data)
+            original = {"file_id": str(uuid.uuid4()), "path": "original", "scope": "references",
+                        "size": len(data), "digest": hashlib.sha256(data).hexdigest()}
+            incoming = {"digest": "d", "kind": "shell", "code": "python -I /opt/aidash/extract.py 150",
+                        "processes": 16, "files": [original], "working_bytes": 1024, "seconds": 180}
+            self.assertTrue(self.hydrate(root, incoming)["accepted"])
+            (root / "request.json").unlink()
+            (root / "work").mkdir()
+            (root / "work" / "big").write_bytes(data)
+            working = dict(original, path="big", scope="working")
+            with self.assertRaisesRegex(ValueError, "file integrity or quota"):
+                self.hydrate(root, dict(incoming, files=[working]))
 
     def test_a_repeated_hydrate_returns_the_original_start(self):
         with tempfile.TemporaryDirectory() as root:

@@ -208,6 +208,13 @@ class Extraction(unittest.TestCase):
         plain = self.directory / "plain"
         plain.write_bytes(b"text")
         self.assertEqual(self.extract.count(plain), ("unsupported", None))
+        # A workbook gets a unit per sheet and per started MiB of sheet XML.
+        workbook = self.directory / "book.xlsx"
+        with zipfile.ZipFile(workbook, "w") as archive:
+            archive.writestr("xl/workbook.xml", "<workbook/>")
+            archive.writestr("xl/worksheets/sheet1.xml", "<sheet/>" + " " * (3 * 1048576))
+            archive.writestr("xl/worksheets/sheet2.xml", "<sheet/>")
+        self.assertEqual(self.extract.count(workbook), ("counted", 2 + 3))
 
     def test_top_level_bookmarks_are_written_with_their_pages(self):
         from pypdf import PdfReader, PdfWriter

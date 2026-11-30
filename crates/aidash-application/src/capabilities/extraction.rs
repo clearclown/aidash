@@ -74,7 +74,14 @@ pub struct Extracted {
 	pub text: bool,
 	/// The PDF's top-level bookmarks, for a Reference Document's table of contents.
 	pub bookmarks: Vec<Bookmark>,
+	/// Why the bookmarks were not kept, when the outline passed its bound.
+	pub bookmarks_omitted: Option<String>,
 }
+
+/// The bookmarks are kept in the record of the document they belong to; an
+/// outline past this many bytes would bloat that row, so it is left out and
+/// the extraction says so (ADR 0146).
+pub const MAX_OUTLINE_BYTES: u64 = 1 << 20;
 
 /// How much work a document is, or why it cannot be extracted at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,26 +132,38 @@ async fn fetch_part(
 	Ok(bytes)
 }
 
-/// The bookmarks a finished extraction wrote, read in parts.
+/// The bookmarks a finished extraction wrote, read in parts, or why they were
+/// left out.
 async fn bookmarks(
 	transfer: &mut dyn OutputTransfer,
 	operation: Uuid,
 	observed: &Value,
 	summary: &Summary,
-) -> Result<Vec<Bookmark>> {
+) -> Result<(Vec<Bookmark>, Option<String>)> {
 	let Some(file) = summary
 		.outline
 		.as_deref()
 		.and_then(|name| rules::output_file(observed, name))
 	else {
-		return Ok(Vec::new());
+		return Ok((Vec::new(), None));
 	};
+	if file.size > MAX_OUTLINE_BYTES {
+		return Ok((
+			Vec::new(),
+			Some(format!(
+				"the outline is {} bytes, more than the {MAX_OUTLINE_BYTES} a record keeps",
+				file.size
+			)),
+		));
+	}
 	let mut bytes = Vec::new();
 	while (bytes.len() as u64) < file.size {
 		let part = fetch_part(transfer, operation, &file, bytes.len() as u64).await?;
 		bytes.extend_from_slice(&part);
 	}
-	serde_json::from_slice(&bytes).map_err(|_| Error::Invalid("EXTRACTION_RESULT".into()))
+	let bookmarks =
+		serde_json::from_slice(&bytes).map_err(|_| Error::Invalid("EXTRACTION_RESULT".into()))?;
+	Ok((bookmarks, None))
 }
 
 /// Read a completed extraction: its summary, its bookmarks, and its text. `None`
@@ -158,7 +177,7 @@ pub async fn settle_extraction(
 	let Some((summary, text)) = finished(observed) else {
 		return Ok(None);
 	};
-	let bookmarks = bookmarks(transfer, operation, observed, &summary).await?;
+	let (bookmarks, bookmarks_omitted) = bookmarks(transfer, operation, observed, &summary).await?;
 	if let Some(file) = &text {
 		fetch_output(transfer, operation, file).await?;
 	}
@@ -166,6 +185,7 @@ pub async fn settle_extraction(
 		summary,
 		text: text.is_some(),
 		bookmarks,
+		bookmarks_omitted,
 	}))
 }
 
@@ -382,6 +402,7 @@ impl Held {
 				},
 				text: false,
 				bookmarks: Vec::new(),
+				bookmarks_omitted: None,
 			},
 		}
 	}
@@ -426,13 +447,14 @@ pub async fn extract_held(
 		acknowledge(&mut port, request.operation, &digest).await;
 		return Ok(Held::settled("extraction_failed".into()));
 	};
-	let bookmarks = match bookmarks(&mut port, request.operation, &observed, &summary).await {
-		Ok(bookmarks) => bookmarks,
-		Err(error) => {
-			acknowledge(&mut port, request.operation, &digest).await;
-			return Err(error);
-		}
-	};
+	let (bookmarks, bookmarks_omitted) =
+		match bookmarks(&mut port, request.operation, &observed, &summary).await {
+			Ok(found) => found,
+			Err(error) => {
+				acknowledge(&mut port, request.operation, &digest).await;
+				return Err(error);
+			}
+		};
 	Ok(Held {
 		operation: request.operation,
 		digest,
@@ -440,6 +462,7 @@ pub async fn extract_held(
 			summary,
 			text: text.is_some(),
 			bookmarks,
+			bookmarks_omitted,
 		},
 		text,
 	})

@@ -154,6 +154,7 @@ async fn an_extraction_is_counted_first_and_given_30_s_a_page_then_streamed_and_
 			page: Some(1)
 		}]
 	);
+	assert_eq!(extracted.bookmarks_omitted, None);
 	assert_eq!(sink.bytes, text);
 	// The original was staged twice: once to count, once to extract.
 	assert_eq!(

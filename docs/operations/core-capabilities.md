@@ -539,12 +539,13 @@ Nth segment. The server fetches that file from the Runner in 4-MiB parts and
 stores it; neither side holds a whole book's text. Each page has 30 s. A page
 over it is skipped, its slot says so, and its number is listed in
 `skipped_pages`. A short first operation counts the document's pages, slides or
-sheets; the extraction then gets 30 s for each plus a fixed 120 s to open the
-document and read its outline, so a 630-page book needs no setting. The Runner
+sheets (a sheet or Word document also counts one per started MiB of its XML);
+the extraction then gets 30 s for each plus a fixed 120 s to open the document
+and read its outline, so a 630-page book needs no setting. The Runner
 accepts that computed time beyond its own `maximum_seconds` for a document
 operation that declares its page count. A PDF's top-level bookmarks (title and
 page) are kept with the extraction for a Reference Document's table of
-contents. Word (`.docx`) and PowerPoint (`.pptx`) files are extracted as well
+contents; an outline over 1 MiB is left out of the record, which says so. Word (`.docx`) and PowerPoint (`.pptx`) files are extracted as well
 as Excel, for Drive indexing. The same extractor serves Reference files, Drive
 indexing and Reference Documents.
 

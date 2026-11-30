@@ -41,6 +41,7 @@ TERMINAL = {"completed", "cancelled", "failed", "uncertain"}
 # capabilities::extraction.
 DOCUMENT_START_SECONDS = 120
 PAGE_SECONDS = 30
+DOCUMENT_COMMAND = re.compile(r"python -I /opt/aidash/(extract\.py( --count| [1-9][0-9]*)?|render\.py [1-9][0-9]*)")
 # Staged originals live on the Runner's state volume and in a disk-backed
 # sandbox volume, never in memory; a stage that would pass this share of that
 # volume is refused by name, like an Execution Pod command (runner_disk_full).
@@ -556,7 +557,10 @@ class Runner(AllocationJournal):
         maximum = self.config["maximum_seconds"]
         units = request.get("work_units")
         if units is not None:
-            if type(units) is not int or units < 0:
+            # Only the fixed extractor and renderer over one staged document may
+            # ask for time by their pages; any other command keeps the maximum.
+            if (type(units) is not int or units < 0 or not DOCUMENT_COMMAND.fullmatch(request["code"])
+                    or [f.get("scope") for f in request["files"]] != ["references"]):
                 raise Rejected(400, "invalid work units")
             # A document operation is allowed the time its declared work needs.
             maximum = max(maximum, DOCUMENT_START_SECONDS + units * PAGE_SECONDS)
@@ -774,6 +778,13 @@ class Runner(AllocationJournal):
             sync_directory(self.root)
             return public
 
+    def drop_inputs(self, operation):
+        directory = self.root / (operation + ".inputs")
+        if directory.exists():
+            for path in directory.iterdir():
+                path.unlink()
+            directory.rmdir()
+
     def release_collected(self, record):
         """Remove a one-shot operation's record and area files once its result
         was collected and its sandbox's allocation is closed. Until then the
@@ -782,7 +793,10 @@ class Runner(AllocationJournal):
         if not (record.get('release_on_ack') and record.get('acknowledged')):
             return False
         uid = record.get('pod_uid')
-        if uid and (self.allocations / (identity(uid) + '.json')).exists():
+        allocation = self.allocations / (identity(uid) + '.json') if uid else None
+        # The allocation journal reads the record until its usage receipt was
+        # acknowledged; allocation files themselves are kept.
+        if allocation and allocation.exists() and not json.loads(allocation.read_bytes()).get('acknowledged'):
             return False
         operation = record['operation_id']
         with self.lock:
@@ -865,7 +879,9 @@ class Runner(AllocationJournal):
         # A staged document is read from node disk, so a book never counts
         # against the sandbox's memory (#1168).
         references = sum(file["size"] for file in record["request"]["files"] if file["scope"] == "references")
-        volumes.insert(1, {"name": "references", "emptyDir": {"sizeLimit": str(max(references, 1048576))}})
+        # Filesystem blocks round a file up; 1/64 and 1 MiB of slack keep the
+        # staged copy from tripping its own limit.
+        volumes.insert(1, {"name": "references", "emptyDir": {"sizeLimit": str(references + references // 64 + 1048576)}})
         if record["request"]["kind"] == "journal":
             volumes.append({"name": "journal", "emptyDir": {"medium": "Memory", "sizeLimit": str(2 * profile["working_bytes"])}})
         labels = {"aidash-sandbox": "true", "aidash-area": record["area_id"]}
@@ -1635,6 +1651,9 @@ class Runner(AllocationJournal):
                             output_harvested=True, finished_at=time.time(), stdout=captured["stdout"],
                             truncated=captured["truncated"], files=outputs, error=diagnostic,
                             deadline_expired=captured.get("deadline_expired"))
+                # The staged inputs are no longer needed once the command ended;
+                # removing them now frees the state volume while outputs wait.
+                self.drop_inputs(operation)
                 self.allocation_harvested(self.get(operation))
                 # Retain the terminal journal and files before collecting Kubernetes resources.
                 self.close_allocation(self.get(operation))

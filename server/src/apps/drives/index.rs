@@ -922,10 +922,43 @@ async fn prepare(
 		reader.read_to_end(&mut bytes).await?;
 		return Ok(Body::Image(bytes));
 	}
+	// Only UTF-8 text is embedded; another encoding would turn into
+	// replacement characters, so its file says it is not indexed instead.
+	if !utf8_text(store, tenant, file).await? {
+		return Ok(Body::Skip(
+			"it is not UTF-8 text, so its passages could not be read".into(),
+		));
+	}
 	Ok(Body::Text(TextSource::Blob {
 		digest: file.digest.clone(),
 		size: file.size as u64,
 	}))
+}
+
+/// Whether a Drive text file is UTF-8 without NUL, read in parts.
+async fn utf8_text(store: &Store, tenant: &str, file: &aidash_domain::drive::File) -> Result<bool> {
+	use aidash_application::capabilities::extraction::OriginalSource as _;
+	use aidash_domain::capabilities::references::lifecycle::{Readability, ReadabilityCheck};
+	let mut source = crate::apps::execution::capabilities::services::extraction::BlobSource::new(
+		store,
+		tenant,
+		&file.digest,
+		file.size as u64,
+	)
+	.await?;
+	let mut check = ReadabilityCheck::default();
+	let mut offset = 0;
+	while offset < file.size as u64 {
+		let part = source.read_part(offset).await?;
+		if part.is_empty() {
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		offset += part.len() as u64;
+		if check.feed(&part).is_some() {
+			break;
+		}
+	}
+	Ok(check.finish() == Readability::Text)
 }
 
 #[derive(Deserialize, JsonSchema)]

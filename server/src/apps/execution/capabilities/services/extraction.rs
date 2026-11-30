@@ -164,6 +164,22 @@ pub(crate) async fn render_page(
 	let key = format!("{page}@{PAGE_IMAGE_DPI}");
 	let expires_at = chrono::Utc::now()
 		+ chrono::Duration::seconds(store.capabilities.0.recovery_seconds as i64);
+	// Serialize drawing one document's pages in this Tenant, so two Runs that
+	// draw its first page never insert the same cache record twice.
+	{
+		use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _};
+		let lock = format!("page-images:{id}");
+		crate::database::native::query(
+			&Query::select()
+				.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
+					"(pg_advisory_xact_lock(hashtextextended(?, 0)))".to_owned(),
+					vec![Expr::value(lock).into()],
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **access.tx)
+		.await?;
+	}
 	let cached = match records::get(access, id, "page_images").await {
 		Ok(record) => Some(record),
 		Err(Error::NotFound(_)) => None,

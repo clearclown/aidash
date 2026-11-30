@@ -684,6 +684,7 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 				record.data["skipped_pages"] = json!(extracted.summary.skipped_pages);
 				// Top-level PDF bookmarks, for a Reference Document's table of contents.
 				record.data["bookmarks"] = json!(extracted.bookmarks);
+				record.data["bookmarks_omitted"] = json!(extracted.bookmarks_omitted);
 				record.data["page_count"] = json!(extracted.summary.page_count);
 				finish_extraction(&mut record, &extracted.summary.state, &digest);
 			}
