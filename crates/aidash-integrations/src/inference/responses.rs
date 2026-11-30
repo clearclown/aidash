@@ -76,6 +76,45 @@ impl ResponsesProvider {
 	}
 }
 
+/// Test seam: a Plan Connection always resolves to OpenAI's fixed endpoint, so
+/// a worker-driven Run cannot reach a fake OpenAI. A test registers a plan
+/// model id here, after the real access port has admitted and resolved the
+/// call, to send that model's requests to its fake instead. Compiled only into
+/// `test-support` builds, which no production dependency enables (ADR 0006).
+#[cfg(feature = "test-support")]
+pub mod plan_endpoint_for_test {
+	use aidash_application::provider_access::Access;
+	use std::{
+		collections::BTreeMap,
+		sync::{Mutex, OnceLock},
+	};
+
+	fn endpoints() -> &'static Mutex<BTreeMap<String, String>> {
+		static ENDPOINTS: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
+		ENDPOINTS.get_or_init(Mutex::default)
+	}
+
+	/// Send the plan requests of `model_id` to `endpoint`. Model ids are
+	/// unique per test, so concurrent tests do not see each other's fakes.
+	pub fn redirect(model_id: &str, endpoint: &str) {
+		endpoints()
+			.lock()
+			.expect("plan endpoint lock")
+			.insert(model_id.to_owned(), endpoint.to_owned());
+	}
+
+	pub(super) fn apply(model_id: &str, mut access: Access) -> Access {
+		if let Some(endpoint) = endpoints()
+			.lock()
+			.expect("plan endpoint lock")
+			.get(model_id)
+		{
+			access.endpoint.clone_from(endpoint);
+		}
+		access
+	}
+}
+
 /// A classified plan rejection and whether the access layer must act on it.
 pub(crate) struct PlanRejection {
 	pub error: Error,
@@ -295,6 +334,8 @@ impl ResponsesProvider {
 				.access
 				.resolve(&context, &self.config.endpoint, &source)
 				.await?;
+			#[cfg(feature = "test-support")]
+			let access = plan_endpoint_for_test::apply(&self.config.model_id, access);
 			let client = self.clients.select(&access)?;
 			let started = std::time::Instant::now();
 			let response = tokio::time::timeout(
