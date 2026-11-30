@@ -56,44 +56,54 @@ enum Admission {
 	Answer(Value),
 }
 
-pub(super) async fn copy(
-	store: &Store,
-	mut access: Access,
-	run: &Run,
-	input: Copy,
-) -> Result<Value> {
-	let admitted = match admit(store, &mut access, run, &input).await {
-		Ok(Admission::Copy(admitted)) => admitted,
-		Ok(Admission::Answer(value)) => return access.finish(Ok(value)).await,
-		Err(error) => return access.finish(Err(error)).await,
+pub(super) async fn copy(store: &Store, access: Access, run: &Run, input: Copy) -> Result<Value> {
+	let mut phases = Phases {
+		store,
+		access: Some(access),
+		run,
+		input,
+		tenant: String::new(),
 	};
-	let tenant = access.identity.tenant.clone();
-	// A copy is a read of the Drive file; the read is recorded before a byte moves.
-	let recorded = db::record_reads(&mut access, run, [admitted.entry.id]).await;
-	access.finish(recorded).await?;
+	three_phases(&mut phases).await
+}
 
-	let size = u64::try_from(admitted.entry.file.size)
-		.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+/// The three phases of a copy, apart so their order can be checked without a
+/// database or an Execution Pod.
+#[async_trait::async_trait]
+trait CopyPhases: Send {
+	type Admitted: Send + Sync;
+	type Reader: Send;
+	/// Phase 1, in one short transaction: admit the copy and record the read,
+	/// or answer at once (an earlier result, or a refusal).
+	async fn admit(&mut self) -> Result<std::result::Result<Self::Admitted, Value>>;
+	/// Open the Drive file. Nothing has reached the destination yet.
+	async fn open(&mut self, admitted: &Self::Admitted) -> Result<Self::Reader>;
+	/// Phase 2, with no transaction open: stream the bytes.
+	async fn stream(&mut self, admitted: &Self::Admitted, reader: Self::Reader) -> Result<u64>;
+	/// Phase 3, in a second short transaction: admit the copy again and record
+	/// its result.
+	async fn complete(&mut self, admitted: &Self::Admitted, written: u64) -> Result<Value>;
+	/// Leave the destination empty.
+	async fn empty(&mut self, admitted: &Self::Admitted) -> Result<()>;
+}
+
+async fn three_phases<P: CopyPhases>(phases: &mut P) -> Result<Value> {
+	let admitted = match phases.admit().await? {
+		Ok(admitted) => admitted,
+		Err(answer) => return Ok(answer),
+	};
 	// Set once bytes may have reached the destination: a copy refused or
 	// failed before that leaves an earlier file there untouched.
 	let mut began = false;
-	let copied = async {
-		let reader = transfer::open(store, &admitted.grant, &admitted.entry, None).await?;
-		began = true;
-		files::write_stream(
-			&admitted.pod,
-			&run.id.to_string(),
-			&admitted.path,
-			reader,
-			size,
-			None,
-		)
-		.await
-		.map_err(Error::from)
-	}
-	.await;
+	let copied = match phases.open(&admitted).await {
+		Ok(reader) => {
+			began = true;
+			phases.stream(&admitted, reader).await
+		}
+		Err(error) => Err(error),
+	};
 	let completed = match copied {
-		Ok(written) => finish(store, &tenant, run, &input, &admitted, written).await,
+		Ok(written) => phases.complete(&admitted, written).await,
 		Err(error) => Err(error),
 	};
 	// Bytes that were not admitted a second time must not stay readable.
@@ -106,13 +116,79 @@ pub(super) async fn copy(
 			Ok(value)
 		}
 		other if began => {
-			if let Err(error) = empty(&admitted, run).await {
-				tracing::warn!(run = %run.id, path = %admitted.path, %error,
-					"a refused Drive copy could not be emptied");
+			if let Err(error) = phases.empty(&admitted).await {
+				tracing::warn!(%error, "a refused Drive copy could not be emptied");
 			}
 			other
 		}
 		other => other,
+	}
+}
+
+struct Phases<'a> {
+	store: &'a Store,
+	/// The caller's access, used and finished by phase 1.
+	access: Option<Access>,
+	run: &'a Run,
+	input: Copy,
+	tenant: String,
+}
+
+#[async_trait::async_trait]
+impl CopyPhases for Phases<'_> {
+	type Admitted = Box<Admitted>;
+	type Reader = aidash_application::ports::blob_store::BlobReader;
+	async fn admit(&mut self) -> Result<std::result::Result<Box<Admitted>, Value>> {
+		let mut access = self.access.take().ok_or(Error::Forbidden)?;
+		let admitted = match admit(self.store, &mut access, self.run, &self.input).await {
+			Ok(Admission::Copy(admitted)) => admitted,
+			Ok(Admission::Answer(value)) => return access.finish(Ok(Err(value))).await,
+			Err(error) => return access.finish(Err(error)).await,
+		};
+		self.tenant = access.identity.tenant.clone();
+		// A copy is a read of the Drive file; the read is recorded before a
+		// byte moves.
+		let recorded = db::record_reads(&mut access, self.run, [admitted.entry.id]).await;
+		access.finish(recorded).await?;
+		Ok(Ok(admitted))
+	}
+	async fn open(
+		&mut self,
+		admitted: &Box<Admitted>,
+	) -> Result<aidash_application::ports::blob_store::BlobReader> {
+		transfer::open(self.store, &admitted.grant, &admitted.entry, None).await
+	}
+	async fn stream(
+		&mut self,
+		admitted: &Box<Admitted>,
+		reader: aidash_application::ports::blob_store::BlobReader,
+	) -> Result<u64> {
+		let size = u64::try_from(admitted.entry.file.size)
+			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+		files::write_stream(
+			&admitted.pod,
+			&self.run.id.to_string(),
+			&admitted.path,
+			reader,
+			size,
+			None,
+		)
+		.await
+		.map_err(Error::from)
+	}
+	async fn complete(&mut self, admitted: &Box<Admitted>, written: u64) -> Result<Value> {
+		finish(
+			self.store,
+			&self.tenant,
+			self.run,
+			&self.input,
+			admitted,
+			written,
+		)
+		.await
+	}
+	async fn empty(&mut self, admitted: &Box<Admitted>) -> Result<()> {
+		empty(admitted, self.run).await.map(|_| ())
 	}
 }
 

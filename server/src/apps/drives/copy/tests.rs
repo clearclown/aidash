@@ -32,3 +32,104 @@ fn the_input_names_a_key_and_one_drive_file() {
 		.is_err()
 	);
 }
+
+/// A copy whose phases record what ran and end as told.
+#[derive(Default)]
+struct Script {
+	answer: Option<Value>,
+	open_fails: bool,
+	stream_fails: bool,
+	completion: Option<Value>,
+	ran: Vec<&'static str>,
+}
+
+#[async_trait::async_trait]
+impl CopyPhases for Script {
+	type Admitted = ();
+	type Reader = ();
+	async fn admit(&mut self) -> Result<std::result::Result<(), Value>> {
+		self.ran.push("admit");
+		Ok(self.answer.clone().map_or(Ok(()), Err))
+	}
+	async fn open(&mut self, _: &()) -> Result<()> {
+		self.ran.push("open");
+		if self.open_fails {
+			return Err(Error::NotFound("Drive file bytes not found".into()));
+		}
+		Ok(())
+	}
+	async fn stream(&mut self, _: &(), _: ()) -> Result<u64> {
+		self.ran.push("stream");
+		if self.stream_fails {
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		Ok(4)
+	}
+	async fn complete(&mut self, _: &(), _: u64) -> Result<Value> {
+		self.ran.push("complete");
+		self.completion
+			.clone()
+			.ok_or_else(|| Error::Conflict("RUN_NOT_ACTIVE".into()))
+	}
+	async fn empty(&mut self, _: &()) -> Result<()> {
+		self.ran.push("empty");
+		Ok(())
+	}
+}
+
+#[tokio::test]
+async fn a_completed_copy_keeps_its_bytes() {
+	let mut script = Script {
+		completion: Some(json!({"status": "completed"})),
+		..Default::default()
+	};
+	let value = three_phases(&mut script).await.unwrap();
+	assert_eq!(value["status"], "completed");
+	assert_eq!(script.ran, ["admit", "open", "stream", "complete"]);
+}
+
+#[tokio::test]
+async fn an_answer_at_admission_copies_nothing() {
+	let mut script = Script {
+		answer: Some(copy_would_disclose()),
+		..Default::default()
+	};
+	let value = three_phases(&mut script).await.unwrap();
+	assert_eq!(value, copy_would_disclose());
+	assert_eq!(script.ran, ["admit"]);
+}
+
+#[tokio::test]
+async fn a_copy_refused_on_its_second_admission_is_emptied() {
+	// The audience widened while the bytes moved.
+	let mut script = Script {
+		completion: Some(copy_would_disclose()),
+		..Default::default()
+	};
+	let value = three_phases(&mut script).await.unwrap();
+	assert_eq!(value, copy_would_disclose());
+	assert_eq!(script.ran, ["admit", "open", "stream", "complete", "empty"]);
+}
+
+#[rstest]
+#[case::run_stopped(false)]
+#[case::write_failed(true)]
+#[tokio::test]
+async fn a_copy_that_fails_after_its_bytes_began_is_emptied(#[case] stream_fails: bool) {
+	let mut script = Script {
+		stream_fails,
+		..Default::default()
+	};
+	assert!(three_phases(&mut script).await.is_err());
+	assert_eq!(script.ran.last(), Some(&"empty"));
+}
+
+#[tokio::test]
+async fn a_copy_that_could_not_open_its_file_leaves_an_earlier_copy_alone() {
+	let mut script = Script {
+		open_fails: true,
+		..Default::default()
+	};
+	assert!(three_phases(&mut script).await.is_err());
+	assert_eq!(script.ran, ["admit", "open"]);
+}
