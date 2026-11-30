@@ -119,6 +119,11 @@ impl BrowserMapping {
 	pub async fn send(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
 		self.inner.send(method, path, body).await
 	}
+
+	/// The request headers of this browser context.
+	pub fn headers(&self) -> Vec<(&'static str, String)> {
+		self.inner.headers()
+	}
 }
 
 /// Sends a Node lifecycle change (`default`, `deletion`, `restore`, create or
