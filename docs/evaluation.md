@@ -386,6 +386,13 @@ which the ledger reserves or the evaluator cancels.
 | `prompt-cache`        | Ordered → Ordered with `prompt_cache: explicit`        | #142       |
 | `exposure`            | Legacy exposure → `exposure: {version: deferred@1}`    | #115       |
 
+The deterministic tier serves its models from a Keyless fixture, and a Keyless
+model never declares explicit prompt caching (#1169). It therefore skips every
+run on a `cache_mode: explicit` corpus model or with `prompt_cache: explicit`,
+reports `explicit-projection` and `prompt-cache` as unavailable there, and
+refuses to select them; explicit caching is measured by live runs on
+OpenRouter models.
+
 The corpus retains retired projection arms for replaying historical results.
 Live Runs require Native (ADR 0144).
 
