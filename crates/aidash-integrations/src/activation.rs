@@ -108,7 +108,7 @@ impl Broker {
 			retention: stream::RetentionPolicy::WorkQueue,
 			storage: stream::StorageType::File,
 			discard: stream::DiscardPolicy::New,
-			// No byte or age limit (ADR 0165): the stream holds at most one message
+			// No byte or age limit (ADR 0167): the stream holds at most one message
 			// per unsettled obligation, so its size follows the database's backlog.
 			max_age: Duration::ZERO,
 			max_bytes: -1,

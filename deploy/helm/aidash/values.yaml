@@ -303,7 +303,7 @@ preview:
 # Stable across Pod replacements. Provision once with `aidash activation-provision`
 # using NATS operator credentials and these same values; runtime does not create objects.
 # The stream has no byte or age limit: it holds at most one message per unsettled
-# activation (ADR 0165).
+# activation (ADR 0167).
 activation:
   namespace: default
   replicas: 1

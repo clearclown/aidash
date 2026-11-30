@@ -198,6 +198,11 @@ fn due_rows(state: Option<&str>) -> reinhardt::query::SelectStatement {
 	query.to_owned()
 }
 
+/// Rows settled per publication tick. It bounds how many obligation locks one
+/// settlement transaction holds while workers lock obligations to claim them; at a
+/// 250 ms tick it still settles 1,024 rows a second.
+const SETTLE_BATCH: u64 = 256;
+
 /// The Run of the outer `run_activations` row, as `r`.
 fn row_run() -> reinhardt::query::SelectStatement {
 	Query::select()
@@ -245,18 +250,24 @@ async fn settle_due(store: &Store) -> Result<()> {
 		.when(Expr::exists(row_run()).not(), Expr::value("run_removed"))
 		.when(Expr::exists(terminal.clone()), Expr::value("terminal"))
 		.else_result(Expr::value("newer_transition"));
+	// Only rows that need settling are locked, a batch per publication tick, so the
+	// pass never holds a backlog-sized lock set against workers' obligation locks.
+	let mut candidates = due_rows(None);
+	candidates
+		.cond_where(
+			Condition::any()
+				.add(Expr::exists(row_run()).not())
+				.add(Expr::exists(terminal.clone()))
+				.add(Expr::exists(superseded)),
+		)
+		.order_by(a("generation"), Order::Asc)
+		.limit(SETTLE_BATCH);
 	let (sql, values) = Query::update()
 		.table(a("run_activations"))
 		.value(a("state"), "settled")
 		.value(a("due_at"), None::<chrono::DateTime<chrono::Utc>>)
 		.value_expr(a("disposition"), disposition)
-		.and_where(Expr::col("generation").in_subquery(due_rows(None)))
-		.cond_where(
-			Condition::any()
-				.add(Expr::exists(row_run()).not())
-				.add(Expr::exists(terminal))
-				.add(Expr::exists(superseded)),
-		)
+		.and_where(Expr::col("generation").in_subquery(candidates))
 		.build(PostgresQueryBuilder);
 	let mut tx = claim(store).await?;
 	let settled = tx
@@ -340,6 +351,14 @@ pub(super) async fn publish_batch(
 	);
 	if let Some(position) = position {
 		let first = i64::try_from(position.first_sequence).unwrap_or(i64::MAX);
+		let created = crate::database::postgres_timestamp(position.created);
+		// A message is gone when it went to an older stream than the one this
+		// publisher sees, or to the same stream below its first sequence. A message
+		// recorded against a newer stream than this publisher's possibly stale view
+		// is left alone, so publishers with different views never replace each
+		// other's messages back and forth. This assumes a recreated stream reports a
+		// later creation time; if broker clock skew breaks that, the row is left to
+		// database recovery rather than republished.
 		needs_message = needs_message.add(
 			Condition::all()
 				.add(Expr::col("state").eq(Expr::value("pending")))
@@ -347,9 +366,13 @@ pub(super) async fn publish_batch(
 				.add(
 					Condition::any()
 						.add(Expr::col("published_seq").is_null())
-						.add(Expr::col("published_seq").lt(Expr::value(first)))
 						.add(Expr::col("published_stream").is_null())
-						.add(Expr::col("published_stream").ne(Expr::value(position.created))),
+						.add(Expr::col("published_stream").lt(Expr::value(created)))
+						.add(
+							Condition::all()
+								.add(Expr::col("published_stream").eq(Expr::value(created)))
+								.add(Expr::col("published_seq").lt(Expr::value(first))),
+						),
 				),
 		);
 	}
@@ -417,7 +440,10 @@ pub(super) async fn published(
 			a("published_seq"),
 			i64::try_from(sequence).unwrap_or(i64::MAX),
 		)
-		.value(a("published_stream"), stream)
+		.value(
+			a("published_stream"),
+			stream.map(crate::database::postgres_timestamp),
+		)
 		.value_expr(
 			a("publish_until"),
 			Expr::value(None::<chrono::DateTime<chrono::Utc>>),

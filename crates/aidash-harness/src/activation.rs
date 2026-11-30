@@ -84,6 +84,7 @@ impl Runtime {
 					let mut observation = Instant::now();
 					let mut publish_after = Instant::now();
 					let mut position = None;
+					let mut position_read = Instant::now();
 					let mut status_after = Instant::now();
 					let mut publish_backoff = Duration::from_millis(500);
 					let mut ticks = tokio::time::interval(Duration::from_millis(250));
@@ -106,10 +107,17 @@ impl Runtime {
 							match broker.status().await {
 								Ok(status) => {
 									position = Some(status.position);
+									position_read = Instant::now();
 									stream_gauges(&status);
 								}
 								Err(error) => {
 									tracing::debug!(%error, "activation stream status skipped");
+									// A position kept across failing reads may describe a
+									// stream that has since been recreated; judging messages
+									// lost against it would replace live ones every tick.
+									if position_read.elapsed() > self.settings.status * 2 {
+										position = None;
+									}
 								}
 							}
 							status_after = Instant::now() + self.settings.status;

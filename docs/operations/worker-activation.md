@@ -79,7 +79,7 @@ Publish claims expire after five seconds. Uncertain publish retries retain the s
 `Nats-Msg-Id`; a replacement message increments the durable publication epoch.
 The indexed 250-ms due scheduler handles wake/retry/approval/owner-expiry deadlines.
 
-A row has at most one live message in the stream ([ADR 0165](../adr/0165-the-activation-stream-holds-one-message-per-unsettled-activation.md)).
+A row has at most one live message in the stream ([ADR 0167](../adr/0167-the-activation-stream-holds-one-message-per-unsettled-activation.md)).
 The publish ack's stream sequence and the stream's creation time are stored on the row.
 The publisher reads the stream right after connecting and every 30 seconds; a published,
 unclaimed row is sent again only when the stream's first sequence has passed its message
