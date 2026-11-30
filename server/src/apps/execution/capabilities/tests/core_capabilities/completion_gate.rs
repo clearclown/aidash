@@ -48,10 +48,11 @@ async fn gate_fixture(
 	#[with("aidash://completion",msw_endpoint(provider.clone()))]
 	core: CoreFuture,
 ) -> Gate {
-	configure(core.await, provider.await).await
+	configure(core.await, provider.await, "always").await
 }
 
-async fn configure(mut c: CoreFixture, provider: Arc<MockServiceWorker>) -> Gate {
+/// `when` is the Check's `when`: `always` or `content_changed`.
+async fn configure(mut c: CoreFixture, provider: Arc<MockServiceWorker>, when: &str) -> Gate {
 	// The fixture's research Agent plus a Completion Policy the model never sees.
 	let mut agent =
 		c.f.registry
@@ -66,7 +67,7 @@ async fn configure(mut c: CoreFixture, provider: Arc<MockServiceWorker>) -> Gate
 	agent.binding_normalization = None;
 	agent.config["instructions"] = json!("Answer the task. Completion Checks verify it.");
 	agent.config["completion"] = json!({"version":"checks/1","checks":[{"name":"tests",
-		"capability":"shell","command":"printf 'completion check\\n'","when":"always"}],
+		"capability":"shell","command":"printf 'completion check\\n'","when":when}],
 		"repair_allowance":1});
 	let (status, result) = request(&c.app, &c.token, "POST", "/api/registry", json!(agent)).await;
 	assert_eq!(status, 200, "{result}");
@@ -228,7 +229,6 @@ async fn new_input_supersedes_a_review_of_a_check_this_node_cannot_run(
 #[derive(Clone, Copy)]
 enum VerificationCase {
 	Reworded,
-	Changed,
 	RepairExhausted,
 }
 
@@ -288,7 +288,6 @@ pub(super) async fn run_with_shell_profile() {
 
 #[rstest::rstest]
 #[case::reworded(VerificationCase::Reworded)]
-#[case::changed(VerificationCase::Changed)]
 #[case::repair_exhausted(VerificationCase::RepairExhausted)]
 #[tokio::test]
 async fn completion_evidence_follows_mounted_files_and_the_repair_allowance(
@@ -308,7 +307,7 @@ async fn completion_evidence_follows_mounted_files_and_the_repair_allowance(
 		run_with_shell_profile().await;
 		return;
 	}
-	let gate = Box::pin(configure(core.await, gate_provider.await)).await;
+	let gate = Box::pin(configure(core.await, gate_provider.await, "always")).await;
 	let runner = check_runner.await;
 	let profile = &gate.c.f.store.capabilities.0;
 	runner.handle(rest::get("/v1/health").respond(MockResponse::json(json!({
@@ -323,7 +322,7 @@ async fn completion_evidence_follows_mounted_files_and_the_repair_allowance(
 		rest::post("/v1/operations")
 			.expect(match case {
 				VerificationCase::Reworded => 1,
-				VerificationCase::Changed | VerificationCase::RepairExhausted => 2,
+				VerificationCase::RepairExhausted => 2,
 			})
 			.respond(MockResponse::json(json!({
 				"status":"completed","termination_confirmed":true,"exit_code":i32::from(failing),
@@ -378,31 +377,6 @@ async fn completion_evidence_follows_mounted_files_and_the_repair_allowance(
 			.await;
 			assert_eq!(status, 200, "{response}");
 		}
-		VerificationCase::Changed => {
-			let (status, area) = request(
-				&gate.c.app,
-				&gate.c.token,
-				"GET",
-				&format!("/api/executions/{}/working-area", run.id),
-				Value::Null,
-			)
-			.await;
-			assert_eq!(status, 200, "{area}");
-			let (status, patched) = request(
-				&gate.c.app,
-				&gate.c.token,
-				"POST",
-				&path_for_patch(run.id),
-				json!({"expected_revision":area["revision"],"idempotency_key":Uuid::new_v4(),
-					"preconditions":{"new.txt":null},
-					"patch":"*** Begin Patch
-*** Add File: new.txt
-+changed after verification
-*** End Patch"}),
-			)
-			.await;
-			assert_eq!(status, 200, "{patched}");
-		}
 		VerificationCase::RepairExhausted => {}
 	}
 
@@ -417,7 +391,7 @@ async fn completion_evidence_follows_mounted_files_and_the_repair_allowance(
 	for check in &checks {
 		let request: Value = check.body_json().unwrap();
 		assert_eq!(request["kind"], "verify");
-		assert_eq!(request["code"], "printf 'completion check\n'");
+		assert_eq!(request["code"], "printf 'completion check\\n'");
 	}
 	match case {
 		VerificationCase::Reworded => {
@@ -432,20 +406,6 @@ async fn completion_evidence_follows_mounted_files_and_the_repair_allowance(
 			assert_eq!(progress.attempts, 1);
 			assert_eq!(progress.evidence.len(), 1);
 			assert_eq!(progress.evidence[0].subject.content_digest, first_digest);
-		}
-		VerificationCase::Changed => {
-			assert_eq!(requests.len(), 1);
-			assert_eq!(progress.attempts, 2);
-			assert_eq!(progress.evidence.len(), 2);
-			assert_eq!(progress.evidence[0].subject.content_digest, first_digest);
-			assert_ne!(progress.evidence[1].subject.content_digest, first_digest);
-			assert!(
-				checks[1].body_json::<Value>().unwrap()["files"]
-					.as_array()
-					.unwrap()
-					.iter()
-					.any(|file| file["path"] == "new.txt")
-			);
 		}
 		VerificationCase::RepairExhausted => {
 			assert_eq!(progress.attempts, 2);
@@ -479,6 +439,55 @@ async fn completion_evidence_follows_mounted_files_and_the_repair_allowance(
 	}
 	worker.stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
+	runner.verify();
+	gate.close().await;
+}
+
+/// A `content_changed` Check applies only when the Run changed its mounted
+/// files (ADR 0030): an answer that changed nothing completes without running
+/// it, and the Run records that no verification was required.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_content_changed_check_is_skipped_when_the_run_changed_nothing(
+	gate_provider: Shared<BoxFuture<'static, Arc<MockServiceWorker>>>,
+	check_runner: Shared<BoxFuture<'static, Arc<MockServiceWorker>>>,
+	#[from(capability_fixture)]
+	#[with("aidash://completion-unchanged",msw_endpoint(gate_provider.clone()),FixtureRunner::Stub(msw_endpoint(check_runner.clone())))]
+	core: CoreFuture,
+) {
+	use aidash_domain::completion::CompletionBasis;
+
+	if std::env::var_os(SHELL_PROFILE_CHILD).is_none() {
+		run_with_shell_profile().await;
+		return;
+	}
+	let gate = Box::pin(configure(
+		core.await,
+		gate_provider.await,
+		"content_changed",
+	))
+	.await;
+	let runner = check_runner.await;
+	runner.handle(
+		rest::post("/v1/operations")
+			.expect(0)
+			.respond(MockResponse::json(json!({}))),
+	);
+
+	let run = gate.delegate().await;
+	let finished = gate.drive(run.id, settled).await;
+
+	assert_eq!(finished.phase(), RunPhase::Completed, "{finished:?}");
+	let progress = &finished.context.completion;
+	assert!(
+		progress.start_content.is_some(),
+		"the start content was recorded"
+	);
+	assert_eq!(progress.attempts, 0);
+	assert!(progress.evidence.is_empty());
+	assert_eq!(progress.review, None);
+	assert_eq!(progress.basis, Some(CompletionBasis::NotRequired));
+	assert_eq!(gate.provider.calls_to(CHAT).count(), 1);
 	runner.verify();
 	gate.close().await;
 }
