@@ -705,10 +705,15 @@ impl Builtin {
 				for text in descriptions.values() {
 					aidash_domain::semantic::indexing::validate_image_description(text)?;
 				}
-				ctx.operations
+				let free = ctx
+					.operations
 					.message_with_files(key, required(&input, "content")?, &files, &descriptions)
 					.await?;
-				Ok(json!({"sent":true}))
+				// The receiving Home's remaining storage, so the Agent sees how much more fits.
+				Ok(match free {
+					Some(bytes) => json!({"sent":true,"home_free_bytes":bytes}),
+					None => json!({"sent":true}),
+				})
 			}
 			"thread_observe" => {
 				ctx.operations

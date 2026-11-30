@@ -761,7 +761,7 @@ impl WorkerAuthority {
 		content: &str,
 		paths: &[String],
 		descriptions: &std::collections::BTreeMap<String, String>,
-	) -> Result<()> {
+	) -> Result<Option<u64>> {
 		use sha2::{Digest, Sha256};
 		let receipt_key = {
 			let mut hash = Sha256::new();
@@ -803,7 +803,7 @@ impl WorkerAuthority {
 		};
 		// A cached receipt means the message was already sent.
 		let Some(snapshots) = snapshots else {
-			return Ok(());
+			return Ok(None);
 		};
 		if let Some((file, _)) = snapshots.iter().find(|(file, _)| {
 			file.media_type.starts_with("image/") && !descriptions.contains_key(&file.path)
@@ -818,16 +818,17 @@ impl WorkerAuthority {
 			.filter(|(path, _)| paths.contains(*path))
 			.map(|(path, text)| (path.clone(), text.clone()))
 			.collect();
-		home.deliver(
-			&format!("message:{key}"),
-			&aidash_domain::federation::delivery::Purpose::Message {
-				content: content.to_owned(),
-				descriptions: attached,
-			},
-			&snapshots,
-		)
-		.await
-		.map_err(after_effect)?;
+		let receipt = home
+			.deliver(
+				&format!("message:{key}"),
+				&aidash_domain::federation::delivery::Purpose::Message {
+					content: content.to_owned(),
+					descriptions: attached,
+				},
+				&snapshots,
+			)
+			.await
+			.map_err(after_effect)?;
 		let outer = self.access.read().await;
 		let mut access = Access::under_lease(&outer).await?;
 		let cached = crate::apps::execution::capabilities::sessions::cache(
@@ -837,7 +838,8 @@ impl WorkerAuthority {
 			&json!({"sent":true}),
 		)
 		.await;
-		access.finish(cached).await
+		access.finish(cached).await?;
+		Ok(Home::free_bytes(&receipt))
 	}
 
 	pub(crate) async fn message_with_files(

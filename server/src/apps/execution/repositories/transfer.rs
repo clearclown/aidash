@@ -186,6 +186,14 @@ impl ReceiverScope for Scope<'_> {
 			.map_err(Into::into)
 	}
 
+	async fn free_bytes(&mut self) -> Result<Option<u64>> {
+		self.store
+			.capabilities
+			.free_bytes(&mut self.access)
+			.await
+			.map_err(Into::into)
+	}
+
 	async fn lock_conversion(&mut self) -> Result<()> {
 		let key = format!("core-transfer-conversion:{}", self.access.identity.tenant);
 		crate::database::native::query(

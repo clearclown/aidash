@@ -460,7 +460,8 @@ resource or are Deployment settings:
   default. Results keep `next_offset` and `truncated`; a search page keeps
   `next_cursor`. A call outside a Run gets 16 KiB.
 - `search_matches`: removed. A page holds what fits its bytes; the Runner
-  answers at most 500 matches per page and the cursor continues.
+  answers at most 500 matches per page and the cursor continues, in line and
+  path mode alike.
 - `search_seconds`: a search runs for one slice of `[deployment]
 file_search_seconds` (default 5, at most 20, inside the Runner's 30 s file
   call) and then returns what it found with a cursor. It no longer refuses.
@@ -470,7 +471,10 @@ file_search_seconds` (default 5, at most 20, inside the Runner's 30 s file
   limit bounds a patch.
 - `share_files`, `share_file_bytes` and `share_bytes`: removed. The sender's and
   receiver's Tenant storage bound a transfer, which moves in 4 MiB chunks; the
-  receiver refuses with `STORAGE_QUOTA` when it reserves the transfer.
+  receiver refuses with `STORAGE_QUOTA` when it reserves the transfer. Its
+  `prepare` and `commit` replies advertise `free_bytes`, what its Tenant
+  storage has left (absent without a limit), and `thread_message` shows it to
+  the sending Agent as `home_free_bytes`.
 - `reference_*`: fixed until #1168 removes the Reference file caps.
 
 ## Capacity limits

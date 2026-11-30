@@ -1334,6 +1334,30 @@ impl Runtime {
 		self.open_object(access, entry).await
 	}
 
+	/// The bytes the Tenant's storage has left after what it keeps and has
+	/// reserved, or `None` when no limit applies (#1168 decisions 2 and 11).
+	pub(crate) async fn free_bytes(&self, access: &mut Access) -> Result<Option<u64>> {
+		let tenant = access.identity.tenant.clone();
+		let tx = access.tx.native_mut();
+		let Some(limit) = retained_limit(tx, &tenant).await? else {
+			return Ok(None);
+		};
+		let usage: Option<(i64, i64)> = crate::database::native::query_as(
+			&Query::select()
+				.columns([Alias::new("used_bytes"), Alias::new("reserved_bytes")])
+				.from(Alias::new("core_quotas"))
+				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(&tenant)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["used_bytes", "reserved_bytes"])
+		.fetch_optional(&mut **tx)
+		.await?;
+		let (used, reserved) = usage.unwrap_or_default();
+		Ok(Some(
+			u64::try_from(limit.saturating_sub(used.saturating_add(reserved))).unwrap_or(0),
+		))
+	}
+
 	pub(crate) async fn reserve(&self, access: &mut Access, bytes: i64) -> Result<()> {
 		let tenant = access.identity.tenant.clone();
 		if bytes > 0 {
