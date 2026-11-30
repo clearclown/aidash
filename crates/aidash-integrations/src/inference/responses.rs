@@ -168,9 +168,9 @@ pub(crate) fn request_body(
 }
 
 /// Send the salt line and the instructions as the first `input` item, a
-/// `developer` message, and leave top-level `instructions` empty (#1188).
+/// `developer` message, and leave top-level `instructions` empty (#1188, #1199).
 ///
-/// From GPT-6.2 on, the provider appends top-level `instructions` after
+/// From GPT-6.2 on, OpenAI appends top-level `instructions` after
 /// `input`, beyond every cache breakpoint, and bills them uncached on every
 /// request (OpenAI prompt caching guide). Left there, every request re-sent
 /// the whole instruction block at full price, and the Tenant Cache Salt no
@@ -226,11 +226,10 @@ fn openrouter_request_body(
 ) -> Result<Value> {
 	let mut body = input::encoded_openrouter_input_body(request)?;
 	body["model"] = json!(config.model_id);
-	body["instructions"] = json!(format!(
-		"{}{}",
-		salt.unwrap_or_default(),
-		request.instructions
-	));
+	lead_with_instructions(
+		&mut body,
+		&format!("{}{}", salt.unwrap_or_default(), request.instructions),
+	);
 	body["max_output_tokens"] = json!(request.max_output_tokens);
 	if request.disable_provider_transforms {
 		body["truncation"] = json!("disabled");
