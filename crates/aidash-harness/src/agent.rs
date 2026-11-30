@@ -4366,8 +4366,10 @@ fn remote_budget(guard: Option<&dyn ExecutionAuthority>, error: Error) -> Error 
 
 fn pod_file_call(run: &Run, identity: &ToolIdentity, input: &Value) -> bool {
 	use aidash_domain::tool::{concurrency, providers::core_provider};
-	let uses_runner =
-		|operation| operation == "attachment_copy" || concurrency::pod_file_call(operation, input);
+	let uses_runner = |operation| {
+		matches!(operation, "attachment_copy" | "drive_copy")
+			|| concurrency::pod_file_call(operation, input)
+	};
 	match identity {
 		ToolIdentity::Builtin(name) => name.strip_prefix("builtin:").is_some_and(uses_runner),
 		ToolIdentity::Descriptor(identity) => run

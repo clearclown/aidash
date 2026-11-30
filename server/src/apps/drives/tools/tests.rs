@@ -1,0 +1,48 @@
+use super::*;
+use rstest::rstest;
+
+fn cursor() -> SearchCursor {
+	SearchCursor {
+		query: "q".into(),
+		node: "team".into(),
+		path: "books/b.txt".into(),
+		line: 12,
+	}
+}
+
+#[test]
+fn a_cursor_round_trips_for_the_same_query_only() {
+	let encoded = cursor().encode();
+	assert_eq!(SearchCursor::decode(&encoded, "q").unwrap(), cursor());
+	assert!(matches!(
+		SearchCursor::decode(&encoded, "other"),
+		Err(Error::Conflict(_))
+	));
+	assert!(matches!(
+		SearchCursor::decode("%%%", "q"),
+		Err(Error::Invalid(_))
+	));
+}
+
+#[rstest]
+#[case::earlier_node("alpha", "zzz.txt", true)]
+#[case::earlier_path("team", "books/a.txt", true)]
+#[case::same_file("team", "books/b.txt", false)]
+#[case::later_path("team", "books/c.txt", false)]
+#[case::later_node("zeta", "a.txt", false)]
+fn a_cursor_passes_only_files_before_it(
+	#[case] node: &str,
+	#[case] path: &str,
+	#[case] passed: bool,
+) {
+	assert_eq!(cursor().passed(node, path), passed);
+}
+
+#[rstest]
+#[case::markdown("notes/a.md", true)]
+#[case::csv("data.csv", true)]
+#[case::pdf("books/a.pdf", false)]
+#[case::image("photo.png", false)]
+fn text_files_are_known_by_name(#[case] path: &str, #[case] text: bool) {
+	assert_eq!(text_path(path), text);
+}

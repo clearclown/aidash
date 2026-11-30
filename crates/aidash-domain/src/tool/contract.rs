@@ -546,6 +546,7 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "node_delete"
 		| "drive_publish"
 		| "drive_search"
+		| "drive_copy"
 		| "drive_publish_status" => ToolReach::Never,
 		_ => return None,
 	})
@@ -727,7 +728,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::ReadOnly;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
-		"drive_publish" => {
+		"drive_publish" | "drive_copy" => {
 			auth.core = Some(CorePermission::Files);
 			contract.disclosure = DisclosureBoundary::Local;
 		}
@@ -856,6 +857,7 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"file_read",
 	"file_search",
 	"drive_search",
+	"drive_copy",
 	"drive_publish",
 	"drive_publish_status",
 	"subnode_create",
@@ -1118,6 +1120,7 @@ mod tests {
 				"node_delete",
 				"drive_publish",
 				"drive_search",
+				"drive_copy",
 				"drive_publish_status"
 			])
 		);

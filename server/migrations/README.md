@@ -112,6 +112,21 @@ through `0074_thread_scratch_wipes` follow Completion Messages at `0071` and
 replace the former Scratch Space allocation with shared default and named
 Node Scratch Spaces.
 
+`execution/0185_drive_copy_contract` (after `0184_retire_area_holds`, #1168)
+extends the PostgreSQL descriptor and Agent default validators for the
+`drive_copy` operation of `core.drives@1`, which writes one Drive file into the
+Run's Scratch Space as `attachment_copy` writes an attachment. Function bodies
+have no typed Reinhardt operation, so they are SQL assets. Reversal refuses
+while a definition uses `drive_copy` or an Agent removes its default.
+
+`registry/0095_reference_document_texts` and `0096_reference_document_text_state`
+(after `registry/0094_thread_target_kind_state`, #624 and #1168) add
+`agent_knowledge_texts`, which holds each Reference Document's extracted text
+apart from its `agent_knowledge` record, so a Run that sends only the table of
+contents never reads it. Rows cascade with their knowledge row, and their size
+and digest are checked against the bytes. The forced Tenant row policy is a SQL
+asset because Reinhardt has no row policy operation (reinhardt-web#6770).
+
 `registry/0056_attachment_tools` (after `registry/0055_remove_structured_harness_contracts`) extends the existing PostgreSQL descriptor
 and Agent default validators for the built-in `attachment_copy` operation.
 The function bodies use SQL assets because Reinhardt has no typed operation

@@ -182,12 +182,12 @@ pub(crate) fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 	for (name, description, mut parameters) in [
 		(
 			"file_search",
-			"Search authorized files with located provenance and revision-bound continuation. In path mode an empty query lists every path in the scope. scope=drive searches authorized Node Drives. scope=scratch searches the Scratch Space your commands run in (literal, regex or path mode, optional glob); its results have no cursor.",
+			"Search authorized files with located provenance and revision-bound continuation. In path mode an empty query lists every path in the scope. scope=reference_documents searches your Reference Documents. scope=drive searches authorized Node Drives. scope=scratch searches the Scratch Space your commands run in (literal, regex or path mode, optional glob); its results have no cursor.",
 			schema::<pod::ToolFileSearch>(),
 		),
 		(
 			"file_read",
-			"Read authorized text or metadata. Give file_id for a Reference file, or path for a file relative to the Scratch Space root. Use drive={node,path,version?} to read a Drive File. Continue text reads with next_offset. Use model_input to select a Scratch Space image, or use it with the exact digest of a Reference or Drive file.",
+			"Read authorized text or metadata. Give file_id for a Reference file, or path for a file relative to the Scratch Space root. Give scope=reference_documents with a file_id from your Reference Documents' table of contents to read one of them. Use drive={node,path,version?} to read a Drive File. Continue text reads with next_offset. Use model_input to select a Scratch Space image, or use it with the exact digest of a Reference or Drive file.",
 			schema::<pod::ToolFileRead>(),
 		),
 		(
@@ -204,6 +204,11 @@ pub(crate) fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 			"drive_search",
 			"Search authorized Drive passages and paths by meaning. The optional node limits the search to one Node Drive.",
 			schema::<crate::apps::drives::tools::Search>(),
+		),
+		(
+			"drive_copy",
+			"Copy a Drive file into your Scratch Space at /work/shared/drive/<path>, so your commands can open it. Refused with copy_would_disclose when someone who can read the Scratch Space could not read the file; read it in place with file_read drive={...} instead.",
+			schema::<crate::apps::drives::copy::Copy>(),
 		),
 		(
 			"process_list",

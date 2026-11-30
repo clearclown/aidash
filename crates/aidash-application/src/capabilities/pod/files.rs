@@ -344,6 +344,55 @@ pub async fn write(
 	}
 }
 
+/// Write `size` bytes from `reader` to a Scratch Space path, one chunk in
+/// memory at a time. The file appears whole, under its final name, only after
+/// the last chunk, and only when the reader gave exactly `size` bytes.
+pub async fn write_stream<R: tokio::io::AsyncRead + Unpin + Send>(
+	context: &PodContext,
+	run_id: &str,
+	path: &str,
+	mut reader: R,
+	size: u64,
+	mode: Option<u32>,
+) -> Result<u64> {
+	use tokio::io::AsyncReadExt as _;
+	aidash_domain::registry::rules::validate_path(path)?;
+	let mut buffer = vec![0_u8; CHUNK_BYTES];
+	let mut offset = 0_u64;
+	loop {
+		let mut filled = 0;
+		while filled < buffer.len() {
+			let read = reader
+				.read(&mut buffer[filled..])
+				.await
+				.map_err(|error| Error::External(error.to_string()))?;
+			if read == 0 {
+				break;
+			}
+			filled += read;
+		}
+		let end = offset + filled as u64;
+		let final_chunk = filled < buffer.len() || end >= size;
+		if end > size || (final_chunk && end != size) {
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		let request = FileWriteRequest {
+			scratch_space_id: context.scratch_space_id().to_owned(),
+			run_id: run_id.to_owned(),
+			path: path.to_owned(),
+			data: STANDARD.encode(&buffer[..filled]),
+			offset,
+			final_chunk,
+			mode,
+		};
+		let written = in_pod!(context, context.runtime.file_write(&request))?;
+		if final_chunk {
+			return Ok(written.size);
+		}
+		offset = end;
+	}
+}
+
 /// Start the Pod for a tool that needs it at once.
 pub async fn started(context: &PodContext) -> Result<()> {
 	ensure(context).await.map_err(tool_error)
