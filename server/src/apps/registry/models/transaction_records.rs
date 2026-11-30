@@ -379,10 +379,11 @@ pub(crate) async fn text_range(
 ) -> Result<Option<Vec<u8>>> {
 	let index =
 		i32::try_from(index).map_err(|_| Error::Invalid("invalid private text index".into()))?;
-	// PostgreSQL's substring counts from 1; both bounds must fit a bigint.
-	let from = i64::try_from(offset.saturating_add(1))
+	// PostgreSQL's bytea substring counts from 1 and takes integer bounds; a
+	// bytea value is at most 1 GiB, so a larger offset is past every text.
+	let from = i32::try_from(offset.saturating_add(1))
 		.map_err(|_| Error::Invalid("INVALID_READ_RANGE".into()))?;
-	let count = i64::try_from(limit).map_err(|_| Error::Invalid("INVALID_READ_RANGE".into()))?;
+	let count = i32::try_from(limit).unwrap_or(i32::MAX);
 	let (sql, values) = Query::select()
 		.expr_as(
 			SimpleExpr::CustomWithExpr(
