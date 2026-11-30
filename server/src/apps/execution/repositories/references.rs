@@ -316,11 +316,11 @@ impl ReferenceScope for Scope<'_> {
 		let profile = &self.store.ok_or_else(missing)?.capabilities.0;
 		Ok(Limits {
 			admission: profile.admission,
-			reference_bytes: profile.limits.reference_bytes,
-			reference_files: profile.limits.reference_files,
-			reference_text_bytes: profile.limits.reference_text_bytes,
-			reference_file_text_bytes: profile.limits.reference_file_text_bytes,
-			reference_pages: profile.limits.reference_pages,
+			reference_bytes: crate::apps::execution::capabilities::services::core::limits::reference_caps::BYTES,
+			reference_files: crate::apps::execution::capabilities::services::core::limits::reference_caps::FILES,
+			reference_text_bytes: crate::apps::execution::capabilities::services::core::limits::reference_caps::TEXT_BYTES,
+			reference_file_text_bytes: crate::apps::execution::capabilities::services::core::limits::reference_caps::FILE_TEXT_BYTES,
+			reference_pages: crate::apps::execution::capabilities::services::core::limits::reference_caps::PAGES,
 			working_bytes: profile.working_bytes,
 			output_bytes: profile.output_bytes,
 			operation_seconds: profile.operation_seconds,

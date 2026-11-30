@@ -81,6 +81,7 @@ async fn interruption_store(
 		duty_poll: std::time::Duration::from_secs(15),
 		schedule_tier: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
 		preview_limits: Default::default(),
+		capacity: Default::default(),
 		preview_domain: None,
 		preview_pod_port: None,
 		recovery_cursors: Default::default(),

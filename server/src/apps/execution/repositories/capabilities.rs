@@ -87,7 +87,6 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 		AdmissionLimits {
 			admission: p.admission,
 			working_bytes: p.working_bytes,
-			command_bytes: p.limits.command_bytes,
 			operation_seconds: p.operation_seconds,
 			maximum_seconds: p.maximum_seconds,
 		}

@@ -652,7 +652,9 @@ impl ToolOperations for Operations {
 			.map_err(Into::into)
 	}
 	fn skill_read_bytes(&self) -> Result<usize> {
-		Ok(self.0.store.capabilities.0.limits.read_bytes)
+		Ok(crate::apps::execution::repositories::files::run_read_bytes(
+			Some(&self.0.run),
+		))
 	}
 	async fn tenant_secret(
 		&self,

@@ -90,7 +90,6 @@ fn limits() -> AdmissionLimits {
 	AdmissionLimits {
 		admission: true,
 		working_bytes: 16,
-		command_bytes: 16,
 		operation_seconds: 10,
 		maximum_seconds: 20,
 	}
@@ -136,11 +135,17 @@ fn invalid_shell_bounds_keep_the_same_contract_code(
 }
 #[rstest]
 fn oversized_shell_command_names_the_argv_limit(mut input: ShellRequest, limits: AdmissionLimits) {
-	input.command = "x".repeat(limits.command_bytes);
+	input.command = "x".repeat(COMMAND_BYTES);
 	assert!(input.seconds(limits).is_ok());
 	input.command.push('x');
 	assert!(matches!(input.seconds(limits), Err(Error::Invalid(message))
-		if message.contains("16 bytes") && message.contains("MAX_ARG_STRLEN")));
+		if message.contains("65536 bytes") && message.contains("MAX_ARG_STRLEN")));
+}
+#[rstest]
+fn command_limit_follows_the_kernel_argv_limit() {
+	// A base64-encoded command (4/3 larger) still fits one argv string.
+	assert_eq!(COMMAND_BYTES, 65536);
+	assert!(COMMAND_BYTES.div_ceil(3) * 4 < MAX_ARG_STRLEN);
 }
 #[rstest]
 fn operation_identity_binds_kind_run_and_complete_request_metadata(input: ShellRequest) {

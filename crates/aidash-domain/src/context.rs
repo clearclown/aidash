@@ -475,6 +475,12 @@ pub fn estimated_tokens(value: &str) -> usize {
 	value.len()
 }
 
+/// The most bytes [`estimated_tokens`] counts as at most `tokens`. It is that
+/// estimator's inverse, so a change there (#1172) must change this with it.
+pub fn bytes_within_tokens(tokens: usize) -> usize {
+	tokens
+}
+
 /// Estimate how much one durable event adds to a complete provider request,
 /// in the byte-quota unit of the Run's current Estimate Snapshot. Fixed instructions, tools, and pinned context cancel out, so this probe
 /// measures the same encoded context growth without storing that payload.

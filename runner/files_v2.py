@@ -283,21 +283,55 @@ class FileService:
         return {'bytes': (stats.f_blocks - stats.f_bfree) * stats.f_frsize}
 
     def search(self, request):
+        """Search lines in path order. With `seconds`, stop when the slice ends and
+        answer with what was found and `next`, where the following slice continues
+        (#1168 decision 10). `after` is the `next` of an earlier slice."""
+        import bisect
         import codecs
+        import time
         pattern = request['pattern']
         regex = request['regex']
         limit = request['max_results']
         if not isinstance(pattern, str) or len(pattern) > 4096 or type(regex) is not bool or type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError('invalid search request')
+        seconds = request.get('seconds')
+        if seconds is not None and (type(seconds) is not int or seconds < 1):
+            raise ValueError('invalid search slice')
+        after = request.get('after')
+        if after is not None:
+            if (not isinstance(after, dict) or set(after) != {'path', 'line'}
+                    or type(after['line']) is not int or after['line'] < 0):
+                raise ValueError('invalid search position')
+            after_key = tuple(parts(after['path']))
+        deadline = None if seconds is None else time.monotonic() + seconds
         expression = re.compile(pattern) if regex else None
         glob = request.get('glob')
+        # Sort by path components so a position stays meaningful when files
+        # appear or disappear between slices.
+        paths = sorted(tuple(parts(path)) for path, _fd, _name, info in self._walk(request.get('path') or '.')
+                       if stat.S_ISREG(info.st_mode) and not (glob and not fnmatch.fnmatch(path, glob)))
+        start = 0
+        if after is not None:
+            start = bisect.bisect_left(paths, after_key)
         matches = []
         truncated = False
-        for path, fd, name, info in self._walk(request.get('path') or '.'):
-            if not stat.S_ISREG(info.st_mode) or (glob and not fnmatch.fnmatch(path, glob)):
-                continue
+        scanned = False
+
+        def stopped(path, line):
+            return {'matches': matches, 'truncated': True, 'next': {'path': path, 'line': line}}
+
+        for components in paths[start:]:
+            path = '/'.join(components)
+            skip = after['line'] if after is not None and components == after_key else 0
+            if scanned and deadline is not None and time.monotonic() > deadline:
+                return stopped(path, skip)
             try:
-                with os.fdopen(open_file(fd, name), 'rb') as file:
+                directory = open_dir(self.root, list(components[:-1]))
+                try:
+                    handle = open_file(directory, components[-1])
+                finally:
+                    os.close(directory)
+                with os.fdopen(handle, 'rb') as file:
                     decoder = codecs.getincrementaldecoder('utf-8')()
                     binary = False
                     while True:
@@ -323,10 +357,15 @@ class FileService:
                             while raw and not raw.endswith(b'\n'):
                                 raw = file.readline(1048577)
                             continue
+                        if index <= skip:
+                            continue
+                        if scanned and deadline is not None and index % 64 == 0 and time.monotonic() > deadline:
+                            return stopped(path, index - 1)
+                        scanned = True
                         line = raw.decode('utf-8').rstrip('\r\n')
                         if (expression.search(line) if expression else pattern in line):
                             if len(matches) == limit:
-                                return {'matches': matches, 'truncated': True}
+                                return stopped(path, index - 1)
                             # Keep long source lines from consuming the search response budget.
                             snippet = line[:2000]
                             match = {'path': path, 'line': index, 'text': snippet}
@@ -457,8 +496,9 @@ class FileService:
         import fcntl
 
         text, run = request['patch'], request['run_id']
-        if not isinstance(text, str) or len(text.encode()) > 1048576:
-            raise ValueError('invalid patch size')
+        # No size of its own: the model's output limit bounds a patch (#1168 decision 11).
+        if not isinstance(text, str):
+            raise ValueError('invalid patch')
         if not isinstance(run, str) or not run or len(run) > 256 or type(request['apply']) is not bool:
             raise ValueError('invalid patch request')
         claim = uuid.UUID(request['claim_id'])

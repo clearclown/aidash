@@ -449,13 +449,13 @@ impl Runtime {
 		.await?;
 		let committed = if include_used {
 			used.checked_add(reserved - conversion_credit)
-				.ok_or_else(|| Error::Conflict("STORAGE_QUOTA".into()))?
+				.ok_or_else(|| Error::Conflict(STORAGE_OVERFLOW.into()))?
 		} else {
 			0
 		};
 		let mut total = additional
 			.checked_add(committed)
-			.ok_or_else(|| Error::Conflict("STORAGE_QUOTA".into()))?;
+			.ok_or_else(|| Error::Conflict(STORAGE_OVERFLOW.into()))?;
 		let mut digests = std::collections::HashMap::new();
 		for (digest, size) in reservations {
 			// Retained storage charges identical content once. Before hashing,
@@ -471,10 +471,15 @@ impl Runtime {
 			}
 			total = total
 				.checked_add(size)
-				.ok_or_else(|| Error::Conflict("STORAGE_QUOTA".into()))?;
+				.ok_or_else(|| Error::Conflict(STORAGE_OVERFLOW.into()))?;
 		}
-		if total > self.0.retained_bytes as i64 {
-			return Err(Error::Conflict("STORAGE_QUOTA".into()));
+		if let Some(limit) = retained_limit(tx, tenant).await?
+			&& total > limit
+		{
+			return Err(Error::Conflict(aidash_domain::capacity::storage_quota(
+				total as u64,
+				limit as u64,
+			)));
 		}
 		Ok(())
 	}
@@ -943,6 +948,11 @@ impl Runtime {
 		)
 		.execute(&mut *tx)
 		.await?;
+		// Refuse before anything is written for this object. Moving bytes a
+		// Tenant already has into the store is never refused.
+		if !grandfather_existing {
+			self.check_object_volume(size)?;
+		}
 		let intents = self.0.storage.join(".intents");
 		tokio::fs::create_dir_all(&intents).await?;
 		let mut intent_options = tokio::fs::OpenOptions::new();
@@ -1212,6 +1222,109 @@ impl Runtime {
 	}
 }
 
+/// The total and available bytes of the volume `path` lives on.
+#[cfg(unix)]
+fn volume(path: &std::path::Path) -> std::io::Result<(u64, u64)> {
+	use std::os::unix::ffi::OsStrExt as _;
+	let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+	// SAFETY: `statvfs` is plain data, and the call only writes into it.
+	let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+	// SAFETY: `path` is NUL-terminated and outlives the call; `stat` is writable.
+	if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
+		return Err(std::io::Error::last_os_error());
+	}
+	// `u64::from` widens on every platform: the field types differ (u32 on macOS).
+	let block = u64::from(stat.f_frsize);
+	Ok((
+		u64::from(stat.f_blocks).saturating_mul(block),
+		u64::from(stat.f_bavail).saturating_mul(block),
+	))
+}
+
+impl Runtime {
+	/// Refuse a Local object write that would fill the store's own volume past
+	/// the Deployment's percentage (#1168 decision 3). It is measured on the
+	/// volume the store lives on, not on a shared host disk.
+	pub(crate) fn check_object_volume(&self, additional: i64) -> Result<()> {
+		use crate::apps::execution::capabilities::serializers::core::BlobStorage;
+		let Some(capacity) = self.2 else {
+			return Ok(());
+		};
+		if !matches!(self.0.blob_storage, BlobStorage::Local) {
+			return Ok(());
+		}
+		#[cfg(unix)]
+		{
+			let percent = capacity.object_storage_full_percent;
+			let additional = u64::try_from(additional).unwrap_or(0);
+			let (total, available) = volume(&self.0.storage)?;
+			if aidash_domain::capacity::passes_percent(total, available, additional, percent) {
+				return Err(Error::Conflict(
+					aidash_domain::capacity::object_storage_full(
+						&self.0.storage.display().to_string(),
+						total.saturating_sub(available).saturating_add(additional),
+						total,
+						percent,
+					),
+				));
+			}
+		}
+		Ok(())
+	}
+}
+
+/// A charge whose byte count no storage could hold.
+const STORAGE_OVERFLOW: &str = "STORAGE_QUOTA: the write exceeds any storage";
+
+/// The Tenant storage limit that applies to `tenant` (#1168 decision 2), read
+/// in the transaction that charges it; `None` is no limit.
+async fn retained_limit(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+) -> Result<Option<i64>> {
+	// Tenant storage has no `[deployment]` file value; only the rows set it.
+	let limits = super::capacity_limits::effective(tx, tenant, &Default::default()).await?;
+	Ok(limits
+		.retained_bytes
+		.map(|bytes| i64::try_from(bytes).unwrap_or(i64::MAX)))
+}
+
+/// Why a charge was refused, naming the usage it would reach and the limit.
+async fn quota_refusal(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	bytes: i64,
+	grandfather_existing: bool,
+) -> Error {
+	let limit = if grandfather_existing {
+		None
+	} else {
+		retained_limit(tx, tenant).await.ok().flatten()
+	};
+	let usage: Option<(i64, i64)> = crate::database::native::query_as(
+		&Query::select()
+			.columns([Alias::new("used_bytes"), Alias::new("reserved_bytes")])
+			.from(Alias::new("core_quotas"))
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["used_bytes", "reserved_bytes"])
+	.fetch_optional(&mut **tx)
+	.await
+	.ok()
+	.flatten();
+	match (limit, usage) {
+		(Some(limit), Some((used, reserved))) if bytes >= 0 => {
+			Error::Conflict(aidash_domain::capacity::storage_quota(
+				used.saturating_add(reserved).saturating_add(bytes).max(0) as u64,
+				limit as u64,
+			))
+		}
+		// A release or reservation change that no longer matches the ledger.
+		_ => Error::Conflict("STORAGE_QUOTA: the storage ledger changed; retry".into()),
+	}
+}
+
 impl Runtime {
 	pub(crate) async fn verified(
 		&self,
@@ -1276,7 +1389,7 @@ impl Runtime {
 			let query_bind_3 = if grandfather_existing {
 				i64::MAX
 			} else {
-				self.0.retained_bytes as i64
+				retained_limit(tx, tenant).await?.unwrap_or(i64::MAX)
 			};
 			crate::database::native::query(
 				&Query::update()
@@ -1327,7 +1440,7 @@ impl Runtime {
 		}
 		.rows_affected();
 		if changed != 1 {
-			return Err(Error::Conflict("STORAGE_QUOTA".into()));
+			return Err(quota_refusal(tx, tenant, bytes, grandfather_existing).await);
 		}
 		Ok(())
 	}

@@ -37,11 +37,11 @@ impl ConfigurationScope for Scope<'_> {
 		&self.access.identity.subject
 	}
 	fn limits(&self) -> Limits {
-		let l = &self.store.capabilities.0.limits;
+		use crate::apps::execution::capabilities::services::core::limits::reference_caps as caps;
 		Limits {
-			files: l.reference_files,
-			bytes: l.reference_bytes,
-			text_bytes: l.reference_text_bytes,
+			files: caps::FILES,
+			bytes: caps::BYTES,
+			text_bytes: caps::TEXT_BYTES,
 		}
 	}
 	async fn entry(&mut self, reference: &EntityRef, action: &str) -> Result<Entry> {

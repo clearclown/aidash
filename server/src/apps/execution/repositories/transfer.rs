@@ -21,7 +21,6 @@ use aidash_domain::{
 		records::Record,
 		transfer::{Description, receiver::ManifestLimits},
 	},
-	federation::delivery::{MESSAGE_BYTES, MESSAGE_FILES},
 	nodes::NodeName,
 };
 use async_trait::async_trait;
@@ -103,12 +102,7 @@ impl ReceiverRepository for Repository<'_> {
 				bytes: MAX_COMPLETION_ATTACHMENT_BYTES,
 			};
 		}
-		let limits = &self.federation.store.capabilities.0.limits;
-		ManifestLimits {
-			files: MESSAGE_FILES.min(limits.share_files),
-			file_bytes: MESSAGE_BYTES.min(limits.share_file_bytes),
-			bytes: MESSAGE_BYTES.min(limits.share_bytes),
-		}
+		ManifestLimits::STORAGE_BOUND
 	}
 
 	fn node_id(&self) -> &str {

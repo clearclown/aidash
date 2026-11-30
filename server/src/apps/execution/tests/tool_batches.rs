@@ -249,15 +249,13 @@ impl Batching {
 			.prefix("aidash-tool-batches-")
 			.tempdir()
 			.unwrap();
-		let mut profile = Profile {
+		// The fixture model's 128000-token window gives file calls the 16 KiB
+		// floor (#1168 decision 9), which the batch planner's budget allows.
+		let profile = Profile {
 			admission: true,
 			storage: root.path().to_owned(),
 			..Profile::default()
 		};
-		// The batch planner budgets every result at seven times its byte bound
-		// (worst-case escaping). The default 32 KiB search bound alone exceeds
-		// the fixture model's 128000-token window, so lower it as the Node's configuration may.
-		profile.limits.search_bytes = 4096;
 		f.store.capabilities = Runtime::new(profile).unwrap();
 		f.store.tool_slots = ToolSlots::new(slots);
 		let app = common::application(f.clone()).await;

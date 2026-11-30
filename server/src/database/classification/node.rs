@@ -231,6 +231,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"activation_quarantine"
 		| "approval_observer_settings"
 		| "core_quotas"
+		| "core_capacity_limits"
 		| "core_preview_limits"
 		| "estimate_calibration_samples"
 		| "generation_policies"

@@ -45587,6 +45587,183 @@
   {
     "json": false,
     "method": "GET",
+    "name": "capacity-limits",
+    "path": "/api/capacity-limits",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "CapacityLimitsList": {
+            "description": "`GET /api/capacity-limits`.",
+            "properties": {
+              "deployment": {
+                "$ref": "#/components/schemas/CapacityLimitsRow"
+              },
+              "tenants": {
+                "items": {
+                  "$ref": "#/components/schemas/CapacityLimitsRow"
+                },
+                "type": "array"
+              },
+              "file_scratch_capacity_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"],
+                "description": "`[deployment] scratch_capacity_bytes`, used when no row sets a Scratch Space ceiling."
+              }
+            },
+            "required": [
+              "deployment",
+              "tenants",
+              "file_scratch_capacity_bytes"
+            ],
+            "type": "object"
+          },
+          "CapacityLimitsRow": {
+            "description": "One row: the Deployment's (`tenant` absent) or a Tenant's override.",
+            "properties": {
+              "tenant": {
+                "type": ["string", "null"]
+              },
+              "retained_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "scratch_capacity_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "revision": {
+                "description": "0 while nothing is stored.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "retained_bytes",
+              "scratch_capacity_bytes",
+              "revision"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/CapacityLimitsList"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/capabilities/views/capacity.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "PUT",
+    "name": "capacity-limits-deployment",
+    "path": "/api/capacity-limits/deployment",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "CapacityLimitsRow": {
+            "description": "One row: the Deployment's (`tenant` absent) or a Tenant's override.",
+            "properties": {
+              "tenant": {
+                "type": ["string", "null"]
+              },
+              "retained_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "scratch_capacity_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "revision": {
+                "description": "0 while nothing is stored.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "retained_bytes",
+              "scratch_capacity_bytes",
+              "revision"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/CapacityLimitsRow"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/capabilities/views/capacity.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "PUT",
+    "name": "capacity-limits-tenant",
+    "path": "/api/capacity-limits/tenants/{tenant}",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "CapacityLimitsRow": {
+            "description": "One row: the Deployment's (`tenant` absent) or a Tenant's override.",
+            "properties": {
+              "tenant": {
+                "type": ["string", "null"]
+              },
+              "retained_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "scratch_capacity_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "revision": {
+                "description": "0 while nothing is stored.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "retained_bytes",
+              "scratch_capacity_bytes",
+              "revision"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/CapacityLimitsRow"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/capabilities/views/capacity.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "DELETE",
+    "name": "capacity-limits-tenant-remove",
+    "path": "/api/capacity-limits/tenants/{tenant}",
+    "query_parameters": [],
+    "responses": {},
+    "source": "server/src/apps/execution/capabilities/views/capacity.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
     "name": "core_preview_limits",
     "path": "/api/preview-limits/{tenant}",
     "query_parameters": [],

@@ -9,6 +9,15 @@ pub struct ManifestLimits {
 	pub file_bytes: u64,
 	pub bytes: u64,
 }
+impl ManifestLimits {
+	/// No count or size of its own: the receiver's Tenant storage refuses what it cannot
+	/// hold when it reserves the transfer (#1168 decision 11).
+	pub const STORAGE_BOUND: Self = Self {
+		files: usize::MAX,
+		file_bytes: u64::MAX,
+		bytes: u64::MAX,
+	};
+}
 pub fn validate(
 	description: &Description,
 	limits: &ManifestLimits,
@@ -35,7 +44,8 @@ pub fn validate(
 		{
 			return Err(Error::Invalid("TRANSFER_MANIFEST_LIMIT".into()));
 		}
-		total += file.size;
+		total = u64::checked_add(total, file.size)
+			.ok_or_else(|| Error::Invalid("TRANSFER_MANIFEST_LIMIT".into()))?;
 	}
 	if total > limits.bytes
 		|| crate::registry::rules::digest(&json!(description.files)) != description.manifest_digest

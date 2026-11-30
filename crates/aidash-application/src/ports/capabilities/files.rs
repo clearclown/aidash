@@ -10,11 +10,16 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use uuid::Uuid;
+/// What one file call of a Run may return (#1168 decisions 9 and 10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-	pub patch_bytes: usize,
+	/// The most bytes one `file_read` returns, and its default: the Run's
+	/// window rule ([`aidash_domain::capabilities::files::window_read_bytes`]).
 	pub read_bytes: usize,
-	pub search_matches: usize,
+	/// The most bytes of results one search page returns, by the same rule.
 	pub search_bytes: usize,
+	/// How long one search slice runs before it returns what it found so far
+	/// with a cursor. A Deployment setting; it never refuses.
 	pub search_seconds: u64,
 }
 pub enum Action<'a> {

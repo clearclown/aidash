@@ -12,12 +12,20 @@ async fn concurrent_same_digest_reservations_do_not_double_count_retained_capaci
 		.await
 		.unwrap()
 		.unwrap_or(0);
+	let limit = used as u64 + 10;
 	let mut profile = (*c.f.store.capabilities.0).clone();
-	profile.retained_bytes = used as u64 + 10;
-	profile.working_bytes = profile.retained_bytes;
+	profile.working_bytes = limit;
 	c.f.store.capabilities = Runtime::new(profile).unwrap();
 	c.app.context.set_singleton(c.f.clone());
 	let pool = c.f.store.pool.fixture_driver();
+	// A Deployment Administrator limits the Tenant's storage (#1168).
+	sqlx::query(
+		"INSERT INTO core_capacity_limits (tenant, retained_bytes, revision) VALUES ('acme', $1, 1)",
+	)
+	.bind(limit as i64)
+	.execute(pool)
+	.await
+	.unwrap();
 	let prior = b"used!";
 	fixture_blob(
 		pool,

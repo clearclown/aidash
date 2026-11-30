@@ -172,9 +172,7 @@ mod exposure {
 		}
 		fn limits(&self) -> Result<FileLimits> {
 			Ok(FileLimits {
-				patch_bytes: 64000,
 				read_bytes: 16,
-				search_matches: 20,
 				search_bytes: 10_000,
 				search_seconds: 5,
 			})

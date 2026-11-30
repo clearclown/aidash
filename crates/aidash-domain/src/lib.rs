@@ -3,6 +3,7 @@ pub mod accounts;
 pub mod agent_plugin;
 pub mod approval_rules;
 pub mod budgets;
+pub mod capacity;
 pub mod catalog;
 pub mod context;
 pub mod data_protection;

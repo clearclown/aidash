@@ -40,6 +40,9 @@ STOP_WATCH_SECONDS = 1800
 # 1800 s wait for scheduling and image pull in execution_pod.py. Uploading
 # files before dispatch does not count against the retry window (#709).
 START_LIMIT_SECONDS = 120
+# The longest command one argv string carries: half of Linux MAX_ARG_STRLEN
+# (128 KiB), as the server's COMMAND_BYTES (#1168 decision 11).
+COMMAND_BYTES = 65536
 DEFAULT_UNCERTAIN_RETENTION_SECONDS = 86400
 
 
@@ -523,7 +526,8 @@ class Runner(AllocationJournal):
         # through /v2 (#745). "shell" stays for Reference extraction.
         if kind not in ("shell", "journal") or not isinstance(request["code"], str):
             raise Rejected(400, "invalid command kind")
-        if len(request["code"].encode()) > self.config.get("limits", {}).get("command_bytes", 65536):
+        # Half of Linux MAX_ARG_STRLEN (128 KiB), as the server's COMMAND_BYTES (#1168).
+        if len(request["code"].encode()) > COMMAND_BYTES:
             raise Rejected(400, "command byte limit")
         if not isinstance(request["epoch"], int) or request["epoch"] < 1:
             raise Rejected(400, "invalid epoch")

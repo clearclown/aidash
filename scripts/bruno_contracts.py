@@ -35,6 +35,8 @@ ADMIN_ADMITTED = {
     "tenants-label", "tenants-delete", "tenants-list", "tenants-purge",
     "openrouter-models",
     "deployment-status", "marketplace-administration",
+    "capacity-limits", "capacity-limits-deployment", "capacity-limits-tenant",
+    "capacity-limits-tenant-remove",
     "sessions-admin-approve", "sessions-admin-disable-mapping",
     "sessions-admin-erase-display", "sessions-admin-identities", "sessions-admin-identity",
     "sessions-admin-mappings", "sessions-admin-registrations", "sessions-admin-reject",
@@ -988,6 +990,32 @@ def render():
                 headers=SUBJECT, immutable=True)
             add(endpoint, "Only a deleted Tenant can be purged", 409,
                 headers=DEPLOYMENT_ADMINISTRATOR, immutable=True)
+            continue
+        if route["source"] == "server/src/apps/execution/capabilities/views/capacity.rs":
+            # Only a Deployment Administrator reads or sets capacity limits (#1168 decision 1).
+            if method == "GET":
+                add(endpoint, "Subject Credential cannot read capacity limits", 403, headers=SUBJECT)
+                add(endpoint, "Deployment Administrator reads the Deployment row and Tenant overrides", 200,
+                    headers=DEPLOYMENT_ADMINISTRATOR,
+                    checks='expect(res.getBody().deployment).to.be.an("object");expect(res.getBody().tenants).to.be.an("array");')
+            elif method == "PUT":
+                tenant_path = path.replace("{tenant}", "{{tenant}}")
+                body = json.dumps({"retained_bytes": 1 << 40, "expected_revision": 99})
+                add(endpoint, "Subject Credential never sets capacity limits", 403, path=tenant_path,
+                    headers=SUBJECT, body=body, immutable=True)
+                add(endpoint, "A change against an old revision is refused", 409, path=tenant_path,
+                    headers=DEPLOYMENT_ADMINISTRATOR, body=body, immutable=True)
+                add(endpoint, "A zero limit is refused; unset means no limit", 400, path=tenant_path,
+                    headers=DEPLOYMENT_ADMINISTRATOR,
+                    body=json.dumps({"retained_bytes": 0, "expected_revision": 0}), immutable=True)
+                add(endpoint, "Malformed JSON cannot reach the use case", 400, path=tenant_path,
+                    headers=DEPLOYMENT_ADMINISTRATOR, body="{", immutable=True)
+            else:
+                tenant_path = path.replace("{tenant}", "{{tenant}}")
+                add(endpoint, "Subject Credential never removes an override", 403, path=tenant_path,
+                    headers=SUBJECT, immutable=True)
+                add(endpoint, "Removing an absent override leaves the Deployment's limits", 200,
+                    path=tenant_path, headers=DEPLOYMENT_ADMINISTRATOR, immutable=True)
             continue
         if route["source"] == "server/src/apps/identity/views/nodes.rs":
             # Reading Nodes needs node.read; creating or relabelling one needs a

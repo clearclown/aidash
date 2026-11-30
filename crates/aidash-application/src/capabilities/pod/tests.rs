@@ -200,6 +200,7 @@ impl ExecutionPodRuntime for Runtime {
 			.unwrap_or(FileSearchResult {
 				matches: vec![],
 				truncated: false,
+				next: None,
 			}))
 	}
 	async fn file_patch(&self, request: &FilePatchRequest) -> PodResult<FilePatchResult> {

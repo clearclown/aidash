@@ -16,7 +16,7 @@ use aidash_domain::{
 		sharing::Recipient,
 		transfer::{Chunk, Description, Identity},
 	},
-	federation::delivery::{self, Limits, Parties, Purpose},
+	federation::delivery::{self, Parties, Purpose},
 	registry::EntityRef,
 };
 use serde_json::json;
@@ -36,7 +36,6 @@ struct Admission {
 	owner: String,
 	thread: Uuid,
 	task_id: Uuid,
-	limits: Limits,
 	staging_seconds: i64,
 }
 
@@ -108,11 +107,6 @@ async fn admit(
 			},
 			thread: task.thread_id,
 			task_id: task.id,
-			limits: Limits {
-				files: profile.limits.share_files,
-				file_bytes: profile.limits.share_file_bytes,
-				bytes: profile.limits.share_bytes,
-			},
 			staging_seconds: profile.staging_seconds as i64,
 		})
 	}
@@ -160,7 +154,7 @@ pub(crate) async fn prepare(
 	key(&input.key)?;
 	let tool = input.purpose.tool();
 	let admission = admit(&f, &admitted, input.grant_id, input.admission_id, tool).await?;
-	deliveries::check_manifest(&input.purpose, &input.files, admission.limits)?;
+	deliveries::check_manifest(&input.purpose, &input.files)?;
 	let id = delivery::delivery_id(input.admission_id, &input.key);
 	let digest = delivery::input_digest(
 		input.grant_id,

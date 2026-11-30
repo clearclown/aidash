@@ -97,7 +97,13 @@ pub async fn prepare(
 		}
 		// Reserve provisional chunks and the bytes needed to publish them.
 		scope.lock_conversion().await?;
-		let reserved = (2 * total) as i64;
+		// The receiver's own Tenant storage bounds the transfer (#1168 decision 11).
+		let reserved = total
+			.checked_mul(2)
+			.and_then(|bytes| i64::try_from(bytes).ok())
+			.ok_or_else(|| {
+				Error::Conflict("STORAGE_QUOTA: the transfer exceeds any storage".into())
+			})?;
 		scope.reserve(reserved).await?;
 		let data = json!({
 			"description":description,
