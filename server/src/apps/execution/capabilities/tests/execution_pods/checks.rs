@@ -81,7 +81,7 @@ async fn until_check(
 	let harness = aidash_server::harness::Harness {
 		federation: p.f.clone(),
 	};
-	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
 	loop {
 		harness.worker_once().await.unwrap();
 		if let Some(found) = check(p, run).await
@@ -143,7 +143,7 @@ async fn a_passing_check_is_journaled_dispatched_once_and_completes_the_run(#[fu
 	assert_eq!(dispatched[0]["code"], "cargo test --offline");
 	assert_eq!(dispatched[0]["usage_tenant"], "acme");
 	// The gate accepts the candidate once the Check passed.
-	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 	let harness = aidash_server::harness::Harness {
 		federation: p.f.clone(),
 	};

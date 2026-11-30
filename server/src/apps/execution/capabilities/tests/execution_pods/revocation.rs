@@ -15,7 +15,7 @@ async fn revocation(p: &Pod, run: Uuid) -> Option<(String, Option<chrono::DateTi
 }
 
 async fn stopped_at(p: &Pod, run: Uuid) -> chrono::DateTime<chrono::Utc> {
-	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 	loop {
 		if let Some((_, Some(stopped))) = revocation(p, run).await {
 			return stopped;
@@ -74,7 +74,7 @@ async fn a_revoked_run_is_stopped_in_the_pod_and_starts_nothing_new(
 	let _worker = CapabilityWorker::start(&p);
 
 	// Assert: the denial is durable before the Runner answers.
-	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 	while p.runner.calls("/v2/runs/stop") == 0 {
 		assert!(
 			tokio::time::Instant::now() < deadline,

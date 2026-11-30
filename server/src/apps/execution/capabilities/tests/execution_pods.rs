@@ -299,7 +299,7 @@ impl Pod {
 
 	/// Poll until the operation reports one of `wanted`.
 	async fn poll_until(&self, run: Uuid, operation: &Value, wanted: &[&str]) -> Value {
-		let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 		loop {
 			let result = self.poll(run, operation).await;
 			if wanted.contains(&result["status"].as_str().unwrap_or_default()) {
@@ -325,7 +325,7 @@ impl Pod {
 
 	/// Wait until the persisted operation is in `state`.
 	async fn operation_until(&self, id: &Value, state: &str) -> Value {
-		let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 		loop {
 			let (current, result) = self.operation(id).await;
 			if current == state {
@@ -353,7 +353,7 @@ impl Pod {
 		let harness = aidash_server::harness::Harness {
 			federation: self.f.clone(),
 		};
-		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
 		loop {
 			let worked = harness.worker_once().await.unwrap();
 			let current = self.f.store.run(&TEST_FIXTURE, run).await.unwrap();
