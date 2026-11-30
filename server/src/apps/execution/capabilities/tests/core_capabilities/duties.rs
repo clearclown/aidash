@@ -1285,6 +1285,147 @@ async fn a_router_run_without_bound_python_fails_without_calling_a_model(
 	d.close().await;
 }
 
+/// A webhook Router with a bound shell runs as a real script Run. The
+/// persisted stdout is interpreted by the Duty scheduler on its next pass.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_bound_router_records_its_script_result_without_model_inference(
+	#[from(super::completion_gate_tests::check_runner)] runner: Shared<
+		BoxFuture<'static, Arc<reinhardt_test::msw::MockServiceWorker>>,
+	>,
+	#[from(capability_fixture)]
+	#[with("aidash://duty-script",super::deferred_exposure_tests::msw_endpoint(runner.clone()),FixtureRunner::Stub(super::deferred_exposure_tests::msw_endpoint(runner.clone())))]
+	core: CoreFuture,
+	worker_control: WorkerControl,
+) {
+	use super::completion_gate_tests::{
+		RUNNER_INSTANCE, SHELL_PROFILE_CHILD, run_with_shell_profile,
+	};
+	use super::deferred_exposure_tests::{CHAT, settled};
+	use aidash_domain::{RunPhase, RunState, WaitingState};
+	use base64::{Engine, engine::general_purpose::STANDARD};
+	use reinhardt_test::msw::{MockResponse, rest};
+	use std::time::Duration;
+
+	if std::env::var_os(SHELL_PROFILE_CHILD).is_none() {
+		run_with_shell_profile().await;
+		return;
+	}
+
+	let c = core.await;
+	let runner = runner.await;
+	let stdout = r#"{"action":"drop"}"#;
+	runner.handle(rest::post("/v2/pods/ensure").respond(MockResponse::json(
+		json!({"protocol":"aidash-runner/2","pod":"duty-pod","claim":"duty-claim"}),
+	)));
+	runner.handle(
+		rest::post("/v2/commands/submit")
+			.expect(1)
+			.respond_with(|request| {
+				let body: Value = request.body_json().unwrap();
+				MockResponse::json(json!({"operation_id":body["operation_id"],"status":"running"}))
+			}),
+	);
+	runner.handle(rest::post("/v2/commands/result").respond_with(move |request| {
+		let body: Value = request.body_json().unwrap();
+		MockResponse::json(json!({
+			"operation_id":body["operation_id"],"status":"completed","exit_code":0,
+			"stdout":STANDARD.encode(format!("shell startup notice\n\u{1e}aidash-duty-script-output\n{stdout}"))
+		}))
+	}));
+	runner.handle(rest::post("/v2/runs/stop").respond(MockResponse::json(json!({"stopped":[]}))));
+	runner.handle(
+		rest::get("/v1/health").respond(MockResponse::json(json!({"instance":RUNNER_INSTANCE}))),
+	);
+
+	let source = r#"echo '{"action":"drop"}'"#;
+	let mut body = router_duty("Shell router");
+	body["router"] = json!({"language":"shell","source":source});
+	let duty = register(&c, thread(&c).await, body).await;
+	let id = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind":"webhook"})).await;
+	let (status, receipt) = send_event(
+		&c,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str(),
+		br#"{"check_run":{"conclusion":"neutral"}}"#,
+	)
+	.await;
+	assert_eq!(status, 200, "{receipt}");
+	assert_eq!(receipt["outcome"], "routing");
+	let (task, stdin) = script_task(&c, id, "router").await;
+	let run =
+		c.f.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| run.task_id == task)
+			.unwrap();
+
+	let worker = CapabilityWorker {
+		stop: worker_control.stop,
+		handle: tokio::spawn(aidash_server::capabilities::operations::run(
+			c.f.store.clone(),
+			worker_control.receiver,
+		)),
+	};
+	let harness = aidash_server::harness::Harness {
+		federation: c.f.clone(),
+	};
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+	let mut waited = false;
+	let finished = loop {
+		harness.worker_once().await.unwrap();
+		let current = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		waited |= matches!(&current.state, RunState::Waiting(wait)
+			if matches!(wait.as_ref(), WaitingState::Operation { .. }));
+		if settled(&current) {
+			break current;
+		}
+		assert!(tokio::time::Instant::now() < deadline, "{current:?}");
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	};
+	assert_eq!(finished.phase(), RunPhase::Completed, "{finished:?}");
+	assert!(waited, "the script must wait for the Pod result");
+	assert_eq!(runner.calls_to(CHAT).count(), 0);
+	let submitted: Value = runner
+		.calls_to("/v2/commands/submit")
+		.first()
+		.unwrap()
+		.body_json()
+		.unwrap();
+	assert_eq!(submitted["run_id"], json!(run.id));
+	let code = submitted["code"].as_str().unwrap();
+	assert!(code.contains(&STANDARD.encode(source)));
+	assert!(code.contains(&STANDARD.encode(stdin)));
+	let snapshot =
+		c.f.store
+			.snapshot(&TEST_FIXTURE, run.thread_id)
+			.await
+			.unwrap();
+	let results: Vec<_> = snapshot
+		.artifacts
+		.iter()
+		.filter(|artifact| artifact.task_id == task)
+		.map(|artifact| &artifact.content)
+		.collect();
+	assert_eq!(results, [&json!(stdout)]);
+
+	assert_eq!(pass(&c.f, Utc::now()).await.unwrap().scripts_settled, 1);
+	let events = events_of(&c, id).await;
+	let event = events
+		.iter()
+		.find(|event| event["id"] == receipt["event_id"])
+		.unwrap();
+	assert_eq!(event["outcome"], "dropped", "{event}");
+	assert!(ticks(&c, id).await.is_empty());
+	worker.stop.send(true).unwrap();
+	worker.await.unwrap().unwrap();
+	runner.verify();
+	c.close().await;
+}
+
 /// A Router decides what each event does instead of the default: drop it,
 /// start a model Task titled by the Router with the event as data, or hand
 /// its input to an open Task of the Duty, which wakes; anything else fails

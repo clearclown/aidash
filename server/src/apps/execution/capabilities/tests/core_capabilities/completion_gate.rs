@@ -232,12 +232,19 @@ enum VerificationCase {
 	RepairExhausted,
 }
 
+pub(super) const RUNNER_INSTANCE: &str = "76e6941d-07c1-4d01-a3bc-c9a831e13ba6";
+
 /// Expose the real Runner protocol to the operation worker. Only the
 /// sandbox's health and command result are supplied by the test.
 #[rstest::fixture]
-fn check_runner() -> Shared<BoxFuture<'static, Arc<MockServiceWorker>>> {
+pub(super) fn check_runner() -> Shared<BoxFuture<'static, Arc<MockServiceWorker>>> {
 	async move {
 		let runner = MockServiceWorker::new();
+		runner.handle(
+			rest::get("/v1/allocations/receipts").respond(MockResponse::json(json!({
+				"instance":RUNNER_INSTANCE,"receipts":[],"next_after":"","pending_evidence":0
+			}))),
+		);
 		runner.start().await;
 		Arc::new(runner)
 	}
@@ -245,7 +252,9 @@ fn check_runner() -> Shared<BoxFuture<'static, Arc<MockServiceWorker>>> {
 	.shared()
 }
 
-async fn run_with_shell_profile() {
+pub(super) const SHELL_PROFILE_CHILD: &str = "AIDASH_SHELL_PROFILE_TEST_CHILD";
+
+pub(super) async fn run_with_shell_profile() {
 	// Registry seeding reads the process environment. Use a child process
 	// instead of changing it while other integration tests are running.
 	let directory = tempfile::tempdir().unwrap();
@@ -265,7 +274,7 @@ async fn run_with_shell_profile() {
 	let output = tokio::process::Command::new(std::env::current_exe().unwrap())
 		.args(["--exact", test, "--nocapture"])
 		.env("AIDASH_CAPABILITY_PROFILE", profile)
-		.env("AIDASH_COMPLETION_GATE_TEST_CHILD", "1")
+		.env(SHELL_PROFILE_CHILD, "1")
 		.output()
 		.await
 		.unwrap();
@@ -295,7 +304,7 @@ async fn completion_evidence_follows_mounted_files_and_the_repair_allowance(
 	use base64::{Engine, engine::general_purpose::STANDARD};
 	use reinhardt_test::msw::UrlMatcher;
 
-	if std::env::var_os("AIDASH_COMPLETION_GATE_TEST_CHILD").is_none() {
+	if std::env::var_os(SHELL_PROFILE_CHILD).is_none() {
 		run_with_shell_profile().await;
 		return;
 	}
@@ -304,7 +313,7 @@ async fn completion_evidence_follows_mounted_files_and_the_repair_allowance(
 	let profile = &gate.c.f.store.capabilities.0;
 	runner.handle(rest::get("/v1/health").respond(MockResponse::json(json!({
 		"protocol":"aidash-runner/1","verified":true,"python_verified":true,
-		"image":"stub","runtime_class":"stub","instance":"completion-runner",
+		"image":"stub","runtime_class":"stub","instance":RUNNER_INSTANCE,
 		"probe":{"resources":{"cpu":profile.cpu,"memory_bytes":profile.memory_bytes,
 			"swap_bytes":0,"processes":profile.processes,"working_bytes":profile.working_bytes,
 			"temporary_bytes":profile.temporary_bytes}}
