@@ -102,7 +102,8 @@ fn durable_media_observations_keep_recent_text_within_the_request_budget() {
 
 #[rstest::rstest]
 
-fn human_media_takes_the_first_inference_when_selected_files_exceed_the_combined_cap() {
+fn selected_and_human_media_go_together_without_a_count_cap() {
+	// #1168 decision 12: nine images are not deferred for their number.
 	let image = || aidash_domain::provider::ContentPart::Image {
 		media_type: "image/png".into(),
 		bytes: vec![1],
@@ -114,8 +115,8 @@ fn human_media_takes_the_first_inference_when_selected_files_exceed_the_combined
 		true,
 		&media_model(),
 	);
-	assert!(deferred);
-	assert_eq!(parts.len(), 1);
+	assert!(!deferred);
+	assert_eq!(parts.len(), 9);
 }
 
 #[rstest::rstest]

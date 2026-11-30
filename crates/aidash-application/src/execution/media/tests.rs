@@ -454,10 +454,11 @@ async fn even_deferred_messages_keep_the_original_authorization_preflight(
 ) {
 	scope.rows.insert(id(1), vec![image(); 8]);
 	scope.rows.insert(id(2), vec![image()]);
+	// The second message has no headroom left, so it waits for the next inference.
 	let output = authorized(
 		&mut scope,
 		id(10),
-		&[(1, id(1), 128000), (2, id(2), 128000), (3, id(3), 128000)],
+		&[(1, id(1), 128000), (2, id(2), 1), (3, id(3), 128000)],
 		&model,
 	)
 	.await
@@ -885,14 +886,17 @@ async fn does_not_combine_individually_supported_formats_from_different_routes(
 
 #[rstest]
 #[tokio::test]
-async fn rendition_bytes_count_toward_the_inference_limit(
-	mut scope: Scope,
-	mut model: ModelConfig,
-) {
+async fn a_rendition_over_8_mib_meets_no_byte_cap(mut scope: Scope, mut model: ModelConfig) {
+	// #1168 decision 12: only the request's headroom bounds a batch; a
+	// provider that refuses the size says so itself.
 	model.media_routes = vec![routes(vec!["image/png".into(), "wav".into()])];
 	scope.wav_size = Some(8 * 1024 * 1024 + 1);
 	let result = load(&mut scope, id(10), &[(7, id(1), 128000)], &model).await;
-	assert!(matches!(result, Err(Error::Invalid(message)) if message.contains("byte limit")));
+	assert!(
+		!matches!(&result, Err(Error::Invalid(message)) if message.contains("byte limit")),
+		"{:?}",
+		result.as_ref().err()
+	);
 }
 
 #[rstest]
@@ -949,4 +953,17 @@ fn a_text_only_model_gets_the_description_of_an_image_not_an_error(mut model: Mo
 	assert!(text_only);
 	assert!(!image_capable);
 	assert!(!audio, "audio keeps its explicit tool error");
+}
+#[test]
+fn conversion_plans_choose_among_formats_not_files() {
+	// Seventy files of one format and one of another give four plans, not 2^71.
+	let formats = std::iter::repeat_n("audio/mpeg", 70).chain(std::iter::once("audio/ogg"));
+	let plans = conversion_plans(formats).unwrap();
+	assert_eq!(plans.len(), 4);
+	assert!(plans[0].is_empty());
+	assert_eq!(plans[1], std::collections::BTreeSet::from(["audio/ogg"]));
+	assert_eq!(
+		plans[3],
+		std::collections::BTreeSet::from(["audio/mpeg", "audio/ogg"])
+	);
 }
