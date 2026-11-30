@@ -883,7 +883,9 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 		&app,
 		&member,
 		&format!("/api/executions/{}/message", member_run.id),
-		json!({"content":"", "idempotency_key":Uuid::new_v4(), "attachment_ids":&image_ids[..9]}),
+		// A repeated id is refused before anything is recorded; the number of
+		// attachments is not (#1168 decision 12).
+		json!({"content":"", "idempotency_key":Uuid::new_v4(), "attachment_ids":[&image_ids[0], &image_ids[0]]}),
 	)
 	.await;
 	assert_eq!(status, 400, "{rejected}");
@@ -915,22 +917,22 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 				.filter_map(|part| part["image_url"]["url"].as_str().map(str::to_owned))
 				.collect();
 			if !urls.is_empty() {
-				assert_eq!(urls.len(), 5);
+				// Whole messages of five; no count cap splits them (#1168).
+				assert_eq!(urls.len() % 5, 0, "{urls:?}");
 				assert_eq!(body["provider"]["only"], json!(["fixture/verified"]));
-				if media_batches.len() < 2 {
-					assert!(body.get("tools").is_none());
-				}
 				media_batches.push(urls);
 			}
 		}
-		if media_batches.len() == 3 || !advanced {
+		if media_batches.concat().len() >= expected_urls.len() || !advanced {
 			break;
 		}
 	}
 	let final_member_run = f.store.run(&TEST_FIXTURE, member_run.id).await.unwrap();
+	// With no count cap both messages fit one request: nothing is deferred
+	// and no media-only observation is retried (#1168 decision 12).
 	assert!(
-		media_batches.len() == 3,
-		"subject run sent {} media batches instead of retrying the empty observation and inferring both accepted batches: {} {} {:?} {:?} lease={:?} until={:?} task={:?}",
+		media_batches.len() == 1,
+		"subject run sent {} media batches instead of one request with both accepted messages: {} {} {:?} {:?} lease={:?} until={:?} task={:?}",
 		media_batches.len(),
 		final_member_run.phase().as_str(),
 		final_member_run.control,
@@ -944,12 +946,20 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 			.unwrap()
 			.status
 	);
-	assert_eq!(media_batches[0], media_batches[1]);
-	assert_eq!(
-		[media_batches[1].clone(), media_batches[2].clone()].concat(),
-		expected_urls
-	);
-	assert!(worker.worker_once().await.unwrap());
+	assert_eq!(media_batches[0], expected_urls);
+	// The Run finishes the step that answered the media.
+	for _ in 0..4 {
+		if f.store
+			.run(&TEST_FIXTURE, member_run.id)
+			.await
+			.unwrap()
+			.phase()
+			.as_str() == "COMPLETED"
+		{
+			break;
+		}
+		assert!(worker.worker_once().await.unwrap());
+	}
 	assert_eq!(
 		f.store
 			.run(&TEST_FIXTURE, member_run.id)

@@ -73,8 +73,8 @@ impl MediaAttachments for ScopedMedia<'_> {
 				.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)));
 			let pending = self.pending.as_ref().filter(|(id, _, _)| *id == message);
 			if let Some((_, ids, principal)) = pending {
+				// No count cap (#1168 decision 12): only empty or repeated ids are invalid.
 				if ids.is_empty()
-					|| ids.len() > 8
 					|| ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len()
 				{
 					return Err(crate::Error::Invalid("invalid attachment ids".into()));
