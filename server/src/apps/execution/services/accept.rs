@@ -39,22 +39,28 @@ impl AcceptErrorHandler for ListenerAcceptFailures {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use rstest::rstest;
+	use metrics_exporter_prometheus::PrometheusBuilder;
+	use std::time::Duration;
 
-	#[rstest]
-	#[tokio::test(start_paused = true)]
-	async fn every_failure_waits_a_second_and_the_listener_keeps_going() {
+	#[test]
+	fn each_failed_accept_is_counted_and_retried_after_one_second() {
 		// Arrange
-		let handler = ListenerAcceptFailures::new("test listener");
-		let error = io::Error::from_raw_os_error(24);
+		let handler = ListenerAcceptFailures::new("api listener");
+		let error = io::Error::from_raw_os_error(libc::EMFILE);
+		let recorder = PrometheusBuilder::new().build_recorder();
 
 		// Act
-		let first = handler.on_error(&error);
-		handler.on_accepted();
-		let second = handler.on_error(&error);
+		let (first, second) = metrics::with_local_recorder(&recorder, || {
+			let first = handler.on_error(&error);
+			handler.on_accepted();
+			(first, handler.on_error(&error))
+		});
 
 		// Assert
-		assert_eq!(first, AcceptErrorAction::RetryAfter(RETRY_AFTER));
-		assert_eq!(second, AcceptErrorAction::RetryAfter(RETRY_AFTER));
+		let retry = AcceptErrorAction::RetryAfter(Duration::from_secs(1));
+		assert_eq!((first, second), (retry, retry));
+		assert!(recorder.handle().render().lines().any(|line| {
+			line == "aidash_background_service_failures_total{service=\"api listener\"} 2"
+		}));
 	}
 }
