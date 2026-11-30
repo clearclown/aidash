@@ -76,6 +76,7 @@ async fn only_deployment_administrators_set_tenant_storage_and_a_write_over_it_n
 	let text = "x".repeat(64);
 	let (status, refused) = add(&c, &c.token, vec![file("big.txt", &text)]).await;
 	assert_eq!(status, 409, "{refused}");
+	assert_eq!(refused["error"]["code"], "STORAGE_QUOTA", "{refused}");
 	let message = refused.to_string();
 	assert!(message.contains("STORAGE_QUOTA"), "{message}");
 	assert!(message.contains("limit of 8 bytes"), "{message}");

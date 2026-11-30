@@ -182,7 +182,7 @@ pub(crate) fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 	for (name, description, mut parameters) in [
 		(
 			"file_search",
-			"Search authorized files with located provenance and revision-bound continuation. In path mode an empty query lists every path in the scope. scope=drive searches authorized Node Drives. scope=scratch searches the Scratch Space your commands run in (literal, regex or path mode, optional glob); its results have no cursor.",
+			"Search authorized files with located provenance and revision-bound continuation. In path mode an empty query lists every path in the scope. scope=drive searches authorized Node Drives. scope=scratch searches the Scratch Space your commands run in (literal, regex or path mode, optional glob). A search returns what it found within a few seconds and the page size; continue it with next_cursor.",
 			schema::<pod::ToolFileSearch>(),
 		),
 		(
