@@ -514,7 +514,7 @@ A Built-in definition of a model or embedding model, whose model and version (an
 _Avoid_: self-hosted model, self-hosted embeddings, local model, in-deployment model, built-in model
 
 **Reference Document**:
-A text or an image registered together with one agent version as that agent's private knowledge. The agent's definition carries only its digest, so discovering or reading the agent never reveals its content.
+A text or an image registered together with one agent version as that agent's private knowledge. The agent's definition carries only its digest, so discovering or reading the agent never reveals its content. While the version's Reference Documents are small they are sent with every request; above that threshold each request carries only their table of contents, and the agent opens a document when it needs it, in Runs of that version only.
 _Avoid_: personal agent (for an agent registered with them; collides with Personal Tenant), knowledge file, attachment
 
 **Cluster Node**:
@@ -978,10 +978,10 @@ _Avoid_: owner, schedule creator
 
 **Reference file**:
 One document uploaded for Agents to read on demand, placed at a folder path by the Source that binds it. Its text reaches a model only when an Agent reads it, unlike a Reference Document.
-_Avoid_: Reference Document (an agent's private knowledge, sent with every request), attachment (Thread Attachment)
+_Avoid_: Reference Document (an agent's private knowledge, sent with every request or as a table of contents), attachment (Thread Attachment)
 
 **Reference set**:
-All the Reference files one Agent version can read, across every Source it binds. Its limits count all of them together.
+All the Reference files one Agent version can read, across every Source it binds. Its files count against the Tenant's storage like any other; the set itself has no file, size or text limit.
 _Avoid_: document set, knowledge
 
 **Source**:
@@ -1037,7 +1037,7 @@ A Node's collection of versioned files. A person who may give work to the Node c
 _Avoid_: Cabinet, Library, Archive, shared drive, Google Drive (an outside tool), Reference set (an Agent version's fixed reading material)
 
 **Drive File**:
-A file kept at a path in a Drive. A particular Drive Version identifies the bytes at that path.
+A file kept at a path in a Drive. A particular Drive Version identifies the bytes at that path. An Agent reads one in place, or copies it into its Scratch Space when everyone who can read that Scratch Space can read the file.
 _Avoid_: Working Area File, Thread Attachment, Reference File
 
 **Drive Version**:

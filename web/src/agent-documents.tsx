@@ -5,14 +5,13 @@ import { useRef, useState } from "react";
 import { Field, useI18n } from "./ui";
 import type { ReferenceDocument } from "./generated/models";
 
-const maxText = 65536;
-const maxImages = 8 * 1024 * 1024;
+// Reference Documents have no count, size, page or text caps (#1168): a set
+// too large to send with every request is sent as a table of contents.
 type ImageReference = ReferenceDocument & { data_base64?: string };
 export async function extractDocument(file: File): Promise<ReferenceDocument> {
   if (
     ["image/png", "image/jpeg", "image/gif", "image/webp"].includes(file.type)
   ) {
-    if (file.size > maxImages) throw new Error("documentImageLimit");
     const bytes = new Uint8Array(await file.arrayBuffer());
     let binary = "";
     for (let i = 0; i < bytes.length; i += 8192)
@@ -24,13 +23,10 @@ export async function extractDocument(file: File): Promise<ReferenceDocument> {
       data_base64: btoa(binary),
     } as ImageReference;
   }
-  if (file.size > 10 * 1024 * 1024) throw new Error("documentFileLimit");
   let text = "";
   let media_type = "text/plain";
   const append = (value: string) => {
     text += value;
-    if (new TextEncoder().encode(text).length > maxText)
-      throw new Error("documentTextLimit");
   };
   if (/\.pdf$/i.test(file.name)) {
     media_type = "application/pdf";
@@ -44,7 +40,6 @@ export async function extractDocument(file: File): Promise<ReferenceDocument> {
     });
     try {
       const pdf = await task.promise;
-      if (pdf.numPages > 200) throw new Error("documentFileLimit");
       for (let n = 1; n <= pdf.numPages; n++) {
         const page = await pdf.getPage(n);
         const content = await page.getTextContent();
@@ -81,7 +76,9 @@ export async function extractDocument(file: File): Promise<ReferenceDocument> {
   } else if (/\.(txt|md|csv)$/i.test(file.name)) {
     append(await file.text());
   } else throw new Error("documentUnsupported");
-  if (!text.trim()) throw new Error("documentEmpty");
+  // A PDF without a text layer is kept; an Agent reads its pages as images.
+  if (!text.trim() && media_type !== "application/pdf")
+    throw new Error("documentEmpty");
   return { name: file.name, media_type, text };
 }
 
@@ -115,30 +112,8 @@ export function AgentDocuments({
             busyChange(true);
             setError("");
             try {
-              if (documents.length + files.length > 8)
-                throw new Error("documentCountLimit");
               const next = [...documents];
               for (const file of files) next.push(await extractDocument(file));
-              const imageBytes = next.reduce((total, document) => {
-                const encoded = (document as ImageReference).data_base64;
-                return (
-                  total +
-                  (encoded
-                    ? Math.floor((encoded.length * 3) / 4) -
-                      (encoded.endsWith("==")
-                        ? 2
-                        : encoded.endsWith("=")
-                          ? 1
-                          : 0)
-                    : 0)
-                );
-              }, 0);
-              if (imageBytes > maxImages) throw new Error("documentImageLimit");
-              if (
-                new TextEncoder().encode(next.map((d) => d.text).join(""))
-                  .length > maxText
-              )
-                throw new Error("documentTextLimit");
               if (current === sequence.current) change(next);
             } catch (error) {
               setError(
