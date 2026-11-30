@@ -121,13 +121,21 @@ pub async fn sweep(repository: &dyn PodUsageRepository, cursor: &mut Cursor) -> 
 	let mut failure = None;
 	for (receipt, event) in page.receipts.iter().zip(events) {
 		if let Err(error) = repository.deliver_allocation(event).await {
-			tracing::warn!(allocation = %receipt.allocation_id, %error, "allocation usage delivery failed");
-			failure.get_or_insert(error);
+			failure.get_or_insert_with(|| {
+				Error::External(format!(
+					"allocation {} delivery failed: {error}",
+					receipt.allocation_id
+				))
+			});
 			continue;
 		}
 		if let Err(error) = repository.acknowledge_allocation(receipt).await {
-			tracing::warn!(allocation = %receipt.allocation_id, %error, "allocation usage acknowledgement failed");
-			failure.get_or_insert(error);
+			failure.get_or_insert_with(|| {
+				Error::External(format!(
+					"allocation {} acknowledgement failed: {error}",
+					receipt.allocation_id
+				))
+			});
 		}
 	}
 	// Advance despite individual failures; wrapping retries retained receipts and new lower UUIDs.
