@@ -518,10 +518,29 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 	async fn reference_document_readable(
 		&mut self,
 		source: &aidash_domain::media::ReferenceDocumentSource,
+		digest: &str,
 	) -> Result<bool> {
-		// Reference Documents are read only in Runs of their Agent version.
+		// Reference Documents are read only in Runs of their Agent version,
+		// and the page must come from one of that version's originals.
 		let run = self.run.metadata();
-		Ok(run.agent_id == source.agent_id && run.agent_version == source.agent_version)
+		if run.agent_id != source.agent_id || run.agent_version != source.agent_version {
+			return Ok(false);
+		}
+		let Some(snapshot) = self.run.context.binding_snapshot.as_deref() else {
+			return Ok(false);
+		};
+		if self.lease.is_none() {
+			self.lease = Some(self.access.clone().write_owned().await);
+		}
+		let access = self
+			.lease
+			.as_mut()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		crate::apps::execution::repositories::files::reference_documents::holds_original(
+			access, snapshot, digest,
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn page_image(
 		&mut self,

@@ -364,7 +364,11 @@ pub async fn selected(
 				// read it, and a Reference Document only to Runs of its Agent
 				// version; a Drive source is checked by the scope (#1168).
 				let readable = match (&selection.reference_document, selection.drive_entry) {
-					(Some(source), _) => scope.reference_document_readable(source).await?,
+					(Some(source), _) => {
+						scope
+							.reference_document_readable(source, &selection.source_digest)
+							.await?
+					}
 					(None, Some(_)) => true,
 					(None, None) => files
 						.iter()

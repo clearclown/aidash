@@ -492,11 +492,14 @@ async fn dispatch(
 				serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
 			if matches!(selection.representation, Representation::ModelInput) {
 				return Err(Error::Invalid(
-					"REPRESENTATION_UNAVAILABLE: a Reference Document is read as text or metadata"
+					"REPRESENTATION_UNAVAILABLE: a Reference Document is read as text, metadata or a page image"
 						.into(),
 				));
 			}
 			let documents = reference_documents(scope, run, area).await?;
+			if matches!(selection.representation, Representation::PageImage) {
+				return reference_document_page(scope, run, &documents, selection).await;
+			}
 			read(scope, &documents, selection).await?
 		}
 		"file_read" => {
@@ -578,14 +581,7 @@ async fn page_image(
 	input: FileRead,
 ) -> Result<Value> {
 	use aidash_domain::capabilities::extraction::PAGE_IMAGE_MEDIA_TYPE;
-	let page = input.page.filter(|page| *page >= 1).ok_or_else(|| {
-		Error::Invalid("PAGE_REQUIRED: page_image draws one page; give page, counted from 1".into())
-	})?;
-	if input.offset.is_some() || input.max_bytes.is_some() {
-		return Err(Error::Invalid(
-			"a page image has no read range; give page instead".into(),
-		));
-	}
+	let page = requested_page(&input)?;
 	let file = files(references)?
 		.into_iter()
 		.find(|file| file.file_id == input.file_id)
@@ -614,6 +610,62 @@ async fn page_image(
 		source_digest: file.digest.clone(),
 		drive_entry: None,
 		reference_document: None,
+	};
+	Ok(
+		json!({"metadata":file,"page":page,"page_count":rendered.page_count,
+		"image":{"media_type":PAGE_IMAGE_MEDIA_TYPE,"size":rendered.size,"digest":rendered.digest,
+			"dpi":aidash_domain::capabilities::extraction::PAGE_IMAGE_DPI},
+		"selection":selection}),
+	)
+}
+/// The one page a `page_image` read draws, counted from 1.
+fn requested_page(input: &FileRead) -> Result<u32> {
+	let page = input.page.filter(|page| *page >= 1).ok_or_else(|| {
+		Error::Invalid("PAGE_REQUIRED: page_image draws one page; give page, counted from 1".into())
+	})?;
+	if input.offset.is_some() || input.max_bytes.is_some() {
+		return Err(Error::Invalid(
+			"a page image has no read range; give page instead".into(),
+		));
+	}
+	Ok(page)
+}
+/// Draw one page of a Reference Document's PDF original for the next
+/// inference (#1168 decisions 8, 15). Only Runs of the document's Agent
+/// version see the page, which the inference checks again.
+async fn reference_document_page(
+	scope: &mut dyn FileScopePort,
+	run: &RunMetadata,
+	documents: &Area,
+	input: FileRead,
+) -> Result<Value> {
+	use aidash_domain::capabilities::extraction::PAGE_IMAGE_MEDIA_TYPE;
+	let page = requested_page(&input)?;
+	let file = files(documents)?
+		.into_iter()
+		.find(|file| file.file_id == input.file_id)
+		.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
+	if input
+		.expected_digest
+		.as_ref()
+		.is_some_and(|digest| digest != &file.digest)
+	{
+		return Err(Error::Conflict("FILE_CHANGED".into()));
+	}
+	run_model(scope, run)
+		.await?
+		.require_media_types([PAGE_IMAGE_MEDIA_TYPE])?;
+	let (original, rendered) = scope.render_reference_document_page(&file, page).await?;
+	let selection = aidash_domain::media::PageImageSelection {
+		page_image: rendered.digest.clone(),
+		page,
+		source_path: file.path.clone(),
+		source_digest: original.digest,
+		drive_entry: None,
+		reference_document: Some(aidash_domain::media::ReferenceDocumentSource {
+			agent_id: run.agent_id.clone(),
+			agent_version: run.agent_version.clone(),
+		}),
 	};
 	Ok(
 		json!({"metadata":file,"page":page,"page_count":rendered.page_count,

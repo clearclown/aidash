@@ -932,6 +932,41 @@ async fn a_reference_file_id_is_not_a_reference_document() {
 }
 
 #[tokio::test]
+async fn a_reference_document_page_image_names_one_page_of_an_unchanged_document() {
+	// Arrange
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let document = reference_document("scan.pdf", "");
+	scope.documents = vec![document.clone()];
+	// Act: no page, then a document that changed since it was listed.
+	let pageless = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"scope":"reference_documents","file_id":document.file_id,"representation":"page_image"}),
+		"request",
+	)
+	.await;
+	let changed = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"scope":"reference_documents","file_id":document.file_id,"representation":"page_image","page":2,"expected_digest":"0".repeat(64)}),
+		"request",
+	)
+	.await;
+	// Assert: both are refused before anything is drawn.
+	assert!(
+		matches!(&pageless, Err(Error::Invalid(message)) if message.starts_with("PAGE_REQUIRED")),
+		"{pageless:?}"
+	);
+	assert!(
+		matches!(&changed, Err(Error::Conflict(message)) if message == "FILE_CHANGED"),
+		"{changed:?}"
+	);
+	assert!(scope.document_ranges.is_empty());
+}
+
+#[tokio::test]
 async fn a_reference_document_is_never_model_input() {
 	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
 	let document = reference_document("chart.pdf", "text");

@@ -57,6 +57,7 @@ fn mounted(item: &Listed) -> MountedFile {
 			"name": document.name,
 			"media_type": document.media_type,
 			"pages": document.pages,
+			"original": document.original,
 		}),
 	}
 }
@@ -148,6 +149,46 @@ pub(crate) async fn range(
 		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 	}
 	Ok(bytes)
+}
+
+/// The stored original of a document of [`files`], which its page images are
+/// drawn from (#1168 decision 8). A document registered with inline text has
+/// none.
+pub(crate) async fn original(
+	access: &mut Access,
+	snapshot: &BindingSnapshot,
+	file: &MountedFile,
+) -> Result<aidash_domain::registry::DocumentOriginal> {
+	let (_, item) = document(access, snapshot, file).await?;
+	item.document
+		.original
+		.filter(|_| item.document.media_type == "application/pdf")
+		.ok_or_else(|| {
+			Error::Invalid(
+				"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Reference Documents uploaded as PDF files"
+					.into(),
+			)
+		})
+}
+
+/// Whether one of the snapshot's Reference Documents has this original, so a
+/// page drawn from it belongs to the Run's own Agent version (#1168 decision 15).
+pub(crate) async fn holds_original(
+	access: &mut Access,
+	snapshot: &BindingSnapshot,
+	digest: &str,
+) -> Result<bool> {
+	for source in aidash_application::registry::personal::readable_sources(&snapshot.bindings)? {
+		if stored(access, &source).await?.iter().any(|document| {
+			document
+				.original
+				.as_ref()
+				.is_some_and(|original| original.digest == digest)
+		}) {
+			return Ok(true);
+		}
+	}
+	Ok(false)
 }
 
 /// A document's whole text, for a search that reads every line of it.

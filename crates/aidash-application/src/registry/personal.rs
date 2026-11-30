@@ -43,6 +43,24 @@ pub fn reference_images(
 	Ok(Some((reference, images)))
 }
 
+impl PersonalDraft {
+	/// Record where the server stored each uploaded original, by document
+	/// index. Only the server knows this, so it is set after the submitted
+	/// documents were validated (#1168 decision 16).
+	pub fn record_originals(
+		&mut self,
+		originals: impl IntoIterator<Item = (usize, aidash_domain::registry::DocumentOriginal)>,
+	) -> Result<()> {
+		for (index, original) in originals {
+			self.documents
+				.get_mut(index)
+				.ok_or_else(|| Error::Invalid("reference document order changed".into()))?
+				.original = Some(original);
+		}
+		Ok(())
+	}
+}
+
 /// Shape validation precedes transport-level idempotency-key parsing.
 pub fn validate_input(entry: Entry, documents: Vec<ReferenceDocument>) -> Result<PersonalDraft> {
 	if entry.binding_normalization.is_some() {

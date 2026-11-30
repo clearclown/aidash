@@ -44,11 +44,13 @@ pub trait SelectedMediaScope: Send {
 	) -> Result<(String, String, Vec<u8>)> {
 		Err(crate::Error::Forbidden)
 	}
-	/// Whether this Run may see a page of a Reference Document of `source`:
-	/// only Runs of that Agent version read its Reference Documents.
+	/// Whether this Run may see a page drawn from the original `digest` of a
+	/// Reference Document of `source`: only Runs of that Agent version read its
+	/// Reference Documents, and the original must be one of them.
 	async fn reference_document_readable(
 		&mut self,
 		_source: &aidash_domain::media::ReferenceDocumentSource,
+		_digest: &str,
 	) -> Result<bool> {
 		Ok(false)
 	}

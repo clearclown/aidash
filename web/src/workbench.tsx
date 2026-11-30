@@ -3,7 +3,7 @@ import {
   coordinatorDefaults,
   type Binding,
 } from "./agent-bindings";
-import { extractDocument } from "./agent-documents";
+import { imageDocument } from "./agent-documents";
 import { registryDeployment } from "./node-selection";
 import { ApprovalReviewPanel } from "./approval-review";
 import { Button } from "./components/ui/button";
@@ -2099,7 +2099,7 @@ export function Workbench({
               setReadingImages(true);
               try {
                 const added = (await Promise.all(
-                  files.map(extractDocument),
+                  files.map(imageDocument),
                 )) as Document[];
                 const next = [...documents, ...added];
                 setDocuments(next);

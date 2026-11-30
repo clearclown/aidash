@@ -305,14 +305,21 @@ impl PersonalAgents {
 		let crate::authorization::identity::Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		let draft =
-			aidash_application::registry::personal::validate_input(input.entry, input.documents)?;
 		let key = headers
 			.get("idempotency-key")
 			.and_then(|value| value.to_str().ok())
 			.and_then(|value| Uuid::parse_str(value).ok())
 			.ok_or_else(|| Error::Invalid("Idempotency-Key must be a UUID".into()))?;
 		let f = &self.runtime;
+		// Uploaded originals are extracted on the Runner first, with no
+		// transaction open; the documents are then validated as if their text
+		// had been sent, and the server records where each original is stored.
+		let mut documents = input.documents;
+		let uploads =
+			super::reference_documents::resolve(&f.store, &identity, &mut documents).await?;
+		let mut draft =
+			aidash_application::registry::personal::validate_input(input.entry, documents)?;
+		draft.record_originals(uploads.originals())?;
 		let mut access = crate::authorization::access::Access::begin(&f.store, &identity).await?;
 		let preflight: Result<_> = async {
 			let mut scope = crate::apps::registry::repositories::requests::TenantRegistration {
@@ -353,7 +360,11 @@ impl PersonalAgents {
 			&["registry.create"],
 		)
 		.await?;
-		let result = register(f, &mut access, registration, prepared, key).await;
+		let result = async {
+			uploads.take(&f.store, &mut access).await?;
+			register(f, &mut access, registration, prepared, key).await
+		}
+		.await;
 		access.finish(result).await
 	}
 }

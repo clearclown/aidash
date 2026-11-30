@@ -43,7 +43,7 @@ fn missing() -> Error {
 	Error::External("file repository scope invariant".into())
 }
 
-mod reference_documents;
+pub(crate) mod reference_documents;
 
 /// A Reference Document text held for one search pass.
 struct TextReader {
@@ -438,6 +438,24 @@ impl FileScopePort for Scope<'_> {
 		extraction::render_page(store, self.access, &mut source, page)
 			.await
 			.map_err(Into::into)
+	}
+	async fn render_reference_document_page(
+		&mut self,
+		file: &MountedFile,
+		page: u32,
+	) -> Result<(
+		aidash_domain::registry::DocumentOriginal,
+		aidash_domain::capabilities::extraction::RenderedPage,
+	)> {
+		use crate::apps::execution::capabilities::services::extraction;
+		let store = self.store.ok_or_else(missing)?;
+		let snapshot = self.binding_snapshot()?.clone();
+		let original = reference_documents::original(self.access, &snapshot, file).await?;
+		let tenant = self.access.identity.tenant.clone();
+		let mut source =
+			extraction::BlobSource::new(store, &tenant, &original.digest, original.size).await?;
+		let rendered = extraction::render_page(store, self.access, &mut source, page).await?;
+		Ok((original, rendered))
 	}
 	async fn cached(&mut self, key: Uuid, digest: &str) -> Result<Option<Value>> {
 		sessions::cached(self.access, key, digest)

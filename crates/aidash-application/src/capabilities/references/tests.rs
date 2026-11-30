@@ -181,7 +181,10 @@ impl ReferenceScope for One {
 	}
 	async fn read_chunk(&mut self, file: &FileEntry, offset: u64) -> Result<Vec<u8>> {
 		// The rest of an uploaded text file: ASCII, in parts of at most 4 MiB.
-		Ok(vec![b' '; file.size.saturating_sub(offset).min(4 << 20) as usize])
+		Ok(vec![
+			b' ';
+			file.size.saturating_sub(offset).min(4 << 20) as usize
+		])
 	}
 	async fn begin_object(&mut self, _: &str, _: u64) -> Result<()> {
 		unreachable!()

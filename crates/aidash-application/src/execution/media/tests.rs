@@ -636,8 +636,11 @@ impl SelectedMediaScope for FileScope {
 	async fn reference_document_readable(
 		&mut self,
 		source: &aidash_domain::media::ReferenceDocumentSource,
+		digest: &str,
 	) -> Result<bool> {
-		Ok(source.agent_id == "research" && source.agent_version == "1.0.0")
+		Ok(source.agent_id == "research"
+			&& source.agent_version == "1.0.0"
+			&& digest == "b".repeat(64))
 	}
 	async fn page_image(
 		&mut self,
@@ -1080,7 +1083,7 @@ async fn a_page_image_of_a_bound_reference_is_sent_as_a_labelled_png(mut file_sc
 async fn a_reference_document_page_is_sent_only_to_runs_of_its_agent_version(
 	mut file_scope: FileScope,
 ) {
-	let ModelMedia::PageImage(mut page) = page("e".repeat(64)) else {
+	let ModelMedia::PageImage(mut page) = page("b".repeat(64)) else {
 		unreachable!()
 	};
 	page.reference_document = Some(aidash_domain::media::ReferenceDocumentSource {
@@ -1095,6 +1098,14 @@ async fn a_reference_document_page_is_sent_only_to_runs_of_its_agent_version(
 		agent_id: "research".into(),
 		agent_version: "1.0.0".into(),
 	});
+	// The right Agent version, but a page of an original none of its
+	// Reference Documents has.
+	let mut foreign = page.clone();
+	foreign.source_digest = "e".repeat(64);
+	let error = selected(&mut file_scope, &[ModelMedia::PageImage(foreign)])
+		.await
+		.unwrap_err();
+	assert!(matches!(error, Error::NotFound(_)), "{error:?}");
 	assert_eq!(
 		selected(&mut file_scope, &[ModelMedia::PageImage(page)])
 			.await

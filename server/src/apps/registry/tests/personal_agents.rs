@@ -83,6 +83,106 @@ async fn admitted_large_private_documents_fit_the_execution_soft_window(
 	personal_agent_roundtrip(Box::pin(execution).await, true).await;
 }
 
+/// Upload `bytes` through tus 1.0 (ADR 0168) in one part and return its id.
+async fn upload(client: &APIClient, filename: &str, bytes: &[u8]) -> String {
+	use base64::Engine as _;
+	let encode = |value: &str| base64::engine::general_purpose::STANDARD.encode(value);
+	let created = client
+		.request(http::Method::POST, "/api/uploads")
+		.header("Tus-Resumable", "1.0.0")
+		.header("Upload-Length", bytes.len().to_string())
+		.header(
+			"Upload-Metadata",
+			format!(
+				"filename {},filetype {},sha256 {}",
+				encode(filename),
+				encode("text/markdown"),
+				encode(&aidash_server::capabilities::objects::digest(bytes))
+			),
+		)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(created.status_code(), 201, "{:?}", created.body());
+	let location = created.header("Location").unwrap().to_owned();
+	let sent = client
+		.request(http::Method::PATCH, &location)
+		.header("Tus-Resumable", "1.0.0")
+		.header("Upload-Offset", "0")
+		.header("Content-Type", "application/offset+octet-stream")
+		.body(bytes::Bytes::copy_from_slice(bytes))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(sent.status_code(), 204, "{:?}", sent.body());
+	location.rsplit('/').next().unwrap().to_owned()
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_uploaded_document_is_read_on_the_server_and_keeps_its_original(
+	#[future] execution: ExecutionFixture,
+) {
+	// Arrange: the original goes up through tus; the browser extracts nothing
+	// (#1168 decision 16).
+	let execution = Box::pin(execution).await;
+	let app = &execution.app;
+	let f = &app.runtime;
+	let subject = &execution.subject;
+	let skill = json!({"id":"notes","version":"1.0.0","kind":"skill","name":{"en":"Notes"},"description":{"en":"Notes"},"config":{"instructions":"Use the provided reference documents."}});
+	assert_eq!(
+		subject
+			.post("/api/registry", &skill, "json")
+			.await
+			.unwrap()
+			.status_code(),
+		200
+	);
+	let text = "# Plan\nUPLOADED-REFERENCE-456\n";
+	let upload_id = upload(subject, "plan.md", text.as_bytes()).await;
+	let entry = json!({"id":"","version":"1.0.0","kind":"agent","name":{"en":"Uploaded"},"description":{"en":"Uploaded documents"},"config":{"model":{"id":"model","version":"1.0.0"},"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"notes","version":"1.0.0"},"narrow":{}}],"remove_default":[]}});
+	let input = json!({"entry":entry,"documents":[{"name":"plan.md","media_type":"text/plain","upload_id":upload_id}]});
+	// Act
+	let key = Uuid::new_v4();
+	let first = personal(subject, key, input.clone()).await;
+	// Assert: the text is stored apart and the record names its original.
+	assert_eq!(first.0, 200, "{first:?}");
+	assert_replay(&first, personal(subject, key, input.clone()).await);
+	let registered = registered_entry(first.1);
+	let source = registered.config["bindings"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|b| b["kind"] == "source")
+		.unwrap()["target"]
+		.clone();
+	let documents = AgentKnowledge::objects()
+		.filter(AgentKnowledge::field_agent_key().eq(source["id"].as_str().unwrap()))
+		.filter(AgentKnowledge::field_agent_version().eq(source["version"].as_str().unwrap()))
+		.get_with_db(&mut app.database.lease.handle())
+		.await
+		.unwrap();
+	let record = &documents.documents[0];
+	assert_eq!(record["media_type"], "text/plain");
+	assert_eq!(record["upload_id"], Value::Null);
+	assert_eq!(
+		record["original"],
+		json!({"digest": aidash_server::capabilities::objects::digest(text.as_bytes()), "size": text.len()})
+	);
+	let stored = AgentKnowledgeText::objects()
+		.filter(AgentKnowledgeText::field_agent_key().eq(source["id"].as_str().unwrap()))
+		.filter(AgentKnowledgeText::field_agent_version().eq(source["version"].as_str().unwrap()))
+		.get_with_db(&mut app.database.lease.handle())
+		.await
+		.unwrap();
+	assert_eq!(stored.bytes, text.as_bytes());
+	// Only the server records an original; a submitted one is refused.
+	let forged = json!({"entry":entry,"documents":[{"name":"forged.pdf","media_type":"application/pdf","text":"forged","original":{"digest":"a".repeat(64),"size":1}}]});
+	let refused = personal(subject, Uuid::new_v4(), forged).await;
+	assert_eq!(refused.0, 400, "{refused:?}");
+	assert!(refused.1.to_string().contains("read-only"), "{refused:?}");
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn reference_image_replay_uses_saved_binary_without_another_provider_call(

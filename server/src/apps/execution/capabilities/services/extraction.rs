@@ -110,6 +110,25 @@ pub(crate) async fn extract_held(
 		.map_err(Into::into)
 }
 
+/// Count and extract a document on the Runner and collect its text (#1168
+/// decision 7). Reference Documents use this: their text is stored whole
+/// beside the Agent version's record, so the caller holds it once anyway.
+pub(crate) async fn extract_text(
+	store: &Store,
+	tenant: &str,
+	source: &mut BlobSource,
+) -> Result<(use_cases::Extracted, Collected)> {
+	let transport = runner(store).await?;
+	let shot = OneShot {
+		transport: &transport,
+		tenant,
+	};
+	let original = source.original.clone();
+	let mut text = Collected::default();
+	let extracted = use_cases::extract_once(&shot, source, &original, &mut text).await?;
+	Ok((extracted, text))
+}
+
 /// Stream a held extraction's text into `sink`.
 pub(crate) async fn stream_text(
 	store: &Store,

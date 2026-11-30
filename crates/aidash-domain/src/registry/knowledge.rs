@@ -378,7 +378,18 @@ pub fn visible_documents(documents: &[ReferenceDocument]) -> Result<Value> {
 	Ok(Value::Array(visible))
 }
 
+/// Validate documents a person or package submits. The server resolves an
+/// upload before this, and only it records where an original is stored, so a
+/// submitted document carries neither.
 pub fn validate(documents: &[ReferenceDocument]) -> Result<()> {
+	if documents
+		.iter()
+		.any(|document| document.upload_id.is_some() || document.original.is_some())
+	{
+		return Err(Error::Invalid(
+			"reference document uploads and originals are read-only".into(),
+		));
+	}
 	validated_images(documents).map(|_| ())
 }
 

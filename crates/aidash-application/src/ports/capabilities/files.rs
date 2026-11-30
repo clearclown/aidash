@@ -103,6 +103,20 @@ pub trait FileScopePort: Send {
 			"RUNTIME_UNAVAILABLE: page images need the Runner".into(),
 		))
 	}
+	/// Draw `page` of the stored original of a Reference Document of the
+	/// Run's own Agent version (#1168 decisions 8, 15).
+	async fn render_reference_document_page(
+		&mut self,
+		_file: &MountedFile,
+		_page: u32,
+	) -> Result<(
+		aidash_domain::registry::DocumentOriginal,
+		aidash_domain::capabilities::extraction::RenderedPage,
+	)> {
+		Err(crate::Error::Conflict(
+			"RUNTIME_UNAVAILABLE: page images need the Runner".into(),
+		))
+	}
 	/// The Reference Documents of the Run's own Agent version, as files in
 	/// scope `reference_documents` (#624). Images are not listed.
 	async fn reference_documents(&mut self, _run: &RunMetadata) -> Result<Vec<MountedFile>> {
