@@ -285,67 +285,19 @@ async fn messages_without_media_still_advance_the_last_complete_sequence(
 	);
 }
 #[rstest]
-#[case::count(true)]
-#[case::bytes(false)]
 #[tokio::test]
-async fn an_individual_message_over_the_limit_is_rejected_before_media_validation(
+async fn a_message_with_more_than_eight_attachments_is_not_refused_beforehand(
 	mut scope: Scope,
 	model: ModelConfig,
-	#[case] count: bool,
 ) {
-	let records = if count {
-		vec![image(); 9]
-	} else {
-		vec![attachment(
-			"too-large.png",
-			"image/png",
-			vec![0; 8 * 1024 * 1024 + 1],
-		)]
-	};
-	scope.rows.insert(id(1), records);
-	let error = load(&mut scope, id(10), &[(1, id(1), 128000)], &model)
+	// #1168 decision 12: no count or size is checked before the provider.
+	scope.rows.insert(id(1), vec![image(); 9]);
+	let output = load(&mut scope, id(10), &[(1, id(1), 128000)], &model)
 		.await
-		.err()
 		.unwrap();
-	assert!(
-		matches!(error,Error::Invalid(ref message) if message=="run media input exceeds count or byte limit")
-	);
-}
-#[rstest]
-#[case::count(true)]
-#[case::bytes(false)]
-#[tokio::test]
-async fn total_limits_defer_the_whole_next_message_without_examining_its_integrity(
-	mut scope: Scope,
-	model: ModelConfig,
-	#[case] count: bool,
-) {
-	let first = if count {
-		vec![image(); 8]
-	} else {
-		let mut bytes = vec![0; 8 * 1024 * 1024];
-		bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
-		vec![attachment("large.png", "image/png", bytes)]
-	};
-	scope.rows.insert(id(1), first.clone());
-	let mut next = image();
-	next.sha256 = "corrupt deferred record".into();
-	scope.rows.insert(id(2), vec![next]);
-	let output = load(
-		&mut scope,
-		id(10),
-		&[(1, id(1), 128000), (2, id(2), 128000)],
-		&model,
-	)
-	.await
-	.unwrap();
-	assert_eq!(output.parts.len(), first.len() * 2);
+	assert_eq!(output.parts.len(), 18);
 	assert_eq!(output.through_seq, Some(1));
-	assert!(output.has_more);
-	assert_eq!(
-		scope.calls,
-		vec![("attachments", id(1)), ("attachments", id(2))]
-	);
+	assert!(!output.has_more);
 }
 #[rstest]
 #[case::length(true)]
@@ -683,17 +635,6 @@ async fn selected_files_preserve_input_order_duplicates_labels_and_bytes(
 }
 #[rstest]
 #[tokio::test]
-async fn selected_count_limit_precedes_authority_and_file_snapshot(mut file_scope: FileScope) {
-	file_scope.denied = true;
-	let selections = vec![selection(&file_scope, id(1)); 9];
-	let error = selected(&mut file_scope, &selections).await.err().unwrap();
-	assert!(
-		matches!(error,Error::Invalid(ref message) if message == "model media input exceeds count limit")
-	);
-	assert!(file_scope.calls.is_empty());
-}
-#[rstest]
-#[tokio::test]
 async fn selected_empty_inputs_still_require_the_current_file_authority(mut file_scope: FileScope) {
 	let output = selected(&mut file_scope, &[]).await.unwrap();
 	assert!(output.is_empty());
@@ -758,33 +699,6 @@ async fn selected_changed_digest_is_rejected_before_reading_that_file(
 	assert!(matches!(error,Error::Conflict(ref message) if message == "FILE_CHANGED"));
 	let mut expected = vec![("snapshot", Uuid::nil())];
 	if after_valid {
-		expected.push(("read", id(1)));
-	}
-	assert_eq!(file_scope.calls, expected);
-}
-#[rstest]
-#[case::first(false)]
-#[case::aggregate(true)]
-#[tokio::test]
-async fn selected_byte_limit_precedes_the_excess_file_read(
-	mut file_scope: FileScope,
-	#[case] aggregate: bool,
-) {
-	let first = selection(&file_scope, id(1));
-	let second = selection(&file_scope, id(2));
-	file_scope.files[0].size = 8 * 1024 * 1024;
-	let selections = if aggregate {
-		vec![first, second]
-	} else {
-		file_scope.files[0].size += 1;
-		vec![first]
-	};
-	let error = selected(&mut file_scope, &selections).await.err().unwrap();
-	assert!(
-		matches!(error,Error::Invalid(ref message) if message == "model media input exceeds byte limit")
-	);
-	let mut expected = vec![("snapshot", Uuid::nil())];
-	if aggregate {
 		expected.push(("read", id(1)));
 	}
 	assert_eq!(file_scope.calls, expected);

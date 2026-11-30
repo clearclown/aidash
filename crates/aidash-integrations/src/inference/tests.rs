@@ -177,23 +177,39 @@ fn other_unexpected_finish_reasons_remain_external() {
 fn provider_proven_overflow_is_typed(#[case] status: u16, #[case] body: Value) {
 	for byok in [false, true] {
 		assert!(matches!(
-			rejection(status, Some(&body), byok),
+			rejection(status, Some(&body), &rejecting_model(byok)),
 			Error::ContextOverflow
 		));
 	}
 }
+/// The model a rejected call was sent to, with or without a Provider Credential.
+fn rejecting_model(byok: bool) -> ModelConfig {
+	let mut config = json!({"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1","context_window":100000,"max_output_tokens":1000,"modalities":["text"],"cost":{}});
+	if byok {
+		config["provider_credential"] = json!("openrouter");
+	}
+	serde_json::from_value(config).unwrap()
+}
 #[rstest::rstest]
-#[case::media(Some(json!({"error":{"message":"Audio exceeds the provider limit"}})), "Audio exceeds the provider limit")]
-#[case::entity(Some(json!({"error":{"message":"Request Entity Too Large"}})), "upstream rejected the request")]
-#[case::unreadable(None, "upstream rejected the request")]
-fn payload_too_large_without_proof_is_not_an_overflow(
+#[case::media(413, Some(json!({"error":{"message":"Audio exceeds the provider limit"}})), "Audio exceeds the provider limit")]
+#[case::entity(413, Some(json!({"error":{"message":"Request Entity Too Large"}})), "Request Entity Too Large")]
+#[case::unreadable(413, None, "HTTP 413")]
+#[case::file_size(400, Some(json!({"error":{"message":"Image file size exceeds the maximum allowed size of 20 MB"}})), "Image file size exceeds the maximum allowed size of 20 MB")]
+fn a_provider_size_refusal_names_the_provider_model_and_message(
+	#[case] status: u16,
 	#[case] body: Option<Value>,
-	#[case] expected: &str,
+	#[case] message: &str,
 ) {
-	assert!(matches!(
-		rejection(413, body.as_ref(), false),
-		Error::ProviderRejected { status: 413, reason } if reason == expected
-	));
+	// #1168 decision 12: nothing is checked beforehand, so the provider's
+	// own refusal says what was too large.
+	let error = rejection(status, body.as_ref(), &rejecting_model(false));
+	let expected = format!(
+		"provider_input_too_large: openrouter refused the input to vendor/model as too large: {message}"
+	);
+	assert!(
+		matches!(&error, Error::ProviderRejected { status: actual, reason } if *actual == status && *reason == expected),
+		"{error:?}"
+	);
 }
 #[rstest::rstest]
 #[case::invalid(400, Some(json!({"error":{"message":"Invalid tool schema: secret detail"}})))]
@@ -203,7 +219,7 @@ fn unrelated_rejections_stay_provider_rejected_without_the_body(
 	#[case] status: u16,
 	#[case] body: Option<Value>,
 ) {
-	let error = rejection(status, body.as_ref(), false);
+	let error = rejection(status, body.as_ref(), &rejecting_model(false));
 	assert!(
 		matches!(&error, Error::ProviderRejected { status: actual, reason } if *actual == status && reason == "upstream rejected the request"),
 		"{error:?}"
@@ -844,11 +860,11 @@ fn explicit_cache_settlement_charges_prompt_and_completion_once(
 fn byok_chat_keeps_broker_capability_failures_typed() {
 	let body = json!({"error":{"code":"capability_expired","message":"maximum context length"}});
 	assert!(matches!(
-		rejection(401, Some(&body), true),
+		rejection(401, Some(&body), &rejecting_model(true)),
 		Error::Invalid(message) if message.contains("capability_expired")
 	));
 	assert!(matches!(
-		rejection(401, Some(&body), false),
+		rejection(401, Some(&body), &rejecting_model(false)),
 		Error::ProviderRejected { status: 401, .. }
 	));
 }

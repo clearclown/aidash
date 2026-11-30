@@ -200,8 +200,9 @@ impl ChannelAttachment {
 		principal: &str,
 		ids: &[Uuid],
 	) -> Result<Vec<Self>> {
-		if ids.is_empty() || ids.len() > 8 {
-			return Err(Error::Invalid("run media input exceeds count limit".into()));
+		// No count or size cap (#1168 decision 12).
+		if ids.is_empty() {
+			return Err(Error::Invalid("run media input names no attachment".into()));
 		}
 		if ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len() {
 			return Err(Error::Invalid("attachment ids must be unique".into()));
@@ -217,13 +218,6 @@ impl ChannelAttachment {
 			.map_err(FrameworkError::from)?;
 		if records.len() != ids.len() {
 			return Err(Error::NotFound("attachment unavailable".into()));
-		}
-		if records
-			.iter()
-			.fold(0_i64, |sum, record| sum.saturating_add(record.size_bytes))
-			> 8 * 1024 * 1024
-		{
-			return Err(Error::Invalid("run media input exceeds byte limit".into()));
 		}
 		if records
 			.iter()

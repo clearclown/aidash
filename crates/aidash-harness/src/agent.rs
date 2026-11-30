@@ -3484,20 +3484,9 @@ connection: None,
 					}
 				}
 				if let Some(selection) = selection {
+					// No count is checked beforehand (#1168 decision 12).
 					let mut selected = run.state.tool()?.selected_media.clone();
 					let deferred_count = run.state.tool()?.deferred_selected_media.len();
-					if selected.len() + deferred_count >= 8 {
-						return self
-							.tool_invocation_error(
-								run,
-								token,
-								call,
-								cursor,
-								unfinished_key,
-								"model media input exceeds count limit".into(),
-							)
-							.await;
-					}
 					selected.push(selection);
 					let mut selections = run.state.tool()?.deferred_selected_media.clone();
 					selections.extend(selected.iter().cloned());

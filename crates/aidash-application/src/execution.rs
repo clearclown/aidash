@@ -804,8 +804,7 @@ pub fn choose_inference_media(
 	let mut combined = selected_parts;
 	combined.extend(human_parts.iter().cloned());
 	let defer_selected = human_batch_present
-		&& (!aidash_domain::provider::ModelRequest::media_within_limits(&combined)
-			|| media_request_headroom(headroom, &combined, model).is_err()
+		&& (media_request_headroom(headroom, &combined, model).is_err()
 			|| !model.has_current_media_route_for_parts(&combined));
 	(
 		if defer_selected {

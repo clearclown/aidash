@@ -487,11 +487,7 @@ impl ResponsesProvider {
 		if !response.status().is_success() {
 			let status = response.status().as_u16();
 			let body = crate::response::json::<Value>(response, 16_384).await.ok();
-			return Err(super::rejection(
-				status,
-				body.as_ref(),
-				self.config.provider_credential.is_some(),
-			));
+			return Err(super::rejection(status, body.as_ref(), &self.config));
 		}
 		let result = if streaming {
 			read_stream(response, progress, stall, true).await
@@ -969,7 +965,8 @@ fn openrouter_stream_failure(error: Option<&Value>) -> Error {
 			_ if body.as_ref().is_some_and(super::context_overflow) => 400,
 			_ => 502,
 		});
-	super::rejection(status, body.as_ref(), true)
+	// A failure inside an open stream names no model, so it keeps the plain mapping.
+	super::stream_rejection(status, body.as_ref(), true)
 }
 
 fn incomplete(

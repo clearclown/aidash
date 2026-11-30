@@ -45,9 +45,6 @@ pub fn route_selected_renditions(
 	parts: &[ContentPart],
 ) -> Option<Vec<aidash_domain::media::ModelMedia>> {
 	use aidash_domain::media::ModelMedia;
-	if selections.len() > 8 {
-		return None;
-	}
 	let mut candidates = Vec::new();
 	let mut part = 0;
 	for (index, selection) in selections.iter().enumerate() {
@@ -163,24 +160,10 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 	let request = run_media_budget_request(model, Vec::new());
 	for (seq, id, headroom) in messages {
 		let attachments = scope.attachments(thread, *id).await?;
-		let message_bytes = attachments
-			.iter()
-			.fold(0_usize, |sum, a| sum.saturating_add(a.content.len()));
-		if attachments.len() > 8 || message_bytes > 8 * 1024 * 1024 {
-			return Err(Error::Invalid(
-				"run media input exceeds count or byte limit".into(),
-			));
-		}
+		// No count or size is checked beforehand: the request's own headroom
+		// below bounds a batch, and a provider that refuses the size says so
+		// as `provider_input_too_large` (#1168 decision 12).
 		let old_len = accepted.len();
-		let accepted_bytes = accepted.iter().fold(0_usize, |sum, (_, attachment)| {
-			sum.saturating_add(attachment.content.len())
-		});
-		if old_len + attachments.len() > 8
-			|| accepted_bytes.saturating_add(message_bytes) > 8 * 1024 * 1024
-		{
-			has_more = true;
-			break;
-		}
 		for attachment in attachments {
 			if attachment.size_bytes != attachment.content.len() as i64 {
 				return Err(Error::Invalid("run media input size changed".into()));
@@ -206,7 +189,6 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 			break;
 		};
 		let mut proposed = Vec::new();
-		let mut total = 0_usize;
 		for (index, (sequence, attachment)) in accepted.iter().enumerate() {
 			let wav = choice & (1 << index) != 0;
 			let bytes = if wav {
@@ -214,7 +196,6 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 			} else {
 				attachment.content.clone()
 			};
-			total = total.saturating_add(bytes.len());
 			proposed.push(ContentPart::Text(format!(
 				"Run message {sequence} attachment: {}",
 				attachment.filename
@@ -227,16 +208,6 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 				},
 				bytes,
 			)?);
-		}
-		if total > 8 * 1024 * 1024 {
-			accepted.truncate(old_len);
-			if through_seq.is_none() {
-				return Err(Error::Invalid(
-					"run media input exceeds count or byte limit".into(),
-				));
-			}
-			has_more = true;
-			break;
 		}
 		if let Err(error) = Reservation::check_request_with_parts(*headroom, &request, &proposed) {
 			accepted.truncate(old_len);
@@ -291,11 +262,7 @@ pub async fn selected(
 	selections: &[aidash_domain::media::ModelMedia],
 ) -> Result<Vec<ContentPart>> {
 	use aidash_domain::media::ModelMedia;
-	if selections.len() > 8 {
-		return Err(Error::Invalid(
-			"model media input exceeds count limit".into(),
-		));
-	}
+	// No count or size is checked beforehand (#1168 decision 12).
 	if selections.iter().any(|selection| {
         matches!(selection, ModelMedia::File(file) if file.thread_id.is_some() || file.area_id.is_some())
     }) {
@@ -313,7 +280,6 @@ pub async fn selected(
 		Vec::new()
 	};
 	let mut parts = Vec::with_capacity(selections.len() * 2);
-	let mut total = 0_u64;
 	for selection in selections {
 		let (label, media_type, bytes) = match selection {
 			ModelMedia::File(selection) => {
@@ -324,12 +290,6 @@ pub async fn selected(
 				if file.digest != selection.expected_digest {
 					return Err(Error::Conflict("FILE_CHANGED".into()));
 				}
-				total = total.saturating_add(file.size);
-				if total > 8 * 1024 * 1024 {
-					return Err(Error::Invalid(
-						"model media input exceeds byte limit".into(),
-					));
-				}
 				(
 					format!("Selected file: {}", file.path),
 					file.media_type.clone(),
@@ -337,15 +297,7 @@ pub async fn selected(
 				)
 			}
 			ModelMedia::ScratchImage(selection) => {
-				let (media_type, bytes) = scope
-					.scratch_image(selection, (8 * 1024 * 1024_u64).saturating_sub(total))
-					.await?;
-				total = total.saturating_add(bytes.len() as u64);
-				if total > 8 * 1024 * 1024 {
-					return Err(Error::Invalid(
-						"model media input exceeds byte limit".into(),
-					));
-				}
+				let (media_type, bytes) = scope.scratch_image(selection, u64::MAX).await?;
 				(
 					format!("Selected Scratch Space image: {}", selection.scratch_path),
 					media_type,
@@ -353,9 +305,7 @@ pub async fn selected(
 				)
 			}
 			ModelMedia::DriveFile(selection) => {
-				let (path, media_type, bytes) =
-					scope.drive_file(selection, 8 * 1024 * 1024 - total).await?;
-				total += bytes.len() as u64;
+				let (path, media_type, bytes) = scope.drive_file(selection, u64::MAX).await?;
 				(format!("Selected Drive file: {path}"), media_type, bytes)
 			}
 			ModelMedia::ThreadAttachment(selection) => {
@@ -368,12 +318,6 @@ pub async fn selected(
 					)));
 					continue;
 				};
-				total = total.saturating_add(bytes.len() as u64);
-				if total > 8 * 1024 * 1024 {
-					return Err(Error::Invalid(
-						"model media input exceeds byte limit".into(),
-					));
-				}
 				(
 					format!("Selected Thread Attachment: {filename}"),
 					media_type,

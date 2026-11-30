@@ -282,6 +282,11 @@ use tokio::sync::Semaphore;
 // Protect API memory: 128 concurrent requests × 16 MiB largest override = the 2 GiB API memory limit.
 pub const BODY_LIMIT: usize = 1024 * 1024;
 
+/// The body of the single-request attachment upload, held whole in memory.
+/// It bounds that transport only: #1168 replaces the route with tus uploads,
+/// and attachments themselves have no size cap (decision 12).
+const SINGLE_BODY_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+
 fn request_body_limit(method: &http::Method, path: &str) -> usize {
 	let draft = path
 		.strip_prefix("/api/workbench/drafts/")
@@ -296,7 +301,7 @@ fn request_body_limit(method: &http::Method, path: &str) -> usize {
 		.and_then(|rest| rest.strip_suffix("/attachments"))
 		.is_some_and(|thread| uuid::Uuid::parse_str(thread).is_ok())
 	{
-		aidash_domain::threads::channels::MAX_ATTACHMENT_BYTES
+		SINGLE_BODY_ATTACHMENT_BYTES
 	} else if method == http::Method::POST && path == "/api/references/batch" {
 		16 * 1024 * 1024
 	} else if path.contains("/chunks") || path.contains("/scoped/files/") {

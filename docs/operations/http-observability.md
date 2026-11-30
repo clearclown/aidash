@@ -34,8 +34,9 @@ Reinhardt Gateway shared by the public router.
 The native listener acquires an application admission permit before collecting a
 request body. It rejects bodies above 1 MiB by default, 6 MiB for core
 capability and scoped file-transfer routes carrying Base64-encoded chunks, or
-8 MiB for exactly `POST /api/threads/{id}/attachments` (the attachment size
-limit), and
+8 MiB for exactly `POST /api/threads/{id}/attachments` (the single-request
+upload's body, held whole in memory; attachments have no size cap of their
+own since #1168, and tus uploads replace this route), and
 times out incomplete body reception. The permit remains held through handler
 completion or cancellation. The native transport hook is supplied by
 [reinhardt-web#6737](https://github.com/kent8192/reinhardt-web/pull/6737).

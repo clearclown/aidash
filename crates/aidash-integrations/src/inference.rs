@@ -651,11 +651,7 @@ impl ModelProvider for OpenRouterProvider {
 			if !response.status().is_success() {
 				let status = response.status().as_u16();
 				let body = crate::response::json::<Value>(response, 16_384).await.ok();
-				return Err(rejection(
-					status,
-					body.as_ref(),
-					self.config.provider_credential.is_some(),
-				));
+				return Err(rejection(status, body.as_ref(), &self.config));
 			}
 			let result = if streaming {
 				read_stream(response, progress, stall).await
@@ -792,11 +788,67 @@ fn mark_previous_step(messages: &mut [Value]) {
 /// Classifies a non-2xx chat reply. The upstream body is never exposed.
 /// Only a body that reports a context-length limit proves an overflow; a bare
 /// `413` can also be a media payload limit, which compaction cannot fix.
-fn rejection(status: u16, body: Option<&Value>, byok: bool) -> Error {
+fn rejection(status: u16, body: Option<&Value>, config: &ModelConfig) -> Error {
+	if matches!(status, 400 | 413) && body.is_some_and(context_overflow) {
+		return Error::ContextOverflow;
+	}
+	if let Some(message) = input_too_large(status, body) {
+		return Error::ProviderRejected {
+			status,
+			reason: provider_input_too_large(&config.provider, &config.model_id, &message),
+		};
+	}
+	crate::response::rejection(status, body, config.provider_credential.is_some())
+}
+
+/// [`rejection`] for a failure that arrived inside an open stream, where no
+/// model is at hand.
+fn stream_rejection(status: u16, body: Option<&Value>, byok: bool) -> Error {
 	if matches!(status, 400 | 413) && body.is_some_and(context_overflow) {
 		return Error::ContextOverflow;
 	}
 	crate::response::rejection(status, body, byok)
+}
+
+/// The provider's own words when it refused the request's input as too large:
+/// a `413`, or a `400` whose message says so. Aidash checks no size
+/// beforehand, so this is how a size limit reaches the Run (#1168 decision 12).
+fn input_too_large(status: u16, body: Option<&Value>) -> Option<String> {
+	const PATTERNS: [&str; 6] = [
+		"too large",
+		"file size",
+		"image size",
+		"payload",
+		"exceeds the maximum",
+		"maximum allowed size",
+	];
+	let message = ["/error/message", "/error/metadata/raw", "/detail"]
+		.iter()
+		.find_map(|pointer| body?.pointer(pointer).and_then(Value::as_str))
+		.unwrap_or_default();
+	let lower = message.to_ascii_lowercase();
+	(status == 413 || (status == 400 && PATTERNS.iter().any(|pattern| lower.contains(pattern))))
+		.then(|| {
+			// Bounded and single-line, so it cannot carry much of the input back.
+			let text: String = message
+				.chars()
+				.map(|c| if c.is_control() { ' ' } else { c })
+				.take(300)
+				.collect();
+			if text.trim().is_empty() {
+				format!("HTTP {status}")
+			} else {
+				text.trim().to_owned()
+			}
+		})
+}
+
+/// The `provider_input_too_large` refusal, naming the provider, the model and
+/// the provider's message.
+pub(crate) fn provider_input_too_large(provider: &str, model: &str, message: &str) -> String {
+	format!(
+		"provider_input_too_large: {provider} refused the input to {model} as too large: {message}"
+	)
 }
 
 /// Provider-proven Context Overflow, as reported by OpenRouter ("This endpoint's

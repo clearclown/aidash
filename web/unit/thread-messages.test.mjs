@@ -100,13 +100,15 @@ test("message retry identity includes attachment order", () => {
   );
 });
 
-test("attachment validation rejects empty, oversized, unsafe and over-count selections", () => {
+test("attachment validation rejects empty and unsafe selections but no size or count", () => {
   const file = { name: "evidence.txt", size: 8 * 1024 * 1024 };
   assert.equal(validAttachments([{ ...file, size: 1024 * 1024 + 1 }]), true);
   assert.equal(validAttachments([file]), true);
+  // A whole book and many files are allowed (#1168 decision 12).
+  assert.equal(validAttachments([{ ...file, size: 182 * 1024 * 1024 }]), true);
+  assert.equal(validAttachments(Array(9).fill(file)), true);
   for (const bad of [
     { ...file, size: 0 },
-    { ...file, size: file.size + 1 },
     { ...file, name: "" },
     { ...file, name: "../secret.txt" },
     { ...file, name: "a\\b" },
@@ -115,7 +117,6 @@ test("attachment validation rejects empty, oversized, unsafe and over-count sele
   ]) {
     assert.equal(validAttachments([bad]), false);
   }
-  assert.equal(validAttachments(Array(9).fill(file)), false);
 });
 
 test("run media selection accepts only supported image and audio MIME types", () => {
