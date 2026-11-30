@@ -1,12 +1,5 @@
 # Aidash native migration history
 
-`registry/0083_model_wire_api` (after `registry/0082_thread_source_scope`)
-admits the existing model `wire_api` declaration required by Provider tools
-(ADR 0103). It extends the current model-key allowlist without replacing earlier
-checks, and uses a typed check to limit the optional value to `chat`, `responses`
-or null. The catalog-derived allowlist edit requires SQL DDL. Rollback refuses
-while an immutable model Definition carries the key; no model data is rewritten.
-
 `knowledge/0060_engine_job_error_detail` (after `knowledge/0059_threads_state`)
 adds two columns to `memory_engine_jobs` (#1163): the nullable `text`
 `last_error_detail`, the error text that ended the last attempt (at most 512
