@@ -2,94 +2,226 @@
 
 The original mount is read-only. We never execute macros, follow external
 references, render HTML, recalculate formulas, or claim OCR/format fidelity.
+
+The text goes to a file, one page at a time, so memory does not grow with the
+document (#1168 decision 6). Pages are separated by a form feed, and every page
+keeps its slot, so page N is always the Nth segment of the file. Standard output
+carries only a small summary; the server reads the text file in parts.
+
+Usage: extract.py [budget_seconds]. The budget is the time the Runner allows the
+whole operation, less a margin; pages left when it runs out are recorded as
+skipped, by number, like a page over its own time.
 """
 import json
+import signal
 import sys
-from pathlib import Path
+import time
 import zipfile
+from pathlib import Path
+from xml.etree import ElementTree
 
-LIMIT, PAGE_LIMIT, FILE_LIMIT = map(int, sys.argv[1:]) if len(sys.argv) == 4 else (1048576, 200, 10 * 1048576)
-assert 4 <= LIMIT <= 1048576 and 1 <= PAGE_LIMIT <= 200 and 1 <= FILE_LIMIT <= 10 * 1048576
+ORIGINAL = Path('/references/original')
+OUTPUT = Path('/work/extracted.txt')
 # ADR 0053: a page with fewer non-whitespace characters than this carries no text.
 MINIMUM_PAGE_TEXT = 16
-output = []
-used = 0
-truncated = False
-pages_without_text = []
+# One page may take this long (#1168 decision 6). A page over it is skipped and
+# its number recorded; it protects the operation from one pathological page.
+PAGE_SECONDS = 30
+# An Office file is a ZIP archive. These bound what its expansion may use of the
+# sandbox's memory-backed /tmp and /work (ADR 0146): a file over them is refused
+# as `expanded_size_limit` instead of filling the sandbox.
+MAXIMUM_ENTRIES = 10000
+MAXIMUM_EXPANDED_BYTES = 100 * 1048576
+PAGE_BREAK = '\f'
+
 page_count = None
+pages_without_text = []
+skipped_pages = []
+written = 0
 
 
-def emit(location, text):
-    global used, truncated
-    value = f'[{location}]\n{text}\n'
-    encoded = value.encode('utf-8')
-    remaining = LIMIT - used
-    if len(encoded) > remaining:
-        value = encoded[:remaining].decode('utf-8', errors='ignore')
-        truncated = True
-    used += len(value.encode('utf-8'))
-    if value:
-        output.append(value)
-    return not truncated
+class PageTimeout(Exception):
+    pass
 
 
-def extract(path):
+def _alarm(_signum, _frame):
+    raise PageTimeout()
+
+
+class Writer:
+    """Appends labelled segments to the output file, flushing as it goes."""
+
+    def __init__(self, path):
+        self.file = path.open('w', encoding='utf-8', newline='')
+        self.segments = 0
+
+    def segment(self, label, text):
+        global written
+        value = (PAGE_BREAK if self.segments else '') + f'[{label}]\n{text}\n'
+        self.file.write(value)
+        written += len(value.encode('utf-8'))
+        self.segments += 1
+
+    def cell(self, label, text):
+        global written
+        value = f'[{label}]\n{text}\n'
+        self.file.write(value)
+        written += len(value.encode('utf-8'))
+
+    def close(self):
+        self.file.flush()
+        self.file.close()
+
+
+def page_text(reader, index):
+    """The text of one page, or None when it took longer than PAGE_SECONDS."""
+    signal.signal(signal.SIGALRM, _alarm)
+    signal.setitimer(signal.ITIMER_REAL, PAGE_SECONDS)
+    try:
+        return reader.pages[index].extract_text(extraction_mode='plain') or ''
+    except PageTimeout:
+        return None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def extract_pdf(file, writer, deadline):
     global page_count
-    if path.stat().st_size > FILE_LIMIT:
-        return 'file_limit'
-    with path.open('rb') as file:
-        magic = file.read(8)
-    if magic.startswith(b'%PDF-'):
-        from pypdf import PdfReader
-        reader = PdfReader(path, strict=True)
-        if reader.is_encrypted:
+    from pypdf import PdfReader
+    # An open file keeps pypdf from reading the whole document into memory.
+    reader = PdfReader(file, strict=True)
+    if reader.is_encrypted:
+        return 'encrypted'
+    page_count = len(reader.pages)
+    for index in range(page_count):
+        number = index + 1
+        if deadline is not None and time.monotonic() >= deadline:
+            skipped_pages.append(number)
+            writer.segment(f'Page {number}: skipped, the operation ran out of time', '')
+            continue
+        text = page_text(reader, index)
+        if text is None:
+            skipped_pages.append(number)
+            writer.segment(f'Page {number}: skipped after {PAGE_SECONDS} s', '')
+        elif len(''.join(text.split())) < MINIMUM_PAGE_TEXT:
+            pages_without_text.append(number)
+            writer.segment(f'Page {number}: no text', text)
+        else:
+            writer.segment(f'Page {number}', text)
+    # A scan with no text layer has nothing to read, though every page is named.
+    return 'non_extractable' if len(pages_without_text) + len(skipped_pages) == page_count else 'ready'
+
+
+def office_kind(archive):
+    names = set(archive.namelist())
+    if 'xl/workbook.xml' in names:
+        return 'xlsx'
+    if 'word/document.xml' in names:
+        return 'docx'
+    if 'ppt/presentation.xml' in names:
+        return 'pptx'
+    return None
+
+
+def xml_text(archive, name, paragraph):
+    """The text runs of one Office XML part, a line per paragraph or row."""
+    lines, current = [], []
+    with archive.open(name) as part:
+        for event, element in ElementTree.iterparse(part, events=('end',)):
+            tag = element.tag.rsplit('}', 1)[-1]
+            if tag == 't' and element.text:
+                current.append(element.text)
+            elif tag == 'tab':
+                current.append('\t')
+            elif tag == paragraph:
+                lines.append(''.join(current))
+                current = []
+            element.clear()
+    if current:
+        lines.append(''.join(current))
+    return '\n'.join(lines)
+
+
+def slide_number(name):
+    stem = name.rsplit('/', 1)[-1][len('slide'):-len('.xml')]
+    return int(stem) if stem.isdigit() else 0
+
+
+def extract_office(path, writer):
+    global page_count
+    with zipfile.ZipFile(path) as archive:
+        entries = archive.infolist()
+        if len(entries) > MAXIMUM_ENTRIES or sum(e.file_size for e in entries) > MAXIMUM_EXPANDED_BYTES:
+            return 'expanded_size_limit'
+        if any(e.flag_bits & 1 for e in entries):
             return 'encrypted'
-        if len(reader.pages) > PAGE_LIMIT:
-            return 'page_limit'
-        page_count = len(reader.pages)
-        for index, page in enumerate(reader.pages):
-            text = page.extract_text(extraction_mode='plain') or ''
-            if len(''.join(text.split())) < MINIMUM_PAGE_TEXT:
-                pages_without_text.append(index + 1)
-                if not emit(f'Page {index + 1}: no text', text):
-                    break
-            elif not emit(f'Page {index + 1}', text):
-                break
-        if truncated:
-            return 'text_limit'
-        return 'non_extractable' if len(pages_without_text) == page_count else 'ready'
-    elif magic.startswith(b'PK'):
-        with zipfile.ZipFile(path) as archive:
-            entries = archive.infolist()
-            if len(entries) > 10000 or sum(e.file_size for e in entries) > 100 * 1048576:
-                return 'expanded_size_limit'
-            if any(e.flag_bits & 1 for e in entries):
-                return 'encrypted'
-            if 'xl/workbook.xml' not in archive.namelist():
-                return 'unsupported'
-        import openpyxl
-        workbook = openpyxl.load_workbook(path.open('rb'), read_only=True, data_only=False, keep_links=False)
+        kind = office_kind(archive)
+        if kind == 'docx':
+            writer.segment('Document', xml_text(archive, 'word/document.xml', 'p'))
+            return 'ready' if written else 'non_extractable'
+        if kind == 'pptx':
+            slides = sorted((n for n in archive.namelist()
+                             if n.startswith('ppt/slides/slide') and n.endswith('.xml')), key=slide_number)
+            page_count = len(slides)
+            for number, name in enumerate(slides, 1):
+                writer.segment(f'Slide {number}', xml_text(archive, name, 'p'))
+            return 'ready' if slides else 'non_extractable'
+        if kind != 'xlsx':
+            return 'unsupported'
+    import openpyxl
+    with path.open('rb') as file:
+        workbook = openpyxl.load_workbook(file, read_only=True, data_only=False, keep_links=False)
         try:
+            cells = 0
             for sheet in workbook:
+                writer.segment(f'Sheet {sheet.title}', '')
                 # Ignore declared dimensions, which may be malformed or stale.
                 sheet.reset_dimensions()
                 for row in sheet.iter_rows():
                     for cell in row:
-                        if cell.value is not None and not emit(f'Sheet {sheet.title}!{cell.coordinate}', str(cell.value)):
-                            return 'text_limit'
+                        if cell.value is not None:
+                            cells += 1
+                            writer.cell(f'Sheet {sheet.title}!{cell.coordinate}', str(cell.value))
         finally:
             workbook.close()
-    else:
-        # Plain text never reaches this parser: Agents read the original.
-        return 'unsupported'
-    return 'text_limit' if truncated else 'ready' if output else 'non_extractable'
+    return 'ready' if cells else 'non_extractable'
+
+
+def extract(path, output=OUTPUT, budget=None):
+    """Extract `path` into `output`; return the extraction state."""
+    deadline = None if budget is None else time.monotonic() + budget
+    with path.open('rb') as file:
+        magic = file.read(8)
+        if magic.startswith(b'%PDF-'):
+            file.seek(0)
+            writer = Writer(output)
+            try:
+                return extract_pdf(file, writer, deadline)
+            finally:
+                writer.close()
+    if magic.startswith(b'PK'):
+        writer = Writer(output)
+        try:
+            return extract_office(path, writer)
+        finally:
+            writer.close()
+    # Plain text never reaches this parser: Agents read the original.
+    return 'unsupported'
+
+
+def summary(state):
+    return {'state': state, 'output': OUTPUT.name if state in ('ready', 'non_extractable') and written else None,
+            'bytes': written, 'page_count': page_count, 'pages_without_text': pages_without_text,
+            'skipped_pages': skipped_pages}
 
 
 if __name__ == '__main__':
+    budget = int(sys.argv[1]) if len(sys.argv) == 2 else None
+    assert budget is None or budget >= 1
     try:
-        state = extract(Path('/references/original'))
+        state = extract(ORIGINAL, OUTPUT, budget)
     except Exception:
         state = 'malformed'
-        output = []
-    print(json.dumps({'state': state, 'text': ''.join(output), 'truncated': truncated,
-                      'page_count': page_count, 'pages_without_text': pages_without_text}, ensure_ascii=False))
+        written = 0
+        OUTPUT.unlink(missing_ok=True)
+    print(json.dumps(summary(state), ensure_ascii=False))

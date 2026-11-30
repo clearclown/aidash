@@ -541,6 +541,40 @@ class VerificationTest(unittest.TestCase):
         runner.close_allocation = Mock()
         return runner
 
+    def test_a_shell_operation_may_declare_files_to_fetch_after_it_ends(self):
+        with tempfile.TemporaryDirectory() as root:
+            runner = self.runner(root)
+            runner.kube_json = Mock(side_effect=Admitted)
+            with self.assertRaises(Admitted):
+                runner.accept(dict(request("shell"), outputs=["extracted.txt"]))
+            for outputs in (["../escape"], ["a/b"], ["x"] * 2, ["a", "b", "c", "d", "e"], "extracted.txt"):
+                with self.subTest(outputs=outputs), self.assertRaisesRegex(Rejected, "invalid output names"):
+                    runner.accept(dict(request("shell"), outputs=outputs))
+            with self.assertRaisesRegex(Rejected, "invalid runner contract"):
+                runner.accept(dict(request("journal"), outputs=["extracted.txt"]))
+
+    def test_declared_outputs_are_copied_in_parts_and_served_after_the_end(self):
+        with tempfile.TemporaryDirectory() as root:
+            runner = self.runner(root)
+            operation = str(uuid.uuid4())
+            body = b"x" * 4194304 + b"tail"
+            parts = {("extracted.txt", "0"): body[:4194304], ("extracted.txt", "4194304"): body[4194304:]}
+
+            def collector(_, action, **_kwargs):
+                key = (action[1], action[2])
+                return Mock(returncode=0, stdout=parts[key]) if key in parts else Mock(returncode=1, stdout=b"")
+
+            runner.exec_collector = Mock(side_effect=collector)
+            record = {"operation_id": operation, "status": "completed",
+                      "request": dict(request("shell"), outputs=["extracted.txt", "missing.png"])}
+            files = runner.harvest_outputs(record)
+            digest = hashlib.sha256(body).hexdigest()
+            self.assertEqual(files, [{"path": "extracted.txt", "size": len(body), "object_id": digest, "digest": digest}])
+            runner.get = Mock(return_value=dict(record, files=files))
+            served = runner.output_chunk(operation, digest, 4194304)
+            self.assertEqual(base64.b64decode(served["data"]), b"tail")
+            self.assertEqual(served["size"], len(body))
+
     def test_only_known_command_kinds_are_accepted(self):
         with tempfile.TemporaryDirectory() as root:
             runner = self.runner(root)

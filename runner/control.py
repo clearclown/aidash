@@ -32,6 +32,10 @@ from execution_pod import (ExecutionPodController, ExecutionPodError, preview_in
                            v2_network_policy, v2_preview_ingress)
 
 TERMINAL = {"completed", "cancelled", "failed", "uncertain"}
+# A declared output is one file directly under /work.
+OUTPUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# The collector returns at most this much of a file per read.
+OUTPUT_PART = 4194304
 # The sandbox image's runner/probe.py must emit exactly this evidence contract.
 PROBE_PROTOCOL = "aidash-admission-probe/2"
 ALLOCATION_OBSERVATION_ATTEMPTS = 5
@@ -511,7 +515,8 @@ class Runner(AllocationJournal):
         if not self.proven and not admission_probe:
             raise Rejected(503, "runner isolation is not proven; new work is refused")
         kind = request.get("kind")
-        optional = {"session_id", "usage_tenant"} | ({"runner_instance"} if kind == "journal" else set())
+        optional = ({"session_id", "usage_tenant"} | ({"runner_instance"} if kind == "journal" else set())
+                    | ({"outputs"} if kind == "shell" else set()))
         if set(request) - optional != {"operation_id", "area_id", "epoch", "digest", "kind", "code", "seconds", "files"}:
             raise Rejected(400, "invalid runner contract")
         if not admission_probe and (not isinstance(request.get("usage_tenant"), str) or not request["usage_tenant"] or len(request["usage_tenant"].encode()) > 255):
@@ -525,6 +530,12 @@ class Runner(AllocationJournal):
             raise Rejected(400, "invalid command kind")
         if len(request["code"].encode()) > self.config.get("limits", {}).get("command_bytes", 65536):
             raise Rejected(400, "command byte limit")
+        # A shell operation may name files it writes under /work for the caller
+        # to fetch in parts after it ends: extracted text and page images (#1168).
+        outputs = request.get("outputs", [])
+        if (not isinstance(outputs, list) or len(outputs) > 4 or len(set(outputs)) != len(outputs)
+                or not all(isinstance(name, str) and OUTPUT_NAME.fullmatch(name) for name in outputs)):
+            raise Rejected(400, "invalid output names")
         if not isinstance(request["epoch"], int) or request["epoch"] < 1:
             raise Rejected(400, "invalid epoch")
         maximum = self.config["maximum_seconds"]
@@ -839,9 +850,9 @@ class Runner(AllocationJournal):
         # Leave evidence unchanged; the next poll can try the provider again.
         return pod
 
-    def exec_collector(self, operation, action, data=None, timeout=45):
+    def exec_collector(self, operation, action, data=None, timeout=45, check=True):
         return self.kube(["exec", "-i", self.pod_name(operation), "-c", "collector", "--",
-                          "python", "-I", "/opt/aidash/collector.py", *action], data=data, timeout=timeout)
+                          "python", "-I", "/opt/aidash/collector.py", *action], data=data, timeout=timeout, check=check)
 
     @staticmethod
     def file_identity(files):
@@ -1250,6 +1261,45 @@ class Runner(AllocationJournal):
         if not memory_live:
             self.close_allocation(record)
 
+    def harvest_outputs(self, record):
+        """Copy the files a shell operation declared from its stopped sandbox,
+        in parts, before Kubernetes resources are collected. A file the command
+        did not write is left out; the caller reads its own summary to tell."""
+        operation = record["operation_id"]
+        names = record["request"].get("outputs", [])
+        if not names:
+            return []
+        directory = self.root / (operation + ".files")
+        directory.mkdir(exist_ok=True, mode=0o700)
+        harvested = []
+        for name in names:
+            partial = directory / (name + ".partial")
+            digest = hashlib.sha256()
+            size = 0
+            with partial.open("wb") as output:
+                while True:
+                    result = self.exec_collector(operation, ["read", name, str(size)], timeout=120, check=False)
+                    if result.returncode:
+                        break
+                    data = result.stdout
+                    output.write(data)
+                    digest.update(data)
+                    size += len(data)
+                    if len(data) < OUTPUT_PART:
+                        break
+                output.flush()
+                os.fsync(output.fileno())
+            if result.returncode and size == 0:
+                partial.unlink()
+                continue
+            if result.returncode:
+                raise RuntimeError("declared output changed while it was read")
+            object_id = digest.hexdigest()
+            partial.replace(directory / object_id)
+            harvested.append({"path": name, "size": size, "object_id": object_id, "digest": object_id})
+        sync_directory(directory)
+        return harvested
+
     def recover_stopped_shell(self, record):
         # Collector RPCs can fail before the Sentry's death becomes observable.
         # Wait for exact-bound physical stop evidence; never replay the command
@@ -1506,6 +1556,7 @@ class Runner(AllocationJournal):
                     break
                 captured = json.loads(self.exec_collector(operation, ["logs", str(self.config["output_bytes"]), "final"]).stdout)
                 self.update(operation, stdout=captured['stdout'], truncated=captured['truncated'], output_fetched_at=time.time())
+                outputs = self.harvest_outputs(self.get(operation))
                 diagnostic = None
                 if terminal["exitCode"] != 0 and not captured["stdout"]:
                     log = self.kube(["logs", self.pod_name(operation), "-c", "execution", "--limit-bytes=16384"]).stdout.decode(errors="replace")
@@ -1515,7 +1566,7 @@ class Runner(AllocationJournal):
                 self.update(operation, status="cancelled" if current["cancel_requested"] else
                             ("completed" if terminal["exitCode"] == 0 else "failed"),
                             output_harvested=True, finished_at=time.time(), stdout=captured["stdout"],
-                            truncated=captured["truncated"], files=[], error=diagnostic,
+                            truncated=captured["truncated"], files=outputs, error=diagnostic,
                             deadline_expired=captured.get("deadline_expired"))
                 self.allocation_harvested(self.get(operation))
                 # Retain the terminal journal and files before collecting Kubernetes resources.
