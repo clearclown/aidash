@@ -243,6 +243,9 @@ fn a_pod_response_may_not_replace_the_confinement_headers() {
 		"content-length",
 		"connection",
 		"transfer-encoding",
+		"cross-origin-resource-policy",
+		"cross-origin-opener-policy",
+		"origin-agent-cluster",
 	] {
 		assert!(!forwarded_response_header(name), "{name}");
 	}
