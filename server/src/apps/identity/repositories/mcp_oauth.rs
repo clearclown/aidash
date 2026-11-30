@@ -543,8 +543,7 @@ async fn exchange(f: &Federation, input: TokenRequest) -> std::result::Result<To
 		.to_string(PostgresQueryBuilder);
 	let browser_id = query_scalar::<Option<Uuid>>(&lookup)
 		.scalar_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
-		.await
-		.map_err(Error::from)?
+		.await?
 		.flatten()
 		.ok_or(TokenError::InvalidGrant)?;
 	let browser = browser_session(f, None, browser_id).await?;
@@ -555,12 +554,7 @@ async fn exchange(f: &Federation, input: TokenRequest) -> std::result::Result<To
 	// Provider validation may use pooled connections; finish it before taking
 	// a transaction connection.
 	oidc::validate_session_identity(f, browser).await?;
-	let mut tx = f
-		.store
-		.pool
-		.begin(&TenancyScope::NoTenant)
-		.await
-		.map_err(Error::from)?;
+	let mut tx = f.store.pool.begin(&TenancyScope::NoTenant).await?;
 	super::desktop::lock_identity(&mut tx, identity_id, LockType::Share).await?;
 	// Consume the proof atomically; concurrent exchanges issue at most one session.
 	let take = Query::delete()
@@ -570,8 +564,7 @@ async fn exchange(f: &Federation, input: TokenRequest) -> std::result::Result<To
 		.to_string(PostgresQueryBuilder);
 	let pending: Pending = query_as(&take)
 		.fetch_optional(&mut *tx)
-		.await
-		.map_err(Error::from)?
+		.await?
 		.ok_or(TokenError::InvalidGrant)?;
 	if pending.browser_session_id != Some(browser_id) {
 		return Err(TokenError::InvalidGrant);
@@ -631,8 +624,7 @@ async fn exchange(f: &Federation, input: TokenRequest) -> std::result::Result<To
 		.bind(lifetimes.idle)
 		.bind(lifetimes.access as f64)
 		.execute(&mut *tx)
-		.await
-		.map_err(Error::from)?;
+		.await?;
 	let record = Query::insert()
 		.into_table(table("mcp_sessions"))
 		.columns(["id", "session_id", "client_id", "client_name", "created_at"].map(table))
@@ -651,10 +643,9 @@ async fn exchange(f: &Federation, input: TokenRequest) -> std::result::Result<To
 		.bind(pending.client_id)
 		.bind(pending.client_name)
 		.execute(&mut *tx)
-		.await
-		.map_err(Error::from)?;
+		.await?;
 	insert_refresh(&mut tx, session_id, &tokens.refresh_token).await?;
-	tx.commit().await.map_err(Error::from)?;
+	tx.commit().await?;
 	Ok(tokens)
 }
 
@@ -741,18 +732,12 @@ async fn refresh(f: &Federation, input: TokenRequest) -> std::result::Result<Tok
 		.to_string(PostgresQueryBuilder);
 	let id: Uuid = query_scalar(&lookup)
 		.scalar_optional(f.store.pool.in_scope(&TenancyScope::NoTenant))
-		.await
-		.map_err(Error::from)?
+		.await?
 		.ok_or(TokenError::InvalidGrant)?;
 	let candidate = browser_session(f, None, id).await?;
 	let identity_id = candidate.identity_id();
 	oidc::validate_session_identity(f, candidate).await?;
-	let mut tx = f
-		.store
-		.pool
-		.begin(&TenancyScope::NoTenant)
-		.await
-		.map_err(Error::from)?;
+	let mut tx = f.store.pool.begin(&TenancyScope::NoTenant).await?;
 	super::desktop::lock_identity(&mut tx, identity_id, LockType::Share).await?;
 	let query = Query::select()
 		.columns(SESSION_COLUMNS.map(table))
@@ -762,8 +747,7 @@ async fn refresh(f: &Federation, input: TokenRequest) -> std::result::Result<Tok
 		.to_string(PostgresQueryBuilder);
 	let session: BrowserSession = query_as(&query)
 		.fetch_optional(&mut *tx)
-		.await
-		.map_err(Error::from)?
+		.await?
 		.ok_or(TokenError::InvalidGrant)?;
 	if session.identity_id() != identity_id {
 		return Err(TokenError::InvalidGrant);
@@ -777,8 +761,7 @@ async fn refresh(f: &Federation, input: TokenRequest) -> std::result::Result<Tok
 		.to_string(PostgresQueryBuilder);
 	let successor: Option<Vec<u8>> = query_scalar(&successor)
 		.scalar_optional(&mut *tx)
-		.await
-		.map_err(Error::from)?
+		.await?
 		.ok_or(TokenError::InvalidGrant)?;
 	let state = match &successor {
 		None => None,
@@ -788,10 +771,8 @@ async fn refresh(f: &Federation, input: TokenRequest) -> std::result::Result<Tok
 				.from(table("mcp_refresh_credentials"))
 				.and_where(Expr::col(table("token_hash")).eq(Expr::value(hash.clone())))
 				.to_string(PostgresQueryBuilder);
-			let used: Option<Option<Vec<u8>>> = query_scalar(&used)
-				.scalar_optional(&mut *tx)
-				.await
-				.map_err(Error::from)?;
+			let used: Option<Option<Vec<u8>>> =
+				query_scalar(&used).scalar_optional(&mut *tx).await?;
 			Some(match used {
 				Some(None) => SuccessorState::Unused,
 				// Used, or already replaced: either way the old token was replayed.
@@ -803,7 +784,7 @@ async fn refresh(f: &Federation, input: TokenRequest) -> std::result::Result<Tok
 	match mcp_clients::refresh(state) {
 		Refresh::Revoke => {
 			revoke(&mut tx, id).await?;
-			tx.commit().await.map_err(Error::from)?;
+			tx.commit().await?;
 			return Err(TokenError::InvalidGrant);
 		}
 		Refresh::Recover => {
@@ -813,10 +794,7 @@ async fn refresh(f: &Federation, input: TokenRequest) -> std::result::Result<Tok
 					Expr::col(table("token_hash")).eq(Expr::value(successor.unwrap_or_default())),
 				)
 				.to_string(PostgresQueryBuilder);
-			execute_query(&drop)
-				.execute(&mut *tx)
-				.await
-				.map_err(Error::from)?;
+			execute_query(&drop).execute(&mut *tx).await?;
 		}
 		Refresh::Issue => {}
 	}
@@ -826,10 +804,7 @@ async fn refresh(f: &Federation, input: TokenRequest) -> std::result::Result<Tok
 		.value_expr(table("successor_hash"), Expr::value(digest(&next)))
 		.and_where(Expr::col(table("token_hash")).eq(Expr::value(digest(presented))))
 		.to_string(PostgresQueryBuilder);
-	execute_query(&link)
-		.execute(&mut *tx)
-		.await
-		.map_err(Error::from)?;
+	execute_query(&link).execute(&mut *tx).await?;
 	let tokens = Tokens::bearer(
 		format!("{ACCESS_PREFIX}{}", random_secret()),
 		next,
@@ -851,9 +826,8 @@ async fn refresh(f: &Federation, input: TokenRequest) -> std::result::Result<Tok
 	execute_query(&update)
 		.bind(lifetimes.access as f64)
 		.execute(&mut *tx)
-		.await
-		.map_err(Error::from)?;
-	tx.commit().await.map_err(Error::from)?;
+		.await?;
+	tx.commit().await?;
 	Ok(tokens)
 }
 
@@ -997,9 +971,9 @@ pub(crate) async fn list_clients(
 			reinhardt::query::Order::Desc,
 		)
 		.to_string(PostgresQueryBuilder);
-	Ok(query_as(&query)
+	query_as(&query)
 		.fetch_all(f.store.pool.in_scope(&TenancyScope::NoTenant))
-		.await?)
+		.await
 }
 
 /// Revokes one of the signed-in person's MCP clients.

@@ -8221,6 +8221,9 @@
               "left_running": {
                 "description": "Background process adopted when the foreground command exited.",
                 "type": ["string", "null"]
+              },
+              "stop_reason": {
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -8469,6 +8472,9 @@
               "left_running": {
                 "description": "Background process adopted when the foreground command exited.",
                 "type": ["string", "null"]
+              },
+              "stop_reason": {
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -8662,6 +8668,9 @@
               },
               "left_running": {
                 "description": "Background process adopted when the foreground command exited.",
+                "type": ["string", "null"]
+              },
+              "stop_reason": {
                 "type": ["string", "null"]
               }
             },
@@ -36925,6 +36934,13 @@
                   "$ref": "#/components/schemas/Stint"
                 },
                 "type": "array"
+              },
+              "egress_waits": {
+                "description": "Host connections that waited for their Egress fair share.",
+                "items": {
+                  "$ref": "#/components/schemas/EgressWait"
+                },
+                "type": "array"
               }
             },
             "required": [
@@ -38581,6 +38597,25 @@
             "maximum": 255,
             "minimum": 0,
             "type": "integer"
+          },
+          "EgressWait": {
+            "description": "A Host connection that waited before the gateway admitted it.",
+            "properties": {
+              "host": {
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "wait_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["id", "host", "wait_ms"],
+            "type": "object"
           }
         },
         "schema": {
@@ -48525,9 +48560,21 @@
               },
               "tenant": {
                 "type": "string"
+              },
+              "background_maximum_seconds": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "ceiling_background_maximum_seconds": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "required": [
+              "background_maximum_seconds",
+              "ceiling_background_maximum_seconds",
               "tenant",
               "idle_seconds",
               "absolute_seconds",
@@ -48580,9 +48627,21 @@
               },
               "tenant": {
                 "type": "string"
+              },
+              "background_maximum_seconds": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "ceiling_background_maximum_seconds": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "required": [
+              "background_maximum_seconds",
+              "ceiling_background_maximum_seconds",
               "tenant",
               "idle_seconds",
               "absolute_seconds",
@@ -64709,5 +64768,122 @@
     },
     "source": "server/src/apps/workspaces/views/duties.rs",
     "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "DELETE",
+    "name": "mcp-clients-revoke",
+    "path": "/api/mcp-clients/{id}",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-authorization-server-metadata",
+    "path": "/.well-known/oauth-authorization-server",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-protected-resource-metadata-root",
+    "path": "/.well-known/oauth-protected-resource",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-protected-resource-metadata",
+    "path": "/.well-known/oauth-protected-resource/mcp",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-clients-list",
+    "path": "/api/mcp-clients",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-entrance-stream",
+    "path": "/mcp",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-authorize",
+    "path": "/oauth/authorize",
+    "query_parameters": [
+      "client_id",
+      "code_challenge",
+      "code_challenge_method",
+      "redirect_uri",
+      "resource",
+      "response_type",
+      "scope",
+      "state"
+    ],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-consent-page",
+    "path": "/oauth/consent",
+    "query_parameters": ["request"],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "mcp-entrance",
+    "path": "/mcp",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "mcp-consent",
+    "path": "/oauth/consent",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "mcp-revoke",
+    "path": "/oauth/revoke",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "mcp-token",
+    "path": "/oauth/token",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
   }
 ]

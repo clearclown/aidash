@@ -339,7 +339,11 @@ def render():
         js = [
             f'test("Exact HTTP {status}", function () {{ expect(res.getStatus()).to.equal({status}); }});'
         ]
-        if status in (401, 403):
+        if status == 401 and route["path"] == "/mcp":
+            js.append(
+                'test("MCP bearer challenge names the protected resource", function () { expect(res.getBody()).to.equal(""); expect(res.getHeader("www-authenticate")).to.equal(\'Bearer resource_metadata="\'+bru.getEnvVar("browser_origin")+\'/.well-known/oauth-protected-resource/mcp"\'); expect(res.getHeader("cache-control")).to.equal("no-store"); });'
+            )
+        elif status in (401, 403):
             message = "unauthorized" if status == 401 else "forbidden"
             envelope = (
                 {
@@ -573,6 +577,77 @@ def render():
         endpoint = key(route)
         path = route["path"]
         method = route["method"]
+        if route["source"] == "server/src/apps/identity/views/mcp_oauth.rs":
+            # HTTP protocol contracts complement the full sign-in/rotation owner
+            # tests. Invalid authorize inputs never fetch external client metadata.
+            if path.startswith("/.well-known/oauth-"):
+                checks = 'expect(res.getHeader("access-control-allow-origin")).to.equal("*");expect(res.getHeader("cache-control")).to.equal("no-store");'
+                if path == "/.well-known/oauth-authorization-server":
+                    checks += 'const origin=bru.getEnvVar("browser_origin");expect(res.getBody().issuer).to.equal(origin);expect(res.getBody().authorization_endpoint).to.equal(origin+"/oauth/authorize");expect(res.getBody().token_endpoint).to.equal(origin+"/oauth/token");expect(res.getBody().revocation_endpoint).to.equal(origin+"/oauth/revoke");expect(res.getBody().code_challenge_methods_supported).to.eql(["S256"]);expect(res.getBody().client_id_metadata_document_supported).to.equal(true);'
+                else:
+                    checks += 'expect(res.getBody().resource).to.equal(bru.getEnvVar("browser_origin")+"/mcp");expect(res.getBody().authorization_servers).to.eql([bru.getEnvVar("browser_origin")]);expect(res.getBody().bearer_methods_supported).to.eql(["header"]);'
+                for label, headers in [
+                    ("Public OAuth discovery", {}),
+                    ("Untrusted bearer cannot restrict discovery", {"Authorization": "Bearer invalid"}),
+                    ("Foreign origin can discover the authorization server", {"Origin": "https://untrusted.example"}),
+                ]:
+                    add(endpoint, label, 200, headers=headers, checks=checks)
+            elif path == "/mcp":
+                for label, headers in [
+                    ("Anonymous client receives the resource challenge", {}),
+                    ("Forged MCP bearer receives the resource challenge", {"Authorization": "Bearer aidash_mcp_unknown"}),
+                    ("Subject Credential cannot substitute for MCP consent", SUBJECT),
+                ]:
+                    add(endpoint, label, 401, headers=headers)
+            elif path == "/oauth/authorize":
+                query = "?client_id=https%3A%2F%2Fclient.example%2Fmetadata.json&redirect_uri=http%3A%2F%2F127.0.0.1%3A43217%2Fcallback&code_challenge=" + "a" * 43
+                add(endpoint, "Authorization requires its query fields", 400)
+                add(endpoint, "Implicit grants cannot start authorization", 400,
+                    path=path + query + "&response_type=token&code_challenge_method=S256",
+                    checks='expect(res.getBody()).to.eql({error:"response_type must be code"});expect(res.getHeader("location")).to.equal(undefined);')
+                add(endpoint, "Plain PKCE cannot start authorization", 400,
+                    path=path + query + "&response_type=code&code_challenge_method=plain",
+                    checks='expect(res.getBody()).to.eql({error:"an S256 code_challenge is required"});expect(res.getHeader("location")).to.equal(undefined);')
+            elif path == "/oauth/consent" and method == "GET":
+                add(endpoint, "Consent requires a request identity", 400)
+                add(endpoint, "Malformed consent identity is refused", 400, path=path + "?request=invalid")
+                add(endpoint, "Unknown authorization reveals no consent", 401, path=path + "?request=" + MISSING)
+            elif path == "/oauth/consent":
+                body = "request=" + MISSING + "&csrf=invalid&decision=allow"
+                add(endpoint, "Consent requires a browser session", 401, body=body, media="application/x-www-form-urlencoded")
+                add(endpoint, "Consent requires a typed request identity", 400,
+                    body="request=invalid&csrf=invalid&decision=allow", media="application/x-www-form-urlencoded")
+                add(endpoint, "Signed-in consent rejects the wrong CSRF proof", 403,
+                    headers=COOKIE, body=body, media="application/x-www-form-urlencoded", seq=55)
+            elif path == "/oauth/token":
+                for label, body, error in [
+                    ("Unsupported grant has an OAuth error", "grant_type=client_credentials", "unsupported_grant_type"),
+                    ("Code exchange requires its proof", "grant_type=authorization_code", "invalid_request"),
+                    ("Foreign refresh credential cannot issue tokens", "grant_type=refresh_token&refresh_token=unknown&client_id=https://client.example/metadata.json", "invalid_grant"),
+                ]:
+                    add(endpoint, label, 400, body=body, media="application/x-www-form-urlencoded",
+                        checks='expect(res.getBody().error).to.equal(' + json.dumps(error) + ');expect(res.getBody().error_description).to.be.a("string").that.is.not.empty;expect(res.getBody()).not.to.have.property("access_token");expect(res.getHeader("cache-control")).to.equal("no-store");')
+            elif path == "/oauth/revoke":
+                for label, token in [
+                    ("Foreign credential revocation is idempotent", "unknown"),
+                    ("Unknown MCP access revocation is idempotent", "aidash_mcp_unknown"),
+                    ("Unknown MCP refresh revocation is idempotent", "aidash_mcpr_unknown"),
+                ]:
+                    add(endpoint, label, 200, body="token=" + token,
+                        media="application/x-www-form-urlencoded", checks='expect(res.getBody()).to.equal("");')
+            elif method == "GET":
+                add(endpoint, "Anonymous callers cannot list MCP clients", 401)
+                add(endpoint, "Subject Credential cannot list browser MCP clients", 401, headers=SUBJECT)
+                add(endpoint, "Signed-in person starts with no MCP clients", 200,
+                    headers=COOKIE, seq=55,
+                    checks='expect(res.getBody()).to.eql([]);expect(res.getHeader("cache-control")).to.equal("no-store");')
+            else:
+                add(endpoint, "Anonymous callers cannot revoke MCP clients", 401)
+                add(endpoint, "Signed-in client revocation requires CSRF", 403,
+                    headers={"Cookie": "{{session_cookie}}", "Origin": "{{browser_origin}}"}, seq=56)
+                add(endpoint, "Unknown client revocation is not found", 404,
+                    headers=COOKIE, seq=57, checks='expect(res.getBody()).to.eql({error:"MCP client not found"});')
+            continue
         if path.startswith("/auth/desktop/"):
             if path == "/auth/desktop/start":
                 for label, body in [
