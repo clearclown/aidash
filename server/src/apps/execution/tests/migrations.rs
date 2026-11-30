@@ -204,6 +204,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0182_unpin_live_previews"),
 	("execution", "0183_detach_run_area_bindings"),
 	("execution", "0184_retire_area_holds"),
+	("execution", "0185_tus_uploads"),
+	("execution", "0186_tus_upload_model_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -301,6 +303,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0182_unpin_live_previews"),
 	("execution", "0183_detach_run_area_bindings"),
 	("execution", "0184_retire_area_holds"),
+	("execution", "0185_tus_uploads"),
+	("execution", "0186_tus_upload_model_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -350,6 +354,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0182_unpin_live_previews"),
 	("execution", "0183_detach_run_area_bindings"),
 	("execution", "0184_retire_area_holds"),
+	("execution", "0185_tus_uploads"),
+	("execution", "0186_tus_upload_model_state"),
 	("workspaces", "0072_node_scratch_spaces"),
 	("workspaces", "0073_default_scratch_index"),
 	("workspaces", "0074_thread_scratch_wipes"),
@@ -507,7 +513,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0094_thread_target_kind_state"]);
 	assert_eq!(head("identity"), ["0123_goal_judge_model"]);
-	assert_eq!(head("execution"), ["0184_retire_area_holds"]);
+	assert_eq!(head("execution"), ["0186_tus_upload_model_state"]);
 	assert_eq!(head("knowledge"), ["0065_drive_index_files_state"]);
 	assert_eq!(head("workspaces"), ["0074_thread_scratch_wipes"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
@@ -521,7 +527,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		145
+		146
 	);
 	let tables = migrations
 		.iter()
@@ -807,7 +813,10 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("execution".to_owned(), "0184_retire_area_holds".to_owned())]
+		vec![(
+			"execution".to_owned(),
+			"0186_tus_upload_model_state".to_owned()
+		)]
 	);
 	assert!(generated.operations.is_empty());
 }
@@ -919,6 +928,8 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0182_unpin_live_previews"),
 			("execution", "0183_detach_run_area_bindings"),
 			("execution", "0184_retire_area_holds"),
+			("execution", "0185_tus_uploads"),
+			("execution", "0186_tus_upload_model_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -1463,7 +1474,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		145
+		146
 	);
 }
 
@@ -2748,6 +2759,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0182_unpin_live_previews"),
 			("execution", "0183_detach_run_area_bindings"),
 			("execution", "0184_retire_area_holds"),
+			("execution", "0185_tus_uploads"),
+			("execution", "0186_tus_upload_model_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -5485,6 +5498,8 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0182_unpin_live_previews"),
 	("execution", "0183_detach_run_area_bindings"),
 	("execution", "0184_retire_area_holds"),
+	("execution", "0185_tus_uploads"),
+	("execution", "0186_tus_upload_model_state"),
 ];
 
 struct SourceLifetimeMigration {
@@ -6070,6 +6085,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0182_unpin_live_previews"),
 			("execution", "0183_detach_run_area_bindings"),
 			("execution", "0184_retire_area_holds"),
+			("execution", "0185_tus_uploads"),
+			("execution", "0186_tus_upload_model_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6191,6 +6208,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0182_unpin_live_previews"),
 			("execution", "0183_detach_run_area_bindings"),
 			("execution", "0184_retire_area_holds"),
+			("execution", "0185_tus_uploads"),
+			("execution", "0186_tus_upload_model_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6320,6 +6339,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0182_unpin_live_previews"),
 			("execution", "0183_detach_run_area_bindings"),
 			("execution", "0184_retire_area_holds"),
+			("execution", "0185_tus_uploads"),
+			("execution", "0186_tus_upload_model_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6795,7 +6816,11 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
             .bind(Uuid::new_v4()).bind(kind).execute(&pool).await.unwrap();
 	}
 	fixture
-		.migrate_excluding(&[("execution", "0184_retire_area_holds")])
+		.migrate_excluding(&[
+			("execution", "0184_retire_area_holds"),
+			("execution", "0185_tus_uploads"),
+			("execution", "0186_tus_upload_model_state"),
+		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
 		.fetch_all(&pool)
@@ -6880,6 +6905,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0182_unpin_live_previews"),
 			("execution", "0183_detach_run_area_bindings"),
 			("execution", "0184_retire_area_holds"),
+			("execution", "0185_tus_uploads"),
+			("execution", "0186_tus_upload_model_state"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -6955,6 +6982,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0182_unpin_live_previews"),
 			("execution", "0183_detach_run_area_bindings"),
 			("execution", "0184_retire_area_holds"),
+			("execution", "0185_tus_uploads"),
+			("execution", "0186_tus_upload_model_state"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -7022,6 +7051,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0182_unpin_live_previews"),
 			("execution", "0183_detach_run_area_bindings"),
 			("execution", "0184_retire_area_holds"),
+			("execution", "0185_tus_uploads"),
+			("execution", "0186_tus_upload_model_state"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -7209,6 +7240,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0182_unpin_live_previews"),
 			("execution", "0183_detach_run_area_bindings"),
 			("execution", "0184_retire_area_holds"),
+			("execution", "0185_tus_uploads"),
+			("execution", "0186_tus_upload_model_state"),
 		])
 		.await;
 
@@ -7297,6 +7330,8 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0182_unpin_live_previews"),
 			("execution", "0183_detach_run_area_bindings"),
 			("execution", "0184_retire_area_holds"),
+			("execution", "0185_tus_uploads"),
+			("execution", "0186_tus_upload_model_state"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -7744,6 +7779,8 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0182_unpin_live_previews"),
 			("execution", "0183_detach_run_area_bindings"),
 			("execution", "0184_retire_area_holds"),
+			("execution", "0185_tus_uploads"),
+			("execution", "0186_tus_upload_model_state"),
 		])
 		.await;
 	let tenant = "call-owner";

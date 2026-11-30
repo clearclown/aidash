@@ -3,18 +3,6 @@ use async_trait::async_trait;
 use serde_json::json;
 use std::sync::Mutex;
 
-#[test]
-fn a_path_a_source_would_refuse_is_not_reported_as_added() {
-	assert_eq!(
-		prepare_batch_file("plan/api.md.extracted.txt", "aGk="),
-		Err("INVALID_PATH")
-	);
-	assert_eq!(
-		prepare_batch_file("plan/api.md", "aGk="),
-		Ok(b"hi".to_vec())
-	);
-}
-
 struct Receipts {
 	rows: Vec<(Uuid, Value)>,
 	acknowledged: Mutex<Vec<Uuid>>,
@@ -70,6 +58,12 @@ struct One {
 	granted: &'static [&'static str],
 	record: Record,
 	updated: Option<Record>,
+	/// The finished upload `uploaded` answers with.
+	upload: Option<crate::ports::uploads::UploadedFile>,
+	/// The subject's Reference with the same content, if any.
+	existing: Option<Record>,
+	/// Claims recorded on the upload, and whether its bytes were adopted.
+	claims: Vec<(Value, bool)>,
 }
 impl One {
 	fn new(principal: &'static str, granted: &'static [&'static str]) -> Self {
@@ -88,7 +82,23 @@ impl One {
 				expires_at: None,
 			},
 			updated: None,
+			upload: None,
+			existing: None,
+			claims: Vec::new(),
 		}
+	}
+	fn uploading(prefix: &[u8], media_type: &str) -> Self {
+		let mut scope = Self::new("alice", &["reference.read"]);
+		scope.upload = Some(crate::ports::uploads::UploadedFile {
+			id: Uuid::from_u128(9),
+			filename: "plan.pdf".into(),
+			media_type: media_type.into(),
+			size: 182 * 1024 * 1024,
+			digest: "d".repeat(64),
+			prefix: prefix.to_vec(),
+			claim: None,
+		});
+		scope
 	}
 }
 #[async_trait]
@@ -97,10 +107,14 @@ impl ReferenceScope for One {
 		self.principal
 	}
 	fn identity(&self) -> Value {
-		unreachable!()
+		json!({"subject": self.principal})
 	}
 	fn limits(&self) -> Result<crate::ports::capabilities::references::Limits> {
-		unreachable!()
+		Ok(crate::ports::capabilities::references::Limits {
+			admission: true,
+			staging_seconds: 0,
+			runner_image: None,
+		})
 	}
 	async fn load(&mut self, _: Uuid) -> Result<Record> {
 		Ok(self.record.clone())
@@ -109,7 +123,7 @@ impl ReferenceScope for One {
 		Ok(vec![self.record.clone()])
 	}
 	async fn find_existing(&mut self, _: &str) -> Result<Option<Record>> {
-		unreachable!()
+		Ok(self.existing.clone())
 	}
 	async fn require(&mut self, _: Uuid, owner: &str, action: &str) -> Result<()> {
 		assert_eq!(owner, "alice", "the policy sees who uploaded the file");
@@ -120,22 +134,40 @@ impl ReferenceScope for One {
 		}
 	}
 	async fn require_upload(&mut self) -> Result<()> {
-		unreachable!()
+		Ok(())
 	}
-	async fn cached(&mut self, _: Uuid, _: &str) -> Result<Option<Value>> {
-		unreachable!()
+	async fn uploaded(&mut self, upload: Uuid) -> Result<crate::ports::uploads::UploadedFile> {
+		self.upload
+			.clone()
+			.filter(|file| file.id == upload)
+			.ok_or_else(|| Error::NotFound("upload unavailable".into()))
 	}
-	async fn cache(&mut self, _: Uuid, _: &str, _: &Value) -> Result<()> {
-		unreachable!()
+	async fn claim_upload(&mut self, _: Uuid, claim: &Value) -> Result<()> {
+		self.claims.push((claim.clone(), false));
+		Ok(())
+	}
+	async fn adopt_upload(&mut self, _: Uuid, claim: &Value) -> Result<(Uuid, String)> {
+		self.claims.push((claim.clone(), true));
+		Ok((Uuid::from_u128(11), "d".repeat(64)))
 	}
 	async fn insert(
 		&mut self,
-		_: Uuid,
-		_: &str,
-		_: Value,
-		_: Option<chrono::DateTime<Utc>>,
+		id: Uuid,
+		state: &str,
+		data: Value,
+		expires_at: Option<chrono::DateTime<Utc>>,
 	) -> Result<Record> {
-		unreachable!()
+		Ok(Record {
+			id,
+			tenant: "acme".into(),
+			owner: self.principal.into(),
+			area_id: None,
+			kind: "reference".into(),
+			state: state.into(),
+			revision: 1,
+			data,
+			expires_at,
+		})
 	}
 	async fn update(&mut self, record: &mut Record) -> Result<()> {
 		self.updated = Some(record.clone());
@@ -147,8 +179,9 @@ impl ReferenceScope for One {
 	async fn read(&mut self, _: &FileEntry) -> Result<Vec<u8>> {
 		unreachable!()
 	}
-	async fn read_chunk(&mut self, _: &FileEntry, _: u64) -> Result<Vec<u8>> {
-		unreachable!()
+	async fn read_chunk(&mut self, file: &FileEntry, offset: u64) -> Result<Vec<u8>> {
+		// The rest of an uploaded text file: ASCII, in parts of at most 4 MiB.
+		Ok(vec![b' '; file.size.saturating_sub(offset).min(4 << 20) as usize])
 	}
 	async fn begin_object(&mut self, _: &str, _: u64) -> Result<()> {
 		unreachable!()
@@ -227,4 +260,96 @@ async fn the_revocation_view_needs_reference_delete_and_names_the_revision() {
 	let mut refused = One::new("bob", &["reference.read"]);
 	let refused = revocation(&mut refused, Uuid::from_u128(7)).await;
 	assert!(matches!(refused, Err(Error::NotFound(_))), "{refused:?}");
+}
+
+fn from(path: Option<&str>) -> FromUpload {
+	FromUpload {
+		upload_id: Uuid::from_u128(9),
+		path: path.map(str::to_owned),
+	}
+}
+
+/// ADR 0168: a 182 MB book becomes a Reference file without a cap on its size,
+/// and its type is judged by its first bytes, not by reading it whole.
+#[tokio::test]
+async fn a_finished_upload_becomes_a_reference_whose_bytes_are_adopted_once() {
+	// Arrange
+	let mut scope = One::uploading(b"%PDF-1.7 ...", "application/octet-stream");
+	// Act
+	let added = from_upload(&mut scope, from(Some("books/plan.pdf")))
+		.await
+		.unwrap();
+	// Assert
+	assert!(!added.reused);
+	assert_eq!(added.reference.state, "extracting");
+	assert_eq!(added.reference.media_type, "application/pdf");
+	assert_eq!(added.reference.size, 182 * 1024 * 1024);
+	assert_eq!(added.attachment.path, "books/plan.pdf");
+	assert_eq!(added.attachment.reference_id, added.reference.reference_id);
+	assert_eq!(
+		scope.claims,
+		[(
+			json!({"reference_id": added.reference.reference_id, "reused": false}),
+			true
+		)]
+	);
+	let original = &scope.updated.unwrap().data["original"];
+	assert_eq!(original["file_id"], json!(Uuid::from_u128(11)));
+}
+
+#[tokio::test]
+async fn a_text_upload_is_ready_at_once_and_defaults_its_path_to_the_file_name() {
+	let mut scope = One::uploading("# 計画\n".as_bytes(), "text/plain");
+	let added = from_upload(&mut scope, from(None)).await.unwrap();
+	assert_eq!(added.reference.state, "ready");
+	assert_eq!(added.reference.extraction_state.as_deref(), Some("ready"));
+	assert_eq!(added.attachment.path, "plan.pdf");
+}
+
+#[tokio::test]
+async fn the_same_content_returns_the_existing_reference_without_storing_it_again() {
+	let mut scope = One::uploading(b"%PDF-1.7", "application/pdf");
+	let mut existing = scope.record.clone();
+	existing.id = Uuid::from_u128(21);
+	existing.data = json!({"input": {"idempotency_key": Uuid::nil(), "name": "old.pdf",
+		"media_type": "application/pdf", "size": 1, "digest": "d".repeat(64)},
+		"uploaded_bytes": 1});
+	scope.existing = Some(existing);
+	let added = from_upload(&mut scope, from(Some("plan.pdf")))
+		.await
+		.unwrap();
+	assert!(added.reused);
+	assert_eq!(added.reference.reference_id, Uuid::from_u128(21));
+	assert_eq!(
+		scope.claims,
+		[(
+			json!({"reference_id": Uuid::from_u128(21), "reused": true}),
+			false
+		)]
+	);
+}
+
+#[tokio::test]
+async fn taking_a_claimed_upload_again_answers_with_its_reference() {
+	let mut scope = One::uploading(b"%PDF-1.7", "application/pdf");
+	scope.record.data = json!({"input": {"idempotency_key": Uuid::nil(), "name": "plan.pdf",
+		"media_type": "application/pdf", "size": 1, "digest": "d".repeat(64)},
+		"uploaded_bytes": 1});
+	scope.upload.as_mut().unwrap().claim =
+		Some(json!({"reference_id": scope.record.id, "reused": false}));
+	let added = from_upload(&mut scope, from(None)).await.unwrap();
+	assert_eq!(added.reference.reference_id, scope.record.id);
+	assert!(scope.claims.is_empty(), "a replay records nothing new");
+
+	scope.upload.as_mut().unwrap().claim = Some(json!({"attachment_id": Uuid::nil()}));
+	let other = from_upload(&mut scope, from(None)).await;
+	assert!(matches!(other, Err(Error::Conflict(code)) if code == "UPLOAD_CLAIMED"));
+}
+
+#[tokio::test]
+async fn a_path_a_source_would_refuse_is_refused_before_the_upload_is_taken() {
+	let mut scope = One::uploading(b"notes", "text/plain");
+	let refused = from_upload(&mut scope, from(Some("plan/api.md.extracted.txt"))).await;
+	assert!(matches!(refused, Err(Error::Invalid(code)) if code == "INVALID_PATH"));
+	assert!(scope.claims.is_empty());
 }

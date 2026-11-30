@@ -1,3 +1,4 @@
+import { uploadFile } from "../uploads";
 import { ProviderToolActivity } from "../provider-tools";
 import { SafetyStopPanel } from "./safety-stop";
 import { ElicitationForm, elicitationMessage } from "./elicitation";
@@ -784,11 +785,8 @@ function RunPanel({
                   if (!uploaded) {
                     setUploading(true);
                     uploaded = (
-                      await channelAttachmentUpload(run.thread_id, entry.file, {
-                        filename: entry.file.name,
-                        media_type:
-                          entry.file.type || "application/octet-stream",
-                        idempotency_key: entry.key,
+                      await channelAttachmentUpload(run.thread_id, {
+                        upload_id: await uploadFile(entry.file),
                       })
                     ).id;
                     setFiles((current) =>

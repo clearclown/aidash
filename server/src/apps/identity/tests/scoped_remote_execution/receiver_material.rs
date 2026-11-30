@@ -1,7 +1,6 @@
 //! Receiver material is pinned and read under the live authority of a Remote Grant.
 use super::*;
 use aidash_domain::federation::tool_lists::DEFAULT_TOOLS;
-use base64::{Engine, engine::general_purpose::STANDARD};
 
 fn registration_path(peer: &Federation) -> String {
 	let node = aidash_domain::nodes::NodeName::derived("acme");
@@ -28,21 +27,24 @@ async fn add_files(
 	token: &str,
 	files: &[(&str, &str)],
 ) -> Vec<(Value, Uuid)> {
-	let input: Vec<_> = files
-		.iter()
-		.map(|(path, text)| json!({"path":path,"data":STANDARD.encode(text)}))
-		.collect();
-	let (status, added) = request(
-		app,
-		token,
-		"POST",
-		"/api/references/batch",
-		json!({"files":input}),
-	)
-	.await;
-	assert_eq!(status, 200, "{added}");
+	// Each file arrives through a resumable upload (ADR 0168).
+	let mut added = Vec::new();
+	for (path, text) in files {
+		let name = path.rsplit('/').next().unwrap();
+		let upload_id = common::tus_upload(app, token, name, "text/plain", text.as_bytes()).await;
+		let (status, body) = request(
+			app,
+			token,
+			"POST",
+			"/api/references",
+			json!({"upload_id": upload_id, "path": path}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+		added.push(body["attachment"].clone());
+	}
 	let mut references = vec![];
-	for attachment in added["references"].as_array().unwrap() {
+	for attachment in &added {
 		let id: Uuid = serde_json::from_value(attachment["reference_id"].clone()).unwrap();
 		let file: Uuid = sqlx::query_scalar(
 			"SELECT (data->'original'->>'file_id')::uuid FROM core_records WHERE id = $1 AND kind = 'reference'",

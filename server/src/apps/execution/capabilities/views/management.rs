@@ -416,62 +416,17 @@ pub async fn python_cancel(
 	crate::http::json(api::python_cancel(service.runtime.clone(), actor, id, input).await)
 }
 
-#[post("/api/references/batch", name = "!reference_batch", auth = "protected")]
-pub async fn reference_batch(
+/// Make a finished upload (`POST /api/uploads`, tus 1.0) a Reference file.
+#[post("/api/references", name = "!reference_create", auth = "protected")]
+pub async fn reference_create(
 	#[inject] service: Depends<CapabilitiesManagement>,
 	#[inject] actor: Actor,
-	Json(input): Json<crate::capabilities::references::Batch>,
+	Json(input): Json<crate::capabilities::references::FromUpload>,
 ) -> ViewResult<Response> {
 	if let Err(error) = crate::http::validate(&input) {
 		return Ok(error.http_response());
 	}
-	crate::http::json(api::reference_batch(service.runtime.clone(), actor, input).await)
-}
-
-#[post(
-	"/api/references/uploads",
-	name = "!reference_upload",
-	auth = "protected"
-)]
-pub async fn reference_upload(
-	#[inject] service: Depends<CapabilitiesManagement>,
-	#[inject] actor: Actor,
-	Json(input): Json<crate::capabilities::references::Upload>,
-) -> ViewResult<Response> {
-	if let Err(error) = crate::http::validate(&input) {
-		return Ok(error.http_response());
-	}
-	crate::http::json(api::reference_upload(service.runtime.clone(), actor, input).await)
-}
-
-#[post(
-	"/api/references/{id}/chunks",
-	name = "!reference_chunk",
-	auth = "protected"
-)]
-pub async fn reference_chunk(
-	#[inject] service: Depends<CapabilitiesManagement>,
-	#[inject] actor: Actor,
-	Path(id): Path<Uuid>,
-	Json(input): Json<crate::capabilities::references::Chunk>,
-) -> ViewResult<Response> {
-	if let Err(error) = crate::http::validate(&input) {
-		return Ok(error.http_response());
-	}
-	crate::http::json(api::reference_chunk(service.runtime.clone(), actor, id, input).await)
-}
-
-#[post(
-	"/api/references/{id}/commit",
-	name = "!reference_commit",
-	auth = "protected"
-)]
-pub async fn reference_commit(
-	#[inject] service: Depends<CapabilitiesManagement>,
-	#[inject] actor: Actor,
-	Path(id): Path<Uuid>,
-) -> ViewResult<Response> {
-	crate::http::json(api::reference_commit(service.runtime.clone(), actor, id).await)
+	crate::http::json(api::reference_create(service.runtime.clone(), actor, input).await)
 }
 
 #[get(

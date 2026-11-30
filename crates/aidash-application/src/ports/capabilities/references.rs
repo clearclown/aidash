@@ -25,8 +25,13 @@ pub trait ReferenceScope: Send {
 	async fn find_existing(&mut self, digest: &str) -> Result<Option<Record>>;
 	async fn require(&mut self, id: Uuid, owner: &str, action: &str) -> Result<()>;
 	async fn require_upload(&mut self) -> Result<()>;
-	async fn cached(&mut self, key: Uuid, digest: &str) -> Result<Option<Value>>;
-	async fn cache(&mut self, key: Uuid, digest: &str, value: &Value) -> Result<()>;
+	/// This subject's finished upload, assembled and verified.
+	async fn uploaded(&mut self, upload: Uuid) -> Result<crate::ports::uploads::UploadedFile>;
+	/// Records that a Reference took this upload without storing its bytes again.
+	async fn claim_upload(&mut self, upload: Uuid, claim: &Value) -> Result<()>;
+	/// Makes the upload's bytes a Reference original and records the claim in
+	/// the same transaction. Returns the original's object id and digest.
+	async fn adopt_upload(&mut self, upload: Uuid, claim: &Value) -> Result<(Uuid, String)>;
 	async fn insert(
 		&mut self,
 		id: Uuid,

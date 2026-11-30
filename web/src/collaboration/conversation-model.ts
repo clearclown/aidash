@@ -50,7 +50,6 @@ export function submissionFor(
   };
 }
 
-export const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 export const MAX_ATTACHMENTS = 8;
 export function attachmentWarningText(
   mediaType: string,
@@ -108,7 +107,6 @@ export function validAttachments(
       (file) =>
         file.name.length > 0 &&
         file.size > 0 &&
-        file.size <= MAX_ATTACHMENT_BYTES &&
         new TextEncoder().encode(file.name).length <= 255 &&
         file.name !== "." &&
         file.name !== ".." &&

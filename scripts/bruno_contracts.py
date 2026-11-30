@@ -922,8 +922,7 @@ def render():
                 uri += "?path=bruno-missing-file.txt"
             valid_body = {
                 "drive-update": {"action": "close", "closed": True},
-                "drive-upload-start": {"path": "bruno.txt", "size": 0, "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "idempotency_key": "00000000-0000-0000-0000-000000000001", "base_version": "new", "index": True},
-                "drive-upload-part": {"offset": 0, "data": "YnJ1bm8="},
+                "drive-upload": {"upload_id": MISSING, "path": "bruno.txt", "base_version": "new", "index": True},
             }.get(name)
             body = json.dumps(valid_body) if valid_body is not None else None
             add(endpoint, "Anonymous request is rejected", 401, path=uri, body=body)
@@ -932,12 +931,48 @@ def render():
             if name == "drive-browse":
                 add(endpoint, "Tenant member can browse an open Drive", 200, path=uri,
                     headers=SUBJECT, checks='expect(res.getBody().files).to.be.an("array");expect(res.getBody().drive.node).to.equal(bru.getEnvVar("tenant_node"));')
-            elif name in {"drive-download", "drive-upload-part", "drive-upload-commit"}:
+            elif name in {"drive-download", "drive-upload"}:
                 add(endpoint, "Unknown file or upload returns not found", 404, path=uri,
                     headers=SUBJECT, body=body)
             else:
                 add(endpoint, "Mutation requires its typed Drive input", 422, path=uri,
                     headers=SUBJECT, body="{}")
+            continue
+        if path.startswith("/api/uploads"):
+            # Resumable uploads speak tus 1.0 (ADR 0168): every request but
+            # OPTIONS names the version, and an upload is its starter's alone.
+            tus = {"Tus-Resumable": "1.0.0"}
+            name = route["name"]
+            if method == "OPTIONS":
+                discovery = ('expect(res.getHeader("tus-version")).to.equal("1.0.0");'
+                             'expect(res.getHeader("tus-extension")).to.equal("creation,termination,expiration");'
+                             'expect(res.getHeader("tus-max-size")).to.equal(undefined);')
+                add(endpoint, "Discovery names the protocol without a credential", 204,
+                    checks=discovery)
+                add(endpoint, "A Subject sees the same protocol", 204, headers=SUBJECT,
+                    checks=discovery)
+                add(endpoint, "A Deployment Administrator sees the same protocol", 204,
+                    headers=DEPLOYMENT_ADMINISTRATOR, checks=discovery)
+                continue
+            add(endpoint, "Anonymous request is rejected", 401, headers=tus,
+                immutable=method != "GET")
+            add(endpoint, "A client of another tus version is refused", 412,
+                headers=SUBJECT, immutable=True)
+            if name == "upload-create":
+                add(endpoint, "Creation requires Upload-Length", 400,
+                    headers={**SUBJECT, **tus}, immutable=True)
+                add(endpoint, "Creation requires the file's name and SHA-256", 400,
+                    headers={**SUBJECT, **tus, "Upload-Length": "5"}, immutable=True)
+            elif name == "upload-append":
+                add(endpoint, "A part says it carries offset bytes", 415,
+                    headers={**SUBJECT, **tus, "Upload-Offset": "0"}, body="bruno",
+                    media="text/plain", immutable=True)
+                add(endpoint, "Someone else's or an unknown upload is not found", 404,
+                    headers={**SUBJECT, **tus, "Upload-Offset": "0"}, body="bruno",
+                    media="application/offset+octet-stream", immutable=True)
+            else:
+                add(endpoint, "Someone else's or an unknown upload is not found", 404,
+                    headers={**SUBJECT, **tus}, immutable=True)
             continue
         if endpoint == "POST /hooks/duties/{trigger}":
             # A webhook authenticates by the HMAC signature of its body, not a
@@ -1484,16 +1519,6 @@ def render():
                 headers={"Authorization": "Bearer invalid"},
                 immutable=True,
             )
-            if path == "/api/threads/{id}/attachments":
-                add(
-                    endpoint,
-                    "Attachment upload requires its typed query",
-                    400,
-                    headers=actor,
-                    body="bruno",
-                    media="application/octet-stream",
-                    immutable=True,
-                )
             continue
         if route["source"] in {
             "server/src/apps/registry/views/management.rs",

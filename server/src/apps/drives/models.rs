@@ -91,42 +91,6 @@ pub struct DriveTrashRow {
 	pub expires_at: DateTime<Utc>,
 }
 
-#[model(app_label = "execution", table_name = "drive_uploads")]
-#[derive(Serialize, Deserialize)]
-pub struct DriveUploadsRow {
-	#[field(primary_key = true)]
-	pub id: Uuid,
-	#[field(field_type = "text")]
-	pub tenant: String,
-	#[field]
-	pub drive_id: Uuid,
-	#[field(field_type = "text")]
-	pub author: String,
-	#[field]
-	pub spec: Json<Value>,
-	#[field]
-	pub expires_at: DateTime<Utc>,
-	#[field(null = true)]
-	pub published_version: Option<i64>,
-}
-
-#[model(app_label = "execution", table_name = "drive_upload_parts")]
-#[derive(Serialize, Deserialize)]
-pub struct DriveUploadPartsRow {
-	#[field(primary_key = true)]
-	pub id: Uuid,
-	#[field(field_type = "text")]
-	pub tenant: String,
-	#[field]
-	pub upload_id: Uuid,
-	#[field]
-	pub number: i64,
-	#[field(field_type = "text")]
-	pub digest: String,
-	#[field]
-	pub size: i64,
-}
-
 #[model(app_label = "execution", table_name = "drive_jobs")]
 #[derive(Serialize, Deserialize)]
 pub struct DriveJobsRow {

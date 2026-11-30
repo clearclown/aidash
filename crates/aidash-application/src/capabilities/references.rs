@@ -1,7 +1,7 @@
 //! Upload, immutable mounts, parser dispatch and receipt recovery share current authority.
 use crate::{
 	Error, Result,
-	capabilities::{extraction, multipart},
+	capabilities::extraction,
 	ports::capabilities::references::{ReferenceRepository, ReferenceScope},
 };
 use aidash_domain::{
@@ -12,15 +12,14 @@ use aidash_domain::{
 		references::{
 			EXTRACTION_SUFFIX, REFERENCE_SET_ROOT,
 			lifecycle::{
-				self, BatchFile, BatchOutcome, BatchResult, Chunk, Readability, Reference, Upload,
-				finish_extraction,
+				self, Added, FromUpload, Readability, Reference, Upload, finish_extraction,
 			},
 		},
 	},
 	registry::AgentConfig,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
 /// Loads a Reference record. Only a write needs the row exclusively. A read
@@ -77,131 +76,99 @@ pub async fn revocation(scope: &mut dyn ReferenceScope, id: Uuid) -> Result<Reco
 pub async fn inspect(scope: &mut dyn ReferenceScope, id: Uuid) -> Result<Reference> {
 	Ok(lifecycle::view(&get(scope, id, "reference.read").await?)?)
 }
-pub async fn start(scope: &mut dyn ReferenceScope, input: Upload) -> Result<Reference> {
-	let limits = scope.limits()?;
-	if !limits.admission {
+/// Make a finished upload (tus 1.0, ADR 0168) a Reference file. The upload's
+/// bytes become the original as they are, without a second copy; a subject's
+/// file with the same content is returned instead of a duplicate. Taking the
+/// same upload again answers with the Reference it became.
+pub async fn from_upload(scope: &mut dyn ReferenceScope, input: FromUpload) -> Result<Added> {
+	if !scope.limits()?.admission {
 		return Err(Error::Conflict("CAPABILITIES_DISABLED".into()));
 	}
-	lifecycle::validate_upload(&input)?;
 	scope.require_upload().await?;
-	let digest = aidash_domain::registry::rules::digest(&json!(["reference_upload", input]));
-	if let Some(previous) = scope.cached(input.idempotency_key, &digest).await? {
-		return inspect(
-			scope,
-			serde_json::from_value(previous["reference_id"].clone())?,
-		)
-		.await;
+	let file = scope.uploaded(input.upload_id).await?;
+	let path = input.path.unwrap_or_else(|| file.filename.clone());
+	// The Source refuses a path its extraction could collide with, so refuse it
+	// here rather than add a file that no Source can bind.
+	if !aidash_domain::capabilities::references::valid_path(&path) {
+		return Err(Error::Invalid("INVALID_PATH".into()));
 	}
+	let added = |reference: Reference, reused: bool| Added {
+		attachment: ReferenceAttachment {
+			reference_id: reference.reference_id,
+			digest: reference.digest.clone(),
+			path: path.clone(),
+		},
+		reference,
+		reused,
+	};
+	if let Some(claim) = &file.claim {
+		let id = serde_json::from_value::<Uuid>(claim["reference_id"].clone())
+			.map_err(|_| Error::Conflict("UPLOAD_CLAIMED".into()))?;
+		let reused = claim["reused"] == true;
+		return Ok(added(inspect(scope, id).await?, reused));
+	}
+	if let Some(existing) = scope.find_existing(&file.digest).await? {
+		scope
+			.claim_upload(
+				file.id,
+				&json!({"reference_id": existing.id, "reused": true}),
+			)
+			.await?;
+		return Ok(added(lifecycle::view(&existing)?, true));
+	}
+	let media_type = if lifecycle::is_reference_media_type(&file.media_type) {
+		file.media_type.clone()
+	} else {
+		lifecycle::sniffed_media_type(&file.prefix).to_owned()
+	};
+	let upload = Upload {
+		idempotency_key: file.id,
+		name: file.filename.clone(),
+		media_type,
+		size: file.size,
+		digest: file.digest.clone(),
+	};
+	lifecycle::validate_upload(&upload)?;
 	let id = Uuid::new_v4();
-	let record = scope
+	let (file_id, digest) = scope
+		.adopt_upload(file.id, &json!({"reference_id": id, "reused": false}))
+		.await?;
+	let mut record = scope
 		.insert(
 			id,
 			"uploading",
-			json!({"input":input,"identity":scope.identity(),"chunks":[],"uploaded_bytes":0}),
-			Some(Utc::now() + Duration::seconds(limits.staging_seconds as i64)),
+			json!({"input":upload,"identity":scope.identity(),"uploaded_bytes":upload.size}),
+			None,
 		)
 		.await?;
-	scope
-		.cache(input.idempotency_key, &digest, &json!({"reference_id":id}))
-		.await?;
-	Ok(lifecycle::view(&record)?)
-}
-pub async fn chunk(scope: &mut dyn ReferenceScope, id: Uuid, input: Chunk) -> Result<Reference> {
-	let mut record = get(scope, id, "reference.upload").await?;
-	if record.state != "uploading" || record.expires_at.is_some_and(|t| t <= Utc::now()) {
-		return Err(Error::Conflict("UPLOAD_UNAVAILABLE".into()));
-	}
-	let maximum = record.data["input"]["size"]
-		.as_u64()
-		.ok_or(Error::Forbidden)?;
-	let chunks = record.data["chunks"]
-		.as_array_mut()
-		.ok_or(Error::Forbidden)?;
-	let end: u64 = chunks
-		.iter()
-		.map(|c| c["file"]["size"].as_u64().unwrap_or(0))
-		.sum();
-	let previous = chunks
-		.iter()
-		.find(|c| c["offset"] == input.offset)
-		.map(|old| {
-			(
-				old["file"]["digest"].as_str().unwrap_or_default(),
-				old["file"]["size"].as_u64().unwrap_or_default(),
-			)
-		});
-	let Some(bytes) = multipart::next_chunk(&input, maximum, end, previous)? else {
-		return Ok(lifecycle::view(&record)?);
-	};
-	let (file_id, digest) = scope.put("reference_staging", &bytes).await?;
-	let file = FileEntry {
-		file_id,
-		path: format!("chunk-{end}"),
-		digest,
-		size: bytes.len() as u64,
-		media_type: "application/octet-stream".into(),
-		scope: FileScope::References,
-		provenance: json!({"kind":"reference","id":id}),
-	};
-	chunks.push(json!({"offset":end,"file":file}));
-	record.data["uploaded_bytes"] = json!(end + bytes.len() as u64);
-	scope.update(&mut record).await?;
-	Ok(lifecycle::view(&record)?)
-}
-
-struct ReferenceAssembly<'a>(&'a mut dyn ReferenceScope);
-
-#[async_trait::async_trait]
-impl multipart::Assembly for ReferenceAssembly<'_> {
-	type Part = FileEntry;
-
-	async fn read_part(&mut self, part: Self::Part) -> Result<Vec<u8>> {
-		self.0.read(&part).await
-	}
-	async fn append(&mut self, bytes: &[u8]) -> Result<()> {
-		self.0.write_original(bytes).await
-	}
-}
-
-pub async fn commit(scope: &mut dyn ReferenceScope, id: Uuid) -> Result<Reference> {
-	let mut record = get(scope, id, "reference.upload").await?;
-	if record.state != "uploading" {
-		return Ok(lifecycle::view(&record)?);
-	}
-	let input: Upload = serde_json::from_value(record.data["input"].clone())?;
-	if record.data["uploaded_bytes"] != input.size
-		|| record.expires_at.is_some_and(|t| t <= Utc::now())
-	{
-		return Err(Error::Conflict("UPLOAD_INCOMPLETE_OR_EXPIRED".into()));
-	}
-	scope.begin_original(input.size).await?;
-	let parts = record.data["chunks"]
-		.as_array()
-		.ok_or(Error::Forbidden)?
-		.iter()
-		.map(|chunk| serde_json::from_value(chunk["file"].clone()))
-		.collect::<serde_json::Result<Vec<_>>>()?;
-	multipart::assemble(&mut ReferenceAssembly(scope), parts).await?;
-	let (file_id, digest) = scope.finish_original(&input.digest).await?;
 	let original = FileEntry {
 		file_id,
-		path: input.name,
+		path: upload.name,
 		digest,
-		size: input.size,
-		media_type: input.media_type,
+		size: upload.size,
+		media_type: upload.media_type,
 		scope: FileScope::References,
 		provenance: json!({"kind":"reference","id":id}),
 	};
-	let readability = classify(scope, &original).await?;
+	let readability = classify(scope, &original, &file.prefix).await?;
 	settle(&mut record, &original, readability);
 	scope.update(&mut record).await?;
-	Ok(lifecycle::view(&record)?)
+	Ok(added(lifecycle::view(&record)?, false))
 }
 /// How the original is read, decided from its parts: a book is never held
-/// whole to look at its first bytes (#1168).
-async fn classify(scope: &mut dyn ReferenceScope, original: &FileEntry) -> Result<Readability> {
+/// whole to look at its first bytes (#1168). `known` is the start of the file
+/// the upload already holds, so a PDF or Office file is decided without a
+/// read; only text is read on, part by part, to check it is UTF-8 throughout.
+async fn classify(
+	scope: &mut dyn ReferenceScope,
+	original: &FileEntry,
+	known: &[u8],
+) -> Result<Readability> {
 	let mut check = lifecycle::ReadabilityCheck::default();
-	let mut offset = 0;
+	if !known.is_empty() && check.feed(known).is_some() {
+		return Ok(check.finish());
+	}
+	let mut offset = known.len() as u64;
 	while offset < original.size {
 		let part = scope.read_chunk(original, offset).await?;
 		if part.is_empty() {
@@ -233,118 +200,6 @@ fn settle(record: &mut Record, original: &FileEntry, readability: Readability) {
 			record.state = "ready".into();
 		}
 	}
-}
-/// Add many documents in one request. A file that cannot be added is reported
-/// by itself, so the others still land.
-pub async fn add_batch(
-	scope: &mut dyn ReferenceScope,
-	files: Vec<BatchFile>,
-) -> Result<BatchResult> {
-	let limits = scope.limits()?;
-	if !limits.admission {
-		return Err(Error::Conflict("CAPABILITIES_DISABLED".into()));
-	}
-	if files.is_empty() {
-		return Err(Error::Invalid("REFERENCE_BATCH_EMPTY".into()));
-	}
-	scope.require_upload().await?;
-	let mut result = BatchResult::default();
-	let mut paths = std::collections::BTreeSet::new();
-	let mut added = std::collections::BTreeMap::<String, String>::new();
-	for file in files {
-		let path = file.path;
-		if !paths.insert(path.clone()) {
-			result
-				.files
-				.push(BatchOutcome::refused(path, "DUPLICATE_PATH"));
-			continue;
-		}
-		let bytes = match prepare_batch_file(&path, &file.data) {
-			Ok(bytes) => bytes,
-			Err(code) => {
-				result.files.push(BatchOutcome::refused(path, code));
-				continue;
-			}
-		};
-		let digest = format!("{:x}", sha2::Sha256::digest(&bytes));
-		// One entry per content: a Source binds a Reference once.
-		if let Some(first) = added.get(&digest) {
-			let mut outcome = BatchOutcome::refused(path, "SAME_CONTENT");
-			outcome.duplicate_of = Some(first.clone());
-			result.files.push(outcome);
-			continue;
-		}
-		let (record, reused) = match scope.find_existing(&digest).await? {
-			Some(record) => (record, true),
-			None => (
-				store_batch_file(scope, &path, &bytes, &digest).await?,
-				false,
-			),
-		};
-		added.insert(digest.clone(), path.clone());
-		let view = lifecycle::view(&record)?;
-		result.references.push(ReferenceAttachment {
-			reference_id: view.reference_id,
-			digest,
-			path: path.clone(),
-		});
-		result.files.push(BatchOutcome::added(path, view, reused));
-	}
-	Ok(result)
-}
-fn file_name(path: &str) -> &str {
-	path.rsplit('/').next().unwrap_or(path)
-}
-fn prepare_batch_file(path: &str, data: &str) -> std::result::Result<Vec<u8>, &'static str> {
-	// The Source refuses a path its extraction could collide with, so refuse it here
-	// rather than report a file as added that no Source can bind.
-	if !aidash_domain::capabilities::references::valid_path(path) {
-		return Err("INVALID_PATH");
-	}
-	let bytes = STANDARD.decode(data).map_err(|_| "INVALID_DATA")?;
-	if bytes.is_empty() || file_name(path).len() > 255 {
-		return Err("INVALID_REFERENCE_UPLOAD");
-	}
-	Ok(bytes)
-}
-async fn store_batch_file(
-	scope: &mut dyn ReferenceScope,
-	path: &str,
-	bytes: &[u8],
-	digest: &str,
-) -> Result<Record> {
-	let input = Upload {
-		idempotency_key: Uuid::new_v4(),
-		name: file_name(path).to_owned(),
-		media_type: lifecycle::sniffed_media_type(bytes).to_owned(),
-		size: bytes.len() as u64,
-		digest: digest.to_owned(),
-	};
-	lifecycle::validate_upload(&input)?;
-	let id = Uuid::new_v4();
-	let mut record = scope
-		.insert(
-			id,
-			"uploading",
-			json!({"input":input,"identity":scope.identity(),"chunks":[],"uploaded_bytes":input.size}),
-			None,
-		)
-		.await?;
-	scope.begin_original(input.size).await?;
-	scope.write_original(bytes).await?;
-	let (file_id, digest) = scope.finish_original(&input.digest).await?;
-	let original = FileEntry {
-		file_id,
-		path: input.name,
-		digest,
-		size: input.size,
-		media_type: input.media_type,
-		scope: FileScope::References,
-		provenance: json!({"kind":"reference","id":id}),
-	};
-	settle(&mut record, &original, lifecycle::readability(bytes));
-	scope.update(&mut record).await?;
-	Ok(record)
 }
 pub async fn revoke(scope: &mut dyn ReferenceScope, id: Uuid, revision: i64) -> Result<()> {
 	let mut record = revocable(scope, id, false).await?;
@@ -764,7 +619,6 @@ pub async fn sweep(repository: &dyn ReferenceRepository, cursor: &mut Cursor) ->
 	}
 	Ok(())
 }
-use sha2::Digest as _;
 
 #[cfg(test)]
 mod extraction_tests;

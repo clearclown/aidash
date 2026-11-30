@@ -117,10 +117,13 @@ impl ReferenceScope for Shared {
 	async fn require_upload(&mut self) -> Result<()> {
 		unreachable!()
 	}
-	async fn cached(&mut self, _: Uuid, _: &str) -> Result<Option<Value>> {
+	async fn uploaded(&mut self, _: Uuid) -> Result<crate::ports::uploads::UploadedFile> {
 		unreachable!()
 	}
-	async fn cache(&mut self, _: Uuid, _: &str, _: &Value) -> Result<()> {
+	async fn claim_upload(&mut self, _: Uuid, _: &Value) -> Result<()> {
+		unreachable!()
+	}
+	async fn adopt_upload(&mut self, _: Uuid, _: &Value) -> Result<(Uuid, String)> {
 		unreachable!()
 	}
 	async fn insert(

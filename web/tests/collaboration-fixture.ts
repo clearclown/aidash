@@ -492,6 +492,10 @@ export async function setup(
   >();
   const messageFiles = new Map<string, string[]>();
   let uploadFailures = options.failFirstUpload ? 1 : 0;
+  const tusUploads = new Map<
+    string,
+    { filename: string; media_type: string; size: number }
+  >();
   const submissions: { path: string; body: Record<string, unknown> }[] = [];
   const errors: string[] = [];
   let denyHistory = false;
@@ -704,30 +708,61 @@ export async function setup(
         contentType: "text/plain",
       });
     }
+    // Files arrive as resumable uploads (tus 1.0, ADR 0168).
+    if (path === "/api/uploads" && request.method() === "POST") {
+      const metadata = Object.fromEntries(
+        (request.headers()["upload-metadata"] ?? "")
+          .split(",")
+          .map((pair) => pair.trim().split(" "))
+          .map(([key, value]) => [
+            key,
+            Buffer.from(value ?? "", "base64").toString(),
+          ]),
+      );
+      const id = `00000000-0000-4000-8000-${String(tusUploads.size + 1).padStart(12, "0")}`;
+      tusUploads.set(id, {
+        filename: metadata.filename,
+        media_type: metadata.filetype || "application/octet-stream",
+        size: 0,
+      });
+      return route.fulfill({
+        status: 201,
+        headers: { "Tus-Resumable": "1.0.0", Location: `/api/uploads/${id}` },
+      });
+    }
+    if (path.startsWith("/api/uploads/") && request.method() === "PATCH") {
+      const upload = tusUploads.get(path.split("/")[3])!;
+      upload.size += request.postDataBuffer()?.byteLength ?? 0;
+      return route.fulfill({
+        status: 204,
+        headers: {
+          "Tus-Resumable": "1.0.0",
+          "Upload-Offset": String(upload.size),
+        },
+      });
+    }
     if (
       /^\/api\/threads\/[^/]+\/attachments$/.test(path) &&
       request.method() === "POST"
     ) {
+      const body = request.postDataJSON() as { upload_id: string };
+      const upload = tusUploads.get(body.upload_id)!;
       submissions.push({
         path,
-        body: {
-          ...Object.fromEntries(url.searchParams),
-          size: request.postDataBuffer()?.byteLength,
-        },
+        body: { ...body, ...upload },
       });
       if (uploadFailures-- > 0)
         return route.fulfill({
           status: 503,
           json: { error: "upload unavailable" },
         });
-      const key = url.searchParams.get("idempotency_key")!;
-      const attachment = uploads.get(key) ?? {
-        id: `upload-${key}`,
-        filename: url.searchParams.get("filename")!,
-        media_type: url.searchParams.get("media_type")!,
-        size_bytes: request.postDataBuffer()?.byteLength ?? 0,
+      const attachment = uploads.get(body.upload_id) ?? {
+        id: `upload-${body.upload_id}`,
+        filename: upload.filename,
+        media_type: upload.media_type,
+        size_bytes: upload.size,
       };
-      uploads.set(key, attachment);
+      uploads.set(body.upload_id, attachment);
       return route.fulfill({ json: attachment });
     }
     if (request.method() === "POST") {

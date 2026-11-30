@@ -50,27 +50,7 @@ async fn upload_response(
 	mime: &str,
 	bytes: &[u8],
 ) -> (u16, Value) {
-	let path = format!(
-		"/api/threads/{thread}/attachments?filename={name}&media_type={}&idempotency_key={}",
-		mime.replace('/', "%2F"),
-		Uuid::new_v4()
-	);
-
-	let authorization = format!("Bearer {token}");
-	let response = async {
-		let client = &(app.api_http);
-		let mut request = client
-			.request(http::Method::POST, &path)
-			.body(bytes::Bytes::copy_from_slice(bytes))
-			.header(http::header::CONTENT_TYPE, "application/octet-stream");
-		request = request.header("authorization", authorization.as_str());
-		request.send().await
-	}
-	.await
-	.unwrap();
-	let status = response.status_code();
-	let body = response.json_value().unwrap();
-	(status, body)
+	common::tus_attach(app, token, thread, name, mime, bytes).await
 }
 
 async fn upload(

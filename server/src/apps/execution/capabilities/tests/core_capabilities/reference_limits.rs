@@ -22,36 +22,18 @@ async fn a_reference_set_has_no_aggregate_cap_and_configuring_never_rewrites_ver
 	let mut bindings = vec![];
 	for index in 0..2 {
 		let bytes = "東京".repeat(5).into_bytes();
-		let digest = aidash_server::capabilities::objects::digest(&bytes);
-		let (status, upload) = request(&c.app,&c.token,"POST","/api/references/uploads",json!({"idempotency_key":Uuid::new_v4(),"name":format!("fixture-{index}.txt"),"media_type":"text/plain","size":bytes.len(),"digest":digest})).await;
-		assert_eq!(status, 200, "{upload}");
+		let (status, added) = tus_reference(
+			&c.app,
+			&c.token,
+			&format!("fixture-{index}.txt"),
+			"text/plain",
+			&bytes,
+		)
+		.await;
+		assert_eq!(status, 200, "{added}");
 		let path = format!(
 			"/api/references/{}",
-			upload["reference_id"].as_str().unwrap()
-		);
-		assert_eq!(
-			request(
-				&c.app,
-				&c.token,
-				"POST",
-				&format!("{path}/chunks"),
-				json!({"offset":0,"data":STANDARD.encode(&bytes)})
-			)
-			.await
-			.0,
-			200
-		);
-		assert_eq!(
-			request(
-				&c.app,
-				&c.token,
-				"POST",
-				&format!("{path}/commit"),
-				Value::Null
-			)
-			.await
-			.0,
-			200
+			added["reference"]["reference_id"].as_str().unwrap()
 		);
 		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 		let ready = loop {
@@ -64,7 +46,7 @@ async fn a_reference_set_has_no_aggregate_cap_and_configuring_never_rewrites_ver
 		};
 		assert_eq!(ready["extraction_state"], "ready");
 		assert!(ready["extraction"].is_null());
-		bindings.push(json!({"reference_id":upload["reference_id"],"digest":digest,"path":format!("fixture-{index}.txt")}));
+		bindings.push(json!({"reference_id":added["reference"]["reference_id"],"digest":added["reference"]["digest"],"path":format!("fixture-{index}.txt")}));
 	}
 	let before =
 		c.f.registry
@@ -157,34 +139,15 @@ async fn isolated_extraction_reports_its_state_without_losing_authorized_origina
 ) {
 	let c = Box::pin(runtime_fixture).await;
 	let ExtractionCase { bytes, expected } = extraction_case;
-	let input = json!({"idempotency_key":Uuid::new_v4(),"name":"fixture.pdf","media_type":"application/pdf","size":bytes.len(),"digest":aidash_server::capabilities::objects::digest(&bytes)});
-	let (status, upload) =
-		request(&c.app, &c.token, "POST", "/api/references/uploads", input).await;
-	assert_eq!(status, 200, "{upload}");
+	let (status, added) =
+		tus_reference(&c.app, &c.token, "fixture.pdf", "application/pdf", &bytes).await;
+	assert_eq!(status, 200, "{added}");
 	let path = format!(
 		"/api/references/{}",
-		upload["reference_id"].as_str().unwrap()
+		added["reference"]["reference_id"].as_str().unwrap()
 	);
-	let (status, uploaded) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("{path}/chunks"),
-		json!({"offset":0,"data":STANDARD.encode(&bytes)}),
-	)
-	.await;
-	assert_eq!(status, 200, "{uploaded}");
-	let (status, committed) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("{path}/commit"),
-		Value::Null,
-	)
-	.await;
-	assert_eq!(status, 200, "{committed}");
 	let WorkerControl { stop, receiver: rx } = control_1;
-	// Act: start extraction after committing this case-specific uploaded PDF.
+	// Act: start extraction of this case-specific uploaded PDF.
 	let worker = tokio::spawn(aidash_server::capabilities::operations::run(
 		c.f.store.clone(),
 		rx,
@@ -228,8 +191,21 @@ async fn isolated_extraction_reports_its_state_without_losing_authorized_origina
 		bytes
 	);
 	// A whole book is accepted: no Reference file size cap (#1168 decision 5).
-	let (status,book)=request(&c.app,&c.token,"POST","/api/references/uploads",json!({"idempotency_key":Uuid::new_v4(),"name":"book.pdf","media_type":"application/pdf","size":182u64<<20,"digest":"a".repeat(64)})).await;
-	assert_eq!(status, 200, "{book}");
+	let length = (182_u64 << 20).to_string();
+	let metadata = tus_metadata("book.pdf", "application/pdf", b"");
+	let book = tus_request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/uploads",
+		&[("Upload-Length", &length), ("Upload-Metadata", &metadata)],
+		&[],
+	)
+	.await;
+	assert_eq!(book.status_code(), 201, "{kind}");
+	let location = book.header("Location").unwrap().to_owned();
+	let removed = tus_request(&c.app, &c.token, "DELETE", &location, &[], &[]).await;
+	assert_eq!(removed.status_code(), 204, "{kind}");
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
 	c.close().await;

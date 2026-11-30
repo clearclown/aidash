@@ -45,23 +45,6 @@ fn a_reference_file_has_no_size_cap_but_keeps_its_name_boundary(upload: Upload) 
 	assert!(validate_upload(&input).is_err());
 }
 
-#[rstest]
-#[case::single_final(0, 3, 3, true)]
-#[case::short_final(0, 3, 2, false)]
-#[case::final_after_full(4<<20,(4<<20)+3,3,true)]
-#[case::empty(0, 3, 0, false)]
-#[case::past_end(4, 3, 1, false)]
-#[case::full_chunk(0,(4<<20)+3,4<<20,true)]
-#[case::oversized(0,(4<<20)+3,(4<<20)+1,false)]
-fn chunk_admission_requires_exact_sequential_block_sizes(
-	#[case] offset: u64,
-	#[case] maximum: u64,
-	#[case] size: usize,
-	#[case] accepted: bool,
-) {
-	assert_eq!(valid_chunk(offset, maximum, &vec![0; size]), accepted);
-}
-
 #[fixture]
 fn record(upload: Upload) -> Record {
 	Record {
@@ -147,6 +130,21 @@ fn content_decides_how_a_file_is_read_whatever_its_declared_type() {
 	);
 	assert_eq!(readability(b"text\0with nul"), Readability::Unsupported);
 	assert_eq!(sniffed_media_type(b"%PDF-1.7"), "application/pdf");
+	// A part that cuts a character in two still reads as text once the rest
+	// arrives, unless the file really ends there.
+	let text = "東京の資料".as_bytes();
+	let mut whole = ReadabilityCheck::default();
+	assert_eq!(whole.feed(&text[..4]), None);
+	assert_eq!(whole.feed(&text[4..]), None);
+	assert_eq!(whole.finish(), Readability::Text);
+	let mut cut = ReadabilityCheck::default();
+	assert_eq!(cut.feed(&text[..4]), None);
+	assert_eq!(cut.finish(), Readability::Unsupported);
+	let mut invalid = ReadabilityCheck::default();
+	assert_eq!(
+		invalid.feed(&[0x93, 0xfa, 0x96, 0x7b]),
+		Some(Readability::Unsupported)
+	);
 	assert_eq!(sniffed_media_type(b"# plan"), "text/plain");
 }
 

@@ -680,28 +680,49 @@ test("a folder of documents fills a Reference Source after a person reviews its 
   writeFileSync(join(folder, "scan.pdf"), "%PDF-1.7\n");
   writeFileSync(join(folder, ".git", "config"), "hidden\n");
   writeFileSync(join(folder, "empty.md"), "");
-  let sent: { path: string; data: string }[] = [];
-  await page.route("**/api/references/batch", (route) => {
-    sent = route.request().postDataJSON().files;
+  // Each file goes as a resumable upload (tus 1.0, ADR 0168), then becomes
+  // a Reference file at its path in the folder.
+  const parts = new Map<string, string>();
+  await page.route("**/api/uploads**", (route) => {
+    const request = route.request();
+    if (request.method() === "POST") {
+      const id = `00000000-0000-4000-8000-${String(parts.size + 1).padStart(12, "0")}`;
+      parts.set(id, "");
+      return route.fulfill({
+        status: 201,
+        headers: { "Tus-Resumable": "1.0.0", Location: `/api/uploads/${id}` },
+      });
+    }
+    const id = new URL(request.url()).pathname.split("/")[3];
+    parts.set(id, parts.get(id) + (request.postDataBuffer()?.toString() ?? ""));
+    return route.fulfill({
+      status: 204,
+      headers: {
+        "Tus-Resumable": "1.0.0",
+        "Upload-Offset": String(parts.get(id)!.length),
+      },
+    });
+  });
+  const sent: { path: string; data: string }[] = [];
+  await page.route("**/api/references", (route) => {
+    const { upload_id, path } = route.request().postDataJSON();
+    const index = sent.length;
+    sent.push({ path, data: parts.get(upload_id)! });
+    const reference = {
+      reference_id: `reference-${index}`,
+      state: "ready",
+      page_count: path.endsWith(".pdf") ? 2 : null,
+      pages_without_text: path.endsWith(".pdf") ? [1, 2] : [],
+    };
     return route.fulfill({
       json: {
-        files: sent.map(({ path }, index) => ({
-          path,
-          reused: false,
-          duplicate_of: null,
-          error: null,
-          reference: {
-            reference_id: `reference-${index}`,
-            state: "ready",
-            page_count: path.endsWith(".pdf") ? 2 : null,
-            pages_without_text: path.endsWith(".pdf") ? [1, 2] : [],
-          },
-        })),
-        references: sent.map(({ path }, index) => ({
-          reference_id: `reference-${index}`,
+        reference,
+        reused: false,
+        attachment: {
+          reference_id: reference.reference_id,
           digest: "a".repeat(64),
           path,
-        })),
+        },
       },
     });
   });
@@ -725,7 +746,7 @@ test("a folder of documents fills a Reference Source after a person reviews its 
 
   await expect(dialog.getByText("None of the 2 pages has text")).toBeVisible();
   expect(sent.map(({ path }) => path)).toEqual(["backend/api.md", "scan.pdf"]);
-  expect(sent[0].data).toBe(Buffer.from("# API\n").toString("base64"));
+  expect(sent[0].data).toBe("# API\n");
   const settings = JSON.parse(
     await dialog.getByLabel("Source settings (JSON)").inputValue(),
   );

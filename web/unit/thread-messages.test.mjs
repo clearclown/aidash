@@ -100,13 +100,14 @@ test("message retry identity includes attachment order", () => {
   );
 });
 
-test("attachment validation rejects empty, oversized, unsafe and over-count selections", () => {
+test("attachment validation rejects empty, unsafe and over-count selections, never a size", () => {
   const file = { name: "evidence.txt", size: 8 * 1024 * 1024 };
   assert.equal(validAttachments([{ ...file, size: 1024 * 1024 + 1 }]), true);
   assert.equal(validAttachments([file]), true);
+  // Uploads go in resumable parts (ADR 0168); a 182 MB book is attachable.
+  assert.equal(validAttachments([{ ...file, size: 182 * 1024 * 1024 }]), true);
   for (const bad of [
     { ...file, size: 0 },
-    { ...file, size: file.size + 1 },
     { ...file, name: "" },
     { ...file, name: "../secret.txt" },
     { ...file, name: "a\\b" },

@@ -3,7 +3,7 @@ use super::super::views;
 use crate::apps::federation::remote::serializers::actions::SentResponse;
 use crate::apps::workspaces::serializers::channels::ChannelAttachment;
 use crate::apps::workspaces::serializers::channels::ChannelAttachmentDescription;
-use crate::apps::workspaces::serializers::channels::ChannelAttachmentUploadQuery;
+use crate::apps::workspaces::serializers::channels::ChannelAttachmentFromUpload;
 use crate::apps::workspaces::serializers::channels::ChannelHistoryQuery;
 use crate::apps::workspaces::serializers::channels::ChannelMessage;
 use crate::apps::workspaces::serializers::channels::ChannelMessageInput;
@@ -258,8 +258,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
-	contracts.binary_request(document, views::channels::channel_attachment_upload)?;
-	contracts.query::<_, ChannelAttachmentUploadQuery>(
+	contracts.request::<_, ChannelAttachmentFromUpload>(
 		document,
 		views::channels::channel_attachment_upload,
 	)?;

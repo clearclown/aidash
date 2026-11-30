@@ -788,6 +788,78 @@ impl Runtime {
 	fn object_path(&self, id: Uuid) -> PathBuf {
 		self.0.storage.join(id.simple().to_string())
 	}
+	/// Serializes the assemblies of one Tenant's uploads until the caller's
+	/// transaction ends, so each checks storage after the last one's whole is
+	/// charged and two cannot pass the check on the same free bytes.
+	pub(crate) async fn serialize_assembly(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		tenant: &str,
+	) -> Result<()> {
+		crate::database::native::query(
+			&Query::select()
+				.expr(SimpleExpr::CustomWithExpr(
+					"(pg_advisory_xact_lock(hashtextextended(?, 0)))".into(),
+					vec![Expr::value(format!("core-upload-assembly:{tenant}")).into()],
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **tx)
+		.await?;
+		Ok(())
+	}
+	/// Refuses with `STORAGE_QUOTA` when `additional` bytes would pass the
+	/// Tenant's retained storage (an assembled upload beyond its parts). The
+	/// check runs in its own short transaction, as a reservation does, so the
+	/// quota row is not held while the caller then stores the bytes.
+	pub(crate) async fn check_capacity(
+		&self,
+		pool: &crate::database::native::Pool,
+		tenant: &str,
+		additional: u64,
+	) -> Result<()> {
+		let additional =
+			i64::try_from(additional).map_err(|_| Error::Conflict("STORAGE_QUOTA".into()))?;
+		let mut tx = pool.begin(&TenancyScope::tenant(tenant)?).await?;
+		self.check_upload_quota(&mut tx, tenant, additional, true, 0)
+			.await?;
+		tx.commit().await?;
+		Ok(())
+	}
+	/// Names an already stored, verified blob as a new object, without writing
+	/// its bytes again. The caller's transaction must hold another row naming
+	/// `digest` (an assembled upload), so collection cannot remove the blob
+	/// before this object commits.
+	pub(crate) async fn adopt_blob(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		tenant: &str,
+		kind: &str,
+		digest: &str,
+		size: u64,
+	) -> Result<Uuid> {
+		let id = Uuid::new_v4();
+		crate::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("core_objects"))
+				.columns(["id", "tenant", "area_id", "kind", "digest", "size"].map(Alias::new))
+				.values(vec![
+					id.into(),
+					tenant.to_owned().into(),
+					Option::<Uuid>::None.into_value(),
+					kind.to_owned().into(),
+					digest.to_owned().into(),
+					i64::try_from(size)
+						.map_err(|_| Error::Invalid("OBJECT_LIMIT".into()))?
+						.into(),
+				])
+				.map_err(Error::Invalid)?
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(tx)
+		.await?;
+		Ok(id)
+	}
 	pub(crate) async fn put(
 		&self,
 		access: &mut Access,

@@ -123,6 +123,12 @@ pub fn validate_attachment(filename: &str, media_type: &str, content: &[u8]) -> 
 	if content.len() > MAX_ATTACHMENT_BYTES {
 		return Err(Error::Invalid("attachment exceeds 8 MiB".into()));
 	}
+	validate_attachment_metadata(filename, media_type)
+}
+
+/// The file name and media type every attachment needs, however its bytes
+/// arrive.
+pub fn validate_attachment_metadata(filename: &str, media_type: &str) -> Result<()> {
 	if filename.is_empty()
 		|| filename.len() > 255
 		|| filename == "."

@@ -8778,23 +8778,16 @@ async fn end_subnode(rig: &SubnodeRig) -> (u16, Value) {
 }
 
 async fn post_pixel(rig: &SubnodeRig, thread: Uuid, content: &str) -> (Uuid, Uuid) {
-	let path = format!(
-		"/api/threads/{}/attachments?filename=pixel.png&media_type=image%2Fpng&idempotency_key={}",
-		thread,
-		Uuid::new_v4()
-	);
-	let response = rig
-		.app
-		.api_http
-		.request(Method::POST, &path)
-		.body(bytes::Bytes::copy_from_slice(LATE_PIXEL))
-		.header(http::header::CONTENT_TYPE, "application/octet-stream")
-		.header("authorization", format!("Bearer {}", rig.token))
-		.send()
-		.await
-		.unwrap();
-	let attachment = response.json_value().unwrap();
-	assert_eq!(response.status_code(), 200, "upload: {attachment}");
+	let (status, attachment) = common::tus_attach(
+		&rig.app,
+		&rig.token,
+		&thread.to_string(),
+		"pixel.png",
+		"image/png",
+		LATE_PIXEL,
+	)
+	.await;
+	assert_eq!(status, 200, "upload: {attachment}");
 	let attachment_id = attachment["id"].clone();
 	let (status, posted) = request(
 		&rig.app,
