@@ -226,7 +226,7 @@ pub async fn extract(store: &Store, claimed: &Claimed) -> Attempt {
 	.await;
 	let mut source = match source {
 		Ok(source) => source,
-		Err(error) => return Attempt::Unavailable(error.to_string()),
+		Err(error) => return unavailable(&error),
 	};
 	if claimed.media_type == PDF || claimed.media_type == XLSX {
 		return match extraction::extract_text(store, &claimed.tenant, &mut source).await {
@@ -235,7 +235,7 @@ pub async fn extract(store: &Store, claimed: &Claimed) -> Attempt {
 				Attempt::Unreadable("extraction_failed".into())
 			}
 			Err(Error::NotFound(_)) => Attempt::Unreadable("the original is unavailable".into()),
-			Err(error) => Attempt::Unavailable(error.to_string()),
+			Err(error) => unavailable(&error),
 		};
 	}
 	if claimed.original.size > WHOLE_FIELD_BYTES {
@@ -245,7 +245,7 @@ pub async fn extract(store: &Store, claimed: &Claimed) -> Attempt {
 	}
 	let head = match source.read_part(0).await {
 		Ok(head) => head,
-		Err(error) => return Attempt::Unavailable(error.to_string()),
+		Err(error) => return unavailable(&Error::from(error)),
 	};
 	match read_all(&mut source, head, claimed.original.size).await {
 		Ok(bytes) if readability(&bytes) == Readability::Text => Attempt::Extracted {
@@ -253,8 +253,25 @@ pub async fn extract(store: &Store, claimed: &Claimed) -> Attempt {
 			details: ExtractionDetails::default(),
 		},
 		Ok(_) => Attempt::Unreadable("not UTF-8 text".into()),
-		Err(error) => Attempt::Unavailable(error.to_string()),
+		Err(error) => unavailable(&error),
 	}
+}
+
+/// Why an extraction waits, as a fixed code a person and the model may see;
+/// the error itself goes to the server log only.
+fn unavailable(error: &Error) -> Attempt {
+	tracing::warn!(%error, "Reference Document extraction waits");
+	let text = error.to_string();
+	let code = if text.contains("runner_disk_full") || text.contains("disk full") {
+		"runner_disk_full"
+	} else if text.contains("CAPABILITIES_DISABLED") {
+		"capabilities_disabled"
+	} else if text.contains("STORAGE_QUOTA") || text.contains("object_storage_full") {
+		"storage_full"
+	} else {
+		"runner_unavailable"
+	};
+	Attempt::Unavailable(code.into())
 }
 
 /// What a finished Runner extraction means for a Reference Document. A PDF

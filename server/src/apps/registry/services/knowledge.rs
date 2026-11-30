@@ -404,6 +404,12 @@ impl PersonalAgents {
 					.and_where(Expr::col("tenant").eq(Expr::value(&identity.tenant)))
 					.and_where(Expr::col("principal").eq(Expr::value(&identity.subject)))
 					.and_where(Expr::col("entity_id").eq(Expr::value(id)))
+					// The registration of this exact version, not another
+					// version of the same id.
+					.and_where(Expr::cust_with_values(
+						"request->>'version' = ?",
+						[Expr::value(version.to_owned())],
+					))
 					.limit(1)
 					.to_owned()
 					.to_string(PostgresQueryBuilder),
