@@ -30,8 +30,10 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	let records = calls.clone();
 	let change_during_cell = Arc::new(AtomicBool::new(false));
 	let interrupt_ack = Arc::new(AtomicBool::new(false));
+	let stop_unconfirmed = Arc::new(AtomicBool::new(false));
 	let change = change_during_cell.clone();
 	let interrupt = interrupt_ack.clone();
+	let stuck = stop_unconfirmed.clone();
 	let driver = c.f.store.pool.fixture_driver().clone();
 	let run_id = run.id;
 	let profile = (*c.f.store.capabilities.0).clone();
@@ -49,18 +51,33 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		let response = if path == "/v1/health" { health.clone() }
 		else if path == "/v1/operations" { json!({"status":"awaiting_files"}) }
 		else if path.contains("/inputs/") { json!({"received":true}) }
-		else if path.ends_with("/start") {
+		else if path.ends_with("/start") && stuck.load(Ordering::SeqCst) {
+			json!({"status":"cancelling"})
+		} else if path.ends_with("/start") {
 			let uploaded = calls.iter().rev().find(|call| call["path"].as_str().is_some_and(|path| path.contains("/inputs/"))).unwrap();
 			let bytes = STANDARD.decode(uploaded["body"]["data"].as_str().unwrap()).unwrap();
 			let latest = std::str::from_utf8(&bytes).unwrap().lines().last().unwrap_or("");
 			json!({"status":"completed","writer_frozen":true,"stdout":STANDARD.encode(latest),"truncated":false})
+		} else if path.ends_with("/cancel") {
+			if stuck.load(Ordering::SeqCst) {
+				json!({"status":"cancelling","termination_confirmed":false})
+			} else {
+				json!({"status":"cancelled","termination_confirmed":true,"output_digest":"stopped-cell"})
+			}
 		} else if path.starts_with("/v1/sessions/") && !path.ends_with("/stop") { json!({"live":true}) }
 		else if path.ends_with("/stop") { json!({"termination_confirmed":true}) }
 		else if path.ends_with("/ack") { json!({"acknowledged":!interrupt.swap(false, Ordering::SeqCst)}) }
+		else if path.starts_with("/v1/operations/") { json!({"status":"cancelling"}) }
 		else { panic!("unexpected runner request: {path}") };
 		let change = path.ends_with("/start") && change.swap(false, Ordering::SeqCst);
 		let driver = driver.clone();
 		async move {
+			if response["status"] == "cancelling" && !path.ends_with("/start") && !path.ends_with("/cancel") {
+				// Step through the polling budget in increments below the HTTP timeout.
+				tokio::time::pause();
+				tokio::time::advance(std::time::Duration::from_secs(5)).await;
+				tokio::time::resume();
+			}
 			if change {
 				let event = serde_json::to_value(ContextEvent::ModelMediaObservation {
 					text: "changed during cell".into(), through_seq: None, truncated: false,
@@ -78,6 +95,8 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	}));
 	let runner = upstream_fixtures::upstream(Arc::new(router)).await;
 	let mut profile = profile;
+	profile.operation_seconds = 1;
+	profile.maximum_seconds = 1;
 	profile.admission = true;
 	profile.runner = Some(
 		serde_json::from_value(
@@ -297,6 +316,138 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		submitted[4]["body"]["operation_id"]
 	);
 	assert_eq!(submitted[4]["body"]["session_id"], recovered["session_id"]);
+
+	let input = json!({"code":"journal()"});
+	let key = "journal-stop-unconfirmed";
+	c.f.store
+		.invocation_start(
+			&TEST_FIXTURE,
+			&run,
+			worker,
+			key,
+			"journal_query",
+			&input,
+			true,
+		)
+		.await
+		.unwrap();
+	stop_unconfirmed.store(true, Ordering::SeqCst);
+	let output = tool.invoke(&context, input.clone(), key).await.unwrap();
+	assert_eq!(output["error"]["code"], "JOURNAL_OPERATION_PENDING");
+	assert_eq!(output["error"]["retryable"], false);
+	// A worker can lose its lease before committing the tool result.
+	let replay = tool.invoke(&context, input.clone(), key).await.unwrap();
+	assert_eq!(replay, output);
+	c.f.store
+		.invocation_finish(&TEST_FIXTURE, &run, worker, key, &output)
+		.await
+		.unwrap();
+	let finished =
+		c.f.store
+			.invocation_start(
+				&TEST_FIXTURE,
+				&run,
+				worker,
+				key,
+				"journal_query",
+				&input,
+				true,
+			)
+			.await
+			.unwrap();
+	assert_eq!(finished.status, "COMPLETED");
+	assert_eq!(finished.result, Some(output));
+
+	let key = "journal-during-stop";
+	let busy = tool.invoke(&context, input.clone(), key).await.unwrap();
+	assert_eq!(busy["error"]["code"], "JOURNAL_TERMINATION_UNCONFIRMED");
+	let (operation_id, session_id, digest) = {
+		let calls = calls.lock().unwrap();
+		let submissions: Vec<_> = calls
+			.iter()
+			.filter(|call| call["path"] == "/v1/operations")
+			.collect();
+		assert_eq!(
+			submissions.len(),
+			6,
+			"the stuck kernel must not accept another cell"
+		);
+		let request = &submissions[5]["body"];
+		(
+			request["operation_id"].as_str().unwrap().to_owned(),
+			request["session_id"].as_str().unwrap().to_owned(),
+			request["digest"].clone(),
+		)
+	};
+	let cancel = format!("/v1/operations/{operation_id}/cancel");
+	let session_stop = format!("/v1/sessions/{session_id}/stop");
+	let ack = format!("/v1/operations/{operation_id}/ack");
+	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let cleanup = tokio::spawn(aidash_server::capabilities::reclamation::run(
+		c.f.store.clone(),
+		stopping,
+	));
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+	loop {
+		let requests = calls.lock().unwrap().clone();
+		assert!(
+			!requests
+				.iter()
+				.any(|call| call["path"] == ack || call["path"] == session_stop)
+		);
+		if let Some(request) = requests.iter().find(|call| call["path"] == cancel) {
+			assert_eq!(
+				request["body"],
+				json!({"digest":digest,"instance":"runner-one"})
+			);
+			break;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the active Run's kernel was not cancelled"
+		);
+		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+	}
+	stop_unconfirmed.store(false, Ordering::SeqCst);
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+	while !calls.lock().unwrap().iter().any(|call| call["path"] == ack) {
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"termination was not acknowledged"
+		);
+		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+	}
+	let reset = tool
+		.invoke(&context, input.clone(), "journal-after-stop")
+		.await
+		.unwrap();
+	assert_eq!(reset["error"]["code"], "SESSION_RESET");
+	assert_ne!(reset["session_id"], session_id);
+	let resumed = tool
+		.invoke(&context, input, "journal-after-reset")
+		.await
+		.unwrap();
+	assert!(
+		resumed["stdout"]
+			.as_str()
+			.unwrap()
+			.contains("call-withdrawn")
+	);
+	let requests = calls.lock().unwrap().clone();
+	let ack_index = requests
+		.iter()
+		.position(|call| call["path"] == ack)
+		.unwrap();
+	assert!(
+		requests[..ack_index]
+			.iter()
+			.any(|call| call["path"] == session_stop)
+	);
+	assert_eq!(
+		requests[ack_index]["body"],
+		json!({"digest":digest,"output_digest":"stopped-cell"})
+	);
+
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
@@ -310,11 +461,6 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	.execute(c.f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	let (stop, stopping) = tokio::sync::watch::channel(false);
-	let cleanup = tokio::spawn(aidash_server::capabilities::reclamation::run(
-		c.f.store.clone(),
-		stopping,
-	));
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 	loop {
 		let count: i64 = sqlx::query_scalar(
