@@ -1,4 +1,4 @@
-use super::{settle_while_claimed, settled};
+use super::{ERROR_DETAIL_BYTES, error_detail, settle_while_claimed, settled};
 use crate::{Error, semantic::remote::Failure};
 use rstest::rstest;
 
@@ -86,4 +86,27 @@ async fn settlement_succeeds_after_the_claim_expires() {
 	let waited = started.elapsed();
 	assert!(waited >= std::time::Duration::from_secs(30), "{waited:?}");
 	assert!(waited < std::time::Duration::from_secs(36), "{waited:?}");
+}
+
+/// #1163: a failed job keeps the reason its fixed `last_error` code hides.
+#[rstest]
+#[case::short("derived memory must be unverified".to_owned())]
+#[case::multibyte_over_the_cap("記".repeat(ERROR_DETAIL_BYTES))]
+fn the_error_detail_keeps_the_reason_within_its_byte_cap(#[case] message: String) {
+	// Arrange
+	let error = Error::Invalid(message.clone());
+
+	// Act
+	let detail = error_detail(&error);
+
+	// Assert
+	assert!(detail.len() <= ERROR_DETAIL_BYTES, "{} bytes", detail.len());
+	let full = error.to_string();
+	assert!(full.starts_with(&detail));
+	if full.len() <= ERROR_DETAIL_BYTES {
+		assert_eq!(detail, full);
+	} else {
+		// Cut on a character boundary, as close to the cap as UTF-8 allows.
+		assert!(detail.len() > ERROR_DETAIL_BYTES - '記'.len_utf8());
+	}
 }

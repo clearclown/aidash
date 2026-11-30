@@ -86,6 +86,8 @@ impl Process {
 			.env("AIDASH_ACTIVATION_BOOTSTRAP", "false")
 			.env("AIDASH_WORKER_SLOTS", "2")
 			.env("AIDASH_ENV", "test")
+			// Notice a lost message within the tests' completion budgets.
+			.env("AIDASH_ACTIVATION_TEST_STATUS_MS", "500")
 			.env(
 				"AIDASH_ACTIVATION_TEST_AFTER_ACK_PAUSE_FILE",
 				directory.join("pause-after-ack"),
@@ -905,8 +907,41 @@ async fn broker_absence_reconnect_and_empty_storage_preserve_accepted_work(
 	let second = admit(&f, &token, fresh_task(&f, &token).await).await;
 	complete(&f, second).await;
 	assert!(count(&f, "claim_source = 'notification'").await > 0);
-	// Transport-only storage loss. The accepted obligation remains in PostgreSQL.
+	// A due row whose Run has ended is settled before it is published. Consumers
+	// are paused, so only the publisher can settle it (#1203).
 	let pause = directory.join("pause-consumers");
+	std::fs::write(&pause, b"pause").unwrap();
+	tokio::time::sleep(Duration::from_millis(150)).await;
+	sqlx::query(
+		&Query::insert()
+			.into_table(a("run_activations"))
+			.columns([a("run_id"), a("run_revision"), a("reason"), a("tenant")])
+			.from_subquery(
+				Query::select()
+					.column(a("id"))
+					.column(a("revision"))
+					.expr(Expr::value("stale_test"))
+					.column(a("tenant"))
+					.from(a("task_executions"))
+					.and_where(Expr::col(a("id")).eq(Expr::value(first)))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	wait_count(
+		&f,
+		&format!(
+			"run_id = '{first}' AND reason = 'stale_test' AND state = 'settled' \
+			 AND disposition = 'terminal' AND published_at IS NULL"
+		),
+		1,
+	)
+	.await;
+	std::fs::remove_file(&pause).unwrap();
+	// Transport-only storage loss. The accepted obligation remains in PostgreSQL.
 	std::fs::write(&pause, b"pause").unwrap();
 	tokio::time::sleep(Duration::from_millis(150)).await;
 	let third = admit(&f, &token, fresh_task(&f, &token).await).await;
@@ -969,6 +1004,22 @@ async fn broker_absence_reconnect_and_empty_storage_preserve_accepted_work(
 		1,
 	)
 	.await;
+	// An unclaimed row keeps exactly one message: waiting past the former
+	// five-second re-notification adds none (#1203).
+	let held = stream.info().await.unwrap().state.messages;
+	tokio::time::sleep(Duration::from_secs(6)).await;
+	assert_eq!(stream.info().await.unwrap().state.messages, held);
+	assert_eq!(
+		count(
+			&f,
+			&format!(
+				"run_id = '{queued}' AND state = 'pending' AND publication_epoch = 0 \
+				 AND published_seq IS NOT NULL"
+			)
+		)
+		.await,
+		1
+	);
 	let mut full = baseline.clone();
 	full.max_bytes = stream.info().await.unwrap().state.bytes as i64;
 	restored.context.update_stream(full).await.unwrap();
@@ -1262,23 +1313,42 @@ async fn scoped_credentials_deny_server_pull_and_validate_without_resetting_cons
 		.unwrap()
 		.cached_info()
 		.created;
-	let mut wrong = settings.clone();
-	wrong.max_bytes += 1;
+	// A stream provisioned before #1203 carries a byte and an age limit. Runtime
+	// refuses it; provisioning lifts both in place and keeps the consumer.
+	let mut legacy = nats_operator
+		.context
+		.get_stream(&stream)
+		.await
+		.unwrap()
+		.cached_info()
+		.config
+		.clone();
+	legacy.max_bytes = 1024 * 1024 * 1024;
+	legacy.max_age = Duration::from_secs(86400);
+	nats_operator.context.update_stream(&legacy).await.unwrap();
 	assert!(
-		Broker::connect(&operator_url, node, &wrong, true)
+		Broker::connect(&operator_url, node, &settings, true)
 			.await
 			.is_err()
 	);
-	assert_eq!(
-		Broker::provision(&operator_url, node, &settings)
-			.await
-			.unwrap()
-			.consumer
-			.unwrap()
-			.cached_info()
-			.created,
-		created
+	let provisioned = Broker::provision(&operator_url, node, &settings)
+		.await
+		.unwrap();
+	let lifted = provisioned
+		.context
+		.get_stream(&stream)
+		.await
+		.unwrap()
+		.cached_info()
+		.config
+		.clone();
+	assert!(
+		lifted.max_bytes <= 0,
+		"byte limit kept: {}",
+		lifted.max_bytes
 	);
+	assert_eq!(lifted.max_age, Duration::ZERO);
+	assert_eq!(provisioned.consumer.unwrap().cached_info().created, created);
 	let server = Broker::connect(&server_url, node, &settings, false)
 		.await
 		.unwrap();
@@ -1944,6 +2014,8 @@ fn initial_command(
 			.env("AIDASH_ACTIVATION_BOOTSTRAP", "false")
 			.env("AIDASH_WORKER_SLOTS", "2")
 			.env("AIDASH_ENV", "test")
+			// Notice a lost message within the tests' completion budgets.
+			.env("AIDASH_ACTIVATION_TEST_STATUS_MS", "500")
 			.env(
 				"AIDASH_ACTIVATION_TEST_AFTER_ACK_PAUSE_FILE",
 				directory.join("pause-after-ack"),
