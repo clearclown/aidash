@@ -449,7 +449,7 @@ impl ExecutionStore for RunStore {
 				use crate::apps::execution::models::{
 					Invocation as InvocationRecord, Run as RunRecord,
 				};
-				if !RunRecord::hold_worker(tx, run.id, token).await? {
+				if !RunRecord::hold_worker_lease(tx, run.id, token).await? {
 					return Err(crate::Error::Conflict(
 						"worker lease lost while recalling sampling".into(),
 					));
