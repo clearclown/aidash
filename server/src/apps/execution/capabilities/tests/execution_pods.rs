@@ -265,12 +265,16 @@ impl Pod {
 
 	/// Delegate the fixture Task to the research Agent and return its Run.
 	async fn admit(&self) -> aidash_server::domain::Run {
+		self.admit_version("1.1.0").await
+	}
+
+	async fn admit_version(&self, version: &str) -> aidash_server::domain::Run {
 		let (status, response) = request(
 			&self.app,
 			&self.token,
 			"POST",
 			&format!("/api/tasks/{}/delegate", self.task),
-			json!({"node_id":self.f.config.deployment,"agent":{"id":"research","version":"1.1.0"}}),
+			json!({"node_id":self.f.config.deployment,"agent":{"id":"research","version":version}}),
 		)
 		.await;
 		assert_eq!(status, 200, "{response}");
@@ -287,9 +291,13 @@ impl Pod {
 	}
 
 	async fn poll(&self, run: Uuid, operation: &Value) -> Value {
+		self.poll_tool(run, "shell", operation).await
+	}
+
+	async fn poll_tool(&self, run: Uuid, tool: &str, operation: &Value) -> Value {
 		let (status, result) = self
 			.post(
-				&format!("/api/executions/{run}/shell/poll"),
+				&format!("/api/executions/{run}/{tool}/poll"),
 				json!({"operation_id":operation}),
 			)
 			.await;
@@ -412,5 +420,9 @@ mod commands;
 mod files;
 #[path = "execution_pods/pod_time.rs"]
 mod pod_time;
+#[path = "execution_pods/python.rs"]
+mod python;
 #[path = "execution_pods/revocation.rs"]
 mod revocation;
+#[path = "execution_pods/stdio.rs"]
+mod stdio;

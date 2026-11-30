@@ -84,6 +84,10 @@ impl State {
 			object.insert("exit_code".into(), json!(0));
 			object.insert("stdout".into(), json!(STANDARD.encode(format!("{text}\n"))));
 			object.insert("stderr".into(), json!(STANDARD.encode("")));
+		} else if code.starts_with("rm -rf -- '.aidash/") {
+			object.insert("status".into(), json!("completed"));
+			object.insert("outcome".into(), json!("exited"));
+			object.insert("exit_code".into(), json!(0));
 		} else if code.starts_with("exceed") {
 			object.insert("status".into(), json!("timed_out"));
 			object.insert("stop_reason".into(), json!("deadline"));
@@ -161,7 +165,7 @@ impl FakeRunner {
 		self.bodies(path).len()
 	}
 
-	fn route(
+	pub(super) fn route(
 		&self,
 		path: &'static str,
 		answer: impl Fn(&mut State, &Value) -> MockResponse + Send + Sync + 'static,
@@ -484,6 +488,12 @@ impl FakeRunner {
 					changed.push(path.to_owned());
 					if body["apply"] == true {
 						state.files.insert(path.to_owned(), vec![]);
+					}
+				} else if let Some(path) = line.strip_prefix("*** Delete File: ") {
+					current = None;
+					changed.push(path.to_owned());
+					if body["apply"] == true {
+						state.files.remove(path);
 					}
 				} else if let (Some(path), Some(text)) = (&current, line.strip_prefix('+'))
 					&& body["apply"] == true

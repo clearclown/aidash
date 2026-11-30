@@ -254,3 +254,54 @@ async fn a_patch_changes_the_scratch_space_through_the_runner(#[future] pod: Pod
 	assert_eq!(area["revision"], 1, "the Working Area is unchanged");
 	p.close().await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_synced_save_prunes_missing_files_and_replays_the_original_receipt(#[future] pod: Pod) {
+	let p = pod.await;
+	seed(&p);
+	let run = p.admit().await;
+	let first = json!({"idempotency_key":Uuid::new_v4(),"paths":["/"],"expected_revision":1});
+	let unchanged =
+		json!({"idempotency_key":Uuid::new_v4(),"paths":["notes/"],"expected_revision":2});
+	let sync = json!({"idempotency_key":Uuid::new_v4(),"paths":["notes/b.txt"],"sync":true,"expected_revision":3});
+
+	// Once the first save has read its bytes, the model asks the Runner to
+	// delete b.txt in the Scratch Space. A later sync removes its saved entry.
+	p.runner.script([
+		call("file_save", first.clone()),
+		call("file_save", unchanged),
+		call(
+			"apply_patch",
+			json!({"idempotency_key":Uuid::new_v4(),"expected_revision":3,
+			"preconditions":{},"patch":"*** Begin Patch\n*** Delete File: notes/b.txt\n*** End Patch"}),
+		),
+		call("file_save", sync),
+		call("file_save", first),
+	]);
+
+	let current = p.drive(run.id).await;
+
+	let saved: Vec<_> = tool_results(&current)
+		.into_iter()
+		.filter_map(|(name, result)| (name == "file_save").then_some(result))
+		.collect();
+	assert_eq!(saved.len(), 4, "{saved:?}");
+	assert_eq!(saved[0]["saved"], json!(["notes/a.txt", "notes/b.txt"]));
+	assert_eq!(saved[1]["unchanged"], 2, "{}", saved[1]);
+	assert_eq!(saved[1]["saved"], json!([]));
+	assert_eq!(saved[2]["removed"], json!(["notes/b.txt"]), "{}", saved[2]);
+	assert_eq!(
+		saved[3], saved[0],
+		"the replay returns the original receipt"
+	);
+	let manifest = p.runner.bodies("/v2/files/manifest");
+	assert_eq!(manifest.len(), 3);
+	assert_eq!(manifest[2]["missing_ok"], true);
+	assert_eq!(p.runner.calls("/v2/files/read"), 2);
+	let area = area(&p, run.id).await;
+	assert_eq!(area["revision"], saved[2]["revision"]);
+	assert_eq!(area["manifest"].as_array().unwrap().len(), 1);
+	assert_eq!(area["manifest"][0]["path"], "notes/a.txt");
+	p.close().await;
+}

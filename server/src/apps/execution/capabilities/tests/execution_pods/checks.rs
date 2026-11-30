@@ -211,3 +211,28 @@ async fn a_check_the_runner_lost_ends_uncertain_and_is_not_resent(
 	assert_ne!(current.phase(), RunPhase::Completed);
 	p.close().await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_refused_check_records_the_reason_without_accepting_completion(#[future] pod: Pod) {
+	let mut p = pod.await;
+	checked_agent(&mut p).await;
+	healthy(&p, Uuid::new_v4());
+	let run = delegate(&p).await;
+	let _worker = CapabilityWorker::start(&p);
+	until_check(&p, run.id, |_, _| p.runner.calls("/v1/operations") > 0).await;
+	p.runner.lock().check = Some(json!({
+		"status":"failed","termination_confirmed":true,"executed":false,
+		"error":{"code":"CHECK_NOT_STARTED","message":"the Runner could not start the Check"},
+	}));
+
+	let (_, _, result, _) = until_check(&p, run.id, |state, _| state == "failed").await;
+
+	assert_eq!(result["error"]["code"], "CHECK_NOT_STARTED");
+	assert_eq!(result["termination_confirmed"], true);
+	assert_eq!(result["effects_may_have_occurred"], false);
+	assert_eq!(p.runner.calls("/v1/operations"), 1);
+	let current = p.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	assert_ne!(current.phase(), RunPhase::Completed);
+	p.close().await;
+}
