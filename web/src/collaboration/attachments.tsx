@@ -1,9 +1,10 @@
 import { Button } from "../components/ui/button";
 import { useEffect, useState } from "react";
 import { Alert, Loading } from "../components/patterns";
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, Eye, FileText } from "lucide-react";
 import {
+  channelAttachmentDescription,
   channelMessageHistory,
   getChannelAttachmentDownloadUrl,
 } from "../generated/aidash";
@@ -11,16 +12,19 @@ import type { ChannelAttachment } from "../generated/models";
 import { authenticatedFetch } from "../transport";
 import { Modal, useI18n } from "../ui";
 import { collaborationCopy } from "./copy";
-import { attachmentWarningText, mergeMessagePages } from "./conversation-model";
+import {
+  attachmentWarningText,
+  descriptionTooLong,
+  mergeMessagePages,
+} from "./conversation-model";
 import { threadCopy } from "./thread-copy";
-import { workspaceCopy } from "./workspace-copy";
 
 function AttachmentPreview({
-  workspace,
+  thread,
   attachment,
   close,
 }: {
-  workspace: string;
+  thread: string;
   attachment: ChannelAttachment;
   close: () => void;
 }) {
@@ -36,7 +40,7 @@ function AttachmentPreview({
     void (async () => {
       try {
         const response = await authenticatedFetch(
-          getChannelAttachmentDownloadUrl(workspace, attachment.id),
+          getChannelAttachmentDownloadUrl(thread, attachment.id),
           { signal: controller.signal },
         );
         const blob = await response.blob();
@@ -59,7 +63,7 @@ function AttachmentPreview({
       controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [workspace, attachment.id, attachment.media_type]);
+  }, [thread, attachment.id, attachment.media_type]);
   return (
     <Modal title={attachment.filename} close={close}>
       {content.error ? (
@@ -82,10 +86,10 @@ function AttachmentPreview({
 }
 
 export function AttachmentCard({
-  workspace,
+  thread,
   attachment,
 }: {
-  workspace: string;
+  thread: string;
   attachment: ChannelAttachment;
 }) {
   const { locale } = useI18n();
@@ -102,7 +106,7 @@ export function AttachmentCard({
     setError("");
     try {
       const response = await authenticatedFetch(
-        getChannelAttachmentDownloadUrl(workspace, attachment.id),
+        getChannelAttachmentDownloadUrl(thread, attachment.id),
       );
       const url = URL.createObjectURL(await response.blob());
       const link = document.createElement("a");
@@ -152,13 +156,16 @@ export function AttachmentCard({
       </div>
       {attachment.no_assigned_agent_can_read && (
         <p className="mt-1 text-xs text-warning">
-          {attachmentWarningText(attachment.media_type, workspaceCopy[locale])}
+          {attachmentWarningText(attachment.media_type, threadCopy[locale])}
         </p>
+      )}
+      {attachment.media_type.startsWith("image/") && (
+        <ImageDescription thread={thread} attachment={attachment} />
       )}
       {error && <Alert className="mt-1">{error}</Alert>}
       {preview && (
         <AttachmentPreview
-          workspace={workspace}
+          thread={thread}
           attachment={attachment}
           close={() => setPreview(false)}
         />
@@ -167,17 +174,111 @@ export function AttachmentCard({
   );
 }
 
-export function ChannelFiles({ workspace }: { workspace: string }) {
+/** An image's Image Description and index state; only its writer can save. */
+function ImageDescription({
+  thread,
+  attachment,
+}: {
+  thread: string;
+  attachment: ChannelAttachment;
+}) {
+  const { locale } = useI18n();
+  const words = threadCopy[locale];
+  const client = useQueryClient();
+  const [editing, setEditing] = useState(false),
+    [text, setText] = useState(attachment.description ?? ""),
+    [saving, setSaving] = useState(false),
+    [error, setError] = useState("");
+  const state = attachment.index_state as
+    | keyof typeof words.indexState
+    | null
+    | undefined;
+  const tooLong = descriptionTooLong(text);
+  async function save() {
+    if (!text.trim() || tooLong) return;
+    setSaving(true);
+    setError("");
+    try {
+      await channelAttachmentDescription(thread, attachment.id, {
+        description: text.trim(),
+      });
+      setEditing(false);
+      await client.invalidateQueries({
+        queryKey: ["channel-history", thread],
+      });
+    } catch (reason) {
+      setError(
+        `${words.imageDescriptionFailed} ${reason instanceof Error ? reason.message : String(reason)}`,
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <div className="mt-1 grid max-w-md gap-1 text-xs">
+      {editing ? (
+        <form
+          className="flex items-center gap-1"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void save();
+          }}
+        >
+          <input
+            className="h-6 min-w-0 flex-1 rounded-sm border border-border bg-background px-2"
+            aria-invalid={tooLong}
+            value={text}
+            disabled={saving}
+            aria-label={`${words.imageDescription}: ${attachment.filename}`}
+            onChange={(event) => setText(event.target.value)}
+          />
+          <Button
+            size="sm"
+            variant="outline"
+            type="submit"
+            disabled={saving || tooLong}
+          >
+            {words.saveImageDescription}
+          </Button>
+        </form>
+      ) : (
+        <p className="flex items-start gap-2 text-muted-foreground">
+          {attachment.description && <span>{attachment.description}</span>}
+          <button
+            type="button"
+            className="shrink-0 text-faint underline-offset-2 hover:text-foreground hover:underline"
+            onClick={() => setEditing(true)}
+          >
+            {words.editImageDescription}
+          </button>
+        </p>
+      )}
+      {state && words.indexState[state] && (
+        <span className="text-faint" data-index-state={state}>
+          {words.indexState[state]}
+        </span>
+      )}
+      {editing && tooLong && (
+        <p className="text-destructive" role="alert">
+          {words.imageDescriptionTooLong}
+        </p>
+      )}
+      {error && <Alert>{error}</Alert>}
+    </div>
+  );
+}
+
+export function ChannelFiles({ thread }: { thread: string }) {
   const { locale } = useI18n();
   const copy = collaborationCopy[locale];
   const title =
     locale === "ja-JP" ? "チャンネルの共有ファイル" : "Shared channel files";
   const query = useInfiniteQuery({
-    queryKey: ["channel-history", workspace, null],
+    queryKey: ["channel-history", thread, null],
     initialPageParam: undefined as string | undefined,
     queryFn: ({ pageParam, signal }) =>
       channelMessageHistory(
-        workspace,
+        thread,
         { before: pageParam, limit: 40 },
         { signal },
       ),
@@ -199,13 +300,13 @@ export function ChannelFiles({ workspace }: { workspace: string }) {
         <>
           <p className="text-xs text-muted-foreground">
             {locale === "ja-JP"
-              ? "読み込んだチャンネル履歴の添付ファイルです。返信の添付は各スレッドで確認できます。"
-              : "Attachments in loaded channel history. Reply attachments are available in their threads."}
+              ? "読み込んだチャンネル履歴の添付ファイルです。"
+              : "Attachments in loaded channel history."}
           </p>
           <ul className="grid gap-1.5">
             {files.map((file) => (
               <li key={file.id} className="min-w-0">
-                <AttachmentCard workspace={workspace} attachment={file} />
+                <AttachmentCard thread={thread} attachment={file} />
               </li>
             ))}
           </ul>
@@ -221,7 +322,7 @@ export function ChannelFiles({ workspace }: { workspace: string }) {
               disabled={query.isFetchingNextPage}
               onClick={() => void query.fetchNextPage()}
             >
-              {threadCopy[locale].older}
+              {collaborationCopy[locale].older}
             </Button>
           )}
         </>

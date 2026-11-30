@@ -1,5 +1,78 @@
 use super::*;
-use aidash_domain::projection::{ProjectionVersion, native::NativeContext};
+use aidash_domain::projection::native::NativeContext;
+
+#[rstest::rstest]
+#[case("none", json!({"enabled": false}))]
+#[case("medium", json!({"effort": "medium"}))]
+fn openrouter_reasoning_request_shape(#[case] effort: &str, #[case] expected: Value) {
+	let config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","model_id":"fixture","endpoint":"https://openrouter.ai/api/v1","context_window":62000,"max_output_tokens":1024,"modalities":["text"],"cost":{},"reasoning_effort":effort})).unwrap();
+	let body = request_body(
+		&config,
+		&ModelRequest::default(),
+		vec![],
+		None,
+		None,
+		Default::default(),
+	);
+	assert_eq!(body["reasoning"], expected);
+}
+
+fn body_for(provider: &str, effort: &str) -> Value {
+	let config: ModelConfig = serde_json::from_value(json!({"provider":provider,"model_id":"openai/gpt-6","endpoint":"https://openrouter.ai/api/v1","context_window":62000,"max_output_tokens":1024,"modalities":["text"],"cost":{},"reasoning_effort":effort,"cache_mode":"none"})).unwrap();
+	let request = ModelRequest {
+		instructions: "Be brief".into(),
+		disable_provider_transforms: true,
+		..Default::default()
+	};
+	request_body(
+		&config,
+		&request,
+		vec!["vendor/route".into()],
+		Some("SALT\n"),
+		Some("session"),
+		Default::default(),
+	)
+}
+
+/// A Keyless endpoint receives only Chat Completions fields; the effort is
+/// passed through unchanged as `reasoning_effort` (#1169).
+#[rstest::rstest]
+#[case("none")]
+#[case("minimal")]
+#[case("xhigh")]
+#[case("max")]
+fn keyless_request_carries_only_chat_completions_fields(#[case] effort: &str) {
+	let body = body_for("openai_compatible", effort);
+	for field in [
+		"provider",
+		"session_id",
+		"transforms",
+		"prompt_cache_options",
+		"reasoning",
+	] {
+		assert!(
+			body.get(field).is_none(),
+			"{field} reached a Keyless endpoint"
+		);
+	}
+	assert_eq!(body["reasoning_effort"], effort);
+	assert_eq!(body["model"], "openai/gpt-6");
+	// The Cache Salt is content, not a field, so it stays.
+	assert_eq!(body["messages"][0]["content"], "SALT\nBe brief");
+	assert!(!body.to_string().contains("cache_control"));
+}
+
+#[test]
+fn openrouter_request_keeps_its_routing_fields() {
+	let body = body_for("openrouter", "high");
+	assert_eq!(body["provider"]["only"], json!(["vendor/route"]));
+	assert_eq!(body["provider"]["require_parameters"], true);
+	assert_eq!(body["session_id"], "session");
+	assert_eq!(body["transforms"], json!([]));
+	assert_eq!(body["prompt_cache_options"], json!({"mode": "explicit"}));
+	assert_eq!(body["reasoning"], json!({"effort": "high"}));
+	assert!(body.get("reasoning_effort").is_none());
+}
 
 /// The adapter's clients with production-like deadlines.
 fn test_clients() -> crate::keyless::Clients {
@@ -22,22 +95,17 @@ fn permitting(endpoint: &str) -> aidash_application::provider_access::KeylessAcc
 	)
 }
 
-#[rstest::rstest]
-#[case::legacy(ProjectionVersion::Legacy)]
-// Native envelopes text labels as data, so the label grows by its envelope
-// and a second level of JSON escaping.
-#[case::native(ProjectionVersion::Native)]
-fn media_reservation_covers_complete_request_growth(#[case] version: ProjectionVersion) {
+// Native envelopes text labels as data, adding a layer of JSON escaping.
+#[test]
+fn media_reservation_covers_complete_request_growth() {
 	let history = json!({"history":"quoted \\\"text\\\" and 日本語"});
-	let context = match version {
-		ProjectionVersion::Native => aidash_domain::provider::ModelContext::Native(NativeContext {
-			attachments: Vec::new(),
-			history: Vec::new(),
-			volatile: history.to_string(),
-			harness: None,
-		}),
-		_ => history.into(),
-	};
+	let context = aidash_domain::provider::ModelContext::Native(NativeContext {
+		standalone: false,
+		attachments: Vec::new(),
+		history: Vec::new(),
+		volatile: history.to_string(),
+		harness: None,
+	});
 	let mut request = ModelRequest {
 		provider_tools: vec![],
 		instructions: "Inspect the media".into(),
@@ -70,7 +138,6 @@ fn media_reservation_covers_complete_request_growth(#[case] version: ProjectionV
 			<= without_media.saturating_add(
 				ModelRequest::content_parts_reservation(
 					&request.content_parts,
-					version,
 					Default::default(),
 				)
 				.unwrap()
@@ -84,7 +151,7 @@ fn parses_openrouter_tool_calls() {
 	assert_eq!(result.tool_calls[0].arguments, json!({"q":"Rust"}));
 }
 #[rstest::rstest]
-fn whitespace_only_tool_call_content_is_not_a_workspace_message() {
+fn whitespace_only_tool_call_content_is_not_a_thread_message() {
 	let result = parse(json!({"choices":[{"finish_reason":"tool_calls","message":{"content":" \n\t ","tool_calls":[{"id":"one","function":{"name":"search","arguments":"{}"}}]}}]})).unwrap();
 	assert!(result.text.is_empty());
 	assert_eq!(result.tool_calls.len(), 1);
@@ -389,7 +456,7 @@ mod exact_routes {
 		}
 		let context = Context {
 			data_protection: aidash_domain::data_protection::DataProtection {
-				model_call_zdr: false,
+				level: aidash_domain::data_protection::Level::NoRestriction,
 				..Default::default()
 			},
 			..Default::default()
@@ -876,10 +943,7 @@ fn only_context_policy_requests_disable_openrouter_transforms(
 
 mod cache_salt {
 	use super::*;
-	use aidash_domain::{
-		projection::CacheScope,
-		provider::{ModelContext, OrderedContext},
-	};
+	use aidash_domain::{projection::CacheScope, provider::ModelContext};
 	use axum::{Json, Router, routing::post};
 
 	const SECRET_ONE: &str = "fixture-cache-salt-secret-one";
@@ -942,7 +1006,7 @@ mod cache_salt {
 				"context_window": 100_000,
 				"modalities": ["text"],
 				"cost": {},
-				"projection_versions": ["legacy", "ordered", "native"]
+
 			});
 			if let Some(mode) = cache_mode {
 				config["cache_mode"] = json!(mode);
@@ -992,7 +1056,7 @@ mod cache_salt {
 		}
 	}
 
-	fn legacy() -> ModelRequest {
+	fn standalone() -> ModelRequest {
 		ModelRequest {
 			provider_tools: vec![],
 			instructions: "Shared instructions".into(),
@@ -1010,17 +1074,6 @@ mod cache_salt {
 		}
 	}
 
-	fn ordered(scope: CacheScope) -> ModelRequest {
-		ModelRequest {
-			context: ModelContext::Ordered(OrderedContext {
-				stable: r#"{"identity":"fixture"}"#.into(),
-				volatile: r#"{"workspace":{}}"#.into(),
-			}),
-			cache_scope: Some(scope),
-			..legacy()
-		}
-	}
-
 	/// A Native request with one complete Model Turn.
 	fn native(scope: CacheScope) -> ModelRequest {
 		let mut context = aidash_domain::context::Context::default();
@@ -1029,6 +1082,7 @@ mod cache_salt {
 			epoch: 1,
 			text: String::new(),
 			calls: vec!["call-1".into()],
+			reasoning: None,
 		});
 		context.push(aidash_domain::context::ContextEvent::tool(
 			aidash_domain::provider::ToolCall {
@@ -1041,10 +1095,10 @@ mod cache_salt {
 		ModelRequest {
 			context: ModelContext::Native(aidash_domain::projection::native::native_context(
 				&context,
-				&json!({"identity":"fixture","workspace":{}}),
+				&json!({"identity":"fixture","thread":{}}),
 			)),
 			cache_scope: Some(scope),
-			..legacy()
+			..standalone()
 		}
 	}
 
@@ -1058,9 +1112,9 @@ mod cache_salt {
 
 	#[rstest::rstest]
 	#[tokio::test]
-	async fn legacy_requests_are_sent_without_a_salt() {
+	async fn standalone_requests_are_sent_without_a_salt() {
 		let mut upstream = Upstream::start().await;
-		let request = legacy();
+		let request = standalone();
 		for keys in [Some(keys()), None] {
 			upstream
 				.provider(keys)
@@ -1078,9 +1132,9 @@ mod cache_salt {
 
 	#[rstest::rstest]
 	#[tokio::test]
-	async fn ordered_requests_start_system_with_the_tenant_salt() {
+	async fn native_requests_start_system_with_the_tenant_salt() {
 		let mut upstream = Upstream::start().await;
-		let request = ordered(scope("tenant-a", 1));
+		let request = native(scope("tenant-a", 1));
 		upstream
 			.provider(Some(keys()))
 			.infer(request.clone(), &aidash_application::ports::NoProgress)
@@ -1125,7 +1179,7 @@ mod cache_salt {
 			scope("tenant-a", 1),
 		] {
 			provider
-				.infer(ordered(scope), &aidash_application::ports::NoProgress)
+				.infer(native(scope), &aidash_application::ports::NoProgress)
 				.await
 				.unwrap();
 		}
@@ -1153,7 +1207,7 @@ mod cache_salt {
 		let error = upstream
 			.provider(keys)
 			.infer(
-				ordered(scope("tenant-a", version)),
+				native(scope("tenant-a", version)),
 				&aidash_application::ports::NoProgress,
 			)
 			.await
@@ -1171,7 +1225,7 @@ mod cache_salt {
 		let marked = ModelRequest {
 			cache_breakpoints: true,
 			disable_provider_transforms: false,
-			..ordered(scope("tenant-a", 1))
+			..native(scope("tenant-a", 1))
 		};
 		let expected_line = keys().line(&scope("tenant-a", 1)).unwrap();
 		// Act
@@ -1181,7 +1235,7 @@ mod cache_salt {
 			.unwrap();
 		provider
 			.infer(
-				ordered(scope("tenant-a", 1)),
+				native(scope("tenant-a", 1)),
 				&aidash_application::ports::NoProgress,
 			)
 			.await
@@ -1194,11 +1248,11 @@ mod cache_salt {
 			json!([{"type":"text","text":format!("{expected_line}Shared instructions"),"cache_control":ephemeral}])
 		);
 		let parts = bodies[0]["messages"][1]["content"].as_array().unwrap();
+		assert!(parts[0].get("cache_control").is_none());
 		assert_eq!(
-			parts[0]["cache_control"], ephemeral,
-			"the Stable Prefix part"
+			bodies[0]["messages"][3]["content"][0]["cache_control"], ephemeral,
+			"the last tool result marks the Stable Prefix"
 		);
-		assert!(parts[1].get("cache_control").is_none(), "the volatile part");
 		assert_eq!(bodies[0]["messages"][1], marked.input_body()["messages"][1]);
 		assert_eq!(bodies[0]["provider"]["zdr"], true);
 		assert!(!bodies[1].to_string().contains("cache_control"));
@@ -1251,7 +1305,7 @@ mod cache_salt {
 			"modalities": ["text"],
 			"cost": {},
 			"cache_mode": "explicit",
-			"projection_versions": ["legacy", "ordered"]
+
 		});
 		let provider = salted_provider(
 			test_clients(),
@@ -1266,7 +1320,7 @@ mod cache_salt {
 			.infer(
 				ModelRequest {
 					cache_breakpoints: breakpoints,
-					..ordered(scope("tenant-a", 1))
+					..native(scope("tenant-a", 1))
 				},
 				&aidash_application::ports::NoProgress,
 			)
@@ -1300,7 +1354,7 @@ mod cache_salt {
 		let marked = ModelRequest {
 			cache_breakpoints: true,
 			disable_provider_transforms: false,
-			..ordered(scope("tenant-a", 1))
+			..native(scope("tenant-a", 1))
 		};
 		// Act
 		let error = upstream
@@ -1321,7 +1375,7 @@ mod cache_salt {
 		let keys = keys();
 		let line = keys.line(&scope("tenant-a", 2)).unwrap();
 		let digest = line.trim_end().rsplit(':').next().unwrap().to_owned();
-		let request = ordered(scope("tenant-a", 2));
+		let request = native(scope("tenant-a", 2));
 		let rendered = [
 			format!("{keys:?}"),
 			format!(
@@ -1383,52 +1437,14 @@ mod cache_salt {
 			.iter()
 			.map(|m| m["role"].as_str().unwrap())
 			.collect();
-		assert_eq!(roles, ["system", "user", "assistant", "tool", "user"]);
+		// Since #942 no step state trails the history when nothing changed:
+		// an empty thread is evidence and appends nothing.
+		assert_eq!(roles, ["system", "user", "assistant", "tool"]);
 		assert_eq!(messages[0]["content"][0]["cache_control"], ephemeral);
 		let attachment = messages[1]["content"].as_array().unwrap();
 		assert_eq!(attachment.last().unwrap()["cache_control"], ephemeral);
 		assert_eq!(messages[3]["content"][0]["cache_control"], ephemeral);
 		assert_eq!(body.to_string().matches("cache_control").count(), 3);
-		assert!(messages[4]["content"].is_string(), "the volatile message");
-	}
-
-	/// Only Native has a previous-step position to mark. An Ordered Agent's
-	/// provider activity is spliced in after `system`, and those messages were
-	/// never breakpoints, so marking one would pay a write nothing reads.
-	#[tokio::test]
-	async fn an_ordered_request_on_a_gpt_route_marks_no_previous_step() {
-		// Arrange
-		let mut upstream = Upstream::start().await;
-		let provider = upstream.route(Some(keys()), "openai/gpt-6.1-terra", Some("explicit"));
-		let activity = |text: &str| json!({"kind":"assistant","text":text,"provider_activity":[{"type":"datetime_call"}]});
-		let marked = ModelRequest {
-			context: ModelContext::Ordered(OrderedContext {
-				stable:
-					json!({"identity":"fixture","history":[activity("first"), activity("second")]})
-						.to_string(),
-				volatile: r#"{"workspace":{}}"#.into(),
-			}),
-			cache_breakpoints: true,
-			..ordered(scope("tenant-a", 1))
-		};
-		// Act
-		provider
-			.infer(marked, &aidash_application::ports::NoProgress)
-			.await
-			.unwrap();
-		// Assert: system and the Stable Prefix part only, not the spliced turns.
-		let bodies = upstream.bodies();
-		let body = &bodies[0];
-		assert_eq!(body["prompt_cache_options"], json!({"mode":"explicit"}));
-		let messages = body["messages"].as_array().unwrap();
-		let roles: Vec<&str> = messages
-			.iter()
-			.map(|m| m["role"].as_str().unwrap())
-			.collect();
-		assert_eq!(roles, ["system", "assistant", "assistant", "user"]);
-		assert!(messages[1]["content"].is_string());
-		assert!(messages[2]["content"].is_string());
-		assert_eq!(body.to_string().matches("cache_control").count(), 2);
 	}
 
 	#[rstest::rstest]
@@ -1507,7 +1523,7 @@ mod cache_salt {
 	}
 
 	#[rstest::rstest]
-	#[case::legacy_has_no_scope(legacy(), Some(uuid::Uuid::from_u128(7)))]
+	#[case::legacy_has_no_scope(standalone(), Some(uuid::Uuid::from_u128(7)))]
 	#[case::outside_a_run(native(scope("tenant-a", 1)), None)]
 	#[tokio::test]
 	async fn requests_without_a_scope_or_a_run_send_no_session_id(
@@ -1561,7 +1577,8 @@ mod cache_salt {
 			.iter()
 			.map(|m| m["role"].as_str().unwrap())
 			.collect();
-		assert_eq!(roles, ["system", "user", "assistant", "tool", "user"]);
+		// Since #942 no step state trails the history when nothing changed.
+		assert_eq!(roles, ["system", "user", "assistant", "tool"]);
 		assert_eq!(messages[2]["tool_calls"][0]["id"], "call-1");
 		assert_eq!(messages[3]["tool_call_id"], "call-1");
 		assert_eq!(messages[3]["content"][0]["cache_control"], ephemeral);
@@ -1571,54 +1588,6 @@ mod cache_salt {
 			marked.input_body()["messages"].as_array().unwrap()[1..]
 		);
 		assert_eq!(body["provider"]["zdr"], true);
-	}
-
-	#[rstest::rstest]
-	#[case::undeclared(json!(["legacy", "ordered"]))]
-	#[case::legacy_only(json!(null))]
-	#[tokio::test]
-	async fn a_forced_unsupported_projection_fails_typed_before_any_request(
-		#[case] versions: Value,
-	) {
-		// Arrange
-		let mut upstream = Upstream::start().await;
-		let mut config = json!({
-			"provider": "openrouter",
-			"model_id": "fixture",
-			"endpoint": upstream.endpoint,
-			"context_window": 100_000,
-			"modalities": ["text"],
-			"cost": {}
-		});
-		if !versions.is_null() {
-			config["projection_versions"] = versions;
-		}
-		let provider = salted_provider(
-			test_clients(),
-			serde_json::from_value(config).unwrap(),
-			Arc::new(permitting(&upstream.endpoint)),
-			Default::default(),
-			Some(keys()),
-		)
-		.unwrap();
-		// Act
-		let error = provider
-			.infer(
-				native(scope("tenant-a", 1)),
-				&aidash_application::ports::NoProgress,
-			)
-			.await
-			.unwrap_err();
-		// Assert
-		assert!(
-			matches!(
-				&error,
-				Error::UnsupportedProjection { model, version }
-					if model == "fixture" && *version == aidash_domain::projection::ProjectionVersion::Native
-			),
-			"{error:?}"
-		);
-		assert!(upstream.bodies().is_empty());
 	}
 }
 
@@ -1641,6 +1610,7 @@ fn provider_tools_activity_survives_acceptance_and_model_authored_history() {
 		text: accepted.text,
 		calls: vec![],
 		provider_activity: accepted.provider_activity,
+		reasoning: None,
 	});
 	context.push(aidash_domain::context::ContextEvent::Assistant {
 		epoch: 2,
@@ -1649,8 +1619,8 @@ fn provider_tools_activity_survives_acceptance_and_model_authored_history() {
 		provider_activity: vec![
 			json!({"type":"datetime_call","result":{"datetime":"2026-10-27T00:00:00Z"}}),
 		],
+		reasoning: None,
 	});
-	assert!(context.history.iter().all(|entry| entry.research.is_none()));
 	let restored = serde_json::from_value(serde_json::to_value(&context).unwrap()).unwrap();
 	let native = aidash_domain::projection::native::native_context(&restored, &json!({}));
 	let request = ModelRequest {
@@ -1786,6 +1756,11 @@ async fn provider_tools_transport_sends_only_pinned_entries_and_signs_the_same_c
 			Context {
 				tenant: "tenant".into(),
 				run: Some(uuid::Uuid::new_v4()),
+				// Provider tools run only at No Restriction (#962).
+				data_protection: aidash_domain::data_protection::DataProtection {
+					level: aidash_domain::data_protection::Level::NoRestriction,
+					..Default::default()
+				},
 				..Default::default()
 			},
 		)
@@ -1835,4 +1810,60 @@ async fn provider_tools_transport_sends_only_pinned_entries_and_signs_the_same_c
 	}
 	assert_eq!(access.contexts.lock().unwrap().len(), 7);
 	assert!(bodies.try_recv().is_err());
+}
+
+/// A non-streamed completion keeps its `reasoning_details` exactly, Gemini
+/// signature and encrypted entries included, and the next Native request sends
+/// them back unchanged on the assistant message (#942).
+#[test]
+fn chat_reasoning_details_are_captured_and_sent_back_unchanged() {
+	use aidash_domain::{
+		context::{Context, ContextEvent},
+		provider::{ModelContext, reasoning::Reasoning},
+	};
+	let details = json!([
+		{"type":"reasoning.text","text":"Need the weather.","signature":null,"format":"google-gemini-v1","index":0},
+		{"type":"reasoning.encrypted","data":"gemini-thought-signature","id":"call_1","format":"google-gemini-v1","index":1},
+		{"type":"reasoning.encrypted","data":"enc-blob","id":"rs_1","format":"openai-responses-v1","index":2}
+	]);
+	let body = json!({"choices":[{"finish_reason":"tool_calls","message":{
+		"content":null,"reasoning":"Need the weather.","reasoning_details":details,
+		"tool_calls":[{"id":"call_1","type":"function","function":{"name":"weather","arguments":"{}"}}]
+	}}],"usage":{"prompt_tokens":3,"completion_tokens":5}});
+	let response = parse_openai(body.to_string().as_bytes()).unwrap();
+	let Some(Reasoning::ChatDetails { details: kept }) = &response.reasoning else {
+		panic!("reasoning_details were not captured");
+	};
+	assert_eq!(json!(kept), details);
+
+	let mut context = Context::default();
+	context.push(ContextEvent::Assistant {
+		provider_activity: vec![],
+		epoch: 1,
+		text: response.text.clone(),
+		calls: vec!["call_1".into()],
+		reasoning: response.reasoning.clone(),
+	});
+	context.push(ContextEvent::tool(
+		response.tool_calls[0].clone(),
+		json!({"sunny": true}),
+	));
+	let request = ModelRequest {
+		context: ModelContext::Native(aidash_domain::projection::native::native_context(
+			&context,
+			&Value::Null,
+		)),
+		..Default::default()
+	};
+	let config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","model_id":"fixture","endpoint":"https://openrouter.ai/api/v1","context_window":62000,"modalities":["text"],"cost":{}})).unwrap();
+	let sent = request_body(&config, &request, vec![], None, None, Default::default());
+	let assistant = sent["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|message| message["role"] == "assistant")
+		.unwrap();
+	assert_eq!(assistant["reasoning_details"], details);
+	assert!(assistant.get("reasoning").is_none());
+	assert!(!sent.to_string().contains("_reasoning_items"));
 }

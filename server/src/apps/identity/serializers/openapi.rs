@@ -14,8 +14,8 @@ use crate::apps::identity::serializers::policies::AuthorizationUpdate;
 use crate::apps::identity::serializers::policies::CredentialInput;
 use crate::apps::identity::serializers::policies::{
 	CatalogApprovalRequestPage, CatalogApprovalRequestView, CatalogApprovals, CatalogImpactQuery,
-	CatalogInput, CatalogRequestDecline, CatalogRequestInput, CatalogRequestPage,
-	CatalogReviewQuery, CatalogReviewResult,
+	CatalogInput, CatalogMailPreference, CatalogPendingCount, CatalogRequestDecline,
+	CatalogRequestInput, CatalogRequestPage, CatalogReviewQuery, CatalogReviewResult,
 };
 use crate::apps::identity::serializers::remote::PrepareInput;
 use crate::apps::identity::serializers::remote::Prepared;
@@ -31,6 +31,47 @@ use reinhardt::rest::openapi::OpenApiSchema;
 use serde_json::Value;
 
 pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) -> Result<()> {
+	contracts.response::<_, super::tenant_administration::TenantAdministration>(
+		document,
+		views::tenant_administration::overview,
+		200,
+		"application/json",
+	)?;
+	contracts.path(
+		document,
+		views::tenant_administration::overview,
+		&["String"],
+	)?;
+	contracts.response::<_, Vec<super::tenant_administration::InvitationApprovalNotice>>(
+		document,
+		views::tenant_administration::invitation_approvals,
+		200,
+		"application/json",
+	)?;
+	contracts.path(
+		document,
+		views::tenant_administration::invitation_approvals,
+		&["String"],
+	)?;
+	{
+		use super::tenant_administration::CredentialMaximum;
+		use views::tenant_administration::{credential_maximum, set_credential_maximum};
+		contracts.response::<_, CredentialMaximum>(
+			document,
+			credential_maximum,
+			200,
+			"application/json",
+		)?;
+		contracts.path(document, credential_maximum, &["String"])?;
+		contracts.request::<_, CredentialMaximum>(document, set_credential_maximum)?;
+		contracts.response::<_, CredentialMaximum>(
+			document,
+			set_credential_maximum,
+			200,
+			"application/json",
+		)?;
+		contracts.path(document, set_credential_maximum, &["String"])?;
+	}
 	{
 		use super::manual_keys as k;
 		use views::manual_keys as v;
@@ -79,6 +120,82 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	)?;
 
 	use super::desktop;
+	{
+		use super::memory_scope::{Settings, Update};
+		use views::memory_scope as view;
+		contracts.response::<_, Settings>(document, view::get, 200, "application/json")?;
+		contracts.path(document, view::get, &["String"])?;
+		contracts.request::<_, Update>(document, view::update)?;
+		contracts.response::<_, Settings>(document, view::update, 200, "application/json")?;
+		contracts.path(document, view::update, &["String"])?;
+	}
+	{
+		use super::execution_settings::{TenantExecutionSettings, TenantExecutionSettingsUpdate};
+		use views::execution_settings as view;
+		contracts.response::<_, TenantExecutionSettings>(
+			document,
+			view::get,
+			200,
+			"application/json",
+		)?;
+		contracts.path(document, view::get, &["String"])?;
+		contracts.request::<_, TenantExecutionSettingsUpdate>(document, view::update)?;
+		contracts.response::<_, TenantExecutionSettings>(
+			document,
+			view::update,
+			200,
+			"application/json",
+		)?;
+		contracts.path(document, view::update, &["String"])?;
+	}
+	{
+		use super::standing_instructions::{Instructions, Update};
+		use views::standing_instructions as view;
+		contracts.response::<_, Instructions>(document, view::tenant, 200, "application/json")?;
+		contracts.path(document, view::tenant, &["String"])?;
+		contracts.request::<_, Update>(document, view::tenant_update)?;
+		contracts.response::<_, Instructions>(
+			document,
+			view::tenant_update,
+			200,
+			"application/json",
+		)?;
+		contracts.path(document, view::tenant_update, &["String"])?;
+		contracts.response::<_, Instructions>(document, view::node, 200, "application/json")?;
+		contracts.path(document, view::node, &["String", "String"])?;
+		contracts.request::<_, Update>(document, view::node_update)?;
+		contracts.response::<_, Instructions>(
+			document,
+			view::node_update,
+			200,
+			"application/json",
+		)?;
+		contracts.path(document, view::node_update, &["String", "String"])?;
+	}
+	{
+		use super::budgets::{BudgetUpdate, BudgetView};
+		use aidash_domain::budgets::Definition;
+		use views::budgets as view;
+		contracts.response::<_, Vec<BudgetView>>(document, view::list, 200, "application/json")?;
+		contracts.path(document, view::list, &["String"])?;
+		contracts.request::<_, Definition>(document, view::create)?;
+		contracts.response::<_, BudgetView>(document, view::create, 200, "application/json")?;
+		contracts.path(document, view::create, &["String"])?;
+		contracts.request::<_, BudgetUpdate>(document, view::update)?;
+		contracts.response::<_, BudgetView>(document, view::update, 200, "application/json")?;
+		contracts.path(document, view::update, &["String", "Uuid"])?;
+		contracts.empty(document, view::remove, 204)?;
+		contracts.path(document, view::remove, &["String", "Uuid"])?;
+	}
+	{
+		use super::flows::FlowStopped;
+		use aidash_application::org_chart::OrgChart;
+		use views::org_chart as view;
+		contracts.response::<_, OrgChart>(document, view::chart, 200, "application/json")?;
+		contracts.path(document, view::chart, &["String"])?;
+		contracts.response::<_, FlowStopped>(document, view::stop_flow, 200, "application/json")?;
+		contracts.path(document, view::stop_flow, &["String", "Uuid"])?;
+	}
 	{
 		use super::data_protection::{Impact, Settings};
 		use aidash_domain::data_protection::DataProtection;
@@ -182,6 +299,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 			contracts.path(document, views::nodes::purge, &["String", "String"])?;
 			{
 				use super::node_registrations as r;
+				use super::tool_asks::{ToolAskPage, ToolAsks};
 				contracts.response::<_, Vec<r::RegistrationRecord>>(
 					document,
 					views::node_registrations::list,
@@ -219,6 +337,34 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 					views::node_registrations::set,
 					&["String", "String"],
 				)?;
+				contracts.request::<_, r::ToolListsInput>(
+					document,
+					views::node_registrations::set_tool_lists,
+				)?;
+				contracts.response::<_, r::RegistrationRecord>(
+					document,
+					views::node_registrations::set_tool_lists,
+					200,
+					"application/json",
+				)?;
+				contracts.path(
+					document,
+					views::node_registrations::set_tool_lists,
+					&["String", "String", "String"],
+				)?;
+				contracts.response::<_, ToolAsks>(
+					document,
+					views::node_registrations::tool_asks,
+					200,
+					"application/json",
+				)?;
+				contracts.path(
+					document,
+					views::node_registrations::tool_asks,
+					&["String", "String", "String"],
+				)?;
+				contracts
+					.query::<_, ToolAskPage>(document, views::node_registrations::tool_asks)?;
 			}
 		}
 		contracts.response::<_, t::CreatedTenant>(
@@ -430,6 +576,14 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	)?;
 	contracts.query::<_, pc::Page>(document, views::provider_credentials::list)?;
 	contracts.path(document, views::provider_credentials::list, &["String"])?;
+	contracts.request::<_, pc::Supply>(document, views::provider_credentials::supply)?;
+	contracts.response::<_, pc::Supplied>(
+		document,
+		views::provider_credentials::supply,
+		200,
+		"application/json",
+	)?;
+	contracts.path(document, views::provider_credentials::supply, &["String"])?;
 	contracts.response::<_, Metadata>(
 		document,
 		views::provider_credentials::get_record,
@@ -621,7 +775,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 			200,
 			"application/json",
 		)?;
-		contracts.path(document, v::thread_mode, &["Uuid", "Uuid"])?;
+		contracts.path(document, v::thread_mode, &["Uuid"])?;
 		contracts.request::<_, approval::ThreadModeUpdate>(document, v::set_thread_mode)?;
 		contracts.response::<_, approval::ThreadMode>(
 			document,
@@ -629,7 +783,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 			200,
 			"application/json",
 		)?;
-		contracts.path(document, v::set_thread_mode, &["Uuid", "Uuid"])?;
+		contracts.path(document, v::set_thread_mode, &["Uuid"])?;
 	}
 
 	contracts.response::<_, desktop::Started>(
@@ -788,6 +942,44 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		views::policies::catalog_requests_pending,
 		&["String"],
 	)?;
+
+	contracts.response::<_, CatalogMailPreference>(
+		document,
+		views::policies::catalog_mail_preference,
+		200,
+		"application/json",
+	)?;
+	contracts.path(
+		document,
+		views::policies::catalog_mail_preference,
+		&["String"],
+	)?;
+	contracts.request::<_, CatalogMailPreference>(
+		document,
+		views::policies::set_catalog_mail_preference,
+	)?;
+	contracts.response::<_, CatalogMailPreference>(
+		document,
+		views::policies::set_catalog_mail_preference,
+		200,
+		"application/json",
+	)?;
+	contracts.path(
+		document,
+		views::policies::set_catalog_mail_preference,
+		&["String"],
+	)?;
+	contracts.response::<_, CatalogPendingCount>(
+		document,
+		views::policies::catalog_requests_pending_count,
+		200,
+		"application/json",
+	)?;
+	contracts.path(
+		document,
+		views::policies::catalog_requests_pending_count,
+		&["String"],
+	)?;
 	contracts.response::<_, IssuedCredential>(
 		document,
 		views::policies::issue_credential,
@@ -805,6 +997,39 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	contracts.path(document, views::policies::credentials, &["String"])?;
 	contracts
 		.query::<_, super::policies::CredentialPage>(document, views::policies::credentials)?;
+	contracts.response::<_, serde_json::Value>(
+		document,
+		views::remote_commands::delivery_prepare,
+		200,
+		"application/json",
+	)?;
+	contracts
+		.request::<_, crate::apps::identity::serializers::remote_execution_commands::DeliveryOpen>(
+			document,
+			views::remote_commands::delivery_prepare,
+		)?;
+	contracts.response::<_, serde_json::Value>(
+		document,
+		views::remote_commands::delivery_commit,
+		200,
+		"application/json",
+	)?;
+	contracts
+		.request::<_, crate::apps::identity::serializers::remote_execution_commands::DeliveryOpen>(
+			document,
+			views::remote_commands::delivery_commit,
+		)?;
+	contracts.response::<_, serde_json::Value>(
+		document,
+		views::remote_commands::delivery_chunk,
+		200,
+		"application/json",
+	)?;
+	contracts
+		.request::<_, crate::apps::identity::serializers::remote_execution_commands::DeliveryChunk>(
+			document,
+			views::remote_commands::delivery_chunk,
+		)?;
 	contracts.response::<_, super::policies::CredentialRevocation>(
 		document,
 		views::policies::revoke_credential,
@@ -869,7 +1094,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
-	contracts.query::<_, crate::apps::execution::serializers::research::HistoryPage>(
+	contracts.query::<_, crate::apps::execution::serializers::history::HistoryPage>(
 		document,
 		views::policies::safety_stops,
 	)?;

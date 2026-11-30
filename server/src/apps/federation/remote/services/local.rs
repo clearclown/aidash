@@ -19,7 +19,7 @@
 use crate::{
 	Error, Result,
 	apps::federation::transactions::{
-		Manifest, serializers::authority::Preflight, services::protocol::Transactions,
+		Share, serializers::authority::Preflight, services::protocol::Transactions,
 	},
 	federation::Federation,
 	transactions::gate::ReadLease,
@@ -78,10 +78,15 @@ fn header(headers: &HeaderMap, name: &str) -> Option<String> {
 fn response(response: Response) -> Outcome {
 	Outcome {
 		status: response.status.as_u16(),
-		semantic_reason: header(&response.headers, "x-aidash-semantic-reason")
-			.and_then(|reason| serde_json::from_value(json!(reason)).ok()),
+		// As the HTTP client does: the specific cause first, then the reason
+		// established peers read.
+		semantic_reason: ["x-aidash-semantic-cause", "x-aidash-semantic-reason"]
+			.into_iter()
+			.filter_map(|name| header(&response.headers, name))
+			.find_map(|reason| serde_json::from_value(json!(reason)).ok()),
 		execution_refusal: header(&response.headers, "x-aidash-execution-refusal")
-			.and_then(|reason| serde_json::from_value(json!(reason)).ok()),
+			.as_deref()
+			.and_then(aidash_domain::federation::execution::Refusal::from_header),
 		transaction_pending: header(&response.headers, "x-aidash-transaction-pending")
 			.is_some_and(|value| value == "1"),
 		policy_busy: header(&response.headers, "x-aidash-policy-busy")
@@ -296,6 +301,26 @@ async fn dispatch(
 			let input = checked!(body, remote_execution::commands::Input);
 			respond(boxed(|| remote_execution::commands::handle(f, admitted, input)).await)
 		}
+		("POST", ["scoped", "execution", "deliveries", "prepare"]) => {
+			let input = checked!(body, remote_execution::commands::DeliveryOpen);
+			respond(
+				boxed(|| remote_execution::commands::delivery_prepare(f, admitted, input)).await,
+			)
+		}
+		("POST", ["scoped", "execution", "deliveries", "chunks"]) => {
+			let input = checked!(body, remote_execution::commands::DeliveryChunk);
+			respond(boxed(|| remote_execution::commands::delivery_chunk(f, admitted, input)).await)
+		}
+		("POST", ["scoped", "execution", "deliveries", "commit"]) => {
+			let input = checked!(body, remote_execution::commands::DeliveryOpen);
+			respond(boxed(|| remote_execution::commands::delivery_commit(f, admitted, input)).await)
+		}
+		("POST", ["thread-attachment", "1", "fetch"]) => {
+			let input = checked!(body, remote_execution::commands::AttachmentInput);
+			respond(
+				boxed(|| remote_execution::commands::thread_attachment(f, admitted, input)).await,
+			)
+		}
 		("POST", ["scoped", "execution", "grants", "activation"]) => {
 			let input = input!(body, VerifyInput);
 			respond(boxed(|| remote_execution::activation_binding(f, admitted, input)).await)
@@ -333,6 +358,10 @@ async fn dispatch(
 			let input = input!(body, DiscoveryInput);
 			respond(boxed(|| identity_peer::discover_for(f, admitted, input)).await)
 		}
+		// The view reads no body: the sender is the whole question (ADR 0139).
+		("POST", ["scoped", "tools", "discover"]) => {
+			respond(boxed(|| identity_peer::tools_discover_for(f, admitted)).await)
+		}
 		("POST", ["scoped", "graph"]) => {
 			let input = checked!(body, identity_peer::graph::GraphRequest);
 			respond(boxed(|| identity_peer::graph::project(f, admitted, input)).await)
@@ -349,6 +378,17 @@ async fn dispatch(
 		}
 		("POST", ["scoped", "files", operation]) => {
 			boxed(|| files(f, admitted, operation, body)).await
+		}
+		// An event for a Duty's `node_event` trigger from another Node of this
+		// Deployment (#1013), as the `duty-node-event` view handles it.
+		("POST", ["scoped", "duty-events"]) => {
+			use crate::apps::workspaces::{
+				serializers::duties::NodeEventInput, services::duty_events::receive_from_node,
+			};
+			let input = input!(body, NodeEventInput);
+			respond(
+				boxed(|| receive_from_node(&f, admitted, input.trigger_id, input.payload)).await,
+			)
 		}
 		(
 			"POST",
@@ -386,7 +426,7 @@ async fn dispatch(
 				operation @ ("reserve" | "prepare" | "finish"),
 			],
 		) => {
-			let manifest = input!(body, Manifest);
+			let manifest = input!(body, Share);
 			let service = Transactions::for_peers(f);
 			match *operation {
 				"reserve" => respond(boxed(|| service.reserve(admitted, manifest)).await),

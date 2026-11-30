@@ -2,7 +2,7 @@
 //! labels, the deployment-wide Tenancy Rules, the initial policy of a Tenant
 //! created through Aidash, the conservative last-administrator check, and
 //! Tenant Deletion.
-use crate::approval_rules::{APPROVAL_ADVANCE, MODE_AUTO};
+use crate::approval_rules::{APPROVAL_ADVANCE, MODE_AUTO, MODE_BYPASS, MODE_RESOURCE};
 use crate::identity::tenant_administration::{self as administration, COLLECTION};
 use crate::offering::Offering;
 use crate::policy::{
@@ -37,7 +37,7 @@ pub const MEMBER_TOOL_APPROVAL: &str = "members-tool-call-approval";
 /// What every ordinary member may do: use the Tenant and author definitions,
 /// never administer people, change Tenant settings, approve use beyond their
 /// own tool calls (see [`MEMBER_TOOL_APPROVAL`]), hold Provider Credentials,
-/// disclose research or administer Federation. Members may approve in advance
+/// or administer Federation. Members may approve in advance
 /// and use the Auto Approval Mode, within the approvals they could give
 /// themselves; Bypass has to be named by the Tenant. An explicit list, because
 /// deny rules would make the last-administrator check unreliable.
@@ -108,11 +108,14 @@ pub const MEMBER_ACTIONS: &[&str] = &[
 	"run.control",
 	"run.message",
 	"run.read",
+	crate::duties::CREATE,
 	"scratch.create",
 	"semantic.index.manage",
 	"semantic.read",
 	"semantic.search",
 	"semantic.use",
+	// Agents create Subnodes as freely as other work (#1012, ADR 0143).
+	crate::identity::tenant_administration::SUBNODE_CREATE,
 	"semantic.write",
 	"skill.import",
 	"skill.use",
@@ -125,11 +128,11 @@ pub const MEMBER_ACTIONS: &[&str] = &[
 	"task.read",
 	"thread.delete",
 	"tool.invoke",
-	"workspace.create",
-	"workspace.events",
-	"workspace.read",
-	"workspace.share",
-	"workspace.update",
+	"thread.create",
+	"thread.events",
+	"thread.read",
+	"thread.share",
+	"thread.update",
 ];
 
 pub(crate) const RANDOM_LENGTH: usize = 8;
@@ -385,6 +388,27 @@ pub fn initial_policy(tenant: &str, creator: bool) -> Result<PolicyBundle> {
 	Ok(bundle)
 }
 
+/// A Personal Tenant's owner may select Bypass after accepting its risk.
+pub fn personal_initial_policy(tenant: &str) -> Result<PolicyBundle> {
+	let mut bundle = initial_policy(tenant, true)?;
+	bundle.policies.push(Policy {
+		id: "personal-owner-bypass".into(),
+		effect: Effect::Allow,
+		subjects: SubjectSelector {
+			ids: [OWNER.to_owned()].into(),
+			..Default::default()
+		},
+		actions: [MODE_BYPASS.to_owned()].into(),
+		resources: ResourceSelector {
+			kinds: [MODE_RESOURCE.to_owned()].into(),
+			ids: ["bypass".to_owned()].into(),
+		},
+		condition: None,
+	});
+	bundle.validate()?;
+	Ok(bundle)
+}
+
 /// Whether one of `subjects` keeps every administration action without any
 /// condition. Judged conservatively: allows that carry a condition or are
 /// limited to particular resources do not count, and every deny counts as
@@ -425,6 +449,66 @@ pub fn has_unconditional_administrator<'a>(
 				.allowed
 		})
 	})
+}
+
+/// The base name of the subject Bootstrap makes an address the Tenant
+/// Administrator through when [`OWNER`] is unusable (#966).
+pub const HOST_ADMINISTRATOR: &str = "host-administrator";
+
+/// Whether `subject` is an enabled user subject in [`ADMINISTRATORS`], the
+/// subject Bootstrap may map an address to.
+pub fn usable_administrator(bundle: &PolicyBundle, subject: &str) -> bool {
+	bundle.subjects.get(subject).is_some_and(|entry| {
+		entry.kind == SubjectKind::User && entry.enabled && entry.groups.contains(ADMINISTRATORS)
+	})
+}
+
+/// The subject Bootstrap reserves an address for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootstrapSubject {
+	/// An existing usable administrator subject.
+	Existing(String),
+	/// A user subject in [`ADMINISTRATORS`] that Bootstrap adds first.
+	New(String),
+}
+
+impl BootstrapSubject {
+	pub fn name(&self) -> &str {
+		match self {
+			Self::Existing(name) | Self::New(name) => name,
+		}
+	}
+}
+
+/// Chooses the subject Bootstrap reserves an address for (#966). `reserved`
+/// is the subject the address's earlier Bootstrap reserved in this Tenant.
+///
+/// That subject is kept while it is usable, so running Bootstrap again adds
+/// nothing. Otherwise [`OWNER`] is used when usable, or added when it has never
+/// been used. A new subject skips both current names and `used_names` from
+/// earlier policy revisions, so any dormant Mappings, Subject Credentials or
+/// Duties cannot regain authority through Bootstrap.
+pub fn bootstrap_subject(
+	bundle: &PolicyBundle,
+	reserved: Option<&str>,
+	used_names: &BTreeSet<String>,
+) -> BootstrapSubject {
+	if let Some(reserved) = reserved
+		&& usable_administrator(bundle, reserved)
+	{
+		return BootstrapSubject::Existing(reserved.to_owned());
+	}
+	if !bundle.subjects.contains_key(OWNER) && !used_names.contains(OWNER) {
+		return BootstrapSubject::New(OWNER.to_owned());
+	}
+	if usable_administrator(bundle, OWNER) {
+		return BootstrapSubject::Existing(OWNER.to_owned());
+	}
+	let name = std::iter::once(HOST_ADMINISTRATOR.to_owned())
+		.chain((2..).map(|n| format!("{HOST_ADMINISTRATOR}-{n}")))
+		.find(|name| !bundle.subjects.contains_key(name) && !used_names.contains(name))
+		.expect("a policy holds finitely many subjects");
+	BootstrapSubject::New(name)
 }
 
 /// Invitation lifetimes: 7 days unless the issuer chooses a shorter one.

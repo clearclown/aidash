@@ -13,7 +13,7 @@ use aidash_server::{
 			},
 			services::decisions::CoordinatorTransition,
 		},
-		workspaces::models::Workspace,
+		workspaces::models::Thread,
 	},
 	generation::provision,
 	harness::Harness,
@@ -29,11 +29,11 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-async fn workspace(node: &Node, id: Uuid) -> Workspace {
+async fn thread(node: &Node, id: Uuid) -> Thread {
 	node.database
 		.fixture(async |tx| {
-			Ok(Workspace::objects()
-				.filter(Workspace::field_id().eq(id))
+			Ok(Thread::objects()
+				.filter(Thread::field_id().eq(id))
 				.get_with_db(tx)
 				.await?)
 		})
@@ -44,8 +44,8 @@ async fn updates(node: &Node, id: Uuid) -> usize {
 	node.database
 		.fixture(async |tx| {
 			Ok(Event::objects()
-				.filter(Event::field_workspace_id().eq(Some(id)))
-				.filter(Event::field_kind().eq("workspace.updated"))
+				.filter(Event::field_thread_id().eq(Some(id)))
+				.filter(Event::field_kind().eq("thread.updated"))
 				.all_with_db(tx)
 				.await?
 				.len())
@@ -94,11 +94,11 @@ async fn complete(node: &Node, id: Uuid) -> Status {
 	}
 	panic!("transaction did not finish: {:?}", node.status(id).await);
 }
-async fn unavailable(node: &Node, workspace_id: Uuid) {
+async fn unavailable(node: &Node, thread_id: Uuid) {
 	for path in [
 		"/api/state".to_string(),
 		"/api/registry".into(),
-		format!("/api/workspaces/{workspace_id}"),
+		format!("/api/threads/{thread_id}"),
 		"/api/events".into(),
 		"/.well-known/aidash".into(),
 	] {
@@ -131,7 +131,7 @@ async fn unavailable(node: &Node, workspace_id: Uuid) {
 	assert!(
 		node.f
 			.store
-			.update_state(&TEST_FIXTURE, workspace_id, 0, json!({"bypass":true}))
+			.update_title(&TEST_FIXTURE, thread_id, 0, "bypass")
 			.await
 			.is_err(),
 		"pending atomic work must reject a competing write"
@@ -182,8 +182,8 @@ async fn abort_records_a_durable_decision_while_recovery_owns_the_transition_lea
 	);
 	let final_state = complete(&a, manifest.id).await;
 	assert_eq!(final_state.decision.as_deref(), Some("ABORT"));
-	assert_eq!(workspace(&a, wa).await.state.0, json!({}));
-	assert_eq!(workspace(&b, wb).await.state.0, json!({}));
+	assert_eq!(thread(&a, wa).await.revision, 0);
+	assert_eq!(thread(&b, wb).await.revision, 0);
 	let history = AtomicHistory::objects()
 		.filter(AtomicHistory::field_transaction_id().eq(manifest.id))
 		.all_with_db(&mut a.database.lease.handle())
@@ -223,8 +223,8 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 		Err(Error::TransactionPending)
 	));
 	steps(&a, manifest.id, 2).await; // Both prepared; speculative writes rolled back.
-	assert_eq!(workspace(&a, wa).await.state.0, json!({}));
-	assert_eq!(workspace(&b, wb).await.state.0, json!({}));
+	assert_eq!(thread(&a, wa).await.revision, 0);
+	assert_eq!(thread(&b, wb).await.revision, 0);
 	steps(&a, manifest.id, 1).await; // Durable commit precedes any application.
 	assert_eq!(
 		a.status(manifest.id).await.decision.as_deref(),
@@ -248,33 +248,35 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 		.unwrap();
 	assert_eq!(stored.decision, Some(AtomicCoordinatorDecision::Commit));
 	steps(&a, manifest.id, 1).await;
-	assert_eq!(workspace(&a, wa).await.state.0["value"], "new-a");
-	assert_eq!(workspace(&b, wb).await.state.0, json!({}));
+	assert_eq!(thread(&a, wa).await.title, "new-a");
+	assert_eq!(thread(&b, wb).await.revision, 0);
 	unavailable(&a, wa).await;
 	unavailable(&b, wb).await;
 	steps(&a, manifest.id, 1).await;
-	assert_eq!(workspace(&b, wb).await.state.0["value"], "new-b");
+	assert_eq!(thread(&b, wb).await.title, "new-b");
 	assert!(!a.status(manifest.id).await.visible);
 	steps(&a, manifest.id, 1).await; // Visibility certificate, barriers still retained.
 	assert!(a.status(manifest.id).await.visible);
 	steps(&a, manifest.id, 1).await;
-	assert_eq!(a.get(&format!("/api/workspaces/{wa}")).await.0, 200);
-	assert_eq!(b.get(&format!("/api/workspaces/{wb}")).await.0, 503);
+	assert_eq!(a.get(&format!("/api/threads/{wa}")).await.0, 200);
+	assert_eq!(b.get(&format!("/api/threads/{wb}")).await.0, 503);
 	let done = complete(&a, manifest.id).await;
 	assert!(done.visible);
-	for (node, workspace_id) in [(&a, wa), (&b, wb)] {
+	for (node, thread_id) in [(&a, wa), (&b, wb)] {
+		assert_eq!(node.get(&format!("/api/threads/{thread_id}")).await.0, 200);
 		assert_eq!(
-			node.get(&format!("/api/workspaces/{workspace_id}")).await.0,
-			200
-		);
-		assert_eq!(
-			participant::finish(&node.f, None, a.address.as_str(), &manifest)
-				.await
-				.unwrap()
-				.phase,
+			participant::finish(
+				&node.f,
+				None,
+				a.address.as_str(),
+				&share_for(&a.f, &manifest, &node.address).await
+			)
+			.await
+			.unwrap()
+			.phase,
 			"COMMITTED"
 		);
-		assert_eq!(updates(node, workspace_id).await, 1);
+		assert_eq!(updates(node, thread_id).await, 1);
 	}
 }
 
@@ -286,7 +288,7 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 	let Some((a, b, mut manifest, wa, wb)) = Box::pin(pair).await else {
 		return;
 	};
-	if let Mutation::WorkspaceState {
+	if let Mutation::ThreadTitle {
 		expected_revision, ..
 	} = &mut manifest.participants[1].mutations[0]
 	{
@@ -296,24 +298,31 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 	let done = complete(&a, manifest.id).await;
 	assert_eq!(done.decision.as_deref(), Some("ABORT"));
 	assert!(!done.visible);
-	for (node, workspace_id) in [(&a, wa), (&b, wb)] {
-		assert_eq!(workspace(node, workspace_id).await.state.0, json!({}));
+	for (node, thread_id) in [(&a, wa), (&b, wb)] {
+		assert_eq!(thread(node, thread_id).await.revision, 0);
+		assert_eq!(node.get(&format!("/api/threads/{thread_id}")).await.0, 200);
 		assert_eq!(
-			node.get(&format!("/api/workspaces/{workspace_id}")).await.0,
-			200
-		);
-		assert_eq!(
-			participant::reserve(&node.f, None, a.address.as_str(), &manifest)
-				.await
-				.unwrap()
-				.phase,
+			participant::reserve(
+				&node.f,
+				None,
+				a.address.as_str(),
+				&share_for(&a.f, &manifest, &node.address).await
+			)
+			.await
+			.unwrap()
+			.phase,
 			"ABORTED"
 		);
 		assert_eq!(
-			participant::finish(&node.f, None, a.address.as_str(), &manifest)
-				.await
-				.unwrap()
-				.phase,
+			participant::finish(
+				&node.f,
+				None,
+				a.address.as_str(),
+				&share_for(&a.f, &manifest, &node.address).await
+			)
+			.await
+			.unwrap()
+			.phase,
 			"ABORTED"
 		);
 	}
@@ -342,8 +351,8 @@ async fn partition_after_commit_retains_barriers_and_restart_recovers_the_same_d
 	unavailable(&b, wb).await;
 	let done = complete(&a, manifest.id).await;
 	assert_eq!(done.decision.as_deref(), Some("COMMIT"));
-	assert_eq!(workspace(&a, wa).await.revision, 1);
-	assert_eq!(workspace(&b, wb).await.revision, 1);
+	assert_eq!(thread(&a, wa).await.revision, 1);
+	assert_eq!(thread(&b, wb).await.revision, 1);
 }
 
 #[rstest]
@@ -372,15 +381,15 @@ async fn overlapping_coordinators_use_the_same_node_order_without_lost_updates(
 		complete(&b, second.id).await.decision.as_deref(),
 		Some("ABORT")
 	);
-	assert_eq!(workspace(&a, wa).await.revision, 1);
-	assert_eq!(workspace(&b, wb).await.revision, 1);
+	assert_eq!(thread(&a, wa).await.revision, 1);
+	assert_eq!(thread(&b, wb).await.revision, 1);
 }
 
 #[rstest]
 #[case::ordinary(false)]
 #[case::node_deletion_after_decision(true)]
 #[tokio::test]
-async fn workspace_task_execution_and_artifact_commit_together_once(
+async fn thread_task_execution_and_artifact_commit_together_once(
 	#[future] pair: Option<Pair>,
 	#[case] delete_after_decision: bool,
 ) {
@@ -392,7 +401,7 @@ async fn workspace_task_execution_and_artifact_commit_together_once(
 		return;
 	};
 	let agent:Entry=serde_json::from_value(json!({"id":"executor","version":"1.0.0","kind":"agent","name":{"en":"Executor"},"description":{"en":"Atomic fixture"},"config":{"model":{"id":"fixture","version":"1.0.0"},"instructions":"Atomic execution","schema_version":1,"bindings":[],"remove_default":[]}})).unwrap();
-	let model: Entry = serde_json::from_value(json!({"id":"fixture","version":"1.0.0","kind":"model","name":{"en":"Atomic model"},"description":{"en":"Pinned execution fixture"},"config":{"provider":"openrouter","model_id":"fixture","endpoint":"http://localhost:19999/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}})).unwrap();
+	let model: Entry = serde_json::from_value(json!({"id":"fixture","version":"1.0.0","kind":"model","name":{"en":"Atomic model"},"description":{"en":"Pinned execution fixture"},"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://localhost:19999/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}})).unwrap();
 	b.f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
@@ -451,9 +460,6 @@ async fn workspace_task_execution_and_artifact_commit_together_once(
 		.node_id(b.address.as_str())
 		.agent_id(&agent.id)
 		.agent_version(&agent.version)
-		.delivered(true)
-		.human_requests(json!([]).into())
-		.binding_snapshot(None)
 		.finish();
 	a.f.store
 		.pool
@@ -549,9 +555,14 @@ async fn workspace_task_execution_and_artifact_commit_together_once(
 		);
 		let mut fresh = manifest.clone();
 		fresh.id = Uuid::new_v4();
-		let rejected = participant::reserve(&b.f, None, a.address.as_str(), &fresh)
-			.await
-			.unwrap_err();
+		let rejected = participant::reserve(
+			&b.f,
+			None,
+			a.address.as_str(),
+			&share_for(&a.f, &fresh, &b.address).await,
+		)
+		.await
+		.unwrap_err();
 		assert!(
 			matches!(rejected, aidash_server::Error::Conflict(ref reason) if reason == "Node cancellation is pending"),
 			"restoration must not reopen a captured Run while its decision is recovering: {rejected}"
@@ -582,19 +593,35 @@ async fn workspace_task_execution_and_artifact_commit_together_once(
 		fresh.id = Uuid::new_v4();
 		assert!(
 			matches!(
-				participant::reserve(&b.f, None, a.address.as_str(), &fresh).await,
+				participant::reserve(
+					&b.f,
+					None,
+					a.address.as_str(),
+					&share_for(&a.f, &fresh, &b.address).await
+				)
+				.await,
 				Err(aidash_server::Error::Forbidden)
 			),
 			"retiring the queue must not restore old Run authority"
 		);
 	}
 	for _ in 0..2 {
-		participant::finish(&a.f, None, a.address.as_str(), &manifest)
-			.await
-			.unwrap();
-		participant::finish(&b.f, None, a.address.as_str(), &manifest)
-			.await
-			.unwrap();
+		participant::finish(
+			&a.f,
+			None,
+			a.address.as_str(),
+			&share_for(&a.f, &manifest, &a.address).await,
+		)
+		.await
+		.unwrap();
+		participant::finish(
+			&b.f,
+			None,
+			a.address.as_str(),
+			&share_for(&a.f, &manifest, &b.address).await,
+		)
+		.await
+		.unwrap();
 	}
 	assert_eq!(
 		a.f.store.task(&TEST_FIXTURE, task.id).await.unwrap().status,
@@ -631,13 +658,13 @@ async fn participant_pulls_only_durable_decisions_and_never_guesses_after_timeou
 	steps(&a, manifest.id, 4).await;
 	a.stop().await;
 	assert_eq!(participant::recover_once(&b.f).await.unwrap(), 0);
-	assert_eq!(workspace(&b, wb).await.revision, 0);
+	assert_eq!(thread(&b, wb).await.revision, 0);
 	unavailable(&b, wb).await;
 	a.restart().await;
 	steps(&a, manifest.id, 1).await;
 	// The coordinator has not sent apply, but a participant can recover its vote.
 	assert_eq!(participant::recover_once(&b.f).await.unwrap(), 1);
-	assert_eq!(workspace(&b, wb).await.revision, 1);
+	assert_eq!(thread(&b, wb).await.revision, 1);
 	unavailable(&a, wa).await;
 	unavailable(&b, wb).await;
 	assert_eq!(
@@ -660,7 +687,7 @@ async fn an_existing_sse_stream_waits_for_atomic_visibility_before_emitting_chan
 	let mut response =
 		a.f.client
 			.get(format!(
-				"{}/api/events/stream?workspace_id={wa}",
+				"{}/api/events/stream?thread_id={wa}",
 				a.f.config.endpoint
 			))
 			.bearer_auth(&subject)
@@ -670,7 +697,7 @@ async fn an_existing_sse_stream_waits_for_atomic_visibility_before_emitting_chan
 	assert_eq!(response.status(), 200);
 	assert_eq!(response.headers()["content-type"], "text/event-stream");
 	let first = next_frame(&mut response).await;
-	assert!(first.contains("workspace.created"), "{first}");
+	assert!(first.contains("thread.created"), "{first}");
 	a.submit(&manifest).await;
 	steps(&a, manifest.id, 6).await;
 	assert!(
@@ -704,8 +731,8 @@ async fn peer_trust_denial_aborts_promptly_and_revocation_preserves_admitted_rec
 		Some("ABORT")
 	);
 	complete(&a, manifest.id).await;
-	assert_eq!(workspace(&a, wa).await.revision, 0);
-	assert_eq!(workspace(&b, wb).await.revision, 0);
+	assert_eq!(thread(&a, wa).await.revision, 0);
+	assert_eq!(thread(&b, wb).await.revision, 0);
 
 	assert_eq!(b.set_trust(&a, true, 2).await, 200);
 	let mut admitted = manifest.clone();
@@ -714,6 +741,8 @@ async fn peer_trust_denial_aborts_promptly_and_revocation_preserves_admitted_rec
 	let mut forged = admitted.clone();
 	forged.coordinator = b.address.clone();
 	let client = &b.peer_client;
+	// What a participant receives is a share (ADR 0146).
+	let forged = share_for(&a.f, &forged, &b.address).await;
 	let body = serde_json::to_vec(&forged).unwrap();
 	let token = crate::fixtures::peering::token(
 		a.f.config.deployment_key.as_deref().unwrap(),
@@ -742,7 +771,7 @@ async fn peer_trust_denial_aborts_promptly_and_revocation_preserves_admitted_rec
 	.await
 	.unwrap();
 	assert_eq!(response.status_code(), 403, "{}", response.text());
-	assert_eq!(b.get(&format!("/api/workspaces/{wb}")).await.0, 200);
+	assert_eq!(b.get(&format!("/api/threads/{wb}")).await.0, 200);
 	a.submit(&admitted).await;
 	steps(&a, admitted.id, 2).await;
 	// The registration is guarded like any other Tenant data: while `b` holds
@@ -753,8 +782,8 @@ async fn peer_trust_denial_aborts_promptly_and_revocation_preserves_admitted_rec
 		complete(&a, admitted.id).await.decision.as_deref(),
 		Some("COMMIT")
 	);
-	assert_eq!(workspace(&a, wa).await.revision, 1);
-	assert_eq!(workspace(&b, wb).await.revision, 1);
+	assert_eq!(thread(&a, wa).await.revision, 1);
+	assert_eq!(thread(&b, wb).await.revision, 1);
 	assert_eq!(b.set_trust(&a, false, 3).await, 200);
 }
 
@@ -775,10 +804,10 @@ async fn every_durable_transition_survives_fresh_pools_and_http_servers(
 		transitions += 1;
 		if !state.visible {
 			// No node may expose a new value before the global visibility decision.
-			for (node, workspace_id) in [(&a, wa), (&b, wb)] {
-				let (status, value) = node.get(&format!("/api/workspaces/{workspace_id}")).await;
+			for (node, thread_id) in [(&a, wa), (&b, wb)] {
+				let (status, value) = node.get(&format!("/api/threads/{thread_id}")).await;
 				assert!(
-					status == 503 || (status == 200 && value["workspace"]["revision"] == 0),
+					status == 503 || (status == 200 && value["thread"]["revision"] == 0),
 					"{status}: {value}"
 				);
 			}
@@ -789,8 +818,8 @@ async fn every_durable_transition_survives_fresh_pools_and_http_servers(
 		assert!(transitions < 20);
 	}
 	assert_eq!(transitions, 11);
-	assert_eq!(workspace(&a, wa).await.revision, 1);
-	assert_eq!(workspace(&b, wb).await.revision, 1);
+	assert_eq!(thread(&a, wa).await.revision, 1);
+	assert_eq!(thread(&b, wb).await.revision, 1);
 }
 
 #[rstest]
@@ -812,8 +841,8 @@ async fn undecided_deadline_aborts_without_publishing_prepared_mutations(
 		complete(&a, manifest.id).await.decision.as_deref(),
 		Some("ABORT")
 	);
-	assert_eq!(workspace(&a, wa).await.revision, 0);
-	assert_eq!(workspace(&b, wb).await.revision, 0);
+	assert_eq!(thread(&a, wa).await.revision, 0);
+	assert_eq!(thread(&b, wb).await.revision, 0);
 }
 
 #[rstest]
@@ -883,9 +912,9 @@ async fn actual_worker_sigkill_after_commit_recovers_without_replaying_effects(
 	});
 	restarted_a.kill().await;
 	restarted_b.kill().await;
-	for (node, workspace_id) in [(&a, wa), (&b, wb)] {
-		assert_eq!(workspace(node, workspace_id).await.revision, 1);
-		assert_eq!(updates(node, workspace_id).await, 1);
+	for (node, thread_id) in [(&a, wa), (&b, wb)] {
+		assert_eq!(thread(node, thread_id).await.revision, 1);
+		assert_eq!(updates(node, thread_id).await, 1);
 	}
 }
 
@@ -916,7 +945,7 @@ async fn unreachable_aborted_transactions_cannot_starve_later_local_work(
 		}
 	}
 	assert!(a.status(local.id).await.complete);
-	assert_eq!(workspace(&a, wa).await.revision, 1);
+	assert_eq!(thread(&a, wa).await.revision, 1);
 }
 
 async fn next_frame(response: &mut reqwest::Response) -> String {
@@ -937,3 +966,17 @@ async fn next_frame(response: &mut reqwest::Response) -> String {
 
 #[path = "node_purge.rs"]
 mod node_purge_recovery;
+
+/// What the participant at `node` receives (ADR 0146): sealed with the seed
+/// the coordinator stored, or with a fixed seed when none admitted it.
+async fn share_for(
+	coordinator: &aidash_server::federation::Federation,
+	manifest: &aidash_server::transactions::Manifest,
+	node: &str,
+) -> aidash_server::transactions::Share {
+	let seed = aidash_server::transactions::coordinator::status(coordinator, manifest.id)
+		.await
+		.map(|status| status.seed)
+		.unwrap_or_else(|_| "5e".repeat(32));
+	manifest.share(&seed, node).unwrap()
+}

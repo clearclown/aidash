@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import type { NodeRecord } from "../src/generated/models";
 import { installBearerDashboard } from "./auth-fixture";
+import { defaultThreadApprovalMode, emptyOrgChart } from "./registry-fixture";
 
 const access = { kind: "subject", tenant: "alpha", subject: "alice" };
 const deployment = "aidash://home";
@@ -33,7 +34,7 @@ const deleted = (name: string, by = "tenant_administrator"): NodeRecord => ({
     purge_failed_at: null,
   },
 });
-const workspace = (id: string, title: string, owner: string) => ({
+const thread = (id: string, title: string, owner: string) => ({
   id,
   node: owner,
   title,
@@ -57,10 +58,14 @@ const registration = (
   actor: "oidc:identity",
   created_at: created,
   updated_at: created,
+  // The Federation tool lists every registration record carries (ADR 0139).
+  tool_request: { tools: ["task_create"], hosts: [] },
+  tool_allowance: ["task_create"],
+  tool_block: [],
   ...overrides,
 });
 
-/** One Tenant with two Nodes, a Workspace in each, and a Tenant Administrator
+/** One Tenant with two Nodes, a Thread in each, and a Tenant Administrator
  *  who may manage Nodes and their registrations. */
 async function setup(
   page: Page,
@@ -126,29 +131,44 @@ async function setup(
             key: null,
           },
           registry: [],
-          workspaces: [
-            workspace("w-home", "Home research", "first"),
-            workspace("w-lab", "Lab notebook", "second"),
-          ],
+          threads: [
+            thread("w-home", "Home research", "first"),
+            thread("w-lab", "Lab notebook", "second"),
+          ].filter(
+            (row) =>
+              !new URL(request.url()).searchParams.get("node") ||
+              row.node === new URL(request.url()).searchParams.get("node"),
+          ),
           tasks: [],
           artifacts: [],
           events: [],
           runs: [],
           conversations: [],
-          human_requests: options.lab?.request
-            ? [
-                {
-                  id: "ask-lab",
-                  workspace_id: "w-lab",
-                  run_id: "run-lab",
-                  kind: "QUESTION",
-                  prompt: "Which sample goes first?",
-                  response: null,
-                  answered_by: null,
-                  created_at: created,
-                },
-              ]
-            : [],
+          next_cursors: {
+            threads: null,
+            tasks: null,
+            runs: null,
+            artifacts: null,
+            human_requests: null,
+            conversations: null,
+          },
+          human_requests:
+            options.lab?.request &&
+            (!new URL(request.url()).searchParams.get("node") ||
+              new URL(request.url()).searchParams.get("node") === "second")
+              ? [
+                  {
+                    id: "ask-lab",
+                    thread_id: "w-lab",
+                    run_id: "run-lab",
+                    kind: "QUESTION",
+                    prompt: "Which sample goes first?",
+                    response: null,
+                    answered_by: null,
+                    created_at: created,
+                  },
+                ]
+              : [],
         },
       });
     if (path === "/api/tenants/alpha/administration")
@@ -286,16 +306,19 @@ async function setup(
     }
     if (/\/registration-history$/.test(path))
       return route.fulfill({ json: [] });
-    if (/^\/api\/workspaces\/[^/]+\/message-history$/.test(path))
+    if (/^\/api\/threads\/[^/]+\/message-history$/.test(path))
       return route.fulfill({ json: { messages: [], next_before: null } });
-    const snapshot = /^\/api\/workspaces\/([^/]+)$/.exec(path);
+    const snapshot = /^\/api\/threads\/([^/]+)$/.exec(path);
     if (snapshot && method === "GET")
       return route.fulfill({
         json: {
-          workspace: workspace(
+          thread: thread(
             snapshot[1],
             snapshot[1] === "w-lab" ? "Lab notebook" : "Home research",
-            snapshot[1] === "w-lab" ? "second" : "first",
+            snapshot[1] === "w-lab" ||
+              (snapshot[1] === "w-new" && posts.at(-1)?.body.node === "second")
+              ? "second"
+              : "first",
           ),
           tasks: [],
           artifacts: [],
@@ -303,13 +326,19 @@ async function setup(
           messages: [],
         },
       });
-    if (path === "/api/workspaces" && method === "POST") {
+    if (path === "/api/threads" && method === "POST") {
       const body = request.postDataJSON();
       posts.push({ path, body });
       return route.fulfill({
-        json: workspace("w-new", body.title, body.node ?? "first"),
+        json: thread("w-new", body.title, body.node ?? "first"),
       });
     }
+    // Every Thread composer shows the person's Approval Mode (#1008), and the
+    // Thread dashboard shows the org chart (#1012).
+    if (/^\/api\/threads\/[^/]+\/approval-mode$/.test(path))
+      return route.fulfill({ json: defaultThreadApprovalMode });
+    if (path === "/api/tenants/alpha/org-chart")
+      return route.fulfill({ json: emptyOrgChart });
     return route.fulfill({ json: [] });
   });
   return { posts, errors, registrations, queries };
@@ -320,13 +349,19 @@ const openAccountMenu = (page: Page) =>
 const switcher = (page: Page) =>
   page.getByRole("button", { name: /^Switch request/ });
 
-test("the selected Node decides which Workspaces are listed, and is remembered", async ({
+test("the selected Node decides which Threads are listed, and is remembered", async ({
   page,
 }) => {
   const { errors } = await setup(page);
+  const stateNodes: (string | null)[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname === "/api/state")
+      stateNodes.push(url.searchParams.get("node"));
+  });
   await page.goto("/");
   await switcher(page).click();
-  const list = page.getByRole("navigation", { name: "Workspaces" });
+  const list = page.getByRole("navigation", { name: "Threads" });
   await expect(
     list.getByRole("link", { name: "# Home research" }),
   ).toBeVisible();
@@ -340,16 +375,18 @@ test("the selected Node decides which Workspaces are listed, and is remembered",
   await expect(selector).toHaveValue("first");
   await selector.selectOption("second");
   await expect(page.getByText("home / Lab", { exact: true })).toBeVisible();
+  await expect.poll(() => stateNodes).toContain("second");
+  expect(stateNodes).toContain("first");
 
   await switcher(page).click();
   await expect(
     page
-      .getByRole("navigation", { name: "Workspaces" })
+      .getByRole("navigation", { name: "Threads" })
       .getByRole("link", { name: "# Lab notebook" }),
   ).toBeVisible();
   await expect(
     page
-      .getByRole("navigation", { name: "Workspaces" })
+      .getByRole("navigation", { name: "Threads" })
       .getByRole("link", { name: "# Home research" }),
   ).toHaveCount(0);
 
@@ -362,7 +399,7 @@ test("the selected Node decides which Workspaces are listed, and is remembered",
   expect(errors).toEqual([]);
 });
 
-test("a link to a Workspace of another Node opens in that Node", async ({
+test("a link to a Thread of another Node opens in that Node", async ({
   page,
 }) => {
   const { errors } = await setup(page);
@@ -375,7 +412,7 @@ test("a link to a Workspace of another Node opens in that Node", async ({
   expect(errors).toEqual([]);
 });
 
-test("a new Workspace is created in the Node chosen in its form", async ({
+test("a new Thread is created in the Node chosen in its form", async ({
   page,
 }) => {
   const { posts, errors } = await setup(page);
@@ -389,16 +426,14 @@ test("a new Workspace is created in the Node chosen in its form", async ({
   await dialog
     .getByRole("textbox", { name: "Title", exact: true })
     .fill("Draft");
-  await dialog
-    .getByRole("textbox", { name: "Goal", exact: true })
-    .fill("Notes");
   await dialog.getByLabel("Node", { exact: true }).selectOption("second");
   await dialog.getByRole("button", { name: "Create", exact: true }).click();
   await expect(page).toHaveURL(/channel=w-new/);
+  // A Thread has a title and no goal (#1008).
   expect(posts).toEqual([
     {
-      path: "/api/workspaces",
-      body: { title: "Draft", goal: "Notes", node: "second" },
+      path: "/api/threads",
+      body: { title: "Draft", node: "second" },
     },
   ]);
   await openAccountMenu(page);
@@ -519,13 +554,18 @@ test("registrations belong to the selected Node", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
-test("a question waiting in another Node is listed, and answering it goes to that Node", async ({
+test("a question is listed and answered within its selected Node", async ({
   page,
 }) => {
   const { errors } = await setup(page, { lab: { request: true } });
   await page.goto("/");
+  await expect(page.getByRole("button", { name: /^Decisions/ })).toHaveCount(0);
+  await openAccountMenu(page);
+  await page.getByTestId("node-selector").selectOption("second");
   await page.getByRole("button", { name: /^Decisions/ }).click();
-  const queue = page.getByRole("button", { name: /Which sample goes first\?/ });
+  const queue = page.getByRole("button", {
+    name: /Lab \/ Lab notebook.*Which sample goes first\?/,
+  });
   await expect(queue).toContainText("Lab / Lab notebook");
   await queue.click();
   const dialog = page.getByRole("dialog", { name: "Human input", exact: true });

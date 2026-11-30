@@ -1,6 +1,19 @@
 use super::*;
 use crate::ports::capabilities::files::Limits;
 use aidash_domain::{policy::Resource, registry::Entry};
+async fn invoke(
+	scope: &mut dyn FileScopePort,
+	run: &RunMetadata,
+	name: &str,
+	input: Value,
+	key: &str,
+) -> Result<Envelope> {
+	match super::invoke(scope, run, name, input, key).await? {
+		Invocation::Complete(result) => Ok(result),
+		Invocation::Pod(_) => panic!("expected a Working Area result"),
+	}
+}
+
 struct Scope {
 	bytes: Vec<u8>,
 	/// What a file holds when it is not the default `bytes`, by path.
@@ -31,6 +44,8 @@ struct Scope {
 	active_run: Option<Uuid>,
 	pending: Vec<u8>,
 	cache_entry: Option<(Uuid, String, Value)>,
+	/// A Subnode Area the Run created, which `subnode_area` hands back.
+	subnode: Option<Area>,
 }
 #[async_trait::async_trait]
 impl FileScopePort for Scope {
@@ -99,6 +114,17 @@ impl FileScopePort for Scope {
 	}
 	async fn for_run(&mut self, _run: &RunMetadata) -> Result<Area> {
 		Ok(self.area.as_ref().expect("admitted area").clone())
+	}
+	async fn subnode_area(
+		&mut self,
+		_run: &RunMetadata,
+		_thread: Uuid,
+		area: Uuid,
+	) -> Result<Area> {
+		self.subnode
+			.clone()
+			.filter(|subnode| subnode.id == area)
+			.ok_or(Error::Forbidden)
 	}
 	async fn authorize(&mut self, _area: &Area, action: &str) -> Result<()> {
 		assert!(matches!(action, "file.read" | "file.write"));
@@ -177,7 +203,7 @@ impl FileScopePort for Scope {
 	async fn finish_pending(&mut self, expected: &str) -> Result<(Uuid, String)> {
 		Ok((Uuid::new_v4(), expected.to_owned()))
 	}
-	async fn message(&mut self, _workspace: Uuid, _id: Uuid) -> Result<Value> {
+	async fn message(&mut self, _thread: Uuid, _id: Uuid) -> Result<Value> {
 		panic!("unexpected message effect")
 	}
 	async fn documents(&mut self, _entry: &Entry) -> Result<Value> {
@@ -207,7 +233,7 @@ impl FileScopePort for Scope {
 		self.persisted = Some(area.clone());
 		Ok(())
 	}
-	async fn event(&mut self, _workspace: Uuid, kind: &str, data: Value) -> Result<()> {
+	async fn event(&mut self, _thread: Uuid, kind: &str, data: Value) -> Result<()> {
 		self.events.push((kind.to_owned(), data));
 		Ok(())
 	}
@@ -234,7 +260,6 @@ fn fixture(bytes: &[u8]) -> (Scope, Area, FileEntry) {
 		id: Uuid::new_v4(),
 		tenant: "tenant".into(),
 		home_node: "home".into(),
-		workspace_id: Uuid::new_v4(),
 		thread_id: Uuid::new_v4(),
 		agent_id: "agent".into(),
 		owner: "alice".into(),
@@ -272,6 +297,7 @@ fn fixture(bytes: &[u8]) -> (Scope, Area, FileEntry) {
 			active_run: None,
 			pending: vec![],
 			cache_entry: None,
+			subnode: None,
 		},
 		area,
 		file,
@@ -285,7 +311,7 @@ fn selection(
 ) -> FileRead {
 	FileRead {
 		file_id: file.file_id,
-		workspace_id: None,
+		thread_id: None,
 		area_id: None,
 		representation,
 		offset,
@@ -698,6 +724,23 @@ async fn publication_tombstones_only_removed_working_objects() {
 }
 
 #[tokio::test]
+async fn a_receiving_area_publishes_without_a_thread_index_or_event() {
+	let (mut scope, mut area, mut image) = fixture(b"bytes");
+	image.path = "image.png".into();
+	image.media_type = "image/png".into();
+	scope.previous = json!([]);
+	area.manifest = json!([image]);
+	area.constraints = json!([
+		aidash_domain::capabilities::sessions::remote_home_constraint("aidash://home/node")
+	]);
+	publish(&mut scope, &mut area).await.unwrap();
+	// The revision is still saved, so the Area's readers see the Reference set.
+	assert_eq!(scope.persisted.as_ref().unwrap().revision, area.revision);
+	assert!(scope.image_publications.is_empty());
+	assert!(scope.events.is_empty());
+}
+
+#[tokio::test]
 async fn publication_records_image_versions_in_publication_order() {
 	use aidash_domain::semantic::indexing::ImageChange;
 	let (mut scope, mut area, mut old) = fixture(b"bytes");
@@ -772,7 +815,7 @@ fn invoke_fixture(operation: &str, narrow: Value) -> (Scope, RunMetadata, FileEn
 		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: Uuid::new_v4(),
 		task_id: Uuid::new_v4(),
-		workspace_id: area.workspace_id,
+		thread_id: area.thread_id,
 		home_node: node.into(),
 		agent_id: agent.id,
 		agent_version: agent.version,
@@ -839,6 +882,64 @@ async fn message_attachments_can_snapshot_saved_files_while_the_area_is_running(
 }
 
 #[tokio::test]
+async fn message_files_enforce_reference_sharing_rules_for_local_and_receiving_areas() {
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let record = Uuid::new_v4();
+	let file = |path: &str, digest: &str, kind, provenance| FileEntry {
+		file_id: Uuid::new_v4(),
+		path: path.into(),
+		digest: digest.into(),
+		size: 8,
+		media_type: "text/plain".into(),
+		scope: kind,
+		provenance,
+	};
+	let reference = json!({"kind":"reference","id":record});
+	let manifest = vec![
+		file(
+			"references/doc.txt",
+			"reference",
+			FileScope::References,
+			reference.clone(),
+		),
+		// `file_copy` keeps the original's provenance.
+		file("copy.txt", "reference", FileScope::Working, reference),
+		// The same bytes saved again carry no provenance of a Reference.
+		file("out/doc.txt", "reference", FileScope::Working, json!({})),
+		file("ordinary.txt", "ordinary", FileScope::Working, json!({})),
+	];
+	let home = aidash_domain::capabilities::sessions::remote_home_constraint("aidash://home/node");
+	let area = scope.area.as_mut().unwrap();
+	area.manifest = json!(manifest);
+	for (destination, constraints) in [("local Thread", vec![]), ("remote Home", vec![home])] {
+		scope.area.as_mut().unwrap().constraints = json!(constraints);
+		for path in ["copy.txt", "out/doc.txt", "references/doc.txt"] {
+			assert!(
+				matches!(
+					snapshot_message_files(&mut scope, &run, &[path.into()]).await,
+					Err(Error::NotFound(_))
+				),
+				"{destination} must refuse {path}"
+			);
+		}
+		let sent = snapshot_message_files(&mut scope, &run, &["ordinary.txt".into()])
+			.await
+			.unwrap();
+		assert_eq!(sent[0].0.path, "ordinary.txt");
+		assert_eq!(sent[0].1, b"abcdefgh");
+
+		// Copying a Reference also adds a constraint that bars the Area from sending files.
+		let mut barred = constraints;
+		barred.push(json!({"kind":"reference","id":record}));
+		scope.area.as_mut().unwrap().constraints = json!(barred);
+		assert!(matches!(
+			snapshot_message_files(&mut scope, &run, &["ordinary.txt".into()]).await,
+			Err(Error::Forbidden)
+		));
+	}
+}
+
+#[tokio::test]
 async fn committed_message_replay_never_reopens_a_changed_or_deleted_file() {
 	let (mut scope, run, file) = invoke_fixture("file_read", json!({}));
 	let key = Uuid::new_v4();
@@ -879,7 +980,7 @@ async fn attachment_copy_publishes_provenance_and_enforces_working_quota() {
 	let message = Uuid::new_v4();
 	let attachment = Uuid::new_v4();
 	let key = Uuid::new_v4();
-	let output = copy_thread_attachment(
+	let AttachmentCopy::Complete(output) = copy_thread_attachment(
 		&mut scope,
 		&run,
 		key,
@@ -892,11 +993,13 @@ async fn attachment_copy_publishes_provenance_and_enforces_working_quota() {
 		b"image",
 	)
 	.await
-	.unwrap();
+	.unwrap() else {
+		panic!("expected a Working Area copy");
+	};
 	assert_eq!(scope.pending, b"image");
 	assert_eq!(
 		output["file"]["provenance"],
-		json!({"kind":"thread_attachment", "workspace_id":area.workspace_id, "message_id":message, "attachment_id":attachment})
+		json!({"kind":"thread_attachment", "thread_id":area.thread_id, "message_id":message, "attachment_id":attachment})
 	);
 	assert!(
 		scope
@@ -922,9 +1025,44 @@ async fn attachment_copy_publishes_provenance_and_enforces_working_quota() {
 		"digest".into(),
 		&too_large,
 	)
+	.await;
+	assert!(matches!(error, Err(Error::Conflict(reason)) if reason == "WORKING_QUOTA"));
+}
+
+/// A receiving Area cannot read its Home's message, so a copy of that message's attachment
+/// adds no message source, which would make every later check of the Area refuse (ADR 0139).
+#[tokio::test]
+async fn a_receiving_areas_attachment_copy_adds_no_home_message_source() {
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	scope.active_run = Some(run.id);
+	let home = aidash_domain::capabilities::sessions::remote_home_constraint("aidash://home/node");
+	scope.area.as_mut().unwrap().constraints = json!([home]);
+	let area = scope.area.as_ref().unwrap().clone();
+	let message = Uuid::new_v4();
+	let attachment = Uuid::new_v4();
+	let AttachmentCopy::Complete(output) = copy_thread_attachment(
+		&mut scope,
+		&run,
+		Uuid::new_v4(),
+		area.revision,
+		"copied.png".into(),
+		message,
+		attachment,
+		"image/png".into(),
+		"digest".into(),
+		b"image",
+	)
 	.await
-	.unwrap_err();
-	assert!(matches!(error, Error::Conflict(reason) if reason == "WORKING_QUOTA"));
+	.unwrap() else {
+		panic!("expected a Working Area copy");
+	};
+	// The file still says where it came from.
+	assert_eq!(output["file"]["provenance"]["message_id"], json!(message));
+	assert_eq!(
+		scope.persisted.as_ref().unwrap().constraints,
+		json!([home]),
+		"only the Home the Area serves"
+	);
 }
 #[rstest::rstest]
 #[case("outbound_get", json!({"allowed_hosts":["example.com"]}), json!({"url":"https://outside.example/data"}))]
@@ -990,7 +1128,7 @@ async fn a_running_area_exposes_only_its_saved_files(#[case] operation: &str) {
 async fn subnode_file_selection_requires_both_ids_and_an_authorizing_adapter() {
 	let (mut scope, run, file) = invoke_fixture("file_read", json!({}));
 	let mut input =
-		json!({"file_id": file.file_id, "representation": "text", "workspace_id": Uuid::new_v4()});
+		json!({"file_id": file.file_id, "representation": "text", "thread_id": Uuid::new_v4()});
 	assert!(matches!(
 		invoke(&mut scope, &run, "file_read", input.clone(), "request").await,
 		Err(Error::Invalid(_))
@@ -1001,6 +1139,36 @@ async fn subnode_file_selection_requires_both_ids_and_an_authorizing_adapter() {
 		Err(Error::Forbidden)
 	));
 	assert_eq!(scope.opens, 0);
+}
+
+#[tokio::test]
+async fn a_creating_run_reads_a_members_copy_but_not_its_reference_set() {
+	let (mut scope, run, file) = invoke_fixture("file_read", json!({}));
+	let mut reference = file.clone();
+	reference.file_id = Uuid::new_v4();
+	reference.path = "references/plan.md".into();
+	reference.scope = FileScope::References;
+	reference.provenance = json!({"kind":"reference","id":Uuid::new_v4()});
+	let mut copy = reference.clone();
+	copy.file_id = Uuid::new_v4();
+	copy.path = "plan.md".into();
+	copy.scope = FileScope::Working;
+	let mut member = scope.area.clone().unwrap();
+	member.id = Uuid::new_v4();
+	member.thread_id = Uuid::new_v4();
+	member.manifest = json!([reference, copy]);
+	scope.subnode = Some(member.clone());
+	let read = |file: &FileEntry| json!({"file_id": file.file_id, "representation": "text", "thread_id": member.thread_id, "area_id": member.id});
+
+	assert!(matches!(
+		invoke(&mut scope, &run, "file_read", read(&reference), "reference").await,
+		Err(Error::NotFound(_))
+	));
+	assert_eq!(scope.opens, 0);
+	let copied = invoke(&mut scope, &run, "file_read", read(&copy), "copy")
+		.await
+		.unwrap();
+	assert_eq!(copied.result["content"], "abcdefgh");
 }
 
 #[rstest::rstest]
@@ -1131,4 +1299,73 @@ async fn a_completion_check_needs_a_bound_shell() {
 		Err(Error::Domain(aidash_domain::Error::Invalid(message))) if message.contains("shell")
 	));
 	assert!(scope.verified.is_empty());
+}
+
+fn working_copy(paths: &[&str]) -> WorkingCopy {
+	WorkingCopy {
+		idempotency_key: Uuid::new_v4(),
+		paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+		destination: None,
+	}
+}
+
+#[tokio::test]
+async fn copying_saved_files_into_the_scratch_space_needs_the_active_run() {
+	let (mut scope, run, file) = invoke_fixture("file_read", json!({}));
+	let area = scope.area.as_ref().unwrap().clone();
+	let refused = crate::capabilities::pod::save::Copy::prepare(
+		&mut scope,
+		&run,
+		&area,
+		working_copy(&[&file.path]),
+	)
+	.await;
+	assert!(matches!(refused, Err(Error::Conflict(message)) if message == "RUN_NOT_ACTIVE"));
+}
+
+#[tokio::test]
+async fn copying_saved_files_writes_them_at_their_paths() {
+	let (mut scope, run, file) = invoke_fixture("file_read", json!({}));
+	scope.active_run = Some(run.id);
+	let area = scope.area.as_ref().unwrap().clone();
+	let runtime = std::sync::Arc::new(crate::capabilities::pod::tests::Runtime::default());
+	let context = crate::capabilities::pod::tests::context(runtime.clone());
+	let Prepared::Call(mut copy) = crate::capabilities::pod::save::Copy::prepare(
+		&mut scope,
+		&run,
+		&area,
+		working_copy(&[&file.path]),
+	)
+	.await
+	.unwrap() else {
+		panic!("expected a fresh copy");
+	};
+	let copied = copy.execute(&run, &context).await.unwrap();
+	assert_eq!(copied["copied"][0]["path"], file.path);
+	let writes = runtime.writes.lock().unwrap().clone();
+	assert_eq!(writes.len(), 1);
+	assert_eq!(writes[0].path, file.path);
+	assert!(writes[0].final_chunk);
+	assert_eq!(writes[0].run_id, run.id.to_string());
+}
+
+#[test]
+fn a_working_area_read_in_the_new_schema_reaches_the_strict_legacy_shape() {
+	let file = Uuid::new_v4();
+	let read = legacy_input(
+		"file_read",
+		json!({"file_id": file, "path": null, "area_id": null}),
+	);
+	let parsed: aidash_domain::capabilities::files::FileRead =
+		serde_json::from_value(read).unwrap();
+	assert_eq!(parsed.file_id, file);
+	assert!(matches!(
+		parsed.representation,
+		aidash_domain::capabilities::files::Representation::Text
+	));
+	let search = legacy_input(
+		"file_search",
+		json!({"query": "x", "mode": "literal", "scope": "working", "glob": null}),
+	);
+	serde_json::from_value::<aidash_domain::capabilities::files::FileSearch>(search).unwrap();
 }

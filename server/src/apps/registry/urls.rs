@@ -14,6 +14,8 @@ pub fn url_patterns() -> UnifiedRouter {
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::registry_get)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(management::source_revocations)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::secret_readiness)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::registry_create)
@@ -23,6 +25,8 @@ pub fn url_patterns() -> UnifiedRouter {
 			.endpoint(management::skill_import)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::agent_plugin_import)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(management::agent_plugin_tools)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 	})
 }

@@ -3,7 +3,7 @@
 //! the HTTP adapter itself is exercised against a fake endpoint in
 //! `aidash-integrations`.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../execution/tests/support/legacy.rs"]
+#[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 use aidash_application::{
 	Error, Result,
@@ -259,6 +259,7 @@ fn authorization_runtime(
 			exchange: Arc::new(parts.provider.clone()),
 			fingerprint_key: "test-fingerprint-key-that-is-at-least-32-bytes".into(),
 			max_per_tenant: 5,
+			supplied_keys: false,
 		}));
 		owner
 	}

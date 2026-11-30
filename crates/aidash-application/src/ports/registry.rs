@@ -9,6 +9,12 @@ use uuid::Uuid;
 /// Input contracts advertised by the capability runner are shared with prompt budgeting.
 pub trait CoreToolCatalog: Send + Sync {
 	fn specifications(&self, config: &CoreCapabilities) -> BTreeMap<String, ToolSpec>;
+	/// The 1.0.0 declarations of native tools whose declaration changed since,
+	/// so databases seeded with them keep their exact bytes (#745). None here
+	/// keeps the current declaration as the 1.0.0 one.
+	fn legacy_specifications(&self) -> BTreeMap<String, ToolSpec> {
+		BTreeMap::new()
+	}
 	fn provider_available(
 		&self,
 		descriptor: &aidash_domain::tool::providers::ToolDescriptor,
@@ -29,14 +35,6 @@ pub trait DefinitionLookup: Send {
 	/// A Source can bind only what the person registering it may read, because
 	/// whoever may run its Agent can then read it too (ADR 0114).
 	async fn require_reference_read(&mut self, _: uuid::Uuid) -> Result<()> {
-		Err(crate::Error::Forbidden)
-	}
-	/// Only an explicit Deployment Administrator adapter may import an authenticated public closure.
-	async fn foreign_agent(
-		&mut self,
-		_: &str,
-		_: &aidash_domain::registry::bindings::QualifiedRef,
-	) -> Result<aidash_domain::registry::bindings::ForeignAgentSnapshot> {
 		Err(crate::Error::Forbidden)
 	}
 	/// The Tenant's stored Agent Plugin copy with this tree digest, as registration and

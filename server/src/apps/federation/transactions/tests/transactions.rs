@@ -1,5 +1,5 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../../execution/tests/support/legacy.rs"]
+#[path = "../../../execution/tests/support/fixtures.rs"]
 mod common;
 #[path = "transactions/review.rs"]
 mod review;
@@ -30,10 +30,9 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, body) = request(
+	let (status, body) = common::post(
 		&app,
 		&token,
-		"POST",
 		&format!("/api/tasks/{task_id}/claim"),
 		json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
 	)
@@ -54,7 +53,7 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 		.unwrap();
 	// The provider has returned a final answer; no external tool or worker lease
 	// remains. The production claim above wrote the actual execution authority.
-	{ let query_bind_1 = run.id; let query_bind_2 = common::tool_pending(json!({"response":{"text":"Atomic answer","tool_calls":[],"input_tokens":0,"output_tokens":0},"cursor":0})); sqlx::query(&Query::update().table(Alias::new("runs"))
+	{ let query_bind_1 = run.id; let query_bind_2 = common::tool_pending(json!({"response":{"text":"Atomic answer","tool_calls":[],"input_tokens":0,"output_tokens":0},"cursor":0})); sqlx::query(&Query::update().table(Alias::new("task_executions"))
 		.value(Alias::new("phase"), "TOOL_CALL")
 		.value_expr(Alias::new("pending"), Expr::value(query_bind_2.to_owned()))
 		.and_where(SimpleExpr::CustomWithExpr("(id=?)".into(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(PostgresQueryBuilder))
@@ -67,10 +66,9 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 		);
 		policy["policies"].as_array_mut().unwrap().push(json!({"id":"agent-finalize-denied","effect":"deny","subjects":{"ids":[agent]},"actions":["run.finish"],"resources":{"kinds":["run"]}}));
 		assert_eq!(
-			request(
+			common::post(
 				&app,
 				&f.config.api_token,
-				"POST",
 				"/api/authorization/acme",
 				json!({"expected_revision":1,"bundle":policy})
 			)
@@ -83,7 +81,7 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 		"participants":[{"node_id":node(&f).await,"mutations":[
 			{"kind":"complete_task","task_id":task_id,"expected_revision":task.revision,"artifact":{"kind":"text","name":"Answer","content":"Atomic answer"}},
 			{"kind":"finish_run","run_id":run.id,"task_id":task_id,"expected_revision":run.revision}]}]})).unwrap();
-	let (status, body) = request(&app, &token, "POST", "/api/transactions", json!(manifest)).await;
+	let (status, body) = common::post(&app, &token, "/api/transactions", json!(manifest)).await;
 	assert_eq!(status, if denied { 403 } else { 202 }, "{body}");
 	if denied {
 		assert!(matches!(
@@ -101,7 +99,7 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 		);
 		assert!(
 			f.store
-				.snapshot(&TEST_FIXTURE, task.workspace_id)
+				.snapshot(&TEST_FIXTURE, task.thread_id)
 				.await
 				.unwrap()
 				.artifacts
@@ -121,9 +119,14 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 		assert!(outcome.complete, "{outcome:?}");
 		assert_eq!(outcome.decision.as_deref(), Some("COMMIT"), "{outcome:?}");
 		for _ in 0..2 {
-			participant::finish(&f, None, node(&f).await.as_str(), &manifest)
-				.await
-				.unwrap();
+			participant::finish(
+				&f,
+				None,
+				node(&f).await.as_str(),
+				&common::share(&f, &manifest, &node(&f).await).await,
+			)
+			.await
+			.unwrap();
 		}
 		assert_eq!(
 			f.store
@@ -145,7 +148,7 @@ async fn paired_subject_completion_preserves_the_stored_execution_chain(
 		);
 		let artifacts = f
 			.store
-			.snapshot(&TEST_FIXTURE, task.workspace_id)
+			.snapshot(&TEST_FIXTURE, task.thread_id)
 			.await
 			.unwrap()
 			.artifacts;
@@ -171,23 +174,17 @@ async fn subject_transaction_admission_preserves_only_accepted_obligations(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, subject, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let workspace = f
-		.store
-		.task(&TEST_FIXTURE, task)
-		.await
-		.unwrap()
-		.workspace_id;
+	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
 	let manifest: Manifest = serde_json::from_value(json!({
 		"id": Uuid::new_v4(), "coordinator":node(&f).await,
 		"isolation": "serializable", "deadline": Utc::now() + Duration::minutes(5),
 		"participants": [{"node_id":node(&f).await, "mutations": [{
-			"kind": "workspace_state", "workspace_id": workspace,
-			"expected_revision": 0, "state": {"accepted": true}
+			"kind": "thread_title", "thread_id": thread,
+			"expected_revision": 0, "title":"Committed"
 		}]}]
 	}))
 	.unwrap();
-	let (status, body) =
-		request(&app, &subject, "POST", "/api/transactions", json!(manifest)).await;
+	let (status, body) = common::post(&app, &subject, "/api/transactions", json!(manifest)).await;
 	assert_eq!(status, 202, "{body}");
 	for _ in 0..steps_before_revocation {
 		coordinator::advance(&f, manifest.id).await.unwrap();
@@ -235,19 +232,17 @@ async fn subject_transaction_admission_preserves_only_accepted_obligations(
 	assert_eq!(outcome.decision.as_deref(), Some(decision));
 	assert_eq!(
 		f.store
-			.workspace(&TEST_FIXTURE, workspace)
+			.thread(&TEST_FIXTURE, thread)
 			.await
 			.unwrap()
 			.revision,
 		revision
 	);
 	assert_eq!(
-		request(
+		common::get(
 			&app,
 			&subject,
-			"GET",
-			&format!("/api/transactions/{}", manifest.id),
-			Value::Null
+			&format!("/api/transactions/{}", manifest.id)
 		)
 		.await
 		.0,
@@ -267,57 +262,40 @@ async fn atomic_submission_validates_the_entire_manifest_before_creating_work(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, subject, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (session_status, session) =
-		request(&app, &subject, "GET", "/api/session", Value::Null).await;
+	let (session_status, session) = common::get(&app, &subject, "/api/session").await;
 	assert_eq!(session_status, 200);
 	assert_eq!(
 		session["access"],
 		json!({"kind":"subject","tenant":"acme","subject":"alice"})
 	);
 	assert_eq!(
-		request(&app, &subject, "GET", "/api/transactions", Value::Null)
-			.await
-			.0,
+		common::get(&app, &subject, "/api/transactions").await.0,
 		200
 	);
-	let workspace = f
+	let thread = f
 		.store
-		.create_workspace(
+		.create_thread(
 			&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
 			"alice",
 			"Atomic",
-			"Commit together",
 		)
 		.await
 		.unwrap();
 	let id = Uuid::new_v4();
-	let manifest = json!({"id":id,"coordinator":node(&f).await,"isolation":"serializable","deadline":Utc::now()+Duration::minutes(5),"participants":[{"node_id":node(&f).await,"mutations":[{"kind":"workspace_state","workspace_id":workspace.id,"expected_revision":0,"state":{"result":"committed"}}]}]});
-	let (status, response) = request(
-		&app,
-		&subject,
-		"POST",
-		"/api/transactions",
-		manifest.clone(),
-	)
-	.await;
+	let manifest = json!({"id":id,"coordinator":node(&f).await,"isolation":"serializable","deadline":Utc::now()+Duration::minutes(5),"participants":[{"node_id":node(&f).await,"mutations":[{"kind":"thread_title","thread_id":thread.id,"expected_revision":0,"title":"Committed"}]}]});
+	let (status, response) =
+		common::post(&app, &subject, "/api/transactions", manifest.clone()).await;
 	assert_eq!(status, 202, "{response}");
 	assert_eq!(response["id"], json!(id));
 	assert_eq!(response["decision"], Value::Null);
 	assert_eq!(
-		request(
-			&app,
-			&subject,
-			"POST",
-			"/api/transactions",
-			manifest.clone()
-		)
-		.await,
+		common::post(&app, &subject, "/api/transactions", manifest.clone()).await,
 		(202, response)
 	);
 	let mut changed = manifest.clone();
-	changed["participants"][0]["mutations"][0]["state"] = json!({"different":true});
+	changed["participants"][0]["mutations"][0]["title"] = json!("Different");
 	assert_eq!(
-		request(&app, &subject, "POST", "/api/transactions", changed)
+		common::post(&app, &subject, "/api/transactions", changed)
 			.await
 			.0,
 		409
@@ -361,25 +339,28 @@ async fn atomic_submission_validates_the_entire_manifest_before_creating_work(
 	));
 	assert_eq!(
 		f.store
-			.workspace(&TEST_FIXTURE, workspace.id)
+			.thread(&TEST_FIXTURE, thread.id)
 			.await
 			.unwrap()
-			.state,
-		json!({})
+			.revision,
+		0
 	);
 	cleanup(f, &url, &schema).await;
 }
 
 #[rstest::rstest]
-#[case::transaction_action("transaction.submit")]
-#[case::underlying_action("workspace.update")]
-#[case::manifest_disclosure("transaction.disclose")]
+#[case::transaction_action("transaction.submit", 403)]
+#[case::underlying_action("thread.update", 403)]
+// No `transaction.disclose` permission exists any more (ADR 0146): denying it
+// changes nothing.
+#[case::removed_disclosure_permission("transaction.disclose", 202)]
 #[tokio::test]
 async fn subject_transaction_requires_all_authority_before_persisting_a_manifest(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 	#[case] denied: &str,
+	#[case] expected: u16,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
@@ -397,24 +378,23 @@ async fn subject_transaction_requires_all_authority_before_persisting_a_manifest
 	)
 	.await
 	.unwrap();
-	let workspace = f
-		.store
-		.task(&TEST_FIXTURE, task)
-		.await
-		.unwrap()
-		.workspace_id;
+	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
 	let id = Uuid::new_v4();
 	let manifest = json!({"id":id,"coordinator":node(&f).await,"isolation":"serializable","deadline":Utc::now()+Duration::minutes(5),
-        "participants":[{"node_id":node(&f).await,"mutations":[{"kind":"workspace_state","workspace_id":workspace,"expected_revision":0,"state":{"private":"do not disclose"}}]}]});
-	let (status, body) = request(&app, &token, "POST", "/api/transactions", manifest).await;
-	assert_eq!(status, 403, "{body}");
+        "participants":[{"node_id":node(&f).await,"mutations":[{"kind":"thread_title","thread_id":thread,"expected_revision":0,"title":"Committed"}]}]});
+	let (status, body) = common::post(&app, &token, "/api/transactions", manifest).await;
+	assert_eq!(status, expected, "{body}");
+	if expected == 202 {
+		cleanup(f, &url, &schema).await;
+		return;
+	}
 	assert!(matches!(
 		aidash_server::transactions::coordinator::status(&f, id).await,
 		Err(aidash_server::Error::NotFound(_))
 	));
 	assert_eq!(
 		f.store
-			.workspace(&TEST_FIXTURE, workspace)
+			.thread(&TEST_FIXTURE, thread)
 			.await
 			.unwrap()
 			.revision,
@@ -434,24 +414,19 @@ async fn busy_subject_submission_preserves_exact_id_retry_and_current_read_autho
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let workspace = f
-		.store
-		.task(&TEST_FIXTURE, task)
-		.await
-		.unwrap()
-		.workspace_id;
+	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
 	let id = Uuid::new_v4();
 	let manifest = json!({"id":id,"coordinator":node(&f).await,"isolation":"serializable","deadline":Utc::now()+Duration::minutes(5),
-        "participants":[{"node_id":node(&f).await,"mutations":[{"kind":"workspace_state","workspace_id":workspace,"expected_revision":0,"state":{"accepted":true}}]}]});
+        "participants":[{"node_id":node(&f).await,"mutations":[{"kind":"thread_title","thread_id":thread,"expected_revision":0,"title":"Committed"}]}]});
 	assert_eq!(
-		request(&app, &token, "POST", "/api/transactions", manifest.clone())
+		common::post(&app, &token, "/api/transactions", manifest.clone())
 			.await
 			.0,
 		202
 	);
 	coordinator::advance(&f, id).await.unwrap();
 	assert_eq!(
-		request(&app, &token, "POST", "/api/transactions", manifest.clone())
+		common::post(&app, &token, "/api/transactions", manifest.clone())
 			.await
 			.0,
 		202
@@ -459,53 +434,38 @@ async fn busy_subject_submission_preserves_exact_id_retry_and_current_read_autho
 	let mut other = manifest.clone();
 	other["id"] = json!(Uuid::new_v4());
 	assert_eq!(
-		request(&app, &token, "POST", "/api/transactions", other)
+		common::post(&app, &token, "/api/transactions", other)
 			.await
 			.0,
 		503
 	);
 	assert_eq!(
-		request(
-			&app,
-			&token,
-			"GET",
-			&format!("/api/transactions/{id}"),
-			Value::Null
-		)
-		.await
-		.0,
+		common::get(&app, &token, &format!("/api/transactions/{id}"))
+			.await
+			.0,
 		200
 	);
-	policy["policies"].as_array_mut().unwrap().push(json!({"id":"deny-read","effect":"deny","subjects":{"any":true},"actions":["workspace.read"],"resources":{"kinds":["*"]}}));
+	policy["policies"].as_array_mut().unwrap().push(json!({"id":"deny-read","effect":"deny","subjects":{"any":true},"actions":["thread.read"],"resources":{"kinds":["*"]}}));
 	let auth = aidash_server::authorization::Authorization {
 		pool: f.store.control_pool.clone(),
 	};
 	let revision = auth.snapshot("acme").await.unwrap().revision;
-	let (status, body) = request(
+	let (status, body) = common::post(
 		&app,
 		&f.config.api_token,
-		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":revision,"bundle":policy}),
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(
-		request(
-			&app,
-			&token,
-			"GET",
-			&format!("/api/transactions/{id}"),
-			Value::Null
-		)
-		.await
-		.0,
+		common::get(&app, &token, &format!("/api/transactions/{id}"))
+			.await
+			.0,
 		403
 	);
 	assert_eq!(
-		request(&app, &token, "GET", "/api/transactions", Value::Null)
-			.await
-			.1,
+		common::get(&app, &token, "/api/transactions").await.1,
 		json!([])
 	);
 	for _ in 0..12 {
@@ -523,7 +483,7 @@ async fn busy_subject_submission_preserves_exact_id_retry_and_current_read_autho
 	);
 	assert_eq!(
 		f.store
-			.workspace(&TEST_FIXTURE, workspace)
+			.thread(&TEST_FIXTURE, thread)
 			.await
 			.unwrap()
 			.revision,
@@ -543,16 +503,11 @@ async fn authority_control_does_not_unlock_ordinary_mutations(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let workspace = f
-		.store
-		.task(&TEST_FIXTURE, task)
-		.await
-		.unwrap()
-		.workspace_id;
+	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
 	let manifest:Manifest=serde_json::from_value(json!({"id":Uuid::new_v4(),"coordinator":node(&f).await,"isolation":"serializable","deadline":Utc::now()+Duration::minutes(5),
-        "participants":[{"node_id":node(&f).await,"mutations":[{"kind":"workspace_state","workspace_id":workspace,"expected_revision":0,"state":{"accepted":true}}]}]})).unwrap();
+        "participants":[{"node_id":node(&f).await,"mutations":[{"kind":"thread_title","thread_id":thread,"expected_revision":0,"title":"Committed"}]}]})).unwrap();
 	assert_eq!(
-		request(&app, &token, "POST", "/api/transactions", json!(manifest))
+		common::post(&app, &token, "/api/transactions", json!(manifest))
 			.await
 			.0,
 		202
@@ -565,7 +520,7 @@ async fn authority_control_does_not_unlock_ordinary_mutations(
 		let path = format!("/api/authorization/acme/{operation}");
 		let input = json!({"subject":"alice","action":"transaction.read","resource":{"tenant":"acme","kind":"transaction","id":manifest.id.to_string()}});
 		let (status, body) = if operation == "evaluate" {
-			request(&app, &f.config.api_token, "POST", &path, input).await
+			common::post(&app, &f.config.api_token, &path, input).await
 		} else {
 			common::BrowserMapping::new(&f, "acme", "alice")
 				.await
@@ -583,8 +538,8 @@ async fn authority_control_does_not_unlock_ordinary_mutations(
 			&app,
 			&token,
 			"PATCH",
-			&format!("/api/workspaces/{workspace}"),
-			json!({"revision":0,"state":{"escape":true}})
+			&format!("/api/threads/{thread}"),
+			json!({"revision":0,"title":"Escape"})
 		)
 		.await
 		.0,
@@ -592,7 +547,7 @@ async fn authority_control_does_not_unlock_ordinary_mutations(
 	);
 	assert!(
 		f.store
-			.update_state(&TEST_FIXTURE, workspace, 0, json!({"escape":true}))
+			.update_title(&TEST_FIXTURE, thread, 0, "escape")
 			.await
 			.is_err()
 	);
@@ -620,7 +575,7 @@ async fn authority_control_does_not_unlock_ordinary_mutations(
 	}
 	assert_eq!(
 		f.store
-			.workspace(&TEST_FIXTURE, workspace)
+			.thread(&TEST_FIXTURE, thread)
 			.await
 			.unwrap()
 			.revision,
@@ -651,16 +606,11 @@ async fn deployment_administrators_cannot_submit_list_read_or_abort_transactions
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token, task) = bootstrap(&f, &app, "http://localhost:1").await;
-	let workspace = f
-		.store
-		.task(&TEST_FIXTURE, task)
-		.await
-		.unwrap()
-		.workspace_id;
-	let own = review::manifest(node(&f).await.as_str(), workspace);
+	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	let own = review::manifest(node(&f).await.as_str(), thread);
 	let own_id = own["id"].as_str().unwrap().to_owned();
 	assert_eq!(
-		request(&app, &token, "POST", "/api/transactions", own.clone())
+		common::post(&app, &token, "/api/transactions", own.clone())
 			.await
 			.0,
 		202
@@ -678,7 +628,7 @@ async fn deployment_administrators_cannot_submit_list_read_or_abort_transactions
 			None => request(&app, &f.config.api_token, method, path, body).await,
 		}
 	};
-	let attempted = review::manifest(node(&f).await.as_str(), workspace);
+	let attempted = review::manifest(node(&f).await.as_str(), thread);
 	let attempted_id = Uuid::parse_str(attempted["id"].as_str().unwrap()).unwrap();
 	// Act and assert: every administrator request is refused without content.
 	let (status, body) = as_administrator("POST", "/api/transactions", attempted).await;
@@ -712,19 +662,18 @@ async fn deployment_administrators_cannot_submit_list_read_or_abort_transactions
 		);
 		assert!(body.get("transaction").is_none(), "{body}");
 	}
-	let (status, body) = request(&app, &other_token, "GET", "/api/transactions", Value::Null).await;
+	let (status, body) = common::get(&app, &other_token, "/api/transactions").await;
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(body, json!([]));
 	// Assert: the owner still reads it, undecided, and may abort it.
-	let (status, listed) = request(&app, &token, "GET", "/api/transactions", Value::Null).await;
+	let (status, listed) = common::get(&app, &token, "/api/transactions").await;
 	assert_eq!(status, 200, "{listed}");
 	assert_eq!(listed.as_array().unwrap().len(), 1);
 	assert_eq!(listed[0]["id"], json!(own_id));
-	let (status, details) = request(&app, &token, "GET", &path, Value::Null).await;
+	let (status, details) = common::get(&app, &token, &path).await;
 	assert_eq!(status, 200, "{details}");
 	assert!(details["transaction"]["decision"].is_null(), "{details}");
-	let (status, aborted) =
-		request(&app, &token, "POST", &format!("{path}/abort"), Value::Null).await;
+	let (status, aborted) = common::post(&app, &token, &format!("{path}/abort"), Value::Null).await;
 	assert_eq!(status, 200, "{aborted}");
 	assert_eq!(aborted["decision"], "ABORT");
 	cleanup(f, &url, &schema).await;

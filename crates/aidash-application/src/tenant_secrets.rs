@@ -254,6 +254,9 @@ pub enum CallSecret {
 	Value {
 		record: SecretRecord,
 		value: SecretString,
+		/// How the value travels, exactly as a broker would attach it from the
+		/// same [`SecretCall`]: `Authorization: Bearer <value>` or a raw header.
+		attach: Attach,
 	},
 	Brokered {
 		record: SecretRecord,
@@ -305,7 +308,8 @@ pub fn personal_required(name: &str) -> Error {
 		.to_string(),
 	)
 }
-pub(crate) fn personal_error_value(error: &Error) -> Option<serde_json::Value> {
+/// The tool result a missing personal secret answers with, as [`personal_required`] built it.
+pub fn personal_error_value(error: &Error) -> Option<serde_json::Value> {
 	let Error::Invalid(message) = error else {
 		return None;
 	};
@@ -429,6 +433,13 @@ fn validate_value(value: &SecretString) -> Result<()> {
 	{
 		return Err(Error::Invalid(
 			"a Tenant Secret value is 1 to 4096 printable ASCII characters without surrounding spaces".into(),
+		));
+	}
+	// An Aidash Subject Credential stored here would let a Tenant tool, and so
+	// an Agent's chain, call Aidash's own API (#1012, ADR 0143).
+	if value.contains(aidash_domain::identity::credentials::SUBJECT_PREFIX) {
+		return Err(Error::Invalid(
+			"a Tenant Secret cannot hold an Aidash Subject Credential".into(),
 		));
 	}
 	Ok(())
@@ -971,6 +982,7 @@ impl Service {
 			id: record.id,
 			version: record.version.clone(),
 		};
+		let attach = call.attach.clone();
 		match self
 			.resolve_row(&row.tenant, row, Some(call.clone()))
 			.await?
@@ -988,7 +1000,11 @@ impl Service {
 				}),
 				rest: forward_rest(endpoint)?,
 			}),
-			Resolved::Value(value) => Ok(CallSecret::Value { record, value }),
+			Resolved::Value(value) => Ok(CallSecret::Value {
+				record,
+				value,
+				attach,
+			}),
 		}
 	}
 

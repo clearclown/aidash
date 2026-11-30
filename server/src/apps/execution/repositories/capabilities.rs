@@ -36,6 +36,8 @@ impl From<Shell> for ShellRequest {
 			idempotency_key: input.idempotency_key,
 			command: input.command,
 			timeout_seconds: input.timeout_seconds,
+			background: input.background,
+			notify_on_exit: input.notify_on_exit,
 			expected_revision: input.expected_revision,
 		}
 	}
@@ -90,10 +92,25 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 			maximum_seconds: p.maximum_seconds,
 		}
 	}
+	async fn background_maximum_seconds(&mut self) -> Result<u64> {
+		use crate::apps::execution::capabilities::models::CorePreviewLimits;
+		use reinhardt::db::orm::Model as _;
+		let ceiling = self.store.capabilities.0.background_maximum_seconds;
+		let lowered = CorePreviewLimits::objects()
+			.filter(CorePreviewLimits::field_tenant().eq(&self.access.identity.tenant))
+			.all_with_executor(&mut **self.access.tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)
+			.map_err(Error::from)?
+			.pop()
+			.and_then(|row| row.background_maximum_seconds)
+			.and_then(|seconds| u64::try_from(seconds).ok());
+		Ok(lowered.map_or(ceiling, |seconds| ceiling.min(seconds)))
+	}
 	fn area(&self) -> AreaSnapshot {
 		AreaSnapshot {
 			id: self.area.id,
-			workspace_id: self.area.workspace_id,
+			thread_id: self.area.thread_id,
 			state: self.area.state.clone(),
 			epoch: self.area.epoch,
 			revision: self.area.revision,
@@ -156,20 +173,11 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn request_files(
-		&mut self,
-		run: Uuid,
-		package_files: Vec<MountedFile>,
-	) -> Result<Vec<MountedFile>> {
-		operations::request_files(
-			self.access,
-			run,
-			self.area,
-			package_files.into_iter().map(Into::into).collect(),
-		)
-		.await
-		.map(|files| files.into_iter().map(Into::into).collect())
-		.map_err(Into::into)
+	async fn request_files(&mut self, run: Uuid) -> Result<Vec<MountedFile>> {
+		operations::request_files(self.access, run, self.area)
+			.await
+			.map(|files| files.into_iter().map(Into::into).collect())
+			.map_err(Into::into)
 	}
 	async fn verified_health(&mut self, python: bool) -> Result<()> {
 		operations::verified_health(self.store, python)
@@ -184,11 +192,6 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 			aidash_application::usage::Work::SandboxedTool,
 		)
 		.await
-	}
-	async fn release_python(&mut self, reason: &str) -> Result<()> {
-		crate::capabilities::python::release(self.store, self.access, self.area, reason)
-			.await
-			.map_err(Into::into)
 	}
 	fn operation_id(&self) -> Uuid {
 		Uuid::new_v4()
@@ -205,7 +208,7 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 			key,
 			digest,
 			kind,
-			epoch: _,
+			epoch,
 			input: value,
 		} = operation;
 
@@ -268,7 +271,9 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 		.bind(&digest)
 		.bind(kind)
 		.bind("prepared")
-		.bind(self.area.epoch)
+		// A Shell writer has already moved the Area to this epoch; a Pod
+		// operation records one no Area epoch can equal (#745).
+		.bind(epoch)
 		.bind(self.area.generation)
 		.bind(self.area.revision)
 		.bind(self.access.snapshot.revision)
@@ -279,7 +284,7 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 		self.store
 			.event(
 				&mut self.access.tx,
-				Some(self.area.workspace_id),
+				Some(self.area.thread_id),
 				"capability.operation_accepted",
 				json!({"area_id":self.area.id,"operation_id":id,"epoch":self.area.epoch}),
 			)
@@ -337,6 +342,7 @@ impl aidash_application::ports::capabilities::OperationControlScope for Control<
 			principal: operation.principal.clone(),
 			kind: operation.kind.clone(),
 			state: operation.state.clone(),
+			pod: aidash_domain::capabilities::operations::runs_in_pod(&operation.input),
 		};
 		self.operation = Some(operation);
 		Ok(state)
@@ -356,17 +362,6 @@ impl aidash_application::ports::capabilities::OperationControlScope for Control<
 		operations::set_area(self.access, self.area.id, "active", self.area.epoch)
 			.await
 			.map_err(Into::into)
-	}
-	async fn complete_python_without_writer(&mut self) -> Result<()> {
-		let operation = self.loaded()?.clone();
-		crate::capabilities::python::completed(
-			self.access,
-			self.area,
-			&operation,
-			&json!({"writer_frozen":false}),
-		)
-		.await
-		.map_err(Into::into)
 	}
 	async fn persist(&mut self) -> Result<()> {
 		let operation = self.loaded()?.clone();
@@ -389,6 +384,8 @@ impl From<ShellRequest> for Shell {
 			idempotency_key: v.idempotency_key,
 			command: v.command,
 			timeout_seconds: v.timeout_seconds,
+			background: v.background,
+			notify_on_exit: v.notify_on_exit,
 			wait_seconds: None,
 			expected_revision: v.expected_revision,
 		}

@@ -16,7 +16,7 @@ A Sampling approval is addressed to a Designated approver and may be given once 
 
 - Legacy waits hold a worker lease and session. Modern human waits use a durable checkpoint; both need approval notifications within their waiting limits.
 - Auto never approves sampling by itself until a Decider can answer a question about it.
-- Workbench tests deny sampling and elicitation, as they deny other approvals.
+- Workbench tests deny sampling and elicitation. Other approvals can be offered to the test's starter under ADR 0127.
 
 ## Amendment accepted on 2026-10-23
 
@@ -43,3 +43,17 @@ Modern checkpoints preserve the original method, arguments, origin, Agent Plugin
 The Deployment sets a continuation ceiling, defaulting to 10 continuation sends per logical tool call. It includes rounds carrying only `requestState`, so zero-human-wait loops are bounded too. Exhaustion is recorded and ends the tool call with a typed error. Lease changes, batches and continuation rounds never reset the cumulative human-wait allowance or per-sampling accounting.
 
 Primary references: [version compatibility](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning), [multi round-trip requests](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr), and [sampling](https://modelcontextprotocol.io/specification/2026-07-28/client/sampling).
+
+## Amendment (Run end)
+
+An unanswered human request stored on the Run's Node closes when the Run is cancelled or reaches a terminal phase. The closure records `run_ended`, and a later answer is refused. A call that passed its entrance before the end cannot create a new pending question there after the end commits. A Home-owned remote request is held in a separate journal on its Home Node. When Home observes the matching remote Run has ended, it closes unanswered requests and records the end in that journal, so a later in-flight request cannot create a new pending question. If this closure fails while listing a Task’s remote executions, only that grant is shown as unavailable. Home also closes the journal in its transaction for a remote completion, failure or cancellation. A Node cannot atomically update a journal on another Node: until Home receives or observes the end, it can only act on the information it has.
+
+## Amendment (2026-11-16, #414 third grilling)
+
+stdio servers of Agent Plugins speak both the legacy era and MCP 2026-07-28, and support sampling and form elicitation exactly as remote servers do: the same Sampling approvals, Run grants and rules, cumulative waiting limits, one Inference Attempt per request and continuation ceiling.
+
+Since ADR 0073's amendment of 2026-11-14 removed the per-call freeze of writers, the modern-era wait no longer keeps the stdio server's process frozen. A modern-era human wait stops the stdio session and saves its Agent Plugin data; the answer starts the session again and sends the continuation, whose `requestState` carries the server's state. A legacy-era wait keeps the session and the worker lease, as before.
+
+## Amendment (2026-11-21, #1068)
+
+A sampling completion is now a Model Call of the Stint that holds the open tool call (ADR 0144). Its Inference Attempts belong to that Model Call, it is sent in the Native form, and it still counts against the Run's Budgets.

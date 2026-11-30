@@ -7,8 +7,7 @@
 use crate::{
 	Error as NativeError, Result as NativeResult,
 	apps::execution::capabilities::{
-		models::{CoreLivePreviews, CorePreviewLimits, EgressSession},
-		serializers::contracts::FileEntry,
+		models::{CoreLivePreviews, CorePreviewLimits},
 		services::retention,
 	},
 	authorization::{access::Access, identity::SubjectIdentity},
@@ -18,12 +17,11 @@ use crate::{
 use aidash_application::preview::live::{self as application, RunFacts, Start, Started, Status};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::capabilities::retention::Holder;
-use aidash_domain::preview::live::{Limits, LivePreview, START_SECONDS, State, StopReason};
+use aidash_domain::preview::live::{Limits, LivePreview, State, StopReason};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reinhardt::db::orm::Model;
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
-use sha2::Digest as _;
 use uuid::Uuid;
 
 type Row = CoreLivePreviews;
@@ -52,7 +50,7 @@ pub(crate) fn domain(row: Row) -> NativeResult<LivePreview> {
 		expires_at: row.expires_at,
 		pod_host: row.pod_host,
 		termination_confirmed: row.termination_confirmed,
-		egress_expires_at: row.egress_expires_at,
+		unconfirmed_since: row.unconfirmed_since,
 	})
 }
 
@@ -73,7 +71,7 @@ pub(crate) fn to_row(preview: &LivePreview) -> Row {
 		.expires_at(preview.expires_at)
 		.pod_host(preview.pod_host.clone())
 		.termination_confirmed(preview.termination_confirmed)
-		.egress_expires_at(preview.egress_expires_at)
+		.unconfirmed_since(preview.unconfirmed_since)
 		.updated_at(Utc::now())
 		.finish()
 }
@@ -92,7 +90,8 @@ impl Scope<'_> {
 			.filter(Row::field_id().eq(id))
 			.all_with_executor(&mut **self.access.tx)
 			.await
-			.map_err(|error| NativeError::External(error.to_string()))?
+			.map_err(reinhardt::core::exception::Error::from)
+			.map_err(NativeError::from)?
 			.pop();
 		row.map(domain).transpose()
 	}
@@ -112,7 +111,7 @@ impl application::Scope for Scope<'_> {
 			.all_with_executor(&mut **self.access.tx)
 			.await
 			.map_err(reinhardt::core::exception::Error::from)
-			.map_err(|error| NativeError::External(error.to_string()))?
+			.map_err(NativeError::from)?
 			.pop();
 		Ok(row.map(|row| Limits {
 			idle_seconds: row.idle_seconds,
@@ -125,7 +124,15 @@ impl application::Scope for Scope<'_> {
 			&self.run.metadata(),
 		)
 		.await
-		.map_err(|error| NativeError::External(error.to_string()))?;
+		.map_err(|error| {
+			let message = error.to_string();
+			let native = NativeError::from(error);
+			if native.is_database() {
+				native
+			} else {
+				NativeError::External(message)
+			}
+		})?;
 		Ok(RunFacts {
 			id: self.run.id,
 			tenant: self.access.identity.tenant.clone(),
@@ -146,7 +153,8 @@ impl application::Scope for Scope<'_> {
 			.filter(Row::field_run_id().eq(run))
 			.all_with_executor(&mut **self.access.tx)
 			.await
-			.map_err(|error| NativeError::External(error.to_string()))?;
+			.map_err(reinhardt::core::exception::Error::from)
+			.map_err(NativeError::from)?;
 		let row = rows.into_iter().max_by_key(|row| row.started_at);
 		row.map(domain).transpose().map_err(Into::into)
 	}
@@ -157,14 +165,16 @@ impl application::Scope for Scope<'_> {
 		Row::objects()
 			.insert_with_executor(&mut **self.access.tx, &to_row(preview))
 			.await
-			.map_err(|error| NativeError::External(error.to_string()))?;
+			.map_err(reinhardt::core::exception::Error::from)
+			.map_err(NativeError::from)?;
 		Ok(())
 	}
 	async fn save(&mut self, preview: &LivePreview) -> aidash_application::Result<()> {
 		Row::objects()
 			.save_with_executor(&mut **self.access.tx, &to_row(preview))
 			.await
-			.map_err(|error| NativeError::External(error.to_string()))?;
+			.map_err(reinhardt::core::exception::Error::from)
+			.map_err(NativeError::from)?;
 		Ok(())
 	}
 	async fn retain_revision(
@@ -190,7 +200,8 @@ impl application::Scope for Scope<'_> {
 			.filter(Row::field_id().ne(Uuid::nil()))
 			.all_with_executor(&mut **self.access.tx)
 			.await
-			.map_err(|error| NativeError::External(error.to_string()))?;
+			.map_err(reinhardt::core::exception::Error::from)
+			.map_err(NativeError::from)?;
 		rows.into_iter()
 			.map(domain)
 			.filter(|row| {
@@ -212,39 +223,8 @@ impl application::Scope for Scope<'_> {
 				.to_string(reinhardt::query::PostgresQueryBuilder),
 		)
 		.scalar_optional(&mut **self.access.tx)
-		.await
-		.map_err(|error| NativeError::External(error.to_string()))?;
+		.await?;
 		Ok(revision)
-	}
-	async fn mint_egress(&mut self, preview: &mut LivePreview) -> aidash_application::Result<()> {
-		let Some(settings) = self.store.capabilities.0.egress.as_ref() else {
-			return Ok(());
-		};
-		let expires_at = preview.expires_at;
-		EgressSession::objects()
-			.insert_with_executor(
-				&mut **self.access.tx,
-				&EgressSession::build()
-					.id(preview.id)
-					.tenant(self.access.identity.tenant.clone())
-					.run_id(preview.run_id)
-					.live_preview_id(preview.id)
-					.principal(self.access.identity.subject.clone())
-					.credential_id(self.access.identity.credential_id)
-					.expires_at(expires_at)
-					.sent_bytes(0)
-					.received_bytes(0)
-					.requests(0)
-					.max_sent_bytes(settings.limits.sent_bytes as i64)
-					.max_received_bytes(settings.limits.received_bytes as i64)
-					.max_requests(settings.limits.requests as i32)
-					.created_at(Utc::now())
-					.finish(),
-			)
-			.await
-			.map_err(|error| NativeError::External(error.to_string()))?;
-		preview.egress_expires_at = Some(expires_at);
-		Ok(())
 	}
 }
 
@@ -267,189 +247,24 @@ pub(crate) async fn prepare(
 		.map_err(Into::into)
 }
 
-/// The Runner's answer to a dispatch.
-pub(crate) struct Dispatch {
-	pub pod_host: Option<String>,
-	pub startup_log: String,
-	pub started_at: DateTime<Utc>,
-	pub failure: Option<String>,
+/// The outcome of attempting to start a Live preview.
+pub(crate) enum Dispatch {
+	NotDispatched,
+	Failed,
+	Serving {
+		pod_host: String,
+		started_at: DateTime<Utc>,
+	},
 }
 
-impl Dispatch {
-	/// A dispatch that never reached the Runner still releases the revision's
-	/// holds through the recorded `start_failed` stop.
-	pub fn failed(message: impl Into<String>) -> Self {
-		Self {
-			pod_host: None,
-			startup_log: String::new(),
-			started_at: Utc::now(),
-			failure: Some(message.into()),
-		}
-	}
-}
-
-/// Accept the long-lived `serve` operation and stage its inputs in the
-/// caller's authority transaction. The Pod starts only after every File version
-/// of the pinned revision was written; the wait for readiness happens outside.
-pub(crate) async fn dispatch_accept(
-	store: &Store,
-	access: &mut Access,
-	preview: &LivePreview,
-	files: Vec<FileEntry>,
-	command: &str,
-) -> NativeResult<()> {
-	use aidash_application::ports::capabilities::runner::RunnerTransport as _;
-	let wire = files
-		.iter()
-		.map(|file| {
-			serde_json::json!({"file_id":file.file_id,"path":file.path,"digest":file.digest,"scope":file.scope,"size":file.size})
-		})
-		.collect::<Vec<_>>();
-	let mut input = serde_json::json!({
-		"operation_id": preview.id,
-		"area_id": preview.area_id,
-		"epoch": 1,
-		"digest": format!("{:x}", sha2::Sha256::digest(format!("{}\0{}\0{}", preview.area_id, preview.revision, preview.port).as_bytes())),
-		"kind": "serve",
-		"code": command,
-		"seconds": preview.limits.absolute_seconds,
-		"files": wire,
-		"port": preview.port,
-		"usage_tenant": access.identity.tenant,
-	});
-	if let Some(token) = egress_token(store, preview)? {
-		let settings = store
-			.capabilities
-			.0
-			.egress
-			.as_ref()
-			.expect("a token requires egress settings");
-		input["egress"] = serde_json::json!({"url": settings.endpoint, "token": token});
-	}
-	let runner = crate::bootstrap::operation_runner(store)?;
-	let observed = runner
-		.request("POST", "/v1/operations", Some(&input))
-		.await
-		.map_err(|error| NativeError::External(error.to_string()))?;
-	if observed["status"].as_str() != Some("awaiting_files") {
-		return Ok(());
-	}
-	for file in &files {
-		let mut offset = 0_u64;
-		loop {
-			let bytes = store.capabilities.read_chunk(access, file, offset).await?;
-			if bytes.is_empty() && offset < file.size {
-				return Err(NativeError::Conflict("OBJECT_INTEGRITY".into()));
-			}
-			use base64::Engine as _;
-			runner
-				.request(
-					"POST",
-					&format!(
-						"/v1/operations/{}/inputs/{}?offset={offset}",
-						preview.id, file.file_id
-					),
-					Some(
-						&serde_json::json!({"data": base64::engine::general_purpose::STANDARD.encode(&bytes)}),
-					),
-				)
-				.await
-				.map_err(|error| NativeError::External(error.to_string()))?;
-			offset += bytes.len() as u64;
-			if offset >= file.size {
-				break;
-			}
-		}
-	}
-	runner
-		.request(
-			"POST",
-			&format!("/v1/operations/{}/start", preview.id),
-			None,
-		)
-		.await
-		.map_err(|error| NativeError::External(error.to_string()))?;
-	Ok(())
-}
-
-/// Wait up to 120 seconds for the declared port to accept, reading only the
-/// status and the bounded startup log. Never returns a viewing address.
-pub(crate) async fn wait_ready(store: &Store, preview: &LivePreview) -> NativeResult<Dispatch> {
-	use aidash_application::ports::capabilities::runner::RunnerTransport as _;
-	let runner = crate::bootstrap::operation_runner(store)?;
-	let deadline =
-		tokio::time::Instant::now() + std::time::Duration::from_secs(START_SECONDS as u64);
-	loop {
-		let observed = runner
-			.request("GET", &format!("/v1/operations/{}", preview.id), None)
-			.await
-			.map_err(|error| NativeError::External(error.to_string()))?;
-		let serve = &observed["serve"];
-		let log = serve["startup_log"].as_str().unwrap_or_default().to_owned();
-		match serve["status"].as_str() {
-			Some("running") => {
-				let Some(pod_host) = serve["pod_host"].as_str().filter(|host| !host.is_empty())
-				else {
-					return Ok(Dispatch {
-						pod_host: None,
-						startup_log: log,
-						started_at: Utc::now(),
-						failure: Some("the preview Pod reported no address".into()),
-					});
-				};
-				let started_at = observed["started_at"]
-					.as_f64()
-					.and_then(|seconds| {
-						DateTime::from_timestamp_micros((seconds * 1_000_000.0) as i64)
-					})
-					.unwrap_or_else(Utc::now);
-				return Ok(Dispatch {
-					pod_host: Some(pod_host.to_owned()),
-					startup_log: log,
-					started_at,
-					failure: None,
-				});
-			}
-			Some("stopped" | "failed")
-				if matches!(
-					observed["status"].as_str(),
-					Some("failed" | "cancelled" | "uncertain")
-				) =>
-			{
-				return Ok(Dispatch {
-					pod_host: None,
-					startup_log: log,
-					started_at: Utc::now(),
-					failure: Some(
-						serve["reason"]
-							.as_str()
-							.unwrap_or("the preview never started")
-							.to_owned(),
-					),
-				});
-			}
-			_ => {}
-		}
-		if tokio::time::Instant::now() >= deadline {
-			return Ok(Dispatch {
-				pod_host: None,
-				startup_log: log,
-				started_at: Utc::now(),
-				failure: Some("the preview port did not accept connections in time".into()),
-			});
-		}
-		tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-	}
-}
-
-/// Record the Runner's answer: serving on success, or start-failed after the
-/// revision's holds are released.
+/// Record the start outcome. An error from dispatch can leave a process
+/// running, so the revision's holds stay until termination is confirmed.
 pub(crate) async fn finish_start(
 	store: &Store,
 	access: &mut Access,
 	run: &Run,
 	domain: Option<String>,
-	pending: LivePreview,
+	id: Uuid,
 	dispatched: Dispatch,
 ) -> NativeResult<Started> {
 	let mut scope = Scope {
@@ -458,24 +273,42 @@ pub(crate) async fn finish_start(
 		run: run.clone(),
 		domain,
 	};
-	match dispatched.pod_host {
-		Some(pod_host) if dispatched.failure.is_none() => application::serving(
-			&mut scope,
-			pending,
+	// Preserve a stop that committed while the Runner was starting.
+	let mut current = load_locked(&mut **scope.access.tx, id)
+		.await?
+		.ok_or_else(|| NativeError::NotFound("live preview".into()))?;
+	if current.state.is_stopped() {
+		if current.termination_confirmed && !matches!(dispatched, Dispatch::NotDispatched) {
+			// Dispatch may have reached the Runner after the earlier termination
+			// proof. Re-arm the row for the sweep.
+			current.termination_confirmed = false;
+			application::Scope::save(&mut scope, &current).await?;
+		}
+		return Ok(Started {
+			status: Status::of(&current, current.revision),
+			startup_log: String::new(),
+		});
+	}
+	match dispatched {
+		Dispatch::Serving {
 			pod_host,
-			&dispatched.startup_log,
-			dispatched.started_at,
-		)
-		.await
-		.map_err(Into::into),
-		_ => application::failed(
-			&mut scope,
-			pending,
-			StopReason::StartFailed,
-			&dispatched.startup_log,
-		)
-		.await
-		.map_err(Into::into),
+			started_at,
+		} => application::serving(&mut scope, current, pod_host, "", started_at)
+			.await
+			.map_err(Into::into),
+		Dispatch::NotDispatched => {
+			application::failed(&mut scope, current, StopReason::StartFailed, "")
+				.await
+				.map_err(Into::into)
+		}
+		Dispatch::Failed => {
+			current.stopping(StopReason::StartFailed);
+			application::Scope::save(&mut scope, &current).await?;
+			Ok(Started {
+				status: Status::of(&current, current.revision),
+				startup_log: String::new(),
+			})
+		}
 	}
 }
 
@@ -538,33 +371,8 @@ pub(crate) async fn settle(
 
 /// Ask the Runner to stop the Pod and wait for its termination proof.
 pub(crate) async fn terminate(store: &Store, preview: &LivePreview) -> NativeResult<bool> {
-	use aidash_application::ports::capabilities::runner::RunnerTransport as _;
-	let runner = crate::bootstrap::operation_runner(store)?;
-	if runner
-		.request(
-			"POST",
-			&format!("/v1/operations/{}/cancel", preview.id),
-			None,
-		)
-		.await
-		.is_err()
-	{
-		return Ok(false);
-	}
-	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-	loop {
-		let observed = runner
-			.request("GET", &format!("/v1/operations/{}", preview.id), None)
-			.await
-			.map_err(|error| NativeError::External(error.to_string()))?;
-		if observed["termination_confirmed"] == true {
-			return Ok(true);
-		}
-		if tokio::time::Instant::now() >= deadline {
-			return Ok(false);
-		}
-		tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-	}
+	// A Live preview is a Background process of its Run in the Execution Pod (#745).
+	super::operations::pods::stop_preview(store, preview.id).await
 }
 
 /// Mark every unsettled Live preview of `run` as stopping inside the caller's
@@ -617,18 +425,8 @@ pub(crate) async fn mark_stopped(
 		.build(PostgresQueryBuilder);
 	tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
 		.await
-		.map_err(|error| NativeError::External(error.to_string()))?;
+		.map_err(NativeError::from)?;
 	Ok(())
-}
-
-/// The session-lifetime Egress token for a Live preview: `session:<id>.<mac>`.
-pub(crate) fn egress_token(store: &Store, preview: &LivePreview) -> NativeResult<Option<String>> {
-	let Some(expires_at) = preview.egress_expires_at else {
-		return Ok(None);
-	};
-	Ok(Some(
-		crate::apps::execution::repositories::egress::session_token(preview.id, expires_at, store)?,
-	))
 }
 
 /// The Live previews a Read Recheck covers.
@@ -645,7 +443,8 @@ pub(crate) async fn serving(store: &Store) -> NativeResult<Vec<Uuid>> {
 			.filter(Row::field_state().eq(state.as_str()))
 			.all_with_executor(&mut *tx)
 			.await
-			.map_err(|error| NativeError::External(error.to_string()))?;
+			.map_err(reinhardt::core::exception::Error::from)
+			.map_err(NativeError::from)?;
 		ids.extend(rows.into_iter().map(|row| row.id));
 	}
 	tx.commit().await?;
@@ -663,23 +462,39 @@ async fn load_for_maintenance(store: &Store, id: Uuid) -> NativeResult<Option<Li
 		.filter(Row::field_id().eq(id))
 		.all_with_executor(&mut *tx)
 		.await
-		.map_err(|error| NativeError::External(error.to_string()))?
+		.map_err(reinhardt::core::exception::Error::from)
+		.map_err(NativeError::from)?
 		.pop();
 	tx.commit().await?;
 	row.map(domain).transpose()
 }
 
+async fn load_locked(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	id: Uuid,
+) -> NativeResult<Option<LivePreview>> {
+	let row = Row::objects()
+		.filter(Row::field_id().eq(id))
+		.select_for_update()
+		.all_with_executor(tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)
+		.map_err(NativeError::from)?
+		.pop();
+	row.map(domain).transpose()
+}
+
 /// The Read Recheck of a serving Live preview, for everyone on its Run's chain
 /// (ADR 0070, ADR 0116). A Run that has finished stays covered: its grant remains.
-pub(crate) async fn read_recheck(store: &Store, id: Uuid) -> NativeResult<()> {
+pub(crate) async fn read_recheck(store: &Store, id: Uuid) -> NativeResult<bool> {
 	use aidash_application::ports::authorization::ExecutionGrantRepository as _;
 	let Some(preview) = load_for_maintenance(store, id).await? else {
-		return Ok(());
+		return Ok(true);
 	};
 	let grant = crate::bootstrap::execution_grants(store)
 		.grant(preview.run_id)
 		.await?;
-	let (identity, subjects) = match grant {
+	let (identity, subjects, remote) = match grant {
 		Some(grant) => (
 			SubjectIdentity {
 				http_session: None,
@@ -688,63 +503,157 @@ pub(crate) async fn read_recheck(store: &Store, id: Uuid) -> NativeResult<()> {
 				subject: grant.root_subject,
 			},
 			Some(grant.subject_chain),
+			false,
 		),
-		// A Run started through a Remote Grant has no local grant. Its session
-		// names the subject that holds the preview.
+		// A Remote Grant Run has an admission instead of a local grant. It names
+		// the credential and the subject chain that hold the preview.
 		None => {
 			let mut tx = store
 				.pool
 				.begin(&TenancyScope::tenant(&preview.tenant)?)
 				.await?;
-			let session = EgressSession::objects()
-				.filter(EgressSession::field_id().eq(preview.id))
-				.all_with_executor(&mut *tx)
-				.await
-				.map_err(|error| NativeError::External(error.to_string()))?
-				.pop();
-			tx.commit().await?;
-			let Some(session) = session else {
-				tracing::debug!(%id, "live preview has no grant or session to recheck");
-				return Ok(());
-			};
-			(
-				SubjectIdentity {
-					http_session: None,
-					credential_id: session.credential_id,
-					tenant: session.tenant,
-					subject: session.principal,
-				},
-				None,
+			let admission = crate::apps::federation::peer::repositories::admissions::for_run(
+				&mut *tx,
+				preview.run_id,
 			)
+			.await?;
+			tx.commit().await?;
+			let Some(admission) = admission else {
+				return Ok(false);
+			};
+			let subjects = admission.subject_chain;
+			let Some(root) = subjects.first().cloned() else {
+				return Ok(false);
+			};
+			let identity = SubjectIdentity {
+				http_session: None,
+				credential_id: admission.credential_id,
+				tenant: admission.tenant,
+				subject: root,
+			};
+			(identity, Some(subjects), true)
 		}
 	};
 	let mut access = Access::begin(store, &identity).await?;
 	if let Some(subjects) = subjects {
 		access.subjects = subjects;
 	}
-	let result = access.recheck_run_reads(preview.run_id).await.map(|_| ());
-	access.finish(result).await
+	let result = if remote {
+		// Skip only the local Thread step (#904): the Run itself is still
+		// checked, through its admission (expiry, Peer Mapping, the chain's
+		// read policies), and then what it has read.
+		let mut check = access.rechecking(preview.run_id);
+		match crate::apps::execution::models::Run::read_in(check.tx.as_mut(), preview.run_id, None)
+			.await
+		{
+			Ok(Some(run)) => match check.run_visible(&run).await {
+				// A list change acts like a withdrawal (ADR 0139): a preview the Run's lists
+				// no longer let it start stops at this recheck.
+				Ok(true) => {
+					match super::operations::remote_tools::withdrawn(
+						check.tx.as_mut(),
+						run.id,
+						"live_preview_start",
+					)
+					.await
+					{
+						Ok(false) => Ok(()),
+						Ok(true) => Err(NativeError::Forbidden),
+						Err(error) => Err(error),
+					}
+				}
+				Ok(false) => Err(NativeError::Forbidden),
+				Err(error) => Err(error),
+			},
+			Ok(None) => Err(NativeError::Forbidden),
+			Err(error) => Err(error),
+		}
+	} else {
+		// A Subnode member's preview answers to the lists of the Run that created its Subnode.
+		match access.recheck_run_reads(preview.run_id).await {
+			Ok(run) => match super::operations::remote_tools::withdrawn(
+				access.tx.as_mut(),
+				run.id,
+				"live_preview_start",
+			)
+			.await
+			{
+				Ok(false) => Ok(()),
+				Ok(true) => Err(NativeError::Forbidden),
+				Err(error) => Err(error),
+			},
+			Err(error) => Err(error),
+		}
+	};
+	access.finish(result).await.map(|()| true)
+}
+
+/// Withhold a serving Live preview's responses while its Read Recheck cannot
+/// be confirmed, or serve again once it is (ADR 0129). Returns since when it
+/// has been withheld, which survives a restart of the recheck loop.
+pub(crate) async fn set_unconfirmed(
+	store: &Store,
+	id: Uuid,
+	unconfirmed: bool,
+) -> NativeResult<Option<DateTime<Utc>>> {
+	// Only the Tenant is taken from this unlocked read: it never changes.
+	let Some(preview) = load_for_maintenance(store, id).await? else {
+		return Ok(None);
+	};
+	let mut tx = store
+		.pool
+		.begin(&TenancyScope::tenant(&preview.tenant)?)
+		.await?;
+	// Decide on the locked row and write it in the same transaction, as the
+	// gateway does, so a stop or a gateway update committed after the read
+	// above is never written back over.
+	let Some(mut preview) = load_locked(&mut *tx, id).await? else {
+		tx.commit().await?;
+		return Ok(None);
+	};
+	if !matches!(preview.state, State::Running | State::Stale) {
+		tx.commit().await?;
+		return Ok(None);
+	}
+	if preview.unconfirmed_since.is_some() != unconfirmed {
+		preview.unconfirmed_since = unconfirmed.then(Utc::now);
+		Row::objects()
+			.save_with_executor(&mut *tx, &to_row(&preview))
+			.await
+			.map_err(reinhardt::core::exception::Error::from)
+			.map_err(NativeError::from)?;
+	}
+	tx.commit().await?;
+	Ok(preview.unconfirmed_since)
 }
 
 /// Stop a serving Live preview for a Read Recheck's reason. As in the sweep, the
 /// row settles when the Runner proves the Pod is gone, here or on a later pass.
 pub(crate) async fn stop_serving(store: &Store, id: Uuid, reason: StopReason) -> NativeResult<()> {
-	let Some(mut preview) = load_for_maintenance(store, id).await? else {
+	let Some(tenant) = load_for_maintenance(store, id)
+		.await?
+		.map(|preview| preview.tenant)
+	else {
 		return Ok(());
 	};
-	if !matches!(preview.state, State::Running | State::Stale) {
+	let mut tx = store.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
+	// The gateway and other stops can commit after the maintenance lookup.
+	// Decide from the locked row and save before releasing the lock.
+	let Some(mut preview) = load_locked(&mut *tx, id).await? else {
+		tx.commit().await?;
+		return Ok(());
+	};
+	if !preview.running() {
+		tx.commit().await?;
 		return Ok(());
 	}
-	let tenant = preview.tenant.clone();
 	preview.stopping(reason);
-	{
-		let mut tx = store.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
-		Row::objects()
-			.save_with_executor(&mut *tx, &to_row(&preview))
-			.await
-			.map_err(|error| NativeError::External(error.to_string()))?;
-		tx.commit().await?;
-	}
+	Row::objects()
+		.save_with_executor(&mut *tx, &to_row(&preview))
+		.await
+		.map_err(reinhardt::core::exception::Error::from)
+		.map_err(NativeError::from)?;
+	tx.commit().await?;
 	if terminate(store, &preview).await.unwrap_or(false) {
 		preview.termination_confirmed = true;
 		settle_row(store, &tenant, &mut preview).await?;
@@ -767,7 +676,8 @@ pub(crate) async fn sweep(store: &Store) -> NativeResult<()> {
 			.filter(Row::field_id().ne(Uuid::nil()))
 			.all_with_executor(&mut *tx)
 			.await
-			.map_err(|error| NativeError::External(error.to_string()))?;
+			.map_err(reinhardt::core::exception::Error::from)
+			.map_err(NativeError::from)?;
 		tx.commit().await?;
 		rows
 	};
@@ -791,7 +701,8 @@ pub(crate) async fn sweep(store: &Store) -> NativeResult<()> {
 					Row::objects()
 						.save_with_executor(&mut *tx, &to_row(&preview))
 						.await
-						.map_err(|error| NativeError::External(error.to_string()))?;
+						.map_err(reinhardt::core::exception::Error::from)
+						.map_err(NativeError::from)?;
 				}
 				tx.commit().await?;
 			}
@@ -803,7 +714,8 @@ pub(crate) async fn sweep(store: &Store) -> NativeResult<()> {
 			Row::objects()
 				.save_with_executor(&mut *tx, &to_row(&preview))
 				.await
-				.map_err(|error| NativeError::External(error.to_string()))?;
+				.map_err(reinhardt::core::exception::Error::from)
+				.map_err(NativeError::from)?;
 			tx.commit().await?;
 		}
 		if terminate(store, &preview).await.unwrap_or(false) {
@@ -827,7 +739,8 @@ async fn sweep_stopping(store: &Store) -> NativeResult<()> {
 			.filter(Row::field_termination_confirmed().eq(false))
 			.all_with_executor(&mut *tx)
 			.await
-			.map_err(|error| NativeError::External(error.to_string()))?;
+			.map_err(reinhardt::core::exception::Error::from)
+			.map_err(NativeError::from)?;
 		tx.commit().await?;
 		rows
 	};
@@ -850,7 +763,8 @@ async fn settle_row(store: &Store, tenant: &str, preview: &mut LivePreview) -> N
 	Row::objects()
 		.save_with_executor(&mut *tx, &to_row(preview))
 		.await
-		.map_err(|error| NativeError::External(error.to_string()))?;
+		.map_err(reinhardt::core::exception::Error::from)
+		.map_err(NativeError::from)?;
 	release_hold(&mut tx, tenant, preview.id).await?;
 	tx.commit().await?;
 	Ok(())
@@ -872,7 +786,6 @@ async fn area_revision(
 	)
 	.scalar_optional(&mut **tx)
 	.await
-	.map_err(|error| NativeError::External(error.to_string()))
 }
 
 async fn release_hold(
@@ -903,4 +816,85 @@ async fn release_hold(
 	.execute(&mut **tx)
 	.await?;
 	Ok(())
+}
+
+#[cfg(test)]
+mod database_failure_tests {
+	use super::*;
+	use crate::apps::execution::test_database::{DatabaseFixture, database};
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn live_preview_repository_preserves_real_pool_timeout(
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		let driver = sqlx::postgres::PgPoolOptions::new()
+			.max_connections(8)
+			.acquire_timeout(std::time::Duration::from_secs(2))
+			.connect(&database.url)
+			.await
+			.unwrap();
+		let store = Store::from_pool(
+			driver.clone(),
+			aidash_domain::nodes::DeploymentId::parse("aidash://preview-test").unwrap(),
+		)
+		.await
+		.unwrap();
+		let mut connections = Vec::new();
+		for _ in 0..8 {
+			connections.push(driver.acquire().await.unwrap());
+		}
+		assert!(matches!(
+			driver.acquire().await.err(),
+			Some(sqlx::Error::PoolTimedOut)
+		));
+		let error = serving(&store).await.unwrap_err();
+		assert!(matches!(
+			crate::apps::execution::repositories::worker::classify_failure(&error),
+			aidash_application::recovery::ExecutionFailure::DatabaseUnavailable
+		));
+		let application = aidash_application::Error::from(error);
+		assert!(matches!(
+			application,
+			aidash_application::Error::TemporaryDatabase(_)
+		));
+		let response = NativeError::from(application).http_response();
+		assert_eq!(response.status.as_u16(), 503);
+		assert_eq!(response.headers[http::header::RETRY_AFTER], "1");
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn live_preview_repository_preserves_orm_statement_timeout(
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		let options: sqlx::postgres::PgConnectOptions = database.url.parse().unwrap();
+		let driver = sqlx::postgres::PgPoolOptions::new()
+			.max_connections(8)
+			.connect_with(options.options([("statement_timeout", "2s")]))
+			.await
+			.unwrap();
+		let store = Store::from_pool(
+			driver,
+			aidash_domain::nodes::DeploymentId::parse("aidash://preview-test").unwrap(),
+		)
+		.await
+		.unwrap();
+		let owner = sqlx::PgPool::connect(&database.owner_url).await.unwrap();
+		let mut lock = owner.begin().await.unwrap();
+		sqlx::query("LOCK TABLE core_live_previews IN ACCESS EXCLUSIVE MODE")
+			.execute(&mut *lock)
+			.await
+			.unwrap();
+		let error = serving(&store).await.unwrap_err();
+		assert!(error.has_database_code("57014"), "{error:?}");
+		assert!(error.is_transient_database(), "{error:?}");
+		assert!(matches!(
+			aidash_application::Error::from(error),
+			aidash_application::Error::TemporaryDatabase(_)
+		));
+		lock.rollback().await.unwrap();
+	}
 }

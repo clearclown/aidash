@@ -14,19 +14,17 @@ export function mergeMessagePages<
 }
 
 export type MessageSubmission = {
-  workspace: string;
-  thread: string | null;
+  thread: string;
   content: string;
   key: string;
   attachments: string[];
   citations: string[];
 };
 
-/** Retries retain identity only while channel, thread and payload agree. */
+/** Retries retain identity only while the Thread and payload agree. */
 export function submissionFor(
   previous: MessageSubmission | null,
-  workspace: string,
-  thread: string | null,
+  thread: string,
   draft: string,
   newKey: () => string,
   attachments: readonly string[] = [],
@@ -36,8 +34,7 @@ export function submissionFor(
   const canonical = [...attachments];
   const cited = [...citations];
   if (
-    previous?.workspace === workspace &&
-    previous.thread === thread &&
+    previous?.thread === thread &&
     previous.content === content &&
     JSON.stringify(previous.attachments) === JSON.stringify(canonical) &&
     JSON.stringify(previous.citations) === JSON.stringify(cited)
@@ -45,7 +42,6 @@ export function submissionFor(
     return previous;
   }
   return {
-    workspace,
     thread,
     content,
     key: newKey(),
@@ -123,4 +119,25 @@ export function validAttachments(
         ),
     )
   );
+}
+
+/** The longest Image Description, in characters (#622). */
+export const MAX_IMAGE_DESCRIPTION_CHARS = 2000;
+
+/**
+ * The Image Description to send after an upload: only for an image, and
+ * trimmed. Its length is checked separately, so a long one is shown as an
+ * error instead of being dropped.
+ */
+export function uploadDescription(
+  mediaType: string,
+  description: string | undefined,
+): string | undefined {
+  const text = description?.trim();
+  return mediaType.startsWith("image/") && text ? text : undefined;
+}
+
+/** Whether a description exceeds the limit, counted in characters as the server counts it. */
+export function descriptionTooLong(description: string | undefined): boolean {
+  return [...(description?.trim() ?? "")].length > MAX_IMAGE_DESCRIPTION_CHARS;
 }

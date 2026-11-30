@@ -36,8 +36,6 @@ TOKEN = "acceptance-access-token"
 
 # Leave room for heavily loaded CI runners to serve authorized reads (#404).
 API_TIMEOUT = 60
-# Every Agent depends on the compaction Decider its Node binds by default (ADR 0102).
-COMPACTION_DECIDER = {"id": "aidash.compaction-decider", "version": "1.0.0"}
 
 
 def api_request(base, path, body=None, token=TOKEN, headers=None, timeout=API_TIMEOUT):
@@ -51,7 +49,7 @@ def api_request(base, path, body=None, token=TOKEN, headers=None, timeout=API_TI
 
 
 def default_node(base, tenant, token):
-    """The name and the address of the Tenant's default Node, which new Workspaces and Runs use.
+    """The name and the address of the Tenant's default Node, which new Threads and Runs use.
 
     `token` must be a Tenant subject's (#484).
     """
@@ -86,8 +84,7 @@ def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", 
     Only Tenant subjects register definitions and run work (#371). The
     Deployment Administrator creates the Tenant and writes its policy, but holds
     no Tenant authority (#484): `issue(tenant, subject)` mints the credential
-    from the host, which then approves the compaction Decider every Agent
-    depends on. `agents` name Agents as subjects: `id@version` for one that
+    from the host. `agents` name Agents as subjects: `id@version` for one that
     executes on the Tenant's default Node, or the full subject of one that
     executes elsewhere. Every Agent subject belongs to this Tenant's local
     default Node, even when its subject name identifies a remote Agent. The
@@ -113,7 +110,6 @@ def tenant_subject(base, label, subject, issue, agents=(), subject_kind="user", 
         node, address = default_node(base, tenant, token=credential["token"])
         subjects.update({(agent if "/agents/" in agent else f"{address}/agents/{agent}"): {"kind": "agent", "node": node} for agent in agents})
         replace(subjects, api_request(base, f"/api/authorization/{tenant}")["revision"])
-    approve(base, tenant, credential["token"], [COMPACTION_DECIDER])
     return tenant, credential
 
 
@@ -144,6 +140,29 @@ def register_node(base, tenant, source_address, endpoint, administrator, reachab
     existing = [row for row in administrator.api(path) if row["source_node"] == source_address]
     return administrator.api(path, {"source_node": source_address, "endpoint": endpoint, "key_id": deployment_key_id(reachable or endpoint),
                                     "atomic_transactions": True, "enabled": True, "expected_revision": existing[0]["revision"] if existing else 0})
+
+
+DEFAULT_FEDERATION_TOOLS = ["task_create", "artifact_publish", "thread_message", "thread_read", "thread_observe",
+                            "memory_recall", "memory_reflect", "memory_mutate", "human_request", "skill_read", "skill_asset_read"]
+
+
+def list_federation_tools(base, tenant, source_address, administrator, tools, hosts=()):
+    """Add `tools` (names or patterns) to both Federation tool lists of the default Node's registration of
+    `source_address` (ADR 0139): the Request this Node sends it and the Allowance it grants it. A scenario
+    calls this on both Nodes, since a remote Run uses only what both lists name. Returns the record."""
+    node = next(node for node in administrator.api(f"/api/tenants/{tenant}/nodes") if node["default"])["name"]
+    path = f"/api/tenants/{tenant}/nodes/{node}/registrations"
+    record = next(row for row in administrator.api(path) if row["source_node"] == source_address)
+    request = record["tool_request"]
+    lists = {"revision": record["revision"],
+             "request": {"tools": sorted(set(request["tools"]) | set(tools)), "hosts": sorted(set(request["hosts"]) | set(hosts))},
+             "allowance": sorted(set(record["tool_allowance"]) | set(tools)),
+             "block": record["tool_block"]}
+    encoded = urllib.parse.quote(source_address, safe="")
+    status, parsed = administrator.call("PUT", f"{path}/{encoded}/tool-lists", lists)
+    if status >= 400:
+        raise RuntimeError(f"{path}/{encoded}/tool-lists answered {status}: {parsed}")
+    return parsed
 
 
 def generate_deployment_key(binary, directory, env, hosted_model_origins=()):
@@ -179,7 +198,7 @@ def wait_for(fn, timeout=120, label="condition"):
 def reconcile_uncertain_http(base, run_id, effects, token):
     """Confirm a lost HTTP result from the fixture's recorded external receipt."""
     def uncertain():
-        run = api_request(base, f"/api/runs/{run_id}", token=token)["run"]
+        run = api_request(base, f"/api/executions/{run_id}", token=token)["run"]
         if run["phase"] == "WAITING" and run["state"]["data"]["reason"] == "reconciliation":
             return run["state"]["data"]
         return None
@@ -215,11 +234,11 @@ def page_items(base, path, token):
 
 
 def latest_task_run(base, task, token):
-    return next(iter(api_request(base, f"/api/tasks/{task}/runs", token=token)["items"]), None)
+    return next(iter(api_request(base, f"/api/tasks/{task}/executions", token=token)["items"]), None)
 
 
 def completed_run(base, run_id, token):
-    run = api_request(base, f"/api/runs/{run_id}", token=token)["run"]
+    run = api_request(base, f"/api/executions/{run_id}", token=token)["run"]
     return run if run["phase"] == "COMPLETED" else None
 
 
@@ -248,14 +267,14 @@ def approve_fixture_tool_calls(base, token):
             tool_call_approvals.decide(lambda path, body: api_request(base, path, body, token=token), card, True)
 
 
-def diagnose(base, token, tenant, workspace, database):
-    """Print a stalled workspace's Runs and human requests from the database, then its Tenant's state through the API."""
+def diagnose(base, token, tenant, thread, database):
+    """Print a stalled Thread's Runs and human requests from the database, then its Tenant's state through the API."""
     def show(label, value):
         print(f"--- {label}: {json.dumps(value, ensure_ascii=False)}", flush=True)
 
     # The database answers even when the API is too slow to (#386).
     for label, query in [
-        ("runs", "SELECT id, agent_id, phase, control, step, coalesce(error, ''), pending_human_request_id FROM runs ORDER BY updated_at"),
+        ("runs", "SELECT id, agent_id, phase, control, step, coalesce(error, ''), pending_human_request_id FROM task_executions ORDER BY updated_at"),
         ("human requests", "SELECT run_id, kind, left(prompt, 160), response IS NOT NULL, coalesce(answered_by, ''), to_char(created_at, 'HH24:MI:SS') FROM human_requests ORDER BY created_at"),
         ("decision count", "SELECT count(*) FROM authorization_decisions"),
         ("decisions by action", "SELECT action, count(*) FROM authorization_decisions GROUP BY action ORDER BY 2 DESC LIMIT 15"),
@@ -269,14 +288,14 @@ def diagnose(base, token, tenant, workspace, database):
         except subprocess.CalledProcessError as error:
             print(f"--- {label} unavailable: {error!r}", flush=True)
     try:
-        snapshot = api_request(base, f"/api/workspaces/{workspace}", token=token)
+        snapshot = api_request(base, f"/api/threads/{thread}", token=token)
         show("tasks", [{key: task.get(key) for key in ("id", "title", "status", "parent_id")} for task in snapshot["tasks"]])
         tasks = {task["id"] for task in snapshot["tasks"]}
         requests = page_items(base, "/api/human-requests?state=all", token)
         show("api human requests", [[request["run_id"], request["kind"], request.get("response") is not None] for request in requests])
         for task in tasks:
-            for run in page_items(base, f"/api/tasks/{task}/runs", token):
-                detail = api_request(base, f"/api/runs/{run['id']}", token=token)["run"]
+            for run in page_items(base, f"/api/tasks/{task}/executions", token):
+                detail = api_request(base, f"/api/executions/{run['id']}", token=token)["run"]
                 response = ((detail.get("state") or {}).get("data") or {}).get("response") or {}
                 show(f"run {run['id']}", {**{key: detail.get(key) for key in ("agent_id", "phase", "control", "step", "error")}, "tool_calls": response.get("tool_calls")})
         show("policy", api_request(base, f"/api/authorization/{tenant}", token=token))
@@ -309,7 +328,7 @@ def artifact_read_state(history, artifact_id):
         )
         for event in history
         if event.get("kind") == "tool"
-        and event.get("call", {}).get("name") == "workspace_read"
+        and event.get("call", {}).get("name") == "thread_read"
         and event.get("call", {}).get("arguments", {}).get("kind") == "artifact"
         and event.get("call", {}).get("arguments", {}).get("id") == artifact_id
         and isinstance(event.get("result", {}).get("content"), str)
@@ -339,6 +358,45 @@ def tool_binding(node, name, alias="research_lookup"):
             "alias": alias, "narrow": {}}
 
 
+def native_run_context(body):
+    """Read the Task, Thread evidence and executed calls from Native messages."""
+    snapshot = {"thread": {"tasks": [], "artifacts": []}}
+    calls = {}
+    results = []
+    for message in body["messages"]:
+        for call in message.get("tool_calls", []):
+            calls[call["id"]] = {"name": call["function"]["name"], "arguments": json.loads(call["function"]["arguments"])}
+        content = message["content"]
+        parts = [{"type": "text", "text": content}] if isinstance(content, str) else content or []
+        for part in parts:
+            kind = part["type"]
+            if kind == "tool_use":
+                calls[part["id"]] = {"name": part["name"], "arguments": part["input"]}
+                continue
+            if kind == "tool_result":
+                content = part["content"]
+                text = content if isinstance(content, str) else content[0]["text"]
+            elif kind == "text" and message["role"] in ("user", "tool"):
+                text = part["text"]
+            else:
+                continue
+            envelope = json.loads(text)
+            source = envelope.get("source")
+            if source in ("identity", "task"):
+                snapshot[source] = envelope["content"]
+            elif source == "evidence":
+                thread = envelope["content"].get("thread", {})
+                for field in ("tasks", "artifacts"):
+                    snapshot["thread"][field].extend(thread.get(field, []))
+            elif source == "tool":
+                invocation = envelope["provenance"]["invocation"]
+                if invocation in calls:
+                    results.append({"kind": "tool", "call": calls[invocation], "result": envelope["content"]})
+    tasks = snapshot["thread"]["tasks"]
+    snapshot["thread"]["tasks"] = list({task["id"]: task for task in tasks}.values())
+    return snapshot, results
+
+
 class Fixture:
     def __init__(self, node_a, node_b):
         self.node_a = node_a
@@ -350,14 +408,14 @@ class Fixture:
         self.provider_calls = collections.Counter()
 
     def infer(self, body):
-        assert body["provider"]["zdr"] is True
+        # The fixture model is a Keyless endpoint, which receives nothing that
+        # only OpenRouter understands (#1169).
+        assert "provider" not in body and "session_id" not in body
         self.provider_calls["openrouter"] += 1
-        context = json.loads(body["messages"][0 if "system" in body else 1]["content"])
-        current = context["current"]
-        history = context.get("history", [])
+        current, history = native_run_context(body)
         task = current["task"]
-        workspace = current["workspace"]
-        tools = [(event.get("call", {}).get("name"), event.get("result")) for event in history]
+        thread = current["thread"]
+        tools = [(event["call"]["name"], event["result"]) for event in history]
         calls = []
         text = ""
 
@@ -379,16 +437,16 @@ class Fixture:
                 for name, result in tools:
                     if name == "task_create":
                         call("task_delegate", {"task_id": result["id"], "node_id": self.node_b if result["title"] == "Actix" else self.node_a, "agent": {"id": "researcher", "version": "1.0.0"}})
-            elif any(child["status"] != "COMPLETED" for child in workspace["tasks"] if child["parent_id"] == task["id"]):
-                call("workspace_wait", {"seconds": 2})
+            elif any(child["status"] != "COMPLETED" for child in thread["tasks"] if child["parent_id"] == task["id"]):
+                call("task_wait", {"seconds": 2})
             else:
                 contents = []
                 waiting_for_reads = False
-                for artifact in workspace["artifacts"]:
+                for artifact in thread["artifacts"]:
                     content, offset = artifact_read_state(history, artifact["id"])
                     if offset is not None:
                         waiting_for_reads = True
-                        call("workspace_read", {"kind": "artifact", "id": artifact["id"], "offset": offset, "max_chars": 8000})
+                        call("thread_read", {"kind": "artifact", "id": artifact["id"], "offset": offset, "max_chars": 8000})
                     else:
                         contents.append(str(content))
                 if not waiting_for_reads:
@@ -636,9 +694,7 @@ def main():
         profile = directory / "profile.json"
         profile.write_text(json.dumps({"admission": True, "storage": str(directory / "storage")}))
         profiles[node] = profile
-    # Compaction Deciders name the Tenant's OpenRouter Provider Credential
-    # (ADR 0041), so each Node runs a disposable PostgreSQL Provider Credential
-    # Store whose keys exist only for this run.
+    # Each Node uses a disposable PostgreSQL Provider Credential Store.
     # The private OIDC issuer lets this script log in as a Tenant Administrator:
     # Node Registrations and Peer Mappings need a browser Mapping, which neither
     # the shared api_token nor a Subject Credential can stand in for (#484).
@@ -928,7 +984,7 @@ def main():
                 api_request(base, "/api/registry", entry, token=tokens[base])
             approve(base, tenants[base], tokens[base], entries)
 
-        model = entity("model", "fixture-model", {"provider": "openrouter", "model_id": "protocol-fixture", "endpoint": fixture_url + "/v1", "context_window": 256000, "max_output_tokens": 4096, "modalities": ["text"], "cost": {"currency": "USD", "input_per_million": 0}})
+        model = entity("model", "fixture-model", {"provider": "openai_compatible", "model_id": "protocol-fixture", "endpoint": fixture_url + "/v1", "context_window": 256000, "max_output_tokens": 4096, "modalities": ["text"], "cost": {"currency": "USD", "input_per_million": 0}})
         tool = entity("tool", "research-http", tool_descriptor(node_a, {"transport": "http", "endpoint": fixture_url + "/research", "replay": "unsafe"}))
         tool["schema"] = {"type": "object", "required": ["topic"], "properties": {"topic": {"type": "string"}}, "additionalProperties": False}
         register(base_a, [
@@ -958,19 +1014,19 @@ def main():
         if args.dashboard:
             created = json.loads(subprocess.check_output(["node", "web/scripts/start-goal.mjs"], cwd=ROOT, text=True, env={**os.environ, "AIDASH_E2E_URL": base_a, "AIDASH_E2E_TOKEN": tokens[base_a], "AIDASH_E2E_TENANT": tenant_a, "AIDASH_E2E_SUBJECT": "alice"}))
         else:
-            created = api_request(base_a, "/api/conversations", {"title": "Rustフレームワークの競合調査", "goal": "Rust製Webフレームワークについて競合調査して", "target": {"id": "research-cluster", "version": "1.0.0"}, "target_kind": "cluster"}, token=tokens[base_a])
-        workspace = created["workspace"]["id"]
+            created = api_request(base_a, "/api/threads", {"title": "Rustフレームワークの競合調査", "request": "Rust製Webフレームワークについて競合調査して", "target": {"id": "research-cluster", "version": "1.0.0"}, "target_kind": "cluster"}, token=tokens[base_a])
+        thread = created["id"]
         # Reaching Actix takes the coordinator's delegation and the Axum
         # researcher's whole Run first, each step authorized for a Tenant
         # subject, and the two researchers share a Working Area, so they run
         # one after the other. Like scoped recovery (#321), this waits for
         # progress, not a latency bound.
         if not fixture.remote_effect_started.wait(300):
-            diagnose(base_a, tokens[base_a], tenant_a, workspace, db_a)
+            diagnose(base_a, tokens[base_a], tenant_a, thread, db_a)
             raise AssertionError("The Actix research tool was never invoked")
 
         def actix_run():
-            actix = next((t for t in api_request(base_a, f"/api/workspaces/{workspace}", token=tokens[base_a])["tasks"] if t["title"] == "Actix"), None)
+            actix = next((t for t in api_request(base_a, f"/api/threads/{thread}", token=tokens[base_a])["tasks"] if t["title"] == "Actix"), None)
             return actix and latest_task_run(base_a, actix["id"], tokens[base_a])
 
         worker_a.kill()
@@ -981,7 +1037,7 @@ def main():
         reconciled_key = reconcile_uncertain_http(base_a, before["id"], lambda: dict(fixture.effects), tokens[base_a])
 
         def complete():
-            snapshot = api_request(base_a, f"/api/workspaces/{workspace}", token=tokens[base_a])
+            snapshot = api_request(base_a, f"/api/threads/{thread}", token=tokens[base_a])
             failures = [t for t in snapshot["tasks"] if t["status"] in ["FAILED", "CANCELLED"]]
             if failures:
                 print("Task failure:", json.dumps(failures), flush=True)
@@ -994,7 +1050,7 @@ def main():
         snapshot = wait_for(complete, timeout=600, label="all four tasks and artifacts")
         recovered = wait_for(lambda: completed_run(base_a, before["id"], tokens[base_a]), label="same durable research run")
         assert recovered["id"] == before["id"]
-        assert any(e["kind"] == "run.recovered" and e["data"].get("run_id") == recovered["id"] for e in api_request(base_a, "/api/events", token=tokens[base_a]))
+        assert any(e["kind"] == "execution.recovered" and e["data"].get("run_id") == recovered["id"] for e in api_request(base_a, "/api/events", token=tokens[base_a])["events"])
         assert len(snapshot["artifacts"]) == 4
         assert len(fixture.effects) == 3
         assert fixture.requests[reconciled_key] == 1, "An uncertain Unsafe HTTP invocation must not be replayed automatically"
@@ -1011,7 +1067,7 @@ def main():
         wait_for(lambda: int(psql(db_a, queries["inbox"])) > 0, label="JetStream durable consumption")
         assert len({e["id"] for e in stream_events}) == len(stream_events)
         last_sequence = stream_events[-1]["sequence"]
-        replay = api_request(base_a, f"/api/events?after={last_sequence - 1}", token=tokens[base_a])
+        replay = api_request(base_a, f"/api/events?after={last_sequence - 1}", token=tokens[base_a])["events"]
         assert replay[0]["sequence"] == last_sequence
         plugin_runs = []
         for base, agent_id, tool_config in [
@@ -1024,9 +1080,9 @@ def main():
                 entity("tool", tool_id, tool_descriptor(node, tool_config)),
                 entity("agent", agent_id, {"model": {"id": "fixture-model", "version": "1.0.0"}, "instructions": "Verify the registered plugin, then return its result.", "schema_version": 1, "bindings": [tool_binding(node, tool_id)], "remove_default": [], "max_steps": 32}),
             ])
-            plugin_conversation = api_request(base, "/api/conversations", {"title": agent_id, "goal": "Execute the configured plugin", "target": {"id": agent_id, "version": "1.0.0"}, "target_kind": "agent"}, token=tokens[base])
-            plugin_workspace = plugin_conversation["workspace"]["id"]
-            result = wait_for(lambda base=base, plugin_workspace=plugin_workspace, task_id=plugin_conversation["task"]["id"]: next((t for t in api_request(base, f"/api/workspaces/{plugin_workspace}", token=tokens[base])["tasks"] if t["id"] == task_id and t["status"] == "COMPLETED"), None), label=agent_id)
+            plugin_conversation = api_request(base, "/api/threads", {"title": agent_id, "request": "Execute the configured plugin", "target": {"id": agent_id, "version": "1.0.0"}, "target_kind": "agent"}, token=tokens[base])
+            plugin_thread = plugin_conversation["id"]
+            result = wait_for(lambda base=base, plugin_thread=plugin_thread, task_id=plugin_conversation["task"]["id"]: next((t for t in api_request(base, f"/api/threads/{plugin_thread}", token=tokens[base])["tasks"] if t["id"] == task_id and t["status"] == "COMPLETED"), None), label=agent_id)
             assert result["status"] == "COMPLETED"
             plugin_runs.append(agent_id)
         # This branch is mandatory: legacy recovery alone cannot establish
@@ -1040,7 +1096,7 @@ def main():
                         lambda: {"admissions": int(psql(db_b, queries["remote_admissions"])),
                                  "bindings": int(psql(db_a, queries["remote_bindings"]))},
                         scoped_proxy_sockets, issue_a, issue_b, administrator)
-        report = {"node_a": base_a, "node_b": base_b, "node_ids": [node_a, node_b], "workspace_id": workspace, "tasks": len(snapshot["tasks"]), "artifacts": len(snapshot["artifacts"]), "external_effects": len(fixture.effects), "tool_requests": dict(fixture.requests), "provider_calls": dict(fixture.provider_calls), "recovered_run_id": recovered["id"], "sse_events": len(stream_events), "database_a": db_a, "database_b": db_b, "goal_entry": "dashboard" if args.dashboard else "api", "nats_outage_startup_and_recovery": "passed", "events_queued_during_outage": pending_events, "additional_plugins": plugin_runs}
+        report = {"node_a": base_a, "node_b": base_b, "node_ids": [node_a, node_b], "thread_id": thread, "tasks": len(snapshot["tasks"]), "artifacts": len(snapshot["artifacts"]), "external_effects": len(fixture.effects), "tool_requests": dict(fixture.requests), "provider_calls": dict(fixture.provider_calls), "recovered_run_id": recovered["id"], "sse_events": len(stream_events), "database_a": db_a, "database_b": db_b, "goal_entry": "dashboard" if args.dashboard else "api", "nats_outage_startup_and_recovery": "passed", "events_queued_during_outage": pending_events, "additional_plugins": plugin_runs}
         report.update(source=source, binary_sha256=binary_sha256, scoped_remote_execution=scoped)
         local_approvals.set()
         if args.dashboard:

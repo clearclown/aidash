@@ -1,4 +1,5 @@
 use super::*;
+use crate::ports::federation::authority::Unreachable;
 use aidash_domain::{federation::route::Route, semantic::Failure};
 use async_trait::async_trait;
 use rstest::rstest;
@@ -10,6 +11,7 @@ fn reply(status: u16) -> Reply {
 		semantic_reason: None,
 		execution_refusal: None,
 		transaction_pending: false,
+		unreachable: None,
 		policy_busy: None,
 		body: Ok(serde_json::to_vec(&json!({"ok":true})).unwrap()),
 	}
@@ -267,7 +269,7 @@ async fn typed_authority_reply_rejects_duplicate_fields() {
 
 #[rstest]
 #[tokio::test]
-async fn personal_call_preserves_peer_result_and_delivery_failure() {
+async fn personal_call_preserves_known_nondelivery_and_typed_results() {
 	struct CallWire {
 		delivered: bool,
 	}
@@ -323,6 +325,142 @@ async fn personal_call_preserves_peer_result_and_delivery_failure() {
 		unavailable
 			.request::<Value>("aidash://peer", path, &body)
 			.await,
-		Err(Error::ToolNotDelivered { .. })
+		Err(Error::ToolNotDelivered { message, retry_after: None }) if message == "peer unavailable"
 	));
+}
+
+#[rstest]
+#[case::before_effect(false)]
+#[case::after_effect(true)]
+fn a_peer_that_could_not_reach_another_node_is_a_typed_unreachable_error(
+	#[case] after_effect: bool,
+) {
+	let found = Unreachable::of(&json!({
+		"error": "Node could not be reached", "code": "node_unreachable",
+		"node": "aidash://other/sibling", "after_effect": after_effect
+	}))
+	.unwrap();
+	let result = classify(Reply {
+		unreachable: Some(found),
+		..reply(503)
+	});
+	assert!(matches!(
+		result,
+		Err(Error::NodeUnreachable { ref node, after_effect: seen })
+			if node == "aidash://other/sibling" && seen == after_effect
+	));
+}
+
+#[rstest]
+fn an_envelope_without_a_node_or_another_code_is_not_unreachable() {
+	assert!(Unreachable::of(&json!({"code": "node_unreachable"})).is_none());
+	assert!(Unreachable::of(&json!({"code": "other", "node": "aidash://x/y"})).is_none());
+	// Without the flag the call is assumed to have taken effect.
+	assert!(
+		Unreachable::of(&json!({"code": "node_unreachable", "node": "aidash://x/y"}))
+			.unwrap()
+			.after_effect
+	);
+}
+
+#[rstest]
+#[case::bad_gateway("/scoped/execution/commands", Some(502))]
+#[case::unavailable("/scoped/execution/grants/describe", Some(503))]
+#[case::gateway_timeout("/scoped/execution/deliveries/chunks", Some(504))]
+#[case::home_error("/scoped/execution/commands", Some(500))]
+#[case::forbidden("/scoped/execution/commands", Some(403))]
+#[case::not_found("/scoped/execution/commands", Some(404))]
+#[case::conflict("/scoped/execution/commands", Some(409))]
+#[case::different_peer_direction("/scoped/execution/inspect", Some(503))]
+#[case::connection_reset("/scoped/execution/commands", None)]
+#[case::client_timeout("/scoped/execution/grants/describe", None)]
+#[tokio::test(start_paused = true)]
+async fn home_authority_waits_out_transport_and_gateway_failures(
+	#[case] path: &str,
+	#[case] status: Option<u16>,
+) {
+	struct HomePeer;
+	#[async_trait]
+	impl Peers for HomePeer {
+		async fn route(
+			&self,
+			node: &str,
+			_: &crate::federation::inbound::RequestDigest<'_>,
+		) -> Result<Route> {
+			Ok(crate::test_support::foreign_route(node))
+		}
+	}
+	struct HomeWire(Option<u16>);
+	#[async_trait]
+	impl Transport for HomeWire {
+		async fn request(&self, _: &Route, path: &str, _: &Value) -> Result<Reply> {
+			match self.0 {
+				Some(status) => Ok(reply(status)),
+				None if path.ends_with("/describe") => std::future::pending().await,
+				None => Err(Error::External("connection reset".into())),
+			}
+		}
+	}
+	let start = tokio::time::Instant::now();
+	let result = Client::new(Arc::new(HomePeer), Arc::new(HomeWire(status)))
+		.request::<Value>("aidash://home", path, &json!({}))
+		.await;
+	match (path, status) {
+		("/scoped/execution/inspect", _) | (_, Some(500)) => {
+			assert!(matches!(result, Err(Error::External(_))));
+		}
+		(_, Some(403)) => assert!(matches!(result, Err(Error::Forbidden))),
+		(_, Some(404)) => assert!(matches!(result, Err(Error::NotFound(_)))),
+		(_, Some(409)) => assert!(matches!(result, Err(Error::Conflict(_)))),
+		_ => {
+			assert!(
+				matches!(result, Err(Error::NodeUnreachable { node, after_effect: true }) if node == "aidash://home")
+			);
+		}
+	}
+	if status.is_none() && path.ends_with("/describe") {
+		assert_eq!(start.elapsed(), std::time::Duration::from_secs(25));
+	}
+}
+
+#[rstest]
+#[case(400, None)]
+#[case(401, None)]
+#[case(403, Some("node_unreachable"))]
+#[case(404, Some("unknown_receiver_code"))]
+#[case(
+	422,
+	Some("{\"code\":\"tool_never_remote\",\"tool\":\"private/reference.md\"}")
+)]
+fn an_unclassified_inspection_refusal_never_uses_peer_text(
+	#[case] status: u16,
+	#[case] header: Option<&str>,
+) {
+	use aidash_domain::federation::execution::{ReceiverRefusal, Refusal};
+
+	let mut response = reply(status);
+	response.execution_refusal = header.and_then(Refusal::from_header);
+	response.body = Ok(b"{\"error\":\"private reference.md\"}".to_vec());
+	assert!(matches!(
+		classify_request("/scoped/execution/inspect", response),
+		Err(Error::RemoteExecutionRefused(Refusal::ReceiverRefused(
+			ReceiverRefusal::Unclassified
+		)))
+	));
+}
+
+#[rstest]
+#[case("/scoped/execution/inspect")]
+#[case("/scoped/execution/activations")]
+fn remote_retirement_keeps_its_type_and_discards_peer_text(#[case] path: &str) {
+	let mut response = reply(409);
+	response.body = Ok(serde_json::to_vec(&json!({
+		"code": "projection_retired",
+		"error": "private receiver text"
+	}))
+	.unwrap());
+	assert!(
+		matches!(classify_request(path, response), Err(Error::ProjectionRetired(message))
+		if message == "the receiver's execution pin has been retired")
+	);
 }

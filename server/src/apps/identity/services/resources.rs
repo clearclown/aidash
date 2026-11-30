@@ -1,11 +1,14 @@
-//! Resource attributes come from stored rows and their authoritative workspace.
+//! Resource attributes come from stored rows and their authoritative thread.
 use super::{access::Access, policy::Resource};
 use crate::apps::identity::models::DecisionOwner;
 use crate::{
 	Result,
-	domain::{Artifact, Event, Message, Task},
+	domain::{Artifact, Event, Message, RunMetadata, Task},
 };
-use aidash_application::authorization::visibility::provenance::ReadBlock;
+use aidash_application::authorization::{
+	visibility::provenance::ReadBlock,
+	worker_tasks::{OwnTaskRefusal, own_task_refused},
+};
 use uuid::Uuid;
 
 impl Access {
@@ -29,6 +32,118 @@ impl Access {
 		// when this read's own walk met the Node and not an earlier call of the authority.
 		result.map_err(|error| self.named_since(mark, error))
 	}
+	/// Read a named delegation Task. Only a Task created in the Run's own Thread
+	/// can disclose why it was refused.
+	pub(crate) async fn delegation_task_read(
+		&mut self,
+		id: Uuid,
+		run: &RunMetadata,
+	) -> Result<Task> {
+		if self.task_source_run(id).await? == Some(run.id)
+			&& self.task_thread(id).await? == Some(run.thread_id)
+		{
+			return self
+				.own_task_read(id)
+				.await?
+				.map_err(|refusal| own_task_refused(id, &refusal).into());
+		}
+		self.task_read(id).await
+	}
+
+	/// [`Self::task_read`] for a Task the calling Run created, saying which check refused
+	/// (#1058). A refusal reached while a Node did not answer stays that Node's silence.
+	pub(crate) async fn own_task_read(
+		&mut self,
+		id: Uuid,
+	) -> Result<std::result::Result<Task, OwnTaskRefusal>> {
+		use aidash_application::authorization::visibility::resources::TaskRefusal;
+		let mark = self.call_mark();
+		// A block left by an earlier walk of this authority is not this read's.
+		self.read_block = None;
+		let result = aidash_application::authorization::visibility::resources::task_read_explained(
+			&mut crate::bootstrap::run_visibility_scope(self),
+			id,
+		)
+		.await
+		.map_err(crate::Error::from);
+		let block = self.read_block.take();
+		match result {
+			Ok(Ok(task)) => Ok(Ok(task)),
+			Ok(Err(refusal)) => {
+				if let silent @ crate::Error::NodeUnreachable { .. } =
+					self.named_since(mark, crate::Error::Forbidden)
+				{
+					return Err(silent);
+				}
+				Ok(Err(match (refusal, block) {
+					(TaskRefusal::Policy, _) => OwnTaskRefusal::Policy,
+					(TaskRefusal::Outputs, Some(block)) => {
+						if self.reader_recorded(&block).await? {
+							OwnTaskRefusal::Read(Some(block))
+						} else {
+							OwnTaskRefusal::OtherRunRead(Some(block))
+						}
+					}
+					(TaskRefusal::Outputs, None) => OwnTaskRefusal::OtherRunRead(None),
+				}))
+			}
+			Err(error) => Err(self.named_since(mark, error)),
+		}
+	}
+	/// Whether the reading Run recorded `block` itself. A block reached through
+	/// another Run's reads is not the reader's to have named by id (#1058).
+	async fn reader_recorded(&mut self, block: &ReadBlock) -> Result<bool> {
+		let Some(run) = self.read_run else {
+			return Ok(false);
+		};
+		Ok(match block {
+			ReadBlock::Source { kind, id } => {
+				crate::apps::identity::models::AuthorizationRunRead::for_run(self.tx.as_mut(), run)
+					.await?
+					.iter()
+					.any(|(_, read_kind, read_id)| read_kind == kind && read_id == id)
+			}
+			ReadBlock::Definition(definition) => {
+				crate::apps::identity::models::AuthorizationRunRegistryRead::for_run(
+					self.tx.as_mut(),
+					run,
+				)
+				.await?
+				.contains(definition)
+			}
+			ReadBlock::RemoteRead | ReadBlock::SemanticRead => false,
+		})
+	}
+	pub(crate) async fn task_thread(&mut self, task: Uuid) -> Result<Option<Uuid>> {
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		};
+		crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("thread_id"))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("id").eq(Expr::value(task)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **self.tx)
+		.await
+	}
+
+	/// The Run that created `task`, if one did.
+	pub(crate) async fn task_source_run(&mut self, task: Uuid) -> Result<Option<Uuid>> {
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		};
+		crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("source_run_id"))
+				.from(Alias::new("authorization_task_origins"))
+				.and_where(Expr::col("task_id").eq(Expr::value(task)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **self.tx)
+		.await
+	}
 	pub(crate) async fn task_visible(&mut self, task: &Task) -> Result<bool> {
 		aidash_application::authorization::visibility::resources::task_visible(
 			&mut crate::bootstrap::run_visibility_scope(self),
@@ -39,15 +154,15 @@ impl Access {
 	}
 	pub(crate) async fn task_summary_visible(
 		&mut self,
-		workspace: &Resource,
-		workspace_id: Uuid,
+		thread: &Resource,
+		thread_id: Uuid,
 		task_id: Uuid,
 		created_by: &str,
 	) -> Result<bool> {
 		aidash_application::authorization::visibility::resources::task_summary_visible(
 			&mut crate::bootstrap::run_visibility_scope(self),
-			workspace,
-			workspace_id,
+			thread,
+			thread_id,
 			task_id,
 			created_by,
 		)
@@ -57,12 +172,12 @@ impl Access {
 
 	pub(crate) async fn related_tasks(
 		&mut self,
-		workspace: Uuid,
+		thread: Uuid,
 		input: &crate::domain::NewTask,
 	) -> Result<()> {
 		aidash_application::authorization::visibility::resources::related_tasks(
 			&mut crate::bootstrap::run_visibility_scope(self),
-			workspace,
+			thread,
 			input,
 		)
 		.await
@@ -79,13 +194,13 @@ impl Access {
 	}
 	pub(crate) async fn output_visible(
 		&mut self,
-		workspace: Uuid,
+		thread: Uuid,
 		kind: &str,
 		id: Uuid,
 	) -> Result<bool> {
 		aidash_application::authorization::visibility::provenance::output_visible(
 			&mut crate::bootstrap::run_visibility_scope(self),
-			workspace,
+			thread,
 			kind,
 			id,
 		)
@@ -97,14 +212,17 @@ impl Access {
 		run: impl Into<crate::domain::RunMetadata>,
 	) -> Result<Resource> {
 		let run = run.into();
-		let workspace = self.workspace(run.workspace_id).await?;
+		let thread = self.thread(run.thread_id).await?;
 		let mut attributes = aidash_application::authorization::visibility::memory_attributes(
 			&run,
-			workspace.attributes,
+			thread.attributes,
 		);
-		let id = if let Some(binding) =
+		let binding = if self.state_binding_exists(run.id) == Some(false) {
+			None
+		} else {
 			crate::apps::knowledge::repositories::bindings::load(&mut **self.tx, &run).await?
-		{
+		};
+		let id = if let Some(binding) = binding {
 			attributes["participant_id"] = serde_json::json!(binding.bank.participant);
 			attributes["participant_revision"] = serde_json::json!(binding.participant_revision);
 			attributes["shared"] = serde_json::json!(false);
@@ -154,7 +272,7 @@ impl Access {
 impl Access {
 	pub(crate) async fn track_snapshot(
 		&mut self,
-		snapshot: &crate::domain::WorkspaceSnapshot,
+		snapshot: &crate::domain::ThreadSnapshot,
 	) -> Result<()> {
 		aidash_application::authorization::journals::track_snapshot(
 			&mut crate::bootstrap::run_visibility_scope(self),
@@ -175,69 +293,93 @@ impl Access {
 		.map_err(Into::into)
 	}
 
+	/// Fixed built-in memory algorithms are internal to that exact provider;
+	/// custom providers and other Registry reads retain their full provenance.
+	pub(crate) async fn track_memory_registry(
+		&mut self,
+		entries: &[crate::registry::Entry],
+	) -> Result<()> {
+		let built_in = entries
+			.iter()
+			.any(aidash_domain::registry::bindings::memory_defaults::is_builtin_memory)
+			&& !entries.iter().any(|entry| {
+				entry.kind == "memory"
+					&& !aidash_domain::registry::bindings::memory_defaults::is_builtin_memory(entry)
+			});
+		let visible: Vec<_> = entries
+			.iter()
+			.filter(|entry| {
+				!built_in
+					|| !aidash_domain::registry::bindings::memory_defaults::is_internal_role(entry)
+			})
+			.cloned()
+			.collect();
+		self.track_registry(&visible).await
+	}
+
 	/// See [`ReadProvenanceScope::open_run_reads`]. An authority that is not
-	/// inherited has no Workspace boundary to open.
+	/// inherited has no Thread boundary to open.
 	///
 	/// [`ReadProvenanceScope::open_run_reads`]: aidash_application::ports::authorization::visibility::provenance::ReadProvenanceScope::open_run_reads
 	pub(crate) async fn open_run_reads(&mut self, run: Uuid) -> Result<bool> {
 		if !self.inherited_lease {
 			return Ok(false);
 		}
-		let workspaces = match self.subnode_workspaces.get(&run) {
-			Some(workspaces) => workspaces.clone(),
+		let threads = match self.subnode_threads.get(&run) {
+			Some(threads) => threads.clone(),
 			None => {
-				let workspaces =
-					crate::apps::execution::models::subnodes::SubnodeRecord::workspaces_of_run(
+				let threads =
+					crate::apps::execution::models::subnodes::SubnodeRecord::threads_of_run(
 						&mut **self.tx,
 						&self.identity.tenant,
 						run,
 					)
 					.await?;
-				self.subnode_workspaces.insert(run, workspaces.clone());
-				workspaces
+				self.subnode_threads.insert(run, threads.clone());
+				threads
 			}
 		};
-		if workspaces.is_empty() {
+		if threads.is_empty() {
 			return Ok(false);
 		}
-		self.recheck_workspaces.push(workspaces);
+		self.recheck_threads.push(threads);
 		Ok(true)
 	}
 	pub(crate) fn close_run_reads(&mut self) {
-		self.recheck_workspaces.pop();
+		self.recheck_threads.pop();
 	}
 	pub(crate) fn recheck_reaches(&self, id: Uuid) -> bool {
-		self.recheck_workspaces
+		self.recheck_threads
 			.iter()
 			.flatten()
 			.any(|opened| *opened == id)
 	}
-	/// The producers of a record in `workspace` whose reads this reader checks. A
-	/// Run working in a Subnode's Workspace leaves out the Run that created it:
+	/// The producers of a record in `thread` whose reads this reader checks. A
+	/// Run working in a Subnode's Thread leaves out the Run that created it:
 	/// what the creator puts there is its deliberate handoff, and the members
 	/// cannot read what the creator had read (ADR 0110). Anyone else checks it.
 	pub(crate) async fn producers_to_check(
 		&mut self,
-		workspace: Uuid,
+		thread: Uuid,
 		mut producers: Vec<Uuid>,
 	) -> Result<Vec<Uuid>> {
 		if producers.is_empty()
 			|| self.read_run.is_none()
-			|| self.context["workspace_id"] != serde_json::json!(workspace.to_string())
+			|| self.context["thread_id"] != serde_json::json!(thread.to_string())
 		{
 			return Ok(producers);
 		}
-		let creator = match self.subnode_creators.get(&workspace) {
+		let creator = match self.subnode_creators.get(&thread) {
 			Some(creator) => *creator,
 			None => {
 				let creator =
-					crate::apps::execution::models::subnodes::SubnodeRecord::creator_of_workspace(
+					crate::apps::execution::models::subnodes::SubnodeRecord::creator_of_thread(
 						&mut **self.tx,
 						&self.identity.tenant,
-						workspace,
+						thread,
 					)
 					.await?;
-				self.subnode_creators.insert(workspace, creator);
+				self.subnode_creators.insert(thread, creator);
 				creator
 			}
 		};

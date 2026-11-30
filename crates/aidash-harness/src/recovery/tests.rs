@@ -1,7 +1,7 @@
 use super::*;
 use aidash_application::{authorization::refusal_note, recovery::AuthorityFailure};
 use aidash_domain::{
-	RecoveryState, Run, StateVersion, ThinkingState,
+	RecoveryState, ResumeState, Run, StateVersion, ThinkingState,
 	context::{Context, recovery::Failure as ContextFailure},
 	tool::{AuthorityRefusal, RefusalCheck},
 };
@@ -45,7 +45,7 @@ impl ExecutionRecoveryStore for Repository {
 		Ok(aidash_domain::HumanRequest {
 			id: Uuid::now_v7(),
 			run_id: run.id,
-			workspace_id: run.workspace_id,
+			thread_id: run.thread_id,
 			kind: aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND.into(),
 			prompt: prompt.into(),
 			response: None,
@@ -110,7 +110,7 @@ fn repository(now: DateTime<Utc>) -> Repository {
 			node: "brave-otter-k3m9q2xa".parse().unwrap(),
 			id: Uuid::new_v4(),
 			task_id: Uuid::new_v4(),
-			workspace_id: Uuid::new_v4(),
+			thread_id: Uuid::new_v4(),
 			home_node: "aidash://home".into(),
 			agent_id: "fixture".into(),
 			agent_version: "1.0.0".into(),
@@ -169,7 +169,7 @@ async fn pending_semantic_operations_do_not_consume_retry_allowance(
 	assert_eq!(run.revision, 9);
 	assert_eq!(
 		*repository.writes.lock().unwrap(),
-		[Write::Save("run.semantic_retrying".into())]
+		[Write::Save("execution.semantic_retrying".into())]
 	);
 }
 #[rstest]
@@ -194,7 +194,7 @@ async fn a_repeated_pending_replay_backs_off_without_consuming_retry_allowance(
 	)
 	.await
 	.unwrap();
-	// Assert: every replay repeats the charged workspace embedding, so the
+	// Assert: every replay repeats the charged thread embedding, so the
 	// next one waits longer, and the outage retry count stays the same.
 	assert!(!metric);
 	let run = repository.run.lock().unwrap();
@@ -203,15 +203,12 @@ async fn a_repeated_pending_replay_backs_off_without_consuming_retry_allowance(
 	assert_eq!(retry.at, now + chrono::Duration::seconds(30));
 	assert_eq!(
 		*repository.writes.lock().unwrap(),
-		[Write::Save("run.semantic_retrying".into())]
+		[Write::Save("execution.semantic_retrying".into())]
 	);
 }
 #[rstest]
 #[tokio::test]
-async fn exhausted_semantic_retries_require_manual_authority(
-	repository: Repository,
-	now: DateTime<Utc>,
-) {
+async fn exhausted_semantic_retries_enter_outage_wait(repository: Repository, now: DateTime<Utc>) {
 	repository
 		.run
 		.lock()
@@ -230,7 +227,38 @@ async fn exhausted_semantic_retries_require_manual_authority(
 	.unwrap();
 	assert_eq!(
 		*repository.writes.lock().unwrap(),
-		[Write::Semantic(SemanticFailure::RetriesExhausted)]
+		[Write::Save("execution.outage_waiting".into())]
+	);
+	assert!(
+		matches!(repository.run.lock().unwrap().as_ref().unwrap().state,
+		RunState::Waiting(ref wait) if matches!(wait.as_ref(), WaitingState::Outage { service, wake_at, .. } if service == "Semantic context" && *wake_at == now + chrono::Duration::minutes(5)))
+	);
+	{
+		// While the Run waits it retries by itself: it stays `Unavailable` with a
+		// scheduled retry, so management offers only `wait` (ADR 0129).
+		let run = repository.run.lock().unwrap();
+		let recovery = &run.as_ref().unwrap().recovery;
+		assert_eq!(recovery.semantic_reason, Some(SemanticFailure::Unavailable));
+		assert!(recovery.retry.is_none());
+		assert!(recovery.semantic_outage_retries_exhausted());
+		assert_eq!(
+			aidash_domain::semantic::recovery::Recovery::new(SemanticFailure::Unavailable, true)
+				.actions,
+			[aidash_domain::semantic::recovery::Action::Wait]
+		);
+	}
+	// Only the bound pauses it as `RetriesExhausted`.
+	recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::Semantic(SemanticFailure::Unavailable),
+		now + aidash_domain::run_state::OUTAGE_BOUND,
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		repository.writes.lock().unwrap().last(),
+		Some(&Write::Semantic(SemanticFailure::RetriesExhausted))
 	);
 	assert_eq!(
 		repository
@@ -371,12 +399,12 @@ async fn lost_authority_pauses_instead_of_replaying_work(
 	match (&failure_kind, writes.as_slice()) {
 		(true, [Write::Refused(actual, event, refusal)]) => {
 			assert_eq!(actual, reason);
-			assert_eq!(event, "run.authorization_blocked");
+			assert_eq!(event, "execution.authorization_blocked");
 			assert_eq!(refusal.check, RefusalCheck::Unnamed);
 		}
 		(false, [Write::Pause(actual, event)]) => {
 			assert_eq!(actual, reason);
-			assert_eq!(event, "run.authorization_blocked");
+			assert_eq!(event, "execution.authorization_blocked");
 		}
 		other => panic!("unexpected writes {other:?}"),
 	}
@@ -407,7 +435,7 @@ async fn an_unnamed_refusal_takes_its_check_from_the_note_of_the_step(
 		*repository.writes.lock().unwrap(),
 		[Write::Refused(
 			"model call: Catalog Approval refused catalog.use".into(),
-			"run.authorization_blocked".into(),
+			"execution.authorization_blocked".into(),
 			AuthorityRefusal {
 				tool: "model call".into(),
 				check: RefusalCheck::Catalog,
@@ -445,7 +473,7 @@ async fn a_refused_tool_pauses_naming_the_tool_and_the_check(
 		*repository.writes.lock().unwrap(),
 		[Write::Refused(
 			"task_delegate: task.delegate was denied".into(),
-			"run.authorization_blocked".into(),
+			"execution.authorization_blocked".into(),
 			refusal,
 		)]
 	);
@@ -481,7 +509,7 @@ async fn unacknowledged_terminal_delivery_remains_durable(
 	);
 	assert_eq!(
 		*repository.writes.lock().unwrap(),
-		[Write::Save("run.failure_pending".into())]
+		[Write::Save("execution.failure_pending".into())]
 	);
 }
 #[rstest]
@@ -537,7 +565,7 @@ async fn a_stale_reused_retrieval_is_dropped_and_retrieved_again(
 	assert!(!retry);
 	assert_eq!(
 		*repository.writes.lock().unwrap(),
-		[Write::Save("run.semantic_retrying".into())]
+		[Write::Save("execution.semantic_retrying".into())]
 	);
 	let run = repository.run.lock().unwrap();
 	let run = run.as_ref().unwrap();
@@ -627,7 +655,7 @@ async fn typed_context_failures_pause_without_scheduling_a_retry(
 }
 #[rstest]
 #[tokio::test]
-async fn a_decider_outage_retries_as_new_decisions_then_pauses(
+async fn a_decider_outage_retries_as_new_decisions_then_waits(
 	repository: Repository,
 	now: DateTime<Utc>,
 ) {
@@ -665,12 +693,9 @@ async fn a_decider_outage_retries_as_new_decisions_then_pauses(
 	assert!(
 		writes[..5]
 			.iter()
-			.all(|write| *write == Write::Save("run.decider_retrying".into()))
+			.all(|write| *write == Write::Save("execution.decider_retrying".into()))
 	);
-	assert_eq!(
-		writes[5],
-		Write::Context(ContextFailure::DeciderUnavailable)
-	);
+	assert_eq!(writes[5], Write::Save("execution.outage_waiting".into()));
 	let run = repository.run.lock().unwrap();
 	assert_eq!(
 		run.as_ref().unwrap().recovery.context_reason,
@@ -678,9 +703,85 @@ async fn a_decider_outage_retries_as_new_decisions_then_pauses(
 	);
 	assert!(!ExecutionFailure::DeciderOutage.retryable());
 }
+
 #[rstest]
 #[tokio::test]
-async fn a_node_that_did_not_answer_is_retried_then_pauses_naming_it(
+async fn decider_wait_preserves_start_and_pauses_after_twenty_four_hours(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	for _ in 0..6 {
+		recover(
+			&repository,
+			repository.token,
+			ExecutionFailure::DeciderOutage,
+			now,
+		)
+		.await
+		.unwrap();
+	}
+	{
+		let mut saved = repository.run.lock().unwrap();
+		let run = saved.as_mut().unwrap();
+		let RunState::Waiting(wait) = run.state.clone() else {
+			panic!("expected outage wait")
+		};
+		let WaitingState::Outage {
+			started_at,
+			wake_at,
+			resume,
+			..
+		} = *wait
+		else {
+			panic!("expected outage")
+		};
+		assert_eq!(started_at, now);
+		assert_eq!(wake_at, now + chrono::Duration::minutes(5));
+		run.state = resume.into_state();
+	}
+	recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::DeciderOutage,
+		now + chrono::Duration::minutes(5),
+	)
+	.await
+	.unwrap();
+	{
+		let mut saved = repository.run.lock().unwrap();
+		let run = saved.as_mut().unwrap();
+		let RunState::Waiting(wait) = run.state.clone() else {
+			panic!("expected another wait")
+		};
+		let WaitingState::Outage {
+			started_at,
+			wake_at,
+			resume,
+			..
+		} = *wait
+		else {
+			panic!("expected outage")
+		};
+		assert_eq!(started_at, now);
+		assert_eq!(wake_at, now + chrono::Duration::minutes(10));
+		run.state = resume.into_state();
+	}
+	recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::DeciderOutage,
+		now + chrono::Duration::hours(24),
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		repository.writes.lock().unwrap().last(),
+		Some(&Write::Context(ContextFailure::DeciderUnavailable))
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn a_node_that_did_not_answer_is_retried_then_waits_naming_it(
 	repository: Repository,
 	now: DateTime<Utc>,
 ) {
@@ -709,19 +810,22 @@ async fn a_node_that_did_not_answer_is_retried_then_pauses_naming_it(
 	assert!(
 		writes[..5]
 			.iter()
-			.all(|write| *write == Write::Save("run.node_retrying".into()))
+			.all(|write| *write == Write::Save("execution.node_retrying".into()))
 	);
-	let Write::Pause(reason, event) = &writes[5] else {
-		panic!("the sixth failure pauses: {:?}", writes[5])
-	};
-	assert!(reason.contains("aidash://other/sibling"), "{reason}");
-	assert_eq!(event, "run.node_unreachable");
+	// Not answering is not a refusal: the Run waits and names the Node (ADR 0129).
+	assert_eq!(writes[5], Write::Save("execution.outage_waiting".into()));
+	let run = repository.run.lock().unwrap();
+	assert!(matches!(
+		&run.as_ref().unwrap().state,
+		RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { service, wake_at, .. }
+			if service == "Node aidash://other/sibling" && *wake_at == now + chrono::Duration::minutes(5))
+	));
 	assert!(!failure().retryable());
 }
 
 #[rstest]
 #[tokio::test]
-async fn a_node_that_did_not_answer_after_a_tools_effect_pauses_at_once(
+async fn a_node_that_did_not_answer_after_a_tools_effect_is_retried_like_any_other(
 	repository: Repository,
 	now: DateTime<Utc>,
 ) {
@@ -736,16 +840,396 @@ async fn a_node_that_did_not_answer_after_a_tools_effect_pauses_at_once(
 	)
 	.await
 	.unwrap();
+	// Taking the step up again reconciles the STARTED call; it does not repeat it.
+	assert_eq!(
+		*repository.writes.lock().unwrap(),
+		[Write::Save("execution.node_retrying".into())]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_node_outage_pauses_once_its_wait_reaches_the_bound(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	{
+		let mut run = repository.run.lock().unwrap();
+		let run = run.as_mut().unwrap();
+		run.recovery.node_retry = 5;
+		run.recovery.outage = Some(aidash_domain::run_state::OutageTracking {
+			service: "Node aidash://other/sibling".into(),
+			started_at: now - aidash_domain::run_state::OUTAGE_BOUND,
+			short_retries_exhausted: false,
+		});
+	}
+	recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::NodeUnreachable {
+			node: "aidash://other/sibling".into(),
+			retry: true,
+		},
+		now,
+	)
+	.await
+	.unwrap();
 	let writes = repository.writes.lock().unwrap();
-	assert_eq!(writes.len(), 1);
+	let [Write::Pause(reason, event)] = writes.as_slice() else {
+		panic!("the bound pauses: {writes:?}")
+	};
+	assert!(reason.contains("aidash://other/sibling"), "{reason}");
+	assert_eq!(event, "execution.node_unreachable");
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_reached_plan_usage_limit_waits_an_hour_instead_of_failing(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	let failure = || ExecutionFailure::PlanAllowance("usage limit reached".into());
+	recover(&repository, repository.token, failure(), now)
+		.await
+		.unwrap();
+	{
+		let writes = repository.writes.lock().unwrap();
+		assert_eq!(*writes, [Write::Save("execution.outage_waiting".into())]);
+		let run = repository.run.lock().unwrap();
+		assert!(matches!(
+			&run.as_ref().unwrap().state,
+			RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { wake_at, .. }
+				if *wake_at == now + chrono::Duration::hours(1))
+		));
+	}
+	// After 24 hours the wait becomes a pause a person lifts (ADR 0129).
+	{
+		let mut run = repository.run.lock().unwrap();
+		let run = run.as_mut().unwrap();
+		let RunState::Waiting(wait) = run.state.clone() else {
+			panic!("expected a wait")
+		};
+		let WaitingState::Outage { resume, .. } = *wait else {
+			panic!("expected an Outage Wait")
+		};
+		run.state = resume.into_state();
+	}
+	recover(
+		&repository,
+		repository.token,
+		failure(),
+		now + aidash_domain::run_state::OUTAGE_BOUND,
+	)
+	.await
+	.unwrap();
+	let writes = repository.writes.lock().unwrap();
 	assert!(
-		matches!(&writes[0], Write::Pause(reason, event)
-			if event == "run.node_unreachable" && reason.contains("aidash://other/sibling")),
-		"{:?}",
-		writes[0]
+		matches!(writes.last(), Some(Write::Pause(_, event)) if event == "execution.plan_allowance_exhausted"),
+		"{writes:?}"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_budget_at_its_hard_limit_stops_or_sleeps_without_spending_an_attempt(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	// Act: a Stop Budget pauses the Run for a person.
+	let stop = ExecutionFailure::Budget {
+		stop: true,
+		message: "Budget at its Hard Limit".into(),
+	};
+	recover(&repository, repository.token, stop, now)
+		.await
+		.unwrap();
+	// Assert
+	{
+		let writes = repository.writes.lock().unwrap();
+		assert!(
+			matches!(writes.last(), Some(Write::Pause(_, event)) if event == "execution.budget_exhausted"),
+			"{writes:?}"
+		);
+		assert!(
+			repository
+				.run
+				.lock()
+				.unwrap()
+				.as_ref()
+				.unwrap()
+				.recovery
+				.retry
+				.is_none()
+		);
+	}
+	// Act: a Sleep Budget waits an hour at a time, past the Outage bound.
+	let sleep = || ExecutionFailure::Budget {
+		stop: false,
+		message: "Budget at its Hard Limit".into(),
+	};
+	let later = now + aidash_domain::run_state::OUTAGE_BOUND + chrono::Duration::days(3);
+	recover(&repository, repository.token, sleep(), later)
+		.await
+		.unwrap();
+	// Assert
+	let writes = repository.writes.lock().unwrap();
+	assert_eq!(
+		writes.last(),
+		Some(&Write::Save("execution.outage_waiting".into()))
 	);
 	let run = repository.run.lock().unwrap();
-	assert_eq!(run.as_ref().unwrap().recovery.node_retry, 0);
+	let run = run.as_ref().unwrap();
+	assert!(matches!(
+		&run.state,
+		RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { wake_at, .. }
+			if *wake_at == later + chrono::Duration::hours(1))
+	));
+	assert!(
+		run.recovery
+			.retry
+			.as_ref()
+			.is_none_or(|retry| retry.count == 0)
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn closed_native_memory_is_retried_then_waited_out(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	let failure = || ExecutionFailure::ServiceOutage("Native memory".into());
+	for _ in 0..5 {
+		assert!(
+			recover(&repository, repository.token, failure(), now)
+				.await
+				.unwrap()
+		);
+	}
+	assert!(
+		!recover(&repository, repository.token, failure(), now)
+			.await
+			.unwrap()
+	);
+	let writes = repository.writes.lock().unwrap();
+	assert!(
+		writes[..5]
+			.iter()
+			.all(|write| *write == Write::Save("execution.retrying".into()))
+	);
+	assert_eq!(writes[5], Write::Save("execution.outage_waiting".into()));
+	let run = repository.run.lock().unwrap();
+	assert!(matches!(
+		&run.as_ref().unwrap().state,
+		RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { service, .. }
+			if service == "Native memory")
+	));
+	assert!(run.as_ref().unwrap().recovery.retry.is_none());
+}
+
+#[rstest]
+#[case::service("Native memory", ExecutionFailure::ServiceOutage("Native memory".into()))]
+#[case::semantic(
+	SEMANTIC_CONTEXT_OUTAGE,
+	ExecutionFailure::Semantic(SemanticFailure::Unavailable)
+)]
+#[tokio::test]
+async fn an_outage_after_its_wake_waits_again_without_more_short_retries(
+	repository: Repository,
+	now: DateTime<Utc>,
+	#[case] service: &str,
+	#[case] failure: ExecutionFailure,
+) {
+	// The resumed step retains the outage, with a fresh generic retry budget.
+	{
+		let mut run = repository.run.lock().unwrap();
+		let run = run.as_mut().unwrap();
+		run.recovery.outage = Some(OutageTracking {
+			service: service.into(),
+			started_at: now - chrono::Duration::minutes(5),
+			short_retries_exhausted: true,
+		});
+	}
+	let later = now + chrono::Duration::minutes(5);
+	assert!(
+		!recover(&repository, repository.token, failure, later,)
+			.await
+			.unwrap()
+	);
+	assert_eq!(
+		*repository.writes.lock().unwrap(),
+		[Write::Save("execution.outage_waiting".into())]
+	);
+	let run = repository.run.lock().unwrap();
+	assert!(matches!(
+		&run.as_ref().unwrap().state,
+		RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { started_at, wake_at, .. }
+			if *started_at == now - chrono::Duration::minutes(5) && *wake_at == later + chrono::Duration::minutes(5))
+	));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_decider_or_node_wait_keeps_no_generic_retry_count(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	for _ in 0..6 {
+		recover(
+			&repository,
+			repository.token,
+			ExecutionFailure::DeciderOutage,
+			now,
+		)
+		.await
+		.unwrap();
+	}
+	// Its own count carries it; a generic count restored at the wake-up would
+	// cut the retries of an unrelated failure on the woken step.
+	let run = repository.run.lock().unwrap();
+	let recovery = &run.as_ref().unwrap().recovery;
+	assert_eq!(recovery.decider_retry, OUTAGE_RETRIES + 1);
+	assert!(recovery.retry.is_none(), "{recovery:?}");
+}
+
+/// A check at worker entry (the Run-visibility check) runs before a woken wait
+/// resumes its step, so it can fail while the stored state is still `Waiting`.
+#[rstest]
+#[tokio::test]
+async fn an_outage_found_as_its_outage_wait_wakes_moves_the_next_check(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	let failure = || ExecutionFailure::NodeUnreachable {
+		node: "aidash://other/sibling".into(),
+		retry: true,
+	};
+	for _ in 0..6 {
+		recover(&repository, repository.token, failure(), now)
+			.await
+			.unwrap();
+	}
+	// The wait wakes and the same Node fails worker entry; the stored state is
+	// not taken back to the step first.
+	let wake = now + chrono::Duration::minutes(5);
+	recover(&repository, repository.token, failure(), wake)
+		.await
+		.unwrap();
+	{
+		let run = repository.run.lock().unwrap();
+		let RunState::Waiting(wait) = &run.as_ref().unwrap().state else {
+			panic!("the Run keeps waiting")
+		};
+		let WaitingState::Outage {
+			service,
+			started_at,
+			wake_at,
+			resume,
+			..
+		} = wait.as_ref()
+		else {
+			panic!("an Outage Wait: {wait:?}")
+		};
+		assert_eq!(service, "Node aidash://other/sibling");
+		assert_eq!(*started_at, now);
+		assert_eq!(*wake_at, wake + chrono::Duration::minutes(5));
+		assert!(matches!(resume, ResumeState::Thinking(_)), "{resume:?}");
+	}
+	assert_eq!(
+		repository.writes.lock().unwrap().last(),
+		Some(&Write::Save("execution.outage_waiting".into()))
+	);
+	// Another service failing at that wake-up is the one the wait now names.
+	let decider = wake + chrono::Duration::minutes(5);
+	for _ in 0..6 {
+		recover(
+			&repository,
+			repository.token,
+			ExecutionFailure::DeciderOutage,
+			decider,
+		)
+		.await
+		.unwrap();
+	}
+	assert!(matches!(
+		&repository.run.lock().unwrap().as_ref().unwrap().state,
+		RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { service, started_at, resume: ResumeState::Thinking(_), .. }
+			if service == "Decider" && *started_at == decider)
+	));
+	// At the bound of that outage the Run pauses as before.
+	recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::DeciderOutage,
+		decider + aidash_domain::run_state::OUTAGE_BOUND,
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		repository.writes.lock().unwrap().last(),
+		Some(&Write::Context(ContextFailure::DeciderUnavailable))
+	);
+}
+
+#[rstest]
+#[case::timer(WaitingState::Timer {
+	wake_at: "2026-10-02T00:00:00Z".parse().unwrap(),
+	resume: ResumeState::Thinking(ThinkingState::default()),
+})]
+#[case::person(WaitingState::Human {
+	request_id: Uuid::nil(),
+	answer_by: None,
+	resume: ResumeState::Thinking(ThinkingState::default()),
+})]
+#[case::dependencies(WaitingState::Dependencies {
+	wake_at: "2026-10-02T00:00:00Z".parse().unwrap(),
+	resume: Default::default(),
+})]
+#[tokio::test]
+async fn an_outage_found_as_another_wait_wakes_keeps_that_wait(
+	repository: Repository,
+	now: DateTime<Utc>,
+	#[case] wait: WaitingState,
+) {
+	let kind = std::mem::discriminant(&wait);
+	{
+		let mut run = repository.run.lock().unwrap();
+		let run = run.as_mut().unwrap();
+		run.state = RunState::Waiting(Box::new(wait));
+		// The short retries are spent; this failure starts the Outage Wait.
+		run.recovery.node_retry = OUTAGE_RETRIES;
+	}
+	recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::NodeUnreachable {
+			node: "aidash://other/sibling".into(),
+			retry: true,
+		},
+		now,
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		*repository.writes.lock().unwrap(),
+		[Write::Save("execution.outage_waiting".into())]
+	);
+	let run = repository.run.lock().unwrap();
+	let run = run.as_ref().unwrap();
+	// What the Run waits for stays; it is woken no earlier than the next check.
+	assert!(
+		matches!(&run.state, RunState::Waiting(stored) if std::mem::discriminant(stored.as_ref()) == kind),
+		"{:?}",
+		run.state
+	);
+	assert_eq!(
+		run.recovery.retry.as_ref().map(|retry| retry.at),
+		Some(now + chrono::Duration::minutes(5))
+	);
+	assert_eq!(
+		run.recovery.outage.as_ref().map(|outage| outage.started_at),
+		Some(now)
+	);
 }
 
 #[rstest]
@@ -766,7 +1250,7 @@ async fn transport_failures_still_retry(repository: Repository, now: DateTime<Ut
 	assert!(retry);
 	assert_eq!(
 		*repository.writes.lock().unwrap(),
-		[Write::Save("run.retrying".into())]
+		[Write::Save("execution.retrying".into())]
 	);
 	let run = repository.run.lock().unwrap();
 	let run = run.as_ref().unwrap();
@@ -839,7 +1323,9 @@ async fn failure_defers_for_an_unsatisfied_connection_once_per_resource(
 		);
 		assert_eq!(
 			*repository.writes.lock().unwrap(),
-			[Write::Save("run.failure_deferred_for_connection".into())]
+			[Write::Save(
+				"execution.failure_deferred_for_connection".into()
+			)]
 		);
 	} else {
 		assert!(run.state.failure_delivery());

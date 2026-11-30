@@ -101,6 +101,23 @@ pub(crate) async fn use_block(
 		.blocked())
 }
 
+/// A file action has already loaded the Run's Binding through its Read Recheck.
+pub(crate) async fn action_use_block(
+	access: &mut Access,
+	run: &aidash_domain::Run,
+) -> Result<Option<EntityRef>> {
+	let metadata = run.metadata();
+	let Some(snapshot) = run.context.binding_snapshot.as_deref() else {
+		return use_block(access, &metadata, false).await;
+	};
+	aidash_application::authorization::execution::guard::recheck_loaded_binding(
+		&mut UseGuard { access },
+		&metadata,
+		snapshot,
+	)
+	.await
+}
+
 #[async_trait]
 impl RunGuardScope for RunGuard<'_> {
 	fn bundle(&self) -> &PolicyBundle {
@@ -114,10 +131,10 @@ impl RunGuardScope for RunGuard<'_> {
 		.await?;
 		self.access.run_visible(run).await.map_err(Into::into)
 	}
-	async fn cluster_targets(&mut self, workspace: Uuid) -> Result<Vec<String>> {
+	async fn cluster_targets(&mut self, thread: Uuid) -> Result<Vec<String>> {
 		let result: NativeResult<Vec<String>> = async {
 			Ok({
-				let query_bind_1 = workspace;
+				let query_bind_1 = thread;
 				crate::database::native::query_scalar(
 					&Query::select()
 						.column(Alias::new("target"))
@@ -126,7 +143,7 @@ impl RunGuardScope for RunGuard<'_> {
 							Condition::all()
 								.add(
 									reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(
-										"workspace_id",
+										"thread_id",
 									)))
 									.eq(SimpleExpr::CustomWithExpr(
 										"(?)".to_owned(),

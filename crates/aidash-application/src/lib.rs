@@ -7,12 +7,18 @@ pub mod connection_wait;
 pub mod context;
 pub mod decision;
 pub mod deployment;
+pub mod duties;
 pub mod execution;
 pub mod federation;
+pub mod flows;
 pub mod lifecycle;
 pub mod memory;
+pub mod model_calls;
+pub mod nodes;
 pub mod oauth_connections;
+pub mod org_chart;
 pub mod plan_connections;
+pub mod plugin_stdio;
 pub mod plugin_tools;
 pub mod ports;
 pub mod preview;
@@ -21,7 +27,6 @@ pub mod provider_authorization;
 pub mod provider_credentials;
 pub mod recovery;
 pub mod research;
-pub mod retention;
 pub mod route_refusal;
 pub mod safety_stop;
 pub mod scratch;
@@ -45,6 +50,15 @@ pub enum Error {
 	Invalid(String),
 	#[error("{0}")]
 	Conflict(String),
+	#[error("QUEUE_LIMIT")]
+	QueueLimit,
+	/// Someone else decided the approval first (ADR 0135). Only a person who
+	/// may decide it now is told who and how.
+	#[error("APPROVAL_ALREADY_DECIDED")]
+	ApprovalDecided {
+		decided_by: String,
+		outcome: aidash_domain::capabilities::approvals::DecidedOutcome,
+	},
 	#[error("{0}")]
 	NotFound(String),
 	/// The request is well formed and the facts it names do not hold, such as a
@@ -114,6 +128,13 @@ pub enum Error {
 		model: String,
 		refusal: route_refusal::RouteRefusal,
 	},
+	/// OpenRouter's ZDR catalog offers the model no route that meets the
+	/// call's Data Protection Level. Waiting does not change that.
+	#[error("Data Protection: {}", .refusal.sentence(.model))]
+	DataProtectionRoute {
+		model: String,
+		refusal: aidash_domain::data_protection::CatalogRefusal,
+	},
 	#[error("verified model media route unavailable for {model}{}", route_refusal::CandidateRefusals(.candidates))]
 	MediaRouteUnavailable {
 		model: String,
@@ -128,8 +149,23 @@ pub enum Error {
 	InferenceStalled,
 	#[error("semantic backend unavailable or invalid; inspect index status and retry")]
 	SemanticUnavailable,
+	/// Native memory of this Home is closed while a write's outcome is unknown
+	/// (ADR 0083). It reopens by itself once reconciled, so a Run waits for it
+	/// (ADR 0129).
+	#[error("native memory is closed until its last write is reconciled; it reopens by itself")]
+	MemoryClosed,
+	/// A Budget that covers the Run is at its Hard Limit (#1012). `stop`
+	/// pauses the Run for a person; otherwise it sleeps until the Budget has
+	/// room again.
+	#[error("{message}")]
+	BudgetExhausted { stop: bool, message: String },
 	#[error("external identity status is unavailable")]
 	IdentityStatusUnavailable,
+	#[error("external identity disabled")]
+	IdentityDisabled,
+	/// An authenticated authority identified the suspension epoch stopping a Run.
+	#[error("account suspended")]
+	AccountSuspended { epoch: u64 },
 	#[error("{0}")]
 	RemoteSemantic(aidash_domain::semantic::Failure),
 	/// Typed context-recovery pause; never retried as transport.
@@ -155,13 +191,9 @@ pub enum Error {
 	/// Provider-proven Context Overflow. Only this enters compact-and-retry.
 	#[error("the provider reported that the request exceeded its context window")]
 	ContextOverflow,
-	/// A request rendered under a Projection Version that its model does not
-	/// declare. It is never retried or rendered under another version.
-	#[error("model {model} does not support Projection Version {version}")]
-	UnsupportedProjection {
-		model: String,
-		version: aidash_domain::projection::ProjectionVersion,
-	},
+	/// A stored Binding snapshot pins a retired Projection Version or Harness Contract.
+	#[error("PROJECTION_RETIRED: {0}")]
+	ProjectionRetired(String),
 	#[error("atomic transaction visibility pending; retry after recovery")]
 	TransactionPending,
 	/// Running work did not finish within the limit of an Authority Change,
@@ -220,7 +252,7 @@ pub mod tools;
 
 pub mod registry;
 
-pub mod workspaces;
+pub mod threads;
 
 pub mod marketplace;
 

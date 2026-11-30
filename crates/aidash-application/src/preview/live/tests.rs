@@ -37,7 +37,6 @@ fn area(revision: i64) -> Area {
 		id: Uuid::nil(),
 		tenant: "acme".into(),
 		home_node: "node".into(),
-		workspace_id: Uuid::now_v7(),
 		thread_id: Uuid::now_v7(),
 		agent_id: "agent".into(),
 		owner: "owner".into(),
@@ -129,9 +128,6 @@ impl Scope for Fake {
 	}
 	async fn area_revision(&mut self, _area: Uuid) -> Result<Option<i64>> {
 		Ok(Some(self.area_revision))
-	}
-	async fn mint_egress(&mut self, _preview: &mut LivePreview) -> Result<()> {
-		Ok(())
 	}
 }
 

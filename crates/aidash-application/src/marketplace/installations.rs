@@ -146,6 +146,12 @@ pub async fn install(
 	scope
 		.require(&scope.package_resource(&source), "marketplace.install")
 		.await?;
+	// A Duty template becomes a Duty, never a Registry copy (#1011 D4).
+	if source.kind == aidash_domain::duties::templates::KIND {
+		return Err(Error::Invalid(
+			"a Duty template is installed as a Duty, from a Thread".into(),
+		));
+	}
 	scope
 		.require(
 			&scope.registry_resource(
@@ -296,7 +302,7 @@ pub async fn configure(
 /// `secret.manage`: whoever installs a package cannot also choose where a
 /// secret may go (ADR 0051).
 async fn require_secret_use(scope: &mut dyn InstallationScope, entry: &Entry) -> Result<()> {
-	if let Some(name) = aidash_domain::tenant_secrets::definition_secret(entry) {
+	for name in aidash_domain::tenant_secrets::definition_secret_names(entry) {
 		scope
 			.require(&scope.secret_resource(&name), "secret.use")
 			.await?;

@@ -58,7 +58,7 @@ fn repository() -> Repository {
 	let now = DateTime::<Utc>::from_timestamp(1000, 0).unwrap();
 	let task = Task {
 		id: Uuid::from_u128(1),
-		workspace_id: Uuid::from_u128(2),
+		thread_id: Uuid::from_u128(2),
 		title: "Task".into(),
 		description: "Work".into(),
 		status: TaskStatus::Open,
@@ -67,6 +67,7 @@ fn repository() -> Repository {
 		created_by: "root".into(),
 		dependencies: vec![],
 		parent_id: None,
+		started_by_duty: None,
 		revision: 7,
 		created_at: now,
 	};
@@ -105,9 +106,7 @@ fn repository() -> Repository {
 		spec: serde_json::from_value(test_support::specification()).unwrap(),
 		generated_count: 0,
 		allocated_tokens: 0,
-		allocated_compaction_calls: 0,
 		allocated_embedding_calls: 0,
-		allocated_summary_calls: 0,
 	};
 	Repository(Arc::new(Mutex::new(World {
 		intent,
@@ -228,7 +227,6 @@ impl ForeignGenerationReceiverScope for Scope {
 					node_id: "aidash://executor/brave-otter-k3m9q2xa".into(),
 					agent_id: "existing".into(),
 					agent_version: "1.0.0".into(),
-					delivered: false,
 				},
 			})
 		} else {

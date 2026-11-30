@@ -12,9 +12,15 @@ use aidash_domain::memory::*;
 use rstest::rstest;
 use serde_json::json;
 
-/// A Run of Agent `a` that read revision 1 of `unit`, and a Subject allowed
-/// everything by policy revision 1.
-async fn reader(store: &Store, bank: &Bank, unit: Uuid) -> (Uuid, Actor) {
+/// A Run of Agent `a` bound to memory `provider` that read revision 1 of
+/// `unit`, and a Subject allowed everything by policy revision 1.
+async fn reader(store: &Store, bank: &Bank, unit: Uuid, provider: &str) -> (Uuid, Actor) {
+	let actor = subject(store).await;
+	(bound_run(store, bank, provider, Some(unit)).await, actor)
+}
+
+/// A Subject allowed everything by policy revision 1.
+async fn subject(store: &Store) -> Actor {
 	crate::registry::Registry::new(store.pool.clone(), &store.deployment)
 		.unwrap()
 		.seed_system()
@@ -55,11 +61,16 @@ async fn reader(store: &Store, bank: &Bank, unit: Uuid) -> (Uuid, Actor) {
 		.issue_credential("acme", "alice", 3600, "deployment_administrator")
 		.await
 		.unwrap();
-	let actor = authorization.authenticate(&credential.token).await.unwrap();
+	authorization.authenticate(&credential.token).await.unwrap()
+}
+
+/// A completed Run of Agent `a` bound to memory `provider` that read revision 1
+/// of `read`, when given.
+async fn bound_run(store: &Store, bank: &Bank, provider: &str, read: Option<Uuid>) -> Uuid {
 	let task = store
 		.create_task(
 			&TEST_FIXTURE,
-			bank.workspace,
+			bank.thread,
 			&aidash_domain::NewTask {
 				title: "Reader".into(),
 				description: "Read one Unit".into(),
@@ -79,13 +90,13 @@ async fn reader(store: &Store, bank: &Bank, unit: Uuid) -> (Uuid, Actor) {
 	)
 	.unwrap();
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	for (table, columns, values) in [
+	let mut rows = vec![
 		(
-			"runs",
+			"task_executions",
 			vec![
 				"id",
 				"task_id",
-				"workspace_id",
+				"thread_id",
 				"home_node",
 				"node",
 				"agent_id",
@@ -98,7 +109,7 @@ async fn reader(store: &Store, bank: &Bank, unit: Uuid) -> (Uuid, Actor) {
 			vec![
 				Expr::value(run),
 				Expr::value(task.id),
-				Expr::value(bank.workspace),
+				Expr::value(bank.thread),
 				Expr::value(
 					aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
 						.to_string(),
@@ -126,12 +137,14 @@ async fn reader(store: &Store, bank: &Bank, unit: Uuid) -> (Uuid, Actor) {
 				Expr::value(run),
 				Expr::value(bank.participant.unwrap()),
 				Expr::value(1_i64),
-				Expr::value("p"),
+				Expr::value(provider),
 				Expr::value("1.0.0"),
 				Expr::value("acme"),
 			],
 		),
-		(
+	];
+	if let Some(unit) = read {
+		rows.push((
 			"memory_run_reads",
 			vec!["run_id", "unit_id", "revision", "tenant"],
 			vec![
@@ -140,8 +153,9 @@ async fn reader(store: &Store, bank: &Bank, unit: Uuid) -> (Uuid, Actor) {
 				Expr::value(1_i64),
 				Expr::value("acme"),
 			],
-		),
-	] {
+		));
+	}
+	for (table, columns, values) in rows {
 		let mut row = Query::select();
 		for value in values {
 			row.expr(value);
@@ -158,11 +172,11 @@ async fn reader(store: &Store, bank: &Bank, unit: Uuid) -> (Uuid, Actor) {
 		.unwrap();
 	}
 	tx.commit().await.unwrap();
-	(run, actor)
+	run
 }
 
-async fn cause(store: &Store, actor: &Actor, workspace: Uuid, run: Uuid) -> Option<Failure> {
-	let mut lease = Lease::begin(store, actor, workspace).await.unwrap();
+async fn cause(store: &Store, actor: &Actor, thread: Uuid, run: Uuid) -> Option<Failure> {
+	let mut lease = Lease::begin(store, actor, thread).await.unwrap();
 	let result = invalidity(&mut lease, run).await;
 	lease.finish(result).await.unwrap()
 }
@@ -184,11 +198,11 @@ async fn a_failed_read_journal_reports_its_exact_cause(
 ) {
 	// Arrange
 	let database = database.await;
-	let (store, _, workspace) = setup(&database, bounds).await;
+	let (store, _, thread) = setup(&database, bounds).await;
 	let bank = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -211,8 +225,8 @@ async fn a_failed_read_journal_reports_its_exact_cause(
 	)
 	.await
 	.unwrap();
-	let (run, actor) = reader(&store, &bank, id).await;
-	assert_eq!(cause(&store, &actor, bank.workspace, run).await, None);
+	let (run, actor) = reader(&store, &bank, id, "p").await;
+	assert_eq!(cause(&store, &actor, bank.thread, run).await, None);
 
 	// Act
 	let corrected = |edit: fn(&mut Content)| {
@@ -300,9 +314,124 @@ async fn a_failed_read_journal_reports_its_exact_cause(
 
 	// Assert
 	assert_eq!(
-		cause(&store, &actor, bank.workspace, run).await,
+		cause(&store, &actor, bank.thread, run).await,
 		expected,
 		"{change} must report its own cause"
+	);
+}
+
+/// #852 decision 8: Built-in Memory evicts, corrects, deletes and reconciles its
+/// Units by itself, so a Unit a Run already read changing is not a reason to stop
+/// that Run. Losing the authority to read memory still is.
+#[rstest]
+#[case::unchanged("unchanged", None)]
+#[case::correction("correction", None)]
+#[case::reconciliation("reconciliation", None)]
+#[case::eviction("eviction", None)]
+#[case::lost_read_authority("lost_read_authority", Some(Failure::Authority))]
+#[tokio::test]
+async fn builtin_memory_read_journal_fails_only_on_lost_authority(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+	#[case] change: &str,
+	#[case] expected: Option<Failure>,
+) {
+	// Arrange
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let bank = memory::create_participant(
+		&store,
+		&administrator(&store).await,
+		thread,
+		memory::CreateParticipant {
+			agent: reference("a"),
+		},
+	)
+	.await
+	.unwrap()
+	.bank;
+	let id = Uuid::now_v7();
+	let original = content("Rotate the signing key every quarter.");
+	memory::mutate(
+		&store,
+		&administrator(&store).await,
+		mutation(
+			&bank,
+			Change::Add {
+				id,
+				content: original.clone(),
+			},
+		),
+	)
+	.await
+	.unwrap();
+	let (run, actor) = reader(
+		&store,
+		&bank,
+		id,
+		aidash_domain::registry::bindings::memory_defaults::MEMORY_ID,
+	)
+	.await;
+	assert_eq!(cause(&store, &actor, bank.thread, run).await, None);
+
+	// Act
+	let corrected = |edit: fn(&mut Content)| {
+		let mut next = original.clone();
+		edit(&mut next);
+		mutation(
+			&bank,
+			Change::Correct {
+				id,
+				expected_revision: 1,
+				content: next,
+			},
+		)
+	};
+	let change_unit = match change {
+		"unchanged" | "lost_read_authority" => None,
+		"correction" => Some(corrected(|next| {
+			next.text = "Rotate the signing key monthly.".into()
+		})),
+		"reconciliation" => Some(corrected(|next| {
+			next.verification = Verification::Contradicted
+		})),
+		"eviction" => Some(mutation(
+			&bank,
+			Change::Delete {
+				id,
+				expected_revision: 1,
+			},
+		)),
+		_ => unreachable!(),
+	};
+	if let Some(change) = change_unit {
+		memory::mutate(&store, &administrator(&store).await, change)
+			.await
+			.unwrap();
+	}
+	if change == "lost_read_authority" {
+		Authorization {
+			pool: store.pool.clone(),
+		}
+		.replace(
+			"acme",
+			2,
+			serde_json::from_value(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"}},"policies":[
+				{"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},
+				{"id":"no-memory","effect":"deny","subjects":{"any":true},"actions":["memory.read"],"resources":{"kinds":["*"]}}
+			]}))
+			.unwrap(),
+			"deployment_administrator",
+		)
+		.await
+		.unwrap();
+	}
+
+	// Assert
+	assert_eq!(
+		cause(&store, &actor, bank.thread, run).await,
+		expected,
+		"{change} of a built-in Unit"
 	);
 }
 
@@ -344,11 +473,11 @@ async fn owning_and_recorded_run_task_producer_deletion_is_invalidation(
 	bounds: Bounds,
 ) {
 	let database = database.await;
-	let (store, _, workspace) = setup(&database, bounds).await;
+	let (store, _, thread) = setup(&database, bounds).await;
 	let bank = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -370,11 +499,11 @@ async fn owning_and_recorded_run_task_producer_deletion_is_invalidation(
 	)
 	.await
 	.unwrap();
-	let (producer, actor) = reader(&store, &bank, unit).await;
+	let (producer, actor) = reader(&store, &bank, unit, "p").await;
 	let task = store
 		.create_task(
 			&TEST_FIXTURE,
-			workspace,
+			thread,
 			&aidash_domain::NewTask {
 				title: "Produced task".into(),
 				description: "Continue the producer work".into(),
@@ -392,7 +521,7 @@ async fn owning_and_recorded_run_task_producer_deletion_is_invalidation(
 	let root_task = store
 		.create_task(
 			&TEST_FIXTURE,
-			workspace,
+			thread,
 			&aidash_domain::NewTask {
 				title: "Root task".into(),
 				description: "Read the dependency".into(),
@@ -414,11 +543,11 @@ async fn owning_and_recorded_run_task_producer_deletion_is_invalidation(
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	for (table, columns, values) in [
 		(
-			"runs",
+			"task_executions",
 			vec![
 				"id",
 				"task_id",
-				"workspace_id",
+				"thread_id",
 				"home_node",
 				"node",
 				"agent_id",
@@ -431,7 +560,7 @@ async fn owning_and_recorded_run_task_producer_deletion_is_invalidation(
 			vec![
 				Expr::value(consumer),
 				Expr::value(task.id),
-				Expr::value(workspace),
+				Expr::value(thread),
 				Expr::value(
 					aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
 						.to_string(),
@@ -446,11 +575,11 @@ async fn owning_and_recorded_run_task_producer_deletion_is_invalidation(
 			],
 		),
 		(
-			"runs",
+			"task_executions",
 			vec![
 				"id",
 				"task_id",
-				"workspace_id",
+				"thread_id",
 				"home_node",
 				"node",
 				"agent_id",
@@ -463,7 +592,7 @@ async fn owning_and_recorded_run_task_producer_deletion_is_invalidation(
 			vec![
 				Expr::value(root),
 				Expr::value(root_task),
-				Expr::value(workspace),
+				Expr::value(thread),
 				Expr::value(
 					aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
 						.to_string(),
@@ -482,14 +611,14 @@ async fn owning_and_recorded_run_task_producer_deletion_is_invalidation(
 			vec![
 				"run_id",
 				"tenant",
-				"workspace_id",
+				"thread_id",
 				"resource_kind",
 				"resource_id",
 			],
 			vec![
 				Expr::value(root),
 				Expr::value("acme"),
-				Expr::value(workspace),
+				Expr::value(thread),
 				Expr::value("run"),
 				Expr::value(consumer),
 			],
@@ -499,14 +628,14 @@ async fn owning_and_recorded_run_task_producer_deletion_is_invalidation(
 			vec![
 				"run_id",
 				"tenant",
-				"workspace_id",
+				"thread_id",
 				"resource_kind",
 				"resource_id",
 			],
 			vec![
 				Expr::value(producer),
 				Expr::value("acme"),
-				Expr::value(workspace),
+				Expr::value(thread),
 				Expr::value("task"),
 				Expr::value(task.id),
 			],

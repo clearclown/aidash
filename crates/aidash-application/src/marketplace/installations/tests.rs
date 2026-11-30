@@ -48,6 +48,9 @@ pub(crate) struct Fixture {
 	pub(crate) source_pages: Vec<(usize, u64)>,
 	/// The hosts of the installing Tenant's Tenant Secrets, by name.
 	pub(crate) secret_hosts: BTreeMap<String, Vec<String>>,
+	/// The Node a thread event's check stopped at, when `denied` is
+	/// `thread_event_silent` (#770).
+	pub(crate) silence: Option<String>,
 }
 impl Fixture {
 	fn new() -> Self {
@@ -661,15 +664,30 @@ async fn unprojected_definitions_need_no_marketplace_lease() {
 	assert_eq!(scope.calls, Vec::<String>::new());
 }
 
+impl crate::ports::authorization::visibility::RowOutcome for Fixture {
+	fn begin_row(&mut self) {
+		self.silence = None;
+	}
+	fn row_silence(&self) -> Option<String> {
+		self.silence.clone()
+	}
+	fn take_row_silence(&mut self) -> Option<String> {
+		self.silence.take()
+	}
+}
 #[async_trait]
 impl crate::ports::marketplace::EventScope for Fixture {
-	async fn workspace_allowed(&mut self, _: Uuid, action: &str) -> Result<bool> {
+	async fn thread_allowed(&mut self, _: Uuid, action: &str) -> Result<bool> {
 		self.calls.push(action.into());
 		Ok(self.denied.as_deref() != Some(action))
 	}
-	async fn workspace_event_visible(&mut self, _: &aidash_domain::Event) -> Result<bool> {
-		self.calls.push("workspace_event_visible".into());
-		Ok(self.denied.as_deref() != Some("workspace_event_visible"))
+	async fn thread_event_visible(&mut self, _: &aidash_domain::Event) -> Result<bool> {
+		self.calls.push("thread_event_visible".into());
+		if self.denied.as_deref() == Some("thread_event_silent") {
+			self.silence = Some("aidash://other/silent".into());
+			return Ok(false);
+		}
+		Ok(self.denied.as_deref() != Some("thread_event_visible"))
 	}
 }
 #[async_trait]
@@ -877,4 +895,37 @@ async fn configuration_cannot_name_a_tenant_secret() {
 		error.to_string().contains("chosen with `secrets`"),
 		"{error}"
 	);
+}
+
+/// An Agent whose plugin's remote server names `secret` in its settings.
+fn agent_with_server_secret(secret: serde_json::Value) -> Entry {
+	let stored = crate::test_support::stored_plugin_with_servers(
+		"acme-tools",
+		serde_json::json!({"docs": {"type": "streamable-http", "url": "https://docs.example.com/mcp"}}),
+		&[],
+	);
+	let mut agent = crate::test_support::agent("agent");
+	agent.config["agent_plugins"] =
+		serde_json::json!([crate::test_support::plugin_reference(&stored)]);
+	agent.config["agent_plugin_settings"] =
+		serde_json::json!({"acme-tools": {"docs": {"secret": secret}}});
+	agent
+}
+
+#[rstest]
+#[case::shared_may_be_used(serde_json::json!({"name": "docs-token"}), true)]
+#[case::personal_only(serde_json::json!({"name": "docs-token", "owner": "personal"}), false)]
+#[tokio::test]
+async fn installing_an_agent_needs_secret_use_on_a_shared_plugin_server_secret(
+	#[case] secret: serde_json::Value,
+	#[case] needs_use: bool,
+) {
+	let entry = agent_with_server_secret(secret);
+	let mut scope = Fixture::new();
+	scope.denied = Some("secret.use".into());
+
+	let refused = require_secret_use(&mut scope, &entry).await;
+
+	assert_eq!(matches!(refused, Err(Error::Forbidden)), needs_use);
+	assert_eq!(scope.calls.iter().any(|c| c == "secret.use"), needs_use);
 }

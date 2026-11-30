@@ -38,12 +38,8 @@ fn plan_models_advertise_their_declared_image_route() {
 /// media or cache restrictions.
 #[test]
 fn native_plan_models_keep_the_plan_usage_restrictions() {
-	let mut model = plan_model(&["text", "image"]);
-	model.projection_versions = vec![crate::projection::ProjectionVersion::Native];
+	let model = plan_model(&["text", "image"]);
 	model.validate_plan_usage().unwrap();
-	model
-		.require_projection(crate::projection::ProjectionVersion::Native)
-		.unwrap();
 	for (field, value) in [
 		("streaming", json!(false)),
 		("cache_mode", json!("explicit")),
@@ -137,7 +133,6 @@ fn openrouter_model_ids_refuse_variant_suffixes(
 }
 
 #[rstest::rstest]
-#[case::other_projection(crate::projection::ProjectionVersion::Ordered, 20, vec!["bytes"])]
 #[case::not_calibrated(crate::projection::ProjectionVersion::Native, 19, vec!["bytes"])]
 #[case::frozen_calibration(crate::projection::ProjectionVersion::Native, 20, vec!["bytes", "calibrated"])]
 fn diagnostic_snapshots_use_only_the_frozen_projection_calibration(
@@ -172,7 +167,7 @@ fn diagnostic_snapshots_use_only_the_frozen_projection_calibration(
 	assert!(snapshots.iter().all(|snapshot| snapshot.step == 7));
 	assert_eq!(
 		model.request_estimator(),
-		crate::provider::estimate::RequestEstimator::Bytes
+		crate::provider::estimate::RequestEstimator::Calibrated
 	);
 }
 
@@ -235,33 +230,20 @@ fn wire_api_requires_an_openrouter_provider_credential(
 }
 
 #[test]
-fn omitted_wire_api_keeps_chat_transport_for_every_projection() {
-	use crate::projection::ProjectionVersion;
+fn request_estimates_follow_the_model_wire_api() {
 	use crate::provider::InputFormat;
-	let model = openrouter_model(None);
-	for version in [
-		ProjectionVersion::Legacy,
-		ProjectionVersion::Ordered,
-		ProjectionVersion::Native,
-	] {
-		assert_eq!(InputFormat::for_model(&model, version), InputFormat::Chat);
-	}
-}
-
-#[test]
-fn openrouter_responses_follow_the_plan_projection_mapping() {
-	use crate::projection::ProjectionVersion;
-	use crate::provider::InputFormat;
-	let openrouter = openrouter_model(Some("responses"));
-	let plan = plan_model(&["text"]);
-	for (version, expected) in [
-		(ProjectionVersion::Legacy, InputFormat::Chat),
-		(ProjectionVersion::Ordered, InputFormat::Chat),
-		(ProjectionVersion::Native, InputFormat::Responses),
-	] {
-		assert_eq!(InputFormat::for_model(&openrouter, version), expected);
-		assert_eq!(InputFormat::for_model(&plan, version), expected);
-	}
+	assert_eq!(
+		InputFormat::for_model(&openrouter_model(None)),
+		InputFormat::Chat
+	);
+	assert_eq!(
+		InputFormat::for_model(&openrouter_model(Some("responses"))),
+		InputFormat::Responses
+	);
+	assert_eq!(
+		InputFormat::for_model(&plan_model(&["text"])),
+		InputFormat::Responses
+	);
 }
 
 #[test]
@@ -336,7 +318,7 @@ fn diagnostic_configuration_bounds_the_frozen_inputs(
 	model.estimate_diagnostics = Some(EstimateDiagnostics {
 		token_encoding: None,
 		calibrations: std::collections::BTreeMap::from([(
-			crate::projection::ProjectionVersion::Legacy,
+			crate::projection::ProjectionVersion::Native,
 			crate::provider::estimate::Calibration { ratio_ppm, samples },
 		)]),
 	});
@@ -427,4 +409,125 @@ fn explicit_mode_follows_the_slug_and_the_declaration(
 #[case("no-slash", "other")]
 fn metric_family_stays_bounded(#[case] model_id: &str, #[case] family: &str) {
 	assert_eq!(cached_model(model_id, None).metric_family(), family);
+}
+
+/// #1122: a memory role call lowers a configured reasoning effort above
+/// `low` to `low`, so its typed JSON fits the model's output limit, and never
+/// sends a level the configuration did not choose below `low` (a Plan model
+/// may reject `minimal`). The output limit itself is untouched.
+#[rstest::rstest]
+#[case::unset(None, None)]
+#[case::none(Some(ReasoningEffort::None), Some(ReasoningEffort::None))]
+#[case::minimal(Some(ReasoningEffort::Minimal), Some(ReasoningEffort::Minimal))]
+#[case::low(Some(ReasoningEffort::Low), Some(ReasoningEffort::Low))]
+#[case::medium(Some(ReasoningEffort::Medium), Some(ReasoningEffort::Low))]
+#[case::high(Some(ReasoningEffort::High), Some(ReasoningEffort::Low))]
+#[case::xhigh(Some(ReasoningEffort::Xhigh), Some(ReasoningEffort::Low))]
+#[case::max(Some(ReasoningEffort::Max), Some(ReasoningEffort::Low))]
+fn memory_roles_reason_at_most_low(
+	#[case] configured: Option<ReasoningEffort>,
+	#[case] expected: Option<ReasoningEffort>,
+) {
+	// Arrange
+	let mut config = plan_model(&["text"]);
+	config.reasoning_effort = configured;
+	config.max_output_tokens = Some(1024);
+
+	// Act
+	let role = config.for_memory_role();
+
+	// Assert
+	assert_eq!(role.reasoning_effort, expected);
+	assert_eq!(role.output_token_limit(), 1024);
+}
+
+fn grant_model(provider: &str, credential: bool, cache_mode: Option<&str>) -> ModelConfig {
+	let mut value = json!({
+		"provider": provider,
+		"model_id": "anthropic/claude-sonnet-4.6",
+		"endpoint": "https://openrouter.ai/api/v1",
+		"context_window": 32768,
+		"modalities": ["text"],
+		"cost": {},
+	});
+	if credential {
+		value["provider_credential"] = json!("openrouter");
+	}
+	if let Some(mode) = cache_mode {
+		value["cache_mode"] = json!(mode);
+	}
+	serde_json::from_value(value).unwrap()
+}
+
+/// A Keyless endpoint says so in `provider`; `openrouter` needs its
+/// Provider Credential, and no Keyless route takes cache breakpoints (#1169).
+#[rstest::rstest]
+#[case::keyless("openai_compatible", false, None, None)]
+#[case::byok("openrouter", true, Some("explicit"), None)]
+#[case::keyless_openrouter("openrouter", false, None, Some("requires provider_credential"))]
+#[case::keyless_with_credential("openai_compatible", true, None, Some("names neither"))]
+#[case::keyless_explicit_cache(
+	"openai_compatible",
+	false,
+	Some("explicit"),
+	Some("explicit prompt caching")
+)]
+fn the_provider_names_its_grant(
+	#[case] provider: &str,
+	#[case] credential: bool,
+	#[case] cache_mode: Option<&str>,
+	#[case] refusal: Option<&str>,
+) {
+	let model = grant_model(provider, credential, cache_mode);
+	match refusal {
+		None => model.validate_provider_grant().unwrap(),
+		Some(reason) => assert!(
+			model
+				.validate_provider_grant()
+				.unwrap_err()
+				.to_string()
+				.contains(reason)
+		),
+	}
+}
+
+#[test]
+fn keyless_routes_never_take_cache_breakpoints() {
+	assert!(grant_model("openrouter", true, Some("explicit")).accepts_cache_breakpoints());
+	let keyless = grant_model("openai_compatible", false, Some("explicit"));
+	assert!(!keyless.accepts_cache_breakpoints());
+	assert!(keyless.validate_cache_mode().is_err());
+	let mut gpt = grant_model("openai_compatible", false, Some("none"));
+	gpt.model_id = "openai/gpt-6".into();
+	assert!(!gpt.explicit_cache_only());
+}
+
+/// A Keyless model copied into a Binding snapshot before registry/0083 reads as
+/// `openai_compatible` without its OpenRouter-only keys; granted models keep
+/// their provider (#1169).
+#[test]
+fn stored_keyless_openrouter_models_read_as_openai_compatible() {
+	let stored = |grant: Option<(&str, &str)>| {
+		let mut value = json!({
+			"provider": "openrouter",
+			"model_id": "anthropic/claude-fixture",
+			"endpoint": "https://example.com/v1",
+			"context_window": 128000,
+			"modalities": ["text"],
+			"cache_mode": "explicit",
+			"cost": {},
+		});
+		match grant {
+			Some((key, slot)) => value[key] = json!(slot),
+			// Removed before decoding, so its shape is never checked.
+			None => value["provider_route"] = json!({"legacy": true}),
+		}
+		value
+	};
+	let keyless = ModelConfig::from_stored(stored(None)).unwrap();
+	assert_eq!(keyless.provider, OPENAI_COMPATIBLE);
+	assert!(!keyless.is_openrouter());
+	assert!(!keyless.accepts_cache_breakpoints());
+	let granted = ModelConfig::from_stored(stored(Some(("provider_credential", "openrouter"))));
+	assert_eq!(granted.unwrap().provider, "openrouter");
 }

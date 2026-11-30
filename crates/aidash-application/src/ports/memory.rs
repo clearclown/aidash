@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod objects;
+pub mod offloads;
 
 /// Native adapters retain this ledger outside recoverable database snapshots.
 /// Only memory paths consult its serving gate; primary execution remains usable.
@@ -32,6 +33,13 @@ pub struct Snapshot {
 	/// Disposable edges are separate from canonical unit content/digests.
 	pub graph: Vec<graph::Edge>,
 	pub authority_revision: String,
+}
+
+/// Input to the adapter's ranked keyword search.
+pub enum KeywordQuery<'a> {
+	Text(&'a str),
+	/// Match any of these terms literally, including words used as operators.
+	Any(&'a [&'a str]),
 }
 
 #[async_trait]
@@ -117,10 +125,24 @@ pub trait MemoryScope: Send {
 		limit: usize,
 		allowance: Allowance,
 	) -> Result<Produced<Vec<Uuid>>>;
+	/// Search by meaning with the embedding of the bank's Thread semantic
+	/// index. `None` when that Thread has no enabled index. Only Units whose
+	/// current revision is already embedded can match; the rest stay
+	/// reachable by keyword (#1123).
+	async fn thread_semantic(
+		&mut self,
+		_bank: &Bank,
+		_text: &str,
+		_allowed: &[Uuid],
+		_limit: usize,
+		_allowance: Allowance,
+	) -> Result<Option<Produced<Vec<Uuid>>>> {
+		Ok(None)
+	}
 	async fn keyword(
 		&mut self,
 		bank: &Bank,
-		text: &str,
+		query: KeywordQuery<'_>,
 		allowed: &[Uuid],
 		limit: usize,
 	) -> Result<Vec<Uuid>>;
@@ -162,10 +184,17 @@ pub enum ReflectStep {
 	Answer { reflection: Reflection },
 }
 
-/// Role bindings must resolve the exact Registry version. There is no implicit provider fallback.
+/// Entry roles resolve the exact Registry version; AgentModel uses the calling Run's pinned model.
 /// Before external calls, reserve the supplied bounded allowance through the origin budget ledger.
 #[async_trait]
 pub trait MemoryModels: Send + Sync {
+	/// Resolve an Agent role within the calling Run's pinned authority.
+	fn resolve_model(&self, role: &RoleModel) -> Result<EntityRef> {
+		match role {
+			RoleModel::Entry(entry) => Ok(entry.clone()),
+			RoleModel::AgentModel => Err(crate::Error::Forbidden),
+		}
+	}
 	/// Resolve the exact reranker binding before reserving a provider call.
 	/// Local rerankers receive zero allowance and must report zero usage.
 	fn reranker_uses_model(&self, model: &EntityRef) -> Result<bool>;

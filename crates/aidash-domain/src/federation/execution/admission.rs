@@ -11,6 +11,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 mod semantic_failure;
+
+/// First entry into a receiving Working Area behind one or more awake Runs.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunQueued {
+	pub task_id: Uuid,
+	pub run_id: Uuid,
+	pub runs_ahead: usize,
+	pub queued_at: DateTime<Utc>,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum RemoteExecutionPhase {
@@ -70,15 +80,23 @@ impl RemoteExecutionControl {
 		}
 	}
 }
-#[derive(Deserialize)]
+/// A list answer may continue only the specific Authority Pause shown to its author.
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ToolAskTarget {
+	pub call: String,
+	pub key: String,
+}
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InspectInput {
+	/// Sent while preparing a new grant. Live rechecks refresh the lists through its Description.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tool_request: Option<crate::federation::tool_lists::ToolList>,
 	#[serde(default)]
 	pub task_id: Option<Uuid>,
 	pub agent: EntityRef,
 	pub requirements: Search,
-	#[serde(default)]
-	pub decider: Option<EntityRef>,
 }
 #[derive(Clone)]
 pub struct Record {
@@ -109,12 +127,39 @@ impl Record {
 			&& self.tenant == identity.tenant
 			&& self.credential_id == identity.credential_id
 			&& self.subject_chain == subjects
-			&& self.description == serde_json::to_value(description)?)
+			&& pinned(self.description.clone()) == pinned(serde_json::to_value(description)?))
+	}
+	/// The stored Description carrying the Home's Federation Tool Request from `fresh`, a
+	/// Description the Home has just described, when it differs from the stored one; `None` when
+	/// it does not. The Request is the only part replaced: the rest stays as admitted, the
+	/// expiry included. Background checks that hold no Home connection read the Request from
+	/// the admission (ADR 0139, decision 12), so a Request the Home widened or narrowed reaches
+	/// them once a worker boundary has described it.
+	pub fn with_tool_request(&self, fresh: &Description) -> serde_json::Result<Option<Value>> {
+		let mut stored = self.description.clone();
+		let Some(fields) = stored.as_object_mut() else {
+			return Ok(None);
+		};
+		let current = fields
+			.get("authorization_details")
+			.cloned()
+			.unwrap_or_else(|| Value::Array(Vec::new()));
+		let request = serde_json::to_value(&fresh.authorization_details)?;
+		if current == request {
+			return Ok(None);
+		}
+		// Stored as a Description serializes it: absent when empty.
+		if fresh.authorization_details.is_empty() {
+			fields.remove("authorization_details");
+		} else {
+			fields.insert("authorization_details".into(), request);
+		}
+		Ok(Some(stored))
 	}
 	pub fn matches_run(&self, run: &RunMetadata, description: &Description) -> bool {
 		self.source_node == run.home_node
 			&& self.task_id == run.task_id
-			&& description.task.workspace_id == run.workspace_id
+			&& description.task.thread_id == run.thread_id
 			&& description.inspection.agent.id == run.agent_id
 			&& description.inspection.agent.version == run.agent_version
 	}
@@ -127,6 +172,16 @@ impl Record {
 			expires_at: description.expires_at,
 		}
 	}
+}
+/// The part of a description an admission pins. The Home's Federation Tool Request is
+/// read fresh on every describe and the Home renews the grant's expiry while the Run
+/// lives (ADR 0139), so neither may end an admission by changing.
+fn pinned(mut description: serde_json::Value) -> serde_json::Value {
+	if let Some(fields) = description.as_object_mut() {
+		fields.remove("authorization_details");
+		fields.remove("expires_at");
+	}
+	description
 }
 #[derive(Serialize, Deserialize)]
 pub struct Admission {
@@ -189,6 +244,24 @@ pub struct MessageReceipt {
 	pub id: Uuid,
 	pub run_id: Uuid,
 	pub accepted: bool,
+}
+/// Whether a receiver still serves its Home's request about an admitted Run
+/// (a Live preview, #1013), the admission being open: never for an ended or
+/// cancelled Run; for a Run that never started (step 0, `READY`), only within
+/// the grant's pinned lifetime. Once the Run has started, whether its grant
+/// still lives is the Home's to decide, and the Home has just asked.
+pub fn serves_home(
+	phase: crate::RunPhase,
+	control: crate::RunControl,
+	step: i32,
+	expires_at: DateTime<Utc>,
+	now: DateTime<Utc>,
+) -> bool {
+	if phase.is_terminal() || control == crate::RunControl::Cancelled {
+		return false;
+	}
+	let started = step > 0 || phase != crate::RunPhase::Ready;
+	started || expires_at > now
 }
 #[cfg(test)]
 mod tests;

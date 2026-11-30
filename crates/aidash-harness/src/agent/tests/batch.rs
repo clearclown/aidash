@@ -9,7 +9,7 @@ use aidash_domain::tool::{
 };
 use futures_util::{FutureExt, future::BoxFuture};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 use tokio::sync::{Barrier, Notify, watch};
 
@@ -39,8 +39,9 @@ struct Lab {
 	dropped: AtomicUsize,
 	/// The next N admissions fail as if the worker stopped after batch admission.
 	admit_failures: AtomicUsize,
-	/// The next N admissions are refused with a sentence for the model.
+	/// The next N admissions return Forbidden, with a note if configured.
 	admit_refusals: AtomicUsize,
+	admit_policy: AtomicBool,
 	cancel: watch::Sender<bool>,
 }
 impl Lab {
@@ -56,6 +57,7 @@ impl Lab {
 			dropped: AtomicUsize::new(0),
 			admit_failures: AtomicUsize::new(0),
 			admit_refusals: AtomicUsize::new(0),
+			admit_policy: AtomicBool::new(false),
 			cancel: watch::channel(false).0,
 		})
 	}
@@ -106,6 +108,15 @@ fn read(path: &str) -> Value {
 	json!({"content": format!("contents of {path}")})
 }
 
+/// Map a Working Area file ID to the scripted path for that call.
+fn scripted_path(input: &Value) -> String {
+	if let Some(file_id) = input["file_id"].as_str() {
+		let file_id = Uuid::parse_str(file_id).expect("fixture file ID");
+		return format!("p{}", file_id.as_u128() - 1);
+	}
+	input["path"].as_str().expect("fixture path").to_owned()
+}
+
 /// Counts one execution or result recording in flight until it returns or is
 /// dropped; both hold a database connection on a Node.
 struct Flight<'a> {
@@ -140,7 +151,7 @@ struct Probe {
 }
 impl Probe {
 	async fn execute(&self, via: &str, input: Value, key: &str) -> Result<Value> {
-		let path = input["path"].as_str().expect("fixture path").to_owned();
+		let path = scripted_path(&input);
 		let attempt = {
 			let mut attempts = self.lab.attempts.lock().unwrap();
 			let attempt = attempts.entry(key.to_owned()).or_default();
@@ -172,11 +183,13 @@ impl ExecutionTool for Probe {
 	async fn invoke(&self, _run: &Run, input: Value, key: &str) -> Result<Value> {
 		self.execute("invoke", input, key).await
 	}
-	fn concurrent_call(&self, _input: &Value) -> Option<ConcurrentCall> {
-		self.claims.clone()
+	fn concurrent_call(&self, input: &Value) -> Option<ConcurrentCall> {
+		self.claims
+			.clone()
+			.filter(|_| !aidash_domain::tool::concurrency::scratch_file_read(self.name, input))
 	}
 	async fn admit(&self, _run: &Run, input: Value) -> Result<Value> {
-		let path = input["path"].as_str().expect("fixture path");
+		let path = scripted_path(&input);
 		self.lab
 			.events
 			.lock()
@@ -196,7 +209,10 @@ impl ExecutionTool for Probe {
 			.fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1))
 			.is_ok()
 		{
-			return Err(Error::Refused("admission refused the call".into()));
+			if self.lab.admit_policy.load(SeqCst) {
+				refusal_note::set(RefusalNote::new(RefusalCheck::Policy, Some("file.read")));
+			}
+			return Err(Error::Forbidden);
 		}
 		Ok(input)
 	}
@@ -223,8 +239,15 @@ fn probe(lab: &Arc<Lab>, name: &'static str) -> Arc<dyn ExecutionTool> {
 				.expect("pre-concurrency pin is accepted");
 			(pinned, Some(working_area()))
 		}
-		"shell" => (builtin_contract(name).unwrap(), None),
+		"shell" | "workspace_read" => (builtin_contract(name).unwrap(), None),
 		"unsafe_test" => (builtin_contract("live_preview_start").unwrap(), None),
+		// An Authority Change, such as `node_create` (#1012), without its
+		// Tool call approval so the fixture reaches the call at once.
+		"authority_test" => {
+			let mut contract = builtin_contract("live_preview_start").unwrap();
+			contract.behavior.authority_change = true;
+			(contract, None)
+		}
 		_ => unreachable!("fixture tool {name}"),
 	};
 	Arc::new(Probe {
@@ -257,6 +280,8 @@ struct Desk {
 	parallelism: usize,
 	slots: Option<ToolSlots>,
 	denied: Mutex<BTreeSet<String>>,
+	/// Calls naming a definition the Registry lacks: the gate answers `NotFound` (#813).
+	missing: Mutex<BTreeSet<String>>,
 	/// Calls the gate refuses with an Authority Pause (the Tenant policy denies them).
 	refused: Mutex<BTreeSet<String>>,
 	/// Every call the gate was asked about.
@@ -271,10 +296,28 @@ struct Desk {
 	finishes: Mutex<Vec<(String, Value)>>,
 	saves: Mutex<Vec<(String, Run)>>,
 	reports: Mutex<Vec<String>>,
+	/// Whether this test expects lease suspension and resumption. Only tests
+	/// exercising those boundaries opt in and check the ordered `lease:` events.
+	releases: std::sync::atomic::AtomicBool,
 }
 impl Bench {
+	fn lease(&self, event: &str) -> Result<()> {
+		if !self.0.releases.load(SeqCst) {
+			unexpected(event);
+		}
+		self.0
+			.lab
+			.events
+			.lock()
+			.unwrap()
+			.push(format!("lease:{event}"));
+		Ok(())
+	}
 	fn deny(&self, call: &str) {
 		self.0.denied.lock().unwrap().insert(call.into());
+	}
+	fn miss(&self, call: &str) {
+		self.0.missing.lock().unwrap().insert(call.into());
 	}
 	/// A person's Run message the Run accepted after its response was stored.
 	fn accept_message(&self, seq: i64, content: &str) {
@@ -289,6 +332,7 @@ impl Bench {
 				idempotency_key: format!("human:{seq}"),
 				message_id: None,
 				reference_only: false,
+				is_data: false,
 			});
 	}
 	fn refuse(&self, call: &str) {
@@ -347,7 +391,7 @@ fn bench(
 ) -> (Bench, Run) {
 	let now = "2026-10-02T00:00:00Z".parse().unwrap();
 	let token = Uuid::new_v4();
-	let workspace = Uuid::new_v4();
+	let thread = Uuid::new_v4();
 	let task = Uuid::new_v4();
 	let tool_calls = names
 		.iter()
@@ -355,14 +399,24 @@ fn bench(
 		.map(|(index, name)| ToolCall {
 			id: format!("call-{index}"),
 			name: (*name).into(),
-			arguments: json!({"path": format!("p{index}")}),
+			arguments: match *name {
+				"file_read" | "pinned_read" => json!({
+					"file_id": Uuid::from_u128(index as u128 + 1),
+					"representation": "text",
+				}),
+				"file_search" => json!({
+					"query": "contents", "mode": "literal", "scope": "working",
+					"path": format!("p{index}"),
+				}),
+				_ => json!({"path": format!("p{index}")}),
+			},
 		})
 		.collect();
 	let run = Run {
 		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: Uuid::new_v4(),
 		task_id: task,
-		workspace_id: workspace,
+		thread_id: thread,
 		home_node: "aidash://fixture".into(),
 		agent_id: "agent".into(),
 		agent_version: "1.0.0".into(),
@@ -398,7 +452,7 @@ fn bench(
 		token,
 		task: Task {
 			id: task,
-			workspace_id: workspace,
+			thread_id: thread,
 			title: "Task".into(),
 			description: "Fixture task".into(),
 			status: TaskStatus::Running,
@@ -407,6 +461,7 @@ fn bench(
 			created_by: "human".into(),
 			dependencies: vec![],
 			parent_id: None,
+			started_by_duty: None,
 			revision: 0,
 			created_at: now,
 		},
@@ -415,6 +470,7 @@ fn bench(
 		parallelism,
 		slots,
 		denied: Mutex::new(BTreeSet::new()),
+		missing: Mutex::new(BTreeSet::new()),
 		refused: Mutex::new(BTreeSet::new()),
 		consulted: Mutex::new(vec![]),
 		inputs: Mutex::new(vec![]),
@@ -424,6 +480,7 @@ fn bench(
 		finishes: Mutex::new(vec![]),
 		saves: Mutex::new(vec![]),
 		reports: Mutex::new(vec![]),
+		releases: std::sync::atomic::AtomicBool::new(false),
 	};
 	(Bench(Arc::new(desk)), run)
 }
@@ -468,8 +525,8 @@ impl ExecutionStore for Bench {
 	async fn unfinished_owned_tasks(&self, _: &Run) -> Result<u64> {
 		Ok(0)
 	}
-	async fn workspace_events(&self, _: &Run, _: i64) -> Result<WorkspaceEvents> {
-		Ok(WorkspaceEvents::default())
+	async fn workspace_events(&self, _: &Run, _: i64) -> Result<ThreadEvents> {
+		Ok(ThreadEvents::default())
 	}
 	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
 		assert_eq!(token, self.0.token);
@@ -480,7 +537,7 @@ impl ExecutionStore for Bench {
 			.push((event.to_owned(), run.clone()));
 		Ok(())
 	}
-	async fn emit(&self, _workspace: Option<Uuid>, _kind: &str, _data: Value) -> Result<Event> {
+	async fn emit(&self, _thread: Option<Uuid>, _kind: &str, _data: Value) -> Result<Event> {
 		unexpected("ExecutionStore.emit")
 	}
 	async fn start_inference(
@@ -556,6 +613,7 @@ impl ExecutionStore for Bench {
 				result: existing.result.clone(),
 				uncertain_reason: existing.uncertain_reason.clone(),
 				retrying,
+				unexecuted: false,
 			});
 		}
 		journal.insert(
@@ -575,6 +633,7 @@ impl ExecutionStore for Bench {
 			result: None,
 			uncertain_reason: None,
 			retrying: false,
+			unexecuted: true,
 		})
 	}
 	async fn invocation_not_delivered(
@@ -602,13 +661,29 @@ impl ExecutionStore for Bench {
 		key: &str,
 		refusal: &aidash_domain::tool::AuthorityRefusal,
 	) -> Result<()> {
+		self.batch_admission_refused(_run, token, key, &[key], refusal)
+			.await
+	}
+	async fn batch_admission_refused(
+		&self,
+		_run: &Run,
+		token: Uuid,
+		refused_key: &str,
+		undispatched: &[&str],
+		refusal: &aidash_domain::tool::AuthorityRefusal,
+	) -> Result<()> {
 		assert_eq!(token, self.0.token);
 		let mut journal = self.0.journal.lock().unwrap();
-		let entry = journal.get_mut(key).unwrap();
-		if entry.status == "STARTED" {
-			entry.status = "REFUSED";
-			entry.result =
-				Some(json!({"error":{"kind":"authority_refused","message":refusal.to_string()}}));
+		for &key in undispatched {
+			let entry = journal.get_mut(key).unwrap();
+			if entry.status == "STARTED" {
+				entry.status = "REFUSED";
+				entry.result = Some(if key == refused_key {
+					json!({"error":{"kind":"authority_refused","message":refusal.to_string()}})
+				} else {
+					json!({"error":{"kind":"batch_admission_paused"}})
+				});
+			}
 		}
 		Ok(())
 	}
@@ -644,6 +719,9 @@ impl ExecutionStore for Bench {
 		Ok(calls
 			.iter()
 			.map(|call| {
+				let unexecuted = journal
+					.get(call.key)
+					.is_none_or(|row| row.status == "REFUSED");
 				let invocation = journal.entry(call.key.into()).or_insert(Invocation {
 					name: call.name.into(),
 					status: "STARTED",
@@ -663,6 +741,7 @@ impl ExecutionStore for Bench {
 					result: invocation.result.clone(),
 					uncertain_reason: invocation.uncertain_reason.clone(),
 					retrying: std::mem::take(&mut invocation.delivery_pending),
+					unexecuted,
 				}
 			})
 			.collect())
@@ -762,7 +841,6 @@ impl ExecutionStore for Bench {
 		_token: Uuid,
 		_attempt: Uuid,
 		_settlement: &aidash_domain::context::recovery::Settlement,
-		_staged: Option<&aidash_application::decision::StagedDecision>,
 	) -> Result<()> {
 		unexpected("ExecutionStore.adopt_compaction")
 	}
@@ -817,6 +895,9 @@ impl ExecutionHome for Bench {
 	async fn observation(&self, _offset: usize, _limit: usize) -> Result<Value> {
 		unexpected("ExecutionHome.observation")
 	}
+	async fn step_observation(&self, _offset: usize, _limit: usize) -> Result<Value> {
+		unexpected("ExecutionHome.step_observation")
+	}
 	async fn observation_fitted(
 		&self,
 		_offset: usize,
@@ -836,7 +917,7 @@ impl ExecutionHome for Bench {
 	) -> Result<Task> {
 		unexpected("ExecutionHome.complete")
 	}
-	async fn abandon_unassigned(&self, _parent: Uuid, _ids: &[Uuid]) -> Result<()> {
+	async fn abandon_unassigned(&self, _parent: Uuid, _ids: &[Uuid]) -> Result<Vec<Uuid>> {
 		unexpected("ExecutionHome.abandon_unassigned")
 	}
 	async fn report(&self, key: &str, kind: &str, _data: Value) -> Result<()> {
@@ -881,6 +962,9 @@ impl ExecutionAuthority for Bench {
 		}
 		if self.0.denied.lock().unwrap().contains(&call.id) {
 			return Err(Error::Invalid(format!("{} revoked", call.id)));
+		}
+		if self.0.missing.lock().unwrap().contains(&call.id) {
+			return Err(Error::NotFound(format!("{} names no definition", call.id)));
 		}
 		Ok(())
 	}
@@ -928,7 +1012,6 @@ impl ExecutionAuthority for Bench {
 		&self,
 		_messages: &[(i64, Uuid, usize)],
 		_model: &ModelConfig,
-		_projection: aidash_domain::projection::ProjectionVersion,
 	) -> Result<HumanMediaBatch> {
 		unexpected("ExecutionAuthority.human_message_media")
 	}
@@ -942,42 +1025,23 @@ impl ExecutionAuthority for Bench {
 		unexpected("ExecutionAuthority.reserve_inference")
 	}
 	async fn suspend(&self) -> Result<()> {
-		unexpected("ExecutionAuthority.suspend")
+		self.lease("authority.suspend")
 	}
 	async fn recheck_inference(&self) -> Result<()> {
 		unexpected("ExecutionAuthority.recheck_inference")
 	}
 	async fn resume(&self) -> Result<()> {
-		unexpected("ExecutionAuthority.resume")
-	}
-	async fn reserve_summary(
-		&self,
-		_token: Uuid,
-		_summarizer: &aidash_domain::context::summary::SummaryProvider,
-		_window: usize,
-		_output: u32,
-		_request: &ModelRequest,
-	) -> Result<Option<Box<dyn InferenceReservation>>> {
-		unexpected("ExecutionAuthority.reserve_summary")
-	}
-	async fn recheck_summary(
-		&self,
-		_summarizer: &aidash_domain::context::summary::SummaryProvider,
-	) -> Result<()> {
-		unexpected("ExecutionAuthority.recheck_summary")
-	}
-	async fn recheck_decider(&self, _: &aidash_domain::decision::DeciderPin) -> Result<()> {
-		unexpected("ExecutionAuthority.recheck_decider")
+		self.lease("authority.resume")
 	}
 }
 
 #[async_trait]
 impl ExecutionVisibility for Bench {
 	async fn suspend(&mut self) -> Result<()> {
-		unexpected("ExecutionVisibility.suspend")
+		self.lease("visibility.suspend")
 	}
 	async fn resume(&mut self) -> Result<()> {
-		unexpected("ExecutionVisibility.resume")
+		self.lease("visibility.resume")
 	}
 }
 
@@ -1001,9 +1065,9 @@ impl ExecutionEnvironment for Bench {
 		frame: ContextSourceFrame<'_>,
 	) -> SemanticContextRead {
 		let result = match source.as_str() {
-			"workspace" => self
+			"thread" => self
 				.home(run)
-				.observation(0, context::observation::DEFAULT_LIMIT)
+				.step_observation(0, context::observation::DEFAULT_LIMIT)
 				.await
 				.map(Some),
 			"semantic_memory" => {
@@ -1014,7 +1078,7 @@ impl ExecutionEnvironment for Bench {
 		SemanticContextRead {
 			selections: vec![],
 			contributions: vec![],
-			workspace_retrieved: false,
+			thread_retrieved: false,
 			result,
 		}
 	}
@@ -1050,7 +1114,6 @@ impl ExecutionEnvironment for Bench {
 			conversation_memory: false,
 			context_policy: None,
 			tool_parallelism: self.0.parallelism,
-			projection_version: Default::default(),
 			harness_contract: Default::default(),
 			prompt_cache: Default::default(),
 			completion: None,
@@ -1089,7 +1152,10 @@ impl ExecutionEnvironment for Bench {
 		unexpected("ExecutionEnvironment.skill_revision")
 	}
 	async fn cache_scope(&self, _run: &Run) -> Result<aidash_domain::projection::CacheScope> {
-		unexpected("ExecutionEnvironment.cache_scope")
+		Ok(aidash_domain::projection::CacheScope {
+			tenant: "fixture".into(),
+			key_version: 1,
+		})
 	}
 	async fn retrieval_scope(&self, _run: &Run) -> Result<RetrievalScope> {
 		unexpected("ExecutionEnvironment.retrieval_scope")
@@ -1167,7 +1233,7 @@ async fn batched_reads_execute_concurrently_and_are_adopted_once() {
 	assert_eq!(lab.events("dispatch"), keys(&run, 0..2));
 	assert_eq!(adopted(&run), expected(&[(0, read("p0")), (1, read("p1"))]));
 	assert_eq!(progress(&run), (2, None));
-	assert_eq!(bench.saved(), ["run.tool_recorded"]);
+	assert_eq!(bench.saved(), ["execution.tool_recorded"]);
 	let saves = bench.0.saves.lock().unwrap();
 	assert_eq!(progress(&saves[0].1), (2, None));
 	assert_eq!(adopted(&saves[0].1), adopted(&run));
@@ -1291,7 +1357,7 @@ async fn resumed_batch_reuses_completed_calls_and_dispatches_started_ones_once()
 	assert_eq!(bench.finished(), keys(&run, [1]));
 	assert_eq!(adopted(&run), expected(&[(0, journaled), (1, read("p1"))]));
 	assert_eq!(progress(&run), (2, None));
-	assert_eq!(bench.saved(), ["run.tool_recorded"]);
+	assert_eq!(bench.saved(), ["execution.tool_recorded"]);
 }
 
 #[tokio::test]
@@ -1359,6 +1425,66 @@ async fn revoked_calls_of_a_resumed_batch_record_denials_without_dispatch() {
 	finished.sort();
 	assert_eq!(finished, keys(&run, [1, 2]));
 	assert_eq!(progress(&run), (3, None));
+}
+
+/// A missing definition is a call error at the batch gate, not an Authority Pause (#813).
+#[tokio::test]
+async fn fresh_plan_naming_a_missing_definition_runs_the_first_call_and_answers_the_second() {
+	// Arrange
+	let lab = Lab::echo();
+	let (bench, mut run) = bench(
+		&lab,
+		&["file_read", "file_read"],
+		2,
+		Some(ToolSlots::new(2)),
+	);
+	bench.miss("call-1");
+	// Act
+	advance(&bench, &mut run).await.unwrap();
+	// Assert: the batch stops before the missing call; call 0 runs sequentially.
+	assert!(bench.admitted().is_empty());
+	assert_eq!(bench.starts(), keys(&run, [0]));
+	assert_eq!(progress(&run), (1, None));
+	// The missing call is then answered with the error, without a journal entry.
+	advance(&bench, &mut run).await.unwrap();
+	assert_eq!(bench.starts(), keys(&run, [0]));
+	assert_eq!(
+		adopted(&run),
+		expected(&[
+			(0, read("p0")),
+			(1, json!({"error":"call-1 names no definition"}))
+		])
+	);
+	assert_eq!(progress(&run), (2, None));
+}
+
+/// A resumed batch whose definition went missing records the call error for that call (#813).
+#[tokio::test]
+async fn a_missing_definition_in_a_resumed_batch_records_a_call_error_without_dispatch() {
+	// Arrange: both calls started before the restart; call 0's definition is now missing.
+	let lab = Lab::echo();
+	let (bench, mut run) = bench(
+		&lab,
+		&["file_read", "file_read"],
+		2,
+		Some(ToolSlots::new(2)),
+	);
+	run.state.tool_mut().unwrap().batch_end = Some(2);
+	bench.seed(&key(&run, 0), "STARTED", None);
+	bench.seed(&key(&run, 1), "STARTED", None);
+	bench.miss("call-0");
+	// Act
+	advance(&bench, &mut run).await.unwrap();
+	// Assert
+	assert_eq!(lab.events("admit"), ["p1"]);
+	assert_eq!(lab.events("dispatch"), keys(&run, [1]));
+	let missing = json!({"error":"call-0 names no definition"});
+	assert_eq!(
+		adopted(&run),
+		expected(&[(0, missing.clone()), (1, read("p1"))])
+	);
+	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(missing)));
+	assert_eq!(progress(&run), (2, None));
 }
 
 #[tokio::test]
@@ -1451,6 +1577,85 @@ async fn an_unsafe_call_is_reexecuted_after_a_not_delivered_attempt() {
 	));
 	advance(&bench, &mut run).await.unwrap();
 	assert_eq!(lab.attempts(&key(&run, 0)), 2);
+	assert_eq!(adopted(&run), expected(&[(0, read("p0"))]));
+}
+
+/// An Authority Change takes the Tenant's policy exclusively; the Run's own
+/// shared lease would make it wait on itself, so the Run releases its leases
+/// around the call and takes them again after it, whatever the call answered
+/// (#1012).
+#[rstest::rstest]
+#[case::answered(false)]
+#[case::refused(true)]
+#[tokio::test]
+async fn an_authority_change_runs_with_the_runs_leases_released(#[case] refused: bool) {
+	// Arrange
+	let lab = Lab::new(move |_, call| {
+		async move {
+			if refused {
+				Err(Error::Invalid("the person may not create Nodes".into()))
+			} else {
+				Ok(read(&call.path))
+			}
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(&lab, &["authority_test"], 1, None);
+	bench.0.releases.store(true, SeqCst);
+	// Act
+	advance(&bench, &mut run).await.unwrap();
+	// Assert: released before the call, taken again after it, in that order.
+	let events: Vec<String> = lab
+		.events
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|event| event.starts_with("lease:") || event.starts_with("invoke:"))
+		.cloned()
+		.collect();
+	assert_eq!(
+		events,
+		[
+			"lease:authority.suspend".to_owned(),
+			"lease:visibility.suspend".to_owned(),
+			format!("invoke:{}", key(&run, 0)),
+			"lease:visibility.resume".to_owned(),
+			"lease:authority.resume".to_owned(),
+		]
+	);
+	assert_eq!(adopted(&run).len(), 1);
+}
+
+#[tokio::test]
+async fn an_ordinary_call_keeps_the_runs_leases() {
+	// Arrange: any release would be unexpected.
+	let lab = Lab::echo();
+	let (bench, mut run) = bench(&lab, &["unsafe_test"], 1, None);
+	// Act
+	advance(&bench, &mut run).await.unwrap();
+	// Assert
+	assert_eq!(adopted(&run), expected(&[(0, read("p0"))]));
+}
+
+#[tokio::test]
+async fn a_scratch_read_releases_visibility_before_invoking_and_resumes_it_before_authority() {
+	let lab = Lab::echo();
+	let (bench, mut run) = bench(&lab, &["file_read"], 2, Some(ToolSlots::new(2)));
+	run.state.tool_mut().unwrap().response.tool_calls[0].arguments = json!({"path": "p0"});
+	bench.0.releases.store(true, SeqCst);
+
+	advance(&bench, &mut run).await.unwrap();
+
+	assert_eq!(
+		lab.events.lock().unwrap().as_slice(),
+		[
+			"lease:visibility.suspend".to_owned(),
+			format!("invoke:{}", key(&run, 0)),
+			"lease:authority.suspend".to_owned(),
+			"lease:visibility.resume".to_owned(),
+			"lease:authority.resume".to_owned(),
+		]
+	);
 	assert_eq!(adopted(&run), expected(&[(0, read("p0"))]));
 }
 
@@ -1975,7 +2180,7 @@ async fn batched_calls_do_not_see_each_others_notes() {
 
 #[tokio::test]
 async fn a_refused_admission_is_a_call_error_and_the_batch_goes_on() {
-	let lab = Lab::new(|_, call| async move { Ok(read(&call.path)) }.boxed());
+	let lab = Lab::echo();
 	lab.admit_refusals.store(1, SeqCst);
 	let (bench, mut run) = bench(
 		&lab,
@@ -1984,13 +2189,56 @@ async fn a_refused_admission_is_a_call_error_and_the_batch_goes_on() {
 		Some(ToolSlots::new(2)),
 	);
 	advance(&bench, &mut run).await.unwrap();
-	assert_eq!(
-		adopted(&run),
-		expected(&[
-			(0, json!({"error":"admission refused the call"})),
-			(1, read("p1"))
-		])
+	let results = adopted(&run);
+	assert!(
+		results[0].1["error"]
+			.as_str()
+			.unwrap()
+			.contains("An internal check refused this call.")
 	);
+	assert_eq!(results[1], expected(&[(1, read("p1"))])[0]);
+	assert_eq!(lab.attempts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_noted_admission_refusal_stays_declinable_after_a_resume() {
+	let lab = Lab::echo();
+	lab.admit_refusals.store(2, SeqCst);
+	lab.admit_policy.store(true, SeqCst);
+	let (bench, mut run) = bench(
+		&lab,
+		&["file_read", "file_read"],
+		2,
+		Some(ToolSlots::new(2)),
+	);
+	for _ in 0..2 {
+		let Err(Error::AuthorityRefused(refusal)) = advance(&bench, &mut run).await else {
+			panic!("the noted refusal must pause on the first call");
+		};
+		assert_eq!(refusal.check, RefusalCheck::Policy);
+		let refused = refusal.call.unwrap();
+		assert_eq!(refused.index, 0);
+		assert_eq!(
+			bench.0.journal.lock().unwrap()[&refused.key].status,
+			"REFUSED"
+		);
+		assert!(
+			lab.attempts.lock().unwrap().is_empty(),
+			"no calls could dispatch"
+		);
+	}
+	declined(&mut run, 0);
+	lab.admit_refusals.store(1, SeqCst);
+	let stopped = pause_of(advance(&bench, &mut run).await).call.unwrap();
+	assert_eq!(stopped.index, 1);
+	assert_eq!(bench.status(&stopped.key).0, "REFUSED");
+	assert!(lab.attempts.lock().unwrap().is_empty());
+
+	declined(&mut run, 1);
+	advance(&bench, &mut run).await.unwrap();
+	let denial = json!({"error": sentence()});
+	assert_eq!(adopted(&run), expected(&[(0, denial.clone()), (1, denial)]));
+	assert!(lab.attempts.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2039,7 +2287,7 @@ async fn a_refusal_in_compaction_is_named_after_its_stage_and_the_check_it_noted
 	let (error, _) = refusal_note::scoped(async {
 		refusal_note::set(refusal_note::Note::new(
 			aidash_domain::tool::RefusalCheck::Catalog,
-			Some("decision.invoke"),
+			Some("model.infer"),
 		));
 		at_stage("compaction")(Error::Forbidden)
 	})
@@ -2049,7 +2297,7 @@ async fn a_refusal_in_compaction_is_named_after_its_stage_and_the_check_it_noted
 	};
 	assert_eq!(
 		refusal.to_string(),
-		"compaction: Catalog Approval refused decision.invoke"
+		"compaction: Catalog Approval refused model.infer"
 	);
 	// Without a note the check is Unnamed, and every other error passes through.
 	let (error, _) =
@@ -2093,11 +2341,38 @@ async fn a_gate_refusal_names_the_call_it_stopped() {
 		Some(aidash_domain::tool::RefusedCall {
 			key: key(&run, 0),
 			index: 0,
-			replay_safe: true
+			replay_safe: true,
+			tool_call: Some(aidash_domain::tool::RefusedToolCall {
+				name: "file_read".into(),
+				arguments: json!({"file_id": Uuid::from_u128(1), "representation": "text"})
+			}),
 		})
 	);
 	// The gate runs before the call is journaled.
 	assert!(bench.starts().is_empty());
+}
+
+#[tokio::test]
+async fn catch_up_refusal_keeps_the_filtered_calls_arguments() {
+	let lab = Lab::echo();
+	let (bench, mut run) = bench(&lab, &["workspace_read"], 1, None);
+	let progress = run.state.tool_mut().unwrap();
+	progress.run_message_catchup = true;
+	progress.response.tool_calls.insert(
+		0,
+		ToolCall {
+			id: "unadvertised".into(),
+			name: "not_advertised".into(),
+			arguments: json!({"wrong": true}),
+		},
+	);
+	bench.refuse("call-0");
+	let refusal = pause_of(advance(&bench, &mut run).await);
+	assert_eq!(refusal.tool, "workspace_read");
+	let stopped = serde_json::to_value(refusal.call.unwrap()).unwrap();
+	assert_eq!(stopped["index"], 0);
+	assert_eq!(stopped["tool_call"]["name"], "workspace_read");
+	assert_eq!(stopped["tool_call"]["arguments"], json!({"path": "p0"}));
 }
 
 #[tokio::test]

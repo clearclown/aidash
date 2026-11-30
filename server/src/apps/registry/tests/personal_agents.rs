@@ -32,6 +32,39 @@ async fn personal(client: &APIClient, key: Uuid, value: Value) -> (u16, Value) {
 	(response.status_code(), response.json_value().unwrap())
 }
 
+/// Carry outcomes describe writes performed by this request; an idempotent
+/// replay returns the same Entry and has no new carry attempts.
+fn registered_entry(mut response: Value) -> Entry {
+	let results = response
+		.as_object_mut()
+		.unwrap()
+		.remove("carry_results")
+		.unwrap();
+	let _: Vec<aidash_server::apps::registry::serializers::contracts::RegistrationCarryResult> =
+		serde_json::from_value(results).unwrap();
+	serde_json::from_value(response).unwrap()
+}
+
+fn assert_replay(first: &(u16, Value), replay: (u16, Value)) {
+	assert_eq!(replay.0, first.0);
+	let outcomes = first.1["carry_results"].as_array().unwrap();
+	assert!(!outcomes.is_empty());
+	for outcome in outcomes {
+		assert_eq!(outcome["carried"], false);
+		assert_eq!(outcome["source_version"], Value::Null);
+		assert_eq!(outcome["changed"], json!(["no earlier carrying approval"]));
+		assert_eq!(outcome["unapproved_dependencies"], json!([]));
+		assert!(
+			outcome["node"]
+				.as_str()
+				.is_some_and(|node| !node.is_empty())
+		);
+	}
+	let mut expected = first.clone();
+	expected.1["carry_results"] = json!([]);
+	assert_eq!(replay, expected);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn private_documents_are_atomic_idempotent_and_absent_from_registry(
@@ -73,7 +106,7 @@ async fn reference_image_replay_uses_saved_binary_without_another_provider_call(
 	let runtime = &app.runtime;
 	runtime.store.keyless.permit_origin_of(&endpoint).unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let embedding: Entry = serde_json::from_value(json!({"id":"reference-image-test","version":"1.0.0","kind":"embedding","name":{"en":"Reference embedding"},"description":{"en":"Fixture"},"config":{"provider":"openai","endpoint":format!("{endpoint}/v1"),"model":"image-test","model_version":"1","dimensions":2,"inputs":["text","image"]}})).unwrap();
+	let embedding: Entry = serde_json::from_value(json!({"id":"reference-image-test","version":"1.0.0","kind":"embedding","name":{"en":"Reference embedding"},"description":{"en":"Fixture"},"config":{"provider":"openai_compatible","endpoint":format!("{endpoint}/v1"),"model":"image-test","model_version":"1","dimensions":2,"inputs":["text","image"]}})).unwrap();
 	runtime.registry.register(&tenant, embedding).await.unwrap();
 	let authority = aidash_server::authorization::Authorization {
 		pool: runtime.store.pool.clone(),
@@ -92,7 +125,7 @@ async fn reference_image_replay_uses_saved_binary_without_another_provider_call(
 		)
 		.await
 		.unwrap();
-	let input = json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Image agent"},"description":{"en":"Fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"schema_version":1,"instructions":"Use the reference images.","reference_embedding":{"id":"reference-image-test","version":"1.0.0"},"remove_default":["compaction"]}},"documents":[{"name":"chart.png","media_type":"image/png","data_base64":"iVBORw0KGgo="}]});
+	let input = json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Image agent"},"description":{"en":"Fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"schema_version":1,"instructions":"Use the reference images.","reference_embedding":{"id":"reference-image-test","version":"1.0.0"},"remove_default":[]}},"documents":[{"name":"chart.png","media_type":"image/png","data_base64":"iVBORw0KGgo="}]});
 	let key = Uuid::new_v4();
 	let first = personal(&execution.subject, key, input.clone()).await;
 	assert_eq!(first.0, 200, "{first:?}");
@@ -118,7 +151,7 @@ async fn reference_image_replay_uses_saved_binary_without_another_provider_call(
 		record.sha256,
 		aidash_domain::semantic::indexing::content_digest_bytes(&record.bytes)
 	);
-	let entry: Entry = serde_json::from_value(first.1.clone()).unwrap();
+	let entry = registered_entry(first.1.clone());
 	assert_json(
 		execution
 			.subject
@@ -159,15 +192,14 @@ async fn reference_image_replay_uses_saved_binary_without_another_provider_call(
 		.received
 		.try_recv()
 		.expect("agent must reach inference");
-	let context: Value =
-		serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+	let context: Value = crate::native_request::captured_context(&body);
 	assert_eq!(
-		context["current"]["reference_documents"],
+		context["snapshot"]["reference_documents"],
 		json!([{"name":"chart.png"}])
 	);
 	let calls = count.load(Ordering::SeqCst);
 	server.abort();
-	assert_eq!(personal(&execution.subject, key, input).await, first);
+	assert_replay(&first, personal(&execution.subject, key, input).await);
 	assert_eq!(count.load(Ordering::SeqCst), calls);
 }
 
@@ -185,11 +217,12 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 			.status_code(),
 		200
 	);
-	let mut input = json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Personal"},"description":{"en":"Skills first"},"config":{"model":{"id":"model","version":"1.0.0"},"schema_version":1,"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"writing","version":"1.0.0"},"narrow":{}}],"remove_default":["compaction"]}},"documents":[{"name":"private.pdf","media_type":"application/pdf","text":"PRIVATE-REFERENCE-123"}]});
+	let mut input = json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Personal"},"description":{"en":"Skills first"},"config":{"model":{"id":"model","version":"1.0.0"},"schema_version":1,"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"writing","version":"1.0.0"},"narrow":{}}],"remove_default":[]}},"documents":[{"name":"private.pdf","media_type":"application/pdf","text":"PRIVATE-REFERENCE-123"}]});
 	if large_documents {
 		let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
 		model.id = "small-model".into();
-		model.config["context_window"] = json!(32768);
+		// The default tools include the Schedule tools (#557), which outgrow 32,768.
+		model.config["context_window"] = json!(65536);
 		f.registry.register(&tenant, model).await.unwrap();
 		input["entry"]["config"]["model"]["id"] = json!("small-model");
 		let tools = tool::builtins()
@@ -198,15 +231,20 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 			.collect::<Vec<_>>();
 		let budget = context::RequestBudget {
 			input_format: Default::default(),
-			window: 32768,
+			window: 65536,
 			instructions: "",
 			tools: &tools,
 			max_output_tokens: 4096,
-			projection: &aidash_domain::context::RequestProjection::Legacy,
+			projection: &aidash_domain::context::RequestProjection::Native(
+				aidash_domain::projection::CacheScope {
+					tenant: String::new(),
+					key_version: 1,
+				},
+			),
 			estimate: Default::default(),
 		};
 		let private = json!({"reference_documents":input["documents"]});
-		// Leave 6,000 units for the system prompt and workspace: admission fits,
+		// Leave 6,000 units for the system prompt and thread: admission fits,
 		// but reserving 8,192 units without accounting for documents cannot.
 		let padding = budget.remaining(&context::Context::default(), &private) - 6000;
 		input["documents"][0]["text"] =
@@ -230,8 +268,8 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 	let first = personal(subject, key, input.clone()).await;
 	assert_eq!(first.0, 200, "{first:?}");
 	assert!(!first.1.to_string().contains("PRIVATE-REFERENCE"));
-	assert_eq!(first, personal(subject, key, input.clone()).await);
-	let entry: Entry = serde_json::from_value(first.1.clone()).unwrap();
+	assert_replay(&first, personal(subject, key, input.clone()).await);
+	let entry = registered_entry(first.1.clone());
 	let source = entry.config["bindings"]
 		.as_array()
 		.unwrap()
@@ -315,13 +353,15 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 		.received
 		.try_recv()
 		.unwrap_or_else(|error| panic!("no inference ({error}): {}", diagnostic_state["runs"]));
-	let context: Value =
-		serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+	let context: Value = crate::native_request::captured_context(&body);
 	assert_eq!(
-		context["current"]["reference_documents"][0]["text"],
+		context["snapshot"]["reference_documents"][0]["text"],
 		expected_text
 	);
 	let instructions = body["messages"][0]["content"].as_str().unwrap();
 	assert!(instructions.contains("Use the provided reference documents."));
 	assert!(!instructions.contains("PRIVATE-REFERENCE-123"));
 }
+
+#[path = "../../execution/tests/support/native_request.rs"]
+mod native_request;

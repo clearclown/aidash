@@ -1,12 +1,9 @@
-//! Workspace-level, advisory attachment readability; no file bytes or authority grants.
+//! Thread-level, advisory attachment readability; no file bytes or authority grants.
 use super::{ChannelAttachment, access::Lease};
 use crate::Result;
 use aidash_domain::{
 	model::ModelConfig,
-	registry::{
-		Entry,
-		bindings::{BindingKind, BindingSnapshot, ForeignAgentSnapshot},
-	},
+	registry::{Entry, bindings::BindingKind},
 };
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, JoinType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
@@ -41,36 +38,6 @@ impl Reader {
 				ms >= 0 && (ms as u64).saturating_mul(32).saturating_add(44) <= 8 * 1024 * 1024
 			}) && model.require_media_types(["audio/wav"]).is_ok()
 	}
-	fn from_snapshot(snapshot: &BindingSnapshot) -> Self {
-		let select = snapshot.supports_thread_attachment_selection();
-		let copy = !snapshot.remote
-			&& snapshot.bindings.iter().any(|b| {
-				b.excluded_reason.is_none()
-					&& b.identity.registry_deployment == snapshot.agent.registry_deployment
-					&& b.identity.id == "aidash.attachment_copy"
-					&& b.identity.version == "1.0.0"
-					&& b.definition.kind == "tool"
-			});
-		let model_ref = snapshot
-			.definitions
-			.iter()
-			.find(|d| d.identity == snapshot.agent)
-			.map(|d| &d.definition.config["model"]);
-		let model = model_ref
-			.and_then(|r| {
-				snapshot.definitions.iter().find(|d| {
-					d.definition.kind == "model"
-						&& Some(d.identity.id.as_str()) == r["id"].as_str()
-						&& Some(d.identity.version.as_str()) == r["version"].as_str()
-				})
-			})
-			.and_then(|d| serde_json::from_value(d.definition.config.clone()).ok());
-		Self {
-			select,
-			copy,
-			model,
-		}
-	}
 	fn from_entry(
 		agent: &Entry,
 		node: &str,
@@ -84,7 +51,7 @@ impl Reader {
 				b.binding.kind == BindingKind::Tool
 					&& b.binding.target.registry_deployment == node
 					&& b.binding.target.id == "aidash.attachment_copy"
-					&& b.binding.target.version == "1.0.0"
+					&& matches!(b.binding.target.version.as_str(), "1.0.0" | "1.0.1")
 			})
 		});
 		let model = agent
@@ -97,7 +64,7 @@ impl Reader {
 				))
 			})
 			.and_then(|key| definitions.get(&key))
-			.and_then(|e| serde_json::from_value(e.config.clone()).ok());
+			.and_then(|e| ModelConfig::from_stored(e.config.clone()).ok());
 		Self {
 			select,
 			copy,
@@ -106,10 +73,10 @@ impl Reader {
 	}
 }
 
-/// Resolve all Workspace assignments and definitions in bounded query batches.
+/// Resolve all Thread assignments and definitions in bounded query batches.
 pub(crate) async fn annotate(
 	lease: &mut Lease,
-	workspace: Uuid,
+	thread: Uuid,
 	node: &str,
 	attachments: &mut [&mut ChannelAttachment],
 ) -> Result<()> {
@@ -117,13 +84,12 @@ pub(crate) async fn annotate(
 		return Ok(());
 	}
 	let tenant = lease.access_mut().identity.tenant.clone();
-	let rows: Vec<(String, String, String, Option<Value>)> = crate::database::native::query_as(
+	let rows: Vec<(String, String, String)> = crate::database::native::query_as(
 		&Query::select()
 			.columns([
 				(Alias::new("d"), Alias::new("node_id")),
 				(Alias::new("d"), Alias::new("agent_id")),
 				(Alias::new("d"), Alias::new("agent_version")),
-				(Alias::new("d"), Alias::new("binding_snapshot")),
 			])
 			.from_as(Alias::new("delegations"), Alias::new("d"))
 			.join(
@@ -133,32 +99,29 @@ pub(crate) async fn annotate(
 					.equals((Alias::new("d"), Alias::new("task_id"))),
 			)
 			.and_where(
-				Expr::col((Alias::new("t"), Alias::new("workspace_id"))).eq(Expr::value(workspace)),
+				Expr::col((Alias::new("t"), Alias::new("thread_id"))).eq(Expr::value(thread)),
 			)
 			.and_where(
 				Expr::col((Alias::new("d"), Alias::new("tenant"))).eq(Expr::value(tenant.clone())),
 			)
 			.to_string(PostgresQueryBuilder),
 	)
-	.columns(&["node_id", "agent_id", "agent_version", "binding_snapshot"])
+	.columns(&["node_id", "agent_id", "agent_version"])
 	.fetch_all(&mut **lease.tx())
 	.await?;
 	let mut local = HashSet::new();
 	let mut readers = Vec::new();
-	for (assigned_node, id, version, snapshot) in rows {
+	// Delegations are recorded only on this Deployment's own Nodes.
+	for (assigned_node, id, version) in rows {
 		if aidash_domain::nodes::same_deployment(&assigned_node, node) {
 			local.insert((id, version));
-		} else if let Some(snapshot) =
-			snapshot.and_then(|value| serde_json::from_value::<ForeignAgentSnapshot>(value).ok())
-		{
-			readers.push(Reader::from_snapshot(&snapshot.snapshot()));
 		}
 	}
 	let targets: Vec<String> = crate::database::native::query_scalar(
 		&Query::select()
 			.column(Alias::new("target"))
 			.from(Alias::new("conversations"))
-			.and_where(Expr::col(Alias::new("workspace_id")).eq(Expr::value(workspace)))
+			.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
 			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant.clone())))
 			.and_where(Expr::col(Alias::new("target_kind")).eq("agent"))
 			.to_string(PostgresQueryBuilder),
@@ -221,7 +184,7 @@ pub(crate) async fn annotate(
 		&Query::select()
 			.columns([Alias::new("id"), Alias::new("duration_ms")])
 			.from(Alias::new("channel_attachments"))
-			.and_where(Expr::col(Alias::new("workspace_id")).eq(Expr::value(workspace)))
+			.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
 			.and_where(Expr::col(Alias::new("id")).is_in(ids.into_iter().map(Expr::value)))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -249,7 +212,7 @@ mod tests {
 	fn fixture() -> (Entry, HashMap<(String, String), Entry>) {
 		let mut agent: Entry = serde_json::from_value(json!({"id":"agent", "version":"1.0.0", "kind":"agent", "name":{"en":"Agent"}, "description":{"en":"Agent"}, "schema":{}, "config":{"schema_version":1,"instructions":"Work", "model":{"id":"model", "version":"1.0.0"}}})).unwrap();
 		agent.normalize_agent("aidash://local").unwrap();
-		let model: Entry = serde_json::from_value(json!({"id":"model", "version":"1.0.0", "kind":"model", "name":{"en":"Model"}, "description":{"en":"Model"}, "schema":{}, "config":{"provider":"openrouter", "model_id":"example", "endpoint":"https://example.com", "context_window":128000, "modalities":["text","image","audio"], "media_routes":[{"tag":"route", "formats":["image/png", "wav"], "source":"fixture", "verified_at":Utc::now()-Duration::hours(1), "expires_at":Utc::now()+Duration::hours(1)}], "cost":{}}})).unwrap();
+		let model: Entry = serde_json::from_value(json!({"id":"model", "version":"1.0.0", "kind":"model", "name":{"en":"Model"}, "description":{"en":"Model"}, "schema":{}, "config":{"provider":"openai_compatible", "model_id":"example", "projection_versions":["legacy","ordered"], "endpoint":"https://example.com", "context_window":128000, "modalities":["text","image","audio"], "media_routes":[{"tag":"route", "formats":["image/png", "wav"], "source":"fixture", "verified_at":Utc::now()-Duration::hours(1), "expires_at":Utc::now()+Duration::hours(1)}], "cost":{}}})).unwrap();
 		(
 			agent,
 			[((model.id.clone(), model.version.clone()), model)].into(),
@@ -296,41 +259,5 @@ mod tests {
 		let legacy = Reader::from_entry(&agent, "aidash://local", &definitions);
 		assert!(!legacy.reads("image/png", None));
 		assert!(!legacy.reads("application/pdf", None));
-	}
-	#[test]
-	fn remote_agent_does_not_make_non_media_files_readable() {
-		use aidash_domain::registry::bindings::{
-			BindingOrigin, Narrowing, QualifiedRef, ResolvedBinding,
-		};
-		let (mut definition, _) = fixture();
-		definition.kind = "tool".into();
-		let node = "aidash://remote";
-		let mut snapshot = BindingSnapshot {
-			schema_version: 1,
-			agent: QualifiedRef {
-				registry_deployment: node.into(),
-				id: "agent".into(),
-				version: "1.0.0".into(),
-			},
-			remote: false,
-			bindings: vec![ResolvedBinding {
-				identity: QualifiedRef::builtin(node, "attachment_copy"),
-				definition,
-				digest: String::new(),
-				origin: BindingOrigin::Default,
-				alias: None,
-				narrow: Narrowing::default(),
-				installation: None,
-				provider_contract_digest: None,
-				provider_implementation: None,
-				excluded_reason: None,
-			}],
-			definitions: vec![],
-			foreign_agents: vec![],
-			agent_plugins: vec![],
-		};
-		assert!(Reader::from_snapshot(&snapshot).reads("application/pdf", None));
-		snapshot.remote = true;
-		assert!(!Reader::from_snapshot(&snapshot).reads("application/pdf", None));
 	}
 }

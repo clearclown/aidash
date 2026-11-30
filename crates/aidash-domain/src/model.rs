@@ -11,6 +11,9 @@ pub const STREAMING_DEFAULT: bool = true;
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
+	/// `openrouter` for a Provider Credential, `chatgpt` for a Plan Connection,
+	/// or `openai_compatible` for a Keyless endpoint, which receives only Chat
+	/// Completions fields and nothing that only OpenRouter understands (#1169).
 	pub provider: String,
 	pub model_id: String,
 	pub endpoint: String,
@@ -40,17 +43,28 @@ pub struct ModelConfig {
 	/// values use the release default; `false` keeps the non-streamed path.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub streaming: Option<bool>,
-	/// Longest silence, in seconds, between streamed data chunks. Provider
-	/// comment lines do not count as data. Omitted values use 120 seconds.
+	/// Longest silence, in seconds, in a streamed response. Provider comments
+	/// count as liveness before the first text, reasoning or tool-call output;
+	/// afterward only data counts. The request timeout bounds both phases.
+	/// Omitted values use 120 seconds.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub stream_stall_timeout_secs: Option<u32>,
 	#[serde(default)]
 	pub reasoning_effort: Option<ReasoningEffort>,
+	/// Record the provider's reasoning with each Model Turn and resend it on
+	/// every later request of a Native Run (#942). Omitted means `true` and is
+	/// not serialized, so existing model definitions keep their bytes; `false`
+	/// turns a route off without code changes. A Run's model version is
+	/// immutable, so the choice holds for the whole Run.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reasoning_passback: Option<bool>,
 	pub context_window: usize,
-	/// Maximum completion tokens reported by the selected provider model.
-	/// Missing values are accepted only while reading legacy model versions.
+	/// Output token budget for an ordinary Agent step.
 	#[serde(default)]
 	pub max_output_tokens: Option<u32>,
+	/// Provider's maximum completion size, when independently known.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub provider_max_output_tokens: Option<u32>,
 	pub modalities: Vec<String>,
 	/// Administrator-approved evidence for exact OpenRouter route tags. The
 	/// catalog and ZDR APIs are checked again before every media inference.
@@ -61,10 +75,6 @@ pub struct ModelConfig {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub provider_route: Option<ProviderRouteEvidence>,
 	pub cost: Value,
-	/// Projection Versions this model accepts (ADR 0015). Omitted means Legacy
-	/// only and is not serialized, so existing model definitions keep bytes.
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub projection_versions: Vec<crate::projection::ProjectionVersion>,
 	/// How the provider route caches prompt prefixes (ADR 0019). Omitted means
 	/// `none` and is not serialized, so existing model definitions keep bytes.
 	/// Only `explicit` lets an opted-in Agent send cache breakpoints.
@@ -105,6 +115,10 @@ pub enum CacheMode {
 	Explicit,
 }
 
+/// The provider of a model or embedding definition Aidash calls without a
+/// grant: a Keyless endpoint speaking the OpenAI-compatible API (#1169).
+pub const OPENAI_COMPATIBLE: &str = "openai_compatible";
+
 /// OpenRouter model slug prefixes whose routes accept `cache_control`
 /// breakpoints. A declaration alone never sends them elsewhere (ADR 0019,
 /// ADR 0115). Each prefix here was confirmed on a live route.
@@ -115,7 +129,7 @@ pub const EXPLICIT_CACHE_PREFIXES: &[&str] = &["anthropic/", "openai/gpt-5.6", "
 const EXPLICIT_ONLY_CACHE_PREFIXES: &[&str] = &["openai/gpt-5.6", "openai/gpt-6"];
 
 /// OpenRouter's normalized reasoning levels; omission retains the model default.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
 	None,
@@ -174,15 +188,11 @@ impl ModelConfig {
 			.estimate_diagnostics
 			.as_ref()
 			.is_some_and(|diagnostics| {
-				diagnostics
-					.calibrations
-					.iter()
-					.any(|(projection, calibration)| {
-						!projection.is_implemented()
-							|| calibration.ratio_ppm == 0
-							|| u64::from(calibration.ratio_ppm) > PPM
-							|| calibration.samples as usize > CALIBRATION_WINDOW
-					})
+				diagnostics.calibrations.values().any(|calibration| {
+					calibration.ratio_ppm == 0
+						|| u64::from(calibration.ratio_ppm) > PPM
+						|| calibration.samples as usize > CALIBRATION_WINDOW
+				})
 			}) {
 			return Err(Error::Invalid(
 				"estimate_diagnostics requires bounded implemented projection calibrations".into(),
@@ -304,54 +314,71 @@ impl ModelConfig {
 		self.request_estimator.unwrap_or_default()
 	}
 
-	/// Projection Versions this model accepts; Legacy when none are declared.
-	pub fn supports_projection(&self, version: crate::projection::ProjectionVersion) -> bool {
-		if self.projection_versions.is_empty() {
-			version.is_legacy()
-		} else {
-			self.projection_versions.contains(&version)
-		}
-	}
-
-	/// Model definitions may declare only implemented versions, each once.
-	pub fn validate_projection_versions(&self) -> Result<()> {
-		let mut declared = std::collections::BTreeSet::new();
-		for version in &self.projection_versions {
-			if !version.is_implemented() {
-				return Err(Error::Invalid(format!(
-					"model {} declares Projection Version {version}, which is not implemented",
-					self.model_id
-				)));
+	/// Decode a persisted definition without changing the JSON that is pinned
+	/// into its digest. New definitions use the strict deserializer directly.
+	///
+	/// A Keyless model copied into a Run's Binding snapshot before registry/0083
+	/// still says `openrouter` without a grant. It is read as
+	/// `openai_compatible` without its OpenRouter-only keys, as the migration
+	/// rewrote the Registry copy, so a resumed Run sends a Keyless endpoint only
+	/// Chat Completions fields (#1169).
+	pub fn from_stored(mut value: Value) -> Result<Self> {
+		if let Some(fields) = value.as_object_mut() {
+			let absent = |key: &str| fields.get(key).is_none_or(Value::is_null);
+			if fields.get("provider").and_then(Value::as_str) == Some("openrouter")
+				&& absent("provider_credential")
+				&& absent("plan_connection")
+			{
+				fields.insert("provider".into(), Value::from(OPENAI_COMPATIBLE));
+				fields.remove("provider_route");
+				if fields.get("cache_mode").and_then(Value::as_str) == Some("explicit") {
+					fields.remove("cache_mode");
+				}
 			}
-			if !declared.insert(version) {
-				return Err(Error::Invalid(format!(
-					"model {} declares Projection Version {version} more than once",
-					self.model_id
-				)));
+			fields.remove("projection_versions");
+			if let Some(calibrations) = fields
+				.get_mut("estimate_diagnostics")
+				.and_then(|diagnostics| diagnostics.get_mut("calibrations"))
+				.and_then(Value::as_object_mut)
+			{
+				calibrations.remove("legacy");
+				calibrations.remove("ordered");
 			}
 		}
-		Ok(())
-	}
-
-	/// An Agent may pin only an implemented version its model declares.
-	pub fn require_projection(&self, version: crate::projection::ProjectionVersion) -> Result<()> {
-		if !version.is_implemented() {
-			return Err(Error::Invalid(format!(
-				"Projection Version {version} is not implemented"
-			)));
-		}
-		if !self.supports_projection(version) {
-			return Err(Error::Invalid(format!(
-				"model {} does not declare Projection Version {version}",
-				self.model_id
-			)));
-		}
-		Ok(())
+		Ok(serde_json::from_value(value)?)
 	}
 
 	/// Whether calls are served by a Plan Connection (ADR 0007).
 	pub fn uses_plan_connection(&self) -> bool {
 		self.plan_connection.is_some()
+	}
+
+	/// Whether requests may carry fields only OpenRouter understands
+	/// (`provider`, `session_id`, `transforms`, `prompt_cache_options`,
+	/// `reasoning`). A Keyless endpoint never receives them (#1169).
+	pub fn is_openrouter(&self) -> bool {
+		self.provider == "openrouter"
+	}
+
+	/// The provider names its grant: `chatgpt` for a Plan Connection,
+	/// `openrouter` for a Provider Credential and `openai_compatible` for a
+	/// Keyless endpoint, which names neither (#1169). Registration checks this;
+	/// the grant's own catalog checks stay in
+	/// [`crate::provider_credentials::validate_grants`].
+	pub fn validate_provider_grant(&self) -> Result<()> {
+		validate_provider_grant(
+			"model",
+			&self.provider,
+			self.provider_credential.is_some(),
+			self.plan_connection.is_some(),
+		)?;
+		if self.provider == OPENAI_COMPATIBLE && self.cache_mode == Some(CacheMode::Explicit) {
+			return Err(Error::Invalid(format!(
+				"model {} is a Keyless endpoint (openai_compatible), which cannot declare explicit prompt caching",
+				self.model_id
+			)));
+		}
+		Ok(())
 	}
 
 	/// The declared wire API is meaningful only for an OpenRouter model served
@@ -399,8 +426,7 @@ impl ModelConfig {
 
 	/// Plan usage reaches only OpenAI's Responses API, which needs a stream and
 	/// supports neither OpenRouter media routes, cache breakpoints nor audio
-	/// input. Native messages and tool turns do not retain provider reasoning
-	/// (ADR 0083).
+	/// input. The request carries the Run’s model turns and recorded reasoning.
 	pub fn validate_plan_usage(&self) -> Result<()> {
 		if !self.uses_plan_connection() {
 			return Ok(());
@@ -429,9 +455,11 @@ impl ModelConfig {
 		Ok(())
 	}
 
-	/// Whether this route may receive `cache_control` breakpoints.
+	/// Whether this route may receive `cache_control` breakpoints. Only an
+	/// OpenRouter route does; a Keyless endpoint never receives them (#1169).
 	pub fn accepts_cache_breakpoints(&self) -> bool {
-		self.cache_mode == Some(CacheMode::Explicit)
+		self.is_openrouter()
+			&& self.cache_mode == Some(CacheMode::Explicit)
 			&& EXPLICIT_CACHE_PREFIXES
 				.iter()
 				.any(|prefix| self.model_id.starts_with(prefix))
@@ -444,7 +472,8 @@ impl ModelConfig {
 	/// these routes. An omitted Cache Mode keeps the bytes of stored definitions
 	/// (ADR 0115).
 	pub fn explicit_cache_only(&self) -> bool {
-		matches!(self.cache_mode, Some(CacheMode::Explicit | CacheMode::None))
+		self.is_openrouter()
+			&& matches!(self.cache_mode, Some(CacheMode::Explicit | CacheMode::None))
 			&& EXPLICIT_ONLY_CACHE_PREFIXES
 				.iter()
 				.any(|prefix| self.model_id.starts_with(prefix))
@@ -489,14 +518,8 @@ impl ModelConfig {
 		Ok(())
 	}
 
-	/// An Agent may opt in to explicit prompt caching only with the Ordered
-	/// or a later Projection Version on a model that accepts cache
-	/// breakpoints. Callers never drop an opt-in silently (ADR 0019).
-	pub fn require_prompt_cache(
-		&self,
-		prompt_cache: crate::projection::PromptCache,
-		version: crate::projection::ProjectionVersion,
-	) -> Result<()> {
+	/// Explicit prompt caching requires a model that accepts cache breakpoints (ADR 0019).
+	pub fn require_prompt_cache(&self, prompt_cache: crate::projection::PromptCache) -> Result<()> {
 		if prompt_cache == crate::projection::PromptCache::Off {
 			return Ok(());
 		}
@@ -506,11 +529,6 @@ impl ModelConfig {
 				self.model_id,
 				EXPLICIT_CACHE_PREFIXES.join(", ")
 			)));
-		}
-		if version.is_legacy() {
-			return Err(Error::Invalid(
-				"Agent prompt_cache explicit requires projection_version ordered or native".into(),
-			));
 		}
 		Ok(())
 	}
@@ -673,6 +691,11 @@ impl ModelConfig {
 		self.streaming.unwrap_or(STREAMING_DEFAULT)
 	}
 
+	/// Whether this route passes the provider's reasoning back (#942).
+	pub fn reasoning_passback(&self) -> bool {
+		self.reasoning_passback.unwrap_or(true)
+	}
+
 	/// Resolve the streamed-response stall timeout. Validate at registration and
 	/// before use.
 	pub fn stream_stall_timeout(&self) -> Result<Duration> {
@@ -685,11 +708,63 @@ impl ModelConfig {
 		Ok(Duration::from_secs(u64::from(seconds)))
 	}
 
+	/// The configuration a memory role call (extraction, reflection,
+	/// observation) uses. Its typed JSON follows the model's reasoning inside
+	/// the same output limit, and the administrator's limit is a hard cap for a
+	/// BYOK route. A configured effort above `low` is lowered to `low`: at
+	/// `high`, reasoning used most of an extraction's output limit and the JSON
+	/// was cut off or the call outlived its deadline (#1122). An unset effort,
+	/// `none`, `minimal` and `low` are left as they are.
+	///
+	/// The floor is `low`, not `minimal`, because the configuration does not
+	/// record which levels the model accepts, and a Plan Connection sends the
+	/// effort verbatim: models such as GPT-5.2 reject `minimal` outright, while
+	/// every reasoning model with an effort selector accepts `low`. The effort
+	/// is never raised.
+	pub fn for_memory_role(&self) -> ModelConfig {
+		let mut config = self.clone();
+		if let Some(effort) = config.reasoning_effort
+			&& matches!(
+				effort,
+				ReasoningEffort::Medium
+					| ReasoningEffort::High
+					| ReasoningEffort::Xhigh
+					| ReasoningEffort::Max
+			) {
+			config.reasoning_effort = Some(ReasoningEffort::Low);
+		}
+		config
+	}
+
 	/// Preserve the historical output allowance for model versions registered
 	/// before their provider limit was captured in the immutable config.
 	pub fn output_token_limit(&self) -> u32 {
 		self.max_output_tokens
 			.unwrap_or_else(|| (self.context_window / 8).clamp(256, 4096) as u32)
+			.min(self.provider_max_output_tokens.unwrap_or(u32::MAX))
+	}
+}
+
+/// The grant rule shared by model and embedding definitions (#1169): a
+/// Keyless endpoint names `openai_compatible` and no grant, and `openrouter`
+/// is reached only with a Provider Credential. Each definition kind checks its
+/// own provider allowlist separately.
+pub fn validate_provider_grant(
+	kind: &str,
+	provider: &str,
+	provider_credential: bool,
+	plan_connection: bool,
+) -> Result<()> {
+	match provider {
+		OPENAI_COMPATIBLE if provider_credential || plan_connection => {
+			Err(Error::Invalid(format!(
+				"a Keyless {kind} (provider openai_compatible) names neither provider_credential nor plan_connection"
+			)))
+		}
+		"openrouter" if !provider_credential => Err(Error::Invalid(format!(
+			"an openrouter {kind} requires provider_credential; a Keyless endpoint names provider openai_compatible"
+		))),
+		_ => Ok(()),
 	}
 }
 

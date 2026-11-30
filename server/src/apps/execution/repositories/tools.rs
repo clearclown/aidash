@@ -24,10 +24,12 @@ fn observed_media_type(run: &aidash_domain::Run, id: &str) -> Option<String> {
 		let aidash_domain::context::ContextEvent::Tool { call, result } = &entry.event else {
 			return None;
 		};
-		if call.name == "workspace_read" && result["metadata"]["id"].as_str() == Some(id) {
+		if aidash_domain::tool::thread_tools::is(&call.name, "thread_read")
+			&& result["metadata"]["id"].as_str() == Some(id)
+		{
 			return result["metadata"]["media_type"].as_str().map(str::to_owned);
 		}
-		if call.name == "workspace_read"
+		if aidash_domain::tool::thread_tools::is(&call.name, "thread_read")
 			&& result["kind"] == "message"
 			&& result["offset"] == 0
 			&& result["next_offset"].is_null()
@@ -42,7 +44,7 @@ fn observed_media_type(run: &aidash_domain::Run, id: &str) -> Option<String> {
 						.flatten()
 				});
 		}
-		if call.name != "workspace_observe" {
+		if !aidash_domain::tool::thread_tools::is(&call.name, "thread_observe") {
 			return None;
 		}
 		result["messages"].as_array()?.iter().find_map(|message| {
@@ -73,10 +75,46 @@ pub(crate) fn run_model(run: &aidash_domain::Run) -> Result<aidash_domain::model
 				&& entry.identity.registry_deployment == snapshot.agent.registry_deployment
 		})
 		.ok_or(aidash_application::Error::Forbidden)?;
-	Ok(serde_json::from_value(model.definition.config.clone())?)
+	Ok(aidash_domain::model::ModelConfig::from_stored(
+		model.definition.config.clone(),
+	)?)
 }
 #[async_trait]
 impl ToolOperations for Operations {
+	async fn journal_query(
+		&self,
+		code: &str,
+		target_run: Option<Uuid>,
+		range: Option<(u64, u64)>,
+		key: &str,
+	) -> Result<Value> {
+		super::journal_query::execute(
+			&self.0.store,
+			&self.0.run,
+			&self.0.scope,
+			code,
+			target_run,
+			range,
+			key,
+		)
+		.await
+	}
+	async fn journal(
+		&self,
+		target_run: Option<Uuid>,
+		range: Option<(u64, u64)>,
+	) -> Result<Vec<aidash_domain::context::journal_export::JournalLine>> {
+		use aidash_application::ports::journal_export::JournalSource;
+		self.0
+			.store
+			.export(
+				&self.0.scope,
+				self.0.run.id,
+				target_run.unwrap_or(self.0.run.id),
+				range,
+			)
+			.await
+	}
 	async fn subnode_command(
 		&self,
 		key: &str,
@@ -117,7 +155,53 @@ impl ToolOperations for Operations {
 		aidash_application::tools::connection_outcome(value, false)
 	}
 
+	async fn book_trigger(&self, trigger: Uuid) -> Result<Value> {
+		crate::apps::workspaces::services::duty_events::book(&self.0.store, &self.0.run, trigger)
+			.await
+			.map_err(Into::into)
+	}
+
+	async fn duty(&self, key: &str, operation: &str, input: Value) -> Result<Value> {
+		if operation == "duty_notify" {
+			// An event leaves for another Node's Duty (#1013); it needs the
+			// Federation transport, not a Duty of this Node.
+			return crate::apps::workspaces::services::duty_events::notify(
+				&self.0.home.federation,
+				&self.0.run,
+				input,
+			)
+			.await
+			.map_err(Into::into);
+		}
+		crate::apps::workspaces::services::duties::agent_tool(
+			&self.0.home.federation,
+			&self.0.run,
+			key,
+			operation,
+			input,
+		)
+		.await
+		.map_err(Into::into)
+	}
+
+	async fn node(&self, key: &str, operation: &str, input: Value) -> Result<Value> {
+		crate::apps::identity::services::nodes::agent_tool(
+			&self.0.home.federation,
+			&self.0.run,
+			key,
+			operation,
+			input,
+		)
+		.await
+		.map_err(operation_error)
+	}
+
 	async fn connection_person(&self) -> Result<bool> {
+		// A Run executing for another Home has no authority here to look the chain root up;
+		// the Home holds it and refuses a root that is not a person (ADR 0139).
+		if !self.0.run.is_local(self.0.store.deployment.as_str()) {
+			return Ok(true);
+		}
 		Ok(
 			crate::apps::identity::repositories::oauth_connections::owner_of_run(
 				&self.0.store,
@@ -174,10 +258,7 @@ impl ToolOperations for Operations {
 	}
 	async fn discover(&self, input: &Search) -> Result<Value> {
 		// A model chooses an Agent by its card; the whole definition stays with people.
-		let discovery = self.0.home.discover(input).await?;
-		Ok(json!(aidash_domain::federation::DiscoveryCards::from(
-			&discovery
-		)))
+		Ok(json!(self.0.home.discover_cards(input).await?))
 	}
 	async fn create_task(&self, key: &str, input: &NewTask) -> Result<Task> {
 		self.0
@@ -186,8 +267,30 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(Into::into)
 	}
-	async fn assign(&self, id: Uuid, policy: &str, reason: &str) -> Result<Value> {
-		Ok(json!(self.0.home.assign(id, policy, reason).await?))
+	async fn assign(
+		&self,
+		id: Uuid,
+		policy: &str,
+		reason: &str,
+		draft: Option<&aidash_domain::generation::policy::Draft>,
+	) -> Result<Value> {
+		if !self.0.run.is_local(self.0.store.deployment.as_str()) {
+			// The Home assigns under its own Generation policy, to its own Agents only.
+			// Its scoped `task_assign` carries no free-form draft (#1012), so a Run
+			// executing for another Home cannot write one.
+			if draft.is_some() {
+				return Err(aidash_application::Error::Invalid(
+					"a Run executing for another Home cannot draft a generated agent".into(),
+				));
+			}
+			return self
+				.0
+				.home
+				.forward_assign(id, policy, reason)
+				.await
+				.map_err(Into::into);
+		}
+		Ok(json!(self.0.home.assign(id, policy, reason, draft).await?))
 	}
 	async fn delegate_with_key(
 		&self,
@@ -206,12 +309,36 @@ impl ToolOperations for Operations {
 	async fn message(&self, key: &str, content: &str) -> Result<()> {
 		self.0.home.message(key, content).await.map_err(Into::into)
 	}
-	async fn message_with_files(&self, key: &str, content: &str, files: &[String]) -> Result<()> {
+	async fn message_with_files(
+		&self,
+		key: &str,
+		content: &str,
+		files: &[String],
+		descriptions: &std::collections::BTreeMap<String, String>,
+	) -> Result<()> {
 		if files.is_empty() {
 			return self.message(key, content).await;
 		}
 		if !self.0.run.is_local(self.0.store.deployment.as_str()) {
-			return Err(aidash_application::Error::Forbidden);
+			// The Home takes the bytes as Thread Attachments of the message it posts for the
+			// Agent (ADR 0139, decision 20).
+			let authority = self
+				.0
+				.home
+				.tool_authority()
+				.ok_or(aidash_application::Error::Forbidden)?;
+			return authority
+				.message_files_to_home(
+					&self.0.store,
+					&self.0.run,
+					&self.0.home,
+					key,
+					content,
+					files,
+					descriptions,
+				)
+				.await
+				.map_err(operation_error);
 		}
 		let authority = self
 			.0
@@ -220,22 +347,32 @@ impl ToolOperations for Operations {
 			.as_ref()
 			.ok_or(aidash_application::Error::Forbidden)?;
 		authority
-			.message_with_files(&self.0.store, &self.0.run, key, content, files)
+			.message_with_files(
+				&self.0.store,
+				&self.0.run,
+				key,
+				content,
+				files,
+				descriptions,
+			)
 			.await
 			.map_err(operation_error)
 	}
 	async fn attachment(&self, id: &str, model_input: bool) -> Result<Value> {
+		use aidash_application::execution::media::{describes_instead, thread_attachment_wav};
 		let model = if model_input {
 			let model = run_model(&self.0.run)?;
 			let observed = observed_media_type(&self.0.run, id);
-			if let Some(media_type) = observed {
-				aidash_application::execution::media::thread_attachment_wav(&model, &media_type)?;
+			if let Some(media_type) = observed
+				&& !describes_instead(&model, &media_type)
+			{
+				thread_attachment_wav(&model, &media_type)?;
 			}
 			Some(model)
 		} else {
 			None
 		};
-		let record = self.0.home.read_record("attachment", id).await?;
+		let record = self.0.home.read_tool_record("attachment", id).await?;
 		let metadata = record["attachment"].clone();
 		if !model_input {
 			return Ok(json!({"status":"completed", "metadata":metadata}));
@@ -244,7 +381,25 @@ impl ToolOperations for Operations {
 			.as_str()
 			.ok_or(aidash_application::Error::Forbidden)?;
 		let model = model.ok_or(aidash_application::Error::Forbidden)?;
-		let wav = aidash_application::execution::media::thread_attachment_wav(&model, media_type)?;
+		if describes_instead(&model, media_type) {
+			// A model that cannot read images gets the words instead: the
+			// Image Description, file name and message text, and no selection,
+			// so the next inference carries no image (#622 decision 6).
+			let message_id = record["message_id"]
+				.as_str()
+				.ok_or(aidash_application::Error::Forbidden)?;
+			let message = self.0.home.read_record("message", message_id).await?;
+			let message_text: String = message["content"]
+				.as_str()
+				.unwrap_or_default()
+				.chars()
+				.take(aidash_application::semantic::retrieval::ATTACHMENT_MESSAGE_TEXT_CHARS)
+				.collect();
+			return Ok(json!({"status":"completed", "metadata":metadata,
+				"described_instead":{"reason":"this model cannot read images",
+					"description":metadata["description"], "message_text":message_text}}));
+		}
+		let wav = thread_attachment_wav(&model, media_type)?;
 		Ok(
 			json!({"status":"completed", "metadata":metadata, "selection":{
 				"attachment_id":id, "message_id":record["message_id"], "expected_digest":record["sha256"], "wav":wav
@@ -253,7 +408,49 @@ impl ToolOperations for Operations {
 	}
 	async fn attachment_copy(&self, input: Value) -> Result<Value> {
 		if !self.0.run.is_local(self.0.store.deployment.as_str()) {
-			return Err(aidash_application::Error::Forbidden);
+			// Reach: the Home's Thread (ADR 0139, decision 20). The Home keeps the attachment
+			// and answers the receiver's pull; the bytes land where the Run's commands run.
+			let id: Uuid = serde_json::from_value(input["id"].clone())
+				.map_err(|_| aidash_application::Error::Invalid("invalid attachment id".into()))?;
+			let record = self
+				.0
+				.home
+				.read_record("attachment", &id.to_string())
+				.await?;
+			let message_id: Uuid = serde_json::from_value(record["message_id"].clone())
+				.map_err(|_| aidash_application::Error::Forbidden)?;
+			let digest = record["sha256"]
+				.as_str()
+				.ok_or(aidash_application::Error::Forbidden)?;
+			let media_type = record["attachment"]["media_type"]
+				.as_str()
+				.ok_or(aidash_application::Error::Forbidden)?
+				.to_owned();
+			// Fetched before any authority lease is taken: the pull is a Home request. It is
+			// bounded at 8 MiB by `/thread-attachment/1/fetch`, which is below the 100 MiB a
+			// Thread Attachment may be.
+			let (_, _, content) = self
+				.0
+				.home
+				.thread_attachment(id, message_id, digest)
+				.await?
+				.ok_or(aidash_application::Error::Forbidden)?;
+			let authority = self
+				.0
+				.home
+				.tool_authority()
+				.ok_or(aidash_application::Error::Forbidden)?;
+			return authority
+				.copy_pulled_thread_attachment(
+					&self.0.store,
+					&self.0.run,
+					input,
+					message_id,
+					media_type,
+					&content,
+				)
+				.await
+				.map_err(operation_error);
 		}
 		let authority = self
 			.0
@@ -264,7 +461,10 @@ impl ToolOperations for Operations {
 		authority
 			.copy_thread_attachment(&self.0.store, &self.0.run, input)
 			.await
-			.map_err(operation_error)
+			.map_err(|error| match error {
+				crate::Error::Forbidden => error.into(),
+				other => operation_error(other),
+			})
 	}
 	async fn observation(&self, offset: usize, limit: usize) -> Result<Value> {
 		self.0
@@ -286,7 +486,7 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(Into::into)
 	}
-	async fn workspace_image(
+	async fn thread_image(
 		&self,
 		selection: &aidash_domain::media::WorkingImageSelection,
 		representation: &str,
@@ -301,14 +501,19 @@ impl ToolOperations for Operations {
 			.as_ref()
 			.ok_or(aidash_application::Error::Forbidden)?;
 		authority
-			.workspace_image(&ctx.store, &ctx.run, selection, representation)
+			.thread_image(&ctx.store, &ctx.run, selection, representation)
 			.await
 			.map_err(Into::into)
 	}
-	async fn workspace_search(&self, input: Value) -> Result<Value> {
+	async fn thread_search(&self, input: Value) -> Result<Value> {
 		let ctx = &self.0;
 		if !ctx.run.is_local(ctx.store.deployment.as_str()) {
-			return Err(aidash_application::Error::Forbidden);
+			// The Home searches its own Thread by text.
+			return ctx
+				.home
+				.forward_thread_search(input)
+				.await
+				.map_err(Into::into);
 		}
 		let authority = ctx
 			.home
@@ -316,14 +521,14 @@ impl ToolOperations for Operations {
 			.as_ref()
 			.ok_or(aidash_application::Error::Forbidden)?;
 		authority
-			.workspace_search(&ctx.store, &ctx.run, input)
+			.thread_search(&ctx.store, &ctx.run, input)
 			.await
 			.map_err(Into::into)
 	}
 
 	async fn read_subnode_record_chunk(
 		&self,
-		workspace: Uuid,
+		thread: Uuid,
 		kind: &str,
 		id: &str,
 		offset: usize,
@@ -331,7 +536,7 @@ impl ToolOperations for Operations {
 	) -> Result<Value> {
 		self.0
 			.home
-			.read_subnode_record_chunk(workspace, kind, id, offset, maximum)
+			.read_subnode_record_chunk(thread, kind, id, offset, maximum)
 			.await
 			.map_err(Into::into)
 	}
@@ -342,7 +547,12 @@ impl ToolOperations for Operations {
 	) -> Result<Vec<aidash_domain::memory::Unit>> {
 		let ctx = &self.0;
 		if !ctx.run.is_local(ctx.store.deployment.as_str()) {
-			return Err(aidash_application::Error::Forbidden);
+			// The Home writes only this Agent's participant bank.
+			return ctx
+				.home
+				.forward_memory_mutate(key, changes)
+				.await
+				.map_err(Into::into);
 		}
 		if let Some(authority) = &ctx.home.authority {
 			authority
@@ -367,12 +577,21 @@ impl ToolOperations for Operations {
 		reflect: bool,
 	) -> Result<Value> {
 		let ctx = &self.0;
+		if !ctx.run.is_local(ctx.store.deployment.as_str()) {
+			// The Home's published bank and this Agent's participant bank.
+			return ctx
+				.home
+				.forward_memory_recall(key, query, reflect)
+				.await
+				.map_err(Into::into);
+		}
 		if let Some(authority) = &ctx.home.authority {
-			return Ok(json!(
-				authority
-					.memory_recall(&ctx.store, &ctx.run, key, query.clone(), reflect)
-					.await?
-			));
+			let (outcome, left_out) = authority
+				.memory_recall(&ctx.store, &ctx.run, key, query.clone(), reflect)
+				.await?;
+			let mut result = json!(outcome);
+			aidash_domain::unconfirmed::attach(&mut result, left_out);
+			return Ok(result);
 		}
 		let mut lease = crate::semantic::service::Lease::within(&ctx.store, &ctx.scope).await?;
 		let result = crate::semantic::native_memory::run_recall(
@@ -387,6 +606,18 @@ impl ToolOperations for Operations {
 		Ok(json!(lease.finish(result).await?))
 	}
 	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
+		// A connection request of a Run executing for another Home asks the Home's person
+		// under the `connection_request` tool, not under `human_request`.
+		if kind == aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND
+			&& !self.0.run.is_local(self.0.store.deployment.as_str())
+		{
+			return self
+				.0
+				.home
+				.forward_connection_request(prompt, key)
+				.await
+				.map_err(Into::into);
+		}
 		self.0
 			.home
 			.human_request(kind, prompt, key)
@@ -402,29 +633,47 @@ impl ToolOperations for Operations {
 		.specifications(&self.0.run)
 	}
 	async fn intrinsic_subnode_specifications(&self) -> Result<BTreeMap<String, ToolSpec>> {
-		let Some(authority) = &self.0.home.authority else {
-			return Ok(BTreeMap::new());
-		};
-		if !authority.is_subnode_member(&self.0.run).await? {
-			return Ok(BTreeMap::new());
-		}
 		let providers = super::bindings::Providers {
 			federation: self.0.home.federation.clone(),
 			home: self.0.home.clone(),
 			scope: self.0.scope.clone(),
 		};
-		aidash_domain::subnodes::COORDINATION_TOOLS
-			.iter()
-			.map(|name| {
-				Ok((
+		let mut specifications = BTreeMap::new();
+		// Journal retrieval, as the Run's tool map receives it (#850 decision 6).
+		let handed =
+			super::context_journal::handed_to_run(&self.0.store, &self.0.scope, &self.0.run)
+				.await?;
+		if handed.is_some()
+			|| aidash_domain::context::journal_query::offloaded_any(&self.0.run.context)
+		{
+			for name in aidash_application::registry::system::journal_tools(
+				self.0.store.capabilities.0.runner.is_some(),
+			) {
+				let note = handed.map(|(creator, range)| format!(" The creating Run handed this Task journal range {} through {}. Set run_id to {} and request only this range to inspect it. Omit run_id to inspect your own Journal.", range.from_seq, range.through_seq, creator));
+				specifications.insert(
 					(*name).to_owned(),
-					providers.coordination_tool(name)?.specification(),
-				))
-			})
-			.collect()
+					providers.intrinsic_tool(name, note)?.specification(),
+				);
+			}
+		}
+		let Some(authority) = &self.0.home.authority else {
+			return Ok(specifications);
+		};
+		if !authority.is_subnode_member(&self.0.run).await? {
+			return Ok(specifications);
+		}
+		for name in aidash_domain::subnodes::COORDINATION_TOOLS {
+			specifications.insert(
+				(*name).to_owned(),
+				providers
+					.coordination_tool(&self.0.run, name)?
+					.specification(),
+			);
+		}
+		Ok(specifications)
 	}
 	async fn direct_skills(&self) -> Result<Vec<DirectSkill>> {
-		match &self.0.home.authority {
+		match self.0.home.tool_authority() {
 			Some(authority) => authority
 				.direct_skills(&self.0.store, &self.0.run)
 				.await
@@ -440,8 +689,7 @@ impl ToolOperations for Operations {
 	) -> Result<Option<Vec<u8>>> {
 		self.0
 			.home
-			.authority
-			.as_ref()
+			.tool_authority()
 			.ok_or_else(|| aidash_application::Error::NotFound("skill unavailable".into()))?
 			.direct_skill_file(&self.0.store, &self.0.run, skill_id, digest, path)
 			.await
@@ -474,44 +722,16 @@ impl ToolOperations for Operations {
 		call: aidash_application::tenant_secrets::SecretCall,
 		key: &str,
 	) -> Result<aidash_application::tenant_secrets::CallSecret> {
-		// The Tenant Secret is resolved in the Run's own Tenant: under Federation
-		// it never leaves the owning Tenant's Node. A self-hosted Store reads the
-		// value; a Cloud or Dedicated Store mints a broker route instead.
-		let unavailable = || {
-			if owner == aidash_domain::tool::SecretOwner::Personal {
-				aidash_application::tenant_secrets::personal_required(name)
-			} else {
-				aidash_application::Error::Invalid(
-					aidash_domain::tenant_secrets::UNAVAILABLE.into(),
-				)
-			}
-		};
-		let (Some(service), Some(tenant)) =
-			(&self.0.store.tenant_secrets, self.0.scope.tenant_name())
-		else {
-			return Err(unavailable());
-		};
-		let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(
+		let secret = run_secret(
 			&self.0.store,
 			&self.0.run,
+			&self.0.scope,
+			name,
+			endpoint,
+			owner,
+			call,
 		)
 		.await?;
-		if person
-			.as_ref()
-			.is_some_and(|person| person.tenant != tenant.as_str())
-		{
-			return Err(aidash_application::Error::Forbidden);
-		}
-		let secret = service
-			.call_secret_for(
-				tenant.as_str(),
-				person.as_ref().map(|person| person.subject.as_str()),
-				name,
-				owner,
-				endpoint,
-				call,
-			)
-			.await?;
 		// A call that carried a Tenant Secret records which one, its pinned
 		// version and its host. The value is never recorded.
 		self.0
@@ -524,4 +744,49 @@ impl ToolOperations for Operations {
 			.await?;
 		Ok(secret)
 	}
+}
+
+/// The named secret of one call a Run makes: the Run's chain-root person's personal secret wins
+/// over the shared Tenant Secret, and `SecretOwner::Personal` refuses the shared one. Registry tools
+/// and the remote servers of Agent Plugins resolve through this one path.
+pub(crate) async fn run_secret(
+	store: &crate::store::Store,
+	run: &aidash_domain::Run,
+	scope: &aidash_application::tenancy::TenancyScope,
+	name: &str,
+	endpoint: &str,
+	owner: aidash_domain::tool::SecretOwner,
+	call: aidash_application::tenant_secrets::SecretCall,
+) -> Result<aidash_application::tenant_secrets::CallSecret> {
+	// The Tenant Secret is resolved in the Run's own Tenant: under Federation
+	// it never leaves the owning Tenant's Node. A self-hosted Store reads the
+	// value; a Cloud or Dedicated Store mints a broker route instead.
+	let unavailable = || {
+		if owner == aidash_domain::tool::SecretOwner::Personal {
+			aidash_application::tenant_secrets::personal_required(name)
+		} else {
+			aidash_application::Error::Invalid(aidash_domain::tenant_secrets::UNAVAILABLE.into())
+		}
+	};
+	let (Some(service), Some(tenant)) = (&store.tenant_secrets, scope.tenant_name()) else {
+		return Err(unavailable());
+	};
+	let person =
+		crate::apps::identity::repositories::oauth_connections::owner_of_run(store, run).await?;
+	if person
+		.as_ref()
+		.is_some_and(|person| person.tenant != tenant.as_str())
+	{
+		return Err(aidash_application::Error::Forbidden);
+	}
+	service
+		.call_secret_for(
+			tenant.as_str(),
+			person.as_ref().map(|person| person.subject.as_str()),
+			name,
+			owner,
+			endpoint,
+			call,
+		)
+		.await
 }

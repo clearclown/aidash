@@ -3,6 +3,48 @@ use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
 use rstest::{fixture, rstest};
 use serde_json::Value;
 
+#[test]
+fn credential_refusals_keep_status_and_report_the_reason() {
+	use crate::error::CredentialReason;
+	for (error, status, reason) in [
+		(
+			Error::CredentialUnauthorized(CredentialReason::Expired),
+			401,
+			"expired",
+		),
+		(
+			Error::CredentialUnauthorized(CredentialReason::Revoked),
+			401,
+			"revoked",
+		),
+		(
+			Error::CredentialUnauthorized(CredentialReason::ParentEnded),
+			401,
+			"parent_ended",
+		),
+		(
+			Error::CredentialForbidden(CredentialReason::MappingDisabled),
+			403,
+			"mapping_disabled",
+		),
+		(
+			Error::from(aidash_application::Error::IdentityDisabled),
+			403,
+			"identity_disabled",
+		),
+		(
+			Error::AccountSuspended { epoch: 1 },
+			403,
+			"account_suspended",
+		),
+	] {
+		let response = error.http_response();
+		assert_eq!(response.status.as_u16(), status);
+		let body: Value = serde_json::from_slice(&response.body).unwrap();
+		assert_eq!(body["reason"], reason);
+	}
+}
+
 #[fixture]
 fn database_error() -> DatabaseError {
 	DatabaseError::new(DatabaseErrorKind::Query, "private database diagnostic")
@@ -56,6 +98,7 @@ fn persistence_constraints_keep_the_legacy_server_error_envelope(#[case] kind: D
 #[rstest]
 #[case(crate::semantic::remote::Failure::Pending, 503, "pending")]
 #[case(crate::semantic::remote::Failure::Unavailable, 503, "unavailable")]
+#[case(crate::semantic::remote::Failure::IndexRepair, 503, "unavailable")]
 #[case(crate::semantic::remote::Failure::Authority, 409, "authority")]
 #[case(crate::semantic::remote::Failure::Stale, 409, "stale")]
 #[case(
@@ -78,8 +121,11 @@ fn semantic_failures_preserve_status_and_retry_headers(
 			.headers
 			.get("x-aidash-semantic-cause")
 			.map(|value| value.to_str().unwrap()),
-		(reason == crate::semantic::remote::Failure::DurableMemoryBudget)
-			.then_some("durable_memory_budget")
+		match reason {
+			crate::semantic::remote::Failure::DurableMemoryBudget => Some("durable_memory_budget"),
+			crate::semantic::remote::Failure::IndexRepair => Some("index_repair"),
+			_ => None,
+		}
 	);
 	assert_eq!(response.headers.contains_key("retry-after"), status == 503);
 	let body: Value = serde_json::from_slice(&response.body).unwrap();
@@ -95,7 +141,7 @@ fn persisted_semantic_decode_errors_keep_the_internal_error_boundary(#[case] sou
 		aidash_domain::semantic::indexing::source(
 			&aidash_domain::semantic::indexing::IndexingEntry {
 				id: uuid::Uuid::nil(),
-				workspace_id: uuid::Uuid::nil(),
+				thread_id: uuid::Uuid::nil(),
 				source: serde_json::json!({"kind":"memory","private":"saved source diagnostic"}),
 				revision: 1,
 				point_id: uuid::Uuid::nil(),
@@ -106,7 +152,7 @@ fn persisted_semantic_decode_errors_keep_the_internal_error_boundary(#[case] sou
 		.unwrap_err()
 	} else {
 		aidash_domain::semantic::mutations::Index {
-			workspace_id: uuid::Uuid::nil(),
+			thread_id: uuid::Uuid::nil(),
 			tenant: "tenant".into(),
 			revision: 1,
 			spec: serde_json::json!({"private":"saved index diagnostic"}),
@@ -294,4 +340,100 @@ async fn a_real_pool_timeout_is_a_temporary_database_error() {
 		Error::from(application).http_response().status.as_u16(),
 		503
 	);
+}
+
+/// Only a connection failure starts a hold on lease recoveries (ADR 0123).
+#[rstest]
+#[case::connection_lost(DatabaseErrorKind::Query, Some("08006"), true)]
+#[case::shutting_down(DatabaseErrorKind::Query, Some("57P01"), true)]
+#[case::cannot_connect_now(DatabaseErrorKind::Query, Some("57P03"), true)]
+#[case::idle_session_lost(DatabaseErrorKind::Query, Some("57P05"), true)]
+#[case::pool_acquire_timeout(DatabaseErrorKind::Timeout, None, false)]
+#[case::refused(DatabaseErrorKind::Connection, None, true)]
+#[case::connection_limit(DatabaseErrorKind::Query, Some("53300"), false)]
+#[case::deadlock(DatabaseErrorKind::Query, Some("40P01"), false)]
+#[case::lock_wait(DatabaseErrorKind::Query, Some("55P03"), false)]
+#[case::statement_timeout(DatabaseErrorKind::Query, Some("57014"), false)]
+fn only_an_unreachable_database_holds_lease_recoveries(
+	#[case] kind: DatabaseErrorKind,
+	#[case] code: Option<&str>,
+	#[case] unreachable: bool,
+) {
+	// Arrange
+	let mut error = DatabaseError::new(kind, "private database diagnostic");
+	if let Some(code) = code {
+		error = error.with_code(code);
+	}
+	let error = Error::Framework(error.into());
+	let outage = crate::apps::execution::repositories::store::run_state::Outage::default();
+	// Act
+	outage.note(&error, 30);
+	// Assert
+	assert_eq!(error.is_database_unreachable(), unreachable);
+	assert_eq!(outage.holds_recoveries(30), unreachable);
+	assert!(!outage.holds_recoveries(0));
+}
+
+#[test]
+fn sqlx_pool_acquire_timeout_retries_without_holding_lease_recoveries() {
+	let wrapped = DatabaseError::new(DatabaseErrorKind::Timeout, "pool timed out")
+		.with_source(sqlx::Error::PoolTimedOut);
+	for error in [
+		Error::Database(sqlx::Error::PoolTimedOut),
+		Error::Framework(wrapped.into()),
+	] {
+		let outage = crate::apps::execution::repositories::store::run_state::Outage::default();
+		outage.note(&error, 30);
+		assert!(error.is_transient_database(), "{error:?}");
+		assert!(!outage.holds_recoveries(30), "{error:?}");
+	}
+}
+
+#[rstest]
+#[case::io(|| sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into()))]
+#[case::tls(|| sqlx::Error::Tls(std::io::Error::other("TLS handshake failed").into()))]
+#[case::protocol(|| sqlx::Error::Protocol("invalid frame".into()))]
+fn sqlx_transport_errors_hold_lease_recoveries(#[case] transport_error: fn() -> sqlx::Error) {
+	let source = transport_error();
+	let wrapped =
+		DatabaseError::new(DatabaseErrorKind::Connection, source.to_string()).with_source(source);
+	for error in [
+		Error::Database(transport_error()),
+		Error::Framework(wrapped.into()),
+	] {
+		let outage = crate::apps::execution::repositories::store::run_state::Outage::default();
+		outage.note(&error, 30);
+		assert!(outage.holds_recoveries(30), "{error:?}");
+	}
+}
+
+#[test]
+fn a_closed_pool_wrapped_as_a_framework_connection_error_does_not_hold_lease_recoveries() {
+	let error = DatabaseError::new(DatabaseErrorKind::Connection, "pool closed")
+		.with_source(sqlx::Error::PoolClosed);
+	let outage = crate::apps::execution::repositories::store::run_state::Outage::default();
+	outage.note(&Error::Framework(error.into()), 30);
+	assert!(!outage.holds_recoveries(30));
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_connection_failures_cannot_keep_holding_lease_recoveries() {
+	use std::time::Duration;
+	use tokio::time::advance;
+
+	let error = Error::Framework(DatabaseError::new(DatabaseErrorKind::Connection, "lost").into());
+	let outage = crate::apps::execution::repositories::store::run_state::Outage::default();
+	outage.note(&error, 30);
+	advance(Duration::from_secs(29)).await;
+	outage.note(&error, 30);
+	assert!(outage.holds_recoveries(30));
+
+	advance(Duration::from_secs(1)).await;
+	assert!(!outage.holds_recoveries(30));
+	outage.note(&error, 30);
+	assert!(!outage.holds_recoveries(30));
+
+	advance(Duration::from_secs(30)).await;
+	outage.note(&error, 30);
+	assert!(outage.holds_recoveries(30));
 }

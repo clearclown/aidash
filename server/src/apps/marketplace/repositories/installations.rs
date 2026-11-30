@@ -41,6 +41,9 @@ impl<Events: Send> InstallationRead for NativeDefinitions<'_, Events> {
 		&mut self,
 		id: &str,
 	) -> aidash_application::Result<Option<Installation>> {
+		if let Some(result) = self.access.state_installation(id) {
+			return result.map_err(Into::into);
+		}
 		let doc: Option<Value> = {
 			let query_bind_1 = &id;
 			crate::database::native::query_scalar(
@@ -179,9 +182,18 @@ impl StagingScope for NativeDefinitions<'_, &Store> {
 		installation: &Installation,
 		revision: &Revision,
 	) -> aidash_application::Result<()> {
-		persist_revision(&mut self.access.tx, installation, revision)
-			.await
-			.map_err(Into::into)
+		persist_revision(&mut self.access.tx, installation, revision).await?;
+		crate::apps::identity::repositories::catalog_carry::carry_best_effort(
+			&mut crate::apps::identity::repositories::catalog_carry::TenantCarry {
+				tenant: &self.access.identity.tenant,
+				tx: &mut self.access.tx,
+				snapshot: &mut self.access.snapshot,
+				deployment: &self.events.deployment,
+			},
+			&revision.entry,
+		)
+		.await?;
+		Ok(())
 	}
 	async fn insert_documents(
 		&mut self,

@@ -22,11 +22,11 @@ pub fn allows(
 	let decoded = crate::run_state::decode(raw.metadata.phase, raw.pending.clone()).ok();
 	let finalizing = decoded
 		.as_ref()
-		.and_then(|(state, _)| state.tool().ok())
-		.filter(|tool| tool.finalizing);
+		.and_then(|(state, recovery)| state.tool().ok().map(|tool| (tool, recovery)))
+		.filter(|(tool, _)| tool.finalizing);
 	let saved_failure = decoded.as_ref().and_then(|(state, _)| match state {
 		crate::RunState::Waiting(wait) => match wait.as_ref() {
-			crate::WaitingState::FailureDelivery { target, .. } => Some(target.task_status()),
+			crate::WaitingState::FailureDelivery { target, .. } => Some(*target),
 			_ => None,
 		},
 		_ => None,
@@ -35,7 +35,7 @@ pub fn allows(
 		RunPhase::Completed => Some(TaskStatus::Completed),
 		RunPhase::Failed => Some(TaskStatus::Failed),
 		RunPhase::Cancelled => Some(TaskStatus::Cancelled),
-		_ if saved_failure.is_some() => saved_failure,
+		_ if saved_failure.is_some() => saved_failure.map(|target| target.task_status()),
 		_ if raw.metadata.control == RunControl::Cancelled => Some(TaskStatus::Cancelled),
 		_ => None,
 	};
@@ -74,8 +74,24 @@ pub fn allows(
 				})
 		}
 		"run_message_terminal_transition" => {
+			let shape: &[&str] =
+				if let Some(reason) = saved_failure.and_then(|target| target.reason()) {
+					if data["reason"] != reason {
+						return false;
+					}
+					&[
+						"revision",
+						"status",
+						"run_id",
+						"keys",
+						"through_seq",
+						"reason",
+					]
+				} else {
+					&["revision", "status", "run_id", "keys", "through_seq"]
+				};
 			original_run
-				&& keys_only(&["revision", "status", "run_id", "keys", "through_seq"])
+				&& keys_only(shape)
 				&& terminal.is_some_and(|target| data["status"] == json!(target))
 				&& data["keys"] == json!([])
 				&& data["through_seq"].as_i64()
@@ -84,7 +100,7 @@ pub fn allows(
 		}
 		"run_message_complete" => {
 			original_run
-				&& finalizing.is_some_and(|tool| {
+				&& finalizing.is_some_and(|(tool, recovery)| {
 					// The saved continuation already chose which Tasks it abandons.
 					// Without any, the command keeps exactly its earlier shape.
 					let saved = &tool.abandoning;
@@ -102,7 +118,7 @@ pub fn allows(
 							== json!({
 								"kind":"text",
 								"name":result_name,
-								"content":crate::unassigned::answer_with_abandoned(&tool.response.text, saved)
+								"content":crate::unassigned::completion_answer(&tool.response.text, &recovery.early_abandoned_tasks, saved)
 							})
 				})
 		}
@@ -140,7 +156,7 @@ mod tests {
 		)
 		.unwrap();
 		let raw: RawRun = serde_json::from_value(json!({
-			"id":run,"task_id":Uuid::from_u128(2),"workspace_id":Uuid::from_u128(3),
+			"id":run,"task_id":Uuid::from_u128(2),"thread_id":Uuid::from_u128(3),
 			"node":"brave-otter-k3m9q2xa","home_node":"aidash://home/brave-otter-k3m9q2xa",
 			"agent_id":"producer","agent_version":"1","phase":"WAITING","control":"CANCELLED",
 			"step":3,"revision":7,"observed_input_seq":0,"ledger_worker_ready":true,"error":"saved failure",
@@ -191,7 +207,7 @@ mod tests {
 		}));
 		let pending = crate::run_state::encode(&state, &RecoveryState::default()).unwrap();
 		serde_json::from_value(json!({
-			"id":run,"task_id":Uuid::from_u128(2),"workspace_id":Uuid::from_u128(3),
+			"id":run,"task_id":Uuid::from_u128(2),"thread_id":Uuid::from_u128(3),
 			"node":"brave-otter-k3m9q2xa","home_node":"aidash://home/brave-otter-k3m9q2xa",
 			"agent_id":"producer","agent_version":"1","phase":"TOOL_CALL","control":"CANCELLED",
 			"step":3,"revision":7,"observed_input_seq":0,"ledger_worker_ready":true,"error":null,
@@ -219,6 +235,30 @@ mod tests {
 			data["abandon"] = json!(abandon);
 		}
 		data
+	}
+
+	#[test]
+	fn saved_completion_includes_early_abandonments() {
+		let mut raw = finalizing_run("Done.", vec![task(6)]);
+		let (state, mut recovery) =
+			crate::run_state::decode(raw.metadata.phase, raw.pending.clone()).unwrap();
+		recovery.early_abandoned_tasks = vec![task(5), task(6)];
+		raw.pending = crate::run_state::encode(&state, &recovery).unwrap();
+		let text = "Done.\n\nNobody was given these subtasks, so they were abandoned during this Run: \"Task 5\", \"Task 6\".";
+		assert!(allows(
+			&raw,
+			&[],
+			"result",
+			"run_message_complete",
+			&completion(text, Some(vec![Uuid::from_u128(6)]))
+		));
+		assert!(!allows(
+			&raw,
+			&[],
+			"result",
+			"run_message_complete",
+			&completion("Done.", Some(vec![Uuid::from_u128(6)]))
+		));
 	}
 
 	#[test]

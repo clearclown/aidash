@@ -133,7 +133,7 @@ impl Federation {
 		run: &Run,
 		target: TaskStatus,
 	) -> Result<Task> {
-		self.transition_terminal_metadata(&run.metadata(), target, None)
+		self.transition_terminal_metadata(&run.metadata(), target, None, None)
 			.await
 	}
 	pub async fn require_terminal_safe_delivery(&self, run: &Run) -> Result<()> {
@@ -354,6 +354,11 @@ pub struct Home {
 	included_input_seq: i64,
 	execution: Option<Run>,
 	pub(crate) authority: Option<crate::authorization::execution::WorkerAuthority>,
+	/// The authority a Run executing for another Home holds on this Node (ADR 0139): its mapped
+	/// subject within the Remote Grant. It acts only on this Node's own tables, so core tools and
+	/// Subnodes use it; every call that would act on the Home's Thread still goes to the Home
+	/// as a command, so it never fills `authority`.
+	pub(crate) receiver: Option<crate::authorization::execution::WorkerAuthority>,
 }
 
 impl Home {
@@ -368,6 +373,26 @@ impl Home {
 	pub async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
 		let scope = self.tenancy().await?;
 		if self.local() {
+			// A member of a remote Run's Subnode cannot ask the Home's person, and asking a
+			// person of this Tenant instead would put the question to the wrong one.
+			let remote_member = self
+				.federation
+				.store
+				.pool
+				.atomic(&scope, async |tx| {
+					crate::apps::execution::repositories::operations::remote_tools::is_remote_member(
+						tx,
+						self.run.id,
+					)
+					.await
+				})
+				.await?;
+			if remote_member {
+				return Err(Error::Refused(
+					"a Subnode member of a Run started by a Remote Grant cannot ask a person"
+						.into(),
+				));
+			}
 			let run = self.execution.as_ref().ok_or(Error::Forbidden)?;
 			self.federation
 				.store
@@ -438,6 +463,7 @@ impl Home {
 			run: run.metadata(),
 			execution: Some(run),
 			authority: None,
+			receiver: None,
 		}
 	}
 	pub(crate) fn with_authority(
@@ -447,20 +473,43 @@ impl Home {
 		self.authority = authority;
 		self
 	}
+	/// Carry the receiving Node's authority of a Run executing for another Home.
+	pub(crate) fn with_receiver_authority(
+		mut self,
+		receiver: Option<crate::authorization::execution::WorkerAuthority>,
+	) -> Self {
+		self.receiver = receiver;
+		self
+	}
+	/// The authority core tools and Subnode operations run under: the local Run's own, or the
+	/// receiver authority of a Run executing for another Home.
+	pub(crate) fn tool_authority(
+		&self,
+	) -> Option<&crate::authorization::execution::WorkerAuthority> {
+		self.authority.as_ref().or(self.receiver.as_ref())
+	}
 	pub async fn discover(&self, search: &Search) -> Result<Discovery> {
-		if crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
-			.await?
-			.is_some()
-		{
-			return Err(Error::Invalid(
-				"a Run started by a Remote Grant is limited to one hop and cannot discover agents"
-					.into(),
-			));
-		}
 		let Some(authority) = &self.authority else {
 			return Err(Error::Forbidden);
 		};
 		authority.discover(&self.federation, search).await
+	}
+	/// Discovery as a model sees it. A Run started by a Remote Grant discovers
+	/// through its Home, the Node every Task it hands on is granted from
+	/// (#654, ADR 0109); only cards come back.
+	pub async fn discover_cards(
+		&self,
+		search: &Search,
+	) -> Result<aidash_domain::federation::DiscoveryCards> {
+		if crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
+			.await?
+			.is_some()
+		{
+			return self.command("discover", json!({"search": search})).await;
+		}
+		Ok(aidash_domain::federation::DiscoveryCards::from(
+			&self.discover(search).await?,
+		))
 	}
 	pub fn owner(&self) -> String {
 		self.run
@@ -472,7 +521,7 @@ impl Home {
 	}
 	/// The Node at which this remote Run executes, as the Home's callbacks are
 	/// sent from it. A callback acts as the Node and names no subject.
-	async fn admitted_sender(&self, operation: &str, data: &Value) -> Result<Sender> {
+	pub(crate) async fn admitted_sender(&self, operation: &str, data: &Value) -> Result<Sender> {
 		let scope = self.tenancy().await?;
 		let tenant = scope.tenant_name().ok_or(Error::Forbidden)?.clone();
 		let node: String = self
@@ -607,7 +656,7 @@ impl Home {
 	) -> Result<Option<T>> {
 		self.command(op, data).await.map(Some)
 	}
-	pub async fn snapshot(&self) -> Result<WorkspaceSnapshot> {
+	pub async fn snapshot(&self) -> Result<ThreadSnapshot> {
 		let scope = self.tenancy().await?;
 		if crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
 			.await?
@@ -616,19 +665,20 @@ impl Home {
 			return self.command("snapshot", json!({})).await;
 		}
 		if let Some(authority) = &self.authority {
-			authority.snapshot(self.run.workspace_id).await
+			authority.snapshot(self.run.thread_id).await
 		} else if self.local() {
 			self.federation
 				.store
-				.snapshot(&scope, self.run.workspace_id)
+				.snapshot(&scope, self.run.thread_id)
 				.await
 		} else {
-			let mut snapshot = WorkspaceSnapshot {
-				workspace: self.command("snapshot_workspace", json!({})).await?,
+			let mut snapshot = ThreadSnapshot {
+				thread: self.command("snapshot_thread", json!({})).await?,
 				tasks: self.snapshot_collection("tasks").await?,
 				artifacts: self.snapshot_collection("artifacts").await?,
 				events: self.snapshot_collection("events").await?,
 				messages: self.snapshot_collection("messages").await?,
+				unconfirmed: vec![],
 			};
 			snapshot
 				.tasks
@@ -643,22 +693,41 @@ impl Home {
 			Ok(snapshot)
 		}
 	}
+	/// The Thread view the model's observe tool reads: every event.
 	pub async fn observation(&self, offset: usize, limit: usize) -> Result<Value> {
+		self.observe(offset, limit, None).await
+	}
+	/// The Thread view a Run's step pins as evidence. It leaves out the
+	/// Run's own events, which its history already holds and which every step
+	/// renews, so the evidence and its page counts stay put (#942).
+	pub async fn step_observation(&self, offset: usize, limit: usize) -> Result<Value> {
+		self.observe(offset, limit, Some(self.run.id)).await
+	}
+	async fn observe(
+		&self,
+		offset: usize,
+		limit: usize,
+		exclude_run: Option<Uuid>,
+	) -> Result<Value> {
 		if let Some(authority) = &self.authority {
 			return authority
-				.workspace_observation(self.run.workspace_id, offset, limit)
+				.workspace_observation(self.run.thread_id, offset, limit, exclude_run)
 				.await;
 		}
 		if !self.local() {
 			let limit = limit.clamp(1, aidash_domain::context::observation::MAX_LIMIT);
-			return self
-				.command(
-					"workspace_observation",
-					json!({"offset":offset,"limit":limit}),
-				)
-				.await;
+			// The home Node knows this Run by the same id (`admission_id`).
+			// An older home Node ignores the key and returns every event.
+			let mut data = json!({"offset":offset,"limit":limit});
+			if let Some(run) = exclude_run {
+				data["exclude_run"] = json!(run);
+			}
+			return self.command("workspace_observation", data).await;
 		}
-		let snapshot = self.snapshot().await?;
+		let mut snapshot = self.snapshot().await?;
+		if let Some(run) = exclude_run {
+			aidash_domain::context::observation::without_run_events(&mut snapshot, run);
+		}
 		Ok(crate::context::observation::project(
 			&snapshot, offset, limit,
 		))
@@ -674,7 +743,7 @@ impl Home {
 	{
 		if let Some(authority) = &self.authority {
 			return authority
-				.workspace_observation_fitted(self.run.workspace_id, offset, limit, fits)
+				.workspace_observation_fitted(self.run.thread_id, offset, limit, fits)
 				.await;
 		}
 		if !self.local() {
@@ -709,23 +778,34 @@ impl Home {
 		if let Some(authority) = &self.authority {
 			let id = id
 				.parse::<Uuid>()
-				.map_err(|_| Error::Invalid("invalid workspace record id".into()))?;
-			return authority
-				.workspace_record(self.run.workspace_id, kind, id)
-				.await;
+				.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
+			return authority.thread_record(self.run.thread_id, kind, id).await;
 		}
 		if self.local() {
 			let id = id
 				.parse::<Uuid>()
-				.map_err(|_| Error::Invalid("invalid workspace record id".into()))?;
+				.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
 			return self
 				.federation
 				.store
-				.workspace_record(&scope, self.run.workspace_id, kind, id)
+				.thread_record(&scope, self.run.thread_id, kind, id)
 				.await;
 		}
-		self.command("workspace_record", json!({"kind":kind,"id":id}))
+		self.command("thread_record", json!({"kind":kind,"id":id}))
 			.await
+	}
+	/// Model calls get a corrective message for missing records. Run-wide reads
+	/// use `read_record`, where the same miss is a visibility failure.
+	pub(crate) async fn read_tool_record(&self, kind: &str, id: &str) -> Result<Value> {
+		if let Some(authority) = &self.authority {
+			let id = id
+				.parse::<Uuid>()
+				.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
+			return authority
+				.tool_thread_record(self.run.thread_id, kind, id)
+				.await;
+		}
+		self.read_record(kind, id).await
 	}
 	pub async fn read_record_chunk(
 		&self,
@@ -734,13 +814,18 @@ impl Home {
 		offset: usize,
 		max_chars: usize,
 	) -> Result<Value> {
+		let id = id
+			.parse::<Uuid>()
+			.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
+		if kind == "thread" && id != self.run.thread_id && self.tool_authority().is_some() {
+			return self
+				.read_subnode_record_chunk(id, kind, &id.to_string(), offset, max_chars)
+				.await;
+		}
 		let scope = self.tenancy().await?;
 		if let Some(authority) = &self.authority {
-			let id = id
-				.parse::<Uuid>()
-				.map_err(|_| Error::Invalid("invalid workspace record id".into()))?;
 			let record = authority
-				.workspace_record(self.run.workspace_id, kind, id)
+				.tool_thread_record(self.run.thread_id, kind, id)
 				.await?;
 			return crate::context::observation::chunk_record(
 				record,
@@ -751,13 +836,10 @@ impl Home {
 			);
 		}
 		if self.local() {
-			let id = id
-				.parse::<Uuid>()
-				.map_err(|_| Error::Invalid("invalid workspace record id".into()))?;
 			let record = self
 				.federation
 				.store
-				.workspace_record(&scope, self.run.workspace_id, kind, id)
+				.thread_record(&scope, self.run.thread_id, kind, id)
 				.await?;
 			return crate::context::observation::chunk_record(
 				record,
@@ -767,18 +849,15 @@ impl Home {
 				max_chars,
 			);
 		}
-		let id = id
-			.parse::<Uuid>()
-			.map_err(|_| Error::Invalid("invalid workspace record id".into()))?;
 		self.command(
-			"workspace_record_chunk",
+			"thread_record_chunk",
 			json!({"kind":kind,"id":id,"offset":offset,"max_chars":max_chars.min(16000)}),
 		)
 		.await
 	}
 	pub(crate) async fn read_subnode_record_chunk(
 		&self,
-		workspace: Uuid,
+		thread: Uuid,
 		kind: &str,
 		id: &str,
 		offset: usize,
@@ -786,10 +865,11 @@ impl Home {
 	) -> Result<Value> {
 		let id = id
 			.parse::<Uuid>()
-			.map_err(|_| Error::Invalid("invalid workspace record id".into()))?;
-		let authority = self.authority.as_ref().ok_or(Error::Forbidden)?;
+			.map_err(|_| Error::Invalid("invalid thread record id".into()))?;
+		// The creating Run, remote or not, reads its own Subnode's Thread on this Node.
+		let authority = self.tool_authority().ok_or(Error::Forbidden)?;
 		let record = authority
-			.subnode_workspace_record(self.execution_run()?, workspace, kind, id)
+			.subnode_thread_record(self.execution_run()?, thread, kind, id)
 			.await?;
 		crate::context::observation::chunk_record(record, kind, &id.to_string(), offset, max_chars)
 	}
@@ -797,17 +877,17 @@ impl Home {
 		let scope = self.tenancy().await?;
 		if let Some(authority) = &self.authority {
 			return authority
-				.workspace_child_summary(self.run.workspace_id, parent)
+				.thread_child_summary(self.run.thread_id, parent)
 				.await;
 		}
 		if self.local() {
 			return self
 				.federation
 				.store
-				.child_task_summary(&scope, self.run.workspace_id, parent)
+				.child_task_summary(&scope, self.run.thread_id, parent)
 				.await;
 		}
-		self.command("workspace_children", json!({"parent_id":parent}))
+		self.command("thread_children", json!({"parent_id":parent}))
 			.await
 	}
 	async fn snapshot_collection<T: DeserializeOwned>(&self, collection: &str) -> Result<Vec<T>> {
@@ -882,6 +962,15 @@ impl Home {
 		}
 	}
 	pub async fn transition_terminal(&self, next: TaskStatus, through_seq: i64) -> Result<Task> {
+		self.transition_terminal_with_reason(next, through_seq, None)
+			.await
+	}
+	pub(crate) async fn transition_terminal_with_reason(
+		&self,
+		next: TaskStatus,
+		through_seq: i64,
+		reason: Option<&str>,
+	) -> Result<Task> {
 		let scope = self.tenancy().await?;
 		let task = self.task().await?;
 		if self.local() {
@@ -891,17 +980,18 @@ impl Home {
 				.transition(&scope, task.id, task.revision, &self.owner(), next)
 				.await;
 		}
+		let mut data = json!({
+			"revision":task.revision,
+			"status":next,
+			"run_id":self.run.id,
+			"keys":[],
+			"through_seq":through_seq
+		});
+		if let Some(reason) = reason {
+			data["reason"] = json!(reason);
+		}
 		if let Some(task) = self
-			.optional_command(
-				"run_message_terminal_transition",
-				json!({
-					"revision":task.revision,
-					"status":next,
-					"run_id":self.run.id,
-					"keys":[],
-					"through_seq":through_seq
-				}),
-			)
+			.optional_command("run_message_terminal_transition", data)
 			.await?
 		{
 			return Ok(task);
@@ -942,7 +1032,7 @@ impl Home {
 		}
 	}
 	/// Abandon Unassigned children of the Run's Task without completing it.
-	pub async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<()> {
+	pub async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
 		if parent != self.run.task_id {
 			return Err(Error::Forbidden);
 		}
@@ -959,9 +1049,10 @@ impl Home {
 				self.run.id,
 				aidash_domain::registry::rules::digest(&json!(ids))
 			);
-			self.command::<Value>("run_abandon_unassigned", json!({"key":key,"abandon":ids}))
+			let result = self
+				.command::<Value>("run_abandon_unassigned", json!({"key":key,"abandon":ids}))
 				.await?;
-			Ok(())
+			Ok(serde_json::from_value(result["abandoned"].clone())?)
 		}
 	}
 	pub async fn artifact(&self, key: &str, artifact: &ArtifactInput) -> Result<Artifact> {
@@ -988,6 +1079,7 @@ impl Home {
 		task: Uuid,
 		policy: &str,
 		reason: &str,
+		draft: Option<&aidash_domain::generation::policy::Draft>,
 	) -> Result<crate::generation::Assignment> {
 		let authority = self.authority.as_ref().ok_or(Error::Forbidden)?;
 		authority
@@ -997,6 +1089,7 @@ impl Home {
 				task,
 				policy,
 				reason,
+				draft,
 			)
 			.await
 	}
@@ -1005,7 +1098,9 @@ impl Home {
 		key: &str,
 		command: &aidash_application::subnodes::Command,
 	) -> Result<Value> {
-		let authority = self.authority.as_ref().ok_or(Error::Forbidden)?;
+		// The Subnode, its Thread and its members live on this Node, so a remote creator acts
+		// under its receiver authority, never the Home's (ADR 0110, ADR 0139).
+		let authority = self.tool_authority().ok_or(Error::Forbidden)?;
 		authority
 			.subnode_command(&self.federation, self.execution_run()?, key, command)
 			.await
@@ -1015,7 +1110,7 @@ impl Home {
 		key: &str,
 		input: &aidash_application::subnodes::Create,
 	) -> Result<aidash_domain::subnodes::Subnode> {
-		let authority = self.authority.as_ref().ok_or(Error::Forbidden)?;
+		let authority = self.tool_authority().ok_or(Error::Forbidden)?;
 		authority
 			.create_subnode(&self.federation, self.execution_run()?, key, input)
 			.await
@@ -1030,13 +1125,7 @@ impl Home {
 		if self.local() {
 			self.federation
 				.store
-				.create_task(
-					&scope,
-					self.run.workspace_id,
-					input,
-					&self.owner(),
-					Some(key),
-				)
+				.create_task(&scope, self.run.thread_id, input, &self.owner(), Some(key))
 				.await
 		} else {
 			self.command("create_task", json!({"key":key,"task":input}))
@@ -1062,15 +1151,8 @@ impl Home {
 		node: &str,
 		agent: &EntityRef,
 	) -> Result<Delegation> {
-		if crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
-			.await?
-			.is_some()
-		{
-			return Err(Error::Invalid(
-				"a Run started by a Remote Grant is limited to one hop and cannot delegate tasks"
-					.into(),
-			));
-		}
+		// A Run started by a Remote Grant has no local authority: its Home owns
+		// the Task and hands it on, to its own Node or to any other (#654).
 		let _scope = self.tenancy().await?;
 		if let Some(authority) = &self.authority {
 			return authority
@@ -1188,7 +1270,7 @@ impl Home {
 		if self.local() {
 			self.federation
 				.store
-				.message(&scope, self.run.workspace_id, "human", content, Some(key))
+				.message(&scope, self.run.thread_id, "human", content, Some(key))
 				.await
 		} else {
 			self.command::<Value>("human_message", json!({"key":key,"content":content}))
@@ -1271,7 +1353,7 @@ impl Injectable for Federation {
 }
 
 pub use crate::apps::federation::remote::serializers::runtime::{
-	Delegation, DiscoveredAgent, Discovery, Offer,
+	Delegation, DiscoveredAgent, Discovery,
 };
 
 impl Federation {
@@ -1280,11 +1362,13 @@ impl Federation {
 		run: &RunMetadata,
 		target: TaskStatus,
 		authority: Option<crate::authorization::execution::WorkerAuthority>,
+		reason: Option<&str>,
 	) -> Result<Task> {
 		let scope = self.store.run_tenancy(run.id).await?;
 		let through_seq = self.store.run_input_high_watermark(&scope, run.id).await?;
 		let home = Home::for_delivery(self.clone(), run.clone()).with_authority(authority);
-		home.transition_terminal(target, through_seq).await
+		home.transition_terminal_with_reason(target, through_seq, reason)
+			.await
 	}
 }
 
@@ -1306,6 +1390,7 @@ impl Home {
 			run,
 			execution: None,
 			authority: None,
+			receiver: None,
 		}
 	}
 }

@@ -159,6 +159,7 @@ async fn worker_mint_and_broker_audit_are_correlated_and_never_log_secrets() {
 			fingerprint: "fixture".into(),
 			last4: "test".into(),
 			key_digest: None,
+			key_origin: Default::default(),
 			state: State::Active,
 			created_at: chrono::Utc::now(),
 			rotated_at: None,
@@ -166,10 +167,12 @@ async fn worker_mint_and_broker_audit_are_correlated_and_never_log_secrets() {
 			revision: 1,
 		},
 	};
+	// A new Tenant's level: one token for the call, with no ZDR list to read.
 	let context = Context {
 		tenant: "tenant-a".into(),
 		run: Some(Uuid::now_v7()),
 		provider_credential_id: Some(id),
+		data_protection: aidash_domain::data_protection::DataProtection::default(),
 		..Default::default()
 	};
 	let provider = aidash_integrations::inference::provider(
@@ -187,14 +190,15 @@ async fn worker_mint_and_broker_audit_are_correlated_and_never_log_secrets() {
 			reasoning_effort: None,
 			context_window: 32768,
 			max_output_tokens: Some(10),
+			provider_max_output_tokens: None,
 			modalities: vec!["text".into()],
 			media_routes: vec![],
 			cost: json!({}),
-			projection_versions: vec![],
 			cache_mode: None,
 			request_estimator: None,
 			provider_route: None,
 			estimate_diagnostics: None,
+			reasoning_passback: None,
 		},
 		Arc::new(access),
 		context,

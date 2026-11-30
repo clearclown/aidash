@@ -44,6 +44,8 @@ pub struct DashboardExecutionOrigin {
 	pub suspension_epoch: Option<i64>,
 	#[field(null = true)]
 	pub source_disable_epoch: Option<i64>,
+	#[field(field_type = "text", null = true)]
+	pub suspension_resume_refusal: Option<String>,
 }
 
 impl DashboardExecutionOrigin {
@@ -112,7 +114,7 @@ impl DashboardExecutionOrigin {
 		// PAUSED, and its stale Run revision cannot overwrite this stop.
 		Run::worker_context(db).await?;
 		let update = Query::update()
-			.table(Alias::new("runs"))
+			.table(Alias::new("task_executions"))
 			.value(Alias::new("control"), "PAUSED")
 			.value(Alias::new("error"), "external identity disabled")
 			.value_expr(
@@ -180,6 +182,7 @@ impl DashboardExecutionOrigin {
 					.account_id(account_id)
 					.suspension_epoch(suspension_epoch)
 					.source_disable_epoch(source_disable_epoch)
+					.suspension_resume_refusal(None)
 					.finish(),
 				true,
 			)));
@@ -236,6 +239,7 @@ impl DashboardExecutionOrigin {
 				.account_id(None)
 				.suspension_epoch(None)
 				.source_disable_epoch(None)
+				.suspension_resume_refusal(None)
 				.finish(),
 			false,
 		)))
@@ -246,6 +250,7 @@ impl DashboardExecutionOrigin {
 		db: &mut dyn TransactionExecutor,
 		run: Uuid,
 		policy: Option<&aidash_application::ports::authorization::dashboard::AccountPolicy>,
+		recheck: aidash_application::ports::accounts::Recheck,
 	) -> Result<()> {
 		let Some(authority) = policy.and_then(|policy| policy.authority.as_ref()) else {
 			return Ok(());
@@ -263,15 +268,21 @@ impl DashboardExecutionOrigin {
 			.map(u64::try_from)
 			.transpose()
 			.map_err(|_| crate::Error::Forbidden)?;
-		authority
-			.validate_bound_origin(&aidash_domain::accounts::DurableOrigin {
-				identity_id: origin.identity_id(),
-				account_id: origin.account_id,
-				suspension_epoch: epoch,
-				source_disable_epoch: source_epoch,
-			})
-			.await
-			.map_err(Into::into)
+		let binding = aidash_domain::accounts::DurableOrigin {
+			identity_id: origin.identity_id(),
+			account_id: origin.account_id,
+			suspension_epoch: epoch,
+			source_disable_epoch: source_epoch,
+		};
+		match recheck {
+			aidash_application::ports::accounts::Recheck::Online => {
+				authority.validate_bound_origin(&binding).await
+			}
+			aidash_application::ports::accounts::Recheck::WithinT => {
+				authority.validate_bound_origin_within_t(&binding).await
+			}
+		}
+		.map_err(Into::into)
 	}
 
 	pub(crate) async fn renew_manual(
@@ -361,7 +372,10 @@ impl DashboardExecutionOrigin {
 			.filter(Self::field_identity_id().eq(identity))
 			.filter_in_subquery("run_id", |runs: QuerySet<Run>| {
 				runs.filter(Run::field_control().eq(RunControl::Paused))
-					.filter(Run::field_error().eq(Some("identity status unavailable".to_owned())))
+					.filter(Run::field_error().is_in([
+						Some("identity status unavailable".to_owned()),
+						Some("account_suspended".to_owned()),
+					]))
 					.values(&["id"])
 			})?
 			.all_with_db(db)
@@ -369,6 +383,111 @@ impl DashboardExecutionOrigin {
 			.into_iter()
 			.map(|row| row.run_id())
 			.collect())
+	}
+
+	/// Whether the authority would let [`Self::rebind_suspended`] rebind `run` to
+	/// `epoch` now, without writing anything. The refresh pass asks it before the
+	/// owner's permission recheck, so a Run whose epoch the administrator did not
+	/// authorize is not rechecked on every pass.
+	pub(crate) async fn suspension_resumable(
+		db: &mut dyn TransactionExecutor,
+		run: Uuid,
+		epoch: u64,
+		policy: Option<&aidash_application::ports::authorization::dashboard::AccountPolicy>,
+	) -> Result<bool> {
+		Ok(Self::resumed_origin(db, run, epoch, policy)
+			.await?
+			.is_some())
+	}
+
+	/// Claim the audit of a changed automatic resume refusal. The caller holds
+	/// the paused Run and commits this change with the authorization decisions.
+	pub(crate) async fn record_suspension_resume_refusal(
+		db: &mut dyn TransactionExecutor,
+		run: Uuid,
+		refusal: &str,
+	) -> Result<bool> {
+		let column = "suspension_resume_refusal";
+		let query = Query::update()
+			.table(Alias::new("dashboard_execution_origins"))
+			.value(Alias::new(column), refusal)
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.cond_where(
+				reinhardt::query::Condition::any()
+					.add(Expr::col(column).is_null())
+					.add(Expr::col(column).ne(refusal)),
+			)
+			.to_string(PostgresQueryBuilder);
+		Ok(crate::database::native::query(&query)
+			.execute(db)
+			.await?
+			.rows_affected()
+			> 0)
+	}
+
+	/// Called only while the paused Run is locked and its original local authority
+	/// is held. The authority validates the administrator's exact epoch choice.
+	pub(crate) async fn rebind_suspended(
+		db: &mut dyn TransactionExecutor,
+		run: Uuid,
+		epoch: u64,
+		policy: Option<&aidash_application::ports::authorization::dashboard::AccountPolicy>,
+	) -> Result<bool> {
+		let Some(fresh) = Self::resumed_origin(db, run, epoch, policy).await? else {
+			return Ok(false);
+		};
+		let suspension_epoch = fresh
+			.suspension_epoch
+			.map(i64::try_from)
+			.transpose()
+			.map_err(|_| crate::Error::Forbidden)?;
+		let source_epoch = fresh
+			.source_disable_epoch
+			.map(i64::try_from)
+			.transpose()
+			.map_err(|_| crate::Error::Forbidden)?;
+		let query = Query::update()
+			.table(Alias::new("dashboard_execution_origins"))
+			.value(Alias::new("account_id"), fresh.account_id)
+			.value(Alias::new("suspension_epoch"), suspension_epoch)
+			.value(Alias::new("source_disable_epoch"), source_epoch)
+			.value(Alias::new("suspension_resume_refusal"), None::<String>)
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.to_string(PostgresQueryBuilder);
+		crate::database::native::query(&query).execute(db).await?;
+		Ok(true)
+	}
+
+	async fn resumed_origin(
+		db: &mut dyn TransactionExecutor,
+		run: Uuid,
+		epoch: u64,
+		policy: Option<&aidash_application::ports::authorization::dashboard::AccountPolicy>,
+	) -> Result<Option<aidash_domain::accounts::DurableOrigin>> {
+		let Some(authority) = policy.and_then(|p| p.authority.as_ref()) else {
+			return Ok(None);
+		};
+		let Some((origin, true)) = Self::saved_or_legacy(db, run).await? else {
+			return Ok(None);
+		};
+		let bound = aidash_domain::accounts::DurableOrigin {
+			identity_id: origin.identity_id(),
+			account_id: origin.account_id,
+			suspension_epoch: origin
+				.suspension_epoch
+				.map(u64::try_from)
+				.transpose()
+				.map_err(|_| crate::Error::Forbidden)?,
+			source_disable_epoch: origin
+				.source_disable_epoch
+				.map(u64::try_from)
+				.transpose()
+				.map_err(|_| crate::Error::Forbidden)?,
+		};
+		authority
+			.resume_suspended_origin(&bound, epoch)
+			.await
+			.map_err(Into::into)
 	}
 
 	pub(crate) async fn original_subject<E: OrmExecutor>(

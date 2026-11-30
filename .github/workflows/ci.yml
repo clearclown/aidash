@@ -15,6 +15,9 @@ concurrency:
 env:
   RUSTC_WRAPPER: ""
   CARGO_TERM_COLOR: always
+  # Retry crates.io downloads and avoid HTTP/2 framing errors on runners (#878).
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
 jobs:
   scope:
     name: CI scope and release verification
@@ -47,6 +50,20 @@ jobs:
           DEVELOP_BRANCH: ${{ fromJSON(vars.AIDASH_GCP_CONFIG || '{}').develop_branch }}
           RELEASE_APP_BOT_LOGIN: ${{ fromJSON(vars.AIDASH_GCP_CONFIG || '{}').release_app_bot_login }}
         run: python3 enterprise/infra/gcp/control/releases.py verify-ci
+      # Every other job waits for this one, so these seconds-long checks stop a
+      # broken change before the heavy jobs start (#1200). Keep this job within
+      # 3 minutes; a slower check belongs at the end of the Trunk job.
+      - name: Check out the change for the static checks
+        if: steps.scope.outputs.mode == 'full'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the static checks
+        if: steps.scope.outputs.mode == 'full'
+        run: python3 -m unittest scripts/test_static_checks.py
+      - name: Check migrations, crate boundaries and file rules without a build or database
+        if: steps.scope.outputs.mode == 'full'
+        run: python3 scripts/static_checks.py all
   gcp-infrastructure:
     name: GCP infrastructure
     needs: scope
@@ -126,7 +143,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev
       - name: Check each Cargo workspace once with warnings denied
-        run: cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
+        run: |
+          # Bound compiler concurrency where the server library and test targets overlap.
+          if [[ '${{ matrix.workspace }}' == backend ]]; then
+            export CARGO_BUILD_JOBS=2
+          fi
+          cargo clippy --locked --manifest-path '${{ matrix.directory }}/Cargo.toml' --workspace --all-targets ${{ matrix.features }} -- -D warnings
   collaboration-ui:
     name: Collaboration browser tests
     needs: scope
@@ -165,9 +187,11 @@ jobs:
     needs: scope
     if: needs.scope.outputs.mode == 'full'
     runs-on: ubuntu-latest
-    # The slowest of 400 successful shards took 47 min (2026-10-17). A hang that
-    # no test bound catches then fails here instead of at the 6 h limit (#320).
-    timeout-minutes: 120
+    # A hang that no test bound catches fails here instead of at the 6 h limit
+    # (#320). The slowest successful shard took 47 min on 2026-10-17, but green
+    # identity shards took 110–119 min on 2026-11-17, and slower runners were
+    # cancelled at 120 while their tests still passed (#1003).
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -496,6 +520,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s scripts -p test_transaction_cluster_acceptance.py
+      - run: python3 -m unittest discover -s scripts -p test_oidc_fixture.py
       - run: python3 -m unittest discover -s scripts -p test_core_capability_evidence.py
       - run: python3 -m unittest discover -s scripts -p test_golden_path.py
       - run: python3 -m unittest discover -s scripts -p test_local_k8s_credentials.py
@@ -506,14 +531,16 @@ jobs:
       # Matched projection campaign import, statistical gates and shared limits (#181).
       - run: python3 -m unittest discover -s scripts -p 'test_projection_*.py'
       - run: python3 -m unittest discover -s scripts -p test_evaluate_native_memory.py
-      - run: python3 -m unittest discover -s runner -p 'test_*.py'
+      # Runner contracts include both unittest classes and pytest fixture tests.
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install pytest==8.3.5
+      - run: python3 -m pytest -q runner
       # Chart invariants render through Helm and parse the manifests with PyYAML.
       - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
         with:
           version: v4.1.4
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.12"
       - run: python3 -m pip install PyYAML==6.0.3
       - run: python3 -m unittest discover -s scripts -p test_local_activation.py
       - run: python3 -m unittest discover -s scripts -p test_helm_execution.py
@@ -664,9 +691,9 @@ jobs:
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
           shared-key: production-http
-      - name: Validate every route, scenario and sanitized evidence requirement
+      - name: Render and validate every route, scenario and sanitized evidence requirement
         run: |
-          python3 scripts/bruno_contracts.py --check
+          python3 scripts/bruno_contracts.py
           python3 scripts/test_bruno_contracts.py
       - name: Start real PostgreSQL and JetStream fixtures
         run: docker compose up --build -d --wait postgres nats

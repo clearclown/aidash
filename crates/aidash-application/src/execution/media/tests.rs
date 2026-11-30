@@ -1,11 +1,12 @@
 use super::*;
 use crate::ports::execution::media::MediaAttachment;
-use aidash_domain::media::{ModelMedia, PageImageSelection};
+use aidash_domain::media::ModelMedia;
 use aidash_domain::model::MediaRouteEvidence;
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use rstest::{fixture, rstest};
 use serde_json::Value;
+use serde_json::json;
 use std::collections::BTreeMap;
 fn id(value: u128) -> Uuid {
 	Uuid::from_u128(value)
@@ -54,14 +55,15 @@ fn model() -> ModelConfig {
 		reasoning_effort: None,
 		context_window: 128000,
 		max_output_tokens: Some(8192),
+		provider_max_output_tokens: None,
 		modalities: vec!["text".into(), "image".into(), "audio".into()],
 		media_routes: vec![routes(vec!["image/png".into(), "mp3".into()])],
 		provider_route: None,
 		cost: json!({}),
-		projection_versions: vec![],
 		cache_mode: None,
 		request_estimator: None,
 		estimate_diagnostics: None,
+		reasoning_passback: None,
 	}
 }
 
@@ -146,12 +148,8 @@ fn scope() -> Scope {
 }
 #[async_trait]
 impl MediaAttachments for Scope {
-	async fn attachments(
-		&mut self,
-		workspace: Uuid,
-		message: Uuid,
-	) -> Result<Vec<MediaAttachment>> {
-		assert_eq!(workspace, id(10));
+	async fn attachments(&mut self, thread: Uuid, message: Uuid) -> Result<Vec<MediaAttachment>> {
+		assert_eq!(thread, id(10));
 		self.calls.push(("attachments", message));
 		if self.fail == Some(message) {
 			return Err(Error::Port(Box::new(std::io::Error::other(
@@ -162,7 +160,7 @@ impl MediaAttachments for Scope {
 	}
 	async fn wav_rendition(
 		&mut self,
-		_workspace: Uuid,
+		_thread: Uuid,
 		attachment: &MediaAttachment,
 	) -> Result<Vec<u8>> {
 		self.calls.push(("wav", attachment.id));
@@ -175,8 +173,8 @@ impl MediaAttachments for Scope {
 }
 #[async_trait]
 impl AuthorizedMediaScope for Scope {
-	async fn authorize_message(&mut self, workspace: Uuid, message: Uuid) -> Result<()> {
-		assert_eq!(workspace, id(10));
+	async fn authorize_message(&mut self, thread: Uuid, message: Uuid) -> Result<()> {
+		assert_eq!(thread, id(10));
 		self.calls.push(("authorize", message));
 		if self.denied == Some(message) {
 			Err(Error::Forbidden)
@@ -207,7 +205,6 @@ async fn selected_messages_are_all_authorized_before_ordered_attachment_bytes(
 		id(10),
 		&[(7, id(1), 128000), (9, id(2), 128000)],
 		&model,
-		Default::default(),
 	)
 	.await
 	.unwrap();
@@ -247,7 +244,6 @@ async fn later_message_denial_prevents_reading_any_attachment_bytes(
 			id(10),
 			&[(7, id(1), 128000), (9, id(2), 128000)],
 			&model,
-			Default::default()
 		)
 		.await,
 		Err(Error::Forbidden)
@@ -260,9 +256,7 @@ async fn later_message_denial_prevents_reading_any_attachment_bytes(
 #[rstest]
 #[tokio::test]
 async fn empty_message_lists_have_no_reads_or_cursor(mut scope: Scope, model: ModelConfig) {
-	let output = authorized(&mut scope, id(10), &[], &model, Default::default())
-		.await
-		.unwrap();
+	let output = authorized(&mut scope, id(10), &[], &model).await.unwrap();
 	assert!(output.parts.is_empty());
 	assert_eq!(output.through_seq, None);
 	assert!(!output.has_more);
@@ -280,7 +274,6 @@ async fn messages_without_media_still_advance_the_last_complete_sequence(
 		id(10),
 		&[(3, id(1), 128000), (8, id(2), 128000)],
 		&model,
-		Default::default(),
 	)
 	.await
 	.unwrap();
@@ -311,16 +304,10 @@ async fn an_individual_message_over_the_limit_is_rejected_before_media_validatio
 		)]
 	};
 	scope.rows.insert(id(1), records);
-	let error = load(
-		&mut scope,
-		id(10),
-		&[(1, id(1), 128000)],
-		&model,
-		Default::default(),
-	)
-	.await
-	.err()
-	.unwrap();
+	let error = load(&mut scope, id(10), &[(1, id(1), 128000)], &model)
+		.await
+		.err()
+		.unwrap();
 	assert!(
 		matches!(error,Error::Invalid(ref message) if message=="run media input exceeds count or byte limit")
 	);
@@ -350,7 +337,6 @@ async fn total_limits_defer_the_whole_next_message_without_examining_its_integri
 		id(10),
 		&[(1, id(1), 128000), (2, id(2), 128000)],
 		&model,
-		Default::default(),
 	)
 	.await
 	.unwrap();
@@ -384,7 +370,6 @@ async fn immutable_attachment_integrity_is_required_even_after_a_complete_messag
 		id(10),
 		&[(1, id(1), 128000), (2, id(2), 128000)],
 		&model,
-		Default::default(),
 	)
 	.await
 	.err()
@@ -418,16 +403,10 @@ async fn media_type_and_signature_rejection_keep_the_domain_error(
 	if !unsupported {
 		scope.rows.get_mut(&id(1)).unwrap()[0].media_type = "image/png".into();
 	}
-	let error = load(
-		&mut scope,
-		id(10),
-		&[(1, id(1), 128000)],
-		&model,
-		Default::default(),
-	)
-	.await
-	.err()
-	.unwrap();
+	let error = load(&mut scope, id(10), &[(1, id(1), 128000)], &model)
+		.await
+		.err()
+		.unwrap();
 	assert!(matches!(
 		error,
 		Error::Domain(aidash_domain::Error::Invalid(_))
@@ -439,16 +418,10 @@ async fn first_message_budget_failure_returns_the_existing_context_error(
 	mut scope: Scope,
 	model: ModelConfig,
 ) {
-	let error = load(
-		&mut scope,
-		id(10),
-		&[(1, id(1), 0)],
-		&model,
-		Default::default(),
-	)
-	.await
-	.err()
-	.unwrap();
+	let error = load(&mut scope, id(10), &[(1, id(1), 0)], &model)
+		.await
+		.err()
+		.unwrap();
 	assert!(
 		matches!(error,Error::Domain(aidash_domain::Error::Invalid(ref message)) if message.starts_with("model request exceeds context window:"))
 	);
@@ -467,7 +440,6 @@ async fn later_budget_failure_truncates_every_part_from_the_deferred_message(
 		id(10),
 		&[(1, id(1), 128000), (2, id(2), 0)],
 		&model,
-		Default::default(),
 	)
 	.await
 	.unwrap();
@@ -495,16 +467,10 @@ async fn first_message_requires_a_current_approved_route(
 	} else {
 		model.media_routes.clear();
 	}
-	let error = load(
-		&mut scope,
-		id(10),
-		&[(1, id(1), 128000)],
-		&model,
-		Default::default(),
-	)
-	.await
-	.err()
-	.unwrap();
+	let error = load(&mut scope, id(10), &[(1, id(1), 128000)], &model)
+		.await
+		.err()
+		.unwrap();
 	assert!(matches!(error,Error::MediaRouteUnavailable { ref model, .. } if model=="saved-model"));
 }
 #[rstest]
@@ -521,7 +487,6 @@ async fn separate_format_routes_cannot_authorize_one_combined_media_batch(
 		id(10),
 		&[(1, id(1), 128000), (2, id(2), 128000)],
 		&model,
-		Default::default(),
 	)
 	.await
 	.unwrap();
@@ -543,7 +508,6 @@ async fn even_deferred_messages_keep_the_original_authorization_preflight(
 		id(10),
 		&[(1, id(1), 128000), (2, id(2), 128000), (3, id(3), 128000)],
 		&model,
-		Default::default(),
 	)
 	.await
 	.unwrap();
@@ -572,7 +536,6 @@ async fn attachment_read_faults_retain_their_identity_without_partial_output(
 		id(10),
 		&[(1, id(1), 128000), (2, id(2), 128000)],
 		&model,
-		Default::default(),
 	)
 	.await
 	.err()
@@ -595,7 +558,6 @@ struct FileScope {
 	denied: bool,
 	read_fault: Option<Uuid>,
 	subnode_area: Option<(Uuid, Uuid)>,
-	page_images: BTreeMap<String, (String, Vec<u8>)>,
 	thread_attachments: BTreeMap<Uuid, (String, String, Vec<u8>)>,
 }
 #[fixture]
@@ -620,14 +582,13 @@ fn file_scope() -> FileScope {
 		denied: false,
 		read_fault: None,
 		subnode_area: None,
-		page_images: BTreeMap::new(),
 		thread_attachments: BTreeMap::new(),
 	}
 }
 fn selection(scope: &FileScope, file_id: Uuid) -> ModelMedia {
 	ModelMedia::File(Selection {
 		file_id,
-		workspace_id: None,
+		thread_id: None,
 		area_id: None,
 		expected_digest: scope
 			.files
@@ -648,7 +609,7 @@ async fn subnode_media_is_denied_unless_the_adapter_authorizes_that_area(
 		ModelMedia::File(file) => file,
 		_ => unreachable!(),
 	};
-	selected_file.workspace_id = Some(id(100));
+	selected_file.thread_id = Some(id(100));
 	selected_file.area_id = Some(id(101));
 	assert!(matches!(
 		selected(&mut file_scope, &[ModelMedia::File(selected_file)]).await,
@@ -668,7 +629,7 @@ async fn subnode_media_rechecks_area_and_digest_before_reading(mut file_scope: F
 		ModelMedia::File(file) => file,
 		_ => unreachable!(),
 	};
-	selected_file.workspace_id = Some(id(100));
+	selected_file.thread_id = Some(id(100));
 	selected_file.area_id = Some(id(101));
 	selected(&mut file_scope, &[ModelMedia::File(selected_file.clone())])
 		.await
@@ -702,14 +663,9 @@ impl SelectedMediaScope for FileScope {
 			Ok(self.files.clone())
 		}
 	}
-	async fn subnode_file(
-		&mut self,
-		workspace: Uuid,
-		area: Uuid,
-		file: Uuid,
-	) -> Result<SelectedFile> {
+	async fn subnode_file(&mut self, thread: Uuid, area: Uuid, file: Uuid) -> Result<SelectedFile> {
 		self.calls.push(("subnode", area));
-		if self.subnode_area != Some((workspace, area)) {
+		if self.subnode_area != Some((thread, area)) {
 			return Err(Error::Forbidden);
 		}
 		self.files
@@ -727,14 +683,14 @@ impl SelectedMediaScope for FileScope {
 		}
 		Ok(self.content[&file].clone())
 	}
-	async fn workspace_image(
+	async fn thread_image(
 		&mut self,
 		area: Uuid,
 		generation: i64,
 		file: Uuid,
 		path: &str,
 	) -> Result<Option<SelectedFile>> {
-		self.calls.push(("workspace_image", area));
+		self.calls.push(("thread_image", area));
 		if self.denied {
 			return Err(Error::Forbidden);
 		}
@@ -758,17 +714,11 @@ impl SelectedMediaScope for FileScope {
 			.get(&selection.attachment_id)
 			.cloned())
 	}
-	async fn page_image(&mut self, reference: &str) -> Result<Option<(String, Vec<u8>)>> {
-		self.calls.push(("page_image", Uuid::nil()));
-		Ok(self.page_images.get(reference).cloned())
-	}
 }
 
 #[rstest]
 #[tokio::test]
-async fn a_workspace_match_opens_through_the_existing_model_media_reader(
-	mut file_scope: FileScope,
-) {
+async fn a_thread_match_opens_through_the_existing_model_media_reader(mut file_scope: FileScope) {
 	let file = file_scope.files[0].clone();
 	let selection = ModelMedia::WorkingImage(aidash_domain::media::WorkingImageSelection {
 		area_id: id(20),
@@ -789,7 +739,7 @@ async fn a_workspace_match_opens_through_the_existing_model_media_reader(
 		file_scope.calls,
 		vec![
 			("snapshot", Uuid::nil()),
-			("workspace_image", id(20)),
+			("thread_image", id(20)),
 			("read", id(1))
 		]
 	);
@@ -797,7 +747,7 @@ async fn a_workspace_match_opens_through_the_existing_model_media_reader(
 
 #[rstest]
 #[tokio::test]
-async fn a_stale_workspace_image_never_reads_bytes(mut file_scope: FileScope) {
+async fn a_stale_thread_image_never_reads_bytes(mut file_scope: FileScope) {
 	let file = file_scope.files[0].clone();
 	let selection = ModelMedia::WorkingImage(aidash_domain::media::WorkingImageSelection {
 		area_id: id(20),
@@ -890,7 +840,7 @@ async fn selected_missing_file_keeps_order_and_the_original_not_found(
 	}
 	selections.push(ModelMedia::File(Selection {
 		file_id: id(99),
-		workspace_id: None,
+		thread_id: None,
 		area_id: None,
 		expected_digest: "unavailable".into(),
 	}));
@@ -916,7 +866,7 @@ async fn selected_changed_digest_is_rejected_before_reading_that_file(
 	}
 	selections.push(ModelMedia::File(Selection {
 		file_id: id(2),
-		workspace_id: None,
+		thread_id: None,
 		area_id: None,
 		expected_digest: "stale digest".into(),
 	}));
@@ -981,7 +931,7 @@ async fn selected_duplicate_metadata_uses_the_first_matching_saved_file(mut file
 	file_scope.files.push(duplicate);
 	let selections = [ModelMedia::File(Selection {
 		file_id: id(1),
-		workspace_id: None,
+		thread_id: None,
 		area_id: None,
 		expected_digest: "later duplicate digest".into(),
 	})];
@@ -1039,51 +989,15 @@ const PIXEL: [u8; 67] = [
 ];
 
 #[rstest]
-#[tokio::test]
-async fn page_images_need_no_file_authority_and_must_keep_their_digest(mut file_scope: FileScope) {
-	// Arrange: file access would be denied; a page image is the Run's evidence.
-	file_scope.denied = true;
-	file_scope
-		.page_images
-		.insert("ev_page".into(), ("image/png".into(), PIXEL.to_vec()));
-	let page = |reference: &str, digest: String| {
-		ModelMedia::PageImage(PageImageSelection {
-			evidence_ref: reference.into(),
-			expected_digest: digest,
-		})
-	};
-	let digest = format!("sha256:{:x}", Sha256::digest(PIXEL));
-	// Act
-	let output = selected(&mut file_scope, &[page("ev_page", digest.clone())])
-		.await
-		.unwrap();
-	// Assert
-	assert_eq!(output.len(), 2);
-	assert_eq!(file_scope.calls, vec![("page_image", Uuid::nil())]);
-	assert!(matches!(
-		selected(&mut file_scope, &[page("ev_page", "sha256:00".into())]).await,
-		Err(Error::Conflict(ref message)) if message == "PAGE_IMAGE_CHANGED"
-	));
-	// A revoked page cannot stop the Run: the model is told it is gone.
-	let revoked = selected(&mut file_scope, &[page("ev_missing", digest)])
-		.await
-		.unwrap();
-	assert!(matches!(
-		revoked.as_slice(),
-		[ContentPart::Text(note)] if note == "Page image unavailable: ev_missing was revoked."
-	));
-}
-
-#[rstest]
-#[case::chat(false, 2)]
-#[case::native_plan(true, 1)]
+#[case::chat(false)]
+#[case::plan(true)]
 #[tokio::test]
 async fn escaped_attachment_labels_keep_the_selected_batch_within_dispatch_headroom(
 	mut model: ModelConfig,
 	#[case] plan: bool,
-	#[case] through: i64,
 ) {
-	// Eight valid PNGs fit Chat framing but not Native data envelopes at this window.
+	// Four PNGs fit. The Native framing on their escaped labels leaves no
+	// room for the second message's attachments.
 	if plan {
 		model.plan_connection = Some("chatgpt".into());
 	}
@@ -1096,34 +1010,27 @@ async fn escaped_attachment_labels_keep_the_selected_batch_within_dispatch_headr
 		..Default::default()
 	};
 	let headroom = 41_000;
-	let projection = if plan {
-		ProjectionVersion::Native
-	} else {
-		ProjectionVersion::Legacy
-	};
 	let batch = load(
 		&mut scope,
 		id(10),
 		&[(1, id(1), headroom), (2, id(2), headroom)],
 		&model,
-		projection,
 	)
 	.await
 	.unwrap();
-	assert_eq!(batch.through_seq, Some(through));
-	assert_eq!(batch.has_more, plan);
+	assert_eq!(batch.through_seq, Some(1));
+	assert!(batch.has_more);
 	// Inspect the actual provider input, independently of the batching probe.
-	let mut request = ModelRequest {
+	let request = ModelRequest {
+		context: aidash_domain::provider::ModelContext::Native(
+			aidash_domain::projection::native::native_context(&Default::default(), &Value::Null),
+		),
 		content_parts: batch.parts,
 		..Default::default()
 	};
 	let body = if plan {
-		request.context = aidash_domain::provider::ModelContext::Native(
-			aidash_domain::projection::native::native_context(&Default::default(), &json!({})),
-		);
 		aidash_domain::provider::responses::encoded_input_body(&request).unwrap()
 	} else {
-		request.context = json!({}).into();
 		request.input_body()
 	};
 	let images = request.content_parts.len() / 2;
@@ -1143,15 +1050,9 @@ async fn chooses_a_common_route_and_only_renders_when_needed(
 	mut model: ModelConfig,
 ) {
 	model.media_routes = vec![routes(vec!["image/png".into(), "wav".into()])];
-	let batch = load(
-		&mut scope,
-		id(10),
-		&[(7, id(1), 128000)],
-		&model,
-		Default::default(),
-	)
-	.await
-	.unwrap();
+	let batch = load(&mut scope, id(10), &[(7, id(1), 128000)], &model)
+		.await
+		.unwrap();
 	assert_eq!(parts(&batch.parts)[3]["audio"], "wav");
 	assert_eq!(
 		scope
@@ -1163,15 +1064,9 @@ async fn chooses_a_common_route_and_only_renders_when_needed(
 	);
 	model.media_routes = vec![routes(vec!["image/png".into(), "wav".into(), "mp3".into()])];
 	scope.calls.clear();
-	let batch = load(
-		&mut scope,
-		id(10),
-		&[(7, id(1), 128000)],
-		&model,
-		Default::default(),
-	)
-	.await
-	.unwrap();
+	let batch = load(&mut scope, id(10), &[(7, id(1), 128000)], &model)
+		.await
+		.unwrap();
 	assert_eq!(parts(&batch.parts)[3]["audio"], "mp3");
 	assert!(!scope.calls.iter().any(|(action, _)| *action == "wav"));
 }
@@ -1184,14 +1079,7 @@ async fn does_not_combine_individually_supported_formats_from_different_routes(
 ) {
 	model.media_routes = vec![routes(vec!["image/png".into()]), routes(vec!["wav".into()])];
 	assert!(matches!(
-		load(
-			&mut scope,
-			id(10),
-			&[(7, id(1), 128000)],
-			&model,
-			Default::default()
-		)
-		.await,
+		load(&mut scope, id(10), &[(7, id(1), 128000)], &model).await,
 		Err(Error::MediaRouteUnavailable { .. })
 	));
 	assert!(!scope.calls.iter().any(|(action, _)| *action == "wav"));
@@ -1205,14 +1093,7 @@ async fn rendition_bytes_count_toward_the_inference_limit(
 ) {
 	model.media_routes = vec![routes(vec!["image/png".into(), "wav".into()])];
 	scope.wav_size = Some(8 * 1024 * 1024 + 1);
-	let result = load(
-		&mut scope,
-		id(10),
-		&[(7, id(1), 128000)],
-		&model,
-		Default::default(),
-	)
-	.await;
+	let result = load(&mut scope, id(10), &[(7, id(1), 128000)], &model).await;
 	assert!(matches!(result, Err(Error::Invalid(message)) if message.contains("byte limit")));
 }
 
@@ -1253,4 +1134,21 @@ async fn deleted_thread_attachment_yields_unavailable_notice(mut file_scope: Fil
 		matches!(&result[..], [ContentPart::Text(notice)] if notice.contains("Thread Attachment unavailable") && notice.contains(&id(99).to_string()))
 	);
 	assert_eq!(file_scope.calls, vec![("thread_attachment", id(99))]);
+}
+
+#[rstest]
+fn a_text_only_model_gets_the_description_of_an_image_not_an_error(mut model: ModelConfig) {
+	// Arrange
+	let reader = model.clone();
+	model.modalities = vec!["text".into()];
+
+	// Act
+	let text_only = describes_instead(&model, "image/png");
+	let image_capable = describes_instead(&reader, "image/png");
+	let audio = describes_instead(&model, "audio/mpeg");
+
+	// Assert
+	assert!(text_only);
+	assert!(!image_capable);
+	assert!(!audio, "audio keeps its explicit tool error");
 }

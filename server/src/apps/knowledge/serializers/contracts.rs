@@ -38,13 +38,17 @@ pub struct IndexSpec {
 #[serde(deny_unknown_fields)]
 pub struct ConfigureIndex {
 	pub expected_revision: i64,
+	/// Confirms that disabling the index or changing its embedding deletes or
+	/// recomputes the embeddings of this Thread's Built-in Memory facts (#1123).
+	#[serde(default)]
+	pub acknowledge_memory_embeddings: bool,
 	pub spec: IndexSpec,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "SemanticIndex")]
 pub struct Index {
-	pub workspace_id: Uuid,
+	pub thread_id: Uuid,
 	pub tenant: String,
 	pub revision: i64,
 	pub spec: Value,
@@ -52,7 +56,7 @@ pub struct Index {
 	pub updated_at: DateTime<Utc>,
 }
 crate::native_record!(Index {
-	workspace_id,
+	thread_id,
 	tenant,
 	revision,
 	spec,
@@ -75,11 +79,21 @@ pub struct PutEntry {
 	pub metadata: Value,
 }
 
+/// The entries a reader may see, with the entries a Node's silence left out (#770).
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[schemars(rename = "SemanticEntryList")]
+pub struct EntryList {
+	pub entries: Vec<Entry>,
+	/// Entries this read scanned and could not confirm because a Node did not
+	/// answer, for each Node. `[]` when none.
+	pub unconfirmed: Vec<aidash_domain::unconfirmed::Unconfirmed>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "SemanticEntry")]
 pub struct Entry {
 	pub id: Uuid,
-	pub workspace_id: Uuid,
+	pub thread_id: Uuid,
 	pub key: String,
 	pub source: Value,
 	pub agent: Option<String>,
@@ -96,7 +110,7 @@ pub struct Entry {
 }
 crate::native_record!(Entry {
 	id,
-	workspace_id,
+	thread_id,
 	key,
 	source,
 	agent,
@@ -127,6 +141,10 @@ pub struct Search {
 	pub query: String,
 	#[serde(default)]
 	pub image: Option<aidash_domain::semantic::retrieval::ImageQuery>,
+	/// Set only by a Run's own `workspace_search`; never accepted over HTTP.
+	#[serde(skip)]
+	#[schemars(skip)]
+	pub attachment: Option<aidash_domain::semantic::retrieval::AttachmentImageQuery>,
 	pub agent: Option<String>,
 	#[serde(default = "empty_object")]
 	pub metadata: Value,
@@ -138,7 +156,7 @@ pub struct Search {
 #[schemars(rename = "SemanticHistory")]
 pub struct History {
 	pub sequence: i64,
-	pub workspace_id: Uuid,
+	pub thread_id: Uuid,
 	pub entry_id: Option<Uuid>,
 	pub revision: i64,
 	pub state: String,
@@ -147,7 +165,7 @@ pub struct History {
 }
 crate::native_record!(History {
 	sequence,
-	workspace_id,
+	thread_id,
 	entry_id,
 	revision,
 	state,

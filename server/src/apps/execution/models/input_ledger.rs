@@ -20,6 +20,8 @@ use reinhardt::query::{
 };
 use uuid::Uuid;
 
+const BACKGROUND_EXIT_PREFIX: &str = "background_exit:";
+
 impl RunInput {
 	pub(crate) async fn for_run(
 		tx: &mut dyn TransactionExecutor,
@@ -32,13 +34,20 @@ impl RunInput {
 			.await
 			.map_err(FrameworkError::from)?
 			.into_iter()
-			.map(|record| InputContract {
-				seq: record.seq,
-				sender: record.sender,
-				content: record.content,
-				idempotency_key: record.idempotency_key,
-				message_id: record.message_id,
-				reference_only: record.reference_only,
+			.map(|record| {
+				let is_data = record
+					.idempotency_key
+					.starts_with(aidash_domain::run_input::SUBNODE_RESULT_PREFIX)
+					|| record.idempotency_key.starts_with(BACKGROUND_EXIT_PREFIX);
+				InputContract {
+					seq: record.seq,
+					sender: record.sender,
+					content: record.content,
+					idempotency_key: record.idempotency_key,
+					message_id: record.message_id,
+					reference_only: record.reference_only,
+					is_data,
+				}
 			})
 			.collect())
 	}
@@ -85,7 +94,7 @@ impl RunInput {
 	async fn locked_run(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<RunContract> {
 		let (sql, values) = Query::select()
 			.column(Alias::new("id"))
-			.from(Alias::new("runs"))
+			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.lock(LockType::NoKeyUpdate)
 			.build(PostgresQueryBuilder);
@@ -159,7 +168,7 @@ impl RunInput {
 		)?;
 		if !run.ledger_worker_ready {
 			let (sql, values) = Query::update()
-				.table(Alias::new("runs"))
+				.table(Alias::new("task_executions"))
 				.value_expr(Alias::new("ledger_worker_ready"), Expr::value(true))
 				.and_where(Expr::col("id").eq(Expr::value(run_id)))
 				.build(PostgresQueryBuilder);
@@ -186,18 +195,67 @@ impl RunInput {
 				IntoValue::into_value(sender).into(),
 				IntoValue::into_value(content).into(),
 				IntoValue::into_value(key).into(),
-				crate::database::scope::tenant_of("runs", "id", run_id),
+				crate::database::scope::tenant_of("task_executions", "id", run_id),
 			])
 			.expect("one value per column")
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
 		if run.is_local(node) {
 			let message =
-				Message::append_in(tx, run.workspace_id, sender, content, key, publisher).await?;
+				Message::append_in(tx, run.thread_id, sender, content, key, publisher).await?;
 			Self::bind_message(tx, run_id, key, message.id).await?;
 		}
 		Ok(false)
 	}
+	/// Commit an authenticated Background result as an input. The run_inputs
+	/// trigger schedules activation, and the operation update shares this transaction.
+	pub(crate) async fn admit_background_exit(
+		tx: &mut dyn TransactionExecutor,
+		node: &str,
+		run_id: Uuid,
+		operation: Uuid,
+		notice: &serde_json::Value,
+	) -> Result<()> {
+		let run = match Self::locked_run(tx, run_id).await {
+			Ok(run) => run,
+			Err(Error::NotFound(_)) => return Ok(()),
+			Err(error) => return Err(error),
+		};
+		if closing(&run) {
+			return Ok(());
+		}
+		let task = Task::objects()
+			.filter(Task::field_id().eq(run.task_id))
+			.all_with_executor(tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.pop();
+		if task.is_none() && run.is_local(node)
+			|| task.is_some_and(|task| {
+				matches!(
+					task.status,
+					TaskStatus::Completed
+						| TaskStatus::Failed
+						| TaskStatus::Cancelled
+						| TaskStatus::Abandoned
+				)
+			}) {
+			return Ok(());
+		}
+		// The controller bounds the notice before it reaches the ledger. Like
+		// other execution results, it uses the normal context assembly limits.
+		Self::admit(
+			tx,
+			node,
+			run_id,
+			"aidash:background",
+			&notice.to_string(),
+			&format!("{BACKGROUND_EXIT_PREFIX}{operation}"),
+			usize::MAX,
+		)
+		.await
+	}
+
 	pub(crate) async fn admit(
 		tx: &mut dyn TransactionExecutor,
 		node: &str,
@@ -211,7 +269,7 @@ impl RunInput {
 			.await
 			.map(|_| ())
 	}
-	/// Admit what another Run writes to `run`. Its copy in `run`'s Workspace names
+	/// Admit what another Run writes to `run`. Its copy in `run`'s Thread names
 	/// the writing Run, as that Run's own messages do.
 	pub(crate) async fn admit_from_run(
 		tx: &mut dyn TransactionExecutor,
@@ -224,6 +282,22 @@ impl RunInput {
 		Self::admit_with_media(tx, node, run, input, limit, false, Some(publisher))
 			.await
 			.map(|_| ())
+	}
+	/// The Thread of `run` and the message bound to its input `key`, if the
+	/// message was written locally.
+	pub(crate) async fn local_message_of(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		key: &str,
+	) -> Result<Option<(Uuid, Uuid)>> {
+		let run = Self::locked_run(tx, run).await?;
+		let input = Self::for_run(tx, run.id)
+			.await?
+			.into_iter()
+			.find(|input| input.idempotency_key == key);
+		Ok(input
+			.and_then(|input| input.message_id)
+			.map(|message| (run.thread_id, message)))
 	}
 	pub(crate) async fn admit_media(
 		tx: &mut dyn TransactionExecutor,
@@ -293,7 +367,7 @@ impl RunInput {
 					IntoValue::into_value(key).into(),
 					IntoValue::into_value(message.id).into(),
 					IntoValue::into_value(reference_only).into(),
-					crate::database::scope::tenant_of("runs", "id", run_id),
+					crate::database::scope::tenant_of("task_executions", "id", run_id),
 				])
 				.expect("one value per column")
 				.on_conflict(

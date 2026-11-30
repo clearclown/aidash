@@ -1,5 +1,5 @@
 //! Retrieved semantic text is disclosed only after its durable Run dependency journal commits.
-use crate::{Result, semantic::retrieval::WorkspaceContext};
+use crate::{Result, semantic::retrieval::ThreadContext};
 use aidash_domain::{Task, semantic::InputRead};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -11,7 +11,14 @@ pub trait RunSemanticJournal: Send {
 }
 #[async_trait]
 pub trait RunSemanticScope: Send {
-	async fn retrieve(&mut self, query: &str, budget: usize) -> Result<WorkspaceContext>;
+	/// `partial`: the step may go on with the READY part of an incomplete index
+	/// (ADR 0129). Otherwise an incomplete index stops before any embedding.
+	async fn retrieve(
+		&mut self,
+		query: &str,
+		budget: usize,
+		partial: bool,
+	) -> Result<ThreadContext>;
 	/// Authority and source locks remain held by this scope through journal commit.
 	async fn begin_dependencies(&mut self) -> Result<Box<dyn RunSemanticJournal + '_>>;
 }

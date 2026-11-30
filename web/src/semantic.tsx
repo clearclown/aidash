@@ -1,9 +1,10 @@
+import { EmbeddingModelFields } from "./embedding-model-fields";
 import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
 import { NativeSelect } from "./components/ui/native-select";
 import { Textarea } from "./components/ui/textarea";
 import { Badge as StatusBadge } from "./components/ui/badge";
-import { MemoryWorkspace } from "./memory";
+import { MemoryThread } from "./memory";
 import { useRecordLabels } from "./record-view";
 import { disambiguateLabels } from "./display-labels";
 import { useRef, useState, type FormEvent } from "react";
@@ -17,7 +18,7 @@ import {
   semanticIndex,
   semanticEntries,
   semanticPut,
-  workspaceGet,
+  threadGet,
   semanticDelete,
   semanticReindex,
   semanticSearch,
@@ -26,6 +27,8 @@ import {
   channelMessageHistory,
 } from "./generated/aidash";
 import { discoveryQuery, useNodes } from "./nodes";
+import { readUnconfirmed, unconfirmedFor } from "./unconfirmed";
+import { UnconfirmedNotice } from "./unconfirmed-notice";
 import type {
   SemanticEntry,
   SemanticIndexSpec,
@@ -45,6 +48,20 @@ import {
 } from "./ui";
 
 import { Alert, Check, Hint } from "./components/patterns";
+
+type EditableKind = Exclude<
+  SemanticSource["kind"],
+  "working_image" | "attachment_image"
+>;
+/** Images enter the index with their File or Thread Attachment; they are never edited here. */
+function isImageSource(kind: string): boolean {
+  return kind === "working_image" || kind === "attachment_image";
+}
+function hasRecordId(
+  source: SemanticSource,
+): source is Extract<SemanticSource, { id: string }> {
+  return "id" in source && typeof source.id === "string";
+}
 
 const semanticMessages: Record<string, string> = {
   "semantic backend unavailable or invalid; inspect index status and retry":
@@ -73,39 +90,40 @@ const semanticMessages: Record<string, string> = {
   modality: "semanticImageModality",
   too_large: "semanticImageTooLarge",
   limit: "semanticImageLimit",
+  data_protection: "semanticDataProtection",
 };
 
 export function SemanticPage({
   data,
-  workspaceId = "",
+  threadId = "",
 }: {
   data: State;
-  workspaceId?: string;
+  threadId?: string;
 }) {
   const { t, locale } = useI18n();
   const [chosen, setChosen] = useState<string | null>(null);
-  const requested = chosen ?? workspaceId;
-  const workspace = requested
-    ? (data.workspaces.find((w) => w.id === requested)?.id ?? "")
-    : (data.workspaces[0]?.id ?? "");
+  const requested = chosen ?? threadId;
+  const thread = requested
+    ? (data.threads.find((w) => w.id === requested)?.id ?? "")
+    : (data.threads[0]?.id ?? "");
   return (
     <div className="semantic-page grid min-w-0 gap-6">
       <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
         <Hint>{t("semanticHelp")}</Hint>
         <div className="w-full max-w-xs">
-          <Field label={t("workspace")}>
+          <Field label={t("thread")}>
             <NativeSelect
-              value={workspace}
+              value={thread}
               onChange={(e) => setChosen(e.target.value)}
             >
-              {!workspace && (
+              {!thread && (
                 <option value="">
                   {locale === "ja-JP"
                     ? "依頼を選択してください"
                     : "Choose a request"}
                 </option>
               )}
-              {data.workspaces.map((w) => (
+              {data.threads.map((w) => (
                 <option key={w.id} value={w.id}>
                   {w.title}
                 </option>
@@ -114,18 +132,10 @@ export function SemanticPage({
           </Field>
         </div>
       </div>
-      {workspace ? (
+      {thread ? (
         <>
-          <MemoryWorkspace
-            key={`memory:${workspace}`}
-            workspace={workspace}
-            data={data}
-          />
-          <SemanticWorkspace
-            key={workspace}
-            workspace={workspace}
-            data={data}
-          />
+          <MemoryThread key={`memory:${thread}`} thread={thread} data={data} />
+          <SemanticThread key={thread} thread={thread} data={data} />
         </>
       ) : (
         <Empty />
@@ -133,16 +143,10 @@ export function SemanticPage({
     </div>
   );
 }
-/** A Workspace's semantic index. Configuring it needs
+/** A Thread's semantic index. Configuring it needs
  *  `semantic.index.manage`, which members hold by default (#360); the server
  *  refuses anyone else, so the controls stay visible and show its answer. */
-function SemanticWorkspace({
-  data,
-  workspace,
-}: {
-  data: State;
-  workspace: string;
-}) {
+function SemanticThread({ data, thread }: { data: State; thread: string }) {
   const { t } = useI18n();
   const labels = useRecordLabels();
   const sendingNode = useNodes().selected;
@@ -160,8 +164,8 @@ function SemanticWorkspace({
       agentLabel(agent.node_id, agent.entity),
     );
   const snapshot = useQuery({
-    queryKey: ["workspace", workspace],
-    queryFn: () => workspaceGet(workspace),
+    queryKey: ["thread", thread],
+    queryFn: () => threadGet(thread),
     retry: false,
     refetchInterval: 5000,
   });
@@ -175,11 +179,19 @@ function SemanticWorkspace({
   const scopeLabel = (agent: string | null | undefined) =>
     agent
       ? (labels.get(agent) ?? t("unavailableEntity"))
-      : t("semanticWorkspaceScope");
-  const entryName = (entry: SemanticEntry) =>
-    entry.key.startsWith("agent-memory:")
-      ? `${scopeLabel(entry.agent)} · ${t("semanticMemoryText")}`
-      : entry.key;
+      : t("semanticThreadScope");
+  const entryName = (entry: SemanticEntry) => {
+    const metadata = entry.metadata as { name?: unknown } | null;
+    if (entry.key.startsWith("agent-memory:"))
+      return `${scopeLabel(entry.agent)} · ${t("semanticMemoryText")}`;
+    // A posted image is named by its file, with the message it came in.
+    if (
+      entry.key.startsWith("attachment-image:") &&
+      typeof metadata?.name === "string"
+    )
+      return `${metadata.name} · ${t("message")}`;
+    return entry.key;
+  };
   const describe = (message: string) => t(semanticMessages[message] ?? message);
   const client = useQueryClient();
   const [error, setError] = useState("");
@@ -208,10 +220,10 @@ function SemanticWorkspace({
     setDeleting(entry);
   };
   const index = useQuery({
-    queryKey: ["semantic", workspace, "index"],
+    queryKey: ["semantic", thread, "index"],
     queryFn: async () => {
       try {
-        return await semanticIndex(workspace);
+        return await semanticIndex(thread);
       } catch (e) {
         if (e instanceof ApiError && e.status === 404) return null;
         throw e;
@@ -220,20 +232,23 @@ function SemanticWorkspace({
     refetchInterval: 3000,
   });
   const entries = useQuery({
-    queryKey: ["semantic", workspace, "entries"],
-    queryFn: () => semanticEntries(workspace),
+    queryKey: ["semantic", thread, "entries"],
+    queryFn: async () => {
+      const list = await semanticEntries(thread);
+      return { items: list.entries, unconfirmed: list.unconfirmed };
+    },
     enabled: !!index.data && !index.isError,
     refetchInterval: 2000,
   });
   const history = useQuery({
-    queryKey: ["semantic", workspace, "history"],
-    queryFn: () => semanticHistory(workspace),
+    queryKey: ["semantic", thread, "history"],
+    queryFn: () => semanticHistory(thread),
     enabled: !!index.data && !index.isError,
     refetchInterval: 3000,
   });
   const cleanup = useQuery({
-    queryKey: ["semantic", workspace, "cleanup"],
-    queryFn: () => semanticCleanup(workspace),
+    queryKey: ["semantic", thread, "cleanup"],
+    queryFn: () => semanticCleanup(thread),
     enabled: !!index.data && !index.isError,
     refetchInterval: 3000,
   });
@@ -246,8 +261,8 @@ function SemanticWorkspace({
     setError("");
     setResult(null);
     try {
-      await action();
-      await client.invalidateQueries({ queryKey: ["semantic", workspace] });
+      if ((await action()) === false) return;
+      await client.invalidateQueries({ queryKey: ["semantic", thread] });
       if (dialogGeneration.current === submittedDialogGeneration) {
         closeDialogs();
       }
@@ -257,6 +272,38 @@ function SemanticWorkspace({
       setBusy(false);
     }
   };
+  const configure = (draft: SemanticIndexSpec) => {
+    const submittedDialogGeneration = dialogGeneration.current;
+    const request = { expected_revision: current?.revision ?? 0, spec: draft };
+    return mutate(async () => {
+      try {
+        return await semanticConfigure(thread, request);
+      } catch (e) {
+        const warning =
+          e instanceof ApiError && e.status === 409
+            ? /^this (deletes|recomputes) the embeddings of (\d+) memory facts in this Thread; resend with acknowledge_memory_embeddings to continue$/.exec(
+                e.message,
+              )
+            : undefined;
+        if (!warning) throw e;
+        const message = t(
+          warning[1] === "deletes"
+            ? "semanticConfirmDeleteMemoryEmbeddings"
+            : "semanticConfirmReplaceMemoryEmbeddings",
+        ).replace("{count}", warning[2]);
+        if (
+          dialogGeneration.current !== submittedDialogGeneration ||
+          !window.confirm(message)
+        ) {
+          return false;
+        }
+        return semanticConfigure(thread, {
+          ...request,
+          acknowledge_memory_embeddings: true,
+        });
+      }
+    });
+  };
   const failures = [
     index.error,
     entries.error,
@@ -264,9 +311,19 @@ function SemanticWorkspace({
     cleanup.error,
   ].filter(Boolean);
   const knownScopes =
-    (entries.isError ? [] : entries.data)
+    (entries.isError ? [] : entries.data?.items)
       ?.map((entry) => entry.agent)
       .filter((agent): agent is string => !!agent) ?? [];
+  const missingEntries = unconfirmedFor(
+    entries.data?.unconfirmed,
+    ["semantic_entry"],
+    [thread],
+  );
+  const missingMatches = unconfirmedFor(
+    readUnconfirmed(result),
+    ["semantic_entry"],
+    [thread],
+  );
   const dialogAlert = error && <Alert>{describe(error)}</Alert>;
   return (
     <>
@@ -317,7 +374,7 @@ function SemanticWorkspace({
                 e.preventDefault();
                 const values = new FormData(e.currentTarget);
                 void mutate(async () => {
-                  const found = await semanticSearch(workspace, {
+                  const found = await semanticSearch(thread, {
                     query: String(values.get("query")),
                     agent: String(values.get("agent") || "") || null,
                     metadata: JSON.parse(
@@ -349,12 +406,13 @@ function SemanticWorkspace({
             </form>
             {result && !entries.isError && (
               <div aria-live="polite" className="grid gap-2">
+                <UnconfirmedNotice lines={missingMatches} />
                 <p className="font-mono text-[11px] text-faint tabular">
                   {result.model} · {result.model_version} ·{" "}
                   {result.estimated_tokens} {t("semanticTokens")}
                   {result.truncated ? ` · ${t("semanticTruncated")}` : ""}
                 </p>
-                {result.matches.length === 0 && (
+                {result.matches.length === 0 && missingMatches.length === 0 && (
                   <Hint>{t("semanticNoMatches")}</Hint>
                 )}
                 {result.matches.length > 0 && (
@@ -399,9 +457,10 @@ function SemanticWorkspace({
               </Button>
             }
           >
-            {!entries.isError && !!entries.data?.length && (
+            {!entries.isError && <UnconfirmedNotice lines={missingEntries} />}
+            {!entries.isError && !!entries.data?.items.length && (
               <ul className="divide-y divide-border border-y border-border">
-                {entries.data.map((entry) => (
+                {entries.data.items.map((entry) => (
                   <li key={entry.id}>
                     <article className="semantic-entry flex flex-wrap items-center gap-x-4 gap-y-2 py-2.5">
                       <div className="grid min-w-0 flex-1 gap-0.5">
@@ -431,8 +490,7 @@ function SemanticWorkspace({
                           size="sm"
                           disabled={
                             busy ||
-                            (entry.source as SemanticSource).kind ===
-                              "working_image"
+                            isImageSource((entry.source as SemanticSource).kind)
                           }
                           onClick={() => openEditing(entry)}
                         >
@@ -444,7 +502,7 @@ function SemanticWorkspace({
                           disabled={busy}
                           onClick={() =>
                             void mutate(() =>
-                              semanticReindex(workspace, entry.id, {
+                              semanticReindex(thread, entry.id, {
                                 expected_revision: entry.revision,
                               }),
                             )
@@ -467,7 +525,9 @@ function SemanticWorkspace({
                 ))}
               </ul>
             )}
-            {!entries.isError && entries.data?.length === 0 && <Empty />}
+            {!entries.isError &&
+              entries.data?.items.length === 0 &&
+              missingEntries.length === 0 && <Empty />}
           </Panel>
           {cleanup.data && !cleanup.isError && (
             <Panel title={t("semanticCleanup")}>
@@ -524,16 +584,12 @@ function SemanticWorkspace({
       {configuring && (
         <Modal title={t("semanticConfigure")} close={closeDialogs}>
           <IndexForm
+            tenant={
+              data.access.kind === "subject" ? data.access.tenant : undefined
+            }
             previous={spec}
             busy={busy}
-            submit={(draft) =>
-              mutate(() =>
-                semanticConfigure(workspace, {
-                  expected_revision: current?.revision ?? 0,
-                  spec: draft,
-                }),
-              )
-            }
+            submit={configure}
           />
           {dialogAlert}
         </Modal>
@@ -542,12 +598,12 @@ function SemanticWorkspace({
         <Modal title={t("semanticAdd")} close={closeDialogs}>
           <EntryForm
             data={data}
-            workspace={workspace}
+            thread={thread}
             knownScopes={knownScopes}
             sources={{ artifacts, messages }}
             entry={editing === "new" ? null : editing}
             busy={busy}
-            submit={(draft) => mutate(() => semanticPut(workspace, draft))}
+            submit={(draft) => mutate(() => semanticPut(thread, draft))}
           />
           {dialogAlert}
         </Modal>
@@ -567,7 +623,7 @@ function SemanticWorkspace({
               disabled={busy}
               onClick={() =>
                 void mutate(() =>
-                  semanticDelete(workspace, deleting.id, {
+                  semanticDelete(thread, deleting.id, {
                     expected_revision: deleting.revision,
                   }),
                 )
@@ -624,7 +680,9 @@ function IndexForm({
   previous,
   busy,
   submit,
+  tenant,
 }: {
+  tenant?: string;
   previous?: SemanticIndexSpec;
   busy: boolean;
   submit: (spec: SemanticIndexSpec) => Promise<void>;
@@ -681,11 +739,12 @@ function IndexForm({
           name="embeddingProvider"
           defaultValue={previous?.embedding.provider ?? "openrouter"}
           onChange={(event) => {
-            if (event.target.value === "openai") setAcceptImage(false);
+            if (event.target.value === "openai_compatible")
+              setAcceptImage(false);
           }}
         >
           <option value="openrouter">OpenRouter</option>
-          <option value="openai">{t("openaiCompatible")}</option>
+          <option value="openai_compatible">{t("openaiCompatible")}</option>
         </NativeSelect>
       </Field>
       <Field label={t("semanticEmbeddingEndpoint")}>
@@ -698,32 +757,30 @@ function IndexForm({
           }
         />
       </Field>
-      <Field label={t("semanticModel")}>
-        <Input
-          name="model"
-          required
-          defaultValue={
-            previous?.embedding.model ?? "google/gemini-embedding-2"
-          }
-        />
-      </Field>
-      <Field label={t("semanticModelVersion")}>
-        <Input
-          name="version"
-          required
-          defaultValue={previous?.embedding.model_version ?? "1.0.0"}
-        />
-      </Field>
-      <Field label={t("semanticDimensions")}>
-        <Input
-          name="dimensions"
-          type="number"
-          min={1}
-          max={8192}
-          required
-          defaultValue={previous?.embedding.dimensions ?? 3072}
-        />
-      </Field>
+      <EmbeddingModelFields
+        tenant={tenant}
+        modelLabel={t("semanticModel")}
+        modelName="model"
+        dimensionsName="dimensions"
+        dimensionsLabel={t("semanticDimensions")}
+        previous={
+          previous
+            ? {
+                model: previous.embedding.model,
+                dimensions: previous.embedding.dimensions,
+              }
+            : undefined
+        }
+        versionField={
+          <Field label={t("semanticModelVersion")}>
+            <Input
+              name="version"
+              required
+              defaultValue={previous?.embedding.model_version ?? "1.0.0"}
+            />
+          </Field>
+        }
+      />
       <Field label={locale === "ja-JP" ? "画像の最大件数" : "Maximum images"}>
         <Input
           name="max_images"
@@ -785,7 +842,7 @@ function IndexForm({
 }
 function EntryForm({
   data,
-  workspace,
+  thread,
   knownScopes,
   sources,
   entry,
@@ -793,7 +850,7 @@ function EntryForm({
   submit,
 }: {
   data: State;
-  workspace: string;
+  thread: string;
   knownScopes: string[];
   sources: {
     artifacts: State["artifacts"];
@@ -805,14 +862,14 @@ function EntryForm({
 }) {
   const { t } = useI18n();
   const source = entry?.source as SemanticSource | undefined;
-  const [kind, setKind] = useState<
-    Exclude<SemanticSource["kind"], "working_image">
-  >(source?.kind === "working_image" ? "memory" : (source?.kind ?? "memory"));
+  const [kind, setKind] = useState<EditableKind>(
+    source && hasRecordId(source) ? source.kind : "memory",
+  );
   const [metadataError, setMetadataError] = useState("");
   const olderMessages = useInfiniteQuery({
-    queryKey: ["workspace", workspace, "semantic-message-sources"],
+    queryKey: ["thread", thread, "semantic-message-sources"],
     queryFn: ({ pageParam }) =>
-      channelMessageHistory(workspace, {
+      channelMessageHistory(thread, {
         before: pageParam ?? undefined,
         limit: 100,
       }),
@@ -875,14 +932,7 @@ function EntryForm({
         <NativeSelect
           value={kind}
           disabled={!!entry}
-          onChange={(e) =>
-            setKind(
-              e.target.value as Exclude<
-                SemanticSource["kind"],
-                "working_image"
-              >,
-            )
-          }
+          onChange={(e) => setKind(e.target.value as EditableKind)}
         >
           <option value="memory">{t("semanticMemoryText")}</option>
           <option value="artifact">{t("artifact")}</option>
@@ -903,13 +953,7 @@ function EntryForm({
           <NativeSelect
             name="sourceId"
             required
-            defaultValue={
-              source &&
-              source.kind !== "memory" &&
-              source.kind !== "working_image"
-                ? source.id
-                : ""
-            }
+            defaultValue={source && hasRecordId(source) ? source.id : ""}
           >
             <option value="">{t("choose")}</option>
             {(kind === "artifact"
@@ -925,10 +969,7 @@ function EntryForm({
               .filter(
                 (option) =>
                   !entry ||
-                  (source &&
-                    source.kind !== "memory" &&
-                    source.kind !== "working_image" &&
-                    option.id === source.id),
+                  (source && hasRecordId(source) && option.id === source.id),
               )
               .map((option) => (
                 <option key={option.id} value={option.id}>
@@ -936,8 +977,7 @@ function EntryForm({
                 </option>
               ))}
             {source &&
-              source.kind !== "memory" &&
-              source.kind !== "working_image" &&
+              hasRecordId(source) &&
               !(kind === "artifact" ? sources.artifacts : messages).some(
                 (option) => option.id === source.id,
               ) && <option value={source.id}>{t("unavailableEntity")}</option>}
@@ -1026,7 +1066,7 @@ function AgentScope({
   );
   return (
     <NativeSelect id={id} name="agent" defaultValue={initial}>
-      <option value="">{t("semanticWorkspaceScope")}</option>
+      <option value="">{t("semanticThreadScope")}</option>
       {[...options].map(([scope]) => (
         <option key={scope} value={scope}>
           {labels.get(scope)}

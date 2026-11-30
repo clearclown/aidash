@@ -60,9 +60,9 @@ pub(super) async fn page(store: &Store) -> Result<Vec<Uuid>> {
 	let rows = native::query(
 		&Query::select()
 			.columns(["id", "updated_at"].map(Alias::new))
-			.from(Alias::new("runs"))
+			.from(Alias::new("task_executions"))
 			.and_where(crate::database::scope::local_home(
-				"runs",
+				"task_executions",
 				store.deployment.as_str(),
 			))
 			.and_where(Expr::col("phase").eq("COMPLETED"))
@@ -72,6 +72,15 @@ pub(super) async fn page(store: &Store) -> Result<Vec<Uuid>> {
 					Query::select()
 						.column(Alias::new("run_id"))
 						.from(Alias::new("memory_run_bindings"))
+						.cond_where(
+							Condition::any()
+								.add(Expr::col("provider_id").ne(
+									aidash_domain::registry::bindings::memory_defaults::MEMORY_ID,
+								))
+								.add(Expr::col("provider_version").ne(
+									aidash_domain::registry::bindings::memory_defaults::VERSION,
+								)),
+						)
 						.to_owned(),
 				),
 			)

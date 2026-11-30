@@ -11,26 +11,31 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const BINDING_SCHEMA: u8 = 1;
-pub mod defaults;
-pub use defaults::{COMPACTION_DECIDER_ID, COMPACTION_DECIDER_VERSION, COMPACTION_DEFAULT};
+pub mod memory_defaults;
 mod snapshot;
 pub mod source_defaults;
 pub mod sources;
 pub const MAX_BINDINGS: usize = 128;
+/// Default Tool sets an Agent version may have been normalized with: today's
+/// (0) and seven historical ones (see `AgentBindings::normalize_mode`).
+const HISTORICAL_DEFAULT_SETS: u8 = 8;
+/// Default file tools whose builtin moved to 1.0.1 with the Execution Pod
+/// (#745). Every historical default set bound them at 1.0.0.
+const POD_FILE_TOOLS: &[&str] = &["file_read", "file_search", "attachment_copy"];
 /// Upper bound for an Agent definition's Run Tool Parallelism ceiling.
-pub const MAX_TOOL_PARALLELISM: u8 = 16;
+pub const MAX_TOOL_PARALLELISM: u8 = 64;
 fn sequential_tools() -> u8 {
 	1
 }
 fn is_sequential_tools(value: &u8) -> bool {
 	*value == 1
 }
-pub const REQUIRED_TOOLS: &[&str] = &["workspace_read", "human_request"];
+pub const REQUIRED_TOOLS: &[&str] = &["thread_read", "human_request"];
 pub const DEFAULT_TOOLS: &[&str] = &[
 	"connection_request",
-	"workspace_observe",
-	"workspace_search",
-	"workspace_wait",
+	"thread_observe",
+	"thread_search",
+	"task_wait",
 	"skill_list",
 	"skill_load",
 	"skill_read",
@@ -40,15 +45,23 @@ pub const DEFAULT_TOOLS: &[&str] = &[
 	"task_delegate",
 	"agent_discover",
 	"artifact_publish",
-	"workspace_message",
+	"thread_message",
 	"attachment_copy",
 	"memory_mutate",
 	"memory_recall",
 	"memory_reflect",
+	"duty_create",
+	"duty_list",
+	"duty_update",
+	"duty_delete",
 ];
+/// The core capability `schedules` (#557): on by default, so its tools are
+/// default tools an Agent definition removes with `remove_default`.
+pub const SCHEDULE_TOOLS: &[&str] = &["duty_create", "duty_list", "duty_update", "duty_delete"];
 /// Default builtins that act on the Agent's own memory. Without a memory
 /// provider every call would be refused, so a Run excludes them instead of
-/// offering them (#600, #617).
+/// offering them (#600, #617). Binding resolution gives an Agent that binds
+/// no provider Built-in Memory (#852).
 pub const MEMORY_TOOLS: &[&str] = &["memory_mutate", "memory_recall", "memory_reflect"];
 /// Whether a resolved definition is a memory provider. A native conversation
 /// or semantic memory source (a definition with `schema_version`) is a
@@ -90,9 +103,6 @@ pub fn definition_references(
 			if let Some(embedding) = &config.reference_embedding {
 				result.push((local(embedding), "embedding".into()));
 			}
-			if let Some(summary) = config.context_summary() {
-				result.push((local(&summary.model), "model".into()));
-			}
 			for normalized in entry.normalized_bindings(&identity.registry_deployment)? {
 				let kind = match normalized.binding.kind {
 					BindingKind::Tool => "tool",
@@ -101,7 +111,9 @@ pub fn definition_references(
 					BindingKind::Memory => "memory",
 					BindingKind::Source => "source",
 					BindingKind::Decider => "decider",
-					BindingKind::ExternalService => "external_service",
+					// An Agent no longer binds an External service (#738): an
+					// older version's Binding is no edge of its closure.
+					BindingKind::ExternalService => continue,
 				};
 				result.push((normalized.binding.target, kind.into()));
 			}
@@ -160,18 +172,24 @@ pub fn definition_references(
 				declaration.validate()?;
 				result.extend(declaration.references());
 			}
-			result.extend(
-				[
-					(provider.policy.extraction, "model"),
-					(provider.policy.derivation, "model"),
-					(provider.policy.reflection, "model"),
-					(provider.policy.embedding, "embedding"),
-					(provider.policy.reranker, "reranker"),
-					(provider.policy.tokenizer, "tokenizer"),
-				]
-				.into_iter()
-				.map(|(r, k)| (local(&r), k.into())),
-			);
+			for role in [
+				provider.policy.extraction,
+				provider.policy.derivation,
+				provider.policy.reflection,
+			] {
+				if let crate::memory::RoleModel::Entry(reference) = role {
+					result.push((local(&reference), "model".into()));
+				}
+			}
+			if let Some(reference) = provider.policy.embedding {
+				result.push((local(&reference), "embedding".into()));
+			}
+			// The built-in provider's fixed local algorithms are implementation
+			// details, rather than independent user-selected Registry dependencies.
+			if !memory_defaults::is_builtin_memory(entry) {
+				result.push((local(&provider.policy.reranker), "reranker".into()));
+				result.push((local(&provider.policy.tokenizer), "tokenizer".into()));
+			}
 		}
 		"source" => {
 			let source: crate::memory::SourceConfig = serde_json::from_value(entry.config.clone())?;
@@ -228,14 +246,16 @@ pub struct AgentBindings {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub exposure: Option<ExposurePolicy>,
 	/// Projection Version this Agent version's Runs render with (ADR 0015).
-	/// Omitted means Legacy and is not serialized, so existing definitions,
+	/// Omitted means Native and is not serialized, so existing definitions,
 	/// their digests and Binding snapshots stay byte-identical.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub projection_version: Option<crate::projection::ProjectionVersion>,
+	#[schemars(with = "Option<crate::projection::ProjectionVersion>")]
+	pub projection_version: Option<crate::projection::ProjectionPin>,
 	/// Harness Contract this Agent version's Runs render with (#531). Omitted
-	/// means `legacy@1` and is not serialized, like `projection_version`.
+	/// means `structured@4` and is not serialized, like `projection_version`.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub harness_contract: Option<crate::harness_contract::HarnessContract>,
+	#[schemars(with = "Option<crate::harness_contract::HarnessContract>")]
+	pub harness_contract: Option<crate::harness_contract::HarnessContractPin>,
 	/// Prompt-caching opt-in pinned by every Run of this Agent (ADR 0019).
 	/// Omitted means `off` and is not serialized, like `projection_version`.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,36 +299,16 @@ impl AgentBindings {
 					.bindings
 					.iter()
 					.any(|b| matches!(b.kind, BindingKind::Skill | BindingKind::Source))
-			|| self
-				.remove_default
-				.iter()
-				.any(|name| name != COMPACTION_DEFAULT && !defaults.contains(&name.as_str()))
+			// Saved definitions name the Workspace tools the Thread tools replace.
+			|| self.remove_default.iter().any(|name| {
+				!defaults.contains(&crate::tool::thread_tools::current(name))
+			})
 			|| self.remove_default.iter().collect::<BTreeSet<_>>().len()
 				!= self.remove_default.len()
 		{
 			return Err(Error::Invalid(
 				"invalid Binding schema, defaults or Agent instructions".into(),
 			));
-		}
-		if let Some(version) = self.projection_version
-			&& !version.is_implemented()
-		{
-			return Err(Error::Invalid(format!(
-				"Projection Version {version} is not implemented"
-			)));
-		}
-		if let Some(contract) = self.harness_contract {
-			let projection = self.projection_version.unwrap_or_default();
-			if !contract.is_implemented() {
-				return Err(Error::Invalid(format!(
-					"Harness Contract {contract} is not implemented"
-				)));
-			}
-			if !contract.supports(projection) {
-				return Err(Error::Invalid(format!(
-					"Harness Contract {contract} does not support Projection Version {projection}"
-				)));
-			}
 		}
 		let mut targets = BTreeSet::new();
 		for binding in &self.bindings {
@@ -327,18 +327,6 @@ impl AgentBindings {
 			if !targets.insert(&binding.target) {
 				return Err(Error::Invalid("duplicate Binding target".into()));
 			}
-		}
-		if !self.has_memory_binding()
-			&& self.bindings.iter().any(|b| {
-				b.kind == BindingKind::Tool
-					&& b.target
-						.id
-						.strip_prefix("aidash.")
-						.is_some_and(|operation| MEMORY_TOOLS.contains(&operation))
-			}) {
-			return Err(Error::Invalid(
-				"memory tools require a memory provider".into(),
-			));
 		}
 		if self.bindings.iter().any(|b| b.kind == BindingKind::Skill)
 			&& self
@@ -396,41 +384,31 @@ impl AgentBindings {
 	fn has_memory_binding(&self) -> bool {
 		self.bindings.iter().any(|b| b.kind == BindingKind::Memory)
 	}
-	pub fn context_summary(&self) -> Option<&crate::context::policy::SummaryPolicy> {
-		match self.context_policy.as_ref()? {
-			crate::context::policy::ContextPolicy::RecoveryV1 { summary, .. } => summary.as_ref(),
-		}
-	}
 	pub fn normalize(&self, node: &str) -> Result<Vec<NormalizedBinding>> {
-		self.normalize_with_compaction(node, None)
+		self.normalize_mode(node, 0)
 	}
-	pub fn normalize_with_compaction(
-		&self,
-		node: &str,
-		compaction_override: Option<&QualifiedRef>,
-	) -> Result<Vec<NormalizedBinding>> {
-		self.normalize_mode(node, compaction_override, 0)
-	}
-	fn normalize_version(
-		&self,
-		node: &str,
-		compaction_override: Option<&QualifiedRef>,
-		legacy: bool,
-	) -> Result<Vec<NormalizedBinding>> {
-		self.normalize_mode(node, compaction_override, if legacy { 1 } else { 0 })
-	}
-	fn normalize_mode(
-		&self,
-		node: &str,
-		compaction_override: Option<&QualifiedRef>,
-		mode: u8,
-	) -> Result<Vec<NormalizedBinding>> {
+	/// `mode % HISTORICAL_DEFAULT_SETS` picks the default Tool set an Agent
+	/// version was normalized with (0 today, 1–7 historical, where 5 is
+	/// today's set before the Schedule tools of #557, which sets 1–5 lack, 6
+	/// is today's set before the file tools moved to 1.0.1 with #745, which
+	/// sets 1–6 predate, and 7 is today's set before the Thread tools of
+	/// #1008 replaced the Workspace tools, which every historical set binds);
+	/// `mode >= HISTORICAL_DEFAULT_SETS` also binds `memory_mutate` and
+	/// `subnode_task` at the 1.0.0 they had before they moved to 1.1.0.
+	fn normalize_mode(&self, node: &str, mode: u8) -> Result<Vec<NormalizedBinding>> {
 		self.validate()?;
+		let previous_builtin_versions = mode >= HISTORICAL_DEFAULT_SETS;
+		let mode = mode % HISTORICAL_DEFAULT_SETS;
+		let workspace_tools = mode != 0;
+		let previous_file_tools = mode != 0 && mode != 7;
+		// Sets 6 and 7 are today's set in every other way.
+		let mode = if matches!(mode, 6 | 7) { 0 } else { mode };
 		if mode != 0
 			&& self.remove_default.iter().any(|name| {
 				(mode == 1 && matches!(name.as_str(), "attachment_copy" | "workspace_search"))
 					|| (mode == 2 && name == "workspace_search")
 					|| (mode == 3 && name == "attachment_copy")
+					|| SCHEDULE_TOOLS.contains(&name.as_str())
 			}) {
 			return Err(Error::Invalid("unknown historical default".into()));
 		}
@@ -441,29 +419,65 @@ impl AgentBindings {
 		let required_tools = policy.required_tools();
 		let support = policy.skill_support_tools();
 		for operation in required_tools.iter().chain(&policy.default_tools()) {
+			// A historical set binds the Workspace tool a Thread tool replaces.
+			let current = *operation;
+			let operation = &if workspace_tools {
+				crate::tool::thread_tools::former(current).unwrap_or(current)
+			} else {
+				current
+			};
 			if (mode == 1 && matches!(*operation, "workspace_search" | "attachment_copy"))
 				|| (mode == 2 && *operation == "workspace_search")
 				|| (mode == 3 && *operation == "attachment_copy")
+				|| (mode != 0 && SCHEDULE_TOOLS.contains(operation))
 			{
 				continue;
 			}
-			let required = required_tools.contains(operation);
-			if !required && self.remove_default.iter().any(|name| name == operation) {
+			let required = required_tools.contains(&current);
+			// A definition may remove a Thread tool under either name.
+			if !required
+				&& self.remove_default.iter().any(|name| {
+					name == operation || crate::tool::thread_tools::current(name) == current
+				}) {
 				continue;
 			}
 			let mut target = QualifiedRef::builtin(node, operation);
-			if mode == 1 || (mode == 3 && *operation != "workspace_read") {
+			// Mode 2 predates image retrieval and mode 4 predates Thread
+			// Attachment images (#622). `workspace_read` keeps the version each
+			// pinned; `workspace_message` and `workspace_search` move to 1.1.0,
+			// which only adds inputs (see `upgraded`).
+			if mode == 1
+				|| (mode == 3 && *operation != "workspace_read")
+				|| (previous_file_tools && POD_FILE_TOOLS.contains(operation))
+			{
 				target.version = "1.0.0".into();
 			} else if mode == 2 && *operation == "workspace_read" {
 				target.version = "1.0.1".into();
-			} else if (mode == 0 || mode == 3)
-				&& *operation == "workspace_read"
+			}
+			let pinned: &[&str] = match *operation {
+				"workspace_read" if matches!(mode, 0 | 3 | 4 | 5) => &["1.0.0", "1.0.1", "1.1.0"],
+				"workspace_message" if matches!(mode, 0 | 5) => &["1.0.0", "1.0.1", "1.1.0"],
+				"workspace_search" if matches!(mode, 0 | 5) => &["1.0.0", "1.1.0"],
+				_ => &[],
+			};
+			if let Some(binding) = self.bindings.iter().find(|b| {
+				b.target.id == target.id
+					&& b.target.registry_deployment == node
+					&& pinned.contains(&b.target.version.as_str())
+			}) {
+				target = binding.target.clone();
+			} else if POD_FILE_TOOLS.contains(operation)
 				&& let Some(binding) = self.bindings.iter().find(|b| {
 					b.target.id == target.id
 						&& b.target.registry_deployment == node
-						&& matches!(b.target.version.as_str(), "1.0.0" | "1.0.1" | "1.1.0")
+						&& b.target.version == "1.0.0"
 				}) {
+				// An Agent that binds the declaration from before #745 keeps it as
+				// its default rather than gaining a second one under the same alias.
 				target = binding.target.clone();
+			}
+			if previous_builtin_versions && matches!(*operation, "memory_mutate" | "subnode_task") {
+				target.version = "1.0.0".into();
 			}
 			let explicit = self
 				.bindings
@@ -478,7 +492,7 @@ impl AgentBindings {
 				binding: explicit.cloned().unwrap_or_else(|| Binding::tool(target)),
 				origin: if required {
 					BindingOrigin::Required
-				} else if has_skills && support.contains(operation) {
+				} else if has_skills && support.contains(&current) {
 					BindingOrigin::SkillSupport
 				} else if explicit.is_some() {
 					BindingOrigin::Explicit
@@ -499,7 +513,9 @@ impl AgentBindings {
 			}
 		}
 		source_defaults::add_workspace_observation(node, &mut result)?;
-		defaults::add_compaction(self, node, compaction_override, &mut result)?;
+		if !self.has_memory_binding() {
+			result.push(memory_defaults::binding(node));
+		}
 		if result.len() > MAX_BINDINGS {
 			return Err(Error::Invalid(
 				"expanded Bindings exceed 128 entries".into(),
@@ -515,23 +531,10 @@ impl AgentBindings {
 pub struct AgentNormalization {
 	pub schema_version: u8,
 	pub registry_deployment: String,
-	/// Exact explicit compaction replacement, resolved by trusted registration.
-	pub compaction_override: Option<QualifiedRef>,
 	pub bindings: Vec<NormalizedBinding>,
 }
 impl Entry {
 	pub fn normalize_agent(&mut self, node: &str) -> Result<()> {
-		let replacement = self
-			.binding_normalization
-			.as_ref()
-			.and_then(|saved| saved.compaction_override.clone());
-		self.normalize_agent_with_compaction(node, replacement.as_ref())
-	}
-	pub fn normalize_agent_with_compaction(
-		&mut self,
-		node: &str,
-		replacement: Option<&QualifiedRef>,
-	) -> Result<()> {
 		if self.kind != "agent" {
 			if self.binding_normalization.is_some() {
 				return Err(Error::Invalid(
@@ -544,41 +547,34 @@ impl Entry {
 		self.binding_normalization = Some(AgentNormalization {
 			schema_version: BINDING_SCHEMA,
 			registry_deployment: node.into(),
-			compaction_override: replacement.cloned(),
-			bindings: config.normalize_with_compaction(node, replacement)?,
+			bindings: config.normalize(node)?,
 		});
 		Ok(())
 	}
 	pub fn normalized_bindings(&self, node: &str) -> Result<Vec<NormalizedBinding>> {
 		let config: AgentBindings = serde_json::from_value(self.config.clone())?;
-		let replacement = self
-			.binding_normalization
-			.as_ref()
-			.and_then(|saved| saved.compaction_override.as_ref());
 		if let Some(saved) = &self.binding_normalization {
 			if saved.schema_version != BINDING_SCHEMA || saved.registry_deployment != node {
 				return Err(Error::Invalid(
 					"Agent normalization differs from its immutable definition".into(),
 				));
 			}
-			let current = config.normalize_with_compaction(node, replacement);
-			let legacy = config.normalize_version(node, replacement, true);
-			if !current.is_ok_and(|expected| saved.bindings == expected)
-				&& !legacy.is_ok_and(|expected| saved.bindings == expected)
-				&& !config
-					.normalize_mode(node, replacement, 2)
-					.is_ok_and(|expected| saved.bindings == expected)
-				&& !config
-					.normalize_mode(node, replacement, 3)
-					.is_ok_and(|expected| saved.bindings == expected)
-			{
+			// A saved normalization is compared, and resolved, with the tool
+			// versions it would bind today.
+			let saved_bindings = upgraded(node, saved.bindings.clone());
+			let matches = |mode: u8| {
+				config
+					.normalize_mode(node, mode)
+					.is_ok_and(|expected| upgraded(node, expected) == saved_bindings)
+			};
+			if !(0..2 * HISTORICAL_DEFAULT_SETS).any(matches) {
 				return Err(Error::Invalid(
 					"Agent normalization differs from its immutable definition".into(),
 				));
 			}
-			return Ok(saved.bindings.clone());
+			return Ok(saved_bindings);
 		}
-		config.normalize_with_compaction(node, replacement)
+		config.normalize(node)
 	}
 
 	/// Whether this Agent version pins the builtin Tool that can select Thread Attachments.
@@ -594,10 +590,38 @@ impl Entry {
 	}
 }
 
+/// Bind `workspace_message` 1.0.1 and `workspace_search` 1.0.0 as 1.1.0, in
+/// Agent versions normalized before #622 part 2 too. 1.1.0 only adds inputs
+/// (Image Descriptions, and a selected Thread Attachment as an image query),
+/// so earlier calls behave the same; without it a pinned 1.0.1 could not post
+/// an image, since every posted image needs a description. This is an owner
+/// decision (2026-11-13) that departs, for these two tools only, from #640's
+/// rule that a pinned tool does not change. `workspace_wait` 1.0.0 binds as
+/// 1.1.0 on the same grounds: 1.1.0 only adds the optional `on_trigger` and a
+/// longer maximum wait (#1011, lead's call recorded in PR #1014).
+/// `workspace_read` keeps its pins: its versions decide whether an Agent can
+/// select a Thread Attachment at all.
+fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedBinding> {
+	for item in &mut bindings {
+		let target = &mut item.binding.target;
+		if target.registry_deployment == node
+			&& matches!(
+				(target.id.as_str(), target.version.as_str()),
+				("aidash.workspace_message", "1.0.1")
+					| ("aidash.workspace_search", "1.0.0")
+					| ("aidash.workspace_wait", "1.0.0")
+			) {
+			target.version = "1.1.0".into();
+		}
+	}
+	bindings
+}
+
 fn attachment_selection_tool(identity: &QualifiedRef, narrow: &Narrowing, node: &str) -> bool {
 	identity.registry_deployment == node
-		&& identity.id == "aidash.workspace_read"
-		&& matches!(identity.version.as_str(), "1.0.1" | "1.1.0")
+		&& (identity.id == "aidash.workspace_read"
+			&& matches!(identity.version.as_str(), "1.0.1" | "1.1.0")
+			|| identity.id == "aidash.thread_read")
 		&& [("kind", "attachment"), ("representation", "model_input")]
 			.iter()
 			.all(|(key, value)| {
@@ -647,9 +671,23 @@ impl QualifiedRef {
 		Self {
 			registry_deployment: node.into(),
 			id: format!("aidash.{operation}"),
-			version: if operation == "workspace_read" {
+			version: if matches!(
+				operation,
+				"workspace_read"
+					| "workspace_search"
+					| "workspace_message"
+					| "memory_mutate"
+					| "subnode_task"
+					// Gained `draft` for free-form generation (#1012).
+					| "task_assign"
+					// Gained `on_trigger` and a 30-day wait (#1011).
+					| "workspace_wait"
+			) {
 				"1.1.0"
-			} else if matches!(operation, "workspace_observe" | "workspace_message") {
+			} else if matches!(
+				operation,
+				"workspace_observe" | "file_read" | "file_search" | "attachment_copy"
+			) {
 				"1.0.1"
 			} else {
 				"1.0.0"
@@ -987,15 +1025,38 @@ pub struct BindingSnapshot {
 	pub remote: bool,
 	pub bindings: Vec<ResolvedBinding>,
 	pub definitions: Vec<ResolvedDefinition>,
-	/// Public Deployment Administrator Agent transports retain the receiver's complete admitted closure.
-	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub foreign_agents: Vec<ForeignAgentSnapshot>,
 	/// The Skills of each Agent Plugin copy the Agent definition takes in, in its order.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub agent_plugins: Vec<crate::agent_plugin::PinnedAgentPlugin>,
 }
 
+/// Why a Workbench test does not offer a Schedule tool (#557).
+pub const WORKBENCH_SCHEDULE_EXCLUSION: &str = "Schedules are not offered in Workbench tests";
+
 impl BindingSnapshot {
+	/// The Bindings a Workbench test offers. A sandboxed test cannot register a
+	/// real Schedule, and the four Schedule tools would take about a quarter of
+	/// the default test token limit, so the test excludes them (#557). Both the
+	/// admission and each step apply this, so their snapshots stay equal.
+	pub fn for_workbench_test(mut self) -> Self {
+		for binding in &mut self.bindings {
+			if binding.excluded_reason.is_none()
+				&& binding.definition.kind == "tool"
+				&& binding
+					.definition
+					.config
+					.get("provider")
+					.and_then(Value::as_str)
+					== Some("core.duties@1")
+			{
+				binding.excluded_reason = Some(WORKBENCH_SCHEDULE_EXCLUSION.into());
+				// An excluded tool carries no Provider implementation.
+				binding.provider_implementation = None;
+			}
+		}
+		self
+	}
+
 	/// Whether the admitted, pinned Tools can select a Thread Attachment for model input.
 	pub fn supports_thread_attachment_selection(&self) -> bool {
 		self.bindings.iter().any(|binding| {
@@ -1031,72 +1092,12 @@ impl BindingSnapshot {
 					&& definition.identity.version == version
 			})
 			.and_then(|model| {
-				serde_json::from_value::<crate::model::ModelConfig>(model.definition.config.clone())
-					.ok()
+				crate::model::ModelConfig::from_stored(model.definition.config.clone()).ok()
 			})
 			.is_some_and(|model| {
 				model.modalities.iter().any(|modality| modality == "image")
 					&& model.has_current_media_route_for_type("image/png")
 			})
-	}
-}
-
-/// One authenticated receiver's public closure. Nested foreign or private
-/// dependencies require their own supported disclosure/admission protocol.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ForeignAgentSnapshot {
-	pub schema_version: u8,
-	pub agent: QualifiedRef,
-	pub bindings: Vec<ResolvedBinding>,
-	pub definitions: Vec<ResolvedDefinition>,
-}
-
-impl ForeignAgentSnapshot {
-	pub fn snapshot(&self) -> BindingSnapshot {
-		BindingSnapshot {
-			schema_version: self.schema_version,
-			agent: self.agent.clone(),
-			remote: true,
-			bindings: self.bindings.clone(),
-			definitions: self.definitions.clone(),
-			foreign_agents: vec![],
-			agent_plugins: vec![],
-		}
-	}
-	pub fn from_snapshot(snapshot: BindingSnapshot) -> Result<Self> {
-		if !snapshot.remote || !snapshot.foreign_agents.is_empty() {
-			return Err(Error::Invalid(
-				"foreign Agent requires a single receiver closure".into(),
-			));
-		}
-		let result = Self {
-			schema_version: snapshot.schema_version,
-			agent: snapshot.agent,
-			bindings: snapshot.bindings,
-			definitions: snapshot.definitions,
-		};
-		result.validate()?;
-		Ok(result)
-	}
-	pub fn validate(&self) -> Result<()> {
-		if self.definitions.iter().any(|definition| {
-			definition.identity.registry_deployment != self.agent.registry_deployment
-				|| definition.definition.installation.is_some()
-				|| matches!(
-					definition.definition.kind.as_str(),
-					"memory" | "source" | "skill"
-				) && !source_defaults::workspace_observation()
-					.is_ok_and(|source| source == definition.definition)
-				|| definition.definition.kind == "agent"
-					&& serde_json::from_value::<AgentBindings>(definition.definition.config.clone())
-						.is_ok_and(|agent| !agent.agent_plugins.is_empty())
-		}) {
-			return Err(Error::Invalid(
-				"foreign Agent has an unsupported private or cross-Node dependency".into(),
-			));
-		}
-		self.snapshot().validate()
 	}
 }
 
@@ -1227,47 +1228,19 @@ impl BindingSnapshot {
 			serde_json::from_value(agent_definition.definition.config.clone())?;
 		config.validate()?;
 		self.validate_closure(&config, &definitions)?;
-		let expected_foreign =
-			self.definitions
-				.iter()
-				.try_fold(BTreeSet::new(), |mut roots, definition| {
-					for (reference, kind) in
-						definition_references(&definition.identity, &definition.definition)?
-					{
-						if kind == "agent"
-							&& reference.registry_deployment
-								!= definition.identity.registry_deployment
-						{
-							roots.insert(reference);
-						}
-					}
-					Ok::<_, Error>(roots)
-				})?;
-		let mut foreign = BTreeSet::new();
-		for snapshot in &self.foreign_agents {
-			snapshot.validate()?;
-			if !expected_foreign.contains(&snapshot.agent)
-				|| !foreign.insert(snapshot.agent.clone())
-			{
+		// An Agent cannot bind an Agent on another Node; work for one is handed
+		// over with a Remote Grant instead.
+		for definition in &self.definitions {
+			if definition_references(&definition.identity, &definition.definition)?
+				.into_iter()
+				.any(|(reference, kind)| {
+					kind == "agent"
+						&& reference.registry_deployment != definition.identity.registry_deployment
+				}) {
 				return Err(Error::Invalid(
-					"foreign Agent snapshot has an unrelated or duplicate root".into(),
+					"snapshot binds an Agent on another Node".into(),
 				));
 			}
-			for definition in &snapshot.definitions {
-				if definitions
-					.get(&definition.identity)
-					.is_none_or(|saved| **saved != *definition)
-				{
-					return Err(Error::Invalid(
-						"foreign Agent closure differs from the pinned definitions".into(),
-					));
-				}
-			}
-		}
-		if foreign != expected_foreign {
-			return Err(Error::Invalid(
-				"snapshot lacks an exact foreign Agent closure".into(),
-			));
 		}
 		if config.instructions.trim().is_empty()
 			&& !config.has_plugin_skills()
@@ -1324,7 +1297,9 @@ impl BindingSnapshot {
 						Error::Invalid("Provider tool snapshot lacks pinned parameters".into())
 					})?)?;
 					let model_config: crate::model::ModelConfig =
-						serde_json::from_value(definitions[&model].definition.config.clone())?;
+						crate::model::ModelConfig::from_stored(
+							definitions[&model].definition.config.clone(),
+						)?;
 					tool.eligible(&model_config)?;
 				} else if binding.narrow.provider_tool.is_some() {
 					return Err(Error::Invalid(
@@ -1380,17 +1355,24 @@ impl BindingSnapshot {
 			}
 		}
 		for operation in policy.required_tools() {
-			let identity = QualifiedRef::builtin(&self.agent.registry_deployment, operation);
+			// An Agent normalized before #1008 binds the Workspace tool the
+			// Thread tool replaces.
+			let names = std::iter::once(operation)
+				.chain(crate::tool::thread_tools::former(operation))
+				.collect::<Vec<_>>();
 			if !self.bindings.iter().any(|binding| {
-				(binding.identity == identity
-					|| (operation == "workspace_read"
-						&& binding.identity.registry_deployment == identity.registry_deployment
-						&& binding.identity.id == identity.id
-						&& matches!(
-							binding.identity.version.as_str(),
-							"1.0.0" | "1.0.1" | "1.1.0"
-						))) && binding.origin == BindingOrigin::Required
-					&& binding.alias.as_deref() == Some(operation)
+				names.iter().any(|name| {
+					let identity = QualifiedRef::builtin(&self.agent.registry_deployment, name);
+					(binding.identity == identity
+						|| (*name == "workspace_read"
+							&& binding.identity.registry_deployment
+								== identity.registry_deployment
+							&& binding.identity.id == identity.id
+							&& matches!(
+								binding.identity.version.as_str(),
+								"1.0.0" | "1.0.1" | "1.1.0"
+							))) && binding.alias.as_deref() == Some(*name)
+				}) && binding.origin == BindingOrigin::Required
 					&& binding.excluded_reason.is_none()
 			}) {
 				return Err(Error::Invalid(format!(

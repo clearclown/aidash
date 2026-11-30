@@ -186,15 +186,11 @@ pub fn assert_json_rejection(response: TestResponse, status: u16) {
 	assert!(response.text().starts_with(prefix), "{}", response.text());
 }
 
-#[allow(dead_code)] // Used by workspace-oriented endpoint suites.
-pub async fn workspace(client: &APIClient, title: &str) -> Value {
+#[allow(dead_code)] // Used by thread-oriented endpoint suites.
+pub async fn thread(client: &APIClient, title: &str) -> Value {
 	assert_json(
 		client
-			.post(
-				"/api/workspaces",
-				&json!({"title": title, "goal": "Endpoint integration test"}),
-				"json",
-			)
+			.post("/api/threads", &json!({"title": title}), "json")
 			.await
 			.unwrap(),
 		200,
@@ -273,9 +269,8 @@ pub fn anonymous_client(endpoint: EndpointFuture) -> ClientFuture {
 		.shared()
 }
 
-/// Positive native Run fixtures use an admitted graph, including Node defaults
-/// except compaction: a Run starts only once its Decider is approved (#540), and
-/// these fixtures approve agents one entry at a time.
+/// Positive native Run fixtures use an admitted graph, including Node defaults.
+/// These fixtures approve agents one entry at a time.
 #[allow(dead_code)]
 pub async fn register_fixture_agent(fixture: &EndpointFixture, id: &str) {
 	let model = format!("{id}-fixture-model");
@@ -286,12 +281,12 @@ pub async fn register_fixture_agent(fixture: &EndpointFixture, id: &str) {
 		(
 			"model",
 			model.as_str(),
-			json!({"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"agent",
 			id,
-			json!({"schema_version":1,"model":{"id":model,"version":"1.0.0"},"instructions":"Native Run fixture","bindings":[],"remove_default":["compaction"]}),
+			json!({"schema_version":1,"model":{"id":model,"version":"1.0.0"},"instructions":"Native Run fixture","bindings":[],"remove_default":[]}),
 		),
 	] {
 		fixture.runtime.registry.register(&tenant, serde_json::from_value(json!({"id":key,"version":"1.0.0","kind":kind,"name":{"en":key},"description":{"en":"Native Run fixture"},"schema":{},"config":config})).unwrap()).await.unwrap();

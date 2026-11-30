@@ -1,5 +1,5 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../../execution/tests/support/legacy.rs"]
+#[path = "../../../execution/tests/support/fixtures.rs"]
 mod common;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::{federation::Federation, store::Store};
@@ -20,8 +20,10 @@ async fn peer(
 	common::peer_request(app, (from, "acme"), &receiver, "alice", path, input).await
 }
 #[rstest::rstest]
+#[case::active(false)]
+#[case::retired(true)]
 #[tokio::test]
-async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect(
+async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	#[future(awt)]
 	#[from(common::native_peer)]
 	first: common::PeerFixture,
@@ -29,6 +31,7 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 	#[from(common::native_peer)]
 	#[with("aidash://admission-host")]
 	second: common::PeerFixture,
+	#[case] retire: bool,
 ) {
 	let (a, au, aschema) = first.runtime.parts();
 	let (b, bu, bschema) = second.runtime.parts();
@@ -42,10 +45,9 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 		"1.0.0",
 	)] = json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 	assert_eq!(
-		request(
+		common::post(
 			&aa,
 			&a.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":ap})
 		)
@@ -65,9 +67,57 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 	let grant = Uuid::new_v4();
 	let input = json!({"id":grant,"node_id":default_node(&b.store,"acme").await,"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300});
 	let path = format!("/api/tasks/{task}/remote-grants");
-	let (status, prepared) = request(&aa, &at, "POST", &path, input.clone()).await;
+	let (status, prepared) = common::post(&aa, &at, &path, input.clone()).await;
 	assert_eq!(status, 200, "{prepared}");
 	let admit = "/federation/v0.1/scoped/execution/admissions";
+	if retire {
+		use reinhardt::query::{Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query};
+
+		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+		let mut agent = b.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+		agent.config["projection_version"] = json!("ordered");
+		let changed = sqlx::query(
+			&Query::update()
+				.table(Alias::new("registry"))
+				.value(Alias::new("metadata"), serde_json::to_value(agent).unwrap())
+				.and_where(Expr::col("tenant").eq("acme"))
+				.and_where(Expr::col("id").eq("research"))
+				.and_where(Expr::col("version").eq("1.0.0"))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(b.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		assert_eq!(changed.rows_affected(), 1);
+
+		let (status, refused) = peer(&ba, (&a, &b), admit, json!({"grant_id":grant})).await;
+		assert_eq!(status, 409, "{refused}");
+		assert_eq!(refused["code"], "projection_retired");
+		assert!(
+			refused["error"]
+				.as_str()
+				.unwrap()
+				.contains("PROJECTION_RETIRED")
+		);
+		let admission: Option<Uuid> = sqlx::query_scalar(
+			&Query::select()
+				.column("grant_id")
+				.from("authorization_remote_admissions")
+				.and_where(Expr::col("grant_id").eq(Expr::value(grant)))
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(b.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		assert_eq!(admission, None);
+		assert!(b.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
+		drop(aa);
+		drop(ba);
+		cleanup(a, &au, &aschema).await;
+		cleanup(b, &bu, &bschema).await;
+		return;
+	}
 	let (first, second) = tokio::join!(
 		peer(&ba, (&a, &b), admit, json!({"grant_id":grant})),
 		peer(&ba, (&a, &b), admit, json!({"grant_id":grant}))
@@ -108,7 +158,7 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 	let replacement = Uuid::new_v4();
 	let mut another = input.clone();
 	another["id"] = json!(replacement);
-	assert_eq!(request(&aa, &at, "POST", &path, another).await.0, 200);
+	assert_eq!(common::post(&aa, &at, &path, another).await.0, 200);
 	assert_eq!(
 		peer(&fresh_app, (&a, &b), admit, json!({"grant_id":replacement}))
 			.await
@@ -116,14 +166,13 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 		409,
 		"another grant cannot replace the task's existing admission"
 	);
-	// Receiver policy scopes a foreign workspace by its qualified source ID.
+	// Receiver policy scopes a foreign thread by its qualified source ID.
 	let mut denied = bp.clone();
-	denied["policies"].as_array_mut().unwrap().push(json!({"id":"deny-foreign-workspace","effect":"deny","subjects":{"any":true},"actions":["workspace.read"],"resources":{"kinds":["workspace"]},"condition":{"op":"eq","left":{"source":"resource","path":"/source_node"},"right":{"source":"literal","value":default_node(&a.store,"acme").await}}}));
+	denied["policies"].as_array_mut().unwrap().push(json!({"id":"deny-foreign-thread","effect":"deny","subjects":{"any":true},"actions":["thread.read"],"resources":{"kinds":["thread"]},"condition":{"op":"eq","left":{"source":"resource","path":"/source_node"},"right":{"source":"literal","value":default_node(&a.store,"acme").await}}}));
 	assert_eq!(
-		request(
+		common::post(
 			&ba,
 			&b.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":denied})
 		)
@@ -136,10 +185,9 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 		403
 	);
 	assert_eq!(
-		request(
+		common::post(
 			&ba,
 			&b.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":2,"bundle":bp})
 		)
@@ -152,12 +200,11 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 		200
 	);
 	let mut denied_model = bp.clone();
-	denied_model["policies"].as_array_mut().unwrap().push(json!({"id":"deny-model-in-workspace","effect":"deny","subjects":{"any":true},"actions":["model.infer"],"resources":{"kinds":["model"]},"condition":{"op":"eq","left":{"source":"resource","path":"/source_workspace_id"},"right":{"source":"literal","value":source_task.workspace_id}}}));
+	denied_model["policies"].as_array_mut().unwrap().push(json!({"id":"deny-model-in-thread","effect":"deny","subjects":{"any":true},"actions":["model.infer"],"resources":{"kinds":["model"]},"condition":{"op":"eq","left":{"source":"resource","path":"/source_thread_id"},"right":{"source":"literal","value":source_task.thread_id}}}));
 	assert_eq!(
-		request(
+		common::post(
 			&ba,
 			&b.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":3,"bundle":denied_model})
 		)
@@ -168,13 +215,12 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 	assert_eq!(
 		peer(&fresh_app, (&a, &b), &verification, json!({})).await.0,
 		403,
-		"executor metadata checks must include the admitted workspace context"
+		"executor metadata checks must include the admitted thread context"
 	);
 	assert_eq!(
-		request(
+		common::post(
 			&ba,
 			&b.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":4,"bundle":bp})
 		)
@@ -185,10 +231,9 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 	let mut denied = ap.clone();
 	denied["policies"].as_array_mut().unwrap().push(json!({"id":"deny-source-task","effect":"deny","subjects":{"any":true},"actions":["task.read"],"resources":{"kinds":["task"]}}));
 	assert_eq!(
-		request(
+		common::post(
 			&aa,
 			&a.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":2,"bundle":denied})
 		)
@@ -200,10 +245,9 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 	assert_ne!(denied.0, 200);
 	assert!(!denied.1.to_string().contains("Research"));
 	assert_eq!(
-		request(
+		common::post(
 			&aa,
 			&a.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":3,"bundle":ap})
 		)
@@ -265,15 +309,9 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 		"receiver tenants must not receive unscoped source task events"
 	);
 	assert_eq!(
-		request(
-			&aa,
-			&at,
-			"POST",
-			&format!("{path}/{grant}/revoke"),
-			json!({})
-		)
-		.await
-		.0,
+		common::post(&aa, &at, &format!("{path}/{grant}/revoke"), json!({}))
+			.await
+			.0,
 		200
 	);
 	assert_ne!(
@@ -298,11 +336,10 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 	.await
 	.unwrap();
 	assert_eq!(count, 1);
-	let (status, candidate) = request(
+	let (status, candidate) = common::post(
 		&aa,
 		&at,
-		"POST",
-		&format!("/api/workspaces/{}/tasks", source_task.workspace_id),
+		&format!("/api/threads/{}/tasks", source_task.thread_id),
 		json!({"title":"Admission race","description":"Fixture"}),
 	)
 	.await;
@@ -312,10 +349,9 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 	let mut race_input = input.clone();
 	race_input["id"] = json!(race_grant);
 	assert_eq!(
-		request(
+		common::post(
 			&aa,
 			&at,
-			"POST",
 			&format!("/api/tasks/{}/remote-grants", candidate.id),
 			race_input
 		)
@@ -331,7 +367,7 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 		sqlx::query_scalar(
 			&reinhardt::query::Query::select()
 				.expr(reinhardt::query::Expr::cust("COUNT(*)"))
-				.from(reinhardt::query::Alias::new("runs"))
+				.from(reinhardt::query::Alias::new("task_executions"))
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(home_node = ? AND task_id = ?)".to_owned(),
 					vec![
@@ -372,7 +408,7 @@ async fn receiver_admission_is_idempotent_scoped_and_revalidated_after_reconnect
 		let count: i64 = sqlx::query_scalar(
 			&reinhardt::query::Query::select()
 				.expr(reinhardt::query::Expr::cust("COUNT(*)"))
-				.from(reinhardt::query::Alias::new("runs"))
+				.from(reinhardt::query::Alias::new("task_executions"))
 				.to_string(reinhardt::query::PostgresQueryBuilder),
 		)
 		.fetch_one(f.store.pool.fixture_driver())
@@ -421,10 +457,9 @@ async fn remote_home_child_summary_observes_terminal_transition(
 		"1.0.0",
 	)] = json!({"kind":"agent", "node":aidash_domain::nodes::NodeName::derived("acme")});
 	assert_eq!(
-		request(
+		common::post(
 			&aa,
 			&a.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
 		)
@@ -437,30 +472,23 @@ async fn remote_home_child_summary_observes_terminal_transition(
 	assert_eq!(common::set_peer_mapping(&b, "acme", "alice", json!({"node":default_node(&b.store,"acme").await.node,"source_node":default_node(&a.store,"acme").await,"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0})).await.0, 200);
 	let grant = Uuid::new_v4();
 	let path = format!("/api/tasks/{task}/remote-grants");
-	let (status, prepared) = request(&aa, &token, "POST", &path, json!({"id":grant,"node_id":default_node(&b.store,"acme").await,"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300})).await;
+	let (status, prepared) = common::post(&aa, &token, &path, json!({"id":grant,"node_id":default_node(&b.store,"acme").await,"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300})).await;
 	assert_eq!(status, 200, "{prepared}");
-	let (status, activation) = request(
-		&aa,
-		&token,
-		"POST",
-		&format!("{path}/{grant}/activate"),
-		json!({}),
-	)
-	.await;
+	let (status, activation) =
+		common::post(&aa, &token, &format!("{path}/{grant}/activate"), json!({})).await;
 	assert_eq!(status, 200, "{activation}");
 	let parent = a.store.task(&TEST_FIXTURE, task).await.unwrap();
-	let (status, child) = request(
+	let (status, child) = common::post(
 		&aa,
 		&token,
-		"POST",
-		&format!("/api/workspaces/{}/tasks", parent.workspace_id),
+		&format!("/api/threads/{}/tasks", parent.thread_id),
 		json!({"title":"Remote child","description":"Wait fixture","parent_id":task}),
 	)
 	.await;
 	assert_eq!(status, 200, "{child}");
 	let id = Uuid::parse_str(child["id"].as_str().unwrap()).unwrap();
 	let receiver = default_node(&a.store, "acme").await;
-	let command = json!({"grant_id":grant,"admission_id":activation["admission_id"],"operation":"workspace_children","data":{"parent_id":task}});
+	let command = json!({"grant_id":grant,"admission_id":activation["admission_id"],"operation":"thread_children","data":{"parent_id":task}});
 	let fetch = || {
 		common::peer_request(
 			&aa,

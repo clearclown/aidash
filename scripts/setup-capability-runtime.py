@@ -54,11 +54,15 @@ def main():
     parser.add_argument("--observe-allocations", action="store_true",
                         help="Capture allowlisted provider evidence before the controller observes it")
     parser.add_argument('--execution-pods', action='store_true', help='Enable protocol 2 admission')
-    parser.add_argument('--helper-image', help='Digest-pinned trusted Execution Pod helper image')
+    parser.add_argument('--helper-image', help='Digest-pinned Execution Pod base image built with --target pod-base')
+    parser.add_argument('--base-apply-immediately', action='store_true',
+                        help='Apply Execution Pod base changes immediately')
     parser.add_argument('--storage-class', help='Quota-enforcing CSI storage class with Delete reclaim policy')
     parser.add_argument('--proxy-endpoint', help='Internal Egress gateway IP origin')
     parser.add_argument('--proxy-namespace', help='Egress gateway namespace')
     parser.add_argument('--proxy-selector', action='append', default=[], help='Egress gateway label key=value')
+    parser.add_argument('--metadata-server-absent', action='store_true',
+                        help='Declare this cluster has no metadata server')
     parser.add_argument('--allow-docker', action='store_true', help='Allow Tenant-dedicated Docker Pods')
     args = parser.parse_args()
     if not re.fullmatch(r"aidash-[a-z0-9][a-z0-9-]{0,35}", args.name):
@@ -207,10 +211,10 @@ WantedBy=multi-user.target
     # Shared with the Rust capability runtime, whose Profile denies unknown fields:
     # Runner-only settings such as host_tasks stay out (the Runner defaults to 512).
     profile = {
-        "admission": True, "storage": str(directory / "objects"), "outbound_origins": [], "package_origins": [],
+        "admission": True, "storage": str(directory / "objects"), "outbound_origins": [],
         "working_bytes": 1073741824, "retained_bytes": 10737418240, "temporary_bytes": 268435456,
         "cpu": 2, "memory_bytes": 2147483648, "processes": 128,
-        "operation_seconds": 120, "maximum_seconds": 600, "install_seconds": 300,
+        "operation_seconds": 120, "maximum_seconds": 600,
         "idle_seconds": args.idle_seconds, "recovery_seconds": 604800, "grant_seconds": 3600,
         "approval_seconds": 86400, "output_bytes": 8388608, "staging_seconds": 86400,
         "runner": {
@@ -224,9 +228,10 @@ WantedBy=multi-user.target
     write_private(directory / "profile.json", json.dumps(profile, indent=2) + "\n")
     if args.execution_pods:
         execution_pods = {'enabled': True, 'helper_image': args.helper_image, 'storage_class': args.storage_class,
+                          'base_apply_immediately': args.base_apply_immediately,
                           'proxy_endpoint': args.proxy_endpoint, 'proxy_namespace': args.proxy_namespace,
                           'proxy_selector': selector, 'docker_runtime_class': 'aidash-gvisor-docker',
-                          'allow_docker': args.allow_docker}
+                          'allow_docker': args.allow_docker, 'metadata_server_absent': args.metadata_server_absent}
         write_private(directory / 'execution-pods.json', json.dumps(execution_pods, indent=2) + '\n')
     write_private(directory / "token", secrets.token_urlsafe(48) + "\n")
     print(json.dumps({"cluster": args.name, "profile": str(directory / "profile.json"), "image": image,

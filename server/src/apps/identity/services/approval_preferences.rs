@@ -21,7 +21,7 @@ use crate::authorization::{
 };
 use crate::federation::Federation;
 use crate::{Error, Result};
-use aidash_application::capabilities::approvals::{CALL_UNAPPROVED, DISCLOSE, INVOKE};
+use aidash_application::capabilities::approvals::{CALL_UNAPPROVED, INVOKE};
 use aidash_domain::approval_rules::{
 	ApprovalKind, ApprovalMode, ApprovalRule, MODE_RESOURCE, RuleEffect, RuleTarget,
 };
@@ -234,32 +234,6 @@ fn judged(
 				"capability.approve",
 			)
 		}
-		ApprovalKind::WebSearch => {
-			// A search rule names its provider, while its ceiling is judged on
-			// the destination a Run chooses.
-			let destination = id;
-			(
-				resource(
-					bundle,
-					"research",
-					destination,
-					json!({"destination": destination, "action": DISCLOSE}),
-				),
-				"capability.approve",
-			)
-		}
-		ApprovalKind::PageReading => {
-			let host = exact.unwrap_or(id);
-			(
-				resource(
-					bundle,
-					"research",
-					host,
-					json!({"destination": host, "action": DISCLOSE}),
-				),
-				"capability.approve",
-			)
-		}
 		ApprovalKind::Generation => {
 			let policy = exact.unwrap_or(id);
 			// Settings are read before a Task exists: the owner is the root
@@ -286,7 +260,6 @@ fn named_targets(bundle: &PolicyBundle, kind: ApprovalKind) -> BTreeSet<String> 
 		ApprovalKind::ToolCall => "tool",
 		ApprovalKind::Sampling => "sampling",
 		ApprovalKind::Outbound => "outbound",
-		ApprovalKind::WebSearch | ApprovalKind::PageReading => "research",
 		ApprovalKind::Generation => "generation",
 	};
 	bundle
@@ -319,15 +292,15 @@ fn effective(
 	if rule.effect != RuleEffect::Allow {
 		return true;
 	}
+	// An allow rule never approves a generated definition: its Catalog
+	// Approval is a person's decision, not an advance one (#1012, ADR 0143).
+	if rule.kind == ApprovalKind::Generation {
+		return false;
+	}
 	let mut candidates = BTreeSet::new();
 	match &rule.target {
 		RuleTarget::Exact(_) => {
 			candidates.insert(REPRESENTATIVE.to_owned());
-			// A search rule names its provider, while the ceiling it needs is
-			// judged on a destination the policy may name by id.
-			if rule.kind == ApprovalKind::WebSearch {
-				candidates.extend(named_targets(bundle, rule.kind));
-			}
 		}
 		RuleTarget::Every => {
 			candidates.insert(REPRESENTATIVE.to_owned());
@@ -822,14 +795,12 @@ impl ApprovalPreferences {
 		&self,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
-		workspace: Uuid,
 		thread: Uuid,
 	) -> Result<ThreadMode> {
 		let mut access = self.session(actor, origin).await?;
 		let result = async {
 			crate::apps::execution::capabilities::services::endpoints::readable_thread(
 				&mut access,
-				workspace,
 				thread,
 			)
 			.await?;
@@ -838,7 +809,7 @@ impl ApprovalPreferences {
 				access.identity.subject.clone(),
 			);
 			let row = repository::preference(&mut *access.tx, &tenant, &subject).await?;
-			let node = access.workspace_node(workspace).await?;
+			let node = access.thread_node(thread).await?;
 			let auto = auto_availability(&mut *access.tx, &tenant, &node).await?;
 			Ok(ThreadMode {
 				mode: repository::thread_mode(&mut *access.tx, &tenant, &subject, thread).await?,
@@ -862,7 +833,6 @@ impl ApprovalPreferences {
 		&self,
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
-		workspace: Uuid,
 		thread: Uuid,
 		input: ThreadModeUpdate,
 	) -> Result<ThreadMode> {
@@ -870,7 +840,6 @@ impl ApprovalPreferences {
 		let result = async {
 			crate::apps::execution::capabilities::services::endpoints::readable_thread(
 				&mut access,
-				workspace,
 				thread,
 			)
 			.await?;
@@ -897,7 +866,7 @@ impl ApprovalPreferences {
 			}
 			repository::set_thread_mode(&mut *access.tx, &tenant, &subject, thread, input.mode)
 				.await?;
-			let node = access.workspace_node(workspace).await?;
+			let node = access.thread_node(thread).await?;
 			let auto = auto_availability(&mut *access.tx, &tenant, &node).await?;
 			Ok(ThreadMode {
 				mode: input.mode,

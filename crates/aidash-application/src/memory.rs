@@ -4,6 +4,22 @@ use aidash_domain::{memory::*, registry::EntityRef};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+/// The units one retain request stored, and how many extracted facts the host
+/// dropped because it could not admit them.
+#[derive(Debug, Clone)]
+pub struct Retained {
+	pub units: Vec<Unit>,
+	pub dropped: usize,
+}
+
+/// The candidates one Run learning step proposed, and how many extracted facts
+/// the host dropped because it could not admit them.
+#[derive(Debug, Clone)]
+pub struct Learned {
+	pub candidates: Vec<Candidate>,
+	pub dropped: usize,
+}
+
 struct Budget(Allowance);
 impl Budget {
 	fn new(bounds: &Bounds) -> Self {
@@ -37,6 +53,32 @@ impl Budget {
 			.ok_or_else(|| Error::Invalid("memory model cost budget exceeded".into()))?;
 		Ok(())
 	}
+}
+
+/// Model-facing data for Built-in Memory at Task start.
+pub fn start_recall_content(units: &[Unit]) -> serde_json::Value {
+	if units.is_empty() {
+		return serde_json::json!({"status": "empty"});
+	}
+	let facts: Vec<_> = units
+		.iter()
+		.map(|unit| {
+			serde_json::json!({
+				"id": unit.id,
+				"revision": unit.revision,
+				"text": unit.content.text,
+				"evidence": unit.content.evidence,
+			})
+		})
+		.collect();
+	serde_json::json!({"status": "ready", "facts": facts})
+}
+
+#[derive(Clone, Copy)]
+enum RecallMode<'a> {
+	Active,
+	IncludingDormant,
+	TaskStart { keywords: &'a [&'a str] },
 }
 
 pub struct Engine<'a> {
@@ -81,13 +123,15 @@ impl Engine<'_> {
 		scope.mutate(mutation, &self.policy.bounds).await
 	}
 
+	/// Ask the model for facts and keep those the host can admit. A fact that
+	/// cannot be admitted is dropped and logged on its own (#1163).
 	async fn extract(
 		&self,
 		text: &str,
 		evidence: &[Evidence],
 		mode: extraction::Mode,
 		budget: &mut Budget,
-	) -> Result<extraction::Extraction> {
+	) -> Result<extraction::Admitted> {
 		if text.trim().is_empty()
 			|| text.len() > self.policy.bounds.max_input_bytes
 			|| evidence.is_empty()
@@ -98,7 +142,7 @@ impl Engine<'_> {
 		let output = self
 			.models
 			.extract(
-				&self.policy.extraction,
+				&self.models.resolve_model(&self.policy.extraction)?,
 				text,
 				evidence,
 				mode,
@@ -107,27 +151,16 @@ impl Engine<'_> {
 			)
 			.await?;
 		budget.charge(output.usage)?;
-		if output.output.facts.len() > self.policy.bounds.max_candidates {
-			return Err(Error::Invalid("extractor exceeded candidate limit".into()));
+		let admitted = output.output.admit(evidence, &self.policy.bounds)?;
+		for dropped in &admitted.dropped {
+			tracing::warn!(
+				?mode,
+				fact = dropped.index,
+				reason = %dropped.reason,
+				"memory extraction dropped a fact it could not admit"
+			);
 		}
-		for content in &output.output.facts {
-			content.validate(&self.policy.bounds)?;
-			if content.kind.derived()
-				|| content.verification != Verification::Unverified
-				|| content.evidence.is_empty()
-				|| content.evidence.iter().any(|e| !evidence.contains(e))
-				|| content.links.iter().any(|link| {
-					!evidence.iter().any(|proof| {
-						matches!(proof,
-					Evidence::Unit { id, revision, .. } if *id == link.target && *revision == link.revision)
-					})
-				}) {
-				return Err(Error::Invalid(
-					"extractor invented evidence or verification".into(),
-				));
-			}
-		}
-		Ok(output.output)
+		Ok(admitted)
 	}
 
 	/// Caller explicitly requested admission. Run learning uses `learn` and remains a candidate.
@@ -138,7 +171,7 @@ impl Engine<'_> {
 		operation_id: Uuid,
 		text: &str,
 		evidence: &[Evidence],
-	) -> Result<Vec<Unit>> {
+	) -> Result<Retained> {
 		self.validate()?;
 		scope.authorize(bank, self.provider, "memory.write").await?;
 		scope.current(bank, evidence).await?;
@@ -150,12 +183,16 @@ impl Engine<'_> {
 				&mut Budget::new(&self.policy.bounds),
 			)
 			.await?;
+		let dropped = extracted.dropped.len();
 		let ids: Vec<_> = (0..extracted.facts.len())
 			.map(|index| operation_unit(operation_id, index))
 			.collect();
 		let content = extracted.resolve(&ids, &self.policy.bounds)?;
 		if content.is_empty() {
-			return Ok(vec![]);
+			return Ok(Retained {
+				units: vec![],
+				dropped,
+			});
 		}
 		let mutation = Mutation {
 			operation_id,
@@ -171,7 +208,10 @@ impl Engine<'_> {
 				.collect(),
 		};
 		// The adapter locks and rechecks all evidence after model I/O.
-		self.mutate(scope, &mutation).await
+		Ok(Retained {
+			units: self.mutate(scope, &mutation).await?,
+			dropped,
+		})
 	}
 
 	pub async fn learn(
@@ -181,36 +221,59 @@ impl Engine<'_> {
 		run: &Evidence,
 		text: &str,
 		evidence: &[Evidence],
-	) -> Result<Vec<Candidate>> {
+	) -> Result<Learned> {
 		self.validate()?;
 		if !self.policy.learn_from_runs {
 			return Err(Error::Forbidden);
 		}
-		if !matches!(run, Evidence::Run { .. }) || !evidence.contains(run) {
+		let builtin = self.provider.id
+			== aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+			&& self.provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION;
+		if !(if builtin {
+			matches!(run, Evidence::JournalRange { .. })
+		} else {
+			matches!(run, Evidence::Run { .. })
+		}) || !evidence.contains(run)
+		{
 			return Err(Error::Invalid(
-				"Run learning needs durable complete Run evidence".into(),
+				"Run learning needs matching durable Run or Journal evidence".into(),
 			));
 		}
 		scope
-			.authorize(bank, self.provider, "memory.candidate.propose")
+			.authorize(
+				bank,
+				self.provider,
+				if builtin {
+					"memory.write"
+				} else {
+					"memory.candidate.propose"
+				},
+			)
 			.await?;
 		scope.current(bank, evidence).await?;
 		let extracted = self
 			.extract(
 				text,
 				evidence,
-				extraction::Mode::RunCandidate,
+				if builtin {
+					extraction::Mode::OffloadedRange
+				} else {
+					extraction::Mode::RunCandidate
+				},
 				&mut Budget::new(&self.policy.bounds),
 			)
 			.await?;
 		if !extracted.causal.is_empty() {
 			return Err(Error::Invalid(
-				"Run candidates cannot bind causal links to unadmitted batch identities".into(),
+				"Run extraction cannot bind causal links to unadmitted batch identities".into(),
 			));
 		}
-		scope
-			.propose(bank, run, &extracted.facts, &self.policy.bounds)
-			.await
+		Ok(Learned {
+			candidates: scope
+				.propose(bank, run, &extracted.facts, &self.policy.bounds)
+				.await?,
+			dropped: extracted.dropped.len(),
+		})
 	}
 
 	/// Reconcile semantic neighbors against complete mandatory support. Model
@@ -247,26 +310,37 @@ impl Engine<'_> {
 				allowance: budget.allowance()?,
 			});
 		}
-		let semantic = scope
-			.semantic(
-				&trigger.bank,
-				&self.policy.embedding,
-				&trigger.content.text,
-				&known.keys().copied().collect::<Vec<_>>(),
-				self.policy.bounds.max_candidates,
-				budget.allowance()?,
-			)
-			.await?;
-		budget.charge(semantic.usage)?;
-		if semantic.output.len() > self.policy.bounds.max_candidates
-			|| semantic.output.iter().any(|id| !known.contains_key(id))
+		let semantic = if let Some(embedding) = &self.policy.embedding {
+			let output = scope
+				.semantic(
+					&trigger.bank,
+					embedding,
+					&trigger.content.text,
+					&known.keys().copied().collect::<Vec<_>>(),
+					self.policy.bounds.max_candidates,
+					budget.allowance()?,
+				)
+				.await?;
+			budget.charge(output.usage)?;
+			output.output
+		} else {
+			scope
+				.keyword(
+					&trigger.bank,
+					KeywordQuery::Text(&trigger.content.text),
+					&known.keys().copied().collect::<Vec<_>>(),
+					self.policy.bounds.max_candidates,
+				)
+				.await?
+		};
+		if semantic.len() > self.policy.bounds.max_candidates
+			|| semantic.iter().any(|id| !known.contains_key(id))
 		{
 			return Err(Error::Invalid(
 				"consolidation retrieval escaped its authorized candidates".into(),
 			));
 		}
 		let candidates: Vec<_> = semantic
-			.output
 			.iter()
 			.collect::<BTreeSet<_>>()
 			.into_iter()
@@ -282,7 +356,7 @@ impl Engine<'_> {
 		let selection = self
 			.models
 			.consolidate(
-				&self.policy.derivation,
+				&self.models.resolve_model(&self.policy.derivation)?,
 				&mandatory,
 				&candidates,
 				&self.policy.bounds,
@@ -383,7 +457,7 @@ impl Engine<'_> {
 		let result = self
 			.models
 			.derive(
-				&self.policy.derivation,
+				&self.models.resolve_model(&self.policy.derivation)?,
 				kind,
 				mental_model,
 				sources,
@@ -392,7 +466,7 @@ impl Engine<'_> {
 			)
 			.await?;
 		budget.charge(result.usage)?;
-		let content = result.output;
+		let mut content = result.output;
 		content.validate(&self.policy.bounds)?;
 		if content.kind != kind
 			|| content.mental_model.as_ref() != mental_model
@@ -404,6 +478,11 @@ impl Engine<'_> {
 					!= evidence.iter().collect::<BTreeSet<_>>())
 		{
 			return Err(Error::Invalid("derived memory invented support".into()));
+		}
+		if self.provider.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+			&& self.provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION
+		{
+			content.verification = Verification::Recorded;
 		}
 		let mut publication = mutation.clone();
 		match &mut publication.changes[0] {
@@ -429,9 +508,75 @@ impl Engine<'_> {
 			bank,
 			query,
 			&mut Budget::new(&self.policy.bounds),
-			false,
+			RecallMode::Active,
 		)
 		.await
+	}
+	/// Return authorized Task-start candidates that fit individually. The caller
+	/// ranks and packs the combined results from all eligible banks.
+	pub async fn recall_at_task_start(
+		&self,
+		scope: &mut dyn MemoryScope,
+		bank: &Bank,
+		query: &RecallQuery,
+		keywords: &[&str],
+	) -> Result<Recall> {
+		self.recall_in(
+			scope,
+			bank,
+			query,
+			&mut Budget::new(&self.policy.bounds),
+			RecallMode::TaskStart { keywords },
+		)
+		.await
+	}
+
+	/// The Thread index arm is optional: an embedding outage, missing balance
+	/// or a not yet embedded Unit leaves keyword, time and link search (#1123).
+	async fn thread_semantic(
+		&self,
+		scope: &mut dyn MemoryScope,
+		bank: &Bank,
+		text: &str,
+		allowed: &BTreeSet<Uuid>,
+		limit: usize,
+		budget: &mut Budget,
+	) -> Result<Vec<Uuid>> {
+		let ids: Vec<_> = allowed.iter().copied().collect();
+		let allowance = match budget.allowance() {
+			Ok(allowance) => allowance,
+			Err(error) => {
+				tracing::warn!(thread = %bank.thread, %error, "memory search by meaning skipped");
+				return Ok(Vec::new());
+			}
+		};
+		match scope
+			.thread_semantic(bank, text, &ids, limit, allowance)
+			.await
+		{
+			Ok(Some(output)) => {
+				budget.charge(output.usage)?;
+				if output.output.len() > limit
+					|| output.output.iter().any(|id| !allowed.contains(id))
+				{
+					return Err(Error::Invalid(
+						"memory search by meaning escaped its authorized candidates".into(),
+					));
+				}
+				Ok(output.output)
+			}
+			Ok(None) => Ok(Vec::new()),
+			Err(
+				error @ (Error::SemanticUnavailable
+				| Error::RemoteSemantic(_)
+				| Error::External(_)
+				| Error::BudgetExhausted { .. }),
+			) => {
+				tracing::warn!(thread = %bank.thread, %error, "memory search by meaning skipped");
+				Ok(Vec::new())
+			}
+			Err(error) => Err(error),
+		}
 	}
 	pub async fn recall_including_dormant(
 		&self,
@@ -447,7 +592,7 @@ impl Engine<'_> {
 			bank,
 			query,
 			&mut Budget::new(&self.policy.bounds),
-			true,
+			RecallMode::IncludingDormant,
 		)
 		.await
 	}
@@ -457,7 +602,7 @@ impl Engine<'_> {
 		bank: &Bank,
 		query: &RecallQuery,
 		budget: &mut Budget,
-		include_dormant: bool,
+		mode: RecallMode<'_>,
 	) -> Result<Recall> {
 		self.validate()?;
 		self.query(query)?;
@@ -466,6 +611,7 @@ impl Engine<'_> {
 			return Ok(Recall::NoSpace);
 		}
 		let limit = self.policy.bounds.max_units;
+		let include_dormant = matches!(mode, RecallMode::IncludingDormant);
 		let snapshot = if include_dormant {
 			scope.recall_including_dormant_snapshot(bank, limit).await?
 		} else {
@@ -499,27 +645,44 @@ impl Engine<'_> {
 		}
 		let ids: Vec<_> = allowed.iter().copied().collect();
 		let limit = self.policy.bounds.max_candidates;
-		let semantic = scope
-			.semantic(
-				bank,
-				&self.policy.embedding,
-				&query.text,
-				&ids,
-				limit,
-				budget.allowance()?,
-			)
-			.await?;
-		budget.charge(semantic.usage)?;
-		let semantic = semantic.output;
-		let keyword = scope.keyword(bank, &query.text, &ids, limit).await?;
+		let semantic = if let Some(embedding) = &self.policy.embedding {
+			let output = scope
+				.semantic(
+					bank,
+					embedding,
+					&query.text,
+					&ids,
+					limit,
+					budget.allowance()?,
+				)
+				.await?;
+			budget.charge(output.usage)?;
+			output.output
+		} else if self.policy.thread_index_embedding {
+			// Boxed: recall runs deep inside worker turns, and this optional
+			// arm's state would otherwise widen every recall future's stack frame.
+			Box::pin(self.thread_semantic(scope, bank, &query.text, &allowed, limit, budget))
+				.await?
+		} else {
+			Vec::new()
+		};
+		let keyword_query = match mode {
+			RecallMode::TaskStart { keywords } => KeywordQuery::Any(keywords),
+			_ => KeywordQuery::Text(&query.text),
+		};
+		let keyword = scope.keyword(bank, keyword_query, &ids, limit).await?;
 		if semantic.len() > limit || keyword.len() > limit {
 			return Err(Error::Invalid(
 				"memory search exceeded candidate limit".into(),
 			));
 		}
-		let graph =
-			recall::graph_with_edges(&units, &semantic, &snapshot.graph, &self.policy.bounds);
 		let temporal = recall::temporal(&units, query.time.as_ref(), limit);
+		let mut graph_seeds = semantic.clone();
+		if self.policy.embedding.is_none() {
+			graph_seeds.extend(keyword.iter().chain(&temporal).copied());
+		}
+		let graph =
+			recall::graph_with_edges(&units, &graph_seeds, &snapshot.graph, &self.policy.bounds);
 		let retention = if self.policy.decay.is_some() {
 			scope.retention_scores(bank, &units).await?
 		} else {
@@ -602,18 +765,29 @@ impl Engine<'_> {
 			_ => scores,
 		};
 		let mut selected = Vec::new();
-		for (id, _) in scores.into_iter().take(self.policy.bounds.max_results) {
-			let mut proposed = selected.clone();
-			proposed.push(by_id[&id].clone());
-			let envelope = serde_json::to_string(&Recall::Ready {
-				units: proposed.clone(),
-			})?;
-			if self
-				.models
-				.tokens(&self.policy.tokenizer, &envelope)
-				.await? <= query.max_tokens
-			{
-				selected = proposed;
+		if matches!(mode, RecallMode::TaskStart { .. }) {
+			for (id, _) in scores {
+				let unit = &by_id[&id];
+				let size =
+					serde_json::to_vec(&start_recall_content(std::slice::from_ref(unit)))?.len();
+				if size <= query.max_tokens {
+					selected.push(unit.clone());
+				}
+			}
+		} else {
+			for (id, _) in scores.into_iter().take(self.policy.bounds.max_results) {
+				let mut proposed = selected.clone();
+				proposed.push(by_id[&id].clone());
+				let envelope = serde_json::to_string(&Recall::Ready {
+					units: proposed.clone(),
+				})?;
+				let size = self
+					.models
+					.tokens(&self.policy.tokenizer, &envelope)
+					.await?;
+				if size <= query.max_tokens {
+					selected = proposed;
+				}
 			}
 		}
 		if selected.is_empty() {
@@ -686,7 +860,7 @@ impl Engine<'_> {
 		let mut budget = Budget::new(&self.policy.bounds);
 		let mut context = Vec::<Unit>::new();
 		let initial = self
-			.recall_in(scope, bank, query, &mut budget, false)
+			.recall_in(scope, bank, query, &mut budget, RecallMode::Active)
 			.await?;
 		if let Recall::Ready { units } = initial {
 			context = units;
@@ -697,7 +871,7 @@ impl Engine<'_> {
 			let output = self
 				.models
 				.reflect(
-					&self.policy.reflection,
+					&self.models.resolve_model(&self.policy.reflection)?,
 					&query.text,
 					&context,
 					&self.policy.bounds,
@@ -731,7 +905,7 @@ impl Engine<'_> {
 						return Err(Error::Invalid("reflection context budget exhausted".into()));
 					}
 					let recall = self
-						.recall_in(scope, bank, &followup, &mut budget, false)
+						.recall_in(scope, bank, &followup, &mut budget, RecallMode::Active)
 						.await?;
 					if let Recall::Ready { units } = recall {
 						context = units;

@@ -3,7 +3,7 @@
 //! session writes them; Tenant Administrators with `approval.read` read them.
 //! How a Run uses them is tested in `execution_authorization`.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../execution/tests/support/legacy.rs"]
+#[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 use aidash_domain::identity::tenancy::{MEMBERS, initial_policy};
 use aidash_domain::policy::{Subject, SubjectKind};
@@ -371,18 +371,18 @@ async fn set_approval(
 }
 
 /// Registers an entry of the Tenant's Registry: a copy of the built-in approval
-/// Decider under `id`, or a compaction Decider when `hook` says so.
+/// Decider under `id`, or a context-selection Decider when `hook` says so.
 async fn register_decider(f: &Federation, id: &str, hook: &str) {
 	let mut entry = aidash_application::registry::system::approval_decider().unwrap();
 	entry.id = id.into();
 	entry.tags.clear();
-	if hook == "compaction" {
+	if hook == "context_selection" {
 		entry.config = json!({
-			"hook": "compaction", "answer_type": "noul", "description": "Keep needed history",
+			"hook": "context_selection", "answer_type": "noul", "description": "Select context sources",
 			"provider_credential": "openrouter",
 			"routes": [{"provider_contract": "typesafe.jev/1", "model": "typesafe/jev-1.14", "threshold": "3fe0000000000000"}],
-			"builder": "aidash.compaction/3", "option_source": "history_event/1",
-			"rule": "compaction.keep/1", "mode": "enforce", "max_calls_per_run": 20
+			"builder": "aidash.context-selection/1", "option_source": "source_candidate/1",
+			"rule": "context-source.keep/1", "mode": "enforce", "max_calls_per_run": 20
 		});
 	}
 	// A Decider that names a Provider Credential registers only where the Node
@@ -834,7 +834,7 @@ async fn an_every_allow_rule_is_effective_on_the_real_targets_the_policy_names(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_generation_allow_rule_needs_catalog_approval_of_the_generated_template(
+async fn a_generation_allow_rule_never_takes_effect(
 	#[future(awt)]
 	#[from(approval_application)]
 	application: common::ApplicationFixture,
@@ -894,7 +894,9 @@ async fn a_generation_allow_rule_needs_catalog_approval_of_the_generated_templat
 	assert_eq!(created.status(), 201, "{body}");
 	assert_eq!(body["effective"], false, "{body}");
 
-	// Granting catalog approval on that definition makes the rule effective.
+	// Even with catalog approval on that definition, an allow rule never
+	// approves a generated definition: a person makes that Catalog Approval
+	// (#1012, ADR 0143).
 	amend(&fixture.f, |bundle| {
 		bundle["policies"].as_array_mut().unwrap().push(policy(
 			"member-catalog",
@@ -916,7 +918,7 @@ async fn a_generation_allow_rule_needs_catalog_approval_of_the_generated_templat
 		)
 		.await,
 	);
-	assert_eq!(listed["rules"][0]["effective"], true, "{listed}");
+	assert_eq!(listed["rules"][0]["effective"], false, "{listed}");
 	fixture.cleanup().await;
 }
 
@@ -932,11 +934,7 @@ async fn subject_credentials_and_deployment_administrators_never_reach_them(
 	let people = people(&fixture).await;
 	let administrator = fixture.f.config.api_token.clone();
 	let credential = common::subject_credential(&fixture.f.store, TENANT, "member").await;
-	let thread = format!(
-		"/api/workspaces/{}/threads/{}/approval-mode",
-		Uuid::new_v4(),
-		Uuid::new_v4()
-	);
+	let thread = format!("/api/threads/{}/approval-mode", Uuid::new_v4());
 
 	// Act + Assert: bearers are refused on every route.
 	for token in [&credential, &administrator] {
@@ -1162,7 +1160,7 @@ async fn a_thread_mode_is_the_callers_own_and_needs_read_access_to_the_thread(
 	#[from(approval_application)]
 	application: common::ApplicationFixture,
 ) {
-	// Arrange: the member starts a Workspace and a Thread.
+	// Arrange: the member starts a Thread and a Thread.
 	let fixture = Fixture::new(application);
 	let people = people(&fixture).await;
 	let created = send(
@@ -1170,38 +1168,15 @@ async fn a_thread_mode_is_the_callers_own_and_needs_read_access_to_the_thread(
 		Person::Member,
 		&people.member,
 		"POST",
-		"/api/workspaces",
-		json!({"title": "Approvals", "goal": "Thread modes"}),
+		"/api/threads",
+		json!({"title": "Approvals"}),
 	)
 	.await;
-	let workspace = json_body(&created)["id"].as_str().unwrap().to_owned();
+	let thread = json_body(&created)["id"].as_str().unwrap().to_owned();
 	assert_eq!(created.status(), 200);
-	let message = send(
-		&fixture,
-		Person::Member,
-		&people.member,
-		"POST",
-		&format!("/api/workspaces/{workspace}/thread-messages"),
-		json!({"content": "Which mode?", "idempotency_key": Uuid::new_v4()}),
-	)
-	.await;
-	let message_body = json_body(&message);
-	assert_eq!(message.status(), 200, "{message_body}");
-	let thread = send(
-		&fixture,
-		Person::Member,
-		&people.member,
-		"POST",
-		&format!("/api/workspaces/{workspace}/threads"),
-		json!({"root_message_id": message_body["message"]["id"]}),
-	)
-	.await;
-	let thread_body = json_body(&thread);
-	assert_eq!(thread.status(), 200, "{thread_body}");
-	let path = format!(
-		"/api/workspaces/{workspace}/threads/{}/approval-mode",
-		thread_body["id"].as_str().unwrap()
-	);
+	// The Approval Mode belongs to the Thread itself (#1008): there are no
+	// reply threads to set it on.
+	let path = format!("/api/threads/{thread}/approval-mode");
 
 	// Act + Assert: nothing is set, so the default applies.
 	let fresh = send(
@@ -1334,14 +1309,14 @@ async fn a_thread_mode_is_the_callers_own_and_needs_read_access_to_the_thread(
 	);
 	assert_eq!(mine["mode"], Value::Null);
 
-	// Someone who cannot read the Workspace neither reads nor sets a mode for its Thread,
+	// Someone who cannot read the Thread neither reads nor sets a mode for its Thread,
 	// and a Thread that is not there is not found.
 	amend(&fixture.f, |bundle| {
 		bundle["policies"].as_array_mut().unwrap().push(policy(
-			"no-workspace-read",
+			"no-thread-read",
 			"deny",
 			json!({"ids": ["other"]}),
-			"workspace.read",
+			"thread.read",
 			"*",
 		));
 	})
@@ -1371,10 +1346,7 @@ async fn a_thread_mode_is_the_callers_own_and_needs_read_access_to_the_thread(
 		Person::Member,
 		&people.member,
 		"GET",
-		&format!(
-			"/api/workspaces/{workspace}/threads/{}/approval-mode",
-			Uuid::new_v4()
-		),
+		&format!("/api/threads/{}/approval-mode", Uuid::new_v4()),
 		Value::Null,
 	)
 	.await;
@@ -1555,7 +1527,7 @@ async fn only_tenant_update_changes_the_decider_and_it_must_be_an_approval_decid
 	let fixture = Fixture::new(application);
 	let people = people(&fixture).await;
 	register_decider(&fixture.f, "strict-approval", "approval").await;
-	register_decider(&fixture.f, "plain-compaction", "compaction").await;
+	register_decider(&fixture.f, "plain-selection", "context_selection").await;
 	let put = async |person: Person, context: &str, body: Value| {
 		send(&fixture, person, context, "PUT", DECIDER, body).await
 	};
@@ -1572,8 +1544,8 @@ async fn only_tenant_update_changes_the_decider_and_it_must_be_an_approval_decid
 	// Only a Decider of hook approval can be named.
 	for (target, why) in [
 		(
-			json!({"id": "plain-compaction", "version": "1.0.0"}),
-			"a compaction Decider",
+			json!({"id": "plain-selection", "version": "1.0.0"}),
+			"a context-selection Decider",
 		),
 		(
 			json!({"id": "gone", "version": "1.0.0"}),

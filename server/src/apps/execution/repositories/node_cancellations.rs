@@ -47,14 +47,7 @@ pub(in crate::apps::execution) async fn record(
 			.expr(Expr::value(node.to_owned()))
 			.expr(Expr::value(kind))
 			.column(Alias::new("id"))
-			.expr(if kind == "python" {
-				SimpleExpr::FunctionCall(
-					Alias::new("to_jsonb").into_iden(),
-					vec![Expr::col("core_records").into()],
-				)
-			} else {
-				Expr::value(serde_json::Value::Null).into()
-			})
+			.expr(Expr::value(serde_json::Value::Null))
 			.expr(Expr::current_timestamp())
 			.from(Alias::new(table))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
@@ -100,7 +93,7 @@ pub(in crate::apps::execution) async fn record(
 	let runs: Vec<RawRun> = crate::database::query_as(
 		&Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
-			.from(Alias::new("runs"))
+			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
 			.and_where(
 				Expr::col("id").in_subquery(
@@ -117,7 +110,21 @@ pub(in crate::apps::execution) async fn record(
 	)
 	.fetch_all(&mut *tx)
 	.await?;
+	// Lock every end before the first control event takes the event lock.
+	for raw in &runs {
+		crate::apps::execution::repositories::subnodes::lock_for_end(tx, raw.metadata.id).await?;
+	}
 	for raw in runs {
+		// An earlier creator's cascade may already have cancelled this Run.
+		let raw: RawRun = crate::database::query_as(
+			&Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(raw.metadata.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(&mut *tx)
+		.await?;
 		if !raw.metadata.phase.is_terminal() && raw.metadata.control != RunControl::Cancelled {
 			f.store
 				.control_in_executor(tx, raw.metadata.id, RunControlAction::Cancel)
@@ -205,7 +212,7 @@ pub(crate) async fn require_fresh_run(
 	let raw: RawRun = crate::database::query_as(
 		&Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
-			.from(Alias::new("runs"))
+			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.to_string(PostgresQueryBuilder),
@@ -428,7 +435,6 @@ async fn process(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 			Ok(delivered)
 		}
 		"operation" => stop_operation(f, job).await,
-		"python" => stop_python(f, job).await,
 		"task" => stop_task(f, job).await,
 		_ => Err(Error::Invalid("unknown Node cancellation job".into())),
 	}
@@ -478,7 +484,7 @@ async fn stop_run(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 	let raw: Option<RawRun> = crate::database::query_as(
 		&Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
-			.from(Alias::new("runs"))
+			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
 			.and_where(Expr::col("tenant").eq(Expr::value(job.tenant.clone())))
 			.lock(LockType::Update)
@@ -508,7 +514,7 @@ async fn stop_run(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 		raw = crate::database::query_as(
 			&Query::select()
 				.column(reinhardt::query::ColumnRef::Asterisk)
-				.from(Alias::new("runs"))
+				.from(Alias::new("task_executions"))
 				.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
 				.to_string(PostgresQueryBuilder),
 		)
@@ -516,7 +522,7 @@ async fn stop_run(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 		.await?;
 	}
 	let token = Uuid::new_v4();
-	let owned = crate::bootstrap::activation_scheduling_scope(tx.as_mut())
+	let owned = crate::bootstrap::activation_scheduling_scope(tx.as_mut(), false)
 		.repair_lease(&raw.metadata, token, 30)
 		.await?;
 	tx.commit().await?;
@@ -550,9 +556,14 @@ async fn settle_saved_run(
 	{
 		let result = async {
 			f.deliver_run_message_metadata(&raw.metadata).await?;
-			f.transition_terminal_metadata(&raw.metadata, target.task_status(), None)
-				.await
-				.map(|task| task.status)
+			f.transition_terminal_metadata(
+				&raw.metadata,
+				target.task_status(),
+				None,
+				target.reason(),
+			)
+			.await
+			.map(|task| task.status)
 		}
 		.await;
 		let settled = result.is_ok();
@@ -579,8 +590,9 @@ async fn settle_saved_run(
 	let artifact = aidash_domain::ArtifactInput {
 		kind: "text".into(),
 		name: aidash_application::execution::result_artifact_name(&task.title),
-		content: serde_json::json!(aidash_domain::unassigned::answer_with_abandoned(
+		content: serde_json::json!(aidash_domain::unassigned::completion_answer(
 			&saved.response.text,
+			&run.recovery.early_abandoned_tasks,
 			&saved.abandoning
 		)),
 	};
@@ -592,7 +604,7 @@ async fn settle_saved_run(
 	}
 	run.state = RunState::Completed(TerminalState {});
 	f.store
-		.save_run(scope, &run, token, "run.completed")
+		.save_run(scope, &run, token, "execution.completed")
 		.await?;
 	Ok(true)
 }
@@ -640,11 +652,11 @@ async fn stop_task(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 	.await?;
 	// A local saved finalization/failure still owns this exact Home Task. Its
 	// Run job may be retrying transport, so this tick must leave the Task intact.
-	let workspace: aidash_domain::Workspace = crate::database::query_as(
+	let thread: aidash_domain::Thread = crate::database::query_as(
 		&Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
-			.from(Alias::new("workspaces"))
-			.and_where(Expr::col("id").eq(Expr::value(task.workspace_id)))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(task.thread_id)))
 			.and_where(Expr::col("tenant").eq(Expr::value(job.tenant.clone())))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -653,13 +665,13 @@ async fn stop_task(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 	let saved: Vec<RawRun> = crate::database::query_as(
 		&Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
-			.from(Alias::new("runs"))
+			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("tenant").eq(Expr::value(job.tenant.clone())))
 			.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
-			.and_where(Expr::col("workspace_id").eq(Expr::value(task.workspace_id)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)))
 			.and_where(Expr::col("home_node").eq(Expr::value(format!(
 				"{}/{}",
-				f.config.deployment, workspace.node
+				f.config.deployment, thread.node
 			))))
 			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
 			.to_string(PostgresQueryBuilder),
@@ -875,7 +887,7 @@ pub(crate) async fn require_area_open(tx: &mut dyn TransactionExecutor, area: Uu
 		&Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("node_cancellation_jobs"))
-			.and_where(work("operation", "core_operations").or(work("python", "core_records")))
+			.and_where(work("operation", "core_operations"))
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
@@ -927,43 +939,4 @@ async fn stop_operation(f: &Federation, job: &NodeCancellationJob) -> Result<boo
 			state.2.as_deref(),
 		),
 	)
-}
-async fn stop_python(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
-	let scope = TenancyScope::tenant(&job.tenant)?;
-	let snapshot: crate::apps::execution::capabilities::serializers::records::Record =
-		serde_json::from_value(job.binding.0.clone())?;
-	let record: crate::apps::execution::capabilities::serializers::records::Record =
-		crate::database::native::query_as(
-			&Query::select()
-				.column(reinhardt::query::ColumnRef::Asterisk)
-				.from(Alias::new("core_records"))
-				.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(f.store.pool.in_scope(&scope))
-		.await?;
-	if record.data["session_id"] != snapshot.data["session_id"]
-		|| record.data["instance"] != snapshot.data["instance"]
-		|| record.data["operation_id"] != snapshot.data["operation_id"]
-	{
-		return Err(Error::Conflict("captured Python binding changed".into()));
-	}
-	if record.state == "reset" {
-		return Ok(true);
-	}
-	// The captured active cell may have completed while cancellation was
-	// admitted. Its unchanged binding still owns the same heap; a different
-	// cell/session was rejected above and can never be reset through this job.
-	if record.revision != snapshot.revision
-		&& !(snapshot.state == "running" && record.state == "frozen")
-	{
-		return Err(Error::Conflict("captured Python revision changed".into()));
-	}
-	aidash_application::capabilities::python::stop_captured(
-		&crate::bootstrap::python_repository(&f.store),
-		&super::capability_records::domain(record),
-		"owning_node_deleted",
-	)
-	.await
-	.map_err(Into::into)
 }

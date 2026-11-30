@@ -134,10 +134,12 @@ pub(crate) mod bindings;
 pub(crate) mod context_journal;
 pub mod decisions;
 pub(crate) mod inference;
+pub(crate) mod model_calls;
 pub(crate) mod task_evidence;
 
 pub(crate) mod events;
 
+pub(crate) mod journal_query;
 pub mod tools;
 
 pub mod store;
@@ -164,9 +166,6 @@ pub(crate) mod sessions;
 
 pub(crate) mod cleanup;
 
-pub(crate) mod packages;
-pub(crate) mod python;
-
 pub(crate) mod files;
 
 pub(crate) mod configuration;
@@ -175,6 +174,8 @@ pub(crate) mod patch;
 pub(crate) mod skills;
 
 pub(crate) mod thread_lifecycle;
+
+pub(crate) mod home_delivery;
 
 pub(crate) mod sharing;
 
@@ -187,8 +188,6 @@ pub(crate) mod capability_projection;
 pub(crate) mod core_records;
 
 pub(crate) mod worker;
-
-pub(crate) mod research;
 
 pub(crate) mod egress;
 pub(crate) mod live_previews;

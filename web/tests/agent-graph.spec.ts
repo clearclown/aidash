@@ -69,7 +69,7 @@ function fixture() {
         status: "COMPLETED",
         owner: `${nodeAddress}/agents/researcher@1.0.0`,
         created_by: "human",
-        workspace_id: "workspace-1",
+        thread_id: "thread-1",
         revision: 1,
         requirements: {},
       },
@@ -78,7 +78,7 @@ function fixture() {
       {
         id: "run-1",
         node: defaultNode.name,
-        workspace_id: "workspace-1",
+        thread_id: "thread-1",
         home_node: nodeAddress,
         agent_id: "researcher",
         agent_version: "1.0.0",
@@ -86,13 +86,15 @@ function fixture() {
         phase: "COMPLETED",
         control: "ACTIVE",
         step: 3,
-        context: {},
+        input_tokens: null,
+        output_tokens: null,
+        tool_calls: 0,
         error: null,
       },
     ],
-    workspaces: [
+    threads: [
       {
-        id: "workspace-1",
+        id: "thread-1",
         node: defaultNode.name,
         title: "Research",
         goal: "Collect evidence",
@@ -104,6 +106,14 @@ function fixture() {
     artifacts: [],
     events: [],
     conversations: [],
+    next_cursors: {
+      threads: null,
+      tasks: null,
+      runs: null,
+      artifacts: null,
+      human_requests: null,
+      conversations: null,
+    },
     human_requests: [],
     installations: [],
   };
@@ -136,11 +146,11 @@ async function setup(page: Page, locale = "en-US") {
               }
             : path === "/api/discover"
               ? { agents: [], errors: [] }
-              : path.startsWith("/api/runs/")
+              : path.startsWith("/api/executions/")
                 ? { run: data.runs[0], invocations: [], memory: [] }
-                : path === "/api/workspaces/workspace-1"
+                : path === "/api/threads/thread-1"
                   ? {
-                      workspace: data.workspaces[0],
+                      thread: data.threads[0],
                       tasks: data.tasks,
                       artifacts: [],
                       messages: [],
@@ -300,6 +310,7 @@ test("removes graph and stale entity metadata after an authorized snapshot revok
     dialog.getByRole("region", { name: "Agent relationship graph" }),
   ).toBeVisible();
   revoke();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(dialog.getByRole("status")).toHaveText(
     "This agent version is not available in the current authorized view.",
     { timeout: 15000 },

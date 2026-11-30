@@ -1,5 +1,5 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../../execution/tests/support/legacy.rs"]
+#[path = "../../../execution/tests/support/fixtures.rs"]
 mod common;
 #[path = "../../../execution/tests/support/sender_schedule.rs"]
 mod sender_schedule;
@@ -168,17 +168,17 @@ fn pair(
 		let wa = a
 			.f
 			.store
-			.create_workspace(&scope, "alice", "A", "Atomic state")
+			.create_thread(&scope, "alice", "A")
 			.await
 			.unwrap();
 		let scope = common::tenant_scope(&b.f.store, "acme").await;
 		let wb = b
 			.f
 			.store
-			.create_workspace(&scope, "alice", "B", "Atomic state")
+			.create_thread(&scope, "alice", "B")
 			.await
 			.unwrap();
-		let manifest = serde_json::from_value(json!({"id":Uuid::new_v4(),"coordinator":a.address,"isolation":"serializable","deadline":Utc::now()+Duration::minutes(5),"participants":[{"node_id":a.address,"mutations":[{"kind":"workspace_state","workspace_id":wa.id,"expected_revision":0,"state":{"value":"new-a"}}]},{"node_id":b.address,"mutations":[{"kind":"workspace_state","workspace_id":wb.id,"expected_revision":0,"state":{"value":"new-b"}}]}]})).unwrap();
+		let manifest = serde_json::from_value(json!({"id":Uuid::new_v4(),"coordinator":a.address,"isolation":"serializable","deadline":Utc::now()+Duration::minutes(5),"participants":[{"node_id":a.address,"mutations":[{"kind":"thread_title","thread_id":wa.id,"expected_revision":0,"title":"new-a"}]},{"node_id":b.address,"mutations":[{"kind":"thread_title","thread_id":wb.id,"expected_revision":0,"title":"new-b"}]}]})).unwrap();
 		(a, b, manifest, wa.id, wb.id)
 	}
 	.boxed()
@@ -439,14 +439,15 @@ async fn fixture_origin(node: &Node) -> Value {
 	json!({"credential_id":credential.id,"tenant":credential.tenant,"subject":credential.subject})
 }
 
-fn fixture_preflight(manifest: &Manifest, origin: &Value, node: &str) -> Value {
+fn fixture_preflight(manifest: &Manifest, seed: &str, origin: &Value, node: &str) -> Value {
 	let origin = aidash_domain::transactions::authority::Origin {
 		credential_id: serde_json::from_value(origin["credential_id"].clone()).unwrap(),
 		tenant: origin["tenant"].as_str().unwrap().into(),
 		subject: origin["subject"].as_str().unwrap().into(),
 	};
 	let request =
-		aidash_application::transactions::authority::request(manifest, &origin, node).unwrap();
+		aidash_application::transactions::authority::sealed_request(manifest, seed, &origin, node)
+			.unwrap();
 	json!({
 		"id":request.id,"coordinator":request.coordinator,"digest":request.digest,
 		"origin":{"credential_id":origin.credential_id,"tenant":origin.tenant,"subject":origin.subject},
@@ -467,7 +468,7 @@ async fn seed_existing_scoped_transaction(
 	assert_eq!(participants.len(), manifest.participants.len());
 	// Admitted as the host does: a Deployment Administrator has no HTTP route to
 	// submit a transaction (#484).
-	coordinator::submit(&source.f, manifest).await.unwrap();
+	let seed = coordinator::submit(&source.f, manifest).await.unwrap().seed;
 	let origin = fixture_origin(source).await;
 	let lease =
 		DatabaseConnectionLease::register(source.f.store.control_pool.connection()).unwrap();
@@ -482,7 +483,7 @@ async fn seed_existing_scoped_transaction(
 	for node in participants {
 		let local = fixture_origin(node).await;
 		let binding = json!({
-			"request":fixture_preflight(manifest, &origin, &node.address),
+			"request":fixture_preflight(manifest, &seed, &origin, &node.address),
 			"local":local,"subjects":[local["subject"]]
 		});
 		let lease =
@@ -536,6 +537,8 @@ async fn assert_no_transaction_state(nodes: &[&Node], id: Uuid) {
 }
 
 async fn peer_preflight(source: &Node, target: &Node, manifest: &Manifest) -> (u16, Value) {
+	// A preflight checks only the digest's shape, so any seed seals it.
+	let seed = "5e".repeat(32);
 	let origin = fixture_origin(source).await;
 	let response = common::peering::signed(
 		&source.f.client,
@@ -544,7 +547,7 @@ async fn peer_preflight(source: &Node, target: &Node, manifest: &Manifest) -> (u
 		(&source.f, &source.node_address()),
 		&target.node_address(),
 		"alice",
-		&fixture_preflight(manifest, &origin, &target.address),
+		&fixture_preflight(manifest, &seed, &origin, &target.address),
 	)
 	.await
 	.send()
@@ -553,6 +556,47 @@ async fn peer_preflight(source: &Node, target: &Node, manifest: &Manifest) -> (u
 	let status = response.status().as_u16();
 	let body = response.json().await.unwrap();
 	(status, body)
+}
+
+/// Every participant that recorded `manifest` holds only its own part
+/// (ADR 0146): no other participant's mutation reached its records.
+async fn assert_only_own_parts(nodes: &[&Node], manifest: &Manifest) {
+	use aidash_server::apps::federation::transactions::models::AtomicParticipant;
+	use reinhardt::db::orm::Model;
+	for node in nodes {
+		let lease =
+			DatabaseConnectionLease::register(node.f.store.control_pool.connection()).unwrap();
+		let rows = AtomicParticipant::objects()
+			.filter(AtomicParticipant::field_id().eq(manifest.id))
+			.all_with_db(&mut lease.handle())
+			.await
+			.unwrap();
+		for row in rows {
+			let share: aidash_domain::transactions::share::Share =
+				serde_json::from_value(row.manifest.0.clone()).unwrap();
+			assert_eq!(share.part.node_id, node.address);
+			let stored = row.manifest.0.to_string();
+			for other in manifest
+				.participants
+				.iter()
+				.filter(|participant| participant.node_id != node.address)
+			{
+				for mutation in &other.mutations {
+					let aidash_server::transactions::Mutation::ThreadTitle { thread_id, .. } =
+						mutation
+					else {
+						continue;
+					};
+					assert!(
+						!stored.contains(&thread_id.to_string()),
+						"{} holds {}'s target",
+						node.address,
+						other.node_id
+					);
+				}
+			}
+		}
+	}
 }
 
 async fn steps(node: &Node, id: Uuid, count: usize) {
@@ -572,11 +616,11 @@ async fn complete(node: &Node, id: Uuid) -> aidash_server::transactions::Status 
 		coordinator::status(&node.f, id).await.unwrap()
 	);
 }
-async fn unavailable(node: &Node, workspace: Uuid) {
+async fn unavailable(node: &Node, thread: Uuid) {
 	for path in [
 		"/api/state".to_string(),
 		"/api/registry".into(),
-		format!("/api/workspaces/{workspace}"),
+		format!("/api/threads/{thread}"),
 		"/api/events".into(),
 		"/.well-known/aidash".into(),
 	] {
@@ -602,7 +646,7 @@ async fn unavailable(node: &Node, workspace: Uuid) {
 	assert!(
 		node.f
 			.store
-			.update_state(&TEST_FIXTURE, workspace, 0, json!({"bypass":true}))
+			.update_title(&TEST_FIXTURE, thread, 0, "bypass")
 			.await
 			.is_err(),
 		"statement trigger must reject a direct write"
@@ -655,12 +699,12 @@ async fn abort_records_a_durable_decision_while_recovery_owns_the_transition_lea
 	let final_state = complete(&a, manifest.id).await;
 	assert_eq!(final_state.decision.as_deref(), Some("ABORT"));
 	assert_eq!(
-		a.f.store.workspace(&TEST_FIXTURE, wa).await.unwrap().state,
-		json!({})
+		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
+		0
 	);
 	assert_eq!(
-		b.f.store.workspace(&TEST_FIXTURE, wb).await.unwrap().state,
-		json!({})
+		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
+		0
 	);
 	let decisions: i64 = { let query_bind_1 = manifest.id; sqlx::query_scalar(&reinhardt::query::Query::select()
 			.expr(reinhardt::query::Expr::cust("COUNT(*)"))
@@ -698,12 +742,12 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 	));
 	steps(&a, manifest.id, 2).await; // Both prepared; speculative writes rolled back.
 	assert_eq!(
-		a.f.store.workspace(&TEST_FIXTURE, wa).await.unwrap().state,
-		json!({})
+		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
+		0
 	);
 	assert_eq!(
-		b.f.store.workspace(&TEST_FIXTURE, wb).await.unwrap().state,
-		json!({})
+		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
+		0
 	);
 	steps(&a, manifest.id, 1).await; // Durable commit precedes any application.
 	assert_eq!(
@@ -735,18 +779,18 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 	);
 	steps(&a, manifest.id, 1).await;
 	assert_eq!(
-		a.f.store.workspace(&TEST_FIXTURE, wa).await.unwrap().state["value"],
+		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().title,
 		"new-a"
 	);
 	assert_eq!(
-		b.f.store.workspace(&TEST_FIXTURE, wb).await.unwrap().state,
-		json!({})
+		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
+		0
 	);
 	unavailable(&a, wa).await;
 	unavailable(&b, wb).await;
 	steps(&a, manifest.id, 1).await;
 	assert_eq!(
-		b.f.store.workspace(&TEST_FIXTURE, wb).await.unwrap().state["value"],
+		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().title,
 		"new-b"
 	);
 	assert!(
@@ -763,30 +807,32 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 			.visible
 	);
 	steps(&a, manifest.id, 1).await;
-	assert_eq!(a.get(&format!("/api/workspaces/{wa}")).await.0, 200);
-	assert_eq!(b.get(&format!("/api/workspaces/{wb}")).await.0, 503);
+	assert_eq!(a.get(&format!("/api/threads/{wa}")).await.0, 200);
+	assert_eq!(b.get(&format!("/api/threads/{wb}")).await.0, 503);
 	let done = complete(&a, manifest.id).await;
 	assert!(done.visible);
-	for (node, workspace) in [(&a, wa), (&b, wb)] {
+	for (node, thread) in [(&a, wa), (&b, wb)] {
+		assert_eq!(node.get(&format!("/api/threads/{thread}")).await.0, 200);
 		assert_eq!(
-			node.get(&format!("/api/workspaces/{workspace}")).await.0,
-			200
-		);
-		assert_eq!(
-			participant::finish(&node.f, None, a.address.as_str(), &manifest)
-				.await
-				.unwrap()
-				.phase,
+			participant::finish(
+				&node.f,
+				None,
+				a.address.as_str(),
+				&common::share(&a.f, &manifest, &node.address).await
+			)
+			.await
+			.unwrap()
+			.phase,
 			"COMMITTED"
 		);
 		let updates: i64 = {
-			let query_bind_1 = workspace;
+			let query_bind_1 = thread;
 			sqlx::query_scalar(
 				&reinhardt::query::Query::select()
 					.expr(reinhardt::query::Expr::cust("COUNT(*)"))
 					.from(reinhardt::query::Alias::new("events"))
 					.and_where(SimpleExpr::CustomWithExpr(
-						"(workspace_id = ? AND kind = 'workspace.updated')".to_owned(),
+						"(thread_id = ? AND kind = 'thread.updated')".to_owned(),
 						vec![reinhardt::query::Expr::value(query_bind_1.to_owned()).into()],
 					))
 					.to_string(reinhardt::query::PostgresQueryBuilder),
@@ -807,7 +853,7 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 	#[future(awt)] pair: Pair,
 ) {
 	let (a, b, mut manifest, wa, wb) = pair;
-	if let aidash_server::transactions::Mutation::WorkspaceState {
+	if let aidash_server::transactions::Mutation::ThreadTitle {
 		expected_revision, ..
 	} = &mut manifest.participants[1].mutations[0]
 	{
@@ -817,32 +863,39 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 	let done = complete(&a, manifest.id).await;
 	assert_eq!(done.decision.as_deref(), Some("ABORT"));
 	assert!(!done.visible);
-	for (node, workspace) in [(&a, wa), (&b, wb)] {
+	for (node, thread) in [(&a, wa), (&b, wb)] {
 		assert_eq!(
 			node.f
 				.store
-				.workspace(&TEST_FIXTURE, workspace)
+				.thread(&TEST_FIXTURE, thread)
 				.await
 				.unwrap()
-				.state,
-			json!({})
+				.revision,
+			0
 		);
+		assert_eq!(node.get(&format!("/api/threads/{thread}")).await.0, 200);
 		assert_eq!(
-			node.get(&format!("/api/workspaces/{workspace}")).await.0,
-			200
-		);
-		assert_eq!(
-			participant::reserve(&node.f, None, a.address.as_str(), &manifest)
-				.await
-				.unwrap()
-				.phase,
+			participant::reserve(
+				&node.f,
+				None,
+				a.address.as_str(),
+				&common::share(&a.f, &manifest, &node.address).await
+			)
+			.await
+			.unwrap()
+			.phase,
 			"ABORTED"
 		);
 		assert_eq!(
-			participant::finish(&node.f, None, a.address.as_str(), &manifest)
-				.await
-				.unwrap()
-				.phase,
+			participant::finish(
+				&node.f,
+				None,
+				a.address.as_str(),
+				&common::share(&a.f, &manifest, &node.address).await
+			)
+			.await
+			.unwrap()
+			.phase,
 			"ABORTED"
 		);
 	}
@@ -929,19 +982,11 @@ async fn partition_after_commit_retains_barriers_and_restart_recovers_the_same_d
 		Some("COMMIT")
 	);
 	assert_eq!(
-		a.f.store
-			.workspace(&TEST_FIXTURE, wa)
-			.await
-			.unwrap()
-			.revision,
+		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
 		1
 	);
 	assert_eq!(
-		b.f.store
-			.workspace(&TEST_FIXTURE, wb)
-			.await
-			.unwrap()
-			.revision,
+		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
 		1
 	);
 	a.cleanup().await;
@@ -973,19 +1018,11 @@ async fn overlapping_coordinators_use_the_same_node_order_without_lost_updates(
 		Some("ABORT")
 	);
 	assert_eq!(
-		a.f.store
-			.workspace(&TEST_FIXTURE, wa)
-			.await
-			.unwrap()
-			.revision,
+		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
 		1
 	);
 	assert_eq!(
-		b.f.store
-			.workspace(&TEST_FIXTURE, wb)
-			.await
-			.unwrap()
-			.revision,
+		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
 		1
 	);
 	a.cleanup().await;
@@ -994,14 +1031,14 @@ async fn overlapping_coordinators_use_the_same_node_order_without_lost_updates(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn workspace_task_execution_and_artifact_commit_together_once(#[future(awt)] pair: Pair) {
+async fn thread_task_execution_and_artifact_commit_together_once(#[future(awt)] pair: Pair) {
 	use aidash_server::{
 		domain::{NewTask, qualified_agent},
 		registry::Entry,
 	};
 	let (a, b, mut manifest, wa, _wb) = pair;
 	let agent:Entry=serde_json::from_value(json!({"id":"executor","version":"1.0.0","kind":"agent","name":{"en":"Executor"},"description":{"en":"Atomic fixture"},"config":{"model":{"id":"fixture","version":"1.0.0"},"instructions":"Atomic execution","schema_version":1,"bindings":[],"remove_default":[]}})).unwrap();
-	let model: Entry = serde_json::from_value(json!({"id":"fixture","version":"1.0.0","kind":"model","name":{"en":"Atomic model"},"description":{"en":"Pinned execution fixture"},"config":{"provider":"openrouter","model_id":"fixture","endpoint":"http://localhost:19999/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}})).unwrap();
+	let model: Entry = serde_json::from_value(json!({"id":"fixture","version":"1.0.0","kind":"model","name":{"en":"Atomic model"},"description":{"en":"Pinned execution fixture"},"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://localhost:19999/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}})).unwrap();
 	b.f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
@@ -1063,7 +1100,6 @@ async fn workspace_task_execution_and_artifact_commit_together_once(#[future(awt
 					reinhardt::query::Alias::new("node_id"),
 					reinhardt::query::Alias::new("agent_id"),
 					reinhardt::query::Alias::new("agent_version"),
-					reinhardt::query::Alias::new("delivered"),
 					reinhardt::query::Alias::new("tenant"),
 				])
 				.from_subquery(
@@ -1084,7 +1120,6 @@ async fn workspace_task_execution_and_artifact_commit_together_once(#[future(awt
 							"(?)".to_owned(),
 							vec![reinhardt::query::Expr::value(query_bind_4.to_owned()).into()],
 						))
-						.expr(reinhardt::query::Expr::cust("TRUE"))
 						.expr(reinhardt::query::Expr::value("acme"))
 						.to_owned(),
 				)
@@ -1103,7 +1138,7 @@ async fn workspace_task_execution_and_artifact_commit_together_once(#[future(awt
 		&agent.version,
 	)
 	.await;
-	{ let query_bind_1 = run.id; let query_bind_2 = common::tool_pending(json!({"response":{"text":"one committed result","tool_calls":[],"input_tokens":0,"output_tokens":0},"cursor":0})); sqlx::query(&reinhardt::query::Query::update().table(reinhardt::query::Alias::new("runs")).value_expr(reinhardt::query::Alias::new("phase"), reinhardt::query::Expr::cust("'TOOL_CALL'")).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![reinhardt::query::Expr::value(query_bind_2.to_owned()).into()])).and_where(SimpleExpr::CustomWithExpr("(id = ?)".to_owned(), vec![reinhardt::query::Expr::value(query_bind_1.to_owned()).into()])).to_string(reinhardt::query::PostgresQueryBuilder))
+	{ let query_bind_1 = run.id; let query_bind_2 = common::tool_pending(json!({"response":{"text":"one committed result","tool_calls":[],"input_tokens":0,"output_tokens":0},"cursor":0})); sqlx::query(&reinhardt::query::Query::update().table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("phase"), reinhardt::query::Expr::cust("'TOOL_CALL'")).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![reinhardt::query::Expr::value(query_bind_2.to_owned()).into()])).and_where(SimpleExpr::CustomWithExpr("(id = ?)".to_owned(), vec![reinhardt::query::Expr::value(query_bind_1.to_owned()).into()])).to_string(reinhardt::query::PostgresQueryBuilder))
         .execute(b.f.store.pool.fixture_driver())
         .await }
         .unwrap();
@@ -1121,7 +1156,7 @@ async fn workspace_task_execution_and_artifact_commit_together_once(#[future(awt
 		let query_bind_2 = json!([{"id":"unfinished","name":"http","arguments":{}}]);
 		sqlx::query(
 			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("runs"))
+				.table(reinhardt::query::Alias::new("task_executions"))
 				.value_expr(
 					reinhardt::query::Alias::new("pending"),
 					SimpleExpr::CustomWithExpr(
@@ -1160,7 +1195,7 @@ async fn workspace_task_execution_and_artifact_commit_together_once(#[future(awt
 		let query_bind_1 = run.id;
 		sqlx::query(
 			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("runs"))
+				.table(reinhardt::query::Alias::new("task_executions"))
 				.value_expr(
 					reinhardt::query::Alias::new("pending"),
 					reinhardt::query::Expr::cust(
@@ -1185,12 +1220,22 @@ async fn workspace_task_execution_and_artifact_commit_together_once(#[future(awt
 		"{committed:?}"
 	);
 	for _ in 0..2 {
-		participant::finish(&a.f, None, a.address.as_str(), &manifest)
-			.await
-			.unwrap();
-		participant::finish(&b.f, None, a.address.as_str(), &manifest)
-			.await
-			.unwrap();
+		participant::finish(
+			&a.f,
+			None,
+			a.address.as_str(),
+			&common::share(&a.f, &manifest, &a.address).await,
+		)
+		.await
+		.unwrap();
+		participant::finish(
+			&b.f,
+			None,
+			a.address.as_str(),
+			&common::share(&a.f, &manifest, &b.address).await,
+		)
+		.await
+		.unwrap();
 	}
 	assert_eq!(
 		a.f.store.task(&TEST_FIXTURE, task.id).await.unwrap().status,
@@ -1228,11 +1273,7 @@ async fn participant_pulls_only_durable_decisions_and_never_guesses_after_timeou
 	a.stop().await;
 	assert_eq!(participant::recover_once(&b.f).await.unwrap(), 0);
 	assert_eq!(
-		b.f.store
-			.workspace(&TEST_FIXTURE, wb)
-			.await
-			.unwrap()
-			.revision,
+		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
 		0
 	);
 	unavailable(&b, wb).await;
@@ -1241,11 +1282,7 @@ async fn participant_pulls_only_durable_decisions_and_never_guesses_after_timeou
 	// The coordinator has not sent apply, but a participant can recover its vote.
 	assert_eq!(participant::recover_once(&b.f).await.unwrap(), 1);
 	assert_eq!(
-		b.f.store
-			.workspace(&TEST_FIXTURE, wb)
-			.await
-			.unwrap()
-			.revision,
+		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
 		1
 	);
 	unavailable(&a, wa).await;
@@ -1276,7 +1313,7 @@ async fn an_existing_sse_stream_waits_for_atomic_visibility_before_emitting_chan
 		.streaming_http
 		.get(
 			a.application
-				.url(format!("/api/events/stream?workspace_id={wa}")),
+				.url(format!("/api/events/stream?thread_id={wa}")),
 		)
 		.bearer_auth(&a.subject_token)
 		.send()
@@ -1289,7 +1326,7 @@ async fn an_existing_sse_stream_waits_for_atomic_visibility_before_emitting_chan
 		.unwrap()
 		.unwrap()
 		.unwrap();
-	assert!(String::from_utf8_lossy(&first).contains("workspace.created"));
+	assert!(String::from_utf8_lossy(&first).contains("thread.created"));
 	coordinator::submit(&a.f, &manifest).await.unwrap();
 	steps(&a, manifest.id, 6).await;
 	tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -1337,19 +1374,11 @@ async fn peer_trust_denial_aborts_promptly_and_revocation_preserves_admitted_rec
 	);
 	complete(&a, manifest.id).await;
 	assert_eq!(
-		a.f.store
-			.workspace(&TEST_FIXTURE, wa)
-			.await
-			.unwrap()
-			.revision,
+		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
 		0
 	);
 	assert_eq!(
-		b.f.store
-			.workspace(&TEST_FIXTURE, wb)
-			.await
-			.unwrap()
-			.revision,
+		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
 		0
 	);
 
@@ -1359,7 +1388,7 @@ async fn peer_trust_denial_aborts_promptly_and_revocation_preserves_admitted_rec
 	// An authenticated peer cannot claim that a different node coordinates its manifest.
 	let mut forged = admitted.clone();
 	forged.coordinator = b.address.clone();
-	let body = serde_json::to_vec(&forged).unwrap();
+	let body = serde_json::to_vec(&common::share(&a.f, &forged, &b.address).await).unwrap();
 	let token = common::peering::token(
 		a.f.config.deployment_key.as_deref().unwrap(),
 		a.f.config.deployment.as_str(),
@@ -1382,7 +1411,7 @@ async fn peer_trust_denial_aborts_promptly_and_revocation_preserves_admitted_rec
 	}
 	let response = request.send().await.unwrap();
 	assert_eq!(response.status(), 403);
-	assert_eq!(b.get(&format!("/api/workspaces/{wb}")).await.0, 200);
+	assert_eq!(b.get(&format!("/api/threads/{wb}")).await.0, 200);
 	coordinator::submit(&a.f, &admitted).await.unwrap();
 	steps(&a, admitted.id, 2).await;
 	// The registration is guarded like any other Tenant data: while `b` holds
@@ -1394,19 +1423,11 @@ async fn peer_trust_denial_aborts_promptly_and_revocation_preserves_admitted_rec
 		Some("COMMIT")
 	);
 	assert_eq!(
-		a.f.store
-			.workspace(&TEST_FIXTURE, wa)
-			.await
-			.unwrap()
-			.revision,
+		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
 		1
 	);
 	assert_eq!(
-		b.f.store
-			.workspace(&TEST_FIXTURE, wb)
-			.await
-			.unwrap()
-			.revision,
+		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
 		1
 	);
 	a.cleanup().await;
@@ -1435,18 +1456,18 @@ async fn every_durable_transition_survives_fresh_pools_and_http_servers(#[future
 			.unwrap();
 		if !state.visible {
 			// No node may expose a new value before the global visibility decision.
-			for (node, workspace) in [(&a, wa), (&b, wb)] {
+			for (node, thread) in [(&a, wa), (&b, wb)] {
 				let (status, value) = environment
 					.bounded(
 						format!(
-							"transition {transitions}: read {} workspace",
+							"transition {transitions}: read {} thread",
 							node.f.config.deployment
 						),
-						node.get(&format!("/api/workspaces/{workspace}")),
+						node.get(&format!("/api/threads/{thread}")),
 					)
 					.await;
 				assert!(
-					status == 503 || (status == 200 && value["workspace"]["revision"] == 0),
+					status == 503 || (status == 200 && value["thread"]["revision"] == 0),
 					"{status}: {value}"
 				);
 			}
@@ -1458,19 +1479,11 @@ async fn every_durable_transition_survives_fresh_pools_and_http_servers(#[future
 	}
 	assert_eq!(transitions, 11);
 	assert_eq!(
-		a.f.store
-			.workspace(&TEST_FIXTURE, wa)
-			.await
-			.unwrap()
-			.revision,
+		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
 		1
 	);
 	assert_eq!(
-		b.f.store
-			.workspace(&TEST_FIXTURE, wb)
-			.await
-			.unwrap()
-			.revision,
+		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
 		1
 	);
 	a.cleanup().await;
@@ -1495,19 +1508,11 @@ async fn undecided_deadline_aborts_without_publishing_prepared_mutations(
 		Some("ABORT")
 	);
 	assert_eq!(
-		a.f.store
-			.workspace(&TEST_FIXTURE, wa)
-			.await
-			.unwrap()
-			.revision,
+		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
 		0
 	);
 	assert_eq!(
-		b.f.store
-			.workspace(&TEST_FIXTURE, wb)
-			.await
-			.unwrap()
-			.revision,
+		b.f.store.thread(&TEST_FIXTURE, wb).await.unwrap().revision,
 		0
 	);
 	a.cleanup().await;
@@ -1610,24 +1615,24 @@ async fn actual_worker_sigkill_after_commit_recovers_without_replaying_effects(
 	);
 	drop(restarted_a);
 	drop(restarted_b);
-	for (node, workspace) in [(&a, wa), (&b, wb)] {
+	for (node, thread) in [(&a, wa), (&b, wb)] {
 		assert_eq!(
 			node.f
 				.store
-				.workspace(&TEST_FIXTURE, workspace)
+				.thread(&TEST_FIXTURE, thread)
 				.await
 				.unwrap()
 				.revision,
 			1
 		);
 		let events: i64 = {
-			let query_bind_1 = workspace;
+			let query_bind_1 = thread;
 			sqlx::query_scalar(
 				&reinhardt::query::Query::select()
 					.expr(reinhardt::query::Expr::cust("COUNT(*)"))
 					.from(reinhardt::query::Alias::new("events"))
 					.and_where(SimpleExpr::CustomWithExpr(
-						"(workspace_id = ? AND kind = 'workspace.updated')".to_owned(),
+						"(thread_id = ? AND kind = 'thread.updated')".to_owned(),
 						vec![reinhardt::query::Expr::value(query_bind_1.to_owned()).into()],
 					))
 					.to_string(reinhardt::query::PostgresQueryBuilder),
@@ -1668,11 +1673,7 @@ async fn unreachable_aborted_transactions_cannot_starve_later_local_work(
 	}
 	assert!(coordinator::status(&a.f, local.id).await.unwrap().complete);
 	assert_eq!(
-		a.f.store
-			.workspace(&TEST_FIXTURE, wa)
-			.await
-			.unwrap()
-			.revision,
+		a.f.store.thread(&TEST_FIXTURE, wa).await.unwrap().revision,
 		1
 	);
 	a.cleanup().await;
@@ -1690,7 +1691,9 @@ async fn unreachable_aborted_transactions_cannot_starve_later_local_work(
 #[case::trust_after_admission(2, "trust", "COMMIT")]
 #[case::mapping_before_admission(1, "mapping", "ABORT")]
 #[case::mapping_after_admission(2, "mapping", "COMMIT")]
-#[case::recipient_disclosure_denied(0, "disclosure", "REJECTED")]
+#[case::receiver_policy_denied(0, "denied", "REJECTED")]
+#[case::fresh_submission_commits(0, "fresh", "COMMIT")]
+#[case::withdrawal_after_preflight(0, "withdrawn", "ABORT")]
 #[tokio::test]
 async fn mapped_transaction_admission_and_revocation(
 	#[case] transitions: usize,
@@ -1716,13 +1719,13 @@ async fn mapped_transaction_admission_and_revocation(
 			.task(&TEST_FIXTURE, task_a)
 			.await
 			.unwrap()
-			.workspace_id;
+			.thread_id;
 	let wb =
 		b.f.store
 			.task(&TEST_FIXTURE, task_b)
 			.await
 			.unwrap()
-			.workspace_id;
+			.thread_id;
 	let auth_a = Authorization {
 		pool: a.f.store.control_pool.clone(),
 	};
@@ -1746,12 +1749,12 @@ async fn mapped_transaction_admission_and_revocation(
 	write(&b.f, "acme", b.mapping(&a, credential_b.id, true, 0))
 		.await
 		.unwrap();
-	for (index, workspace) in [wa, wb].into_iter().enumerate() {
+	for (index, thread) in [wa, wb].into_iter().enumerate() {
 		manifest.participants[index].mutations =
-			vec![aidash_server::transactions::Mutation::WorkspaceState {
-				workspace_id: workspace,
+			vec![aidash_server::transactions::Mutation::ThreadTitle {
+				thread_id: thread,
 				expected_revision: 0,
-				state: json!({"accepted":true}),
+				title: "Title".into(),
 			}];
 	}
 	let mut third = None;
@@ -1777,12 +1780,7 @@ async fn mapped_transaction_admission_and_revocation(
 			.unwrap();
 		let app_c = c.application.clone();
 		let (_, _, task) = common::bootstrap(&c.f, &app_c, "http://127.0.0.1:9").await;
-		let workspace =
-			c.f.store
-				.task(&TEST_FIXTURE, task)
-				.await
-				.unwrap()
-				.workspace_id;
+		let thread = c.f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
 		let auth = Authorization {
 			pool: c.f.store.control_pool.clone(),
 		};
@@ -1802,18 +1800,18 @@ async fn mapped_transaction_admission_and_revocation(
 			.participants
 			.push(aidash_server::transactions::Participant {
 				node_id: c.address.clone(),
-				mutations: vec![aidash_server::transactions::Mutation::WorkspaceState {
-					workspace_id: workspace,
+				mutations: vec![aidash_server::transactions::Mutation::ThreadTitle {
+					thread_id: thread,
 					expected_revision: 0,
-					state: json!({"accepted":true}),
+					title: "Title".into(),
 				}],
 			});
-		third = Some((c, workspace));
+		third = Some((c, thread));
 	}
-	if revocation == "disclosure" {
+	if revocation == "denied" {
 		let snapshot = auth_b.snapshot("acme").await.unwrap();
 		let mut policy = json!(snapshot.bundle);
-		policy["policies"].as_array_mut().unwrap().push(json!({"id":"no-disclosure","effect":"deny","subjects":{"any":true},"actions":["transaction.disclose"],"resources":{"kinds":["*"]}}));
+		policy["policies"].as_array_mut().unwrap().push(json!({"id":"no-transactions","effect":"deny","subjects":{"any":true},"actions":["transaction.submit"],"resources":{"kinds":["*"]}}));
 		auth_b
 			.replace(
 				"acme",
@@ -1824,7 +1822,9 @@ async fn mapped_transaction_admission_and_revocation(
 			.await
 			.unwrap();
 	}
-	if revocation != "disclosure" {
+	// The other cases resubmit a transaction the host already admitted; these
+	// submit a new one across Deployments (#1109).
+	if !matches!(revocation, "denied" | "fresh" | "withdrawn") {
 		let mut participants = vec![&a, &b];
 		if let Some((c, _)) = third.as_ref() {
 			participants.push(c);
@@ -1839,9 +1839,9 @@ async fn mapped_transaction_admission_and_revocation(
 		json!(manifest),
 	)
 	.await;
-	if revocation == "disclosure" {
-		// Suspension rejects the fresh scoped submission before a peer call.
-		// The peer endpoint independently retains its disclosure-policy denial.
+	if revocation == "denied" {
+		// B's policy refuses its preflight, so the submission persists nothing
+		// anywhere. The peer endpoint refuses the same preflight on its own.
 		let (peer_status, peer_body) = peer_preflight(&a, &b, &manifest).await;
 		assert_eq!(peer_status, 403, "{peer_body}");
 		let mut participants = vec![&a, &b];
@@ -1867,7 +1867,7 @@ async fn mapped_transaction_admission_and_revocation(
 			.unwrap();
 			assert_eq!(
 				count, 0,
-				"no full manifest is admitted before all disclosure preflights pass"
+				"nothing is admitted before every participant's preflight passes"
 			);
 		}
 		if let Some((c, _)) = third {
@@ -2012,7 +2012,10 @@ async fn mapped_transaction_admission_and_revocation(
 				);
 				let ticket: Value = serde_json::from_slice(bytes).unwrap();
 				assert_eq!(ticket["id"], json!(manifest.id));
-				assert_eq!(ticket["digest"], manifest.digest().unwrap());
+				assert_eq!(
+					ticket["digest"],
+					json!(coordinator::status(&a.f, manifest.id).await.unwrap().digest)
+				);
 			}
 
 			drop(ticket_app);
@@ -2054,12 +2057,14 @@ async fn mapped_transaction_admission_and_revocation(
 				.await
 				.unwrap();
 		}
-		"receiver" => {
+		// B withdraws the authority its preflight checked before its reservation.
+		"receiver" | "withdrawn" => {
 			auth_b
 				.revoke_credential("acme", credential_b.id)
 				.await
 				.unwrap();
 		}
+		"fresh" => {}
 		"mapping" => {
 			write(&b.f, "acme", b.mapping(&a, credential_b.id, false, 1))
 				.await
@@ -2093,6 +2098,13 @@ async fn mapped_transaction_admission_and_revocation(
 	}
 	let result = complete(&a, manifest.id).await;
 	assert_eq!(result.decision.as_deref(), Some(expected), "{result:?}");
+	{
+		let mut participants = vec![&a, &b];
+		if let Some((c, _)) = third.as_ref() {
+			participants.push(c);
+		}
+		assert_only_own_parts(&participants, &manifest).await;
+	}
 	if let Some(path) = reconciliation_check {
 		let (status, body) = common::BrowserMapping::new(&a.f, "acme", "alice")
 			.await
@@ -2101,31 +2113,28 @@ async fn mapped_transaction_admission_and_revocation(
 		assert_eq!(status, 200, "{body}");
 		assert_eq!(body["pending_transactions"], json!([]));
 	}
-	for (node, workspace) in [(&a, wa), (&b, wb)] {
+	for (node, thread) in [(&a, wa), (&b, wb)] {
 		assert_eq!(
 			node.f
 				.store
-				.workspace(&TEST_FIXTURE, workspace)
+				.thread(&TEST_FIXTURE, thread)
 				.await
 				.unwrap()
 				.revision,
 			i64::from(expected == "COMMIT")
 		);
-		assert_eq!(
-			node.get(&format!("/api/workspaces/{workspace}")).await.0,
-			200
-		);
+		assert_eq!(node.get(&format!("/api/threads/{thread}")).await.0, 200);
 	}
-	if let Some((c, workspace)) = third {
+	if let Some((c, thread)) = third {
 		assert_eq!(
 			c.f.store
-				.workspace(&TEST_FIXTURE, workspace)
+				.thread(&TEST_FIXTURE, thread)
 				.await
 				.unwrap()
 				.revision,
 			i64::from(expected == "COMMIT")
 		);
-		assert_eq!(c.get(&format!("/api/workspaces/{workspace}")).await.0, 200);
+		assert_eq!(c.get(&format!("/api/threads/{thread}")).await.0, 200);
 		c.cleanup().await;
 	}
 	a.cleanup().await;
@@ -2168,7 +2177,6 @@ fn mapped_nodes(
 struct FaultSignals {
 	admitted: Arc<tokio::sync::Notify>,
 	release: Arc<tokio::sync::Notify>,
-	gate: Arc<tokio::sync::Semaphore>,
 	barrier: Arc<tokio::sync::Barrier>,
 	active: Arc<std::sync::atomic::AtomicUsize>,
 	peak: Arc<std::sync::atomic::AtomicUsize>,
@@ -2176,7 +2184,6 @@ struct FaultSignals {
 #[fixture]
 fn fault_signals() -> FaultSignals {
 	FaultSignals {
-		gate: Arc::new(tokio::sync::Semaphore::new(0)),
 		admitted: Arc::new(tokio::sync::Notify::new()),
 		release: Arc::new(tokio::sync::Notify::new()),
 		barrier: Arc::new(tokio::sync::Barrier::new(2)),
@@ -2346,11 +2353,11 @@ async fn node_closure_preserves_decided_recovery_but_denies_new_or_misbound_requ
 	unavailable(&b, wb).await;
 	let done = complete(&a, manifest.id).await;
 	assert_eq!(done.decision.as_deref(), Some("COMMIT"));
-	for (node, workspace) in [(&a, wa), (&b, wb)] {
+	for (node, thread) in [(&a, wa), (&b, wb)] {
 		assert_eq!(
 			node.f
 				.store
-				.workspace(&TEST_FIXTURE, workspace)
+				.thread(&TEST_FIXTURE, thread)
 				.await
 				.unwrap()
 				.revision,
@@ -2438,8 +2445,8 @@ async fn node_closure_fences_a_participant_snapshot_taken_before_deletion(
 	let attempt = tokio::spawn({
 		let f = a.f.clone();
 		let caller = a.address.clone();
-		let manifest = manifest.clone();
-		async move { participant::reserve(&f, None, &caller, &manifest).await }
+		let share = common::share(&a.f, &manifest, &a.address).await;
+		async move { participant::reserve(&f, None, &caller, &share).await }
 	});
 	let waiting = Query::select()
 		.column(Alias::new("pid"))
@@ -2495,7 +2502,13 @@ async fn node_closure_fences_a_participant_snapshot_taken_before_deletion(
 	);
 	assert!(
 		matches!(
-			participant::reserve(&a.f, None, &a.address, &manifest).await,
+			participant::reserve(
+				&a.f,
+				None,
+				&a.address,
+				&common::share(&a.f, &manifest, &a.address).await
+			)
+			.await,
 			Err(Error::Forbidden)
 		),
 		"a fresh retry must observe the closed Node"

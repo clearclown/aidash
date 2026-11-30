@@ -1,12 +1,13 @@
 use super::{contracts::*, management::*, service, sessions};
 use crate::{
 	Error, Result,
+	apps::execution::repositories::store::DutyTaskStart,
 	authorization::{access::Access, execution, identity::Actor},
 	domain::{NewTask, Run},
 	federation::Federation,
 	registry::EntityRef,
 };
-use reinhardt::query::{Alias, Expr, LockType, Order, PostgresQueryBuilder};
+use reinhardt::query::{Alias, Expr, Order, PostgresQueryBuilder};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -27,7 +28,13 @@ pub(crate) async fn configure_agent(
 	id: String,
 	input: super::configuration::Configure,
 ) -> Result<ConfiguredAgent> {
-	let mut access = access(&f, actor).await?;
+	let Actor::Subject(identity) = actor else {
+		return Err(Error::Invalid(
+			"core file operations require a tenant subject credential".into(),
+		));
+	};
+	let mut access =
+		Access::begin_change(&f.store, &identity, &["agent.configure", "registry.create"]).await?;
 	let result = super::configuration::configure(&f.store, &mut access, id, input).await;
 	typed(access.finish(result).await?)
 }
@@ -79,16 +86,34 @@ pub(crate) async fn areas(
 ) -> Result<AreaPage> {
 	let mut access = access(&f, actor).await?;
 	let result = async {
-		let rows: Vec<Area> = { let query_bind_1 = &access.identity.tenant; let query_bind_2 = &access.identity.subject; let query_bind_3 = page.cursor.unwrap_or(Uuid::nil()); let query_bind_4 = page.thread_id; let query_bind_5 = page.workspace_id; crate::database::native::query_as(&sessions::select("core_areas")
-				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(query_bind_1.to_owned())))
-				.and_where(Expr::col(Alias::new("owner")).eq(Expr::value(query_bind_2.to_owned())))
-				.and_where(Expr::col(Alias::new("id")).gt(Expr::value(query_bind_3.to_owned())))
-				.and_where(SimpleExpr::CustomWithExpr("((?::uuid IS NULL OR thread_id = ?) AND (?::uuid IS NULL OR workspace_id = ?))".into(), vec![Expr::value(query_bind_4.to_owned()).into(), Expr::value(query_bind_4.to_owned()).into(), Expr::value(query_bind_5.to_owned()).into(), Expr::value(query_bind_5.to_owned()).into()]))
-				.order_by(Alias::new("id"), Order::Asc)
-				.limit(51)
-				.to_string(PostgresQueryBuilder))
-		.fetch_all(&mut **access.tx)
-		.await? };
+		let rows: Vec<Area> = {
+			let query_bind_1 = &access.identity.tenant;
+			let query_bind_2 = &access.identity.subject;
+			let query_bind_3 = page.cursor.unwrap_or(Uuid::nil());
+			let query_bind_5 = page.thread_id;
+			crate::database::native::query_as(
+				&sessions::select("core_areas")
+					.and_where(
+						Expr::col(Alias::new("tenant")).eq(Expr::value(query_bind_1.to_owned())),
+					)
+					.and_where(
+						Expr::col(Alias::new("owner")).eq(Expr::value(query_bind_2.to_owned())),
+					)
+					.and_where(Expr::col(Alias::new("id")).gt(Expr::value(query_bind_3.to_owned())))
+					.and_where(SimpleExpr::CustomWithExpr(
+						"(?::uuid IS NULL OR thread_id = ?)".into(),
+						vec![
+							Expr::value(query_bind_5.to_owned()).into(),
+							Expr::value(query_bind_5.to_owned()).into(),
+						],
+					))
+					.order_by(Alias::new("id"), Order::Asc)
+					.limit(51)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_all(&mut **access.tx)
+			.await?
+		};
 		let next_cursor = if rows.len() == 51 {
 			Some(rows[49].id)
 		} else {
@@ -135,27 +160,41 @@ async fn dispatch(
 	name: &str,
 	input: Value,
 ) -> Result<Envelope> {
+	use super::service::Invocation;
+	use crate::apps::execution::repositories::{files::ScratchStaging, subnodes};
+
+	let (mut access, run) = run_access(&f, actor.clone(), id).await?;
+	let key = Uuid::new_v4().to_string();
+	let writes = !matches!(
+		name,
+		"file_read" | "file_search" | "skill_list" | "skill_load" | "skill_read"
+	);
+	let result = async {
+		if writes {
+			subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
+		}
+		service::invoke(&f.store, &mut access, &run, name, input, &key).await
+	}
+	.await;
+	let tenant = access.identity.tenant.clone();
+	let policy_revision = access.snapshot.revision;
+	let request = match access.finish(result).await? {
+		Invocation::Complete(output) => return Ok(*output),
+		Invocation::Pod(request) => request,
+	};
+	let mut stage = ScratchStaging::new(&f.store, &tenant);
+	let ran = request.execute(&run.metadata(), &mut stage).await;
 	let (mut access, run) = run_access(&f, actor, id).await?;
 	let result = async {
-		if !matches!(
-			name,
-			"file_read" | "file_search" | "skill_list" | "skill_load" | "skill_read"
-		) {
-			crate::apps::execution::repositories::subnodes::require_writable(
-				access.tx.native_mut(),
-				run.workspace_id,
-			)
-			.await?;
+		if access.snapshot.revision != policy_revision {
+			return Err(Error::Forbidden);
 		}
-		service::invoke(
-			&f.store,
-			&mut access,
-			&run,
-			name,
-			input,
-			&Uuid::new_v4().to_string(),
-		)
-		.await
+		if writes {
+			subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
+		}
+		let mut scope = crate::bootstrap::file_scope(Some(&f.store), &mut access, Some(&run));
+		let output = ran?.settle(&mut scope, &run.metadata(), name, &key).await?;
+		service::envelope(output)
 	}
 	.await;
 	access.finish(result).await
@@ -206,7 +245,7 @@ pub(crate) async fn materialize(
 	let result = async {
 		crate::apps::execution::repositories::subnodes::require_writable(
 			access.tx.native_mut(),
-			run.workspace_id,
+			run.thread_id,
 		)
 		.await?;
 		service::materialize(&f.store, &mut access, &run, input).await
@@ -240,17 +279,17 @@ pub(crate) async fn enqueue(
 			return Ok(serde_json::from_value(result)?);
 		}
 		if sessions::status(&mut access, &area).await?.queue.len() >= 100 {
-			return Err(Error::Conflict("QUEUE_LIMIT".into()));
+			return Err(Error::QueueLimit);
 		}
 		check_url_intents(&input.read_pages)?;
-		let workspace = access.workspace(area.workspace_id).await?;
-		access.require(&workspace, "task.create").await?;
+		let thread = access.thread(area.thread_id).await?;
+		access.require(&thread, "task.create").await?;
 		let creator = access.identity.subject.clone();
 		let task = f
 			.store
 			.create_task_in(
 				&mut access.tx,
-				area.workspace_id,
+				area.thread_id,
 				&NewTask {
 					title: input.title,
 					description: input.description,
@@ -262,7 +301,6 @@ pub(crate) async fn enqueue(
 				None,
 			)
 			.await?;
-		sessions::bind_task(&mut access, task.id, area.thread_id).await?;
 		execution::delegate_in(
 			&f,
 			&mut access,
@@ -300,7 +338,7 @@ pub(crate) async fn enqueue(
 /// The Run just admitted for `task` in this transaction.
 async fn run_of_task(access: &mut Access, task: Uuid) -> Result<Run> {
 	aidash_server::database::query_as(
-		&sessions::select("runs")
+		&sessions::select("task_executions")
 			.and_where(Expr::col(Alias::new("task_id")).eq(Expr::value(task)))
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
@@ -352,94 +390,6 @@ async fn record_url_intents(
 	.await
 }
 
-/// The Research providers of this Deployment, whether each is set up, and
-/// which tool definitions of each operation have a Catalog Approval on the
-/// reader's selected Node. Only a Tenant's subjects read it.
-pub(crate) async fn research_providers(
-	f: Federation,
-	actor: Actor,
-	input: crate::apps::execution::serializers::runs::ResearchProvidersQuery,
-) -> Result<crate::apps::execution::serializers::runs::ResearchProviders> {
-	use crate::apps::execution::serializers::runs::DefinitionRef;
-	if !matches!(actor, Actor::Subject(_)) {
-		return Err(Error::Forbidden);
-	}
-	let mut access = access(&f, actor).await?.into_native()?;
-	let mut providers = crate::research::providers().availability();
-	let result = async {
-		let node = match input.node {
-			Some(node) => node,
-			None => access.catalog_node().await?,
-		};
-		access.use_node(node.clone()).await?;
-		let (tx, tenant) = access.tenant_transaction();
-		// Approved tool definitions of the Tenant that name a research
-		// provider, whatever their identifiers: installed copies have their own.
-		let (sql, values) = reinhardt::query::Query::select()
-			.column((Alias::new("r"), Alias::new("id")))
-			.column((Alias::new("r"), Alias::new("version")))
-			.expr_as(
-				Expr::cust("r.metadata->'config'->>'provider'"),
-				Alias::new("provider"),
-			)
-			.expr_as(
-				Expr::cust("r.metadata->'config'->>'operation'"),
-				Alias::new("operation"),
-			)
-			.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
-			.join(
-				reinhardt::query::JoinType::InnerJoin,
-				reinhardt::query::TableRef::table_alias(Alias::new("registry"), Alias::new("r")),
-				Expr::cust(
-					"r.tenant = c.tenant AND r.id = c.entry_id AND r.version = c.entry_version",
-				),
-			)
-			.and_where(Expr::col((Alias::new("c"), Alias::new("tenant"))).eq(Expr::value(tenant)))
-			.and_where(Expr::col((Alias::new("c"), Alias::new("enabled"))).eq(Expr::value(true)))
-			.and_where(
-				Expr::col((Alias::new("c"), Alias::new("node"))).eq(Expr::value(node.as_str())),
-			)
-			.and_where(Expr::col((Alias::new("r"), Alias::new("kind"))).eq(Expr::value("tool")))
-			.and_where(Expr::cust(
-				"r.metadata->'config'->>'provider' LIKE 'research.%'",
-			))
-			.order_by((Alias::new("r"), Alias::new("id")), Order::Asc)
-			.build(PostgresQueryBuilder);
-		let rows = tx
-			.fetch_all(&sql, reinhardt::db::orm::execution::convert_values(values))
-			.await?;
-		for row in rows {
-			let get = |column: &str| -> Result<String> {
-				row.get::<String>(column).map_err(|error| {
-					Error::Invalid(format!("research definition {column}: {error}"))
-				})
-			};
-			let (id, version, provider, operation) = (
-				get("id")?,
-				get("version")?,
-				get("provider")?,
-				get("operation")?,
-			);
-			if let Some(known) = providers
-				.providers
-				.iter_mut()
-				.find(|item| item.provider == provider)
-				.and_then(|item| {
-					item.operations
-						.iter_mut()
-						.find(|item| item.operation == operation)
-				}) {
-				known
-					.approved_definitions
-					.push(DefinitionRef { id, version });
-			}
-		}
-		Ok(providers)
-	}
-	.await;
-	access.finish(result).await
-}
-
 pub(crate) async fn steer(f: Federation, actor: Actor, id: Uuid, input: Steer) -> Result<Steered> {
 	let mut access = access(&f, actor).await?;
 	let result = async {
@@ -460,7 +410,7 @@ pub(crate) async fn steer(f: Federation, actor: Actor, id: Uuid, input: Steer) -
 			.await?;
 		access
 			.require(
-				&access.resource("workspace", area.workspace_id, json!({})),
+				&access.resource("thread", area.thread_id, json!({})),
 				"message.create",
 			)
 			.await?;
@@ -583,146 +533,98 @@ pub(crate) async fn file_share(
 	dispatch(f, actor, id, "file_share", json!(input)).await
 }
 
-/// Checks that `thread` is a live Thread of `workspace` that the caller may
-/// read, holding the Thread's row lock like Thread deletion does so a deletion
-/// that already passed its final area page cannot race the caller's write.
-pub(crate) async fn readable_thread(
-	access: &mut Access,
-	workspace: Uuid,
-	thread: Uuid,
-) -> Result<()> {
-	let channel: crate::apps::workspaces::models::ChannelThread = {
-		let query_bind_1 = thread;
-		let query_bind_2 = workspace;
-		crate::database::query_as(
-			&sessions::select("channel_threads")
-				.and_where(
-					reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						),
-					),
-				)
-				.and_where(
-					reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("workspace_id"))).eq(
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_2.to_owned()).into()],
-						),
-					),
-				)
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_optional(&mut **access.tx)
-		.await?
-	}
-	.ok_or_else(|| Error::NotFound("thread unavailable".into()))?;
-	let channel = crate::collaboration::ChannelThread::from(channel);
+/// Checks that `thread` is a live Thread the caller may read, holding
+/// its row lock like Thread deletion does, so a deletion that already
+/// passed its final area page cannot race the caller's write.
+pub(crate) async fn readable_thread(access: &mut Access, thread: Uuid) -> Result<()> {
+	crate::apps::workspaces::models::Thread::lock_existing(&mut *access.tx, thread)
+		.await
+		.map_err(|error| match error {
+			Error::NotFound(_) => Error::NotFound("thread unavailable".into()),
+			error => error,
+		})?;
 	super::thread_lifecycle::visible(&mut access.tx, thread).await?;
-	access
-		.workspace_record(workspace, "message", channel.root_message_id)
-		.await?;
+	let resource = access.thread(thread).await?;
+	access.require(&resource, "thread.read").await?;
 	Ok(())
+}
+
+/// Starts an Agent's Run in a Thread inside `access`'s transaction, as its
+/// subject: a Root Task and its delegation. Duties start their Tasks through
+/// it as their Requester (#557, #1011). The Task records its Duty before the
+/// claim pins the Duty's mission and procedure. The Task ID is None when the
+/// idempotency key returned an earlier start.
+pub(crate) async fn start_in_thread(
+	f: &Federation,
+	access: &mut Access,
+	(thread, agent): (Uuid, String),
+	input: Enqueue,
+	duty: Option<DutyTaskStart>,
+) -> Result<(Area, Option<Uuid>)> {
+	// Thread deletion takes this same row lock before writing its
+	// tombstone, so a Run cannot commit behind a delete that already passed
+	// its final area page.
+	readable_thread(access, thread).await?;
+	let digest = crate::registry::digest(&json!(["thread_run", thread, agent, input]));
+	if let Some(previous) = sessions::cached(access, input.idempotency_key, &digest).await? {
+		let id = serde_json::from_value(previous["area_id"].clone())?;
+		return Ok((sessions::load(access, id).await?, None));
+	}
+	check_url_intents(&input.read_pages)?;
+	let resource = access.thread(thread).await?;
+	access.require(&resource, "task.create").await?;
+	let creator = access.identity.subject.clone();
+	let task = f
+		.store
+		.create_task_with_duty_in(
+			&mut access.tx,
+			thread,
+			&NewTask {
+				title: input.title,
+				description: input.description,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: None,
+			},
+			&creator,
+			None,
+			duty,
+		)
+		.await?;
+	let delegation = execution::delegate_in(
+		f,
+		access,
+		task.id,
+		&EntityRef {
+			id: agent,
+			version: input.agent_version,
+		},
+	)
+	.await?;
+	let run = run_of_task(access, task.id).await?;
+	let _ = delegation;
+	record_url_intents(&mut *access.tx, &run, None, &input.read_pages, &creator).await?;
+	let area = sessions::for_run(access, &run).await?;
+	sessions::cache(
+		access,
+		input.idempotency_key,
+		&digest,
+		&json!({"area_id":area.id}),
+	)
+	.await?;
+	Ok((area, Some(task.id)))
 }
 
 pub(crate) async fn thread_run(
 	f: Federation,
 	actor: Actor,
-	(workspace, thread, agent): (Uuid, Uuid, String),
+	target: (Uuid, String),
 	input: Enqueue,
 ) -> Result<Area> {
 	let mut access = access(&f, actor).await?;
-	let result = async {
-		let channel: crate::apps::workspaces::models::ChannelThread = {
-			let query_bind_1 = thread;
-			let query_bind_2 = workspace;
-			crate::database::query_as(
-				&sessions::select("channel_threads")
-					.and_where(
-						reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
-							SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							),
-						),
-					)
-					.and_where(
-						reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("workspace_id")))
-							.eq(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_2.to_owned()).into()],
-							)),
-					)
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_optional(&mut **access.tx)
-			.await?
-		}
-		.ok_or_else(|| Error::NotFound("thread unavailable".into()))?;
-		let channel = crate::collaboration::ChannelThread::from(channel);
-		// Thread deletion takes this same row lock before writing its tombstone.
-		// Recheck visibility after acquiring it so a run cannot commit behind a
-		// delete that already passed its final area page.
-		super::thread_lifecycle::visible(&mut access.tx, thread).await?;
-		let digest =
-			crate::registry::digest(&json!(["thread_run", workspace, thread, agent, input]));
-		if let Some(previous) =
-			sessions::cached(&mut access, input.idempotency_key, &digest).await?
-		{
-			let id = serde_json::from_value(previous["area_id"].clone())?;
-			return sessions::load(&mut access, id).await;
-		}
-		access
-			.workspace_record(workspace, "message", channel.root_message_id)
-			.await?;
-		check_url_intents(&input.read_pages)?;
-		let resource = access.workspace(workspace).await?;
-		access.require(&resource, "task.create").await?;
-		let creator = access.identity.subject.clone();
-		let task = f
-			.store
-			.create_task_in(
-				&mut access.tx,
-				workspace,
-				&NewTask {
-					title: input.title,
-					description: input.description,
-					requirements: json!({}),
-					dependencies: vec![],
-					parent_id: None,
-				},
-				&creator,
-				None,
-			)
-			.await?;
-		sessions::bind_task(&mut access, task.id, thread).await?;
-		let delegation = execution::delegate_in(
-			&f,
-			&mut access,
-			task.id,
-			&EntityRef {
-				id: agent,
-				version: input.agent_version,
-			},
-		)
-		.await?;
-		let run = run_of_task(&mut access, task.id).await?;
-		let _ = delegation;
-		record_url_intents(&mut *access.tx, &run, None, &input.read_pages, &creator).await?;
-		let area = sessions::for_run(&mut access, &run).await?;
-		sessions::cache(
-			&mut access,
-			input.idempotency_key,
-			&digest,
-			&json!({"area_id":area.id}),
-		)
-		.await?;
-		Ok(area)
-	}
-	.await;
+	let result = start_in_thread(&f, &mut access, target, input, None)
+		.await
+		.map(|(area, _)| area);
 	let result = access.finish(result).await?;
 	f.notify.notify_waiters();
 	Ok(result)
@@ -790,8 +692,15 @@ pub(crate) async fn outbound_history(
 /// Approval records that end with their Run, so a pending one whose Run has
 /// ended is closed rather than left to be decided.
 fn ends_with_run(row: &super::records::Record) -> bool {
-	matches!(row.kind.as_str(), "disclosure" | "tool_call" | "sampling") && row.state == "pending"
+	matches!(row.kind.as_str(), "tool_call" | "sampling") && row.state == "pending"
 }
+/// The most cards one page of approvals holds.
+const APPROVAL_PAGE: usize = 50;
+/// The most rows one request reads before it returns a short page and a cursor.
+/// Who may decide an approval is judged per row (ADR 0135), so rows the reader
+/// cannot see are skipped after the query; this bounds the work a page of
+/// mostly invisible rows costs.
+const APPROVAL_SCAN: usize = 10 * APPROVAL_PAGE;
 pub(crate) async fn approval_list(
 	f: Federation,
 	actor: Actor,
@@ -800,139 +709,200 @@ pub(crate) async fn approval_list(
 	let mut access = access(&f, actor).await?;
 	let result = async {
 		let subject = access.identity.subject.clone();
-		let mut select = sessions::select("core_records")
-			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(access.identity.tenant.to_owned())))
-			.and_where(Expr::col(Alias::new("id")).gt(Expr::value(query.cursor.unwrap_or(Uuid::nil()))))
-			.order_by(Alias::new("id"), Order::Asc)
-			.limit(51)
-			.to_owned();
-		select.and_where(match query.role {
-			// An inbox lists only what the reader is asked to decide or gave.
-			Some(ApprovalRole::Approver) => SimpleExpr::CustomWithExpr(
-				"data->>'approver' = ?".into(),
-				vec![Expr::value(subject.clone()).into()],
-			),
-			None => SimpleExpr::CustomWithExpr(
-				"(owner = ? OR data->>'approver' = ?)".into(),
-				vec![Expr::value(subject.clone()).into(), Expr::value(subject.clone()).into()],
-			),
-		});
+		// Only a requester or a `capability_approver` can be an Eligible
+		// approver of anything (ADR 0135), so anyone else is shown only their
+		// own requests. Who may see each row is judged below, as policy stands.
+		let may_approve_others =
+			access
+				.snapshot
+				.bundle
+				.subjects
+				.get(&subject)
+				.is_some_and(|person| {
+					person.enabled
+						&& person.kind == aidash_domain::policy::SubjectKind::User
+						&& person.attributes["capability_approver"] == true
+				});
 		let (kinds, state): (&[&str], _) = match query.state {
 			Some(ApprovalState::Pending) => {
-				(&["outbound", "disclosure", "tool_call", "sampling"], Some("pending"))
+				(&["outbound", "tool_call", "sampling"], Some("pending"))
 			}
 			Some(ApprovalState::Active) => (&["grant"], Some("active")),
-			None => (&["outbound", "grant", "disclosure", "tool_call", "sampling"], None),
+			None => (&["outbound", "grant", "tool_call", "sampling"], None),
 		};
-		select.and_where(Expr::col(Alias::new("kind")).is_in(kinds.iter().copied()));
-		if let Some(state) = state {
-			select
-				.and_where(Expr::col(Alias::new("state")).eq(Expr::value(state)))
-				.and_where(Expr::col(Alias::new("expires_at")).gt(Expr::value(chrono::Utc::now())));
-		}
-		if query.state == Some(ApprovalState::Pending) {
-			// A disclosure or tool call approval ends with its Run: an inbox never
-			// offers one whose Run has ended, since no decision on it could take
-			// effect.
-			select.and_where(Expr::cust(
-				"(kind NOT IN ('disclosure', 'tool_call', 'sampling') OR NOT EXISTS (SELECT 1 FROM runs r \
-				 WHERE r.id::text = core_records.data->>'run_id' \
-				 AND (r.phase IN ('COMPLETED', 'FAILED', 'CANCELLED') OR r.control = 'CANCELLED')))",
-			));
-		}
-		let rows: Vec<super::records::Record> =
-			crate::database::native::query_as(&select.to_string(PostgresQueryBuilder))
-				.fetch_all(&mut **access.tx)
-				.await?;
-		let next_cursor = (rows.len() == 51).then(|| rows[49].id);
-		// Every view, not only the inbox, shows a pending disclosure or tool call
-		// approval whose Run has ended as closed, as a decision on it would close
-		// it, so no reader is offered it.
-		let waiting: Vec<Uuid> = rows
-			.iter()
-			.take(50)
-			.filter(|row| ends_with_run(row))
-			.filter_map(|row| serde_json::from_value(row.data["run_id"].clone()).ok())
-			.collect();
-		let ended: std::collections::HashSet<Uuid> = if waiting.is_empty() {
-			Default::default()
-		} else {
-			crate::database::native::query_scalar(
-				&reinhardt::query::Query::select()
-					.column(Alias::new("id"))
-					.from(Alias::new("runs"))
-					.and_where(Expr::col(Alias::new("id")).is_in(waiting.into_iter().map(Expr::value)))
-					.and_where(
-						Expr::col(Alias::new("phase"))
-							.is_in(["COMPLETED", "FAILED", "CANCELLED"])
-							.or(Expr::col(Alias::new("control")).eq(Expr::value("CANCELLED"))),
-					)
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_all(&mut **access.tx)
-			.await?
-			.into_iter()
-			.collect()
-		};
+		let mut cursor = query.cursor.unwrap_or(Uuid::nil());
+		let mut scanned = 0;
+		let mut next_cursor = None;
 		let mut items = vec![];
-		for row in rows.into_iter().take(50) {
-			if !super::approvals::visible(&mut access, &row).await? {
-				continue;
+		'pages: loop {
+			let mut select = sessions::select("core_records")
+				.and_where(
+					Expr::col(Alias::new("tenant"))
+						.eq(Expr::value(access.identity.tenant.to_owned())),
+				)
+				.and_where(Expr::col(Alias::new("id")).gt(Expr::value(cursor)))
+				.and_where(Expr::col(Alias::new("kind")).is_in(kinds.iter().copied()))
+				.order_by(Alias::new("id"), Order::Asc)
+				.limit(APPROVAL_PAGE as u64 + 1)
+				.to_owned();
+			if !may_approve_others {
+				select.and_where(Expr::col(Alias::new("owner")).eq(Expr::value(subject.clone())));
 			}
-			let run: Uuid = serde_json::from_value(row.data["run_id"].clone())?;
-			let run_ended = ends_with_run(&row) && ended.contains(&run);
-			// A Run grant past its `expires_at` no longer admits anything, so
-			// it reads as expired rather than active and revocable.
-			let expired = matches!(row.state.as_str(), "pending" | "active")
-				&& row.expires_at.is_some_and(|t| t < chrono::Utc::now());
-			let data = &row.data;
-			let state = if run_ended { "closed" } else if expired { "expired" } else { &row.state };
-			// A rule can name an outbound read, a Web disclosure or a tool call, and
-			// only the person the Run's delegation chain starts at may make one.
-			let allow_always = state == "pending"
-				&& matches!(row.kind.as_str(), "outbound" | "disclosure" | "tool_call" | "sampling")
-				&& data["subjects"][0] == json!(subject)
-				&& super::approvals::can_allow_always(&f.store, &mut access, &row).await?;
-			// Designated approvers see only the scoped card, never Run output.
-			items.push(json!({
-				"id": row.id,
-				"kind": row.kind,
-				"run_id": run,
-				"area_id": row.area_id,
-				"state": state,
-				"revision": row.revision,
-				"requester": row.owner,
-				"approver": data["approver"],
-				"targets": data["targets"],
-				"action": data["action"].as_str().or_else(|| data["actions"][0].as_str()).unwrap_or("network.get"),
-				"expires_at": row.expires_at,
-				"grant_id": data["grant_id"],
-				"disclosure": if row.kind == "disclosure" { data["content"].clone() } else { Value::Null },
-				"viewer_is_approver": data["approver"] == json!(subject),
-				"agent_id": data["agent_id"],
-				"agent_version": data["agent_version"],
-				"tool": data["tool"],
-				"version": if data["tool"].is_string() { data["version"].clone() } else { Value::Null },
-				"plugin_tool": data["plugin_tool"],
-				"operation": data["operation"],
-				"call": if row.kind == "tool_call" { data["call"].clone() } else { Value::Null },
-				"sampling_target": data["sampling_target"],
-				"sampling": data["sampling"],
-				"provider": data["provider"],
-				"estimated_micro_usd": data["attribution"]["price_micro_usd"],
-				"query": data["query"],
-				"decided_by": data["decided_by"],
-				"decided_at": data["decided_at"],
-				"given_by": data["given_by"],
-				"refused_by": data["refused_by"],
-				"allow_always": allow_always,
-				"closed_reason": if run_ended { json!("run_ended") } else { data["closed_reason"].clone() },
-			}));
+			if let Some(state) = state {
+				select
+					.and_where(Expr::col(Alias::new("state")).eq(Expr::value(state)))
+					.and_where(
+						Expr::col(Alias::new("expires_at")).gt(Expr::value(chrono::Utc::now())),
+					);
+			}
+			if query.state == Some(ApprovalState::Pending) {
+				// A tool call approval ends with its Run: an inbox never
+				// offers one whose Run has ended, since no decision on it could take
+				// effect.
+				select.and_where(Expr::cust(
+					"(kind NOT IN ('tool_call', 'sampling') OR NOT EXISTS (SELECT 1 FROM task_executions r \
+					 WHERE r.id::text = core_records.data->>'run_id' \
+					 AND (r.phase IN ('COMPLETED', 'FAILED', 'CANCELLED') OR r.control = 'CANCELLED')))",
+				));
+			}
+			let mut rows: Vec<super::records::Record> =
+				crate::database::native::query_as(&select.to_string(PostgresQueryBuilder))
+					.fetch_all(&mut **access.tx)
+					.await?;
+			let more = rows.len() > APPROVAL_PAGE;
+			rows.truncate(APPROVAL_PAGE);
+			// Every view, not only the inbox, shows a pending tool call
+			// approval whose Run has ended as closed, as a decision on it would close
+			// it, so no reader is offered it.
+			let waiting: Vec<Uuid> = rows
+				.iter()
+				.filter(|row| ends_with_run(row))
+				.filter_map(|row| serde_json::from_value(row.data["run_id"].clone()).ok())
+				.collect();
+			let ended: std::collections::HashSet<Uuid> = if waiting.is_empty() {
+				Default::default()
+			} else {
+				crate::database::native::query_scalar(
+					&reinhardt::query::Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("task_executions"))
+						.and_where(
+							Expr::col(Alias::new("id")).is_in(waiting.into_iter().map(Expr::value)),
+						)
+						.and_where(
+							Expr::col(Alias::new("phase"))
+								.is_in(["COMPLETED", "FAILED", "CANCELLED"])
+								.or(Expr::col(Alias::new("control")).eq(Expr::value("CANCELLED"))),
+						)
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_all(&mut **access.tx)
+				.await?
+				.into_iter()
+				.collect()
+			};
+			let count = rows.len();
+			for (index, row) in rows.into_iter().enumerate() {
+				cursor = row.id;
+				scanned += 1;
+				let reader = super::approvals::reader(&mut access, &row).await?;
+				// An inbox lists only what the reader may decide, or revoke as an
+				// approver; otherwise their own requests are listed too.
+				let listed = match query.role {
+					Some(ApprovalRole::Approver) => reader.approver,
+					None => reader.visible,
+				};
+				if listed {
+					items.push(
+						approval_card(&f, &mut access, &subject, &row, reader, &ended).await?,
+					);
+				}
+				let rest = more || index + 1 < count;
+				if items.len() == APPROVAL_PAGE || (scanned >= APPROVAL_SCAN && rest) {
+					next_cursor = rest.then_some(cursor);
+					break 'pages;
+				}
+			}
+			if !more {
+				break;
+			}
 		}
 		Ok(json!({"items": items, "next_cursor": next_cursor}))
 	}
 	.await;
 	typed(access.finish(result).await?)
+}
+/// One approval card as `subject` may see it.
+async fn approval_card(
+	f: &Federation,
+	access: &mut Access,
+	subject: &str,
+	row: &super::records::Record,
+	reader: aidash_application::capabilities::approvals::Reader,
+	ended: &std::collections::HashSet<Uuid>,
+) -> Result<Value> {
+	let run: Uuid = serde_json::from_value(row.data["run_id"].clone())?;
+	let run_ended = ends_with_run(row) && ended.contains(&run);
+	// A Run grant past its `expires_at` no longer admits anything, so
+	// it reads as expired rather than active and revocable.
+	let expired = matches!(row.state.as_str(), "pending" | "active")
+		&& row.expires_at.is_some_and(|t| t < chrono::Utc::now());
+	let data = &row.data;
+	let state = if run_ended {
+		"closed"
+	} else if expired {
+		"expired"
+	} else {
+		&row.state
+	};
+	// A rule can name an outbound read or a tool call, and
+	// only the person the Run's delegation chain starts at may make one. Only
+	// someone who may decide it can, which also skips a record whose Thread
+	// is no longer live, as its Run's context no longer loads.
+	let allow_always = state == "pending"
+		&& reader.approver
+		&& matches!(row.kind.as_str(), "outbound" | "tool_call" | "sampling")
+		&& data["subjects"][0] == json!(subject)
+		&& super::approvals::can_allow_always(&f.store, access, row).await?;
+	// The Thread offers a pending card inline only when the reader decides it
+	// as the requester at the root of the Run's delegation chain (#896).
+	let decide_inline = state == "pending"
+		&& matches!(row.kind.as_str(), "outbound" | "tool_call")
+		&& reader.approver
+		&& row.owner == subject
+		&& data["subjects"][0] == json!(subject);
+	// Eligible approvers see only the scoped card, never Run output.
+	Ok(json!({
+		"id": row.id,
+		"kind": row.kind,
+		"run_id": run,
+		"area_id": row.area_id,
+		"state": state,
+		"revision": row.revision,
+		"requester": row.owner,
+		"targets": data["targets"],
+		"action": data["action"].as_str().or_else(|| data["actions"][0].as_str()).unwrap_or("network.get"),
+		"expires_at": row.expires_at,
+		"grant_id": data["grant_id"],
+		"viewer_is_approver": reader.approver,
+		"viewer_can_decide_inline": decide_inline,
+		"agent_id": data["agent_id"],
+		"agent_version": data["agent_version"],
+		"tool": data["tool"],
+		"version": if data["tool"].is_string() { data["version"].clone() } else { Value::Null },
+		"plugin_tool": data["plugin_tool"],
+		"operation": data["operation"],
+		"call": if row.kind == "tool_call" { data["call"].clone() } else { Value::Null },
+		"sampling_target": data["sampling_target"],
+		"sampling": data["sampling"],
+		// A Run grant names who gave it; an approval, who decided it.
+		"decided_by": if row.kind == "grant" { data["approver"].clone() } else { data["decided_by"].clone() },
+		"decided_at": data["decided_at"],
+		"given_by": data["given_by"],
+		"refused_by": data["refused_by"],
+		"allow_always": allow_always,
+		"closed_reason": if run_ended { json!("run_ended") } else { data["closed_reason"].clone() },
+	}))
 }
 pub(crate) async fn approval_decide(
 	f: Federation,
@@ -1043,6 +1013,16 @@ pub(crate) async fn reference_inspect(
 	access.finish(result).await
 }
 
+pub(crate) async fn reference_revocation(
+	f: Federation,
+	actor: Actor,
+	id: Uuid,
+) -> Result<ReferenceRevocation> {
+	let mut access = access(&f, actor).await?;
+	let result = super::references::revocation(&mut access, id).await;
+	access.finish(result).await
+}
+
 pub(crate) async fn reference_revoke(
 	f: Federation,
 	actor: Actor,
@@ -1087,6 +1067,42 @@ pub(crate) async fn reference_download(
 	.await;
 	access.finish(result).await
 }
+/// The Working Area a file is downloaded from. One its owner kept when its
+/// Thread was deleted stays theirs, and only theirs, to download (#1008, ADR
+/// 0140): a file administrator manages such an Area but never reads it. Every
+/// other refusal of the live-Thread check stands.
+async fn downloadable(access: &mut Access, id: Uuid) -> Result<Area> {
+	match sessions::load(access, id).await {
+		Err(refused @ (Error::Forbidden | Error::NotFound(_))) => {
+			let Ok(area) = super::cleanup::load(access, id, "file.read").await else {
+				return Err(refused);
+			};
+			if area.owner != access.identity.subject {
+				return Err(refused);
+			}
+			let deleted: Option<i32> = crate::database::native::query_scalar(
+				&reinhardt::query::Query::select()
+					.expr(Expr::value(1_i32))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(area.thread_id)))
+					.and_where(
+						Expr::col(Alias::new("tenant")).eq(Expr::value(&access.identity.tenant)),
+					)
+					.and_where(Expr::col(Alias::new("deleted_at")).is_not_null())
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **access.tx)
+			.await?;
+			if deleted.is_some() {
+				Ok(area)
+			} else {
+				Err(refused)
+			}
+		}
+		other => other,
+	}
+}
+
 pub(crate) async fn file_download(
 	f: Federation,
 	actor: Actor,
@@ -1095,7 +1111,7 @@ pub(crate) async fn file_download(
 ) -> Result<DownloadChunk> {
 	let mut access = access(&f, actor).await?;
 	let result = async {
-		let area = sessions::load(&mut access, id).await?;
+		let area = downloadable(&mut access, id).await?;
 		let entry = if let Some(entry) = service::files(&area)?
 			.into_iter()
 			.find(|entry| entry.file_id == file)
@@ -1305,59 +1321,6 @@ pub(crate) async fn restore(
 	access.finish(result).await
 }
 
-pub(crate) async fn restore_new_thread(
-	f: Federation,
-	actor: Actor,
-	(workspace, id): (Uuid, Uuid),
-	input: super::cleanup::RestoreNewThread,
-) -> Result<Value> {
-	let mut lease =
-		crate::collaboration::access::Lease::begin_message_create(&f.store, actor, workspace)
-			.await?;
-	let result = async {
-		// Restore takes the sharing lock before publishing events. Acquire it
-		// before the new message does too, so concurrent restores cannot deadlock.
-		super::sharing::serialize(lease.access_mut()).await?;
-		let message = crate::collaboration::threads::post(
-			&f.store,
-			None,
-			&mut lease,
-			workspace,
-			crate::collaboration::ChannelMessageInput {
-				content: input.content,
-				thread_id: None,
-				idempotency_key: input.idempotency_key,
-				attachment_ids: vec![],
-				file_versions: vec![],
-			},
-		)
-		.await?;
-		let thread = crate::collaboration::threads::create(
-			&f.store,
-			&mut lease,
-			workspace,
-			message.message.id,
-		)
-		.await?;
-		let access = lease.access_mut();
-		let area = super::cleanup::restore(
-			&f.store,
-			access,
-			id,
-			super::cleanup::Restore {
-				idempotency_key: input.idempotency_key,
-				expected_revision: input.expected_revision,
-				snapshot_id: input.snapshot_id,
-				thread_id: thread.id,
-			},
-		)
-		.await?;
-		Ok(json!({"thread":thread,"area":area}))
-	}
-	.await;
-	lease.finish(result).await
-}
-
 pub(crate) async fn transfer_status(
 	f: Federation,
 	actor: Actor,
@@ -1551,22 +1514,19 @@ pub(crate) async fn reference_list(
 pub(crate) async fn thread_delete(
 	f: Federation,
 	actor: Actor,
-	(workspace, thread): (Uuid, Uuid),
+	thread: Uuid,
 	input: super::thread_lifecycle::DeleteThread,
 ) -> Result<DeletedThread> {
 	let mut access = access(&f, actor).await?;
 	let releases =
-		match super::federation_previews::releases_for_thread(&f, &mut access, workspace, thread)
-			.await
-		{
+		match super::federation_previews::releases_for_thread(&f, &mut access, thread).await {
 			Ok(releases) => releases,
 			Err(error) => {
 				tracing::warn!(%error, "remote File version release routes could not be gathered");
 				Vec::new()
 			}
 		};
-	let result =
-		super::thread_lifecycle::delete(&f.store, &mut access, workspace, thread, input).await;
+	let result = super::thread_lifecycle::delete(&f.store, &mut access, thread, input).await;
 	let result = access.finish(result).await?;
 	if tokio::time::timeout(
 		std::time::Duration::from_secs(10),
@@ -1825,10 +1785,20 @@ pub(crate) async fn preview_limits(
 	actions.record_denial(&f.store.pool).await?;
 	tx.commit().await?;
 	let ceilings = f.store.preview_limits.clone();
+	let ceiling_background_maximum_seconds = f.store.capabilities.0.background_maximum_seconds;
+	let background_maximum_seconds = stored
+		.as_ref()
+		.and_then(|row| row.background_maximum_seconds)
+		.and_then(|seconds| u64::try_from(seconds).ok())
+		.map_or(ceiling_background_maximum_seconds, |seconds| {
+			seconds.min(ceiling_background_maximum_seconds)
+		});
 	let (idle_seconds, absolute_seconds, revision) = stored
 		.map(|row| (row.idle_seconds, row.absolute_seconds, row.revision))
 		.unwrap_or((ceilings.idle_seconds, ceilings.absolute_seconds, 0));
 	Ok(TenantPreviewLimits {
+		background_maximum_seconds,
+		ceiling_background_maximum_seconds,
 		tenant,
 		idle_seconds,
 		absolute_seconds,
@@ -1852,6 +1822,17 @@ pub(crate) async fn set_preview_limits(
 	use reinhardt::db::orm::Model;
 	if input.tenant.is_empty() {
 		return Err(Error::Invalid("tenant is required".into()));
+	}
+	let ceiling_background_maximum_seconds = f.store.capabilities.0.background_maximum_seconds;
+	if input
+		.background_maximum_seconds
+		.is_some_and(|limit| !(1..=ceiling_background_maximum_seconds).contains(&limit))
+	{
+		return Err(Error::Invalid(format!(
+			"{}{}",
+			aidash_domain::capabilities::errors::BACKGROUND_LIMIT_PREFIX,
+			ceiling_background_maximum_seconds,
+		)));
 	}
 	let requested = Limits::new(input.idle_seconds, input.absolute_seconds)?;
 	let ceilings = f.store.preview_limits.clone();
@@ -1879,6 +1860,7 @@ pub(crate) async fn set_preview_limits(
 		.await?;
 	let stored = CorePreviewLimits::objects()
 		.filter(CorePreviewLimits::field_tenant().eq(&input.tenant))
+		.select_for_update()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?
@@ -1889,10 +1871,19 @@ pub(crate) async fn set_preview_limits(
 	{
 		return Err(Error::Conflict("PREVIEW_LIMITS_REVISION_CHANGED".into()));
 	}
+	let background_override = input
+		.background_maximum_seconds
+		.map(|seconds| seconds as i64)
+		.or_else(|| {
+			stored
+				.as_ref()
+				.and_then(|row| row.background_maximum_seconds)
+		});
 	let revision = stored.as_ref().map_or(1, |row| row.revision + 1);
 	if stored.is_some() {
 		let row = CorePreviewLimits::build()
 			.tenant(input.tenant.clone())
+			.background_maximum_seconds(background_override)
 			.idle_seconds(limits.idle_seconds)
 			.absolute_seconds(limits.absolute_seconds)
 			.revision(revision)
@@ -1905,6 +1896,7 @@ pub(crate) async fn set_preview_limits(
 	} else {
 		let row = CorePreviewLimits::build()
 			.tenant(input.tenant.clone())
+			.background_maximum_seconds(background_override)
 			.idle_seconds(limits.idle_seconds)
 			.absolute_seconds(limits.absolute_seconds)
 			.revision(revision)
@@ -1918,6 +1910,12 @@ pub(crate) async fn set_preview_limits(
 	actions.record_denial(&f.store.pool).await?;
 	tx.commit().await?;
 	Ok(TenantPreviewLimits {
+		background_maximum_seconds: background_override
+			.and_then(|seconds| u64::try_from(seconds).ok())
+			.map_or(ceiling_background_maximum_seconds, |seconds| {
+				seconds.min(ceiling_background_maximum_seconds)
+			}),
+		ceiling_background_maximum_seconds,
 		tenant: input.tenant,
 		idle_seconds: limits.idle_seconds,
 		absolute_seconds: limits.absolute_seconds,

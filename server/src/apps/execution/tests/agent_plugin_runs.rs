@@ -16,13 +16,16 @@ use aidash_server::{
 };
 use common::*;
 use http::Method;
+use reinhardt::query::{
+	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+};
 use reinhardt::test::stub::StubRouter;
 use serde_json::{Value, json};
 use std::sync::{
 	Arc, Mutex,
 	atomic::{AtomicBool, Ordering::SeqCst},
 };
-#[path = "support/legacy.rs"]
+#[path = "support/fixtures.rs"]
 mod common;
 #[path = "support/mcp.rs"]
 mod mcp;
@@ -84,8 +87,7 @@ impl Model {
 			.filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
 			.collect();
 		self.offered.lock().unwrap().push(offered.clone());
-		let context: Value =
-			serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+		let context: Value = common::captured_context(&body);
 		let called = context["history"]
 			.as_array()
 			.unwrap()
@@ -124,13 +126,24 @@ struct World {
 	_servers: Vec<Arc<reinhardt::test::fixtures::server::TestServerGuard>>,
 	url: String,
 	schema: String,
+	/// The digest of the stored plugin copy the Agent takes in.
+	digest: String,
 }
 
 /// An Agent that takes in the plugin, whose `lookup` tool is declared Read-only, claimed by a
 /// member under a policy that grants no direct permission to call a plugin tool. `down` points the
 /// plugin's server at an address nothing listens on.
 async fn world(fixture: ApplicationFixture, down: bool) -> World {
-	let (f, url, schema) = fixture.runtime.parts();
+	world_with(fixture, down, None).await
+}
+
+/// The Tenant Secret value the secret-authenticated server expects.
+const SECRET_VALUE: &str = "plugin-server-secret-954";
+
+/// [`world`], where the server's settings also name `secret` and the Deployment holds Tenant
+/// Secrets in PostgreSQL with one shared `docs-token` for the fixture's loopback host.
+async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Value>) -> World {
+	let (mut f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let mcp = mcp::FakeMcp::new(vec![mcp::tool("lookup"), mcp::tool("update")]);
 	let model = Arc::new(Model::default());
@@ -163,6 +176,51 @@ async fn world(fixture: ApplicationFixture, down: bool) -> World {
 	let mut policy = policy(f.config.deployment.as_str());
 	require_tool_call_approval(&mut policy);
 	tenant_root(&f, "acme").await;
+	if secret.is_some() {
+		let store = Arc::new(
+			aidash_server::apps::identity::repositories::secret_store::PostgresStore::new(
+				f.store.control_pool.clone(),
+				"11".repeat(32).into(),
+				vec![],
+			)
+			.await
+			.unwrap(),
+		);
+		let service = Arc::new(aidash_application::tenant_secrets::Service {
+			repository: Arc::new(
+				aidash_server::apps::identity::repositories::tenant_secrets::NativeRepository {
+					pool: f.store.control_pool.clone(),
+				},
+			),
+			store: store.clone(),
+			reader: Some(store),
+			calls: None,
+			fingerprint_key: "tenant-secret-fingerprint-at-least-32-bytes".into(),
+			max_per_tenant: 64,
+		});
+		let host = reqwest::Url::parse(&endpoint)
+			.unwrap()
+			.host_str()
+			.unwrap()
+			.to_owned();
+		service
+			.put(
+				"acme",
+				"docs-token",
+				aidash_application::tenant_secrets::Put {
+					expected_revision: 0,
+					value: Some(SECRET_VALUE.into()),
+					hosts: Some(vec![host]),
+				},
+				"fixture",
+			)
+			.await
+			.unwrap();
+		f.store.tenant_secrets = Some(service);
+		f.registry = f.registry.clone().with_tenant_secrets(true);
+		// HTTP routes resolve the runtime the application injects.
+		app.context.set_singleton(f.clone());
+	}
 	let deployment_administrator = &f.config.api_token;
 	let (status, snapshot) = request(
 		&app,
@@ -197,6 +255,11 @@ async fn world(fixture: ApplicationFixture, down: bool) -> World {
 	tx.commit().await.unwrap();
 
 	let lookup_digest = schema_digest(&mcp::schema());
+	let mut server_settings =
+		json!({"read_only":[{"name":"lookup","schema_digest":lookup_digest}]});
+	if let Some(secret) = secret {
+		server_settings["secret"] = secret;
+	}
 	let authorization = Authorization {
 		pool: f.store.pool.clone(),
 	};
@@ -204,7 +267,7 @@ async fn world(fixture: ApplicationFixture, down: bool) -> World {
 		(
 			"model",
 			"model",
-			json!({"provider":"openrouter","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"agent",
@@ -212,9 +275,9 @@ async fn world(fixture: ApplicationFixture, down: bool) -> World {
 			json!({
 				"schema_version":1,"model":{"id":"model","version":"1.0.0"},
 				"instructions":"Use the docs server","bindings":[],
-				"remove_default":["file_search","file_read","compaction"],
+				"remove_default":["file_search","file_read"],
 				"agent_plugins":[reference],
-				"agent_plugin_settings":{PLUGIN:{SERVER:{"read_only":[{"name":"lookup","schema_digest":lookup_digest}]}}}
+				"agent_plugin_settings":{PLUGIN:{SERVER:server_settings}}
 			}),
 		),
 	] {
@@ -240,16 +303,16 @@ async fn world(fixture: ApplicationFixture, down: bool) -> World {
 	}
 
 	let token = common::subject_credential(&f.store, "acme", "alice").await;
-	let (status, workspace) = request(
+	let (status, thread) = request(
 		&app,
 		&token,
 		"POST",
-		"/api/workspaces",
-		json!({"title":"Plugin work","goal":"Use the docs server"}),
+		"/api/threads",
+		json!({"title":"Plugin work"}),
 	)
 	.await;
-	assert_eq!(status, 200, "{workspace}");
-	// A Workspace created without a conversation has a dedicated space before
+	assert_eq!(status, 200, "{thread}");
+	// A Thread created without a conversation has a dedicated space before
 	// its Run reaches worker admission.
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let (status, spaces) = request(
@@ -272,10 +335,7 @@ async fn world(fixture: ApplicationFixture, down: bool) -> World {
 		&app,
 		&token,
 		"POST",
-		&format!(
-			"/api/workspaces/{}/tasks",
-			workspace["id"].as_str().unwrap()
-		),
+		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
 		json!({"title":"Research","description":"Look it up, then update it"}),
 	)
 	.await;
@@ -300,6 +360,7 @@ async fn world(fixture: ApplicationFixture, down: bool) -> World {
 		_servers: vec![server],
 		url,
 		schema,
+		digest: reference.digest.clone(),
 	}
 }
 
@@ -334,7 +395,7 @@ async fn events(world: &World, kind: &str) -> Vec<Value> {
 	world
 		.f
 		.store
-		.events(&TEST_FIXTURE, 0, Some(world.run.workspace_id), 1000)
+		.events(&TEST_FIXTURE, 0, Some(world.run.thread_id), 1000)
 		.await
 		.unwrap()
 		.into_iter()
@@ -489,7 +550,7 @@ async fn a_run_pins_the_plugin_tools_asks_before_the_tool_that_is_not_read_only_
 	};
 
 	let waiting = step_until(&harness, &world, |run| awaited_tool_call(run).is_some()).await;
-	let pinned = events(&world, "run.plugin_tools_pinned").await;
+	let pinned = events(&world, "execution.plugin_tools_pinned").await;
 	assert_eq!(pinned.len(), 1, "{pinned:?}");
 	assert_eq!(pinned[0]["skipped"], json!([]));
 	assert_eq!(
@@ -616,7 +677,7 @@ async fn a_run_continues_without_the_tools_of_a_server_that_is_down_and_the_even
 
 	let finished = step_until(&harness, &world, |run| run.phase().as_str() == "COMPLETED").await;
 
-	let pinned = events(&world, "run.plugin_tools_pinned").await;
+	let pinned = events(&world, "execution.plugin_tools_pinned").await;
 	assert_eq!(pinned.len(), 1, "{pinned:?}");
 	assert_eq!(
 		pinned[0]["skipped"],
@@ -639,6 +700,410 @@ async fn a_run_continues_without_the_tools_of_a_server_that_is_down_and_the_even
 	}
 	assert!(results(&finished).is_empty());
 	assert_eq!(world.mcp.sessions_issued(), 0);
+	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
+	drop(world);
+	cleanup(f, &url, &schema).await;
+}
+
+/// A POST that carries its own Idempotency-Key, as the registration routes require.
+async fn post_keyed(world: &World, path: &str, body: Value) -> (u16, Value) {
+	let response = world
+		.app
+		.api_http
+		.request(Method::POST, path)
+		.header("Authorization", format!("Bearer {}", world.token))
+		.header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
+		.json(&body)
+		.send()
+		.await
+		.unwrap();
+	(
+		response.status_code(),
+		serde_json::from_slice(response.body()).unwrap_or(Value::Null),
+	)
+}
+
+/// Adds `policy` to the Tenant's bundle.
+async fn add_policy(world: &World, policy: Value) {
+	let authorization = Authorization {
+		pool: world.f.store.pool.clone(),
+	};
+	let snapshot = authorization.snapshot("acme").await.unwrap();
+	let mut bundle = serde_json::to_value(snapshot.bundle).unwrap();
+	bundle["policies"].as_array_mut().unwrap().push(policy);
+	authorization
+		.replace(
+			"acme",
+			snapshot.revision,
+			serde_json::from_value(bundle).unwrap(),
+			"deployment_administrator",
+		)
+		.await
+		.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn secret_readiness_reports_a_plugin_servers_shared_secret(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: ApplicationFixture,
+) {
+	let world = world_with(fixture, false, Some(json!({"name":"docs-token"}))).await;
+	let readiness = async || {
+		let (status, facts) = request(
+			&world.app,
+			&world.token,
+			"GET",
+			"/api/registry/research/1.0.0/secret-readiness",
+			json!(null),
+		)
+		.await;
+		assert_eq!(status, 200, "{facts}");
+		facts
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|fact| fact["item"] == format!("{PLUGIN}/{SERVER}"))
+			.cloned()
+			.unwrap_or_else(|| panic!("no plugin server fact: {facts}"))
+	};
+
+	let ready = readiness().await;
+	let service = world.f.store.tenant_secrets.clone().unwrap();
+	let stored = service.get("acme", "docs-token").await.unwrap();
+	service
+		.delete("acme", "docs-token", stored.revision, "fixture")
+		.await
+		.unwrap();
+	let missing = readiness().await;
+
+	assert_eq!(ready["kind"], "agent_plugin_server");
+	assert_eq!(ready["tenant_secret_name"], "docs-token");
+	assert_eq!(ready["status"], "ready");
+	assert_eq!(missing["status"], "secret_missing");
+	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
+	drop(world);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn registering_an_agent_needs_secret_use_on_a_shared_plugin_server_secret(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: ApplicationFixture,
+) {
+	let world = world_with(fixture, false, Some(json!({"name":"docs-token"}))).await;
+	// alice may create Agents but may not use any Tenant Secret.
+	add_policy(
+		&world,
+		json!({"id":"no-secret-use","effect":"deny","subjects":{"ids":["alice"]},
+			"actions":["secret.use"],"resources":{"kinds":["*"]}}),
+	)
+	.await;
+	let (status, stored) = request(
+		&world.app,
+		&world.token,
+		"GET",
+		"/api/registry/research/1.0.0",
+		json!(null),
+	)
+	.await;
+	assert_eq!(status, 200, "{stored}");
+	let copy = |id: &str, owner: Option<&str>| {
+		let mut entry = json!({"id":id,"version":"1.0.0","kind":"agent",
+			"name":{"en":id},"description":{"en":"fixture"},"capabilities":[],"languages":["en"],
+			"schema":{"type":"object"},"config":stored["config"].clone()});
+		if let Some(owner) = owner {
+			entry["config"]["agent_plugin_settings"][PLUGIN][SERVER]["secret"]["owner"] =
+				json!(owner);
+		}
+		entry
+	};
+
+	let (shared, refused) = post_keyed(&world, "/api/registry", copy("shared-copy", None)).await;
+	let (personal_agent, personal_refused) = post_keyed(
+		&world,
+		"/api/agents/personal",
+		json!({"entry": copy("", None), "documents": [{"name":"notes.pdf",
+			"media_type":"application/pdf","text":"Fixture reference."}]}),
+	)
+	.await;
+	let (personal_only, accepted) = post_keyed(
+		&world,
+		"/api/registry",
+		copy("personal-only-copy", Some("personal")),
+	)
+	.await;
+
+	assert_eq!(shared, 403, "{refused}");
+	assert_eq!(personal_agent, 403, "{personal_refused}");
+	// A personal-only server secret names only each person's own row.
+	assert_eq!(personal_only, 200, "{accepted}");
+	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
+	drop(world);
+	cleanup(f, &url, &schema).await;
+}
+
+/// The personal secret value alice keeps under the shared secret's name.
+const PERSONAL_VALUE: &str = "alice-personal-secret-954";
+
+/// The number of rows of every table in the public schema, by table.
+async fn row_counts(world: &World) -> std::collections::BTreeMap<String, i64> {
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let driver = world.f.store.pool.fixture_driver();
+	let tables: Vec<(String,)> = sqlx::query_as(
+		&Query::select()
+			.expr(Expr::col("tablename").cast_as(Alias::new("text")))
+			.from(Alias::new("pg_tables"))
+			.and_where(Expr::col("schemaname").eq(Expr::value("public")))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(driver)
+	.await
+	.unwrap();
+	let mut counts = std::collections::BTreeMap::new();
+	for (table,) in tables {
+		let (count,): (i64,) = sqlx::query_as(
+			&Query::select()
+				.expr(Expr::cust("count(*)"))
+				.from(Alias::new(&table))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(driver)
+		.await
+		.unwrap();
+		counts.insert(table, count);
+	}
+	counts
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn attaching_lists_a_servers_tools_with_the_persons_own_secret_only_and_stores_nothing(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: ApplicationFixture,
+) {
+	// Only the shared `docs-token` exists at first.
+	let world = world_with(
+		fixture,
+		false,
+		Some(json!({"name":"docs-token","header":"X-Api-Key"})),
+	)
+	.await;
+	world.mcp.record_header("x-api-key");
+	let list = |owner: &str| {
+		json!({"digest": world.digest, "server": SERVER,
+			"secret": {"name":"docs-token","header":"X-Api-Key","owner":owner}})
+	};
+	let before = row_counts(&world).await;
+
+	// Whatever the request says, the shared value is never sent.
+	let (shared_status, shared) = request(
+		&world.app,
+		&world.token,
+		"POST",
+		"/api/agent-plugins/tools",
+		list("any"),
+	)
+	.await;
+	assert_eq!(shared_status, 200, "{shared}");
+	assert_eq!(
+		shared,
+		json!({"outcome":"unavailable","reason":"secret_unavailable"})
+	);
+	assert_eq!(world.mcp.request_count(), 0);
+	let after_refusal = row_counts(&world).await;
+
+	// With a personal secret of that name, the listing carries it.
+	world
+		.f
+		.store
+		.tenant_secrets
+		.as_ref()
+		.unwrap()
+		.put_owned(
+			"acme",
+			Some("alice"),
+			"docs-token",
+			aidash_application::tenant_secrets::Put {
+				expected_revision: 0,
+				value: Some(PERSONAL_VALUE.into()),
+				hosts: Some(vec!["127.0.0.1".into()]),
+			},
+			"alice",
+		)
+		.await
+		.unwrap();
+	let with_personal = row_counts(&world).await;
+	let (status, listed) = request(
+		&world.app,
+		&world.token,
+		"POST",
+		"/api/agent-plugins/tools",
+		list("any"),
+	)
+	.await;
+	let after_listing = row_counts(&world).await;
+
+	assert_eq!(status, 200, "{listed}");
+	assert_eq!(listed["outcome"], "listed", "{listed}");
+	let digest = schema_digest(&mcp::schema());
+	assert_eq!(
+		listed["tools"],
+		json!([{"name":"lookup","schema_digest":digest},{"name":"update","schema_digest":digest}])
+	);
+	let credentials = world.mcp.credentials();
+	assert!(!credentials.is_empty());
+	assert!(
+		credentials
+			.iter()
+			.all(|value| value.as_deref() == Some(PERSONAL_VALUE)),
+		"{credentials:?}"
+	);
+	// Neither a refused nor a successful listing writes a row anywhere: no receipt, declaration
+	// or invocation is kept. Only the authorization audit records the access decision.
+	let stored = |mut counts: std::collections::BTreeMap<String, i64>| {
+		counts.remove("authorization_decisions");
+		counts
+	};
+	assert_eq!(stored(before), stored(after_refusal));
+	assert_eq!(stored(with_personal), stored(after_listing));
+	let (status, stored) = request(
+		&world.app,
+		&world.token,
+		"GET",
+		"/api/registry/research/1.0.0",
+		json!(null),
+	)
+	.await;
+	assert_eq!(status, 200, "{stored}");
+	assert_eq!(
+		stored["config"]["agent_plugin_settings"][PLUGIN][SERVER]["read_only"],
+		json!([{"name":"lookup","schema_digest":digest}])
+	);
+	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
+	drop(world);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn listing_a_plugin_servers_tools_needs_registry_create_on_agents(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: ApplicationFixture,
+) {
+	let world = world(fixture, false).await;
+	let authorization = Authorization {
+		pool: world.f.store.pool.clone(),
+	};
+	let snapshot = authorization.snapshot("acme").await.unwrap();
+	let mut bundle = serde_json::to_value(snapshot.bundle).unwrap();
+	bundle["subjects"]["bob"] = json!({"kind":"user"});
+	bundle["policies"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({"id":"no-registry-create",
+		"effect":"deny","subjects":{"ids":["bob"]},"actions":["registry.create"],
+		"resources":{"kinds":["*"]}}));
+	authorization
+		.replace(
+			"acme",
+			snapshot.revision,
+			serde_json::from_value(bundle).unwrap(),
+			"deployment_administrator",
+		)
+		.await
+		.unwrap();
+	let bob = common::subject_credential(&world.f.store, "acme", "bob").await;
+
+	let (status, body) = request(
+		&world.app,
+		&bob,
+		"POST",
+		"/api/agent-plugins/tools",
+		json!({"digest": world.digest, "server": SERVER}),
+	)
+	.await;
+
+	assert_eq!(status, 403, "{body}");
+	assert_eq!(world.mcp.request_count(), 0);
+	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
+	drop(world);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_server_without_oauth_receives_the_named_secret_in_its_header_on_every_request(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: ApplicationFixture,
+) {
+	let world = world_with(
+		fixture,
+		false,
+		Some(json!({"name":"docs-token","header":"X-Api-Key"})),
+	)
+	.await;
+	world.mcp.record_header("x-api-key");
+	let harness = Harness {
+		federation: world.f.clone(),
+	};
+
+	let finished = step_until(&harness, &world, |run| run.context.plugin_tools.is_some()).await;
+
+	let plugin_tools = finished.context.plugin_tools.as_ref().unwrap();
+	assert!(plugin_tools.findings.is_empty(), "{plugin_tools:?}");
+	assert_eq!(plugin_tools.servers.len(), 1);
+	let credentials = world.mcp.credentials();
+	assert!(!credentials.is_empty());
+	assert!(
+		credentials
+			.iter()
+			.all(|value| value.as_deref() == Some(SECRET_VALUE)),
+		"{credentials:?}"
+	);
+	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
+	drop(world);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_required_personal_secret_the_person_lacks_leaves_the_server_out_without_a_request(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: ApplicationFixture,
+) {
+	// Only the shared `docs-token` exists; the definition refuses it.
+	let world = world_with(
+		fixture,
+		false,
+		Some(json!({"name":"docs-token","owner":"personal"})),
+	)
+	.await;
+	let harness = Harness {
+		federation: world.f.clone(),
+	};
+
+	let finished = step_until(&harness, &world, |run| run.context.plugin_tools.is_some()).await;
+
+	let plugin_tools = finished.context.plugin_tools.as_ref().unwrap();
+	assert!(plugin_tools.servers.is_empty());
+	assert_eq!(plugin_tools.findings.len(), 1, "{plugin_tools:?}");
+	assert_eq!(
+		plugin_tools.findings[0].finding.detail,
+		"secret_unavailable"
+	);
+	// The server never received an unauthenticated request in the secret's place.
+	assert_eq!(world.mcp.sessions_issued(), 0);
+	assert_eq!(world.mcp.request_count(), 0);
 	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
 	drop(world);
 	cleanup(f, &url, &schema).await;
@@ -676,7 +1141,7 @@ async fn a_paused_or_cancelled_run_ends_its_retained_sessions_after_control_comm
 				.api_http
 				.request(
 					"POST".parse().unwrap(),
-					&format!("/api/runs/{}/{endpoint}", world.run.id),
+					&format!("/api/executions/{}/{endpoint}", world.run.id),
 				)
 				.header(
 					"Authorization",
@@ -702,7 +1167,7 @@ async fn a_paused_or_cancelled_run_ends_its_retained_sessions_after_control_comm
 				&world.app,
 				&world.token,
 				"POST",
-				&format!("/api/runs/{}/{endpoint}", world.run.id),
+				&format!("/api/executions/{}/{endpoint}", world.run.id),
 				json!({"action":action}),
 			)
 			.await
@@ -825,6 +1290,53 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 	assert_eq!(results(&after).len(), 1);
 	assert_eq!(world.mcp.sessions_issued(), 0);
 
+	// A real Native worker stores the current structured contract in the
+	// database for the Run step and both of its samples.
+	let versions: Vec<(i32, i32)> = sqlx::query_as(
+		&Query::select()
+			.columns(["projection_version", "harness_contract"])
+			.from("inference_usage")
+			.and_where(Expr::col("run_id").eq(Expr::value(world.run.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(world.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(versions, [(3, 5); 3]);
+
+	let provenance: Vec<(uuid::Uuid, Option<uuid::Uuid>, Option<uuid::Uuid>, String)> =
+		sqlx::query_as(
+			"SELECT m.stint_id, a.stint_id, u.stint_id, m.outcome
+		 FROM model_calls m JOIN inference_attempts a ON a.model_call_id = m.id
+		 JOIN inference_usage u ON u.model_call_id = m.id
+		 WHERE m.run_id = $1 AND m.purpose = 'mcp_sampling' ORDER BY m.started_at, m.id",
+		)
+		.bind(world.run.id)
+		.fetch_all(world.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(provenance.len(), 2);
+	assert_eq!(provenance[0].0, provenance[1].0);
+	assert!(
+		provenance
+			.iter()
+			.all(|row| row.1.is_none() && row.2.is_none() && row.3 == "accepted")
+	);
+	let spend: i64 = sqlx::query_scalar(
+		"SELECT COALESCE(SUM(b.unpriced_calls), 0)::bigint
+		 FROM budget_spend b JOIN task_executions r ON r.tenant = b.tenant AND r.node = b.node
+		 JOIN authorization_execution e ON e.run_id = r.id AND e.root_subject = b.root_subject
+		 WHERE r.id = $1",
+	)
+	.bind(world.run.id)
+	.fetch_one(world.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		spend, 3,
+		"the model step and both samples reach the Run's Budget ledger"
+	);
+
 	// A crash can leave the earlier input checkpoint after both accepted
 	// sampling responses have committed. Reuse those responses even when the
 	// approval later expires; neither the provider nor the wire call repeats.
@@ -862,6 +1374,134 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 	assert_eq!(world.model.sampling.lock().unwrap().len(), 2);
 	assert_eq!(world.mcp.requests("tools/call").len(), 2);
 	assert_eq!(events(&world, "inference.accepted").await.len(), 3);
+	let pool = world.f.store.pool.fixture_driver();
+	let stint_id = provenance[0].0;
+	let (tenant, agent, version, node, started): (
+		String,
+		String,
+		String,
+		String,
+		chrono::DateTime<chrono::Utc>,
+	) = sqlx::query_as(
+		&Query::select()
+			.columns(["tenant", "agent_id", "agent_version", "node", "started_at"])
+			.from("stints")
+			.and_where(Expr::col("id").eq(Expr::value(stint_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+
+	// One Stint spans two Model Call pages. Older Stints fill the first Stint
+	// page, so the sampled calls still need their actual owner on both pages.
+	let mut calls = Query::insert();
+	calls.into_table("model_calls").columns(
+		[
+			"id",
+			"tenant",
+			"node",
+			"run_id",
+			"stint_id",
+			"purpose",
+			"model_id",
+			"model_version",
+			"request_digest",
+			"started_at",
+		]
+		.map(Alias::new),
+	);
+	let mut stints = Query::insert();
+	stints.into_table("stints").columns(
+		[
+			"id",
+			"tenant",
+			"run_id",
+			"agent_id",
+			"agent_version",
+			"node",
+			"started_at",
+			"ended_at",
+			"end_reason",
+		]
+		.map(Alias::new),
+	);
+	let digest = format!("sha256:{}", "0".repeat(64));
+	let now = chrono::Utc::now();
+	for _ in 0..101 {
+		calls.values_panic([
+			Expr::value(uuid::Uuid::new_v4()),
+			Expr::value(tenant.clone()),
+			Expr::value(node.clone()),
+			Expr::value(world.run.id),
+			Expr::value(stint_id),
+			Expr::value("mcp_sampling"),
+			Expr::value("fixture"),
+			Expr::value("1"),
+			Expr::value(digest.clone()),
+			Expr::value(now),
+		]);
+		stints.values_panic([
+			Expr::value(uuid::Uuid::new_v4()),
+			Expr::value(tenant.clone()),
+			Expr::value(world.run.id),
+			Expr::value(agent.clone()),
+			Expr::value(version.clone()),
+			Expr::value(node.clone()),
+			Expr::value(started - chrono::TimeDelta::days(1)),
+			Expr::value(started - chrono::TimeDelta::hours(1)),
+			Expr::value("waiting"),
+		]);
+	}
+	sqlx::query(&calls.to_string(PostgresQueryBuilder))
+		.execute(pool)
+		.await
+		.unwrap();
+	sqlx::query(&stints.to_string(PostgresQueryBuilder))
+		.execute(pool)
+		.await
+		.unwrap();
+	let mut seen_stints = std::collections::BTreeSet::new();
+	let mut seen = std::collections::BTreeSet::new();
+	for (offset, expected_calls) in [(0, 100), (100, 3), (200, 0)] {
+		let (status, page) = request(
+			&world.app,
+			&world.token,
+			"GET",
+			&format!("/api/executions/{}?offset={offset}", world.run.id),
+			Value::Null,
+		)
+		.await;
+		assert_eq!(status, 200, "{page}");
+		let stints = page["stints"].as_array().unwrap();
+		let calls: Vec<_> = stints
+			.iter()
+			.flat_map(|stint| {
+				stint["model_calls"]
+					.as_array()
+					.unwrap()
+					.iter()
+					.map(move |call| (stint, call))
+			})
+			.collect();
+		assert_eq!(calls.len(), expected_calls);
+		let retained_owners: std::collections::BTreeSet<_> = calls
+			.iter()
+			.map(|(stint, _)| stint["id"].as_str().unwrap())
+			.collect();
+		for stint in stints {
+			let id = stint["id"].as_str().unwrap();
+			assert!(seen_stints.insert(id.to_owned()) || retained_owners.contains(id));
+		}
+		assert!(stints.len() <= 100 + retained_owners.len());
+		if offset == 0 {
+			assert_eq!(stints.len(), 100 + retained_owners.len());
+		}
+		for (stint, call) in calls {
+			assert_eq!(stint["id"], call["owner"]["stint_id"]);
+			assert!(seen.insert(call["id"].as_str().unwrap().to_owned()));
+		}
+	}
 	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
 	drop(world);
 	cleanup(f, &url, &schema).await;
@@ -1227,7 +1867,7 @@ async fn worker_loss_during_a_live_callback_reconciles_the_original_send_once(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn workspace_api_binds_a_selected_existing_scratch_space(
+async fn thread_api_binds_a_selected_existing_scratch_space(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: ApplicationFixture,
@@ -1256,19 +1896,19 @@ async fn workspace_api_binds_a_selected_existing_scratch_space(
 			.clone(),
 	)
 	.unwrap();
-	let (status, workspace) = request(
+	let (status, thread) = request(
 		&world.app,
 		&world.token,
 		"POST",
-		"/api/workspaces",
-		json!({"title":"Reuse","goal":"Use existing space","scratch_space_id":selected}),
+		"/api/threads",
+		json!({"title":"Reuse","scratch_space_id":selected}),
 	)
 	.await;
-	assert_eq!(status, 200, "{workspace}");
-	let id: uuid::Uuid = serde_json::from_value(workspace["id"].clone()).unwrap();
+	assert_eq!(status, 200, "{thread}");
+	let id: uuid::Uuid = serde_json::from_value(thread["id"].clone()).unwrap();
 	let query = Query::select()
 		.column(Alias::new("scratch_space_id"))
-		.from(Alias::new("workspaces"))
+		.from(Alias::new("threads"))
 		.and_where(Expr::col("id").eq(Expr::value(id)))
 		.to_string(PostgresQueryBuilder);
 	let (bound,): (uuid::Uuid,) = sqlx::query_as(&query)

@@ -32,7 +32,7 @@
           "languages": ["en"],
           "schema": {},
           "config": {
-            "provider": "openrouter",
+            "provider": "openai_compatible",
             "model_id": "openai/gpt-4o-mini",
             "endpoint": "https://openrouter.ai/api/v1",
             "context_window": 128000,
@@ -131,13 +131,6 @@
       "approvals": [
         {
           "entry": {
-            "id": "aidash.compaction-decider",
-            "version": "1.0.0"
-          },
-          "groups": ["members"]
-        },
-        {
-          "entry": {
             "id": "demo-gpt-4o-mini",
             "version": "1.0.0"
           },
@@ -194,7 +187,7 @@
           "languages": ["en"],
           "schema": {},
           "config": {
-            "provider": "openrouter",
+            "provider": "openai_compatible",
             "model_id": "openai/gpt-4o-mini",
             "endpoint": "https://openrouter.ai/api/v1",
             "context_window": 128000,
@@ -229,13 +222,6 @@
         }
       ],
       "approvals": [
-        {
-          "entry": {
-            "id": "aidash.compaction-decider",
-            "version": "1.0.0"
-          },
-          "groups": ["members"]
-        },
         {
           "entry": {
             "id": "demo-gpt-4o-mini",

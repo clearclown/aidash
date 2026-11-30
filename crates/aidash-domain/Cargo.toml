@@ -12,6 +12,8 @@ workspace = true
 [dependencies]
 base64 = "0.22"
 chrono.workspace = true
+# Duty time triggers read cron expressions in IANA time zones (#557, #1011).
+chrono-tz = "0.10"
 getrandom = "0.3"
 psl = "=2.1.245"
 serde.workspace = true
@@ -39,5 +41,6 @@ ruzstd = { version = "0.9", optional = true }
 token-encodings = ["dep:tokenizers", "dep:ruzstd"]
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 toml = "1.1"
 rstest.workspace = true

@@ -1,7 +1,7 @@
 use super::*;
 use aidash_domain::{
 	RunControl, RunPhase,
-	capabilities::operations::{AdmissionLimits, AreaSnapshot, FileScope, MountedFile},
+	capabilities::operations::{AdmissionLimits, AreaSnapshot, MountedFile},
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -24,6 +24,7 @@ fn control() -> Control {
 			principal: "subject".into(),
 			kind: "code_interpreter".into(),
 			state: "prepared".into(),
+			pod: false,
 		},
 		result: json!({"prior":"unchanged"}),
 		calls: vec![],
@@ -73,9 +74,6 @@ impl crate::ports::capabilities::OperationControlScope for Control {
 	async fn activate_area(&mut self) -> Result<()> {
 		self.record("activate")
 	}
-	async fn complete_python_without_writer(&mut self) -> Result<()> {
-		self.record("python")
-	}
 	async fn persist(&mut self) -> Result<()> {
 		self.record("persist")
 	}
@@ -86,13 +84,12 @@ impl crate::ports::capabilities::OperationControlScope for Control {
 	}
 }
 #[rstest]
-#[case::python("code_interpreter", true)]
-#[case::shell("shell", false)]
+#[case::python("code_interpreter")]
+#[case::shell("shell")]
 #[tokio::test]
 async fn cancelling_prepared_operations_releases_the_area_before_persisting_a_safe_result(
 	mut control: Control,
 	#[case] kind: &str,
-	#[case] python: bool,
 ) {
 	control.operation.kind = kind.into();
 	let result = poll(&mut control, Uuid::from_u128(13), None, kind, true)
@@ -102,12 +99,10 @@ async fn cancelling_prepared_operations_releases_the_area_before_persisting_a_sa
 		result,
 		json!({"state":"cancelled","result":{"termination_confirmed":true,"effects_may_have_occurred":false}})
 	);
-	let mut expected = vec!["load", "change", "activate"];
-	if python {
-		expected.push("python");
-	}
-	expected.extend(["persist", "project"]);
-	assert_eq!(control.calls, expected);
+	assert_eq!(
+		control.calls,
+		["load", "change", "activate", "persist", "project"]
+	);
 	assert_eq!(control.offset, Some(0));
 }
 #[rstest]
@@ -184,8 +179,7 @@ async fn hidden_operations_never_project_or_cancel_foreign_rows(
 }
 #[rstest]
 #[case::area("activate", 2)]
-#[case::python("python", 3)]
-#[case::persist("persist", 4)]
+#[case::persist("persist", 3)]
 #[tokio::test]
 async fn cancelled_result_is_not_projected_before_every_transactional_effect_succeeds(
 	mut control: Control,
@@ -206,13 +200,15 @@ async fn cancelled_result_is_not_projected_before_every_transactional_effect_suc
 	));
 	assert_eq!(
 		control.calls,
-		vec!["load", "change", "activate", "python", "persist"][..=last]
+		vec!["load", "change", "activate", "persist"][..=last]
 	);
 	assert_eq!(control.offset, None);
 }
 #[fixture]
 fn input() -> ShellRequest {
 	ShellRequest {
+		background: false,
+		notify_on_exit: false,
 		idempotency_key: Uuid::from_u128(1),
 		command: "printf 'ok'".into(),
 		timeout_seconds: None,
@@ -225,7 +221,7 @@ fn run() -> RunMetadata {
 		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: Uuid::from_u128(2),
 		task_id: Uuid::from_u128(3),
-		workspace_id: Uuid::from_u128(4),
+		thread_id: Uuid::from_u128(4),
 		home_node: "aidash://home".into(),
 		agent_id: "agent".into(),
 		agent_version: "1".into(),
@@ -265,7 +261,7 @@ fn scope(run: RunMetadata) -> Scope {
 		},
 		area: AreaSnapshot {
 			id: Uuid::from_u128(5),
-			workspace_id: run.workspace_id,
+			thread_id: run.thread_id,
 			state: "active".into(),
 			epoch: 9,
 			revision: 7,
@@ -316,16 +312,10 @@ impl OperationAdmissionScope<Uuid> for Scope {
 	async fn require_write(&mut self) -> Result<()> {
 		self.record("file.write")
 	}
-	async fn request_files(
-		&mut self,
-		run: Uuid,
-		mut package_files: Vec<MountedFile>,
-	) -> Result<Vec<MountedFile>> {
+	async fn request_files(&mut self, run: Uuid) -> Result<Vec<MountedFile>> {
 		assert_eq!(run, Uuid::from_u128(2));
 		self.record("files")?;
-		let mut files = self.files.clone();
-		files.append(&mut package_files);
-		Ok(files)
+		Ok(self.files.clone())
 	}
 	async fn verified_health(&mut self, python: bool) -> Result<()> {
 		self.record(if python {
@@ -336,9 +326,6 @@ impl OperationAdmissionScope<Uuid> for Scope {
 	}
 	async fn admit_sandboxed_tool(&mut self) -> Result<()> {
 		self.record("admit")
-	}
-	async fn release_python(&mut self, reason: &str) -> Result<()> {
-		self.record(format!("release:{reason}"))
 	}
 	fn operation_id(&self) -> Uuid {
 		Uuid::from_u128(6)
@@ -357,9 +344,82 @@ impl OperationAdmissionScope<Uuid> for Scope {
 	}
 }
 #[rstest]
-#[case::shell("shell",vec!["health:shell","admit","release:shell_requested"])]
+#[tokio::test]
+async fn pod_python_admission_preserves_the_expected_session_in_idempotency(
+	mut scope: Scope,
+	run: RunMetadata,
+	input: ShellRequest,
+) {
+	let session = Uuid::from_u128(11);
+	super::pod::accept(
+		&mut scope,
+		&run,
+		input.clone(),
+		Some(session),
+		super::pod::PYTHON,
+		"space",
+	)
+	.await
+	.unwrap();
+	let accepted = &scope.accepted[0];
+	assert_eq!(accepted.input["expected_session_id"], json!(session));
+	scope.previous = Some((accepted.id, accepted.digest.clone()));
+
+	super::pod::accept(
+		&mut scope,
+		&run,
+		input.clone(),
+		Some(session),
+		super::pod::PYTHON,
+		"space",
+	)
+	.await
+	.unwrap();
+	assert!(matches!(
+		super::pod::accept(&mut scope, &run, input, Some(Uuid::from_u128(12)), super::pod::PYTHON, "space").await,
+		Err(Error::Conflict(code)) if code == "IDEMPOTENCY_CONFLICT"
+	));
+	assert_eq!(scope.accepted.len(), 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn background_admission_uses_a_separate_ceiling(
+	mut scope: Scope,
+	run: RunMetadata,
+	mut input: ShellRequest,
+) {
+	input.background = true;
+	input.notify_on_exit = true;
+	input.timeout_seconds = Some(14_401);
+	let error = super::pod::accept(
+		&mut scope,
+		&run,
+		input.clone(),
+		None,
+		super::pod::SHELL,
+		"space",
+	)
+	.await
+	.unwrap_err();
+	let typed =
+		aidash_domain::capabilities::errors::CapabilityError::message(400, &error.to_string());
+	assert_eq!(typed.code, "BACKGROUND_TIME_LIMIT_EXCEEDED");
+	assert_eq!(typed.details, Some(json!({"maximum_seconds": 14_400})));
+	assert!(scope.accepted.is_empty());
+
+	input.timeout_seconds = Some(9_000);
+	super::pod::accept(&mut scope, &run, input, None, super::pod::SHELL, "space")
+		.await
+		.unwrap();
+	assert_eq!(scope.accepted[0].input["seconds"], 9_000);
+	assert_eq!(scope.accepted[0].input["background"], true);
+	assert_eq!(scope.accepted[0].input["notify_on_exit"], true);
+}
+
+#[rstest]
+#[case::shell("shell",vec!["health:shell","admit"])]
 #[case::python("code_interpreter",vec!["health:python","admit"])]
-#[case::install("python_install",vec!["health:shell","admit","release:packages_changed"])]
 #[tokio::test]
 async fn operation_admission_keeps_authorization_mount_probe_release_and_accept_order(
 	mut scope: Scope,
@@ -490,9 +550,8 @@ async fn stale_revision_returns_a_recovery_hint(
 #[case::mounts("files", 3)]
 #[case::health("health:shell", 4)]
 #[case::admission("admit", 5)]
-#[case::python_release("release:shell_requested", 6)]
-#[case::mark_running("running", 7)]
-#[case::accept("accept", 8)]
+#[case::mark_running("running", 6)]
+#[case::accept("accept", 7)]
 #[tokio::test]
 async fn faults_stop_before_later_admission_effects(
 	mut scope: Scope,
@@ -515,35 +574,9 @@ async fn faults_stop_before_later_admission_effects(
 			"files",
 			"health:shell",
 			"admit",
-			"release:shell_requested",
 			"running",
 			"accept"
 		][..=last]
-	);
-	assert!(scope.accepted.is_empty());
-}
-#[rstest]
-#[tokio::test]
-async fn package_mounts_cannot_consume_the_entire_writable_quota(
-	mut scope: Scope,
-	run: RunMetadata,
-	input: ShellRequest,
-) {
-	let file = MountedFile {
-		file_id: Uuid::from_u128(9),
-		path: "wheel.whl".into(),
-		digest: "digest".into(),
-		size: 16,
-		media_type: "application/octet-stream".into(),
-		scope: FileScope::References,
-		provenance: json!({}),
-	};
-	assert!(
-		matches!(prepare(&mut scope,&run,input,"shell",json!({"package_files":[file]})).await,Err(Error::Conflict(code)) if code=="WORKING_QUOTA_EXCEEDED")
-	);
-	assert_eq!(
-		scope.calls,
-		vec!["previous", "active", "file.write", "files"]
 	);
 	assert!(scope.accepted.is_empty());
 }
@@ -567,7 +600,6 @@ async fn invalid_extra_shape_retains_the_original_rollback_boundary_after_runnin
 			"files",
 			"health:shell",
 			"admit",
-			"release:shell_requested",
 			"running"
 		]
 	);

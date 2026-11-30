@@ -12,11 +12,12 @@ use aidash_domain::{
 	Event,
 	identity::authority::{DashboardStatusFailure, dashboard_status, enabled},
 	policy::{Evaluation, Resource},
+	unconfirmed::{Kind, Tally},
 };
 use serde_json::json;
 use uuid::Uuid;
-pub async fn authority(scope: &dyn StreamAuthorityStore, workspace: Option<Uuid>) -> Result<()> {
-	let current = scope.current(workspace).await?.ok_or(Error::Unauthorized)?;
+pub async fn authority(scope: &dyn StreamAuthorityStore, thread: Option<Uuid>) -> Result<()> {
+	let current = scope.current(thread).await?.ok_or(Error::Unauthorized)?;
 	if current.mapping_id.is_some() {
 		if current.mapping_enabled != Some(true) {
 			return Err(Error::Forbidden);
@@ -40,21 +41,41 @@ pub async fn authority(scope: &dyn StreamAuthorityStore, workspace: Option<Uuid>
 	if !enabled(&snapshot.bundle, scope.subject()) {
 		return Err(Error::Forbidden);
 	}
-	if let Some(id) = workspace {
-		let owner = current.owner_subject.ok_or(Error::Forbidden)?;
-		for action in ["workspace.read", "workspace.events"] {
+	if let Some(id) = thread {
+		let owner = crate::ports::authorization::threads::ThreadOwner {
+			owner: current.owner_subject.ok_or(Error::Forbidden)?,
+			duty_id: current.duty_id,
+		};
+		let environment = json!({"node_id":scope.node_id(),"transport":"api"});
+		for action in ["thread.read", "thread.events"] {
 			let input = Evaluation {
 				subject: scope.subject().into(),
 				action: action.into(),
 				resource: Resource {
 					tenant: scope.tenant().into(),
-					kind: "workspace".into(),
+					kind: "thread".into(),
 					id: id.to_string(),
-					attributes: json!({"owner":owner,"workspace_id":id}),
+					attributes: super::threads::attributes(id, &owner),
 				},
-				environment: json!({"node_id":scope.node_id(),"transport":"api"}),
+				environment: environment.clone(),
 			};
-			if !snapshot.bundle.evaluate(&input).allowed {
+			let decision = snapshot.bundle.evaluate(&input);
+			if decision.allowed {
+				continue;
+			}
+			// A stream is a person's view, so a Node administrator reads the
+			// Thread's events as a read of the Thread would (#1008, ADR 0140).
+			let node = current.node.as_ref().ok_or(Error::Forbidden)?;
+			let administers = super::threads::node_administrator_reads(action, &decision, true)
+				&& snapshot
+					.bundle
+					.evaluate(&super::threads::node_administer(
+						scope.subject().into(),
+						node.clone(),
+						environment.clone(),
+					))
+					.allowed;
+			if !administers {
 				return Err(Error::Forbidden);
 			}
 		}
@@ -64,18 +85,18 @@ pub async fn authority(scope: &dyn StreamAuthorityStore, workspace: Option<Uuid>
 pub async fn stream_page<F>(
 	scope: &mut dyn StreamSession,
 	after: i64,
-	workspace: Option<Uuid>,
+	thread: Option<Uuid>,
 	on_query: F,
 ) -> Result<(Vec<Event>, i64, bool)>
 where
 	F: FnOnce(),
 {
-	let visible = scope.event_workspaces(workspace).await?;
-	if workspace.is_some() && visible.is_empty() {
+	let visible = scope.event_threads(thread).await?;
+	if thread.is_some() && visible.is_empty() {
 		return Err(Error::Forbidden);
 	}
 	on_query();
-	let batch = scope.stream_rows(after, workspace, &visible).await?;
+	let batch = scope.stream_rows(after, thread, &visible).await?;
 	let more = batch.len() == 100;
 	let scanned = batch.last().map_or(after, |event| event.sequence);
 	let mut events = vec![];
@@ -90,17 +111,17 @@ where
 pub async fn read_events(
 	scope: &mut dyn StreamSession,
 	after: i64,
-	workspace: Option<Uuid>,
+	thread: Option<Uuid>,
 	limit: i64,
-) -> Result<(Vec<Event>, i64)> {
-	let visible = if let Some(id) = workspace {
-		scope.require_workspace(id, "workspace.read").await?;
-		scope.require_workspace(id, "workspace.events").await?;
+) -> Result<(Vec<Event>, i64, Tally)> {
+	let visible = if let Some(id) = thread {
+		scope.require_thread(id, "thread.read").await?;
+		scope.require_thread(id, "thread.events").await?;
 		vec![id]
 	} else {
 		let mut visible = vec![];
-		for id in scope.visible("workspace.read").await? {
-			if scope.allowed(id, "workspace.events").await? {
+		for id in scope.visible("thread.read").await? {
+			if scope.allowed(id, "thread.events").await? {
 				visible.push(id);
 			}
 		}
@@ -109,33 +130,35 @@ pub async fn read_events(
 	let limit = limit.clamp(1, 1000) as usize;
 	let mut cursor = after.max(0);
 	let mut result = vec![];
+	let mut unconfirmed = Tally::new();
 	let mut scanned = 0;
 	let mut runs = RunVerdicts::default();
 	while scanned < EVENT_SCAN_LIMIT {
 		let page_size = (EVENT_SCAN_LIMIT - scanned).min(500);
-		let batch = scope
-			.read_rows(cursor, workspace, &visible, page_size)
-			.await?;
+		let batch = scope.read_rows(cursor, thread, &visible, page_size).await?;
 		let exhausted = batch.len() < page_size;
 		scanned += batch.len();
 		for event in batch {
 			cursor = event.sequence;
-			if scope.event_visible(&event, &mut runs).await? {
+			scope.begin_row();
+			let visible = scope.event_visible(&event, &mut runs).await?;
+			let silence = scope.take_row_silence();
+			if unconfirmed.settle_in(silence, Kind::Event, event.thread_id, visible) {
 				result.push(event);
 			}
 			if result.len() == limit {
-				return Ok((result, cursor));
+				return Ok((result, cursor, unconfirmed));
 			}
 		}
 		if exhausted {
 			break;
 		}
 	}
-	Ok((result, cursor))
+	Ok((result, cursor, unconfirmed))
 }
 
 pub async fn can_emit(scope: &mut dyn StreamSession, event: &Event) -> Result<bool> {
-	if event.workspace_id.is_none()
+	if event.thread_id.is_none()
 		&& (event.kind.starts_with("provider_credential.")
 			|| event.kind.starts_with("provider_credential_binding."))
 	{
@@ -143,10 +166,10 @@ pub async fn can_emit(scope: &mut dyn StreamSession, event: &Event) -> Result<bo
 			.event_visible(event, &mut RunVerdicts::default())
 			.await;
 	}
-	let Some(id) = event.workspace_id else {
+	let Some(id) = event.thread_id else {
 		return Ok(false);
 	};
-	Ok(!scope.event_workspaces(Some(id)).await?.is_empty()
+	Ok(!scope.event_threads(Some(id)).await?.is_empty()
 		&& scope
 			.event_visible(event, &mut RunVerdicts::default())
 			.await?)

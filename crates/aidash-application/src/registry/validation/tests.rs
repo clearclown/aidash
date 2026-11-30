@@ -52,7 +52,7 @@ fn snapshot(
 	let model = crate::test_support::entry(
 		"fixture-model",
 		"model",
-		json!({"provider":"openrouter","model_id":"fixture","endpoint":"https://fixture.invalid","context_window":window,"max_output_tokens":1024,"modalities":["text"],"cost":{}}),
+		json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"https://fixture.invalid","context_window":window,"max_output_tokens":1024,"modalities":["text"],"cost":{}}),
 	);
 	crate::test_support::resolve(NODE, &root, false, vec![tool, skill, model])
 }
@@ -281,6 +281,31 @@ mod endpoints {
 				true,
 			)
 			.unwrap();
+	}
+
+	#[rstest]
+	fn a_plugin_server_secret_needs_tenant_secrets_and_an_endpoint_that_carries_one() {
+		let mut agent = agent_with_server("search", "https://search.example.com/mcp");
+		agent.config["agent_plugin_settings"] =
+			json!({"acme-tools": {"search": {"secret": {"name": "search-token"}}}});
+		let message = refusal(validation().validate_in(&agent, true));
+		assert!(
+			message.contains("Tenant Secrets are not available"),
+			"{message}"
+		);
+		validation()
+			.with_tenant_secrets(true)
+			.validate_in(&agent, true)
+			.unwrap();
+		// Plain HTTP to a permitted non-loopback origin would carry the value in plaintext.
+		let mut plain = agent_with_server("search", "http://ollama.lan:11434/mcp");
+		plain.config["agent_plugin_settings"] = agent.config["agent_plugin_settings"].clone();
+		let message = refusal(
+			permitting(&["http://ollama.lan:11434"])
+				.with_tenant_secrets(true)
+				.validate_in(&plain, true),
+		);
+		assert!(message.contains("HTTPS"), "{message}");
 	}
 
 	#[rstest]

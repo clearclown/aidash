@@ -185,8 +185,9 @@ fn the_creator_administers_and_members_use() {
 		},
 	);
 	for action in [
-		"workspace.create",
+		"thread.create",
 		"scratch.create",
+		"duty.create",
 		"run.read",
 		"registry.create",
 		"marketplace.install",
@@ -211,6 +212,36 @@ fn the_creator_administers_and_members_use() {
 	) {
 		assert!(!allows(&bundle, "alice", action), "{action}");
 	}
+}
+
+#[test]
+fn only_the_personal_tenant_owner_gets_bypass_by_default() {
+	let personal = with_member(
+		personal_initial_policy("personal").unwrap(),
+		"alice",
+		ADMINISTRATORS,
+	);
+	let personal = with_member(personal, "bob", MEMBERS);
+	let shared = initial_policy("shared", true).unwrap();
+	let permits = |bundle: &PolicyBundle, subject: &str| {
+		bundle
+			.evaluate(&Evaluation {
+				subject: subject.into(),
+				action: MODE_BYPASS.into(),
+				resource: Resource {
+					tenant: bundle.tenant.clone(),
+					kind: MODE_RESOURCE.into(),
+					id: "bypass".into(),
+					attributes: json!({}),
+				},
+				environment: json!({}),
+			})
+			.allowed
+	};
+	assert!(permits(&personal, OWNER));
+	assert!(!permits(&personal, "alice"));
+	assert!(!permits(&personal, "bob"));
+	assert!(!permits(&shared, OWNER));
 }
 
 #[test]
@@ -471,7 +502,7 @@ fn invitations_last_at_most_seven_days(
 }
 
 #[test]
-fn subnode_create_requires_a_named_agent_grant() {
+fn members_and_their_agents_create_subnodes_without_a_named_grant() {
 	use crate::identity::tenant_administration::{SUBNODE_CREATE, add_agent_subject};
 	let mut bundle = initial_policy("tenant", true).unwrap();
 	add_agent_subject(
@@ -481,17 +512,11 @@ fn subnode_create_requires_a_named_agent_grant() {
 		&[MEMBERS.to_owned()].into(),
 	)
 	.unwrap();
-	assert!(!allows(&bundle, "worker", SUBNODE_CREATE));
-	let mut grant = bundle.policies[0].clone();
-	grant.id = "grant-subnode".into();
-	grant.subjects = SubjectSelector {
-		ids: ["worker".to_owned()].into(),
-		..Default::default()
-	};
-	grant.actions = [SUBNODE_CREATE.to_owned()].into();
-	bundle.policies.push(grant);
+	// #1012, ADR 0143: an ordinary member action, which the administrators'
+	// wildcard also covers.
 	assert!(allows(&bundle, "worker", SUBNODE_CREATE));
-	assert!(!allows(&bundle, OWNER, SUBNODE_CREATE));
+	assert!(allows(&bundle, OWNER, SUBNODE_CREATE));
+	assert!(!crate::policy::EXPLICIT_ACTIONS.contains(&SUBNODE_CREATE));
 }
 
 #[test]
@@ -504,4 +529,71 @@ fn declining_a_paused_call_is_the_administrators_unless_the_tenant_names_it() {
 	assert!(allows(&bundle, OWNER, "run.decline_call"));
 	assert!(!MEMBER_ACTIONS.contains(&"run.decline_call"));
 	assert!(!crate::policy::EXPLICIT_ACTIONS.contains(&"run.decline_call"));
+}
+
+/// #966: Bootstrap keeps a usable reserved subject, falls back to `owner`,
+/// and never restores an unusable `owner`.
+#[rstest]
+#[case::fresh_tenant_adds_owner(None, None, BootstrapSubject::New(OWNER.into()))]
+#[case::usable_owner_is_kept(Some(true), None, BootstrapSubject::Existing(OWNER.into()))]
+#[case::disabled_owner_gets_a_new_subject(
+	Some(false),
+	None,
+	BootstrapSubject::New(HOST_ADMINISTRATOR.into())
+)]
+#[case::disabled_owner_keeps_the_reserved_subject(
+	Some(false),
+	Some(HOST_ADMINISTRATOR),
+	BootstrapSubject::Existing(HOST_ADMINISTRATOR.into())
+)]
+#[case::reserved_owner_that_is_disabled_moves(
+	Some(false),
+	Some(OWNER),
+	BootstrapSubject::New(HOST_ADMINISTRATOR.into())
+)]
+fn bootstrap_chooses_a_usable_administrator_subject(
+	#[case] owner_enabled: Option<bool>,
+	#[case] reserved: Option<&str>,
+	#[case] expected: BootstrapSubject,
+) {
+	let mut bundle = initial_policy("t", false).unwrap();
+	bundle.subjects.remove(OWNER);
+	if let Some(enabled) = owner_enabled {
+		administration::add_user_subject(
+			&mut bundle,
+			OWNER,
+			&BTreeSet::from([ADMINISTRATORS.to_owned()]),
+		)
+		.unwrap();
+		bundle.subjects.get_mut(OWNER).unwrap().enabled = enabled;
+	}
+	if reserved == Some(HOST_ADMINISTRATOR) {
+		administration::add_user_subject(
+			&mut bundle,
+			HOST_ADMINISTRATOR,
+			&BTreeSet::from([ADMINISTRATORS.to_owned()]),
+		)
+		.unwrap();
+	}
+	assert_eq!(
+		bootstrap_subject(&bundle, reserved, &BTreeSet::new()),
+		expected
+	);
+}
+
+#[rstest]
+#[case::not_an_administrator(|s: &mut Subject| { s.groups.remove(ADMINISTRATORS); })]
+#[case::disabled(|s: &mut Subject| s.enabled = false)]
+#[case::agent(|s: &mut Subject| s.kind = SubjectKind::Agent)]
+fn an_unusable_subject_is_skipped_for_the_next_free_name(#[case] spoil: fn(&mut Subject)) {
+	let mut bundle = initial_policy("t", true).unwrap();
+	let admins = BTreeSet::from([ADMINISTRATORS.to_owned()]);
+	administration::add_user_subject(&mut bundle, HOST_ADMINISTRATOR, &admins).unwrap();
+	spoil(bundle.subjects.get_mut(OWNER).unwrap());
+	spoil(bundle.subjects.get_mut(HOST_ADMINISTRATOR).unwrap());
+	assert!(!usable_administrator(&bundle, OWNER));
+	assert_eq!(
+		bootstrap_subject(&bundle, Some(HOST_ADMINISTRATOR), &BTreeSet::new()),
+		BootstrapSubject::New(format!("{HOST_ADMINISTRATOR}-2"))
+	);
 }

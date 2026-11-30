@@ -27,6 +27,7 @@ pub(crate) struct Details<'a> {
 struct Scope<'a> {
 	federation: &'a Federation,
 	access: Held<'a>,
+	state_preload: bool,
 }
 /// The authorization transaction a scope reads through: its own, which it
 /// finishes, or a caller's, which the caller goes on using and finishes.
@@ -55,11 +56,12 @@ impl RunDetailsRepository for Details<'_> {
 		Ok(Box::new(Scope {
 			federation: self.federation,
 			access: Held::Own(Box::new(access)),
+			state_preload: false,
 		}))
 	}
 }
 /// Whether the subject of the caller's authorization transaction may see the
-/// Run, decided exactly as `GET /api/runs/{id}` decides it but inside that
+/// Run, decided exactly as `GET /api/executions/{id}` decides it but inside that
 /// transaction, so the locks the decision takes also cover the caller's own
 /// changes. The transaction's policy context is left as it was.
 pub(crate) async fn visible_within(
@@ -67,10 +69,48 @@ pub(crate) async fn visible_within(
 	access: &mut Access,
 	run: Uuid,
 ) -> Result<RunInspection> {
+	visible_within_mode(federation, access, run, false).await
+}
+
+pub(crate) async fn visible_within_state(
+	federation: &Federation,
+	access: &mut Access,
+	run: Uuid,
+) -> Result<RunInspection> {
+	visible_within_mode(federation, access, run, true).await
+}
+
+/// [`visible_within_state`] for many Runs at once, each `None` where it is
+/// `Forbidden`. Each Thread's Runs are read and prepared together.
+pub(crate) async fn visible_many_within_state(
+	federation: &Federation,
+	access: &mut Access,
+	runs: &[Uuid],
+) -> Result<aidash_application::ports::authorization::state::VisibleRuns> {
 	let context = access.context.clone();
 	let mut scope = Scope {
 		federation,
 		access: Held::Borrowed(&mut *access),
+		state_preload: true,
+	};
+	let result =
+		aidash_application::authorization::run_details::visible_many_counted_in(&mut scope, runs)
+			.await;
+	scope.access.get().context = context;
+	result
+}
+
+async fn visible_within_mode(
+	federation: &Federation,
+	access: &mut Access,
+	run: Uuid,
+	state_preload: bool,
+) -> Result<RunInspection> {
+	let context = access.context.clone();
+	let mut scope = Scope {
+		federation,
+		access: Held::Borrowed(&mut *access),
+		state_preload,
 	};
 	let result = aidash_application::authorization::run_details::visible_in(&mut scope, run).await;
 	scope.access.get().context = context;
@@ -106,8 +146,10 @@ pub(crate) async fn may_decline_run(
 	};
 	let own =
 		grant.tenant == access.identity.tenant && grant.root_subject == access.identity.subject;
+	let thread = access.thread(run.thread_id).await?;
+	let previous_context = std::mem::replace(&mut access.context, thread.attributes);
 	let resource = access.resource("run", run.id, serde_json::json!({}));
-	access
+	let result = access
 		.decide(
 			&resource,
 			if own {
@@ -116,7 +158,9 @@ pub(crate) async fn may_decline_run(
 				"run.decline_call"
 			},
 		)
-		.await
+		.await;
+	access.context = previous_context;
+	result
 }
 
 #[async_trait]
@@ -127,6 +171,12 @@ impl RunDetailsScope for Scope<'_> {
 	fn set_context(&mut self, context: Value) {
 		self.access.get().context = context;
 	}
+	fn begin_run_check(&mut self) {
+		self.access.get().begin_row();
+	}
+	fn take_run_silence(&mut self) -> Option<String> {
+		self.access.get().take_row_silence()
+	}
 	async fn run(&mut self, id: Uuid) -> Result<Option<RawRun>> {
 		let result: NativeResult<Option<RawRun>> = async {
 			Ok({
@@ -134,7 +184,7 @@ impl RunDetailsScope for Scope<'_> {
 				aidash_server::database::query_as(
 					&Query::select()
 						.column(Asterisk)
-						.from(Alias::new("runs"))
+						.from(Alias::new("task_executions"))
 						.and_where(
 							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
 								SimpleExpr::CustomWithExpr(
@@ -152,8 +202,25 @@ impl RunDetailsScope for Scope<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn workspace(&mut self, id: Uuid) -> Result<Resource> {
-		self.access.get().workspace(id).await.map_err(Into::into)
+	async fn runs(&mut self, ids: &[Uuid]) -> Result<Vec<RawRun>> {
+		if ids.is_empty() {
+			return Ok(Vec::new());
+		}
+		let query = Query::select()
+			.column(Asterisk)
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col(Alias::new("id")).is_in(ids.iter().copied().map(Expr::value)))
+			.to_string(PostgresQueryBuilder);
+		let result: NativeResult<Vec<RawRun>> = async {
+			aidash_server::database::query_as(&query)
+				.fetch_all(&mut **self.access.get().tx)
+				.await
+		}
+		.await;
+		result.map_err(Into::into)
+	}
+	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
+		self.access.get().thread(id).await.map_err(Into::into)
 	}
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()> {
 		self.access
@@ -161,6 +228,12 @@ impl RunDetailsScope for Scope<'_> {
 			.require(resource, action)
 			.await
 			.map_err(Into::into)
+	}
+	async fn prepare_visible(&mut self, runs: &[RunInspection]) -> Result<()> {
+		if self.state_preload {
+			self.access.get().prepare_state_inspections(runs).await?;
+		}
+		Ok(())
 	}
 	async fn run_visible(&mut self, run: &RunInspection) -> Result<bool> {
 		self.access.get().run_visible(run).await.map_err(Into::into)
@@ -199,6 +272,55 @@ impl RunDetailsScope for Scope<'_> {
 			.into_iter()
 			.map(|row| serde_json::from_value(serde_json::to_value(row)?))
 			.collect::<std::result::Result<_, _>>()?)
+	}
+	async fn egress_waits(
+		&mut self,
+		run: &RunMetadata,
+		offset: u64,
+	) -> Result<Vec<aidash_application::ports::authorization::run_details::EgressWait>> {
+		use crate::apps::execution::capabilities::models::egress::ScopeConnection;
+		use aidash_application::ports::authorization::run_details::EgressWait;
+		if self.federation.store.capabilities.0.egress.is_none() {
+			return Ok(vec![]);
+		}
+		let access = self.access.get();
+		let records = ScopeConnection::objects()
+			.filter(ScopeConnection::field_tenant().eq(access.identity.tenant.clone()))
+			.filter(ScopeConnection::field_node().eq(run.node.to_string()))
+			.filter(ScopeConnection::field_run_id().eq(Some(run.id)))
+			.filter(ScopeConnection::field_wait_ms().gt(Some(0)))
+			.order_by(&["created_at", "id"])
+			.offset(offset as usize)
+			.limit(100)
+			.all_with_executor(&mut **access.tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)
+			.map_err(crate::Error::from)?;
+		Ok(records
+			.into_iter()
+			.filter_map(|row| {
+				Some(EgressWait {
+					id: row.id,
+					host: row.host,
+					wait_ms: u64::try_from(row.wait_ms?).ok()?,
+				})
+			})
+			.collect())
+	}
+	async fn stints(
+		&mut self,
+		id: Uuid,
+		offset: u64,
+	) -> Result<Vec<aidash_domain::model_call::Stint>> {
+		let access = self.access.get();
+		crate::apps::execution::repositories::model_calls::stints(
+			&mut **access.tx,
+			&access.identity.tenant,
+			id,
+			offset,
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn provider_tool_activity(
 		&mut self,

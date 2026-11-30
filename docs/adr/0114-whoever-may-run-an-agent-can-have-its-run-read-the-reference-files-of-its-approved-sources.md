@@ -17,7 +17,18 @@ Registering a Source and having it approved is the moment a person makes its fil
 ## Consequences
 
 - A person who runs the Agent can have the model quote its documents, or read them through their Run's file routes, even without the right to download them. This boundary limits direct access only.
-- Files stay usable after the uploader leaves the Tenant. A Tenant Administrator stops them by withdrawing the Source's Catalog Approval.
+- Files stay usable after the uploader leaves the Tenant. A Tenant Administrator stops them by withdrawing the Source's Catalog Approval. The Run's file routes then refuse as its worker stops, because both run the Use Recheck over the whole Binding (#788). Withdrawal does not reach a copy already made; only revoking the file does. A subject the Tenant's policy grants `reference.delete` can also revoke a file after its uploader leaves, which reaches copies already made in Working Areas (#826).
 - Revoking one file refuses new Runs of every Agent version that binds it, and the error names the file's path. A Run never continues with part of its Reference set missing.
-- An Area given a Reference set cannot export files to another Node. Revoking a file never locks that Area, because it holds nothing of the file until it copies it. While a copy is there, revoking the file makes the Area unusable, and only the uploader can download the copy as made. Editing a copy or attaching it to a message makes it that person's own file, and this boundary does not follow it: someone who may read a file can already retype it.
+- The Registry versions response and the read scoped to one approved Source offer revocation hints for the Source's bound files. The Source-scoped read uses the caller's `registry.read` on that Source. The hints apply the caller's current `reference.delete` policy without recording an authorization decision (#886). A revoke request checks and records its own decision.
+- An Area given a Reference set cannot export files to another Node. Revoking a file never locks that Area, because it holds nothing of the file until it copies it. While a copy is there, revoking the file makes the Area unusable, and only the uploader can download the copy as made. A copy as made cannot be shared, nor can a file with the same content as one of the Area's Reference files, so copying it again does not get around this. Editing a copy makes it that person's own file, and this boundary does not follow it: someone who may read a file can already retype it.
+- A Run that created a Subnode reads its members' Areas but not their Reference sets, which stay inside the Runs whose Agent versions bind them. A copy a member made is readable.
+- The same file-sharing checks apply to attachments in a Run's `thread_message` to its own Thread (#1051). Reference provenance or a matching digest bars the file. An Area holding private originals, Reference text, or received files cannot attach files.
 - Who may upload is not changed by this decision.
+
+## Amendment (2026-11-17)
+
+A Run that a Remote Grant started keeps its Agent version's Reference set in its Working Area on the receiving Node and reads it as a local Run does (ADR 0139). Such an Area may send files to that Run's Home through `file_share` or a message, because the receiving Tenant consented by listing those tools in its Federation Tool Allowance; it still sends files to no other Node. Reference files, and copies of them as made, still never leave: the amendment lifts the Area's refusal, not the file rule.
+
+## Amendment (2026-11-21)
+
+For a Run started by a Remote Grant, the receiving Node applies the same rule to the Peer Mapping's mapped subject. The mapped subject must be authorized to run the Agent through `federation.execute`, and the receiving Tenant must approve the Agent version and its Sources in the Catalog. The Run reads only the receiving Tenant's References pinned by that Agent version, inside the Run. The check does not require `reference.read`. Skill Sources use the same rule.

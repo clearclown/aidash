@@ -3,7 +3,7 @@ use super::DatabaseFixture;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{memory::*, registry::EntityRef};
 use aidash_server::{
-	apps::identity::models::Tenant,
+	apps::{execution::serializers::cache_salt::CacheSaltSettings, identity::models::Tenant},
 	registry::{Entry, Registry},
 	store::Store,
 };
@@ -57,7 +57,7 @@ pub(super) fn entry(kind: &str, id: &str, mut config: serde_json::Value) -> Entr
 		{
 			bindings.push(json!({"kind":"source","target":{"registry_deployment":"aidash://native-memory","id":source["id"],"version":source["version"]},"narrow":{}}));
 		}
-		config = json!({"schema_version":1,"model":config["model"],"instructions":config["instructions"],"bindings":bindings,"remove_default":["file_search","file_read","compaction"]});
+		config = json!({"schema_version":1,"model":config["model"],"instructions":config["instructions"],"bindings":bindings,"remove_default":["file_search","file_read"]});
 	}
 	serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id,"ja":id},"description":{"en":"fixture"},
 		"capabilities":[],"languages":["en","ja"],"config":config})).unwrap()
@@ -92,6 +92,29 @@ pub(super) async fn setup_endpoint(
 	endpoint: &str,
 ) -> (Store, Registry, Uuid) {
 	setup_endpoint_flags(database, bounds, endpoint, (false, false, false)).await
+}
+/// `setup_endpoint` with a larger model window: the default tools, including
+/// the Schedule tools (#557), outgrow the default window for a delegated member.
+pub(super) async fn setup_endpoint_window(
+	database: &DatabaseFixture,
+	bounds: Bounds,
+	endpoint: &str,
+	context_window: u32,
+) -> (Store, Registry, Uuid) {
+	setup_endpoint_policy_with_window(
+		database,
+		bounds,
+		endpoint,
+		(
+			(false, false, false),
+			context_window,
+			"deployment_administrator",
+		),
+		None,
+		None,
+		None,
+	)
+	.await
 }
 pub(super) async fn setup_endpoint_flags(
 	database: &DatabaseFixture,
@@ -157,11 +180,13 @@ pub(super) async fn setup_endpoint_policy(
 	decay: Option<Decay>,
 	diversity_lambda_millionths: Option<u32>,
 ) -> (Store, Registry, Uuid) {
+	// The default tools, including the Schedule tools (#557), outgrow a
+	// window much smaller than this.
 	setup_endpoint_policy_with_window(
 		database,
 		bounds,
 		endpoint,
-		(flags, 34816, "deployment_administrator"),
+		(flags, 65_536, "deployment_administrator"),
 		unit_max_age_days,
 		decay,
 		diversity_lambda_millionths,
@@ -178,13 +203,20 @@ async fn setup_endpoint_policy_with_window(
 	decay: Option<Decay>,
 	diversity_lambda_millionths: Option<u32>,
 ) -> (Store, Registry, Uuid) {
-	let (flags, context_window, workspace_owner) = settings;
+	let (flags, context_window, thread_owner) = settings;
+	let cache_salt = CacheSaltSettings {
+		keys: Vec::new(),
+		current: None,
+	}
+	.node_keys("native-memory-fixture")
+	.unwrap();
 	let store = Store::from_pool(
 		database.connection.clone().into_postgres().unwrap(),
 		aidash_domain::nodes::DeploymentId::parse("aidash://native-memory").unwrap(),
 	)
 	.await
-	.unwrap();
+	.unwrap()
+	.with_cache_salt(cache_salt);
 	let store = aidash_server::semantic::services::memory_recovery::initialize(
 		&store,
 		database.recovery_directory.path().to_owned(),
@@ -201,6 +233,7 @@ async fn setup_endpoint_policy_with_window(
 		.created_at(chrono::Utc::now())
 		.created_by_kind("deployment_administrator".to_owned())
 		.created_by_identity(None)
+		.credential_max_seconds(None)
 		.finish();
 	store
 		.pool
@@ -224,12 +257,12 @@ async fn setup_endpoint_policy_with_window(
 		(
 			"model",
 			"m",
-			json!({"provider":"openrouter","model_id":"fixture","endpoint":endpoint,"context_window":context_window,"max_output_tokens":8192,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":endpoint,"context_window":context_window,"max_output_tokens":8192,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"embedding",
 			"e",
-			json!({"provider":"openai","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3}),
+			json!({"provider":"openai_compatible","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3}),
 		),
 		("reranker", "r", json!({"provider":"rrf"})),
 		("tokenizer", "t", json!({"provider":"utf8_upper_bound"})),
@@ -240,10 +273,10 @@ async fn setup_endpoint_policy_with_window(
 				context_source: None,
 				engine: EngineKind::HindsightRust,
 				policy: Policy {
-					extraction: reference("m"),
-					derivation: reference("m"),
-					reflection: reference("m"),
-					embedding: reference("e"),
+					extraction: RoleModel::Entry(reference("m")),
+					derivation: RoleModel::Entry(reference("m")),
+					reflection: RoleModel::Entry(reference("m")),
+					embedding: Some(reference("e")),
 					reranker: reference("r"),
 					tokenizer: reference("t"),
 					semantic_link_min_similarity_millionths: 700_000,
@@ -287,6 +320,7 @@ async fn setup_endpoint_policy_with_window(
 					learn_from_runs: flags.0,
 					maintain_observations: flags.1,
 					refresh_mental_models: flags.2,
+					thread_index_embedding: false,
 				},
 			})
 			.unwrap(),
@@ -315,30 +349,30 @@ async fn setup_endpoint_policy_with_window(
 	.replace("acme", 0, bundle, "fixture")
 	.await
 	.unwrap();
-	let workspace = store
-		.create_workspace(
+	let thread = store
+		.create_thread(
 			&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
-			workspace_owner,
+			thread_owner,
 			"Memory",
-			"Keep current evidence",
 		)
 		.await
 		.unwrap();
 	aidash_server::semantic::service::configure(
 		&store,
 		&administrator(&store).await,
-		workspace.id,
+		thread.id,
 		aidash_server::semantic::ConfigureIndex {
 			expected_revision: 0,
+			acknowledge_memory_embeddings: false,
 			spec: aidash_server::semantic::IndexSpec {
-				embedding: serde_json::from_value(json!({"provider":"openai","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3})).unwrap(),
+				embedding: serde_json::from_value(json!({"provider":"openai_compatible","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3})).unwrap(),
 				vector: aidash_domain::semantic::VectorConfig { provider: "postgres".into(), endpoint: "local".into(), credential_env: None },
 				enabled: true, auto_context: false, max_sources: 64, max_results: 4,
 				max_result_tokens: 8192, max_input_bytes: 16384, max_image_bytes: 8 * 1024 * 1024, max_images: 256,
 			},
 		},
 	).await.unwrap();
-	(store, registry, workspace.id)
+	(store, registry, thread.id)
 }
 pub(super) fn content(text: &str) -> Content {
 	Content {

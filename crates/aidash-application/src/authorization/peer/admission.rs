@@ -11,7 +11,7 @@ use aidash_domain::{
 		Described, Description,
 		admission::{
 			Activation, Admission, InspectInput, Message, MessageReceipt, RemoteExecutionControl,
-			RemoteExecutionControlState, RemoteExecutionPhase,
+			RemoteExecutionControlState, RemoteExecutionPhase, ToolAskTarget,
 		},
 	},
 	nodes::NodeName,
@@ -75,26 +75,38 @@ pub async fn receiver_lease<R: PeerAdmissionRepository>(
 		.mapped(receiver, source, &description.source_subject)
 		.await?;
 	let result = async {
-		scope.context()["source_workspace_id"] = json!(description.task.workspace_id);
+		scope.context()["source_thread_id"] = json!(description.task.thread_id);
 		scope.context()["source_task_id"] = json!(description.task.id);
 		scope.context()["source_task_revision"] = json!(description.task.revision);
-		let input = InspectInput {
+		let mut input = InspectInput {
+			tool_request: None,
 			task_id: Some(description.task.id),
 			agent: EntityRef {
 				id: description.inspection.agent.id.clone(),
 				version: description.inspection.agent.version.clone(),
 			},
 			requirements: serde_json::from_value(description.task.requirements.clone())?,
-			decider: description.semantic.request().decider().cloned(),
 		};
-		let retained = if let Some(id) = scope.existing(source, description.grant_id).await? {
-			scope.activation_run(id).await?.is_some_and(|run| {
-				run.context.binding_snapshot.as_deref()
-					== Some(&description.inspection.binding_snapshot)
-			})
-		} else {
-			false
+		let activated = match scope.existing(source, description.grant_id).await? {
+			Some(id) => scope.activation_run(id).await?,
+			None => None,
 		};
+		// Once this Node has started the Run, the Home decides whether the grant
+		// still lives (#1013): its lifetime bounds only the admission, and the
+		// Home keeps a started grant while its Task is open, Stint asleep or not.
+		let started = activated.is_some();
+		if !started {
+			// A stale preparation or an older Home cannot bypass the receiver's lists.
+			input.tool_request = Some(
+				super::tool_request::requested_tools(&description)?
+					.map(|request| request.tools)
+					.unwrap_or_default(),
+			);
+		}
+		let retained = activated.is_some_and(|run| {
+			run.context.binding_snapshot.as_deref()
+				== Some(&description.inspection.binding_snapshot)
+		});
 		let fresh = if retained {
 			super::execution::inspect_retained(&mut scope, source, &input, &description.inspection)
 				.await?
@@ -104,20 +116,20 @@ pub async fn receiver_lease<R: PeerAdmissionRepository>(
 		if !fresh.satisfies(&description.inspection) {
 			return Err(Error::Forbidden);
 		};
-		let workspace = scope.resource(
-			"workspace",
-			&format!("{source}/workspaces/{}", description.task.workspace_id),
+		let thread = scope.resource(
+			"thread",
+			&format!("{source}/threads/{}", description.task.thread_id),
 			json!({}),
 		);
-		scope.require(&workspace, "workspace.read").await?;
+		scope.require(&thread, "thread.read").await?;
 		if !description.semantic.disabled() {
 			if fresh.semantic_memory != VERSION {
 				return Err(Error::RemoteSemantic(Failure::Configuration));
 			};
-			scope.require(&workspace, "semantic.use").await?
+			scope.require(&thread, "semantic.use").await?
 		};
 		if description.semantic.native().is_some() {
-			scope.require(&workspace, "memory.use").await?;
+			scope.require(&thread, "memory.use").await?;
 		}
 		let task = scope.resource(
 			"task",
@@ -126,7 +138,7 @@ pub async fn receiver_lease<R: PeerAdmissionRepository>(
 		);
 		scope.require(&task, "task.read").await?;
 		scope.require(&task, "task.execute").await?;
-		if !scope.receiver_live(description.expires_at).await? {
+		if !started && !scope.receiver_live(description.expires_at).await? {
 			return Err(Error::Forbidden);
 		};
 		Ok(())
@@ -164,7 +176,7 @@ async fn described<R: PeerAdmissionRepository>(
 	};
 	Ok(reply)
 }
-/// Lease the receiver authority Home describes, keeping the Workspace corpus
+/// Lease the receiver authority Home describes, keeping the Thread corpus
 /// digest the same reply reports (#191). `None` when the grant carries no Home
 /// semantic access.
 async fn described_lease<R: PeerAdmissionRepository>(
@@ -258,14 +270,13 @@ pub async fn worker_lease<R: PeerAdmissionRepository>(
 	let Some(grant) = run_grant(repository, run).await? else {
 		return Ok(None);
 	};
-	let record_node = repository
-		.record(run.id)
-		.await?
-		.ok_or(Error::Forbidden)?
-		.node;
+	let stored = repository.record(run.id).await?.ok_or(Error::Forbidden)?;
 	let (mut scope, description, corpus_digest) =
-		match described_lease(repository, &record_node, &run.home_node, grant).await {
+		match described_lease(repository, &stored.node, &run.home_node, grant).await {
 			Ok(value) => value,
+			Err(error @ (Error::NodeUnreachable { .. } | Error::ProjectionRetired(_))) => {
+				return Err(error);
+			}
 			Err(error) => {
 				let description: Description =
 					serde_json::from_value(repository.description(run.id).await?)?;
@@ -283,6 +294,12 @@ pub async fn worker_lease<R: PeerAdmissionRepository>(
 			}
 		};
 	let result = async {
+		// The Home's Request may have changed since the admission saved one; the checks that
+		// hold no Home connection read it there. Saved before this transaction shares the
+		// admission row, as the save cannot wait for a share (see `save_tool_request`).
+		if stored.with_tool_request(&description)?.is_some() {
+			scope.save_tool_request(run.id, &description).await?;
+		}
 		let record = scope.required_record(run.id).await?;
 		if !record.matches(&scope.identity(), scope.subjects(), &description)? {
 			return Err(Error::Forbidden);
@@ -291,6 +308,7 @@ pub async fn worker_lease<R: PeerAdmissionRepository>(
 		let agent = AgentConfig::from_snapshot(&description.inspection.binding_snapshot)?;
 		scope.worker(true);
 		scope.corpus_digest(corpus_digest);
+		scope.tool_request(super::tool_request::requested_tools(&description)?);
 		Ok(agent)
 	}
 	.await;
@@ -377,7 +395,7 @@ pub async fn activate<R: PeerAdmissionRepository>(
 			.await?
 			.ok_or_else(|| Error::Conflict("source task already has another execution".into()))?;
 		if run.task_id != description.task.id
-			|| run.workspace_id != description.task.workspace_id
+			|| run.thread_id != description.task.thread_id
 			|| run.home_node != source
 			|| run.agent_id != description.inspection.agent.id
 			|| run.agent_version != description.inspection.agent.version
@@ -437,8 +455,10 @@ pub async fn status<R: PeerAdmissionRepository>(
 		error: run.and_then(|r| {
 			r.error
 				.clone()
-				.map(|_| {
-					"Remote execution requires attention. Review current authority and retry controls.".into()
+				.map(|error| match error.as_str() {
+					aidash_domain::capabilities::sessions::QUEUED
+					| aidash_domain::capabilities::sessions::QUEUE_LIMIT => error,
+					_ => "Remote execution requires attention. Review current authority and retry controls.".into(),
 				})
 		}),
 	}))
@@ -450,7 +470,13 @@ pub async fn control<R: PeerAdmissionRepository>(
 	id: Uuid,
 	grant: Uuid,
 	action: RemoteExecutionControl,
+	tool_ask: Option<&ToolAskTarget>,
 ) -> Result<Activation> {
+	if tool_ask.is_some() && !matches!(action, RemoteExecutionControl::Resume) {
+		return Err(Error::Invalid(
+			"a tool ask answer must resume the Run".into(),
+		));
+	}
 	if matches!(action, RemoteExecutionControl::Cancel) {
 		return repository
 			.cancel_admission(admitted, request, id, grant)
@@ -483,7 +509,7 @@ pub async fn control<R: PeerAdmissionRepository>(
 	{
 		run
 	} else {
-		repository.control(id, &action).await?
+		repository.control(id, &action, tool_ask).await?
 	};
 	repository.notify();
 	Ok(Activation {
@@ -509,6 +535,8 @@ pub async fn decline_call<R: PeerAdmissionRepository>(
 	id: Uuid,
 	grant: Uuid,
 	call: &str,
+	rest_of_run: bool,
+	tool_ask_key: Option<&str>,
 ) -> Result<aidash_domain::federation::execution::admission::Declined> {
 	if call.is_empty() || call.len() > 256 {
 		return Err(Error::Invalid("call key is empty or too long".into()));
@@ -533,7 +561,9 @@ pub async fn decline_call<R: PeerAdmissionRepository>(
 		.await?
 		.ok_or(Error::Forbidden)?;
 	finish(scope, Ok(())).await?;
-	let (run, declined) = repository.decline_call(id, call).await?;
+	let (run, declined) = repository
+		.decline_call(id, call, rest_of_run, tool_ask_key)
+		.await?;
 	repository.notify();
 	Ok(aidash_domain::federation::execution::admission::Declined {
 		activation: Activation {
@@ -578,8 +608,8 @@ pub async fn message<R: PeerAdmissionRepository>(
 		scope
 			.require(
 				&scope.resource(
-					"workspace",
-					&format!("{source}/workspaces/{}", run.workspace_id),
+					"thread",
+					&format!("{source}/threads/{}", run.thread_id),
 					json!({}),
 				),
 				"message.create",

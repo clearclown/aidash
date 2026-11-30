@@ -3,7 +3,7 @@
 //! single-use codes; the HTTP adapter itself is exercised against a fake
 //! provider in `aidash-integrations`.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../execution/tests/support/legacy.rs"]
+#[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 use aidash_application::{
 	Error, Result,
@@ -1087,16 +1087,16 @@ async fn set_disabled(f: &Federation, subject: &str, disabled: bool) {
 async fn materialize_plan_run(f: &Federation, run: Uuid) {
 	use reinhardt::db::orm::execution::convert_values;
 	let scope = TenancyScope::tenant("alpha").unwrap();
-	let workspace = f
+	let thread = f
 		.store
-		.create_workspace(&scope, "alice", "Plan Run", "Exemption audit")
+		.create_thread(&scope, "alice", "Plan Run")
 		.await
 		.unwrap();
 	let task = f
 		.store
 		.create_task(
 			&scope,
-			workspace.id,
+			thread.id,
 			&aidash_domain::NewTask {
 				title: "Plan call".into(),
 				description: "Record the named exemption".into(),
@@ -1111,12 +1111,12 @@ async fn materialize_plan_run(f: &Federation, run: Uuid) {
 		.unwrap();
 	let node = common::default_node(&f.store, "alpha").await;
 	let (sql, values) = Query::insert()
-		.into_table(Alias::new("runs"))
+		.into_table(Alias::new("task_executions"))
 		.columns(
 			[
 				"id",
 				"task_id",
-				"workspace_id",
+				"thread_id",
 				"home_node",
 				"node",
 				"agent_id",
@@ -1130,7 +1130,7 @@ async fn materialize_plan_run(f: &Federation, run: Uuid) {
 			Query::select()
 				.expr(Expr::value(run))
 				.expr(Expr::value(task.id))
-				.expr(Expr::value(workspace.id))
+				.expr(Expr::value(thread.id))
 				.expr(Expr::value(node.to_string()))
 				.expr(Expr::value(node.node.as_str()))
 				.expr(Expr::value("plan-agent"))
@@ -1164,7 +1164,7 @@ async fn admit_alice(
 	let grant = aidash_domain::identity::execution::ExecutionGrant {
 		run_id: run,
 		task_id: Uuid::new_v4(),
-		workspace_id: Uuid::new_v4(),
+		thread_id: Uuid::new_v4(),
 		tenant: "alpha".into(),
 		credential_id: Uuid::new_v4(),
 		root_subject: "alice".into(),
@@ -1431,7 +1431,7 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 	let grant = |run: Uuid, subject: &str| aidash_domain::identity::execution::ExecutionGrant {
 		run_id: run,
 		task_id: Uuid::new_v4(),
-		workspace_id: Uuid::new_v4(),
+		thread_id: Uuid::new_v4(),
 		tenant: "alpha".into(),
 		credential_id: Uuid::new_v4(),
 		root_subject: subject.into(),
@@ -1489,7 +1489,7 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 				"alpha",
 				&snapshot,
 				false,
-				Default::default(),
+				aidash_domain::data_protection::Level::LOWEST,
 				&Default::default(),
 			)
 			.await,
@@ -1542,33 +1542,36 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 			.await
 			.unwrap();
 		let events = Event::objects()
-			.filter(Event::field_kind().eq("run.data_protection_exemption".to_owned()))
+			.filter(Event::field_kind().eq("execution.plan_connection_used".to_owned()))
 			.all_with_executor(audit.as_mut())
 			.await
 			.unwrap();
 		assert_eq!(
 			events.len(),
 			1,
-			"repeated plan calls retain one Run/Thread exemption record"
+			"repeated plan calls retain one Run/Thread record"
 		);
 		assert_eq!(events[0].data.0["run_id"], json!(run));
-		assert_eq!(events[0].data.0["exemption"], "plan_connection");
 		audit.commit().await.unwrap();
 	}
-	// With the exemption off, Standard still permits Plan usage and records no
-	// exemption. Raising this same admitted Run to either strict level refuses it.
+	// No level governs Plan Connections; the Tenant switch alone forbids
+	// them, and every Run they carry is recorded (#962).
 	{
 		use aidash_server::apps::{
 			execution::models::Event, identity::models::TenantDataProtection,
 		};
 		use reinhardt::db::orm::Model;
-		let non_exempt_run = Uuid::new_v4();
-		admit_once(non_exempt_run, "alice", false).await.unwrap();
-		let non_exempt = Context {
-			run: Some(non_exempt_run),
+		let other_run = Uuid::new_v4();
+		admit_once(other_run, "alice", false).await.unwrap();
+		let other = Context {
+			run: Some(other_run),
 			..context.clone()
 		};
-		for level in ["standard", "no_training", "zero_data_retention"] {
+		for (level, forbid) in [
+			("no_restriction", false),
+			("zero_data_retention", false),
+			("no_training", true),
+		] {
 			f.store
 				.pool
 				.atomic(&TenancyScope::tenant("alpha").unwrap(), async |tx| {
@@ -1579,8 +1582,8 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 					let policy = TenantDataProtection::build()
 						.tenant("alpha".to_owned())
 						.level(level.to_owned())
-						.model_call_zdr(true)
-						.plan_connection_exempt(false)
+						.forbid_plan_connections(forbid)
+						.forbid_keyless_endpoints(false)
 						.updated_at(chrono::Utc::now())
 						.updated_by("fixture".to_owned())
 						.finish();
@@ -1592,27 +1595,37 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 				})
 				.await
 				.unwrap();
-			let result = access.resolve(&non_exempt, endpoint, &source).await;
-			if level == "standard" {
-				assert_eq!(result.unwrap().bearer.expose_secret(), "plan-access-101");
+			let result = access.resolve(&other, endpoint, &source).await;
+			if forbid {
+				assert!(
+					result
+						.unwrap_err()
+						.to_string()
+						.contains("forbids ChatGPT subscriptions")
+				);
 			} else {
-				assert!(result.unwrap_err().to_string().contains("Plan Connections"));
+				assert_eq!(result.unwrap().bearer.expose_secret(), "plan-access-101");
 			}
 		}
 		f.store
 			.pool
 			.atomic(&TenancyScope::tenant("alpha").unwrap(), async |tx| {
 				let events = Event::objects()
-					.filter(Event::field_kind().eq("run.data_protection_exemption".to_owned()))
+					.filter(Event::field_kind().eq("execution.plan_connection_used".to_owned()))
 					.all_with_executor(tx)
 					.await
 					.map_err(reinhardt::core::exception::Error::from)?;
+				let mut runs = events
+					.iter()
+					.map(|event| event.data.0["run_id"].clone())
+					.collect::<Vec<_>>();
+				runs.sort_by_key(ToString::to_string);
+				let mut expected = vec![json!(run), json!(other_run)];
+				expected.sort_by_key(ToString::to_string);
 				assert_eq!(
-					events.len(),
-					1,
-					"non-exempt Standard calls create no exemption record"
+					runs, expected,
+					"one record per Run a Plan Connection carried"
 				);
-				assert_eq!(events[0].data.0["run_id"], json!(run));
 				TenantDataProtection::objects()
 					.delete_with_executor(tx, "alpha".to_owned())
 					.await
@@ -1683,6 +1696,7 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 			.subject_chain(vec!["alice".to_owned()])
 			.description(Json(json!({})))
 			.created_at(chrono::Utc::now())
+			.run_tool_allowance(None)
 			.finish();
 		f.store
 			.pool
@@ -1695,11 +1709,7 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 			})
 			.await
 			.unwrap();
-		let strict = aidash_domain::data_protection::DataProtection {
-			level: aidash_domain::data_protection::Level::ZeroDataRetention,
-			model_call_zdr: true,
-			plan_connection_exempt: false,
-		};
+		let strict = aidash_domain::data_protection::DataProtection::strictest();
 		assert_eq!(access.data_protection(&context).await.unwrap(), strict);
 		assert!(
 			access
@@ -1707,12 +1717,12 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 				.await
 				.unwrap_err()
 				.to_string()
-				.contains("Plan Connections")
+				.contains("forbids ChatGPT subscriptions")
 		);
 		// A task materialized as a remote output has the same unknown source
 		// policy, independently of an incoming Run admission receipt.
 		use aidash_server::apps::identity::models::AuthorizationRemoteOutputs;
-		let (task, workspace): (Uuid, Uuid) = {
+		let (task, thread): (Uuid, Uuid) = {
 			let mut tx = f
 				.store
 				.pool
@@ -1723,8 +1733,8 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 				.await
 				.unwrap();
 			let (sql, values) = Query::select()
-				.columns(["task_id", "workspace_id"].map(Alias::new))
-				.from(Alias::new("runs"))
+				.columns(["task_id", "thread_id"].map(Alias::new))
+				.from(Alias::new("task_executions"))
 				.and_where(Expr::col("id").eq(Expr::value(run)))
 				.build(PostgresQueryBuilder);
 			let row = tx
@@ -1732,10 +1742,7 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 				.await
 				.unwrap()
 				.unwrap();
-			let result = (
-				row.get("task_id").unwrap(),
-				row.get("workspace_id").unwrap(),
-			);
+			let result = (row.get("task_id").unwrap(), row.get("thread_id").unwrap());
 			tx.commit().await.unwrap();
 			result
 		};
@@ -1749,7 +1756,7 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 				let output = AuthorizationRemoteOutputs::build()
 					.grant_id(Uuid::new_v4())
 					.tenant("alpha".to_owned())
-					.workspace_id(workspace)
+					.thread_id(thread)
 					.resource_kind("task".to_owned())
 					.resource_id(task)
 					.finish();

@@ -120,7 +120,7 @@ impl Executor<'_> {
 								},
 								_ => return Err(Error::Invalid("invalid MCP wait".into())),
 							}));
-							store.save_run(run, token, "run.mcp_waiting").await?;
+							store.save_run(run, token, "execution.mcp_waiting").await?;
 							return Ok(None);
 						}
 						Err(error) => {
@@ -192,7 +192,7 @@ impl Executor<'_> {
 				store
 					.reconciliation_request(run, token, &round_key, &prompt)
 					.await?;
-				store.save_run(run, token, "run.waiting").await?;
+				store.save_run(run, token, "execution.waiting").await?;
 				return Ok(None);
 			}
 			let round = if invocation.status == "COMPLETED" {
@@ -208,20 +208,20 @@ impl Executor<'_> {
 				// Freeze the payload of this send while live callbacks update
 				// the logical call's cumulative wait in the outer checkpoint.
 				let wire_checkpoint = checkpoint.clone();
-				let future = tool.mcp_round(
+				let future = refusal_note::scoped(tool.mcp_round(
 					&state,
 					call.call.arguments.clone(),
 					&round_key,
 					Some(&wire_checkpoint),
 					Some(input_handler),
-				);
+				));
 				tokio::pin!(future);
 				let mut wire_remaining = std::time::Duration::from_secs(120);
 				let result = loop {
 					let wire_started = tokio::time::Instant::now();
 					tokio::select! {
 						result = &mut future => break result,
-						_ = tokio::time::sleep(wire_remaining) => break Err(Error::External("MCP request timed out".into())),
+						_ = tokio::time::sleep(wire_remaining) => break (Err(Error::External("MCP request timed out".into())), None),
 						Some(input) = inputs.recv() => {
 							wire_remaining = wire_remaining.saturating_sub(wire_started.elapsed());
 							let answer = self.mcp_live_input(run, token, &mut call, &checkpoint, input.id, input.request).await;
@@ -240,8 +240,14 @@ impl Executor<'_> {
 						}
 					}
 				};
-				let result = match result {
-					Ok(result) => {
+				let delivered = DeliveredTool {
+					name: &call.call.name,
+					arguments: &call.call.arguments,
+					index: run.state.tool()?.cursor,
+					replay_safe: tool.replay_safe(),
+				};
+				let result = match Self::tool_step_result(run, &round_key, delivered, result) {
+					Ok(Ok(result)) => {
 						if matches!(&result, ToolRound::Complete(_)) {
 							self.checkpoint_connection_success(run, token, &call.call.name)
 								.await?;
@@ -263,11 +269,7 @@ impl Executor<'_> {
 						.await?;
 						return Err(Error::Connection(cause));
 					}
-					Err(
-						Error::Invalid(message)
-						| Error::Refused(message)
-						| Error::Domain(aidash_domain::Error::Invalid(message)),
-					) => ToolRound::Complete(json!({"error": message})),
+					Ok(Err(message)) => ToolRound::Complete(json!({"error": message})),
 					Err(Error::ToolNotDelivered {
 						message,
 						retry_after,
@@ -342,7 +344,7 @@ impl Executor<'_> {
 		self.environment
 			.store()
 			.emit(
-				Some(run.workspace_id),
+				Some(run.thread_id),
 				"mcp.input_failed",
 				json!({"run_id":run.id,"call":checkpoint.key,"code":code}),
 			)
@@ -472,7 +474,7 @@ impl Executor<'_> {
 					.catalog()
 					.get_for_run(run, &call.agent.model.id, &call.agent.model.version)
 					.await?;
-				let model: ModelConfig = serde_json::from_value(model_entry.config)?;
+				let model: ModelConfig = ModelConfig::from_stored(model_entry.config)?;
 				let sample = SamplingRequest::parse(
 					&request.params,
 					limits.sampling_tokens.min(model.output_token_limit()),
@@ -644,6 +646,7 @@ impl Executor<'_> {
 		call.guard.inference().await?;
 		let request = ModelRequest {
 			instructions: sample.system_prompt,
+			input_format: aidash_domain::provider::InputFormat::for_model(&model),
 			context: ModelContext::Sampling(SamplingContext {
 				sampling_messages: sample.messages,
 			}),
@@ -654,6 +657,11 @@ impl Executor<'_> {
 		request
 			.ensure_fits(model.context_window)
 			.map_err(|_| Error::Invalid("MCP_SAMPLING_REQUEST_LIMIT".into()))?;
+		let model_call = aidash_domain::model_call::Dispatch::new(
+			aidash_domain::model_call::Purpose::McpSampling,
+			&request,
+		)?
+		.with_retry_key(key);
 		let provider = self.environment.provider(model.clone())?;
 		let attempt = InferenceAttemptId::new();
 		let input_reservation = request
@@ -685,11 +693,11 @@ impl Executor<'_> {
 					response_epoch: run.state.tool()?.response_epoch,
 					model_id: call.agent.model.id.clone(),
 					model_version: call.agent.model.version.clone(),
-					projection_version: aidash_domain::projection::ProjectionVersion::Legacy
-						.number(),
+					projection_version: request.context.projection_version().number(),
 					harness_contract: call.agent.harness_contract.number(),
 					upstream_model: model.model_id.clone(),
 					purpose: UsagePurpose::Main,
+					model_call: Some(model_call),
 					requested_route: model.provider_route.as_ref().map(|route| route.tag.clone()),
 					// Sampling does not render the Run's context projection.
 					shadow_estimates: Vec::new(),
@@ -713,12 +721,13 @@ impl Executor<'_> {
 		.await;
 		if let Err(error) = preparing {
 			store
-				.complete_usage_record(
+				.complete_model_call(
 					run,
 					attempt.0,
 					&UsageOutcome::Rejected {
 						class: "not_dispatched".into(),
 					},
+					aidash_domain::model_call::Outcome::Refused,
 				)
 				.await?;
 			if let Some(reservation) = reservation {
@@ -731,7 +740,7 @@ impl Executor<'_> {
 		let result = tokio::select! {
 			result = provider.infer(request, &progress) => result,
 			_ = self.environment.wait_for_inference_interruption(run.id, i64::MAX) => Err(Error::Invalid("MCP_SAMPLING_CANCELLED".into())),
-			error = async { loop { tokio::time::sleep(INFERENCE_RECHECK_INTERVAL).await; if let Err(error) = call.guard.recheck_inference().await { break error; } } } => Err(error),
+			error = wait_for_inference_refusal(call.guard) => Err(error),
 		};
 		let outcome = match &result {
 			Ok(response) => UsageOutcome::Completed(response.reported.clone()),
@@ -750,7 +759,22 @@ impl Executor<'_> {
 			},
 		};
 		store
-			.complete_usage_record(run, attempt.0, &outcome)
+			.complete_model_call(
+				run,
+				attempt.0,
+				&outcome,
+				if matches!(
+					&result,
+					Err(Error::TerminalResponse(
+						aidash_domain::context::recovery::Failure::OutputTruncated,
+						_
+					))
+				) {
+					aidash_domain::model_call::Outcome::Accepted
+				} else {
+					aidash_application::model_calls::outcome(&result)
+				},
+			)
 			.await?;
 		if let Some(reservation) = reservation {
 			match &result {

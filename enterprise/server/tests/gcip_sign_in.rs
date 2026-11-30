@@ -4,7 +4,7 @@
 
 //! Signed token and fake tenant Admin API acceptance through the production router.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../../server/src/apps/execution/tests/support/legacy.rs"]
+#[path = "../../../server/src/apps/execution/tests/support/fixtures.rs"]
 mod common;
 use aidash_enterprise_server::gcip::{Gcip, GcipConfig};
 use aidash_gcp::gcip::{AccessToken, AccountLookup, Services, TokenVerifier};
@@ -2282,7 +2282,7 @@ fn administered_policy(tenant: &str, administrators: &[&str]) -> Value {
 			"id": "tenant-administrators",
 			"effect": "allow",
 			"subjects": {"groups": ["administrators"]},
-			"actions": aidash_domain::identity::tenant_administration::ACTIONS,
+			"actions": aidash_domain::identity::tenant_administration::ACTIONS.as_slice(),
 			"resources": {"kinds": [
 				"registration", "mapping", "subject", "invitation", "policy", "decision",
 				"credential", "peer_mapping", "test_limits", "test_profile", "node",
@@ -2945,8 +2945,14 @@ async fn tenant_administrators_disabling_each_other_are_serialized(
 	lock_waiters(&f, 2).await;
 	barrier.commit().await.unwrap();
 	assert_eq!(first_disables.await.unwrap().unwrap().status(), 204);
-	// The second administrator's own Mapping was disabled before it acted.
-	assert_eq!(second_disables.await.unwrap().unwrap().status(), 401);
+	// The second administrator's own Mapping was disabled before it acted, so
+	// its session answers 403 with the reason (ADR 0131, #876 decision 12).
+	let refused = second_disables.await.unwrap().unwrap();
+	assert_eq!(refused.status(), 403);
+	assert_eq!(
+		refused.json::<Value>().await.unwrap()["reason"],
+		"mapping_disabled"
+	);
 	let enabled = |mapping: &Value| {
 		format!(
 			"SELECT enabled FROM dashboard_mappings WHERE id = '{}'",
@@ -3500,7 +3506,9 @@ async fn a_bound_tenants_administrators_decide_a_shared_pool_identitys_invitatio
 	let (admin, _) = mapped_browser(&app, &f, ("acme", "pool-a", "admin"), "root").await;
 	let invitation: Value = admin
 		.send(&app, reqwest::Method::POST, "/api/tenants/acme/invitations")
-		.json(&json!({}))
+		// Joining directly is the default (#897); this test covers the
+		// administrator's decision, so the request must wait for one.
+		.json(&json!({"join_directly": false}))
 		.send()
 		.await
 		.unwrap()

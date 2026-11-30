@@ -52,6 +52,41 @@ fn entry(id: &str, kind: &str, config: Value) -> Entry {
         "name":{"en":id},"description":{},"config":config}))
 	.unwrap()
 }
+
+#[rstest]
+#[case::ordinary(Purpose::Inference, None, true, 63024, true)]
+#[case::ordinary_over_budget(Purpose::Inference, None, true, 66096, false)]
+#[case::summary(Purpose::Summary, None, true, 66096, true)]
+#[case::summary_over_budget(Purpose::Summary, None, true, 66097, false)]
+#[case::summary_provider_cap(Purpose::Summary, Some(2048), true, 64048, true)]
+#[case::summary_above_provider_cap(Purpose::Summary, Some(2048), true, 64049, false)]
+#[case::summary_policy_cap(Purpose::Summary, None, false, 63024, false)]
+fn home_bounds_summary_reservations_with_the_pinned_policy(
+	world: World,
+	#[case] purpose: Purpose,
+	#[case] provider_limit: Option<u32>,
+	#[case] enabled: bool,
+	#[case] amount: i64,
+	#[case] accepted: bool,
+) {
+	let mut state = world.0.lock().unwrap();
+	state.description.inspection.agent.config["context_policy"] = if enabled {
+		json!({"version":"context-recovery/1","summary":{}})
+	} else {
+		json!({"version":"context-recovery/1","summary":{"max_tokens":512}})
+	};
+	let definition = &mut state.description.inspection.definitions[0];
+	definition.metadata.config["context_window"] = json!(62000);
+	if let Some(limit) = provider_limit {
+		definition.metadata.config["provider_max_output_tokens"] = json!(limit);
+	}
+	let config_digest = aidash_domain::registry::rules::digest(&definition.metadata.config);
+	let mut usage = state.input.usage.clone();
+	usage.provider.configuration_digest = config_digest;
+	usage.purpose = purpose;
+	usage.reserved_tokens = amount;
+	assert_eq!(exact_provider(&state.description, &usage).is_ok(), accepted);
+}
 fn reference(id: &str) -> EntityRef {
 	EntityRef {
 		id: id.into(),
@@ -79,7 +114,7 @@ fn world() -> World {
 		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: Uuid::from_u128(101),
 		task_id: Uuid::from_u128(102),
-		workspace_id: Uuid::from_u128(103),
+		thread_id: Uuid::from_u128(103),
 		home_node: "aidash://home".into(),
 		agent_id: "agent".into(),
 		agent_version: "1.0.0".into(),
@@ -102,11 +137,10 @@ fn world() -> World {
 	let model = entry(
 		"model",
 		"model",
-		json!({"provider":"openrouter","model_id":"fixture",
+		json!({"provider":"openai_compatible","model_id":"fixture",
         "endpoint":"https://provider.example/v1","context_window":4096,
         "max_output_tokens":1024,"modalities":["text"],"cost":{}}),
 	);
-	let decider = entry("decider", "decider", crate::test_support::decider_config());
 	let provider = |node: &str, definition: &Entry| Provider {
 		node_id: node.into(),
 		entry: reference(&definition.id),
@@ -119,8 +153,8 @@ fn world() -> World {
 		digest: digest(),
 		configuration_digest: digest(),
 	};
-	let decider_provider = provider("aidash://executor", &decider);
 	let description = Description {
+		authorization_details: Vec::new(),
 		grant_id: Uuid::from_u128(104),
 		source_node: run.home_node.clone(),
 		target_node: "aidash://executor".into(),
@@ -128,7 +162,7 @@ fn world() -> World {
 		source_subject: "creator".into(),
 		task: Task {
 			id: run.task_id,
-			workspace_id: run.workspace_id,
+			thread_id: run.thread_id,
 			title: "Task".into(),
 			description: "Work".into(),
 			status: TaskStatus::Running,
@@ -137,6 +171,7 @@ fn world() -> World {
 			created_by: "creator".into(),
 			dependencies: vec![],
 			parent_id: None,
+			started_by_duty: None,
 			revision: 1,
 			created_at: now,
 		},
@@ -151,7 +186,7 @@ fn world() -> World {
 				"agent",
 				json!({"schema_version":1,"bindings":[],"remove_default":[],"model":reference("model"),"instructions":"Work"}),
 			),
-			definitions: [model.clone(), decider]
+			definitions: [model.clone()]
 				.into_iter()
 				.map(|metadata| Definition {
 					entry: reference(&metadata.id),
@@ -161,7 +196,6 @@ fn world() -> World {
 				})
 				.collect(),
 			semantic_memory: 1,
-			decider: Some(reference("decider")),
 		},
 		expires_at: DateTime::from_timestamp(2000, 0).unwrap(),
 		semantic: Binding::RequiredHome {
@@ -172,8 +206,6 @@ fn world() -> World {
 			index_revision: 3,
 			index_digest: digest(),
 			embedding: Box::new(embedding),
-			decider: Some(Box::new(decider_provider)),
-			summarizer: None,
 		},
 	};
 	let input = Input {
@@ -397,7 +429,10 @@ impl GenerationProtocolAuthority for World {
 		self.point("semantic.verify").await
 	}
 	async fn verify_peer(&self, _: &str, input: &Input) -> Result<bool> {
-		assert_eq!(input.usage.purpose, Purpose::Inference);
+		assert!(matches!(
+			input.usage.purpose,
+			Purpose::Inference | Purpose::Summary
+		));
 		self.point("peer.verify").await?;
 		Ok(self.0.lock().unwrap().peer_verified)
 	}
@@ -584,84 +619,24 @@ fn each_inference_binding_change_is_forbidden(world: World, #[case] changed: &st
 	));
 }
 #[rstest]
-fn summary_usage_requires_the_home_disclosed_summarizer_pin(world: World) {
-	let mut state = world.0.lock().unwrap();
-	let mut usage = state.input.usage.clone();
-	usage.purpose = Purpose::Summary;
-	assert!(matches!(
-		exact_provider(&state.description, &usage),
-		Err(Error::Context(
-			aidash_domain::context::recovery::Failure::SummaryUnavailable
-		))
-	));
-	// The agent model doubles as the pinned summarizer in this fixture.
-	let Binding::RequiredHome { summarizer, .. } = &mut state.description.semantic else {
-		panic!("binding")
-	};
-	*summarizer = Some(Box::new(usage.provider.clone()));
-	// Without a Summary Stage in the pinned Agent's policy, nothing is derivable.
-	assert!(matches!(
-		exact_provider(&state.description, &usage),
-		Err(Error::Context(
-			aidash_domain::context::recovery::Failure::SummaryUnavailable
-		))
-	));
-	state.description.inspection.agent.config["context_policy"] = json!({
-		"version":"context-recovery/1",
-		"summary":{"model":reference("model"),"max_tokens":512}
-	});
-	// Exactly one full summarizer request at the policy's output bound.
-	usage.reserved_tokens = 4096 + 512;
-	exact_provider(&state.description, &usage).unwrap();
-	// Neither an under-reservation nor any other amount is accepted.
-	for reserved in [1, 4096 + 511, 4096 + 513, 4096 + 1024] {
-		usage.reserved_tokens = reserved;
-		assert!(
-			matches!(
-				exact_provider(&state.description, &usage),
-				Err(Error::Forbidden)
-			),
-			"{reserved}"
-		);
-	}
-	usage.reserved_tokens = 4096 + 512;
-	usage.provider.digest = "wrong".into();
-	assert!(matches!(
-		exact_provider(&state.description, &usage),
-		Err(Error::Forbidden)
-	));
-}
-#[rstest]
 #[case(Purpose::Embedding)]
-#[case(Purpose::Compaction)]
 fn semantic_provider_must_match_every_pin_and_dispatcher(world: World, #[case] purpose: Purpose) {
 	let state = world.0.lock().unwrap();
-	let Binding::RequiredHome {
-		embedding, decider, ..
-	} = &state.description.semantic
-	else {
+	let Binding::RequiredHome { embedding, .. } = &state.description.semantic else {
 		panic!("binding")
 	};
 	let mut usage = state.input.usage.clone();
 	usage.purpose = purpose;
-	usage.provider = match purpose {
-		Purpose::Embedding => (**embedding).clone(),
-		_ => (**decider.as_ref().unwrap()).clone(),
-	};
+	usage.provider = (**embedding).clone();
 	usage.dispatcher_node = usage.provider.node_id.clone();
-	if purpose == Purpose::Compaction {
-		usage.reserved_tokens = 600_000 + 1024;
-	}
+
 	exact_provider(&state.description, &usage).unwrap();
 	usage.provider.digest = "wrong".into();
 	assert!(matches!(
 		exact_provider(&state.description, &usage),
 		Err(Error::Forbidden)
 	));
-	usage.provider = match purpose {
-		Purpose::Embedding => (**embedding).clone(),
-		_ => (**decider.as_ref().unwrap()).clone(),
-	};
+	usage.provider = (**embedding).clone();
 	usage.dispatcher_node = "aidash://other".into();
 	assert!(matches!(
 		exact_provider(&state.description, &usage),
@@ -686,6 +661,26 @@ async fn inference_reservation_verifies_the_peer_before_any_local_charge(world: 
 	);
 	let state = world.0.lock().unwrap();
 	assert_eq!((state.active, state.charges, state.commits), (0, 1, 1));
+}
+#[rstest]
+#[tokio::test]
+async fn summary_reservation_follows_the_inference_authority_path(world: World) {
+	let mut input = world.input();
+	input.usage.purpose = Purpose::Summary;
+	input.usage.reserved_tokens = 4096 + 512;
+	let receipts = reserve(&world, "aidash://executor", input).await.unwrap();
+	assert_eq!(receipts.len(), 1);
+	assert_eq!(
+		world.events(),
+		[
+			"grant",
+			"binding",
+			"peer.verify",
+			"local.reserve",
+			"lease.finish"
+		]
+	);
+	assert_eq!(world.0.lock().unwrap().charges, 1);
 }
 #[rstest]
 #[tokio::test]
@@ -849,7 +844,7 @@ async fn missing_semantic_readiness_preserves_pending_and_rolls_back(world: Worl
 #[rstest]
 #[tokio::test]
 async fn disabled_semantics_skip_only_the_ready_query(world: World) {
-	world.0.lock().unwrap().description.semantic = Binding::Disabled { summarizer: None };
+	world.0.lock().unwrap().description.semantic = Binding::Disabled {};
 	assert!(
 		verify(&world, &world, &world, "aidash://home", world.input())
 			.await
@@ -998,7 +993,7 @@ fn shared_memory_role_uses_the_smallest_bank_allowance(
 	let bank = aidash_domain::memory::Bank {
 		home: description.source_node.clone(),
 		tenant: "tenant".into(),
-		workspace: state.run.workspace_id,
+		thread: state.run.thread_id,
 		participant: Some(Uuid::from_u128(501)),
 	};
 	let policy = reference("memory-policy");

@@ -10,8 +10,10 @@ use std::sync::{
 use tokio::sync::Notify;
 
 use upstream_fixtures::{async_upstream, reply};
-#[path = "../../tests/support/legacy.rs"]
+#[path = "../../tests/support/fixtures.rs"]
 mod common;
+#[path = "../../tests/support/late_subnode.rs"]
+mod late_subnode;
 use common::*;
 
 use serde_json::{Value, json};
@@ -63,15 +65,15 @@ async fn generation_policy_is_revisioned_and_requests_reserve_deduplicated_quota
 		.0,
 		409
 	);
-	let (_, workspace) = request(
+	let (_, thread) = request(
 		&app,
 		&token,
 		"POST",
-		"/api/workspaces",
-		json!({"title":"Missing agent","goal":"Specialist research"}),
+		"/api/threads",
+		json!({"title":"Missing agent"}),
 	)
 	.await;
-	let (_,task)=request(&app,&token,"POST",&format!("/api/workspaces/{}/tasks",workspace["id"].as_str().unwrap()),json!({"title":"Specialist","description":"Find an approved specialist","requirements":{"capability":"special.research"}})).await;
+	let (_,task)=request(&app,&token,"POST",&format!("/api/threads/{}/tasks",thread["id"].as_str().unwrap()),json!({"title":"Specialist","description":"Find an approved specialist","requirements":{"capability":"special.research"}})).await;
 	let path = format!(
 		"/api/generation/acme/tasks/{}/assign",
 		task["id"].as_str().unwrap()
@@ -155,12 +157,12 @@ async fn missing_task(app: &common::TestApplication, token: &str) -> String {
 		app,
 		token,
 		"POST",
-		"/api/workspaces",
-		json!({"title":"Generated work","goal":"Special research"}),
+		"/api/threads",
+		json!({"title":"Generated work"}),
 	)
 	.await;
 	assert_eq!(status, 200, "{ws}");
-	let (status, task) = request(app, token, "POST", &format!("/api/workspaces/{}/tasks", ws["id"].as_str().unwrap()), json!({"title":"Specialist","description":"Find an approved specialist","requirements":{"capability":"special.research"}})).await;
+	let (status, task) = request(app, token, "POST", &format!("/api/threads/{}/tasks", ws["id"].as_str().unwrap()), json!({"title":"Specialist","description":"Find an approved specialist","requirements":{"capability":"special.research"}})).await;
 	assert_eq!(status, 200, "{task}");
 	task["id"].as_str().unwrap().to_owned()
 }
@@ -563,7 +565,7 @@ async fn generated_agent_completes_with_pinned_definition_and_refunds_unused_all
 	assert_eq!(status, 200);
 	assert_eq!(
 		usage,
-		json!({"token_limit":200000,"used_tokens":140,"inference_attempts":1,"compaction_call_limit":0,"compaction_calls":0,"embedding_call_limit":0,"embedding_calls":0,"summary_call_limit":0,"summary_calls":0})
+		json!({"token_limit":200000,"used_tokens":140,"inference_attempts":1,"embedding_call_limit":0,"embedding_calls":0})
 	);
 	assert_eq!(jobs[0]["id"], job["id"]);
 	assert_eq!(
@@ -580,6 +582,230 @@ async fn generated_agent_completes_with_pinned_definition_and_refunds_unused_all
 		.await
 		.0,
 		200
+	);
+	drop(server);
+	cleanup(f, &url, &schema).await;
+}
+
+/// A generated agent is reused in another chain of the person whose chain
+/// generated it, refused to another person, and stays live while either chain
+/// uses it (#1012 decision 49).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_generated_agent_serves_its_persons_chains_and_retires_when_none_uses_it(
+	#[future(awt)]
+	#[from(provider_1)]
+	fixture: Provider1Fixture,
+) {
+	// Arrange: alice's request generated an agent for her first Task.
+	let (f, url, schema) = fixture.application.runtime.parts();
+	let app = fixture.application.application;
+	let server = fixture.server;
+	let endpoint = server.url.clone();
+	let (mut policy, token, _) = bootstrap(&f, &app, &endpoint).await;
+	policy["subjects"]["bob"] = json!({"kind":"user"});
+	common::replace_policy(&f.store, "acme", policy).await;
+	let bob = common::subject_credential(&f.store, "acme", "bob").await;
+	let mut spec = definition(&app, &token).await;
+	spec["approval_required"] = json!(false);
+	spec["limits"]["lifetime_seconds"] = Value::Null;
+	assert_eq!(
+		request(
+			&app,
+			&token,
+			"POST",
+			"/api/generation/acme/policies/research",
+			json!({"expected_revision":0,"spec":spec})
+		)
+		.await
+		.0,
+		200
+	);
+	let first = missing_task(&app, &token).await;
+	let (status, generated) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/generation/acme/tasks/{first}/assign"),
+		json!({"policy_id":"research","reason":"specialist missing"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{generated}");
+	assert_eq!(generated["kind"], "generated");
+	aidash_server::generation::provision::reconcile(&f)
+		.await
+		.unwrap();
+	let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
+	assert_eq!(runs.len(), 1);
+	let agent = json!({"id": runs[0].agent_id, "version": runs[0].agent_version});
+	// Act: alice's second Task finds the generated agent; bob's may not use it.
+	let second = missing_task(&app, &token).await;
+	let (status, reused) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/generation/acme/tasks/{second}/assign"),
+		json!({"policy_id":"research","reason":"same specialist"}),
+	)
+	.await;
+	let bobs = missing_task(&app, &bob).await;
+	let (bob_status, refused) = request(
+		&app,
+		&bob,
+		"POST",
+		&format!("/api/tasks/{bobs}/delegate"),
+		json!({"node_id": f.config.deployment, "agent": agent}),
+	)
+	.await;
+	// Assert: no second generation request; bob's delegation is refused.
+	assert_eq!(status, 200, "{reused}");
+	assert_eq!(reused["kind"], "existing", "{reused}");
+	assert_eq!(reused["delegation"]["agent_id"], agent["id"]);
+	let (_, jobs) = request(
+		&app,
+		&token,
+		"GET",
+		"/api/generation/acme/requests",
+		Value::Null,
+	)
+	.await;
+	assert_eq!(jobs.as_array().unwrap().len(), 1, "{jobs}");
+	assert_ne!(bob_status, 200, "{refused}");
+	let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
+	assert_eq!(runs.len(), 2);
+	// The Run it was generated for ends: the other chain still uses it.
+	let original = runs
+		.iter()
+		.find(|run| run.task_id.to_string() == first)
+		.unwrap()
+		.id;
+	let other = runs
+		.iter()
+		.find(|run| run.task_id.to_string() == second)
+		.unwrap()
+		.id;
+	let subnode = late_subnode::seed_subnode(&f, original, &[]).await;
+	let subnode_query = Query::select()
+		.columns(["state", "ended_reason"].map(Alias::new))
+		.from(Alias::new("subnodes"))
+		.and_where(Expr::col("id").eq(Expr::value(subnode)))
+		.to_string(PostgresQueryBuilder);
+	let subnode_state = || {
+		sqlx::query_as::<_, (String, Option<String>)>(&subnode_query)
+			.fetch_one(f.store.pool.fixture_driver())
+	};
+	let complete = |run: uuid::Uuid| {
+		let pool = f.store.pool.fixture_driver().clone();
+		async move {
+			sqlx::query(
+				"UPDATE task_executions SET phase = 'COMPLETED', lease_owner = NULL, lease_until = NULL WHERE id = $1",
+			)
+			.bind(run)
+			.execute(&pool)
+			.await
+			.unwrap();
+		}
+	};
+	complete(original).await;
+	aidash_server::generation::provision::reconcile(&f)
+		.await
+		.unwrap();
+	let (_, jobs) = request(
+		&app,
+		&token,
+		"GET",
+		"/api/generation/acme/requests",
+		Value::Null,
+	)
+	.await;
+	assert_eq!(jobs[0]["status"], "ACTIVE", "{jobs}");
+	assert_eq!(subnode_state().await.unwrap(), ("active".into(), None));
+	// The reused Run makes its model calls under the generated agent and
+	// finishes its own Task.
+	let worker = aidash_server::harness::Harness {
+		federation: f.clone(),
+	};
+	for _ in 0..12 {
+		if f.store
+			.run(&TEST_FIXTURE, other)
+			.await
+			.unwrap()
+			.phase()
+			.as_str() == "COMPLETED"
+		{
+			break;
+		}
+		worker.worker_once().await.unwrap();
+	}
+	assert_eq!(
+		f.store
+			.run(&TEST_FIXTURE, other)
+			.await
+			.unwrap()
+			.phase()
+			.as_str(),
+		"COMPLETED"
+	);
+	assert_eq!(
+		f.store
+			.task(&TEST_FIXTURE, second.parse().unwrap())
+			.await
+			.unwrap()
+			.status
+			.as_str(),
+		"COMPLETED"
+	);
+	// Interrupt reconciliation after retirement commits while the creating Run
+	// is still locked. A subsequent pass must find and finish the cleanup.
+	let pool = f.store.pool.fixture_driver();
+	let mut locked_run = pool.begin().await.unwrap();
+	sqlx::query("SELECT id FROM task_executions WHERE id = $1 FOR NO KEY UPDATE")
+		.bind(original)
+		.execute(&mut *locked_run)
+		.await
+		.unwrap();
+	let runtime = f.clone();
+	let sweep =
+		tokio::spawn(
+			async move { aidash_server::generation::provision::reconcile(&runtime).await },
+		);
+	let request_id: uuid::Uuid =
+		serde_json::from_value(generated["generation"]["id"].clone()).unwrap();
+	let committed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		loop {
+			let status: String =
+				sqlx::query_scalar("SELECT status FROM generation_requests WHERE id = $1")
+					.bind(request_id)
+					.fetch_one(pool)
+					.await
+					.unwrap();
+			if status == "COMPLETED" {
+				break;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+		}
+	})
+	.await;
+	sweep.abort();
+	assert!(sweep.await.unwrap_err().is_cancelled());
+	locked_run.rollback().await.unwrap();
+	committed.expect("retirement must commit before cleanup acquires the creator lock");
+	assert_eq!(subnode_state().await.unwrap(), ("active".into(), None));
+	aidash_server::generation::provision::reconcile(&f)
+		.await
+		.unwrap();
+	let (_, jobs) = request(
+		&app,
+		&token,
+		"GET",
+		"/api/generation/acme/requests",
+		Value::Null,
+	)
+	.await;
+	assert_eq!(jobs[0]["status"], "COMPLETED", "{jobs}");
+	assert_eq!(
+		subnode_state().await.unwrap(),
+		("dissolved".into(), Some("creator_agent_removed".into()))
 	);
 	drop(server);
 	cleanup(f, &url, &schema).await;
@@ -776,6 +1002,15 @@ async fn agent_created_tasks_keep_generation_depth_when_requested_by_root(
 	}
 	.unwrap();
 	assert_eq!(origin.len(), 2);
+	// A live generated agent of the same person would take the child itself
+	// (#1012 decision 49), so the parent's agent first reaches the end of its
+	// lifetime: the child then needs a generation of its own, one level deeper.
+	sqlx::query(
+		"UPDATE generation_requests SET expires_at = CLOCK_TIMESTAMP() - INTERVAL '1 second' WHERE tenant = 'acme'",
+	)
+	.execute(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
 	let (status, body) = request(
 		&app,
 		&token,
@@ -1011,7 +1246,9 @@ async fn worker_can_request_nested_generation_without_dropping_parent_authority(
 	let worker = aidash_server::harness::Harness {
 		federation: f.clone(),
 	};
-	tokio::time::timeout(std::time::Duration::from_secs(10), async {
+	// A deadlock never ends, so the limit only needs to outlast slow runners:
+	// the six steps took 6 s on a local machine with the Schedule tools (#557).
+	tokio::time::timeout(std::time::Duration::from_secs(30), async {
 		for _ in 0..6 {
 			worker.worker_once().await.unwrap();
 		}
@@ -1026,6 +1263,9 @@ async fn worker_can_request_nested_generation_without_dropping_parent_authority(
 		Value::Null,
 	)
 	.await;
+	// The worker's nested `task_assign` never gets its own generated agent
+	// back (#1012 decision 49 reuses agents across a person's chains, not
+	// inside the chain that asks), so it generates one level deeper.
 	assert_eq!(jobs.as_array().unwrap().len(), 2, "{jobs}");
 	let child = jobs
 		.as_array()
@@ -1127,7 +1367,7 @@ async fn generation_reads_and_events_respect_denial_and_tenant_boundaries(
 	);
 	let (_, events) = request(&app, &token, "GET", "/api/events", Value::Null).await;
 	assert!(
-		events
+		events["events"]
 			.as_array()
 			.unwrap()
 			.iter()
@@ -1302,12 +1542,20 @@ async fn expiration_cancels_generated_run_before_any_provider_call(
 	cleanup(f, &url, &schema).await;
 }
 
+/// A policy without token limits (#1012 decision 41) reserves nothing for its
+/// agent, so neither the stop's release nor the late settlement of the call
+/// in flight gives tokens back to it; a bounded policy keeps what the call
+/// used.
 #[rstest::rstest]
+#[case::bounded(true, 20)]
+#[case::without_token_limits(false, 0)]
 #[tokio::test]
 async fn stop_commits_during_inflight_inference_and_discards_its_result(
 	#[future(awt)]
 	#[from(provider_5)]
 	fixture: Provider5Fixture,
+	#[case] token_limits: bool,
+	#[case] allocated: i64,
 ) {
 	let (f, url, schema) = fixture.application.runtime.parts();
 	let app = fixture.application.application;
@@ -1318,6 +1566,11 @@ async fn stop_commits_during_inflight_inference_and_discards_its_result(
 	let (_, token, _) = bootstrap(&f, &app, &endpoint).await;
 	let mut spec = definition(&app, &token).await;
 	spec["approval_required"] = json!(false);
+	if !token_limits {
+		let limits = spec["limits"].as_object_mut().unwrap();
+		limits.remove("token_budget");
+		limits.remove("tokens_per_agent");
+	}
 	assert_eq!(
 		request(
 			&app,
@@ -1342,6 +1595,18 @@ async fn stop_commits_during_inflight_inference_and_discards_its_result(
 	aidash_server::generation::provision::reconcile(&f)
 		.await
 		.unwrap();
+	let (_, policies) = request(
+		&app,
+		&token,
+		"GET",
+		"/api/generation/acme/policies",
+		Value::Null,
+	)
+	.await;
+	assert_eq!(
+		policies[0]["allocated_tokens"],
+		if token_limits { 200000 } else { 0 }
+	);
 	let worker = aidash_server::harness::Harness {
 		federation: f.clone(),
 	};
@@ -1396,7 +1661,7 @@ async fn stop_commits_during_inflight_inference_and_discards_its_result(
 	assert_eq!(run.phase().as_str(), "CANCELLED");
 	assert!(
 		f.store
-			.snapshot(&TEST_FIXTURE, run.workspace_id)
+			.snapshot(&TEST_FIXTURE, run.thread_id)
 			.await
 			.unwrap()
 			.artifacts
@@ -1410,7 +1675,7 @@ async fn stop_commits_during_inflight_inference_and_discards_its_result(
 		Value::Null,
 	)
 	.await;
-	assert_eq!(policies[0]["allocated_tokens"], 20);
+	assert_eq!(policies[0]["allocated_tokens"], allocated);
 	drop(server);
 	cleanup(f, &url, &schema).await;
 }
@@ -1548,7 +1813,7 @@ async fn matching_ordinary_agent_is_reused_without_generation_or_quota(
 	let app = fixture.application;
 	let (mut bundle, token, task) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	bundle["policies"][0]["resources"]["kinds"] = json!([
-		"workspace",
+		"thread",
 		"generation_policy",
 		"agent",
 		"model",
@@ -1556,17 +1821,16 @@ async fn matching_ordinary_agent_is_reused_without_generation_or_quota(
 		"run",
 		"memory"
 	]);
-	// Ordinary admission reads the required Source and Decider metadata, and
-	// holds the compaction Decider's Catalog Approval (`decision.invoke`, #540),
-	// without granting permission to execute another task.
+	// Ordinary admission reads the required Source metadata without granting
+	// permission to execute another task.
 	bundle["policies"].as_array_mut().unwrap().push(json!({
 		"id":"required-binding-metadata",
 		"effect":"allow",
 		"subjects":{"any":true},
-		"actions":["registry.read","decision.invoke"],
+		"actions":["registry.read"],
 		"resources":{
-			"kinds":["source","decider"],
-			"ids":["aidash.workspace-observation","aidash.compaction-decider"]
+			"kinds":["source"],
+			"ids":["aidash.workspace-observation"]
 		}
 	}));
 	bundle["policies"].as_array_mut().unwrap().push(json!({"id":"task-owner","effect":"allow","subjects":{"any":true},"actions":["task.read","task.execute","task.delegate"],"resources":{"kinds":["task"]},"condition":{"op":"eq","left":{"source":"resource","path":"/created_by"},"right":{"source":"literal","value":"alice"}}}));
@@ -1806,10 +2070,10 @@ async fn policy_history_constraint_failure_rolls_back_revision_and_preserves_ret
 }
 
 #[rstest::rstest]
-#[tokio::test]
 #[case("max_agents")]
 #[case("max_concurrent")]
 #[case("token_budget")]
+#[tokio::test]
 async fn count_concurrency_and_total_token_limits_are_independent(
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -1997,7 +2261,7 @@ async fn generated_permission_attributes_deny_tools_without_losing_the_pending_c
 			&app,
 			&token,
 			"POST",
-			&format!("/api/runs/{}/control", run.id),
+			&format!("/api/executions/{}/control", run.id),
 			json!({"action":"resume"})
 		)
 		.await
@@ -2066,7 +2330,7 @@ async fn generation_visibility_paginates_and_cannot_override_later_event_ownersh
 			let child = uuid::Uuid::new_v4();
 			let source = Query::select()
 				.expr(Expr::value(child))
-				.column(Alias::new("workspace_id"))
+				.column(Alias::new("thread_id"))
 				.expr(Expr::val("Hidden"))
 				.expr(Expr::val("Fixture"))
 				.expr(Expr::cust("'{}'::jsonb"))
@@ -2085,7 +2349,7 @@ async fn generation_visibility_paginates_and_cannot_override_later_event_ownersh
 					.columns(
 						[
 							"id",
-							"workspace_id",
+							"thread_id",
 							"title",
 							"description",
 							"requirements",
@@ -2107,7 +2371,7 @@ async fn generation_visibility_paginates_and_cannot_override_later_event_ownersh
 				"policy_id",
 				"policy_revision",
 				"task_id",
-				"workspace_id",
+				"thread_id",
 				"credential_id",
 				"root_subject",
 				"subject_chain",
@@ -2122,7 +2386,7 @@ async fn generation_visibility_paginates_and_cannot_override_later_event_ownersh
 				"node",
 				"home_node",
 				"local_task_id",
-				"local_workspace_id",
+				"local_thread_id",
 			];
 			let mut source = Query::select();
 			for field in fields {
@@ -2130,8 +2394,8 @@ async fn generation_visibility_paginates_and_cannot_override_later_event_ownersh
 					"local_task_id" => {
 						source.expr(Expr::value(child));
 					}
-					"local_workspace_id" => {
-						source.column(Alias::new("workspace_id"));
+					"local_thread_id" => {
+						source.column(Alias::new("thread_id"));
 					}
 					"id" => {
 						source.expr(Expr::cust("gen_random_uuid()"));
@@ -2179,16 +2443,16 @@ async fn generation_visibility_paginates_and_cannot_override_later_event_ownersh
 	);
 	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
 	{
-		let query_bind_1 = run.workspace_id;
+		let query_bind_1 = run.thread_id;
 		sqlx::query(
 			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("authorization_workspaces"))
+				.table(reinhardt::query::Alias::new("authorization_threads"))
 				.value_expr(
 					reinhardt::query::Alias::new("owner_subject"),
 					reinhardt::query::Expr::cust("'bob'"),
 				)
 				.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
-					"(workspace_id = ?)".to_owned(),
+					"(thread_id = ?)".to_owned(),
 					vec![reinhardt::query::Expr::value(query_bind_1.to_owned()).into()],
 				))
 				.to_string(reinhardt::query::PostgresQueryBuilder),
@@ -2237,7 +2501,7 @@ async fn generation_visibility_paginates_and_cannot_override_later_event_ownersh
 	f.store
 		.event(
 			&mut tx,
-			Some(job["workspace_id"].as_str().unwrap().parse().unwrap()),
+			Some(job["thread_id"].as_str().unwrap().parse().unwrap()),
 			"generation.changed",
 			json!({"id":job_id}),
 		)
@@ -2246,8 +2510,8 @@ async fn generation_visibility_paginates_and_cannot_override_later_event_ownersh
 	f.store
 		.event(
 			&mut tx,
-			Some(run.workspace_id),
-			"run.updated",
+			Some(run.thread_id),
+			"execution.updated",
 			json!({"run_id":run.id}),
 		)
 		.await
@@ -2263,11 +2527,11 @@ async fn generation_visibility_paginates_and_cannot_override_later_event_ownersh
 	.await;
 	assert_eq!(status, 200, "{events}");
 	assert_eq!(
-		events.as_array().unwrap().len(),
+		events["events"].as_array().unwrap().len(),
 		1,
 		"the preceding generation context must not overwrite the next run's owner"
 	);
-	assert_eq!(events[0]["kind"], "generation.changed");
+	assert_eq!(events["events"][0]["kind"], "generation.changed");
 	cleanup(f, &url, &schema).await;
 }
 
@@ -2413,8 +2677,8 @@ fn provider_4_router() -> upstream_fixtures::RouterFuture {
 
 	let server=reinhardt::test::stub::StubRouter::new()
 .route("/v1/chat/completions", http::Method::POST, reply(|request: reinhardt::Request| {let body = request.json::<Value>().unwrap();async move {
-        let context:Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
-        let child=context["current"]["workspace"]["tasks"].as_array().unwrap().iter().find(|t|t["parent_id"]==context["current"]["task"]["id"]);
+        let context:Value=crate::common::captured_context(&body);
+        let child=context["snapshot"]["thread"]["tasks"].as_array().unwrap().iter().find(|t|t["parent_id"]==context["snapshot"]["task"]["id"]);
         let (name,arguments)=if let Some(child)=child {("task_assign",json!({"task_id":child["id"],"policy_id":"research","reason":"nested specialist"}))}else{("task_create",json!({"title":"Child specialist","description":"Nested generation","requirements":{"capability":"special.research"}}))};
         reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":name,"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":10}})).unwrap()
     }})).into_server_router();
@@ -2634,7 +2898,7 @@ fn provider_7_router(
 	let server=reinhardt::test::stub::StubRouter::new()
 .route("/effect", http::Method::POST, reply(move |_request: reinhardt::Request| {let count=count.clone();async move {count.fetch_add(1,Ordering::SeqCst);reinhardt::Response::ok().with_json(&json!({"saved":true})).unwrap()}}))
 .route("/v1/chat/completions", http::Method::POST, reply(|request: reinhardt::Request| {let body = request.json::<Value>().unwrap();async move {
-            let context:Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let context:Value=crate::common::captured_context(&body);
             let message=if context["history"].as_array().unwrap().iter().any(|e|e["kind"]=="tool") {json!({"role":"assistant","content":"Approved tool completed"})}
             else {json!({"role":"assistant","content":null,"tool_calls":[{"id":"generated-effect","type":"function","function":{"name":"plugin_0","arguments":"{}"}}]})};
             reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":if message.get("tool_calls").is_some(){"tool_calls"}else{"stop"},"message":message}],"usage":{"prompt_tokens":1,"completion_tokens":1}})).unwrap()
@@ -2974,5 +3238,71 @@ async fn deployment_administrators_cannot_read_write_or_control_agent_generation
 	)
 	.await;
 	assert_eq!(status, 403, "{response}");
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn generated_agent_budget_includes_the_models_full_output_limit(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let mut spec = definition(&app, &token).await;
+	spec["approval_required"] = json!(false);
+	spec["limits"]["token_budget"] = json!(2_000_000);
+	let (status, body) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/generation/acme/policies/research",
+		json!({"expected_revision":0,"spec":spec}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let model = json!({
+		"id":"large-output-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Large output model"},"description":{"en":"Budget fixture"},
+		"capabilities":[],"languages":["en"],"tags":[],"skills":[],
+		"schema":{"type":"object"},
+		"config":{"provider":"openai_compatible","model_id":"google/gemini-3.8-flash",
+			"endpoint":"https://openrouter.ai/api/v1","context_window":1048576,"max_output_tokens":65536,
+			"modalities":["text"],"cost":{}}
+	});
+	let (status, body) = request(&app, &token, "POST", "/api/registry", model).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/authorization/acme/catalog",
+		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"large-output-model","version":"1.0.0"},"expected_revision":0,"enabled":true}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	spec["template"]["config"]["model"] = json!({"id":"large-output-model","version":"1.0.0"});
+	spec["limits"]["tokens_per_agent"] = json!(1_114_111);
+	let (status, _) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/generation/acme/policies/research",
+		json!({"expected_revision":1,"spec":spec}),
+	)
+	.await;
+	assert_ne!(status, 200);
+	spec["limits"]["tokens_per_agent"] = json!(1_114_112);
+	let (status, body) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/generation/acme/policies/research",
+		json!({"expected_revision":1,"spec":spec}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
 	cleanup(f, &url, &schema).await;
 }

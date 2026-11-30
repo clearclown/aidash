@@ -83,6 +83,7 @@ impl World {
 				key: self.key.clone(),
 				index: 0,
 				replay_safe: true,
+				tool_call: None,
 			}),
 		}
 	}
@@ -142,7 +143,7 @@ impl World {
 				&run,
 				self.worker,
 				"task_delegate: task.delegate was denied",
-				"run.authorization_blocked",
+				"execution.authorization_blocked",
 				Some(refusal),
 			)
 			.await
@@ -177,7 +178,7 @@ impl World {
 		let mut tx = self.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 		let declined = self
 			.store
-			.decline_call_in(&mut tx, self.id, call, by)
+			.decline_call_in(&mut tx, self.id, call, by, false)
 			.await?;
 		assert_eq!(declined.call.tool, "task_delegate");
 		tx.commit().await.unwrap();
@@ -221,7 +222,7 @@ async fn a_pause_records_its_call_only_when_the_call_certainly_did_not_run(
 	assert!(
 		w.events()
 			.await
-			.contains(&"run.authorization_blocked".to_owned())
+			.contains(&"execution.authorization_blocked".to_owned())
 	);
 }
 
@@ -233,7 +234,7 @@ async fn a_plain_pause_by_a_person_is_not_declinable(
 ) {
 	let w = world(database.await, run).await;
 	// A person paused the Run first; the worker's later refusal does not record a call.
-	sqlx::query("UPDATE runs SET control = 'PAUSED' WHERE id = $1")
+	sqlx::query("UPDATE task_executions SET control = 'PAUSED' WHERE id = $1")
 		.bind(w.id)
 		.execute(w.store.pool.fixture_driver())
 		.await
@@ -268,7 +269,7 @@ async fn declining_completes_the_call_with_the_fixed_sentence_and_resumes_the_ru
 	let events = w.events().await;
 	assert!(!events.contains(&"tool.started".to_owned()) || row == "refused");
 	assert!(events.contains(&"tool.completed".to_owned()));
-	assert!(events.contains(&"run.call_declined".to_owned()));
+	assert!(events.contains(&"execution.call_declined".to_owned()));
 	// The Run went on; the pause is forgotten and the decision is kept for the worker.
 	let run = w.run().await;
 	assert_eq!(run.control, crate::domain::RunControl::Active);
@@ -279,7 +280,7 @@ async fn declining_completes_the_call_with_the_fixed_sentence_and_resumes_the_ru
 		json!([{"key": w.key, "kind": "policy"}])
 	);
 	let event: Value = sqlx::query_scalar(
-		"SELECT data FROM events WHERE kind = 'run.call_declined' AND data->>'run_id' = $1",
+		"SELECT data FROM events WHERE kind = 'execution.call_declined' AND data->>'run_id' = $1",
 	)
 	.bind(w.id.to_string())
 	.fetch_one(w.store.pool.fixture_driver())
@@ -290,6 +291,73 @@ async fn declining_completes_the_call_with_the_fixed_sentence_and_resumes_the_ru
 	assert_eq!(event["kind"], "policy");
 	// Never the action.
 	assert!(!event.to_string().contains("task.delegate"), "{event}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn decline_records_the_call_from_the_filtered_response(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let w = world(database.await, run).await;
+	// The worker's cursor indexes the catch-up list, after the first call is filtered out.
+	let calls = json!([
+		{"id":"discarded", "name":"unadvertised", "arguments":{"wrong":true}},
+		{"id":"kept", "name":"task_delegate", "arguments":{"task_id":"correct"}}
+	]);
+	sqlx::query(
+		"UPDATE task_executions SET pending = jsonb_set(pending, '{data,response,tool_calls}', $1) WHERE id = $2",
+	)
+	.bind(calls)
+	.bind(w.id)
+	.execute(w.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let mut refusal = w.refusal(RefusalCheck::Policy, true);
+	refusal.call.as_mut().unwrap().tool_call = Some(aidash_domain::tool::RefusedToolCall {
+		name: "task_delegate".into(),
+		arguments: json!({"task_id":"correct"}),
+	});
+	w.pause(&refusal).await;
+	let event: Value = sqlx::query_scalar(
+		"SELECT data FROM events WHERE kind = 'execution.authorization_blocked' AND data->>'run_id' = $1",
+	)
+	.bind(w.id.to_string())
+	.fetch_one(w.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!(event.get("call").is_none(), "{event}");
+	assert!(!event.to_string().contains("correct"), "{event}");
+	w.decline(&w.key, "alice").await.unwrap();
+	let (tool, input): (String, Value) =
+		sqlx::query_as("SELECT tool, input FROM invocations WHERE idempotency_key = $1")
+			.bind(&w.key)
+			.fetch_one(w.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(tool, "task_delegate");
+	assert_eq!(input, json!({"task_id":"correct"}));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_legacy_pause_does_not_journal_a_different_tool(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let w = world(database.await, run).await;
+	let mut refusal = w.refusal(RefusalCheck::Policy, true);
+	refusal.tool = "workspace_read".into();
+	w.pause(&refusal).await;
+	let mut tx = w.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let result = w
+		.store
+		.decline_call_in(&mut tx, w.id, &w.key, "alice", false)
+		.await;
+	assert!(matches!(result, Err(Error::Conflict(_))));
+	drop(tx);
+	assert!(w.row().await.is_none());
+	assert_eq!(w.run().await.control, crate::domain::RunControl::Paused);
 }
 
 #[rstest]
@@ -326,7 +394,7 @@ async fn a_receiver_records_that_the_home_declined_without_naming_anyone(
 		.await;
 	w.decline(&w.key, "home").await.unwrap();
 	let event: Value = sqlx::query_scalar(
-		"SELECT data FROM events WHERE kind = 'run.call_declined' AND data->>'run_id' = $1",
+		"SELECT data FROM events WHERE kind = 'execution.call_declined' AND data->>'run_id' = $1",
 	)
 	.bind(w.id.to_string())
 	.fetch_one(w.store.pool.fixture_driver())
@@ -346,7 +414,7 @@ async fn declining_keeps_what_resuming_changed_in_the_pending_state(
 	w.pause(&w.refusal(RefusalCheck::Policy, true)).await;
 	// A pause that also carries a context reason: resuming clears it and opens a new decision.
 	sqlx::query(
-		"UPDATE runs SET pending = jsonb_set(pending, '{recovery,context_reason}', \
+		"UPDATE task_executions SET pending = jsonb_set(pending, '{recovery,context_reason}', \
 		 '\"output_truncated\"'::jsonb, true) WHERE id = $1",
 	)
 	.bind(w.id)
@@ -361,4 +429,87 @@ async fn declining_keeps_what_resuming_changed_in_the_pending_state(
 		recovery["declined_calls"],
 		json!([{"key": w.key, "kind": "policy"}])
 	);
+}
+
+#[rstest]
+#[case::same_refusal("task_delegate", RefusalCheck::Policy, true)]
+#[case::same_kind_different_check("task_delegate", RefusalCheck::CallUnapprovedDeny, true)]
+#[case::different_tool("other_tool", RefusalCheck::Policy, false)]
+#[case::different_kind("task_delegate", RefusalCheck::Catalog, false)]
+#[tokio::test]
+async fn standing_decline_only_answers_matching_later_refusals(
+	#[future] database: DatabaseFixture,
+	run: Record,
+	#[case] tool: &str,
+	#[case] check: RefusalCheck,
+	#[case] matches: bool,
+) {
+	let mut w = world(database.await, run).await;
+	w.pause(&w.refusal(RefusalCheck::Policy, true)).await;
+	let mut tx = w.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	w.store
+		.decline_call_in(&mut tx, w.id, &w.key, "alice", true)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	// The model has produced a new response, with a distinct invocation key.
+	let current = w.run().await;
+	let mut recovery = current.recovery;
+	recovery.declined_calls.clear();
+	let state = RunState::ToolCall(Box::new(ToolCallState {
+		response: ModelResponse {
+			tool_calls: vec![ToolCall {
+				id: "later".into(),
+				name: tool.into(),
+				arguments: json!({}),
+			}],
+			..Default::default()
+		},
+		response_epoch: EPOCH + 1,
+		..Default::default()
+	}));
+	w.key = format!("{}:{}:0", w.id, EPOCH + 1);
+	let mut fixture_tx = w.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SELECT set_config('aidash.input_ledger_worker', 'true', true)")
+		.execute(&mut *fixture_tx)
+		.await
+		.unwrap();
+	sqlx::query("UPDATE task_executions SET pending = $1, lease_owner = $2, lease_until = $3, ledger_worker_ready = true WHERE id = $4")
+		.bind(run_fixtures::pending(state, recovery))
+		.bind(w.worker)
+		.bind(Utc::now() + Duration::minutes(1))
+		.bind(w.id)
+		.execute(&mut *fixture_tx)
+		.await
+		.unwrap();
+	fixture_tx.commit().await.unwrap();
+	let mut refusal = w.refusal(check, true);
+	refusal.tool = tool.into();
+	w.pause(&refusal).await;
+	let run = w.run().await;
+	if matches {
+		assert_eq!(run.control, aidash_domain::RunControl::Active);
+		assert_eq!(
+			w.row().await,
+			Some((
+				"COMPLETED".into(),
+				Some(json!({"error":RefusalKind::Policy.declined_sentence()}))
+			))
+		);
+		let event: Value = sqlx::query_scalar(
+			"SELECT data FROM events WHERE data->>'run_id' = $1 AND data->>'standing_decline' = 'true'",
+		)
+		.bind(w.id.to_string())
+		.fetch_one(w.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		assert_eq!(event["tool"], tool);
+		assert_eq!(event["call"], w.key);
+		assert_eq!(event["by"], "alice");
+	} else {
+		assert_eq!(run.control, aidash_domain::RunControl::Paused);
+		assert!(w.row().await.is_none());
+		assert_eq!(w.recovery().await["paused_call"]["tool"], tool);
+	}
 }

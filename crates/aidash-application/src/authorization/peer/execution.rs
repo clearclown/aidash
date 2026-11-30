@@ -1,12 +1,23 @@
 //! Pinned dependency checks are shared by HTTP preflight, admission and worker refresh.
 use crate::{Error, Result, ports::authorization::peer::PeerInspectionScope};
 use aidash_domain::{
-	federation::execution::{Definition, Inspection, admission::InspectInput},
+	federation::{
+		execution::{
+			Definition, Inspection, PublicTool, ReceiverRefusal, Refusal, ToolListSide,
+			admission::InspectInput,
+		},
+		tool_lists::ToolList,
+	},
 	policy::SubjectKind,
-	registry::{EntityRef, Entry, rules::digest},
+	registry::{
+		AgentConfig, EntityRef, Entry,
+		bindings::{BindingOrigin, BindingSnapshot},
+		rules::digest,
+	},
+	tool::{ToolReach, builtin_reach},
 };
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 async fn definition(
 	access: &mut dyn PeerInspectionScope,
 	reference: &EntityRef,
@@ -21,7 +32,9 @@ async fn definition(
 		access.closure_entry(reference, action, users).await
 	}
 	.map_err(|error| match error {
-		Error::Forbidden => Error::RemoteExecutionRefused(
+		// A definition this Node lacks is refused like an unapproved one, so a peer
+		// cannot tell the two apart (#813 keeps `NotFound` for local callers only).
+		Error::Forbidden | Error::NotFound(_) => Error::RemoteExecutionRefused(
 			aidash_domain::federation::execution::Refusal::CatalogApproval,
 		),
 		Error::AuthorityRefused(_) => {
@@ -134,18 +147,30 @@ async fn inspect_in(
 		pinned.binding_snapshot.validate()?;
 		pinned.binding_snapshot.clone()
 	} else {
-		access.bindings(&entry).await?
-	};
-	if pinned.is_none() {
-		// A new inspection starts a Run here: the executing Node requires the
-		// Agent's compaction Decider to hold its Catalog Approval (#540).
-		for binding in crate::authorization::execution::compaction::bound(&snapshot) {
-			let current = access
-				.entry(&binding.identity.local(), aidash_domain::decision::INVOKE)
-				.await;
-			crate::authorization::execution::compaction::require(binding, current)?;
+		match access.bindings(&entry).await {
+			Ok(snapshot) => snapshot,
+			Err(Error::RemoteExecutionRefused(Refusal::ReceiverRefused(reason))) => {
+				return Err(record_binding_refusal(access, &resource, reason).await?);
+			}
+			Err(
+				error @ (Error::Invalid(_)
+				| Error::Conflict(_)
+				| Error::Domain(
+					aidash_domain::Error::Invalid(_) | aidash_domain::Error::Conflict(_),
+				)
+				| Error::Json(_)),
+			) => {
+				tracing::warn!(%error, "remote Agent configuration refused");
+				return Err(record_binding_refusal(
+					access,
+					&resource,
+					ReceiverRefusal::BindingInvalid,
+				)
+				.await?);
+			}
+			Err(error) => return Err(error),
 		}
-	}
+	};
 	if !snapshot.remote
 		|| snapshot.agent.registry_deployment != access.node_id()
 		|| snapshot.agent.local() != input.agent
@@ -154,6 +179,12 @@ async fn inspect_in(
 			aidash_domain::federation::execution::Refusal::ExecutorMismatch,
 		));
 	}
+	let pinned_agent = aidash_domain::registry::AgentConfig::from_snapshot(&snapshot)?;
+	aidash_domain::registry::execution_contract(
+		pinned_agent.projection_version,
+		pinned_agent.harness_contract,
+	)
+	.map_err(Error::ProjectionRetired)?;
 	// A delegated agent's own dependencies are restricted to that agent.
 	let delegated = snapshot.delegated_users()?;
 	for pinned in &snapshot.definitions {
@@ -161,23 +192,6 @@ async fn inspect_in(
 			return Err(Error::RemoteExecutionRefused(
 				aidash_domain::federation::execution::Refusal::ExecutorMismatch,
 			));
-		}
-		if aidash_domain::registry::bindings::defaults::is_compaction_decider(&pinned.definition) {
-			access
-				.require(&access.entry_resource(&pinned.definition), "registry.read")
-				.await?;
-			// Retain the exact immutable definition; compaction's own dispatch
-			// checks current Catalog Approval before sending any state.
-			definitions.insert(
-				(pinned.identity.id.clone(), pinned.identity.version.clone()),
-				Definition {
-					entry: pinned.identity.local(),
-					kind: pinned.definition.kind.clone(),
-					digest: pinned.digest.clone(),
-					metadata: pinned.definition.clone(),
-				},
-			);
-			continue;
 		}
 		let action = match pinned.definition.kind.as_str() {
 			"agent" => "agent.execute",
@@ -213,16 +227,27 @@ async fn inspect_in(
 			));
 		}
 	}
-	if let Some(decider) = &input.decider {
-		definition(
-			access,
-			decider,
-			"decider",
-			"decision.invoke",
-			&[],
-			&mut definitions,
-		)
-		.await?;
+	if let Some(request) = &input.tool_request {
+		let lists = access.federation_tool_lists(node).await?;
+		let required = required_binding_tools(&snapshot)?;
+		if let Some(tool) = required
+			.iter()
+			.find(|tool| snapshot.operation(tool).is_err())
+		{
+			tracing::warn!(%tool, "remote Agent lacks a required tool Binding");
+			let error =
+				record_binding_refusal(access, &resource, ReceiverRefusal::BindingInvalid).await?;
+			return Err(if lists.is_none() {
+				Error::RemoteExecutionRefused(Refusal::Policy)
+			} else {
+				error
+			});
+		}
+		if let Some((allowance, block)) = lists
+			&& let Some(reason) = missing_binding_tool(required, request, &allowance, &block)
+		{
+			return Err(record_binding_refusal(access, &resource, reason).await?);
+		}
 	}
 	let source_subject = access.context()["source_subject"].clone();
 	Ok(Inspection {
@@ -236,8 +261,70 @@ async fn inspect_in(
 		agent: entry,
 		definitions: definitions.into_values().collect(),
 		semantic_memory: aidash_domain::semantic::remote::VERSION,
-		decider: input.decider.clone(),
 	})
+}
+
+async fn record_binding_refusal(
+	access: &mut dyn PeerInspectionScope,
+	resource: &aidash_domain::policy::Resource,
+	reason: ReceiverRefusal,
+) -> Result<Error> {
+	tracing::warn!(receiver = %access.receiver_address(), ?reason, "remote Agent binding refused");
+	access
+		.record_binding_refusal(resource, reason.code())
+		.await?;
+	Ok(Error::RemoteExecutionRefused(Refusal::ReceiverRefused(
+		reason,
+	)))
+}
+
+fn required_binding_tools(snapshot: &BindingSnapshot) -> Result<BTreeSet<&str>> {
+	let config = AgentConfig::from_snapshot(snapshot)?;
+	let mut required: BTreeSet<_> = snapshot
+		.bindings
+		.iter()
+		.filter(|binding| {
+			binding.definition.kind == "tool"
+				&& matches!(
+					binding.origin,
+					BindingOrigin::Required | BindingOrigin::SkillSupport
+				)
+		})
+		.filter_map(|binding| binding.identity.id.strip_prefix("aidash."))
+		.collect();
+	if !config.reference_attachments.is_empty() {
+		required.insert("file_read");
+	}
+	if config.core_capabilities.skills || !config.skills.is_empty() {
+		required.extend(config.exposure_policy().skill_support_tools());
+	}
+	Ok(required)
+}
+
+/// Required bindings cannot enter a Run that cannot use them. Ordinary optional tools
+/// stay candidates for a per-call ask. A Block is equivalent to absence from the Allowance.
+fn missing_binding_tool(
+	required: BTreeSet<&str>,
+	request: &ToolList,
+	allowance: &ToolList,
+	block: &ToolList,
+) -> Option<ReceiverRefusal> {
+	for operation in required {
+		if builtin_reach(operation).is_none_or(|reach| reach == ToolReach::Run) {
+			continue;
+		}
+		let side = if !request.matches(operation) {
+			ToolListSide::Home
+		} else if !allowance.matches(operation) || block.matches(operation) {
+			ToolListSide::Receiver
+		} else {
+			continue;
+		};
+		if let Some(tool) = PublicTool::new(operation) {
+			return Some(ReceiverRefusal::RequiredToolNotListed { tool, side });
+		}
+	}
+	None
 }
 
 pub async fn inspect(

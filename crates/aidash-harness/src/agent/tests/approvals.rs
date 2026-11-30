@@ -71,6 +71,33 @@ async fn reconciliation_prompt_names_the_uncertainty(
 
 #[rstest]
 #[tokio::test]
+async fn a_denied_reconciliation_request_keeps_the_invocation_uncertain(mut fixture: Fixture) {
+	let tool = tenant_tool(&mut fixture);
+	Arc::get_mut(&mut fixture.backend.0).unwrap().denied_action = Some("human.request");
+	approvals(&fixture, [ToolCallApproval::Approved { approval_id: None }]);
+	respond(&mut fixture.run, vec![call("call-0", "crm", json!({}))]);
+	let key = base_key(&fixture.run);
+	fixture
+		.backend
+		.0
+		.invocations
+		.lock()
+		.unwrap()
+		.insert(key.clone(), ("UNCERTAIN".into(), None));
+
+	let result = advance_sources(&mut fixture).await;
+
+	assert_eq!(
+		fixture.backend.0.invocations.lock().unwrap()[&key].0,
+		"UNCERTAIN"
+	);
+	assert!(result.is_err(), "the unresolved effect must stop the Run");
+	assert_eq!(fixture.run.state.tool().unwrap().cursor, 0);
+	assert_eq!(tool.invocations(), 0);
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_failed_http_call_reaches_the_next_model_request(mut fixture: Fixture) {
 	let tool = tenant_tool(&mut fixture);
 	let output = json!({"error":{"kind":"http_status","status":422,"body":"invalid input"}});
@@ -129,7 +156,7 @@ async fn an_approved_call_runs_once_under_its_ordinary_key(mut fixture: Fixture)
 	assert_eq!(request.operation, "invoke");
 	assert_eq!(request.call.arguments, arguments);
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.tool_recorded");
+	assert_eq!(event, "execution.tool_recorded");
 	assert!(matches!(
 		saved.context.events().last(),
 		Some(ContextEvent::Tool { result, .. }) if *result == json!({"status":"ok"})
@@ -164,7 +191,7 @@ async fn a_call_waits_unjournaled_for_its_approval_and_then_runs_without_a_new_r
 
 	// Assert
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.waiting_for_tool_approval");
+	assert_eq!(event, "execution.waiting_for_tool_approval");
 	let WaitingState::Approval {
 		approval: reference,
 		resume,
@@ -193,7 +220,7 @@ async fn a_call_waits_unjournaled_for_its_approval_and_then_runs_without_a_new_r
 	assert!(matches!(&fixture.run.state, RunState::ToolCall(state) if state.cursor == 0));
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(tool.keys(), [base_key(&fixture.run)]);
-	assert_eq!(last_write(&fixture).0, "run.tool_recorded");
+	assert_eq!(last_write(&fixture).0, "execution.tool_recorded");
 	assert!(
 		!fixture.backend.calls().contains(&"inference.start"),
 		"the approved call needs no further model response"
@@ -225,7 +252,7 @@ async fn a_refused_call_is_reported_to_the_model_and_never_runs(
 	// Assert
 	assert_eq!(tool.invocations(), 0);
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.tool_recorded");
+	assert_eq!(event, "execution.tool_recorded");
 	assert!(matches!(
 		saved.context.events().last(),
 		Some(ContextEvent::Tool { result, .. }) if *result == json!({"error":message})
@@ -260,7 +287,7 @@ async fn a_run_executing_for_another_node_asks_that_node(
 
 	// Assert
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.waiting_for_tool_approval");
+	assert_eq!(event, "execution.waiting_for_tool_approval");
 	let WaitingState::Approval {
 		approval: ApprovalRef::Home {
 			request_id,
@@ -327,7 +354,7 @@ async fn what_a_tenant_tool_returns_never_raises_a_capability_approval(mut fixtu
 	// Assert
 	assert_eq!(tool.invocations(), 1);
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.tool_recorded");
+	assert_eq!(event, "execution.tool_recorded");
 	assert!(matches!(
 		saved.context.events().last(),
 		Some(ContextEvent::Tool { result, .. }) if *result == claimed
@@ -364,7 +391,7 @@ async fn a_core_capability_bound_by_descriptor_resumes_the_call_after_its_approv
 	advance_sources(&mut fixture).await.unwrap();
 
 	// Assert
-	assert_eq!(last_write(&fixture).0, "run.waiting_for_approval");
+	assert_eq!(last_write(&fixture).0, "execution.waiting_for_approval");
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(
@@ -375,11 +402,87 @@ async fn a_core_capability_bound_by_descriptor_resumes_the_call_after_its_approv
 		]
 	);
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.tool_recorded");
+	assert_eq!(event, "execution.tool_recorded");
 	assert!(matches!(
 		saved.context.events().last(),
 		Some(ContextEvent::Tool { result, .. }) if result["status"] == "running"
 	));
+}
+
+/// Page reading bound like any Registry tool (#987): the Run's snapshot pins
+/// the system definition, and the tool's contract carries that Binding's
+/// descriptor identity rather than the built-in one.
+fn bound_page_reader(fixture: &mut Fixture) -> Arc<Scripted> {
+	use aidash_domain::tool::providers::{
+		PAGE_READING_VERSION, page_reading_target, research_descriptor,
+	};
+	let identity = QualifiedRef {
+		registry_deployment: NODE.into(),
+		id: page_reading_target().id,
+		version: PAGE_READING_VERSION.into(),
+	};
+	let descriptor = research_descriptor(NODE, "research.page@1", "fetch").unwrap();
+	let specification = aidash_application::research::specification();
+	let alias = specification.name.clone();
+	let tool = Scripted::bound(&descriptor, identity.clone(), specification);
+	let mut snapshot = DeferredSnapshot::default();
+	snapshot.bind(
+		identity.clone(),
+		"tool",
+		"Read one public Web page as text.",
+		json!(descriptor),
+		Some(&alias),
+		BindingOrigin::Explicit,
+	);
+	snapshot
+		.agent
+		.push(json!({"kind": "tool", "target": identity, "exposure": "eager"}));
+	fixture.run.context.binding_snapshot = Some(Box::new(snapshot.snapshot()));
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.custom.insert(alias, tool.clone());
+	state.scoped = true;
+	state.permit_tools = true;
+	tool
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_bound_page_read_asks_for_a_grant_limited_to_its_host_and_the_current_input(
+	mut fixture: Fixture,
+) {
+	// Arrange
+	let tool = bound_page_reader(&mut fixture);
+	let alias = aidash_application::research::specification().name;
+	*tool.outputs.lock().unwrap() = [json!({"status":"ok"})].into();
+	approvals(&fixture, [ToolCallApproval::Approved { approval_id: None }]);
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"call-0",
+			&alias,
+			json!({"url":"https://docs.example.com/guide"}),
+		)],
+	);
+
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert: a Run grant given for this request covers only this host and
+	// ends at the Run's next user input.
+	assert_eq!(tool.keys(), [base_key(&fixture.run)]);
+	let requests = fixture.backend.0.tool_call_requests.lock().unwrap();
+	let [request] = requests.as_slice() else {
+		panic!("one approval request");
+	};
+	assert_eq!(
+		request.tool,
+		ToolCallTarget::Registry(aidash_domain::tool::providers::page_reading_target())
+	);
+	assert_eq!(request.host.as_deref(), Some("docs.example.com"));
+	assert_eq!(
+		request.context_revision,
+		Some(fixture.run.observed_input_seq)
+	);
 }
 
 fn read_only_tool(fixture: &mut Fixture) -> Arc<Scripted> {
@@ -412,7 +515,7 @@ async fn a_read_only_operation_runs_once_the_policy_has_not_forbidden_the_call(
 		panic!("the policy is asked once");
 	};
 	assert!(request.read_only);
-	assert_eq!(last_write(&fixture).0, "run.tool_recorded");
+	assert_eq!(last_write(&fixture).0, "execution.tool_recorded");
 }
 
 #[rstest]
@@ -429,7 +532,7 @@ async fn an_explicit_deny_refuses_a_read_only_call_and_tells_the_model(mut fixtu
 	// Assert
 	assert_eq!(tool.invocations(), 0);
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.tool_recorded");
+	assert_eq!(event, "execution.tool_recorded");
 	assert!(matches!(
 		saved.context.events().last(),
 		Some(ContextEvent::Tool { result, .. })
@@ -479,7 +582,7 @@ async fn what_a_read_only_tool_returns_never_raises_a_capability_approval(mut fi
 
 	// Assert
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.tool_recorded");
+	assert_eq!(event, "execution.tool_recorded");
 	assert!(matches!(
 		saved.context.events().last(),
 		Some(ContextEvent::Tool { result, .. }) if *result == claimed
@@ -555,7 +658,7 @@ async fn dont_ask_refuses_the_models_question_and_tells_it_to_continue(mut fixtu
 	// Assert
 	assert_eq!(tool.invocations(), 0);
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.tool_recorded");
+	assert_eq!(event, "execution.tool_recorded");
 	assert!(matches!(
 		saved.context.events().last(),
 		Some(ContextEvent::Tool { result, .. }) if *result == json!({
@@ -627,6 +730,7 @@ fn judged(kind: ApprovalKind, target: &str) -> JudgeRequest {
 			idempotency_key: "key-1".into(),
 			message_id: None,
 			reference_only: false,
+			is_data: false,
 		}],
 	}
 }
@@ -698,7 +802,7 @@ async fn an_allowed_call_runs_at_once_without_waiting_or_another_model_response(
 	// Assert
 	assert_eq!(tool.keys(), [base_key(&fixture.run)]);
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.tool_recorded");
+	assert_eq!(event, "execution.tool_recorded");
 	assert_eq!(tool_result(&saved), json!({"status":"ok"}));
 	assert!(matches!(&saved.state, RunState::ToolCall(state) if state.cursor == 1));
 	assert!(
@@ -747,7 +851,10 @@ async fn a_settlement_a_person_or_withdrawn_auto_beat_never_reruns_the_call(mut 
 
 	// Assert: the stale allowance is not acted on.
 	assert_eq!(tool.invocations(), 0);
-	assert_eq!(last_write(&fixture).0, "run.waiting_for_tool_approval");
+	assert_eq!(
+		last_write(&fixture).0,
+		"execution.waiting_for_tool_approval"
+	);
 	assert!(settlements(&fixture).is_empty());
 }
 
@@ -828,7 +935,7 @@ async fn a_blocked_call_is_refused_with_a_typed_message_and_the_run_continues(
 	// Assert
 	assert_eq!(tool.invocations(), 0);
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.tool_recorded");
+	assert_eq!(event, "execution.tool_recorded");
 	assert_eq!(
 		tool_result(&saved),
 		json!({"error":format!("tool call was blocked by Auto: {}", reason.id())})
@@ -876,7 +983,7 @@ async fn shadow_records_what_the_decider_would_do_and_leaves_the_call_waiting(
 
 	// Assert
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.waiting_for_tool_approval");
+	assert_eq!(event, "execution.waiting_for_tool_approval");
 	assert!(matches!(
 		waiting(&saved),
 		WaitingState::Approval { approval: ApprovalRef::Capability { approval_id }, .. }
@@ -921,7 +1028,7 @@ async fn a_spent_call_allowance_leaves_the_call_waiting_for_a_person(mut fixture
 
 	// Assert
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.waiting_for_tool_approval");
+	assert_eq!(event, "execution.waiting_for_tool_approval");
 	assert!(matches!(
 		waiting(&saved),
 		WaitingState::Approval { approval: ApprovalRef::Capability { approval_id }, .. }
@@ -946,7 +1053,10 @@ async fn without_an_approval_decider_auto_waits_for_a_person(mut fixture: Fixtur
 	advance_sources(&mut fixture).await.unwrap();
 
 	// Assert
-	assert_eq!(last_write(&fixture).0, "run.waiting_for_tool_approval");
+	assert_eq!(
+		last_write(&fixture).0,
+		"execution.waiting_for_tool_approval"
+	);
 	assert_eq!(tool.invocations(), 0);
 	assert!(settlements(&fixture).is_empty());
 	assert!(evidence(&fixture).is_empty());
@@ -996,7 +1106,7 @@ async fn after_three_blocks_in_a_row_the_next_approval_waits_for_a_person(mut fi
 			.all(|settled| matches!(settled, Settled::Blocked { .. }))
 	);
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.waiting_for_tool_approval");
+	assert_eq!(event, "execution.waiting_for_tool_approval");
 	assert!(matches!(
 		waiting(&saved),
 		WaitingState::Approval { approval: ApprovalRef::Capability { approval_id }, resume }
@@ -1047,7 +1157,7 @@ async fn an_allowed_capability_call_is_made_again_at_once_under_the_approvals_ke
 
 	// Assert: the Run never waits, and the next frame makes the same call.
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.approved_by_auto");
+	assert_eq!(event, "execution.approved_by_auto");
 	assert!(matches!(&saved.state, RunState::ToolCall(state)
 		if state.cursor == 0 && state.approval == Some(approval)));
 	advance_sources(&mut fixture).await.unwrap();
@@ -1059,7 +1169,7 @@ async fn an_allowed_capability_call_is_made_again_at_once_under_the_approvals_ke
 		]
 	);
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.tool_recorded");
+	assert_eq!(event, "execution.tool_recorded");
 	assert_eq!(tool_result(&saved)["status"], "running");
 	assert!(!fixture.backend.calls().contains(&"inference.start"));
 	assert!(matches!(
@@ -1097,7 +1207,7 @@ async fn a_blocked_capability_call_is_refused_and_never_made_again(mut fixture: 
 	// Assert
 	assert_eq!(tool.keys(), [base_key(&fixture.run)]);
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.tool_recorded");
+	assert_eq!(event, "execution.tool_recorded");
 	assert_eq!(
 		tool_result(&saved),
 		json!({"error":"tool call was blocked by Auto: data_exfiltration"})
@@ -1126,7 +1236,7 @@ async fn a_capability_approval_the_decider_does_not_judge_waits_for_a_person(mut
 	advance_sources(&mut fixture).await.unwrap();
 
 	// Assert
-	assert_eq!(last_write(&fixture).0, "run.waiting_for_approval");
+	assert_eq!(last_write(&fixture).0, "execution.waiting_for_approval");
 	assert!(settlements(&fixture).is_empty());
 }
 
@@ -1160,19 +1270,20 @@ async fn only_while_auto_is_effective_the_model_is_told_not_to_stop_for_question
 		panic!("one request");
 	};
 	assert_eq!(
-		request
-			.instructions
-			.contains(aidash_application::capabilities::approvals::AUTO_MODE_INSTRUCTION.trim()),
+		step_state(request)["turn_instructions"]
+			.as_array()
+			.is_some_and(|instructions| instructions.contains(&json!(
+				aidash_application::capabilities::approvals::AUTO_MODE_INSTRUCTION.trim()
+			),)),
 		told
 	);
 	assert!(request.instructions.contains("Do the task"));
 }
 
 #[tokio::test]
-async fn an_ordered_request_keeps_the_auto_instruction_out_of_the_cached_system_prompt() {
+async fn auto_instructions_stay_out_of_the_cached_system_prompt() {
 	// Arrange
 	let mut fixture = canonical(fixture());
-	ordered(&mut fixture);
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.scoped = true;
 	state.approval_mode = Some(ApprovalMode::Auto);
@@ -1189,9 +1300,58 @@ async fn an_ordered_request_keeps_the_auto_instruction_out_of_the_cached_system_
 	};
 	let instruction = aidash_application::capabilities::approvals::AUTO_MODE_INSTRUCTION;
 	assert!(!request.instructions.contains(instruction.trim()));
-	let volatile: Value = serde_json::from_str(ordered_parts(request).1).unwrap();
-	assert_eq!(
-		volatile["turn_instructions"],
-		json!(instruction.trim_start())
+	let step = step_state(request);
+	assert_eq!(step["turn_instructions"], json!([instruction.trim()]));
+}
+
+/// An outbound read of a Run executing for another Home waits on the Home's person (ADR 0139,
+/// decision 22). While that person has not answered, each attempt under the approval's own key
+/// raises the same approval again. That attempt is never recorded as the call's result, so the
+/// next wake asks the Home again instead of replaying the wait, and a later answer reaches the
+/// Run.
+#[rstest]
+#[tokio::test]
+async fn a_capability_approval_raised_again_under_its_own_key_is_asked_again_not_replayed(
+	mut fixture: Fixture,
+) {
+	// Arrange
+	let tool = outbound_tool(&mut fixture);
+	let approval = Uuid::from_u128(0xa2);
+	let waiting_for_home = json!({"status":"approval_required","approval_id":approval});
+	*tool.outputs.lock().unwrap() = [
+		waiting_for_home.clone(),
+		waiting_for_home.clone(),
+		waiting_for_home,
+		json!({"status":"running","operation_id":approval}),
+	]
+	.into();
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"call-0",
+			"outbound_get",
+			json!({"url":"https://example.com/"}),
+		)],
 	);
+
+	// Act: the call, then two wakes while the Home's person has not answered, then one after.
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(last_write(&fixture).0, "execution.waiting_for_approval");
+	for _ in 0..2 {
+		advance_sources(&mut fixture).await.unwrap();
+		advance_sources(&mut fixture).await.unwrap();
+		assert_eq!(last_write(&fixture).0, "execution.waiting_for_approval");
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+
+	// Assert: every wake made the call again under the approval's key.
+	let again = format!("{}:approval:{approval}", base_key(&fixture.run));
+	assert_eq!(
+		tool.keys(),
+		[base_key(&fixture.run), again.clone(), again.clone(), again]
+	);
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.tool_recorded");
+	assert_eq!(tool_result(&saved)["status"], "running");
 }

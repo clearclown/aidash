@@ -1,7 +1,6 @@
 //! Management use cases.
 use crate::{
 	Error, Result,
-	apps::execution::serializers::research::CitedEvidence,
 	apps::execution::serializers::runs::RunDetails,
 	apps::execution::serializers::state::StateResponse,
 	apps::federation::remote::serializers::actions::SentResponse,
@@ -29,12 +28,12 @@ use crate::apps::execution::serializers::management::EventQuery;
 use crate::apps::execution::serializers::management::InferenceStreamQuery;
 use crate::apps::workspaces::serializers::management::MessageInput;
 
-use crate::apps::execution::repositories::research::Revocations;
-use crate::apps::execution::serializers::research::{
-	HistoryPage, RetentionInput, RevocationInput, RevocationRecord, TenantRetentionView,
-};
-use crate::apps::identity::repositories::retention::TenantRetention;
 use crate::apps::identity::services::http_auth::scoped;
+
+/// The one process-wide OpenRouter catalog, read by the model picker and by
+/// the Data Protection impact preview (#963).
+pub(crate) static OPENROUTER_CATALOG: aidash_application::catalog::CatalogCache =
+	aidash_application::catalog::CatalogCache::new();
 
 #[derive(Clone)]
 pub struct HarnessManagement {
@@ -54,6 +53,41 @@ pub async fn provide(
 	}
 }
 impl HarnessManagement {
+	pub(crate) async fn thread_runs(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		q: crate::apps::execution::serializers::management::ThreadRunListQuery,
+	) -> Result<aidash_application::authorization::bounded_reads::RunPage> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		let cursor = q
+			.cursor
+			.as_deref()
+			.map(Uuid::parse_str)
+			.transpose()
+			.map_err(|_| Error::Invalid("invalid cursor".into()))?;
+		let mut access =
+			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
+		// A list: a silent Node leaves its Runs unconfirmed instead of failing it (#770).
+		access.lists = true;
+		let result = aidash_application::authorization::bounded_reads::thread_runs(
+			&mut crate::apps::identity::repositories::visibility::bounded_reads::Reads {
+				federation: &self.runtime,
+				access: &mut access,
+				task_thread: None,
+				selected_run: None,
+				node: None,
+			},
+			id,
+			q.live,
+			cursor,
+		)
+		.await
+		.map_err(Into::into);
+		access.finish(result).await
+	}
 	pub(crate) async fn task_runs(
 		&self,
 		actor: Actor,
@@ -71,12 +105,14 @@ impl HarnessManagement {
 			.map_err(|_| Error::Invalid("invalid cursor".into()))?;
 		let mut access =
 			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
+		access.lists = true;
 		let result = aidash_application::authorization::bounded_reads::runs(
 			&mut crate::apps::identity::repositories::visibility::bounded_reads::Reads {
 				federation: &self.runtime,
 				access: &mut access,
-				task_workspace: None,
+				task_thread: None,
 				selected_run: None,
+				node: None,
 			},
 			id,
 			cursor,
@@ -101,12 +137,14 @@ impl HarnessManagement {
 			.map_err(|_| Error::Invalid("invalid cursor".into()))?;
 		let mut access =
 			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
+		access.lists = true;
 		let result = aidash_application::authorization::bounded_reads::humans(
 			&mut crate::apps::identity::repositories::visibility::bounded_reads::Reads {
 				federation: &self.runtime,
 				access: &mut access,
-				task_workspace: None,
+				task_thread: None,
 				selected_run: None,
+				node: q.node.as_deref(),
 			},
 			q.run,
 			q.state,
@@ -116,12 +154,20 @@ impl HarnessManagement {
 		.map_err(Into::into);
 		access.finish(result).await
 	}
-	pub(crate) async fn state(&self, actor: Actor) -> Result<Response> {
+	pub(crate) async fn state(
+		&self,
+		actor: Actor,
+		query: crate::apps::execution::serializers::state::StateQuery,
+	) -> Result<Response> {
 		let f = self.runtime.clone();
 
 		if let Some(scope) = scoped(&f, actor) {
 			let state = scope
-				.state(crate::apps::federation::peer::services::identity::publication(&f).await?)
+				.state(
+					crate::apps::federation::peer::services::identity::publication(&f).await?,
+					&f,
+					query.node.as_deref(),
+				)
 				.await?;
 			return crate::marketplace::state_response(&scope.store, &scope.identity, state).await;
 		}
@@ -132,24 +178,68 @@ impl HarnessManagement {
 			access: AccessProfile::DeploymentAdministrator,
 			deployment: crate::apps::federation::peer::services::identity::publication(&f).await?,
 			registry: Vec::new(),
-			workspaces: Vec::new(),
+			threads: Vec::new(),
 			tasks: Vec::new(),
 			runs: Vec::new(),
 			human_requests: Vec::new(),
 			conversations: Vec::new(),
 			events: Vec::new(),
 			artifacts: Vec::new(),
+			unconfirmed: Vec::new(),
+			next_cursors: Default::default(),
 		};
 		Ok(Response::ok().with_json(&state)?)
+	}
+	pub(crate) async fn thread_page(
+		&self,
+		actor: Actor,
+		query: crate::apps::execution::serializers::state::ThreadPageQuery,
+	) -> Result<crate::apps::execution::serializers::state::ThreadPage> {
+		use aidash_application::ports::authorization::state::ThreadStateScope;
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		let cursor = query
+			.cursor
+			.as_deref()
+			.map(Uuid::parse_str)
+			.transpose()
+			.map_err(|_| Error::Invalid("invalid cursor".into()))?;
+		let mut access =
+			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
+		let result: Result<_> = async {
+			let mut scope = crate::apps::identity::repositories::visibility::state::StateReads {
+				access: &mut access,
+				federation: &self.runtime,
+			};
+			let ids = scope
+				.thread_candidates(query.node.as_deref(), cursor)
+				.await?;
+			let next_cursor = (ids.len()
+				== aidash_application::authorization::bounded_reads::PAGE_SIZE)
+				.then(|| ids.last().unwrap().to_string());
+			let mut visible = Vec::new();
+			for id in ids {
+				if scope.allowed(id, "thread.read").await? {
+					visible.push(id);
+				}
+			}
+			Ok(crate::apps::execution::serializers::state::ThreadPage {
+				items: scope.thread_rows(&visible).await?,
+				next_cursor,
+			})
+		}
+		.await;
+		access.finish(result).await
 	}
 	/// The OpenRouter catalog for model definitions, which any member may
 	/// read, from one process-wide copy (#362).
 	pub(crate) async fn openrouter_models(
 		&self,
 	) -> Result<aidash_domain::catalog::CatalogSnapshot> {
-		static CATALOG: aidash_application::catalog::CatalogCache =
-			aidash_application::catalog::CatalogCache::new();
-		Ok(CATALOG.get(self.catalog.as_ref(), chrono::Utc::now).await?)
+		Ok(OPENROUTER_CATALOG
+			.get(self.catalog.as_ref(), chrono::Utc::now)
+			.await?)
 	}
 	pub(crate) async fn task_claim(
 		&self,
@@ -200,182 +290,6 @@ impl HarnessManagement {
 		crate::apps::identity::services::execution::subnodes::dissolve(&self.runtime, &identity, id)
 			.await
 	}
-	/// One Source citation of a Run, for a reader who may read that Run now.
-	/// Every reason the reader cannot see it is the same `NotFound`.
-	pub(crate) async fn run_evidence(
-		&self,
-		actor: Actor,
-		run: Uuid,
-		reference: &str,
-	) -> Result<CitedEvidence> {
-		let f = self.runtime.clone();
-		let readers = crate::apps::execution::repositories::research::Readers {
-			federation: &f,
-			actor: &actor,
-		};
-		let Actor::Subject(identity) = &actor else {
-			return Err(Error::Forbidden);
-		};
-		let scope = identity.tenancy()?;
-		let store = crate::research::evidence_store(f.store.clone(), scope);
-		Ok(
-			aidash_application::research::reading::read(&readers, &store, run, reference)
-				.await?
-				.into(),
-		)
-	}
-	/// Revoke all of one Run's Research evidence (ADR 0046).
-	pub(crate) async fn research_revocation(
-		&self,
-		actor: Actor,
-		run: Uuid,
-		input: RevocationInput,
-	) -> Result<RevocationRecord> {
-		let f = self.runtime.clone();
-		let revocations = Revocations {
-			federation: &f,
-			actor: &actor,
-		};
-		if let Some(tenant) = &input.tenant {
-			aidash_domain::policy::identifier(tenant)?;
-		}
-		Ok(aidash_application::research::revocation::revoke(
-			&revocations,
-			run,
-			&input.reason,
-			input.tenant.as_deref(),
-			chrono::Utc::now(),
-		)
-		.await?
-		.into())
-	}
-	/// The revocation record of one Run, for the audience of its Tenant's
-	/// records.
-	pub(crate) async fn research_revocation_record(
-		&self,
-		actor: Actor,
-		run: Uuid,
-	) -> Result<RevocationRecord> {
-		let f = self.runtime.clone();
-		let revocations = Revocations {
-			federation: &f,
-			actor: &actor,
-		};
-		Ok(
-			aidash_application::research::revocation::record(&revocations, run)
-				.await?
-				.into(),
-		)
-	}
-	/// One Tenant's Evidence Revocation records, newest first.
-	pub(crate) async fn research_revocations(
-		&self,
-		actor: Actor,
-		tenant: String,
-		page: HistoryPage,
-	) -> Result<Vec<RevocationRecord>> {
-		aidash_domain::policy::identifier(&tenant)?;
-		let f = self.runtime.clone();
-		let revocations = Revocations {
-			federation: &f,
-			actor: &actor,
-		};
-		Ok(aidash_application::research::revocation::records(
-			&revocations,
-			&tenant,
-			page.offset,
-			page.limit,
-		)
-		.await?
-		.into_iter()
-		.map(Into::into)
-		.collect())
-	}
-	/// The Retention Rules that apply to one Tenant (ADR 0045).
-	pub(crate) async fn retention(
-		&self,
-		actor: Actor,
-		tenant: String,
-	) -> Result<TenantRetentionView> {
-		aidash_domain::policy::identifier(&tenant)?;
-		let repository = self.retention_repository(&actor);
-		let retention = aidash_application::retention::rules(&repository, &tenant).await?;
-		self.retention_view(&actor, retention).await
-	}
-	/// What the caller may do about one Tenant's periods and its revocation
-	/// records, beside the periods themselves.
-	async fn retention_view(
-		&self,
-		actor: &Actor,
-		retention: aidash_application::retention::TenantRetention,
-	) -> Result<TenantRetentionView> {
-		let repository = self.retention_repository(actor);
-		let can_update =
-			aidash_application::retention::may_update(&repository, &retention.tenant).await?;
-		let can_read_revocations = self.may_read_revocations(actor, &retention.tenant).await?;
-		Ok(TenantRetentionView {
-			retention,
-			can_update,
-			// The same permission changes the periods and reads their history.
-			can_read_history: can_update,
-			can_read_revocations,
-		})
-	}
-	async fn may_read_revocations(&self, actor: &Actor, tenant: &str) -> Result<bool> {
-		let f = self.runtime.clone();
-		let revocations = Revocations {
-			federation: &f,
-			actor,
-		};
-		Ok(
-			aidash_application::research::revocation::may_read_records(&revocations, tenant)
-				.await?,
-		)
-	}
-	/// Store or clear one Tenant's own, shorter periods.
-	pub(crate) async fn retention_update(
-		&self,
-		actor: Actor,
-		tenant: String,
-		input: RetentionInput,
-	) -> Result<TenantRetentionView> {
-		aidash_domain::policy::identifier(&tenant)?;
-		let repository = self.retention_repository(&actor);
-		// Nothing fallible may follow the commit, or a committed change would
-		// answer as an error and a retry would record it twice. The flags
-		// are therefore read first; the update itself proves the caller may
-		// update the periods and read their history.
-		let can_read_revocations = self.may_read_revocations(&actor, &tenant).await?;
-		let retention =
-			aidash_application::retention::update(&repository, &tenant, input.rules).await?;
-		Ok(TenantRetentionView {
-			retention,
-			can_update: true,
-			can_read_history: true,
-			can_read_revocations,
-		})
-	}
-	/// The history of one Tenant's periods, newest first.
-	pub(crate) async fn retention_history(
-		&self,
-		actor: Actor,
-		tenant: String,
-		page: HistoryPage,
-	) -> Result<Vec<aidash_domain::retention::RetentionChange>> {
-		aidash_domain::policy::identifier(&tenant)?;
-		let repository = self.retention_repository(&actor);
-		Ok(
-			aidash_application::retention::history(&repository, &tenant, page.offset, page.limit)
-				.await?,
-		)
-	}
-	fn retention_repository<'a>(&'a self, actor: &'a Actor) -> TenantRetention<'a> {
-		TenantRetention {
-			store: &self.runtime.store,
-			actor,
-			deployment: self.runtime.store.research_retention,
-		}
-	}
 	pub(crate) async fn run_control(
 		&self,
 		actor: Actor,
@@ -403,6 +317,45 @@ impl HarnessManagement {
 		};
 		management::control(f, actor, id, RunManagementInput { action }).await
 	}
+	/// The caller's Runs that an Account suspension paused. A Deployment
+	/// Administrator has no Runs of its own and is refused, as on resume.
+	pub(crate) async fn suspended_runs(
+		&self,
+		actor: Actor,
+	) -> Result<crate::apps::execution::serializers::management::SuspendedRuns> {
+		let Actor::Subject(identity) = &actor else {
+			return Err(Error::Forbidden);
+		};
+		Ok(
+			crate::apps::execution::serializers::management::SuspendedRuns {
+				runs: execution::suspension_paused(&self.runtime, identity).await?,
+			},
+		)
+	}
+	/// Resumes each of the caller's Runs that an Account suspension paused,
+	/// one at a time through the manual resume and all of its checks, and
+	/// reports each Run (#876 decision 17). A Deployment Administrator has no
+	/// Runs of its own and is refused, as on `/control`.
+	pub(crate) async fn resume_suspended(
+		&self,
+		actor: Actor,
+	) -> Result<crate::apps::execution::serializers::management::SuspendedRunsResume> {
+		use crate::apps::execution::serializers::management::{
+			SuspendedRunResume, SuspendedRunsResume,
+		};
+		let Actor::Subject(identity) = &actor else {
+			return Err(Error::Forbidden);
+		};
+		let f = &self.runtime;
+		let mut runs = Vec::new();
+		for id in execution::suspension_paused(f, identity).await? {
+			runs.push(match execution::resume(f, identity, id).await {
+				Ok(_) => SuspendedRunResume::resumed(id),
+				Err(error) => SuspendedRunResume::refused(id, error),
+			});
+		}
+		Ok(SuspendedRunsResume { runs })
+	}
 	/// Declining answers as `/control` does. A Deployment Administrator never declines.
 	pub(crate) async fn run_decline_call(
 		&self,
@@ -414,7 +367,7 @@ impl HarnessManagement {
 			return Err(Error::Forbidden);
 		};
 		Ok(
-			execution::decline_call(&self.runtime, identity, id, &input.call)
+			execution::decline_call(&self.runtime, identity, id, &input.call, input.rest_of_run)
 				.await?
 				.into(),
 		)
@@ -455,11 +408,15 @@ impl HarnessManagement {
 		let Some(scope) = scoped(&f, actor) else {
 			return Err(Error::Forbidden);
 		};
-		let (events, cursor) = scope
-			.events_with_cursor(q.after, q.workspace_id, 500)
-			.await?;
-		let mut response =
-			crate::marketplace::events::response(&scope.store, &scope.identity, events).await?;
+		let (events, cursor, unconfirmed) =
+			scope.events_with_cursor(q.after, q.thread_id, 500).await?;
+		let mut response = crate::marketplace::events::response(
+			&scope.store,
+			&scope.identity,
+			events,
+			unconfirmed,
+		)
+		.await?;
 		response
 			.headers
 			.insert("x-aidash-event-cursor", cursor.into());
@@ -488,7 +445,7 @@ impl HarnessManagement {
 					browser,
 					headers,
 					cursor,
-					workspace: q.workspace_id,
+					thread: q.thread_id,
 					lease,
 				},
 			)
@@ -559,13 +516,13 @@ impl HarnessManagement {
 		let mut lease = crate::collaboration::access::Lease::begin_message_create(
 			&f.store,
 			actor,
-			run.workspace_id,
+			run.thread_id,
 		)
 		.await?;
 		let preflight = async {
 			let access = lease.access_mut();
 			let visible = access.run_for_interaction(id).await?;
-			if visible.workspace_id != run.workspace_id {
+			if visible.thread_id != run.thread_id {
 				return Err(Error::Forbidden);
 			}
 			access
@@ -576,6 +533,12 @@ impl HarnessManagement {
 					"media run messages require a local run".into(),
 				));
 			}
+			let snapshot = visible
+				.context
+				.binding_snapshot
+				.as_ref()
+				.ok_or_else(|| Error::Invalid("Run has no admitted Binding snapshot".into()))?;
+			f.store.require_run_projection(snapshot)?;
 			Ok(())
 		}
 		.await;
@@ -603,7 +566,7 @@ impl HarnessManagement {
 			if existing {
 				crate::apps::workspaces::models::ChannelAttachment::attach_run_media_in(
 					lease.tx(),
-					run.workspace_id,
+					run.thread_id,
 					message,
 					&principal,
 					&input.attachment_ids,
@@ -621,25 +584,18 @@ impl HarnessManagement {
 				.registry
 				.get_for_run(&tenant, &run, &agent.model.id, &agent.model.version)
 				.await?;
-			let model: crate::registry::ModelConfig = serde_json::from_value(model.config)?;
+			let model: crate::registry::ModelConfig =
+				crate::registry::ModelConfig::from_stored(model.config)?;
 			let headroom = f.run_request_headroom(&run).await?;
-			let version = agent.projection_version.unwrap_or_default();
-			if !agent.harness_contract.unwrap_or_default().supports(version) {
-				return Err(Error::Invalid(format!(
-					"Harness Contract {} does not support Projection Version {version}",
-					agent.harness_contract.unwrap_or_default()
-				)));
-			}
 			let batch = aidash_application::execution::media::load(
 				&mut crate::apps::workspaces::repositories::media::ScopedMedia {
 					access: lease.access_mut(),
 					store: &f.store,
 					pending: Some((message, input.attachment_ids.clone(), principal.clone())),
 				},
-				run.workspace_id,
+				run.thread_id,
 				&[(record.seq, message, headroom)],
 				&model,
-				version,
 			)
 			.await
 			.map_err(|error| match error {
@@ -654,7 +610,7 @@ impl HarnessManagement {
 			})?;
 			crate::apps::workspaces::models::ChannelAttachment::attach_run_media_in(
 				lease.tx(),
-				run.workspace_id,
+				run.thread_id,
 				message,
 				&principal,
 				&input.attachment_ids,
@@ -663,7 +619,6 @@ impl HarnessManagement {
 			let parts = batch.parts;
 			let request = aidash_application::execution::media::admission_request(
 				&model,
-				version,
 				json!({"run_message":input.content}),
 				parts,
 			);
@@ -675,58 +630,6 @@ impl HarnessManagement {
 		lease.finish(result).await?;
 		f.notify.notify_waiters();
 		Ok(SentResponse { sent: true })
-	}
-	/// A Run's research usage, limits and estimated cost, for a reader who
-	/// may read that Run now, decided exactly as [`Self::run_get`] decides it.
-	pub(crate) async fn run_research(
-		&self,
-		actor: Actor,
-		id: Uuid,
-	) -> Result<crate::apps::execution::serializers::runs::RunResearch> {
-		let f = self.runtime.clone();
-		let Actor::Subject(identity) = &actor else {
-			return Err(Error::Forbidden);
-		};
-		let scope = identity.tenancy()?;
-		let readable = || async {
-			execution::details_page(&f, identity, id, 0).await?;
-			Ok::<_, crate::Error>(())
-		};
-		readable().await?;
-		let research = crate::apps::execution::repositories::research::run_research(
-			&f.store,
-			&scope,
-			id,
-			crate::research::providers().limits,
-		)
-		.await?;
-		let revocations = Revocations {
-			federation: &f,
-			actor: &actor,
-		};
-		let standing = aidash_application::research::revocation::standing(&revocations, id).await?;
-		// The research reads are separate transactions: authority revoked
-		// meanwhile withholds them, as for a cited fragment.
-		readable().await?;
-		Ok(crate::apps::execution::serializers::runs::RunResearch {
-			revoked_at: standing.revoked_at,
-			can_revoke: standing.may_revoke,
-			can_read_revocation: standing.may_read_record,
-			..research
-		})
-	}
-	/// The Research providers of this Deployment for a Tenant's subject.
-	pub(crate) async fn research_providers(
-		&self,
-		actor: Actor,
-		input: crate::apps::execution::serializers::runs::ResearchProvidersQuery,
-	) -> Result<crate::apps::execution::serializers::runs::ResearchProviders> {
-		crate::apps::execution::capabilities::services::endpoints::research_providers(
-			self.runtime.clone(),
-			actor,
-			input,
-		)
-		.await
 	}
 }
 

@@ -63,6 +63,8 @@ async fn interruption_store(
 		capabilities: crate::capabilities::Runtime::new(Default::default()).unwrap(),
 		pool: pool.clone().into(),
 		restoration_pool: pool.clone().into(),
+		scratch_upload_pool: pool.clone().into(),
+		scratch_upload_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
 		control_pool: pool.into(),
 		deployment: aidash_domain::nodes::DeploymentId::parse("aidash://interruption-poll-test")
 			.unwrap(),
@@ -70,11 +72,13 @@ async fn interruption_store(
 		provider_clients: crate::semantic::backend::clients().unwrap(),
 		tool_clients: tool_clients.clone(),
 		plugin_sessions: crate::store::plugin_sessions(&keyless, &tool_clients),
+		stdio_sessions: Default::default(),
 		keyless,
 		egress: Default::default(),
-		research_retention: aidash_domain::retention::RetentionRules::DEFAULT,
-		data_protection_floor: Default::default(),
+		data_protection_floor: aidash_domain::data_protection::Level::LOWEST,
 		test_limit_ceilings: Default::default(),
+		duty_poll: std::time::Duration::from_secs(15),
+		schedule_tier: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
 		preview_limits: Default::default(),
 		preview_domain: None,
 		preview_pod_port: None,
@@ -92,5 +96,7 @@ async fn interruption_store(
 		provider_key_material_reader: None,
 		capability_issuer: None,
 		in_process: Default::default(),
+		grant_peer_cache: Default::default(),
+		silent_nodes: Default::default(),
 	}
 }

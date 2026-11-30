@@ -34,6 +34,21 @@ pub(super) fn error(error: Error) -> aidash_application::Error {
 	}
 }
 
+impl Repository {
+	/// Every worker slot keeps scanning and every publisher keeps publishing
+	/// while the database is gone, so these paths see an outage even in a
+	/// process that runs no step (#786).
+	fn noted(&self, error: Error) -> aidash_application::Error {
+		self.harness
+			.federation
+			.store
+			.recovery_cursors
+			.outage
+			.note(&error, self.lease_seconds());
+		self::error(error)
+	}
+}
+
 #[async_trait]
 impl ActivationRepository for Repository {
 	fn node_id(&self) -> &str {
@@ -47,49 +62,62 @@ impl ActivationRepository for Repository {
 			harness: self.harness.clone(),
 			visibility: ReadLease::begin(&self.harness.federation.store)
 				.await
-				.map_err(error)?,
+				.map_err(|e| self.noted(e))?,
 		}))
 	}
 	async fn claim_scope(&self) -> aidash_application::Result<Box<dyn ClaimScope>> {
+		let store = &self.harness.federation.store;
+		let tx = store
+			.pool
+			.begin(&TenancyScope::Deployment(
+				DeploymentScopeReason::ActivationClaim,
+			))
+			.await
+			.map_err(|e| self.noted(e))?
+			.into_executor()
+			.await
+			.map_err(|e| self.noted(e))?;
 		Ok(Box::new(scheduling::Scope {
 			capabilities: aidash_domain::run_state::PersistedCapability::supported(),
-			tx: self
-				.harness
-				.federation
-				.store
-				.pool
-				.begin(&TenancyScope::Deployment(
-					DeploymentScopeReason::ActivationClaim,
-				))
-				.await
-				.map_err(error)?
-				.into_executor()
-				.await
-				.map_err(error)?,
+			holds_recoveries: store
+				.recovery_cursors
+				.outage
+				.holds_recoveries(self.lease_seconds()),
+			tx,
 		}))
 	}
 	async fn recover(&self) -> aidash_application::Result<Option<(Run, Uuid)>> {
 		durable::recover(&self.harness.federation.store, self.lease_seconds())
 			.await
-			.map_err(error)
+			.map_err(|e| self.noted(e))
 	}
 	async fn reconcile(&self) -> aidash_application::Result<u64> {
 		let visibility = ReadLease::begin(&self.harness.federation.store)
 			.await
-			.map_err(error)?;
+			.map_err(|e| self.noted(e))?;
 		let count = durable::reconcile(&self.harness.federation.store)
 			.await
-			.map_err(error)?;
+			.map_err(|e| self.noted(e))?;
 		drop(visibility);
 		Ok(count)
 	}
-	async fn publish_batch(&self, token: Uuid) -> aidash_application::Result<Vec<Obligation>> {
-		durable::publish_batch(&self.harness.federation.store, token)
+	async fn publish_batch(
+		&self,
+		token: Uuid,
+		position: Option<StreamPosition>,
+	) -> aidash_application::Result<Vec<Obligation>> {
+		durable::publish_batch(&self.harness.federation.store, token, position)
 			.await
-			.map_err(error)
+			.map_err(|e| self.noted(e))
 	}
-	async fn published(&self, row: &Obligation, token: Uuid) -> aidash_application::Result<()> {
-		durable::published(&self.harness.federation.store, row, token)
+	async fn published(
+		&self,
+		row: &Obligation,
+		token: Uuid,
+		sequence: u64,
+		stream: Option<DateTime<Utc>>,
+	) -> aidash_application::Result<()> {
+		durable::published(&self.harness.federation.store, row, token, sequence, stream)
 			.await
 			.map_err(error)
 	}
@@ -142,7 +170,7 @@ impl ClaimScope for scheduling::Scope<Box<dyn TransactionExecutor>> {
 	async fn read_run(&mut self, id: Uuid) -> aidash_application::Result<RawRun> {
 		let (sql, values) = Query::select()
 			.column(ColumnRef::Asterisk)
-			.from(Alias::new("runs"))
+			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.build(PostgresQueryBuilder);
 		scheduling::raw(
@@ -156,7 +184,7 @@ impl ClaimScope for scheduling::Scope<Box<dyn TransactionExecutor>> {
 	async fn lock_run(&mut self, id: Uuid) -> aidash_application::Result<Option<RawRun>> {
 		let (sql, values) = Query::select()
 			.column(ColumnRef::Asterisk)
-			.from(Alias::new("runs"))
+			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.lock(LockType::Update)
 			.lock_behavior(LockBehavior::Nowait)
@@ -259,6 +287,8 @@ impl ClaimScope for scheduling::Scope<Box<dyn TransactionExecutor>> {
 				Expr::col("publication_epoch").add(Expr::value(1_i64)),
 			)
 			.value(Alias::new("published_at"), None::<DateTime<Utc>>)
+			.value(Alias::new("published_seq"), None::<i64>)
+			.value(Alias::new("published_stream"), None::<DateTime<Utc>>)
 			.value(Alias::new("publish_until"), None::<DateTime<Utc>>)
 			.value(Alias::new("publish_token"), None::<Uuid>)
 			.and_where(Expr::col("id").eq(Expr::value(id)))

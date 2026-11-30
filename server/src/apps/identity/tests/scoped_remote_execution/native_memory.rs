@@ -26,7 +26,7 @@ async fn verify_dependencies(p: &Pair, deadline: std::time::Duration) -> reqwest
 #[tokio::test]
 async fn spent_home_memory_budget_pauses_the_remote_run_with_only_a_follow_up(
 	#[future(awt)]
-	#[with(true, false, false, false, true, (false, false, 32), true)]
+	#[with(true, false, false, true, (false, false, 32), true)]
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
@@ -167,14 +167,9 @@ async fn first_native_context(p: &Pair) -> Value {
 	}
 	let calls = p.requests.lock().await;
 	assert_eq!(calls.len(), 1, "{:?}", p.run().await);
-	let input: Value =
-		serde_json::from_str(calls[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
-	for tool in calls[0]["tools"].as_array().unwrap() {
-		assert!(
-			!["memory_recall", "memory_reflect", "memory_mutate"]
-				.contains(&tool["function"]["name"].as_str().unwrap())
-		);
-	}
+	let input: Value = crate::common::captured_context(&calls[0]);
+	// Memory tools are candidates a remote Run may be offered (ADR 0139); the Federation tool
+	// lists decide each call, and the Run's context recall still comes from the Home.
 	let local_deliveries: i64 = aidash_server::database::native::query_scalar(
 		&reinhardt::query::Query::select()
 			.expr(reinhardt::query::Func::count(
@@ -191,25 +186,25 @@ async fn first_native_context(p: &Pair) -> Value {
 		local_deliveries, 0,
 		"federated Delivery cannot increment local Usage"
 	);
-	input["current"]["semantic_memory"].clone()
+	input["snapshot"]["semantic_memory"].clone()
 }
 
 #[rstest::rstest]
 #[tokio::test]
 async fn remote_native_provenance_at_exact_admitted_bound_keeps_the_grant_visible(
 	#[future(awt)]
-	#[with(true, false, false, false, true, (false, false, 2))]
+	#[with(true, false, false, true, (false, false, 2))]
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
 	let fixture = p.native.as_ref().unwrap();
-	let workspace =
+	let thread =
 		p.a.store
 			.task(&TEST_FIXTURE, p.task)
 			.await
 			.unwrap()
-			.workspace_id;
-	let route = format!("/api/workspaces/{workspace}/memory/units/mutate");
+			.thread_id;
+	let route = format!("/api/threads/{thread}/memory/units/mutate");
 	let mut evidence = vec![];
 	for name in ["First exact-bound support", "Second exact-bound support"] {
 		let (status, body) = request(
@@ -227,8 +222,9 @@ async fn remote_native_provenance_at_exact_admitted_bound_keeps_the_grant_visibl
 		)
 		.await;
 		assert_eq!(status, 200, "{body}");
-		let unit: aidash_domain::memory::Unit = serde_json::from_value(body[0].clone()).unwrap();
-		evidence.push(unit.evidence());
+		let saved: aidash_domain::memory::Mutated =
+			serde_json::from_value(body[0].clone()).unwrap();
+		evidence.push(saved.unit.evidence());
 	}
 	let (status, body) = request(&p.aa, &p.token, "POST", &route, json!({
 		"operation_id":Uuid::now_v7(),"provider":fixture["provider"],"bank":fixture["bank"],
@@ -277,7 +273,7 @@ async fn remote_native_provenance_at_exact_admitted_bound_keeps_the_grant_visibl
 		&p.ba,
 		&p.receiver_token,
 		"GET",
-		&format!("/api/runs/{}", p.admission),
+		&format!("/api/executions/{}", p.admission),
 		Value::Null,
 	)
 	.await;
@@ -292,7 +288,7 @@ async fn remote_native_provenance_at_exact_admitted_bound_keeps_the_grant_visibl
 #[tokio::test]
 async fn native_receipt_finalization_failure_rolls_back_all_grant_dependencies(
 	#[future(awt)]
-	#[with(true, false, false, false, true)]
+	#[with(true, false, false, true)]
 	scoped_pair: Pair,
 ) {
 	use reinhardt::query::{TableConstraint, types::IntoIden};
@@ -411,7 +407,7 @@ async fn assert_receiver_native_cache_erased(p: &Pair) {
 #[tokio::test]
 async fn native_remote_context_cache_expiry_retries_physical_failure_after_adapter_recreation(
 	#[future(awt)]
-	#[with(true, false, false, false, true)]
+	#[with(true, false, false, true)]
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
@@ -478,7 +474,7 @@ async fn native_remote_context_cache_expiry_retries_physical_failure_after_adapt
 		&p.ba,
 		&p.receiver_token,
 		"GET",
-		&format!("/api/runs/{}/management", p.admission),
+		&format!("/api/executions/{}/management", p.admission),
 		Value::Null,
 	)
 	.await;
@@ -517,7 +513,7 @@ async fn native_remote_context_cache_expiry_retries_physical_failure_after_adapt
 		&p.ba,
 		&p.receiver_token,
 		"GET",
-		&format!("/api/runs/{}/management", p.admission),
+		&format!("/api/executions/{}/management", p.admission),
 		Value::Null,
 	)
 	.await;
@@ -534,7 +530,7 @@ async fn native_remote_context_cache_expiry_retries_physical_failure_after_adapt
 		&p.ba,
 		&p.receiver_token,
 		"GET",
-		&format!("/api/runs/{}/semantic", p.admission),
+		&format!("/api/executions/{}/semantic", p.admission),
 		Value::Null,
 	)
 	.await;
@@ -546,7 +542,7 @@ async fn native_remote_context_cache_expiry_retries_physical_failure_after_adapt
 #[tokio::test]
 async fn ordinary_native_remote_context_uses_home_units_and_deletion_stops_inference(
 	#[future(awt)]
-	#[with(true, false, false, false, true)]
+	#[with(true, false, false, true)]
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
@@ -583,17 +579,17 @@ async fn ordinary_native_remote_context_uses_home_units_and_deletion_stops_infer
 	.await
 	.unwrap();
 	assert_eq!(recorded, 2);
-	let workspace =
+	let thread =
 		p.a.store
 			.task(&TEST_FIXTURE, p.task)
 			.await
 			.unwrap()
-			.workspace_id;
+			.thread_id;
 	let (status, index) = request(
 		&p.aa,
 		&p.token,
 		"GET",
-		&format!("/api/workspaces/{workspace}/semantic/index"),
+		&format!("/api/threads/{thread}/semantic/index"),
 		Value::Null,
 	)
 	.await;
@@ -602,7 +598,7 @@ async fn ordinary_native_remote_context_uses_home_units_and_deletion_stops_infer
 		&p.aa,
 		&common::tenant_token(&p.a.store, "acme").await,
 		"POST",
-		&format!("/api/workspaces/{workspace}/semantic/index"),
+		&format!("/api/threads/{thread}/semantic/index"),
 		json!({"expected_revision":index["revision"],"spec":index["spec"]}),
 	)
 	.await;
@@ -611,7 +607,7 @@ async fn ordinary_native_remote_context_uses_home_units_and_deletion_stops_infer
 		&p.ba,
 		&p.receiver_token,
 		"GET",
-		&format!("/api/runs/{}", p.admission),
+		&format!("/api/executions/{}", p.admission),
 		Value::Null,
 	)
 	.await;
@@ -619,7 +615,7 @@ async fn ordinary_native_remote_context_uses_home_units_and_deletion_stops_infer
 		status, 200,
 		"an index rebuild must preserve canonical native context: {body}"
 	);
-	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/workspaces/{workspace}/memory/units/mutate"), json!({"operation_id":Uuid::new_v4(), "provider":fixture["provider"], "bank":banks[1]["bank"], "changes":[{"operation":"delete", "id":fixture["shared"], "expected_revision":1}]})).await;
+	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/memory/units/mutate"), json!({"operation_id":Uuid::new_v4(), "provider":fixture["provider"], "bank":banks[1]["bank"], "changes":[{"operation":"delete", "id":fixture["shared"], "expected_revision":1}]})).await;
 	assert_eq!(status, 200, "{body}");
 	p.step().await;
 	assert_eq!(
@@ -638,7 +634,7 @@ async fn ordinary_native_remote_context_uses_home_units_and_deletion_stops_infer
 		&p.ba,
 		&p.receiver_token,
 		"GET",
-		&format!("/api/runs/{}/semantic", p.admission),
+		&format!("/api/executions/{}/semantic", p.admission),
 		Value::Null,
 	)
 	.await;
@@ -648,7 +644,7 @@ async fn ordinary_native_remote_context_uses_home_units_and_deletion_stops_infer
 		&p.ba,
 		&p.receiver_token,
 		"GET",
-		&format!("/api/runs/{}/management", p.admission),
+		&format!("/api/executions/{}/management", p.admission),
 		Value::Null,
 	)
 	.await;
@@ -692,7 +688,7 @@ async fn ordinary_native_remote_context_uses_home_units_and_deletion_stops_infer
 #[tokio::test]
 async fn generated_native_remote_context_has_fresh_home_identity_and_committed_origin_usage(
 	#[future(awt)]
-	#[with(true, true, false, false, true)]
+	#[with(true, true, false, true)]
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
@@ -745,13 +741,13 @@ async fn generated_native_remote_context_has_fresh_home_identity_and_committed_o
 			"{usage:?}"
 		);
 	}
-	let workspace =
+	let thread =
 		p.a.store
 			.task(&TEST_FIXTURE, p.task)
 			.await
 			.unwrap()
-			.workspace_id;
-	let (status,body) = request(&p.aa,&p.token,"POST",&format!("/api/workspaces/{workspace}/memory/units/mutate"),
+			.thread_id;
+	let (status,body) = request(&p.aa,&p.token,"POST",&format!("/api/threads/{thread}/memory/units/mutate"),
 		json!({"operation_id":Uuid::now_v7(),"provider":p.native.as_ref().unwrap()["provider"],"bank":banks[1]["bank"],
 			"changes":[{"operation":"delete","id":p.native.as_ref().unwrap()["shared"],"expected_revision":1}]})).await;
 	assert_eq!(status, 200, "{body}");
@@ -770,11 +766,11 @@ async fn generated_native_remote_context_has_fresh_home_identity_and_committed_o
 #[tokio::test]
 async fn native_remote_run_reads_use_the_pinned_provenance_limit_above_1024(
 	#[future(awt)]
-	#[with(true, false, false, false, true, (true, false, 32))]
+	#[with(true, false, false, true, (true, false, 32))]
 	scoped_pair: Pair,
 ) {
 	use aidash_domain::memory::{
-		Bank, Change, Content, Evidence, Kind, Learning, Mutation, Unit, Verification,
+		Bank, Change, Content, Evidence, Kind, Learning, Mutation, Verification,
 	};
 	let p = scoped_pair;
 	first_native_context(&p).await;
@@ -829,13 +825,13 @@ async fn native_remote_run_reads_use_the_pinned_provenance_limit_above_1024(
 			&p.aa,
 			&p.token,
 			"POST",
-			&format!("/api/workspaces/{}/memory/units/mutate", bank.workspace),
+			&format!("/api/threads/{}/memory/units/mutate", bank.thread),
 			serde_json::to_value(mutation).unwrap(),
 		)
 		.await;
 		assert_eq!(status, 200, "{body}");
-		let saved: Vec<Unit> = serde_json::from_value(body).unwrap();
-		support.push(saved[0].evidence());
+		let saved: Vec<aidash_domain::memory::Mutated> = serde_json::from_value(body).unwrap();
+		support.push(saved[0].unit.evidence());
 		if support.len() > 2 {
 			support.remove(0);
 		}
@@ -879,7 +875,7 @@ async fn native_remote_run_reads_use_the_pinned_provenance_limit_above_1024(
 #[tokio::test]
 async fn native_remote_journal_validates_admitted_reads_above_1024_and_checks_later_pages(
 	#[future(awt)]
-	#[with(true, false, false, false, true, (false, true, 32))]
+	#[with(true, false, false, true, (false, true, 32))]
 	scoped_pair: Pair,
 ) {
 	use aidash_domain::memory::{Bank, Change, Content, Mutation, Unit};

@@ -1,10 +1,10 @@
 use super::*;
 use aidash_domain::{
-	Artifact, ArtifactInput, RecoveryState, RunControl, RunPhase, RunState, Task, Workspace,
+	Artifact, ArtifactInput, RecoveryState, RunControl, RunPhase, RunState, Task, Thread,
 	context::{Context, ContextUsage},
 	provider::ToolCall,
 	run_state::{RawRun, ToolCallState, encode},
-	transactions::{Isolation, Participant},
+	transactions::{Isolation, Manifest, Participant, share::claim},
 };
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 #[fixture]
 fn task() -> Task {
-	serde_json::from_value(json!({"id":Uuid::from_u128(1),"workspace_id":Uuid::from_u128(2),"title":"Task","description":"Complete atomically","status":"RUNNING","requirements":{},"owner":"aidash://worker/agents/agent@1","created_by":"deployment_administrator","dependencies":[],"parent_id":null,"revision":3,"created_at":"2030-01-01T00:00:00Z"})).unwrap()
+	serde_json::from_value(json!({"id":Uuid::from_u128(1),"thread_id":Uuid::from_u128(2),"title":"Task","description":"Complete atomically","status":"RUNNING","requirements":{},"owner":"aidash://worker/agents/agent@1","created_by":"deployment_administrator","dependencies":[],"parent_id":null,"revision":3,"created_at":"2030-01-01T00:00:00Z"})).unwrap()
 }
 
 #[fixture]
@@ -29,7 +29,7 @@ fn run() -> RawRun {
 		..Default::default()
 	};
 	RawRun {
-		metadata: serde_json::from_value(json!({"id":Uuid::from_u128(4),"task_id":Uuid::from_u128(1),"workspace_id":Uuid::from_u128(2),"node":"brave-otter-k3m9q2xa","home_node":"aidash://home/brave-otter-k3m9q2xa","agent_id":"agent","agent_version":"1","phase":"TOOL_CALL","control":"ACTIVE","step":7,"revision":5,"observed_input_seq":0,"ledger_worker_ready":false,"error":null,"lease_owner":null,"lease_until":null,"updated_at":"2030-01-01T00:00:00Z"})).unwrap(),
+		metadata: serde_json::from_value(json!({"id":Uuid::from_u128(4),"task_id":Uuid::from_u128(1),"thread_id":Uuid::from_u128(2),"node":"brave-otter-k3m9q2xa","home_node":"aidash://home/brave-otter-k3m9q2xa","agent_id":"agent","agent_version":"1","phase":"TOOL_CALL","control":"ACTIVE","step":7,"revision":5,"observed_input_seq":0,"ledger_worker_ready":false,"error":null,"lease_owner":null,"lease_until":null,"updated_at":"2030-01-01T00:00:00Z"})).unwrap(),
 		context: json!(context),
 		pending: encode(&RunState::ToolCall(Box::default()), &RecoveryState::default()).unwrap(),
 	}
@@ -69,6 +69,15 @@ fn manifest(local: &str, mutations: Vec<Mutation>, other: Option<Participant>) -
 		deadline: "2030-01-01T00:00:00Z".parse().unwrap(),
 		participants,
 	}
+}
+
+const SEED: &str = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
+const HOME: &str = "aidash://home/brave-otter-k3m9q2xa";
+const WORKER: &str = "aidash://worker/brave-otter-k3m9q2xa";
+
+/// What the participant at `node` holds.
+fn sealed(manifest: &Manifest, node: &str) -> Share {
+	manifest.share(SEED, node).unwrap()
 }
 
 struct Scope {
@@ -114,20 +123,14 @@ impl Scope {
 }
 #[async_trait]
 impl MutationScope for Scope {
-	async fn replace_workspace(
-		&mut self,
-		id: Uuid,
-		revision: i64,
-		state: Value,
-	) -> Result<Workspace> {
-		self.call("workspace")?;
-		Ok(Workspace {
+	async fn replace_thread(&mut self, id: Uuid, revision: i64, title: String) -> Result<Thread> {
+		self.call("thread")?;
+		Ok(Thread {
 			scratch_space_id: uuid::Uuid::nil(),
 			node: "brave-otter-k3m9q2xa".parse().unwrap(),
 			id,
-			title: "Workspace".into(),
-			goal: "Goal".into(),
-			state,
+			title,
+			created_by: "subject".into(),
 			revision: revision + 1,
 			created_at: self.task.created_at,
 		})
@@ -160,7 +163,7 @@ impl MutationScope for Scope {
 		saved.revision += 1;
 		let created = Artifact {
 			id: Uuid::from_u128(8),
-			workspace_id: task.workspace_id,
+			thread_id: task.thread_id,
 			task_id: task.id,
 			kind: artifact.kind.clone(),
 			name: artifact.name.clone(),
@@ -177,15 +180,9 @@ impl MutationScope for Scope {
 		assert_eq!(task, self.task.id);
 		Ok(self.source)
 	}
-	async fn record_output(
-		&mut self,
-		run: Uuid,
-		workspace: Uuid,
-		kind: &str,
-		id: Uuid,
-	) -> Result<()> {
+	async fn record_output(&mut self, run: Uuid, thread: Uuid, kind: &str, id: Uuid) -> Result<()> {
 		self.call("output")?;
-		self.outputs.push((run, workspace, kind.into(), id));
+		self.outputs.push((run, thread, kind.into(), id));
 		Ok(())
 	}
 	async fn lock_run(&mut self, id: Uuid) -> Result<(RawRun, bool)> {
@@ -202,14 +199,9 @@ impl MutationScope for Scope {
 		assert_eq!(id, self.run.id);
 		Ok(())
 	}
-	async fn append_event(
-		&mut self,
-		workspace: Option<Uuid>,
-		kind: &str,
-		data: Value,
-	) -> Result<()> {
+	async fn append_event(&mut self, thread: Option<Uuid>, kind: &str, data: Value) -> Result<()> {
 		self.call("event")?;
-		self.events.push((workspace, kind.into(), data));
+		self.events.push((thread, kind.into(), data));
 		Ok(())
 	}
 }
@@ -235,16 +227,23 @@ async fn task_guards_precede_delegation_and_writes(
 		vec![completion()],
 		None,
 	);
-	let error = apply(&mut scope, "aidash://home/brave-otter-k3m9q2xa", &manifest)
-		.await
-		.unwrap_err();
+	let error = apply(
+		&mut scope,
+		"aidash://home/brave-otter-k3m9q2xa",
+		&sealed(&manifest, "aidash://home/brave-otter-k3m9q2xa"),
+	)
+	.await
+	.unwrap_err();
 	assert_eq!(error.to_string(), message);
 	assert_eq!(scope.calls, calls);
 	assert!(scope.events.is_empty());
 }
 
 #[rstest]
-#[case::missing_participant(None, "forbidden")]
+#[case::missing_participant(
+	None,
+	"delegated completion requires its participant's execution finalization"
+)]
 #[case::missing_pair(Some(vec![]), "delegated completion requires its participant's execution finalization")]
 #[case::another_task(Some(vec![Mutation::FinishRun { run_id: Uuid::from_u128(4), task_id: Uuid::from_u128(7), expected_revision: 5 }]), "delegated completion requires its participant's execution finalization")]
 #[tokio::test]
@@ -264,10 +263,14 @@ async fn delegated_task_requires_its_executor_pair(
 		peer,
 	);
 	assert_eq!(
-		apply(&mut scope, "aidash://home/brave-otter-k3m9q2xa", &manifest)
-			.await
-			.unwrap_err()
-			.to_string(),
+		apply(
+			&mut scope,
+			"aidash://home/brave-otter-k3m9q2xa",
+			&sealed(&manifest, "aidash://home/brave-otter-k3m9q2xa")
+		)
+		.await
+		.unwrap_err()
+		.to_string(),
 		message
 	);
 	assert_eq!(scope.calls, ["task", "children", "delegation"]);
@@ -287,16 +290,20 @@ async fn task_completion_keeps_provenance_and_event_after_the_selective_write(mu
 			mutations: vec![finalization()],
 		}),
 	);
-	apply(&mut scope, "aidash://home/brave-otter-k3m9q2xa", &manifest)
-		.await
-		.unwrap();
+	apply(
+		&mut scope,
+		"aidash://home/brave-otter-k3m9q2xa",
+		&sealed(&manifest, "aidash://home/brave-otter-k3m9q2xa"),
+	)
+	.await
+	.unwrap();
 	let key = format!("atomic:{}:task:{}", manifest.id, scope.task.id);
 	assert_eq!(scope.keys.as_slice(), std::slice::from_ref(&key));
 	assert_eq!(
 		scope.outputs,
 		[(
 			Uuid::from_u128(6),
-			scope.task.workspace_id,
+			scope.task.thread_id,
 			"artifact".into(),
 			Uuid::from_u128(8)
 		)]
@@ -319,9 +326,9 @@ async fn task_completion_keeps_provenance_and_event_after_the_selective_write(mu
 	assert_eq!(
 		scope.events,
 		[(
-			Some(scope.task.workspace_id),
+			Some(scope.task.thread_id),
 			"task.completed".into(),
-			json!({"task":task,"artifact":{"id":Uuid::from_u128(8),"workspace_id":scope.task.workspace_id,"task_id":scope.task.id,"kind":"text","name":"Answer","content":"Done","created_by":scope.task.owner,"idempotency_key":key,"created_at":scope.task.created_at}})
+			json!({"task":task,"artifact":{"id":Uuid::from_u128(8),"thread_id":scope.task.thread_id,"task_id":scope.task.id,"kind":"text","name":"Answer","content":"Done","created_by":scope.task.owner,"idempotency_key":key,"created_at":scope.task.created_at}})
 		)]
 	);
 }
@@ -352,7 +359,7 @@ async fn run_preconditions_take_precedence_over_corrupt_execution_state(
 		None,
 	);
 	assert!(
-		matches!(apply(&mut scope, "aidash://worker/brave-otter-k3m9q2xa", &manifest).await, Err(Error::Domain(aidash_domain::Error::Conflict(message))) if message == "run must be quiescent at its expected tool-call revision")
+		matches!(apply(&mut scope, "aidash://worker/brave-otter-k3m9q2xa", &sealed(&manifest, "aidash://worker/brave-otter-k3m9q2xa")).await, Err(Error::Domain(aidash_domain::Error::Conflict(message))) if message == "run must be quiescent at its expected tool-call revision")
 	);
 	assert_eq!(scope.calls, ["run"]);
 }
@@ -395,7 +402,7 @@ async fn execution_state_is_checked_before_home_pair_and_writes(
 		apply(
 			&mut scope,
 			"aidash://worker/brave-otter-k3m9q2xa",
-			&manifest
+			&sealed(&manifest, "aidash://worker/brave-otter-k3m9q2xa")
 		)
 		.await
 		.unwrap_err()
@@ -406,7 +413,10 @@ async fn execution_state_is_checked_before_home_pair_and_writes(
 }
 
 #[rstest]
-#[case::missing_home(None, "forbidden")]
+#[case::missing_home(
+	None,
+	"execution finalization requires the home task's atomic completion"
+)]
 #[case::missing_task(Some(vec![]), "execution finalization requires the home task's atomic completion")]
 #[tokio::test]
 async fn run_completion_requires_the_home_task_pair(
@@ -427,7 +437,7 @@ async fn run_completion_requires_the_home_task_pair(
 		apply(
 			&mut scope,
 			"aidash://worker/brave-otter-k3m9q2xa",
-			&manifest
+			&sealed(&manifest, "aidash://worker/brave-otter-k3m9q2xa")
 		)
 		.await
 		.unwrap_err()
@@ -444,7 +454,7 @@ async fn run_completion_requires_the_home_task_pair(
 async fn execution_event_preserves_raw_usage_and_home_visibility(
 	mut scope: Scope,
 	#[case] node: &str,
-	#[case] workspace: Option<Uuid>,
+	#[case] thread: Option<Uuid>,
 ) {
 	let (mutations, other) = if node == "aidash://home/brave-otter-k3m9q2xa" {
 		(vec![finalization(), completion()], None)
@@ -458,13 +468,15 @@ async fn execution_event_preserves_raw_usage_and_home_visibility(
 		)
 	};
 	let manifest = manifest(node, mutations, other);
-	apply(&mut scope, node, &manifest).await.unwrap();
+	apply(&mut scope, node, &sealed(&manifest, node))
+		.await
+		.unwrap();
 	assert_eq!(
 		scope.events[0],
 		(
-			workspace,
-			"run.completed".into(),
-			json!({"run_id":scope.run.id,"task_id":scope.run.task_id,"workspace_id":scope.run.workspace_id,"agent_id":"agent","phase":"COMPLETED","step":7,"error":null,"context_usage":{"input_tokens":11,"output_tokens":4,"context_window":128000,"compactions":2}})
+			thread,
+			"execution.completed".into(),
+			json!({"run_id":scope.run.id,"task_id":scope.run.task_id,"thread_id":scope.run.thread_id,"agent_id":"agent","phase":"COMPLETED","step":7,"error":null,"context_usage":{"input_tokens":11,"output_tokens":4,"context_window":128000,"compactions":2}})
 		)
 	);
 	assert_eq!(&scope.calls[..3], &["run", "complete_run", "event"]);
@@ -487,10 +499,14 @@ async fn provenance_failures_stop_event_publication(
 		None,
 	);
 	assert_eq!(
-		apply(&mut scope, "aidash://home/brave-otter-k3m9q2xa", &manifest)
-			.await
-			.unwrap_err()
-			.to_string(),
+		apply(
+			&mut scope,
+			"aidash://home/brave-otter-k3m9q2xa",
+			&sealed(&manifest, "aidash://home/brave-otter-k3m9q2xa")
+		)
+		.await
+		.unwrap_err()
+		.to_string(),
 		format!("fault:{failure}")
 	);
 	assert_eq!(scope.calls, calls);
@@ -505,12 +521,120 @@ async fn a_finished_runs_subnode_end_is_locked_before_any_event_of_the_manifest(
 		vec![completion(), finalization()],
 		None,
 	);
-	apply(&mut scope, "aidash://home/brave-otter-k3m9q2xa", &manifest)
-		.await
-		.unwrap();
+	apply(
+		&mut scope,
+		"aidash://home/brave-otter-k3m9q2xa",
+		&sealed(&manifest, "aidash://home/brave-otter-k3m9q2xa"),
+	)
+	.await
+	.unwrap();
 	assert_eq!(scope.end_locks, [(Uuid::from_u128(4), 0)]);
 	assert!(
 		scope.events.len() >= 2,
 		"the task and the Run events follow"
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_share_whose_part_is_for_another_node_is_refused(mut scope: Scope) {
+	let manifest = manifest(
+		HOME,
+		vec![completion()],
+		Some(Participant {
+			node_id: WORKER.into(),
+			mutations: vec![finalization()],
+		}),
+	);
+	assert!(matches!(
+		apply(&mut scope, HOME, &sealed(&manifest, WORKER)).await,
+		Err(Error::Forbidden)
+	));
+	assert!(scope.calls.is_empty());
+	assert!(scope.end_locks.is_empty());
+}
+
+/// The home Node never sees the executor's mutations; the executor's seal
+/// claims carry the pairing (ADR 0146).
+#[rstest]
+#[case::claimed(true)]
+#[case::unclaimed(false)]
+#[tokio::test]
+async fn delegated_completion_is_checked_through_the_executors_claims(
+	mut scope: Scope,
+	#[case] claimed: bool,
+) {
+	scope.delegated = Some(WORKER.into());
+	let manifest = manifest(
+		HOME,
+		vec![completion()],
+		Some(Participant {
+			node_id: WORKER.into(),
+			mutations: vec![finalization()],
+		}),
+	);
+	let mut share = sealed(&manifest, HOME);
+	assert_eq!(share.part.mutations, [completion()]);
+	let seal = share
+		.seals
+		.iter_mut()
+		.find(|seal| seal.node_id == WORKER)
+		.unwrap();
+	assert_eq!(seal.claims, [claim("finish_run", Uuid::from_u128(1))]);
+	if !claimed {
+		seal.claims.clear();
+	}
+	let result = apply(&mut scope, HOME, &share).await;
+	if claimed {
+		result.unwrap();
+		assert!(scope.calls.contains(&"complete_task"));
+	} else {
+		assert_eq!(
+			result.unwrap_err().to_string(),
+			"delegated completion requires its participant's execution finalization"
+		);
+		assert!(scope.keys.is_empty());
+	}
+}
+
+/// The executor never sees the home Node's mutations; the home seal's
+/// claims carry the pairing.
+#[rstest]
+#[case::claimed(true)]
+#[case::another_task(false)]
+#[tokio::test]
+async fn run_completion_is_checked_through_the_home_claims(
+	mut scope: Scope,
+	#[case] claimed: bool,
+) {
+	let manifest = manifest(
+		WORKER,
+		vec![finalization()],
+		Some(Participant {
+			node_id: HOME.into(),
+			mutations: vec![completion()],
+		}),
+	);
+	let mut share = sealed(&manifest, WORKER);
+	assert_eq!(share.part.mutations, [finalization()]);
+	let seal = share
+		.seals
+		.iter_mut()
+		.find(|seal| seal.node_id == HOME)
+		.unwrap();
+	assert_eq!(seal.claims, [claim("complete_task", Uuid::from_u128(1))]);
+	if !claimed {
+		seal.claims = vec![claim("complete_task", Uuid::from_u128(7))];
+	}
+	let result = apply(&mut scope, WORKER, &share).await;
+	if claimed {
+		result.unwrap();
+		assert_eq!(&scope.calls[..2], &["run", "complete_run"]);
+	} else {
+		assert_eq!(
+			result.unwrap_err().to_string(),
+			"execution finalization requires the home task's atomic completion"
+		);
+		assert_eq!(scope.calls, ["run"]);
+	}
 }

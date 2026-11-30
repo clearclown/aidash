@@ -52,7 +52,7 @@ impl Reader {
 			id: Uuid::from_u128(3),
 			task_id: task().id,
 			task_revision: task().revision,
-			workspace_id: task().workspace_id,
+			thread_id: task().thread_id,
 			node_id: "aidash://receiver".into(),
 			tenant: "tenant".into(),
 			credential_id: Uuid::from_u128(4),
@@ -69,6 +69,7 @@ impl Reader {
 			task_id: task().id,
 			task_revision: task().revision,
 			initial_task: json!(task()),
+			activated: true,
 		};
 		let mut base = Scope::new();
 		base.subjects = vec!["viewer".into()];
@@ -115,8 +116,8 @@ impl SourceAuthorityScope for Producer<'_> {
 	) -> Result<()> {
 		self.base.generation_home(task, node, generation).await
 	}
-	async fn source_workspace(&mut self, id: Uuid) -> Result<Resource> {
-		self.base.source_workspace(id).await
+	async fn source_thread(&mut self, id: Uuid) -> Result<Resource> {
+		self.base.source_thread(id).await
 	}
 	async fn source_task_resource(&mut self, task: &Task) -> Result<Resource> {
 		self.base.source_task_resource(task).await
@@ -127,6 +128,10 @@ impl SourceAuthorityScope for Producer<'_> {
 }
 #[async_trait]
 impl ProducerScope for Producer<'_> {
+	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
+		result
+	}
+
 	async fn producer_semantic_sources(&mut self, _: Uuid) -> Result<()> {
 		if self.base.reject_unknown
 			&& self
@@ -347,7 +352,7 @@ async fn authorized_source_leaf_records_only_the_exact_admission_dependency() {
 async fn required_home_disclosure_recheck_restores_admitted_provider_attributes() {
 	let provider = |id: &str| json!({"node_id":"aidash://home","entry":{"id":id,"version":"1"},"digest":"digest","configuration_digest":"config"});
 	let mut reader = Reader::new();
-	reader.grant.as_mut().unwrap().semantic = json!({"mode":"required_home","home_lineage":[],"execution_lineage":[],"version":1,"index_revision":1,"index_digest":"index","embedding":provider("embedding"),"decider":provider("decider"),"summarizer":provider("summarizer")});
+	reader.grant.as_mut().unwrap().semantic = json!({"mode":"required_home","home_lineage":[],"execution_lineage":[],"version":1,"index_revision":1,"index_digest":"index","embedding":provider("embedding")});
 	assert!(
 		use_case::visible(
 			&mut reader,
@@ -358,20 +363,14 @@ async fn required_home_disclosure_recheck_restores_admitted_provider_attributes(
 		.await
 		.unwrap()
 	);
-	let (_, workspace, _) = reader
+	let (_, thread, _) = reader
 		.base
 		.calls
 		.iter()
 		.find(|(action, ..)| action == "semantic.disclose")
 		.unwrap();
-	assert_eq!(
-		workspace.attributes["decider"],
-		json!({"id":"decider","version":"1"})
-	);
-	assert_eq!(
-		workspace.attributes["summarizer"],
-		json!({"id":"summarizer","version":"1"})
-	);
+	assert!(thread.attributes.get("inference_model").is_some());
+	assert!(thread.attributes.get("summarizer").is_none());
 }
 #[rstest]
 #[tokio::test]

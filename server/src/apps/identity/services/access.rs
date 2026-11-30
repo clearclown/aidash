@@ -20,11 +20,11 @@ use uuid::Uuid;
 #[path = "visibility.rs"]
 mod visibility;
 
-pub(super) fn subnode_workspace_write(action: &str) -> bool {
+pub(super) fn subnode_thread_write(action: &str) -> bool {
 	matches!(
 		action,
-		"workspace.update"
-			| "workspace.share"
+		"thread.update"
+			| "thread.share"
 			| "task.create"
 			| "task.update"
 			| "task.claim"
@@ -102,7 +102,7 @@ impl RecordedKey {
 
 /// A repeated read hands over nothing a recorded row does not already say.
 fn read_action(action: &str) -> bool {
-	action.ends_with(".read") || action == "workspace.events"
+	action.ends_with(".read") || action == "thread.events"
 }
 
 #[derive(Default)]
@@ -117,11 +117,16 @@ pub(crate) struct AccessTransaction {
 	// valid only while this transaction retains its policy lease.
 	live_nodes: std::collections::BTreeSet<(String, String)>,
 	live_nodes_epoch: u64,
-	// One walk reaches the same Workspace once per read. Its owner is held by the
-	// share lock when `lock` was asked for, and neither fact changes for a live row.
-	workspace_owners: std::collections::BTreeMap<(Uuid, bool), String>,
-	workspace_nodes: std::collections::BTreeMap<Uuid, String>,
-	workspaces_epoch: u64,
+	// One walk reaches the same Thread once per read. Its owner is held by the
+	// share lock when `lock` was asked for, and neither fact changes for a live
+	// row. Its Duty is read in the same statement but is not locked: a Duty
+	// deleted while this transaction runs may still show here (#1008).
+	thread_owners: std::collections::BTreeMap<
+		(Uuid, bool),
+		aidash_application::ports::authorization::threads::ThreadOwner,
+	>,
+	thread_nodes: std::collections::BTreeMap<Uuid, String>,
+	threads_epoch: u64,
 }
 
 impl AccessTransaction {
@@ -132,9 +137,9 @@ impl AccessTransaction {
 			admissions_epoch: 0,
 			live_nodes: Default::default(),
 			live_nodes_epoch: 0,
-			workspace_owners: Default::default(),
-			workspace_nodes: Default::default(),
-			workspaces_epoch: 0,
+			thread_owners: Default::default(),
+			thread_nodes: Default::default(),
+			threads_epoch: 0,
 		}
 	}
 
@@ -161,41 +166,64 @@ impl AccessTransaction {
 		debug_assert!(self.transaction.is_none());
 		self.admissions.clear();
 		self.live_nodes.clear();
-		self.forget_workspaces();
+		self.forget_threads();
 		self.transaction = Some(transaction);
 	}
 
-	fn forget_workspaces(&mut self) {
-		self.workspace_owners.clear();
-		self.workspace_nodes.clear();
+	fn forget_threads(&mut self) {
+		self.thread_owners.clear();
+		self.thread_nodes.clear();
 	}
 
 	/// A savepoint rollback may have released the locks these facts rest on.
-	fn current_workspaces(&mut self) {
+	fn current_threads(&mut self) {
 		let epoch = self
 			.transaction
 			.as_ref()
 			.map_or(0, |transaction| transaction.lock_epoch());
-		if epoch != self.workspaces_epoch {
-			self.forget_workspaces();
-			self.workspaces_epoch = epoch;
+		if epoch != self.threads_epoch {
+			self.forget_threads();
+			self.threads_epoch = epoch;
 		}
 	}
 
-	pub(crate) fn workspace_owner(&mut self, id: Uuid, lock: bool) -> Option<String> {
-		self.current_workspaces();
-		self.workspace_owners.get(&(id, lock)).cloned()
+	pub(crate) fn thread_owner(
+		&mut self,
+		id: Uuid,
+		lock: bool,
+	) -> Option<aidash_application::ports::authorization::threads::ThreadOwner> {
+		self.current_threads();
+		self.thread_owners
+			.get(&(id, lock))
+			.or_else(|| {
+				(!lock)
+					.then(|| self.thread_owners.get(&(id, true)))
+					.flatten()
+			})
+			.cloned()
 	}
 
-	pub(crate) fn remember_workspace_owner(&mut self, id: Uuid, lock: bool, owner: &str) {
-		self.current_workspaces();
-		self.workspace_owners.insert((id, lock), owner.to_owned());
+	pub(crate) fn remember_thread_owner(
+		&mut self,
+		id: Uuid,
+		lock: bool,
+		owner: &aidash_application::ports::authorization::threads::ThreadOwner,
+	) {
+		self.current_threads();
+		self.thread_owners.insert((id, lock), owner.clone());
+	}
+
+	/// Forgets the owner held for a Thread whose owner this transaction just
+	/// changed (#1011), so the next check reads the new one.
+	pub(crate) fn forget_thread_owner(&mut self, id: Uuid) {
+		self.thread_owners.remove(&(id, false));
+		self.thread_owners.remove(&(id, true));
 	}
 
 	fn take(&mut self) -> Option<crate::database::native::Transaction> {
 		self.admissions.clear();
 		self.live_nodes.clear();
-		self.forget_workspaces();
+		self.forget_threads();
 		self.transaction.take()
 	}
 
@@ -275,10 +303,24 @@ enum Scope {
 pub(crate) struct Access {
 	pub marketplace_audit: Option<serde_json::Value>,
 	pub core_gc_complete: bool,
-	pub(super) remote_read_cache: std::collections::BTreeMap<(Uuid, String), bool>,
+	pub(super) remote_read_cache: std::collections::BTreeMap<
+		(Uuid, String),
+		aidash_application::ports::federation::registry_reads::RemoteReads,
+	>,
 	/// Nodes that did not answer a check within this authority (#751). They
 	/// are not asked again, and no negative verdict is kept while any is set.
 	pub(super) unavailable_peers: std::collections::BTreeSet<String>,
+	/// The Node the row being checked gave up on, if any (#770). A list loop
+	/// clears it when a row starts and takes it when the row is not visible, so a
+	/// refusal is never counted and a silent Node is, once per row.
+	pub(crate) row_silence: Option<String>,
+	/// Whether this authority serves a list, search or event read, which leaves
+	/// a Node alone for a while after it did not answer (#770). A single read, a
+	/// Read Recheck and an inference stream always ask.
+	pub(crate) lists: bool,
+	/// Items a native read loop left out because a Node did not answer, until its
+	/// caller takes them (#770). Loops in the application crate count their own.
+	pub(crate) unconfirmed: aidash_domain::unconfirmed::Tally,
 	/// Whether a `require` of this authority has denied. Such a denial is a
 	/// real refusal, so it is never reported as a Node that could not answer.
 	pub(super) denied: bool,
@@ -298,18 +340,18 @@ pub(crate) struct Access {
 	/// disclosure check holds none, so its remote proofs are unavailable.
 	pub(crate) wire: Option<crate::apps::federation::remote::services::wire::Wire>,
 	pub(crate) node_id: String,
-	/// The Node of the Workspace or Run this authority serves, once known.
+	/// The Node of the Thread or Run this authority serves, once known.
 	/// Catalog Approvals are per Node; an Access with no Node yet uses the
 	/// Tenant's default Node.
 	pub(crate) node: Option<aidash_domain::nodes::NodeName>,
 	/// The address of `node`, which Federation references name Nodes by.
 	pub(crate) node_address: Option<String>,
 	pub(crate) dependency_frontier: Option<Vec<super::peer::dependencies::Reference>>,
-	/// The Subnode Workspaces a Read Recheck in progress has opened, one entry per
+	/// The Subnode Threads a Read Recheck in progress has opened, one entry per
 	/// Run it is checking, and what each Run opens.
-	pub(crate) recheck_workspaces: Vec<Vec<Uuid>>,
-	pub(crate) subnode_workspaces: std::collections::BTreeMap<Uuid, Vec<Uuid>>,
-	/// Which Run created the Subnode that owns a Workspace, if any.
+	pub(crate) recheck_threads: Vec<Vec<Uuid>>,
+	pub(crate) subnode_threads: std::collections::BTreeMap<Uuid, Vec<Uuid>>,
+	/// Which Run created the Subnode that owns a Thread, if any.
 	pub(crate) subnode_creators: std::collections::BTreeMap<Uuid, Option<Uuid>>,
 	pub tx: AccessTransaction,
 	pub identity: SubjectIdentity,
@@ -340,11 +382,17 @@ pub(crate) struct Access {
 	pub(super) pool: Pool,
 	pub read_run: Option<Uuid>,
 	pub read_grant: Option<Uuid>,
+	pub(crate) grant_dependency_checks:
+		Option<aidash_application::authorization::source::grants::DependencyChecks>,
 	/// A batchable read loads its Working Area and records without excluding concurrent reads.
 	pub shared_area: bool,
-	/// A remote worker's Home Workspace corpus digest, from the describe reply
+	/// A remote worker's Home Thread corpus digest, from the describe reply
 	/// that refreshed this authority (#191). `None` for every other Access.
 	pub(crate) home_corpus_digest: Option<String>,
+	/// The tools the Home's Description requests, from the same reply. `None` when it carries
+	/// none (the Home shares the receiver's Tenant) and for every other Access.
+	pub(crate) home_tool_request:
+		Option<aidash_domain::federation::tool_lists::FederationToolRequest>,
 	pub(super) environment: Value,
 }
 
@@ -359,10 +407,14 @@ pub(crate) struct PublicationContext {
 	approved_catalog: std::collections::BTreeSet<(String, String)>,
 	cached_runs: std::collections::BTreeMap<(Uuid, Uuid), bool>,
 	cached_humans: std::collections::BTreeMap<Uuid, bool>,
-	remote_read_cache: std::collections::BTreeMap<(Uuid, String), bool>,
+	remote_read_cache: std::collections::BTreeMap<
+		(Uuid, String),
+		aidash_application::ports::federation::registry_reads::RemoteReads,
+	>,
 	/// The reader's silent Nodes and its own denial (#751): a mark made under
 	/// the publisher's identity must never name a Node to the reader.
 	unavailable_peers: std::collections::BTreeSet<String>,
+	row_silence: Option<String>,
 	denied: bool,
 	silent_events: u64,
 	silent_last: Option<String>,
@@ -450,7 +502,7 @@ impl Access {
 		&self.pool
 	}
 	// The same compound operation can narrow its subject chain or change the
-	// workspace context. Never reuse a read decision from its earlier authority.
+	// thread context. Never reuse a read decision from its earlier authority.
 	pub(crate) fn authority_context(&self) -> String {
 		crate::registry::digest(
 			&json!({"subjects":self.subjects,"context":self.context,"environment":self.environment}),
@@ -634,6 +686,9 @@ impl Access {
 			core_gc_complete: false,
 			remote_read_cache: Default::default(),
 			unavailable_peers: Default::default(),
+			row_silence: None,
+			lists: false,
+			unconfirmed: Default::default(),
 			denied: false,
 			silent_events: 0,
 			silent_last: None,
@@ -642,8 +697,8 @@ impl Access {
 			read_verdicts: Default::default(),
 			read_block: None,
 			dependency_frontier: None,
-			recheck_workspaces: Default::default(),
-			subnode_workspaces: Default::default(),
+			recheck_threads: Default::default(),
+			subnode_threads: Default::default(),
 			subnode_creators: Default::default(),
 			wire,
 			node_id: node.to_owned(),
@@ -671,8 +726,10 @@ impl Access {
 			pool: pool.clone(),
 			read_run: None,
 			read_grant: None,
+			grant_dependency_checks: None,
 			shared_area: false,
 			home_corpus_digest: None,
+			home_tool_request: None,
 			environment: json!({"node_id":node,"transport":"api"}),
 		}
 	}
@@ -707,7 +764,15 @@ impl Access {
 			}
 		}
 		if identity.credential_id != self.identity.credential_id {
-			identity.lock_credential(&mut self.tx).await?;
+			identity
+				.lock_credential(&mut self.tx)
+				.await
+				.map_err(|error| match error {
+					// A publisher's suspension is not this Run's: it stays a plain
+					// refusal rather than a pause that waits on another Account.
+					Error::AccountSuspended { .. } => Error::Forbidden,
+					error => error,
+				})?;
 		}
 		let old = PublicationContext {
 			identity: std::mem::replace(&mut self.identity, identity),
@@ -724,6 +789,7 @@ impl Access {
 			cached_humans: std::mem::take(&mut self.cached_humans),
 			remote_read_cache: std::mem::take(&mut self.remote_read_cache),
 			unavailable_peers: std::mem::take(&mut self.unavailable_peers),
+			row_silence: self.row_silence.take(),
 			denied: std::mem::take(&mut self.denied),
 			silent_events: std::mem::take(&mut self.silent_events),
 			silent_last: self.silent_last.take(),
@@ -763,6 +829,7 @@ impl Access {
 		self.cached_humans = old.cached_humans;
 		self.remote_read_cache = old.remote_read_cache;
 		self.unavailable_peers = old.unavailable_peers;
+		self.row_silence = old.row_silence;
 		self.denied = old.denied;
 		self.silent_events = old.silent_events;
 		self.silent_last = old.silent_last;
@@ -790,6 +857,9 @@ impl Access {
 			core_gc_complete: false,
 			remote_read_cache: Default::default(),
 			unavailable_peers: Default::default(),
+			row_silence: None,
+			lists: false,
+			unconfirmed: Default::default(),
 			denied: false,
 			silent_events: 0,
 			silent_last: None,
@@ -798,8 +868,8 @@ impl Access {
 			read_verdicts: Default::default(),
 			read_block: None,
 			dependency_frontier: None,
-			recheck_workspaces: Default::default(),
-			subnode_workspaces: Default::default(),
+			recheck_threads: Default::default(),
+			subnode_threads: Default::default(),
 			subnode_creators: Default::default(),
 			wire: lease.wire.clone(),
 			node_id: lease.node_id.clone(),
@@ -827,8 +897,10 @@ impl Access {
 			pool: pool.clone(),
 			read_run: lease.read_run,
 			read_grant: lease.read_grant,
+			grant_dependency_checks: None,
 			shared_area: false,
 			home_corpus_digest: None,
+			home_tool_request: None,
 			environment: lease.environment.clone(),
 		})
 	}
@@ -880,11 +952,13 @@ impl Access {
 			&mut **self.tx,
 			run_id,
 			policy.as_ref(),
+			aidash_application::ports::accounts::Recheck::WithinT,
 		)
 		.await?;
 		self.tx.admissions.clear();
 		self.remote_read_cache.clear();
 		self.unavailable_peers.clear();
+		self.row_silence = None;
 		self.denied = false;
 		self.checking_reads.clear();
 		self.read_verdicts.clear();
@@ -935,13 +1009,13 @@ impl Access {
 		self.environment["transport"] = json!("worker");
 	}
 
-	pub async fn workspace(&mut self, id: Uuid) -> Result<Resource> {
-		let resource = aidash_application::authorization::workspaces::resource(
+	pub async fn thread(&mut self, id: Uuid) -> Result<Resource> {
+		let resource = aidash_application::authorization::threads::resource(
 			&mut crate::bootstrap::run_visibility_scope(self),
 			id,
 		)
 		.await?;
-		let node = self.workspace_node(id).await?;
+		let node = self.thread_node(id).await?;
 		self.set_node(node);
 		Ok(resource)
 	}
@@ -970,7 +1044,10 @@ impl Access {
 		Ok(self.resource(
 			"node",
 			node.name.as_str(),
-			json!({"label":node.label,"default":node.default}),
+			crate::apps::identity::repositories::nodes::policy_attributes(
+				&node.label,
+				node.default,
+			),
 		))
 	}
 
@@ -993,25 +1070,25 @@ impl Access {
 		Ok(())
 	}
 
-	/// The Node of a Workspace of this Access's Tenant.
-	pub(crate) async fn workspace_node(
+	/// The Node of a Thread of this Access's Tenant.
+	pub(crate) async fn thread_node(
 		&mut self,
-		workspace: Uuid,
+		thread: Uuid,
 	) -> Result<aidash_domain::nodes::NodeName> {
-		self.tx.current_workspaces();
-		let name: String = match self.tx.workspace_nodes.get(&workspace) {
+		self.tx.current_threads();
+		let name: String = match self.tx.thread_nodes.get(&thread) {
 			Some(name) => name.clone(),
 			None => {
 				let name: String = crate::database::native::query_scalar(
 					&Query::select()
 						.column(Alias::new("node"))
-						.from(Alias::new("workspaces"))
-						.and_where(Expr::col(Alias::new("id")).eq(Expr::value(workspace)))
+						.from(Alias::new("threads"))
+						.and_where(Expr::col(Alias::new("id")).eq(Expr::value(thread)))
 						.to_string(PostgresQueryBuilder),
 				)
 				.scalar_one(&mut **self.tx)
 				.await?;
-				self.tx.workspace_nodes.insert(workspace, name.clone());
+				self.tx.thread_nodes.insert(thread, name.clone());
 				name
 			}
 		};
@@ -1021,7 +1098,7 @@ impl Access {
 		Ok(aidash_domain::nodes::NodeName::parse(&name)?)
 	}
 
-	/// The Node whose Catalog Approvals apply: the Workspace's or Run's once an
+	/// The Node whose Catalog Approvals apply: the Thread's or Run's once an
 	/// operation has named it, the Tenant's default Node otherwise.
 	pub(crate) async fn catalog_node(&mut self) -> Result<aidash_domain::nodes::NodeName> {
 		if let Some(node) = &self.node {
@@ -1059,19 +1136,19 @@ impl Access {
 		})
 	}
 
-	/// A dissolved Subnode Workspace is retained for reading and citations.
+	/// A dissolved Subnode Thread is retained for reading and citations.
 	/// User mutations hold a shared Subnode lock until their transaction commits;
 	/// dissolution takes the exclusive lock. A Run's writes are not checked here
 	/// (see `decide`): each path that writes for a Run must call
 	/// `subnodes::require_writable` first in its own transaction.
-	pub(crate) async fn ensure_subnode_writable(&mut self, workspace: Uuid) -> Result<()> {
+	pub(crate) async fn ensure_subnode_writable(&mut self, thread: Uuid) -> Result<()> {
 		use reinhardt::db::orm::{QueryRow, execution::convert_values};
 		use reinhardt::query::LockType;
 		let (sql, values) = Query::select()
 			.column(Alias::new("state"))
 			.from(Alias::new("subnodes"))
 			.and_where(Expr::col("tenant").eq(self.identity.tenant.clone()))
-			.and_where(Expr::col("workspace_id").eq(Expr::value(workspace)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.lock(LockType::Share)
 			.build(PostgresQueryBuilder);
 		if let Some(row) = self
@@ -1094,13 +1171,21 @@ impl Access {
 			.await
 			.map(|verdict| verdict == Verdict::Allowed)
 	}
+
+	/// Evaluate a display hint with the current authority and no decision audit.
+	pub(crate) async fn decide_hint(&mut self, resource: &Resource, action: &str) -> Result<bool> {
+		let audit = std::mem::replace(&mut self.audit, false);
+		let result = self.decide(resource, action).await;
+		self.audit = audit;
+		result
+	}
 	/// [`Self::decide`], and whether a refusal comes from the Subnode read-only rule rather than
 	/// from the Tenant's policy. The rule is structural: no change of policy lifts it.
 	async fn decide_with_cause(&mut self, resource: &Resource, action: &str) -> Result<Verdict> {
 		// Within one authority, a repeated allow needs no second evaluation. A
 		// denial is evaluated and recorded every time. So is a write a Subnode can
 		// fence: the fence closes between two identical checks.
-		let repeat = (self.audit_class(action).1 && !subnode_workspace_write(action))
+		let repeat = (self.audit_class(action).1 && !subnode_thread_write(action))
 			.then(|| self.repeat_key(resource, action));
 		if let Some(key) = &repeat
 			&& self.read_lookups.allowed.contains(key)
@@ -1121,40 +1206,60 @@ impl Access {
 				}
 			}
 		}
-		// A Subnode creator reads, but never writes, the Subnode's Workspace.
-		if self.inherited_lease && subnode_workspace_write(action) {
-			let workspace = resource
+		// A Subnode creator reads, but never writes, the Subnode's Thread.
+		if self.inherited_lease && subnode_thread_write(action) {
+			let thread = resource
 				.attributes
-				.get("workspace_id")
+				.get("thread_id")
 				.and_then(Value::as_str)
-				.or_else(|| (resource.kind == "workspace").then_some(resource.id.as_str()))
+				.or_else(|| (resource.kind == "thread").then_some(resource.id.as_str()))
 				.and_then(|id| Uuid::parse_str(id).ok());
-			if workspace.is_some_and(|workspace| {
-				aidash_application::authorization::workspaces::subnode_read_workspace(
+			if thread.is_some_and(|thread| {
+				aidash_application::authorization::threads::subnode_read_thread(
 					&self.context,
-					workspace,
+					thread,
 				)
 			}) {
 				return Ok(Verdict::SubnodeReadOnly);
 			}
 		}
-		if self.read_run.is_none() && subnode_workspace_write(action) {
-			let workspace = resource
+		if self.read_run.is_none() && subnode_thread_write(action) {
+			let thread = resource
 				.attributes
-				.get("workspace_id")
+				.get("thread_id")
 				.and_then(Value::as_str)
-				.or_else(|| (resource.kind == "workspace").then_some(resource.id.as_str()))
+				.or_else(|| (resource.kind == "thread").then_some(resource.id.as_str()))
 				.and_then(|id| Uuid::parse_str(id).ok());
-			if let Some(workspace) = workspace {
-				self.ensure_subnode_writable(workspace).await?;
+			if let Some(thread) = thread {
+				self.ensure_subnode_writable(thread).await?;
 			}
 		}
-		let allowed = aidash_application::authorization::lease::decide(
+		let mut allowed = aidash_application::authorization::lease::decide(
 			&mut crate::bootstrap::run_visibility_scope(self),
 			resource,
 			action,
 		)
 		.await?;
+		// A Node administrator reads every Thread of their Node and its events
+		// (#1008, ADR 0140), unless a policy denies them the Thread by name. It
+		// is a person's view: a Run's chain stays confined to its own Thread.
+		if !allowed
+			&& !self.inherited_lease
+			&& self.read_run.is_none()
+			&& resource.kind == "thread"
+			&& matches!(action, "thread.read" | "thread.events")
+			&& !self.last_policy_explicit_deny
+			&& let Ok(thread) = Uuid::parse_str(&resource.id)
+		{
+			let node = self.thread_node(thread).await?;
+			let node = self.node_resource(&node).await?;
+			allowed = aidash_application::authorization::lease::decide(
+				&mut crate::bootstrap::run_visibility_scope(self),
+				&node,
+				aidash_domain::identity::tenant_administration::NODE_ADMINISTER,
+			)
+			.await?;
+		}
 		if allowed && let Some(key) = repeat {
 			self.read_lookups.allowed.insert(key);
 		}
@@ -1171,6 +1276,7 @@ impl Access {
 			"revision": self.snapshot.revision,
 			"subjects": self.subjects,
 			"environment": self.environment,
+			"audit": self.audit,
 			"action": action,
 			"resource": resource,
 		})
@@ -1374,17 +1480,26 @@ impl Access {
 		std::mem::take(&mut self.unavailable_peers)
 	}
 
-	/// Mark Nodes that another identity of this authority found silent, but
-	/// only those this reader may discover: to any other reader a silent Node
-	/// is the plain refusal it always was.
+	/// Preserve discoverable peer marks from the publisher for retries. Only
+	/// its final row outcome may identify an unconfirmed row to the reader.
 	pub(crate) async fn adopt_silent_peers(
 		&mut self,
 		nodes: impl IntoIterator<Item = String>,
+		row_silence: Option<String>,
 	) -> Result<()> {
+		let mut nodes: std::collections::BTreeSet<String> = nodes.into_iter().collect();
+		if let Some(node) = &row_silence {
+			nodes.insert(node.clone());
+		}
 		for node in nodes {
 			let resource = self.resource("node", &node, json!({"remote_node":node}));
 			if self.decide(&resource, "federation.discover").await? {
-				self.mark_peer_unavailable(&node);
+				let earlier = self.row_silence.take();
+				self.skip_peer(&node);
+				self.row_silence = earlier;
+				if row_silence.as_deref() == Some(node.as_str()) {
+					self.row_silence.get_or_insert(node);
+				}
 			}
 		}
 		Ok(())
@@ -1467,6 +1582,47 @@ impl Access {
 		refusal_note::set(
 			refusal_note::Note::new(RefusalCheck::Policy, Some(action)).subject(subject.cloned()),
 		);
+	}
+
+	/// Compare the refusals of a paused Run across automatic resume attempts.
+	/// Canonicalize their order because the order of independent reads can vary.
+	pub(crate) fn suspension_resume_refusal(&self, epoch: u64, refusal: &Error) -> String {
+		let deny_rules: std::collections::BTreeSet<_> = self
+			.snapshot
+			.bundle
+			.policies
+			.iter()
+			.filter(|policy| policy.effect == aidash_domain::policy::Effect::Deny)
+			.map(|policy| &policy.id)
+			.collect();
+		let mut decisions: Vec<_> = self
+			.pending_decisions
+			.iter()
+			.filter(|row| !row.decision.allowed)
+			.map(|row| {
+				let matched_denies: Vec<_> = row
+					.decision
+					.matched_policies
+					.iter()
+					.filter(|id| deny_rules.contains(id))
+					.collect();
+				crate::registry::digest(&json!([
+					row.input.subject,
+					row.input.action,
+					row.input.resource.kind,
+					row.input.resource.id,
+					row.decision.reason,
+					matched_denies,
+				]))
+			})
+			.collect();
+		decisions.sort_unstable();
+		decisions.dedup();
+		crate::registry::digest(&json!([epoch, format!("{refusal:?}"), decisions]))
+	}
+
+	pub(crate) fn discard_pending_decisions(&mut self) {
+		self.pending_decisions.clear();
 	}
 
 	pub async fn finish<T>(mut self, result: Result<T>) -> Result<T> {
@@ -1636,17 +1792,30 @@ impl NativeAccess {
 	pub(crate) fn reach(&self) -> crate::apps::federation::remote::services::wire::Reach {
 		self.access.reach()
 	}
-	pub(crate) fn cached_remote_read(&self, run: Uuid) -> Option<bool> {
+	pub(crate) fn cached_remote_read(
+		&self,
+		run: Uuid,
+	) -> Option<aidash_application::ports::federation::registry_reads::RemoteReads> {
 		self.access.cached_remote_read(run)
 	}
-	pub(crate) fn remember_remote_read(&mut self, run: Uuid, visible: bool) {
-		self.access.remember_remote_read(run, visible);
+	pub(crate) fn remember_remote_read(
+		&mut self,
+		run: Uuid,
+		reads: aidash_application::ports::federation::registry_reads::RemoteReads,
+	) {
+		self.access.remember_remote_read(run, reads);
 	}
 	pub(crate) fn peer_unavailable(&self, node: &str) -> bool {
 		self.access.peer_unavailable(node)
 	}
 	pub(crate) fn mark_peer_unavailable(&mut self, node: &str) {
 		self.access.mark_peer_unavailable(node);
+	}
+	pub(crate) fn skip_peer(&mut self, node: &str) {
+		self.access.skip_peer(node);
+	}
+	pub(crate) fn peer_answered(&mut self, node: &str) {
+		self.access.peer_answered(node);
 	}
 }
 
@@ -1660,29 +1829,110 @@ impl Access {
 			self.tx.distribution_hold(),
 		)
 	}
-	pub(crate) fn cached_remote_read(&self, run: Uuid) -> Option<bool> {
+	pub(crate) fn cached_remote_read(
+		&self,
+		run: Uuid,
+	) -> Option<aidash_application::ports::federation::registry_reads::RemoteReads> {
 		self.remote_read_cache
 			.get(&(run, self.authority_context()))
-			.copied()
+			.cloned()
 	}
-	pub(crate) fn remember_remote_read(&mut self, run: Uuid, visible: bool) {
+	pub(crate) fn remember_remote_read(
+		&mut self,
+		run: Uuid,
+		reads: aidash_application::ports::federation::registry_reads::RemoteReads,
+	) {
 		// A refusal reached while a Node did not answer may be that Node's
 		// silence, so it is asked again and not remembered (#751).
-		if !visible && !self.unavailable_peers.is_empty() {
+		if reads != aidash_application::ports::federation::registry_reads::RemoteReads::Visible
+			&& !self.unavailable_peers.is_empty()
+		{
 			return;
 		}
 		self.remote_read_cache
-			.insert((run, self.authority_context()), visible);
+			.insert((run, self.authority_context()), reads);
+	}
+	pub(crate) fn has_silent_peers(&self) -> bool {
+		!self.unavailable_peers.is_empty()
 	}
 	pub(crate) fn peer_unavailable(&self, node: &str) -> bool {
-		self.unavailable_peers.contains(node)
+		self.unavailable_peers.contains(node) || self.recently_silent(node)
 	}
 	/// A check met a Node that did not answer: now, or earlier in this authority,
 	/// when it was not asked again. Each meeting counts for the call that made it.
 	pub(crate) fn mark_peer_unavailable(&mut self, node: &str) {
+		self.skip_peer(node);
+		if let Some(silent) = self.silence_memory() {
+			silent.note(&self.identity.tenant, node);
+		}
+	}
+	/// The row being checked stops at a Node known to be silent, without asking
+	/// it again. Unlike a mark, this does not extend the process's memory.
+	pub(crate) fn skip_peer(&mut self, node: &str) {
 		self.unavailable_peers.insert(node.into());
 		self.silent_events += 1;
 		self.silent_last = Some(node.into());
+		self.row_silence.get_or_insert_with(|| node.into());
+	}
+	/// A Node answered, with a verdict or a refusal.
+	pub(crate) fn peer_answered(&mut self, node: &str) {
+		if let Some(silent) = self.wire.as_ref().map(|wire| &wire.silent) {
+			silent.clear(&self.identity.tenant, node);
+		}
+	}
+	/// The process's memory of silent Nodes, only for an authority that can ask
+	/// another Node at all: one built without peers asks nobody, so it neither
+	/// reads the memory nor blames a Node nobody asked (#751).
+	fn silence_memory(
+		&self,
+	) -> Option<&crate::apps::federation::remote::services::wire::SilentNodes> {
+		self.wire
+			.as_ref()
+			.filter(|wire| wire.runtime.is_some())
+			.map(|wire| wire.silent.as_ref())
+	}
+	fn recently_silent(&self, node: &str) -> bool {
+		self.lists
+			&& self
+				.silence_memory()
+				.is_some_and(|silent| silent.recent(&self.identity.tenant, node))
+	}
+	/// A native read loop leaves one item out because `node` did not answer.
+	pub(crate) fn leave_out(
+		&mut self,
+		node: &str,
+		kind: aidash_domain::unconfirmed::Kind,
+		thread: Uuid,
+	) {
+		self.unconfirmed.record(node, kind, thread);
+	}
+	/// What native read loops have left out since the last call.
+	pub(crate) fn take_unconfirmed(&mut self) -> aidash_domain::unconfirmed::Tally {
+		std::mem::take(&mut self.unconfirmed)
+	}
+	/// A list loop's row begins.
+	pub(crate) fn begin_row(&mut self) {
+		// A prior row may have cached a partial pass before a peer fell silent.
+		// Recheck each following row under the same authority; the silence memory
+		// avoids another network wait, but cannot authorize its dependencies.
+		if !self.unavailable_peers.is_empty() {
+			self.read_verdicts.clear();
+			self.read_lookups.forget_passes();
+			self.remote_read_cache.clear();
+		}
+		self.row_silence = None;
+	}
+	/// The Node the row being checked gave up on, if any.
+	pub(crate) fn row_silence(&self) -> Option<String> {
+		self.row_silence.clone()
+	}
+	/// The Node the row gave up on, after its check.
+	pub(crate) fn take_row_silence(&mut self) -> Option<String> {
+		self.row_silence.take()
+	}
+	/// Put back, or clear, the Node the row gave up on.
+	pub(crate) fn set_row_silence(&mut self, node: Option<String>) {
+		self.row_silence = node;
 	}
 }
 
@@ -1692,7 +1942,7 @@ impl Access {
 	}
 }
 impl NativeAccess {
-	pub(crate) fn workspace_context(&self) -> &Value {
+	pub(crate) fn thread_context(&self) -> &Value {
 		&self.access.context
 	}
 }

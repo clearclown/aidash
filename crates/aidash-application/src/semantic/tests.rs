@@ -19,7 +19,7 @@ struct State {
 	restore_denial: Option<&'static str>,
 	exists: bool,
 	locked: bool,
-	workspace_denied: bool,
+	thread_denied: bool,
 	write: bool,
 	read: bool,
 	authority: Value,
@@ -37,6 +37,8 @@ struct State {
 	collections: Vec<String>,
 	cleanup_locked: bool,
 	cleanup_failure: Vec<Option<String>>,
+	description: Option<String>,
+	embedded_text: Option<String>,
 }
 fn vector_config() -> VectorConfig {
 	VectorConfig {
@@ -54,7 +56,7 @@ impl Default for Fixture {
 			restore_denial: None,
 			exists: true,
 			locked: true,
-			workspace_denied: false,
+			thread_denied: false,
 			write: true,
 			read: true,
 			current: authority.clone(),
@@ -64,11 +66,11 @@ impl Default for Fixture {
 				collection: "physical_collection".into(),
 				tenant: "tenant".into(),
 				revision: 7,
-				spec: json!({"embedding":{"provider":"openai","endpoint":"https://fixture.invalid","model":"approved","model_version":"1","dimensions":3},"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":true,"max_sources":32,"max_results":10,"max_result_tokens":1024,"max_input_bytes":4096}),
+				spec: json!({"embedding":{"provider":"openai_compatible","endpoint":"https://fixture.invalid","model":"approved","model_version":"1","dimensions":3},"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":true,"max_sources":32,"max_results":10,"max_result_tokens":1024,"max_input_bytes":4096}),
 			},
 			entry: IndexingEntry {
 				id: Uuid::from_u128(1),
-				workspace_id: Uuid::from_u128(2),
+				thread_id: Uuid::from_u128(2),
 				source: json!({"kind":"memory","text":"source text"}),
 				revision: 3,
 				point_id: Uuid::from_u128(4),
@@ -85,6 +87,8 @@ impl Default for Fixture {
 			collections: vec![],
 			cleanup_locked: true,
 			cleanup_failure: vec![],
+			description: None,
+			embedded_text: None,
 		})))
 	}
 }
@@ -170,8 +174,7 @@ impl SemanticIndexingRepository for Fixture {
 	async fn initial(&self, _: Uuid) -> Result<Option<(Uuid, Value)>> {
 		self.record("initial")?;
 		let s = self.0.lock().unwrap();
-		Ok(s.exists
-			.then(|| (s.entry.workspace_id, s.authority.clone())))
+		Ok(s.exists.then(|| (s.entry.thread_id, s.authority.clone())))
 	}
 	async fn restore(&self, _: Uuid, _: &Value) -> Result<Box<dyn SemanticIndexingSession>> {
 		self.record("restore")?;
@@ -211,9 +214,9 @@ impl SemanticIndexingSession for Session {
 	fn durable(&mut self) {
 		self.fixture.record("durable").unwrap();
 	}
-	async fn workspace_write(&mut self, _: Uuid) -> Result<()> {
-		self.fixture.record("workspace")?;
-		if self.fixture.0.lock().unwrap().workspace_denied {
+	async fn thread_write(&mut self, _: Uuid) -> Result<()> {
+		self.fixture.record("thread")?;
+		if self.fixture.0.lock().unwrap().thread_denied {
 			Err(Error::Forbidden)
 		} else {
 			Ok(())
@@ -254,6 +257,7 @@ impl SemanticIndexingSession for Session {
 			IndexImageRead::Image(IndexImage {
 				media_type: "image/png".into(),
 				bytes,
+				description: self.fixture.0.lock().unwrap().description.clone(),
 			})
 		}))
 	}
@@ -269,10 +273,14 @@ impl SemanticIndexingSession for Session {
 		&mut self,
 		_: Uuid,
 		_: &EmbeddingConfig,
-		_: &IndexImage,
+		image: &IndexImage,
 		_: Uuid,
 	) -> Result<Vec<f32>> {
 		self.fixture.record("embed_image")?;
+		if let aidash_domain::semantic::EmbeddingInput::DescribedImage { text, .. } = image.input()
+		{
+			self.fixture.0.lock().unwrap().embedded_text = Some(text.to_owned());
+		}
 		Ok(vec![0.1, 0.2, 0.3])
 	}
 	async fn set_revoked(&mut self, _: Uuid, reason: &str) -> Result<()> {
@@ -319,9 +327,16 @@ impl SemanticIndexingSession for Session {
 		Ok(vec![0.1, 0.2, 0.3])
 	}
 	async fn record_digest(&mut self, _: Uuid, digest: &str) -> Result<()> {
-		let source = self.fixture.0.lock().unwrap().entry.source.clone();
-		let expected = if source["kind"] == "working_image" {
-			indexing::content_digest_bytes(b"\x89PNG\r\n\x1a\n")
+		let (source, description) = {
+			let state = self.fixture.0.lock().unwrap();
+			(state.entry.source.clone(), state.description.clone())
+		};
+		let expected = if source["kind"] == "working_image" || source["kind"] == "attachment_image"
+		{
+			indexing::image_digest(
+				&indexing::content_digest_bytes(b"\x89PNG\r\n\x1a\n"),
+				description.as_deref(),
+			)
 		} else {
 			indexing::content_digest("source text")
 		};
@@ -444,9 +459,9 @@ impl VectorIndex for Fixture {
 #[tokio::test]
 async fn indexing_uses_both_permissions_and_commits_ready_after_external_acknowledgement() {
 	let f = Fixture::default();
-	let (id, workspace) = {
+	let (id, thread) = {
 		let s = f.0.lock().unwrap();
-		(s.entry.id, s.entry.workspace_id)
+		(s.entry.id, s.entry.thread_id)
 	};
 	assert!(process(&f, &f, id).await.unwrap());
 	assert_eq!(
@@ -455,7 +470,7 @@ async fn indexing_uses_both_permissions_and_commits_ready_after_external_acknowl
 			"initial",
 			"restore",
 			"durable",
-			"workspace",
+			"thread",
 			"plan",
 			"entry",
 			"authority",
@@ -475,7 +490,7 @@ async fn indexing_uses_both_permissions_and_commits_ready_after_external_acknowl
 	assert_eq!(
 		f.0.lock().unwrap().payload,
 		Some(
-			json!({"entry_id":id,"revision":3,"index_revision":7,"workspace_id":workspace,"tenant":"tenant"})
+			json!({"entry_id":id,"revision":3,"index_revision":7,"thread_id":thread,"tenant":"tenant"})
 		)
 	);
 }
@@ -495,7 +510,7 @@ async fn revoked_saved_authority_retires_only_the_exact_persisted_authority(
 #[rstest]
 #[case::initial("initial")]
 #[case::restore("restore")]
-#[case::workspace("workspace")]
+#[case::thread("thread")]
 #[case::plan("plan")]
 #[case::entry("entry")]
 #[case::authority("authority")]
@@ -544,7 +559,7 @@ async fn deleted_busy_or_rebound_entries_are_not_indexed(
 	assert!(!f.has("revoked:source authority revoked or source removed"));
 }
 #[rstest]
-#[case::workspace("workspace")]
+#[case::thread("thread")]
 #[case::write("write")]
 #[case::read("read")]
 #[case::source("source")]
@@ -557,7 +572,7 @@ async fn unavailable_authority_source_or_index_retires_vectors_without_external_
 	{
 		let mut s = f.0.lock().unwrap();
 		match reason {
-			"workspace" => s.workspace_denied = true,
+			"thread" => s.thread_denied = true,
 			"write" => s.write = false,
 			"read" => s.read = false,
 			"source" => s.text = None,
@@ -575,7 +590,7 @@ async fn unavailable_authority_source_or_index_retires_vectors_without_external_
 	} else {
 		"revoked:source authority revoked or source removed"
 	}));
-	if reason == "workspace" {
+	if reason == "thread" {
 		assert!(!f.has("semantic.write"));
 	}
 	if reason == "write" {
@@ -861,7 +876,7 @@ async fn working_image_is_embedded_as_image_without_storing_bytes_in_vector_payl
 			"entry_id": Uuid::from_u128(1),
 			"revision": 3,
 			"index_revision": 7,
-			"workspace_id": Uuid::from_u128(2),
+			"thread_id": Uuid::from_u128(2),
 			"tenant": "tenant"
 		})
 	);
@@ -905,4 +920,46 @@ async fn image_read_failure_is_recorded_and_does_not_abort_the_index_sweep() {
 	assert!(process(&fixture, &fixture, fixture.id()).await.unwrap());
 	assert!(fixture.has("failed"));
 	assert!(!fixture.has("embed_image"));
+}
+
+#[tokio::test]
+async fn an_attachment_image_is_embedded_with_its_description() {
+	// Arrange
+	let fixture = Fixture::default();
+	{
+		let mut state = fixture.0.lock().unwrap();
+		state.entry.source = json!({"kind":"attachment_image", "message_id": Uuid::from_u128(8), "attachment_id": Uuid::from_u128(9)});
+		state.plan.spec["embedding"]["inputs"] = json!(["text", "image"]);
+		state.description = Some("A red bicycle".into());
+	}
+
+	// Act
+	process(&fixture, &fixture, fixture.id()).await.unwrap();
+
+	// Assert
+	assert!(fixture.has("embed_image"));
+	assert!(fixture.has("ready"));
+	assert_eq!(
+		fixture.0.lock().unwrap().embedded_text.as_deref(),
+		Some("A red bicycle")
+	);
+}
+
+#[tokio::test]
+async fn an_attachment_image_on_a_text_only_index_is_unsupported() {
+	// Arrange
+	let fixture = Fixture::default();
+	{
+		let mut state = fixture.0.lock().unwrap();
+		state.entry.source = json!({"kind":"attachment_image", "message_id": Uuid::from_u128(8), "attachment_id": Uuid::from_u128(9)});
+		state.description = Some("A red bicycle".into());
+	}
+
+	// Act
+	process(&fixture, &fixture, fixture.id()).await.unwrap();
+
+	// Assert
+	assert!(fixture.has("unsupported:modality"));
+	assert!(!fixture.has("embed_image"));
+	assert!(!fixture.has("embed"));
 }

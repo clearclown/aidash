@@ -465,9 +465,9 @@ for (const [viewport, locale] of [
             entry,
             source_node: "aidash://home",
             observed_at: "2026-09-25T00:00:00Z",
-            workspaces: [
+            threads: [
               {
-                workspace_id: "workspace-one",
+                thread_id: "thread-one",
                 title: "Research",
                 current: true,
                 latest_run_at: "2026-09-25T00:00:00Z",
@@ -484,7 +484,7 @@ for (const [viewport, locale] of [
           json: {
             tenant: "acme",
             subject: "alice",
-            workspace_id: null,
+            thread_id: null,
             policy_revision: 1,
             observed_at: "2026-09-25T00:00:00Z",
             requested_capabilities: [],
@@ -660,6 +660,49 @@ test("Creator renders object-valued Tool conversation content", async ({
   await expect(page.getByPlaceholder("Test message…")).toBeVisible();
 });
 
+for (const [label, choice] of [
+  ["Allow once", "allow_once"],
+  ["Deny", "deny"],
+] as const) {
+  test(`Creator answers a Workbench approval: ${label}`, async ({ page }) => {
+    const { drafts } = await editableDrafts(page);
+    const approval = {
+      id: "00000000-0000-7000-8000-000000000111",
+      state: "pending",
+      call: { name: "example", arguments: { query: "hello" } },
+      resource: { kind: "tool", id: "example" },
+    };
+    const session = {
+      ...behavioralSession(drafts[0], "running"),
+      scenario: {
+        mode: "simulated",
+        profile_id: null,
+        pending_approval: approval,
+      },
+    };
+    const answers: unknown[] = [];
+    await page.route(`**/api/workbench/drafts/${drafts[0].id}/tests`, (route) =>
+      route.fulfill({ json: [session] }),
+    );
+    await page.route(
+      `**/api/workbench/tests/${session.id}/approval`,
+      async (route) => {
+        answers.push(route.request().postDataJSON());
+        approval.state = choice;
+        await route.fulfill({ json: session });
+      },
+    );
+    await page.reload();
+    await page.getByRole("tab", { name: "Test", exact: true }).click();
+    const card = page.getByRole("group", { name: "Test approval" });
+    await expect(card).toContainText("example");
+    await card.getByRole("button", { name: label, exact: true }).click();
+    await expect.poll(() => answers.length).toBe(1);
+    expect(answers[0]).toEqual({ approval_id: approval.id, choice });
+    await expect(card).toHaveCount(0);
+  });
+}
+
 for (const change of ["add", "replace", "remove", "unchanged"]) {
   test(`Creator version differences include ${change} private reference state`, async ({
     page,
@@ -787,7 +830,7 @@ for (const width of [1280, 390]) {
             entry,
             source_node: "aidash://home",
             observed_at: "2026-09-25T00:00:00Z",
-            workspaces: [],
+            threads: [],
             test_evidence: [],
             usage_truncated: false,
             external_assessment_available: false,
@@ -947,6 +990,57 @@ for (const width of [1280, 390]) {
     expect(errors).toEqual([]);
   });
 }
+
+test("Creator offers an approval request when a new version cannot carry", async ({
+  page,
+}) => {
+  const { drafts } = await editableDrafts(page);
+  await page.route("**/api/workbench/versions/managed-agent/1.0.0", (route) =>
+    route.fulfill({
+      json: {
+        entry: drafts[0].entry,
+        source_node: "aidash://home",
+        observed_at: "2026-09-25T00:00:00Z",
+        threads: [],
+        usage_truncated: false,
+        external_assessment_available: false,
+      },
+    }),
+  );
+  await page.route(
+    `**/api/workbench/drafts/${drafts[0].id}/register`,
+    async (route) => {
+      await route.fulfill({
+        json: {
+          draft_id: drafts[0].id,
+          revision: drafts[0].revision,
+          entry: drafts[0].entry,
+          behavioral_tested: false,
+          carry_results: [
+            {
+              node: "brave-otter-k3m9q2xa",
+              source_version: "1.0.0",
+              changed: ["dependency"],
+              unapproved_dependencies: [],
+              carried: false,
+            },
+          ],
+        },
+      });
+    },
+  );
+  await page
+    .locator(".wb-actions")
+    .getByRole("button", { name: "Review registration", exact: true })
+    .click();
+  await page.getByRole("button", { name: /Register in Registry$/ }).click();
+  await expect(
+    page.getByText(/brave-otter-k3m9q2xa: dependency/),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Request approval" }),
+  ).toBeVisible();
+});
 
 test("Creator preserves unsaved edits across all five tabs and invalidates validation", async ({
   page,
@@ -1208,7 +1302,7 @@ for (const [width, locale] of [
               entry: configuredEntry,
               source_node: "aidash://home",
               observed_at: "2026-09-25T00:00:00Z",
-              workspaces: [],
+              threads: [],
               test_evidence: [],
               usage_truncated: false,
               external_assessment_available: false,
@@ -1220,7 +1314,7 @@ for (const [width, locale] of [
             json: {
               tenant: "acme",
               subject: "alice",
-              workspace_id: null,
+              thread_id: null,
               policy_revision: 1,
               observed_at: "2026-09-25T00:00:00Z",
               requested_capabilities: configuredEntry.capabilities,
@@ -1536,29 +1630,17 @@ test("Tenant profile writers page to later profiles and keep the current revisio
   expect(cursors).toContain("profile-099");
 });
 
-test("Creator explicitly removes and restores the built-in compaction default", async ({
+test("Creator saves a draft without the removed compaction Decider", async ({
   page,
 }) => {
   const { saves } = await editableDrafts(page);
-  const compaction = page.getByLabel("Use the built-in compaction Decider");
-  await expect(compaction).toBeChecked();
   await expect(
-    page.getByText("aidash.compaction-decider@1.0.0", { exact: true }),
-  ).toBeVisible();
-  await compaction.uncheck();
+    page.getByLabel("Use the built-in compaction Decider"),
+  ).toHaveCount(0);
   await page
     .locator(".wb-actions")
     .getByRole("button", { name: "Save draft", exact: true })
     .click();
   await expect.poll(() => saves.length).toBe(1);
-  expect(saves[0]).toMatchObject({
-    entry: { config: { remove_default: ["compaction"] } },
-  });
-  await compaction.check();
-  await page
-    .locator(".wb-actions")
-    .getByRole("button", { name: "Save draft", exact: true })
-    .click();
-  await expect.poll(() => saves.length).toBe(2);
-  expect(saves[1]).toMatchObject({ entry: { config: { remove_default: [] } } });
+  expect(saves[0]).toMatchObject({ entry: { config: { remove_default: [] } } });
 });

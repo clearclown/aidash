@@ -3,6 +3,698 @@ use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::database::native;
 
+async fn journal_proof(store: &Store, thread: Uuid) -> Evidence {
+	journal_proof_with_bank(store, thread).await.0
+}
+
+/// A completed Run's one-entry Journal range, and the empty participant bank
+/// of Agent "a" that recorded it.
+pub(super) async fn journal_proof_with_bank(store: &Store, thread: Uuid) -> (Evidence, Bank) {
+	let participant = memory::create_participant(
+		store,
+		&administrator(store).await,
+		thread,
+		memory::CreateParticipant {
+			agent: reference("a"),
+		},
+	)
+	.await
+	.unwrap();
+	let (visibility, run) = super::policy_bounds::recorded_run(store, &participant.bank, &[]).await;
+	assert!(super::policy_bounds::run_visible(&visibility, store, run).await);
+	let event = json!({"source":"journal fixture"});
+	let digest = aidash_domain::registry::rules::digest(&event);
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("run_context_events"))
+			.columns(["run_id", "seq", "origin", "event", "digest", "tenant"].map(Alias::new))
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(run))
+					.expr(Expr::value(1_i64))
+					.expr(Expr::value("appended"))
+					.expr(Expr::value(event))
+					.expr(Expr::value(digest))
+					.expr(Expr::value("acme"))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	(
+		Evidence::JournalRange {
+			run_id: run,
+			from_seq: 1,
+			through_seq: 1,
+		},
+		participant.bank,
+	)
+}
+
+#[rstest]
+#[tokio::test]
+async fn builtin_only_banks_do_not_prevent_initializing_a_recovery_ledger(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let bank = Bank {
+		home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
+			.to_string(),
+		tenant: "acme".into(),
+		thread,
+		participant: None,
+	};
+	memory::operate(
+		&store,
+		&administrator(&store).await,
+		memory::Operation {
+			operation_id: Uuid::now_v7(),
+			provider: reference("aidash.memory"),
+			bank,
+			action: memory::Action::ConfigureBank {
+				expected_revision: 0,
+			},
+		},
+	)
+	.await
+	.unwrap();
+	let without_ledger = Store::from_pool(
+		database.connection.clone().into_postgres().unwrap(),
+		store.deployment.clone(),
+	)
+	.await
+	.unwrap();
+	let directory = tempfile::tempdir().unwrap();
+	aidash_server::semantic::services::memory_recovery::initialize(
+		&without_ledger,
+		directory.path().to_owned(),
+	)
+	.await
+	.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn journal_evidence_requires_current_run_read_authority(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let participant = memory::create_participant(
+		&store,
+		&administrator(&store).await,
+		thread,
+		memory::CreateParticipant {
+			agent: reference("a"),
+		},
+	)
+	.await
+	.unwrap();
+	let bank = participant.bank;
+	let (_, run) = super::policy_bounds::recorded_run(&store, &bank, &[]).await;
+	let event = json!({"source":"journal fixture"});
+	let digest = aidash_domain::registry::rules::digest(&event);
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("run_context_events"))
+			.columns(["run_id", "seq", "origin", "event", "digest", "tenant"].map(Alias::new))
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(run))
+					.expr(Expr::value(1_i64))
+					.expr(Expr::value("appended"))
+					.expr(Expr::value(event))
+					.expr(Expr::value(digest))
+					.expr(Expr::value("acme"))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let actor = administrator(&store).await;
+	let mut fact = content("Journal-supported fact");
+	fact.evidence = vec![Evidence::JournalRange {
+		run_id: run,
+		from_seq: 1,
+		through_seq: 1,
+	}];
+	let id = Uuid::now_v7();
+	memory::mutate(
+		&store,
+		&actor,
+		mutation(&bank, Change::Add { id, content: fact }),
+	)
+	.await
+	.unwrap();
+	let read = || memory::ReadBank {
+		provider: reference("p"),
+		bank: bank.clone(),
+	};
+	assert!(
+		memory::list(&store, &actor, read())
+			.await
+			.unwrap()
+			.iter()
+			.any(|unit| unit.id == id)
+	);
+	aidash_server::authorization::Authorization { pool: store.pool.clone() }.replace("acme", 2,
+		serde_json::from_value(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"}},"policies":[
+			{"id":"read","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},
+			{"id":"hide-runs","effect":"deny","subjects":{"any":true},"actions":["run.read"],"resources":{"kinds":["*"]}}
+		]})).unwrap(), "deployment_administrator").await.unwrap();
+	assert!(
+		memory::list(&store, &actor, read())
+			.await
+			.unwrap()
+			.is_empty()
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn builtin_evicts_oldest_units_when_the_live_cap_is_reached(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let proof = journal_proof(&store, thread).await;
+	let bank = Bank {
+		home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
+			.to_string(),
+		tenant: "acme".into(),
+		thread,
+		participant: None,
+	};
+	let provider = reference("aidash.memory");
+	let actor = administrator(&store).await;
+	memory::operate(
+		&store,
+		&actor,
+		memory::Operation {
+			operation_id: Uuid::now_v7(),
+			provider: provider.clone(),
+			bank: bank.clone(),
+			action: memory::Action::ConfigureBank {
+				expected_revision: 0,
+			},
+		},
+	)
+	.await
+	.unwrap();
+	let ids: Vec<_> = (0..65).map(|_| Uuid::now_v7()).collect();
+	for chunk in ids[..64].chunks(32) {
+		memory::mutate(
+			&store,
+			&actor,
+			Mutation {
+				operation_id: Uuid::now_v7(),
+				provider: provider.clone(),
+				bank: bank.clone(),
+				changes: chunk
+					.iter()
+					.map(|id| {
+						let mut fact = content(&format!("Fact {id}"));
+						fact.evidence = vec![proof.clone()];
+						Change::Add {
+							id: *id,
+							content: fact,
+						}
+					})
+					.collect(),
+			},
+		)
+		.await
+		.unwrap();
+	}
+	let oldest: Uuid = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("memory_units"))
+			.and_where(Expr::col("deleted").eq(false))
+			.order_by(Alias::new("updated_at"), reinhardt::query::Order::Asc)
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	memory::mutate(
+		&store,
+		&actor,
+		Mutation {
+			operation_id: Uuid::now_v7(),
+			provider: provider.clone(),
+			bank: bank.clone(),
+			changes: vec![Change::Add {
+				id: ids[64],
+				content: {
+					let mut fact = content("newest fact");
+					fact.evidence = vec![proof.clone()];
+					fact
+				},
+			}],
+		},
+	)
+	.await
+	.unwrap();
+	let units = memory::list(
+		&store,
+		&actor,
+		memory::ReadBank {
+			provider: provider.clone(),
+			bank: bank.clone(),
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(units.len(), 64);
+	assert!(units.iter().any(|unit| unit.id == ids[64]));
+	assert!(!units.iter().any(|unit| unit.id == oldest));
+	let recall = memory::operate(
+		&store,
+		&actor,
+		memory::Operation {
+			operation_id: Uuid::now_v7(),
+			provider,
+			bank,
+			action: memory::Action::Recall {
+				query: RecallQuery {
+					text: "newest".into(),
+					time: None,
+					kinds: vec![],
+					max_tokens: 8192,
+				},
+			},
+		},
+	)
+	.await
+	.unwrap();
+	let memory::Outcome::Recall(Recall::Ready { units }) = recall else {
+		panic!("expected recall at capacity")
+	};
+	assert!(units.iter().any(|unit| unit.id == ids[64]));
+}
+
+#[rstest]
+#[tokio::test]
+async fn builtin_eviction_keeps_the_oldest_unit_when_the_new_unit_rests_on_it(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	// Arrange: a full built-in bank of 64 live Units.
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let proof = journal_proof(&store, thread).await;
+	let bank = Bank {
+		home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
+			.to_string(),
+		tenant: "acme".into(),
+		thread,
+		participant: None,
+	};
+	let provider = reference("aidash.memory");
+	let actor = administrator(&store).await;
+	memory::operate(
+		&store,
+		&actor,
+		memory::Operation {
+			operation_id: Uuid::now_v7(),
+			provider: provider.clone(),
+			bank: bank.clone(),
+			action: memory::Action::ConfigureBank {
+				expected_revision: 0,
+			},
+		},
+	)
+	.await
+	.unwrap();
+	let ids: Vec<_> = (0..65).map(|_| Uuid::now_v7()).collect();
+	for chunk in ids[..64].chunks(32) {
+		memory::mutate(
+			&store,
+			&actor,
+			Mutation {
+				operation_id: Uuid::now_v7(),
+				provider: provider.clone(),
+				bank: bank.clone(),
+				changes: chunk
+					.iter()
+					.map(|id| {
+						let mut fact = content(&format!("Fact {id}"));
+						fact.evidence = vec![proof.clone()];
+						Change::Add {
+							id: *id,
+							content: fact,
+						}
+					})
+					.collect(),
+			},
+		)
+		.await
+		.unwrap();
+	}
+	let eviction_order: Vec<Uuid> = native::query(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("memory_units"))
+			.and_where(Expr::col("deleted").eq(false))
+			.order_by(Alias::new("updated_at"), reinhardt::query::Order::Asc)
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.limit(2)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap()
+	.iter()
+	.map(|row| row.try_get("id").unwrap())
+	.collect();
+	let (oldest, next_oldest) = (eviction_order[0], eviction_order[1]);
+
+	// Act: add a Unit supported by the oldest Unit, the first eviction candidate.
+	let added = memory::mutate(
+		&store,
+		&actor,
+		Mutation {
+			operation_id: Uuid::now_v7(),
+			provider: provider.clone(),
+			bank: bank.clone(),
+			changes: vec![Change::Add {
+				id: ids[64],
+				content: {
+					let mut fact = content("fact resting on the oldest unit");
+					fact.evidence = vec![
+						proof.clone(),
+						Evidence::Unit {
+							bank: bank.clone(),
+							id: oldest,
+							revision: 1,
+						},
+					];
+					fact
+				},
+			}],
+		},
+	)
+	.await;
+
+	// Assert: the addition is admitted and an unrelated Unit is evicted instead.
+	assert!(added.is_ok(), "{added:?}");
+	let units = memory::list(&store, &actor, memory::ReadBank { provider, bank })
+		.await
+		.unwrap();
+	assert_eq!(units.len(), 64);
+	assert!(units.iter().any(|unit| unit.id == ids[64] && !unit.stale));
+	assert!(units.iter().any(|unit| unit.id == oldest));
+	assert!(!units.iter().any(|unit| unit.id == next_oldest));
+}
+
+#[rstest]
+#[tokio::test]
+async fn builtin_keyword_bank_serves_without_a_recovery_ledger(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let (store, _, thread) = setup(&database, bounds).await;
+	let proof = journal_proof(&store, thread).await;
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	for table in ["semantic_collections", "semantic_indexes"] {
+		native::query(
+			&Query::delete()
+				.from_table(Alias::new(table))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	}
+	tx.commit().await.unwrap();
+	let bank = Bank {
+		home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
+			.to_string(),
+		tenant: "acme".into(),
+		thread,
+		participant: None,
+	};
+	let provider = reference("aidash.memory");
+	let actor = administrator(&store).await;
+	// A fresh Store has no attached recovery ledger, as on the default deployment.
+	let without_ledger = Store::from_pool(
+		database.connection.clone().into_postgres().unwrap(),
+		store.deployment.clone(),
+	)
+	.await
+	.unwrap();
+	memory::operate(
+		&without_ledger,
+		&actor,
+		memory::Operation {
+			operation_id: Uuid::now_v7(),
+			provider: provider.clone(),
+			bank: bank.clone(),
+			action: memory::Action::ConfigureBank {
+				expected_revision: 0,
+			},
+		},
+	)
+	.await
+	.unwrap();
+	let id = Uuid::now_v7();
+	memory::mutate(
+		&without_ledger,
+		&actor,
+		Mutation {
+			operation_id: Uuid::now_v7(),
+			provider: provider.clone(),
+			bank: bank.clone(),
+			changes: vec![Change::Add {
+				id,
+				content: {
+					let mut fact = content("Mercury launch details");
+					fact.evidence = vec![proof.clone()];
+					fact
+				},
+			}],
+		},
+	)
+	.await
+	.unwrap();
+	let Evidence::JournalRange { run_id, .. } = proof else {
+		unreachable!()
+	};
+	let mut tx = without_ledger.pool.begin(&TEST_FIXTURE).await.unwrap();
+	native::query(
+		&Query::delete()
+			.from_table(Alias::new("run_context_events"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let outcome = memory::operate(
+		&without_ledger,
+		&actor,
+		memory::Operation {
+			operation_id: Uuid::now_v7(),
+			provider,
+			bank,
+			action: memory::Action::Recall {
+				query: RecallQuery {
+					text: "Mercury".into(),
+					time: None,
+					kinds: vec![],
+					max_tokens: 8192,
+				},
+			},
+		},
+	)
+	.await
+	.unwrap();
+	let memory::Outcome::Recall(Recall::Ready { units }) = outcome else {
+		panic!("expected keyword recall")
+	};
+	assert_eq!(
+		units.iter().map(|unit| unit.id).collect::<Vec<_>>(),
+		vec![id]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn keyword_only_bank_can_write_and_recall_without_a_thread_index(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let (store, registry, thread) = setup(&database, bounds).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut provider = registry.get(&tenant, "p", "1.0.0").await.unwrap();
+	provider.id = "keyword-only".into();
+	provider.config["policy"]["embedding"] = serde_json::Value::Null;
+	registry.register(&tenant, provider).await.unwrap();
+	let actor = administrator(&store).await;
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	for table in ["semantic_collections", "semantic_indexes"] {
+		native::query(
+			&Query::delete()
+				.from_table(Alias::new(table))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	}
+	tx.commit().await.unwrap();
+	let bank = Bank {
+		home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
+			.to_string(),
+		tenant: "acme".into(),
+		thread,
+		participant: None,
+	};
+	let provider = reference("keyword-only");
+	memory::operate(
+		&store,
+		&actor,
+		memory::Operation {
+			operation_id: Uuid::now_v7(),
+			provider: provider.clone(),
+			bank: bank.clone(),
+			action: memory::Action::ConfigureBank {
+				expected_revision: 0,
+			},
+		},
+	)
+	.await
+	.unwrap();
+	let id = Uuid::now_v7();
+	memory::mutate(
+		&store,
+		&actor,
+		Mutation {
+			operation_id: Uuid::now_v7(),
+			provider: provider.clone(),
+			bank: bank.clone(),
+			changes: vec![Change::Add {
+				id,
+				content: content("Mercury mission launch details"),
+			}],
+		},
+	)
+	.await
+	.unwrap();
+	let result = memory::operate(
+		&store,
+		&actor,
+		memory::Operation {
+			operation_id: Uuid::now_v7(),
+			provider,
+			bank,
+			action: memory::Action::Recall {
+				query: RecallQuery {
+					text: "Mercury".into(),
+					time: None,
+					kinds: vec![],
+					max_tokens: 8192,
+				},
+			},
+		},
+	)
+	.await
+	.unwrap();
+	let memory::Outcome::Recall(Recall::Ready { units }) = result else {
+		panic!("keyword recall must return the admitted Unit")
+	};
+	assert_eq!(
+		units.iter().map(|unit| unit.id).collect::<Vec<_>>(),
+		vec![id]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn keyword_only_upgrade_refuses_a_nonempty_indexed_bank(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let (store, registry, thread) = setup(&database, bounds).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut provider = registry.get(&tenant, "p", "1.0.0").await.unwrap();
+	provider.id = "keyword-only".into();
+	provider.config["policy"]["embedding"] = serde_json::Value::Null;
+	registry.register(&tenant, provider).await.unwrap();
+	let actor = administrator(&store).await;
+	let bank = Bank {
+		home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
+			.to_string(),
+		tenant: "acme".into(),
+		thread,
+		participant: None,
+	};
+	memory::operate(
+		&store,
+		&actor,
+		memory::Operation {
+			operation_id: Uuid::now_v7(),
+			provider: reference("p"),
+			bank: bank.clone(),
+			action: memory::Action::ConfigureBank {
+				expected_revision: 0,
+			},
+		},
+	)
+	.await
+	.unwrap();
+	memory::mutate(
+		&store,
+		&actor,
+		mutation(
+			&bank,
+			Change::Add {
+				id: Uuid::now_v7(),
+				content: content("Indexed before the policy change"),
+			},
+		),
+	)
+	.await
+	.unwrap();
+	let result = memory::operate(
+		&store,
+		&actor,
+		memory::Operation {
+			operation_id: Uuid::now_v7(),
+			provider: reference("keyword-only"),
+			bank,
+			action: memory::Action::ConfigureBank {
+				expected_revision: 1,
+			},
+		},
+	)
+	.await;
+	assert!(
+		matches!(result, Err(aidash_server::Error::Conflict(message)) if message.contains("clear the bank"))
+	);
+}
+
 #[rstest]
 #[case(false)]
 #[case(true)]
@@ -13,13 +705,13 @@ async fn missing_index_rejects_bank_pinning_without_admitting_content(
 	#[case] participant: bool,
 ) {
 	let database = database.await;
-	let (store, _, workspace) = setup(&database, bounds).await;
+	let (store, _, thread) = setup(&database, bounds).await;
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	for table in ["semantic_collections", "semantic_indexes"] {
 		native::query(
 			&Query::delete()
 				.from_table(Alias::new(table))
-				.and_where(Expr::col("workspace_id").eq(Expr::value(workspace)))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut *tx)
@@ -31,7 +723,7 @@ async fn missing_index_rejects_bank_pinning_without_admitting_content(
 		memory::create_participant(
 			&store,
 			&administrator(&store).await,
-			workspace,
+			thread,
 			memory::CreateParticipant {
 				agent: reference("a"),
 			},
@@ -52,7 +744,7 @@ async fn missing_index_rejects_bank_pinning_without_admitting_content(
 					)
 					.to_string(),
 					tenant: "acme".into(),
-					workspace,
+					thread,
 					participant: None,
 				},
 				action: memory::Action::ConfigureBank {
@@ -64,7 +756,7 @@ async fn missing_index_rejects_bank_pinning_without_admitting_content(
 		.map(|_| ())
 	};
 	assert!(
-		matches!(result, Err(aidash_server::Error::Conflict(message)) if message == "memory banks require an enabled Workspace index")
+		matches!(result, Err(aidash_server::Error::Conflict(message)) if message == "memory banks require an enabled Thread index")
 	);
 	for table in [
 		"memory_bank_settings",
@@ -111,7 +803,7 @@ async fn stale_manual_derivations_retire_without_age_expiry(
 	let endpoint = format!("{}/v1", server.url);
 	let database = database.await;
 	let attempts = bounds.max_retries as i32;
-	let (store, _, workspace) = setup_endpoint_flags(
+	let (store, _, thread) = setup_endpoint_flags(
 		&database,
 		bounds,
 		&endpoint,
@@ -121,7 +813,7 @@ async fn stale_manual_derivations_retire_without_age_expiry(
 	let bank = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -255,23 +947,21 @@ async fn purge_pages_reader_and_publication_journals_beyond_graph_capacity(
 	let page = bounds.max_graph_visits;
 	bounds.max_units = 2 * page + 4;
 	let database = database.await;
-	let (store, _, workspace) = setup(&database, bounds).await;
-	let index = aidash_server::semantic::service::get_index(
-		&store,
-		&administrator(&store).await,
-		workspace,
-	)
-	.await
-	.unwrap();
+	let (store, _, thread) = setup(&database, bounds).await;
+	let index =
+		aidash_server::semantic::service::get_index(&store, &administrator(&store).await, thread)
+			.await
+			.unwrap();
 	let mut spec = index.configuration().unwrap();
 	// Match this regression's admitted bank size within the public index bound.
 	spec.max_sources = 2 * page + 4;
 	aidash_server::semantic::service::configure(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		aidash_server::semantic::ConfigureIndex {
 			expected_revision: index.revision,
+			acknowledge_memory_embeddings: false,
 			spec,
 		},
 	)
@@ -280,7 +970,7 @@ async fn purge_pages_reader_and_publication_journals_beyond_graph_capacity(
 	let bank = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -326,7 +1016,7 @@ async fn purge_pages_reader_and_publication_journals_beyond_graph_capacity(
 		let task = store
 			.create_task(
 				&TEST_FIXTURE,
-				workspace,
+				thread,
 				&NewTask {
 					title: format!("Memory reader {ordinal}"),
 					description: "Retained journal fixture".into(),
@@ -344,12 +1034,12 @@ async fn purge_pages_reader_and_publication_journals_beyond_graph_capacity(
 		let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 		for query in [
 			Query::insert()
-				.into_table(Alias::new("runs"))
+				.into_table(Alias::new("task_executions"))
 				.columns(
 					[
 						"id",
 						"task_id",
-						"workspace_id",
+						"thread_id",
 						"home_node",
 						"node",
 						"agent_id",
@@ -362,7 +1052,7 @@ async fn purge_pages_reader_and_publication_journals_beyond_graph_capacity(
 					Query::select()
 						.expr(Expr::value(last_run))
 						.expr(Expr::value(task.id))
-						.expr(Expr::value(workspace))
+						.expr(Expr::value(thread))
 						.expr(Expr::value(
 							aidash_domain::nodes::NodeAddress::derived(
 								store.deployment.as_str(),

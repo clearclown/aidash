@@ -38,8 +38,13 @@ pub enum Continuation {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum ResultFitting {
-	WorkspaceRecord,
+	/// Serialized under its name before #1008: admitted Runs pin the contract
+	/// digest over these bytes.
+	#[serde(rename = "WorkspaceRecord")]
+	ThreadRecord,
 	SkillText,
+	JournalText,
+	JournalSearch,
 	/// A `skill_asset_read` text page: `content` from `offset` to `next_offset`.
 	SkillAsset,
 	/// A `capability_describe` result, useful only complete: recorded whole
@@ -113,7 +118,7 @@ pub struct AgentPluginTool {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum ResourceTarget {
-	Workspace,
+	Thread,
 	Task,
 	Agent,
 	Run,
@@ -173,26 +178,13 @@ pub struct ToolBehavior {
 	/// The output's `"exposure_update"` changes the Run's Exposure set.
 	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	pub exposure_update: bool,
-	/// Research contract result kinds this operation yields. A Run that binds
-	/// any `Citations` operation has its final answer's Source citations checked.
-	#[serde(skip_serializing_if = "Vec::is_empty")]
-	pub yields: Vec<Yield>,
-	/// The provider sends Run-derived content outside the Node only after a
-	/// Web disclosure approval; the Run waits on it like any approval.
+	/// The call may change the Tenant's policy, an Authority Change (ADR 0121),
+	/// such as creating a Node, which copies Agent subjects into the policy. The
+	/// Run releases its own authority lease while the call runs, so the change
+	/// never waits on the Run that asked for it (#1012). Omitted when false so
+	/// pinned contracts keep their digest.
 	#[serde(skip_serializing_if = "std::ops::Not::not")]
-	pub disclosure_approval: bool,
-}
-
-/// Result kinds of the host-owned research contract, declared per operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Yield {
-	/// Source records from Web search; discovery only, never evidence.
-	Search,
-	/// A Document snapshot from Page reading.
-	Fetch,
-	/// Evidence fragments that a final answer may cite.
-	Citations,
+	pub authority_change: bool,
 }
 impl ToolBehavior {
 	/// A call of a Tenant's HTTP or MCP tool, whose result is external data: it
@@ -210,30 +202,24 @@ impl ToolBehavior {
 	}
 	pub fn fitting_for(&self, input: &Value) -> Option<ResultFitting> {
 		match self.fitting {
-			Some(ResultFitting::WorkspaceRecord) if input["kind"] == "attachment" => None,
+			Some(ResultFitting::ThreadRecord) if input["kind"] == "attachment" => None,
 			Some(ResultFitting::SkillText) if input.get("skill").is_none() => None,
-			Some(ResultFitting::WorkspaceRecord) if input["kind"] == "file" => None,
+			Some(ResultFitting::ThreadRecord) if input["kind"] == "file" => None,
 			other => other,
 		}
-	}
-	pub fn yields(&self, kind: Yield) -> bool {
-		self.yields.contains(&kind)
 	}
 	pub fn model_media_result(&self, input: &Value, output: &Value) -> bool {
 		self.model_media_selection(input, output).is_some()
 	}
-	/// The model input selected by a completed file, Evidence, or Thread Attachment read.
+	/// The model input selected by a completed file or Thread Attachment read.
 	pub fn model_media_selection(
 		&self,
 		input: &Value,
 		output: &Value,
 	) -> Option<crate::media::ModelMedia> {
-		use crate::media::{
-			ModelFileSelection, ModelMedia, PageImageSelection, WorkingImageSelection,
-		};
+		use crate::media::{ModelFileSelection, ModelMedia, WorkingImageSelection};
 		if !(self.yields_model_media
-			|| self.fitting == Some(ResultFitting::WorkspaceRecord)
-				&& input["kind"] == "attachment")
+			|| self.fitting == Some(ResultFitting::ThreadRecord) && input["kind"] == "attachment")
 		{
 			return None;
 		}
@@ -263,7 +249,12 @@ impl ToolBehavior {
 			return serde_json::from_value::<ModelFileSelection>(serde_json::json!({
 				"file_id": input["file_id"],
 				"expected_digest": input["expected_digest"],
-				"workspace_id": input["workspace_id"],
+				// `workspace_read`, which saved Agents pin, names it `workspace_id`.
+				"thread_id": if input["thread_id"].is_null() {
+					input["workspace_id"].clone()
+				} else {
+					input["thread_id"].clone()
+				},
 				"area_id": input["area_id"],
 			}))
 			.ok()
@@ -281,34 +272,43 @@ impl ToolBehavior {
 			return (id == metadata_id && id == selection.attachment_id)
 				.then_some(ModelMedia::ThreadAttachment(selection));
 		}
-		let data = &output["data"];
-		(output["status"] == "ok")
-			.then(|| {
-				Some(ModelMedia::PageImage(PageImageSelection {
-					evidence_ref: data["evidence_ref"].as_str()?.to_owned(),
-					expected_digest: data["image"]["digest"].as_str()?.to_owned(),
-				}))
-			})
-			.flatten()
+		None
+	}
+}
+/// What a tool touches; decides whether a Run started by a Remote Grant could use it (ADR 0139).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolReach {
+	/// The Run itself: always usable by a remote Run, never listed.
+	Run,
+	HomeWorkspace,
+	ReceiverMaterial,
+	ReceiverAgents,
+	People,
+	ExternalServices,
+	Execution,
+	/// Never offered to a remote Run.
+	Never,
+}
+impl ToolReach {
+	/// Whether a Federation Tool Request / Allowance may list a tool of this Reach.
+	pub fn listable(self) -> bool {
+		!matches!(self, Self::Run | Self::Never)
 	}
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ToolContract {
-	/// The model provider executes this capability inside inference. It yields
-	/// no Research evidence, so citation verification must still reject invented IDs.
+	/// The model provider executes this capability inside inference.
 	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	pub provider_owned: bool,
 	pub identity: ToolIdentity,
 	pub authorization: ToolAuthorization,
 	pub behavior: ToolBehavior,
 	pub disclosure: DisclosureBoundary,
-	pub remote_exposure: bool,
+	/// What the tool touches; a remote Run may use only what its Reach allows (ADR 0139).
+	pub reach: ToolReach,
 }
 impl ToolContract {
-	/// Provider-reported sources never authorize Aidash Source citations.
-	pub fn requires_citation_check(&self) -> bool {
-		self.provider_owned || self.behavior.yields(Yield::Citations)
-	}
 	pub fn replay_safe(&self) -> bool {
 		self.behavior.effect != ToolEffect::Unsafe
 	}
@@ -316,6 +316,26 @@ impl ToolContract {
 	pub fn digest(&self) -> crate::Result<String> {
 		Ok(crate::registry::rules::digest(&serde_json::to_value(self)?))
 	}
+	/// A remote Run without mounted Skills keeps its existing default exclusions.
+	pub fn legacy_skill_reach(&self) -> Option<Self> {
+		let legacy_skill = match &self.identity {
+			ToolIdentity::Builtin(name) => {
+				matches!(name.as_str(), "builtin:skill_list" | "builtin:skill_load")
+			}
+			ToolIdentity::Descriptor(reference) => {
+				matches!(
+					reference.id.as_str(),
+					"aidash.skill_list" | "aidash.skill_load"
+				)
+			}
+			_ => false,
+		};
+		(self.reach == ToolReach::ReceiverMaterial && legacy_skill).then(|| Self {
+			reach: ToolReach::Never,
+			..self.clone()
+		})
+	}
+
 	/// The contract a Run pinned under `digest`, if any. A Run admitted before
 	/// its provider declared Concurrency safety keeps that operation Sequential;
 	/// a legacy Read-only definition keeps its approval-gated Unsafe contract.
@@ -323,7 +343,16 @@ impl ToolContract {
 		if self.digest()? == digest {
 			return Ok(Some(self));
 		}
-		if self.behavior.fitting == Some(ResultFitting::WorkspaceRecord)
+		if let Some(mut previous) = self.legacy_skill_reach() {
+			if previous.digest()? == digest {
+				return Ok(Some(previous));
+			}
+			previous.behavior.concurrency = Concurrency::Sequential;
+			if previous.digest()? == digest {
+				return Ok(Some(previous));
+			}
+		}
+		if self.behavior.fitting == Some(ResultFitting::ThreadRecord)
 			&& self.behavior.yields_model_media
 		{
 			let mut previous = self.clone();
@@ -365,7 +394,22 @@ impl ToolContract {
 				..external_behavior(ToolEffect::Unsafe, !read_only)
 			},
 			disclosure: DisclosureBoundary::External,
-			remote_exposure: false,
+			reach: ToolReach::Never,
+		}
+	}
+	/// A tool of an Agent Plugin's stdio server. It runs in the Run's Execution Pod, bounded by
+	/// the `mcp_stdio` group's Catalog Approval and the Scratch Space's allowed hosts like the
+	/// shell, so it needs no Tool call approval; it stays Unsafe, so an uncertain call is
+	/// reconciled and never replayed (ADR 0073). Like a group-bound shell it carries no core
+	/// permission: the group's approval decides availability.
+	pub fn agent_plugin_stdio(identity: AgentPluginTool) -> Self {
+		Self {
+			provider_owned: false,
+			identity: ToolIdentity::AgentPlugin(identity),
+			authorization: ToolAuthorization::none(),
+			behavior: external_behavior(ToolEffect::Unsafe, false),
+			disclosure: DisclosureBoundary::Local,
+			reach: ToolReach::Never,
 		}
 	}
 	pub fn registry(reference: EntityRef, config: &ToolConfig) -> Self {
@@ -414,7 +458,7 @@ impl ToolContract {
 				..external_behavior(effect, approval)
 			},
 			disclosure,
-			remote_exposure: true,
+			reach: ToolReach::ExternalServices,
 		}
 	}
 }
@@ -433,15 +477,58 @@ fn external_behavior(effect: ToolEffect, tool_call_approval: bool) -> ToolBehavi
 		read_only_operation: false,
 		concurrency: Concurrency::Sequential,
 		exposure_update: false,
-		yields: vec![],
-		disclosure_approval: false,
+		authority_change: false,
 	}
+}
+
+/// The Reach of every builtin, listed by name with no default so a new tool must be classified.
+/// A Workspace tool a saved Agent pins reaches what its Thread tool does (#1008).
+pub fn builtin_reach(name: &str) -> Option<ToolReach> {
+	Some(match crate::tool::thread_tools::current(name) {
+		"journal_read"
+		| "journal_search"
+		| "journal_query"
+		| "capability_search"
+		| "capability_describe"
+		| "capability_load"
+		| "capability_unload"
+		| "task_wait" => ToolReach::Run,
+		"task_create" | "task_assign" | "artifact_publish" | "thread_message" | "thread_read"
+		| "thread_observe" | "thread_search" | "memory_recall" | "memory_reflect"
+		| "memory_mutate" | "file_share" | "attachment_copy" => ToolReach::HomeWorkspace,
+		// A remote Run discovers through its Home and hands a Task on through
+		// it: the Home serves both commands and grants every onward hop under
+		// the whole chain (#654, #1013), so they reach the Home's Thread.
+		"agent_discover" | "task_delegate" => ToolReach::HomeWorkspace,
+		"skill_list" | "skill_load" | "skill_read" | "skill_asset_read" | "file_read"
+		| "file_search" => ToolReach::ReceiverMaterial,
+		"subnode_create"
+		| "subnode_task"
+		| "subnode_add_member"
+		| "subnode_remove_member"
+		| "subnode_dissolve"
+		| "delete_subnode"
+		| "subnode_message" => ToolReach::ReceiverAgents,
+		"human_request" | "connection_request" => ToolReach::People,
+		"outbound_get" => ToolReach::ExternalServices,
+		"shell" | "shell_poll" | "shell_cancel" | "code_interpreter" | "python_poll"
+		| "python_cancel" | "apply_patch" | "file_save" | "file_remove" | "file_copy"
+		| "process_list" | "process_log" | "process_stop" | "live_preview_start"
+		| "live_preview_stop" => ToolReach::Execution,
+		// An Agent Plugin's stdio MCP server is never remote (ADR 0100), a Duty acts as one
+		// person of its own Tenant (ADR 0134), which a remote Run cannot be, and Node tools
+		// and node events act as that person too (#1012, #1013).
+		"mcp_stdio" | "duty_create" | "duty_update" | "duty_delete" | "duty_list"
+		| "duty_notify" | "node_create" | "node_delete" => ToolReach::Never,
+		_ => return None,
+	})
 }
 
 /// The sole builtin assignment table. Grant identity is independent of model alias.
 pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 	use AuthorizationRequirement::*;
 	use ResourceTarget::*;
+	let reach = builtin_reach(name)?;
 	let mut contract = ToolContract {
 		provider_owned: false,
 		identity: ToolIdentity::Builtin(format!("builtin:{name}")),
@@ -462,11 +549,10 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			read_only_operation: false,
 			concurrency: Concurrency::Sequential,
 			exposure_update: false,
-			yields: vec![],
-			disclosure_approval: false,
+			authority_change: false,
 		},
 		disclosure: DisclosureBoundary::Home,
-		remote_exposure: false,
+		reach,
 	};
 	let auth = &mut contract.authorization;
 	let behavior = &mut contract.behavior;
@@ -475,22 +561,30 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		kind,
 		target,
 	};
+	// A Workspace tool a saved Agent pins has its Thread tool's contract.
+	let name = crate::tool::thread_tools::current(name);
 	match name {
-		// A Remote-Grant-started creator needs to manage its receiving-Node
-		// Subnode; each effect rechecks its creator or member identity.
+		"journal_read" | "journal_search" | "journal_query" => {
+			behavior.effect = ToolEffect::ReadOnly;
+			behavior.fitting = match name {
+				"journal_read" => Some(ResultFitting::JournalText),
+				"journal_search" => Some(ResultFitting::JournalSearch),
+				_ => None,
+			};
+			contract.disclosure = DisclosureBoundary::Local;
+		}
+		// Reach: ReceiverAgents; each effect rechecks its creator or member identity.
 		"subnode_create"
 		| "subnode_task"
 		| "subnode_add_member"
 		| "subnode_remove_member"
-		| "subnode_dissolve" => {
-			contract.remote_exposure = true;
-		}
+		| "delete_subnode"
+		| "subnode_dissolve" => {}
 		"subnode_message" => {}
 		"task_create" => {
 			auth.flag = Some(AgentFlag::TaskCreation);
 			auth.requirements
-				.push(resource("task.create", "workspace", Workspace));
-			contract.remote_exposure = true;
+				.push(resource("task.create", "thread", Thread));
 		}
 		"task_assign" => {
 			auth.flag = Some(AgentFlag::Delegation);
@@ -501,7 +595,6 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			));
 		}
 		"task_delegate" => {
-			contract.remote_exposure = true;
 			auth.flag = Some(AgentFlag::Delegation);
 			auth.requirements = vec![
 				LocalDelegation,
@@ -511,12 +604,10 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		"artifact_publish" => {
 			auth.requirements
 				.push(resource("artifact.create", "artifact", Task));
-			contract.remote_exposure = true;
 		}
-		"workspace_message" => {
+		"thread_message" => {
 			auth.requirements
-				.push(resource("message.create", "workspace", Workspace));
-			contract.remote_exposure = true;
+				.push(resource("message.create", "thread", Thread));
 		}
 		"attachment_copy" => {
 			auth.flag = Some(AgentFlag::WorkspaceRetrieval);
@@ -548,25 +639,23 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.connection_request = name == "connection_request";
 		}
 		"agent_discover" => {
-			contract.remote_exposure = true;
 			behavior.effect = ToolEffect::ReadOnly;
 		}
-		"workspace_read" | "workspace_observe" | "workspace_wait" | "workspace_search" => {
+		"thread_read" | "thread_observe" | "task_wait" | "thread_search" => {
 			auth.flag = Some(AgentFlag::WorkspaceRetrieval);
-			contract.remote_exposure = name != "workspace_search";
 			behavior.effect = ToolEffect::ReadOnly;
 			match name {
-				"workspace_read" => {
-					behavior.fitting = Some(ResultFitting::WorkspaceRecord);
+				"thread_read" => {
+					behavior.fitting = Some(ResultFitting::ThreadRecord);
 					behavior.catch_up = true;
 					behavior.media_pending = true;
 					behavior.yields_model_media = true;
 				}
-				"workspace_observe" => {
+				"thread_observe" => {
 					behavior.fitting = Some(ResultFitting::Observation);
 					behavior.media_pending = true;
 				}
-				"workspace_wait" => behavior.continuation = Continuation::Wait,
+				"task_wait" => behavior.continuation = Continuation::Wait,
 				_ => {}
 			}
 		}
@@ -576,7 +665,6 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::ReadOnly;
 			behavior.fitting = Some(ResultFitting::SkillText);
 			behavior.media_pending = true;
-			contract.remote_exposure = true;
 		}
 		"skill_asset_read" => {
 			auth.core = Some(CorePermission::Skills);
@@ -585,7 +673,6 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.fitting = Some(ResultFitting::SkillAsset);
 			behavior.media_pending = true;
 			contract.disclosure = DisclosureBoundary::Local;
-			contract.remote_exposure = true;
 		}
 		"capability_search" | "capability_describe" => {
 			behavior.effect = ToolEffect::ReadOnly;
@@ -596,12 +683,10 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			} else {
 				ResultFitting::CapabilitySearch
 			});
-			contract.remote_exposure = true;
 		}
 		"capability_load" | "capability_unload" => {
 			behavior.exposure_update = true;
 			contract.disclosure = DisclosureBoundary::Local;
-			contract.remote_exposure = true;
 		}
 		"skill_list" | "skill_load" => {
 			auth.core = Some(CorePermission::Skills);
@@ -636,6 +721,19 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			auth.core = Some(CorePermission::Patch);
 			contract.disclosure = DisclosureBoundary::Local;
 		}
+		// Save, remove and copy between the Scratch Space and the Working Area (#745).
+		"file_save" | "file_remove" | "file_copy" => {
+			auth.core = Some(CorePermission::Files);
+			contract.disclosure = DisclosureBoundary::Local;
+		}
+		// A Run's Background processes in its Execution Pod (#745).
+		"process_list" | "process_log" | "process_stop" => {
+			auth.core = Some(CorePermission::Shell);
+			if name != "process_stop" {
+				behavior.effect = ToolEffect::ReadOnly;
+			}
+			contract.disclosure = DisclosureBoundary::Local;
+		}
 		"file_share" => {
 			auth.core = Some(CorePermission::Sharing);
 		}
@@ -651,13 +749,118 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::ReadOnly;
 			contract.disclosure = DisclosureBoundary::External;
 		}
+		// The Catalog Approval of the `mcp_stdio` group lets the stdio MCP servers of
+		// Agent Plugins run in the Run's Execution Pod (ADR 0073). Their tools are
+		// called by their pinned names; this operation does nothing of its own.
+		"mcp_stdio" => {
+			auth.core = Some(CorePermission::Shell);
+			behavior.effect = ToolEffect::Unsafe;
+			contract.disclosure = DisclosureBoundary::Local;
+		}
+		// Duties act as the person at the root of the Run's chain (ADR 0134).
+		// A change passes that person's Approval Mode and Approval Rules as a
+		// Tool call approval; the use case checks `schedule.create` as them.
+		"duty_create" | "duty_update" | "duty_delete" => {
+			behavior.effect = ToolEffect::Unsafe;
+			behavior.tool_call_approval = true;
+		}
+		"duty_list" => {
+			behavior.effect = ToolEffect::ReadOnly;
+		}
+		// An Agent creates and deletes Nodes as the person at the root of its
+		// Run's chain, who must hold `node.create` (#1012, ADR 0143). A call
+		// passes that person's Approval Mode and Approval Rules as a Tool call
+		// approval. Creating a Node copies the Tenant's Catalog Approvals and
+		// their Agent subjects into the policy, and deleting one fences its
+		// admissions, so both are Authority Changes the Run must not block.
+		"node_create" | "node_delete" => {
+			behavior.effect = ToolEffect::Unsafe;
+			behavior.tool_call_approval = true;
+			behavior.authority_change = true;
+		}
+		// An event for another Node's Duty (#1013) carries data out of this
+		// Node, so the person at the root of the chain approves it like a
+		// change of their Duties. It is input there, never a requester.
+		"duty_notify" => {
+			behavior.effect = ToolEffect::Unsafe;
+			behavior.tool_call_approval = true;
+			contract.disclosure = DisclosureBoundary::External;
+		}
 		_ => return None,
 	}
 	Some(contract)
 }
 
+/// Every builtin `builtin_contract` knows under its current name; `builtin_reach` has no
+/// default. The Workspace tools saved Agents pin ([`crate::tool::thread_tools::WORKSPACE_TOOLS`])
+/// are known too, with their Thread tool's contract and Reach (#1008).
+pub const ALL_BUILTINS: &[&str] = &[
+	"journal_read",
+	"journal_search",
+	"journal_query",
+	"capability_search",
+	"capability_describe",
+	"capability_load",
+	"capability_unload",
+	"task_wait",
+	"task_create",
+	"task_assign",
+	"artifact_publish",
+	"thread_message",
+	"thread_read",
+	"thread_observe",
+	"thread_search",
+	"memory_recall",
+	"memory_reflect",
+	"memory_mutate",
+	"file_share",
+	"attachment_copy",
+	"skill_read",
+	"skill_asset_read",
+	"file_read",
+	"file_search",
+	"subnode_create",
+	"subnode_task",
+	"subnode_add_member",
+	"subnode_remove_member",
+	"subnode_dissolve",
+	"delete_subnode",
+	"subnode_message",
+	"human_request",
+	"connection_request",
+	"outbound_get",
+	"shell",
+	"shell_poll",
+	"shell_cancel",
+	"code_interpreter",
+	"python_poll",
+	"python_cancel",
+	"apply_patch",
+	"file_save",
+	"file_remove",
+	"file_copy",
+	"process_list",
+	"process_log",
+	"process_stop",
+	"live_preview_start",
+	"live_preview_stop",
+	"agent_discover",
+	"task_delegate",
+	"skill_list",
+	"skill_load",
+	"mcp_stdio",
+	"duty_create",
+	"duty_update",
+	"duty_delete",
+	"duty_list",
+	"duty_notify",
+	"node_create",
+	"node_delete",
+];
+
 #[cfg(test)]
 mod tests {
+	use super::ALL_BUILTINS;
 	#[test]
 	fn command_calls_declare_an_operation_continuation() {
 		for name in ["shell", "shell_poll", "code_interpreter", "python_poll"] {
@@ -694,7 +897,7 @@ mod tests {
 		] {
 			let contract = builtin_contract(name).unwrap();
 			assert_eq!(contract.disclosure, DisclosureBoundary::Home);
-			assert!(!contract.remote_exposure);
+			assert_eq!(contract.reach, ToolReach::HomeWorkspace);
 			assert!(contract.replay_safe());
 			assert_eq!(contract.behavior.effect, effect);
 			assert_eq!(
@@ -709,7 +912,189 @@ mod tests {
 		assert!(builtin_contract("memory_write").is_none());
 	}
 	#[test]
-	fn modes_and_remote_exposure_are_explicit_sets() {
+	fn schedule_changes_need_a_tool_call_approval_and_stay_at_home() {
+		for (name, approval, effect) in [
+			("duty_create", true, ToolEffect::Unsafe),
+			("duty_update", true, ToolEffect::Unsafe),
+			("duty_delete", true, ToolEffect::Unsafe),
+			("duty_list", false, ToolEffect::ReadOnly),
+		] {
+			let contract = builtin_contract(name).unwrap();
+			assert_eq!(contract.behavior.tool_call_approval, approval, "{name}");
+			assert_eq!(contract.behavior.effect, effect, "{name}");
+			assert!(!contract.behavior.read_only_operation, "{name}");
+			assert_eq!(contract.reach, ToolReach::Never, "{name}");
+			assert_eq!(contract.disclosure, DisclosureBoundary::Home);
+			assert_eq!(
+				crate::tool::providers::core_provider(name),
+				Some("core.duties@1")
+			);
+		}
+	}
+	#[test]
+	fn node_tools_need_a_tool_call_approval_and_release_the_run_lease() {
+		for name in ["node_create", "node_delete"] {
+			// Act
+			let contract = builtin_contract(name).unwrap();
+			// Assert
+			assert!(contract.behavior.tool_call_approval, "{name}");
+			assert!(contract.behavior.authority_change, "{name}");
+			assert_eq!(contract.behavior.effect, ToolEffect::Unsafe, "{name}");
+			assert_eq!(contract.reach, ToolReach::Never, "{name}");
+			assert_eq!(contract.disclosure, DisclosureBoundary::Home);
+			assert_eq!(
+				crate::tool::providers::core_provider(name),
+				Some("core.nodes@1")
+			);
+			let encoded = serde_json::to_value(&contract).unwrap();
+			assert_eq!(encoded["behavior"]["authority_change"], true, "{name}");
+		}
+		// Every other contract keeps its pinned digest: the flag is omitted.
+		let encoded = serde_json::to_value(builtin_contract("duty_create").unwrap()).unwrap();
+		assert!(encoded["behavior"].get("authority_change").is_none());
+	}
+
+	#[test]
+	fn a_node_event_leaves_the_node_only_with_the_persons_approval() {
+		let contract = builtin_contract("duty_notify").unwrap();
+		assert!(contract.behavior.tool_call_approval);
+		assert_eq!(contract.behavior.effect, ToolEffect::Unsafe);
+		assert_eq!(contract.disclosure, DisclosureBoundary::External);
+		// A Run that arrived through Federation never sends one.
+		assert_eq!(contract.reach, ToolReach::Never);
+		assert_eq!(
+			crate::tool::providers::core_provider("duty_notify"),
+			Some("core.duties@1")
+		);
+	}
+	#[test]
+	fn every_builtin_has_an_explicit_reach() {
+		let by_reach = |reach: ToolReach| {
+			let mut names = ALL_BUILTINS
+				.iter()
+				.copied()
+				.filter(|name| builtin_contract(name).unwrap().reach == reach)
+				.collect::<Vec<_>>();
+			names.sort_unstable();
+			names
+		};
+		let sorted = |mut names: Vec<&'static str>| {
+			names.sort_unstable();
+			names
+		};
+		assert_eq!(
+			by_reach(ToolReach::Run),
+			sorted(vec![
+				"journal_read",
+				"journal_search",
+				"journal_query",
+				"capability_search",
+				"capability_describe",
+				"capability_load",
+				"capability_unload",
+				"task_wait"
+			])
+		);
+		assert_eq!(
+			by_reach(ToolReach::HomeWorkspace),
+			sorted(vec![
+				"task_create",
+				"task_assign",
+				"artifact_publish",
+				"thread_message",
+				"thread_read",
+				"thread_observe",
+				"thread_search",
+				"memory_recall",
+				"memory_reflect",
+				"memory_mutate",
+				"file_share",
+				"attachment_copy",
+				"agent_discover",
+				"task_delegate"
+			])
+		);
+		assert_eq!(
+			by_reach(ToolReach::ReceiverMaterial),
+			sorted(vec![
+				"skill_list",
+				"skill_load",
+				"skill_read",
+				"skill_asset_read",
+				"file_read",
+				"file_search"
+			])
+		);
+		assert_eq!(
+			by_reach(ToolReach::ReceiverAgents),
+			sorted(vec![
+				"subnode_create",
+				"subnode_task",
+				"subnode_add_member",
+				"subnode_remove_member",
+				"subnode_dissolve",
+				"delete_subnode",
+				"subnode_message"
+			])
+		);
+		assert_eq!(
+			by_reach(ToolReach::People),
+			sorted(vec!["human_request", "connection_request"])
+		);
+		assert_eq!(
+			by_reach(ToolReach::ExternalServices),
+			sorted(vec!["outbound_get"])
+		);
+		assert_eq!(
+			by_reach(ToolReach::Execution),
+			sorted(vec![
+				"shell",
+				"shell_poll",
+				"shell_cancel",
+				"code_interpreter",
+				"python_poll",
+				"python_cancel",
+				"apply_patch",
+				"file_save",
+				"file_remove",
+				"file_copy",
+				"process_list",
+				"process_log",
+				"process_stop",
+				"live_preview_start",
+				"live_preview_stop"
+			])
+		);
+		assert_eq!(
+			by_reach(ToolReach::Never),
+			sorted(vec![
+				"mcp_stdio",
+				"duty_create",
+				"duty_update",
+				"duty_delete",
+				"duty_list",
+				"duty_notify",
+				"node_create",
+				"node_delete"
+			])
+		);
+		// A pinned Workspace tool reaches what its Thread tool does (#1008).
+		for (current, former) in crate::tool::thread_tools::RENAMED {
+			assert!(!ALL_BUILTINS.contains(&former), "{former}");
+			assert_eq!(builtin_reach(former), builtin_reach(current), "{former}");
+			assert_eq!(
+				builtin_contract(former).unwrap().reach,
+				builtin_contract(current).unwrap().reach,
+				"{former}"
+			);
+		}
+		// A name outside the table has neither a Reach nor a contract.
+		assert_eq!(builtin_reach("memory_write"), None);
+		assert!(ToolReach::Execution.listable());
+		assert!(!ToolReach::Run.listable() && !ToolReach::Never.listable());
+	}
+	#[test]
+	fn modes_are_explicit_sets() {
 		let names = [
 			"task_create",
 			"task_assign",
@@ -751,25 +1136,6 @@ mod tests {
 				.filter(|name| predicate(&builtin_contract(name).unwrap()))
 				.collect::<Vec<_>>()
 		};
-		assert_eq!(
-			selected(|c| c.remote_exposure),
-			[
-				"task_create",
-				"task_delegate",
-				"artifact_publish",
-				"workspace_message",
-				"agent_discover",
-				"workspace_read",
-				"workspace_observe",
-				"workspace_wait",
-				"skill_read",
-				"capability_search",
-				"capability_describe",
-				"capability_load",
-				"capability_unload",
-				"skill_asset_read"
-			]
-		);
 		assert_eq!(
 			selected(|c| c.behavior.permits(ToolUseMode::MessageCatchUp)),
 			["workspace_read"]
@@ -911,9 +1277,9 @@ mod tests {
 	#[test]
 	fn subnode_model_media_keeps_the_area_needed_for_authorization() {
 		let file = uuid::Uuid::new_v4();
-		let workspace = uuid::Uuid::new_v4();
+		let thread = uuid::Uuid::new_v4();
 		let area = uuid::Uuid::new_v4();
-		let input = serde_json::json!({"file_id":file,"expected_digest":"sha256:fixture","representation":"model_input","workspace_id":workspace,"area_id":area});
+		let input = serde_json::json!({"file_id":file,"expected_digest":"sha256:fixture","representation":"model_input","thread_id":thread,"area_id":area});
 		let output = serde_json::json!({"status":"completed","metadata":{"file_id":file}});
 		let selected = builtin_contract("file_read")
 			.unwrap()
@@ -922,7 +1288,7 @@ mod tests {
 			.unwrap();
 		assert_eq!(
 			serde_json::to_value(selected).unwrap(),
-			serde_json::json!({"file_id":file,"expected_digest":"sha256:fixture","workspace_id":workspace,"area_id":area})
+			serde_json::json!({"file_id":file,"expected_digest":"sha256:fixture","thread_id":thread,"area_id":area})
 		);
 		let old_input = serde_json::json!({"file_id":file,"expected_digest":"sha256:fixture","representation":"model_input"});
 		let old = builtin_contract("file_read")
@@ -936,13 +1302,11 @@ mod tests {
 		);
 	}
 	#[test]
-	fn research_attributes_leave_admitted_builtin_digests_unchanged() {
-		// Admitted Runs pin `provider_contract_digest` over these bytes; the
-		// research `yields` and `disclosure_approval` attributes are omitted
-		// when empty, so existing contracts keep their digests.
+	fn admitted_builtin_digests_stay_unchanged() {
+		// Admitted Runs pin `provider_contract_digest` over these bytes.
 		let contract = builtin_contract("workspace_read")
 			.unwrap()
-			.pinned(PINNED_WORKSPACE_READ_DIGEST)
+			.pinned(PINNED_THREAD_READ_DIGEST)
 			.unwrap()
 			.unwrap();
 		assert_eq!(
@@ -951,11 +1315,11 @@ mod tests {
 		);
 		assert_eq!(
 			crate::registry::rules::digest(&serde_json::to_value(&contract).unwrap()),
-			PINNED_WORKSPACE_READ_DIGEST
+			PINNED_THREAD_READ_DIGEST
 		);
 	}
 	#[test]
-	fn admitted_workspace_reader_descriptor_keeps_its_original_contract() {
+	fn admitted_thread_reader_descriptor_keeps_its_original_contract() {
 		let identity =
 			crate::registry::bindings::QualifiedRef::builtin("aidash://node", "workspace_read");
 		let descriptor =
@@ -979,7 +1343,7 @@ mod tests {
 		assert_eq!(current.pinned(&old.digest().unwrap()).unwrap(), Some(old));
 	}
 	#[test]
-	fn workspace_image_selection_requires_the_exact_returned_file_version() {
+	fn thread_image_selection_requires_the_exact_returned_file_version() {
 		let behavior = builtin_contract("workspace_read").unwrap().behavior;
 		let id = uuid::Uuid::from_u128(1);
 		let area = uuid::Uuid::from_u128(2);
@@ -1042,7 +1406,7 @@ mod tests {
 			assert!(contract.behavior.tenant_tool_call());
 			assert!(contract.behavior.concurrency.is_sequential());
 			assert_eq!(contract.disclosure, DisclosureBoundary::External);
-			assert!(!contract.remote_exposure);
+			assert_eq!(contract.reach, ToolReach::Never);
 			assert_eq!(contract.authorization, ToolAuthorization::none());
 		}
 	}
@@ -1088,7 +1452,8 @@ mod tests {
 		assert_eq!(plugin.behavior, registry.behavior);
 		assert_eq!(plugin.authorization, registry.authorization);
 		assert_eq!(plugin.disclosure, registry.disclosure);
-		assert!(registry.remote_exposure);
+		assert_eq!(registry.reach, ToolReach::ExternalServices);
+		assert_eq!(plugin.reach, ToolReach::Never);
 	}
 	#[test]
 	fn only_a_tenants_http_or_mcp_tool_passes_the_tool_call_gate() {
@@ -1116,8 +1481,8 @@ mod tests {
 				.tenant_tool_call()
 		);
 	}
-	const PINNED_WORKSPACE_READ_DIGEST: &str =
-		"sha256:b170d3d1156fa2b6e7a52d332864282afa6b5c3b742597a1ca9833520f4ada4e";
+	const PINNED_THREAD_READ_DIGEST: &str =
+		"sha256:5ba171e3a421d6ff3f7d254e152b1efbc019e936f77d65e7fc140197b5f66465";
 	#[test]
 	fn admitted_read_only_definitions_keep_their_approval_gated_contract() {
 		// Persisted contract shape before Read-only declarations changed approval
@@ -1130,7 +1495,7 @@ mod tests {
 				"catch_up": false, "media_pending": false, "yields_model_media": false,
 				"tool_call_approval": true
 			},
-			"disclosure": "External", "remote_exposure": true
+			"disclosure": "External", "reach": "external_services"
 		});
 		let digest = crate::registry::rules::digest(&legacy);
 		for config in [
@@ -1215,7 +1580,7 @@ mod tests {
 				assert!(contract.behavior.tenant_tool_call(), "{replay:?}");
 				assert_eq!(contract.replay_safe(), safe, "{replay:?}");
 				assert_eq!(contract.disclosure, DisclosureBoundary::External);
-				assert!(contract.remote_exposure);
+				assert_eq!(contract.reach, ToolReach::ExternalServices);
 				// A Read-only operation implies no Concurrency safety.
 				assert!(contract.behavior.concurrency.is_sequential(), "{replay:?}");
 				assert!(

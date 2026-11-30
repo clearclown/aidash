@@ -1,0 +1,236 @@
+"""Verify that each static check fails on a seeded violation and passes on a clean tree (#1200)."""
+import importlib.util
+from pathlib import Path
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("static_checks", ROOT / "scripts" / "static_checks.py")
+static_checks = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(static_checks)
+
+
+def migration(app, name, *dependencies, state_only=False, trailing_comma=False):
+    comma = "," if trailing_comma else ""
+    lines = [f'\tMigration::new(\n\t\t"{name}",\n\t\t"{app}"{comma}\n\t)']
+    lines += [f'\t.add_dependency("{dep_app}", "{dep}")' for dep_app, dep in dependencies]
+    if state_only:
+        lines.append("\t.state_only(true)")
+    return "pub(super) fn migration() -> Migration {\n" + "\n".join(lines) + "\n}\n"
+
+
+MIGRATIONS_TEST = textwrap.dedent(
+    """\
+    assert_eq!(head("execution"), ["{head}"]);
+    assert_eq!(
+        migrations
+            .iter()
+            .filter(|migration| migration.state_only)
+            .count(),
+        {count}
+    );
+    let generated = FilesystemSource::new(path)
+        .get_migration("execution", "{probe}_policy_probe")
+        .await
+        .unwrap();
+    assert_eq!(
+        generated.dependencies,
+        vec![(
+            "execution".to_owned(),
+            "{parent}".to_owned()
+        )]
+    );
+    """
+)
+
+
+class Tree:
+    """A temporary repository with just the files a check reads."""
+
+    def __init__(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.root = Path(self._dir.name)
+
+    def write(self, relative, text):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return self
+
+    def commit(self):
+        for args in (["init", "-q"], ["add", "-A"]):
+            subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+        return self
+
+    def cleanup(self):
+        self._dir.cleanup()
+
+
+class MigrationTests(unittest.TestCase):
+    def tree(self, head="0002_b", count=1, probe="0003", parent="0002_b"):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("server/migrations/execution/0001_a.rs", migration("execution", "0001_a"))
+        tree.write(
+            "server/migrations/execution/0002_b.rs",
+            migration("execution", "0002_b", ("execution", "0001_a"), state_only=True, trailing_comma=True),
+        )
+        tree.write(
+            "server/src/apps/execution/tests/migrations.rs",
+            MIGRATIONS_TEST.format(head=head, count=count, probe=probe, parent=parent),
+        )
+        return tree
+
+    def test_a_consistent_history_passes(self):
+        self.assertEqual(static_checks.check_migrations(self.tree().root), [])
+
+    def test_two_migrations_on_one_parent_are_two_heads(self):
+        tree = self.tree()
+        tree.write("server/migrations/execution/0002_c.rs", migration("execution", "0002_c", ("execution", "0001_a")))
+        errors = static_checks.check_migrations(tree.root)
+        self.assertTrue(any("execution has 2 heads (0002_b, 0002_c)" in error for error in errors), errors)
+
+    def test_a_cross_app_dependency_consumes_a_head(self):
+        tree = self.tree()
+        tree.write("server/migrations/identity/0001_x.rs", migration("identity", "0001_x"))
+        tree.write("server/migrations/identity/0002_y.rs", migration("identity", "0002_y"))
+        tree.write(
+            "server/migrations/identity/0003_z.rs",
+            # identity/0001_x has no identity successor, but 0003_z reaches it through execution/0003_d.
+            migration("identity", "0003_z", ("identity", "0002_y"), ("execution", "0003_d")),
+        )
+        tree.write(
+            "server/migrations/execution/0003_d.rs",
+            migration("execution", "0003_d", ("execution", "0002_b"), ("identity", "0001_x")),
+        )
+        tree.write(
+            "server/src/apps/execution/tests/migrations.rs",
+            MIGRATIONS_TEST.format(head="0003_d", count=1, probe="0004", parent="0003_d"),
+        )
+        self.assertEqual(static_checks.check_migrations(tree.root), [])
+
+    def test_a_missing_dependency_is_named(self):
+        tree = self.tree()
+        tree.write("server/migrations/execution/0003_c.rs", migration("execution", "0003_c", ("execution", "0009_gone")))
+        errors = static_checks.check_migrations(tree.root)
+        self.assertIn("execution/0003_c depends on execution/0009_gone, which does not exist", errors)
+
+    def test_a_file_must_match_its_declared_name(self):
+        tree = self.tree()
+        tree.write("server/migrations/execution/0003_c.rs", migration("execution", "0003_other", ("execution", "0002_b")))
+        errors = static_checks.check_migrations(tree.root)
+        self.assertTrue(any("declares execution/0003_other" in error for error in errors), errors)
+
+    def test_a_cycle_is_reported(self):
+        tree = self.tree()
+        tree.write("server/migrations/execution/0001_a.rs", migration("execution", "0001_a", ("execution", "0002_b")))
+        errors = static_checks.check_migrations(tree.root)
+        self.assertTrue(any(error.startswith("migration dependency cycle") for error in errors), errors)
+
+    def test_a_stale_state_only_count_fails(self):
+        errors = static_checks.check_migrations(self.tree(count=2).root)
+        self.assertTrue(any("pins 2 state-only migrations, but 1 files" in error for error in errors), errors)
+
+    def test_a_stale_pinned_head_fails(self):
+        errors = static_checks.check_migrations(self.tree(head="0001_a").root)
+        self.assertTrue(any('head("execution") pins 0001_a' in error for error in errors), errors)
+
+    def test_the_policy_probe_follows_the_execution_head(self):
+        errors = static_checks.check_migrations(self.tree(probe="0002", parent="0001_a").root)
+        self.assertTrue(any("it must be 0003_policy_probe" in error for error in errors), errors)
+        self.assertTrue(any("it must depend on the execution head 0002_b" in error for error in errors), errors)
+
+
+def manifest(name, *dependencies, dev=(), renamed=None):
+    lines = ["[package]", f'name = "{name}"', "", "[dependencies]"]
+    lines += [f'{dependency} = "1"' for dependency in dependencies]
+    if renamed:
+        alias, package = renamed
+        lines.append(f'{alias} = {{ package = "{package}", version = "1" }}')
+    lines += ["", "[dev-dependencies]"] + [f'{dependency} = "1"' for dependency in dev]
+    return "\n".join(lines) + "\n"
+
+
+class BoundaryTests(unittest.TestCase):
+    def tree(self, **manifests):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        defaults = {
+            "aidash-domain": manifest("aidash-domain", "serde"),
+            "aidash-application": manifest("aidash-application", "aidash-domain"),
+            "aidash-harness": manifest("aidash-harness", "aidash-application", "aidash-domain"),
+            "aidash-runtime": manifest("aidash-runtime", "aidash-application"),
+        }
+        defaults.update(manifests)
+        for name, text in defaults.items():
+            tree.write(f"crates/{name}/Cargo.toml", text)
+        tree.write("server/Cargo.toml", manifest("aidash-server", "aidash-harness", "aidash-runtime", "reinhardt", "axum"))
+        return tree
+
+    def test_the_current_layering_passes(self):
+        self.assertEqual(static_checks.check_boundaries(self.tree().root), [])
+
+    def test_domain_may_not_use_a_web_framework(self):
+        errors = static_checks.check_boundaries(self.tree(**{"aidash-domain": manifest("aidash-domain", "reqwest")}).root)
+        self.assertEqual(errors[0].split(":")[0], "aidash-domain must not depend on reqwest (AGENTS.md crate boundaries)")
+
+    def test_a_dev_dependency_counts(self):
+        tree = self.tree(**{"aidash-harness": manifest("aidash-harness", "aidash-domain", dev=["sqlx-core"])})
+        self.assertIn("aidash-harness -> sqlx-core", " ".join(static_checks.check_boundaries(tree.root)))
+
+    def test_a_renamed_package_counts(self):
+        tree = self.tree(**{"aidash-domain": manifest("aidash-domain", renamed=("web", "axum"))})
+        self.assertIn("aidash-domain must not depend on axum", " ".join(static_checks.check_boundaries(tree.root)))
+
+    def test_a_path_through_another_workspace_crate_counts(self):
+        tree = self.tree(**{"aidash-application": manifest("aidash-application", "aidash-domain", "aidash-runtime")})
+        errors = static_checks.check_boundaries(tree.root)
+        self.assertIn("aidash-harness -> aidash-application -> aidash-runtime", " ".join(errors))
+
+    def test_application_may_not_use_harness(self):
+        tree = self.tree(**{"aidash-application": manifest("aidash-application", "aidash-harness")})
+        self.assertIn("aidash-application must not depend on aidash-harness", " ".join(static_checks.check_boundaries(tree.root)))
+
+
+class FileRuleTests(unittest.TestCase):
+    def tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("clippy.toml", "msrv = '1.96.0'\n").write("enterprise/clippy.toml", "msrv = '1.96.0'\n")
+        tree.write("src/lib.rs", "// TODO(#12): wire the retry\nfn main() {}\n")
+        tree.write("docs/notes.md", "TODO without a number is fine in prose\n")
+        return tree
+
+    def test_a_clean_tree_passes(self):
+        tree = self.tree().commit()
+        for check in (static_checks.check_mod_rs, static_checks.check_clippy_alignment, static_checks.check_markers):
+            self.assertEqual(check(tree.root), [], check.__name__)
+
+    def test_mod_rs_is_rejected(self):
+        tree = self.tree().write("src/store/mod.rs", "\n").commit()
+        self.assertEqual(len(static_checks.check_mod_rs(tree.root)), 1)
+
+    def test_diverged_clippy_policies_fail(self):
+        tree = self.tree().write("enterprise/clippy.toml", "msrv = '1.95.0'\n")
+        self.assertEqual(len(static_checks.check_clippy_alignment(tree.root)), 1)
+
+    def test_a_marker_without_an_issue_number_fails(self):
+        tree = self.tree().write("web/app.ts", "// HACK: patch over the race\n// FIXME(#9) tracked\n").commit()
+        [error] = static_checks.check_markers(tree.root)
+        self.assertTrue(error.startswith("web/app.ts:1:"), error)
+        self.assertIn("a HACK marker needs an Issue number", error)
+
+    def test_a_marker_inside_a_word_is_not_a_marker(self):
+        tree = self.tree().write("src/todo.rs", "let todos = TODOLIST; // XXXL size\n").commit()
+        self.assertEqual(static_checks.check_markers(tree.root), [])
+
+
+class CommandTests(unittest.TestCase):
+    def test_the_repository_passes_every_check(self):
+        self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

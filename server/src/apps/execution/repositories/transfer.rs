@@ -48,6 +48,15 @@ pub(crate) struct Repository<'a> {
 	/// The receiving Node of an inbound transfer; `None` for the sending side,
 	/// which acts for the Tenant that owns each transfer.
 	pub(crate) receiver: Option<Receiver>,
+	/// Set when the Home takes a delivery from a Run executing for another Home (ADR 0139): the
+	/// grant stands in for the Peer Mapping, and the description is the one the Home built.
+	pub(crate) delivery: Option<HomeDelivery>,
+}
+/// A delivery from a Run executing for another Home, as the Home takes it.
+pub(crate) struct HomeDelivery {
+	pub(crate) grant: Uuid,
+	pub(crate) description: Description,
+	pub(crate) mode: aidash_application::ports::capabilities::transfer::receiver::DeliveryMode,
 }
 /// The Node a transfer arrives at.
 pub(crate) struct Receiver {
@@ -327,10 +336,10 @@ impl TransferScope for Scope<'_> {
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource {
 		self.authority.get().resource(kind, id, attributes)
 	}
-	async fn workspace(&mut self, id: Uuid) -> Result<Resource> {
+	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
 		let access = self.authority.get_mut();
 		let node = access.node.clone();
-		let result = access.workspace(id).await;
+		let result = access.thread(id).await;
 		if let Some(node) = node {
 			access.set_node(node);
 		}
@@ -352,8 +361,8 @@ impl TransferScope for Scope<'_> {
 		.await
 		.map_err(Into::into)
 	}
-	async fn sources(&mut self, workspace: Uuid, constraints: &Value) -> Result<()> {
-		sessions::authorize_sources(self.authority.get_mut(), workspace, constraints)
+	async fn sources(&mut self, thread: Uuid, constraints: &Value) -> Result<()> {
+		sessions::authorize_sources(self.authority.get_mut(), thread, constraints)
 			.await
 			.map_err(Into::into)
 	}

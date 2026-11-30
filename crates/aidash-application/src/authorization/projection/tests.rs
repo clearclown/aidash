@@ -1,19 +1,18 @@
 use super::*;
 use crate::Error;
-use aidash_domain::{Artifact, TaskStatus, Workspace, policy::Resource};
+use aidash_domain::{Artifact, TaskStatus, Thread, policy::Resource};
 use async_trait::async_trait;
 use chrono::Utc;
 use rstest::{fixture, rstest};
 use serde_json::json;
 use std::collections::BTreeMap;
-fn workspace() -> Workspace {
-	Workspace {
+fn thread() -> Thread {
+	Thread {
 		scratch_space_id: uuid::Uuid::nil(),
 		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: Uuid::from_u128(1),
-		title: "workspace".into(),
-		goal: "goal".into(),
-		state: json!({}),
+		title: "thread".into(),
+		created_by: "subject".into(),
 		revision: 1,
 		created_at: Utc::now(),
 	}
@@ -21,7 +20,7 @@ fn workspace() -> Workspace {
 fn task(id: usize, visible: bool) -> Task {
 	Task {
 		id: Uuid::from_u128(id as u128),
-		workspace_id: Uuid::from_u128(1),
+		thread_id: Uuid::from_u128(1),
 		title: "task".into(),
 		description: "description".into(),
 		status: TaskStatus::Open,
@@ -30,6 +29,7 @@ fn task(id: usize, visible: bool) -> Task {
 		created_by: if visible { "visible" } else { "hidden" }.into(),
 		dependencies: vec![],
 		parent_id: None,
+		started_by_duty: None,
 		revision: 1,
 		created_at: Utc::now(),
 	}
@@ -37,7 +37,7 @@ fn task(id: usize, visible: bool) -> Task {
 fn message(id: usize, visible: bool) -> Message {
 	Message {
 		id: Uuid::from_u128(id as u128),
-		workspace_id: Uuid::from_u128(1),
+		thread_id: Uuid::from_u128(1),
 		sender: if visible { "visible" } else { "hidden" }.into(),
 		content: "saved content".into(),
 		idempotency_key: None,
@@ -50,7 +50,7 @@ fn event(sequence: i64, visible: bool) -> Event {
 		sequence,
 		id: Uuid::from_u128(sequence as u128),
 		node: None,
-		workspace_id: Some(Uuid::from_u128(1)),
+		thread_id: Some(Uuid::from_u128(1)),
 		kind: "task.created".into(),
 		data: json!({"visible":visible}),
 		created_at: Utc::now(),
@@ -59,7 +59,7 @@ fn event(sequence: i64, visible: bool) -> Event {
 fn artifact(id: usize, visible: bool) -> Artifact {
 	Artifact {
 		id: Uuid::from_u128(id as u128),
-		workspace_id: Uuid::from_u128(1),
+		thread_id: Uuid::from_u128(1),
 		task_id: Uuid::from_u128(2),
 		kind: "text".into(),
 		name: "artifact".into(),
@@ -84,9 +84,24 @@ struct Scope {
 	second_message_denied: bool,
 	require_allowed: bool,
 	events_allowed: bool,
-	tracked: Vec<WorkspaceSnapshot>,
+	tracked: Vec<ThreadSnapshot>,
 	verdicts_seen: Vec<usize>,
 	fail: Option<&'static str>,
+	/// Tasks, artifacts and messages whose check stops at a silent Node (#770).
+	silent: std::collections::BTreeSet<Uuid>,
+	silence: Option<String>,
+}
+const SILENT_NODE: &str = "aidash://other/silent";
+impl crate::ports::authorization::visibility::RowOutcome for Scope {
+	fn begin_row(&mut self) {
+		self.silence = None;
+	}
+	fn row_silence(&self) -> Option<String> {
+		self.silence.clone()
+	}
+	fn take_row_silence(&mut self) -> Option<String> {
+		self.silence.take()
+	}
 }
 #[fixture]
 fn scope() -> Scope {
@@ -107,6 +122,8 @@ fn scope() -> Scope {
 		tracked: vec![],
 		verdicts_seen: vec![],
 		fail: None,
+		silent: Default::default(),
+		silence: None,
 	}
 }
 impl Scope {
@@ -120,20 +137,20 @@ impl Scope {
 	}
 }
 #[async_trait]
-impl WorkspaceProjection for Scope {
-	async fn workspace(&mut self, id: Uuid) -> Result<Resource> {
+impl ThreadProjection for Scope {
+	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
 		assert_eq!(id, Uuid::from_u128(1));
-		self.touch("workspace")?;
+		self.touch("thread")?;
 		Ok(Resource {
 			tenant: "tenant".into(),
-			kind: "workspace".into(),
+			kind: "thread".into(),
 			id: id.to_string(),
 			attributes: json!({"owner":"saved-owner"}),
 		})
 	}
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()> {
 		assert_eq!(resource.attributes["owner"], "saved-owner");
-		assert_eq!(action, "workspace.read");
+		assert_eq!(action, "thread.read");
 		self.touch("require")?;
 		if self.require_allowed {
 			Ok(())
@@ -142,7 +159,7 @@ impl WorkspaceProjection for Scope {
 		}
 	}
 	async fn decide(&mut self, _: &Resource, action: &str) -> Result<bool> {
-		assert_eq!(action, "workspace.events");
+		assert_eq!(action, "thread.events");
 		self.touch("decide")?;
 		Ok(self.events_allowed)
 	}
@@ -160,14 +177,26 @@ impl WorkspaceProjection for Scope {
 	}
 	async fn task_visible(&mut self, row: &Task) -> Result<bool> {
 		self.touch("task_visible")?;
+		if self.silent.contains(&row.id) {
+			self.silence = Some(SILENT_NODE.into());
+			return Ok(false);
+		}
 		Ok(row.created_by == "visible")
 	}
 	async fn artifact_visible(&mut self, row: &Artifact) -> Result<bool> {
 		self.touch("artifact_visible")?;
+		if self.silent.contains(&row.id) {
+			self.silence = Some(SILENT_NODE.into());
+			return Ok(false);
+		}
 		Ok(row.created_by == "visible")
 	}
 	async fn message_visible(&mut self, row: &Message) -> Result<bool> {
 		self.touch("message_visible")?;
+		if self.silent.contains(&row.id) {
+			self.silence = Some(SILENT_NODE.into());
+			return Ok(false);
+		}
 		let visits = self.message_visits.entry(row.id).or_default();
 		*visits += 1;
 		Ok(row.sender == "visible" && !(self.second_message_denied && *visits > 1))
@@ -178,8 +207,8 @@ impl WorkspaceProjection for Scope {
 		runs.remember(row.id, None, true);
 		Ok(row.data["visible"] == true)
 	}
-	async fn task_rows(&mut self, workspaces: &[Uuid], cursor: u64) -> Result<Vec<Task>> {
-		assert_eq!(workspaces, &[Uuid::from_u128(1)]);
+	async fn task_rows(&mut self, threads: &[Uuid], cursor: u64) -> Result<Vec<Task>> {
+		assert_eq!(threads, &[Uuid::from_u128(1)]);
 		self.touch("task_rows")?;
 		self.task_offsets.push(cursor);
 		Ok(self
@@ -192,12 +221,12 @@ impl WorkspaceProjection for Scope {
 	}
 	async fn event_rows(
 		&mut self,
-		workspaces: &[Uuid],
+		threads: &[Uuid],
 		include_marketplace: bool,
 		cursor: i64,
 		page_size: usize,
 	) -> Result<Vec<Event>> {
-		assert_eq!(workspaces, &[Uuid::from_u128(1)]);
+		assert_eq!(threads, &[Uuid::from_u128(1)]);
 		self.touch("event_rows")?;
 		self.event_pages
 			.push((cursor, page_size, include_marketplace));
@@ -221,22 +250,22 @@ impl WorkspaceProjection for Scope {
 			.cloned()
 			.collect())
 	}
-	async fn workspace_row(&mut self, id: Uuid) -> Result<Workspace> {
+	async fn thread_row(&mut self, id: Uuid) -> Result<Thread> {
 		assert_eq!(id, Uuid::from_u128(1));
-		self.touch("workspace_row")?;
-		Ok(workspace())
+		self.touch("thread_row")?;
+		Ok(thread())
 	}
-	async fn workspace_tasks(&mut self, id: Uuid) -> Result<Vec<Task>> {
+	async fn thread_tasks(&mut self, id: Uuid) -> Result<Vec<Task>> {
 		assert_eq!(id, Uuid::from_u128(1));
-		self.touch("workspace_tasks")?;
+		self.touch("thread_tasks")?;
 		Ok(self.tasks.clone())
 	}
-	async fn workspace_artifacts(&mut self, id: Uuid) -> Result<Vec<Artifact>> {
+	async fn thread_artifacts(&mut self, id: Uuid) -> Result<Vec<Artifact>> {
 		assert_eq!(id, Uuid::from_u128(1));
-		self.touch("workspace_artifacts")?;
+		self.touch("thread_artifacts")?;
 		Ok(self.artifacts.clone())
 	}
-	async fn track(&mut self, snapshot: &WorkspaceSnapshot) -> Result<()> {
+	async fn track(&mut self, snapshot: &ThreadSnapshot) -> Result<()> {
 		self.touch("track")?;
 		self.tracked.push(snapshot.clone());
 		Ok(())
@@ -434,13 +463,13 @@ async fn snapshot_rechecks_message_visibility_and_tracks_only_final_disclosure(m
 	assert_eq!(
 		calls,
 		vec![
-			"workspace",
+			"thread",
 			"require",
 			"decide",
 			"event_rows",
-			"workspace_row",
-			"workspace_tasks",
-			"workspace_artifacts",
+			"thread_row",
+			"thread_tasks",
+			"thread_artifacts",
 			"message_rows"
 		]
 	);
@@ -461,13 +490,13 @@ async fn denied_event_permission_keeps_other_resources_and_does_not_scan_events(
 }
 #[rstest]
 #[tokio::test]
-async fn workspace_read_denial_precedes_any_snapshot_rows_or_membership_write(mut scope: Scope) {
+async fn thread_read_denial_precedes_any_snapshot_rows_or_membership_write(mut scope: Scope) {
 	scope.require_allowed = false;
 	assert!(matches!(
 		snapshot(&mut scope, Uuid::from_u128(1)).await,
 		Err(Error::Forbidden)
 	));
-	assert_eq!(scope.calls, vec!["workspace", "require"]);
+	assert_eq!(scope.calls, vec!["thread", "require"]);
 	assert!(scope.tracked.is_empty());
 }
 #[rstest]
@@ -545,13 +574,13 @@ async fn fitting_failure_preserves_the_opaque_error_without_tracking(mut scope: 
 	assert!(scope.tracked.is_empty());
 }
 #[rstest]
-#[case::ownership("workspace")]
+#[case::ownership("thread")]
 #[case::read_policy("require")]
 #[case::events_policy("decide")]
 #[case::event_rows("event_rows")]
-#[case::workspace_row("workspace_row")]
-#[case::tasks("workspace_tasks")]
-#[case::artifacts("workspace_artifacts")]
+#[case::thread_row("thread_row")]
+#[case::tasks("thread_tasks")]
+#[case::artifacts("thread_artifacts")]
 #[case::messages("message_rows")]
 #[case::task_visibility("task_visible")]
 #[case::artifact_visibility("artifact_visible")]
@@ -593,6 +622,7 @@ async fn observation_discloses_only_visible_attachment_metadata_within_the_fit(m
 					width: Some(2),
 					height: Some(3),
 					duration_ms: None,
+					description: None,
 				},
 			});
 	}
@@ -607,4 +637,104 @@ async fn observation_discloses_only_visible_attachment_metadata_within_the_fit(m
 	assert_eq!(output["messages"][0]["attachments"][0]["width"], 2);
 	assert!(!output.to_string().contains("2.png"));
 	assert!(!output.to_string().contains("content_bytes"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_step_observation_leaves_out_and_does_not_track_the_runs_own_events(mut scope: Scope) {
+	// Arrange: events 2 and 4 are the observing Run's own telemetry.
+	let own = Uuid::from_u128(77);
+	scope.events = (1..=5).rev().map(|seq| event(seq, true)).collect();
+	for row in &mut scope.events {
+		if row.sequence % 2 == 0 {
+			row.data["run_id"] = json!(own);
+		}
+	}
+
+	// Act
+	let output = observation(&mut scope, Uuid::from_u128(1), 0, 20, Some(own))
+		.await
+		.unwrap();
+
+	// Assert: rendered, counted and tracked events are the same three.
+	let rendered = output["events"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|row| row["sequence"].as_i64().unwrap())
+		.collect::<Vec<_>>();
+	assert_eq!(rendered, vec![5, 3, 1]);
+	assert_eq!(output["pages"]["events"]["total"], 3);
+	let tracked = scope.tracked[0]
+		.events
+		.iter()
+		.map(|row| row.sequence)
+		.collect::<Vec<_>>();
+	assert_eq!(tracked, rendered);
+
+	// The observe tool's view still lists every event.
+	let all = observation(&mut scope, Uuid::from_u128(1), 0, 20, None)
+		.await
+		.unwrap();
+	assert_eq!(all["pages"]["events"]["total"], 5);
+}
+
+#[rstest]
+#[tokio::test]
+async fn three_unconfirmed_tasks_and_five_refusals_report_three(mut scope: Scope) {
+	// Arrange: ids 0..3 wait on a silent Node, 3..8 are refused, 8..20 are visible.
+	scope.tasks = (0..20).map(|id| task(id, id >= 8)).collect();
+	scope.silent = (0..3).map(Uuid::from_u128).collect();
+	// Act
+	let page = task_page(&mut scope, &[Uuid::from_u128(1)], 0)
+		.await
+		.unwrap();
+	// Assert
+	assert_eq!(page.tasks.len(), 12);
+	assert_eq!(
+		page.unconfirmed,
+		vec![aidash_domain::unconfirmed::Unconfirmed {
+			node: SILENT_NODE.into(),
+			kind: Kind::Task,
+			thread_id: Uuid::from_u128(1),
+			count: 3,
+		}]
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn a_page_with_nothing_left_out_says_so_with_an_empty_list(mut scope: Scope) {
+	scope.tasks = (0..4).map(|id| task(id, true)).collect();
+	let page = task_page(&mut scope, &[Uuid::from_u128(1)], 0)
+		.await
+		.unwrap();
+	assert!(page.unconfirmed.is_empty());
+	assert_eq!(
+		serde_json::to_value(&page).unwrap()["unconfirmed"],
+		json!([])
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn a_snapshot_counts_tasks_artifacts_and_messages_a_silent_node_left_out(mut scope: Scope) {
+	scope.tasks = (10..14).map(|id| task(id, true)).collect();
+	scope.artifacts = (20..23).map(|id| artifact(id, true)).collect();
+	scope.messages = (30..33).map(|id| message(id, true)).collect();
+	scope.silent = [10, 11, 20, 30, 31, 32]
+		.into_iter()
+		.map(Uuid::from_u128)
+		.collect();
+	let snapshot = snapshot_untracked(&mut scope, Uuid::from_u128(1))
+		.await
+		.unwrap();
+	let counts: Vec<_> = snapshot
+		.unconfirmed
+		.iter()
+		.map(|entry| (entry.kind, entry.count))
+		.collect();
+	assert_eq!(
+		counts,
+		vec![(Kind::Task, 2), (Kind::Artifact, 1), (Kind::Message, 3)]
+	);
+	assert_eq!(snapshot.tasks.len(), 2);
 }

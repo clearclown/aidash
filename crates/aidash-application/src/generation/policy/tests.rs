@@ -37,7 +37,7 @@ fn bundle() -> Value {
 }
 fn model() -> Value {
 	json!({"id":"model", "version":"1.0.0", "kind":"model", "name":{"en":"Model"}, "description":{"en":""},
-        "config":{"provider":"openrouter", "model_id":"fixture", "endpoint":"https://provider.invalid", "context_window":4096, "max_output_tokens":1024, "modalities":["text"], "cost":{}}})
+        "config":{"provider":"openai_compatible", "model_id":"fixture", "endpoint":"https://provider.invalid", "context_window":4096, "max_output_tokens":1024, "modalities":["text"], "cost":{}}})
 }
 fn policy(id: &str, revision: i64, spec: Spec) -> Policy {
 	Policy {
@@ -47,9 +47,7 @@ fn policy(id: &str, revision: i64, spec: Spec) -> Policy {
 		spec,
 		generated_count: 2,
 		allocated_tokens: 10000,
-		allocated_compaction_calls: 3,
 		allocated_embedding_calls: 4,
-		allocated_summary_calls: 0,
 	}
 }
 
@@ -61,6 +59,8 @@ struct State {
 	persisted: BTreeMap<String, Policy>,
 	history: Vec<(String, i64, Value, String)>,
 	denied: BTreeSet<String>,
+	denied_secrets: BTreeSet<String>,
+	plugins: Vec<crate::ports::bindings::StoredAgentPlugin>,
 	failure: Option<&'static str>,
 	pause: Option<&'static str>,
 	commits: usize,
@@ -189,24 +189,32 @@ impl PolicySession for Scope {
 		&mut self,
 		entry: &aidash_domain::registry::Entry,
 	) -> Result<aidash_domain::registry::bindings::BindingSnapshot> {
-		Ok(crate::test_support::resolve(
+		let state = self.state.lock().unwrap();
+		Ok(crate::test_support::resolve_with_plugins(
 			"aidash://local",
 			entry,
 			false,
-			self.state
-				.lock()
-				.unwrap()
+			state
 				.approved
 				.values()
 				.filter(|value| value["kind"] == "source")
 				.filter_map(|v| serde_json::from_value(v.clone()).ok())
 				.collect(),
+			state.plugins.clone(),
 		))
 	}
 
 	async fn decide(&mut self, id: &str, action: &str) -> Result<bool> {
 		self.call(format!("decide:{id}:{action}"));
 		let allowed = !self.state.lock().unwrap().denied.contains(id);
+		if !allowed {
+			self.denial_count += 1;
+		}
+		Ok(allowed)
+	}
+	async fn may_use_secret(&mut self, name: &str) -> Result<bool> {
+		self.call(format!("secret.use:{name}"));
+		let allowed = !self.state.lock().unwrap().denied_secrets.contains(name);
 		if !allowed {
 			self.denial_count += 1;
 		}
@@ -565,10 +573,9 @@ async fn listing_keeps_order_and_shared_authority_while_filtering_subjects(spec:
 			(
 				policy.generated_count,
 				policy.allocated_tokens,
-				policy.allocated_compaction_calls,
 				policy.allocated_embedding_calls
 			),
-			(2, 10000, 3, 4)
+			(2, 10000, 4)
 		);
 	}
 }
@@ -581,12 +588,11 @@ async fn cross_tenant_listing_preserves_discovery_order_but_never_acquires_autho
 }
 #[rstest]
 #[case("max_agents", 0)]
-#[case("max_agents", 513)]
 #[case("max_concurrent", 6)]
-#[case("max_depth", 32)]
+#[case("max_depth", 0)]
 #[case("token_budget", 1000000000001_i64)]
 #[case("tokens_per_agent", 1000001)]
-#[case("lifetime_seconds", 2592001)]
+#[case("lifetime_seconds", 0)]
 fn bounded_generation_limits_reject_each_excess(
 	mut spec: Spec,
 	validation: DefinitionValidation,
@@ -599,6 +605,33 @@ fn bounded_generation_limits_reject_each_excess(
 	assert!(
 		matches!(validate(&validation,&spec,&serde_json::from_value(bundle()).unwrap()),Err(Error::Invalid(message)) if message=="invalid generation limits")
 	);
+}
+/// Token limits are optional like the other limits (#1012 decision 41): a
+/// policy without them has none, and Budgets limit its spend. A token budget
+/// still needs the per-agent limit it is reserved by.
+#[rstest]
+#[case::neither(None, None, true)]
+#[case::per_agent_only(None, Some(5_000_000), true)]
+#[case::both(Some(10_000_000), Some(5_000_000), true)]
+#[case::budget_without_per_agent(Some(10_000_000), None, false)]
+fn token_limits_are_optional(
+	mut spec: Spec,
+	validation: DefinitionValidation,
+	#[case] budget: Option<i64>,
+	#[case] per_agent: Option<i64>,
+	#[case] valid: bool,
+) {
+	// Arrange
+	spec.limits.token_budget = budget;
+	spec.limits.tokens_per_agent = per_agent;
+	// Act
+	let result = validate(
+		&validation,
+		&spec,
+		&serde_json::from_value(bundle()).unwrap(),
+	);
+	// Assert
+	assert_eq!(result.is_ok(), valid, "{result:?}");
 }
 #[rstest]
 #[case("role", "generated role does not exist")]
@@ -661,7 +694,7 @@ async fn approved_component_kind_and_model_reservation_are_checked_before_cas(
 			.get_mut(&("model".into(), "1.0.0".into()))
 			.unwrap()["kind"] = json!("tool");
 	} else {
-		spec.limits.tokens_per_agent = 5119;
+		spec.limits.tokens_per_agent = Some(5119);
 	}
 	assert!(
 		matches!(set(&repo,"tenant","policy",0,&spec,&validation).await,Err(Error::Invalid(actual)) if actual==message)
@@ -734,4 +767,92 @@ async fn a_deployment_administrator_lists_and_sets_no_generation_policy(
 		Err(Error::Forbidden)
 	));
 	assert!(!repo.calls().iter().any(|call| call.starts_with("begin:")));
+}
+
+/// Count, depth and lifetime have no upper bound (#1012, ADR 0143), and a
+/// policy may leave each of them out.
+#[rstest]
+#[case("max_agents", Some(100_000))]
+#[case("max_depth", Some(1_000))]
+#[case("lifetime_seconds", Some(31_536_000))]
+#[case("max_agents", None)]
+#[case("max_concurrent", None)]
+#[case("max_depth", None)]
+#[case("lifetime_seconds", None)]
+fn generation_limits_have_no_upper_bound(
+	spec: Spec,
+	validation: DefinitionValidation,
+	#[case] field: &str,
+	#[case] value: Option<i64>,
+) {
+	let mut value_spec = json!(spec);
+	match value {
+		Some(value) => value_spec["limits"][field] = json!(value),
+		None => {
+			value_spec["limits"].as_object_mut().unwrap().remove(field);
+		}
+	}
+	if field == "max_agents" && value.is_none() {
+		// A concurrency cap without a total cap stays valid.
+		value_spec["limits"]["max_concurrent"] = json!(2);
+	}
+	let spec: Spec = serde_json::from_value(value_spec).unwrap();
+	assert!(
+		validate(
+			&validation,
+			&spec,
+			&serde_json::from_value(bundle()).unwrap()
+		)
+		.is_ok(),
+		"{field}: {value:?}"
+	);
+}
+
+#[rstest]
+#[case::shared_and_denied(json!({"name": "docs-token"}), true, false)]
+#[case::shared_and_allowed(json!({"name": "docs-token"}), false, true)]
+#[case::personal_only_needs_none(json!({"name": "docs-token", "owner": "personal"}), true, true)]
+#[tokio::test]
+async fn a_template_naming_a_shared_plugin_server_secret_needs_secret_use(
+	mut spec: Spec,
+	validation: DefinitionValidation,
+	#[case] secret: Value,
+	#[case] denied: bool,
+	#[case] written: bool,
+) {
+	// Arrange: the template's plugin server names a Tenant Secret, as a registered Agent could.
+	let stored = crate::test_support::stored_plugin_with_servers(
+		"acme-tools",
+		json!({"docs": {"type": "streamable-http", "url": "https://docs.example.com/mcp"}}),
+		&[],
+	);
+	spec.template.config["agent_plugins"] = json!([crate::test_support::plugin_reference(&stored)]);
+	spec.template.config["agent_plugin_settings"] =
+		json!({"acme-tools": {"docs": {"secret": secret.clone()}}});
+	let validation = validation.with_tenant_secrets(true);
+	let repo = Repository::new();
+	{
+		let mut state = repo.state.lock().unwrap();
+		state.plugins.push(stored);
+		if denied {
+			state.denied_secrets.insert("docs-token".into());
+		}
+	}
+
+	// Act
+	let result = set(&repo, "tenant", "policy", 0, &spec, &validation).await;
+
+	// Assert
+	let personal = secret["owner"] == "personal";
+	assert_eq!(result.is_ok(), written, "{result:?}");
+	if !written {
+		assert!(matches!(result, Err(Error::Forbidden)));
+	}
+	assert_eq!(
+		repo.calls().contains(&"secret.use:docs-token".to_owned()),
+		!personal
+	);
+	let state = repo.state.lock().unwrap();
+	assert_eq!(state.persisted.contains_key("policy"), written);
+	assert_eq!(state.denial_audits, usize::from(!written));
 }

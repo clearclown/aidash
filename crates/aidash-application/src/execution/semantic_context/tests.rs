@@ -65,7 +65,7 @@ impl Drop for Journal {
 fn task() -> Task {
 	Task {
 		id: id(1),
-		workspace_id: id(2),
+		thread_id: id(2),
 		title: "title 東京".into(),
 		description: "description".into(),
 		status: TaskStatus::Open,
@@ -74,6 +74,7 @@ fn task() -> Task {
 		created_by: "deployment_administrator".into(),
 		dependencies: vec![],
 		parent_id: None,
+		started_by_duty: None,
 		revision: 7,
 		created_at: Utc::now(),
 	}
@@ -123,13 +124,14 @@ fn repository() -> Repository {
 	Repository(Arc::new(Mutex::new(State {
 		remote: false,
 		local: Some(SearchResult {
-			workspace_id: id(2),
+			thread_id: id(2),
 			index_revision: 9,
 			model: "embedding".into(),
 			model_version: "1".into(),
 			matches,
 			estimated_tokens: 19,
 			truncated: false,
+			unconfirmed: vec![],
 		}),
 		remote_result: Some(json!({"home":"context"})),
 		calls: vec![],
@@ -177,7 +179,12 @@ impl RunSemanticRepository for Repository {
 }
 #[async_trait]
 impl RunSemanticScope for Scope {
-	async fn retrieve(&mut self, query: &str, budget: usize) -> Result<WorkspaceContext> {
+	async fn retrieve(
+		&mut self,
+		query: &str,
+		budget: usize,
+		_partial: bool,
+	) -> Result<ThreadContext> {
 		let pending = {
 			let mut state = self.0.lock().unwrap();
 			state.record("retrieve")?;
@@ -190,8 +197,8 @@ impl RunSemanticScope for Scope {
 		}
 		let state = self.0.lock().unwrap();
 		Ok(match state.outage {
-			Some(cause) => WorkspaceContext::Unavailable(cause),
-			None => WorkspaceContext::Retrieved(state.local.clone()),
+			Some(cause) => ThreadContext::Unavailable(cause),
+			None => ThreadContext::Retrieved(state.local.clone()),
 		})
 	}
 	async fn begin_dependencies(&mut self) -> Result<Box<dyn RunSemanticJournal + '_>> {
@@ -229,8 +236,10 @@ async fn local_context_commits_every_dependency_before_releasing_source_authorit
 	task: Task,
 	inputs: Vec<(InputRead, String)>,
 ) {
-	let expected =
+	let mut expected =
 		serde_json::to_value(repository.0.lock().unwrap().local.as_ref().unwrap()).unwrap();
+	// Ordinary model input carries no `unconfirmed` (#770).
+	expected.as_object_mut().unwrap().remove("unconfirmed");
 	let value = retrieve(&repository, &task, &inputs, 123, false)
 		.await
 		.unwrap()
@@ -256,6 +265,33 @@ async fn local_context_commits_every_dependency_before_releasing_source_authorit
 			"source_release"
 		]
 	);
+}
+#[rstest]
+#[tokio::test]
+async fn context_that_left_items_out_for_a_silent_node_says_so_to_the_model(
+	repository: Repository,
+	task: Task,
+	inputs: Vec<(InputRead, String)>,
+) {
+	repository
+		.0
+		.lock()
+		.unwrap()
+		.local
+		.as_mut()
+		.unwrap()
+		.unconfirmed = vec![aidash_domain::unconfirmed::Unconfirmed {
+		node: "aidash://other/silent".into(),
+		kind: aidash_domain::unconfirmed::Kind::SemanticEntry,
+		thread_id: id(2),
+		count: 2,
+	}];
+	let value = retrieve(&repository, &task, &inputs, 123, false)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(value["unconfirmed"][0]["count"], 2);
+	assert_eq!(value["unconfirmed_note"], aidash_domain::unconfirmed::NOTE);
 }
 #[rstest]
 #[case::absent(true)]

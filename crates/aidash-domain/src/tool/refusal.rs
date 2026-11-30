@@ -33,6 +33,10 @@ pub enum RefusalCheck {
 	TenantDeletion,
 	/// The Run's own authority was gone when the effect had already happened.
 	RunAuthority,
+	/// A remote Run called a tool that the Home's Federation Tool Request or the receiving
+	/// Node's Federation Tool Allowance does not list (ADR 0139). Each flag says which side
+	/// lacks it, so the pause asks that side's people.
+	FederationTools { home: bool, receiver: bool },
 	/// An authority check refused a step and left no note saying which one.
 	Unnamed,
 }
@@ -63,7 +67,8 @@ impl RefusalKind {
 			Self::Policy => "this Node's policy refused",
 			Self::CatalogApproval => "this Node's Catalog Approval refused",
 			Self::AgentConfiguration => "this Agent's configuration does not permit",
-			Self::OtherNode => "another Node's authority refused",
+			// Another Node's authority, or a Federation tool list that either Node keeps.
+			Self::OtherNode => "a Node's authority or tool list refused",
 		};
 		format!("A person declined this call, which {refused}. Find another way. {DO_NOT_REPEAT}")
 	}
@@ -82,8 +87,26 @@ impl RefusalCheck {
 			| Self::PluginTool
 			| Self::AgentExecution => Some(RefusalKind::AgentConfiguration),
 			Self::RemoteAuthority => Some(RefusalKind::OtherNode),
+			// Declining a call nothing yet permitted is the people's answer to the ask (decision 10).
+			Self::FederationTools { .. } => Some(RefusalKind::OtherNode),
 			Self::RemoteAsk | Self::TenantDeletion | Self::RunAuthority | Self::Unnamed => None,
 		}
+	}
+}
+
+/// The tool and input of a stopped call, retained privately for the invocation journal.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RefusedToolCall {
+	pub name: String,
+	pub arguments: serde_json::Value,
+}
+
+impl fmt::Debug for RefusedToolCall {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("RefusedToolCall")
+			.field("name", &self.name)
+			.field("arguments", &"[redacted]")
+			.finish()
 	}
 }
 
@@ -97,6 +120,9 @@ pub struct RefusedCall {
 	pub index: usize,
 	/// Whether the tool may run again, which decides whether a row is left `REFUSED`.
 	pub replay_safe: bool,
+	/// The actual call, since its cursor may index a filtered response.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tool_call: Option<RefusedToolCall>,
 }
 
 /// A step refused by the Run's authority. It names the tool (or stage) and the check,
@@ -169,6 +195,14 @@ impl fmt::Display for AuthorityRefusal {
 			}
 			(RefusalCheck::RemoteAsk, None) => {
 				write!(f, "{tool}: the other Node asks for approval")
+			}
+			(RefusalCheck::FederationTools { home, receiver }, _) => {
+				let side = match (home, receiver) {
+					(true, true) => "the Home and this Node do",
+					(true, false) => "the Home does",
+					_ => "this Node does",
+				};
+				write!(f, "{tool}: {side} not list this tool for remote Runs")
 			}
 			(RefusalCheck::TenantDeletion, _) => {
 				write!(f, "{tool}: the Tenant is being deleted")
@@ -265,6 +299,24 @@ mod tests {
 	}
 
 	#[rstest]
+	fn federation_tools_check_round_trips_with_its_sides() {
+		let check = RefusalCheck::FederationTools {
+			home: true,
+			receiver: false,
+		};
+		let value = serde_json::to_value(check).unwrap();
+		assert_eq!(
+			value,
+			serde_json::json!({"federation_tools": {"home": true, "receiver": false}})
+		);
+		assert_eq!(
+			serde_json::from_value::<RefusalCheck>(value).unwrap(),
+			check
+		);
+		assert_eq!(check.declinable_kind(), Some(RefusalKind::OtherNode));
+	}
+
+	#[rstest]
 	#[case(RefusalCheck::Policy, Some(RefusalKind::Policy))]
 	#[case(RefusalCheck::CallUnapprovedDeny, Some(RefusalKind::Policy))]
 	#[case(RefusalCheck::Catalog, Some(RefusalKind::CatalogApproval))]
@@ -300,10 +352,21 @@ mod tests {
 	)]
 	#[case(
 		RefusalKind::OtherNode,
-		"A person declined this call, which another Node's authority refused. Find another way. Do not repeat this call."
+		"A person declined this call, which a Node's authority or tool list refused. Find another way. Do not repeat this call."
 	)]
 	fn each_kind_has_one_fixed_sentence(#[case] kind: RefusalKind, #[case] expected: &str) {
 		assert_eq!(kind.declined_sentence(), expected);
+	}
+
+	#[rstest]
+	fn debugging_a_stopped_call_does_not_expose_its_arguments() {
+		let stopped = RefusedToolCall {
+			name: "workspace_read".into(),
+			arguments: serde_json::json!({"private": "sensitive-value"}),
+		};
+		let debug = format!("{stopped:?}");
+		assert!(debug.contains("workspace_read"));
+		assert!(!debug.contains("sensitive-value"));
 	}
 
 	#[rstest]
@@ -325,6 +388,7 @@ mod tests {
 			key: "run:1:0".into(),
 			index: 0,
 			replay_safe: true,
+			tool_call: None,
 		});
 		let wire = serde_json::to_value(&refusal).unwrap();
 		assert_eq!(wire["call"]["key"], "run:1:0");

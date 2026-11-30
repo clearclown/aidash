@@ -29,6 +29,97 @@ mod agent_plugins;
 fn agent() -> AgentBindings {
 	serde_json::from_value(json!({"schema_version":1,"model":{"id":"model","version":"1.0.0"},"instructions":"Work on the Task."})).unwrap()
 }
+
+#[test]
+fn built_in_memory_is_default_and_an_explicit_provider_takes_precedence() {
+	let node = "aidash://node-a";
+	let mut config = agent();
+	let defaults = config.normalize(node).unwrap();
+	let memories: Vec<_> = defaults
+		.iter()
+		.filter(|binding| binding.binding.kind == BindingKind::Memory)
+		.collect();
+	assert_eq!(memories.len(), 1);
+	assert_eq!(memories[0].binding.target.id, "aidash.memory");
+	assert_eq!(memories[0].binding.target.version, "1.0.0");
+	assert_eq!(memories[0].origin, BindingOrigin::Default);
+	config.bindings.push(Binding {
+		kind: BindingKind::Memory,
+		target: QualifiedRef {
+			registry_deployment: node.into(),
+			id: "custom-memory".into(),
+			version: "1.0.0".into(),
+		},
+		alias: None,
+		narrow: Narrowing::default(),
+		members: vec![],
+		exposure: None,
+	});
+	let bound = config.normalize(node).unwrap();
+	let memories: Vec<_> = bound
+		.iter()
+		.filter(|binding| binding.binding.kind == BindingKind::Memory)
+		.collect();
+	assert_eq!(memories.len(), 1);
+	assert_eq!(memories[0].binding.target.id, "custom-memory");
+	assert_eq!(memories[0].origin, BindingOrigin::Explicit);
+}
+
+#[test]
+fn builtin_memory_algorithms_are_internal_but_custom_provider_roles_are_dependencies() {
+	let entry = memory_defaults::definitions()
+		.unwrap()
+		.into_iter()
+		.find(|entry| entry.kind == "memory")
+		.unwrap();
+	let identity = QualifiedRef::builtin("aidash://node-a", "memory");
+	let references = definition_references(&identity, &entry).unwrap();
+	assert!(
+		!references
+			.iter()
+			.any(|(_, kind)| kind == "reranker" || kind == "tokenizer")
+	);
+	let mut custom = entry.clone();
+	custom.id = "tenant.memory".into();
+	let references = definition_references(&identity, &custom).unwrap();
+	assert!(
+		references
+			.iter()
+			.any(|(target, kind)| target.id == memory_defaults::RERANKER_ID && kind == "reranker")
+	);
+	assert!(
+		references
+			.iter()
+			.any(|(target, kind)| target.id == memory_defaults::TOKENIZER_ID && kind == "tokenizer")
+	);
+}
+
+#[test]
+fn agent_model_roles_do_not_add_registry_dependencies() {
+	let mut policy: Value = serde_json::from_str(include_str!(
+		"../../../../../tests/fixtures/native_memory_policy_baseline.json"
+	))
+	.unwrap();
+	for role in ["extraction", "derivation", "reflection"] {
+		policy[role] = json!("agent_model");
+	}
+	policy["embedding"] = Value::Null;
+	policy["reranker"] = json!({"id":"rrf","version":"1.0.0"});
+	policy["tokenizer"] = json!({"id":"utf8","version":"1.0.0"});
+	let entry: Entry = serde_json::from_value(json!({"id":"memory","version":"1.0.0","kind":"memory","name":{"en":"Memory"},"description":{"en":"Memory"},"config":{"engine":"hindsight_rust","policy":policy}})).unwrap();
+	let identity = QualifiedRef {
+		registry_deployment: "aidash://node-a".into(),
+		id: "memory".into(),
+		version: "1.0.0".into(),
+	};
+	let refs = definition_references(&identity, &entry).unwrap();
+	assert_eq!(
+		refs.iter()
+			.map(|(reference, kind)| (reference.id.as_str(), kind.as_str()))
+			.collect::<Vec<_>>(),
+		vec![("rrf", "reranker"), ("utf8", "tokenizer")]
+	);
+}
 #[rstest::rstest]
 fn agent_config_rejects_removed_cluster_field() {
 	let input = json!({"schema_version":1,"model":{"id":"model","version":"1.0.0"},"instructions":"Work on the Task.","cluster":null});
@@ -60,6 +151,13 @@ fn legacy_and_mixed_schemas_are_rejected() {
 		.is_err()
 	);
 }
+#[test]
+fn obsolete_compaction_default_is_rejected() {
+	let mut definition = agent();
+	definition.remove_default.push("compaction".into());
+	assert!(definition.validate().is_err());
+}
+
 #[test]
 fn normalization_records_trusted_origins_and_keeps_required_tools() {
 	let mut agent = agent();
@@ -93,46 +191,53 @@ fn normalization_records_trusted_origins_and_keeps_required_tools() {
 	assert!(agent.normalize("aidash://node-a").is_err());
 }
 
+/// A saved `workspace_wait` 1.0.0 resolves as 1.1.0, which only adds inputs.
+fn with_current_wait(mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedBinding> {
+	for item in &mut bindings {
+		if item.binding.target.id == "aidash.workspace_wait" {
+			item.binding.target.version = "1.1.0".into();
+		}
+	}
+	bindings
+}
+
 #[test]
 fn existing_agent_normalization_keeps_its_original_system_bindings() {
 	let config = agent();
-	let old = config
-		.normalize_version("aidash://node-a", None, true)
-		.unwrap();
+	let old = config.normalize_mode("aidash://node-a", 1).unwrap();
 	let mut entry: Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"Agent"},"config":config})).unwrap();
 	entry.binding_normalization = Some(AgentNormalization {
 		schema_version: BINDING_SCHEMA,
 		registry_deployment: "aidash://node-a".into(),
-		compaction_override: None,
 		bindings: old.clone(),
 	});
-	assert_eq!(entry.normalized_bindings("aidash://node-a").unwrap(), old);
+	assert_eq!(
+		entry.normalized_bindings("aidash://node-a").unwrap(),
+		with_current_wait(old)
+	);
 	entry.version = "1.1.0".into();
 	entry.normalize_agent("aidash://node-a").unwrap();
+	// A new version binds today's defaults: the Thread tools (#1008).
 	let current = entry.normalized_bindings("aidash://node-a").unwrap();
 	assert!(
 		current
 			.iter()
-			.any(|b| b.binding.target.id == "aidash.workspace_search")
+			.any(|b| b.binding.target.id == "aidash.thread_search")
 	);
-	assert!(
-		current
-			.iter()
-			.any(|b| b.binding.target.id == "aidash.workspace_read"
-				&& b.binding.target.version == "1.1.0")
-	);
+	assert!(current.iter().any(
+		|b| b.binding.target.id == "aidash.thread_read" && b.binding.target.version == "1.0.0"
+	));
 }
 
 #[test]
 fn historical_agent_normalization_remains_valid_and_tampering_is_rejected() {
 	let node = "aidash://node-a";
 	let config = agent();
-	let old = config.normalize_version(node, None, true).unwrap();
+	let old = config.normalize_mode(node, 1).unwrap();
 	let mut entry: Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"Agent"},"schema":{},"config":config})).unwrap();
 	entry.binding_normalization = Some(AgentNormalization {
 		schema_version: BINDING_SCHEMA,
 		registry_deployment: node.into(),
-		compaction_override: None,
 		bindings: old.clone(),
 	});
 	assert!(!entry.supports_thread_attachment_selection(node).unwrap());
@@ -140,7 +245,10 @@ fn historical_agent_normalization_remains_valid_and_tampering_is_rejected() {
 	current.binding_normalization = None;
 	current.normalize_agent(node).unwrap();
 	assert!(current.supports_thread_attachment_selection(node).unwrap());
-	assert_eq!(entry.normalized_bindings(node).unwrap(), old);
+	assert_eq!(
+		entry.normalized_bindings(node).unwrap(),
+		with_current_wait(old.clone())
+	);
 	assert!(
 		!old.iter()
 			.any(|binding| binding.binding.target.id == "aidash.attachment_copy")
@@ -206,7 +314,7 @@ fn explicit_source_does_not_implicitly_grant_memory_read_or_write() {
 	);
 }
 #[test]
-fn memory_builtins_stay_default_bindings_and_explicit_ones_need_a_memory() {
+fn memory_builtins_stay_default_bindings_and_may_be_explicit() {
 	let memory_tools = |agent: &AgentBindings| -> Vec<BindingOrigin> {
 		agent
 			.normalize("aidash://node-a")
@@ -220,12 +328,12 @@ fn memory_builtins_stay_default_bindings_and_explicit_ones_need_a_memory() {
 			.map(|b| b.origin)
 			.collect()
 	};
-	// The snapshot records them so it can say why they are excluded.
+	// They are offered with the built-in provider by default.
 	let mut agent = agent();
 	assert_eq!(memory_tools(&agent), vec![BindingOrigin::Default; 3]);
 	let explicit = Binding::tool(QualifiedRef::builtin("aidash://node-a", "memory_recall"));
 	agent.bindings.push(explicit.clone());
-	assert!(agent.validate().is_err());
+	agent.validate().unwrap();
 	agent.bindings.push(Binding {
 		kind: BindingKind::Memory,
 		target: QualifiedRef {
@@ -517,7 +625,7 @@ fn declared_prompt_cache_survives_the_agent_settings_view() {
 	// Arrange
 	let mut input = serde_json::to_value(agent()).unwrap();
 	assert!(input.get("prompt_cache").is_none());
-	input["projection_version"] = json!("ordered");
+	input["projection_version"] = json!("native");
 	input["prompt_cache"] = json!("explicit");
 	// Act
 	let decoded: AgentBindings = serde_json::from_value(input.clone()).unwrap();
@@ -533,7 +641,7 @@ fn declared_prompt_cache_survives_the_agent_settings_view() {
 }
 
 #[test]
-fn absent_harness_contract_keeps_the_definition_bytes() {
+fn omitted_rendering_pins_keep_the_definition_bytes() {
 	// Arrange: no definition, digest or Binding snapshot written before #531
 	// names a Harness Contract.
 	let input = serde_json::to_value(agent()).unwrap();
@@ -542,61 +650,252 @@ fn absent_harness_contract_keeps_the_definition_bytes() {
 	let parsed: AgentBindings = serde_json::from_value(input.clone()).unwrap();
 	let config = crate::registry::AgentConfig::from_definition(parsed);
 	// Assert
+	assert_eq!(config.projection_version, None);
 	assert_eq!(config.harness_contract, None);
-	assert_eq!(serde_json::to_value(config).unwrap(), input);
-}
-
-#[test]
-fn structured_harness_contracts_require_the_native_projection_version() {
-	// Arrange
-	let contract = "structured@3";
-	for projection in [None, Some("legacy"), Some("ordered")] {
-		let mut input = serde_json::to_value(agent()).unwrap();
-		if let Some(projection) = projection {
-			input["projection_version"] = json!(projection);
-		}
-		input["harness_contract"] = json!(contract);
-		// Act / Assert
-		let error = serde_json::from_value::<crate::registry::AgentConfig>(input).unwrap_err();
-		assert!(
-			error
-				.to_string()
-				.contains("does not support Projection Version"),
-			"{contract} with {projection:?}: {error}"
-		);
-	}
-	// Act: Native accepts the structured version.
-	let mut input = serde_json::to_value(agent()).unwrap();
-	input["projection_version"] = json!("native");
-	input["harness_contract"] = json!(contract);
-	let parsed: crate::registry::AgentConfig = serde_json::from_value(input).unwrap();
-	// Assert
 	assert_eq!(
-		parsed.definition().harness_contract,
-		serde_json::from_value(json!(contract)).unwrap()
+		crate::registry::execution_contract(config.projection_version, config.harness_contract)
+			.unwrap(),
+		crate::harness_contract::HarnessContract::Structured4
 	);
+	assert_eq!(serde_json::to_value(config).unwrap(), input);
 }
 
 #[test]
 fn unknown_harness_contract_versions_are_rejected() {
 	let mut input = serde_json::to_value(agent()).unwrap();
 	// structured@1 and structured@2 were removed by #532; nothing accepts them.
-	for contract in ["structured@1", "structured@2", "structured@4"] {
+	for contract in ["structured@1", "structured@2", "structured@5"] {
 		input["harness_contract"] = json!(contract);
 		assert!(serde_json::from_value::<AgentBindings>(input.clone()).is_err());
 	}
 }
 
 #[test]
-fn legacy_harness_contract_accepts_every_projection_version() {
+fn retired_pins_keep_their_saved_serialization() {
 	for projection in ["legacy", "ordered", "native"] {
 		let mut input = serde_json::to_value(agent()).unwrap();
 		input["projection_version"] = json!(projection);
 		input["harness_contract"] = json!("legacy@1");
-		let parsed: crate::registry::AgentConfig = serde_json::from_value(input).unwrap();
+		let parsed: crate::registry::AgentConfig = serde_json::from_value(input.clone()).unwrap();
+		let serialized = serde_json::to_value(&parsed).unwrap();
+		assert_eq!(
+			serialized["projection_version"],
+			input["projection_version"]
+		);
+		assert_eq!(serialized["harness_contract"], input["harness_contract"]);
 		assert_eq!(
 			parsed.definition().harness_contract,
-			Some(crate::harness_contract::HarnessContract::Legacy)
+			Some(crate::harness_contract::HarnessContractPin::Retired(
+				crate::harness_contract::RetiredHarnessContract::V1
+			))
 		);
 	}
+}
+
+#[test]
+fn a_workbench_test_excludes_only_the_schedule_tools() {
+	// Arrange: one Schedule tool and one other default tool.
+	let bound = |operation: &str| {
+		let descriptor =
+			crate::tool::providers::core_descriptor("aidash://node-a", operation).unwrap();
+		let definition: Entry = serde_json::from_value(json!({"id":operation,"version":"1.0.0","kind":"tool","name":{"en":operation},"description":{"en":operation},"config":descriptor})).unwrap();
+		ResolvedBinding {
+			identity: QualifiedRef {
+				registry_deployment: "aidash://node-a".into(),
+				id: operation.into(),
+				version: "1.0.0".into(),
+			},
+			definition,
+			digest: String::new(),
+			origin: BindingOrigin::Default,
+			alias: Some(operation.into()),
+			narrow: Default::default(),
+			installation: None,
+			provider_contract_digest: None,
+			provider_implementation: None,
+			excluded_reason: None,
+		}
+	};
+	let snapshot = BindingSnapshot {
+		schema_version: 1,
+		agent: QualifiedRef {
+			registry_deployment: "aidash://node-a".into(),
+			id: "agent".into(),
+			version: "1.0.0".into(),
+		},
+		remote: false,
+		bindings: vec![bound("duty_create"), bound("task_create")],
+		definitions: vec![],
+		agent_plugins: vec![],
+	};
+	// Act
+	let tested = snapshot.for_workbench_test();
+	// Assert
+	assert_eq!(
+		tested.bindings[0].excluded_reason.as_deref(),
+		Some(WORKBENCH_SCHEDULE_EXCLUSION)
+	);
+	assert_eq!(tested.bindings[1].excluded_reason, None);
+}
+
+#[test]
+fn an_agent_normalized_before_the_schedule_tools_loads_without_them() {
+	// Arrange: today's defaults as stored before #557 added the four
+	// Schedule tools, and a #640-era (mode 2) normalization.
+	let node = "aidash://node-a";
+	let config = agent();
+	let schedule_tool = |binding: &NormalizedBinding| {
+		SCHEDULE_TOOLS
+			.iter()
+			.any(|tool| binding.binding.target == QualifiedRef::builtin(node, tool))
+	};
+	// Before #745 too, so its file tools are at 1.0.0 (set 6).
+	let mut saved = config.normalize_mode(node, 6).unwrap();
+	assert_eq!(saved.iter().filter(|b| schedule_tool(b)).count(), 4);
+	saved.retain(|binding| !schedule_tool(binding));
+	let mut entry: Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"Agent"},"config":config})).unwrap();
+	entry.binding_normalization = Some(AgentNormalization {
+		schema_version: BINDING_SCHEMA,
+		registry_deployment: node.into(),
+		bindings: saved,
+	});
+
+	// Act
+	let resolved = entry.normalized_bindings(node).unwrap();
+	let historical = config.normalize_mode(node, 2).unwrap();
+
+	// Assert: what it pinned stands; no historical set has the new tools.
+	assert!(!resolved.iter().any(schedule_tool));
+	assert!(!historical.iter().any(schedule_tool));
+}
+
+#[test]
+fn an_agent_normalized_before_the_execution_pod_keeps_its_1_0_0_file_tools() {
+	// Arrange: the defaults before #1008 (set 7), schedule tools included, as
+	// stored before #745 moved file_read, file_search and attachment_copy to
+	// 1.0.1.
+	let node = "aidash://node-a";
+	let config = agent();
+	let today = config.normalize_mode(node, 7).unwrap();
+	let mut saved = today.clone();
+	for item in &mut saved {
+		if POD_FILE_TOOLS
+			.iter()
+			.any(|tool| item.binding.target == QualifiedRef::builtin(node, tool))
+		{
+			item.binding.target.version = "1.0.0".into();
+		}
+	}
+	assert_ne!(saved, today);
+	let mut entry: Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"Agent"},"config":config})).unwrap();
+	entry.binding_normalization = Some(AgentNormalization {
+		schema_version: BINDING_SCHEMA,
+		registry_deployment: node.into(),
+		bindings: saved.clone(),
+	});
+
+	// Act
+	let resolved = entry.normalized_bindings(node).unwrap();
+
+	// Assert: the pinned 1.0.0 file tools stand; a new normalization binds 1.0.1.
+	assert_eq!(resolved, saved);
+	let file_read = |bindings: &[NormalizedBinding]| {
+		bindings
+			.iter()
+			.find(|b| b.binding.target.id == "aidash.file_read")
+			.unwrap()
+			.binding
+			.target
+			.version
+			.clone()
+	};
+	assert_eq!(file_read(&resolved), "1.0.0");
+	assert_eq!(file_read(&today), "1.0.1");
+}
+
+#[test]
+fn an_agent_normalized_before_attachment_image_search_binds_the_1_1_0_tools() {
+	// Arrange: a normalization saved between image retrieval (#639) and
+	// Thread Attachment image search (#622 part 2), as it was stored then
+	// (the defaults before #1008, set 7).
+	let node = "aidash://node-a";
+	let config = agent();
+	let mut saved = config.normalize_mode(node, 7).unwrap();
+	for item in &mut saved {
+		match item.binding.target.id.as_str() {
+			"aidash.workspace_message" => item.binding.target.version = "1.0.1".into(),
+			"aidash.workspace_search" => item.binding.target.version = "1.0.0".into(),
+			_ => {}
+		}
+	}
+	let version = |bindings: &[NormalizedBinding], id: &str| {
+		bindings
+			.iter()
+			.find(|binding| binding.binding.target.id == id)
+			.map(|binding| binding.binding.target.version.clone())
+	};
+	let mut entry: Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"Agent"},"config":config})).unwrap();
+	entry.binding_normalization = Some(AgentNormalization {
+		schema_version: BINDING_SCHEMA,
+		registry_deployment: node.into(),
+		bindings: saved.clone(),
+	});
+
+	// Act
+	let resolved = entry.normalized_bindings(node).unwrap();
+
+	// Assert: the two tools move to 1.1.0; workspace_read keeps its pin.
+	assert_eq!(
+		version(&resolved, "aidash.workspace_message").as_deref(),
+		Some("1.1.0")
+	);
+	assert_eq!(
+		version(&resolved, "aidash.workspace_search").as_deref(),
+		Some("1.1.0")
+	);
+	assert_eq!(
+		version(&resolved, "aidash.workspace_read"),
+		version(&saved, "aidash.workspace_read")
+	);
+	entry.binding_normalization.as_mut().unwrap().bindings.pop();
+	assert!(entry.normalized_bindings(node).is_err());
+}
+
+#[test]
+fn an_agent_from_before_image_retrieval_binds_thread_message_1_1_0() {
+	// Arrange: the #640-era defaults (mode 2) with workspace_message 1.0.1.
+	let node = "aidash://node-a";
+	let config = agent();
+	let mut saved = config.normalize_mode(node, 2).unwrap();
+	for item in &mut saved {
+		if item.binding.target.id == "aidash.workspace_message" {
+			item.binding.target.version = "1.0.1".into();
+		}
+	}
+	let mut entry: Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"Agent"},"config":config})).unwrap();
+	entry.binding_normalization = Some(AgentNormalization {
+		schema_version: BINDING_SCHEMA,
+		registry_deployment: node.into(),
+		bindings: saved,
+	});
+
+	// Act
+	let resolved = entry.normalized_bindings(node).unwrap();
+
+	// Assert
+	let message = resolved
+		.iter()
+		.find(|item| item.binding.target.id == "aidash.workspace_message")
+		.unwrap();
+	assert_eq!(message.binding.target.version, "1.1.0");
+	let read = resolved
+		.iter()
+		.find(|item| item.binding.target.id == "aidash.workspace_read")
+		.unwrap();
+	assert_eq!(read.binding.target.version, "1.0.1");
+	assert!(
+		!resolved
+			.iter()
+			.any(|item| item.binding.target.id == "aidash.workspace_search")
+	);
 }

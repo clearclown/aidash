@@ -13,7 +13,7 @@ async fn withdrawn_operation_fixture(
 		&c.app,
 		&c.token,
 		"GET",
-		&format!("/api/runs/{}/working-area", run.id),
+		&format!("/api/executions/{}/working-area", run.id),
 		Value::Null,
 	)
 	.await;
@@ -363,7 +363,7 @@ async fn mounted_skills_require_writable_capacity_before_operation_commit(
 		&c.app,
 		&c.token,
 		"POST",
-		&format!("/api/runs/{}/shell", run.id),
+		&format!("/api/executions/{}/shell", run.id),
 		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"command":"printf must-not-run"}),
 	)
 	.await;
@@ -379,7 +379,7 @@ async fn mounted_skills_require_writable_capacity_before_operation_commit(
 		&c.app,
 		&c.token,
 		"GET",
-		&format!("/api/runs/{}/working-area", run.id),
+		&format!("/api/executions/{}/working-area", run.id),
 		Value::Null,
 	)
 	.await;
@@ -478,12 +478,14 @@ async fn cached_skill_context_rechecks_descriptor_authority_before_model_retry(
 		.as_ref()
 		.expect("Source read precedes model HTTP");
 	assert!(
-		!observed.content["skill_context"]
-			.as_str()
-			.unwrap()
+		!observed
+			.skill
+			.as_ref()
+			.expect("the pinned Skill revision was cached")
+			.context
 			.is_empty()
 	);
-	let content = observed.content.clone();
+	let skill_digest = observed.skill.as_ref().unwrap().digest.clone();
 	let mut policy = c.policy.clone();
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"withdraw-skill-list","effect":"deny","subjects":{"any":true},"actions":["tool.invoke"],"resources":{"kinds":["tool"],"ids":[aidash_domain::registry::bindings::QualifiedRef::builtin(c.f.config.deployment.as_str(),"skill_list").resource_id()]}}));
 	crate::common::replace_policy(&c.f.store, "acme", policy.clone()).await;
@@ -513,13 +515,21 @@ async fn cached_skill_context_rechecks_descriptor_authority_before_model_retry(
 		Some("skill_list: tool.invoke was denied")
 	);
 	assert_eq!(
-		blocked.context.source_observation.as_ref().unwrap().content,
-		content,
+		blocked
+			.context
+			.source_observation
+			.as_ref()
+			.unwrap()
+			.skill
+			.as_ref()
+			.unwrap()
+			.digest,
+		skill_digest,
 		"the retry retains its original observation"
 	);
 	for path in [
 		"/api/state".to_owned(),
-		format!("/api/runs/{}", admitted.id),
+		format!("/api/executions/{}", admitted.id),
 	] {
 		let (status, public) = request(&c.app, &c.token, "GET", &path, Value::Null).await;
 		assert_eq!(status, 200, "{public}");
@@ -533,11 +543,15 @@ async fn cached_skill_context_rechecks_descriptor_authority_before_model_retry(
 		} else {
 			&public["run"]
 		};
-		assert!(inspected["context"].is_object());
-		assert!(
-			inspected["context"].get("source_observation").is_none(),
-			"cached Source text must not be a public inspection field"
-		);
+		if path == "/api/state" {
+			assert!(inspected.get("context").is_none());
+		} else {
+			assert!(inspected["context"].is_object());
+			assert!(
+				inspected["context"].get("source_observation").is_none(),
+				"cached Source text must not be a public inspection field"
+			);
+		}
 	}
 	drop(server);
 	c.close().await;
@@ -571,7 +585,7 @@ async fn direct_host_http_rejects_a_withdrawn_bound_tool_before_creating_an_oper
 		&c.app,
 		&c.token,
 		"POST",
-		&format!("/api/runs/{}/outbound", run.id),
+		&format!("/api/executions/{}/outbound", run.id),
 		json!({"idempotency_key":Uuid::new_v4(),"url":"https://example.com/data"}),
 	)
 	.await;
@@ -654,7 +668,6 @@ async fn command_cleanup_fixture(
 					"home_node",
 					"agent_id",
 					"owner",
-					"workspace_id",
 					"thread_id",
 					"state",
 				]
@@ -666,8 +679,7 @@ async fn command_cleanup_fixture(
 				run.home_node.clone().into(),
 				run.agent_id.clone().into(),
 				"alice".into(),
-				run.workspace_id.into(),
-				Uuid::new_v4().into(),
+				run.thread_id.into(),
 				"running".into(),
 			])
 			.unwrap()
@@ -824,6 +836,9 @@ async fn cleanup_runner_with_discard(
 			}
 			let response = if path == "/v1/health" {
 				json!({"instance":*health_instance.lock().unwrap()})
+			} else if path == "/v2/runs/stop" {
+				// A refused Run's work in its Execution Pod is stopped too (ADR 0136).
+				json!({"stopped":[]})
 			} else if path.ends_with("/cancel") && body["instance"] == "cleanup-runner" {
 				json!({"operation_id":operation,"digest":body["digest"],"status":"cancelled","termination_confirmed":true,"executed":false})
 			} else if path.ends_with("/cancel") || path.ends_with("/stop") {
@@ -958,11 +973,12 @@ async fn withdrawn_dispatched_receipt_is_durably_acknowledged_after_retry(
 	worker.await.unwrap().unwrap();
 	if !dispatched {
 		let requests = requests.lock().unwrap();
-		// Independent allocation housekeeping does not dispatch an operation.
+		// Independent allocation housekeeping does not dispatch an operation, and
+		// the refused Run's Pod stop starts nothing.
 		assert!(
 			requests.iter().all(|request| matches!(
 				request["path"].as_str(),
-				Some("/v1/health" | "/v1/allocations/receipts")
+				Some("/v1/health" | "/v1/allocations/receipts" | "/v2/runs/stop")
 			)),
 			"never-dispatched cleanup must only perform housekeeping: {requests:?}"
 		);
@@ -1042,235 +1058,6 @@ async fn a_withdrawn_undelivered_operation_has_no_effects_and_is_acknowledged(
 	c.close().await;
 }
 
-async fn python_receipt_snapshot(
-	c: &CoreFixture,
-	id: Uuid,
-) -> (String, Value, Option<String>, i64, i64, String, Value) {
-	sqlx::query_as(
-		&Query::select()
-			.columns(
-				[
-					"digest",
-					"input",
-					"runner_instance",
-					"epoch",
-					"generation",
-					"state",
-					"result",
-				]
-				.map(Alias::new),
-			)
-			.from(Alias::new("core_operations"))
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap()
-}
-
-async fn python_record_snapshot(c: &CoreFixture, area: Uuid) -> (String, Value) {
-	sqlx::query_as(
-		&Query::select()
-			.columns(["state", "data"].map(Alias::new))
-			.from(Alias::new("core_records"))
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(area)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap()
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn frozen_python_stop_persists_all_bound_cells_without_touching_replacements(
-	#[future] command_cleanup_fixture: (CoreFixture, Uuid, Uuid),
-	worker_control: WorkerControl,
-) {
-	use std::sync::atomic::Ordering;
-	let (mut c, area, latest) = Box::pin(command_cleanup_fixture).await;
-	let (_runner, confirmed, requests, instance) = cleanup_runner(&mut c, latest, false).await;
-	let session = Uuid::new_v4();
-	let other_session = Uuid::new_v4();
-	let original = json!({"termination_confirmed":false,"runner_acknowledged":true,"writer_frozen":true,"stdout":"saved output","displays":[{"type":"text","data":"kept"}],"offset":19,"error":null});
-	sqlx::query(
-		&Query::update()
-			.table(Alias::new("core_operations"))
-			.value(Alias::new("state"), "completed")
-			.value(Alias::new("kind"), "code_interpreter")
-			.value(Alias::new("epoch"), 3_i64)
-			.value(Alias::new("runner_instance"), "cleanup-runner")
-			.value(
-				Alias::new("input"),
-				json!({"session_id":session,"command":"do not replay"}),
-			)
-			.value(Alias::new("result"), original.clone())
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(latest)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	let mut rows = vec![(latest, true)];
-	for (epoch, generation, instance, sid, state, stopped) in [
-		(1_i64, 1_i64, "cleanup-runner", session, "completed", true),
-		(2, 1, "cleanup-runner", session, "failed", true),
-		(4, 1, "cleanup-runner", session, "completed", false),
-		(2, 2, "cleanup-runner", session, "completed", false),
-		(2, 1, "replacement-runner", session, "completed", false),
-		(2, 1, "cleanup-runner", other_session, "completed", false),
-	] {
-		let id = Uuid::new_v4();
-		let columns = [
-			"id",
-			"area_id",
-			"run_id",
-			"tenant",
-			"principal",
-			"credential_id",
-			"subjects",
-			"request_key",
-			"digest",
-			"kind",
-			"state",
-			"epoch",
-			"generation",
-			"revision",
-			"policy_revision",
-			"input",
-			"result",
-			"runner_instance",
-		];
-		let mut select = Query::select();
-		for column in columns {
-			select.expr(match column {
-				"id" => Expr::value(id),
-				"request_key" => Expr::value(id.to_string()),
-				"epoch" => Expr::value(epoch),
-				"generation" => Expr::value(generation),
-				"runner_instance" => Expr::value(instance),
-				"state" => Expr::value(state),
-				"input" => Expr::value(json!({"session_id":sid,"command":"do not replay"})),
-				_ => Expr::col(Alias::new(column)),
-			});
-		}
-		select
-			.from(Alias::new("core_operations"))
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(latest)));
-		sqlx::query(
-			&Query::insert()
-				.into_table(Alias::new("core_operations"))
-				.columns(columns.map(Alias::new))
-				.from_subquery(select)
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-		rows.push((id, stopped));
-	}
-	let binding = json!({"operation_id":latest,"session_id":session,"instance":"cleanup-runner","last_used":chrono::Utc::now(),"last_revision":1});
-	sqlx::query(
-		&Query::insert()
-			.into_table(Alias::new("core_records"))
-			.columns(["id", "tenant", "owner", "area_id", "kind", "state", "data"].map(Alias::new))
-			.values(vec![
-				area.into(),
-				"acme".into(),
-				"alice".into(),
-				area.into(),
-				"python_session".into(),
-				"frozen".into(),
-				binding.clone().into(),
-			])
-			.unwrap()
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	let mut before = Vec::new();
-	for (id, _) in &rows {
-		before.push(python_receipt_snapshot(&c, *id).await);
-	}
-	let worker = CapabilityWorker {
-		stop: worker_control.stop,
-		handle: tokio::spawn(aidash_server::capabilities::operations::run(
-			c.f.store.clone(),
-			worker_control.receiver,
-		)),
-	};
-	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-	loop {
-		if requests
-			.lock()
-			.unwrap()
-			.iter()
-			.any(|r| r["path"] == format!("/v1/sessions/{session}/stop"))
-		{
-			break;
-		}
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"revoked session was not reaped"
-		);
-		tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-	}
-	assert_eq!(
-		python_record_snapshot(&c, area).await,
-		("frozen".into(), binding)
-	);
-	for ((id, _), snapshot) in rows.iter().zip(&before) {
-		assert_eq!(&python_receipt_snapshot(&c, *id).await, snapshot);
-	}
-	*instance.lock().unwrap() = "replacement-runner".into();
-	confirmed.store(true, Ordering::SeqCst);
-	loop {
-		if requests
-			.lock()
-			.unwrap()
-			.iter()
-			.any(|r| r["path"] == "/v1/health")
-		{
-			break;
-		}
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"stop identity was not checked"
-		);
-		tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-	}
-	assert_eq!(python_record_snapshot(&c, area).await.0, "frozen");
-	for ((id, _), snapshot) in rows.iter().zip(&before) {
-		assert_eq!(&python_receipt_snapshot(&c, *id).await, snapshot);
-	}
-	*instance.lock().unwrap() = "cleanup-runner".into();
-	loop {
-		if python_record_snapshot(&c, area).await.0 == "reset" {
-			break;
-		}
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"confirmed session remained frozen"
-		);
-		tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-	}
-	for ((id, stopped), mut expected) in rows.into_iter().zip(before) {
-		if stopped {
-			expected.6["termination_confirmed"] = json!(true);
-		}
-		assert_eq!(
-			python_receipt_snapshot(&c, id).await,
-			expected,
-			"exact cell stop proof for {id}"
-		);
-	}
-	worker.stop.send(true).unwrap();
-	worker.await.unwrap().unwrap();
-	c.close().await;
-}
-
 /// Protocol fixture exercises the production stop owner and durable retries;
 /// physical Kubernetes termination remains covered by the runner's own tests.
 async fn delete_and_restore_owning_node(c: &CoreFixture) {
@@ -1293,199 +1080,6 @@ async fn delete_and_restore_owning_node(c: &CoreFixture) {
 		let (status, body) = common::administer_node(&c.f, "acme", &path, body).await;
 		assert_eq!(status, 200, "{body}");
 	}
-}
-
-async fn retry_node_cancellations(c: &CoreFixture) {
-	sqlx::query(
-		&Query::update()
-			.table(Alias::new("node_cancellation_jobs"))
-			.value_expr(Alias::new("retry_at"), Expr::current_timestamp())
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	aidash_server::generation::provision::reconcile(&c.f.clone())
-		.await
-		.unwrap();
-}
-
-#[rstest::rstest]
-#[case::prepared("prepared")]
-#[case::running("running")]
-#[case::completed_during_deletion("completed")]
-#[tokio::test]
-async fn node_deletion_captures_running_python_until_its_original_writer_is_stopped(
-	#[case] state: &str,
-	#[future] command_cleanup_fixture: (CoreFixture, Uuid, Uuid),
-	worker_control: WorkerControl,
-) {
-	use std::sync::atomic::Ordering;
-	let (mut c, area, id) = Box::pin(command_cleanup_fixture).await;
-	let (_runner, confirmed, requests, instance) = cleanup_runner(&mut c, id, false).await;
-	let session = Uuid::new_v4();
-	let active = if state == "completed" {
-		"running"
-	} else {
-		state
-	};
-	sqlx::query(
-		&Query::update()
-			.table(Alias::new("core_operations"))
-			.value(Alias::new("state"), active)
-			.value(Alias::new("kind"), "code_interpreter")
-			.value(
-				Alias::new("runner_instance"),
-				(active == "running").then_some("cleanup-runner"),
-			)
-			.value(
-				Alias::new("input"),
-				json!({"session_id":session,"code":"must never replay"}),
-			)
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	let binding = json!({"operation_id":id,"session_id":session,"instance":"cleanup-runner","last_used":chrono::Utc::now(),"last_revision":1});
-	sqlx::query(
-		&Query::insert()
-			.into_table(Alias::new("core_records"))
-			.columns(["id", "tenant", "owner", "area_id", "kind", "state", "data"].map(Alias::new))
-			.values(vec![
-				area.into(),
-				"acme".into(),
-				"alice".into(),
-				area.into(),
-				"python_session".into(),
-				"running".into(),
-				binding.clone().into(),
-			])
-			.unwrap()
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	delete_and_restore_owning_node(&c).await;
-	let captured: i64 = sqlx::query_scalar(
-		&Query::select()
-			.expr(reinhardt::query::Func::count(Expr::col("id").into()))
-			.from(Alias::new("node_cancellation_jobs"))
-			.and_where(Expr::col("kind").eq("python"))
-			.and_where(Expr::col("work_id").eq(Expr::value(area)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(c.f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(
-		captured, 1,
-		"a running heap needs its own durable cleanup job"
-	);
-	let heap_state = if state == "completed" {
-		// Ordinary completion may settle the cell after deletion captured its
-		// running binding. It must not strand the unchanged heap's cleanup job.
-		sqlx::query(
-			&Query::update()
-				.table(Alias::new("core_operations"))
-				.value(Alias::new("state"), "completed")
-				.value(
-					Alias::new("result"),
-					json!({"termination_confirmed":false,"runner_acknowledged":true,"writer_frozen":true}),
-				)
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-		sqlx::query(
-			&Query::update()
-				.table(Alias::new("core_records"))
-				.value(Alias::new("state"), "frozen")
-				.value(Alias::new("revision"), 1_i64)
-				.and_where(Expr::col("id").eq(Expr::value(area)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-		"frozen"
-	} else {
-		"running"
-	};
-	retry_node_cancellations(&c).await;
-	assert_eq!(
-		python_record_snapshot(&c, area).await,
-		(heap_state.into(), binding.clone())
-	);
-	*instance.lock().unwrap() = "replacement-runner".into();
-	confirmed.store(true, Ordering::SeqCst);
-	retry_node_cancellations(&c).await;
-	assert_eq!(
-		python_record_snapshot(&c, area).await,
-		(heap_state.into(), binding.clone())
-	);
-	*instance.lock().unwrap() = "cleanup-runner".into();
-	// Only the dispatched cell needs the receipt worker. Keep the completed
-	// case owned by deletion rather than racing unrelated idle-heap maintenance.
-	let worker = (state == "running").then(|| CapabilityWorker {
-		stop: worker_control.stop,
-		handle: tokio::spawn(aidash_server::capabilities::operations::run(
-			c.f.store.clone(),
-			worker_control.receiver,
-		)),
-	});
-	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
-	loop {
-		retry_node_cancellations(&c).await;
-		let pending: i64 = sqlx::query_scalar(
-			&Query::select()
-				.expr(reinhardt::query::Func::count(Expr::col("id").into()))
-				.from(Alias::new("node_cancellation_jobs"))
-				.and_where(Expr::col("work_id").is_in([Expr::value(id), Expr::value(area)]))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-		if python_record_snapshot(&c, area).await.0 == "reset" && pending == 0 {
-			break;
-		}
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"the stopped heap or {pending} cancellation jobs still block Node purge"
-		);
-		tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-	}
-	let (saved, result) = cleanup_operation(&c, id).await;
-	assert_eq!(
-		saved,
-		if state == "completed" {
-			"completed"
-		} else {
-			"withdrawn"
-		}
-	);
-	assert_eq!(result["termination_confirmed"], true);
-	assert_eq!(
-		python_record_snapshot(&c, area).await.1["reset_reason"],
-		"owning_node_deleted"
-	);
-	assert!(
-		requests
-			.lock()
-			.unwrap()
-			.iter()
-			.any(|r| r["path"] == format!("/v1/sessions/{session}/stop"))
-	);
-	if let Some(worker) = worker {
-		worker.stop.send(true).unwrap();
-		worker.await.unwrap().unwrap();
-	}
-	c.close().await;
 }
 
 #[rstest::rstest]
@@ -1912,7 +1506,7 @@ async fn waiting_area_reader_sees_the_committed_revision(
 	use reinhardt::query::{IntoValue as _, LockType, QueryStatementBuilder as _};
 	let c = Box::pin(capability_fixture).await;
 	let run = admit(&c).await;
-	let path = format!("/api/runs/{}/working-area", run.id);
+	let path = format!("/api/executions/{}/working-area", run.id);
 	let (status, before) = request(&c.app, &c.token, "GET", &path, Value::Null).await;
 	assert_eq!(status, 200, "{before}");
 	let area: Uuid = serde_json::from_value(before["id"].clone()).unwrap();

@@ -27,6 +27,29 @@ docker build --target frontend -t your-registry/aidash-frontend:0.1.0 .
 docker push your-registry/aidash-frontend:0.1.0
 ```
 
+### Build without network access to crate sources
+
+The Rust stage downloads every crate from crates.io and from the pinned Git
+sources. Where the build host reaches them slowly or not at all, fetch the crates
+once on a host that does and pass them to the build as the `cargo-vendor` build
+context. Cargo then builds with `--offline` and reads only that directory.
+
+```sh
+mkdir -p target
+cargo vendor --locked --versioned-dirs target/cargo-vendor > target/cargo-vendor-config.toml && \
+  mv target/cargo-vendor-config.toml target/cargo-vendor/config.toml
+docker build --build-context cargo-vendor=target/cargo-vendor -t your-registry/aidash:0.1.0 .
+```
+
+`config.toml` is the source configuration `cargo vendor` prints. Write it
+outside the directory first: `cargo vendor` empties the directory before it
+copies the crates. The build replaces the directory it names with the mounted
+one, so the context may be created anywhere. Vendor again whenever `Cargo.lock`
+changes: an offline build fails on a crate the directory lacks. A non-empty
+context without `config.toml` fails the build instead of falling back to the
+network. A build without the context is unchanged. The image's toolchain and the
+dashboard's npm packages still come from the network.
+
 Provision a namespace and an existing Secret for each node. The Secret supplies
 `DATABASE_URL`, `NATS_URL`, `AIDASH_API_TOKEN`, and each required `AIDASH_SECRET_*`
 variable. Mount each node's Deployment Key file where `deployment.key.file` points. Model
@@ -97,7 +120,7 @@ Aidash Pods run with a read-only root filesystem. Native memory additionally
 requires an independently initialized and retained Home recovery ledger through
 `memoryRecovery.existingClaim`. Server and worker share that ReadWriteOnce claim;
 it must not be restored from a PostgreSQL backup. PostgreSQL
-retains workspaces, task/run IDs, journals, artifacts, leases, transaction
+retains threads, task/run IDs, journals, artifacts, leases, transaction
 decisions, policy and semantic source state. Use persistent volumes or a managed
 database with durable storage, tested backups, and a retention policy independent
 of the Aidash Helm release. Only `aidash migrate`, run as `aidash_owner` before
@@ -127,7 +150,13 @@ are set, its init scripts create both roles and, in `aidash_a`, `aidash_b` and
 `aidash_test`, transfer ownership to `aidash_owner`, create the three extensions
 and grant the server's default privileges. An existing local volume created
 before these roles must be recreated. The Helm chart uses externally managed
-databases, so provision these prerequisites on those databases separately.
+databases, so provision these prerequisites on those databases separately. For a
+non-Compose database, run `aidash setup-roles --superuser-url <url>` once.
+Save the printed server and migration owner URLs securely. Existing role
+passwords stay unchanged unless `--owner-password` or `--server-password` is
+provided. The command also creates the required extensions; the PostgreSQL
+image or package must provide them. `local-dev-db` and `migrate` check for
+`pg_jsonschema` 0.3.4.
 
 The bundled PostgreSQL image applies `pgroonga_crash_safer` preloading and
 `pgroonga.enable_crash_safe=on` on every server start, including retained data
@@ -146,7 +175,7 @@ their isolated recovery pools; do not assume a fixed total connection budget.
 Semantic memory (contract (b) in [architecture](architecture.md#memory-contracts))
 stores vectors and keyword indexes in PostgreSQL using pgvector and PGroonga. Provision the extensions from `deploy/postgres/Dockerfile`, persist
 the PostgreSQL data directory, and select an exact embedding provider version in
-the workspace semantic index. PostgreSQL also holds canonical content and durable
+the thread semantic index. PostgreSQL also holds canonical content and durable
 retry/deletion records. Native memory's PGroonga crash-safe worker settings are
 included in the database image; recovery and index reconciliation run after a
 database outage.
@@ -285,6 +314,15 @@ The Python runner only deletes the namespace it created. `--keep` retains it unt
 for browser inspection. The all-six integrated release scenario is separate.
 Scoped remote execution across Nodes is covered by `scripts/test-acceptance.sh`;
 the platform journey does not use the removed implicit peer delegation protocol.
+
+The `transactions`, `remote-memory` and `native-memory` profiles write Node
+Registrations and Peer Mappings, which only a Tenant Administrator acting through
+a browser Mapping may do. Their runners start the test OIDC issuer from
+`scripts/oidc_fixture.py` as a Pod in the namespace. Each server Pod gets a
+loopback relay sidecar, because Aidash accepts only an HTTPS issuer or a
+loopback HTTP one. The runner port-forwards the same loopback port on the host,
+logs in through it, and has the Deployment Administrator approve the Mapping.
+The issuer image is `python:3.13-slim`, pulled into the cluster.
 
 References: [Pod termination](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination),
 [probes](https://kubernetes.io/docs/concepts/workloads/pods/probes/),

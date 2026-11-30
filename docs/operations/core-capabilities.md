@@ -67,6 +67,33 @@ by the setup command and the admission result. Admission is required separately
 on each architecture and deployment; a local arm64 result does not certify an
 amd64 deployment.
 
+## Journal Query
+
+After a Run has offloaded a result, it can retrieve its own Context Journal.
+Deployments with a Runner expose `journal_query`; Compose and Desktop without a
+Runner expose `journal_search` and `journal_read` instead. Search returns short
+matches with Journal sequence numbers, and read returns a bounded JSONL page
+for an inclusive sequence range. Results are data, not instructions.
+
+`journal_query` runs Python in a Run-owned kernel separate from the Working
+Area kernel, without network access or a writable Working Area. `journal()`
+returns the parsed JSONL lines. The export is refreshed before each call, so
+`journal()` reads the current Journal even though Python variables persist
+between cells. An optional `journal_range` limits the export to inclusive
+`from_seq` and `through_seq` bounds. Output is size-limited and treated as data.
+
+The export substitutes revoked or expired results, which only a Context
+Journal recorded before #987 may hold. A change in withdrawal state, authority, range, or Runner identity
+resets the kernel so its variables cannot retain withdrawn material. The call
+reports `SESSION_RESET`; a subsequent call starts with a fresh kernel. The
+kernel also ends when the Run ends or its idle session expires. Each completed
+Journal read records its range for the offload loop guard.
+
+Before returning a cell's output, the server checks access to the exported
+Journal again. If access was withdrawn or the Journal generation changed, the server
+records the discard and invalidates the kernel before acknowledging the
+output. A later call resets the kernel even if access has since been restored.
+
 ## Execution Pods (runner/2)
 
 The v2 runtime is opt-in and exposes a separate `aidash-runner/2` control
@@ -81,46 +108,95 @@ across restarts; it records operation and volume identities and prevents replay.
 A Runner restart resumes watching normal commands and Python sessions in the same
 Pod, including their saved output. Saved output counts against the Scratch Space
 disk; if the disk is full, the output is marked incomplete. Docker-mode commands
-become interrupted with an unknown outcome; they can still be stopped. A Runner update waits for
-foreground commands, then replaces Pods and stops their background processes.
+become interrupted with an unknown outcome; they can still be stopped.
+Time-limited Background commands can recover a signed terminal result in either
+mode.
 
-A trusted, read-only injected helper copies the image filesystem into the PVC
+Scratch Space patches reserve their idempotency key before dispatch. The Pod
+helper records the result on the Scratch Space PVC. When the server retries a
+pending request, it looks up the original result and rechecks current authority
+before returning it. If the result is missing, the server reports
+`PATCH_RECEIPT_UNAVAILABLE` and leaves the file contents as found.
+
+The Pod base copies the image filesystem into the PVC
 on first start, then runs commands as root in that persisted root. `/scratch`
 contains user files; the copied system tree lives separately on the same PVC.
-Installed packages survive Pod restarts. Reset replaces the system tree from the
-image and preserves `/scratch`. The change log records cheap mtime/size diffs
+Installed packages survive Pod restarts. The Runner receipt reports `image_changed`
+when the requested image differs from the image used to initialize the tree;
+unknown legacy image identity also reports a change. Reset replaces the system
+tree from the requested image and preserves `/scratch`. The change log records cheap mtime/size diffs
 at active-command transitions and periodically while commands run. An interval
 with one command is attributed to its Run; overlapping commands produce an
 `ambiguous` record listing the Runs. The index does not capture every possible
 metadata-only change, and a sudden Pod loss can lose the latest interval.
 
 The Runner queues foreground commands beyond eight simultaneous commands per
-Pod; background processes have a separate pool of 16. The
-default deadline is ten minutes and the maximum is 60 minutes. Foreground
-commands waiting for a Run may be cancelled; background processes expose their
-starting Run and bounded logs. Commands interrupted by a lost Pod or node have
-an unknown outcome and are never replayed. Python interpreters are per Run.
-The Pod stops after 30 minutes without a command or Live preview viewer;
-background processes alone do not extend its life. Preview and MCP integration
-with the application remains for wave 2.
+Pod; Background processes have a separate pool of 16. The foreground
+`maximum_seconds` profile ceiling may be set as high as 86400. The Runner's
+command transport allows a further 180 seconds to collect the outcome.
+
+To start a Background process, pass `background: true` and `timeout_seconds`
+to `shell`. The Deployment's `background_maximum_seconds` defaults to 14400
+and accepts values from 1 to 86400. A Tenant Administrator can set a lower
+`background_maximum_seconds` alongside the Live preview limits at
+`PUT /api/preview-limits/{tenant}`. Omitting this field preserves the current
+setting. The server returns `BACKGROUND_TIME_LIMIT_EXCEEDED` and the effective
+`maximum_seconds` when an Agent exceeds the ceiling.
+
+The supervisor ends a command at its limit even during a Runner outage. The
+Runner checks the Space journal and backs up the stop after 60 seconds. A
+time-limited Background process keeps the Pod running until it ends or its
+time limit elapses. A foreground command's `.left` process does not keep
+the Pod running past 30 idle minutes. Run cancellation and Read Recheck
+revocation stop the Run's processes. Normal completion leaves its Background
+processes running within their limits.
+
+The process list retains terminal entries for seven days and includes
+`stop_reason` when applicable. Reasons are `deadline`, `stopped`,
+`run_cancelled`, `run_authority_revoked`, `pod_idle`, `pod_updated`,
+`pod_reset`, `pod_lost` and `space_purged`. Set `notify_on_exit: true`
+to deliver the exit status, exit code, stop reason and last 4 KiB of output
+as a Task input. A closed Task retains the operation record.
+Unsettled stops are kept while the Runner needs to confirm them. Each Space
+is limited to 4096 command records.
+
+Python interpreters are per Run. Pass the last result's `session_id` as
+`expected_session_id` when a cell depends on that interpreter's state. If that
+interpreter has ended or its Pod was replaced, the Runner refuses the cell with
+`SESSION_RESET`. Omit the expected ID on a new operation to rebuild state and
+use the returned ID for subsequent cells.
+The Runner streams the helper code on each exec. The Pod base has a read-only
+loader, runtime and startup code. Compatible Runner updates leave running
+supervisors in place, and new commands receive the new code. The protocol
+accepts the current and previous major versions and any minor version within
+them. Replacing the base waits for time-limited Background processes for up
+to 24 hours. Set `execution.pods.baseApplyImmediately: true` in Helm or
+`base_apply_immediately: true` in the Runner's Execution Pod configuration
+for an urgent base update.
 
 Admission gates user-image startup on a node guard which binds the Pod UID and
 sandbox to host cgroup CPU, memory and pids limits. It independently checks
 termination before a new writer starts. Normal-mode commands lose SYS_ADMIN,
 NET_ADMIN, NET_RAW and SYS_CHROOT from all capability sets including the bounding set and
 run with `no_new_privs`; admission runs a user process to verify this and the
-guest process limit. The v2 guest ceiling defaults to 512 tasks and can be set
-with `v2_processes` in the Execution Pod configuration. There is no service-account token. Network admission checks
+guest process limit. The default v2 guest ceiling scales with Pod memory at one task
+per 16 MiB, bounded between 32 and 128 tasks. An operator can override it with
+`v2_processes` in the Execution Pod configuration. There is no service-account token. Network admission checks
 the effective Kubernetes NetworkPolicies and probes a reachable peer Pod, node,
 metadata endpoint and external destination, allowing only the Egress gateway.
-It fails closed when its positive controls cannot be reached. Network probes
+It also verifies that a listener in the Execution Pod is reachable locally but
+not from the admission canary.
+It fails closed when its positive controls cannot be reached. On a cluster with
+no metadata server, explicitly set `execution.pods.metadataServerAbsent: true`
+(or `--metadata-server-absent` in the setup script) to omit only that positive
+control; the metadata isolation probe and other controls remain required. Network probes
 currently require IPv4. The CNI must enforce policy against raw and spoofed
 packets; Docker-mode admission also runs raw packet negative controls.
 
 In Docker mode, guest root can leave the chroot and modify PVC bookkeeping;
 the change log and reset are best-effort. Command results use the controller
-exec stream rather than trusting the PVC result files. A nonce-framed result
-distinguishes command exit codes from transport failures.
+exec stream. For time-limited Background work, the supervisor also signs its
+saved terminal result so it can be read after a Runner restart.
 
 Docker mode requires a separate gVisor RuntimeClass with `net-raw` enabled and
 is restricted to nodes labeled and tainted for that Tenant. User processes retain
@@ -132,7 +208,8 @@ to guest root. A fork bomb can exhaust resources on the Tenant-dedicated nodes;
 it does not acquire resources reserved for another Tenant's nodes.
 
 To enable the v2 controller in Helm, configure `execution.pods.enabled`, a
-trusted digest-pinned `helperImage`, `storageClassName`, and the private IP
+trusted digest-pinned `helperImage` built from the `pod-base` target of
+`runner/control.Dockerfile`, `storageClassName`, and the private IP
 `proxy.endpoint`, `proxy.namespace` and `proxy.podSelector`. Set `allowDocker`
 only after provisioning the separate Docker RuntimeClass and Tenant-dedicated
 nodes. The controller performs a disposable admission test before serving v2
@@ -142,8 +219,22 @@ local kind installation, `setup-capability-runtime.py --execution-pods` accepts
 and one or more `--proxy-selector key=value` arguments; `--allow-docker` is
 optional. Provision the enforcing storage class and Egress gateway separately.
 
+For a disposable single-node kind rig, TopoLVM can provide the required fixed-size
+filesystem and CSI deletion finalizer. Create a dedicated loop-backed LVM volume
+group on the kind node, install TopoLVM with a device class for that group, and
+use an ext4 StorageClass with `reclaimPolicy: Delete` and
+`volumeBindingMode: WaitForFirstConsumer`. The #714 rig used TopoLVM chart
+17.3.1, a 20 GiB sparse loop file and `spare-gb: 0`; its 1 GiB probe passed
+node-guard capacity validation and the Runner's deletion-finalizer check, then
+the PV disappeared after PVC deletion. In this kind node, udev is not running;
+LVM needed `activation/udev_sync = 0` and `activation/udev_rules = 0` to create
+device nodes itself. These are node-wide settings, so use this procedure only
+on a dedicated disposable node. Record the loop file, device and volume group;
+never reuse or remove another workload's devices. This kind result is not a
+substitute for the required real-cloud-disk proof before production enablement.
+
 Known limits of this runtime, which no tool uses yet. Keep it disabled in
-production until wave 2 of #697 has run it on a live gVisor cluster:
+production until wave 2 of #697 has verified it on a real cloud disk:
 
 - Docker mode has no boundary inside the Pod. A user process keeps `SYS_ADMIN`,
   so it can attack the trusted supervisor, the admission probe and the result
@@ -154,10 +245,24 @@ production until wave 2 of #697 has run it on a live gVisor cluster:
   image, whose `/etc/ld.so.preload` is honoured. Such code runs without mount
   capabilities and sees only its own `image-root` subPath, and the controller
   refuses a symlinked root before `chroot`.
-- Full-disk recovery, the guest process ceiling and admission are covered by
-  unit tests against mocks and have not been exercised on a real PVC and gVisor.
+- Admission, the default guest process ceiling and full-disk recovery passed
+  on kind with gVisor and a quota-enforcing TopoLVM PVC. A real cloud disk
+  remains a production enablement prerequisite.
 - Images that need more than the fixed startup deadline to pull and copy fail.
-  There is no progress-based extension.
+  There is no progress-based extension (F12).
+- Change tracking scans the system tree, with the associated cost and fragility
+  (F20). Changes made while no command is tracked have no change-log entry (F31).
+- Loader-related image environment variables blanked during initialization cannot
+  be restored to guest commands (F24).
+- `/v1/activity` does not report v2 work (F27).
+- Enabling v2 labels a created sandbox namespace privileged, removing the API
+  server's restricted admission check for v1 Pods. Their specs remain hard-coded;
+  the label is rendered only with `createNamespaces: true` (F33).
+
+Phase 4 of #697 must resolve the Docker-mode trust boundary and init loader
+issues (F7, F8, F10), including the Docker user probe failure, before Docker
+mode is used. Full-disk and admission evidence on a real cloud disk is required
+before production enables Execution Pods.
 
 ## Reproduce the runtime gate
 
@@ -371,7 +476,7 @@ only how many files there are. An Agent lists their paths with `file_search` in
 `path` mode and an empty query under the `references` scope, and reads them with
 `file_read`. Neither tool reaches a Pod or the runner. Shell and Python do not
 see Reference files. An API client can copy one into the Working Area with
-`POST /api/runs/{id}/files/materialize`. An Agent tool for this arrives with the
+`POST /api/executions/{id}/files/materialize`. An Agent tool for this arrives with the
 copy tools of #697.
 
 A Source gives each file a relative `path`, shown to the Agent under
@@ -382,7 +487,20 @@ read every file it binds.
 Whoever may run an Agent version can have that Run read the Reference files of
 its approved Sources, and the Agent needs no `reference.*` action (ADR 0114).
 Direct download stays with the uploader, through both the reference and the
-working-area routes. Revoking one file refuses new Runs of every version that
+working-area routes. Revoking a file is not limited to its uploader: any subject
+the Tenant's policy grants `reference.delete` can revoke it, and one the policy
+refuses gets 404, as for a missing file. `GET /api/references/{id}/revocation`
+gives such a subject the revision and state to revoke with, never the content.
+For a Source version with bound Reference files, `GET /api/registry/versions`
+includes a `reference_revocations` list with each file's `may_revoke` flag and,
+when true, its current revision.
+For a Source visible on the selected Node, Source details read the same hints
+from `GET /api/registry/{id}/{version}/reference-revocations?node={node}`. This
+read uses the Source's Catalog Approval and the caller's `registry.read` on the
+Source. The Registry versions list requires its collection permission.
+The advisory flag comes from an unaudited policy check. The revoke request
+checks the current policy and the expected revision.
+Revoking one file refuses new Runs of every version that
 binds it, and the error names its path. A Run that already holds the set stops
 reading a revoked file too: `file_read` and the copy refuse it, `file_search`
 skips it, and the set's other files stay readable. `file_share` refuses a
@@ -408,7 +526,7 @@ figure. OCR is not performed (#742).
 
 ## Files, references, Skills and packages
 
-A working area belongs to an authorized subject, home/workspace/thread and Agent.
+A working area belongs to an authorized subject, home/thread/thread and Agent.
 Different subjects using the same thread and Agent have separate areas.
 Follow-up Runs by the same subject share files in admission order. Queue adds a future Run; steer
 addresses the expected active Run; stop bypasses ordinary queued work. Python
@@ -448,10 +566,15 @@ other files are read on demand. Name collisions use distinct identities. Loading
 instructions does not execute scripts. Existing Registry Skills remain readable
 through their exact old identities and authority.
 
-Under the legacy Exposure policy, `skill_list`, `skill_load` and `skill_read`
-behave as before, and `skill_load` marks the Skill loaded in the Run's Skill
-record. Under `deferred@1`, those tools are not bound. Direct and Registry Skills
-become Discoverable capabilities with `skill_` Model aliases. The model finds them
+Under the legacy Exposure policy, `skill_list` lists the Run's pinned direct
+Skills. A Run with a Working Area and no direct Skill configuration gets an
+empty list. Registry Skill Bindings contribute instructions to the model
+request and use `skill_read` with the exact Registry identity for packaged
+files. For direct Skills, `skill_load` marks the Skill loaded in the Run's
+Skill record.
+
+Under `deferred@1`, direct and Registry Skills become Discoverable capabilities
+with `skill_` Model aliases. The model finds them
 with `capability_search` and loads their bodies with `capability_load`. A loaded
 body is resident in later requests within `skill_bytes`, and `capability_unload`
 removes it. The load state is kept only in the Run's `context.exposure`, never in
@@ -462,16 +585,12 @@ in remote Runs. See
 [deferred capability exposure](registry-capabilities.md#deferred-capability-exposure).
 
 The outbound broker enforces configured HTTPS origins, public DNS/IP checks,
-per-hop scope and bounded responses. Shell/Python have no general network proxy
-in the currently wired runtime. The Scratch Space proxy integration contract and
-its remaining authority wiring are described in [Tenant Secrets and sandbox
-egress](../tenant-secrets.md#scratch-space-proxy-integration). The `egress`
-profile accepts `proxy_tenant_tunnels` (default 32) and
-`proxy_global_tunnels` (default 1024) for each gateway instance. The Tenant
-value must be positive and strictly less than the global value. Helm deployments
-set these with `execution.egress.proxyTenantTunnels` and
-`execution.egress.proxyGlobalTunnels`. Scope authority is connected in a later
-integration wave.
+per-hop scope and bounded responses. Code in an Execution Pod reaches the
+outside only through its proxy to the Egress gateway; Runner `shell` and `verify`
+operations have no network. The Scratch Space proxy integration is described in
+[Tenant Secrets and sandbox egress](../tenant-secrets.md#scratch-space-proxy-integration).
+See [Operating the Egress gateway](egress.md) for process startup, monitoring,
+and dedicated outbound addresses.
 
 An approval binds the original requester, invocation, targets and current policy;
 upper-policy denial cannot be approved away. Authenticated services belong in
@@ -548,13 +667,14 @@ revision-bound confirmation and removes only that area's managed copies and
 preimages. It preserves originals, published artifacts and independently owned
 received copies. A live writer must be proven stopped before cleanup. Partial
 deletion remains `cleanup_failed`; use **Reconcile cleanup** to retry the same
-intent. Deleted threads leave retained files accessible to current authorized
+intent. If another operation holds a blob lock, deletion stays `deleting` and
+the cleanup worker retries it on a later sweep. Deleted threads leave retained files accessible to current authorized
 owners through settings; restoration creates a new thread binding, not old
 messages or old authority.
 Choosing **Keep** for an existing recovery snapshot converts it to retained
 storage without expiry. Restoration rechecks the current working-byte limit
 before copying or reattaching files. Authorized file administrators can restore
-another owner's area subject to current workspace, source and restoration policy;
+another owner's area subject to current thread, source and restoration policy;
 the original ownership remains unchanged.
 
 ## Requirement evidence
@@ -581,11 +701,11 @@ copy after the sender's completed cleanup. Network tests use public HTTPBingo
 fixtures (no credentials) to test real HTTPS redirects and revocation while a
 response is pending. Infrastructure failures remain failed evidence.
 
-Subject-scoped remote workspace execution uses durable source grants and
+Subject-scoped remote thread execution uses durable source grants and
 receiver admissions, with independently rechecked policies at both nodes.
 It has no legacy-offer fallback. The task dialog exposes status, pause/resume,
-cancel and idempotent additional instructions. Remote workspace Agents use the
-workspace tool set; core working-area capabilities require an explicitly
+cancel and idempotent additional instructions. Remote thread Agents use the
+thread tool set; core working-area capabilities require an explicitly
 admitted local thread. Use the scoped file-transfer protocol to exchange files
 between those local threads. Cross-node Bindings do not manufacture a local
 conversation or authorize private working data.

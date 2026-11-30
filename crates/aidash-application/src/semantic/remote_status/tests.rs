@@ -35,7 +35,7 @@ fn receipt() -> Value {
 		operation_digest: "operation-digest".into(),
 		home_node: "home".into(),
 		tenant: "tenant".into(),
-		workspace_id: Uuid::from_u128(21),
+		thread_id: Uuid::from_u128(21),
 		grant_id: Uuid::from_u128(22),
 		admission_id: Uuid::from_u128(23),
 		executor: "executor".into(),
@@ -61,21 +61,20 @@ fn receipt() -> Value {
 				digest: "digest".into(),
 				configuration_digest: "configuration".into()
 			}),
-			decider: None,
-			summarizer: None
 		},
 		retrieved_at: DateTime::from_timestamp(1000, 0).unwrap(),
 		query_truncated: false,
 		candidate_digest: "candidates".into(),
 		sources: vec![],
 		result: SearchResult {
-			workspace_id: Uuid::from_u128(21),
+			thread_id: Uuid::from_u128(21),
 			index_revision: 1,
 			model: "embedding".into(),
 			model_version: "1".into(),
 			matches: vec![],
 			estimated_tokens: 0,
-			truncated: false
+			truncated: false,
+			unconfirmed: vec![],
 		},
 		estimated_tokens: 0
 	})
@@ -111,7 +110,7 @@ impl GenerationVisibility for Scope {
 			attributes,
 		}
 	}
-	async fn workspace(&mut self, _: Uuid) -> Result<Resource> {
+	async fn thread(&mut self, _: Uuid) -> Result<Resource> {
 		panic!("foreign request visibility uses qualified task authority")
 	}
 	async fn task(&mut self, _: Uuid, _: Uuid) -> Result<Option<Task>> {
@@ -151,7 +150,7 @@ impl StatusScope for Scope {
 			prepared: true,
 			grant_id: None,
 			admission_id: None,
-			workspace_id: Uuid::from_u128(11),
+			thread_id: Uuid::from_u128(11),
 			credential_id: Uuid::from_u128(12),
 			root_subject: "alice".into(),
 			subject_chain: vec!["alice".into()],
@@ -175,8 +174,6 @@ impl StatusScope for Scope {
 			used_tokens: 7,
 			embedding_call_limit: 4,
 			embedding_calls: 2,
-			compaction_call_limit: 3,
-			compaction_calls: 1,
 		})
 	}
 	async fn run_visible(&mut self, _: Uuid) -> Result<bool> {
@@ -212,14 +209,9 @@ async fn counters_require_local_origin_same_tenant_and_current_request_visibilit
 	assert_eq!(
 		view.allowances
 			.iter()
-			.map(|a| (
-				a.request_id,
-				a.used_tokens,
-				a.embedding_calls,
-				a.compaction_calls
-			))
+			.map(|a| (a.request_id, a.used_tokens, a.embedding_calls))
 			.collect::<Vec<_>>(),
-		vec![(Uuid::from_u128(3), 7, 2, 1), (Uuid::from_u128(6), 7, 2, 1)]
+		vec![(Uuid::from_u128(3), 7, 2), (Uuid::from_u128(6), 7, 2)]
 	);
 }
 #[rstest]
@@ -264,7 +256,7 @@ async fn disabled_summary_does_not_touch_the_journal() {
 	let status = load(
 		&repository,
 		Uuid::from_u128(22),
-		&Binding::Disabled { summarizer: None },
+		&Binding::Disabled {},
 		Some(Failure::Authority),
 	)
 	.await

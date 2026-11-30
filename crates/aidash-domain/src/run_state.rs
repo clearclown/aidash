@@ -12,12 +12,14 @@ use uuid::Uuid;
 mod capability;
 mod reads;
 mod row;
+mod summary;
 #[cfg(test)]
 mod tests;
 pub use capability::{LeaseWait, PersistedCapability, StateRequirements};
 pub use reads::RunReadsBlock;
 pub use row::RawRun;
 pub use row::{RunInspection, RunMetadata};
+pub use summary::RunSummary;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -75,10 +77,15 @@ pub struct ReadyState {}
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ThinkingState {
-	pub force_workspace_read_compaction: bool,
-	pub deferred_workspace_read: Option<Box<DeferredRead>>,
+	// The aliases decode `pending` saved before the Workspace became the
+	// Thread (#1008); nothing rewrote stored Runs.
+	#[serde(alias = "force_workspace_read_compaction")]
+	pub force_thread_read_compaction: bool,
+	#[serde(alias = "deferred_workspace_read")]
+	pub deferred_thread_read: Option<Box<DeferredRead>>,
 	pub deferred_skill_read: Option<Box<DeferredRead>>,
-	pub deferred_workspace_observation: Option<Box<DeferredRead>>,
+	#[serde(alias = "deferred_workspace_observation")]
+	pub deferred_thread_observation: Option<Box<DeferredRead>>,
 	pub selected_media: Vec<ModelMedia>,
 	pub media_intake_through_seq: Option<i64>,
 	pub deferred_run_message_reads: Vec<Uuid>,
@@ -142,7 +149,9 @@ pub struct ToolCallState {
 	pub run_message_summary_end_seq: i64,
 	pub run_message_summary_limit: usize,
 	pub deferred_reads: ThinkingState,
-	pub workspace_read_plan: Option<ReadPlan>,
+	/// Saved as `workspace_read_plan` before #1008.
+	#[serde(alias = "workspace_read_plan")]
+	pub thread_read_plan: Option<ReadPlan>,
 	pub skill_read_plan: Option<ReadPlan>,
 	pub workspace_observation_plan: Option<ReadPlan>,
 	/// Only a Run executing for another Node: Home's answer to the call at `cursor`.
@@ -228,18 +237,26 @@ impl ResumeState {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum FailureTarget {
 	Failed,
+	QueueLimit,
 	Cancelled,
 }
 impl FailureTarget {
+	pub fn reason(self) -> Option<&'static str> {
+		match self {
+			Self::QueueLimit => Some(crate::capabilities::sessions::QUEUE_LIMIT),
+			Self::Failed | Self::Cancelled => None,
+		}
+	}
+
 	pub fn task_status(self) -> super::TaskStatus {
 		match self {
-			Self::Failed => super::TaskStatus::Failed,
+			Self::Failed | Self::QueueLimit => super::TaskStatus::Failed,
 			Self::Cancelled => super::TaskStatus::Cancelled,
 		}
 	}
 	pub fn into_state(self) -> RunState {
 		match self {
-			Self::Failed => RunState::Failed(TerminalState {}),
+			Self::Failed | Self::QueueLimit => RunState::Failed(TerminalState {}),
 			Self::Cancelled => RunState::Cancelled(TerminalState {}),
 		}
 	}
@@ -248,7 +265,7 @@ impl FailureTarget {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ApprovalRef {
-	/// A capability approval record on this Node (tool call, outbound, Web disclosure).
+	/// A capability approval record on this Node (tool call, outbound).
 	Capability { approval_id: Uuid },
 	/// A Run executing for another Node asks that Node through a human request.
 	Home {
@@ -262,8 +279,18 @@ pub enum ApprovalRef {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WaitingState {
-	/// A Run waits for relevant workspace changes, input, or a ceiling.
-	Workspace {
+	/// A service is unavailable; the same step will be retried after waking.
+	Outage {
+		service: String,
+		started_at: DateTime<Utc>,
+		wake_at: DateTime<Utc>,
+		cadence: OutageCadence,
+		resume: ResumeState,
+	},
+	/// A Run waits in `task_wait` for its Tasks, input, or a ceiling (#1008).
+	/// Saved with the reason `workspace` before #1008.
+	#[serde(alias = "workspace")]
+	TaskWait {
 		wake_at: DateTime<Utc>,
 		cursor: i64,
 		resume: ResumeState,
@@ -308,9 +335,34 @@ pub enum WaitingState {
 	},
 }
 impl WaitingState {
+	/// Whether entering this wait ends the Agent's Stint (#1009, ADR 0141): the
+	/// Agent cannot move the Task forward itself, so it sleeps until a person,
+	/// an outside result, a child Task, a command, its own timer or a service
+	/// that answers again (an Outage Wait) wakes it. A wait for a failure to be
+	/// delivered is the worker's own retry and keeps the Stint open. The database records Stints from the same rule.
+	pub fn ends_stint(&self) -> bool {
+		!matches!(self, Self::FailureDelivery { .. })
+	}
+
+	/// The persisted name of this wait, which a Stint records as why it ended.
+	pub fn reason(&self) -> &'static str {
+		match self {
+			Self::Outage { .. } => "outage",
+			Self::TaskWait { .. } => "task_wait",
+			Self::Operation { .. } => "operation",
+			Self::Dependencies { .. } => "dependencies",
+			Self::Timer { .. } => "timer",
+			Self::Human { .. } => "human",
+			Self::Approval { .. } => "approval",
+			Self::Reconciliation { .. } => "reconciliation",
+			Self::FailureDelivery { .. } => "failure_delivery",
+		}
+	}
+
 	pub fn deadline(&self) -> Option<DateTime<Utc>> {
 		match self {
-			Self::Workspace { wake_at, .. }
+			Self::Outage { wake_at, .. }
+			| Self::TaskWait { wake_at, .. }
 			| Self::Operation { wake_at, .. }
 			| Self::Dependencies { wake_at, .. }
 			| Self::Timer { wake_at, .. }
@@ -333,6 +385,42 @@ impl WaitingState {
 			| Self::Reconciliation { request_id, .. } => Some(*request_id),
 			_ => None,
 		}
+	}
+}
+/// Dashboard service name for semantic context Outage Waits.
+pub const SEMANTIC_CONTEXT_OUTAGE: &str = "Semantic context";
+
+/// How long an Outage Wait lasts before it becomes a pause only a person can
+/// lift (ADR 0129).
+pub const OUTAGE_BOUND: chrono::Duration = chrono::Duration::hours(24);
+
+/// Retry interval for an external service or a plan allowance.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OutageCadence {
+	Service,
+	PlanAllowance,
+	/// A Budget at its Hard Limit set to sleep (#1012): rechecked every hour
+	/// until the window resets or a person raises the limit, with no deadline.
+	Budget,
+}
+
+impl OutageCadence {
+	/// The deadline is fixed from the first failed attempt, including lease retries.
+	pub fn next_wake(self, started_at: DateTime<Utc>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+		if let Self::Budget = self {
+			return Some(now + chrono::Duration::hours(1));
+		}
+		let deadline = started_at + OUTAGE_BOUND;
+		if now >= deadline {
+			return None;
+		}
+		let interval = match self {
+			Self::Service => chrono::Duration::minutes(5),
+			Self::PlanAllowance => chrono::Duration::hours(1),
+			Self::Budget => unreachable!("a Budget wait has no deadline"),
+		};
+		Some((now + interval).min(deadline))
 	}
 }
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -414,6 +502,10 @@ impl RunState {
 					resume: ResumeState::ToolCall(s),
 					..
 				}
+				| WaitingState::Outage {
+					resume: ResumeState::ToolCall(s),
+					..
+				}
 				| WaitingState::Human {
 					resume: ResumeState::ToolCall(s),
 					..
@@ -424,15 +516,56 @@ impl RunState {
 		}
 	}
 }
-/// Maximum consecutive Lease Recoveries before a Crash Loop Failure (#604).
-pub const LEASE_RECOVERY_LIMIT: u32 = 3;
+/// Maximum consecutive Lease Recoveries before a Crash Loop Failure (#604),
+/// widened from 3 to 5 (#1009), unless the Tenant sets a limit within
+/// [`LEASE_RECOVERY_LIMITS`].
+pub const LEASE_RECOVERY_LIMIT: u32 = 5;
+/// The longest a Run may wait in one `workspace_wait`: 30 days, since its
+/// Stint sleeps meanwhile (#1009, #1011 decision B).
+pub const MAX_WAIT_SECONDS: u64 = 30 * 86_400;
+/// The Lease Recovery limits a Tenant may set (#1009).
+pub const LEASE_RECOVERY_LIMITS: std::ops::RangeInclusive<u32> = 1..=20;
+
+/// Polling cadence of a Run waiting on its Home. Persisted with the wait so
+/// releasing the worker or restarting the receiver does not restart the cadence.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(transparent)]
+pub struct HomePollBackoff(u8);
+
+impl HomePollBackoff {
+	pub fn delay(self) -> chrono::Duration {
+		chrono::Duration::seconds((2_i64 << self.0.min(4)).min(30))
+	}
+
+	pub fn observe(&mut self, changed: bool) {
+		self.0 = if changed {
+			0
+		} else {
+			self.0.saturating_add(1).min(4)
+		};
+	}
+
+	fn is_initial(&self) -> bool {
+		self.0 == 0
+	}
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryState {
-	/// Last workspace event delivered to this Run.
+	#[serde(default, skip_serializing_if = "HomePollBackoff::is_initial")]
+	pub home_poll: HomePollBackoff,
+	/// Start of the current external-service outage, retained across wake-ups.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub workspace_event_cursor: Option<i64>,
+	pub outage: Option<OutageTracking>,
+	/// Last thread event delivered to this Run; `workspace_event_cursor`
+	/// before #1008.
+	#[serde(
+		default,
+		skip_serializing_if = "Option::is_none",
+		alias = "workspace_event_cursor"
+	)]
+	pub thread_event_cursor: Option<i64>,
 	/// Fingerprint of remote terminal child Tasks observed before inference.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub remote_task_fingerprint: Option<String>,
@@ -449,14 +582,23 @@ pub struct RecoveryState {
 	/// Typed context-recovery reason for a paused Run; cleared on resume.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub context_reason: Option<crate::context::recovery::Failure>,
+	/// The common Account suspension that paused this Run.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub account_suspension_epoch: Option<u64>,
 	/// The tool call an Authority Pause stopped, when a person may decline it (#763). Cleared on
 	/// resume; people never read it, only whether they may decline.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub paused_call: Option<PausedCall>,
+	/// Unassigned Tasks this Run abandoned before it could finish.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub early_abandoned_tasks: Vec<crate::unassigned::UnassignedTask>,
 	/// Calls a person declined, kept until the worker has answered them. Separate from
 	/// `paused_call`: an earlier sibling of a Tool Batch can pause the Run again first.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub declined_calls: Vec<DeclinedCall>,
+	/// Refusals a person declined for the rest of this Run.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub standing_declines: Vec<StandingDecline>,
 	pub retry: Option<RetryState>,
 	// A claim after a lost lease sets it to at least 1, which isolates the
 	// step; each Isolated Step adds one when it acquires the gate, so a claim
@@ -464,12 +606,12 @@ pub struct RecoveryState {
 	/// Consecutive Lease Recoveries of the current step.
 	#[serde(default, skip_serializing_if = "is_zero")]
 	pub lease_recoveries: u32,
-	/// How many times a person resumed this Run from a pause. A compaction
-	/// decision commits to it, so a resume starts a new decision while a
+	/// How many times a person resumed this Run from a pause. A decision
+	/// commits to it, so a resume starts a new decision while a
 	/// recovered lease continues the same one (#108).
 	#[serde(default, skip_serializing_if = "is_zero")]
 	pub decision_cycle: u32,
-	/// Outage retries of the current step's compaction decision after every
+	/// Outage retries of the current step's decision after every
 	/// Decider Route failed. A decision commits to it, so each retry asks the
 	/// Routes again; it is reset once the step saves anything else (ADR 0066).
 	#[serde(default, skip_serializing_if = "is_zero")]
@@ -486,6 +628,15 @@ pub struct RecoveryState {
 	)]
 	pub degraded: crate::semantic::degraded::DegradedContext,
 }
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OutageTracking {
+	pub service: String,
+	pub started_at: DateTime<Utc>,
+	/// A semantic or service outage has entered its long retry cadence.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub short_retries_exhausted: bool,
+}
 /// The call an Authority Pause stopped, recorded only when it certainly did not run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -495,6 +646,13 @@ pub struct PausedCall {
 	pub replay_safe: bool,
 	pub tool: String,
 	pub kind: crate::tool::RefusalKind,
+	/// Exact input at the authority check; absent on pauses saved by older workers.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tool_call: Option<crate::tool::RefusedToolCall>,
+	/// The tool and the sides that lack it, when a Federation tool list stopped the call
+	/// (ADR 0139). The people who hold those lists answer from it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub ask: Option<crate::federation::tool_lists::ToolAsk>,
 }
 /// What a person is offered to decline: the call by its key, the tool, and the kind of refusal.
 /// Never the action, the subject or the receiver's own sentence.
@@ -504,6 +662,10 @@ pub struct DeclinableCall {
 	pub call: String,
 	pub tool: String,
 	pub kind: crate::tool::RefusalKind,
+	/// The key the Home's Federation Tool Request lacks, set only when the pause asks the Home.
+	/// The Home learns nothing about what the receiving Node's lists hold.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub home_list_key: Option<String>,
 }
 impl PausedCall {
 	pub fn declinable(&self) -> DeclinableCall {
@@ -511,8 +673,22 @@ impl PausedCall {
 			call: self.key.clone(),
 			tool: self.tool.clone(),
 			kind: self.kind,
+			home_list_key: self
+				.ask
+				.as_ref()
+				.filter(|ask| ask.lacking.home)
+				.map(|ask| ask.key.clone()),
 		}
 	}
+}
+/// A decision scoped to this Run, matched only after the same refusal occurs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StandingDecline {
+	pub tool: String,
+	pub kind: crate::tool::RefusalKind,
+	/// The subject on this Node, or `home` for a decision from the Run's Home.
+	pub by: String,
 }
 /// A call a person declined; the worker answers it with the kind's fixed sentence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -530,9 +706,16 @@ impl RecoveryState {
 	pub fn hide_declines(mut self) -> Self {
 		self.paused_call = None;
 		self.declined_calls.clear();
+		self.standing_declines.clear();
 		self
 	}
-	/// Whether this attempt may degrade an unavailable workspace slot: it is
+	pub fn semantic_outage_retries_exhausted(&self) -> bool {
+		self.outage.as_ref().is_some_and(|outage| {
+			outage.service == SEMANTIC_CONTEXT_OUTAGE && outage.short_retries_exhausted
+		})
+	}
+
+	/// Whether this attempt may degrade an unavailable thread slot: it is
 	/// the last one of the bounded outage retry, or an earlier step of the Run
 	/// already degraded and no retrieval has succeeded since (ADR 0059).
 	///
@@ -543,10 +726,11 @@ impl RecoveryState {
 			|| (matches!(
 				self.semantic_reason,
 				Some(crate::semantic::Failure::Unavailable | crate::semantic::Failure::Pending)
-			) && self
-				.retry
-				.as_ref()
-				.is_some_and(|retry| retry.count >= crate::semantic::OUTAGE_RETRIES))
+			) && (self.semantic_outage_retries_exhausted()
+				|| self
+					.retry
+					.as_ref()
+					.is_some_and(|retry| retry.count >= crate::semantic::OUTAGE_RETRIES)))
 	}
 }
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -710,6 +894,10 @@ impl Run {
 					..
 				}
 				| WaitingState::Timer {
+					resume: ResumeState::ToolCall(s),
+					..
+				}
+				| WaitingState::Outage {
 					resume: ResumeState::ToolCall(s),
 					..
 				} => s.included_input_seq,

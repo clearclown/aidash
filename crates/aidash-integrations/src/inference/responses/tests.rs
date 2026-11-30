@@ -3,7 +3,7 @@ use aidash_application::provider_access::Access;
 use aidash_domain::{
 	agent_plugin::interaction::SamplingMessage,
 	projection::native::{Envelope, NativeContext, NativeMessage, Source as NativeSource, Trust},
-	provider::{ModelContext, OrderedContext, SamplingContext},
+	provider::{ModelContext, SamplingContext},
 };
 use axum::{
 	Json, Router,
@@ -35,12 +35,32 @@ fn request() -> ModelRequest {
 		context: json!({"task":"summarize"}).into(),
 		tools: vec![aidash_domain::provider::ToolSpec {
 			name: "search".into(),
-			description: "Search the workspace".into(),
+			description: "Search the thread".into(),
 			parameters: json!({"type":"object","properties":{"q":{"type":"string"}}}),
 		}],
 		max_output_tokens: 4096,
 		..Default::default()
 	}
+}
+
+/// The plan body's history after the leading instructions message, which
+/// replaces top-level `instructions` (#1188).
+fn plan_history(body: &Value) -> &[Value] {
+	let input = body["input"].as_array().unwrap();
+	assert_eq!(input[0]["role"], "developer");
+	assert_eq!(body["instructions"], "");
+	&input[1..]
+}
+
+#[rstest::rstest]
+#[case("none", json!({"enabled": false}))]
+#[case("medium", json!({"effort": "medium"}))]
+fn openrouter_responses_reasoning_request_shape(#[case] effort: &str, #[case] expected: Value) {
+	let mut config = config();
+	config.reasoning_effort = serde_json::from_value(json!(effort)).unwrap();
+	let body = openrouter_request_body(&config, &request(), None, None, vec![], Default::default())
+		.unwrap();
+	assert_eq!(body["reasoning"], expected);
 }
 fn sse(events: &[Value]) -> String {
 	events
@@ -77,10 +97,10 @@ fn completed_event(output: Value) -> Value {
 
 #[test]
 fn plan_keeps_its_request_bytes_and_ignores_openrouter_only_events_and_usage() {
-	let body = request_body(&config(), &request(), Some("salt-line\n")).unwrap();
+	let body = request_body(&config(), &request(), Some("salt-line\n"), None).unwrap();
 	assert_eq!(
 		body.to_string(),
-		r#"{"input":[{"content":[{"text":"{\"task\":\"summarize\"}","type":"input_text"}],"role":"user"}],"instructions":"salt-line\nBe precise.","model":"gpt-fixture","reasoning":{"effort":"high"},"store":false,"stream":true,"tools":[{"description":"Tools of this Aidash agent.","name":"aidash","tools":[{"description":"Search the workspace","name":"search","parameters":{"properties":{"q":{"type":"string"}},"type":"object"},"type":"function"}],"type":"namespace"}]}"#
+		r#"{"include":["reasoning.encrypted_content"],"input":[{"content":[{"text":"salt-line\nBe precise.","type":"input_text"}],"role":"developer"},{"content":[{"text":"{\"task\":\"summarize\"}","type":"input_text"}],"role":"user"}],"instructions":"","model":"gpt-fixture","reasoning":{"effort":"high"},"store":false,"stream":true,"tools":[{"description":"Tools of this Aidash agent.","name":"aidash","tools":[{"description":"Search the thread","name":"search","parameters":{"properties":{"q":{"type":"string"}},"type":"object"},"type":"function"}],"type":"namespace"}]}"#
 	);
 	let mut terminal = completed_event(
 		json!([{"type":"message","content":[{"type":"output_text","text":"complete"}]}]),
@@ -102,6 +122,19 @@ fn plan_keeps_its_request_bytes_and_ignores_openrouter_only_events_and_usage() {
 	assert!(progress.is_empty());
 }
 
+/// With neither a salt nor instructions there is nothing to lead with: the
+/// body adds no empty developer message and still sends `instructions` empty.
+#[test]
+fn plan_requests_without_instructions_add_no_developer_message() {
+	let mut request = request();
+	request.instructions.clear();
+	let body = request_body(&config(), &request, None, None).unwrap();
+	assert_eq!(body["instructions"], "");
+	let input = body["input"].as_array().unwrap();
+	assert_eq!(input.len(), 1);
+	assert_eq!(input[0]["role"], "user");
+}
+
 #[test]
 fn requests_carry_the_projected_context_without_server_state() {
 	let mut request = request();
@@ -111,14 +144,20 @@ fn requests_carry_the_projected_context_without_server_state() {
 	}];
 	request.response_format =
 		Some(aidash_domain::context::summary::SummaryContent::response_format());
-	let body = request_body(&config(), &request, Some("salt-line\n")).unwrap();
+	let body = request_body(&config(), &request, Some("salt-line\n"), None).unwrap();
 	assert_eq!(body["model"], "gpt-fixture");
-	assert_eq!(body["instructions"], "salt-line\nBe precise.");
+	// The salt line starts the first input item, not top-level `instructions`,
+	// which GPT-6.2+ would place after the conversation (#1188).
+	assert_eq!(body["instructions"], "");
+	assert_eq!(
+		body["input"][0],
+		json!({"role":"developer","content":[{"type":"input_text","text":"salt-line\nBe precise."}]})
+	);
 	// Plan usage requires both, on every request.
 	assert_eq!(body["store"], false);
 	assert_eq!(body["stream"], true);
-	let content = body["input"][0]["content"].as_array().unwrap();
-	assert_eq!(body["input"][0]["role"], "user");
+	let content = body["input"][1]["content"].as_array().unwrap();
+	assert_eq!(body["input"][1]["role"], "user");
 	assert_eq!(content[0]["type"], "input_text");
 	assert_eq!(content[0]["text"], json!({"task":"summarize"}).to_string());
 	assert_eq!(content[1]["type"], "input_image");
@@ -131,7 +170,7 @@ fn requests_carry_the_projected_context_without_server_state() {
 	// Plan usage accepts function tools only inside a namespace.
 	assert_eq!(
 		body["tools"],
-		json!([{"type":"namespace","name":"aidash","description":"Tools of this Aidash agent.","tools":[{"type":"function","name":"search","description":"Search the workspace","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}]}])
+		json!([{"type":"namespace","name":"aidash","description":"Tools of this Aidash agent.","tools":[{"type":"function","name":"search","description":"Search the thread","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}]}])
 	);
 	assert_eq!(body["text"]["format"]["type"], "json_schema");
 	assert_eq!(body["text"]["format"]["name"], "execution_summary");
@@ -152,10 +191,6 @@ fn requests_carry_the_projected_context_without_server_state() {
 }
 
 #[rstest::rstest]
-#[case::ordered(
-	ModelContext::Ordered(OrderedContext { stable: "stable-part".into(), volatile: "volatile-part".into() }),
-	json!([{"role":"user","content":[{"type":"input_text","text":"stable-part"},{"type":"input_text","text":"volatile-part"}]}])
-)]
 #[case::sampling(
 	ModelContext::Sampling(SamplingContext { sampling_messages: vec![
 		SamplingMessage { role: "assistant".into(), text: "Earlier answer".into() },
@@ -171,9 +206,12 @@ fn request_contexts_preserve_all_content_and_message_roles(
 	let mut request = request();
 	request.context = context;
 	request.tools.clear();
-	let body = request_body(&config(), &request, None).unwrap();
-	assert_eq!(body["input"], expected);
-	assert_eq!(body["instructions"], "Be precise.");
+	let body = request_body(&config(), &request, None, None).unwrap();
+	assert_eq!(Value::Array(plan_history(&body).to_vec()), expected);
+	assert_eq!(
+		body["input"][0]["content"],
+		json!([{"type":"input_text","text":"Be precise."}])
+	);
 }
 
 fn envelope(source: NativeSource, content: Value) -> Envelope {
@@ -189,6 +227,7 @@ fn envelope(source: NativeSource, content: Value) -> Envelope {
 fn native_request() -> ModelRequest {
 	ModelRequest {
 		context: ModelContext::Native(NativeContext {
+			standalone: false,
 			attachments: vec![envelope(NativeSource::Task, json!("original task"))],
 			history: vec![],
 			volatile: json!({"step":1}).to_string(),
@@ -219,6 +258,7 @@ fn native_requests_preserve_all_messages_calls_results_and_media_in_order() {
 					arguments: json!({"q":"second"}),
 				},
 			],
+			reasoning: None,
 		},
 		NativeMessage::Tool {
 			tool_call_id: "call-a".into(),
@@ -235,6 +275,7 @@ fn native_requests_preserve_all_messages_calls_results_and_media_in_order() {
 		NativeMessage::Assistant {
 			text: Some("Continuing after approval.".into()),
 			tool_calls: vec![],
+			reasoning: None,
 		},
 		NativeMessage::Data {
 			envelope: envelope(NativeSource::ModelMediaObservation, json!("observed image")),
@@ -245,11 +286,14 @@ fn native_requests_preserve_all_messages_calls_results_and_media_in_order() {
 		bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
 	}];
 	request.validate().unwrap();
-	let body = request_body(&config(), &request, Some("salt-line\n")).unwrap();
-	assert_eq!(body["instructions"], "salt-line\nBe precise.");
+	let body = request_body(&config(), &request, Some("salt-line\n"), None).unwrap();
+	assert_eq!(
+		body["input"][0]["content"][0]["text"],
+		"salt-line\nBe precise."
+	);
 	assert_eq!(body["store"], false);
 	assert_eq!(body["stream"], true);
-	let input = body["input"].as_array().unwrap();
+	let input = plan_history(&body);
 	assert_eq!(input.len(), 10);
 	let data = |index: usize| {
 		serde_json::from_str::<Value>(input[index]["content"][0]["text"].as_str().unwrap()).unwrap()
@@ -291,8 +335,100 @@ fn native_requests_preserve_all_messages_calls_results_and_media_in_order() {
 		json!({"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="})
 	);
 	assert!(body.get("previous_response_id").is_none());
-	assert!(body.get("include").is_none());
+	assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
 	assert!(input.iter().all(|item| item["type"] != "reasoning"));
+}
+
+/// Under `store: false` a reasoning item without encrypted content names an
+/// ID the provider never stored, so the plan body leaves it out and keeps the
+/// encrypted one and the turn's output in order (#942).
+#[test]
+fn plan_requests_replay_only_reasoning_with_encrypted_content() {
+	// Arrange
+	let mut request = native_request();
+	let ModelContext::Native(native) = &mut request.context else {
+		unreachable!()
+	};
+	let encrypted =
+		json!({"type":"reasoning","id":"rs_2","encrypted_content":"opaque","summary":[]});
+	native.history = vec![
+		NativeMessage::Assistant {
+			text: Some("Looking it up.".into()),
+			tool_calls: vec![ToolCall {
+				id: "call-a".into(),
+				name: "search".into(),
+				arguments: json!({"q":"first"}),
+			}],
+			reasoning: Some(aidash_domain::provider::reasoning::Reasoning::Responses {
+				items: vec![
+					json!({"type":"reasoning","id":"rs_1","summary":[]}),
+					encrypted.clone(),
+					json!({"type":"reasoning","id":"rs_3","encrypted_content":"","summary":[]}),
+				],
+			}),
+		},
+		NativeMessage::Tool {
+			tool_call_id: "call-a".into(),
+			envelope: envelope(NativeSource::Tool, json!({"found":"first"})),
+		},
+	];
+	request.validate().unwrap();
+	// Act
+	let body = request_body(&config(), &request, None, None).unwrap();
+	// Assert
+	let input = plan_history(&body);
+	let kinds = input
+		.iter()
+		.map(|item| item["type"].as_str().or(item["role"].as_str()).unwrap())
+		.collect::<Vec<_>>();
+	assert_eq!(
+		kinds,
+		[
+			"user",
+			"reasoning",
+			"assistant",
+			"function_call",
+			"function_call_output",
+			"user"
+		]
+	);
+	assert_eq!(input[1], encrypted);
+	// The OpenRouter body still resends what the route returned.
+	let openrouter =
+		openrouter_request_body(&config(), &request, None, None, vec![], Default::default())
+			.unwrap();
+	assert_eq!(
+		openrouter["input"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|item| item["type"] == "reasoning")
+			.count(),
+		3
+	);
+}
+
+/// The plan body asks for encrypted reasoning whenever reasoning is passed
+/// back, and not when the model turns passback off (#942).
+#[test]
+fn plan_requests_ask_for_encrypted_reasoning_only_with_passback() {
+	let body = request_body(&config(), &request(), None, None).unwrap();
+	assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+	let mut off = config();
+	off.reasoning_passback = Some(false);
+	let body = request_body(&off, &request(), None, None).unwrap();
+	assert!(body.get("include").is_none());
+	// OpenRouter is stateless and never sends it.
+	let body = openrouter_request_body(
+		&config(),
+		&request(),
+		None,
+		None,
+		vec![],
+		Default::default(),
+	)
+	.unwrap();
+	assert!(body.get("include").is_none());
 }
 
 #[test]
@@ -303,7 +439,7 @@ fn audio_input_is_refused_before_any_request() {
 			bytes: vec![0; 4],
 		}];
 		assert!(matches!(
-			request_body(&config(), &request, None),
+			request_body(&config(), &request, None, None),
 			Err(Error::Plan(Failure::Unsupported(
 				aidash_domain::plan_connections::Unsupported::Input
 			)))
@@ -541,13 +677,13 @@ fn anonymous_function_calls_count_against_the_output_limit() {
 	assert!(refused);
 }
 
-/// Bytes of a data line still arriving keep the stream alive; comments and
-/// other fields do not.
+/// Bytes of a data line still arriving keep the stream alive; comments do so
+/// before output, while other fields do not.
 #[test]
 fn partial_data_lines_are_liveness() {
 	let recorder = Recorder::default();
 	let mut assembler = Assembler::new(&recorder, MAX_RESPONSE_BYTES);
-	assert!(!assembler.push(b": keep-alive\n").unwrap());
+	assert!(assembler.push(b": keep-alive\n").unwrap());
 	assert!(!assembler.push(b"event: response.completed\n").unwrap());
 	assert!(assembler.push(b"data: {\"type\":\"response.").unwrap());
 	assert!(assembler.push(b"completed\"").unwrap());
@@ -716,9 +852,82 @@ async fn plan_calls_stream_from_the_responses_endpoint_with_the_plan_bearer() {
 	assert!(access.reports.lock().unwrap().is_empty());
 }
 
+/// Plan usage keeps a Run on the machine holding its cache only when each
+/// request names the Run in a `session-id` header (#1188). The header and the
+/// body `prompt_cache_key` carry the opaque Sticky-routing id; a request
+/// outside a Run sends neither.
+#[rstest::rstest]
+#[case::run_step(Some(uuid::Uuid::from_u128(7)))]
+#[case::outside_a_run(None)]
+#[tokio::test]
+async fn plan_steps_of_a_run_name_it_in_the_session_id_header(#[case] run: Option<uuid::Uuid>) {
+	// Arrange
+	let seen = Arc::new(Mutex::new(Vec::<(Option<String>, Value)>::new()));
+	let history = seen.clone();
+	let app = Router::new().route(
+		"/responses",
+		post(move |headers: HeaderMap, Json(body): Json<Value>| {
+			let history = history.clone();
+			async move {
+				let session = headers
+					.get("session-id")
+					.map(|value| value.to_str().unwrap().to_owned());
+				history.lock().unwrap().push((session, body));
+				stream_response(&[completed_event(json!([
+					{"type":"message","content":[{"type":"output_text","text":"done"}]}
+				]))])
+			}
+		}),
+	);
+	let (url, _server) = serve(app).await;
+	let (mut plan, _access) = provider(&url, true);
+	let keys = CacheSaltKeys::new(
+		&[crate::inference::CacheSaltKey {
+			version: 1,
+			secret: "fixture-key".into(),
+		}],
+		1,
+	)
+	.unwrap();
+	plan.cache_salt = Some(keys.clone());
+	let scope = aidash_domain::projection::CacheScope {
+		tenant: "tenant-a".into(),
+		key_version: 1,
+	};
+	let mut request = request();
+	request.cache_scope = Some(scope.clone());
+	request.routing_run = run;
+	// Act
+	plan.infer(request, &Recorder::default()).await.unwrap();
+	// Assert
+	let seen = seen.lock().unwrap();
+	let (header, body) = &seen[0];
+	match run {
+		Some(run) => {
+			let id = keys.session_id(&scope, run).unwrap();
+			assert_eq!(header.as_deref(), Some(id.as_str()));
+			assert_eq!(body["prompt_cache_key"], id);
+			assert!(!id.contains("tenant-a") && !id.contains(&run.simple().to_string()));
+		}
+		None => {
+			assert_eq!(header, &None);
+			assert!(body.get("prompt_cache_key").is_none());
+		}
+	}
+	// The salt still starts the leading instructions message.
+	assert!(
+		body["input"][0]["content"][0]["text"]
+			.as_str()
+			.unwrap()
+			.starts_with("aidash-cache-scope:v1:")
+	);
+}
+
 /// The provider's streamed calls survive a complete tool step and a persisted
 /// request reload, including an assistant turn containing calls without text.
-/// Reasoning can contribute usage, but never enters the replay or progress.
+/// Reasoning items are captured from the completed response and replayed
+/// unchanged before their turn's output on every later request (#942), but
+/// never enter progress.
 #[tokio::test]
 async fn native_streamed_tool_steps_resume_with_the_complete_observable_history() {
 	let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -732,7 +941,7 @@ async fn native_streamed_tool_steps_resume_with_the_complete_observable_history(
 				seen.push(body);
 				let output = match seen.len() {
 					1 => json!([
-						{"type":"reasoning","encrypted_content":"opaque-reasoning-never-retained","summary":[{"text":"hidden-summary"}]},
+						{"type":"reasoning","id":"rs_1","encrypted_content":"opaque-reasoning-replayed","summary":[{"type":"summary_text","text":"hidden-summary"}]},
 						{"type":"message","content":[{"type":"output_text","text":"Checking two sources."}]},
 						{"type":"function_call","namespace":"aidash","call_id":"step-1-a","name":"search","arguments":"{\"q\":\"one\"}"},
 						{"type":"function_call","namespace":"aidash","call_id":"step-1-b","name":"search","arguments":"{\"q\":\"two\"}"}
@@ -763,8 +972,8 @@ async fn native_streamed_tool_steps_resume_with_the_complete_observable_history(
 		}),
 	);
 	let (url, _server) = serve(app).await;
-	let (mut plan, _) = provider(&url, true);
-	plan.config.projection_versions = vec![aidash_domain::projection::ProjectionVersion::Native];
+	let (plan, _) = provider(&url, true);
+
 	let recorder = Recorder::default();
 	let mut request = native_request();
 	for (step, expected_ids) in [(1, vec!["step-1-a", "step-1-b"]), (2, vec!["step-2-a"])] {
@@ -782,9 +991,11 @@ async fn native_streamed_tool_steps_resume_with_the_complete_observable_history(
 		let ModelContext::Native(native) = &mut request.context else {
 			unreachable!()
 		};
+		assert_eq!(result.reasoning.is_some(), step == 1);
 		native.history.push(NativeMessage::Assistant {
 			text: (!result.text.is_empty()).then_some(result.text),
 			tool_calls: result.tool_calls.clone(),
+			reasoning: result.reasoning,
 		});
 		for call in result.tool_calls {
 			native.history.push(NativeMessage::Tool {
@@ -793,8 +1004,8 @@ async fn native_streamed_tool_steps_resume_with_the_complete_observable_history(
 			});
 		}
 		native.volatile = json!({"step":step+1}).to_string();
-		// A resumed Run rehydrates the projected messages rather than a
-		// provider response ID or opaque reasoning blob.
+		// A resumed Run rehydrates the projected messages and the recorded
+		// reasoning items, never a provider response ID.
 		request = serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
 	}
 	let result = plan.infer(request, &recorder).await.unwrap();
@@ -802,33 +1013,48 @@ async fn native_streamed_tool_steps_resume_with_the_complete_observable_history(
 	assert!(result.tool_calls.is_empty());
 	let seen = seen.lock().unwrap();
 	assert_eq!(seen.len(), 3);
-	let first = seen[0]["input"].as_array().unwrap();
-	let second = seen[1]["input"].as_array().unwrap();
-	let third = seen[2]["input"].as_array().unwrap();
+	let first = plan_history(&seen[0]);
+	let second = plan_history(&seen[1]);
+	let third = plan_history(&seen[2]);
+	// The leading instructions message is the same on every step, so the
+	// whole input of each request starts the next one (#1188).
+	assert_eq!(seen[0]["input"][0], seen[2]["input"][0]);
 	assert_eq!(first.len(), 2);
-	assert_eq!(second.len(), 7);
-	assert_eq!(third.len(), 9);
+	assert_eq!(second.len(), 8);
+	assert_eq!(third.len(), 10);
 	assert_eq!(first[0], second[0]);
-	assert_eq!(second[..6], third[..6]);
-	assert_eq!(second[1]["role"], "assistant");
+	// Everything before the volatile step message is resent byte for byte.
+	assert_eq!(
+		serde_json::to_string(&second[..7]).unwrap(),
+		serde_json::to_string(&third[..7]).unwrap()
+	);
+	assert_eq!(
+		second[1],
+		json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque-reasoning-replayed","summary":[{"type":"summary_text","text":"hidden-summary"}]})
+	);
+	assert_eq!(second[2]["role"], "assistant");
 	for (index, kind, id) in [
-		(2, "function_call", "step-1-a"),
-		(3, "function_call", "step-1-b"),
-		(4, "function_call_output", "step-1-a"),
-		(5, "function_call_output", "step-1-b"),
-		(6, "function_call", "step-2-a"),
-		(7, "function_call_output", "step-2-a"),
+		(3, "function_call", "step-1-a"),
+		(4, "function_call", "step-1-b"),
+		(5, "function_call_output", "step-1-a"),
+		(6, "function_call_output", "step-1-b"),
+		(7, "function_call", "step-2-a"),
+		(8, "function_call_output", "step-2-a"),
 	] {
 		assert_eq!(third[index]["type"], kind);
 		assert_eq!(third[index]["call_id"], id);
 	}
-	for body in seen.iter() {
+	for (step, body) in seen.iter().enumerate() {
 		assert_eq!(body["store"], false);
 		assert_eq!(body["stream"], true);
 		assert!(body.get("previous_response_id").is_none());
-		assert!(body.get("include").is_none());
-		assert!(!body.to_string().contains("opaque-reasoning-never-retained"));
-		assert!(!body.to_string().contains("hidden-summary"));
+		// The provider stores nothing, so every step asks for the encrypted
+		// reasoning a later step replays (#942).
+		assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+		assert_eq!(
+			body.to_string().contains("opaque-reasoning-replayed"),
+			step > 0
+		);
 	}
 	let progress = recorder.0.lock().unwrap();
 	assert!(progress.iter().any(
@@ -836,7 +1062,7 @@ async fn native_streamed_tool_steps_resume_with_the_complete_observable_history(
 	));
 	assert!(progress.iter().any(|item| matches!(item, InferenceProgress::ToolCall { id:Some(id), argument_bytes, .. } if id == "step-1-b" && *argument_bytes > 0)));
 	assert!(!format!("{progress:?}").contains("hidden-summary"));
-	assert!(!format!("{progress:?}").contains("opaque-reasoning-never-retained"));
+	assert!(!format!("{progress:?}").contains("opaque-reasoning-replayed"));
 }
 
 #[tokio::test]
@@ -1059,6 +1285,27 @@ mod openrouter {
 		config: ModelConfig,
 		calls: Arc<AtomicUsize>,
 	) -> (Arc<dyn ModelProvider>, Server) {
+		openrouter_provider_at(app, config, calls, None).await
+	}
+
+	async fn openrouter_provider_at(
+		app: Router,
+		config: ModelConfig,
+		calls: Arc<AtomicUsize>,
+		level: Option<aidash_domain::data_protection::Level>,
+	) -> (Arc<dyn ModelProvider>, Server) {
+		// A call held to Safety Retention, the default for a call made for no
+		// Tenant, reads OpenRouter's ZDR list before it is sent (#963).
+		let app = app.fallback(|uri: axum::http::Uri| async move {
+			if uri.path() == "/v1/endpoints/zdr" {
+				Json(
+					json!({"data":[{"model_id":"vendor/model","tag":"vendor/route","safety_retention":false}]}),
+				)
+				.into_response()
+			} else {
+				axum::http::StatusCode::NOT_FOUND.into_response()
+			}
+		});
 		let (url, server) = serve(app).await;
 		let access = Arc::new(TenantAccess {
 			endpoint: format!("{url}/v1"),
@@ -1074,8 +1321,21 @@ mod openrouter {
 			config,
 			access,
 			Context {
-				tenant: "brave-otter-k3m9q2xa".into(),
+				// A test that sets its own level also gets its own Tenant, so
+				// no other test's cached ZDR list answers for it.
+				tenant: if level.is_some() {
+					format!("tenant-{}", uuid::Uuid::now_v7())
+				} else {
+					"brave-otter-k3m9q2xa".into()
+				},
 				run: Some(uuid::Uuid::now_v7()),
+				data_protection: level.map_or(
+					aidash_domain::data_protection::DataProtection::TENANTLESS,
+					|level| aidash_domain::data_protection::DataProtection {
+						level,
+						..Default::default()
+					},
+				),
 				..Context::default()
 			},
 			Some(
@@ -1153,7 +1413,9 @@ mod openrouter {
 				upstream_nanocredits: Some(100_000)
 			})
 		);
-		assert_eq!(calls.load(Ordering::SeqCst), 1);
+		// One access for the call, and one for the ZDR list unless another
+		// test of this Tenant already cached it for 30 s.
+		assert!((1..=2).contains(&calls.load(Ordering::SeqCst)));
 		let seen = seen.lock().unwrap();
 		assert_eq!(seen[0].0, "Bearer tenant-openrouter-key");
 		let body = &seen[0].1;
@@ -1163,7 +1425,7 @@ mod openrouter {
 		assert_eq!(body["reasoning"], json!({"effort":"high"}));
 		assert_eq!(
 			body["provider"],
-			json!({"zdr":true,"require_parameters":true})
+			json!({"zdr":true,"require_parameters":true,"only":["vendor/route"],"allow_fallbacks":true})
 		);
 		assert_eq!(body["instructions"], "Be precise.");
 		assert!(body.get("store").is_none());
@@ -1306,7 +1568,7 @@ mod openrouter {
 			}));
 		let mut config = config("http://unused", true);
 		let now = chrono::Utc::now();
-		config.projection_versions = vec![aidash_domain::projection::ProjectionVersion::Native];
+
 		config.provider_route = Some(ProviderRouteEvidence {
 			tag: "vendor/route".into(),
 			source: "approval".into(),
@@ -1342,7 +1604,9 @@ mod openrouter {
 				.text,
 			"done"
 		);
-		assert_eq!(calls.load(Ordering::SeqCst), 2);
+		// Media discovery and the call each resolve access, and so does the
+		// ZDR list unless another test of this Tenant already cached it.
+		assert!((2..=3).contains(&calls.load(Ordering::SeqCst)));
 		{
 			let seen = seen.lock().unwrap();
 			assert_eq!(
@@ -1388,8 +1652,8 @@ mod openrouter {
 				}
 			}),
 		);
-		let mut config = config("http://unused", false);
-		config.projection_versions = vec![aidash_domain::projection::ProjectionVersion::Native];
+		let config = config("http://unused", false);
+
 		openrouter_provider(app, config, Arc::new(AtomicUsize::new(0))).await
 	}
 
@@ -1405,7 +1669,7 @@ mod openrouter {
 		request
 	}
 
-	/// Decision 3 of #776: every step of an Ordered or Native Run sends the
+	/// Decision 3 of #776: every Run step sends the
 	/// sticky-routing id, on the Responses transport as on Chat (ADR 0115).
 	#[tokio::test]
 	async fn every_step_of_a_run_sends_one_opaque_session_id() {
@@ -1472,6 +1736,7 @@ mod openrouter {
 			"/v1/responses",
 			post(|| async {
 				let stream = async_stream::stream! {
+					yield Ok::<_, std::io::Error>("data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\n");
 					loop {
 						yield Ok::<_, std::io::Error>(": keepalive\n\n");
 						tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1540,6 +1805,88 @@ mod openrouter {
 	}
 
 	#[tokio::test]
+	async fn a_pinned_safety_retention_route_is_refused_at_zero_data_retention() {
+		let responses = Arc::new(AtomicUsize::new(0));
+		let counter = responses.clone();
+		let app = Router::new()
+			.route(
+				"/v1/models/vendor/model/endpoints",
+				get(|| async {
+					Json(json!({"data":{"architecture":{"input_modalities":["text"]},"endpoints":[{"tag":"vendor/route","context_length":100000}]}}))
+				}),
+			)
+			.route(
+				"/v1/endpoints/zdr",
+				get(|| async {
+					Json(json!({"data":[{"model_id":"vendor/model","tag":"vendor/route","safety_retention":true}]}))
+				}),
+			)
+			.route(
+				"/v1/responses",
+				post(move || {
+					responses.fetch_add(1, Ordering::SeqCst);
+					async { Json(responses_body(json!([]))) }
+				}),
+			);
+		let mut config = config("http://unused", true);
+		let now = chrono::Utc::now();
+		config.provider_route = Some(ProviderRouteEvidence {
+			tag: "vendor/route".into(),
+			source: "administrator approval".into(),
+			verified_at: now - chrono::Duration::minutes(1),
+			expires_at: now + chrono::Duration::hours(1),
+		});
+		let (provider, _server) = openrouter_provider_at(
+			app,
+			config,
+			Arc::new(AtomicUsize::new(0)),
+			Some(aidash_domain::data_protection::Level::ZeroDataRetention),
+		)
+		.await;
+		let result = provider.infer(request(), &Recorder::default()).await;
+		assert!(
+			matches!(
+				&result,
+				Err(Error::ProviderRouteUnavailable { model, refusal })
+					if model == "vendor/model"
+						&& refusal.tag == "vendor/route"
+						&& refusal.reasons == vec![aidash_application::route_refusal::RouteReason::SafetyRetentionOnly]
+			),
+			"{result:?}"
+		);
+		assert_eq!(counter.load(Ordering::SeqCst), 0);
+	}
+
+	#[tokio::test]
+	async fn an_unavailable_zdr_list_refuses_a_safety_retention_call() {
+		let responses = Arc::new(AtomicUsize::new(0));
+		let counter = responses.clone();
+		let app = Router::new()
+			.route(
+				"/v1/endpoints/zdr",
+				get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+			)
+			.route(
+				"/v1/responses",
+				post(move || {
+					responses.fetch_add(1, Ordering::SeqCst);
+					async { Json(responses_body(json!([]))) }
+				}),
+			);
+		// A Tenant of its own, so no other test's cached list answers.
+		let (provider, _server) = openrouter_provider_at(
+			app,
+			config("http://unused", true),
+			Arc::new(AtomicUsize::new(0)),
+			Some(aidash_domain::data_protection::Level::SafetyRetention),
+		)
+		.await;
+		let result = provider.infer(request(), &Recorder::default()).await;
+		assert!(result.is_err(), "{result:?}");
+		assert_eq!(counter.load(Ordering::SeqCst), 0, "nothing is sent");
+	}
+
+	#[tokio::test]
 	async fn context_overflow_and_provider_rejections_are_mapped_like_chat() {
 		let app = Router::new().route(
 			"/v1/responses",
@@ -1592,7 +1939,7 @@ mod openrouter {
 			assert_eq!(
 				seen.lock().unwrap().as_slice(),
 				[
-					r#"{"max_tokens":512,"messages":[{"content":"Be precise.","role":"system"},{"content":"{\"task\":\"summarize\"}","role":"user"}],"model":"vendor/model","provider":{"require_parameters":true,"zdr":true},"reasoning":{"effort":"high"},"tools":[{"function":{"description":"Search the workspace","name":"search","parameters":{"properties":{"q":{"type":"string"}},"type":"object"}},"type":"function"}]}"#
+					r#"{"max_tokens":512,"messages":[{"content":"Be precise.","role":"system"},{"content":"{\"task\":\"summarize\"}","role":"user"}],"model":"vendor/model","provider":{"allow_fallbacks":true,"only":["vendor/route"],"require_parameters":true,"zdr":true},"reasoning":{"effort":"high"},"tools":[{"function":{"description":"Search the thread","name":"search","parameters":{"properties":{"q":{"type":"string"}},"type":"object"}},"type":"function"}]}"#
 				]
 			);
 		}
@@ -1676,6 +2023,7 @@ fn warning_activity_retains_observable_results_and_replays_advisor_identity() {
 		text: response.text,
 		calls: vec![],
 		provider_activity: response.provider_activity.clone(),
+		reasoning: None,
 	});
 	let request = ModelRequest {
 		context: aidash_domain::provider::ModelContext::Native(

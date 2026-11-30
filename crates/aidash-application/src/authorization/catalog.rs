@@ -53,8 +53,8 @@ pub fn policy_refusal(tool: &str, action: &str) -> Error {
 	}))
 }
 
-/// [`entry`] for the call of `tool`: a policy denial is [`policy_refusal`], so it is not
-/// reported as a Catalog Approval refusal.
+/// [`entry`] for the call of `tool`. A policy denial becomes [`policy_refusal`].
+/// A caller with its own lease can correct an unregistered reference from `NotFound`.
 pub async fn tool_entry(
 	scope: &mut dyn CatalogScope,
 	reference: &EntityRef,
@@ -142,10 +142,19 @@ async fn current_definition(
 	action: &str,
 	tool: Option<&str>,
 ) -> Result<Entry> {
-	let document = scope
-		.document(reference)
-		.await?
-		.ok_or_else(|| catalog_refusal(action))?;
+	let document = match scope.document(reference).await? {
+		Some(document) => document,
+		None if tool.is_some()
+			&& !scope.inherited_lease()
+			&& !scope.registered(reference).await? =>
+		{
+			return Err(Error::NotFound(format!(
+				"registry entry {}@{} was not found",
+				reference.id, reference.version
+			)));
+		}
+		None => return Err(catalog_refusal(action)),
+	};
 	let entry: Entry = serde_json::from_value(document)?;
 	if let Some(projection) = &entry.installation
 		&& (projection.contract != 1 || projection.tenant != scope.tenant())
@@ -383,6 +392,7 @@ pub async fn set_catalog_with_restriction(
 mod mutation_tests;
 
 pub mod approvals;
+pub mod carry_over;
 pub mod review;
 pub mod withdrawal;
 

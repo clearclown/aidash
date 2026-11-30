@@ -18,14 +18,18 @@ use aidash_application::{
 };
 use aidash_domain::{
 	Task,
-	federation::execution::{Inspection, PrepareInput, home::Grant},
+	federation::{
+		execution::{Inspection, PrepareInput, home::Grant},
+		tool_lists::{FederationToolRequest, ToolList},
+	},
 	identity::execution::ExecutionPrincipal,
+	nodes::NodeAddress,
 	policy::{PolicyBundle, Resource},
 	semantic::remote::{Binding, Request},
 };
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
+	Alias, ColumnRef, Expr, ExprTrait as _, LockType, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde::de::DeserializeOwned;
@@ -36,7 +40,7 @@ pub(crate) async fn live(access: &mut Access, id: Uuid) -> NativeResult<bool> {
 		let query_bind_1 = id;
 		crate::database::native::query_scalar(
 			&Query::select()
-				.expr(Expr::cust("NOT revoked AND expires_at > CLOCK_TIMESTAMP()"))
+				.expr(super::live_condition("authorization_remote_grants"))
 				.from(Alias::new("authorization_remote_grants"))
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(id = ?)".to_owned(),
@@ -47,6 +51,54 @@ pub(crate) async fn live(access: &mut Access, id: Uuid) -> NativeResult<bool> {
 		.scalar_one(&mut **access.tx)
 		.await?
 	})
+}
+/// Saves the answer of an onward `delegate` (#654) as the replay of the
+/// asking grant's command, so a repeat under the same key answers it after the
+/// target has claimed the child. `execute` saves a local delegation's answer
+/// inside the command's lease and moves the binding to the Task's revision;
+/// this runs after the lease, when the hand-on has changed nothing of the
+/// grant's own Task, so it leaves the binding alone. A repeat that raced this
+/// one saved the same answer, so an existing row is kept.
+pub(crate) async fn save_onward_replay(
+	access: &mut Access,
+	grant: Uuid,
+	(key, digest): (&str, &str),
+	result: &Value,
+) -> NativeResult<()> {
+	let (sql, values) = Query::insert()
+		.into_table(Alias::new("authorization_remote_commands"))
+		.columns(["grant_id", "request_key", "digest", "result", "tenant"].map(Alias::new))
+		.values_panic::<_, reinhardt::query::Value>([
+			grant.into(),
+			key.to_owned().into(),
+			digest.to_owned().into(),
+			result.clone().into(),
+			access.identity.tenant.clone().into(),
+		])
+		.on_conflict(
+			OnConflict::columns(["grant_id", "request_key"].map(Alias::new))
+				.do_nothing()
+				.to_owned(),
+		)
+		.build(PostgresQueryBuilder);
+	access
+		.tx
+		.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
+		.await?;
+	Ok(())
+}
+/// The delegation chain a Remote Grant pins, read under the caller's lease:
+/// its root person, every Agent so far, and the receiver's executor.
+pub(crate) async fn subject_chain(access: &mut Access, id: Uuid) -> NativeResult<Vec<String>> {
+	crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("subject_chain"))
+			.from(Alias::new("authorization_remote_grants"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await
 }
 #[async_trait]
 impl SourceAuthorityScope for Scope {
@@ -75,8 +127,8 @@ impl SourceAuthorityScope for Scope {
 			.await
 			.map_err(Into::into)
 	}
-	async fn source_workspace(&mut self, id: Uuid) -> Result<Resource> {
-		HomeScope::workspace(self, id).await
+	async fn source_thread(&mut self, id: Uuid) -> Result<Resource> {
+		HomeScope::thread(self, id).await
 	}
 	async fn source_task_resource(&mut self, task: &Task) -> Result<Resource> {
 		HomeScope::task_resource(self, task).await
@@ -89,6 +141,41 @@ impl SourceAuthorityScope for Scope {
 impl GrantScope for Scope {
 	fn home_address(&self) -> String {
 		self.access.node_reference().to_owned()
+	}
+	async fn registered_tool_request(
+		&mut self,
+		receiver: &str,
+	) -> Result<Option<FederationToolRequest>> {
+		let (Ok(receiver), Ok(home)) = (
+			NodeAddress::parse(receiver),
+			NodeAddress::parse(self.access.node_reference()),
+		) else {
+			return Ok(None);
+		};
+		crate::apps::identity::repositories::node_registrations::get(
+			self.access.tx.as_mut(),
+			&self.access.identity.tenant,
+			home.node.as_str(),
+			&receiver,
+		)
+		.await
+		.map(|registration| registration.map(|registration| registration.tool_request))
+		.map_err(Into::into)
+	}
+	async fn run_only_tool_request(&mut self, grant: Uuid) -> Result<ToolList> {
+		let stored: Option<Value> = crate::database::native::query_scalar(
+			&Query::select()
+				.expr(Expr::cust("COALESCE(tool_request_additions, '[]'::jsonb)"))
+				.from(Alias::new("authorization_remote_grants"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(grant)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **self.access.tx)
+		.await?;
+		Ok(match stored {
+			Some(value) => serde_json::from_value(value)?,
+			None => ToolList::default(),
+		})
 	}
 	fn replace_subjects(&mut self, subjects: Vec<String>) {
 		self.access.subjects = subjects;
@@ -129,21 +216,17 @@ impl GrantScope for Scope {
 			.map(|_| ())
 			.map_err(Into::into)
 	}
-	async fn require_non_subnode_workspace(&mut self, workspace: Uuid) -> Result<()> {
+	async fn is_subnode_thread(&mut self, thread: Uuid) -> Result<bool> {
 		use crate::apps::execution::models::subnodes::SubnodeRecord;
 		use reinhardt::db::orm::Model;
 		let records = SubnodeRecord::objects()
 			.filter(SubnodeRecord::field_tenant().eq(self.access.identity.tenant.clone()))
-			.filter(SubnodeRecord::field_workspace_id().eq(workspace))
+			.filter(SubnodeRecord::field_thread_id().eq(thread))
 			.all_with_executor(self.access.tx.native_mut())
 			.await
 			.map_err(reinhardt::core::exception::Error::from)
 			.map_err(crate::Error::from)?;
-		if records.is_empty() {
-			Ok(())
-		} else {
-			Err(aidash_application::Error::Forbidden)
-		}
+		Ok(!records.is_empty())
 	}
 	async fn live(&mut self, id: Uuid) -> Result<bool> {
 		crate::apps::execution::repositories::node_cancellations::require_grant_open(
@@ -152,6 +235,19 @@ impl GrantScope for Scope {
 		)
 		.await?;
 		live(&mut self.access, id).await.map_err(Into::into)
+	}
+	fn set_dependency_checks(
+		&mut self,
+		checks: Option<aidash_application::authorization::source::grants::DependencyChecks>,
+	) {
+		self.access.grant_dependency_checks = checks;
+	}
+	async fn release_probe(self) -> Result<()> {
+		(*self.access)
+			.into_native()?
+			.rollback()
+			.await
+			.map_err(Into::into)
 	}
 	async fn grant_reads_visible(&mut self, id: Uuid) -> Result<bool> {
 		self.access
@@ -177,10 +273,10 @@ impl GrantScope for Scope {
 		.await
 		.map_err(Into::into)
 	}
-	async fn event(&mut self, workspace: Uuid, kind: &str, data: Value) -> Result<()> {
+	async fn event(&mut self, thread: Uuid, kind: &str, data: Value) -> Result<()> {
 		self.runtime
 			.store
-			.event(&mut self.access.tx, Some(workspace), kind, data)
+			.event(&mut self.access.tx, Some(thread), kind, data)
 			.await
 			.map(|_| ())
 			.map_err(Into::into)
@@ -270,7 +366,7 @@ impl GrantScope for Scope {
 				let query_bind_1 = input.id;
 				let query_bind_2 = task.id;
 				let query_bind_3 = task.revision;
-				let query_bind_4 = task.workspace_id;
+				let query_bind_4 = task.thread_id;
 				let query_bind_5 = &input.node_id;
 				let query_bind_6 = &identity.tenant;
 				let query_bind_7 = identity.credential_id;
@@ -286,7 +382,7 @@ impl GrantScope for Scope {
 							reinhardt::query::Alias::new("id"),
 							reinhardt::query::Alias::new("task_id"),
 							reinhardt::query::Alias::new("task_revision"),
-							reinhardt::query::Alias::new("workspace_id"),
+							reinhardt::query::Alias::new("thread_id"),
 							reinhardt::query::Alias::new("node_id"),
 							reinhardt::query::Alias::new("tenant"),
 							reinhardt::query::Alias::new("credential_id"),
@@ -342,8 +438,8 @@ impl GrantScope for Scope {
 									"(CLOCK_TIMESTAMP() + MAKE_INTERVAL(secs => ?))".to_owned(),
 									vec![Expr::value(query_bind_11.to_owned()).into()]
 								))
-								// The Home Node issuing the grant is its Workspace's.
-								.expr(crate::database::scope::workspace_node(query_bind_4))
+								// The Home Node issuing the grant is its Thread's.
+								.expr(crate::database::scope::thread_node(query_bind_4))
 								.to_owned()
 						)
 						.to_owned()
@@ -429,6 +525,22 @@ impl GrantScope for Scope {
 #[async_trait]
 impl GrantRepository for Repository {
 	type Scope = Scope;
+	fn peer_cache(
+		&self,
+	) -> std::sync::Arc<aidash_application::authorization::source::grants::GrantPeerCache> {
+		self.runtime.store.grant_peer_cache.clone()
+	}
+	async fn check_dependency(
+		&self,
+		route: &aidash_domain::federation::route::Route,
+		input: &aidash_domain::federation::dependencies::Input,
+		remaining: std::time::Duration,
+	) -> aidash_application::ports::federation::dependencies::Check {
+		use aidash_application::ports::federation::dependencies::DependencyTransport as _;
+		crate::apps::federation::remote::services::wire::Wire::of(&self.runtime)
+			.check(route, input, remaining)
+			.await
+	}
 	fn source_node_id(&self) -> &str {
 		self.runtime.config.deployment.as_str()
 	}
@@ -451,6 +563,7 @@ impl GrantRepository for Repository {
 		Ok(Scope {
 			runtime: self.runtime.clone(),
 			access: Box::new(Access::begin(&self.runtime.store, &identity).await?),
+			chain: None,
 		})
 	}
 	async fn source_grant(&self, id: Uuid, node: &str) -> Result<Option<Grant>> {
@@ -556,7 +669,7 @@ pub(crate) async fn revoke_for_node_in(
 		store
 			.event_in_executor(
 				tx,
-				Some(grant.workspace_id),
+				Some(grant.thread_id),
 				"task.remote_grant_revoked",
 				serde_json::json!({"grant_id":id,"task_id":grant.task_id}),
 			)

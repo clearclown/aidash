@@ -19,15 +19,42 @@ ROUTE = re.compile(
 )
 NODE_PATH = "/api/tenants/{tenant}/nodes/{node}"
 REGISTRATION_KEYS = NODE_PATH + "/registration-keys"
-# Only reviewed dispatch metadata for the six source-defined additions.
+# Only reviewed dispatch metadata for source-defined additions.
 # These entries cannot include a route absent from the saved native inventory.
 ADDITIONS = {
+    ("GET", "/api/registry/{id}/{version}/reference-revocations"): ("registry-source-revocations", "registry/management"),
+    ("GET", "/api/tenants/{tenant}/invitation-approvals"): ("tenant-invitation-approvals", "tenant_administration"),
     ("POST", NODE_PATH + "/default"): ("tenant-node-default", "nodes"),
     ("POST", NODE_PATH + "/deletion"): ("tenant-node-deletion", "nodes"),
     ("POST", NODE_PATH + "/restore"): ("tenant-node-restore", "nodes"),
     ("POST", NODE_PATH + "/purge"): ("tenant-node-purge", "nodes"),
+    ("GET", "/api/threads"): ("thread-list", "workspaces/management"),
+    # Marketplace Duty templates (#1011 D4).
+    ("GET", "/api/duties/{id}/template"): ("duty-template-draft", "marketplace/duty_templates"),
+    ("POST", "/api/duties/{id}/template"): ("duty-template-publish", "marketplace/duty_templates"),
+    ("POST", "/api/marketplace/packages/{key}/duty"): ("marketplace-install-duty", "marketplace/duty_templates"),
+    ("POST", "/api/duties/{id}/template-update"): ("duty-template-update", "marketplace/duty_templates"),
+    ("GET", "/api/threads/{id}/executions"): ("thread-executions", "execution/management"),
+    # A named successor takes a Duty over (#991, ADR 0145).
+    ("POST", "/api/duties/{id}/take-over"): ("duty-take-over", "workspaces/duties"),
     ("GET", REGISTRATION_KEYS): ("tenant-registration-keys", "manual_keys"),
     ("POST", REGISTRATION_KEYS): ("tenant-registration-keys-change", "manual_keys"),
+    ("GET", "/api/authorization/{tenant}/catalog/requests/pending/count"): ("authorization-catalog-requests-pending-count", "policies"),
+    ("GET", "/api/tenants/{tenant}/approval-request-mail/mine"): ("catalog-mail-preference", "policies"),
+    ("POST", "/api/tenants/{tenant}/approval-request-mail/mine"): ("catalog-set-mail-preference", "policies"),
+    ("GET", "/api/tenants/{tenant}/memory-scope"): ("tenant-memory-scope", "memory_scope"),
+    ("PUT", "/api/tenants/{tenant}/memory-scope"): ("tenant-memory-scope-update", "memory_scope"),
+    ("GET", "/api/tenants/{tenant}/instructions"): ("tenant-instructions", "standing_instructions"),
+    ("PUT", "/api/tenants/{tenant}/instructions"): ("tenant-instructions-update", "standing_instructions"),
+    ("GET", NODE_PATH + "/instructions"): ("node-instructions", "standing_instructions"),
+    ("PUT", NODE_PATH + "/instructions"): ("node-instructions-update", "standing_instructions"),
+    ("GET", "/api/tenants/{tenant}/budgets"): ("budgets", "budgets"),
+    ("POST", "/api/tenants/{tenant}/budgets"): ("budgets-create", "budgets"),
+    ("PUT", "/api/tenants/{tenant}/budgets/{budget}"): ("budgets-update", "budgets"),
+    ("DELETE", "/api/tenants/{tenant}/budgets/{budget}"): ("budgets-delete", "budgets"),
+    ("GET", "/api/tenants/{tenant}/org-chart"): ("org-chart", "org_chart"),
+    ("POST", "/api/tenants/{tenant}/flows/{root_task}/stop"): ("flow-stop", "org_chart"),
+    ("POST", "/federation/v0.1/scoped/duty-events"): ("duty-node-event", "duty_events"),
 }
 # An existing method/path whose stale catalog spelling predates both normal
 # native exports. This migration is exact; arbitrary name drift still fails.
@@ -184,7 +211,7 @@ def project(showurls, document, reviewed):
             if addition is None or native_name != addition[0]:
                 raise ValueError(f"unannotated native route: {method} {path}")
             name, module = addition
-            prior = {"name": name, "source": f"server/src/apps/identity/views/{module}.rs"}
+            prior = {"name": name, "source": (f"server/src/apps/{module.rsplit('/', 1)[0]}/views/{module.rsplit('/', 1)[1]}.rs" if '/' in module else f"server/src/apps/identity/views/{module}.rs")}
             if identity not in public:
                 raise ValueError(f"new typed operation missing from native OpenAPI: {identity}")
         name = prior["name"]

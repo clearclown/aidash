@@ -17,6 +17,7 @@ import {
 import { createServer } from "node:http";
 import { KeylessFixture, serveKeyless } from "./keyless-ports";
 import { randomUUID } from "node:crypto";
+import { nativeUserData } from "./native-request";
 
 async function createGenerationScenario(
   page: Page,
@@ -47,7 +48,10 @@ async function createGenerationScenario(
       return;
     }
     semanticContexts.push(
-      JSON.parse(input.messages[1].content).current.semantic_memory.workspace,
+      nativeUserData(input.messages).find(
+        (entry) =>
+          entry.source === "step" && entry.provenance.scope === "request",
+      )?.content.semantic_memory?.thread,
     );
     res.end(
       JSON.stringify({
@@ -140,7 +144,7 @@ async function createGenerationScenario(
         name: { en: "Generation fixture model", ja: "生成確認モデル" },
         description: { en: "Local generation fixture" },
         config: {
-          provider: "openrouter",
+          provider: "openai_compatible",
           model_id: "fixture",
           endpoint: `${providerOrigin}/v1`,
           context_window: 128000,
@@ -155,48 +159,6 @@ async function createGenerationScenario(
       `/api/authorization/${tenant}/catalog`,
       {
         entry: { id, version: "1.0.0" },
-        expected_revision: 0,
-        enabled: true,
-        node: node.name,
-      },
-      credential.token,
-    );
-    const decider = `${id}-jev`;
-    await api(
-      "/api/registry",
-      {
-        id: decider,
-        version: "1.0.0",
-        kind: "decider",
-        name: { en: "Approved compaction", ja: "承認済み圧縮" },
-        description: {
-          en: "Approved Jev release (never called: contexts fit)",
-        },
-        config: {
-          hook: "compaction",
-          answer_type: "noul",
-          description: "Keep the history the task still needs",
-          provider_credential: "openrouter",
-          routes: [
-            {
-              provider_contract: "typesafe.jev/1",
-              model: "typesafe/jev-1.14",
-              threshold: "3fe0000000000000",
-            },
-          ],
-          builder: "aidash.compaction/3",
-          option_source: "history_event/1",
-          rule: "compaction.keep/1",
-          mode: "enforce",
-          max_calls_per_run: 20,
-        },
-      },
-      credential.token,
-    );
-    await api(
-      `/api/authorization/${tenant}/catalog`,
-      {
-        entry: { id: decider, version: "1.0.0" },
         expected_revision: 0,
         enabled: true,
         node: node.name,
@@ -229,7 +191,7 @@ async function createGenerationScenario(
       credential.token,
     );
     const embeddingConfig = {
-      provider: "openai",
+      provider: "openai_compatible",
       endpoint: `${providerOrigin}/v1`,
       model: "fixture-embedding",
       model_version: "v1",
@@ -261,12 +223,12 @@ async function createGenerationScenario(
     const navigate = async (label: string) => {
       if (label === "タスク") {
         await page.goto(
-          `/collaboration?channel=${encodeURIComponent(workspace.id)}`,
+          `/collaboration?channel=${encodeURIComponent(thread.id)}`,
         );
         await page
           .getByRole("button", { name: "タスクと成果物", exact: true })
           .click();
-      } else if (label === "ワークスペース") {
+      } else if (label === "スレッド") {
         await page.goto("/collaboration");
       } else {
         await page.goto(
@@ -284,7 +246,7 @@ async function createGenerationScenario(
       .selectOption("embedding");
     await registryDialog
       .locator('[name="embedding_provider"]')
-      .selectOption("openai");
+      .selectOption("openai_compatible");
     await expect(registryDialog.getByLabel("エンティティID")).toHaveCount(0);
     await registryDialog.getByLabel("名前").fill("Approved embedding");
     await registryDialog.getByLabel("説明").fill("Local semantic provider");
@@ -317,6 +279,10 @@ async function createGenerationScenario(
     });
     await registryDialog
       .getByRole("button", { name: "エンティティを登録", exact: true })
+      .click();
+    await expect(registryDialog).toContainText("no earlier carrying approval");
+    await registryDialog
+      .getByRole("button", { name: "閉じる", exact: true })
       .click();
     await expect(registryDialog).toHaveCount(0);
     await page.unroute("**/api/registry");
@@ -372,13 +338,6 @@ async function createGenerationScenario(
       .getByLabel("権限属性（JSON）", { exact: true })
       .fill('{"team":"research"}');
     await dialog
-      .getByLabel("圧縮 Decider", { exact: true })
-      .selectOption(`${decider}@1.0.0`);
-    await dialog
-      .getByLabel("Agentごとの圧縮呼び出し上限", { exact: true })
-      .fill("2");
-    await dialog.getByLabel("圧縮呼び出しの総予算", { exact: true }).fill("8");
-    await dialog
       .getByLabel("埋め込みプロバイダー", { exact: true })
       .selectOption(`${embedder}@1.0.0`);
     await dialog
@@ -387,6 +346,14 @@ async function createGenerationScenario(
     await dialog
       .getByLabel("埋め込み呼び出しの総予算", { exact: true })
       .fill("8");
+    // Token limits are optional since #1012 (decision 41); this policy keeps
+    // them so the request shows its per-agent limit and allocation.
+    await dialog
+      .getByLabel("合計トークン予算", { exact: true })
+      .fill("1000000");
+    await dialog
+      .getByLabel("Agentごとのトークン上限", { exact: true })
+      .fill("200000");
     await expect(dialog.getByLabel("実行前に承認を必要とする")).toBeChecked();
     await dialog.getByRole("button", { name: "保存", exact: true }).click();
     await expect(dialog).toHaveCount(0);
@@ -396,12 +363,6 @@ async function createGenerationScenario(
     await page
       .getByRole("button", { name: "ポリシーを編集", exact: true })
       .click();
-    await expect(
-      dialog.getByLabel("圧縮 Decider", { exact: true }),
-    ).toHaveValue(`${decider}@1.0.0`);
-    await expect(
-      dialog.getByLabel("Agentごとの圧縮呼び出し上限", { exact: true }),
-    ).toHaveValue("2");
     await dialog.getByLabel("最大同時Agent数", { exact: true }).fill("2");
     await expect(
       dialog.getByLabel("埋め込みプロバイダー", { exact: true }),
@@ -411,23 +372,19 @@ async function createGenerationScenario(
     ).toHaveValue("2");
     await dialog.getByRole("button", { name: "保存", exact: true }).click();
     await expect(dialog).toHaveCount(0);
-    await navigate("ワークスペース");
+    await navigate("スレッド");
     await page.getByRole("button", { name: "設定", exact: true }).click();
     await page
       .getByRole("button", { name: "準備用チャンネル", exact: true })
       .click();
+    // A prepared channel is a Thread with a title alone (#1008).
     await dialog.getByLabel("タイトル", { exact: true }).fill(id);
-    await dialog
-      .getByLabel("ゴール", { exact: true })
-      .fill("Complete work with a missing specialist");
     await dialog.getByRole("button", { name: "作成", exact: true }).click();
     // The dialog closes once the refreshed state lists the new channel (#404).
     await expect(dialog).toHaveCount(0, { timeout: 30000 });
-    const { workspaces } = await api("/api/state", undefined, credential.token);
-    const workspace = workspaces.find(
-      (item: { title: string }) => item.title === id,
-    );
-    semanticRoot = `/api/workspaces/${workspace.id}/semantic`;
+    const { threads } = await api("/api/state", undefined, credential.token);
+    const thread = threads.find((item: { title: string }) => item.title === id);
+    semanticRoot = `/api/threads/${thread.id}/semantic`;
     semanticIndex = await api(
       `${semanticRoot}/index`,
       {
@@ -462,8 +419,8 @@ async function createGenerationScenario(
     await expect
       .poll(
         async () =>
-          (await api(`${semanticRoot}/entries`, undefined, credential.token))[0]
-            .state,
+          (await api(`${semanticRoot}/entries`, undefined, credential.token))
+            .entries[0]?.state,
       )
       .toBe("READY");
     const assign = async (title: string) => {
@@ -472,7 +429,7 @@ async function createGenerationScenario(
         .getByRole("button", { name: "タスクを追加", exact: true })
         .click();
       await dialog
-        .getByLabel("ワークスペース", { exact: true })
+        .getByLabel("スレッド", { exact: true })
         .selectOption({ label: id });
       await dialog.getByLabel("タイトル", { exact: true }).fill(title);
       await dialog
@@ -531,8 +488,6 @@ async function createGenerationScenario(
       await dialog
         .getByLabel("判断の理由", { exact: true })
         .fill("定義と上限を確認済み");
-      await expect(dialog).toContainText("承認済み圧縮 · 1.0.0");
-      await expect(dialog).toContainText("圧縮呼び出し消費数 / 上限");
       await expect(dialog).toContainText("Approved embedding · 1.0.0");
       await expect(dialog).toContainText("埋め込み試行数");
       await page.screenshot({

@@ -11,7 +11,7 @@ use serde_json::json;
 
 use uuid::Uuid;
 
-/// The lease of a Subject. Workspaces are Tenant content: a Deployment
+/// The lease of a Subject. Threads are Tenant content: a Deployment
 /// Administrator holds none (#484).
 pub(crate) struct Lease(Box<Access>);
 
@@ -19,42 +19,38 @@ impl Lease {
 	pub(crate) fn from_access(access: Access) -> Self {
 		Self(Box::new(access))
 	}
-	pub async fn begin(store: &Store, actor: Actor, workspace: Uuid, action: &str) -> Result<Self> {
-		Self::begin_with_workspace_read(store, actor, workspace, action, true).await
+	pub async fn begin(store: &Store, actor: Actor, thread: Uuid, action: &str) -> Result<Self> {
+		Self::begin_with_thread_read(store, actor, thread, action, true).await
 	}
 
-	pub async fn begin_message_create(
-		store: &Store,
-		actor: Actor,
-		workspace: Uuid,
-	) -> Result<Self> {
-		Self::begin_with_workspace_read(store, actor, workspace, "message.create", false).await
+	pub async fn begin_message_create(store: &Store, actor: Actor, thread: Uuid) -> Result<Self> {
+		Self::begin_with_thread_read(store, actor, thread, "message.create", false).await
 	}
 
-	async fn begin_with_workspace_read(
+	async fn begin_with_thread_read(
 		store: &Store,
 		actor: Actor,
-		workspace: Uuid,
+		thread: Uuid,
 		action: &str,
-		require_workspace_read: bool,
+		require_thread_read: bool,
 	) -> Result<Self> {
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
 		let mut access = Access::begin(store, &identity).await?;
 		let result = async {
-			let resource = access.workspace(workspace).await?;
-			if require_workspace_read || action == "workspace.read" {
-				access.require(&resource, "workspace.read").await?;
+			let resource = access.thread(thread).await?;
+			if require_thread_read || action == "thread.read" {
+				access.require(&resource, "thread.read").await?;
 			}
-			if action != "workspace.read" {
+			if action != "thread.read" {
 				access.require(&resource, action).await?;
 			}
 			Ok(())
 		}
 		.await;
 		if let Err(error) = result {
-			let error = if action == "workspace.read" && matches!(error, Error::Forbidden) {
+			let error = if action == "thread.read" && matches!(error, Error::Forbidden) {
 				Error::NotFound("channel unavailable".into())
 			} else {
 				error
@@ -72,6 +68,11 @@ impl Lease {
 		&mut self.0
 	}
 
+	/// The Node the check in progress gave up on, if any (#770).
+	pub fn row_silence(&self) -> Option<String> {
+		self.0.row_silence()
+	}
+
 	pub fn sender(&self) -> String {
 		self.0.identity.subject.clone()
 	}
@@ -86,20 +87,21 @@ impl Lease {
 		self.0.message_visible(message).await
 	}
 
-	pub async fn message(&mut self, workspace: Uuid, id: Uuid) -> Result<Message> {
+	pub async fn message(&mut self, thread: Uuid, id: Uuid) -> Result<Message> {
 		let message: Option<Message> = {
-			let query_bind_1 = workspace;
+			let query_bind_1 = thread;
 			let query_bind_2 = id;
 			aidash_server::database::query_as(
 				&Query::select()
 					.column(ColumnRef::Asterisk)
 					.from(Alias::new("messages"))
 					.and_where(
-						reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("workspace_id")))
-							.eq(reinhardt::query::SimpleExpr::CustomWithExpr(
+						reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("thread_id"))).eq(
+							reinhardt::query::SimpleExpr::CustomWithExpr(
 								"(?)".to_owned(),
 								vec![Expr::value(query_bind_1.to_owned()).into()],
-							)),
+							),
+						),
 					)
 					.and_where(
 						reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
@@ -114,9 +116,26 @@ impl Lease {
 			.fetch_optional(&mut **self.tx())
 			.await?
 		};
-		match message {
-			Some(message) if self.visible(&message).await? => Ok(message),
-			_ => Err(Error::NotFound("message unavailable".into())),
+		let Some(message) = message else {
+			return Err(Error::NotFound("message unavailable".into()));
+		};
+		self.0.begin_row();
+		// A message asked for by id is a read of one thing, even inside a list:
+		// it always asks the Node (#770).
+		let lists = std::mem::replace(&mut self.0.lists, false);
+		let visible = self.visible(&message).await;
+		self.0.lists = lists;
+		if visible? {
+			return Ok(message);
+		}
+		// A message that cannot be confirmed is not one that is not there: a
+		// person who asks for this one is told which Node to wait for (#770).
+		match self.0.take_row_silence() {
+			Some(node) => Err(Error::NodeUnreachable {
+				node,
+				after_effect: false,
+			}),
+			None => Err(Error::NotFound("message unavailable".into())),
 		}
 	}
 

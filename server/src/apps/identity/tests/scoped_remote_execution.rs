@@ -4,12 +4,14 @@ use common::upstream_fixtures;
 use futures_util::{FutureExt, future::BoxFuture};
 use reinhardt::ServerRouter as Router;
 use upstream_fixtures::reply;
-#[path = "../../execution/tests/support/legacy.rs"]
+#[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 #[path = "scoped_remote_execution/connections.rs"]
 mod connections;
 #[path = "scoped_remote_execution/native_memory.rs"]
 mod native_memory;
+#[path = "scoped_remote_execution/receiver_material.rs"]
+mod receiver_material;
 #[path = "../../execution/tests/support/sender_schedule.rs"]
 mod sender_schedule;
 #[path = "../../execution/tests/support/tenant_openrouter.rs"]
@@ -63,7 +65,7 @@ async fn seed_fixture_blob(f: &Federation, file: Uuid) -> String {
 }
 
 /// The address of `f`'s default Node of the fixture Tenant, where its Runs
-/// execute and its Workspaces live.
+/// execute and its Threads live.
 fn node_of(f: &Federation) -> String {
 	aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme").to_string()
 }
@@ -75,13 +77,11 @@ struct ModelScript {
 	entered: Arc<Notify>,
 	release: Arc<Notify>,
 	reservations: Arc<Mutex<Option<ReservationCheck>>>,
-	compactions: Arc<Mutex<Vec<Value>>>,
-	compaction_status: Arc<AtomicUsize>,
-	compaction_reservations: Arc<Mutex<Option<ReservationCheck>>>,
 	force_memory_mutate: Arc<AtomicBool>,
 	selected_attachment: Arc<Mutex<Option<String>>>,
 	/// Tool-call responses after the first, for Runs that need several inferences.
 	extra_tool_rounds: Arc<AtomicUsize>,
+	material_calls: Arc<Mutex<std::collections::VecDeque<(String, Value)>>>,
 }
 
 #[derive(Clone)]
@@ -174,7 +174,6 @@ struct Pair {
 	generation: Option<(Value, Value)>,
 	_memory_recovery_directories: Vec<Arc<tempfile::TempDir>>,
 	tenant_embedding: Option<tenant_openrouter::TenantOpenRouter>,
-	receiver_openrouter: tenant_openrouter::TenantOpenRouter,
 }
 struct SemanticFixture {
 	requests: Arc<Mutex<Vec<Value>>>,
@@ -222,7 +221,7 @@ impl Pair {
 			federation: self.b.clone(),
 		};
 		// One step can include many separately bounded peer/provider calls: a
-		// single Remote Ordered `worker_once` served 20-59 peer responses in
+		// single remote semantic retrieval `worker_once` served 20-59 peer responses in
 		// 8-36s on a loaded host, and coverage instrumentation on hosted
 		// runners stretches that past any fixed wall-clock bound. Bound the
 		// step by served work instead, as `ScopedWorkerProcess::until` does,
@@ -340,8 +339,9 @@ async fn reconnect(f: &mut Federation, notify: Arc<Notify>) {
 		.unwrap();
 	let mut store = aidash_server::store::Store::from_pool(pool, f.config.deployment.clone())
 		.await
-		.unwrap();
-	// A restarted node keeps its Deployment's egress and permitted Keyless origins.
+		.unwrap()
+		.with_cache_salt(f.store.cache_salt.clone());
+	// A restarted Node keeps its Deployment's network and Cache Salt configuration.
 	store.egress = f.store.egress.clone();
 	store.keyless = f.store.keyless.clone();
 	f.registry = aidash_server::registry::Registry::new(store.pool.clone(), &f.config.deployment)
@@ -364,16 +364,16 @@ mod scoped_pair_composition {
 		#[default(false)] semantic: bool,
 		#[default(false)] generated: bool,
 		#[default(false)] approval: bool,
-		#[default(false)] decider: bool,
 		#[default(false)] native: bool,
 		#[default((false, false, 32))] large_native: (bool, bool, usize),
-		#[default(false)] ordered: bool,
+		#[default(false)] retrieval: bool,
 		#[default(false)] tenant_embedding: bool,
 		#[default(false)] media: bool,
 		#[default(true)] activate: bool,
+		#[default(false)] files: bool,
 		#[future(awt)]
 		#[from(scoped_infrastructure)]
-		#[with(native, ordered)]
+		#[with(native)]
 		infrastructure: ScopedInfrastructure,
 	) -> Pair {
 		let ScopedInfrastructure {
@@ -399,7 +399,7 @@ mod scoped_pair_composition {
 		let source = _aa;
 		let receiver = _ba;
 		let (mut a, au, aschema) = source.runtime.parts();
-		let (mut b, bu, bschema) = receiver.runtime.parts();
+		let (b, bu, bschema) = receiver.runtime.parts();
 		let owners = vec![source.runtime, receiver.runtime];
 		let aa = source.application;
 		// The Home performs required-Home embeddings with its Tenant's Provider
@@ -410,10 +410,6 @@ mod scoped_pair_composition {
 			embedding
 		});
 		let ba = receiver.application;
-		// The receiver's approved compaction Decider calls Jev with its Tenant's OpenRouter
-		// Provider Credential (ADR 0041); the fake issuer routes to the model fixture.
-		let receiver_openrouter = tenant_openrouter::install(&mut b);
-		ba.context.set_singleton(b.clone());
 		let memory_recovery_directories = if native {
 			vec![source_directory, receiver_directory]
 		} else {
@@ -424,38 +420,17 @@ mod scoped_pair_composition {
 		let endpoint = model_server.url.clone();
 		let (mut source_policy, token, mut task) =
 			common::bootstrap_with_context(&a, &aa, &endpoint, semantic).await;
-		let (receiver_policy, receiver_token, _) =
-			common::bootstrap_with_context(&b, &ba, &endpoint, semantic).await;
+		let (receiver_policy, _receiver_token, _) = if files {
+			common::bootstrap_with_area(&b, &ba, &endpoint).await
+		} else {
+			common::bootstrap_with_context(&b, &ba, &endpoint, semantic).await
+		};
 		// Work from another Deployment runs under the strictest Data Protection
 		// Level, which no Tenant Keyless endpoint meets (ADR 0104), so each
 		// Deployment runs the model fixture itself.
 		for f in [&a, &b] {
 			f.store.keyless.declare_hosted_origin_of(&endpoint).unwrap();
 		}
-		receiver_openrouter.connect("acme").await;
-		*receiver_openrouter.endpoint.lock().unwrap() = endpoint.clone();
-		let decider_definition = json!({"id":"remote-decider","version":"1.0.0","kind":"decider","name":{"en":"Approved remote Decider"},"description":{"en":"Local fixture"},"config":{"hook":"compaction","answer_type":"noul","description":"Keep needed history","provider_credential":"openrouter","routes":[{"provider_contract":"typesafe.jev/1","model":"typesafe/jev-1.13","threshold":"3fe0000000000000","state_budget":{"default_request_bytes":32000,"default_state_bytes":24000,"long_context_request_bytes":400000,"long_context_state_bytes":380000,"input_stages":[null,200,60]}}],"builder":"aidash.compaction/3","option_source":"history_event/1","rule":"compaction.keep/1","mode":"enforce","max_calls_per_run":20}});
-		let (status, body) = request(
-			&ba,
-			&receiver_token,
-			"POST",
-			"/api/registry",
-			decider_definition,
-		)
-		.await;
-		assert_eq!(status, 200, "{body}");
-		assert_eq!(
-			request(
-				&ba,
-				&receiver_token,
-				"POST",
-				"/api/authorization/acme/catalog",
-				json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"remote-decider","version":"1.0.0"},"expected_revision":0,"enabled":true})
-			)
-			.await
-			.0,
-			200
-		);
 		source_policy["subjects"]
 			[aidash_domain::agent_subject(&node_of(&b), "research", "1.0.0")] =
 			json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
@@ -484,17 +459,12 @@ mod scoped_pair_composition {
 		let servers = vec![_aserver, _bserver];
 		let mut providers = vec![model_server];
 		let semantic = if semantic {
-			let workspace = a
-				.store
-				.task(&TEST_FIXTURE, task)
-				.await
-				.unwrap()
-				.workspace_id;
+			let thread = a.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
 			let (fixture, server) = configure_semantic(
 				&a,
 				&aa,
 				&token,
-				workspace,
+				thread,
 				&node_of(&b),
 				(native, large_native_journal),
 				embedding_provider.await,
@@ -508,19 +478,14 @@ mod scoped_pair_composition {
 		};
 		let native = if native {
 			assert!(semantic.is_some());
-			let workspace = a
-				.store
-				.task(&TEST_FIXTURE, task)
-				.await
-				.unwrap()
-				.workspace_id;
+			let thread = a.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
 			let data = native_remote_fixture(
 				&a,
 				&b,
 				&aa,
 				&ba,
 				&token,
-				workspace,
+				thread,
 				(
 					large_native_graph,
 					large_native_journal,
@@ -552,8 +517,8 @@ mod scoped_pair_composition {
 		} else {
 			None
 		};
-		if ordered {
-			ordered_receiver_agent(
+		if retrieval {
+			retrieval_receiver_agent(
 				&a,
 				&b,
 				&aa,
@@ -571,7 +536,7 @@ mod scoped_pair_composition {
 			media_receiver_agent(&a, &b, &aa, &ba, &mut source_policy).await;
 		}
 		let agent = generation.as_ref().map_or_else(
-			|| json!({"id":if media { "research-media" } else if ordered { "research-ordered" } else if native.is_some() { "research-native" } else { "research" },"version":"1.0.0"}),
+			|| json!({"id":if media { "research-media" } else if retrieval { "research-retrieval" } else if native.is_some() { "research-native" } else { "research" },"version":"1.0.0"}),
 			|(_, prepared)| prepared["agent"].clone(),
 		);
 		let grant = Uuid::new_v4();
@@ -583,9 +548,6 @@ mod scoped_pair_composition {
 		if let Some(native) = &native {
 			mode["native"] = native["selection"].clone();
 		}
-		if decider {
-			mode["decider"] = json!({"id":"remote-decider","version":"1.0.0"});
-		}
 		let admission = if approval {
 			Uuid::nil()
 		} else {
@@ -594,7 +556,7 @@ mod scoped_pair_composition {
 				&token,
 				"POST",
 				&format!("/api/tasks/{task}/remote-grants"),
-				json!({"id":grant,"node_id":node_of(&b),"agent":agent,"ttl_seconds":if large_native_journal || ordered {3600} else {300},"semantic":mode}),
+				json!({"id":grant,"node_id":node_of(&b),"agent":agent,"ttl_seconds":if large_native_journal || retrieval {3600} else {300},"semantic":mode}),
 			)
 			.await;
 			assert_eq!(status, 200, "{prepared}");
@@ -652,26 +614,207 @@ mod scoped_pair_composition {
 			generation,
 			_memory_recovery_directories: memory_recovery_directories,
 			tenant_embedding,
-			receiver_openrouter,
 		}
 	}
 }
 use scoped_pair_composition::scoped_pair;
+
+/// A second admission for the same receiving Area waits without starting a
+/// Stint. Its Home sees one queue event and keeps renewing the live grant.
+#[rstest::rstest]
+#[tokio::test]
+async fn remote_run_waits_for_its_receiving_area(
+	#[with(false, false, false, false, (false, false, 32), false, false, false, true, true)]
+	#[future(awt)]
+	scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.step().await;
+	assert_eq!(p.run().await.phase().as_str(), "THINKING");
+	let lease = Uuid::new_v4();
+	let first = p.b.store.lease_run(lease, 180).await.unwrap().unwrap();
+	assert_eq!(first.id, p.admission);
+
+	let (status, task) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/threads/{}/tasks", first.thread_id),
+		json!({"title":"Follow-up research","description":"Use the same receiving Area"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{task}");
+	let task: Uuid = serde_json::from_value(task["id"].clone()).unwrap();
+	let grant = Uuid::new_v4();
+	let (status, prepared) = request(
+		&p.aa, &p.token, "POST", &format!("/api/tasks/{task}/remote-grants"),
+		json!({"id":grant,"node_id":node_of(&p.b),"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300,"semantic":{"mode":"disabled"}}),
+	).await;
+	assert_eq!(status, 200, "{prepared}");
+	let (status, activation) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/tasks/{task}/remote-grants/{grant}/activate"),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{activation}");
+	let second: Uuid = serde_json::from_value(activation["admission_id"].clone()).unwrap();
+	let worker = Harness {
+		federation: p.b.clone(),
+	};
+	assert!(worker.worker_once().await.unwrap());
+	let queued = p.b.store.run(&TEST_FIXTURE, second).await.unwrap();
+	assert_eq!(queued.error.as_deref(), Some("execution.queued"));
+	assert_eq!(queued.phase().as_str(), "READY");
+	assert!(queued.lease_owner.is_none());
+	assert!(queued.recovery.retry.is_none());
+	let stints = Query::select()
+		.expr(Expr::cust("COUNT(*)"))
+		.from(Alias::new("stints"))
+		.and_where(Expr::col("run_id").eq(Expr::value(second)))
+		.to_string(PostgresQueryBuilder);
+	let stint_count = async || -> i64 {
+		sqlx::query_scalar(&stints)
+			.fetch_one(p.b.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	};
+	assert_eq!(stint_count().await, 0);
+	assert!(
+		p.requests.lock().await.is_empty(),
+		"no provider work while queued"
+	);
+	for _ in 0..2 {
+		assert!(
+			!worker.worker_once().await.unwrap(),
+			"the Area head still holds its turn"
+		);
+	}
+
+	let events = async || {
+		p.a.store
+			.events(&TEST_FIXTURE, 0, Some(first.thread_id), 1000)
+			.await
+			.unwrap()
+			.into_iter()
+			.filter(|event| event.kind == "remote_run.queued")
+			.collect::<Vec<_>>()
+	};
+	let notices = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+		loop {
+			let notices = events().await;
+			if !notices.is_empty() {
+				return notices;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the Home records its queue notice");
+	assert_eq!(notices.len(), 1);
+	assert_eq!(notices[0].data["task_id"], json!(task));
+	assert_eq!(notices[0].data["remote_run_id"], json!(second));
+	assert_eq!(notices[0].data["runs_ahead"], 1);
+	assert!(
+		serde_json::from_value::<chrono::DateTime<chrono::Utc>>(
+			notices[0].data["queued_at"].clone()
+		)
+		.is_ok()
+	);
+	assert!(
+		!p.a.store
+			.task(&TEST_FIXTURE, task)
+			.await
+			.unwrap()
+			.status
+			.is_terminal()
+	);
+	let due = chrono::Utc::now() + chrono::Duration::minutes(10);
+	let expiry = Query::update()
+		.table(Alias::new("authorization_remote_grants"))
+		.value(Alias::new("expires_at"), due)
+		.and_where(Expr::col("id").eq(Expr::value(grant)))
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&expiry)
+		.execute(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let renewal = aidash_server::apps::identity::services::remote_renewal::sweep(&p.a)
+		.await
+		.unwrap();
+	let expiry = Query::select()
+		.column(Alias::new("expires_at"))
+		.from(Alias::new("authorization_remote_grants"))
+		.and_where(Expr::col("id").eq(Expr::value(grant)))
+		.to_string(PostgresQueryBuilder);
+	let renewed: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(&expiry)
+		.fetch_one(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert!(renewed > due + chrono::Duration::minutes(30), "{renewal:?}");
+
+	p.b.store
+		.release_lease(&TEST_FIXTURE, first.id, lease)
+		.await
+		.unwrap();
+	for _ in 0..10 {
+		if p.run().await.phase().is_terminal() {
+			break;
+		}
+		p.step().await;
+	}
+	assert_eq!(p.run().await.phase().as_str(), "COMPLETED");
+	for _ in 0..2 {
+		if worker.worker_once().await.unwrap() {
+			break;
+		}
+	}
+	let started = p.b.store.run(&TEST_FIXTURE, second).await.unwrap();
+	assert_eq!(started.phase().as_str(), "THINKING", "{:?}", started.error);
+	assert!(started.error.is_none());
+	assert_eq!(stint_count().await, 1);
+	assert_eq!(
+		p.a.store
+			.task(&TEST_FIXTURE, task)
+			.await
+			.unwrap()
+			.status
+			.as_str(),
+		"RUNNING"
+	);
+	assert_eq!(events().await.len(), 1);
+	p.close().await;
+}
+
+/// The first tool result in a Run's history. Run-start memory recall (#852)
+/// may record a history entry before it.
+fn first_result(context: &Value) -> &Value {
+	context["history"]
+		.as_array()
+		.and_then(|history| {
+			history
+				.iter()
+				.find(|entry| entry["event"].get("result").is_some())
+		})
+		.map_or(&Value::Null, |entry| entry)
+}
 
 #[rstest::rstest]
 #[tokio::test]
 async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] scoped_pair: Pair) {
 	use base64::Engine as _;
 	let p = scoped_pair;
-	let workspace =
+	let thread =
 		p.a.store
 			.task(&TEST_FIXTURE, p.task)
 			.await
 			.unwrap()
-			.workspace_id;
+			.thread_id;
 	let bytes = include_bytes!("../../execution/tests/support/media/pixel.png");
 	let path = format!(
-		"/api/workspaces/{workspace}/attachments?filename=sample.png&media_type=image%2Fpng&idempotency_key={}",
+		"/api/threads/{thread}/attachments?filename=sample.png&media_type=image%2Fpng&idempotency_key={}",
 		Uuid::new_v4()
 	);
 	let authorization = format!("Bearer {}", p.token);
@@ -686,7 +829,7 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 			.unwrap();
 	assert_eq!(response.status_code(), 200);
 	let attachment = response.json_value().unwrap();
-	let (status, message) = request(&p.aa, &p.token, "POST", &format!("/api/workspaces/{workspace}/thread-messages"), json!({"content":"remote image", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
+	let (status, message) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/channel-messages"), json!({"content":"remote image", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
 	assert_eq!(status, 200, "{message}");
 	let home = Home::new(p.b.clone(), p.run().await);
 	let observation = home.observation(0, 20).await.unwrap();
@@ -718,42 +861,49 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 		scope: aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
 		run: text_run,
 	};
+	// #622 decision 6: a model that cannot read images receives the Image
+	// Description, file name and message text instead of the image, with no
+	// selection and without fetching the attachment bytes from Home.
+	let described = |read: &Value| {
+		assert_eq!(read["status"], "completed", "{read}");
+		assert_eq!(read["metadata"]["filename"], "sample.png", "{read}");
+		assert_eq!(
+			read["described_instead"]["reason"], "this model cannot read images",
+			"{read}"
+		);
+		assert_eq!(
+			read["described_instead"]["message_text"], "remote image",
+			"{read}"
+		);
+		assert!(read["described_instead"]["description"].is_null(), "{read}");
+		assert!(read.get("selection").is_none(), "{read}");
+	};
 	let before = p.peers.attachment_fetches.load(Ordering::Acquire);
-	let error = aidash_server::tool::builtins()["workspace_read"]
+	let read = aidash_server::tool::builtins()["workspace_read"]
 		.invoke(
 			&ctx,
 			json!({"kind":"attachment","id":attachment["id"],"representation":"model_input"}),
 			"text-only",
 		)
 		.await
-		.unwrap_err();
-	assert!(
-		error
-			.to_string()
-			.contains("cannot read image/png through any current route"),
-		"{error}"
-	);
+		.unwrap();
+	described(&read);
 	assert_eq!(
 		p.peers.attachment_fetches.load(Ordering::Acquire),
 		before,
-		"unsupported media must not fetch attachment bytes from Home"
+		"a described image must not fetch attachment bytes from Home"
 	);
 	let mut without_observation = ctx.clone();
 	without_observation.run.context.history.clear();
-	let error = aidash_server::tool::builtins()["workspace_read"]
+	let read = aidash_server::tool::builtins()["workspace_read"]
 		.invoke(
 			&without_observation,
 			json!({"kind":"attachment","id":attachment["id"],"representation":"model_input"}),
 			"text-only-no-observation",
 		)
 		.await
-		.unwrap_err();
-	assert!(
-		error
-			.to_string()
-			.contains("cannot read image/png through any current route"),
-		"{error}"
-	);
+		.unwrap();
+	described(&read);
 	assert_eq!(p.peers.attachment_fetches.load(Ordering::Acquire), before);
 	let credential = common::issued_credential(&p.a.store, "acme", "alice").await;
 	let mapping = json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"source_node":node_of(&p.b),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0});
@@ -772,7 +922,7 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 		.expr(Expr::cust("COUNT(*)"))
 		.from(Alias::new("authorization_remote_grant_reads"))
 		.and_where(Expr::col("grant_id").eq(Expr::value(p.grant)))
-		.and_where(Expr::col("workspace_id").eq(Expr::value(workspace)))
+		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 		.and_where(Expr::col("resource_kind").eq("attachment"))
 		.and_where(Expr::col("resource_id").eq(Expr::value(attachment_id)))
 		.to_string(PostgresQueryBuilder);
@@ -885,20 +1035,20 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 	#[case] revoke: bool,
 	#[future(awt)]
 	// Select the media Agent and activate its admission.
-	#[with(false, false, false, false, false, (false, false, 32), false, false, true, true)]
+	#[with(false, false, false, false, (false, false, 32), false, false, true, true)]
 	scoped_pair: Pair,
 ) {
 	use base64::Engine as _;
 	let p = scoped_pair;
-	let workspace =
+	let thread =
 		p.a.store
 			.task(&TEST_FIXTURE, p.task)
 			.await
 			.unwrap()
-			.workspace_id;
+			.thread_id;
 	let bytes = include_bytes!("../../execution/tests/support/media/pixel.png");
 	let path = format!(
-		"/api/workspaces/{workspace}/attachments?filename=sample.png&media_type=image%2Fpng&idempotency_key={}",
+		"/api/threads/{thread}/attachments?filename=sample.png&media_type=image%2Fpng&idempotency_key={}",
 		Uuid::new_v4()
 	);
 	let authorization = format!("Bearer {}", p.token);
@@ -913,7 +1063,7 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 			.unwrap();
 	assert_eq!(response.status_code(), 200);
 	let attachment = response.json_value().unwrap();
-	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/workspaces/{workspace}/thread-messages"), json!({"content":"inspect this", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
+	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/channel-messages"), json!({"content":"inspect this", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
 	assert_eq!(status, 200, "{body}");
 	let credential = common::issued_credential(&p.a.store, "acme", "alice").await;
 	assert_eq!(common::set_peer_mapping(&p.a, "acme", "alice", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"source_node":node_of(&p.b),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0})).await.0, 200);
@@ -1060,10 +1210,10 @@ async fn media_receiver_agent(
 		json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 }
 
-/// A receiver Agent on the Ordered Projection Version, approved on both nodes.
+/// A receiver Agent with a semantic retrieval source, approved on both nodes.
 /// It copies the receiver's base Agent, so it keeps the Home semantic
 /// memory binding when the fixture has one.
-async fn ordered_receiver_agent(
+async fn retrieval_receiver_agent(
 	a: &Federation,
 	b: &Federation,
 	aa: &common::TestApplication,
@@ -1091,12 +1241,12 @@ async fn ordered_receiver_agent(
 		entry
 	};
 	let mut model = fetch("model").await;
-	model["id"] = json!("ordered-model");
-	model["config"]["projection_versions"] = json!(["legacy", "ordered"]);
+	model["id"] = json!("retrieval-model");
+
 	let mut agent = fetch(base_agent).await;
-	agent["id"] = json!("research-ordered");
-	agent["config"]["model"] = reference("ordered-model");
-	agent["config"]["projection_version"] = json!("ordered");
+	agent["id"] = json!("research-retrieval");
+	agent["config"]["model"] = reference("retrieval-model");
+	agent["config"]["projection_version"] = json!("native");
 	for entry in [model, agent] {
 		let id = entry["id"].as_str().unwrap().to_owned();
 		let (status, body) = request(ba, &receiver_token, "POST", "/api/registry", entry).await;
@@ -1111,7 +1261,7 @@ async fn ordered_receiver_agent(
 		.await;
 		assert_eq!(status, 200, "{body}");
 	}
-	let subject = aidash_domain::agent_subject(&node_of(b), "research-ordered", "1.0.0");
+	let subject = aidash_domain::agent_subject(&node_of(b), "research-retrieval", "1.0.0");
 	for (runtime, app) in [(b, ba), (a, aa)] {
 		let (_, mut policy) = request(
 			app,
@@ -1143,7 +1293,7 @@ async fn native_remote_fixture(
 	aa: &common::TestApplication,
 	ba: &common::TestApplication,
 	token: &str,
-	workspace: Uuid,
+	thread: Uuid,
 	(large_graph, large_journal, graph_visits): (bool, bool, usize),
 ) -> Value {
 	let (_, home_agent) = request(
@@ -1193,7 +1343,7 @@ async fn native_remote_fixture(
 			(
 				"source",
 				"native-shared",
-				json!({"memory":provider,"scope":"workspace","max_tokens":8192}),
+				json!({"memory":provider,"scope":"thread","max_tokens":8192}),
 			),
 		];
 		if runtime.config.deployment == b.config.deployment {
@@ -1285,7 +1435,7 @@ async fn native_remote_fixture(
 		aa,
 		token,
 		"POST",
-		&format!("/api/workspaces/{workspace}/memory/participants"),
+		&format!("/api/threads/{thread}/memory/participants"),
 		json!({"agent":reference("home-native")}),
 	)
 	.await;
@@ -1300,15 +1450,15 @@ async fn native_remote_fixture(
 		),
 		(
 			shared,
-			json!({"home":aidash_domain::nodes::NodeAddress::derived(a.config.deployment.as_str(),"acme").to_string(),"tenant":"acme","workspace":workspace,"participant":null}),
+			json!({"home":aidash_domain::nodes::NodeAddress::derived(a.config.deployment.as_str(),"acme").to_string(),"tenant":"acme","workspace":thread,"participant":null}),
 			"Native shared claim: 自転車の設計 uses reciprocal rank fusion.",
 		),
 	] {
 		if id == shared {
-			let (status,body)=request(aa,token,"POST",&format!("/api/workspaces/{workspace}/memory/operate"),json!({"operation_id":Uuid::new_v4(),"provider":provider,"bank":bank,"action":{"action":"configure_bank","expected_revision":0}})).await;
+			let (status,body)=request(aa,token,"POST",&format!("/api/threads/{thread}/memory/operate"),json!({"operation_id":Uuid::new_v4(),"provider":provider,"bank":bank,"action":{"action":"configure_bank","expected_revision":0}})).await;
 			assert_eq!(status, 200, "{body}");
 		}
-		let (status,body)=request(aa,token,"POST",&format!("/api/workspaces/{workspace}/memory/units/mutate"),json!({"operation_id":Uuid::new_v4(),"provider":provider,"bank":bank,"changes":[{"operation":"add","id":id,"content":{"text":text,"kind":"world","learning":"fact","verification":"unverified","occurred":null,"entities":[],"evidence":[],"links":[]}}]})).await;
+		let (status,body)=request(aa,token,"POST",&format!("/api/threads/{thread}/memory/units/mutate"),json!({"operation_id":Uuid::new_v4(),"provider":provider,"bank":bank,"changes":[{"operation":"add","id":id,"content":{"text":text,"kind":"world","learning":"fact","verification":"unverified","occurred":null,"entities":[],"evidence":[],"links":[]}}]})).await;
 		assert_eq!(status, 200, "{body}");
 	}
 	if large_journal {
@@ -1337,7 +1487,7 @@ async fn native_remote_fixture(
 						Query::select()
 							.column(Alias::new("id"))
 							.from(Alias::new("semantic_entries"))
-							.and_where(Expr::col("workspace_id").eq(Expr::value(workspace)))
+							.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 							.to_owned(),
 					),
 				)
@@ -1354,7 +1504,7 @@ async fn native_remote_fixture(
 			aidash_server::database::native::query(
 				&Query::delete()
 					.from_table(Alias::new(table))
-					.and_where(Expr::col("workspace_id").eq(Expr::value(workspace)))
+					.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 					.to_string(PostgresQueryBuilder),
 			)
 			.execute(&mut *tx)
@@ -1392,7 +1542,7 @@ async fn native_remote_fixture(
 			.await
 			.unwrap();
 		}
-		let (status, body) = request(aa, &common::tenant_token(&a.store, "acme").await, "POST", &format!("/api/workspaces/{workspace}/semantic/index"), json!({"expected_revision":0,"spec":{
+		let (status, body) = request(aa, &common::tenant_token(&a.store, "acme").await, "POST", &format!("/api/threads/{thread}/semantic/index"), json!({"expected_revision":0,"spec":{
 			"embedding":embedding["config"],"vector":{"provider":"postgres","endpoint":"local","credential_env":null},
 			"enabled":true,"auto_context":false,"max_sources":100,"max_results":10,"max_result_tokens":32768,"max_input_bytes":32768
 		}})).await;
@@ -1431,7 +1581,7 @@ async fn configure_semantic(
 	a: &Federation,
 	app: &common::TestApplication,
 	token: &str,
-	workspace: Uuid,
+	thread: Uuid,
 	executor: &str,
 	memory_mode: (bool, bool),
 	provider: EmbeddingProvider,
@@ -1460,7 +1610,7 @@ async fn configure_semantic(
 		// ADR 0104), so it meets the strictest Data Protection Level.
 		a.store.keyless.permit_origin_of(&endpoint).unwrap();
 		a.store.keyless.declare_hosted_origin_of(&endpoint).unwrap();
-		json!({"provider":"openai","endpoint":endpoint,"model":"home-vector","model_version":"1","dimensions":3})
+		json!({"provider":"openai_compatible","endpoint":endpoint,"model":"home-vector","model_version":"1","dimensions":3})
 	};
 	let (status, body) = request(app, token, "POST", "/api/registry", json!({"id":"home-embedding","version":"1.0.0","kind":"embedding","name":{"en":"Home embedding"},"description":{"en":"Deterministic semantic fixture"},"config":embedding})).await;
 	assert_eq!(status, 200, "{body}");
@@ -1473,7 +1623,7 @@ async fn configure_semantic(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let (status, body) = request(app, &common::tenant_token(&a.store, "acme").await, "POST", &format!("/api/workspaces/{workspace}/semantic/index"), json!({"expected_revision":0,"spec":{
+	let (status, body) = request(app, &common::tenant_token(&a.store, "acme").await, "POST", &format!("/api/threads/{thread}/semantic/index"), json!({"expected_revision":0,"spec":{
 		"embedding":embedding,"vector":{"provider":"postgres","endpoint":"local","credential_env":null},
 		"enabled":true,"auto_context":!native,"max_sources":100,"max_results":10,"max_result_tokens":if native {32768} else {4096},"max_input_bytes":32768
 	}})).await;
@@ -1507,7 +1657,7 @@ async fn configure_semantic(
 				"DO NOT DISCLOSE: other definition version.",
 			),
 		] {
-			let (status, body) = request(app, token, "POST", &format!("/api/workspaces/{workspace}/semantic/entries"), json!({"key":key,"expected_revision":0,"source":{"kind":"memory","text":text},"agent":owner,"metadata":{}})).await;
+			let (status, body) = request(app, token, "POST", &format!("/api/threads/{thread}/semantic/entries"), json!({"key":key,"expected_revision":0,"source":{"kind":"memory","text":text},"agent":owner,"metadata":{}})).await;
 			assert_eq!(status, 200, "{body}");
 			if key == "shared" {
 				first = serde_json::from_value(body["id"].clone()).unwrap();
@@ -1543,7 +1693,7 @@ async fn remote_file_preview_reports_a_host_without_a_preview_domain(
 		&p.aa,
 		&p.token,
 		"GET",
-		&format!("/api/runs/{}/remote-preview", p.admission),
+		&format!("/api/executions/{}/remote-preview", p.admission),
 		json!(null),
 	)
 	.await;
@@ -1554,7 +1704,7 @@ async fn remote_file_preview_reports_a_host_without_a_preview_domain(
 		&p.aa,
 		&p.token,
 		"POST",
-		&format!("/api/runs/{}/preview-tickets", p.admission),
+		&format!("/api/executions/{}/preview-tickets", p.admission),
 		json!({
 			"kind": "file",
 			"area_id": Uuid::new_v4(),
@@ -1577,7 +1727,7 @@ async fn remote_file_preview_reports_a_host_without_a_preview_domain(
 		&p.aa,
 		&p.token,
 		"GET",
-		&format!("/api/runs/{}/remote-preview", p.admission),
+		&format!("/api/executions/{}/remote-preview", p.admission),
 		json!(null),
 	)
 	.await;
@@ -1601,11 +1751,11 @@ async fn foreign_run_events_keep_the_executing_node(#[future(awt)] scoped_pair: 
 			.unwrap();
 	let run_events: Vec<_> = events
 		.iter()
-		.filter(|event| event.workspace_id.is_none() && event.data["run_id"] == json!(p.admission))
+		.filter(|event| event.thread_id.is_none() && event.data["run_id"] == json!(p.admission))
 		.collect();
 	assert!(
 		!run_events.is_empty(),
-		"remote inference writes Run events without a local Workspace"
+		"remote inference writes Run events without a local Thread"
 	);
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	for event in run_events {
@@ -1632,7 +1782,7 @@ async fn foreign_run_events_keep_the_executing_node(#[future(awt)] scoped_pair: 
 #[rstest::rstest]
 #[tokio::test]
 async fn required_home_search_embeds_with_the_home_tenants_provider_credential(
-	#[with(true, false, false, false, false, (false, false, 32), false, true)]
+	#[with(true, false, false, false, (false, false, 32), false, true)]
 	#[future(awt)]
 	scoped_pair: Pair,
 ) {
@@ -1647,9 +1797,8 @@ async fn required_home_search_embeds_with_the_home_tenants_provider_credential(
 	assert_eq!(run.control.as_str(), "ACTIVE", "{run:?}");
 	let requests = p.requests.lock().await;
 	assert_eq!(requests.len(), 1, "{run:?}");
-	let context: Value =
-		serde_json::from_str(requests[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
-	let semantic = &context["current"]["semantic_memory"];
+	let context: Value = crate::common::captured_context(&requests[0]);
+	let semantic = &context["snapshot"]["semantic_memory"];
 	assert_eq!(semantic["home_node"], node_of(&p.a), "{context}");
 	let encoded = serde_json::to_string(semantic).unwrap();
 	assert!(encoded.contains("ochre falcon"));
@@ -1697,16 +1846,10 @@ async fn remote_semantic_context_reaches_actual_model_with_home_scope_and_receip
 	assert_eq!(run.control.as_str(), "ACTIVE", "{run:?}");
 	let requests = p.requests.lock().await;
 	assert_eq!(requests.len(), 1, "{run:?}");
-	assert!(
-		requests[0]["tools"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.all(|tool| tool["function"]["name"] != "memory_mutate")
-	);
-	let context: Value =
-		serde_json::from_str(requests[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
-	let semantic = &context["current"]["semantic_memory"];
+	// Whether memory_mutate is offered is no longer this test's concern: it is a candidate a
+	// remote Run may be offered, and the Federation tool lists decide each call (ADR 0139).
+	let context: Value = crate::common::captured_context(&requests[0]);
+	let semantic = &context["snapshot"]["semantic_memory"];
 	assert_eq!(semantic["home_node"], node_of(&p.a), "{context}");
 	assert_eq!(
 		semantic["executor"],
@@ -1787,17 +1930,17 @@ async fn write_home_entry(
 	expected_revision: i64,
 	text: &str,
 ) {
-	let workspace =
+	let thread =
 		p.a.store
 			.task(&TEST_FIXTURE, p.task)
 			.await
 			.unwrap()
-			.workspace_id;
+			.thread_id;
 	let (status, body) = request(
 		&p.aa,
 		&p.token,
 		"POST",
-		&format!("/api/workspaces/{workspace}/semantic/entries"),
+		&format!("/api/threads/{thread}/semantic/entries"),
 		json!({"key":key,"expected_revision":expected_revision,"source":{"kind":"memory","text":text},"agent":agent,"metadata":{}}),
 	)
 	.await;
@@ -1811,7 +1954,7 @@ async fn write_home_entry(
 			&Query::select()
 				.expr(Expr::cust("COUNT(*)"))
 				.from(Alias::new("semantic_entries"))
-				.and_where(Expr::col("workspace_id").eq(Expr::value(workspace)))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 				.and_where(Expr::col("state").ne("READY"))
 				.to_string(PostgresQueryBuilder),
 		)
@@ -1830,7 +1973,7 @@ async fn write_home_entry(
 async fn advance_semantic_retry(p: &Pair) {
 	sqlx::query(
 		&Query::update()
-			.table(Alias::new("runs"))
+			.table(Alias::new("task_executions"))
 			.value_expr(
 				Alias::new("pending"),
 				Expr::cust(
@@ -1860,15 +2003,10 @@ async fn advance_semantic_retry(p: &Pair) {
 	.await
 	.unwrap();
 }
-/// The `semantic_memory` an Ordered model request carried in its volatile part.
-async fn ordered_semantic_memory(p: &Pair, request: usize) -> Value {
+/// The `semantic_memory` a Native model request carried in its current step.
+async fn request_semantic_memory(p: &Pair, request: usize) -> Value {
 	let requests = p.requests.lock().await;
-	let parts = requests[request - 1]["messages"][1]["content"]
-		.as_array()
-		.expect("an Ordered request")
-		.clone();
-	let volatile: Value = serde_json::from_str(parts[1]["text"].as_str().unwrap()).unwrap();
-	volatile["semantic_memory"].clone()
+	common::captured_context(&requests[request - 1])["snapshot"]["semantic_memory"].clone()
 }
 /// Home embedding calls so far, failed ones included.
 async fn home_embeddings(p: &Pair) -> usize {
@@ -1880,9 +2018,9 @@ async fn model_saw(p: &Pair, request: usize, text: &str) -> bool {
 		.contains(text)
 }
 
-/// A remote Ordered Run reuses its Home retrieval while the Home corpus is
+/// A remote Run reuses its Home retrieval while the Home corpus is
 /// unchanged and retrieves again after an entry is inserted or edited, as a
-/// local Ordered Run does. The receiver sees the change in the corpus digest
+/// local Run does. The receiver sees the change in the corpus digest
 /// and retrieves before it infers.
 ///
 /// The edited entry is one this executor never received: editing a disclosed
@@ -1890,8 +2028,8 @@ async fn model_saw(p: &Pair, request: usize, text: &str) -> bool {
 /// `consumed_home_semantic_revision_blocks_next_remote_inference`).
 #[rstest::rstest]
 #[tokio::test]
-async fn remote_ordered_run_retrieves_again_after_the_home_corpus_changes(
-	#[with(true, false, false, false, false, (false, false, 32), true)]
+async fn remote_run_retrieves_again_after_the_home_corpus_changes(
+	#[with(true, false, false, false, (false, false, 32), true)]
 	#[future(awt)]
 	scoped_pair: Pair,
 ) {
@@ -1947,12 +2085,12 @@ async fn home_describe_reports_the_corpus_digest_and_it_changes_with_the_corpus(
 ) {
 	// Arrange
 	let p = scoped_pair;
-	let workspace =
+	let thread =
 		p.a.store
 			.task(&TEST_FIXTURE, p.task)
 			.await
 			.unwrap()
-			.workspace_id;
+			.thread_id;
 	let describe = || async {
 		let started = std::time::Instant::now();
 		let (status, body) = describe_from_receiver(&p).await;
@@ -1961,7 +2099,7 @@ async fn home_describe_reports_the_corpus_digest_and_it_changes_with_the_corpus(
 		body
 	};
 	let expected = || async {
-		aidash_server::semantic::services::corpus_digest(&p.a.store, &TEST_FIXTURE, workspace, None)
+		aidash_server::semantic::services::corpus_digest(&p.a.store, &TEST_FIXTURE, thread, None)
 			.await
 			.unwrap()
 	};
@@ -1996,6 +2134,103 @@ async fn describe_from_receiver(p: &Pair) -> (u16, Value) {
 		json!({"grant_id":p.grant}),
 	)
 	.await
+}
+
+/// Hold and fail the first inspect. The second command must fill the cache
+/// while the first inspection is still outstanding.
+struct HoldFirstInspection {
+	entered: Arc<Notify>,
+	release: Arc<Notify>,
+	first: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl reinhardt::Middleware for HoldFirstInspection {
+	async fn process(
+		&self,
+		request: reinhardt::Request,
+		next: Arc<dyn reinhardt::Handler>,
+	) -> reinhardt::Result<reinhardt::Response> {
+		if request.uri.path() == "/federation/v0.1/scoped/execution/inspect"
+			&& self.first.swap(false, Ordering::AcqRel)
+		{
+			self.entered.notify_one();
+			self.release.notified().await;
+			return Ok(reinhardt::Response::new(
+				http::StatusCode::SERVICE_UNAVAILABLE,
+			));
+		}
+		next.handle(request).await
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn slow_receiver_inspection_does_not_block_another_command_on_the_grant(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	use std::time::Duration;
+
+	let mut p = scoped_pair;
+	// Start with an empty Home cache after activation warmed the original Store.
+	reconnect(&mut p.a, Arc::new(Notify::new())).await;
+	p.aa = common::application(p.a.clone()).await;
+
+	let receiver = p.servers.pop().unwrap();
+	receiver.shutdown().await;
+	let entered = Arc::new(Notify::new());
+	let release = Arc::new(Notify::new());
+	let router = aidash_server::routes()
+		.into_server()
+		.with_di_context(p.ba.context.clone())
+		.with_middleware(HoldFirstInspection {
+			entered: entered.clone(),
+			release: release.clone(),
+			first: AtomicBool::new(true),
+		});
+	let endpoint = reqwest::Url::parse(&p.b.config.endpoint).unwrap();
+	let listener = tokio::net::TcpListener::bind(("127.0.0.1", endpoint.port().unwrap()))
+		.await
+		.unwrap();
+	p.servers.push(upstream_fixtures::FixedServerGuard::spawn(
+		Arc::new(listener),
+		Arc::new(router),
+		Some(p.ba.context.clone()),
+	));
+
+	let home = common::default_node(&p.a.store, "acme").await;
+	let command = || {
+		common::peer_request(
+			&p.aa,
+			(&p.b, "acme"),
+			&home,
+			"",
+			"/federation/v0.1/scoped/execution/commands",
+			json!({"grant_id":p.grant,"admission_id":p.admission,"operation":"task","data":{}}),
+		)
+	};
+	let (first, second) = tokio::join!(command(), async {
+		let second = match tokio::time::timeout(Duration::from_secs(5), entered.notified()).await {
+			Ok(()) => tokio::time::timeout(Duration::from_secs(5), command())
+				.await
+				.ok(),
+			Err(_) => None,
+		};
+		release.notify_one();
+		second
+	});
+	let task = p.task.to_string();
+	p.close().await;
+	let (status, body) =
+		second.expect("second command did not finish while the first inspect was held");
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["id"], task);
+	assert_eq!(
+		first.0, 200,
+		"the failed first inspect can use the second reply: {}",
+		first.1
+	);
+	assert_eq!(first.1["id"], task);
 }
 
 /// A grant without Home semantic access must not disclose corpus changes.
@@ -2044,12 +2279,12 @@ async fn home_corpus_digests(p: &Pair) -> Vec<Option<String>> {
 	.unwrap()
 }
 
-/// A remote Ordered Run with an unchanged Home corpus retrieves once. Each
+/// A remote Run with an unchanged Home corpus retrieves once. Each
 /// later step cites that retrieval's operation, and the Home admits it (#222).
 #[rstest::rstest]
 #[tokio::test]
-async fn remote_ordered_run_reuses_one_retrieval_across_steps(
-	#[with(true, false, false, false, false, (false, false, 32), true)]
+async fn remote_run_reuses_one_retrieval_across_steps(
+	#[with(true, false, false, false, (false, false, 32), true)]
 	#[future(awt)]
 	scoped_pair: Pair,
 ) {
@@ -2078,8 +2313,8 @@ async fn remote_ordered_run_reuses_one_retrieval_across_steps(
 /// the stale reuse, and the Run retrieves once more instead of pausing.
 #[rstest::rstest]
 #[tokio::test]
-async fn remote_ordered_run_retrieves_again_when_the_home_corpus_changed(
-	#[with(true, false, false, false, false, (false, false, 32), true)]
+async fn remote_run_retrieves_again_when_the_home_corpus_changed(
+	#[with(true, false, false, false, (false, false, 32), true)]
 	#[future(awt)]
 	scoped_pair: Pair,
 ) {
@@ -2105,7 +2340,7 @@ async fn remote_ordered_run_retrieves_again_when_the_home_corpus_changed(
 	p.close().await;
 }
 
-/// Issue #236: a remote Ordered Run keeps reusing its Home retrieval through an
+/// Issue #236: a remote Run keeps reusing its Home retrieval through an
 /// outage of the Home embedding provider while its Retrieval Key holds. A Run
 /// message changes the key's query inputs; a pending entry changes its Home
 /// corpus digest. Only a step that needs a new retrieval follows the outage
@@ -2115,9 +2350,9 @@ async fn remote_ordered_run_retrieves_again_when_the_home_corpus_changed(
 #[case::run_message(false)]
 #[case::pending_index(true)]
 #[tokio::test]
-async fn remote_ordered_run_keeps_reusing_its_retrieval_through_a_home_embedding_outage(
+async fn remote_run_keeps_reusing_its_retrieval_through_a_home_embedding_outage(
 	#[case] pending_entry: bool,
-	#[with(true, false, false, false, false, (false, false, 32), true)]
+	#[with(true, false, false, false, (false, false, 32), true)]
 	#[future(awt)]
 	scoped_pair: Pair,
 ) {
@@ -2128,7 +2363,7 @@ async fn remote_ordered_run_keeps_reusing_its_retrieval_through_a_home_embedding
 	// Arrange: the first step retrieves while the Home provider is healthy.
 	step_to_model_request(&p, 1).await;
 	assert_eq!(remote_retrievals(&p).await, 1);
-	let retrieved = ordered_semantic_memory(&p, 1).await;
+	let retrieved = request_semantic_memory(&p, 1).await;
 	assert!(!retrieved.is_null(), "step 1 carries semantic context");
 
 	// Act: the Home provider goes down; the next steps keep the same key.
@@ -2138,7 +2373,7 @@ async fn remote_ordered_run_keeps_reusing_its_retrieval_through_a_home_embedding
 		step_to_model_request(&p, step).await;
 		// Assert: the reuse reaches inference with the same bytes, untouched.
 		assert_eq!(
-			ordered_semantic_memory(&p, step).await,
+			request_semantic_memory(&p, step).await,
 			retrieved,
 			"step {step}"
 		);
@@ -2156,14 +2391,14 @@ async fn remote_ordered_run_keeps_reusing_its_retrieval_through_a_home_embedding
 	assert_eq!(home_embeddings(&p).await, outage, "a reuse embeds nothing");
 
 	let (path, body) = if pending_entry {
-		let workspace =
+		let thread =
 			p.a.store
 				.task(&TEST_FIXTURE, p.task)
 				.await
 				.unwrap()
-				.workspace_id;
+				.thread_id;
 		(
-			format!("/api/workspaces/{workspace}/semantic/entries"),
+			format!("/api/threads/{thread}/semantic/entries"),
 			json!({"key":"pending-during-outage","expected_revision":0,"source":{"kind":"memory","text":"New Home knowledge: ochre falcon."},"metadata":{}}),
 		)
 	} else {
@@ -2228,8 +2463,8 @@ async fn remote_ordered_run_keeps_reusing_its_retrieval_through_a_home_embedding
 	step_to_model_request(&p, 5).await;
 	assert_eq!(remote_retrievals(&p).await, 2, "step 5 reuses step 4");
 	assert_eq!(
-		ordered_semantic_memory(&p, 5).await,
-		ordered_semantic_memory(&p, 4).await
+		request_semantic_memory(&p, 5).await,
+		request_semantic_memory(&p, 4).await
 	);
 	p.close().await;
 }
@@ -2240,10 +2475,10 @@ async fn remote_ordered_run_keeps_reusing_its_retrieval_through_a_home_embedding
 #[case::grant_revoked("revoked", Some("authority"))]
 #[case::consumed_source_edited("edited", Some("invalidated"))]
 #[tokio::test]
-async fn remote_ordered_reuse_stops_after_revocation_or_a_consumed_source_edit(
+async fn remote_reuse_stops_after_revocation_or_a_consumed_source_edit(
 	#[case] fault: &str,
 	#[case] reason: Option<&str>,
-	#[with(true, false, false, false, false, (false, false, 32), true)]
+	#[with(true, false, false, false, (false, false, 32), true)]
 	#[future(awt)]
 	scoped_pair: Pair,
 ) {
@@ -2291,7 +2526,7 @@ async fn remote_ordered_reuse_stops_after_revocation_or_a_consumed_source_edit(
 async fn the_home_refuses_a_foreign_reused_operation(
 	#[case] column: &str,
 	#[case] value: &str,
-	#[with(true, false, false, false, false, (false, false, 32), true)]
+	#[with(true, false, false, false, (false, false, 32), true)]
 	#[future(awt)]
 	scoped_pair: Pair,
 ) {
@@ -2344,17 +2579,17 @@ async fn semantic_dependencies_hide_both_node_outputs_and_journals_after_source_
 		"{:?}",
 		p.run().await
 	);
-	let workspace =
+	let thread =
 		p.a.store
 			.task(&TEST_FIXTURE, p.task)
 			.await
 			.unwrap()
-			.workspace_id;
-	let path = format!("/api/runs/{}", p.admission);
+			.thread_id;
+	let path = format!("/api/executions/{}", p.admission);
 	let (status, body) = request(&p.ba, &p.receiver_token, "GET", &path, json!({})).await;
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(body["run"]["id"], p.admission.to_string());
-	let home = format!("/api/workspaces/{workspace}");
+	let home = format!("/api/threads/{thread}");
 	let (status, body) = request(&p.aa, &p.token, "GET", &home, json!({})).await;
 	assert_eq!(status, 200, "{body}");
 	assert!(body.to_string().contains("Scoped remote result"), "{body}");
@@ -2374,7 +2609,7 @@ async fn semantic_dependencies_hide_both_node_outputs_and_journals_after_source_
 	// Unbounded SSE uses the fixture-owned streaming client without buffering the body.
 	let response =
 		p.aa.streaming_http
-			.get(p.aa.url(format!("/api/events/stream?workspace_id={workspace}")))
+			.get(p.aa.url(format!("/api/events/stream?thread_id={thread}")))
 			.bearer_auth(&p.token)
 			.send()
 			.await
@@ -2391,7 +2626,7 @@ async fn semantic_dependencies_hide_both_node_outputs_and_journals_after_source_
 		&p.aa,
 		&p.token,
 		"DELETE",
-		&format!("/api/workspaces/{workspace}/semantic/entries/{source}"),
+		&format!("/api/threads/{thread}/semantic/entries/{source}"),
 		json!({"expected_revision":1}),
 	)
 	.await;
@@ -2412,13 +2647,13 @@ async fn semantic_dependencies_hide_both_node_outputs_and_journals_after_source_
 			.0,
 		403
 	);
-	let (status,body)=request(&p.aa,&p.token,"POST",&format!("/api/workspaces/{workspace}/semantic/entries"),json!({"key":"derived-reingestion","expected_revision":0,"source":{"kind":"artifact","id":artifact},"metadata":{}})).await;
+	let (status,body)=request(&p.aa,&p.token,"POST",&format!("/api/threads/{thread}/semantic/entries"),json!({"key":"derived-reingestion","expected_revision":0,"source":{"kind":"artifact","id":artifact},"metadata":{}})).await;
 	assert_eq!(status, 403, "{body}");
 	let (status, body) = request(
 		&p.aa,
 		&p.token,
 		"POST",
-		&format!("/api/workspaces/{workspace}/messages"),
+		&format!("/api/threads/{thread}/messages"),
 		json!({"content":"independent-stream-tail"}),
 	)
 	.await;
@@ -2473,7 +2708,7 @@ async fn semantic_journal_reads_require_the_current_viewer_at_home(
 	}
 	let viewer = common::issued_credential(&p.b.store, "acme", "bob").await;
 	let token = viewer["token"].as_str().unwrap();
-	let path = format!("/api/runs/{}", p.admission);
+	let path = format!("/api/executions/{}", p.admission);
 	assert_eq!(
 		request(&p.ba, token, "GET", &path, json!({})).await.0,
 		403,
@@ -2513,21 +2748,21 @@ async fn semantic_empty_receipt_replay_rechecks_candidates_without_an_empty_embe
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
-	let workspace =
+	let thread =
 		p.a.store
 			.task(&TEST_FIXTURE, p.task)
 			.await
 			.unwrap()
-			.workspace_id;
+			.thread_id;
 	let ids: Vec<Uuid> = {
-		let query_bind_1 = workspace;
+		let query_bind_1 = thread;
 		let query_bind_2 = aidash_domain::agent_subject(&node_of(&p.b), "research", "1.0.0");
 		sqlx::query_scalar(
 			&Query::select()
 				.column(Alias::new("id"))
 				.from(Alias::new("semantic_entries"))
 				.and_where(SimpleExpr::CustomWithExpr(
-					"(workspace_id=? AND (agent IS NULL OR agent=?))".to_owned(),
+					"(thread_id=? AND (agent IS NULL OR agent=?))".to_owned(),
 					vec![
 						Expr::value(query_bind_1.to_owned()).into(),
 						Expr::value(query_bind_2.to_owned()).into(),
@@ -2545,7 +2780,7 @@ async fn semantic_empty_receipt_replay_rechecks_candidates_without_an_empty_embe
 			&p.aa,
 			&p.token,
 			"DELETE",
-			&format!("/api/workspaces/{workspace}/semantic/entries/{id}"),
+			&format!("/api/threads/{thread}/semantic/entries/{id}"),
 			json!({"expected_revision":1}),
 		)
 		.await;
@@ -2577,7 +2812,7 @@ async fn semantic_empty_receipt_replay_rechecks_candidates_without_an_empty_embe
 	}
 	.unwrap();
 	assert_eq!(receipt["sources"], json!([]));
-	let (status,body)=request(&p.aa,&p.token,"POST",&format!("/api/workspaces/{workspace}/semantic/entries"),json!({"key":"new-current-source","expected_revision":0,"source":{"kind":"memory","text":"Newly admitted cobalt raven."},"metadata":{}})).await;
+	let (status,body)=request(&p.aa,&p.token,"POST",&format!("/api/threads/{thread}/semantic/entries"),json!({"key":"new-current-source","expected_revision":0,"source":{"kind":"memory","text":"Newly admitted cobalt raven."},"metadata":{}})).await;
 	assert_eq!(status, 200, "{body}");
 	aidash_server::semantic::worker::sweep(&p.a.store)
 		.await
@@ -2585,15 +2820,14 @@ async fn semantic_empty_receipt_replay_rechecks_candidates_without_an_empty_embe
 	p.step().await;
 	let requests = p.requests.lock().await;
 	assert_eq!(requests.len(), 1, "{:?}", p.run().await);
-	let body: Value =
-		serde_json::from_str(requests[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
+	let body: Value = crate::common::captured_context(&requests[0]);
 	assert!(
-		body["current"]["semantic_memory"]
+		body["snapshot"]["semantic_memory"]
 			.to_string()
 			.contains("cobalt raven")
 	);
 	assert_eq!(
-		body["current"]["semantic_memory"]["sources"]
+		body["snapshot"]["semantic_memory"]["sources"]
 			.as_array()
 			.unwrap()
 			.len(),
@@ -2619,18 +2853,18 @@ async fn consumed_home_semantic_revision_blocks_next_remote_inference(
 	p.step().await;
 	p.step().await;
 	assert_eq!(p.requests.lock().await.len(), 1, "{:?}", p.run().await);
-	let workspace =
+	let thread =
 		p.a.store
 			.task(&TEST_FIXTURE, p.task)
 			.await
 			.unwrap()
-			.workspace_id;
+			.thread_id;
 	let source = p.semantic.as_ref().unwrap().entry;
 	let (status, body) = request(
 		&p.aa,
 		&p.token,
 		"DELETE",
-		&format!("/api/workspaces/{workspace}/semantic/entries/{source}"),
+		&format!("/api/threads/{thread}/semantic/entries/{source}"),
 		json!({"expected_revision":1}),
 	)
 	.await;
@@ -2639,7 +2873,7 @@ async fn consumed_home_semantic_revision_blocks_next_remote_inference(
 	assert_eq!(p.run().await.control.as_str(), "PAUSED");
 	assert_eq!(p.requests.lock().await.len(), 1);
 	let control = format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant);
-	let management = format!("/api/runs/{}/management", p.admission);
+	let management = format!("/api/executions/{}/management", p.admission);
 	let (status, body) = request(&p.ba, &p.receiver_token, "GET", &management, json!({})).await;
 	assert_eq!(status, 200, "{body}");
 	assert_eq!(body["semantic_reason"], "invalidated");
@@ -2688,6 +2922,112 @@ async fn consumed_home_semantic_revision_blocks_next_remote_inference(
 	p.close().await;
 }
 
+/// #127: a remote Run stopped by a Home source change stays stopped when both
+/// Nodes restart. It keeps its cause and revision, makes no inference, does not
+/// loop, and the Home still offers only a Follow-up Task.
+#[rstest::rstest]
+#[tokio::test]
+async fn invalidated_remote_run_stays_paused_across_an_execution_node_restart(
+	#[with(true)]
+	#[future(awt)]
+	scoped_pair: Pair,
+	#[from(signal_state)] source_notify: Arc<Notify>,
+	#[from(signal_state)] receiver_notify: Arc<Notify>,
+) {
+	// Arrange
+	let mut p = scoped_pair;
+	let a_file = common::peering::key_file(&p.a).unwrap();
+	let b_file = common::peering::key_file(&p.b).unwrap();
+	let mut a_keys = sender_schedule::SenderSchedule::install(&mut p.a, a_file).await;
+	let mut b_keys = sender_schedule::SenderSchedule::install(&mut p.b, b_file).await;
+	p.aa.context.set_singleton(p.a.clone());
+	p.ba.context.set_singleton(p.b.clone());
+	p.step().await;
+	p.step().await;
+	assert_eq!(p.requests.lock().await.len(), 1, "{:?}", p.run().await);
+	let thread =
+		p.a.store
+			.task(&TEST_FIXTURE, p.task)
+			.await
+			.unwrap()
+			.thread_id;
+	let source = p.semantic.as_ref().unwrap().entry;
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"DELETE",
+		&format!("/api/threads/{thread}/semantic/entries/{source}"),
+		json!({"expected_revision":1}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	p.step().await;
+	let stopped = p.run().await;
+	assert_eq!(stopped.control.as_str(), "PAUSED", "{stopped:?}");
+
+	// Act
+	restart_scoped_peers(
+		&mut p,
+		source_notify.clone(),
+		receiver_notify.clone(),
+		&mut a_keys,
+		&mut b_keys,
+	)
+	.await;
+	// `Pair::step` waits until the worker makes progress, and a paused Run
+	// offers none, so drive bounded worker passes directly.
+	let worker = Harness {
+		federation: p.b.clone(),
+	};
+	for _ in 0..3 {
+		tokio::time::timeout(std::time::Duration::from_secs(60), worker.worker_once())
+			.await
+			.expect("a worker pass over a paused Run returns")
+			.unwrap();
+	}
+
+	// Assert
+	let after = p.run().await;
+	assert_eq!(after.control.as_str(), "PAUSED", "{after:?}");
+	assert_eq!(
+		after.revision, stopped.revision,
+		"no restart loop rewrites the paused Run"
+	);
+	assert_eq!(
+		p.requests.lock().await.len(),
+		1,
+		"no inference after the restart"
+	);
+	let management = format!("/api/executions/{}/management", p.admission);
+	let (status, body) = request(&p.ba, &p.receiver_token, "GET", &management, json!({})).await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["semantic_reason"], "invalidated");
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"GET",
+		&format!("/api/tasks/{}/remote-executions", p.task),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(
+		body[0]["semantic"]["recovery"],
+		json!({"cause":"invalidated","actions":["create_follow_up_task"]})
+	);
+	let control = format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant);
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&control,
+		json!({"action":"resume"}),
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
+	p.close().await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn lost_semantic_reply_replays_receipt_without_a_second_embedding(
@@ -2729,30 +3069,52 @@ async fn source_deleted_during_remote_model_request_rejects_the_response(
 	let worker = Harness {
 		federation: p.b.clone(),
 	};
-	let running = tokio::spawn(async move { worker.worker_once().await });
-	tokio::time::timeout(
-		std::time::Duration::from_secs(20),
-		p.model.entered.notified(),
-	)
-	.await
-	.unwrap();
-	let workspace =
+	let mut running = tokio::spawn(async move { worker.worker_once().await });
+	let stalled = {
+		let started = std::time::Instant::now();
+		let entered = p.model.entered.notified();
+		tokio::pin!(entered);
+		loop {
+			tokio::select! {
+				() = &mut entered => break None,
+				result = &mut running => panic!("worker ended before reaching the held model: {result:?}"),
+				() = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+					let idle = p.peers.idle(started);
+					if idle >= Pair::STEP_STALL {
+						break Some(format!("no peer response for {idle:.1?}"));
+					}
+					if started.elapsed() >= Pair::STEP_CEILING {
+						break Some(format!("still running after {:.1?}", started.elapsed()));
+					}
+				}
+			}
+		}
+	};
+	if let Some(reason) = stalled {
+		// Release the model if it arrives during cleanup and let an in-flight
+		// peer request finish, just as Pair::step does on a stalled worker.
+		p.model.hold.store(false, Ordering::Release);
+		p.model.release.notify_one();
+		let _ = tokio::time::timeout(Pair::IN_FLIGHT_GRACE, &mut running).await;
+		panic!("worker did not reach the held model ({reason})");
+	}
+	let thread =
 		p.a.store
 			.task(&TEST_FIXTURE, p.task)
 			.await
 			.unwrap()
-			.workspace_id;
+			.thread_id;
 	let source = p.semantic.as_ref().unwrap().entry;
 	let (status, body) = request(
 		&p.aa,
 		&p.token,
 		"DELETE",
-		&format!("/api/workspaces/{workspace}/semantic/entries/{source}"),
+		&format!("/api/threads/{thread}/semantic/entries/{source}"),
 		json!({"expected_revision":1}),
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	p.model.release.notify_waiters();
+	p.model.release.notify_one();
 	running.await.unwrap().unwrap();
 	assert_eq!(
 		p.run().await.control.as_str(),
@@ -2857,13 +3219,16 @@ async fn semantic_retry_exhaustion_pauses_and_manual_resume_keeps_attempt_histor
 /// `unavailable` semantic failure. The step retries with a persisted delay and
 /// never reaches inference. `semantic_retry_exhaustion_pauses_and_manual_resume_
 /// keeps_attempt_history` shows the same classification for HTTP 503 through
-/// exhaustion, `retries_exhausted` and manual resume.
+/// exhaustion, `retries_exhausted` and manual resume. Missing vector points are
+/// retried the same way but typed `index_repair`, since only an outage waits
+/// (ADR 0059, ADR 0129).
 #[rstest::rstest]
-#[case::provider_transport(true)]
-#[case::vector_backend(false)]
+#[case::provider_transport(true, "unavailable")]
+#[case::missing_points(false, "index_repair")]
 #[tokio::test]
 async fn required_home_semantic_outage_is_a_typed_transient_failure_for_every_cause(
 	#[case] provider_gone: bool,
+	#[case] expected_reason: &str,
 	#[with(true)]
 	#[future(awt)]
 	scoped_pair: Pair,
@@ -2900,7 +3265,7 @@ async fn required_home_semantic_outage_is_a_typed_transient_failure_for_every_ca
 	assert!(run.recovery.retry.as_ref().unwrap().at > chrono::Utc::now());
 	assert_eq!(
 		serde_json::to_value(run.recovery.semantic_reason).unwrap(),
-		"unavailable",
+		expected_reason,
 		"{run:?}"
 	);
 	assert!(p.requests.lock().await.is_empty(), "no inference happened");
@@ -2943,7 +3308,7 @@ async fn scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution(
 	assert_eq!(task.status.as_str(), "COMPLETED");
 	let snapshot =
 		p.a.store
-			.snapshot(&TEST_FIXTURE, task.workspace_id)
+			.snapshot(&TEST_FIXTURE, task.thread_id)
 			.await
 			.unwrap();
 	assert_eq!(snapshot.artifacts.len(), 1);
@@ -2958,7 +3323,7 @@ async fn scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution(
 	);
 	let events =
 		p.a.store
-			.events(&TEST_FIXTURE, 0, Some(task.workspace_id), 1000)
+			.events(&TEST_FIXTURE, 0, Some(task.thread_id), 1000)
 			.await
 			.unwrap();
 	let completed = events
@@ -2999,7 +3364,7 @@ async fn scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn new_cross_node_scoped_transaction_is_rejected_before_manifest_persistence(
+async fn new_cross_node_scoped_transaction_is_accepted_now_that_parts_are_sealed(
 	#[future(awt)] scoped_pair: Pair,
 ) {
 	use aidash_server::transactions::{Manifest, coordinator};
@@ -3015,7 +3380,7 @@ async fn new_cross_node_scoped_transaction_is_rejected_before_manifest_persisten
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
 	assert_eq!(task.status.as_str(), "RUNNING");
 	let run = p.run().await;
-	{ let query_bind_1 = run.id; let query_bind_2 = common::tool_pending(json!({"response":{"text":"Atomic remote answer","tool_calls":[],"input_tokens":0,"output_tokens":0},"cursor":0})); sqlx::query(&Query::update().table(Alias::new("runs"))
+	{ let query_bind_1 = run.id; let query_bind_2 = common::tool_pending(json!({"response":{"text":"Atomic remote answer","tool_calls":[],"input_tokens":0,"output_tokens":0},"cursor":0})); sqlx::query(&Query::update().table(Alias::new("task_executions"))
 		.value(Alias::new("phase"),"TOOL_CALL").value_expr(Alias::new("pending"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_2.to_owned()).into()]))
 		.and_where(SimpleExpr::CustomWithExpr("(id=?)".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(PostgresQueryBuilder))
 		.execute(p.b.store.pool.fixture_driver()).await }.unwrap();
@@ -3033,18 +3398,12 @@ async fn new_cross_node_scoped_transaction_is_rejected_before_manifest_persisten
 		json!(manifest),
 	)
 	.await;
-	assert_eq!(status, 403, "{body}");
-	assert!(coordinator::status(&p.a, manifest.id).await.is_err());
-	assert_eq!(
-		p.a.store
-			.task(&TEST_FIXTURE, task.id)
-			.await
-			.unwrap()
-			.status
-			.as_str(),
-		"RUNNING"
-	);
-	assert_eq!(p.run().await.phase().as_str(), "TOOL_CALL");
+	// #869/#1107: the cross-Deployment pause is lifted because each participant
+	// now receives only its own sealed part, so the coordinator accepts and
+	// persists the transaction. The commit itself is covered by
+	// `transaction_acceptance` (fresh cross-Deployment subject submission).
+	assert_eq!(status, 202, "{body}");
+	assert!(coordinator::status(&p.a, manifest.id).await.is_ok());
 	p.close().await;
 }
 
@@ -3149,6 +3508,61 @@ async fn a_withdrawal_on_the_executing_node_stops_a_foreign_runs_actions(
 	p.close().await;
 }
 
+/// A Run executing here for another Home has no Thread on this Node, so work done on its
+/// behalf is checked through its admission instead (#989): a healthy foreign Run may act, and a
+/// withdrawal on the executing Node stops it, as it did before the Thread was left out.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_foreign_run_acts_through_its_admission_and_a_withdrawal_stops_it(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let authorization = aidash_server::authorization::Authorization {
+		pool: p.b.store.pool.clone(),
+	};
+	let may_act = async || {
+		let aidash_server::authorization::identity::Actor::Subject(identity) =
+			authorization.authenticate(&p.receiver_token).await.unwrap()
+		else {
+			panic!("a Subject Credential authenticates a subject")
+		};
+		let run = p.run().await;
+		let chain: Vec<String> = sqlx::query_scalar(
+			"SELECT subject_chain FROM authorization_remote_admissions WHERE task_id = $1",
+		)
+		.bind(run.task_id)
+		.fetch_one(p.b.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		aidash_server::authorization::services::execution::operation_may_act(
+			&p.b.store, &identity, chain, run.id,
+		)
+		.await
+	};
+	may_act()
+		.await
+		.expect("a healthy foreign Run acts through its admission");
+	authorization
+		.set_catalog(
+			"acme",
+			&aidash_domain::nodes::NodeName::derived("acme"),
+			&EntityRef {
+				id: "research".into(),
+				version: "1.0.0".into(),
+			},
+			1,
+			false,
+			"deployment_administrator",
+		)
+		.await
+		.unwrap();
+	assert!(
+		matches!(may_act().await, Err(aidash_server::Error::Forbidden)),
+		"a withdrawal on the executing Node stops a foreign Run's actions"
+	);
+	p.close().await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn review_receiver_only_executor_activates_required_home(
@@ -3201,17 +3615,17 @@ async fn review_receiver_only_executor_activates_required_home(
 		"{:?}",
 		p.run().await
 	);
-	let workspace =
+	let thread =
 		p.a.store
 			.task(&TEST_FIXTURE, p.task)
 			.await
 			.unwrap()
-			.workspace_id;
+			.thread_id;
 	let (status, body) = request(
 		&p.aa,
 		&p.token,
 		"GET",
-		&format!("/api/workspaces/{workspace}"),
+		&format!("/api/threads/{thread}"),
 		json!({}),
 	)
 	.await;
@@ -3335,12 +3749,60 @@ async fn receiver_owns_the_remote_executor_subject(
 	p.close().await;
 }
 
+impl Pair {
+	/// Lists `task_delegate` and `agent_discover` on both Nodes (ADR 0139): the
+	/// Home's Federation Tool Request for the receiver and the receiver's
+	/// Allowance for the Home, beside the defaults. The pair's Nodes belong to
+	/// different Deployments, so a hop through the Home needs both lists, and
+	/// neither tool is a default. Both sides read these rows live.
+	async fn list_onward_tools(&self) {
+		let mut tools: Vec<String> = aidash_domain::federation::tool_lists::DEFAULT_TOOLS
+			.iter()
+			.map(|tool| (*tool).to_owned())
+			.collect();
+		tools.extend(["task_delegate".to_owned(), "agent_discover".to_owned()]);
+		let updated =
+			sqlx::query("UPDATE node_registrations SET tool_request = $1 WHERE source_node = $2")
+				.bind(json!({"tools": tools, "hosts": []}))
+				.bind(node_of(&self.b))
+				.execute(self.a.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		assert_eq!(updated.rows_affected(), 1);
+		let updated =
+			sqlx::query("UPDATE node_registrations SET tool_allowance = $1 WHERE source_node = $2")
+				.bind(json!(tools))
+				.bind(node_of(&self.a))
+				.execute(self.b.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		assert_eq!(updated.rows_affected(), 1);
+	}
+}
+
+/// Multi-hop delegation (#654, ADR 0109 amendment): a Remote Grant Run
+/// discovers through its Home, creates a child there and hands it on to a
+/// third Node. The Home prepares that grant itself, for the chain that
+/// reached it through the receiver, and the child stays a Federated output.
 #[rstest::rstest]
 #[tokio::test]
-async fn remote_grant_run_reports_its_one_hop_limit_for_discovery_and_delegation(
+async fn a_remote_grant_run_hands_its_child_on_to_a_third_node_through_its_home(
 	#[future(awt)] scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
+	p.list_onward_tools().await;
+	// A third Node: a second Node of the Home's Tenant with the Agent approved.
+	let third =
+		p.a.config
+			.deployment
+			.node(common::second_node_in(p.a.store.pool.fixture_driver(), "acme").await);
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let research =
+		p.a.registry
+			.get(&tenant, "research", "1.0.0")
+			.await
+			.unwrap();
+	common::approve_agent_on(&p.a, "acme", &research, &third).await;
 	let run = p.run().await;
 	for operation in ["agent_discover", "task_delegate"] {
 		let binding = run
@@ -3352,51 +3814,198 @@ async fn remote_grant_run_reports_its_one_hop_limit_for_discovery_and_delegation
 			.iter()
 			.find(|binding| binding.definition.config["operation"] == operation)
 			.unwrap();
-		assert!(
-			binding.excluded_reason.is_none(),
-			"{operation} must be available to return a one-hop rejection"
-		);
+		assert!(binding.excluded_reason.is_none(), "{operation}");
 	}
 	let home = Home::new(p.b.clone(), run);
-	let discovery = home.discover(&Default::default()).await.unwrap_err();
-	assert!(discovery.to_string().contains("one hop"), "{discovery}");
+	let cards = home.discover_cards(&Default::default()).await.unwrap();
+	assert!(
+		cards
+			.agents
+			.iter()
+			.any(|card| card.node_id == third.to_string()),
+		"{cards:?}"
+	);
+	let child = home
+		.create_task(
+			"multi-hop-child",
+			&NewTask {
+				title: "Multi-hop child".into(),
+				description: "Handed on to a third Node".into(),
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(p.task),
+			},
+		)
+		.await
+		.unwrap();
 	let agent = EntityRef {
 		id: "research".into(),
 		version: "1.0.0".into(),
 	};
-	let refusal = home
-		.delegate_with_key("one-hop", p.task, &node_of(&p.a), &agent)
+	let delegation = home
+		.delegate_with_key("multi-hop", child.id, &third.to_string(), &agent)
 		.await
-		.unwrap_err();
-	assert!(refusal.to_string().contains("one hop"), "{refusal}");
+		.unwrap();
+	assert_eq!(delegation.task_id, child.id);
+	assert_eq!(delegation.node_id, third.to_string());
+	// The Home prepared the next grant for the whole chain, ending with the
+	// third Node's executor.
+	let chain: Vec<String> = sqlx::query_scalar(
+		"SELECT subject_chain FROM authorization_remote_grants WHERE task_id = $1 AND node_id = $2",
+	)
+	.bind(child.id)
+	.bind(third.to_string())
+	.fetch_one(p.a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		chain.last(),
+		Some(&aidash_domain::qualified_agent(&third, "research", "1.0.0"))
+	);
+	assert!(
+		chain.contains(&aidash_domain::agent_subject(
+			&node_of(&p.b),
+			"research",
+			"1.0.0"
+		)),
+		"{chain:?}"
+	);
+	// The child is the remote Run's output, so its origin stays Federated.
+	let output: bool = sqlx::query_scalar(
+		"SELECT EXISTS (SELECT 1 FROM authorization_remote_outputs WHERE grant_id = $1 AND resource_kind = 'task' AND resource_id = $2)",
+	)
+	.bind(p.grant)
+	.bind(child.id)
+	.fetch_one(p.a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!(output);
+	// A retry reuses the grant the first call prepared.
+	let again = home
+		.delegate_with_key("multi-hop", child.id, &third.to_string(), &agent)
+		.await
+		.unwrap();
+	assert_eq!(again.node_id, delegation.node_id);
+	let grants: i64 = sqlx::query_scalar(
+		"SELECT COUNT(*) FROM authorization_remote_grants WHERE task_id = $1 AND node_id = $2",
+	)
+	.bind(child.id)
+	.bind(third.to_string())
+	.fetch_one(p.a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(grants, 1);
 	p.close().await;
 }
 
+/// An earlier hop's executor sits mid-chain at the next hop. The Home judges
+/// the whole chain by its own policy, so one it does not know refuses the
+/// hop (#654, fail closed), as it refuses to admit a Task that executor made.
 #[rstest::rstest]
 #[tokio::test]
-async fn binding_backed_remote_delegation_is_rejected_before_target_authority(
+async fn a_hop_through_an_executor_the_home_does_not_know_is_refused(
 	#[future(awt)] scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
-	let run = p.run().await;
-	let binding = run
-		.context
-		.binding_snapshot
-		.as_ref()
-		.unwrap()
-		.bindings
-		.iter()
-		.find(|binding| binding.definition.config["operation"] == "task_delegate")
+	p.list_onward_tools().await;
+	let third =
+		p.a.config
+			.deployment
+			.node(common::second_node_in(p.a.store.pool.fixture_driver(), "acme").await);
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let research =
+		p.a.registry
+			.get(&tenant, "research", "1.0.0")
+			.await
+			.unwrap();
+	common::approve_agent_on(&p.a, "acme", &research, &third).await;
+	let home = Home::new(p.b.clone(), p.run().await);
+	let child = home
+		.create_task(
+			"unknown-executor-child",
+			&NewTask {
+				title: "Unknown executor child".into(),
+				description: "Handed on".into(),
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(p.task),
+			},
+		)
+		.await
 		.unwrap();
-	assert!(binding.excluded_reason.is_none());
-	let target = aidash_domain::nodes::NodeAddress::derived("aidash://third", "acme").to_string();
-	let mut policy = p.receiver_policy.clone();
-	policy["policies"].as_array_mut().unwrap().push(json!({"id":"deny-next-hop","effect":"deny","subjects":{"any":true},"actions":["federation.execute"],"resources":{"kinds":["node"],"ids":[target]}}));
-	common::replace_policy(&p.b.store, "acme", policy).await;
-	let pending = common::tool_pending(
-		json!({"response":{"text":"","tool_calls":[{"id":"second-hop","name":"task_delegate","arguments":{"task_id":p.task,"node_id":target,"agent":{"id":"research","version":"1.0.0"}}}],"input_tokens":0,"output_tokens":0},"cursor":0}),
+	// The Home forgets the receiver's executor. `common::replace_policy` keeps
+	// every Agent subject the policy already has, so this replaces it directly.
+	let authorization = aidash_server::authorization::Authorization {
+		pool: p.a.store.pool.clone(),
+	};
+	let current = authorization.snapshot("acme").await.unwrap();
+	let mut policy = serde_json::to_value(&current.bundle).unwrap();
+	let executor = aidash_domain::agent_subject(&node_of(&p.b), "research", "1.0.0");
+	assert!(
+		policy["subjects"]
+			.as_object_mut()
+			.unwrap()
+			.remove(&executor)
+			.is_some(),
+		"the Home knew {executor}"
 	);
-	sqlx::query("UPDATE runs SET phase = 'TOOL_CALL', pending = $1 WHERE id = $2")
+	authorization
+		.replace(
+			"acme",
+			current.revision,
+			serde_json::from_value(policy).unwrap(),
+			"deployment_administrator",
+		)
+		.await
+		.expect("the Home forgets the executor");
+	let agent = EntityRef {
+		id: "research".into(),
+		version: "1.0.0".into(),
+	};
+	assert!(
+		home.delegate_with_key("unknown-executor", child.id, &third.to_string(), &agent)
+			.await
+			.is_err()
+	);
+	let grants: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM authorization_remote_grants WHERE task_id = $1")
+			.bind(child.id)
+			.fetch_one(p.a.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(grants, 0);
+	p.close().await;
+}
+
+/// The receiver's own policy lets its Run's `task_delegate` call hand a Home
+/// Task on (#654): the call passes the tool authorization here as a real Run's
+/// call does, and the Home admits the child on its own Node.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_remote_grant_runs_task_delegate_call_hands_its_child_to_its_home(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.list_onward_tools().await;
+	let run = p.run().await;
+	let home = Home::new(p.b.clone(), run.clone());
+	let child = home
+		.create_task(
+			"tool-hop-child",
+			&NewTask {
+				title: "Tool hop child".into(),
+				description: "Handed on by the model".into(),
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(p.task),
+			},
+		)
+		.await
+		.unwrap();
+	let pending = common::tool_pending(
+		json!({"response":{"text":"","tool_calls":[{"id":"next-hop","name":"task_delegate","arguments":{"task_id":child.id,"node_id":node_of(&p.a),"agent":{"id":"research","version":"1.0.0"}}}],"input_tokens":0,"output_tokens":0},"cursor":0}),
+	);
+	sqlx::query("UPDATE task_executions SET phase = 'TOOL_CALL', pending = $1 WHERE id = $2")
 		.bind(pending)
 		.bind(run.id)
 		.execute(p.b.store.pool.fixture_driver())
@@ -3406,29 +4015,298 @@ async fn binding_backed_remote_delegation_is_rejected_before_target_authority(
 	let run = p.run().await;
 	assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.error);
 	let history = json!(run.context);
-	let error = history["history"][0]["event"]["result"]["error"]
-		.as_str()
-		.unwrap_or_default();
-	assert!(error.contains("one hop"), "{history}");
+	let result = &first_result(&history)["event"]["result"];
+	assert!(result.get("error").is_none(), "{history}");
+	assert_eq!(result["task_id"], json!(child.id), "{history}");
+	assert_eq!(
+		p.a.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.iter()
+			.filter(|run| run.task_id == child.id)
+			.count(),
+		1
+	);
 	p.close().await;
 }
 
+/// An onward hop acts under the grant's whole chain (#654): the receiver's
+/// executor itself must be allowed `federation.execute` on the target Node by
+/// the Home's policy, even though the chain's root person holds it. The deny
+/// names only the third Node, which the grant's own description never checks,
+/// so the grant's other commands still pass and only the hop is refused;
+/// without the deny the same hop goes through.
+#[rstest::rstest]
+#[case::executor_may_not_reach_the_target(true)]
+#[case::control(false)]
+#[tokio::test]
+async fn an_onward_hop_is_refused_when_an_agent_in_the_chain_may_not_delegate(
+	#[case] denied: bool,
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.list_onward_tools().await;
+	let third =
+		p.a.config
+			.deployment
+			.node(common::second_node_in(p.a.store.pool.fixture_driver(), "acme").await);
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let research =
+		p.a.registry
+			.get(&tenant, "research", "1.0.0")
+			.await
+			.unwrap();
+	common::approve_agent_on(&p.a, "acme", &research, &third).await;
+	let home = Home::new(p.b.clone(), p.run().await);
+	let child = home
+		.create_task(
+			"chain-child",
+			&NewTask {
+				title: "Chain child".into(),
+				description: "Handed on".into(),
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(p.task),
+			},
+		)
+		.await
+		.unwrap();
+	if denied {
+		// Alice may hand work to the third Node; the receiver's executor may not.
+		let executor = aidash_domain::agent_subject(&node_of(&p.b), "research", "1.0.0");
+		let authorization = aidash_server::authorization::Authorization {
+			pool: p.a.store.pool.clone(),
+		};
+		let snapshot = authorization.snapshot("acme").await.unwrap();
+		let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
+		bundle["policies"].as_array_mut().unwrap().push(json!({
+			"id":"executor-may-not-reach-the-third-node","effect":"deny","subjects":{"ids":[executor]},
+			"actions":["federation.execute"],"resources":{"kinds":["node"],"ids":[third.to_string()]}
+		}));
+		common::replace_policy(&p.a.store, "acme", bundle).await;
+	}
+	// The grant's own commands pass the chain's checks either way.
+	let read = home.read_record("task", &child.id.to_string()).await;
+	assert!(read.is_ok(), "{read:?}");
+	let agent = EntityRef {
+		id: "research".into(),
+		version: "1.0.0".into(),
+	};
+	let handed = home
+		.delegate_with_key("chain-hop", child.id, &third.to_string(), &agent)
+		.await;
+	assert_eq!(handed.is_err(), denied, "{handed:?}");
+	let grants: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM authorization_remote_grants WHERE task_id = $1")
+			.bind(child.id)
+			.fetch_one(p.a.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(grants, if denied { 0 } else { 1 });
+	p.close().await;
+}
+
+/// A repeat of an onward `delegate` under the same key, as a harness sends one
+/// after losing its lease, answers the Delegation the first call made once the
+/// target has claimed the child, instead of refusing a hand-on that happened,
+/// and prepares no second grant (#1013 review). Other input under the key is
+/// still a conflict.
 #[rstest::rstest]
 #[tokio::test]
-async fn scoped_remote_agent_cannot_delegate_a_child_task(#[future(awt)] scoped_pair: Pair) {
+async fn a_repeated_onward_delegation_answers_its_first_delegation_after_the_target_claimed(
+	#[future(awt)] scoped_pair: Pair,
+) {
 	let p = scoped_pair;
-	let run = p.run().await;
-	let excluded = run
-		.context
-		.binding_snapshot
-		.as_ref()
-		.unwrap()
-		.bindings
-		.iter()
-		.find(|binding| binding.definition.config["operation"] == "task_delegate")
+	p.list_onward_tools().await;
+	let third =
+		p.a.config
+			.deployment
+			.node(common::second_node_in(p.a.store.pool.fixture_driver(), "acme").await);
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let research =
+		p.a.registry
+			.get(&tenant, "research", "1.0.0")
+			.await
+			.unwrap();
+	common::approve_agent_on(&p.a, "acme", &research, &third).await;
+	let home = Home::new(p.b.clone(), p.run().await);
+	let child = home
+		.create_task(
+			"replayed-child",
+			&NewTask {
+				title: "Replayed child".into(),
+				description: "Handed on once".into(),
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(p.task),
+			},
+		)
+		.await
 		.unwrap();
-	assert!(excluded.excluded_reason.is_none());
-	let home = Home::new(p.b.clone(), run);
+	let agent = EntityRef {
+		id: "research".into(),
+		version: "1.0.0".into(),
+	};
+	let first = home
+		.delegate_with_key("replayed-hop", child.id, &third.to_string(), &agent)
+		.await
+		.unwrap();
+	// The third Node's executor claims the child, so it is no longer open.
+	let claimed = sqlx::query(
+		"UPDATE tasks SET owner = $1, status = 'CLAIMED', revision = revision + 1 WHERE id = $2",
+	)
+	.bind(aidash_domain::qualified_agent(&third, "research", "1.0.0"))
+	.bind(child.id)
+	.execute(p.a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(claimed.rows_affected(), 1);
+	let again = home
+		.delegate_with_key("replayed-hop", child.id, &third.to_string(), &agent)
+		.await
+		.unwrap();
+	assert_eq!(json!(again), json!(first));
+	let grants: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM authorization_remote_grants WHERE task_id = $1")
+			.bind(child.id)
+			.fetch_one(p.a.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(grants, 1);
+	let other = home
+		.delegate_with_key("replayed-hop", child.id, &node_of(&p.b), &agent)
+		.await;
+	assert!(other.is_err(), "{other:?}");
+	p.close().await;
+}
+
+/// Another Tenant's Node reaches only a `node_event` trigger that names it
+/// (#1013): an open trigger refuses it, as an unknown one does.
+#[rstest::rstest]
+#[tokio::test]
+async fn another_tenants_node_wakes_only_a_trigger_that_names_it(#[future(awt)] scoped_pair: Pair) {
+	let p = scoped_pair;
+	let thread =
+		p.a.store
+			.task(&TEST_FIXTURE, p.task)
+			.await
+			.unwrap()
+			.thread_id;
+	let (status, duty) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/threads/{thread}/duties"),
+		json!({"title":"Partner events","mission":"Read what the partner sent.","agent":{"id":"research","version":"1.0.0"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{duty}");
+	let id = duty["id"].as_str().unwrap().to_owned();
+	let mut triggers = vec![];
+	for body in [
+		json!({"kind":"node_event"}),
+		json!({"kind":"node_event","from_node":node_of(&p.b)}),
+	] {
+		let (status, trigger) = request(
+			&p.aa,
+			&p.token,
+			"POST",
+			&format!("/api/duties/{id}/triggers"),
+			body,
+		)
+		.await;
+		assert_eq!(status, 200, "{trigger}");
+		triggers.push(trigger["id"].as_str().unwrap().to_owned());
+	}
+	// The receiver's Node sends as itself, as `duty_notify` does across Tenants.
+	let sender = aidash_domain::federation::route::Sender {
+		tenant: aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+		node: Some(aidash_domain::nodes::NodeName::derived("acme")),
+		subject: None,
+	};
+	let send = |trigger: String| {
+		let f = p.b.clone();
+		let sender = sender.clone();
+		let target = node_of(&p.a);
+		async move {
+			f.request::<Value>(
+				&sender,
+				&target,
+				reqwest::Method::POST,
+				"/scoped/duty-events",
+				Some(&json!({"trigger_id": trigger, "payload": {"note": "from the partner"}})),
+			)
+			.await
+		}
+	};
+	assert!(send(triggers[0].clone()).await.is_err());
+	let receipt = send(triggers[1].clone()).await.unwrap();
+	assert!(receipt["event_id"].is_string(), "{receipt}");
+	let (status, events) = request(
+		&p.aa,
+		&p.token,
+		"GET",
+		&format!("/api/duties/{id}/events"),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{events}");
+	assert_eq!(events.as_array().unwrap().len(), 1, "{events}");
+	assert_eq!(events[0]["payload"]["from_node"], node_of(&p.b));
+	p.close().await;
+}
+
+/// Across Tenants a hop through the Home needs both Federation tool lists to
+/// name the tool (ADR 0139): with the default lists the Home serves neither
+/// `discover` nor `delegate`, so nothing is handed on.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_hop_needs_both_lists_to_name_the_tool(#[future(awt)] scoped_pair: Pair) {
+	let p = scoped_pair;
+	let home = Home::new(p.b.clone(), p.run().await);
+	assert!(home.discover_cards(&Default::default()).await.is_err());
+	let child = home
+		.create_task(
+			"unlisted-hop-child",
+			&NewTask {
+				title: "Unlisted hop child".into(),
+				description: "Not handed on".into(),
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: Some(p.task),
+			},
+		)
+		.await
+		.unwrap();
+	let agent = EntityRef {
+		id: "research".into(),
+		version: "1.0.0".into(),
+	};
+	let refused = home
+		.delegate_with_key("unlisted-hop", child.id, &node_of(&p.a), &agent)
+		.await;
+	assert!(refused.is_err(), "{refused:?}");
+	assert!(
+		p.a.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.iter()
+			.all(|run| run.task_id != child.id)
+	);
+	p.close().await;
+}
+
+/// A Remote Grant Run may hand a child back to its Home's own Node (#654).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_remote_grant_run_hands_its_child_back_to_its_homes_own_node(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.list_onward_tools().await;
+	let home = Home::new(p.b.clone(), p.run().await);
 	let child = home
 		.create_task(
 			"scoped-child-create",
@@ -3446,21 +4324,23 @@ async fn scoped_remote_agent_cannot_delegate_a_child_task(#[future(awt)] scoped_
 		id: "research".into(),
 		version: "1.0.0".into(),
 	};
-	// A Remote Grant never lets its Run hand work on.
+	// The second call is the durable replay of the first.
 	for _ in 0..2 {
-		assert!(
-			home.delegate_with_key("scoped-child-delegate", child.id, &node_of(&p.a), &agent)
-				.await
-				.is_err()
-		);
+		let delegation = home
+			.delegate_with_key("scoped-child-delegate", child.id, &node_of(&p.a), &agent)
+			.await
+			.unwrap();
+		assert_eq!(delegation.task_id, child.id);
 	}
-	assert!(
-		!p.a.store
+	assert_eq!(
+		p.a.store
 			.runs(&TEST_FIXTURE)
 			.await
 			.unwrap()
 			.iter()
-			.any(|run| run.task_id == child.id)
+			.filter(|run| run.task_id == child.id)
+			.count(),
+		1
 	);
 	assert!(
 		p.a.store
@@ -3468,7 +4348,7 @@ async fn scoped_remote_agent_cannot_delegate_a_child_task(#[future(awt)] scoped_
 			.await
 			.unwrap()
 			.owner
-			.is_none()
+			.is_some()
 	);
 	p.close().await;
 }
@@ -3476,7 +4356,6 @@ async fn scoped_remote_agent_cannot_delegate_a_child_task(#[future(awt)] scoped_
 #[rstest::rstest]
 #[case("source_policy")]
 #[case("receiver_policy")]
-#[case("expiry")]
 #[case("grant_revocation")]
 #[case("source_credential")]
 #[case("receiver_mapping")]
@@ -3511,27 +4390,6 @@ async fn a_changed_execution_boundary_stops_before_inference(
 				.0,
 				200
 			);
-		}
-		"expiry" => {
-			{
-				let query_bind_1 = p.grant;
-				sqlx::query(
-					&Query::update()
-						.table(Alias::new("authorization_remote_grants"))
-						.value_expr(
-							Alias::new("expires_at"),
-							Expr::cust("CURRENT_TIMESTAMP - INTERVAL '1 second'"),
-						)
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(id=?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(p.a.store.pool.fixture_driver())
-				.await
-			}
-			.unwrap();
 		}
 		"grant_revocation" => {
 			assert_eq!(
@@ -3633,7 +4491,7 @@ async fn a_changed_execution_boundary_stops_before_inference(
 				let query_bind_1 = p.admission;
 				sqlx::query(
 					&Query::update()
-						.table(Alias::new("runs"))
+						.table(Alias::new("task_executions"))
 						.value_expr(Alias::new("agent_version"), Expr::cust("'9.9.9'"))
 						.and_where(SimpleExpr::CustomWithExpr(
 							"(id=?)".to_owned(),
@@ -3662,12 +4520,709 @@ async fn a_changed_execution_boundary_stops_before_inference(
 	assert_eq!(task.status.as_str(), "RUNNING");
 	assert!(
 		p.a.store
-			.snapshot(&TEST_FIXTURE, task.workspace_id)
+			.snapshot(&TEST_FIXTURE, task.thread_id)
 			.await
 			.unwrap()
 			.artifacts
 			.is_empty()
 	);
+	p.close().await;
+}
+
+/// Ends the grant's lifetime in the past on both Nodes, as if it had been
+/// prepared with a short one: the receiver pins the Description the Home
+/// described, `expires_at` included, and compares every later description
+/// with it, so moving only the Home's column would fail for that reason.
+async fn lapse_grant(p: &Pair) {
+	const LAPSED: &str = "2000-01-01T00:00:00Z";
+	sqlx::query(
+		"UPDATE authorization_remote_grants SET expires_at = $2::timestamptz WHERE id = $1",
+	)
+	.bind(p.grant)
+	.bind(LAPSED)
+	.execute(p.a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let pinned = sqlx::query(
+		"UPDATE authorization_remote_admissions SET description = jsonb_set(description, '{expires_at}', to_jsonb($2::text)) WHERE grant_id = $1",
+	)
+	.bind(p.grant)
+	.bind(LAPSED)
+	.execute(p.b.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(pinned.rows_affected(), 1);
+}
+
+/// Round 3 Q5 of the agent activation grilling (#1013): a Remote Grant lives
+/// while its Task is open, however long the Run's Stint sleeps, and ends with
+/// the Task. Its lifetime bounds only the admission.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_sleeping_remote_run_keeps_its_grant_past_its_lifetime_until_its_task_ends(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.step().await;
+	assert_eq!(p.run().await.phase().as_str(), "THINKING");
+	// The Run sleeps past its grant's lifetime, as it would on a three-day approval.
+	lapse_grant(&p).await;
+	// The Home's requester still reaches it, and the receiver takes the input.
+	let messages = format!("/api/tasks/{}/remote-grants/{}/messages", p.task, p.grant);
+	let sent = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&messages,
+		json!({"id":Uuid::new_v4(),"content":"Still there after the weekend?"}),
+	)
+	.await;
+	assert_eq!(sent.0, 200, "{}", sent.1);
+	assert_eq!(
+		p.b.store
+			.run_inputs(&TEST_FIXTURE, p.admission)
+			.await
+			.unwrap()
+			.len(),
+		1
+	);
+	let (status, states) = request(
+		&p.aa,
+		&p.token,
+		"GET",
+		&format!("/api/tasks/{}/remote-executions", p.task),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{states}");
+	assert_eq!(states.as_array().unwrap().len(), 1, "{states}");
+	// Its next boundary describes the grant afresh and goes on.
+	p.step().await;
+	let run = p.run().await;
+	assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.error);
+	assert!(!p.requests.lock().await.is_empty());
+	// Once the Task has ended, the grant has too. The receiver took the message
+	// above; its fence would otherwise hold the Task open until the Run answers.
+	sqlx::query("UPDATE remote_run_message_fences SET consumed = true WHERE task_id = $1")
+		.bind(p.task)
+		.execute(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
+		.bind(p.task)
+		.execute(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let ended = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&messages,
+		json!({"id":Uuid::new_v4(),"content":"After the end"}),
+	)
+	.await;
+	assert_ne!(ended.0, 200, "{}", ended.1);
+	p.close().await;
+}
+
+impl Pair {
+	/// The receiver's Run is paused on its only call, `task_delegate`, because
+	/// the Home's Federation Tool Request lacks it, so the Home's people are
+	/// asked (ADR 0139). Answers the call's key.
+	async fn pause_receiver_on_home_ask(&self) -> String {
+		use aidash_domain::federation::tool_lists::{Lacking, ToolAsk};
+		use aidash_domain::provider::{ModelResponse, ToolCall};
+		use aidash_domain::run_state::{
+			PausedCall, RecoveryState, RunState, ToolCallState, encode,
+		};
+		let key = self.declined_key();
+		let state = RunState::ToolCall(Box::new(ToolCallState {
+			response: ModelResponse {
+				tool_calls: vec![ToolCall {
+					id: "call-0".into(),
+					name: "task_delegate".into(),
+					arguments: json!({"task_id": Uuid::nil()}),
+				}],
+				..Default::default()
+			},
+			response_epoch: DECLINE_EPOCH,
+			..Default::default()
+		}));
+		let recovery = RecoveryState {
+			paused_call: Some(PausedCall {
+				key: key.clone(),
+				index: 0,
+				replay_safe: true,
+				tool: "task_delegate".into(),
+				tool_call: None,
+				kind: aidash_domain::tool::RefusalKind::OtherNode,
+				ask: Some(ToolAsk {
+					key: "task_delegate".into(),
+					lacking: Lacking {
+						home: true,
+						receiver: false,
+					},
+				}),
+			}),
+			..Default::default()
+		};
+		let phase = serde_json::to_value(state.phase()).unwrap();
+		sqlx::query(
+			"UPDATE task_executions SET pending = $1, phase = $2, control = 'PAUSED', control_source = 'system', lease_owner = NULL, \
+			 lease_until = NULL, error = 'task_delegate: the other Node refused' WHERE id = $3",
+		)
+		.bind(encode(&state, &recovery).unwrap())
+		.bind(phase.as_str().unwrap())
+		.bind(self.admission)
+		.execute(self.b.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		key
+	}
+}
+
+/// One liveness rule on the Home (#1013 review): a started grant that sleeps on
+/// a tool ask past its lifetime, its renewal missed, still lets the Home's
+/// people see the ask and answer it.
+#[rstest::rstest]
+#[tokio::test]
+async fn the_home_answers_the_tool_ask_of_a_run_that_slept_past_its_grants_lifetime(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.step().await;
+	let call = p.pause_receiver_on_home_ask().await;
+	lapse_grant(&p).await;
+	let node = common::default_node(&p.a.store, "acme").await.node;
+	let receiver = node_of(&p.b).replace(':', "%3A").replace('/', "%2F");
+	let asks = format!("/api/tenants/acme/nodes/{node}/registrations/{receiver}/tool-asks");
+	let administrator = common::BrowserMapping::new(&p.a, "acme", "alice").await;
+	let (status, listed) = administrator.send("GET", &asks, Value::Null).await;
+	assert_eq!(status, 200, "{listed}");
+	let ask = listed["asks"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|ask| ask["side"] == "home")
+		.unwrap_or_else(|| panic!("the Home lists its ask: {listed}"));
+	assert_eq!(ask["id"], json!(p.grant), "{listed}");
+	assert_eq!(ask["call"], json!(call), "{listed}");
+	assert_eq!(ask["key"], "task_delegate", "{listed}");
+	let (status, answered) = administrator
+		.send(
+			"POST",
+			&format!("{asks}/{}/answer", p.grant),
+			json!({"choice": "run_only", "key": "task_delegate", "call": call}),
+		)
+		.await;
+	assert_eq!(status, 200, "{answered}");
+	assert_eq!(answered["resumed"], true, "{answered}");
+	let additions: Value = sqlx::query_scalar(
+		"SELECT tool_request_additions FROM authorization_remote_grants WHERE id = $1",
+	)
+	.bind(p.grant)
+	.fetch_one(p.a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!(
+		additions.to_string().contains("task_delegate"),
+		"{additions}"
+	);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn home_tool_asks_find_a_waiting_run_beyond_the_first_25_live_grants(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.step().await;
+	let call = p.pause_receiver_on_home_ask().await;
+	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let db = p.a.store.pool.fixture_driver();
+	let mut grants = vec![p.grant];
+	let receiver = node_of(&p.b);
+	for index in 0..25 {
+		let (status, created) = request(
+			&p.aa,
+			&p.token,
+			"POST",
+			&format!("/api/threads/{}/tasks", task.thread_id),
+			json!({"title": format!("Other remote task {index}"), "description": "Unrelated work"}),
+		)
+		.await;
+		assert_eq!(status, 200, "{created}");
+		let task_id: Uuid = serde_json::from_value(created["id"].clone()).unwrap();
+		// Sort these before the waiting Run's v4 grant when their expiry ties.
+		let grant = Uuid::from_u128(index + 1);
+		grants.push(grant);
+		let path = format!("/api/tasks/{task_id}/remote-grants");
+		let (status, prepared) = request(
+			&p.aa, &p.token, "POST", &path,
+			json!({"id":grant,"node_id":receiver,"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300,"semantic":{"mode":"disabled"}}),
+		)
+		.await;
+		assert_eq!(status, 200, "{prepared}");
+		let (status, activated) = request(
+			&p.aa,
+			&p.token,
+			"POST",
+			&format!("{path}/{grant}/activate"),
+			json!({}),
+		)
+		.await;
+		assert_eq!(status, 200, "{activated}");
+		// Record the receiver's claim without stepping its Run into model work.
+		let binding = Query::select()
+			.expr(Expr::constant_true())
+			.from(Alias::new("authorization_remote_execution"))
+			.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+			.and_where(Expr::col("activated_at").is_not_null())
+			.to_owned();
+		let claim = sqlx::query(
+			&Query::update()
+				.table(Alias::new("tasks"))
+				.value(
+					Alias::new("owner"),
+					task.owner
+						.as_deref()
+						.expect("the receiver owns the original Task"),
+				)
+				.value(Alias::new("status"), "CLAIMED")
+				.and_where(Expr::col("id").eq(Expr::value(task_id)))
+				.and_where(Expr::exists(binding))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(db)
+		.await
+		.unwrap();
+		assert_eq!(claim.rows_affected(), 1, "{activated}");
+	}
+	sqlx::query(
+		&Query::update()
+			.table(Alias::new("authorization_remote_grants"))
+			.value(
+				Alias::new("expires_at"),
+				chrono::Utc::now() + chrono::Duration::hours(1),
+			)
+			.and_where(Expr::col("id").is_in(grants.into_iter().map(Expr::value)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(db)
+	.await
+	.unwrap();
+	let node = common::default_node(&p.a.store, "acme").await.node;
+	let receiver = receiver.replace(':', "%3A").replace('/', "%2F");
+	let asks = format!("/api/tenants/acme/nodes/{node}/registrations/{receiver}/tool-asks");
+	let administrator = common::BrowserMapping::new(&p.a, "acme", "alice").await;
+	let (status, listed) = administrator.send("GET", &asks, Value::Null).await;
+	assert_eq!(status, 200, "{listed}");
+	assert_eq!(listed["asks"], json!([]), "{listed}");
+	let cursor = listed["next_cursor"]
+		.as_str()
+		.expect("another candidate page");
+	let cursor = percent_encoding::utf8_percent_encode(cursor, percent_encoding::NON_ALPHANUMERIC);
+	let (status, listed) = administrator
+		.send("GET", &format!("{asks}?cursor={cursor}"), Value::Null)
+		.await;
+	assert_eq!(status, 200, "{listed}");
+	assert_eq!(listed.get("next_cursor"), None, "{listed}");
+	let home: Vec<_> = listed["asks"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|ask| ask["side"] == "home")
+		.collect();
+	assert_eq!(home.len(), 1, "{listed}");
+	assert_eq!(home[0]["id"], json!(p.grant), "{listed}");
+	assert_eq!(home[0]["call"], json!(call), "{listed}");
+	assert_eq!(home[0]["task_title"], json!(task.title), "{listed}");
+	let (status, invalid) = administrator
+		.send("GET", &format!("{asks}?cursor=invalid"), Value::Null)
+		.await;
+	assert_eq!(status, 400, "{invalid}");
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn home_tool_asks_resume_only_the_matching_system_pause(#[future(awt)] scoped_pair: Pair) {
+	let p = scoped_pair;
+	p.step().await;
+	let call = p.pause_receiver_on_home_ask().await;
+	let receiver = common::default_node(&p.b.store, "acme").await;
+	let path = format!(
+		"/federation/v0.1/scoped/execution/admissions/{}/control",
+		p.admission
+	);
+	let resume = |call, key| {
+		common::peer_request(
+			&p.ba,
+			(&p.a, "acme"),
+			&receiver,
+			"",
+			&path,
+			json!({"grant_id": p.grant, "action": "resume", "tool_ask": {"call": call, "key": key}}),
+		)
+	};
+	let revision = p.run().await.control_revision;
+	for target in [
+		("stale-call", "task_delegate"),
+		(call.as_str(), "stale-tool"),
+	] {
+		let (status, body) = resume(target.0, target.1).await;
+		assert_eq!(status, 409, "{body}");
+		assert_eq!(p.run().await.control_revision, revision);
+	}
+	let (status, body) = resume(&call, "task_delegate").await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(p.run().await.control, aidash_domain::RunControl::Active);
+
+	p.pause_receiver_on_call().await;
+	let revision = p.run().await.control_revision;
+	let (status, body) = resume(&call, "task_delegate").await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(p.run().await.control_revision, revision);
+
+	let overwritten_call = p.pause_receiver_on_home_ask().await;
+	let (status, body) = common::peer_request(
+		&p.ba,
+		(&p.a, "acme"),
+		&receiver,
+		"",
+		&path,
+		json!({"grant_id": p.grant, "action": "pause"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let paused = p.run().await;
+	let (status, body) = resume(&overwritten_call, "task_delegate").await;
+	assert_eq!(status, 409, "{body}");
+	let after = p.run().await;
+	assert_eq!(after.control, aidash_domain::RunControl::Paused);
+	assert_eq!(after.control_source, aidash_domain::ControlSource::Tenant);
+	assert_eq!(after.control_revision, paused.control_revision);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn home_control_revalidates_the_grants_disabled_identity(#[future(awt)] scoped_pair: Pair) {
+	let p = scoped_pair;
+	p.step().await;
+	let browser = common::BrowserMapping::new(&p.a, "acme", "alice").await;
+	let credential = Uuid::parse_str(&browser.credential).unwrap();
+	let db = p.a.store.pool.fixture_driver();
+	// Give the fixture grant the dashboard credential of the same Home subject.
+	sqlx::query(
+		&Query::update()
+			.table(Alias::new("authorization_remote_grants"))
+			.value(Alias::new("credential_id"), credential)
+			.and_where(Expr::col("id").eq(Expr::value(p.grant)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(db)
+	.await
+	.unwrap();
+	let receiver = common::default_node(&p.b.store, "acme").await;
+	let path = format!(
+		"/federation/v0.1/scoped/execution/admissions/{}/control",
+		p.admission
+	);
+	let resume = |input| common::peer_request(&p.ba, (&p.a, "acme"), &receiver, "", &path, input);
+	let call = p.pause_receiver_on_home_ask().await;
+	let input = json!({"grant_id": p.grant, "action": "resume", "tool_ask": {"call": call, "key": "task_delegate"}});
+	let (status, body) = resume(input.clone()).await;
+	assert_eq!(status, 200, "{body}");
+	p.pause_receiver_on_home_ask().await;
+	let paused = p.run().await;
+	let identity = Query::select()
+		.column(Alias::new("identity_id"))
+		.from(Alias::new("dashboard_mappings"))
+		.and_where(Expr::col("credential_id").eq(Expr::value(credential)))
+		.to_owned();
+	let result = sqlx::query(
+		&Query::update()
+			.table(Alias::new("dashboard_identities"))
+			.value_expr(Alias::new("disabled_at"), Expr::current_timestamp())
+			.and_where(Expr::col("id").in_subquery(identity))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(db)
+	.await
+	.unwrap();
+	assert_eq!(result.rows_affected(), 1);
+	for input in [input, json!({"grant_id": p.grant, "action": "resume"})] {
+		let (status, body) = resume(input).await;
+		assert_eq!(status, 403, "{body}");
+		let after = p.run().await;
+		assert_eq!(after.control, aidash_domain::RunControl::Paused);
+		assert_eq!(after.control_revision, paused.control_revision);
+	}
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn home_control_keeps_the_receivers_safety_stop(#[future(awt)] scoped_pair: Pair) {
+	let p = scoped_pair;
+	p.step().await;
+	let call = p.pause_receiver_on_home_ask().await;
+	let revision = p.run().await.control_revision;
+	let token = format!("Bearer {}", p.b.config.api_token);
+	let operation = Uuid::new_v4().to_string();
+	let stop = common::http_response(
+		&p.ba,
+		"POST",
+		&format!("/api/executions/{}/management", p.admission),
+		&[("authorization", &token), ("content-type", "application/json"), ("idempotency-key", &operation)],
+		&serde_json::to_vec(&json!({"tenant":"acme","action":"pause","expected_control_revision":revision,"reason":"stop the receiver"})).unwrap(),
+	)
+	.await;
+	assert_eq!(stop.status_code(), 200, "{:?}", stop.body());
+	let stopped = p.run().await;
+	assert_eq!(
+		stopped.control_source,
+		aidash_domain::ControlSource::DeploymentAdministrator
+	);
+	let receiver = common::default_node(&p.b.store, "acme").await;
+	let prefix = format!(
+		"/federation/v0.1/scoped/execution/admissions/{}",
+		p.admission
+	);
+	let control = format!("{prefix}/control");
+	let declines = format!("{prefix}/declined-calls");
+	for (path, input) in [
+		(&control, json!({"grant_id": p.grant, "action": "resume"})),
+		(
+			&control,
+			json!({"grant_id": p.grant, "action": "resume", "tool_ask": {"call": call, "key": "task_delegate"}}),
+		),
+		(&control, json!({"grant_id": p.grant, "action": "pause"})),
+		(&declines, json!({"grant_id": p.grant, "call": call})),
+	] {
+		let (status, body) =
+			common::peer_request(&p.ba, (&p.a, "acme"), &receiver, "", path, input).await;
+		assert_eq!(status, 409, "{body}");
+		let after = p.run().await;
+		assert_eq!(after.control, aidash_domain::RunControl::Paused);
+		assert_eq!(after.control_source, stopped.control_source);
+		assert_eq!(after.control_revision, stopped.control_revision);
+	}
+	p.close().await;
+}
+
+/// The hourly renewal (ADR 0109 amendment of 2026-11-17) uses the Home's one
+/// liveness rule (#1013 review): a grant whose activation the Home never
+/// recorded is not renewed, though its Run is bound and its Task claimed. Once
+/// the activation is recorded, the same grant is.
+#[rstest::rstest]
+#[tokio::test]
+async fn the_renewal_extends_only_a_grant_whose_activation_was_recorded(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.step().await;
+	let home = p.a.store.pool.fixture_driver();
+	// Ten minutes left, inside the renewal window.
+	sqlx::query(
+		"UPDATE authorization_remote_grants SET expires_at = clock_timestamp() + interval '10 minutes' WHERE id = $1",
+	)
+	.bind(p.grant)
+	.execute(home)
+	.await
+	.unwrap();
+	let unrecorded = sqlx::query(
+		"UPDATE authorization_remote_execution SET activated_at = NULL WHERE grant_id = $1",
+	)
+	.bind(p.grant)
+	.execute(home)
+	.await
+	.unwrap();
+	assert_eq!(unrecorded.rows_affected(), 1);
+	sqlx::query("UPDATE tasks SET status = 'CLAIMED' WHERE id = $1")
+		.bind(p.task)
+		.execute(home)
+		.await
+		.unwrap();
+	let expiry = async || -> chrono::DateTime<chrono::Utc> {
+		sqlx::query_scalar("SELECT expires_at FROM authorization_remote_grants WHERE id = $1")
+			.bind(p.grant)
+			.fetch_one(home)
+			.await
+			.unwrap()
+	};
+	let before = expiry().await;
+	let pass = aidash_server::apps::identity::services::remote_renewal::sweep(&p.a)
+		.await
+		.unwrap();
+	assert_eq!(pass.renewed, 0, "{pass:?}");
+	assert_eq!(expiry().await, before);
+	sqlx::query(
+		"UPDATE authorization_remote_execution SET activated_at = clock_timestamp() WHERE grant_id = $1",
+	)
+	.bind(p.grant)
+	.execute(home)
+	.await
+	.unwrap();
+	let pass = aidash_server::apps::identity::services::remote_renewal::sweep(&p.a)
+		.await
+		.unwrap();
+	assert_eq!(pass.renewed, 1, "{pass:?}");
+	assert!(
+		expiry().await > before + chrono::Duration::minutes(30),
+		"renewed by another hour"
+	);
+	p.close().await;
+}
+
+/// A started grant lives past its lifetime while its Task is open (#1013), so
+/// the Viewer's requests about its Run re-evaluate the grant's whole chain
+/// first: once the requester may no longer delegate across Nodes, a sleeping
+/// Run's Working Area is out of their reach (#1013 review).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_broken_chain_refuses_the_viewer_of_a_sleeping_remote_run(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.step().await;
+	p.step().await;
+	lapse_grant(&p).await;
+	let inspect = format!("/api/executions/{}/remote-preview", p.admission);
+	let (status, inspection) = request(&p.aa, &p.token, "GET", &inspect, json!(null)).await;
+	assert_eq!(status, 200, "the chain holds: {inspection}");
+	let authorization = aidash_server::authorization::Authorization {
+		pool: p.a.store.pool.clone(),
+	};
+	let snapshot = authorization.snapshot("acme").await.unwrap();
+	let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
+	bundle["policies"].as_array_mut().unwrap().push(json!({
+		"id":"alice-stays-home","effect":"deny","subjects":{"ids":["alice"]},
+		"actions":["federation.execute"],"resources":{"kinds":["node"]}
+	}));
+	common::replace_policy(&p.a.store, "acme", bundle).await;
+	let (status, body) = request(&p.aa, &p.token, "GET", &inspect, json!(null)).await;
+	assert_eq!(status, 403, "{body}");
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/executions/{}/preview-tickets", p.admission),
+		json!({"kind": "file", "area_id": Uuid::new_v4(), "file_id": Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 403, "{body}");
+	p.close().await;
+}
+
+/// A message citing a File version of a sleeping remote Run asks its Node to
+/// retain it only while the grant's whole chain holds (#1013 review): with the
+/// chain intact the request reaches the receiving Node, which has no preview
+/// host here; once the requester may no longer delegate across Nodes it is
+/// refused before the message is written.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_broken_chain_refuses_retaining_a_cited_file_version_of_a_sleeping_remote_run(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.step().await;
+	p.step().await;
+	lapse_grant(&p).await;
+	let thread =
+		p.a.store
+			.task(&TEST_FIXTURE, p.task)
+			.await
+			.unwrap()
+			.thread_id;
+	let cite = async || {
+		request(
+			&p.aa,
+			&p.token,
+			"POST",
+			&format!("/api/threads/{thread}/channel-messages"),
+			json!({
+				"content": "See the draft",
+				"idempotency_key": Uuid::new_v4(),
+				"file_versions": [{"area_id": Uuid::new_v4(), "file_id": Uuid::new_v4(), "run_id": p.admission}],
+			}),
+		)
+		.await
+	};
+	let (status, body) = cite().await;
+	assert_eq!(status, 409, "the receiving Node is asked: {body}");
+	assert!(body.to_string().contains("PREVIEW_UNAVAILABLE"), "{body}");
+	let authorization = aidash_server::authorization::Authorization {
+		pool: p.a.store.pool.clone(),
+	};
+	let snapshot = authorization.snapshot("acme").await.unwrap();
+	let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
+	bundle["policies"].as_array_mut().unwrap().push(json!({
+		"id":"alice-stays-home","effect":"deny","subjects":{"ids":["alice"]},
+		"actions":["federation.execute"],"resources":{"kinds":["node"]}
+	}));
+	common::replace_policy(&p.a.store, "acme", bundle).await;
+	let (status, body) = cite().await;
+	assert_eq!(status, 403, "{body}");
+	p.close().await;
+}
+
+/// A receiving Node's deny on the trusted `source_thread_id` of a Home Thread
+/// (once `source_workspace_id`; identity 0111 rewrites stored policies) refuses
+/// a remote Run's tool on that Thread, and only there.
+#[rstest::rstest]
+#[case::that_thread(true)]
+#[case::another_thread(false)]
+#[tokio::test]
+async fn a_receivers_deny_on_the_source_thread_refuses_a_remote_runs_tool(
+	#[case] that_thread: bool,
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let home_thread =
+		p.a.store
+			.task(&TEST_FIXTURE, p.task)
+			.await
+			.unwrap()
+			.thread_id;
+	let thread = if that_thread {
+		home_thread
+	} else {
+		Uuid::new_v4()
+	};
+	let mut policy = p.receiver_policy.clone();
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id":"no-tools-for-that-thread","effect":"deny","subjects":{"any":true},
+		"actions":["tool.invoke"],"resources":{"kinds":["tool"]},
+		"condition":{"op":"eq","left":{"source":"resource","path":"/source_thread_id"},"right":{"source":"literal","value":thread}}
+	}));
+	common::replace_policy(&p.b.store, "acme", policy).await;
+	let pending = common::tool_pending(
+		json!({"response":{"text":"","tool_calls":[{"id":"observe","name":"thread_observe","arguments":{}}],"input_tokens":0,"output_tokens":0},"cursor":0}),
+	);
+	sqlx::query("UPDATE task_executions SET phase = 'TOOL_CALL', pending = $1 WHERE id = $2")
+		.bind(pending)
+		.bind(p.admission)
+		.execute(p.b.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	p.step().await;
+	let run = p.run().await;
+	let history = json!(run.context);
+	if that_thread {
+		assert_eq!(run.control.as_str(), "PAUSED", "{:?} {history}", run.error);
+		assert_eq!(
+			run.error.as_deref(),
+			Some("thread_observe: tool.invoke was denied")
+		);
+		assert_eq!(run.phase().as_str(), "TOOL_CALL");
+	} else {
+		assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.error);
+		let result = &first_result(&history)["event"]["result"];
+		assert!(result.get("error").is_none(), "{history}");
+	}
 	p.close().await;
 }
 
@@ -3704,7 +5259,7 @@ async fn remote_inputs_are_durable_and_idempotent_and_controls_remain_scoped(
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
 	assert_eq!(
 		p.a.store
-			.snapshot(&TEST_FIXTURE, task.workspace_id)
+			.snapshot(&TEST_FIXTURE, task.thread_id)
 			.await
 			.unwrap()
 			.messages
@@ -3802,13 +5357,15 @@ impl Pair {
 				index: 0,
 				replay_safe: true,
 				tool: "task_delegate".into(),
+				tool_call: None,
 				kind: aidash_domain::tool::RefusalKind::OtherNode,
+				ask: None,
 			}),
 			..Default::default()
 		};
 		let phase = serde_json::to_value(state.phase()).unwrap();
 		sqlx::query(
-			"UPDATE runs SET pending = $1, phase = $2, control = 'PAUSED', lease_owner = NULL, \
+			"UPDATE task_executions SET pending = $1, phase = $2, control = 'PAUSED', lease_owner = NULL, \
 			 lease_until = NULL, error = 'task_delegate: the other Node refused' WHERE id = $3",
 		)
 		.bind(encode(&state, &recovery).unwrap())
@@ -3885,7 +5442,7 @@ async fn the_home_requester_declines_a_call_a_run_on_the_receiver_is_paused_on(
 		&p.ba,
 		&p.receiver_token,
 		"POST",
-		&format!("/api/runs/{}/declined-calls", p.admission),
+		&format!("/api/executions/{}/declined-calls", p.admission),
 		json!({"call": key}),
 	)
 	.await;
@@ -3901,7 +5458,7 @@ async fn the_home_requester_declines_a_call_a_run_on_the_receiver_is_paused_on(
 		&p.token,
 		"POST",
 		&p.decline_path(),
-		json!({"call": key}),
+		json!({"call": key, "rest_of_run": true}),
 	)
 	.await;
 	assert_eq!(status, 200, "{declined}");
@@ -3948,16 +5505,27 @@ async fn the_home_requester_declines_a_call_a_run_on_the_receiver_is_paused_on(
 	assert_eq!(status, 409, "{stale}");
 
 	// The receiver's event says the Home declined it and names no one; the Home's names the person.
-	let there = Pair::events_of(&p.b, p.admission, "run.call_declined").await;
+	let there = Pair::events_of(&p.b, p.admission, "execution.call_declined").await;
 	assert_eq!(there.len(), 1, "{there:?}");
 	assert_eq!(there[0]["by"], "home");
 	assert_eq!(there[0]["kind"], "other_node");
+	assert_eq!(there[0]["rest_of_run"], true);
+	let receiver = p.run().await;
+	assert!(
+		receiver
+			.recovery
+			.standing_declines
+			.iter()
+			.any(|decision| decision.tool == "task_delegate"
+				&& decision.kind == aidash_domain::tool::RefusalKind::OtherNode)
+	);
 	assert!(!there[0].to_string().contains("alice"), "{}", there[0]);
 	let here = p.home_events("remote.call_declined").await;
 	assert_eq!(here.len(), 1, "{here:?}");
 	assert_eq!(here[0]["by"], "alice");
 	assert_eq!(here[0]["tool"], "task_delegate");
 	assert_eq!(here[0]["kind"], "other_node");
+	assert_eq!(here[0]["rest_of_run"], true);
 	assert_eq!(here[0]["call"], key);
 	assert!(
 		!here[0].to_string().contains("task.delegate"),
@@ -3979,11 +5547,26 @@ async fn a_home_member_who_is_not_the_requester_needs_run_decline_call(
 	let mut bundle = p.source_policy.clone();
 	bundle["subjects"]["mia"] = json!({"kind":"user"});
 	bundle["policies"].as_array_mut().unwrap().push(json!({
+		"id":"mia-no-task-read","effect":"deny","subjects":{"ids":["mia"]},
+		"actions":["task.read"],"resources":{"kinds":["*"]}
+	}));
+	common::replace_policy(&p.a.store, "acme", bundle.clone()).await;
+	let mia = common::subject_credential(&p.a.store, "acme", "mia").await;
+	let path = format!("/api/tasks/{}/remote-executions", p.task);
+	let (status, body) = request(&p.aa, &mia, "GET", &path, json!({})).await;
+	assert_eq!(status, 403, "{body}");
+	bundle["policies"]
+		.as_array_mut()
+		.unwrap()
+		.retain(|policy| policy["id"] != "mia-no-task-read");
+	bundle["policies"].as_array_mut().unwrap().push(json!({
 		"id":"mia-no-decline","effect":"deny","subjects":{"ids":["mia"]},
 		"actions":["run.decline_call"],"resources":{"kinds":["*"]}
 	}));
 	common::replace_policy(&p.a.store, "acme", bundle).await;
-	let mia = common::subject_credential(&p.a.store, "acme", "mia").await;
+	let (status, states) = request(&p.aa, &mia, "GET", &path, json!({})).await;
+	assert_eq!(status, 200, "{states}");
+	assert_eq!(states, json!([]));
 
 	let (status, body) =
 		request(&p.aa, &mia, "POST", &p.decline_path(), json!({"call": key})).await;
@@ -3994,7 +5577,49 @@ async fn a_home_member_who_is_not_the_requester_needs_run_decline_call(
 	// Without the denial the same request is allowed for someone who is not the requester.
 	let mut bundle = p.source_policy.clone();
 	bundle["subjects"]["mia"] = json!({"kind":"user"});
+	bundle["policies"].as_array_mut().unwrap().push(json!({
+		"id":"mia-no-control-or-delegation","effect":"deny","subjects":{"ids":["mia"]},
+		"actions":["run.control", "task.delegate"],"resources":{"kinds":["*"]}
+	}));
 	common::replace_policy(&p.a.store, "acme", bundle).await;
+	let (status, states) = request(&p.aa, &mia, "GET", &path, json!({})).await;
+	assert_eq!(status, 200, "{states}");
+	assert_eq!(states.as_array().unwrap().len(), 1, "{states}");
+	assert_eq!(states[0]["view"], "holder");
+	assert_eq!(states[0]["grant"]["id"], p.grant.to_string());
+	assert_eq!(states[0]["execution"]["control"], "PAUSED");
+	assert_eq!(states[0]["execution"]["declinable_call"]["call"], key);
+	assert_eq!(states[0].as_object().unwrap().len(), 3, "{states}");
+	assert_eq!(states[0]["grant"].as_object().unwrap().len(), 3, "{states}");
+	assert_eq!(
+		states[0]["execution"].as_object().unwrap().len(),
+		2,
+		"{states}"
+	);
+	assert!(states[0].get("human_requests").is_none(), "{states}");
+	assert!(states[0].get("semantic").is_none(), "{states}");
+	// A revoked Home grant must never offer a call, even while the receiver remains paused.
+	sqlx::query("UPDATE authorization_remote_grants SET revoked = true WHERE id = $1")
+		.bind(p.grant)
+		.execute(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let (status, stale) = request(&p.aa, &mia, "GET", &path, json!({})).await;
+	assert_eq!(status, 200, "{stale}");
+	assert_eq!(stale, json!([]));
+	sqlx::query("UPDATE authorization_remote_grants SET revoked = false WHERE id = $1")
+		.bind(p.grant)
+		.execute(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	// Past its lifetime a held grant still offers the call while its Task is
+	// open, and the call can still be declined: the Run sleeps on it, and its
+	// grant lives until the Task ends (#1013).
+	lapse_grant(&p).await;
+	let (status, sleeping) = request(&p.aa, &mia, "GET", &path, json!({})).await;
+	assert_eq!(status, 200, "{sleeping}");
+	assert_eq!(sleeping.as_array().unwrap().len(), 1, "{sleeping}");
+	assert_eq!(sleeping[0]["execution"]["declinable_call"]["call"], key);
 	let (status, declined) =
 		request(&p.aa, &mia, "POST", &p.decline_path(), json!({"call": key})).await;
 	assert_eq!(status, 200, "{declined}");
@@ -4097,7 +5722,7 @@ async fn revocation_during_remote_inference_discards_response_and_cancel_closes_
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
 	let snapshot =
 		p.a.store
-			.snapshot(&TEST_FIXTURE, task.workspace_id)
+			.snapshot(&TEST_FIXTURE, task.thread_id)
 			.await
 			.unwrap();
 	assert!(snapshot.artifacts.is_empty());
@@ -4181,7 +5806,7 @@ async fn peer_outage_and_both_node_restarts_reconcile_one_scoped_execution(
 					.task(&TEST_FIXTURE, p.task)
 					.await
 					.unwrap()
-					.workspace_id
+					.thread_id
 			)
 			.await
 			.unwrap()
@@ -4307,7 +5932,7 @@ async fn peer_outage_and_both_node_restarts_reconcile_one_scoped_execution(
 					.task(&TEST_FIXTURE, p.task)
 					.await
 					.unwrap()
-					.workspace_id,
+					.thread_id,
 			)
 			.await
 			.unwrap();
@@ -4410,7 +6035,7 @@ async fn lost_home_effect_reply_reconciles_without_duplicate_effects(
 					.task(&TEST_FIXTURE, p.task)
 					.await
 					.unwrap()
-					.workspace_id,
+					.thread_id,
 			)
 			.await
 			.unwrap();
@@ -4431,18 +6056,6 @@ async fn lost_home_effect_reply_reconciles_without_duplicate_effects(
 	p.close().await;
 }
 
-async fn approve_foreign_generated(b: &Federation, ba: &common::TestApplication, agent: &Value) {
-	let (status, body) = request(
-		ba,
-		&common::tenant_token(&b.store, "acme").await,
-		"POST",
-		"/api/authorization/acme/catalog",
-		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":agent,"expected_revision":0,"enabled":true}),
-	)
-	.await;
-	assert_eq!(status, 200, "{body}");
-}
-
 async fn prepare_generated_pair(
 	a: &Federation,
 	b: &Federation,
@@ -4452,12 +6065,7 @@ async fn prepare_generated_pair(
 	task: Uuid,
 	(approval, semantic, native): (bool, bool, bool),
 ) -> (Uuid, Value, Value) {
-	let workspace = a
-		.store
-		.task(&TEST_FIXTURE, task)
-		.await
-		.unwrap()
-		.workspace_id;
+	let thread = a.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
 	let (_, mut parent_template) = request(
 		aa,
 		&common::tenant_token(&a.store, "acme").await,
@@ -4508,22 +6116,13 @@ async fn prepare_generated_pair(
 		None
 	};
 	let model_descriptor = descriptor(b.config.deployment.as_str(), &model);
-	let (_, decider) = request(
-		ba,
-		&common::tenant_token(&b.store, "acme").await,
-		"GET",
-		"/api/registry/remote-decider/1.0.0",
-		Value::Null,
-	)
-	.await;
-	let decider_descriptor = descriptor(b.config.deployment.as_str(), &decider);
 	let common = json!({"enabled":true,"permissions":{"roles":[],"groups":[],"attributes":{}},"approval_required":false,"limits":{"max_agents":4,"max_concurrent":4,"max_depth":4,"token_budget":4000000,"tokens_per_agent":800000,"lifetime_seconds":3600}});
 	let mut parent_spec = common.clone();
 	parent_spec["template"] = parent_template;
 	if semantic {
 		parent_spec["embedding"] = json!({"provider":{"id":"home-embedding","version":"1.0.0"},"calls_per_agent":10,"call_budget":40});
 	}
-	parent_spec["remote"] = json!({"inference":[model_descriptor],"compaction":{"provider":decider_descriptor,"calls_per_agent":2,"call_budget":8},"memory":if native {vec![embedding_descriptor.clone().unwrap()]} else {vec![]}});
+	parent_spec["remote"] = json!({"inference":[model_descriptor],"memory":if native {vec![embedding_descriptor.clone().unwrap()]} else {vec![]}});
 	let (status, body) = request(
 		aa,
 		&common::tenant_token(&a.store, "acme").await,
@@ -4533,7 +6132,7 @@ async fn prepare_generated_pair(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let (status,parent)=request(aa,token,"POST",&format!("/api/workspaces/{workspace}/tasks"),json!({"title":"Generated origin","description":"Delegate scoped memory research","requirements":{"capability":"unique-parent-specialist"}})).await;
+	let (status,parent)=request(aa,token,"POST",&format!("/api/threads/{thread}/tasks"),json!({"title":"Generated origin","description":"Delegate scoped memory research","requirements":{"capability":"unique-parent-specialist"}})).await;
 	assert_eq!(status, 200, "{parent}");
 	let parent_id: Uuid = serde_json::from_value(parent["id"].clone()).unwrap();
 	let (status, parent) = request(
@@ -4554,7 +6153,7 @@ async fn prepare_generated_pair(
 		sqlx::query_scalar(
 			&Query::select()
 				.column(Alias::new("id"))
-				.from(Alias::new("runs"))
+				.from(Alias::new("task_executions"))
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(task_id=?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
@@ -4631,7 +6230,6 @@ async fn prepare_generated_pair(
 	let mut child_spec = common;
 	child_spec["approval_required"] = json!(approval);
 	child_spec["template"] = child_template;
-	child_spec["compaction"] = json!({"provider":{"id":"remote-decider","version":"1.0.0"},"calls_per_agent":2,"call_budget":8});
 	if let Some(embedding_descriptor) = embedding_descriptor {
 		child_spec["remote"] = json!({"embedding":{"provider":embedding_descriptor,"calls_per_agent":10,"call_budget":40},"memory":if native {vec![embedding_descriptor.clone()]} else {vec![]}});
 	}
@@ -4652,9 +6250,6 @@ async fn prepare_generated_pair(
 	let (status, replayed) = request(aa, token, "POST", &route, input.clone()).await;
 	assert_eq!(status, 200, "{replayed}");
 	assert_eq!(replayed, prepared);
-	if !approval {
-		approve_foreign_generated(b, ba, &prepared["agent"]).await;
-	}
 	let count: i64 = {
 		let query_bind_1 = task;
 		sqlx::query_scalar(
@@ -4681,7 +6276,7 @@ async fn prepare_generated_pair(
 		sqlx::query_scalar(
 			&Query::select()
 				.expr(Expr::cust("COUNT(*)"))
-				.from(Alias::new("runs"))
+				.from(Alias::new("task_executions"))
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(home_node=? AND task_id=?)".to_owned(),
 					vec![
@@ -4761,7 +6356,7 @@ async fn foreign_generation_waits_for_approval_and_replays_one_exact_definition(
 		sqlx::query_scalar(
 			&Query::select()
 				.expr(Expr::cust("COUNT(*)"))
-				.from(Alias::new("runs"))
+				.from(Alias::new("task_executions"))
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(home_node=? AND task_id=?)".to_owned(),
 					vec![
@@ -4779,14 +6374,8 @@ async fn foreign_generation_waits_for_approval_and_replays_one_exact_definition(
 		count, 0,
 		"approval publishes the definition but cannot activate a Run"
 	);
-	assert_ne!(
-		request(&p.aa, &p.token, "POST", &grant_route, grant.clone())
-			.await
-			.0,
-		200,
-		"the receiver registers a foreign generation unapproved"
-	);
-	approve_foreign_generated(&p.b, &p.ba, &pending["agent"]).await;
+	// The generation approval publishes everything the receiver needs to admit
+	// the exact version through the bound Remote Grant.
 	let (status, body) = request(&p.aa, &p.token, "POST", &grant_route, grant).await;
 	assert_eq!(status, 200, "{body}");
 	let (status, activated) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
@@ -4794,6 +6383,28 @@ async fn foreign_generation_waits_for_approval_and_replays_one_exact_definition(
 	let (status, replayed) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{replayed}");
 	assert_eq!(replayed["admission_id"], activated["admission_id"]);
+	let approval: (bool, String) = sqlx::query_as(
+		&Query::select()
+			.columns(["enabled", "actor"].map(Alias::new))
+			.from(Alias::new("authorization_catalog_history"))
+			.and_where(Expr::col("tenant").eq(Expr::value("acme")))
+			.and_where(Expr::col("node").eq(Expr::value(
+				aidash_domain::nodes::NodeName::derived("acme").as_str(),
+			)))
+			.and_where(
+				Expr::col("entry_id").eq(Expr::value(pending["agent"]["id"].as_str().unwrap())),
+			)
+			.and_where(
+				Expr::col("entry_version")
+					.eq(Expr::value(pending["agent"]["version"].as_str().unwrap())),
+			)
+			.and_where(Expr::col("revision").eq(Expr::value(1_i64)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(p.b.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(approval, (true, "alice".into()));
 	let rows: (i64, i64) = {
 		let query_bind_1 = node_of(&p.a);
 		let query_bind_2 = p.task;
@@ -4818,7 +6429,7 @@ async fn foreign_generation_waits_for_approval_and_replays_one_exact_definition(
 	assert_eq!(rows, (1, 1));
 	let foreign_with_local_ids: i64 = sqlx::query_scalar(
 		"SELECT COUNT(*) FROM generation_requests WHERE foreign_intent IS NOT NULL \
-		 AND (local_task_id IS NOT NULL OR local_workspace_id IS NOT NULL)",
+		 AND (local_task_id IS NOT NULL OR local_thread_id IS NOT NULL)",
 	)
 	.fetch_one(p.b.store.pool.fixture_driver())
 	.await
@@ -4827,6 +6438,65 @@ async fn foreign_generation_waits_for_approval_and_replays_one_exact_definition(
 		foreign_with_local_ids, 0,
 		"a foreign request leaves both local columns null"
 	);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn foreign_generation_policy_can_publish_for_a_requester_without_catalog_approval(
+	#[with(false, false, true)]
+	#[future(awt)]
+	scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let mut policy = p.receiver_policy.clone();
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id":"deny-catalog-approval", "effect":"deny", "subjects":{"ids":["alice"]},
+		"actions":["catalog.approve"], "resources":{"kinds":["registry"]}
+	}));
+	common::replace_policy(&p.b.store, "acme", policy).await;
+
+	let (task, _, prepared) = prepare_generated_pair(
+		&p.a,
+		&p.b,
+		&p.aa,
+		&p.ba,
+		&p.token,
+		p.task,
+		(false, false, false),
+	)
+	.await;
+	let grant = Uuid::new_v4();
+	let route = format!("/api/tasks/{task}/remote-grants");
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&route,
+		json!({"id":grant,"node_id":node_of(&p.b),"agent":prepared["agent"],"ttl_seconds":300,"semantic":{"mode":"disabled"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("{route}/{grant}/activate"),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let history: (bool, String) = sqlx::query_as(
+		"SELECT enabled, actor FROM authorization_catalog_history \
+		 WHERE tenant = 'acme' AND node = $1 AND entry_id = $2 AND entry_version = $3 AND revision = 1",
+	)
+	.bind(aidash_domain::nodes::NodeName::derived("acme").as_str())
+	.bind(prepared["agent"]["id"].as_str().unwrap())
+	.bind(prepared["agent"]["version"].as_str().unwrap())
+	.fetch_one(p.b.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(history, (true, "generation-service".into()));
 	p.close().await;
 }
 
@@ -4912,16 +6582,9 @@ async fn foreign_preparation_termination_releases_unused_allocations_once(
 	}
 	.unwrap();
 	assert_eq!(state, (expected.into(), true, None));
-	let budgets: (i64, i64, i64) = sqlx::query_as(
+	let budgets: (i64, i64) = sqlx::query_as(
 		&Query::select()
-			.columns(
-				[
-					"allocated_tokens",
-					"allocated_embedding_calls",
-					"allocated_compaction_calls",
-				]
-				.map(Alias::new),
-			)
+			.columns(["allocated_tokens", "allocated_embedding_calls"].map(Alias::new))
 			.from(Alias::new("generation_policies"))
 			.and_where(Expr::cust("tenant='acme' AND id='remote-child'"))
 			.to_string(PostgresQueryBuilder),
@@ -4931,7 +6594,7 @@ async fn foreign_preparation_termination_releases_unused_allocations_once(
 	.unwrap();
 	assert_eq!(
 		budgets,
-		(0, 0, 0),
+		(0, 0),
 		"only unused allocations are released, exactly once"
 	);
 	let (status, _) = request(
@@ -5084,10 +6747,9 @@ async fn generated_foreign_executor_and_home_ancestor_share_durable_provider_all
 	}
 	let requests = pair.requests.lock().await;
 	assert_eq!(requests.len(), 1, "{:?}", pair.run().await);
-	let input: Value =
-		serde_json::from_str(requests[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
+	let input: Value = crate::common::captured_context(&requests[0]);
 	assert!(
-		input["current"]["semantic_memory"]
+		input["snapshot"]["semantic_memory"]
 			.to_string()
 			.contains("ochre falcon")
 	);
@@ -5202,7 +6864,7 @@ async fn generated_foreign_executor_and_home_ancestor_share_durable_provider_all
 			(
 				&pair.ba,
 				&pair.receiver_token,
-				format!("/api/runs/{}/semantic", pair.admission),
+				format!("/api/executions/{}/semantic", pair.admission),
 			)
 		};
 		let (status, view) = request(app, token, "GET", &route, Value::Null).await;
@@ -5305,12 +6967,12 @@ async fn event_polling_refuses_a_deployment_administrator_and_shows_a_subject_no
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
-	let workspace =
+	let thread =
 		p.a.store
 			.task(&TEST_FIXTURE, p.task)
 			.await
 			.unwrap()
-			.workspace_id;
+			.thread_id;
 	let cursor: i64 = sqlx::query_scalar(
 		&Query::select()
 			.expr(Expr::cust("COALESCE(MAX(sequence),0)"))
@@ -5328,7 +6990,7 @@ async fn event_polling_refuses_a_deployment_administrator_and_shows_a_subject_no
 		p.a.store
 			.event(
 				&mut tx,
-				Some(workspace),
+				Some(thread),
 				"test.hidden",
 				json!({"secret":"hidden-burst"}),
 			)
@@ -5396,7 +7058,7 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		&p.ba,
 		&p.receiver_token,
 		"GET",
-		&format!("/api/runs/{}", p.admission),
+		&format!("/api/executions/{}", p.admission),
 		Value::Null,
 	)
 	.await;
@@ -5446,8 +7108,8 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		assert_eq!(response.status(), 403);
 	}
 	for path in [
-		format!("/api/workspaces/{}", task.workspace_id),
-		format!("/api/workspaces/{}/message-history", task.workspace_id),
+		format!("/api/threads/{}", task.thread_id),
+		format!("/api/threads/{}/message-history", task.thread_id),
 	] {
 		assert_eq!(
 			request(&p.aa, &p.a.config.api_token, "GET", &path, Value::Null)
@@ -5461,7 +7123,7 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 			&p.ba,
 			&p.b.config.api_token,
 			"GET",
-			&format!("/api/runs/{}", p.admission),
+			&format!("/api/executions/{}", p.admission),
 			Value::Null
 		)
 		.await
@@ -5472,7 +7134,7 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		&p.ba,
 		&p.b.config.api_token,
 		"GET",
-		&format!("/api/runs/{}/management?tenant=acme", p.admission),
+		&format!("/api/executions/{}/management?tenant=acme", p.admission),
 		Value::Null,
 	)
 	.await;
@@ -5497,7 +7159,7 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 	let stop = common::http_response(
 		&p.ba,
 		"POST",
-		&format!("/api/runs/{}/management", p.admission),
+		&format!("/api/executions/{}/management", p.admission),
 		&[
 			("authorization", &format!("Bearer {}", p.b.config.api_token)),
 			("content-type", "application/json"),
@@ -5521,7 +7183,7 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 		&p.ba,
 		&p.b.config.api_token,
 		"GET",
-		&format!("/api/runs/{}/management?tenant=acme", p.admission),
+		&format!("/api/executions/{}/management?tenant=acme", p.admission),
 		Value::Null,
 	)
 	.await;
@@ -5532,24 +7194,24 @@ async fn deployment_administrator_content_views_cannot_bypass_both_node_subject_
 	}
 	let snapshot =
 		p.a.store
-			.snapshot(&TEST_FIXTURE, task.workspace_id)
+			.snapshot(&TEST_FIXTURE, task.thread_id)
 			.await
 			.unwrap();
 	let artifact = snapshot.artifacts.first().unwrap();
-	let (status,_)=request(&p.aa,&p.a.config.api_token,"POST",&format!("/api/workspaces/{}/semantic/entries",task.workspace_id),json!({"key":"deployment-administrator-bypass","expected_revision":0,"source":{"kind":"artifact","id":artifact.id},"metadata":{}})).await;
+	let (status,_)=request(&p.aa,&p.a.config.api_token,"POST",&format!("/api/threads/{}/semantic/entries",task.thread_id),json!({"key":"deployment-administrator-bypass","expected_revision":0,"source":{"kind":"artifact","id":artifact.id},"metadata":{}})).await;
 	assert_eq!(status, 403);
 	let (status, independent) = request(
 		&p.aa,
 		&p.a.config.api_token,
 		"POST",
-		"/api/workspaces",
-		json!({"title":"Independent Deployment Administrator work","goal":"Unrelated legacy access"}),
+		"/api/threads",
+		json!({"title":"Independent Deployment Administrator work"}),
 	)
 	.await;
 	assert_eq!(status, 403, "{independent}");
 	// Required-Home content stays protected, and the Tenant's index is configured by
 	// its Subject, never by a Deployment Administrator (#484).
-	let index_path = format!("/api/workspaces/{}/semantic/index", task.workspace_id);
+	let index_path = format!("/api/threads/{}/semantic/index", task.thread_id);
 	let (status, index) = request(&p.aa, &p.token, "GET", &index_path, Value::Null).await;
 	assert_eq!(status, 200, "{index}");
 	let update = json!({"expected_revision":index["revision"],"spec":index["spec"]});
@@ -5608,7 +7270,7 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 			});
 			sqlx::query(
 				&Query::update()
-					.table(Alias::new("runs"))
+					.table(Alias::new("task_executions"))
 					.value_expr(
 						Alias::new("phase"),
 						SimpleExpr::CustomWithExpr(
@@ -5714,7 +7376,7 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 		!catalog.0,
 		"terminal lifecycle must retire the generated executor"
 	);
-	let path = format!("/api/runs/{}", p.admission);
+	let path = format!("/api/executions/{}", p.admission);
 	let (status, view) = request(&p.ba, &p.receiver_token, "GET", &path, Value::Null).await;
 	assert_eq!(
 		status, 200,
@@ -5723,7 +7385,7 @@ async fn generated_foreign_terminal_runs_retain_reads_with_current_dependency_au
 	assert_eq!(view["run"]["id"], json!(p.admission));
 	assert_eq!(view["run"]["phase"], phase);
 	assert_eq!(view["memory"], Value::Null);
-	let home_path = format!("/api/workspaces/{}", run.workspace_id);
+	let home_path = format!("/api/threads/{}", run.thread_id);
 	let (status, output) = request(&p.aa, &p.token, "GET", &home_path, Value::Null).await;
 	assert_eq!(status, 200, "{output}");
 	assert!(
@@ -5834,7 +7496,7 @@ async fn a_cross_node_producer_cycle_terminates_and_still_requires_receiver_auth
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
 	let snapshot =
 		p.a.store
-			.snapshot(&TEST_FIXTURE, task.workspace_id)
+			.snapshot(&TEST_FIXTURE, task.thread_id)
 			.await
 			.unwrap();
 	let artifact = snapshot.artifacts.first().unwrap();
@@ -5843,7 +7505,7 @@ async fn a_cross_node_producer_cycle_terminates_and_still_requires_receiver_auth
 	// HTTP nor suppress the receiver's current-reader check.
 	{
 		let query_bind_1 = p.grant;
-		let query_bind_2 = task.workspace_id;
+		let query_bind_2 = task.thread_id;
 		let query_bind_3 = artifact.id;
 		sqlx::query(
 			&Query::insert()
@@ -5851,7 +7513,7 @@ async fn a_cross_node_producer_cycle_terminates_and_still_requires_receiver_auth
 				.columns(
 					[
 						"grant_id",
-						"workspace_id",
+						"thread_id",
 						"resource_kind",
 						"resource_id",
 						"tenant",
@@ -5915,7 +7577,7 @@ async fn a_cross_node_producer_cycle_terminates_and_still_requires_receiver_auth
 		&p.aa,
 		&p.token,
 		"GET",
-		&format!("/api/workspaces/{}", task.workspace_id),
+		&format!("/api/threads/{}", task.thread_id),
 		Value::Null,
 	)
 	.await;
@@ -6354,7 +8016,7 @@ async fn generated_home_lineage_is_rechecked_when_semantic_memory_is_disabled(
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
 	let snapshot =
 		p.a.store
-			.snapshot(&TEST_FIXTURE, task.workspace_id)
+			.snapshot(&TEST_FIXTURE, task.thread_id)
 			.await
 			.unwrap();
 	assert!(
@@ -6372,381 +8034,6 @@ async fn generated_home_lineage_is_rechecked_when_semantic_memory_is_disabled(
 		"{run:?}"
 	);
 	assert_eq!(p.requests.lock().await.len(), 1);
-	p.close().await;
-}
-
-async fn seed_remote_history(p: &Pair) {
-	let mut history = vec![
-		json!({"kind":"tool","call":{"id":"first","name":"read","arguments":{}},"result":"keep first"}),
-		json!({"kind":"tool","call":{"id":"obsolete","name":"read","arguments":{}},"result":"old".repeat(50000)}),
-	];
-	for i in 0..6 {
-		history.push(json!({"kind":"tool","call":{"id":format!("recent-{i}"),"name":"read","arguments":{}},"result":"recent"}));
-	}
-	{
-		let query_bind_1 = p.admission;
-		let mut context = serde_json::to_value(p.run().await.context).unwrap();
-		context["history"] = json!(history);
-		// Bare events are a pre-journal projection; drop the cursor so it is imported.
-		context.as_object_mut().unwrap().remove("journal");
-		let query_bind_2 = context;
-		let query_bind_3 = common::pending(aidash_server::domain::RunState::Thinking(
-			aidash_server::domain::ThinkingState::default(),
-		));
-		sqlx::query(
-			&Query::update()
-				.table(Alias::new("runs"))
-				.value(Alias::new("phase"), "THINKING")
-				.value_expr(
-					Alias::new("context"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_2.to_owned()).into()],
-					),
-				)
-				.value_expr(
-					Alias::new("pending"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_3.to_owned()).into()],
-					),
-				)
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(id=?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(p.b.store.pool.fixture_driver())
-		.await
-	}
-	.unwrap();
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn remote_compaction_rejects_a_peer_claimed_small_reservation(
-	#[future(awt)]
-	#[with(true, true, false, true)]
-	scoped_pair: Pair,
-) {
-	let p = scoped_pair;
-	seed_remote_history(&p).await;
-	p.step().await;
-	assert_eq!(p.model.compactions.lock().await.len(), 1);
-	let (mut usage, boundary): (Value, Value) = sqlx::query_as(
-		&Query::select()
-			.columns(["usage", "boundary"].map(Alias::new))
-			.from(Alias::new("generation_remote_dispatches"))
-			.and_where(Expr::cust("usage->>'purpose'='compaction'"))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(p.b.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	let attempt = Uuid::new_v4();
-	usage["attempt_id"] = json!(attempt);
-	usage["operation_id"] = json!(attempt);
-	usage["reserved_tokens"] = json!(1025);
-	// An authenticated execution peer controls its own dispatch journal. Home
-	// must reject the claimed amount even when that peer's fence agrees with it.
-	{
-		let query_bind_1 = attempt;
-		let query_bind_2 = &usage;
-		let query_bind_3 = aidash_server::registry::digest(&usage);
-		let query_bind_4 = node_of(&p.a);
-		let query_bind_5 = &boundary;
-		sqlx::query(
-			&Query::insert()
-				.into_table(Alias::new("generation_remote_dispatches"))
-				.columns(
-					[
-						"attempt_id",
-						"usage",
-						"digest",
-						"peer_node",
-						"boundary",
-						"tenant",
-					]
-					.map(Alias::new),
-				)
-				.from_subquery(
-					Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_2.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_4.to_owned()).into()],
-						))
-						.expr(SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_5.to_owned()).into()],
-						))
-						.expr(Expr::value("acme"))
-						.to_owned(),
-				)
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(p.b.store.pool.fixture_driver())
-		.await
-	}
-	.unwrap();
-	{
-		let query_bind_1 = p.admission;
-		let query_bind_2 = boundary["step"].as_i64().unwrap() as i32;
-		sqlx::query(
-			&Query::update()
-				.table(Alias::new("runs"))
-				.value_expr(
-					Alias::new("step"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_2.to_owned()).into()],
-					),
-				)
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(id=?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(p.b.store.pool.fixture_driver())
-		.await
-	}
-	.unwrap();
-	let before: i64 = sqlx::query_scalar(
-		&Query::select()
-			.column(Alias::new("used_tokens"))
-			.from(Alias::new("generation_budgets"))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(p.a.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	let response = common::peering::signed(
-		&p.a.client,
-		&p.a.config.endpoint,
-		"/scoped/usage/reserve",
-		(&p.b, &common::default_node(&p.b.store, "acme").await),
-		&common::default_node(&p.a.store, "acme").await,
-		"",
-		&json!({"usage":usage,"boundary":boundary}),
-	)
-	.await
-	.send()
-	.await
-	.unwrap();
-	let status = response.status();
-	let body = response.text().await.unwrap();
-	assert_eq!(status, 403, "{body}");
-	let after: i64 = sqlx::query_scalar(
-		&Query::select()
-			.column(Alias::new("used_tokens"))
-			.from(Alias::new("generation_budgets"))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(p.a.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(after, before);
-	let count: i64 = {
-		let query_bind_1 = attempt;
-		sqlx::query_scalar(
-			&Query::select()
-				.expr(Expr::cust("COUNT(*)"))
-				.from(Alias::new("generation_remote_usage"))
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(attempt_id=?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(p.a.store.pool.fixture_driver())
-		.await
-	}
-	.unwrap();
-	assert_eq!(count, 0, "a forged amount must not debit the Home ancestor");
-	p.close().await;
-}
-
-#[rstest::rstest]
-// Home allowance and authority failures keep their semantic reason; a Decider
-// that cannot run pauses the Run with its context reason (ADR 0042). An
-// unavailable Route or an invalid answer schedules an outage retry instead,
-// and the Run pauses only after the fifth (ADR 0066).
-#[case("approved", 0, None)]
-#[case("unnecessary", 0, None)]
-#[case("ancestor_limit", 0, Some(("semantic_reason", json!("allowance"))))]
-#[case("catalog_revoked", 0, Some(("semantic_reason", json!("authority"))))]
-#[case("outage", 503, Some(("decider_retry", json!(1))))]
-#[case("bad_answers", 1, Some(("decider_retry", json!(1))))]
-#[case("credential_rejected", 401, Some(("context_reason", json!("decider_unavailable"))))]
-#[case("unbound", 0, Some(("context_reason", json!("decider_unavailable"))))]
-#[tokio::test]
-async fn remote_compaction_uses_exact_approval_and_origin_owned_allowances(
-	#[future(awt)]
-	#[with(true, true, false, true)]
-	scoped_pair: Pair,
-	#[case] scenario: &str,
-	#[case] status: usize,
-	#[case] reason: Option<(&str, Value)>,
-) {
-	let p = scoped_pair;
-	if scenario != "unnecessary" {
-		seed_remote_history(&p).await;
-	}
-	p.model.compaction_status.store(status, Ordering::Release);
-	*p.model.compaction_reservations.lock().await = Some(ReservationCheck {
-		pools: vec![
-			p.a.store.pool.fixture_driver().clone(),
-			p.b.store.pool.fixture_driver().clone(),
-		],
-		dispatcher: p.b.store.pool.fixture_driver().clone(),
-		grant: p.grant,
-		admission: p.admission,
-		purpose: "compaction",
-	});
-	if scenario == "ancestor_limit" {
-		sqlx::query(
-			&Query::update()
-				.table(Alias::new("generation_budgets"))
-				.value(Alias::new("compaction_call_limit"), 0)
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(p.a.store.pool.fixture_driver())
-		.await
-		.unwrap();
-	}
-	if scenario == "catalog_revoked" {
-		assert_eq!(
-			request(
-				&p.ba,
-				&p.receiver_token,
-				"POST",
-				"/api/authorization/acme/catalog",
-				json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"remote-decider","version":"1.0.0"},"expected_revision":1,"enabled":false})
-			)
-			.await
-			.0,
-			200
-		);
-	}
-	if scenario == "unbound" {
-		// Without a usable OpenRouter binding the receiver stops before any
-		// allowance is reserved or Jev is called (ADR 0041).
-		p.receiver_openrouter.unbind("acme").await;
-	}
-	for _ in 0..4 {
-		p.step().await;
-		let run = p.run().await;
-		if !p.requests.lock().await.is_empty()
-			|| run.control.as_str() == "PAUSED"
-			|| run.recovery.retry.is_some()
-		{
-			break;
-		}
-	}
-	let run = p.run().await;
-	if let Some((field, reason)) = reason {
-		let recovery = serde_json::to_value(&run.recovery).unwrap();
-		assert_eq!(recovery[field], reason, "{run:?}");
-		let retrying = field == "decider_retry";
-		assert_eq!(run.control.as_str() == "PAUSED", !retrying, "{run:?}");
-		assert!(!retrying || run.recovery.retry.is_some(), "{run:?}");
-		assert_ne!(run.phase().as_str(), "FAILED");
-		assert!(p.requests.lock().await.is_empty());
-		assert!(
-			!run.error
-				.as_deref()
-				.unwrap_or_default()
-				.contains("private decider response")
-		);
-	} else {
-		assert_eq!(p.requests.lock().await.len(), 1, "{run:?}");
-	}
-	let count = usize::from(matches!(
-		scenario,
-		"approved" | "outage" | "bad_answers" | "credential_rejected"
-	));
-	let calls = p.model.compactions.lock().await;
-	assert_eq!(calls.len(), count);
-	if let Some(call) = calls.first() {
-		assert_eq!(call["model"], "typesafe/jev-1.13");
-		assert_eq!(call["provider"], json!({"zdr": true}));
-		// The Decider classifies the Run's own history; pinned context such as
-		// Home memory is never part of its state (ADR 0042).
-		assert!(
-			call["state"]["history"]
-				.as_array()
-				.is_some_and(|history| history.iter().any(|entry| entry["result_chars"] == 150000)),
-			"the Run's history must reach the exact decider"
-		);
-		assert!(!call.to_string().contains("ochre falcon"));
-	}
-	drop(calls);
-	for node in [&p.a, &p.b] {
-		let (used, limit): (i64, i64) = sqlx::query_as(
-			&Query::select()
-				.columns(["compaction_calls", "compaction_call_limit"].map(Alias::new))
-				.from(Alias::new("generation_budgets"))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(node.store.pool.fixture_driver())
-		.await
-		.unwrap();
-		assert_eq!(
-			used, count as i64,
-			"{}: {used}/{limit}",
-			node.config.deployment
-		);
-		if count > 0 {
-			let amount: i64 = sqlx::query_scalar(
-				&Query::select()
-					.column(Alias::new("reserved_tokens"))
-					.from(Alias::new("generation_remote_usage"))
-					.and_where(Expr::cust("purpose='compaction'"))
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_one(node.store.pool.fixture_driver())
-			.await
-			.unwrap();
-			assert_eq!(
-				amount, 401024,
-				"every owner must reserve the approved request maximum"
-			);
-		}
-	}
-	p.close().await;
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn remote_compaction_without_explicit_recipient_pauses_without_environment_fallback(
-	#[future(awt)]
-	#[with(true, true)]
-	scoped_pair: Pair,
-) {
-	let p = scoped_pair;
-	seed_remote_history(&p).await;
-	p.step().await;
-	let run = p.run().await;
-	assert_eq!(run.control.as_str(), "PAUSED", "{run:?}");
-	assert_eq!(
-		serde_json::to_value(run.recovery.semantic_reason).unwrap(),
-		"context_budget"
-	);
-	assert!(p.model.compactions.lock().await.is_empty());
-	assert!(p.requests.lock().await.is_empty());
 	p.close().await;
 }
 
@@ -7021,7 +8308,7 @@ async fn run_state(p: &Pair) -> (String, String) {
 	sqlx::query_as(
 		&Query::select()
 			.columns(["phase", "control"].map(Alias::new))
-			.from(Alias::new("runs"))
+			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(p.admission)))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -7147,7 +8434,7 @@ async fn process_sigkill_preserves_remote_receipt_and_uncertain_origin_charges(
 		let query_bind_1 = p.admission;
 		sqlx::query(
 			&Query::update()
-				.table(Alias::new("runs"))
+				.table(Alias::new("task_executions"))
 				.value_expr(
 					Alias::new("lease_until"),
 					Expr::cust("CLOCK_TIMESTAMP()-INTERVAL '1 second'"),
@@ -7385,7 +8672,7 @@ async fn generated_remote_prerequisites_stop_before_embedding_dispatch(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn remote_memory_mutate_is_not_advertised_and_cannot_write_a_receiver_substitute(
+async fn remote_memory_mutate_cannot_write_a_receiver_substitute(
 	#[future(awt)]
 	#[with(true)]
 	scoped_pair: Pair,
@@ -7397,9 +8684,12 @@ async fn remote_memory_mutate_is_not_advertised_and_cannot_write_a_receiver_subs
 	p.step().await;
 	assert_eq!(p.requests.lock().await.len(), 1);
 	let run = p.run().await;
-	assert_eq!(
-		serde_json::to_value(&run.context).unwrap()["history"][0]["event"]["result"]["error"],
-		"unavailable tool memory_mutate",
+	// memory_mutate is now a candidate a remote Run is offered (ADR 0139); a write it cannot
+	// make still answers an explicit tool error and leaves no Unit on either Node.
+	assert!(
+		first_result(&serde_json::to_value(&run.context).unwrap())["event"]["result"]["error"]
+			.as_str()
+			.is_some_and(|error| !error.is_empty()),
 		"unsupported remote writes must return an explicit tool error"
 	);
 	for node in [&p.a, &p.b] {
@@ -7472,33 +8762,28 @@ fn model_script(
 	#[from(signal_state)] entered: Arc<Notify>,
 	#[from(signal_state)] release: Arc<Notify>,
 	#[from(reservation_state)] reservations: Arc<Mutex<Option<ReservationCheck>>>,
-	#[from(compaction_model_state)] _state: CompactionModelState,
 	#[from(bool_state)] force_memory_mutate: Arc<AtomicBool>,
 ) -> ModelScript {
-	let CompactionModelState {
-		compactions,
-		compaction_status,
-		compaction_reservations,
-	} = _state;
 	ModelScript {
 		requests,
 		hold,
 		entered,
 		release,
 		reservations,
-		compactions,
-		compaction_status,
-		compaction_reservations,
 		force_memory_mutate,
 		selected_attachment: Arc::new(Mutex::new(None)),
 		extra_tool_rounds: Arc::new(AtomicUsize::new(0)),
+		material_calls: Default::default(),
 	}
 }
 #[rstest::fixture]
 fn model_router(model_script: ModelScript) -> Arc<Router> {
 	let model_app=reinhardt::test::stub::StubRouter::new()
 .route("/v1/models/fixture/endpoints", http::Method::GET, reply(|_request:reinhardt::Request| async {reinhardt::Response::ok().with_json(&json!({"data":{"architecture":{"input_modalities":["text","image"]},"endpoints":[{"tag":"fixture/verified","context_length":128000}]}})).unwrap()}))
-.route("/v1/endpoints/zdr", http::Method::GET, reply(|_request:reinhardt::Request| async {reinhardt::Response::ok().with_json(&json!({"data":[{"model_id":"fixture","tag":"fixture/verified"}]})).unwrap()}))
+// The fixture route is strict zero data retention: a missing
+// `safety_retention` counts as Safety Retention, which a remote admission
+// that assumes the strictest policy refuses (#961).
+.route("/v1/endpoints/zdr", http::Method::GET, reply(|_request:reinhardt::Request| async {reinhardt::Response::ok().with_json(&json!({"data":[{"model_id":"fixture","tag":"fixture/verified","safety_retention":false}]})).unwrap()}))
 .route("/v1/chat/completions", http::Method::POST, reply({let script=model_script.clone();move |request:reinhardt::Request| {let script=script.clone();let input=request.json::<Value>().unwrap();async move {
         let check=script.reservations.lock().await.clone();
         if let Some(check)=check {check.before_http().await;}
@@ -7506,36 +8791,22 @@ fn model_router(model_script: ModelScript) -> Arc<Router> {
         calls.push(input);
         let count=calls.len(); drop(calls); script.entered.notify_one(); if script.hold.load(Ordering::Acquire) {script.release.notified().await;}
         let selected = script.selected_attachment.lock().await.clone();
-        let message=if let Some(id)=selected.filter(|_| count <= 2) {
-            let (name, arguments) = if count == 1 { ("workspace_observe", json!({})) } else { ("workspace_read", json!({"kind":"attachment", "id":id, "representation":"model_input"})) };
+        let material_call = script.material_calls.lock().await.pop_front();
+        let message=if let Some((name, arguments))=material_call {
+            json!({"role":"assistant","content":null,"tool_calls":[{"id":format!("material-{count}"),"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]})
+        } else if let Some(id)=selected.filter(|_| count <= 2) {
+            let (name, arguments) = if count == 1 { ("thread_observe", json!({})) } else { ("thread_read", json!({"kind":"attachment", "id":id, "representation":"model_input"})) };
             json!({"role":"assistant","content":if count == 2 { Some("Image selected") } else { None },"tool_calls":[{"id":format!("media-{count}"),"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]})
-        } else if count==1 && script.force_memory_mutate.load(Ordering::Acquire) {json!({"role":"assistant","content":null,"tool_calls":[{"id":"forbidden-write","type":"function","function":{"name":"memory_mutate","arguments":"{\"data\":{\"forbidden\":true}}"}}]})} else if count<=1+script.extra_tool_rounds.load(Ordering::Acquire) {json!({"role":"assistant","content":null,"tool_calls":[{"id":if count==1 {"note".to_owned()} else {format!("note-{count}")},"type":"function","function":{"name":"workspace_message","arguments":"{\"content\":\"Scoped remote progress\"}"}}]})} else {json!({"role":"assistant","content":"Scoped remote result"})};
+        } else if count==1 && script.force_memory_mutate.load(Ordering::Acquire) {json!({"role":"assistant","content":null,"tool_calls":[{"id":"forbidden-write","type":"function","function":{"name":"memory_mutate","arguments":"{\"data\":{\"forbidden\":true}}"}}]})} else if count<=1+script.extra_tool_rounds.load(Ordering::Acquire) {json!({"role":"assistant","content":null,"tool_calls":[{"id":if count==1 {"note".to_owned()} else {format!("note-{count}")},"type":"function","function":{"name":"thread_message","arguments":"{\"content\":\"Scoped remote progress\"}"}}]})} else {json!({"role":"assistant","content":"Scoped remote result"})};
         reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":if message.get("tool_calls").is_some(){"tool_calls"}else{"stop"},"message":message}],"usage":{"prompt_tokens":1,"completion_tokens":1}})).unwrap()
     }}}))
-.route("/endpoints/zdr", http::Method::GET, reply(|_request: reinhardt::Request| async {
-        reinhardt::Response::ok().with_json(&json!({"data":[{"model_id":"typesafe/jev-1.13","tag":"typesafe/jev"}]})).unwrap()
-    }))
-.route("/systemone", http::Method::POST, reply({let script=model_script.clone();move |request:reinhardt::Request| {let script=script.clone();let input=request.json::<Value>().unwrap();async move {
-		if let Some(check)=script.compaction_reservations.lock().await.clone() {check.before_http().await;}
-		script.compactions.lock().await.push(input.clone());
-		match script.compaction_status.load(Ordering::Acquire) {
-			503 => reinhardt::Response::new(http::StatusCode::SERVICE_UNAVAILABLE).with_body("private decider response").with_header("Content-Type", "text/plain; charset=utf-8"),
-			401 => reinhardt::Response::new(http::StatusCode::UNAUTHORIZED).with_body("private decider response").with_header("Content-Type", "text/plain; charset=utf-8"),
-			// OpenRouter names the dated snapshot that served the pinned release.
-			1 => reinhardt::Response::ok().with_json(&json!({"model":format!("{}-20260917",input["model"].as_str().unwrap()),"answers":{}})).unwrap(),
-			_ => {
-				let answers:serde_json::Map<_,_>=input["questions"].as_object().unwrap().keys().map(|name|(name.clone(),json!({"noul":0.0}))).collect();
-				reinhardt::Response::ok().with_json(&json!({"model":format!("{}-20260917",input["model"].as_str().unwrap()),"answers":answers})).unwrap()
-			}
-		}
-	}}})).into_server_router();
+.into_server_router();
 	Arc::new(model_app)
 }
 #[rstest::fixture]
 fn scoped_runtime(
 	#[default(false)] native: bool,
 	#[default("aidash://execution-test")] node: &str,
-	#[default(false)] ordered: bool,
 	#[from(upstream_fixtures::fixed_listener)] listener: upstream_fixtures::ListenerFuture,
 	#[from(recovery_directory)] directory: Arc<tempfile::TempDir>,
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
@@ -7547,19 +8818,6 @@ fn scoped_runtime(
 		f.config.deployment = node.clone();
 		f.store.deployment = node.clone();
 		f.config.endpoint = format!("http://{}", listener.await.local_addr().unwrap());
-		if ordered {
-			// A node without Cache Salt Keys creates only Legacy Runs.
-			f.store = f.store.clone().with_cache_salt(Some(
-				aidash_integrations::inference::CacheSaltKeys::new(
-					&[aidash_integrations::inference::CacheSaltKey {
-						version: 1,
-						secret: "fixture-cache-salt-secret".into(),
-					}],
-					1,
-				)
-				.unwrap(),
-			));
-		}
 		if native {
 			f.store = aidash_server::semantic::services::memory_recovery::initialize(
 				&f.store,
@@ -7636,25 +8894,6 @@ fn embedding_provider(
 }
 
 #[derive(Clone)]
-struct CompactionModelState {
-	compactions: Arc<Mutex<Vec<Value>>>,
-	compaction_status: Arc<AtomicUsize>,
-	compaction_reservations: Arc<Mutex<Option<ReservationCheck>>>,
-}
-#[rstest::fixture]
-fn compaction_model_state(
-	#[from(values_state)] compactions: Arc<Mutex<Vec<Value>>>,
-	#[from(count_state)] compaction_status: Arc<AtomicUsize>,
-	#[from(reservation_state)] compaction_reservations: Arc<Mutex<Option<ReservationCheck>>>,
-) -> CompactionModelState {
-	CompactionModelState {
-		compactions,
-		compaction_status,
-		compaction_reservations,
-	}
-}
-
-#[derive(Clone)]
 struct ScopedModel {
 	state: ModelScript,
 	server: Arc<reinhardt::test::fixtures::server::TestServerGuard>,
@@ -7692,11 +8931,10 @@ type ScopedApplicationFuture = futures_util::future::Shared<BoxFuture<'static, S
 fn scoped_application(
 	#[default(false)] _native: bool,
 	#[default("aidash://execution-test")] _node: &str,
-	#[default(false)] _ordered: bool,
 	#[from(recovery_directory)] directory: Arc<tempfile::TempDir>,
 	#[from(upstream_fixtures::fixed_listener)] listener: upstream_fixtures::ListenerFuture,
 	#[from(scoped_runtime)]
-	#[with(_native,_node,_ordered,listener.clone(),directory.clone())]
+	#[with(_native,_node,listener.clone(),directory.clone())]
 	runtime: common::RuntimeFuture,
 	#[from(common::native_application)]
 	#[with(Default::default(),aidash_server::sse::Service::new(Default::default()),Arc::new(|r|r),runtime.clone())]
@@ -7819,10 +9057,9 @@ mod scoped_peer_composition {
 	pub(super) fn scoped_peer(
 		#[default(false)] _native: bool,
 		#[default("aidash://execution-test")] _node: &str,
-		#[default(false)] _ordered: bool,
 		#[default(RouterObservers::default())] _observers: RouterObservers,
 		#[from(scoped_application)]
-		#[with(_native, _node, _ordered)]
+		#[with(_native, _node)]
 		application: ScopedApplicationFuture,
 		#[from(scoped_router)]
 		#[with(application.clone(),_observers.clone())]
@@ -7846,15 +9083,14 @@ mod scoped_peer_composition {
 	#[rstest::fixture]
 	pub(super) fn scoped_infrastructure(
 		#[default(false)] _native: bool,
-		#[default(false)] _ordered: bool,
 		scoped_model: BoxFuture<'static, ScopedModel>,
 		#[from(reply_state)] drop_reply: Arc<Mutex<Option<String>>>,
 		#[from(peer_activity)] peers: Arc<PeerActivity>,
 		#[from(scoped_peer)]
-		#[with(_native,"aidash://execution-test",false,RouterObservers{reply:Some(drop_reply.clone()),activity:Some(peers.clone())})]
+		#[with(_native,"aidash://execution-test",RouterObservers{reply:Some(drop_reply.clone()),activity:Some(peers.clone())})]
 		source: BoxFuture<'static, ScopedPeer>,
 		#[from(scoped_peer)]
-		#[with(_native,"aidash://scoped-receiver",_ordered,RouterObservers{reply:Some(drop_reply.clone()),activity:Some(peers.clone())})]
+		#[with(_native,"aidash://scoped-receiver",RouterObservers{reply:Some(drop_reply.clone()),activity:Some(peers.clone())})]
 		receiver: BoxFuture<'static, ScopedPeer>,
 		embedding_provider: BoxFuture<'static, EmbeddingProvider>,
 	) -> BoxFuture<'static, ScopedInfrastructure> {
@@ -7898,12 +9134,12 @@ async fn remote_human_continuations_survive_retries_and_restart_without_a_shadow
 		.unwrap();
 	assert_eq!(saved.run_id, p.admission);
 	assert_eq!(
-		saved.workspace_id,
+		saved.thread_id,
 		p.a.store
 			.task(&TEST_FIXTURE, p.task)
 			.await
 			.unwrap()
-			.workspace_id
+			.thread_id
 	);
 	assert_eq!(
 		home.human_request("QUESTION", "Proceed with the saved task?", &key)
@@ -8289,7 +9525,7 @@ async fn node_deletion_or_explicit_cancel_prevents_late_activation(
 	#[case] deletion: bool,
 	#[future(awt)]
 	// Prepare the admission without activating a receiver Run.
-	#[with(false,false,false,false,false,(false,false,32),false,false,false,false)]
+	#[with(false, false, false, false, (false,false,32), false, false, false, false)]
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
@@ -8554,7 +9790,7 @@ async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 			},
 		));
 		p.b.store
-			.save_run(&TEST_FIXTURE, &run, token, "run.failure_pending")
+			.save_run(&TEST_FIXTURE, &run, token, "execution.failure_pending")
 			.await
 			.unwrap();
 	} else {
@@ -8681,7 +9917,7 @@ async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 	);
 	let snapshot =
 		p.a.store
-			.snapshot(&TEST_FIXTURE, task.workspace_id)
+			.snapshot(&TEST_FIXTURE, task.thread_id)
 			.await
 			.unwrap();
 	assert_eq!(
@@ -8966,21 +10202,20 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 		);
 		let receiver = common::default_node(&p.b.store, "acme").await;
 		let keeper = common::second_node_in(p.b.store.pool.fixture_driver(), "acme").await;
-		let target_workspace =
+		let target_thread =
 			p.b.store
-				.create_workspace(
+				.create_thread(
 					&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
 					"alice",
 					"Doomed receiver",
-					"owned file",
 				)
 				.await
 				.unwrap();
-		async fn owned_file(f: &Federation, workspace: Uuid) -> Uuid {
+		async fn owned_file(f: &Federation, thread: Uuid) -> Uuid {
 			let area = Uuid::new_v4();
 			let file = Uuid::new_v4();
-			sqlx::query("INSERT INTO core_areas(id,tenant,home_node,agent_id,owner,workspace_id,thread_id) VALUES ($1,'acme',$2,'fixture','alice',$3,$4)")
-                .bind(area).bind(node_of(f)).bind(workspace).bind(Uuid::new_v4()).execute(f.store.pool.fixture_driver()).await.unwrap();
+			sqlx::query("INSERT INTO core_areas(id,tenant,home_node,agent_id,owner,thread_id) VALUES ($1,'acme',$2,'fixture','alice',$3)")
+                .bind(area).bind(node_of(f)).bind(thread).execute(f.store.pool.fixture_driver()).await.unwrap();
 			let digest = seed_fixture_blob(f, file).await;
 			sqlx::query("INSERT INTO core_objects(id,tenant,area_id,kind,digest,size) VALUES ($1,'acme',$2,'working',$3,4)")
                 .bind(file).bind(area).bind(digest).execute(f.store.pool.fixture_driver()).await.unwrap();
@@ -8988,7 +10223,7 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
                 .execute(f.store.pool.fixture_driver()).await.unwrap();
 			file
 		}
-		let target_file = owned_file(&p.b, target_workspace.id).await;
+		let target_file = owned_file(&p.b, target_thread.id).await;
 		let (status, body) = common::administer_node(
 			&p.b,
 			"acme",
@@ -8997,17 +10232,16 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 		)
 		.await;
 		assert_eq!(status, 200, "{body}");
-		let keeper_workspace =
+		let keeper_thread =
 			p.b.store
-				.create_workspace(
+				.create_thread(
 					&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
 					"alice",
 					"Keeper receiver",
-					"unrelated file",
 				)
 				.await
 				.unwrap();
-		let keeper_file = owned_file(&p.b, keeper_workspace.id).await;
+		let keeper_file = owned_file(&p.b, keeper_thread.id).await;
 		let accepted = AcceptedControl {
 			arrived: Arc::new(AtomicUsize::new(0)),
 			entered: Arc::new(tokio::sync::Barrier::new(3)),
@@ -9202,7 +10436,7 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 		aidash_server::apps::identity::services::node_purge::erase_audit(&p.b.store, 365)
 			.await
 			.unwrap();
-		for table in ["authorization_remote_admissions", "runs"] {
+		for table in ["authorization_remote_admissions", "task_executions"] {
 			let count: i64 =
 				sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE id=$1"))
 					.bind(p.admission)
@@ -9525,7 +10759,7 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 	.unwrap();
 	assert_eq!(jobs, 0, "original Home grant job retired");
 	if purge_receiver {
-		for table in ["runs", "authorization_remote_admissions"] {
+		for table in ["task_executions", "authorization_remote_admissions"] {
 			let count: i64 = sqlx::query_scalar(&format!(
 				"SELECT count(*) FROM {table} WHERE tenant='acme' AND id=$1"
 			))
@@ -9641,7 +10875,7 @@ async fn node_deletion_retries_delegated_stop_until_receiver_and_home_settle(
 #[tokio::test]
 async fn node_deletion_fences_source_preparation_before_maintenance(
 	#[future(awt)]
-	#[with(false,false,false,false,false,(false,false,32),false,false,false)]
+	#[with(false, false, false, false, (false,false,32), false, false, false)]
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
@@ -9708,8 +10942,8 @@ async fn node_deletion_fences_old_home_grant_after_decided_recovery(
 	let revision: i64 = sqlx::query_scalar(
 		&Query::select()
 			.column(Alias::new("revision"))
-			.from(Alias::new("workspaces"))
-			.and_where(Expr::col("id").eq(Expr::value(task.workspace_id)))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(task.thread_id)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_one(p.a.store.pool.fixture_driver())
@@ -9717,8 +10951,8 @@ async fn node_deletion_fences_old_home_grant_after_decided_recovery(
 	.unwrap();
 	let manifest: Manifest = serde_json::from_value(json!({"id":Uuid::new_v4(),"coordinator":node_of(&p.a),
 		"isolation":"serializable","deadline":chrono::Utc::now()+chrono::Duration::minutes(5),
-		"participants":[{"node_id":node_of(&p.a),"mutations":[{"kind":"workspace_state","workspace_id":task.workspace_id,
-		"expected_revision":revision,"state":{"recovered":true}}]}]})).unwrap();
+		"participants":[{"node_id":node_of(&p.a),"mutations":[{"kind":"thread_title","thread_id":task.thread_id,
+		"expected_revision":revision,"title":"Committed"}]}]})).unwrap();
 	coordinator::submit(&p.a, &manifest).await.unwrap();
 	for _ in 0..12 {
 		let state = coordinator::advance(&p.a, manifest.id).await.unwrap();
@@ -9785,7 +11019,7 @@ async fn node_deletion_fences_old_home_grant_after_decided_recovery(
 	// History remains readable; cancellation maintenance has not changed the Task.
 	let snapshot =
 		p.a.store
-			.snapshot(&TEST_FIXTURE, task.workspace_id)
+			.snapshot(&TEST_FIXTURE, task.thread_id)
 			.await
 			.unwrap();
 	assert!(
@@ -9866,23 +11100,20 @@ async fn local_terminal_cancel_preserves_request_and_trust(
 	let credential = common::issued_credential(&f.store, "acme", "alice").await;
 	let (status, body) = common::set_peer_mapping(&f, "acme", "alice", json!({"node":receiver.node,"source_node":source,"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0})).await;
 	assert_eq!(status, 200, "{body}");
-	let (status, workspace) = request(
+	let (status, thread) = request(
 		&app,
 		&beta_token,
 		"POST",
-		"/api/workspaces",
-		json!({"title":"Local Home","goal":"exact local control"}),
+		"/api/threads",
+		json!({"title":"Local Home"}),
 	)
 	.await;
-	assert_eq!(status, 200, "{workspace}");
+	assert_eq!(status, 200, "{thread}");
 	let (status, task) = request(
 		&app,
 		&beta_token,
 		"POST",
-		&format!(
-			"/api/workspaces/{}/tasks",
-			workspace["id"].as_str().unwrap()
-		),
+		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
 		json!({"title":"Local delegated task","description":"Never activate"}),
 	)
 	.await;
@@ -9938,16 +11169,16 @@ async fn local_terminal_cancel_preserves_request_and_trust(
 		saved, actual,
 		"the real local response owner captured the receipt"
 	);
-	let receiver_workspace = f
+	let receiver_thread = f
 		.store
 		.task(&TEST_FIXTURE, receiver_task)
 		.await
 		.unwrap()
-		.workspace_id;
+		.thread_id;
 	let area = Uuid::new_v4();
 	let file = Uuid::new_v4();
-	sqlx::query("INSERT INTO core_areas(id,tenant,home_node,agent_id,owner,workspace_id,thread_id) VALUES($1,'acme',$2,'fixture','alice',$3,$4)")
-		.bind(area).bind(receiver.to_string()).bind(receiver_workspace).bind(Uuid::new_v4()).execute(f.store.pool.fixture_driver()).await.unwrap();
+	sqlx::query("INSERT INTO core_areas(id,tenant,home_node,agent_id,owner,thread_id) VALUES($1,'acme',$2,'fixture','alice',$3)")
+		.bind(area).bind(receiver.to_string()).bind(receiver_thread).execute(f.store.pool.fixture_driver()).await.unwrap();
 	let digest = seed_fixture_blob(&f, file).await;
 	sqlx::query("INSERT INTO core_objects(id,tenant,area_id,kind,digest,size) VALUES($1,'acme',$2,'working',$3,4)")
 		.bind(file).bind(area).bind(digest).execute(f.store.pool.fixture_driver()).await.unwrap();
@@ -10089,7 +11320,7 @@ async fn local_terminal_cancel_preserves_request_and_trust(
 	.await
 	.unwrap();
 	assert_eq!(after, trust);
-	let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM runs WHERE id=$1")
+	let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM task_executions WHERE id=$1")
 		.bind(admission)
 		.fetch_one(f.store.pool.fixture_driver())
 		.await
@@ -10127,7 +11358,7 @@ async fn a_run_on_another_node_abandons_the_unassigned_task_it_created(
 		p.a.store
 			.create_task(
 				&TEST_FIXTURE,
-				parent.workspace_id,
+				parent.thread_id,
 				&aidash_server::domain::NewTask {
 					title: "Remote subtask".into(),
 					description: "Nobody is given this".into(),
@@ -10140,9 +11371,9 @@ async fn a_run_on_another_node_abandons_the_unassigned_task_it_created(
 			)
 			.await
 			.unwrap();
-	sqlx::query("INSERT INTO authorization_remote_outputs (grant_id, workspace_id, resource_kind, resource_id, tenant) VALUES ($1, $2, 'task', $3, 'acme')")
+	sqlx::query("INSERT INTO authorization_remote_outputs (grant_id, thread_id, resource_kind, resource_id, tenant) VALUES ($1, $2, 'task', $3, 'acme')")
 		.bind(p.grant)
-		.bind(parent.workspace_id)
+		.bind(parent.thread_id)
 		.bind(child.id)
 		.execute(p.a.store.pool.fixture_driver())
 		.await
@@ -10189,7 +11420,7 @@ async fn a_run_on_another_node_abandons_the_unassigned_task_it_created(
 	assert_eq!(p.requests.lock().await.len(), 3);
 	let snapshot =
 		p.a.store
-			.snapshot(&TEST_FIXTURE, parent.workspace_id)
+			.snapshot(&TEST_FIXTURE, parent.thread_id)
 			.await
 			.unwrap();
 	assert!(snapshot.artifacts.iter().any(|artifact| {
@@ -10198,5 +11429,379 @@ async fn a_run_on_another_node_abandons_the_unassigned_task_it_created(
 			.as_str()
 			.is_some_and(|text| text.contains("Remote subtask"))
 	}));
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn remote_question_closes_when_home_observes_cancelled_run(#[future(awt)] scoped_pair: Pair) {
+	let p = scoped_pair;
+	p.step().await;
+	let home = Home::new(p.b.clone(), p.run().await);
+	let question = home
+		.human_request("QUESTION", "Continue?", "run-end-question")
+		.await
+		.unwrap();
+	let management = format!("/api/executions/{}/management", p.admission);
+	let (status, body) = request(
+		&p.ba,
+		&p.receiver_token,
+		"POST",
+		&management,
+		json!({"action":"cancel"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"GET",
+		&format!("/api/tasks/{}/remote-executions", p.task),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let requests = body[0]["human_requests"].as_array().unwrap();
+	let closed = requests
+		.iter()
+		.find(|entry| entry["id"] == json!(question.id))
+		.unwrap();
+	assert_eq!(closed["answered_by"], "system");
+	assert_eq!(
+		closed["response"],
+		json!({"answered":false,"reason":"run_ended"})
+	);
+	// A concurrent reader of the closed journal must not stall another poll.
+	let mut reader = p.a.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query(
+		"SELECT grant_id FROM authorization_remote_execution WHERE grant_id = $1 FOR SHARE",
+	)
+	.bind(p.grant)
+	.fetch_one(&mut *reader)
+	.await
+	.unwrap();
+	let list_path = format!("/api/tasks/{}/remote-executions", p.task);
+	let (status, body) = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		request(&p.aa, &p.token, "GET", &list_path, Value::Null),
+	)
+	.await
+	.expect("a repeated status poll tried to lock an already closed journal");
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body[0]["unavailable"], false, "{body}");
+	assert_eq!(body[0]["human_requests"][0]["response"], closed["response"]);
+	reader.rollback().await.unwrap();
+	let path = format!(
+		"/api/tasks/{}/remote-grants/{}/human-requests/answer",
+		p.task, p.grant
+	);
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&path,
+		json!({"id":question.id,"response":{"answer":"late"}}),
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn home_cancellation_closes_remote_questions_and_refuses_late_answers(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.step().await;
+	let home = Home::new(p.b.clone(), p.run().await);
+	let question = home
+		.human_request("QUESTION", "Continue?", "home-cancel-question")
+		.await
+		.unwrap();
+	let answer_path = format!(
+		"/api/tasks/{}/remote-grants/{}/human-requests/answer",
+		p.task, p.grant
+	);
+	let answered = home
+		.human_request("QUESTION", "Already answered?", "home-answer-before-cancel")
+		.await
+		.unwrap();
+	let (status, response) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&answer_path,
+		json!({"id":answered.id,"response":{"answer":"yes"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{response}");
+	let control_path = format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant);
+	let (status, body) = {
+		// Match the Task lock taken by the Node-deletion and flow-stop cancel.
+		let pool = &p.a.store.pool;
+		let mut blocker = pool.fixture_driver().begin().await.unwrap();
+		let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+			.fetch_one(&mut *blocker)
+			.await
+			.unwrap();
+		sqlx::query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE")
+			.bind(p.task)
+			.fetch_one(&mut *blocker)
+			.await
+			.unwrap();
+		let cancel = request(
+			&p.aa,
+			&p.token,
+			"POST",
+			&control_path,
+			json!({"action":"cancel"}),
+		);
+		tokio::pin!(cancel);
+		tokio::select! {
+			result = &mut cancel => panic!("cancel did not wait for the Task: {result:?}"),
+			() = common::wait_for_blocked(pool, pid, 1) => {},
+		}
+		// The lifecycle transaction can still take the journal lock while
+		// the person's cancel waits for the Task.
+		sqlx::query(
+			"SELECT grant_id FROM authorization_remote_execution WHERE grant_id = $1 FOR UPDATE NOWAIT",
+		)
+		.bind(p.grant)
+		.fetch_one(&mut *blocker)
+		.await
+		.expect("cancel locked the journal while waiting for the Task");
+		blocker.rollback().await.unwrap();
+		cancel.await
+	};
+	assert_eq!(status, 200, "{body}");
+	let journal: Value = sqlx::query_scalar(
+		"SELECT human_requests FROM authorization_remote_execution WHERE grant_id = $1",
+	)
+	.bind(p.grant)
+	.fetch_one(p.a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let closed = journal
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|entry| entry["request"]["id"] == json!(question.id))
+		.unwrap();
+	let retained = journal
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|entry| entry["request"]["id"] == json!(answered.id))
+		.unwrap();
+	assert_eq!(retained["request"]["response"], json!({"answer":"yes"}));
+	assert_eq!(closed["request"]["answered_by"], "system");
+	assert_eq!(
+		closed["request"]["response"],
+		json!({"answered":false,"reason":"run_ended"})
+	);
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&answer_path,
+		json!({"id":question.id,"response":{"answer":"late"}}),
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
+	let (status, body) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&answer_path,
+		json!({"id":answered.id,"response":{"answer":"yes"}}),
+	)
+	.await;
+	assert_eq!(status, 403, "{body}");
+	p.close().await;
+}
+
+/// Make the delegated Task a child of a new Root Task in its Thread, so it is
+/// a flow's remote child, and return that Root Task.
+async fn flow_root_of_the_delegated_task(p: &Pair) -> Uuid {
+	let thread =
+		p.a.store
+			.task(&TEST_FIXTURE, p.task)
+			.await
+			.unwrap()
+			.thread_id;
+	let (status, root) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/threads/{thread}/tasks"),
+		json!({"title": "Flow root", "description": "Hands work on"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{root}");
+	let root: Uuid = serde_json::from_value(root["id"].clone()).unwrap();
+	sqlx::query("UPDATE tasks SET parent_id = $1 WHERE id = $2")
+		.bind(root)
+		.bind(p.task)
+		.execute(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	root
+}
+
+async fn grant_revoked(p: &Pair) -> bool {
+	sqlx::query_scalar("SELECT revoked FROM authorization_remote_grants WHERE id = $1")
+		.bind(p.grant)
+		.fetch_one(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap()
+}
+
+/// A flow whose remote child already ended leaves no grant unrevoked: the
+/// stop revokes it and reports it already stopped, without asking the
+/// receiver to cancel finished work (#1012).
+#[rstest::rstest]
+#[tokio::test]
+async fn stopping_a_flow_revokes_the_grant_of_remote_work_that_already_ended(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	// Arrange: the remote child's Task has ended; its grant is not revoked.
+	let p = scoped_pair;
+	let root = flow_root_of_the_delegated_task(&p).await;
+	sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
+		.bind(p.task)
+		.execute(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert!(!grant_revoked(&p).await);
+	// Act
+	let alice = common::BrowserMapping::new(&p.a, "acme", "alice").await;
+	let (status, stopped) = alice
+		.send(
+			"POST",
+			&format!("/api/tenants/acme/flows/{root}/stop"),
+			Value::Null,
+		)
+		.await;
+	// Assert
+	assert_eq!(status, 200, "{stopped}");
+	assert_eq!(
+		stopped["remote"],
+		json!([{"id": p.grant, "outcome": "already_stopped"}]),
+		"{stopped}"
+	);
+	assert!(grant_revoked(&p).await);
+	p.close().await;
+}
+
+/// Stopping a flow reaches the work it handed to another Deployment (#1012,
+/// ADR 0143): the grant is revoked, so it renews no more, the receiver
+/// cancels its Run, and the Home Task is cancelled. The stop cancels it as the
+/// system, the way a Node deletion does, not as the grant's root person.
+#[rstest::rstest]
+#[tokio::test]
+async fn stopping_a_flow_cancels_the_work_it_handed_to_another_deployment(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	// Arrange: the delegated Task becomes a child of a new Root Task in its
+	// Thread, and the receiver's Run has started.
+	let p = scoped_pair;
+	let root = flow_root_of_the_delegated_task(&p).await;
+	p.step().await;
+	assert_eq!(p.run().await.phase().as_str(), "THINKING");
+	let path = format!("/api/tenants/acme/flows/{root}/stop");
+	// Act
+	let alice = common::BrowserMapping::new(&p.a, "acme", "alice").await;
+	let (status, stopped) = alice.send("POST", &path, Value::Null).await;
+	// Assert: the remote item is listed and every side has stopped.
+	assert_eq!(status, 200, "{stopped}");
+	assert_eq!(
+		stopped["remote"],
+		json!([{"id": p.grant, "outcome": "stopped"}]),
+		"{stopped}"
+	);
+	assert!(grant_revoked(&p).await);
+	assert_eq!(
+		p.a.store
+			.task(&TEST_FIXTURE, p.task)
+			.await
+			.unwrap()
+			.status
+			.as_str(),
+		"CANCELLED"
+	);
+	assert_eq!(p.run().await.control.as_str(), "CANCELLED");
+	p.step().await;
+	assert_eq!(p.run().await.phase().as_str(), "CANCELLED");
+	// The grant takes no more input, and a second stop finds it stopped.
+	let sent = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/tasks/{}/remote-grants/{}/messages", p.task, p.grant),
+		json!({"id": Uuid::new_v4(), "content": "Still there?"}),
+	)
+	.await;
+	assert_ne!(sent.0, 200, "{}", sent.1);
+	let (status, again) = alice.send("POST", &path, Value::Null).await;
+	assert_eq!(status, 200, "{again}");
+	assert_eq!(again["remote"][0]["outcome"], "already_stopped");
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn the_root_person_can_stop_a_remote_only_flow_without_node_administration(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	assert!(
+		p.a.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.iter()
+			.all(|run| run.task_id != p.task)
+	);
+	let mut policy = p.source_policy.clone();
+	policy["subjects"]["bob"] = json!({"kind":"user"});
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id": "stop-requires-run-control",
+		"effect": "deny",
+		"subjects": {"ids": ["alice", "bob"]},
+		"actions": ["node.administer"],
+		"resources": {"kinds": ["node"]},
+	}));
+	common::replace_policy(&p.a.store, "acme", policy.clone()).await;
+	let path = format!("/api/tenants/acme/flows/{}/stop", p.task);
+	let alice = common::BrowserMapping::new(&p.a, "acme", "alice").await;
+	let bob = common::BrowserMapping::new(&p.a, "acme", "bob").await;
+	let (status, body) = bob.send("POST", &path, Value::Null).await;
+	assert_eq!(status, 403, "{body}");
+	let rules = policy["policies"].as_array_mut().unwrap();
+	rules.push(json!({
+		"id": "cannot-control-remote-run",
+		"effect": "deny",
+		"subjects": {"ids": ["alice"]},
+		"actions": ["run.control"],
+		"resources": {"kinds": ["run"], "ids": [p.admission]},
+	}));
+	common::replace_policy(&p.a.store, "acme", policy.clone()).await;
+	let (status, body) = alice.send("POST", &path, Value::Null).await;
+	assert_eq!(status, 403, "{body}");
+	assert!(!grant_revoked(&p).await);
+	policy["policies"].as_array_mut().unwrap().pop();
+	common::replace_policy(&p.a.store, "acme", policy).await;
+	let (status, stopped) = alice.send("POST", &path, Value::Null).await;
+	assert_eq!(status, 200, "{stopped}");
+	assert_eq!(stopped["runs"], json!([]));
+	assert_eq!(
+		stopped["remote"],
+		json!([{"id": p.grant, "outcome": "stopped"}])
+	);
+	assert!(grant_revoked(&p).await);
+	assert_eq!(p.run().await.control, aidash_domain::RunControl::Cancelled);
+	p.step().await;
+	assert_eq!(p.run().await.phase(), aidash_domain::RunPhase::Cancelled);
 	p.close().await;
 }

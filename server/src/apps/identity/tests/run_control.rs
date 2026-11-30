@@ -1,11 +1,12 @@
 //! A person's Run Control when an approval is withdrawn (#753, #769): a Run that only read the
 //! version goes on, a Run whose Binding names it cannot be resumed, and `registry.read` alone hides.
+//! The owner's resume of every Run a suspension paused goes through the same checks (#876).
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_domain::registry::EntityRef;
 use aidash_server::federation::Federation;
 use serde_json::{Value, json};
 use uuid::Uuid;
-#[path = "../../execution/tests/support/legacy.rs"]
+#[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 
 const LISTED: &str = "listed-agent";
@@ -17,7 +18,7 @@ struct World {
 	app: common::TestApplication,
 	run: Uuid,
 	task: Uuid,
-	workspace: Uuid,
+	thread: Uuid,
 	agent: aidash_server::registry::Entry,
 	alice: String,
 	_runtime: common::RuntimeFixture,
@@ -35,16 +36,16 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 	let app = fixture.application.clone();
 	let alice = common::tenant_token(&f.store, "acme").await;
 	let acme = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let workspace = f
+	let thread = f
 		.store
-		.create_workspace(&acme, "alice", "Run Control", "Stop a Run")
+		.create_thread(&acme, "alice", "Run Control")
 		.await
 		.unwrap();
 	let task = f
 		.store
 		.create_task(
 			&acme,
-			workspace.id,
+			thread.id,
 			&aidash_server::domain::NewTask {
 				title: "Work".into(),
 				description: "A Run whose owner stops it".into(),
@@ -62,7 +63,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		(
 			"model",
 			"fixture-model",
-			json!({"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"agent",
@@ -102,7 +103,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		app,
 		run: run.id,
 		task: task.id,
-		workspace: workspace.id,
+		thread: thread.id,
 		agent: registered[1].clone(),
 		alice,
 		_runtime: fixture.runtime,
@@ -115,7 +116,7 @@ impl World {
 			&self.app,
 			token,
 			"GET",
-			&format!("/api/runs/{}", self.run),
+			&format!("/api/executions/{}", self.run),
 			Value::Null,
 		)
 		.await
@@ -126,7 +127,7 @@ impl World {
 			&self.app,
 			token,
 			"POST",
-			&format!("/api/runs/{}/control", self.run),
+			&format!("/api/executions/{}/control", self.run),
 			json!({"action":action}),
 		)
 		.await
@@ -137,7 +138,7 @@ impl World {
 			&self.app,
 			token,
 			"GET",
-			&format!("/api/runs/{}/management", self.run),
+			&format!("/api/executions/{}/management", self.run),
 			Value::Null,
 		)
 		.await
@@ -208,7 +209,7 @@ impl World {
 			.store
 			.create_task(
 				&acme,
-				self.workspace,
+				self.thread,
 				&aidash_server::domain::NewTask {
 					title: "Parent".into(),
 					description: "The Run that delegated the Task".into(),
@@ -239,11 +240,11 @@ impl World {
 		.await
 		.unwrap();
 		sqlx::query(
-			"INSERT INTO authorization_run_outputs (run_id, tenant, workspace_id, resource_kind, resource_id) \
+			"INSERT INTO authorization_run_outputs (run_id, tenant, thread_id, resource_kind, resource_id) \
 			 VALUES ($1, 'acme', $2, 'task', $3)",
 		)
 		.bind(parent.id)
-		.bind(self.workspace)
+		.bind(self.thread)
 		.bind(self.task)
 		.execute(pool)
 		.await
@@ -253,11 +254,39 @@ impl World {
 	/// The Run has asked a person a question, as a Run waiting on a human has.
 	async fn add_human_request(&self) {
 		sqlx::query(
-			"INSERT INTO human_requests (id, tenant, workspace_id, run_id, kind, prompt, request_key, created_at) \
+			"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key, created_at) \
 			 VALUES ($1, 'acme', $2, $3, 'QUESTION', 'Which one?', 'ask', now())",
 		)
 		.bind(Uuid::new_v4())
-		.bind(self.workspace)
+		.bind(self.thread)
+		.bind(self.run)
+		.execute(self.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	}
+
+	/// The person resumes every Run of theirs that an Account suspension paused (#876).
+	async fn resume_suspended(&self, token: &str) -> (u16, Value) {
+		common::request(
+			&self.app,
+			token,
+			"POST",
+			"/api/suspended-executions/resume",
+			Value::Null,
+		)
+		.await
+	}
+
+	/// Records `error` as the reason the paused Run stopped. An Account suspension's pause also
+	/// records the epoch it paused under, as `pause_for_execution` does.
+	async fn paused_for(&self, error: &str) {
+		sqlx::query(
+			"UPDATE task_executions SET error = $1, pending = CASE WHEN $1 = 'account_suspended' \
+			 THEN jsonb_set(pending, '{recovery}', \
+			 COALESCE(pending->'recovery', '{}'::jsonb) || '{\"account_suspension_epoch\": 1}') \
+			 ELSE pending END WHERE id = $2 AND control = 'PAUSED'",
+		)
+		.bind(error)
 		.bind(self.run)
 		.execute(self.f.store.pool.fixture_driver())
 		.await
@@ -491,4 +520,195 @@ async fn a_read_met_before_the_runs_own_policy_is_not_reported_to_someone_that_p
 	assert!(body.get("run_reads").is_none(), "{body}");
 	// She can still stop it.
 	assert_eq!(w.management(&alice).await.1["control"], "PAUSED");
+}
+
+// #876 decision 17: one action resumes the owner's Runs a suspension paused, each through the
+// manual resume and its checks. The Account authority's recheck needs a Cloud authority and is
+// covered with the manual resume, not here.
+#[rstest::rstest]
+#[tokio::test]
+async fn the_owner_resumes_the_runs_a_suspension_paused_each_with_the_manual_resume_checks(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let w = world(fixture).await;
+	let alice = w.alice.clone();
+	let (status, paused) = w.control(&alice, "pause").await;
+	assert_eq!(status, 200, "{paused}");
+
+	// A Run paused for another reason is not offered.
+	w.paused_for("external identity disabled").await;
+	let (status, body) = w.resume_suspended(&alice).await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["runs"], json!([]));
+	assert_eq!(w.management(&alice).await.1["control"], "PAUSED");
+
+	// Someone else's suspension-paused Run is not theirs to resume.
+	w.paused_for("account_suspended").await;
+	let carol = w.add_carol().await;
+	let (status, body) = w.resume_suspended(&carol).await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["runs"], json!([]));
+	assert_eq!(w.management(&alice).await.1["control"], "PAUSED");
+
+	// The manual resume's checks still apply: a withdrawn Agent blocks it, and the Run stays paused.
+	w.approve_entry("fixture-agent", false).await;
+	let (status, body) = w.resume_suspended(&alice).await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["runs"][0]["run_id"], json!(w.run), "{body}");
+	assert_eq!(body["runs"][0]["outcome"], "blocked", "{body}");
+	assert!(body["runs"][0]["error"].is_string(), "{body}");
+	assert_eq!(w.management(&alice).await.1["control"], "PAUSED");
+
+	// Once nothing blocks it, the owner's action resumes it, and nothing is left to resume.
+	w.approve_entry("fixture-agent", true).await;
+	let (status, body) = w.resume_suspended(&alice).await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(
+		body["runs"],
+		json!([{"run_id": w.run, "outcome": "resumed"}])
+	);
+	assert_eq!(w.management(&alice).await.1["control"], "ACTIVE");
+	let (status, body) = w.resume_suspended(&alice).await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["runs"], json!([]));
+}
+
+/// #745: an Agent version registered before the package indexes were removed may bind `core.npm`.
+/// `identity/0082` deletes the index's Catalog Approval and `registry/0070` removes the Binding
+/// from the registered version and its saved normalization. The version must still match its
+/// normalization afterwards, or its Run would be refused at start. Since #738 an older version's
+/// External service Binding is inert, so the Binding alone no longer refuses the Run.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_agent_that_bound_a_removed_package_index_starts_after_the_migrations(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Arrange: the index as the seed wrote it, and an approved Agent that binds it.
+	let (f, _, _) = fixture.runtime.parts();
+	common::tenant_token(&f.store, "acme").await;
+	let acme = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let thread = f
+		.store
+		.create_thread(&acme, "alice", "Package indexes")
+		.await
+		.unwrap();
+	let task = f
+		.store
+		.create_task(
+			&acme,
+			thread.id,
+			&aidash_server::domain::NewTask {
+				title: "Work".into(),
+				description: "An Agent that bound core.npm".into(),
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: None,
+			},
+			"human",
+			None,
+		)
+		.await
+		.unwrap();
+	let npm = json!({"id":"core.npm","version":"1.0.0","kind":"external_service","name":{"en":"npm"},"description":{"en":"Package index"},"capabilities":[],"tags":["system"],"languages":[],"skills":[],"schema":{},"config":{"base_url":"https://registry.npmjs.org/","methods":["GET","HEAD"],"authentication":{"type":"bearer"}}});
+	sqlx::query("INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme','core.npm','1.0.0','external_service',$1)")
+		.bind(&npm)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let node = f.config.deployment.as_str().to_owned();
+	let mut registered = vec![];
+	for (kind, id, config) in [
+		(
+			"model",
+			"fixture-model",
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+		),
+		(
+			"agent",
+			"npm-agent",
+			json!({"schema_version":1,"model":{"id":"fixture-model","version":"1.0.0"},"instructions":"Install packages","bindings":[],"remove_default":[]}),
+		),
+	] {
+		registered.push(
+			f.registry
+				.register(
+					acme.tenant_name().unwrap(),
+					serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{},"config":config})).unwrap(),
+				)
+				.await
+				.unwrap(),
+		);
+	}
+	// Registration has refused an External service Binding since #738, so the version is
+	// registered without one and then given the Binding, and the normalization that
+	// registration saved with it, as a version registered before #738 still holds them.
+	let mut legacy = registered[1].clone();
+	legacy.config["bindings"] = json!([{"kind":"external_service","target":{"registry_deployment":node,"id":"core.npm","version":"1.0.0"},"narrow":{}}]);
+	legacy.binding_normalization = None;
+	legacy.normalize_agent(&node).unwrap();
+	sqlx::query(
+		"UPDATE registry SET metadata = jsonb_set(jsonb_set(metadata, '{config,bindings}', $1), '{binding_normalization}', $2) WHERE tenant = 'acme' AND id = 'npm-agent' AND version = '1.0.0'",
+	)
+	.bind(&legacy.config["bindings"])
+	.bind(serde_json::to_value(&legacy.binding_normalization).unwrap())
+	.execute(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let name = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let agent = f.registry.get(&name, "npm-agent", "1.0.0").await.unwrap();
+	let normalized = |entry: &aidash_server::registry::Entry| {
+		entry
+			.binding_normalization
+			.as_ref()
+			.unwrap()
+			.bindings
+			.iter()
+			.any(|item| item.binding.target.id == "core.npm")
+	};
+	assert!(
+		normalized(&agent),
+		"the version holds the Binding in its saved normalization"
+	);
+	common::approve_agent(&f, "acme", &agent).await;
+	let migrate = async |sql: &str| {
+		let owner = sqlx::PgPool::connect(fixture.runtime.owner_url())
+			.await
+			.unwrap();
+		let mut tx = owner.begin().await.unwrap();
+		sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap();
+		tx.commit().await.unwrap();
+		owner.close().await;
+	};
+
+	// Act: identity/0082 deletes the approval, and registry/0070 removes the Binding from the
+	// registered version.
+	migrate(include_str!(
+		"../../../../migrations/identity/sql/forward/0082_remove_package_index_approvals.sql"
+	))
+	.await;
+	migrate(include_str!(
+		"../../../../migrations/registry/sql/forward/0070_remove_package_index_draft_bindings.sql"
+	))
+	.await;
+
+	// Assert: the version keeps a consistent normalization, and its Run starts.
+	let migrated = f.registry.get(&name, "npm-agent", "1.0.0").await.unwrap();
+	assert_eq!(migrated.config["bindings"], json!([]));
+	assert!(!normalized(&migrated));
+	common::subject_claim(&f, "acme", &task, &agent)
+		.await
+		.expect("the Run of the migrated Agent starts");
+	assert!(
+		f.store
+			.runs(&acme)
+			.await
+			.unwrap()
+			.iter()
+			.any(|run| run.task_id == task.id),
+		"admission queues a Run"
+	);
 }

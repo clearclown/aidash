@@ -20,6 +20,8 @@ struct Scope {
 	failure: Option<String>,
 	output: Option<Uuid>,
 	record: Value,
+	excluded_run: Option<Uuid>,
+	human: Option<aidash_domain::HumanRequest>,
 }
 #[fixture]
 fn scope() -> Scope {
@@ -29,7 +31,7 @@ fn scope() -> Scope {
 		connection_result: json!({"content":[{"type":"text","text":"called"}]}),
 		task: Task {
 			id: Uuid::from_u128(2),
-			workspace_id: Uuid::from_u128(3),
+			thread_id: Uuid::from_u128(3),
 			title: String::new(),
 			description: String::new(),
 			status: TaskStatus::Claimed,
@@ -38,6 +40,7 @@ fn scope() -> Scope {
 			created_by: "root".into(),
 			dependencies: vec![],
 			parent_id: None,
+			started_by_duty: None,
 			revision: 8,
 			created_at: chrono::Utc::now(),
 		},
@@ -52,6 +55,8 @@ fn scope() -> Scope {
 		failure: None,
 		output: Some(Uuid::from_u128(9)),
 		record: json!({"visible":true}),
+		excluded_run: None,
+		human: None,
 	}
 }
 impl Scope {
@@ -143,7 +148,7 @@ impl RemoteCommandEffects for Scope {
 		_: Uuid,
 		_: Uuid,
 	) -> Result<aidash_domain::HumanRequest> {
-		Err(Error::Forbidden)
+		self.human.clone().ok_or(Error::Forbidden)
 	}
 	fn local_node(&self) -> &str {
 		"aidash://home"
@@ -159,10 +164,10 @@ impl RemoteCommandEffects for Scope {
 		}
 		self.call(&format!("require:{action}"))
 	}
-	async fn workspace(&mut self, id: Uuid) -> Result<Resource> {
-		assert_eq!(id, self.task.workspace_id);
-		self.call("workspace")?;
-		Ok(self.res("workspace", &id.to_string(), json!({})))
+	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
+		assert_eq!(id, self.task.thread_id);
+		self.call("thread")?;
+		Ok(self.res("thread", &id.to_string(), json!({})))
 	}
 	async fn artifact_creation_resource(&mut self, task: Uuid, owner: &str) -> Result<Resource> {
 		assert_eq!(task, self.task.id);
@@ -174,8 +179,15 @@ impl RemoteCommandEffects for Scope {
 		self.call("snapshot")?;
 		Ok(json!({"snapshot":"visible"}))
 	}
-	async fn observation(&mut self, _: Uuid, _: usize, _: usize) -> Result<Value> {
+	async fn observation(
+		&mut self,
+		_: Uuid,
+		_: usize,
+		_: usize,
+		exclude_run: Option<Uuid>,
+	) -> Result<Value> {
 		self.call("observation")?;
+		self.excluded_run = exclude_run;
 		Ok(self.record.clone())
 	}
 	async fn record(&mut self, _: Uuid, kind: &str, id: Uuid) -> Result<Value> {
@@ -186,6 +198,21 @@ impl RemoteCommandEffects for Scope {
 		assert_eq!(parent, self.task.id);
 		self.call("children")?;
 		Ok(json!([]))
+	}
+	async fn discover(
+		&mut self,
+		thread: Uuid,
+		search: &aidash_domain::registry::Search,
+	) -> Result<aidash_domain::federation::DiscoveryCards> {
+		assert_eq!(thread, self.task.thread_id);
+		self.call(&format!(
+			"discover:{}",
+			search.kind.as_deref().unwrap_or("")
+		))?;
+		Ok(aidash_domain::federation::DiscoveryCards {
+			agents: vec![],
+			errors: vec![],
+		})
 	}
 	async fn created_by_grant(&mut self, _: Uuid, child: Uuid) -> Result<bool> {
 		assert_eq!(child, Uuid::from_u128(5));
@@ -218,6 +245,7 @@ impl RemoteCommandEffects for Scope {
 				revision,
 				next,
 				through,
+				..
 			} => json!({"kind":"transition","revision":revision,"next":next,"through":through}),
 			Effect::Artifact {
 				artifact,
@@ -231,6 +259,11 @@ impl RemoteCommandEffects for Scope {
 			Effect::Delegate { child, agent } => {
 				json!({"kind":"delegate","child":child,"agent":agent})
 			}
+			Effect::Assign {
+				child,
+				policy,
+				reason,
+			} => json!({"kind":"assign","child":child,"policy":policy,"reason":reason}),
 			Effect::Message { content, through } => {
 				json!({"kind":"message","content":content,"through":through})
 			}
@@ -257,12 +290,12 @@ impl RemoteCommandEffects for Scope {
 	async fn record_output(
 		&mut self,
 		grant: Uuid,
-		workspace: Uuid,
+		thread: Uuid,
 		kind: &str,
 		id: Uuid,
 	) -> Result<()> {
 		assert_eq!(grant, Uuid::from_u128(4));
-		assert_eq!(workspace, self.task.workspace_id);
+		assert_eq!(thread, self.task.thread_id);
 		assert_eq!(id, Uuid::from_u128(9));
 		self.call(&format!("output:{kind}"))
 	}
@@ -296,6 +329,38 @@ impl RemoteCommandEffects for Scope {
 		self.call("live")?;
 		Ok(self.live)
 	}
+	async fn thread_search(&mut self, thread: Uuid, input: &Value) -> Result<Value> {
+		assert_eq!(thread, self.task.thread_id);
+		self.call("thread_search")?;
+		self.applied.push(json!({"search":input}));
+		Ok(json!({"results":[]}))
+	}
+	async fn memory_recall(
+		&mut self,
+		_: Uuid,
+		admission: Uuid,
+		key: &str,
+		query: &aidash_domain::memory::RecallQuery,
+		reflect: bool,
+	) -> Result<Value> {
+		self.call("memory_recall")?;
+		self.applied.push(
+			json!({"recall":{"admission":admission,"key":key,"text":query.text,"reflect":reflect}}),
+		);
+		Ok(json!({"result":"recall"}))
+	}
+	async fn memory_mutate(
+		&mut self,
+		_: Uuid,
+		admission: Uuid,
+		key: &str,
+		changes: &[aidash_domain::memory::Change],
+	) -> Result<Value> {
+		self.call("memory_mutate")?;
+		self.applied
+			.push(json!({"mutate":{"admission":admission,"key":key,"changes":changes.len()}}));
+		Ok(json!([]))
+	}
 }
 fn input<'a>(operation: &'a str, data: &'a Value) -> Command<'a> {
 	Command {
@@ -306,6 +371,7 @@ fn input<'a>(operation: &'a str, data: &'a Value) -> Command<'a> {
 		node: "aidash://peer",
 		agent: "agent",
 		version: "1",
+		request: None,
 	}
 }
 fn agent() -> Entry {
@@ -335,6 +401,38 @@ async fn remote_observation_keeps_attachment_metadata_and_rechecks_grant(mut sco
 }
 #[rstest]
 #[tokio::test]
+async fn remote_observation_passes_an_optional_run_to_leave_out(mut scope: Scope) {
+	// A caller that sends no key, as older Nodes do, gets every event.
+	run(
+		&mut scope,
+		"workspace_observation",
+		&json!({"offset":0,"limit":20}),
+	)
+	.await
+	.unwrap();
+	assert_eq!(scope.excluded_run, None);
+	// A per-step view names its own Run (#942).
+	let own = Uuid::from_u128(11);
+	run(
+		&mut scope,
+		"workspace_observation",
+		&json!({"offset":0,"limit":20,"exclude_run":own}),
+	)
+	.await
+	.unwrap();
+	assert_eq!(scope.excluded_run, Some(own));
+	assert!(
+		run(
+			&mut scope,
+			"workspace_observation",
+			&json!({"offset":0,"limit":20,"exclude_run":"not-a-run"}),
+		)
+		.await
+		.is_err()
+	);
+}
+#[rstest]
+#[tokio::test]
 async fn message_effect_output_journal_and_final_lease_check_keep_their_order(mut scope: Scope) {
 	let data = json!({"key":"id","content":"saved"});
 	assert_eq!(
@@ -345,7 +443,7 @@ async fn message_effect_output_journal_and_final_lease_check_keep_their_order(mu
 		&scope.calls[4..],
 		&[
 			"task_resource",
-			"workspace",
+			"thread",
 			"require:message.create",
 			"apply",
 			"output:message",
@@ -380,8 +478,8 @@ async fn exact_durable_replays_repeat_neither_effects_nor_fresh_lease_checks(mut
 	assert!(scope.journal.is_empty());
 }
 #[rstest]
-#[case::builtin("builtin:workspace_message")]
-#[case::workspace("workspace")]
+#[case::builtin("builtin:thread_message")]
+#[case::thread("thread")]
 #[case::permission("require:message.create")]
 #[case::effect("apply")]
 #[case::output("output:message")]
@@ -415,11 +513,9 @@ async fn lease_revocation_after_journaling_rejects_the_transaction_result(mut sc
 }
 #[rstest]
 #[tokio::test]
-async fn a_dependency_in_another_workspace_stops_child_creation_before_any_effect(
-	mut scope: Scope,
-) {
+async fn a_dependency_in_another_thread_stops_child_creation_before_any_effect(mut scope: Scope) {
 	let mut dependency = scope.child();
-	dependency.workspace_id = Uuid::nil();
+	dependency.thread_id = Uuid::nil();
 	let id = dependency.id;
 	scope.additional.insert(id, dependency);
 	let data = json!({"key":"id","task":{"title":"child","description":"","requirements":{},"dependencies":[id],"parent_id":scope.task.id}});
@@ -494,6 +590,403 @@ async fn delegation_requires_both_grant_output_provenance_and_the_local_target(
 	assert!(scope.calls.contains(&"provenance".into()));
 }
 #[rstest]
+#[case::third_node("aidash://third/quiet-falcon-4f8k2m1z")]
+#[case::receivers_own_node("aidash://peer/brave-otter-k3m9q2xa")]
+#[tokio::test]
+async fn a_child_handed_to_another_node_is_checked_here_and_granted_after_the_lease(
+	mut scope: Scope,
+	#[case] node: &str,
+) {
+	// Multi-hop delegation (#654): the Home checks the child under the command's
+	// lease exactly as for its own Node, applies nothing and leaves the grant
+	// to the caller, which prepares it after the lease ends.
+	let child = scope.child();
+	let id = child.id;
+	scope.additional.insert(id, child);
+	let data = json!({"key":"id","task_id":id,"node_id":node,"agent":{"id":"next","version":"2"}});
+	assert!(is_onward(scope.local_node(), "delegate", &data));
+	let onward = onward(&mut scope, input("delegate", &data)).await.unwrap();
+	assert_eq!(
+		onward,
+		OnwardStep::HandOn(Onward {
+			child: id,
+			node: node.into(),
+			agent: EntityRef {
+				id: "next".into(),
+				version: "2".into()
+			},
+			replay: OnwardReplay {
+				request_key: "delegate:id".into(),
+				digest: commands::prepare("delegate", &data).unwrap().digest,
+			},
+		})
+	);
+	assert!(scope.applied.is_empty());
+	assert!(scope.journal.is_empty());
+	assert_eq!(
+		scope.calls,
+		[
+			"binding".to_owned(),
+			"task:00000000-0000-0000-0000-000000000002".to_owned(),
+			"builtin:task_delegate".to_owned(),
+			"previous:delegate:id".to_owned(),
+			"task_resource".to_owned(),
+			format!("task:{id}"),
+			"provenance".to_owned(),
+			"live".to_owned(),
+		]
+	);
+}
+#[rstest]
+#[case::not_created_by_this_grant(false, true, true)]
+#[case::grant_ended(true, false, true)]
+#[case::someone_elses_child(true, true, false)]
+#[tokio::test]
+async fn an_onward_delegation_fails_closed_like_a_local_one(
+	mut scope: Scope,
+	#[case] created: bool,
+	#[case] live: bool,
+	#[case] own_child: bool,
+) {
+	let mut child = scope.child();
+	if !own_child {
+		child.parent_id = Some(Uuid::from_u128(77));
+	}
+	let id = child.id;
+	scope.additional.insert(id, child);
+	scope.created = created;
+	scope.live = live;
+	let data = json!({"key":"id","task_id":id,"node_id":"aidash://third/quiet-falcon-4f8k2m1z","agent":{"id":"next","version":"2"}});
+	let result = onward(&mut scope, input("delegate", &data)).await;
+	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(scope.applied.is_empty());
+}
+/// A repeat of an onward `delegate` the Home already handed on answers what it
+/// answered then (#1013 review), though the target has claimed the child since
+/// and a fresh check would refuse it.
+#[rstest]
+#[tokio::test]
+async fn a_repeated_onward_delegation_answers_its_saved_result(mut scope: Scope) {
+	let mut child = scope.child();
+	child.owner = Some(aidash_domain::agent_subject("aidash://third", "next", "2"));
+	child.status = TaskStatus::Claimed;
+	let id = child.id;
+	scope.additional.insert(id, child);
+	let data = json!({"key":"id","task_id":id,"node_id":"aidash://third/quiet-falcon-4f8k2m1z","agent":{"id":"next","version":"2"}});
+	let saved = json!({"task_id":id,"node_id":"aidash://third/quiet-falcon-4f8k2m1z","agent_id":"next","agent_version":"2"});
+	let digest = commands::prepare("delegate", &data).unwrap().digest;
+	scope.previous = Some((digest, saved.clone()));
+	assert_eq!(
+		onward(&mut scope, input("delegate", &data)).await.unwrap(),
+		OnwardStep::Replay(saved)
+	);
+	assert!(scope.applied.is_empty());
+	// Other input under the same key is still a conflict.
+	scope.previous = Some(("another digest".into(), json!({})));
+	assert!(matches!(
+		onward(&mut scope, input("delegate", &data)).await,
+		Err(Error::Conflict(_))
+	));
+	// Without a saved answer the claimed child is refused, as before.
+	scope.previous = None;
+	assert!(matches!(
+		onward(&mut scope, input("delegate", &data)).await,
+		Err(Error::Forbidden)
+	));
+}
+
+/// A fake Home for [`hand_on`]: `revoked` stands for a revocation of the
+/// asking grant after the command's lease ended.
+#[derive(Default)]
+struct Handing {
+	revoked: bool,
+	refused: Option<&'static str>,
+	save_fails: bool,
+	calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+	saved: std::sync::Mutex<Vec<(Uuid, OnwardReplay, Value)>>,
+}
+struct HandingScope {
+	revoked: bool,
+	refused: Option<&'static str>,
+	calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+	chain: Vec<String>,
+}
+impl Handing {
+	fn calls(&self) -> Vec<String> {
+		self.calls.lock().unwrap().clone()
+	}
+}
+impl HandingScope {
+	fn call(&self, name: impl Into<String>) {
+		self.calls.lock().unwrap().push(name.into());
+	}
+	fn resource(kind: &str, id: &str, attributes: Value) -> Resource {
+		Resource {
+			tenant: "source".into(),
+			kind: kind.into(),
+			id: id.into(),
+			attributes,
+		}
+	}
+}
+#[async_trait]
+impl HandOnRepository for Handing {
+	type Scope = HandingScope;
+	async fn begin(&self, chain: &[String]) -> Result<Self::Scope> {
+		self.calls
+			.lock()
+			.unwrap()
+			.push(format!("begin:{}", chain.join(",")));
+		Ok(HandingScope {
+			revoked: self.revoked,
+			refused: self.refused,
+			calls: self.calls.clone(),
+			chain: chain.to_vec(),
+		})
+	}
+	async fn delegate(&self, chain: Vec<String>, onward: &Onward) -> Result<Delegation> {
+		self.calls
+			.lock()
+			.unwrap()
+			.push(format!("delegate:{}", chain.len()));
+		Ok(Delegation {
+			task_id: onward.child,
+			node_id: onward.node.clone(),
+			agent_id: onward.agent.id.clone(),
+			agent_version: onward.agent.version.clone(),
+		})
+	}
+	async fn save_replay(&self, grant: Uuid, replay: &OnwardReplay, result: &Value) -> Result<()> {
+		self.calls.lock().unwrap().push("save".into());
+		if self.save_fails {
+			return Err(Error::External("fault:save".into()));
+		}
+		self.saved
+			.lock()
+			.unwrap()
+			.push((grant, replay.clone(), result.clone()));
+		Ok(())
+	}
+}
+#[async_trait]
+impl HandOnScope for HandingScope {
+	async fn live(&mut self, _: Uuid) -> Result<bool> {
+		self.call("live");
+		Ok(!self.revoked)
+	}
+	async fn task_read(&mut self, id: Uuid) -> Result<Task> {
+		self.call("task_read");
+		Ok(Task {
+			id,
+			thread_id: Uuid::from_u128(3),
+			title: String::new(),
+			description: String::new(),
+			status: TaskStatus::Open,
+			requirements: json!({}),
+			owner: None,
+			created_by: self.chain[1].clone(),
+			dependencies: vec![],
+			parent_id: Some(Uuid::from_u128(2)),
+			started_by_duty: None,
+			revision: 1,
+			created_at: chrono::Utc::now(),
+		})
+	}
+	async fn task_resource(&mut self, task: &Task) -> Result<Resource> {
+		Ok(Self::resource("task", &task.id.to_string(), json!({})))
+	}
+	fn node_resource(&self, node: &str) -> Resource {
+		Self::resource("node", node, json!({"remote_node": node}))
+	}
+	async fn require(&mut self, _: &Resource, action: &str) -> Result<()> {
+		assert_eq!(self.chain.len(), 3, "the whole chain decides");
+		self.call(format!("require:{action}"));
+		if self.refused == Some(action) {
+			return Err(Error::Forbidden);
+		}
+		Ok(())
+	}
+	async fn finish(self, result: Result<()>) -> Result<()> {
+		self.call(if result.is_ok() { "commit" } else { "refuse" });
+		result
+	}
+}
+fn handed() -> Onward {
+	Onward {
+		child: Uuid::from_u128(5),
+		node: "aidash://third/quiet-falcon-4f8k2m1z".into(),
+		agent: EntityRef {
+			id: "next".into(),
+			version: "2".into(),
+		},
+		replay: OnwardReplay {
+			request_key: "delegate:id".into(),
+			digest: "digest".into(),
+		},
+	}
+}
+fn chain() -> Vec<String> {
+	vec![
+		"root".into(),
+		aidash_domain::agent_subject("aidash://peer", "agent", "1"),
+		aidash_domain::agent_subject("aidash://third/quiet-falcon-4f8k2m1z", "next", "2"),
+	]
+}
+
+/// The asking grant is checked again after the command's lease: one revoked
+/// in between hands nothing on (#1013 review).
+#[tokio::test]
+async fn a_grant_revoked_after_the_lease_hands_nothing_on() {
+	let home = Handing {
+		revoked: true,
+		..Default::default()
+	};
+	let result = hand_on(&home, "root", Uuid::from_u128(4), chain(), handed()).await;
+	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert_eq!(
+		home.calls(),
+		[
+			format!("begin:{}", chain().join(",")),
+			"live".into(),
+			"refuse".into()
+		]
+	);
+	assert!(home.saved.lock().unwrap().is_empty());
+}
+
+/// A live grant whose chain may hand the child on is handed on and its answer
+/// saved under the asking grant's command; a refusal of the chain or a chain
+/// that does not start with the authenticated root hands nothing on.
+#[rstest]
+#[case::handed(None, "root", true)]
+#[case::child_refused(Some("task.delegate"), "root", false)]
+#[case::node_refused(Some("federation.execute"), "root", false)]
+#[case::another_root(None, "someone-else", false)]
+#[tokio::test]
+async fn a_live_grant_hands_on_only_what_its_whole_chain_may(
+	#[case] refused: Option<&'static str>,
+	#[case] root: &str,
+	#[case] handed_on: bool,
+) {
+	let home = Handing {
+		refused,
+		..Default::default()
+	};
+	let result = hand_on(&home, root, Uuid::from_u128(4), chain(), handed()).await;
+	let calls = home.calls();
+	if handed_on {
+		let result = result.unwrap();
+		assert_eq!(result["task_id"], json!(Uuid::from_u128(5)));
+		assert_eq!(
+			*home.saved.lock().unwrap(),
+			[(Uuid::from_u128(4), handed().replay, result)]
+		);
+		assert_eq!(
+			calls[1..],
+			[
+				"live",
+				"task_read",
+				"require:task.delegate",
+				"require:federation.execute",
+				"commit",
+				"delegate:3",
+				"save"
+			]
+		);
+	} else {
+		assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+		assert!(!calls.iter().any(|call| call.starts_with("delegate")));
+		assert!(home.saved.lock().unwrap().is_empty());
+	}
+}
+
+/// The child is handed on whether or not its answer is saved, so a failed save
+/// still answers the delegation.
+#[tokio::test]
+async fn a_hand_on_whose_answer_is_not_saved_still_answers_it() {
+	let home = Handing {
+		save_fails: true,
+		..Default::default()
+	};
+	let result = hand_on(&home, "root", Uuid::from_u128(4), chain(), handed())
+		.await
+		.unwrap();
+	assert_eq!(result["node_id"], "aidash://third/quiet-falcon-4f8k2m1z");
+	assert_eq!(home.calls().last().unwrap(), "save");
+}
+#[rstest]
+#[tokio::test]
+async fn the_homes_own_node_is_never_handed_on(mut scope: Scope) {
+	let child = scope.child();
+	let id = child.id;
+	scope.additional.insert(id, child);
+	let data = json!({"key":"id","task_id":id,"node_id":"aidash://home","agent":{"id":"next","version":"2"}});
+	assert!(!is_onward(scope.local_node(), "delegate", &data));
+	assert!(!is_onward(
+		scope.local_node(),
+		"create_task",
+		&json!({"node_id":"aidash://third/quiet-falcon-4f8k2m1z"})
+	));
+	assert!(matches!(
+		onward(&mut scope, input("delegate", &data)).await,
+		Err(Error::Invalid(_))
+	));
+	assert!(scope.calls.is_empty());
+}
+#[rstest]
+#[case::created(true)]
+#[case::not_created(false)]
+#[tokio::test]
+async fn a_receiver_asks_whether_its_grant_created_a_task(mut scope: Scope, #[case] created: bool) {
+	scope.created = created;
+	let result = run(
+		&mut scope,
+		"created_task",
+		&json!({"task_id":Uuid::from_u128(5)}),
+	)
+	.await
+	.unwrap();
+	assert_eq!(result, json!({"created": created}));
+	assert_eq!(
+		scope.calls,
+		[
+			"binding",
+			"task:00000000-0000-0000-0000-000000000002",
+			"builtin:task_delegate",
+			"task_resource",
+			"provenance",
+			"live"
+		]
+	);
+	assert!(scope.journal.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn a_remote_run_discovers_from_its_homes_task_node_and_rechecks_the_grant(mut scope: Scope) {
+	let result = run(&mut scope, "discover", &json!({"search":{"kind":"agent"}}))
+		.await
+		.unwrap();
+	assert_eq!(result, json!({"agents":[],"errors":[]}));
+	assert_eq!(
+		scope.calls,
+		[
+			"binding",
+			"task:00000000-0000-0000-0000-000000000002",
+			"builtin:agent_discover",
+			"task_resource",
+			"discover:agent",
+			"live"
+		]
+	);
+	// Discovery writes nothing and is never recorded for replay.
+	assert!(scope.journal.is_empty());
+	scope.live = false;
+	assert!(matches!(
+		run(&mut scope, "discover", &json!({})).await,
+		Err(Error::Forbidden)
+	));
+}
+#[rstest]
 #[case::terminal("run_message_terminal_transition",json!({"key":"id","revision":8,"status":"COMPLETED","through_seq":-1}),"invalid terminal sequence")]
 #[case::complete("run_message_complete",json!({"key":"id","artifact":{"kind":"text","name":"a","content":"saved"},"through_seq":-1}),"invalid input sequence")]
 #[tokio::test]
@@ -514,7 +1007,7 @@ async fn negative_terminal_boundaries_fail_before_persistence(
 #[case::commit("run_message_commit", "commit")]
 #[case::deliver("run_message_delivery", "deliver")]
 #[tokio::test]
-async fn input_delivery_uses_run_and_workspace_authority_without_mutation_replay(
+async fn input_delivery_uses_run_and_thread_authority_without_mutation_replay(
 	mut scope: Scope,
 	#[case] operation: &str,
 	#[case] kind: &str,
@@ -527,7 +1020,7 @@ async fn input_delivery_uses_run_and_workspace_authority_without_mutation_replay
 		&[
 			"task_resource",
 			"require:run.message",
-			"workspace",
+			"thread",
 			"require:message.create",
 			"apply",
 			"live"
@@ -613,7 +1106,7 @@ async fn history_rechecks_disclosure_for_every_stored_message(mut scope: Scope) 
 	scope.history = (10..12)
 		.map(|id| Message {
 			id: Uuid::from_u128(id),
-			workspace_id: scope.task.workspace_id,
+			thread_id: scope.task.thread_id,
 			sender: "human@aidash://peer".into(),
 			content: "protected".into(),
 			idempotency_key: None,
@@ -644,7 +1137,7 @@ async fn chunk_size_errors_follow_the_original_record_disclosure_check(mut scope
 	let id = Uuid::from_u128(9);
 	let data = json!({"kind":"artifact","id":id,"offset":0,"max_chars":16001});
 	assert!(
-		matches!(run(&mut scope,"workspace_record_chunk",&data).await,Err(Error::Invalid(message)) if message=="workspace chunk exceeds 16000 characters")
+		matches!(run(&mut scope,"thread_record_chunk",&data).await,Err(Error::Invalid(message)) if message=="thread chunk exceeds 16000 characters")
 	);
 	assert_eq!(
 		scope.calls.last().unwrap(),
@@ -832,4 +1325,359 @@ async fn current_tool_and_destination_authority_are_checked_before_personal_look
 			.iter()
 			.any(|call| call.starts_with("previous:") || call == "unowned_target")
 	);
+}
+
+fn assign_data() -> Value {
+	json!({"key":"assign","task_id":Uuid::from_u128(5),"policy":"policy","reason":"work"})
+}
+#[rstest]
+#[tokio::test]
+async fn forwarded_assignment_needs_the_grants_own_child_and_is_replay_journaled(mut scope: Scope) {
+	let child = scope.child();
+	scope.additional.insert(child.id, child);
+	let data = assign_data();
+	assert_eq!(
+		run(&mut scope, "task_assign", &data).await.unwrap(),
+		json!({"saved":true})
+	);
+	assert!(scope.calls.contains(&"builtin:task_assign".to_string()));
+	assert_eq!(
+		scope.applied[0]["effect"],
+		json!({"kind":"assign","child":Uuid::from_u128(5),"policy":"policy","reason":"work"})
+	);
+	assert_eq!(scope.journal[0]["key"], json!("task_assign:assign"));
+	assert_eq!(scope.calls.last().unwrap(), "live");
+}
+#[rstest]
+#[case::not_created_by_this_grant(false, false)]
+#[case::another_task_of_the_thread(true, true)]
+#[tokio::test]
+async fn forwarded_assignment_refuses_a_task_the_grant_did_not_create(
+	mut scope: Scope,
+	#[case] created: bool,
+	#[case] foreign_parent: bool,
+) {
+	let mut child = scope.child();
+	if foreign_parent {
+		child.parent_id = Some(Uuid::from_u128(77));
+	}
+	scope.additional.insert(child.id, child);
+	scope.created = created;
+	assert!(matches!(
+		run(&mut scope, "task_assign", &assign_data()).await,
+		Err(Error::Forbidden)
+	));
+	assert!(scope.applied.is_empty());
+	assert!(scope.journal.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn forwarded_assignment_refuses_fields_it_does_not_define(mut scope: Scope) {
+	let child = scope.child();
+	scope.additional.insert(child.id, child);
+	let mut data = assign_data();
+	data["node_id"] = json!("aidash://elsewhere");
+	assert!(matches!(
+		run(&mut scope, "task_assign", &data).await,
+		Err(Error::Invalid(_))
+	));
+	assert!(scope.applied.is_empty());
+}
+fn connection_prompt() -> String {
+	json!({"resource":"https://mcp.example.com","scopes":["read"],"reason":"needed","tool":"connection_request","message":"Connect"}).to_string()
+}
+#[rstest]
+#[tokio::test]
+async fn forwarded_connection_request_asks_the_home_person_under_human_request_authority(
+	mut scope: Scope,
+) {
+	let data = json!({"key":"ask","prompt":connection_prompt()});
+	run(&mut scope, "connection_request", &data).await.unwrap();
+	assert!(
+		scope
+			.calls
+			.contains(&"builtin:connection_request".to_string())
+	);
+	assert!(scope.calls.contains(&"require:human.request".to_string()));
+	assert_eq!(
+		scope.applied[0]["effect"]["request_kind"],
+		aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn forwarded_connection_request_needs_a_person_at_the_root(mut scope: Scope) {
+	scope.person = false;
+	let data = json!({"key":"ask","prompt":connection_prompt()});
+	assert!(matches!(
+		run(&mut scope, "connection_request", &data).await,
+		Err(Error::Invalid(_))
+	));
+	assert!(scope.applied.is_empty());
+}
+#[rstest]
+#[case::not_json("not json")]
+#[case::other_tool(r#"{"tool":"human_request","resource":"https://mcp.example.com/"}"#)]
+#[case::not_canonical(r#"{"tool":"connection_request","resource":"HTTPS://MCP.EXAMPLE.COM"}"#)]
+#[tokio::test]
+async fn forwarded_connection_request_rechecks_the_prompt_the_tool_composed(
+	mut scope: Scope,
+	#[case] prompt: &str,
+) {
+	let data = json!({"key":"ask","prompt":prompt});
+	assert!(run(&mut scope, "connection_request", &data).await.is_err());
+	assert!(scope.applied.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn forwarded_thread_search_needs_thread_read_and_refuses_images(mut scope: Scope) {
+	let data = json!({"run_id":Uuid::from_u128(1),"input":{"query":"notes","limit":3}});
+	run(&mut scope, "thread_search", &data).await.unwrap();
+	assert!(scope.calls.contains(&"require:thread.read".to_string()));
+	assert_eq!(
+		scope.applied[0],
+		json!({"search":{"query":"notes","limit":3}})
+	);
+	assert!(scope.journal.is_empty(), "a search is a read");
+	scope.applied.clear();
+	let image = json!({"input":{"query":"x","image":{"file_id":"a"}}});
+	assert!(matches!(
+		run(&mut scope, "thread_search", &image).await,
+		Err(Error::Invalid(_))
+	));
+	assert!(scope.applied.is_empty());
+}
+#[rstest]
+#[case::recall("memory_recall", false)]
+#[case::reflect("memory_reflect", true)]
+#[tokio::test]
+async fn forwarded_recall_names_only_the_admission_and_a_query(
+	mut scope: Scope,
+	#[case] operation: &str,
+	#[case] reflect: bool,
+) {
+	let data = json!({"key":"recall","query":{"text":"what","kinds":[],"max_tokens":100}});
+	run(&mut scope, operation, &data).await.unwrap();
+	assert!(scope.calls.contains(&format!("builtin:{operation}")));
+	assert_eq!(
+		scope.applied[0],
+		json!({"recall":{"admission":Uuid::from_u128(1),"key":"recall","text":"what","reflect":reflect}})
+	);
+	assert!(scope.journal.is_empty());
+	// Neither a bank nor a participant can be named.
+	let steered = json!({"key":"recall","query":{"text":"what","kinds":[],"max_tokens":100},"bank":{"workspace":"x"}});
+	assert!(matches!(
+		run(&mut scope, operation, &steered).await,
+		Err(Error::Invalid(_))
+	));
+}
+#[rstest]
+#[tokio::test]
+async fn forwarded_memory_writes_are_replay_journaled_and_cannot_name_a_bank(mut scope: Scope) {
+	let data = json!({"key":"write","changes":[]});
+	run(&mut scope, "memory_mutate", &data).await.unwrap();
+	assert_eq!(scope.journal[0]["key"], json!("memory_mutate:write"));
+	let steered = json!({"key":"write2","changes":[],"bank":{"participant":null}});
+	assert!(matches!(
+		run(&mut scope, "memory_mutate", &steered).await,
+		Err(Error::Invalid(_))
+	));
+	// The task must still be open for the Home to record a write.
+	scope.task.status = TaskStatus::Completed;
+	assert!(matches!(
+		run(
+			&mut scope,
+			"memory_mutate",
+			&json!({"key":"write3","changes":[]})
+		)
+		.await,
+		Err(Error::Conflict(_))
+	));
+}
+
+fn outbound_prompt() -> String {
+	aidash_domain::capabilities::approvals::outbound_prompt(
+		"https://docs.example.com/a.txt",
+		"https://docs.example.com",
+	)
+}
+#[rstest]
+#[tokio::test]
+async fn forwarded_outbound_request_asks_the_home_person_under_human_request_authority(
+	mut scope: Scope,
+) {
+	let data = json!({"run_id":Uuid::from_u128(1),"key":"ask","prompt":outbound_prompt()});
+	run(&mut scope, "outbound_request", &data).await.unwrap();
+	assert!(scope.calls.contains(&"builtin:outbound_get".to_string()));
+	assert!(scope.calls.contains(&"require:human.request".to_string()));
+	assert_eq!(
+		scope.applied[0]["effect"]["request_kind"],
+		aidash_domain::capabilities::approvals::OUTBOUND_REQUEST_KIND
+	);
+	assert_eq!(
+		scope.journal.len(),
+		1,
+		"a retried ask finds the same request"
+	);
+}
+#[rstest]
+#[tokio::test]
+async fn forwarded_outbound_request_needs_a_person_at_the_root(mut scope: Scope) {
+	scope.person = false;
+	let data = json!({"key":"ask","prompt":outbound_prompt()});
+	assert!(matches!(
+		run(&mut scope, "outbound_request", &data).await,
+		Err(Error::Invalid(_))
+	));
+	assert!(scope.applied.is_empty());
+}
+#[rstest]
+#[case::not_json("not json")]
+#[case::other_tool(
+	r#"{"tool":"connection_request","url":"https://a.example/x","origin":"https://a.example"}"#
+)]
+#[case::plain_http(
+	r#"{"tool":"outbound_get","url":"http://a.example/x","origin":"http://a.example"}"#
+)]
+#[tokio::test]
+async fn forwarded_outbound_request_rechecks_the_prompt_the_tool_composed(
+	mut scope: Scope,
+	#[case] prompt: &str,
+) {
+	let data = json!({"key":"ask","prompt":prompt});
+	assert!(run(&mut scope, "outbound_request", &data).await.is_err());
+	assert!(scope.applied.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn an_outbound_read_returns_only_the_question_this_tool_asked(mut scope: Scope) {
+	let request = |kind: &str| aidash_domain::HumanRequest {
+		answered_by: None,
+		id: Uuid::from_u128(77),
+		thread_id: Uuid::from_u128(3),
+		run_id: Uuid::from_u128(1),
+		kind: kind.into(),
+		prompt: outbound_prompt(),
+		response: None,
+		created_at: chrono::Utc::now(),
+		answer_by: None,
+	};
+	let data = json!({"run_id":Uuid::from_u128(1),"id":Uuid::from_u128(77)});
+	scope.human = Some(request(
+		aidash_domain::capabilities::approvals::OUTBOUND_REQUEST_KIND,
+	));
+	let read = run(&mut scope, "outbound_read", &data).await.unwrap();
+	assert_eq!(read["id"], json!(Uuid::from_u128(77)));
+	assert!(scope.calls.contains(&"builtin:outbound_get".to_string()));
+	assert!(scope.journal.is_empty(), "a read is not a mutation");
+	scope.human = Some(request("MCP_CONNECTION"));
+	assert!(matches!(
+		run(&mut scope, "outbound_read", &data).await,
+		Err(Error::Forbidden)
+	));
+	// Another tool's approval request is an approval request too, but not this tool's.
+	let mut other = request(aidash_domain::capabilities::approvals::OUTBOUND_REQUEST_KIND);
+	other.prompt = "Approve this exact external tool action once? Tool: x".into();
+	scope.human = Some(other);
+	assert!(matches!(
+		run(&mut scope, "outbound_read", &data).await,
+		Err(Error::Forbidden)
+	));
+}
+fn home_request(tools: &[&str]) -> aidash_domain::federation::tool_lists::FederationToolRequest {
+	use aidash_domain::federation::tool_lists::{FederationToolRequest, ToolList, ToolPattern};
+	FederationToolRequest {
+		tools: ToolList::new(tools.iter().map(|tool| ToolPattern::new(*tool).unwrap())).unwrap(),
+		hosts: vec![],
+	}
+}
+async fn run_requested(
+	scope: &mut Scope,
+	operation: &str,
+	data: &Value,
+	request: &aidash_domain::federation::tool_lists::FederationToolRequest,
+) -> Result<Value> {
+	let mut command = input(operation, data);
+	command.request = Some(request);
+	execute(scope, command, &agent()).await
+}
+fn forwarded_calls() -> Vec<(&'static str, Value)> {
+	vec![
+		(
+			"thread_search",
+			json!({"run_id":Uuid::from_u128(1),"input":{"query":"notes","limit":3}}),
+		),
+		("task_assign", assign_data()),
+		(
+			"memory_recall",
+			json!({"key":"recall","query":{"text":"what","kinds":[],"max_tokens":100}}),
+		),
+		(
+			"memory_reflect",
+			json!({"key":"reflect","query":{"text":"what","kinds":[],"max_tokens":100}}),
+		),
+		("memory_mutate", json!({"key":"write","changes":[]})),
+		(
+			"connection_request",
+			json!({"run_id":Uuid::from_u128(1),"key":"ask","prompt":connection_prompt()}),
+		),
+		(
+			"outbound_request",
+			json!({"run_id":Uuid::from_u128(1),"key":"ask","prompt":outbound_prompt()}),
+		),
+	]
+}
+#[rstest]
+#[tokio::test]
+async fn the_home_refuses_a_forwarded_tool_its_own_request_does_not_name(mut scope: Scope) {
+	// The receiving Node skipped its gate: the Home's Request names only the defaults it kept.
+	let request = home_request(&["thread_message", "human_request"]);
+	for (operation, data) in forwarded_calls() {
+		let refused = run_requested(&mut scope, operation, &data, &request).await;
+		assert!(
+			matches!(&refused, Err(Error::Invalid(message)) if message == aidash_domain::federation::tool_lists::UNAVAILABLE_TOOL),
+			"{operation}: {refused:?}"
+		);
+		assert!(scope.applied.is_empty(), "{operation} took effect");
+		assert!(scope.journal.is_empty(), "{operation} was journaled");
+		assert!(
+			!scope.calls.iter().any(|call| call.starts_with("builtin:")),
+			"{operation} reached the Binding check"
+		);
+	}
+}
+#[rstest]
+#[tokio::test]
+async fn the_home_serves_a_forwarded_tool_its_request_or_a_run_only_answer_names(mut scope: Scope) {
+	use aidash_domain::federation::tool_lists::{ToolList, ToolPattern};
+	let listed = home_request(&["thread_search", "memory_*"]);
+	let data = json!({"run_id":Uuid::from_u128(1),"input":{"query":"notes","limit":3}});
+	run_requested(&mut scope, "thread_search", &data, &listed)
+		.await
+		.unwrap();
+	let recall = json!({"key":"recall","query":{"text":"what","kinds":[],"max_tokens":100}});
+	run_requested(&mut scope, "memory_recall", &recall, &listed)
+		.await
+		.unwrap();
+	// The Home's "this Run only" answer travels inside the Request it describes.
+	let run_only = ToolList::new([ToolPattern::new("task_assign").unwrap()]).unwrap();
+	let answered = home_request(&["thread_message"])
+		.with_run_tools(&run_only)
+		.unwrap();
+	let child = scope.child();
+	scope.additional.insert(child.id, child);
+	run_requested(&mut scope, "task_assign", &assign_data(), &answered)
+		.await
+		.unwrap();
+}
+#[rstest]
+#[tokio::test]
+async fn older_operations_keep_only_the_binding_check_under_a_request(mut scope: Scope) {
+	// A Run's own traffic (here, a record read for its context) names no list.
+	let request = home_request(&[]);
+	let data = json!({"kind":"message","id":Uuid::from_u128(6)});
+	run_requested(&mut scope, "thread_record", &data, &request)
+		.await
+		.unwrap();
+	assert!(scope.calls.contains(&"builtin:thread_read".to_string()));
 }

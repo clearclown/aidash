@@ -15,7 +15,7 @@ struct Fixture {
 	_database: DatabaseFixture,
 	store: Store,
 	identity: SubjectIdentity,
-	workspace: Uuid,
+	thread: Uuid,
 	task: Uuid,
 	run: Uuid,
 }
@@ -34,7 +34,7 @@ fn policy(deny: Option<(&str, &str)>) -> Value {
 	}
 	json!({
 		"tenant":"acme",
-		"subjects":{"reader":{"kind":"user"},"helper":{"kind":"user"}},
+		"subjects":{"reader":{"kind":"user"},"helper":{"kind":"user"},"viewer":{"kind":"user"}},
 		"policies":policies
 	})
 }
@@ -44,14 +44,33 @@ impl Fixture {
 		self.store.pool.fixture_driver()
 	}
 
+	fn use_runner(&mut self, endpoint: &str) {
+		let mut profile = (*self.store.capabilities.0).clone();
+		profile.runner = Some(
+			serde_json::from_value(json!({
+				"endpoint": endpoint,
+				"token_env": "AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+				"image": format!("sandbox@sha256:{}", "a".repeat(64)),
+				"runtime_class": "fixture",
+				"namespace": "fixture"
+			}))
+			.unwrap(),
+		);
+		self.store.capabilities = crate::capabilities::Runtime::new(profile).unwrap();
+	}
+
 	async fn set_policy(&self, expected: i64, deny: Option<(&str, &str)>) {
+		self.replace_policy(expected, policy(deny)).await;
+	}
+
+	async fn replace_policy(&self, expected: i64, bundle: Value) {
 		Authorization {
 			pool: self.store.pool.clone(),
 		}
 		.replace(
 			"acme",
 			expected,
-			serde_json::from_value(policy(deny)).unwrap(),
+			serde_json::from_value(bundle).unwrap(),
 			"deployment_administrator",
 		)
 		.await
@@ -60,6 +79,24 @@ impl Fixture {
 
 	async fn access(&self) -> Access {
 		Access::begin(&self.store, &self.identity).await.unwrap()
+	}
+
+	fn producer_grant(&self) -> aidash_domain::federation::execution::home::Grant {
+		aidash_domain::federation::execution::home::Grant {
+			id: Uuid::new_v4(),
+			task_id: self.task,
+			task_revision: 1,
+			thread_id: self.thread,
+			node_id: "aidash://peer".into(),
+			tenant: "acme".into(),
+			credential_id: self.identity.credential_id,
+			root_subject: "reader".into(),
+			subject_chain: vec!["reader".into()],
+			inspection: json!({}),
+			expires_at: chrono::Utc::now() + chrono::Duration::days(1),
+			revoked: false,
+			semantic: json!({}),
+		}
 	}
 
 	/// A Read Recheck under the Run's two-subject chain, as the 30 second loop runs it.
@@ -128,19 +165,25 @@ async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
 	)
 	.await
 	.unwrap();
-	let workspace = Uuid::new_v4();
+	let thread = Uuid::new_v4();
 	let scratch = crate::apps::execution::test_database::fixture_scratch_space(
 		&driver, "acme", &node, "reader",
 	)
 	.await;
-	sqlx::query("INSERT INTO workspaces (id,tenant,node,title,goal,state,revision,scratch_space_id,created_by) VALUES ($1,'acme',$2,'Fixture','Fixture','{}',1,$3,'reader')").bind(workspace).bind(&node).bind(scratch).execute(&driver).await.unwrap();
-	sqlx::query("INSERT INTO authorization_workspaces (workspace_id,tenant,owner_subject) VALUES ($1,'acme','reader')").bind(workspace).execute(&driver).await.unwrap();
+	sqlx::query("INSERT INTO threads (id,tenant,node,title,revision,scratch_space_id,created_by) VALUES ($1,'acme',$2,'Fixture',1,$3,'reader')").bind(thread).bind(&node).bind(scratch).execute(&driver).await.unwrap();
+	sqlx::query(
+		"INSERT INTO authorization_threads (thread_id,tenant,owner_subject) VALUES ($1,'acme','reader')",
+	)
+	.bind(thread)
+	.execute(&driver)
+	.await
+	.unwrap();
 	let credential = Uuid::new_v4();
 	sqlx::query("INSERT INTO authorization_credentials (id,tenant,subject,token_hash,created_at,expires_at,issued_by) VALUES ($1,'acme','reader',$2,clock_timestamp(),clock_timestamp()+interval '1 day','fixture')").bind(credential).bind(vec![1u8;32]).execute(&driver).await.unwrap();
 	let task = Uuid::new_v4();
 	let read_task = Uuid::new_v4();
 	for id in [task, read_task] {
-		sqlx::query("INSERT INTO tasks (id,tenant,workspace_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Fixture','Fixture','COMPLETED',1,'reader')").bind(id).bind(workspace).execute(&driver).await.unwrap();
+		sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Fixture','Fixture','COMPLETED',1,'reader')").bind(id).bind(thread).execute(&driver).await.unwrap();
 	}
 	let run = Uuid::new_v4();
 	let pending = aidash_domain::run_state::encode(
@@ -148,16 +191,16 @@ async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
 		&aidash_domain::run_state::RecoveryState::default(),
 	)
 	.unwrap();
-	sqlx::query("INSERT INTO runs (id,tenant,task_id,workspace_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,$5,'fixture','1.0.0','COMPLETED',$6,1)").bind(run).bind(task).bind(workspace).bind(&node).bind(DEPLOYMENT).bind(pending).execute(&driver).await.unwrap();
+	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,$5,'fixture','1.0.0','COMPLETED',$6,1)").bind(run).bind(task).bind(thread).bind(&node).bind(DEPLOYMENT).bind(pending).execute(&driver).await.unwrap();
 	let artifact = Uuid::new_v4();
-	sqlx::query("INSERT INTO artifacts (id,tenant,workspace_id,task_id,kind,name,content,created_by,idempotency_key) VALUES ($1,'acme',$2,$3,'json','Fixture','{}','reader',$1::text)").bind(artifact).bind(workspace).bind(read_task).execute(&driver).await.unwrap();
+	sqlx::query("INSERT INTO artifacts (id,tenant,thread_id,task_id,kind,name,content,created_by,idempotency_key) VALUES ($1,'acme',$2,$3,'json','Fixture','{}','reader',$1::text)").bind(artifact).bind(thread).bind(read_task).execute(&driver).await.unwrap();
 	let mut sources = vec![
 		("task".to_owned(), read_task),
 		("artifact".to_owned(), artifact),
 	];
 	for _ in 0..reads {
 		let message = Uuid::new_v4();
-		sqlx::query("INSERT INTO messages (id,tenant,workspace_id,sender,content) VALUES ($1,'acme',$2,'reader','Fixture')").bind(message).bind(workspace).execute(&driver).await.unwrap();
+		sqlx::query("INSERT INTO messages (id,tenant,thread_id,sender,content) VALUES ($1,'acme',$2,'reader','Fixture')").bind(message).bind(thread).execute(&driver).await.unwrap();
 		sources.push(("message".to_owned(), message));
 	}
 	let mut tx = store
@@ -170,7 +213,7 @@ async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
 		&ExecutionGrant {
 			run_id: run,
 			task_id: task,
-			workspace_id: workspace,
+			thread_id: thread,
 			tenant: "acme".into(),
 			credential_id: credential,
 			root_subject: "reader".into(),
@@ -180,7 +223,7 @@ async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
 	.await
 	.unwrap();
 	crate::apps::identity::models::AuthorizationRunRead::record_sources(
-		&mut *tx, run, workspace, &sources,
+		&mut *tx, run, thread, &sources,
 	)
 	.await
 	.unwrap();
@@ -194,7 +237,7 @@ async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
 			tenant: "acme".into(),
 			subject: "reader".into(),
 		},
-		workspace,
+		thread,
 		task,
 		run,
 	}
@@ -264,7 +307,7 @@ async fn the_statement_count_does_not_grow_with_the_reads(
 	let mut sources = vec![];
 	for _ in 0..190 {
 		let message = Uuid::new_v4();
-		sqlx::query("INSERT INTO messages (id,tenant,workspace_id,sender,content) VALUES ($1,'acme',$2,'reader','Fixture')").bind(message).bind(fixture.workspace).execute(fixture.driver()).await.unwrap();
+		sqlx::query("INSERT INTO messages (id,tenant,thread_id,sender,content) VALUES ($1,'acme',$2,'reader','Fixture')").bind(message).bind(fixture.thread).execute(fixture.driver()).await.unwrap();
 		sources.push(("message".to_owned(), message));
 	}
 	let mut tx = fixture
@@ -276,7 +319,7 @@ async fn the_statement_count_does_not_grow_with_the_reads(
 	crate::apps::identity::models::AuthorizationRunRead::record_sources(
 		&mut *tx,
 		fixture.run,
-		fixture.workspace,
+		fixture.thread,
 		&sources,
 	)
 	.await
@@ -512,7 +555,7 @@ async fn the_continuation_check_never_reads_what_the_run_has_read(
 
 	// Assert
 	assert_eq!(run.unwrap().task_id, fixture.task);
-	assert_eq!(access.context["workspace_id"], json!(fixture.workspace));
+	assert_eq!(access.context["thread_id"], json!(fixture.thread));
 	assert!(
 		statements
 			.iter()
@@ -551,8 +594,8 @@ async fn the_decision_page_names_the_run(#[future] database: DatabaseFixture) {
 async fn running_targets(fixture: &Fixture) -> (Uuid, Uuid) {
 	let driver = fixture.driver();
 	let area = Uuid::new_v4();
-	sqlx::query("INSERT INTO core_areas (id,tenant,home_node,agent_id,owner,workspace_id,thread_id,state) VALUES ($1,'acme',$2,'fixture','reader',$3,$4,'running')")
-		.bind(area).bind(DEPLOYMENT).bind(fixture.workspace).bind(Uuid::new_v4())
+	sqlx::query("INSERT INTO core_areas (id,tenant,home_node,agent_id,owner,thread_id,state) VALUES ($1,'acme',$2,'fixture','reader',$3,'running')")
+		.bind(area).bind(DEPLOYMENT).bind(fixture.thread)
 		.execute(driver).await.unwrap();
 	sqlx::query("INSERT INTO core_manifest_revisions (tenant,area_id,revision,manifest) VALUES ('acme',$1,1,'[]')")
 		.bind(area)
@@ -585,6 +628,407 @@ async fn preview_stop(fixture: &Fixture, id: Uuid) -> (String, Option<String>) {
 		.fetch_one(fixture.driver())
 		.await
 		.unwrap()
+}
+
+/// The Home a Remote Grant Run came from: a Node on another Deployment.
+const HOME_DEPLOYMENT: &str = "aidash://home-fixture";
+/// The Home subject the receiver's Peer Mapping maps to the chain root.
+const SOURCE_SUBJECT: &str = "home-reader";
+
+fn home_node() -> String {
+	aidash_domain::nodes::DeploymentId::parse(HOME_DEPLOYMENT)
+		.unwrap()
+		.node(aidash_domain::nodes::NodeName::derived("home"))
+		.to_string()
+}
+
+/// A Remote Grant Run as the receiver holds it.
+struct RemoteRun {
+	/// The Home's Thread, which has no row on the receiver (#904).
+	thread: Uuid,
+	/// What the receiver pinned at admission.
+	description: aidash_domain::federation::execution::Description,
+}
+
+impl RemoteRun {
+	/// Rewrites the pinned Description, as if the receiver had admitted this one.
+	async fn pin(&self, fixture: &Fixture) {
+		sqlx::query("UPDATE authorization_remote_admissions SET description = $1 WHERE id = $2")
+			.bind(serde_json::to_value(&self.description).unwrap())
+			.bind(fixture.run)
+			.execute(fixture.driver())
+			.await
+			.unwrap();
+	}
+}
+
+/// The Description a receiver pins when it admits `fixture.run` from the Home.
+/// It names no dependency definitions, so the catalog checks are not exercised.
+fn admission_description(
+	fixture: &Fixture,
+	thread: Uuid,
+) -> aidash_domain::federation::execution::Description {
+	use aidash_domain::{
+		federation::execution::{Description, Inspection},
+		registry::bindings::{BindingSnapshot, QualifiedRef},
+	};
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let now = chrono::Utc::now();
+	Description {
+		authorization_details: Vec::new(),
+		grant_id: Uuid::new_v4(),
+		source_node: home_node(),
+		target_node: format!("{DEPLOYMENT}/{node}"),
+		source_tenant: "home".into(),
+		source_subject: SOURCE_SUBJECT.into(),
+		task: aidash_domain::Task {
+			id: fixture.task,
+			thread_id: thread,
+			title: "Fixture".into(),
+			description: "Fixture".into(),
+			status: aidash_domain::TaskStatus::Running,
+			requirements: json!({}),
+			owner: None,
+			created_by: "reader".into(),
+			dependencies: vec![],
+			parent_id: None,
+			started_by_duty: None,
+			revision: 1,
+			created_at: now,
+		},
+		inspection: Inspection {
+			binding_snapshot: BindingSnapshot {
+				schema_version: 1,
+				agent: QualifiedRef {
+					registry_deployment: HOME_DEPLOYMENT.into(),
+					id: "fixture".into(),
+					version: "1.0.0".into(),
+				},
+				remote: true,
+				bindings: vec![],
+				definitions: vec![],
+				agent_plugins: vec![],
+			},
+			generation: None,
+			lineage: vec![],
+			node_id: format!("{DEPLOYMENT}/{node}"),
+			authority_digest: format!("sha256:{}", "a".repeat(64)),
+			agent: serde_json::from_value(json!({
+				"id":"fixture", "version":"1.0.0", "kind":"agent",
+				"name":{"en":"Fixture"}, "description":{"en":"Fixture"}
+			}))
+			.unwrap(),
+			definitions: vec![],
+			semantic_memory: 0,
+		},
+		expires_at: now + chrono::Duration::hours(1),
+		semantic: aidash_domain::semantic::remote::Binding::Disabled {},
+	}
+}
+
+/// Turns `fixture.run` into a Remote Grant Run as the receiver admitted it: its
+/// Home is a Node on another Deployment, its Thread exists only there, it has
+/// an admission instead of a local grant, and the Peer Mapping its admission
+/// came through is enabled. The read journal stays local.
+async fn remote_preview(fixture: &Fixture) -> RemoteRun {
+	let driver = fixture.driver();
+	sqlx::query("DELETE FROM authorization_execution WHERE run_id = $1")
+		.bind(fixture.run)
+		.execute(driver)
+		.await
+		.unwrap();
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let thread = Uuid::new_v4();
+	sqlx::query("UPDATE task_executions SET home_node = $1, thread_id = $2 WHERE id = $3")
+		.bind(home_node())
+		.bind(thread)
+		.bind(fixture.run)
+		.execute(driver)
+		.await
+		.unwrap();
+	// Both Federation tool lists name the Live preview tools, so only reads decide here (ADR 0139).
+	sqlx::query("INSERT INTO node_registrations (tenant,node,source_node,atomic_transactions,enabled,revision,actor,tool_allowance) VALUES ('acme',$1,$2,false,true,1,'fixture','[\"live_preview_*\"]'::jsonb)")
+		.bind(&node).bind(home_node())
+		.execute(driver).await.unwrap();
+	sqlx::query("INSERT INTO authorization_peer_mappings (tenant,node,source_node,source_subject,credential_id,enabled,revision,actor) VALUES ('acme',$1,$2,$3,$4,true,1,'fixture')")
+		.bind(&node).bind(home_node()).bind(SOURCE_SUBJECT).bind(fixture.identity.credential_id)
+		.execute(driver).await.unwrap();
+	let mut description = admission_description(fixture, thread);
+	description.authorization_details = vec![
+		aidash_domain::federation::tool_lists::ToolAuthorizationDetail::new(
+			&aidash_domain::federation::tool_lists::FederationToolRequest {
+				tools: aidash_domain::federation::tool_lists::ToolList::new([
+					aidash_domain::federation::tool_lists::ToolPattern::new("live_preview_*")
+						.unwrap(),
+				])
+				.unwrap(),
+				hosts: Vec::new(),
+			},
+		),
+	];
+	sqlx::query("INSERT INTO authorization_remote_admissions (id,node,source_node,grant_id,task_id,tenant,credential_id,subject_chain,description) VALUES ($1,$2,$3,$4,$5,'acme',$6,$7,$8)")
+		.bind(fixture.run).bind(&node).bind(home_node()).bind(description.grant_id).bind(fixture.task)
+		.bind(fixture.identity.credential_id).bind(vec!["reader", "helper"])
+		.bind(serde_json::to_value(&description).unwrap())
+		.execute(driver).await.unwrap();
+	RemoteRun {
+		thread,
+		description,
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn remote_preview_recheck_without_receiver_thread(#[future] database: DatabaseFixture) {
+	use aidash_application::ports::capabilities::read_recheck::{
+		Outcome, ReadRecheckRepository, Target,
+	};
+	let fixture = fixture(database.await, 1).await;
+	let (_, preview) = running_targets(&fixture).await;
+	let remote = remote_preview(&fixture).await;
+	let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM threads WHERE id = $1)")
+		.bind(remote.thread)
+		.fetch_one(fixture.driver())
+		.await
+		.unwrap();
+	assert!(!exists);
+	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	let target = Target::LivePreview(preview);
+	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	fixture
+		.set_policy(1, Some(("helper", "message.read")))
+		.await;
+	assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
+}
+
+#[rstest]
+#[tokio::test]
+async fn remote_preview_recheck_stops_when_a_chain_member_loses_read(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::capabilities::read_recheck::{
+		Outcome, ReadRecheckRepository, Target,
+	};
+	let fixture = fixture(database.await, 1).await;
+	let (_, preview) = running_targets(&fixture).await;
+	remote_preview(&fixture).await;
+	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	let target = Target::LivePreview(preview);
+	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	fixture
+		.set_policy(1, Some(("helper", "message.read")))
+		.await;
+	assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
+	assert!(
+		repository.stop_refused(target).await.is_err(),
+		"no Runner is configured"
+	);
+	assert_eq!(
+		preview_stop(&fixture, preview).await,
+		("stopped".into(), Some("run_authority_revoked".into()))
+	);
+}
+
+/// The Read Recheck of a Remote Grant Run's preview still judges the Run itself
+/// through its admission (#904 drops only the local Thread step): what the
+/// receiver revokes there stops the preview.
+#[rstest]
+#[tokio::test]
+async fn remote_preview_recheck_stops_when_the_peer_mapping_is_disabled(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::capabilities::read_recheck::{
+		Outcome, ReadRecheckRepository, Target,
+	};
+	let fixture = fixture(database.await, 1).await;
+	let (_, preview) = running_targets(&fixture).await;
+	remote_preview(&fixture).await;
+	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	let target = Target::LivePreview(preview);
+	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	sqlx::query("UPDATE authorization_peer_mappings SET enabled = false, revision = revision + 1 WHERE tenant = 'acme' AND source_node = $1")
+		.bind(home_node())
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
+	// The Pod stop of the Run's processes needs a Runner (ADR 0136); the preview row
+	// stops regardless.
+	assert!(
+		repository.stop_refused(target).await.is_err(),
+		"no Runner is configured"
+	);
+	assert_eq!(
+		preview_stop(&fixture, preview).await,
+		("stopped".into(), Some("run_authority_revoked".into()))
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn remote_preview_recheck_stops_when_the_admission_expires(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::capabilities::read_recheck::{
+		Outcome, ReadRecheckRepository, Target,
+	};
+	let fixture = fixture(database.await, 1).await;
+	let (_, preview) = running_targets(&fixture).await;
+	let mut remote = remote_preview(&fixture).await;
+	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	let target = Target::LivePreview(preview);
+	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	remote.description.expires_at = chrono::Utc::now() - chrono::Duration::minutes(1);
+	remote.pin(&fixture).await;
+	assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
+}
+
+#[rstest]
+#[case::run("run.read")]
+#[case::task("task.read")]
+#[case::memory("memory.read")]
+#[tokio::test]
+async fn remote_preview_recheck_stops_when_a_chain_member_loses_the_run(
+	#[future] database: DatabaseFixture,
+	#[case] action: &str,
+) {
+	use aidash_application::ports::capabilities::read_recheck::{
+		Outcome, ReadRecheckRepository, Target,
+	};
+	let fixture = fixture(database.await, 1).await;
+	let (_, preview) = running_targets(&fixture).await;
+	remote_preview(&fixture).await;
+	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	let target = Target::LivePreview(preview);
+	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+	fixture.set_policy(1, Some(("helper", action))).await;
+	assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
+}
+
+#[rstest]
+#[tokio::test]
+async fn remote_preview_recheck_without_admission_is_unconfirmed(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::capabilities::read_recheck::{
+		Outcome, ReadRecheckRepository, Target,
+	};
+	let fixture = fixture(database.await, 1).await;
+	let (_, preview) = running_targets(&fixture).await;
+	remote_preview(&fixture).await;
+	sqlx::query("DELETE FROM authorization_remote_admissions WHERE id = $1")
+		.bind(fixture.run)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	assert_eq!(
+		repository
+			.check(Target::LivePreview(preview))
+			.await
+			.unwrap(),
+		Outcome::Unconfirmed
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn remote_preview_recheck_without_admission_is_withheld_then_stops_at_the_bound(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::{
+		capabilities::read_recheck::{self, PERIOD, Schedule},
+		ports::capabilities::read_recheck::{Outcome, ReadRecheckRepository, Target},
+	};
+	let fixture = fixture(database.await, 1).await;
+	let (_, preview) = running_targets(&fixture).await;
+	remote_preview(&fixture).await;
+	sqlx::query("DELETE FROM authorization_remote_admissions WHERE id = $1")
+		.bind(fixture.run)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	assert_eq!(
+		repository
+			.check(Target::LivePreview(preview))
+			.await
+			.unwrap(),
+		Outcome::Unconfirmed
+	);
+	// Unanswered checks withhold the preview's responses but keep it (ADR 0129).
+	let mut schedule = Schedule::default();
+	let now = std::time::Instant::now();
+	for count in 0..6 {
+		read_recheck::pass(&repository, &mut schedule, now + PERIOD * count)
+			.await
+			.unwrap();
+	}
+	let (state, unconfirmed): (String, Option<chrono::DateTime<chrono::Utc>>) =
+		sqlx::query_as("SELECT state, unconfirmed_since FROM core_live_previews WHERE id=$1")
+			.bind(preview)
+			.fetch_one(fixture.driver())
+			.await
+			.unwrap();
+	assert_eq!(state, "running");
+	assert!(unconfirmed.is_some());
+	// Once the wait reaches its bound, the preview stops as `node_unreachable`.
+	sqlx::query(
+		"UPDATE core_live_previews SET unconfirmed_since = now() - interval '25 hours' WHERE id=$1",
+	)
+	.bind(preview)
+	.execute(fixture.driver())
+	.await
+	.unwrap();
+	read_recheck::pass(&repository, &mut schedule, now + PERIOD * 7)
+		.await
+		.unwrap();
+	assert_eq!(
+		preview_stop(&fixture, preview).await,
+		("stopped".into(), Some("node_unreachable".into()))
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn remote_preview_recheck_with_an_empty_chain_is_unconfirmed(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::capabilities::read_recheck::{
+		Outcome, ReadRecheckRepository, Target,
+	};
+	let fixture = fixture(database.await, 1).await;
+	let (_, preview) = running_targets(&fixture).await;
+	remote_preview(&fixture).await;
+	sqlx::query("UPDATE authorization_remote_admissions SET subject_chain = '{}' WHERE id = $1")
+		.bind(fixture.run)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	assert_eq!(
+		repository
+			.check(Target::LivePreview(preview))
+			.await
+			.unwrap(),
+		Outcome::Unconfirmed
+	);
 }
 
 #[rstest]
@@ -622,7 +1066,10 @@ async fn the_loop_stops_what_is_running_when_a_read_is_revoked(
 	let targets = [Target::Operation(operation), Target::LivePreview(preview)];
 	for target in targets {
 		assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
-		repository.stop_refused(target).await.unwrap();
+		assert!(
+			repository.stop_refused(target).await.is_err(),
+			"no Runner is configured"
+		);
 	}
 
 	// Assert
@@ -637,7 +1084,223 @@ async fn the_loop_stops_what_is_running_when_a_read_is_revoked(
 		)
 	);
 	let targets = repository.targets().await.unwrap();
-	assert!(targets.is_empty(), "{targets:?}");
+	assert_eq!(targets, vec![Target::RevokedRun(fixture.run)]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_run_whose_command_left_background_processes_is_still_rechecked(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::capabilities::read_recheck::{
+		Outcome, ReadRecheckRepository, Target,
+	};
+	// Arrange: the command ended and left a Background process running in the Pod.
+	let fixture = fixture(database.await, 3).await;
+	let (operation, _) = running_targets(&fixture).await;
+	sqlx::query("UPDATE core_operations SET state='completed', input='{\"runtime\":\"pod\"}', result='{\"left_running\":\"x.left\"}' WHERE id=$1")
+		.bind(operation)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	let targets = repository.targets().await.unwrap();
+	assert!(
+		targets.contains(&Target::Operation(operation)),
+		"{targets:?}"
+	);
+
+	// Act
+	fixture
+		.set_policy(1, Some(("reader", "message.read")))
+		.await;
+	let checked = repository
+		.check(Target::Operation(operation))
+		.await
+		.unwrap();
+	let stopped = repository.stop_refused(Target::Operation(operation)).await;
+
+	// Assert: the refusal marks the Run, which ends the target.
+	assert_eq!(checked, Outcome::Refused);
+	assert!(stopped.is_err(), "no Runner is configured");
+	let targets = repository.targets().await.unwrap();
+	assert!(
+		!targets.contains(&Target::Operation(operation)),
+		"{targets:?}"
+	);
+	assert!(
+		targets.contains(&Target::RevokedRun(fixture.run)),
+		"{targets:?}"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn background_targets_retire_after_runner_proof_and_keep_the_background_id(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::capabilities::read_recheck::{
+		Outcome, ReadRecheckRepository, Target,
+	};
+	use wiremock::{
+		Mock, MockServer, ResponseTemplate,
+		matchers::{body_json, method, path},
+	};
+
+	let mut fixture = fixture(database.await, 1).await;
+	let (operation, _) = running_targets(&fixture).await;
+	let (space, pod_uid) = (Uuid::new_v4(), Uuid::new_v4());
+	let left = format!("{operation}.left");
+	sqlx::query("UPDATE core_operations SET state='completed', input=$2, result=$3 WHERE id=$1")
+		.bind(operation)
+		.bind(json!({"runtime":"pod","scratch_space_id":space}))
+		.bind(json!({"left_running":left,"pod_uid":pod_uid}))
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	let runner = MockServer::start().await;
+	fixture.use_runner(&runner.uri());
+	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	let target = Target::Operation(operation);
+	let evidence = || {
+		Mock::given(method("POST"))
+			.and(path("/v2/background/ended"))
+			.and(body_json(
+				json!({"scratch_space_id":space,"run_id":fixture.run,
+			"operation_id":operation,"pod_uid":pod_uid}),
+			))
+	};
+
+	{
+		let _unproven = evidence()
+			.respond_with(ResponseTemplate::new(200).set_body_json(json!({"ended":false})))
+			.expect(1)
+			.mount_as_scoped(&runner)
+			.await;
+		assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+		assert!(runner.received_requests().await.unwrap().is_empty());
+		repository.maintain_read_recheck_targets().await.unwrap();
+		assert!(repository.targets().await.unwrap().contains(&target));
+	}
+	evidence()
+		.respond_with(ResponseTemplate::new(200).set_body_json(json!({"ended":true})))
+		.expect(1)
+		.mount(&runner)
+		.await;
+	repository.maintain_read_recheck_targets().await.unwrap();
+	assert!(!repository.targets().await.unwrap().contains(&target));
+	assert_eq!(
+		operation_state(&fixture, operation).await.1["left_running"],
+		left
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_finished_python_cell_leaves_its_session_in_read_recheck(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::capabilities::read_recheck::{
+		Outcome, ReadRecheckRepository, Target,
+	};
+	let fixture = fixture(database.await, 1).await;
+	let (operation, _) = running_targets(&fixture).await;
+	sqlx::query("UPDATE core_operations SET state='completed', kind='code_interpreter', input='{\"runtime\":\"pod\",\"scratch_space_id\":\"fixture\"}' WHERE id=$1")
+		.bind(operation)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	let target = Target::Operation(operation);
+	assert!(repository.targets().await.unwrap().contains(&target));
+
+	fixture
+		.set_policy(1, Some(("reader", "message.read")))
+		.await;
+	assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
+	assert!(repository.stop_refused(target).await.is_err());
+	let targets = repository.targets().await.unwrap();
+	assert!(!targets.contains(&target));
+	assert!(targets.contains(&Target::RevokedRun(fixture.run)));
+}
+
+#[rstest]
+#[tokio::test]
+async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_stop(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::capabilities::read_recheck::{
+		Outcome, ReadRecheckRepository, Target,
+	};
+	use wiremock::{
+		Mock, MockServer, ResponseTemplate,
+		matchers::{body_json, method, path},
+	};
+
+	let mut fixture = fixture(database.await, 1).await;
+	let runner = MockServer::start().await;
+	fixture.use_runner(&runner.uri());
+	let space = Uuid::new_v4().to_string();
+	let phase = |phase: &'static str| {
+		sqlx::query("UPDATE task_executions SET phase=$1 WHERE id=$2")
+			.bind(phase)
+			.bind(fixture.run)
+			.execute(fixture.driver())
+	};
+	phase("READY").await.unwrap();
+	let mut access = fixture.access().await;
+	access.subjects = vec!["reader".into(), "helper".into()];
+	crate::apps::execution::repositories::operations::pod_sessions::register_stdio(
+		&mut access,
+		fixture.run,
+		&space,
+	)
+	.await
+	.unwrap();
+	access.finish(Ok(())).await.unwrap();
+
+	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	let target = Target::StdioSession(fixture.run);
+	assert!(repository.targets().await.unwrap().contains(&target));
+	assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+
+	phase("COMPLETED").await.unwrap();
+	let stop = || {
+		Mock::given(method("POST"))
+			.and(path("/v2/runs/stop_sessions"))
+			.and(body_json(
+				json!({"scratch_space_id": &space, "run_id": fixture.run}),
+			))
+	};
+	{
+		let _failure = stop()
+			.respond_with(ResponseTemplate::new(503).set_body_json(json!({"code":"stop_failed"})))
+			.expect(1)
+			.mount_as_scoped(&runner)
+			.await;
+		assert_eq!(repository.check(target).await.unwrap(), Outcome::Allowed);
+		assert!(runner.received_requests().await.unwrap().is_empty());
+		repository.maintain_read_recheck_targets().await.unwrap();
+	}
+	let restarted = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	assert!(restarted.targets().await.unwrap().contains(&target));
+	stop()
+		.respond_with(ResponseTemplate::new(200).set_body_json(json!({"stopped":[]})))
+		.expect(1)
+		.mount(&runner)
+		.await;
+	restarted.maintain_read_recheck_targets().await.unwrap();
+	assert!(!restarted.targets().await.unwrap().contains(&target));
 }
 
 #[rstest]
@@ -645,22 +1308,374 @@ async fn the_loop_stops_what_is_running_when_a_read_is_revoked(
 async fn a_live_preview_that_cannot_be_confirmed_stops_without_blaming_authority(
 	#[future] database: DatabaseFixture,
 ) {
+	use crate::apps::execution::capabilities::models::CoreLivePreviews;
 	use aidash_application::ports::capabilities::read_recheck::ReadRecheckRepository;
+	use chrono::{DateTime, Utc};
+	use reinhardt::db::orm::Model;
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
+
 	// Arrange
 	let fixture = fixture(database.await, 1).await;
 	let (_, preview) = running_targets(&fixture).await;
 	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
 		store: &fixture.store,
 	};
+	// Hold the gateway's activity update open until the Read Recheck tries to
+	// stop this row. A plain read sees the old timestamp while this lock is held.
+	let mut gateway = fixture.driver().begin().await.unwrap();
+	let pid: i32 = sqlx::query_scalar(
+		&Query::select()
+			.expr(Expr::cust("pg_backend_pid()"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut *gateway)
+	.await
+	.unwrap();
+	let activity = Query::update()
+		.table(Alias::new("core_live_previews"))
+		.value_expr(
+			Alias::new("last_request_at"),
+			Expr::cust("last_request_at + INTERVAL '60 seconds'"),
+		)
+		.and_where(Expr::col("id").eq(Expr::value(preview)))
+		.returning([Alias::new("last_request_at")])
+		.to_string(PostgresQueryBuilder);
+	let last_request_at: DateTime<Utc> = sqlx::query_scalar(&activity)
+		.fetch_one(&mut *gateway)
+		.await
+		.unwrap();
 
 	// Act
-	repository.stop_unconfirmed(preview).await.unwrap();
+	let stop = repository.stop_unconfirmed(preview);
+	tokio::pin!(stop);
+	let blocked = Query::select()
+		.expr(Expr::cust("COUNT(*)"))
+		.from(Alias::new("pg_stat_activity"))
+		.and_where(Expr::cust(format!("{pid} = ANY(pg_blocking_pids(pid))")))
+		.to_string(PostgresQueryBuilder);
+	tokio::select! {
+		result = &mut stop => panic!("stop completed while the gateway held the row: {result:?}"),
+		result = tokio::time::timeout(Duration::from_secs(10), async {
+			loop {
+				let waiting: i64 = sqlx::query_scalar(&blocked)
+					.fetch_one(fixture.driver())
+					.await
+					.unwrap();
+				if waiting > 0 {
+					break;
+				}
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		}) => result.expect("the Read Recheck must wait for the gateway"),
+	}
+	gateway.commit().await.unwrap();
+	stop.await.unwrap();
 
 	// Assert
 	assert_eq!(
 		preview_stop(&fixture, preview).await,
 		("stopped".to_owned(), Some("node_unreachable".to_owned()))
 	);
+	let mut tx = fixture._database.begin_fixture().await;
+	let saved = CoreLivePreviews::objects()
+		.filter(CoreLivePreviews::field_id().eq(preview))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(saved.last_request_at, last_request_at);
+}
+
+struct SuspensionAuthority {
+	source: Uuid,
+	suspended: bool,
+}
+
+#[async_trait::async_trait]
+impl aidash_application::ports::accounts::Authority for SuspensionAuthority {
+	async fn validate_interactive(&self, _: Uuid, _: Uuid) -> aidash_application::Result<()> {
+		panic!("a Task execution uses its original credential")
+	}
+
+	async fn validate_origin(&self, source: Uuid) -> aidash_application::Result<()> {
+		assert_eq!(source, self.source);
+		if self.suspended {
+			return Err(aidash_application::Error::AccountSuspended { epoch: 1 });
+		}
+		Ok(())
+	}
+
+	async fn origin_binding(
+		&self,
+		source: Uuid,
+	) -> aidash_application::Result<aidash_domain::accounts::DurableOrigin> {
+		self.validate_origin(source).await?;
+		Ok(aidash_domain::accounts::DurableOrigin {
+			identity_id: source,
+			account_id: Some(source),
+			suspension_epoch: Some(1),
+			source_disable_epoch: Some(0),
+		})
+	}
+
+	async fn validate_bound_origin(
+		&self,
+		origin: &aidash_domain::accounts::DurableOrigin,
+	) -> aidash_application::Result<()> {
+		self.validate_origin(origin.identity_id).await
+	}
+
+	async fn resume_suspended_origin(
+		&self,
+		origin: &aidash_domain::accounts::DurableOrigin,
+		epoch: u64,
+	) -> aidash_application::Result<Option<aidash_domain::accounts::DurableOrigin>> {
+		assert_eq!(epoch, 1);
+		self.origin_binding(origin.identity_id).await.map(Some)
+	}
+}
+
+async fn bind_common_account(fixture: &mut Fixture, suspended: bool) -> Uuid {
+	use aidash_application::ports::authorization::dashboard::{AccountPolicy, Issuer};
+	use std::sync::Arc;
+
+	let source = Uuid::new_v4();
+	let mapping = Uuid::new_v4();
+	let issuer = "https://upstream.example.test";
+	sqlx::query("INSERT INTO dashboard_identities (id,issuer,subject,last_valid_at) VALUES ($1,$2,'reader',clock_timestamp())")
+		.bind(source).bind(issuer).execute(fixture.driver()).await.unwrap();
+	sqlx::query("INSERT INTO dashboard_mappings (id,identity_id,tenant,subject,credential_id) VALUES ($1,$2,'acme','reader',$3)")
+		.bind(mapping).bind(source).bind(fixture.identity.credential_id)
+		.execute(fixture.driver()).await.unwrap();
+	sqlx::query("INSERT INTO dashboard_execution_origins (run_id,tenant,identity_id,mapping_id,account_id,suspension_epoch,source_disable_epoch) VALUES ($1,'acme',$2,$3,$2,0,0)")
+		.bind(fixture.run).bind(source).bind(mapping).execute(fixture.driver()).await.unwrap();
+	fixture.store.pool = fixture
+		.store
+		.pool
+		.clone()
+		.with_dashboard_policy(Some(AccountPolicy {
+			authority: Some(Arc::new(SuspensionAuthority { source, suspended })),
+			issuers: Arc::new(Issuer(issuer.into())),
+			personal_tenants: false,
+			demo_data: false,
+		}));
+	source
+}
+
+#[rstest]
+#[tokio::test]
+async fn account_suspension_refuses_running_commands_and_previews(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::capabilities::read_recheck::{
+		Outcome, ReadRecheckRepository, Target,
+	};
+	let mut fixture = fixture(database.await, 1).await;
+	bind_common_account(&mut fixture, true).await;
+	let (operation, preview) = running_targets(&fixture).await;
+	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	for target in [Target::Operation(operation), Target::LivePreview(preview)] {
+		assert_eq!(repository.check(target).await.unwrap(), Outcome::Refused);
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn memory_maintenance_skips_a_completed_run_whose_identity_was_disabled(
+	#[future] database: DatabaseFixture,
+) {
+	let mut fixture = fixture(database.await, 1).await;
+	sqlx::query("UPDATE task_executions SET home_node=$2 || '/' || node WHERE id=$1")
+		.bind(fixture.run)
+		.bind(DEPLOYMENT)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	let source = bind_common_account(&mut fixture, false).await;
+	sqlx::query("UPDATE dashboard_identities SET disabled_at=clock_timestamp() WHERE id=$1")
+		.bind(source)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	for (id, kind, config) in [
+		(
+			"model",
+			"model",
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+		),
+		(
+			"fixture",
+			"agent",
+			json!({"schema_version":1,"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[]}),
+		),
+	] {
+		sqlx::query(
+			"INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme',$1,'1.0.0',$2,$3)",
+		)
+		.bind(id)
+		.bind(kind)
+		.bind(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"config":config}))
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	}
+	let participant = Uuid::new_v4();
+	sqlx::query("INSERT INTO memory_participants (id,home,tenant,thread_id,principal,agent_id,agent_version,revision,deleted) VALUES ($1,$2,'acme',$3,'reader','fixture','1.0.0',1,false)")
+		.bind(participant).bind(DEPLOYMENT).bind(fixture.thread)
+		.execute(fixture.driver()).await.unwrap();
+	sqlx::query("INSERT INTO memory_run_bindings (run_id,tenant,participant_id,provider_id,provider_version,participant_revision) VALUES ($1,'acme',$2,'fixture-memory','1.0.0',1)")
+		.bind(fixture.run).bind(participant).execute(fixture.driver()).await.unwrap();
+	let run = fixture
+		.store
+		.run(&TenancyScope::tenant("acme").unwrap(), fixture.run)
+		.await
+		.unwrap();
+	let agent =
+		aidash_domain::entities::agent_subject(&run.home_node, &run.agent_id, &run.agent_version);
+	sqlx::query(
+		"UPDATE authorization_execution SET subject_chain=ARRAY['reader',$2] WHERE run_id=$1",
+	)
+	.bind(run.id)
+	.bind(agent)
+	.execute(fixture.driver())
+	.await
+	.unwrap();
+	assert!(matches!(
+		crate::authorization::execution::access_for_run(&fixture.store, &run.metadata(), true)
+			.await,
+		Err(Error::CredentialForbidden(
+			crate::error::CredentialReason::IdentityDisabled
+		))
+	));
+
+	crate::semantic::worker::sweep(&fixture.store)
+		.await
+		.unwrap();
+
+	let discovered: Uuid =
+		sqlx::query_scalar("SELECT cursor_id FROM memory_learning_discovery WHERE deployment=$1")
+			.bind(DEPLOYMENT)
+			.fetch_one(fixture.driver())
+			.await
+			.unwrap();
+	assert_eq!(discovered, fixture.run);
+	let scheduled: bool =
+		sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM memory_engine_jobs WHERE id=$1)")
+			.bind(fixture.run)
+			.fetch_one(fixture.driver())
+			.await
+			.unwrap();
+	assert!(!scheduled);
+}
+
+#[rstest]
+#[tokio::test]
+async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::ports::authorization::dashboard::Accounts;
+	let mut fixture = fixture(database.await, 1).await;
+	let source = bind_common_account(&mut fixture, false).await;
+	sqlx::query("UPDATE task_executions SET control='PAUSED', error='account_suspended', pending=jsonb_set(pending,'{recovery}','{\"account_suspension_epoch\":1}') WHERE id=$1")
+		.bind(fixture.run).execute(fixture.driver()).await.unwrap();
+	fixture.set_policy(1, Some(("reader", "run.control"))).await;
+	let config = crate::config::runtime::Config {
+		smtp: None,
+		scratch_policy: Default::default(),
+		egress_prices: Default::default(),
+		deployment: fixture.store.deployment.clone(),
+		endpoint: String::new(),
+		database_url: fixture._database.url.clone(),
+		nats_url: String::new(),
+		api_token: String::new(),
+		web_dir: String::new(),
+		lease_seconds: 30,
+		tenancy: aidash_domain::identity::tenancy::TenancyRules::of(
+			aidash_domain::offering::Offering::SelfHosted,
+		),
+		credential_max_seconds: 90 * 24 * 60 * 60,
+		federation: false,
+		deployment_key: None,
+		demo_data: false,
+		oidc: None,
+		marketplace: crate::config::marketplace::MarketplaceSettings {
+			endpoint: None,
+			connections: Vec::new(),
+			poll_seconds: 60,
+		},
+		common_auth: None,
+		common_issuers: None,
+		sign_in: None,
+		tier_limits: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
+		preview: None,
+		dashboard_origin: String::new(),
+		transaction_seed_key: [7; 32],
+	};
+	let repository =
+		crate::apps::identity::repositories::dashboard::Repository(crate::federation::Federation {
+			sandbox: Default::default(),
+			registry: crate::registry::Registry::new(
+				fixture
+					._database
+					.connection
+					.clone()
+					.into_postgres()
+					.unwrap(),
+				&config.deployment,
+			)
+			.unwrap(),
+			store: fixture.store.clone(),
+			config,
+			client: reqwest::Client::new(),
+			notify: Default::default(),
+		});
+	let denials = "action='run.control' AND decision->>'allowed'='false'";
+	let check = async |expected_denials| {
+		let mut recovery = repository.recovery().await.unwrap();
+		assert!(!recovery.resume_original(source, fixture.run).await.unwrap());
+		assert_eq!(fixture.rows(denials).await, expected_denials);
+		let decisions = fixture.rows("tenant='acme'").await;
+
+		let mut next_pass = repository.recovery().await.unwrap();
+		assert!(
+			next_pass
+				.waiting(source)
+				.await
+				.unwrap()
+				.contains(&fixture.run)
+		);
+		assert!(
+			!next_pass
+				.resume_original(source, fixture.run)
+				.await
+				.unwrap()
+		);
+		assert_eq!(fixture.rows("tenant='acme'").await, decisions);
+	};
+	check(1).await;
+
+	let mut bundle = policy(Some(("reader", "run.control")));
+	bundle["policies"].as_array_mut().unwrap().push(json!({
+		"id":"unrelated", "effect":"deny", "subjects":{"ids":["viewer"]},
+		"actions":["run.control"], "resources":{"kinds":["*"]}
+	}));
+	fixture.replace_policy(2, bundle.clone()).await;
+	check(1).await;
+
+	sqlx::query("UPDATE task_executions SET revision=revision+1 WHERE id=$1")
+		.bind(fixture.run)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	check(1).await;
+
+	bundle["policies"][1]["id"] = json!("new-revocation");
+	fixture.replace_policy(3, bundle).await;
+	check(2).await;
 }
 
 #[rstest]
@@ -703,6 +1718,47 @@ async fn a_sweep_pass_that_only_repeats_adds_no_rows_for_a_running_command(
 	use aidash_application::ports::capabilities::reconciliation::OperationReconciliationRepository;
 	// Arrange: the command's Run is bound to its Working Area, as a started Run is.
 	let fixture = fixture(database.await, 1).await;
+	// The sweep also rechecks the Run's Agent under its current Catalog Approval.
+	let model = json!({
+		"id":"model", "version":"1.0.0", "kind":"model",
+		"name":{"en":"Model"}, "description":{"en":"Fixture"},
+		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}
+	});
+	sqlx::query("INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme','model','1.0.0','model',$1)")
+		.bind(model)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	let entry: crate::registry::Entry = serde_json::from_value(json!({
+		"id":"fixture", "version":"1.0.0", "kind":"agent",
+		"name":{"en":"Fixture"}, "description":{"en":"Fixture"},
+		"config":{"schema_version":1,"model":{"id":"model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[]}
+	})).unwrap();
+	sqlx::query(
+		"INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme',$1,$2,'agent',$3)",
+	)
+	.bind(&entry.id)
+	.bind(&entry.version)
+	.bind(serde_json::to_value(&entry).unwrap())
+	.execute(fixture.driver())
+	.await
+	.unwrap();
+	Authorization {
+		pool: fixture.store.pool.clone(),
+	}
+	.set_catalog(
+		"acme",
+		&aidash_domain::nodes::NodeName::derived("acme"),
+		&crate::registry::EntityRef {
+			id: entry.id,
+			version: entry.version,
+		},
+		0,
+		true,
+		"fixture",
+	)
+	.await
+	.unwrap();
 	let (operation, _) = running_targets(&fixture).await;
 	sqlx::query("INSERT INTO core_runs (run_id,tenant,area_id,sequence,initialized,generation) SELECT $1,'acme',id,1,true,generation FROM core_areas WHERE id=(SELECT area_id FROM core_operations WHERE id=$2)")
 		.bind(fixture.run)
@@ -719,9 +1775,10 @@ async fn a_sweep_pass_that_only_repeats_adds_no_rows_for_a_running_command(
 		scope.load(operation, snapshot.run_id).await.unwrap();
 		scope.finish(Ok(())).await.unwrap();
 	};
+	let before = fixture.rows("true").await;
 	pass().await;
 	let written = fixture.rows("true").await;
-	assert!(written > 0, "the first pass records what it allowed");
+	assert!(written > before, "the first pass records what it allowed");
 
 	// Act
 	pass().await;
@@ -744,8 +1801,8 @@ async fn a_run_reached_two_ways_in_one_walk_is_checked_once(#[future] database: 
 	let [shared, between] = [Uuid::new_v4(), Uuid::new_v4()];
 	for run in [shared, between] {
 		let task = Uuid::new_v4();
-		sqlx::query("INSERT INTO tasks (id,tenant,workspace_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Fixture','Fixture','COMPLETED',1,'reader')").bind(task).bind(fixture.workspace).execute(fixture.driver()).await.unwrap();
-		sqlx::query("INSERT INTO runs (id,tenant,task_id,workspace_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,$5,'fixture','1.0.0','COMPLETED',$6,1)").bind(run).bind(task).bind(fixture.workspace).bind(&node).bind(DEPLOYMENT).bind(pending.clone()).execute(fixture.driver()).await.unwrap();
+		sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Fixture','Fixture','COMPLETED',1,'reader')").bind(task).bind(fixture.thread).execute(fixture.driver()).await.unwrap();
+		sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,$5,'fixture','1.0.0','COMPLETED',$6,1)").bind(run).bind(task).bind(fixture.thread).bind(&node).bind(DEPLOYMENT).bind(pending.clone()).execute(fixture.driver()).await.unwrap();
 	}
 	let mut tx = fixture
 		.store
@@ -755,7 +1812,7 @@ async fn a_run_reached_two_ways_in_one_walk_is_checked_once(#[future] database: 
 		.unwrap();
 	// Every Run executes under a grant (ADR 0043).
 	for run in [shared, between] {
-		let task: Uuid = sqlx::query_scalar("SELECT task_id FROM runs WHERE id=$1")
+		let task: Uuid = sqlx::query_scalar("SELECT task_id FROM task_executions WHERE id=$1")
 			.bind(run)
 			.fetch_one(fixture.driver())
 			.await
@@ -765,7 +1822,7 @@ async fn a_run_reached_two_ways_in_one_walk_is_checked_once(#[future] database: 
 			&ExecutionGrant {
 				run_id: run,
 				task_id: task,
-				workspace_id: fixture.workspace,
+				thread_id: fixture.thread,
 				tenant: "acme".into(),
 				credential_id: fixture.identity.credential_id,
 				root_subject: "reader".into(),
@@ -783,7 +1840,7 @@ async fn a_run_reached_two_ways_in_one_walk_is_checked_once(#[future] database: 
 		crate::apps::identity::models::AuthorizationRunRead::record_sources(
 			&mut *tx,
 			reader,
-			fixture.workspace,
+			fixture.thread,
 			&[("run".to_owned(), read)],
 		)
 		.await
@@ -934,8 +1991,8 @@ async fn finished_run(fixture: &Fixture) -> Uuid {
 	.unwrap();
 	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	let [run, task] = [Uuid::new_v4(), Uuid::new_v4()];
-	sqlx::query("INSERT INTO tasks (id,tenant,workspace_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Fixture','Fixture','COMPLETED',1,'reader')").bind(task).bind(fixture.workspace).execute(fixture.driver()).await.unwrap();
-	sqlx::query("INSERT INTO runs (id,tenant,task_id,workspace_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,$5,'fixture','1.0.0','COMPLETED',$6,1)").bind(run).bind(task).bind(fixture.workspace).bind(&node).bind(DEPLOYMENT).bind(pending).execute(fixture.driver()).await.unwrap();
+	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Fixture','Fixture','COMPLETED',1,'reader')").bind(task).bind(fixture.thread).execute(fixture.driver()).await.unwrap();
+	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,$5,'fixture','1.0.0','COMPLETED',$6,1)").bind(run).bind(task).bind(fixture.thread).bind(&node).bind(DEPLOYMENT).bind(pending).execute(fixture.driver()).await.unwrap();
 	let mut tx = fixture
 		.store
 		.pool
@@ -947,7 +2004,7 @@ async fn finished_run(fixture: &Fixture) -> Uuid {
 		&ExecutionGrant {
 			run_id: run,
 			task_id: task,
-			workspace_id: fixture.workspace,
+			thread_id: fixture.thread,
 			tenant: "acme".into(),
 			credential_id: fixture.identity.credential_id,
 			root_subject: "reader".into(),
@@ -980,12 +2037,12 @@ async fn disclosure_passes(
 	access: &mut Access,
 	grant: &aidash_domain::federation::execution::home::Grant,
 	message: Uuid,
-	workspace: Uuid,
+	thread: Uuid,
 ) -> bool {
 	let row = crate::apps::workspaces::models::Message::read_in(
 		access.tx.as_mut(),
 		message,
-		workspace,
+		thread,
 		true,
 	)
 	.await
@@ -996,6 +2053,71 @@ async fn disclosure_passes(
 			.await
 			.unwrap();
 	producer.access.message_visible(&row).await.unwrap()
+}
+
+#[rstest]
+#[case::discoverable(None, true)]
+#[case::undiscoverable(Some(("viewer", "federation.discover")), false)]
+#[tokio::test]
+async fn a_grant_producers_silence_counts_only_for_a_viewer_who_can_discover_the_node(
+	#[future] database: DatabaseFixture,
+	#[case] deny: Option<(&str, &str)>,
+	#[case] counted: bool,
+) {
+	use aidash_application::ports::authorization::source::reads::ProducerScope as _;
+	use aidash_domain::unconfirmed::{Kind, Tally, Unconfirmed};
+
+	let fixture = fixture(database.await, 1).await;
+	fixture.set_policy(1, deny).await;
+	let viewer = Authorization {
+		pool: fixture.store.pool.clone(),
+	}
+	.issue_credential("acme", "viewer", 3600, "fixture")
+	.await
+	.unwrap();
+	let identity = SubjectIdentity {
+		http_session: None,
+		credential_id: viewer.credential.id,
+		tenant: "acme".into(),
+		subject: "viewer".into(),
+	};
+	let mut access = Access::begin(&fixture.store, &identity).await.unwrap();
+	let node = "aidash://peer/silent";
+	let grant = fixture.producer_grant();
+	access.begin_row();
+	let producer = crate::apps::identity::repositories::remote_grants::reads::Producer::lend(
+		&mut access,
+		&grant,
+	)
+	.await
+	.unwrap();
+	// Simulate the dependency walk's terminal outcome under the producer.
+	producer.access.mark_peer_unavailable(node);
+	assert!(matches!(
+		Box::new(producer)
+			.finish(Err(aidash_application::Error::Forbidden))
+			.await,
+		Err(aidash_application::Error::Forbidden)
+	));
+
+	let mut tally = Tally::new();
+	assert!(!tally.settle(
+		access.take_row_silence(),
+		Kind::Message,
+		fixture.thread,
+		false
+	));
+	let expected = Unconfirmed {
+		node: node.into(),
+		kind: Kind::Message,
+		thread_id: fixture.thread,
+		count: 1,
+	};
+	assert_eq!(
+		tally.into_entries(),
+		counted.then_some(expected).into_iter().collect::<Vec<_>>()
+	);
+	access.finish(Ok(())).await.unwrap();
 }
 
 /// Run X read a Task nobody else read, and produced the Message the viewer's Run
@@ -1016,8 +2138,8 @@ async fn a_grants_producer_reads_a_run_for_its_own_chain_whichever_walk_reached_
 	let fixture = fixture(database.await, 1).await;
 	let x = finished_run(&fixture).await;
 	let [x_only, disclosed] = [Uuid::new_v4(), Uuid::new_v4()];
-	sqlx::query("INSERT INTO tasks (id,tenant,workspace_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Only X','Fixture','COMPLETED',1,'reader')").bind(x_only).bind(fixture.workspace).execute(fixture.driver()).await.unwrap();
-	sqlx::query("INSERT INTO messages (id,tenant,workspace_id,sender,content) VALUES ($1,'acme',$2,'reader','Disclosed')").bind(disclosed).bind(fixture.workspace).execute(fixture.driver()).await.unwrap();
+	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Only X','Fixture','COMPLETED',1,'reader')").bind(x_only).bind(fixture.thread).execute(fixture.driver()).await.unwrap();
+	sqlx::query("INSERT INTO messages (id,tenant,thread_id,sender,content) VALUES ($1,'acme',$2,'reader','Disclosed')").bind(disclosed).bind(fixture.thread).execute(fixture.driver()).await.unwrap();
 	let read: Uuid = sqlx::query_scalar(
 		"SELECT resource_id FROM authorization_run_reads WHERE run_id=$1 AND resource_kind='message'",
 	)
@@ -1034,7 +2156,7 @@ async fn a_grants_producer_reads_a_run_for_its_own_chain_whichever_walk_reached_
 	crate::apps::identity::models::AuthorizationRunRead::record_sources(
 		&mut *tx,
 		x,
-		fixture.workspace,
+		fixture.thread,
 		&[("task".to_owned(), x_only)],
 	)
 	.await
@@ -1043,7 +2165,7 @@ async fn a_grants_producer_reads_a_run_for_its_own_chain_whichever_walk_reached_
 		crate::apps::identity::models::AuthorizationRunOutput::record(
 			&mut *tx,
 			x,
-			fixture.workspace,
+			fixture.thread,
 			"message",
 			message,
 		)
@@ -1062,21 +2184,7 @@ async fn a_grants_producer_reads_a_run_for_its_own_chain_whichever_walk_reached_
 	)
 	.await
 	.unwrap();
-	let grant = aidash_domain::federation::execution::home::Grant {
-		id: Uuid::new_v4(),
-		task_id: fixture.task,
-		task_revision: 1,
-		workspace_id: fixture.workspace,
-		node_id: "aidash://peer".into(),
-		tenant: "acme".into(),
-		credential_id: fixture.identity.credential_id,
-		root_subject: "reader".into(),
-		subject_chain: vec!["reader".into()],
-		inspection: json!({}),
-		expires_at: chrono::Utc::now() + chrono::Duration::days(1),
-		revoked: false,
-		semantic: json!({}),
-	};
+	let grant = fixture.producer_grant();
 	let mut access = fixture.access().await;
 	access.subjects = vec![viewer.to_owned()];
 	// The viewer's walk is under way when it reaches the grant's output, as in
@@ -1088,10 +2196,10 @@ async fn a_grants_producer_reads_a_run_for_its_own_chain_whichever_walk_reached_
 	// Act
 	let (viewer_sees, grant_sees) = if viewer_first {
 		let viewer_sees = viewer_passes(&mut access, &fixture).await;
-		let grant_sees = disclosure_passes(&mut access, &grant, disclosed, fixture.workspace).await;
+		let grant_sees = disclosure_passes(&mut access, &grant, disclosed, fixture.thread).await;
 		(viewer_sees, grant_sees)
 	} else {
-		let grant_sees = disclosure_passes(&mut access, &grant, disclosed, fixture.workspace).await;
+		let grant_sees = disclosure_passes(&mut access, &grant, disclosed, fixture.thread).await;
 		let viewer_sees = viewer_passes(&mut access, &fixture).await;
 		(viewer_sees, grant_sees)
 	};
@@ -1146,7 +2254,11 @@ async fn a_command_is_marked_withdrawn_even_when_the_runner_cannot_be_asked(
 	let targets = repository.targets().await.unwrap();
 	assert!(
 		!targets.contains(&target),
-		"the loop is done with it: the sweep goes on asking the Runner, {targets:?}"
+		"legacy withdrawal handles the operation: {targets:?}"
+	);
+	assert!(
+		targets.contains(&Target::RevokedRun(fixture.run)),
+		"the Pod stop remains pending: {targets:?}"
 	);
 }
 
@@ -1188,15 +2300,15 @@ async fn what_an_access_is_asked_after_a_check_is_recorded_as_it_is_today(
 async fn a_write_a_subnode_fences_is_checked_afresh_inside_a_check(
 	#[future] database: DatabaseFixture,
 ) {
-	// Arrange: the Run's own Workspace is an active Subnode.
+	// Arrange: the Run's own Thread is an active Subnode.
 	let fixture = fixture(database.await, 1).await;
 	sqlx::query(
 		"INSERT INTO subnodes (id, tenant, node, creator_run_id, creator_task_id, \
 		  creator_agent_id, creator_agent_version, leader_agent_id, leader_agent_version, \
-		  allowance, workspace_id, title, state, created_at, creation_key, creation_fingerprint) \
+		  allowance, thread_id, title, state, created_at, creation_key, creation_fingerprint) \
 		 SELECT $1, tenant, node, id, task_id, agent_id, agent_version, agent_id, agent_version, \
-		  $2, workspace_id, 'Fenced', 'active', now(), 'fenced', 'fenced' \
-		 FROM runs WHERE id = $3",
+		  $2, thread_id, 'Fenced', 'active', now(), 'fenced', 'fenced' \
+		 FROM task_executions WHERE id = $3",
 	)
 	.bind(Uuid::new_v4())
 	.bind(json!({"tools":[],"secrets":[]}))
@@ -1205,21 +2317,244 @@ async fn a_write_a_subnode_fences_is_checked_afresh_inside_a_check(
 	.await
 	.unwrap();
 	let mut access = fixture.access().await;
-	let workspace = access.resource("workspace", fixture.workspace, json!({}));
+	let thread = access.resource("thread", fixture.thread, json!({}));
 	let mut check = access.rechecking(fixture.run);
-	assert!(check.decide(&workspace, "workspace.update").await.unwrap());
+	assert!(check.decide(&thread, "thread.update").await.unwrap());
 
 	// Act: the Subnode ends in this transaction, which holds its share lock.
 	crate::database::native::query(&format!(
 		"UPDATE subnodes SET state='dissolved', ended_at=now(), ended_reason='dissolved' \
-		 WHERE workspace_id='{}'",
-		fixture.workspace
+		 WHERE thread_id='{}'",
+		fixture.thread
 	))
 	.execute(&mut **check.tx)
 	.await
 	.unwrap();
-	let repeat = check.decide(&workspace, "workspace.update").await;
+	let repeat = check.decide(&thread, "thread.update").await;
 
 	// Assert
 	assert!(matches!(repeat, Err(Error::Forbidden)), "{repeat:?}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_success(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_application::{
+		capabilities::read_recheck::{self, Schedule},
+		ports::{
+			Credentials,
+			capabilities::read_recheck::{ReadRecheckRepository, Target},
+		},
+	};
+	use aidash_integrations::runner::RunnerHttp;
+	use std::sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	};
+	use wiremock::{
+		Mock, MockServer, Request, ResponseTemplate,
+		matchers::{method, path},
+	};
+
+	struct Keys;
+	impl Credentials for Keys {
+		fn resolve(&self, _: &str) -> aidash_application::Result<String> {
+			Ok("runner-key".into())
+		}
+	}
+	let fixture = fixture(database.await, 1).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	sqlx::query("UPDATE task_executions SET home_node = $1 WHERE id = $2")
+		.bind(format!("{DEPLOYMENT}/{node}"))
+		.bind(fixture.run)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	let space: Uuid = sqlx::query_scalar("SELECT scratch_space_id FROM threads WHERE id = $1")
+		.bind(fixture.thread)
+		.fetch_one(fixture.driver())
+		.await
+		.unwrap();
+	let (operation, _) = running_targets(&fixture).await;
+	let repository = crate::apps::execution::repositories::operations::reconciliation::Repository {
+		store: &fixture.store,
+	};
+	fixture
+		.set_policy(1, Some(("reader", "message.read")))
+		.await;
+	assert!(
+		repository
+			.stop_refused(Target::Operation(operation))
+			.await
+			.is_err()
+	);
+	assert_eq!(operation_state(&fixture, operation).await.0, "withdrawn");
+	let pending = Target::RevokedRun(fixture.run);
+	assert!(repository.targets().await.unwrap().contains(&pending));
+
+	// The old in-memory schedule has been lost; the durable row is still picked up.
+	let mut restarted = Schedule::default();
+	read_recheck::pass(&repository, &mut restarted, std::time::Instant::now())
+		.await
+		.unwrap();
+	assert!(repository.targets().await.unwrap().contains(&pending));
+	let server = MockServer::start().await;
+	let calls = Arc::new(AtomicUsize::new(0));
+	let observed = calls.clone();
+	let run = fixture.run.to_string();
+	let scratch = space.to_string();
+	Mock::given(method("POST"))
+		.and(path("/v2/runs/stop"))
+		.respond_with(move |request: &Request| {
+			let body: Value = request.body_json().unwrap();
+			assert_eq!(
+				body,
+				json!({"scratch_space_id":scratch,"run_id":run,"reason":"run_authority_revoked"})
+			);
+			if observed.fetch_add(1, Ordering::SeqCst) == 0 {
+				ResponseTemplate::new(503)
+					.set_body_json(json!({"code":"runner_unavailable","message":"retry"}))
+			} else {
+				ResponseTemplate::new(200).set_body_json(json!({"stopped":["op"]}))
+			}
+		})
+		.expect(2)
+		.mount(&server)
+		.await;
+	let runner = RunnerHttp {
+		endpoint: server.uri(),
+		credential_env: "test".into(),
+		credentials: Arc::new(Keys),
+	};
+	let stop = || {
+		crate::apps::execution::repositories::operations::stop_pending_run_with_runner(
+			&fixture.store,
+			"acme",
+			fixture.run,
+			&runner,
+		)
+	};
+	assert!(stop().await.is_err());
+	let stopped_at: Option<chrono::DateTime<chrono::Utc>> =
+		sqlx::query_scalar("SELECT stopped_at FROM egress_run_revocations WHERE run_id = $1")
+			.bind(fixture.run)
+			.fetch_one(fixture.driver())
+			.await
+			.unwrap();
+	assert!(stopped_at.is_none());
+	stop().await.unwrap();
+	let stopped_at: Option<chrono::DateTime<chrono::Utc>> =
+		sqlx::query_scalar("SELECT stopped_at FROM egress_run_revocations WHERE run_id = $1")
+			.bind(fixture.run)
+			.fetch_one(fixture.driver())
+			.await
+			.unwrap();
+	assert!(stopped_at.is_some());
+	assert!(!repository.targets().await.unwrap().contains(&pending));
+	assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// Saves `description`'s Request on the Run's admission as a worker boundary does, answering
+/// whether it wrote.
+async fn save_request(
+	fixture: &Fixture,
+	description: &aidash_domain::federation::execution::Description,
+) -> bool {
+	let identity = aidash_domain::identity::execution::ExecutionPrincipal {
+		tenant: "acme".into(),
+		subject: "reader".into(),
+		credential_id: fixture.identity.credential_id,
+	};
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&fixture.identity.tenancy().unwrap())
+		.await
+		.unwrap();
+	let saved = crate::apps::identity::repositories::peer_admission::save_tool_request(
+		&mut *tx,
+		fixture.run,
+		&identity,
+		&["reader".into(), "helper".into()],
+		description,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	saved
+}
+
+/// What the checks without a Home connection read now: whether a Live preview is withdrawn,
+/// and the egress hosts the Home names.
+async fn background_view(
+	fixture: &Fixture,
+) -> (
+	bool,
+	Option<Vec<aidash_domain::federation::tool_lists::HostPattern>>,
+) {
+	use crate::apps::execution::repositories::operations::remote_tools;
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&fixture.identity.tenancy().unwrap())
+		.await
+		.unwrap();
+	let withdrawn = remote_tools::withdrawn(&mut *tx, fixture.run, "live_preview_start")
+		.await
+		.unwrap();
+	let hosts = remote_tools::home_hosts(&mut *tx, DEPLOYMENT, fixture.run)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	(withdrawn, hosts)
+}
+
+/// A Request the Home narrows or widens after admission reaches the Read Recheck and egress
+/// once a worker boundary has described it (ADR 0139, decision 12).
+#[rstest]
+#[tokio::test]
+async fn a_described_request_reaches_the_checks_without_a_home_connection(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_domain::federation::tool_lists::{
+		FederationToolRequest, HostPattern, ToolAuthorizationDetail, ToolList, ToolPattern,
+	};
+	let fixture = fixture(database.await, 1).await;
+	let remote = remote_preview(&fixture).await;
+	let described = |tools: &[&str], hosts: &[&str]| {
+		let mut description = remote.description.clone();
+		description.authorization_details =
+			vec![ToolAuthorizationDetail::new(&FederationToolRequest {
+				tools: ToolList::new(tools.iter().map(|tool| ToolPattern::new(*tool).unwrap()))
+					.unwrap(),
+				hosts: hosts
+					.iter()
+					.map(|host| HostPattern::new(*host).unwrap())
+					.collect(),
+			})];
+		description
+	};
+	assert_eq!(background_view(&fixture).await, (false, Some(vec![])));
+	// The Home no longer asks for Live previews: the running one is withdrawn.
+	assert!(save_request(&fixture, &described(&["shell"], &[])).await);
+	assert_eq!(background_view(&fixture).await, (true, Some(vec![])));
+	// The Home adds them back with a host: the preview stays and egress may reach the host.
+	let widened = described(&["live_preview_*"], &["example.com"]);
+	assert!(save_request(&fixture, &widened).await);
+	assert_eq!(
+		background_view(&fixture).await,
+		(false, Some(vec![HostPattern::new("example.com").unwrap()]))
+	);
+	// Described again unchanged, nothing is written.
+	assert!(!save_request(&fixture, &widened).await);
+	// A Description that no longer matches the admission saves nothing.
+	let mut other = described(&["shell"], &[]);
+	other.task.title = "Another task".into();
+	assert!(!save_request(&fixture, &other).await);
+	assert_eq!(
+		background_view(&fixture).await,
+		(false, Some(vec![HostPattern::new("example.com").unwrap()]))
+	);
 }

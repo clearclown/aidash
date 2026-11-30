@@ -4,7 +4,7 @@ use common::upstream_fixtures;
 use reinhardt::ServerRouter as Router;
 use reinhardt::test::fixtures::server::TestServerGuard;
 use upstream_fixtures::reply;
-#[path = "support/legacy.rs"]
+#[path = "support/fixtures.rs"]
 mod common;
 #[path = "worker_activation/review.rs"]
 mod review;
@@ -86,6 +86,8 @@ impl Process {
 			.env("AIDASH_ACTIVATION_BOOTSTRAP", "false")
 			.env("AIDASH_WORKER_SLOTS", "2")
 			.env("AIDASH_ENV", "test")
+			// Notice a lost message within the tests' completion budgets.
+			.env("AIDASH_ACTIVATION_TEST_STATUS_MS", "500")
 			.env(
 				"AIDASH_ACTIVATION_TEST_AFTER_ACK_PAUSE_FILE",
 				directory.join("pause-after-ack"),
@@ -163,7 +165,7 @@ async fn count(f: &Federation, predicate: &str) -> i64 {
 	.await
 	.unwrap()
 }
-async fn admit(f: &Federation, token: &str, task: Uuid) -> Uuid {
+async fn admit_task(f: &Federation, token: &str, task: Uuid) {
 	let response = f
 		.client
 		.clone()
@@ -176,12 +178,16 @@ async fn admit(f: &Federation, token: &str, task: Uuid) -> Uuid {
 	let status = response.status();
 	let value: Value = response.json().await.unwrap();
 	assert!(status.is_success(), "admission: {status} {value}");
+}
+
+async fn admit(f: &Federation, token: &str, task: Uuid) -> Uuid {
+	admit_task(f, token, task).await;
 	// The measured notification workload must not include decoding every
 	// historical Run's immutable dependency closure to identify this admission.
 	sqlx::query_scalar(
 		&Query::select()
 			.column(a("id"))
-			.from(a("runs"))
+			.from(a("task_executions"))
 			.and_where(Expr::col(a("task_id")).eq(Expr::value(task)))
 			.and_where(Expr::cust(format!(
 				"starts_with(home_node, '{}/')",
@@ -192,6 +198,87 @@ async fn admit(f: &Federation, token: &str, task: Uuid) -> Uuid {
 	.fetch_one(f.store.pool.fixture_driver())
 	.await
 	.unwrap()
+}
+
+const ADMISSION_MAX: Duration = Duration::from_secs(3);
+const WAKE_MAX: Duration = Duration::from_millis(1500);
+
+#[derive(sqlx::FromRow)]
+struct ActivationSample {
+	run_id: Uuid,
+	id: Uuid,
+	generation: i64,
+	claim_source: Option<String>,
+	worker_pid: Option<i64>,
+}
+
+async fn observe_first_claim(
+	f: &Federation,
+	task: Uuid,
+	start: Instant,
+) -> (ActivationSample, Instant, Duration) {
+	let query = Query::select()
+		.columns([
+			(a("activation"), a("run_id")),
+			(a("activation"), a("id")),
+			(a("activation"), a("generation")),
+			(a("activation"), a("claim_source")),
+			(a("activation"), a("worker_pid")),
+		])
+		.from_as(a("run_activations"), a("activation"))
+		.join(
+			reinhardt::query::JoinType::InnerJoin,
+			a("task_executions"),
+			Expr::col((a("activation"), a("run_id"))).equals((a("task_executions"), a("id"))),
+		)
+		.and_where(Expr::col((a("task_executions"), a("task_id"))).eq(Expr::value(task)))
+		.order_by(
+			(a("activation"), a("claimed_at")),
+			reinhardt::query::Order::Asc,
+		)
+		.limit(1)
+		.to_string(PostgresQueryBuilder);
+	let mut last_invisible = start;
+	let mut wake_deadline = None;
+	loop {
+		let before_poll = Instant::now();
+		let row: Option<ActivationSample> = sqlx::query_as(&query)
+			.fetch_optional(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		let observed_at = Instant::now();
+		if let Some(row) = row {
+			// The obligation becomes visible at admission commit. Sending a poll
+			// that still saw no obligation precedes that commit, even if the
+			// first visible poll already sees a claim.
+			let wake = observed_at.duration_since(last_invisible);
+			if row.claim_source.is_some() {
+				return (row, observed_at, wake);
+			}
+			let deadline = wake_deadline.get_or_insert(observed_at + WAKE_MAX);
+			assert!(
+				observed_at < *deadline,
+				"no first lease within {WAKE_MAX:?} of observing admission for {}",
+				row.run_id
+			);
+		} else {
+			last_invisible = before_poll;
+			assert!(
+				start.elapsed() < ADMISSION_MAX,
+				"activation obligation did not become visible for task {task} within {ADMISSION_MAX:?}"
+			);
+		}
+		tokio::time::sleep(Duration::from_millis(25)).await;
+	}
+}
+
+fn sample_percentiles(samples: &[Value], field: &str) -> (f64, f64) {
+	let mut timings: Vec<f64> = samples
+		.iter()
+		.map(|sample| sample[field].as_f64().unwrap())
+		.collect();
+	timings.sort_by(f64::total_cmp);
+	(timings[94], timings[99])
 }
 /// Every obligation of the Run in generation order, for failure diagnostics.
 async fn activations(f: &Federation, id: Uuid) -> Value {
@@ -281,25 +368,27 @@ async fn separate_process_notifications_and_negative_control(
 
 	let mut samples = Vec::new();
 	let mut pids = Vec::new();
-	// Retain 100 admission samples while keeping each measured window below
-	// the unchanged 60s recovery delay, including on loaded hosted runners.
-	for window in 0..10 {
-		let mut one = /* Act: launch/relaunch tests worker lifecycle and negative controls. */ Process::start(&f, &url, &schema, "worker", &directory, (window * 2 + 1, true), binary.clone());
-		let mut two = /* Act: launch/relaunch tests worker lifecycle and negative controls. */ Process::start(&f, &url, &schema, "worker", &directory, (window * 2 + 2, true), binary.clone());
+	// Stop starting samples after 30s, leaving time for an in-flight sample
+	// before the 55s validity bound and the 60s recovery delay.
+	let mut window = 0;
+	while samples.len() < 100 {
+		let mut one = /* Act: launch/relaunch tests worker lifecycle and negative controls. */ Process::start(&f, &url, &schema, "worker", &directory, (window * 2 + 23, true), binary.clone());
+		let mut two = /* Act: launch/relaunch tests worker lifecycle and negative controls. */ Process::start(&f, &url, &schema, "worker", &directory, (window * 2 + 24, true), binary.clone());
 		one.ready().await;
 		two.ready().await;
 		pids.extend([one.child.id(), two.child.id()]);
 		let recovery_before = count(&f, "claim_source = 'recovery'").await;
 		let window_start = Instant::now();
-		for index in 0..10 {
-			// Keep the activation workload constant: historical workspace
+		let mut index = 0;
+		while samples.len() < 100 && window_start.elapsed() < Duration::from_secs(30) {
+			// Keep the activation workload constant: historical thread
 			// observation growth is a different performance dimension.
-			let workspace: Value = f
+			let thread: Value = f
 				.client
 				.clone()
-				.post(format!("{}/api/workspaces", f.config.endpoint))
+				.post(format!("{}/api/threads", f.config.endpoint))
 				.bearer_auth(&token)
-				.json(&json!({"title":"Activation sample","goal":"Complete"}))
+				.json(&json!({"title":"Activation sample"}))
 				.send()
 				.await
 				.unwrap()
@@ -308,14 +397,11 @@ async fn separate_process_notifications_and_negative_control(
 				.json()
 				.await
 				.unwrap();
-			let workspace = workspace["id"].as_str().unwrap();
+			let thread = thread["id"].as_str().unwrap();
 			let response = f
 				.client
 				.clone()
-				.post(format!(
-					"{}/api/workspaces/{workspace}/tasks",
-					f.config.endpoint
-				))
+				.post(format!("{}/api/threads/{thread}/tasks", f.config.endpoint))
 				.bearer_auth(&token)
 				.json(&json!({"title":"Activation sample","description":"Complete"}))
 				.send()
@@ -324,38 +410,34 @@ async fn separate_process_notifications_and_negative_control(
 			let task: Value = response.error_for_status().unwrap().json().await.unwrap();
 			let task = Uuid::parse_str(task["id"].as_str().unwrap()).unwrap();
 			let start = Instant::now();
-			let id = admit(&f, &token, task).await;
-			let first_claim: (Uuid, i64, String, i64) = loop {
-				let query = Query::select()
-					.columns([a("id"), a("generation"), a("claim_source"), a("worker_pid")])
-					.from(a("run_activations"))
-					.and_where(Expr::col(a("run_id")).eq(reinhardt::query::Expr::value(id)))
-					.and_where(Expr::col(a("claimed_at")).is_not_null())
-					.order_by(a("claimed_at"), reinhardt::query::Order::Asc)
-					.limit(1)
-					.to_string(PostgresQueryBuilder);
-				if let Some(row) = sqlx::query_as(&query)
-					.fetch_optional(f.store.pool.fixture_driver())
-					.await
-					.unwrap()
-				{
-					break row;
-				}
-				assert!(
-					start.elapsed() < Duration::from_secs(2),
-					"first lease exceeded 2s for {id}"
-				);
-				tokio::time::sleep(Duration::from_millis(5)).await;
-			};
-			let elapsed = start.elapsed().as_secs_f64() * 1000.;
-			assert_eq!(first_claim.2, "notification");
-			assert!([one.child.id() as i64, two.child.id() as i64].contains(&first_claim.3));
-			samples.push(json!({"window":window,"sample":index,"run_id":id,"activation_id":first_claim.0,"generation":first_claim.1,"worker_pid":first_claim.3,"upper_bound_ms":elapsed}));
-			complete(&f, id).await;
+			let (admission, (first_claim, observed_at, wake)) = tokio::join!(
+				async {
+					tokio::time::timeout(ADMISSION_MAX, admit_task(&f, &token, task))
+						.await
+						.unwrap_or_else(|_| {
+							panic!("admission exceeded {ADMISSION_MAX:?} for task {task}")
+						});
+					start.elapsed()
+				},
+				observe_first_claim(&f, task, start),
+			);
+			assert_eq!(first_claim.claim_source.as_deref(), Some("notification"));
+			let worker_pid = first_claim.worker_pid.unwrap();
+			assert!([one.child.id() as i64, two.child.id() as i64].contains(&worker_pid));
+			samples.push(json!({
+				"window":window,"sample":index,"run_id":first_claim.run_id,
+				"activation_id":first_claim.id,"generation":first_claim.generation,"worker_pid":worker_pid,
+				"upper_bound_ms":observed_at.duration_since(start).as_secs_f64() * 1000.,
+				"admission_ms":admission.as_secs_f64() * 1000.,"wake_upper_bound_ms":wake.as_secs_f64() * 1000.
+			}));
+			complete(&f, first_claim.run_id).await;
+			index += 1;
 		}
+		let elapsed = window_start.elapsed();
+		println!("activation window {window}: {index} samples in {elapsed:?}");
 		assert!(
-			window_start.elapsed() < Duration::from_secs(55),
-			"recovery suppression window exceeded"
+			elapsed < Duration::from_secs(55),
+			"recovery suppression window {window} exceeded: {elapsed:?}"
 		);
 		assert_eq!(
 			count(&f, "claim_source = 'recovery'").await,
@@ -363,6 +445,7 @@ async fn separate_process_notifications_and_negative_control(
 		);
 		one.stop();
 		two.stop();
+		window += 1;
 	}
 	// A suspended replica cannot hoard prefetched work. The other replica must
 	// drain a batch larger than its two execution slots through notifications.
@@ -414,14 +497,23 @@ async fn separate_process_notifications_and_negative_control(
 	);
 	busy.stop();
 	available.stop();
-	let mut timings: Vec<f64> = samples
-		.iter()
-		.map(|v| v["upper_bound_ms"].as_f64().unwrap())
-		.collect();
-	timings.sort_by(f64::total_cmp);
-	let p95 = timings[94];
-	let max = timings[99];
-	assert!(p95 <= 1000. && max <= 2000., "p95={p95} max={max}");
+	let (p95, max) = sample_percentiles(&samples, "upper_bound_ms");
+	let (admission_p95, admission_max) = sample_percentiles(&samples, "admission_ms");
+	let (wake_p95, wake_max) = sample_percentiles(&samples, "wake_upper_bound_ms");
+	println!(
+		"activation latency (p95/max): admission {admission_p95:.1}/{admission_max:.1}ms, wake {wake_p95:.1}/{wake_max:.1}ms, combined {p95:.1}/{max:.1}ms"
+	);
+	// Allow headroom for instrumented admission on shared runners (#1045).
+	// The wake budget covers four 250ms scheduler ticks at p95 and stays
+	// below the five-second re-notification interval even for the slowest Run.
+	assert!(
+		admission_p95 <= 2000. && admission_max <= ADMISSION_MAX.as_secs_f64() * 1000.,
+		"HTTP admission p95={admission_p95:.1}ms max={admission_max:.1}ms"
+	);
+	assert!(
+		wake_p95 <= 1000. && wake_max <= WAKE_MAX.as_secs_f64() * 1000.,
+		"admission commit to first notification lease p95={wake_p95:.1}ms max={wake_max:.1}ms"
+	);
 	assert_eq!(
 		calls.load(Ordering::SeqCst),
 		107,
@@ -435,6 +527,9 @@ async fn separate_process_notifications_and_negative_control(
         "AT01":"passed","AT02":"passed with running worker consumption suppressed","AT04":{"suspended_pid":busy_pid,"executing_pid":available_pid,"batch":6},
         "server_pid":server.child.id(),"worker_pids":pids,"slots_per_worker":2,"sample_count":100,"p95_ms":p95,"max_ms":max,
         "measurement":"before HTTP admission to observed committed first lease; upper bound, monotonic time",
+        "admission_p95_ms":admission_p95,"admission_max_ms":admission_max,
+        "wake_upper_bound_p95_ms":wake_p95,"wake_upper_bound_max_ms":wake_max,
+        "wake_measurement":"last poll started before admission commit to observed committed first lease; upper bound, monotonic time",
         "recovery_delay_ms":60000,"measured_recovery_claims":0,"provider_calls":calls.load(Ordering::SeqCst),"samples":samples
     })).unwrap()).unwrap();
 	println!(
@@ -468,20 +563,17 @@ async fn post_json(f: &Federation, token: &str, path: &str, body: Value) -> Valu
 	body
 }
 async fn fresh_task(f: &Federation, token: &str) -> Uuid {
-	let workspace = post_json(
+	let thread = post_json(
 		f,
 		token,
-		"/api/workspaces",
-		json!({"title":"Isolated activation","goal":"Complete"}),
+		"/api/threads",
+		json!({"title":"Isolated activation"}),
 	)
 	.await;
 	let task = post_json(
 		f,
 		token,
-		&format!(
-			"/api/workspaces/{}/tasks",
-			workspace["id"].as_str().unwrap()
-		),
+		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
 		json!({"title":"Fixture","description":"Complete"}),
 	)
 	.await;
@@ -544,7 +636,7 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	aidash_server::database::native::query(
 		&Query::update()
-			.table(a("runs"))
+			.table(a("task_executions"))
 			.value(a("control"), "PAUSED")
 			.and_where(Expr::col(a("id")).eq(reinhardt::query::Expr::value(run)))
 			.to_string(PostgresQueryBuilder),
@@ -580,7 +672,7 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 	// now has an independent deadline and must not be claimed early.
 	sqlx::query(
 		&Query::update()
-			.table(a("runs"))
+			.table(a("task_executions"))
 			.value(a("phase"), "WAITING")
 			.value_expr(a("revision"), Expr::col(a("revision")).add(1))
 			.value_expr(
@@ -704,7 +796,7 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 	post_json(
 		&f,
 		&token,
-		&format!("/api/runs/{active}/message"),
+		&format!("/api/executions/{active}/message"),
 		json!({"content":"Accepted correction","idempotency_key":Uuid::new_v4()}),
 	)
 	.await;
@@ -815,8 +907,41 @@ async fn broker_absence_reconnect_and_empty_storage_preserve_accepted_work(
 	let second = admit(&f, &token, fresh_task(&f, &token).await).await;
 	complete(&f, second).await;
 	assert!(count(&f, "claim_source = 'notification'").await > 0);
-	// Transport-only storage loss. The accepted obligation remains in PostgreSQL.
+	// A due row whose Run has ended is settled before it is published. Consumers
+	// are paused, so only the publisher can settle it (#1203).
 	let pause = directory.join("pause-consumers");
+	std::fs::write(&pause, b"pause").unwrap();
+	tokio::time::sleep(Duration::from_millis(150)).await;
+	sqlx::query(
+		&Query::insert()
+			.into_table(a("run_activations"))
+			.columns([a("run_id"), a("run_revision"), a("reason"), a("tenant")])
+			.from_subquery(
+				Query::select()
+					.column(a("id"))
+					.column(a("revision"))
+					.expr(Expr::value("stale_test"))
+					.column(a("tenant"))
+					.from(a("task_executions"))
+					.and_where(Expr::col(a("id")).eq(Expr::value(first)))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	wait_count(
+		&f,
+		&format!(
+			"run_id = '{first}' AND reason = 'stale_test' AND state = 'settled' \
+			 AND disposition = 'terminal' AND published_at IS NULL"
+		),
+		1,
+	)
+	.await;
+	std::fs::remove_file(&pause).unwrap();
+	// Transport-only storage loss. The accepted obligation remains in PostgreSQL.
 	std::fs::write(&pause, b"pause").unwrap();
 	tokio::time::sleep(Duration::from_millis(150)).await;
 	let third = admit(&f, &token, fresh_task(&f, &token).await).await;
@@ -879,6 +1004,22 @@ async fn broker_absence_reconnect_and_empty_storage_preserve_accepted_work(
 		1,
 	)
 	.await;
+	// An unclaimed row keeps exactly one message: waiting past the former
+	// five-second re-notification adds none (#1203).
+	let held = stream.info().await.unwrap().state.messages;
+	tokio::time::sleep(Duration::from_secs(6)).await;
+	assert_eq!(stream.info().await.unwrap().state.messages, held);
+	assert_eq!(
+		count(
+			&f,
+			&format!(
+				"run_id = '{queued}' AND state = 'pending' AND publication_epoch = 0 \
+				 AND published_seq IS NOT NULL"
+			)
+		)
+		.await,
+		1
+	);
 	let mut full = baseline.clone();
 	full.max_bytes = stream.info().await.unwrap().state.bytes as i64;
 	restored.context.update_stream(full).await.unwrap();
@@ -1005,13 +1146,8 @@ async fn killed_after_ack_recovers_only_after_real_lease_expiry(
 	#[from(initial_process)]
 	#[with(prepared.clone(), "server", 0, true, true)]
 	server: Process,
-	#[future(awt)]
-	#[from(initial_process)]
-	#[with(prepared.clone(), "worker", 0, true, true)]
-	worker: Process,
 ) {
 	let mut server = server;
-	let mut worker = worker;
 
 	let prepared = prepared.await;
 	let (f, url, schema) = prepared.runtime.parts();
@@ -1021,12 +1157,41 @@ async fn killed_after_ack_recovers_only_after_real_lease_expiry(
 	let broker = prepared.broker.clone();
 	let provider = prepared.provider.clone();
 
+	// Startup recovery runs immediately, even with the 60s test cadence.
+	// Start the replacement while there is no Run to recover and keep its
+	// pulls paused until the original worker has acknowledged and died.
+	let replacement_directory = directory.join("replacement");
+	std::fs::create_dir_all(&replacement_directory).unwrap();
+	let replacement_pause = replacement_directory.join("pause-consumers");
+	std::fs::write(&replacement_pause, b"crash checkpoint").unwrap();
+	let mut worker = Process::start(
+		&f,
+		&url,
+		&schema,
+		"worker",
+		&directory,
+		(0, true),
+		binary.clone(),
+	);
+	let mut replacement = Process::start(
+		&f,
+		&url,
+		&schema,
+		"worker",
+		&replacement_directory,
+		(1, true),
+		binary,
+	);
+	tokio::join!(worker.ready(), replacement.ready());
+	let recovery_window = Instant::now();
+
 	let barrier = directory.join("pause-after-ack");
 	std::fs::write(&barrier, b"crash checkpoint").unwrap();
 	let id = admit(&f, &token, task).await;
 	wait_count(&f, "state = 'claimed'", 1).await;
 	let leased = f.store.run(&TEST_FIXTURE, id).await.unwrap();
 	let owner = leased.lease_owner.unwrap();
+	let lease_until = leased.lease_until.unwrap();
 	let stream = broker
 		.context
 		.get_stream(&broker.stream_name)
@@ -1044,8 +1209,7 @@ async fn killed_after_ack_recovers_only_after_real_lease_expiry(
 	worker.child.wait().unwrap();
 	drop(worker);
 	std::fs::remove_file(&barrier).unwrap();
-	let mut replacement = /* Act: launch/relaunch tests worker lifecycle and negative controls. */ Process::start(&f, &url, &schema, "worker", &directory, (1, true), binary.clone());
-	replacement.ready().await;
+	std::fs::remove_file(&replacement_pause).unwrap();
 	// Keep the real lease duration. No SQL timestamp shortening hides early takeover.
 	loop {
 		let current = f.store.run(&TEST_FIXTURE, id).await.unwrap();
@@ -1057,7 +1221,7 @@ async fn killed_after_ack_recovers_only_after_real_lease_expiry(
 		.fetch_one(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
-		if now >= leased.lease_until.unwrap() {
+		if now >= lease_until {
 			break;
 		}
 		assert_eq!(current.lease_owner, Some(owner));
@@ -1067,12 +1231,41 @@ async fn killed_after_ack_recovers_only_after_real_lease_expiry(
 	}
 	complete(&f, id).await;
 	assert_eq!(calls.load(Ordering::SeqCst), 1);
-	assert_eq!(
-		count(&f, "claim_source = 'recovery'").await,
-		0,
-		"explicit lease-expiry obligation must activate recovery"
+	let (claimed_at, source, publication_epoch): (chrono::DateTime<chrono::Utc>, String, i64) =
+		sqlx::query_as(
+			&Query::select()
+				.columns([a("claimed_at"), a("claim_source"), a("publication_epoch")])
+				.from(a("run_activations"))
+				.and_where(Expr::col(a("run_id")).eq(Expr::value(id)))
+				.and_where(Expr::col(a("worker_pid")).eq(i64::from(replacement.child.id())))
+				.and_where(Expr::col(a("claimed_at")).is_not_null())
+				.order_by(a("claimed_at"), reinhardt::query::Order::Asc)
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert!(
+		claimed_at >= lease_until,
+		"replacement claimed at {claimed_at} before lease expiration {lease_until}"
 	);
-	std::fs::write(directory.join("result.json"),serde_json::to_vec_pretty(&json!({"result":"passed","server_pid":server.child.id(),"replacement_pid":replacement.child.id(),"crash_checkpoint":"committed lease and broker ACK before execution","original_lease_until":leased.lease_until,"early_takeover":false,"recovery_claims":0,"provider_calls":calls.load(Ordering::SeqCst)})).unwrap()).unwrap();
+	assert_eq!(source, "notification");
+	assert!(
+		publication_epoch > 0,
+		"the expired lease must be re-published"
+	);
+	assert_eq!(
+		count(
+			&f,
+			&format!("run_id = '{id}' AND claim_source = 'recovery'")
+		)
+		.await,
+		0,
+		"broad recovery raced the lease-expiry notification after {:?}",
+		recovery_window.elapsed()
+	);
+	std::fs::write(directory.join("result.json"),serde_json::to_vec_pretty(&json!({"result":"passed","server_pid":server.child.id(),"replacement_pid":replacement.child.id(),"crash_checkpoint":"committed lease and broker ACK before execution","original_lease_until":lease_until,"replacement_claimed_at":claimed_at,"publication_epoch":publication_epoch,"early_takeover":false,"recovery_claims":0,"provider_calls":calls.load(Ordering::SeqCst)})).unwrap()).unwrap();
 	replacement.stop();
 	server.stop();
 	drop(replacement);
@@ -1120,23 +1313,42 @@ async fn scoped_credentials_deny_server_pull_and_validate_without_resetting_cons
 		.unwrap()
 		.cached_info()
 		.created;
-	let mut wrong = settings.clone();
-	wrong.max_bytes += 1;
+	// A stream provisioned before #1203 carries a byte and an age limit. Runtime
+	// refuses it; provisioning lifts both in place and keeps the consumer.
+	let mut legacy = nats_operator
+		.context
+		.get_stream(&stream)
+		.await
+		.unwrap()
+		.cached_info()
+		.config
+		.clone();
+	legacy.max_bytes = 1024 * 1024 * 1024;
+	legacy.max_age = Duration::from_secs(86400);
+	nats_operator.context.update_stream(&legacy).await.unwrap();
 	assert!(
-		Broker::connect(&operator_url, node, &wrong, true)
+		Broker::connect(&operator_url, node, &settings, true)
 			.await
 			.is_err()
 	);
-	assert_eq!(
-		Broker::provision(&operator_url, node, &settings)
-			.await
-			.unwrap()
-			.consumer
-			.unwrap()
-			.cached_info()
-			.created,
-		created
+	let provisioned = Broker::provision(&operator_url, node, &settings)
+		.await
+		.unwrap();
+	let lifted = provisioned
+		.context
+		.get_stream(&stream)
+		.await
+		.unwrap()
+		.cached_info()
+		.config
+		.clone();
+	assert!(
+		lifted.max_bytes <= 0,
+		"byte limit kept: {}",
+		lifted.max_bytes
 	);
+	assert_eq!(lifted.max_age, Duration::ZERO);
+	assert_eq!(provisioned.consumer.unwrap().cached_info().created, created);
 	let server = Broker::connect(&server_url, node, &settings, false)
 		.await
 		.unwrap();
@@ -1202,10 +1414,10 @@ async fn startup_reconciliation_drains_all_batches(
 	let (f, url, schema) = runtime.parts();
 	common::tenant_root_in(f.store.pool.fixture_driver(), "acme").await;
 	let mut insert = Query::insert();
-	insert.into_table(a("runs")).columns([
+	insert.into_table(a("task_executions")).columns([
 		a("id"),
 		a("task_id"),
-		a("workspace_id"),
+		a("thread_id"),
 		a("home_node"),
 		a("node"),
 		a("agent_id"),
@@ -1427,14 +1639,18 @@ async fn child_runtime(
 		aidash_domain::nodes::DeploymentId::parse(node).unwrap(),
 	)
 	.await
-	.unwrap();
+	.unwrap()
+	.with_cache_salt(Some(common::fixture_cache_salt()));
 	Federation {
 		sandbox: Default::default(),
 		registry: aidash_server::registry::Registry::new(store.pool.clone(), &store.deployment)
 			.unwrap(),
 		store,
 		config: aidash_server::config::Config {
+			smtp: None,
 			scratch_policy: Default::default(),
+			egress_prices: Default::default(),
+			credential_max_seconds: 90 * 24 * 60 * 60,
 			deployment: aidash_domain::nodes::DeploymentId::parse(node).unwrap(),
 			endpoint: "http://127.0.0.1:8080".into(),
 			database_url: database,
@@ -1460,6 +1676,7 @@ async fn child_runtime(
 			tier_limits: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
 			preview: None,
 			dashboard_origin: "http://localhost:3000".into(),
+			transaction_seed_key: [7; 32],
 		},
 		client: reinhardt_http_client,
 		notify: Arc::new(tokio::sync::Notify::new()),
@@ -1520,7 +1737,7 @@ fn permits() -> Arc<tokio::sync::Semaphore> {
 	Arc::new(tokio::sync::Semaphore::new(0))
 }
 #[rstest::fixture]
-fn workspace_id() -> Uuid {
+fn thread_id() -> Uuid {
 	Uuid::new_v4()
 }
 
@@ -1797,6 +2014,8 @@ fn initial_command(
 			.env("AIDASH_ACTIVATION_BOOTSTRAP", "false")
 			.env("AIDASH_WORKER_SLOTS", "2")
 			.env("AIDASH_ENV", "test")
+			// Notice a lost message within the tests' completion budgets.
+			.env("AIDASH_ACTIVATION_TEST_STATUS_MS", "500")
 			.env(
 				"AIDASH_ACTIVATION_TEST_AFTER_ACK_PAUSE_FILE",
 				directory.join("pause-after-ack"),

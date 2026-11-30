@@ -4,6 +4,7 @@ import { setup } from "./collaboration-fixture";
 import {
   builtInApprovalDecider,
   defaultNode,
+  emptyOrgChart,
   registryVersion,
   routeRegistryVersions,
 } from "./registry-fixture";
@@ -188,31 +189,28 @@ async function approvals(
     state.rules = state.rules.filter((value) => value.id !== id);
     return route.fulfill({ status: 204 });
   });
-  await page.route(
-    "**/api/workspaces/workspace-one/threads/*/approval-mode",
-    (route) => {
-      const request = route.request();
-      if (request.method() === "PUT") {
-        const body = request.postDataJSON();
-        calls.thread.push(body);
-        if (options.failThreadWrite)
-          return route.fulfill({
-            status: 400,
-            json: {
-              error: "accept the risk of Bypass in your preferences first",
-            },
-          });
-        state.thread = body.mode;
-      }
-      return route.fulfill({
-        json: {
-          mode: state.thread,
-          default_mode: state.default_mode,
-          modes: choices(),
-        },
-      });
-    },
-  );
+  await page.route("**/api/threads/thread-one/approval-mode", (route) => {
+    const request = route.request();
+    if (request.method() === "PUT") {
+      const body = request.postDataJSON();
+      calls.thread.push(body);
+      if (options.failThreadWrite)
+        return route.fulfill({
+          status: 400,
+          json: {
+            error: "accept the risk of Bypass in your preferences first",
+          },
+        });
+      state.thread = body.mode;
+    }
+    return route.fulfill({
+      json: {
+        mode: state.thread,
+        default_mode: state.default_mode,
+        modes: choices(),
+      },
+    });
+  });
   return { state, calls };
 }
 
@@ -482,7 +480,7 @@ test("Approval Rules are listed, added with inline server errors, and deleted", 
         effective: false,
       }),
       rule("deny-all", {
-        kind: "page_reading",
+        kind: "generation",
         target: "every",
         effect: "deny",
       }),
@@ -498,7 +496,7 @@ test("Approval Rules are listed, added with inline server errors, and deleted", 
   await expect(row("https://example.com")).toContainText(
     "Disabled by your Tenant's policy",
   );
-  await expect(row("Every target")).toContainText("Page reading");
+  await expect(row("Every target")).toContainText("Generation");
   await expect(row("Every target")).toContainText("Deny");
 
   // The shape a kind expects is explained before it is entered.
@@ -532,7 +530,7 @@ test("Approval Rules are listed, added with inline server errors, and deleted", 
     target: { exact: "tool:wiki#read" },
   });
 
-  await page.getByLabel("Kind", { exact: true }).selectOption("web_search");
+  await page.getByLabel("Kind", { exact: true }).selectOption("sampling");
   await page.getByLabel("Effect", { exact: true }).selectOption("deny");
   await page
     .getByRole("checkbox", { name: /Every target of this kind/ })
@@ -540,10 +538,10 @@ test("Approval Rules are listed, added with inline server errors, and deleted", 
   await expect(page.getByLabel("Target", { exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Add rule" }).click();
   await expect(
-    row("Every target").filter({ hasText: "Web search" }),
+    row("Every target").filter({ hasText: "Sampling" }),
   ).toBeVisible();
   expect(calls.rules.at(-1)).toEqual({
-    kind: "web_search",
+    kind: "sampling",
     effect: "deny",
     target: "every",
   });
@@ -591,20 +589,12 @@ test("a Deployment Administrator has no Approvals section", async ({
   ).toHaveCount(0);
 });
 
+/** Opens the Thread `thread-one`. Its composer carries the person's Approval
+ *  Mode switcher for the Thread (#1008: there are no reply threads). */
 async function openThread(page: Page, ja = false) {
-  await page.goto("/collaboration?channel=workspace-one");
-  await page
-    .getByRole("button", {
-      name: ja ? "スレッドで返信" : "Reply in thread",
-      exact: true,
-    })
-    .first()
-    .click();
+  await page.goto("/collaboration?channel=thread-one");
   await expect(
-    page.getByRole("heading", {
-      name: ja ? "スレッド" : "Thread",
-      exact: true,
-    }),
+    page.getByRole("heading", { name: "# Research", exact: true }),
   ).toBeVisible();
   return page.getByRole("combobox", {
     name: ja ? "この Thread の Approval Mode" : "Approval Mode for this Thread",
@@ -667,14 +657,14 @@ test("a Deployment Administrator cannot open a Tenant Thread", async ({
   page,
 }) => {
   await setup(page, { administrator: true });
-  await page.goto("/collaboration?channel=workspace-one");
+  await page.goto("/collaboration?channel=thread-one");
   await expect(
     page.getByText(
       "Tenant content is not available to a Deployment Administrator.",
     ),
   ).toBeVisible();
   await expect(
-    page.getByRole("button", { name: "Reply in thread", exact: true }),
+    page.getByRole("textbox", { name: "Message", exact: true }),
   ).toHaveCount(0);
   await expect(
     page.getByRole("combobox", { name: "Approval Mode for this Thread" }),
@@ -694,7 +684,7 @@ test("the Thread switcher keeps a narrow composer free of horizontal scrolling",
       () => document.documentElement.scrollWidth <= window.innerWidth,
     ),
   ).toBe(true);
-  const send = page.getByRole("button", { name: "Send reply", exact: true });
+  const send = page.getByRole("button", { name: "Send", exact: true });
   const [select, button] = await Promise.all([
     mode.boundingBox(),
     send.boundingBox(),
@@ -710,7 +700,6 @@ const pending = (patch: Record<string, unknown> = {}) => ({
   kind: "tool_call",
   state: "pending",
   requester: "alice",
-  approver: "alice",
   viewer_is_approver: true,
   targets: ["tool:crm@1.0.0#invoke"],
   action: "tool.call_unapproved",
@@ -750,7 +739,7 @@ test("an approval the person's own Run waits for offers Always allow, with no sc
     pending(),
     pending({ id: "not-yours", allow_always: false }),
   ]);
-  await page.goto("/collaboration?channel=workspace-one");
+  await page.goto("/collaboration?channel=thread-one");
   await page.getByRole("button", { name: /Decisions/ }).click();
   const cards = page
     .getByRole("region", { name: "Approvals awaiting you" })
@@ -782,7 +771,7 @@ test("Allow for this Run still carries its targets and expiry", async ({
 }) => {
   await setup(page, { subject: true });
   const decisions = await inbox(page, [pending()]);
-  await page.goto("/collaboration?channel=workspace-one");
+  await page.goto("/collaboration?channel=thread-one");
   await page.getByRole("button", { name: /Decisions/ }).click();
   const card = page.getByRole("article", { name: "Tool call approval" });
   await card.getByRole("checkbox").check();
@@ -822,7 +811,7 @@ test("Sampling approval shows the server messages and grants only the pinned ser
       },
     }),
   ]);
-  await page.goto("/collaboration?channel=workspace-one");
+  await page.goto("/collaboration?channel=thread-one");
   await page.getByRole("button", { name: /Decisions/ }).click();
   const card = page.getByRole("article", {
     name: "Sampling approval",
@@ -849,8 +838,7 @@ test("Sampling approval shows the server messages and grants only the pinned ser
 async function runApprovals(page: Page, items: unknown[], ja = false) {
   const area = {
     id: "area-one",
-    workspace_id: "workspace-one",
-    thread_id: "thread-message-one",
+    thread_id: "thread-one",
     agent_id: "researcher",
     owner: "alice",
     state: "active",
@@ -888,6 +876,7 @@ async function runApprovals(page: Page, items: unknown[], ja = false) {
     return route.fulfill({ json: { items, next_cursor: null } });
   });
   await openThread(page, ja);
+  await page.getByRole("tab", { name: ja ? /^成果物/ : /^Results/ }).click();
   await expect(
     page.getByRole("heading", { name: ja ? "Agent の作業" : "Agent work" }),
   ).toBeVisible();
@@ -918,7 +907,6 @@ const refused = (id: string, by: unknown, person = "alice") =>
     id,
     state: "denied",
     allow_always: false,
-    approver: null,
     viewer_is_approver: false,
     refused_by: by,
     decided_by: person,
@@ -1022,12 +1010,20 @@ test("a Tenant Administrator with approval.read sees a member's mode and rules, 
             key: null,
           },
           registry: [],
-          workspaces: [],
+          threads: [],
           tasks: [],
           artifacts: [],
           events: [],
           runs: [],
           conversations: [],
+          next_cursors: {
+            threads: null,
+            tasks: null,
+            runs: null,
+            artifacts: null,
+            human_requests: null,
+            conversations: null,
+          },
           human_requests: [],
           installations: [],
         },
@@ -1088,6 +1084,8 @@ test("a Tenant Administrator with approval.read sees a member's mode and rules, 
         },
       });
     }
+    if (path === "/api/tenants/alpha/org-chart")
+      return route.fulfill({ json: emptyOrgChart });
     return route.fulfill({ json: [] });
   });
   await page.goto("/trust?view=authorization");
@@ -1464,7 +1462,7 @@ test("Approval Mode and Decider availability follow the selected Node", async ({
       .click();
     await page.getByTestId("node-selector").selectOption(name);
     await page.keyboard.press("Escape");
-    // Leaving a Workspace returns to Request. Reopen the view within the SPA
+    // Leaving a Thread returns to Request. Reopen the view within the SPA
     // so its previous Node's query cache remains part of this regression.
     if (view === "approvals") {
       await page.getByRole("button", { name: "Settings", exact: true }).click();

@@ -26,6 +26,44 @@ impl Operations {
 }
 #[async_trait]
 impl ToolOperations for Operations {
+	async fn journal_query(
+		&self,
+		code: &str,
+		target_run: Option<Uuid>,
+		range: Option<(u64, u64)>,
+		key: &str,
+	) -> Result<Value> {
+		self.record("journal_query");
+		Ok(json!({"code":code,"run_id":target_run,"range":range,"key":key}))
+	}
+	async fn journal(
+		&self,
+		_: Option<Uuid>,
+		range: Option<(u64, u64)>,
+	) -> Result<Vec<aidash_domain::context::journal_export::JournalLine>> {
+		use aidash_domain::context::{ContextEvent, HistoryEntry};
+		self.record("journal");
+		Ok([
+			(1, "alpha secret".to_string()),
+			(2, "beta Needle".to_string()),
+			(3, "gamma needle".to_string()),
+			(4, "💡".repeat(10_000)),
+		]
+		.into_iter()
+		.chain((5..30).map(|seq| (seq, format!("repeated {seq}"))))
+		.filter(|(seq, _)| range.is_none_or(|(from, through)| *seq >= from && *seq <= through))
+		.map(|(seq, text)| {
+			aidash_domain::context::journal_export::JournalLine::from(&HistoryEntry::new(
+				seq,
+				ContextEvent::ModelMediaObservation {
+					text,
+					through_seq: None,
+					truncated: false,
+				},
+			))
+		})
+		.collect())
+	}
 	async fn subnode_command(&self, _: &str, _: &crate::subnodes::Command) -> Result<Value> {
 		panic!("unexpected Subnode effect")
 	}
@@ -80,7 +118,13 @@ impl ToolOperations for Operations {
 			.push((key.to_owned(), serde_json::to_value(input)?));
 		Ok(self.task.clone())
 	}
-	async fn assign(&self, _id: Uuid, _policy: &str, _reason: &str) -> Result<Value> {
+	async fn assign(
+		&self,
+		_id: Uuid,
+		_policy: &str,
+		_reason: &str,
+		_draft: Option<&aidash_domain::generation::policy::Draft>,
+	) -> Result<Value> {
 		panic!("unexpected tool effect: assign")
 	}
 	async fn delegate_with_key(
@@ -96,7 +140,7 @@ impl ToolOperations for Operations {
 			.lock()
 			.unwrap()
 			.push((key.to_owned(), json!({"node":node,"agent":agent})));
-		Ok(json!({"delivered":true}))
+		Ok(json!({"node_id":node}))
 	}
 	async fn artifact(&self, _key: &str, _input: &ArtifactInput) -> Result<Artifact> {
 		panic!("unexpected tool effect: artifact")
@@ -104,12 +148,19 @@ impl ToolOperations for Operations {
 	async fn message(&self, _key: &str, _content: &str) -> Result<()> {
 		panic!("unexpected tool effect: message")
 	}
-	async fn message_with_files(&self, key: &str, content: &str, files: &[String]) -> Result<()> {
+	async fn message_with_files(
+		&self,
+		key: &str,
+		content: &str,
+		files: &[String],
+		descriptions: &std::collections::BTreeMap<String, String>,
+	) -> Result<()> {
 		self.record("message.files");
-		self.inputs
-			.lock()
-			.unwrap()
-			.push((key.to_owned(), json!({"content":content,"files":files})));
+		let mut input = json!({"content":content,"files":files});
+		if !descriptions.is_empty() {
+			input["image_descriptions"] = json!(descriptions);
+		}
+		self.inputs.lock().unwrap().push((key.to_owned(), input));
 		Ok(())
 	}
 	async fn observation(&self, _offset: usize, _limit: usize) -> Result<Value> {
@@ -124,27 +175,32 @@ impl ToolOperations for Operations {
 	) -> Result<Value> {
 		panic!("unexpected tool effect: read_record_chunk")
 	}
-	async fn workspace_image(
+	async fn thread_image(
 		&self,
 		selection: &aidash_domain::media::WorkingImageSelection,
 		representation: &str,
 	) -> Result<Value> {
-		self.record("workspace.image");
+		self.record("thread.image");
 		Ok(
 			json!({"status":"completed","metadata":{"file_id":selection.file_id,"path":selection.path,"digest":selection.expected_digest,"media_type":"image/png","size":12},"representation":representation}),
 		)
 	}
-	async fn workspace_search(&self, input: Value) -> Result<Value> {
-		self.record("workspace.search");
+	async fn thread_search(&self, input: Value) -> Result<Value> {
+		self.record("thread.search");
 		self.inputs.lock().unwrap().push(("search".into(), input));
 		Ok(json!({"matches":[]}))
 	}
 	async fn memory_mutate(
 		&self,
-		_key: &str,
-		_changes: &[aidash_domain::memory::Change],
+		key: &str,
+		changes: &[aidash_domain::memory::Change],
 	) -> Result<Vec<aidash_domain::memory::Unit>> {
-		panic!("unexpected native mutation");
+		self.record("memory.mutate");
+		self.inputs
+			.lock()
+			.unwrap()
+			.push((key.into(), json!(changes)));
+		Ok(Vec::new())
 	}
 	async fn memory_recall(
 		&self,
@@ -152,7 +208,7 @@ impl ToolOperations for Operations {
 		_query: &aidash_domain::memory::RecallQuery,
 		_reflect: bool,
 	) -> Result<Value> {
-		panic!("unexpected native recall");
+		Err(Error::SemanticUnavailable)
 	}
 	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
 		self.record("human.request");
@@ -163,7 +219,7 @@ impl ToolOperations for Operations {
 		Ok(HumanRequest {
 			id: Uuid::now_v7(),
 			run_id: Uuid::nil(),
-			workspace_id: Uuid::nil(),
+			thread_id: Uuid::nil(),
 			kind: kind.into(),
 			prompt: prompt.into(),
 			response: None,
@@ -235,8 +291,238 @@ impl ToolOperations for Operations {
 				host: "api.example.test".into(),
 			},
 			value: secrecy::SecretString::from("tenant-secret-value".to_owned()),
+			attach: aidash_capability::tenant_secret::Attach::Bearer,
 		})
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn builtin_retention_records_a_fact_without_an_unreviewed_marker(mut fixture: Fixture) {
+	let node = "aidash://fixture";
+	let root = crate::test_support::agent("agent");
+	fixture.run.context.binding_snapshot = Some(Box::new(crate::test_support::resolve(
+		node,
+		&root,
+		false,
+		crate::test_support::builtin_entries(node),
+	)));
+	super::builtins()["memory_mutate"].invoke(&ToolContext { operations: &fixture.operations, run: &fixture.run }, json!({"changes":[{"operation":"add","id":Uuid::new_v4(),"content":{"text":"Recorded fact","kind":"world","learning":"fact","occurred":null,"entities":[],"evidence":[],"links":[]}}]}), "retain").await.unwrap();
+	assert_eq!(
+		fixture.operations.inputs.lock().unwrap()[0].1[0]["content"]["verification"],
+		"recorded"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn builtin_memory_failures_are_tool_data_but_explicit_provider_errors_propagate(
+	mut fixture: Fixture,
+) {
+	let node = "aidash://fixture";
+	let root = crate::test_support::agent("agent");
+	let builtin = crate::test_support::resolve(
+		node,
+		&root,
+		false,
+		crate::test_support::builtin_entries(node),
+	);
+	fixture.run.context.binding_snapshot = Some(Box::new(builtin));
+	let tool = &super::builtins()["memory_recall"];
+	let query = json!({"text":"question","time":null,"kinds":[],"max_tokens":100});
+	let result = tool
+		.invoke(
+			&ToolContext {
+				operations: &fixture.operations,
+				run: &fixture.run,
+			},
+			query.clone(),
+			"recall",
+		)
+		.await
+		.unwrap();
+	assert_eq!(result["error"]["kind"], "memory_unavailable");
+	let mut explicit_root = root;
+	explicit_root.config["bindings"] =
+		json!([crate::test_support::binding("memory", node, "native")]);
+	let mut entries = crate::test_support::builtin_entries(node);
+	entries.extend(crate::test_support::native_memory_entries());
+	fixture.run.context.binding_snapshot = Some(Box::new(crate::test_support::resolve(
+		node,
+		&explicit_root,
+		false,
+		entries,
+	)));
+	assert!(matches!(
+		tool.invoke(
+			&ToolContext {
+				operations: &fixture.operations,
+				run: &fixture.run
+			},
+			query,
+			"recall"
+		)
+		.await,
+		Err(Error::SemanticUnavailable)
+	));
+}
+
+#[rstest]
+#[tokio::test]
+async fn journal_query_forwards_the_requested_cell_and_bounded_range(fixture: Fixture) {
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let query = builtins().remove("journal_query").unwrap();
+	let result = query
+		.invoke(
+			&ctx,
+			json!({"code":"journal()","run_id":"00000000-0000-0000-0000-000000000001","journal_range":{"from_seq":4,"through_seq":9}}),
+			"cell-key",
+		)
+		.await
+		.unwrap();
+	assert_eq!(
+		result,
+		json!({"code":"journal()","run_id":"00000000-0000-0000-0000-000000000001","range":[4,9],"key":"cell-key"})
+	);
+	assert!(
+		query
+			.invoke(
+				&ctx,
+				json!({"code":"journal()","journal_range":{"from_seq":9,"through_seq":4}}),
+				"bad"
+			)
+			.await
+			.is_err()
+	);
+	assert_eq!(
+		query.contract().behavior.effect,
+		aidash_domain::tool::ToolEffect::ReadOnly
+	);
+	assert_eq!(
+		query.contract().disclosure,
+		aidash_domain::tool::DisclosureBoundary::Local
+	);
+	assert!(!query.contract().behavior.tool_call_approval);
+}
+
+#[test]
+fn subnode_task_accepts_a_journal_range_and_rejects_malformed_ranges() {
+	let task = builtins().remove("subnode_task").unwrap();
+	let validator = jsonschema::validator_for(&task.schema).unwrap();
+	let base = json!({"subnode_id":"00000000-0000-0000-0000-000000000001","title":"Search","request":"Find evidence","journal_range":{"from_seq":1,"through_seq":4}});
+	assert!(validator.is_valid(&base));
+	let mut malformed = base.clone();
+	malformed["journal_range"] = json!({"from_seq":1});
+	assert!(!validator.is_valid(&malformed));
+}
+
+#[rstest]
+#[tokio::test]
+async fn subnode_task_rejects_a_reversed_journal_range(fixture: Fixture) {
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let task = builtins().remove("subnode_task").unwrap();
+	assert!(task.invoke(&ctx, json!({
+		"subnode_id":"00000000-0000-0000-0000-000000000001", "title":"Search", "request":"Find evidence",
+		"journal_range":{"from_seq":9,"through_seq":4}
+	}), "reversed").await.is_err());
+}
+
+#[test]
+fn journal_tool_selection_uses_the_deployment_runner_configuration() {
+	assert_eq!(
+		crate::registry::system::journal_tools(true),
+		&["journal_query"]
+	);
+	assert_eq!(
+		crate::registry::system::journal_tools(false),
+		&["journal_search", "journal_read"]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn journal_fallback_searches_and_reads_only_the_requested_range(fixture: Fixture) {
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let search = builtins().remove("journal_search").unwrap();
+	let result = search
+		.invoke(
+			&ctx,
+			json!({"query":"NEEDLE","from_seq":2,"through_seq":2}),
+			"",
+		)
+		.await
+		.unwrap();
+	assert_eq!(result["results"].as_array().unwrap().len(), 1);
+	assert_eq!(result["results"][0]["seq"], 2);
+	assert!(
+		result["results"][0]["snippet"]
+			.as_str()
+			.unwrap()
+			.contains("Needle")
+	);
+	let read = builtins().remove("journal_read").unwrap();
+	let page = read
+		.invoke(
+			&ctx,
+			json!({"from_seq":2,"through_seq":2,"max_chars":12}),
+			"",
+		)
+		.await
+		.unwrap();
+	let next = page["next_offset"].as_u64().unwrap();
+	let rest = read
+		.invoke(
+			&ctx,
+			json!({"from_seq":2,"through_seq":2,"offset":next}),
+			"",
+		)
+		.await
+		.unwrap();
+	let text = format!(
+		"{}{}",
+		page["text"].as_str().unwrap(),
+		rest["text"].as_str().unwrap()
+	);
+	let line: Value = serde_json::from_str(text.trim()).unwrap();
+	assert_eq!(line["seq"], 2);
+	assert_eq!(line["text"], "beta Needle");
+	let bounded = read
+		.invoke(&ctx, json!({"from_seq":4,"through_seq":4}), "")
+		.await
+		.unwrap();
+	assert!(bounded["text"].as_str().unwrap().len() <= 16_000);
+	assert!(bounded["next_offset"].is_u64());
+	let first = search
+		.invoke(&ctx, json!({"query":"repeated"}), "")
+		.await
+		.unwrap();
+	assert_eq!(first["results"].as_array().unwrap().len(), 20);
+	assert_eq!(first["next_cursor"], "20");
+	let second = search
+		.invoke(
+			&ctx,
+			json!({"query":"repeated","cursor":first["next_cursor"]}),
+			"",
+		)
+		.await
+		.unwrap();
+	assert_eq!(second["results"].as_array().unwrap().len(), 5);
+	assert_eq!(second["results"][0]["seq"], 25);
+	assert!(second["next_cursor"].is_null());
+	assert!(
+		read.invoke(&ctx, json!({"from_seq":3,"through_seq":2}), "")
+			.await
+			.is_err()
+	);
 }
 #[async_trait]
 impl ToolTransport for Operations {
@@ -267,13 +553,13 @@ struct Fixture {
 fn fixture() -> Fixture {
 	let now = "2026-10-02T00:00:00Z".parse().unwrap();
 	let token = Uuid::new_v4();
-	let workspace = Uuid::new_v4();
+	let thread = Uuid::new_v4();
 	let task = Uuid::new_v4();
 	let run = Run {
 		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: Uuid::new_v4(),
 		task_id: task,
-		workspace_id: workspace,
+		thread_id: thread,
 		home_node: "aidash://fixture".into(),
 		agent_id: "agent".into(),
 		agent_version: "1.0.0".into(),
@@ -296,7 +582,7 @@ fn fixture() -> Fixture {
 
 	let task = Task {
 		id: Uuid::new_v4(),
-		workspace_id: workspace,
+		thread_id: thread,
 		title: "Child".into(),
 		description: "Child task".into(),
 		status: TaskStatus::Open,
@@ -305,6 +591,7 @@ fn fixture() -> Fixture {
 		created_by: "fixture".into(),
 		dependencies: vec![],
 		parent_id: Some(run.task_id),
+		started_by_duty: None,
 		revision: 0,
 		created_at: now,
 	};
@@ -333,7 +620,7 @@ fn plugin(config: ToolConfig, schema: Value) -> Plugin {
 
 #[rstest]
 #[tokio::test]
-async fn workspace_read_selects_an_image_by_its_exact_file_version(fixture: Fixture) {
+async fn thread_read_selects_an_image_by_its_exact_file_version(fixture: Fixture) {
 	let tool = builtins().remove("workspace_read").unwrap();
 	let input = json!({"kind":"file","id":Uuid::from_u128(10),"area_id":Uuid::from_u128(9),"generation":3,"path":"chart.png","expected_digest":"file-digest","representation":"model_input"});
 	let result = tool
@@ -354,15 +641,90 @@ async fn workspace_read_selects_an_image_by_its_exact_file_version(fixture: Fixt
 			.model_media_selection(&input, &result),
 		Some(aidash_domain::media::ModelMedia::WorkingImage(_))
 	));
-	assert_eq!(
-		*fixture.operations.calls.lock().unwrap(),
-		["workspace.image"]
-	);
+	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["thread.image"]);
+}
+
+/// The four Runs of #1165 browsed with `kind=file` and left out the fields of a thread_search
+/// match. Each is a Rejected Call that says how to use `kind=file`, and nothing is read.
+#[rstest]
+#[case::no_digest(json!({"kind":"file","id":Uuid::from_u128(10),"path":"/","area_id":Uuid::from_u128(10),"generation":1}))]
+#[case::no_area(json!({"kind":"file","id":Uuid::from_u128(10),"path":"/","thread_id":Uuid::from_u128(10),"generation":1}))]
+#[case::document_id(json!({"kind":"file","id":"DOC-N3-814-39","path":"DOC-N3-814-39","area_id":Uuid::from_u128(9),"generation":1}))]
+#[tokio::test]
+async fn thread_read_of_a_file_without_its_match_fields_is_a_rejected_call(
+	fixture: Fixture,
+	#[case] input: Value,
+) {
+	// Act
+	let result = builtins()["thread_read"]
+		.invoke(
+			&ToolContext {
+				operations: &fixture.operations,
+				run: &fixture.run,
+			},
+			input,
+			"key",
+		)
+		.await;
+	// Assert
+	let Err(Error::Invalid(message)) = result else {
+		panic!("expected a Rejected Call, got {result:?}");
+	};
+	assert_eq!(message, super::FILE_SELECTION_HINT);
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+}
+
+/// A File id that is not a UUID is a Rejected Call that names the problem, not a failure of
+/// the Run.
+#[rstest]
+#[tokio::test]
+async fn thread_read_of_a_file_with_a_malformed_id_is_a_rejected_call(fixture: Fixture) {
+	// Act
+	let result = builtins()["thread_read"]
+		.invoke(
+			&ToolContext {
+				operations: &fixture.operations,
+				run: &fixture.run,
+			},
+			json!({"kind":"file","id":"DOC-N3-814-39","area_id":Uuid::from_u128(9),"generation":1,"path":"a.png","expected_digest":"digest"}),
+			"key",
+		)
+		.await;
+	// Assert
+	let Err(Error::Invalid(message)) = result else {
+		panic!("expected a Rejected Call, got {result:?}");
+	};
+	assert!(message.starts_with("invalid arguments: "), "{message}");
+	assert!(message.ends_with(super::FILE_SELECTION_HINT), "{message}");
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+}
+
+/// A schema mismatch names the field and what the schema expects, never the value.
+#[rstest]
+#[case::null(json!({"kind":"file","id":null}), "invalid arguments: /id: expected string, got null")]
+#[case::missing(json!({"id":"secret-value"}), "invalid arguments: /: missing required property \"kind\"")]
+#[case::unexpected(json!({"kind":"thread","id":"x","extra":"secret-value"}), "invalid arguments: /: unexpected properties extra")]
+#[case::wrong_type(json!({"kind":"thread","id":"x","offset":"secret-value"}), "invalid arguments: /offset: expected integer, got string")]
+fn schema_mismatch_names_the_field_without_its_value(#[case] input: Value, #[case] expected: &str) {
+	// Act
+	let result = super::check_call_arguments(&builtins()["thread_read"].schema, &input);
+	// Assert
+	let Err(Error::Invalid(message)) = result else {
+		panic!("expected a Rejected Call, got {result:?}");
+	};
+	assert_eq!(message, expected);
+	assert!(!message.contains("secret-value"));
+}
+
+/// A schema that does not compile is left to the tool's own check.
+#[rstest]
+fn an_uncompilable_schema_does_not_reject_a_call() {
+	assert!(super::check_call_arguments(&json!({"type":"no-such-type"}), &json!({})).is_ok());
 }
 
 #[rstest]
 #[tokio::test]
-async fn workspace_search_accepts_only_one_current_image_or_text_query(fixture: Fixture) {
+async fn thread_search_accepts_only_one_current_image_or_text_query(fixture: Fixture) {
 	let tool = builtins().remove("workspace_search").unwrap();
 	let image = json!({"area_id":Uuid::from_u128(9),"generation":3,"file_id":Uuid::from_u128(10),"path":"chart.png","expected_digest":"file-digest"});
 	let ctx = ToolContext {
@@ -372,18 +734,12 @@ async fn workspace_search_accepts_only_one_current_image_or_text_query(fixture: 
 	tool.invoke(&ctx, json!({"image":image}), "key")
 		.await
 		.unwrap();
-	assert_eq!(
-		*fixture.operations.calls.lock().unwrap(),
-		["workspace.search"]
-	);
+	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["thread.search"]);
 	let denied = tool
 		.invoke(&ctx, json!({"query":"text", "image":image}), "key")
 		.await;
 	assert!(matches!(denied, Err(Error::Invalid(_))));
-	assert_eq!(
-		*fixture.operations.calls.lock().unwrap(),
-		["workspace.search"]
-	);
+	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["thread.search"]);
 	let mut foreign = image;
 	foreign["run_id"] = json!(Uuid::from_u128(999));
 	assert!(
@@ -396,13 +752,82 @@ async fn workspace_search_accepts_only_one_current_image_or_text_query(fixture: 
 		.unwrap();
 	assert_eq!(
 		*fixture.operations.calls.lock().unwrap(),
-		["workspace.search", "workspace.search"]
+		["thread.search", "thread.search"]
 	);
 }
 
 #[rstest]
 #[tokio::test]
-async fn workspace_message_passes_paths_to_the_snapshot_operation_and_enforces_count(
+async fn thread_search_accepts_the_selection_of_a_thread_attachment(fixture: Fixture) {
+	// Arrange
+	let tool = builtins().remove("workspace_search").unwrap();
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let selection = json!({"attachment_id":Uuid::from_u128(7),"message_id":Uuid::from_u128(8),"expected_digest":"d","wav":false});
+	let mixed = json!({"attachment_id":Uuid::from_u128(7),"message_id":Uuid::from_u128(8),"expected_digest":"d","path":"x.png"});
+
+	// Act
+	let accepted = tool.invoke(&ctx, json!({"image":selection}), "key").await;
+	let refused = tool.invoke(&ctx, json!({"image":mixed}), "key").await;
+
+	// Assert
+	assert!(accepted.is_ok());
+	assert!(matches!(refused, Err(Error::Invalid(_))));
+	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["thread.search"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn thread_message_passes_image_descriptions_for_its_own_files(fixture: Fixture) {
+	// Arrange
+	let tool = builtins().remove("workspace_message").unwrap();
+	let context = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+
+	// Act
+	let sent = tool
+		.invoke(
+			&context,
+			json!({"content":"sharing", "files":["chart.png"], "image_descriptions":{"chart.png":"Sales by month"}}),
+			"call-1",
+		)
+		.await;
+	let stray = tool
+		.invoke(
+			&context,
+			json!({"content":"sharing", "files":["chart.png"], "image_descriptions":{"other.png":"Sales"}}),
+			"call-2",
+		)
+		.await;
+	let blank = tool
+		.invoke(
+			&context,
+			json!({"content":"sharing", "files":["chart.png"], "image_descriptions":{"chart.png":"  "}}),
+			"call-3",
+		)
+		.await;
+
+	// Assert
+	assert!(sent.is_ok());
+	assert_eq!(
+		fixture.operations.inputs.lock().unwrap()[0].1["image_descriptions"],
+		json!({"chart.png":"Sales by month"})
+	);
+	assert!(stray.is_err());
+	assert!(blank.is_err());
+	assert_eq!(
+		fixture.operations.calls.lock().unwrap().as_slice(),
+		&["message.files"]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn thread_message_passes_paths_to_the_snapshot_operation_and_enforces_count(
 	fixture: Fixture,
 ) {
 	let tool = builtins().remove("workspace_message").unwrap();
@@ -556,7 +981,7 @@ async fn agent_delegation_retains_parent_and_durable_operation_keys(fixture: Fix
 	);
 	assert_eq!(
 		output,
-		json!({"task":fixture.operations.task,"delegation":{"delivered":true}})
+		json!({"task":fixture.operations.task,"delegation":{"node_id":"aidash://remote"}})
 	);
 }
 #[rstest]

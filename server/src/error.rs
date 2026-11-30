@@ -14,6 +14,28 @@ fn tenant_creation_message(refusal: &CreationRefusal) -> &'static str {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// A known Credential or its issuing identity is no longer usable.
+#[derive(Debug, Clone, Copy)]
+pub enum CredentialReason {
+	Expired,
+	Revoked,
+	ParentEnded,
+	MappingDisabled,
+	IdentityDisabled,
+}
+
+impl CredentialReason {
+	fn as_str(self) -> &'static str {
+		match self {
+			Self::Expired => "expired",
+			Self::Revoked => "revoked",
+			Self::ParentEnded => "parent_ended",
+			Self::MappingDisabled => "mapping_disabled",
+			Self::IdentityDisabled => "identity_disabled",
+		}
+	}
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
 	#[error("{}", .0.code())]
@@ -22,8 +44,18 @@ pub enum Error {
 	Framework(#[from] FrameworkError),
 	#[error("{0}")]
 	Invalid(String),
+	#[error("PROJECTION_RETIRED: {0}")]
+	ProjectionRetired(String),
 	#[error("{0}")]
 	Conflict(String),
+	#[error("QUEUE_LIMIT")]
+	QueueLimit,
+	/// Someone else decided the approval first (ADR 0135); 409 naming who and how.
+	#[error("APPROVAL_ALREADY_DECIDED")]
+	ApprovalDecided {
+		decided_by: String,
+		outcome: aidash_domain::capabilities::approvals::DecidedOutcome,
+	},
 	#[error("{0}")]
 	NotFound(String),
 	/// Federation with other Deployments is off or has no key (503).
@@ -34,8 +66,12 @@ pub enum Error {
 	Unprocessable(String),
 	#[error("unauthorized")]
 	Unauthorized,
+	#[error("unauthorized")]
+	CredentialUnauthorized(CredentialReason),
 	#[error("forbidden")]
 	Forbidden,
+	#[error("forbidden")]
+	CredentialForbidden(CredentialReason),
 	/// A tool call the Run's authority refused; the API answers it like [`Error::Forbidden`].
 	#[error("forbidden")]
 	AuthorityRefused(Box<aidash_domain::tool::AuthorityRefusal>),
@@ -62,6 +98,8 @@ pub enum Error {
 	NodeLimitReached,
 	#[error("external identity status is unavailable")]
 	IdentityStatusUnavailable,
+	#[error("account suspended")]
+	AccountSuspended { epoch: u64 },
 	#[error("OAuth Client secret storage is unavailable")]
 	OAuthClientSecretsUnavailable,
 	#[error("verified model media route unavailable for {model}{}", aidash_application::route_refusal::CandidateRefusals(.candidates))]
@@ -79,6 +117,10 @@ pub enum Error {
 	StaleInference,
 	#[error("semantic backend unavailable or invalid; inspect index status and retry")]
 	SemanticUnavailable,
+	#[error("native memory is closed until its last write is reconciled; it reopens by itself")]
+	MemoryClosed,
+	#[error("{message}")]
+	BudgetExhausted { stop: bool, message: String },
 	#[error("{0}")]
 	RemoteSemantic(crate::semantic::remote::Failure),
 	#[error("{0}")]
@@ -132,17 +174,25 @@ impl Error {
 		let run_message_pending = self.has_database_code("A3301");
 		let (status, message) = match &self {
 			Self::Invalid(s) => (StatusCode::BAD_REQUEST, s.clone()),
+			Self::ProjectionRetired(_) => (StatusCode::CONFLICT, self.to_string()),
 			Self::Conflict(s) => {
 				tracing::debug!(reason = s, "request conflicts with current state");
 				(StatusCode::CONFLICT, s.clone())
 			}
+			Self::QueueLimit | Self::ApprovalDecided { .. } => {
+				(StatusCode::CONFLICT, self.to_string())
+			}
 			Self::NotFound(s) => (StatusCode::NOT_FOUND, s.clone()),
 			Self::Unprocessable(s) => (StatusCode::UNPROCESSABLE_ENTITY, s.clone()),
-			Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".into()),
-			Self::Connection(cause) => (StatusCode::CONFLICT, cause.code().into()),
-			Self::Forbidden | Self::AuthorityRefused(_) | Self::RunHidden(_) => {
-				(StatusCode::FORBIDDEN, "forbidden".into())
+			Self::Unauthorized | Self::CredentialUnauthorized(_) => {
+				(StatusCode::UNAUTHORIZED, "unauthorized".into())
 			}
+			Self::Connection(cause) => (StatusCode::CONFLICT, cause.code().into()),
+			Self::Forbidden
+			| Self::CredentialForbidden(_)
+			| Self::AuthorityRefused(_)
+			| Self::RunHidden(_)
+			| Self::AccountSuspended { .. } => (StatusCode::FORBIDDEN, "forbidden".into()),
 			Self::ResumeBlocked(block) => (StatusCode::CONFLICT, block.to_string()),
 			Self::RemoteExecutionRefused(reason) => (StatusCode::FORBIDDEN, reason.to_string()),
 			Self::Refused(code) => (StatusCode::PAYMENT_REQUIRED, code.clone()),
@@ -165,7 +215,9 @@ impl Error {
 			Self::TransactionPending
 			| Self::ConnectionStoreUnavailable
 			| Self::SemanticUnavailable
+			| Self::MemoryClosed
 			| Self::OrchestrationUnavailable => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
+			Self::BudgetExhausted { .. } => (StatusCode::PAYMENT_REQUIRED, self.to_string()),
 			Self::RemoteSemantic(reason) => (
 				if reason.transient() || matches!(reason, crate::semantic::remote::Failure::Pending)
 				{
@@ -255,11 +307,35 @@ impl Error {
 			}
 		};
 		let mut envelope = match &self {
-			Self::NodeUnreachable { node, .. } => {
-				json!({"error": message, "code": "node_unreachable", "node": node})
+			Self::ProjectionRetired(_) => json!({"error": message, "code": "projection_retired"}),
+			Self::NodeUnreachable { node, after_effect } => {
+				json!({"error": message, "code": "node_unreachable", "node": node, "after_effect": after_effect})
 			}
+			Self::ApprovalDecided {
+				decided_by,
+				outcome,
+			} => json!({
+				"error": message,
+				"code": "approval_already_decided",
+				"decided_by": decided_by,
+				"outcome": outcome,
+			}),
 			_ => json!({"error": message}),
 		};
+		if let Self::RemoteExecutionRefused(
+			aidash_domain::federation::execution::Refusal::ReceiverRefused(reason),
+		) = &self
+		{
+			envelope = serde_json::to_value(reason).expect("execution refusal serializes");
+			envelope["error"] = json!(message);
+		}
+		match &self {
+			Self::CredentialUnauthorized(reason) | Self::CredentialForbidden(reason) => {
+				envelope["reason"] = json!(reason.as_str())
+			}
+			Self::AccountSuspended { .. } => envelope["reason"] = json!("account_suspended"),
+			_ => {}
+		}
 		if let Self::RunHidden(block) | Self::ResumeBlocked(block) = &self {
 			envelope["run_reads"] = json!(block);
 		}
@@ -267,10 +343,7 @@ impl Error {
 			.with_body(serde_json::to_vec(&envelope).expect("error envelope serializes"))
 			.with_header("Content-Type", "application/json");
 		if let Self::RemoteExecutionRefused(reason) = &self
-			&& let Some(code) = serde_json::to_value(reason)
-				.ok()
-				.and_then(|v| v.as_str().map(str::to_owned))
-			&& let Ok(value) = HeaderValue::from_str(&code)
+			&& let Ok(value) = HeaderValue::from_str(&reason.header())
 		{
 			response.headers.insert("x-aidash-execution-refusal", value);
 		}
@@ -316,9 +389,18 @@ impl Error {
 		{
 			if reason.compatible() != reason {
 				response.headers.insert("x-aidash-semantic-cause", value);
+				// Established peers read the compatible reason. An index that needs
+				// repair keeps the outage's `unavailable`; every older cause keeps
+				// the `context_budget` it has always been sent as.
 				response.headers.insert(
 					"x-aidash-semantic-reason",
-					HeaderValue::from_static("context_budget"),
+					HeaderValue::from_static(
+						if reason == crate::semantic::remote::Failure::IndexRepair {
+							"unavailable"
+						} else {
+							"context_budget"
+						},
+					),
 				);
 			} else {
 				response.headers.insert("x-aidash-semantic-reason", value);
@@ -338,6 +420,16 @@ impl Error {
 			Self::Framework(error) => error
 				.database_error()
 				.is_some_and(|error| error.code() == Some(expected)),
+			_ => false,
+		}
+	}
+
+	/// Whether this came from the database at all, temporary or not. Callers
+	/// that otherwise redact or flatten an error keep these typed (#787).
+	pub(crate) fn is_database(&self) -> bool {
+		match self {
+			Self::Database(_) => true,
+			Self::Framework(error) => error.database_error().is_some(),
 			_ => false,
 		}
 	}
@@ -369,6 +461,37 @@ impl Error {
 					error.kind(),
 					DatabaseErrorKind::Connection | DatabaseErrorKind::Timeout
 				) || error.code().is_some_and(retryable_code)
+			}),
+			_ => false,
+		}
+	}
+
+	/// Connection failures can start a hold on lease recoveries (ADR 0123).
+	/// A pool acquisition timeout alone can also occur on a healthy database.
+	pub(crate) fn is_database_unreachable(&self) -> bool {
+		fn connection_code(code: &str) -> bool {
+			code.len() == 5 && (code.starts_with("08") || code.starts_with("57P0"))
+		}
+		fn connection_error(error: &sqlx::Error) -> bool {
+			match error {
+				sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => true,
+				sqlx::Error::Database(error) => {
+					error.code().is_some_and(|code| connection_code(&code))
+				}
+				_ => false,
+			}
+		}
+		match self {
+			Self::Database(error) => connection_error(error),
+			Self::Framework(framework) => framework.database_error().is_some_and(|error| {
+				error.code().is_some_and(connection_code)
+					|| std::error::Error::source(error)
+						.or_else(|| std::error::Error::source(framework))
+						.and_then(|source| source.downcast_ref::<sqlx::Error>())
+						.map_or_else(
+							|| error.kind() == DatabaseErrorKind::Connection,
+							connection_error,
+						)
 			}),
 			_ => false,
 		}
@@ -405,12 +528,23 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Json(error) => Self::Json(error),
 			ApplicationError::Invalid(message) => Self::Invalid(message),
 			ApplicationError::Conflict(message) => Self::Conflict(message),
+			ApplicationError::QueueLimit => Self::QueueLimit,
+			ApplicationError::ApprovalDecided {
+				decided_by,
+				outcome,
+			} => Self::ApprovalDecided {
+				decided_by,
+				outcome,
+			},
 			ApplicationError::NotFound(message) => Self::NotFound(message),
 			ApplicationError::Unprocessable(message) => Self::Unprocessable(message),
 			ApplicationError::FederationDisabled => Self::FederationDisabled,
 			ApplicationError::Refused(code) => Self::Refused(code),
 			ApplicationError::Unauthorized => Self::Unauthorized,
 			ApplicationError::Forbidden => Self::Forbidden,
+			ApplicationError::IdentityDisabled => {
+				Self::CredentialForbidden(CredentialReason::IdentityDisabled)
+			}
 			ApplicationError::AuthorityRefused(refusal) => Self::AuthorityRefused(refusal),
 			ApplicationError::ResumeBlocked(block) => Self::ResumeBlocked(block),
 			ApplicationError::RunHidden(block) => Self::RunHidden(block),
@@ -444,6 +578,9 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::MediaRouteUnavailable { model, candidates } => {
 				Self::MediaRouteUnavailable { model, candidates }
 			}
+			error @ ApplicationError::DataProtectionRoute { .. } => {
+				Self::Invalid(error.to_string())
+			}
 			error @ ApplicationError::ProviderRouteUnavailable { .. } => {
 				Self::Invalid(error.to_string())
 			}
@@ -454,11 +591,14 @@ impl From<aidash_application::Error> for Error {
 			}
 			ApplicationError::ContextOverflow => Self::ContextOverflow,
 			ApplicationError::DeciderOutage => Self::DeciderOutage,
-			error @ ApplicationError::UnsupportedProjection { .. } => {
-				Self::Invalid(error.to_string())
-			}
+			ApplicationError::ProjectionRetired(reason) => Self::ProjectionRetired(reason),
 			ApplicationError::SemanticUnavailable => Self::SemanticUnavailable,
+			ApplicationError::MemoryClosed => Self::MemoryClosed,
+			ApplicationError::BudgetExhausted { stop, message } => {
+				Self::BudgetExhausted { stop, message }
+			}
 			ApplicationError::IdentityStatusUnavailable => Self::IdentityStatusUnavailable,
+			ApplicationError::AccountSuspended { epoch } => Self::AccountSuspended { epoch },
 			ApplicationError::OAuthClientSecretsUnavailable => Self::OAuthClientSecretsUnavailable,
 			ApplicationError::ProviderRejected { status, reason } => {
 				Self::ProviderRejected { status, reason }
@@ -488,10 +628,22 @@ impl From<Error> for aidash_application::Error {
 			Error::Connection(cause) => Self::Connection(cause),
 			Error::Invalid(message) => Self::Invalid(message),
 			Error::Conflict(message) => Self::Conflict(message),
+			Error::QueueLimit => Self::QueueLimit,
+			Error::ApprovalDecided {
+				decided_by,
+				outcome,
+			} => Self::ApprovalDecided {
+				decided_by,
+				outcome,
+			},
 			Error::NotFound(message) => Self::NotFound(message),
 			Error::Unprocessable(message) => Self::Unprocessable(message),
 			Error::FederationDisabled => Self::FederationDisabled,
 			Error::Forbidden => Self::Forbidden,
+			// The reason is for the HTTP caller; work refused by a credential pauses
+			// like any other refused authority (ADR 0131).
+			Error::CredentialForbidden(_) => Self::Forbidden,
+			Error::CredentialUnauthorized(_) => Self::Unauthorized,
 			// Work stopped by a Tenant Deletion pauses like any refused authority. The note
 			// names the check where it reaches the application, so every source of the error
 			// (the Tenant's policy lock, its deletion record) is covered at once.
@@ -516,11 +668,15 @@ impl From<Error> for aidash_application::Error {
 			Error::Context(reason) => Self::Context(reason),
 			Error::DeciderOutage => Self::DeciderOutage,
 			Error::ContextOverflow => Self::ContextOverflow,
+			Error::ProjectionRetired(reason) => Self::ProjectionRetired(reason),
 			Error::MediaRouteUnavailable { model, candidates } => {
 				Self::MediaRouteUnavailable { model, candidates }
 			}
 			Error::SemanticUnavailable => Self::SemanticUnavailable,
+			Error::MemoryClosed => Self::MemoryClosed,
+			Error::BudgetExhausted { stop, message } => Self::BudgetExhausted { stop, message },
 			Error::IdentityStatusUnavailable => Self::IdentityStatusUnavailable,
+			Error::AccountSuspended { epoch } => Self::AccountSuspended { epoch },
 			Error::ConnectionStoreUnavailable => Self::ConnectionStoreUnavailable,
 			Error::TransactionPending => Self::TransactionPending,
 			Error::PolicyBusy { retry_after } => Self::PolicyBusy { retry_after },

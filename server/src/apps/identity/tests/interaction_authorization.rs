@@ -1,5 +1,5 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../execution/tests/support/legacy.rs"]
+#[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::domain::{Run, qualified_agent};
@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 fn conversation() -> Value {
-	json!({"title":"Scoped conversation","goal":"Complete approved work","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"})
+	json!({"title":"Scoped conversation","request":"Complete approved work","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"})
 }
 
 #[rstest::rstest]
@@ -21,20 +21,19 @@ async fn conversation_admission_is_atomic_and_records_denials_without_orphans(
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) =
-		request(&app, &token, "POST", "/api/conversations", conversation()).await;
+	let (status, created) = common::post(&app, &token, "/api/threads", conversation()).await;
 	assert_eq!(status, 200, "{created}");
-	let workspace = created["workspace"]["id"].as_str().unwrap();
+	let thread = created["id"].as_str().unwrap();
 	let run: Run = {
-		let query_bind_1 = workspace.parse::<Uuid>().unwrap();
+		let query_bind_1 = thread.parse::<Uuid>().unwrap();
 		aidash_server::database::query_as(
 			&reinhardt::query::Query::select()
 				.expr(reinhardt::query::SimpleExpr::from(
 					reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
 				))
-				.from(reinhardt::query::Alias::new("runs"))
+				.from(reinhardt::query::Alias::new("task_executions"))
 				.and_where(SimpleExpr::CustomWithExpr(
-					"(workspace_id = ?)".to_owned(),
+					"(thread_id = ?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
 				))
 				.to_string(reinhardt::query::PostgresQueryBuilder),
@@ -44,7 +43,7 @@ async fn conversation_admission_is_atomic_and_records_denials_without_orphans(
 	}
 	.unwrap();
 	assert_eq!(created["task"]["status"], "CLAIMED");
-	assert_eq!(created["delegation"]["delivered"], true);
+	assert_eq!(created["delegation"]["task_id"], created["task"]["id"]);
 	let chain: Vec<String> = {
 		let query_bind_1 = run.id;
 		sqlx::query_scalar(
@@ -75,7 +74,7 @@ async fn conversation_admission_is_atomic_and_records_denials_without_orphans(
 		]
 	);
 	let sender: String = {
-		let query_bind_1 = run.workspace_id;
+		let query_bind_1 = run.thread_id;
 		sqlx::query_scalar(
 			&reinhardt::query::Query::select()
 				.expr(reinhardt::query::SimpleExpr::from(
@@ -83,7 +82,7 @@ async fn conversation_admission_is_atomic_and_records_denials_without_orphans(
 				))
 				.from(reinhardt::query::Alias::new("messages"))
 				.and_where(SimpleExpr::CustomWithExpr(
-					"(workspace_id = ?)".to_owned(),
+					"(thread_id = ?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
 				))
 				.to_string(reinhardt::query::PostgresQueryBuilder),
@@ -93,13 +92,12 @@ async fn conversation_admission_is_atomic_and_records_denials_without_orphans(
 	}
 	.unwrap();
 	assert_eq!(sender, "alice");
-	let before:Value=sqlx::query_scalar(&reinhardt::query::Query::select().expr(reinhardt::query::Expr::cust("JSONB_BUILD_ARRAY((SELECT COUNT(*) FROM workspaces), (SELECT COUNT(*) FROM authorization_workspaces), (SELECT COUNT(*) FROM tasks), (SELECT COUNT(*) FROM conversations), (SELECT COUNT(*) FROM runs), (SELECT COUNT(*) FROM messages), (SELECT COUNT(*) FROM events))")).to_string(reinhardt::query::PostgresQueryBuilder)).fetch_one(f.store.pool.fixture_driver()).await.unwrap();
+	let before:Value=sqlx::query_scalar(&reinhardt::query::Query::select().expr(reinhardt::query::Expr::cust("JSONB_BUILD_ARRAY((SELECT COUNT(*) FROM threads), (SELECT COUNT(*) FROM authorization_threads), (SELECT COUNT(*) FROM tasks), (SELECT COUNT(*) FROM conversations), (SELECT COUNT(*) FROM task_executions), (SELECT COUNT(*) FROM messages), (SELECT COUNT(*) FROM events))")).to_string(reinhardt::query::PostgresQueryBuilder)).fetch_one(f.store.pool.fixture_driver()).await.unwrap();
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"deny-execution","effect":"deny","subjects":{"any":true},"actions":["task.execute"],"resources":{"kinds":["task"]}}));
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&f.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
 		)
@@ -108,12 +106,12 @@ async fn conversation_admission_is_atomic_and_records_denials_without_orphans(
 		200
 	);
 	assert_eq!(
-		request(&app, &token, "POST", "/api/conversations", conversation())
+		common::post(&app, &token, "/api/threads", conversation())
 			.await
 			.0,
 		403
 	);
-	let after:Value=sqlx::query_scalar(&reinhardt::query::Query::select().expr(reinhardt::query::Expr::cust("JSONB_BUILD_ARRAY((SELECT COUNT(*) FROM workspaces), (SELECT COUNT(*) FROM authorization_workspaces), (SELECT COUNT(*) FROM tasks), (SELECT COUNT(*) FROM conversations), (SELECT COUNT(*) FROM runs), (SELECT COUNT(*) FROM messages), (SELECT COUNT(*) FROM events))")).to_string(reinhardt::query::PostgresQueryBuilder)).fetch_one(f.store.pool.fixture_driver()).await.unwrap();
+	let after:Value=sqlx::query_scalar(&reinhardt::query::Query::select().expr(reinhardt::query::Expr::cust("JSONB_BUILD_ARRAY((SELECT COUNT(*) FROM threads), (SELECT COUNT(*) FROM authorization_threads), (SELECT COUNT(*) FROM tasks), (SELECT COUNT(*) FROM conversations), (SELECT COUNT(*) FROM task_executions), (SELECT COUNT(*) FROM messages), (SELECT COUNT(*) FROM events))")).to_string(reinhardt::query::PostgresQueryBuilder)).fetch_one(f.store.pool.fixture_driver()).await.unwrap();
 	assert_eq!(
 		before, after,
 		"a late admission denial must roll back the entire conversation"
@@ -139,6 +137,61 @@ async fn conversation_admission_is_atomic_and_records_denials_without_orphans(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn a_request_opens_a_thread_whose_root_task_carries_it(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Arrange
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+
+	// Act: a person asks an Agent for something (#1008, ADR 0140).
+	let (status, opened) = common::post(&app, &token, "/api/threads", conversation()).await;
+
+	// Assert: the Thread has no goal of its own; its Root Task carries the
+	// request, and the request is the Thread's first message.
+	assert_eq!(status, 200, "{opened}");
+	let thread = opened["id"].as_str().unwrap();
+	assert_eq!(opened["title"], "Scoped conversation");
+	assert!(opened.get("goal").is_none(), "{opened}");
+	assert_eq!(opened["task"]["thread_id"], thread);
+	assert_eq!(opened["task"]["description"], "Complete approved work");
+	assert!(opened["task"]["parent_id"].is_null(), "{opened}");
+	assert_eq!(opened["conversation"]["thread_id"], thread);
+	assert_eq!(opened["delegation"]["task_id"], opened["task"]["id"]);
+	let (status, snapshot) = common::get(&app, &token, &format!("/api/threads/{thread}")).await;
+	assert_eq!(status, 200, "{snapshot}");
+	let tasks = snapshot["tasks"].as_array().unwrap();
+	assert_eq!(tasks.len(), 1, "{snapshot}");
+	assert_eq!(tasks[0]["id"], opened["task"]["id"]);
+	assert!(
+		snapshot["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|message| message["content"] == "Complete approved work"),
+		"{snapshot}"
+	);
+	// Without a target the Thread opens empty.
+	let (status, empty) = common::post(
+		&app,
+		&token,
+		"/api/threads",
+		json!({"title":"Just a Thread"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{empty}");
+	assert!(
+		empty["task"].is_null() && empty["conversation"].is_null(),
+		"{empty}"
+	);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_attribution(
 	#[future(awt)]
 	#[from(common::native_application)]
@@ -148,24 +201,19 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (mut policy, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) =
-		request(&app, &token, "POST", "/api/conversations", conversation()).await;
+	let (status, created) = common::post(&app, &token, "/api/threads", conversation()).await;
 	assert_eq!(status, 200);
-	let workspace = created["workspace"]["id"]
-		.as_str()
-		.unwrap()
-		.parse::<Uuid>()
-		.unwrap();
+	let thread = created["id"].as_str().unwrap().parse::<Uuid>().unwrap();
 	let run: Run = {
-		let query_bind_1 = workspace;
+		let query_bind_1 = thread;
 		aidash_server::database::query_as(
 			&reinhardt::query::Query::select()
 				.expr(reinhardt::query::SimpleExpr::from(
 					reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
 				))
-				.from(reinhardt::query::Alias::new("runs"))
+				.from(reinhardt::query::Alias::new("task_executions"))
 				.and_where(SimpleExpr::CustomWithExpr(
-					"(workspace_id = ?)".to_owned(),
+					"(thread_id = ?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
 				))
 				.to_string(reinhardt::query::PostgresQueryBuilder),
@@ -189,10 +237,9 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	other["tenant"] = json!("other");
 	common::tenant_root(&f, "other").await;
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&f.config.api_token,
-			"POST",
 			"/api/authorization/other",
 			json!({"expected_revision":0,"bundle":other})
 		)
@@ -204,7 +251,7 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	let foreign = credential["token"].as_str().unwrap();
 	for (path, body) in [
 		(
-			format!("/api/runs/{}/message", run.id),
+			format!("/api/executions/{}/message", run.id),
 			json!({"content":"foreign message"}),
 		),
 		(
@@ -216,14 +263,13 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 			json!({"revision":1,"reason":"foreign"}),
 		),
 	] {
-		assert_eq!(request(&app, foreign, "POST", &path, body).await.0, 403);
+		assert_eq!(common::post(&app, foreign, &path, body).await.0, 403);
 	}
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&token,
-			"POST",
-			&format!("/api/runs/{}/message", Uuid::new_v4()),
+			&format!("/api/executions/{}/message", Uuid::new_v4()),
 			json!({"content":"hidden run"})
 		)
 		.await
@@ -237,11 +283,10 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 		let token = token.clone();
 		let run_id = run.id;
 		concurrent.spawn(async move {
-			request(
+			common::post(
 				&app,
 				&token,
-				"POST",
-				&format!("/api/runs/{run_id}/message"),
+				&format!("/api/executions/{run_id}/message"),
 				json!({"content":format!("parallel scoped message {index}"),"idempotency_key":Uuid::new_v4()}),
 			)
 			.await
@@ -259,11 +304,10 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	assert_eq!(statuses, vec![200; 16]);
 	let replay_key = Uuid::new_v4();
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&token,
-			"POST",
-			&format!("/api/runs/{}/message", run.id),
+			&format!("/api/executions/{}/message", run.id),
 			json!({"content":"authorized message","idempotency_key":replay_key})
 		)
 		.await
@@ -271,11 +315,10 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 		200
 	);
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&token,
-			"POST",
-			&format!("/api/runs/{}/message", run.id),
+			&format!("/api/executions/{}/message", run.id),
 			json!({"content":"authorized message","idempotency_key":replay_key})
 		)
 		.await
@@ -284,11 +327,10 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 		"an authorized exact key replay uses the existing ledger row"
 	);
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&token,
-			"POST",
-			&format!("/api/runs/{}/message", run.id),
+			&format!("/api/executions/{}/message", run.id),
 			json!({"content":"changed content","idempotency_key":replay_key})
 		)
 		.await
@@ -296,7 +338,7 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 		409
 	);
 	let sender: String = {
-		let query_bind_1 = workspace;
+		let query_bind_1 = thread;
 		sqlx::query_scalar(
 			&reinhardt::query::Query::select()
 				.expr(reinhardt::query::SimpleExpr::from(
@@ -304,7 +346,7 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 				))
 				.from(reinhardt::query::Alias::new("messages"))
 				.and_where(SimpleExpr::CustomWithExpr(
-					"(workspace_id = ? AND content = 'authorized message')".to_owned(),
+					"(thread_id = ? AND content = 'authorized message')".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
 				))
 				.to_string(reinhardt::query::PostgresQueryBuilder),
@@ -314,10 +356,9 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	}
 	.unwrap();
 	assert_eq!(sender, "alice");
-	let (status, answer) = request(
+	let (status, answer) = common::post(
 		&app,
 		&token,
-		"POST",
 		&format!("/api/human-requests/{}/answer", human.id),
 		json!({"approved":false}),
 	)
@@ -325,10 +366,9 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	assert_eq!(status, 200);
 	assert_eq!(answer["answered_by"], "alice");
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&token,
-			"POST",
 			&format!("/api/human-requests/{}/answer", human.id),
 			json!({"approved":false})
 		)
@@ -337,10 +377,9 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 		200
 	);
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&token,
-			"POST",
 			&format!("/api/human-requests/{}/answer", human.id),
 			json!({"approved":true})
 		)
@@ -349,13 +388,13 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 		409
 	);
 	let answered: i64 = {
-		let query_bind_1 = workspace;
+		let query_bind_1 = thread;
 		sqlx::query_scalar(
 			&reinhardt::query::Query::select()
 				.expr(reinhardt::query::Expr::cust("COUNT(*)"))
 				.from(reinhardt::query::Alias::new("events"))
 				.and_where(SimpleExpr::CustomWithExpr(
-					"(workspace_id = ? AND kind = 'human.answered')".to_owned(),
+					"(thread_id = ? AND kind = 'human.answered')".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
 				))
 				.to_string(reinhardt::query::PostgresQueryBuilder),
@@ -378,10 +417,9 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 		.unwrap();
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"deny-interaction","effect":"deny","subjects":{"ids":["alice"]},"actions":["human.answer","run.message","task.abandon"],"resources":{"kinds":["*"]}}));
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&f.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
 		)
@@ -390,10 +428,9 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 		200
 	);
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&token,
-			"POST",
 			&format!("/api/human-requests/{}/answer", second.id),
 			json!({"text":"forbidden answer"})
 		)
@@ -402,11 +439,10 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 		403
 	);
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&token,
-			"POST",
-			&format!("/api/runs/{}/message", run.id),
+			&format!("/api/executions/{}/message", run.id),
 			json!({"content":"forbidden message"})
 		)
 		.await
@@ -433,13 +469,13 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	.unwrap();
 	assert!(response.is_none());
 	let count: i64 = {
-		let query_bind_1 = workspace;
+		let query_bind_1 = thread;
 		sqlx::query_scalar(
 			&reinhardt::query::Query::select()
 				.expr(reinhardt::query::Expr::cust("COUNT(*)"))
 				.from(reinhardt::query::Alias::new("messages"))
 				.and_where(SimpleExpr::CustomWithExpr(
-					"(workspace_id = ? AND content = 'forbidden message')".to_owned(),
+					"(thread_id = ? AND content = 'forbidden message')".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
 				))
 				.to_string(reinhardt::query::PostgresQueryBuilder),
@@ -451,10 +487,9 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	assert_eq!(count, 0);
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"deny-interaction-read","effect":"deny","subjects":{"any":true},"actions":["human.read","conversation.read"],"resources":{"kinds":["*"]}}));
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&f.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":2,"bundle":policy})
 		)
@@ -464,25 +499,19 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	);
 	// A journal can contain copied human prompts. Denying the source also hides
 	// that run's aggregate data instead of exposing it through its context.
-	{ let query_bind_1 = run.id; let query_bind_2 = common::pending(aidash_server::domain::RunState::Waiting(Box::new(aidash_server::domain::WaitingState::Human { request_id: human.id, answer_by: None, resume: aidash_server::domain::ResumeState::Thinking(Default::default()) }))); let query_bind_3 = common::context(json!({"history":[{"seq":1,"event":{"kind":"human","request":"private approval prompt","request_kind":"APPROVAL","response":null}}],"journal":{"head":1,"imported_through":0,"inferred_through":0}})); sqlx::query(&reinhardt::query::Query::update().table(reinhardt::query::Alias::new("runs")).value_expr(reinhardt::query::Alias::new("phase"), reinhardt::query::Expr::cust("'WAITING'")).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_2.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("context"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into()])).and_where(SimpleExpr::CustomWithExpr("(id = ?)".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(reinhardt::query::PostgresQueryBuilder)).execute(f.store.pool.fixture_driver()).await }.unwrap();
+	{ let query_bind_1 = run.id; let query_bind_2 = common::pending(aidash_server::domain::RunState::Waiting(Box::new(aidash_server::domain::WaitingState::Human { request_id: human.id, answer_by: None, resume: aidash_server::domain::ResumeState::Thinking(Default::default()) }))); let query_bind_3 = common::context(json!({"history":[{"seq":1,"event":{"kind":"human","request":"private approval prompt","request_kind":"APPROVAL","response":null}}],"journal":{"head":1,"imported_through":0,"inferred_through":0}})); sqlx::query(&reinhardt::query::Query::update().table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("phase"), reinhardt::query::Expr::cust("'WAITING'")).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_2.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("context"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into()])).and_where(SimpleExpr::CustomWithExpr("(id = ?)".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(reinhardt::query::PostgresQueryBuilder)).execute(f.store.pool.fixture_driver()).await }.unwrap();
 	assert_eq!(
-		request(
-			&app,
-			&token,
-			"GET",
-			&format!("/api/runs/{}", run.id),
-			Value::Null
-		)
-		.await
-		.0,
+		common::get(&app, &token, &format!("/api/executions/{}", run.id))
+			.await
+			.0,
 		403
 	);
 	for path in [
 		"/api/state".to_owned(),
-		format!("/api/events?workspace_id={workspace}"),
-		format!("/api/workspaces/{workspace}"),
+		format!("/api/events?thread_id={thread}"),
+		format!("/api/threads/{thread}"),
 	] {
-		let (status, value) = request(&app, &token, "GET", &path, Value::Null).await;
+		let (status, value) = common::get(&app, &token, &path).await;
 		assert_eq!(status, 200);
 		assert!(
 			!value.to_string().contains("private approval prompt"),
@@ -524,10 +553,9 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 		.await
 		.unwrap();
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&token,
-			"POST",
 			&format!("/api/tasks/{}/abandon", task.id),
 			json!({"revision":failed.revision,"reason":"stop failed child"})
 		)
@@ -537,10 +565,9 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	);
 	policy["policies"].as_array_mut().unwrap().truncate(1);
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&f.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":3,"bundle":policy})
 		)
@@ -548,10 +575,9 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 		.0,
 		200
 	);
-	let (status, abandoned) = request(
+	let (status, abandoned) = common::post(
 		&app,
 		&token,
-		"POST",
 		&format!("/api/tasks/{}/abandon", task.id),
 		json!({"revision":failed.revision,"reason":"stop failed child"}),
 	)
@@ -559,13 +585,13 @@ async fn human_interactions_enforce_tenant_actions_read_visibility_and_actor_att
 	assert_eq!(status, 200);
 	assert_eq!(abandoned["status"], "ABANDONED");
 	let actor: String = {
-		let query_bind_1 = workspace;
+		let query_bind_1 = thread;
 		sqlx::query_scalar(
 			&reinhardt::query::Query::select()
 				.expr(reinhardt::query::Expr::cust("data ->> 'actor'"))
 				.from(reinhardt::query::Alias::new("events"))
 				.and_where(SimpleExpr::CustomWithExpr(
-					"(workspace_id = ? AND kind = 'task.abandoned')".to_owned(),
+					"(thread_id = ? AND kind = 'task.abandoned')".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
 				))
 				.to_string(reinhardt::query::PostgresQueryBuilder),
@@ -590,33 +616,25 @@ async fn cluster_conversations_recheck_approval_at_worker_boundaries(
 	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	let cluster = json!({"id":"cluster","version":"1.0.0","kind":"cluster","name":{"en":"cluster"},"description":{"en":"fixture"},"schema":{},"config":{"coordinator":{"id":"research","version":"1.0.0"}}});
 	assert_eq!(
-		request(&app, &token, "POST", "/api/registry", cluster)
-			.await
-			.0,
+		common::post(&app, &token, "/api/registry", cluster).await.0,
 		200
 	);
 	let mut input = conversation();
 	input["target"]["id"] = json!("cluster");
 	input["target_kind"] = json!("cluster");
 	assert_eq!(
-		request(&app, &token, "POST", "/api/conversations", input.clone())
+		common::post(&app, &token, "/api/threads", input.clone())
 			.await
 			.0,
 		403
 	);
 	assert_eq!(
-		request(
-			&app,
-			&token,
-			"POST",
-			"/api/authorization/acme/catalog",
-			json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"cluster","version":"1.0.0"},"expected_revision":0,"enabled":true})
-		)
+		common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"cluster","version":"1.0.0"},"expected_revision":0,"enabled":true}))
 		.await
 		.0,
 		200
 	);
-	let (status, created) = request(&app, &token, "POST", "/api/conversations", input).await;
+	let (status, created) = common::post(&app, &token, "/api/threads", input).await;
 	assert_eq!(status, 200, "{created}");
 	let task = created["task"]["id"]
 		.as_str()
@@ -624,13 +642,7 @@ async fn cluster_conversations_recheck_approval_at_worker_boundaries(
 		.parse::<Uuid>()
 		.unwrap();
 	assert_eq!(
-		request(
-			&app,
-			&token,
-			"POST",
-			"/api/authorization/acme/catalog",
-			json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"cluster","version":"1.0.0"},"expected_revision":1,"enabled":false})
-		)
+		common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"cluster","version":"1.0.0"},"expected_revision":1,"enabled":false}))
 		.await
 		.0,
 		200
@@ -669,11 +681,11 @@ use reinhardt::query::SimpleExpr;
 
 use reinhardt::query::Expr;
 
-/// A conversation creates its new Workspace, so it also creates the index the
+/// A conversation creates its new Thread, so it also creates the index the
 /// target's memory bank requires, from the memory policy's embedding (#647).
 #[rstest::rstest]
 #[tokio::test]
-async fn a_conversation_with_a_memory_target_creates_the_workspace_index(
+async fn a_conversation_with_a_memory_target_creates_the_thread_index(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -686,7 +698,7 @@ async fn a_conversation_with_a_memory_target_creates_the_workspace_index(
 	let deployment = f.config.deployment.as_str();
 	let reference = |id: &str| json!({"id":id,"version":"1.0.0"});
 	let rate = json!({"input_per_million":0,"output_per_million":0});
-	let embedding = json!({"provider":"openai","endpoint":format!("{endpoint}/v1"),"model":"fixture","model_version":"1.0.0","dimensions":3});
+	let embedding = json!({"provider":"openai_compatible","endpoint":format!("{endpoint}/v1"),"model":"fixture","model_version":"1.0.0","dimensions":3});
 	let provider = json!({"engine":"hindsight_rust","policy":{
 		"extraction":reference("model"),"derivation":reference("model"),"reflection":reference("model"),
 		"embedding":reference("e"),"reranker":reference("r"),"tokenizer":reference("t"),
@@ -707,15 +719,9 @@ async fn a_conversation_with_a_memory_target_creates_the_workspace_index(
 		("agent", "remembering", agent),
 	] {
 		let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"fixture"},"schema":{},"config":config});
-		let (status, body) = request(&app, &token, "POST", "/api/registry", entry).await;
+		let (status, body) = common::post(&app, &token, "/api/registry", entry).await;
 		assert_eq!(status, 200, "{id}: {body}");
-		let (status, body) = request(
-			&app,
-			&token,
-			"POST",
-			"/api/authorization/acme/catalog",
-			json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":reference(id),"expected_revision":0,"enabled":true}),
-		)
+		let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":reference(id),"expected_revision":0,"enabled":true}))
 		.await;
 		assert_eq!(status, 200, "{id}: {body}");
 	}
@@ -727,31 +733,23 @@ async fn a_conversation_with_a_memory_target_creates_the_workspace_index(
 		"1.0.0",
 	);
 	for id in ["e", "p"] {
-		let (status, body) = request(
-			&app,
-			&token,
-			"POST",
-			"/api/authorization/acme/catalog",
-			json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":reference(id),"expected_revision":1,"enabled":true,
-				"restriction":{"subjects":[agent_subject],"groups":[]}}),
-		)
+		let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":reference(id),"expected_revision":1,"enabled":true,
+				"restriction":{"subjects":[agent_subject],"groups":[]}}))
 		.await;
 		assert_eq!(status, 200, "{id}: {body}");
 	}
 	let mut input = conversation();
 	input["target"]["id"] = json!("remembering");
 	// Act
-	let (status, created) = request(&app, &token, "POST", "/api/conversations", input).await;
+	let (status, created) = common::post(&app, &token, "/api/threads", input).await;
 	// Assert: the agent was delegated, and the index carries the policy's embedding.
 	assert_eq!(status, 200, "{created}");
 	assert_eq!(created["task"]["status"], "CLAIMED");
-	let workspace = created["workspace"]["id"].as_str().unwrap();
-	let (status, index) = request(
+	let thread = created["id"].as_str().unwrap();
+	let (status, index) = common::get(
 		&app,
 		&token,
-		"GET",
-		&format!("/api/workspaces/{workspace}/semantic/index"),
-		Value::Null,
+		&format!("/api/threads/{thread}/semantic/index"),
 	)
 	.await;
 	assert_eq!(status, 200, "{index}");
@@ -762,9 +760,9 @@ async fn a_conversation_with_a_memory_target_creates_the_workspace_index(
 	assert_eq!(index["spec"]["enabled"], true);
 	assert_eq!(index["spec"]["auto_context"], false);
 	let event: Value = sqlx::query_scalar(
-		"SELECT data FROM events WHERE workspace_id = $1 AND kind = 'conversation.index_created'",
+		"SELECT data FROM events WHERE thread_id = $1 AND kind = 'conversation.index_created'",
 	)
-	.bind(workspace.parse::<Uuid>().unwrap())
+	.bind(thread.parse::<Uuid>().unwrap())
 	.fetch_one(f.store.pool.fixture_driver())
 	.await
 	.unwrap();

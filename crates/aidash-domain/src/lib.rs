@@ -2,12 +2,14 @@
 pub mod accounts;
 pub mod agent_plugin;
 pub mod approval_rules;
+pub mod budgets;
 pub mod catalog;
 pub mod completion;
 pub mod context;
 pub mod data_protection;
 pub mod decision;
 pub mod deployment;
+pub mod duties;
 pub mod entities;
 pub mod exposure;
 pub mod identity;
@@ -15,6 +17,7 @@ pub mod keyless;
 pub mod media;
 pub mod memory;
 pub mod model;
+pub mod model_call;
 pub mod nodes;
 pub mod oauth_connections;
 pub mod offering;
@@ -24,7 +27,6 @@ pub mod preview;
 pub mod projection;
 pub mod provider;
 pub mod provider_credentials;
-pub mod retention;
 pub mod run_input;
 pub mod run_state;
 pub mod safety_stop;
@@ -35,6 +37,7 @@ pub mod unassigned;
 pub mod semantic;
 pub mod tenancy;
 pub mod tenant_secrets;
+pub mod unconfirmed;
 
 pub use entities::*;
 
@@ -68,13 +71,15 @@ pub mod federation;
 
 pub mod configuration;
 
-pub mod workspaces;
+pub mod threads;
 
 pub mod marketplace;
 
 pub mod generation;
 
 pub mod harness_contract;
+
+pub mod standing_instructions;
 
 pub mod invocation;
 

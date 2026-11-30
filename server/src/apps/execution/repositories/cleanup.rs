@@ -10,7 +10,6 @@ use crate::apps::execution::capabilities::{
 		contracts::{Area as NativeArea, FileEntry},
 	},
 	services::{
-		python,
 		records::{self, Record as NativeRecord},
 		service, sessions, sharing, thread_lifecycle,
 	},
@@ -74,7 +73,6 @@ impl From<NativeRestore> for Restore {
 			idempotency_key: v.idempotency_key,
 			expected_revision: v.expected_revision,
 			snapshot_id: v.snapshot_id,
-			thread_id: v.thread_id,
 		}
 	}
 }
@@ -93,7 +91,6 @@ impl From<ManagedArea> for NativeManagedArea {
 	fn from(v: ManagedArea) -> Self {
 		Self {
 			area_id: v.area_id,
-			workspace_id: v.workspace_id,
 			thread_id: v.thread_id,
 			agent_id: v.agent_id,
 			owner: v.owner,
@@ -122,7 +119,6 @@ pub(crate) async fn persist(access: &mut Access, area: &NativeArea) -> NativeRes
 		let query_bind_2 = &area.state;
 		let query_bind_3 = area.generation;
 		let query_bind_4 = area.epoch;
-		let query_bind_5 = area.thread_id;
 		crate::database::native::query(
 			&Query::update()
 				.table(Alias::new("core_areas"))
@@ -145,13 +141,6 @@ pub(crate) async fn persist(access: &mut Access, area: &NativeArea) -> NativeRes
 					SimpleExpr::CustomWithExpr(
 						"(?)".to_owned(),
 						vec![Expr::value(query_bind_4.to_owned()).into()],
-					),
-				)
-				.value_expr(
-					Alias::new("thread_id"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_5.to_owned()).into()],
 					),
 				)
 				.and_where(
@@ -196,8 +185,24 @@ impl CleanupScope for Scope<'_> {
 	async fn serialize(&mut self) -> Result<()> {
 		sharing::serialize(self.access).await.map_err(Into::into)
 	}
-	async fn workspace(&mut self, id: Uuid) -> Result<Resource> {
-		self.access.workspace(id).await.map_err(Into::into)
+	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
+		self.access.thread(id).await.map_err(Into::into)
+	}
+	async fn thread_deleted(&mut self, id: Uuid) -> Result<bool> {
+		let deleted: Option<i32> = crate::database::native::query_scalar(
+			&Query::select()
+				.expr(Expr::value(1_i32))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+				.and_where(
+					Expr::col(Alias::new("tenant")).eq(Expr::value(&self.access.identity.tenant)),
+				)
+				.and_where(Expr::col(Alias::new("deleted_at")).is_not_null())
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **self.access.tx)
+		.await?;
+		Ok(deleted.is_some())
 	}
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()> {
 		self.access
@@ -205,8 +210,8 @@ impl CleanupScope for Scope<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn sources(&mut self, workspace: Uuid, constraints: &Value) -> Result<()> {
-		sessions::authorize_sources(self.access, workspace, constraints)
+	async fn sources(&mut self, thread: Uuid, constraints: &Value) -> Result<()> {
+		sessions::authorize_sources(self.access, thread, constraints)
 			.await
 			.map_err(Into::into)
 	}
@@ -227,9 +232,9 @@ impl CleanupScope for Scope<'_> {
 		.await?;
 		Ok(state.as_deref() == Some("ready"))
 	}
-	async fn message(&mut self, workspace: Uuid, id: Uuid) -> Result<()> {
+	async fn message(&mut self, thread: Uuid, id: Uuid) -> Result<()> {
 		self.access
-			.workspace_record(workspace, "message", id)
+			.thread_record(thread, "message", id)
 			.await
 			.map(|_| ())
 			.map_err(Into::into)
@@ -422,51 +427,13 @@ impl CleanupScope for Scope<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn thread_root(&mut self, area: &Area, thread: Uuid) -> Result<Option<Uuid>> {
-		let result: NativeResult<_> = async {
-			let access = &mut *self.access;
-			let root = {
-				let query_bind_1 = thread;
-				let query_bind_2 = area.workspace_id;
-				crate::database::native::query_scalar(
-					&Query::select()
-						.column(Alias::new("root_message_id"))
-						.from(Alias::new("channel_threads"))
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(
-								"workspace_id",
-							)))
-							.eq(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_2.to_owned()).into()],
-							)),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **access.tx)
-				.await?
-			};
-			Ok(root)
-		}
-		.await;
-		result.map_err(Into::into)
-	}
-	async fn occupied(&mut self, area: &Area, thread: Uuid) -> Result<Option<Uuid>> {
+	async fn occupied(&mut self, area: &Area) -> Result<Option<Uuid>> {
 		let result: NativeResult<_> = async {
 			let access = &mut *self.access;
 			let id = {
 				let query_bind_1 = &area.tenant;
 				let query_bind_2 = &area.home_node;
-				let query_bind_3 = area.workspace_id;
-				let query_bind_4 = thread;
+				let query_bind_3 = area.thread_id;
 				let query_bind_5 = &area.agent_id;
 				let query_bind_6 = &area.owner;
 				let query_bind_7 = area.id;
@@ -490,19 +457,10 @@ impl CleanupScope for Scope<'_> {
 								)),
 						)
 						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(
-								"workspace_id",
-							)))
-							.eq(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_3.to_owned()).into()],
-							)),
-						)
-						.and_where(
 							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("thread_id")))
 								.eq(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_4.to_owned()).into()],
+									vec![Expr::value(query_bind_3.to_owned()).into()],
 								)),
 						)
 						.and_where(
@@ -575,36 +533,30 @@ impl CleanupScope for Scope<'_> {
 		result.map_err(Into::into)
 	}
 	async fn cancel_runs(&mut self, area: &Area) -> Result<()> {
-		let result: NativeResult<_> = async {
-			let access = &mut *self.access;
-			{
-				let query_bind_1 = area.id;
-				crate::database::native::query(
-					&Query::update()
-						.table(Alias::new("runs"))
-						.value(Alias::new("control"), "CANCELLED")
-						.and_where(
-							Expr::col(Alias::new("id")).in_subquery(
-								Query::select()
-									.column(Alias::new("run_id"))
-									.from(Alias::new("core_runs"))
-									.and_where(
-										Expr::col(Alias::new("area_id"))
-											.eq(Expr::value(query_bind_1.to_owned())),
-									)
-									.to_owned(),
-							),
-						)
-						.and_where(Expr::col(Alias::new("phase")).is_not_in([
-							"COMPLETED",
-							"FAILED",
-							"CANCELLED",
-						]))
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(&mut **access.tx)
-				.await?
-			};
+		let result: NativeResult<()> = async {
+			let tx = &mut **self.access.tx;
+			let runs: Vec<Uuid> = crate::database::native::query_scalar(
+				&Query::update()
+					.table(Alias::new("task_executions"))
+					.value(Alias::new("control"), "CANCELLED")
+					.and_where(
+						Expr::col("id").in_subquery(
+							Query::select()
+								.column(Alias::new("run_id"))
+								.from(Alias::new("core_runs"))
+								.and_where(Expr::col("area_id").eq(Expr::value(area.id)))
+								.to_owned(),
+						),
+					)
+					.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+					.returning(["id"])
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_all(&mut *tx)
+			.await?;
+			for run in runs {
+				crate::apps::execution::models::HumanRequest::close_for_run(tx, run).await?;
+			}
 			Ok(())
 		}
 		.await;
@@ -635,7 +587,7 @@ impl CleanupScope for Scope<'_> {
 				.execute(&mut **access.tx)
 				.await?
 			};
-			// A pending Web disclosure or Tool call approval of the area ends with
+			// A pending Tool call or sampling approval of the area ends with
 			// it, recorded as closed with the reason rather than left to expire.
 			crate::database::native::query(
 				&Query::update()
@@ -646,11 +598,7 @@ impl CleanupScope for Scope<'_> {
 						Expr::cust("data || '{\"closed_reason\":\"area_cleaned\"}'::jsonb"),
 					)
 					.and_where(Expr::col(Alias::new("area_id")).eq(Expr::value(area.id)))
-					.and_where(Expr::col(Alias::new("kind")).is_in([
-						"disclosure",
-						"tool_call",
-						"sampling",
-					]))
+					.and_where(Expr::col(Alias::new("kind")).is_in(["tool_call", "sampling"]))
 					.and_where(Expr::col(Alias::new("state")).eq("pending"))
 					.to_string(PostgresQueryBuilder),
 			)
@@ -696,16 +644,6 @@ impl CleanupScope for Scope<'_> {
 		sessions::cache(self.access, key, digest, result)
 			.await
 			.map_err(Into::into)
-	}
-	async fn release_python(&mut self, area: &Area, reason: &str) -> Result<()> {
-		python::release(
-			self.store.ok_or_else(missing)?,
-			self.access,
-			&area.clone().into(),
-			reason,
-		)
-		.await
-		.map_err(Into::into)
 	}
 	async fn copy_owned(
 		&mut self,
@@ -967,13 +905,13 @@ impl ErasureScope for Erasure<'_> {
 		.await
 		.map_err(Into::into)
 	}
-	async fn reclaim_blob(&mut self, tenant: &str, digest: &str) -> Result<()> {
+	async fn reclaim_blob(&mut self, tenant: &str, digest: &str) -> Result<bool> {
 		// Each digest commits independently, so a later object-store delete
 		// cannot hold the quota row acquired for an earlier digest.
 		let mut tx = self.store.pool.begin(&MAINTENANCE).await?;
-		super::reclamation::reclaim_blob(self.store, &mut tx, tenant, digest).await?;
+		let outcome = super::reclamation::reclaim_blob(self.store, &mut tx, tenant, digest).await?;
 		tx.commit().await?;
-		Ok(())
+		Ok(outcome != super::reclamation::BlobReclamation::Busy)
 	}
 	async fn release_holds(&mut self, area: &Area) -> Result<()> {
 		let result: NativeResult<()> = async {
@@ -1091,9 +1029,9 @@ impl ErasureScope for Erasure<'_> {
 		*record = domain(row);
 		Ok(())
 	}
-	async fn event(&mut self, workspace: Uuid, kind: &str, data: Value) -> Result<()> {
+	async fn event(&mut self, thread: Uuid, kind: &str, data: Value) -> Result<()> {
 		self.store
-			.event(&mut self.tx, Some(workspace), kind, data)
+			.event(&mut self.tx, Some(thread), kind, data)
 			.await
 			.map(|_| ())
 			.map_err(Into::into)

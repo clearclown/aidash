@@ -88,42 +88,23 @@ impl BindingSnapshot {
 		definitions: &BTreeMap<&QualifiedRef, &ResolvedDefinition>,
 	) -> Result<()> {
 		self.validate_agent_plugins(config)?;
-		let root = &definitions
-			.get(&self.agent)
-			.ok_or_else(|| Error::Invalid("snapshot lacks Agent".into()))?
-			.definition;
-		let saved_replacement = root
-			.binding_normalization
-			.as_ref()
-			.and_then(|normalization| normalization.compaction_override.as_ref());
-		let mut expected_replacement = None;
-		for binding in config
-			.bindings
-			.iter()
-			.filter(|binding| binding.kind == BindingKind::Decider)
-		{
-			let definition = definitions.get(&binding.target).ok_or_else(|| {
-				Error::Invalid("snapshot lacks explicit Decider definition".into())
-			})?;
-			let decider: crate::decision::DeciderConfig =
-				serde_json::from_value(definition.definition.config.clone())?;
-			if decider.hook == crate::decision::Hook::Compaction
-				&& expected_replacement.replace(&binding.target).is_some()
-			{
-				return Err(Error::Invalid("duplicate compaction replacement".into()));
-			}
-		}
-		if saved_replacement != expected_replacement {
-			return Err(Error::Invalid(
-				"compaction replacement differs from its exact Decider hook".into(),
-			));
-		}
-
-		let normalized = definitions
+		let mut normalized = definitions
 			.get(&self.agent)
 			.ok_or_else(|| Error::Invalid("snapshot lacks Agent".into()))?
 			.definition
 			.normalized_bindings(&self.agent.registry_deployment)?;
+		if !normalized.iter().any(|binding| {
+			binding.binding.kind == BindingKind::Memory
+				&& definitions
+					.get(&binding.binding.target)
+					.is_some_and(|entry| {
+						super::memory_provider(&entry.definition.kind, &entry.definition.config)
+					})
+		}) {
+			normalized.push(super::memory_defaults::binding(
+				&self.agent.registry_deployment,
+			));
+		}
 		let overrides = NormalizedBinding::member_overrides(&normalized);
 		let mut pending = normalized
 			.into_iter()
@@ -136,6 +117,11 @@ impl BindingSnapshot {
 			let binding = &mut normalized.binding;
 			// Exposure selects request visibility only; it never changes the closure.
 			binding.exposure = None;
+			// An Agent no longer binds an External service (#738); resolution
+			// leaves such a Binding of an older version out of the closure.
+			if binding.kind == BindingKind::ExternalService {
+				continue;
+			}
 			let entry = &definitions
 				.get(&binding.target)
 				.ok_or_else(|| Error::Invalid("snapshot lacks a bound definition".into()))?
@@ -260,9 +246,6 @@ impl BindingSnapshot {
 				binding.validate()?;
 				if binding.target.registry_deployment != self.agent.registry_deployment
 					|| normalized.origin == BindingOrigin::Default
-						&& (binding.target
-							!= defaults::compaction_reference(&self.agent.registry_deployment)
-							|| config.hook != crate::decision::Hook::Compaction)
 					|| !decision_hooks.insert(config.hook)
 				{
 					return Err(Error::Invalid(
@@ -340,12 +323,18 @@ impl BindingSnapshot {
 			super::memory_provider(&binding.definition.kind, &binding.definition.config)
 		});
 		let mut seen = BTreeSet::new();
-		if self.bindings.len() != expected.len() {
+		// A Run admitted before #738 may still hold one; it grants nothing now.
+		let saved_bindings = self
+			.bindings
+			.iter()
+			.filter(|binding| binding.definition.kind != "external_service")
+			.collect::<Vec<_>>();
+		if saved_bindings.len() != expected.len() {
 			return Err(Error::Invalid(
 				"Run Bindings differ from the normalized Agent closure".into(),
 			));
 		}
-		for saved in &self.bindings {
+		for saved in saved_bindings {
 			let expected = expected.get(&saved.identity).ok_or_else(|| {
 				Error::Invalid("Run Binding is absent from the normalized Agent closure".into())
 			})?;
@@ -362,22 +351,32 @@ impl BindingSnapshot {
 				let descriptor: ToolDescriptor =
 					serde_json::from_value(definitions[&saved.identity].definition.config.clone())?;
 				let contract = descriptor.declared_contract(saved.identity.clone())?;
-				let excluded_reason = match memory_exclusion(
+				let pinned = match saved.provider_contract_digest.as_deref() {
+					Some(digest) => contract.pinned(digest)?,
+					None => None,
+				}
+				.ok_or_else(|| {
+					Error::Invalid("Tool snapshot differs from its Provider contract".into())
+				})?;
+				let mut excluded_reason = match memory_exclusion(
 					expected.origin,
 					&descriptor.operation,
 					memory_provider,
 				)? {
 					Some(reason) => Some(reason),
-					None if self.remote => remote_exclusion(expected.origin, &contract)?,
+					None if self.remote => remote_exclusion(expected.origin, &pinned)?,
 					None => None,
 				};
-				let pinned = match saved.provider_contract_digest.as_deref() {
-					Some(digest) => contract.pinned(digest)?.is_some(),
-					None => false,
-				};
+				// A Workbench test may also exclude a Schedule tool
+				// (`for_workbench_test`); excluding only takes a tool away.
+				if excluded_reason.is_none()
+					&& descriptor.provider == "core.duties@1"
+					&& saved.excluded_reason.as_deref() == Some(super::WORKBENCH_SCHEDULE_EXCLUSION)
+				{
+					excluded_reason = saved.excluded_reason.clone();
+				}
 				if saved.excluded_reason != excluded_reason
-					|| !pinned || excluded_reason.is_some()
-					&& saved.provider_implementation.is_some()
+					|| excluded_reason.is_some() && saved.provider_implementation.is_some()
 				{
 					return Err(Error::Invalid(
 						"Tool snapshot differs from its placement or Provider contract".into(),

@@ -1,7 +1,13 @@
 //! File tools share current authority, immutable content and generation-bound search cursors.
+use super::pod::{files as pod_files, save as pod_save};
 use crate::{
 	Error, Result,
-	ports::capabilities::files::{Action, FileScopePort, VerifiedFile},
+	ports::capabilities::{
+		files::{
+			Action, FileScopePort, ScratchPublisher, ScratchStager, ScratchUpload, VerifiedFile,
+		},
+		pod_operations::PodContext,
+	},
 };
 use aidash_domain::{
 	RunMetadata,
@@ -19,7 +25,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use uuid::Uuid;
-fn files(area: &Area) -> Result<Vec<FileEntry>> {
+pub(crate) fn files(area: &Area) -> Result<Vec<FileEntry>> {
 	Ok(serde_json::from_value(area.manifest.clone())?)
 }
 /// The Reference record a Reference file of the Area was taken from. A malformed
@@ -34,7 +40,7 @@ fn reference_of(file: &FileEntry) -> Option<Uuid> {
 }
 /// An Area holds a Reference file only while its record can be used: the manifest
 /// keeps the entry after a revocation, so the file tools check the record (ADR 0114).
-async fn require_usable(scope: &mut dyn FileScopePort, file: &FileEntry) -> Result<()> {
+pub(crate) async fn require_usable(scope: &mut dyn FileScopePort, file: &FileEntry) -> Result<()> {
 	let Some(id) = reference_of(file) else {
 		return Ok(());
 	};
@@ -171,22 +177,41 @@ pub async fn invoke(
 	name: &str,
 	input: Value,
 	key: &str,
-) -> Result<Envelope> {
+) -> Result<Invocation> {
 	let input = admit(scope, run, name, input).await?;
 	if name == "file_share" {
 		scope.serialize_sharing().await?;
 	}
 	let mut area = scope.for_run(run).await?;
+	// Tools on the Scratch Space reach the Run's Execution Pod (#745).
+	let scratch = aidash_domain::tool::concurrency::scratch_file_read(name, &input);
+	let pod = if scratch || POD_TOOLS.contains(&name) || name == "apply_patch" {
+		scope.pod(run).await?
+	} else {
+		None
+	};
+	if pod.is_none() && (scratch || (POD_TOOLS.contains(&name) && name != "file_remove")) {
+		return Err(Error::Conflict(
+			"RUNTIME_UNAVAILABLE: this Deployment runs no Execution Pods".into(),
+		));
+	}
 	// A running writer has not published its changes; this manifest is the last saved revision.
 	let saved_read = area.state == "running" && matches!(name, "file_read" | "file_search");
+	// Only tools that publish a Working Area revision need it free.
+	let scratch_only = scratch
+		|| (pod.is_some() && name == "apply_patch")
+		|| matches!(
+			name,
+			"file_copy" | "process_list" | "process_log" | "process_stop"
+		);
 	if !saved_read
+		&& !scratch_only
 		&& !matches!(
 			name,
 			"shell"
 				| "shell_poll"
 				| "shell_cancel"
 				| "code_interpreter"
-				| "python_install"
 				| "python_poll"
 				| "python_cancel"
 		) {
@@ -195,26 +220,376 @@ pub async fn invoke(
 	if matches!(name, "file_read" | "file_search") {
 		scope.require_current(&area, run).await?;
 	}
-	let mut result = match name {
-		"python_install" => {
-			scope
-				.execute(Action::Package, &mut area, input, key)
-				.await?
+	if let Some(pod) = pod.as_ref()
+		&& aidash_domain::tool::concurrency::pod_file_call(name, &input)
+	{
+		let prepared = prepare_pod_file(scope, run, &area, name, &input).await?;
+		return match prepared {
+			Prepared::Replay(value) => {
+				Ok(Invocation::Complete(envelope(scope, &area, key, value)?))
+			}
+			Prepared::Call(operation) => Ok(Invocation::Pod(Box::new(DeferredPodFile {
+				operation,
+				access: PodFileAccess {
+					area,
+					pod: pod.clone(),
+					policy_revision: scope.policy_revision(),
+				},
+				input,
+			}))),
+		};
+	}
+	let result = match (name, pod.as_ref()) {
+		("file_remove", _) => pod_save::remove(scope, run, &mut area, parse(input)?).await?,
+		("process_list", Some(pod)) => {
+			super::pod::processes::list(pod, &run.id.to_string()).await?
 		}
-		"code_interpreter" => scope.execute(Action::Python, &mut area, input, key).await?,
-		"outbound_get" => {
-			scope
-				.execute(Action::Outbound, &mut area, input, key)
-				.await?
+		("process_log", Some(pod)) => {
+			super::pod::processes::log(pod, &run.id.to_string(), parse(input)?).await?
 		}
-		"file_share" => scope.execute(Action::Share, &mut area, input, key).await?,
+		("process_stop", Some(pod)) => {
+			super::pod::processes::stop(pod, &run.id.to_string(), parse(input)?).await?
+		}
+		_ => legacy(scope, run, name, &mut area, legacy_input(name, input), key).await?,
+	};
+	Ok(Invocation::Complete(envelope(scope, &area, key, result)?))
+}
+/// Tools that exist only with Execution Pods (#745).
+const POD_TOOLS: &[&str] = &[
+	"file_save",
+	"file_remove",
+	"file_copy",
+	"process_list",
+	"process_log",
+	"process_stop",
+];
+/// The fields a caller left null are absent.
+fn without_nulls(mut input: Value) -> Value {
+	if let Some(object) = input.as_object_mut() {
+		object.retain(|_, value| !value.is_null());
+	}
+	input
+}
+/// A `file_read` or `file_search` call in the 1.0.1 schema, as the Working Area
+/// tools read it: the nullable fields that schema added are absent when null,
+/// and an omitted `representation` reads text.
+fn legacy_input(name: &str, input: Value) -> Value {
+	if !matches!(name, "file_read" | "file_search") {
+		return input;
+	}
+	let mut input = without_nulls(input);
+	if name == "file_read"
+		&& let Some(object) = input.as_object_mut()
+	{
+		object
+			.entry("representation")
+			.or_insert_with(|| json!("text"));
+	}
+	input
+}
+fn parse<T: serde::de::DeserializeOwned>(input: Value) -> Result<T> {
+	serde_json::from_value(without_nulls(input)).map_err(|e| Error::Invalid(e.to_string()))
+}
+fn scratch_read(input: Value) -> Result<ScratchRead> {
+	let mut input = without_nulls(input);
+	if let Some(object) = input.as_object_mut() {
+		match object
+			.remove("representation")
+			.as_ref()
+			.and_then(Value::as_str)
+		{
+			None | Some("text") => {}
+			Some(_) => {
+				return Err(Error::Invalid(
+					"a Scratch Space file is read as text; save it to the Working Area for other representations".into(),
+				));
+			}
+		}
+	}
+	parse(input)
+}
+pub(crate) enum Prepared<T> {
+	Replay(Value),
+	Call(T),
+}
+
+pub enum Invocation {
+	Complete(Envelope),
+	Pod(Box<DeferredPodFile>),
+}
+
+enum PodFile {
+	Read(ScratchRead, usize),
+	Search(ScratchSearch, crate::ports::capabilities::files::Limits),
+	Patch {
+		patch: String,
+		key: Uuid,
+		digest: String,
+		claim: Uuid,
+		apply: bool,
+	},
+	Save(pod_save::Save),
+	Copy(pod_save::Copy),
+}
+
+struct PodFileAccess {
+	pod: PodContext,
+	area: Area,
+	policy_revision: i64,
+}
+
+impl PodFileAccess {
+	async fn recheck(&self, scope: &mut dyn FileScopePort, run: &RunMetadata) -> Result<Area> {
+		if scope.policy_revision() != self.policy_revision {
+			return Err(Error::Forbidden);
+		}
+		let area = scope.for_run(run).await?;
+		let pod = scope.recheck_pod(run).await?.ok_or(Error::Forbidden)?;
+		if pod.settings != self.pod.settings
+			|| pod.credential != self.pod.credential
+			|| area.id != self.area.id
+			|| area.generation != self.area.generation
+			|| area.epoch != self.area.epoch
+		{
+			return Err(Error::Forbidden);
+		}
+		Ok(area)
+	}
+}
+
+pub struct DeferredPodFile {
+	operation: PodFile,
+	access: PodFileAccess,
+	input: Value,
+}
+
+enum PodFileResult<U> {
+	Read(Value),
+	Patch {
+		value: Value,
+		key: Uuid,
+		digest: String,
+		claim: Uuid,
+	},
+	Save(Box<pod_save::Downloaded<U>>),
+	Copy(pod_save::Copy, Value),
+}
+
+pub struct CompletedPodFile<U> {
+	result: PodFileResult<U>,
+	access: PodFileAccess,
+	input: Value,
+}
+
+async fn prepare_pod_file(
+	scope: &mut dyn FileScopePort,
+	run: &RunMetadata,
+	area: &Area,
+	name: &str,
+	input: &Value,
+) -> Result<Prepared<PodFile>> {
+	Ok(Prepared::Call(match name {
+		"file_read" => {
+			scope.authorize(area, "file.read").await?;
+			PodFile::Read(scratch_read(input.clone())?, scope.limits()?.read_bytes)
+		}
+		"file_search" => {
+			scope.authorize(area, "file.read").await?;
+			PodFile::Search(parse(input.clone())?, scope.limits()?)
+		}
+		"apply_patch" => {
+			let key: Uuid = serde_json::from_value(input["idempotency_key"].clone())
+				.map_err(|_| Error::Invalid("idempotency_key must be a UUID".into()))?;
+			let patch = input["patch"]
+				.as_str()
+				.ok_or_else(|| Error::Invalid("patch must be a string".into()))?
+				.to_owned();
+			let digest =
+				aidash_domain::registry::rules::digest(&json!(["scratch_patch", run.id, patch]));
+			require_scratch_write(scope, run, area).await?;
+			let (claim, apply) = match scope.cached(key, &digest).await? {
+				Some(value) if value.is_string() => (serde_json::from_value(value)?, false),
+				Some(value) => return Ok(Prepared::Replay(value)),
+				None => {
+					aidash_domain::capabilities::patch::parse(&patch)?;
+					// Under the request's advisory lock, reserve the principal's key.
+					// A string UUID is the pending claim; the completed result is an object.
+					let claim = Uuid::new_v4();
+					scope.cache(key, &digest, &json!(claim)).await?;
+					(claim, true)
+				}
+			};
+			PodFile::Patch {
+				patch,
+				key,
+				digest,
+				claim,
+				apply,
+			}
+		}
+		"file_save" => {
+			match pod_save::Save::prepare(scope, run, area, parse(input.clone())?).await? {
+				Prepared::Replay(value) => return Ok(Prepared::Replay(value)),
+				Prepared::Call(save) => PodFile::Save(save),
+			}
+		}
+		"file_copy" => {
+			match pod_save::Copy::prepare(scope, run, area, parse(input.clone())?).await? {
+				Prepared::Replay(value) => return Ok(Prepared::Replay(value)),
+				Prepared::Call(copy) => PodFile::Copy(copy),
+			}
+		}
+		_ => unreachable!("Scratch Space file tool"),
+	}))
+}
+
+async fn require_scratch_write(
+	scope: &mut dyn FileScopePort,
+	run: &RunMetadata,
+	area: &Area,
+) -> Result<()> {
+	scope.authorize(area, "file.write").await?;
+	if scope.current_run(area).await? != Some(run.id) {
+		return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
+	}
+	Ok(())
+}
+
+impl DeferredPodFile {
+	/// Run the Pod calls with the authority and Working Area transactions released.
+	pub async fn execute<S: ScratchStager>(
+		self,
+		run: &RunMetadata,
+		stage: &mut S,
+	) -> Result<CompletedPodFile<<S::Upload as ScratchUpload>::Sealed>> {
+		let Self {
+			operation,
+			access,
+			input,
+		} = self;
+		let pod = &access.pod;
+		let result = match operation {
+			PodFile::Read(read, bytes) => {
+				PodFileResult::Read(pod_files::read(pod, read, bytes).await?)
+			}
+			PodFile::Search(search, limits) => PodFileResult::Read(
+				tokio::time::timeout(
+					std::time::Duration::from_secs(limits.search_seconds),
+					pod_files::search(pod, search, limits.search_matches, limits.search_bytes),
+				)
+				.await
+				.map_err(|_| Error::Invalid("SEARCH_TIME_LIMIT".into()))??,
+			),
+			PodFile::Patch {
+				patch,
+				key,
+				digest,
+				claim,
+				apply,
+			} => PodFileResult::Patch {
+				value: pod_files::patch(pod, &run.id.to_string(), patch, claim, apply).await?,
+				key,
+				digest,
+				claim,
+			},
+			PodFile::Save(save) => {
+				PodFileResult::Save(Box::new(save.download(stage, &access.area, pod).await?))
+			}
+			PodFile::Copy(mut copy) => {
+				let value = copy.execute(run, pod).await?;
+				PodFileResult::Copy(copy, value)
+			}
+		};
+		Ok(CompletedPodFile {
+			result,
+			access,
+			input,
+		})
+	}
+}
+
+impl<U: Send> CompletedPodFile<U> {
+	/// Recheck the Run's authority before disclosing bytes or committing results.
+	pub async fn settle(
+		self,
+		scope: &mut dyn ScratchPublisher<Upload = U>,
+		run: &RunMetadata,
+		name: &str,
+		key: &str,
+	) -> Result<Envelope> {
+		admit(scope, run, name, self.input).await?;
+		let mut area = self.access.recheck(scope, run).await?;
+		let value = match self.result {
+			PodFileResult::Read(value) => {
+				scope.require_current(&area, run).await?;
+				scope.authorize(&area, "file.read").await?;
+				value
+			}
+			PodFileResult::Patch {
+				value,
+				key,
+				digest,
+				claim,
+			} => {
+				require_scratch_write(scope, run, &area).await?;
+				match scope.cached(key, &digest).await? {
+					Some(previous) if previous == json!(claim) => {
+						scope.complete_patch(key, &digest, claim, &value).await?;
+						value
+					}
+					Some(previous) if previous.is_object() => previous,
+					_ => return Err(Error::Conflict("PATCH_CLAIM_CHANGED".into())),
+				}
+			}
+			PodFileResult::Save(save) => {
+				available(&area.state)?;
+				save.publish(scope, run, &mut area, self.access.area.revision)
+					.await?
+			}
+			PodFileResult::Copy(copy, value) => {
+				if area.revision != self.access.area.revision {
+					return Err(Error::Conflict(
+						aidash_domain::capabilities::errors::area_revision_changed(area.revision),
+					));
+				}
+				copy.settle(scope, run, &area, value).await?
+			}
+		};
+		envelope(scope, &area, key, value)
+	}
+}
+/// The tools of the Working Area and the Runner's per-command path.
+async fn legacy(
+	scope: &mut dyn FileScopePort,
+	run: &RunMetadata,
+	name: &str,
+	area: &mut Area,
+	input: Value,
+	key: &str,
+) -> Result<Value> {
+	Ok(match name {
+		"code_interpreter" | "shell" => {
+			let kind = if name == "shell" {
+				super::pod::SHELL
+			} else {
+				super::pod::PYTHON
+			};
+			// Commands run only in the Execution Pod of the Run's Scratch Space (#745).
+			let pod = scope.pod(run).await?.ok_or_else(|| {
+				Error::Conflict("RUNTIME_UNAVAILABLE: no isolated runner configured".into())
+			})?;
+			let action = Action::PodCommand {
+				kind,
+				scratch_space_id: pod.scratch_space_id().to_owned(),
+			};
+			scope.execute(action, area, input, key).await?
+		}
+		"outbound_get" => scope.execute(Action::Outbound, area, input, key).await?,
+		"file_share" => scope.execute(Action::Share, area, input, key).await?,
 		"skill_list" | "skill_load" | "skill_read" => {
-			scope
-				.execute(Action::Skill(name), &mut area, input, key)
-				.await?
+			scope.execute(Action::Skill(name), area, input, key).await?
 		}
-		"apply_patch" => scope.execute(Action::Patch, &mut area, input, key).await?,
-		"shell" => scope.execute(Action::Shell, &mut area, input, key).await?,
+		"apply_patch" => scope.execute(Action::Patch, area, input, key).await?,
 		"shell_poll" | "shell_cancel" | "python_poll" | "python_cancel" => {
 			scope
 				.execute(
@@ -226,7 +601,7 @@ pub async fn invoke(
 						},
 						cancel: matches!(name, "shell_cancel" | "python_cancel"),
 					},
-					&mut area,
+					area,
 					input,
 					key,
 				)
@@ -235,19 +610,27 @@ pub async fn invoke(
 		"file_read" => {
 			let selection: FileRead =
 				serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
-			match (selection.workspace_id, selection.area_id) {
-				(Some(workspace), Some(target)) => {
-					area = scope.subnode_area(run, workspace, target).await?;
+			match (selection.thread_id, selection.area_id) {
+				(Some(thread), Some(target)) => {
+					*area = scope.subnode_area(run, thread, target).await?;
+					// A member's Reference set is read only inside the member's own Run,
+					// whose Agent version binds it; a copy the member made is readable (ADR 0114).
+					if files(area)?
+						.iter()
+						.any(|file| file.file_id == selection.file_id && file.is_reference_file())
+					{
+						return Err(Error::NotFound("file unavailable".into()));
+					}
 				}
 				(None, None) => {}
 				_ => {
 					return Err(Error::Invalid(
-						"workspace_id and area_id must be supplied together".into(),
+						"thread_id and area_id must be supplied together".into(),
 					));
 				}
 			}
 			if matches!(selection.representation, Representation::ModelInput) {
-				let file = files(&area)?
+				let file = files(area)?
 					.into_iter()
 					.find(|file| file.file_id == selection.file_id)
 					.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
@@ -266,23 +649,31 @@ pub async fn invoke(
 						version: entry.version,
 					})
 					.await?;
-				let model: ModelConfig = serde_json::from_value(effective.config)?;
+				let model: ModelConfig = ModelConfig::from_stored(effective.config)?;
 				model.require_media_types([file.media_type.as_str()])?;
 			}
-			read(scope, &area, selection).await?
+			read(scope, area, selection).await?
 		}
 		"file_search" => tokio::time::timeout(
 			std::time::Duration::from_secs(scope.limits()?.search_seconds),
 			search(
 				scope,
-				&area,
+				area,
 				serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?,
 			),
 		)
 		.await
 		.map_err(|_| Error::Invalid("SEARCH_TIME_LIMIT".into()))??,
 		_ => return Err(Error::Forbidden),
-	};
+	})
+}
+/// Shape a tool result as the Envelope Agents read.
+pub fn envelope(
+	scope: &mut dyn FileScopePort,
+	area: &Area,
+	key: &str,
+	mut result: Value,
+) -> Result<Envelope> {
 	let operation_id = result
 		.get_mut("operation_id")
 		.map(Value::take)
@@ -720,7 +1111,7 @@ pub async fn materialize(
 	let (text, provenance, file_scope) = match input.source {
 		MaterializeSource::File { .. } => unreachable!("file copies are streamed above"),
 		MaterializeSource::Message { message_id } => {
-			let message = scope.message(area.workspace_id, message_id).await?;
+			let message = scope.message(area.thread_id, message_id).await?;
 			(
 				message["content"]
 					.as_str()
@@ -785,6 +1176,56 @@ pub async fn materialize(
 	Ok(result)
 }
 
+pub enum AttachmentCopy {
+	Complete(Value),
+	Pod(Box<PodAttachmentCopy>),
+}
+
+pub struct PodAttachmentCopy {
+	access: PodFileAccess,
+	key: Uuid,
+	request_digest: String,
+	path: String,
+	pub message_id: Uuid,
+	attachment_id: Uuid,
+	digest: String,
+	media_type: String,
+}
+
+impl PodAttachmentCopy {
+	pub async fn execute(&self, run: &RunMetadata, bytes: &[u8]) -> Result<Value> {
+		let size = pod_files::write(
+			&self.access.pod,
+			&run.id.to_string(),
+			&self.path,
+			bytes,
+			None,
+		)
+		.await?;
+		Ok(json!({"path":self.path,"size":size,"digest": self.digest,
+			"media_type":self.media_type,"location":"scratch",
+			"source":{"message_id":self.message_id,"attachment_id":self.attachment_id}}))
+	}
+
+	pub async fn settle(
+		self,
+		scope: &mut dyn FileScopePort,
+		run: &RunMetadata,
+		result: Value,
+	) -> Result<Value> {
+		if !settings(scope, run).await?.core_capabilities.files {
+			return Err(Error::Forbidden);
+		}
+		let area = self.access.recheck(scope, run).await?;
+		require_scratch_write(scope, run, &area).await?;
+		if let Some(cached) = scope.cached(self.key, &self.request_digest).await? {
+			return Ok(cached);
+		}
+		scope.cache(self.key, &self.request_digest, &result).await?;
+		Ok(result)
+	}
+}
+
 /// Copy verified Thread Attachment bytes through the Working Area publication path.
 #[allow(clippy::too_many_arguments)]
 pub async fn copy_thread_attachment(
@@ -798,9 +1239,43 @@ pub async fn copy_thread_attachment(
 	media_type: String,
 	expected_digest: String,
 	bytes: &[u8],
-) -> Result<Value> {
+) -> Result<AttachmentCopy> {
 	if !settings(scope, run).await?.core_capabilities.files {
 		return Err(Error::Forbidden);
+	}
+	// Where commands run in an Execution Pod, the attachment lands in the
+	// Scratch Space they read (#745).
+	if let Some(pod) = scope.pod(run).await? {
+		let area = scope.for_run(run).await?;
+		scope.authorize(&area, "file.write").await?;
+		let operation_digest = aidash_domain::registry::rules::digest(&json!([
+			"copy_thread_attachment_scratch",
+			run.id,
+			path,
+			message_id,
+			attachment_id,
+			expected_digest
+		]));
+		if let Some(cached) = scope.cached(key, &operation_digest).await? {
+			return Ok(AttachmentCopy::Complete(cached));
+		}
+		if scope.current_run(&area).await? != Some(run.id) {
+			return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
+		}
+		return Ok(AttachmentCopy::Pod(Box::new(PodAttachmentCopy {
+			access: PodFileAccess {
+				pod,
+				area,
+				policy_revision: scope.policy_revision(),
+			},
+			key,
+			request_digest: operation_digest,
+			path,
+			message_id,
+			attachment_id,
+			digest: expected_digest,
+			media_type,
+		})));
 	}
 	let mut area = scope.for_run(run).await?;
 	available(&area.state)?;
@@ -815,7 +1290,7 @@ pub async fn copy_thread_attachment(
 		expected_digest
 	]));
 	if let Some(cached) = scope.cached(key, &operation_digest).await? {
-		return Ok(cached);
+		return Ok(AttachmentCopy::Complete(cached));
 	}
 	if scope.current_run(&area).await? != Some(run.id) {
 		return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
@@ -849,19 +1324,26 @@ pub async fn copy_thread_attachment(
 		size,
 		media_type,
 		scope: FileScope::Working,
-		provenance: json!({"kind":"thread_attachment", "workspace_id":area.workspace_id, "message_id":message_id, "attachment_id":attachment_id}),
+		provenance: json!({"kind":"thread_attachment", "thread_id":area.thread_id, "message_id":message_id, "attachment_id":attachment_id}),
 	};
 	entries.push(file.clone());
 	area.manifest = json!(entries);
-	let source = json!({"kind":"message", "id":message_id});
-	let constraints = area.constraints.as_array_mut().ok_or(Error::Forbidden)?;
-	if !constraints.contains(&source) {
-		constraints.push(source);
+	// A local Area stays usable only while its Thread message may still be read. A receiving
+	// Area (ADR 0139) gets no such source: the message is the Home's, which this Node cannot
+	// read, so every later check of the Area would refuse. The Home checked the pull, the file
+	// keeps its provenance, the Area sends files to that Home only, and a copy into the Scratch
+	// Space above carries no source either.
+	if !area.is_remote_home() {
+		let source = json!({"kind":"message", "id":message_id});
+		let constraints = area.constraints.as_array_mut().ok_or(Error::Forbidden)?;
+		if !constraints.contains(&source) {
+			constraints.push(source);
+		}
 	}
 	publish(scope, &mut area).await?;
 	let result = json!({"area_id":area.id, "revision":area.revision, "file":file});
 	scope.cache(key, &operation_digest, &result).await?;
-	Ok(result)
+	Ok(AttachmentCopy::Complete(result))
 }
 
 /// Resolve a Run's current Working Area paths into verified immutable snapshots.
@@ -899,12 +1381,16 @@ pub async fn snapshot_message_files(
 	scope.require_current(&area, run).await?;
 	scope.authorize(&area, "file.read").await?;
 	let entries = files(&area)?;
+	// A Thread attachment makes the file downloadable by the recipient. Apply the
+	// sharing rules (ADR 0114) to both the Run's own Thread and a remote Home.
+	super::sharing::require_unbarred(&area)?;
+	let reference_digests = super::sharing::reference_digests(&entries);
 	let mut result = Vec::with_capacity(paths.len());
 	let mut total = 0_u64;
 	for path in paths {
 		let file = entries
 			.iter()
-			.find(|file| file.path == *path && !file.is_reference_file())
+			.find(|file| file.path == *path && !reference_digests.contains(file.digest.as_str()))
 			.ok_or_else(|| Error::NotFound("file unavailable".into()))?
 			.clone();
 		total = total.saturating_add(file.size);
@@ -921,6 +1407,14 @@ pub async fn snapshot_message_files(
 	Ok(result)
 }
 pub async fn publish(scope: &mut dyn FileScopePort, area: &mut Area) -> Result<()> {
+	publish_with_known_media(scope, area, &BTreeSet::new()).await
+}
+
+pub(crate) async fn publish_with_known_media(
+	scope: &mut dyn FileScopePort,
+	area: &mut Area,
+	known_media: &BTreeSet<Uuid>,
+) -> Result<()> {
 	// Commit the old working-object tombstones with the new manifest. Only
 	// superseded working bytes are reclaimed, never outputs or recovery copies.
 	let previous: Vec<FileEntry> = serde_json::from_value(scope.previous_manifest(area).await?)?;
@@ -929,6 +1423,7 @@ pub async fn publish(scope: &mut dyn FileScopePort, area: &mut Area) -> Result<(
 	for file in &mut current {
 		if matches!(file.scope, FileScope::Working | FileScope::Received)
 			&& file.media_type == "application/octet-stream"
+			&& !known_media.contains(&file.file_id)
 			&& file.size > 0
 			&& (previous_generation != area.generation
 				|| !previous.iter().any(|old| old.file_id == file.file_id))
@@ -960,12 +1455,17 @@ pub async fn publish(scope: &mut dyn FileScopePort, area: &mut Area) -> Result<(
 	} else {
 		aidash_domain::semantic::indexing::image_changes(&previous, &current)
 	};
+	// A receiving Area belongs to a Home whose Thread this Node does not hold: no Thread
+	// image index or event stream here can take what it changes (ADR 0139).
+	if area.is_remote_home() {
+		return Ok(());
+	}
 	if !changes.is_empty() {
 		scope.image_publication(area, &changes).await?;
 	}
 	scope
 		.event(
-			area.workspace_id,
+			area.thread_id,
 			"capability.files_changed",
 			json!({"area_id":area.id,"revision":area.revision,"generation":area.generation}),
 		)

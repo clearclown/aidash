@@ -56,17 +56,14 @@ pub(crate) async fn embed_before_registration(
 			let jobs = crate::bootstrap::generation_embedding_authority_scope(&mut access)
 				.requests(store.deployment.as_str())
 				.await?;
-			let workspace = jobs
-				.first()
-				.map(|job| job.workspace_id)
-				.unwrap_or(Uuid::nil());
-			if jobs.iter().any(|job| job.workspace_id != workspace) {
+			let thread = jobs.first().map(|job| job.thread_id).unwrap_or(Uuid::nil());
+			if jobs.iter().any(|job| job.thread_id != thread) {
 				return Err(Error::Forbidden);
 			}
 			let reservation = crate::generation::embedding::reserve_input(
 				&mut access,
 				store,
-				workspace,
+				thread,
 				&config,
 				input,
 				crate::generation::embedding::Origin::Reference,
@@ -259,7 +256,7 @@ pub(crate) async fn reference_image_context(
 	let vector = crate::semantic::service::embed_input(
 		store,
 		&mut crate::semantic::service::Lease::Inherited(access),
-		run.workspace_id,
+		run.thread_id,
 		&config,
 		query,
 		crate::generation::embedding::Origin::ReferenceQuery(run.id),
@@ -304,7 +301,7 @@ impl PersonalAgents {
 		actor: crate::authorization::identity::Actor,
 		headers: HeaderMap,
 		input: PersonalAgent,
-	) -> Result<Entry> {
+	) -> Result<crate::apps::registry::serializers::contracts::RegistryCreateResult> {
 		let crate::authorization::identity::Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
@@ -321,6 +318,7 @@ impl PersonalAgents {
 			let mut scope = crate::apps::registry::repositories::requests::TenantRegistration {
 				access: &mut access,
 				store: &f.store,
+				carry_results: Vec::new(),
 			};
 			let registration = aidash_application::registry::personal::prepare(
 				&mut scope,
@@ -335,7 +333,12 @@ impl PersonalAgents {
 		.await;
 		let (registration, replay) = access.finish(preflight).await?;
 		if let Some(entry) = replay {
-			return Ok(entry);
+			return Ok(
+				crate::apps::registry::serializers::contracts::RegistryCreateResult::new(
+					entry,
+					Vec::new(),
+				),
+			);
 		}
 		let prepared = if let Some((reference, images)) =
 			aidash_application::registry::personal::reference_images(&registration)?
@@ -344,7 +347,12 @@ impl PersonalAgents {
 		} else {
 			None
 		};
-		let mut access = crate::authorization::access::Access::begin(&f.store, &identity).await?;
+		let mut access = crate::authorization::access::Access::begin_change(
+			&f.store,
+			&identity,
+			&["registry.create"],
+		)
+		.await?;
 		let result = register(f, &mut access, registration, prepared, key).await;
 		access.finish(result).await
 	}
@@ -356,7 +364,7 @@ async fn register(
 	registration: aidash_application::registry::personal::PersonalRegistration,
 	prepared: Option<(Entry, Vec<Vec<f32>>)>,
 	key: Uuid,
-) -> Result<Entry> {
+) -> Result<crate::apps::registry::serializers::contracts::RegistryCreateResult> {
 	if let Some((embedding, _)) = &prepared {
 		let reference = aidash_domain::registry::EntityRef {
 			id: embedding.id.clone(),
@@ -380,8 +388,9 @@ async fn register(
 	let mut scope = crate::apps::registry::repositories::requests::TenantRegistration {
 		access,
 		store: &f.store,
+		carry_results: Vec::new(),
 	};
-	Ok(aidash_application::registry::personal::register(
+	let entry = aidash_application::registry::personal::register(
 		&mut scope,
 		&validation,
 		registration,
@@ -389,5 +398,11 @@ async fn register(
 		key,
 		f.config.deployment.as_str(),
 	)
-	.await?)
+	.await?;
+	Ok(
+		crate::apps::registry::serializers::contracts::RegistryCreateResult::new(
+			entry,
+			scope.carry_results,
+		),
+	)
 }

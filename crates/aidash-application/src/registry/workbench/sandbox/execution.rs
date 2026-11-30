@@ -6,14 +6,17 @@ use crate::{
 		ModelProvider, NoProgress,
 		registry::workbench::{
 			profile::ProfileConfiguration,
-			sandbox::{dispatch::RealToolTransport, execution::ExecutionRepository},
+			sandbox::{
+				dispatch::RealToolTransport,
+				execution::{ExecutionRepository, TestApproval},
+			},
 		},
 	},
 };
 use aidash_domain::{
 	agent_plugin::PluginTools,
 	exposure::ExposureState,
-	provider::ModelRequest,
+	provider::{ModelContext, ModelRequest},
 	registry::{
 		EntityRef,
 		workbench::{
@@ -69,6 +72,10 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 		..
 	} = job;
 	let mut request = job.request.clone();
+	let ModelContext::Native(context) = &request.context else {
+		return Err(Error::Invalid("expected a Native Workbench request".into()));
+	};
+	let mut data: Value = serde_json::from_str(&context.volatile)?;
 	let mut conversation = job.initial_conversation.clone();
 	let mut exposure = job.exposure.clone();
 	let mut calls = Vec::new();
@@ -96,7 +103,10 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 			));
 		}
 		let entry = authority.validate_content(&job.pinned_draft).await?;
-		let snapshot = authority.bindings(&job.pinned_draft, &entry).await?;
+		let snapshot = authority
+			.bindings(&job.pinned_draft, &entry)
+			.await?
+			.for_workbench_test();
 		let saved = admitted_session.scenario["binding_snapshot"].clone();
 		if saved != serde_json::to_value(&snapshot)? {
 			return Err(Error::Conflict(
@@ -187,8 +197,9 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 						let mut next = request.clone();
 						let mut retained = conversation.clone();
 						retained.push(json!({"role":"tool","content":{"id":call.id,"name":call.name,"arguments":call.arguments,"result":output,"outcome":deferred::EVALUATED}}));
-						next.context.legacy_mut().expect("Legacy request context")["conversation"] =
-							json!(retained);
+						let mut next_data = data.clone();
+						next_data["conversation"] = json!(retained);
+						next.context = ModelContext::native_data(&next_data);
 						!exceeds_limits(
 							&next,
 							limits,
@@ -201,6 +212,23 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 					discoverable.evaluate(binding, &call, &mut session.state, step, &fits)?
 				}
 				_ => None,
+			};
+			let approval = if admitted.is_ok() && evaluated.is_none() && real_rule.is_some() {
+				approval_for(&job.plugin_tools, binding, &admitted_session.tenant, &call)
+			} else {
+				Ok(None)
+			};
+			let permitted = match &approval {
+				Ok(Some(approval)) => {
+					// The wait for a person can outlast the test's time limit or
+					// meet a database error. Keep the model's tool-call message and
+					// its usage durable first, so settling does not lose them.
+					execution.repository.progress(session_id,json!(conversation),json!(calls),json!({"input_tokens":input_tokens,"output_tokens":output_tokens,"usage_complete":usage_complete})).await?;
+					super::approval::ask(execution.repository.as_ref(), session_id, approval)
+						.await?
+				}
+				Ok(None) => true,
+				Err(_) => false,
 			};
 			let result = if let Err(reason) = admitted {
 				missing = true;
@@ -217,12 +245,17 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 				json!({"id":call.id,"name":call.name,"arguments":call.arguments,"outcome":"denied","error":reason})
 			} else if let Some(deferred::Evaluated::Result(output)) = evaluated {
 				json!({"id":call.id,"name":call.name,"arguments":call.arguments,"result":output,"outcome":deferred::EVALUATED})
+			} else if !permitted {
+				missing = true;
+				error = Some("test approval was refused".into());
+				json!({"id":call.id,"name":call.name,"arguments":call.arguments,"outcome":"denied","error":"test approval was refused"})
 			} else if let Some(rule) = real_rule {
 				match dispatch::invoke(
 					&dispatch::Dispatch {
 						repository: execution.repository.as_ref(),
 						configuration: execution.configuration.as_ref(),
 						transport: execution.transport.as_ref(),
+						approval: approval.as_ref().ok().and_then(Option::as_ref),
 					},
 					session_id,
 					profile.as_ref().expect("real rule requires profile"),
@@ -273,10 +306,8 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 		}
 		request.max_output_tokens =
 			(limits.max_output_tokens as u64 - output_tokens).min(u32::MAX as u64) as u32;
-		request
-			.context
-			.legacy_mut()
-			.expect("Legacy request context")["conversation"] = json!(conversation);
+		data["conversation"] = json!(conversation);
+		request.context = ModelContext::native_data(&data);
 		// Load/Unload results of this response shape the next request.
 		if let (Some(discoverable), Some(session)) = (&discoverable, exposure.as_mut()) {
 			session.state.activate();
@@ -295,6 +326,95 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 		usage: json!({"input_tokens":input_tokens,"output_tokens":output_tokens,"usage_complete":usage_complete}),
 		error,
 	})
+}
+
+fn approval_for(
+	plugins: &PluginTools,
+	binding: Option<&aidash_domain::registry::bindings::ResolvedBinding>,
+	tenant: &str,
+	call: &aidash_domain::provider::ToolCall,
+) -> Result<Option<TestApproval>> {
+	use aidash_domain::{
+		policy::Resource,
+		tool::{ToolConfig, providers::ToolDescriptor},
+	};
+	let approval =
+		|kind: &str, id: String, attributes: Value, action, requires_approval| TestApproval {
+			call: call.clone(),
+			resource: Resource {
+				tenant: tenant.into(),
+				kind: kind.into(),
+				id,
+				attributes,
+			},
+			action,
+			requires_approval,
+		};
+	if let Some(binding) = binding {
+		let descriptor: ToolDescriptor = serde_json::from_value(binding.definition.config.clone())?;
+		if (descriptor.provider == "core.egress@1" && descriptor.operation == "outbound_get")
+			|| matches!(descriptor.transport.as_ref(), Some(ToolConfig::Native { operation, .. }) if operation == "http_get")
+		{
+			let url = call.arguments["url"].as_str().ok_or(Error::Forbidden)?;
+			let parsed = url::Url::parse(url).map_err(|_| Error::Forbidden)?;
+			let origin = parsed.origin().ascii_serialization();
+			aidash_domain::capabilities::outbound::permitted_origin(
+				url,
+				std::slice::from_ref(&origin),
+			)?;
+			return Ok(Some(approval(
+				"outbound",
+				origin.clone(),
+				json!({"origin":origin,"action":"network.get"}),
+				"network.get",
+				true,
+			)));
+		}
+		// Page reading waits for a Tool call approval like a Tenant's tool (#987).
+		if aidash_domain::tool::providers::research_operation(
+			&descriptor.provider,
+			&descriptor.operation,
+		)
+		.is_some()
+		{
+			crate::research::page_host(&call.arguments).ok_or(Error::Forbidden)?;
+			let page = aidash_domain::tool::providers::page_reading_target();
+			return Ok(Some(approval(
+				"tool",
+				page.id,
+				json!({"version":page.version,"operation":"invoke","action":"tool.call_unapproved"}),
+				"tool.call_unapproved",
+				true,
+			)));
+		}
+		if let Some(config @ (ToolConfig::Http { .. } | ToolConfig::Mcp { .. })) =
+			descriptor.transport
+		{
+			return Ok(Some(approval(
+				"tool",
+				binding.identity.id.clone(),
+				json!({"version":binding.identity.version,"operation":"invoke","action":"tool.call_unapproved"}),
+				"tool.call_unapproved",
+				!config.declares_read_only(),
+			)));
+		}
+	}
+	for server in &plugins.servers {
+		if let Some(tool) = server.tools.iter().find(|tool| tool.alias == call.name) {
+			let id = format!(
+				"agent-plugin:{}/{}/{}",
+				server.plugin, server.server, tool.name
+			);
+			return Ok(Some(approval(
+				"tool",
+				id,
+				json!({"version":server.digest,"operation":"invoke","action":"tool.call_unapproved","plugin":server.plugin,"server":server.server,"plugin_tool":tool.name}),
+				"tool.call_unapproved",
+				!tool.read_only,
+			)));
+		}
+	}
+	Ok(None)
 }
 
 fn pinned_plugin_tool(pinned: &PluginTools, alias: &str) -> bool {
@@ -316,13 +436,9 @@ fn exceeds_limits(
 	reserve: usize,
 ) -> bool {
 	let estimated = request.estimated_total_tokens().saturating_add(reserve);
-	request
-		.input_body()
-		.to_string()
-		.len()
-		.saturating_add(reserve)
-		> limits.max_input_bytes as usize
-		|| estimated > context_window
+	request.model_input_body().map_or(true, |body| {
+		body.to_string().len().saturating_add(reserve) > limits.max_input_bytes as usize
+	}) || estimated > context_window
 		|| input_tokens
 			.saturating_add(output_tokens)
 			.saturating_add(estimated as u64)
@@ -345,6 +461,8 @@ pub async fn settle(
 		Err(failure) => {
 			let prior = repository.read_session(session_id).await?;
 			let dispatched = has_unknown_call(&prior.tool_calls);
+			// The test was waiting for its starter, not for the model.
+			let awaiting = prior.scenario["pending_approval"]["state"] == "pending";
 			let (status, error) = match failure {
 				Failure::Execution(error) => (
 					if dispatched {
@@ -362,6 +480,8 @@ pub async fn settle(
 					},
 					if dispatched {
 						"test timed out while an external call was in flight; its outcome is unknown"
+					} else if awaiting {
+						"test approval was not answered before the time limit"
 					} else {
 						"model request timed out; provider outcome is unknown"
 					}

@@ -1,8 +1,9 @@
 //! Management HTTP endpoints.
 use crate::http::json::Json;
 use crate::{
+	apps::registry::serializers::contracts::ReferenceRevocationsQuery,
 	authorization::identity::Actor,
-	registry::{Entry, Search},
+	registry::{EntityRef, Entry, Search},
 };
 use reinhardt::Depends;
 use reinhardt::Path;
@@ -49,6 +50,24 @@ pub async fn registry_versions(
 	crate::http::json(service.registry_versions(actor, page).await)
 }
 
+#[get(
+	"/api/registry/{id}/{version}/reference-revocations",
+	name = "registry-source-revocations",
+	auth = "protected"
+)]
+pub async fn source_revocations(
+	#[inject] service: Depends<RegistryManagement>,
+	#[inject] actor: Actor,
+	Path((id, version)): Path<(String, String)>,
+	Query(query): Query<ReferenceRevocationsQuery>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		service
+			.source_revocations(actor, EntityRef { id, version }, query.node)
+			.await,
+	)
+}
+
 #[post("/api/registry", name = "registry-create", auth = "protected")]
 pub async fn registry_create(
 	#[inject] service: Depends<RegistryManagement>,
@@ -89,6 +108,21 @@ pub async fn agent_plugin_import(
 	>,
 ) -> ViewResult<Response> {
 	crate::http::json(service.agent_plugin_import(actor, request).await)
+}
+
+#[post(
+	"/api/agent-plugins/tools",
+	name = "agent-plugin-tools",
+	auth = "protected"
+)]
+pub async fn agent_plugin_tools(
+	#[inject] service: Depends<RegistryManagement>,
+	#[inject] actor: Actor,
+	Json(request): Json<
+		crate::apps::registry::serializers::agent_plugin_import::PluginToolsRequest,
+	>,
+) -> ViewResult<Response> {
+	crate::http::json(service.agent_plugin_tools(actor, request).await)
 }
 
 #[post("/api/skills/import", name = "skill-import", auth = "protected")]

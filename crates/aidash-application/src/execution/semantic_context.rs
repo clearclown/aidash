@@ -1,14 +1,16 @@
 //! Agent context retains input order, remote boundary refresh and durable local dependencies.
 use crate::{
-	Result, ports::semantic::run_context::RunSemanticRepository,
-	semantic::retrieval::WorkspaceContext,
+	Result, ports::semantic::run_context::RunSemanticRepository, semantic::retrieval::ThreadContext,
 };
 use aidash_domain::{
 	Task,
-	semantic::{InputRead, degraded::marker},
+	semantic::{
+		InputRead,
+		degraded::{marker, partial},
+	},
 };
 use serde_json::Value;
-/// `degrade`: a local workspace outage yields the Degraded context marker
+/// `degrade`: a local thread outage yields the Degraded context marker
 /// instead of an error (ADR 0059). A remote Run never degrades.
 pub async fn retrieve(
 	repository: &dyn RunSemanticRepository,
@@ -38,13 +40,22 @@ pub async fn retrieve_with_query(
 			.remote_context(task, inputs, query, budget)
 			.await?;
 		repository.refresh_remote().await?;
-		return Ok(result);
+		// The receipt keeps its field; the model sees it only when something was
+		// left out, with its note (#770).
+		return Ok(result.map(|mut receipt| {
+			if let Some(found) = receipt.get_mut("result") {
+				aidash_domain::unconfirmed::for_tool(found);
+			}
+			receipt
+		}));
 	}
 	let mut scope = repository.local_scope().await?;
-	let result = match scope.retrieve(query, budget).await? {
+	let (result, incomplete) = match scope.retrieve(query, budget, degrade).await? {
 		// A degraded slot read no entry, so it begins no dependency journal.
-		WorkspaceContext::Unavailable(cause) if degrade => return Ok(Some(marker(cause))),
-		workspace => workspace.required()?,
+		ThreadContext::Unavailable(cause) if degrade => return Ok(Some(marker(cause))),
+		// The READY part of an incomplete index still depends on what it read.
+		ThreadContext::Partial(result) if degrade => (Some(result), true),
+		thread => (thread.required()?, false),
 	};
 	if let Some(result) = &result {
 		let mut journal = scope.begin_dependencies().await?;
@@ -53,10 +64,18 @@ pub async fn retrieve_with_query(
 		}
 		journal.commit().await?;
 	}
-	result
-		.map(serde_json::to_value)
-		.transpose()
-		.map_err(Into::into)
+	let value = result
+		.map(|result| -> serde_json::Result<Value> {
+			let mut value = serde_json::to_value(result)?;
+			aidash_domain::unconfirmed::for_tool(&mut value);
+			Ok(value)
+		})
+		.transpose()?;
+	Ok(if incomplete {
+		value.map(partial)
+	} else {
+		value
+	})
 }
 #[cfg(test)]
 mod tests;

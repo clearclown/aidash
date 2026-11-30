@@ -27,6 +27,10 @@ use upstream::reply;
 use uuid::Uuid;
 #[path = "native_memory/admission.rs"]
 mod admission;
+#[path = "native_memory/budgets.rs"]
+mod budgets;
+#[path = "native_memory/builtin_semantic.rs"]
+mod builtin_semantic;
 #[path = "native_memory/change_matrix.rs"]
 mod change_matrix;
 #[path = "native_memory/decay.rs"]
@@ -75,18 +79,18 @@ struct RecoveryFence {
 #[case::read(false)]
 #[case::write(true)]
 #[tokio::test]
-async fn native_memory_banks_cannot_spoof_the_workspaces_home_node(
+async fn native_memory_banks_cannot_spoof_the_threads_home_node(
 	#[future] database: DatabaseFixture,
 	bounds: Bounds,
 	#[case] write: bool,
 ) {
 	let database = database.await;
-	let (store, _, workspace) = setup(&database, bounds).await;
+	let (store, _, thread) = setup(&database, bounds).await;
 	let bank = Bank {
 		home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
 			.to_string(),
 		tenant: "acme".into(),
-		workspace,
+		thread,
 		participant: None,
 	};
 	let id = Uuid::now_v7();
@@ -161,7 +165,7 @@ async fn memory_ttl_withholds_units_and_dependents_before_cleanup_and_after_rest
 ) {
 	use aidash_server::{database::native, semantic::services::memory_recovery as recovery};
 	let database = database.await;
-	let (store, _, workspace) = setup_endpoint_retention(
+	let (store, _, thread) = setup_endpoint_retention(
 		&database,
 		bounds,
 		"http://127.0.0.1:9/v1",
@@ -172,7 +176,7 @@ async fn memory_ttl_withholds_units_and_dependents_before_cleanup_and_after_rest
 	let bank = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -321,11 +325,11 @@ async fn memory_restore_withholds_removed_primary_messages_and_prunes_expired_ar
 ) {
 	use aidash_server::{database::native, semantic::services::memory_recovery as recovery};
 	let database = database.await;
-	let (store, _, workspace) = setup(&database, bounds).await;
+	let (store, _, thread) = setup(&database, bounds).await;
 	let participant = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -341,7 +345,7 @@ async fn memory_restore_withholds_removed_primary_messages_and_prunes_expired_ar
 			.columns(
 				[
 					"id",
-					"workspace_id",
+					"thread_id",
 					"sender",
 					"content",
 					"idempotency_key",
@@ -353,7 +357,7 @@ async fn memory_restore_withholds_removed_primary_messages_and_prunes_expired_ar
 			.from_subquery(
 				Query::select()
 					.expr(Expr::value(message))
-					.expr(Expr::value(workspace))
+					.expr(Expr::value(thread))
 					.expr(Expr::value("deployment_administrator"))
 					.expr(Expr::value(body))
 					.expr(Expr::value(format!("primary-{message}")))
@@ -499,11 +503,11 @@ async fn memory_restore_process_sigkill_keeps_the_external_gate_closed_until_val
 
 	let endpoint = format!("{}/v1", server.url);
 	let database = database.await;
-	let (store, _, workspace) = setup_endpoint(&database, bounds, &endpoint).await;
+	let (store, _, thread) = setup_endpoint(&database, bounds, &endpoint).await;
 	let participant = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -594,8 +598,8 @@ async fn memory_restore_process_sigkill_keeps_the_external_gate_closed_until_val
 	native::query(
 		&Query::select()
 			.column(Alias::new("id"))
-			.from(Alias::new("workspaces"))
-			.and_where(Expr::col("id").eq(Expr::value(workspace)))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
 			.lock(reinhardt::query::LockType::Update)
 			.to_string(PostgresQueryBuilder),
 	)
@@ -622,7 +626,7 @@ async fn memory_restore_process_sigkill_keeps_the_external_gate_closed_until_val
 					memory::list(&store, &administrator(&store).await, read)
 				)
 				.await,
-				Ok(Err(aidash_server::Error::SemanticUnavailable))
+				Ok(Err(aidash_server::Error::MemoryClosed))
 			) {
 				break;
 			}
@@ -665,6 +669,51 @@ async fn memory_restore_process_sigkill_keeps_the_external_gate_closed_until_val
 	drop(server);
 }
 
+/// An Agent version with a native memory Source scoped to the Thread
+/// registers (#1008), and a Source saved as `workspace` before the rename
+/// still registers and reads as the Thread. The registry does not run the
+/// native Source validator on stored rows (`registry_context_config` skips
+/// native configurations), so this holds with or without
+/// `registry/0082_thread_source_scope`.
+#[rstest]
+#[tokio::test]
+async fn an_agent_with_a_thread_scoped_native_memory_source_registers(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	// Arrange: the native memory provider `p` and the Agent `a`.
+	let database = database.await;
+	let (_store, registry, _thread) = setup(&database, bounds).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	for (id, scope) in [("thread-source", "thread"), ("stored-source", "workspace")] {
+		// Act: register the Source, then an Agent version bound to it.
+		registry
+			.register(
+				&tenant,
+				entry(
+					"source",
+					id,
+					json!({"scope":scope,"memory":reference("p"),"max_tokens":8192}),
+				),
+			)
+			.await
+			.unwrap_or_else(|error| panic!("{scope} Source: {error}"));
+		let mut agent = registry.get(&tenant, "a", "1.0.0").await.unwrap();
+		agent.id = format!("{id}-agent");
+		agent.binding_normalization = None;
+		agent.config["bindings"].as_array_mut().unwrap().push(json!({"kind":"source","target":{"registry_deployment":"aidash://native-memory","id":id,"version":"1.0.0"},"narrow":{}}));
+		registry
+			.register(&tenant, agent)
+			.await
+			.unwrap_or_else(|error| panic!("Agent with the {scope} Source: {error}"));
+
+		// Assert
+		let source = registry.get(&tenant, id, "1.0.0").await.unwrap();
+		let config: SourceConfig = serde_json::from_value(source.config).unwrap();
+		assert_eq!(config.scope, SourceScope::Thread, "{id}");
+	}
+}
+
 #[path = "native_memory/fixture.rs"]
 mod fixture;
 use fixture::*;
@@ -677,11 +726,11 @@ async fn old_memory_archive_cannot_revive_deleted_corrected_or_dependent_bodies(
 ) {
 	use aidash_server::{database::native, semantic::services::memory_recovery as recovery};
 	let database = database.await;
-	let (store, _, workspace) = setup(&database, bounds).await;
+	let (store, _, thread) = setup(&database, bounds).await;
 	let participant = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -944,11 +993,11 @@ async fn memory_restore_rebuilds_missing_vectors_and_checks_open_epoch_reads(
 
 	let endpoint = format!("{}/v1", server.url);
 	let database = database.await;
-	let (store, _, workspace) = setup_endpoint(&database, bounds, &endpoint).await;
+	let (store, _, thread) = setup_endpoint(&database, bounds, &endpoint).await;
 	let bank = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -1052,11 +1101,11 @@ async fn memory_restore_gate_survives_reopen_and_missing_external_state_never_in
 ) {
 	use aidash_server::semantic::services::memory_recovery as recovery;
 	let database = database.await;
-	let (store, _, workspace) = setup(&database, bounds).await;
+	let (store, _, thread) = setup(&database, bounds).await;
 	let participant = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -1089,7 +1138,7 @@ async fn memory_restore_gate_survives_reopen_and_missing_external_state_never_in
 	let epoch = recovery::prepare_restore(&store, directory).await.unwrap();
 	assert!(matches!(
 		memory::operate(&store, &administrator(&store).await, query()).await,
-		Err(aidash_server::Error::SemanticUnavailable)
+		Err(aidash_server::Error::MemoryClosed)
 	));
 	let mut reopened = Store::from_pool(
 		store.pool.fixture_driver().clone(),
@@ -1105,7 +1154,7 @@ async fn memory_restore_gate_survives_reopen_and_missing_external_state_never_in
 
 	assert!(matches!(
 		memory::operate(&reopened, &administrator(&reopened).await, query()).await,
-		Err(aidash_server::Error::SemanticUnavailable)
+		Err(aidash_server::Error::MemoryClosed)
 	));
 	let report = recovery::restore(&reopened, directory, &archive)
 		.await
@@ -1159,12 +1208,12 @@ async fn shared_policy_changes_are_idempotent_and_compare_the_observed_revision(
 	bounds: Bounds,
 ) {
 	let database = database.await;
-	let (store, _, workspace) = setup(&database, bounds).await;
+	let (store, _, thread) = setup(&database, bounds).await;
 	let bank = Bank {
 		home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
 			.to_string(),
 		tenant: "acme".into(),
-		workspace,
+		thread,
 		participant: None,
 	};
 	let input = memory::Operation {
@@ -1225,11 +1274,11 @@ async fn crash_recovery_preserves_japanese_search_and_purge_erases_shared_quotes
 ) {
 	use aidash_server::database::native;
 	let database = database.await;
-	let (store, _, workspace) = setup(&database, bounds).await;
+	let (store, _, thread) = setup(&database, bounds).await;
 	let participant = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -1407,11 +1456,11 @@ async fn extracted_causal_batch_is_atomic_and_replays_stable_admitted_identities
 
 	let endpoint = format!("{}/v1", server.url);
 	let database = database.await;
-	let (store, _, workspace) = setup_endpoint(&database, bounds, &endpoint).await;
+	let (store, _, thread) = setup_endpoint(&database, bounds, &endpoint).await;
 	let bank = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -1442,21 +1491,28 @@ async fn extracted_causal_batch_is_atomic_and_replays_stable_admitted_identities
 			evidence: vec![seed.evidence()],
 		},
 	};
-	let memory::Outcome::Units(first) =
-		memory::operate(&store, &administrator(&store).await, operation.clone())
-			.await
-			.unwrap()
+	let memory::Outcome::Retained {
+		units: first,
+		dropped,
+	} = memory::operate(&store, &administrator(&store).await, operation.clone())
+		.await
+		.unwrap()
 	else {
 		panic!("retention must return admitted units")
 	};
-	let memory::Outcome::Units(replay) =
-		memory::operate(&store, &administrator(&store).await, operation)
-			.await
-			.unwrap()
+	let memory::Outcome::Retained {
+		units: replay,
+		dropped: replay_dropped,
+	} = memory::operate(&store, &administrator(&store).await, operation)
+		.await
+		.unwrap()
 	else {
 		panic!("replay must return the same units")
 	};
 	assert_eq!(first, replay);
+	// #1163: the fact citing unsupplied evidence is dropped, the rest kept,
+	// and its causal relation goes with it.
+	assert_eq!((dropped, replay_dropped), (1, 1));
 	assert_eq!(first.len(), 2);
 	assert_eq!(calls.load(Ordering::SeqCst), 1);
 	assert_eq!(
@@ -1546,11 +1602,11 @@ async fn unit_cas_receipts_participant_separation_and_derived_fences(
 	bounds: Bounds,
 ) {
 	let database = database.await;
-	let (store, _, workspace) = setup(&database, bounds).await;
+	let (store, _, thread) = setup(&database, bounds).await;
 	let participant = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -1560,7 +1616,7 @@ async fn unit_cas_receipts_participant_separation_and_derived_fences(
 	let clone = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -1667,7 +1723,7 @@ async fn unit_cas_receipts_participant_separation_and_derived_fences(
 	assert_eq!(visible[0].revision, 2);
 	assert_eq!(visible[0].id, id);
 	let entries =
-		aidash_server::semantic::service::entries(&store, &administrator(&store).await, workspace)
+		aidash_server::semantic::service::entries(&store, &administrator(&store).await, thread)
 			.await
 			.unwrap();
 	let source = entries.iter().find(|entry| entry.id == id).unwrap();
@@ -1788,12 +1844,12 @@ async fn pgvector_filters_scope_and_preserves_immutable_point_generations(
 			.await
 			.is_err()
 	);
-	let workspace = Uuid::now_v7();
+	let thread = Uuid::now_v7();
 	let other = Uuid::now_v7();
 	let ids: Vec<_> = (0..3).map(|_| Uuid::now_v7()).collect();
 	for (id, ws, vector) in [
-		(ids[0], workspace, vec![1., 0., 0.]),
-		(ids[1], workspace, vec![0., 1., 0.]),
+		(ids[0], thread, vec![1., 0., 0.]),
+		(ids[1], thread, vec![0., 1., 0.]),
 		(ids[2], other, vec![1., 0., 0.]),
 	] {
 		index
@@ -1802,13 +1858,13 @@ async fn pgvector_filters_scope_and_preserves_immutable_point_generations(
 				"fixture",
 				id,
 				&vector,
-				json!({"workspace_id":ws,"tenant":"acme","entry_id":id,"revision":1,"index_revision":1}),
+				json!({"thread_id":ws,"tenant":"acme","entry_id":id,"revision":1,"index_revision":1}),
 			)
 			.await
 			.unwrap();
 	}
 	let filter = VectorFilter {
-		workspace,
+		thread,
 		tenant: "acme",
 		allowed: &ids,
 	};
@@ -1818,7 +1874,7 @@ async fn pgvector_filters_scope_and_preserves_immutable_point_generations(
 		.unwrap();
 	assert_eq!(results.iter().map(|p| p.id).collect::<Vec<_>>(), ids[..2]);
 	let denied = VectorFilter {
-		workspace,
+		thread,
 		tenant: "other",
 		allowed: &ids,
 	};
@@ -1836,7 +1892,7 @@ async fn pgvector_filters_scope_and_preserves_immutable_point_generations(
 				"fixture",
 				ids[0],
 				&[1., 0., 0.],
-				json!({"workspace_id":other,"tenant":"acme"})
+				json!({"thread_id":other,"tenant":"acme"})
 			)
 			.await
 			.is_err()
@@ -1848,7 +1904,7 @@ async fn pgvector_filters_scope_and_preserves_immutable_point_generations(
 				"fixture",
 				Uuid::now_v7(),
 				&[0., 0., 0.],
-				json!({"workspace_id":workspace,"tenant":"acme"})
+				json!({"thread_id":thread,"tenant":"acme"})
 			)
 			.await
 			.is_err()
@@ -1883,11 +1939,11 @@ async fn four_arm_recall_is_native_bounded_and_model_calls_are_memoized(
 
 	let endpoint = format!("{}/v1", server.url);
 	let database = database.await;
-	let (store, registry, workspace) = setup_endpoint(&database, bounds, &endpoint).await;
+	let (store, registry, thread) = setup_endpoint(&database, bounds, &endpoint).await;
 	let participant = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -2070,9 +2126,9 @@ async fn four_arm_recall_is_native_bounded_and_model_calls_are_memoized(
 	drop(server);
 }
 
-/// Missing vector points and an unreachable embedding provider are outages a
-/// Run retries (#233), so native recall types them `Unavailable` instead of the
-/// non-retried `SemanticUnavailable`. Replaying the failed embedding before its
+/// Missing vector points and an unreachable embedding provider are failures a
+/// Run retries (#233), so native recall types them (`IndexRepair` and
+/// `Unavailable`) instead of the non-retried `SemanticUnavailable`. Replaying the failed embedding before its
 /// attempt's deadline waits as `Pending` rather than failing the Run.
 #[rstest]
 #[case::missing_points(true)]
@@ -2090,11 +2146,11 @@ async fn native_recall_types_vector_and_embedding_outages_as_transient(
 	let server = fixture.server;
 	let endpoint = format!("{}/v1", server.url);
 	let database = database.await;
-	let (store, _, workspace) = setup_endpoint(&database, bounds, &endpoint).await;
+	let (store, _, thread) = setup_endpoint(&database, bounds, &endpoint).await;
 	let bank = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -2167,13 +2223,13 @@ async fn native_recall_types_vector_and_embedding_outages_as_transient(
 	// Act
 	let result = memory::operate(&store, &administrator(&store).await, recall.clone()).await;
 	// Assert
+	let expected = if missing_points {
+		aidash_domain::semantic::Failure::IndexRepair
+	} else {
+		aidash_domain::semantic::Failure::Unavailable
+	};
 	assert!(
-		matches!(
-			result,
-			Err(aidash_server::Error::RemoteSemantic(
-				aidash_domain::semantic::Failure::Unavailable
-			))
-		),
+		matches!(result, Err(aidash_server::Error::RemoteSemantic(failure)) if failure == expected),
 		"{result:?}"
 	);
 	if !missing_points {
@@ -2236,6 +2292,7 @@ async fn native_recall_types_vector_and_embedding_outages_as_transient(
 #[case(false, false, "shared_read_revoked")]
 #[case::extra_on_demand(false, false, "extra_on_demand")]
 #[case::primary_on_demand(false, false, "primary_on_demand")]
+#[case::outside_correction(false, false, "outside_correction")]
 #[tokio::test]
 async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own_correction(
 	#[future] database: DatabaseFixture,
@@ -2256,6 +2313,7 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 	let reflect = fixture.state.reflect;
 	let captured = fixture.state.captured;
 	let invalidate = fixture.state.invalidate;
+	let correct = fixture.state.correct;
 	let provider = fixture.server;
 
 	if journal_bound {
@@ -2274,7 +2332,7 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 	let database = database.await;
 	// This scenario tests the journal bound, so both recalled Units must fit
 	// even as the Agent's default tool schemas evolve.
-	let (store, registry, workspace) = setup_endpoint_flags_with_window(
+	let (store, registry, thread) = setup_endpoint_flags_with_window(
 		&database,
 		bounds,
 		&endpoint,
@@ -2354,7 +2412,7 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 			.unwrap();
 	}
 	let agent_ref = if shared_source {
-		let mut shared_config = json!({"scope":"workspace","memory":primary,"max_tokens":8192});
+		let mut shared_config = json!({"scope":"thread","memory":primary,"max_tokens":8192});
 		if delivery == "extra_on_demand" {
 			shared_config["context_source"] = on_demand_declaration();
 		}
@@ -2385,7 +2443,7 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 			home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
 				.to_string(),
 			tenant: "acme".into(),
-			workspace,
+			thread,
 			participant: None,
 		};
 		memory::operate(
@@ -2525,7 +2583,7 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 	let participant = memory::create_participant(
 		&store,
 		&actor,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: agent_ref.clone(),
 		},
@@ -2630,7 +2688,7 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 	let task = store
 		.create_task(
 			&TEST_FIXTURE,
-			workspace,
+			thread,
 			&NewTask {
 				title: "Tokyo transport".into(),
 				description: "移動方法を確認する".into(),
@@ -2646,7 +2704,7 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 	memory::assign_participant(
 		&store,
 		&actor,
-		workspace,
+		thread,
 		task.id,
 		memory::AssignmentChange {
 			task_revision: task.revision,
@@ -2663,7 +2721,10 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 		sandbox: Default::default(),
 		registry,
 		config: Config {
+			smtp: None,
 			scratch_policy: Default::default(),
+			egress_prices: Default::default(),
+			credential_max_seconds: 90 * 24 * 60 * 60,
 			tenancy: aidash_domain::identity::tenancy::TenancyRules::of(
 				aidash_domain::offering::Offering::SelfHosted,
 			),
@@ -2689,6 +2750,7 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 			tier_limits: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
 			preview: None,
 			dashboard_origin: "http://localhost:3000".into(),
+			transaction_seed_key: [7; 32],
 		},
 		store,
 		client: runtime_controls.client,
@@ -2773,6 +2835,20 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 	if delivery == "accepted_lease_lost" {
 		*invalidate.lock().unwrap() = Some((f.store.clone(), run.id, None));
 	}
+	if delivery == "outside_correction" {
+		// #127: another writer corrects the Unit while the provider holds a
+		// request built from its first revision.
+		let mut correction = mutation(
+			&participant.bank,
+			Change::Correct {
+				id,
+				expected_revision: 1,
+				content: content("バスを利用する。 Take the bus instead."),
+			},
+		);
+		correction.provider = primary.clone();
+		*correct.lock().unwrap() = Some((f.store.clone(), actor.clone(), correction));
+	}
 	if delivery == "shared_read_revoked" {
 		let mut revoked = policy;
 		revoked["policies"].as_array_mut().unwrap().push(json!({"id":"shared-only-revocation","effect":"deny","subjects":{"any":true},"actions":["memory.read"],"resources":{"kinds":["memory"]},"condition":{"op":"eq","left":{"source":"resource","path":"/shared"},"right":{"source":"literal","value":true}}}));
@@ -2783,7 +2859,10 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 	};
 	let accepted_save_rejected = matches!(
 		delivery,
-		"accepted_save_failure" | "accepted_lease_lost" | "shared_read_revoked"
+		"accepted_save_failure"
+			| "accepted_lease_lost"
+			| "shared_read_revoked"
+			| "outside_correction"
 	);
 	for _ in 0..4 {
 		let attempt =
@@ -2878,8 +2957,15 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 			usize::from(accepted_save_rejected),
 			"only accepted-save failure reaches the provider; pre-read failure never does"
 		);
+		if delivery == "outside_correction" {
+			let actual = captured.lock().unwrap()[0].to_string();
+			assert!(
+				actual.contains("Use the subway in Tokyo."),
+				"the first revision must actually reach the provider before it is corrected: {actual}"
+			);
+		}
 		if delivery == "shared_read_revoked" {
-			let actual = captured.lock().unwrap()[0]["current"]["semantic_memory"].clone();
+			let actual = captured.lock().unwrap()[0]["snapshot"]["semantic_memory"].clone();
 			assert_eq!(
 				actual["memory"]["banks"][1]["recall"]["units"][0]["id"],
 				json!(shared_unit),
@@ -2910,6 +2996,36 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 			stored.context.source_deliveries.is_empty(),
 			"rejected save cannot adopt delivery evidence"
 		);
+		if delivery == "outside_correction" {
+			assert_eq!(
+				stored.control,
+				aidash_domain::RunControl::Paused,
+				"{:?}",
+				stored.error
+			);
+			assert_eq!(
+				stored.recovery.semantic_reason,
+				Some(aidash_domain::semantic::Failure::Invalidated),
+				"a correction racing inference is a source change: {:?}",
+				stored.error
+			);
+			let tools: i64 = aidash_server::database::native::query_scalar(
+				&Query::select()
+					.expr(reinhardt::query::Func::count(
+						Expr::col(reinhardt::query::ColumnRef::Asterisk).into(),
+					))
+					.from(Alias::new("invocations"))
+					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(f.store.pool.in_scope(&TEST_FIXTURE))
+			.await
+			.unwrap();
+			assert_eq!(
+				tools, 0,
+				"the response built on the old revision is not adopted"
+			);
+		}
 		if delivery == "shared_read_revoked" {
 			assert_eq!(stored.control, aidash_domain::RunControl::Paused);
 			assert_eq!(
@@ -2965,7 +3081,7 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 		1,
 		"Run error: {run_error:?}"
 	);
-	let first = captured.lock().unwrap()[0]["current"]["semantic_memory"].clone();
+	let first = captured.lock().unwrap()[0]["snapshot"]["semantic_memory"].clone();
 	assert_eq!(
 		first["memory"]["binding"]["bank"]["participant"],
 		json!(participant.id)
@@ -3011,7 +3127,7 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 			"automatic recall stages both Units before the response adoption checks its journal"
 		);
 		let proposed =
-			frames[1]["current"]["semantic_memory"]["memory"]["banks"][0]["recall"]["units"]
+			frames[1]["snapshot"]["semantic_memory"]["memory"]["banks"][0]["recall"]["units"]
 				.as_array()
 				.unwrap();
 		assert!(
@@ -3061,16 +3177,17 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 		.unwrap()
 		.message_id
 		.unwrap();
-	let index = aidash_server::semantic::service::get_index(&f.store, &actor, workspace)
+	let index = aidash_server::semantic::service::get_index(&f.store, &actor, thread)
 		.await
 		.unwrap();
 	let configuration = serde_json::from_value(index.spec.clone()).unwrap();
 	aidash_server::semantic::service::configure(
 		&f.store,
 		&administrator(&f.store).await,
-		workspace,
+		thread,
 		aidash_server::semantic::ConfigureIndex {
 			expected_revision: index.revision,
+			acknowledge_memory_embeddings: false,
 			spec: configuration,
 		},
 	)
@@ -3122,7 +3239,7 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 		f.store.run(&TEST_FIXTURE, run.id).await.unwrap().error,
 		frames.last().map(|f| &f["history"])
 	);
-	let second = captured.lock().unwrap()[1]["current"]["semantic_memory"].clone();
+	let second = captured.lock().unwrap()[1]["snapshot"]["semantic_memory"].clone();
 	assert_eq!(
 		second["memory"]["boundary"]["inputs"][0]["id"],
 		json!(message)
@@ -3210,10 +3327,24 @@ async fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own
 		after_restart.revision, stopped.revision,
 		"no restart loop rewrites the paused Run"
 	);
-	// A manual resume is not an exemption: the worker's entry check withholds
-	// the Run's own disclosure and pauses it again without another inference.
-	// That entry check reports the generic authority pause, not `invalidated`;
-	// rejecting such a resume outright is a decision requested in Issue #127.
+	// The Run's person asking to resume it is refused with the cause, and the
+	// Run is left as it was (#127 decision 6).
+	let refused = aidash_server::authorization::execution::resume(&f, identity, run.id).await;
+	assert!(
+		matches!(
+			refused,
+			Err(aidash_server::Error::ResumeBlocked(
+				aidash_domain::run_state::RunReadsBlock::SourceChanged
+			))
+		),
+		"{refused:?}"
+	);
+	let untouched = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	assert_eq!(untouched.control.as_str(), "PAUSED");
+	assert_eq!(untouched.revision, stopped.revision);
+	// A resume that skips that check is still no exemption: the worker's entry
+	// check withholds the Run's own disclosure and pauses it again without
+	// another inference, with the generic authority pause.
 	f.store
 		.control(
 			&TEST_FIXTURE,
@@ -3269,12 +3400,12 @@ async fn durable_derived_jobs_refresh_questions_and_never_revive_deleted_sources
 
 	let endpoint = format!("{}/v1", server.url);
 	let database = database.await;
-	let (store, _, workspace) =
+	let (store, _, thread) =
 		setup_endpoint_flags(&database, bounds, &endpoint, (false, true, true)).await;
 	let participant = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -3548,7 +3679,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	// schema. Admission still fails explicitly if their whole request exceeds
 	// the pinned allowance; do not rely on a truncated journal to make it fit.
 	bounds.max_model_tokens = 32_768;
-	let (store, _, workspace) =
+	let (store, _, thread) =
 		setup_endpoint_flags(&database, bounds, &endpoint, (true, false, false)).await;
 
 	let authorization = aidash_server::authorization::Authorization {
@@ -3585,7 +3716,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	let participant = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -3609,7 +3740,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	let task = store
 		.create_task(
 			&TEST_FIXTURE,
-			workspace,
+			thread,
 			&aidash_domain::NewTask {
 				title: "Canonical learning".into(),
 				description: "Read complete results".into(),
@@ -3631,12 +3762,12 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	native::query(
 		&Query::insert()
-			.into_table(Alias::new("runs"))
+			.into_table(Alias::new("task_executions"))
 			.columns(
 				[
 					"id",
 					"task_id",
-					"workspace_id",
+					"thread_id",
 					"home_node",
 					"node",
 					"agent_id",
@@ -3652,7 +3783,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 				Query::select()
 					.expr(Expr::value(id))
 					.expr(Expr::value(task.id))
-					.expr(Expr::value(workspace))
+					.expr(Expr::value(thread))
 					.expr(Expr::value(
 						aidash_domain::nodes::NodeAddress::derived(
 							store.deployment.as_str(),
@@ -3807,7 +3938,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	let execution = aidash_server::apps::identity::models::AuthorizationExecution::build()
 		.run_id(id)
 		.task_id(task.id)
-		.workspace_id(workspace)
+		.thread_id(thread)
 		.tenant("acme")
 		.credential(credential.credential.id)
 		.root_subject("alice")
@@ -3867,6 +3998,24 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
+	let spend = async |root_subject: &str, node: Option<&str>| {
+		let mut query = Query::select();
+		query
+			.expr(reinhardt::query::Func::sum(Expr::col("unpriced_calls").into()).cast_as("int8"))
+			.from("budget_spend")
+			.and_where(Expr::col("tenant").eq("acme"))
+			.and_where(Expr::col("root_subject").eq(root_subject));
+		if let Some(node) = node {
+			query.and_where(Expr::col("node").eq(node));
+		}
+		let total: Option<i64> = sqlx::query_scalar(&query.to_string(PostgresQueryBuilder))
+			.fetch_one(store.pool.fixture_driver())
+			.await
+			.unwrap();
+		total.unwrap_or_default()
+	};
+	let billed_before = spend("alice", None).await;
+
 	let outcome = if backpressure {
 		memory::Outcome::Candidates(
 			review_pressure::retry_learning(&store, &participant.bank, &proof).await,
@@ -3879,6 +4028,28 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	let memory::Outcome::Candidates(candidates) = outcome else {
 		panic!("learning must return review candidates")
 	};
+	let attribution: (String, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+		&Query::select()
+			.columns(["node", "run_id", "stint_id"])
+			.from("model_calls")
+			.and_where(Expr::col("tenant").eq("acme"))
+			.and_where(Expr::col("purpose").eq("memory_role"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		attribution,
+		(
+			aidash_domain::nodes::NodeName::derived("acme").to_string(),
+			None,
+			None
+		)
+	);
+	assert_eq!(spend("alice", None).await, billed_before);
+	assert!(spend("", Some(&attribution.0)).await > 0);
+
 	assert_eq!(candidates.len(), 2);
 	assert_eq!(candidates[0].content.verification, Verification::Unverified);
 	let extracted: serde_json::Value =
@@ -4198,12 +4369,12 @@ async fn observation_consolidation_keeps_conflicts_and_recomputes_surviving_evid
 
 	let endpoint = format!("{}/v1", server.url);
 	let database = database.await;
-	let (store, _, workspace) =
+	let (store, _, thread) =
 		setup_endpoint_flags(&database, bounds, &endpoint, (false, true, false)).await;
 	let participant = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -4388,11 +4559,11 @@ async fn listing_enforces_the_provenance_budget_separately_from_bank_unit_count(
 ) {
 	use aidash_server::apps::registry::models::Definition;
 	let database = database.await;
-	let (store, _, workspace) = setup(&database, bounds).await;
+	let (store, _, thread) = setup(&database, bounds).await;
 	let bank = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -4466,55 +4637,66 @@ async fn listing_enforces_the_provenance_budget_separately_from_bank_unit_count(
 
 #[rstest]
 #[tokio::test]
-async fn participant_memory_requires_an_enabled_provider_initially_and_after_upgrade(
+async fn participant_upgrade_to_builtin_preserves_indexed_bank_until_cleared(
 	#[future] database: DatabaseFixture,
 	bounds: Bounds,
 ) {
 	let database = database.await;
-	let (store, registry, workspace) = setup(&database, bounds).await;
-	let disabled =
-		json!({"model":reference("m"),"instructions":"Memory is disabled","tools":[],"skills":[]});
+	let (store, registry, thread) = setup(&database, bounds).await;
+	let default_agent =
+		json!({"model":reference("m"),"instructions":"Default memory","tools":[],"skills":[]});
 	registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			entry("agent", "disabled", disabled.clone()),
+			entry("agent", "default-memory", default_agent.clone()),
 		)
 		.await
 		.unwrap();
+	let actor = administrator(&store).await;
 	let initial = memory::create_participant(
 		&store,
-		&administrator(&store).await,
-		workspace,
+		&actor,
+		thread,
 		memory::CreateParticipant {
-			agent: reference("disabled"),
+			agent: reference("default-memory"),
 		},
 	)
 	.await
 	.unwrap();
-	let enabled = memory::create_participant(
+	let builtin = reference("aidash.memory");
+	let read = |bank: Bank, provider: EntityRef| memory::ReadBank { provider, bank };
+	assert!(
+		memory::list(&store, &actor, read(initial.bank.clone(), builtin.clone()))
+			.await
+			.unwrap()
+			.is_empty()
+	);
+
+	let participant = memory::create_participant(
 		&store,
-		&administrator(&store).await,
-		workspace,
+		&actor,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
 	)
 	.await
 	.unwrap();
+	let id = Uuid::now_v7();
 	memory::mutate(
 		&store,
-		&administrator(&store).await,
+		&actor,
 		mutation(
-			&enabled.bank,
+			&participant.bank,
 			Change::Add {
-				id: Uuid::now_v7(),
+				id,
 				content: content("Previously enabled memory"),
 			},
 		),
 	)
 	.await
 	.unwrap();
-	let mut version = entry("agent", "a", disabled);
+	let mut version = entry("agent", "a", default_agent);
 	version.version = "1.1.0".into();
 	registry
 		.register(
@@ -4523,66 +4705,96 @@ async fn participant_memory_requires_an_enabled_provider_initially_and_after_upg
 		)
 		.await
 		.unwrap();
-	let upgraded = memory::upgrade_participant(
-		&store,
-		&administrator(&store).await,
-		enabled.bank,
-		memory::UpgradeParticipant {
-			agent: EntityRef {
-				id: "a".into(),
-				version: "1.1.0".into(),
-			},
-			expected_revision: 1,
+	// The fixture approves catalog entries when issuing the Subject. The new
+	// Agent version must be approved before the participant can upgrade to it.
+	let actor = administrator(&store).await;
+	let upgrade = || memory::UpgradeParticipant {
+		agent: EntityRef {
+			id: "a".into(),
+			version: "1.1.0".into(),
 		},
+		expected_revision: 1,
+	};
+	let result =
+		memory::upgrade_participant(&store, &actor, participant.bank.clone(), upgrade()).await;
+	assert!(
+		matches!(&result, Err(aidash_server::Error::Conflict(message)) if message == "clear the bank before removing its indexed embedding"),
+		"unexpected upgrade result: {result:?}"
+	);
+	let retained = memory::list(
+		&store,
+		&actor,
+		read(participant.bank.clone(), reference("p")),
 	)
 	.await
 	.unwrap();
+	assert!(retained.iter().any(|unit| unit.id == id));
+	// Removing live facts is required before replacing an indexed provider by
+	// the default keyword-only provider; a rejected upgrade is atomic.
+	memory::mutate(
+		&store,
+		&actor,
+		mutation(
+			&participant.bank,
+			Change::Delete {
+				id,
+				expected_revision: 1,
+			},
+		),
+	)
+	.await
+	.unwrap();
+	let upgraded = memory::upgrade_participant(&store, &actor, participant.bank, upgrade())
+		.await
+		.unwrap();
+	assert_eq!(upgraded.revision, 2);
+	assert!(
+		memory::list(&store, &actor, read(upgraded.bank.clone(), builtin))
+			.await
+			.unwrap()
+			.is_empty()
+	);
 	for bank in [initial.bank, upgraded.bank] {
-		let read = memory::list(
-			&store,
-			&administrator(&store).await,
-			memory::ReadBank {
-				provider: reference("p"),
-				bank: bank.clone(),
-			},
-		)
-		.await;
-		assert!(matches!(read, Err(aidash_server::Error::Conflict(_))));
-		let write = memory::mutate(
-			&store,
-			&administrator(&store).await,
-			mutation(
-				&bank,
-				Change::Add {
-					id: Uuid::now_v7(),
-					content: content("Must not be accepted"),
-				},
-			),
-		)
-		.await;
-		assert!(matches!(write, Err(aidash_server::Error::Conflict(_))));
-		let recall = memory::operate(
-			&store,
-			&administrator(&store).await,
-			memory::Operation {
-				operation_id: Uuid::now_v7(),
-				provider: reference("p"),
-				bank,
-				action: memory::Action::Recall {
-					query: RecallQuery {
-						text: "Memory".into(),
-						time: None,
-						kinds: vec![],
-						max_tokens: 1024,
+		assert!(matches!(
+			memory::list(&store, &actor, read(bank.clone(), reference("p"))).await,
+			Err(aidash_server::Error::Conflict(_))
+		));
+		assert!(matches!(
+			memory::mutate(
+				&store,
+				&actor,
+				mutation(
+					&bank,
+					Change::Add {
+						id: Uuid::now_v7(),
+						content: content("Must not be accepted"),
+					}
+				)
+			)
+			.await,
+			Err(aidash_server::Error::Conflict(_))
+		));
+		assert!(matches!(
+			memory::operate(
+				&store,
+				&actor,
+				memory::Operation {
+					operation_id: Uuid::now_v7(),
+					provider: reference("p"),
+					bank,
+					action: memory::Action::Recall {
+						query: RecallQuery {
+							text: "Memory".into(),
+							time: None,
+							kinds: vec![],
+							max_tokens: 1024,
+						}
 					},
-				},
-			},
-		)
-		.await;
-		assert!(
-			matches!(recall, Err(aidash_server::Error::Conflict(_))),
-			"disabled participants cannot call model roles"
-		);
+				}
+			)
+			.await,
+			Err(aidash_server::Error::Conflict(_))
+		));
 	}
 }
 
@@ -4658,12 +4870,11 @@ fn extracted_causal_batch_is_atomic_and_replays_stable_admitted_identities_route
 			served.fetch_add(1, Ordering::SeqCst);
 			let context: serde_json::Value = serde_json::from_str(input["messages"][1]["content"].as_str().unwrap()).unwrap();
 			assert_eq!(context["mode"], "retain");
-			let evidence: Vec<Evidence> = serde_json::from_value(context["evidence"].clone()).unwrap();
-			let mut rain = content("大雨が降った。 Heavy rain fell.");
-			rain.evidence = evidence.clone();
-			let mut delay = content("雨で列車が遅れた。 Rain delayed the train.");
-			delay.evidence = evidence;
-			let output = extraction::Extraction { facts: vec![rain, delay], causal: vec![extraction::CausalRelation { cause: 0, effect: 1, weight: 0.9 }] };
+			// #1163: extraction enforces its narrow contract as structured output.
+			assert_eq!(input["response_format"], extraction::Extraction::response_format());
+			let fact = |text: &str, evidence: Vec<usize>| extraction::ExtractedFact { text: text.into(), kind: extraction::ExtractedKind::World, learning: Learning::Fact, occurred: None, entities: vec![], evidence };
+			// The third fact cites evidence that was not supplied: it alone is dropped.
+			let output = extraction::Extraction { facts: vec![fact("大雨が降った。 Heavy rain fell.", vec![0]), fact("雨で列車が遅れた。 Rain delayed the train.", vec![0]), fact("Unsupported claim", vec![7])], causal: vec![extraction::CausalRelation { cause: 0, effect: 1, weight: 0.9 }, extraction::CausalRelation { cause: 1, effect: 2, weight: 0.4 }] };
 			reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":serde_json::to_string(&output).unwrap()}}],"usage":{"prompt_tokens":1,"completion_tokens":1}})).unwrap()
 		}
 	})).into_server_router())
@@ -4732,11 +4943,14 @@ async fn four_arm_recall_is_native_bounded_and_model_calls_are_memoized_provider
 }
 
 type InferenceInvalidation = (Store, Uuid, Option<serde_json::Value>);
+/// A correction another writer commits while the Run's first inference is in flight.
+type InferenceCorrection = (Store, Actor, Mutation);
 
 #[derive(Clone)]
 struct HomeRunReadsSurviveReindexButTheWriterIsInvalidatedByItsOwnCorrectionState {
 	id: Uuid,
 	invalidate: Arc<Mutex<Option<InferenceInvalidation>>>,
+	correct: Arc<Mutex<Option<InferenceCorrection>>>,
 	reflect: bool,
 	captured: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
 }
@@ -4747,6 +4961,7 @@ fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own_corre
 	HomeRunReadsSurviveReindexButTheWriterIsInvalidatedByItsOwnCorrectionState {
 		id: Uuid::now_v7(),
 		invalidate: Arc::new(Mutex::new(None)),
+		correct: Arc::new(Mutex::new(None)),
 		reflect,
 		captured: Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new())),
 	}
@@ -4763,12 +4978,17 @@ fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own_corre
 	let captured = state.captured.clone();
 	let received = captured.clone();
 	let invalidate = state.invalidate.clone();
+	let correct = state.correct.clone();
 	std::sync::Arc::new({
 		let model = reply(move |request: reinhardt::Request| {
 			let input = request.json::<serde_json::Value>().unwrap();
 			let received = received.clone();
 			let invalidation = invalidate.lock().unwrap().take();
+			let correction = correct.lock().unwrap().take();
 			async move {
+				if let Some((store, actor, mutation)) = correction {
+					memory::mutate(&store, &actor, mutation).await.unwrap();
+				}
 				if let Some((store, run, policy)) = invalidation {
 					if let Some(policy) = policy {
 						aidash_server::authorization::Authorization {
@@ -4785,7 +5005,7 @@ fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own_corre
 					} else {
 						aidash_server::database::native::query(
 							&Query::update()
-								.table(Alias::new("runs"))
+								.table(Alias::new("task_executions"))
 								.value(
 									Alias::new("lease_until"),
 									chrono::Utc::now() - chrono::Duration::seconds(1),
@@ -4798,9 +5018,14 @@ fn home_run_reads_survive_reindex_but_the_writer_is_invalidated_by_its_own_corre
 						.unwrap();
 					}
 				}
-				let context: serde_json::Value =
-					serde_json::from_str(input["messages"][1]["content"].as_str().unwrap())
-						.unwrap();
+				// A reflection Model Call sends its own JSON payload. Run steps
+				// provide the recalled context in Native envelopes.
+				let reflection = input["messages"][1]["content"]
+					.as_str()
+					.and_then(|content| serde_json::from_str::<serde_json::Value>(content).ok())
+					.filter(|payload| reflect && payload["context"].is_array());
+				let context =
+					reflection.unwrap_or_else(|| native_request::captured_context(&input));
 				let mut calls = received.lock().unwrap();
 				calls.push(context);
 				let (name, arguments) = if calls.len() == 1 {
@@ -4925,9 +5150,8 @@ fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results_route
         let capture = capture.clone();
         async move {
             let input: serde_json::Value = serde_json::from_str(input["messages"][1]["content"].as_str().unwrap()).unwrap();
-            let mut result = content("Learned from a complete journal. 完全な記録からの候補。");
-            result.kind = Kind::Experience;
-            result.evidence = serde_json::from_value(input["evidence"].clone()).unwrap();
+            let all: Vec<usize> = (0..input["evidence"].as_array().unwrap().len()).collect();
+            let result = extraction::ExtractedFact { text: "Learned from a complete journal. 完全な記録からの候補。".into(), kind: extraction::ExtractedKind::Experience, learning: Learning::Fact, occurred: None, entities: vec![], evidence: all };
             let mut pending = result.clone();
             pending.learning = Learning::Procedure;
             pending.text = "Pending procedure from the same journal / 同じ記録に基づく未承認の手順".into();
@@ -5055,7 +5279,7 @@ async fn memory_mutate_after_the_subnode_ended_is_refused(
 	// Arrange: a Run of an Agent that has a Memory provider, claimed through the
 	// real admission.
 	let database = database.await;
-	let (store, registry, workspace) = setup_endpoint_flags_with_window(
+	let (store, registry, thread) = setup_endpoint_flags_with_window(
 		&database,
 		bounds,
 		"http://127.0.0.1:1/v1",
@@ -5107,7 +5331,7 @@ async fn memory_mutate_after_the_subnode_ended_is_refused(
 	let participant = memory::create_participant(
 		&store,
 		&actor,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: agent_ref.clone(),
 		},
@@ -5117,7 +5341,7 @@ async fn memory_mutate_after_the_subnode_ended_is_refused(
 	let task = store
 		.create_task(
 			&TEST_FIXTURE,
-			workspace,
+			thread,
 			&NewTask {
 				title: "Remember".into(),
 				description: "Remember something".into(),
@@ -5133,7 +5357,7 @@ async fn memory_mutate_after_the_subnode_ended_is_refused(
 	memory::assign_participant(
 		&store,
 		&actor,
-		workspace,
+		thread,
 		task.id,
 		memory::AssignmentChange {
 			task_revision: task.revision,
@@ -5150,7 +5374,10 @@ async fn memory_mutate_after_the_subnode_ended_is_refused(
 		sandbox: Default::default(),
 		registry,
 		config: Config {
+			smtp: None,
 			scratch_policy: Default::default(),
+			egress_prices: Default::default(),
+			credential_max_seconds: 90 * 24 * 60 * 60,
 			tenancy: aidash_domain::identity::tenancy::TenancyRules::of(
 				aidash_domain::offering::Offering::SelfHosted,
 			),
@@ -5176,6 +5403,7 @@ async fn memory_mutate_after_the_subnode_ended_is_refused(
 			tier_limits: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
 			preview: None,
 			dashboard_origin: "http://localhost:3000".into(),
+			transaction_seed_key: [7; 32],
 		},
 		store,
 		client: runtime_controls.client,
@@ -5221,3 +5449,6 @@ async fn memory_mutate_after_the_subnode_ended_is_refused(
 	late_subnode::assert_waited_at_the_subnode_check(waiting);
 	late_subnode::assert_cancelled(&late_subnode::run_to_its_end(&f, run.id).await);
 }
+
+#[path = "../../execution/tests/support/native_request.rs"]
+mod native_request;

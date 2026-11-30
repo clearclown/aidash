@@ -150,16 +150,6 @@ pub(super) async fn pending(
 			arguments: json!({"url":data["url"]}),
 			definition: json!({"operation":"network.get","method":"GET","targets":data["targets"]}),
 		},
-		"disclosure" if data["operation"] == "search" => PendingAction::WebSearch {
-			name: "web.search".into(),
-			arguments: json!({"query":data["query"],"content":data["content"]}),
-			definition: json!({"operation":data["operation"],"provider":data["provider"],"destination":data["destination"],"attribution":data["attribution"]}),
-		},
-		"disclosure" => PendingAction::PageReading {
-			name: "web.read".into(),
-			arguments: json!({"content":data["content"],"query":data["query"]}),
-			definition: json!({"operation":data["operation"],"provider":data["provider"],"destination":data["destination"],"attribution":data["attribution"]}),
-		},
 		_ => return Err(Error::Invalid("unsupported observed approval kind".into())),
 	})
 }
@@ -243,10 +233,8 @@ fn capability_kind(
 	record: &crate::apps::execution::capabilities::serializers::records::Record,
 ) -> ApprovalKind {
 	match record.kind.as_str() {
-		"tool_call" => ApprovalKind::ToolCall,
 		"outbound" => ApprovalKind::Outbound,
-		_ if record.data["operation"] == "search" => ApprovalKind::WebSearch,
-		_ => ApprovalKind::PageReading,
+		_ => ApprovalKind::ToolCall,
 	}
 }
 async fn capture_capability(
@@ -260,7 +248,7 @@ async fn capture_capability(
 	let run: aidash_domain::Run = crate::database::query_as(
 		&Query::select()
 			.expr(Expr::col(reinhardt::query::ColumnRef::Asterisk))
-			.from(Alias::new("runs"))
+			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(run_id)))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -292,10 +280,8 @@ async fn capture_capability(
 		Ok(ref action) => (action.kind(), action.digest()?),
 		Err(_) => (
 			match record.kind.as_str() {
-				"tool_call" => ApprovalKind::ToolCall,
 				"outbound" => ApprovalKind::Outbound,
-				_ if record.data["operation"] == "search" => ApprovalKind::WebSearch,
-				_ => ApprovalKind::PageReading,
+				_ => ApprovalKind::ToolCall,
 			},
 			digest(&record.data),
 		),
@@ -385,7 +371,7 @@ async fn capture_capability(
 		frame,
 		"capability",
 		Some(run.id),
-		run.workspace_id,
+		run.thread_id,
 		initial_settlement(&record.state, &record.data),
 	)
 	.await
@@ -521,14 +507,14 @@ async fn capture_generation(
 		effect_class: Some("generation".into()),
 	};
 	frame.id = frame.identity();
-	insert(access, frame, "generation", None, job.workspace_id, class).await
+	insert(access, frame, "generation", None, job.thread_id, class).await
 }
 async fn insert(
 	access: &mut Access,
 	frame: ObservationFrame,
 	approval_type: &str,
 	run: Option<Uuid>,
-	workspace: Uuid,
+	thread: Uuid,
 	class: SettlementClass,
 ) -> Result<()> {
 	frame.validate()?;
@@ -541,7 +527,7 @@ async fn insert(
 				"approval",
 				"approval_type",
 				"run_id",
-				"workspace_id",
+				"thread_id",
 				"credential_id",
 				"subject",
 				"frame",
@@ -557,7 +543,7 @@ async fn insert(
 			frame.approval.into(),
 			approval_type.into(),
 			reinhardt::query::IntoValue::into_value(run),
-			workspace.into(),
+			thread.into(),
 			access.identity.credential_id.into(),
 			access.identity.subject.clone().into(),
 			json!(frame).into(),

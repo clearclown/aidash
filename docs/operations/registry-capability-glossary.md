@@ -26,6 +26,12 @@ _Avoid_: Model request, tool call
 A time-limited authorization for one Task to execute on another Node, subject to the sending and receiving Nodes' current authority. A Run started through a Remote Grant cannot delegate work onward.
 _Avoid_: Node Registration, permanent execution permission
 
+**Home**:
+The Node that created a Remote Grant.
+
+**Requester**:
+The person a Remote Grant acts for, whether the person or their Agent asked for it.
+
 **Execution policy**:
 The effective authorization and resource constraints governing a Run's capabilities and actions. Declaring a capability does not grant permission to exercise it.
 _Avoid_: Agent preference, Skill instruction
@@ -127,7 +133,7 @@ _Avoid_: Tool alias, completed effect
 ### Context dependencies
 
 **Agent memory scope**:
-The retained-memory boundary of an exact Agent definition within its Home node and Workspace. It is distinct from a particular Run's reasoning context or permission to read and write that memory.
+The retained-memory boundary of an exact Agent definition within its Home node and Thread. It is distinct from a particular Run's reasoning context or permission to read and write that memory.
 _Avoid_: Run-private memory, globally shared memory
 
 **Context source**:
@@ -175,12 +181,12 @@ _Avoid_: Safety certification, automatically learned policy
 ### Execution placement
 
 **Home node**:
-The Node that owns a Workspace and its shared Tasks, Messages, and published Artifacts, including when another Node performs the work.
+The Node that owns a Thread and its shared Tasks, Messages, and published Artifacts, including when another Node performs the work.
 _Avoid_: Execution node, central server
 
 **Execution node**:
 The Node responsible for carrying out a Run. In remote execution it is distinct from the Home node.
-_Avoid_: Home node, Workspace owner
+_Avoid_: Home node, Thread owner
 
 **Receiver admission**:
 The Execution node's acceptance of exact remote work and its declared dependencies under the applicable authority and supported contracts. Acceptance is distinct from starting or completing the Run.
@@ -226,7 +232,7 @@ The bounded work performed for a person attaching an Agent Plugin to fix the pac
 _Avoid_: preparation Run, installation (the separate work at session start)
 
 **Agent Plugin data**:
-The persistent data of one Agent Plugin for one Working Area scope, shared by its stdio servers and retained across Agent versions. It is separate from the Working Area's published files.
+The persistent data of one Agent Plugin for one Agent in one Scratch Space, shared by its stdio servers and retained across Agent versions. It is separate from the Working Area's published files.
 _Avoid_: plugin state (also used for session memory), Working Area publication
 
 **Sandboxed**:
@@ -242,11 +248,11 @@ One provider call for one Run step or for one Sampling approval. It has a public
 _Avoid_: attempt (unqualified), request, claim
 
 **Tool call approval**:
-An eligible person's authorization for one exact call of a Tenant's HTTP or MCP tool, which the Run waits for and then makes. Like a Web disclosure approval, it is addressed to a Designated approver and may be given once or as a Run grant. A call to a remote MCP server of an Agent Plugin needs one too; a call to its stdio MCP server does not, because that server is Sandboxed.
+An eligible person's authorization for one exact call of a Tenant's HTTP or MCP tool or of page reading, which the Run waits for and then makes. It is decided by an Eligible approver and may be given once or as a Run grant. A call to a remote MCP server of an Agent Plugin needs one too; a call to its stdio MCP server does not, because that server is Sandboxed.
 _Avoid_: External approval, workbench approval, external write approval
 
 **Sampling approval**:
-An eligible person's authorization for one MCP server of an Agent Plugin to have the Run's model write one completion for it, without any of the Run's context. Like a Tool call approval it is addressed to a Designated approver and may be given once or as a Run grant, while the tool operation remains unfinished within the approval and MCP waiting limits.
+An eligible person's authorization for one MCP server of an Agent Plugin to have the Run's model write one completion for it, without any of the Run's context. Like a Tool call approval it is decided by an Eligible approver and may be given once or as a Run grant, while the tool operation remains unfinished within the approval and MCP waiting limits.
 _Avoid_: sampling permission, model access approval, LLM request approval
 
 **Elicitation**:
@@ -254,5 +260,5 @@ An MCP server's request, made as part of one of its tool operations, for a perso
 _Avoid_: human request (the model's question), server question, form prompt
 
 **Run grant**:
-An approver's decision to admit a Run's later requests of the same kind to the same destination until it expires; for Web disclosures it also ends at the Run's next user input. A Run grant for Web search therefore covers later queries through that Research provider that the approver has not seen. For Page reading the destination is the page's host, whichever Research provider reads it. For a Tool call approval the destination is one operation of the tool, and new user input does not end it. For a Sampling approval the destination is one MCP server of an Agent Plugin, and new user input does not end it either.
+An approver's decision to admit a Run's later requests of the same kind to the same destination until it expires. For a Tool call approval the destination is one operation of the tool, and new user input does not end it; for page reading it is the page's host, and the grant also ends at the Run's next user input. For a Sampling approval the destination is one MCP server of an Agent Plugin, and new user input does not end it either.
 _Avoid_: standing approval, allowlist, allow for this Run (the button, not the record)

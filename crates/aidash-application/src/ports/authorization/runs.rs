@@ -17,7 +17,7 @@ pub trait RunControlScope: Send {
 	fn set_context(&mut self, context: Value);
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource;
 	async fn run(&mut self, id: Uuid) -> Result<Option<RawRun>>;
-	async fn workspace(&mut self, id: Uuid) -> Result<Resource>;
+	async fn thread(&mut self, id: Uuid) -> Result<Resource>;
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()>;
 	async fn run_visible(&mut self, run: &RunInspection) -> Result<bool>;
 	/// What the failed [`Self::run_visible`] found in the Run's reads, in terms
@@ -36,7 +36,12 @@ pub trait RunControlScope: Send {
 	async fn resume_run(&mut self, id: Uuid) -> Result<RunInspection>;
 	/// Answer the call `id` is paused on as declined and let the Run go on, in this transaction.
 	/// `Conflict` when the Run is no longer paused on that call.
-	async fn decline_call(&mut self, id: Uuid, call: &str) -> Result<RunInspection>;
+	async fn decline_call(
+		&mut self,
+		id: Uuid,
+		call: &str,
+		rest_of_run: bool,
+	) -> Result<RunInspection>;
 	async fn finish(self: Box<Self>, result: Result<RunInspection>) -> Result<RunInspection>;
 }
 #[async_trait]

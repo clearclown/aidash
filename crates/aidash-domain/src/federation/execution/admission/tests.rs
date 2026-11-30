@@ -6,7 +6,7 @@ use serde_json::json;
 fn binding() -> (Record, ExecutionPrincipal, Description) {
 	let task = crate::Task {
 		id: Uuid::from_u128(1),
-		workspace_id: Uuid::from_u128(2),
+		thread_id: Uuid::from_u128(2),
 		title: "Task".into(),
 		description: String::new(),
 		status: crate::TaskStatus::Open,
@@ -15,11 +15,13 @@ fn binding() -> (Record, ExecutionPrincipal, Description) {
 		created_by: "source-subject".into(),
 		dependencies: vec![],
 		parent_id: None,
+		started_by_duty: None,
 		revision: 7,
 		created_at: Utc::now(),
 	};
 	let inspection = super::super::tests::inspection();
 	let description = Description {
+		authorization_details: Vec::new(),
 		grant_id: Uuid::from_u128(3),
 		source_node: "aidash://home".into(),
 		target_node: "aidash://receiver".into(),
@@ -28,7 +30,7 @@ fn binding() -> (Record, ExecutionPrincipal, Description) {
 		task,
 		inspection,
 		expires_at: Utc::now(),
-		semantic: crate::semantic::remote::Binding::Disabled { summarizer: None },
+		semantic: crate::semantic::remote::Binding::Disabled {},
 	};
 	let identity = ExecutionPrincipal {
 		tenant: "receiver-tenant".into(),
@@ -51,6 +53,33 @@ fn binding() -> (Record, ExecutionPrincipal, Description) {
 }
 
 #[rstest]
+fn the_request_rides_the_description_only_when_there_is_one(
+	binding: (Record, ExecutionPrincipal, Description),
+) {
+	use crate::federation::tool_lists::{FederationToolRequest, ToolAuthorizationDetail};
+	let (_, _, mut description) = binding;
+	assert!(
+		serde_json::to_value(&description)
+			.unwrap()
+			.get("authorization_details")
+			.is_none()
+	);
+	description.authorization_details = vec![ToolAuthorizationDetail::new(
+		&FederationToolRequest::defaults(),
+	)];
+	let wire = serde_json::to_value(&description).unwrap();
+	assert_eq!(
+		wire["authorization_details"][0]["type"],
+		"aidash.federation.tools"
+	);
+	let back: Description = serde_json::from_value(wire).unwrap();
+	assert_eq!(
+		back.authorization_details,
+		description.authorization_details
+	);
+}
+
+#[rstest]
 fn identical_admission_retains_the_original_binding(
 	binding: (Record, ExecutionPrincipal, Description),
 ) {
@@ -62,6 +91,82 @@ fn identical_admission_retains_the_original_binding(
 	);
 	assert_eq!(record.view(&description).id, record.id);
 	assert_eq!(record.view(&description).expires_at, description.expires_at);
+}
+
+/// The Home renews the grant and its tool Request changes between describes; neither
+/// ends the admission (ADR 0139).
+#[rstest]
+fn a_renewed_grant_or_a_changed_tool_request_keeps_the_admission(
+	binding: (Record, ExecutionPrincipal, Description),
+) {
+	let (record, identity, mut description) = binding;
+	description.expires_at += chrono::Duration::hours(1);
+	description.authorization_details =
+		vec![crate::federation::tool_lists::ToolAuthorizationDetail::new(
+			&crate::federation::tool_lists::FederationToolRequest::defaults(),
+		)];
+	assert!(
+		record
+			.matches(&identity, &["mapped".into(), "agent".into()], &description)
+			.unwrap()
+	);
+}
+
+/// The admission keeps the Request the Home last described, widened or narrowed, so checks that
+/// hold no Home connection read it (ADR 0139, decision 12); nothing else it pinned moves.
+#[rstest]
+fn the_admission_keeps_the_request_the_home_last_described(
+	binding: (Record, ExecutionPrincipal, Description),
+) {
+	use crate::federation::tool_lists::{
+		FederationToolRequest, HostPattern, ToolAuthorizationDetail, ToolList, ToolPattern,
+	};
+	let (mut record, identity, description) = binding;
+	let chain = ["mapped".to_owned(), "agent".to_owned()];
+	let request = |tools: &[&str], hosts: &[&str]| {
+		vec![ToolAuthorizationDetail::new(&FederationToolRequest {
+			tools: ToolList::new(tools.iter().map(|tool| ToolPattern::new(*tool).unwrap()))
+				.unwrap(),
+			hosts: hosts
+				.iter()
+				.map(|host| HostPattern::new(*host).unwrap())
+				.collect(),
+		})]
+	};
+	let described = |details| {
+		let mut fresh = description.clone();
+		fresh.authorization_details = details;
+		// A renewal moves the expiry the admission does not take.
+		fresh.expires_at += chrono::Duration::hours(1);
+		fresh
+	};
+	let stored = |record: &Record| {
+		serde_json::from_value::<Description>(record.description.clone()).unwrap()
+	};
+	// The Home answers an ask by adding `shell` and a host.
+	let widened = described(request(&["shell", "thread_*"], &["example.com"]));
+	record.description = record.with_tool_request(&widened).unwrap().unwrap();
+	assert_eq!(
+		stored(&record).authorization_details,
+		widened.authorization_details
+	);
+	assert_eq!(stored(&record).expires_at, description.expires_at);
+	assert!(record.matches(&identity, &chain, &widened).unwrap());
+	// Described again unchanged: nothing to write.
+	assert!(record.with_tool_request(&widened).unwrap().is_none());
+	// The Home narrows its tools and hosts.
+	let narrowed = described(request(&["thread_*"], &[]));
+	record.description = record.with_tool_request(&narrowed).unwrap().unwrap();
+	assert_eq!(
+		stored(&record).authorization_details,
+		narrowed.authorization_details
+	);
+	// A Request withdrawn altogether is stored as a Description without one.
+	let none = described(Vec::new());
+	record.description = record.with_tool_request(&none).unwrap().unwrap();
+	assert!(record.description.get("authorization_details").is_none());
+	assert!(record.with_tool_request(&description).unwrap().is_none());
+	assert!(record.matches(&identity, &chain, &description).unwrap());
 }
 
 #[rstest]
@@ -209,4 +314,48 @@ fn cancelled_admission_keeps_original_binding_but_rejects_fresh_authority(
 			.unwrap()
 	);
 	assert_eq!(record.view(&description).id, record.id);
+}
+
+#[rstest::rstest]
+#[case::thinking(crate::RunPhase::Thinking, 3, true)]
+#[case::waiting_past_its_lifetime(crate::RunPhase::Waiting, 7, true)]
+#[case::never_started(crate::RunPhase::Ready, 0, false)]
+fn a_receiver_serves_its_home_for_a_started_run_past_the_lifetime(
+	#[case] phase: crate::RunPhase,
+	#[case] step: i32,
+	#[case] served: bool,
+) {
+	let now = chrono::Utc::now();
+	let lapsed = now - chrono::Duration::seconds(1);
+	assert_eq!(
+		serves_home(phase, crate::RunControl::Active, step, lapsed, now),
+		served
+	);
+	// Within its lifetime even a Run that never started is served.
+	assert!(serves_home(
+		crate::RunPhase::Ready,
+		crate::RunControl::Active,
+		0,
+		now + chrono::Duration::hours(1),
+		now
+	));
+}
+
+#[rstest::rstest]
+#[case::completed(crate::RunPhase::Completed, crate::RunControl::Active)]
+#[case::failed(crate::RunPhase::Failed, crate::RunControl::Active)]
+#[case::cancelled_phase(crate::RunPhase::Cancelled, crate::RunControl::Active)]
+#[case::cancelled_control(crate::RunPhase::Waiting, crate::RunControl::Cancelled)]
+fn a_receiver_never_serves_its_home_for_an_ended_run(
+	#[case] phase: crate::RunPhase,
+	#[case] control: crate::RunControl,
+) {
+	let now = chrono::Utc::now();
+	assert!(!serves_home(
+		phase,
+		control,
+		5,
+		now + chrono::Duration::hours(1),
+		now
+	));
 }

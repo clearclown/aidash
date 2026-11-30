@@ -2,8 +2,8 @@
 //!
 //! Plan usage requires `stream: true` and `store: false` and keeps no
 //! conversation state, so every request carries the whole projected context
-//! in `input`. Legacy, Ordered and Native projections retain the observable
-//! messages and tool turns without provider reasoning (ADR 0083). Output is
+//! in `input`. A Run replays its observable messages, Model Turns and
+//! reasoning items (#942, amending ADR 0083). Output is
 //! accepted only from `response.completed`; truncated terminal responses retain
 //! text for bounded MCP sampling. Deltas feed sanitized Inference Progress.
 use super::{CacheSaltKeys, MAX_RESPONSE_BYTES, safe_upstream_reason};
@@ -123,12 +123,14 @@ fn plan_unavailable() -> Error {
 }
 
 /// The model-visible Responses body is shared with request accounting. The
-/// adapter adds only route controls, model configuration and the Tenant salt.
-/// This is the Plan Connection body and stays byte-identical (ADR 0007).
+/// adapter adds only route controls, model configuration, the Tenant salt and
+/// the Run's Sticky-routing id, and moves the instructions to the front of
+/// `input` (see [`lead_with_instructions`]).
 pub(crate) fn request_body(
 	config: &ModelConfig,
 	request: &ModelRequest,
 	salt: Option<&str>,
+	session: Option<&str>,
 ) -> Result<Value> {
 	if request
 		.content_parts
@@ -140,19 +142,73 @@ pub(crate) fn request_body(
 		)));
 	}
 	let mut body = input::encoded_input_body(request)?;
+	drop_unreplayable_reasoning(&mut body);
 	body["model"] = json!(config.model_id);
-	body["instructions"] = json!(format!(
-		"{}{}",
-		salt.unwrap_or_default(),
-		request.instructions
-	));
+	lead_with_instructions(
+		&mut body,
+		&format!("{}{}", salt.unwrap_or_default(), request.instructions),
+	);
 	// Plan usage requires both; neither is configurable (ADR 0007).
 	body["store"] = json!(false);
 	body["stream"] = json!(true);
+	// With `store: false` the provider keeps no reasoning item, so a replayed
+	// item is usable only with its encrypted content, which the provider
+	// returns only when asked (#942). A route with passback off replays none.
+	if config.reasoning_passback() {
+		body["include"] = json!(["reasoning.encrypted_content"]);
+	}
 	if let Some(effort) = config.reasoning_effort {
 		body["reasoning"] = json!({"effort": effort});
 	}
+	// The same value goes in the `session-id` header (see `infer_plan`).
+	if let Some(session) = session {
+		body["prompt_cache_key"] = json!(session);
+	}
 	Ok(body)
+}
+
+/// Send the salt line and the instructions as the first `input` item, a
+/// `developer` message, and leave top-level `instructions` empty (#1188).
+///
+/// From GPT-6.2 on, the provider appends top-level `instructions` after
+/// `input`, beyond every cache breakpoint, and bills them uncached on every
+/// request (OpenAI prompt caching guide). Left there, every request re-sent
+/// the whole instruction block at full price, and the Tenant Cache Salt no
+/// longer started the cached prefix (ADR 0016). As the first item they are
+/// part of every request's reusable prefix. Earlier models render
+/// `instructions` before `input` anyway, so for them only the message
+/// wrapper changes. A body without an `input` array keeps them top-level
+/// rather than losing them.
+fn lead_with_instructions(body: &mut Value, text: &str) {
+	let moved = match body["input"].as_array_mut() {
+		Some(items) => {
+			if !text.is_empty() {
+				items.insert(
+					0,
+					json!({"role":"developer","content":[{"type":"input_text","text":text}]}),
+				);
+			}
+			true
+		}
+		None => false,
+	};
+	body["instructions"] = json!(if moved { "" } else { text });
+}
+
+/// Remove replayed `reasoning` items that carry no encrypted content. Under
+/// `store: false` such an item only names an ID the provider never stored, so
+/// resending it would be rejected; it is left out of every request alike, so
+/// the cached prefix stays stable. Other Responses routes resend items as
+/// received (#942).
+fn drop_unreplayable_reasoning(body: &mut Value) {
+	if let Some(items) = body["input"].as_array_mut() {
+		items.retain(|item| {
+			item["type"] != "reasoning"
+				|| item["encrypted_content"]
+					.as_str()
+					.is_some_and(|content| !content.is_empty())
+		});
+	}
 }
 
 /// OpenRouter's Responses body. It uses flat function tools and no namespace
@@ -181,7 +237,11 @@ fn openrouter_request_body(
 	}
 	body["provider"] = super::provider_preferences(config, media_routes, requirement);
 	if let Some(effort) = config.reasoning_effort {
-		body["reasoning"] = json!({"effort": effort});
+		body["reasoning"] = if matches!(effort, aidash_domain::model::ReasoningEffort::None) {
+			json!({"enabled": false})
+		} else {
+			json!({"effort": effort})
+		};
 	}
 	if let Some(session) = session {
 		body["session_id"] = json!(session);
@@ -258,7 +318,14 @@ impl ResponsesProvider {
 			}
 		}
 		let salt = salt_line(self, request)?;
-		let body = request_body(&self.config, request, salt.as_deref())?;
+		// Plan usage keeps a Run's requests on the machine that holds its cache
+		// only when each one names the Run in a `session-id` header. A body
+		// `prompt_cache_key` alone changed nothing in the #1188 measurements;
+		// with the header, a single Run read at least the previous input minus
+		// 1,024 tokens on 21 of 23 calls instead of none. The value is the
+		// opaque Sticky-routing id (ADR 0115).
+		let session = super::routing_session(self.cache_salt.as_ref(), request)?;
+		let body = request_body(&self.config, request, salt.as_deref(), session.as_deref())?;
 		let context = self.call_context(request.max_output_tokens, request.provider_tools.clone());
 		let source = self.source();
 		// OpenAI may reject an access token that has not expired; one
@@ -269,22 +336,21 @@ impl ResponsesProvider {
 				.resolve(&context, &self.config.endpoint, &source)
 				.await?;
 			let client = self.clients.select(&access)?;
+			let mut call = client
+				.post(format!(
+					"{}/responses",
+					access.endpoint.trim_end_matches('/')
+				))
+				.timeout(deadline)
+				.bearer_auth(access.bearer.expose_secret());
+			if let Some(session) = &session {
+				call = call.header("session-id", session);
+			}
 			let started = std::time::Instant::now();
-			let response = tokio::time::timeout(
-				stall,
-				client
-					.post(format!(
-						"{}/responses",
-						access.endpoint.trim_end_matches('/')
-					))
-					.timeout(deadline)
-					.bearer_auth(access.bearer.expose_secret())
-					.json(&body)
-					.send(),
-			)
-			.await
-			.map_err(|_| Error::InferenceStalled)?
-			.map_err(crate::keyless::send_error)?;
+			let response = tokio::time::timeout(stall, call.json(&body).send())
+				.await
+				.map_err(|_| Error::InferenceStalled)?
+				.map_err(crate::keyless::send_error)?;
 			metrics::histogram!("aidash_model_response_headers_seconds")
 				.record(started.elapsed().as_secs_f64());
 			if response.status().is_success() {
@@ -349,13 +415,6 @@ impl ResponsesProvider {
 		deadline: std::time::Duration,
 		stall: std::time::Duration,
 	) -> Result<ModelResponse> {
-		let version = request.context.projection_version();
-		if !version.is_legacy() && !self.config.supports_projection(version) {
-			return Err(Error::UnsupportedProjection {
-				model: self.config.model_id.clone(),
-				version,
-			});
-		}
 		if self.config.provider_credential.is_some()
 			&& request.max_output_tokens > self.config.output_token_limit()
 		{
@@ -630,6 +689,7 @@ pub(crate) struct Assembler<'a> {
 	streamed: usize,
 	calls: BTreeMap<u64, (Option<String>, Option<String>, u64)>,
 	finished: Option<Result<ModelResponse>>,
+	output_started: bool,
 }
 
 impl<'a> Assembler<'a> {
@@ -654,6 +714,7 @@ impl<'a> Assembler<'a> {
 			streamed: 0,
 			calls: BTreeMap::new(),
 			finished: None,
+			output_started: false,
 		}
 	}
 
@@ -663,8 +724,8 @@ impl<'a> Assembler<'a> {
 		self.finished.is_some()
 	}
 
-	/// Consumes one network chunk; returns whether it carried event data.
-	/// Comments and empty `data:` fields never count as liveness.
+	/// Consumes one network chunk; data is live in both phases, while
+	/// comments are live only before the first output.
 	pub(crate) fn push(&mut self, mut chunk: &[u8]) -> Result<bool> {
 		let stream_limit = self.limit.saturating_mul(STREAM_ENVELOPE_FACTOR);
 		if chunk.len() > stream_limit.saturating_sub(self.received) {
@@ -724,7 +785,7 @@ impl<'a> Assembler<'a> {
 			return Ok(false);
 		}
 		if line[0] == b':' {
-			return Ok(false);
+			return Ok(!self.output_started);
 		}
 		let (name, value) = match line.iter().position(|byte| *byte == b':') {
 			Some(colon) => {
@@ -755,6 +816,22 @@ impl<'a> Assembler<'a> {
 		}
 		let event: Value = serde_json::from_slice(data)
 			.map_err(|error| Error::External(format!("invalid response JSON: {error}")))?;
+		let kind = event["type"].as_str().unwrap_or_default();
+		let output_delta = kind == "response.output_text.delta"
+			|| (self.openrouter && kind == "response.content_part.delta")
+			|| kind == "response.function_call_arguments.delta"
+			|| (kind.starts_with("response.reasoning") && kind.ends_with(".delta"));
+		self.output_started |= (output_delta
+			&& event["delta"]
+				.as_str()
+				.is_some_and(|delta| !delta.is_empty()))
+			|| (kind == "response.output_item.added"
+				&& event["item"]["type"] == "function_call"
+				&& ["call_id", "name", "arguments"].into_iter().any(|key| {
+					event["item"][key]
+						.as_str()
+						.is_some_and(|value| !value.is_empty())
+				}));
 		match event["type"].as_str() {
 			// OpenRouter also emits `response.content_part.delta` for text.
 			Some("response.output_text.delta") => {
@@ -1035,6 +1112,9 @@ fn completed_with_cost(
 	if openrouter {
 		result.provider_activity = super::provider_activity::responses(response);
 	}
+	// Reasoning items are kept as received, in order; the harness decides
+	// whether the Run records and replays them (#942).
+	result.reasoning = aidash_domain::provider::reasoning::Reasoning::from_responses_output(output);
 	let mut refused = false;
 	for item in output {
 		match item["type"].as_str() {
@@ -1079,7 +1159,7 @@ fn completed_with_cost(
 					})?,
 				});
 			}
-			// Provider reasoning is deliberately discarded (ADR 0083).
+			// Reasoning was captured above; other items carry no output.
 			_ => {}
 		}
 	}

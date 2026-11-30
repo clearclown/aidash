@@ -86,7 +86,7 @@ pub async fn due(
 	let retry_at = recovery.retry.map(|r| r.at).filter(|d| *d > now);
 	let due = match &state {
 		RunState::Waiting(wait) => {
-			if let WaitingState::Workspace {
+			if let WaitingState::TaskWait {
 				wake_at,
 				cursor,
 				resume,
@@ -100,11 +100,11 @@ pub async fn due(
 				if scope.input_after(m.id, observed).await? {
 					Some(now)
 				} else if !m.is_local(node) {
-					Some((*wake_at).min(m.updated_at + chrono::Duration::seconds(15)))
+					Some((*wake_at).min(m.updated_at + recovery.home_poll.delay()))
 				} else {
 					Some(
 						scope
-							.workspace_event_after(m.id, *cursor)
+							.thread_event_after(m.id, *cursor)
 							.await?
 							.unwrap_or(*wake_at)
 							.min(*wake_at),
@@ -127,7 +127,7 @@ pub async fn due(
 				if raw.context["binding_snapshot"]["remote"] == true {
 					// Home journals the answer. Poll it through the authorized worker
 					// step after releasing this local scheduling transaction.
-					Some(m.updated_at + chrono::Duration::seconds(1))
+					Some(m.updated_at + recovery.home_poll.delay())
 				} else if scope.human_answered(id).await? {
 					Some(now)
 				} else if let Some(included) = review_candidate_input(raw, wait, id)
@@ -146,6 +146,14 @@ pub async fn due(
 			{
 				match scope.approval(*approval_id).await? {
 					Some(Approval { state, expires_at }) if state == "pending" => expires_at,
+					// Only the Run asks the Home whether its person answered an outbound read of a
+					// Run executing for that Home, so it wakes to ask, as for a person's answer
+					// there, and never at once: nothing on this Node decides the record.
+					Some(Approval { state, .. })
+						if state == crate::capabilities::approvals::AWAITING_HOME =>
+					{
+						Some(m.updated_at + recovery.home_poll.delay())
+					}
 					_ => Some(now),
 				}
 			} else if m.is_local(node) && matches!(wait.as_ref(), WaitingState::Dependencies { .. })
@@ -248,11 +256,29 @@ pub async fn lease(
 				continue;
 			}
 		};
+		if m.lease_owner.is_some() && !cancelled && scope.holds_recoveries() {
+			// The database came back moments ago, so this lease most likely
+			// expired during the outage while its worker kept running. Taking the
+			// Run now would charge it a Lease Recovery its worker never caused;
+			// the worker renews it first, and a dead one's Run is taken once the
+			// hold ends (#786).
+			tracing::info!(run_id = %m.id, "left an expired lease for its owner after a database outage");
+			continue;
+		}
 		if m.lease_owner.is_some() {
 			// The count includes the recovery a lost Isolated Step charged when it
 			// started, so a count above the bound means this claim would be one
 			// recovery too many (#604).
-			if !cancelled && run.recovery.lease_recoveries > LEASE_RECOVERY_LIMIT {
+			// Only a count above the smallest limit a Tenant may set needs its own.
+			let limit = if !cancelled
+				&& run.recovery.lease_recoveries
+					> *aidash_domain::run_state::LEASE_RECOVERY_LIMITS.start()
+			{
+				scope.lease_recovery_limit(m.id).await?
+			} else {
+				LEASE_RECOVERY_LIMIT
+			};
+			if !cancelled && run.recovery.lease_recoveries > limit {
 				let state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
 					target: FailureTarget::Failed,
 					wake_at: now,
@@ -260,7 +286,7 @@ pub async fn lease(
 				}));
 				if let Some(owned) = scope.repair_lease(m, token, seconds).await? {
 					let reason = format!(
-						"The worker process stopped {LEASE_RECOVERY_LIMIT} times in a row while running this step, so Aidash stopped retrying it."
+						"This step was taken over from its worker {limit} times in a row because the worker stopped, stalled or was cut off from the database, so Aidash stopped retrying it."
 					);
 					scope
 						.crash_loop(
@@ -280,6 +306,10 @@ pub async fn lease(
 			// charged when their Isolated Step acquired the gate, so a Run that
 			// only waited behind another Isolated Step is not charged again.
 			run.recovery.lease_recoveries = run.recovery.lease_recoveries.max(1);
+		}
+		// A cancellation is finished regardless of the queue, as `due` lets it.
+		if !cancelled && !scope.rejoin(m.id).await? {
+			continue;
 		}
 		if let Some(claimed) = scope.lease(&run, token, seconds, node).await? {
 			if claimed.recovery.lease_recoveries > 0 {
@@ -357,6 +387,21 @@ pub async fn claim(repository: &dyn ActivationRepository, envelope: &Envelope) -
 		scope.commit().await?;
 		return Ok(Handoff::Recorded);
 	}
+	if scope.holds_recoveries()
+		&& refreshed.metadata.control != RunControl::Cancelled
+		&& refreshed.metadata.lease_owner.is_some()
+		&& refreshed
+			.metadata
+			.lease_until
+			.is_some_and(|until| until <= now)
+	{
+		// `lease` left this expired lease for its owner after an outage. Come back
+		// once the hold is over instead of renotifying at once (#786).
+		let retry = now + chrono::Duration::seconds(i64::from(repository.lease_seconds()));
+		scope.defer(row.id, Some(retry)).await?;
+		scope.commit().await?;
+		return Ok(Handoff::Recorded);
+	}
 	let due = due(scope.as_mut(), &refreshed, now, repository.node_id()).await?;
 	scope.defer(row.id, due).await?;
 	scope.commit().await?;
@@ -372,24 +417,26 @@ pub enum Publication {
 pub async fn publish(
 	repository: &dyn ActivationRepository,
 	transport: &dyn ActivationTransport,
+	position: Option<StreamPosition>,
 ) -> Result<Publication> {
 	if transport.disconnected() {
 		return Err(unavailable());
 	}
 	let mut visibility = repository.visibility().await?;
 	let token = Uuid::new_v4();
-	let rows = repository.publish_batch(token).await?;
+	let rows = repository.publish_batch(token, position).await?;
 	// A broker acknowledgement never retains the ordinary-state visibility lock.
 	visibility.suspend().await?;
 	let count = rows.len();
+	let stream = position.map(|p| p.created);
 	let mut sends = futures_util::stream::iter(rows.into_iter().map(|row| async move {
-		if !transport
+		let Publish::Stored { sequence } = transport
 			.publish(&row.envelope(repository.node_id()), row.publication_epoch)
 			.await?
-		{
+		else {
 			return Ok(false);
-		}
-		repository.published(&row, token).await?;
+		};
+		repository.published(&row, token, sequence, stream).await?;
 		metrics::counter!("aidash_activation_published_total").increment(1);
 		Result::Ok(true)
 	}))

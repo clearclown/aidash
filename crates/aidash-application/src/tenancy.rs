@@ -66,8 +66,6 @@ pub enum DeploymentScopeReason {
 	ApprovalObservation,
 	/// Claiming and publishing the event outbox.
 	OutboxDispatch,
-	/// Claiming and delivering delegations that are due for a retry.
-	DelegationRetry,
 	/// Listing and reconciling generation requests and foreign generation
 	/// intents.
 	GenerationReconcile,
@@ -76,8 +74,7 @@ pub enum DeploymentScopeReason {
 	/// Semantic retention, engine jobs, memory decay and cleanup.
 	SemanticMaintenance,
 	/// Pruning inference progress, purging workbench and incident evidence,
-	/// display retention, and purging Research evidence and catching up the
-	/// Runs whose evidence was revoked.
+	/// and display retention.
 	Retention,
 	/// Listing atomic transactions that need recovery.
 	TransactionRecovery,
@@ -114,15 +111,23 @@ pub enum DeploymentScopeReason {
 	/// Mapping. The Tenant's name is drawn inside the transaction (ADR 0050),
 	/// so no Tenant Scope can name it when the transaction begins.
 	TenantCreation,
+	/// Host Access first-run and administrator recovery.
+	Bootstrap,
 	/// Revalidating External Identities that have work in any Tenant, and
 	/// stopping a disabled identity's Runs in every Tenant.
 	IdentityStatus,
 	/// Resolving an inbound peer's local Tenant, until #241 gives every Node a
 	/// Tenant.
 	FederationInbound,
-	/// Finding the Tenant of a Run, a Workspace or a remote operation from the
+	/// Finding the Tenant of a Run, a Thread or a remote operation from the
 	/// row that records it, when the caller names only an id.
 	RunTenant,
+	/// Resolve the Tenant of a Scratch Space named by an operator.
+	ScratchSpaceTenant,
+	/// Finding due Duties and the started ticks whose Runs ended, across
+	/// Tenants (#557, #1011). Each one is then handled in its Tenant's scope,
+	/// as its Requester.
+	DutyTicks,
 	/// Reading current Data Protection policies along a Run's delegation ancestry.
 	DataProtectionEvaluation,
 	/// Finding the owner, and so the Tenant, of a Plan Connection a Run's
@@ -145,6 +150,9 @@ pub enum DeploymentScopeReason {
 	/// Purging a deleted Tenant's data after its grace period, and deleting the
 	/// audit history that outlived a purge (ADR 0061).
 	TenantPurge,
+	/// Read-only discovery of Remote Grants near expiry whose Run still lives;
+	/// each renewal is then evaluated and written in the grant's own Tenant.
+	RemoteGrantRenewal,
 	/// Read-only discovery of Node purges; erasure uses the owning Tenant.
 	NodePurge,
 	/// The `demo-data` command and the sign-in step that fulfils Demo
@@ -162,7 +170,6 @@ impl DeploymentScopeReason {
 			Self::ActivationClaim => "activation-claim",
 			Self::ApprovalObservation => "approval-observation",
 			Self::OutboxDispatch => "outbox-dispatch",
-			Self::DelegationRetry => "delegation-retry",
 			Self::GenerationReconcile => "generation-reconcile",
 			Self::SemanticIndexing => "semantic-indexing",
 			Self::SemanticMaintenance => "semantic-maintenance",
@@ -179,9 +186,12 @@ impl DeploymentScopeReason {
 			Self::DeploymentAdministration => "deployment-administration",
 			Self::IdentityTenants => "identity-tenants",
 			Self::TenantCreation => "tenant-creation",
+			Self::Bootstrap => "bootstrap",
 			Self::IdentityStatus => "identity-status",
 			Self::FederationInbound => "federation-inbound",
 			Self::RunTenant => "run-tenant",
+			Self::ScratchSpaceTenant => "scratch-space-tenant",
+			Self::DutyTicks => "duty-ticks",
 			Self::DataProtectionEvaluation => "data-protection-evaluation",
 			Self::PlanConnectionOwner => "plan-connection-owner",
 			Self::OAuthAuthorization => "oauth-authorization",
@@ -190,6 +200,7 @@ impl DeploymentScopeReason {
 			Self::MarketplaceDistribution => "marketplace-distribution",
 			Self::UsageSampling => "usage-sampling",
 			Self::TenantPurge => "tenant-purge",
+			Self::RemoteGrantRenewal => "remote-grant-renewal",
 			Self::NodePurge => "node-purge",
 			Self::DemoData => "demo-data",
 			#[cfg(feature = "test-support")]
@@ -204,7 +215,6 @@ impl DeploymentScopeReason {
 			Self::ActivationClaim
 			| Self::ApprovalObservation
 			| Self::OutboxDispatch
-			| Self::DelegationRetry
 			| Self::SemanticMaintenance
 			| Self::GenerationReconcile
 			| Self::Retention
@@ -216,6 +226,7 @@ impl DeploymentScopeReason {
 			| Self::DeploymentAdministration
 			| Self::IdentityTenants
 			| Self::TenantCreation
+			| Self::Bootstrap
 			| Self::IdentityStatus
 			| Self::MarketplaceDistribution
 			| Self::TenantPurge
@@ -228,11 +239,14 @@ impl DeploymentScopeReason {
 			| Self::DeploymentAdministratorList
 			| Self::FederationInbound
 			| Self::RunTenant
+			| Self::ScratchSpaceTenant
+			| Self::DutyTicks
 			| Self::DataProtectionEvaluation
 			| Self::PlanConnectionOwner
 			| Self::ActivityObserver
 			| Self::PreviewGateway
 			| Self::UsageSampling
+			| Self::RemoteGrantRenewal
 			| Self::NodePurge => false,
 			#[cfg(feature = "test-support")]
 			Self::TestFixture => true,
@@ -250,6 +264,7 @@ mod tests {
 			TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministratorList)
 				.read_only()
 		);
+		assert!(TenancyScope::Deployment(DeploymentScopeReason::ScratchSpaceTenant).read_only());
 		assert!(!TenancyScope::Deployment(DeploymentScopeReason::Retention).read_only());
 		assert!(!TenancyScope::tenant("acme").unwrap().read_only());
 		assert!(!TenancyScope::NoTenant.read_only());
@@ -260,7 +275,6 @@ mod tests {
 		let reasons = [
 			DeploymentScopeReason::ActivationClaim,
 			DeploymentScopeReason::OutboxDispatch,
-			DeploymentScopeReason::DelegationRetry,
 			DeploymentScopeReason::GenerationReconcile,
 			DeploymentScopeReason::SemanticIndexing,
 			DeploymentScopeReason::SemanticMaintenance,
@@ -277,9 +291,12 @@ mod tests {
 			DeploymentScopeReason::DeploymentAdministration,
 			DeploymentScopeReason::IdentityTenants,
 			DeploymentScopeReason::TenantCreation,
+			DeploymentScopeReason::Bootstrap,
 			DeploymentScopeReason::IdentityStatus,
 			DeploymentScopeReason::FederationInbound,
 			DeploymentScopeReason::RunTenant,
+			DeploymentScopeReason::ScratchSpaceTenant,
+			DeploymentScopeReason::DutyTicks,
 			DeploymentScopeReason::DataProtectionEvaluation,
 			DeploymentScopeReason::PlanConnectionOwner,
 			DeploymentScopeReason::OAuthAuthorization,
@@ -287,6 +304,7 @@ mod tests {
 			DeploymentScopeReason::MarketplaceDistribution,
 			DeploymentScopeReason::UsageSampling,
 			DeploymentScopeReason::TenantPurge,
+			DeploymentScopeReason::RemoteGrantRenewal,
 			DeploymentScopeReason::NodePurge,
 			DeploymentScopeReason::DemoData,
 		];

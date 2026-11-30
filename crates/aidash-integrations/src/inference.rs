@@ -247,16 +247,15 @@ async fn verified_media_routes(
 	}
 	let client = clients.select(&access)?;
 	let mut endpoints = client.get(url).timeout(std::time::Duration::from_secs(15));
-	let mut zdr = (context.data_protection.requirement()
-		== aidash_domain::data_protection::Requirement::Zdr)
-		.then(|| {
-			client
-				.get(format!(
-					"{}/endpoints/zdr",
-					access.endpoint.trim_end_matches('/')
-				))
-				.timeout(std::time::Duration::from_secs(15))
-		});
+	let requirement = context.data_protection.requirement();
+	let mut zdr = requirement.checks_routes().then(|| {
+		client
+			.get(format!(
+				"{}/endpoints/zdr",
+				access.endpoint.trim_end_matches('/')
+			))
+			.timeout(std::time::Duration::from_secs(15))
+	});
 	if !access.bearer.expose_secret().is_empty() {
 		endpoints = endpoints.bearer_auth(access.bearer.expose_secret());
 		zdr = zdr.map(|request| request.bearer_auth(access.bearer.expose_secret()));
@@ -330,8 +329,14 @@ async fn verified_media_routes(
 		if !candidate.reasons.is_empty() {
 			continue;
 		}
-		candidate.reasons =
-			eligible_route(&candidate.tag, endpoints, zdr, &config.model_id, request);
+		candidate.reasons = eligible_route(
+			&candidate.tag,
+			endpoints,
+			zdr,
+			&config.model_id,
+			request,
+			requirement,
+		);
 		if candidate.reasons.is_empty() {
 			eligible.push(candidate.tag.clone());
 		} else {
@@ -394,6 +399,7 @@ fn eligible_route(
 	zdr: Option<&[Value]>,
 	model: &str,
 	request: &ModelRequest,
+	requirement: aidash_domain::data_protection::Requirement,
 ) -> Vec<RouteReason> {
 	let mut reasons = Vec::new();
 	let prefix = format!("{tag}/");
@@ -429,12 +435,10 @@ fn eligible_route(
 			reasons.push(RouteReason::ContextTooLong { estimated, limit });
 		}
 	}
-	if zdr.is_some_and(|routes| {
-		!routes
-			.iter()
-			.any(|endpoint| endpoint["model_id"] == model && endpoint["tag"] == tag)
+	if let Some(reason) = zdr.and_then(|catalog| {
+		crate::data_protection::pinned_route_refusal(catalog, model, tag, requirement)
 	}) {
-		reasons.push(RouteReason::NotZeroDataRetention);
+		reasons.push(reason);
 	}
 	reasons
 }
@@ -472,6 +476,21 @@ pub fn salted_provider(
 		config.plan_connection.as_deref(),
 	)?;
 	match config.provider.as_str() {
+		// A Keyless endpoint speaks Chat Completions on the same adapter;
+		// `request_body` leaves out what only OpenRouter understands (#1169).
+		aidash_domain::model::OPENAI_COMPATIBLE
+			if config.provider_credential.is_none() && !config.uses_plan_connection() =>
+		{
+			config.request_timeout()?;
+			config.stream_stall_timeout()?;
+			Ok(Arc::new(OpenRouterProvider {
+				clients,
+				config,
+				access,
+				context,
+				cache_salt,
+			}))
+		}
 		"openrouter" if !config.uses_plan_connection() => {
 			config.request_timeout()?;
 			config.stream_stall_timeout()?;
@@ -525,17 +544,6 @@ impl ModelProvider for OpenRouterProvider {
 		tokio::time::timeout(deadline, async {
 			request.validate()?;
 
-			// A Run's pinned version was checked at registration and Run
-			// creation; a request forced past them still never reaches the
-			// provider, and never falls back to Legacy (ADR 0015). Legacy is
-			// the baseline every model renders, including auxiliary requests.
-			let version = request.context.projection_version();
-			if !version.is_legacy() && !self.config.supports_projection(version) {
-				return Err(Error::UnsupportedProjection {
-					model: self.config.model_id.clone(),
-					version,
-				});
-			}
 			// Unsupported routes never receive `cache_control` (ADR 0019).
 			if request.cache_breakpoints && !self.config.accepts_cache_breakpoints() {
 				return Err(Error::Invalid(format!(
@@ -704,9 +712,9 @@ fn billed_usage(result: &Result<ModelResponse>) -> Option<&ModelResponse> {
 	}
 }
 
-/// The sticky-routing id every step of a salted Run sends (ADR 0115), on the
+/// The sticky-routing id every Run step sends (ADR 0115), on the
 /// Chat and the Responses transport alike. Absent without a Cache Scope, a Run
-/// or the node's Cache Salt Keys, so Legacy and auxiliary requests send none.
+/// or the node's Cache Salt Keys, so standalone Model Calls send none.
 pub(crate) fn routing_session(
 	keys: Option<&CacheSaltKeys>,
 	request: &ModelRequest,
@@ -717,11 +725,17 @@ pub(crate) fn routing_session(
 	}
 }
 
-/// The OpenRouter chat body. A request from an Agent with a Context Policy
+/// The Chat Completions body. A request from an Agent with a Context Policy
 /// sends `transforms: []`, disabling OpenRouter's middle-out compression so
 /// only that policy reduces context; prune-only requests keep their body.
 /// A salted request's Tenant Cache Salt line starts `system`; it never enters
-/// request metadata or accounting.
+/// request metadata or accounting, and a Keyless endpoint gets it too, since it
+/// still separates Tenants on a shared endpoint.
+///
+/// `provider`, `session_id`, `transforms`, `prompt_cache_options` and
+/// `reasoning` go only to OpenRouter. A Keyless (`openai_compatible`) endpoint
+/// receives only Chat Completions fields, with reasoning effort as the
+/// standard `reasoning_effort` (#1169).
 fn request_body(
 	config: &ModelConfig,
 	request: &ModelRequest,
@@ -743,26 +757,30 @@ fn request_body(
 	}
 	body["model"] = json!(config.model_id);
 	body["max_tokens"] = json!(request.max_output_tokens);
+	if !config.is_openrouter() {
+		if let Some(effort) = config.reasoning_effort {
+			body["reasoning_effort"] = json!(effort);
+		}
+		return body;
+	}
 	if request.disable_provider_transforms {
 		body["transforms"] = json!([]);
 	}
 	body["provider"] = provider_preferences(config, media_routes, requirement);
 	if let Some(effort) = config.reasoning_effort {
-		body["reasoning"] = json!({"effort": effort});
+		body["reasoning"] = if matches!(effort, aidash_domain::model::ReasoningEffort::None) {
+			json!({"enabled": false})
+		} else {
+			json!({"effort": effort})
+		};
 	}
 	if let Some(session) = session {
 		body["session_id"] = json!(session);
 	}
 	if config.explicit_cache_only() {
 		body["prompt_cache_options"] = json!({"mode": "explicit"});
-		// Only Native put a history breakpoint on the previous step. An Ordered
-		// request splices provider activity after `system`, where no
-		// breakpoint ever sat, so marking there would pay a write nothing reads.
 		if request.cache_breakpoints
-			&& matches!(
-				request.context,
-				aidash_domain::provider::ModelContext::Native(_)
-			) && let Some(messages) = body["messages"].as_array_mut()
+			&& let Some(messages) = body["messages"].as_array_mut()
 		{
 			mark_previous_step(messages);
 		}
@@ -773,8 +791,7 @@ fn request_body(
 /// Explicit mode looks up only the breakpoints in the request itself, so the
 /// entry the previous step wrote is read only if its position is marked again:
 /// the last message with content before the last Model Turn, which is where
-/// Native put the history breakpoint on that step (ADR 0115). Native layout
-/// only: the caller must not apply it to an Ordered request.
+/// the history breakpoint sat on that step (ADR 0115).
 fn mark_previous_step(messages: &mut [Value]) {
 	let Some(assistant) = messages
 		.iter()
@@ -831,8 +848,9 @@ fn context_overflow(body: &Value) -> bool {
 /// Largest accepted completion, whether received whole or assembled from a stream.
 const MAX_RESPONSE_BYTES: usize = 1_048_576;
 
-/// Read a streamed completion until `[DONE]`. Only data events reset the stall
-/// timer; provider keepalive comments do not. Endpoints that ignore `stream`
+/// Read a streamed completion until `[DONE]`. Data events reset the stall timer;
+/// provider keepalive comments reset it only until the first output arrives
+/// (see `StreamAssembler::push`). Endpoints that ignore `stream`
 /// and answer with a whole JSON completion are parsed as a non-streamed
 /// response, without progress.
 async fn read_stream(
@@ -996,6 +1014,8 @@ pub fn parse_openai(body: &[u8]) -> Result<ModelResponse> {
 		} else {
 			content.to_owned()
 		},
+		// Kept as received; the harness decides whether the Run records it.
+		reasoning: aidash_domain::provider::reasoning::Reasoning::from_chat_message(message),
 		..usage
 	};
 	if let Some(calls) = message["tool_calls"].as_array() {

@@ -8,7 +8,7 @@ pub(crate) use aidash_application::generation::embedding::{Origin, Reservation};
 pub(crate) async fn reserve_input(
 	access: &mut Access,
 	store: &Store,
-	workspace: Uuid,
+	thread: Uuid,
 	config: &EmbeddingConfig,
 	input: aidash_domain::semantic::EmbeddingInput<'_>,
 	origin: Origin,
@@ -19,7 +19,7 @@ pub(crate) async fn reserve_input(
 		Arc::new(crate::bootstrap::generation_embedding_repository(
 			store, tenancy,
 		)),
-		workspace,
+		thread,
 		config,
 		input,
 		origin,
@@ -30,22 +30,25 @@ pub(crate) async fn reserve_input(
 
 /// `tenancy` is the scope of the reservation: the Tenant whose bank or Run
 /// asks for the embedding, which holds even when no origin lease applies.
+#[allow(clippy::too_many_arguments)] // The optional arm keeps the same origin and scope.
 pub(crate) async fn reserve_many(
 	accesses: &mut [&mut Access],
 	store: &Store,
 	tenancy: aidash_application::tenancy::TenancyScope,
-	workspace: Uuid,
+	thread: Uuid,
 	config: &EmbeddingConfig,
 	text: &str,
 	origin: Origin,
+	optional: bool,
 ) -> Result<Option<Reservation>> {
 	let mut approved = vec![];
 	for access in accesses {
 		access.resume_inherited().await?;
-		let current = aidash_application::generation::embedding::authorize(
+		let current = aidash_application::generation::embedding::authorize_for_search(
 			&mut crate::bootstrap::generation_embedding_authority_scope(access),
 			store.deployment.as_str(),
 			config,
+			optional,
 		)
 		.await;
 		access.suspend().await?;
@@ -58,7 +61,7 @@ pub(crate) async fn reserve_many(
 		Arc::new(crate::bootstrap::generation_embedding_repository(
 			store, tenancy,
 		)),
-		workspace,
+		thread,
 		aidash_domain::semantic::EmbeddingInput::Text(text),
 		origin,
 	)

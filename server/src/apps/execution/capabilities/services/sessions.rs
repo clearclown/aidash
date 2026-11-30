@@ -8,18 +8,9 @@ use crate::{
 	registry::AgentConfig,
 	store::Store,
 };
-use aidash_application::capabilities::sessions as application;
+use aidash_application::capabilities::sessions::{self as application, Initialization};
 use serde_json::Value;
 use uuid::Uuid;
-pub(crate) async fn bind_task(access: &mut Access, task: Uuid, thread: Uuid) -> Result<()> {
-	application::bind_task(
-		&mut crate::bootstrap::session_scope(None, access),
-		task,
-		thread,
-	)
-	.await
-	.map_err(Into::into)
-}
 pub(crate) async fn load(access: &mut Access, id: Uuid) -> Result<Area> {
 	application::load(&mut crate::bootstrap::session_scope(None, access), id)
 		.await
@@ -37,14 +28,20 @@ pub(crate) async fn authorize(access: &mut Access, area: &Area, action: &str) ->
 }
 /// Execution-owned read gate: a core run stays visible only while its working area grants
 /// `file.read` to the caller; runs without a core area are unaffected.
+///
+/// Checking the Area moves the context to the Area's Thread; the reader's own context is
+/// restored afterwards. Under a Run's inherited authority the context is the Thread the
+/// Run may reach, so a producer's Area in a Subnode's Thread must not leave the reader
+/// confined there for the rest of its walk (#1058).
 pub(crate) async fn run_area_readable(access: &mut Access, run: Uuid) -> Result<bool> {
-	if let Some((readable, context)) = access.read_lookups.area(run) {
-		access.context = context;
+	if let Some(readable) = access.read_lookups.area(run) {
 		return Ok(readable);
 	}
-	let readable = area_readable(access, run).await?;
-	let context = access.context.clone();
-	access.read_lookups.remember_area(run, readable, &context);
+	let reader = access.context.clone();
+	let readable = area_readable(access, run).await;
+	access.context = reader;
+	let readable = readable?;
+	access.read_lookups.remember_area(run, readable);
 	Ok(readable)
 }
 
@@ -56,6 +53,15 @@ async fn area_readable(access: &mut Access, run: Uuid) -> Result<bool> {
 	let Some(area) = area else {
 		return Ok(false);
 	};
+	// A Run executing here for another Home is visible through its admission; its receiving
+	// Area never was a reason to hide it, and only the Home person's chain may use the Area.
+	if area.constraints.as_array().is_some_and(|sources| {
+		sources
+			.iter()
+			.any(|source| source["kind"] == aidash_domain::capabilities::sessions::REMOTE_HOME)
+	}) {
+		return Ok(true);
+	}
 	if access.read_lookups.walking() {
 		let messages: Vec<_> = area
 			.constraints
@@ -64,7 +70,7 @@ async fn area_readable(access: &mut Access, run: Uuid) -> Result<bool> {
 			.flatten()
 			.filter(|source| source["kind"] == "message")
 			.filter_map(|source| serde_json::from_value(source["id"].clone()).ok())
-			.map(|id| (area.workspace_id, "message".to_owned(), id))
+			.map(|id| (area.thread_id, "message".to_owned(), id))
 			.collect();
 		access.prepare_read_sources(&messages).await?;
 	}
@@ -76,12 +82,12 @@ async fn area_readable(access: &mut Access, run: Uuid) -> Result<bool> {
 }
 pub(crate) async fn authorize_sources(
 	access: &mut Access,
-	workspace: Uuid,
+	thread: Uuid,
 	constraints: &Value,
 ) -> Result<()> {
 	application::authorize_sources(
 		&mut crate::bootstrap::session_scope(None, access),
-		workspace,
+		thread,
 		constraints,
 	)
 	.await
@@ -171,10 +177,33 @@ pub(crate) async fn initialize(
 	access: &mut Access,
 	run: &Run,
 	config: &AgentConfig,
-) -> Result<()> {
+) -> Result<Initialization> {
 	application::initialize(
 		&mut crate::bootstrap::session_scope(Some(store), access),
 		&run.metadata(),
+		config,
+	)
+	.await
+	.map_err(Into::into)
+}
+/// Bind the receiving Working Area of a Run executing here for another Home, and pin its Agent
+/// version's Reference set into it (ADR 0139). The Home person owning it is the one the Run's
+/// Delegated Run Scratch Space belongs to. The Area is keyed on the Home Thread, as a local Area
+/// is on its Thread (#1008), so follow-up Runs in the same Home Thread for the same Agent and
+/// person reuse it.
+pub(crate) async fn initialize_remote(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+	config: &AgentConfig,
+) -> Result<Initialization> {
+	let metadata = run.metadata();
+	let owner =
+		crate::apps::workspaces::repositories::scratch::remote_person(access, &metadata).await?;
+	application::initialize_remote(
+		&mut crate::bootstrap::session_scope(Some(store), access),
+		&metadata,
+		&owner,
 		config,
 	)
 	.await

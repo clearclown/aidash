@@ -1,7 +1,8 @@
 //! Internal HTTP streaming adapter. The dashboard framework buffers incoming
 //! bodies, so this listener uses Hyper directly; it has no public API routes.
-use aidash_application::egress::{Admission, Authority, Direction, Meter, RequestTimes};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use aidash_application::egress::{
+	Admission, Direction, EgressScopes, ExternalAdmission, Meter, RequestTimes, ServiceRefusal,
+};
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
@@ -23,7 +24,6 @@ use url::Url;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type Body = UnsyncBoxBody<Bytes, BoxError>;
 const IDLE: Duration = Duration::from_secs(30);
-const INDEX_BYTES: usize = 8 * 1024 * 1024;
 const BROKER_ERROR: &str = "x-aidash-broker-error";
 const SECRET_CALL: &str = "x-aidash-secret-call";
 /// Body bytes are debited in batches. Each debit is a PostgreSQL transaction
@@ -54,17 +54,9 @@ const DEBIT_ABANDONED: &str = "egress_debit_abandoned";
 /// The record's error for a body that stopped before its end, unless something
 /// said why: a client that went away, or a response cut short.
 const STREAM_INTERRUPTED: &str = "stream_interrupted";
-/// Connections served at once. Beyond this a connection is refused.
-const CONNECTION_SLOTS: usize = 128;
-/// Refused connections answered at once, and for how long each. Sandboxed code
-/// can open connections freely, so answering them must be bounded too; beyond
-/// this a connection is dropped unanswered.
-const REFUSAL_SLOTS: usize = 8;
-const REFUSAL_WINDOW: Duration = Duration::from_secs(2);
-/// Sandboxed code can fill the slots at will, so the log is thinned. The
-/// counter stays exact.
-const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(10);
-const CONNECTION_LIMIT: &str = "egress_connection_limit";
+/// How often counts of connections that ended before they held a Host
+/// connection limit are written (#845).
+const TALLY_INTERVAL: Duration = Duration::from_secs(60);
 /// How much of a request body may be discarded after the answer, and for how
 /// long. These bytes never leave the gateway, so they are not charged.
 const LINGER_BYTES: u64 = 8 * 1024 * 1024;
@@ -181,11 +173,16 @@ async fn charge_settling(
 	label: &Label,
 	direction: Direction,
 	bytes: u64,
+	cumulative: u64,
 	settling: &mut Settling,
 ) -> Settled {
 	let bytes = bytes.min(usize::MAX as u64) as usize;
 	loop {
-		let cause = match tokio::time::timeout(SETTLE_ATTEMPT, meter.charge(direction, bytes)).await
+		let cause = match tokio::time::timeout(
+			SETTLE_ATTEMPT,
+			meter.charge_cumulative(direction, bytes, cumulative),
+		)
+		.await
 		{
 			Ok(Ok(())) => return Settled::Charged,
 			Ok(Err(error)) => {
@@ -330,25 +327,17 @@ impl Refusal {
 	};
 
 	fn of(error: &aidash_application::Error) -> Self {
-		use aidash_application::Error;
-		match error {
-			Error::Conflict(code) if code == aidash_domain::egress::LIMIT_EXCEEDED => Self::LIMIT,
-			Error::Conflict(code) if code == aidash_domain::egress::OPERATION_EXPIRED => {
-				Self::EXPIRED
-			}
-			Error::Conflict(code) if code == aidash_domain::egress::OPERATION_INACTIVE => {
-				Self::INACTIVE
-			}
-			Error::Refused(code) if code == "egress_budget_exhausted" => Self {
+		use aidash_application::egress::DebitRefusal;
+		match DebitRefusal::of(error) {
+			Some(DebitRefusal::Limit) => Self::LIMIT,
+			Some(DebitRefusal::Expired) => Self::EXPIRED,
+			Some(DebitRefusal::Inactive) => Self::INACTIVE,
+			Some(DebitRefusal::ScopeBudget) => Self {
 				status: StatusCode::TOO_MANY_REQUESTS,
 				code: "egress_budget_exhausted",
 			},
-			Error::Refused(code) if code == "egress_suspended" => Self {
-				status: StatusCode::FORBIDDEN,
-				code: "egress_suspended",
-			},
-			Error::Forbidden | Error::Unauthorized | Error::AuthorityRefused(_) => Self::FORBIDDEN,
-			_ => Self::UNAVAILABLE,
+			Some(DebitRefusal::Forbidden) => Self::FORBIDDEN,
+			None => Self::UNAVAILABLE,
 		}
 	}
 
@@ -375,6 +364,8 @@ struct Debits {
 	/// failed and must not wait on the store a second time.
 	failed_sent: AtomicU64,
 	failed_received: AtomicU64,
+	/// Every request body byte handed on so far, debited or not.
+	total_sent: AtomicU64,
 	/// Every response body byte handed on so far, debited or not.
 	handed: AtomicU64,
 	/// The upload's refusal. Reqwest reports a failed request body only as a
@@ -394,6 +385,7 @@ impl Debits {
 			received: AtomicU64::new(0),
 			failed_sent: AtomicU64::new(0),
 			failed_received: AtomicU64::new(0),
+			total_sent: AtomicU64::new(0),
 			handed: AtomicU64::new(0),
 			refused: OnceLock::new(),
 			interrupted: OnceLock::new(),
@@ -430,9 +422,19 @@ impl Debits {
 	fn count(&self, direction: Direction, bytes: usize) {
 		self.pending(direction)
 			.fetch_add(bytes as u64, Ordering::Relaxed);
-		if matches!(direction, Direction::Received) {
-			self.handed.fetch_add(bytes as u64, Ordering::Relaxed);
+		match direction {
+			Direction::Sent => &self.total_sent,
+			Direction::Received => &self.handed,
 		}
+		.fetch_add(bytes as u64, Ordering::Relaxed);
+	}
+
+	fn cumulative(&self, direction: Direction) -> u64 {
+		match direction {
+			Direction::Sent => &self.total_sent,
+			Direction::Received => &self.handed,
+		}
+		.load(Ordering::Relaxed)
 	}
 
 	/// Debits the pending bytes once a whole batch has accumulated.
@@ -457,7 +459,13 @@ impl Debits {
 			return Ok(());
 		}
 		let amount = usize::try_from(bytes).map_err(|_| Refusal::LIMIT)?;
-		match tokio::time::timeout_at(deadline, self.meter.charge(direction, amount)).await {
+		match tokio::time::timeout_at(
+			deadline,
+			self.meter
+				.charge_cumulative(direction, amount, self.cumulative(direction)),
+		)
+		.await
+		{
 			Ok(Ok(())) => Ok(()),
 			Ok(Err(error)) => {
 				let refusal = Refusal::of(&error);
@@ -484,6 +492,8 @@ impl Debits {
 impl Drop for Debits {
 	fn drop(&mut self) {
 		let sent = *self.sent.get_mut() + *self.failed_sent.get_mut();
+		let sent_target = *self.total_sent.get_mut();
+		let received_target = *self.handed.get_mut();
 		let received = *self.received.get_mut() + *self.failed_received.get_mut();
 		if sent == 0 && received == 0 {
 			return;
@@ -495,9 +505,13 @@ impl Drop for Debits {
 		let label = self.label.clone();
 		runtime.spawn(async move {
 			let mut settling = Settling::new();
-			for (direction, bytes) in [(Direction::Sent, sent), (Direction::Received, received)] {
+			for (direction, bytes, cumulative) in [
+				(Direction::Sent, sent, sent_target),
+				(Direction::Received, received, received_target),
+			] {
 				if bytes > 0 {
-					charge_settling(&*meter, &label, direction, bytes, &mut settling).await;
+					charge_settling(&*meter, &label, direction, bytes, cumulative, &mut settling)
+						.await;
 				}
 			}
 		});
@@ -530,6 +544,17 @@ async fn stopped(receiver: &mut watch::Receiver<Option<Refusal>>) -> Refusal {
 	}
 }
 impl Completion {
+	async fn fail(
+		&mut self,
+		status: StatusCode,
+		error: &'static str,
+		message: &'static str,
+	) -> Response<Body> {
+		self.status = status.as_u16();
+		self.finish(Some(error)).await;
+		failure(status, message)
+	}
+
 	fn interrupted(&mut self, code: &'static str) {
 		let _ = self.debits.interrupted.set(code);
 	}
@@ -652,6 +677,7 @@ impl Completion {
 						&debits.label,
 						direction,
 						bytes,
+						debits.cumulative(direction),
 						&mut settling,
 					)
 					.await
@@ -792,13 +818,27 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteDeadline<S
 /// `CONNECT` is excluded because an upgraded tunnel half-closes through the same
 /// socket and must keep reading what the other side sends.
 #[derive(Clone, Default)]
-struct UnreadBody(Arc<std::sync::atomic::AtomicBool>);
+struct UnreadBody(
+	Arc<std::sync::atomic::AtomicBool>,
+	Arc<std::sync::Mutex<progress::Progress>>,
+);
 impl UnreadBody {
 	fn note<B: hyper::body::Body>(&self, request: &Request<B>) {
-		self.0.store(
-			request.method() != hyper::Method::CONNECT && !request.body().is_end_stream(),
-			Ordering::Relaxed,
-		);
+		let has_body =
+			request.method() != hyper::Method::CONNECT && !request.body().is_end_stream();
+		self.0.store(has_body, Ordering::Relaxed);
+		let mut progress = self.1.lock().unwrap();
+		if request.method() == hyper::Method::CONNECT {
+			progress.disable();
+		} else {
+			progress.note(request.body().size_hint().exact(), has_body);
+		}
+	}
+	fn read(&self, bytes: &[u8]) {
+		self.1.lock().unwrap().read(bytes);
+	}
+	fn incomplete(&self) -> bool {
+		self.1.lock().unwrap().incomplete()
 	}
 }
 
@@ -816,7 +856,7 @@ struct LingeringClose<S> {
 	linger: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
 	closed: bool,
 	/// Told once the answer has been written and the sending side is closed.
-	answered: Option<tokio::sync::oneshot::Sender<()>>,
+	tunnel: Option<Arc<std::sync::Mutex<Option<Arc<proxy::TunnelPermit>>>>>,
 }
 impl<S> LingeringClose<S> {
 	fn new(inner: S, unread: UnreadBody) -> Self {
@@ -826,14 +866,15 @@ impl<S> LingeringClose<S> {
 			bytes_left: LINGER_BYTES,
 			linger: None,
 			closed: false,
-			answered: None,
+			tunnel: None,
 		}
 	}
 
-	/// Reports through `answered` when the answer is out, so that a caller can
-	/// bound the answering apart from the discarding that follows it.
-	fn announcing(mut self, answered: tokio::sync::oneshot::Sender<()>) -> Self {
-		self.answered = Some(answered);
+	fn releasing_tunnel(
+		mut self,
+		tunnel: Arc<std::sync::Mutex<Option<Arc<proxy::TunnelPermit>>>>,
+	) -> Self {
+		self.tunnel = Some(tunnel);
 		self
 	}
 }
@@ -846,8 +887,8 @@ impl<S: tokio::io::AsyncRead + Unpin> LingeringClose<S> {
 			.linger
 			.get_or_insert_with(|| Box::pin(tokio::time::sleep(LINGER_TIME)));
 		if timer.as_mut().poll(cx).is_ready() {
-			// With nothing discarded, closing resets nothing and no answer is at risk.
-			if self.bytes_left < LINGER_BYTES {
+			// Count an upload cut off while its body is still incomplete.
+			if self.bytes_left < LINGER_BYTES && self.unread.incomplete() {
 				metrics::counter!("aidash_egress_linger_limit_total", "limit" => "time")
 					.increment(1);
 			}
@@ -861,6 +902,7 @@ impl<S: tokio::io::AsyncRead + Unpin> LingeringClose<S> {
 				Poll::Ready(Err(_)) => return Poll::Ready(()),
 				Poll::Ready(Ok(())) if buffer.filled().is_empty() => return Poll::Ready(()),
 				Poll::Ready(Ok(())) => {
+					self.unread.read(buffer.filled());
 					self.bytes_left = self.bytes_left.saturating_sub(buffer.filled().len() as u64);
 					if self.bytes_left == 0 {
 						metrics::counter!("aidash_egress_linger_limit_total", "limit" => "bytes")
@@ -878,7 +920,12 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for LingeringClose<S>
 		cx: &mut std::task::Context<'_>,
 		buf: &mut tokio::io::ReadBuf<'_>,
 	) -> std::task::Poll<std::io::Result<()>> {
-		std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+		let before = buf.filled().len();
+		let result = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+		if matches!(result, std::task::Poll::Ready(Ok(()))) {
+			self.unread.read(&buf.filled()[before..]);
+		}
+		result
 	}
 }
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite
@@ -904,56 +951,46 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWr
 		if !self.closed {
 			std::task::ready!(std::pin::Pin::new(&mut self.inner).poll_shutdown(cx))?;
 			self.closed = true;
-			if let Some(answered) = self.answered.take() {
-				let _ = answered.send(());
-			}
 		}
 		if self.unread.0.load(Ordering::Relaxed) {
+			if let Some(tunnel) = self.tunnel.take() {
+				drop(tunnel.lock().unwrap().take());
+			}
 			std::task::ready!(self.poll_discard(cx));
 		}
 		std::task::Poll::Ready(Ok(()))
 	}
 }
 
-pub async fn serve(
-	listener: TcpListener,
-	authority: Arc<dyn Authority>,
-	stopping: watch::Receiver<bool>,
-) -> crate::Result<()> {
-	serve_with_scopes(listener, authority, None, ProxyLimits::default(), stopping).await
+/// Operator settings for one gateway process.
+#[derive(Clone, Debug, Default)]
+pub struct GatewaySettings {
+	pub memory_limit_bytes: Option<u64>,
+	/// The default group is named `shared`; absent Tenants belong to it.
+	pub group: Option<String>,
+	pub tenant_groups: std::collections::HashMap<String, String>,
 }
 
-/// Per-instance proxy capacity. Tenant capacity must be lower than global capacity.
-#[derive(Clone, Copy, Debug)]
-pub struct ProxyLimits {
-	pub global_concurrent: usize,
-	pub tenant_concurrent: usize,
-}
-impl Default for ProxyLimits {
-	fn default() -> Self {
-		Self {
-			global_concurrent: 1024,
-			tenant_concurrent: 32,
-		}
+impl GatewaySettings {
+	fn accepts(&self, tenant: &str) -> bool {
+		let group = self.group.as_deref().unwrap_or("shared");
+		self.tenant_groups
+			.get(tenant)
+			.map_or("shared", String::as_str)
+			== group
 	}
 }
 
-/// Serve legacy External service calls and, when configured, scope proxy calls.
+pub use resources::{RECOMMENDED_OPEN_FILES, open_file_limits};
+
+/// Serve the Execution Pod proxy: Host connections, and External service
+/// requests sent as plain HTTP to [`aidash_domain::egress::SERVICES_HOST`].
 pub async fn serve_with_scopes(
 	listener: TcpListener,
-	authority: Arc<dyn Authority>,
-	scopes: Option<Arc<dyn aidash_application::egress::EgressScopes>>,
-	limits: ProxyLimits,
-	mut stopping: watch::Receiver<bool>,
+	scopes: Arc<dyn EgressScopes>,
+	settings: GatewaySettings,
+	stopping: watch::Receiver<bool>,
 ) -> crate::Result<()> {
-	if limits.tenant_concurrent == 0
-		|| limits.tenant_concurrent >= limits.global_concurrent
-		|| limits.global_concurrent > tokio::sync::Semaphore::MAX_PERMITS
-	{
-		return Err(aidash_application::Error::Invalid(
-			"invalid Egress proxy tunnel capacity".into(),
-		));
-	}
 	let client = reqwest::Client::builder()
 		.redirect(reqwest::redirect::Policy::none())
 		.no_proxy()
@@ -969,125 +1006,96 @@ pub async fn serve_with_scopes(
 		.read_timeout(IDLE)
 		.build()
 		.map_err(crate::http_error)?;
-	let slots = Arc::new(tokio::sync::Semaphore::new(CONNECTION_SLOTS));
-	let refusals = Arc::new(tokio::sync::Semaphore::new(REFUSAL_SLOTS));
-	let mut refused = RefusedConnections::default();
+	serve_with_clients(listener, scopes, settings, stopping, client, public).await
+}
+
+/// The serving loop, with the upstream clients supplied. Tests give it clients
+/// that reach a local stand-in for the package registries.
+async fn serve_with_clients(
+	listener: TcpListener,
+	scopes: Arc<dyn EgressScopes>,
+	settings: GatewaySettings,
+	mut stopping: watch::Receiver<bool>,
+	client: reqwest::Client,
+	public: reqwest::Client,
+) -> crate::Result<()> {
 	let mut connections = tokio::task::JoinSet::new();
-	let tunnels = Arc::new(proxy::TunnelManager::new(stopping.clone(), limits));
+	let tunnels = Arc::new(proxy::TunnelManager::new(stopping.clone()));
+	let memory_limit = resources::memory_limit(settings.memory_limit_bytes);
+	let settings = Arc::new(settings);
+	if let Some((_, hard)) = open_file_limits()
+		&& hard < RECOMMENDED_OPEN_FILES
+	{
+		tracing::warn!(
+			hard,
+			recommended = RECOMMENDED_OPEN_FILES,
+			"Egress gateway open-file limit is low; raise the node's LimitNOFILE"
+		);
+	}
+	let mut sampling = tokio::time::interval(resources::SAMPLE_INTERVAL);
+	sampling.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+	metrics::gauge!("aidash_egress_open_connections_total").set(0);
+	metrics::gauge!("aidash_egress_waiting_connections").set(0);
+	metrics::gauge!("aidash_egress_resource_shortage").set(0);
+	metrics::gauge!("aidash_egress_resource_shortage_by_type", "resource" => "open_files").set(0);
+	metrics::gauge!("aidash_egress_resource_shortage_by_type", "resource" => "memory").set(0);
 	let mut failures = crate::accept::AcceptFailures::new("egress gateway");
+	let mut tallies = tokio::time::interval(TALLY_INTERVAL);
+	tallies.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+	tallies.tick().await;
+	// A write is not cut short at stop: it has taken its counts already.
+	let mut flushes = tokio::task::JoinSet::new();
 	loop {
 		if *stopping.borrow() || stopping.has_changed().is_err() {
 			connections.abort_all();
 			while connections.join_next().await.is_some() {}
 			tunnels.drain().await;
+			while flushes.join_next().await.is_some() {}
+			tunnels.flush_tallies(&*scopes).await;
 			return Ok(());
 		}
 		tokio::select! {
 			_ = stopping.changed() => {},
+			_ = sampling.tick() => resources::sample(&tunnels, memory_limit),
+			_ = tallies.tick() => {
+				let scopes = scopes.clone();
+				let tunnels = tunnels.clone();
+				while flushes.try_join_next().is_some() {}
+				flushes.spawn(async move { tunnels.flush_tallies(&*scopes).await });
+			},
 			Some(_) = connections.join_next(), if !connections.is_empty() => {},
 			accepted = listener.accept() => {
 				let Some((socket, _)) = failures.settle(accepted, &mut stopping).await else { continue; };
-				let Ok(permit) = slots.clone().try_acquire_owned() else {
-					let answering = refusals.clone().try_acquire_owned();
-					refused.note(answering.is_ok());
-					if let Ok(permit) = answering {
-						connections.spawn(async move { let _permit = permit; refuse_connection(socket).await; });
-					}
-					continue;
-				};
-				let authority = authority.clone(); let client = client.clone(); let public = public.clone(); let scopes = scopes.clone(); let tunnels = tunnels.clone();
+				let client = client.clone(); let public = public.clone(); let scopes = scopes.clone(); let tunnels = tunnels.clone(); let settings = settings.clone();
 				connections.spawn(async move {
-					let permit = Arc::new(std::sync::Mutex::new(Some(permit)));
 					let connection_lease = Arc::new(std::sync::Mutex::new(None));
 					let unread = UnreadBody::default();
 					let noting = unread.clone();
+					let lingering_tunnel = connection_lease.clone();
 					let service = service_fn(move |request| {
 						noting.note(&request);
-						let authority=authority.clone(); let client=client.clone(); let public=public.clone(); let scopes=scopes.clone(); let permit=permit.clone(); let tunnels=tunnels.clone(); let connection_lease=connection_lease.clone();
+						let client=client.clone(); let public=public.clone(); let scopes=scopes.clone(); let settings=settings.clone(); let tunnels=tunnels.clone(); let connection_lease=connection_lease.clone();
 						async move {
 							let response = if request.method() == hyper::Method::CONNECT || request.uri().scheme().is_some() {
 								let connect = request.method() == hyper::Method::CONNECT;
-								let mut response = match scopes { Some(scopes) => proxy::forward(request, scopes, tunnels, permit, connection_lease).await, None => refuse(StatusCode::SERVICE_UNAVAILABLE, "egress_scope_unavailable") };
+								// An External service request never becomes a Host connection: it
+								// is not counted, allowlisted or resolved as one (#738).
+								let mut response = if is_services_host(&request) {
+									if connect { refuse(StatusCode::BAD_REQUEST, "external_service_requires_http") } else { forward_service(request, client, public, scopes, tunnels, settings, connection_lease).await }
+								} else { proxy::forward(request, scopes, tunnels, &settings, connection_lease).await };
 								if !connect || response.status() != StatusCode::OK { response.headers_mut().insert(hyper::header::CONNECTION, hyper::header::HeaderValue::from_static("close")); }
 								response
-							} else { forward(request, authority, client, public, scopes).await };
+							} else { refuse(StatusCode::NOT_FOUND, "egress_route_not_found") };
 							Ok::<_,Infallible>(response)
 						}
 					});
 					let _ = hyper::server::conn::http1::Builder::new().timer(TokioTimer::new())
 						.header_read_timeout(IDLE).max_headers(64)
-						.serve_connection(TokioIo::new(LingeringClose::new(WriteDeadline::new(socket, IDLE), unread)), service).with_upgrades().await;
+						.serve_connection(TokioIo::new(LingeringClose::new(WriteDeadline::new(socket, IDLE), unread).releasing_tunnel(lingering_tunnel)), service).with_upgrades().await;
 				});
 			}
 		}
 	}
-}
-
-/// Connections refused since the last log line.
-#[derive(Default)]
-struct RefusedConnections {
-	unlogged: u64,
-	logged_at: Option<Instant>,
-}
-impl RefusedConnections {
-	fn note(&mut self, answered: bool) {
-		let outcome = if answered { "answered" } else { "dropped" };
-		metrics::counter!("aidash_egress_connections_refused_total", "outcome" => outcome)
-			.increment(1);
-		self.unlogged += 1;
-		if self
-			.logged_at
-			.is_none_or(|at| at.elapsed() >= REFUSAL_LOG_INTERVAL)
-		{
-			tracing::warn!(
-				refused = self.unlogged,
-				slots = CONNECTION_SLOTS,
-				"Egress connection slots are full"
-			);
-			self.unlogged = 0;
-			self.logged_at = Some(Instant::now());
-		}
-	}
-}
-
-/// Reads the request head first: closing a socket with unread data resets it,
-/// which can destroy the answer on its way to the client. Only the answering is
-/// bounded by `REFUSAL_WINDOW`; what the client still sends afterwards is
-/// discarded under the wrapper's own limits (#726), as for any refusal.
-async fn refuse_connection(socket: tokio::net::TcpStream) {
-	let unread = UnreadBody::default();
-	let noting = unread.clone();
-	let service = service_fn(move |request| {
-		noting.note(&request);
-		async {
-			let mut response = failure(StatusCode::SERVICE_UNAVAILABLE, CONNECTION_LIMIT);
-			response.headers_mut().insert(
-				hyper::header::CONNECTION,
-				hyper::header::HeaderValue::from_static("close"),
-			);
-			Ok::<_, Infallible>(response)
-		}
-	});
-	let (answered, answering) = tokio::sync::oneshot::channel();
-	let serving = hyper::server::conn::http1::Builder::new()
-		.timer(TokioTimer::new())
-		.keep_alive(false)
-		.header_read_timeout(REFUSAL_WINDOW)
-		.max_headers(64)
-		.serve_connection(
-			TokioIo::new(LingeringClose::new(socket, unread).announcing(answered)),
-			service,
-		);
-	tokio::pin!(serving);
-	tokio::select! {
-		_ = &mut serving => return,
-		answered = tokio::time::timeout(REFUSAL_WINDOW, answering) => {
-			if answered.is_err() {
-				return;
-			}
-		}
-	}
-	let _ = serving.await;
 }
 
 fn target(admission: &Admission, path: &str, query: Option<&str>) -> Result<Url, BoxError> {
@@ -1125,168 +1133,58 @@ fn forwarded_header(name: &str, connection: &[String]) -> bool {
 		&& !connection.iter().any(|v| v == name)
 }
 
-/// A rewritten package index must reach the gateway uncompressed: the client's
-/// own `accept-encoding` would sit beside the gateway's `identity` and let the
-/// index answer with gzip, which the JSON/HTML rewrite cannot read (#679).
-fn request_header_forwarded(name: &str, connection: &[String], rewrites_index: bool) -> bool {
-	forwarded_header(name, connection) && !(rewrites_index && name == "accept-encoding")
+/// A proxied request whose target is the reserved External service host.
+fn is_services_host(request: &Request<hyper::body::Incoming>) -> bool {
+	request
+		.uri()
+		.host()
+		.is_some_and(|host| host.eq_ignore_ascii_case(aidash_domain::egress::SERVICES_HOST))
 }
 
-fn package_url(service: &str, url: &Url) -> bool {
-	url.scheme() == "https"
-		&& url.username().is_empty()
-		&& url.password().is_none()
-		&& url.port_or_known_default() == Some(443)
-		&& matches!(
-			(service, url.host_str()),
-			("core.npm", Some("registry.npmjs.org"))
-				| ("core.pypi", Some("pypi.org" | "files.pythonhosted.org"))
+/// A refusal that names why the service cannot be used and which services the
+/// Scratch Space can use now (#738).
+fn service_refused(refusal: &ServiceRefusal) -> Response<Body> {
+	metrics::counter!("aidash_egress_refused_total", "reason" => refusal.code).increment(1);
+	let body = serde_json::json!({
+		"error": refusal.code,
+		"available_services": refusal.available,
+	});
+	Response::builder()
+		.status(StatusCode::FORBIDDEN)
+		.header("content-type", "application/json")
+		.header("cache-control", "no-store")
+		.body(
+			Full::new(Bytes::from(body.to_string()))
+				.map_err(|never| match never {})
+				.boxed_unsync(),
 		)
-}
-fn package_link(
-	value: &str,
-	source: &Url,
-	origin: &str,
-	token: &str,
-	service: &str,
-) -> Option<String> {
-	let url = source.join(value).ok()?;
-	if !package_url(service, &url) {
-		return None;
-	}
-	let mut url = url;
-	let fragment = url.fragment().map(str::to_owned);
-	url.set_fragment(None);
-	Some(format!(
-		"{}/v1/{token}/{service}/__asset/{}{}",
-		origin.trim_end_matches('/'),
-		URL_SAFE_NO_PAD.encode(url.as_str()),
-		fragment.map(|f| format!("#{f}")).unwrap_or_default()
-	))
-}
-fn rewrite_json(
-	bytes: &[u8],
-	source: &Url,
-	origin: &str,
-	token: &str,
-	service: &str,
-) -> Result<Vec<u8>, BoxError> {
-	fn visit(
-		value: &mut serde_json::Value,
-		source: &Url,
-		origin: &str,
-		token: &str,
-		service: &str,
-	) {
-		match value {
-			serde_json::Value::Array(items) => {
-				for item in items {
-					visit(item, source, origin, token, service);
-				}
-			}
-			serde_json::Value::Object(items) => {
-				for (key, value) in items {
-					if matches!(key.as_str(), "tarball" | "url" | "href")
-						&& let Some(link) = value
-							.as_str()
-							.and_then(|v| package_link(v, source, origin, token, service))
-					{
-						*value = link.into();
-					} else {
-						visit(value, source, origin, token, service);
-					}
-				}
-			}
-			_ => {}
-		}
-	}
-	let mut value = serde_json::from_slice(bytes)?;
-	visit(&mut value, source, origin, token, service);
-	Ok(serde_json::to_vec(&value)?)
-}
-fn rewrite_html(
-	bytes: &[u8],
-	source: &Url,
-	origin: &str,
-	token: &str,
-	service: &str,
-) -> Result<Vec<u8>, BoxError> {
-	let text = std::str::from_utf8(bytes)?;
-	let mut result = String::with_capacity(text.len());
-	let mut rest = text;
-	// PyPI's Simple API uses quoted href attributes. Unknown or foreign links
-	// remain unreachable under the Pod's NetworkPolicy.
-	while let Some(start) = rest.find("href=") {
-		result.push_str(&rest[..start + 5]);
-		rest = &rest[start + 5..];
-		let Some(quote) = rest.chars().next().filter(|c| matches!(c, '\'' | '"')) else {
-			continue;
-		};
-		result.push(quote);
-		rest = &rest[quote.len_utf8()..];
-		let Some(end) = rest.find(quote) else {
-			return Err(io_error("invalid_package_index"));
-		};
-		let value = &rest[..end];
-		let decoded = value.replace("&amp;", "&");
-		result.push_str(
-			&package_link(&decoded, source, origin, token, service)
-				.unwrap_or_else(|| value.to_owned()),
-		);
-		result.push(quote);
-		rest = &rest[end + quote.len_utf8()..];
-	}
-	result.push_str(rest);
-	Ok(result.into_bytes())
+		.unwrap()
 }
 
-async fn forward(
+/// Forwards `http://services.aidash.internal/<service>/<path>`, sent through the
+/// proxy with the process's own credential, to the External service, attaching
+/// its Tenant Secret on the way.
+async fn forward_service(
 	request: Request<hyper::body::Incoming>,
-	authority: Arc<dyn Authority>,
 	client: reqwest::Client,
 	public: reqwest::Client,
-	scopes: Option<Arc<dyn aidash_application::egress::EgressScopes>>,
+	scopes: Arc<dyn EgressScopes>,
+	manager: Arc<proxy::TunnelManager>,
+	settings: Arc<GatewaySettings>,
+	connection_lease: Arc<std::sync::Mutex<Option<Arc<proxy::TunnelPermit>>>>,
 ) -> Response<Body> {
-	if request.uri().scheme().is_some() {
-		return refuse(StatusCode::NOT_FOUND, "egress_route_not_found");
+	let Some(token) = proxy::credential(request.headers()) else {
+		return proxy::auth_required();
+	};
+	let uri = request.uri();
+	if uri.scheme_str() != Some("http")
+		|| uri.port_u16().is_some_and(|port| port != 80)
+		|| uri.authority().is_some_and(|a| a.as_str().contains('@'))
+	{
+		return refuse(StatusCode::BAD_REQUEST, "invalid_egress_route");
 	}
-	let request_path = request.uri().path();
-	let scoped = request_path.starts_with("/v2/services/");
-	let route = if scoped {
-		request_path[13..].to_owned()
-	} else if let Some(path) = request_path.strip_prefix("/v1/") {
-		path.to_owned()
-	} else {
-		return refuse(StatusCode::NOT_FOUND, "egress_route_not_found");
-	};
-	let scope_token = if scoped {
-		let mut values = request
-			.headers()
-			.get_all(hyper::header::AUTHORIZATION)
-			.iter();
-		let token = values
-			.next()
-			.and_then(|v| v.to_str().ok())
-			.and_then(|s| s.split_once(' '))
-			.filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-			.map(|(_, token)| token)
-			.filter(|s| !s.is_empty());
-		if values.next().is_some() || token.is_none() {
-			return refuse(StatusCode::UNAUTHORIZED, "egress_token_required");
-		}
-		token.map(str::to_owned)
-	} else {
-		None
-	};
-	let (token, remainder) = if let Some(token) = scope_token.as_deref() {
-		(token, route.as_str())
-	} else {
-		let Some((token, remainder)) = route.split_once('/') else {
-			return refuse(StatusCode::UNAUTHORIZED, "egress_token_required");
-		};
-		(token, remainder)
-	};
-	let (service, path) = remainder.split_once('/').unwrap_or((remainder, ""));
+	let route = uri.path().trim_start_matches('/');
+	let (service, path) = route.split_once('/').unwrap_or((route, ""));
 	if token.len() > 512
 		|| service.is_empty()
 		|| service.len() > 100
@@ -1296,86 +1194,66 @@ async fn forward(
 	{
 		return refuse(StatusCode::BAD_REQUEST, "invalid_egress_route");
 	}
-	let asset = if let Some(encoded) = path.strip_prefix("__asset/") {
-		if scoped {
-			return refuse(StatusCode::BAD_REQUEST, "invalid_egress_path");
-		}
-		let decoded = URL_SAFE_NO_PAD
-			.decode(encoded)
-			.ok()
-			.and_then(|b| String::from_utf8(b).ok())
-			.and_then(|s| Url::parse(&s).ok());
-		let Some(url) = decoded.filter(|u| package_url(service, u)) else {
-			return refuse(StatusCode::BAD_REQUEST, "invalid_package_url");
-		};
-		Some(url)
-	} else {
-		None
-	};
-	let query = asset
-		.as_ref()
-		.and_then(Url::query)
-		.or_else(|| request.uri().query())
-		.map(str::to_owned);
-	let audit_path = asset.as_ref().map(Url::path).unwrap_or(path);
+	let service = service.to_owned();
+	let path = path.to_owned();
+	let service = service.as_str();
+	let path = path.as_str();
+	let token = token.as_str();
+	let query = request.uri().query().map(str::to_owned);
+	let audit_path = path;
 	let head = request.method() == hyper::Method::HEAD;
 	let query_digest = format!(
 		"{:x}",
 		Sha256::digest(query.as_deref().unwrap_or("").as_bytes())
 	);
 	let admitting = tokio::time::Instant::now();
-	let admitted = if scoped {
-		match scopes {
-			Some(scopes) => {
-				scopes
-					.admit_external(
-						token,
-						service,
-						request.method().as_str(),
-						audit_path,
-						&query_digest,
-					)
-					.await
-			}
-			None => Err(aidash_application::Error::Forbidden),
-		}
-	} else {
-		authority
-			.admit(
-				token,
-				service,
-				request.method().as_str(),
-				audit_path,
-				&query_digest,
-			)
-			.await
-	};
-	let admission_ms = millis(admitting.elapsed());
-	let admission = match admitted {
-		Ok(value) => value,
-		Err(aidash_application::Error::Forbidden | aidash_application::Error::Unauthorized) => {
+	let scope = match manager.resolve(&*scopes, token).await {
+		Ok(scope) => scope,
+		Err(aidash_application::Error::Unauthorized) => return proxy::auth_required(),
+		Err(aidash_application::Error::Forbidden) => {
 			return refuse(StatusCode::FORBIDDEN, "egress_forbidden");
 		}
-		Err(aidash_application::Error::Conflict(code))
-			if code == aidash_domain::egress::OPERATION_EXPIRED =>
-		{
-			return refuse(Refusal::EXPIRED.status, Refusal::EXPIRED.code);
+		Err(_) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "egress_unavailable"),
+	};
+	if !settings.accepts(&scope.id.tenant) {
+		return refuse(StatusCode::FORBIDDEN, "egress_wrong_ip_group");
+	}
+	let (permit, _) = match manager
+		.acquire_watched(&scope, || {
+			Some(manager.watch_space(scopes.clone(), &scope, token))
+		})
+		.await
+	{
+		Ok(acquired) => acquired,
+		Err((status, code)) => {
+			if (status, code) == proxy::FAIR_SHARE_REFUSAL {
+				manager.tally(&scope.id, aidash_domain::egress::SERVICES_HOST, code);
+			}
+			return refuse(status, code);
 		}
-		Err(aidash_application::Error::Conflict(code))
-			if code == aidash_domain::egress::OPERATION_INACTIVE =>
-		{
-			return refuse(Refusal::INACTIVE.status, Refusal::INACTIVE.code);
-		}
-		Err(aidash_application::Error::Conflict(_)) => {
-			return refuse(Refusal::LIMIT.status, Refusal::LIMIT.code);
+	};
+	*connection_lease.lock().unwrap() = Some(Arc::new(permit));
+	let admitted = scopes
+		.admit_external(
+			token,
+			service,
+			request.method().as_str(),
+			audit_path,
+			&query_digest,
+		)
+		.await;
+	let admission_ms = millis(admitting.elapsed());
+	let admission = match admitted {
+		Ok(ExternalAdmission::Admitted(value)) => *value,
+		Ok(ExternalAdmission::Refused(refusal)) => return service_refused(&refusal),
+		Err(aidash_application::Error::Unauthorized) => return proxy::auth_required(),
+		Err(aidash_application::Error::Forbidden) => {
+			return refuse(StatusCode::FORBIDDEN, "egress_forbidden");
 		}
 		Err(aidash_application::Error::Refused(message))
 			if message == "egress_budget_exhausted" =>
 		{
 			return refuse(StatusCode::TOO_MANY_REQUESTS, "egress_budget_exhausted");
-		}
-		Err(aidash_application::Error::Refused(message)) if message == "egress_suspended" => {
-			return refuse(StatusCode::FORBIDDEN, "egress_suspended");
 		}
 		Err(aidash_application::Error::Invalid(message)) if message == "secret_unavailable" => {
 			return refuse(StatusCode::FAILED_DEPENDENCY, "secret_unavailable");
@@ -1448,23 +1326,20 @@ async fn forward(
 		settle_ms: 0,
 	};
 	if remaining.is_zero() {
-		completion.finish(Some("operation_expired")).await;
-		return failure(StatusCode::FORBIDDEN, "egress_expired");
+		return completion
+			.fail(StatusCode::FORBIDDEN, "operation_expired", "egress_expired")
+			.await;
 	}
-	let index = !scoped && admission.definition.builtin_index(service);
-	if asset.is_some() && !index {
-		completion.finish(Some("invalid_package_service")).await;
-		return failure(StatusCode::FORBIDDEN, "egress_forbidden");
-	}
-	let service_url = match asset
-		.clone()
-		.map(Ok)
-		.unwrap_or_else(|| target(&admission, path, query.as_deref()))
-	{
+	let service_url = match target(&admission, path, query.as_deref()) {
 		Ok(url) => url,
 		Err(_) => {
-			completion.finish(Some("invalid_path")).await;
-			return failure(StatusCode::BAD_REQUEST, "invalid_egress_path");
+			return completion
+				.fail(
+					StatusCode::BAD_REQUEST,
+					"invalid_path",
+					"invalid_egress_path",
+				)
+				.await;
 		}
 	};
 	// A brokered request goes to the broker's `/v1/forward` base instead of the
@@ -1476,8 +1351,13 @@ async fn forward(
 			match broker_url(route, &service_url, &base) {
 				Ok(url) => url,
 				Err(_) => {
-					completion.finish(Some("invalid_path")).await;
-					return failure(StatusCode::BAD_REQUEST, "invalid_egress_path");
+					return completion
+						.fail(
+							StatusCode::BAD_REQUEST,
+							"invalid_path",
+							"invalid_egress_path",
+						)
+						.await;
 				}
 			}
 		}
@@ -1500,15 +1380,19 @@ async fn forward(
 			aidash_domain::keyless::Destination::PublicOnly => &public,
 			aidash_domain::keyless::Destination::Permitted => &client,
 			aidash_domain::keyless::Destination::Forbidden => {
-				completion.finish(Some("destination_forbidden")).await;
-				return failure(StatusCode::FORBIDDEN, "egress_forbidden");
+				return completion
+					.fail(
+						StatusCode::FORBIDDEN,
+						"destination_forbidden",
+						"egress_forbidden",
+					)
+					.await;
 			}
 		}
 	};
 	let mut upstream = selected.request(request.method().clone(), upstream_url);
-	let rewrites_index = index && asset.is_none();
 	for (name, value) in request.headers() {
-		if request_header_forwarded(name.as_str(), &connection, rewrites_index)
+		if forwarded_header(name.as_str(), &connection)
 			&& name.as_str()
 				!= admission
 					.definition
@@ -1525,9 +1409,13 @@ async fn forward(
 	if let Some(route) = &admission.route {
 		let Ok(mut value) = hyper::header::HeaderValue::from_str(route.token.expose_secret())
 		else {
-			completion.status = StatusCode::SERVICE_UNAVAILABLE.as_u16();
-			completion.finish(Some("broker_unavailable")).await;
-			return failure(StatusCode::SERVICE_UNAVAILABLE, "broker_unavailable");
+			return completion
+				.fail(
+					StatusCode::SERVICE_UNAVAILABLE,
+					"broker_unavailable",
+					"broker_unavailable",
+				)
+				.await;
 		};
 		value.set_sensitive(true);
 		upstream = upstream.header(SECRET_CALL, value);
@@ -1539,16 +1427,18 @@ async fn forward(
 			aidash_domain::egress::Authentication::Header { name } => {
 				let Ok(mut value) = hyper::header::HeaderValue::from_str(secret.expose_secret())
 				else {
-					completion.finish(Some("secret_unavailable")).await;
-					return failure(StatusCode::FAILED_DEPENDENCY, "secret_unavailable");
+					return completion
+						.fail(
+							StatusCode::FAILED_DEPENDENCY,
+							"secret_unavailable",
+							"secret_unavailable",
+						)
+						.await;
 				};
 				value.set_sensitive(true);
 				upstream.header(name, value)
 			}
 		};
-	}
-	if rewrites_index {
-		upstream = upstream.header("accept-encoding", "identity");
 	}
 	let debits = completion.debits.clone();
 	let mut incoming = request.into_body().into_data_stream();
@@ -1597,8 +1487,13 @@ async fn forward(
 				_ => "the operation deadline passed".to_owned(),
 			};
 			upstream_failed(&completion.debits.label, &cause);
-			completion.finish(Some("upstream_unavailable")).await;
-			return failure(StatusCode::BAD_GATEWAY, "EGRESS_UNAVAILABLE");
+			return completion
+				.fail(
+					StatusCode::BAD_GATEWAY,
+					"upstream_unavailable",
+					"EGRESS_UNAVAILABLE",
+				)
+				.await;
 		}
 	};
 	completion.status = response.status().as_u16();
@@ -1638,8 +1533,7 @@ async fn forward(
 			headers.remove(name);
 		}
 	}
-	// A redirect is followed through the gateway, with a fresh live decision and
-	// another request debit. Streaming uploads are never buffered for replay.
+	// A redirect is followed through the gateway, with a fresh live decision. Streaming uploads are never buffered for replay.
 	if response.status().is_redirection()
 		&& let Some(location) = headers.get("location")
 	{
@@ -1654,15 +1548,19 @@ async fn forward(
 				&& u.username().is_empty()
 				&& u.password().is_none()
 		}) else {
-			completion.finish(Some("redirect_refused")).await;
-			return failure(StatusCode::BAD_GATEWAY, "egress_redirect_refused");
+			return completion
+				.fail(
+					StatusCode::BAD_GATEWAY,
+					"redirect_refused",
+					"egress_redirect_refused",
+				)
+				.await;
 		};
 		let relative = redirected.path().strip_prefix(base.path()).unwrap_or("");
-		let prefix = if scoped {
-			format!("/v2/services/{service}/{relative}")
-		} else {
-			format!("/v1/{token}/{service}/{relative}")
-		};
+		let prefix = format!(
+			"http://{}/{service}/{relative}",
+			aidash_domain::egress::SERVICES_HOST
+		);
 		let rewritten = format!(
 			"{prefix}{}",
 			redirected
@@ -1671,8 +1569,13 @@ async fn forward(
 				.unwrap_or_default()
 		);
 		let Ok(location) = rewritten.parse() else {
-			completion.finish(Some("redirect_refused")).await;
-			return failure(StatusCode::BAD_GATEWAY, "egress_redirect_refused");
+			return completion
+				.fail(
+					StatusCode::BAD_GATEWAY,
+					"redirect_refused",
+					"egress_redirect_refused",
+				)
+				.await;
 		};
 		headers.insert("location", location);
 	}
@@ -1696,101 +1599,7 @@ async fn forward(
 		*result.headers_mut() = headers;
 		return result;
 	}
-	let index_type = response
-		.headers()
-		.get("content-type")
-		.and_then(|v| v.to_str().ok())
-		.unwrap_or("")
-		.to_owned();
 	let mut downstream = response.bytes_stream();
-	if index
-		&& asset.is_none()
-		&& !head
-		&& (index_type.contains("json") || index_type.starts_with("text/html"))
-	{
-		let mut buffer = Vec::new();
-		loop {
-			let next = tokio::select! {
-				refusal = stopped(&mut active_rx) => {
-					completion.interrupted(refusal.code);
-					return refusal.response();
-				}
-				next = tokio::time::timeout_at(deadline, tokio::time::timeout(IDLE, downstream.next())) => next,
-			};
-			let bytes = match next {
-				Ok(Ok(Some(Ok(bytes)))) => bytes,
-				Ok(Ok(None)) => break,
-				failed => {
-					let cause = match failed {
-						Ok(Ok(Some(Err(error)))) => upstream_cause(error),
-						_ => "timed out".to_owned(),
-					};
-					upstream_failed(&completion.debits.label, &cause);
-					completion.finish(Some("index_unavailable")).await;
-					return failure(StatusCode::BAD_GATEWAY, "package_index_unavailable");
-				}
-			};
-			completion.debits.count(Direction::Received, bytes.len());
-			if let Err(refusal) = completion
-				.debits
-				.flush_due(Direction::Received, deadline)
-				.await
-			{
-				completion.status = refusal.status.as_u16();
-				completion.finish(Some(refusal.code)).await;
-				return refusal.response();
-			}
-			if buffer.len().saturating_add(bytes.len()) > INDEX_BYTES {
-				completion.finish(Some("index_limit_exceeded")).await;
-				return failure(StatusCode::BAD_GATEWAY, "package_index_limit_exceeded");
-			}
-			buffer.extend_from_slice(&bytes);
-		}
-		let rewritten = if index_type.contains("json") {
-			rewrite_json(
-				&buffer,
-				&service_url,
-				&admission.gateway_origin,
-				token,
-				service,
-			)
-		} else {
-			rewrite_html(
-				&buffer,
-				&service_url,
-				&admission.gateway_origin,
-				token,
-				service,
-			)
-		};
-		let Ok(rewritten) = rewritten else {
-			completion.finish(Some("invalid_package_index")).await;
-			return failure(StatusCode::BAD_GATEWAY, "invalid_package_index");
-		};
-		// Rewritten links can lengthen the index the sandbox receives.
-		completion.debits.count(
-			Direction::Received,
-			rewritten.len().saturating_sub(buffer.len()),
-		);
-		if let Some(refusal) = completion.settle_final().await {
-			completion.status = refusal.status.as_u16();
-			completion.close(Some(refusal.code)).await;
-			return refusal.response();
-		}
-		completion.close(None).await;
-		headers.remove("content-length");
-		headers.remove("content-encoding");
-		headers.remove("etag");
-		headers.remove("content-md5");
-		let mut result = Response::new(
-			Full::new(Bytes::from(rewritten))
-				.map_err(|never| match never {})
-				.boxed_unsync(),
-		);
-		*result.status_mut() = status;
-		*result.headers_mut() = headers;
-		return result;
-	}
 	completion.expected = headers
 		.get(hyper::header::CONTENT_LENGTH)
 		.and_then(|value| value.to_str().ok())
@@ -1882,4 +1691,8 @@ async fn forward(
 #[cfg(test)]
 mod tests;
 
+mod progress;
 mod proxy;
+
+mod buffers;
+mod resources;

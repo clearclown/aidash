@@ -10,7 +10,7 @@ fn run() -> RunMetadata {
 		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: Uuid::from_u128(1),
 		task_id: Uuid::from_u128(2),
-		workspace_id: Uuid::from_u128(3),
+		thread_id: Uuid::from_u128(3),
 		home_node: "aidash://node/brave-otter-k3m9q2xa".into(),
 		agent_id: "agent".into(),
 		agent_version: "1".into(),
@@ -44,6 +44,9 @@ struct Scope {
 	fail: Option<&'static str>,
 	calls: Vec<&'static str>,
 	decisions: Vec<Resource>,
+	/// The Task's check stops at a Node that did not answer (#770).
+	silent_task: bool,
+	silence: Option<String>,
 }
 
 #[fixture]
@@ -63,6 +66,8 @@ fn scope() -> Scope {
 		fail: None,
 		calls: vec![],
 		decisions: vec![],
+		silent_task: false,
+		silence: None,
 	}
 }
 
@@ -78,6 +83,20 @@ impl Scope {
 	}
 }
 
+impl crate::ports::authorization::visibility::RowOutcome for Scope {
+	fn begin_row(&mut self) {
+		self.silence = None;
+	}
+	fn row_silence(&self) -> Option<String> {
+		self.silence.clone()
+	}
+	fn take_row_silence(&mut self) -> Option<String> {
+		self.silence.take()
+	}
+	fn set_row_silence(&mut self, node: Option<String>) {
+		self.silence = node;
+	}
+}
 #[async_trait]
 impl LocalRunVisibilityScope for Scope {
 	async fn core_area_visible(&mut self, _: Uuid) -> Result<bool> {
@@ -99,31 +118,27 @@ impl LocalRunVisibilityScope for Scope {
 			attributes,
 		}
 	}
-	async fn workspace(&mut self, id: Uuid) -> Result<Resource> {
-		self.touch("workspace")?;
+	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
+		self.touch("thread")?;
 		Ok(self.resource(
-			"workspace",
+			"thread",
 			&id.to_string(),
-			json!({"workspace_id":id,"owner":"root"}),
+			json!({"thread_id":id,"owner":"root"}),
 		))
 	}
-	async fn memory_resource(
-		&mut self,
-		run: &RunMetadata,
-		workspace: &Resource,
-	) -> Result<Resource> {
+	async fn memory_resource(&mut self, run: &RunMetadata, thread: &Resource) -> Result<Resource> {
 		self.touch("memory")?;
 		Ok(self.resource(
 			"memory",
 			&run.agent_id,
-			memory_attributes(run, workspace.attributes.clone()),
+			memory_attributes(run, thread.attributes.clone()),
 		))
 	}
 	async fn task(&mut self, run: &RunMetadata) -> Result<Option<Task>> {
 		self.touch("task")?;
 		Ok((!self.missing_task).then(|| Task {
 			id: run.task_id,
-			workspace_id: run.workspace_id,
+			thread_id: run.thread_id,
 			title: "task".into(),
 			description: String::new(),
 			status: TaskStatus::Open,
@@ -132,12 +147,17 @@ impl LocalRunVisibilityScope for Scope {
 			created_by: "root".into(),
 			dependencies: vec![],
 			parent_id: None,
+			started_by_duty: None,
 			revision: 0,
 			created_at: chrono::Utc::now(),
 		}))
 	}
 	async fn task_visible(&mut self, _: &Task) -> Result<bool> {
 		self.touch("task_visible")?;
+		if self.silent_task {
+			self.silence = Some("aidash://other/silent".into());
+			return Ok(false);
+		}
 		Ok(self.task_visible)
 	}
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool> {
@@ -189,7 +209,7 @@ async fn local_disclosure_keeps_task_policy_memory_provenance_and_content_gates(
 	assert_eq!(
 		scope.calls,
 		[
-			"workspace",
+			"thread",
 			"memory",
 			"task",
 			"task_visible",
@@ -203,7 +223,7 @@ async fn local_disclosure_keeps_task_policy_memory_provenance_and_content_gates(
 	assert_eq!(scope.decisions[0].id, run.id.to_string());
 	assert_eq!(
 		scope.decisions[1].attributes,
-		json!({"workspace_id":run.workspace_id,"owner":"root","created_by":aidash_domain::agent_subject(&run.home_node,&run.agent_id,&run.agent_version),"version":"1"})
+		json!({"thread_id":run.thread_id,"owner":"root","created_by":aidash_domain::agent_subject(&run.home_node,&run.agent_id,&run.agent_version),"version":"1"})
 	);
 }
 
@@ -355,7 +375,7 @@ async fn foreign_run_without_admission_requires_an_exact_legacy_grant(
 }
 
 #[rstest]
-#[case("workspace")]
+#[case("thread")]
 #[case("memory")]
 #[case("task")]
 #[case("task_visible")]
@@ -413,9 +433,9 @@ impl Events {
 		}
 		Ok(())
 	}
-	fn lookup(&mut self, name: &'static str, id: Uuid, workspace: Option<Uuid>) -> Result<()> {
+	fn lookup(&mut self, name: &'static str, id: Uuid, thread: Option<Uuid>) -> Result<()> {
 		self.touch(name)?;
-		self.last_lookup = Some((id, workspace));
+		self.last_lookup = Some((id, thread));
 		Ok(())
 	}
 }
@@ -424,12 +444,13 @@ fn event(kind: &str, data: Value) -> Event {
 		sequence: 1,
 		id: Uuid::from_u128(8),
 		node: None,
-		workspace_id: Some(Uuid::from_u128(3)),
+		thread_id: Some(Uuid::from_u128(3)),
 		kind: kind.into(),
 		data,
 		created_at: chrono::Utc::now(),
 	}
 }
+impl crate::ports::authorization::visibility::RowOutcome for Events {}
 #[async_trait]
 impl EventVisibilityScope for Events {
 	async fn marketplace_visible(&mut self, _: &Event) -> Result<bool> {
@@ -443,9 +464,9 @@ impl EventVisibilityScope for Events {
 	async fn generation(
 		&mut self,
 		id: Uuid,
-		workspace: Option<Uuid>,
+		thread: Option<Uuid>,
 	) -> Result<Option<aidash_domain::generation::requests::Request>> {
-		self.lookup("generation", id, workspace)?;
+		self.lookup("generation", id, thread)?;
 		Ok(self.present.then(|| generation(1)))
 	}
 	async fn generation_visible(
@@ -458,13 +479,13 @@ impl EventVisibilityScope for Events {
 	async fn conversation(
 		&mut self,
 		id: Uuid,
-		workspace: Option<Uuid>,
+		thread: Option<Uuid>,
 	) -> Result<Option<Conversation>> {
-		self.lookup("conversation", id, workspace)?;
+		self.lookup("conversation", id, thread)?;
 		Ok(self.present.then(|| Conversation {
 			scratch_space_id: uuid::Uuid::nil(),
 			id,
-			workspace_id: workspace.unwrap(),
+			thread_id: thread.unwrap(),
 			created_by: "root".into(),
 			target: "agent".into(),
 			target_kind: "agent".into(),
@@ -485,11 +506,11 @@ impl EventVisibilityScope for Events {
 		self.touch("conversation.read")?;
 		Ok(self.allowed)
 	}
-	async fn human(&mut self, id: Uuid, workspace: Option<Uuid>) -> Result<Option<HumanRequest>> {
-		self.lookup("human", id, workspace)?;
+	async fn human(&mut self, id: Uuid, thread: Option<Uuid>) -> Result<Option<HumanRequest>> {
+		self.lookup("human", id, thread)?;
 		Ok(self.present.then(|| HumanRequest {
 			id,
-			workspace_id: workspace.unwrap(),
+			thread_id: thread.unwrap(),
 			run_id: Uuid::from_u128(1),
 			kind: "input".into(),
 			prompt: String::new(),
@@ -503,8 +524,8 @@ impl EventVisibilityScope for Events {
 		self.touch("human_visible")?;
 		Ok(self.human_allowed)
 	}
-	async fn run(&mut self, id: Uuid, workspace: Option<Uuid>) -> Result<Option<RunMetadata>> {
-		self.lookup("run", id, workspace)?;
+	async fn run(&mut self, id: Uuid, thread: Option<Uuid>) -> Result<Option<RunMetadata>> {
+		self.lookup("run", id, thread)?;
 		Ok(self.present.then(run))
 	}
 	async fn run_visible(&mut self, _: &RunMetadata) -> Result<bool> {
@@ -515,8 +536,8 @@ impl EventVisibilityScope for Events {
 
 #[rstest]
 #[case("marketplace.installed",Some(false),vec!["marketplace"],true)]
-#[case("run.created",Some(false),vec!["resource"],false)]
-#[case("run.created",Some(true),vec!["resource"],true)]
+#[case("execution.created",Some(false),vec!["resource"],false)]
+#[case("execution.created",Some(true),vec!["resource"],true)]
 #[tokio::test]
 async fn explicit_event_readers_take_precedence_over_generic_run_lookup(
 	#[case] kind: &str,
@@ -536,12 +557,12 @@ async fn explicit_event_readers_take_precedence_over_generic_run_lookup(
 }
 
 #[rstest]
-#[case("workspace.created",json!({}),true)]
-#[case("workspace.updated",json!({}),true)]
+#[case("thread.created",json!({}),true)]
+#[case("thread.updated",json!({}),true)]
 #[case("new.family",json!({}),false)]
-#[case("run.updated",json!({"id":Uuid::from_u128(1)}),false)]
-#[case("run.created",json!({"id":Uuid::from_u128(1),"run_id":null}),false)]
-#[case("run.created",json!({"id":Uuid::from_u128(1),"run_id":"bad"}),false)]
+#[case("execution.updated",json!({"id":Uuid::from_u128(1)}),false)]
+#[case("execution.created",json!({"id":Uuid::from_u128(1),"run_id":null}),false)]
+#[case("execution.created",json!({"id":Uuid::from_u128(1),"run_id":"bad"}),false)]
 #[case("generation.created",json!({"id":false}),false)]
 #[case("conversation.created",json!({}),false)]
 #[case("human.created",json!({"id":"bad"}),false)]
@@ -560,11 +581,11 @@ async fn malformed_identifiers_and_unregistered_event_families_cannot_disclose_c
 }
 
 #[rstest]
-#[case("run.created", "id")]
-#[case("run.updated", "run_id")]
+#[case("execution.created", "id")]
+#[case("execution.updated", "run_id")]
 #[case("new.family", "run_id")]
 #[tokio::test]
-async fn generic_event_disclosure_uses_the_exact_workspace_and_run_reader(
+async fn generic_event_disclosure_uses_the_exact_thread_and_run_reader(
 	#[case] kind: &str,
 	#[case] key: &str,
 ) {
@@ -645,7 +666,7 @@ async fn a_visible_human_record_without_a_run_reference_still_does_not_disclose_
 }
 
 #[rstest]
-#[case("resource", "run.created")]
+#[case("resource", "execution.created")]
 #[case("marketplace", "marketplace.installed")]
 #[case("generation", "generation.created")]
 #[case("generation_visible", "generation.created")]
@@ -654,8 +675,8 @@ async fn a_visible_human_record_without_a_run_reference_still_does_not_disclose_
 #[case("conversation.read", "conversation.created")]
 #[case("human", "human.created")]
 #[case("human_visible", "human.created")]
-#[case("run", "run.created")]
-#[case("run_visible", "run.created")]
+#[case("run", "execution.created")]
+#[case("run_visible", "execution.created")]
 #[tokio::test]
 async fn event_read_failures_preserve_their_error_and_stop_following_lookups(
 	#[case] boundary: &'static str,
@@ -690,7 +711,7 @@ fn generation(id: u128) -> aidash_domain::generation::requests::Request {
 		prepared: true,
 		grant_id: None,
 		admission_id: None,
-		workspace_id: Uuid::from_u128(3),
+		thread_id: Uuid::from_u128(3),
 		credential_id: Uuid::from_u128(4),
 		root_subject: "alice".into(),
 		subject_chain: vec!["alice".into()],
@@ -708,7 +729,7 @@ fn generation(id: u128) -> aidash_domain::generation::requests::Request {
 }
 
 fn run_update() -> Event {
-	event("run.updated", json!({"run_id":Uuid::from_u128(1)}))
+	event("execution.updated", json!({"run_id":Uuid::from_u128(1)}))
 }
 
 #[rstest]
@@ -735,11 +756,11 @@ async fn one_scan_evaluates_each_run_once_for_all_of_its_events(#[case] allowed:
 
 #[rstest]
 #[tokio::test]
-async fn another_scan_or_workspace_evaluates_the_run_again() {
+async fn another_scan_or_thread_evaluates_the_run_again() {
 	let mut scope = Events::new();
 	let mut runs = RunVerdicts::default();
 	let mut elsewhere = run_update();
-	elsewhere.workspace_id = Some(Uuid::from_u128(4));
+	elsewhere.thread_id = Some(Uuid::from_u128(4));
 	assert!(
 		event_visible_in(&mut scope, &run_update(), &mut runs)
 			.await
@@ -833,4 +854,78 @@ async fn a_failed_run_evaluation_is_not_remembered(#[case] boundary: &'static st
 			.unwrap()
 	);
 	assert_eq!(scope.calls, vec!["resource", "run", "run_visible"]);
+}
+
+/// A Run counts as unconfirmed only if every other check for this reader
+/// passed: a reader refused `run.read`, `memory.read` or a Human Request is
+/// refused whatever the silent Node says (#770, decisions 3 and 4).
+#[rstest]
+#[case::run_read_refused(Some("run.read"), true, false)]
+#[case::memory_read_refused(Some("memory.read"), true, false)]
+#[case::human_request_refused(None, false, false)]
+#[case::nothing_else_refuses(None, true, true)]
+#[tokio::test]
+async fn a_run_held_back_by_a_silent_task_check_counts_only_if_nothing_else_refuses_it(
+	mut scope: Scope,
+	#[case] denied: Option<&'static str>,
+	#[case] humans: bool,
+	#[case] counted: bool,
+) {
+	scope.silent_task = true;
+	scope.denied = denied;
+	scope.humans = humans;
+	let run = run();
+	scope.begin_row();
+	assert!(!local_base_visible(&mut scope, &run).await.unwrap());
+	assert_eq!(scope.take_row_silence().is_some(), counted);
+	// Whether the Task is visible is not known, so no verdict is kept.
+	assert_eq!(scope.cache, None);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_refused_task_check_without_silence_stays_a_plain_refusal_and_is_remembered(
+	mut scope: Scope,
+) {
+	scope.task_visible = false;
+	let run = run();
+	scope.begin_row();
+	assert!(!local_base_visible(&mut scope, &run).await.unwrap());
+	assert_eq!(scope.take_row_silence(), None);
+	assert_eq!(scope.cache, Some(false));
+	// Nothing else was asked of a Run the Task already hides.
+	assert!(!scope.calls.contains(&"run.read"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_run_with_a_silent_task_and_refused_reads_is_not_counted(mut scope: Scope) {
+	scope.silent_task = true;
+	scope.reads = false;
+	scope.begin_row();
+	assert!(!local_run_visible(&mut scope, &run()).await.unwrap());
+	assert_eq!(scope.take_row_silence(), None);
+}
+
+#[rstest]
+#[case::run_read_refused(Some("run.read"), true, false)]
+#[case::humans_refused(None, false, false)]
+#[case::nothing_else_refuses(None, true, true)]
+#[tokio::test]
+async fn a_memory_free_source_held_back_by_a_silent_task_counts_only_if_nothing_else_refuses_it(
+	mut scope: Scope,
+	#[case] denied: Option<&'static str>,
+	#[case] humans: bool,
+	#[case] counted: bool,
+) {
+	scope.silent_task = true;
+	scope.denied = denied;
+	scope.humans = humans;
+	scope.begin_row();
+	assert!(
+		!local_dependency_without_memory_visible(&mut scope, &run())
+			.await
+			.unwrap()
+	);
+	assert_eq!(scope.take_row_silence().is_some(), counted);
 }

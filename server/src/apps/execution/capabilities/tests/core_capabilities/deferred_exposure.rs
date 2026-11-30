@@ -28,7 +28,7 @@ const MANDATORY: [&str; 7] = [
 	"capability_unload",
 	"human_request",
 	"skill_asset_read",
-	"workspace_read",
+	"thread_read",
 ];
 const EAGER: &str = "plugin_0";
 const GUIDE_BODY: &str = "GUIDE-BODY: Draft the release notes from the checklist.";
@@ -85,8 +85,7 @@ fn deferred_router(
 					(requests.clone(), script.clone(), unavailable.clone());
 				async move {
 					let context: Value =
-						serde_json::from_str(body["messages"][1]["content"].as_str().unwrap())
-							.unwrap();
+						crate::common::captured_context(&body);
 					let count = {
 						let mut requests = capture.lock().await;
 						requests.push(body.clone());
@@ -189,7 +188,7 @@ async fn deferred_fixture(#[future] scripted_core: Deferred) -> Deferred {
 	}
 	register_approved(
 		&c,
-		json!({"id":"native-semantic-memory","version":"1.0.0","kind":"memory","name":{"en":"Native semantic memory"},"description":{"en":"Workspace memory entries only"},"schema":{},"config":{"schema_version":1,"source":{"adapter":"semantic_memory"}}}),
+		json!({"id":"native-semantic-memory","version":"1.0.0","kind":"memory","name":{"en":"Native semantic memory"},"description":{"en":"Thread memory entries only"},"schema":{},"config":{"schema_version":1,"source":{"adapter":"semantic_memory"}}}),
 	)
 	.await;
 	for (version, deferred, memory) in [
@@ -301,12 +300,12 @@ impl Deferred {
 			.find(|run| run.task_id == task)
 			.unwrap()
 	}
-	async fn task(&self, workspace: Uuid) -> Uuid {
+	async fn task(&self, thread: Uuid) -> Uuid {
 		let (status, task) = request(
 			&self.c.app,
 			&self.c.token,
 			"POST",
-			&format!("/api/workspaces/{workspace}/tasks"),
+			&format!("/api/threads/{thread}/tasks"),
 			json!({"title":"Second research","description":"Use approved tools"}),
 		)
 		.await;
@@ -571,27 +570,33 @@ async fn deferred_first_request_exposes_only_mandatory_and_eager_capabilities(
 	d.close().await;
 }
 
-/// A native memory source alone is not a memory provider, so the model is
-/// offered none of the memory builtins that would always refuse (#617).
+/// A native memory source alone is not a memory provider (#617), so both
+/// twins get Built-in Memory (#852) and the same memory builtins.
 #[rstest::rstest]
 #[tokio::test]
-async fn native_memory_source_alone_offers_no_memory_builtins(
+async fn native_memory_source_alone_falls_back_to_built_in_memory(
 	#[future] deferred_fixture: Deferred,
 ) {
 	let d = Box::pin(deferred_fixture).await;
 	d.script(|_, _| Reply::Text("Done."));
 	let legacy = d.delegate(d.c.task, LEGACY).await;
 	completed(&d.drive(legacy.id).await);
-	let second = d.task(legacy.workspace_id).await;
+	let second = d.task(legacy.thread_id).await;
 	let native = d.delegate(second, NATIVE_MEMORY).await;
 	completed(&d.drive(native.id).await);
 	let requests = d.requests().await;
 	let [legacy, native] = [&requests[0], &requests[requests.len() - 1]].map(tool_names);
 	for tool in aidash_domain::registry::bindings::MEMORY_TOOLS {
-		assert!(!legacy.contains(*tool), "{tool} offered without memory");
-		assert!(!native.contains(*tool), "{tool} offered without a provider");
+		assert!(
+			legacy.contains(*tool),
+			"{tool} missing from Built-in Memory"
+		);
+		assert!(
+			native.contains(*tool),
+			"{tool} missing beside a native source"
+		);
 	}
-	// Everything else the legacy twin is offered stays offered.
+	// The native source adds no tool of its own.
 	assert_eq!(legacy, native);
 	d.close().await;
 }
@@ -691,7 +696,7 @@ async fn deferred_invocation_rejections_keep_unloaded_capabilities_unavailable(
 			json!({"file_id":Uuid::nil(),"representation":"text"}),
 		),
 		3 => Reply::Call("skill_load", json!({"skill_id":Uuid::nil()})),
-		4 => Reply::Call("capability_unload", json!({"alias":"workspace_read"})),
+		4 => Reply::Call("capability_unload", json!({"alias":"thread_read"})),
 		5 => Reply::Call(
 			"capability_load",
 			json!({"alias":"file_search","digest":"sha256:stale"}),
@@ -732,15 +737,28 @@ async fn deferred_revoked_binding_fails_the_step_like_legacy(#[future] deferred_
 	d.script(|_, context| {
 		if events(context).is_empty() {
 			Reply::Call(
-				"workspace_read",
-				json!({"kind":"task","id":context["current"]["task"]["id"]}),
+				"thread_read",
+				json!({"kind":"task","id":context["snapshot"]["task"]["id"]}),
 			)
 		} else {
 			Reply::Text("Read the task.")
 		}
 	});
 	let first = d.delegate(d.c.task, DEFERRED).await;
-	let second = d.task(first.workspace_id).await;
+	// The failed deferred Run keeps its Thread's Working Area (one per Thread
+	// and Agent since #1008), so the legacy twin works in a Thread of its own.
+	let (status, thread) = request(
+		&d.c.app,
+		&d.c.token,
+		"POST",
+		"/api/threads",
+		json!({"title":"Legacy research"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{thread}");
+	let second = d
+		.task(serde_json::from_value(thread["id"].clone()).unwrap())
+		.await;
 	let mut outcomes = vec![];
 	for (revision, (task, version)) in [(d.c.task, DEFERRED), (second, LEGACY)]
 		.into_iter()
@@ -753,7 +771,8 @@ async fn deferred_revoked_binding_fails_the_step_like_legacy(#[future] deferred_
 		};
 		let sent = d.requests().await.len();
 		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-		while d.run(run.id).await.context.history.is_empty() {
+		// Run-start memory recall may add history before the first inference.
+		while d.requests().await.len() == sent {
 			d.step().await;
 			assert!(tokio::time::Instant::now() < deadline);
 		}
@@ -1135,7 +1154,7 @@ async fn deferred_exposure_survives_fresh_harness_instances_without_duplication(
 	assert_eq!(requests.len(), 6);
 	for (index, body) in requests.iter().enumerate() {
 		let text = instructions(body);
-		assert_eq!(text.matches("Additional user instructions:").count(), 1);
+		assert_eq!(text.matches("# Agent instructions").count(), 1);
 		assert_eq!(text.matches(INDEX_HEADER).count(), 1);
 		assert_eq!(
 			text.matches("Follow the scripted capability journey.")
@@ -1152,20 +1171,23 @@ async fn deferred_exposure_survives_fresh_harness_instances_without_duplication(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn deferred_run_message_catch_up_advertises_only_workspace_read(
+async fn deferred_run_message_catch_up_advertises_only_thread_read(
 	#[future] deferred_fixture: Deferred,
 ) {
 	let d = Box::pin(deferred_fixture).await;
-	d.script(|body, context| {
-		if !instructions(body).contains(CATCH_UP) {
+	d.script(|_, context| {
+		if !context["snapshot"]["turn_instructions"]
+			.to_string()
+			.contains(CATCH_UP)
+		{
 			return Reply::Text("Done.");
 		}
-		let current = &context["current"];
+		let current = &context["snapshot"];
 		let required = current["run_messages"]
 			.as_array()
 			.into_iter()
 			.flatten()
-			.filter(|entry| entry["requires_workspace_read"] == true)
+			.filter(|entry| entry["requires_thread_read"] == true)
 			.map(|entry| entry["record"]["id"].clone())
 			.chain(
 				current["deferred_run_message_reads"]
@@ -1177,16 +1199,17 @@ async fn deferred_run_message_catch_up_advertises_only_workspace_read(
 			.collect::<Vec<_>>();
 		let events = events(context);
 		for id in required {
-			let last = events.iter().rev().find(|(call, _)| {
-				call["name"] == "workspace_read" && call["arguments"]["id"] == id
-			});
+			let last = events
+				.iter()
+				.rev()
+				.find(|(call, _)| call["name"] == "thread_read" && call["arguments"]["id"] == id);
 			match last {
 				None => {
-					return Reply::Call("workspace_read", json!({"kind":"message","id":id}));
+					return Reply::Call("thread_read", json!({"kind":"message","id":id}));
 				}
 				Some((_, result)) if result["next_offset"].is_u64() => {
 					return Reply::Call(
-						"workspace_read",
+						"thread_read",
 						json!({"kind":"message","id":id,"offset":result["next_offset"]}),
 					);
 				}
@@ -1218,7 +1241,7 @@ async fn deferred_run_message_catch_up_advertises_only_workspace_read(
 	leased.observed_input_seq = summarized;
 	d.c.f
 		.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "run.message_received")
+		.save_run(&TEST_FIXTURE, &leased, worker, "execution.message_received")
 		.await
 		.unwrap();
 	d.c.f
@@ -1229,22 +1252,90 @@ async fn deferred_run_message_catch_up_advertises_only_workspace_read(
 	let finished = d.drive(run.id).await;
 	completed(&finished);
 	let requests = d.requests().await;
-	let (catch_up, ordinary): (Vec<_>, Vec<_>) = requests
-		.iter()
-		.partition(|body| instructions(body).contains(CATCH_UP));
+	let (catch_up, ordinary): (Vec<_>, Vec<_>) = requests.iter().partition(|body| {
+		common::captured_context(body)["snapshot"]["turn_instructions"]
+			.to_string()
+			.contains(CATCH_UP)
+	});
 	assert!(!catch_up.is_empty() && !ordinary.is_empty(), "{requests:?}");
 	for body in &catch_up {
-		assert_eq!(
-			tool_names(body),
-			BTreeSet::from(["workspace_read".to_owned()])
-		);
+		assert_eq!(tool_names(body), BTreeSet::from(["thread_read".to_owned()]));
 	}
+	// The resumed step can also read the Native journal recorded during catch-up.
+	let mut expected = expected_initial();
+	expected.extend(["journal_read", "journal_search"].map(str::to_owned));
 	for body in &ordinary {
 		let names = tool_names(body);
-		assert!(names.contains("human_request") && names.contains("workspace_read"));
-		assert_eq!(names, expected_initial());
+		assert!(names.contains("human_request") && names.contains("thread_read"));
+		assert_eq!(names, expected);
 	}
 	d.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn legacy_registry_skill_binding_does_not_require_mounted_skills(
+	#[future] scripted_core: Deferred,
+) {
+	let d = scripted_core.await;
+	register_approved(
+		&d.c,
+		json!({
+			"id": "guide-skill",
+			"version": "1.0.0",
+			"kind": "skill",
+			"name": {"en": "Release guide"},
+			"description": {"en": "Prepare release notes from a checklist"},
+			"schema": {},
+			"config": {"instructions": GUIDE_BODY}
+		}),
+	)
+	.await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut agent =
+		d.c.f
+			.registry
+			.get(&tenant, "research", "1.1.0")
+			.await
+			.unwrap();
+	agent.version = LEGACY.into();
+	agent.binding_normalization = None;
+	agent.config["bindings"] = json!([{
+		"kind": "skill",
+		"target": {
+			"registry_deployment": d.c.f.config.deployment,
+			"id": "guide-skill",
+			"version": "1.0.0"
+		},
+		"narrow": {}
+	}]);
+	register_approved(&d.c, json!(agent)).await;
+	let mut policy = d.c.policy.clone();
+	let node = aidash_domain::nodes::NodeAddress::derived(d.c.f.config.deployment.as_str(), "acme");
+	policy["subjects"][aidash_server::domain::qualified_agent(&node, "research", LEGACY)] =
+		json!({"kind":"agent","node":aidash_domain::nodes::NodeName::derived("acme")});
+	common::replace_policy(&d.c.f.store, "acme", policy).await;
+	d.script(|_, context| {
+		if results(context, "skill_list").is_empty() {
+			Reply::Call("skill_list", json!({}))
+		} else {
+			Reply::Text("Read the release guide.")
+		}
+	});
+	let run = d.delegate(d.c.task, LEGACY).await;
+	let finished = d.drive(run.id).await;
+	let requests = d.requests().await;
+	d.close().await;
+
+	completed(&finished);
+	assert!(instructions(&requests[0]).contains(GUIDE_BODY));
+	let context = durable(&finished);
+	let list = results(&context, "skill_list");
+	assert_eq!(list.len(), 1, "{context}");
+	assert_eq!(list[0]["status"], "completed", "{}", list[0]);
+	assert_eq!(list[0]["skills"], json!([]));
+	assert_eq!(list[0]["next_cursor"], Value::Null);
+	assert_eq!(list[0]["truncated"], false);
 }
 
 #[rstest::rstest]
@@ -1275,7 +1366,7 @@ async fn legacy_agent_beside_deferred_keeps_legacy_tools_and_skill_record(
 			"skill_list",
 			"skill_load",
 			"skill_read",
-			"workspace_read",
+			"thread_read",
 			"human_request",
 			"file_search",
 			"file_read",

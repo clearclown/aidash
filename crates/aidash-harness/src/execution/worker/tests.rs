@@ -61,7 +61,7 @@ impl WorkerStep for Scope {
 			node: "brave-otter-k3m9q2xa".parse().unwrap(),
 			id: Uuid::nil(),
 			task_id: Uuid::nil(),
-			workspace_id: Uuid::nil(),
+			thread_id: Uuid::nil(),
 			home_node: "fixture".into(),
 			agent_id: "fixture".into(),
 			agent_version: "1".into(),
@@ -89,12 +89,12 @@ impl WorkerStep for Scope {
 		self.calls.push("cancel");
 		Ok(self.cancelled)
 	}
-	async fn admit(&mut self) -> Result<()> {
+	async fn admit(&mut self) -> Result<aidash_application::ports::execution::worker::Admission> {
 		self.calls.push("admit");
 		if self.denied {
 			Err(Error::Forbidden)
 		} else {
-			Ok(())
+			Ok(aidash_application::ports::execution::worker::Admission::Ready)
 		}
 	}
 	async fn invoke(&mut self, _: Uuid) -> Result<()> {

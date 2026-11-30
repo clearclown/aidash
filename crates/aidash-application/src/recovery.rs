@@ -11,6 +11,8 @@ use aidash_domain::{
 pub enum AuthorityFailure {
 	/// The external identity provider's status could not be read.
 	IdentityUnavailable,
+	/// The common Account was suspended under this epoch.
+	AccountSuspended { epoch: u64 },
 	/// Authority was denied. The refusal names the tool (or stage) and the check; `None` is a
 	/// refusal nothing has named yet, which [`AuthorityFailure::named`] fills in where the Run's
 	/// state is known.
@@ -22,6 +24,7 @@ impl AuthorityFailure {
 	pub fn reason(&self) -> String {
 		match self {
 			Self::IdentityUnavailable => "identity status unavailable".into(),
+			Self::AccountSuspended { epoch } => format!("account_suspended:{epoch}"),
 			Self::Denied(Some(refusal)) => refusal.to_string(),
 			Self::Denied(None) => "an authority check refused this step".into(),
 		}
@@ -48,7 +51,7 @@ impl AuthorityFailure {
 	pub fn refusal(&self) -> Option<&AuthorityRefusal> {
 		match self {
 			Self::Denied(refusal) => refusal.as_ref(),
-			Self::IdentityUnavailable => None,
+			Self::IdentityUnavailable | Self::AccountSuspended { .. } => None,
 		}
 	}
 }
@@ -60,18 +63,32 @@ pub enum ExecutionFailure {
 	/// A typed context-recovery outcome. It pauses the Run; never a transport retry.
 	Context(ContextFailure),
 	/// Every Decider Route was unavailable. The step is retried a bounded
-	/// number of times, then pauses as `decider_unavailable` (ADR 0066).
+	/// number of times, then waits out the outage (ADR 0066, ADR 0129).
 	DeciderOutage,
 	Authority(AuthorityFailure),
-	/// Another Node did not answer a check the Run depends on (#751). With
-	/// `retry` the step is retried a bounded number of times, then pauses as
-	/// `node_unreachable`. Without it, a tool's effect has already happened,
-	/// so the Run pauses at once.
+	/// Another Node did not answer a check the Run depends on (#751). The step
+	/// is retried a bounded number of times, then waits out the outage (ADR
+	/// 0129). Without `retry`, a tool's effect has already happened, so taking
+	/// the step up again reconciles that call instead of repeating it.
 	NodeUnreachable {
 		node: String,
 		retry: bool,
 	},
 	MediaRoute(String),
+	/// The named service does not answer, for a reason that ends by itself.
+	/// The step is retried a bounded number of times, then waits out the
+	/// outage (ADR 0129).
+	ServiceOutage(String),
+	/// The ChatGPT plan's usage limit is reached. OpenAI gives no reset time, so
+	/// the Run waits and tries again every hour (ADR 0129, amending ADR 0007).
+	PlanAllowance(String),
+	/// A Budget at its Hard Limit (#1012): pause for a person when `stop`,
+	/// otherwise sleep and recheck every hour. Neither spends an attempt.
+	Budget {
+		stop: bool,
+		message: String,
+	},
+	QueueLimit,
 	Deferred,
 	/// The database could not serve the step. The Run waits and resumes for as
 	/// long as that lasts, spending none of its attempts (#728).
@@ -86,6 +103,7 @@ pub enum ExecutionFailure {
 		status: Option<u16>,
 		message: String,
 	},
+	ProjectionRetired(String),
 	Other(String),
 }
 impl ExecutionFailure {
@@ -109,13 +127,18 @@ impl ExecutionFailure {
 			Self::Semantic(reason) => reason.to_string(),
 			Self::Context(reason) => reason.to_string(),
 			Self::Authority(failure) => failure.reason(),
-			Self::MediaRoute(message) | Self::Inference { message, .. } | Self::Other(message) => {
-				message.clone()
-			}
+			Self::MediaRoute(message)
+			| Self::PlanAllowance(message)
+			| Self::Budget { message, .. }
+			| Self::Inference { message, .. }
+			| Self::Other(message) => message.clone(),
+			Self::ProjectionRetired(reason) => format!("PROJECTION_RETIRED: {reason}"),
+			Self::QueueLimit => aidash_domain::capabilities::sessions::QUEUE_LIMIT.into(),
 			Self::Deferred => "execution state is temporarily unavailable".into(),
 			Self::DatabaseUnavailable => "the database is temporarily unavailable".into(),
 			Self::ToolRetry { message, .. } => message.clone(),
 			Self::DeciderOutage => "every Decider Route is unavailable".into(),
+			Self::ServiceOutage(service) => format!("{service} is unavailable"),
 			Self::NodeUnreachable { node, .. } => {
 				format!("Node {node} could not be reached to confirm this. Try again.")
 			}

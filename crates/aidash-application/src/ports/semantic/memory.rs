@@ -19,16 +19,26 @@ pub trait SemanticMemoryReadSession: Send {
 	}
 	async fn source(
 		&mut self,
-		workspace: Uuid,
+		thread: Uuid,
 		source: &aidash_domain::semantic::Source,
 	) -> Result<Option<String>>;
 	/// Resolve an artifact or message while adding its producers to the shared classified walk.
 	async fn classified_output_source(
 		&mut self,
-		workspace: Uuid,
+		thread: Uuid,
 		source: &aidash_domain::semantic::Source,
 		pending: &mut Vec<Uuid>,
 	) -> Result<Option<String>>;
+	/// Whether the image a recorded read pointed at is still there for this
+	/// reader: its File version in an Area they can read, or its attachment in
+	/// its message. Refuses unless an adapter checks.
+	async fn image_visible(
+		&mut self,
+		_: Uuid,
+		_: &aidash_domain::semantic::Source,
+	) -> Result<bool> {
+		Ok(false)
+	}
 	/// True only when the stored source is provably missing or withdrawn.
 	async fn source_invalidated(
 		&mut self,

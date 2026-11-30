@@ -5,7 +5,7 @@ use crate::{
 };
 use aidash_domain::{
 	RunMetadata,
-	registry::{AgentConfig, EntityRef, Entry},
+	registry::{AgentConfig, EntityRef, Entry, bindings::BindingSnapshot},
 };
 
 /// What a [`recheck`] of the definitions a Run uses found.
@@ -58,27 +58,59 @@ pub async fn recheck(
 	run: &RunMetadata,
 	read_context: bool,
 ) -> Result<UseRecheck> {
+	let entry = match approved_agent(scope, run).await? {
+		Ok(entry) => entry,
+		Err(reference) => return Ok(UseRecheck::Blocked(reference)),
+	};
+	if read_context {
+		let snapshot = scope.binding_snapshot(run).await?;
+		check_binding(scope, &snapshot, entry).await
+	} else {
+		let agent = AgentConfig::from_definition(serde_json::from_value(entry.config.clone())?);
+		Ok(UseRecheck::Usable {
+			entry: Box::new(entry),
+			agent: Box::new(agent),
+		})
+	}
+}
+
+/// Use Recheck for an action that already loaded its admitted Binding.
+pub async fn recheck_loaded_binding(
+	scope: &mut dyn UseRecheckScope,
+	run: &RunMetadata,
+	snapshot: &BindingSnapshot,
+) -> Result<Option<EntityRef>> {
+	let entry = match approved_agent(scope, run).await? {
+		Ok(entry) => entry,
+		Err(reference) => return Ok(Some(reference)),
+	};
+	Ok(check_binding(scope, snapshot, entry).await?.blocked())
+}
+
+async fn approved_agent(
+	scope: &mut dyn UseRecheckScope,
+	run: &RunMetadata,
+) -> Result<std::result::Result<Entry, EntityRef>> {
 	let reference = EntityRef {
 		id: run.agent_id.clone(),
 		version: run.agent_version.clone(),
 	};
-	let entry = match scope.catalog(&reference, "agent.execute").await {
-		Ok(entry) => entry,
-		Err(Error::Forbidden) => return Ok(UseRecheck::Blocked(reference)),
-		Err(error) => return Err(error),
-	};
-	if !read_context {
-		let agent = AgentConfig::from_definition(serde_json::from_value(entry.config.clone())?);
-		return Ok(UseRecheck::Usable {
-			entry: Box::new(entry),
-			agent: Box::new(agent),
-		});
+	match scope.catalog(&reference, "agent.execute").await {
+		Ok(entry) => Ok(Ok(entry)),
+		Err(Error::Forbidden) => Ok(Err(reference)),
+		Err(error) => Err(error),
 	}
-	let snapshot = scope.binding_snapshot(run).await?;
-	let agent = AgentConfig::from_snapshot(&snapshot)?;
+}
+
+async fn check_binding(
+	scope: &mut dyn UseRecheckScope,
+	snapshot: &BindingSnapshot,
+	entry: Entry,
+) -> Result<UseRecheck> {
+	let agent = AgentConfig::from_snapshot(snapshot)?;
 	// Current local approval applies independently of a newer active pointer.
-	// Foreign Agent closures are refreshed at their owning Node by the Binding
-	// authority; never resolve their unqualified IDs through this local catalog.
+	// Never resolve another Node's definition by its unqualified ID through
+	// this local catalog.
 	// A delegated agent's own dependencies are pinned here as metadata and are
 	// restricted to that agent, who uses them directly in its own Run.
 	let delegated = snapshot.delegated_users()?;
@@ -97,28 +129,26 @@ pub async fn recheck(
 		{
 			return Ok(UseRecheck::EmbeddingUnavailable(saved.identity.local()));
 		}
-		let current =
-			if aidash_domain::registry::bindings::sources::is_selection_decider(&saved.definition)
-				|| aidash_domain::registry::bindings::defaults::is_compaction_decider(
-					&saved.definition,
-				) {
-				// Dispatch approval may be deferred; readable immutable metadata may not.
-				scope.metadata(&saved.identity.local()).await
-			} else {
-				match delegated.get(&saved.identity) {
-					Some(users) => {
-						let users = users.iter().map(|user| user.local()).collect::<Vec<_>>();
-						scope
-							.closure_catalog(&saved.identity.local(), "registry.read", &users)
-							.await
-					}
-					None => {
-						scope
-							.catalog(&saved.identity.local(), "registry.read")
-							.await
-					}
+		let current = if aidash_domain::registry::bindings::sources::is_selection_decider(
+			&saved.definition,
+		) {
+			// Dispatch approval may be deferred; readable immutable metadata may not.
+			scope.metadata(&saved.identity.local()).await
+		} else {
+			match delegated.get(&saved.identity) {
+				Some(users) => {
+					let users = users.iter().map(|user| user.local()).collect::<Vec<_>>();
+					scope
+						.closure_catalog(&saved.identity.local(), "registry.read", &users)
+						.await
 				}
-			};
+				None => {
+					scope
+						.catalog(&saved.identity.local(), "registry.read")
+						.await
+				}
+			}
+		};
 		let current = match current {
 			Ok(current) => current,
 			Err(Error::Forbidden) => return Ok(UseRecheck::Blocked(saved.identity.local())),
@@ -147,7 +177,7 @@ pub async fn authorize(
 		return Err(Error::Forbidden);
 	}
 	// A conversation keeps its approved cluster even when its coordinator omits that cluster.
-	for cluster in scope.cluster_targets(run.workspace_id).await? {
+	for cluster in scope.cluster_targets(run.thread_id).await? {
 		let (id, version) = cluster.rsplit_once('@').ok_or(Error::Forbidden)?;
 		scope
 			.catalog(

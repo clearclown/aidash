@@ -10,9 +10,10 @@ import json
 import time
 from urllib.parse import quote
 import uuid
+from urllib.request import urlopen
 
 import tool_call_approvals
-from fixed_task_evaluation import (COMPACTION_DEFAULT, DEFAULT_TOOLS, SKILL_ASSET_READ, SKILL_TOOLS, canonical_sha256, task_description,
+from fixed_task_evaluation import (DEFAULT_TOOLS, SKILL_ASSET_READ, SKILL_TOOLS, canonical_sha256, task_description,
                                    task_tools, execution_schedule)
 
 NO_HUMAN = "No human is available during this evaluation; continue without further input."
@@ -186,20 +187,26 @@ class Experiment:
 
 
 def model_config(model, fixture_url, name):
-    config = {"provider": "openrouter", "model_id": model["model_id"], "endpoint": fixture_url + "/v1",
+    config = {"provider": "openai_compatible", "model_id": model["model_id"], "endpoint": fixture_url + "/v1",
               "context_window": model["context_window"],
               "max_output_tokens": model["max_output_tokens"], "modalities": ["text"], "cost": {},
-              "projection_versions": ["legacy", "ordered", "native"], "request_estimator": "bytes",
+              "request_estimator": "bytes",
               "reasoning_effort": "medium"}
-    if model.get("cache_mode"):
-        config["cache_mode"] = model["cache_mode"]
     return config
 
 
+def keyless_runnable(planned):
+    """Whether a planned run can use the Keyless fixture model. A Keyless model never
+    declares explicit prompt caching (#1169), so explicit-cache runs belong to the
+    live tier, on OpenRouter models."""
+    return (planned["model_configuration"].get("cache_mode") != "explicit"
+            and planned["agent_fields"].get("prompt_cache") != "explicit")
+
+
 def fixture_model_ids(corpus, prefix):
-    """Deterministic-tier model ids. `anthropic/` is required for explicit caching (ADR 0019)."""
-    return {name: (f"anthropic/{prefix}-{name}" if spec.get("cache_mode") == "explicit" else f"fixture/{prefix}-{name}")
-            for name, spec in corpus["models"].items()}
+    """Deterministic-tier model ids for the corpus models the Keyless fixture serves."""
+    return {name: f"fixture/{prefix}-{name}" for name, spec in corpus["models"].items()
+            if spec.get("cache_mode") != "explicit"}
 
 
 def tool_config(experiment, endpoint, alias):
@@ -217,13 +224,8 @@ def agent_config(corpus, task, model_ref, tool_refs, fields):
     if task.get("context_policy"):
         config["context_policy"] = copy.deepcopy(task["context_policy"])
     config.update(json.loads(json.dumps(fields)))
-    # New Agents on a Native-capable model now default to Native with structured@3 (#532). An arm
-    # compares only the fields it names, so an arm that names no Projection Version stays Legacy, and
-    # a Native arm that names no Harness Contract stays on legacy@1, the contract the evaluator
-    # expects for an omitted field (`projection_evaluation._variant_harness_contract`).
-    config.setdefault("projection_version", "legacy")
-    if config["projection_version"] == "native":
-        config.setdefault("harness_contract", "legacy@1")
+    config.setdefault("projection_version", "native")
+    config.setdefault("harness_contract", "structured@4")
     return config
 
 
@@ -242,18 +244,7 @@ def minimal_defaults(config):
     support = (SKILL_ASSET_READ,) if deferred else SKILL_TOOLS
     skills = any(binding["kind"] == "skill" for binding in config["bindings"])
     removed = [name for name in defaults if not (skills and name in support)]
-    return with_compaction_removed(config, removed)
-
-
-def with_compaction_removed(config, removed):
-    """`removed` plus the default compaction binding, unless the Agent binds an explicit Decider.
-
-    Every ordinary Agent is bound to the built-in compaction Decider by default. The evaluator
-    never approves it, so keeping it would pause the Run with `decider_unapproved`; without a
-    Decider an overflow pauses with `context_unreducible` instead.
-    """
-    explicit = any(binding["kind"] == "decider" for binding in config["bindings"])
-    return list(removed) if explicit or COMPACTION_DEFAULT in removed else [*removed, COMPACTION_DEFAULT]
+    return removed
 
 
 def agent_id(prefix, planned):
@@ -292,9 +283,9 @@ def tool_calls_from(context):
     return calls
 
 
-def final_answer(api, token, workspace, run):
+def final_answer(api, token, thread, run):
     """The published final answer: the Run's output artifact, else its final context text."""
-    detail = api.get(f"/api/workspaces/{workspace}", token)
+    detail = api.get(f"/api/threads/{thread}", token)
     produced = [artifact for artifact in detail.get("artifacts", [])
                 if artifact.get("run_id") == run["id"] or artifact.get("task_id") == run.get("task_id")]
     for artifact in reversed(produced):
@@ -323,7 +314,7 @@ def approves(task, card, approve_fixture_tools, prefix):
 
 
 def blank_observation():
-    return {"run_id": None, "workspace": None, "phase": None, "error": None, "human_answers": [], "tool_calls": [],
+    return {"run_id": None, "thread": None, "phase": None, "error": None, "human_answers": [], "tool_calls": [],
             "final_answer": None, "steps": None, "compactions": None, "requests": None, "context_reason": None,
             "usage_records": None, "interrupted": False, "infrastructure_error": None, "cancellation_failed": False,
             "wall_ms": 0.0}
@@ -355,7 +346,7 @@ def cancel_run(api, token, task_uuid, run_id, clock, sleep, claim_uncertain=Fals
     grace_deadline = clock() + CANCEL_GRACE
     grace = api.until(grace_deadline, clock, sleep)
     while run_id is None:
-        runs = [] if token is None else grace.get(f"/api/tasks/{task_uuid}/runs", token)["items"]
+        runs = [] if token is None else grace.get(f"/api/tasks/{task_uuid}/executions", token)["items"]
         run_id = next((run["id"] for run in runs), None)
         if run_id is not None:
             break
@@ -365,12 +356,12 @@ def cancel_run(api, token, task_uuid, run_id, clock, sleep, claim_uncertain=Fals
             raise RuntimeError(f"a claim of Task {task_uuid} may have admitted a Run that did not appear within "
                                f"{CANCEL_GRACE}s, so it could not be cancelled")
         sleep(min(1.0, max(0.0, grace_deadline - clock())))
-    run = grace.get(f"/api/runs/{run_id}", token)["run"]
+    run = grace.get(f"/api/executions/{run_id}", token)["run"]
     if run["phase"] in TERMINAL:
         return run
-    grace.post(f"/api/runs/{run_id}/control", {"action": "cancel"}, token)
+    grace.post(f"/api/executions/{run_id}/control", {"action": "cancel"}, token)
     while True:
-        run = grace.get(f"/api/runs/{run_id}", token)["run"]
+        run = grace.get(f"/api/executions/{run_id}", token)["run"]
         if run["phase"] in TERMINAL:
             return run
         if clock() >= grace_deadline:
@@ -400,9 +391,22 @@ def record_final_state(observation, run):
                         "summary_recovered": bool(context.get("execution_summary"))})
 
 
+def read_fixture_ledger(endpoint, run_id):
+    """Read only the approved fixture's synthetic, per-Run side-effect ledger."""
+    run_id = str(uuid.UUID(run_id))
+    with urlopen(f"{endpoint.rstrip('/')}/observations/{run_id}", timeout=10) as response:
+        data = json.loads(response.read(65537))
+    if not isinstance(data, dict) or data.get("run_id") != run_id or data.get("complete") is not True:
+        raise ValueError("fixture ledger is incomplete or names a different Run")
+    pages = data.get("pages")
+    if not isinstance(pages, list) or any(type(page) is not int for page in pages):
+        raise ValueError("invalid fixture ledger")
+    return pages
+
+
 def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_reader=None, timeout=300.0,
              interval=1.0, clock=time.monotonic, sleep=time.sleep, approve_fixture_tools=False, observation=None,
-             after_claim=None):
+             after_claim=None, side_effect_reader=None):
     """Execute one Task Run end to end and return raw observations; never raises for Run failures.
 
     Every request ends by the Run's deadline. When the deadline passes, even
@@ -427,9 +431,9 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
     try:
         try:
             title = f"{experiment.prefix} {task['id']} {planned['label']} r{repeat}"
-            workspace = bounded.post("/api/workspaces", {"title": title, "goal": task["title"]}, token)["id"]
-            observation["workspace"] = workspace
-            created = bounded.post(f"/api/workspaces/{workspace}/tasks", {
+            thread = bounded.post("/api/threads", {"title": title}, token)["id"]
+            observation["thread"] = thread
+            created = bounded.post(f"/api/threads/{thread}/tasks", {
                 "title": task["title"], "description": task_description(planned["corpus"], task), "requirements": {},
                 "dependencies": [], "parent_id": None}, token)
             task_uuid = created["id"]
@@ -455,11 +459,11 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
                         raise DeadlineExceeded(f"retrying the claim of Task {task_uuid} would pass the deadline") \
                             from error
                     sleep(delay)
-                    if bounded.get(f"/api/tasks/{task_uuid}/runs", token)["items"]:
+                    if bounded.get(f"/api/tasks/{task_uuid}/executions", token)["items"]:
                         break
             run_id = None
             while run_id is None:
-                run_id = next((run["id"] for run in bounded.get(f"/api/tasks/{task_uuid}/runs", token)["items"]), None)
+                run_id = next((run["id"] for run in bounded.get(f"/api/tasks/{task_uuid}/executions", token)["items"]), None)
                 if run_id is None:
                     if clock() > deadline:
                         raise RuntimeError(f"no Run appeared for Task {task_uuid}")
@@ -469,7 +473,7 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
             if after_claim is not None:
                 after_claim(bounded)
             while True:
-                run = bounded.get(f"/api/runs/{run_id}", token)["run"]
+                run = bounded.get(f"/api/executions/{run_id}", token)["run"]
                 if run["phase"] in TERMINAL:
                     break
                 if clock() > deadline:
@@ -537,11 +541,22 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
         reader = api.until(max(deadline, clock() + CANCEL_GRACE), clock, sleep)
         record_final_state(observation, run)
         if run["phase"] == "COMPLETED":
-            observation["final_answer"] = final_answer(reader, token, observation["workspace"], run)
+            observation["final_answer"] = final_answer(reader, token, observation["thread"], run)
         if fixture is not None:
             observation["requests"] = fixture.observed(task_uuid)
-        if usage_reader is not None:
-            observation["usage_records"] = usage_reader(observation["run_id"])
+        if task.get("fixture_record_pages"):
+            try:
+                ledger = fixture.ledger(run_id) if fixture is not None else (
+                    side_effect_reader(run_id) if side_effect_reader is not None else None)
+                if isinstance(ledger, dict):
+                    if ledger.get("run_id") != run_id or ledger.get("complete") is not True:
+                        raise ValueError("fixture ledger is incomplete")
+                    ledger = ledger.get("pages")
+                if not isinstance(ledger, list) or any(type(page) is not int for page in ledger):
+                    raise ValueError("fixture ledger is unavailable or invalid")
+                observation["fixture_record_pages"] = ledger
+            except (OSError, ValueError, TypeError):
+                observation["fixture_record_pages"] = None
     except Exception as error:  # Counted as an infrastructure failure, never dropped.
         observation["infrastructure_error"] = f"{type(error).__name__}: {error}"
         # A failed request says nothing about the Run: it may still be active, so stop it
@@ -568,6 +583,18 @@ def run_task(api, experiment, planned, repeat, agent_ref, fixture=None, usage_re
                                                   f"{error}"
         observation["wall_ms"] = round((clock() - started) * 1000, 3)
         raise
+    finally:
+        if usage_reader is not None and observation.get("run_id"):
+            try:
+                observation["usage_records"] = usage_reader(observation["run_id"])
+                try:
+                    events = compaction_events(api, token, observation["thread"], observation["run_id"])
+                except Exception:
+                    events = []
+                mark_compaction(observation["usage_records"], events)
+            except Exception as error:
+                detail = f"usage read failed: {type(error).__name__}: {error}"
+                observation["infrastructure_error"] = "; ".join(filter(None, (observation.get("infrastructure_error"), detail)))
     observation["wall_ms"] = round((clock() - started) * 1000, 3)
     return observation
 
@@ -612,21 +639,8 @@ def register_variants(experiment, corpus, planned_runs, model_refs, fixture_url,
         config = agent_config(corpus, task, model_ref, bindings, planned["agent_fields"])
         config["bindings"] += [{"kind": "skill", "target": experiment.ref(ref["id"]), "narrow": {}}
                                for ref in skills[task["id"]]]
-        auxiliary = planned.get("auxiliary")
-        if auxiliary and auxiliary.get("decider"):
-            reference = auxiliary["decider"]["reference"]
-            identifier, _, version = reference.partition("@")
-            config["bindings"].append({"kind": "decider", "target": {
-                "registry_deployment": experiment.node, "id": identifier, "version": version},
-                "narrow": {"decision": {"max_calls_per_run": auxiliary["decider"]["max_calls_per_run"]}}})
-        config["remove_default"] = minimal_defaults(config) if remove_all_defaults else \
-            with_compaction_removed(config, config["remove_default"])
-        if task.get("requires_summary") and auxiliary and auxiliary.get("summary"):
-            identifier, _, version = auxiliary["summary"]["reference"].partition("@")
-            config.setdefault("context_policy", {"version": "context-recovery/1"})["summary"] = {
-                # A reasoning or verbose summary model may need more than the default; at most 4096.
-                "model": {"id": identifier, "version": version}, "max_tokens": task.get("summary_max_tokens", 1024),
-                "call_budget": auxiliary["summary"]["max_calls_per_run"]}
+        if remove_all_defaults:
+            config["remove_default"] = minimal_defaults(config)
         identifier = agent_id(experiment.prefix, planned)
         try:
             agent = experiment.register("agent", identifier, config)
@@ -634,10 +648,15 @@ def register_variants(experiment, corpus, planned_runs, model_refs, fixture_url,
             errors[planned["comparison"]["id"]] = f"Agent registration rejected: {str(error)[:300]}"
             continue
         planned["agent_ref"] = agent
+        agent_defaults = {key: config[key] for key in ("projection_version", "harness_contract")
+                          if key not in planned["agent_fields"]}
+        if agent_defaults:
+            planned["agent_defaults"] = agent_defaults
         # Grading needs the Registry ids a deferred Skill load must name.
         planned["skill_refs"] = skills[task["id"]]
         variants.append({"task": task["id"], "comparison": planned["comparison"]["id"], "arm": planned["arm"],
                          "label": planned["label"], "agent": agent, "agent_fields": planned["agent_fields"],
+                         **({"agent_defaults": agent_defaults} if agent_defaults else {}),
                          **({"route_id": planned["route_id"], "model_configuration": planned["model_configuration"]}
                             if planned.get("route_id") else {}),
                          "model": model_ref, "tools": [ref for _, ref in tools[task["id"]]],
@@ -678,19 +697,19 @@ def unit_content(text):
             "entities": [], "evidence": [], "links": [], "mental_model": None}
 
 
-def run_memory_scenario(api, token, workspace, provider, bank, scenario):
+def run_memory_scenario(api, token, thread, provider, bank, scenario):
     """Apply a scenario's ordered actions to one isolated bank; return checks."""
     units = {source["id"]: str(uuid.uuid4()) for source in scenario.get("sources", [])}
     texts = {source["id"]: expand(source["text"]) for source in scenario.get("sources", [])}
     sent = {}
     checks = []
-    path = f"/api/workspaces/{workspace}/memory/units/mutate"
+    path = f"/api/threads/{thread}/memory/units/mutate"
     for index, action in enumerate(scenario["actions"]):
         op = action["op"]
         name = action.get("label") or f"{index}:{op}"
         if op == "query":
-            listed = api.post(f"/api/workspaces/{workspace}/memory/units/query", {"provider": provider, "bank": bank},
-                              token)
+            listed = api.post(f"/api/threads/{thread}/memory/units/query", {"provider": provider, "bank": bank},
+                              token)["units"]
             visible = {}
             for unit in listed:
                 symbol = next((key for key, value in units.items() if value == unit["id"]), unit["id"])
@@ -745,6 +764,11 @@ def run_memory_scenario(api, token, workspace, provider, bank, scenario):
 # ------------------------------------------------------------ live tier
 
 
+# crates/aidash-domain/src/context/policy.rs: MAX_SUMMARY_TOKENS and DEFAULT_SUMMARY_CALLS.
+MAX_SUMMARY_TOKENS = 4096
+DEFAULT_SUMMARY_CALLS = 8
+
+
 def run_worst_case(task, corpus, model_config, price, auxiliary=None):
     """Worst-case nanocredits for one Run.
 
@@ -757,19 +781,30 @@ def run_worst_case(task, corpus, model_config, price, auxiliary=None):
     per_attempt = (model_config["context_window"] * prompt_rate
                    + model_config["max_output_tokens"] * price["output_nanocredits_per_token"])
     main = steps * PROVIDER_ATTEMPTS_PER_STEP * per_attempt
-    # Every enabled auxiliary call is reserved even if pruning or Summary never becomes necessary.
-    return main + (auxiliary or {}).get("worst_case_nanocredits", 0)
+    # Every Agent may spend its Summary calls (eight by default) on its own model.
+    # Reserve them even when the Run never needs the Summary Stage. The harness
+    # sizes a Summary's output by the policy and window, not by the ordinary
+    # max_output_tokens: min(summary.max_tokens, window / 8, provider limit).
+    policy_summary = (task.get("context_policy") or {}).get("summary") or {}
+    summary_tokens = min(policy_summary.get("max_tokens", MAX_SUMMARY_TOKENS),
+                         model_config["context_window"] // 8,
+                         model_config.get("provider_max_output_tokens") or float("inf"))
+    per_summary = (model_config["context_window"] * prompt_rate
+                   + summary_tokens * price["output_nanocredits_per_token"])
+    summary_calls = policy_summary.get("call_budget", DEFAULT_SUMMARY_CALLS)
+    summary = summary_calls * PROVIDER_ATTEMPTS_PER_STEP * per_summary
+    return main + summary + (auxiliary or {}).get("worst_case_nanocredits", 0)
 
 
-def observed_provider_work(api, token, workspace, run_id):
-    """Accepted inference attempts the Node reported for a Run, from its Workspace events.
+def observed_provider_work(api, token, thread, run_id):
+    """Accepted inference attempts the Node reported for a Run, from its Thread events.
 
     Informational only. `model.completed` is emitted for accepted attempts, so
     interrupted or retried attempts do not appear, and its payload carries no
     provider-reported model or route. The ledger therefore never prices a Run
     from this list.
     """
-    events = api.get(f"/api/workspaces/{workspace}", token).get("events", [])
+    events = api.get(f"/api/threads/{thread}", token).get("events", [])
     attempts = []
     for event in events:
         data = event.get("data") or {}
@@ -777,19 +812,63 @@ def observed_provider_work(api, token, workspace, run_id):
             continue
         usage = data.get("context_usage") or {}
         attempts.append({"step": data.get("step"), "input_tokens": usage.get("input_tokens"),
-                         "output_tokens": usage.get("output_tokens")})
+                         "output_tokens": usage.get("output_tokens"), "context_usage": usage})
     return attempts
+
+
+def compaction_events(api, token, thread, run_id):
+    """Read chronological events past the snapshot's 100-event limit."""
+    cursor = 0
+    completed = []
+    while True:
+        # GET /api/events answers a page: {"events": [...], "unconfirmed": [...]} (#770).
+        page = api.get(f"/api/events?thread_id={quote(str(thread), safe='')}&after={cursor}", token)
+        events = page.get("events") if isinstance(page, dict) else None
+        if not isinstance(events, list):
+            raise ValueError("invalid Thread event page")
+        if not events:
+            return completed
+        for event in events:
+            sequence = event.get("sequence")
+            if type(sequence) is not int or sequence <= cursor:
+                raise ValueError("Thread events are not ordered")
+            cursor = sequence
+            data = event.get("data") or {}
+            if event.get("kind") == "model.completed" and data.get("run_id") == run_id:
+                completed.append({"context_usage": data.get("context_usage")})
+
+
+def mark_compaction(records, events):
+    """Match accepted attempts to Thread events; leave uncertain matches unknown."""
+    main = [r for r in records if r.get("purpose") == "main"]
+    for record in main:
+        record["after_compaction"] = None
+    accepted = [r for r in main if r.get("outcome") == "completed"]
+    counts = [(event.get("context_usage") or {}).get("compactions") for event in events]
+    if len(accepted) != len(counts) or any(type(n) is not int for n in counts):
+        return
+    previous = 0
+    uncertain = False
+    completed = iter(counts)
+    for record in main:
+        if record.get("outcome") != "completed":
+            uncertain = True
+            continue
+        count = next(completed)
+        record["after_compaction"] = count > previous if not uncertain and count >= previous else None
+        previous = count
+        uncertain = False
 
 
 def live_runs(api, experiment, corpus, planned_runs, repeats, ledger, models, prices, timeout, observations,
               clock=time.monotonic, sleep=time.sleep, binding_check=None, *, execution_seed=None, fixture=None,
-              usage_reader=None, auxiliary=None, approve_fixture_tools=False):
+              usage_reader=None, auxiliary=None, approve_fixture_tools=False, side_effect_reader=None):
     """Dispatch live Runs only inside the ledger's spend and time ceilings.
 
     Each Run is reserved at its worst case before dispatch; a refusal stops all
     further dispatch. Every Run, completed or not, stays charged at its full
     reservation as uncertain: Usage Records have no HTTP read endpoint yet, and
-    the Workspace events omit interrupted and retried attempts, so no observed
+    the Thread events omit interrupted and retried attempts, so no observed
     cost may release headroom under the hard ceiling.
 
     `binding_check(api)` raises GuardRefusal unless the Tenant's Provider
@@ -841,18 +920,17 @@ def live_runs(api, experiment, corpus, planned_runs, repeats, ledger, models, pr
             run_task(api, experiment, planned, repeat, planned["agent_ref"],
                      fixture=fixture, usage_reader=usage_reader, timeout=min(timeout, ledger.remaining()),
                      clock=clock, sleep=sleep, observation=observation, approve_fixture_tools=approve_fixture_tools,
-                     after_claim=after_claim if binding_check is not None else None)
+                     after_claim=after_claim if binding_check is not None else None,
+                     side_effect_reader=side_effect_reader)
             if observation.get("cancellation_failed"):
                 stops.append(f"Run {key} may still be active: the evaluator could not cancel it with the subject "
                              "or the Deployment Administrator token")
-            if observation.get("compactions") and not (auxiliary or {}).get("decider"):
-                stops.append(f"Run {key} applied {observation['compactions']} compaction(s), so the Node's Jev "
-                             "compaction Decider answered although the approval attests external compaction is disabled")
-            if observation["run_id"] and observation.get("workspace"):
+            if observation["run_id"] and observation.get("thread"):
                 try:
-                    attempt["provider_work"] = observed_provider_work(api, experiment.token,
-                                                                      observation["workspace"],
-                                                                      observation["run_id"])
+                    attempt["provider_work"] = [{k: v for k, v in item.items() if k != "context_usage"}
+                                                for item in observed_provider_work(api, experiment.token,
+                                                                                   observation["thread"],
+                                                                                   observation["run_id"])]
                 except Exception as error:  # Informational only; the reservation stays charged.
                     attempt["provider_work_error"] = f"{type(error).__name__}: {error}"
         except BaseException:  # Ctrl-C, SIGTERM and the like: the in-flight Run is counted, never dropped.

@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 use aidash_application::tenancy::TEST_FIXTURE;
 use futures_util::FutureExt;
-#[path = "../../execution/tests/support/legacy.rs"]
+#[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 use aidash_server::{
 	authorization::{Authorization, policy::PolicyBundle},
@@ -522,7 +522,7 @@ async fn hidden_typed_dependency_and_denial_leave_no_installation(
 	let a = token(&f, "a", "user").await;
 	let b = token(&f, "b", "user").await;
 	trace_errors();
-	let model:Entry=serde_json::from_value(json!({"id":"hidden-model","version":"1.0.0","kind":"model","name":{"en":"Hidden model"},"description":{"en":"private"},"config":{"provider":"openrouter","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
+	let model:Entry=serde_json::from_value(json!({"id":"hidden-model","version":"1.0.0","kind":"model","name":{"en":"Hidden model"},"description":{"en":"private"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
 	f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
@@ -1371,7 +1371,7 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 	let app = common::application(f.clone()).await;
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	let model:Entry=serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openrouter","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
+	let model:Entry=serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
 	f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
@@ -1389,8 +1389,6 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		.unwrap();
 	approve(&f, "a", &reference("agent")).await;
 	approve(&f, "a", &reference("model")).await;
-	// Runs of the installed Agent start once its default compaction Decider is approved.
-	approve(&f, "a", &reference("aidash.compaction-decider")).await;
 	let package = publish(&app, &a, "agent").await;
 	let original = install(&app, &a, &package, &install_input(&package)).await;
 	assert_eq!(original.0, 200, "{original:?}");
@@ -1409,19 +1407,9 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		&old_ref.version,
 	)] = json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("a"),"roles":["manager"]});
 	policy(&f, "a", 1, authority.clone()).await;
-	let workspace = request(
-		&app,
-		&a,
-		"POST",
-		"/api/workspaces",
-		json!({"title":"Pinned","goal":"Test pinned definitions"}),
-	)
-	.await;
-	assert_eq!(workspace.0, 200, "{workspace:?}");
-	let task_path = format!(
-		"/api/workspaces/{}/tasks",
-		workspace.1["id"].as_str().unwrap()
-	);
+	let thread = request(&app, &a, "POST", "/api/threads", json!({"title":"Pinned"})).await;
+	assert_eq!(thread.0, 200, "{thread:?}");
+	let task_path = format!("/api/threads/{}/tasks", thread.1["id"].as_str().unwrap());
 	let task = request(
 		&app,
 		&a,
@@ -1482,7 +1470,7 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 	let authorization = Authorization {
 		pool: f.store.pool.clone(),
 	};
-	let area_path = format!("/api/runs/{}/working-area", run.id);
+	let area_path = format!("/api/executions/{}/working-area", run.id);
 	let available = request(&app, &a, "GET", &area_path, Value::Null).await;
 	assert_eq!(
 		available.0, 200,
@@ -1741,7 +1729,7 @@ async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_
 	let a = token(&f, "a", "user").await;
 	let b = token(&f, "b", "user").await;
 	trace_errors();
-	let model: Entry = serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openrouter","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
+	let model: Entry = serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
 	f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
@@ -2009,7 +1997,7 @@ async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_re
 			.unwrap()
 	};
 	// The shared SSE service must include authorized global Marketplace events,
-	// even though this subject has no Workspace events. Audit events stay hidden.
+	// even though this subject has no Thread events. Audit events stay hidden.
 	let mut readable = app
 		.clone()
 		.native_oneshot(get("/api/events/stream?after=0"))
@@ -2073,7 +2061,7 @@ async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_re
 	drop(frames);
 	assert_eq!(
 		request(&app, &b, "GET", "/api/events", Value::Null).await.1,
-		json!([])
+		json!({"events": [], "unconfirmed": []})
 	);
 	assert_eq!(
 		request(
@@ -2420,7 +2408,9 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 			&f,
 			&schema,
 			if dependency {
-				"%authorization_catalog%"
+				// Installation may carry approvals, so it holds the Tenant policy
+				// before the catalog row; withdrawal waits at that earlier lock.
+				"%authorization_bundles%"
 			} else {
 				"%74003201%"
 			},
@@ -2757,7 +2747,7 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 		aidash_server::authorization::identity::Actor::Subject(identity) => identity,
 		_ => unreachable!(),
 	};
-	let reader = aidash_server::authorization::workspace::Workspaces {
+	let reader = aidash_server::authorization::thread::Threads {
 		store: f.store.clone(),
 		identity,
 	};
@@ -2846,7 +2836,10 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 		denied_cursor.to_string()
 	);
 	let bytes = finite_body(response).await;
-	assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!([]));
+	assert_eq!(
+		serde_json::from_slice::<Value>(&bytes).unwrap(),
+		json!({"events": [], "unconfirmed": []})
+	);
 	let page = request(
 		&app,
 		&a,
@@ -2856,7 +2849,7 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 	)
 	.await;
 	assert_eq!(page.0, 200, "{page:?}");
-	assert_eq!(page.1[0]["sequence"], visible.sequence);
+	assert_eq!(page.1["events"][0]["sequence"], visible.sequence);
 	let (events, cursor) = reader.poll_events(after, None, 1000).await.unwrap();
 	assert!(
 		events.is_empty(),
@@ -3281,7 +3274,7 @@ async fn browser_authority_is_ordered_with_pending_marketplace_requests(
 #[rstest::rstest]
 #[timeout(common::TEST_BOUND)]
 #[tokio::test]
-async fn global_event_cursors_bound_workspace_and_marketplace_candidates(
+async fn global_event_cursors_bound_thread_and_marketplace_candidates(
 	#[future(awt)]
 	#[from(common::native_application)]
 	application_fixture: common::ApplicationFixture,
@@ -3293,16 +3286,9 @@ async fn global_event_cursors_bound_workspace_and_marketplace_candidates(
 	let (f, url, schema) = application_fixture.runtime.parts();
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
-	let workspace = request(
-		&app,
-		&a,
-		"POST",
-		"/api/workspaces",
-		json!({"title":"Cursor", "goal":"Bound replay"}),
-	)
-	.await;
-	assert_eq!(workspace.0, 200);
-	let ws = workspace.1["id"].as_str().unwrap().parse().unwrap();
+	let thread = request(&app, &a, "POST", "/api/threads", json!({"title":"Cursor"})).await;
+	assert_eq!(thread.0, 200);
+	let ws = thread.1["id"].as_str().unwrap().parse().unwrap();
 	let mut after = 0;
 	for i in 0..501 {
 		after = f
@@ -3310,7 +3296,7 @@ async fn global_event_cursors_bound_workspace_and_marketplace_candidates(
 			.emit(
 				&TEST_FIXTURE,
 				Some(ws),
-				"workspace.updated",
+				"thread.updated",
 				json!({"id":ws,"number":i}),
 			)
 			.await
@@ -3332,7 +3318,7 @@ async fn global_event_cursors_bound_workspace_and_marketplace_candidates(
 		.emit(
 			&TEST_FIXTURE,
 			Some(ws),
-			"workspace.updated",
+			"thread.updated",
 			json!({"id":ws,"number":502}),
 		)
 		.await
@@ -3348,9 +3334,9 @@ async fn global_event_cursors_bound_workspace_and_marketplace_candidates(
 		),
 	)
 	.await
-	.expect("global polling must advance past a full page of old workspace events");
+	.expect("global polling must advance past a full page of old thread events");
 	assert_eq!(result.0, 200);
-	let events = result.1.as_array().unwrap();
+	let events = result.1["events"].as_array().unwrap();
 	assert!(
 		events
 			.iter()
@@ -3378,7 +3364,7 @@ async fn global_event_cursors_bound_workspace_and_marketplace_candidates(
 	let frame = String::from_utf8_lossy(&frame);
 	assert!(
 		frame.contains("marketplace.published"),
-		"old workspace frames must not replay: {frame}"
+		"old thread frames must not replay: {frame}"
 	);
 	drop(frames);
 	let state = request(&app, &a, "GET", "/api/state", Value::Null).await;
@@ -3406,7 +3392,7 @@ async fn transitive_bindings_cannot_claim_to_rewrite_immutable_dependencies(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	let model:Entry=serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openrouter","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
+	let model:Entry=serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
 	f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
@@ -3498,7 +3484,7 @@ async fn installation_rejects_missing_private_knowledge(
 	let app = application_fixture.application.clone();
 	let a = token(&f, "a", "user").await;
 	trace_errors();
-	let model: Entry = serde_json::from_value(json!({"id":"private-model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openrouter","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
+	let model: Entry = serde_json::from_value(json!({"id":"private-model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture/model","endpoint":"http://localhost:9","context_window":128000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
 	f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("a").unwrap(),

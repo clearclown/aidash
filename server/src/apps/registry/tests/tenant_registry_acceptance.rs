@@ -91,11 +91,11 @@ async fn credential(fixture: &EndpointFixture, tenant: &str, subject: &str) -> A
 
 fn model(id: &str) -> Value {
 	json!({"id":id,"version":"1.0.0","kind":"model","name":{"en":id},"description":{"en":"Acceptance"},"schema":{},
-		"config":{"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}})
+		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}})
 }
 fn agent(id: &str, version: &str, model: &str) -> Value {
 	json!({"id":id,"version":version,"kind":"agent","name":{"en":id},"description":{"en":"Acceptance"},"schema":{},
-		"config":{"schema_version":1,"model":{"id":model,"version":"1.0.0"},"instructions":"Help","bindings":[],"remove_default":["compaction"]}})
+		"config":{"schema_version":1,"model":{"id":model,"version":"1.0.0"},"instructions":"Help","bindings":[],"remove_default":[]}})
 }
 /// The same agent keeping the Node's default compaction Binding, which needs
 /// its Decider approved first (#540).
@@ -182,16 +182,14 @@ async fn a_tenant_registers_approves_and_runs_its_own_agent_without_a_deployment
 		"acme",
 		json!([
 			approval("helper", "1.1.0", true),
-			approval("model", "1.0.0", true),
-			// The Node binds its compaction Decider to the Agent by default.
-			approval("aidash.compaction-decider", "1.0.0", true)
+			approval("model", "1.0.0", true)
 		]),
 	)
 	.await;
 	let response = owner
 		.post(
-			"/api/conversations",
-			&json!({"title":"Mine","goal":"Use my agent","target":{"id":"helper","version":"1.1.0"},"target_kind":"agent"}),
+			"/api/threads",
+			&json!({"title":"Mine","request":"Use my agent","target":{"id":"helper","version":"1.1.0"},"target_kind":"agent"}),
 			"json",
 		)
 		.await
@@ -239,12 +237,11 @@ async fn the_versions_list_reports_the_approvals_of_the_node_it_names(
 	tenant(&fixture, "acme").await;
 	let owner = credential(&fixture, "acme", "owner").await;
 	assert_eq!(register(&owner, &model("model")).await.0, 200);
-	assert_eq!(
-		approve(&owner, "acme", json!([approval("model", "1.0.0", true)]))
-			.await
-			.0,
-		200
-	);
+	// A Node-scoped approval stays on its Node; a Deployment-wide one would be
+	// copied to the new Node (#873).
+	let mut node_scoped = approval("model", "1.0.0", true);
+	node_scoped["scope"] = json!("node");
+	assert_eq!(approve(&owner, "acme", json!([node_scoped])).await.0, 200);
 	// Nodes are administered by a Tenant Administrator Mapping in a browser (#484).
 	let administrator = support::browser_mapping(&fixture, "acme", "owner").await;
 	let (status, second) = administrator
@@ -276,7 +273,7 @@ async fn the_versions_list_reports_the_approvals_of_the_node_it_names(
 	assert_eq!(
 		approval_of(&other),
 		Value::Null,
-		"a new Node starts without approvals: {other}"
+		"a new Node starts without the other Node's Node-scoped approvals: {other}"
 	);
 	assert_eq!(missing.status_code(), 400, "{}", missing.text());
 	// Selecting a Node outside this Tenant must not fabricate approval subjects.
@@ -1404,9 +1401,9 @@ async fn marketplace_copy_is_local_and_recall_survives_disconnect(
 		.await
 		.unwrap();
 	let scope = TenancyScope::tenant("acme").unwrap();
-	let workspace = runtime
+	let thread = runtime
 		.store
-		.create_workspace(&scope, "owner", "Marketplace", "Recall acceptance")
+		.create_thread(&scope, "owner", "Marketplace")
 		.await
 		.unwrap();
 	let task_input: aidash_domain::NewTask = serde_json::from_value(
@@ -1415,7 +1412,7 @@ async fn marketplace_copy_is_local_and_recall_survives_disconnect(
 	.unwrap();
 	let first = runtime
 		.store
-		.create_task(&scope, workspace.id, &task_input, "owner", None)
+		.create_task(&scope, thread.id, &task_input, "owner", None)
 		.await
 		.unwrap();
 	let aidash_server::authorization::identity::Actor::Subject(identity) =
@@ -1450,7 +1447,7 @@ async fn marketplace_copy_is_local_and_recall_survives_disconnect(
 	tx.commit().await.unwrap();
 	let expired = runtime
 		.store
-		.create_task(&scope, workspace.id, &task_input, "owner", None)
+		.create_task(&scope, thread.id, &task_input, "owner", None)
 		.await
 		.unwrap();
 	let denied = aidash_server::authorization::services::execution::claim(
@@ -1496,7 +1493,7 @@ async fn marketplace_copy_is_local_and_recall_survives_disconnect(
 	drop(remote);
 	let second = runtime
 		.store
-		.create_task(&scope, workspace.id, &task_input, "owner", None)
+		.create_task(&scope, thread.id, &task_input, "owner", None)
 		.await
 		.unwrap();
 	let rejected = aidash_server::authorization::services::execution::claim(
@@ -1583,6 +1580,8 @@ async fn library_account_authority(
 		account_id: account.to_string(),
 		suspension_epoch: Some(0),
 		source_disable_epoch: 0,
+		resumable_suspension_epochs: Vec::new(),
+		usable_sign_in_method_count: None,
 		source_issuer: "personal-upstream".into(),
 		source_subject: "personal".into(),
 	}));

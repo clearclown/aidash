@@ -21,13 +21,63 @@ pub fn default_max_images() -> usize {
 	256
 }
 
-/// The reason an image cannot currently enter its Workspace index.
+/// The longest Image Description, in characters, as people and JSON Schema
+/// count them. It is embedded with its image, so it stays well inside one
+/// embedding input.
+pub const MAX_IMAGE_DESCRIPTION_CHARS: usize = 2000;
+
+/// An Image Description is plain prose: present, bounded, without control
+/// characters other than line breaks.
+pub fn validate_image_description(text: &str) -> Result<()> {
+	if text.trim().is_empty()
+		|| text.chars().count() > MAX_IMAGE_DESCRIPTION_CHARS
+		|| text
+			.chars()
+			.any(|c| c.is_control() && c != '\n' && c != '\t')
+	{
+		return Err(Error::Invalid(format!(
+			"an Image Description must be 1 to {MAX_IMAGE_DESCRIPTION_CHARS} characters of text"
+		)));
+	}
+	Ok(())
+}
+
+/// The digest a point records for an image: the image bytes' digest alone, or
+/// that digest together with the Image Description embedded with it. Editing
+/// the description therefore makes the old point stale.
+pub fn image_digest(bytes_digest: &str, description: Option<&str>) -> String {
+	match description {
+		None => bytes_digest.to_owned(),
+		Some(text) => content_digest(&format!("{bytes_digest}\n{text}")),
+	}
+}
+
+/// The key prefix of Thread Attachment image entries.
+pub const ATTACHMENT_IMAGE_KEY_PREFIX: &str = "attachment-image:";
+/// The key prefix of Working Area image entries.
+pub const WORKING_IMAGE_KEY_PREFIX: &str = "working-image:";
+
+/// The entry key of a Thread Attachment image. One attachment has one entry.
+pub fn attachment_image_key(attachment: Uuid) -> String {
+	format!("{ATTACHMENT_IMAGE_KEY_PREFIX}{attachment}")
+}
+
+/// Whether a key belongs to the image entries the index manages itself. A
+/// public write may not use one, so it cannot occupy an image's entry.
+pub fn is_managed_image_key(key: &str) -> bool {
+	key.starts_with(ATTACHMENT_IMAGE_KEY_PREFIX) || key.starts_with(WORKING_IMAGE_KEY_PREFIX)
+}
+
+/// The reason an image cannot currently enter its Thread index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnsupportedReason {
 	Modality,
 	TooLarge,
 	Limit,
+	/// The embedding model cannot meet the Tenant's Data Protection Level;
+	/// the entry waits for an Embedding Switch instead of retrying (#963).
+	DataProtection,
 }
 impl UnsupportedReason {
 	pub fn as_str(self) -> &'static str {
@@ -35,6 +85,7 @@ impl UnsupportedReason {
 			Self::Modality => "modality",
 			Self::TooLarge => "too_large",
 			Self::Limit => "limit",
+			Self::DataProtection => "data_protection",
 		}
 	}
 }
@@ -145,7 +196,7 @@ pub fn image_changes(
 		.collect()
 }
 
-/// One current File version and its position in the Workspace image quota.
+/// One current File version and its position in the Thread image quota.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageSlot {
 	pub area_id: Uuid,
@@ -398,7 +449,7 @@ pub struct IndexingSpec {
 
 impl IndexingSpec {
 	/// The index a conversation creates for its target's memory provider
-	/// (#647): only what the memory bank needs, so no automatic Workspace
+	/// (#647): only what the memory bank needs, so no automatic Thread
 	/// context, and the limits the dashboard offers by default.
 	pub fn for_memory(embedding: EmbeddingConfig) -> Self {
 		Self {
@@ -423,7 +474,7 @@ impl IndexingSpec {
 #[derive(Debug, Clone)]
 pub struct IndexingEntry {
 	pub id: Uuid,
-	pub workspace_id: Uuid,
+	pub thread_id: Uuid,
 	pub source: Value,
 	pub revision: i64,
 	pub point_id: Uuid,

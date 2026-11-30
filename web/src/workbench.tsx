@@ -5,6 +5,7 @@ import {
 } from "./agent-bindings";
 import { extractDocument } from "./agent-documents";
 import { registryDeployment } from "./node-selection";
+import { ApprovalReviewPanel } from "./approval-review";
 import { Button } from "./components/ui/button";
 import { Badge as ToneBadge } from "./components/ui/badge";
 import { Input } from "./components/ui/input";
@@ -140,6 +141,13 @@ type Registration = {
   revision: number;
   entry: AgentEntry;
   behavioral_tested: boolean;
+  carry_results: {
+    node: string;
+    source_version: string | null;
+    changed: string[];
+    unapproved_dependencies: { id: string; version: string }[];
+    carried: boolean;
+  }[];
 };
 type RegisteredVersion = {
   registered_knowledge_digest?: string | null;
@@ -157,8 +165,8 @@ export type Inspection = {
   entry: AgentEntry;
   source_node: string;
   observed_at: string;
-  workspaces: {
-    workspace_id: string;
+  threads: {
+    thread_id: string;
     title: string;
     current: boolean;
     latest_run_at: string;
@@ -217,7 +225,7 @@ export type Incident = {
 export type PermissionContext = {
   tenant: string;
   subject: string;
-  workspace_id: string | null;
+  thread_id: string | null;
   policy_revision: number;
   observed_at: string;
   requested_capabilities: string[];
@@ -292,8 +300,8 @@ const text = {
     emptyTrust: "閲覧できる登録済みエージェントがありません。",
     noAssessment: "外部の審査体制が整うまで、Trust評価・認証は行いません。",
     policyContext:
-      "実効権限は対象のテナント・主体・ワークスペースを指定した時点で判定されます。",
-    workspaces: "この版を使用したワークスペース",
+      "実効権限は対象のテナント・主体・スレッドを指定した時点で判定されます。",
+    threads: "この版を使用したスレッド",
     noModel: "モデル未選択",
     source: "接続中のNode",
     registered: "Registryに登録しました。Marketplace公開や実行許可は別です。",
@@ -362,8 +370,8 @@ const text = {
     noAssessment:
       "Trust assessments and certification are unavailable until external review arrangements exist.",
     policyContext:
-      "Effective permissions require a specific tenant, subject and workspace at observation time.",
-    workspaces: "Workspaces using this version",
+      "Effective permissions require a specific tenant, subject and thread at observation time.",
+    threads: "Threads using this version",
     noModel: "No model selected",
     source: "Connected node",
     registered:
@@ -515,6 +523,11 @@ export function Workbench({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const [carryReview, setCarryReview] = useState<{
+    entry: { id: string; version: string };
+    results: Registration["carry_results"];
+    node?: string;
+  }>();
   const [working, setBusy] = useState(false);
   const [readingImages, setReadingImages] = useState(false);
   const busy = working || readingImages;
@@ -552,7 +565,7 @@ export function Workbench({
   const [policySubject, setPolicySubject] = useState(
     data.access.kind === "subject" ? data.access.subject : "",
   );
-  const [policyWorkspace, setPolicyWorkspace] = useState("");
+  const [policyThread, setPolicyThread] = useState("");
   const [permissionResult, setPermissionContext] = useState<
     (PermissionContext & { agent_ref: string }) | null
   >(null);
@@ -1155,6 +1168,10 @@ export function Workbench({
           },
         );
         setMessage(t.registered);
+        setCarryReview({
+          entry: result.entry,
+          results: (result.carry_results ?? []).filter((item) => !item.carried),
+        });
         setValidation({
           draft_id: saved.id,
           revision: saved.revision,
@@ -1238,6 +1255,31 @@ export function Workbench({
       setError(String(cause));
     }
   };
+  const answerTestApproval = async (
+    session: TestSession,
+    approvalId: string,
+    choice: "allow_once" | "deny",
+  ) => {
+    setBusy(true);
+    setError("");
+    try {
+      const updated = await apiFetch<TestSession>(
+        `/api/workbench/tests/${session.id}/approval`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ approval_id: approvalId, choice }),
+        },
+      );
+      setTestSessions((previous) =>
+        previous.map((item) => (item.id === updated.id ? updated : item)),
+      );
+    } catch (cause) {
+      setError(String(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
   const createIncident = async () => {
     if (!selectedAgent) return;
     setBusy(true);
@@ -1315,8 +1357,8 @@ export function Workbench({
       if (permissionContext) {
         params.set("tenant", permissionContext.tenant);
         params.set("subject", permissionContext.subject);
-        if (permissionContext.workspace_id)
-          params.set("workspace_id", permissionContext.workspace_id);
+        if (permissionContext.thread_id)
+          params.set("thread_id", permissionContext.thread_id);
       }
       const response = await authenticatedFetch(
         `/api/workbench/versions/${encodeURIComponent(selectedAgent.id)}/${encodeURIComponent(selectedAgent.version)}/report?${params.toString()}`,
@@ -1344,7 +1386,7 @@ export function Workbench({
           body: JSON.stringify({
             tenant: policyTenant,
             subject: policySubject,
-            workspace_id: policyWorkspace || null,
+            thread_id: policyThread || null,
           }),
         },
       );
@@ -1625,6 +1667,67 @@ export function Workbench({
                     )}
                   </span>
                 </header>
+                {(() => {
+                  const pending = session.scenario.pending_approval;
+                  if (
+                    !pending ||
+                    typeof pending !== "object" ||
+                    Array.isArray(pending)
+                  )
+                    return null;
+                  const approval = pending as Record<string, unknown>;
+                  if (
+                    session.status !== "running" ||
+                    approval.state !== "pending" ||
+                    typeof approval.id !== "string"
+                  )
+                    return null;
+                  const approvalId = approval.id;
+                  return (
+                    <div
+                      className="grid gap-2 rounded border border-border p-3"
+                      role="group"
+                      aria-label={ja ? "テストの承認" : "Test approval"}
+                    >
+                      <p>
+                        {ja
+                          ? "このテストの呼び出しを承認しますか？"
+                          : "Allow this call in the test?"}
+                      </p>
+                      <JsonView
+                        value={{
+                          call: approval.call,
+                          resource: approval.resource,
+                        }}
+                      />
+                      <div className="flex gap-2">
+                        <Button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void answerTestApproval(
+                              session,
+                              approvalId,
+                              "allow_once",
+                            )
+                          }
+                        >
+                          {ja ? "今回のみ許可" : "Allow once"}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          disabled={busy}
+                          onClick={() =>
+                            void answerTestApproval(session, approvalId, "deny")
+                          }
+                        >
+                          {ja ? "拒否" : "Deny"}
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })()}
                 {session.expired_at ? (
                   <p className="text-xs text-muted-foreground">
                     {ja
@@ -3099,14 +3202,10 @@ export function Workbench({
                 onChange={(event) => setPolicySubject(event.target.value)}
               />
             </Field>
-            <Field
-              label={
-                ja ? "ワークスペースID（任意）" : "Workspace ID (optional)"
-              }
-            >
+            <Field label={ja ? "スレッドID（任意）" : "Thread ID (optional)"}>
               <Input
-                value={policyWorkspace}
-                onChange={(event) => setPolicyWorkspace(event.target.value)}
+                value={policyThread}
+                onChange={(event) => setPolicyThread(event.target.value)}
               />
             </Field>
           </div>
@@ -3149,8 +3248,8 @@ export function Workbench({
             <>
               <p className="font-mono text-[11px] text-faint">
                 {permissionContext.tenant} / {permissionContext.subject} /{" "}
-                {permissionContext.workspace_id ||
-                  (ja ? "ワークスペース未指定" : "No workspace selected")}{" "}
+                {permissionContext.thread_id ||
+                  (ja ? "スレッド未指定" : "No thread selected")}{" "}
                 ·{" "}
                 {new Date(permissionContext.observed_at).toLocaleString(locale)}
               </p>
@@ -3226,11 +3325,11 @@ export function Workbench({
                 </Table>
               </div>
               <Hint>
-                {permissionContext.workspace_id
-                  ? `${t.workspaces}: ${permissionContext.workspace_read ? "✓" : "—"}`
+                {permissionContext.thread_id
+                  ? `${t.threads}: ${permissionContext.workspace_read ? "✓" : "—"}`
                   : ja
-                    ? "ワークスペース未指定"
-                    : "No workspace selected"}
+                    ? "スレッド未指定"
+                    : "No thread selected"}
               </Hint>
               <Hint>{permissionContext.note}</Hint>
             </>
@@ -3291,6 +3390,43 @@ export function Workbench({
           {message}
         </Notice>
       )}
+      {carryReview &&
+        carryReview.results.length > 0 &&
+        data.access.kind === "subject" &&
+        (carryReview.node ? (
+          <ApprovalReviewPanel
+            tenant={data.access.tenant}
+            node={carryReview.node}
+            root={carryReview.entry}
+            onClose={() => setCarryReview(undefined)}
+          />
+        ) : (
+          <Notice
+            tone="info"
+            className="shrink-0 rounded-none border-x-0 border-t-0 px-4 md:px-6"
+          >
+            {carryReview.results.map((item) => (
+              <div key={item.node} className="flex items-center gap-2">
+                <span>
+                  {item.node}: {item.changed.join(", ")}
+                  {item.unapproved_dependencies
+                    .map(
+                      (dependency) => ` ${dependency.id}@${dependency.version}`,
+                    )
+                    .join("")}
+                </span>
+                <Button
+                  type="button"
+                  onClick={() =>
+                    setCarryReview({ ...carryReview, node: item.node })
+                  }
+                >
+                  {translate("approvalRequest")}
+                </Button>
+              </div>
+            ))}
+          </Notice>
+        ))}
     </>
   );
 

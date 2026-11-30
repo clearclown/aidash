@@ -1,7 +1,7 @@
 //! One Usage Record per Inference Attempt. Reported counts, provider cost and the
 //! request estimate stay separate; unknown values stay NULL.
 use crate::{Error, Result};
-use aidash_domain::provider::usage::{UsageDispatch, UsageOutcome};
+use aidash_domain::provider::usage::{UsageDispatch, UsageOutcome, UsagePurpose};
 use chrono::{DateTime, Utc};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::associations::ForeignKeyField;
@@ -9,7 +9,7 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Json, Model, execution::convert_values};
 use reinhardt::model;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, UpdateStatement,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -29,9 +29,12 @@ pub struct InferenceUsage {
 		db_constraint = "inference_usage_run",
 		db_index = false,
 		on_delete = Cascade,
-		on_update = Restrict
+		on_update = Restrict,
+		null = true
 	)]
 	pub run: ForeignKeyField<crate::apps::execution::models::Run>,
+	#[field(null = true)]
+	pub model_call_id: Option<Uuid>,
 	#[field]
 	pub lease_token: Uuid,
 	#[field]
@@ -122,11 +125,68 @@ impl InferenceUsage {
 		dispatch: &UsageDispatch,
 	) -> Result<()> {
 		Self::abandon(tx, run, None, Some(dispatch.purpose.as_str())).await?;
-		let tenant = crate::database::scope::parent_tenant(tx, "runs", "id", run).await?;
+		let tenant =
+			crate::database::scope::parent_tenant(tx, "task_executions", "id", run).await?;
+		let model_call = if let Some(call) = &dispatch.model_call {
+			use crate::apps::execution::repositories::model_calls;
+			let owner = model_calls::Attribution::awake(tx, run).await?;
+			Some(
+				model_calls::start_run_call(
+					tx,
+					&owner,
+					dispatch.attempt,
+					&aidash_domain::registry::EntityRef {
+						id: dispatch.model_id.clone(),
+						version: dispatch.model_version.clone(),
+					},
+					call,
+				)
+				.await?,
+			)
+		} else {
+			None
+		};
+		Self::insert_dispatch(tx, tenant, Some(run), model_call, dispatch).await?;
+
+		if dispatch.purpose.as_str() == "summary" {
+			// Creation of a compaction journal precedes authorization and may
+			// finish without I/O. Only this durable dispatch establishes that the
+			// provider could incur work; commit it with its Usage Record.
+			let (sql, values) = Query::update()
+				.table(Alias::new("context_compaction_attempts"))
+				.value_expr(Alias::new("provider_dispatched"), Expr::value(true))
+				.value_expr(Alias::new("model_call_id"), Expr::value(model_call))
+				.and_where(Expr::col("id").eq(Expr::value(dispatch.attempt)))
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.and_where(Expr::col("stage").eq(Expr::value("summary")))
+				.and_where(Expr::col("outcome").is_null())
+				.build(PostgresQueryBuilder);
+			if tx
+				.execute(&sql, convert_values(values))
+				.await?
+				.rows_affected
+				!= 1
+			{
+				return Err(Error::Conflict(
+					"Summary dispatch has no open compaction attempt".into(),
+				));
+			}
+		}
+		Ok(())
+	}
+
+	pub(crate) async fn insert_dispatch(
+		tx: &mut dyn TransactionExecutor,
+		tenant: String,
+		run: Option<Uuid>,
+		model_call: Option<Uuid>,
+		dispatch: &UsageDispatch,
+	) -> Result<()> {
 		let record = Self::build()
 			.tenant(tenant)
 			.attempt_id(dispatch.attempt)
-			.run(run)
+			.run_id(run)
+			.model_call_id(model_call)
 			.lease_token(dispatch.lease)
 			.response_epoch(dispatch.response_epoch)
 			.model_id(dispatch.model_id.clone())
@@ -165,29 +225,6 @@ impl InferenceUsage {
 			.insert_with_executor(tx, &record)
 			.await
 			.map_err(FrameworkError::from)?;
-		if dispatch.purpose.as_str() == "summary" {
-			// Creation of a compaction journal precedes authorization and may
-			// finish without I/O. Only this durable dispatch establishes that the
-			// provider could incur work; commit it with its Usage Record.
-			let (sql, values) = Query::update()
-				.table(Alias::new("context_compaction_attempts"))
-				.value_expr(Alias::new("provider_dispatched"), Expr::value(true))
-				.and_where(Expr::col("id").eq(Expr::value(dispatch.attempt)))
-				.and_where(Expr::col("run_id").eq(Expr::value(run)))
-				.and_where(Expr::col("stage").eq(Expr::value("summary")))
-				.and_where(Expr::col("outcome").is_null())
-				.build(PostgresQueryBuilder);
-			if tx
-				.execute(&sql, convert_values(values))
-				.await?
-				.rows_affected
-				!= 1
-			{
-				return Err(Error::Conflict(
-					"Summary dispatch has no open compaction attempt".into(),
-				));
-			}
-		}
 		Ok(())
 	}
 
@@ -202,6 +239,22 @@ impl InferenceUsage {
 		Self::abandon(tx, run, Some(lease), None).await
 	}
 
+	fn abandon_update() -> UpdateStatement {
+		Query::update()
+			.table(Alias::new(Self::table_name()))
+			.value_expr(
+				Alias::new("outcome"),
+				Expr::value(UsageOutcome::Unknown.as_str()),
+			)
+			.value_expr(Alias::new("completed_at"), Expr::current_timestamp())
+			.value_expr(
+				Alias::new("late_report_pending"),
+				Expr::col("model_call_id").is_not_null(),
+			)
+			.and_where(Expr::col("outcome").eq(Expr::value(DISPATCHED)))
+			.to_owned()
+	}
+
 	/// Make the Run's dispatched attempts unknown, except those of `kept`.
 	async fn abandon(
 		tx: &mut dyn TransactionExecutor,
@@ -209,24 +262,29 @@ impl InferenceUsage {
 		kept: Option<Uuid>,
 		purpose: Option<&str>,
 	) -> Result<()> {
-		let mut update = Query::update();
+		let mut update = Self::abandon_update();
 		update
-			.table(Alias::new(Self::table_name()))
-			.value_expr(
-				Alias::new("outcome"),
-				Expr::value(UsageOutcome::Unknown.as_str()),
-			)
-			.value_expr(Alias::new("completed_at"), Expr::current_timestamp())
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("outcome").eq(Expr::value(DISPATCHED)));
+			.and_where(Expr::col("purpose").ne(UsagePurpose::Auxiliary.as_str()));
 		if let Some(purpose) = purpose {
 			update.and_where(Expr::col("purpose").eq(Expr::value(purpose)));
 		}
 		if let Some(kept) = kept {
 			update.and_where(Expr::col("lease_token").ne(Expr::value(kept)));
 		}
-		let (sql, values) = update.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
+		update.returning([Alias::new("model_call_id")]);
+		let abandoned: Vec<Option<Uuid>> =
+			crate::database::native::query_scalar(&update.to_string(PostgresQueryBuilder))
+				.scalar_all(&mut *tx)
+				.await?;
+		for id in abandoned.into_iter().flatten() {
+			crate::apps::execution::repositories::model_calls::finish(
+				tx,
+				id,
+				aidash_domain::model_call::Outcome::Failed,
+			)
+			.await?;
+		}
 		Ok(())
 	}
 
@@ -238,6 +296,110 @@ impl InferenceUsage {
 		run: Uuid,
 		attempt: Uuid,
 		outcome: &UsageOutcome,
+	) -> Result<bool> {
+		let written = Self::write_completion_for(tx, attempt, Some(run), outcome, false).await?;
+		if written && matches!(outcome, UsageOutcome::Completed(_)) {
+			Self::record_calibration_sample(tx, attempt).await?;
+		}
+		// The Budget ledger (#1012): a reported cost, or one call whose cost
+		// is unknown. A rejected call cost nothing.
+		if written {
+			let cost = match outcome {
+				UsageOutcome::Completed(usage) => Some(usage.cost.map(|cost| cost.nanocredits)),
+				UsageOutcome::Unknown => Some(None),
+				UsageOutcome::Rejected { .. } => None,
+			};
+			if let Some(cost) = cost {
+				crate::apps::identity::repositories::budgets::record_spend(
+					tx,
+					run,
+					cost,
+					Utc::now(),
+				)
+				.await?;
+			}
+		} else if let UsageOutcome::Completed(usage) = outcome {
+			use crate::apps::execution::repositories::model_calls;
+			let call = Self::model_call(tx, run, attempt).await?;
+			let billable = if let Some(call) = call {
+				if Self::write_late_completion(tx, attempt, outcome).await? {
+					model_calls::settle(tx, call, None, Some(usage)).await?;
+					true
+				} else {
+					false
+				}
+			} else {
+				// Retain the historical behavior of a Run step's abandoned record.
+				Self::abandoned(tx, run, attempt).await?
+			};
+			if billable {
+				crate::apps::identity::repositories::budgets::record_spend(
+					tx,
+					run,
+					usage.cost.map(|cost| cost.nanocredits),
+					Utc::now(),
+				)
+				.await?;
+			}
+		}
+		Ok(written)
+	}
+
+	pub(crate) async fn write_completion(
+		tx: &mut dyn TransactionExecutor,
+		attempt: Uuid,
+		outcome: &UsageOutcome,
+	) -> Result<bool> {
+		Self::write_completion_for(tx, attempt, None, outcome, false).await
+	}
+
+	pub(crate) async fn model_call(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		attempt: Uuid,
+	) -> Result<Option<Uuid>> {
+		crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("model_call_id"))
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.and_where(Expr::col("attempt_id").eq(Expr::value(attempt)))
+				.and_where(Expr::col("model_call_id").is_not_null())
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await
+	}
+
+	pub(crate) async fn abandon_auxiliary_attempt(
+		tx: &mut dyn TransactionExecutor,
+		attempt: Uuid,
+	) -> Result<bool> {
+		let result = crate::database::native::query(
+			&Self::abandon_update()
+				.and_where(Expr::col("attempt_id").eq(Expr::value(attempt)))
+				.and_where(Expr::col("model_call_id").is_not_null())
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await?;
+		Ok(result.rows_affected() == 1)
+	}
+
+	pub(crate) async fn write_late_completion(
+		tx: &mut dyn TransactionExecutor,
+		attempt: Uuid,
+		outcome: &UsageOutcome,
+	) -> Result<bool> {
+		Self::write_completion_for(tx, attempt, None, outcome, true).await
+	}
+
+	async fn write_completion_for(
+		tx: &mut dyn TransactionExecutor,
+		attempt: Uuid,
+		run: Option<Uuid>,
+		outcome: &UsageOutcome,
+		late: bool,
 	) -> Result<bool> {
 		let mut update = Query::update();
 		update
@@ -279,20 +441,43 @@ impl InferenceUsage {
 			}
 			UsageOutcome::Unknown => {}
 		}
+		if let Some(run) = run {
+			update.and_where(Expr::col("run_id").eq(Expr::value(run)));
+		}
+		if late {
+			update
+				.and_where(Expr::col("late_report_pending").eq(Expr::value(true)))
+				.value_expr(Alias::new("late_report_pending"), Expr::value(false));
+		}
+		let previous = if late {
+			UsageOutcome::Unknown.as_str()
+		} else {
+			DISPATCHED
+		};
 		let (sql, values) = update
 			.and_where(Expr::col("attempt_id").eq(Expr::value(attempt)))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("outcome").eq(Expr::value(DISPATCHED)))
+			.and_where(Expr::col("outcome").eq(Expr::value(previous)))
 			.build(PostgresQueryBuilder);
-		let written = tx
+		Ok(tx
 			.execute(&sql, convert_values(values))
 			.await?
 			.rows_affected
-			== 1;
-		if written && matches!(outcome, UsageOutcome::Completed(_)) {
-			Self::record_calibration_sample(tx, attempt).await?;
-		}
-		Ok(written)
+			== 1)
+	}
+
+	/// Whether the attempt was made unknown before its completion arrived.
+	async fn abandoned(tx: &mut dyn TransactionExecutor, run: Uuid, attempt: Uuid) -> Result<bool> {
+		let outcome: Option<String> = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("outcome"))
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("attempt_id").eq(Expr::value(attempt)))
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?;
+		Ok(outcome.as_deref() == Some(UsageOutcome::Unknown.as_str()))
 	}
 
 	async fn record_calibration_sample(

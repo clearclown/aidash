@@ -1,17 +1,21 @@
 import { ProviderToolActivity } from "../provider-tools";
 import { SafetyStopPanel } from "./safety-stop";
 import { ElicitationForm, elicitationMessage } from "./elicitation";
-import { RunCompactionDetails } from "../compaction-details";
 import { RunPlanUsage } from "../model-source";
 import { X } from "lucide-react";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Textarea } from "../components/ui/textarea";
-import { RemoteMemoryProvenance, RemoteRunManagement } from "./remote-memory";
+import {
+  RemoteMemoryProvenance,
+  RemoteRunManagement,
+  semanticReasons,
+} from "./remote-memory";
 import { ApiError, apiFetch } from "../transport";
 import { DeclineCall } from "./decline-call";
 import { offeredDecline } from "./decline-call-model";
 import { RemoteExecutions } from "./remote-executions";
+import { FlowStopButton } from "../org-chart";
 import { ReferenceName } from "../record-view";
 import {
   Alert,
@@ -23,13 +27,15 @@ import {
 import { useRef, useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import {
-  workspaceGet,
-  runGet,
-  runControl,
-  runMessage,
+  threadGet,
+  executionGet,
+  executionControl,
+  executionMessage,
   channelAttachmentUpload,
   humanAnswer,
+  humanRequests,
   taskAbandon,
+  taskExecutions as taskRunPage,
 } from "../generated/aidash";
 import type {
   Artifact,
@@ -39,7 +45,7 @@ import type {
   Run,
   State,
   Task,
-  Workspace,
+  Thread,
 } from "../types";
 import {
   Badge,
@@ -53,28 +59,27 @@ import {
 import {
   AssignForm,
   EntityForm,
-  GoalForm,
+  RequestForm,
   TaskForm,
-  WorkspaceForm,
+  ThreadForm,
   type Submit,
 } from "../forms";
 import { GenerationAssignForm } from "../generation";
-import { RunResearchEvidence } from "../research-governance";
 import { EntityDetails } from "../entity-details";
+import { ApprovalReviewPanel } from "../approval-review";
 import { RunSubnodes } from "./subnodes";
-import { DeciderStartRefusal } from "../catalog-approval";
-import { unapprovedCompactionDecider } from "../catalog-approval-model";
 import { ArtifactList } from "./channel";
 import {
   answeredAtDeadline,
+  closedWhenRunEnded,
   continuesAt,
   deadlineTime,
 } from "../approval-settings-model";
 import { collaborationCopy } from "./copy";
-import { workspaceCopy } from "./workspace-copy";
+import { threadCopy } from "./thread-copy";
 import { InferenceProgress } from "./inference-progress";
-import { abandonable, resumableRun } from "./workspace-model";
-import { researchFailure } from "../research";
+import { OutageWait } from "./outage-wait";
+import { abandonable, resumableRun } from "./thread-model";
 import { isLocalRun } from "../node-selection";
 import {
   runMediaAccept,
@@ -86,11 +91,18 @@ export type Selection = {
   kind: string;
   task?: Task;
   entity?: Entry;
-  workspace?: Workspace;
+  thread?: Thread;
   run?: Run;
   request?: HumanRequest;
   artifact?: Artifact;
   node?: string;
+  carryResults?: {
+    node: string;
+    source_version: string | null;
+    changed: string[];
+    unapproved_dependencies: { id: string; version: string }[];
+    carried: boolean;
+  }[];
 };
 export function OperationsDialog({
   selection,
@@ -117,9 +129,10 @@ export function OperationsDialog({
   const agentLabel = useAgentLabel(data, discovery);
   const copy = collaborationCopy[locale];
   const d = selection;
+  const [carryNode, setCarryNode] = useState<string>();
   const taskSnapshot = useQuery({
-    queryKey: ["workspace", d.task?.workspace_id],
-    queryFn: () => workspaceGet(d.task!.workspace_id),
+    queryKey: ["thread", d.task?.thread_id],
+    queryFn: () => threadGet(d.task!.thread_id),
     enabled: Boolean(d.task),
     refetchInterval: 2000,
     retry: false,
@@ -128,32 +141,66 @@ export function OperationsDialog({
     taskSnapshot.isError || !taskSnapshot.data
       ? undefined
       : taskSnapshot.data.tasks.find((value) => value.id === d.task?.id);
-  const request = data.human_requests.find(
+  const pendingRequest = data.human_requests.find(
     (value) => value.id === d.request?.id,
   );
+  const requestDetail = useQuery({
+    queryKey: ["human-request", d.request?.run_id, d.request?.id],
+    enabled: Boolean(d.kind === "human" && d.request && !pendingRequest),
+    queryFn: async ({ signal }) => {
+      let cursor: string | null = null;
+      do {
+        const page = await humanRequests(
+          { run: d.request!.run_id, state: "all", cursor },
+          { signal },
+        );
+        const match = page.items.find((item) => item.id === d.request!.id);
+        if (match) return match;
+        cursor = page.next_cursor;
+      } while (cursor);
+      return null;
+    },
+    retry: false,
+  });
+  const request =
+    pendingRequest ??
+    (requestDetail.isError ? undefined : (requestDetail.data ?? undefined));
   const continues = request ? continuesAt(request) : null;
   const isDeploymentAdministrator =
     data.access.kind === "deployment_administrator";
   const unavailable =
     isDeploymentAdministrator && (d.kind === "entity" || d.kind === "cluster");
-  const execution = ["workspace", "goal", "task", "assign", "human"].includes(
+  const execution = ["thread", "goal", "task", "assign", "human"].includes(
     d.kind,
   );
-  const refusedDecider = unapprovedCompactionDecider(error);
-  const taskRuns = task
+  const taskExecutions = task
     ? data.runs.filter(
         (run) => run.task_id === task.id && isLocalRun(run, data),
       )
     : [];
+  const started = useQuery({
+    queryKey: ["task-has-runs", task?.id, task?.revision],
+    enabled: task?.status === "OPEN",
+    queryFn: async ({ signal }) => {
+      let cursor: string | null = null;
+      do {
+        const page = await taskRunPage(task!.id, { cursor }, { signal });
+        if (page.items.length) return true;
+        cursor = page.next_cursor;
+      } while (cursor);
+      return false;
+    },
+    retry: false,
+  });
   return (
     <Modal
       title={
-        d.kind === "workspace"
+        d.kind === "thread"
           ? copy.prepare
           : t(
               (
                 {
-                  goal: "newGoal",
+                  goal: "newRequest",
                   task: "newTask",
                   taskDetail: "task",
                   entityDetail: "agent",
@@ -163,22 +210,14 @@ export function OperationsDialog({
                   generate: "generationAssign",
                   entity: "register",
                   cluster: "register",
+                  registrationCarry: "register",
                 } as Record<string, string>
               )[d.kind] ?? d.kind,
             )
       }
       close={close}
     >
-      {error &&
-        (refusedDecider ? (
-          <DeciderStartRefusal
-            decider={refusedDecider}
-            data={data}
-            openEntry={(entity) => open({ kind: "entityDetail", entity })}
-          />
-        ) : (
-          <Alert>{error}</Alert>
-        ))}
+      {error && <Alert>{error}</Alert>}
       <fieldset disabled={busy} className="m-0 grid min-w-0 gap-4 border-0 p-0">
         {unavailable ? (
           <Hint>{copy.unavailable}</Hint>
@@ -186,19 +225,50 @@ export function OperationsDialog({
           <Hint>{copy.deploymentAdministratorExecution}</Hint>
         ) : (
           <>
-            {d.kind === "workspace" && (
+            {d.kind === "registrationCarry" &&
+              d.entity &&
+              data.access.kind === "subject" &&
+              (carryNode ? (
+                <ApprovalReviewPanel
+                  tenant={data.access.tenant}
+                  node={carryNode}
+                  root={{ id: d.entity.id, version: d.entity.version }}
+                  onClose={() => setCarryNode(undefined)}
+                />
+              ) : (
+                <div className="grid gap-3">
+                  {d.carryResults
+                    ?.filter((result) => !result.carried)
+                    .map((result) => (
+                      <div key={result.node} className="grid gap-2">
+                        <span>
+                          {result.node}: {result.changed.join(", ")}
+                          {result.unapproved_dependencies
+                            .map(
+                              (dependency) =>
+                                ` ${dependency.id}@${dependency.version}`,
+                            )
+                            .join("")}
+                        </span>
+                        <Button
+                          type="button"
+                          onClick={() => setCarryNode(result.node)}
+                        >
+                          {t("approvalRequest")}
+                        </Button>
+                      </div>
+                    ))}
+                </div>
+              ))}
+            {d.kind === "thread" && (
               <>
                 <Hint>{copy.setupNotice}</Hint>
-                <WorkspaceForm submit={submit} />
+                <ThreadForm submit={submit} />
               </>
             )}
-            {d.kind === "goal" && <GoalForm data={data} submit={submit} />}
+            {d.kind === "goal" && <RequestForm data={data} submit={submit} />}
             {d.kind === "task" && (
-              <TaskForm
-                data={data}
-                workspace={d.workspace?.id}
-                submit={submit}
-              />
+              <TaskForm data={data} thread={d.thread?.id} submit={submit} />
             )}
             {(d.kind === "entity" || d.kind === "cluster") && (
               <EntityForm
@@ -230,7 +300,7 @@ export function OperationsDialog({
             )}
             {d.kind === "run" && d.run && (
               <RunPanel
-                key={`${d.node ?? data.node.id}:${d.run.id}:${d.run.workspace_id}`}
+                key={`${d.node ?? data.node.id}:${d.run.id}:${d.run.thread_id}`}
                 id={d.run.id}
                 node={d.node ?? data.node.id}
                 data={data}
@@ -284,13 +354,18 @@ export function OperationsDialog({
                     </div>
                   </form>
                 )
-              ) : request && answeredAtDeadline(request) ? (
+              ) : request &&
+                (answeredAtDeadline(request) || closedWhenRunEnded(request)) ? (
                 <div className="grid min-w-0 justify-items-start gap-2">
                   <Badge value={request.kind} />
                   <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-foreground [overflow-wrap:anywhere]">
                     {elicitationMessage(request)}
                   </p>
-                  <Hint role="status">{copy.noAnswerBeforeDeadline}</Hint>
+                  <Hint role="status">
+                    {closedWhenRunEnded(request)
+                      ? copy.questionClosedRunEnded
+                      : copy.noAnswerBeforeDeadline}
+                  </Hint>
                 </div>
               ) : (
                 <Hint role="status">{copy.unavailable}</Hint>
@@ -347,7 +422,7 @@ export function OperationsDialog({
                     <Button
                       variant="outline"
                       type="button"
-                      onClick={() => visitChannel(task.workspace_id)}
+                      onClick={() => visitChannel(task.thread_id)}
                     >
                       {copy.channelLink}
                     </Button>
@@ -355,7 +430,19 @@ export function OperationsDialog({
                   {data.access.kind === "subject" && (
                     <RemoteExecutions task={task.id} />
                   )}
-                  {abandonable(task, taskRuns) && (
+                  {data.access.kind === "subject" && !task.parent_id && (
+                    // A Root Task: one action stops everything its flow made (#1012).
+                    <FlowStopButton
+                      tenant={data.access.tenant}
+                      rootTask={task.id}
+                    />
+                  )}
+                  {abandonable(
+                    task,
+                    task.status === "OPEN" && started.data !== false
+                      ? [true]
+                      : [],
+                  ) && (
                     <form
                       className="grid min-w-0 gap-3 border-t border-border pt-4"
                       onSubmit={(event) => {
@@ -382,10 +469,17 @@ export function OperationsDialog({
                       </div>
                     </form>
                   )}
-                  {taskRuns.length > 0 && (
+                  {data.next_cursors.runs && (
+                    <p className="text-xs text-faint">
+                      {locale === "ja-JP"
+                        ? "以前の実行があります"
+                        : "Older runs exist"}
+                    </p>
+                  )}
+                  {taskExecutions.length > 0 && (
                     <Panel title={t("execution")}>
                       <ul className="grid min-w-0 divide-y divide-border border-y border-border">
-                        {taskRuns.map((run) => (
+                        {taskExecutions.map((run) => (
                           <li key={run.id}>
                             <button
                               type="button"
@@ -429,10 +523,10 @@ export function OperationsDialog({
 }
 
 /**
- * Steps that went without optional Workspace semantic context (ADR 0059). Only a
+ * Steps that went without optional Thread semantic context (ADR 0059). Only a
  * Run local to its executing node degrades, which need not be the viewer's node.
  */
-function DegradedContext({ run }: { run: Run }) {
+function DegradedContext({ run }: { run: Pick<Run, "recovery"> }) {
   const { t } = useI18n();
   const degraded = run.recovery?.degraded;
   if (!degraded?.count) return null;
@@ -448,7 +542,11 @@ function DegradedContext({ run }: { run: Run }) {
           t(
             cause === "embedding_provider"
               ? "degradedCauseEmbedding"
-              : "degradedCauseVector",
+              : cause === "index_incomplete"
+                ? "degradedCauseIndexIncomplete"
+                : cause === "data_protection"
+                  ? "degradedCauseDataProtection"
+                  : "degradedCauseVector",
           ),
         ])}
       />
@@ -473,15 +571,16 @@ function RunPanel({
 }) {
   const { t, locale } = useI18n();
   const copy = collaborationCopy[locale];
-  const fileCopy = workspaceCopy[locale];
+  const fileCopy = threadCopy[locale];
   const agentLabel = useAgentLabel(data, discovery);
   const query = useInfiniteQuery({
     queryKey: ["run", node, id],
     initialPageParam: 0,
-    queryFn: ({ pageParam }) => runGet(id, { offset: pageParam }),
+    queryFn: ({ pageParam }) => executionGet(id, { offset: pageParam }),
     getNextPageParam: (last, pages) =>
       last.invocations.length === 100 ||
       last.egress_requests?.length === 100 ||
+      last.egress_waits?.length === 100 ||
       last.provider_tool_activity?.length === 100
         ? pages.length * 100
         : undefined,
@@ -526,7 +625,7 @@ function RunPanel({
   const terminal = ["COMPLETED", "FAILED", "CANCELLED"].includes(run.phase);
   const control = (action: "pause" | "resume" | "cancel") => {
     if (action === "cancel" && !window.confirm(t("confirmCancel"))) return;
-    void submit(() => runControl(id, { action }));
+    void submit(() => executionControl(id, { action }));
   };
   const invocations =
     query.data?.pages.flatMap((page) => page.invocations) ?? [];
@@ -553,6 +652,18 @@ function RunPanel({
           <ReferenceName id={node} />
         </p>
       </header>
+      {controllable &&
+        run.control === "PAUSED" &&
+        run.recovery?.semantic_reason && (
+          // The same cause and next step a Run on another Node reports (#127).
+          <Hint role="status">
+            {
+              semanticReasons[run.recovery.semantic_reason][
+                locale === "ja-JP" ? 1 : 0
+              ]
+            }
+          </Hint>
+        )}
       {(controllable || home) && (
         <div className="flex min-w-0 flex-wrap gap-2">
           {controllable && !administrator && (
@@ -579,17 +690,20 @@ function RunPanel({
                   call={declinable}
                   submit={submit}
                   send={(content, idempotency_key) =>
-                    runMessage(id, {
+                    executionMessage(id, {
                       content,
                       idempotency_key,
                       attachment_ids: [],
                     })
                   }
-                  decline={(call) =>
-                    apiFetch(`/api/runs/${id}/declined-calls`, {
+                  decline={(call, rest_of_run) =>
+                    apiFetch(`/api/executions/${id}/declined-calls`, {
                       method: "POST",
                       headers: { "content-type": "application/json" },
-                      body: JSON.stringify({ call }),
+                      body: JSON.stringify({
+                        call,
+                        ...(rest_of_run ? { rest_of_run: true } : {}),
+                      }),
                     })
                   }
                 />
@@ -600,7 +714,7 @@ function RunPanel({
             <Button
               variant="ghost"
               type="button"
-              onClick={() => visitChannel(run.workspace_id)}
+              onClick={() => visitChannel(run.thread_id)}
             >
               {copy.channelLink}
             </Button>
@@ -623,25 +737,16 @@ function RunPanel({
           {run.error}
         </p>
       )}
-      <RunCompactionDetails
-        bindings={run.context?.binding_snapshot?.bindings ?? []}
-        reason={run.recovery?.context_reason}
-      />
+      <OutageWait run={run} />
       <DegradedContext run={run} />
       {/* The server denies subjects the stream of a foreign-home run. */}
       {!managed && (
         <InferenceProgress run={id} node={node} active={!terminal} />
       )}
-      {!managed && (
-        <RunResearchEvidence
-          run={id}
-          deploymentAdministrator={
-            data.access.kind === "deployment_administrator"
-          }
-        />
-      )}
       {!managed && <RunSubnodes run={id} node={node} agentLabel={agentLabel} />}
-      {managed && <RemoteMemoryProvenance url={`/api/runs/${id}/semantic`} />}
+      {managed && (
+        <RemoteMemoryProvenance url={`/api/executions/${id}/semantic`} />
+      )}
       {managed && <RemoteRunManagement id={id} />}
       {controllable && (
         <form
@@ -668,7 +773,7 @@ function RunPanel({
               try {
                 const attachments: string[] = [];
                 if (files.length > 0) {
-                  const current = await runGet(id, { offset: 0 });
+                  const current = await executionGet(id, { offset: 0 });
                   if (
                     !validRunMediaRoute(
                       files.map((entry) => entry.file),
@@ -684,16 +789,12 @@ function RunPanel({
                   if (!uploaded) {
                     setUploading(true);
                     uploaded = (
-                      await channelAttachmentUpload(
-                        run.workspace_id,
-                        entry.file,
-                        {
-                          filename: entry.file.name,
-                          media_type:
-                            entry.file.type || "application/octet-stream",
-                          idempotency_key: entry.key,
-                        },
-                      )
+                      await channelAttachmentUpload(run.thread_id, entry.file, {
+                        filename: entry.file.name,
+                        media_type:
+                          entry.file.type || "application/octet-stream",
+                        idempotency_key: entry.key,
+                      })
                     ).id;
                     setFiles((current) =>
                       current.map((file) =>
@@ -716,7 +817,7 @@ function RunPanel({
                 }
                 const idempotency_key = request.current.key;
                 const ok = await submit(() =>
-                  runMessage(id, {
+                  executionMessage(id, {
                     content,
                     idempotency_key,
                     attachment_ids: attachments,
@@ -842,6 +943,24 @@ function RunPanel({
             ))}
         </Panel>
       )}
+      {query.data?.pages.some((page) => page.egress_waits?.length) && (
+        <Panel
+          title={locale === "ja-JP" ? "外部接続の待ち時間" : "Egress waits"}
+        >
+          <ul className="space-y-1 text-sm">
+            {query.data.pages
+              .flatMap((page) => page.egress_waits ?? [])
+              .map((wait) => (
+                <li key={wait.id} className="flex justify-between gap-2">
+                  <span className="break-all">{wait.host}</span>
+                  <span className="shrink-0 tabular-nums">
+                    {wait.wait_ms.toLocaleString(locale)} ms
+                  </span>
+                </li>
+              ))}
+          </ul>
+        </Panel>
+      )}
       <Panel title={t("toolCalls")}>
         {invocations.length === 0 && <Hint>{t("empty")}</Hint>}
         {invocations.map((call) => (
@@ -861,11 +980,6 @@ function RunPanel({
             <h4 className="text-[11px] font-medium text-faint">
               {t("result")}
             </h4>
-            {researchFailure(call.result, locale === "ja-JP") && (
-              <Hint role="status">
-                {researchFailure(call.result, locale === "ja-JP")}
-              </Hint>
-            )}
             <JsonView value={call.result} />
           </Disclosure>
         ))}

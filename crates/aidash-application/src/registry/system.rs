@@ -14,8 +14,6 @@ use aidash_domain::{
 use serde_json::json;
 
 /// The Decider that judges pending Tool calls in the Auto Approval Mode (ADR 0077).
-pub use aidash_domain::registry::bindings::{COMPACTION_DECIDER_ID, COMPACTION_DECIDER_VERSION};
-
 pub const APPROVAL_DECIDER_ID: &str = "aidash.approval-decider";
 pub const APPROVAL_DECIDER_VERSION: &str = "1.0.0";
 
@@ -28,6 +26,34 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		.copied()
 		.chain([SKILL_ASSET_READ, TASK_ASSIGN])
 		.chain(SUBNODE_TOOLS.iter().copied())
+		.chain(JOURNAL_TOOLS.iter().copied())
+		.chain(NODE_TOOLS.iter().copied())
+		.chain(NOTIFY_TOOLS.iter().copied())
+		// The Workspace tools the Thread tools replace (#1008): saved Agent
+		// versions pin them, so they stay declared with their original bytes.
+		.chain(aidash_domain::tool::thread_tools::WORKSPACE_TOOLS)
+}
+
+/// Sending an event to another Node's Duty (#1013). An Agent definition binds
+/// it explicitly; it is not a default tool, so no saved Agent changes.
+pub const NOTIFY_TOOLS: &[&str] = &["duty_notify"];
+
+/// The `core.nodes@1` operations (#1012, ADR 0143). An Agent definition binds
+/// them explicitly, like the Subnode tools: they are not default tools, so
+/// they cost no request bytes for the many Agents whose root person cannot
+/// create Nodes.
+pub const NODE_TOOLS: &[&str] = &["node_create", "node_delete"];
+
+/// Journal retrieval is seeded for later exposure after offloading.
+pub const JOURNAL_TOOLS: &[&str] = aidash_domain::context::journal_query::TOOLS;
+
+/// Select the Run's Journal capabilities from the Deployment's Runner configuration.
+pub fn journal_tools(has_runner: bool) -> &'static [&'static str] {
+	if has_runner {
+		&["journal_query"]
+	} else {
+		&["journal_search", "journal_read"]
+	}
 }
 
 /// Explicitly bound Subnode operations, seeded after the legacy and Exposure tools.
@@ -36,6 +62,8 @@ pub const SUBNODE_TOOLS: &[&str] = &[
 	"subnode_task",
 	"subnode_add_member",
 	"subnode_remove_member",
+	"delete_subnode",
+	// The former name of `delete_subnode`, kept so pinned Agents resolve it.
 	"subnode_dissolve",
 	"subnode_message",
 ];
@@ -121,18 +149,135 @@ pub fn legacy_workspace_entries(
 	attachment_reader.description.insert("en".into(), "Read one accessible workspace record by kind and exact ID. Messages list Thread Attachment metadata without bytes. Use kind=attachment to read metadata or representation=model_input to select media for the next inference; use attachment_copy to save one in the Working Area. Other records return a JSON text chunk, total_chars and next_offset; concatenate chunks in offset order to recover the full record. The returned chunk is capped to fit the active request budget. If budget_limited is true, continue from next_offset on a later turn; if deferred is true, stop reading until that later turn.".into());
 	attachment_reader.schema = json!({"type":"object","required":["kind","id"],"properties":{"kind":{"enum":["workspace","task","artifact","message","event","attachment"]},"id":{"type":"string"},"representation":{"enum":["metadata","model_input"]},"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":0,"maximum":16000}},"additionalProperties":false});
 	entries.push(attachment_reader);
+	// The Thread Attachment versions as they were before Thread Attachment
+	// images could be described and searched (#622 part 2).
+	let mut file_poster = entries
+		.iter()
+		.find(|entry| entry.id == "aidash.workspace_message")
+		.unwrap()
+		.clone();
+	file_poster.version = "1.0.1".into();
+	file_poster.description.insert("en".into(), "Send a message to the human and other agents sharing this workspace. Optionally attach snapshots of up to eight current Working Area files by path (8 MiB total).".into());
+	file_poster.schema = json!({"type":"object","required":["content"],"properties":{"content":{"type":"string"},"files":{"type":"array","maxItems":8,"items":{"type":"string"}}},"additionalProperties":false});
+	entries.push(file_poster);
+	let mut file_search = self::entries(validation, node)?
+		.into_iter()
+		.find(|entry| entry.id == "aidash.workspace_search")
+		.ok_or_else(|| crate::Error::Invalid("system provider has no workspace_search".into()))?;
+	file_search.version = "1.0.0".into();
+	file_search.description.insert("en".into(), "Search the Workspace index by text or by an image in your own Working Area. Image matches are File pointers; open a match with workspace_read.".into());
+	file_search.schema = json!({"type":"object","properties":{"query":{"type":"string"},"image":{"type":"object","required":["area_id","generation","file_id","path","expected_digest"],"properties":{"area_id":{"type":"string"},"generation":{"type":"integer","minimum":1},"file_id":{"type":"string"},"path":{"type":"string"},"expected_digest":{"type":"string"}},"additionalProperties":false},"limit":{"type":"integer","minimum":1,"maximum":20},"max_tokens":{"type":"integer","minimum":1,"maximum":32768}},"additionalProperties":false});
+	entries.push(file_search);
 	Ok(entries)
 }
 
+/// The declarations of the file tools before they reached the Scratch Space
+/// (#745). A database seeded with them keeps them; new Bindings use 1.0.1.
+pub fn legacy_file_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
+	let legacy = validation.legacy_node_specifications();
+	let mut old: Vec<Entry> = entries(validation, node)?
+		.into_iter()
+		.filter(|entry| {
+			matches!(
+				entry.id.as_str(),
+				"aidash.file_read" | "aidash.file_search" | "aidash.attachment_copy"
+			)
+		})
+		.collect();
+	for entry in &mut old {
+		entry.version = "1.0.0".into();
+		let operation = entry.id.trim_start_matches("aidash.");
+		if operation == "attachment_copy" {
+			entry
+				.description
+				.insert("en".into(), ATTACHMENT_COPY_1_0_0.into());
+		} else if let Some(spec) = legacy.get(operation) {
+			entry
+				.description
+				.insert("en".into(), spec.description.clone());
+			entry.schema = spec.parameters.clone();
+		}
+	}
+	Ok(old)
+}
+const ATTACHMENT_COPY_1_0_0: &str = "Copy a visible Thread Attachment into the Working Area. Supply the current area revision and a unique idempotency key. The File records its source message and attachment.";
+
+/// The declarations deployed before Journal ranges were added to these tools.
+pub fn legacy_journal_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
+	let mut old = entries(validation, node)?
+		.into_iter()
+		.filter(|entry| {
+			matches!(
+				entry.id.as_str(),
+				"aidash.memory_mutate"
+					| "aidash.subnode_task"
+					| "aidash.task_assign"
+					| "aidash.workspace_wait"
+			)
+		})
+		.collect::<Vec<_>>();
+	for entry in &mut old {
+		entry.version = "1.0.0".into();
+		entry.schema = match entry.id.as_str() {
+			"aidash.memory_mutate" => {
+				serde_json::from_str(include_str!("system/legacy/memory_mutate_1_0_0.json"))?
+			}
+			"aidash.subnode_task" => {
+				json!({"type":"object","required":["subnode_id","title","request"],"properties":{"subnode_id":{"type":"string"},"title":{"type":"string"},"request":{"type":"string"}},"additionalProperties":false})
+			}
+			// Before free-form generation added `draft` (#1012).
+			"aidash.task_assign" => {
+				entry.description = std::collections::BTreeMap::from([(
+					"en".into(),
+					"Assign a workspace task to an approved existing agent, or request a generated specialist using an explicitly named generation policy. Generation may wait for human approval. Requires a tenant-scoped execution identity.".into(),
+				)]);
+				json!({"type":"object","required":["task_id","policy_id","reason"],"properties":{"task_id":{"type":"string"},"policy_id":{"type":"string"},"reason":{"type":"string"}},"additionalProperties":false})
+			}
+			// Before Duty Triggers could be booked and waits reached 30 days (#1011).
+			"aidash.workspace_wait" => {
+				entry.description = std::collections::BTreeMap::from([(
+					"en".into(),
+					"Wait without inference for a Task you created or delegated to finish, block or fail, or for a message or person. The default is 60 minutes while your Tasks remain unfinished and 5 minutes otherwise; the maximum is 60 minutes. The result summarizes changes. For remote Tasks, use workspace_observe to read details after a change.".into(),
+				)]);
+				json!({"type":"object","properties":{"seconds":{"type":"integer","minimum":1,"maximum":3600}},"additionalProperties":false})
+			}
+			_ => unreachable!(),
+		};
+	}
+	Ok(old)
+}
+
 /// Every definition the Node declares to every Tenant's Registry: the built-in
-/// tools and the approval and compaction Deciders. Unlike a tool, the Decider needs a Tenant's
+/// tools and the approval Decider. Unlike a tool, the Decider needs a Tenant's
 /// Catalog Approval before anything may use it.
 pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
 	let mut declared = entries(validation, node)?;
 	declared.push(approval_decider()?);
 	declared.push(aidash_domain::registry::bindings::source_defaults::workspace_observation()?);
-	declared.push(compaction_decider()?);
+	declared.extend(aidash_domain::registry::bindings::memory_defaults::definitions()?);
 	Ok(declared)
+}
+
+/// All current and historical declarations that a Binding can pin.
+pub fn pinned_declarations(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<impl Iterator<Item = Entry>> {
+	Ok(declarations(validation, node)?
+		.into_iter()
+		.chain(legacy_workspace_entries(validation, node)?)
+		.chain(legacy_journal_entries(validation, node)?)
+		.chain(legacy_file_entries(validation, node)?))
+}
+
+/// Resolve a pinned system definition, including versions no longer listed.
+pub fn pinned_declaration(
+	validation: &DefinitionValidation,
+	node: &str,
+	reference: &aidash_domain::registry::EntityRef,
+) -> Result<Option<Entry>> {
+	Ok(pinned_declarations(validation, node)?
+		.find(|entry| entry.id == reference.id && entry.version == reference.version))
 }
 
 /// The built-in approval Decider. Its Routes follow ADR 0042's addendum: Jev
@@ -141,9 +286,9 @@ pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec
 /// sending a Run's state to each of them. It enforces, keeps no state and may
 /// send 200 Decision Attempts per Run, about one per judged call.
 ///
-/// The thresholds are not calibrated for this hook. `scripts/evaluate-decider-routes.py`
-/// measured compaction only, so both Routes block at 0.3 until an evaluation on
-/// approval fixtures chooses them; a changed threshold is a new version.
+/// The thresholds are not calibrated for this hook. Both Routes block at 0.3
+/// until an evaluation on approval fixtures chooses them; a changed threshold
+/// is a new version.
 pub fn approval_decider() -> Result<Entry> {
 	let config = DeciderConfig {
 		hook: Hook::Approval,
@@ -200,58 +345,8 @@ pub fn approval_decider() -> Result<Entry> {
 	})
 }
 
-/// ADR 0042/0066's default pruning definition. Thresholds were measured on
-/// compaction fixtures in `docs/decisions/decider-route-thresholds.md`.
-/// Seeding this document grants neither Catalog Approval nor a credential.
-pub fn compaction_decider() -> Result<Entry> {
-	let config = DeciderConfig {
-        hook: Hook::Compaction,
-        answer_type: AnswerType::Noul,
-        description: "Keep history needed to answer the current request while pruning unnecessary tool calls and results.".into(),
-        provider_credential: "openrouter".into(),
-        routes: vec![
-            DeciderRoute::jev("typesafe/jev-1.14"),
-            DeciderRoute {
-                provider_contract: DECISIONS.into(),
-                model: "cloudflare/clef".into(),
-                hosts: vec!["cloudflare".into(), "deepinfra".into(), "primeintellect".into()],
-                threshold: Probability::new(0.15)?,
-                state_budget: StateBudget {
-                    default_request_bytes: 16_000,
-                    default_state_bytes: 12_000,
-                    long_context_request_bytes: None,
-                    long_context_state_bytes: None,
-                    ..StateBudget::default()
-                },
-            },
-        ],
-        builder: Hook::Compaction.contract().builder.into(),
-        option_source: Hook::Compaction.contract().option_source.into(),
-        rule: Hook::Compaction.contract().rule.into(),
-        mode: Mode::Enforce,
-        max_calls_per_run: 100,
-        state_retention: StateRetention::default(),
-    };
-	config.validate()?;
-	Ok(Entry {
-		binding_normalization: None,
-		installation: None,
-		id: COMPACTION_DECIDER_ID.into(),
-		version: COMPACTION_DECIDER_VERSION.into(),
-		kind: "decider".into(),
-		name: std::collections::BTreeMap::from([("en".into(), "Compaction Decider".into())]),
-		description: std::collections::BTreeMap::from([("en".into(), config.description.clone())]),
-		capabilities: vec![],
-		tags: vec!["system".into()],
-		languages: vec![],
-		skills: vec![],
-		schema: json!({}),
-		config: serde_json::to_value(config)?,
-	})
-}
-
 /// Writes every built-in definition into the scope's Tenant: the ordinary
-/// built-ins, the approval and compaction Deciders, and the Sandboxed and research groups the
+/// built-ins, the approval Decider, and the Sandboxed and research groups the
 /// Deployment offers, which the Tenant approves before use. The caller owns one
 /// transaction. Conflicting bytes fail.
 pub async fn seed(
@@ -262,15 +357,18 @@ pub async fn seed(
 	let offered = packages::offered(validation, validation, node)?
 		.into_iter()
 		.flat_map(|group| group.operations.into_iter().chain([group.bundle]));
-	let deciders = [approval_decider()?, compaction_decider()?];
-	for entry in entries(validation, node)?
+	let deciders = [approval_decider()?];
+	let entries: Vec<_> = entries(validation, node)?
 		.into_iter()
 		.chain(legacy_workspace_entries(validation, node)?)
+		.chain(legacy_journal_entries(validation, node)?)
+		.chain(legacy_file_entries(validation, node)?)
 		.chain(offered)
 		.chain(deciders)
+		.chain(aidash_domain::registry::bindings::memory_defaults::definitions()?)
 		.chain([aidash_domain::registry::bindings::source_defaults::workspace_observation()?])
-		.chain(external_services())
-	{
+		.collect();
+	for entry in dependencies_first(entries, node) {
 		aidash_domain::registry::rules::validate_metadata(&entry, false)?;
 		// Restart may precede recovery of a prepared transaction. Even an
 		// INSERT that does nothing takes Registry's statement-level write guard.
@@ -289,7 +387,40 @@ pub async fn seed(
 	Ok(())
 }
 
+/// Preserve declaration order among independent definitions while ensuring a
+/// carried dependency is available before its dependent is registered.
+fn dependencies_first(entries: Vec<Entry>, node: &str) -> Vec<Entry> {
+	let mut pending = entries;
+	let mut ordered = Vec::with_capacity(pending.len());
+	while !pending.is_empty() {
+		let index = pending.iter().position(|entry| {
+			crate::authorization::catalog::approvals::dependencies(entry, node)
+				.unwrap_or_default()
+				.iter()
+				.all(|dependency| {
+					!pending.iter().any(|candidate| {
+						candidate.id == dependency.id && candidate.version == dependency.version
+					})
+				})
+		});
+		match index {
+			Some(index) => ordered.push(pending.remove(index)),
+			None => {
+				// Cycles cannot satisfy each other's approvals. Still seed the
+				// definitions so startup does not fail on a carry attempt.
+				ordered.append(&mut pending);
+			}
+		}
+	}
+	ordered
+}
+
 pub fn is_builtin(entry: &Entry) -> bool {
+	if aidash_domain::registry::bindings::memory_defaults::definitions()
+		.is_ok_and(|entries| entries.contains(entry))
+	{
+		return true;
+	}
 	if entry.kind == "source" {
 		return aidash_domain::registry::bindings::source_defaults::workspace_observation()
 			.is_ok_and(|canonical| &canonical == entry);
@@ -304,12 +435,37 @@ pub fn is_builtin(entry: &Entry) -> bool {
 }
 
 pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool {
+	use aidash_domain::registry::bindings::memory_defaults;
+	if reference.version == memory_defaults::VERSION
+		&& [
+			memory_defaults::MEMORY_ID,
+			memory_defaults::RERANKER_ID,
+			memory_defaults::TOKENIZER_ID,
+		]
+		.contains(&reference.id.as_str())
+	{
+		return true;
+	}
 	(reference.version == "1.0.0"
-		|| (reference.id == "aidash.workspace_read" && reference.version == "1.1.0")
+		|| (matches!(
+			reference.id.as_str(),
+			"aidash.workspace_read"
+				| "aidash.workspace_search"
+				| "aidash.workspace_message"
+				| "aidash.memory_mutate"
+				| "aidash.subnode_task"
+				| "aidash.task_assign"
+				| "aidash.workspace_wait"
+		) && reference.version == "1.1.0")
 		|| (reference.version == "1.0.1"
 			&& matches!(
 				reference.id.as_str(),
-				"aidash.workspace_read" | "aidash.workspace_observe" | "aidash.workspace_message"
+				"aidash.workspace_read"
+					| "aidash.workspace_observe"
+					| "aidash.workspace_message"
+					| "aidash.file_read"
+					| "aidash.file_search"
+					| "aidash.attachment_copy"
 			))) && (reference.id
 		== aidash_domain::registry::bindings::source_defaults::WORKSPACE_OBSERVATION_ID
 		|| reference
@@ -361,31 +517,3 @@ pub fn attributes(entry: &Entry) -> serde_json::Value {
 pub mod packages;
 #[cfg(test)]
 mod tests;
-
-/// Package indexes still require each Tenant's Catalog Approval and explicit Binding.
-fn external_services() -> Vec<Entry> {
-	[
-		("npm", "https://registry.npmjs.org/"),
-		("pypi", "https://pypi.org/"),
-	]
-	.into_iter()
-	.map(|(name, base_url)| Entry {
-		binding_normalization: None,
-		installation: None,
-		id: format!("core.{name}"),
-		version: "1.0.0".into(),
-		kind: "external_service".into(),
-		name: std::collections::BTreeMap::from([("en".into(), name.into())]),
-		description: std::collections::BTreeMap::from([(
-			"en".into(),
-			aidash_domain::egress::DISCLOSURE.into(),
-		)]),
-		capabilities: vec![],
-		tags: vec!["system".into()],
-		languages: vec![],
-		skills: vec![],
-		schema: json!({}),
-		config: json!({"base_url":base_url,"methods":["GET","HEAD"],"authentication":{"type":"bearer"}}),
-	})
-	.collect()
-}

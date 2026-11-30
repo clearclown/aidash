@@ -18,26 +18,6 @@ use async_trait::async_trait;
 use futures_util::FutureExt;
 use serde_json::json;
 
-/// A compaction Decider configuration as a definition declares it.
-pub(crate) fn decider_config() -> serde_json::Value {
-	serde_json::to_value(aidash_domain::decision::DeciderConfig {
-		hook: aidash_domain::decision::Hook::Compaction,
-		answer_type: aidash_domain::decision::AnswerType::Noul,
-		description: "Keep needed history".into(),
-		provider_credential: "openrouter".into(),
-		routes: vec![aidash_domain::decision::DeciderRoute::jev(
-			"typesafe/jev-1.14",
-		)],
-		builder: aidash_domain::decision::BUILDER.into(),
-		option_source: aidash_domain::decision::OPTION_SOURCE.into(),
-		rule: aidash_domain::decision::RULE.into(),
-		mode: aidash_domain::decision::Mode::Enforce,
-		max_calls_per_run: 20,
-		state_retention: Default::default(),
-	})
-	.expect("a Decider configuration serializes")
-}
-
 pub(crate) fn entry(id: &str, kind: &str, config: serde_json::Value) -> Entry {
 	serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Fixture"},"schema":{"type":"object"},"config":config})).unwrap()
 }
@@ -134,8 +114,11 @@ impl BindingCatalog for Catalog {
 				aidash_domain::registry::bindings::source_defaults::workspace_observation()?,
 			);
 		}
-		if reference.id == crate::registry::system::COMPACTION_DECIDER_ID {
-			return crate::registry::system::compaction_decider();
+		if let Some(entry) = aidash_domain::registry::bindings::memory_defaults::definitions()?
+			.into_iter()
+			.find(|entry| entry.id == reference.id && entry.version == reference.version)
+		{
+			return Ok(entry);
 		}
 		if let Some(operation) = reference.id.strip_prefix("aidash.") {
 			let mut definition = entry(
@@ -214,7 +197,7 @@ fn try_resolve_with_plugins(
 		let mut model_entry = entry(
 			model["id"].as_str().unwrap(),
 			"model",
-			json!({"provider":"openrouter","model_id":"fixture","endpoint":"https://fixture.invalid","context_window":200000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"https://fixture.invalid","context_window":200000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}),
 		);
 		model_entry.version = model["version"].as_str().unwrap().into();
 		entries.push(model_entry);
@@ -270,7 +253,7 @@ pub(crate) fn builtin_entries(node: &str) -> Vec<Entry> {
 	entries.push(current);
 	entries
 		.push(aidash_domain::registry::bindings::source_defaults::workspace_observation().unwrap());
-	entries.push(crate::registry::system::compaction_decider().unwrap());
+	entries.extend(aidash_domain::registry::bindings::memory_defaults::definitions().unwrap());
 	entries
 }
 pub(crate) fn binding(kind: &str, node: &str, id: &str) -> serde_json::Value {
@@ -284,7 +267,7 @@ pub(crate) fn native_memory_entries() -> Vec<Entry> {
 		entry(
 			"native-embedding",
 			"embedding",
-			json!({"provider":"openai","endpoint":"https://embedding.invalid","model":"fixture","model_version":"1","dimensions":3}),
+			json!({"provider":"openai_compatible","endpoint":"https://embedding.invalid","model":"fixture","model_version":"1","dimensions":3}),
 		),
 		entry("native-reranker", "reranker", json!({"provider":"rrf"})),
 		entry(
@@ -344,7 +327,7 @@ pub(crate) fn run_of(snapshot: BindingSnapshot) -> aidash_domain::Run {
 		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: uuid::Uuid::new_v4(),
 		task_id: uuid::Uuid::new_v4(),
-		workspace_id: uuid::Uuid::new_v4(),
+		thread_id: uuid::Uuid::new_v4(),
 		home_node: format!(
 			"{}/brave-otter-k3m9q2xa",
 			snapshot.agent.registry_deployment
@@ -395,6 +378,11 @@ pub(crate) enum Listed {
 	Invalid,
 	/// An error whose text carries what a finding must never show.
 	Leaky(String),
+	/// The server's named secret could not be resolved; with `Some(name)` the definition
+	/// required the person's own secret of that name.
+	SecretUnavailable(Option<&'static str>),
+	/// The server refused the pasted secret the listing carried.
+	SecretRejected,
 	Hang,
 }
 
@@ -488,6 +476,16 @@ impl crate::ports::tools::PluginSessions for FakeSessions {
 					Listed::Invalid => Err(Error::Invalid("not a tool list".into())),
 					Listed::Connection(cause) => Err(Error::Connection(cause.clone())),
 					Listed::Leaky(text) => Err(Error::External(text.clone())),
+					Listed::SecretUnavailable(None) => Err(Error::Invalid(
+						aidash_domain::tenant_secrets::UNAVAILABLE.into(),
+					)),
+					Listed::SecretRejected => Err(Error::Invalid(
+						serde_json::json!({"error": aidash_domain::tenant_secrets::REJECTED})
+							.to_string(),
+					)),
+					Listed::SecretUnavailable(Some(name)) => {
+						Err(crate::tenant_secrets::personal_required(name))
+					}
 					Listed::Hang => std::future::pending().await,
 				}
 			}

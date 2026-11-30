@@ -4,7 +4,8 @@ use crate::{
 	apps::{
 		execution::models::Run,
 		identity::models::{
-			DashboardExecutionOrigin, DashboardIdentity, DemoReservation, Fulfilment,
+			BootstrapDeploymentAdministratorReservation, DashboardExecutionOrigin,
+			DashboardIdentity, DemoReservation, Fulfilment,
 		},
 	},
 	authorization::access::Access,
@@ -24,27 +25,40 @@ pub(crate) struct Repository(pub(crate) Federation);
 
 /// External Identities and sessions are Deployment-wide, so these ports work
 /// in the no-Tenant scope; a personal Tenant is provisioned in its own scope.
-pub(crate) struct Login(pub(crate) Pool, pub(crate) String);
+pub(crate) struct Login(
+	pub(crate) Pool,
+	pub(crate) String,
+	pub(crate) Option<AccountPolicy>,
+);
 #[async_trait]
 impl aidash_application::ports::authorization::dashboard::LoginAccounts for Login {
 	async fn fulfil_demo_reservations(&mut self, identity: Uuid, email: &str) -> Result<()> {
-		let policy = self.0.dashboard_policy();
+		let policy = self.2.clone();
 		// Reservations are Tenant-owned: this Deployment-scope read only finds
 		// them, and each is spent in its own Tenant's scope and transaction, so
 		// one that cannot be spent leaves the others to be.
-		for reservation in DemoReservation::unspent(&self.0, &email.to_lowercase()).await? {
-			let outcome = DemoReservation::fulfil(
-				&self.0,
-				policy.as_ref(),
-				&reservation.tenant,
-				reservation.id,
-				identity,
-			)
-			.await?;
+		let email = email.to_lowercase();
+		for reservation in DemoReservation::unspent(&self.0, &email).await? {
+			if reservation.source != "host_access" && !policy.as_ref().is_some_and(|p| p.demo_data)
+			{
+				continue;
+			}
+			let outcome = reservation
+				.fulfil(&self.0, policy.as_ref(), identity)
+				.await?;
 			if let Fulfilment::Skipped(reason) = outcome {
 				tracing::debug!(%identity, tenant = %reservation.tenant, ?reason, "Demo Reservation not spent");
 			}
 		}
+		// After the Tenant reservations, so the grant follows whichever
+		// identity spent the address's Host Access Tenant reservation.
+		BootstrapDeploymentAdministratorReservation::consume(
+			&self.0,
+			policy.as_ref(),
+			&email,
+			identity,
+		)
+		.await?;
 		Ok(())
 	}
 	async fn provision_personal(&mut self, identity: Uuid) -> Result<()> {
@@ -208,8 +222,121 @@ impl StatusRecovery for Recovery {
 			return Ok(false);
 		};
 		let policy = pool.dashboard_policy();
-		match DashboardExecutionOrigin::require_current(&mut **access.tx, run, policy.as_ref())
-			.await
+		// A suspension requires a separate, explicit administrator authorization.
+		// Recheck the owner before locking the paused Run, in the manual resume's lock order.
+		{
+			use crate::apps::execution::services::states::RunControl;
+			use reinhardt::db::orm::Model;
+			let suspended = || {
+				Run::objects()
+					.filter(Run::field_id().eq(run))
+					.filter(Run::field_control().eq(RunControl::Paused))
+					.filter(Run::field_error().eq(Some("account_suspended".to_owned())))
+			};
+			let paused_run = suspended()
+				.all_with_executor(access.tx.native_mut())
+				.await
+				.map_err(reinhardt::core::exception::Error::from)
+				.map_err(crate::Error::from)?
+				.pop();
+			if let Some(paused_run) = paused_run {
+				let Some(epoch) =
+					paused_run.pending.0["recovery"]["account_suspension_epoch"].as_u64()
+				else {
+					return access.finish(Ok(false)).await.map_err(Into::into);
+				};
+				let revision = paused_run.revision;
+				if !DashboardExecutionOrigin::suspension_resumable(
+					&mut **access.tx,
+					run,
+					epoch,
+					policy.as_ref(),
+				)
+				.await?
+				{
+					return access.finish(Ok(false)).await.map_err(Into::into);
+				}
+				let (returned, allowed) =
+					super::execution::control::recheck_resume(&self.federation, access, run).await;
+				access = returned;
+				let refusal = match allowed {
+					Ok(()) => None,
+					Err(error) => match access.named(error.into()) {
+						error @ (crate::Error::Forbidden
+						| crate::Error::Unauthorized
+						| crate::Error::CredentialForbidden(_)
+						| crate::Error::AccountSuspended { .. }
+						| crate::Error::ResumeBlocked(_)) => Some(error),
+						error => {
+							tracing::warn!(run_id = %run, %error, "automatic suspension resume could not recheck the owner");
+							return access.finish(Ok(false)).await.map_err(Into::into);
+						}
+					},
+				};
+				// A concurrent control can change the pause while the owner is being
+				// checked. Apply the decision only to the pause we just examined.
+				let row = suspended()
+					.filter(Run::field_revision().eq(revision))
+					.select_for_update()
+					.all_with_executor(access.tx.native_mut())
+					.await
+					.map_err(reinhardt::core::exception::Error::from)
+					.map_err(crate::Error::from)?
+					.pop();
+				let Some(mut row) = row else {
+					access.discard_pending_decisions();
+					return access.finish(Ok(false)).await.map_err(Into::into);
+				};
+				if let Some(refusal) = refusal {
+					let fingerprint = access.suspension_resume_refusal(epoch, &refusal);
+					if !DashboardExecutionOrigin::record_suspension_resume_refusal(
+						&mut **access.tx,
+						run,
+						&fingerprint,
+					)
+					.await?
+					{
+						access.discard_pending_decisions();
+					}
+					return access.finish(Ok(false)).await.map_err(Into::into);
+				}
+				if !DashboardExecutionOrigin::rebind_suspended(
+					&mut **access.tx,
+					run,
+					epoch,
+					policy.as_ref(),
+				)
+				.await?
+				{
+					return access.finish(Ok(false)).await.map_err(Into::into);
+				}
+				if let Some(recovery) = row
+					.pending
+					.0
+					.get_mut("recovery")
+					.and_then(|v| v.as_object_mut())
+				{
+					recovery.remove("account_suspension_epoch");
+				}
+				row.control = RunControl::Active;
+				row.error = None;
+				row.revision += 1;
+				row.updated_at = Utc::now();
+				Run::objects()
+					.save_with_executor(access.tx.native_mut(), &row)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)
+					.map_err(crate::Error::from)?;
+				return access.finish(Ok(true)).await.map_err(Into::into);
+			}
+		}
+		match DashboardExecutionOrigin::require_current(
+			&mut **access.tx,
+			run,
+			policy.as_ref(),
+			aidash_application::ports::accounts::Recheck::Online,
+		)
+		.await
 		{
 			Ok(()) => {}
 			Err(crate::Error::Forbidden | crate::Error::Unauthorized) => {
@@ -217,7 +344,7 @@ impl StatusRecovery for Recovery {
 					Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 				};
 				let update = Query::update()
-					.table(Alias::new("runs"))
+					.table(Alias::new("task_executions"))
 					.value(Alias::new("error"), "external identity disabled")
 					.and_where(Expr::col("id").eq(Expr::value(run)))
 					.and_where(Expr::col("control").eq(Expr::value("PAUSED")))
@@ -226,6 +353,12 @@ impl StatusRecovery for Recovery {
 				crate::database::native::query(&update)
 					.execute(&mut **access.tx)
 					.await?;
+				return access.finish(Ok(false)).await.map_err(Into::into);
+			}
+			// The Account was suspended after this Run paused for another reason.
+			// Lifting the suspension leaves such work untouched (ADR 0132), and the
+			// identity's other Runs still get their pass.
+			Err(crate::Error::AccountSuspended { .. }) => {
 				return access.finish(Ok(false)).await.map_err(Into::into);
 			}
 			Err(error) => return Err(error.into()),

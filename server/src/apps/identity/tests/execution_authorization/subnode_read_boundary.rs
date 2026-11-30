@@ -1,4 +1,4 @@
-//! The boundary between a Subnode's Workspace and the Workspace of the Run that
+//! The boundary between a Subnode's Thread and the Thread of the Run that
 //! created it, in both directions (#750, #755, ADR 0110).
 //!
 //! The creator here starts from a conversation, and agents hold what a Tenant's
@@ -14,26 +14,35 @@ impl SubnodeRig {
 		f: &aidash_server::federation::Federation,
 		app: &common::TestApplication,
 	) -> Self {
-		let (mut policy, token, node, _) = Self::register(f, app, &MEMBERS, true, false).await;
+		Self::conversation(f, app, false).await
+	}
+
+	pub(super) async fn conversation(
+		f: &aidash_server::federation::Federation,
+		app: &common::TestApplication,
+		files: bool,
+	) -> Self {
+		let (mut policy, token, node, _) =
+			Self::register(f, app, &MEMBERS, true, files, "http://127.0.0.1:9").await;
 		policy["policies"][0]["actions"] = json!(aidash_domain::identity::tenancy::MEMBER_ACTIONS);
 		set_policy(f, app, &policy).await;
 		let (status, created) = request(
 			app,
 			&token,
 			"POST",
-			"/api/conversations",
-			json!({"title":"Coordinate","goal":"Coordinate the work","target":{"id":"subnode-creator","version":"1.0.0"},"target_kind":"agent"}),
+			"/api/threads",
+			json!({"title":"Coordinate","request":"Coordinate the work","target":{"id":"subnode-creator","version":"1.0.0"},"target_kind":"agent"}),
 		)
 		.await;
 		assert_eq!(status, 200, "conversation: {created}");
-		let workspace = Uuid::parse_str(created["workspace"]["id"].as_str().unwrap()).unwrap();
+		let thread = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
 		let creator_run = f
 			.store
 			.runs(&TEST_FIXTURE)
 			.await
 			.unwrap()
 			.into_iter()
-			.find(|run| run.workspace_id == workspace)
+			.find(|run| run.thread_id == thread)
 			.expect("the conversation started the creator")
 			.id;
 		Self {
@@ -47,12 +56,23 @@ impl SubnodeRig {
 		}
 	}
 
-	/// Call a tool as `run` while every other Run stays paused, so the worker
-	/// selects this one, and return its result. A refused call leaves no result,
-	/// and the panic names why the Run stopped.
-	async fn call(&self, run: Uuid, name: &str, arguments: Value, call_id: &str) -> Value {
+	/// Run a tool call that is expected to succeed.
+	pub(super) async fn call(
+		&self,
+		run: Uuid,
+		name: &str,
+		arguments: Value,
+		call_id: &str,
+	) -> Value {
+		let result = self.call_result(run, name, arguments, call_id).await;
+		assert!(result.get("error").is_none(), "{call_id}: {result}");
+		result
+	}
+
+	/// Select `run` and wait for its tool result. The other Runs stay paused.
+	async fn call_result(&self, run: Uuid, name: &str, arguments: Value, call_id: &str) -> Value {
 		sqlx::query(
-			"UPDATE runs SET control = CASE WHEN id = $1 THEN 'ACTIVE' ELSE 'PAUSED' END \
+			"UPDATE task_executions SET control = CASE WHEN id = $1 THEN 'ACTIVE' ELSE 'PAUSED' END \
 			 WHERE control IN ('ACTIVE', 'PAUSED')",
 		)
 		.bind(run)
@@ -77,10 +97,7 @@ impl SubnodeRig {
 			harness.worker_once().await.unwrap();
 		}
 		match self.result_of(run, call_id).await {
-			Some(result) => {
-				assert!(result.get("error").is_none(), "{call_id}: {result}");
-				result
-			}
+			Some(result) => result,
 			None => {
 				let stopped = self.f.store.run(&TEST_FIXTURE, run).await.unwrap();
 				panic!(
@@ -92,12 +109,12 @@ impl SubnodeRig {
 	}
 
 	/// Read the Run's own Task, as a Run started from a conversation does before
-	/// it does anything else. This records a read in its own Workspace.
+	/// it does anything else. This records a read in its own Thread.
 	async fn read_own_task(&self, run: Uuid) {
 		let task = self.f.store.run(&TEST_FIXTURE, run).await.unwrap().task_id;
 		self.call(
 			run,
-			"workspace_read",
+			"thread_read",
 			json!({"kind":"task","id":task}),
 			&format!("read-own-task-{run}"),
 		)
@@ -105,8 +122,12 @@ impl SubnodeRig {
 	}
 
 	/// Create a Subnode led by `subnode-leader` and give it a Task. Returns its
-	/// id, its Workspace, the Task and the leader's Run.
+	/// id, its Thread, the Task and the leader's Run.
 	async fn subnode_with_task(&self) -> (Value, Uuid, Uuid, Uuid) {
+		self.subnode_with_tools(&SUBNODE_TOOLS).await
+	}
+
+	pub(super) async fn subnode_with_tools(&self, tools: &[&str]) -> (Value, Uuid, Uuid, Uuid) {
 		let created = self
 			.call(
 				self.creator_run,
@@ -114,13 +135,13 @@ impl SubnodeRig {
 				json!({
 					"leader":"subnode-leader@1.0.0",
 					"members":["subnode-leader@1.0.0","subnode-second@1.0.0"],
-					"allowance":{"tools":SUBNODE_TOOLS,"secrets":[]},
+					"allowance":{"tools":tools,"secrets":[]},
 					"title":"Investigation",
 				}),
 				"create-subnode",
 			)
 			.await;
-		let workspace = Uuid::parse_str(created["workspace_id"].as_str().unwrap()).unwrap();
+		let thread = Uuid::parse_str(created["thread_id"].as_str().unwrap()).unwrap();
 		let given = self
 			.call(
 				self.creator_run,
@@ -132,7 +153,7 @@ impl SubnodeRig {
 		let task = Uuid::parse_str(given["task_id"].as_str().unwrap()).unwrap();
 		(
 			created["subnode_id"].clone(),
-			workspace,
+			thread,
 			task,
 			self.run_of_task(task).await,
 		)
@@ -150,7 +171,7 @@ impl SubnodeRig {
 			.id
 	}
 
-	async fn create_task(&self, run: Uuid, title: &str, dependencies: &[Uuid]) -> Uuid {
+	pub(super) async fn create_task(&self, run: Uuid, title: &str, dependencies: &[Uuid]) -> Uuid {
 		let created = self
 			.call(
 				run,
@@ -168,7 +189,7 @@ impl SubnodeRig {
 	}
 
 	/// Delegate `task` from `run` and return the new Run.
-	async fn delegate(&self, run: Uuid, task: Uuid, agent: &str) -> Uuid {
+	pub(super) async fn delegate(&self, run: Uuid, task: Uuid, agent: &str) -> Uuid {
 		self.call(
 			run,
 			"task_delegate",
@@ -201,9 +222,311 @@ async fn set_policy(
 	assert_eq!(status, 200, "policy: {body}");
 }
 
-/// #755: `subnode_task` records a read in the Subnode's Workspace, and the next
+#[rstest::rstest]
+#[tokio::test]
+async fn subnode_task_persists_journal_handover_and_records_creator_read(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
+	rig.read_own_task(rig.creator_run).await;
+	let created = rig
+		.call(
+			rig.creator_run,
+			"subnode_create",
+			json!({
+				"leader":"subnode-leader@1.0.0", "members":["subnode-leader@1.0.0"],
+				"allowance":{"tools":SUBNODE_TOOLS,"secrets":[]}
+			}),
+			"create-range-subnode",
+		)
+		.await;
+	let seq: i64 = sqlx::query_scalar("SELECT MIN(seq) FROM run_context_events WHERE run_id = $1")
+		.bind(rig.creator_run)
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert!(
+		rig.script(
+			rig.creator_run,
+			"subnode_task",
+			json!({
+				"subnode_id":created["subnode_id"], "title":"Outside", "request":"Find evidence",
+				"journal_range":{"from_seq":i64::MAX,"through_seq":i64::MAX}
+			}),
+			"outside-range"
+		)
+		.await
+	);
+	let rejected = rig
+		.result_of(rig.creator_run, "outside-range")
+		.await
+		.expect("range rejection reaches the model");
+	assert!(rejected.get("error").is_some(), "{rejected}");
+	let outside_tasks: i64 =
+		sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE title = 'Outside'")
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(outside_tasks, 0);
+	let range = json!({"from_seq":seq,"through_seq":seq});
+	let given = rig.call(rig.creator_run, "subnode_task", json!({
+		"subnode_id":created["subnode_id"], "title":"Search", "request":"Find evidence", "journal_range":range
+	}), "give-range").await;
+	let task: Uuid = given["task_id"].as_str().unwrap().parse().unwrap();
+	let saved: Value = sqlx::query_scalar("SELECT journal_range FROM tasks WHERE id = $1")
+		.bind(task)
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(saved, range);
+	let recorded: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM authorization_run_reads WHERE run_id = $1 AND resource_kind = 'run' AND resource_id = $1)")
+		.bind(rig.creator_run).fetch_one(f.store.pool.fixture_driver()).await.unwrap();
+	assert!(recorded);
+	let next = rig.create_task(rig.creator_run, "after-range", &[]).await;
+	rig.delegate(rig.creator_run, next, "delegate-target").await;
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn subnode_member_can_export_only_the_handed_creator_range(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_application::ports::journal_export::JournalSource;
+	let (f, url, schema) = fixture.runtime.parts();
+	let mut rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
+	rig.read_own_task(rig.creator_run).await;
+	let created = rig
+		.call(
+			rig.creator_run,
+			"subnode_create",
+			json!({
+				"leader":"subnode-leader@1.0.0", "members":["subnode-leader@1.0.0", "subnode-second@1.0.0"],
+				"allowance":{"tools":SUBNODE_TOOLS,"secrets":[]}
+			}),
+			"create-range-subnode",
+		)
+		.await;
+	let seq: i64 = sqlx::query_scalar("SELECT MIN(seq) FROM run_context_events WHERE run_id = $1")
+		.bind(rig.creator_run)
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let given = rig
+		.call(
+			rig.creator_run,
+			"subnode_task",
+			json!({
+				"subnode_id":created["subnode_id"], "title":"Search", "request":"Find evidence",
+				"journal_range":{"from_seq":seq,"through_seq":seq}
+			}),
+			"give-range",
+		)
+		.await;
+	let task: Uuid = given["task_id"].as_str().unwrap().parse().unwrap();
+	let member = rig.run_of_task(task).await;
+	let mut policy = rig.policy.clone();
+	let member_subject =
+		aidash_domain::agent_subject(&rig.node.to_string(), "subnode-leader", "1.0.0");
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id":"deny-member-creator-run", "effect":"deny", "subjects":{"ids":[member_subject]},
+		"actions":["run.read"], "resources":{"kinds":["run"],"ids":[rig.creator_run]}
+	}));
+	set_policy(&f, &fixture.application, &policy).await;
+	let seq = seq as u64;
+	let lines = f
+		.store
+		.export(&TEST_FIXTURE, member, rig.creator_run, Some((seq, seq)))
+		.await
+		.unwrap();
+	assert_eq!(lines.len(), 1);
+	assert_eq!(lines[0].seq, seq);
+	let from_tool = rig
+		.call(
+			member,
+			"journal_read",
+			json!({
+				"run_id":rig.creator_run,"from_seq":seq,"through_seq":seq
+			}),
+			"member-journal-read",
+		)
+		.await;
+	let delivered: Value =
+		serde_json::from_str(from_tool["text"].as_str().unwrap().trim()).unwrap();
+	assert_eq!(delivered["seq"], seq);
+	// Exercise Journal Query with a Runner protocol peer and inspect its upload.
+	use base64::{Engine as _, engine::general_purpose::STANDARD};
+	let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+	let recorded = requests.clone();
+	let mut profile = (*rig.f.store.capabilities.0).clone();
+	let health = json!({"protocol":"aidash-runner/1","verified":true,"python_verified":true,
+		"image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		"runtime_class":"fixture","instance":"runner-one","probe":{"resources":{
+		"cpu":profile.cpu,"memory_bytes":profile.memory_bytes,"swap_bytes":0,"processes":profile.processes,
+		"working_bytes":profile.working_bytes,"temporary_bytes":profile.temporary_bytes}}});
+	let router = reinhardt::ServerRouter::new().handler("/{*rest}", upstream_fixtures::any_handler(move |request: reinhardt::Request| {
+		let path = request.uri.path().to_owned();
+		let body = request.json::<Value>().unwrap_or(Value::Null);
+		let mut calls = recorded.lock().unwrap();
+		calls.push(json!({"path":path,"body":body}));
+		let response = if path == "/v1/health" { health.clone() }
+		else if path == "/v1/operations" { json!({"status":"awaiting_files"}) }
+		else if path.contains("/inputs/") { json!({"received":true}) }
+		else if path.ends_with("/start") {
+			let upload = calls.iter().rev().find(|call| call["path"].as_str().is_some_and(|p| p.contains("/inputs/"))).unwrap();
+			let bytes = STANDARD.decode(upload["body"]["data"].as_str().unwrap()).unwrap();
+			json!({"status":"completed","writer_frozen":true,"stdout":STANDARD.encode(bytes),"truncated":false})
+		} else if path.ends_with("/ack") { json!({"acknowledged":true}) }
+		else if path.ends_with("/stop") { json!({"termination_confirmed":true}) }
+		else if path.starts_with("/v1/sessions/") { json!({"live":true}) }
+		else { panic!("unexpected Runner request: {path}") };
+		async move { reinhardt::Response::ok().with_json(&response).unwrap() }
+	}));
+	let runner = upstream_fixtures::upstream(std::sync::Arc::new(router)).await;
+	profile.admission = true;
+	profile.runner = Some(
+		serde_json::from_value(
+			json!({"endpoint":runner.url,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+		"image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		"runtime_class":"fixture","namespace":"fixture"}),
+		)
+		.unwrap(),
+	);
+	rig.f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+	let queried = rig
+		.call(
+			member,
+			"journal_query",
+			json!({"run_id":rig.creator_run,"code":"journal()",
+		"journal_range":{"from_seq":seq,"through_seq":seq}}),
+			"member-journal-query",
+		)
+		.await;
+	let line: Value = serde_json::from_str(queried["stdout"].as_str().unwrap().trim()).unwrap();
+	assert_eq!(line["seq"], seq);
+	let child_task = rig.create_task(member, "handed-child", &[]).await;
+	let child = rig.delegate(member, child_task, "subnode-second").await;
+	let child_lines = f
+		.store
+		.export(&TEST_FIXTURE, child, rig.creator_run, Some((seq, seq)))
+		.await
+		.unwrap();
+	assert_eq!(child_lines[0].seq, seq);
+	assert!(
+		f.store
+			.export(&TEST_FIXTURE, member, rig.creator_run, None)
+			.await
+			.is_err()
+	);
+	assert!(
+		f.store
+			.export(&TEST_FIXTURE, member, rig.creator_run, Some((seq, seq + 1)))
+			.await
+			.is_err()
+	);
+	assert!(
+		JournalSource::snapshot(
+			&f.store,
+			&TEST_FIXTURE,
+			member,
+			rig.creator_run,
+			Some((seq, seq + 1))
+		)
+		.await
+		.is_err()
+	);
+	assert!(
+		f.store
+			.export(&TEST_FIXTURE, member, Uuid::new_v4(), Some((seq, seq)))
+			.await
+			.is_err()
+	);
+	assert!(
+		f.store
+			.export(&TEST_FIXTURE, member, member, None)
+			.await
+			.is_ok()
+	);
+	let no_range = rig
+		.call(
+			rig.creator_run,
+			"subnode_task",
+			json!({
+				"subnode_id":created["subnode_id"], "title":"Other", "request":"Do other work"
+			}),
+			"other-task",
+		)
+		.await;
+	let other_task: Uuid = no_range["task_id"].as_str().unwrap().parse().unwrap();
+	let other = rig.run_of_task(other_task).await;
+	assert!(
+		f.store
+			.export(&TEST_FIXTURE, other, rig.creator_run, Some((seq, seq)))
+			.await
+			.is_err()
+	);
+	assert!(
+		f.store
+			.export(&TEST_FIXTURE, member, other, Some((seq, seq)))
+			.await
+			.is_err()
+	);
+	let uploads_before = requests
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|call| {
+			call["path"]
+				.as_str()
+				.is_some_and(|path| path.contains("/inputs/"))
+		})
+		.count();
+	sqlx::query("UPDATE task_executions SET control = CASE WHEN id = $1 THEN 'ACTIVE' ELSE 'PAUSED' END WHERE control IN ('ACTIVE', 'PAUSED')")
+		.bind(member).execute(f.store.pool.fixture_driver()).await.unwrap();
+	assert!(
+		rig.script(
+			member,
+			"journal_query",
+			json!({"run_id":rig.creator_run,"code":"journal()",
+		"journal_range":{"from_seq":seq,"through_seq":seq+1}}),
+			"outside-query"
+		)
+		.await
+	);
+	let result = rig.result_of(member, "outside-query").await;
+	let paused = f.store.run(&TEST_FIXTURE, member).await.unwrap().control
+		== aidash_domain::RunControl::Paused;
+	assert!(
+		paused
+			|| result
+				.as_ref()
+				.is_some_and(|result| result.get("error").is_some())
+	);
+	let uploads_after = requests
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|call| {
+			call["path"]
+				.as_str()
+				.is_some_and(|path| path.contains("/inputs/"))
+		})
+		.count();
+	assert_eq!(
+		uploads_after, uploads_before,
+		"an out-of-range query must not upload a Journal"
+	);
+	cleanup(f, &url, &schema).await;
+}
+
+/// #755: `subnode_task` records a read in the Subnode's Thread, and the next
 /// delegation checks that read under an authority that names only the creator's
-/// Workspace.
+/// Thread.
 #[rstest::rstest]
 #[tokio::test]
 async fn creator_delegates_after_giving_its_subnode_a_task(
@@ -252,7 +575,7 @@ async fn creator_delegates_in_the_same_step_as_giving_its_subnode_a_task(
 	let pending = common::tool_pending(
 		json!({"response":response,"response_epoch":rig.epoch.get(),"cursor":0,"request_window":120000,"request_tokens":0}),
 	);
-	sqlx::query("UPDATE runs SET phase = 'TOOL_CALL', pending = $1 WHERE id = $2")
+	sqlx::query("UPDATE task_executions SET phase = 'TOOL_CALL', pending = $1 WHERE id = $2")
 		.bind(pending)
 		.bind(rig.creator_run)
 		.execute(f.store.pool.fixture_driver())
@@ -264,11 +587,13 @@ async fn creator_delegates_in_the_same_step_as_giving_its_subnode_a_task(
 	// The leader's Run appears after the first call: keep it from taking a step.
 	for _ in 0..4 {
 		harness.worker_once().await.unwrap();
-		sqlx::query("UPDATE runs SET control = 'PAUSED' WHERE id <> $1 AND control = 'ACTIVE'")
-			.bind(rig.creator_run)
-			.execute(f.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		sqlx::query(
+			"UPDATE task_executions SET control = 'PAUSED' WHERE id <> $1 AND control = 'ACTIVE'",
+		)
+		.bind(rig.creator_run)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
 		if rig.result_of(rig.creator_run, "hand").await.is_some() {
 			break;
 		}
@@ -289,7 +614,7 @@ async fn creator_delegates_in_the_same_step_as_giving_its_subnode_a_task(
 	cleanup(f, &url, &schema).await;
 }
 
-/// ADR 0110 keeps a Subnode's Workspace with the creator's records once it ends.
+/// ADR 0110 keeps a Subnode's Thread with the creator's records once it ends.
 #[rstest::rstest]
 #[tokio::test]
 async fn creator_delegates_after_its_subnode_ended(
@@ -303,7 +628,7 @@ async fn creator_delegates_after_its_subnode_ended(
 	let (subnode, ..) = rig.subnode_with_task().await;
 	rig.call(
 		rig.creator_run,
-		"subnode_dissolve",
+		"delete_subnode",
 		json!({"subnode_id":subnode}),
 		"dissolve",
 	)
@@ -315,7 +640,7 @@ async fn creator_delegates_after_its_subnode_ended(
 
 /// A Run the creator delegated to reads a Task the creator produced, so its
 /// checks walk the creator's reads too. It still cannot read the Subnode's
-/// Workspace itself.
+/// Thread itself.
 #[rstest::rstest]
 #[tokio::test]
 async fn run_the_creator_delegated_to_passes_the_check_but_cannot_read_the_subnode(
@@ -330,7 +655,7 @@ async fn run_the_creator_delegated_to_passes_the_check_but_cannot_read_the_subno
 	let helper = rig
 		.delegate(rig.creator_run, helper_task, "delegate-target")
 		.await;
-	let (_, workspace, root, _) = rig.subnode_with_task().await;
+	let (_, thread, root, _) = rig.subnode_with_task().await;
 	rig.read_own_task(helper).await;
 	let task = rig.create_task(helper, "from-helper", &[]).await;
 	rig.delegate(helper, task, "subnode-second").await;
@@ -338,24 +663,29 @@ async fn run_the_creator_delegated_to_passes_the_check_but_cannot_read_the_subno
 		&rig.app,
 		&rig.token,
 		"GET",
-		&format!("/api/tasks/{helper_task}/runs"),
+		&format!("/api/tasks/{helper_task}/executions"),
 		Value::Null,
 	)
 	.await;
 	assert_eq!(status, 200, "the owner reads the helper's Task: {body}");
-	rig.script(
-		helper,
-		"workspace_read",
-		json!({"workspace_id":workspace,"kind":"task","id":root}),
-		"helper-names-subnode",
-	)
-	.await;
-	assert!(
-		rig.result_of(helper, "helper-names-subnode")
-			.await
-			.is_none(),
-		"only the creator reads the Subnode's Workspace"
+	let result = rig
+		.call_result(
+			helper,
+			"thread_read",
+			json!({"thread_id":thread,"kind":"task","id":root}),
+			"helper-names-subnode",
+		)
+		.await;
+	assert_eq!(
+		result,
+		json!({"error": format!(
+			"task {root} is not in the Thread this call reads. To read a Subnode this Run created, pass its thread_id. Do not repeat this call unchanged."
+		)})
 	);
+
+	let run = f.store.run(&TEST_FIXTURE, helper).await.unwrap();
+	assert_eq!(run.control, aidash_domain::RunControl::Active);
+	assert!(run.recovery.paused_call.is_none());
 	cleanup(f, &url, &schema).await;
 }
 
@@ -363,7 +693,7 @@ async fn run_the_creator_delegated_to_passes_the_check_but_cannot_read_the_subno
 /// cannot read what the creator had read.
 #[rstest::rstest]
 #[tokio::test]
-async fn member_creates_and_delegates_tasks_when_its_creator_has_read_its_own_workspace(
+async fn member_creates_and_delegates_tasks_when_its_creator_has_read_its_own_thread(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -377,6 +707,84 @@ async fn member_creates_and_delegates_tasks_when_its_creator_has_read_its_own_wo
 	let member = rig.delegate(leader, task, "subnode-second").await;
 	rig.read_own_task(member).await;
 	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn subnode_runs_cannot_delegate_to_a_federation_peer(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
+	let mut policy = rig.policy.clone();
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id":"register-peer",
+		"effect":"allow",
+		"subjects":{"ids":["alice"]},
+		"actions":["node_registration.update"],
+		"resources":{"kinds":["node_registration"]}
+	}));
+	set_policy(&f, &rig.app, &policy).await;
+	let peer = common::register_source(&f, &rig.app, "aidash://subnode-peer", "acme").await;
+	let target = peer.address();
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id":"allow-peer-execution",
+		"effect":"allow",
+		"subjects":{"any":true},
+		"actions":["federation.execute"],
+		"resources":{"kinds":["node"],"ids":[target]}
+	}));
+	set_policy(&f, &rig.app, &policy).await;
+	let (.., leader) = rig.subnode_with_task().await;
+	let member_task = rig.create_task(leader, "Work for member", &[]).await;
+	let member = rig.delegate(leader, member_task, "subnode-second").await;
+
+	let mut outcomes = Vec::new();
+	for (role, run) in [("leader", leader), ("member", member)] {
+		let task = rig.create_task(run, role, &[]).await;
+		let result = rig
+			.call_result(
+				run,
+				"task_delegate",
+				json!({"task_id":task,"node_id":target,"agent":{"id":"research","version":"1.0.0"}}),
+				"delegate-to-peer",
+			)
+			.await;
+		let saved = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+		let reasons: Vec<String> = sqlx::query_scalar(
+			"SELECT decision->>'reason' FROM authorization_decisions
+			 WHERE run_id = $1 AND action = 'federation.execute' AND resource_id = $2
+			   AND decision->>'allowed' = 'false'",
+		)
+		.bind(run)
+		.bind(&target)
+		.fetch_all(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		let grant: bool = sqlx::query_scalar(
+			"SELECT EXISTS (SELECT 1 FROM authorization_remote_grants WHERE task_id = $1)",
+		)
+		.bind(task)
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		outcomes.push((role, saved.control, result, reasons, grant));
+	}
+	cleanup(f, &url, &schema).await;
+	assert!(
+		outcomes.iter().all(|(_, control, result, reasons, grant)| {
+			*control == aidash_domain::RunControl::Active
+				&& result["error"].as_str().is_some_and(|error| {
+					error.contains(
+						"Subnode members can delegate Tasks only to members of their own Subnode",
+					)
+				}) && reasons.iter().any(|reason| reason == "subnode_delegation")
+				&& !grant
+		}),
+		"{outcomes:#?}"
+	);
 }
 
 /// Only a Run inside the Subnode skips the creator's reads: a person who may not
@@ -414,7 +822,7 @@ async fn person_who_cannot_read_the_creators_records_stays_refused_on_the_subnod
 		&rig.app,
 		&rig.token,
 		"GET",
-		&format!("/api/tasks/{root}/runs"),
+		&format!("/api/tasks/{root}/executions"),
 		Value::Null,
 	)
 	.await;
@@ -423,7 +831,7 @@ async fn person_who_cannot_read_the_creators_records_stays_refused_on_the_subnod
 		&rig.app,
 		bob,
 		"GET",
-		&format!("/api/tasks/{root}/runs"),
+		&format!("/api/tasks/{root}/executions"),
 		Value::Null,
 	)
 	.await;
@@ -431,7 +839,7 @@ async fn person_who_cannot_read_the_creators_records_stays_refused_on_the_subnod
 	cleanup(f, &url, &schema).await;
 }
 
-/// An approval for what the creator read is withdrawn after it gave the Subnode a
+/// Access to what the creator read is withdrawn after it gave the Subnode a
 /// Task. Members never checked that read, so they keep working, while the creator
 /// and people lose sight of the Task. Returns the Subnode and a member's Run.
 async fn withdraw_what_the_creator_read(rig: &SubnodeRig) -> (Value, Uuid) {
@@ -439,39 +847,30 @@ async fn withdraw_what_the_creator_read(rig: &SubnodeRig) -> (Value, Uuid) {
 	rig.read_own_task(creator).await;
 	rig.call(creator, "agent_discover", json!({}), "creator-discovers")
 		.await;
-	let (subnode, workspace, root, leader) = rig.subnode_with_task().await;
+	let (subnode, thread, root, leader) = rig.subnode_with_task().await;
 	let mut policy = rig.policy.clone();
 	policy["subjects"]["carol"] = json!({"kind":"user"});
-	policy["policies"].as_array_mut().unwrap().push(json!({
-		"id":"alice-approves",
-		"effect":"allow",
-		"subjects":{"ids":["alice"]},
-		"actions":["catalog.approve"],
-		"resources":{"kinds":["*"]},
-	}));
 	set_policy(&rig.f, &rig.app, &policy).await;
 	let credential = common::issued_credential(&rig.f.store, "acme", "carol").await;
 	let carol = credential["token"].as_str().unwrap();
-	let runs = format!("/api/tasks/{root}/runs");
+	let runs = format!("/api/tasks/{root}/executions");
 	let (status, body) = request(&rig.app, carol, "GET", &runs, Value::Null).await;
 	assert_eq!(status, 200, "carol before the withdrawal: {body}");
-	let (status, body) = request(
-		&rig.app,
-		&rig.token,
-		"POST",
-		"/api/authorization/acme/catalog",
-		json!({"node":rig.node.node.as_str(),"entry":{"id":"delegate-target","version":"1.0.0"},"expected_revision":1,"enabled":false}),
-	)
-	.await;
-	assert_eq!(status, 200, "withdraw: {body}");
+	// Catalog Approval governs use, not read dependencies (#769). Deny the
+	// discovered definition instead to withdraw the creator's read.
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id":"hide-discovered-agent", "effect":"deny", "subjects":{"any":true},
+		"actions":["registry.read"], "resources":{"kinds":["agent"],"ids":["delegate-target"]},
+	}));
+	set_policy(&rig.f, &rig.app, &policy).await;
 	let (status, body) = request(&rig.app, carol, "GET", &runs, Value::Null).await;
 	assert_eq!(status, 403, "carol after the withdrawal: {body}");
 	rig.set_run_control(leader, "PAUSED").await;
 	rig.set_run_control(creator, "ACTIVE").await;
 	rig.script(
 		creator,
-		"workspace_read",
-		json!({"workspace_id":workspace,"kind":"task","id":root}),
+		"thread_read",
+		json!({"thread_id":thread,"kind":"task","id":root}),
 		"creator-after-withdrawal",
 	)
 	.await;
@@ -529,7 +928,7 @@ async fn cancelling_the_creator_stops_members_that_outlived_its_read(
 		&rig.app,
 		&rig.token,
 		"POST",
-		&format!("/api/runs/{}/management", rig.creator_run),
+		&format!("/api/executions/{}/management", rig.creator_run),
 		json!({"action":"cancel"}),
 	)
 	.await;
@@ -548,7 +947,7 @@ async fn creator_reads_a_members_output_and_then_delegates(
 ) {
 	let rig = SubnodeRig::from_conversation(&f, app).await;
 	rig.read_own_task(rig.creator_run).await;
-	let (_, workspace, _, leader) = rig.subnode_with_task().await;
+	let (_, thread, _, leader) = rig.subnode_with_task().await;
 	rig.read_own_task(leader).await;
 	if member_discovers {
 		rig.call(leader, "agent_discover", json!({}), "member-discovers")
@@ -558,8 +957,8 @@ async fn creator_reads_a_members_output_and_then_delegates(
 	let read = rig
 		.call(
 			rig.creator_run,
-			"workspace_read",
-			json!({"workspace_id":workspace,"kind":"task","id":output}),
+			"thread_read",
+			json!({"thread_id":thread,"kind":"task","id":output}),
 			"creator-reads-member",
 		)
 		.await;
@@ -614,7 +1013,7 @@ async fn parent_delegates_after_reading_a_child_that_discovered_other_agents(
 	let read = rig
 		.call(
 			parent,
-			"workspace_read",
+			"thread_read",
 			json!({"kind":"task","id":output}),
 			"parent-reads-child",
 		)
@@ -644,5 +1043,260 @@ async fn parent_depends_on_a_task_its_child_created_after_discovering_other_agen
 		.await;
 	let output = rig.create_task(child, "child-output", &[]).await;
 	rig.create_task(parent, "next", &[output]).await;
+	cleanup(f, &url, &schema).await;
+}
+
+/// A member that discovered agents writes to the Run that created its Subnode, and
+/// a policy for what it discovered is then withdrawn or not (#793). Returns what
+/// carol, a person in the creator's Thread, and the creator's next call see.
+async fn member_message_after(rig: &SubnodeRig, withdraw: bool) -> (bool, bool, bool) {
+	const TEXT: &str = "Investigation complete";
+	let creator = rig.creator_run;
+	rig.read_own_task(creator).await;
+	let (_, _, _, leader) = rig.subnode_with_task().await;
+	rig.read_own_task(leader).await;
+	rig.call(leader, "agent_discover", json!({}), "member-discovers")
+		.await;
+	rig.call(
+		leader,
+		"subnode_message",
+		json!({"content":TEXT}),
+		"member-messages-creator",
+	)
+	.await;
+	let home = rig
+		.f
+		.store
+		.run(&TEST_FIXTURE, creator)
+		.await
+		.unwrap()
+		.thread_id;
+	let mut policy = rig.policy.clone();
+	policy["subjects"]["carol"] = json!({"kind":"user"});
+	set_policy(&rig.f, &rig.app, &policy).await;
+	let credential = common::issued_credential(&rig.f.store, "acme", "carol").await;
+	let carol = credential["token"].as_str().unwrap();
+	if withdraw {
+		// Withdraw the read: nobody may read what the member discovered. A Catalog Approval
+		// does not govern a read (#769), so this is a policy decision.
+		policy["policies"].as_array_mut().unwrap().push(json!({
+			"id":"hide-discovered",
+			"effect":"deny",
+			"subjects":{"any":true},
+			"actions":["registry.read"],
+			"resources":{"kinds":["agent"],"ids":["delegate-target"]},
+		}));
+		set_policy(&rig.f, &rig.app, &policy).await;
+	}
+	let (status, history) = request(
+		&rig.app,
+		carol,
+		"GET",
+		&format!("/api/threads/{home}/message-history"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "history: {history}");
+	let in_history = history.to_string().contains(TEXT);
+	let (status, events) =
+		request(&rig.app, carol, "GET", "/api/events?after=0", Value::Null).await;
+	assert_eq!(status, 200, "events: {events}");
+	let in_events = events.to_string().contains(TEXT);
+	// The creating Run received the message, so it is bound to what the member read.
+	rig.set_run_control(leader, "PAUSED").await;
+	rig.set_run_control(creator, "ACTIVE").await;
+	let task = rig
+		.f
+		.store
+		.run(&TEST_FIXTURE, creator)
+		.await
+		.unwrap()
+		.task_id;
+	rig.script(
+		creator,
+		"thread_read",
+		json!({"kind":"task","id":task}),
+		"creator-after-message",
+	)
+	.await;
+	let creator_goes_on = rig
+		.result_of(creator, "creator-after-message")
+		.await
+		.is_some();
+	(in_history, in_events, creator_goes_on)
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn member_message_stays_visible_while_what_the_member_read_stays_readable(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
+	let (history, events, creator) = member_message_after(&rig, false).await;
+	assert!(history, "the message is in the creator's history");
+	assert!(events, "message.created is visible");
+	assert!(creator, "the creating Run goes on");
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn withdrawing_what_a_member_read_hides_its_message_and_stops_the_creating_run(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
+	let (history, events, creator) = member_message_after(&rig, true).await;
+	assert!(!history, "the message is hidden from the history");
+	assert!(!events, "message.created is hidden");
+	assert!(!creator, "the creating Run's Read Recheck fails");
+	cleanup(f, &url, &schema).await;
+}
+
+/// #850 decision 6: Journal Query rechecks the Journal its cell read, the
+/// creator's handed range, not the member's own Journal. A withdrawn result
+/// already in the handed range does not fail every query.
+#[rstest::rstest]
+#[tokio::test]
+async fn member_journal_query_rechecks_the_creator_journal_it_read(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use base64::{Engine as _, engine::general_purpose::STANDARD};
+	let (f, url, schema) = fixture.runtime.parts();
+	let mut rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
+	rig.read_own_task(rig.creator_run).await;
+	let created = rig
+		.call(
+			rig.creator_run,
+			"subnode_create",
+			json!({
+				"leader":"subnode-leader@1.0.0", "members":["subnode-leader@1.0.0"],
+				"allowance":{"tools":SUBNODE_TOOLS,"secrets":[]}
+			}),
+			"create-recheck-subnode",
+		)
+		.await;
+	let first: i64 =
+		sqlx::query_scalar("SELECT MIN(seq) FROM run_context_events WHERE run_id = $1")
+			.bind(rig.creator_run)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	let second: i64 = sqlx::query_scalar(
+		"SELECT MIN(seq) FROM run_context_events WHERE run_id = $1 AND seq > $2",
+	)
+	.bind(rig.creator_run)
+	.bind(first)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let given = rig
+		.call(
+			rig.creator_run,
+			"subnode_task",
+			json!({
+				"subnode_id":created["subnode_id"], "title":"Search", "request":"Find evidence",
+				"journal_range":{"from_seq":first,"through_seq":second}
+			}),
+			"give-recheck-range",
+		)
+		.await;
+	let task: Uuid = given["task_id"].as_str().unwrap().parse().unwrap();
+	let member = rig.run_of_task(task).await;
+	let rewrite = |seq: i64, event: aidash_domain::context::ContextEvent| {
+		let event = serde_json::to_value(event).unwrap();
+		let pool = f.store.pool.fixture_driver().clone();
+		let creator = rig.creator_run;
+		async move {
+			sqlx::query(
+				"UPDATE run_context_events SET event=$1, digest=$2 WHERE run_id=$3 AND seq=$4",
+			)
+			.bind(&event)
+			.bind(aidash_domain::registry::rules::digest(&event))
+			.bind(creator)
+			.bind(seq)
+			.execute(&pool)
+			.await
+			.unwrap();
+		}
+	};
+	// Inside the handed range the creator already has a withdrawn result, so
+	// the handed range's generation differs from the member's own Journal's.
+	rewrite(
+		second,
+		aidash_domain::context::ContextEvent::tool(
+			aidash_domain::provider::ToolCall {
+				id: "withdrawn-before".into(),
+				name: "lookup".into(),
+				arguments: json!({}),
+			},
+			aidash_domain::context::ContextEvent::revoked_result("withdrawn-before"),
+		),
+	)
+	.await;
+	// A Runner protocol peer.
+	let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+	let recorded = requests.clone();
+	let mut profile = (*rig.f.store.capabilities.0).clone();
+	let health = json!({"protocol":"aidash-runner/1","verified":true,"python_verified":true,
+		"image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		"runtime_class":"fixture","instance":"runner-one","probe":{"resources":{
+		"cpu":profile.cpu,"memory_bytes":profile.memory_bytes,"swap_bytes":0,"processes":profile.processes,
+		"working_bytes":profile.working_bytes,"temporary_bytes":profile.temporary_bytes}}});
+	let router = reinhardt::ServerRouter::new().handler("/{*rest}", upstream_fixtures::any_handler(move |request: reinhardt::Request| {
+		let path = request.uri.path().to_owned();
+		let body = request.json::<Value>().unwrap_or(Value::Null);
+		let mut calls = recorded.lock().unwrap();
+		calls.push(json!({"path":path,"body":body}));
+		let response = if path == "/v1/health" { health.clone() }
+		else if path == "/v1/operations" { json!({"status":"awaiting_files"}) }
+		else if path.contains("/inputs/") { json!({"received":true}) }
+		else if path.ends_with("/start") {
+			let upload = calls.iter().rev().find(|call| call["path"].as_str().is_some_and(|p| p.contains("/inputs/"))).unwrap();
+			let bytes = STANDARD.decode(upload["body"]["data"].as_str().unwrap()).unwrap();
+			json!({"status":"completed","writer_frozen":true,"stdout":STANDARD.encode(bytes),"truncated":false})
+		} else if path.ends_with("/ack") { json!({"acknowledged":true}) }
+		else if path.ends_with("/stop") { json!({"termination_confirmed":true}) }
+		else if path.starts_with("/v1/sessions/") { json!({"live":true}) }
+		else { panic!("unexpected Runner request: {path}") };
+		async move {
+			reinhardt::Response::ok().with_json(&response).unwrap()
+		}
+	}));
+	let runner = upstream_fixtures::upstream(std::sync::Arc::new(router)).await;
+	profile.admission = true;
+	profile.runner = Some(
+		serde_json::from_value(
+			json!({"endpoint":runner.url,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+		"image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		"runtime_class":"fixture","namespace":"fixture"}),
+		)
+		.unwrap(),
+	);
+	rig.f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+	let input = json!({"run_id":rig.creator_run,"code":"journal()",
+		"journal_range":{"from_seq":first,"through_seq":second}});
+
+	// The creator's earlier withdrawal is no change during the cell.
+	let queried = rig
+		.call(member, "journal_query", input.clone(), "recheck-unchanged")
+		.await;
+	let lines: Vec<Value> = queried["stdout"]
+		.as_str()
+		.unwrap()
+		.lines()
+		.map(|line| serde_json::from_str(line).unwrap())
+		.collect();
+	assert_eq!(lines.len(), 2, "{queried}");
+	assert_eq!(lines[0]["seq"], first);
+	assert_eq!(lines[1]["seq"], second);
+	drop(runner);
 	cleanup(f, &url, &schema).await;
 }

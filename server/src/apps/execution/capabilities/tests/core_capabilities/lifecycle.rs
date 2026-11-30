@@ -1,6 +1,37 @@
 use super::*;
 use aidash_application::tenancy::TEST_FIXTURE;
 
+async fn pending_question(c: &CoreFixture, run: Uuid, thread: Uuid) -> Uuid {
+	let id = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key) \
+		 VALUES ($1, 'acme', $2, $3, 'QUESTION', 'Continue?', 'pending-question')",
+	)
+	.bind(id)
+	.bind(thread)
+	.bind(run)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	id
+}
+
+async fn assert_question_closed(c: &CoreFixture, id: Uuid) {
+	let closed: (Option<Value>, Option<String>) =
+		sqlx::query_as("SELECT response, answered_by FROM human_requests WHERE id = $1")
+			.bind(id)
+			.fetch_one(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(
+		closed,
+		(
+			Some(json!({"answered":false,"reason":"run_ended"})),
+			Some("system".into())
+		),
+	);
+}
+
 fn blob_path(c: &CoreFixture, digest: &str) -> std::path::PathBuf {
 	let tenant = aidash_server::capabilities::objects::digest(b"acme");
 	c.root
@@ -12,26 +43,39 @@ fn blob_path(c: &CoreFixture, digest: &str) -> std::path::PathBuf {
 		.join(digest)
 }
 
-pub(super) async fn wait_for_channel_thread_lock_waiters(pool: &sqlx::PgPool, minimum: i64) {
-	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
-	let query = Query::select()
-		.expr(Expr::cust("count(*)"))
-		.from(Alias::new("pg_stat_activity"))
-		.and_where(Expr::col(Alias::new("wait_event_type")).eq("Lock"))
-		.and_where(Expr::col(Alias::new("query")).like("%channel_threads%"))
+/// Holds the Thread row lock that Thread deletion, a Thread run and Task
+/// admission all take, and returns the holding connection's pid.
+pub(super) async fn hold_thread_lock(
+	pool: &sqlx::PgPool,
+	thread: Uuid,
+) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
+	use reinhardt::query::{
+		Alias, Expr, IntoIden, LockType, PostgresQueryBuilder, Query, SimpleExpr,
+	};
+	let mut blocker = pool.begin().await.unwrap();
+	let lock = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(thread)))
+		.lock(LockType::Update)
 		.to_string(PostgresQueryBuilder);
-	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-	loop {
-		let waiting: i64 = sqlx::query_scalar(&query).fetch_one(pool).await.unwrap();
-		if waiting >= minimum {
-			return;
-		}
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"expected {minimum} thread lock waiters; found {waiting}"
-		);
-		tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-	}
+	let locked: Uuid = sqlx::query_scalar(&lock)
+		.fetch_one(&mut *blocker)
+		.await
+		.unwrap();
+	assert_eq!(locked, thread);
+	let pid: i32 = sqlx::query_scalar(
+		&Query::select()
+			.expr(SimpleExpr::FunctionCall(
+				Alias::new("pg_backend_pid").into_iden(),
+				vec![],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut *blocker)
+	.await
+	.unwrap();
+	(blocker, pid)
 }
 
 pub(super) async fn wait_for_blocked_connection(pool: &sqlx::PgPool, blocker: i32) -> i32 {
@@ -73,14 +117,14 @@ async fn interrupted_patch_keeps_old_manifest_and_reclaims_only_abandoned_object
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 	let c = Box::pin(capability_fixture).await;
 	let run = admit(&c).await;
-	let path = format!("/api/runs/{}/patch", run.id);
+	let path = format!("/api/executions/{}/patch", run.id);
 	let (status, result) = request(&c.app,&c.token,"POST",&path,json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"preconditions":{"keep.txt":null},"patch":"*** Begin Patch\n*** Add File: keep.txt\n+kept 東京\n*** End Patch"})).await;
 	assert_eq!(status, 200, "{result}");
 	let (_, before) = request(
 		&c.app,
 		&c.token,
 		"GET",
-		&format!("/api/runs/{}/working-area", run.id),
+		&format!("/api/executions/{}/working-area", run.id),
 		Value::Null,
 	)
 	.await;
@@ -117,7 +161,7 @@ async fn interrupted_patch_keeps_old_manifest_and_reclaims_only_abandoned_object
 		&c.app,
 		&c.token,
 		"GET",
-		&format!("/api/runs/{}/working-area", run.id),
+		&format!("/api/executions/{}/working-area", run.id),
 		Value::Null,
 	)
 	.await;
@@ -219,7 +263,7 @@ async fn interrupted_patch_keeps_old_manifest_and_reclaims_only_abandoned_object
 		&c.app,
 		&c.token,
 		"POST",
-		&format!("/api/runs/{}/files/read", run.id),
+		&format!("/api/executions/{}/files/read", run.id),
 		json!({"file_id":before["manifest"][0]["file_id"],"representation":"text"}),
 	)
 	.await;
@@ -237,28 +281,17 @@ async fn thread_deletion_pages_more_than_one_hundred_owned_areas(
 ) {
 	use reinhardt::query::{Alias, ColumnRef, Expr, PostgresQueryBuilder, Query};
 	let c = Box::pin(capability_fixture).await;
-	let workspace =
+	let thread =
 		c.f.store
 			.task(&TEST_FIXTURE, c.task)
 			.await
 			.unwrap()
-			.workspace_id;
-	let root = source(&c, workspace, "Delete a thread with many areas").await;
-	let (status, thread) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/workspaces/{workspace}/threads"),
-		json!({"root_message_id":root}),
-	)
-	.await;
-	assert_eq!(status, 200, "{thread}");
-	let thread_id: Uuid = serde_json::from_value(thread["id"].clone()).unwrap();
+			.thread_id;
 	let (status, area) = request(
 		&c.app,
 		&c.token,
 		"POST",
-		&format!("/api/workspaces/{workspace}/threads/{thread_id}/agents/research/runs"),
+		&format!("/api/threads/{thread}/agents/research/executions"),
 		json!({"idempotency_key":Uuid::new_v4(),"agent_version":"1.1.0","title":"Thread-bound work","description":"Exercise bounded area pagination"}),
 	)
 	.await;
@@ -298,7 +331,6 @@ async fn thread_deletion_pages_more_than_one_hundred_owned_areas(
 					"id",
 					"tenant",
 					"home_node",
-					"workspace_id",
 					"thread_id",
 					"agent_id",
 					"owner",
@@ -312,7 +344,7 @@ async fn thread_deletion_pages_more_than_one_hundred_owned_areas(
 				.map(Alias::new),
 			)
 			.from_subquery(
-				((1..=13).map(|index| Expr::cust(format!("${index}")))).fold(
+				((1..=12).map(|index| Expr::cust(format!("${index}")))).fold(
 					reinhardt::query::Query::select(),
 					|mut select, expr| {
 						select.expr(expr);
@@ -325,7 +357,6 @@ async fn thread_deletion_pages_more_than_one_hundred_owned_areas(
 			.bind(extra.id)
 			.bind(extra.tenant)
 			.bind(extra.home_node)
-			.bind(extra.workspace_id)
 			.bind(extra.thread_id)
 			.bind(extra.agent_id)
 			.bind(extra.owner)
@@ -347,15 +378,14 @@ async fn thread_deletion_pages_more_than_one_hundred_owned_areas(
 		.await;
 	}
 	let areas: Vec<(Uuid, i64)> = {
-		let query_bind_1 = workspace;
-		let query_bind_2 = thread_id;
-		let query_bind_3 = "alice";
+		let query_bind_1 = thread;
+		let query_bind_2 = "alice";
 		sqlx::query_as(
 			&Query::select()
 				.columns([Alias::new("id"), Alias::new("revision")])
 				.from(Alias::new("core_areas"))
 				.and_where(
-					reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("workspace_id"))).eq(
+					reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("thread_id"))).eq(
 						SimpleExpr::CustomWithExpr(
 							"(?)".to_owned(),
 							vec![Expr::value(query_bind_1.to_owned()).into()],
@@ -363,18 +393,10 @@ async fn thread_deletion_pages_more_than_one_hundred_owned_areas(
 					),
 				)
 				.and_where(
-					reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("thread_id"))).eq(
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_2.to_owned()).into()],
-						),
-					),
-				)
-				.and_where(
 					reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("owner"))).eq(
 						SimpleExpr::CustomWithExpr(
 							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
+							vec![Expr::value(query_bind_2.to_owned()).into()],
 						),
 					),
 				)
@@ -394,7 +416,7 @@ async fn thread_deletion_pages_more_than_one_hundred_owned_areas(
 		&c.app,
 		&c.token,
 		"POST",
-		&format!("/api/workspaces/{workspace}/threads/{thread_id}/delete"),
+		&format!("/api/threads/{thread}/delete"),
 		json!({"idempotency_key":Uuid::new_v4(),"files":files}),
 	)
 	.await;
@@ -409,47 +431,22 @@ async fn thread_deletion_pages_more_than_one_hundred_owned_areas(
 async fn thread_run_waiting_behind_deletion_cannot_create_an_area(
 	#[future] capability_fixture: CoreFixture,
 ) {
-	use reinhardt::query::{Alias, Expr, LockType, PostgresQueryBuilder, Query};
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 	let c = Box::pin(capability_fixture).await;
-	let workspace =
+	let thread =
 		c.f.store
 			.task(&TEST_FIXTURE, c.task)
 			.await
 			.unwrap()
-			.workspace_id;
-	let root = source(&c, workspace, "Serialize run creation with deletion").await;
-	let (status, thread) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/workspaces/{workspace}/threads"),
-		json!({"root_message_id":root}),
-	)
-	.await;
-	assert_eq!(status, 200, "{thread}");
-	let thread_id: Uuid = serde_json::from_value(thread["id"].clone()).unwrap();
+			.thread_id;
 
-	// Hold the serialization row while the delete request queues first. The
-	// later run request must wait behind it, then observe the committed tombstone.
-	let mut blocker = c.f.store.pool.fixture_driver().begin().await.unwrap();
-	let lock_thread = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("channel_threads"))
-		.and_where(
-			reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(Expr::cust("$1")),
-		)
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	let locked: Uuid = sqlx::query_scalar(&lock_thread)
-		.bind(thread_id)
-		.fetch_one(&mut *blocker)
-		.await
-		.unwrap();
-	assert_eq!(locked, thread_id);
+	// Hold the Thread row while the delete request queues first. The later
+	// run request must wait behind it, then observe the committed deletion.
+	let (blocker, blocker_pid) = hold_thread_lock(c.f.store.pool.fixture_driver(), thread).await;
 
 	let delete_app = c.app.clone();
 	let delete_token = c.token.clone();
-	let delete_path = format!("/api/workspaces/{workspace}/threads/{thread_id}/delete");
+	let delete_path = format!("/api/threads/{thread}/delete");
 	let deleting = tokio::spawn(async move {
 		request(
 			&delete_app,
@@ -460,11 +457,12 @@ async fn thread_run_waiting_behind_deletion_cannot_create_an_area(
 		)
 		.await
 	});
-	wait_for_channel_thread_lock_waiters(c.f.store.pool.fixture_driver(), 1).await;
+	let delete_pid =
+		wait_for_blocked_connection(c.f.store.pool.fixture_driver(), blocker_pid).await;
 
 	let run_app = c.app.clone();
 	let run_token = c.token.clone();
-	let run_path = format!("/api/workspaces/{workspace}/threads/{thread_id}/agents/research/runs");
+	let run_path = format!("/api/threads/{thread}/agents/research/executions");
 	let creating = tokio::spawn(async move {
 		request(
 			&run_app,
@@ -475,7 +473,7 @@ async fn thread_run_waiting_behind_deletion_cannot_create_an_area(
 		)
 		.await
 	});
-	wait_for_channel_thread_lock_waiters(c.f.store.pool.fixture_driver(), 2).await;
+	wait_for_blocked_connection(c.f.store.pool.fixture_driver(), delete_pid).await;
 	blocker.commit().await.unwrap();
 
 	let (delete_status, deleted) = deleting.await.unwrap();
@@ -488,21 +486,126 @@ async fn thread_run_waiting_behind_deletion_cannot_create_an_area(
 		.expr(Expr::cust("count(*)"))
 		.from(Alias::new("core_areas"))
 		.and_where(
-			reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("workspace_id")))
-				.eq(Expr::cust("$1")),
-		)
-		.and_where(
 			reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("thread_id")))
-				.eq(Expr::cust("$2")),
+				.eq(Expr::cust("$1")),
 		)
 		.to_string(PostgresQueryBuilder);
 	let areas: i64 = sqlx::query_scalar(&count_query)
-		.bind(workspace)
-		.bind(thread_id)
+		.bind(thread)
 		.fetch_one(c.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	assert_eq!(areas, 0, "a tombstoned thread cannot gain a new area");
+	assert_eq!(areas, 0, "a deleted thread cannot gain a new area");
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_local_worker_that_finds_a_predecessor_releases_its_lease(
+	#[future] capability_fixture: CoreFixture,
+) {
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
+		QueryStatementBuilder as _,
+	};
+
+	let c = Box::pin(capability_fixture).await;
+	let first = admit(&c).await;
+	let (status, queued) = request(
+		&c.app, &c.token, "POST",
+		&format!("/api/threads/{}/agents/research/executions", first.thread_id),
+		json!({"idempotency_key":Uuid::new_v4(),"agent_version":"1.1.0","title":"Second run","description":"Wait for the head"}),
+	).await;
+	assert_eq!(status, 200, "{queued}");
+	let second =
+		c.f.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| run.id != first.id)
+			.unwrap();
+	assert_eq!(second.thread_id, first.thread_id);
+	assert_eq!(
+		c.f.store
+			.lease_run(Uuid::new_v4(), 180)
+			.await
+			.unwrap()
+			.unwrap()
+			.id,
+		first.id
+	);
+	let pool = c.f.store.pool.fixture_driver();
+	// Let the worker claim the second Run with a view in which the predecessor
+	// is absent from the queue. Its Area read must see the committed head.
+	let set_asleep = |asleep| {
+		Query::update()
+			.table(Alias::new("core_runs"))
+			.value(Alias::new("asleep"), asleep)
+			.and_where(Expr::col("run_id").eq(Expr::value(first.id)))
+			.to_string(PostgresQueryBuilder)
+	};
+	sqlx::query(&set_asleep(true)).execute(pool).await.unwrap();
+	let area = Query::select()
+		.column(Alias::new("area_id"))
+		.from(Alias::new("core_runs"))
+		.and_where(Expr::col("run_id").eq(Expr::value(first.id)))
+		.to_owned();
+	let lock = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("core_areas"))
+		.and_where(Expr::col("id").in_subquery(area))
+		.lock(LockType::Update)
+		.to_string(PostgresQueryBuilder);
+	let mut change = pool.begin().await.unwrap();
+	sqlx::query(&lock).execute(&mut *change).await.unwrap();
+	sqlx::query(&set_asleep(false))
+		.execute(&mut *change)
+		.await
+		.unwrap();
+	let pid = Query::select()
+		.expr(Expr::cust("pg_backend_pid()"))
+		.to_string(PostgresQueryBuilder);
+	let blocker: i32 = sqlx::query_scalar(&pid)
+		.fetch_one(&mut *change)
+		.await
+		.unwrap();
+	let worker = aidash_server::harness::Harness {
+		federation: c.f.clone(),
+	};
+	let step = tokio::spawn(async move { worker.worker_once().await.unwrap() });
+	wait_for_blocked_connection(pool, blocker).await;
+	assert!(
+		c.f.store
+			.run(&TEST_FIXTURE, second.id)
+			.await
+			.unwrap()
+			.lease_owner
+			.is_some()
+	);
+	change.commit().await.unwrap();
+	assert!(step.await.unwrap());
+
+	let waiting = c.f.store.run(&TEST_FIXTURE, second.id).await.unwrap();
+	assert_eq!(waiting.phase().as_str(), "READY");
+	assert_eq!(waiting.error.as_deref(), Some("execution.queued"));
+	assert!(waiting.lease_owner.is_none());
+	assert!(waiting.recovery.retry.is_none());
+	let stints = Query::select()
+		.expr(Expr::cust("COUNT(*)"))
+		.from(Alias::new("stints"))
+		.and_where(Expr::col("run_id").eq(Expr::value(second.id)))
+		.to_string(PostgresQueryBuilder);
+	let stints: i64 = sqlx::query_scalar(&stints).fetch_one(pool).await.unwrap();
+	assert_eq!(stints, 0);
+	assert!(
+		!c.f.store
+			.task(&TEST_FIXTURE, second.task_id)
+			.await
+			.unwrap()
+			.status
+			.is_terminal()
+	);
 	c.close().await;
 }
 
@@ -510,28 +613,17 @@ async fn thread_run_waiting_behind_deletion_cannot_create_an_area(
 #[tokio::test]
 async fn thread_run_rejects_a_hundredth_queued_run(#[future] capability_fixture: CoreFixture) {
 	let c = Box::pin(capability_fixture).await;
-	let workspace =
+	let thread =
 		c.f.store
 			.task(&TEST_FIXTURE, c.task)
 			.await
 			.unwrap()
-			.workspace_id;
-	let root = source(&c, workspace, "Bound thread run queue admission").await;
-	let (status, thread) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/workspaces/{workspace}/threads"),
-		json!({"root_message_id":root}),
-	)
-	.await;
-	assert_eq!(status, 200, "{thread}");
-	let thread_id: Uuid = serde_json::from_value(thread["id"].clone()).unwrap();
+			.thread_id;
 	let (status, area) = request(
 		&c.app,
 		&c.token,
 		"POST",
-		&format!("/api/workspaces/{workspace}/threads/{thread_id}/agents/research/runs"),
+		&format!("/api/threads/{thread}/agents/research/executions"),
 		json!({"idempotency_key":Uuid::new_v4(),"agent_version":"1.1.0","title":"First run","description":"Create the area"}),
 	)
 	.await;
@@ -552,7 +644,7 @@ async fn thread_run_rejects_a_hundredth_queued_run(#[future] capability_fixture:
 		&c.app,
 		&c.token,
 		"POST",
-		&format!("/api/workspaces/{workspace}/threads/{thread_id}/agents/research/runs"),
+		&format!("/api/threads/{thread}/agents/research/executions"),
 		json!({"idempotency_key":Uuid::new_v4(),"agent_version":"1.1.0","title":"Overflow run","description":"Must not create run 101"}),
 	)
 	.await;
@@ -573,28 +665,19 @@ async fn thread_run_rejects_a_hundredth_queued_run(#[future] capability_fixture:
 
 #[rstest::rstest]
 #[tokio::test]
-async fn deleted_thread_retains_files_and_restores_only_into_a_new_authorized_thread(
+async fn deleted_thread_retains_kept_files_and_refuses_to_restore_them(
 	#[future] capability_fixture: CoreFixture,
 ) {
 	let c = Box::pin(capability_fixture).await;
-	let workspace =
+	let thread =
 		c.f.store
 			.task(&TEST_FIXTURE, c.task)
 			.await
 			.unwrap()
-			.workspace_id;
-	let root = source(&c, workspace, "This thread will be deleted").await;
-	let (status, thread) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/workspaces/{workspace}/threads"),
-		json!({"root_message_id":root}),
-	)
-	.await;
-	assert_eq!(status, 200, "{thread}");
-	let thread_id = thread["id"].as_str().unwrap();
-	let (status,area)=request(&c.app,&c.token,"POST",&format!("/api/workspaces/{workspace}/threads/{thread_id}/agents/research/runs"),json!({"idempotency_key":Uuid::new_v4(),"agent_version":"1.1.0","title":"Thread-bound work","description":"Preserve files"})).await;
+			.thread_id;
+	let marker = "This thread will be deleted";
+	source(&c, thread, marker).await;
+	let (status,area)=request(&c.app,&c.token,"POST",&format!("/api/threads/{thread}/agents/research/executions"),json!({"idempotency_key":Uuid::new_v4(),"agent_version":"1.1.0","title":"Thread-bound work","description":"Preserve files"})).await;
 	assert_eq!(status, 200, "{area}");
 	let (status, session) = request(
 		&c.app,
@@ -609,17 +692,18 @@ async fn deleted_thread_retains_files_and_restores_only_into_a_new_authorized_th
 	.await;
 	assert_eq!(status, 200, "{session}");
 	let run = session["active_run_id"].as_str().unwrap();
-	let (status,result)=request(&c.app,&c.token,"POST",&format!("/api/runs/{run}/patch"),json!({"idempotency_key":Uuid::new_v4(),"expected_revision":area["revision"],"preconditions":{"kept.txt":null},"patch":"*** Begin Patch\n*** Add File: kept.txt\n+Keep 東京 exactly\n*** End Patch"})).await;
+	let question = pending_question(&c, run.parse().unwrap(), thread).await;
+	let (status,result)=request(&c.app,&c.token,"POST",&format!("/api/executions/{run}/patch"),json!({"idempotency_key":Uuid::new_v4(),"expected_revision":area["revision"],"preconditions":{"kept.txt":null},"patch":"*** Begin Patch\n*** Add File: kept.txt\n+Keep 東京 exactly\n*** End Patch"})).await;
 	assert_eq!(status, 200, "{result}");
 	let (_, before) = request(
 		&c.app,
 		&c.token,
 		"GET",
-		&format!("/api/runs/{run}/working-area"),
+		&format!("/api/executions/{run}/working-area"),
 		Value::Null,
 	)
 	.await;
-	let path = format!("/api/workspaces/{workspace}/threads/{thread_id}/delete");
+	let path = format!("/api/threads/{thread}/delete");
 	assert_eq!(
 		request(
 			&c.app,
@@ -636,31 +720,49 @@ async fn deleted_thread_retains_files_and_restores_only_into_a_new_authorized_th
 	let input = json!({"idempotency_key":Uuid::new_v4(),"files":[{"area_id":area["id"],"expected_revision":before["revision"],"choice":"keep"}]});
 	let (status, deleted) = request(&c.app, &c.token, "POST", &path, input.clone()).await;
 	assert_eq!(status, 200, "{deleted}");
+	assert_question_closed(&c, question).await;
 	assert_eq!(
 		request(&c.app, &c.token, "POST", &path, input).await,
 		(200, deleted)
 	);
-	assert_eq!(
-		request(
-			&c.app,
-			&c.token,
-			"GET",
-			&format!("/api/workspaces/{workspace}/message-history?thread_id={thread_id}"),
-			Value::Null
-		)
-		.await
-		.0,
-		404
-	);
-	let (_, history) = request(
+	// The deleted Thread is gone for everyone, its messages with it.
+	let (status, history) = request(
 		&c.app,
 		&c.token,
 		"GET",
-		&format!("/api/workspaces/{workspace}/message-history"),
+		&format!("/api/threads/{thread}/message-history"),
 		Value::Null,
 	)
 	.await;
-	assert!(!history.to_string().contains("This thread will be deleted"));
+	assert!(matches!(status, 403 | 404), "{history}");
+	assert!(!history.to_string().contains(marker));
+	// Every other read and write of it refuses too: its snapshot, a new message, a new Task
+	// and the Runs of a Task it held (#1008).
+	for (method, path, body) in [
+		("GET", format!("/api/threads/{thread}"), Value::Null),
+		(
+			"POST",
+			format!("/api/threads/{thread}/channel-messages"),
+			json!({"content":"after deletion","idempotency_key":Uuid::new_v4()}),
+		),
+		(
+			"POST",
+			format!("/api/threads/{thread}/tasks"),
+			json!({"title":"After deletion","description":"Must be refused"}),
+		),
+		(
+			"GET",
+			format!("/api/tasks/{}/executions", c.task),
+			Value::Null,
+		),
+	] {
+		let (status, body) = request(&c.app, &c.token, method, &path, body).await;
+		assert!(
+			matches!(status, 403 | 404),
+			"{method} {path}: {status} {body}"
+		);
+	}
+	// Kept files stay in the owner's settings.
 	let (status, inventory) =
 		request(&c.app, &c.token, "GET", "/api/working-files", Value::Null).await;
 	assert_eq!(status, 200, "{inventory}");
@@ -672,21 +774,7 @@ async fn deleted_thread_retains_files_and_restores_only_into_a_new_authorized_th
 		"/api/working-areas/{}/restore",
 		area["id"].as_str().unwrap()
 	);
-	let invalid = json!({"idempotency_key":Uuid::new_v4(),"expected_revision":retained["revision"],"snapshot_id":retained["snapshot_id"],"thread_id":thread_id});
-	assert_eq!(
-		request(&c.app, &c.token, "POST", &restore, invalid).await.0,
-		404
-	);
-	let new_root = source(&c, workspace, "New authorized conversation").await;
-	let (_, new_thread) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&format!("/api/workspaces/{workspace}/threads"),
-		json!({"root_message_id":new_root}),
-	)
-	.await;
-	let input = json!({"idempotency_key":Uuid::new_v4(),"expected_revision":retained["revision"],"snapshot_id":retained["snapshot_id"],"thread_id":new_thread["id"]});
+	let input = json!({"idempotency_key":Uuid::new_v4(),"expected_revision":retained["revision"],"snapshot_id":retained["snapshot_id"]});
 	let (_, bob) = async {
 		(
 			200_u16,
@@ -706,12 +794,92 @@ async fn deleted_thread_retains_files_and_restores_only_into_a_new_authorized_th
 		.0,
 		404
 	);
-	let (status, restored) = request(&c.app, &c.token, "POST", &restore, input).await;
-	assert_eq!(status, 200, "{restored}");
-	assert_eq!(restored["manifest"], before["manifest"]);
-	assert_eq!(restored["thread_id"], new_thread["id"]);
-	assert_ne!(restored["generation"], before["generation"]);
-	assert_ne!(request(&c.app,&c.token,"POST",&format!("/api/runs/{run}/patch"),json!({"idempotency_key":Uuid::new_v4(),"expected_revision":restored["revision"],"preconditions":{"late.txt":null},"patch":"*** Begin Patch\n*** Add File: late.txt\n+late\n*** End Patch"})).await.0,200);
+	// An Area is restored only into its own Thread, which is gone.
+	let (status, refused) = request(&c.app, &c.token, "POST", &restore, input).await;
+	assert!(matches!(status, 403 | 404), "{refused}");
+	assert_ne!(request(&c.app,&c.token,"POST",&format!("/api/executions/{run}/patch"),json!({"idempotency_key":Uuid::new_v4(),"expected_revision":retained["revision"],"preconditions":{"late.txt":null},"patch":"*** Begin Patch\n*** Add File: late.txt\n+late\n*** End Patch"})).await.0,200);
+	c.close().await;
+}
+
+/// Deleting a Thread stops everyone's work in it (#1008): a Node
+/// administrator who owns nothing in the Thread deletes it, and the owner's
+/// execution there is cancelled and its Task, like every open Task of the
+/// Thread, ended.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_node_administrator_deleting_a_thread_stops_its_owners_work(
+	#[future] capability_fixture: CoreFixture,
+) {
+	// Arrange: alice's execution in her Thread; bob administers its Node.
+	let c = Box::pin(capability_fixture).await;
+	let thread =
+		c.f.store
+			.task(&TEST_FIXTURE, c.task)
+			.await
+			.unwrap()
+			.thread_id;
+	let (status, area) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/threads/{thread}/agents/research/executions"),
+		json!({"idempotency_key":Uuid::new_v4(),"agent_version":"1.1.0","title":"Live work","description":"Still running"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{area}");
+	let (status, session) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!(
+			"/api/working-areas/{}/session",
+			area["id"].as_str().unwrap()
+		),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{session}");
+	let run: Uuid = serde_json::from_value(session["active_run_id"].clone()).unwrap();
+	let task: Uuid = sqlx::query_scalar("SELECT task_id FROM task_executions WHERE id = $1")
+		.bind(run)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let mut policy = c.policy.clone();
+	policy["subjects"]["bob"] = json!({"kind": "user"});
+	common::replace_policy(&c.f.store, "acme", policy).await;
+	let bob = common::issued_credential(&c.f.store, "acme", "bob").await;
+	// Act: bob owns no Area in the Thread, so he chooses no files.
+	let (status, deleted) = request(
+		&c.app,
+		bob["token"].as_str().unwrap(),
+		"POST",
+		&format!("/api/threads/{thread}/delete"),
+		json!({"idempotency_key":Uuid::new_v4(),"files":[]}),
+	)
+	.await;
+	// Assert
+	assert_eq!(status, 200, "{deleted}");
+	let control: String = sqlx::query_scalar("SELECT control FROM task_executions WHERE id = $1")
+		.bind(run)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(control, "CANCELLED");
+	let open: Vec<(Uuid, String)> = sqlx::query_as(
+		"SELECT id, status FROM tasks WHERE thread_id = $1 AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'ABANDONED')",
+	)
+	.bind(thread)
+	.fetch_all(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!(open.is_empty(), "{open:?}");
+	let ended: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id = $1")
+		.bind(task)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(ended, "CANCELLED");
 	c.close().await;
 }
 
@@ -811,18 +979,92 @@ async fn expired_upload_releases_only_its_owned_staging_bytes(
 async fn cleanup_fault_fixture(#[future] capability_fixture: CoreFixture) -> (CoreFixture, Value) {
 	let c = Box::pin(capability_fixture).await;
 	let run = admit(&c).await;
-	let (status,result)=request(&c.app,&c.token,"POST",&format!("/api/runs/{}/patch",run.id),json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"preconditions":{"a.txt":null,"b.txt":null},"patch":"*** Begin Patch\n*** Add File: a.txt\n+first 東京\n*** Add File: b.txt\n+second\n*** End Patch"})).await;
+	let (status,result)=request(&c.app,&c.token,"POST",&format!("/api/executions/{}/patch",run.id),json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"preconditions":{"a.txt":null,"b.txt":null},"patch":"*** Begin Patch\n*** Add File: a.txt\n+first 東京\n*** Add File: b.txt\n+second\n*** End Patch"})).await;
 	assert_eq!(status, 200, "{result}");
 	let (status, area) = request(
 		&c.app,
 		&c.token,
 		"GET",
-		&format!("/api/runs/{}/working-area", run.id),
+		&format!("/api/executions/{}/working-area", run.id),
 		Value::Null,
 	)
 	.await;
 	assert_eq!(status, 200, "{area}");
 	(c, area)
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn cleanup_retries_when_blob_lock_is_held(
+	#[future] cleanup_fault_fixture: (CoreFixture, Value),
+) {
+	use reinhardt::query::{Alias, Expr, LockType, PostgresQueryBuilder, Query, SimpleExpr};
+	let (c, area) = Box::pin(cleanup_fault_fixture).await;
+	let id = area["id"].as_str().unwrap();
+	let digest = area["manifest"][1]["digest"].as_str().unwrap();
+	let owned = blob_path(&c, digest);
+	let backup = c.root.join("lock-test-backup");
+	let (status, confirmation) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/working-areas/{id}/deletion-confirmation"),
+		json!({"expected_revision":area["revision"]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{confirmation}");
+	let (status, deletion) = request(&c.app, &c.token, "POST", &format!("/api/working-areas/{id}/cleanup"), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":area["revision"],"choice":"irreversible","confirmation_id":confirmation["confirmation_id"]})).await;
+	assert_eq!(status, 200, "{deletion}");
+	tokio::fs::rename(&owned, &backup).await.unwrap();
+	tokio::fs::create_dir(&owned).await.unwrap();
+	let path = format!(
+		"/api/file-cleanups/{}/reconcile",
+		deletion["operation_id"].as_str().unwrap()
+	);
+	// Stage reference removal and commit it before forcing the lock collision.
+	let (status, result) = request(&c.app, &c.token, "POST", &path, json!({})).await;
+	assert!(
+		status >= 400,
+		"directory must prevent reclamation: {result}"
+	);
+	let mut lock = c.f.store.pool.fixture_driver().begin().await.unwrap();
+	let query = Query::select()
+		.expr(SimpleExpr::CustomWithExpr(
+			"pg_advisory_xact_lock(hashtextextended(?, 0))".into(),
+			vec![Expr::value(format!("core-blob:acme:{digest}")).into()],
+		))
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&query).execute(&mut *lock).await.unwrap();
+	let (status, result) = request(&c.app, &c.token, "POST", &path, json!({})).await;
+	assert_eq!(status, 200, "{result}");
+	assert!(owned.is_dir());
+	assert_eq!(
+		result["state"], "deleting",
+		"locked blob must remain pending while its bytes exist"
+	);
+	lock.rollback().await.unwrap();
+	// A row skipped by FOR UPDATE is also busy, not a missing blob.
+	let mut row_lock = c.f.store.pool.fixture_driver().begin().await.unwrap();
+	let query = Query::select()
+		.column(Alias::new("size"))
+		.from(Alias::new("core_blobs"))
+		.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+		.and_where(Expr::col(Alias::new("digest")).eq(digest))
+		.lock(LockType::Update)
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&query).fetch_one(&mut *row_lock).await.unwrap();
+	let (status, result) = request(&c.app, &c.token, "POST", &path, json!({})).await;
+	assert_eq!(status, 200, "{result}");
+	assert_eq!(result["state"], "deleting");
+	assert!(owned.is_dir());
+	row_lock.rollback().await.unwrap();
+	tokio::fs::remove_dir(&owned).await.unwrap();
+	tokio::fs::rename(&backup, &owned).await.unwrap();
+	let (status, result) = request(&c.app, &c.token, "POST", &path, json!({})).await;
+	assert_eq!(status, 200, "{result}");
+	assert_eq!(result["state"], "deleted");
+	assert!(!owned.exists());
+	c.close().await;
 }
 
 #[rstest::rstest]
@@ -861,16 +1103,25 @@ async fn failed_snapshot_preserves_active_files_and_interrupted_delete_is_reconc
 	let (status,deletion)=request(&c.app,&c.token,"POST",&format!("/api/working-areas/{id}/cleanup"),json!({"idempotency_key":Uuid::new_v4(),"expected_revision":area["revision"],"choice":"irreversible","confirmation_id":confirmation["confirmation_id"]})).await;
 	assert_eq!(status, 200, "{deletion}");
 	assert_eq!(deletion["state"], "deleting");
-	// Deterministic storage failure while deleting an owned object, after the
-	// durable intent fenced every writer. No unrelated path is modified.
+	// Deterministic cleanup failure after the durable intent fenced every
+	// writer: the trigger below makes the reference removal fail inside the
+	// worker's erasure, so it is a database failure, not a storage one. The
+	// directory at the blob path only makes any byte deletion that does run
+	// fail too. No unrelated path is modified.
 	tokio::fs::rename(&owned, &backup).await.unwrap();
 	tokio::fs::create_dir(&owned).await.unwrap();
 	// SeaQuery cannot express PostgreSQL trigger/function DDL. This fixture-only
-	// barrier pauses the real worker while reporting its storage failure, so
+	// barrier pauses the real worker while reporting the failed erasure, so
 	// status polling deterministically overlaps the failure transaction.
 	let barrier_key = Uuid::new_v4().as_u128() as i64;
 	// Only the table owner can add a trigger; the server role holds DML.
 	let owner = common::owner_pool(c.f.store.pool.fixture_driver()).await;
+	// Keep reference removal from committing until failure reporting is observed.
+	// This leaves no unreferenced blob for the concurrent reclamation loop.
+	sqlx::query("CREATE FUNCTION fail_cleanup_erasure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'controlled cleanup failure'; END; $$")
+		.execute(&owner).await.unwrap();
+	sqlx::query("CREATE TRIGGER fail_cleanup_erasure BEFORE DELETE ON core_objects FOR EACH ROW EXECUTE FUNCTION fail_cleanup_erasure()")
+		.execute(&owner).await.unwrap();
 	sqlx::query(&format!("CREATE FUNCTION pause_cleanup_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock({barrier_key}); RETURN NEW; END; $$"))
 		.execute(&owner).await.unwrap();
 	sqlx::query("CREATE TRIGGER pause_cleanup_failure BEFORE UPDATE OF state ON core_records FOR EACH ROW WHEN (NEW.state = 'cleanup_failed') EXECUTE FUNCTION pause_cleanup_failure()")
@@ -928,6 +1179,10 @@ async fn failed_snapshot_preserves_active_files_and_interrupted_delete_is_reconc
 	);
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
+	sqlx::query("DROP TRIGGER fail_cleanup_erasure ON core_objects")
+		.execute(&owner)
+		.await
+		.unwrap();
 	let (status, inventory) =
 		request(&c.app, &c.token, "GET", "/api/working-files", Value::Null).await;
 	assert_eq!(status, 200, "{inventory}");
@@ -975,14 +1230,16 @@ async fn cleanup_status_does_not_block_the_worker_while_waiting_for_its_area(
 		&c.app,
 		&c.token,
 		"GET",
-		&format!("/api/runs/{}/working-area", run.id),
+		&format!("/api/executions/{}/working-area", run.id),
 		Value::Null,
 	)
 	.await;
 	assert_eq!(status, 200, "{area}");
 	let area_id: Uuid = serde_json::from_value(area["id"].clone()).unwrap();
+	let question = pending_question(&c, run.id, run.thread_id).await;
 	let (status, cleanup) = request(&c.app, &c.token, "POST", &format!("/api/working-areas/{area_id}/cleanup"), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":area["revision"],"choice":"recoverable"})).await;
 	assert_eq!(status, 200, "{cleanup}");
+	assert_question_closed(&c, question).await;
 	let operation_id: Uuid = serde_json::from_value(cleanup["operation_id"].clone()).unwrap();
 	// Pause a worker transaction after it has locked the area, before its record.
 	let mut worker = c.f.store.pool.fixture_driver().begin().await.unwrap();

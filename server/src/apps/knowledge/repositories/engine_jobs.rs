@@ -14,6 +14,7 @@ use uuid::Uuid;
 mod completion;
 mod consolidation;
 mod discovery;
+pub(crate) mod offloads;
 
 const MAINTENANCE: TenancyScope =
 	TenancyScope::Deployment(DeploymentScopeReason::SemanticMaintenance);
@@ -28,6 +29,14 @@ pub(crate) enum Input {
 		run: Uuid,
 		revision: i64,
 	},
+	OffloadedRange {
+		run: Uuid,
+		from: u64,
+		through: u64,
+		/// Which `learning::offload_parts` part of the range this job extracts.
+		#[serde(default, skip_serializing_if = "is_first_part")]
+		part: usize,
+	},
 	Observation {
 		source: Evidence,
 		origin_run: Option<Uuid>,
@@ -39,10 +48,13 @@ pub(crate) enum Input {
 		origin_run: Option<Uuid>,
 	},
 }
+fn is_first_part(part: &usize) -> bool {
+	*part == 0
+}
 impl Input {
 	fn origin_run(&self) -> Option<Uuid> {
 		match self {
-			Self::Learn { run, .. } => Some(*run),
+			Self::Learn { run, .. } | Self::OffloadedRange { run, .. } => Some(*run),
 			Self::Observation { origin_run, .. } | Self::MentalModel { origin_run, .. } => {
 				*origin_run
 			}
@@ -50,7 +62,7 @@ impl Input {
 	}
 	fn kind(&self) -> &'static str {
 		match self {
-			Self::Learn { .. } => "learn",
+			Self::Learn { .. } | Self::OffloadedRange { .. } => "learn",
 			Self::Observation { .. } => "observation",
 			Self::MentalModel { .. } => "mental_model",
 		}
@@ -306,7 +318,7 @@ async fn schedule_run(store: &Store, run_id: Uuid) -> Result<Option<Uuid>> {
 	let run: aidash_domain::Run = crate::database::query_as(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
-			.from(Alias::new("runs"))
+			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(run_id)))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -316,12 +328,14 @@ async fn schedule_run(store: &Store, run_id: Uuid) -> Result<Option<Uuid>> {
 		crate::authorization::execution::access_for_run(store, &run.metadata(), true).await;
 	let mut lease = match access {
 		Ok(Some(access)) => Lease::Scoped(Box::new(access)),
-		Ok(None) => Lease::within(store, &store.workspace_tenancy(run.workspace_id).await?).await?,
-		Err(Error::Forbidden | Error::Conflict(_)) => return Ok(None),
+		Ok(None) => Lease::within(store, &store.thread_tenancy(run.thread_id).await?).await?,
+		Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
+			return Ok(None);
+		}
 		Err(e) => return Err(e),
 	};
 	let result = async {
-		repository::lock_workspace(&mut lease, run.workspace_id, true).await?;
+		repository::lock_thread(&mut lease, run.thread_id, true).await?;
 		let binding = super::bindings::load(&mut **lease.tx(), &run.metadata())
 			.await?
 			.ok_or(Error::Forbidden)?;
@@ -419,7 +433,7 @@ async fn process(store: &Store, id: Uuid) -> Result<bool> {
 	let bank = Bank {
 		home: bank_row.try_get("home")?,
 		tenant: bank_row.try_get("tenant")?,
-		workspace: bank_row.try_get("workspace_id")?,
+		thread: bank_row.try_get("thread_id")?,
 		participant: bank_row.try_get("participant_id")?,
 	};
 	let entry = crate::apps::registry::models::Definition::read_of(
@@ -470,9 +484,6 @@ async fn process(store: &Store, id: Uuid) -> Result<bool> {
 	.execute(&mut *claim_tx)
 	.await?;
 	claim_tx.commit().await?;
-	// Past this point another worker may claim the job again.
-	let claim_expires =
-		tokio::time::Instant::now() + std::time::Duration::from_secs(timeout.unsigned_abs());
 	let outcome = execute(
 		store,
 		&bank,
@@ -484,16 +495,18 @@ async fn process(store: &Store, id: Uuid) -> Result<bool> {
 	)
 	.await;
 	let (state, error, consumed) = settled(&outcome, attempts + 1 >= limit);
+	let detail = outcome.as_ref().err().map(error_detail);
 	// Only this write restores an attempt the outcome did not use, and a crash leaves
 	// the attempt counted. Waiting out a database outage here keeps the claim's
 	// attempt from being spent on it (#728).
-	settle_while_claimed(claim_expires, || async move {
+	settle_while_claimed(|| async {
 		let mut tx = store.pool.begin(&MAINTENANCE).await?;
 		native::query(
 			&Query::update()
 				.table(Alias::new("memory_engine_jobs"))
 				.value(Alias::new("state"), state)
 				.value(Alias::new("last_error"), error)
+				.value(Alias::new("last_error_detail"), detail.clone())
 				.value(
 					Alias::new("attempts"),
 					(attempts + usize::from(consumed)) as i32,
@@ -517,13 +530,10 @@ async fn process(store: &Store, id: Uuid) -> Result<bool> {
 }
 
 /// Run a settlement write again for as long as the database is temporarily
-/// unavailable and the job's claim has not expired. The write is fenced by the
-/// claim and the `running` state, so repeating one that already committed
-/// changes nothing. Any other error, or the last one at expiry, is returned.
-async fn settle_while_claimed<Write, Fut>(
-	claim_expires: tokio::time::Instant,
-	mut write: Write,
-) -> Result<()>
+/// unavailable, even past expiry. The claim and `running` state fence the write;
+/// a re-claim immediately after recovery can still win the race and spend an attempt.
+/// Repeating a committed write changes nothing. Other errors are returned.
+async fn settle_while_claimed<Write, Fut>(mut write: Write) -> Result<()>
 where
 	Write: FnMut() -> Fut,
 	Fut: std::future::Future<Output = Result<()>>,
@@ -534,13 +544,32 @@ where
 			Ok(()) => return Ok(()),
 			Err(error) => error,
 		};
-		if !error.is_transient_database() || tokio::time::Instant::now() >= claim_expires {
+		if !error.is_transient_database() {
 			return Err(error);
 		}
 		tracing::warn!(%error, "engine job settlement waits for the database");
 		tokio::time::sleep(wait).await;
 		wait = (wait * 2).min(std::time::Duration::from_secs(5));
 	}
+}
+
+/// The most bytes of an error's text a job keeps in `last_error_detail`.
+const ERROR_DETAIL_BYTES: usize = 512;
+
+/// The text of the error that ended an attempt, cut on a character boundary to
+/// at most [`ERROR_DETAIL_BYTES`]. `last_error` keeps only a fixed code, which
+/// cannot tell, for example, which extraction rule refused a model's answer
+/// (#1163).
+fn error_detail(error: &Error) -> String {
+	let mut text = error.to_string();
+	if text.len() > ERROR_DETAIL_BYTES {
+		let mut end = ERROR_DETAIL_BYTES;
+		while !text.is_char_boundary(end) {
+			end -= 1;
+		}
+		text.truncate(end);
+	}
+	text
 }
 
 /// The job state and error an execution outcome leaves, and whether it used up
@@ -557,6 +586,9 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 		Err(Error::RemoteSemantic(crate::semantic::remote::Failure::Pending)) => {
 			("pending", Some("model_call_pending"), false)
 		}
+		// A Budget at its Hard Limit refused the model call before it was
+		// sent (#1012): the job waits for the Budget without using an attempt.
+		Err(Error::BudgetExhausted { .. }) => ("pending", Some("budget_exhausted"), false),
 		Err(Error::Forbidden | Error::Conflict(_)) => {
 			("blocked", Some("authority_or_source_changed"), true)
 		}
@@ -568,6 +600,11 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 				| crate::semantic::remote::Failure::DurableMemoryBudget,
 			),
 		) => ("failed", Some("invalid_or_exhausted_work"), true),
+		// The embedding model cannot meet the Tenant's Data Protection Level:
+		// no retry helps until the model is switched or the level lowered (#963).
+		Err(Error::RemoteSemantic(crate::semantic::remote::Failure::DataProtection)) => {
+			("failed", Some("data_protection"), true)
+		}
 		// The database, not the engine, stopped this attempt (#728).
 		Err(error) if error.is_transient_database() => {
 			("pending", Some("database_unavailable"), false)
@@ -589,9 +626,9 @@ async fn execute(
 	input: &Input,
 	authority: serde_json::Value,
 ) -> Result<()> {
-	let mut lease = Lease::restore(store, authority, bank.workspace).await?;
+	let mut lease = Lease::restore(store, authority, bank.thread).await?;
 	let result = async {
-		repository::lock_workspace(&mut lease, bank.workspace, true).await?;
+		repository::lock_thread(&mut lease, bank.thread, true).await?;
 		// Hold the exact claim through admission, so an expired worker cannot publish.
 		let active = native::query(
 			&Query::select()
@@ -626,7 +663,7 @@ async fn execute(
 			let record: aidash_domain::Run = crate::database::query_as(
 				&Query::select()
 					.column(ColumnRef::Asterisk)
-					.from(Alias::new("runs"))
+					.from(Alias::new("task_executions"))
 					.and_where(Expr::col("id").eq(Expr::value(run)))
 					.to_string(PostgresQueryBuilder),
 			)
@@ -672,8 +709,42 @@ async fn execute(
 			lease: &mut lease,
 			models: &models,
 			delivered: &mut Vec::new(),
+			start_keyword_scores: None,
 		};
+		// Extracted facts the host could not admit; only Run learning extracts.
+		let mut dropped = 0_usize;
 		match input {
+			Input::OffloadedRange {
+				run,
+				from,
+				through,
+				part,
+			} => {
+				if provider.id != aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+					|| provider.version
+						!= aidash_domain::registry::bindings::memory_defaults::VERSION
+					|| !policy.learn_from_runs
+				{
+					return Err(Error::Forbidden);
+				}
+				let proof = Evidence::JournalRange {
+					run_id: *run,
+					from_seq: *from,
+					through_seq: *through,
+				};
+				let text =
+					super::learning::offloaded_range(scope.lease, bank, &proof, &policy.bounds)
+						.await?;
+				let parts = super::learning::offload_parts(&text, &proof, &policy.bounds)?;
+				// The Journal range is immutable, so its split is the one enqueued.
+				let text = parts
+					.get(*part)
+					.ok_or_else(|| Error::Conflict("offloaded range part changed".into()))?;
+				dropped = engine
+					.learn(&mut scope, bank, &proof, text, std::slice::from_ref(&proof))
+					.await?
+					.dropped;
+			}
 			Input::Learn { run, revision } => {
 				if !policy.learn_from_runs {
 					return Err(Error::Forbidden);
@@ -681,7 +752,7 @@ async fn execute(
 				let record: aidash_domain::Run = crate::database::query_as(
 					&Query::select()
 						.column(ColumnRef::Asterisk)
-						.from(Alias::new("runs"))
+						.from(Alias::new("task_executions"))
 						.and_where(Expr::col("id").eq(Expr::value(*run)))
 						.lock(LockType::Share)
 						.to_string(PostgresQueryBuilder),
@@ -689,7 +760,7 @@ async fn execute(
 				.fetch_one(&mut **scope.lease.tx())
 				.await?;
 				if !record.is_local(store.deployment.as_str())
-					|| record.workspace_id != bank.workspace
+					|| record.thread_id != bank.thread
 					|| record.revision != *revision
 					|| !matches!(
 						record.state,
@@ -707,9 +778,10 @@ async fn execute(
 				};
 				let (text, evidence) =
 					super::learning::input(scope.lease, bank, &proof, &policy.bounds).await?;
-				engine
+				dropped = engine
 					.learn(&mut scope, bank, &proof, &text, &evidence)
-					.await?;
+					.await?
+					.dropped;
 			}
 			Input::Observation { source, .. } => {
 				if !policy.maintain_observations {
@@ -870,6 +942,12 @@ async fn execute(
 			&Query::update()
 				.table(Alias::new("memory_engine_jobs"))
 				.value(Alias::new("state"), "complete")
+				.value(Alias::new("last_error"), None::<String>)
+				.value(Alias::new("last_error_detail"), None::<String>)
+				.value(
+					Alias::new("dropped_facts"),
+					i32::try_from(dropped).unwrap_or(i32::MAX),
+				)
 				.value(Alias::new("updated_at"), Utc::now())
 				.and_where(Expr::col("id").eq(Expr::value(id)))
 				.and_where(Expr::col("claim").eq(Expr::value(claim)))

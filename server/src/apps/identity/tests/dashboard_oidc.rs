@@ -4,7 +4,7 @@ use common::upstream_fixtures;
 use futures_util::FutureExt;
 use http::Method;
 use upstream_fixtures::reply;
-#[path = "../../execution/tests/support/legacy.rs"]
+#[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 
 use aidash_server::{
@@ -791,21 +791,16 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 	assert_eq!(status, 200, "{grant}");
 	assert_eq!(grant["revision"], 1);
 	let acme = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let workspace = federation
+	let thread = federation
 		.store
-		.create_workspace(
-			&acme,
-			"alice",
-			"Browser management",
-			"Pause and cancel an admitted run",
-		)
+		.create_thread(&acme, "alice", "Browser management")
 		.await
 		.unwrap();
 	let task = federation
 		.store
 		.create_task(
 			&acme,
-			workspace.id,
+			thread.id,
 			&aidash_server::domain::NewTask {
 				title: "Managed run".into(),
 				description: "Browser Deployment Administrator control".into(),
@@ -824,7 +819,7 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 		(
 			"model",
 			"fixture-model",
-			json!({"provider":"openrouter","model_id":"browser-fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"browser-fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"agent",
@@ -839,7 +834,7 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 			.unwrap());
 	}
 	let run = common::local_run(&federation.store, &acme, &task, &agent.unwrap()).await;
-	let run_management = format!("/api/runs/{}/management", run.id);
+	let run_management = format!("/api/executions/{}/management", run.id);
 	assert_eq!(
 		call(
 			&app,
@@ -871,7 +866,7 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 			call(
 				&app,
 				"POST",
-				&format!("/api/runs/{}/control", run.id),
+				&format!("/api/executions/{}/control", run.id),
 				true,
 				true,
 				Some("deployment_administrator"),
@@ -942,10 +937,10 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 		"/api/transactions",
 		"/api/generation/acme/policies/research",
 		"/api/generation/acme/requests/00000000-0000-0000-0000-000000000001/control",
-		"/api/workspaces/00000000-0000-0000-0000-000000000001/semantic/index",
-		"/api/workspaces/00000000-0000-0000-0000-000000000001/semantic/search",
-		"/api/workspaces/00000000-0000-0000-0000-000000000001/semantic/entries",
-		"/api/workspaces/00000000-0000-0000-0000-000000000001/semantic/entries/00000000-0000-0000-0000-000000000002/reindex",
+		"/api/threads/00000000-0000-0000-0000-000000000001/semantic/index",
+		"/api/threads/00000000-0000-0000-0000-000000000001/semantic/search",
+		"/api/threads/00000000-0000-0000-0000-000000000001/semantic/entries",
+		"/api/threads/00000000-0000-0000-0000-000000000001/semantic/entries/00000000-0000-0000-0000-000000000002/reindex",
 		"/api/workbench/drafts",
 		"/api/workbench/versions/legacy-agent/1.0.0/permissions",
 	] {
@@ -968,7 +963,7 @@ async fn unmapped_identity_stays_denied_until_deployment_administrator_approves_
 		call(
 			&app,
 			"DELETE",
-			"/api/workspaces/00000000-0000-0000-0000-000000000001/semantic/entries/00000000-0000-0000-0000-000000000002",
+			"/api/threads/00000000-0000-0000-0000-000000000001/semantic/entries/00000000-0000-0000-0000-000000000002",
 			true,
 			true,
 			Some("deployment_administrator"),
@@ -1823,23 +1818,23 @@ async fn google_session_provisions_private_access_without_registration(
 	assert_eq!(status, 200, "{still_pending}");
 	assert_eq!(still_pending["id"], pending["id"]);
 	assert_eq!(still_pending["status"], "pending");
-	let (status, own_workspace) = call(
+	let (status, own_thread) = call(
 		&fixture.app,
 		"POST",
-		"/api/workspaces",
+		"/api/threads",
 		true,
 		true,
 		Some(&context),
 		false,
-		json!({"title":"Personal work","goal":"Use the private tenant"}),
+		json!({"title":"Personal work"}),
 	)
 	.await;
-	assert_eq!(status, 200, "{own_workspace}");
+	assert_eq!(status, 200, "{own_thread}");
 	assert_eq!(
 		call(
 			&fixture.app,
 			"GET",
-			&format!("/api/workspaces/{}", own_workspace["id"].as_str().unwrap()),
+			&format!("/api/threads/{}", own_thread["id"].as_str().unwrap()),
 			true,
 			false,
 			Some(&context),
@@ -1871,26 +1866,23 @@ async fn google_session_provisions_private_access_without_registration(
 		shared["tenant"].as_str().unwrap(),
 		shared["id"].as_str().unwrap()
 	);
-	let (status, shared_workspace) = call(
+	let (status, shared_thread) = call(
 		&fixture.app,
 		"POST",
-		"/api/workspaces",
+		"/api/threads",
 		true,
 		true,
 		Some(&shared_context),
 		false,
-		json!({"title":"Shared work","goal":"Keep shared data separate"}),
+		json!({"title":"Shared work"}),
 	)
 	.await;
-	assert_eq!(status, 200, "{shared_workspace}");
+	assert_eq!(status, 200, "{shared_thread}");
 	assert_eq!(
 		call(
 			&fixture.app,
 			"GET",
-			&format!(
-				"/api/workspaces/{}",
-				shared_workspace["id"].as_str().unwrap()
-			),
+			&format!("/api/threads/{}", shared_thread["id"].as_str().unwrap()),
 			true,
 			false,
 			Some(&context),
@@ -2341,7 +2333,7 @@ async fn tenant_administration_works_without_a_tenant_binding(
 ) {
 	// Arrange: a Deployment Administrator seeds an unbound Tenant with an administrator and a
 	// member. Google sign-in has no Tenant Bindings at all.
-	let actions = aidash_domain::identity::tenant_administration::ACTIONS;
+	let actions = aidash_domain::identity::tenant_administration::ACTIONS.to_vec();
 	let policy: PolicyBundle = serde_json::from_value(json!({
 		"tenant": "acme",
 		"roles": {"admin": {}, "member": {}},
@@ -2424,6 +2416,37 @@ async fn tenant_administration_works_without_a_tenant_binding(
 		}
 	};
 
+	// One logical Model Call retried once, with usage reported for both attempts.
+	let pool = fixture.federation.store.pool.fixture_driver();
+	let call_id = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO model_calls
+		 (id, tenant, node, purpose, model_id, model_version, request_digest, started_at)
+		 VALUES ($1, 'acme', $2, 'workbench_test', 'fixture', '1', $3, now())",
+	)
+	.bind(call_id)
+	.bind(aidash_domain::nodes::NodeName::derived("acme").to_string())
+	.bind(format!("sha256:{}", "0".repeat(64)))
+	.execute(pool)
+	.await
+	.unwrap();
+	for tokens in [12_i64, 20] {
+		sqlx::query(
+			"INSERT INTO inference_usage
+			 (attempt_id, tenant, lease_token, response_epoch, model_id, model_version,
+			  projection_version, harness_contract, estimator, estimator_version, estimated_tokens,
+			  estimate_confidence, purpose, outcome, completed_at, model_call_id, input_tokens)
+			 VALUES ($1, 'acme', $1, 0, 'fixture', '1', 3, 1, 'bytes', 1, 32,
+			  'conservative', 'auxiliary', 'completed', now(), $2, $3)",
+		)
+		.bind(Uuid::new_v4())
+		.bind(call_id)
+		.bind(tokens)
+		.execute(pool)
+		.await
+		.unwrap();
+	}
+
 	// Act and assert: the administrator holds every administration action.
 	let (status, overview) = call(
 		"alice-session",
@@ -2437,10 +2460,14 @@ async fn tenant_administration_works_without_a_tenant_binding(
 	expected.push(aidash_domain::identity::tenancy::TENANT_DELETE);
 	assert_eq!(overview["actions"], json!(expected));
 	assert_eq!(overview["assignable_groups"], json!(["members"]));
+	assert_eq!(
+		overview["model_call_usage"],
+		json!([{"purpose":"workbench_test","calls":1,"input_tokens":32,
+			"output_tokens":null,"cost_nanocredits":null}])
+	);
 	// A blocked report keeps its policy fence without monopolizing the global
 	// audit cursor. DDL holds the table lock until rollback, making this
 	// independent of report speed or machine load.
-	let pool = fixture.federation.store.pool.fixture_driver();
 	let owner = common::owner_pool(pool).await;
 	let mut blocker = owner.begin().await.unwrap();
 	let ddl = Query::alter_table()
@@ -2555,6 +2582,7 @@ async fn tenant_administration_works_without_a_tenant_binding(
 	.await;
 	assert_eq!(status, 200, "{member_overview}");
 	assert_eq!(member_overview["actions"], json!([]));
+	assert!(member_overview.get("model_call_usage").is_none());
 	let denial = Query::select()
 		.expr(Expr::cust("count(*)"))
 		.from(Alias::new("authorization_decisions"))

@@ -5,7 +5,7 @@
 //! The billing core on PostgreSQL: meters, Billing Accounts, Tiers, the rules
 //! for who may exist on Cloud, Run admission and the usage report.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../../server/src/apps/execution/tests/support/legacy.rs"]
+#[path = "../../../server/src/apps/execution/tests/support/fixtures.rs"]
 mod common;
 #[path = "billing/real_allocation.rs"]
 mod real_allocation;
@@ -376,10 +376,7 @@ impl Cloud {
 		let f = &self.federation;
 		let scope = TenancyScope::tenant(tenant).unwrap();
 		let name = aidash_domain::tenancy::TenantName::new(tenant).unwrap();
-		let workspace = f
-			.store
-			.create_workspace(&scope, "owner", "Work", "Admission")
-			.await?;
+		let workspace = f.store.create_thread(&scope, "owner", "Work").await?;
 		let task = f
 			.store
 			.create_task(
@@ -404,7 +401,7 @@ impl Cloud {
 			(
 				"model",
 				model.clone(),
-				json!({"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+				json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 			),
 			(
 				"agent",
@@ -636,64 +633,31 @@ async fn stored_bytes_are_sampled_daily_through_physical_purge_except_for_delete
 	.execute(d.federation.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	// A page image is stored bytes too. It belongs to a Research fragment of a
-	// Run, so the Run comes from a real claim and the source, snapshot and
-	// fragment rows are the ones its foreign keys require. A Team Tenant with
-	// no paid Subscription refuses a Run, so the creator's personal Tenant
-	// runs on the Free Tier.
+	// An attachment stored inline is stored bytes too. It belongs to a
+	// Workspace, which queuing a Run creates. A Team Tenant with no paid
+	// Subscription refuses a Run, so the creator's personal Tenant runs on the
+	// Free Tier.
 	d.make_personal(&kept).await;
 	d.queue_run(&kept).await.unwrap();
 	let pool = d.federation.store.pool.fixture_driver();
-	let run: Uuid = sqlx::query_scalar("SELECT id FROM runs WHERE tenant = $1")
-		.bind(&kept)
-		.fetch_one(pool)
-		.await
-		.unwrap();
-	let (source, snapshot, fragment) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-	let digest = format!("sha256:{}", "0".repeat(64));
-	let mut seed = pool.begin().await.unwrap();
+	let workspace: Uuid =
+		sqlx::query_scalar("SELECT thread_id FROM task_executions WHERE tenant = $1")
+			.bind(&kept)
+			.fetch_one(pool)
+			.await
+			.unwrap();
 	sqlx::query(
-		"INSERT INTO research_sources (id, tenant, run_id, url, title) VALUES ($1, $2, $3, 'https://example.com/report.pdf', 'Report')",
+		"INSERT INTO channel_attachments (id, tenant, thread_id, uploaded_by, idempotency_key, filename, media_type, sha256, size_bytes, content) VALUES ($1, $2, $3, 'alice', $4, 'report.pdf', 'application/pdf', $5, 4000, $6)",
 	)
-	.bind(source)
+	.bind(Uuid::new_v4())
 	.bind(&kept)
-	.bind(run)
-	.execute(&mut *seed)
-	.await
-	.unwrap();
-	sqlx::query(
-		"INSERT INTO research_snapshots (id, tenant, run_id, source_id, requested_url, url, title, media_type, fetched_at, raw_digest, text_digest, completeness, lines, text_bytes) VALUES ($1, $2, $3, $4, 'https://example.com/report.pdf', 'https://example.com/report.pdf', 'Report', 'application/pdf', clock_timestamp(), $5, $5, 'complete', '[]'::jsonb, 0)",
-	)
-	.bind(snapshot)
-	.bind(&kept)
-	.bind(run)
-	.bind(source)
-	.bind(&digest)
-	.execute(&mut *seed)
-	.await
-	.unwrap();
-	sqlx::query(
-		"INSERT INTO research_fragments (id, tenant, run_id, snapshot_id, text, line_start, line_end, pages, image_page, image_media_type, image_width, image_height, image_digest) VALUES ($1, $2, $3, $4, '', 0, 0, '[1]'::jsonb, 1, 'image/png', 1, 1, $5)",
-	)
-	.bind(fragment)
-	.bind(&kept)
-	.bind(run)
-	.bind(snapshot)
-	.bind(&digest)
-	.execute(&mut *seed)
-	.await
-	.unwrap();
-	sqlx::query(
-		"INSERT INTO research_page_images (fragment_id, tenant, run_id, bytes, created_at) VALUES ($1, $2, $3, $4, clock_timestamp())",
-	)
-	.bind(fragment)
-	.bind(&kept)
-	.bind(run)
+	.bind(workspace)
+	.bind(Uuid::new_v4())
+	.bind("0".repeat(64))
 	.bind(vec![0_u8; 4000])
-	.execute(&mut *seed)
+	.execute(pool)
 	.await
 	.unwrap();
-	seed.commit().await.unwrap();
 	let now = Utc::now() - Duration::days(3);
 	// The sampler includes bootstrap/Personal Tenants as well as the two named
 	// fixtures. Their birth must also precede this simulated historical pass.
@@ -788,9 +752,9 @@ async fn stored_bytes_are_sampled_daily_through_physical_purge_except_for_delete
 
 	// Once the last physical file is purged, a later daily sample replaces the
 	// nonzero latest usage with an explicit zero for the still-active Tenant.
-	// Source deletion cascades through snapshots, fragments and page images,
-	// leaving no source row from which the sampler could infer this Tenant.
-	sqlx::query("DELETE FROM research_sources WHERE tenant = $1")
+	// Deleting the attachment leaves no row from which the sampler could
+	// infer this Tenant.
+	sqlx::query("DELETE FROM channel_attachments WHERE tenant = $1")
 		.bind(&kept)
 		.execute(pool)
 		.await
@@ -1806,9 +1770,9 @@ async fn coverage_moves_share_one_half_open_boundary(
 			.call(
 				person,
 				"POST",
-				"/api/workspaces",
+				"/api/threads",
 				Some(context),
-				json!({"title":"Retained usage", "goal":"Node purge composition", "node":node}),
+				json!({"title":"Retained usage", "node":node}),
 			)
 			.await;
 		assert_eq!(status, 200, "{workspace}");
@@ -1817,8 +1781,8 @@ async fn coverage_moves_share_one_half_open_boundary(
 		let file = Uuid::new_v4();
 		let pool = d.federation.store.pool.fixture_driver();
 		let address = format!("{}/{node}", d.federation.store.deployment);
-		sqlx::query("INSERT INTO core_areas (id,tenant,home_node,agent_id,owner,workspace_id,thread_id) VALUES ($1,$2,$3,'fixture-agent','owner',$4,$5)")
-			.bind(area).bind(tenant).bind(address).bind(workspace).bind(Uuid::new_v4())
+		sqlx::query("INSERT INTO core_areas (id,tenant,home_node,agent_id,owner,thread_id) VALUES ($1,$2,$3,'fixture-agent','owner',$4)")
+			.bind(area).bind(tenant).bind(address).bind(workspace)
 			.execute(pool).await.unwrap();
 		sqlx::query(
 			"INSERT INTO core_manifest_revisions (tenant,area_id,revision,manifest) VALUES ($1,$2,1,'[]')",
@@ -2240,7 +2204,7 @@ async fn coverage_moves_share_one_half_open_boundary(
 	assert!(!target.path.exists());
 	assert_eq!(tokio::fs::read(&sibling.path).await.unwrap(), b"keep-data");
 	let remaining: (i64, i64, i64, i64) = sqlx::query_as(
-		"SELECT (SELECT count(*) FROM workspaces WHERE id=$1), (SELECT count(*) FROM core_objects WHERE id=$2), (SELECT count(*) FROM workspaces WHERE id=$3), (SELECT count(*) FROM core_objects WHERE id=$4)",
+		"SELECT (SELECT count(*) FROM threads WHERE id=$1), (SELECT count(*) FROM core_objects WHERE id=$2), (SELECT count(*) FROM threads WHERE id=$3), (SELECT count(*) FROM core_objects WHERE id=$4)",
 	)
 	.bind(target.workspace).bind(target.file).bind(sibling.workspace).bind(sibling.file)
 	.fetch_one(d.federation.store.pool.fixture_driver()).await.unwrap();
@@ -2350,13 +2314,13 @@ async fn coverage_moves_share_one_half_open_boundary(
 		.call(
 			&alice,
 			"GET",
-			&format!("/api/workspaces/{}", sibling.workspace),
+			&format!("/api/threads/{}", sibling.workspace),
 			Some(&context),
 			Value::Null,
 		)
 		.await;
 	assert_eq!(status, 200, "{workspace}");
-	assert_eq!(workspace["workspace"]["id"], json!(sibling.workspace));
+	assert_eq!(workspace["thread"]["id"], json!(sibling.workspace));
 	assert_eq!(tokio::fs::read(&sibling.path).await.unwrap(), b"keep-data");
 	d.finish().await;
 }
@@ -3498,5 +3462,89 @@ async fn attribution_intake_waits_for_the_actual_tenant_policy_lifecycle_lock(
 			.await,
 		1
 	);
+	d.finish().await;
+}
+
+/// The covering Tier's Schedule cap reaches the Schedule limits on Cloud only
+/// (#557 decision 16): Free's while a personal Tenant has no Subscription,
+/// then the attached Tier's.
+#[rstest::rstest]
+#[tokio::test]
+async fn the_covering_tier_caps_schedules_on_cloud_only(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	use aidash_application::ports::nodes::TierLimits;
+	// Arrange
+	let d = Cloud::new(runtime).await;
+	let alice = d.person("alice").await;
+	let (tenant, _) = d.tenant_of(&alice).await;
+	d.make_personal(&tenant).await;
+	let name = aidash_domain::tenancy::TenantName::new(&tenant).unwrap();
+	struct Held(Option<Subscription>);
+	#[async_trait::async_trait]
+	impl PaymentState for Held {
+		async fn subscription(&self, _: Uuid) -> aidash_server::Result<Option<Subscription>> {
+			Ok(self.0.clone())
+		}
+		async fn change_tier(&self, _: Uuid, _: &str) -> aidash_server::Result<()> {
+			panic!("reading a cap never changes the Tier");
+		}
+	}
+	let gate = |offering, subscription| Gate {
+		pool: d.control().clone(),
+		settings: settings(),
+		payments: Arc::new(Held(subscription)),
+		offering,
+	};
+	// Act + Assert: Free's cap before any Subscription.
+	assert_eq!(
+		gate(Offering::Cloud, None).duties(&name).await.unwrap(),
+		Some(5)
+	);
+	assert_eq!(
+		gate(Offering::Dedicated, None).duties(&name).await.unwrap(),
+		None
+	);
+	// The attached Tier's cap once a Subscription covers the Tenant.
+	let account = d.account(&alice, Some("team")).await;
+	sqlx::query(
+		"INSERT INTO billing_attachments (tenant, account_id, attached_at, consented_by_administrator, consented_by_owner) VALUES ($1, $2, clock_timestamp(), $3, $3)",
+	)
+	.bind(&tenant)
+	.bind(account)
+	.bind(alice.identity)
+	.execute(d.federation.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let team = Subscription {
+		tier: "team".into(),
+		status: Status::Active,
+		grace_ends_at: None,
+	};
+	assert_eq!(
+		gate(Offering::Cloud, Some(team))
+			.duties(&name)
+			.await
+			.unwrap(),
+		Some(100)
+	);
+	// A Tier without a cap leaves the Tenant's own limit alone.
+	let mut uncapped = sandbox_defaults();
+	uncapped["tiers"]["free"]
+		.as_object_mut()
+		.unwrap()
+		.remove("schedules");
+	let gate = Gate {
+		pool: d.control().clone(),
+		settings: Arc::new(Settings::from_value(uncapped).unwrap()),
+		payments: Arc::new(Held(None)),
+		offering: Offering::Cloud,
+	};
+	sqlx::query("DELETE FROM billing_attachments WHERE tenant = $1")
+		.bind(&tenant)
+		.execute(d.federation.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(gate.duties(&name).await.unwrap(), None);
 	d.finish().await;
 }

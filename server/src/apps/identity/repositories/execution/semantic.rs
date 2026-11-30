@@ -83,7 +83,8 @@ impl RunSemanticScope for Scope<'_> {
 		&mut self,
 		query: &str,
 		budget: usize,
-	) -> Result<aidash_application::semantic::retrieval::WorkspaceContext> {
+		partial: bool,
+	) -> Result<aidash_application::semantic::retrieval::ThreadContext> {
 		crate::semantic::service::context_in(
 			self.store,
 			&mut crate::semantic::service::Lease::Inherited(&mut self.access),
@@ -91,6 +92,7 @@ impl RunSemanticScope for Scope<'_> {
 			query,
 			budget,
 			self.agent,
+			partial,
 		)
 		.await
 		.map_err(Into::into)

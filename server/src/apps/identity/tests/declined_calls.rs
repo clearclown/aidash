@@ -1,14 +1,15 @@
 //! A person declines the tool call a paused Run stopped on, and the Run goes on without it (#763).
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
+use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::{
 	provider::{ModelResponse, ToolCall},
 	run_state::{PausedCall, RecoveryState, RunState, ToolCallState, encode},
 	tool::RefusalKind,
 };
-use aidash_server::federation::Federation;
+use aidash_server::{federation::Federation, harness::Harness};
 use serde_json::{Value, json};
 use uuid::Uuid;
-#[path = "../../execution/tests/support/legacy.rs"]
+#[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 
 const LISTED: &str = "listed-agent";
@@ -19,6 +20,7 @@ struct World {
 	f: Federation,
 	app: common::TestApplication,
 	run: Uuid,
+	task: aidash_domain::Task,
 	alice: String,
 	_runtime: common::RuntimeFixture,
 }
@@ -28,16 +30,16 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 	let app = fixture.application.clone();
 	let alice = common::tenant_token(&f.store, "acme").await;
 	let acme = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let workspace = f
+	let thread = f
 		.store
-		.create_workspace(&acme, "alice", "Run Control", "Stop a Run")
+		.create_thread(&acme, "alice", "Run Control")
 		.await
 		.unwrap();
 	let task = f
 		.store
 		.create_task(
 			&acme,
-			workspace.id,
+			thread.id,
 			&aidash_server::domain::NewTask {
 				title: "Work".into(),
 				description: "A Run whose owner stops it".into(),
@@ -55,7 +57,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		(
 			"model",
 			"fixture-model",
-			json!({"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"agent",
@@ -94,6 +96,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		f,
 		app,
 		run: run.id,
+		task,
 		alice,
 		_runtime: fixture.runtime,
 	}
@@ -105,7 +108,7 @@ impl World {
 			&self.app,
 			token,
 			"GET",
-			&format!("/api/runs/{}", self.run),
+			&format!("/api/executions/{}", self.run),
 			Value::Null,
 		)
 		.await
@@ -116,7 +119,7 @@ impl World {
 			&self.app,
 			token,
 			"POST",
-			&format!("/api/runs/{}/control", self.run),
+			&format!("/api/executions/{}/control", self.run),
 			json!({"action":action}),
 		)
 		.await
@@ -127,7 +130,7 @@ impl World {
 			&self.app,
 			token,
 			"GET",
-			&format!("/api/runs/{}/management", self.run),
+			&format!("/api/executions/{}/management", self.run),
 			Value::Null,
 		)
 		.await
@@ -146,6 +149,51 @@ impl World {
 		bundle["policies"].as_array_mut().unwrap().push(json!({"id":"no-definition","effect":"deny","subjects":{"ids":subjects},"actions":["registry.read"],"resources":{"kinds":["agent"],"ids":[LISTED]}}));
 		common::replace_policy(&self.f.store, "acme", bundle).await;
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn thread_condition_gives_the_screen_and_decline_route_the_same_decision(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let w = world(fixture).await;
+	let erin = w.add_administrator("erin").await;
+	w.drop_working_area().await;
+	w.pause(true).await;
+	w.edit_policy(|bundle| {
+		bundle["policies"].as_array_mut().unwrap().push(json!({
+			"id":"thread-owner-denial", "effect":"deny", "subjects":{"ids":["erin"]},
+			"actions":["run.decline_call"], "resources":{"kinds":["run"]},
+			"condition":{"op":"eq", "left":{"source":"resource","path":"/owner"},
+				"right":{"source":"literal","value":"alice"}}
+		}));
+	})
+	.await;
+	let (status, page) = w.get(&erin).await;
+	assert_eq!(status, 200, "{page}");
+	assert!(page.get("declinable_call").is_none(), "{page}");
+	let (status, management) = w.management(&erin).await;
+	assert_eq!(status, 200, "{management}");
+	assert!(management.get("declinable_call").is_none(), "{management}");
+	let (status, body) = w.decline(&erin, &w.key()).await;
+	assert_eq!(status, 403, "{body}");
+	w.edit_policy(|bundle| {
+		bundle["policies"]
+			.as_array_mut()
+			.unwrap()
+			.retain(|p| p["id"] != "thread-owner-denial");
+	})
+	.await;
+	let (status, page) = w.get(&erin).await;
+	assert_eq!(status, 200, "{page}");
+	assert!(page["declinable_call"].is_object(), "{page}");
+	let (status, management) = w.management(&erin).await;
+	assert_eq!(status, 200, "{management}");
+	assert!(management["declinable_call"].is_object(), "{management}");
+	let (status, body) = w.decline(&erin, &w.key()).await;
+	assert_eq!(status, 200, "{body}");
 }
 
 const EPOCH: i64 = 5;
@@ -176,13 +224,15 @@ impl World {
 				index: 0,
 				replay_safe: true,
 				tool: "task_delegate".into(),
+				tool_call: None,
 				kind: RefusalKind::Policy,
+				ask: None,
 			}),
 			..Default::default()
 		};
 		let phase = serde_json::to_value(state.phase()).unwrap();
 		sqlx::query(
-			"UPDATE runs SET pending = $1, phase = $2, control = 'PAUSED', error = $3 WHERE id = $4",
+			"UPDATE task_executions SET pending = $1, phase = $2, control = 'PAUSED', error = $3 WHERE id = $4",
 		)
 		.bind(encode(&state, &recovery).unwrap())
 		.bind(phase.as_str().unwrap())
@@ -212,7 +262,7 @@ impl World {
 			&self.app,
 			token,
 			"POST",
-			&format!("/api/runs/{}/declined-calls", self.run),
+			&format!("/api/executions/{}/declined-calls", self.run),
 			json!({"call": call}),
 		)
 		.await
@@ -266,8 +316,194 @@ impl World {
 	}
 }
 
+impl World {
+	async fn script_call(&self, run_id: Uuid, epoch: i64, task: Uuid) -> String {
+		let run = self.f.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+		let mut recovery = run.recovery;
+		recovery.declined_calls.clear();
+		let node =
+			aidash_domain::nodes::NodeAddress::derived(self.f.config.deployment.as_str(), "acme");
+		let state = RunState::ToolCall(Box::new(ToolCallState {
+			response: ModelResponse {
+				tool_calls: vec![ToolCall {
+					id: format!("call-{epoch}"),
+					name: "task_delegate".into(),
+					arguments: json!({"task_id":task,"node_id":node.to_string(),"agent":{"id":LISTED,"version":"1.0.0"}}),
+				}],
+				..Default::default()
+			},
+			response_epoch: epoch,
+			..Default::default()
+		}));
+		sqlx::query("UPDATE task_executions SET pending = $1, phase = 'TOOL_CALL', control = 'ACTIVE', lease_owner = NULL, lease_until = NULL WHERE id = $2")
+            .bind(encode(&state, &recovery).unwrap()).bind(run_id)
+            .execute(self.f.store.pool.fixture_driver()).await.unwrap();
+		format!("{run_id}:{epoch}:0")
+	}
+
+	async fn deny_delegation(&self) {
+		let authorization = aidash_server::authorization::Authorization {
+			pool: self.f.store.pool.clone(),
+		};
+		let snapshot = authorization.snapshot("acme").await.unwrap();
+		let mut policy = serde_json::to_value(snapshot.bundle).unwrap();
+		policy["policies"].as_array_mut().unwrap().push(json!({"id":"deny-delegation","effect":"deny","subjects":{"any":true},"actions":["task.delegate"],"resources":{"kinds":["task"]}}));
+		common::replace_policy(&self.f.store, "acme", policy).await;
+	}
+
+	async fn worker(&self) {
+		assert!(
+			Harness {
+				federation: self.f.clone()
+			}
+			.worker_once()
+			.await
+			.unwrap()
+		);
+	}
+}
+
 fn sentence() -> String {
 	RefusalKind::Policy.declined_sentence()
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_person_can_decline_the_same_refusal_for_the_rest_of_the_run(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let w = world(fixture).await;
+	w.pause(true).await;
+	let (status, body) = common::request(
+		&w.app,
+		&w.alice,
+		"POST",
+		&format!("/api/executions/{}/declined-calls", w.run),
+		json!({"call": w.key(), "rest_of_run": true}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let events = w.events().await;
+	let event = events
+		.iter()
+		.find(|(kind, _)| kind == "execution.call_declined")
+		.unwrap();
+	assert_eq!(event.1["rest_of_run"], true);
+	assert_eq!(w.row().await.unwrap().0, "COMPLETED");
+	let run = w.f.store.run(&TEST_FIXTURE, w.run).await.unwrap();
+	assert!(
+		run.recovery
+			.standing_declines
+			.iter()
+			.any(|d| d.tool == "task_delegate" && d.kind == RefusalKind::Policy)
+	);
+	w.deny_delegation().await;
+	let key = w.script_call(w.run, EPOCH + 1, w.task.id).await;
+	w.worker().await;
+	let run = w.f.store.run(&TEST_FIXTURE, w.run).await.unwrap();
+	assert_eq!(run.control, aidash_domain::RunControl::Active);
+	let row: (String, Option<Value>) =
+		sqlx::query_as("SELECT status, result FROM invocations WHERE idempotency_key = $1")
+			.bind(&key)
+			.fetch_one(w.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(
+		row,
+		("COMPLETED".into(), Some(json!({"error": sentence()})))
+	);
+	assert!(
+		w.events()
+			.await
+			.iter()
+			.any(|(kind, data)| kind == "execution.call_declined"
+				&& data["standing_decline"] == true
+				&& data["call"] == key)
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_new_child_run_does_not_inherit_the_parent_decision(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let w = world(fixture).await;
+	w.pause(true).await;
+	let (status, body) = common::request(
+		&w.app,
+		&w.alice,
+		"POST",
+		&format!("/api/executions/{}/declined-calls", w.run),
+		json!({"call":w.key(),"rest_of_run":true}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let child =
+		w.f.store
+			.create_task(
+				&scope,
+				w.task.thread_id,
+				&aidash_domain::NewTask {
+					title: "Child".into(),
+					description: "Child task".into(),
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: Some(w.task.id),
+				},
+				"alice",
+				None,
+			)
+			.await
+			.unwrap();
+	let parent_call = w.script_call(w.run, EPOCH + 1, child.id).await;
+	w.worker().await;
+	let delegation: (String, Option<Value>) =
+		sqlx::query_as("SELECT status, result FROM invocations WHERE idempotency_key = $1")
+			.bind(&parent_call)
+			.fetch_one(w.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(delegation.0, "COMPLETED", "{delegation:?}");
+	assert!(
+		delegation.1.as_ref().unwrap().get("error").is_none(),
+		"{delegation:?}"
+	);
+	let child_run =
+		w.f.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| run.task_id == child.id)
+			.expect("parent delegation admitted the child Run");
+	assert!(child_run.recovery.standing_declines.is_empty());
+	sqlx::query("UPDATE task_executions SET control = 'PAUSED' WHERE id = $1")
+		.bind(w.run)
+		.execute(w.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	w.deny_delegation().await;
+	let child_key = w.script_call(child_run.id, EPOCH + 2, child.id).await;
+	w.worker().await;
+	let stopped = w.f.store.run(&TEST_FIXTURE, child_run.id).await.unwrap();
+	assert_eq!(
+		stopped.control,
+		aidash_domain::RunControl::Paused,
+		"{:?}",
+		stopped.error
+	);
+	let paused = stopped
+		.recovery
+		.paused_call
+		.expect("child refusal is offered for decline");
+	assert_eq!(paused.key, child_key);
+	assert_eq!(paused.tool, "task_delegate");
+	assert_eq!(paused.kind, RefusalKind::Policy);
 }
 
 #[rstest::rstest]
@@ -311,12 +547,12 @@ async fn the_runs_person_declines_the_call_and_the_run_goes_on(
 	assert_eq!(result, Some(json!({"error": sentence()})));
 	let events = w.events().await;
 	let kinds: Vec<&str> = events.iter().map(|(kind, _)| kind.as_str()).collect();
-	assert!(kinds.contains(&"run.call_declined"), "{kinds:?}");
+	assert!(kinds.contains(&"execution.call_declined"), "{kinds:?}");
 	assert!(kinds.contains(&"tool.completed"), "{kinds:?}");
 	assert!(!kinds.contains(&"tool.started"), "{kinds:?}");
 	let (_, event) = events
 		.iter()
-		.find(|(kind, _)| kind == "run.call_declined")
+		.find(|(kind, _)| kind == "execution.call_declined")
 		.unwrap();
 	assert_eq!(event["by"], "alice");
 	assert_eq!(event["tool"], "task_delegate");
@@ -394,7 +630,7 @@ async fn a_stale_call_key_answers_conflict_and_changes_nothing(
 		.api_http
 		.request(
 			"POST".parse().unwrap(),
-			&format!("/api/runs/{}/declined-calls", w.run),
+			&format!("/api/executions/{}/declined-calls", w.run),
 		)
 		.header("Authorization", format!("Bearer {alice}"))
 		.json(&json!({"call": w.key(), "action": "resume"}))
@@ -443,7 +679,7 @@ async fn a_sentence_sent_first_is_an_ordinary_run_message_to_a_paused_run(
 		&w.app,
 		&alice,
 		"POST",
-		&format!("/api/runs/{}/message", w.run),
+		&format!("/api/executions/{}/message", w.run),
 		json!({"content": "Use the shared notes instead.", "idempotency_key": Uuid::new_v4().to_string()}),
 	)
 	.await;
@@ -544,7 +780,7 @@ async fn another_administrator_declines_and_the_runs_credential_is_left_alone(
 	let events = w.events().await;
 	let (_, event) = events
 		.iter()
-		.find(|(kind, _)| kind == "run.call_declined")
+		.find(|(kind, _)| kind == "execution.call_declined")
 		.unwrap();
 	assert_eq!(event["by"], "erin");
 }
@@ -592,6 +828,13 @@ async fn an_administrator_declines_a_run_with_a_working_area_though_they_cannot_
 ) {
 	let w = world(fixture).await;
 	let erin = w.add_administrator("erin").await;
+	w.edit_policy(|bundle| {
+		bundle["policies"].as_array_mut().unwrap().push(json!({
+			"id":"erin-no-control", "effect":"deny", "subjects":{"ids":["erin"]},
+			"actions":["run.control"], "resources":{"kinds":["run"]}
+		}));
+	})
+	.await;
 	let bob = w.add_member_denied_decline("bob").await;
 	w.pause(true).await;
 	let before = w.other_credential().await;
@@ -605,6 +848,7 @@ async fn an_administrator_declines_a_run_with_a_working_area_though_they_cannot_
 	// may decline it, and to no one else.
 	let (status, management) = w.management(&erin).await;
 	assert_eq!(status, 200, "{management}");
+	assert_eq!(management["may_control"], false);
 	assert_eq!(
 		management["declinable_call"],
 		json!({"call": w.key(), "tool": "task_delegate", "kind": "policy"})
@@ -613,6 +857,17 @@ async fn an_administrator_declines_a_run_with_a_working_area_though_they_cannot_
 		!management.to_string().contains("task.delegate"),
 		"{management}"
 	);
+	let (status, body) = w.control(&erin, "cancel").await;
+	assert_eq!(status, 403, "{body}");
+	let (status, body) = common::request(
+		&w.app,
+		&erin,
+		"POST",
+		&format!("/api/executions/{}/management", w.run),
+		json!({"action":"cancel"}),
+	)
+	.await;
+	assert_eq!(status, 403, "{body}");
 	let (status, management) = w.management(&bob).await;
 	assert_eq!(status, 200, "{management}");
 	assert!(management.get("declinable_call").is_none(), "{management}");
@@ -630,7 +885,7 @@ async fn an_administrator_declines_a_run_with_a_working_area_though_they_cannot_
 	let events = w.events().await;
 	let (_, event) = events
 		.iter()
-		.find(|(kind, _)| kind == "run.call_declined")
+		.find(|(kind, _)| kind == "execution.call_declined")
 		.unwrap();
 	assert_eq!(event["by"], "erin");
 	// Once the Run goes on, nothing is offered.

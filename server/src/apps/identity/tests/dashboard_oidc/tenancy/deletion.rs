@@ -78,10 +78,10 @@ async fn deletion_removes_administrator_data_access_but_keeps_restore_available(
 		.unwrap();
 	let (tenant, context) = d.tenant_of(&alice, "Deleted data").await;
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant).unwrap();
-	let workspace = d
+	let thread = d
 		.federation
 		.store
-		.create_workspace(&scope, "alice", "Private workspace", "Keep data private")
+		.create_thread(&scope, "alice", "Private thread")
 		.await
 		.unwrap();
 	let task = d
@@ -89,7 +89,7 @@ async fn deletion_removes_administrator_data_access_but_keeps_restore_available(
 		.store
 		.create_task(
 			&scope,
-			workspace.id,
+			thread.id,
 			&aidash_domain::NewTask {
 				title: "Private task".into(),
 				description: "Deleted Tenant data".into(),
@@ -102,7 +102,7 @@ async fn deletion_removes_administrator_data_access_but_keeps_restore_available(
 		)
 		.await
 		.unwrap();
-	let path = format!("/api/workspaces/{}", workspace.id);
+	let path = format!("/api/threads/{}", thread.id);
 	let tenant_event = d
 		.federation
 		.store
@@ -150,7 +150,7 @@ async fn deletion_removes_administrator_data_access_but_keeps_restore_available(
 		.keyless
 		.permit_origin_of("http://localhost:9")
 		.unwrap();
-	let index = json!({"expected_revision":0,"spec":{"embedding":{"provider":"openai","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256}});
+	let index = json!({"expected_revision":0,"spec":{"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256}});
 	let (status, body) = d.delete(&alice, &context, &tenant).await;
 	assert_eq!(status, 200, "{body}");
 	let request = Uuid::new_v4();
@@ -231,7 +231,7 @@ async fn deletion_removes_administrator_data_access_but_keeps_restore_available(
 				method,
 				&path,
 				Some(&context),
-				json!({"revision":workspace.revision,"state":{}}),
+				json!({"revision":thread.revision,"title":"Renamed"}),
 			)
 			.await;
 		assert_eq!(status, 410, "{method}: {body}");
@@ -240,7 +240,7 @@ async fn deletion_removes_administrator_data_access_but_keeps_restore_available(
 			.as_deployment_administrator(
 				method,
 				&path,
-				json!({"revision":workspace.revision,"state":{}}),
+				json!({"revision":thread.revision,"title":"Renamed"}),
 			)
 			.await;
 		assert_eq!(status, 403, "{method}: {body}");
@@ -250,7 +250,7 @@ async fn deletion_removes_administrator_data_access_but_keeps_restore_available(
 				method,
 				&path,
 				Some("deployment_administrator"),
-				json!({"revision":workspace.revision,"state":{}}),
+				json!({"revision":thread.revision,"title":"Renamed"}),
 			)
 			.await;
 		assert_eq!(status, 403, "browser {method}: {body}");
@@ -273,11 +273,11 @@ async fn deletion_removes_administrator_data_access_but_keeps_restore_available(
 		.await;
 	assert_eq!(status, 200, "{state}");
 	assert!(
-		state["workspaces"]
+		state["threads"]
 			.as_array()
 			.unwrap()
 			.iter()
-			.all(|row| row["id"] != workspace.id.to_string()),
+			.all(|row| row["id"] != thread.id.to_string()),
 		"{state}"
 	);
 	assert!(
@@ -285,7 +285,7 @@ async fn deletion_removes_administrator_data_access_but_keeps_restore_available(
 			.as_array()
 			.unwrap()
 			.iter()
-			.all(|row| row["workspace_id"] != workspace.id.to_string()),
+			.all(|row| row["thread_id"] != thread.id.to_string()),
 		"{state}"
 	);
 	assert!(
@@ -345,6 +345,22 @@ async fn a_deleted_tenant_refuses_everyone_until_its_administrator_restores_it(
 		)
 		.await;
 	assert_eq!(status, 201, "{invitation}");
+	let (status, bearer_invitation) = d
+		.as_deployment_administrator(
+			"POST",
+			&format!("/api/tenants/{tenant}/invitations"),
+			json!({}),
+		)
+		.await;
+	assert_eq!(status, 201, "{bearer_invitation}");
+	let bearer_id = Uuid::parse_str(bearer_invitation["id"].as_str().unwrap()).unwrap();
+	let tag: Option<Vec<u8>> =
+		sqlx::query_scalar("SELECT issued_by_token_hash FROM tenant_invitations WHERE id = $1")
+			.bind(bearer_id)
+			.fetch_one(d.federation.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert!(tag.is_some());
 
 	let (status, snapshot) = d
 		.as_deployment_administrator("GET", &format!("/api/authorization/{tenant}"), Value::Null)
@@ -366,6 +382,16 @@ async fn a_deleted_tenant_refuses_everyone_until_its_administrator_restores_it(
 	assert_eq!(status, 400, "{body}");
 	let (status, deletion) = d.delete(&alice, &context, &tenant).await;
 	assert_eq!(status, 200, "{deletion}");
+	let tag: Option<Vec<u8>> =
+		sqlx::query_scalar("SELECT issued_by_token_hash FROM tenant_invitations WHERE id = $1")
+			.bind(bearer_id)
+			.fetch_one(d.federation.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert!(tag.is_none());
+	// Startup reconciliation must leave a deleted Tenant's authority frozen
+	// and must not prevent a later restore.
+	d.federation.registry.seed_system().await.unwrap();
 	assert_eq!(deletion["deleted_by_kind"], "tenant_administrator");
 	let deleted_at: chrono::DateTime<chrono::Utc> =
 		serde_json::from_value(deletion["deleted_at"].clone()).unwrap();
@@ -633,7 +659,7 @@ async fn leaving_keeps_an_administrator_and_a_returning_member_gets_only_the_inv
 			"POST",
 			&format!("/api/tenants/{tenant}/invitations"),
 			Some(&context),
-			json!({"groups":["members"]}),
+			json!({"groups":["members"],"join_directly":false}),
 		)
 		.await;
 	assert_eq!(status, 201, "{invitation}");
@@ -760,22 +786,22 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 	let d = Deployment::new(runtime, open_rules()).await;
 	let alice = d.person("alice").await;
 	let (tenant, context) = d.tenant_of(&alice, "Team").await;
-	let (status, workspace) = d
+	let (status, thread) = d
 		.as_person(
 			&alice,
 			"POST",
-			"/api/workspaces",
+			"/api/threads",
 			Some(&context),
-			json!({"title":"Work","goal":"Run something"}),
+			json!({"title":"Work"}),
 		)
 		.await;
-	assert_eq!(status, 200, "{workspace}");
-	let workspace: Uuid = workspace["id"].as_str().unwrap().parse().unwrap();
+	assert_eq!(status, 200, "{thread}");
+	let thread: Uuid = thread["id"].as_str().unwrap().parse().unwrap();
 	let (status, task) = d
 		.as_person(
 			&alice,
 			"POST",
-			&format!("/api/workspaces/{workspace}/tasks"),
+			&format!("/api/threads/{thread}/tasks"),
 			Some(&context),
 			json!({"title":"work","description":"keep working"}),
 		)
@@ -791,24 +817,36 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 		.await
 		.unwrap();
 	sqlx::query(
-		"INSERT INTO runs (id, task_id, workspace_id, home_node, node, agent_id, agent_version, phase, control, context, pending, tenant) \
-		 VALUES ($1, $2, $3, $4 || '/' || (SELECT node FROM workspaces WHERE id = $3), (SELECT node FROM workspaces WHERE id = $3), 'agent', '1.0.0', 'THINKING', 'ACTIVE', '{}'::jsonb, '{}'::jsonb, (SELECT tenant FROM workspaces WHERE id = $3))",
+		"INSERT INTO task_executions (id, task_id, thread_id, home_node, node, agent_id, agent_version, phase, control, context, pending, tenant) \
+		 VALUES ($1, $2, $3, $4 || '/' || (SELECT node FROM threads WHERE id = $3), (SELECT node FROM threads WHERE id = $3), 'agent', '1.0.0', 'THINKING', 'ACTIVE', '{}'::jsonb, '{}'::jsonb, (SELECT tenant FROM threads WHERE id = $3))",
 	)
 	.bind(run)
 	.bind(task)
-	.bind(workspace)
+	.bind(thread)
 	.bind(d.federation.config.deployment.as_str())
 	.execute(&mut *tx)
 	.await
 	.unwrap();
 	sqlx::query(
-		"INSERT INTO authorization_execution (run_id, task_id, workspace_id, tenant, credential_id, root_subject, subject_chain) \
+		"INSERT INTO authorization_execution (run_id, task_id, thread_id, tenant, credential_id, root_subject, subject_chain) \
 		 SELECT $1, $2, $3, $4, credential_id, subject, ARRAY[subject, 'agent'] FROM dashboard_mappings WHERE tenant = $4",
 	)
 	.bind(run)
 	.bind(task)
-	.bind(workspace)
+	.bind(thread)
 	.bind(&tenant)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let question = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key) \
+		 VALUES ($1, $2, $3, $4, 'QUESTION', 'Continue?', 'pending-question')",
+	)
+	.bind(question)
+	.bind(&tenant)
+	.bind(thread)
+	.bind(run)
 	.execute(&mut *tx)
 	.await
 	.unwrap();
@@ -817,9 +855,9 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 	// A blocked mutation must keep deletion's policy fence until its effect commits.
 	for (table, id, endpoint, input) in [
 		(
-			"runs",
+			"task_executions",
 			run,
-			format!("/api/runs/{run}/management"),
+			format!("/api/executions/{run}/management"),
 			json!({"tenant":tenant,"action":"pause","expected_control_revision":0,"reason":"Deployment Administrator cleanup"}),
 		),
 		(
@@ -912,7 +950,7 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 	}
 	let state = || async {
 		sqlx::query_as::<_, (String, Option<String>)>(
-			"SELECT control, error FROM runs WHERE id = $1",
+			"SELECT control, error FROM task_executions WHERE id = $1",
 		)
 		.bind(run)
 		.fetch_one(pool)
@@ -933,6 +971,19 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 	assert_eq!(
 		state().await,
 		("CANCELLED".into(), Some("tenant deleted".into()))
+	);
+	let closed: (Option<Value>, Option<String>) =
+		sqlx::query_as("SELECT response, answered_by FROM human_requests WHERE id = $1")
+			.bind(question)
+			.fetch_one(pool)
+			.await
+			.unwrap();
+	assert_eq!(
+		closed,
+		(
+			Some(json!({"answered":false,"reason":"run_ended"})),
+			Some("system".into())
+		),
 	);
 	d.finish().await;
 }
@@ -975,5 +1026,260 @@ async fn only_disabling_the_last_mapping_destroys_personal_credentials(
 		crate::personal_credentials::assert_present(store.as_ref(), &tenant, &contents, retained)
 			.await;
 	}
+	d.finish().await;
+}
+
+/// Leaving stops the person's Schedules, and Tenant Deletion stops the rest;
+/// a restore leaves them stopped (#557 decisions 3 and 22, ADR 0134).
+#[rstest::rstest]
+#[tokio::test]
+async fn leaving_and_tenant_deletion_stop_schedules_and_a_restore_leaves_them_stopped(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	// Arrange: Alice and Bob each hold a Schedule in the Tenant.
+	let d = Deployment::new(runtime, open_rules()).await;
+	let alice = d.person("alice").await;
+	let bob = d.person("bob").await;
+	let (tenant, context) = d.tenant_of(&alice, "Team").await;
+	let bob_context = d.admit(&tenant, &bob, "bob", json!(["members"])).await;
+	let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant).unwrap();
+	let thread = d
+		.federation
+		.store
+		.create_thread(&scope, "alice", "Reports")
+		.await
+		.unwrap();
+	let schedule = |registrant: &'static str| {
+		let (tenant, pool) = (
+			tenant.clone(),
+			d.federation.store.pool.fixture_driver().clone(),
+		);
+		async move {
+			let id = Uuid::new_v4();
+			sqlx::query(
+				"INSERT INTO duties (id, tenant, thread_id, requester, credential_id, title, mission, procedure, agent_id, agent_version, trigger, max_lateness_seconds, pause_after_failures, anchor, next_scheduled_at, next_fire_at, consecutive_failures, revision, created_at, updated_at) \
+				 VALUES ($1, $2, $3, $4, $5, 'Weekly', 'Report', '', 'reporter', '1.0.0', '{\"kind\":\"interval\",\"every_seconds\":3600}', 3600, 3, now(), now() + interval '1 hour', now() + interval '1 hour', 0, 0, now(), now())",
+			)
+			.bind(id)
+			.bind(&tenant)
+			.bind(thread.id)
+			.bind(registrant)
+			.bind(Uuid::new_v4())
+			.execute(&pool)
+			.await
+			.unwrap();
+			id
+		}
+	};
+	let alices = schedule("alice").await;
+	let bobs = schedule("bob").await;
+	let halt = |id: Uuid| {
+		let pool = d.federation.store.pool.fixture_driver().clone();
+		async move {
+			sqlx::query_scalar::<_, Option<String>>("SELECT halt FROM duties WHERE id = $1")
+				.bind(id)
+				.fetch_one(&pool)
+				.await
+				.unwrap()
+		}
+	};
+	// Act: Bob leaves.
+	let (status, body) = d
+		.as_person(
+			&bob,
+			"POST",
+			&format!("/api/tenants/{tenant}/leave"),
+			Some(&bob_context),
+			Value::Null,
+		)
+		.await;
+	// Assert: his Schedule waits for a successor at once; Alice's runs on.
+	assert_eq!(status, 204, "{body}");
+	assert_eq!(halt(bobs).await.as_deref(), Some("requester_left"));
+	assert_eq!(halt(alices).await, None);
+	// Act: the Tenant is deleted, then restored.
+	let (status, body) = d.delete(&alice, &context, &tenant).await;
+	assert_eq!(status, 200, "{body}");
+	assert_eq!(halt(alices).await.as_deref(), Some("tenant_deleted"));
+	assert_eq!(halt(bobs).await.as_deref(), Some("requester_left"));
+	let (status, body) = d.restore(&alice, &context, &tenant).await;
+	assert_eq!(status, 200, "{body}");
+	// Assert: nothing resumes with the restore.
+	assert_eq!(halt(alices).await.as_deref(), Some("tenant_deleted"));
+	assert_eq!(halt(bobs).await.as_deref(), Some("requester_left"));
+	d.finish().await;
+}
+
+/// A Schedule runs on its Registrant's Mapping credential, whichever
+/// credential registered it: it keeps firing after the API token it was
+/// registered with expires, and stops only when the Mapping is disabled
+/// (#557, ADR 0134).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_schedule_runs_on_the_registrants_mapping_and_outlives_the_token_it_was_registered_with(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	use aidash_server::apps::workspaces::services::duties::pass;
+	// Arrange: Bob, a member, can start an Agent of the Tenant.
+	let d = Deployment::new(runtime, open_rules()).await;
+	let alice = d.person("alice").await;
+	let bob = d.person("bob").await;
+	let (tenant, context) = d.tenant_of(&alice, "Team").await;
+	let bob_context = d.admit(&tenant, &bob, "bob", json!(["members"])).await;
+	let name = aidash_domain::tenancy::TenantName::new(&tenant).unwrap();
+	d.federation.registry.seed(&name).await.unwrap();
+	let mut entries = vec![];
+	for (kind, key, config) in [
+		(
+			"model",
+			"reporter-model",
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+		),
+		(
+			"agent",
+			"reporter",
+			json!({"schema_version":1,"model":{"id":"reporter-model","version":"1.0.0"},"instructions":"Report","bindings":[],"remove_default":[]}),
+		),
+	] {
+		let entry: aidash_server::registry::Entry = serde_json::from_value(json!({"id":key,"version":"1.0.0","kind":kind,"name":{"en":key},"description":{"en":"Schedule fixture"},"schema":{},"config":config})).unwrap();
+		d.federation
+			.registry
+			.register(&name, entry.clone())
+			.await
+			.unwrap();
+		entries.push(entry);
+	}
+	{
+		// The Tenant's Agents may act; the people keep the initial policy.
+		let authorization = aidash_server::authorization::Authorization {
+			pool: d.federation.store.pool.clone(),
+		};
+		let snapshot = authorization.snapshot(&tenant).await.unwrap();
+		let mut bundle = serde_json::to_value(&snapshot.bundle).unwrap();
+		bundle["policies"].as_array_mut().unwrap().push(json!({"id":"fixture-agents","effect":"allow","subjects":{"kinds":["agent"]},"actions":["*"],"resources":{"kinds":["*"]}}));
+		authorization
+			.replace(
+				&tenant,
+				snapshot.revision,
+				serde_json::from_value(bundle).unwrap(),
+				"deployment_administrator",
+			)
+			.await
+			.unwrap();
+	}
+	common::approve_agent(&d.federation, &tenant, &entries[1]).await;
+	// Bob issues an API token through their Mapping and registers with it.
+	let (status, issued) = d
+		.as_person(
+			&bob,
+			"POST",
+			&format!("/api/authorization/{tenant}/credentials"),
+			Some(&bob_context),
+			json!({"subject":"bob"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{issued}");
+	let token = issued["token"].as_str().unwrap().to_owned();
+	let token_id: Uuid = serde_json::from_value(issued["credential"]["id"].clone()).unwrap();
+	let (status, thread, _) = d
+		.send(
+			"POST",
+			"/api/threads",
+			None,
+			None,
+			Some(&token),
+			json!({"title":"Reports"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{thread}");
+	let thread = thread["id"]
+		.as_str()
+		.or(thread["thread"]["id"].as_str())
+		.unwrap()
+		.to_owned();
+	let (status, schedule, _) = d
+		.send(
+			"POST",
+			&format!("/api/threads/{thread}/duties"),
+			None,
+			None,
+			Some(&token),
+			json!({"title":"Weekly","mission":"Report","agent":{"id":"reporter","version":"1.0.0"},"trigger":{"kind":"interval","every_seconds":3600}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{schedule}");
+	let id: Uuid = serde_json::from_value(schedule["id"].clone()).unwrap();
+	let pool = d.federation.store.pool.fixture_driver().clone();
+	let (credential, mapping_credential): (Uuid, Uuid) = sqlx::query_as(
+		"SELECT s.credential_id, m.credential_id FROM duties s JOIN dashboard_mappings m ON m.tenant = s.tenant AND m.subject = s.requester WHERE s.id = $1",
+	)
+	.bind(id)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	// Assert: the Schedule holds Bob's Mapping credential, not the token's.
+	assert_eq!(credential, mapping_credential);
+	assert_ne!(credential, token_id);
+	let make_due = || {
+		let pool = pool.clone();
+		async move {
+			sqlx::query(
+				"UPDATE duties SET anchor = now() - interval '1 day' - interval '90 seconds', next_scheduled_at = now() - interval '90 seconds', next_fire_at = now() - interval '90 seconds' WHERE id = $1",
+			)
+			.bind(id)
+			.execute(&pool)
+			.await
+			.unwrap();
+		}
+	};
+	// Act: the token expires, and the tick comes.
+	sqlx::query("UPDATE authorization_credentials SET created_at = now() - interval '2 days', expires_at = now() - interval '1 minute' WHERE id = $1")
+		.bind(token_id)
+		.execute(&pool)
+		.await
+		.unwrap();
+	make_due().await;
+	let fired = pass(&d.federation, chrono::Utc::now()).await.unwrap();
+	// Assert: it fired as Bob.
+	assert_eq!(fired.started.len(), 1, "{fired:?}");
+	assert!(fired.stopped.is_empty(), "{fired:?}");
+	// Act: an administrator disables Bob's Mapping.
+	let (status, mappings) = d
+		.as_person(
+			&alice,
+			"GET",
+			&format!("/api/tenants/{tenant}/mappings"),
+			Some(&context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{mappings}");
+	let mapping = mappings
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|mapping| mapping["subject"] == "bob")
+		.unwrap()
+		.clone();
+	let (status, body) = d
+		.as_person(
+			&alice,
+			"POST",
+			&format!(
+				"/api/tenants/{tenant}/mappings/{}/disable",
+				mapping["id"].as_str().unwrap()
+			),
+			Some(&context),
+			json!({"expected_revision": mapping["revision"]}),
+		)
+		.await;
+	assert!((200..300).contains(&status), "{status}: {body}");
+	// Assert: the Schedule waits for a successor.
+	let halt: Option<String> = sqlx::query_scalar("SELECT halt FROM duties WHERE id = $1")
+		.bind(id)
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+	assert_eq!(halt.as_deref(), Some("requester_left"));
 	d.finish().await;
 }

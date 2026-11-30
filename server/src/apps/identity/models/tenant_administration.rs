@@ -5,8 +5,8 @@ use super::{
 	DashboardRegistrationRequest,
 };
 use crate::apps::identity::serializers::tenant_administration::{
-	Membership, MembershipUpdate, TenantAdministration, TenantIdentity, TenantMapping,
-	TenantRegistration,
+	InvitationApprovalNotice, Membership, MembershipUpdate, TenantAdministration, TenantIdentity,
+	TenantMapping, TenantRegistration,
 };
 use crate::authorization::{Snapshot, identity::SubjectIdentity};
 use crate::database::native::Pool;
@@ -46,11 +46,19 @@ pub(crate) enum AdministrationActor {
 	/// A Demo Reservation, spent by the sign-in or the load that maps its
 	/// External Identity (ADR 0079). Nobody decides it.
 	DemoData,
+	/// A host-side bootstrap command.
+	HostAccess,
 	/// A Tenant subject acting with a Subject Credential, such as making a
 	/// Catalog Approval Request (ADR 0096). The subject is recorded as the
 	/// event's concerned subject because the history table has no actor-subject
 	/// column.
 	Subject {
+		subject: String,
+	},
+	/// An Agent's chain acting as the person at its root, such as creating or
+	/// deleting a Node (#1012, ADR 0143). The person is recorded as the event's
+	/// concerned subject, as for [`Self::Subject`].
+	Agent {
 		subject: String,
 	},
 }
@@ -77,7 +85,9 @@ impl AdministrationActor {
 			}
 			Self::Identity { identity, .. } => format!("oidc:{identity}"),
 			Self::DemoData => "demo-data".into(),
+			Self::HostAccess => "host_access".into(),
 			Self::Subject { subject } => subject.clone(),
+			Self::Agent { subject } => format!("agent:{subject}"),
 		}
 	}
 
@@ -101,7 +111,9 @@ impl AdministrationActor {
 			),
 			Self::Identity { identity, mapping } => ("identity", Some(*identity), *mapping),
 			Self::DemoData => ("demo_data", None, None),
+			Self::HostAccess => ("host_access", None, None),
 			Self::Subject { .. } => ("subject", None, None),
+			Self::Agent { .. } => ("agent", None, None),
 		}
 	}
 
@@ -117,7 +129,18 @@ impl AdministrationActor {
 		tx: &mut dyn TransactionExecutor,
 		event: AdministrationEvent<'_>,
 	) -> Result<()> {
-		self.record_target(tx, event, None).await
+		self.record_target(tx, event, None, None).await
+	}
+
+	/// Records the groups applied by an Invitation approval in immutable history.
+	pub(crate) async fn record_invitation_approval(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		event: AdministrationEvent<'_>,
+		groups: &BTreeSet<String>,
+	) -> Result<()> {
+		self.record_target(tx, event, None, Some(serde_json::to_value(groups)?))
+			.await
 	}
 
 	/// Node audit keeps the permanent name claim after the Node is purged.
@@ -127,7 +150,7 @@ impl AdministrationActor {
 		event: AdministrationEvent<'_>,
 		node: &str,
 	) -> Result<()> {
-		self.record_target(tx, event, Some(node)).await
+		self.record_target(tx, event, Some(node), None).await
 	}
 
 	async fn record_target(
@@ -135,6 +158,7 @@ impl AdministrationActor {
 		tx: &mut dyn TransactionExecutor,
 		event: AdministrationEvent<'_>,
 		node: Option<&str>,
+		groups: Option<Value>,
 	) -> Result<()> {
 		let (kind, identity, mapping) = self.parts();
 		let occurred_at = super::dashboard_administration::database_time(tx).await?;
@@ -155,6 +179,7 @@ impl AdministrationActor {
 					"actor_mapping_id",
 					"invitation_id",
 					"node",
+					"groups",
 				]
 				.map(Alias::new),
 			)
@@ -172,6 +197,7 @@ impl AdministrationActor {
 				IntoValue::into_value(mapping),
 				IntoValue::into_value(event.invitation),
 				IntoValue::into_value(node.map(str::to_owned)),
+				IntoValue::into_value(groups),
 			])
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
@@ -632,12 +658,25 @@ impl TenantAdministrator {
 			}
 			AuthorizationDecision::append_many(tx, self.tenant(), &decisions).await?;
 			let label = super::Tenant::objects()
-				.filter(super::Tenant::field_name().eq(tenant))
+				.filter(super::Tenant::field_name().eq(tenant.as_str()))
 				.all_with_db(tx)
 				.await?
 				.pop()
 				.and_then(|root| root.label);
+
+			let model_call_usage = if self
+				.allowed(tx, &snapshot, rules::BUDGET_MANAGE, &tenant, json!({}))
+				.await?
+			{
+				Some(
+					crate::apps::execution::repositories::model_calls::tenant_usage(tx, &tenant)
+						.await?,
+				)
+			} else {
+				None
+			};
 			Ok(TenantAdministration {
+				model_call_usage,
 				label,
 				tenant: self.tenant().to_owned(),
 				actions,
@@ -649,6 +688,53 @@ impl TenantAdministrator {
 				},
 				policy_revision: administrator.then_some(snapshot.revision),
 			})
+		})
+		.await
+	}
+
+	/// Recent direct joins, restricted to the identities this administrator may read.
+	pub(crate) async fn invitation_approvals(
+		&self,
+		db: &Pool,
+	) -> Result<Vec<InvitationApprovalNotice>> {
+		db.atomic(&self.scope()?, async |tx| {
+			let snapshot = self.lock(tx, false).await?;
+			self.require(
+				tx,
+				&snapshot,
+				rules::REGISTRATION_READ,
+				rules::COLLECTION,
+				json!({}),
+			)
+			.await?;
+			let rows = DashboardAdministrationHistory::objects()
+				.filter(
+					DashboardAdministrationHistory::field_tenant()
+						.eq(Some(self.tenant().to_owned())),
+				)
+				.filter(DashboardAdministrationHistory::field_action().eq("invitation.direct_join"))
+				.filter_in_subquery("identity_id", |identities| {
+					self.visible(identities).values(&["id"])
+				})?
+				.order_by(&["-occurred_at", "-id"])
+				.limit(50)
+				.all_with_db(tx)
+				.await?;
+			let identities = self
+				.identities(tx, rows.iter().filter_map(|row| row.identity_id).collect())
+				.await?;
+			Ok(rows
+				.into_iter()
+				.filter_map(|row| {
+					let identity = identities.get(&row.identity_id?)?;
+					Some(InvitationApprovalNotice {
+						id: row.id,
+						identity: self.view(identity, true),
+						subject: row.subject?,
+						occurred_at: row.occurred_at,
+					})
+				})
+				.collect())
 		})
 		.await
 	}

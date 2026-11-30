@@ -6,7 +6,7 @@ use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 use reinhardt::test::fixtures::http_client;
 use reinhardt::test::fixtures::server::TestServerGuard;
 use upstream_fixtures::{reply, upstream};
-#[path = "support/legacy.rs"]
+#[path = "support/fixtures.rs"]
 mod common;
 use aidash_server::{
 	config::Config,
@@ -81,7 +81,7 @@ fn entry(kind: &str, id: &str, config: serde_json::Value) -> Entry {
 }
 async fn seed(registry: &Registry) -> Entry {
 	registry.seed_system().await.unwrap();
-	registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model","model",json!({"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:9999/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await.unwrap();
+	registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model","model",json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9999/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await.unwrap();
 	registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("agent","research",json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Research","schema_version":1,"bindings":[],"remove_default":[]}))).await.unwrap()
 }
 fn new_task() -> NewTask {
@@ -105,7 +105,7 @@ async fn concurrent_claims_dependencies_and_idempotent_completion(
 	let registry = Registry::new(store.pool.clone(), &store.deployment).unwrap();
 	let agent = seed(&registry).await;
 	let w = store
-		.create_workspace(&ACME, "alice", "Research", "Compare frameworks")
+		.create_thread(&ACME, "alice", "Research")
 		.await
 		.unwrap();
 	let task = store
@@ -213,10 +213,7 @@ async fn concurrent_claims_dependencies_and_idempotent_completion(
 			.await
 			.is_ok()
 	);
-	let w2 = store
-		.create_workspace(&ACME, "alice", "Other", "Other goal")
-		.await
-		.unwrap();
+	let w2 = store.create_thread(&ACME, "alice", "Other").await.unwrap();
 	assert!(
 		store
 			.create_task(&ACME, w2.id, &dependent, "human", None)
@@ -237,20 +234,19 @@ async fn salted_run_creation_requires_a_cache_salt_key(
 	#[future(awt)]
 	#[from(store)]
 	_store_fixture: StoreFixture,
-	#[values("ordered", "native")] version: &str,
 ) {
-	// Arrange: a model that declares the salted version and an Agent that
-	// names it, on a node without Cache Salt Keys.
+	// Arrange a Native Agent on a Node without a Cache Salt Key.
 	let (store, url, schema) = _store_fixture.parts();
+	let unconfigured = store.clone().with_cache_salt(None);
 	let registry = Registry::new(store.pool.clone(), &store.deployment).unwrap();
-	registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model","model",json!({"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:9999/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{},"projection_versions":["legacy","ordered","native"]}))).await.unwrap();
-	let agent = registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("agent","research",json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Research","schema_version":1,"bindings":[],"remove_default":[],"projection_version":version}))).await.unwrap();
-	let workspace = store
-		.create_workspace(&ACME, "alice", "Research", "Compare frameworks")
+	registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model","model",json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9999/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await.unwrap();
+	let agent = registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("agent","research",json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Research","schema_version":1,"bindings":[],"remove_default":[]}))).await.unwrap();
+	let thread = store
+		.create_thread(&ACME, "alice", "Research")
 		.await
 		.unwrap();
 	let task = store
-		.create_task(&ACME, workspace.id, &new_task(), "human", None)
+		.create_task(&ACME, thread.id, &new_task(), "human", None)
 		.await
 		.unwrap();
 	let owner = qualified_agent(
@@ -259,43 +255,216 @@ async fn salted_run_creation_requires_a_cache_salt_key(
 		&agent.version,
 	);
 	// Act: claiming would create the Run.
-	let rejected = store.claim(&ACME, task.id, 0, &owner, &agent).await;
+	let rejected = unconfigured.claim(&ACME, task.id, 0, &owner, &agent).await;
 	// Assert: no Run and no claim without a key.
 	assert!(
 		matches!(rejected, Err(aidash_server::Error::Invalid(_))),
 		"{rejected:?}"
 	);
 	assert_eq!(store.task(&ACME, task.id).await.unwrap().revision, 0);
-	let salted = store.clone().with_cache_salt(Some(
-		aidash_integrations::inference::CacheSaltKeys::new(
-			&[aidash_integrations::inference::CacheSaltKey {
-				version: 1,
-				secret: "fixture-cache-salt-secret".into(),
-			}],
-			1,
-		)
-		.unwrap(),
-	));
-	let salted_claim = salted
+	let salted_claim = store
 		.claim(&ACME, task.id, 0, &owner, &agent)
 		.await
 		.unwrap();
 	assert_eq!(salted_claim.revision, 1);
-	let other = store
-		.create_task(&ACME, workspace.id, &new_task(), "human", None)
+	cleanup(store, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn task_claim_returns_a_retired_projection_conflict_without_claiming(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
+
+	let (federation, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, task) = common::bootstrap(&federation, &app, "http://localhost:1").await;
+	let store = &federation.store;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut agent = federation
+		.registry
+		.get(&tenant, "research", "1.0.0")
 		.await
 		.unwrap();
-	let legacy = registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("agent","legacy-research",json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Research","schema_version":1,"bindings":[],"remove_default":[],"projection_version":"legacy"}))).await.unwrap();
-	let legacy_owner = qualified_agent(
-		&aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme"),
-		&legacy.id,
-		&legacy.version,
+	agent.config["projection_version"] = json!("legacy");
+	let metadata = serde_json::to_value(agent).unwrap();
+	let updated = sqlx::query(
+		&Query::update()
+			.table(Alias::new("registry"))
+			.value(Alias::new("metadata"), metadata)
+			.and_where(Expr::col("tenant").eq("acme"))
+			.and_where(Expr::col("id").eq("research"))
+			.and_where(Expr::col("version").eq("1.0.0"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(updated.rows_affected(), 1);
+
+	let (status, result) = common::post(
+		&app,
+		&token,
+		&format!("/api/tasks/{task}/claim"),
+		json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
+	)
+	.await;
+	assert_eq!(status, 409, "{result}");
+	assert_eq!(result["code"], "projection_retired");
+	assert!(
+		result["error"]
+			.as_str()
+			.unwrap()
+			.contains("PROJECTION_RETIRED")
 	);
-	let claimed = store
-		.claim(&ACME, other.id, 0, &legacy_owner, &legacy)
+	assert_eq!(
+		store.task(&ACME, task).await.unwrap().status,
+		TaskStatus::Open
+	);
+	assert!(store.runs(&ACME).await.unwrap().is_empty());
+	drop(app);
+	common::cleanup(federation, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[case::old_projection("projection_version", "legacy")]
+#[case::ordered_projection("projection_version", "ordered")]
+#[case::old_contract("harness_contract", "legacy@1")]
+#[tokio::test]
+async fn a_run_with_a_retired_pin_fails_at_the_next_worker_step(
+	#[from(store)] _fixture: StoreFuture,
+	#[from(authenticated_runtime)]
+	#[with(_fixture.clone())]
+	runtime: common::RuntimeFuture,
+	#[case] field: &str,
+	#[case] retired: &str,
+) {
+	let runtime = runtime.await;
+	let (federation, url, schema) = runtime.parts();
+	let store = federation.store.clone();
+	let agent = seed(&federation.registry).await;
+	let thread = store
+		.create_thread(&ACME, "alice", "Retired rendering")
 		.await
 		.unwrap();
-	assert_eq!(claimed.revision, 1);
+	let task = store
+		.create_task(&ACME, thread.id, &new_task(), "human", None)
+		.await
+		.unwrap();
+	let run = common::admitted_run(&federation, "acme", &task, &agent).await;
+	// Model an existing row created before this release. The retired pin is
+	// part of the immutable definition and its snapshot digest.
+	let token = Uuid::new_v4();
+	let mut leased = store.lease_run(token, 30).await.unwrap().unwrap();
+	assert_eq!(leased.id, run.id);
+	let snapshot = leased.context.binding_snapshot.as_mut().unwrap();
+	let root = snapshot
+		.definitions
+		.iter_mut()
+		.find(|item| item.identity == snapshot.agent)
+		.unwrap();
+	if field == "projection_version" {
+		root.definition.config["harness_contract"] = json!("legacy@1");
+	}
+	root.definition.config[field] = json!(retired);
+	let metadata = serde_json::to_value(&root.definition).unwrap();
+	root.digest = aidash_domain::registry::rules::digest(&metadata);
+	// The authority recheck compares the pinned digest with the Registry row.
+	// Seed both records as they would have been written before retirement.
+	use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
+	let updated = sqlx::query(
+		&Query::update()
+			.table(Alias::new("registry"))
+			.value(Alias::new("metadata"), metadata)
+			.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+			.and_where(Expr::col(Alias::new("id")).eq(root.identity.id.clone()))
+			.and_where(Expr::col(Alias::new("version")).eq(root.identity.version.clone()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(updated.rows_affected(), 1);
+	snapshot.validate().unwrap();
+	// Persist provider history and its journal while the historical pin is in
+	// effect, as an upgraded worker would find it after a restart.
+	let previous = aidash_domain::context::ContextEvent::Assistant {
+		epoch: 1,
+		text: "Earlier provider turn".into(),
+		calls: vec![],
+		provider_activity: vec![],
+		reasoning: None,
+	};
+	leased.context.push(previous.clone());
+	store
+		.save_run(&ACME, &leased, token, "execution.fixture")
+		.await
+		.unwrap();
+	let before = store.run(&ACME, run.id).await.unwrap();
+	assert_eq!(before.context.journal.head, 1);
+	let saved_history: serde_json::Value = sqlx::query_scalar(
+		&Query::select()
+			.column("event")
+			.from("run_context_events")
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("seq").eq(1))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(saved_history, serde_json::to_value(previous).unwrap());
+	let app = common::application(federation.clone()).await;
+	let actor = common::tenant_token(&store, "acme").await;
+	let (status, refused) = common::post(
+		&app,
+		&actor,
+		&format!("/api/executions/{}/message", run.id),
+		json!({"content":"","idempotency_key":Uuid::new_v4(),"attachment_ids":[Uuid::new_v4()]}),
+	)
+	.await;
+	assert_eq!(status, 409, "{refused}");
+	assert_eq!(refused["code"], "projection_retired");
+	drop(app);
+	let harness = aidash_server::harness::Harness { federation };
+	assert!(harness.worker_once().await.unwrap());
+	let failed = store.run(&ACME, run.id).await.unwrap();
+	let error = failed.error.as_deref().unwrap_or_default();
+	assert!(
+		error.starts_with("PROJECTION_RETIRED:") && error.contains(retired),
+		"{failed:?}"
+	);
+	assert!(failed.recovery.retry.is_none());
+	let usage: Option<Uuid> = sqlx::query_scalar(
+		&Query::select()
+			.column("attempt_id")
+			.from("inference_usage")
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(usage, None);
+
+	for _ in 0..3 {
+		if store.run(&ACME, run.id).await.unwrap().phase() == RunPhase::Failed {
+			break;
+		}
+		assert!(harness.worker_once().await.unwrap());
+	}
+	assert_eq!(
+		store.run(&ACME, run.id).await.unwrap().phase(),
+		RunPhase::Failed
+	);
+	assert_eq!(
+		store.task(&ACME, task.id).await.unwrap().status,
+		TaskStatus::Failed
+	);
 	cleanup(store, &url, &schema).await;
 }
 
@@ -310,7 +479,7 @@ async fn lease_fencing_and_uncertain_effect_reconciliation(
 	let registry = Registry::new(store.pool.clone(), &store.deployment).unwrap();
 	let agent = seed(&registry).await;
 	let w = store
-		.create_workspace(&ACME, "alice", "Journal", "Recover safely")
+		.create_thread(&ACME, "alice", "Journal")
 		.await
 		.unwrap();
 	let task = store
@@ -447,7 +616,7 @@ async fn lease_fencing_and_uncertain_effect_reconciliation(
 		let query_bind_1 = run.id;
 		sqlx::query(
 			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("runs"))
+				.table(reinhardt::query::Alias::new("task_executions"))
 				.value_expr(
 					reinhardt::query::Alias::new("lease_until"),
 					reinhardt::query::Expr::cust("CURRENT_TIMESTAMP - INTERVAL '1 SECOND'"),
@@ -644,7 +813,7 @@ async fn a_refused_invocation_is_accepted_and_resume_starts_it_again(
 	let registry = Registry::new(store.pool.clone(), &store.deployment).unwrap();
 	let agent = seed(&registry).await;
 	let w = store
-		.create_workspace(&ACME, "alice", "Refusals", "Resume refused calls")
+		.create_thread(&ACME, "alice", "Refusals")
 		.await
 		.unwrap();
 	let task = store
@@ -818,12 +987,12 @@ async fn human_requests_controls_and_cancellation_keep_decisions_durable(
 	let (store, url, schema) = _store_fixture.clone().await.parts();
 	let registry = Registry::new(store.pool.clone(), &store.deployment).unwrap();
 	let agent = seed(&registry).await;
-	let workspace = store
-		.create_workspace(&ACME, "alice", "Controls", "Keep human decisions durable")
+	let thread = store
+		.create_thread(&ACME, "alice", "Controls")
 		.await
 		.unwrap();
 	let task = store
-		.create_task(&ACME, workspace.id, &new_task(), "human", None)
+		.create_task(&ACME, thread.id, &new_task(), "human", None)
 		.await
 		.unwrap();
 	let federation = _api_runtime.await.federation;
@@ -833,7 +1002,7 @@ async fn human_requests_controls_and_cancellation_keep_decisions_durable(
 		federation: federation.clone(),
 	};
 	let outage_pause = Query::update()
-		.table(Alias::new("runs"))
+		.table(Alias::new("task_executions"))
 		.value(Alias::new("control"), "PAUSED")
 		.value(Alias::new("error"), "identity status unavailable")
 		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)))
@@ -913,7 +1082,7 @@ async fn human_requests_controls_and_cancellation_keep_decisions_durable(
 	let response = http_client
 		.request(
 			Method::POST,
-			router.url(format!("/api/runs/{}/message", run.id)),
+			router.url(format!("/api/executions/{}/message", run.id)),
 		)
 		.header("Authorization", format!("Bearer {token}"))
 		.header("content-type", "application/json")
@@ -922,7 +1091,7 @@ async fn human_requests_controls_and_cancellation_keep_decisions_durable(
 		.await
 		.unwrap();
 	assert_eq!(response.status(), StatusCode::OK);
-	let snapshot = store.snapshot(&ACME, workspace.id).await.unwrap();
+	let snapshot = store.snapshot(&ACME, thread.id).await.unwrap();
 	assert_eq!(snapshot.messages[0].sender, "alice");
 	store
 		.control(
@@ -977,7 +1146,10 @@ fn federation(
 				.unwrap()
 				.with_keyless_origins(store.keyless.clone()),
 			config: Config {
+				smtp: None,
 				scratch_policy: Default::default(),
+				egress_prices: Default::default(),
+				credential_max_seconds: 90 * 24 * 60 * 60,
 				deployment: store.deployment.clone(),
 				endpoint: "http://127.0.0.1:18080".into(),
 				database_url: store.pool.connect_options().to_url_lossy().to_string(),
@@ -1003,6 +1175,7 @@ fn federation(
 				tier_limits: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
 				preview: None,
 				dashboard_origin: "http://localhost:3000".into(),
+				transaction_seed_key: [7; 32],
 			},
 			client: peer_client,
 			notify: Arc::new(tokio::sync::Notify::new()),
@@ -1016,17 +1189,12 @@ fn federation(
 	.shared()
 }
 
-async fn running_task(
-	f: &Federation,
-	agent: &Entry,
-	workspace: Uuid,
-	parent: Option<Uuid>,
-) -> Task {
+async fn running_task(f: &Federation, agent: &Entry, thread: Uuid, parent: Option<Uuid>) -> Task {
 	let store = &f.store;
 	let mut input = new_task();
 	input.parent_id = parent;
 	let task = store
-		.create_task(&ACME, workspace, &input, "alice", None)
+		.create_task(&ACME, thread, &input, "alice", None)
 		.await
 		.unwrap();
 	let owner = qualified_agent(
@@ -1064,7 +1232,7 @@ async fn final_response(store: &Store, task: Uuid) {
 		let query_bind_2 = common::tool_pending(json!({"response":response,"cursor":0}));
 		sqlx::query(
 			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("runs"))
+				.table(reinhardt::query::Alias::new("task_executions"))
 				.value_expr(
 					reinhardt::query::Alias::new("phase"),
 					reinhardt::query::Expr::cust("'TOOL_CALL'"),
@@ -1105,23 +1273,18 @@ async fn parent_can_finish_after_explicit_child_abandonment(
 	let f = _federation.await.federation;
 	let token = common::tenant_token(&store, "acme").await;
 	let agent = seed(&f.registry).await;
-	let workspace = store
-		.create_workspace(
-			&ACME,
-			"alice",
-			"Partial results",
-			"Resolve terminal children",
-		)
+	let thread = store
+		.create_thread(&ACME, "alice", "Partial results")
 		.await
 		.unwrap();
-	let parent = running_task(&f, &agent, workspace.id, None).await;
+	let parent = running_task(&f, &agent, thread.id, None).await;
 	let mut children = Vec::new();
 	for status in [
 		TaskStatus::Failed,
 		TaskStatus::Blocked,
 		TaskStatus::Cancelled,
 	] {
-		let child = running_task(&f, &agent, workspace.id, Some(parent.id)).await;
+		let child = running_task(&f, &agent, thread.id, Some(parent.id)).await;
 		let child = store
 			.transition(
 				&ACME,
@@ -1136,7 +1299,7 @@ async fn parent_can_finish_after_explicit_child_abandonment(
 			let query_bind_1 = child.id;
 			sqlx::query(
 				&reinhardt::query::Query::update()
-					.table(reinhardt::query::Alias::new("runs"))
+					.table(reinhardt::query::Alias::new("task_executions"))
 					.value_expr(
 						reinhardt::query::Alias::new("control"),
 						reinhardt::query::Expr::cust("'PAUSED'"),
@@ -1165,7 +1328,7 @@ async fn parent_can_finish_after_explicit_child_abandonment(
 				.expr(reinhardt::query::SimpleExpr::from(
 					reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
 				))
-				.from(reinhardt::query::Alias::new("runs"))
+				.from(reinhardt::query::Alias::new("task_executions"))
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(task_id = ?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
@@ -1233,17 +1396,14 @@ async fn parent_can_finish_after_explicit_child_abandonment(
 	);
 	assert_eq!(
 		store
-			.snapshot(&ACME, workspace.id)
+			.snapshot(&ACME, thread.id)
 			.await
 			.unwrap()
 			.artifacts
 			.len(),
 		1
 	);
-	let events = store
-		.events(&ACME, 0, Some(workspace.id), 1000)
-		.await
-		.unwrap();
+	let events = store.events(&ACME, 0, Some(thread.id), 1000).await.unwrap();
 	assert_eq!(
 		events
 			.iter()
@@ -1284,11 +1444,11 @@ async fn successful_tool_retry_resets_the_next_invocation_budget(
 		.await
 		.unwrap();
 	let agent = f.registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("agent", "retry-agent", json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Test retries","schema_version":1,"bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"retry-tool","version":"1.0.0"},"alias":"plugin_0","narrow":{}}],"remove_default":[]}))).await.unwrap();
-	let workspace = store
-		.create_workspace(&ACME, "alice", "Retries", "Independent budgets")
+	let thread = store
+		.create_thread(&ACME, "alice", "Retries")
 		.await
 		.unwrap();
-	let task = running_task(&f, &agent, workspace.id, None).await;
+	let task = running_task(&f, &agent, thread.id, None).await;
 	let response = aidash_server::provider::ModelResponse {
 		tool_calls: (1..=2)
 			.map(|call| aidash_server::provider::ToolCall {
@@ -1311,7 +1471,7 @@ async fn successful_tool_retry_resets_the_next_invocation_budget(
 		};
 		sqlx::query(
 			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("runs"))
+				.table(reinhardt::query::Alias::new("task_executions"))
 				.value_expr(
 					reinhardt::query::Alias::new("phase"),
 					reinhardt::query::Expr::cust("'TOOL_CALL'"),
@@ -1346,7 +1506,7 @@ async fn successful_tool_retry_resets_the_next_invocation_budget(
 				.expr(reinhardt::query::SimpleExpr::from(
 					reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
 				))
-				.from(reinhardt::query::Alias::new("runs"))
+				.from(reinhardt::query::Alias::new("task_executions"))
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(task_id = ?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
@@ -1400,7 +1560,7 @@ async fn integration_failures_reach_the_agent_without_replay_or_schema_escape(
 		.keyless
 		.permit_origin_of(&endpoint)
 		.unwrap();
-	federation.registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model", "web-model", json!({"provider":"openrouter","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await.unwrap();
+	federation.registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model", "web-model", json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await.unwrap();
 	federation
 		.registry
 		.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), { let mut tool = entry(
@@ -1411,11 +1571,11 @@ async fn integration_failures_reach_the_agent_without_replay_or_schema_escape(
 		.await
 		.unwrap();
 	let agent = federation.registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("agent", "web-research", json!({"model":{"id":"web-model","version":"1.0.0"},"instructions":"Use available public evidence","schema_version":1,"bindings":[{"kind":"tool","target":{"registry_deployment":federation.config.deployment,"id":"web-fetch","version":"1.0.0"},"alias":"plugin_0","narrow":{}}],"remove_default":[]}))).await.unwrap();
-	let workspace = store
-		.create_workspace(&ACME, "alice", "Web research", "Use available evidence")
+	let thread = store
+		.create_thread(&ACME, "alice", "Web research")
 		.await
 		.unwrap();
-	let task = running_task(&federation, &agent, workspace.id, None).await;
+	let task = running_task(&federation, &agent, thread.id, None).await;
 	let harness = Harness { federation };
 	for _ in 0..40 {
 		let progress = harness.worker_once().await.unwrap();
@@ -1455,16 +1615,16 @@ async fn integration_failures_reach_the_agent_without_replay_or_schema_escape(
 		"each permitted source is fetched once"
 	);
 	assert_eq!(
-		store.snapshot(&ACME, workspace.id).await.unwrap().artifacts[0].content,
+		store.snapshot(&ACME, thread.id).await.unwrap().artifacts[0].content,
 		json!("Used alternate evidence")
 	);
 	assert!(
 		!store
-			.events(&ACME, 0, Some(workspace.id), 100)
+			.events(&ACME, 0, Some(thread.id), 100)
 			.await
 			.unwrap()
 			.iter()
-			.any(|event| event.kind == "run.retrying")
+			.any(|event| event.kind == "execution.retrying")
 	);
 	drop(server);
 	cleanup(store, &database_url, &schema).await;
@@ -1497,7 +1657,7 @@ async fn a_run_that_hits_a_statement_timeout_waits_and_completes(
 		.keyless
 		.permit_origin_of(&endpoint)
 		.unwrap();
-	federation.registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model", "web-model", json!({"provider":"openrouter","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await.unwrap();
+	federation.registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("model", "web-model", json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}))).await.unwrap();
 	federation
 		.registry
 		.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), { let mut tool = entry(
@@ -1508,10 +1668,7 @@ async fn a_run_that_hits_a_statement_timeout_waits_and_completes(
 		.await
 		.unwrap();
 	let agent = federation.registry.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry("agent", "web-research", json!({"model":{"id":"web-model","version":"1.0.0"},"instructions":"Use available public evidence","schema_version":1,"bindings":[{"kind":"tool","target":{"registry_deployment":federation.config.deployment,"id":"web-fetch","version":"1.0.0"},"alias":"plugin_0","narrow":{}}],"remove_default":[]}))).await.unwrap();
-	let workspace = store
-		.create_workspace(&ACME, "alice", "Waits", "Use available evidence")
-		.await
-		.unwrap();
+	let thread = store.create_thread(&ACME, "alice", "Waits").await.unwrap();
 	// The first artifact of this test fails the way a fired statement limit does.
 	let owner = common::owner_pool(store.pool.fixture_driver()).await;
 	for ddl in [
@@ -1524,7 +1681,7 @@ async fn a_run_that_hits_a_statement_timeout_waits_and_completes(
 	] {
 		sqlx::query(ddl).execute(&owner).await.unwrap();
 	}
-	let task = running_task(&federation, &agent, workspace.id, None).await;
+	let task = running_task(&federation, &agent, thread.id, None).await;
 	let harness = Harness { federation };
 	// Act: the retry is due a second after the failure.
 	for _ in 0..80 {
@@ -1549,15 +1706,15 @@ async fn a_run_that_hits_a_statement_timeout_waits_and_completes(
 	);
 	assert!(
 		store
-			.events(&ACME, 0, Some(workspace.id), 100)
+			.events(&ACME, 0, Some(thread.id), 100)
 			.await
 			.unwrap()
 			.iter()
-			.any(|event| event.kind == "run.retrying"),
+			.any(|event| event.kind == "execution.retrying"),
 		"the Run waited instead of failing"
 	);
 	assert_eq!(
-		store.snapshot(&ACME, workspace.id).await.unwrap().artifacts[0].content,
+		store.snapshot(&ACME, thread.id).await.unwrap().artifacts[0].content,
 		json!("Used alternate evidence")
 	);
 	owner.close().await;
@@ -1576,11 +1733,11 @@ async fn child_creation_and_parent_completion_are_serialized(
 	let (store, url, schema) = _store_fixture.clone().await.parts();
 	let f = _federation.await.federation;
 	let agent = seed(&f.registry).await;
-	let workspace = store
-		.create_workspace(&ACME, "alice", "Children", "Atomic completion")
+	let thread = store
+		.create_thread(&ACME, "alice", "Children")
 		.await
 		.unwrap();
-	let parent = running_task(&f, &agent, workspace.id, None).await;
+	let parent = running_task(&f, &agent, thread.id, None).await;
 	let mut input = new_task();
 	input.parent_id = Some(parent.id);
 	let artifact = ArtifactInput {
@@ -1589,7 +1746,7 @@ async fn child_creation_and_parent_completion_are_serialized(
 		content: json!("done"),
 	};
 	let (child, completed) = tokio::join!(
-		store.create_task(&ACME, workspace.id, &input, "human", Some("child")),
+		store.create_task(&ACME, thread.id, &input, "human", Some("child")),
 		store.complete(
 			&ACME,
 			parent.id,
@@ -1630,7 +1787,7 @@ async fn child_creation_and_parent_completion_are_serialized(
 			.unwrap();
 		assert_eq!(
 			store
-				.create_task(&ACME, workspace.id, &input, "human", Some("child"))
+				.create_task(&ACME, thread.id, &input, "human", Some("child"))
 				.await
 				.unwrap()
 				.id,
@@ -1639,7 +1796,7 @@ async fn child_creation_and_parent_completion_are_serialized(
 	}
 	assert!(
 		store
-			.create_task(&ACME, workspace.id, &input, "human", Some("new-child"))
+			.create_task(&ACME, thread.id, &input, "human", Some("new-child"))
 			.await
 			.is_err()
 	);
@@ -1675,11 +1832,11 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 		)
 		.await
 		.unwrap();
-	let workspace = store
-		.create_workspace(&ACME, "alice", "Skill read", "Read a bundled guide")
+	let thread = store
+		.create_thread(&ACME, "alice", "Skill read")
 		.await
 		.unwrap();
-	let task = running_task(&f, &agent, workspace.id, None).await;
+	let task = running_task(&f, &agent, thread.id, None).await;
 	let response = aidash_server::provider::ModelResponse {
 		tool_calls: vec![aidash_server::provider::ToolCall {
 			id: "read-guide".into(),
@@ -1695,7 +1852,7 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 		);
 		sqlx::query(
 			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("runs"))
+				.table(reinhardt::query::Alias::new("task_executions"))
 				.value_expr(
 					reinhardt::query::Alias::new("phase"),
 					reinhardt::query::Expr::cust("'TOOL_CALL'"),
@@ -1724,10 +1881,18 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 	.await
 	.unwrap();
 	let run = store.runs(&ACME).await.unwrap().remove(0);
-	let aidash_server::context::ContextEvent::Tool { result, .. } = &run.context.history[0].event
-	else {
-		panic!("expected tool result")
-	};
+	let result = run
+		.context
+		.events()
+		.find_map(|event| match event {
+			aidash_server::context::ContextEvent::Tool { call, result }
+				if call.id == "read-guide" =>
+			{
+				Some(result)
+			}
+			_ => None,
+		})
+		.expect("skill_read records its Tool result");
 	let text = result["text"].as_str().unwrap();
 	assert!(!text.is_empty() && text.len() < 8000);
 	assert_eq!(result["budget_limited"], true);
@@ -1749,11 +1914,11 @@ async fn unavailable_tools_are_results_and_child_gating_advances_step(
 	let (store, url, schema) = _store_fixture.clone().await.parts();
 	let f = _federation.await.federation;
 	let agent = seed(&f.registry).await;
-	let workspace = store
-		.create_workspace(&ACME, "alice", "Recovery", "Repair model errors")
+	let thread = store
+		.create_thread(&ACME, "alice", "Recovery")
 		.await
 		.unwrap();
-	let parent = running_task(&f, &agent, workspace.id, None).await;
+	let parent = running_task(&f, &agent, thread.id, None).await;
 	let response = aidash_server::provider::ModelResponse {
 		tool_calls: vec![aidash_server::provider::ToolCall {
 			id: "bad".into(),
@@ -1767,7 +1932,7 @@ async fn unavailable_tools_are_results_and_child_gating_advances_step(
 		let query_bind_2 = common::tool_pending(json!({"response":response,"cursor":0}));
 		sqlx::query(
 			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("runs"))
+				.table(reinhardt::query::Alias::new("task_executions"))
 				.value_expr(
 					reinhardt::query::Alias::new("phase"),
 					reinhardt::query::Expr::cust("'TOOL_CALL'"),
@@ -1800,7 +1965,7 @@ async fn unavailable_tools_are_results_and_child_gating_advances_step(
 				.expr(reinhardt::query::SimpleExpr::from(
 					reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
 				))
-				.from(reinhardt::query::Alias::new("runs"))
+				.from(reinhardt::query::Alias::new("task_executions"))
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(task_id = ?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
@@ -1812,16 +1977,21 @@ async fn unavailable_tools_are_results_and_child_gating_advances_step(
 	}
 	.unwrap();
 	assert_eq!(json!(run.state)["data"]["cursor"], 1);
-	assert!(
-		json!(run.context)["history"][0]["event"]["result"]["error"]
-			.as_str()
-			.unwrap()
-			.contains("missing_tool")
-	);
+	let result = run
+		.context
+		.events()
+		.find_map(|event| match event {
+			aidash_server::context::ContextEvent::Tool { call, result } if call.id == "bad" => {
+				Some(result)
+			}
+			_ => None,
+		})
+		.expect("the unavailable Tool still records a result");
+	assert!(result["error"].as_str().unwrap().contains("missing_tool"));
 	let mut input = new_task();
 	input.parent_id = Some(parent.id);
 	let child = store
-		.create_task(&ACME, workspace.id, &input, "human", None)
+		.create_task(&ACME, thread.id, &input, "human", None)
 		.await
 		.unwrap();
 	// A child somebody is running holds the parent. (An open child nobody has
@@ -1864,7 +2034,7 @@ async fn unavailable_tools_are_results_and_child_gating_advances_step(
 		);
 		sqlx::query(
 			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("runs"))
+				.table(reinhardt::query::Alias::new("task_executions"))
 				.value_expr(
 					reinhardt::query::Alias::new("phase"),
 					reinhardt::query::Expr::cust("'TOOL_CALL'"),
@@ -1910,20 +2080,20 @@ async fn an_agent_runs_only_on_a_node_that_approved_it(
 	let second_name = common::second_node_in(f.store.pool.fixture_driver(), "acme").await;
 	let second = f.store.deployment.node(second_name.clone());
 	assert_ne!(first, second);
-	let workspace = f
+	let thread = f
 		.store
-		.create_workspace(&ACME, "alice", "Build", "Run on another Node")
+		.create_thread(&ACME, "alice", "Build")
 		.await
 		.unwrap();
-	sqlx::query("UPDATE workspaces SET node = $1 WHERE id = $2")
+	sqlx::query("UPDATE threads SET node = $1 WHERE id = $2")
 		.bind(second_name.as_str())
-		.bind(workspace.id)
+		.bind(thread.id)
 		.execute(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	let task = f
 		.store
-		.create_task(&ACME, workspace.id, &new_task(), "human", None)
+		.create_task(&ACME, thread.id, &new_task(), "human", None)
 		.await
 		.unwrap();
 
@@ -2018,13 +2188,13 @@ async fn registry_event_and_conversation_creation_roll_back_as_units(
 	.execute(&owner)
 	.await
 	.unwrap();
-	let response=http_client.request(Method::POST, app.url("/api/conversations"))
+	let response=http_client.request(Method::POST, app.url("/api/threads"))
 		.header("authorization", format!("Bearer {token}"))
 		.header("content-type","application/json")
-		.body(json!({"title":"Atomic","goal":"Must roll back","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}).to_string())
+		.body(json!({"title":"Atomic","request":"Must roll back","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}).to_string())
 		.send().await.unwrap();
 	assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-	assert!(store.workspaces(&ACME).await.unwrap().is_empty());
+	assert!(store.threads(&ACME).await.unwrap().is_empty());
 	cleanup(store, &url, &schema).await;
 }
 
@@ -2158,16 +2328,11 @@ async fn recovery_publishes_reconciliation_marker_with_the_request(
 		)
 		.await
 		.unwrap();
-	let workspace = store
-		.create_workspace(
-			&ACME,
-			"alice",
-			"Reconcile",
-			"Never expose an incomplete request",
-		)
+	let thread = store
+		.create_thread(&ACME, "alice", "Reconcile")
 		.await
 		.unwrap();
-	let task = running_task(&f, &agent, workspace.id, None).await;
+	let task = running_task(&f, &agent, thread.id, None).await;
 	let response = aidash_server::provider::ModelResponse {
 		tool_calls: vec![aidash_server::provider::ToolCall {
 			id: "unsafe".into(),
@@ -2181,7 +2346,7 @@ async fn recovery_publishes_reconciliation_marker_with_the_request(
 		let query_bind_2 = common::tool_pending(json!({"response":response,"cursor":0}));
 		sqlx::query(
 			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("runs"))
+				.table(reinhardt::query::Alias::new("task_executions"))
 				.value_expr(
 					reinhardt::query::Alias::new("phase"),
 					reinhardt::query::Expr::cust("'TOOL_CALL'"),
@@ -2214,7 +2379,7 @@ async fn recovery_publishes_reconciliation_marker_with_the_request(
 		let query_bind_1 = run.id;
 		sqlx::query(
 			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("runs"))
+				.table(reinhardt::query::Alias::new("task_executions"))
 				.value_expr(
 					reinhardt::query::Alias::new("lease_until"),
 					reinhardt::query::Expr::cust("CURRENT_TIMESTAMP - INTERVAL '1 SECOND'"),
@@ -2309,11 +2474,11 @@ async fn agent_tools_attach_children_and_clusters_require_existing_agents(
 		.await
 		.unwrap();
 	common::approve_agent(&f, "acme", &agent).await;
-	let workspace = store
-		.create_workspace(&ACME, "alice", "Agent tool", "Await delegated results")
+	let thread = store
+		.create_thread(&ACME, "alice", "Agent tool")
 		.await
 		.unwrap();
-	let task = running_task(&f, &delegating, workspace.id, None).await;
+	let task = running_task(&f, &delegating, thread.id, None).await;
 	let response = aidash_server::provider::ModelResponse {
 		tool_calls: [
 			json!({"title":"Child","description":"Delegated work"}),
@@ -2334,7 +2499,7 @@ async fn agent_tools_attach_children_and_clusters_require_existing_agents(
 		let query_bind_2 = common::tool_pending(json!({"response":response,"cursor":0}));
 		sqlx::query(
 			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("runs"))
+				.table(reinhardt::query::Alias::new("task_executions"))
 				.value_expr(
 					reinhardt::query::Alias::new("phase"),
 					reinhardt::query::Expr::cust("'TOOL_CALL'"),
@@ -2358,14 +2523,14 @@ async fn agent_tools_attach_children_and_clusters_require_existing_agents(
 	.unwrap();
 	let harness = aidash_server::harness::Harness { federation: f };
 	let children = async || -> Vec<Option<Uuid>> {
-		let query_bind_1 = workspace.id;
+		let query_bind_1 = thread.id;
 		let query_bind_2 = task.id;
 		sqlx::query_scalar(
 			&reinhardt::query::Query::select()
 				.column(reinhardt::query::Alias::new("parent_id"))
 				.from(reinhardt::query::Alias::new("tasks"))
 				.and_where(SimpleExpr::CustomWithExpr(
-					"(workspace_id = ? AND id <> ?)".to_owned(),
+					"(thread_id = ? AND id <> ?)".to_owned(),
 					vec![
 						Expr::value(query_bind_1.to_owned()).into(),
 						Expr::value(query_bind_2.to_owned()).into(),
@@ -2389,7 +2554,7 @@ async fn agent_tools_attach_children_and_clusters_require_existing_agents(
 		sqlx::query_scalar(
 			&reinhardt::query::Query::select()
 				.expr(reinhardt::query::Expr::cust("COUNT(*)"))
-				.from_as(reinhardt::query::Alias::new("runs"), reinhardt::query::Alias::new("r"))
+				.from_as(reinhardt::query::Alias::new("task_executions"), reinhardt::query::Alias::new("r"))
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(r.task_id IN (SELECT id FROM tasks WHERE parent_id = ?) AND r.agent_id = 'research')"
 						.to_owned(),
@@ -2473,9 +2638,7 @@ fn rejected_sources_router(
 			let endpoint = format!("http://{}", request.headers["host"].to_str().unwrap());
 let forbidden_host = format!("http://localhost:{}/blocked", reqwest::Url::parse(&endpoint).unwrap().port().unwrap());
 			async move {
-				let context: serde_json::Value = serde_json::from_str(
-					body["messages"][1]["content"].as_str().unwrap()
-				).unwrap();
+				let context: serde_json::Value = crate::common::captured_context(&body);
 				let history: Vec<_> = context["history"].as_array().unwrap().iter().filter(|event|event.get("call").is_some()).collect();
 				let next = match history.len() {
 					0 => Some(format!("{endpoint}/blocked")),
@@ -2494,7 +2657,7 @@ let forbidden_host = format!("http://localhost:{}/blocked", reqwest::Url::parse(
 						Some(forbidden_host)
 					}
 					4 => {
-						assert!(history[3]["result"]["error"].as_str().unwrap().contains("does not match"));
+						assert!(history[3]["result"]["error"].as_str().unwrap().contains("expected a string matching"));
 						None
 					}
 					_ => panic!("unexpected inference after final response"),
@@ -2521,7 +2684,10 @@ fn authenticated_runtime(
 		runtime.federation.store = store.clone();
 		runtime.federation.registry = Registry::new(store.pool.clone(), &store.deployment).unwrap();
 		runtime.federation.config = Config {
+			smtp: None,
 			scratch_policy: Default::default(),
+			egress_prices: Default::default(),
+			credential_max_seconds: 90 * 24 * 60 * 60,
 			deployment: store.deployment.clone(),
 			endpoint: "http://127.0.0.1:18080".into(),
 			database_url: runtime.url.clone(),
@@ -2547,6 +2713,7 @@ fn authenticated_runtime(
 			tier_limits: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
 			preview: None,
 			dashboard_origin: "http://localhost:3000".into(),
+			transaction_seed_key: [7; 32],
 		};
 		runtime.federation.client = http_client;
 		runtime
@@ -2556,9 +2723,6 @@ fn authenticated_runtime(
 }
 #[path = "postgres/inference_usage.rs"]
 mod inference_usage;
-
-#[path = "postgres/research.rs"]
-mod research;
 
 #[rstest::fixture]
 fn outbox_store(#[from(common::runtime)] runtime: common::RuntimeFuture) -> StoreFuture {

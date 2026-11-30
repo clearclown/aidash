@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { bytesFromGiB, millisFromCores } from "./scratch-settings";
+import {
+  bytesFromGiB,
+  isScratchUnavailable,
+  millisFromCores,
+  loadScratchSpaces,
+} from "./scratch-settings";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ApiError, dashboardContext, transportGeneration } from "./transport";
@@ -34,6 +39,19 @@ const split = (value: string) =>
     .split("\n")
     .map((s) => s.trim())
     .filter(Boolean);
+
+function serviceReasonKey(reason: string | null | undefined) {
+  switch (reason) {
+    case "approval_limited":
+      return "scratchServiceApprovalLimited";
+    case "not_found":
+      return "scratchServiceNotFound";
+    case "limits_exceeded":
+      return "scratchServiceLimitsExceeded";
+    default:
+      return "scratchServiceNotApproved";
+  }
+}
 
 function Edit({
   space,
@@ -147,6 +165,15 @@ function Edit({
         />
       </Field>
       <Hint>{t("scratchServicesShared")}</Hint>
+      {(space.external_service_status ?? [])
+        .filter((service) => !service.usable)
+        .map((service) => (
+          <Notice key={service.id}>
+            {t("scratchServiceUnusable")
+              .replace("{id}", service.id)
+              .replace("{reason}", t(serviceReasonKey(service.reason)))}
+          </Notice>
+        ))}
       <Field label={t("scratchCpu")}>
         <Input
           type="number"
@@ -174,9 +201,16 @@ function Edit({
           min={1 / gib}
           step="any"
           max={limits.ceilings.daily_sent_bytes / gib}
-          value={settings.daily_sent_bytes / gib}
+          value={
+            settings.daily_sent_bytes == null
+              ? ""
+              : settings.daily_sent_bytes / gib
+          }
           onChange={(e) =>
-            change("daily_sent_bytes", bytesFromGiB(e.target.value))
+            change(
+              "daily_sent_bytes",
+              e.target.value ? bytesFromGiB(e.target.value) : null,
+            )
           }
         />
       </Field>
@@ -186,9 +220,16 @@ function Edit({
           min={1 / gib}
           step="any"
           max={limits.ceilings.daily_received_bytes / gib}
-          value={settings.daily_received_bytes / gib}
+          value={
+            settings.daily_received_bytes == null
+              ? ""
+              : settings.daily_received_bytes / gib
+          }
           onChange={(e) =>
-            change("daily_received_bytes", bytesFromGiB(e.target.value))
+            change(
+              "daily_received_bytes",
+              e.target.value ? bytesFromGiB(e.target.value) : null,
+            )
           }
         />
       </Field>
@@ -291,10 +332,10 @@ function Edit({
     </div>
   );
 }
-/** Names the Scratch Space of an open Workspace. Reading a Workspace does not
+/** Names the Scratch Space of an open Thread. Reading a Thread does not
  *  grant the space, so only people who may use it learn its name; the server
  *  refuses everyone else, and refuses a deleted space the same way. */
-export function WorkspaceScratchSpace({
+export function ThreadScratchSpace({
   id,
   channel,
 }: {
@@ -308,12 +349,13 @@ export function WorkspaceScratchSpace({
     retry: false,
   });
   if (space.isError) {
-    const refused =
-      space.error instanceof ApiError &&
-      (space.error.status === 403 || space.error.status === 404);
     return (
       <p className="text-xs text-muted-foreground">
-        {t(refused ? "scratchUnavailable" : "scratchReadError")}
+        {t(
+          isScratchUnavailable(space.error)
+            ? "scratchUnavailable"
+            : "scratchReadError",
+        )}
       </p>
     );
   }
@@ -324,7 +366,7 @@ export function WorkspaceScratchSpace({
         <Link
           to="/$section"
           params={{ section: "settings" }}
-          // The channel keeps the Workspace's Node selected in settings.
+          // The channel keeps the Thread's Node selected in settings.
           search={{ view: "node", channel, focus: space.data.id }}
           className="text-brand underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-ring"
         >
@@ -348,11 +390,18 @@ export function ScratchSpacesSettings({ focus }: { focus?: string }) {
     queryKey: [
       "scratch-spaces",
       node,
+      focus,
       dashboardContext(),
       transportGeneration(),
     ],
     enabled: !!node,
-    queryFn: () => scratchList({ node: node ?? "" }),
+    queryFn: () =>
+      loadScratchSpaces(
+        node ?? "",
+        focus,
+        () => scratchList({ node: node ?? "" }),
+        scratchRead,
+      ),
   });
   const limits = useQuery({
     queryKey: [
@@ -364,14 +413,14 @@ export function ScratchSpacesSettings({ focus }: { focus?: string }) {
     enabled: !!node,
     queryFn: () => scratchLimits({ node: node ?? "" }),
   });
-  const space = list.data?.find((value) => value.id === id);
+  const space = list.data?.spaces.find((value) => value.id === id);
   const section = useRef<HTMLElement>(null);
   // Scroll only once the settings form is rendered, or the page is still too
   // short to bring the section to the top.
   const focused =
     !!focus &&
     !!limits.data &&
-    !!list.data?.some((value) => value.id === focus);
+    !!list.data?.spaces.some((value) => value.id === focus);
   useEffect(() => {
     if (focused) section.current?.scrollIntoView({ block: "start" });
   }, [focused]);
@@ -406,7 +455,7 @@ export function ScratchSpacesSettings({ focus }: { focus?: string }) {
       <Field label={t("scratchChoose")}>
         <NativeSelect value={id} onChange={(e) => setId(e.target.value)}>
           <option value="">{t("scratchChoose")}</option>
-          {list.data?.map((s) => (
+          {list.data?.spaces.map((s) => (
             <option key={s.id} value={s.id}>
               {s.name} · {s.id.slice(0, 8)}
             </option>
@@ -415,6 +464,9 @@ export function ScratchSpacesSettings({ focus }: { focus?: string }) {
       </Field>
       {(list.isError || limits.isError) && (
         <Notice role="alert">{t("scratchLoadError")}</Notice>
+      )}
+      {list.isSuccess && list.data.unavailable && id === focus && (
+        <Notice role="alert">{t("scratchUnavailable")}</Notice>
       )}
       {space?.expired && <Notice>{t("scratchExpired")}</Notice>}
       {space && limits.data && (

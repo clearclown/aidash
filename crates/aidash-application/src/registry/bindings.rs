@@ -67,7 +67,7 @@ pub async fn normalize_agent(
 	}
 	let config: AgentBindings = serde_json::from_value(entry.config.clone())
 		.map_err(|error| Error::Invalid(format!("invalid Agent config: {error}")))?;
-	let mut replacement = None;
+	let mut hooks = BTreeSet::new();
 	for binding in config
 		.bindings
 		.iter()
@@ -90,23 +90,16 @@ pub async fn normalize_agent(
 		let decider: aidash_domain::decision::DeciderConfig =
 			serde_json::from_value(definition.config)?;
 		decider.validate()?;
-		if decider.hook == aidash_domain::decision::Hook::Compaction
-			&& replacement.replace(binding.target.clone()).is_some()
-		{
+		if !hooks.insert(decider.hook) {
 			return Err(Error::Invalid(
 				"an Agent must bind at most one Decider per hook".into(),
 			));
 		}
 	}
-	if let Some(saved) = &entry.binding_normalization {
-		if saved.compaction_override != replacement {
-			return Err(Error::Invalid(
-				"Agent normalization differs from its exact Decider definitions".into(),
-			));
-		}
+	if entry.binding_normalization.is_some() {
 		entry.normalized_bindings(node)?;
 	} else {
-		entry.normalize_agent_with_compaction(node, replacement.as_ref())?;
+		entry.normalize_agent(node)?;
 	}
 	Ok(())
 }
@@ -190,7 +183,10 @@ pub async fn resolve(
 	// memory source alone feeds automatic context (#617).
 	let mut memory_provider = false;
 	for Pending { normalized, .. } in &pending {
-		if normalized.binding.kind != BindingKind::Memory {
+		let kind = normalized.binding.kind;
+		if kind != BindingKind::Memory
+			&& !(remote && !config.exposure_policy().is_deferred() && kind == BindingKind::Source)
+		{
 			continue;
 		}
 		let target = &normalized.binding.target;
@@ -202,8 +198,24 @@ pub async fn resolve(
 				entry
 			}
 		};
-		memory_provider |=
-			aidash_domain::registry::bindings::memory_provider(&entry.kind, &entry.config);
+		if kind == BindingKind::Memory {
+			memory_provider |=
+				aidash_domain::registry::bindings::memory_provider(&entry.kind, &entry.config);
+		} else {
+			source_skill_support |= sources::validate_definition(&entry)?
+				.is_some_and(|source| source.requires_skill_support());
+		}
+	}
+	let remote_without_mounted_skills = remote && !source_skill_support;
+	if !memory_provider {
+		pending.push(Pending {
+			normalized: aidash_domain::registry::bindings::memory_defaults::binding(
+				&agent.registry_deployment,
+			),
+			ancestry: BTreeSet::new(),
+			lifecycle: None,
+		});
+		memory_provider = true;
 	}
 	while let Some(Pending {
 		normalized,
@@ -220,6 +232,13 @@ pub async fn resolve(
 			exposure: _,
 		} = normalized.binding;
 		let origin = normalized.origin;
+		// External services are made available to a Scratch Space, not bound
+		// by an Agent (#738). A registered version that still carries such a
+		// Binding resolves without it: its definition is not loaded, approved
+		// or pinned, and the Run gains nothing from it.
+		if kind == BindingKind::ExternalService {
+			continue;
+		}
 		target.validate()?;
 		let entry = if let Some(entry) = definitions.get(&target) {
 			entry.clone()
@@ -307,7 +326,13 @@ pub async fn resolve(
 			}
 			let descriptor: ToolDescriptor = serde_json::from_value(entry.config.clone())?;
 			config.exposure_policy().admit_tool(&descriptor)?;
-			let contract = providers.contract(&descriptor, &target)?;
+			let mut contract = providers.contract(&descriptor, &target)?;
+			if remote_without_mounted_skills
+				&& origin == BindingOrigin::Default
+				&& let Some(previous) = contract.legacy_skill_reach()
+			{
+				contract = previous;
+			}
 			validate_restrictions(&descriptor.operation, &effective_narrow)?;
 			effective_narrow = descriptor.narrow.intersect(&effective_narrow)?;
 			validate_concurrency(&contract, &effective_narrow)?;
@@ -329,7 +354,7 @@ pub async fn resolve(
 					})
 					.ok_or_else(|| Error::Invalid("missing Agent model".into()))?;
 				let model: aidash_domain::model::ModelConfig =
-					serde_json::from_value(model.config.clone())?;
+					aidash_domain::model::ModelConfig::from_stored(model.config.clone())?;
 				tool.eligible(&model)?;
 				// Mutable Tenant/delegation policy is reloaded at each send, never pinned here.
 			}
@@ -356,7 +381,24 @@ pub async fn resolve(
 			}
 			excluded_reason = memory_exclusion(origin, &descriptor.operation, memory_provider)?;
 			if remote && excluded_reason.is_none() {
-				excluded_reason = remote_exclusion(origin, &contract)?;
+				excluded_reason = remote_exclusion(origin, &contract).map_err(|error| {
+					use aidash_domain::federation::execution::{
+						PublicTool, ReceiverRefusal, Refusal,
+					};
+
+					tracing::warn!(%error, operation = %descriptor.operation, "remote tool binding refused");
+					let tool =
+						if aidash_domain::tool::providers::core_provider(&descriptor.operation)
+							== Some(descriptor.provider.as_str())
+						{
+							PublicTool::new(&descriptor.operation)
+						} else {
+							None
+						};
+					Error::RemoteExecutionRefused(Refusal::ReceiverRefused(
+						ReceiverRefusal::ToolNeverRemote { tool },
+					))
+				})?;
 			}
 			provider_contract_digest = Some(contract.digest()?);
 			if excluded_reason.is_none() {
@@ -393,13 +435,8 @@ pub async fn resolve(
 			let config: aidash_domain::decision::DeciderConfig =
 				serde_json::from_value(entry.config.clone())?;
 			config.validate()?;
-			if origin == BindingOrigin::Default
-				&& (target != defaults::compaction_reference(&agent.registry_deployment)
-					|| config.hook != aidash_domain::decision::Hook::Compaction)
-			{
-				return Err(Error::Invalid(
-					"only the built-in compaction Decider may be default-bound".into(),
-				));
+			if origin != BindingOrigin::Explicit {
+				return Err(Error::Invalid("Deciders must be explicitly bound".into()));
 			}
 			if !decision_hooks.insert(config.hook) {
 				return Err(Error::Invalid(
@@ -419,7 +456,6 @@ pub async fn resolve(
 				BindingKind::Memory => "memory",
 				BindingKind::Source => "source",
 				BindingKind::Decider => "decider",
-				BindingKind::ExternalService => "external_service",
 				_ => unreachable!(),
 			};
 			if entry.kind != expected {
@@ -435,24 +471,9 @@ pub async fn resolve(
 			if matches!(kind, BindingKind::Memory | BindingKind::Source)
 				&& let Some(descriptor) = sources::validate_definition(&entry)?
 			{
-				if remote
-					&& matches!(
-						descriptor.source,
-						sources::NativeSource::ReferenceAttachments { .. }
-							| sources::NativeSource::SkillAttachments { .. }
-							| sources::NativeSource::SkillRoots { .. }
-					) {
-					return Err(Error::Invalid(
-						"native mounted Source is unavailable remotely".into(),
-					));
-				}
 				source_skill_support |= descriptor.requires_skill_support();
 			}
-			if kind == BindingKind::ExternalService {
-				aidash_domain::egress::definition(&entry)?;
-			} else {
-				catalog.source(&entry).await?;
-			}
+			catalog.source(&entry).await?;
 		}
 		let binding = ResolvedBinding {
 			identity: target.clone(),
@@ -541,41 +562,11 @@ pub async fn resolve(
 		.map(|(r, e)| (r.clone(), e.clone()))
 		.collect::<Vec<_>>();
 	let mut visited = BTreeSet::new();
-	let mut foreign_agents = BTreeMap::new();
 	while let Some((identity, entry)) = queue.pop() {
 		if !visited.insert(identity.clone()) {
 			continue;
 		}
 		for (reference, kind) in definition_references(&identity, &entry)? {
-			if reference.registry_deployment != identity.registry_deployment
-				&& kind == "agent"
-				&& !foreign_agents.contains_key(&reference)
-			{
-				let snapshot = catalog.foreign_agent(&reference).await?;
-				snapshot.validate()?;
-				if snapshot.agent != reference {
-					return Err(Error::Invalid(
-						"foreign Agent closure returned a different root".into(),
-					));
-				}
-				for pinned in &snapshot.definitions {
-					if let Some(existing) = definitions.get(&pinned.identity) {
-						if existing != &pinned.definition {
-							return Err(Error::Conflict(
-								"foreign Agent closures disagree on an immutable definition".into(),
-							));
-						}
-					} else {
-						definitions.insert(pinned.identity.clone(), pinned.definition.clone());
-						if definitions.len() > MAX_BINDINGS {
-							return Err(Error::Invalid(
-								"Binding dependency closure exceeds 128 definitions".into(),
-							));
-						}
-					}
-				}
-				foreign_agents.insert(reference.clone(), snapshot);
-			}
 			let dependency = if let Some(entry) = definitions.get(&reference) {
 				entry.clone()
 			} else {
@@ -688,7 +679,6 @@ pub async fn resolve(
 		remote,
 		bindings: resolved.into_values().collect(),
 		definitions,
-		foreign_agents: foreign_agents.into_values().collect(),
 		agent_plugins,
 	};
 	snapshot.validate()?;
@@ -789,7 +779,7 @@ fn validate_memory_sources(
 				Error::Invalid("memory dependency is absent from the admitted closure".into())
 			})
 	};
-	let mut workspace_provider = None;
+	let mut thread_provider = None;
 	let mut providers: Vec<_> = settings.memory.iter().cloned().collect();
 	for reference in &settings.sources {
 		let source: SourceConfig = serde_json::from_value(lookup(reference)?.config.clone())?;
@@ -800,16 +790,16 @@ fn validate_memory_sources(
 				"participant Sources require the Agent's exact primary memory provider".into(),
 			));
 		}
-		if source.scope == SourceScope::Workspace {
-			if workspace_provider
+		if source.scope == SourceScope::Thread {
+			if thread_provider
 				.as_ref()
 				.is_some_and(|p| p != &source.memory)
 			{
 				return Err(Error::Invalid(
-					"workspace Sources require one exact memory provider version".into(),
+					"thread Sources require one exact memory provider version".into(),
 				));
 			}
-			workspace_provider = Some(source.memory.clone());
+			thread_provider = Some(source.memory.clone());
 		}
 		let provider: ProviderConfig =
 			serde_json::from_value(lookup(&source.memory)?.config.clone())?;
@@ -823,8 +813,11 @@ fn validate_memory_sources(
 	let mut embedding = None;
 	for reference in providers {
 		let provider: ProviderConfig = serde_json::from_value(lookup(&reference)?.config.clone())?;
+		let Some(role) = provider.policy.embedding.as_ref() else {
+			continue;
+		};
 		let configuration: aidash_domain::semantic::EmbeddingConfig =
-			serde_json::from_value(lookup(&provider.policy.embedding)?.config.clone())?;
+			serde_json::from_value(lookup(role)?.config.clone())?;
 		if embedding
 			.as_ref()
 			.is_some_and(|previous| previous != &configuration)

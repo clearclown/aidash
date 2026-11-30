@@ -4,7 +4,7 @@ use common::upstream_fixtures as upstream;
 use reinhardt::ServerRouter as Router;
 use rstest::fixture;
 use upstream::reply;
-#[path = "../../execution/tests/support/legacy.rs"]
+#[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 use aidash_server::semantic::{self, ConfigureIndex, EmbeddingConfig, IndexSpec, VectorConfig};
 
@@ -32,36 +32,6 @@ struct ControlledContext {
 	fault: std::sync::Arc<EmbeddingFault>,
 }
 
-/// A runtime whose node holds a Cache Salt Key when `ordered`, so it can create
-/// Runs on the Ordered Projection Version.
-#[rstest::fixture]
-fn context_runtime(
-	#[default(false)] ordered: bool,
-	#[from(common::runtime)] runtime: common::RuntimeFuture,
-) -> common::RuntimeFuture {
-	use futures_util::FutureExt as _;
-	async move {
-		let mut owner = runtime.await;
-		if ordered {
-			// A node without Cache Salt Keys creates only Legacy Runs.
-			let store = &mut owner.federation.store;
-			*store = store.clone().with_cache_salt(Some(
-				aidash_integrations::inference::CacheSaltKeys::new(
-					&[aidash_integrations::inference::CacheSaltKey {
-						version: 1,
-						secret: "fixture-cache-salt-secret".into(),
-					}],
-					1,
-				)
-				.unwrap(),
-			));
-		}
-		owner
-	}
-	.boxed()
-	.shared()
-}
-
 mod controlled_context_composition {
 	// rstest 0.26.1 does not copy function-level allows onto generated partial_N functions.
 	// Each flag selects an independent context shape that tests combine through `#[with]`.
@@ -71,13 +41,10 @@ mod controlled_context_composition {
 	pub(super) async fn controlled_context(
 		#[default(true)] memory: bool,
 		#[default(true)] workspace_retrieval: bool,
-		#[default(false)] ordered: bool,
 		#[default(false)] degrade: bool,
 		#[default(false)] on_demand_memory: bool,
 		#[default(None)] selection: Option<source_selection::SelectionCase>,
-		#[from(context_runtime)]
-		#[with(ordered)]
-		_runtime: common::RuntimeFuture,
+		#[from(common::runtime)] _runtime: common::RuntimeFuture,
 		#[future(awt)]
 		#[from(common::native_application)]
 		#[with(Default::default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|r| r), _runtime.clone())]
@@ -114,47 +81,12 @@ mod controlled_context_composition {
 		let mut agent = f.registry.get(&acme, "research", "1.0.0").await.unwrap();
 		agent.version = "1.0.1".into();
 		agent.binding_normalization = None;
-		if ordered {
-			// The bootstrap model declares only Legacy; an Ordered Agent needs a
-			// model that also declares Ordered.
-			let version = agent.config["model"]["version"]
-				.as_str()
-				.unwrap()
-				.to_owned();
-			let mut model = f
-				.registry
-				.get(
-					&acme,
-					agent.config["model"]["id"].as_str().unwrap(),
-					&version,
-				)
-				.await
-				.unwrap();
-			model.id = "ordered-model".into();
-			model.binding_normalization = None;
-			model.config["projection_versions"] = json!(["legacy", "ordered"]);
-			f.registry.register(&acme, model).await.unwrap();
-			assert_eq!(
-				request(
-					&app,
-					&token,
-					"POST",
-					"/api/authorization/acme/catalog",
-					json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"ordered-model","version":version},"expected_revision":0,"enabled":true})
-				)
-				.await
-				.0,
-				200
-			);
-			agent.config["model"] = json!({"id":"ordered-model","version":version});
-			agent.config["projection_version"] = json!("ordered");
-		}
 		let mut bindings = vec![];
 		for (enabled, id, kind, adapter) in [
 			(memory, "context-memory", "memory", "semantic_memory"),
 			(
 				workspace_retrieval,
-				"context-workspace",
+				"context-thread",
 				"source",
 				"workspace_retrieval",
 			),
@@ -163,8 +95,10 @@ mod controlled_context_composition {
 				continue;
 			}
 			let mut source = json!({"adapter":adapter});
-			if degrade && adapter == "workspace_retrieval" {
-				source["on_unavailable"] = json!("degrade");
+			// `degrade` is the default since ADR 0129; `false` asks for the
+			// Outage Wait explicitly.
+			if adapter == "workspace_retrieval" {
+				source["on_unavailable"] = json!(if degrade { "degrade" } else { "pause" });
 			}
 			let mut entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Explicit native context"},"config":{"schema_version":1,"source":source}});
 			if on_demand_memory && adapter == "semantic_memory" {
@@ -180,13 +114,7 @@ mod controlled_context_composition {
 				.await
 				.unwrap();
 			assert_eq!(
-				request(
-					&app,
-					&token,
-					"POST",
-					"/api/authorization/acme/catalog",
-					json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":id,"version":"1.0.0"},"expected_revision":0,"enabled":true})
-				)
+				common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":id,"version":"1.0.0"},"expected_revision":0,"enabled":true}))
 				.await
 				.0,
 				200
@@ -206,10 +134,9 @@ mod controlled_context_composition {
 		policy["subjects"][&owner] =
 			json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 		assert_eq!(
-			request(
+			common::post(
 				&app,
 				&f.config.api_token,
-				"POST",
 				"/api/authorization/acme",
 				json!({"expected_revision":1,"bundle":policy})
 			)
@@ -218,23 +145,12 @@ mod controlled_context_composition {
 			200
 		);
 		assert_eq!(
-			request(
-				&app,
-				&token,
-				"POST",
-				"/api/authorization/acme/catalog",
-				json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.1"},"expected_revision":0,"enabled":true})
-			)
+			common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.1"},"expected_revision":0,"enabled":true}))
 			.await
 			.0,
 			200
 		);
-		let workspace = f
-			.store
-			.task(&TEST_FIXTURE, task)
-			.await
-			.unwrap()
-			.workspace_id;
+		let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
 		let embedding_endpoint = embeddings.url.clone();
 		// The embedding fixture is a Keyless endpoint on loopback (ADR 0036).
 		f.store
@@ -242,12 +158,11 @@ mod controlled_context_composition {
 			.permit_origin_of(&embedding_endpoint)
 			.unwrap();
 		let embedding_server = embeddings;
-		configure(&app, &token, workspace, &spec(&embedding_endpoint), 0).await;
+		configure(&app, &token, thread, &spec(&embedding_endpoint), 0).await;
 		assert_eq!(
-			request(
+			common::post(
 				&app,
 				&token,
-				"POST",
 				&format!("/api/tasks/{task}/claim"),
 				json!({"revision":0,"agent":{"id":"research","version":"1.0.1"}})
 			)
@@ -278,7 +193,7 @@ mod controlled_context_composition {
 			.store
 			.message_record(
 				&TEST_FIXTURE,
-				workspace,
+				thread,
 				"human",
 				"Vehicle safety",
 				Some("controlled-message"),
@@ -293,11 +208,10 @@ mod controlled_context_composition {
 			("artifact", json!({"kind":"artifact","id":artifact.id})),
 			("message", json!({"kind":"message","id":message.id})),
 		] {
-			let (status, entry) = request(
+			let (status, entry) = common::post(
 				&app,
 				&token,
-				"POST",
-				&format!("/api/workspaces/{workspace}/semantic/entries"),
+				&format!("/api/threads/{thread}/semantic/entries"),
 				json!({"key":key,"expected_revision":0,"source":source,"metadata":{}}),
 			)
 			.await;
@@ -344,7 +258,7 @@ async fn automatic_semantic_context_respects_each_agent_behavior_control(
 		"run: {:?}",
 		fixture.f.store.runs(&TEST_FIXTURE).await.unwrap()[0]
 	);
-	let semantic = &contexts[0]["current"]["semantic_memory"]["workspace"];
+	let semantic = &contexts[0]["snapshot"]["semantic_memory"]["thread"];
 	if !memory && !workspace_retrieval {
 		assert!(semantic.is_null(), "disabled retrieval: {semantic}");
 	} else {
@@ -374,18 +288,18 @@ async fn automatic_semantic_context_respects_each_agent_behavior_control(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn on_demand_memory_does_not_leak_through_an_always_workspace_source(
+async fn on_demand_memory_does_not_leak_through_an_always_thread_source(
 	#[future(awt)]
-	#[with(true, true, false, false, true)]
+	#[with(true, true, false, true)]
 	controlled_context: ControlledContext,
 ) {
 	let fixture = controlled_context;
 	fixture.worker.worker_once().await.unwrap();
 	let contexts = fixture.captured.lock().unwrap().clone();
 	assert_eq!(contexts.len(), 1);
-	let matches = contexts[0]["current"]["semantic_memory"]["workspace"]["matches"]
+	let matches = contexts[0]["snapshot"]["semantic_memory"]["thread"]["matches"]
 		.as_array()
-		.expect("workspace result remains available");
+		.expect("thread result remains available");
 	let mut kinds = matches
 		.iter()
 		.map(|item| item["source"]["kind"].as_str().unwrap())
@@ -412,7 +326,7 @@ enum Unavailable {
 	VectorBackend,
 }
 
-/// Issue #233: a local Run in a Workspace whose index has `auto_context`
+/// Issue #233: a local Run in a Thread whose index has `auto_context`
 /// enabled treats unavailable semantic retrieval as a typed, transient
 /// `unavailable` semantic failure, like a required-Home Run. The step stops
 /// before inference and retries with a persisted delay; the Run and its Task
@@ -501,16 +415,26 @@ async fn local_auto_context_semantic_outage_is_a_typed_transient_failure_for_eve
 	let retry = run.recovery.retry.as_ref().expect("a scheduled retry");
 	assert_eq!(retry.count, 1, "{unavailable:?}");
 	assert!(retry.at > chrono::Utc::now(), "{unavailable:?}");
+	// Missing vector points are retried the same way but typed apart: the
+	// index needs repair, so they pause after the retries instead of waiting
+	// (ADR 0059, ADR 0129).
+	let (reason, message) = if matches!(unavailable, Unavailable::VectorBackend) {
+		(
+			"index_repair",
+			"The semantic index is missing vector points and needs repair",
+		)
+	} else {
+		(
+			"unavailable",
+			"The semantic backend is temporarily unavailable",
+		)
+	};
 	assert_eq!(
 		serde_json::to_value(run.recovery.semantic_reason).unwrap(),
-		"unavailable",
+		reason,
 		"{unavailable:?}"
 	);
-	assert_eq!(
-		run.error.as_deref(),
-		Some("The semantic backend is temporarily unavailable"),
-		"{unavailable:?}"
-	);
+	assert_eq!(run.error.as_deref(), Some(message), "{unavailable:?}");
 	assert!(
 		!matches!(
 			&run.state,
@@ -538,23 +462,24 @@ async fn local_auto_context_semantic_outage_is_a_typed_transient_failure_for_eve
 	dispose(fixture.f, &fixture.url, &fixture.schema).await;
 }
 
-/// Issue #233: after the bounded retry a local Run under an embedding outage
-/// pauses with the typed `retries_exhausted`, keeps its Task, and continues to
-/// inference once the provider recovers and the Run is manually resumed.
+/// Issue #233, ADR 0129: after the bounded retry a local Run whose Thread
+/// source waits (`on_unavailable: pause`) enters an Outage Wait instead of a
+/// pause, keeps its Task, and goes on to inference by itself once the provider
+/// answers (or the index completes) and the wait wakes. No person resumes it.
 #[rstest::rstest]
 #[case::provider_outage(false)]
 #[case::pending_index(true)]
 #[tokio::test]
-async fn local_semantic_outage_pauses_after_bounded_retry_and_resumes_when_the_provider_recovers(
+async fn local_semantic_outage_waits_after_bounded_retry_and_goes_on_when_the_provider_recovers(
 	#[case] pending_entry: bool,
 	#[future(awt)]
 	#[with(false, true)]
 	controlled_context: ControlledContext,
 ) {
-	use aidash_server::domain::{RunControlAction, TaskStatus};
+	use aidash_server::domain::{RunState, TaskStatus, WaitingState};
 	let fixture = controlled_context;
 	if pending_entry {
-		add_pending_workspace_entry(&fixture).await;
+		add_pending_thread_entry(&fixture).await;
 	} else {
 		fixture.fault.set(Fault::Unavailable);
 	}
@@ -581,8 +506,17 @@ async fn local_semantic_outage_pauses_after_bounded_retry_and_resumes_when_the_p
 			// production path saved a delay and kept its failure counter.
 			advance_retry(&fixture, run.id).await;
 		} else {
-			assert_eq!(run.control.as_str(), "PAUSED", "{run:?}");
-			assert_eq!(reason, "retries_exhausted", "{run:?}");
+			assert_eq!(run.control.as_str(), "ACTIVE", "{run:?}");
+			// The Run retries by itself while it waits, so management offers
+			// only `wait`; `retries_exhausted` comes at the bound (ADR 0129).
+			assert_eq!(reason, "unavailable", "{run:?}");
+			assert!(run.recovery.semantic_outage_retries_exhausted(), "{run:?}");
+			assert!(run.recovery.retry.is_none(), "{run:?}");
+			assert!(
+				matches!(&run.state, RunState::Waiting(wait)
+					if matches!(wait.as_ref(), WaitingState::Outage { service, .. } if service == "Semantic context")),
+				"{run:?}"
+			);
 			assert_ne!(
 				fixture
 					.f
@@ -596,24 +530,32 @@ async fn local_semantic_outage_pauses_after_bounded_retry_and_resumes_when_the_p
 		}
 	}
 
+	let run_id = run_id.unwrap();
+	let (status, management) = common::get(
+		&fixture._fixture.application,
+		&fixture.token,
+		&format!("/api/executions/{run_id}/management"),
+	)
+	.await;
+	assert_eq!(status, 200, "{management}");
+	assert_eq!(management["semantic_recovery"]["actions"], json!(["wait"]));
+
 	fixture.fault.clear();
 	if pending_entry {
 		aidash_server::semantic::worker::sweep(&fixture.f.store)
 			.await
 			.unwrap();
 	}
-	let resumed = fixture
-		.f
-		.store
-		.control(&TEST_FIXTURE, run_id.unwrap(), RunControlAction::Resume)
-		.await
-		.unwrap();
-	assert_eq!(resumed.control.as_str(), "ACTIVE");
-	assert!(fixture.worker.worker_once().await.unwrap());
+	// The wait wakes at its next check; nobody resumes the Run.
+	advance_outage_wake(&fixture, run_id).await;
+	run_to_inference(&fixture, 1).await;
+	let run = fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	assert_eq!(run.control.as_str(), "ACTIVE", "{run:?}");
+	assert!(run.recovery.outage.is_none(), "{run:?}");
 	let contexts = fixture.captured.lock().unwrap().clone();
-	assert_eq!(contexts.len(), 1, "the resumed step reaches inference");
+	assert_eq!(contexts.len(), 1, "the woken step reaches inference");
 	assert!(
-		contexts[0]["current"]["semantic_memory"]["workspace"]["matches"]
+		contexts[0]["snapshot"]["semantic_memory"]["thread"]["matches"]
 			.as_array()
 			.is_some_and(|matches| !matches.is_empty()),
 		"the resumed step carries semantic context: {}",
@@ -627,26 +569,23 @@ async fn local_semantic_outage_pauses_after_bounded_retry_and_resumes_when_the_p
 	dispose(fixture.f, &fixture.url, &fixture.schema).await;
 }
 
-/// Add a visible Workspace source without running the indexer. A healthy
+/// Add a visible Thread source without running the indexer. A healthy
 /// provider alone cannot make this entry READY; indexing must finish first.
-async fn add_pending_workspace_entry(fixture: &ControlledContext) {
+async fn add_pending_thread_entry(fixture: &ControlledContext) {
 	let run = fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
 	let message = fixture
 		.f
 		.store
 		.message_record(
 			&TEST_FIXTURE,
-			run.workspace_id,
+			run.thread_id,
 			"alice",
 			"Newly written vehicle maintenance knowledge.",
 			Some("pending-semantic-entry"),
 		)
 		.await
 		.unwrap();
-	let (status, entry) = request(&fixture._fixture.application, &fixture.token, "POST",
-		&format!("/api/workspaces/{}/semantic/entries", run.workspace_id),
-		json!({"key":"pending-entry","expected_revision":0,"source":{"kind":"message","id":message.id},"metadata":{}}),
-	).await;
+	let (status, entry) = common::post(&fixture._fixture.application, &fixture.token, &format!("/api/threads/{}/semantic/entries", run.thread_id), json!({"key":"pending-entry","expected_revision":0,"source":{"kind":"message","id":message.id},"metadata":{}})).await;
 	assert_eq!(status, 200, "{entry}");
 	assert_eq!(entry["state"], "PENDING", "{entry}");
 }
@@ -656,12 +595,33 @@ async fn add_pending_workspace_entry(fixture: &ControlledContext) {
 async fn advance_retry(fixture: &ControlledContext, run: Uuid) {
 	sqlx::query(
 		&reinhardt::query::Query::update()
-			.table(reinhardt::query::Alias::new("runs"))
+			.table(reinhardt::query::Alias::new("task_executions"))
 			.value_expr(
 				reinhardt::query::Alias::new("pending"),
 				Expr::cust(
 					"JSONB_SET(pending, '{recovery,retry,at}', TO_JSONB(CLOCK_TIMESTAMP()))",
 				),
+			)
+			.and_where(SimpleExpr::CustomWithExpr(
+				"(id=? AND SET_CONFIG('aidash.input_ledger_worker','true',true)='true')".to_owned(),
+				vec![Expr::value(run).into()],
+			))
+			.to_string(reinhardt::query::PostgresQueryBuilder),
+	)
+	.execute(fixture.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+}
+
+/// Make an Outage Wait's next check due now, leaving what it tracks as the
+/// production path persisted it.
+async fn advance_outage_wake(fixture: &ControlledContext, run: Uuid) {
+	sqlx::query(
+		&reinhardt::query::Query::update()
+			.table(reinhardt::query::Alias::new("task_executions"))
+			.value_expr(
+				reinhardt::query::Alias::new("pending"),
+				Expr::cust("JSONB_SET(pending, '{data,wake_at}', TO_JSONB(CLOCK_TIMESTAMP()))"),
 			)
 			.and_where(SimpleExpr::CustomWithExpr(
 				"(id=? AND SET_CONFIG('aidash.input_ledger_worker','true',true)='true')".to_owned(),
@@ -688,16 +648,13 @@ async fn run_to_inference(fixture: &ControlledContext, count: usize) {
 	);
 }
 
-/// The `semantic_memory` an Ordered model request carried in its volatile part.
-fn ordered_semantic_memory(fixture: &ControlledContext, request: usize) -> Value {
+/// The `semantic_memory` a Native model request carried in its current step.
+fn request_semantic_memory(fixture: &ControlledContext, request: usize) -> Value {
 	let contexts = fixture.captured.lock().unwrap();
-	let parts = contexts[request - 1]["ordered"]
-		.as_array()
-		.expect("an Ordered request");
-	parts[1]["semantic_memory"].clone()
+	contexts[request - 1]["snapshot"]["semantic_memory"].clone()
 }
 
-/// Issue #236: a local Ordered Run reuses its semantic retrieval while its
+/// Issue #236: a local Run reuses its semantic retrieval while its
 /// Retrieval Key holds (ADR 0020), so an embedding outage after the first
 /// retrieval does not touch the steps that reuse it. A Run message sent during
 /// the outage changes the key's query inputs; only the step that then needs a
@@ -707,10 +664,10 @@ fn ordered_semantic_memory(fixture: &ControlledContext, request: usize) -> Value
 #[case::run_message(false)]
 #[case::pending_entry(true)]
 #[tokio::test]
-async fn local_ordered_run_keeps_reusing_its_retrieval_through_an_embedding_outage(
+async fn local_run_keeps_reusing_its_retrieval_through_an_embedding_outage(
 	#[case] pending_entry: bool,
 	#[future(awt)]
-	#[with(false, true, true)]
+	#[with(false, true)]
 	controlled_context: ControlledContext,
 ) {
 	use aidash_server::domain::TaskStatus;
@@ -728,9 +685,9 @@ async fn local_ordered_run_keeps_reusing_its_retrieval_through_an_embedding_outa
 		1,
 		"step 1 embeds its query"
 	);
-	let retrieved = ordered_semantic_memory(&fixture, 1);
+	let retrieved = request_semantic_memory(&fixture, 1);
 	assert!(
-		retrieved["workspace"]["matches"]
+		retrieved["thread"]["matches"]
 			.as_array()
 			.is_some_and(|matches| !matches.is_empty()),
 		"step 1 carries semantic context: {retrieved}"
@@ -743,7 +700,7 @@ async fn local_ordered_run_keeps_reusing_its_retrieval_through_an_embedding_outa
 		run_to_inference(&fixture, step).await;
 		// Assert: the reuse reaches inference with the same bytes, untouched.
 		assert_eq!(
-			ordered_semantic_memory(&fixture, step),
+			request_semantic_memory(&fixture, step),
 			retrieved,
 			"step {step}"
 		);
@@ -765,13 +722,12 @@ async fn local_ordered_run_keeps_reusing_its_retrieval_through_an_embedding_outa
 
 	// A pending entry changes the corpus, just as a Run message changes the query.
 	if pending_entry {
-		add_pending_workspace_entry(&fixture).await;
+		add_pending_thread_entry(&fixture).await;
 	} else {
-		let (status, body) = request(
+		let (status, body) = common::post(
 			&fixture._fixture.application,
 			&fixture.token,
-			"POST",
-			&format!("/api/runs/{}/message", run().await.id),
+			&format!("/api/executions/{}/message", run().await.id),
 			json!({"content":"Also cover vehicle maintenance."}),
 		)
 		.await;
@@ -833,14 +789,14 @@ async fn local_ordered_run_keeps_reusing_its_retrieval_through_an_embedding_outa
 		"the retry embeds its query"
 	);
 	assert!(run().await.recovery.retry.is_none());
-	let refreshed = ordered_semantic_memory(&fixture, 4);
+	let refreshed = request_semantic_memory(&fixture, 4);
 	run_to_inference(&fixture, 5).await;
 	assert_eq!(
 		fixture.fault.requests() - recovered,
 		1,
 		"step 5 reuses step 4"
 	);
-	assert_eq!(ordered_semantic_memory(&fixture, 5), refreshed);
+	assert_eq!(request_semantic_memory(&fixture, 5), refreshed);
 
 	fixture.worker.federation.store.pool.close().await;
 	fixture.worker.federation.store.control_pool.close().await;
@@ -849,18 +805,18 @@ async fn local_ordered_run_keeps_reusing_its_retrieval_through_an_embedding_outa
 	dispose(fixture.f, &fixture.url, &fixture.schema).await;
 }
 
-/// Issue #234 (ADR 0059): an opted-in workspace source degrades after the
+/// Issue #234 (ADR 0059): an opted-in thread source degrades after the
 /// bounded retry. The step reaches inference with the typed marker, records the
-/// degraded step and emits `run.semantic_degraded`. Missing vector points need
+/// degraded step and emits `execution.semantic_degraded`. Missing vector points need
 /// repair, so they still pause even with the opt-in.
 #[rstest::rstest]
 #[case::embedding_outage(true)]
 #[case::missing_points(false)]
 #[tokio::test]
-async fn an_opted_in_local_workspace_outage_degrades_after_the_bounded_retry(
+async fn an_opted_in_local_thread_outage_degrades_after_the_bounded_retry(
 	#[case] embedding_outage: bool,
 	#[future(awt)]
-	#[with(false, true, false, true)]
+	#[with(false, true, true)]
 	controlled_context: ControlledContext,
 ) {
 	let fixture = controlled_context;
@@ -920,9 +876,9 @@ async fn an_opted_in_local_workspace_outage_degrades_after_the_bounded_retry(
 			1,
 			"the degraded step reaches inference: {run:?}"
 		);
-		let semantic = &contexts[0]["current"]["semantic_memory"];
+		let semantic = &contexts[0]["snapshot"]["semantic_memory"];
 		assert_eq!(
-			semantic.get("workspace").unwrap_or(semantic),
+			semantic.get("thread").unwrap_or(semantic),
 			&json!({"status":"unavailable","cause":"embedding_provider"}),
 			"{}",
 			contexts[0]
@@ -936,13 +892,13 @@ async fn an_opted_in_local_workspace_outage_degrades_after_the_bounded_retry(
 		let events = fixture
 			.f
 			.store
-			.events(&TEST_FIXTURE, 0, Some(run.workspace_id), 500)
+			.events(&TEST_FIXTURE, 0, Some(run.thread_id), 500)
 			.await
 			.unwrap();
 		let degraded = events
 			.iter()
-			.find(|event| event.kind == "run.semantic_degraded")
-			.expect("run.semantic_degraded");
+			.find(|event| event.kind == "execution.semantic_degraded")
+			.expect("execution.semantic_degraded");
 		assert_eq!(degraded.data["cause"], "embedding_provider");
 		assert_eq!(degraded.data["run_id"], json!(run.id));
 	}
@@ -956,13 +912,10 @@ async fn an_opted_in_local_workspace_outage_degrades_after_the_bounded_retry(
 
 /// A budget skip is not evidence that a previously unavailable index recovered.
 #[rstest::rstest]
-#[case::legacy(false)]
-#[case::ordered(true)]
 #[tokio::test]
-async fn a_skipped_workspace_read_keeps_the_durable_outage(
-	#[case] _ordered: bool,
+async fn a_skipped_thread_read_keeps_the_durable_outage(
 	#[future(awt)]
-	#[with(false, true, _ordered, true)]
+	#[with(false, true, true)]
 	controlled_context: ControlledContext,
 ) {
 	let fixture = controlled_context;
@@ -981,7 +934,7 @@ async fn a_skipped_workspace_read_keeps_the_durable_outage(
 	fixture
 		.f
 		.store
-		.save_run(&TEST_FIXTURE, &run, worker, "run.semantic_degraded")
+		.save_run(&TEST_FIXTURE, &run, worker, "execution.semantic_degraded")
 		.await
 		.unwrap();
 	fixture
@@ -997,7 +950,7 @@ async fn a_skipped_workspace_read_keeps_the_durable_outage(
 	configure(
 		&fixture._fixture.application,
 		&fixture.token,
-		run.workspace_id,
+		run.thread_id,
 		&limited,
 		1,
 	)
@@ -1017,7 +970,7 @@ async fn a_skipped_workspace_read_keeps_the_durable_outage(
 	assert_eq!(
 		fixture.captured.lock().unwrap().len(),
 		1,
-		"the optional workspace slot still allows inference"
+		"the optional thread slot still allows inference"
 	);
 	fixture.worker.federation.store.pool.close().await;
 	fixture.worker.federation.store.control_pool.close().await;
@@ -1106,7 +1059,7 @@ impl EmbeddingFault {
 fn spec(endpoint: &str) -> IndexSpec {
 	IndexSpec {
 		embedding: EmbeddingConfig {
-			provider: "openai".into(),
+			provider: "openai_compatible".into(),
 			endpoint: format!("{endpoint}/v1"),
 			provider_credential: None,
 			model: "fixture".into(),
@@ -1134,17 +1087,17 @@ fn spec(endpoint: &str) -> IndexSpec {
 async fn configure(
 	app: &common::TestApplication,
 	token: &str,
-	workspace: Uuid,
+	thread: Uuid,
 	spec: &IndexSpec,
 	revision: i64,
 ) -> Value {
-	let (status, index) = request(
+	let (status, index) = common::post(
 		app,
 		token,
-		"POST",
-		&format!("/api/workspaces/{workspace}/semantic/index"),
+		&format!("/api/threads/{thread}/semantic/index"),
 		serde_json::to_value(ConfigureIndex {
 			expected_revision: revision,
+			acknowledge_memory_embeddings: false,
 			spec: spec.clone(),
 		})
 		.unwrap(),
@@ -1156,21 +1109,20 @@ async fn configure(
 async fn put(
 	app: &common::TestApplication,
 	token: &str,
-	workspace: Uuid,
+	thread: Uuid,
 	key: &str,
 	text: &str,
 	revision: i64,
 ) -> Value {
-	let (status,entry)=request(app,token,"POST",&format!("/api/workspaces/{workspace}/semantic/entries"),json!({"key":key,"source":{"kind":"memory","text":text},"expected_revision":revision,"metadata":{"topic":"public"}})).await;
+	let (status,entry)=common::post(app, token, &format!("/api/threads/{thread}/semantic/entries"), json!({"key":key,"source":{"kind":"memory","text":text},"expected_revision":revision,"metadata":{"topic":"public"}})).await;
 	assert_eq!(status, 200, "{entry}");
 	entry
 }
-async fn search(app: &common::TestApplication, token: &str, workspace: Uuid) -> (u16, Value) {
-	request(
+async fn search(app: &common::TestApplication, token: &str, thread: Uuid) -> (u16, Value) {
+	common::post(
 		app,
 		token,
-		"POST",
-		&format!("/api/workspaces/{workspace}/semantic/search"),
+		&format!("/api/threads/{thread}/semantic/search"),
 		json!({"query":"vehicle","limit":1,"max_tokens":2048}),
 	)
 	.await
@@ -1203,8 +1155,7 @@ async fn dispose(f: aidash_server::federation::Federation, url: &str, schema: &s
 }
 
 #[rstest::rstest]
-#[case::openai("openai")]
-#[case::openrouter("openrouter")]
+#[case::openai_compatible("openai_compatible")]
 #[tokio::test]
 async fn semantic_lifecycle_is_durable_revisioned_and_not_keyword_search(
 	#[case] provider: &str,
@@ -1219,56 +1170,35 @@ async fn semantic_lifecycle_is_durable_revisioned_and_not_keyword_search(
 	let endpoint = embeddings.url.clone();
 	let server = embeddings;
 	let (_, token, task) = common::bootstrap(&f, &app, &endpoint).await;
-	let workspace = f
-		.store
-		.task(&TEST_FIXTURE, task)
-		.await
-		.unwrap()
-		.workspace_id;
+	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
 	let mut config = spec(&endpoint);
 	config.embedding.provider = provider.into();
-	let first = configure(&app, &token, workspace, &config, 0).await;
+	let first = configure(&app, &token, thread, &config, 0).await;
 	assert_eq!(
-		configure(&app, &token, workspace, &config, 0).await["revision"],
+		configure(&app, &token, thread, &config, 0).await["revision"],
 		1
 	);
-	let cars = put(
-		&app,
-		&token,
-		workspace,
-		"cars",
-		"A car carries passengers.",
-		0,
-	)
-	.await;
+	let cars = put(&app, &token, thread, "cars", "A car carries passengers.", 0).await;
 	assert_eq!(
-		put(
-			&app,
-			&token,
-			workspace,
-			"cars",
-			"A car carries passengers.",
-			0
-		)
-		.await["id"],
+		put(&app, &token, thread, "cars", "A car carries passengers.", 0).await["id"],
 		cars["id"]
 	);
 	put(
 		&app,
 		&token,
-		workspace,
+		thread,
 		"bread",
 		"Bread is baked in an oven.",
 		0,
 	)
 	.await;
 	assert_eq!(
-		search(&app, &token, workspace).await.0,
+		search(&app, &token, thread).await.0,
 		409,
 		"pending data is never a successful empty search"
 	);
 	semantic::worker::sweep(&f.store).await.unwrap();
-	let (status, result) = search(&app, &token, workspace).await;
+	let (status, result) = search(&app, &token, thread).await;
 	assert_eq!(status, 200, "{result}");
 	assert_eq!(result["matches"][0]["entry_id"], cars["id"]);
 	assert_eq!(result["matches"][0]["source"], json!({"kind":"memory"}));
@@ -1281,45 +1211,34 @@ async fn semantic_lifecycle_is_durable_revisioned_and_not_keyword_search(
 	assert_eq!(result["model_version"], "1");
 	// Replace the source using an optimistic revision. The old point must not
 	// remain eligible even before the vector deletion has run.
-	let updated = put(
-		&app,
-		&token,
-		workspace,
-		"cars",
-		"A car uses roads safely.",
-		1,
-	)
-	.await;
+	let updated = put(&app, &token, thread, "cars", "A car uses roads safely.", 1).await;
 	assert_eq!(updated["revision"], 2);
-	assert_eq!(search(&app, &token, workspace).await.0, 409);
+	assert_eq!(search(&app, &token, thread).await.0, 409);
 	semantic::worker::sweep(&f.store).await.unwrap();
 	assert_eq!(
-		search(&app, &token, workspace).await.1["matches"][0]["revision"],
+		search(&app, &token, thread).await.1["matches"][0]["revision"],
 		2
 	);
 	config.embedding.model_version = "2".into();
-	let second = configure(&app, &token, workspace, &config, 1).await;
+	let second = configure(&app, &token, thread, &config, 1).await;
 	assert_ne!(first["collection"], second["collection"]);
-	assert_eq!(search(&app, &token, workspace).await.0, 409);
+	assert_eq!(search(&app, &token, thread).await.0, 409);
 	// Fresh pools reconstruct authority and jobs entirely from durable state.
 	let restarted = f.for_workers().await.unwrap();
 	semantic::worker::sweep(&restarted.store).await.unwrap();
-	assert_eq!(
-		search(&app, &token, workspace).await.1["model_version"],
-		"2"
-	);
+	assert_eq!(search(&app, &token, thread).await.1["model_version"], "2");
 	restarted.store.pool.close().await;
 	restarted.store.control_pool.close().await;
 	let current_points = request(
 		&app,
 		&token,
 		"GET",
-		&format!("/api/workspaces/{workspace}/semantic/entries"),
+		&format!("/api/threads/{thread}/semantic/entries"),
 		json!(null),
 	)
 	.await
 	.1;
-	let current_point = current_points
+	let current_point = current_points["entries"]
 		.as_array()
 		.unwrap()
 		.iter()
@@ -1327,7 +1246,7 @@ async fn semantic_lifecycle_is_durable_revisioned_and_not_keyword_search(
 		.unwrap()["point_id"]
 		.clone();
 	let path = format!(
-		"/api/workspaces/{workspace}/semantic/entries/{}",
+		"/api/threads/{thread}/semantic/entries/{}",
 		cars["id"].as_str().unwrap()
 	);
 	assert_eq!(
@@ -1354,7 +1273,7 @@ async fn semantic_lifecycle_is_durable_revisioned_and_not_keyword_search(
 		.0,
 		200
 	);
-	let after = search(&app, &token, workspace).await;
+	let after = search(&app, &token, thread).await;
 	assert_eq!(after.0, 200, "{}", after.1);
 	assert_ne!(after.1["matches"][0]["entry_id"], cars["id"]);
 	semantic::worker::sweep(&f.store).await.unwrap();
@@ -1371,15 +1290,15 @@ async fn semantic_lifecycle_is_durable_revisioned_and_not_keyword_search(
 			.unwrap()
 	);
 	// The private-network permission is not a hosted-model declaration. A
-	// policy raise must stop Keyless query embeddings from their next send.
+	// Tenant that forbids Keyless endpoints stops query embeddings from their next send.
 	{
 		use aidash_server::apps::identity::models::TenantDataProtection;
 		use reinhardt::db::orm::Model;
 		let policy = TenantDataProtection::build()
 			.tenant("acme")
 			.level("no_training")
-			.model_call_zdr(true)
-			.plan_connection_exempt(true)
+			.forbid_plan_connections(false)
+			.forbid_keyless_endpoints(true)
 			.updated_at(chrono::Utc::now())
 			.updated_by("fixture")
 			.finish();
@@ -1395,10 +1314,10 @@ async fn semantic_lifecycle_is_durable_revisioned_and_not_keyword_search(
 			.await
 			.unwrap();
 	}
-	let refused = search(&app, &token, workspace).await;
+	let refused = search(&app, &token, thread).await;
 	assert_eq!(refused.0, 400, "{}", refused.1);
 	assert!(
-		refused.1.to_string().contains("Tenant Keyless endpoints"),
+		refused.1.to_string().contains("forbids Keyless endpoints"),
 		"{}",
 		refused.1
 	);
@@ -1420,54 +1339,34 @@ async fn semantic_access_is_checked_before_search_and_jobs_retain_revocation(
 	let endpoint = embeddings.url.clone();
 	let server = embeddings;
 	let (mut policy, token, task) = common::bootstrap(&f, &app, &endpoint).await;
-	let workspace = f
-		.store
-		.task(&TEST_FIXTURE, task)
-		.await
-		.unwrap()
-		.workspace_id;
-	configure(&app, &token, workspace, &spec(&endpoint), 0).await;
-	let cars = put(
-		&app,
-		&token,
-		workspace,
-		"cars",
-		"A car carries passengers.",
-		0,
-	)
-	.await;
+	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	configure(&app, &token, thread, &spec(&endpoint), 0).await;
+	let cars = put(&app, &token, thread, "cars", "A car carries passengers.", 0).await;
 	semantic::worker::sweep(&f.store).await.unwrap();
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"revoke-semantic","effect":"deny","subjects":{"ids":["alice"]},"actions":["semantic.read"],"resources":{"kinds":["semantic"]}}));
-	let (status, response) = request(
+	let (status, response) = common::post(
 		&app,
 		&f.config.api_token,
-		"POST",
 		"/api/authorization/acme",
 		json!({"expected_revision":1,"bundle":policy}),
 	)
 	.await;
 	assert_eq!(status, 200, "{response}");
 	let reindex_path = format!(
-		"/api/workspaces/{workspace}/semantic/entries/{}/reindex",
+		"/api/threads/{thread}/semantic/entries/{}/reindex",
 		cars["id"].as_str().unwrap()
 	);
 	assert_eq!(
-		request(
-			&app,
-			&token,
-			"POST",
-			&reindex_path,
-			json!({"expected_revision":1})
-		)
-		.await
-		.0,
+		common::post(&app, &token, &reindex_path, json!({"expected_revision":1}))
+			.await
+			.0,
 		403,
 		"write-only permission cannot disclose a stored source in mutation responses"
 	);
 	// No allowed candidates means no embedding request is necessary, even when
 	// the embedding backend is down. The caller cannot infer denied sources.
 	drop(server);
-	let response = search(&app, &token, workspace).await;
+	let response = search(&app, &token, thread).await;
 	assert_eq!(response.0, 200, "{}", response.1);
 	assert_eq!(response.1["matches"], json!([]));
 	// Credentials are listed and revoked by the host here: the HTTP routes need
@@ -1522,7 +1421,7 @@ async fn semantic_access_is_checked_before_search_and_jobs_retain_revocation(
 	}
 	.unwrap();
 	assert_eq!(state, "REVOKED");
-	assert_eq!(search(&app, &token, workspace).await.0, 401);
+	assert_eq!(search(&app, &token, thread).await.0, 401);
 	dispose(f, &url, &schema).await;
 }
 
@@ -1540,78 +1439,52 @@ async fn semantic_outage_and_input_bounds_are_visible_and_retriable(
 	let endpoint = embeddings.url.clone();
 	let server = embeddings;
 	let (_, token, task) = common::bootstrap(&f, &app, &endpoint).await;
-	let workspace = f
-		.store
-		.task(&TEST_FIXTURE, task)
-		.await
-		.unwrap()
-		.workspace_id;
+	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
 	let mut config = spec(&endpoint);
 	config.embedding.dimensions = 4; // Provider's actual width is three.
-	configure(&app, &token, workspace, &config, 0).await;
-	let cars = put(
-		&app,
-		&token,
-		workspace,
-		"cars",
-		"A car carries passengers.",
-		0,
-	)
-	.await;
+	configure(&app, &token, thread, &config, 0).await;
+	let cars = put(&app, &token, thread, "cars", "A car carries passengers.", 0).await;
 	semantic::worker::sweep(&f.store).await.unwrap();
 	let entries = request(
 		&app,
 		&token,
 		"GET",
-		&format!("/api/workspaces/{workspace}/semantic/entries"),
+		&format!("/api/threads/{thread}/semantic/entries"),
 		json!(null),
 	)
 	.await;
 	assert_eq!(entries.0, 200);
-	assert_eq!(entries.1[0]["state"], "ERROR");
-	assert_eq!(entries.1[0]["attempts"], 1);
-	assert_eq!(search(&app, &token, workspace).await.0, 409);
+	assert_eq!(entries.1["entries"][0]["state"], "ERROR");
+	assert_eq!(entries.1["entries"][0]["attempts"], 1);
+	assert_eq!(search(&app, &token, thread).await.0, 409);
 	config.embedding.dimensions = 3;
-	configure(&app, &token, workspace, &config, 1).await;
+	configure(&app, &token, thread, &config, 1).await;
 	semantic::worker::sweep(&f.store).await.unwrap();
-	assert_eq!(search(&app, &token, workspace).await.0, 200);
+	assert_eq!(search(&app, &token, thread).await.0, 200);
 	let reindex_path = format!(
-		"/api/workspaces/{workspace}/semantic/entries/{}/reindex",
+		"/api/threads/{thread}/semantic/entries/{}/reindex",
 		cars["id"].as_str().unwrap()
 	);
-	let first_reindex = request(
-		&app,
-		&token,
-		"POST",
-		&reindex_path,
-		json!({"expected_revision":1}),
-	)
-	.await;
-	let replay_reindex = request(
-		&app,
-		&token,
-		"POST",
-		&reindex_path,
-		json!({"expected_revision":1}),
-	)
-	.await;
+	let first_reindex =
+		common::post(&app, &token, &reindex_path, json!({"expected_revision":1})).await;
+	let replay_reindex =
+		common::post(&app, &token, &reindex_path, json!({"expected_revision":1})).await;
 	assert_eq!(first_reindex.0, 200);
 	assert_eq!(replay_reindex.0, 200);
 	assert_eq!(first_reindex.1["point_id"], replay_reindex.1["point_id"]);
 	semantic::worker::sweep(&f.store).await.unwrap();
-	let (status, _) = request(
+	let (status, _) = common::post(
 		&app,
 		&token,
-		"POST",
-		&format!("/api/workspaces/{workspace}/semantic/search"),
+		&format!("/api/threads/{thread}/semantic/search"),
 		json!({"query":"vehicle","limit":999,"max_tokens":2048}),
 	)
 	.await;
 	assert_eq!(status, 400);
-	let (status,_)=request(&app,&token,"POST",&format!("/api/workspaces/{workspace}/semantic/entries"),json!({"key":"cars","expected_revision":99,"source":{"kind":"memory","text":"changed"},"metadata":{}})).await;
+	let (status,_)=common::post(&app, &token, &format!("/api/threads/{thread}/semantic/entries"), json!({"key":"cars","expected_revision":99,"source":{"kind":"memory","text":"changed"},"metadata":{}})).await;
 	assert_eq!(status, 409);
 	drop(server);
-	let response = search(&app, &token, workspace).await;
+	let response = search(&app, &token, thread).await;
 	assert_eq!(response.0, 503, "embedding outage must fail visibly");
 	assert!(response.1["matches"].is_null());
 	assert!(!response.1.to_string().contains(&endpoint));
@@ -1647,28 +1520,14 @@ async fn semantic_context_is_provenanced_and_revocation_hides_run_journals(
 
 	let endpoint = server.url.clone();
 	let (mut policy, token, task) = common::bootstrap_with_context(&f, &app, &endpoint, true).await;
-	let workspace = f
-		.store
-		.task(&TEST_FIXTURE, task)
-		.await
-		.unwrap()
-		.workspace_id;
-	configure(&app, &token, workspace, &spec(&embedding_endpoint), 0).await;
-	let cars = put(
-		&app,
-		&token,
-		workspace,
-		"cars",
-		"A car carries passengers.",
-		0,
-	)
-	.await;
+	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	configure(&app, &token, thread, &spec(&embedding_endpoint), 0).await;
+	let cars = put(&app, &token, thread, "cars", "A car carries passengers.", 0).await;
 	semantic::worker::sweep(&f.store).await.unwrap();
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&token,
-			"POST",
 			&format!("/api/tasks/{task}/claim"),
 			json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}})
 		)
@@ -1685,11 +1544,11 @@ async fn semantic_context_is_provenanced_and_revocation_hides_run_journals(
 	assert_eq!(run.phase().as_str(), "TOOL_CALL", "{:?}", run.error);
 	let context = captured.lock().unwrap()[0].clone();
 	assert_eq!(
-		context["current"]["semantic_memory"]["workspace"]["matches"][0]["entry_id"],
+		context["snapshot"]["semantic_memory"]["thread"]["matches"][0]["entry_id"],
 		cars["id"]
 	);
 	assert_eq!(
-		context["current"]["semantic_memory"]["workspace"]["model_version"],
+		context["snapshot"]["semantic_memory"]["thread"]["model_version"],
 		"1"
 	);
 	let count: i64 = {
@@ -1711,10 +1570,9 @@ async fn semantic_context_is_provenanced_and_revocation_hides_run_journals(
 	assert_eq!(count, 1);
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"deny-inline-semantic-memory","effect":"deny","subjects":{"ids":["alice"]},"actions":["semantic.read"],"resources":{"kinds":["semantic"]}}));
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&f.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
 		)
@@ -1726,22 +1584,21 @@ async fn semantic_context_is_provenanced_and_revocation_hides_run_journals(
 		&app,
 		&token,
 		"GET",
-		&format!("/api/workspaces/{workspace}/semantic/entries"),
+		&format!("/api/threads/{thread}/semantic/entries"),
 		json!(null),
 	)
 	.await
 	.1;
 	assert_eq!(
-		visible.as_array().unwrap().len(),
+		visible["entries"].as_array().unwrap().len(),
 		0,
 		"inline source reads require the semantic entry permission"
 	);
 	policy["policies"].as_array_mut().unwrap().pop();
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&f.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":2,"bundle":policy})
 		)
@@ -1750,7 +1607,7 @@ async fn semantic_context_is_provenanced_and_revocation_hides_run_journals(
 		200
 	);
 	let path = format!(
-		"/api/workspaces/{workspace}/semantic/entries/{}",
+		"/api/threads/{thread}/semantic/entries/{}",
 		cars["id"].as_str().unwrap()
 	);
 	assert_eq!(
@@ -1770,7 +1627,7 @@ async fn semantic_context_is_provenanced_and_revocation_hides_run_journals(
 			&app,
 			&token,
 			"GET",
-			&format!("/api/runs/{}", run.id),
+			&format!("/api/executions/{}", run.id),
 			json!(null)
 		)
 		.await
@@ -1810,18 +1667,12 @@ async fn linked_sources_and_agent_metadata_filters_respect_original_authority(
 	let endpoint = embeddings.url.clone();
 	let server = embeddings;
 	let (mut policy, token, task) = common::bootstrap(&f, &app, &endpoint).await;
-	let workspace = f
-		.store
-		.task(&TEST_FIXTURE, task)
-		.await
-		.unwrap()
-		.workspace_id;
-	configure(&app, &token, workspace, &spec(&endpoint), 0).await;
+	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
+	configure(&app, &token, thread, &spec(&endpoint), 0).await;
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&token,
-			"POST",
 			&format!("/api/tasks/{task}/claim"),
 			json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}})
 		)
@@ -1857,7 +1708,7 @@ async fn linked_sources_and_agent_metadata_filters_respect_original_authority(
 	f.store
 		.message(
 			&TEST_FIXTURE,
-			workspace,
+			thread,
 			"human",
 			"Vehicle safety",
 			Some("semantic-vehicle-safety"),
@@ -1866,7 +1717,7 @@ async fn linked_sources_and_agent_metadata_filters_respect_original_authority(
 		.unwrap();
 	let message = f
 		.store
-		.snapshot(&TEST_FIXTURE, workspace)
+		.snapshot(&TEST_FIXTURE, thread)
 		.await
 		.unwrap()
 		.messages[0]
@@ -1876,24 +1727,23 @@ async fn linked_sources_and_agent_metadata_filters_respect_original_authority(
 		("artifact", artifact.id, None),
 		("message", message, Some("aidash://private/agent@1.0.0")),
 	] {
-		let (status,entry)=request(&app,&token,"POST",&format!("/api/workspaces/{workspace}/semantic/entries"),json!({"key":kind,"expected_revision":0,"source":{"kind":kind,"id":id},"agent":agent,"metadata":{"topic":"transport"}})).await;
+		let (status,entry)=common::post(&app, &token, &format!("/api/threads/{thread}/semantic/entries"), json!({"key":kind,"expected_revision":0,"source":{"kind":kind,"id":id},"agent":agent,"metadata":{"topic":"transport"}})).await;
 		assert_eq!(status, 200, "{entry}");
 		ids.push(entry);
 	}
 	semantic::worker::sweep(&f.store).await.unwrap();
-	let found = search(&app, &token, workspace).await;
+	let found = search(&app, &token, thread).await;
 	assert_eq!(found.0, 200, "{}", found.1);
 	assert_eq!(
 		found.1["matches"][0]["entry_id"], ids[0]["id"],
 		"agent-scoped data is not implicitly included"
 	);
-	let path = format!("/api/workspaces/{workspace}/semantic/search");
-	let (_,found)=request(&app,&token,"POST",&path,json!({"query":"vehicle","agent":"aidash://private/agent@1.0.0","metadata":{"topic":"transport"},"limit":10,"max_tokens":4096})).await;
+	let path = format!("/api/threads/{thread}/semantic/search");
+	let (_,found)=common::post(&app, &token, &path, json!({"query":"vehicle","agent":"aidash://private/agent@1.0.0","metadata":{"topic":"transport"},"limit":10,"max_tokens":4096})).await;
 	assert_eq!(found["matches"].as_array().unwrap().len(), 2);
-	let (_, filtered) = request(
+	let (_, filtered) = common::post(
 		&app,
 		&token,
-		"POST",
 		&path,
 		json!({"query":"vehicle","metadata":{"topic":"cooking"},"limit":10,"max_tokens":4096}),
 	)
@@ -1924,7 +1774,7 @@ async fn linked_sources_and_agent_metadata_filters_respect_original_authority(
 		.await
 	}
 	.unwrap();
-	assert_eq!(search(&app, &token, workspace).await.0, 409);
+	assert_eq!(search(&app, &token, thread).await.0, 409);
 	sqlx::query(
 		&reinhardt::query::Query::update()
 			.table(reinhardt::query::Alias::new("semantic_entries"))
@@ -1940,17 +1790,16 @@ async fn linked_sources_and_agent_metadata_filters_respect_original_authority(
 	semantic::worker::sweep(&f.store).await.unwrap();
 	semantic::worker::sweep(&f.store).await.unwrap();
 	assert!(
-		search(&app, &token, workspace).await.1["matches"][0]["text"]
+		search(&app, &token, thread).await.1["matches"][0]["text"]
 			.as_str()
 			.unwrap()
 			.contains("brakes")
 	);
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"deny-original-artifact","effect":"deny","subjects":{"ids":["alice"]},"actions":["artifact.read"],"resources":{"kinds":["artifact"],"ids":[artifact.id.to_string()]}}));
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&f.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
 		)
@@ -1958,15 +1807,12 @@ async fn linked_sources_and_agent_metadata_filters_respect_original_authority(
 		.0,
 		200
 	);
-	assert_eq!(
-		search(&app, &token, workspace).await.1["matches"],
-		json!([])
-	);
+	assert_eq!(search(&app, &token, thread).await.1["matches"], json!([]));
 	let (_, entries) = request(
 		&app,
 		&token,
 		"GET",
-		&format!("/api/workspaces/{workspace}/semantic/entries"),
+		&format!("/api/threads/{thread}/semantic/entries"),
 		json!(null),
 	)
 	.await;
@@ -1975,17 +1821,17 @@ async fn linked_sources_and_agent_metadata_filters_respect_original_authority(
 	let other_tenant = common::tenant_scope(&f.store, "other").await;
 	let other = f
 		.store
-		.create_workspace(&other_tenant, "bob", "Other", "Isolation")
+		.create_thread(&other_tenant, "bob", "Other")
 		.await
 		.unwrap();
 	assert_eq!(
-		request(
+		common::post(
 			&app,
 			&token,
-			"POST",
-			&format!("/api/workspaces/{}/semantic/index", other.id),
+			&format!("/api/threads/{}/semantic/index", other.id),
 			serde_json::to_value(ConfigureIndex {
 				expected_revision: 0,
+				acknowledge_memory_embeddings: false,
 				spec: spec(&endpoint),
 			})
 			.unwrap()
@@ -1994,7 +1840,7 @@ async fn linked_sources_and_agent_metadata_filters_respect_original_authority(
 		.0,
 		403
 	);
-	assert_eq!(request(&app,&token,"POST",&format!("/api/workspaces/{}/semantic/entries",other.id),json!({"key":"forged","expected_revision":0,"source":{"kind":"artifact","id":artifact.id},"metadata":{}})).await.0,403);
+	assert_eq!(common::post(&app, &token, &format!("/api/threads/{}/semantic/entries",other.id), json!({"key":"forged","expected_revision":0,"source":{"kind":"artifact","id":artifact.id},"metadata":{}})).await.0,403);
 	assert_eq!(search(&app, &token, other.id).await.0, 403);
 	drop(server);
 	dispose(f, &url, &schema).await;
@@ -2018,29 +1864,24 @@ async fn semantic_postgres_restart_and_lost_points_recover(
 	let embedding = embeddings.url.clone();
 	let server = embeddings;
 	let (_, token, task) = common::bootstrap(&f, &app, &embedding).await;
-	let workspace = f
-		.store
-		.task(&TEST_FIXTURE, task)
-		.await
-		.unwrap()
-		.workspace_id;
+	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
 	let config = spec(&embedding);
-	let index = configure(&app, &token, workspace, &config, 0).await;
+	let index = configure(&app, &token, thread, &config, 0).await;
 	let entry = put(
 		&app,
 		&token,
-		workspace,
+		thread,
 		"restart",
 		"A car carries passengers.",
 		0,
 	)
 	.await;
 	semantic::worker::sweep(&f.store).await.unwrap();
-	assert_eq!(search(&app, &token, workspace).await.0, 200);
+	assert_eq!(search(&app, &token, thread).await.0, 200);
 	// Act: restart the exact PostgreSQL instance owned by the application fixture.
 	environment.await.restart_database().await;
 	assert_eq!(
-		search(&app, &token, workspace).await.1["matches"][0]["entry_id"],
+		search(&app, &token, thread).await.1["matches"][0]["entry_id"],
 		entry["id"],
 		"source and acknowledged vector survive the same PostgreSQL restart"
 	);
@@ -2054,7 +1895,7 @@ async fn semantic_postgres_restart_and_lost_points_recover(
 		.await
 		.unwrap();
 	assert_eq!(
-		search(&app, &token, workspace).await.0,
+		search(&app, &token, thread).await.0,
 		503,
 		"missing vectors cannot masquerade as empty retrieval"
 	);
@@ -2071,7 +1912,7 @@ async fn semantic_postgres_restart_and_lost_points_recover(
 	.await
 	.unwrap();
 	semantic::worker::sweep(&f.store).await.unwrap();
-	assert_eq!(search(&app, &token, workspace).await.0, 200);
+	assert_eq!(search(&app, &token, thread).await.0, 200);
 	drop(server);
 	dispose(f, &url, &schema).await;
 }
@@ -2169,13 +2010,7 @@ fn controlled_context_router(
 			let received = received.clone();
 			let tool_rounds = tool_rounds.clone();
 			async move {
-				// A Legacy context is one JSON text; an Ordered context sends its
-				// stable and volatile parts as separate JSON text parts.
-				let content = &body["messages"][1]["content"];
-				let context: Value = match content.as_str() {
-					Some(text) => serde_json::from_str(text).unwrap(),
-					None => json!({"ordered":content.as_array().unwrap().iter().map(|part| serde_json::from_str::<Value>(part["text"].as_str().unwrap()).unwrap()).collect::<Vec<_>>()}),
-				};
+				let context = common::captured_context(&body);
 				let count = {
 					let mut received = received.lock().unwrap();
 					received.push(context);
@@ -2231,7 +2066,7 @@ fn semantic_context_is_provenanced_and_revocation_hides_run_journals_router(
 .route("/v1/chat/completions", http::Method::POST, reply(move |request: reinhardt::Request| {let body = request.json::<Value>().unwrap();
             let requests=requests.clone();
             async move {
-                let context:Value=serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+                let context:Value=crate::common::captured_context(&body);
                 requests.lock().unwrap().push(context);
                 reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"remember-car","type":"function","function":{"name":"workspace_observe","arguments":"{}"}}]}}],"usage":{"prompt_tokens":1,"completion_tokens":1}})).unwrap()
             }
@@ -2275,36 +2110,24 @@ async fn deployment_and_other_tenant_authority_never_reaches_semantic_index_or_k
 	let endpoint = embeddings.url.clone();
 	let server = embeddings;
 	let (_, token, task) = common::bootstrap(&f, &app, &endpoint).await;
-	let workspace = f
-		.store
-		.task(&TEST_FIXTURE, task)
-		.await
-		.unwrap()
-		.workspace_id;
+	let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
 	let config = spec(&endpoint);
-	configure(&app, &token, workspace, &config, 0).await;
-	let entry = put(
-		&app,
-		&token,
-		workspace,
-		"cars",
-		"A car carries passengers.",
-		0,
-	)
-	.await;
+	configure(&app, &token, thread, &config, 0).await;
+	let entry = put(&app, &token, thread, "cars", "A car carries passengers.", 0).await;
 	let browser = common::BrowserAdministrator::new(&f).await;
 	common::tenant_root(&f, "other").await;
 	assert_eq!(
-		request(&app, &f.config.api_token, "POST", "/api/authorization/other", json!({"expected_revision":0,"bundle":{"tenant":"other","subjects":{"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}})).await.0,
+		common::post(&app, &f.config.api_token, "/api/authorization/other", json!({"expected_revision":0,"bundle":{"tenant":"other","subjects":{"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}})).await.0,
 		200
 	);
 	let bob = common::subject_credential(&f.store, "other", "bob").await;
-	let index = format!("/api/workspaces/{workspace}/semantic/index");
-	let entries = format!("/api/workspaces/{workspace}/semantic/entries");
+	let index = format!("/api/threads/{thread}/semantic/index");
+	let entries = format!("/api/threads/{thread}/semantic/entries");
 	let mut reconfigured = config.clone();
 	reconfigured.max_results = 1;
 	let reconfigure = serde_json::to_value(ConfigureIndex {
 		expected_revision: 1,
+		acknowledge_memory_embeddings: false,
 		spec: reconfigured,
 	})
 	.unwrap();
@@ -2316,17 +2139,17 @@ async fn deployment_and_other_tenant_authority_never_reaches_semantic_index_or_k
 		("POST", entries.clone(), overwrite),
 		(
 			"GET",
-			format!("/api/workspaces/{workspace}/semantic/cleanup"),
+			format!("/api/threads/{thread}/semantic/cleanup"),
 			Value::Null,
 		),
 		(
 			"POST",
-			format!("/api/workspaces/{workspace}/memory/operate"),
+			format!("/api/threads/{thread}/memory/operate"),
 			json!({}),
 		),
 		(
 			"POST",
-			format!("/api/workspaces/{workspace}/memory/units/mutate"),
+			format!("/api/threads/{thread}/memory/units/mutate"),
 			json!({}),
 		),
 	];
@@ -2359,14 +2182,14 @@ async fn deployment_and_other_tenant_authority_never_reaches_semantic_index_or_k
 		);
 	}
 	// The Tenant's own Subject still reads, and nothing changed.
-	let (status, current) = request(&app, &token, "GET", &index, Value::Null).await;
+	let (status, current) = common::get(&app, &token, &index).await;
 	assert_eq!(status, 200, "{current}");
 	assert_eq!(current["revision"], 1);
 	assert_eq!(current["spec"]["max_results"], 10);
-	let (status, stored) = request(&app, &token, "GET", &entries, Value::Null).await;
+	let (status, stored) = common::get(&app, &token, &entries).await;
 	assert_eq!(status, 200, "{stored}");
-	assert_eq!(stored.as_array().unwrap().len(), 1);
-	assert_eq!(stored[0]["id"], entry["id"]);
+	assert_eq!(stored["entries"].as_array().unwrap().len(), 1);
+	assert_eq!(stored["entries"][0]["id"], entry["id"]);
 	drop(server);
 	dispose(f, &url, &schema).await;
 }

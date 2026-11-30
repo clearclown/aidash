@@ -1,13 +1,11 @@
 //! File adapters retain verified handles, pending-object guards and native publication statements.
+use super::capability_objects::SealedObject;
 use crate::apps::execution::capabilities::{
 	serializers::contracts::{
 		Area as NativeArea, FileEntry, FileScope as NativeFileScope,
 		Materialize as NativeMaterialize, MaterializeSource as NativeMaterializeSource,
 	},
-	services::{
-		approvals, objects::PendingObject, operations, packages, patch, python, sessions, sharing,
-		skills,
-	},
+	services::{approvals, objects::PendingObject, operations, patch, sessions, sharing, skills},
 };
 use crate::{
 	Error as NativeError, Result as NativeResult,
@@ -18,7 +16,9 @@ use crate::{
 };
 use aidash_application::{
 	Error, Result,
-	ports::capabilities::files::{Action, FileScopePort, Limits, VerifiedFile},
+	ports::capabilities::files::{
+		Action, FileScopePort, Limits, ScratchPublisher, ScratchStager, ScratchUpload, VerifiedFile,
+	},
 };
 use aidash_domain::capabilities::files::{Materialize, MaterializeSource};
 use aidash_domain::{
@@ -43,8 +43,90 @@ pub(crate) struct Scope<'a> {
 	pub(crate) run: Option<&'a Run>,
 	pub(crate) pending: Option<PendingObject>,
 }
+/// Holds upload ownership until publication commits. This transaction holds
+/// only object advisory locks, independent of the Run authority and Area.
+pub(crate) struct ScratchStaging<'a> {
+	store: &'a Store,
+	tenant: &'a str,
+	uploads: Option<(
+		crate::database::native::Transaction,
+		tokio::sync::SemaphorePermit<'a>,
+	)>,
+}
+
+impl<'a> ScratchStaging<'a> {
+	pub(crate) fn new(store: &'a Store, tenant: &'a str) -> Self {
+		Self {
+			store,
+			tenant,
+			uploads: None,
+		}
+	}
+}
+
+#[async_trait]
+impl ScratchStager for ScratchStaging<'_> {
+	type Upload = PendingObject;
+
+	async fn stage(&mut self, area: Uuid, size: u64) -> Result<Self::Upload> {
+		use aidash_application::tenancy::TenancyScope;
+		if self.uploads.is_none() {
+			let slot = self
+				.store
+				.scratch_upload_slots
+				.acquire()
+				.await
+				.map_err(|error| Error::External(error.to_string()))?;
+			let tx = self
+				.store
+				.scratch_upload_pool
+				.begin(&TenancyScope::tenant(self.tenant)?)
+				.await?;
+			self.uploads = Some((tx, slot));
+		}
+		Ok(self
+			.store
+			.capabilities
+			.begin_object_for(
+				&mut self.uploads.as_mut().expect("scratch upload batch open").0,
+				self.tenant,
+				Some(area),
+				"working",
+				size,
+				false,
+			)
+			.await?)
+	}
+}
+
+#[async_trait]
+impl ScratchUpload for PendingObject {
+	type Sealed = SealedObject;
+
+	async fn write_block(&mut self, bytes: &[u8]) -> Result<()> {
+		PendingObject::write_block(self, bytes)
+			.await
+			.map_err(Into::into)
+	}
+
+	async fn seal(self, digest: &str) -> Result<Self::Sealed> {
+		PendingObject::seal(self, Some(digest))
+			.await
+			.map_err(Into::into)
+	}
+}
+
+#[async_trait]
+impl ScratchPublisher for Scope<'_> {
+	type Upload = SealedObject;
+
+	async fn publish_scratch_upload(&mut self, upload: Self::Upload) -> Result<(Uuid, String)> {
+		upload.publish(self.access).await.map_err(Into::into)
+	}
+}
+
 struct Reader {
-	inner: tokio::io::BufReader<aidash_application::ports::blob_store::BlobReader>,
+	inner: Option<tokio::io::BufReader<aidash_application::ports::blob_store::BlobReader>>,
 	store: std::sync::Arc<dyn aidash_application::ports::blob_store::BlobStore>,
 	tenant: String,
 	digest: aidash_domain::capabilities::Digest,
@@ -57,7 +139,7 @@ pub(crate) async fn record_revision(
 	area: &Area,
 	manifest: &Value,
 ) -> NativeResult<()> {
-	crate::database::native::query(
+	let inserted = crate::database::native::query(
 		&Query::insert()
 			.into_table(Alias::new("core_manifest_revisions"))
 			.columns(["tenant", "area_id", "revision", "manifest"].map(Alias::new))
@@ -76,7 +158,8 @@ pub(crate) async fn record_revision(
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(&mut **tx)
-	.await?;
+	.await?
+	.rows_affected();
 	let stored: Value = crate::database::native::query_scalar(
 		&Query::select()
 			.column(Alias::new("manifest"))
@@ -91,48 +174,55 @@ pub(crate) async fn record_revision(
 	if stored != *manifest {
 		return Err(NativeError::Conflict("AREA_REVISION_CHANGED".into()));
 	}
+	// Revision and references are inserted in the same transaction. An existing
+	// revision therefore already owns its references, including an empty one.
+	if inserted == 0 {
+		return Ok(());
+	}
 	let mut entries: Vec<FileEntry> = serde_json::from_value(manifest.clone())?;
 	entries.sort_by(|a, b| a.digest.cmp(&b.digest).then(a.file_id.cmp(&b.file_id)));
-	for file in entries {
-		let holder = format!("{}:{}:{}", area.id, area.revision, file.file_id);
-		crate::database::native::query(
-			&Query::insert()
-				.into_table(Alias::new("core_blob_references"))
-				.columns(
-					[
-						"id",
-						"tenant",
-						"digest",
-						"holder_kind",
-						"holder_id",
-						"object_id",
-						"area_id",
-						"revision",
-					]
-					.map(Alias::new),
-				)
+	// Bound statement size independently of the maximum Working Area size.
+	const REFERENCE_BATCH_SIZE: usize = 256;
+	for batch in entries.chunks(REFERENCE_BATCH_SIZE) {
+		let mut insert = Query::insert();
+		insert
+			.into_table(Alias::new("core_blob_references"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"digest",
+					"holder_kind",
+					"holder_id",
+					"object_id",
+					"area_id",
+					"revision",
+				]
+				.map(Alias::new),
+			);
+		for file in batch {
+			let holder = format!("{}:{}:{}", area.id, area.revision, file.file_id);
+			insert
 				.values(vec![
 					Uuid::new_v4().into(),
 					tenant.to_owned().into(),
-					file.digest.into(),
+					file.digest.clone().into(),
 					"revision".into(),
 					holder.into(),
 					file.file_id.into(),
 					area.id.into(),
 					area.revision.into(),
 				])
-				.map_err(NativeError::Invalid)?
-				.on_conflict(
-					OnConflict::columns(
-						["tenant", "digest", "holder_kind", "holder_id"].map(Alias::new),
-					)
-					.do_nothing()
-					.to_owned(),
-				)
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **tx)
-		.await?;
+				.map_err(NativeError::Invalid)?;
+		}
+		insert.on_conflict(
+			OnConflict::columns(["tenant", "digest", "holder_kind", "holder_id"].map(Alias::new))
+				.do_nothing()
+				.to_owned(),
+		);
+		crate::database::native::query(&insert.to_string(PostgresQueryBuilder))
+			.execute(&mut **tx)
+			.await?;
 	}
 	Ok(())
 }
@@ -172,6 +262,12 @@ impl VerifiedFile for Reader {
 		}
 		let end = offset.saturating_add(limit).min(self.size);
 		if end == offset {
+			if self.size == 0
+				&& self.inner.is_none()
+				&& !self.store.exists(&self.tenant, self.digest).await?
+			{
+				return Err(Error::NotFound("file unavailable".into()));
+			}
 			return Ok(Vec::new());
 		}
 		let mut reader = self
@@ -190,14 +286,26 @@ impl VerifiedFile for Reader {
 		Ok(bytes)
 	}
 	async fn fill_buf(&mut self) -> Result<&[u8]> {
+		if self.inner.is_none() {
+			let reader = self
+				.store
+				.get(&self.tenant, self.digest, None)
+				.await?
+				.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
+			self.inner = Some(tokio::io::BufReader::new(reader));
+		}
 		self.inner
+			.as_mut()
+			.expect("reader initialized")
 			.fill_buf()
 			.await
 			.map_err(NativeError::from)
 			.map_err(Into::into)
 	}
 	fn consume(&mut self, count: usize) {
-		self.inner.consume(count);
+		if let Some(reader) = self.inner.as_mut() {
+			reader.consume(count);
+		}
 	}
 }
 #[async_trait]
@@ -273,12 +381,7 @@ impl FileScopePort for Scope<'_> {
 		)
 		.await
 	}
-	async fn subnode_area(
-		&mut self,
-		run: &RunMetadata,
-		workspace: Uuid,
-		area: Uuid,
-	) -> Result<Area> {
+	async fn subnode_area(&mut self, run: &RunMetadata, thread: Uuid, area: Uuid) -> Result<Area> {
 		use crate::apps::execution::models::subnodes::SubnodeRecord;
 		use reinhardt::db::orm::Model;
 		if self.access.read_run != Some(run.id) {
@@ -286,7 +389,7 @@ impl FileScopePort for Scope<'_> {
 		}
 		let matches = SubnodeRecord::objects()
 			.filter(SubnodeRecord::field_tenant().eq(self.access.identity.tenant.clone()))
-			.filter(SubnodeRecord::field_workspace_id().eq(workspace))
+			.filter(SubnodeRecord::field_thread_id().eq(thread))
 			.filter(SubnodeRecord::field_creator_run_id().eq(run.id))
 			.all_with_executor(self.access.tx.native_mut())
 			.await
@@ -295,11 +398,11 @@ impl FileScopePort for Scope<'_> {
 		if matches.is_empty() {
 			return Err(Error::Forbidden);
 		}
-		// Narrow the inherited Workspace only for this read. Session authorization
+		// Narrow the inherited Thread only for this read. Session authorization
 		// still checks file.read and every source constraint against the creator.
 		let previous = std::mem::replace(
 			&mut self.access.context,
-			serde_json::json!({"workspace_id": workspace}),
+			serde_json::json!({"thread_id": thread}),
 		);
 		let result = aidash_application::capabilities::sessions::load(
 			&mut crate::bootstrap::session_scope(None, self.access),
@@ -308,10 +411,24 @@ impl FileScopePort for Scope<'_> {
 		.await;
 		self.access.context = previous;
 		let area = result?;
-		if area.workspace_id != workspace {
+		if area.thread_id != thread {
 			return Err(Error::Forbidden);
 		}
 		Ok(area)
+	}
+	async fn pod(
+		&mut self,
+		run: &RunMetadata,
+	) -> Result<Option<aidash_application::ports::capabilities::pod_operations::PodContext>> {
+		let store = self.store.ok_or_else(missing)?;
+		super::operations::pods::tool_context(store, self.access, run).await
+	}
+	async fn recheck_pod(
+		&mut self,
+		run: &RunMetadata,
+	) -> Result<Option<aidash_application::ports::capabilities::pod_operations::PodContext>> {
+		let store = self.store.ok_or_else(missing)?;
+		super::operations::pods::settle_file_context(store, self.access, run).await
 	}
 	async fn authorize(&mut self, area: &Area, action: &str) -> Result<()> {
 		aidash_application::capabilities::sessions::authorize(
@@ -342,37 +459,34 @@ impl FileScopePort for Scope<'_> {
 		action: Action<'_>,
 		area: &mut Area,
 		input: Value,
-		key: &str,
+		_key: &str,
 	) -> Result<Value> {
 		let store = self.store.ok_or_else(missing)?;
 		let run = self.run.ok_or_else(missing)?;
 		let mut native: NativeArea = area.clone().into();
 		let result: NativeResult<Value> = async {
 			Ok(match action {
-				Action::Package => {
-					packages::prepare(
-						store,
-						self.access,
-						run,
-						&mut native,
-						serde_json::from_value(input)
-							.map_err(|e| NativeError::Invalid(e.to_string()))?,
-					)
-					.await?
-				}
-				Action::Python => {
-					python::prepare(
-						store,
-						self.access,
-						run,
-						&mut native,
-						serde_json::from_value(input)
-							.map_err(|e| NativeError::Invalid(e.to_string()))?,
-						key,
-					)
-					.await?
-				}
 				Action::Outbound => {
+					// A Run executing for another Home asks its Home's person through
+					// `outbound_to_home`, before any record is made here (ADR 0139, decision 22).
+					// This scope never approves for them, so a call that reached it is refused.
+					if !run.is_local(store.deployment.as_str()) {
+						return Err(NativeError::Forbidden);
+					}
+					// A Subnode member of such a Run is a Run of this Node, but asking this
+					// Tenant's approvers would bypass the Home's person, and the member cannot
+					// ask that person either (ADR 0110 as amended by ADR 0139, decision 27).
+					if crate::apps::execution::repositories::operations::remote_tools::is_remote_member(
+						self.access.tx.as_mut(),
+						run.id,
+					)
+					.await?
+					{
+						return Err(NativeError::Refused(
+							"a Subnode member of a Run started by a Remote Grant cannot ask a person"
+								.into(),
+						));
+					}
 					approvals::prepare(
 						store,
 						self.access,
@@ -406,18 +520,6 @@ impl FileScopePort for Scope<'_> {
 					)
 					.await?
 				}
-				Action::Shell => {
-					operations::prepare(
-						store,
-						self.access,
-						run,
-						&mut native,
-						serde_json::from_value(input)
-							.map_err(|e| NativeError::Invalid(e.to_string()))?,
-						key,
-					)
-					.await?
-				}
 				Action::Verify => {
 					operations::prepare_kind(
 						store,
@@ -428,6 +530,21 @@ impl FileScopePort for Scope<'_> {
 							.map_err(|e| NativeError::Invalid(e.to_string()))?,
 						aidash_domain::capabilities::operations::VERIFICATION,
 						serde_json::json!({}),
+					)
+					.await?
+				}
+				Action::PodCommand {
+					kind,
+					scratch_space_id,
+				} => {
+					operations::prepare_pod(
+						store,
+						self.access,
+						run,
+						&mut native,
+						input,
+						kind,
+						&scratch_space_id,
 					)
 					.await?
 				}
@@ -611,10 +728,25 @@ impl FileScopePort for Scope<'_> {
 			.parse()
 			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
 		Ok(Box::new(Reader {
-			inner: tokio::io::BufReader::new(file),
+			inner: Some(tokio::io::BufReader::new(file)),
 			store,
 			tenant: self.access.identity.tenant.clone(),
 			digest,
+			size: row.size,
+		}))
+	}
+	async fn open_ranges(&mut self, file: &MountedFile) -> Result<Box<dyn VerifiedFile>> {
+		let row: FileEntry = file.clone().into();
+		let runtime = &self.store.ok_or_else(missing)?.capabilities;
+		runtime.validate_object(self.access, &row).await?;
+		Ok(Box::new(Reader {
+			inner: None,
+			store: runtime.blob_store().await?,
+			tenant: self.access.identity.tenant.clone(),
+			digest: row
+				.digest
+				.parse()
+				.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?,
 			size: row.size,
 		}))
 	}
@@ -627,6 +759,33 @@ impl FileScopePort for Scope<'_> {
 		sessions::cache(self.access, key, digest, result)
 			.await
 			.map_err(Into::into)
+	}
+	async fn complete_patch(
+		&mut self,
+		key: Uuid,
+		digest: &str,
+		claim: Uuid,
+		result: &Value,
+	) -> Result<()> {
+		let access = &mut *self.access;
+		let updated = crate::database::native::query(
+			&Query::update()
+				.table(Alias::new("core_requests"))
+				.value(Alias::new("result"), result.clone().into_value())
+				.and_where(Expr::col("tenant").eq(Expr::value(&access.identity.tenant)))
+				.and_where(Expr::col("principal").eq(Expr::value(&access.identity.subject)))
+				.and_where(Expr::col("key").eq(Expr::value(key)))
+				.and_where(Expr::col("digest").eq(Expr::value(digest)))
+				.and_where(Expr::col("result").eq(serde_json::json!(claim).into_value()))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **access.tx)
+		.await?
+		.rows_affected();
+		if updated != 1 {
+			return Err(Error::Conflict("PATCH_CLAIM_CHANGED".into()));
+		}
+		Ok(())
 	}
 	async fn begin_pending(&mut self, area: Uuid, size: u64) -> Result<()> {
 		self.pending = Some(
@@ -663,9 +822,9 @@ impl FileScopePort for Scope<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn message(&mut self, workspace: Uuid, id: Uuid) -> Result<Value> {
+	async fn message(&mut self, thread: Uuid, id: Uuid) -> Result<Value> {
 		self.access
-			.workspace_record(workspace, "message", id)
+			.thread_record(thread, "message", id)
 			.await
 			.map_err(Into::into)
 	}
@@ -698,10 +857,15 @@ impl FileScopePort for Scope<'_> {
 			.map(Into::into)
 			.map_err(Into::into)
 	}
-	async fn event(&mut self, workspace: Uuid, kind: &str, data: Value) -> Result<()> {
-		self.store
-			.ok_or_else(missing)?
-			.event(&mut self.access.tx, Some(workspace), kind, data)
+	async fn event(&mut self, thread: Uuid, kind: &str, data: Value) -> Result<()> {
+		let store = self.store.ok_or_else(missing)?;
+		store
+			.event(
+				&mut self.access.tx,
+				store.event_thread(self.run, thread),
+				kind,
+				data,
+			)
 			.await
 			.map(|_| ())
 			.map_err(Into::into)
@@ -715,9 +879,9 @@ impl FileScopePort for Scope<'_> {
 		if area.tenant != access.identity.tenant {
 			return Err(Error::Forbidden);
 		}
-		crate::apps::knowledge::repositories::image_publications::lock_workspace(
+		crate::apps::knowledge::repositories::image_publications::lock_thread(
 			&mut **access.tx,
-			area.workspace_id,
+			area.thread_id,
 		)
 		.await?;
 		let authority = if access.identity.subject == area.owner {
@@ -727,13 +891,13 @@ impl FileScopePort for Scope<'_> {
 			serde_json::json!({"credential":null,"tenant":area.tenant,"subject":area.owner,"subjects":[]})
 		};
 		let changes = serde_json::to_value(changes)?;
-		// The Workspace lock assigns publication sequence in commit order.
+		// The Thread lock assigns publication sequence in commit order.
 		let statement = Query::insert()
 			.into_table(Alias::new("semantic_image_publications"))
 			.columns(
 				[
 					"tenant",
-					"workspace_id",
+					"thread_id",
 					"area_id",
 					"generation",
 					"changes",
@@ -744,7 +908,7 @@ impl FileScopePort for Scope<'_> {
 			.from_subquery(
 				Query::select()
 					.expr(Expr::value(area.tenant.clone()))
-					.expr(Expr::value(area.workspace_id))
+					.expr(Expr::value(area.thread_id))
 					.expr(Expr::value(area.id))
 					.expr(Expr::value(area.generation))
 					.expr(Expr::value(changes))

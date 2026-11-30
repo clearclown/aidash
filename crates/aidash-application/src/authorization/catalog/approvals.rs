@@ -5,14 +5,11 @@
 use crate::{Error, Result, ports::catalog::CatalogApprovalScope};
 use aidash_domain::{
 	identity::{
-		catalog::{Binding, CatalogRestriction, RestrictionChange},
+		catalog::{ApprovalScope, Binding, CatalogRestriction, RestrictionChange},
 		tenant_administration as rules,
 	},
 	policy::SubjectKind,
-	registry::{
-		EntityRef, Entry,
-		bindings::{AgentBindings, BindingKind, BindingOrigin},
-	},
+	registry::{EntityRef, Entry},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,10 +17,25 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const CATALOG_APPROVE: &str = "catalog.approve";
 const MAX_APPROVALS: usize = 128;
 
+pub fn default_carry_over() -> bool {
+	true
+}
+pub fn default_scope() -> ApprovalScope {
+	ApprovalScope::Deployment
+}
+
 /// One decision on one exact version in the Tenant's Registry.
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Approval {
+	/// Revisions observed for the same approval on other Nodes; absent entries
+	/// fence on no row, so a concurrent creation is also detected.
+	#[serde(default)]
+	pub expected_node_revisions: BTreeMap<String, i64>,
+	#[serde(default = "default_carry_over")]
+	pub carry_over: bool,
+	#[serde(default = "default_scope")]
+	pub scope: ApprovalScope,
 	pub entry: EntityRef,
 	pub enabled: bool,
 	pub expected_revision: i64,
@@ -43,33 +55,12 @@ pub struct Approval {
 
 /// The exact versions a definition names directly, which must be approved (or
 /// be built-ins that need no approval) before it is: the edges Marketplace
-/// distribution follows, plus an agent's context summarizer, which Run
-/// admission also resolves, and the Deciders this Node binds to the Agent by
-/// default (the compaction Decider), read from its registered normalization.
+/// distribution follows.
 pub fn dependencies(entry: &Entry, node: &str) -> Result<Vec<EntityRef>> {
-	let mut dependencies: Vec<_> = crate::marketplace::definitions::refs(entry, node)?
+	let dependencies: Vec<_> = crate::marketplace::definitions::refs(entry, node)?
 		.into_iter()
 		.map(|(reference, _)| reference)
 		.collect();
-	if entry.kind == "agent" {
-		let config: AgentBindings = serde_json::from_value(entry.config.clone())
-			.map_err(|error| Error::Invalid(format!("invalid Agent bindings: {error}")))?;
-		dependencies.extend(
-			config
-				.context_summary()
-				.map(|summary| summary.model.clone()),
-		);
-		for bound in entry.normalized_bindings(node)? {
-			// Explicit Bindings are authored edges, already listed above.
-			if bound.origin == BindingOrigin::Default && bound.binding.kind == BindingKind::Decider
-			{
-				let reference = bound.binding.target.local();
-				if !dependencies.contains(&reference) {
-					dependencies.push(reference);
-				}
-			}
-		}
-	}
 	Ok(dependencies)
 }
 
@@ -90,6 +81,15 @@ pub async fn approve_with_satisfied(
 	satisfied: &BTreeSet<(String, String)>,
 	extra_subjects: &BTreeSet<String>,
 ) -> Result<Vec<Binding>> {
+	if !scope.deployment_scope_orchestrated()
+		&& approvals
+			.iter()
+			.any(|item| item.enabled && item.scope == ApprovalScope::Deployment)
+	{
+		return Err(Error::Invalid(
+			"CATALOG_DEPLOYMENT_SCOPE_UNAVAILABLE".into(),
+		));
+	}
 	if approvals.is_empty() || approvals.len() > MAX_APPROVALS {
 		return Err(Error::Invalid("CATALOG_APPROVALS_BOUNDS".into()));
 	}
@@ -101,7 +101,11 @@ pub async fn approve_with_satisfied(
 			return Err(Error::Invalid("CATALOG_APPROVAL_DUPLICATE".into()));
 		}
 		let entry = scope.definition(&approval.entry).await?;
-		if !aidash_domain::marketplace::installations::catalog_update_allowed(&entry) {
+		// A reviewed Marketplace activation can apply its selected carry options
+		// after the activation has been validated in the same transaction.
+		if !aidash_domain::marketplace::installations::catalog_update_allowed(&entry)
+			&& !satisfied.contains(&key)
+		{
 			return Err(Error::Forbidden);
 		}
 		scope.require(&entry, CATALOG_APPROVE).await?;
@@ -222,6 +226,13 @@ pub async fn approve_with_satisfied(
 			)
 			.await?,
 		);
+	}
+	for (binding, approval) in bindings.iter().zip(approvals) {
+		if approval.enabled {
+			scope
+				.carry_options(binding, approval.carry_over, approval.scope)
+				.await?;
+		}
 	}
 	let mut changed = false;
 	for approval in approvals.iter().filter(|approval| approval.enabled) {

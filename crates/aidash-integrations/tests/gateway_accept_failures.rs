@@ -3,11 +3,21 @@
 //! has a binary to itself and must stay the only test in it.
 #![cfg(all(unix, feature = "cloud-adapters"))]
 
-use aidash_application::{Result, egress, preview};
+use aidash_application::{
+	Result,
+	egress::{ScopeSettings, test_support::MemoryScopes},
+	preview,
+};
+use aidash_domain::egress::{AllowedHosts, AnomalyRule, DailyBudget, ScopeId};
 use aidash_integrations::{egress as egress_gateway, preview as preview_gateway};
 use async_trait::async_trait;
 use rstest::rstest;
-use std::{fs::File, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+	fs::File,
+	net::SocketAddr,
+	sync::{Arc, Mutex},
+	time::Duration,
+};
 use tokio::{
 	io::{AsyncReadExt, AsyncWriteExt},
 	net::{TcpListener, TcpSocket, TcpStream},
@@ -41,17 +51,24 @@ impl preview::Authority for NoAuthority {
 	}
 }
 
-#[async_trait]
-impl egress::Authority for NoAuthority {
-	async fn admit(
-		&self,
-		_: &str,
-		_: &str,
-		_: &str,
-		_: &str,
-		_: &str,
-	) -> Result<egress::Admission> {
-		unreachable!("the request names no External service")
+fn scope_settings() -> ScopeSettings {
+	ScopeSettings {
+		run_id: None,
+		id: ScopeId {
+			tenant: "tenant".into(),
+			node: "node".into(),
+			scratch_space: Uuid::new_v4(),
+		},
+		allowed_hosts: AllowedHosts::default(),
+		budget: DailyBudget {
+			sent_bytes: 1,
+			received_bytes: 1,
+		},
+		anomaly: AnomalyRule {
+			distinct_hosts_per_minute: 1,
+		},
+		operator_allows_all: false,
+		tunnel_limits: Default::default(),
 	}
 }
 
@@ -63,7 +80,8 @@ fn lower_descriptor_limit() {
 	// SAFETY: both calls only read or write the local struct passed to them.
 	unsafe {
 		assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
-		limit.rlim_cur = DESCRIPTORS.min(limit.rlim_max);
+		limit.rlim_max = DESCRIPTORS.min(limit.rlim_max);
+		limit.rlim_cur = limit.rlim_max;
 		assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
 	}
 }
@@ -130,6 +148,17 @@ async fn assert_outlives_running_out_of_descriptors(
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn both_gateways_outlive_running_out_of_descriptors() {
+	static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+	let subscriber = tracing_subscriber::fmt()
+		.with_max_level(tracing::Level::WARN)
+		.with_ansi(false)
+		.with_writer(|| tracing_subscriber::fmt::MakeWriter::make_writer(&LOGS))
+		.finish();
+	tracing::subscriber::set_global_default(subscriber).unwrap();
+	let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+	let metrics = recorder.handle();
+	assert!(metrics::set_global_recorder(recorder).is_ok());
+
 	lower_descriptor_limit();
 
 	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -152,9 +181,10 @@ async fn both_gateways_outlive_running_out_of_descriptors() {
 	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let address = listener.local_addr().unwrap();
 	let (stop, stopping) = watch::channel(false);
-	let gateway = tokio::spawn(egress_gateway::serve(
+	let gateway = tokio::spawn(egress_gateway::serve_with_scopes(
 		listener,
-		Arc::new(NoAuthority),
+		Arc::new(MemoryScopes::new("credential".into(), scope_settings())),
+		Default::default(),
 		stopping,
 	));
 	assert_outlives_running_out_of_descriptors(
@@ -165,4 +195,12 @@ async fn both_gateways_outlive_running_out_of_descriptors() {
 		"HTTP/1.1 404 Not Found",
 	)
 	.await;
+	let logs = LOGS.lock().unwrap();
+	assert!(String::from_utf8_lossy(&logs).contains("raise the node's LimitNOFILE"));
+	let metrics = metrics.render();
+	let emfile = metrics
+		.lines()
+		.find_map(|line| line.strip_prefix("aidash_egress_accept_emfile_total "))
+		.map(|count| count.parse::<u64>().unwrap());
+	assert!(emfile.is_some_and(|count| count > 0));
 }

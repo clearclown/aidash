@@ -34,7 +34,7 @@ Reinhardt Gateway shared by the public router.
 The native listener acquires an application admission permit before collecting a
 request body. It rejects bodies above 1 MiB by default, 6 MiB for core
 capability and scoped file-transfer routes carrying Base64-encoded chunks, or
-8 MiB for exactly `POST /api/workspaces/{id}/attachments` (the attachment size
+8 MiB for exactly `POST /api/threads/{id}/attachments` (the attachment size
 limit), and
 times out incomplete body reception. The permit remains held through handler
 completion or cancellation. The native transport hook is supplied by
@@ -92,7 +92,7 @@ OpenAPI document do not inherit this policy. CookieJar extracts cookies once per
 handler and serializes response deltas; cookie names and security attributes
 remain centrally defined.
 
-Workspace and conversation inputs share `ValidatedJson<T>`, backed by Reinhardt
+Thread and conversation inputs share `ValidatedJson<T>`, backed by Reinhardt
 JSON extraction and validators. Blank title/goal fields return 400 with a JSON `error` containing
 sorted field names, never submitted values. JSON extraction failures retain their
 400/413/415/422 status with the generic JSON error `invalid JSON request`.
@@ -111,7 +111,7 @@ when headers are returned. The response-start timeout therefore does not cut off
 an established stream. Existing 15-second heartbeats, live authorization checks,
 and `Last-Event-ID` replay behavior are preserved. Backpressure does not create
 unbounded buffered event queues. The Run inference stream
-(`/api/runs/{run}/inference/stream`) uses the same SSE admission permit,
+(`/api/executions/{run}/inference/stream`) uses the same SSE admission permit,
 heartbeat, per-frame authorization and backpressure close, so the
 `aidash_sse_*` series below also cover it.
 
@@ -159,6 +159,7 @@ Aidash additionally emits:
 - `aidash_background_service_failures_total{service}`: failed passes of the capability, transaction recovery and generation loops, plus rows the `capabilities.references` loop skipped because it could not read them. The loop keeps running, so alert on a steady rise. Other background services log their failures and do not count here.
 - `aidash_background_service_pass_age_seconds{service}`: how long the current pass of those loops, and of the `retention` service, has been running, once it passes 30 s, and 0 otherwise. A `retention` pass is one tick of its per-minute loop, which also runs the hourly Tenant and Node purges, so a stalled purge shows here. A value that keeps climbing past 300 means a stuck pass; the log repeats it every 5 minutes and nothing cancels it (ADR 0113).
 - `aidash_worker_crash_loop_failures_total`: Runs handed to failure delivery after three consecutive Lease Recoveries of one step.
+- `aidash_worker_lease_reclaims_total`: leases a worker renewed after they had expired, because nobody took the Run in the meantime, as after a database outage. These Runs are not charged a Lease Recovery (ADR 0123).
 - `aidash_model_response_headers_seconds`: successful HTTP transport time until model response headers, not first-token latency.
 - `aidash_model_tokens_total{direction="input|output|input_cached_read|input_cached_write",family="anthropic|openai|google|deepseek|other"}`: provider-reported usage from successfully parsed model responses, streamed or not. Cached reads and writes are breakdowns of `input`, not additional tokens. `family` is the model ID's vendor, bounded so Tenant input never becomes a label.
 - `aidash_inference_first_delta_seconds`: time from the provider call to the first progress item offered by a streamed response. This is the first-token proxy.
@@ -167,8 +168,8 @@ Aidash additionally emits:
 - `aidash_inference_progress_coalesced_total`: progress items merged or dropped because the worker's bounded progress buffer was full. Inference never waits for progress delivery.
 - `aidash_background_service_failures_total{service}` with `service` set to `preview gateway`, `egress gateway`, `api listener`, `probe listener` or `metrics listener`: failed attempts to accept a connection, usually because the process ran out of file descriptors. A connection waiting through a shortage is not lost and counts once per attempt, so the counter grows by about one a second per listener while accepts keep failing. Each listener retries once a second and keeps running, and a TCP probe can stay green meanwhile. The probe listener does not answer `/live` during the shortage, so one that outlasts the liveness probe restarts the Pod. The metrics listener cannot be scraped during the shortage, so its counts appear afterwards. A standalone `preview-gateway` has no metrics listener, so only its log shows this: one line when failures start, one a minute while they continue, one on recovery.
 
-A `run.lease_recovery_claimed` event records the Run, its Lease Recovery count,
-and whether its next step is isolated before that step starts. A `run.crash_loop`
+An `execution.lease_recovery_claimed` event records the Run, its Lease Recovery count,
+and whether its next step is isolated before that step starts. An `execution.crash_loop`
 event records the count when a Crash Loop Failure enters failure delivery.
 
 A prompt cache that stops working fails silently: requests succeed and the bill
@@ -184,7 +185,7 @@ sum by (family) (rate(aidash_model_tokens_total{direction="input_cached_write"}[
 
 A healthy Run reads most of its input and writes little more than each step's
 growth, so a read share near zero or a write share above 0.5 on a route that caches
-needs a look. Legacy Runs and Agents with caching off are expected to read little.
+needs a look. Agents with caching off are expected to read little.
 
 These counters are operational observations, not billing records. A direction
 receives a sample only when the provider reported that value; missing usage is

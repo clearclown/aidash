@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from golden_path import tool_descriptor, tool_binding, api_request, entity, tenant_subject, default_node, register_node, wait_for
+from golden_path import tool_descriptor, tool_binding, api_request, entity, tenant_subject, default_node, register_node, list_federation_tools, native_run_context, wait_for
 
 # Budget for a scoped Run to reach its crash boundary, and again to complete
 # after the SIGKILL. Each durable phase performs bounded Home RPCs before its
@@ -85,7 +85,7 @@ class PeerProxy:
                 try:
                     text = raw.decode()
                     assert self.headers.get("Authorization", "").startswith("Bearer "), "Peer transport must send a Federation token"
-                    assert self.headers.get("x-aidash-protocol") == "0.5", "Peer transport must speak the current protocol"
+                    assert self.headers.get("x-aidash-protocol") == "0.6", "Peer transport must speak the current protocol"
                     assert not any(token in text or token in str(self.headers) for token in proxy.forbidden_tokens), "Subject credential forwarded to a peer"
                     body = json.loads(raw)
                     started = time.monotonic()
@@ -172,13 +172,13 @@ class Providers:
                         result = {"accepted": body["scenario"]}
                     else:
                         assert self.path == "/v1/chat/completions"
-                        context = json.loads(body["messages"][1]["content"])
-                        scenario = context["current"]["task"]["title"]
+                        context, history = native_run_context(body)
+                        scenario = context["task"]["title"]
                         with fixture.lock:
                             fixture.model_calls[scenario] += 1
-                        tools = {item.get("call", {}).get("name") for item in context.get("history", []) if item.get("kind") == "tool"}
-                        if "workspace_message" not in tools:
-                            name, arguments = "workspace_message", {"content": "Scoped progress: " + scenario}
+                        tools = {item["call"]["name"] for item in history}
+                        if "thread_message" not in tools:
+                            name, arguments = "thread_message", {"content": "Scoped progress: " + scenario}
                         elif "scoped_effect" not in tools:
                             name, arguments = "scoped_effect", {"scenario": scenario}
                         else:
@@ -273,10 +273,13 @@ def verify(base_a, base_b, node_a, node_b, worker, provider_socket, launch_worke
         receiver_administrator = administrator(base_b, receiver_tenant, "administrator")
         register_node(base_a, source_tenant, address_b, receiver.url, source_administrator)
         register_node(base_b, receiver_tenant, address_a, home.url, receiver_administrator)
+        # The remote Run calls the receiver's Registry tool, which both Nodes must list (ADR 0139).
+        list_federation_tools(base_a, source_tenant, address_b, source_administrator, ["registry:scoped-effect/*"])
+        list_federation_tools(base_b, receiver_tenant, address_a, receiver_administrator, ["registry:scoped-effect/*"])
         registered = True
         receiver_administrator.api(f"/api/authorization/{receiver_tenant}/peer-mappings", {"node": receiver_node, "source_node": address_a, "source_subject": "alice", "credential_id": mapped["credential"]["id"], "enabled": True, "expected_revision": 0})
         entries = [
-            entity("model", "scoped-model", {"provider": "openrouter", "model_id": "fixture", "endpoint": fixture.url + "/v1", "context_window": 128000, "max_output_tokens": 4096, "modalities": ["text"], "cost": {}}),
+            entity("model", "scoped-model", {"provider": "openai_compatible", "model_id": "fixture", "endpoint": fixture.url + "/v1", "context_window": 128000, "max_output_tokens": 4096, "modalities": ["text"], "cost": {}}),
             entity("tool", "scoped-effect", tool_descriptor(node_b, {"transport": "http", "endpoint": fixture.url + "/effect", "replay": "unsafe"}, "scoped_effect")),
             entity("agent", agent["id"], {"model": {"id": "scoped-model", "version": "1.0.0"}, "instructions": "Report progress, invoke the approved tool, then publish the result.", "schema_version": 1, "bindings": [tool_binding(node_b, "scoped-effect", "scoped_effect")], "remove_default": [], "max_steps": 16}),
         ]
@@ -286,9 +289,9 @@ def verify(base_a, base_b, node_a, node_b, worker, provider_socket, launch_worke
             catalog({"id": entry["id"], "version": entry["version"]}, True, 0)
 
         def create_task(title):
-            workspace = api_request(base_a, "/api/workspaces", {"title": title, "goal": "Verify scoped remote process recovery"}, token=token)
-            task = api_request(base_a, f"/api/workspaces/{workspace['id']}/tasks", {"title": title, "description": "Use the admitted remote Agent"}, token=token)
-            return workspace, task
+            thread = api_request(base_a, "/api/threads", {"title": title}, token=token)
+            task = api_request(base_a, f"/api/threads/{thread['id']}/tasks", {"title": title, "description": "Use the admitted remote Agent"}, token=token)
+            return thread, task
 
         threading.Thread(target=approve_fixture_calls, daemon=True).start()
 
@@ -301,7 +304,7 @@ def verify(base_a, base_b, node_a, node_b, worker, provider_socket, launch_worke
         assert counts() == initial_counts, "Denied execution created a binding/admission"
 
         for scenario, operation in [("home-message-recovery", "message"), ("home-completion-recovery", "run_message_complete"), ("peer-outage-recovery", "message"), ("revoked-during-worker-stop", "message")]:
-            workspace, task = create_task(scenario)
+            thread, task = create_task(scenario)
             path = f"/api/tasks/{task['id']}/remote-grants"
             grant = str(uuid.uuid4())
             # The grant must outlive both recovery waits and the setup between them.
@@ -320,11 +323,11 @@ def verify(base_a, base_b, node_a, node_b, worker, provider_socket, launch_worke
             # token that a registered Node signed is refused. #371 removed the
             # legacy route, so the dashboard's GET-only asset route answers the
             # POST with 405.
-            peer_headers = {"x-aidash-protocol": "0.5"}
+            peer_headers = {"x-aidash-protocol": "0.6"}
             denied(base_b, "/federation/v0.1/offers", {"task": task, "agent": agent}, codes=(401, 403, 404, 405), token="not-a-federation-token", headers=peer_headers)
-            denied(base_a, "/federation/v0.1/scoped/execution/commands", {"grant_id": grant, "admission_id": run_id, "operation": "workspace_record", "data": {"kind": "task", "id": rejected_task["id"]}}, codes=(401, 403, 404), token="not-a-federation-token", headers=peer_headers)
+            denied(base_a, "/federation/v0.1/scoped/execution/commands", {"grant_id": grant, "admission_id": run_id, "operation": "thread_record", "data": {"kind": "task", "id": rejected_task["id"]}}, codes=(401, 403, 404), token="not-a-federation-token", headers=peer_headers)
             def run(run_id=run_id):
-                return api_request(base_b, f"/api/runs/{run_id}", token=mapped["token"])["run"]
+                return api_request(base_b, f"/api/executions/{run_id}", token=mapped["token"])["run"]
 
             def progress(grant=grant, scenario=scenario):
                 stalled = run()
@@ -360,12 +363,12 @@ def verify(base_a, base_b, node_a, node_b, worker, provider_socket, launch_worke
                 wait_for(lambda: run()["control"] == "PAUSED", timeout=90, label="restarted Worker rejects revoked grant")
                 assert fixture.model_calls[scenario] == before_calls
                 assert not any(effect["scenario"] == scenario for effect in fixture.effects.values())
-                stopped = api_request(base_a, f"/api/workspaces/{workspace['id']}", token=token)
+                stopped = api_request(base_a, f"/api/threads/{thread['id']}", token=token)
                 assert not stopped["artifacts"] and stopped["tasks"][0]["status"] != "COMPLETED"
                 denied(base_a, f"{path}/{grant}/control", {"action": "resume"}, token=token)
                 api_request(base_a, f"{path}/{grant}/control", {"action": "cancel"}, token=token)
                 wait_for(lambda: run()["phase"] == "CANCELLED", label="revoked remote run cancellation")
-                assert api_request(base_a, f"/api/workspaces/{workspace['id']}", token=token)["tasks"][0]["status"] == "CANCELLED"
+                assert api_request(base_a, f"/api/threads/{thread['id']}", token=token)["tasks"][0]["status"] == "CANCELLED"
             else:
                 try:
                     wait_for(lambda: run()["phase"] == "COMPLETED", timeout=RECOVERY_BUDGET_SECONDS, label=scenario)
@@ -377,7 +380,7 @@ def verify(base_a, base_b, node_a, node_b, worker, provider_socket, launch_worke
                     # A committed message leaves only the tool request and final
                     # response, including when recovery first meets a peer outage.
                     assert fixture.model_calls[scenario] == before_calls + 2, "Message recovery must perform exactly two remaining inferences"
-                snapshot = api_request(base_a, f"/api/workspaces/{workspace['id']}", token=token)
+                snapshot = api_request(base_a, f"/api/threads/{thread['id']}", token=token)
                 assert snapshot["tasks"][0]["status"] == "COMPLETED"
                 assert len(snapshot["artifacts"]) == 1 and snapshot["artifacts"][0]["content"] == "Scoped result: " + scenario
                 assert sum(message["content"] == "Scoped progress: " + scenario for message in snapshot["messages"]) == 1
@@ -387,7 +390,7 @@ def verify(base_a, base_b, node_a, node_b, worker, provider_socket, launch_worke
                 # completion command. Any actual retry must retain its input.
                 assert receipts and len(set(receipts)) == 1, "Recovery changed a committed Home command"
                 assert api_request(base_a, f"{path}/{grant}/activate", {}, token=token)["run_id"] == run_id
-            # The receiver holds no row for the source-owned workspace, so a
+            # The receiver holds no row for the source-owned Thread, so a
             # receiver subject's state never lists this Run, and a Deployment
             # Administrator holds no Tenant content (#484): read the admitted
             # Run by id as the receiver's mapped subject. The admission and Home
@@ -401,7 +404,7 @@ def verify(base_a, base_b, node_a, node_b, worker, provider_socket, launch_worke
             # Terminal scenarios no longer need an approval poller. Keep the
             # fixture workload bounded to the one execution under observation.
             owned_grants.remove((task["id"], grant))
-            scenarios.append({"scenario": scenario, "task_id": task["id"], "workspace_id": workspace["id"], "grant_id": grant, "admission_id": activated["admission_id"], "run_id": run_id, "worker_pid_before": old_pid, "worker_pid_after": worker.pid, "exit_signal": "SIGKILL", "phase": run()["phase"], "home_command_attempts": len(home.commands[(grant, operation)]), "passed": True})
+            scenarios.append({"scenario": scenario, "task_id": task["id"], "thread_id": thread["id"], "grant_id": grant, "admission_id": activated["admission_id"], "run_id": run_id, "worker_pid_before": old_pid, "worker_pid_after": worker.pid, "exit_signal": "SIGKILL", "phase": run()["phase"], "home_command_attempts": len(home.commands[(grant, operation)]), "passed": True})
             print(f"Scoped Golden Path passed: {scenario} (same Run {run_id}, Worker {old_pid} -> {worker.pid})", flush=True)
 
         final_counts = counts()
@@ -409,7 +412,7 @@ def verify(base_a, base_b, node_a, node_b, worker, provider_socket, launch_worke
         assert not home.errors and not receiver.errors and not fixture.errors, (home.errors, receiver.errors, fixture.errors)
         assert not any("/offers" in path for proxy in (home, receiver) for path in proxy.paths), "Scoped work fell back to legacy admission"
         assert receiver.paths["/federation/v0.1/scoped/execution/admissions"] > 0
-        return {"passed": True, "source_tenant": source_tenant, "receiver_tenant": receiver_tenant, "scenarios": scenarios, "admissions": final_counts["admissions"] - initial_counts["admissions"], "home_bindings": final_counts["bindings"] - initial_counts["bindings"], "negative_checks": ["cross_tenant", "cross_workspace", "receiver_dependency_approval", "disabled_agent", "legacy_admission", "revoked_resume"], "subject_credentials_not_forwarded": True}
+        return {"passed": True, "source_tenant": source_tenant, "receiver_tenant": receiver_tenant, "scenarios": scenarios, "admissions": final_counts["admissions"] - initial_counts["admissions"], "home_bindings": final_counts["bindings"] - initial_counts["bindings"], "negative_checks": ["cross_tenant", "cross_thread", "receiver_dependency_approval", "disabled_agent", "legacy_admission", "revoked_resume"], "subject_credentials_not_forwarded": True}
     finally:
         approval_stop.set()
         home.release.set()

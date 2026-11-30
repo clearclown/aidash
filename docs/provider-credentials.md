@@ -1,13 +1,13 @@
 # Provider Credentials
 
-Provider Credentials are Tenant-owned metadata records obtained only through
-Provider Authorization, the provider's OAuth flow, as decided in ADR 0006.
-Key Material passes from the server-side exchange into the Secret Store
-write port. Pinned reads use a separate narrow read port. The Store also holds
+Provider Credentials are Tenant-owned metadata records. On Cloud and Dedicated
+they are obtained only through Provider Authorization, the provider's OAuth
+flow, as decided in ADR 0006. A Self-hosted Deployment also accepts a key that
+a person pastes or that Host Access stores (ADR 0006 as amended by #877; see
+[Supplied keys on Self-hosted](#supplied-keys-on-self-hosted)).
+Key Material passes into the Secret Store write port. Pinned reads use a
+separate narrow read port. The Store also holds
 [Tenant Secrets](tenant-secrets.md) in their own resource namespace.
-Aidash exposes no HTTP create/rotate endpoint or dashboard
-form accepting typed or pasted provider keys; Provider Authorization (below) is
-the only production write path.
 The v1 Provider Catalog contains `openrouter`, with base URL
 `https://openrouter.ai/api/v1`.
 Registry model and embedding configurations use `provider_credential =
@@ -48,7 +48,22 @@ Key Material.
 A model configuration without both `provider_credential` and `plan_connection`,
 or an embedding configuration without `provider_credential`, is a Keyless
 endpoint: Aidash calls it without any grant, it has no Provider Catalog entry,
-and Aidash promises nothing about what it retains (ADR 0036). It may connect
+and Aidash promises nothing about what it retains (ADR 0036). Its definition
+names `provider: "openai_compatible"` (#1169): registration refuses a Keyless
+definition that names `openrouter`, which requires `provider_credential`, and an
+`openai_compatible` definition that names a grant. Aidash calls it as an
+OpenAI-compatible API and sends it nothing that only OpenRouter understands: a
+chat request carries no `provider`, `session_id`, `transforms`,
+`prompt_cache_options` or `reasoning` object, and a configured reasoning effort
+travels unchanged as the standard `reasoning_effort` field. A Keyless model
+cannot declare `cache_mode: "explicit"`, so no `cache_control` marker reaches
+it, and an embedding request carries no `provider` or `dimensions`. The Tenant
+Cache Salt still starts the system text, since it is content rather than a
+field. Stored Keyless definitions were rewritten to `openai_compatible` by
+registry migration 0083 (and semantic index embeddings by knowledge 0060),
+which also dropped a Keyless model's `provider_route` and explicit `cache_mode`
+and moved embeddings that said `openai`, a Keyless name registration now
+refuses. A Keyless endpoint may connect
 only to public addresses unless the Deployment Administrators list its exact
 origin in `[keyless_endpoints] permitted_private_origins` (Helm:
 `keylessEndpoints.permittedPrivateOrigins`; environment:
@@ -59,7 +74,7 @@ extend to another port or scheme on the same host.
 
 - A host that is a non-public address literal (loopback, private, link-local,
   the metadata server and similar ranges) is refused before any request, and
-  a Workspace semantic index that names one is refused when it is configured.
+  a Thread semantic index that names one is refused when it is configured.
   Workbench test endpoints follow the same rule and share the list.
 - Tenant HTTP and MCP tool endpoints, and the remote MCP servers of the Agent
   Plugins an Agent takes in, follow the same rule and share the list. A
@@ -85,6 +100,33 @@ unavailable.
 Tenant's Provider Credential Binding. They are available only on opted-in
 Self-hosted Deployments with the PostgreSQL Store; Cloud and Dedicated support
 is deferred to #248 pending hosted-app approval.
+
+## Supplied keys on Self-hosted
+
+A Self-hosted Deployment's host already reads its Secret Store (ADR 0008), so it
+also accepts Key Material that did not come from Provider Authorization (#892):
+
+- **Pasted in the dashboard.** Tenant settings → Provider credentials →
+  **Paste a key** sends `POST /api/tenants/{tenant}/provider-credentials` with
+  `{"provider": "openrouter", "key": "..."}`. It is decided like a connection:
+  `provider_credential.create` under the Tenant's live policy, or
+  `.rotate` when the body also names `provider_credential_id` and
+  `expected_revision` (the dashboard does this when OpenRouter is already
+  connected). A new Provider Credential is bound when the provider has no
+  usable binding; the response says whether it is `bound`.
+- **Stored through Host Access.** On the host,
+  `printf %s "$KEY" | manage store-provider-credential --tenant <tenant> --provider openrouter`
+  stores the key and prints the metadata as JSON. `--replace <id>
+--expected-revision <n>` stores it as a new version instead. The key is read
+  from standard input only, so it stays out of shell history and process
+  listings.
+
+Each Provider Credential records `key_origin`: `authorization`, `pasted` or
+`host_access`, also in its lifecycle events. A supplied key keeps no key digest
+and therefore has no key-settings link: the same key may be stored in several
+Tenants, and a digest would correlate them. Cloud and Dedicated answer `409
+SUPPLIED_KEYS_UNAVAILABLE`. Environment-variable model keys stay removed on
+every Offering.
 
 ## Provider Authorization
 
@@ -200,7 +242,7 @@ It replaces `store.fingerprint_env`, including on Cloud. Supply an independent
 random raw string of at least 32 bytes, through `{ env = "..." }` or
 `{ file = "/run/secrets/..." }`. Each source must name exactly one of file or env;
 `AIDASH_SECRET_*` environment names are rejected because that namespace holds
-Deployment secrets, such as a declared Research provider's key. Names that skill imports pass to the `gh` CLI, such
+Deployment secrets. Names that skill imports pass to the `gh` CLI, such
 as `GH_*`, `GITHUB_TOKEN`, `PATH` and the proxy variables, are rejected too,
 because `gh` sends `GH_TOKEN`/`GITHUB_TOKEN` to GitHub as authentication.
 Fingerprints use independent derived Tenant keys,
@@ -341,10 +383,10 @@ seconds after completing a page. A failed candidate is retried on the next sweep
 without blocking later Tenants. It never lists Secret Manager secrets.
 
 Admission records a local-only Provider Credential ID per Run and provider.
-This includes the enabled workspace semantic index's embedding provider, even
+This includes the enabled thread semantic index's embedding provider, even
 when the Agent's Model is keyless. Missing embedding bindings
 therefore reject admission before the Run is committed. RequiredHome remote
-semantic search accepts keyless and Tenant-backed workspace embeddings. The Home
+semantic search accepts keyless and Tenant-backed thread embeddings. The Home
 embeds the query itself, so a `provider_credential` source resolves the Home
 Tenant's current Provider Credential Binding as memory-retrieval maintenance,
 exactly as local Run-less retrieval does; the receiving node never receives

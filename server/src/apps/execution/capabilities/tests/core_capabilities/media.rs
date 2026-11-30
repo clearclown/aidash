@@ -87,7 +87,7 @@ async fn selected_file_media_preserves_order_and_duplicate_bytes_through_worker_
 		&c.app,
 		&c.token,
 		"GET",
-		&format!("/api/runs/{}/working-area", run.id),
+		&format!("/api/executions/{}/working-area", run.id),
 		Value::Null,
 	)
 	.await;
@@ -169,9 +169,7 @@ async fn selected_file_media_preserves_order_and_duplicate_bytes_through_worker_
 	{
 		let requests = requests.lock().unwrap();
 		assert_eq!(requests.len(), 2, "{requests:?}");
-		let parts = requests[1]["messages"][1]["content"]
-			.as_array()
-			.unwrap_or_else(|| panic!("selected media missing from inference: {:?}", requests[1]));
+		let parts = crate::common::current_chat_parts(&requests[1]);
 		let actual_images = parts
 			.iter()
 			.filter_map(|part| part["image_url"]["url"].as_str())
@@ -181,8 +179,15 @@ async fn selected_file_media_preserves_order_and_duplicate_bytes_through_worker_
 		assert_eq!(actual_images, expected_images);
 		let labels = parts
 			.iter()
-			.filter_map(|part| part["text"].as_str())
-			.filter(|text| text.starts_with("Selected file: "))
+			.filter_map(|part| {
+				use aidash_domain::projection::native::{Envelope, Trust};
+				let envelope: Envelope = serde_json::from_str(part["text"].as_str()?).ok()?;
+				if envelope.provenance["scope"] != "media" {
+					return None;
+				}
+				assert_eq!(envelope.trust, Trust::Data);
+				envelope.content.as_str().map(str::to_owned)
+			})
 			.collect::<Vec<_>>();
 		assert_eq!(
 			labels,
@@ -192,7 +197,8 @@ async fn selected_file_media_preserves_order_and_duplicate_bytes_through_worker_
 				"Selected file: images/second.png"
 			]
 		);
-		assert_eq!(requests[1]["provider"]["only"], json!(["fixture/selected"]));
+		// The fixture model is a Keyless endpoint: no OpenRouter routing (#1169).
+		assert!(requests[1].get("provider").is_none());
 	}
 	c.close().await;
 }

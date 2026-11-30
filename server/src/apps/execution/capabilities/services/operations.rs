@@ -1,19 +1,8 @@
 //! Durable operation admission and reconciliation. Workers never run host commands.
 use super::{contracts::*, service};
 use crate::{Result, authorization::access::Access, domain::Run, store::Store};
-use serde_json::{Value, json};
+use serde_json::Value;
 use uuid::Uuid;
-
-pub(crate) async fn prepare(
-	store: &Store,
-	access: &mut Access,
-	run: &Run,
-	area: &mut Area,
-	input: Shell,
-	_key: &str,
-) -> Result<Value> {
-	prepare_kind(store, access, run, area, input, "shell", json!({})).await
-}
 
 /// What a Pod receives from an Area: Reference files stay with the file tools.
 pub(crate) fn pod_files(area: &Area) -> Result<Vec<FileEntry>> {
@@ -29,12 +18,56 @@ pub(in crate::apps::execution) async fn request_files(
 	access: &mut Access,
 	run: Uuid,
 	area: &Area,
-	package_files: Vec<FileEntry>,
 ) -> Result<Vec<FileEntry>> {
 	let mut files = pod_files(area)?;
 	files.extend(super::skills::mounted(access, run).await?);
-	files.extend(package_files);
 	Ok(files)
+}
+
+/// Run the complete capability set for callers that own a single lifecycle.
+/// Production supervises each loop separately in bootstrap.
+pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> Result<()> {
+	use aidash_application::ports::capabilities::processing::CapabilityBackgroundJobs as _;
+	let repository = crate::bootstrap::operation_processing_repository(&store);
+	let jobs = crate::bootstrap::capability_background_jobs(&store);
+	tokio::try_join!(
+		Box::pin(aidash_runtime::capabilities::execution_loop(
+			&repository,
+			stopping.clone()
+		)),
+		Box::pin(aidash_runtime::capabilities::read_recheck_loop(
+			&repository,
+			stopping.clone()
+		)),
+		Box::pin(read_recheck_maintenance(&store, stopping.clone())),
+		Box::pin(jobs.network(stopping.clone())),
+		Box::pin(jobs.references(stopping.clone())),
+		Box::pin(jobs.cleanup(stopping.clone())),
+		Box::pin(jobs.reclamation(stopping)),
+	)
+	.map_err(crate::Error::from)?;
+	Ok(())
+}
+
+pub(crate) async fn read_recheck_maintenance(
+	store: &Store,
+	mut stopping: tokio::sync::watch::Receiver<bool>,
+) -> aidash_application::Result<()> {
+	let repository = crate::bootstrap::operation_processing_repository(store);
+	let mut passes = aidash_runtime::background::Passes::new(
+		"capabilities.read_recheck_maintenance",
+		aidash_application::capabilities::read_recheck::PERIOD,
+	);
+	while !*stopping.borrow() {
+		// Each acknowledgement is durable, so an interrupted pass can start
+		// again from the database on restart.
+		tokio::select! {
+			_ = stopping.changed() => break,
+			() = passes.run(repository.maintain_read_recheck_targets()) => {}
+		}
+		passes.pause(&mut stopping).await;
+	}
+	Ok(())
 }
 
 #[cfg(test)]
@@ -64,6 +97,56 @@ pub(crate) async fn prepare_kind(
 		input.into(),
 		kind,
 		extra,
+	)
+	.await
+	.map_err(Into::into)
+}
+
+/// Admit a command or Python cell for the Execution Pod of the Run's Scratch
+/// Space (#745). The capability worker dispatches it.
+pub(crate) async fn prepare_pod(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+	area: &mut Area,
+	input: Value,
+	kind: &str,
+	scratch_space_id: &str,
+) -> Result<Value> {
+	let (request, expected_session_id) = if kind == aidash_application::capabilities::pod::PYTHON {
+		let python: super::python::Python = serde_json::from_value(input)
+			.map_err(|error| crate::Error::Invalid(error.to_string()))?;
+		(
+			aidash_domain::capabilities::operations::ShellRequest {
+				idempotency_key: python.idempotency_key,
+				command: python.code,
+				timeout_seconds: python.timeout_seconds,
+				background: false,
+				notify_on_exit: false,
+				expected_revision: python.expected_revision,
+			},
+			python.expected_session_id,
+		)
+	} else {
+		(
+			serde_json::from_value::<Shell>(input)
+				.map_err(|error| crate::Error::Invalid(error.to_string()))?
+				.into(),
+			None,
+		)
+	};
+	crate::apps::execution::repositories::node_cancellations::require_area_open(
+		&mut **access.tx,
+		area.id,
+	)
+	.await?;
+	aidash_application::capabilities::pod::accept(
+		&mut crate::bootstrap::operation_admission_scope(store, access, run, area),
+		&run.metadata(),
+		request,
+		expected_session_id,
+		kind,
+		scratch_space_id,
 	)
 	.await
 	.map_err(Into::into)
@@ -127,18 +210,6 @@ pub(crate) async fn remote(
 		.request(method.as_str(), path, body.as_ref())
 		.await
 		.map_err(Into::into)
-}
-
-pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> Result<()> {
-	let repository = crate::bootstrap::operation_processing_repository(&store);
-	aidash_runtime::capabilities::run(
-		&repository,
-		&repository,
-		&crate::bootstrap::capability_background_jobs(&store),
-		stopping,
-	)
-	.await
-	.map_err(Into::into)
 }
 
 #[cfg(test)]

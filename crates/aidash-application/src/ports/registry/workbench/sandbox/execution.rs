@@ -11,6 +11,15 @@ use aidash_domain::registry::{
 use async_trait::async_trait;
 use serde_json::Value;
 use uuid::Uuid;
+
+/// One approval needed by a test, evaluated without a Run or thread.
+#[derive(Debug, Clone)]
+pub struct TestApproval {
+	pub call: aidash_domain::provider::ToolCall,
+	pub resource: aidash_domain::policy::Resource,
+	pub action: &'static str,
+	pub requires_approval: bool,
+}
 #[async_trait]
 pub trait ExecutionScope: RealDispatchScope {
 	/// Reuse the canonical draft-content/dependency authorization use case on this same scope.

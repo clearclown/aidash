@@ -4,7 +4,7 @@ use aidash_server::authorization::identity::Actor;
 use aidash_server::registry::Registry;
 use reinhardt::http::{Handler, Middleware, ViewResult};
 use reinhardt::{Request, Response, ServerRouter};
-#[path = "../../../execution/tests/support/legacy.rs"]
+#[path = "../../../execution/tests/support/fixtures.rs"]
 mod common;
 #[path = "../../../execution/tests/support/mcp.rs"]
 mod mcp;
@@ -67,13 +67,7 @@ impl Workbench {
 	}
 
 	async fn approve(&self, references: &[Value]) {
-		use aidash_application::registry::system::{
-			COMPACTION_DECIDER_ID, COMPACTION_DECIDER_VERSION,
-		};
-		// Agents depend on the compaction Decider bound by default (ADR 0102).
-		let decider = json!({"id":COMPACTION_DECIDER_ID,"version":COMPACTION_DECIDER_VERSION});
-		let approvals: Vec<Value> = std::iter::once(&decider)
-			.chain(references)
+		let approvals: Vec<Value> = references.iter()
 			.map(|reference| json!({"entry":{"id":reference["id"],"version":reference["version"]},"enabled":true,"expected_revision":0}))
 			.collect();
 		self.call(
@@ -190,7 +184,7 @@ fn workbench(
 			(
 				"fixture-model",
 				"model",
-				json!({"provider":"openrouter","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":32768,"max_output_tokens":2048,"modalities":["text"],"cost":{}}),
+				json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":65536,"max_output_tokens":2048,"modalities":["text"],"cost":{}}),
 			),
 			(
 				"fixture-tool",
@@ -411,6 +405,24 @@ async fn incomplete_usage_blocks_test_before_tool_or_second_inference(
 	assert!(session["error"].as_str().unwrap().contains("usage"));
 	assert_eq!(session["tool_calls"], json!([]));
 	assert_eq!(wb.hits.load(Ordering::SeqCst), 1);
+	let calls: Vec<(String, Option<uuid::Uuid>, Option<uuid::Uuid>, String)> = sqlx::query_as(
+		"SELECT m.node, m.run_id, m.stint_id, m.outcome
+		 FROM model_calls m JOIN inference_usage u ON u.model_call_id = m.id AND u.stint_id IS NULL
+		 WHERE m.tenant = 'acme' AND m.purpose = 'workbench_test'",
+	)
+	.fetch_all(wb.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		calls,
+		[(
+			aidash_domain::nodes::NodeName::derived("acme").to_string(),
+			None,
+			None,
+			"accepted".into()
+		)]
+	);
+
 	wb.cleanup().await;
 }
 
@@ -429,6 +441,10 @@ async fn expired_real_tests_keep_profile_and_continuation_metadata_in_trust(
 	assert_eq!(first["status"], "completed", "first: {first}");
 	let second = wb.finished(json!({"expected_revision":1,"message":"Continue","mode":"real","profile_id":"sandbox","continue_from":first["id"],"fixtures":{"private_fixture":{"status":"success","response":{"private":"payload"}}}})).await;
 	assert_eq!(second["status"], "completed", "second: {second}");
+	let second_id: uuid::Uuid = second["id"].as_str().unwrap().parse().unwrap();
+	sqlx::query("UPDATE agent_test_sessions SET scenario = scenario || $1 WHERE id = $2")
+		.bind(json!({"starter_identity": uuid::Uuid::new_v4(), "starter_subject": "alice", "pending_approval": {"call": {"arguments": {"private": "approval payload"}}}}))
+		.bind(second_id).execute(wb.f.store.pool.fixture_driver()).await.unwrap();
 	wb.register().await;
 	sqlx::query(
 		&Query::update()
@@ -462,6 +478,15 @@ async fn expired_real_tests_keep_profile_and_continuation_metadata_in_trust(
 	assert_eq!(continued["scenario"]["profile_revision"], 1);
 	assert_eq!(continued["scenario"]["continue_from"], first["id"]);
 	assert!(continued["scenario"].get("fixtures").is_none());
+	let stored: Value =
+		sqlx::query_scalar("SELECT scenario FROM agent_test_sessions WHERE id = $1")
+			.bind(second_id)
+			.fetch_one(wb.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert!(stored.get("starter_identity").is_none());
+	assert!(stored.get("starter_subject").is_none());
+	assert!(stored.get("pending_approval").is_none());
 	assert_eq!(continued["conversation"], Value::Null);
 	assert_eq!(continued["tool_calls"], Value::Null);
 	let inspection = wb
@@ -825,6 +850,86 @@ fn model_waiting_for_real_tool(
 }
 
 #[rstest::rstest]
+#[tokio::test]
+async fn expired_workbench_dispatch_recovers_and_settles_a_late_provider_report(
+	#[future(awt)] model_waiting_for_real_tool: (Workbench, Value),
+) {
+	let (wb, started) = model_waiting_for_real_tool;
+	let pool = wb.f.store.pool.fixture_driver();
+	let id: uuid::Uuid = sqlx::query_scalar(
+		&Query::update()
+			.table("inference_usage")
+			.value(
+				"recovery_after",
+				chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+			)
+			.and_where(Expr::col("tenant").eq("acme"))
+			.and_where(Expr::col("purpose").eq("auxiliary"))
+			.and_where(Expr::col("outcome").eq("dispatched"))
+			.returning(["model_call_id"])
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	assert_eq!(wb.f.store.close_orphaned_inference().await.unwrap(), 1);
+	assert_eq!(wb.f.store.close_orphaned_inference().await.unwrap(), 0);
+	let state_query = Query::select()
+		.columns([
+			("model_calls", "outcome"),
+			("inference_usage", "outcome"),
+			("inference_usage", "input_tokens"),
+		])
+		.from("model_calls")
+		.inner_join(
+			"inference_usage",
+			Expr::col(("inference_usage", "model_call_id")).equals(("model_calls", "id")),
+		)
+		.and_where(Expr::col(("model_calls", "id")).eq(Expr::value(id)))
+		.to_string(PostgresQueryBuilder);
+	let state = || sqlx::query_as::<_, (String, String, Option<i64>)>(&state_query).fetch_one(pool);
+	assert_eq!(
+		state().await.unwrap(),
+		("failed".into(), "unknown".into(), None)
+	);
+	// Prevent the returned tool request from starting a second model call.
+	assert_eq!(
+		request(
+			&wb.app,
+			&wb.token,
+			"PUT",
+			"/api/workbench/test-profiles/acme/sandbox",
+			json!({"expected_revision":1,"enabled":false,"rules":[]})
+		)
+		.await
+		.0,
+		200
+	);
+	wb.model_gate.release.notify_one();
+	wb.observed_finished(&started, "alice").await;
+	assert_eq!(
+		state().await.unwrap(),
+		("failed".into(), "completed".into(), Some(30))
+	);
+	let spent: Option<i64> = sqlx::query_scalar(
+		&Query::select()
+			.expr(reinhardt::query::Func::sum(Expr::col("unpriced_calls").into()).cast_as("int8"))
+			.from("budget_spend")
+			.and_where(Expr::col("tenant").eq("acme"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		spent,
+		Some(1),
+		"the late Workbench usage reaches its Budget once"
+	);
+	wb.cleanup().await;
+}
+
+#[rstest::rstest]
 #[case("profile")]
 #[case("credential")]
 #[case("policy")]
@@ -899,8 +1004,13 @@ async fn real_test_profiles_require_a_distinct_canonical_destination(
 #[rstest::fixture]
 async fn one_step_workbench(#[future(awt)] workbench: Workbench) -> Workbench {
 	let mut wb = workbench;
-	let mut entry = wb.draft["entry"].clone();
-	entry["config"]["max_steps"] = json!(1);
+	// Agents have no step limit (#1009); a Workbench test keeps its own.
+	let limits_path = "/api/workbench/test-limits/acme";
+	let read = wb.call("GET", limits_path, Value::Null).await;
+	let mut limits = read["limits"].clone();
+	limits["max_steps"] = json!(1);
+	wb.call("PUT", limits_path, limits).await;
+	let entry = wb.draft["entry"].clone();
 	wb.draft = wb
 		.call(
 			"PUT",
@@ -917,7 +1027,7 @@ async fn one_step_workbench(#[future(awt)] workbench: Workbench) -> Workbench {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn behavioral_evidence_cannot_exceed_the_draft_agents_step_limit(
+async fn behavioral_evidence_cannot_exceed_the_tests_step_limit(
 	#[future(awt)] one_step_workbench: Workbench,
 ) {
 	let wb = one_step_workbench;
@@ -1002,28 +1112,26 @@ async fn incident_history_keeps_the_latest_events_in_display_order(
 
 #[rstest::fixture]
 async fn trust_run_backlog(
-	#[default("workspace.read")] denied_action: &str,
+	#[default("thread.read")] denied_action: &str,
 	#[future(awt)] workbench: Workbench,
 ) -> (Workbench, Value) {
 	let wb = workbench;
 	wb.register().await;
 	let visible =
 		wb.f.store
-			.create_workspace(
+			.create_thread(
 				&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
 				"alice",
 				"Visible history",
-				"Fixture",
 			)
 			.await
 			.unwrap();
 	let hidden =
 		wb.f.store
-			.create_workspace(
+			.create_thread(
 				&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
 				"alice",
 				"Hidden history",
-				"Fixture",
 			)
 			.await
 			.unwrap();
@@ -1031,7 +1139,7 @@ async fn trust_run_backlog(
 	let hidden = serde_json::to_value(hidden).unwrap();
 	let mut hidden_runs = Vec::new();
 	for n in 0..502 {
-		let workspace = uuid::Uuid::parse_str(if n == 0 {
+		let thread = uuid::Uuid::parse_str(if n == 0 {
 			visible["id"].as_str().unwrap()
 		} else {
 			hidden["id"].as_str().unwrap()
@@ -1041,7 +1149,7 @@ async fn trust_run_backlog(
 			wb.f.store
 				.create_task(
 					&TEST_FIXTURE,
-					workspace,
+					thread,
 					&aidash_server::domain::NewTask {
 						title: "History".into(),
 						description: "Fixture".into(),
@@ -1055,12 +1163,12 @@ async fn trust_run_backlog(
 				.await
 				.unwrap();
 		let query = Query::insert()
-			.into_table(Alias::new("runs"))
+			.into_table(Alias::new("task_executions"))
 			.columns(
 				[
 					"id",
 					"task_id",
-					"workspace_id",
+					"thread_id",
 					"home_node",
 					"node",
 					"agent_id",
@@ -1076,13 +1184,13 @@ async fn trust_run_backlog(
 					.expr(Expr::cust("$2"))
 					.expr(Expr::cust("$3"))
 					.expr(Expr::cust(
-						"$4 || '/' || (SELECT node FROM workspaces WHERE id = $3)",
+						"$4 || '/' || (SELECT node FROM threads WHERE id = $3)",
 					))
-					.expr(Expr::cust("(SELECT node FROM workspaces WHERE id = $3)"))
+					.expr(Expr::cust("(SELECT node FROM threads WHERE id = $3)"))
 					.expr(Expr::cust("$5"))
 					.expr(Expr::cust("'1.0.0'"))
 					.expr(Expr::cust("'COMPLETED'"))
-					.expr(Expr::cust("(SELECT tenant FROM workspaces WHERE id = $3)"))
+					.expr(Expr::cust("(SELECT tenant FROM threads WHERE id = $3)"))
 					.to_owned(),
 			)
 			.to_string(PostgresQueryBuilder);
@@ -1093,22 +1201,22 @@ async fn trust_run_backlog(
 		sqlx::query(&query)
 			.bind(run_id)
 			.bind(task.id)
-			.bind(workspace)
+			.bind(thread)
 			.bind(wb.f.config.deployment.as_str())
 			.bind(wb.draft["entry"]["id"].as_str().unwrap())
 			.execute(wb.f.store.pool.fixture_driver())
 			.await
 			.unwrap();
 	}
-	assert_eq!(request(&wb.app,&wb.f.config.api_token,"POST","/api/authorization/acme",json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"hidden-workspace","effect":"deny","subjects":{"any":true},"actions":[denied_action],"resources":{"kinds":[if denied_action == "workspace.read" {"workspace"} else {"run"}],"ids":if denied_action == "workspace.read" {json!([hidden["id"]])} else {json!(hidden_runs)}}}]}})).await.0,200);
+	assert_eq!(request(&wb.app,&wb.f.config.api_token,"POST","/api/authorization/acme",json!({"expected_revision":1,"bundle":{"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"hidden-thread","effect":"deny","subjects":{"any":true},"actions":[denied_action],"resources":{"kinds":[if denied_action == "thread.read" {"thread"} else {"run"}],"ids":if denied_action == "thread.read" {json!([hidden["id"]])} else {json!(hidden_runs)}}}]}})).await.0,200);
 	(wb, visible)
 }
 
 #[rstest::rstest]
-#[case("workspace.read")]
+#[case("thread.read")]
 #[case("run.read")]
 #[tokio::test]
-async fn trust_inspection_reaches_older_runs_in_authorized_workspaces(
+async fn trust_inspection_reaches_older_runs_in_authorized_threads(
 	#[case] _denied_action: &str,
 	#[future(awt)]
 	#[with(_denied_action)]
@@ -1129,11 +1237,11 @@ async fn trust_inspection_reaches_older_runs_in_authorized_workspaces(
 	.await
 	.expect("Trust inspection must not wait on its own audit lease");
 	assert_eq!(
-		inspection["workspaces"].as_array().unwrap().len(),
+		inspection["threads"].as_array().unwrap().len(),
 		1,
 		"inspection: {inspection}"
 	);
-	assert_eq!(inspection["workspaces"][0]["workspace_id"], visible["id"]);
+	assert_eq!(inspection["threads"][0]["thread_id"], visible["id"]);
 	assert_eq!(inspection["usage_truncated"], false);
 	wb.cleanup().await;
 }
@@ -1142,7 +1250,7 @@ async fn trust_inspection_reaches_older_runs_in_authorized_workspaces(
 async fn oversized_agent_tool_workbench(#[future(awt)] workbench: Workbench) -> Workbench {
 	let wb = workbench;
 	wb.register().await;
-	assert_eq!(request(&wb.app,&wb.token,"POST","/api/registry",json!({"id":"oversized-agent-tool","version":"1.0.0","kind":"tool","name":{"en":"Delegate"},"description":{"en":"Fixture"},"schema":{"type":"object","description":"A".repeat(180_000)},"config":{"registry_deployment":wb.f.config.deployment,"provider":"integration.agent@1","operation":"invoke","default_alias":"plugin_0","tier":"integration","narrow":{},"transport":{"transport":"agent","node_id":wb.f.config.deployment,"agent":{"id":wb.draft["entry"]["id"],"version":"1.0.0"}}}})).await.0,200);
+	assert_eq!(request(&wb.app,&wb.token,"POST","/api/registry",json!({"id":"oversized-agent-tool","version":"1.0.0","kind":"tool","name":{"en":"Delegate"},"description":{"en":"Fixture"},"schema":{"type":"object","description":"A".repeat(300_000)},"config":{"registry_deployment":wb.f.config.deployment,"provider":"integration.agent@1","operation":"invoke","default_alias":"plugin_0","tier":"integration","narrow":{},"transport":{"transport":"agent","node_id":wb.f.config.deployment,"agent":{"id":wb.draft["entry"]["id"],"version":"1.0.0"}}}})).await.0,200);
 	wb
 }
 

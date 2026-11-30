@@ -27,7 +27,7 @@ pub enum NativeSource {
 	WorkspaceRetrieval {
 		/// What a local Run step does when this retrieval stays unavailable
 		/// after the bounded retry (ADR 0059). Required-Home Runs always pause.
-		#[serde(default, skip_serializing_if = "OnUnavailable::is_pause")]
+		#[serde(default, skip_serializing_if = "OnUnavailable::is_degrade")]
 		on_unavailable: OnUnavailable,
 	},
 	PrivateReferences {
@@ -43,24 +43,23 @@ pub enum NativeSource {
 		roots: Vec<String>,
 	},
 }
-/// Whether a step may go without optional Workspace semantic context when its
-/// retrieval stays unavailable. `Pause` is the default: degrading is an
-/// explicit opt-in of the Agent's author.
+/// Whether a step may go without optional Thread semantic context when its
+/// retrieval stays unavailable. Optional context degrades by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OnUnavailable {
-	#[default]
 	Pause,
+	#[default]
 	Degrade,
 }
 impl OnUnavailable {
-	pub fn is_pause(&self) -> bool {
-		*self == Self::Pause
+	pub fn is_degrade(&self) -> bool {
+		*self == Self::Degrade
 	}
 }
 
 impl NativeContext {
-	/// Bind implicit native tool references to the exact workspace reader in
+	/// Bind implicit native tool references to the exact thread reader in
 	/// this Run's immutable snapshot. Explicit source policies remain exact.
 	pub fn declaration_for_snapshot(
 		&self,
@@ -78,12 +77,20 @@ impl NativeContext {
 			.chain(declaration.tools.write.iter_mut())
 			.chain(declaration.tools.detail.iter_mut())
 		{
+			// An Agent version normalized before #1008 pins the Workspace tool
+			// a Thread tool replaces; the source reads through that one.
+			let former = reference
+				.id
+				.strip_prefix("aidash.")
+				.and_then(crate::tool::thread_tools::former)
+				.map(|name| format!("aidash.{name}"));
 			if !snapshot
 				.bindings
 				.iter()
 				.any(|binding| binding.identity == *reference && binding.excluded_reason.is_none())
 				&& let Some(saved) = snapshot.bindings.iter().find(|binding| {
-					binding.identity.id == reference.id
+					(binding.identity.id == reference.id
+						|| Some(&binding.identity.id) == former.as_ref())
 						&& binding.identity.registry_deployment == reference.registry_deployment
 						&& binding.excluded_reason.is_none()
 				}) {
@@ -185,10 +192,12 @@ impl NativeContext {
 			NativeSource::ConversationMemory { .. } | NativeSource::SemanticMemory { .. } => {
 				vec!["memory_recall"]
 			}
+			// The Thread tools (#1008); a Run aligns them with the Workspace
+			// tools an Agent version admitted before them pins.
 			NativeSource::WorkspaceObservation { .. } => {
-				vec!["workspace_observe", "workspace_read"]
+				vec!["thread_observe", "thread_read"]
 			}
-			NativeSource::WorkspaceRetrieval { .. } => vec!["workspace_read"],
+			NativeSource::WorkspaceRetrieval { .. } => vec!["thread_read"],
 			NativeSource::PrivateReferences { .. } | NativeSource::ReferenceAttachments { .. } => {
 				vec!["file_read"]
 			}
@@ -362,7 +371,13 @@ pub(super) fn validate_dependencies(snapshot: &super::BindingSnapshot) -> Result
 			continue;
 		};
 		declaration.validate()?;
+		// Built-in Memory is optional recall at Run start, not a required-Home
+		// semantic contribution. Exact definition equality prevents a tenant's
+		// explicitly bound provider from inheriting this exception.
+		let builtin_memory = super::memory_defaults::definitions()
+			.is_ok_and(|entries| entries.contains(&source.definition));
 		if snapshot.remote
+			&& !builtin_memory
 			&& matches!(
 				baseline.operation.as_str(),
 				"semantic_memory" | "workspace_retrieval" | "conversation_memory"
@@ -454,7 +469,7 @@ mod tests {
 		}
 	}
 	#[test]
-	fn only_workspace_retrieval_opts_into_degrading_and_pause_stays_implicit() {
+	fn workspace_retrieval_defaults_to_degrade_and_preserves_explicit_pause() {
 		let parse = |source| {
 			serde_json::from_value::<NativeContext>(json!({"schema_version":1,"source":source}))
 				.unwrap()
@@ -464,19 +479,19 @@ mod tests {
 		assert!(matches!(
 			default.source,
 			NativeSource::WorkspaceRetrieval {
-				on_unavailable: OnUnavailable::Pause
+				on_unavailable: OnUnavailable::Degrade
 			}
 		));
-		// The default is never written, so existing descriptors keep their digest.
+		// The default is omitted, while an explicit pause remains durable.
 		assert_eq!(
 			serde_json::to_value(&default).unwrap(),
 			json!({"schema_version":1,"source":{"adapter":"workspace_retrieval"}})
 		);
-		let degrade = parse(json!({"adapter":"workspace_retrieval","on_unavailable":"degrade"}));
-		degrade.validate("source").unwrap();
+		let pause = parse(json!({"adapter":"workspace_retrieval","on_unavailable":"pause"}));
+		pause.validate("source").unwrap();
 		assert_eq!(
-			serde_json::to_value(&degrade).unwrap(),
-			json!({"schema_version":1,"source":{"adapter":"workspace_retrieval","on_unavailable":"degrade"}})
+			serde_json::to_value(&pause).unwrap(),
+			json!({"schema_version":1,"source":{"adapter":"workspace_retrieval","on_unavailable":"pause"}})
 		);
 	}
 	fn reference_source(paths: &[String]) -> NativeContext {

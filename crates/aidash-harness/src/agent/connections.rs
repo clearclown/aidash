@@ -162,7 +162,7 @@ impl Executor<'_> {
 		}));
 		self.environment
 			.store()
-			.save_run(run, token, "run.connection_waiting")
+			.save_run(run, token, "execution.connection_waiting")
 			.await?;
 		Ok(None)
 	}
@@ -211,7 +211,7 @@ impl Executor<'_> {
 		}));
 		self.environment
 			.store()
-			.save_run(run, token, "run.connection_waiting")
+			.save_run(run, token, "execution.connection_waiting")
 			.await
 	}
 
@@ -293,10 +293,8 @@ impl Executor<'_> {
 			}
 		}
 		if let Some(call) = pending.call {
-			run.context.push_invocation(
-				ContextEvent::tool(call, json!({"connected":connected})),
-				&pending.key,
-			);
+			run.context
+				.push(ContextEvent::tool(call, json!({"connected":connected})));
 		} else if !matches!(
 			waiting,
 			WaitingState::Human {

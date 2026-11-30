@@ -5,13 +5,16 @@ use aidash_domain::{entities::*, run_state::RawRun};
 
 impl Record for aidash_domain::run_input::RunInput {
 	fn decode(row: &PgRow) -> NativeResult<Self> {
+		let idempotency_key: String = row.try_get("idempotency_key")?;
+		let is_data = idempotency_key.starts_with(aidash_domain::run_input::SUBNODE_RESULT_PREFIX);
 		Ok(Self {
 			seq: row.try_get("seq")?,
 			sender: row.try_get("sender")?,
 			content: row.try_get("content")?,
-			idempotency_key: row.try_get("idempotency_key")?,
+			idempotency_key,
 			message_id: row.try_get("message_id")?,
 			reference_only: row.try_get("reference_only")?,
+			is_data,
 		})
 	}
 }
@@ -34,20 +37,19 @@ macro_rules! record {
         }
     };
 }
-record!(Workspace {
+record!(Thread {
 	id,
 	scratch_space_id,
 	node,
 	title,
-	goal,
-	state,
+	created_by,
 	revision,
 	created_at
 });
 record!(
 	Task {
 		id,
-		workspace_id,
+		thread_id,
 		title,
 		description,
 		requirements,
@@ -55,6 +57,7 @@ record!(
 		created_by,
 		dependencies,
 		parent_id,
+		started_by_duty,
 		revision,
 		created_at
 	},
@@ -62,7 +65,7 @@ record!(
 );
 record!(Artifact {
 	id,
-	workspace_id,
+	thread_id,
 	task_id,
 	kind,
 	name,
@@ -76,7 +79,7 @@ record!(Event {
 	sequence,
 	id,
 	node,
-	workspace_id,
+	thread_id,
 	kind,
 	data,
 	created_at
@@ -85,7 +88,7 @@ record!(Conversation {
 	scratch_space_id,
 	created_by,
 	id,
-	workspace_id,
+	thread_id,
 	target,
 	target_kind,
 	created_at
@@ -94,7 +97,7 @@ record!(
 	HumanRequest {
 		answered_by,
 		id,
-		workspace_id,
+		thread_id,
 		run_id,
 		kind,
 		prompt,
@@ -105,7 +108,7 @@ record!(
 );
 record!(Message {
 	id,
-	workspace_id,
+	thread_id,
 	sender,
 	content,
 	idempotency_key,
@@ -116,7 +119,7 @@ record!(
 	RunMetadata {
 		id,
 		task_id,
-		workspace_id,
+		thread_id,
 		node,
 		home_node,
 		agent_id,
@@ -169,6 +172,5 @@ record!(Delegation {
 	task_id,
 	node_id,
 	agent_id,
-	agent_version,
-	delivered
+	agent_version
 });

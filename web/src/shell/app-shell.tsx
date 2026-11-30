@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query";
 import { selfHostedPlanConnections } from "@slots/plan-connections";
 import {
   forwardRef,
@@ -25,6 +26,7 @@ import {
   Server,
   Settings2,
   ShieldCheck,
+  CalendarClock,
   ShieldHalf,
   Store,
   Sun,
@@ -60,6 +62,7 @@ import {
 import { cn } from "../lib/utils";
 import { NotificationBell } from "../notifications";
 import { useNodes } from "../nodes";
+import { apiFetch } from "../transport";
 import type { Theme } from "../theme";
 import type { State } from "../types";
 import { useI18n } from "../ui";
@@ -70,7 +73,7 @@ import {
   type ApprovalInbox,
   type PendingDecision,
 } from "./decision-queue";
-import { WorkspaceList } from "./workspace-list";
+import { ThreadList } from "./thread-list";
 
 export type Go = (
   section: Destination,
@@ -102,6 +105,7 @@ const settingsIcons: Record<
   planConnections: KeyRound,
   marketplace: Store,
   approvals: ShieldCheck,
+  schedules: CalendarClock,
 };
 const railButton =
   "relative grid size-10 shrink-0 place-items-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-surface hover:text-foreground aria-expanded:bg-surface aria-expanded:text-foreground [&_svg]:size-[18px]";
@@ -200,6 +204,8 @@ export function AppShell({
   deploymentAdministrator,
   streamStatus,
   decisions,
+  threadMore,
+  humanMore,
   inbox,
   queueOpen,
   setQueueOpen,
@@ -218,6 +224,18 @@ export function AppShell({
   deploymentAdministrator: boolean;
   streamStatus: "live" | "reconnecting";
   decisions: PendingDecision[];
+  threadMore: {
+    available: boolean;
+    loading: boolean;
+    error: boolean;
+    load: () => void;
+  };
+  humanMore: {
+    available: boolean;
+    loading: boolean;
+    error: boolean;
+    load: () => void;
+  };
   inbox: ApprovalInbox;
   queueOpen: boolean;
   setQueueOpen: (open: boolean) => void;
@@ -292,8 +310,19 @@ export function AppShell({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
-  const workspace = data?.workspaces.find((value) => value.id === channel);
+  const thread = data?.threads.find((value) => value.id === channel);
   const { selected } = useNodes();
+  const subject = data?.access.kind === "subject" ? data.access : undefined;
+  const pendingCatalog = useQuery({
+    queryKey: ["catalog-pending-count", subject?.tenant, subject?.subject],
+    queryFn: () =>
+      apiFetch<{ count: number }>(
+        `/api/authorization/${encodeURIComponent(subject!.tenant)}/catalog/requests/pending/count`,
+      ),
+    enabled: subject !== undefined,
+    refetchInterval: 30_000,
+    retry: false,
+  });
   // `node.id` is the selected Node's address, `aidash://<deployment>/<node>`.
   const deploymentName = data?.node.id.replace(/^aidash:\/\/([^/]*).*$/, "$1");
   const nodeName =
@@ -330,6 +359,7 @@ export function AppShell({
   };
   const listProps = {
     data,
+    more: threadMore,
     current: section === "collaboration" ? channel : "",
     filter,
     setFilter,
@@ -494,7 +524,7 @@ export function AppShell({
               }}
             >
               <PopoverTrigger
-                aria-label={`${copy.switchRequest}: ${workspace?.title ?? copy.chooseRequest}`}
+                aria-label={`${copy.switchRequest}: ${thread?.title ?? copy.chooseRequest}`}
                 aria-keyshortcuts="Meta+K Control+K"
                 className="inline-flex h-7 min-w-0 items-center gap-1.5 rounded-md border border-border px-2 text-foreground transition-colors duration-150 hover:bg-surface aria-expanded:bg-surface"
               >
@@ -502,16 +532,16 @@ export function AppShell({
                   aria-hidden
                   className={cn(
                     "size-1.5 shrink-0 rounded-full",
-                    workspace ? "bg-brand-mark" : "bg-faint",
+                    thread ? "bg-brand-mark" : "bg-faint",
                   )}
                 />
                 <span
                   className={cn(
                     "truncate",
-                    workspace ? "font-mono" : "text-muted-foreground",
+                    thread ? "font-mono" : "text-muted-foreground",
                   )}
                 >
-                  {workspace?.title ?? copy.chooseRequest}
+                  {thread?.title ?? copy.chooseRequest}
                 </span>
                 <ChevronDown
                   aria-hidden
@@ -526,7 +556,7 @@ export function AppShell({
                   searchInput.current?.focus();
                 }}
               >
-                <WorkspaceList
+                <ThreadList
                   {...listProps}
                   showCreate
                   className="max-h-[min(70vh,520px)]"
@@ -542,6 +572,18 @@ export function AppShell({
             </span>
           </nav>
           <div className="ml-auto flex shrink-0 items-center gap-1.5 md:gap-3">
+            {typeof pendingCatalog.data?.count === "number" && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => navigate("settings", { settings: "registry" })}
+              >
+                <ShieldCheck aria-hidden />
+                {locale === "ja-JP"
+                  ? `承認依頼 ${pendingCatalog.data.count} 件`
+                  : `${pendingCatalog.data.count} approval requests`}
+              </Button>
+            )}
             <span
               className={cn(
                 "stream-status inline-flex items-center gap-1.5 whitespace-nowrap px-1 text-xs",
@@ -581,6 +623,7 @@ export function AppShell({
             </Button>
             <DecisionQueue
               decisions={decisions}
+              humanMore={humanMore}
               inbox={inbox}
               open={queueOpen}
               onOpenChange={setQueueOpen}
@@ -636,7 +679,7 @@ export function AppShell({
             {destinations.map((item) => destinationButton(item, true))}
           </nav>
           <div className="border-t border-border pt-2">
-            <WorkspaceList {...listProps} showCreate={false} />
+            <ThreadList {...listProps} showCreate={false} />
           </div>
           <div className="grid gap-1 border-t border-border pt-2">
             <p className="px-2 text-[11px] text-faint">{collab.settings}</p>

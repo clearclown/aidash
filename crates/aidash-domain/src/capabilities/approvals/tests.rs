@@ -75,6 +75,67 @@ fn a_nonhuman_cannot_approve_even_when_it_is_the_requester(mut bundle: PolicyBun
 	assert!(!approver_eligible(&bundle, &evaluation("user"), "user"));
 }
 
+#[test]
+fn workbench_preserves_a_conditional_deny_with_an_independent_matching_branch() {
+	let bundle: PolicyBundle = serde_json::from_value(json!({"tenant":"tenant","subjects":{"user":{"kind":"user","attributes":{"contractor":true}}},"policies":[{"id":"approval","effect":"allow","subjects":{"ids":["user"]},"actions":["capability.approve"],"resources":{"kinds":["tool"]}},{"id":"contractor-deny","effect":"deny","subjects":{"ids":["user"]},"actions":["capability.approve"],"resources":{"kinds":["tool"]},"condition":{"op":"any","conditions":[{"op":"exists","value":{"source":"resource","path":"/thread_id"}},{"op":"eq","left":{"source":"subject","path":"/contractor"},"right":{"source":"literal","value":true}}]}}]})).unwrap();
+	let target = Resource {
+		tenant: "tenant".into(),
+		kind: "tool".into(),
+		id: "fixture".into(),
+		attributes: json!({}),
+	};
+	assert!(!workbench_approver_eligible(&bundle, "user", &target));
+}
+
+#[test]
+fn workbench_approver_uses_only_the_approval_resource() {
+	let mut bundle: PolicyBundle = serde_json::from_value(json!({"tenant":"tenant","subjects":{"user":{"kind":"user"}},"policies":[{"id":"approval","effect":"allow","subjects":{"ids":["user"]},"actions":["capability.approve"],"resources":{"kinds":["tool"]}}]})).unwrap();
+	let target = Resource {
+		tenant: "tenant".into(),
+		kind: "tool".into(),
+		id: "fixture".into(),
+		attributes: json!({"operation":"invoke"}),
+	};
+	assert!(workbench_approver_eligible(&bundle, "user", &target));
+	let mut invalid = bundle.clone();
+	let mut malformed = invalid.policies[0].clone();
+	malformed.id.clear();
+	malformed.condition = Some(crate::policy::Condition::Exists {
+		value: crate::policy::Operand::Resource {
+			path: "/run_id".into(),
+		},
+	});
+	invalid.policies.push(malformed);
+	assert!(!workbench_approver_eligible(&invalid, "user", &target));
+	bundle.subjects.get_mut("user").unwrap().enabled = false;
+	assert!(!workbench_approver_eligible(&bundle, "user", &target));
+	bundle.subjects.get_mut("user").unwrap().enabled = true;
+	let mut denial = bundle.policies[0].clone();
+	denial.id = "deny".into();
+	denial.effect = crate::policy::Effect::Deny;
+	bundle.policies.push(denial);
+	assert!(!workbench_approver_eligible(&bundle, "user", &target));
+	bundle.policies.pop();
+	bundle.policies[0].condition = Some(crate::policy::Condition::Exists {
+		value: crate::policy::Operand::Resource {
+			path: "/thread_id".into(),
+		},
+	});
+	assert!(!workbench_approver_eligible(&bundle, "user", &target));
+	assert!(!workbench_approver_eligible(&bundle, "unknown", &target));
+	bundle.policies[0].condition = Some(crate::policy::Condition::Exists {
+		value: crate::policy::Operand::Resource {
+			path: "/run_id".into(),
+		},
+	});
+	assert!(!workbench_approver_eligible(&bundle, "user", &target));
+	let mut forged = target.clone();
+	forged.attributes["run_id"] = json!(uuid::Uuid::new_v4());
+	assert!(!workbench_approver_eligible(&bundle, "user", &forged));
+	bundle.policies[0].condition = Some(serde_json::from_value(json!({"op":"any","conditions":[{"op":"exists","value":{"source":"resource","path":"/thread_id"}},{"op":"eq","left":{"source":"literal","value":true},"right":{"source":"literal","value":true}}]})).unwrap());
+	assert!(!workbench_approver_eligible(&bundle, "user", &target));
+}
+
 #[rstest]
 #[case::ordinary(true, false, false, "approved")]
 #[case::grant(false, true, false, "approved")]
@@ -143,4 +204,63 @@ fn the_decision_choices_use_their_wire_names(
 ) {
 	let choice: ApprovalChoice = serde_json::from_value(json!(name)).unwrap();
 	assert!(is(&choice), "{name}");
+}
+
+#[rstest]
+fn the_homes_person_approves_only_explicitly() {
+	let who = Some("alice");
+	assert_eq!(home_verdict(None, who), HomeVerdict::Pending);
+	for approved in [
+		json!({"approved":true}),
+		json!({"choice":"allow_once"}),
+		json!({"choice":"allow_run"}),
+		json!({"choice":"allow_always"}),
+	] {
+		assert_eq!(
+			home_verdict(Some(&approved), who),
+			HomeVerdict::Approved {
+				by: Some("alice".into())
+			}
+		);
+	}
+	for declined in [
+		json!({"approved":false}),
+		json!({"choice":"deny"}),
+		json!({"approved":true,"choice":"deny"}),
+		json!({"answer":"yes please"}),
+		json!("approved"),
+		json!({}),
+	] {
+		assert_eq!(home_verdict(Some(&declined), who), HomeVerdict::Declined);
+	}
+}
+#[rstest]
+fn an_unanswered_deadline_is_an_expiry_and_not_a_decline() {
+	assert_eq!(
+		home_verdict(Some(&answer_deadline()), None),
+		HomeVerdict::Expired
+	);
+	// What the Home answers for a request nobody answered within 15 minutes.
+	assert_eq!(
+		home_verdict(Some(&json!({"approved":false,"expired":true})), None),
+		HomeVerdict::Expired
+	);
+}
+fn answer_deadline() -> Value {
+	json!({"answered": false, "reason": "answer_deadline"})
+}
+#[rstest]
+fn the_homes_prompt_names_one_https_url_and_its_own_origin() {
+	let prompt = outbound_prompt("https://example.com/a?b=1", "https://example.com");
+	assert!(check_outbound_prompt(&prompt).is_ok());
+	for bad in [
+		outbound_prompt("http://example.com/a", "http://example.com"),
+		outbound_prompt("https://example.com/a", "https://other.example"),
+		outbound_prompt("https://user:pw@example.com/a", "https://example.com"),
+		outbound_prompt("https://example.com:8443/a", "https://example.com:8443"),
+		json!({"tool":"connection_request","url":"https://example.com/a","origin":"https://example.com"}).to_string(),
+		"not json".to_owned(),
+	] {
+		assert!(check_outbound_prompt(&bad).is_err(), "{bad}");
+	}
 }

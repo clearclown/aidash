@@ -12,23 +12,67 @@ pub struct ScopeId {
 	pub scratch_space: uuid::Uuid,
 }
 
-/// Registry and anonymous container-pull destinations enabled by default.
+/// Hosts a Scratch Space may reach by default (#845): each ecosystem's official,
+/// anonymously readable package sources and the delivery hosts they send
+/// downloads to, and the hosts a tool fetches itself or its runtime from. No
+/// unofficial mirrors, no new general-purpose content hosts, and nothing whose
+/// terms restrict commercial use (Anaconda's own channels; conda-forge instead).
+/// Hosts marked "seen" were reached by the tools on the #845 live rig; the rest
+/// come from each project's documentation.
 pub const DEFAULT_ALLOWED_HOSTS: &[&str] = &[
+	// JavaScript: npm, pnpm and bun (seen); yarn 1 (seen); corepack fetching
+	// yarn (seen); JSR.
 	"registry.npmjs.org",
+	"registry.yarnpkg.com",
+	"repo.yarnpkg.com",
+	"jsr.io",
+	"npm.jsr.io",
+	// Python: pip and uv (seen); uv's Python builds (seen); conda-forge.
 	"pypi.org",
 	"files.pythonhosted.org",
+	"releases.astral.sh",
+	"conda.anaconda.org",
+	// Rust: cargo's sparse index and downloads; rustup toolchains.
 	"crates.io",
 	"index.crates.io",
 	"static.crates.io",
+	"static.rust-lang.org",
+	// Go: module proxy and checksum database, which also serve toolchains.
 	"proxy.golang.org",
 	"sum.golang.org",
+	// Java: Maven Central, the Gradle plugin portal and Gradle distributions.
+	"repo.maven.apache.org",
+	"repo1.maven.org",
+	"plugins.gradle.org",
+	"services.gradle.org",
+	"downloads.gradle.org",
+	// Ruby, PHP (Composer metadata; packages come from GitHub), .NET, Dart,
+	// Elixir and R.
+	"rubygems.org",
+	"index.rubygems.org",
+	"repo.packagist.org",
+	"packagist.org",
+	"getcomposer.org",
+	"api.nuget.org",
+	"pub.dev",
+	"hex.pm",
+	"repo.hex.pm",
+	"builds.hex.pm",
+	"cloud.r-project.org",
+	// GitHub, for sources and release downloads.
 	"github.com",
+	"api.github.com",
 	"codeload.github.com",
 	"objects.githubusercontent.com",
+	"release-assets.githubusercontent.com",
+	// OS packages: Debian (seen), Ubuntu including arm64 ports, Alpine.
 	"deb.debian.org",
 	"security.debian.org",
 	"archive.ubuntu.com",
 	"security.ubuntu.com",
+	"ports.ubuntu.com",
+	"dl-cdn.alpinelinux.org",
+	// Anonymous container pulls.
 	"registry-1.docker.io",
 	"auth.docker.io",
 	"production.cloudflare.docker.com",
@@ -42,6 +86,11 @@ pub const DEFAULT_ALLOWED_HOSTS: &[&str] = &[
 pub struct AllowedHosts {
 	pub hosts: Vec<String>,
 	pub allow_all: bool,
+	/// The hosts the Home of a remote Run lets its commands reach (ADR 0139, decision 21). A
+	/// host must pass the Space's own list and one of these patterns. `None` puts no further
+	/// limit, for every Run that no other Home started; an empty list reaches nothing.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub home_ceiling: Option<Vec<crate::federation::tool_lists::HostPattern>>,
 }
 impl Default for AllowedHosts {
 	fn default() -> Self {
@@ -51,12 +100,20 @@ impl Default for AllowedHosts {
 				.map(|host| (*host).to_owned())
 				.collect(),
 			allow_all: false,
+			home_ceiling: None,
 		}
 	}
 }
 impl AllowedHosts {
+	/// Whether `host` may be reached: the Space's list admits it and, for a remote Run, so
+	/// does the Home's Request.
 	pub fn permits(&self, host: &str, operator_allows_all: bool) -> bool {
 		if host.is_empty() || !host.is_ascii() {
+			return false;
+		}
+		if let Some(ceiling) = &self.home_ceiling
+			&& !ceiling.iter().any(|pattern| pattern.matches(host))
+		{
 			return false;
 		}
 		if self.allow_all && operator_allows_all {
@@ -91,15 +148,18 @@ impl Default for DailyBudget {
 	}
 }
 
-/// A scope is suspended when its new connections exceed this per-minute limit.
+/// When a scope that may reach any host reaches more distinct hosts in a minute
+/// than this, the operator is told; nothing is stopped (#845). Installs touch a
+/// handful of hosts, a scan many. Under a host list every other host is refused
+/// one connection at a time, so the rule has nothing to add there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnomalyRule {
-	pub connections_per_minute: u32,
+	pub distinct_hosts_per_minute: u32,
 }
 impl Default for AnomalyRule {
 	fn default() -> Self {
 		Self {
-			connections_per_minute: 600,
+			distinct_hosts_per_minute: 100,
 		}
 	}
 }
@@ -112,6 +172,19 @@ pub const LIMIT_EXCEEDED: &str = "egress_limit_exceeded";
 pub const OPERATION_EXPIRED: &str = "operation_expired";
 /// The Run or operation is no longer active.
 pub const OPERATION_INACTIVE: &str = "operation_inactive";
+/// The host that code in an Execution Pod sends External service requests to,
+/// over plain HTTP through its proxy: `http://services.aidash.internal/<service>/<path>`.
+/// `.internal` is reserved for private use, so no public host can take it (#738).
+pub const SERVICES_HOST: &str = "services.aidash.internal";
+/// The service is not on the Scratch Space, or no such External service exists.
+pub const SERVICE_NOT_AVAILABLE: &str = "external_service_not_available";
+/// No Catalog Approval covers the service on the Scratch Space's Node.
+pub const SERVICE_NOT_APPROVED: &str = "external_service_not_approved";
+/// The only Catalog Approvals there are limited to certain subjects or Agents,
+/// which code in a shared Execution Pod cannot be held to (#738).
+pub const SERVICE_APPROVAL_LIMITED: &str = "external_service_approval_limited";
+/// The service does not allow the request's method.
+pub const SERVICE_METHOD_FORBIDDEN: &str = "external_service_method_forbidden";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -275,23 +348,7 @@ impl ExternalService {
 		if let Some(secret) = &self.secret {
 			crate::tenant_secrets::validate_name(secret)?;
 		}
-		let header = self.authentication.header().to_ascii_lowercase();
-		if header.is_empty()
-			|| !header
-				.bytes()
-				.all(|b| b.is_ascii_alphanumeric() || b == b'-')
-			|| matches!(
-				header.as_str(),
-				"host"
-					| "connection" | "transfer-encoding"
-					| "content-length"
-					| "cookie" | "proxy-authorization"
-					| "upgrade" | "te"
-					| "trailer" | "expect"
-			) || header.starts_with("sec-")
-			|| header.starts_with("x-forwarded-")
-			|| header.starts_with("x-aidash-")
-		{
+		if !crate::tenant_secrets::header_valid(self.authentication.header()) {
 			return Err(Error::Invalid(
 				"invalid External service credential header".into(),
 			));
@@ -300,15 +357,6 @@ impl ExternalService {
 			limits.validate()?;
 		}
 		Ok(())
-	}
-	/// Package indexes alone have response rewriting; callers cannot declare an index.
-	pub fn builtin_index(&self, id: &str) -> bool {
-		self.secret.is_none()
-			&& self.methods == ["GET", "HEAD"]
-			&& matches!(
-				(id, self.base_url.as_str()),
-				("core.npm", "https://registry.npmjs.org/") | ("core.pypi", "https://pypi.org/")
-			)
 	}
 }
 
@@ -365,3 +413,5 @@ pub struct RequestRecord {
 	pub secret_host: Option<String>,
 	pub created_at: chrono::DateTime<chrono::Utc>,
 }
+
+pub mod price;

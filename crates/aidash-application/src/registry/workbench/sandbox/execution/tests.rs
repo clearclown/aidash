@@ -26,6 +26,7 @@ struct State {
 	commits: usize,
 	begun: usize,
 	reads: usize,
+	approvals: usize,
 	session: TestSession,
 	finished: Option<TestOutcome>,
 	order: Vec<&'static str>,
@@ -37,6 +38,9 @@ struct Repository {
 	state: Mutex<State>,
 	failure: Option<(usize, &'static str)>,
 	stop_after_progress: bool,
+	/// The approval wait leaves its request pending and fails, as a database
+	/// error or the runtime's time limit would end it.
+	approval_fails: bool,
 }
 impl Repository {
 	fn new() -> Self {
@@ -49,12 +53,14 @@ impl Repository {
 				commits: 0,
 				begun: 0,
 				reads: 0,
+				approvals: 0,
 				session: session(),
 				finished: None,
 				order: vec![],
 			}),
 			failure: None,
 			stop_after_progress: false,
+			approval_fails: false,
 		}
 	}
 	fn failing(&self, name: &str) -> bool {
@@ -90,7 +96,7 @@ fn session() -> TestSession {
 		tenant: "tenant".into(),
 		revision: 7,
 		status: "running".into(),
-		scenario: json!({"binding_snapshot":crate::test_support::resolve("aidash://local", &crate::test_support::agent("agent"), false, vec![])}),
+		scenario: json!({"binding_snapshot":crate::test_support::resolve("aidash://local", &crate::test_support::agent("agent"), false, vec![]).for_workbench_test()}),
 		conversation: Some(json!([{"role":"user","content":"original"}])),
 		tool_calls: Some(json!([])),
 		usage: json!({"input_tokens":0,"output_tokens":0,"usage_complete":true}),
@@ -104,7 +110,15 @@ fn session() -> TestSession {
 #[async_trait]
 impl RealDispatchRepository for Repository {
 	async fn begin_real(&self) -> Result<Box<dyn RealDispatchScope + '_>> {
-		panic!("simulated fixtures must not dispatch real tools")
+		// Only asking for an approval reaches here in these tests.
+		let mut s = self.state.lock().unwrap();
+		s.approvals += 1;
+		assert!(
+			self.approval_fails,
+			"simulated fixtures must not dispatch real tools"
+		);
+		s.session.scenario["pending_approval"] = json!({"state":"pending"});
+		Err(Error::External("database unavailable".into()))
 	}
 }
 #[async_trait]
@@ -157,6 +171,84 @@ impl ExecutionRepository for Repository {
 		}
 		Ok(())
 	}
+}
+
+#[test]
+fn workbench_disclosure_approvals_name_the_actual_destination_without_a_run() {
+	use aidash_domain::registry::bindings::{
+		BindingOrigin, Narrowing, QualifiedRef, ResolvedBinding,
+	};
+	let make = |descriptor: aidash_domain::tool::providers::ToolDescriptor| ResolvedBinding {
+		identity: QualifiedRef {
+			registry_deployment: "aidash://local".into(),
+			id: "tool".into(),
+			version: "1.0.0".into(),
+		},
+		definition: crate::test_support::entry(
+			"tool",
+			"tool",
+			serde_json::to_value(descriptor).unwrap(),
+		),
+		digest: "fixture".into(),
+		origin: BindingOrigin::Explicit,
+		alias: Some("tool".into()),
+		narrow: Narrowing::default(),
+		installation: None,
+		provider_contract_digest: None,
+		provider_implementation: None,
+		excluded_reason: None,
+	};
+	let plugins = PluginTools::default();
+	let call = |arguments| ToolCall {
+		id: "one".into(),
+		name: "tool".into(),
+		arguments,
+	};
+	let outbound = make(
+		aidash_domain::tool::providers::core_descriptor("aidash://local", "outbound_get").unwrap(),
+	);
+	let result = approval_for(
+		&plugins,
+		Some(&outbound),
+		"tenant",
+		&call(json!({"url":"https://example.com/path"})),
+	)
+	.unwrap()
+	.unwrap();
+	assert_eq!(
+		(
+			result.resource.kind.as_str(),
+			result.resource.id.as_str(),
+			result.action
+		),
+		("outbound", "https://example.com", "network.get")
+	);
+	assert!(result.resource.attributes.get("run_id").is_none());
+	let page = make(
+		aidash_domain::tool::providers::research_descriptor(
+			"aidash://local",
+			"research.page@1",
+			"fetch",
+		)
+		.unwrap(),
+	);
+	let result = approval_for(
+		&plugins,
+		Some(&page),
+		"tenant",
+		&call(json!({"url":"https://example.com/a"})),
+	)
+	.unwrap()
+	.unwrap();
+	assert_eq!(
+		(
+			result.resource.kind.as_str(),
+			result.resource.id.as_str(),
+			result.action
+		),
+		("tool", "aidash.research.page.fetch", "tool.call_unapproved")
+	);
+	assert!(result.resource.attributes.get("thread_id").is_none());
 }
 #[async_trait]
 impl SandboxScope for Scope<'_> {
@@ -330,7 +422,7 @@ fn response(tool: bool) -> ModelResponse {
 		tool_calls: if tool {
 			vec![ToolCall {
 				id: "call".into(),
-				name: "workspace_message".into(),
+				name: "thread_message".into(),
 				arguments: json!({"content":"fixture"}),
 			}]
 		} else {
@@ -388,7 +480,7 @@ fn job(model: Arc<Model>) -> Job {
 		request: ModelRequest {
 			provider_tools: vec![],
 			instructions: "sandbox".into(),
-			context: json!({"test_message":"original"}).into(),
+			context: ModelContext::native_data(&json!({"test_message":"original"})),
 			tools: vec![],
 			max_output_tokens: 128,
 			response_format: None,
@@ -413,7 +505,7 @@ async fn explicit_fixture_is_recorded_and_reauthorized_before_each_inference() {
 	let model = model(repository.clone(), vec![response(true), response(false)]);
 	let mut job = job(model.clone());
 	job.input.fixtures.insert(
-		"workspace_message".into(),
+		"thread_message".into(),
 		Fixture {
 			status: FixtureStatus::Success,
 			response: json!({"fixture":true}),
@@ -432,14 +524,15 @@ async fn explicit_fixture_is_recorded_and_reauthorized_before_each_inference() {
 	);
 	assert_eq!(
 		outcome.tool_calls,
-		json!([{"id":"call","name":"workspace_message","arguments":{"content":"fixture"},"fixture":{"status":"success","response":{"fixture":true}},"outcome":"simulated"}])
+		json!([{"id":"call","name":"thread_message","arguments":{"content":"fixture"},"fixture":{"status":"success","response":{"fixture":true}},"outcome":"simulated"}])
 	);
 	let requests = model.requests.lock().unwrap();
 	assert_eq!(requests.len(), 2);
 	assert_eq!(requests[1].max_output_tokens, 123);
-	let aidash_domain::provider::ModelContext::Legacy(context) = &requests[1].context else {
-		panic!("Legacy request context");
+	let aidash_domain::provider::ModelContext::Native(context) = &requests[1].context else {
+		panic!("Native request context");
 	};
+	let context: Value = serde_json::from_str(&context.volatile).unwrap();
 	assert_eq!(context["conversation"].as_array().unwrap().len(), 3);
 	let state = repository.state.lock().unwrap();
 	assert_eq!(state.commits, 2);
@@ -469,16 +562,17 @@ async fn explicit_fixture_is_recorded_and_reauthorized_before_each_inference() {
 }
 #[tokio::test]
 async fn deferred_load_results_reshape_the_next_request() {
-	// Arrange: a deferred Agent whose default workspace tools are Discoverable.
+	// Arrange: a deferred Agent whose default thread tools are Discoverable.
 	let mut repository = Repository::new();
 	repository.entry.config["exposure"] = json!({"version":"deferred@1"});
 	let snapshot = crate::test_support::resolve("aidash://local", &repository.entry, false, vec![]);
-	repository.state.get_mut().unwrap().session.scenario = json!({"binding_snapshot":snapshot});
+	repository.state.get_mut().unwrap().session.scenario =
+		json!({"binding_snapshot":snapshot.clone().for_workbench_test()});
 	let repository = Arc::new(repository);
 	let digest = snapshot
 		.bindings
 		.iter()
-		.find(|binding| binding.alias.as_deref() == Some("workspace_observe"))
+		.find(|binding| binding.alias.as_deref() == Some("thread_observe"))
 		.unwrap()
 		.digest
 		.clone();
@@ -502,9 +596,9 @@ async fn deferred_load_results_reshape_the_next_request() {
 				call(
 					"load",
 					"capability_load",
-					json!({"alias":"workspace_observe","digest":digest}),
+					json!({"alias":"thread_observe","digest":digest}),
 				),
-				call("early", "workspace_observe", json!({})),
+				call("early", "thread_observe", json!({})),
 			]),
 			respond(vec![]),
 		],
@@ -537,32 +631,24 @@ async fn deferred_load_results_reshape_the_next_request() {
 	assert_eq!(outcome.tool_calls[1]["outcome"], deferred::EVALUATED);
 	assert_eq!(
 		outcome.tool_calls[1]["result"]["error"],
-		"capability workspace_observe was loaded in this response; call it after the next model request"
+		"capability thread_observe was loaded in this response; call it after the next model request"
 	);
 	let requests = model.requests.lock().unwrap();
 	let exposes = |request: &ModelRequest| {
 		request
 			.tools
 			.iter()
-			.any(|tool| tool.name == "workspace_observe")
+			.any(|tool| tool.name == "thread_observe")
 	};
 	assert!(!exposes(&requests[0]));
 	assert!(exposes(&requests[1]));
-	assert!(
-		requests[0]
-			.instructions
-			.contains("workspace_observe [tool]")
-	);
-	assert!(
-		!requests[1]
-			.instructions
-			.contains("workspace_observe [tool]")
-	);
+	assert!(requests[0].instructions.contains("thread_observe [tool]"));
+	assert!(!requests[1].instructions.contains("thread_observe [tool]"));
 	assert!(requests[1].instructions.starts_with("sandbox"));
 	// A continued session resumes the Exposure set it ended with.
 	let replayed = deferred::replayed(outcome.conversation.as_array().unwrap()).unwrap();
 	assert_eq!(replayed.loaded.len(), 1);
-	assert_eq!(replayed.loaded[0].alias, "workspace_observe");
+	assert_eq!(replayed.loaded[0].alias, "thread_observe");
 }
 #[tokio::test]
 async fn deferred_search_without_room_stops_instead_of_retaining_a_result() {
@@ -570,7 +656,8 @@ async fn deferred_search_without_room_stops_instead_of_retaining_a_result() {
 	let mut repository = Repository::new();
 	repository.entry.config["exposure"] = json!({"version":"deferred@1"});
 	let snapshot = crate::test_support::resolve("aidash://local", &repository.entry, false, vec![]);
-	repository.state.get_mut().unwrap().session.scenario = json!({"binding_snapshot":snapshot});
+	repository.state.get_mut().unwrap().session.scenario =
+		json!({"binding_snapshot":snapshot.clone().for_workbench_test()});
 	let repository = Arc::new(repository);
 	let search = ModelResponse {
 		text: "step".into(),
@@ -647,7 +734,7 @@ async fn fresh_revocation_after_progress_prevents_a_second_inference(
 	let model = model(repository.clone(), vec![response(true), response(false)]);
 	let mut job = job(model.clone());
 	job.input.fixtures.insert(
-		"workspace_message".into(),
+		"thread_message".into(),
 		Fixture {
 			status: FixtureStatus::Denied,
 			response: json!({"denied":true}),
@@ -896,7 +983,8 @@ async fn simulated_fixtures_obey_the_admitted_binding(
 	binding["narrow"] = narrow;
 	repository.entry.config["bindings"] = json!([binding]);
 	let snapshot = crate::test_support::resolve("aidash://local", &repository.entry, false, vec![]);
-	repository.state.get_mut().unwrap().session.scenario["binding_snapshot"] = json!(snapshot);
+	repository.state.get_mut().unwrap().session.scenario["binding_snapshot"] =
+		json!(snapshot.clone().for_workbench_test());
 	let repository = Arc::new(repository);
 	let mut answer = response(true);
 	answer.tool_calls[0].name = operation.into();
@@ -990,7 +1078,8 @@ async fn plugin_repository(
 		vec![],
 		repository.plugins.clone(),
 	);
-	repository.state.get_mut().unwrap().session.scenario = json!({"binding_snapshot":snapshot});
+	repository.state.get_mut().unwrap().session.scenario =
+		json!({"binding_snapshot":snapshot.clone().for_workbench_test()});
 	let sessions = crate::test_support::FakeSessions::default();
 	sessions.script(
 		"docs",
@@ -1169,6 +1258,26 @@ async fn a_discoverable_plugin_tool_is_answered_only_after_it_is_loaded() {
 	assert!(advertises(&requests[1]));
 }
 
+#[tokio::test]
+async fn a_simulated_plugin_call_never_requests_approval() {
+	let (repository, snapshot, pinned) = plugin_repository(None).await;
+	let repository = Arc::new(repository);
+	let model = model(
+		repository.clone(),
+		vec![calling(PLUGIN_TOOL), response(false)],
+	);
+	let mut job = offering(job(model), &snapshot, pinned, false);
+	job.input
+		.fixtures
+		.insert(PLUGIN_TOOL.into(), plugin_fixture());
+	let outcome = simulate(&execution(repository.clone()), session().id, &job)
+		.await
+		.unwrap();
+	assert_eq!(outcome.status, "completed");
+	assert_eq!(outcome.tool_calls[0]["outcome"], "simulated");
+	assert_eq!(repository.state.lock().unwrap().approvals, 0);
+}
+
 #[rstest]
 #[case::offered_and_missing(false)]
 #[case::offered_and_simulated(true)]
@@ -1201,7 +1310,7 @@ async fn a_real_tool_profile_never_dispatches_a_plugin_tool(#[case] fixture: boo
 		tenant: "tenant".into(),
 		rules: repository.rules.clone(),
 	});
-	job.tool_references = BTreeMap::from([("workspace_message".to_owned(), permitted)]);
+	job.tool_references = BTreeMap::from([("thread_message".to_owned(), permitted)]);
 	if fixture {
 		job.input
 			.fixtures
@@ -1235,4 +1344,65 @@ async fn a_plugin_tool_the_session_did_not_pin_stays_denied_despite_a_fixture() 
 	assert_eq!(outcome.status, "blocked");
 	assert_eq!(outcome.tool_calls[0]["outcome"], "denied");
 	assert_eq!(model.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_unanswered_approval_keeps_the_tool_call_and_says_the_approval_timed_out() {
+	let (mut repository, snapshot, pinned) = plugin_repository(None).await;
+	let permitted = EntityRef {
+		id: "message".into(),
+		version: "1.0.0".into(),
+	};
+	repository.rules = vec![RealToolRule {
+		read_only_verified: true,
+		secret: None,
+		tool: permitted.clone(),
+		endpoint: "https://test.example/rpc".into(),
+		allowed_actions: vec!["read".into()],
+		allowed_resources: vec!["fixture".into()],
+	}];
+	repository.approval_fails = true;
+	let repository = Arc::new(repository);
+	let model = model(repository.clone(), vec![calling(PLUGIN_TOOL)]);
+	let mut job = offering(job(model), &snapshot, pinned, false);
+	job.input.mode = "real".into();
+	job.input.profile_id = Some("profile".into());
+	job.profile = Some(ProfilePin {
+		id: "profile".into(),
+		revision: 7,
+		tenant: "tenant".into(),
+		rules: repository.rules.clone(),
+	});
+	job.tool_references = BTreeMap::from([(PLUGIN_TOOL.to_owned(), permitted)]);
+	assert!(
+		simulate(&execution(repository.clone()), session().id, &job)
+			.await
+			.is_err()
+	);
+	// The runtime settles a dropped wait from what is durable.
+	settle(
+		repository.as_ref(),
+		session().id,
+		&job.input.message,
+		Err(Failure::TimedOut),
+	)
+	.await
+	.unwrap();
+	let state = repository.state.lock().unwrap();
+	assert_eq!(state.approvals, 1);
+	let outcome = state.finished.as_ref().unwrap();
+	assert_eq!(outcome.status, "timed_out");
+	assert_eq!(
+		outcome.error.as_deref(),
+		Some("test approval was not answered before the time limit")
+	);
+	let conversation = outcome.conversation.as_array().unwrap();
+	assert_eq!(conversation.len(), 2);
+	assert_eq!(conversation[1]["role"], "assistant");
+	assert_eq!(conversation[1]["tool_calls"][0]["name"], PLUGIN_TOOL);
+	assert_eq!(
+		outcome.usage,
+		json!({"input_tokens":3,"output_tokens":5,"usage_complete":true})
+	);
+	assert_eq!(outcome.tool_calls, json!([]));
 }

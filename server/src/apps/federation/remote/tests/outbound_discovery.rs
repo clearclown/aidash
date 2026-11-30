@@ -91,7 +91,7 @@ async fn outbound_graph_requires_use_of_its_sending_node(
 	)
 	.await;
 	let path = format!("/api/federation/graph/peers?node={}", source.node);
-	let input = json!({"node_id":target,"sending_node":source.node,"scope_workspace":null,"mode":"mesh","kinds":["workspace"],"relations":[],"hours":0,"limit":80,"cursor":null});
+	let input = json!({"node_id":target,"sending_node":source.node,"scope_thread":null,"mode":"mesh","kinds":["thread"],"relations":[],"hours":0,"limit":80,"cursor":null});
 	for denied in [false, true] {
 		if denied {
 			let mut policy = pair.source.policy.clone();
@@ -168,8 +168,7 @@ async fn sibling_discovery_uses_the_receiving_nodes_catalog_and_policy_resource(
 	let authorization = aidash_server::authorization::Authorization {
 		pool: app.runtime.store.pool.clone(),
 	};
-	// The executing Node also approves the Agent's default compaction Decider.
-	for id in ["model", "http", "aidash.compaction-decider", "research"] {
+	for id in ["model", "http", "research"] {
 		authorization
 			.set_catalog(
 				"acme",
@@ -282,8 +281,7 @@ async fn delegating_to_a_sibling_executes_on_that_receiving_node(
 	let authorization = aidash_server::authorization::Authorization {
 		pool: app.runtime.store.pool.clone(),
 	};
-	// The executing Node also approves the Agent's default compaction Decider.
-	for id in ["model", "http", "aidash.compaction-decider", "research"] {
+	for id in ["model", "http", "research"] {
 		authorization
 			.set_catalog(
 				"acme",
@@ -472,7 +470,7 @@ async fn discovery_intersects_both_nodes_without_forwarding_subject_tokens(
 			&sender_keys,
 			chrono::Utc::now().timestamp() as u64,
 			&aidash_capability::federation::RequestBinding {
-				protocol: "0.5",
+				protocol: "0.6",
 				method: "POST",
 				path: "/scoped/discover",
 				body: request.raw.as_bytes(),
@@ -483,7 +481,7 @@ async fn discovery_intersects_both_nodes_without_forwarding_subject_tokens(
 		assert_eq!(claims.sub, source_node.to_string());
 		assert_eq!(claims.aud, destination_node.to_string());
 		assert_eq!(claims.subject, "alice");
-		assert_eq!(request.protocol, "0.5");
+		assert_eq!(request.protocol, "0.6");
 		let mut keys: Vec<_> = request
 			.body
 			.as_object()
@@ -840,7 +838,7 @@ async fn sibling_node_use_distinguishes_ancestor_deny_from_missing_allow(
 		Refusal::NodeUseAsk
 	};
 	assert!(
-		matches!(result, Err(aidash_application::Error::RemoteExecutionRefused(reason)) if reason == expected),
+		matches!(&result, Err(aidash_application::Error::RemoteExecutionRefused(reason)) if reason == &expected),
 		"{result:?}"
 	);
 }

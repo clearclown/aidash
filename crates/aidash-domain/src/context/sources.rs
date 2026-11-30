@@ -1,4 +1,4 @@
-//! Bounded source reads survive recovery of one inference boundary. An Ordered
+//! Bounded source reads survive recovery of one inference boundary. A
 //! Run keys its semantic read by a Retrieval Key and its Skill context by the
 //! Skill record revision, so later steps reuse identical bytes.
 use crate::{Error, Result, registry::rules::digest, semantic::InputRead};
@@ -15,7 +15,7 @@ pub struct SourceObservation {
 	pub binding_digest: String,
 	pub content: Value,
 	pub digest: String,
-	/// Ordered only: the Skill context, cached apart from the semantic read.
+	/// The Skill context, cached apart from the semantic read.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub skill: Option<SkillObservation>,
 }
@@ -111,7 +111,7 @@ pub struct RetrievalScope {
 	pub corpus_digest: Option<String>,
 }
 
-/// Everything an Ordered semantic read depends on. Equal keys must yield the
+/// Everything a semantic read depends on. Equal keys must yield the
 /// same retrieval bytes, so the key never contains the Run step.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -162,9 +162,9 @@ impl RetrievalKey {
 	}
 }
 
-/// The Run-fixed semantic budget of an Ordered request, in bytes. The caller
-/// caps it by the request's remaining headroom, as Legacy does.
-pub fn ordered_semantic_budget(window: usize, max_output_tokens: u32) -> usize {
+/// The Run-fixed semantic budget of a Run step, in bytes. The caller
+/// caps it by the request's remaining headroom.
+pub fn semantic_retrieval_budget(window: usize, max_output_tokens: u32) -> usize {
 	window.saturating_sub(max_output_tokens as usize) / 8
 }
 
@@ -233,7 +233,7 @@ mod tests {
 		let local = SourceObservation::new(
 			"key".into(),
 			"bindings".into(),
-			json!({"memory":null,"semantic_memory":{"workspace":null,"memory":null}}),
+			json!({"memory":null,"semantic_memory":{"thread":null,"memory":null}}),
 		)
 		.unwrap();
 		assert_eq!(local.semantic_operation(), None);
@@ -256,7 +256,7 @@ mod tests {
 		assert!(corrupted.skill_at(3, "bindings").is_err());
 	}
 	fn task() -> crate::Task {
-		serde_json::from_value(json!({"id":Uuid::nil(),"workspace_id":Uuid::nil(),"title":"Task","description":"Describe","status":"RUNNING","requirements":{},"owner":null,"created_by":"human","dependencies":[],"parent_id":null,"revision":1,"created_at":"2026-10-02T00:00:00Z"})).unwrap()
+		serde_json::from_value(json!({"id":Uuid::nil(),"thread_id":Uuid::nil(),"title":"Task","description":"Describe","status":"RUNNING","requirements":{},"owner":null,"created_by":"human","dependencies":[],"parent_id":null,"revision":1,"created_at":"2026-10-02T00:00:00Z"})).unwrap()
 	}
 	fn scope() -> RetrievalScope {
 		RetrievalScope {

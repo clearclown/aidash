@@ -77,11 +77,7 @@ impl ForeignRunReadScope for Scope {
 		assert_eq!(resource.tenant, "acme");
 		// Viewer policies may be conditioned on the admission's trusted source
 		// attributes, so every viewer check carries them.
-		for attribute in [
-			"source_workspace_id",
-			"source_task_id",
-			"source_task_revision",
-		] {
+		for attribute in ["source_thread_id", "source_task_id", "source_task_revision"] {
 			assert!(
 				resource.attributes.get(attribute).is_some(),
 				"{action} lacks {attribute}"
@@ -210,7 +206,7 @@ impl ForeignSourceAuthority for Source<'_> {
 
 #[fixture]
 fn run() -> RunMetadata {
-	serde_json::from_value(json!({"id":Uuid::from_u128(1),"task_id":Uuid::from_u128(2),"workspace_id":Uuid::from_u128(3),
+	serde_json::from_value(json!({"id":Uuid::from_u128(1),"task_id":Uuid::from_u128(2),"thread_id":Uuid::from_u128(3),
         "node":"brave-otter-k3m9q2xa","home_node":"aidash://home","agent_id":"a","agent_version":"1.0.0","phase":"THINKING","control":"ACTIVE",
         "step":0,"revision":1,"observed_input_seq":0,"ledger_worker_ready":false,"error":null,"lease_owner":null,"lease_until":null,"updated_at":"2026-10-03T00:00:00Z"})).unwrap()
 }
@@ -225,6 +221,7 @@ fn scope(run: RunMetadata) -> Scope {
 	)
 	.unwrap();
 	let description = Description {
+		authorization_details: Vec::new(),
 		grant_id: Uuid::from_u128(4),
 		source_node: run.home_node.clone(),
 		target_node: "aidash://local/brave-otter-k3m9q2xa".into(),
@@ -232,7 +229,7 @@ fn scope(run: RunMetadata) -> Scope {
 		source_subject: "home-reader".into(),
 		task: Task {
 			id: run.task_id,
-			workspace_id: run.workspace_id,
+			thread_id: run.thread_id,
 			title: "Task".into(),
 			description: "".into(),
 			status: TaskStatus::Running,
@@ -241,6 +238,7 @@ fn scope(run: RunMetadata) -> Scope {
 			created_by: "creator".into(),
 			dependencies: vec![],
 			parent_id: None,
+			started_by_duty: None,
 			revision: 1,
 			created_at: now,
 		},
@@ -261,10 +259,9 @@ fn scope(run: RunMetadata) -> Scope {
 				metadata: entry.clone(),
 			}],
 			semantic_memory: 0,
-			decider: None,
 		},
 		expires_at: now + chrono::Duration::minutes(10),
-		semantic: Binding::Disabled { summarizer: None },
+		semantic: Binding::Disabled {},
 	};
 	let bundle: PolicyBundle = serde_json::from_value(json!({"tenant":"acme","subjects":{
         "root":{"kind":"user"},"aidash://local/brave-otter-k3m9q2xa/agents/a@1.0.0":{"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")}}}))
@@ -304,101 +301,6 @@ fn scope(run: RunMetadata) -> Scope {
 	}
 }
 
-#[fixture]
-fn compaction_scope(mut scope: Scope) -> Scope {
-	scope.entry.config["schema_version"] = json!(1);
-	let snapshot = crate::test_support::resolve("aidash://local", &scope.entry, true, vec![]);
-	scope.entry = crate::registry::system::compaction_decider().unwrap();
-	let inspection = &mut scope.record.as_mut().unwrap().description.inspection;
-	inspection.agent = snapshot
-		.definitions
-		.iter()
-		.find(|definition| definition.identity == snapshot.agent)
-		.unwrap()
-		.definition
-		.clone();
-	inspection.definitions = snapshot
-		.definitions
-		.iter()
-		.map(|definition| Definition {
-			entry: definition.identity.local(),
-			kind: definition.definition.kind.clone(),
-			digest: definition.digest.clone(),
-			metadata: definition.definition.clone(),
-		})
-		.collect();
-	inspection.binding_snapshot = snapshot;
-	scope
-}
-
-#[rstest]
-#[case::unapproved(Some(Fault::Forbidden), None)]
-#[case::dispatch_denied(None, Some("decision.invoke"))]
-#[tokio::test]
-async fn dormant_compaction_metadata_does_not_require_dispatch_authority(
-	mut compaction_scope: Scope,
-	run: RunMetadata,
-	#[case] approval_fault: Option<Fault>,
-	#[case] denied: Option<&'static str>,
-) {
-	compaction_scope.entry_fault = approval_fault;
-	compaction_scope.definition_denied = denied;
-	assert!(visible(&mut compaction_scope, &run).await.unwrap());
-	restored(&compaction_scope);
-}
-
-#[rstest]
-#[case::registry_denied("registry.read")]
-#[case::metadata_changed("digest")]
-#[case::metadata_hidden("hidden")]
-#[tokio::test]
-async fn dormant_compaction_metadata_retains_current_read_and_digest_checks(
-	mut compaction_scope: Scope,
-	run: RunMetadata,
-	#[case] mutation: &str,
-) {
-	match mutation {
-		"registry.read" => compaction_scope.definition_denied = Some("registry.read"),
-		"digest" => {
-			compaction_scope
-				.entry
-				.description
-				.insert("en".into(), "Changed".into());
-		}
-		"hidden" => compaction_scope.metadata_fault = Some(Fault::Forbidden),
-		_ => panic!("unknown mutation"),
-	}
-	assert!(!visible(&mut compaction_scope, &run).await.unwrap());
-	restored(&compaction_scope);
-}
-
-#[rstest]
-#[case::approved(None, None, true)]
-#[case::unapproved(Some(Fault::Forbidden), None, false)]
-#[case::dispatch_denied(None, Some("decision.invoke"), false)]
-#[tokio::test]
-async fn an_explicit_compaction_decider_retains_approval_and_dispatch_checks(
-	mut compaction_scope: Scope,
-	run: RunMetadata,
-	#[case] approval_fault: Option<Fault>,
-	#[case] denied: Option<&'static str>,
-	#[case] allowed: bool,
-) {
-	let inspection = &mut compaction_scope
-		.record
-		.as_mut()
-		.unwrap()
-		.description
-		.inspection;
-	inspection.decider = Some(EntityRef {
-		id: compaction_scope.entry.id.clone(),
-		version: compaction_scope.entry.version.clone(),
-	});
-	compaction_scope.entry_fault = approval_fault;
-	compaction_scope.definition_denied = denied;
-	assert_eq!(visible(&mut compaction_scope, &run).await.unwrap(), allowed);
-	restored(&compaction_scope);
-}
 fn restored(scope: &Scope) {
 	assert_eq!(scope.snapshot.revision, 1);
 	assert_eq!(scope.subjects, ["viewer"]);
@@ -419,14 +321,14 @@ async fn disclosure_checks_both_authorities_and_restores_the_viewer(
 		scope.calls,
 		vec![
 			"admission",
-			"viewer:workspace.read",
+			"viewer:thread.read",
 			"viewer:task.read",
 			"viewer:run.read",
 			"viewer:memory.read",
 			"mapping",
 			"source-snapshot",
 			"source-lease",
-			"source:workspace.read",
+			"source:thread.read",
 			"source:task.read",
 			"source:task.execute",
 			"current-definition",
@@ -437,7 +339,7 @@ async fn disclosure_checks_both_authorities_and_restores_the_viewer(
 	restored(&scope);
 }
 #[rstest]
-#[case("workspace.read")]
+#[case("thread.read")]
 #[case("task.read")]
 #[case("run.read")]
 #[case("memory.read")]
@@ -460,7 +362,7 @@ async fn viewer_denials_stop_before_source_authority(
 #[case("source")]
 #[case("target")]
 #[case("task")]
-#[case("workspace")]
+#[case("thread")]
 #[case("agent")]
 #[case("version")]
 #[case("expired")]
@@ -475,7 +377,7 @@ async fn rebound_or_expired_descriptions_fail_before_viewer_checks(
 		"source" => d.source_node = "aidash://other".into(),
 		"target" => d.target_node = "aidash://other".into(),
 		"task" => d.task.id = Uuid::nil(),
-		"workspace" => d.task.workspace_id = Uuid::nil(),
+		"thread" => d.task.thread_id = Uuid::nil(),
 		"agent" => d.inspection.agent.id = "other".into(),
 		"version" => d.inspection.agent.version = "2.0.0".into(),
 		"expired" => d.expires_at = scope.now,
@@ -506,7 +408,7 @@ async fn source_storage_failures_propagate(mut scope: Scope, run: RunMetadata) {
 	);
 }
 #[rstest]
-#[case("workspace.read")]
+#[case("thread.read")]
 #[case("task.read")]
 #[case("task.execute")]
 #[case("agent.execute")]
@@ -657,7 +559,7 @@ async fn retirement_cannot_enable_an_unrelated_subject(
 }
 #[rstest]
 #[tokio::test]
-async fn required_home_semantics_recheck_the_source_workspace_permission(
+async fn required_home_semantics_recheck_the_source_thread_permission(
 	mut scope: Scope,
 	run: RunMetadata,
 ) {
@@ -677,8 +579,6 @@ async fn required_home_semantics_recheck_the_source_workspace_permission(
 			digest: "definition".into(),
 			configuration_digest: "configuration".into(),
 		}),
-		decider: None,
-		summarizer: None,
 	};
 	scope.source_denied = Some("semantic.use");
 	assert!(!visible(&mut scope, &run).await.unwrap());

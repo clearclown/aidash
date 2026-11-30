@@ -1,5 +1,53 @@
 # Aidash native migration history
 
+`knowledge/0060_engine_job_error_detail` (after `knowledge/0059_threads_state`)
+adds two columns to `memory_engine_jobs` (#1163): the nullable `text`
+`last_error_detail`, the error text that ended the last attempt (at most 512
+bytes, beside the fixed `last_error` code), and `dropped_facts` (`integer NOT
+NULL DEFAULT 0`), the extracted facts a completed job dropped because they could
+not be admitted. It uses only Reinhardt operations.
+
+`federation/0031_transaction_parts` (after `federation/0030_threads`) adds the
+`text NOT NULL` column `seed` to `atomic_coordinators`: the coordinator's
+per-transaction secret that seals every participant's part (ADR 0146, #1107).
+It first discards every atomic transaction journal (`atomic_*` rows, and the
+gate's transaction), because the former journals hold whole manifests and no
+seed. Aidash is undeployed, and new cross-Deployment submissions were refused
+while that shape was current. Changing rows has no Reinhardt operation, so the
+gate update and the deletes are Reinhardt Query output from
+`federation::services::transaction_journal_reset`, checked by
+`migrationseeds`; they are irreversible. `0032_transaction_parts_state`
+records the model state.
+
+`federation/0028_run_only_tool_answers` (after `federation/0027_federation_tool_lists_state`)
+adds the nullable `jsonb` column `run_tool_allowance` to `authorization_remote_admissions` (the
+tools the receiving Node's people allowed for one Run only) and `tool_request_additions` to
+`authorization_remote_grants` (the tools the Home's people allowed for one Run only), each a
+Federation tool list of ADR 0139 (#989); NULL means none. It uses only Reinhardt operations.
+`0029_run_only_tool_answers_state` records the model state.
+
+`federation/0026_federation_tool_lists` (after `federation/0025_federation_token_ids_state`)
+adds `tool_request` and `tool_allowance` (nullable `jsonb`; NULL means the default list) and
+`tool_block` (`jsonb NOT NULL DEFAULT '[]'`) to `node_registrations` and
+`node_registration_history`, the Federation Tool Request, Allowance and Block of ADR 0139 (#989).
+It uses only Reinhardt operations. `0027_federation_tool_lists_state` records the model state.
+
+`federation/0024_federation_token_ids` (after
+`federation/0023_delegation_unused_columns_state`) creates the Tenant-owned
+`federation_token_ids` table, which records the `jti` of every Federation token a
+receiving Node in another Tenant verified until `exp` plus 30 seconds (ADR 0064,
+#989). Its row-level policy is a SQL asset because Reinhardt migrations cannot
+express policies. `0025_federation_token_ids_state` records the model state.
+
+`federation/0022_delegation_unused_columns` (after
+`federation/0021_node_preview_origin_merge`) drops the `delegations_retry` index
+and the `binding_snapshot`, `human_requests`, `next_attempt_at` and `delivered`
+columns of `delegations`, which nothing writes or reads since outbound delivery
+and the foreign Agent closure import were removed (#373). A delegation row now
+records only the agent version that runs a locally delegated Task.
+`0023_delegation_unused_columns_state` records the model state. Both use typed
+operations; the reverse restores the columns empty.
+
 `identity/0068_decision_coalescing` adds `run_id`, `remote_grant_id` and
 `coalesced` to `authorization_decisions`. Existing rows name neither and stay as
 they are. `identity/0069_decision_coalescing_indexes` is database-only and adds
@@ -34,6 +82,19 @@ to the same Tenant, Node and scope, and Node deletion cascades through them.
 `0110` applies forced Tenant row policies; Reinhardt cannot express those
 policies as schema operations, so the migration uses SQL assets. `0111` records
 the corresponding model state.
+
+`execution/0162_scope_host_debits` records a Host reservation ID and its debit
+parameters alongside each committed charge. Existing daily counters need no
+backfill. Receipts follow their scope through Node and Tenant purge. Forced
+Tenant row security uses SQL assets because Reinhardt cannot express policies.
+`execution/0163_scope_host_debit_state` registers the receipt model state.
+`execution/0166_scope_connection_debits` replaces the receipts with two
+cumulative counters on each connection, adds External service request
+checkpoints, and creates Tenant-owned daily usage facts. Stop old gateway
+instances before applying it so their reservations settle under the old schema.
+Reversal recreates the empty receipt table and restores its database-only
+constraints, index, and forced Tenant policy. Reinhardt cannot express the
+row-level policy, so the migration uses SQL assets.
 
 `registry/0056_attachment_tools` (after `registry/0055_remove_structured_harness_contracts`) extends the existing PostgreSQL descriptor
 and Agent default validators for the built-in `attachment_copy` operation.
@@ -494,6 +555,13 @@ The forward and backward SQL assets from `registry/0008_provider_descriptors` to
    `BYPASSRLS`. Configure all new replicas to use that database, the
    `aidash_server` login and the same pinned image; servers and workers refuse
    to start as a superuser, a `BYPASSRLS` role or an owner of database objects.
+   For a non-Compose database, run `aidash setup-roles --superuser-url <url>`
+   once to create the roles, database ownership, default privileges and
+   extensions. Save
+   the printed URLs securely; existing roles retain their passwords unless
+   `--owner-password` or `--server-password` is supplied. The PostgreSQL image
+   or package must provide the extensions; `local-dev-db` and `migrate` check
+   for `pg_jsonschema` 0.3.4.
 3. Run the native migration command once as `aidash_owner`. Inspect `showmigrations` and verify
    replay, schema constraints, and configured Federation and identity settings before
    accepting writes.
@@ -767,6 +835,21 @@ operations (#752). A record holds them once its outcome settles, so a record tha
 never settled and a record older than this migration leave them null. The typed
 operations update the ORM snapshot, so no state-only checkpoint is needed.
 
+`execution/0129_host_connection_limits` (after
+`execution/0128_remove_generated_summary_state`) adds the nullable `error` and
+`wait_ms` of `egress_scope_connections` and drops `suspended`,
+`window_started_at` and `connections_in_window` from `egress_scope_state`, with
+typed operations (#845). Nothing suspends a scope any more, so a suspended scope
+opens again. A Host connection that held its limits records the code its client
+received and its wait. Rows older than the migration leave the new columns
+null. The reverse restores the state columns with their defaults, so every scope
+comes back unsuspended. `execution/0130_scope_refusals` is database-only and
+creates `egress_scope_refusals`, the per-minute counts of connections that ended
+before they held a limit, with its index and the Tenant isolation policy that
+`0110` gives the other scope tables; Reinhardt migrations cannot express row
+policies. `execution/0131_scope_refusals_state` is its state-only checkpoint, as
+`0111` is for `0109`.
+
 ## Home ledger recovery eligibility (#434)
 
 `knowledge/0036_memory_recovery_eligibility` (after
@@ -790,6 +873,20 @@ the single Knowledge head, and no schema or model state is overwritten.
 `registry/0062_provider_warning_tools` extends the closed Provider tool validation functions with the warning-tier tools (advisor, subagent, model search, tool search, shell) without replacing the previous contracts; its reverse refuses to run while any such definition or pinned Run exists. `identity/0054_provider_warning_acknowledgment` adds the nullable exact disclosure text to `authorization_catalog_history`, filled only when a warning tool is approved. `execution/0098_provider_container` adds the nullable `runs.provider_container` pin (OpenRouter container id and network policy). OpenRouter has no container delete API, so the pin is kept after the Run ends.
 
 `registry/0063_reference_set_limit` raises the most Reference files one Source can bind from 8 to 256 in the PostgreSQL context validator. The function body uses SQL assets because Reinhardt has no typed operation for replacing PostgreSQL functions. Reversal refuses while a Source or a Run snapshot holds more than 8.
+
+`registry/0064_journal_tools` admits the built-in Journal descriptors while preserving the existing descriptor validation. PostgreSQL function DDL requires SQL assets. Reversal refuses while Journal definitions remain.
+`registry/0067_optional_memory_roles` permits an Agent model role and an absent embedding in native memory definitions. Its PostgreSQL validation and reference trigger use SQL assets because Reinhardt cannot express function bodies. Reversal refuses while definitions use the new forms.
+`registry/0076_delete_subnode_tool` admits the `delete_subnode` builtin, the renamed `subnode_dissolve` (#1012), judged exactly as the operation it replaces; `subnode_dissolve` stays declared for pinned Agents. `registry/0077_tool_parallelism_64` lets an Agent declare a Tool Parallelism of up to 64 (#1009), judging 17 to 64 as 16 with the previous validator. Both keep the previous body under a backup name, and their rollbacks refuse with SQLSTATE `55000` while stored definitions use what they admit.
+
+`registry/0075_harness_contract_structured4` lets the Agent Bindings validator accept
+`structured@4` (#1010), judging it exactly as `structured@3`; registration checks its Native pairing. It
+copies the current body to `aidash_agent_before_structured4_0075`. Its rollback
+refuses with SQLSTATE `55000` while definitions, packages or Run Binding
+snapshots declare `structured@4`, then restores the `registry/0074_remove_research_providers` body.
+
+`registry/0069_schedule_tools` admits the four `core.schedules@1` builtins (`schedule_create`, `schedule_list`, `schedule_update`, `schedule_delete`, #557) in `aidash_descriptor_is_valid`, and lets an Agent's `remove_default` name them in `aidash_agent_bindings_is_valid`, since they are default tools. It copies both current bodies to `aidash_descriptor_is_valid_before_schedules_0069` and `aidash_agent_before_schedules_0069`; a Schedule descriptor is checked with the established builtin rules of `core.tasks@1`, and every other `remove_default` entry by the previous rules, so nothing else is relaxed. PostgreSQL function bodies have no typed Reinhardt operation, so it is a reversible SQL asset. Reversal refuses with SQLSTATE `55000` while a registry tool declares `core.schedules@1` or an Agent removes a Schedule tool, then restores both previous bodies. It follows the Tenant Registry migrations of #243 and is listed in `TENANT_REGISTRY_MIGRATIONS`.
+
+`registry/0073_agent_plugin_server_secrets` (after `registry/0072_remove_agent_external_service_draft_bindings`) lets an Agent definition name a pasted secret per remote server of an Agent Plugin in `agent_plugin_settings` (#954, ADR 0073 amended 2026-11-16). It wraps the Agent validator like 0061 and 0065: it checks and removes each server `secret`, then calls the earlier body. The function body is a SQL asset because Reinhardt cannot express PostgreSQL function bodies. Reversal refuses while definitions or Run snapshots name a server secret.
 
 ## Run control provenance and Safety Stops (#485, ADR 0101)
 
@@ -892,6 +989,13 @@ Each is an empty state-only migration that joins its listed histories. The
 renumbered Node chains also follow the provider and semantic image histories,
 leaving one leaf each for Identity, Execution and Knowledge.
 
+`knowledge/0051_recorded_memory` permits automatically recorded facts and
+observations without marking them as awaiting human verification.
+`knowledge/0052_memory_sharing_scope` stores the Tenant Administrator's
+revisioned Workspace or Tenant-Agent choice and enforces Tenant row isolation.
+`knowledge/0053_memory_journal_proofs` retains Research identities from
+admitted Journal ranges independently of their content, with Tenant isolation.
+
 `execution/0108_node_preview_merge` joins `execution/0107_node_plugin_merge`
 with the Live preview, Safety Stop, Lease Recovery and Harness Contract history
 ending in `execution/0083_harness_contract_state`.
@@ -905,6 +1009,95 @@ Federation retains its pre-existing separate `0007_model_state` leaf alongside
 
 `identity/0072_remote_execution_activation` adds the nullable `authorization_remote_execution.activated_at` (#772). The Home sets it after the receiving Node's activation response matched, so a binding left behind by a refused activation is not read as a Run that started. One Reinhardt `AddColumn` carries both the table and the model state; nothing is backfilled, because nothing is deployed. A binding counts as live only while its `task_revision` equals the Task's revision, so a Task reopened after its remote Run ended is an Unassigned Task again.
 
+`identity/0077_provider_credential_origin` adds `provider_credentials.key_origin` (#892): `authorization`, `pasted` or `host_access`, saying how the pinned Key Material arrived. A Reinhardt `AddColumn` with the default `'authorization'` fills existing rows, which all came from Provider Authorization, and an `AlterColumn` then drops the default so every write names its origin.
+
+`identity/0080_schedule_member_policy` adds `schedule.create` (#557) to unchanged default member policies with a Reinhardt Query-generated data asset, as `identity/0067_scratch_member_policy` added `scratch.create`. It opens Deployment Scope, increments the revisions of the bundles it changes, and leaves custom member policies alone. Its reverse is a no-op for the same reason as 0067's. Both builders pin the member policy as it stood then (`duty_policy_backfill::member_policy_after`: no Thread actions, no `subnode.create`, and `schedule.create` rather than `duty.create`), so later grants and renames do not change their assets; `migrationseeds` checks both.
+
+`execution/0145_stints` and `0146_stints_row_level_security` add `stints` (#1009, ADR 0141): one row per Agent's awake stretch on a Task, with the Agent version, Node, start, end and why it ended. A trigger on `runs` opens a Stint when the Run becomes ready or starts working and none is open, and ends it when the Run enters any wait but failure delivery (the reason is the wait's name) or reaches a terminal phase; a partial unique index keeps one open Stint per Run. `inference_attempts.stint_id` is filled by a trigger from the open Stint. Reinhardt has no trigger operation, so the functions and triggers are the documented raw-SQL exception. 0146 is the rendered Tenant-owned row-level policy asset. Stints go with their Run on Node purge.
+
+`execution/0152_stint_leases` adds `stints.lease_owner` (the last holder's claim token, kept after it releases the lease) and `stints.lease_recoveries` (integer, 0 by default) with typed `AddColumn`s, and replaces the body of `aidash_stint_transition` (#1009, ADR 0141 amendment of 2026-11-20). The trigger now also fires on `control` and `lease_owner`: a claim whose token replaces one that was never released counts a Lease Recovery in the open Stint; a pause (`control = 'PAUSED'`, by a person, a Budget set to "stop" or a Safety Stop) ends the Stint with reason `paused` and opens none while paused; only an `ACTIVE` execution opens one, so a resume opens the next Stint and a paused execution that is then cancelled opens none. Replacing a PL/pgSQL function and re-creating its trigger have no typed Reinhardt operation, so the function and trigger are the documented raw-SQL exception; the reverse restores the 0145 body and trigger before the typed reverse drops the columns. Nothing is backfilled, because nothing is deployed: open Stints of executions paused before this migration stay open until their next transition.
+
+`execution/0143_subnode_caps_removed` and `0144_subnode_caps_removed_state` drop `subnode_limits.members_per_subnode`, `subnode_limits.subnodes_per_run` and their range check (#1012, ADR 0143): Subnodes nest and are no longer capped per Run or in members. Only `remote_runs_may_create` remains, which nothing reads since the Federation tool lists took over the receiving Tenant's consent (ADR 0139). The reverse restores both columns with their former defaults (5 and 3) and the range check.
+
+`identity/0091_standing_instructions`, `0092_standing_instructions_row_level_security` and `0093_standing_instructions_state` add `tenant_instructions` (one per Tenant) and `node_instructions` (one per Node, foreign key to `nodes`) for #1010: the text, at most 16,384 bytes (PostgreSQL text cannot hold NUL; the application refuses it first), a positive revision for optimistic updates, and who changed it when. 0092 is the rendered Tenant-owned row-level policy asset; 0093 records the ORM state. Node Instructions go with their Node on purge.
+
+`identity/0094_tenant_execution_settings`, `0095_tenant_execution_settings_row_level_security` and `0096_tenant_execution_settings_state` add `tenant_execution_settings` for #1009: the Tenant's Lease Recovery limit (1 to 20; a Tenant with no row uses 5), a positive revision for optimistic updates, and who changed it when. 0095 is the rendered Tenant-owned row-level policy asset; 0096 records the ORM state.
+
+`identity/0081_scheduled_executions` adds `authorization_execution.scheduled` (#557, ADR 0134), false by default. The scheduler sets it on the Run a tick starts, and every admission by a Run that carries it marks the admitted Run too, whatever Task it delegates, so no Run descended from a Schedule registers or changes Schedules. One Reinhardt `AddColumn` carries both the table and the model state; nothing is backfilled, because nothing is deployed.
+
+`execution/0132_generation_scheduled` adds `generation_requests.scheduled` (#557, ADR 0134), false by default. A generation request made by a Run that carries the mark above carries it too, and the Run its generated Agent is delegated takes it on, so `task_assign` cannot lead out of a Schedule either. One Reinhardt `AddColumn` carries both the table and the model state.
+
+`workspaces/0029_schedules` creates `schedules`, `schedule_ticks` and `schedule_limits` with typed operations (#557, ADR 0134). A Schedule belongs to one Workspace through `(tenant, workspace_id)` and is deleted with it; its ticks go with it. `schedules_due` is the partial index the scheduler of every replica reads, and `schedule_ticks_slot_key` is the unique key `(schedule_id, scheduled_at)` of scheduled ticks that keeps a scheduled time to one Task across restarts and replicas ("Run now" ticks, which carry `started_by`, are outside it). Checks keep a halt's reason, its time and a successor consistent. `halt_reason` keeps a stop's reason in words, and `creation_key` with `created_by_run_id` (unique in `schedules_creation_key`) lets an Agent's retried tool call find the Schedule its first call registered. `workspaces/0030_schedules_row_level_security` enforces the forced Tenant policy on the three tables with the rendered policy template, and `workspaces/0031_schedules_model_state` is the generated state-only checkpoint.
+
+`workspaces/0032_duties` turns Schedules into Duties (#1011, ADR 0142) with typed operations: `schedules` and `schedule_ticks` become `duties` and `duty_ticks`, `registrant` becomes `requester`, `request` becomes `mission`, `schedule_id` becomes `duty_id`, a Duty gains `procedure` and `pause_after_failures` (3 for every existing Duty; 0 never pauses it), and `trigger` may be null for a Duty without a time trigger. Index and key names keep their former prefixes. `workspaces/0033_duty_checks` replaces the halt, successor and trigger checks (`requester_left` replaces `registrant_left`, and the minimum-interval halt is gone with the minimum itself, #1012), bounds `pause_after_failures` to 0–1000, rewrites the stored halts with the Reinhardt Query output of `workspaces::services::duty_halt_backfill` (a Duty stopped by the minimum interval is paused), and drops `schedule_limits`, whose forced row-level policy a typed `DropTable` cannot drop or restore. `workspaces/0034_duties_state` records the dropped table in the ORM state.
+
+`workspaces/0035_duty_triggers`, `0036_duty_triggers_row_level_security` and `0037_duty_triggers_state` add the Duty Triggers other than the clock (#1011, ADR 0142): `duty_triggers` (a webhook, or another Duty's Task ending, named by `source_duty_id`; a check keeps the two kinds apart and a Duty from waking on itself), `duty_events` (each event's payload as JSONB of at most 1 MiB, what it did and the Task or Run it reached; they go with their Duty) and `duty_bookings` (a Run's booking of the next event of a trigger, unique per trigger and Run, deleted with its trigger). Keys, checks and indexes are database-only in 0035; 0036 is the rendered Tenant-owned row-level policy asset; 0037 is the generated ORM state. No signing secret is stored: a webhook's secret is derived from the Deployment's API token.
+
+`identity/0097_unscheduled_executions` and `execution/0147_unscheduled_generations` drop the `scheduled` marks of 0081 and 0132: a Run a Duty started may set up Duties like any other (#1012). `identity/0098_duty_member_policy` renames `schedule.create` and `schedule.administer` to `duty.create` and `duty.administer` in every stored policy and gives the unchanged default member policy `subnode.create` (#1012); its assets are the Reinhardt Query output of `identity::services::duty_actions_backfill`. The rename leaves `duty.create` where `schedule.create` stood in the sorted action list, and JSONB array equality is ordered, so the default policy is recognized by containment both ways (as a set), not by `=`. `registry/0078_duty_tools` admits the `core.duties@1` builtins `duty_create`, `duty_list`, `duty_update` and `duty_delete`, judged exactly as the Schedule tools they replace, and lets an Agent remove them from its defaults; its rollback refuses with SQLSTATE `55000` while stored definitions use them.
+
+`identity/0099_task_origin_federated` adds `authorization_task_origins.federated`. `insert_origin` records whether the creating chain passed through another Node or can no longer be proven Local, so admission reads one row instead of walking a chain that no longer has a length cap (#1012). Aidash is undeployed, so existing origins read as Local until recreated.
+
+`workspaces/0043_duty_trigger_from_node` adds the nullable `duty_triggers.from_node` (in the ORM model) and `workspaces/0044_duty_trigger_node_event_check` (database-only) widens `duty_triggers_kind_check` to the `node_event` kind, an event another Node sends (#1013, ADR 0142): only that kind may name `from_node`, the one Node whose events it takes.
+
+`identity/0100_budgets` creates `budgets` (one per Tenant, Node, Duty or person scope), `budget_notices` (the Soft Limit mail sent per window) and `budget_spend` (the spend ledger: one row per UTC day, Node, root person and Duty, the nil UUID for no Duty) (#1012, ADR 0143). The ledger has no key to Runs or Duties, so deleting a Duty or a Thread, or purging a Node, gives no money back to the Budgets that covered it. `identity/0101_budgets_row_level_security` enforces the Tenant row policy on all three. The tables are written and read with Reinhardt Query and have no ORM model. `workspaces/0038_task_duty` adds the database-only `tasks.duty_id`, set once when a Duty starts its Task and copied to every Task a Run of that Task creates, so a Duty's spend is charged without walking Task trees.
+
+`registry/0079_workbench_input_bytes` raises the default Workbench test limits from 20,000 to 40,000 input bytes (`max_input_bytes`) and from 16,384 to 32,768 total tokens (`max_total_tokens`): the default tools a test declares, the Duty tools of #1011 and the longer `workspace_wait` included, no longer fit in 20,000. Stored Tenant limits keep their values.
+
+`registry/0080_node_tools` admits the `core.nodes@1` builtins `node_create` and `node_delete` (#1012) and the `core.duties@1` builtin `duty_notify` (#1013), which an Agent binds explicitly. Their descriptors have the shape of the Duty tools and are judged by those rules. Its SQL replaces a PostgreSQL validation function, which Reinhardt migrations cannot express; the rollback refuses with SQLSTATE `55000` while stored definitions declare them.
+
+`workspaces/0039_duty_scripts`, `0040_duty_scripts_row_level_security` and `0041_duty_scripts_state` add a Duty's Router and Watcher scripts (#1011, ADR 0142) with typed operations: `duties.router` and `duties.watcher` (JSONB, checked for a known language and a string source), `duties.watcher_next_at` with a partial index for due Watchers, `duty_events.router` (the Router's decision) and the outcomes `routing`, `dropped` and `acted`. `duty_script_versions` keeps every saved script with its author and time, and `duty_script_runs` is keyed on the Task a Duty started to run a script without a model: its frozen source, its stdin and when the Duty applied its outcome. Both are keyed on the Duty and cascade with it, with no `workspace_id`; their sources are at most 64 KiB. Keys, checks and indexes are database-only in 0039; 0040 is the rendered Tenant-owned row-level policy asset; 0041 is the generated ORM state.
+
+`identity/0109_agent_created_nodes` (after `identity/0101_budgets_row_level_security`) lets an Agent's chain create and delete Nodes as its root person (#1012, ADR 0143). It adds the database-only `nodes.created_by_subject`, `created_by_run_id`, `created_by_task_id` and `creation_key`, which only an Agent-created Node (`created_by_kind` `agent`) sets: the `nodes_creator` check now admits `agent` and requires all four for it. The unique `nodes_creation_key` index lets a retried tool call find the Node its first call created, and `nodes_created_by_task` serves a flow's stop. The `node_deletions_state` check admits `deleted_by_kind` `agent`. The ORM model never sets the new columns; their writers and readers use Reinhardt Query. `workspaces/0047_duty_creating_task` (after `workspaces/0038_task_duty`) adds the database-only `duties.created_by_task_id`, the Task whose Run set the Duty up, with the `duties_created_by_task` index, so stopping a flow pauses the Duties its Runs set up; a successor taking a Duty over clears it. Existing rows stay empty and are found through `created_by_run_id`. Both use typed operations and reverse cleanly while no Agent-created Node or deletion exists.
+
+`identity/0112_budget_lineage` (after `identity/0111_thread_member_policy`) creates the Tenant-owned `budget_lineage` table for nested Budgets (#1012 decision 33, ADR 0143): a Duty a Duty's Run creates, and a Node a Run on a Node creates, records every Duty or Node above it once, when it is created (`kind` `duty` or `node`, `child`, `ancestor`). A Duty or Node Budget then covers the work below it and counts its spend. Like the spend ledger, the lineage keeps no key to Duties or Nodes, so deleting a Duty or purging a Node gives no money back to the Budgets above it; Node purge keeps it. It is written and read with Reinhardt Query and has no ORM model. Its Tenant row policy is a SQL asset in the same migration, because Reinhardt migrations cannot express policies. It reverses cleanly; the lineage is lost.
+
+`workspaces/0049_threads` dissolves the Workspace into Threads (#1008, ADR 0140). It depends on the leaf of every app whose history names the `workspaces` table (all but `marketplace` and `operations`). The table becomes `threads` (same ids) without `goal` and `state`, every `workspace_id` of the app becomes `thread_id`, `duties` gains `origin_thread_id` (the Thread a Duty was registered from; empty for existing Duties, which keep the Thread they were registered in as their own) and `threads` gains `deleted_at`. Reply threads go: Aidash is undeployed, so the migration **drops** them rather than converting them or refusing to run. `channel_threads` rows are deleted with the table, replies stay as flat messages of their Thread, and the columns that named a reply thread are dropped (`channel_message_context.thread_id` with its `channel_reply_lookup` index, `duties.thread_id`, `duty_ticks.thread_id`). The table drop, constraint and index renames and the dependency trigger body are SQL, which Reinhardt cannot express. `workspaces/0050_threads_state` removes `channel_threads` from the ORM state. `execution/0148_threads` renames the app's `workspace_id` columns, re-creates the function bodies that named them, and keys a Working Area on (Tenant, home Node, Thread, Agent, owner): `core_areas.thread_id` (a reply thread, conversation or Root Task) goes, Areas that differed only by it are merged into one per key (Reinhardt Query output of `workspaces::services::thread_backfill`): the survivor is the first active or running Area, else the first retained or recoverable one, else any, the newest first by its last admitted Run; the Runs, operations, objects, records, previews, message file versions and image publications that named a merged Area name the survivor, its merged Runs queued after the survivor's own; the merged Areas' manifests, retention holds and Live previews cascade, so files kept in a merged Area are dropped, and the Task to reply-thread map `core_task_sessions` is dropped; `execution/0149_threads_state` removes it from the ORM state. `identity/0110_threads` renames `authorization_workspaces` to `authorization_threads` and the app's `workspace_id` columns, and deletes every Thread Approval Mode (they named reply threads). `knowledge/0058_threads` and `federation/0030_threads` rename their `workspace_id` columns and function bodies (`federation/0030_threads` follows `federation/0029_run_only_tool_answers_state`). `identity/0111_thread_member_policy` renames `workspace.*` to `thread.*`, the `workspace` resource kind to `thread` and the `workspace_id` attribute (and its `/workspace_id` pointer) to `thread_id` in every stored policy; its assets are the Reinhardt Query output of `identity::services::thread_policy_backfill`. All of them reverse in schema only: reply threads and the Task map come back empty, each restored Workspace takes its title as its goal, each restored Working Area gets a fresh session id, and merged Areas and deleted Approval Modes stay gone.
+
+`identity/0113_budget_notice_delivery` makes a Budget's Soft Limit notice recoverable (#1012). Pending notices store the spend that crossed the limit and an expiring delivery claim. Existing notices retain their timestamps. A successful SMTP delivery sets `sent_at`, and a window without SMTP is recorded as skipped. Reversal preserves sent notices and drops pending and skipped ones using a Reinhardt Query asset checked by `manage migrationseeds --check`.
+
+`identity/0114_policy_revision_backfill` repairs the current authorization revision for each Tenant whose history row is missing (#1025). It copies the live document in Deployment Scope and preserves existing history on conflict. Superseded policy documents are unavailable and their gaps stay unfilled. The four member policy migrations now record every revision they advance, including on renames during rollback. Reinhardt Query builds the update and insert, with a PostgreSQL data-modifying CTE to pass the returned snapshots between them because Reinhardt cannot express that composition. `manage migrationseeds --check` checks the generated assets. Reversing 0114 preserves the history rows because authorization decisions can reference them.
+`identity/0115_suspension_resume_refusal` adds a nullable field to the saved execution origin (#977). The periodic suspension resume pass uses it to recognize an unchanged refusal. The first refusal and its authorization decisions commit together.
+
+`registry/0081_thread_tools` admits the `core.threads@1` builtins `thread_read`, `thread_observe`, `thread_search`, `thread_message` and `task_wait`, the default tools that replace the `core.workspace@1` ones (#1008), with exactly the rules of the tools they replace, and lets an Agent remove them from its defaults. The Workspace tools stay valid: saved Agent versions pin them. Its SQL replaces PostgreSQL validation functions, which Reinhardt migrations cannot express; the rollback refuses with SQLSTATE `55000` while stored definitions declare the Thread tools.
+
+`registry/0082_thread_source_scope` lets the native memory Source validator (`aidash_native_context_before_sources`, behind `aidash_native_context_is_valid`) accept the scope `thread`, which Sources name since #1008, beside `participant` and `workspace` (stored versions, which Rust reads as the Thread). Nothing enforces that validator on stored rows: `registry_context_config` skips native configurations (no `schema_version`) since `registry/0015_binding_memory_merge`, and its only other caller, the `packages` check, went with that table in `registry/0026_remove_legacy_installations`. The migration only keeps the function consistent with what the code writes. The function body has no typed Reinhardt operation, so it is a reversible SQL asset copied from `registry/0067_optional_memory_roles` with the extra value; the reverse restores the 0067 body.
+
+`registry/0083_keyless_openai_compatible` and `knowledge/0061_keyless_openai_compatible` (after `knowledge/0060_engine_job_error_detail`) move Keyless definitions to `provider: "openai_compatible"` (#1169), so a Keyless endpoint receives only OpenAI-compatible fields. Each first extends the provider allowlist of the current CHECK read from the catalog (`registry_model_config` and `registry_embedding_config`; `semantic_indexes_revision`), which Reinhardt cannot express, so that DDL is SQL that raises when its anchor is missing. Each then rewrites stored rows without a grant with Reinhardt Query output checked by `migrationseeds` (`registry::services::keyless_provider_backfill`, `knowledge::services::keyless_embedding_backfill`): models on `openrouter` without `provider_credential` and `plan_connection`, and embeddings on `openrouter` or `openai` without `provider_credential`, in `registry`, `registry_requests` and the embedding of `semantic_indexes` specs. A Keyless model also loses its `provider_route` and an explicit `cache_mode`, which only an OpenRouter route can use. The `registry` rewrite runs in Deployment Scope with the Marketplace fence disabled, as in `registry/0054`; published Marketplace versions keep their original content, so an affected one needs republication. The reverse restores `openrouter` on models and `openai` on embeddings before narrowing the checks; it cannot restore the removed keys or which embeddings said `openrouter`.
+
+`execution/0150_task_executions` retires the Run's table name (#1009, ADR 0141): `runs` becomes `task_executions`, the Task's execution record, with the same rows, policies and triggers. It depends on the migration of every app whose history names `runs` (`identity/0111_thread_member_policy`, `knowledge/0058_threads`, `federation/0030_threads` and `registry/0081_thread_tools`; the knowledge leaf `0059_threads_state` is state-only and names no table), so reversing one of them reverses this one first: their reverse guards and function bodies read `runs` by name. The `runs_*` keys, checks and indexes, and `activation_dependency_runs` and `dashboard_status_waiting_runs`, take `task_executions` names; renaming them, and re-creating the seven function bodies that name the table (`aidash_activation_trigger`, `aidash_request_activation`, `aidash_thread_task_activation`, `gate_legacy_run_message`, `gate_legacy_run_output`, `legacy_run_input_bridge` and federation's `gate_remote_task_terminal`), are SQL, which Reinhardt cannot express. The ORM names an enum-domain check after its table, so the physical `control_source` check is dropped and added as `task_executions_control_source_model_enum_check` with typed operations, and `execution/0151_task_executions_state` does the same in ORM state for the `phase` and `control` checks, which exist physically as `task_executions_phase_check` and `task_executions_control_check`. Stored event kinds `run.*` become `execution.*` in Deployment Scope; the update is Reinhardt Query output from `execution::services::execution_event_backfill`, checked by `migrationseeds`, and its reverse turns every `execution.*` kind back into `run.*`. Kept on purpose: the `run_id` columns of other tables, their foreign-key names, the `run_*` table names, the trigger names (`gate_legacy_run_worker`, `aidash_run_control_provenance`, `aidash_stint_transition`), the policy actions `run.read`, `run.message`, `run.control`, `run.decline_call` and `run.finish`, and the resource kind `run` are internal names, like the Rust types (`Run`, `RunRecord`, ...). Only `events` rows are rewritten: digested records such as Context Journal entries keep whatever they quoted.
+
+`execution/0153_area_queue_sleep` (after `execution/0152_stint_leases`) lets an execution hold its Working Area's queue only while it is awake (#1008, ADR 0140 amendment of 2026-11-20). `core_runs.asleep` (typed `AddColumn`, default `false`) marks an execution that sleeps in a wait that ends its Stint (every wait but failure delivery, the rule `aidash_stint_transition` follows) or is paused, once no worker holds it: the executions queued behind it run meanwhile, and the lease puts it back at the tail of the queue when it wakes. Existing executions are marked in Deployment Scope by Reinhardt Query output from `execution::services::area_queue_sleep_backfill`, checked by `migrationseeds`. The backfill and trigger both use `aidash_area_queue_should_sleep` to decide which execution states yield the queue. The eligibility function, the trigger `aidash_area_queue_sleep` on `task_executions` that sets the mark, the function `aidash_area_queue_release` that notifies the executions no awake one precedes any longer, and the re-created `aidash_activation_trigger` that calls it when an execution ends are the documented raw-SQL exception: Reinhardt has no operation for a function body or a trigger. Reversal restores 0150's activation trigger and drops the mark, so every execution queues behind the first of its Area that has not ended, as before.
+
+`execution/0154_worker_stints` opens Stints at authorized worker entry. A lease acquired while a Run is waiting for its Working Area creates no Stint. The SQL replaces the trigger function that tracks lease holders and ends Stints, including a Stint already open when its Run has to queue. Reinhardt has no typed operation for a PostgreSQL function body. Reversal restores the phase-based trigger from `execution/0152_stint_leases`.
+
+`execution/0155_model_calls` (after `execution/0154_worker_stints`) adds
+prompt-free Model Calls and their links to Compaction Attempts, Inference
+Attempts and Usage Records (#1068, ADR 0144). A recorded call names a Tenant
+and Node and may name a Stint of the same Tenant and Run. The insert trigger
+associates a step with its open Stint and requires exactly one owner on each
+new Inference Attempt and Usage Record. Rows from older versions may lack
+attribution and remain readable. Reinhardt has no typed operation for the
+ownership trigger or Tenant policy, and its PostgreSQL migration renderer
+omits changes in column nullability. The SQL assets therefore implement
+those three changes. `execution/0156_model_call_state` records the optional
+Run relation and Model Call ID in the Usage Record model state. Rollback
+requires background Usage Records to be cleared before restoring the
+required Run relation.
+
+`execution/0164_model_call_recovery` follows `execution/0163_scope_host_debit_state`.
+It adds retry keys for logical Model Calls, recovery deadlines for auxiliary
+Inference Attempts and a marker to consume late provider reports once. A partial
+unique index scopes summary and MCP sampling retry keys to a Tenant, Run and
+purpose. This migration uses typed database-only operations. The existing
+purpose constraint already excludes local media validation.
+
+`execution/0157_stdio_session_recheck` adds a nullable stdio session registration and its partial index to Task executions. `execution/0160_stdio_session_model_state` records the column in the ORM migration state. The registration keeps a potentially live session in Read Recheck across a server restart and is cleared after the Runner confirms termination. The migration leaves existing rows null. Roll out the matching Runner helper image so the standard Execution Pod replacement ends stdio sessions from before registration was available.
+`execution/0161_generation_subnode_cleanup` adds the database-only
+`generation_requests.subnode_cleanup_at` and a partial index for pending work.
+Retirement sets the timestamp in its transaction. The generation worker clears
+it after checking the retired version's Subnodes or reschedules it if cleanup
+fails.
+
 `workspaces/0019_scratch_spaces` adds Node-owned Scratch Spaces, their Tenant-scoped settings, and membership. Composite foreign keys keep each child and its parent in the same Tenant. `0020_scratch_spaces_row_level_security` applies the standard Tenant row policies. Reinhardt has no row-policy migration operation, so this migration uses the reversible policy SQL template. `0021_conversation_scratch_space` fixes each conversation to one Scratch Space in the same Tenant. `0022_scratch_space_model_state` records the ORM relationship state without changing the database-enforced constraints. The Query-generated `migrationseeds` assets backfill conversations before enforcing the binding. `0024_workspace_scratch_space` moves Run resolution to Workspace bindings, creating a dedicated space for each Workspace. It recovers the starter from Workspace ownership, a conversation, or the earliest Task. `0025_scratch_workspace_model_state` records the ORM relationship without changing the physical foreign key. A cleared space retains a tombstone while conversations still reference it; runtime reclamation is delivered separately.
 
 `execution/0094_subnodes`, `0095_subnodes_row_level_security`, and
@@ -917,3 +1110,64 @@ validator with the six `core.subnodes@1` operations (#660). Its reversible
 cannot express PL/pgSQL function definitions. Rolling back restores the
 previous descriptor contract; existing Subnode descriptors then cannot be
 rewritten until the migration is reapplied.
+
+`registry/0065_agent_default_removals` admits `connection_request` as a removable default and rejects the removed `compaction` default. Its SQL replaces a PostgreSQL validation function that Reinhardt cannot express; reversal refuses definitions or Runs that rely on the new removal.
+
+`execution/0123_remove_compaction_decision_storage` removes the compaction-only decision state and outcome tables; `0124_remove_compaction_decision_storage_state` updates the model state. Decision Attempts and approval Evidence remain.
+
+`execution/0125_remove_generated_compaction` removes generated-chain Decider usage and its obsolete counters; `0126_remove_generated_compaction_state` updates the model state. Its SQL drops the usage table's statement trigger and row policy, which Reinhardt migrations cannot express, and drops the table itself because a typed `DropTable` would reverse the historical composite primary key as two separate keys; the reverse SQL recreates the original key.
+
+`execution/0127_remove_generated_summary` removes the generated Summary Stage allowance, its counters and the `generation_summary_usage` journal; `0128_remove_generated_summary_state` updates the model state. Its raw SQL has the same two reasons as 0125: the statement trigger and row policy have no typed operation, and the table drop must reverse to the original composite primary key. The Embedding allowance remains.
+
+`knowledge/0054_memory_constraint_state` keeps database-only memory checks and Tenant foreign keys out of model migration state while retaining the constraints in PostgreSQL.
+
+`registry/0066_native_context_recovery` replaces the Agent bindings validation function so a `context_policy` may carry the native recovery fields and a `summary` object that names no model of its own (it is validated with the Agent's model). Its SQL keeps the previous function body and delegates to it; PostgreSQL function bodies are DDL that Reinhardt migrations cannot express. Reversal refuses while definitions use the new policy fields.
+
+`registry/0068_reject_new_compaction_deciders` adds a `NOT VALID` check that preserves existing compaction Decider rows while rejecting new or updated ones. PostgreSQL `NOT VALID` constraint DDL is expressed as raw SQL because Reinhardt does not provide it.
+
+`identity/0073_invitation_direct_join` stores the issuer Mapping or bearer fingerprint and direct-join choice on Invitations and records approved groups in administration history. Existing Invitations retain the pending-request behavior. `identity/0074_invitation_notification_index` indexes the Tenant and action with the event time for the bounded notification feed.
+
+`identity/0078_bootstrap_reservations` records each Tenant reservation source and adds a Deployment-wide Host Access email reservation for the first sign-in. It allows one Demo and one Host Access reservation per Tenant and email, and extends the Tenant and Node creator checks to accept `host_access`; `identity/0079_bootstrap_reservations_state` records the new field and table in ORM state, keeping physical checks out of that state. Rollback removes pending Deployment Administrator reservations and the reservation source column, and refuses while Tenant or Node records name Host Access as their creator or when Demo and Host Access reservations share an address in a Tenant.
+
+`workspaces/0028_attachment_description` adds the nullable `channel_attachments.description` (#622 part 2): the Image Description that the person or Agent who posted an image wrote for it. One Reinhardt `AddColumn` carries both the table and the model state. Nothing is backfilled; an image posted earlier has no description until its poster writes one. Thread Attachment images are indexed in the existing `semantic_entries` under the key `attachment-image:<attachment id>`, so no knowledge table changes.
+
+`registry/0072_remove_agent_external_service_draft_bindings` (after `registry/0071_execution_pod_tools`) removes `external_service` Bindings from Agent drafts (#738): External services are made available to a Scratch Space only, and an Agent no longer binds one. Rewriting a JSON array inside `agent_drafts.entry` is a one-time data change that stays SQL instead of a Reinhardt Query-generated asset: Reinhardt Query's FROM sources are tables and subqueries only, so it cannot express `jsonb_array_elements(...) WITH ORDINALITY AS item(binding, ordinal)`, and its function calls take plain arguments, so `jsonb_agg` cannot carry the `ORDER BY` that keeps the remaining Bindings in order. Reversal leaves the drafts as they are. Registered Agent versions are immutable and digest-pinned: they keep the Binding, which Run start, Approval Review and Marketplace publication leave out. The Binding contract function is not changed, so an imported older definition still inserts; new registrations are refused by the application.
+
+`knowledge/0055_attachment_images` (after `0054_memory_constraint_state`) widens the `semantic_entries_counters` CHECK so a semantic entry may name a Thread Attachment image: `{"kind":"attachment_image","message_id":…,"attachment_id":…}` with exactly those keys and UUID strings (#622 part 2). Reinhardt can only replace a named CHECK by dropping and re-adding it, so the migration repeats the `0041_working_images` expression and adds one alternative. It is database-only, like `0041`. Rolling back fails while any attachment image entry remains.
+
+`registry/0070_remove_package_index_draft_bindings` (after `registry/0069_schedule_tools`) removes every Binding to the removed package indexes `core.npm` and `core.pypi` (#745): in Agent drafts, in registered Agent versions (`config.bindings` and the normalized copy in `binding_normalization.bindings`, so the saved normalization still matches) and in registration requests. Like `registry/0054`, it rewrites Marketplace copies with the Marketplace writer fence disabled inside its transaction, and the reference tables follow through their triggers. Removing elements from a JSON array inside a column needs `jsonb_array_elements ... WITH ORDINALITY` and `jsonb_agg`, which Reinhardt Query cannot express, so this one-time data change is SQL. A rewritten Agent version has a new definition digest, so a Run snapshot, Marketplace version or Federation pin taken before the migration no longer matches it; nothing is deployed, and Agents that bound the indexes start again instead of being refused for the deleted Catalog Approval. The `core.npm` and `core.pypi` definition rows stay, unbound and unapproved. Reversal does not restore the Bindings.
+
+`registry/0071_execution_pod_tools` admits the built-in descriptors of the Execution Pod groups (#745): `file_save`, `file_remove` and `file_copy` of `core.scratch@1`, `process_list`, `process_log` and `process_stop` of `core.processes@1`, and `mcp_stdio` of `core.mcp_stdio@1`, all Sandboxed and without a lifecycle. Without it every Tenant creation fails the `registry_tool_config` check. Its SQL keeps the previous function body and delegates to it; PostgreSQL function bodies are DDL that Reinhardt migrations cannot express. Reversal refuses while definitions use these providers.
+
+`identity/0082_remove_package_index_approvals` (after `identity/0081_scheduled_executions`) deletes the Catalog Approvals of `core.npm` and `core.pypi` (#745). Its SQL is rendered by the Reinhardt Query builder in `identity::services::package_index_approvals` and checked by `manage migrationseeds --check`; reversal does not restore the approvals.
+
+`execution/0133_egress_run_revocations` (after `execution/0132_generation_scheduled`) records revoked Runs and adds Run attribution and timing to scope connections. `0134_egress_run_revocations_rls` adds the key to the Tenant root and the forced Tenant policy; raw SQL is required because Reinhardt migrations do not express row-level policies. `execution/0135_agent_plugin_data` is database-only and creates `agent_plugin_data`, the saved `${PLUGIN_DATA}` of an Agent Plugin per Tenant, Scratch Space and Agent, with its Tenant key, owner key, bounds check and a cascading key to `workspaces` `scratch_spaces`; `0136_agent_plugin_data_rls` adds its forced Tenant policy in raw SQL for the same reason, and `0137_agent_plugin_data_state` is its state-only checkpoint.
+
+`execution/0138_remove_legacy_egress_tokens` (after `execution/0137_agent_plugin_data_state`) drops the `egress_budgets` and `egress_sessions` tables, the `egress_requests.session_id` and `operation_id` columns and the `core_live_previews.egress_expires_at` column (#738): External services are reached only through the Execution Pod proxy, so operation tokens, per-operation budgets and Live preview session tokens are gone. `egress_requests.operation_id` and its key to `core_operations` go too: a record names only its Run, and Node purge follows that Run. `0139_remove_legacy_egress_tokens_state` updates the model state. Dependent keys, indexes and the `egress_counters` check are dropped with typed operations first, so reversal restores them; the table drops reverse to the historical schema with the original `created_at` default. Raw SQL is needed only for the two row-level policies, which Reinhardt migrations cannot express; the backward asset restores them after the tables return. Reversal restores empty tables.
+
+`execution/0140_live_preview_unconfirmed` (after `execution/0139_remove_legacy_egress_tokens_state`) adds `core_live_previews.unconfirmed_since`. While a Node on the Run's chain does not answer the Read Recheck, the column holds since when, and the Preview gateway answers `503` instead of serving (#906, ADR 0129). It is a plain typed column addition with no raw SQL.
+
+`identity/0083_data_protection_switches` follows ADR 0137 (#962, #963): it renames the Standard level to `no_restriction`, admits `safety_retention`, drops `model_call_zdr` and `plan_connection_exempt`, and adds the Tenant switches `forbid_plan_connections` and `forbid_keyless_endpoints` to the current policy and its history. Rewriting stored policies is data: both directions are Reinhardt Query output from `identity::services::data_protection_backfill`, materialized and checked by `migrationseeds`, and run in the Deployment Scope. A Tenant that never saved a policy read as Standard, so it first gets that policy as a row; it then becomes No Restriction like every other Standard Tenant instead of reading as a new Tenant's No Training (#963 decision 5). A Tenant that had turned the Plan Connection exemption off above Standard starts with Plan Connections forbidden. Rolling back maps Safety Retention to Zero Data Retention and keeps the added rows, which then hold the former default. `identity/0084_data_protection_switches_state` records the column changes in ORM state.
+
+ADR 0138 (#987, #962) removes the Research category; page reading (`research.page@1`, operation `fetch`) stays as an ordinary tool. `execution/0141_remove_research` deletes the Web disclosure approval records (`core_records` of kind `disclosure`) together with their approval observations and the observation population rows of the removed `web_search` and `page_reading` kinds, which reports can no longer decode; those deletes are Reinhardt Query output from `execution::services::research_record_cleanup`, checked by `migrationseeds`. It then drops `research_attempts`, `research_sources`, `research_snapshots`, `research_fragments`, `research_originals`, `research_page_images`, `research_journal_results`, `research_revocations` and `research_account_terminations`. Their row policies, composite keys and partial indexes have no typed drop that reverses to the original schema, so the drop is SQL and the reverse SQL recreates the tables, empty, from the schema after `execution/0132`; the deleted rows and approval records are not restored. A Run still waiting on a Web disclosure approval cannot resume and needs cancelling. `execution/0142_remove_research_state` records the dropped tables in ORM state. `identity/0085_remove_research_approvals` deletes Approval Rules of the `web_search` and `page_reading` kinds, narrows `identity_approval_rules_values` to `tool_call`, `outbound` and `generation`, and deletes the Catalog Approvals of the removed definitions (Brave search, page find and view, every fixture operation and the Brave and fixture bundles); the deletes are Reinhardt Query output from `identity::services::research_approval_cleanup`, checked by `migrationseeds`. Rollback restores the wider check but not the deleted rows. `identity/0086_remove_tenant_retention_rules` drops `tenant_retention_rules` and `tenant_retention_rule_history`, which only set how long Document snapshots were kept; its reverse SQL recreates them, empty, and `identity/0087_remove_tenant_retention_rules_state` records the drop in ORM state. `knowledge/0056_journal_proofs_without_research` drops `memory_journal_proofs.research` and the part of `memory_journal_proofs_valid` that names it; rollback restores the column as an empty array. `knowledge/0057_journal_proofs_without_research_state` records it in ORM state. `registry/0074_remove_research_providers` wraps `aidash_descriptor_is_valid` so that among `research.*` providers it admits only `('research.page@1', 'fetch', 'research')`, keeping the earlier body as `aidash_descriptor_before_research_0070`, and removes draft Bindings to the removed definitions. That draft rewrite is the one handwritten DML of this change: keeping the remaining Bindings in order needs `jsonb_array_elements(...) WITH ORDINALITY` in FROM and `jsonb_agg(... ORDER BY ...)`, and Reinhardt Query has neither a set-returning table function in FROM nor an ordered aggregate. Following #952, the removed definitions keep their registry rows so pinned Agent versions still resolve; the registry checks are NOT VALID, so they are not rechecked. Page reading's definitions moved to 2.0.0 and need a fresh Catalog Approval; Catalog Approvals and Bindings of page reading 1.x stay and name the old definitions. Rollback restores the wider descriptor contract.
+
+`identity/0088_approval_carry_over` (after `identity/0087_remove_tenant_retention_rules_state`) adds carry-over, scope and nullable source version and
+approver columns to Catalog Approvals and their history. Existing rows are Node-scoped and do not
+carry. `identity/0089_approval_carry_over_state` records the corresponding ORM state; the
+physical `scope` default is retained for existing write paths.
+
+`workspaces/0060_duty_template` (after `workspaces/0050_threads_state`) adds the nullable JSONB `duties.template` (in the ORM model): the Marketplace Duty template version a Duty was installed from (#1011 D4), its version key, Node, owner Tenant, package and version, and the install request's idempotency key, so a later version can be offered as an update and a retried install returns the same Duty. `workspaces/0061_duty_template_check` (database-only) checks that it is an object naming those five strings. Both use typed operations; existing Duties stay empty. Duty templates themselves are ordinary `marketplace_versions` rows of kind `duty_template`, so the Marketplace app has no migration.
+
+`workspaces/0062_task_duty_script` (after `workspaces/0061_duty_template_check`) adds the database-only `tasks.duty_script` (boolean, default false), which a Duty sets on the Task it starts to run its Router or Watcher (#1011). The Task's `duty_script_runs` row goes with its Duty; the flag stays, so the harness fails that Task's Run instead of asking a model on its stub description. Deleting a Duty also cancels the Runs of its unsettled script Tasks. The ORM model never sets the column; its writer and reader use Reinhardt Query. `workspaces/0063_duty_deliveries` creates `duty_deliveries`, the webhook deliveries a Duty Trigger accepted, so a signed request sent again starts nothing: the SHA-256 of the body (which the signature covers), the sender's delivery id when it names one (`X-GitHub-Delivery`, `X-Aidash-Delivery` or `X-Request-Id`), the event the delivery recorded and when. Two unique keys, `(tenant, trigger_id, digest)` and a partial one on `(tenant, trigger_id, delivery_id)`, back the check the delivery makes under its Duty's row lock; a repeat is answered with the first event's receipt. Rows cascade with their Duty and trigger, and the scheduler pass forgets them after seven days (`duty_deliveries_received`). The table is written and read with Reinhardt Query and has no ORM model; `workspaces/0064_duty_deliveries_row_level_security` is the rendered Tenant-owned row-level policy asset. All three reverse cleanly.
+
+`workspaces/0065_duty_pending_events` adds a Tenant-scoped outbox for Watcher output and Duty completion triggers (#1011). Pending events commit with script or tick settlement. The scheduler retries delivery and removes each row in the same transaction as the event receipt and any Task changes. Pending rows cascade with their receiving Duty or trigger. PostgreSQL row-level security uses SQL assets because Reinhardt cannot express row policies.
+
+`workspaces/0066_deleted_duty_flow_ancestry` adds the database-only `tasks.deleted_duty_parent_id`. Deleting an Agent-created Duty copies its creating Task ID to the Tasks that outlive it. Flow traversal follows that link across Threads in both directions. Reversing the typed operations removes the preserved links and their index.
+
+`workspaces/0067_task_duty_start` adds the optional `tasks.started_by_duty` field (#990). It records the Duty that started the Task automatically and remains available after the Duty is deleted. The Query-backed migration assets recover provenance from existing automatic ticks and script Tasks and copy it into their stored Task events. Reversal removes the event field and drops the column.
+
+`execution/0168_activation_stream_model_state` follows the activation stream
+position migration (#1203). It removes `activation_published` only from the
+logical ORM state; PostgreSQL retains the composite partial index for pending,
+published activations. The ORM does not declare this physical lookup index, so
+`makemigrations --check --dry-run` must not propose dropping it.

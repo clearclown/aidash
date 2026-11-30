@@ -3,6 +3,7 @@ use aidash_application::tenancy::TEST_FIXTURE;
 use reinhardt::http::ViewResult;
 use reinhardt::{Handler, Request, Response, ServerRouter};
 use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::Notify;
 
 #[rstest::rstest]
 #[case::from_default(false)]
@@ -13,7 +14,7 @@ async fn sibling_file_transfers_require_their_own_node_authority(
 	#[case] reverse: bool,
 	#[from(worker_control)] control: WorkerControl,
 ) {
-	// Arrange: each Node has its own Workspace and admitted file Agent.
+	// Arrange: each Node has its own Thread and admitted file Agent.
 	let c = Box::pin(capability_fixture).await;
 	let home = common::default_node(&c.f.store, "acme").await;
 	let sender = admit(&c).await;
@@ -28,20 +29,19 @@ async fn sibling_file_transfers_require_their_own_node_authority(
 	assert_eq!(status, 201, "{second}");
 	let name = second["name"].as_str().unwrap();
 	let address = second["address"].as_str().unwrap();
-	let (status, bindings) = request(
+	let bindings = common::expect(
+		common::get(
+			&c.app,
+			&c.token,
+			&format!("/api/authorization/acme/catalog?node={}", home.node),
+		)
+		.await,
+		200,
+	);
+	let approvals: Vec<_> = bindings.as_array().unwrap().iter().filter(|binding| binding["enabled"] == true).map(|binding| json!({"entry":{"id":binding["entry_id"],"version":binding["entry_version"]},"expected_revision":0,"enabled":true,"scope":"node"})).collect();
+	let (status, approved) = common::post(
 		&c.app,
 		&c.token,
-		"GET",
-		&format!("/api/authorization/acme/catalog?node={}", home.node),
-		Value::Null,
-	)
-	.await;
-	assert_eq!(status, 200, "{bindings}");
-	let approvals: Vec<_> = bindings.as_array().unwrap().iter().filter(|binding| binding["enabled"] == true).map(|binding| json!({"entry":{"id":binding["entry_id"],"version":binding["entry_version"]},"expected_revision":0,"enabled":true})).collect();
-	let (status, approved) = request(
-		&c.app,
-		&c.token,
-		"POST",
 		"/api/authorization/acme/catalog/approvals",
 		json!({"node":name,"approvals":approvals}),
 	)
@@ -51,31 +51,25 @@ async fn sibling_file_transfers_require_their_own_node_authority(
 	policy["subjects"][aidash_domain::agent_subject(address, "research", "1.1.0")] =
 		json!({"kind":"agent", "node": name});
 	common::replace_policy(&c.f.store, "acme", policy.clone()).await;
-	let (status, workspace) = request(
+	let (status, thread) = common::post(
 		&c.app,
 		&c.token,
-		"POST",
-		"/api/workspaces",
-		json!({"title":"Sibling files","goal":"Receive selected files","node":name}),
+		"/api/threads",
+		json!({"title":"Sibling files","node":name}),
 	)
 	.await;
-	assert_eq!(status, 200, "{workspace}");
-	let (status, task) = request(
+	assert_eq!(status, 200, "{thread}");
+	let (status, task) = common::post(
 		&c.app,
 		&c.token,
-		"POST",
-		&format!(
-			"/api/workspaces/{}/tasks",
-			workspace["id"].as_str().unwrap()
-		),
+		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
 		json!({"title":"Sibling recipient","description":"Receive selected files"}),
 	)
 	.await;
 	assert_eq!(status, 200, "{task}");
-	let (status, delegated) = request(
+	let (status, delegated) = common::post(
 		&c.app,
 		&c.token,
-		"POST",
 		&format!("/api/tasks/{}/delegate", task["id"].as_str().unwrap()),
 		json!({"node_id":address,"agent":{"id":"research","version":"1.1.0"}}),
 	)
@@ -92,24 +86,20 @@ async fn sibling_file_transfers_require_their_own_node_authority(
 	assert_eq!(receiver.node.as_str(), name);
 	assert_eq!(receiver.home_node, address);
 	for run in [&sender, &receiver] {
-		let (status, area) = request(
+		let (status, area) = common::get(
 			&c.app,
 			&c.token,
-			"GET",
-			&format!("/api/runs/{}/working-area", run.id),
-			Value::Null,
+			&format!("/api/executions/{}/working-area", run.id),
 		)
 		.await;
 		assert_eq!(status, 200, "{area}");
 	}
 	// Each local recipient lookup stays in the Node named by the UI.
 	for (node, expected) in [(home.to_string(), &sender), (address.to_owned(), &receiver)] {
-		let (status, page) = request(
+		let (status, page) = common::get(
 			&c.app,
 			&c.token,
-			"GET",
 			&format!("/api/file-recipients?node_id={node}"),
-			Value::Null,
 		)
 		.await;
 		assert_eq!(status, 200, "{page}");
@@ -119,7 +109,7 @@ async fn sibling_file_transfers_require_their_own_node_authority(
 		assert!(
 			items
 				.iter()
-				.all(|item| item["thread_id"] == expected.task_id.to_string()),
+				.all(|item| item["thread_id"] == expected.thread_id.to_string()),
 			"{page}"
 		);
 	}
@@ -131,12 +121,10 @@ async fn sibling_file_transfers_require_their_own_node_authority(
 	}));
 	common::replace_policy(&c.f.store, "acme", denied_node).await;
 	for (node, expected_status) in [(address.to_owned(), 403), (home.to_string(), 200)] {
-		let (status, page) = request(
+		let (status, page) = common::get(
 			&c.app,
 			&c.token,
-			"GET",
 			&format!("/api/file-recipients?node_id={node}"),
-			Value::Null,
 		)
 		.await;
 		assert_eq!(status, expected_status, "{page}");
@@ -148,28 +136,26 @@ async fn sibling_file_transfers_require_their_own_node_authority(
 		(&sender, &receiver)
 	};
 	let target_address = format!("{}/{}", c.f.config.deployment, target.node);
-	let (status, patched) = request(&c.app, &c.token, "POST", &format!("/api/runs/{}/patch", source.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"preconditions":{"data.txt":null},"patch":"*** Begin Patch\n*** Add File: data.txt\n+sibling 東京\n*** End Patch"})).await;
+	let (status, patched) = common::post(&c.app, &c.token, &format!("/api/executions/{}/patch", source.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"preconditions":{"data.txt":null},"patch":"*** Begin Patch\n*** Add File: data.txt\n+sibling 東京\n*** End Patch"})).await;
 	assert_eq!(status, 200, "{patched}");
-	let (status, area) = request(
+	let (status, area) = common::get(
 		&c.app,
 		&c.token,
-		"GET",
-		&format!("/api/runs/{}/working-area", source.id),
-		Value::Null,
+		&format!("/api/executions/{}/working-area", source.id),
 	)
 	.await;
 	assert_eq!(status, 200, "{area}");
 	let file = &area["manifest"][0];
-	let input = json!({"idempotency_key":Uuid::new_v4(),"expected_revision":2,"files":[{"file_id":file["file_id"],"expected_digest":file["digest"]}],"recipient":{"node_id":target_address,"agent_id":target.agent_id,"agent_version":target.agent_version,"thread_id":target.task_id}});
-	let path = format!("/api/runs/{}/files/share", source.id);
+	let input = json!({"idempotency_key":Uuid::new_v4(),"expected_revision":2,"files":[{"file_id":file["file_id"],"expected_digest":file["digest"]}],"recipient":{"node_id":target_address,"agent_id":target.agent_id,"agent_version":target.agent_version,"thread_id":target.thread_id}});
+	let path = format!("/api/executions/{}/files/share", source.id);
 	let mut denied = policy.clone();
 	denied["policies"].as_array_mut().unwrap().push(json!({"id":"no-transfer","effect":"deny","subjects":{"any":true},"actions":["file.transfer"],"resources":{"kinds":["node"]}}));
 	common::replace_policy(&c.f.store, "acme", denied).await;
 	// Act / Assert: sharing with a sibling must cross file.transfer admission.
-	let (status, refused) = request(&c.app, &c.token, "POST", &path, input.clone()).await;
+	let (status, refused) = common::post(&c.app, &c.token, &path, input.clone()).await;
 	assert_eq!(status, 403, "{refused}");
 	common::replace_policy(&c.f.store, "acme", policy).await;
-	let (status, pending) = request(&c.app, &c.token, "POST", &path, input).await;
+	let (status, pending) = common::post(&c.app, &c.token, &path, input).await;
 	assert_eq!(status, 200, "{pending}");
 	assert_eq!(pending["status"], "pending");
 	let transfer = pending["transfer_id"].as_str().unwrap();
@@ -177,14 +163,8 @@ async fn sibling_file_transfers_require_their_own_node_authority(
 	let worker = tokio::spawn(aidash_server::capabilities::transfer::run(c.f.clone(), rx));
 	let receipt = tokio::time::timeout(std::time::Duration::from_secs(30), async {
 		loop {
-			let (status, state) = request(
-				&c.app,
-				&c.token,
-				"GET",
-				&format!("/api/file-transfers/{transfer}"),
-				Value::Null,
-			)
-			.await;
+			let (status, state) =
+				common::get(&c.app, &c.token, &format!("/api/file-transfers/{transfer}")).await;
 			assert_eq!(status, 200, "{state}");
 			if state["status"] == "completed" {
 				break state;
@@ -198,11 +178,10 @@ async fn sibling_file_transfers_require_their_own_node_authority(
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
 	let file = &receipt["receipt"]["files"][0];
-	let (status, received) = request(
+	let (status, received) = common::post(
 		&c.app,
 		&c.token,
-		"POST",
-		&format!("/api/runs/{}/files/read", target.id),
+		&format!("/api/executions/{}/files/read", target.id),
 		json!({"file_id":file["file_id"],"representation":"text"}),
 	)
 	.await;
@@ -217,7 +196,7 @@ struct TransferFixture {
 	sender: aidash_server::domain::Run,
 	receiver: aidash_server::domain::Run,
 	servers: Vec<tokio::task::JoinHandle<()>>,
-	lose_commit_reply: Arc<AtomicBool>,
+	commit_reply_loss: Arc<CommitReplyLoss>,
 }
 impl TransferFixture {
 	async fn restart_servers(&mut self) {
@@ -260,12 +239,10 @@ struct ChunkedTransfer {
 async fn chunked_transfer(#[future] two_nodes: TransferFixture) -> ChunkedTransfer {
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 	let c = Box::pin(two_nodes).await;
-	let (_, area) = request(
+	let (_, area) = common::get(
 		&c.a.app,
 		&c.a.token,
-		"GET",
-		&format!("/api/runs/{}/working-area", c.sender.id),
-		Value::Null,
+		&format!("/api/executions/{}/working-area", c.sender.id),
 	)
 	.await;
 	// Explicit immutable transport fixture: 4 MiB plus a final short chunk.
@@ -327,12 +304,11 @@ async fn chunked_transfer(#[future] two_nodes: TransferFixture) -> ChunkedTransf
 		json!([file]),
 	)
 	.await;
-	let input = json!({"idempotency_key":Uuid::new_v4(),"expected_revision":2,"files":[{"file_id":id,"expected_digest":digest}],"recipient":{"node_id":aidash_domain::nodes::NodeAddress::derived(c.b.f.config.deployment.as_str(), "acme").to_string(),"agent_id":c.receiver.agent_id,"agent_version":c.receiver.agent_version,"thread_id":c.b.task}});
-	let (status, pending) = request(
+	let input = json!({"idempotency_key":Uuid::new_v4(),"expected_revision":2,"files":[{"file_id":id,"expected_digest":digest}],"recipient":{"node_id":aidash_domain::nodes::NodeAddress::derived(c.b.f.config.deployment.as_str(), "acme").to_string(),"agent_id":c.receiver.agent_id,"agent_version":c.receiver.agent_version,"thread_id":c.receiver.thread_id}});
+	let (status, pending) = common::post(
 		&c.a.app,
 		&c.a.token,
-		"POST",
-		&format!("/api/runs/{}/files/share", c.sender.id),
+		&format!("/api/executions/{}/files/share", c.sender.id),
 		input.clone(),
 	)
 	.await;
@@ -398,12 +374,10 @@ async fn chunks_resume_out_of_order_after_both_servers_restart_without_duplicate
 		409,
 		"missing first chunk cannot publish"
 	);
-	let (_, hidden) = request(
+	let (_, hidden) = common::get(
 		&c.b.app,
 		&c.b.token,
-		"GET",
-		&format!("/api/runs/{}/working-area", c.receiver.id),
-		Value::Null,
+		&format!("/api/executions/{}/working-area", c.receiver.id),
 	)
 	.await;
 	assert_eq!(hidden["manifest"], json!([]));
@@ -437,16 +411,19 @@ async fn chunks_resume_out_of_order_after_both_servers_restart_without_duplicate
 		c.a.f.clone(),
 		rx,
 	));
-	let observed = until_transfer(c, &fixture.input, &["completed"]).await;
+	let transfer = identity["transfer_id"].as_str().unwrap();
+	let observed = completed_transfer(c, transfer).await;
 	assert_eq!(observed["receipt"], receipt["receipt"]);
+	assert_eq!(
+		replay_share(c, &fixture.input).await["receipt"],
+		receipt["receipt"]
+	);
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
-	let (_, area) = request(
+	let (_, area) = common::get(
 		&c.b.app,
 		&c.b.token,
-		"GET",
-		&format!("/api/runs/{}/working-area", c.receiver.id),
-		Value::Null,
+		&format!("/api/executions/{}/working-area", c.receiver.id),
 	)
 	.await;
 	assert_eq!(area["manifest"].as_array().unwrap().len(), 1);
@@ -549,12 +526,10 @@ async fn corrupted_first_chunk_and_quota_exhaustion_never_publish_files(
 	assert_eq!(peer_request(&c.b, &c.a, "chunk", chunk).await.0, 200);
 	let (status, failed) = peer_request(&c.b, &c.a, "commit", identity).await;
 	assert_eq!(status, 409, "{failed}");
-	let (_, area) = request(
+	let (_, area) = common::get(
 		&c.b.app,
 		&c.b.token,
-		"GET",
-		&format!("/api/runs/{}/working-area", c.receiver.id),
-		Value::Null,
+		&format!("/api/executions/{}/working-area", c.receiver.id),
 	)
 	.await;
 	assert_eq!(
@@ -570,7 +545,7 @@ async fn two_nodes(#[future(awt)] connected_nodes: ConnectedNodes) -> TransferFi
 		a,
 		b,
 		servers,
-		lose_commit_reply,
+		commit_reply_loss,
 	} = connected_nodes;
 	let sender = admit(&a).await;
 	let receiver = admit(&b).await;
@@ -580,25 +555,31 @@ async fn two_nodes(#[future(awt)] connected_nodes: ConnectedNodes) -> TransferFi
 		sender,
 		receiver,
 		servers,
-		lose_commit_reply,
+		commit_reply_loss,
 	}
 }
 pub(super) struct ConnectedNodes {
 	pub(super) a: CoreFixture,
 	pub(super) b: CoreFixture,
 	pub(super) servers: Vec<tokio::task::JoinHandle<()>>,
-	pub(super) lose_commit_reply: Arc<AtomicBool>,
+	pub(super) commit_reply_loss: Arc<CommitReplyLoss>,
+}
+#[derive(Default)]
+pub(super) struct CommitReplyLoss {
+	armed: AtomicBool,
+	observed: Notify,
 }
 struct CommitReplyFault {
 	router: Arc<ServerRouter>,
-	fault: Arc<AtomicBool>,
+	fault: Arc<CommitReplyLoss>,
 }
 #[async_trait::async_trait]
 impl Handler for CommitReplyFault {
 	async fn handle(&self, request: Request) -> ViewResult<Response> {
 		let commit = request.uri.path().ends_with("/files/commit");
 		let result = self.router.handle(request).await?;
-		if commit && result.status.is_success() && self.fault.swap(false, Ordering::SeqCst) {
+		if commit && result.status.is_success() && self.fault.armed.swap(false, Ordering::SeqCst) {
+			self.fault.observed.notify_one();
 			Ok(Response::new(http::StatusCode::SERVICE_UNAVAILABLE)
 				.with_body("lost final acknowledgment"))
 		} else {
@@ -612,8 +593,8 @@ fn peer_listener() -> BoxFuture<'static, tokio::net::TcpListener> {
 	async { tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap() }.boxed()
 }
 #[rstest::fixture]
-fn lost_commit_reply() -> Arc<AtomicBool> {
-	Arc::new(AtomicBool::new(false))
+fn lost_commit_reply() -> Arc<CommitReplyLoss> {
+	Arc::default()
 }
 #[rstest::fixture]
 pub(super) fn connected_nodes(
@@ -627,7 +608,7 @@ pub(super) fn connected_nodes(
 	#[with(_recipient)]
 	b: CoreFuture,
 	#[from(peer_listeners)] _state: PeerListeners,
-	#[from(lost_commit_reply)] lose_commit_reply: Arc<AtomicBool>,
+	#[from(lost_commit_reply)] commit_reply_loss: Arc<CommitReplyLoss>,
 ) -> BoxFuture<'static, ConnectedNodes> {
 	let PeerListeners {
 		source_listener,
@@ -640,13 +621,7 @@ a.f.config.endpoint = format!("http://{}", al.local_addr().unwrap());
 	a.policy["subjects"]
 		[aidash_server::domain::qualified_agent(&aidash_domain::nodes::NodeAddress::derived(b.f.config.deployment.as_str(), "acme"), "research", "1.1.0")] =
 		json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
-	let (status, result) = request(
-		&a.app,
-		&a.f.config.api_token,
-		"POST",
-		"/api/authorization/acme",
-		json!({"expected_revision":revision,"bundle":a.policy}),
-	)
+	let (status, result) = common::post(&a.app, &a.f.config.api_token, "/api/authorization/acme", json!({"expected_revision":revision,"bundle":a.policy}))
 	.await;
 	assert_eq!(status, 200, "{result}");
  for node in [&a,&b] {node.app.context.set_singleton(node.f.clone());
@@ -654,7 +629,7 @@ a.f.config.endpoint = format!("http://{}", al.local_addr().unwrap());
   settings.deployment.id=node.f.config.deployment.to_string();settings.deployment.endpoint=node.f.config.endpoint.clone();settings.deployment.api_token=node.f.config.api_token.clone();settings.deployment.web_dir=node.f.config.web_dir.clone();settings.deployment.lease_seconds=node.f.config.lease_seconds;node.app.context.set_singleton(settings);
  }
  let a_router:Arc<dyn Handler>=a.app.native_router();
- let b_router:Arc<dyn Handler>=Arc::new(CommitReplyFault {router:b.app.native_router(),fault:lose_commit_reply.clone()});
+ let b_router:Arc<dyn Handler>=Arc::new(CommitReplyFault {router:b.app.native_router(),fault:commit_reply_loss.clone()});
  let mut servers=Vec::new();
  for (listener,router,context) in [(al,a_router,a.app.context.clone()),(bl,b_router,b.app.context.clone())] {
   servers.push(tokio::spawn(async move {
@@ -674,7 +649,7 @@ a.f.config.endpoint = format!("http://{}", al.local_addr().unwrap());
 		assert_eq!(status, 200, "{result}");
 	}
 
- ConnectedNodes {a,b,servers,lose_commit_reply}
+ ConnectedNodes {a,b,servers,commit_reply_loss}
 }.boxed()
 }
 
@@ -698,23 +673,20 @@ async fn peer_request(
 	.await
 }
 async fn prepare_file(c: &TransferFixture) -> (Value, Value) {
-	let (status, value) = request(&c.a.app, &c.a.token, "POST", &format!("/api/runs/{}/patch", c.sender.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"preconditions":{"data.txt":null},"patch":"*** Begin Patch\n*** Add File: data.txt\n+immutable 東京\n*** End Patch"})).await;
+	let (status, value) = common::post(&c.a.app, &c.a.token, &format!("/api/executions/{}/patch", c.sender.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"preconditions":{"data.txt":null},"patch":"*** Begin Patch\n*** Add File: data.txt\n+immutable 東京\n*** End Patch"})).await;
 	assert_eq!(status, 200, "{value}");
-	let (_, area) = request(
+	let (_, area) = common::get(
 		&c.a.app,
 		&c.a.token,
-		"GET",
-		&format!("/api/runs/{}/working-area", c.sender.id),
-		Value::Null,
+		&format!("/api/executions/{}/working-area", c.sender.id),
 	)
 	.await;
 	let file = area["manifest"][0].clone();
-	let input = json!({"idempotency_key":Uuid::new_v4(),"expected_revision":2,"files":[{"file_id":file["file_id"],"expected_digest":file["digest"]}],"recipient":{"node_id":aidash_domain::nodes::NodeAddress::derived(c.b.f.config.deployment.as_str(), "acme").to_string(),"agent_id":c.receiver.agent_id,"agent_version":c.receiver.agent_version,"thread_id":c.b.task}});
-	let (status, pending) = request(
+	let input = json!({"idempotency_key":Uuid::new_v4(),"expected_revision":2,"files":[{"file_id":file["file_id"],"expected_digest":file["digest"]}],"recipient":{"node_id":aidash_domain::nodes::NodeAddress::derived(c.b.f.config.deployment.as_str(), "acme").to_string(),"agent_id":c.receiver.agent_id,"agent_version":c.receiver.agent_version,"thread_id":c.receiver.thread_id}});
+	let (status, pending) = common::post(
 		&c.a.app,
 		&c.a.token,
-		"POST",
-		&format!("/api/runs/{}/files/share", c.sender.id),
+		&format!("/api/executions/{}/files/share", c.sender.id),
 		input.clone(),
 	)
 	.await;
@@ -722,28 +694,38 @@ async fn prepare_file(c: &TransferFixture) -> (Value, Value) {
 	assert_eq!(pending["status"], "pending");
 	(input, pending)
 }
-async fn until_transfer(c: &TransferFixture, input: &Value, states: &[&str]) -> Value {
-	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-	loop {
-		let (status, result) = request(
-			&c.a.app,
-			&c.a.token,
-			"POST",
-			&format!("/api/runs/{}/files/share", c.sender.id),
-			input.clone(),
-		)
-		.await;
-		assert_eq!(status, 200, "{result}");
-		if states.contains(&result["status"].as_str().unwrap()) {
-			return result;
+async fn completed_transfer(c: &TransferFixture, id: &str) -> Value {
+	let path = format!("/api/file-transfers/{id}");
+	let mut last_state = Value::Null;
+	tokio::time::timeout(std::time::Duration::from_secs(30), async {
+		loop {
+			let (status, state) = common::get(&c.a.app, &c.a.token, &path).await;
+			assert_eq!(status, 200, "{state}");
+			match state["status"].as_str() {
+				Some("completed") => return state,
+				Some("pending" | "transferring" | "committing") => last_state = state,
+				_ => panic!("transfer {id} cannot complete: {state}"),
+			}
+			tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 		}
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"transfer not at {states:?}: {result}"
-		);
-		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-	}
+	})
+	.await
+	.unwrap_or_else(|_| panic!("transfer {id} did not complete: {last_state}"))
 }
+
+async fn replay_share(c: &TransferFixture, input: &Value) -> Value {
+	let (status, result) = common::post(
+		&c.a.app,
+		&c.a.token,
+		&format!("/api/executions/{}/files/share", c.sender.id),
+		input.clone(),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	assert_eq!(result["status"], "completed", "{result}");
+	result
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn remote_snapshot_survives_source_edit_and_lost_final_receipt(
@@ -752,35 +734,34 @@ async fn remote_snapshot_survives_source_edit_and_lost_final_receipt(
 ) {
 	let c = Box::pin(two_nodes).await;
 	let (input, pending) = prepare_file(&c).await;
-	let (_, source) = request(
+	let (_, source) = common::get(
 		&c.a.app,
 		&c.a.token,
-		"GET",
-		&format!("/api/runs/{}/working-area", c.sender.id),
-		Value::Null,
+		&format!("/api/executions/{}/working-area", c.sender.id),
 	)
 	.await;
-	let (status, result) = request(&c.a.app, &c.a.token, "POST", &format!("/api/runs/{}/patch", c.sender.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":2,"preconditions":{"data.txt":source["manifest"][0]["digest"]},"patch":"*** Begin Patch\n*** Update File: data.txt\n@@\n-immutable 東京\n+changed later\n*** End Patch"})).await;
+	let (status, result) = common::post(&c.a.app, &c.a.token, &format!("/api/executions/{}/patch", c.sender.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":2,"preconditions":{"data.txt":source["manifest"][0]["digest"]},"patch":"*** Begin Patch\n*** Update File: data.txt\n@@\n-immutable 東京\n+changed later\n*** End Patch"})).await;
 	assert_eq!(status, 200, "{result}");
-	c.lose_commit_reply.store(true, Ordering::SeqCst);
+	c.commit_reply_loss.armed.store(true, Ordering::SeqCst);
 	let WorkerControl { stop, receiver: rx } = control_1;
 	// Act: reconcile only after editing the source and arming the lost-receipt fault.
 	let worker = tokio::spawn(aidash_server::capabilities::transfer::run(
 		c.a.f.clone(),
 		rx,
 	));
-	let receipt = until_transfer(&c, &input, &["completed"]).await;
-	assert!(
-		!c.lose_commit_reply.load(Ordering::SeqCst),
-		"fault must run after a real committed receiver transaction"
-	);
+	// Measure reconciliation from the dropped reply, after the receiver commits.
+	tokio::time::timeout(
+		std::time::Duration::from_secs(60),
+		c.commit_reply_loss.observed.notified(),
+	)
+	.await
+	.expect("the receiver committed and the final reply was dropped");
+	let receipt = completed_transfer(&c, pending["transfer_id"].as_str().unwrap()).await;
 	assert_eq!(receipt["transfer_id"], pending["transfer_id"]);
-	let (_, area) = request(
+	let (_, area) = common::get(
 		&c.b.app,
 		&c.b.token,
-		"GET",
-		&format!("/api/runs/{}/working-area", c.receiver.id),
-		Value::Null,
+		&format!("/api/executions/{}/working-area", c.receiver.id),
 	)
 	.await;
 	assert_eq!(
@@ -791,18 +772,17 @@ async fn remote_snapshot_survives_source_edit_and_lost_final_receipt(
 	assert_eq!(area["revision"], 2);
 	let file = &area["manifest"][0];
 	assert_eq!(file["digest"], source["manifest"][0]["digest"]);
-	let (status, content) = request(
+	let (status, content) = common::post(
 		&c.b.app,
 		&c.b.token,
-		"POST",
-		&format!("/api/runs/{}/files/read", c.receiver.id),
+		&format!("/api/executions/{}/files/read", c.receiver.id),
 		json!({"file_id":file["file_id"],"representation":"text"}),
 	)
 	.await;
 	assert_eq!(status, 200, "{content}");
 	assert_eq!(content["content"], "immutable 東京\n");
 	assert_eq!(
-		until_transfer(&c, &input, &["completed"]).await["receipt"],
+		replay_share(&c, &input).await["receipt"],
 		receipt["receipt"]
 	);
 	stop.send(true).unwrap();
@@ -865,12 +845,10 @@ async fn transfer_commit_rechecks_source_and_receiver_and_keeps_chunks_invisible
 	);
 	chunk["data"] = json!(base64::engine::general_purpose::STANDARD.encode("corrupted 東京\n"));
 	assert_eq!(peer_request(&c.b, &c.a, "chunk", chunk).await.0, 409);
-	let (_, area) = request(
+	let (_, area) = common::get(
 		&c.b.app,
 		&c.b.token,
-		"GET",
-		&format!("/api/runs/{}/working-area", c.receiver.id),
-		Value::Null,
+		&format!("/api/executions/{}/working-area", c.receiver.id),
 	)
 	.await;
 	assert_eq!(area["manifest"], json!([]), "staging is not visible");
@@ -882,12 +860,10 @@ async fn transfer_commit_rechecks_source_and_receiver_and_keeps_chunks_invisible
 		403,
 		"a peer credential cannot bypass original source revocation"
 	);
-	let (_, area) = request(
+	let (_, area) = common::get(
 		&c.b.app,
 		&c.b.token,
-		"GET",
-		&format!("/api/runs/{}/working-area", c.receiver.id),
-		Value::Null,
+		&format!("/api/executions/{}/working-area", c.receiver.id),
 	)
 	.await;
 	assert_eq!(area["manifest"], json!([]));
@@ -896,19 +872,12 @@ async fn transfer_commit_rechecks_source_and_receiver_and_keeps_chunks_invisible
 
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 async fn marketplace_admit(c: &CoreFixture) -> aidash_server::domain::Run {
-	let (status, package) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		"/api/marketplace/packages",
-		json!({"source":{"id":"research","version":"1.1.0"},"package_id":"research","author":"Fixture","idempotency_key":Uuid::new_v4()}),
-	)
+	let (status, package) = common::post(&c.app, &c.token, "/api/marketplace/packages", json!({"source":{"id":"research","version":"1.1.0"},"package_id":"research","author":"Fixture","idempotency_key":Uuid::new_v4()}))
 	.await;
 	assert_eq!(status, 200, "{package}");
-	let (status, installation) = request(
+	let (status, installation) = common::post(
 		&c.app,
 		&c.token,
-		"POST",
 		&format!(
 			"/api/marketplace/packages/{}/install",
 			package["key"].as_str().unwrap()
@@ -918,12 +887,10 @@ async fn marketplace_admit(c: &CoreFixture) -> aidash_server::domain::Run {
 	.await;
 	assert_eq!(status, 200, "{installation}");
 	let id = installation["installation"]["id"].as_str().unwrap();
-	let (status, revision) = request(
+	let (status, revision) = common::get(
 		&c.app,
 		&c.token,
-		"GET",
 		&format!("/api/marketplace/installations/{id}"),
-		Value::Null,
 	)
 	.await;
 	assert_eq!(status, 200, "{revision}");
@@ -952,13 +919,11 @@ async fn marketplace_admit(c: &CoreFixture) -> aidash_server::domain::Run {
 	)
 	.await
 	.unwrap();
-	let (status,activated)=request(&c.app,&c.token,"POST",&format!("/api/marketplace/installations/{id}/activation"),
-        json!({"tenant":"acme","revision":1,"expected_activation_revision":0,"expected_catalog_revision":0,"enabled":true})).await;
+	let (status,activated)=common::post(&c.app, &c.token, &format!("/api/marketplace/installations/{id}/activation"), json!({"tenant":"acme","revision":1,"expected_activation_revision":0,"expected_catalog_revision":0,"enabled":true})).await;
 	assert_eq!(status, 200, "{activated}");
-	let (status, admitted) = request(
+	let (status, admitted) = common::post(
 		&c.app,
 		&c.token,
-		"POST",
 		&format!("/api/tasks/{}/delegate", c.task),
 		json!({"node_id":c.f.config.deployment,"agent":{"id":entry.id,"version":entry.version}}),
 	)
@@ -984,7 +949,7 @@ async fn staged_transfer_callbacks_recheck_marketplace_dependency_approvals(
 		a,
 		b,
 		servers,
-		lose_commit_reply,
+		commit_reply_loss,
 	} = peers;
 	let sender = marketplace_admit(&a).await;
 	let receiver = marketplace_admit(&b).await;
@@ -1017,7 +982,7 @@ async fn staged_transfer_callbacks_recheck_marketplace_dependency_approvals(
 		sender,
 		receiver,
 		servers,
-		lose_commit_reply,
+		commit_reply_loss,
 	};
 	let (_, pending) = prepare_file(&c).await;
 	let data: Value = {
@@ -1122,7 +1087,7 @@ async fn inbound_file_transfers_use_the_receiving_nodes_policy_resource(
 	let receiver = common::default_node(&c.b.f.store, "acme").await;
 	let mut policy = c.b.policy.clone();
 	policy["policies"] = json!([
-		{"id":"files","effect":"allow","subjects":{"any":true},"actions":["node.use","workspace.read","file.receive","registry.read","agent.execute","tool.invoke"],"resources":{"kinds":["*"]}},
+		{"id":"files","effect":"allow","subjects":{"any":true},"actions":["node.use","thread.read","file.receive","registry.read","agent.execute","tool.invoke"],"resources":{"kinds":["*"]}},
 		{"id":"receiver","effect":"allow","subjects":{"any":true},"actions":["file.transfer"],"resources":{"kinds":["node"],"ids":[receiver.node]}},
 	]);
 	if let Some((path, value)) = condition {
@@ -1195,20 +1160,17 @@ async fn remote_recipients_use_the_sending_runs_node_and_its_registration(
 	assert_eq!(status, 201, "{sibling}");
 	let sibling_name = sibling["name"].as_str().unwrap();
 	let sibling_address = sibling["address"].as_str().unwrap();
-	let (status, catalog) = request(
+	let (status, catalog) = common::get(
 		&c.a.app,
 		&c.a.token,
-		"GET",
 		&format!("/api/authorization/acme/catalog?node={}", home.node),
-		Value::Null,
 	)
 	.await;
 	assert_eq!(status, 200, "{catalog}");
-	let approvals:Vec<_> = catalog.as_array().unwrap().iter().filter(|binding| binding["enabled"] == true).map(|binding|json!({"entry":{"id":binding["entry_id"],"version":binding["entry_version"]},"enabled":true,"expected_revision":0})).collect();
-	let (status, body) = request(
+	let approvals:Vec<_> = catalog.as_array().unwrap().iter().filter(|binding| binding["enabled"] == true).map(|binding|json!({"entry":{"id":binding["entry_id"],"version":binding["entry_version"]},"enabled":true,"expected_revision":0,"scope":"node"})).collect();
+	let (status, body) = common::post(
 		&c.a.app,
 		&c.a.token,
-		"POST",
 		"/api/authorization/acme/catalog/approvals",
 		json!({"node":sibling_name,"approvals":approvals}),
 	)
@@ -1218,31 +1180,25 @@ async fn remote_recipients_use_the_sending_runs_node_and_its_registration(
 	policy["subjects"][aidash_domain::agent_subject(sibling_address, "research", "1.1.0")] =
 		json!({"kind":"agent", "node": sibling_name});
 	common::replace_policy(&c.a.f.store, "acme", policy.clone()).await;
-	let (status, workspace) = request(
+	let (status, thread) = common::post(
 		&c.a.app,
 		&c.a.token,
-		"POST",
-		"/api/workspaces",
-		json!({"title":"Source","goal":"Share from sibling","node":sibling_name}),
+		"/api/threads",
+		json!({"title":"Source","node":sibling_name}),
 	)
 	.await;
-	assert_eq!(status, 200, "{workspace}");
-	let (status, task) = request(
+	assert_eq!(status, 200, "{thread}");
+	let (status, task) = common::post(
 		&c.a.app,
 		&c.a.token,
-		"POST",
-		&format!(
-			"/api/workspaces/{}/tasks",
-			workspace["id"].as_str().unwrap()
-		),
+		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
 		json!({"title":"Share","description":"Find recipients"}),
 	)
 	.await;
 	assert_eq!(status, 200, "{task}");
-	let (status, admitted) = request(
+	let (status, admitted) = common::post(
 		&c.a.app,
 		&c.a.token,
-		"POST",
 		&format!("/api/tasks/{}/delegate", task["id"].as_str().unwrap()),
 		json!({"node_id":sibling_address,"agent":{"id":"research","version":"1.1.0"}}),
 	)
@@ -1260,7 +1216,7 @@ async fn remote_recipients_use_the_sending_runs_node_and_its_registration(
 	let path = format!("/api/file-recipients?node_id={target}&run_id={}", run.id);
 	// Only the default Node initially has a registration; it must not stand in
 	// for the sending Node or advertise recipients that this Run cannot reach.
-	let (status, body) = request(&c.a.app, &c.a.token, "GET", &path, Value::Null).await;
+	let (status, body) = common::get(&c.a.app, &c.a.token, &path).await;
 	assert_ne!(status, 200, "the sibling has no route yet: {body}");
 	use common::peering;
 	let registration = peering::registration(
@@ -1300,19 +1256,19 @@ async fn remote_recipients_use_the_sending_runs_node_and_its_registration(
 	.unwrap();
 	let (status, body) = common::set_peer_mapping(&c.b.f, "acme", "alice", json!({"node":target.node,"source_node":sibling_address,"source_subject":"alice","credential_id":credential.id,"expected_revision":0,"enabled":true})).await;
 	assert_eq!(status, 200, "{body}");
-	let (status, body) = request(&c.a.app, &c.a.token, "GET", &path, Value::Null).await;
+	let (status, body) = common::get(&c.a.app, &c.a.token, &path).await;
 	assert_eq!(status, 200, "{body}");
 	assert!(
 		body["items"]
 			.as_array()
 			.unwrap()
 			.iter()
-			.any(|item| item["thread_id"] == c.receiver.task_id.to_string()),
+			.any(|item| item["thread_id"] == c.receiver.thread_id.to_string()),
 		"{body}"
 	);
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"no-source-node","effect":"deny","subjects":{"any":true},"actions":["node.use"],"resources":{"kinds":["node"],"ids":[sibling_name]}}));
 	common::replace_policy(&c.a.f.store, "acme", policy).await;
-	let (status, body) = request(&c.a.app, &c.a.token, "GET", &path, Value::Null).await;
+	let (status, body) = common::get(&c.a.app, &c.a.token, &path).await;
 	assert_eq!(status, 403, "{body}");
 	c.close().await;
 }
@@ -1346,8 +1302,29 @@ async fn reserved_transfer_capacity_survives_unrelated_uploads_and_its_own_conve
 		json!({"transfer_id":transfer,"input_digest":data["description"]["input_digest"]});
 	let (status, prepared) = peer_request(&c.b, &c.a, "prepare", identity.clone()).await;
 	assert_eq!(status, 200, "{prepared}");
-	let (upload_status, upload) = request(&c.b.app, &c.b.token, "POST", &path_for_patch(c.receiver.id),
-        json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"preconditions":{"other.txt":null},"patch":"*** Begin Patch\n*** Add File: other.txt\n+x\n*** End Patch"})).await;
+	let (upload_status, upload) = common::post(&c.b.app, &c.b.token, &path_for_patch(c.receiver.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"preconditions":{"other.txt":null},"patch":"*** Begin Patch\n*** Add File: other.txt\n+x\n*** End Patch"})).await;
+	assert_eq!(
+		upload_status, 409,
+		"unrelated upload consumed reserved capacity: {upload}"
+	);
+	assert_eq!(upload["error"]["code"], "STORAGE_QUOTA");
+	// Rejected uploads release their temporary reservations asynchronously.
+	// Wait for that cleanup before exercising the independently reserved chunk.
+	tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		loop {
+			let pending: i64 =
+				sqlx::query_scalar("SELECT COUNT(*) FROM core_blob_uploads WHERE tenant='acme'")
+					.fetch_one(c.b.f.store.pool.fixture_driver())
+					.await
+					.unwrap();
+			if pending == 0 {
+				break;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the rejected upload's reservation was released");
 	let mut chunk = identity.clone();
 	chunk["file"] = json!(0);
 	chunk["offset"] = json!(0);
@@ -1355,11 +1332,6 @@ async fn reserved_transfer_capacity_survives_unrelated_uploads_and_its_own_conve
 	let (chunk_status, chunk_result) = peer_request(&c.b, &c.a, "chunk", chunk).await;
 	let (commit_status, committed) = peer_request(&c.b, &c.a, "commit", identity).await;
 	c.close().await;
-	assert_eq!(
-		upload_status, 409,
-		"unrelated upload consumed reserved capacity: {upload}"
-	);
-	assert_eq!(upload["error"]["code"], "STORAGE_QUOTA");
 	assert_eq!(
 		chunk_status, 200,
 		"reserved chunk must be admitted: {chunk_result}"

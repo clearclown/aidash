@@ -6,7 +6,7 @@ import {
   tenantSubject,
 } from "./registry-fixture";
 
-const workspace = "019c0000-0000-7000-8000-000000000001";
+const thread = "019c0000-0000-7000-8000-000000000001";
 const participant = "019c0000-0000-7000-8000-000000000002";
 const task = "019c0000-0000-7000-8000-000000000003";
 const source = "019c0000-0000-7000-8000-000000000004";
@@ -59,7 +59,7 @@ async function fixture(
   const bank = {
     home: "aidash://test",
     tenant: "acme",
-    workspace,
+    thread,
     participant,
   };
   const state = {
@@ -70,9 +70,9 @@ async function fixture(
       protocol_version: "0.1",
       key: null,
     },
-    workspaces: [
+    threads: [
       {
-        id: workspace,
+        id: thread,
         title: "Memory fixture",
         goal: "Current evidence",
         state: {},
@@ -83,7 +83,7 @@ async function fixture(
     tasks: [
       {
         id: task,
-        workspace_id: workspace,
+        thread_id: thread,
         title: "Assigned task",
         description: "Use current memory",
         status: "OPEN",
@@ -121,6 +121,14 @@ async function fixture(
     runs: [],
     artifacts: [],
     conversations: [],
+    next_cursors: {
+      threads: null,
+      tasks: null,
+      runs: null,
+      artifacts: null,
+      human_requests: null,
+      conversations: null,
+    },
     human_requests: [],
     installations: [],
   };
@@ -208,83 +216,86 @@ async function fixture(
     }
     if (path.endsWith("/memory/units/query"))
       return route.fulfill({
-        json: paged
-          ? [
-              ...(visual
-                ? [
-                    {
-                      id: "019c0000-0000-7000-8000-000000000005",
-                      bank,
-                      revision: 1,
-                      content: {
-                        text: "The team prefers PostgreSQL for durable memory.",
-                        kind: "experience",
-                        learning: "preference",
-                        verification: "unverified",
-                        occurred: null,
-                        entities: [],
-                        evidence: [],
-                        links: [],
+        json: {
+          units: paged
+            ? [
+                ...(visual
+                  ? [
+                      {
+                        id: "019c0000-0000-7000-8000-000000000005",
+                        bank,
+                        revision: 1,
+                        content: {
+                          text: "The team prefers PostgreSQL for durable memory.",
+                          kind: "experience",
+                          learning: "preference",
+                          verification: "unverified",
+                          occurred: null,
+                          entities: [],
+                          evidence: [],
+                          links: [],
+                        },
+                        learned_at: "2026-10-06T00:00:00Z",
+                        updated_at: "2026-10-06T00:00:00Z",
+                        deleted: false,
+                        stale: false,
                       },
-                      learned_at: "2026-10-06T00:00:00Z",
-                      updated_at: "2026-10-06T00:00:00Z",
-                      deleted: false,
-                      stale: false,
-                    },
-                  ]
-                : []),
-              {
-                id: source,
-                bank,
-                revision: 40,
-                content: {
-                  text: "A history-bearing memory unit",
-                  kind: "world",
-                  learning: "fact",
-                  verification: "unverified",
-                  occurred: visual
-                    ? {
-                        start: "2026-10-05T08:00:00Z",
-                        end: "2026-10-05T09:00:00Z",
-                      }
-                    : null,
-                  entities: visual
-                    ? [
-                        {
-                          name: "PostgreSQL",
-                          category: "Database",
-                          aliases: ["Postgres", "ポストグレス"],
-                        },
-                      ]
-                    : [],
-                  evidence: visual
-                    ? [
-                        {
-                          kind: "unit",
-                          bank,
-                          id: "019c0000-0000-7000-8000-000000000005",
-                          revision: 1,
-                        },
-                      ]
-                    : [],
-                  links: visual
-                    ? [
-                        {
-                          kind: "causes",
-                          target: "019c0000-0000-7000-8000-000000000005",
-                          revision: 1,
-                          weight: 0.8,
-                        },
-                      ]
-                    : [],
+                    ]
+                  : []),
+                {
+                  id: source,
+                  bank,
+                  revision: 40,
+                  content: {
+                    text: "A history-bearing memory unit",
+                    kind: "world",
+                    learning: "fact",
+                    verification: "unverified",
+                    occurred: visual
+                      ? {
+                          start: "2026-10-05T08:00:00Z",
+                          end: "2026-10-05T09:00:00Z",
+                        }
+                      : null,
+                    entities: visual
+                      ? [
+                          {
+                            name: "PostgreSQL",
+                            category: "Database",
+                            aliases: ["Postgres", "ポストグレス"],
+                          },
+                        ]
+                      : [],
+                    evidence: visual
+                      ? [
+                          {
+                            kind: "unit",
+                            bank,
+                            id: "019c0000-0000-7000-8000-000000000005",
+                            revision: 1,
+                          },
+                        ]
+                      : [],
+                    links: visual
+                      ? [
+                          {
+                            kind: "causes",
+                            target: "019c0000-0000-7000-8000-000000000005",
+                            revision: 1,
+                            weight: 0.8,
+                          },
+                        ]
+                      : [],
+                  },
+                  learned_at: "2026-10-06T00:00:00Z",
+                  updated_at: "2026-10-06T00:00:00Z",
+                  deleted: false,
+                  stale: false,
                 },
-                learned_at: "2026-10-06T00:00:00Z",
-                updated_at: "2026-10-06T00:00:00Z",
-                deleted: false,
-                stale: false,
-              },
-            ]
-          : [],
+              ]
+            : [],
+          unconfirmed: [],
+        },
       });
     if (path.endsWith("/memory/units/mutate")) {
       writes.push({ url: path, body });
@@ -415,6 +426,8 @@ async function fixture(
         });
       }
     }
+    if (path.endsWith("/semantic/entries"))
+      return route.fulfill({ json: { entries: [], unconfirmed: [] } });
     return route.fulfill({ json: [] });
   });
   await page.goto("/semantic");
@@ -678,7 +691,7 @@ for (const locale of ["en-US", "ja-JP"] as const) {
         kind: "unit",
         id: source,
         revision: 4,
-        bank: { home: "aidash://test", tenant: "acme", workspace, participant },
+        bank: { home: "aidash://test", tenant: "acme", thread, participant },
       },
     ]);
     expect(saved.verification).toBe("unverified");

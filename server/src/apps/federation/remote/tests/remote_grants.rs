@@ -1,5 +1,5 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "../../../execution/tests/support/legacy.rs"]
+#[path = "../../../execution/tests/support/fixtures.rs"]
 mod common;
 use aidash_server::federation::Federation;
 use common::*;
@@ -66,6 +66,35 @@ async fn grant_request_from(
 		serde_json::from_slice(response.body()).unwrap_or(Value::Null),
 	)
 }
+async fn open_home(home: &Federation) -> (Federation, common::TestApplication) {
+	let mut fresh = home.clone();
+	fresh.store = aidash_server::store::Store::from_pool(
+		home.store
+			.pool
+			.options()
+			.clone()
+			.connect_with(home.store.pool.connect_options().as_ref().clone())
+			.await
+			.unwrap(),
+		home.config.deployment.clone(),
+	)
+	.await
+	.unwrap();
+	common::peering::carry_over(&mut fresh, home);
+	let app = common::application(fresh.clone()).await;
+	(fresh, app)
+}
+
+/// A receiver-only change does not update the Home's grant revision.
+async fn verify_uncached(home: &Federation, from: &Federation, grant: Uuid) -> (u16, Value) {
+	let (fresh, app) = open_home(home).await;
+	let result = verify(&app, (&fresh, from), grant).await;
+	drop(app);
+	fresh.store.pool.close().await;
+	fresh.store.control_pool.close().await;
+	result
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revocation(
@@ -91,10 +120,9 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	policy["subjects"][&executor] =
 		json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 	assert_eq!(
-		request(
+		common::post(
 			&aa,
 			&a.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":1,"bundle":policy})
 		)
@@ -110,49 +138,34 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	let input = json!({"id":id,"node_id":default_node(&b.store,"acme").await,"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300});
 	assert_eq!(
 		// A Deployment Administrator holds no authority over a Tenant's Tasks (#484).
-		request(&aa, &a.config.api_token, "POST", &path, input.clone())
+		common::post(&aa, &a.config.api_token, &path, input.clone())
 			.await
 			.0,
 		403
 	);
-	let (status, prepared) = request(&aa, &token, "POST", &path, input.clone()).await;
+	let (status, prepared) = common::post(&aa, &token, &path, input.clone()).await;
 	assert_eq!(status, 200, "{prepared}");
 	assert_eq!(
-		request(&aa, &token, "POST", &path, input.clone()).await,
+		common::post(&aa, &token, &path, input.clone()).await,
 		(200, prepared.clone()),
 		"retry must preserve id and expiry"
 	);
 	assert_eq!(verify(&aa, (&a, &b), id).await, (200, json!(true)));
 	// A newly constructed store/router must use the persisted grant, not memory.
-	let mut fresh = a.clone();
-	fresh.store = aidash_server::store::Store::from_pool(
-		a.store
-			.pool
-			.options()
-			.clone()
-			.connect_with(a.store.pool.connect_options().as_ref().clone())
-			.await
-			.unwrap(),
-		a.config.deployment.clone(),
-	)
-	.await
-	.unwrap();
-	common::peering::carry_over(&mut fresh, &a);
-	// Act: rebuild the application after replacing the durable store connection.
-	let fresh_app = common::application(fresh.clone()).await;
+	let (fresh, fresh_app) = open_home(&a).await;
 	assert_eq!(verify(&fresh_app, (&a, &b), id).await.0, 200);
 	let mut different = input.clone();
 	different["agent"]["id"] = json!("nonexistent");
-	assert_ne!(request(&aa, &token, "POST", &path, different).await.0, 200);
-	// Workspace data is filtered before delivery and durable dependencies survive
+	assert_ne!(common::post(&aa, &token, &path, different).await.0, 200);
+	// Thread data is filtered before delivery and durable dependencies survive
 	// a fresh source connection. Revocation of an already observed sibling must
 	// deny the whole grant, even though its execution task is still readable.
-	let workspace: Uuid = {
+	let thread: Uuid = {
 		let query_bind_1 = task;
 		sqlx::query_scalar(
 			&reinhardt::query::Query::select()
 				.expr(reinhardt::query::SimpleExpr::from(
-					reinhardt::query::Expr::col(reinhardt::query::Alias::new("workspace_id")),
+					reinhardt::query::Expr::col(reinhardt::query::Alias::new("thread_id")),
 				))
 				.from(reinhardt::query::Alias::new("tasks"))
 				.and_where(SimpleExpr::CustomWithExpr(
@@ -165,11 +178,10 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 		.await
 	}
 	.unwrap();
-	let (status, sibling) = request(
+	let (status, sibling) = common::post(
 		&aa,
 		&token,
-		"POST",
-		&format!("/api/workspaces/{workspace}/tasks"),
+		&format!("/api/threads/{thread}/tasks"),
 		json!({"title":"Sibling secret","description":"Scoped snapshot fixture"}),
 	)
 	.await;
@@ -178,10 +190,9 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	let mut hidden = policy.clone();
 	hidden["policies"].as_array_mut().unwrap().push(json!({"id":"hide-sibling","effect":"deny","subjects":{"ids":[executor]},"actions":["task.read"],"resources":{"kinds":["task"],"ids":[sibling_id]}}));
 	assert_eq!(
-		request(
+		common::post(
 			&aa,
 			&a.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":2,"bundle":hidden})
 		)
@@ -220,10 +231,9 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 		"filtered data must not become a read dependency"
 	);
 	assert_eq!(
-		request(
+		common::post(
 			&aa,
 			&a.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":3,"bundle":policy})
 		)
@@ -258,10 +268,9 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	.unwrap();
 	assert_eq!(tracked, 1, "record reads before releasing the response");
 	assert_eq!(
-		request(
+		common::post(
 			&aa,
 			&a.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":4,"bundle":hidden})
 		)
@@ -279,10 +288,9 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 		403
 	);
 	assert_eq!(
-		request(
+		common::post(
 			&aa,
 			&a.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":5,"bundle":policy})
 		)
@@ -326,7 +334,7 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 		.await
 	}
 	.unwrap();
-	assert_eq!(verify(&fresh_app, (&a, &b), id).await.0, 403);
+	assert_eq!(verify_uncached(&a, &b, id).await.0, 403);
 	{
 		let query_bind_1 = metadata;
 		sqlx::query(
@@ -346,14 +354,13 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 		.await
 	}
 	.unwrap();
-	assert_eq!(verify(&fresh_app, (&a, &b), id).await.0, 200);
+	assert_eq!(verify_uncached(&a, &b, id).await.0, 200);
 	let mut denied = policy.clone();
-	denied["policies"].as_array_mut().unwrap().push(json!({"id":"deny-remote-model","effect":"deny","subjects":{"ids":[executor]},"actions":["model.infer"],"resources":{"kinds":["model"]},"condition":{"op":"eq","left":{"source":"resource","path":"/config/provider"},"right":{"source":"literal","value":"openrouter"}}}));
+	denied["policies"].as_array_mut().unwrap().push(json!({"id":"deny-remote-model","effect":"deny","subjects":{"ids":[executor]},"actions":["model.infer"],"resources":{"kinds":["model"]},"condition":{"op":"eq","left":{"source":"resource","path":"/config/provider"},"right":{"source":"literal","value":"openai_compatible"}}}));
 	assert_eq!(
-		request(
+		common::post(
 			&aa,
 			&a.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":6,"bundle":denied})
 		)
@@ -362,12 +369,11 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 		200
 	);
 	assert_eq!(verify(&fresh_app, (&a, &b), id).await.0, 403);
-	assert_eq!(request(&aa,&token,"POST",&path,json!({"id":Uuid::new_v4(),"node_id":default_node(&b.store,"acme").await,"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300})).await.0,403);
+	assert_eq!(common::post(&aa, &token, &path, json!({"id":Uuid::new_v4(),"node_id":default_node(&b.store,"acme").await,"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300})).await.0,403);
 	assert_eq!(
-		request(
+		common::post(
 			&aa,
 			&a.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":7,"bundle":policy})
 		)
@@ -379,10 +385,9 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	let mut denied_read = policy.clone();
 	denied_read["policies"].as_array_mut().unwrap().push(json!({"id":"hide-task","effect":"deny","subjects":{"ids":["alice"]},"actions":["task.read"],"resources":{"kinds":["task"],"ids":[task.to_string()]}}));
 	assert_eq!(
-		request(
+		common::post(
 			&aa,
 			&a.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":8,"bundle":denied_read})
 		)
@@ -397,10 +402,9 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 		"grant audit events must respect task visibility"
 	);
 	assert_eq!(
-		request(
+		common::post(
 			&aa,
 			&a.config.api_token,
-			"POST",
 			"/api/authorization/acme",
 			json!({"expected_revision":9,"bundle":policy})
 		)
@@ -447,22 +451,19 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	);
 	common::set_node_enabled((&a, &aa, "acme"), (&b, "acme"), true, 2).await;
 	let revoke = format!("{path}/{id}/revoke");
-	let (status, revoked) = request(&aa, &token, "POST", &revoke, json!({})).await;
+	let (status, revoked) = common::post(&aa, &token, &revoke, json!({})).await;
 	assert_eq!(status, 200);
 	assert_eq!(revoked["revoked"], true);
 	assert_eq!(
-		request(&aa, &token, "POST", &revoke, json!({})).await,
+		common::post(&aa, &token, &revoke, json!({})).await,
 		(200, revoked)
 	);
 	assert_eq!(verify(&fresh_app, (&a, &b), id).await.0, 403);
-	assert_eq!(
-		request(&aa, &token, "POST", &path, input.clone()).await.0,
-		409
-	);
+	assert_eq!(common::post(&aa, &token, &path, input.clone()).await.0, 409);
 	let expiry = Uuid::new_v4();
 	let mut next = input.clone();
 	next["id"] = json!(expiry);
-	assert_eq!(request(&aa, &token, "POST", &path, next).await.0, 200);
+	assert_eq!(common::post(&aa, &token, &path, next).await.0, 200);
 	{
 		let query_bind_1 = expiry;
 		sqlx::query(
@@ -492,7 +493,7 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	let current = Uuid::new_v4();
 	let mut next = input.clone();
 	next["id"] = json!(current);
-	assert_eq!(request(&aa, &token, "POST", &path, next).await.0, 200);
+	assert_eq!(common::post(&aa, &token, &path, next).await.0, 200);
 	{
 		let query_bind_1 = task;
 		sqlx::query(
@@ -538,7 +539,7 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	let mut same = input.clone();
 	same["id"] = json!(current);
 	assert_eq!(
-		request(&aa, replacement_token, "POST", &path, same).await.0,
+		common::post(&aa, replacement_token, &path, same).await.0,
 		409,
 		"a replacement credential cannot take over an existing grant"
 	);
@@ -577,7 +578,7 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	let mut next = input.clone();
 	next["id"] = json!(replacement_id);
 	assert_eq!(
-		request(&aa, replacement_token, "POST", &path, next).await.0,
+		common::post(&aa, replacement_token, &path, next).await.0,
 		200
 	);
 	assert_eq!(verify(&fresh_app, (&a, &b), replacement_id).await.0, 200);
@@ -588,7 +589,7 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	] {
 		assert_eq!(common::set_peer_mapping(&b, "acme", "alice", json!({"node":default_node(&b.store,"acme").await.node,"source_node":default_node(&a.store,"acme").await,"source_subject":"alice","credential_id":credential,"expected_revision":revision,"enabled":true})).await.0,200);
 		assert_eq!(
-			verify(&fresh_app, (&a, &b), replacement_id).await.0,
+			verify_uncached(&a, &b, replacement_id).await.0,
 			expected,
 			"receiver credential rebinding must invalidate the prepared authority"
 		);
@@ -608,7 +609,7 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 			.0,
 		200
 	);
-	assert_ne!(verify(&fresh_app, (&a, &b), replacement_id).await.0, 200);
+	assert_ne!(verify_uncached(&a, &b, replacement_id).await.0, 200);
 	let count: i64 = sqlx::query_scalar(
 		&reinhardt::query::Query::select()
 			.expr(reinhardt::query::Expr::cust("COUNT(*)"))
@@ -623,7 +624,7 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 		let count: i64 = sqlx::query_scalar(
 			&reinhardt::query::Query::select()
 				.expr(reinhardt::query::Expr::cust("COUNT(*)"))
-				.from(reinhardt::query::Alias::new("runs"))
+				.from(reinhardt::query::Alias::new("task_executions"))
 				.to_string(reinhardt::query::PostgresQueryBuilder),
 		)
 		.fetch_one(f.store.pool.fixture_driver())

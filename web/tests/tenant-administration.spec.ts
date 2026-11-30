@@ -1,19 +1,23 @@
 import { expect, test } from "@playwright/test";
 import { installBearerDashboard } from "./auth-fixture";
 import { setup } from "./collaboration-fixture";
-import { builtInApprovalDecider, defaultNode } from "./registry-fixture";
+import {
+  builtInApprovalDecider,
+  defaultNode,
+  emptyOrgChart,
+} from "./registry-fixture";
 
 const access = { kind: "subject", tenant: "alpha", subject: "alice" };
 // A `policy.read` holder's Trust page also loads the Data Protection Level.
 const dataProtectionPolicy = {
-  level: "standard",
-  model_call_zdr: true,
-  plan_connection_exempt: true,
+  level: "no_training",
+  forbid_plan_connections: false,
+  forbid_keyless_endpoints: false,
 };
 const dataProtection = {
   policy: dataProtectionPolicy,
   effective: dataProtectionPolicy,
-  deployment_floor: "standard",
+  deployment_floor: "no_restriction",
 };
 const dataProtectionImpact = {
   effective: dataProtectionPolicy,
@@ -69,12 +73,20 @@ test("a Tenant Administrator is not offered controls the server marks as its own
             key: null,
           },
           registry: [],
-          workspaces: [],
+          threads: [],
           tasks: [],
           artifacts: [],
           events: [],
           runs: [],
           conversations: [],
+          next_cursors: {
+            threads: null,
+            tasks: null,
+            runs: null,
+            artifacts: null,
+            human_requests: null,
+            conversations: null,
+          },
           human_requests: [],
           installations: [],
         },
@@ -87,7 +99,7 @@ test("a Tenant Administrator is not offered controls the server marks as its own
           tenant: "alpha",
           actions: [
             "registration.read",
-            "registration.approve",
+            "invitation.create",
             "registration.reject",
             "mapping.read",
             "mapping.disable",
@@ -96,6 +108,20 @@ test("a Tenant Administrator is not offered controls the server marks as its own
           assignable_groups: ["members"],
           policy_revision: 3,
         },
+      });
+    if (path === "/api/tenants/alpha/invitation-approvals")
+      return route.fulfill({
+        json: [
+          {
+            id: "join-1",
+            identity: {
+              display_name: "Guest One",
+              verified_email: "guest@example.com",
+            },
+            subject: "guest-1",
+            occurred_at: "2026-11-11T00:00:00Z",
+          },
+        ],
       });
     if (path === "/api/tenants/alpha/registrations")
       return route.fulfill({ json: [] });
@@ -119,6 +145,8 @@ test("a Tenant Administrator is not offered controls the server marks as its own
           mapping("carol-mapping", "identity-carol", "carol"),
         ],
       });
+    if (path === "/api/tenants/alpha/org-chart")
+      return route.fulfill({ json: emptyOrgChart });
     return route.fulfill({ json: [] });
   });
   // `/authorization` would reach Vite's `/auth` proxy instead of the dashboard.
@@ -142,6 +170,18 @@ test("a Tenant Administrator is not offered controls the server marks as its own
     await expect(disable(own)).toHaveCount(0);
     await expect(row(own).getByRole("checkbox")).toHaveCount(0);
   }
+  await expect(
+    page.getByRole("checkbox", { name: "Join directly" }),
+  ).toBeDisabled();
+  await expect(
+    page.getByRole("checkbox", { name: "Join directly" }),
+  ).not.toBeChecked();
+  await page
+    .getByRole("button", { name: "Notifications", exact: true })
+    .click();
+  await expect(
+    page.getByText("Guest One joined through an invitation"),
+  ).toBeVisible();
 });
 
 test("an approval submits only the proposed groups that are still assignable", async ({
@@ -172,12 +212,20 @@ test("an approval submits only the proposed groups that are still assignable", a
             key: null,
           },
           registry: [],
-          workspaces: [],
+          threads: [],
           tasks: [],
           artifacts: [],
           events: [],
           runs: [],
           conversations: [],
+          next_cursors: {
+            threads: null,
+            tasks: null,
+            runs: null,
+            artifacts: null,
+            human_requests: null,
+            conversations: null,
+          },
           human_requests: [],
           installations: [],
         },
@@ -213,6 +261,8 @@ test("an approval submits only the proposed groups that are still assignable", a
       approvals.push(request.postDataJSON());
       return route.fulfill({ json: {} });
     }
+    if (path === "/api/tenants/alpha/org-chart")
+      return route.fulfill({ json: emptyOrgChart });
     return route.fulfill({ json: [] });
   });
   await page.goto("/trust?view=authorization");
@@ -278,12 +328,20 @@ test("a Deployment Administrator invites a Tenant's first administrator and appr
             key: null,
           },
           registry: [],
-          workspaces: [],
+          threads: [],
           tasks: [],
           artifacts: [],
           events: [],
           runs: [],
           conversations: [],
+          next_cursors: {
+            threads: null,
+            tasks: null,
+            runs: null,
+            artifacts: null,
+            human_requests: null,
+            conversations: null,
+          },
           human_requests: [],
           installations: [],
         },
@@ -359,6 +417,9 @@ test("a Deployment Administrator invites a Tenant's first administrator and appr
   await open.locator('input[name="tenant"]').fill("beta");
   await open.getByRole("button", { name: "Open", exact: true }).click();
   await expect(page.getByRole("checkbox", { name: "members" })).toBeChecked();
+  await expect(
+    page.getByRole("checkbox", { name: "Join directly" }),
+  ).toBeChecked();
   await expect(page.getByRole("checkbox", { name: "auditors" })).toHaveCount(0);
   await page.getByRole("checkbox", { name: "administrators" }).check();
   await page.getByRole("checkbox", { name: "members" }).uncheck();
@@ -369,7 +430,11 @@ test("a Deployment Administrator invites a Tenant's first administrator and appr
     page.getByText("http://127.0.0.1/invitations/beta#erin-secret"),
   ).toBeVisible();
   expect(issued).toEqual([
-    { groups: ["administrators"], expires_in_seconds: 604_800 },
+    {
+      groups: ["administrators"],
+      expires_in_seconds: 604_800,
+      join_directly: true,
+    },
   ]);
 });
 
@@ -402,12 +467,20 @@ test("deleting the Tenant needs its name typed, and leaving asks to confirm", as
             key: null,
           },
           registry: [],
-          workspaces: [],
+          threads: [],
           tasks: [],
           artifacts: [],
           events: [],
           runs: [],
           conversations: [],
+          next_cursors: {
+            threads: null,
+            tasks: null,
+            runs: null,
+            artifacts: null,
+            human_requests: null,
+            conversations: null,
+          },
           human_requests: [],
           installations: [],
         },
@@ -445,6 +518,8 @@ test("deleting the Tenant needs its name typed, and leaving asks to confirm", as
         },
       });
     }
+    if (path === "/api/tenants/alpha/org-chart")
+      return route.fulfill({ json: emptyOrgChart });
     return route.fulfill({ json: [] });
   });
   await page.goto("/trust?view=authorization");
@@ -520,12 +595,20 @@ test("a Deployment Administrator restores what the server marks restorable and l
             key: null,
           },
           registry: [],
-          workspaces: [],
+          threads: [],
           tasks: [],
           artifacts: [],
           events: [],
           runs: [],
           conversations: [],
+          next_cursors: {
+            threads: null,
+            tasks: null,
+            runs: null,
+            artifacts: null,
+            human_requests: null,
+            conversations: null,
+          },
           human_requests: [],
           installations: [],
         },
@@ -610,12 +693,20 @@ test("a member issues its own API token, and a policy reader simulates without r
             key: null,
           },
           registry: [],
-          workspaces: [],
+          threads: [],
           tasks: [],
           artifacts: [],
           events: [],
           runs: [],
           conversations: [],
+          next_cursors: {
+            threads: null,
+            tasks: null,
+            runs: null,
+            artifacts: null,
+            human_requests: null,
+            conversations: null,
+          },
           human_requests: [],
           installations: [],
         },
@@ -671,6 +762,8 @@ test("a member issues its own API token, and a policy reader simulates without r
       expect(url.searchParams.get("mine")).toBe("true");
       return route.fulfill({ json: [] });
     }
+    if (path === "/api/tenants/alpha/org-chart")
+      return route.fulfill({ json: emptyOrgChart });
     return route.fulfill({ json: [] });
   });
   await page.goto("/trust?view=authorization");
@@ -724,12 +817,20 @@ test("a policy reader allowed to issue credentials but not to list them can stil
             key: null,
           },
           registry: [],
-          workspaces: [],
+          threads: [],
           tasks: [],
           artifacts: [],
           events: [],
           runs: [],
           conversations: [],
+          next_cursors: {
+            threads: null,
+            tasks: null,
+            runs: null,
+            artifacts: null,
+            human_requests: null,
+            conversations: null,
+          },
           human_requests: [],
           installations: [],
         },
@@ -770,6 +871,8 @@ test("a policy reader allowed to issue credentials but not to list them can stil
       if (url.searchParams.get("mine") !== "true") listed.push(url.search);
       return route.fulfill({ json: [] });
     }
+    if (path === "/api/tenants/alpha/org-chart")
+      return route.fulfill({ json: emptyOrgChart });
     return route.fulfill({ json: [] });
   });
   await page.goto("/trust?view=authorization");
@@ -811,12 +914,20 @@ test("Tenant Secrets clear values after writing and edit hosts without returning
             key: null,
           },
           registry: [],
-          workspaces: [],
+          threads: [],
           tasks: [],
           artifacts: [],
           events: [],
           runs: [],
           conversations: [],
+          next_cursors: {
+            threads: null,
+            tasks: null,
+            runs: null,
+            artifacts: null,
+            human_requests: null,
+            conversations: null,
+          },
           human_requests: [],
           installations: [],
         },
@@ -854,6 +965,8 @@ test("Tenant Secrets clear values after writing and edit hosts without returning
             ];
       return route.fulfill({ json: items[0] ?? {} });
     }
+    if (path === "/api/tenants/alpha/org-chart")
+      return route.fulfill({ json: emptyOrgChart });
     return route.fulfill({ json: [] });
   });
   await page.goto("/trust?view=authorization");

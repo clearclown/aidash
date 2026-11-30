@@ -3,6 +3,7 @@ use crate::Result;
 use aidash_domain::{
 	HumanRequest, RunMetadata, Task,
 	agent_plugin::PluginTools,
+	federation::tool_lists::{OwnedRemoteToolLists, ToolList},
 	policy::Resource,
 	registry::{EntityRef, Entry, bindings::BindingSnapshot},
 };
@@ -18,6 +19,10 @@ pub trait AgentToolRepository: Send + Sync {
 	/// The plugin tools the Run pinned at its first step; `None` before it pinned any.
 	fn plugin_tools(&self) -> Option<&PluginTools>;
 	async fn lease(&self) -> Result<Box<dyn AgentToolScope + '_>>;
+	/// Whether the Home records `task` as an output of the Remote Grant that
+	/// started this Run (#654): a Task the Run created there, which it may hand
+	/// on. Asked only for a Run started by a Remote Grant, outside any lease.
+	async fn grant_output(&self, task: Uuid) -> Result<bool>;
 }
 #[async_trait]
 pub trait AgentToolScope: Send {
@@ -27,6 +32,14 @@ pub trait AgentToolScope: Send {
 	async fn suspend(&mut self) -> Result<()>;
 	/// Replace the retained authority without releasing this scope's lease.
 	async fn replace_remote_authority(&mut self) -> Result<bool>;
+	/// The Federation tool lists of a remote Run, from the Home's Request that the last
+	/// [`Self::replace_remote_authority`] read from its fresh description (no further network
+	/// call) and the receiving Node's own Node Registration of the Home. `None` when the Home
+	/// shares the receiver's Tenant, so the lists do not apply.
+	async fn remote_tool_lists(&mut self) -> Result<Option<OwnedRemoteToolLists>>;
+	/// The receiving Node's Federation Tool Block for the Home of a remote Run, read from its
+	/// own Node Registration alone. `None` when it registers no such Node.
+	async fn remote_tool_block(&mut self) -> Result<Option<ToolList>>;
 	fn context(&self) -> &Value;
 	fn subjects(&self) -> &[String];
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource;
@@ -36,7 +49,9 @@ pub trait AgentToolScope: Send {
 	/// Whether the policy explicitly denies `action` on `resource` for any
 	/// subject of the current authority. A missing allow is not a denial.
 	async fn explicitly_denied(&mut self, resource: &Resource, action: &str) -> Result<bool>;
-	async fn task_read(&mut self, task: Uuid) -> Result<Task>;
+	/// A Task named by a delegation may explain a refused read when that Run created it.
+	async fn task_read(&mut self, task: Uuid, delegating_run: Option<&RunMetadata>)
+	-> Result<Task>;
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource>;
 	async fn artifact_creation_resource(&mut self, task: Uuid, creator: &str) -> Result<Resource>;
 	async fn memory_resource(&mut self, run: &RunMetadata) -> Result<Resource>;

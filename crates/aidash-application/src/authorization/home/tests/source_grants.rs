@@ -15,11 +15,12 @@ struct SourceRepository {
 	subjects: Vec<String>,
 	bundle: PolicyBundle,
 	current: Option<Grant>,
+	cache: Arc<use_case::GrantPeerCache>,
 	live: bool,
 	races: Arc<AtomicUsize>,
 	saved_unauthorized: bool,
 	hidden_reads: bool,
-	subnode_workspace: bool,
+	subnode_thread: bool,
 }
 struct SourceSession {
 	repository: Repository,
@@ -30,7 +31,7 @@ struct SourceSession {
 	live: bool,
 	races: Arc<AtomicUsize>,
 	hidden_reads: bool,
-	subnode_workspace: bool,
+	subnode_thread: bool,
 }
 impl Drop for SourceSession {
 	fn drop(&mut self) {
@@ -41,6 +42,7 @@ impl SourceRepository {
 	fn new() -> Self {
 		let executor = aidash_domain::agent_subject(&receiver(), "agent", "1.0.0");
 		let mut current = grant(false);
+		current.node_id = receiver();
 		current.subject_chain.push(executor.clone());
 		Self {
 			repository: Repository::default(),
@@ -51,11 +53,12 @@ impl SourceRepository {
 			)
 			.unwrap(),
 			current: Some(current),
+			cache: Default::default(),
 			live: true,
 			races: Arc::new(AtomicUsize::new(0)),
 			saved_unauthorized: false,
 			hidden_reads: false,
-			subnode_workspace: false,
+			subnode_thread: false,
 		}
 	}
 	fn scope(&self) -> SourceSession {
@@ -69,13 +72,24 @@ impl SourceRepository {
 			live: self.live,
 			races: self.races.clone(),
 			hidden_reads: self.hidden_reads,
-			subnode_workspace: self.subnode_workspace,
+			subnode_thread: self.subnode_thread,
 		}
 	}
 }
 #[async_trait]
 impl GrantRepository for SourceRepository {
 	type Scope = SourceSession;
+	fn peer_cache(&self) -> Arc<use_case::GrantPeerCache> {
+		self.cache.clone()
+	}
+	async fn check_dependency(
+		&self,
+		_: &aidash_domain::federation::route::Route,
+		_: &aidash_domain::federation::dependencies::Input,
+		_: std::time::Duration,
+	) -> crate::ports::federation::dependencies::Check {
+		panic!("no dependency edges in this fixture")
+	}
 	fn source_node_id(&self) -> &str {
 		"aidash://home"
 	}
@@ -122,6 +136,9 @@ impl HomeScope for SourceSession {
 	) -> Result<Vec<aidash_domain::HumanRequest>> {
 		Ok(vec![])
 	}
+	async fn close_human_requests(&mut self, _: Uuid, _: Uuid) -> Result<()> {
+		Ok(())
+	}
 	async fn answer_human(
 		&mut self,
 		_: Uuid,
@@ -147,15 +164,23 @@ impl HomeScope for SourceSession {
 		self.repository.call("task.read");
 		Ok(self.task.clone())
 	}
-	async fn control_task(&mut self, _: Uuid) -> Result<Option<Task>> {
+	async fn control_task(&mut self, _: Uuid, _: bool) -> Result<Option<Task>> {
 		self.repository.call("task.control_projection");
-		Ok(Some(task()))
+		let mut task = self.task.clone();
+		if self
+			.races
+			.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+			.is_ok()
+		{
+			task.revision += 1;
+		}
+		Ok(Some(task))
 	}
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource> {
 		Ok(self.resource("task", task.id, json!({})))
 	}
-	async fn workspace(&mut self, id: Uuid) -> Result<Resource> {
-		Ok(self.resource("workspace", id, json!({})))
+	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
+		Ok(self.resource("thread", id, json!({})))
 	}
 	async fn require(&mut self, _: &Resource, action: &str) -> Result<()> {
 		self.repository.call(action);
@@ -186,6 +211,7 @@ impl HomeScope for SourceSession {
 			task_id: task().id,
 			task_revision: 7,
 			initial_task: if changed { json!({}) } else { json!(task()) },
+			activated: true,
 		}))
 	}
 	async fn grants(&mut self, _: Uuid) -> Result<Vec<Grant>> {
@@ -197,6 +223,9 @@ impl HomeScope for SourceSession {
 				g
 			})
 			.collect())
+	}
+	async fn holder_grants(&mut self, _: Uuid) -> Result<Vec<Grant>> {
+		Ok(vec![])
 	}
 	async fn delegation_grants(&mut self, _: &Task, _: &str) -> Result<Vec<Grant>> {
 		Ok(vec![grant(false)])
@@ -305,8 +334,8 @@ impl SourceAuthorityScope for SourceSession {
 	async fn generation_home(&mut self, _: &Task, _: &str, _: Option<&Value>) -> Result<()> {
 		Ok(())
 	}
-	async fn source_workspace(&mut self, id: Uuid) -> Result<Resource> {
-		HomeScope::workspace(self, id).await
+	async fn source_thread(&mut self, id: Uuid) -> Result<Resource> {
+		HomeScope::thread(self, id).await
 	}
 	async fn source_task_resource(&mut self, task: &Task) -> Result<Resource> {
 		HomeScope::task_resource(self, task).await
@@ -326,6 +355,12 @@ impl SourcePeerScope for SourceSession {
 }
 #[async_trait]
 impl GrantScope for SourceSession {
+	async fn registered_tool_request(
+		&mut self,
+		_: &str,
+	) -> Result<Option<aidash_domain::federation::tool_lists::FederationToolRequest>> {
+		Ok(None)
+	}
 	fn home_address(&self) -> String {
 		aidash_domain::nodes::NodeAddress::derived("aidash://home", "home").to_string()
 	}
@@ -343,12 +378,8 @@ impl GrantScope for SourceSession {
 		self.repository.call("inherit_origin");
 		Ok(())
 	}
-	async fn require_non_subnode_workspace(&mut self, _: Uuid) -> Result<()> {
-		if self.subnode_workspace {
-			Err(Error::Forbidden)
-		} else {
-			Ok(())
-		}
+	async fn is_subnode_thread(&mut self, _: Uuid) -> Result<bool> {
+		Ok(self.subnode_thread)
 	}
 	async fn command_lock(&mut self, _: Uuid) -> Result<()> {
 		self.repository.call("command_lock");
@@ -364,15 +395,11 @@ impl GrantScope for SourceSession {
 	}
 	async fn locked_task(&mut self, _: Uuid) -> Result<Task> {
 		self.repository.call("locked_task");
-		let mut task = self.task.clone();
-		if self
-			.races
-			.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-			.is_ok()
-		{
-			task.revision += 1;
-		}
-		Ok(task)
+		Ok(self.task.clone())
+	}
+	fn set_dependency_checks(&mut self, _: Option<use_case::DependencyChecks>) {}
+	async fn release_probe(self) -> Result<()> {
+		Ok(())
 	}
 	async fn grant_reads_visible(&mut self, _: Uuid) -> Result<bool> {
 		self.repository.call("grant_reads_visible");
@@ -386,7 +413,7 @@ impl GrantScope for SourceSession {
 		_: &Request,
 	) -> Result<Binding> {
 		self.repository.call("semantic_binding");
-		Ok(Binding::Disabled { summarizer: None })
+		Ok(Binding::Disabled {})
 	}
 	async fn insert_grant(&mut self, _: &PrepareInput, _: &Task, _: &Value) -> Result<u64> {
 		panic!("rejected preparation must not persist")
@@ -420,7 +447,7 @@ fn input() -> PrepareInput {
 			version: "1.0.0".into(),
 		},
 		ttl_seconds: 3600,
-		semantic: Request::Disabled { summarizer: None },
+		semantic: Request::Disabled {},
 	}
 }
 #[rstest]
@@ -464,23 +491,26 @@ async fn preparation_inherits_original_authority_before_checking_assignment() {
 async fn subnode_tasks_cannot_prepare_a_remote_grant() {
 	let mut repository = SourceRepository::new();
 	repository.task.status = TaskStatus::Open;
-	repository.subnode_workspace = true;
+	repository.subnode_thread = true;
 	assert!(matches!(
 		use_case::prepare(&repository, task().id, input()).await,
-		Err(Error::Forbidden)
+		Err(Error::RemoteExecutionRefused(
+			aidash_domain::federation::execution::Refusal::SubnodeDelegation
+		))
 	));
 	assert!(!repository.repository.calls().contains(&"source_rpc".into()));
 }
 #[rstest]
 #[tokio::test]
-async fn full_delegation_chain_is_rejected_before_receiver_inspection() {
+async fn a_long_delegation_chain_is_not_refused_for_its_length() {
 	let mut repository = SourceRepository::new();
 	repository.task.status = TaskStatus::Open;
-	repository.subjects = (0..32).map(|n| format!("subject-{n}")).collect();
-	assert!(
-		matches!(use_case::prepare(&repository,task().id,input()).await,Err(Error::Invalid(ref text)) if text=="execution delegation depth exceeds 32")
-	);
-	assert!(!repository.repository.calls().contains(&"source_rpc".into()));
+	repository.subjects = (0..64).map(|n| format!("subject-{n}")).collect();
+	// #1012, ADR 0143: chains are not capped; any refusal comes from authority.
+	assert!(!matches!(
+		use_case::prepare(&repository, task().id, input()).await,
+		Err(Error::Invalid(ref text)) if text.contains("depth")
+	));
 }
 #[rstest]
 #[tokio::test]
@@ -564,13 +594,15 @@ async fn revoked_live_authority_is_not_retried_as_a_revision_race() {
 	assert_eq!(repository.repository.state.lock().unwrap().scopes, 0);
 }
 #[rstest]
+#[case::description(false)]
+#[case::commands(true)]
 #[tokio::test(start_paused = true)]
-async fn read_only_revision_race_is_retried_at_most_three_times() {
+async fn grant_revision_race_is_retried_at_most_three_times(#[case] command: bool) {
 	let repository = SourceRepository::new();
 	repository.races.store(3, Ordering::SeqCst);
 	let start = tokio::time::Instant::now();
 	assert!(matches!(
-		use_case::description(&repository, &receiver(), Uuid::from_u128(4)).await,
+		use_case::description_mode(&repository, &receiver(), Uuid::from_u128(4), command).await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(
@@ -584,34 +616,6 @@ async fn read_only_revision_race_is_retried_at_most_three_times() {
 	);
 	assert_eq!(start.elapsed(), std::time::Duration::from_millis(20));
 	assert_eq!(repository.repository.state.lock().unwrap().scopes, 0);
-}
-#[rstest]
-#[tokio::test]
-async fn command_lock_precedes_grant_and_task_row_locks_without_automatic_retry() {
-	let repository = SourceRepository::new();
-	repository.races.store(1, Ordering::SeqCst);
-	let mut race = false;
-	assert!(matches!(
-		use_case::description_mode(
-			&repository,
-			&receiver(),
-			Uuid::from_u128(4),
-			true,
-			&mut race
-		)
-		.await,
-		Err(Error::Forbidden)
-	));
-	assert!(race);
-	let calls = repository.repository.calls();
-	let journal = calls.iter().position(|c| c == "command_lock").unwrap();
-	let grant = calls.iter().position(|c| c == "current_grant").unwrap();
-	let task = calls.iter().position(|c| c == "locked_task").unwrap();
-	assert!(journal < grant && grant < task);
-	assert_eq!(
-		calls.iter().filter(|c| c.as_str() == "begin_saved").count(),
-		1
-	);
 }
 #[rstest]
 #[tokio::test]
@@ -667,4 +671,24 @@ async fn selection_inspection_checks_assignment_authority_without_creating_a_gra
 			"rollback_with_denial_audit"
 		]
 	);
+}
+
+#[test]
+fn a_receiver_reads_the_request_a_description_carries() {
+	use crate::authorization::peer::tool_request::{authorization_details, requested_tools};
+	use aidash_domain::federation::tool_lists::FederationToolRequest;
+	// Without an entry the lists do not apply (a receiver of the Home's own Tenant).
+	let mut description = description();
+	assert_eq!(requested_tools(&description).unwrap(), None);
+	let request = FederationToolRequest::defaults();
+	description.authorization_details = authorization_details(Some(&request));
+	assert_eq!(requested_tools(&description).unwrap(), Some(request));
+	// Several entries are refused, not read as "no lists".
+	let twice = [
+		description.authorization_details.clone(),
+		description.authorization_details.clone(),
+	]
+	.concat();
+	description.authorization_details = twice;
+	assert!(requested_tools(&description).is_err());
 }

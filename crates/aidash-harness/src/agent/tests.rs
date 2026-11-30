@@ -2,6 +2,7 @@
 use super::*;
 use aidash_application::capabilities::approvals::JudgeRequest;
 use aidash_application::ports::{InferenceProgressSink, ModelProvider};
+use aidash_application::recovery::ExecutionFailure;
 use aidash_domain::capabilities::skills::SkillMetadata;
 use aidash_domain::context::recovery::{Attempt, Outcome, Settlement};
 use aidash_domain::context::sources::{RetrievalKey, RetrievalScope};
@@ -74,9 +75,9 @@ fn fixture_source_plan(resident: bool, registry: bool, direct: bool) -> Vec<Plan
 	}
 	sources.extend([
 		(
-			"workspace",
+			"thread",
 			ContextSourcePhase::SnapshotData,
-			ContextSourceTarget::Pinned("workspace".into()),
+			ContextSourceTarget::Pinned("thread".into()),
 			ContextSourceCache::None,
 		),
 		(
@@ -103,6 +104,7 @@ fn fixture_source_plan(resident: bool, registry: bool, direct: bool) -> Vec<Plan
 #[derive(Clone)]
 struct Backend(Arc<State>);
 struct State {
+	start_memory: Option<Value>,
 	extra_context_sources: Vec<(ContextSourcePhase, String, Value)>,
 	conversation_memory: bool,
 	source_receipts: bool,
@@ -112,7 +114,7 @@ struct State {
 	memory_value: Mutex<Value>,
 	semantic_failure: Mutex<Option<(bool, aidash_domain::semantic::Failure)>>,
 	requests: Mutex<Vec<ModelRequest>>,
-	workspace_events: Mutex<Vec<WorkspaceEvent>>,
+	workspace_events: Mutex<Vec<ThreadEvent>>,
 	/// How many older events the store left out of `workspace_events`.
 	events_dropped: AtomicU64,
 	owned_tasks_pending: AtomicBool,
@@ -144,6 +146,7 @@ struct State {
 	completed_abandoning: Mutex<Vec<Vec<Uuid>>>,
 	/// The Task ids each `home.abandon_unassigned` was given.
 	abandoned: Mutex<Vec<Vec<Uuid>>>,
+	abandon_skipped: Mutex<Vec<Uuid>>,
 	/// Fails the next `home.complete` once, as a commit race would.
 	complete_error: Mutex<Option<Error>>,
 	/// Children that appear after the Run's last look at them: the next
@@ -155,12 +158,21 @@ struct State {
 	journal: Mutex<Vec<(Uuid, aidash_domain::context::HistoryEntry)>>,
 	compaction_attempts: Mutex<Vec<(Attempt, Option<Outcome>)>>,
 	context_policy: Option<aidash_domain::context::policy::ContextPolicy>,
+	/// Fields the thread observation carries beside its ID.
+	fitting_denial: Option<&'static str>,
+	observation_extra: serde_json::Map<String, Value>,
 	/// Ordinary inference requests answered with a provider Context Overflow.
 	overflows: Mutex<u32>,
-	/// Jev answers every retention question with this probability; `None`
-	/// makes compaction unexpected.
-	jev_retention: Option<f64>,
 	summary_text: Mutex<Option<String>>,
+	/// Tool calls and provider activity the summarizer answers with.
+	summary_extras: (Vec<ToolCall>, Vec<Value>),
+	summary_truncations: Mutex<u32>,
+	model_reasoning: bool,
+	/// The agent model's `reasoning_passback`, omitted when `None` (#942).
+	reasoning_passback: Option<bool>,
+	/// Reasoning each ordinary response carries (#942).
+	response_reasoning: Option<aidash_domain::provider::reasoning::Reasoning>,
+	provider_configs: Mutex<Vec<ModelConfig>>,
 	/// The summarizer is approved at reservation but revoked during its call.
 	revoke_summarizer: bool,
 	/// A source an adopted Execution Summary depends on is no longer readable.
@@ -173,9 +185,13 @@ struct State {
 	/// that contain this message.
 	revoked_message: Option<Uuid>,
 	/// The summary reservation holds a charge that a blocked call must release.
-	summary_reservation: bool,
 	/// The summarizer's configured `max_output_tokens`.
 	summarizer_output_tokens: u32,
+	summarizer_provider_limit: Option<u32>,
+	summarizer_window: usize,
+	reservations: Mutex<Vec<(usize, u32)>>,
+	/// Attempt identifiers of summary reservations, one per physical call.
+	summary_reservations: Mutex<Vec<Uuid>>,
 	summary_estimate_diagnostics: Option<Value>,
 	/// Provider scripts consumed one per inference; an empty queue answers at once.
 	scripts: Mutex<VecDeque<Vec<Step>>>,
@@ -197,6 +213,9 @@ struct State {
 	messages: Vec<Message>,
 	/// Tools that replace or extend the builtin fixtures, by alias.
 	custom: BTreeMap<String, Arc<Scripted>>,
+	/// Tools of any other kind, such as one that reads its input as the real
+	/// operation does, by alias. They win over `custom`.
+	tools_by_alias: BTreeMap<String, Arc<dyn ExecutionTool>>,
 	/// Journaled invocations by key: status and result.
 	invocations: Mutex<BTreeMap<String, (String, Option<Value>)>>,
 	invocation_reasons: Mutex<BTreeMap<String, String>>,
@@ -206,7 +225,6 @@ struct State {
 	capture_reconciliation: bool,
 	direct_skills: Vec<DirectSkill>,
 	direct_bodies: BTreeMap<Uuid, String>,
-	projection: ProjectionVersion,
 	harness_contract: aidash_domain::harness_contract::HarnessContract,
 	skill_tool: bool,
 	skill_revision: Mutex<Option<i64>>,
@@ -228,21 +246,6 @@ struct State {
 	/// Serve an `anthropic/` model that declares explicit prompt caching.
 	explicit_cache_model: bool,
 	plan_connection: bool,
-	/// Evidence fragments the Run's evidence store holds.
-	known_evidence: Vec<aidash_domain::research::citations::EvidenceRef>,
-	/// Exact Research payload variants, indexed by their durable digest.
-	research_payloads: BTreeMap<String, Value>,
-	/// The Run's Research evidence was revoked.
-	research_revoked: bool,
-	/// Revoked only once this many revocation checks have answered.
-	research_revoked_after: Option<usize>,
-	research_checks: std::sync::atomic::AtomicUsize,
-	/// Provider results the Research account terms no longer keep.
-	expired_research: aidash_domain::research::expiry::ExpiredResults,
-	expired_research_after: Option<usize>,
-	/// A result the persistence boundary replaces when its account expires.
-	settled_research: Option<Value>,
-	expiry_checks: std::sync::atomic::AtomicUsize,
 	/// Completed artifacts, in completion order.
 	artifacts: Mutex<Vec<Value>>,
 	completion: Option<aidash_domain::completion::CompletionPolicy>,
@@ -279,6 +282,8 @@ struct State {
 	/// A child Task failed and the others are unfinished, so the Run's final
 	/// answer waits for a person to intervene.
 	failed_children: bool,
+	/// A child Task's check stops at this Node, which did not answer (#770).
+	unconfirmed_child: Option<&'static str>,
 	/// The Answer Deadline, in seconds, of the person the Run's chain starts at.
 	answer_deadline: Option<i64>,
 	/// A person's answer that lands just before the system closes the Home
@@ -298,6 +303,8 @@ struct State {
 	approval_evidence: Mutex<Vec<aidash_domain::decision::ApprovalEvidence>>,
 	/// The state of every question batch the approval Decider was asked.
 	judged_states: Mutex<Vec<Value>>,
+	/// The Duty script the Run executes instead of a model (#1011).
+	duty_script: aidash_domain::duties::scripts::TaskScript,
 }
 impl Backend {
 	fn record(&self, name: &'static str) {
@@ -342,21 +349,39 @@ impl Backend {
 			idempotency_key: id.to_string(),
 			message_id: Some(id),
 			reference_only: false,
+			is_data: false,
 		});
 	}
 	fn task_value(&self) -> Task {
 		self.0.task.lock().unwrap().clone()
 	}
 	fn entry(&self, id: &str) -> Entry {
-		// The summarizer has a larger window so it can read absorbed history.
-		let (kind, window, output) = if id == "summarizer" {
-			("model", 1_000_000, self.0.summarizer_output_tokens)
+		// Summary and ordinary inference share the Agent's model.
+		let (kind, window, output) = if id == "model" {
+			(
+				"model",
+				self.0.summarizer_window,
+				self.0.summarizer_output_tokens,
+			)
 		} else {
 			("agent", 128_000, 4096)
 		};
 		let mut config = json!({
 			"provider":"openrouter","model_id":"fixture","endpoint":"http://fixture.invalid/v1","context_window":window,"max_output_tokens":output,"modalities":["text"],"cost":{}
 		});
+		if id == "model" && self.0.model_reasoning {
+			config["reasoning_effort"] = json!("medium");
+		}
+		if id == "model"
+			&& let Some(passback) = self.0.reasoning_passback
+		{
+			config["reasoning_passback"] = json!(passback);
+		}
+		if id == "model"
+			&& let Some(limit) = self.0.summarizer_provider_limit
+		{
+			config["provider_max_output_tokens"] = json!(limit);
+		}
 		if self.0.plan_connection && id != "summarizer" {
 			config["plan_connection"] = json!("chatgpt");
 		}
@@ -423,13 +448,16 @@ fn unexpected(operation: &str) -> ! {
 
 #[async_trait]
 impl ExecutionStore for Backend {
+	async fn duty_script(&self, _: &Run) -> Result<aidash_domain::duties::scripts::TaskScript> {
+		Ok(self.0.duty_script.clone())
+	}
 	async fn unfinished_owned_tasks(&self, _: &Run) -> Result<u64> {
 		Ok(u64::from(
 			self.0.owned_tasks_pending.load(Ordering::Acquire) || self.0.failed_children,
 		))
 	}
-	async fn workspace_events(&self, _: &Run, after: i64) -> Result<WorkspaceEvents> {
-		Ok(WorkspaceEvents {
+	async fn workspace_events(&self, _: &Run, after: i64) -> Result<ThreadEvents> {
+		Ok(ThreadEvents {
 			events: self
 				.0
 				.workspace_events
@@ -442,24 +470,9 @@ impl ExecutionStore for Backend {
 			dropped: self.0.events_dropped.load(Ordering::Acquire),
 		})
 	}
-	async fn resolve_research(&self, run: &mut Run) -> Result<()> {
-		for entry in &mut run.context.history {
-			if let ContextEvent::Tool { result, .. } = &mut entry.event
-				&& let Some(reference) =
-					aidash_domain::context::research::ResearchReference::parse(result)
-			{
-				*result = self
-					.0
-					.research_payloads
-					.get(&reference.digest)
-					.cloned()
-					.unwrap_or_else(|| reference.unavailable());
-			}
-		}
-		Ok(())
-	}
 	async fn pin_estimate(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "run.estimate_pinned").await?;
+		self.save_run(run, token, "execution.estimate_pinned")
+			.await?;
 		// Native persistence returns the saved projection, whose Research
 		// history contains immutable references rather than provider payloads.
 		*run = serde_json::from_value(serde_json::to_value(&*run)?)?;
@@ -548,8 +561,8 @@ impl ExecutionStore for Backend {
 		outcomes.push(outcome);
 		Ok(())
 	}
-	async fn emit(&self, workspace: Option<Uuid>, kind: &str, data: Value) -> Result<Event> {
-		assert!(matches!(kind, "mcp.input_failed" | "run.recovered"));
+	async fn emit(&self, thread: Option<Uuid>, kind: &str, data: Value) -> Result<Event> {
+		assert!(matches!(kind, "mcp.input_failed" | "execution.recovered"));
 		self.0
 			.emitted
 			.lock()
@@ -562,50 +575,11 @@ impl ExecutionStore for Backend {
 			sequence: 1,
 			id: Uuid::new_v4(),
 			node: None,
-			workspace_id: workspace,
+			thread_id: thread,
 			kind: kind.into(),
 			data,
 			created_at: chrono::Utc::now(),
 		})
-	}
-	async fn research_revoked(&self, _: &Run) -> Result<bool> {
-		self.record("store.research_revoked");
-		let checks = self
-			.0
-			.research_checks
-			.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-		Ok(self.0.research_revoked
-			|| self
-				.0
-				.research_revoked_after
-				.is_some_and(|after| checks >= after))
-	}
-	async fn expired_research(
-		&self,
-		_: &Run,
-	) -> Result<aidash_domain::research::expiry::ExpiredResults> {
-		self.record("store.expired_research");
-		let check = self.0.expiry_checks.fetch_add(1, Ordering::SeqCst);
-		if self
-			.0
-			.expired_research_after
-			.is_some_and(|after| check < after)
-		{
-			return Ok(Default::default());
-		}
-		Ok(self.0.expired_research.clone())
-	}
-	async fn unknown_evidence(
-		&self,
-		_: &Run,
-		references: &[aidash_domain::research::citations::EvidenceRef],
-	) -> Result<Vec<aidash_domain::research::citations::EvidenceRef>> {
-		self.record("store.evidence");
-		Ok(references
-			.iter()
-			.filter(|reference| !self.0.known_evidence.contains(reference))
-			.copied()
-			.collect())
 	}
 	async fn run_inputs(&self, run: Uuid) -> Result<Vec<aidash_domain::run_input::RunInput>> {
 		let _ = run;
@@ -658,6 +632,7 @@ impl ExecutionStore for Backend {
 			status,
 			result,
 			uncertain_reason: self.0.invocation_reasons.lock().unwrap().get(key).cloned(),
+			unexecuted: false,
 			retrying: self
 				.0
 				.invocation_delivery_pending
@@ -738,7 +713,8 @@ impl ExecutionStore for Backend {
 				invocations.remove(key);
 			}
 		}
-		self.save_run(run, token, "run.connection_refused").await
+		self.save_run(run, token, "execution.connection_refused")
+			.await
 	}
 	async fn invocation_finish(
 		&self,
@@ -750,7 +726,6 @@ impl ExecutionStore for Backend {
 		let _ = run;
 		assert_eq!(token, self.0.token);
 		self.record("invocation.finish");
-		let output = self.0.settled_research.as_ref().unwrap_or(output);
 		self.0
 			.invocations
 			.lock()
@@ -798,7 +773,6 @@ impl ExecutionStore for Backend {
 	async fn calibration_samples(
 		&self,
 		upstream_model: &str,
-		_projection_version: u8,
 	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
 		assert_eq!(upstream_model, "fixture");
 		self.record("calibration.samples");
@@ -911,7 +885,6 @@ impl ExecutionStore for Backend {
 		token: Uuid,
 		attempt: Uuid,
 		settlement: &Settlement,
-		_staged: Option<&aidash_application::decision::StagedDecision>,
 	) -> Result<()> {
 		assert_eq!(token, self.0.token);
 		assert_eq!(settlement.outcome, Outcome::Adopted);
@@ -958,7 +931,7 @@ impl ExecutionHome for Backend {
 		}
 		let request = HumanRequest {
 			id: Uuid::new_v4(),
-			workspace_id: run.workspace_id,
+			thread_id: run.thread_id,
 			run_id: run.id,
 			kind: kind.into(),
 			prompt: prompt.into(),
@@ -1025,7 +998,7 @@ impl ExecutionHome for Backend {
 				.expect("delivered run message");
 			return Ok(json!(Message {
 				id,
-				workspace_id: self.task_value().workspace_id,
+				thread_id: self.task_value().thread_id,
 				sender: input.sender.clone(),
 				content: input.content.clone(),
 				idempotency_key: Some(input.idempotency_key.clone()),
@@ -1047,11 +1020,22 @@ impl ExecutionHome for Backend {
 		maximum: usize,
 	) -> Result<Value> {
 		let _ = (kind, id, offset, maximum);
+		if self.0.fitting_denial == Some("thread_read") {
+			return Err(Error::Forbidden);
+		}
 		unexpected("ExecutionHome.read_record_chunk")
 	}
 	async fn observation(&self, offset: usize, limit: usize) -> Result<Value> {
 		let _ = (offset, limit);
-		Ok(json!({"workspace_id":self.task_value().workspace_id}))
+		let mut observation = json!({"thread_id":self.task_value().thread_id});
+		observation
+			.as_object_mut()
+			.expect("observation object")
+			.extend(self.0.observation_extra.clone());
+		Ok(observation)
+	}
+	async fn step_observation(&self, offset: usize, limit: usize) -> Result<Value> {
+		self.observation(offset, limit).await
 	}
 	async fn observation_fitted(
 		&self,
@@ -1060,10 +1044,20 @@ impl ExecutionHome for Backend {
 		fits: &ObservationFit<'_>,
 	) -> Result<Option<(usize, Value)>> {
 		let _ = (offset, limit, fits);
+		if self.0.fitting_denial == Some("thread_observe") {
+			return Err(Error::Forbidden);
+		}
 		unexpected("ExecutionHome.observation_fitted")
 	}
 	async fn child_summary(&self, parent: Uuid) -> Result<ChildTaskSummary> {
 		let _ = parent;
+		self.record("home.child_summary");
+		if let Some(node) = self.0.unconfirmed_child {
+			return Err(Error::NodeUnreachable {
+				node: node.into(),
+				after_effect: false,
+			});
+		}
 		if let Some(summary) = self.0.child_summaries.lock().unwrap().pop_front() {
 			return Ok(summary);
 		}
@@ -1104,11 +1098,17 @@ impl ExecutionHome for Backend {
 		self.0.task.lock().unwrap().status = TaskStatus::Completed;
 		Ok(self.task_value())
 	}
-	async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<()> {
+	async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
 		let _ = parent;
 		self.record("home.abandon_unassigned");
-		self.0.abandoned.lock().unwrap().push(ids.to_vec());
-		Ok(())
+		let skipped = self.0.abandon_skipped.lock().unwrap();
+		let abandoned: Vec<Uuid> = ids
+			.iter()
+			.copied()
+			.filter(|id| !skipped.contains(id))
+			.collect();
+		self.0.abandoned.lock().unwrap().push(abandoned.clone());
+		Ok(abandoned)
 	}
 	async fn report(&self, key: &str, kind: &str, data: Value) -> Result<()> {
 		let _ = (key, kind, data);
@@ -1153,6 +1153,7 @@ impl ExecutionAuthority for Backend {
 		if self.0.deny_inference
 			|| (self.0.revoke_inference_after_response
 				&& self.calls().contains(&"provider.response"))
+			|| (self.0.revoke_summarizer && self.calls().contains(&"summarizer.infer"))
 		{
 			Err(Error::Forbidden)
 		} else {
@@ -1257,7 +1258,6 @@ impl ExecutionAuthority for Backend {
 		&self,
 		messages: &[(i64, Uuid, usize)],
 		model: &ModelConfig,
-		_projection: aidash_domain::projection::ProjectionVersion,
 	) -> Result<HumanMediaBatch> {
 		let _ = model;
 		if !self.0.human_media_pending {
@@ -1276,44 +1276,16 @@ impl ExecutionAuthority for Backend {
 		output: u32,
 		request: &ModelRequest,
 	) -> Result<Option<Box<dyn InferenceReservation>>> {
-		let _ = (window, output, request);
-		assert!(token == self.0.token || matches!(request.context, ModelContext::Sampling(_)));
+		self.0.reservations.lock().unwrap().push((window, output));
+		if request.response_format.is_some() {
+			self.0.summary_reservations.lock().unwrap().push(token);
+		} else {
+			assert!(token == self.0.token || matches!(request.context, ModelContext::Sampling(_)));
+		}
 		self.record("reservation.admit");
 		Ok(Some(Box::new(self.clone())))
 	}
-	async fn reserve_summary(
-		&self,
-		token: Uuid,
-		summarizer: &aidash_domain::context::summary::SummaryProvider,
-		window: usize,
-		output: u32,
-		request: &ModelRequest,
-	) -> Result<Option<Box<dyn InferenceReservation>>> {
-		let _ = (summarizer, window, output, request);
-		assert_eq!(token, self.0.token);
-		self.record("authority.summary_reserve");
-		Ok(self
-			.0
-			.summary_reservation
-			.then(|| Box::new(self.clone()) as Box<dyn InferenceReservation>))
-	}
-	async fn recheck_summary(
-		&self,
-		summarizer: &aidash_domain::context::summary::SummaryProvider,
-	) -> Result<()> {
-		assert_eq!(summarizer.model.id, "summarizer");
-		self.record("authority.summary_recheck");
-		if self.0.revoke_summarizer {
-			return Err(Error::Context(
-				aidash_domain::context::recovery::Failure::SummaryUnavailable,
-			));
-		}
-		Ok(())
-	}
-	async fn recheck_decider(&self, _: &aidash_domain::decision::DeciderPin) -> Result<()> {
-		self.record("authority.decider_recheck");
-		Ok(())
-	}
+
 	async fn suspend(&self) -> Result<()> {
 		self.record("authority.suspend");
 		Ok(())
@@ -1335,12 +1307,34 @@ impl ExecutionAuthority for Backend {
 		}
 	}
 	fn is_remote(&self) -> bool {
-		false
+		self.0.remote_home
 	}
 }
 
 #[async_trait]
 impl ExecutionEnvironment for Backend {
+	async fn run_start_memory(&self, run: &Run, _task: &Task) -> Result<Option<StartMemory>> {
+		let Some(content) = &self.0.start_memory else {
+			return Ok(None);
+		};
+		self.record("memory.start");
+		Ok(Some(StartMemory {
+			sources: vec![aidash_domain::memory::Evidence::JournalRange {
+				run_id: run.id,
+				from_seq: 1,
+				through_seq: 1,
+			}],
+			content: content.clone(),
+		}))
+	}
+	async fn hydrate_start_memory(
+		&self,
+		_run: &Run,
+		_sources: &[aidash_domain::memory::Evidence],
+	) -> Result<Value> {
+		self.record("memory.hydrate");
+		self.0.start_memory.clone().ok_or(Error::Forbidden)
+	}
 	fn context_source_plan(&self, run: &Run) -> Result<Vec<PlannedContextSource>> {
 		let mut plan = fixture_source_plan(
 			deferred_exposure(run)?.is_some(),
@@ -1377,7 +1371,7 @@ impl ExecutionEnvironment for Backend {
 			return SemanticContextRead {
 				selections: vec![],
 				contributions: vec![],
-				workspace_retrieved: false,
+				thread_retrieved: false,
 				result: Ok(Some(value.clone())),
 			};
 		}
@@ -1406,9 +1400,9 @@ impl ExecutionEnvironment for Backend {
 				}
 				Ok(Some(json!(text)))
 			}
-			"workspace" => self
+			"thread" => self
 				.home(run)
-				.observation(0, context::observation::DEFAULT_LIMIT)
+				.step_observation(0, context::observation::DEFAULT_LIMIT)
 				.await
 				.map(Some),
 			"skills" => self.skill_context(run).await.map(|text| Some(json!(text))),
@@ -1420,7 +1414,7 @@ impl ExecutionEnvironment for Backend {
 		SemanticContextRead {
 			selections: vec![],
 			contributions: vec![],
-			workspace_retrieved: false,
+			thread_retrieved: false,
 			result,
 		}
 	}
@@ -1518,9 +1512,6 @@ impl ExecutionEnvironment for Backend {
 	}
 	async fn cache_scope(&self, run: &Run) -> Result<aidash_domain::projection::CacheScope> {
 		let _ = run;
-		if self.0.projection.is_legacy() {
-			unexpected("ExecutionEnvironment.cache_scope")
-		}
 		Ok(aidash_domain::projection::CacheScope {
 			tenant: "tenant-a".into(),
 			key_version: 1,
@@ -1626,21 +1617,14 @@ impl ExecutionEnvironment for Backend {
 			conversation_memory: self.0.conversation_memory,
 			context_policy: self.0.context_policy.clone(),
 			tool_parallelism: 1,
-			projection_version: self.0.projection,
 			harness_contract: self.0.harness_contract,
 			prompt_cache: self.0.prompt_cache,
 			completion: self.0.completion.clone(),
 		})
 	}
-	fn provider(&self, _model: ModelConfig) -> Result<Arc<dyn ModelProvider>> {
+	fn provider(&self, model: ModelConfig) -> Result<Arc<dyn ModelProvider>> {
+		self.0.provider_configs.lock().unwrap().push(model);
 		Ok(Arc::new(self.clone()))
-	}
-	async fn compaction_decider(
-		&self,
-		run: &Run,
-		_token: Uuid,
-	) -> Result<Option<aidash_application::ports::decision::DecisionPorts<'_>>> {
-		Ok(decider::ports(self, self.node_id(), run))
 	}
 	async fn approval_decider(
 		&self,
@@ -1706,6 +1690,18 @@ impl ModelProvider for Backend {
 			assert!(request.tools.is_empty());
 			self.record("summarizer.infer");
 			self.0.requests.lock().unwrap().push(request);
+			let mut truncations = self.0.summary_truncations.lock().unwrap();
+			if *truncations > 0 {
+				*truncations -= 1;
+				return Err(Error::TerminalResponse(
+					aidash_domain::context::recovery::Failure::OutputTruncated,
+					Box::new(ModelResponse {
+						usage_complete: true,
+						..Default::default()
+					}),
+				));
+			}
+			drop(truncations);
 			let text = self
 				.0
 				.summary_text
@@ -1715,6 +1711,9 @@ impl ModelProvider for Backend {
 				.expect("summary fixture");
 			return Ok(ModelResponse {
 				text,
+				tool_calls: self.0.summary_extras.0.clone(),
+				provider_activity: self.0.summary_extras.1.clone(),
+				reasoning: None,
 				input_tokens: 100,
 				output_tokens: 50,
 				usage_complete: true,
@@ -1727,7 +1726,6 @@ impl ModelProvider for Backend {
 					}),
 					..Default::default()
 				},
-				..Default::default()
 			});
 		}
 		request.ensure_fits(128000).unwrap();
@@ -1790,6 +1788,7 @@ impl ModelProvider for Backend {
 				cache_read_tokens: Some(150),
 				..Default::default()
 			},
+			reasoning: self.0.response_reasoning.clone(),
 			..Default::default()
 		})
 	}
@@ -1814,13 +1813,13 @@ struct Fixture {
 fn fixture() -> Fixture {
 	let now = "2026-10-02T00:00:00Z".parse().unwrap();
 	let token = Uuid::new_v4();
-	let workspace = Uuid::new_v4();
+	let thread = Uuid::new_v4();
 	let task = Uuid::new_v4();
 	let run = Run {
 		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: Uuid::new_v4(),
 		task_id: task,
-		workspace_id: workspace,
+		thread_id: thread,
 		home_node: "aidash://fixture".into(),
 		agent_id: "agent".into(),
 		agent_version: "1.0.0".into(),
@@ -1841,6 +1840,7 @@ fn fixture() -> Fixture {
 		updated_at: now,
 	};
 	let backend = Backend(Arc::new(State {
+		start_memory: None,
 		extra_context_sources: vec![],
 		conversation_memory: false,
 		source_receipts: false,
@@ -1856,7 +1856,7 @@ fn fixture() -> Fixture {
 		token,
 		task: Mutex::new(Task {
 			id: task,
-			workspace_id: workspace,
+			thread_id: thread,
 			title: "Task".into(),
 			description: "Fixture task".into(),
 			status: TaskStatus::Open,
@@ -1865,6 +1865,7 @@ fn fixture() -> Fixture {
 			created_by: "human".into(),
 			dependencies: vec![],
 			parent_id: None,
+			started_by_duty: None,
 			revision: 0,
 			created_at: now,
 		}),
@@ -1887,6 +1888,7 @@ fn fixture() -> Fixture {
 		published: Mutex::new(Vec::new()),
 		completed_abandoning: Mutex::new(Vec::new()),
 		abandoned: Mutex::new(Vec::new()),
+		abandon_skipped: Mutex::new(Vec::new()),
 		complete_error: Mutex::new(None),
 		late_children: Mutex::new(None),
 		human: Mutex::new(None),
@@ -1894,16 +1896,26 @@ fn fixture() -> Fixture {
 		journal: Mutex::new(vec![]),
 		compaction_attempts: Mutex::new(vec![]),
 		context_policy: None,
+		fitting_denial: None,
+		observation_extra: serde_json::Map::new(),
 		overflows: Mutex::new(0),
-		jev_retention: None,
 		summary_text: Mutex::new(None),
+		summary_extras: (vec![], vec![]),
+		summary_truncations: Mutex::new(0),
+		model_reasoning: false,
+		reasoning_passback: None,
+		response_reasoning: None,
+		provider_configs: Mutex::new(vec![]),
 		revoke_summarizer: false,
 		stale_summary_dependencies: false,
 		summary_checks_before_revocation: None,
 		revoked_message: None,
-		summary_reservation: false,
 		terminal: None,
 		summarizer_output_tokens: 4096,
+		summarizer_provider_limit: None,
+		summarizer_window: 128_000,
+		reservations: Mutex::new(vec![]),
+		summary_reservations: Mutex::new(vec![]),
 		summary_estimate_diagnostics: None,
 		scripts: Mutex::new(VecDeque::new()),
 		attempts: Mutex::new(vec![]),
@@ -1922,6 +1934,7 @@ fn fixture() -> Fixture {
 		local_authority: false,
 		messages: vec![],
 		custom: BTreeMap::new(),
+		tools_by_alias: BTreeMap::new(),
 		invocations: Mutex::new(BTreeMap::new()),
 		invocation_reasons: Mutex::new(BTreeMap::new()),
 		invocation_delivery_counts: Mutex::new(BTreeMap::new()),
@@ -1930,7 +1943,6 @@ fn fixture() -> Fixture {
 		capture_reconciliation: false,
 		direct_skills: vec![],
 		direct_bodies: BTreeMap::new(),
-		projection: ProjectionVersion::Legacy,
 		harness_contract: Default::default(),
 		skill_tool: false,
 		skill_revision: Mutex::new(Some(1)),
@@ -1954,20 +1966,11 @@ fn fixture() -> Fixture {
 		prompt_cache: Default::default(),
 		explicit_cache_model: false,
 		plan_connection: false,
-		known_evidence: vec![],
-		research_payloads: BTreeMap::new(),
-		research_revoked: false,
-		research_revoked_after: None,
-		research_checks: Default::default(),
-		expired_research: Default::default(),
-		expired_research_after: None,
-		settled_research: None,
-		expiry_checks: Default::default(),
 		artifacts: Mutex::new(vec![]),
 		completion: None,
 		checks: None,
 		fenced: Mutex::new(vec![]),
-		request_estimator: None,
+		request_estimator: Some(json!("bytes")),
 		reported_input_tokens: None,
 		calibration: Mutex::new(vec![]),
 		url_intents: vec![],
@@ -1982,6 +1985,7 @@ fn fixture() -> Fixture {
 		approval_mode: None,
 		auto_judging: false,
 		failed_children: false,
+		unconfirmed_child: None,
 		answer_deadline: None,
 		answered_just_before_close: Mutex::new(None),
 		approval_judgements: Mutex::new(VecDeque::new()),
@@ -1990,6 +1994,7 @@ fn fixture() -> Fixture {
 		approval_decider: None,
 		approval_evidence: Mutex::new(vec![]),
 		judged_states: Mutex::new(vec![]),
+		duty_script: Default::default(),
 	}));
 	Fixture { backend, run }
 }
@@ -2004,6 +2009,7 @@ async fn refused_tool_call_is_a_model_correctable_result(fixture: Fixture) {
 		"refused-call",
 		DeliveredTool {
 			name: "task_delegate",
+			arguments: &Value::Null,
 			index: 0,
 			replay_safe: true,
 		},
@@ -2041,6 +2047,7 @@ async fn a_node_that_did_not_answer_before_the_effect_is_retried_then_returned_t
 			"call",
 			DeliveredTool {
 				name: "task_delegate",
+				arguments: &Value::Null,
 				index: 0,
 				replay_safe: true,
 			},
@@ -2068,6 +2075,7 @@ async fn a_node_that_did_not_answer_before_the_effect_is_retried_then_returned_t
 		"call",
 		DeliveredTool {
 			name: "task_delegate",
+			arguments: &Value::Null,
 			index: 0,
 			replay_safe: true,
 		},
@@ -2094,6 +2102,7 @@ async fn a_node_that_did_not_answer_after_the_effect_passes_through_without_a_re
 		"call",
 		DeliveredTool {
 			name: "task_delegate",
+			arguments: &Value::Null,
 			index: 0,
 			replay_safe: true,
 		},
@@ -2145,7 +2154,7 @@ async fn remote_human_poll_preserves_waiting_until_home_answers(mut fixture: Fix
 	state.scoped = true;
 	*state.human.lock().unwrap() = Some(HumanRequest {
 		id,
-		workspace_id: fixture.run.workspace_id,
+		thread_id: fixture.run.thread_id,
 		run_id: fixture.run.id,
 		kind: "QUESTION".into(),
 		prompt: "Continue?".into(),
@@ -2159,7 +2168,11 @@ async fn remote_human_poll_preserves_waiting_until_home_answers(mut fixture: Fix
 		answer_by: None,
 		resume: ResumeState::Ready(ReadyState::default()),
 	}));
-	for _ in 0..2 {
+	assert_eq!(
+		fixture.run.recovery.home_poll.delay(),
+		chrono::Duration::seconds(2)
+	);
+	for expected in [4, 8, 16, 30, 30] {
 		Executor::new(&fixture.backend)
 			.advance(
 				&mut fixture.run,
@@ -2168,6 +2181,10 @@ async fn remote_human_poll_preserves_waiting_until_home_answers(mut fixture: Fix
 			)
 			.await
 			.unwrap();
+		assert_eq!(
+			fixture.run.recovery.home_poll.delay(),
+			chrono::Duration::seconds(expected)
+		);
 		assert!(
 			matches!(&fixture.run.state, RunState::Waiting(wait) if wait.request_id() == Some(id))
 		);
@@ -2180,7 +2197,7 @@ async fn remote_human_poll_preserves_waiting_until_home_answers(mut fixture: Fix
 			.lock()
 			.unwrap()
 			.iter()
-			.all(|(event, run)| event == "run.waiting" && run.phase() == RunPhase::Waiting)
+			.all(|(event, run)| event == "execution.waiting" && run.phase() == RunPhase::Waiting)
 	);
 	fixture
 		.backend
@@ -2201,8 +2218,12 @@ async fn remote_human_poll_preserves_waiting_until_home_answers(mut fixture: Fix
 		.unwrap();
 	assert_eq!(fixture.run.phase(), RunPhase::Ready);
 	assert_eq!(
+		fixture.run.recovery.home_poll.delay(),
+		chrono::Duration::seconds(2)
+	);
+	assert_eq!(
 		fixture.backend.0.writes.lock().unwrap().last().unwrap().0,
-		"run.resumed"
+		"execution.resumed"
 	);
 	let calls = fixture.backend.0.calls.lock().unwrap();
 	assert_eq!(
@@ -2210,10 +2231,140 @@ async fn remote_human_poll_preserves_waiting_until_home_answers(mut fixture: Fix
 			.iter()
 			.filter(|call| **call == "authority.human_read")
 			.count(),
-		3
+		6
 	);
 	assert!(!calls.contains(&"provider.infer"));
 }
+#[rstest]
+#[case::service(ExecutionFailure::ServiceOutage("Native memory".into()), "Native memory", false)]
+#[case::legacy_service(ExecutionFailure::ServiceOutage("Native memory".into()), "Native memory", true)]
+#[case::semantic(
+	ExecutionFailure::Semantic(aidash_domain::semantic::Failure::Unavailable),
+	"Semantic context",
+	false
+)]
+#[case::decider_after_node_retries(ExecutionFailure::DeciderOutage, "Decider", false)]
+#[tokio::test]
+async fn inference_failure_after_outage_wake_gets_its_first_retry(
+	mut fixture: Fixture,
+	#[case] outage: ExecutionFailure,
+	#[case] service: &str,
+	#[case] legacy: bool,
+) {
+	use aidash_domain::semantic::OUTAGE_RETRIES;
+	use chrono::{Duration, Utc};
+
+	let backend = fixture.backend.clone();
+	let token = backend.0.token;
+	let now = Utc::now();
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	if matches!(outage, ExecutionFailure::DeciderOutage) {
+		fixture.run.recovery.decider_retry = OUTAGE_RETRIES;
+	} else {
+		fixture.run.recovery.retry = Some(aidash_domain::RetryState {
+			count: OUTAGE_RETRIES,
+			at: now,
+		});
+	}
+	backend
+		.persist(&fixture.run, "fixture.saved", None)
+		.unwrap();
+	crate::recovery::recover(&backend, token, outage, now)
+		.await
+		.unwrap();
+	let (_, mut waiting) = last_write(&fixture);
+	let RunState::Waiting(wait) = &waiting.state else {
+		panic!("expected an Outage Wait");
+	};
+	let WaitingState::Outage {
+		service: waiting_for,
+		wake_at,
+		..
+	} = wait.as_ref()
+	else {
+		panic!("expected an Outage Wait");
+	};
+	assert_eq!(waiting_for, service);
+	let mut check_at = *wake_at;
+	if legacy {
+		// Previously the same wait stored its spent retries in recovery.retry.
+		let outage = waiting.recovery.outage.as_mut().unwrap();
+		outage.short_retries_exhausted = false;
+		waiting.recovery.retry = Some(aidash_domain::RetryState {
+			count: OUTAGE_RETRIES,
+			at: now,
+		});
+		backend.persist(&waiting, "fixture.saved", None).unwrap();
+	}
+	if service == "Decider" {
+		// A Node can fail the visibility check before the Decider wait wakes.
+		for _ in 0..OUTAGE_RETRIES {
+			crate::recovery::recover(
+				&backend,
+				token,
+				ExecutionFailure::NodeUnreachable {
+					node: "aidash://other/sibling".into(),
+					retry: true,
+				},
+				check_at,
+			)
+			.await
+			.unwrap();
+			let (event, saved) = last_write(&fixture);
+			assert_eq!(event, "execution.node_retrying");
+			check_at = saved.recovery.retry.unwrap().at;
+		}
+	}
+	fixture.run = last_write(&fixture).1;
+	Executor::new(&backend)
+		.advance(&mut fixture.run, token, &mut backend.clone())
+		.await
+		.unwrap();
+	let (event, resumed) = last_write(&fixture);
+	assert_eq!(event, "execution.outage_resumed");
+	assert_eq!(resumed.phase(), RunPhase::Thinking);
+	if legacy {
+		// With the original service still down, the old wait keeps its cadence.
+		crate::recovery::recover(
+			&backend,
+			token,
+			ExecutionFailure::ServiceOutage(service.into()),
+			check_at,
+		)
+		.await
+		.unwrap();
+		let (event, waited) = last_write(&fixture);
+		assert_eq!(event, "execution.outage_waiting");
+		check_at += Duration::minutes(5);
+		assert!(matches!(&waited.state, RunState::Waiting(wait)
+			if wait.reason() == "outage" && wait.deadline() == Some(check_at)));
+		fixture.run = waited;
+		Executor::new(&backend)
+			.advance(&mut fixture.run, token, &mut backend.clone())
+			.await
+			.unwrap();
+	}
+
+	crate::recovery::recover(
+		&backend,
+		token,
+		ExecutionFailure::Inference {
+			transport: true,
+			status: None,
+			message: "connection reset".into(),
+		},
+		check_at,
+	)
+	.await
+	.unwrap();
+	let (event, retried) = last_write(&fixture);
+	assert_eq!(event, "execution.retrying");
+	assert_eq!(retried.phase(), RunPhase::Thinking);
+	let retry = retried.recovery.retry.unwrap();
+	assert_eq!(retry.count, 1);
+	assert_eq!(retry.at, check_at + Duration::seconds(2));
+}
+
 #[rstest]
 #[case(TaskStatus::Completed, RunPhase::Completed)]
 #[case(TaskStatus::Failed, RunPhase::Failed)]
@@ -2383,7 +2534,7 @@ async fn successful_inference_completes_its_usage_record(mut fixture: Fixture) {
 		(dispatch.model_id.as_str(), dispatch.model_version.as_str()),
 		("model", "1.0.0")
 	);
-	assert_eq!(dispatch.projection_version, 1);
+	assert_eq!(dispatch.projection_version, 3);
 	assert_eq!(dispatch.estimate.estimator, "bytes");
 	assert_eq!(
 		dispatch.estimate.confidence,
@@ -2542,7 +2693,7 @@ async fn rejected_authority_never_accepts_or_persists_provider_output(
 			.lock()
 			.unwrap()
 			.iter()
-			.all(|(event, saved)| event == "run.sources_observed"
+			.all(|(event, saved)| event == "execution.sources_observed"
 				&& saved.phase() == RunPhase::Thinking)
 	);
 	let calls = fixture.backend.0.calls.lock().unwrap();
@@ -2558,6 +2709,62 @@ async fn rejected_authority_never_accepts_or_persists_provider_output(
 		vec![]
 	};
 	assert_eq!(fixture.backend.outcomes(), expected);
+}
+#[rstest]
+#[tokio::test]
+async fn a_child_task_that_cannot_be_confirmed_retries_the_step_without_calling_the_model(
+	mut fixture: Fixture,
+) {
+	// Arrange: the model already answered, so the Run is in its Tool state, and
+	// a child Task's check stops at a Node that did not answer.
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.unconfirmed_child = Some("aidash://other/sibling");
+	fixture.run.state = RunState::ToolCall(Box::new(ToolCallState {
+		response: ModelResponse {
+			text: "Final answer".into(),
+			..Default::default()
+		},
+		..Default::default()
+	}));
+	// Act: two attempts, as a retry would make.
+	let mut errors = vec![];
+	for _ in 0..2 {
+		errors.push(
+			Executor::new(&fixture.backend)
+				.advance(
+					&mut fixture.run,
+					fixture.backend.0.token,
+					&mut fixture.backend.clone(),
+				)
+				.await
+				.unwrap_err(),
+		);
+	}
+	// Assert: the failure is the typed one the recovery path retries and then
+	// pauses on, nothing was decided about the children, and the Run stays in
+	// its Tool state so no inference runs again.
+	for error in errors {
+		assert!(
+			matches!(
+				&error,
+				Error::NodeUnreachable { node, after_effect: false } if node == "aidash://other/sibling"
+			),
+			"{error:?}"
+		);
+	}
+	assert!(matches!(fixture.run.state, RunState::ToolCall(_)));
+	let calls = fixture.backend.0.calls.lock().unwrap();
+	assert_eq!(
+		calls
+			.iter()
+			.filter(|call| **call == "home.child_summary")
+			.count(),
+		2
+	);
+	assert!(!calls.contains(&"home.output"));
+	assert!(!calls.contains(&"home.complete"));
+	assert!(!calls.iter().any(|call| call.starts_with("inference")));
 }
 #[rstest]
 #[tokio::test]
@@ -2590,9 +2797,44 @@ async fn late_run_input_prevents_final_completion_and_output_publication(mut fix
 	assert!(!calls.contains(&"home.complete"));
 	assert_eq!(
 		fixture.backend.0.writes.lock().unwrap()[0].0,
-		"run.message_received"
+		"execution.message_received"
 	);
 }
+#[rstest]
+#[tokio::test]
+async fn initial_memory_is_searched_once_and_rehydrated_as_data(mut fixture: Fixture) {
+	Arc::get_mut(&mut fixture.backend.0).unwrap().start_memory =
+		Some(json!({"fact":"initial memory"}));
+	for _ in 0..3 {
+		Executor::new(&fixture.backend)
+			.advance(
+				&mut fixture.run,
+				fixture.backend.0.token,
+				&mut fixture.backend.clone(),
+			)
+			.await
+			.unwrap();
+	}
+	let calls = fixture.backend.0.calls.lock().unwrap();
+	assert_eq!(
+		calls.iter().filter(|&&call| call == "memory.start").count(),
+		1
+	);
+	assert!(calls.contains(&"memory.hydrate"));
+	drop(calls);
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert!(
+		serde_json::to_string(&requests[0])
+			.unwrap()
+			.contains("initial memory")
+	);
+	assert!(
+		!serde_json::to_string(&fixture.run.context)
+			.unwrap()
+			.contains("initial memory")
+	);
+}
+
 #[rstest]
 #[tokio::test]
 async fn ready_inference_and_completion_use_the_same_durable_executor(mut fixture: Fixture) {
@@ -2620,10 +2862,10 @@ async fn ready_inference_and_completion_use_the_same_durable_executor(mut fixtur
 			.map(|(event, _)| event.as_str())
 			.collect::<Vec<_>>(),
 		[
-			"run.started",
-			"run.sources_observed",
+			"execution.started",
+			"execution.sources_observed",
 			"model.completed",
-			"run.completed"
+			"execution.completed"
 		]
 	);
 	let calls = fixture.backend.0.calls.lock().unwrap();
@@ -2657,6 +2899,9 @@ impl aidash_application::ports::bindings::BindingResolver for Backend {
 			.map(|name| ((*name).to_owned(), Advertised::builtin(name)))
 			.collect();
 		for (alias, tool) in &self.0.custom {
+			tools.insert(alias.clone(), tool.clone());
+		}
+		for (alias, tool) in &self.0.tools_by_alias {
 			tools.insert(alias.clone(), tool.clone());
 		}
 		if self.0.skill_tool {
@@ -2741,7 +2986,7 @@ impl ExecutionTool for RecordReader {
 	fn specification(&self) -> aidash_domain::provider::ToolSpec {
 		aidash_domain::provider::ToolSpec {
 			name: "renamed_reader".into(),
-			description: "Read workspace records".into(),
+			description: "Read thread records".into(),
 			parameters: json!({"type":"object","properties":{}}),
 		}
 	}
@@ -2761,7 +3006,7 @@ impl ExecutionTool for Observer {
 	fn specification(&self) -> aidash_domain::provider::ToolSpec {
 		aidash_domain::provider::ToolSpec {
 			name: "renamed_observer".into(),
-			description: "Observe the workspace".into(),
+			description: "Observe the thread".into(),
 			parameters: json!({"type":"object","properties":{}}),
 		}
 	}
@@ -2788,7 +3033,6 @@ fn summary_dependencies_keep_a_message_whose_read_result_jev_truncated() {
 	};
 	// Jev keeps the leading text of an old result as a plain string.
 	let entries = [context::HistoryEntry {
-		research: None,
 		seq: 1,
 		event: ContextEvent::tool(call, json!("{\"kind\":\"message\",\"content\":\"private")),
 	}];
@@ -2800,7 +3044,7 @@ fn summary_dependencies_keep_a_message_whose_read_result_jev_truncated() {
 }
 
 #[rstest]
-fn only_message_reads_among_workspace_records_are_summarizable() {
+fn only_message_reads_among_thread_records_are_summarizable() {
 	let mut tools = Tools::new();
 	tools.insert("renamed_reader".into(), Arc::new(RecordReader));
 	tools.insert("renamed_observer".into(), Arc::new(Observer));
@@ -2818,7 +3062,7 @@ fn only_message_reads_among_workspace_records_are_summarizable() {
 	assert!(summarizable(&event("renamed_reader", message), &tools));
 	// Each of these records is filtered on its own, and a summary rechecks
 	// only message sources, so the events stay verbatim.
-	for kind in ["task", "artifact", "event", "workspace"] {
+	for kind in ["task", "artifact", "event", "thread"] {
 		let record = json!({"kind":kind,"id":Uuid::from_u128(8)});
 		assert!(
 			!summarizable(&event("renamed_reader", record), &tools),
@@ -2834,9 +3078,7 @@ fn only_message_reads_among_workspace_records_are_summarizable() {
 
 #[rstest]
 #[tokio::test]
-async fn recovery_reuses_the_observed_memory_then_reloads_at_a_later_boundary(
-	mut fixture: Fixture,
-) {
+async fn recovery_reuses_observed_memory_until_the_retrieval_key_changes(mut fixture: Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.conversation_memory = true;
 	state.provider_status = Some(503);
@@ -2878,6 +3120,7 @@ async fn recovery_reuses_the_observed_memory_then_reloads_at_a_later_boundary(
 		1
 	);
 	fixture.run.step += 1;
+	fixture.backend.0.retrieval.lock().unwrap().index_revision = Some(2);
 	assert!(advance_sources(&mut fixture).await.is_err());
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_ne!(
@@ -2938,7 +3181,7 @@ async fn advance_sources(fixture: &mut Fixture) -> Result<()> {
 fn recovery_policy(summary: bool) -> aidash_domain::context::policy::ContextPolicy {
 	let mut policy = json!({"version":"context-recovery/1"});
 	if summary {
-		policy["summary"] = json!({"model":{"id":"summarizer","version":"1.0.0"}});
+		policy["summary"] = json!({});
 	}
 	serde_json::from_value(policy).unwrap()
 }
@@ -2951,16 +3194,30 @@ fn thinking_with_history(fixture: &mut Fixture, old: usize) {
 		response: json!("acknowledged"),
 	});
 	for i in 0..old {
+		fixture.run.context.push(ContextEvent::Assistant {
+			epoch: i64::try_from(i + 1).unwrap(),
+			text: String::new(),
+			calls: vec![format!("old-{i}")],
+			reasoning: None,
+			provider_activity: vec![],
+		});
 		fixture.run.context.push(ContextEvent::tool(
 			ToolCall {
 				id: format!("old-{i}"),
 				name: "read".into(),
 				arguments: json!({"path":format!("old-{i}")}),
 			},
-			json!("x".repeat(4000)),
+			json!("x".repeat(1000)),
 		));
 	}
 	for i in 0..6 {
+		fixture.run.context.push(ContextEvent::Assistant {
+			epoch: i64::from(i + 10000),
+			text: String::new(),
+			calls: vec![format!("recent-{i}")],
+			reasoning: None,
+			provider_activity: vec![],
+		});
 		fixture.run.context.push(ContextEvent::tool(
 			ToolCall {
 				id: format!("recent-{i}"),
@@ -2972,6 +3229,21 @@ fn thinking_with_history(fixture: &mut Fixture, old: usize) {
 	}
 	// Everything above already reached an accepted inference.
 	fixture.run.context.journal.inferred_through = fixture.run.context.journal.head;
+	if old > 0 {
+		fixture.run.context.offload_reads.summary_pending = true;
+	}
+}
+
+/// Projection checkpoints can append state and evidence while preserving every old entry.
+fn assert_history_preserved(actual: &[context::HistoryEntry], before: &[context::HistoryEntry]) {
+	assert!(
+		actual.starts_with(before),
+		"an earlier journal entry changed"
+	);
+	assert!(actual[before.len()..].iter().all(|entry| matches!(
+		entry.event,
+		ContextEvent::StepState { .. } | ContextEvent::Evidence { .. }
+	)));
 }
 
 fn events(fixture: &Fixture) -> Vec<String> {
@@ -2998,7 +3270,10 @@ async fn provider_overflow_retries_with_a_smaller_window_without_dispatching(mut
 	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
 	assert_eq!(fixture.run.context.recovery.window_permille, 750);
 	assert_eq!(fixture.run.context.recovery.overflow_attempts, 1);
-	assert_eq!(events(&fixture).last().unwrap(), "run.context_overflow");
+	assert_eq!(
+		events(&fixture).last().unwrap(),
+		"execution.context_overflow"
+	);
 	// The retried request did not shrink, so recovery pauses instead of looping.
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
@@ -3031,7 +3306,10 @@ async fn provider_overflow_releases_its_reservation_before_the_reduced_retry(mut
 	advance_sources(&mut fixture).await.unwrap();
 	// Assert: the rejected attempt's charge is released before the retry
 	// state is saved, and its Usage Record stays a provider rejection.
-	assert_eq!(events(&fixture).last().unwrap(), "run.context_overflow");
+	assert_eq!(
+		events(&fixture).last().unwrap(),
+		"execution.context_overflow"
+	);
 	let overflowed = calls(&fixture);
 	assert!(position(&overflowed, "provider.infer") < position(&overflowed, "reservation.abort"));
 	assert!(!overflowed.contains(&"reservation.settle"));
@@ -3053,18 +3331,12 @@ async fn provider_overflow_releases_its_reservation_before_the_reduced_retry(mut
 
 #[rstest]
 #[tokio::test]
-async fn legacy_versions_and_unrelated_rejections_never_compact_and_retry(mut fixture: Fixture) {
+async fn default_policy_retries_overflow_but_not_unrelated_rejections(mut fixture: Fixture) {
 	*fixture.backend.0.overflows.lock().unwrap() = 1;
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
-	assert!(matches!(
-		advance_sources(&mut fixture).await,
-		Err(Error::Context(
-			aidash_domain::context::recovery::Failure::OverflowRetriesExhausted
-		))
-	));
-	assert!(fixture.run.context.recovery.is_initial());
-	// A prune-only Agent keeps the provider's default transforms.
-	assert!(!fixture.backend.0.requests.lock().unwrap()[0].disable_provider_transforms);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.context.recovery.overflow_attempts, 1);
+	assert!(fixture.backend.0.requests.lock().unwrap()[0].disable_provider_transforms);
 
 	let mut rejected = fixture_with(|state| {
 		state.context_policy = Some(recovery_policy(false));
@@ -3076,33 +3348,29 @@ async fn legacy_versions_and_unrelated_rejections_never_compact_and_retry(mut fi
 		Err(Error::ProviderRejected { status: 400, .. })
 	));
 	assert!(rejected.run.context.recovery.is_initial());
-	assert!(!events(&rejected).contains(&"run.context_overflow".to_owned()));
+	assert!(!events(&rejected).contains(&"execution.context_overflow".to_owned()));
 }
 
 #[rstest]
 #[tokio::test]
-async fn summary_stage_fits_history_that_pruning_cannot_and_keeps_the_journal(
-	mut fixture: Fixture,
-) {
+async fn summary_stage_reduces_history_and_keeps_the_journal(mut fixture: Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.context_policy = Some(recovery_policy(true));
-	state.jev_retention = Some(1.0);
-	*state.summary_text.lock().unwrap() = Some(
-		json!({"goal":"Fixture task","constraints":[{"id":"c1","text":"Never deploy on Fridays"}],"decisions":[],"unresolved":[{"id":"u1","text":"finish reading"}],"resolved":[],"artifacts":[],"verification":[]})
-			.to_string(),
-	);
+	*state.summary_text.lock().unwrap() =
+		Some(json!({"retained":[],"labels":[],"prose":"Continue the task."}).to_string());
 	thinking_with_history(&mut fixture, 40);
 	let originals = fixture.run.context.history.clone();
 
-	// Step 1: Jev keeps everything, so the Summary Stage merges old history.
+	// Step 1: the Summary Stage merges old history.
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(events(&fixture).last().unwrap(), "context.compacted");
 	let summary = fixture.run.context.execution_summary.as_ref().unwrap();
 	assert_eq!(
 		(summary.source.from_seq, summary.source.through_seq),
-		(2, 41)
+		(1, 81)
 	);
-	assert_eq!(fixture.run.context.history.len(), 7);
+	let protected_history = [&originals[..1], &originals[81..]].concat();
+	assert_history_preserved(&fixture.run.context.history, &protected_history);
 	assert!(matches!(
 		fixture.run.context.history[0].event,
 		ContextEvent::Human { .. }
@@ -3130,7 +3398,7 @@ async fn summary_stage_fits_history_that_pruning_cannot_and_keeps_the_journal(
 		.context_journal(fixture.run.id, 1, u64::MAX >> 1)
 		.await
 		.unwrap();
-	assert_eq!(journal, originals);
+	assert_history_preserved(&journal, &originals);
 
 	// Step 2: the adopted projection fits and inference proceeds.
 	advance_sources(&mut fixture).await.unwrap();
@@ -3145,11 +3413,16 @@ async fn summary_stage_fits_history_that_pruning_cannot_and_keeps_the_journal(
 		.unwrap()
 		.clone();
 	assert!(request.response_format.is_none());
-	let ModelContext::Legacy(context) = &request.context else {
-		panic!("expected a Legacy request");
+	let ModelContext::Native(context) = &request.context else {
+		panic!("expected a Native request");
 	};
-	assert_eq!(context["summary"]["constraints"][0]["id"], "c1");
-	assert!(!context.to_string().contains("old-0"));
+	let summary = context
+		.attachments
+		.iter()
+		.find(|item| item.source == aidash_domain::projection::native::Source::ExecutionSummary)
+		.unwrap();
+	assert_eq!(summary.content["goal"], "Fixture task");
+	assert!(!serde_json::to_string(context).unwrap().contains("old-0"));
 }
 
 #[rstest]
@@ -3157,17 +3430,16 @@ async fn summary_stage_fits_history_that_pruning_cannot_and_keeps_the_journal(
 async fn invalid_summary_leaves_the_saved_context_unchanged(mut fixture: Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.context_policy = Some(recovery_policy(true));
-	state.jev_retention = Some(1.0);
 	*state.summary_text.lock().unwrap() = Some("not json".into());
 	thinking_with_history(&mut fixture, 40);
 	let before = fixture.run.context.history.clone();
-	assert!(matches!(
-		advance_sources(&mut fixture).await,
-		Err(Error::Context(
-			aidash_domain::context::recovery::Failure::SummaryInvalid
-		))
-	));
-	assert_eq!(fixture.run.context.history, before);
+	// Repeated reads asked for this summary while the request fits, so its
+	// failure drops the request instead of pausing the Run (ADR 0125).
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+	assert!(!fixture.run.context.offload_reads.summary_pending);
+	assert_eq!(events(&fixture).last().unwrap(), "context.summary_skipped");
+	assert_history_preserved(&fixture.run.context.history, &before);
 	assert!(fixture.run.context.execution_summary.is_none());
 	assert!(!events(&fixture).contains(&"context.compacted".to_owned()));
 	assert_eq!(
@@ -3184,40 +3456,18 @@ async fn invalid_summary_leaves_the_saved_context_unchanged(mut fixture: Fixture
 
 #[rstest]
 #[tokio::test]
-async fn summary_stage_is_unavailable_without_a_policy_model(mut fixture: Fixture) {
+async fn default_policy_uses_the_agents_model_for_summary(mut fixture: Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
-	state.context_policy = Some(recovery_policy(false));
-	state.jev_retention = Some(1.0);
+	state.context_policy = None;
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
 	thinking_with_history(&mut fixture, 40);
-	assert!(matches!(
-		advance_sources(&mut fixture).await,
-		Err(Error::Context(
-			aidash_domain::context::recovery::Failure::ContextUnreducible
-		))
-	));
-	assert!(
-		fixture
-			.backend
-			.0
-			.compaction_attempts
-			.lock()
-			.unwrap()
-			.is_empty()
-	);
-	assert!(
-		!fixture
-			.backend
-			.0
-			.calls
-			.lock()
-			.unwrap()
-			.contains(&"summarizer.infer")
-	);
+	advance_sources(&mut fixture).await.unwrap();
+	let summary = fixture.run.context.execution_summary.as_ref().unwrap();
+	assert_eq!(summary.provider.model.id, "model");
 }
 
 fn valid_summary() -> String {
-	json!({"goal":"Fixture task","constraints":[{"id":"c1","text":"Never deploy on Fridays"}],"decisions":[],"unresolved":[{"id":"u1","text":"finish reading"}],"resolved":[],"artifacts":[],"verification":[]})
-		.to_string()
+	json!({"retained":[],"labels":[],"prose":"Continue the task."}).to_string()
 }
 
 fn calls(fixture: &Fixture) -> Vec<&'static str> {
@@ -3231,17 +3481,14 @@ async fn a_summarizer_revoked_during_its_call_is_never_adopted(mut fixture: Fixt
 	state.scoped = true;
 	state.revoke_summarizer = true;
 	state.context_policy = Some(recovery_policy(true));
-	state.jev_retention = Some(1.0);
 	*state.summary_text.lock().unwrap() = Some(valid_summary());
 	thinking_with_history(&mut fixture, 40);
 	let before = fixture.run.context.history.clone();
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Context(
-			aidash_domain::context::recovery::Failure::SummaryUnavailable
-		))
+		Err(Error::AuthorityRefused(ref refusal)) if refusal.tool == "compaction"
 	));
-	assert_eq!(fixture.run.context.history, before);
+	assert_history_preserved(&fixture.run.context.history, &before);
 	assert!(fixture.run.context.execution_summary.is_none());
 	assert!(!events(&fixture).contains(&"context.compacted".to_owned()));
 	assert_eq!(
@@ -3250,11 +3497,17 @@ async fn a_summarizer_revoked_during_its_call_is_never_adopted(mut fixture: Fixt
 	);
 	let calls = calls(&fixture);
 	let position = |name| calls.iter().position(|call| *call == name).unwrap();
-	assert!(position("summarizer.infer") < position("authority.summary_recheck"));
+	assert!(
+		position("summarizer.infer")
+			< calls
+				.iter()
+				.rposition(|call| *call == "authority.inference")
+				.unwrap()
+	);
 	assert_eq!(
 		calls
 			.iter()
-			.filter(|call| **call == "authority.summary_reserve")
+			.filter(|call| **call == "reservation.admit")
 			.count(),
 		1,
 		"the recheck charges no second call"
@@ -3263,10 +3516,9 @@ async fn a_summarizer_revoked_during_its_call_is_never_adopted(mut fixture: Fixt
 
 #[rstest]
 #[tokio::test]
-async fn a_revoked_summary_dependency_pauses_before_jev_or_inference(mut fixture: Fixture) {
+async fn a_revoked_summary_dependency_pauses_before_inference(mut fixture: Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.context_policy = Some(recovery_policy(true));
-	state.jev_retention = Some(1.0);
 	*state.summary_text.lock().unwrap() = Some(valid_summary());
 	thinking_with_history(&mut fixture, 40);
 	let originals = fixture.run.context.history.clone();
@@ -3283,12 +3535,12 @@ async fn a_revoked_summary_dependency_pauses_before_jev_or_inference(mut fixture
 		Err(Error::Forbidden)
 	));
 	// The restoration is saved under the step's lease; the step then pauses
-	// for authority before Jev or the model can read the restored originals.
+	// for authority before the model can read the restored originals.
 	assert_eq!(events(&fixture).last().unwrap(), "context.summary_revoked");
 	assert!(fixture.run.context.execution_summary.is_none());
-	assert_eq!(fixture.run.context.history, originals);
+	assert_history_preserved(&fixture.run.context.history, &originals);
 	let step = &calls(&fixture)[earlier..];
-	for provider in ["jev.ask", "provider.infer", "summarizer.infer"] {
+	for provider in ["provider.infer", "summarizer.infer"] {
 		assert!(!step.contains(&provider), "{provider}: {step:?}");
 	}
 	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), requests);
@@ -3299,7 +3551,6 @@ async fn a_revoked_summary_dependency_pauses_before_jev_or_inference(mut fixture
 async fn restored_originals_stay_paused_until_their_sources_are_readable(mut fixture: Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.context_policy = Some(recovery_policy(true));
-	state.jev_retention = Some(1.0);
 	*state.summary_text.lock().unwrap() = Some(valid_summary());
 	thinking_with_history(&mut fixture, 40);
 	advance_sources(&mut fixture).await.unwrap();
@@ -3334,7 +3585,7 @@ async fn restored_originals_stay_paused_until_their_sources_are_readable(mut fix
 	));
 	let step = &calls(&fixture)[earlier..];
 	assert!(step.contains(&"summary.dependencies"), "{step:?}");
-	for provider in ["jev.ask", "provider.infer", "summarizer.infer"] {
+	for provider in ["provider.infer", "summarizer.infer"] {
 		assert!(!step.contains(&provider), "{provider}: {step:?}");
 	}
 	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), requests);
@@ -3374,74 +3625,6 @@ async fn a_terminal_completion_settles_its_reservation_and_pauses(
 	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
 }
 
-// A trusted local Run releases no authority for Jev, yet its summary sources
-// can still be deleted while pruning is in flight.
-#[rstest]
-#[case::scoped(true)]
-#[case::local(false)]
-#[tokio::test]
-async fn a_summary_dependency_revoked_during_pruning_pauses_before_inference(
-	mut fixture: Fixture,
-	#[case] scoped: bool,
-) {
-	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
-	state.scoped = scoped;
-	state.context_policy = Some(recovery_policy(true));
-	state.jev_retention = Some(1.0);
-	*state.summary_text.lock().unwrap() = Some(valid_summary());
-	thinking_with_history(&mut fixture, 40);
-	let mut originals = fixture.run.context.history.clone();
-	advance_sources(&mut fixture).await.unwrap();
-	assert!(fixture.run.context.execution_summary.is_some());
-	// Force another insufficient pruning while the previous summary exists.
-	let earlier_head = fixture.run.context.journal.head;
-	thinking_with_history(&mut fixture, 40);
-	originals.extend(
-		fixture
-			.run
-			.context
-			.history
-			.iter()
-			.filter(|entry| entry.seq > earlier_head)
-			.cloned(),
-	);
-
-	// The check before pruning passes; the source is revoked before the
-	// check that follows it.
-	let earlier = calls(&fixture).len();
-	let checks = calls(&fixture)
-		.iter()
-		.filter(|call| **call == "summary.dependencies")
-		.count();
-	Arc::get_mut(&mut fixture.backend.0)
-		.unwrap()
-		.summary_checks_before_revocation = Some(checks + 1);
-	let requests = fixture.backend.0.requests.lock().unwrap().len();
-	assert!(matches!(
-		advance_sources(&mut fixture).await,
-		Err(Error::AuthorityRefused(ref refusal)) if refusal.tool == "compaction"
-	));
-	assert_eq!(events(&fixture).last().unwrap(), "context.summary_revoked");
-	assert!(fixture.run.context.execution_summary.is_none());
-	assert_eq!(fixture.run.context.history, originals);
-	let step = &calls(&fixture)[earlier..];
-	assert_eq!(
-		step.iter()
-			.filter(|call| **call == "summary.dependencies")
-			.count(),
-		2,
-		"{step:?}"
-	);
-	assert!(
-		step.contains(&"decision.rejected"),
-		"the staged decision and charged attempts must be settled: {step:?}"
-	);
-	for provider in ["provider.infer", "summarizer.infer"] {
-		assert!(!step.contains(&provider), "{provider}: {step:?}");
-	}
-	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), requests);
-}
-
 // A trusted local Run has no authority guard, yet its summary sources can
 // still be deleted while inference is in flight.
 #[rstest]
@@ -3455,14 +3638,13 @@ async fn a_summary_dependency_revoked_during_inference_discards_the_response(
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.scoped = scoped;
 	state.context_policy = Some(recovery_policy(true));
-	state.jev_retention = Some(1.0);
 	*state.summary_text.lock().unwrap() = Some(valid_summary());
 	thinking_with_history(&mut fixture, 40);
 	let originals = fixture.run.context.history.clone();
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(fixture.run.context.execution_summary.is_some());
 
-	// Every check before inference, before and after pruning, passes; the
+	// Every check before inference passes; the
 	// source is revoked while the ordinary model call is in flight.
 	let before_inference = 2;
 	let earlier = calls(&fixture).len();
@@ -3504,7 +3686,7 @@ async fn a_summary_dependency_revoked_during_inference_discards_the_response(
 	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
 	assert_eq!(events(&fixture).last().unwrap(), "context.summary_revoked");
 	assert!(fixture.run.context.execution_summary.is_none());
-	assert_eq!(fixture.run.context.history, originals);
+	assert_history_preserved(&fixture.run.context.history, &originals);
 }
 
 #[rstest]
@@ -3519,7 +3701,6 @@ async fn summary_derived_progress_is_stored_only_once_its_sources_are_rechecked(
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.scoped = scoped;
 	state.context_policy = Some(recovery_policy(true));
-	state.jev_retention = Some(1.0);
 	*state.summary_text.lock().unwrap() = Some(valid_summary());
 	thinking_with_history(&mut fixture, 40);
 	advance_sources(&mut fixture).await.unwrap();
@@ -3551,7 +3732,6 @@ async fn a_source_revoked_while_the_summarizer_runs_is_never_adopted(mut fixture
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.scoped = true;
 	state.context_policy = Some(recovery_policy(true));
-	state.jev_retention = Some(1.0);
 	*state.summary_text.lock().unwrap() = Some(valid_summary());
 	// No summary exists yet, so the checks are the ones before and after the
 	// reservation and the one after the summarizer call, made once authority
@@ -3566,7 +3746,7 @@ async fn a_source_revoked_while_the_summarizer_runs_is_never_adopted(mut fixture
 	));
 
 	assert!(fixture.run.context.execution_summary.is_none());
-	assert_eq!(fixture.run.context.history, before);
+	assert_history_preserved(&fixture.run.context.history, &before);
 	assert!(!events(&fixture).contains(&"context.compacted".to_owned()));
 	{
 		let attempts = fixture.backend.0.compaction_attempts.lock().unwrap();
@@ -3588,7 +3768,6 @@ async fn a_source_revoked_before_the_summarizer_call_is_never_disclosed(mut fixt
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.scoped = true;
 	state.context_policy = Some(recovery_policy(true));
-	state.jev_retention = Some(1.0);
 	*state.summary_text.lock().unwrap() = Some(valid_summary());
 	// The source is already revoked before the reservation: nothing is
 	// charged and nothing is disclosed.
@@ -3603,9 +3782,9 @@ async fn a_source_revoked_before_the_summarizer_call_is_never_disclosed(mut fixt
 
 	let calls = calls(&fixture);
 	assert!(!calls.contains(&"summarizer.infer"), "{calls:?}");
-	assert!(!calls.contains(&"authority.summary_reserve"), "{calls:?}");
+	assert!(!calls.contains(&"reservation.admit"), "{calls:?}");
 	assert!(fixture.run.context.execution_summary.is_none());
-	assert_eq!(fixture.run.context.history, before);
+	assert_history_preserved(&fixture.run.context.history, &before);
 	let attempts = fixture.backend.0.compaction_attempts.lock().unwrap();
 	assert_eq!(attempts.len(), 1);
 	assert_eq!(attempts[0].1, Some(Outcome::Unauthorized));
@@ -3616,9 +3795,7 @@ async fn a_source_revoked_before_the_summarizer_call_is_never_disclosed(mut fixt
 async fn a_source_revoked_while_the_reservation_holds_releases_it(mut fixture: Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.scoped = true;
-	state.summary_reservation = true;
 	state.context_policy = Some(recovery_policy(true));
-	state.jev_retention = Some(1.0);
 	*state.summary_text.lock().unwrap() = Some(valid_summary());
 	// The check before the reservation passes; the source is revoked while
 	// the reservation, which may wait on remote admission, is acquired.
@@ -3635,8 +3812,8 @@ async fn a_source_revoked_while_the_reservation_holds_releases_it(mut fixture: F
 	assert!(!calls.contains(&"summarizer.infer"), "{calls:?}");
 	assert!(!calls.contains(&"reservation.settle"), "{calls:?}");
 	let position = |name| calls.iter().position(|call| *call == name).unwrap();
-	assert!(position("authority.summary_reserve") < position("reservation.abort"));
-	assert_eq!(fixture.run.context.history, before);
+	assert!(position("reservation.admit") < position("reservation.abort"));
+	assert_history_preserved(&fixture.run.context.history, &before);
 	let attempts = fixture.backend.0.compaction_attempts.lock().unwrap();
 	assert_eq!(attempts.len(), 1);
 	assert_eq!(attempts[0].1, Some(Outcome::Unauthorized));
@@ -3647,7 +3824,6 @@ async fn a_source_revoked_while_the_reservation_holds_releases_it(mut fixture: F
 async fn a_trusted_local_summary_rechecks_its_sources_after_the_call(mut fixture: Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.context_policy = Some(recovery_policy(true));
-	state.jev_retention = Some(1.0);
 	*state.summary_text.lock().unwrap() = Some(valid_summary());
 	// No authority guard holds; the checks before the call pass and the
 	// source is deleted while the summarizer call is in flight.
@@ -3661,14 +3837,14 @@ async fn a_trusted_local_summary_rechecks_its_sources_after_the_call(mut fixture
 	));
 
 	let calls = calls(&fixture);
-	assert!(!calls.contains(&"authority.summary_reserve"), "{calls:?}");
+	assert!(!calls.contains(&"reservation.admit"), "{calls:?}");
 	let summarized = calls.iter().position(|call| *call == "summarizer.infer");
 	let last_check = calls
 		.iter()
 		.rposition(|call| *call == "summary.dependencies");
 	assert!(summarized.is_some() && summarized < last_check, "{calls:?}");
 	assert!(fixture.run.context.execution_summary.is_none());
-	assert_eq!(fixture.run.context.history, before);
+	assert_history_preserved(&fixture.run.context.history, &before);
 	assert!(!events(&fixture).contains(&"context.compacted".to_owned()));
 	let attempts = fixture.backend.0.compaction_attempts.lock().unwrap();
 	assert_eq!(attempts.len(), 1);
@@ -3683,7 +3859,6 @@ async fn a_carried_source_revoked_while_the_summarizer_runs_is_never_readopted(
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.scoped = true;
 	state.context_policy = Some(recovery_policy(true));
-	state.jev_retention = Some(1.0);
 	*state.summary_text.lock().unwrap() = Some(valid_summary());
 	thinking_with_history(&mut fixture, 40);
 	advance_sources(&mut fixture).await.unwrap();
@@ -3693,7 +3868,12 @@ async fn a_carried_source_revoked_while_the_summarizer_runs_is_never_readopted(
 	summary.dependencies.message_ids.insert(carried);
 	let first = summary.digest.clone();
 	thinking_with_history(&mut fixture, 40);
-	// The checks before and after pruning and before and after the second
+	fixture
+		.backend
+		.journal_context(&fixture.run, fixture.backend.0.token)
+		.await
+		.unwrap();
+	// The checks before and after the second
 	// reservation pass; `carried` is revoked while the summarizer call is in
 	// flight.
 	let checks = calls(&fixture)
@@ -3728,10 +3908,10 @@ async fn a_carried_source_revoked_while_the_summarizer_runs_is_never_readopted(
 
 #[rstest]
 #[tokio::test]
-async fn imported_history_is_journaled_whole_before_pruning(mut fixture: Fixture) {
+async fn imported_history_is_journaled_whole_before_summary(mut fixture: Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
-	state.context_policy = Some(recovery_policy(false));
-	state.jev_retention = Some(0.0);
+	state.context_policy = Some(recovery_policy(true));
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
 	thinking_with_history(&mut fixture, 40);
 	// A pre-journal Run stores bare events and no cursor; loading imports them.
 	let mut stored = serde_json::to_value(&fixture.run.context).unwrap();
@@ -3743,50 +3923,251 @@ async fn imported_history_is_journaled_whole_before_pruning(mut fixture: Fixture
 		fixture.run.context.journal.imported_through,
 		originals.len() as u64
 	);
-	// A cached source observation means no save precedes compaction.
-	fixture.run.context.source_observation = Some(
-		aidash_domain::context::sources::SourceObservation::new(
-			"0:0:0".into(),
-			aidash_domain::registry::rules::digest(&json!("null")),
-			json!({"memory":null,"skill_context":"","semantic_memory":null}),
-		)
-		.unwrap(),
-	);
 	advance_sources(&mut fixture).await.unwrap();
-	assert!(!events(&fixture).contains(&"run.sources_observed".to_owned()));
-	assert!(
-		fixture.run.context.history.len() < originals.len(),
-		"Jev pruned the saved projection"
-	);
+	assert_history_preserved(&fixture.run.context.history, &originals);
 	let journal = fixture
 		.backend
 		.context_journal(fixture.run.id, 1, u64::MAX >> 1)
 		.await
 		.unwrap();
-	assert_eq!(journal, originals);
+	assert_history_preserved(&journal, &originals);
 	let calls = calls(&fixture);
-	let position = |name| calls.iter().position(|call| *call == name).unwrap();
-	assert!(position("journal") < position("jev.ask"));
+	assert!(calls.contains(&"journal"));
+	assert!(!calls.contains(&"summarizer.infer"));
+}
+
+#[rstest]
+#[case::provider_limit_absent(None, 4096)]
+#[case::provider_limit_present(Some(2048), 2048)]
+#[case::provider_limit_below_step(Some(512), 512)]
+#[tokio::test]
+async fn summary_output_exceeds_step_limit_but_respects_provider_limit(
+	mut fixture: Fixture,
+	#[case] provider_limit: Option<u32>,
+	#[case] expected: u32,
+) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.scoped = true;
+	state.context_policy = Some(recovery_policy(true));
+	state.summarizer_output_tokens = 1024;
+	state.summarizer_provider_limit = provider_limit;
+	state.summarizer_window = 82_000;
+	state.model_reasoning = true;
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	// Replaying the prefix would expose the memory recall. The summary uses
+	// its standalone request, with the output budget available to the summary.
+	fixture.run.context.push(ContextEvent::MemoryRecall {
+		sources: vec![],
+		unavailable: true,
+		content: None,
+	});
+	thinking_with_history(&mut fixture, 40);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(events(&fixture).last().unwrap(), "context.compacted");
+	{
+		let requests = fixture.backend.0.requests.lock().unwrap();
+		let summary = requests
+			.iter()
+			.find(|request| request.response_format.is_some())
+			.unwrap();
+		assert_eq!(summary.max_output_tokens, expected);
+		assert_eq!(
+			fixture.backend.0.reservations.lock().unwrap()[0],
+			(82_000, expected)
+		);
+		let configs = fixture.backend.0.provider_configs.lock().unwrap();
+		let config = configs.last().unwrap();
+		assert_eq!(
+			serde_json::to_value(config.reasoning_effort).unwrap(),
+			json!("none")
+		);
+		assert_eq!(config.model_id, "fixture");
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	let configs = fixture.backend.0.provider_configs.lock().unwrap();
+	assert_eq!(
+		serde_json::to_value(configs.last().unwrap().reasoning_effort).unwrap(),
+		json!("medium")
+	);
+}
+
+#[rstest]
+#[case::retry_succeeds(1, true)]
+#[case::retry_also_truncated(2, false)]
+#[tokio::test]
+async fn truncated_summary_retries_once_with_a_smaller_range(
+	mut fixture: Fixture,
+	#[case] truncations: u32,
+	#[case] succeeds: bool,
+) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.context_policy = Some(recovery_policy(true));
+	state.scoped = true;
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	*state.summary_truncations.lock().unwrap() = truncations;
+	thinking_with_history(&mut fixture, 40);
+	// Repeated reads asked for this summary while the request fits, so even
+	// a retry that is truncated again does not pause the Run (ADR 0125).
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		events(&fixture).last().unwrap() == "context.summary_skipped",
+		!succeeds
+	);
+	let attempts = fixture.backend.0.compaction_attempts.lock().unwrap();
+	assert_eq!(attempts.len(), 2);
+	assert_eq!(attempts[0].1, Some(Outcome::Invalid));
+	assert_eq!(
+		attempts[1].1,
+		Some(if succeeds {
+			Outcome::Adopted
+		} else {
+			Outcome::Invalid
+		})
+	);
+	assert!(attempts[1].0.source_through_seq < attempts[0].0.source_through_seq);
+	assert_eq!(fixture.run.context.execution_summary.is_some(), succeeds);
+	let calls = calls(&fixture);
+	assert_eq!(
+		calls
+			.iter()
+			.filter(|call| **call == "reservation.admit")
+			.count(),
+		2
+	);
+	assert_eq!(
+		calls
+			.iter()
+			.filter(|call| **call == "reservation.settle")
+			.count(),
+		2
+	);
+	// Each physical summary call is reserved under its own attempt, never
+	// under the lease shared by the step.
+	let reserved = fixture.backend.0.summary_reservations.lock().unwrap();
+	assert_eq!(
+		*reserved,
+		attempts
+			.iter()
+			.map(|attempt| attempt.0.id)
+			.collect::<Vec<_>>()
+	);
+	assert!(!reserved.contains(&fixture.backend.0.token));
+	let usage = fixture.backend.0.usage.lock().unwrap();
+	let summaries: Vec<_> = usage
+		.iter()
+		.filter(|(attempt, _)| attempt.purpose == UsagePurpose::Summary)
+		.collect();
+	let [(first, _), (retry, _)] = summaries.as_slice() else {
+		panic!("expected two summary dispatches");
+	};
+	assert_ne!(first.attempt, retry.attempt);
+	let first_call = first.model_call.as_ref().unwrap();
+	let retry_call = retry.model_call.as_ref().unwrap();
+	assert!(first_call.retry_key.is_some());
+	assert_eq!(first_call.retry_key, retry_call.retry_key);
 }
 
 #[rstest]
 #[tokio::test]
-async fn summary_output_is_capped_at_the_summarizer_limit(mut fixture: Fixture) {
+async fn truncated_native_summary_retries_with_whole_model_turns(mut fixture: Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.context_policy = Some(recovery_policy(true));
-	state.jev_retention = Some(1.0);
-	state.summarizer_output_tokens = 1024;
 	*state.summary_text.lock().unwrap() = Some(valid_summary());
-	thinking_with_history(&mut fixture, 40);
+	*state.summary_truncations.lock().unwrap() = 1;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	for i in 0..20 {
+		let id = format!("call-{i}");
+		fixture.run.context.push(ContextEvent::Assistant {
+			provider_activity: vec![],
+			epoch: i,
+			text: "working".into(),
+			calls: vec![id.clone()],
+			reasoning: None,
+		});
+		fixture.run.context.push(ContextEvent::tool(
+			call(&id, "read", json!({})),
+			json!("data"),
+		));
+	}
+	fixture.run.context.journal.inferred_through = fixture.run.context.journal.head;
+	fixture.run.context.offload_reads.summary_pending = true;
 	advance_sources(&mut fixture).await.unwrap();
-	assert_eq!(events(&fixture).last().unwrap(), "context.compacted");
+	let attempts = fixture.backend.0.compaction_attempts.lock().unwrap();
+	assert_eq!(attempts.len(), 2);
+	let first = attempts[0].0.source_through_seq;
+	let second = attempts[1].0.source_through_seq;
+	assert_eq!(second * 2, first);
+	assert_eq!(second % 2, 0, "a call and its result must stay together");
+	assert_eq!(attempts[1].1, Some(Outcome::Adopted));
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_offloaded_original_larger_than_the_summarizer_window_stays_a_marker(
+	mut fixture: Fixture,
+) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.context_policy = Some(recovery_policy(true));
+	state.summarizer_window = 20_000;
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	for i in 0..20 {
+		let id = format!("call-{i}");
+		fixture.run.context.push(ContextEvent::Assistant {
+			provider_activity: vec![],
+			epoch: i,
+			text: "working".into(),
+			calls: vec![id.clone()],
+			reasoning: None,
+		});
+		let result = if i == 0 {
+			json!("h".repeat(200_000))
+		} else {
+			json!("data")
+		};
+		fixture
+			.run
+			.context
+			.push(ContextEvent::tool(call(&id, "read", json!({})), result));
+	}
+	fixture.run.context.journal.inferred_through = fixture.run.context.journal.head;
+	// The oldest result was offloaded: its original is only in the Journal.
+	fixture.backend.0.journal.lock().unwrap().extend(
+		fixture
+			.run
+			.context
+			.history
+			.iter()
+			.map(|entry| (fixture.run.id, entry.clone())),
+	);
+	let entry = &mut fixture.run.context.history[1];
+	let ContextEvent::Tool { result, .. } = &mut entry.event else {
+		unreachable!()
+	};
+	*result = aidash_application::context::offload::marker(entry.seq, result);
+	fixture.run.context.offloaded.get_or_insert_default();
+	fixture.run.context.offload_reads.summary_pending = true;
+	advance_sources(&mut fixture).await.unwrap();
+	let attempts = fixture.backend.0.compaction_attempts.lock().unwrap();
+	assert_eq!(
+		attempts.last().unwrap().1,
+		Some(Outcome::Adopted),
+		"{attempts:?}"
+	);
+	assert_eq!(attempts.last().unwrap().0.source_from_seq, 1);
+	// The huge original went back to its marker instead of dropping the
+	// turns after it.
+	assert!(attempts.last().unwrap().0.source_through_seq > 2);
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	let summary = requests
 		.iter()
 		.find(|request| request.response_format.is_some())
 		.unwrap();
-	// The policy default (4096) is clamped to the pinned summarizer's limit.
-	assert_eq!(summary.max_output_tokens, 1024);
+	assert!(
+		!serde_json::to_string(summary)
+			.unwrap()
+			.contains(&"h".repeat(1000))
+	);
 }
 
 fn fixture_with(configure: impl FnOnce(&mut State)) -> Fixture {
@@ -3953,7 +4334,7 @@ async fn new_input_mid_stream_discards_the_attempt_and_replans_with_it(fixture: 
 		Step::Offer(InferenceProgress::ToolCall {
 			index: 0,
 			id: Some("call-1".into()),
-			name: Some("workspace_write".into()),
+			name: Some("thread_write".into()),
 			argument_bytes: 12,
 		}),
 		Step::Sleep(FLUSH_INTERVAL * 2),
@@ -3968,7 +4349,7 @@ async fn new_input_mid_stream_discards_the_attempt_and_replans_with_it(fixture: 
 	assert_eq!(fixture.run.step, 0);
 	assert_eq!(
 		fixture.backend.events().last().unwrap(),
-		"run.message_received"
+		"execution.message_received"
 	);
 	assert_eq!(fixture.backend.outcomes(), [[ProgressOutcome::Discarded]]);
 	let calls = fixture.backend.calls();
@@ -4000,20 +4381,30 @@ async fn new_input_mid_stream_discards_the_attempt_and_replans_with_it(fixture: 
 }
 
 #[rstest]
+#[case::local(false, 1)]
+#[case::remote(true, 10)]
 #[tokio::test(start_paused = true)]
-async fn revoked_authority_mid_stream_interrupts_and_stops_progress(fixture: Fixture) {
+async fn revoked_authority_mid_stream_interrupts_and_stops_progress(
+	fixture: Fixture,
+	#[case] remote: bool,
+	#[case] seconds: u64,
+) {
 	// Arrange
 	let metrics = Metrics::default();
 	let _recorder = metrics::set_default_local_recorder(&metrics);
 	let mut fixture = thinking(fixture);
-	Arc::get_mut(&mut fixture.backend.0).unwrap().deny_recheck = true;
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.deny_recheck = true;
+	state.remote_home = remote;
 	fixture.backend.script(
-		(0..50)
+		(0..150)
 			.flat_map(|_| [text("chunk "), Step::Sleep(Duration::from_millis(100))])
 			.collect(),
 	);
 	// Act
+	let started = tokio::time::Instant::now();
 	let result = advance_sources(&mut fixture).await;
+	assert_eq!(started.elapsed(), Duration::from_secs(seconds));
 	// Assert
 	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(
@@ -4178,7 +4569,7 @@ fn direct_skill(fixture: &mut Fixture) {
 fn run_message(fixture: &mut Fixture) {
 	let id = Uuid::from_u128(0x20);
 	let content = "Also include the rollback steps.";
-	let workspace_id = fixture.run.workspace_id;
+	let thread_id = fixture.run.thread_id;
 	let created_at = fixture.run.updated_at;
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.tools = default_tools();
@@ -4189,10 +4580,11 @@ fn run_message(fixture: &mut Fixture) {
 		idempotency_key: "input-2".into(),
 		message_id: Some(id),
 		reference_only: false,
+		is_data: false,
 	}]);
 	state.messages = vec![Message {
 		id,
-		workspace_id,
+		thread_id,
 		sender: "human".into(),
 		content: content.into(),
 		idempotency_key: Some("input-2".into()),
@@ -4210,45 +4602,40 @@ fn run_message_catch_up(fixture: &mut Fixture) {
 
 /// Agents without an exposure policy advertise the current builtins. Existing
 /// Runs retain their pinned workspace_read 1.0.0 definition independently.
-/// Baselines are compact `serde_json` output of the captured `ModelRequest`.
+/// Catch-up restricts the advertised tools to the thread reader.
 #[rstest]
 #[case::default_tools(
 	plain_agent,
-	&default_tools(),
-	include_str!("../../../../tests/fixtures/legacy_model_request_default_tools.json")
+	&default_tools()
 )]
 #[case::registry_skill(
 	registry_skill,
-	&default_tools(),
-	include_str!("../../../../tests/fixtures/legacy_model_request_registry_skill.json")
+	&default_tools()
 )]
 #[case::direct_skill(
 	direct_skill,
-	&["workspace_read", "human_request", "skill_list", "skill_load", "skill_read"],
-	include_str!("../../../../tests/fixtures/legacy_model_request_direct_skill.json")
+	&["thread_read", "human_request", "skill_list", "skill_load", "skill_read"]
 )]
 #[case::run_message_catch_up(
 	run_message_catch_up,
-	&["workspace_read"],
-	include_str!("../../../../tests/fixtures/legacy_model_request_run_message_catch_up.json")
+	&["thread_read"]
 )]
 #[tokio::test]
-async fn legacy_thinking_request_matches_byte_baseline(
+async fn native_thinking_advertises_the_bound_tools(
 	mut fixture: Fixture,
 	#[case] arrange: fn(&mut Fixture),
 	#[case] advertised: &[&str],
-	#[case] baseline: &str,
 ) {
 	// Arrange: fixed identities keep the serialized context reproducible.
-	let workspace = Uuid::from_u128(0x10);
+	let thread = Uuid::from_u128(0x10);
 	let task = Uuid::from_u128(0x11);
 	fixture.run.id = Uuid::from_u128(0x12);
-	fixture.run.workspace_id = workspace;
+	fixture.run.thread_id = thread;
 	fixture.run.task_id = task;
 	{
 		let mut home = fixture.backend.0.task.lock().unwrap();
 		home.id = task;
-		home.workspace_id = workspace;
+		home.thread_id = thread;
 	}
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	arrange(&mut fixture);
@@ -4270,15 +4657,14 @@ async fn legacy_thinking_request_matches_byte_baseline(
 			.collect::<Vec<_>>(),
 		sorted
 	);
-	assert_eq!(serde_json::to_string(request).unwrap(), baseline.trim());
+	assert!(request.disable_provider_transforms);
 }
 
 #[rstest]
 #[tokio::test]
-async fn structured3_advertises_subnode_workspace_reads(mut fixture: Fixture) {
+async fn structured3_advertises_subnode_thread_reads(mut fixture: Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.tools = default_tools();
-	state.projection = ProjectionVersion::Native;
 	state.harness_contract = aidash_domain::harness_contract::HarnessContract::Structured3;
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	advance_sources(&mut fixture).await.unwrap();
@@ -4286,19 +4672,177 @@ async fn structured3_advertises_subnode_workspace_reads(mut fixture: Fixture) {
 	let reader = requests[0]
 		.tools
 		.iter()
-		.find(|tool| tool.name == "workspace_read")
+		.find(|tool| tool.name == "thread_read")
 		.unwrap();
-	assert!(
-		reader.parameters["properties"]
-			.get("workspace_id")
-			.is_some()
-	);
+	assert!(reader.parameters["properties"].get("thread_id").is_some());
 	assert!(reader.description.contains("Subnode"));
 }
 
-/// The step state a Legacy request carries.
+/// Request contents collected from the typed Native envelopes.
 fn step_state(request: &ModelRequest) -> Value {
-	serde_json::to_value(request).unwrap()["context"]["current"].clone()
+	use aidash_domain::projection::native::{NativeMessage, Source};
+	let ModelContext::Native(native) = &request.context else {
+		panic!("expected a Native request");
+	};
+	let mut state = serde_json::Map::new();
+	for envelope in &native.attachments {
+		let source = serde_json::to_value(envelope.source).unwrap();
+		state.insert(source.as_str().unwrap().into(), envelope.content.clone());
+	}
+	for envelope in native.history.iter().flat_map(|message| match message {
+		NativeMessage::Data { envelope } if envelope.source == Source::Evidence => {
+			vec![envelope]
+		}
+		NativeMessage::StepState { state, harness } => {
+			std::iter::once(state).chain(harness.iter()).collect()
+		}
+		_ => vec![],
+	}) {
+		if let Some(content) = envelope.content.as_object() {
+			for (key, value) in content {
+				match (state.get_mut(key), value) {
+					(Some(Value::Array(items)), Value::Array(more)) => items.extend(more.clone()),
+					_ => {
+						state.insert(key.clone(), value.clone());
+					}
+				}
+			}
+		}
+	}
+	if let Value::Object(values) = serde_json::from_str::<Value>(&native.volatile).unwrap() {
+		state.extend(values);
+	}
+	Value::Object(state)
+}
+
+#[rstest]
+#[tokio::test]
+async fn subnode_results_reach_the_model_inside_a_data_envelope(mut fixture: Fixture) {
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	run_message(&mut fixture);
+	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
+
+	let input = backend.inputs.get_mut().unwrap().first_mut().unwrap();
+	let mut value = serde_json::to_value(&*input).unwrap();
+	value["is_data"] = json!(true);
+	*input = serde_json::from_value(value).unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let state = match &requests[0].context {
+		// Run messages are evidence in history (#942).
+		ModelContext::Native(value) => value
+			.history
+			.iter()
+			.find_map(|message| match message {
+				aidash_domain::projection::native::NativeMessage::Data { envelope }
+					if envelope.source == aidash_domain::projection::native::Source::Evidence =>
+				{
+					Some(envelope.content.clone())
+				}
+				_ => None,
+			})
+			.unwrap(),
+		_ => panic!("unexpected projection"),
+	};
+	assert_eq!(state["run_messages"][0]["trust"], "data");
+	assert_eq!(state["run_messages"][0]["source"], "subnode_result");
+	assert_eq!(
+		state["run_messages"][0]["content"]["content"],
+		"Also include the rollback steps."
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn summarized_subnode_results_remain_data_references(mut fixture: Fixture) {
+	run_message_catch_up(&mut fixture);
+	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	let input = backend.inputs.get_mut().unwrap().first_mut().unwrap();
+	let mut value = serde_json::to_value(&*input).unwrap();
+	value["is_data"] = json!(true);
+	*input = serde_json::from_value(value).unwrap();
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	advance_sources(&mut fixture).await.unwrap();
+	{
+		let requests = fixture.backend.0.requests.lock().unwrap();
+		let state = step_state(requests.last().unwrap());
+		assert_eq!(state["run_messages"][0]["trust"], "data");
+		assert_eq!(
+			state["run_messages"][0]["content"]["requires_thread_read"],
+			false
+		);
+		assert!(
+			!state
+				.to_string()
+				.contains("Also include the rollback steps.")
+		);
+	}
+	fixture.run.context.run_message_summary_seq = 2;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	advance_sources(&mut fixture).await.unwrap();
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let state = step_state(requests.last().unwrap());
+	assert_eq!(state["subnode_results"]["items"][0]["trust"], "data");
+	assert_eq!(
+		state["subnode_results"]["items"][0]["content"]["record"]["id"],
+		json!(Uuid::from_u128(0x20))
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn subnode_results_taken_in_by_media_remain_data_references(mut fixture: Fixture) {
+	run_message(&mut fixture);
+	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	let input = backend.inputs.get_mut().unwrap().first_mut().unwrap();
+	let mut value = serde_json::to_value(&*input).unwrap();
+	value["is_data"] = json!(true);
+	*input = serde_json::from_value(value).unwrap();
+	fixture.run.state = RunState::Thinking(ThinkingState {
+		media_intake_through_seq: Some(2),
+		..ThinkingState::default()
+	});
+	advance_sources(&mut fixture).await.unwrap();
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let state = step_state(requests.last().unwrap());
+	assert_eq!(state["subnode_results"]["items"][0]["trust"], "data");
+	assert_eq!(
+		state["subnode_results"]["items"][0]["content"]["record"]["id"],
+		json!(Uuid::from_u128(0x20))
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn old_subnode_result_references_are_bounded_and_remain_discoverable(mut fixture: Fixture) {
+	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	*backend.inputs.get_mut().unwrap() = (1..=500)
+		.map(|seq| RunInput {
+			seq,
+			sender: "member".into(),
+			content: "result".into(),
+			idempotency_key: format!("result-{seq}"),
+			message_id: Some(Uuid::from_u128(seq as u128)),
+			reference_only: false,
+			is_data: true,
+		})
+		.collect();
+	fixture.run.context.run_message_summary_seq = 500;
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	advance_sources(&mut fixture).await.unwrap();
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let state = step_state(requests.last().unwrap());
+	let results = &state["subnode_results"];
+	assert_eq!(results["older_available"], true);
+	let items = results["items"].as_array().unwrap();
+	assert!(!items.is_empty() && items.len() < 500);
+	assert_eq!(items.last().unwrap()["content"]["seq"], 500);
+	assert!(
+		results["instruction"]
+			.as_str()
+			.unwrap()
+			.contains("thread_observe")
+	);
 }
 
 #[rstest]
@@ -4464,6 +5008,30 @@ impl Scripted {
 			keys: Mutex::new(vec![]),
 		})
 	}
+	/// A tool bound from `descriptor` as `identity`, with the contract the
+	/// Binding admits: its identity is the descriptor's, never a built-in one.
+	fn bound(
+		descriptor: &aidash_domain::tool::providers::ToolDescriptor,
+		identity: QualifiedRef,
+		specification: ToolSpec,
+	) -> Arc<Self> {
+		let contract = descriptor.declared_contract(identity).unwrap();
+		assert!(matches!(
+			contract.identity,
+			aidash_domain::tool::ToolIdentity::Descriptor(_)
+		));
+		Arc::new(Self {
+			mcp: false,
+			specification,
+			contract,
+			external_target: None,
+			outputs: Mutex::new(Default::default()),
+			connection_errors: Mutex::new(Default::default()),
+			invalid_errors: Mutex::new(Default::default()),
+			invocations: Mutex::new(0),
+			keys: Mutex::new(vec![]),
+		})
+	}
 	/// A Tenant's HTTP tool, whose calls wait for a Tool call approval.
 	fn tenant(name: &str) -> Arc<Self> {
 		Arc::new(Self {
@@ -4524,23 +5092,6 @@ impl Scripted {
 	}
 	fn invocations(&self) -> usize {
 		*self.invocations.lock().unwrap()
-	}
-	fn research(operation: aidash_domain::research::Operation) -> Arc<Self> {
-		Arc::new(Self {
-			mcp: false,
-			specification: ToolSpec {
-				name: aidash_domain::tool::providers::research_alias(operation).into(),
-				description: "Research fixture".into(),
-				parameters: json!({"type":"object"}),
-			},
-			contract: aidash_domain::tool::providers::research_contract(operation),
-			external_target: None,
-			outputs: Mutex::new(Default::default()),
-			connection_errors: Mutex::new(Default::default()),
-			invalid_errors: Mutex::new(Default::default()),
-			invocations: Mutex::new(0),
-			keys: Mutex::new(vec![]),
-		})
 	}
 }
 #[async_trait]
@@ -4669,7 +5220,6 @@ impl DeferredSnapshot {
 			remote: false,
 			bindings: self.bindings,
 			definitions: self.definitions,
-			foreign_agents: vec![],
 			agent_plugins: vec![],
 		}
 	}
@@ -4816,15 +5366,9 @@ async fn deferred_catalog(fixture: &Fixture) -> Vec<exposure::Capability> {
 			.await
 			.unwrap();
 	let snapshot = fixture.run.context.binding_snapshot.as_deref().unwrap();
-	exposure_catalog(
-		&fixture.backend,
-		&fixture.run,
-		snapshot,
-		&tools,
-		fixture.backend.0.harness_contract,
-	)
-	.await
-	.unwrap()
+	exposure_catalog(&fixture.backend, &fixture.run, snapshot, &tools)
+		.await
+		.unwrap()
 }
 fn alias_of(catalog: &[exposure::Capability], identity: &exposure::CapabilityIdentity) -> String {
 	catalog
@@ -4881,6 +5425,25 @@ fn last_write(fixture: &Fixture) -> (String, Run) {
 		.last()
 		.unwrap()
 		.clone()
+}
+
+fn original_tool_result(fixture: &Fixture, saved: &Run) -> Value {
+	let entry = saved.context.history.last().expect("tool result");
+	let ContextEvent::Tool { result, .. } = &entry.event else {
+		panic!("expected tool result")
+	};
+	if !aidash_application::context::offload::is_marker(result) {
+		return result.clone();
+	}
+	let journal = fixture.backend.0.journal.lock().unwrap();
+	let original = journal
+		.iter()
+		.find(|(id, original)| *id == saved.id && original.seq == entry.seq)
+		.expect("offloaded original in journal");
+	let ContextEvent::Tool { result, .. } = &original.1.event else {
+		panic!("expected journal tool result")
+	};
+	result.clone()
 }
 
 #[rstest]
@@ -5037,7 +5600,7 @@ async fn a_woken_shell_can_finish_when_poll_is_not_model_visible(mut fixture: Fi
 
 #[rstest]
 #[tokio::test]
-async fn workspace_wait_keeps_a_task_event_that_arrived_before_wait_commit(mut fixture: Fixture) {
+async fn thread_wait_keeps_a_task_event_that_arrived_before_wait_commit(mut fixture: Fixture) {
 	let wait = Scripted::new(
 		ToolSpec {
 			name: "workspace_wait".into(),
@@ -5050,10 +5613,11 @@ async fn workspace_wait_keeps_a_task_event_that_arrived_before_wait_commit(mut f
 	let task = Uuid::new_v4();
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.custom.insert("workspace_wait".into(), wait);
-	state.workspace_events.lock().unwrap().push(WorkspaceEvent {
+	state.workspace_events.lock().unwrap().push(ThreadEvent {
 		generation: 42,
 		task_id: task,
 		status: "COMPLETED".into(),
+		duty_event: None,
 	});
 	respond(
 		&mut fixture.run,
@@ -5061,21 +5625,67 @@ async fn workspace_wait_keeps_a_task_event_that_arrived_before_wait_commit(mut f
 	);
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(
-		matches!(&fixture.run.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Workspace { .. }))
+		matches!(&fixture.run.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::TaskWait { .. }))
 	);
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
-	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result["reason"] == "workspace_event" && result["changes"][0]["task_id"] == json!(task))));
-	assert_eq!(fixture.run.recovery.workspace_event_cursor, Some(42));
+	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result["reason"] == "thread_event" && result["changes"][0]["task_id"] == json!(task))));
+	assert_eq!(fixture.run.recovery.thread_event_cursor, Some(42));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+/// A booked Duty event wakes the wait, and its content comes as data in the
+/// result, never as a person's input (#1011).
+#[rstest]
+#[tokio::test]
+async fn thread_wait_returns_a_booked_duty_event_as_data(mut fixture: Fixture) {
+	let wait = Scripted::new(
+		ToolSpec {
+			name: "workspace_wait".into(),
+			description: "Wait".into(),
+			parameters: json!({"type":"object"}),
+		},
+		"workspace_wait",
+	);
+	*wait.outputs.lock().unwrap() = [json!({"wait_seconds":3600})].into();
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.custom.insert("workspace_wait".into(), wait);
+	state.workspace_events.lock().unwrap().push(ThreadEvent {
+		generation: 7,
+		task_id: Uuid::nil(),
+		status: "duty_event".into(),
+		duty_event: Some(
+			json!({"kind":"duty_event","trigger":"webhook","payload":{"conclusion":"success"}}),
+		),
+	});
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"call-1",
+			"workspace_wait",
+			json!({"on_trigger": Uuid::nil()}),
+		)],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(fixture.run.context.events().any(
+		|event| matches!(event, ContextEvent::Tool { result, .. }
+		if result["reason"] == "duty_event"
+			&& result["changes"][0]["kind"] == "duty_event"
+			&& result["changes"][0]["payload"]["conclusion"] == "success")
+	));
+	assert_eq!(fixture.run.recovery.thread_event_cursor, Some(7));
 }
 
 #[rstest]
 #[case::default_no_children(json!({}), false, 300)]
 #[case::default_pending_children(json!({}), true, 3600)]
-#[case::maximum(json!({"seconds":9999}), false, 3600)]
+#[case::hours(json!({"seconds":9999}), false, 9999)]
+// A Stint sleeps through a long wait, up to 30 days (#1009, #1011).
+#[case::maximum(json!({"seconds":99_999_999}), false, 2_592_000)]
 #[tokio::test]
-async fn workspace_wait_defaults_and_clamps_its_ceiling(
+async fn thread_wait_defaults_and_clamps_its_ceiling(
 	mut fixture: Fixture,
 	#[case] arguments: Value,
 	#[case] pending: bool,
@@ -5103,7 +5713,7 @@ async fn workspace_wait_defaults_and_clamps_its_ceiling(
 	let RunState::Waiting(wait) = &fixture.run.state else {
 		panic!("Run did not wait")
 	};
-	let WaitingState::Workspace { wake_at, .. } = wait.as_ref() else {
+	let WaitingState::TaskWait { wake_at, .. } = wait.as_ref() else {
 		panic!("wrong wait")
 	};
 	assert!(*wake_at >= before + chrono::Duration::seconds(seconds));
@@ -5112,7 +5722,7 @@ async fn workspace_wait_defaults_and_clamps_its_ceiling(
 
 #[rstest]
 #[tokio::test]
-async fn workspace_wait_defaults_to_an_hour_for_an_unfinished_owned_nonchild_task(
+async fn thread_wait_defaults_to_an_hour_for_an_unfinished_owned_nonchild_task(
 	mut fixture: Fixture,
 ) {
 	let wait = Scripted::new(
@@ -5134,7 +5744,7 @@ async fn workspace_wait_defaults_to_an_hour_for_an_unfinished_owned_nonchild_tas
 	let before = chrono::Utc::now();
 	advance_sources(&mut fixture).await.unwrap();
 	assert!(
-		matches!(&fixture.run.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Workspace { wake_at, .. } if *wake_at >= before + chrono::Duration::hours(1)))
+		matches!(&fixture.run.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::TaskWait { wake_at, .. } if *wake_at >= before + chrono::Duration::hours(1)))
 	);
 }
 
@@ -5172,7 +5782,7 @@ async fn an_answer_with_children_pending_sleeps_only_as_long_as_something_can_wa
 	let RunState::Waiting(wait) = &fixture.run.state else {
 		panic!("Run did not wait: {:?}", fixture.run.state)
 	};
-	let WaitingState::Workspace { wake_at, .. } = wait.as_ref() else {
+	let WaitingState::TaskWait { wake_at, .. } = wait.as_ref() else {
 		panic!("wrong wait")
 	};
 	assert!(*wake_at >= before + chrono::Duration::seconds(seconds));
@@ -5208,7 +5818,7 @@ async fn a_completion_refused_for_children_sleeps_only_as_long_as_something_can_
 	let RunState::Waiting(wait) = &fixture.run.state else {
 		panic!("Run did not wait: {:?}", fixture.run.state)
 	};
-	let WaitingState::Workspace { wake_at, .. } = wait.as_ref() else {
+	let WaitingState::TaskWait { wake_at, .. } = wait.as_ref() else {
 		panic!("wrong wait")
 	};
 	assert!(*wake_at >= before + chrono::Duration::seconds(seconds));
@@ -5231,10 +5841,11 @@ async fn a_wake_says_how_many_older_changes_it_left_out(mut fixture: Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.custom.insert("workspace_wait".into(), wait);
 	state.events_dropped.store(8, Ordering::Release);
-	state.workspace_events.lock().unwrap().push(WorkspaceEvent {
+	state.workspace_events.lock().unwrap().push(ThreadEvent {
 		generation: 42,
 		task_id: task,
 		status: "COMPLETED".into(),
+		duty_event: None,
 	});
 	respond(
 		&mut fixture.run,
@@ -5243,17 +5854,17 @@ async fn a_wake_says_how_many_older_changes_it_left_out(mut fixture: Fixture) {
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
-	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result["reason"] == "workspace_event" && result["changes"].as_array().is_some_and(|changes| changes.len() == 1) && result["dropped_changes"] == 8)));
+	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result["reason"] == "thread_event" && result["changes"].as_array().is_some_and(|changes| changes.len() == 1) && result["dropped_changes"] == 8)));
 }
 
 #[rstest]
 #[tokio::test]
-async fn remote_workspace_poll_stays_asleep_until_a_child_finishes(mut fixture: Fixture) {
+async fn remote_thread_poll_stays_asleep_until_a_child_finishes(mut fixture: Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.remote_home = true;
 	*state.child_summary.lock().unwrap() = Some(ChildTaskSummary::default());
 	fixture.run.recovery.remote_task_fingerprint = Some(ChildTaskSummary::default().fingerprint());
-	fixture.run.state = RunState::Waiting(Box::new(WaitingState::Workspace {
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
 		wake_at: chrono::Utc::now() + chrono::Duration::minutes(5),
 		cursor: 0,
 		resume: ResumeState::Thinking(ThinkingState::default()),
@@ -5289,10 +5900,11 @@ async fn remote_wait_result_reports_fingerprint_change_without_task_details(mut 
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.remote_home = true;
 	state.custom.insert("workspace_wait".into(), wait);
-	state.workspace_events.lock().unwrap().push(WorkspaceEvent {
+	state.workspace_events.lock().unwrap().push(ThreadEvent {
 		generation: 2,
 		task_id: Uuid::new_v4(),
 		status: "COMPLETED".into(),
+		duty_event: None,
 	});
 	*state.child_summary.lock().unwrap() = Some(ChildTaskSummary::default());
 	fixture.run.recovery.remote_task_fingerprint = Some(ChildTaskSummary::default().fingerprint());
@@ -5306,7 +5918,7 @@ async fn remote_wait_result_reports_fingerprint_change_without_task_details(mut 
 	*fixture.backend.0.child_summary.lock().unwrap() = Some(completed);
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
-	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result == &json!({"reason":"workspace_event","changes":[{"kind":"terminal_tasks_changed"}],"dropped_changes":0,"open_tasks":0}))));
+	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result == &json!({"reason":"thread_event","changes":[{"kind":"terminal_tasks_changed"}],"dropped_changes":0,"open_tasks":0}))));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
 
@@ -5322,7 +5934,7 @@ async fn remote_child_resuming_changes_the_fingerprint_and_wakes_the_waiter(mut 
 	state.remote_home = true;
 	*state.child_summary.lock().unwrap() = Some(running);
 	fixture.run.recovery.remote_task_fingerprint = Some(before.fingerprint());
-	fixture.run.state = RunState::Waiting(Box::new(WaitingState::Workspace {
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
 		wake_at: chrono::Utc::now() + chrono::Duration::minutes(5),
 		cursor: 0,
 		resume: ResumeState::Thinking(ThinkingState::default()),
@@ -5343,7 +5955,7 @@ async fn remote_child_reentering_blocked_wakes_the_waiter(mut fixture: Fixture) 
 	state.remote_home = true;
 	*state.child_summary.lock().unwrap() = Some(after);
 	fixture.run.recovery.remote_task_fingerprint = Some(before.fingerprint());
-	fixture.run.state = RunState::Waiting(Box::new(WaitingState::Workspace {
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
 		wake_at: chrono::Utc::now() + chrono::Duration::minutes(5),
 		cursor: 0,
 		resume: ResumeState::Thinking(ThinkingState::default()),
@@ -5419,7 +6031,7 @@ async fn deferred_dispatch_rejects_a_capability_that_is_not_loaded(mut fixture: 
 	advance_sources(&mut fixture).await.unwrap();
 	// Assert
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.tool_recorded");
+	assert_eq!(event, "execution.tool_recorded");
 	assert!(matches!(
 		saved.context.events().last(),
 		Some(ContextEvent::Tool { result, .. })
@@ -5451,7 +6063,11 @@ async fn a_load_exposes_its_capability_only_from_the_next_request(mut fixture: F
 	respond(
 		&mut fixture.run,
 		vec![
-			call("call-0", "capability_load", json!({"alias":"tool_05"})),
+			call(
+				"call-0",
+				"capability_load",
+				json!({"alias":"tool_05","digest":"sha256:fixture"}),
+			),
 			call("call-1", "tool_05", json!({})),
 		],
 	);
@@ -5460,7 +6076,7 @@ async fn a_load_exposes_its_capability_only_from_the_next_request(mut fixture: F
 	advance_sources(&mut fixture).await.unwrap();
 	// Assert: the call is checked against its own request's Exposure set.
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.tool_recorded");
+	assert_eq!(event, "execution.tool_recorded");
 	assert!(matches!(
 		saved.context.events().last(),
 		Some(ContextEvent::Tool { result, .. })
@@ -5519,7 +6135,7 @@ async fn loads_change_the_next_request_and_skill_bodies_stay_resident_once(mut f
 				call(
 					&format!("call-{index}"),
 					"capability_load",
-					json!({"alias": alias}),
+					json!({"alias": alias, "digest": "sha256:fixture"}),
 				)
 			})
 			.collect(),
@@ -5595,7 +6211,7 @@ async fn replayed_load_and_resumed_run_keep_the_same_exposure(mut fixture: Fixtu
 		vec![call(
 			"call-0",
 			"capability_load",
-			json!({"alias":"tool_05"}),
+			json!({"alias":"tool_05","digest":"sha256:fixture"}),
 		)],
 	);
 	fixture.backend.0.invocations.lock().unwrap().insert(
@@ -5607,7 +6223,7 @@ async fn replayed_load_and_resumed_run_keep_the_same_exposure(mut fixture: Fixtu
 	// Assert
 	assert_eq!(fixture.backend.0.custom["capability_load"].invocations(), 0);
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.tool_recorded");
+	assert_eq!(event, "execution.tool_recorded");
 	assert_eq!(saved.context.exposure, staged);
 	// Act: resume from the persisted Run, then infer.
 	fixture.run = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
@@ -5624,7 +6240,7 @@ async fn replayed_load_and_resumed_run_keep_the_same_exposure(mut fixture: Fixtu
 
 #[rstest]
 #[tokio::test]
-async fn deferred_run_message_catch_up_advertises_only_workspace_read(mut fixture: Fixture) {
+async fn deferred_run_message_catch_up_advertises_only_thread_read(mut fixture: Fixture) {
 	// Arrange
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	run_message_catch_up(&mut fixture);
@@ -5636,7 +6252,7 @@ async fn deferred_run_message_catch_up_advertises_only_workspace_read(mut fixtur
 	let [request] = requests.as_slice() else {
 		panic!("expected one provider request, got {}", requests.len());
 	};
-	assert_eq!(tool_names(request), ["workspace_read"]);
+	assert_eq!(tool_names(request), ["thread_read"]);
 	// Usage measures only the tool definitions the catch-up request sent.
 	let usage = fixture.run.context.usage.clone().unwrap().exposure.unwrap();
 	assert_eq!(
@@ -5647,7 +6263,7 @@ async fn deferred_run_message_catch_up_advertises_only_workspace_read(mut fixtur
 		usage
 			.exposed
 			.iter()
-			.all(|(alias, _)| alias == "workspace_read" || alias.starts_with("skill_")),
+			.all(|(alias, _)| alias == "thread_read" || alias.starts_with("skill_")),
 		"{:?}",
 		usage.exposed
 	);
@@ -5670,7 +6286,11 @@ async fn deferred_media_intake_reports_no_tool_exposure(mut fixture: Fixture) {
 	let [request] = requests.as_slice() else {
 		panic!("expected one provider request, got {}", requests.len());
 	};
-	assert!(request.instructions.contains("Media intake is continuing"));
+	assert!(
+		step_state(request)["turn_instructions"]
+			.to_string()
+			.contains("Media intake is continuing")
+	);
 	assert!(request.tools.is_empty());
 	let usage = fixture.run.context.usage.clone().unwrap().exposure.unwrap();
 	assert_eq!(usage.schema_bytes, 0);
@@ -5686,8 +6306,8 @@ async fn deferred_media_intake_reports_no_tool_exposure(mut fixture: Fixture) {
 }
 
 #[rstest]
-#[case::fits(100_000, "run.tool_recorded")]
-#[case::deferred(4_000, "run.description_deferred")]
+#[case::fits(100_000, "execution.tool_recorded")]
+#[case::deferred(4_000, "execution.description_deferred")]
 #[tokio::test]
 async fn capability_descriptions_are_recorded_whole_or_deferred(
 	mut fixture: Fixture,
@@ -5721,16 +6341,225 @@ async fn capability_descriptions_are_recorded_whole_or_deferred(
 	let (event, saved) = last_write(&fixture);
 	assert_eq!(event, expected);
 	if let RunState::Thinking(thinking) = &saved.state {
-		assert!(thinking.force_workspace_read_compaction);
+		assert!(thinking.force_thread_read_compaction);
 		assert_eq!(thinking.deferred_skill_read.as_ref().unwrap().call, request);
-		assert!(saved.context.history.is_empty());
+		assert!(matches!(
+			saved.context.history.as_slice(),
+			[context::HistoryEntry { event: ContextEvent::Assistant { calls, .. }, .. }]
+				if calls == std::slice::from_ref(&request.id)
+		));
 	} else {
 		assert!(matches!(
 			saved.context.events().last(),
-			Some(ContextEvent::Tool { call, result, .. })
-				if call == &request && result == &description
+			Some(ContextEvent::Tool { call, .. }) if call == &request
 		));
+		assert_eq!(original_tool_result(&fixture, &saved), description);
 	}
+}
+
+struct RefusedEarlyRead {
+	tool: Arc<dyn ExecutionTool>,
+	noted: bool,
+	invalid_input: Option<&'static str>,
+}
+
+#[async_trait]
+impl ExecutionTool for RefusedEarlyRead {
+	fn specification(&self) -> ToolSpec {
+		self.tool.specification()
+	}
+
+	fn contract(&self) -> aidash_domain::tool::ToolContract {
+		self.tool.contract()
+	}
+
+	fn replay_safe(&self) -> bool {
+		self.tool.replay_safe()
+	}
+
+	fn validate_input(&self, _: &Value) -> Result<()> {
+		self.invalid_input
+			.map_or(Ok(()), |message| Err(Error::Invalid(message.into())))
+	}
+
+	async fn invoke(&self, _: &Run, _: Value, key: &str) -> Result<Value> {
+		assert!(
+			key.is_empty(),
+			"must refuse during fitting, before journaled delivery"
+		);
+		if self.noted {
+			refusal_note::set(RefusalNote::new(
+				RefusalCheck::Policy,
+				Some("registry.read"),
+			));
+		}
+		Err(Error::Forbidden)
+	}
+}
+
+#[rstest]
+#[case::thread_read("thread_read", json!({"kind":"message","id":Uuid::new_v4()}))]
+#[case::thread_observe("thread_observe", json!({}))]
+#[case::skill_read("skill_read", json!({"skill":{"id":"testing","version":"1.0.0"},"path":"guide.md"}))]
+#[case::skill_asset_read("skill_asset_read", json!({"alias":"testing","digest":"sha256:fixture","path":"guide.md"}))]
+#[case::journal_read("journal_read", json!({"from_seq":1,"through_seq":2}))]
+#[case::journal_search("journal_search", json!({"query":"Correction"}))]
+#[case::capability_search("capability_search", json!({"query":"search"}))]
+#[case::capability_describe("capability_describe", json!({"alias":"thread_read"}))]
+#[tokio::test]
+async fn early_read_refusals_reach_the_next_model_request(
+	mut fixture: Fixture,
+	#[case] name: &'static str,
+	#[case] arguments: Value,
+) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.fitting_denial = Some(name);
+	state.tools_by_alias.insert(
+		name.into(),
+		Arc::new(RefusedEarlyRead {
+			tool: Advertised::builtin(name),
+			noted: false,
+			invalid_input: None,
+		}),
+	);
+	respond(
+		&mut fixture.run,
+		vec![call("refused-read", name, arguments)],
+	);
+	fixture.run.state.tool_mut().unwrap().request_window = 120_000;
+
+	advance_sources(&mut fixture).await.unwrap();
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.tool_recorded");
+	assert_eq!(saved.state.tool().unwrap().cursor, 1);
+	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
+
+	advance_sources(&mut fixture).await.unwrap();
+	advance_sources(&mut fixture).await.unwrap();
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	let [request] = requests.as_slice() else {
+		panic!("expected one model request, got {}", requests.len());
+	};
+	let wire = request.input_body().to_string();
+	assert!(wire.contains("refused-read"), "{wire}");
+	assert!(
+		wire.contains("An internal check refused this call."),
+		"{wire}"
+	);
+	assert!(wire.contains(DO_NOT_REPEAT), "{wire}");
+}
+
+#[rstest]
+// The arguments match the advertised schema; the pinned declaration refuses them.
+#[case::record("thread_read", json!({"kind":"message","id":Uuid::new_v4(),"max_chars":10}))]
+#[case::observation("thread_observe", json!({"limit":5}))]
+#[tokio::test]
+async fn fitted_reads_return_the_argument_error(
+	mut fixture: Fixture,
+	#[case] name: &'static str,
+	#[case] arguments: Value,
+) {
+	let message = "The pinned declaration does not declare this argument.";
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.tools_by_alias
+		.insert(
+			name.into(),
+			Arc::new(RefusedEarlyRead {
+				tool: Advertised::builtin(name),
+				noted: false,
+				invalid_input: Some(message),
+			}),
+		);
+	respond(
+		&mut fixture.run,
+		vec![call("invalid-read", name, arguments)],
+	);
+	fixture.run.state.tool_mut().unwrap().request_window = 120_000;
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.tool_recorded");
+	assert_eq!(
+		original_tool_result(&fixture, &saved),
+		json!({"error":message})
+	);
+	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_early_read_with_a_refusal_note_names_the_stopped_call(mut fixture: Fixture) {
+	let name = "skill_read";
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.tools_by_alias
+		.insert(
+			name.into(),
+			Arc::new(RefusedEarlyRead {
+				tool: Advertised::builtin(name),
+				noted: true,
+				invalid_input: None,
+			}),
+		);
+	let stopped = call(
+		"refused-read",
+		name,
+		json!({"skill":{"id":"testing","version":"1.0.0"},"path":"guide.md"}),
+	);
+	respond(&mut fixture.run, vec![stopped.clone()]);
+	fixture.run.state.tool_mut().unwrap().request_window = 120_000;
+
+	let Err(Error::AuthorityRefused(refusal)) = advance_sources(&mut fixture).await else {
+		panic!("the policy refusal must pause the call");
+	};
+	assert_eq!(refusal.check, RefusalCheck::Policy);
+	assert_eq!(refusal.action.as_deref(), Some("registry.read"));
+	let refused_call = refusal.call.expect("the pause names the call");
+	assert_eq!(refused_call.key, format!("{}:0:0", fixture.run.id));
+	assert_eq!(refused_call.index, 0);
+	let refused_tool = refused_call.tool_call.unwrap();
+	assert_eq!(refused_tool.name, stopped.name);
+	assert_eq!(refused_tool.arguments, stopped.arguments);
+	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[case("journal_search", json!({"query":"Correction", "run_id": Uuid::new_v4()}))]
+#[case("journal_read", json!({"from_seq":1, "through_seq":2, "run_id": Uuid::new_v4()}))]
+#[tokio::test]
+async fn journal_fitting_reports_a_missing_run_to_the_model(
+	mut fixture: Fixture,
+	#[case] name: &str,
+	#[case] arguments: Value,
+) {
+	let tool = Scripted::new(
+		aidash_application::tools::builtins()
+			.remove(name)
+			.unwrap()
+			.specification(),
+		name,
+	);
+	tool.outputs.lock().unwrap().push_back(json!({}));
+	tool.invalid_errors.lock().unwrap().push_back(
+		"Journal run not found. Check run_id, or omit it to search this Run's Journal.".into(),
+	);
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert(name.into(), tool);
+	let request = call("call-missing-run", name, arguments);
+	respond(&mut fixture.run, vec![request.clone()]);
+	fixture.run.state.tool_mut().unwrap().request_window = 100_000;
+
+	advance_sources(&mut fixture).await.unwrap();
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.tool_recorded");
+	assert_eq!(saved.state.tool().unwrap().cursor, 1);
+	assert!(
+		matches!(saved.context.events().last(), Some(ContextEvent::Tool { call, result }) if call == &request && result["error"].as_str().is_some_and(|message| message.contains("Check run_id")))
+	);
 }
 
 #[rstest]
@@ -5773,22 +6602,27 @@ async fn capability_search_pages_fit_the_remaining_request_budget(
 	// Assert: never a page the next request cannot carry.
 	let (event, saved) = last_write(&fixture);
 	if expected == Some(0) {
-		assert_eq!(event, "run.search_deferred");
+		assert_eq!(event, "execution.search_deferred");
 		let RunState::Thinking(thinking) = &saved.state else {
 			panic!("a deferred search returns to thinking");
 		};
-		assert!(thinking.force_workspace_read_compaction);
+		assert!(thinking.force_thread_read_compaction);
 		assert_eq!(thinking.deferred_skill_read.as_ref().unwrap().call, request);
-		assert!(saved.context.history.is_empty());
+		assert!(matches!(
+			saved.context.history.as_slice(),
+			[context::HistoryEntry { event: ContextEvent::Assistant { calls, .. }, .. }]
+				if calls == std::slice::from_ref(&request.id)
+		));
 		return;
 	}
-	assert_eq!(event, "run.tool_recorded");
-	let Some(ContextEvent::Tool { call, result, .. }) = saved.context.events().last() else {
+	assert_eq!(event, "execution.tool_recorded");
+	let Some(ContextEvent::Tool { call, .. }) = saved.context.events().last() else {
 		panic!("expected a tool result");
 	};
 	assert_eq!(call, &request);
+	let result = original_tool_result(&fixture, &saved);
 	if expected == Some(16) {
-		assert_eq!(result, &page);
+		assert_eq!(result, page);
 		return;
 	}
 	// The page keeps its leading results and resumes at the first dropped one.
@@ -5836,80 +6670,17 @@ async fn skill_asset_reads_fit_the_remaining_request_budget(mut fixture: Fixture
 	advance_sources(&mut fixture).await.unwrap();
 	// Assert: the page is cut to the headroom and continues from the cut.
 	let (event, saved) = last_write(&fixture);
-	assert_eq!(event, "run.tool_recorded");
-	let Some(ContextEvent::Tool { call, result, .. }) = saved.context.events().last() else {
+	assert_eq!(event, "execution.tool_recorded");
+	let Some(ContextEvent::Tool { call, .. }) = saved.context.events().last() else {
 		panic!("expected a tool result");
 	};
+	let result = original_tool_result(&fixture, &saved);
 	let page = result["content"].as_str().unwrap().len();
 	assert!(page > 0 && page < content.len(), "{page}");
 	assert_eq!(result["next_offset"], page);
 	assert_eq!(result["budget_limited"], true);
 	assert_eq!(call.arguments["max_chars"], page);
 	assert!(saved.state.tool().unwrap().request_tokens <= window);
-}
-
-#[rstest]
-#[tokio::test]
-async fn compaction_leaves_the_exposure_set_intact(mut fixture: Fixture) {
-	// Arrange: the Run's compaction Decider drops every unprotected call.
-	Arc::get_mut(&mut fixture.backend.0).unwrap().jev_retention = Some(0.0);
-	let mut context = Context::default();
-	context.exposure.apply(&ExposureUpdate::Load(Loaded {
-		alias: "tool_05".into(),
-		kind: CapabilityKind::Tool,
-		identity: exposure::CapabilityIdentity::Registry(reference("tool_05")),
-		digest: "sha256:tool".into(),
-		step: 1,
-	}));
-	context.exposure.apply(&ExposureUpdate::Unload {
-		alias: "eager_tool".into(),
-	});
-	for index in 0..24 {
-		context.push(ContextEvent::tool(
-			call(&format!("call-{index}"), "tool_05", json!({})),
-			json!({"text": "z".repeat(4_000)}),
-		));
-	}
-	context.journal.inferred_through = context.journal.head;
-	let exposure = context.exposure.clone();
-	let pinned = json!({});
-	let tools = [];
-	let mut budget = context::RequestBudget {
-		input_format: Default::default(),
-		window: usize::MAX,
-		instructions: "Do the task",
-		tools: &tools,
-		max_output_tokens: 100,
-		projection: &context::RequestProjection::Legacy,
-		estimate: Default::default(),
-	};
-	budget.window = budget.request(&context, &pinned).estimated_total_tokens() / 2;
-	let policy = context::policy::Effective::of(None);
-	let fitting = aidash_application::context::Fitting {
-		budget: &budget,
-		pinned: &pinned,
-		policy: &policy,
-	};
-	let ports = decider::ports(&fixture.backend, "aidash://fixture", &fixture.run);
-	// Act
-	let compaction = compact_decided_execution(
-		&mut context,
-		&fixture.run,
-		fixture.backend.0.token,
-		"aidash://fixture",
-		ports.as_ref(),
-		&fitting,
-	)
-	.await
-	.unwrap();
-	// Assert: the decision saved the pruned context, which ends the step.
-	assert!(matches!(
-		compaction,
-		aidash_application::context::Compaction::Saved
-	));
-	assert_eq!(context.compactions, 1);
-	assert!(context.history.len() < 24);
-	assert_eq!(context.exposure, exposure);
 }
 
 mod answer_deadline;
@@ -5925,12 +6696,12 @@ mod plugins;
 #[fixture]
 fn canonical(mut fixture: Fixture) -> Fixture {
 	fixture.run.id = Uuid::from_u128(0x172);
-	fixture.run.workspace_id = Uuid::from_u128(0x2);
+	fixture.run.thread_id = Uuid::from_u128(0x2);
 	fixture.run.task_id = Uuid::from_u128(0x3);
 	{
 		let mut task = fixture.backend.0.task.lock().unwrap();
 		task.id = fixture.run.task_id;
-		task.workspace_id = fixture.run.workspace_id;
+		task.thread_id = fixture.run.thread_id;
 	}
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.conversation_memory = true;
@@ -5953,26 +6724,9 @@ fn history_event(n: u32) -> ContextEvent {
 	)
 }
 
-fn ordered(fixture: &mut Fixture) {
-	Arc::get_mut(&mut fixture.backend.0).unwrap().projection = ProjectionVersion::Ordered;
-}
-
-fn ordered_parts(request: &ModelRequest) -> (&str, &str) {
-	match &request.context {
-		ModelContext::Ordered(context) => (&context.stable, &context.volatile),
-		ModelContext::Legacy(_) | ModelContext::Native(_) | ModelContext::Sampling(_) => {
-			panic!("expected an Ordered request")
-		}
-	}
-}
-
 fn semantic_memory(request: &ModelRequest) -> Value {
 	match &request.context {
 		ModelContext::Sampling(_) => panic!("sampling has no Run memory"),
-		ModelContext::Legacy(context) => context["current"]["semantic_memory"].clone(),
-		ModelContext::Ordered(context) => {
-			serde_json::from_str::<Value>(&context.volatile).unwrap()["semantic_memory"].clone()
-		}
 		ModelContext::Native(context) => {
 			serde_json::from_str::<Value>(&context.volatile).unwrap()["semantic_memory"].clone()
 		}
@@ -5992,82 +6746,6 @@ fn count(fixture: &Fixture, call: &str) -> usize {
 }
 
 #[rstest]
-#[tokio::test]
-async fn legacy_request_bytes_and_digest_match_the_base_projection(mut canonical: Fixture) {
-	assert!(advance_sources(&mut canonical).await.is_err());
-	let requests = canonical.backend.0.requests.lock().unwrap();
-	assert_eq!(
-		requests[0].input_body().to_string(),
-		include_str!("fixtures/legacy_request.json").trim_end()
-	);
-	assert_eq!(
-		requests[0].inference_digest(),
-		include_str!("fixtures/legacy_inference_digest.txt").trim_end()
-	);
-}
-
-#[rstest]
-#[case::legacy(false, 1)]
-#[case::ordered(true, 2)]
-#[tokio::test]
-async fn usage_record_carries_the_runs_pinned_projection_version(
-	mut canonical: Fixture,
-	#[case] is_ordered: bool,
-	#[case] expected: u8,
-) {
-	// Arrange
-	if is_ordered {
-		ordered(&mut canonical);
-	}
-	// Act
-	assert!(advance_sources(&mut canonical).await.is_err());
-	// Assert
-	let usage = canonical.backend.0.usage.lock().unwrap();
-	let [(dispatch, _)] = usage.as_slice() else {
-		panic!("one Usage Record per attempt")
-	};
-	assert_eq!(dispatch.projection_version, expected);
-}
-
-#[rstest]
-#[tokio::test]
-async fn consecutive_ordered_steps_extend_the_stable_prefix(mut canonical: Fixture) {
-	ordered(&mut canonical);
-	Arc::get_mut(&mut canonical.backend.0).unwrap().skill_tool = true;
-	assert!(advance_sources(&mut canonical).await.is_err());
-	canonical.run.step += 1;
-	canonical.run.context.push(history_event(2));
-	assert!(advance_sources(&mut canonical).await.is_err());
-
-	let requests = canonical.backend.0.requests.lock().unwrap();
-	let (first, second) = (&requests[0], &requests[1]);
-	assert_eq!(
-		first.input_body().to_string(),
-		include_str!("fixtures/ordered_request.json").trim_end()
-	);
-	assert_eq!(first.instructions, second.instructions);
-	assert_eq!(
-		serde_json::to_string(&first.tools).unwrap(),
-		serde_json::to_string(&second.tools).unwrap()
-	);
-	let (stable, volatile) = ordered_parts(first);
-	let (next_stable, next_volatile) = ordered_parts(second);
-	assert!(next_stable.starts_with(stable.strip_suffix("]}").unwrap()));
-	assert_ne!(stable, next_stable);
-	assert_ne!(volatile, next_volatile);
-	assert_eq!(
-		first.cache_scope,
-		Some(aidash_domain::projection::CacheScope {
-			tenant: "tenant-a".into(),
-			key_version: 1
-		})
-	);
-	drop(requests);
-	assert_eq!(count(&canonical, "source.skill"), 1);
-	assert_eq!(count(&canonical, "source.memory"), 1);
-}
-
-#[rstest]
 #[case::same_key(|_: &mut Fixture| {}, false)]
 #[case::query_input(|f: &mut Fixture| f.backend.0.task.lock().unwrap().description = "Changed".into(), true)]
 #[case::authorization_revision(|f: &mut Fixture| f.backend.0.retrieval.lock().unwrap().authorization_revision = Some(2), true)]
@@ -6077,12 +6755,11 @@ async fn consecutive_ordered_steps_extend_the_stable_prefix(mut canonical: Fixtu
 #[case::tenant(|f: &mut Fixture| f.backend.0.retrieval.lock().unwrap().tenant = "tenant-b".into(), true)]
 #[case::subject(|f: &mut Fixture| f.backend.0.retrieval.lock().unwrap().subject = "bob".into(), true)]
 #[tokio::test]
-async fn ordered_semantic_read_is_reused_only_under_the_same_retrieval_key(
+async fn semantic_read_is_reused_only_under_the_same_retrieval_key(
 	mut canonical: Fixture,
 	#[case] change: fn(&mut Fixture),
 	#[case] retrieves: bool,
 ) {
-	ordered(&mut canonical);
 	assert!(advance_sources(&mut canonical).await.is_err());
 	*canonical.backend.0.memory_value.lock().unwrap() = json!({"fact":"changed"});
 	change(&mut canonical);
@@ -6112,8 +6789,7 @@ async fn ordered_semantic_read_is_reused_only_under_the_same_retrieval_key(
 
 #[rstest]
 #[tokio::test]
-async fn forbidden_recheck_stops_ordered_reuse_before_inference(mut canonical: Fixture) {
-	ordered(&mut canonical);
+async fn forbidden_recheck_stops_retrieval_reuse_before_inference(mut canonical: Fixture) {
 	assert!(advance_sources(&mut canonical).await.is_err());
 	Arc::get_mut(&mut canonical.backend.0).unwrap().deny_source = true;
 	canonical.run.step += 1;
@@ -6127,8 +6803,9 @@ async fn forbidden_recheck_stops_ordered_reuse_before_inference(mut canonical: F
 
 #[rstest]
 #[tokio::test]
-async fn conflicting_recheck_discards_the_ordered_cache_and_retrieves_once(mut canonical: Fixture) {
-	ordered(&mut canonical);
+async fn conflicting_recheck_discards_the_retrieval_observation_and_retrieves_once(
+	mut canonical: Fixture,
+) {
 	assert!(advance_sources(&mut canonical).await.is_err());
 	*canonical.backend.0.memory_value.lock().unwrap() = json!({"fact":"changed"});
 	*canonical.backend.0.source_failure.lock().unwrap() =
@@ -6147,7 +6824,7 @@ async fn conflicting_recheck_discards_the_ordered_cache_and_retrieves_once(mut c
 	let writes = canonical.backend.0.writes.lock().unwrap();
 	let observed = writes
 		.iter()
-		.filter(|(event, _)| event == "run.sources_observed")
+		.filter(|(event, _)| event == "execution.sources_observed")
 		.collect::<Vec<_>>();
 	assert_eq!(observed.len(), 2);
 	assert_eq!(
@@ -6164,21 +6841,7 @@ async fn conflicting_recheck_discards_the_ordered_cache_and_retrieves_once(mut c
 
 #[rstest]
 #[tokio::test]
-async fn conflicting_recheck_still_stops_a_legacy_run(mut canonical: Fixture) {
-	assert!(advance_sources(&mut canonical).await.is_err());
-	*canonical.backend.0.source_failure.lock().unwrap() =
-		Some(Error::Conflict("observed semantic index changed".into()));
-	assert!(matches!(
-		advance_sources(&mut canonical).await,
-		Err(Error::Conflict(_))
-	));
-	assert_eq!(canonical.backend.0.requests.lock().unwrap().len(), 1);
-}
-
-#[rstest]
-#[tokio::test]
-async fn ordered_observation_is_never_reused_by_another_run(mut canonical: Fixture) {
-	ordered(&mut canonical);
+async fn retrieval_observation_is_never_reused_by_another_run(mut canonical: Fixture) {
 	assert!(advance_sources(&mut canonical).await.is_err());
 	let observed = canonical.run.context.clone();
 	assert!(observed.source_observation.is_some());
@@ -6190,8 +6853,7 @@ async fn ordered_observation_is_never_reused_by_another_run(mut canonical: Fixtu
 
 #[rstest]
 #[tokio::test]
-async fn recovered_ordered_run_resumes_with_identical_request_bytes(mut canonical: Fixture) {
-	ordered(&mut canonical);
+async fn recovered_run_resumes_with_identical_request_bytes(mut canonical: Fixture) {
 	Arc::get_mut(&mut canonical.backend.0).unwrap().skill_tool = true;
 	assert!(advance_sources(&mut canonical).await.is_err());
 	let saved = canonical
@@ -6222,7 +6884,6 @@ async fn recovered_ordered_run_resumes_with_identical_request_bytes(mut canonica
 #[rstest]
 #[tokio::test]
 async fn changed_skill_record_revision_reloads_only_the_skill_context(mut canonical: Fixture) {
-	ordered(&mut canonical);
 	Arc::get_mut(&mut canonical.backend.0).unwrap().skill_tool = true;
 	assert!(advance_sources(&mut canonical).await.is_err());
 	*canonical.backend.0.skill_revision.lock().unwrap() = Some(2);
@@ -6236,95 +6897,14 @@ async fn changed_skill_record_revision_reloads_only_the_skill_context(mut canoni
 	assert!(requests[1].instructions.contains("Pinned Skills: changed"));
 }
 
-#[rstest]
-#[case::single_event(1)]
-#[case::long_history(64)]
-fn ordered_estimate_counts_the_complete_request_near_the_window(#[case] events: u32) {
-	let scope = context::RequestProjection::Ordered(aidash_domain::projection::CacheScope {
-		tenant: "tenant-a".into(),
-		key_version: 1,
-	});
-	let legacy = context::RequestProjection::Legacy;
-	let pinned = json!({
-		"identity":{"node_id":"aidash://fixture","agent_id":"agent","agent_version":"1.0.0"},
-		"task":{"title":"Task","description":"x".repeat(4096)},
-		"workspace":{"workspace_id":Uuid::nil()},
-		"agent_state":{"phase":"thinking","step":3},
-		"semantic_memory":{"fact":"observed"},
-	});
-	let mut context = Context::default();
-	for n in 1..=events {
-		context.push(history_event(n));
-	}
-	let request = |projection| {
-		context::RequestBudget {
-			input_format: Default::default(),
-			window: 128_000,
-			instructions: "Do the task",
-			tools: &[],
-			max_output_tokens: 4096,
-			projection,
-			estimate: Default::default(),
-		}
-		.request(&context, &pinned)
-	};
-	let ordered = request(&scope);
-	let estimate = ordered.estimated_total_tokens();
-	// Ordered estimates count cache breakpoint framing whether or not a step
-	// sends it, so the estimate equals the marked request (ADR 0019).
-	let mut marked = ordered.clone();
-	marked.cache_breakpoints = true;
-	assert_eq!(marked.estimated_total_tokens(), estimate);
-	assert_eq!(
-		estimate,
-		marked.input_body().to_string().len()
-			+ aidash_domain::projection::CACHE_SALT_LINE_RESERVE
-			+ 4096 + 1024
-	);
-	// The final fitting decision uses the same complete estimate.
-	assert!(ordered.ensure_fits(estimate).is_ok());
-	assert!(ordered.ensure_fits(estimate - 1).is_err());
-	// History grows both projections by the same bytes, so Ordered reaches the
-	// compaction threshold at the same history size as Legacy, offset only by
-	// fixed framing and the salt reserve.
-	let mut grown = context.clone();
-	grown.push(history_event(events + 1));
-	let growth = |projection| {
-		let budget = context::RequestBudget {
-			input_format: Default::default(),
-			window: 128_000,
-			instructions: "Do the task",
-			tools: &[],
-			max_output_tokens: 4096,
-			projection,
-			estimate: Default::default(),
-		};
-		budget.request(&grown, &pinned).estimated_total_tokens()
-			- budget.request(&context, &pinned).estimated_total_tokens()
-	};
-	assert_eq!(growth(&scope), growth(&legacy));
-	assert_eq!(
-		growth(&scope),
-		context::tool_event_growth(&context, &history_event(events + 1))
-	);
-}
-
 /// Fixed content that leaves less headroom than the Run-stable quota must
 /// truncate the task snapshot, not admit a request that cannot fit.
 #[rstest]
-#[case::legacy(false)]
-#[case::ordered(true)]
 #[tokio::test]
-async fn oversized_fixed_content_truncates_the_snapshot_to_fit(
-	mut canonical: Fixture,
-	#[case] is_ordered: bool,
-) {
-	if is_ordered {
-		ordered(&mut canonical);
-	}
+async fn oversized_fixed_content_truncates_the_snapshot_to_fit(mut canonical: Fixture) {
 	Arc::get_mut(&mut canonical.backend.0).unwrap().instructions = "x".repeat(100_000);
 	// Smaller than the Run-stable quota, larger than the remaining headroom.
-	let quota = context::ordered_stable_quota(128_000, 4096);
+	let quota = context::stable_snapshot_quota(128_000, 4096);
 	canonical.backend.0.task.lock().unwrap().description = "d".repeat(quota - 4096);
 	assert!(matches!(
 		advance_sources(&mut canonical).await,
@@ -6347,16 +6927,14 @@ async fn url_intents_are_reserved_before_the_snapshot_is_bounded(mut canonical: 
 	let state = Arc::get_mut(&mut canonical.backend.0).unwrap();
 	// Leaves room for five long pages beside a snapshot bounded with them in
 	// view, but not beside one bounded as if they were absent.
-	state.instructions = "x".repeat(91_000);
+	state.instructions = "x".repeat(87_000);
 	state.url_intents = vec![aidash_domain::research::intent::UrlIntent {
 		input_key: None,
 		pages: pages.clone(),
 	}];
 	canonical.backend.0.task.lock().unwrap().description = "d".repeat(400_000);
-	assert!(matches!(
-		advance_sources(&mut canonical).await,
-		Err(Error::ProviderRejected { .. })
-	));
+	let error = advance_sources(&mut canonical).await.unwrap_err();
+	assert!(matches!(error, Error::ProviderRejected { .. }), "{error:?}");
 	let requests = canonical.backend.0.requests.lock().unwrap();
 	assert!(requests[0].ensure_fits(128_000).is_ok());
 	assert!(
@@ -6374,19 +6952,11 @@ async fn url_intents_are_reserved_before_the_snapshot_is_bounded(mut canonical: 
 /// A semantic read that fills its whole budget must still fit beside fixed
 /// content that leaves less headroom than the Run-fixed semantic budget.
 #[rstest]
-#[case::legacy(false)]
-#[case::ordered(true)]
 #[tokio::test]
-async fn semantic_budget_never_exceeds_the_remaining_headroom(
-	mut canonical: Fixture,
-	#[case] is_ordered: bool,
-) {
-	if is_ordered {
-		ordered(&mut canonical);
-	}
+async fn semantic_budget_never_exceeds_the_remaining_headroom(mut canonical: Fixture) {
 	let state = Arc::get_mut(&mut canonical.backend.0).unwrap();
 	state.fill_semantic_budget = true;
-	// Leaves less request headroom than ordered_semantic_budget(128000, 4096).
+	// Leaves less request headroom than semantic_retrieval_budget(128000, 4096).
 	state.instructions = "x".repeat(110_000);
 	assert!(matches!(
 		advance_sources(&mut canonical).await,
@@ -6407,6 +6977,7 @@ async fn catch_up_requests(mut fixture: Fixture) -> (ModelRequest, ModelRequest)
 		idempotency_key: "input-2".into(),
 		message_id: Some(Uuid::from_u128(0x22)),
 		reference_only: false,
+		is_data: false,
 	}];
 	// An earlier summarized page puts the next accepted input into catch-up.
 	fixture.run.context.run_message_summary_seq = 1;
@@ -6417,33 +6988,22 @@ async fn catch_up_requests(mut fixture: Fixture) -> (ModelRequest, ModelRequest)
 }
 
 #[tokio::test]
-async fn ordered_catch_up_keeps_its_turn_paragraph_out_of_the_system_prompt() {
-	let (legacy_plain, legacy_catch_up) = catch_up_requests(canonical(fixture())).await;
-	let catch_up_paragraph = legacy_catch_up
-		.instructions
-		.strip_prefix(&legacy_plain.instructions)
-		.unwrap();
-	assert!(!catch_up_paragraph.trim().is_empty());
-
-	let mut ordered_fixture = canonical(fixture());
-	ordered(&mut ordered_fixture);
-	let (plain, catch_up) = catch_up_requests(ordered_fixture).await;
+async fn catch_up_keeps_turn_instructions_in_the_harness_envelope() {
+	let (plain, catch_up) = catch_up_requests(canonical(fixture())).await;
 	assert_eq!(plain.instructions, catch_up.instructions);
-	assert_eq!(plain.instructions, legacy_plain.instructions);
-	let volatile =
-		|request: &ModelRequest| serde_json::from_str::<Value>(ordered_parts(request).1).unwrap();
-	assert!(volatile(&plain).get("turn_instructions").is_none());
-	assert_eq!(
-		volatile(&catch_up)["turn_instructions"],
-		json!(catch_up_paragraph.trim_start())
+	assert!(step_state(&plain).get("turn_instructions").is_none());
+	assert!(
+		step_state(&catch_up)["turn_instructions"]
+			.to_string()
+			.contains("Run-message catch-up")
 	);
 }
 
 /// An Agent opted in to explicit prompt caching on an `anthropic/` model that
-/// declares `explicit`, on the given Projection Version.
-fn explicit_cache(fixture: &mut Fixture, projection: ProjectionVersion) {
+/// declares `explicit`.
+fn explicit_cache(fixture: &mut Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
-	state.projection = projection;
+
 	state.prompt_cache = aidash_domain::projection::PromptCache::Explicit;
 	state.explicit_cache_model = true;
 }
@@ -6452,13 +7012,13 @@ fn explicit_cache(fixture: &mut Fixture, projection: ProjectionVersion) {
 #[case::opted_in(aidash_domain::projection::PromptCache::Explicit, true)]
 #[case::not_opted_in(aidash_domain::projection::PromptCache::Off, false)]
 #[tokio::test]
-async fn ordered_requests_carry_breakpoints_only_for_an_opted_in_agent(
+async fn requests_carry_breakpoints_only_for_an_opted_in_agent(
 	mut canonical: Fixture,
 	#[case] prompt_cache: aidash_domain::projection::PromptCache,
 	#[case] expected: bool,
 ) {
 	// Arrange
-	explicit_cache(&mut canonical, ProjectionVersion::Ordered);
+	explicit_cache(&mut canonical);
 	Arc::get_mut(&mut canonical.backend.0).unwrap().prompt_cache = prompt_cache;
 
 	// Act
@@ -6473,35 +7033,31 @@ async fn ordered_requests_carry_breakpoints_only_for_an_opted_in_agent(
 		body.to_string().matches("cache_control").count(),
 		if expected { 2 } else { 0 }
 	);
+	let messages = body["messages"].as_array().unwrap();
+	let prefix_end = &messages[messages.len() - 2]["content"];
 	assert_eq!(
-		body["messages"][1]["content"][0]
-			.get("cache_control")
-			.is_some(),
+		prefix_end
+			.as_array()
+			.and_then(|parts| parts.last())
+			.is_some_and(|part| part.get("cache_control").is_some()),
 		expected,
-		"the Stable Prefix part"
+		"the end of the Stable Prefix"
 	);
+	let volatile = &messages.last().unwrap()["content"];
 	assert!(
-		body["messages"][1]["content"][1]
-			.get("cache_control")
-			.is_none(),
-		"the volatile part"
+		volatile.is_string(),
+		"the volatile message has no cache breakpoint"
 	);
 }
 
 #[rstest]
-#[case::legacy_agent(ProjectionVersion::Legacy, true)]
-#[case::undeclared_model(ProjectionVersion::Ordered, false)]
 #[tokio::test]
-async fn an_explicit_opt_in_never_reaches_an_unsupported_request(
-	mut canonical: Fixture,
-	#[case] projection: ProjectionVersion,
-	#[case] explicit_cache_model: bool,
-) {
+async fn an_explicit_opt_in_never_reaches_an_unsupported_request(mut canonical: Fixture) {
 	// Arrange
-	explicit_cache(&mut canonical, projection);
+	explicit_cache(&mut canonical);
 	Arc::get_mut(&mut canonical.backend.0)
 		.unwrap()
-		.explicit_cache_model = explicit_cache_model;
+		.explicit_cache_model = false;
 
 	// Act
 	let error = advance_sources(&mut canonical).await.unwrap_err();
@@ -6518,7 +7074,7 @@ async fn an_explicit_opt_in_never_reaches_an_unsupported_request(
 async fn catch_up_steps_carry_no_breakpoints() {
 	// Arrange
 	let mut fixture = canonical(fixture());
-	explicit_cache(&mut fixture, ProjectionVersion::Ordered);
+	explicit_cache(&mut fixture);
 
 	// Act
 	let (plain, catch_up) = catch_up_requests(fixture).await;
@@ -6537,8 +7093,9 @@ async fn catch_up_steps_carry_no_breakpoints() {
 	);
 }
 
-mod research;
 mod unassigned;
+
+mod duty_script;
 
 mod completion;
 
@@ -6566,12 +7123,11 @@ impl Backend {
 			.lock()
 			.unwrap()
 			.push(frame.degrade_on_outage);
-		if let Some((workspace_retrieved, reason)) = self.0.semantic_failure.lock().unwrap().take()
-		{
+		if let Some((thread_retrieved, reason)) = self.0.semantic_failure.lock().unwrap().take() {
 			return SemanticContextRead {
 				selections: vec![],
 				contributions: vec![],
-				workspace_retrieved,
+				thread_retrieved,
 				result: Err(Error::RemoteSemantic(reason)),
 			};
 		}
@@ -6586,7 +7142,7 @@ impl Backend {
 			Ok(None)
 		}
 		.await;
-		let workspace_retrieved = result.as_ref().is_ok_and(|value| {
+		let thread_retrieved = result.as_ref().is_ok_and(|value| {
 			value
 				.as_ref()
 				.is_some_and(|value| aidash_domain::semantic::degraded::degraded(value).is_none())
@@ -6633,20 +7189,16 @@ impl Backend {
 			} else {
 				vec![]
 			},
-			workspace_retrieved,
+			thread_retrieved,
 			result,
 		}
 	}
 }
 
 #[rstest]
-#[case(ProjectionVersion::Legacy)]
-#[case(ProjectionVersion::Ordered)]
-#[case(ProjectionVersion::Native)]
 #[tokio::test]
 async fn fetched_sources_gain_delivery_only_after_an_accepted_exact_request(
 	mut canonical: Fixture,
-	#[case] projection: ProjectionVersion,
 	#[values(
 		None,
 		Some(context::source::Volatility::Run),
@@ -6658,7 +7210,7 @@ async fn fetched_sources_gain_delivery_only_after_an_accepted_exact_request(
 	// but cannot grant evidence that a model accepted those bytes.
 	{
 		let state = Arc::get_mut(&mut canonical.backend.0).unwrap();
-		state.projection = projection;
+
 		state.source_receipts = true;
 		state.source_volatility = volatility;
 	}
@@ -6740,17 +7292,13 @@ async fn dropped_skill_bytes_repeated_in_unrelated_history_cannot_gain_delivery(
 }
 
 #[rstest]
-#[case(ProjectionVersion::Legacy)]
-#[case(ProjectionVersion::Ordered)]
-#[case(ProjectionVersion::Native)]
 #[tokio::test]
 async fn current_degraded_source_frame_is_rechecked_before_response_adoption(
 	mut canonical: Fixture,
-	#[case] projection: ProjectionVersion,
 ) {
-	let envelope = json!({"workspace":aidash_domain::semantic::degraded::marker(aidash_domain::semantic::degraded::OutageCause::EmbeddingProvider),"memory":{"banks":[{"recall":{"units":[{"text":"Current shared bank source"}]}}]}});
+	let envelope = json!({"thread":aidash_domain::semantic::degraded::marker(aidash_domain::semantic::degraded::OutageCause::EmbeddingProvider),"memory":{"banks":[{"recall":{"units":[{"text":"Current shared bank source"}]}}]}});
 	let state = Arc::get_mut(&mut canonical.backend.0).unwrap();
-	state.projection = projection;
+
 	state.provider_status = None;
 	state.source_receipts = true;
 	state.deny_source_after_dispatch = true;
@@ -6782,18 +7330,12 @@ async fn current_degraded_source_frame_is_rechecked_before_response_adoption(
 }
 
 #[rstest]
-#[case(ProjectionVersion::Legacy)]
-#[case(ProjectionVersion::Ordered)]
-#[case(ProjectionVersion::Native)]
 #[tokio::test]
-async fn provider_registered_sources_join_existing_lifecycle_phases(
-	mut canonical: Fixture,
-	#[case] projection: ProjectionVersion,
-) {
+async fn provider_registered_sources_join_existing_lifecycle_phases(mut canonical: Fixture) {
 	// A provider registers new native capabilities using the existing source
 	// plan. Their names and payloads are unknown to the Harness.
 	let state = Arc::get_mut(&mut canonical.backend.0).unwrap();
-	state.projection = projection;
+
 	state.provider_status = None;
 	state.extra_context_sources = vec![
 		(
@@ -6826,11 +7368,6 @@ async fn provider_registered_sources_join_existing_lifecycle_phases(
 	// In contrast, a mount-only provider has no such plan target at all.
 	let documents = match &requests[0].context {
 		ModelContext::Sampling(_) => panic!("expected a Run context"),
-		ModelContext::Legacy(context) => context["current"].get("reference_documents").cloned(),
-		ModelContext::Ordered(context) => serde_json::from_str::<Value>(&context.stable)
-			.unwrap()
-			.get("reference_documents")
-			.cloned(),
 		ModelContext::Native(context) => context
 			.attachments
 			.iter()
@@ -6879,7 +7416,7 @@ async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fi
 	let events = fixture.backend.0.emitted.lock().unwrap();
 	let recovered = events
 		.iter()
-		.find(|(kind, _)| kind == "run.recovered")
+		.find(|(kind, _)| kind == "execution.recovered")
 		.unwrap();
 	assert_eq!(recovered.1["lease_recoveries"], 2);
 	assert_eq!(recovered.1["run_id"], fixture.run.id.to_string());
@@ -6929,4 +7466,206 @@ async fn an_agent_without_reference_files_hears_nothing_about_them() {
 	let _ = advance_sources(&mut fixture).await;
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert!(!requests[0].instructions.contains("Reference files"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn intake_keeps_parallel_results_in_the_journal_before_offloading(mut fixture: Fixture) {
+	fixture.run.state = RunState::ToolCall(Box::new(ToolCallState {
+		request_window: 1000,
+		request_tokens: 50_000,
+		..Default::default()
+	}));
+	let calls = ["first", "second"];
+	fixture.run.context.push(ContextEvent::Assistant {
+		provider_activity: vec![],
+		epoch: 1,
+		text: String::new(),
+		calls: calls.iter().map(|id| (*id).to_owned()).collect(),
+		reasoning: None,
+	});
+	for id in calls {
+		fixture.run.context.push(ContextEvent::tool(
+			ToolCall {
+				id: id.into(),
+				name: "read".into(),
+				arguments: json!({}),
+			},
+			json!("large".repeat(3000)),
+		));
+	}
+	let original = fixture.run.context.history.clone();
+	let token = fixture.backend.0.token;
+	Executor::new(&fixture.backend)
+		.save_tool_result(&mut fixture.run, token, 1000, 1)
+		.await
+		.unwrap();
+	let saved = fixture
+		.backend
+		.context_journal(fixture.run.id, 1, 3)
+		.await
+		.unwrap();
+	assert_eq!(saved, original);
+	assert!(aidash_domain::context::journal_query::offloaded_any(
+		&fixture.run.context
+	));
+	assert!(fixture.run.state.tool().unwrap().request_tokens < 50_000);
+	for entry in &fixture.run.context.history[1..] {
+		assert!(
+			matches!(&entry.event, ContextEvent::Tool { result, .. } if aidash_application::context::offload::is_marker(result))
+		);
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn delivered_aliased_journal_read_is_recorded_before_intake(mut fixture: Fixture) {
+	let read = Scripted::new(
+		ToolSpec {
+			name: "read_alias".into(),
+			description: "read journal".into(),
+			parameters: json!({"type":"object"}),
+		},
+		"journal_read",
+	);
+	*read.outputs.lock().unwrap() = [json!({"text":"original journal data"})].into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert("read_alias".into(), read);
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"call-0",
+			"read_alias",
+			json!({"from_seq":2,"through_seq":4}),
+		)],
+	);
+	fixture.run.state.tool_mut().unwrap().request_window = 100_000;
+	advance_sources(&mut fixture).await.unwrap();
+	let context = &fixture.run.context;
+	let read = context
+		.offload_reads
+		.ranges
+		.last()
+		.expect("delivered journal read");
+	assert_eq!((read.from_seq, read.through_seq), (2, 4));
+	assert_eq!(read.result_seq, context.history.last().unwrap().seq);
+	assert!(context.offload_reads.protects(read.result_seq, 0));
+	let restored: Context = serde_json::from_value(serde_json::to_value(context).unwrap()).unwrap();
+	assert_eq!(restored.offload_reads.ranges.len(), 1);
+}
+
+fn service_line(id: &str, methods: &[&str], description: &str) -> ExternalServiceLine {
+	ExternalServiceLine {
+		id: id.into(),
+		url: format!("http://services.aidash.internal/{id}/"),
+		methods: methods.iter().map(|method| (*method).to_owned()).collect(),
+		description: description.into(),
+	}
+}
+
+#[test]
+fn a_run_without_usable_external_services_hears_nothing_about_them() {
+	assert_eq!(external_services_section(&[]), None);
+}
+
+#[test]
+fn starting_instructions_list_each_usable_external_service() {
+	let section = external_services_section(&[
+		service_line("weather", &["GET"], "Forecasts by city"),
+		service_line("tickets", &["GET", "POST"], ""),
+	])
+	.unwrap();
+	assert!(section.contains("plain HTTP"), "{section}");
+	assert!(
+		section.contains("names the services usable now"),
+		"{section}"
+	);
+	assert!(
+		section.contains(
+			"- weather: http://services.aidash.internal/weather/ (methods GET): Forecasts by city"
+		),
+		"{section}"
+	);
+	assert!(
+		section
+			.contains("- tickets: http://services.aidash.internal/tickets/ (methods GET, POST)\n"),
+		"{section}"
+	);
+}
+
+/// A tool a Run does not have answers a Run executing for another Home in the words a blocked or
+/// Reach never tool answers there, so the Home cannot tell a tool blocked after the tool map was
+/// built from one that never was (ADR 0139, decision 14). A local Run keeps naming the tool.
+#[rstest]
+#[case::local(false, "unavailable tool missing_tool")]
+#[case::remote(true, aidash_domain::federation::tool_lists::UNAVAILABLE_TOOL)]
+#[tokio::test]
+async fn a_missing_tool_answers_a_remote_run_like_a_blocked_one(
+	mut fixture: Fixture,
+	#[case] remote: bool,
+	#[case] expected: &str,
+) {
+	Arc::get_mut(&mut fixture.backend.0).unwrap().remote_home = remote;
+	respond(
+		&mut fixture.run,
+		vec![call("call-1", "missing_tool", json!({}))],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(
+		fixture.run.context.events().any(|event| matches!(
+			event,
+			ContextEvent::Tool { result, .. } if result == &json!({"error":expected})
+		)),
+		"{:?}",
+		fixture.run.context.events().collect::<Vec<_>>()
+	);
+}
+
+/// A call whose arguments do not match the schema the model was shown is a Rejected Call
+/// before any check reads them: the model gets the error, the call is in the Context Journal,
+/// no invocation starts and the Run goes on (#1165).
+#[rstest]
+#[case::null(json!({"name":null}), "invalid arguments: /name: expected string, got null")]
+#[case::missing(json!({}), "invalid arguments: /: missing required property \"name\"")]
+#[case::uuid(json!({"name":"x","task_id":null}), "invalid arguments: /task_id: expected string, got null")]
+#[tokio::test]
+async fn arguments_outside_the_schema_are_a_rejected_call(
+	mut fixture: Fixture,
+	#[case] arguments: Value,
+	#[case] expected: &str,
+) {
+	// Arrange: `Advertised` fails the test if the call is ever invoked.
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.tools_by_alias
+		.insert(
+			"strict_tool".into(),
+			Arc::new(Advertised {
+				specification: ToolSpec {
+					name: "strict_tool".into(),
+					description: "Fixture tool with required string arguments.".into(),
+					parameters: json!({"type":"object","required":["name"],"properties":{"name":{"type":"string"},"task_id":{"type":"string","format":"uuid"}},"additionalProperties":false}),
+				},
+				contract: aidash_domain::tool::builtin_contract("task_delegate").expect("declared builtin"),
+			}),
+		);
+	respond(
+		&mut fixture.run,
+		vec![call("call-1", "strict_tool", arguments)],
+	);
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+	// Assert
+	assert!(
+		fixture.run.context.events().any(|event| matches!(
+			event,
+			ContextEvent::Tool { result, .. } if result == &json!({"error":expected})
+		)),
+		"{:?}",
+		fixture.run.context.events().collect::<Vec<_>>()
+	);
+	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
+	assert_ne!(fixture.run.phase(), RunPhase::Failed);
 }

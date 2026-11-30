@@ -2,7 +2,7 @@
 //! sees them.
 use super::native_database::{DatabaseFixture, admin_pool, database, owner_pool};
 use aidash_application::tenancy::{TEST_FIXTURE, TenancyScope};
-use aidash_server::apps::identity::models::TenantRetentionRule;
+use aidash_server::apps::identity::models::TenantDataProtection;
 use aidash_server::database::scope::{SCOPE_SETTING, TENANT_SETTING};
 use aidash_server::database::{native, policy, runtime};
 use chrono::Utc;
@@ -207,11 +207,12 @@ async fn work_without_a_usable_scope_cannot_reach_tenant_owned_rows(
 	probe.drop().await;
 }
 
-fn rule(tenant: &str) -> TenantRetentionRule {
-	TenantRetentionRule {
+fn rule(tenant: &str) -> TenantDataProtection {
+	TenantDataProtection {
 		tenant: tenant.to_owned(),
-		snapshot_after_run_seconds: 60,
-		snapshot_max_age_seconds: 120,
+		level: "no_training".to_owned(),
+		forbid_plan_connections: false,
+		forbid_keyless_endpoints: false,
 		updated_at: Utc::now(),
 		updated_by: "deployment_administrator".to_owned(),
 	}
@@ -219,7 +220,7 @@ fn rule(tenant: &str) -> TenantRetentionRule {
 
 async fn rules(pool: &native::Pool, scope: &TenancyScope) -> aidash_server::Result<Vec<String>> {
 	pool.atomic(scope, async |tx| {
-		Ok(TenantRetentionRule::objects()
+		Ok(TenantDataProtection::objects()
 			.all()
 			.all_with_executor(tx)
 			.await
@@ -243,7 +244,7 @@ async fn orm_work_on_a_tenant_owned_table_stays_in_its_tenant(#[future] database
 	}
 	for tenant in ["acme", "beta"] {
 		pool.atomic(&TEST_FIXTURE, async |tx| {
-			TenantRetentionRule::objects()
+			TenantDataProtection::objects()
 				.create_with_conn(tx, &rule(tenant))
 				.await?;
 			Ok(())
@@ -255,7 +256,7 @@ async fn orm_work_on_a_tenant_owned_table_stays_in_its_tenant(#[future] database
 	let seen = rules(&pool, &acme).await.unwrap();
 	let foreign = pool
 		.atomic(&acme, async |tx| {
-			TenantRetentionRule::objects()
+			TenantDataProtection::objects()
 				.create_with_conn(tx, &rule("gamma"))
 				.await?;
 			Ok(())
@@ -278,13 +279,13 @@ async fn orm_work_on_a_tenant_owned_table_stays_in_its_tenant(#[future] database
 /// parents; what the test asks is how the policy treats the row.
 #[rstest]
 #[case::runs(
-	"runs",
-	"id, tenant, task_id, workspace_id, home_node, node, agent_id, agent_version",
+	"task_executions",
+	"id, tenant, task_id, thread_id, home_node, node, agent_id, agent_version",
 	"gen_random_uuid(), $1, gen_random_uuid(), gen_random_uuid(), 'n', 'n', 'a', '1'"
 )]
 #[case::messages(
 	"messages",
-	"id, tenant, workspace_id, sender, content",
+	"id, tenant, thread_id, sender, content",
 	"gen_random_uuid(), $1, gen_random_uuid(), 'alice', 'text'"
 )]
 #[case::events(
@@ -392,7 +393,7 @@ fn nodes(plan: &Value, found: &mut Vec<Value>) {
 #[case::run_load_grant(
 	"SELECT EXISTS (SELECT 1 FROM authorization_execution \
 	 WHERE run_id = '00000000-0000-0000-0000-000000000001' \
-	 AND workspace_id = '00000000-0000-0000-0000-000000000002')",
+	 AND thread_id = '00000000-0000-0000-0000-000000000002')",
 	"authorization_execution_pkey"
 )]
 #[case::policy_revision(
@@ -408,9 +409,9 @@ fn nodes(plan: &Value, found: &mut Vec<Value>) {
 	"generation_requests_pkey"
 )]
 #[case::event_replay(
-	"SELECT * FROM events WHERE workspace_id = '00000000-0000-0000-0000-000000000001' \
+	"SELECT * FROM events WHERE thread_id = '00000000-0000-0000-0000-000000000001' \
 	 AND sequence > 0 ORDER BY sequence LIMIT 100",
-	"events_workspace"
+	"events_thread"
 )]
 #[case::server_sent_event_read(
 	"SELECT * FROM events WHERE sequence > 0 ORDER BY sequence LIMIT 100",

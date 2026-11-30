@@ -2,10 +2,113 @@
 use aidash_application::{
 	Result, authorization::refusal_note, ports::ExecutionRecoveryStore, recovery::ExecutionFailure,
 };
+use aidash_domain::run_state::{OutageCadence, OutageTracking, SEMANTIC_CONTEXT_OUTAGE};
 use aidash_domain::semantic::{Failure as SemanticFailure, OUTAGE_RETRIES, PENDING_REPLAY_SECONDS};
 use aidash_domain::{FailureTarget, RetryState, Run, RunControl, RunPhase, RunState, WaitingState};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
+
+/// The service an Outage Wait names in the dashboard ("Outage Wait: <service>").
+const DECIDER: &str = "Decider";
+const PLAN_ALLOWANCE: &str = "ChatGPT plan usage limit";
+/// What a Run sleeps on while a Budget is at its Hard Limit (#1012).
+const BUDGET: &str = "Budget";
+
+/// Legacy service and semantic waits predate the exhaustion flag.
+pub(crate) fn restore_outage_wait(run: &mut Run, service: &str) {
+	if let RunState::Waiting(wait) = &run.state
+		&& let WaitingState::Outage {
+			service: waiting_for,
+			started_at,
+			cadence: OutageCadence::Service,
+			..
+		} = wait.as_ref()
+		&& waiting_for == service
+		&& service != DECIDER
+		&& !service.starts_with("Node ")
+	{
+		run.recovery.outage = Some(OutageTracking {
+			service: service.into(),
+			started_at: *started_at,
+			short_retries_exhausted: true,
+		});
+	}
+}
+
+fn track_outage<'a>(run: &'a mut Run, service: &str, now: DateTime<Utc>) -> &'a mut OutageTracking {
+	restore_outage_wait(run, service);
+	let outage = &mut run.recovery.outage;
+	if outage
+		.as_ref()
+		.is_none_or(|outage| outage.service != service)
+	{
+		*outage = Some(OutageTracking {
+			service: service.into(),
+			started_at: now,
+			short_retries_exhausted: false,
+		});
+	}
+	outage.as_mut().expect("outage just recorded")
+}
+
+/// Wait out `service` until its next check (ADR 0129). Returns `false` once the
+/// outage has reached its bound; the caller then pauses the Run.
+///
+/// `short_retries_exhausted` tracks the spent short retries of a semantic or
+/// service outage across wake-ups. A Decider or Node outage has its own count.
+///
+/// A check at worker entry can fail while the Run still waits, as a wait wakes
+/// and before its step runs. The Run then keeps what it waits for: an Outage
+/// Wait moves its next check and names the service failing now, and any other
+/// wait keeps its state while its wake-up is held until that check.
+async fn wait_outage(
+	store: &dyn ExecutionRecoveryStore,
+	run: &mut Run,
+	token: Uuid,
+	service: &str,
+	cadence: OutageCadence,
+	short_retries_exhausted: bool,
+	now: DateTime<Utc>,
+) -> Result<bool> {
+	let outage = track_outage(run, service, now);
+	let started_at = outage.started_at;
+	let Some(wake_at) = cadence.next_wake(started_at, now) else {
+		return Ok(false);
+	};
+	outage.short_retries_exhausted = short_retries_exhausted;
+	run.recovery.retry = None;
+	if let RunState::Waiting(wait) = &mut run.state {
+		if let WaitingState::Outage {
+			service: waiting_for,
+			started_at: since,
+			wake_at: next,
+			cadence: every,
+			..
+		} = wait.as_mut()
+		{
+			*waiting_for = service.into();
+			*since = started_at;
+			*next = wake_at;
+			*every = cadence;
+		} else {
+			// Activation wakes a wait no earlier than its retry (`activation::due`).
+			run.recovery.retry = Some(RetryState {
+				count: 0,
+				at: wake_at,
+			});
+		}
+	} else {
+		run.suspend(|resume| WaitingState::Outage {
+			service: service.into(),
+			started_at,
+			wake_at,
+			resume,
+			cadence,
+		})?;
+	}
+	store.save(run, token, "execution.outage_waiting").await?;
+	Ok(true)
+}
 
 fn plain_tool_name(name: &str) -> bool {
 	(1..=64).contains(&name.len())
@@ -52,6 +155,8 @@ pub async fn recover(
 		.map_or(0, |retry| retry.count)
 		+ 1;
 	if let ExecutionFailure::Semantic(reason) = failure {
+		let outage_retries_exhausted = reason == SemanticFailure::Unavailable
+			&& track_outage(&mut current, SEMANTIC_CONTEXT_OUTAGE, now).short_retries_exhausted;
 		if reason == SemanticFailure::Stale && attempts <= OUTAGE_RETRIES {
 			// The Home refused a reused retrieval whose corpus changed (ADR
 			// 0020). Drop the cached Source observation so the retry retrieves
@@ -63,13 +168,15 @@ pub async fn recover(
 				at: now + chrono::Duration::seconds(1),
 			});
 			current.error = Some(reason.to_string());
-			store.save(&current, token, "run.semantic_retrying").await?;
+			store
+				.save(&current, token, "execution.semantic_retrying")
+				.await?;
 		} else if reason == SemanticFailure::Pending
-			|| (reason.transient() && attempts <= OUTAGE_RETRIES)
+			|| (reason.transient() && attempts <= OUTAGE_RETRIES && !outage_retries_exhausted)
 		{
 			let delay = if reason == SemanticFailure::Pending {
 				// Each replay repeats the whole semantic-context step, including
-				// its charged workspace embedding, so only the first check of a
+				// its charged thread embedding, so only the first check of a
 				// live memory attempt comes after a second; later ones wait
 				// PENDING_REPLAY_SECONDS until the attempt answers or expires.
 				if current.recovery.retry.is_some()
@@ -92,7 +199,31 @@ pub async fn recover(
 				at: now + chrono::Duration::seconds(delay),
 			});
 			current.error = Some(reason.to_string());
-			store.save(&current, token, "run.semantic_retrying").await?;
+			store
+				.save(&current, token, "execution.semantic_retrying")
+				.await?;
+		} else if reason == SemanticFailure::Unavailable {
+			// The Run still retries by itself, so it stays `Unavailable` with a
+			// scheduled retry and management offers only `wait`: nobody is told
+			// to act before the bound (ADR 0129). The bound pauses it as
+			// `RetriesExhausted`.
+			current.recovery.semantic_reason = Some(reason);
+			if !wait_outage(
+				store,
+				&mut current,
+				token,
+				SEMANTIC_CONTEXT_OUTAGE,
+				OutageCadence::Service,
+				true,
+				now,
+			)
+			.await?
+			{
+				current.recovery.semantic_reason = Some(SemanticFailure::RetriesExhausted);
+				store
+					.pause_semantic(&current, token, SemanticFailure::RetriesExhausted)
+					.await?;
+			}
 		} else {
 			let reason = if reason.transient() || reason == SemanticFailure::Stale {
 				SemanticFailure::RetriesExhausted
@@ -103,9 +234,10 @@ pub async fn recover(
 			store.pause_semantic(&current, token, reason).await?;
 		}
 	} else if matches!(failure, ExecutionFailure::DeciderOutage) {
+		track_outage(&mut current, DECIDER, now);
 		// Every Decider Route failed. Retry after 2, 4, 8, 16 and 32 s, each
 		// time as a new decision, then pause until a person resumes (ADR 0066).
-		let retries = current.recovery.decider_retry + 1;
+		let retries = current.recovery.decider_retry.saturating_add(1);
 		if retries <= OUTAGE_RETRIES {
 			current.recovery.decider_retry = retries;
 			current.recovery.retry = Some(RetryState {
@@ -113,32 +245,65 @@ pub async fn recover(
 				at: now + chrono::Duration::seconds(2_i64.pow(retries)),
 			});
 			current.error = Some(failure.message());
-			store.save(&current, token, "run.decider_retrying").await?;
+			store
+				.save(&current, token, "execution.decider_retrying")
+				.await?;
 		} else {
+			current.recovery.decider_retry = retries;
 			let reason = aidash_domain::context::recovery::Failure::DeciderUnavailable;
 			current.recovery.context_reason = Some(reason);
-			store.pause_context(&current, token, reason).await?;
+			if !wait_outage(
+				store,
+				&mut current,
+				token,
+				DECIDER,
+				OutageCadence::Service,
+				false,
+				now,
+			)
+			.await?
+			{
+				store.pause_context(&current, token, reason).await?;
+			}
 		}
-	} else if let ExecutionFailure::NodeUnreachable { retry, .. } = failure {
+	} else if let ExecutionFailure::NodeUnreachable { ref node, .. } = failure {
+		let service = format!("Node {node}");
+		track_outage(&mut current, &service, now);
 		// Another Node did not answer. As with a Decider outage, retry after 2,
-		// 4, 8, 16 and 32 s while nothing took effect, then pause until a person
-		// resumes, which checks again (#751). A Run never goes on unconfirmed.
-		let retries = current.recovery.node_retry + 1;
-		if retry && retries <= OUTAGE_RETRIES {
+		// 4, 8, 16 and 32 s, then wait out the outage (ADR 0129). A Run never
+		// goes on unconfirmed (#751). After a tool's effect (`retry` false) the
+		// step is not run again: its invocation stays STARTED, and taking the
+		// step up again reconciles it, exactly as a manual resume used to.
+		let retries = current.recovery.node_retry.saturating_add(1);
+		if retries <= OUTAGE_RETRIES {
 			current.recovery.node_retry = retries;
 			current.recovery.retry = Some(RetryState {
 				count: retries,
 				at: now + chrono::Duration::seconds(2_i64.pow(retries)),
 			});
 			current.error = Some(failure.message());
-			store.save(&current, token, "run.node_retrying").await?;
+			store
+				.save(&current, token, "execution.node_retrying")
+				.await?;
+		} else if wait_outage(
+			store,
+			&mut current,
+			token,
+			&service,
+			OutageCadence::Service,
+			false,
+			now,
+		)
+		.await?
+		{
+			// Waiting; the Run goes on by itself once the Node answers.
 		} else {
 			store
 				.pause(
 					&current,
 					token,
 					&failure.message(),
-					"run.node_unreachable",
+					"execution.node_unreachable",
 					None,
 				)
 				.await?;
@@ -146,7 +311,7 @@ pub async fn recover(
 	} else if let ExecutionFailure::Context(reason) = failure {
 		// Final for this step and never a transport retry. Local and remote-hosted
 		// Runs share this path: the store records the typed reason, pauses, and
-		// emits `run.context_blocked`, like every other execution pause.
+		// emits `execution.context_blocked`, like every other execution pause.
 		current.recovery.context_reason = Some(reason);
 		store.pause_context(&current, token, reason).await?;
 	} else if let ExecutionFailure::Authority(authority) = failure {
@@ -158,13 +323,100 @@ pub async fn recover(
 				&current,
 				token,
 				&authority.reason(),
-				"run.authorization_blocked",
+				"execution.authorization_blocked",
 				authority.refusal(),
 			)
 			.await?;
+	} else if let ExecutionFailure::ServiceOutage(ref service) = failure {
+		// A service that will come back by itself: retry after 2, 4, 8, 16
+		// and 32 s, then wait it out (ADR 0129).
+		let outage_retries_exhausted =
+			track_outage(&mut current, service, now).short_retries_exhausted;
+		current.error = Some(failure.message());
+		if attempts <= OUTAGE_RETRIES && !outage_retries_exhausted {
+			current.recovery.retry = Some(RetryState {
+				count: attempts,
+				at: now + chrono::Duration::seconds(2_i64.pow(attempts)),
+			});
+			store.save(&current, token, "execution.retrying").await?;
+			return Ok(true);
+		}
+		if !wait_outage(
+			store,
+			&mut current,
+			token,
+			service,
+			OutageCadence::Service,
+			true,
+			now,
+		)
+		.await?
+		{
+			store
+				.pause(
+					&current,
+					token,
+					&failure.message(),
+					"execution.service_unavailable",
+					None,
+				)
+				.await?;
+		}
+	} else if let ExecutionFailure::Budget { stop, ref message } = failure {
+		// A Budget at its Hard Limit is a person's money decision, never a
+		// failure: stop for them, or sleep until it has room again (#1012).
+		current.recovery.retry = None;
+		current.error = Some(message.clone());
+		if stop
+			|| !wait_outage(
+				store,
+				&mut current,
+				token,
+				BUDGET,
+				OutageCadence::Budget,
+				false,
+				now,
+			)
+			.await?
+		{
+			store
+				.pause(&current, token, message, "execution.budget_exhausted", None)
+				.await?;
+		}
+	} else if let ExecutionFailure::PlanAllowance(ref message) = failure {
+		// The plan's usage limit lifts by itself at a time OpenAI does not give,
+		// so the Run waits and tries again every hour (ADR 0129).
+		current.error = Some(message.clone());
+		if !wait_outage(
+			store,
+			&mut current,
+			token,
+			PLAN_ALLOWANCE,
+			OutageCadence::PlanAllowance,
+			false,
+			now,
+		)
+		.await?
+		{
+			store
+				.pause(
+					&current,
+					token,
+					message,
+					"execution.plan_allowance_exhausted",
+					None,
+				)
+				.await?;
+		}
 	} else if let ExecutionFailure::MediaRoute(ref message) = failure {
 		store
-			.pause(&current, token, message, "run.media_route_blocked", None)
+			.pause(
+				&current,
+				token,
+				message,
+				"execution.media_route_blocked",
+				None,
+			)
 			.await?;
 	} else if let ExecutionFailure::ToolRetry {
 		count,
@@ -185,7 +437,7 @@ pub async fn recover(
 			at: now + chrono::Duration::seconds(delay.as_secs() as i64),
 		});
 		current.error = Some(message.clone());
-		store.save(&current, token, "run.retrying").await?;
+		store.save(&current, token, "execution.retrying").await?;
 		return Ok(true);
 	} else if matches!(
 		failure,
@@ -201,7 +453,7 @@ pub async fn recover(
 			// Say what the Run waits for instead of showing the error of an earlier step.
 			current.error = Some(failure.message());
 		}
-		store.save(&current, token, "run.retrying").await?;
+		store.save(&current, token, "execution.retrying").await?;
 		return Ok(true);
 	} else if current.state.failure_delivery() {
 		if let RunState::Waiting(wait) = &mut current.state
@@ -214,16 +466,19 @@ pub async fn recover(
 			*last_delivery_error = Some(failure.message());
 			*wake_at = now + chrono::Duration::seconds(5);
 		}
-		store.save(&current, token, "run.failure_pending").await?;
+		store
+			.save(&current, token, "execution.failure_pending")
+			.await?;
 	} else if failure.retryable() && attempts <= 5 && current.control != RunControl::Cancelled {
 		current.recovery.retry = Some(RetryState {
 			count: attempts,
 			at: now + chrono::Duration::seconds(2_i64.pow(attempts)),
 		});
 		current.error = Some(failure.message());
-		store.save(&current, token, "run.retrying").await?;
+		store.save(&current, token, "execution.retrying").await?;
 		return Ok(true);
 	} else if current.control != RunControl::Cancelled
+		&& !matches!(failure, ExecutionFailure::ProjectionRetired(_))
 		&& let Some(need) = aidash_application::connection_wait::failure_need(&current)
 		&& let Some(policy) = store.connection_wait_policy(&current).await?
 	{
@@ -255,11 +510,13 @@ pub async fn recover(
 		}));
 		current.error = Some(failure.message());
 		store
-			.save(&current, token, "run.failure_deferred_for_connection")
+			.save(&current, token, "execution.failure_deferred_for_connection")
 			.await?;
 	} else {
 		let target = if current.control == RunControl::Cancelled {
 			FailureTarget::Cancelled
+		} else if matches!(failure, ExecutionFailure::QueueLimit) {
+			FailureTarget::QueueLimit
 		} else {
 			FailureTarget::Failed
 		};
@@ -269,7 +526,9 @@ pub async fn recover(
 			last_delivery_error: None,
 		}));
 		current.error = Some(failure.message());
-		store.save(&current, token, "run.failure_pending").await?;
+		store
+			.save(&current, token, "execution.failure_pending")
+			.await?;
 	}
 	Ok(false)
 }

@@ -17,7 +17,7 @@ fn run() -> RunMetadata {
 		node: "brave-otter-k3m9q2xa".parse().unwrap(),
 		id: Uuid::from_u128(1),
 		task_id: Uuid::from_u128(2),
-		workspace_id: Uuid::from_u128(3),
+		thread_id: Uuid::from_u128(3),
 		home_node: "aidash://local/brave-otter-k3m9q2xa".into(),
 		agent_id: "producer".into(),
 		agent_version: "1.0.0".into(),
@@ -55,7 +55,7 @@ fn scope() -> Scope {
 	agent.config["remove_default"] = json!(aidash_domain::registry::bindings::DEFAULT_TOOLS);
 	agent.config["bindings"] = json!([
 		{"kind":"memory","target":{"registry_deployment":node,"id":"memory","version":"1.0.0"}},
-		{"kind":"decider","target":{"registry_deployment":node,"id":"private.compaction","version":"1.0.0"}},
+		{"kind":"decider","target":{"registry_deployment":node,"id":"private.approval","version":"1.0.0"}},
 		{"kind":"tool","target":{"registry_deployment":node,"id":"tool","version":"1.0.0"}}
 	]);
 	let memory = crate::test_support::entry(
@@ -68,8 +68,8 @@ fn scope() -> Scope {
 		"tool",
 		json!({"registry_deployment":node,"provider":"integration.http@1","operation":"invoke","default_alias":"lookup","tier":"integration","transport":{"transport":"http","endpoint":"https://fixture.invalid","replay":"unsafe"}}),
 	);
-	let mut compaction = crate::registry::system::compaction_decider().unwrap();
-	compaction.id = "private.compaction".into();
+	let mut compaction = crate::registry::system::approval_decider().unwrap();
+	compaction.id = "private.approval".into();
 	Scope {
 		visible: true,
 		clusters: vec!["conversation-cluster@1.0.0".into()],
@@ -166,7 +166,7 @@ impl RunGuardScope for Scope {
 		self.record("task_read")?;
 		Ok(Task {
 			id,
-			workspace_id: Uuid::from_u128(3),
+			thread_id: Uuid::from_u128(3),
 			title: "Saved task".into(),
 			description: String::new(),
 			status: TaskStatus::Open,
@@ -175,6 +175,7 @@ impl RunGuardScope for Scope {
 			created_by: "creator".into(),
 			dependencies: vec![],
 			parent_id: None,
+			started_by_duty: None,
 			revision: 7,
 			created_at: Utc::now(),
 		})
@@ -239,7 +240,7 @@ fn with_reference_embedding(scope: &mut Scope, available: bool) {
 		.iter()
 		.map(|d| d.definition.clone())
 		.collect::<Vec<_>>();
-	definitions.push(crate::test_support::entry("reference-embedding", "embedding", json!({"provider":"openai","endpoint":"https://example.com","model":"fixture","model_version":"1","dimensions":2,"inputs":["text","image"]})));
+	definitions.push(crate::test_support::entry("reference-embedding", "embedding", json!({"provider":"openai_compatible","endpoint":"https://example.com","model":"fixture","model_version":"1","dimensions":2,"inputs":["text","image"]})));
 	scope.snapshot = crate::test_support::resolve("aidash://local", &agent, false, definitions);
 	scope.reference_available = available;
 }
@@ -269,11 +270,7 @@ async fn opt_in_memory_keeps_current_source_authority_without_a_native_area(
 	assert!(!config.core_capabilities.enabled());
 	assert!(!scope.calls.contains(&"context".into()));
 	for definition in &scope.snapshot.definitions {
-		let path = if definition.identity.id == "private.compaction" {
-			"metadata"
-		} else {
-			"catalog"
-		};
+		let path = "catalog";
 		assert!(
 			scope
 				.calls
@@ -283,10 +280,10 @@ async fn opt_in_memory_keeps_current_source_authority_without_a_native_area(
 }
 #[rstest]
 #[case("fixture-model")]
-#[case("private.compaction")]
+#[case("private.approval")]
 #[case("memory")]
 #[case("tool")]
-#[case("aidash.workspace_read")]
+#[case("aidash.thread_read")]
 #[case("aidash.human_request")]
 #[tokio::test]
 async fn revocation_of_any_admitted_dependency_prevents_accepting_output(
@@ -294,11 +291,7 @@ async fn revocation_of_any_admitted_dependency_prevents_accepting_output(
 	run: RunMetadata,
 	#[case] dependency: &str,
 ) {
-	let path = if dependency == "private.compaction" {
-		"metadata"
-	} else {
-		"catalog"
-	};
+	let path = "catalog";
 	scope.deny = Some(format!("{path}:{dependency}:registry.read"));
 	assert!(matches!(
 		authorize(&mut scope, &run, true).await,
@@ -308,7 +301,7 @@ async fn revocation_of_any_admitted_dependency_prevents_accepting_output(
 #[rstest]
 #[case("producer")]
 #[case("fixture-model")]
-#[case("private.compaction")]
+#[case("private.approval")]
 #[case("memory")]
 #[case("tool")]
 #[tokio::test]
@@ -356,7 +349,7 @@ async fn adapter_fault_stops_at_the_failing_boundary(
 			.snapshot
 			.definitions
 			.iter()
-			.filter(|d| ["memory", "tool", "private.compaction"].contains(&d.identity.id.as_str()))
+			.filter(|d| ["memory", "tool", "private.approval"].contains(&d.identity.id.as_str()))
 			.map(|d| d.definition.clone())
 			.collect();
 		scope.snapshot = crate::test_support::resolve("aidash://local", &root, false, extras);
@@ -451,89 +444,6 @@ async fn terminal_delivery_retains_current_task_agent_and_installation_authority
 }
 
 #[rstest]
-#[case("foreign-child")]
-#[case("producer")]
-#[tokio::test]
-async fn foreign_closures_do_not_require_local_namesakes_or_match_their_digests(
-	mut scope: Scope,
-	run: RunMetadata,
-	#[case] child_id: &str,
-) {
-	use aidash_domain::registry::{
-		bindings::{ForeignAgentSnapshot, ResolvedDefinition},
-		rules::digest,
-	};
-	let mut child = crate::test_support::agent(child_id);
-	child.config["instructions"] = json!("Instructions owned by the peer.");
-	let foreign = ForeignAgentSnapshot::from_snapshot(crate::test_support::resolve(
-		"aidash://peer",
-		&child,
-		true,
-		vec![],
-	))
-	.unwrap();
-	let saved = scope
-		.snapshot
-		.definitions
-		.iter_mut()
-		.find(|saved| {
-			saved.identity.registry_deployment == "aidash://local" && saved.identity.id == "tool"
-		})
-		.unwrap();
-	saved.definition.config = json!({
-		"registry_deployment":"aidash://local","provider":"integration.agent@1","operation":"invoke",
-		"default_alias":"lookup","tier":"integration",
-		"transport":{"transport":"agent","node_id":foreign.agent.registry_deployment,"agent":foreign.agent.local()}
-	});
-	*saved = ResolvedDefinition::new(saved.identity.clone(), saved.definition.clone()).unwrap();
-	let binding = scope
-		.snapshot
-		.bindings
-		.iter_mut()
-		.find(|binding| binding.identity == saved.identity)
-		.unwrap();
-	binding.definition = saved.definition.clone();
-	binding.digest = saved.digest.clone();
-	let descriptor: aidash_domain::tool::providers::ToolDescriptor =
-		serde_json::from_value(binding.definition.config.clone()).unwrap();
-	binding.provider_contract_digest = Some(digest(
-		&serde_json::to_value(
-			descriptor
-				.declared_contract(binding.identity.clone())
-				.unwrap(),
-		)
-		.unwrap(),
-	));
-	binding.provider_implementation = Some("integration.agent@1:portable-test".into());
-	scope
-		.snapshot
-		.definitions
-		.extend(foreign.definitions.clone());
-	scope.snapshot.foreign_agents.push(foreign);
-	scope.snapshot.validate().unwrap();
-	let local_definitions = scope
-		.snapshot
-		.definitions
-		.iter()
-		.filter(|saved| saved.identity.registry_deployment == "aidash://local")
-		.count();
-	assert!(authorize(&mut scope, &run, true).await.is_ok());
-	assert_eq!(
-		scope
-			.calls
-			.iter()
-			.filter(|call| call.ends_with(":registry.read"))
-			.count(),
-		local_definitions
-	);
-	assert!(
-		!scope
-			.calls
-			.contains(&"catalog:foreign-child:registry.read".into())
-	);
-}
-
-#[rstest]
 #[tokio::test]
 async fn a_delegated_agents_model_is_checked_against_that_agent(
 	mut scope: Scope,
@@ -545,7 +455,7 @@ async fn a_delegated_agents_model_is_checked_against_that_agent(
 		crate::test_support::entry(
 			id,
 			"model",
-			json!({"provider":"openrouter","model_id":"fixture","endpoint":"https://fixture.invalid","context_window":200000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"https://fixture.invalid","context_window":200000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}),
 		)
 	};
 	let mut producer = crate::test_support::agent("producer");
@@ -623,11 +533,7 @@ async fn use_recheck_names_the_first_definition_the_run_may_not_use(
 async fn use_recheck_of_a_usable_run_finds_nothing(mut scope: Scope, run: RunMetadata) {
 	assert_eq!(use_recheck(&mut scope, &run).await.unwrap(), None);
 	for definition in &scope.snapshot.definitions {
-		let path = if definition.identity.id == "private.compaction" {
-			"metadata"
-		} else {
-			"catalog"
-		};
+		let path = "catalog";
 		assert!(
 			scope
 				.calls

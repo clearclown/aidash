@@ -11,7 +11,6 @@ import fcntl
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
-import ipaddress
 import json
 import os
 from pathlib import Path
@@ -29,7 +28,8 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from allocation_usage import AllocationJournal, FINALIZER
 from runner_journal import Rejected, identity, save, sync_directory
-from execution_pod import ExecutionPodController, ExecutionPodError, v2_network_policy
+from execution_pod import (ExecutionPodController, ExecutionPodError, preview_ingress_from_legacy,
+                           v2_network_policy, v2_preview_ingress)
 
 TERMINAL = {"completed", "cancelled", "failed", "uncertain"}
 # The sandbox image's runner/probe.py must emit exactly this evidence contract.
@@ -101,10 +101,24 @@ def termination_time(terminated, started_at, observed):
     return min(observed, finished + 1)
 
 
+def cell_termination_time(terminated, started_at, observed):
+    """Return a bound only when Kubernetes supplied a usable termination time."""
+    try:
+        finished = datetime.fromisoformat(terminated['finishedAt'].replace('Z', '+00:00')).timestamp()
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    if started_at is not None and finished + 1 < started_at:
+        return None
+    # A whole-second Kubernetes timestamp is a lower bound on the stop.
+    # Only that bound can prove the cell reached its deadline.
+    return min(observed, finished)
+
+
 def cell_timed_out(record):
-    """Whether a Python cell ran into its limit. The node watchdog stops it there
-    without saying why, so a stop at or past the limit counts as one."""
-    stopped_at, running_at = record.get('stop_confirmed_at'), record.get('running_at')
+    """Use stop evidence; a late observation alone cannot establish a timeout."""
+    if isinstance(record.get('cell_deadline_expired'), bool):
+        return record['cell_deadline_expired']
+    stopped_at, running_at = record.get('cell_stopped_at'), record.get('running_at')
     return stopped_at is not None and running_at is not None and stopped_at >= running_at + record['request']['seconds']
 
 
@@ -153,11 +167,13 @@ class Runner(AllocationJournal):
         self.active = set()
         execution_config = {'namespace': config['namespace'], 'runtime_class': config['runtime_class'],
                             'processes': config.get('processes', 128), 'host_tasks': config.get('host_tasks', 512),
-                            'output_bytes': config.get('output_bytes', 8388608)}
+                            'output_bytes': config.get('output_bytes', 8388608),
+                            'node_selector': config.get('node_selector', {}),
+                            'tolerations': config.get('tolerations', [])}
         execution_config_path = os.environ.get('AIDASH_EXECUTION_POD_CONFIG')
         if execution_config_path:
             supplied = json.loads(Path(execution_config_path).read_bytes())
-            if not isinstance(supplied, dict) or {'namespace', 'runtime_class', 'processes', 'host_tasks'} & supplied.keys():
+            if not isinstance(supplied, dict) or {'namespace', 'runtime_class', 'processes', 'host_tasks', 'node_selector', 'tolerations'} & supplied.keys():
                 raise ValueError('invalid Execution Pod configuration overrides')
             execution_config.update(supplied)
         self.execution_pods = ExecutionPodController(self, execution_config)
@@ -266,7 +282,7 @@ class Runner(AllocationJournal):
                     continue
                 if (record.get('status') != 'uncertain' or not record.get('termination_confirmed')
                         or record.get('output_harvested') or record.get('acknowledged')
-                        or record.get('request', {}).get('kind') not in ('shell', 'verify', 'python')):
+                        or record.get('request', {}).get('kind') not in ('shell', 'verify', 'python', 'journal')):
                     continue
                 operation = record['operation_id']
                 with self.lock:
@@ -396,7 +412,15 @@ class Runner(AllocationJournal):
             self.kube(["delete", "pod", self.pod_name(operation), "--wait=false"] +
                       (["--force", "--grace-period=0"] if stopped else []), check=False)
 
+    @staticmethod
+    def prepare_helper_exec(arguments):
+        from helper_transport import prepare_helper_exec
+        return prepare_helper_exec(arguments)
+
     def kube(self, arguments, data=None, timeout=45, check=True):
+        arguments, bundle = self.prepare_helper_exec(arguments)
+        if bundle:
+            data = bundle + (data or b'')
         result = subprocess.run(self.command + arguments, input=data, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, env=self.environment, timeout=timeout)
         if check and result.returncode:
@@ -407,34 +431,40 @@ class Runner(AllocationJournal):
         return json.loads(self.kube(arguments, data).stdout)
 
     def ensure_network_policy(self):
+        journal = {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+                   "metadata": {"name": "aidash-journal-deny", "namespace": self.config["namespace"]},
+                   "spec": {"podSelector": {"matchLabels": {"aidash-sandbox": "true", "aidash-journal": "true"}},
+                            "policyTypes": ["Ingress", "Egress"], "ingress": [], "egress": []}}
+        self.kube(["apply", "-f", "-"], json.dumps(journal).encode())
         policy = {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
                   "metadata": {"name": "aidash-deny", "namespace": self.config["namespace"]},
                   "spec": {"podSelector": {"matchLabels": {"aidash-sandbox": "true"},
-                                           "matchExpressions": [{"key": "aidash-v2", "operator": "DoesNotExist"}]},
+                                           "matchExpressions": [{"key": "aidash-v2", "operator": "DoesNotExist"},
+                                                                {"key": "aidash-journal", "operator": "DoesNotExist"}]},
                            "policyTypes": ["Ingress", "Egress"], "ingress": [], "egress": []}}
-        settings = self.config.get('egress')
-        if settings:
-            endpoint = urlsplit(settings['endpoint'])
-            address = ipaddress.ip_address(endpoint.hostname)
-            if endpoint.scheme != 'http' or endpoint.username or endpoint.password or endpoint.path not in ('', '/') or endpoint.query or endpoint.fragment:
-                raise ValueError('Egress endpoint must be an internal HTTP IP origin')
-            destination = {'ipBlock': {'cidr': str(address) + ('/32' if address.version == 4 else '/128')}}
-            if settings.get('namespace') and settings.get('pod_selector'):
-                destination = {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': settings['namespace']}},
-                               'podSelector': {'matchLabels': settings['pod_selector']}}
-            policy['spec']['egress'] = [{'to': [destination], 'ports': [{'protocol': 'TCP', 'port': endpoint.port or 80}]}]
         self.kube(["apply", "-f", "-"], json.dumps(policy).encode())
 
     def ensure_v2_network_policy(self):
-        config = self.execution_pods.config
-        if config.get('proxy_endpoint'):
-            policy = v2_network_policy(config)
-        else:
-            policy = {'apiVersion': 'networking.k8s.io/v1', 'kind': 'NetworkPolicy',
-                      'metadata': {'name': 'aidash-v2-egress', 'namespace': self.config['namespace']},
-                      'spec': {'podSelector': {'matchLabels': {'aidash-sandbox': 'true', 'aidash-v2': 'true'}},
-                               'policyTypes': ['Ingress', 'Egress'], 'ingress': [], 'egress': []}}
-        self.kube(['apply', '-f', '-'], json.dumps(policy).encode())
+        with self.lock:
+            config = dict(self.execution_pods.config)
+            for key in ('preview_port', 'preview_namespace', 'preview_selector'):
+                config.pop(key, None)
+            observed = self.kube(['get', 'networkpolicies', '-o', 'json'])
+            preview = preview_ingress_from_legacy(json.loads(observed.stdout)['items'])
+            if preview:
+                config.update(preview)
+            if config.get('proxy_endpoint'):
+                policy = v2_network_policy(config)
+            else:
+                policy = {'apiVersion': 'networking.k8s.io/v1', 'kind': 'NetworkPolicy',
+                          'metadata': {'name': 'aidash-v2-egress', 'namespace': self.config['namespace']},
+                          'spec': {'podSelector': {'matchLabels': {'aidash-sandbox': 'true', 'aidash-v2': 'true'}},
+                                   'policyTypes': ['Ingress', 'Egress'], 'ingress': v2_preview_ingress(config), 'egress': []}}
+            self.kube(['apply', '-f', '-'], json.dumps(policy).encode())
+            for key in ('preview_port', 'preview_namespace', 'preview_selector'):
+                self.execution_pods.config.pop(key, None)
+                if key in config:
+                    self.execution_pods.config[key] = config[key]
 
     def activate_execution_pods(self):
         """Enable v2 only after a disposable Pod passes its complete admission."""
@@ -446,6 +476,7 @@ class Runner(AllocationJournal):
         error = None
         self.execution_pods.admitted = True  # startup is not serving requests yet
         try:
+            self.execution_pods.sweep_canaries()
             if config.get('allow_docker'):
                 runtime = self.kube_json(['get', 'runtimeclass', config['docker_runtime_class'], '-o', 'json'])
                 if runtime.get('handler') != 'runsc-docker':
@@ -509,54 +540,42 @@ class Runner(AllocationJournal):
         if not self.proven and not admission_probe:
             raise Rejected(503, "runner isolation is not proven; new work is refused")
         kind = request.get("kind")
-        optional = {"session_id", "egress", "usage_tenant"} | ({"port"} if kind == "serve" else set())
+        optional = {"session_id", "usage_tenant"} | ({"runner_instance"} if kind == "journal" else set())
         if set(request) - optional != {"operation_id", "area_id", "epoch", "digest", "kind", "code", "seconds", "files"}:
             raise Rejected(400, "invalid runner contract")
         if not admission_probe and (not isinstance(request.get("usage_tenant"), str) or not request["usage_tenant"] or len(request["usage_tenant"].encode()) > 255):
             raise Rejected(400, "native allocation usage context required")
         operation, area = identity(request["operation_id"]), identity(request["area_id"])
-        if 'egress' in request:
-            lease = request['egress']
-            settings = self.config.get('egress') or {}
-            # A Live preview's Web server holds a session-lifetime token; an
-            # operation holds one that ends with its command (ADR 0070).
-            owner = 'session:' + operation if kind == "serve" else operation
-            if (not isinstance(lease, dict) or set(lease) != {'url', 'token'}
-                    or lease['url'] != settings.get('endpoint')
-                    or not isinstance(lease['token'], str)
-                    or not re.fullmatch(re.escape(owner) + r'\.[A-Za-z0-9_-]{43}', lease['token'])):
-                raise Rejected(400, 'invalid Egress lease')
+        if kind == "journal" and request.get("runner_instance") != self.instance:
+            raise Rejected(409, "Journal Query runner instance changed")
         # "verify" runs like "shell" but never exports /work: a Completion Gate
-        # Check must not change the Working Area it verifies. "serve" is a
-        # long-lived Live preview whose writes are never published (ADR 0070).
-        if kind not in ("shell", "verify", "python", "serve") or not isinstance(request["code"], str):
+        # Check must not change the Working Area it verifies. Agent commands,
+        # Python cells and Live previews run in Execution Pods through /v2 (#745);
+        # "shell" stays for Reference extraction.
+        if kind not in ("shell", "verify", "journal") or not isinstance(request["code"], str):
             raise Rejected(400, "invalid command kind")
         if len(request["code"].encode()) > self.config.get("limits", {}).get("command_bytes", 65536) or len(request["files"]) > 4096:
             raise Rejected(400, "command or file limit")
         if not isinstance(request["epoch"], int) or request["epoch"] < 1:
             raise Rejected(400, "invalid epoch")
-        maximum = (self.config.get("preview_maximum_seconds", 7200) if kind == "serve"
-                   else self.config["maximum_seconds"])
+        maximum = self.config["maximum_seconds"]
         if not isinstance(request["seconds"], int) or not 1 <= request["seconds"] <= maximum:
             raise Rejected(400, "operation time limit")
-        port = None
-        if kind == "serve":
-            port = request.get("port")
-            if not isinstance(port, int) or not 1024 <= port <= 65535:
-                raise Rejected(400, "invalid preview port")
-            allowed = self.config.get("preview_port")
-            if allowed is not None and port != allowed:
-                raise Rejected(400, "preview port not allowed")
         session = None
-        if request["kind"] == "python":
+        if request["kind"] == "journal":
             if not self.config.get("node_guard"):
                 raise Rejected(409, "PYTHON_RUNTIME_UNAVAILABLE")
             sid = identity(request.get("session_id"))
             session_path = self.root / ("session-" + sid + ".json")
             if session_path.exists():
                 session = json.loads(session_path.read_bytes())
-                if session["area_id"] != area or session["status"] != "frozen" or session["manifest"] != self.file_identity(request["files"]):
+                fixed_files = [file for file in request["files"] if file.get("scope") != "journal"]
+                if (session["area_id"] != area or session["status"] != "frozen"
+                        or session.get("kind", "python") != kind
+                        or session["manifest"] != self.file_identity(fixed_files)):
                     raise Rejected(409, "SESSION_RESET: incompatible live environment")
+        if kind == "journal" and (len(request["files"]) != 1 or request["files"][0].get("scope") != "journal" or request["files"][0].get("path") != "journal.jsonl"):
+            raise Rejected(400, "Journal Query requires one journal input")
         size = 0
         mounted = 0
         identities = set()
@@ -564,7 +583,7 @@ class Runner(AllocationJournal):
             if set(file) != {"file_id", "path", "scope", "size", "digest"}:
                 raise Rejected(400, "invalid file contract")
             identity(file["file_id"])
-            if (file["file_id"] in identities or file["scope"] not in ("working", "references", "received")
+            if (file["file_id"] in identities or file["scope"] not in (("journal",) if kind == "journal" else ("working", "references", "received"))
                     or not isinstance(file["size"], int) or file["size"] < 0
                     or not re.fullmatch(r"[0-9a-f]{64}", file["digest"])):
                 raise Rejected(400, "invalid input manifest")
@@ -591,39 +610,32 @@ class Runner(AllocationJournal):
                 if not same:
                     raise Rejected(409, "IDEMPOTENCY_CONFLICT")
                 return self.public(old)
-            # A Live preview is a long-lived reader that never publishes its
-            # writes, so it takes no writer slot in the Area and does not fence
-            # later turns (ADR 0070).
-            if kind != "serve":
-                pods = self.kube_json(["get", "pods", "-l", "aidash-area=" + area, "-o", "json"])["items"]
-                for pod in pods:
-                    if session and pod["metadata"]["uid"] == session["pod_uid"]:
-                        continue
-                    execution = next((s.get("state", {}) for s in pod.get("status", {}).get("containerStatuses", [])
-                                      if s["name"] == "execution"), {})
-                    if "terminated" not in execution or pod["metadata"]["name"] == self.pod_name(operation):
-                        raise Rejected(409, "AREA_BUSY: unaccounted sandbox requires reconciliation")
-                area_path = self.root / f"area-{area}.json"
-                previous = json.loads(area_path.read_bytes()) if area_path.exists() else None
-                if previous:
-                    if request["epoch"] < previous["epoch"]:
-                        raise Rejected(409, "STALE_EPOCH")
-                    old = self.get(previous["operation_id"])
-                    if old["status"] not in TERMINAL or not (old.get("termination_confirmed", False) or old.get("writer_frozen", False)):
-                        raise Rejected(409, "AREA_BUSY: previous writer has not been confirmed stopped")
+            pods = self.kube_json(["get", "pods", "-l", "aidash-area=" + area, "-o", "json"])["items"]
+            for pod in pods:
+                if session and pod["metadata"]["uid"] == session["pod_uid"]:
+                    continue
+                execution = next((s.get("state", {}) for s in pod.get("status", {}).get("containerStatuses", [])
+                                  if s["name"] == "execution"), {})
+                if "terminated" not in execution or pod["metadata"]["name"] == self.pod_name(operation):
+                    raise Rejected(409, "AREA_BUSY: unaccounted sandbox requires reconciliation")
+            area_path = self.root / f"area-{area}.json"
+            previous = json.loads(area_path.read_bytes()) if area_path.exists() else None
+            if previous:
+                if request["epoch"] < previous["epoch"]:
+                    raise Rejected(409, "STALE_EPOCH")
+                old = self.get(previous["operation_id"])
+                if old["status"] not in TERMINAL or not (old.get("termination_confirmed", False) or old.get("writer_frozen", False)):
+                    raise Rejected(409, "AREA_BUSY: previous writer has not been confirmed stopped")
             record = {"operation_id": operation, "area_id": area, "epoch": request["epoch"],
                       "image": self.config['image'],
-                      "digest": request["digest"], "wire_digest": wire_digest, "status": "awaiting_files" if request["files"] and not session else "accepted",
+                      "digest": request["digest"], "wire_digest": wire_digest, "status": "awaiting_files" if request["files"] and (not session or kind == "journal") else "accepted",
                       "request": request, "created_at": time.time(), "cancel_requested": False,
                       "termination_confirmed": False, "stdout": "", "truncated": False,
                       "files": [], "error": None, "executed": False}
-            if kind == "serve":
-                record["port"] = port
-                record["serve"] = {"status": "starting", "startup_log": "", "reason": None}
             # Only verify_isolation sets this; no request field can claim it.
             if admission_probe:
                 record["admission_probe"] = True
-            if request["kind"] == "python":
+            if request["kind"] == "journal":
                 record["session_id"] = sid
                 if session:
                     record["pod_operation"] = session["pod_operation"]
@@ -633,9 +645,8 @@ class Runner(AllocationJournal):
             if session:
                 self.begin_allocation_work(record)
             self.aggregate.track(operation, record)
-            if kind != "serve":
-                save(area_path, {"epoch": request["epoch"], "operation_id": operation})
-            if not request["files"] or session:
+            save(area_path, {"epoch": request["epoch"], "operation_id": operation})
+            if not request["files"] or (session and kind != "journal"):
                 self.start(operation)
             return self.public(record)
 
@@ -745,11 +756,11 @@ class Runner(AllocationJournal):
         with self.lock:
             if operation not in self.active:
                 record = self.get(operation)
-                if record['request']['kind'] == 'python' and record.get('pod_uid'):
+                if record['request']['kind'] in ('python', 'journal') and record.get('pod_uid'):
                     self.begin_allocation_work(record)
                 self.active.add(operation)
                 kind = record["request"]["kind"]
-                target = {"python": self.reconcile_python, "serve": self.reconcile_serve}.get(kind, self.reconcile)
+                target = {"python": self.reconcile_python, "journal": self.reconcile_python}.get(kind, self.reconcile)
                 threading.Thread(target=target, args=(operation,), daemon=True).start()
 
     def pod_name(self, operation):
@@ -787,9 +798,11 @@ class Runner(AllocationJournal):
                     }.items()], "resources": {"requests": {"cpu": "100m", "memory": "64Mi"},
                                               "limits": {"cpu": str(cpu), "memory": str(memory)}},
                     "volumeMounts": mounts}
-        worker_mounts = [{"name": name, "mountPath": path, "readOnly": name in ("references", "received", "request")}
+        worker_mounts = [{"name": name, "mountPath": path, "readOnly": name in ("references", "received", "request") or (name == "work" and record["request"]["kind"] == "journal")}
                          for name, path in (("work", "/work"), ("references", "/references"),
                                             ("received", "/received"), ("request", "/request"), ("temp", "/tmp"))]
+        if record["request"]["kind"] == "journal":
+            worker_mounts.append({"name": "journal", "mountPath": "/journal", "readOnly": True})
         collector_mounts = [{"name": m["name"], "mountPath": m["mountPath"]} for m in worker_mounts if m["name"] != "temp"]
         collector_mounts.append({"name": "control-temp", "mountPath": "/tmp"})
         worker = container("execution", ["python", "-I", "/opt/aidash/sandbox.py"], profile["cpu"], profile["memory_bytes"], worker_mounts)
@@ -797,26 +810,23 @@ class Runner(AllocationJournal):
                                    "timeoutSeconds": 1, "failureThreshold": 1, "terminationGracePeriodSeconds": 1}
         worker["startupProbe"] = {"httpGet": {"path": "/health", "port": 7070}, "periodSeconds": 1,
                                   "timeoutSeconds": 1, "failureThreshold": 120}
-        if record["request"]["kind"] == "python":
+        if record["request"]["kind"] in ("python", "journal"):
             worker.pop("livenessProbe")
             worker.pop("startupProbe")
-        if record["request"]["kind"] == "serve":
-            # Declare the port the Preview gateway proxies to. Only a TCP
-            # readiness probe decides "the port accepts connections": a Web
-            # server may answer 404 for /, which an HTTP probe would refuse.
-            port = record["request"]["port"]
-            worker["ports"] = [{"name": "preview", "containerPort": port}]
-            worker["readinessProbe"] = {"tcpSocket": {"port": port}, "periodSeconds": 1,
-                                        "timeoutSeconds": 1, "failureThreshold": 120}
         collector = container("collector", ["python", "-I", "/opt/aidash/collector.py", "serve"], "250m", "256Mi", collector_mounts)
         collector["env"].append({"name": "AIDASH_OUTPUT_BYTES", "value": str(profile["output_bytes"])})
         volumes = [{"name": name, "emptyDir": {"medium": "Memory", "sizeLimit": str(size)}} for name, size in (
             ("work", self.writable_bytes(record)), ("references", profile["working_bytes"]),
             ("received", profile["working_bytes"]), ("request", 1048576),
             ("temp", profile["temporary_bytes"]), ("control-temp", profile["output_bytes"] * 4 + 1048576))]
+        if record["request"]["kind"] == "journal":
+            volumes.append({"name": "journal", "emptyDir": {"medium": "Memory", "sizeLimit": str(2 * profile["working_bytes"])}})
+        labels = {"aidash-sandbox": "true", "aidash-area": record["area_id"]}
+        if record["request"]["kind"] == "journal":
+            labels["aidash-journal"] = "true"
         return {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": self.pod_name(record["operation_id"]),
                 "finalizers": [] if record.get("admission_probe") else [FINALIZER],
-                "labels": {"aidash-sandbox": "true", "aidash-area": record["area_id"]}, "annotations": {"aidash/digest": record["wire_digest"],
+                "labels": labels, "annotations": {"aidash/digest": record["wire_digest"],
                 "aidash/epoch": str(record["epoch"]), "aidash/area": record["area_id"]}},
                 "spec": {"runtimeClassName": profile["runtime_class"], "restartPolicy": "Never",
                          "resources": {"limits": {"cpu":str(profile['cpu']), "memory":str(profile['memory_bytes'])}},
@@ -952,14 +962,21 @@ class Runner(AllocationJournal):
         return {"status": session["status"] if live else "reset", "session_id": sid, "live": live,
                 "reason": None if live else "interpreter_lost_or_idle", "last_used": session.get("last_used")}
 
-    def stop_session(self, sid):
+    def stop_session(self, sid, expected_instance=None):
+        if expected_instance is not None and expected_instance != self.instance:
+            raise Rejected(409, "Python session runner instance changed")
         path = self.root / ("session-" + identity(sid) + ".json")
         if not path.exists():
             return {"status": "absent", "termination_confirmed": True}
         session = json.loads(path.read_bytes())
         record = self.get(session["operation_id"])
-        self.guard(record, "terminate")
+        if session.get("termination_confirmed") is True:
+            self.close_allocation(record)
+            return {"status": "stopped", "termination_confirmed": True}
+        if self.guard(record, "terminate").get("termination_confirmed") is not True:
+            raise RuntimeError("Python termination not confirmed")
         session["status"] = "stopped"
+        session["termination_confirmed"] = True
         save(path, session)
         # Physical stop proof is distinct from provider timestamps. Keep the API
         # object until allocation housekeeping has durably captured those timestamps.
@@ -1040,6 +1057,23 @@ class Runner(AllocationJournal):
             with self.lock:
                 self.active.discard(operation)
 
+    def refresh_journal(self, record, pod_operation):
+        if self.guard(record, "status").get("status") != "paused":
+            raise RuntimeError("Journal kernel is not frozen")
+        operation = record["operation_id"]
+        file = record["request"]["files"][0]
+        with (self.root / (operation + ".inputs") / file["file_id"]).open("rb") as source:
+            offset = 0
+            while True:
+                data = source.read(4194304)
+                if not data and offset:
+                    break
+                self.exec_collector(pod_operation, ["journal-stage", operation, str(offset)], data)
+                offset += len(data)
+                if not data:
+                    break
+        self.exec_collector(pod_operation, ["journal-commit", operation, str(file["size"]), file["digest"]])
+
     def _reconcile_python_once(self, operation):
         record = self.get(operation)
         pod_operation = record.get("pod_operation", operation)
@@ -1057,8 +1091,11 @@ class Runner(AllocationJournal):
             self.update(operation, status="starting")
             self.kube(["create", "-f", "-"], json.dumps(self.manifest(record)).encode(), check=False)
         if record.get('executed') and record.get('cancel_requested'):
-            if self.guard(record, 'terminate').get('termination_confirmed') is not True:
+            stopped = self.guard(record, 'terminate', operation_id=operation)
+            if stopped.get('termination_confirmed') is not True:
                 raise RuntimeError('Python termination not confirmed')
+            if isinstance(stopped.get('deadline_expired'), bool):
+                self.update(operation, cell_deadline_expired=stopped['deadline_expired'])
             self.update(operation, status='finishing', termination_confirmed=True, writer_frozen=False,
                         stop_confirmed_at=record.get('stop_confirmed_at') or time.time(),
                         pending_status='cancelled', pending_error={'code':'CANCELLED', 'message':'Python stopped; session reset.'}, exit_code=137)
@@ -1076,8 +1113,15 @@ class Runner(AllocationJournal):
                 statuses = {s["name"]: s for s in pod.get("status", {}).get("containerStatuses", [])}
                 execution = statuses.get('execution', {}).get('state', {})
                 if record.get('executed') and 'terminated' in execution:
+                    observed = time.time()
+                    try:
+                        stop_evidence = self.guard(record, 'cell_status', operation_id=operation)
+                    except Exception:
+                        stop_evidence = {}
                     self.update(operation, status='finishing', termination_confirmed=True, writer_frozen=False,
-                                stop_confirmed_at=record.get('stop_confirmed_at') or time.time(),
+                                cell_deadline_expired=stop_evidence.get('deadline_expired', record.get('cell_deadline_expired')),
+                                cell_stopped_at=cell_termination_time(execution['terminated'], record.get('running_at'), observed),
+                                stop_confirmed_at=record.get('stop_confirmed_at') or observed,
                                 pending_status='failed', pending_error={'code':'SESSION_LOST', 'message':'Interpreter stopped during the cell; code was not replayed.'}, exit_code=137)
                     raise RuntimeError('Python stopped; collecting its output')
                 if record.get('executed') and 'running' in execution:
@@ -1132,24 +1176,41 @@ class Runner(AllocationJournal):
             elif prepared["digest"] != record["request"]["digest"]:
                 raise StartupIdentityMismatch("Python input identity changed")
             record = self.update(operation, hydrated=True)
+        elif not cold and record["request"]["kind"] == "journal" and not record.get("journal_refreshed"):
+            # Only the dedicated Journal mount may change while this heap is frozen.
+            # A cold session hydrated its export at startup, and its kernel runs.
+            self.refresh_journal(record, pod_operation)
+            record = self.update(operation, journal_refreshed=True)
         record = self.update(operation, executed=True, status=record.get('status') if record.get('status') == 'cancelling' else 'running',
                              running_at=record.get('running_at') or time.time())
         if not record.get('cancel_requested'):
             self.guard(record, "cell", operation_id=operation, code=record["request"]["code"],
-                       digest=record["digest"], seconds=record["request"]["seconds"], egress=record["request"].get("egress"))
+                       digest=record["digest"], seconds=record["request"]["seconds"])
         memory_live = True
         reply_lost = False
         while True:
             current = self.get(operation)
             if current["cancel_requested"]:
-                if self.guard(record, "terminate").get('termination_confirmed') is not True:
+                stopped = self.guard(record, "terminate", operation_id=operation)
+                if stopped.get('termination_confirmed') is not True:
                     raise RuntimeError('Python termination not confirmed')
+                if isinstance(stopped.get('deadline_expired'), bool):
+                    self.update(operation, cell_deadline_expired=stopped['deadline_expired'])
                 memory_live = False
                 result = dict(status="cancelled", exit_code=137, stdout=current.get("stdout", ""),
                               truncated=True, error={"code":"CANCELLED", "message":"Python stopped; session reset."})
                 break
             result = self.guard(record, "cell_status", operation_id=operation)
             if result["status"] == "stopped" and result.get("termination_confirmed"):
+                if isinstance(result.get('deadline_expired'), bool):
+                    self.update(operation, cell_deadline_expired=result['deadline_expired'])
+                else:
+                    pod = self.pod(pod_operation)
+                    if not pod or pod.get('metadata', {}).get('uid') != record['pod_uid']:
+                        raise SandboxGone()
+                    execution = next((s.get('state', {}).get('terminated') for s in pod.get('status', {}).get('containerStatuses', []) if s.get('name') == 'execution'), None)
+                    if execution is not None:
+                        self.update(operation, cell_stopped_at=cell_termination_time(execution, record.get('running_at'), time.time()))
                 memory_live = False
                 result = dict(status="failed", exit_code=137, stdout=current.get("stdout", ""),
                               truncated=True, error={"code":"SESSION_LOST", "message":"Interpreter stopped during the cell; code was not replayed."})
@@ -1168,8 +1229,14 @@ class Runner(AllocationJournal):
             if not pod or pod.get('metadata', {}).get('uid') != record['pod_uid']:
                 raise SandboxGone()
             if any("terminated" in s.get("state", {}) for s in pod.get("status", {}).get("containerStatuses", [])):
-                if self.guard(record, "terminate").get('termination_confirmed') is not True:
+                execution = next((s.get('state', {}).get('terminated') for s in pod.get('status', {}).get('containerStatuses', []) if s.get('name') == 'execution'), None)
+                if execution is not None:
+                    self.update(operation, cell_stopped_at=cell_termination_time(execution, record.get('running_at'), time.time()))
+                stopped = self.guard(record, "terminate", operation_id=operation)
+                if stopped.get('termination_confirmed') is not True:
                     raise RuntimeError('Python termination not confirmed')
+                if isinstance(stopped.get('deadline_expired'), bool):
+                    self.update(operation, cell_deadline_expired=stopped['deadline_expired'])
                 memory_live = False
                 result = dict(status="failed", exit_code=137, stdout=result.get("stdout", ""),
                               truncated=True, error={"code":"SESSION_LOST", "message":"Interpreter stopped during the cell; code was not replayed."})
@@ -1178,8 +1245,13 @@ class Runner(AllocationJournal):
                 # The cell is seen unfinished past its limit: the Runner's watchdog stops it. Nobody cancelled, so
                 # it never reads as cancelled; a cell that finished during an outage was settled above instead.
                 self.update(operation, status='cancelling', limit_stop_requested=True)
-                if self.guard(record, "terminate").get('termination_confirmed') is not True:
+                stopped = self.guard(record, "terminate", operation_id=operation)
+                if stopped.get('termination_confirmed') is not True:
                     raise RuntimeError('Python termination not confirmed')
+                if isinstance(stopped.get('deadline_expired'), bool):
+                    self.update(operation, cell_deadline_expired=stopped['deadline_expired'])
+                elif result['status'] == 'running' and time.time() >= record['running_at'] + record['request']['seconds']:
+                    self.update(operation, cell_deadline_expired=True)
                 memory_live = False
                 if reply_lost:
                     result = dict(status="uncertain", exit_code=None, stdout=current.get("stdout", ""), truncated=True,
@@ -1203,9 +1275,9 @@ class Runner(AllocationJournal):
         if 'refused' in exported:
             if memory_live:
                 self.guard(record, 'terminate')
-            session = dict(session_id=record['session_id'], area_id=record['area_id'], operation_id=operation,
+            session = dict(session_id=record['session_id'], area_id=record['area_id'], operation_id=operation, kind=record['request']['kind'],
                            pod_operation=pod_operation, pod_uid=record['pod_uid'], container_id=cid,
-                           status='stopped', last_used=time.time(), manifest=self.file_identity(record['request']['files']))
+                           status='stopped', last_used=time.time(), manifest=self.file_identity([f for f in record['request']['files'] if f['scope'] != 'journal']))
             save(self.root / ('session-' + record['session_id'] + '.json'), session)
             self.refuse_export(operation, exported['refused'], pod_operation, writer_frozen=False,
                                stdout=result.get('stdout', ''), truncated=result.get('truncated', False),
@@ -1230,9 +1302,9 @@ class Runner(AllocationJournal):
             if digest.hexdigest() != file["digest"]:
                 raise RuntimeError("Python file integrity")
         sync_directory(directory)
-        manifest = [f for f in record["request"]["files"] if f["scope"] != "working"]
+        manifest = [f for f in record["request"]["files"] if f["scope"] not in ("working", "journal")]
         manifest += [dict(f, scope="working") for f in exported["files"]]
-        session = dict(session_id=record["session_id"], area_id=record["area_id"], operation_id=operation,
+        session = dict(session_id=record["session_id"], area_id=record["area_id"], operation_id=operation, kind=record["request"]["kind"],
                        pod_operation=pod_operation, pod_uid=record["pod_uid"], container_id=cid,
                        status="frozen" if memory_live else "stopped", last_used=time.time(), manifest=self.file_identity(manifest))
         save(self.root / ("session-" + record["session_id"] + ".json"), session)
@@ -1243,162 +1315,6 @@ class Runner(AllocationJournal):
         self.allocation_harvested(self.get(operation), idle=memory_live)
         if not memory_live:
             self.close_allocation(record)
-
-    def startup_log(self, operation):
-        """A bounded tail of the Web server's own startup output."""
-        try:
-            result = self.kube(["logs", self.pod_name(operation), "-c", "execution",
-                                "--limit-bytes=16384"], check=False, timeout=20)
-            return result.stdout.decode(errors="replace")[-16384:]
-        except Exception:
-            return ""
-
-    def stop_serve(self, record, status, reason):
-        """Stop a Live preview's Pod. Termination is confirmed only by the
-        independent node proof; an unconfirmed stop stays retryable."""
-        operation = record["operation_id"]
-        log = self.startup_log(operation)
-        confirmed = False
-        try:
-            if record.get("container_id") and record.get("pod_uid"):
-                self.guard(record, "terminate")
-                confirmed = True
-                arguments = ["delete", "pod", self.pod_name(operation), "--wait=false",
-                             "--force", "--grace-period=0"]
-            else:
-                # Nothing ran yet: a completed graceful deletion is the proof
-                # that the kubelet stopped every container.
-                arguments = ["delete", "pod", self.pod_name(operation), "--wait=true",
-                             "--timeout=60s"]
-            self.kube(arguments, timeout=70, check=False)
-            if self.pod(operation) is None:
-                confirmed = True
-        except Exception as error:
-            print(f"Live preview stop {operation}: {error}", file=sys.stderr, flush=True)
-        # The terminal status and startup log are the preview's whole durable
-        # output; marking it harvested lets restart recovery replay the handoff.
-        self.update(operation, status=status, finished_at=time.time(),
-                    termination_confirmed=confirmed, output_harvested=True,
-                    serve={"status": "stopped" if confirmed else "stopping",
-                           "startup_log": log, "reason": reason,
-                           "pod_host": (record.get("serve") or {}).get("pod_host")})
-        # A preview exports nothing: its terminal status and startup log are the
-        # durable output, so they hand the allocation to finalizer cleanup.
-        self.allocation_harvested(self.get(operation))
-
-    def reconcile_serve(self, operation):
-        """Hold a Live preview's Pod open and stop it on cancel or its absolute
-        deadline. It never exports /work: its writes are not published."""
-        try:
-            record = self.get(operation)
-            pod = self.pod(operation)
-            if pod is None:
-                if record["status"] != "accepted":
-                    raise RuntimeError("preview creation outcome uncertain; no replay")
-                record = self.update(operation, status="starting")
-                result = self.kube(["create", "-f", "-"], json.dumps(self.manifest(record)).encode(), check=False)
-                pod = self.pod(operation)
-                if pod is None:
-                    raise RuntimeError("preview creation outcome unknown: " + result.stderr.decode(errors="replace")[-500:])
-            uid = pod["metadata"]["uid"]
-            if record.get("pod_uid", uid) != uid:
-                raise RuntimeError("preview env replaced")
-            deadline = record["created_at"] + record["request"]["seconds"]
-            while True:
-                current = self.get(operation)
-                if current["cancel_requested"]:
-                    self.stop_serve(current, "cancelled", "cancelled")
-                    return
-                pod = self.pod(operation)
-                if pod is None or pod["metadata"]["uid"] != uid:
-                    raise RuntimeError("preview Pod disappeared before it was ready")
-                statuses = {s["name"]: s for s in pod.get("status", {}).get("containerStatuses", [])}
-                execution = statuses.get("execution", {}).get("state", {})
-                if "terminated" in execution:
-                    raise RuntimeError("preview server stopped during startup")
-                if "running" in execution and not record.get("executed"):
-                    record = self.update(operation, pod_uid=uid,
-                                         container_id=statuses['execution']['containerID'].split('://', 1)[1],
-                                         cluster_node=pod['spec']['nodeName'],
-                                         image=pod['spec']['containers'][0]['image'])
-                    limits = self.guard(record, 'limits', **self.execution_limits(record))
-                    self.update(operation, resource_evidence=limits)
-                    prepared = json.loads(self.exec_collector(operation, ["prepared"]).stdout)
-                    if prepared["digest"] is None:
-                        for file in record["request"]["files"]:
-                            with (self.root / (operation + ".inputs") / file["file_id"]).open("rb") as source:
-                                offset = 0
-                                while True:
-                                    data = source.read(4194304)
-                                    if not data and offset:
-                                        break
-                                    self.exec_collector(operation, ["write", file["scope"], file["path"], str(offset)], data)
-                                    offset += len(data)
-                                    if not data:
-                                        break
-                    elif prepared["digest"] != record["request"]["digest"]:
-                        raise RuntimeError("preview input identity changed")
-                    payload = dict(record["request"], working_bytes=self.config["working_bytes"],
-                                   processes=self.config["processes"])
-                    reply = json.loads(self.exec_collector(
-                        operation, ["hydrate"], json.dumps(payload).encode(), timeout=120).stdout)
-                    now = time.time()
-                    record = self.update(operation, executed=True, status="running", running_at=now,
-                                         started_at=reply.get("started_at") or now)
-                    deadline = record["started_at"] + record["request"]["seconds"]
-                ready = any(condition["type"] == "Ready" and condition["status"] == "True"
-                            for condition in pod.get("status", {}).get("conditions", []))
-                if ready:
-                    self.update(operation, serve={"status": "running",
-                                                  "startup_log": self.startup_log(operation),
-                                                  "reason": None,
-                                                  "pod_host": pod["status"].get("podIP")})
-                    break
-                if time.monotonic() - record.get("running_at", time.monotonic()) > 120:
-                    self.stop_serve(self.get(operation), "failed", "port_timeout")
-                    return
-                time.sleep(.25)
-            while True:
-                current = self.get(operation)
-                if current["cancel_requested"]:
-                    self.stop_serve(current, "cancelled", "cancelled")
-                    return
-                if time.time() >= deadline:
-                    self.stop_serve(current, "cancelled", "absolute")
-                    return
-                pod = self.pod(operation)
-                if pod is None:
-                    raise RuntimeError("preview Pod disappeared")
-                statuses = {s["name"]: s for s in pod.get("status", {}).get("containerStatuses", [])}
-                if any("terminated" in status.get("state", {}) for status in statuses.values()):
-                    self.kube(["delete", "pod", self.pod_name(operation), "--wait=false"], check=False)
-                    self.update(operation, status="failed", finished_at=time.time(),
-                                termination_confirmed=True, output_harvested=True,
-                                serve={"status": "stopped", "startup_log": self.startup_log(operation),
-                                       "reason": "server_exited",
-                                       "pod_host": (current.get("serve") or {}).get("pod_host")})
-                    self.allocation_harvested(self.get(operation))
-                    return
-                time.sleep(1)
-        except Exception as error:
-            print(f"Live preview reconciliation {operation}: {error}", file=sys.stderr, flush=True)
-            try:
-                record = self.get(operation)
-                if record.get("container_id") and record.get("pod_uid"):
-                    self.stop_serve(record, "failed", "start_failed")
-                else:
-                    self.kube(["delete", "pod", self.pod_name(operation), "--wait=false",
-                               "--force", "--grace-period=0"], check=False)
-                    self.update(operation, status="failed", finished_at=time.time(),
-                                termination_confirmed=True,
-                                serve={"status": "stopped", "startup_log": self.startup_log(operation),
-                                       "reason": "start_failed"})
-            except Exception as failed:
-                print(f"Live preview cleanup {operation}: {failed}", file=sys.stderr, flush=True)
-                self.update(operation, status="failed", error=str(failed)[-2000:])
-        finally:
-            with self.lock:
-                self.active.discard(operation)
 
     def refuse_export(self, operation, refused, _pod_operation, **fields):
         """End an operation whose Working Area export was refused.
@@ -1444,11 +1360,11 @@ class Runner(AllocationJournal):
         if 'refused' in exported:
             if not refuse:
                 raise StoppedExportRefused(exported['refused'])
-            captured = ({'stdout':record.get('stdout', '')} if record['request']['kind'] == 'python' else self.guard(record, 'logs'))
+            captured = ({'stdout':record.get('stdout', '')} if record['request']['kind'] in ('python', 'journal') else self.guard(record, 'logs'))
             self.refuse_export(operation, exported['refused'], operation, stdout=captured['stdout'], truncated=True, output_harvested=True,
-                               deadline_expired=record['request']['kind'] == 'python' and cell_timed_out(record))
+                               deadline_expired=record['request']['kind'] in ('python', 'journal') and cell_timed_out(record))
             return
-        captured = ({'stdout':record.get('stdout', '')} if record['request']['kind'] == 'python' else self.guard(record, 'logs'))
+        captured = ({'stdout':record.get('stdout', '')} if record['request']['kind'] in ('python', 'journal') else self.guard(record, 'logs'))
         directory = self.root / (operation + '.files')
         directory.mkdir(exist_ok=True, mode=0o700)
         for file in exported['files']:
@@ -1472,7 +1388,7 @@ class Runner(AllocationJournal):
     def collector_holds_output(self, record):
         # A finished execution container leaves no runsc state for the guard to
         # read, while its collector still serves /work, so reading stays possible.
-        if record['request']['kind'] == 'python':
+        if record['request']['kind'] in ('python', 'journal'):
             return False
         try:
             pod = self.pod(record['operation_id'])
@@ -1833,11 +1749,15 @@ class Handler(BaseHTTPRequestHandler):
                     'error': getattr(runner.execution_pods, 'admission_error', None)}
         if self.command == 'POST' and path in (
                 '/v2/pods/ensure', '/v2/pods/stop', '/v2/pods/delete', '/v2/pods/reset',
-                '/v2/commands/submit', '/v2/commands/result', '/v2/runs/cancel',
-                '/v2/background/list', '/v2/background/stop', '/v2/changes', '/v2/viewers/heartbeat',
+                '/v2/commands/submit', '/v2/commands/result', '/v2/commands/refuse', '/v2/commands/stop',
+                '/v2/runs/cancel', '/v2/runs/stop', '/v2/runs/stop_sessions',
+                '/v2/background/ended', '/v2/background/list', '/v2/background/stop', '/v2/background/log', '/v2/changes', '/v2/viewers/heartbeat',
+                '/v2/files/read', '/v2/files/search', '/v2/files/write', '/v2/files/manifest', '/v2/files/patch',
+                '/v2/previews/start', '/v2/previews/stop',
+                '/v2/mcp/start', '/v2/mcp/call', '/v2/mcp/stop', '/v2/mcp/stop_run',
                 '/v2/python/start', '/v2/python/cell', '/v2/python/stop'):
             size = int(self.headers.get('Content-Length', '0'))
-            if not 0 < size <= 1048576:
+            if not 0 < size <= (6 if path == '/v2/mcp/call' else 2) * 1048576:
                 raise Rejected(413, 'runner request limit')
             request = json.loads(self.rfile.read(size))
             if not isinstance(request, dict):
@@ -1854,16 +1774,45 @@ class Handler(BaseHTTPRequestHandler):
                 return runner.execution_pods.submit_command(request)
             if path == '/v2/commands/result':
                 return runner.execution_pods.command_result(request['operation_id'])
+            if path == '/v2/commands/refuse':
+                return runner.execution_pods.refuse_command(request['operation_id'], request['scratch_space_id'], request['run_id'])
+            if path == '/v2/commands/stop':
+                return runner.execution_pods.stop_command(request['operation_id'])
             if path == '/v2/runs/cancel':
                 return runner.execution_pods.cancel_run(request['scratch_space_id'], request['run_id'])
+            if path == '/v2/runs/stop':
+                return runner.execution_pods.stop_run(request['scratch_space_id'], request['run_id'],
+                                                      reason=request.get('reason', 'stopped'))
+            if path == '/v2/runs/stop_sessions':
+                return runner.execution_pods.stop_sessions(request['scratch_space_id'], request['run_id'])
+            if path == '/v2/background/ended':
+                return runner.execution_pods.background_ended(
+                    request['scratch_space_id'], request['run_id'], request['operation_id'],
+                    request.get('pod_uid'))
             if path == '/v2/background/list':
                 return runner.execution_pods.background_processes(request['scratch_space_id'])
             if path == '/v2/background/stop':
                 return runner.execution_pods.stop_background(request['operation_id'])
+            if path == '/v2/background/log':
+                return runner.execution_pods.background_log(request)
+            if path.startswith('/v2/files/'):
+                return runner.execution_pods.file_operation(path.rsplit('/', 1)[-1], request)
+            if path == '/v2/previews/start':
+                return runner.execution_pods.start_preview(request)
+            if path == '/v2/previews/stop':
+                return runner.execution_pods.stop_preview(request['operation_id'])
+            if path == '/v2/mcp/start':
+                return runner.execution_pods.start_mcp(request)
+            if path == '/v2/mcp/call':
+                return runner.execution_pods.call_mcp(request)
+            if path == '/v2/mcp/stop':
+                return runner.execution_pods.stop_mcp(request['operation_id'])
+            if path == '/v2/mcp/stop_run':
+                return runner.execution_pods.stop_mcp_run(request['scratch_space_id'], request['run_id'])
             if path == '/v2/viewers/heartbeat':
                 return runner.execution_pods.viewer_heartbeat(request['scratch_space_id'], request['viewer_id'])
             if path == '/v2/python/start':
-                return runner.execution_pods.start_python(request['scratch_space_id'], request['run_id'])
+                return runner.execution_pods.start_python(request['scratch_space_id'], request['run_id'], request.get('proxy_credential'))
             if path == '/v2/python/cell':
                 return runner.execution_pods.python_cell(request)
             if path == '/v2/python/stop':
@@ -1919,7 +1868,13 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "GET" and not session_match[2]:
                 return runner.session(session_match[1])
             if self.command == "POST" and session_match[2]:
-                return runner.stop_session(session_match[1])
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 <= size <= 256:
+                    raise Rejected(413, "session stop request limit")
+                body = json.loads(self.rfile.read(size)) if size else None
+                if body is not None and (not isinstance(body, dict) or set(body) not in (set(), {"instance"}) or ("instance" in body and not isinstance(body["instance"], str))):
+                    raise Rejected(400, "invalid session stop request")
+                return runner.stop_session(session_match[1], body.get("instance") if body else None)
         if self.command == "GET" and path == "/v1/health":
             return {"protocol": "aidash-runner/1", "runtime_class": runner.config["runtime_class"],
                     "image": runner.config["image"], "maximum_seconds": runner.config["maximum_seconds"],

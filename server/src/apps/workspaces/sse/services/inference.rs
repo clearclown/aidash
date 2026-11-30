@@ -45,19 +45,19 @@ struct RunContext {
 
 impl RunContext {
 	/// The run-scoped event every frame is authorized as, using the same
-	/// workspace rule as the Run's own journal events.
+	/// thread rule as the Run's own journal events.
 	fn probe(&self) -> Event {
 		let node = self.base.f.store.deployment.as_str();
 		Event {
 			sequence: 0,
 			id: Uuid::nil(),
 			node: aidash_domain::nodes::NodeName::parse(&self.run.node).ok(),
-			workspace_id: self.run.is_local(node).then_some(self.run.workspace_id),
+			thread_id: self.run.is_local(node).then_some(self.run.thread_id),
 			kind: "inference.progress".into(),
 			data: json!({
 				"run_id": self.run.id,
 				"task_id": self.run.task_id,
-				"workspace_id": self.run.workspace_id,
+				"thread_id": self.run.thread_id,
 			}),
 			created_at: chrono::Utc::now(),
 		}
@@ -127,7 +127,11 @@ impl Watch<Delivery> for RunContext {
 		self.base.authority(false).await
 	}
 	async fn periodic_authority(&self) -> std::result::Result<(), Closed> {
-		if !self.base.browser_authorized().await {
+		if !self
+			.base
+			.browser_authorized(aidash_application::ports::accounts::Recheck::WithinT)
+			.await
+		{
 			return Err(Closed::Browser);
 		}
 		// Run-read and source revocation close an idle stream, not only the next frame.
@@ -153,7 +157,11 @@ impl Watch<Delivery> for RunContext {
 			match ReadLease::begin(&self.base.f.store).await {
 				Ok(visibility) => {
 					control.waiting_for_gate(&self.base.service, false);
-					if !self.base.browser_authorized().await {
+					if !self
+						.base
+						.browser_authorized(aidash_application::ports::accounts::Recheck::WithinT)
+						.await
+					{
 						return Err(Closed::Browser);
 					}
 					if !self.visible().await.map_err(|_| Closed::Authority)? {
@@ -218,18 +226,18 @@ impl Service {
 			target => target?,
 		};
 		// Register before validation and the initial read; marker events wake it.
-		let observation = self.register(Some(target.workspace_id));
-		let scope = Workspaces {
+		let observation = self.register(Some(target.thread_id));
+		let scope = Threads {
 			store: f.store.clone(),
 			identity,
 		};
-		let context = RunContext {
+		let mut context = RunContext {
 			base: Context {
 				f,
 				scope,
 				browser,
 				headers,
-				workspace: None,
+				thread: None,
 				service: self.clone(),
 			},
 			run: Arc::new(target),
@@ -253,6 +261,7 @@ impl Service {
 					.map_or(0, |first| first - 1),
 			}
 		};
+		context.base.admitted();
 		let control = Arc::new(Control::new(lease));
 		let (sender, pages) = mpsc::channel::<()>(1);
 		let reader = read_run(

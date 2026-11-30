@@ -36,27 +36,22 @@ fn dispatches(fixture: &Fixture) -> Vec<UsageDispatch> {
 
 #[rstest]
 #[tokio::test]
-async fn models_without_the_opt_in_keep_the_byte_estimate(mut fixture: Fixture) {
-	// Arrange
+async fn default_estimator_uses_bytes_below_calibration_threshold(mut fixture: Fixture) {
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.request_estimator = None;
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
-	// Act
 	advance_sources(&mut fixture).await.unwrap();
-	// Assert: nothing is queried or saved, so the Run keeps its context bytes.
-	assert_eq!(count(&fixture, "calibration.samples"), 0);
-	assert!(!events(&fixture).contains(&"run.estimate_pinned".to_owned()));
-	assert!(fixture.run.context.estimate.is_initial());
+	assert_eq!(count(&fixture, "calibration.samples"), 1);
+	assert!(events(&fixture).contains(&"execution.estimate_pinned".to_owned()));
 	let [dispatch] = dispatches(&fixture).try_into().unwrap();
 	let request = fixture.backend.0.requests.lock().unwrap()[0].clone();
-	assert_eq!(dispatch.upstream_model, "fixture");
 	assert_eq!(dispatch.estimate, request.request_estimate());
 	assert_eq!(dispatch.estimate.estimator, "bytes");
-	assert_eq!(dispatch.estimate.ratio_ppm, None);
 	assert_eq!(
 		dispatch.estimate.tokens,
 		request.byte_estimate().total() as u64
 	);
-	assert_eq!(dispatch.estimate.output_reservation, 4096);
-	assert!(dispatch.calibration_sample);
 }
 
 #[rstest]
@@ -70,7 +65,7 @@ async fn a_calibrated_model_pins_its_snapshot_before_the_step_relies_on_it(mut f
 	// Assert: the snapshot is durable before the attempt is dispatched.
 	let calls = calls(&fixture);
 	assert!(position(&calls, "calibration.samples") < position(&calls, "save"));
-	assert_eq!(events(&fixture)[0], "run.estimate_pinned");
+	assert_eq!(events(&fixture)[0], "execution.estimate_pinned");
 	assert!(position(&calls, "save") < position(&calls, "usage.dispatch"));
 	let snapshot = EstimateSnapshot::calibrated(0, 250_000, 20);
 	assert_eq!(fixture.run.context.estimate.snapshot, Some(snapshot));
@@ -90,50 +85,6 @@ async fn a_calibrated_model_pins_its_snapshot_before_the_step_relies_on_it(mut f
 }
 
 #[rstest]
-#[case::calibrated(calibrated as fn(&mut Fixture, Vec<CalibrationSample>))]
-#[case::tokenized(tokenized as fn(&mut Fixture, Vec<CalibrationSample>))]
-#[tokio::test]
-async fn pinning_an_estimate_keeps_resolved_research_in_the_model_request(
-	mut fixture: Fixture,
-	#[case] estimating: fn(&mut Fixture, Vec<CalibrationSample>),
-) {
-	// Arrange: this step resumes from an immutable journal reference. The
-	// estimate save reloads that durable projection before fitting the request.
-	estimating(&mut fixture, warm(4));
-	let payload = json!({
-		"contract": "aidash.research/1", "version": 1, "operation": "fetch",
-		"status": "ok", "data": {"text": "the retained provider passage"},
-	});
-	Arc::get_mut(&mut fixture.backend.0)
-		.unwrap()
-		.research_payloads
-		.insert(rules::digest(&payload), payload.clone());
-	fixture.run.context.push(ContextEvent::tool(
-		call(
-			"call-page",
-			"renamed_page",
-			json!({"url": "https://example.com/"}),
-		),
-		payload.clone(),
-	));
-	fixture.run.context.journal.inferred_through = fixture.run.context.journal.head;
-	fixture.run.state = RunState::Thinking(ThinkingState::default());
-	fixture.run = serde_json::from_value(serde_json::to_value(&fixture.run).unwrap()).unwrap();
-
-	// Act
-	advance_sources(&mut fixture).await.unwrap();
-
-	// Assert: pinning is durable while the provider receives the exact payload,
-	// never the journal's opaque reference envelope.
-	assert_eq!(events(&fixture)[0], "run.estimate_pinned");
-	let request = &fixture.backend.0.requests.lock().unwrap()[0];
-	let ModelContext::Legacy(context) = &request.context else {
-		panic!("the fixture uses the Legacy projection")
-	};
-	assert_eq!(context["history"][0]["result"], payload);
-}
-
-#[rstest]
 #[tokio::test]
 async fn a_resumed_step_reuses_its_snapshot_after_calibration_changed(mut fixture: Fixture) {
 	// Arrange: the step pinned a snapshot, then other attempts moved the key.
@@ -145,7 +96,7 @@ async fn a_resumed_step_reuses_its_snapshot_after_calibration_changed(mut fixtur
 	advance_sources(&mut fixture).await.unwrap();
 	// Assert
 	assert_eq!(count(&fixture, "calibration.samples"), 0);
-	assert!(!events(&fixture).contains(&"run.estimate_pinned".to_owned()));
+	assert!(!events(&fixture).contains(&"execution.estimate_pinned".to_owned()));
 	assert_eq!(
 		fixture.backend.0.requests.lock().unwrap()[0].estimate,
 		pinned
@@ -168,7 +119,7 @@ async fn a_cold_key_pins_the_conservative_snapshot(mut fixture: Fixture) {
 		fixture.run.context.estimate.snapshot,
 		Some(EstimateSnapshot::conservative(0))
 	);
-	assert_eq!(events(&fixture)[0], "run.estimate_pinned");
+	assert_eq!(events(&fixture)[0], "execution.estimate_pinned");
 	let [dispatch] = dispatches(&fixture).try_into().unwrap();
 	assert_eq!(dispatch.estimate.estimator, "bytes");
 }
@@ -192,7 +143,10 @@ async fn an_overflow_after_a_scaled_estimate_demotes_the_run(
 	advance_sources(&mut fixture).await.unwrap();
 	// Assert: the step is demoted in the same save as the recovery state, and
 	// the overflow is measured in bytes so a later one compares like with like.
-	assert_eq!(events(&fixture).last().unwrap(), "run.context_overflow");
+	assert_eq!(
+		events(&fixture).last().unwrap(),
+		"execution.context_overflow"
+	);
 	assert_eq!(
 		fixture.run.context.estimate,
 		EstimateState {
@@ -224,8 +178,12 @@ async fn an_overflow_after_a_scaled_estimate_demotes_the_run(
 #[rstest]
 #[tokio::test]
 async fn a_paused_overflow_keeps_the_demotion_for_the_resumed_step(mut fixture: Fixture) {
-	// Arrange: without a Context Policy, an overflow pauses the Run at once.
+	// Arrange: explicitly disabling overflow retries pauses the Run at once.
 	calibrated(&mut fixture, warm(4));
+	Arc::get_mut(&mut fixture.backend.0).unwrap().context_policy = Some(
+		serde_json::from_value(json!({"version":"context-recovery/1","overflow_retries":0}))
+			.unwrap(),
+	);
 	*fixture.backend.0.overflows.lock().unwrap() = 1;
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	// Act
@@ -239,7 +197,7 @@ async fn a_paused_overflow_keeps_the_demotion_for_the_resumed_step(mut fixture: 
 	));
 	let writes = fixture.backend.0.writes.lock().unwrap().clone();
 	let (event, saved) = writes.last().unwrap();
-	assert_eq!(event, "run.estimate_pinned");
+	assert_eq!(event, "execution.estimate_pinned");
 	assert!(saved.context.estimate.demoted);
 	// Act: a person resumes the same step from the saved Run.
 	fixture.run = saved.clone();
@@ -255,9 +213,8 @@ async fn a_paused_overflow_keeps_the_demotion_for_the_resumed_step(mut fixture: 
 
 /// A large task under large fixed instructions: the Stable Prefix snapshot
 /// quota is bound by the headroom beside the fixed content.
-fn ordered_with_large_task(calibration: Option<Vec<CalibrationSample>>) -> Fixture {
+fn fixture_with_large_task(calibration: Option<Vec<CalibrationSample>>) -> Fixture {
 	let mut fixture = canonical(fixture());
-	ordered(&mut fixture);
 	if let Some(samples) = calibration {
 		calibrated(&mut fixture, samples);
 	}
@@ -272,8 +229,8 @@ fn ordered_with_large_task(calibration: Option<Vec<CalibrationSample>>) -> Fixtu
 #[tokio::test]
 async fn calibration_never_moves_the_stable_prefix_or_the_semantic_budget() {
 	// Arrange
-	let mut bytes = ordered_with_large_task(None);
-	let mut calibrated = ordered_with_large_task(Some(warm(4)));
+	let mut bytes = fixture_with_large_task(None);
+	let mut calibrated = fixture_with_large_task(Some(warm(4)));
 	// Act
 	for fixture in [&mut bytes, &mut calibrated] {
 		assert!(matches!(
@@ -286,9 +243,19 @@ async fn calibration_never_moves_the_stable_prefix_or_the_semantic_budget() {
 	let scaled = calibrated.backend.0.requests.lock().unwrap()[0].clone();
 	assert!(conservative.estimate.is_conservative());
 	assert!(!scaled.estimate.is_conservative());
-	let (stable, _) = ordered_parts(&scaled);
-	assert_eq!(stable, ordered_parts(&conservative).0);
-	assert!(stable.len() < 40_000, "the snapshot quota must bind");
+	let (ModelContext::Native(scaled_context), ModelContext::Native(byte_context)) =
+		(&scaled.context, &conservative.context)
+	else {
+		panic!("expected Native requests");
+	};
+	assert_eq!(scaled_context.attachments, byte_context.attachments);
+	assert!(
+		serde_json::to_string(&scaled_context.attachments)
+			.unwrap()
+			.len() < 40_000,
+		"the snapshot quota must bind"
+	);
+
 	assert_eq!(semantic_memory(&scaled), semantic_memory(&conservative));
 	assert_eq!(scaled.cache_identity(), conservative.cache_identity());
 }
@@ -304,7 +271,7 @@ async fn a_tokenized_model_counts_its_request_and_calibrates_only_its_quotas(mut
 	// Assert: the encoding and the quota ratio are pinned before dispatch.
 	let calls = calls(&fixture);
 	assert!(position(&calls, "calibration.samples") < position(&calls, "save"));
-	assert_eq!(events(&fixture)[0], "run.estimate_pinned");
+	assert_eq!(events(&fixture)[0], "execution.estimate_pinned");
 	let snapshot = EstimateSnapshot::tokenized(
 		0,
 		TokenEncoding::O200kBase,

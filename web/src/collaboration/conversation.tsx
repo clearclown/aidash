@@ -1,5 +1,4 @@
 import { Button } from "../components/ui/button";
-import { ThreadCapabilities } from "../capabilities/thread";
 import { ThreadApprovalMode } from "../thread-approval-mode";
 import {
   Fragment,
@@ -10,7 +9,6 @@ import {
   type ReactNode,
 } from "react";
 import { Alert, Loading, Notice } from "../components/patterns";
-import { createPortal } from "react-dom";
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDown,
@@ -20,22 +18,17 @@ import {
   FileText,
   Italic,
   MessageSquare,
-  MessagesSquare,
   Paperclip,
   SendHorizontal,
   X,
 } from "lucide-react";
 import {
+  channelAttachmentDescription,
   channelAttachmentUpload,
   channelMessageCreate,
   channelMessageHistory,
-  channelThreadCreate,
 } from "../generated/aidash";
-import type {
-  ChannelAttachment,
-  ChannelCitation,
-  ChannelMessage,
-} from "../generated/models";
+import type { ChannelAttachment, ChannelCitation } from "../generated/models";
 import { AttachmentCard } from "./attachments";
 import { useFileCitations } from "./file-citations";
 import { fileCitationPayload } from "./file-citation-model";
@@ -44,21 +37,23 @@ import { ApiError } from "../transport";
 import type { State, Discovery } from "../types";
 import { useI18n, useAgentLabel } from "../ui";
 import { cn } from "../lib/utils";
+import { readUnconfirmed, unconfirmedFor } from "../unconfirmed";
+import { UnconfirmedNotice } from "../unconfirmed-notice";
 import { collaborationCopy } from "./copy";
-import { workspaceCopy } from "./workspace-copy";
-import { senderLabel } from "./model";
 import { threadCopy } from "./thread-copy";
+import { senderLabel } from "./model";
 import {
   mergeMessagePages,
   attachmentWarningKey,
   attachmentWarningText,
   submissionFor,
+  descriptionTooLong,
+  uploadDescription,
   validAttachments,
   type MessageSubmission,
 } from "./conversation-model";
 import { Avatar } from "./avatar";
-import { CitedText } from "./citations";
-import { messageParts } from "./citations-model";
+import { messageParts } from "./message-text-model";
 import { Textarea } from "../components/ui/textarea";
 import { Kbd } from "../components/ui/kbd";
 import {
@@ -67,12 +62,18 @@ import {
   PopoverTrigger,
 } from "../components/ui/popover";
 
-type DraftFile = { key: string; file: File; uploaded?: ChannelAttachment };
+type DraftFile = {
+  key: string;
+  file: File;
+  uploaded?: ChannelAttachment;
+  /** The sender's Image Description of an image, sent with its upload. */
+  description?: string;
+};
 type Draft = { text: string; files: DraftFile[] };
 type Drafts = Record<string, Draft>;
 const emptyDraft: Draft = { text: "", files: [] };
 
-/** A workspace event shown inline in the channel feed as a muted system line. */
+/** A thread event shown inline in the channel feed as a muted system line. */
 export type SystemLine = { id: string; created_at: string; text: string };
 
 function latestMessageTop(scroll: HTMLElement, message: HTMLElement | null) {
@@ -85,41 +86,27 @@ function latestMessageTop(scroll: HTMLElement, message: HTMLElement | null) {
   return Math.max(0, end - scroll.clientHeight);
 }
 
-/**
- * Only inline composer syntax is interpreted. React escapes all other content.
- * In text a Run published (`run`), Source citations become numbered chips,
- * also inside bold, italic and code spans.
- */
-export function MessageText({
-  text,
-  run,
-}: {
-  text: string;
-  run?: string | null;
-}) {
+/** Only inline composer syntax is interpreted. React escapes all other content. */
+export function MessageText({ text }: { text: string }) {
   return (
     <>
-      {messageParts(text, Boolean(run)).map((part, i) => {
+      {messageParts(text).map((part, i) => {
         switch (part.kind) {
           case "strong":
             return (
               <strong key={i} className="font-semibold">
-                <CitedText run={run} parts={part.parts} />
+                {part.text}
               </strong>
             );
           case "em":
-            return (
-              <em key={i}>
-                <CitedText run={run} parts={part.parts} />
-              </em>
-            );
+            return <em key={i}>{part.text}</em>;
           case "code":
             return (
               <code
                 key={i}
                 className="rounded-sm bg-raised px-1 py-px font-mono text-[12px]"
               >
-                <CitedText run={run} parts={part.parts} />
+                {part.text}
               </code>
             );
           case "mention":
@@ -129,7 +116,7 @@ export function MessageText({
               </span>
             );
           default:
-            return <CitedText key={i} run={run} parts={[part]} />;
+            return <Fragment key={i}>{part.text}</Fragment>;
         }
       })}
     </>
@@ -137,13 +124,7 @@ export function MessageText({
 }
 
 /** Cited File versions under a message. Unavailable ones never become links. */
-function MessageCitations({
-  citations,
-  thread,
-}: {
-  citations: ChannelCitation[];
-  thread: string | null;
-}) {
+function MessageCitations({ citations }: { citations: ChannelCitation[] }) {
   const { t } = useI18n();
   const preview = useFilePreview();
   if (citations.length === 0) return null;
@@ -202,7 +183,6 @@ function MessageCitations({
                     files: citation.run_id
                       ? undefined
                       : preview.manifestFor(citation.area_id),
-                    thread,
                     cited: true,
                   })
                 }
@@ -228,52 +208,23 @@ function MessageCitations({
 type ConversationProps = {
   data: State;
   discovery?: Discovery;
-  workspace: string;
+  thread: string;
   title: string;
   visible: boolean;
-  threadList?: boolean;
   /** Rendered after the channel messages (pending decisions on narrow screens). */
   requests?: ReactNode;
   system?: SystemLine[];
-  thread: string | null;
-  selectThread: (id: string | null) => void;
 };
-export function ChannelConversation({
-  threadContainer,
-  ...props
-}: ConversationProps & { threadContainer: HTMLElement | null }) {
+export function ChannelConversation(props: ConversationProps) {
   const [drafts, setDrafts] = useState<Drafts>({});
   const [pending] = useState(() => new Map<string, MessageSubmission>());
-  const shared = { ...props, drafts, setDrafts, pending };
   return (
-    <>
-      <ConversationFeed {...shared} thread={null} />
-      {props.thread &&
-        threadContainer &&
-        createPortal(
-          <>
-            <ConversationFeed
-              key={props.thread}
-              {...shared}
-              requests={undefined}
-              system={undefined}
-              threadList={false}
-            />
-            {props.data.access.kind === "subject" && (
-              <div className="max-h-[45%] shrink-0 overflow-y-auto border-t border-border px-4 py-3">
-                <ThreadCapabilities
-                  key={props.thread}
-                  workspace={props.workspace}
-                  thread={props.thread}
-                  data={props.data}
-                  onDeleted={() => props.selectThread(null)}
-                />
-              </div>
-            )}
-          </>,
-          threadContainer,
-        )}
-    </>
+    <ConversationFeed
+      {...props}
+      drafts={drafts}
+      setDrafts={setDrafts}
+      pending={pending}
+    />
   );
 }
 
@@ -281,16 +232,12 @@ const toolButton =
   "size-7 text-muted-foreground hover:text-foreground [&_svg]:size-3.5";
 
 function ConversationFeed({
-  workspace,
-  title,
+  thread,
   visible,
   data,
   discovery,
-  threadList = false,
   requests,
   system,
-  thread,
-  selectThread,
   drafts,
   setDrafts,
   pending,
@@ -301,16 +248,14 @@ function ConversationFeed({
 }) {
   const { locale, t } = useI18n();
   const agentLabel = useAgentLabel(data, discovery);
-  const copy = collaborationCopy[locale],
-    words = workspaceCopy[locale],
-    threads = threadCopy[locale];
   const client = useQueryClient();
-  const target = thread ?? "channel",
+  const copy = collaborationCopy[locale],
+    words = threadCopy[locale];
+  const target = "channel",
     draft = drafts[target] ?? emptyDraft;
-  // A person in a Thread sets their Approval Mode beside the composer, which
-  // takes the room of the Enter-to-send hint in the narrow Thread panel.
+  // A person sets their Approval Mode for the Thread beside the composer.
   const approvalTenant =
-    thread && data.access.kind === "subject" ? data.access.tenant : null;
+    data.access.kind === "subject" ? data.access.tenant : null;
   const updateDraft = (update: (draft: Draft) => Draft) =>
     setDrafts((current) => ({
       ...current,
@@ -319,7 +264,6 @@ function ConversationFeed({
   const inFlight = useRef(false);
   const warnedAttachments = useRef<string | null>(null);
   const [sending, setSending] = useState(false),
-    [opening, setOpening] = useState(false),
     [uploading, setUploading] = useState(false),
     [mentioning, setMentioning] = useState(false),
     [quota, setQuota] = useState("");
@@ -335,12 +279,12 @@ function ConversationFeed({
   const follow = useRef(true);
   const [nearBottom, setNearBottom] = useState(true);
   const query = useInfiniteQuery({
-    queryKey: ["channel-history", workspace, thread],
+    queryKey: ["channel-history", thread],
     initialPageParam: undefined as string | undefined,
     queryFn: ({ pageParam, signal }) =>
       channelMessageHistory(
-        workspace,
-        { thread_id: thread ?? undefined, before: pageParam, limit: 40 },
+        thread,
+        { before: pageParam, limit: 40 },
         { signal },
       ),
     getNextPageParam: (page) => page.next_before ?? undefined,
@@ -350,10 +294,15 @@ function ConversationFeed({
   const allMessages = query.isError
     ? []
     : mergeMessagePages(query.data?.pages ?? []);
-  const messages =
-    threadList && !thread
-      ? allMessages.filter((message) => message.thread_id !== null)
-      : allMessages;
+  // Every loaded page is a read of its own; what each left out adds up.
+  const missing = query.isError
+    ? []
+    : unconfirmedFor(
+        (query.data?.pages ?? []).flatMap(readUnconfirmed),
+        ["message"],
+        [thread],
+      );
+  const messages = allMessages;
   const latestMessageId = messages.at(-1)?.message.id;
   const scrollToLatest = useCallback(() => {
     const element = scroll.current;
@@ -361,32 +310,8 @@ function ConversationFeed({
   }, []);
   useEffect(() => {
     if (visible && follow.current) scrollToLatest();
-  }, [latestMessageId, thread, visible, scrollToLatest]);
+  }, [latestMessageId, visible, scrollToLatest]);
 
-  async function openThread(message: ChannelMessage) {
-    if (inFlight.current) return;
-    if (message.thread_id) {
-      selectThread(message.thread_id);
-      return;
-    }
-    inFlight.current = true;
-    setOpening(true);
-    setError("");
-    try {
-      const opened = await channelThreadCreate(workspace, {
-        root_message_id: message.message.id,
-      });
-      selectThread(opened.id);
-      await client.invalidateQueries({
-        queryKey: ["channel-history", workspace],
-      });
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      setOpening(false);
-      inFlight.current = false;
-    }
-  }
   async function send(omitCitations = false) {
     if (
       (!draft.text.trim() && draft.files.length === 0) ||
@@ -395,6 +320,16 @@ function ConversationFeed({
       query.isPending
     )
       return;
+    if (
+      draft.files.some(
+        (entry) =>
+          entry.file.type.startsWith("image/") &&
+          descriptionTooLong(entry.description),
+      )
+    ) {
+      setError(words.imageDescriptionTooLong);
+      return;
+    }
     const cited = omitCitations ? [] : citations;
     inFlight.current = true;
     setSending(true);
@@ -409,7 +344,7 @@ function ConversationFeed({
         let uploaded = entry.uploaded;
         if (!uploaded) {
           setUploading(true);
-          uploaded = await channelAttachmentUpload(workspace, entry.file, {
+          uploaded = await channelAttachmentUpload(thread, entry.file, {
             filename: entry.file.name,
             media_type: entry.file.type || "application/octet-stream",
             idempotency_key: entry.key,
@@ -418,6 +353,23 @@ function ConversationFeed({
             ...current,
             files: current.files.map((file) =>
               file.key === entry.key ? { ...file, uploaded } : file,
+            ),
+          }));
+        }
+        // The description travels in a JSON body, never in the upload URL.
+        const description = uploadDescription(
+          entry.file.type,
+          entry.description,
+        );
+        if (description && uploaded.description !== description) {
+          uploaded = await channelAttachmentDescription(thread, uploaded.id, {
+            description,
+          });
+          const described = uploaded;
+          updateDraft((current) => ({
+            ...current,
+            files: current.files.map((file) =>
+              file.key === entry.key ? { ...file, uploaded: described } : file,
             ),
           }));
         }
@@ -433,7 +385,6 @@ function ConversationFeed({
       }
       const submission = submissionFor(
         pending.get(target) ?? null,
-        workspace,
         thread,
         draft.text,
         () => crypto.randomUUID(),
@@ -441,9 +392,8 @@ function ConversationFeed({
         cited.map((citation) => citation.key),
       );
       pending.set(target, submission);
-      await channelMessageCreate(workspace, {
+      await channelMessageCreate(thread, {
         content: submission.content,
-        thread_id: submission.thread,
         idempotency_key: submission.key,
         attachment_ids: submission.attachments,
         ...(cited.length > 0
@@ -457,8 +407,8 @@ function ConversationFeed({
       setSent(true);
       follow.current = true;
       await Promise.all([
-        client.invalidateQueries({ queryKey: ["channel-history", workspace] }),
-        client.invalidateQueries({ queryKey: ["workspace", workspace] }),
+        client.invalidateQueries({ queryKey: ["channel-history", thread] }),
+        client.invalidateQueries({ queryKey: ["thread", thread] }),
       ]);
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : String(reason);
@@ -524,7 +474,7 @@ function ConversationFeed({
       input.setSelectionRange(start + prefix.length, end + prefix.length);
     });
   }
-  const busy = sending || opening || query.isPending;
+  const busy = sending || query.isPending;
   const day = (value: string) =>
     new Date(value).toLocaleDateString(locale, {
       year: "numeric",
@@ -537,10 +487,9 @@ function ConversationFeed({
       minute: "2-digit",
     });
   const firstShown = messages[0]?.message.created_at;
-  const systemLines =
-    !thread && !threadList && firstShown
-      ? (system ?? []).filter((line) => line.created_at >= firstShown)
-      : [];
+  const systemLines = firstShown
+    ? (system ?? []).filter((line) => line.created_at >= firstShown)
+    : [];
   const feed = [
     ...messages.map((entry) => ({
       kind: "message" as const,
@@ -555,35 +504,6 @@ function ConversationFeed({
   ].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
   return (
     <div hidden={!visible} className="relative flex min-h-0 flex-1 flex-col">
-      {thread ? (
-        <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border px-4">
-          <MessagesSquare aria-hidden className="size-4 text-faint" />
-          <div className="grid min-w-0 flex-1">
-            <h3 className="text-[13px] font-semibold leading-tight text-foreground">
-              {threads.thread}
-            </h3>
-            <small className="truncate font-mono text-[11px] text-faint">
-              # {title}
-            </small>
-          </div>
-          <Button
-            variant="ghost"
-            size="icon"
-            type="button"
-            disabled={sending || opening}
-            aria-label={threads.back}
-            onClick={() => selectThread(null)}
-          >
-            <X />
-          </Button>
-        </div>
-      ) : (
-        threadList && (
-          <h3 className="shrink-0 border-b border-border px-4 py-2.5 text-xs font-semibold text-foreground">
-            {words.threads}
-          </h3>
-        )
-      )}
       {query.isError ? (
         <Alert
           className="m-4"
@@ -601,7 +521,7 @@ function ConversationFeed({
             ref={scroll}
             role="region"
             className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3"
-            aria-label={thread ? threads.thread : copy.conversation}
+            aria-label={copy.conversation}
             onScroll={() => {
               const element = scroll.current;
               if (element) {
@@ -614,6 +534,7 @@ function ConversationFeed({
               }
             }}
           >
+            <UnconfirmedNotice className="mb-2" lines={missing} />
             {query.hasNextPage && (
               <Button
                 variant="ghost"
@@ -623,25 +544,25 @@ function ConversationFeed({
                 disabled={query.isFetchingNextPage}
                 onClick={() => void loadOlder()}
               >
-                {threads.older}
+                {copy.older}
               </Button>
             )}
             {query.isPending && (
               <Loading className="py-6 text-center">{copy.processing}</Loading>
             )}
-            {!query.isPending && messages.length === 0 && (
-              <div className="mx-auto mt-8 grid max-w-64 justify-items-center gap-2 text-center">
-                <span className="grid size-8 place-items-center rounded-md bg-raised text-faint">
-                  <MessageSquare aria-hidden className="size-4" />
-                </span>
-                <p className="text-[13px] font-medium text-foreground">
-                  {threadList ? words.noThreads : copy.noMessages}
-                </p>
-                {!threadList && (
+            {!query.isPending &&
+              messages.length === 0 &&
+              missing.length === 0 && (
+                <div className="mx-auto mt-8 grid max-w-64 justify-items-center gap-2 text-center">
+                  <span className="grid size-8 place-items-center rounded-md bg-raised text-faint">
+                    <MessageSquare aria-hidden className="size-4" />
+                  </span>
+                  <p className="text-[13px] font-medium text-foreground">
+                    {copy.noMessages}
+                  </p>
                   <p className="text-xs text-muted-foreground">{words.scope}</p>
-                )}
-              </div>
-            )}
+                </div>
+              )}
             {feed.map((item, index) => {
               const previous = feed[index - 1];
               const divider =
@@ -693,7 +614,7 @@ function ConversationFeed({
                   <article
                     ref={message.id === latestMessageId ? latest : undefined}
                     className="group grid grid-cols-[24px_1fr] gap-x-2.5 rounded-md py-2"
-                    id={`${thread ? "thread-" : ""}message-${message.id}`}
+                    id={`message-${message.id}`}
                   >
                     <Avatar
                       name={sender.name}
@@ -724,50 +645,29 @@ function ConversationFeed({
                         </time>
                       </header>
                       <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-foreground">
-                        <MessageText
-                          text={message.content}
-                          run={message.run_id}
-                        />
+                        <MessageText text={message.content} />
                       </p>
                       {entry.citations && entry.citations.length > 0 && (
-                        <MessageCitations
-                          citations={entry.citations}
-                          thread={thread}
-                        />
+                        <MessageCitations citations={entry.citations} />
                       )}
                       {entry.attachments.length > 0 && (
                         <ul className="mt-1.5 flex flex-wrap gap-1.5">
                           {entry.attachments.map((attachment) => (
                             <li key={attachment.id} className="min-w-0">
                               <AttachmentCard
-                                workspace={workspace}
+                                thread={thread}
                                 attachment={attachment}
                               />
                             </li>
                           ))}
                         </ul>
                       )}
-                      {!thread && (
-                        <button
-                          className={cn(
-                            "mt-1.5 inline-flex h-6 items-center gap-1.5 rounded-md border border-border px-2 text-[11px] text-muted-foreground transition-colors hover:border-border-strong hover:text-foreground disabled:opacity-50",
-                            !entry.thread_id &&
-                              "md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100",
-                          )}
-                          type="button"
-                          disabled={sending || opening}
-                          onClick={() => void openThread(entry)}
-                        >
-                          <MessagesSquare aria-hidden className="size-3" />
-                          {entry.thread_id ? threads.open : threads.reply}
-                        </button>
-                      )}
                     </div>
                   </article>
                 </Fragment>
               );
             })}
-            {!thread && !threadList && requests}
+            {requests}
           </div>
           {!nearBottom && (
             <Button
@@ -784,9 +684,6 @@ function ConversationFeed({
               <ArrowDown />
               {copy.newMessages}
             </Button>
-          )}
-          {opening && (
-            <Loading className="px-4 pt-0 pb-1">{threads.opening}</Loading>
           )}
           {quota && (
             <Alert className="mx-4 mb-2">
@@ -811,7 +708,7 @@ function ConversationFeed({
               {words.attachmentSendAnyway}
             </Notice>
           )}
-          {(!threadList || thread) && (
+          {
             <form
               className="shrink-0 border-t border-border p-3"
               onSubmit={(event) => {
@@ -824,7 +721,7 @@ function ConversationFeed({
                   className="sr-only"
                   htmlFor={`channel-message-${target}`}
                 >
-                  {thread ? threads.replyMessage : copy.message}
+                  {copy.message}
                 </label>
                 <Textarea
                   ref={textarea}
@@ -834,11 +731,9 @@ function ConversationFeed({
                   maxLength={64000}
                   rows={2}
                   placeholder={
-                    thread
-                      ? threads.replyMessage
-                      : locale === "ja-JP"
-                        ? "やりたいことや、続けてほしいことを入力…"
-                        : "Describe what you want to do or continue…"
+                    locale === "ja-JP"
+                      ? "やりたいことや、続けてほしいことを入力…"
+                      : "Describe what you want to do or continue…"
                   }
                   disabled={busy}
                   onChange={(event) => {
@@ -918,6 +813,38 @@ function ConversationFeed({
                             <X className="size-3" />
                           </button>
                         </span>
+                        {entry.file.type.startsWith("image/") && (
+                          <input
+                            className="mt-1 block h-6 w-full max-w-sm rounded-sm border border-border bg-background px-2 text-[11px]"
+                            aria-invalid={descriptionTooLong(entry.description)}
+                            disabled={busy}
+                            value={entry.description ?? ""}
+                            placeholder={words.imageDescriptionPlaceholder}
+                            aria-label={`${words.imageDescription}: ${entry.file.name}`}
+                            onChange={(event) =>
+                              updateDraft((current) => ({
+                                ...current,
+                                files: current.files.map((file) =>
+                                  file.key === entry.key
+                                    ? {
+                                        ...file,
+                                        description: event.target.value,
+                                      }
+                                    : file,
+                                ),
+                              }))
+                            }
+                          />
+                        )}
+                        {entry.file.type.startsWith("image/") &&
+                          descriptionTooLong(entry.description) && (
+                            <p
+                              className="text-xs text-destructive"
+                              role="alert"
+                            >
+                              {words.imageDescriptionTooLong}
+                            </p>
+                          )}
                         {entry.uploaded?.no_assigned_agent_can_read && (
                           <p className="text-xs text-warning">
                             {attachmentWarningText(
@@ -1029,8 +956,8 @@ function ConversationFeed({
                   >
                     <Code2 />
                   </Button>
-                  {thread && approvalTenant !== null && (
-                    <ThreadApprovalMode workspace={workspace} thread={thread} />
+                  {approvalTenant !== null && (
+                    <ThreadApprovalMode thread={thread} />
                   )}
                   {approvalTenant === null && (
                     <span className="ml-auto hidden items-center gap-1 pr-1 text-[11px] text-faint lg:flex">
@@ -1044,7 +971,7 @@ function ConversationFeed({
                       "ml-auto",
                       approvalTenant === null && "lg:ml-1",
                     )}
-                    aria-label={thread ? threads.sendReply : copy.send}
+                    aria-label={copy.send}
                     title={words.enterHint}
                     disabled={
                       busy || (!draft.text.trim() && draft.files.length === 0)
@@ -1059,7 +986,7 @@ function ConversationFeed({
                 </div>
               </div>
             </form>
-          )}
+          }
         </>
       )}
       {sent && (

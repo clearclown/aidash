@@ -2,13 +2,14 @@
 use std::sync::Arc;
 
 use aidash_application::egress::{
-	Admission, ConnectionRecord, Direction, EgressScopes, Meter, RequestTimes, ScopeAuthority,
-	ScopeSettings,
+	ConnectionRecord, DebitRefusal, Direction, EgressScopes, ExternalAdmission, Meter,
+	RefusalTally, RequestTimes, ScopeAuthority, ScopeSettings,
 };
 use aidash_application::tenancy::TenancyScope;
-use aidash_domain::egress::ScopeId;
+use aidash_domain::egress::{ScopeId, price::EgressPrices};
 use async_trait::async_trait;
 use chrono::{NaiveDate, Utc};
+use indexmap::IndexSet;
 use reinhardt::db::orm::Model;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
@@ -17,23 +18,42 @@ use reinhardt::query::{
 use uuid::Uuid;
 
 use crate::apps::execution::capabilities::models::egress::{
-	ScopeConnection, ScopeDaily, ScopeEvent, ScopeState,
+	RequestRecord, RunRevocation, ScopeConnection, ScopeDaily, ScopeEvent, ScopeRefusal, ScopeState,
 };
 use crate::database::native::Transaction;
 use crate::{Error, Result, store::Store};
 
+mod accounting;
 mod authority;
+use accounting::Traffic;
 pub use authority::ScratchAuthority;
 
-/// Durable counters and anomaly state composed with live Scratch Space authority.
+const INITIALIZED_KEPT: usize = 4096;
+
+/// Durable counters composed with live Scratch Space authority.
 #[derive(Clone)]
 pub struct DurableScopes {
 	store: Store,
 	authority: Arc<dyn ScopeAuthority>,
+	prices: EgressPrices,
+	/// Scopes whose state row this process has made sure of, so that a new
+	/// connection writes nothing before it holds a Host connection limit (#845).
+	/// A row that is gone again (Node purged) fails the scope's next charge.
+	initialized: Arc<std::sync::Mutex<IndexSet<ScopeId>>>,
 }
 impl DurableScopes {
 	pub fn new(store: Store, authority: Arc<dyn ScopeAuthority>) -> Self {
-		Self { store, authority }
+		Self {
+			store,
+			authority,
+			prices: EgressPrices::default(),
+			initialized: Arc::default(),
+		}
+	}
+
+	pub(crate) fn with_prices(mut self, prices: EgressPrices) -> Self {
+		self.prices = prices;
+		self
 	}
 
 	async fn live(&self, id: &ScopeId) -> aidash_application::Result<ScopeSettings> {
@@ -44,31 +64,17 @@ impl DurableScopes {
 		Ok(settings)
 	}
 	async fn initialize(&self, id: &ScopeId) -> Result<()> {
-		let mut tx = self
-			.store
-			.pool
-			.begin(&TenancyScope::tenant(&id.tenant)?)
-			.await?;
+		if self.initialized.lock().unwrap().contains(id) {
+			return Ok(());
+		}
+		let mut tx = begin_timed(&self.store.pool, &id.tenant).await?;
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new("egress_scope_state"))
-			.columns(
-				[
-					"scope_id",
-					"tenant",
-					"node",
-					"suspended",
-					"window_started_at",
-					"connections_in_window",
-				]
-				.map(Alias::new),
-			)
+			.columns(["scope_id", "tenant", "node"].map(Alias::new))
 			.values_panic([
 				IntoValue::into_value(id.scratch_space),
 				IntoValue::into_value(id.tenant.clone()),
 				IntoValue::into_value(id.node.clone()),
-				IntoValue::into_value(false),
-				IntoValue::into_value(Utc::now()),
-				IntoValue::into_value(0i32),
 			])
 			.on_conflict(
 				OnConflict::column(Alias::new("scope_id"))
@@ -77,8 +83,16 @@ impl DurableScopes {
 			)
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
-		let _ = locked_state(&mut tx, id).await?;
-		tx.commit().await
+		let _ = locked_state_now(&mut tx, id).await?;
+		tx.commit().await?;
+		let mut initialized = self.initialized.lock().unwrap();
+		initialized.insert(id.clone());
+		if initialized.len() > INITIALIZED_KEPT {
+			// Evict the oldest half in one pass. Reinitializing an evicted scope
+			// reuses its existing state row and leaves its counters intact.
+			drop(initialized.drain(..INITIALIZED_KEPT / 2));
+		}
+		Ok(())
 	}
 	async fn charge(
 		&self,
@@ -87,32 +101,80 @@ impl DurableScopes {
 		bytes: u64,
 		day: NaiveDate,
 		service: Option<(&str, aidash_domain::egress::Limits)>,
-		forwarded: bool,
+		request: Option<Uuid>,
 	) -> Result<()> {
-		let current = self.live(&settings.id).await.map_err(Error::from)?;
-		let bytes = i64::try_from(bytes).map_err(|_| Error::Forbidden)?;
-		let mut tx = self
-			.store
-			.pool
-			.begin(&TenancyScope::tenant(&current.id.tenant)?)
-			.await?;
-		let state = locked_state(&mut tx, &current.id).await?;
-		if state.suspended {
-			return Err(Error::Conflict("egress_suspended".into()));
-		}
-		let mut total = daily(&mut tx, &current.id, day, "").await?;
-		let max = match direction {
-			Direction::Sent => current.budget.sent_bytes,
-			Direction::Received => current.budget.received_bytes,
+		// Forwarded bytes have already crossed the gateway, so they are added
+		// even when live authority refuses: a deleted Tenant or Node can be
+		// restored the same day, and its scope's totals count again. With no
+		// live settings there is no budget to compare, and the refusal is the
+		// decision returned. A scope whose state is gone, such as one on a
+		// purged Node, keeps them only in the request record.
+		let (current, refused) = match self.live(&settings.id).await {
+			Ok(current) => (Some(current), None),
+			Err(error) if DebitRefusal::of(&error) == Some(DebitRefusal::Forbidden) => {
+				(None, Some(error))
+			}
+			Err(error) => return Err(error.into()),
 		};
-		let mut exhausted = charge_row(&mut total, direction, bytes, max, forwarded)?;
-		let service_row = if let Some((name, limits)) = service {
-			let mut row = daily(&mut tx, &current.id, day, name).await?;
-			let max = match direction {
-				Direction::Sent => limits.sent_bytes,
-				Direction::Received => limits.received_bytes,
+		let id = current.as_ref().map_or(&settings.id, |current| &current.id);
+		let target = i64::try_from(bytes).map_err(|_| Error::Forbidden)?;
+		let mut tx = begin_timed(&self.store.pool, &id.tenant).await?;
+		let _ = locked_state(&mut tx, id, "debit").await?;
+		let now = Utc::now();
+		let mut traffic = None;
+		let bytes = if let Some(request) = request {
+			let mut row = RequestRecord::objects()
+				.filter(RequestRecord::field_id().eq(request))
+				.filter(RequestRecord::field_tenant().eq(id.tenant.clone()))
+				.select_for_update()
+				.all_with_executor(&mut *tx)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?
+				.pop()
+				.ok_or(Error::Forbidden)?;
+			if Some(row.run_id) != settings.run_id {
+				return Err(Error::Forbidden);
+			}
+			let charged = match direction {
+				Direction::Sent => &mut row.scope_charged_sent,
+				Direction::Received => &mut row.scope_charged_received,
 			};
-			exhausted |= charge_row(&mut row, direction, bytes, max, forwarded)?;
+			let previous = *charged;
+			let bytes = target.saturating_sub(previous).max(0);
+			traffic = Some(Traffic {
+				prices: self.prices,
+				direction,
+				previous,
+				cumulative: target,
+				day,
+			});
+			if bytes > 0 {
+				*charged = target;
+				RequestRecord::objects()
+					.save_with_executor(&mut *tx, &row)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+			}
+			bytes
+		} else {
+			target
+		};
+		let mut total = daily(&mut tx, id, day, "").await?;
+		let max = current
+			.as_ref()
+			.map_or(u64::MAX, |current| match direction {
+				Direction::Sent => current.budget.sent_bytes,
+				Direction::Received => current.budget.received_bytes,
+			});
+		let mut exhausted = charge_forwarded_row(&mut total, direction, bytes, max);
+		let service_row = if let Some((name, limits)) = service {
+			let mut row = daily(&mut tx, id, day, name).await?;
+			let max = match (&current, direction) {
+				(None, _) => u64::MAX,
+				(Some(_), Direction::Sent) => limits.sent_bytes,
+				(Some(_), Direction::Received) => limits.received_bytes,
+			};
+			exhausted |= charge_forwarded_row(&mut row, direction, bytes, max);
 			Some(row)
 		} else {
 			None
@@ -127,8 +189,26 @@ impl DurableScopes {
 				.await
 				.map_err(reinhardt::core::exception::Error::from)?;
 		}
+		let mut posted = accounting::Posted::default();
+		if let Some(traffic) = &traffic {
+			posted = traffic
+				.post(&self.store, &mut tx, id, settings.run_id)
+				.await?;
+		}
 		tx.commit().await?;
-		if exhausted {
+		if let Some(traffic) = &traffic {
+			traffic.observe(settings.run_id, now);
+		}
+		if posted.paused
+			&& let Some(run) = settings.run_id
+		{
+			self.store
+				.run_control_committed(run, aidash_domain::entities::RunControl::Paused);
+		}
+		if let Some(refused) = refused {
+			return Err(refused.into());
+		}
+		if exhausted || posted.stop {
 			return Err(Error::Conflict("egress_budget_exhausted".into()));
 		}
 		Ok(())
@@ -142,12 +222,8 @@ impl DurableScopes {
 		service: Option<&str>,
 	) -> Result<()> {
 		let bytes = i64::try_from(bytes).map_err(|_| Error::Forbidden)?;
-		let mut tx = self
-			.store
-			.pool
-			.begin(&TenancyScope::tenant(&id.tenant)?)
-			.await?;
-		let _ = locked_state(&mut tx, id).await?;
+		let mut tx = begin_timed(&self.store.pool, &id.tenant).await?;
+		let _ = locked_state(&mut tx, id, "refund").await?;
 		for name in [Some(""), service].into_iter().flatten() {
 			let mut row = daily(&mut tx, id, day, name).await?;
 			let counter = match direction {
@@ -167,7 +243,47 @@ impl DurableScopes {
 	}
 }
 
-async fn locked_state(tx: &mut Transaction, id: &ScopeId) -> Result<ScopeState> {
+/// Opens a Tenant transaction for Scratch Space egress, recording how long that
+/// took: the wait for a pooled connection, `BEGIN` and the scope statement
+/// (#909). Every transaction of `DurableScopes` and `ScratchAuthority` opens
+/// here, admission and records as well as debits, so the histogram holds all
+/// of Scratch Space egress's waits on the pool. The operation route's egress
+/// store is not timed here.
+pub(super) async fn begin_timed(
+	pool: &crate::database::native::Pool,
+	tenant: &str,
+) -> Result<Transaction> {
+	let scope = TenancyScope::tenant(tenant)?;
+	let _elapsed = Elapsed(
+		metrics::histogram!("aidash_egress_store_begin_seconds"),
+		std::time::Instant::now(),
+	);
+	pool.begin(&scope).await
+}
+
+/// Records the time since it was made when it is dropped, so that a wait the
+/// gateway gives up on is measured too: those are the slow ones (#909).
+struct Elapsed(metrics::Histogram, std::time::Instant);
+impl Drop for Elapsed {
+	fn drop(&mut self) {
+		self.0.record(self.1.elapsed().as_secs_f64());
+	}
+}
+
+/// Locks the Scratch Space's state row, which every debit and refund of that
+/// Space waits on in turn; `operation` labels how long it waited (#909).
+async fn locked_state(
+	tx: &mut Transaction,
+	id: &ScopeId,
+	operation: &'static str,
+) -> Result<ScopeState> {
+	let _elapsed = Elapsed(
+		metrics::histogram!("aidash_egress_budget_lock_seconds", "operation" => operation),
+		std::time::Instant::now(),
+	);
+	locked_state_now(tx, id).await
+}
+async fn locked_state_now(tx: &mut Transaction, id: &ScopeId) -> Result<ScopeState> {
 	ScopeState::objects()
 		.filter(ScopeState::field_scope_id().eq(id.scratch_space))
 		.filter(ScopeState::field_tenant().eq(id.tenant.clone()))
@@ -179,13 +295,38 @@ async fn locked_state(tx: &mut Transaction, id: &ScopeId) -> Result<ScopeState> 
 		.pop()
 		.ok_or(Error::Forbidden)
 }
-async fn daily(
+async fn locked_connection(
+	tx: &mut Transaction,
+	settings: &ScopeSettings,
+	connection: Uuid,
+) -> Result<ScopeConnection> {
+	let id = &settings.id;
+	let row = ScopeConnection::objects()
+		.filter(ScopeConnection::field_id().eq(connection))
+		.filter(ScopeConnection::field_tenant().eq(id.tenant.clone()))
+		.filter(ScopeConnection::field_node().eq(id.node.clone()))
+		.filter(ScopeConnection::field_scope_id().eq(id.scratch_space))
+		.select_for_update()
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.pop()
+		.ok_or(Error::Forbidden)?;
+	if row.run_id != settings.run_id {
+		return Err(Error::Forbidden);
+	}
+	Ok(row)
+}
+
+/// The day's counter row, if one exists. Reads only, so that admission, which
+/// does not take the state lock, never races another writer to create it.
+async fn existing_daily(
 	tx: &mut Transaction,
 	id: &ScopeId,
 	day: NaiveDate,
 	service: &str,
-) -> Result<ScopeDaily> {
-	if let Some(row) = ScopeDaily::objects()
+) -> Result<Option<ScopeDaily>> {
+	Ok(ScopeDaily::objects()
 		.filter(ScopeDaily::field_scope_id().eq(id.scratch_space))
 		.filter(ScopeDaily::field_tenant().eq(id.tenant.clone()))
 		.filter(ScopeDaily::field_node().eq(id.node.clone()))
@@ -194,11 +335,10 @@ async fn daily(
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?
-		.pop()
-	{
-		return Ok(row);
-	}
-	let row = ScopeDaily::build()
+		.pop())
+}
+fn empty_daily(id: &ScopeId, day: NaiveDate, service: &str) -> ScopeDaily {
+	ScopeDaily::build()
 		.id(Uuid::new_v4())
 		.tenant(id.tenant.clone())
 		.node(id.node.clone())
@@ -207,7 +347,20 @@ async fn daily(
 		.service(service.to_owned())
 		.sent_bytes(0)
 		.received_bytes(0)
-		.finish();
+		.finish()
+}
+/// The day's counter row, created at zero when missing. Callers hold the
+/// scope's state lock, which serializes the creation.
+async fn daily(
+	tx: &mut Transaction,
+	id: &ScopeId,
+	day: NaiveDate,
+	service: &str,
+) -> Result<ScopeDaily> {
+	if let Some(row) = existing_daily(tx, id, day, service).await? {
+		return Ok(row);
+	}
+	let row = empty_daily(id, day, service);
 	ScopeDaily::objects()
 		.insert_with_executor(&mut **tx, &row)
 		.await
@@ -227,23 +380,13 @@ fn add(row: &mut ScopeDaily, direction: Direction, bytes: i64, max: u64) -> Resu
 	*counter = next;
 	Ok(())
 }
-fn charge_row(
-	row: &mut ScopeDaily,
-	direction: Direction,
-	bytes: i64,
-	max: u64,
-	forwarded: bool,
-) -> Result<bool> {
-	if !forwarded {
-		add(row, direction, bytes, max)?;
-		return Ok(false);
-	}
+fn charge_forwarded_row(row: &mut ScopeDaily, direction: Direction, bytes: i64, max: u64) -> bool {
 	let counter = match direction {
 		Direction::Sent => &mut row.sent_bytes,
 		Direction::Received => &mut row.received_bytes,
 	};
 	*counter = counter.saturating_add(bytes);
-	Ok(bytes > 0 && (*counter as u64) >= max.min(i64::MAX as u64))
+	(*counter as u64) >= max.min(i64::MAX as u64)
 }
 // PostgreSQL counters are signed; reaching their maximum must fail closed even
 // if a future authority supplies a larger unsigned budget.
@@ -255,29 +398,38 @@ fn budget_available(row: &ScopeDaily, sent: u64, received: u64) -> Result<()> {
 	}
 	Ok(())
 }
-async fn check_budget(
+/// Refuses with `egress_budget_exhausted` once the scope's daily allowance, or
+/// `service`'s own daily share, is spent. External service admission runs it
+/// in the transaction that writes the request record.
+pub(super) async fn check_budget(
 	tx: &mut Transaction,
 	settings: &ScopeSettings,
 	service: Option<(&str, aidash_domain::egress::Limits)>,
 ) -> Result<()> {
+	// Admission takes no state lock (#845), so it reads the counters without
+	// creating them: a missing row is a day with nothing charged yet.
 	let day = Utc::now().date_naive();
-	let total = daily(tx, &settings.id, day, "").await?;
-	budget_available(
-		&total,
-		settings.budget.sent_bytes,
-		settings.budget.received_bytes,
-	)?;
+	if settings.budget.sent_bytes != u64::MAX || settings.budget.received_bytes != u64::MAX {
+		let total = existing_daily(tx, &settings.id, day, "")
+			.await?
+			.unwrap_or_else(|| empty_daily(&settings.id, day, ""));
+		budget_available(
+			&total,
+			settings.budget.sent_bytes,
+			settings.budget.received_bytes,
+		)?;
+	}
 	if let Some((name, limits)) = service {
-		let row = daily(tx, &settings.id, day, name).await?;
+		let row = existing_daily(tx, &settings.id, day, name)
+			.await?
+			.unwrap_or_else(|| empty_daily(&settings.id, day, name));
 		budget_available(&row, limits.sent_bytes, limits.received_bytes)?;
 	}
 	Ok(())
 }
 fn application_error(error: Error) -> aidash_application::Error {
 	match error {
-		Error::Conflict(code)
-			if code == "egress_budget_exhausted" || code == "egress_suspended" =>
-		{
+		Error::Conflict(code) if code == "egress_budget_exhausted" => {
 			aidash_application::Error::Refused(code)
 		}
 		other => other.into(),
@@ -291,7 +443,11 @@ impl EgressScopes for DurableScopes {
 		self.initialize(&scope.id)
 			.await
 			.map_err(application_error)?;
-		self.live(&scope.id).await
+		let mut current = self.live(&scope.id).await?;
+		current.run_id = scope.run_id;
+		// The Space's own settings carry no Run; the Home's hosts come from the credential.
+		current.allowed_hosts.home_ceiling = scope.allowed_hosts.home_ceiling;
+		Ok(current)
 	}
 	async fn admit_external(
 		&self,
@@ -300,99 +456,55 @@ impl EgressScopes for DurableScopes {
 		method: &str,
 		path: &str,
 		digest: &str,
-	) -> aidash_application::Result<Admission> {
+	) -> aidash_application::Result<ExternalAdmission> {
 		let settings = self.resolve(credential).await?;
 		let settings = self.check_active(&settings, credential).await?;
-		let mut admission = self
+		let mut admission = match self
 			.authority
-			.admit_external(credential, &settings.id, service, method, path, digest)
-			.await?;
-		if admission.operation.is_some()
-			|| admission.session.is_some()
-			|| admission.service != service
+			.admit_external(&settings, service, method, path, digest)
+			.await?
 		{
+			ExternalAdmission::Admitted(admission) => *admission,
+			refused @ ExternalAdmission::Refused(_) => return Ok(refused),
+		};
+		if admission.service != service {
 			return Err(aidash_application::Error::Forbidden);
 		}
+		// The authority refuses a spent daily allowance or service share before
+		// it writes the request record (#738), so no check here can leave that
+		// record unfinished.
 		let limits = admission.definition.limits;
-		let result: Result<()> = async {
-			let mut tx = self
-				.store
-				.pool
-				.begin(&TenancyScope::tenant(&settings.id.tenant)?)
-				.await?;
-			let state = locked_state(&mut tx, &settings.id).await?;
-			if state.suspended {
-				return Err(Error::Conflict("egress_suspended".into()));
-			}
-			check_budget(&mut tx, &settings, limits.map(|l| (service, l))).await?;
-			tx.commit().await
-		}
-		.await;
-		result.map_err(application_error)?;
-		admission.meter = Arc::new(ScopedMeter::new(
-			self.clone(),
-			settings,
-			service,
-			limits,
-			admission.meter,
-		));
-		Ok(admission)
+		let request = admission.request;
+		admission.meter = Arc::new(
+			ScopedMeter::new(self.clone(), settings, service, limits, admission.meter)
+				.with_request(request),
+		);
+		Ok(ExternalAdmission::Admitted(Box::new(admission)))
 	}
 	async fn admit_connection(&self, settings: &ScopeSettings) -> aidash_application::Result<()> {
 		let current = self.live(&settings.id).await?;
-		let result: Result<bool> = async {
-			let mut tx = self
-				.store
-				.pool
-				.begin(&TenancyScope::tenant(&current.id.tenant)?)
-				.await?;
-			let mut state = locked_state(&mut tx, &current.id).await?;
-			if state.suspended {
-				return Err(Error::Conflict("egress_suspended".into()));
-			}
-			check_budget(&mut tx, &current, None).await?;
-			let now = Utc::now();
-			if now.signed_duration_since(state.window_started_at) >= chrono::Duration::minutes(1) {
-				state.window_started_at = now;
-				state.connections_in_window = 0;
-			}
-			state.connections_in_window = state.connections_in_window.saturating_add(1);
-			let suspended = u32::try_from(state.connections_in_window).unwrap_or(u32::MAX)
-				> current.anomaly.connections_per_minute;
-			if suspended {
-				state.suspended = true;
-				let event = ScopeEvent::build()
-					.id(Uuid::new_v4())
-					.tenant(current.id.tenant.clone())
-					.node(current.id.node.clone())
-					.scope_id(current.id.scratch_space)
-					.kind("suspended".to_owned())
-					.created_at(now)
-					.delivered_at(None)
-					.finish();
-				ScopeEvent::objects()
-					.insert_with_executor(&mut *tx, &event)
+		let result: Result<()> = async {
+			let mut tx = begin_timed(&self.store.pool, &current.id.tenant).await?;
+			// A revoked Run's credential opens no Host connection (ADR 0136).
+			if let Some(run_id) = settings.run_id {
+				let revoked = RunRevocation::objects()
+					.filter(RunRevocation::field_tenant().eq(settings.id.tenant.clone()))
+					.filter(RunRevocation::field_run_id().eq(run_id))
+					.all_with_executor(&mut *tx)
 					.await
 					.map_err(reinhardt::core::exception::Error::from)?;
+				if !revoked.is_empty() {
+					return Err(Error::Forbidden);
+				}
+				if accounting::refused(&mut tx, &settings.id, run_id).await? {
+					return Err(Error::Conflict("egress_budget_exhausted".into()));
+				}
 			}
-			ScopeState::objects()
-				.save_with_executor(&mut *tx, &state)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?;
-			tx.commit().await?;
-			Ok(suspended)
+			check_budget(&mut tx, &current, None).await?;
+			tx.commit().await
 		}
 		.await;
-		match result {
-			Ok(true) => {
-				tracing::warn!(tenant = %current.id.tenant, node = %current.id.node, scope = %current.id.scratch_space, "egress scope suspended for anomalous traffic");
-				Err(aidash_application::Error::Refused(
-					"egress_suspended".into(),
-				))
-			}
-			Ok(false) => Ok(()),
-			Err(error) => Err(application_error(error)),
-		}
+		result.map_err(application_error)
 	}
 	async fn check_active(
 		&self,
@@ -400,37 +512,126 @@ impl EgressScopes for DurableScopes {
 		credential: &str,
 	) -> aidash_application::Result<ScopeSettings> {
 		let authenticated = self.authority.authenticate(credential).await?;
-		if authenticated.id != settings.id {
+		if authenticated.id != settings.id || authenticated.run_id != settings.run_id {
 			return Err(aidash_application::Error::Forbidden);
 		}
-		let current = self.live(&settings.id).await?;
-		let result: Result<()> = async {
-			let mut tx = self
-				.store
-				.pool
-				.begin(&TenancyScope::tenant(&current.id.tenant)?)
-				.await?;
-			let state = locked_state(&mut tx, &current.id).await?;
-			if state.suspended {
-				return Err(Error::Conflict("egress_suspended".into()));
+		if let Some(run) = settings.run_id {
+			let result: Result<()> = async {
+				let mut tx = begin_timed(&self.store.pool, &settings.id.tenant).await?;
+				if accounting::refused(&mut tx, &settings.id, run).await? {
+					return Err(Error::Conflict("egress_budget_exhausted".into()));
+				}
+				tx.commit().await
 			}
-			tx.commit().await
+			.await;
+			result.map_err(application_error)?;
 		}
-		.await;
-		result.map_err(application_error)?;
+		let mut current = self.live(&settings.id).await?;
+		current.run_id = authenticated.run_id;
+		// Re-read on every check, so the 5 s tunnel monitor also ends a connection the Home's
+		// hosts no longer name, as far as the admission has seen the change.
+		current.allowed_hosts.home_ceiling = authenticated.allowed_hosts.home_ceiling;
 		Ok(current)
 	}
 	async fn debit(
 		&self,
 		settings: &ScopeSettings,
 		direction: Direction,
-		bytes: u64,
+		cumulative: u64,
+		day: NaiveDate,
+		connection: Uuid,
+	) -> aidash_application::Result<()> {
+		let current = self.live(&settings.id).await?;
+		let id = &current.id;
+		let result: Result<()> = async {
+			let target = i64::try_from(cumulative).map_err(|_| Error::Forbidden)?;
+			let mut tx = begin_timed(&self.store.pool, &id.tenant).await?;
+			let _ = locked_state(&mut tx, id, "debit").await?;
+			let mut row = locked_connection(&mut tx, settings, connection).await?;
+			let charged = match direction {
+				Direction::Sent => &mut row.charged_sent,
+				Direction::Received => &mut row.charged_received,
+			};
+			if target <= *charged {
+				return tx.commit().await;
+			}
+			let bytes = target - *charged;
+			*charged = target;
+			let mut total = daily(&mut tx, id, day, "").await?;
+			let max = match direction {
+				Direction::Sent => current.budget.sent_bytes,
+				Direction::Received => current.budget.received_bytes,
+			};
+			add(&mut total, direction, bytes, max)?;
+			ScopeDaily::objects()
+				.save_with_executor(&mut *tx, &total)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?;
+			ScopeConnection::objects()
+				.save_with_executor(&mut *tx, &row)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?;
+			tx.commit().await
+		}
+		.await;
+		result.map_err(application_error)
+	}
+	async fn report_forwarded(
+		&self,
+		settings: &ScopeSettings,
+		connection: Uuid,
+		direction: Direction,
+		cumulative: u64,
 		day: NaiveDate,
 	) -> aidash_application::Result<()> {
-		self.charge(settings, direction, bytes, day, None, false)
-			.await
-			.map_err(application_error)
+		let id = &settings.id;
+		let result: Result<()> = async {
+			let mut tx = begin_timed(&self.store.pool, &id.tenant).await?;
+			let mut row = locked_connection(&mut tx, settings, connection).await?;
+			let stored = match direction {
+				Direction::Sent => &mut row.sent_bytes,
+				Direction::Received => &mut row.received_bytes,
+			};
+			let actual = i64::try_from(cumulative).map_err(|_| Error::Forbidden)?;
+			let charged = match direction {
+				Direction::Sent => row.charged_sent,
+				Direction::Received => row.charged_received,
+			};
+			if actual > charged {
+				return Err(Error::Forbidden);
+			}
+			let traffic = Traffic {
+				prices: self.prices,
+				direction,
+				previous: *stored,
+				cumulative: actual,
+				day,
+			};
+			let posted = traffic.post(&self.store, &mut tx, id, row.run_id).await?;
+			if actual > *stored {
+				*stored = actual;
+				ScopeConnection::objects()
+					.save_with_executor(&mut *tx, &row)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+			}
+			tx.commit().await?;
+			traffic.observe(row.run_id, Utc::now());
+			if posted.paused
+				&& let Some(run) = row.run_id
+			{
+				self.store
+					.run_control_committed(run, aidash_domain::entities::RunControl::Paused);
+			}
+			if posted.stop {
+				return Err(Error::Conflict("egress_budget_exhausted".into()));
+			}
+			Ok(())
+		}
+		.await;
+		result.map_err(application_error)
 	}
+
 	async fn refund(
 		&self,
 		settings: &ScopeSettings,
@@ -445,28 +646,94 @@ impl EgressScopes for DurableScopes {
 
 	async fn record(&self, record: ConnectionRecord) -> aidash_application::Result<()> {
 		let result: Result<()> = async {
-			let mut tx = self
-				.store
-				.pool
-				.begin(&TenancyScope::tenant(&record.scope.tenant)?)
-				.await?;
+			let mut tx = begin_timed(&self.store.pool, &record.scope.tenant).await?;
 			let existing = ScopeConnection::objects()
 				.filter(ScopeConnection::field_id().eq(record.id))
+				.select_for_update()
 				.all_with_executor(&mut *tx)
 				.await
 				.map_err(reinhardt::core::exception::Error::from)?
 				.pop();
+			if existing.as_ref().is_some_and(|row| {
+				row.tenant != record.scope.tenant
+					|| row.node != record.scope.node
+					|| row.scope_id != record.scope.scratch_space
+					|| row.run_id != record.run_id
+			}) {
+				return Err(Error::Forbidden);
+			}
+			let now = Utc::now();
+			let totals = [
+				(
+					Direction::Sent,
+					record.sent_bytes,
+					existing.as_ref().map_or(0, |row| row.sent_bytes),
+				),
+				(
+					Direction::Received,
+					record.received_bytes,
+					existing.as_ref().map_or(0, |row| row.received_bytes),
+				),
+			]
+			.map(|(direction, bytes, previous)| -> Result<Traffic> {
+				Ok(Traffic {
+					prices: self.prices,
+					direction,
+					previous,
+					cumulative: i64::try_from(bytes)
+						.map_err(|_| Error::Forbidden)?
+						.max(previous),
+					day: now.date_naive(),
+				})
+			});
+			let [sent, received] = totals;
+			let (sent, received) = (sent?, received?);
+			let mut posted = accounting::Posted::default();
+			let observed = existing
+				.as_ref()
+				.is_some_and(|row| row.outcome == "unsettled")
+				&& record.outcome != "unsettled";
+			if observed {
+				posted |= sent
+					.post(&self.store, &mut tx, &record.scope, record.run_id)
+					.await?;
+				posted |= received
+					.post(&self.store, &mut tx, &record.scope, record.run_id)
+					.await?;
+			}
+
 			let row = ScopeConnection::build()
 				.id(record.id)
+				.charged_sent(existing.as_ref().map_or(0, |row| row.charged_sent))
+				.charged_received(existing.as_ref().map_or(0, |row| row.charged_received))
 				.tenant(record.scope.tenant)
 				.node(record.scope.node)
 				.scope_id(record.scope.scratch_space)
+				.run_id(record.run_id)
+				.admission_ms(
+					record
+						.admission_ms
+						.map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+				)
+				.settle_ms(
+					record
+						.settle_ms
+						.map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+				)
 				.host(record.host)
 				.port(i32::from(record.port))
-				.sent_bytes(i64::try_from(record.sent_bytes).map_err(|_| Error::Forbidden)?)
-				.received_bytes(i64::try_from(record.received_bytes).map_err(|_| Error::Forbidden)?)
+				.sent_bytes(sent.cumulative)
+				.received_bytes(received.cumulative)
 				.duration_ms(i64::try_from(record.duration_ms).map_err(|_| Error::Forbidden)?)
 				.outcome(record.outcome)
+				.error(record.error)
+				.wait_ms(
+					record
+						.wait_ms
+						.map(i64::try_from)
+						.transpose()
+						.map_err(|_| Error::Forbidden)?,
+				)
 				.created_at(
 					existing
 						.as_ref()
@@ -484,24 +751,80 @@ impl EgressScopes for DurableScopes {
 					.await
 					.map_err(reinhardt::core::exception::Error::from)?;
 			}
-			tx.commit().await
+			tx.commit().await?;
+			if observed {
+				sent.observe(row.run_id, now);
+				accounting::observe_transfer(&self.store.pool, &row, now).await;
+			}
+			if posted.paused
+				&& let Some(run) = row.run_id
+			{
+				self.store
+					.run_control_committed(run, aidash_domain::entities::RunControl::Paused);
+			}
+			Ok(())
 		}
 		.await;
 		result.map_err(application_error)
 	}
-	async fn lift_suspension(&self, id: &ScopeId) -> aidash_application::Result<()> {
+	async fn record_refusals(&self, tallies: Vec<RefusalTally>) -> aidash_application::Result<()> {
+		let mut by_tenant = std::collections::BTreeMap::<String, Vec<RefusalTally>>::new();
+		for tally in tallies {
+			by_tenant
+				.entry(tally.scope.tenant.clone())
+				.or_default()
+				.push(tally);
+		}
+		// Each Tenant is written on its own, so that one Tenant's failure (such
+		// as a scope whose Node was purged meanwhile) loses only its own counts.
+		let mut failed = None;
+		for (tenant, tallies) in by_tenant {
+			let result: Result<()> = async {
+				let mut tx = begin_timed(&self.store.pool, &tenant).await?;
+				for tally in tallies {
+					let row = ScopeRefusal::build()
+						.id(Uuid::new_v4())
+						.tenant(tally.scope.tenant)
+						.node(tally.scope.node)
+						.scope_id(tally.scope.scratch_space)
+						.minute(tally.minute)
+						.host(tally.host)
+						.reason(tally.reason)
+						.count(i64::try_from(tally.count).unwrap_or(i64::MAX))
+						.finish();
+					ScopeRefusal::objects()
+						.insert_with_executor(&mut *tx, &row)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)?;
+				}
+				tx.commit().await
+			}
+			.await;
+			if let Err(error) = result {
+				failed.get_or_insert(application_error(error));
+			}
+		}
+		failed.map_or(Ok(()), Err)
+	}
+	async fn notify_many_hosts(
+		&self,
+		id: &ScopeId,
+		hosts: usize,
+	) -> aidash_application::Result<()> {
+		tracing::warn!(tenant = %id.tenant, node = %id.node, scope = %id.scratch_space, hosts, "an Egress scope that may reach any host reached many hosts in a minute");
 		let result: Result<()> = async {
-			let mut tx = self
-				.store
-				.pool
-				.begin(&TenancyScope::tenant(&id.tenant)?)
-				.await?;
-			let mut state = locked_state(&mut tx, id).await?;
-			state.suspended = false;
-			state.connections_in_window = 0;
-			state.window_started_at = Utc::now();
-			ScopeState::objects()
-				.save_with_executor(&mut *tx, &state)
+			let mut tx = begin_timed(&self.store.pool, &id.tenant).await?;
+			let event = ScopeEvent::build()
+				.id(Uuid::new_v4())
+				.tenant(id.tenant.clone())
+				.node(id.node.clone())
+				.scope_id(id.scratch_space)
+				.kind("many_hosts".to_owned())
+				.created_at(Utc::now())
+				.delivered_at(None)
+				.finish();
+			ScopeEvent::objects()
+				.insert_with_executor(&mut *tx, &event)
 				.await
 				.map_err(reinhardt::core::exception::Error::from)?;
 			tx.commit().await
@@ -510,23 +833,6 @@ impl EgressScopes for DurableScopes {
 		result.map_err(application_error)
 	}
 }
-/// A decision about the request, as opposed to a store that could not be asked.
-/// The gateway charges the whole amount again after anything else (see
-/// [`Meter::charge`]), so only a decision may leave bytes committed.
-fn decides(error: &aidash_application::Error) -> bool {
-	use aidash_application::Error;
-	match error {
-		Error::Forbidden | Error::Unauthorized | Error::AuthorityRefused(_) => true,
-		Error::Refused(code) => code == "egress_budget_exhausted" || code == "egress_suspended",
-		Error::Conflict(code) => {
-			code == aidash_domain::egress::LIMIT_EXCEEDED
-				|| code == aidash_domain::egress::OPERATION_EXPIRED
-				|| code == aidash_domain::egress::OPERATION_INACTIVE
-		}
-		_ => false,
-	}
-}
-
 /// What one side of a debit has taken ahead of a charge both sides have
 /// acknowledged.
 #[derive(Default)]
@@ -554,6 +860,7 @@ struct ScopedMeter {
 	service: String,
 	limits: Option<aidash_domain::egress::Limits>,
 	inner: Arc<dyn Meter>,
+	request: Option<Uuid>,
 	sent: tokio::sync::Mutex<Ahead>,
 	received: tokio::sync::Mutex<Ahead>,
 }
@@ -571,9 +878,14 @@ impl ScopedMeter {
 			service: service.to_owned(),
 			limits,
 			inner,
+			request: None,
 			sent: Default::default(),
 			received: Default::default(),
 		}
+	}
+	fn with_request(mut self, request: Uuid) -> Self {
+		self.request = Some(request);
+		self
 	}
 }
 #[async_trait]
@@ -613,13 +925,13 @@ impl Meter for ScopedMeter {
 					owed,
 					Utc::now().date_naive(),
 					self.limits.map(|l| (self.service.as_str(), l)),
-					true,
+					None,
 				)
 				.await
 				.map_err(application_error);
 			match result {
 				Ok(()) => ahead.scope.bytes += owed,
-				Err(error) if decides(&error) => {
+				Err(error) if DebitRefusal::of(&error).is_some() => {
 					ahead.scope.bytes += owed;
 					ahead.scope.stop = Some(error);
 				}
@@ -629,7 +941,7 @@ impl Meter for ScopedMeter {
 		if let Some(owed) = still_owed(&ahead.audit) {
 			match self.inner.charge(direction, owed as usize).await {
 				Ok(()) => ahead.audit.bytes += owed,
-				Err(error) if decides(&error) => {
+				Err(error) if DebitRefusal::of(&error).is_some() => {
 					ahead.audit.bytes += owed;
 					ahead.audit.stop = Some(error);
 				}
@@ -647,6 +959,45 @@ impl Meter for ScopedMeter {
 			None => Ok(()),
 		}
 	}
+	async fn charge_cumulative(
+		&self,
+		direction: Direction,
+		pending: usize,
+		cumulative: u64,
+	) -> aidash_application::Result<()> {
+		let scope = self
+			.durable
+			.charge(
+				&self.settings,
+				direction,
+				cumulative,
+				Utc::now().date_naive(),
+				self.limits.map(|limits| (self.service.as_str(), limits)),
+				self.request,
+			)
+			.await
+			.map_err(application_error);
+		// Always settle both sides, even when the Space vanished. A retry
+		// presents the same target to both durable checkpoints.
+		let audit = self
+			.inner
+			.charge_cumulative(direction, pending, cumulative)
+			.await;
+		if scope
+			.as_ref()
+			.is_err_and(|error| DebitRefusal::of(error).is_none())
+		{
+			return scope;
+		}
+		if audit
+			.as_ref()
+			.is_err_and(|error| DebitRefusal::of(error).is_none())
+		{
+			return audit;
+		}
+		scope.and(audit)
+	}
+
 	async fn finish(
 		&self,
 		status: u16,

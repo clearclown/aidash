@@ -23,10 +23,14 @@ Each value is a complete, frozen rendering; layout and message format are never 
 - Binding snapshots without the field decode as `Legacy` and must keep producing byte-identical requests. Recovery and resumption reproduce the pinned version.
 - Only `Native` Runs append `ContextEvent::Assistant` to the Context Journal. `Legacy` and `Ordered` projections never see it.
 - Under `Native`, pruning and the Summary Stage treat a Model Turn as a unit. An elided tool result keeps its `tool_call_id`, and no request contains a partial Model Turn.
-- `Native` does not persist or replay reasoning output.
+- `Native` does not persist or replay reasoning output. (Changed by #942: Native Runs now record and resend reasoning; see the ADR 0083 amendment of 2026-11-13.)
 - Unsupported versions fail at Agent registration and again in the adapter. There is never a silent fallback to `Legacy`, and ZDR stays enforced.
 - The default for new Agent definitions stays `Legacy` until the matched-task comparison in #181 supports a change.
 
 ## Amendment (2026-10-30)
 
 New Agent definitions that omit `projection_version` are registered as `Native` when their model declares Native, together with the `structured@3` Harness Contract (#532, ADR 0093 amendment). The value is written into the definition at registration. A definition or Binding snapshot read without the field still decodes as `Legacy`, so pinned Runs keep byte-identical requests. Agents whose model does not declare Native keep the Legacy default.
+
+## Amendment (2026-11-21, #1068)
+
+Superseded in part by ADR 0144: Legacy and Ordered are removed and Native is the only Projection Version. A definition or snapshot without the field is read as Native, not Legacy, and a Run that pins Legacy or Ordered fails at its next step. Model definitions no longer declare `projection_versions`.

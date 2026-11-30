@@ -29,8 +29,6 @@ export const approvalKinds: readonly ApprovalKind[] = [
   "tool_call",
   "sampling",
   "outbound",
-  "web_search",
-  "page_reading",
   "generation",
 ];
 
@@ -42,8 +40,6 @@ export const targetExamples: Record<ApprovalKind, string> = {
   sampling:
     'sampling:["agent-id","plugin-name","server-name","sha256:…","https://example.com"]',
   outbound: "https://example.com",
-  web_search: "research.brave@1",
-  page_reading: "example.com",
   generation: "reviewers",
 };
 
@@ -216,6 +212,16 @@ export function answeredAtDeadline(request: unknown): boolean {
   if (!response || typeof response !== "object") return false;
   const { answered, reason } = response as Record<string, unknown>;
   return answered === false && reason === "answer_deadline";
+}
+
+/** Whether the system closed an unanswered request when its Run ended. */
+export function closedWhenRunEnded(request: unknown): boolean {
+  if (!request || typeof request !== "object") return false;
+  const { response, answered_by } = request as Record<string, unknown>;
+  if (answered_by !== "system" || !response || typeof response !== "object")
+    return false;
+  const value = response as Record<string, unknown>;
+  return value.answered === false && value.reason === "run_ended";
 }
 
 /** The moment shown for a deadline, which can be days away. */

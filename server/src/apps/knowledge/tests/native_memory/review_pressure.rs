@@ -74,7 +74,7 @@ pub(super) async fn retry_learning(store: &Store, bank: &Bank, proof: &Evidence)
 		aidash_server::semantic::worker::sweep(store).await.unwrap();
 		let row = native::query(
 			&Query::select()
-				.columns(["state", "attempts", "last_error"].map(Alias::new))
+				.columns(["state", "attempts", "last_error", "last_error_detail"].map(Alias::new))
 				.from(Alias::new("memory_engine_jobs"))
 				.and_where(Expr::col("id").eq(Expr::value(*run)))
 				.to_string(PostgresQueryBuilder),
@@ -87,6 +87,12 @@ pub(super) async fn retry_learning(store: &Store, bank: &Bank, proof: &Evidence)
 		assert_eq!(
 			row.try_get::<String>("last_error").unwrap(),
 			"candidate_queue_full"
+		);
+		// #1163: the job keeps the error text its fixed code hides.
+		assert!(
+			row.try_get::<String>("last_error_detail")
+				.unwrap()
+				.contains("candidate review queue is full")
 		);
 	}
 	memory::operate(
@@ -107,20 +113,32 @@ pub(super) async fn retry_learning(store: &Store, bank: &Bank, proof: &Evidence)
 	.unwrap();
 	due(store, *run).await;
 	aidash_server::semantic::worker::sweep(store).await.unwrap();
-	let state: String = native::query_scalar(
+	let row = native::query(
 		&Query::select()
-			.column(Alias::new("state"))
+			.columns(["state", "last_error", "last_error_detail", "dropped_facts"].map(Alias::new))
 			.from(Alias::new("memory_engine_jobs"))
 			.and_where(Expr::col("id").eq(Expr::value(*run)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_one(store.pool.in_scope(&TEST_FIXTURE))
+	.fetch_one(store.pool.in_scope(&TEST_FIXTURE))
 	.await
 	.unwrap();
 	assert_eq!(
-		state, "complete",
+		row.try_get::<String>("state").unwrap(),
+		"complete",
 		"reviewing existing candidates resumes durable learning"
 	);
+	assert_eq!(
+		row.try_get::<Option<String>>("last_error").unwrap(),
+		None,
+		"a completed attempt clears the previous error code"
+	);
+	assert_eq!(
+		row.try_get::<Option<String>>("last_error_detail").unwrap(),
+		None,
+		"a completed attempt clears the previous error text"
+	);
+	assert_eq!(row.try_get::<i32>("dropped_facts").unwrap(), 0);
 	let memory::Outcome::Candidates(candidates) = memory::operate(
 		store,
 		&administrator(store).await,

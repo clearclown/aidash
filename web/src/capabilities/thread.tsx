@@ -36,16 +36,26 @@ import {
   type CoreFile,
   type Operation,
 } from "./client";
-import { CapabilityApprovals } from "./approvals";
+import {
+  ApprovalCardView,
+  CapabilityApprovals,
+  useThreadApprovalList,
+} from "./approvals";
+import { usePendingApprovalInbox } from "./inbox";
 import { OutboundFiles } from "./outbound";
 import { SkillFiles } from "./skills";
 import { DisplayFile, panelClass } from "./display";
 import { useFilePreview } from "./file-preview-pane";
 import { LivePreviewPanel } from "./live-preview";
 import { TransferHistory } from "./transfers";
-import { ResearchPanel, UrlIntentPicker, useResearch } from "./research";
-import { snapshotReadsPages, urlIntents } from "../research";
-import type { RunDetails } from "../generated/models";
+import { registryDeployment } from "../node-selection";
+import { UrlIntentPicker } from "../url-intent-picker";
+import {
+  bindsPageReading,
+  snapshotReadsPages,
+  urlIntents,
+} from "../url-intents";
+import type { ApprovalCard as Approval, RunDetails } from "../generated/models";
 import { semanticEntries } from "../generated/aidash";
 type Session = {
   active_run_id: string | null;
@@ -78,7 +88,7 @@ function OperationCard({
     queryKey: ["core-operation", run, operation.operation_id, offset],
     queryFn: () =>
       post<Operation>(
-        `/runs/${run}/${["code_interpreter", "python_install"].includes(operation.kind ?? "") ? "python" : operation.kind}/poll`,
+        `/executions/${run}/${operation.kind === "code_interpreter" ? "python" : operation.kind}/poll`,
         {
           operation_id: operation.operation_id,
           offset,
@@ -107,7 +117,6 @@ function OperationCard({
           file={file}
           files={area.manifest}
           revision={area.revision}
-          thread={area.thread_id}
         />
       ))}
       {(query.error || error || value.error) && (
@@ -139,7 +148,7 @@ function OperationCard({
             onClick={async () => {
               try {
                 await post(
-                  `/runs/${run}/${["code_interpreter", "python_install"].includes(operation.kind ?? "") ? "python" : operation.kind}/cancel`,
+                  `/executions/${run}/${operation.kind === "code_interpreter" ? "python" : operation.kind}/cancel`,
                   {
                     operation_id: operation.operation_id,
                   },
@@ -183,11 +192,13 @@ function FileOperations({
   run,
   data,
   refresh,
+  inlineIds,
 }: {
   area: Area;
   run: string;
   data: State;
   refresh: () => Promise<unknown>;
+  inlineIds: ReadonlySet<string>;
 }) {
   const { locale, t } = useI18n();
   const ja = locale === "ja-JP";
@@ -196,8 +207,13 @@ function FileOperations({
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const imageIndex = useQuery({
-    queryKey: ["semantic", area.workspace_id, "entries"],
-    queryFn: () => semanticEntries(area.workspace_id),
+    queryKey: ["semantic", area.thread_id, "entries"],
+    // Shares its cache entry with the Thread's semantic index view, so it
+    // reads the same shape.
+    queryFn: async () => {
+      const list = await semanticEntries(area.thread_id);
+      return { items: list.entries, unconfirmed: list.unconfirmed };
+    },
     enabled: area.manifest.some(
       (file) =>
         file.scope === "working" && file.media_type.startsWith("image/"),
@@ -279,7 +295,7 @@ function FileOperations({
     initialPageParam: "",
     queryFn: ({ pageParam, signal }) =>
       apiFetch<{ items: Operation[]; next_cursor: string | null }>(
-        `/api/runs/${run}/core-operations${pageParam ? `?cursor=${pageParam}` : ""}`,
+        `/api/executions/${run}/core-operations${pageParam ? `?cursor=${pageParam}` : ""}`,
         { signal },
       ),
     getNextPageParam: (p) => p.next_cursor ?? undefined,
@@ -291,7 +307,7 @@ function FileOperations({
     initialPageParam: "",
     queryFn: ({ pageParam, signal }) =>
       apiFetch<{
-        items: (Recipient & { workspace_id?: string })[];
+        items: (Recipient & { thread_id?: string })[];
         next_cursor: string | null;
       }>(
         `/api/file-recipients?node_id=${encodeURIComponent(shareNode)}&run_id=${encodeURIComponent(run)}${pageParam ? `&cursor=${pageParam}` : ""}`,
@@ -317,7 +333,7 @@ function FileOperations({
   const files = area.manifest;
   const readFile = async (file: CoreFile, offset = 0) => {
     const result = await post<{ content: string; next_offset?: number }>(
-      `/runs/${run}/files/read`,
+      `/executions/${run}/files/read`,
       {
         file_id: file.file_id,
         representation: "text",
@@ -328,7 +344,7 @@ function FileOperations({
     setRead({ ...result, file });
   };
   const runCode = async (expected_session_id?: string) => {
-    const result = await mutate<Operation>(`/runs/${run}/${kind}`, {
+    const result = await mutate<Operation>(`/executions/${run}/${kind}`, {
       expected_revision: area.revision,
       ...(kind === "python"
         ? { code, expected_session_id: expected_session_id ?? session ?? null }
@@ -379,7 +395,7 @@ function FileOperations({
             onClick={() =>
               void act(async () =>
                 setSearch(
-                  await post(`/runs/${run}/files/search`, {
+                  await post(`/executions/${run}/files/search`, {
                     query,
                     mode,
                     scope,
@@ -416,7 +432,7 @@ function FileOperations({
                 onClick={() =>
                   void act(async () =>
                     setSearch(
-                      await post(`/runs/${run}/files/search`, {
+                      await post(`/executions/${run}/files/search`, {
                         query,
                         mode,
                         scope,
@@ -462,8 +478,8 @@ function FileOperations({
                     <Hint>
                       {f.scope} · {f.size} bytes
                     </Hint>
-                    {imageIndex.data
-                      ?.filter((entry) => {
+                    {imageIndex.data?.items
+                      .filter((entry) => {
                         const source = entry.source as {
                           kind?: string;
                           area_id?: string;
@@ -497,7 +513,6 @@ function FileOperations({
                           file: f,
                           files: area.manifest,
                           revision: area.revision,
-                          thread: area.thread_id,
                         })
                       }
                     >
@@ -529,7 +544,7 @@ function FileOperations({
                         type="button"
                         onClick={() =>
                           void act(() =>
-                            mutate(`/runs/${run}/files/materialize`, {
+                            mutate(`/executions/${run}/files/materialize`, {
                               expected_revision: area.revision,
                               path: `copies/${f.path}`,
                               source: {
@@ -610,9 +625,8 @@ function FileOperations({
                   .filter(
                     (r) =>
                       shareNode !== sourceAddress ||
-                      (r.workspace_id === area.workspace_id &&
-                        (r.agent_id !== area.agent_id ||
-                          r.thread_id !== area.thread_id)),
+                      (r.thread_id === area.thread_id &&
+                        r.agent_id !== area.agent_id),
                   )
                   .map((r, i) => (
                     <option
@@ -645,7 +659,7 @@ function FileOperations({
               onClick={() =>
                 void act(async () =>
                   setTransfer(
-                    await mutate(`/runs/${run}/files/share`, {
+                    await mutate(`/executions/${run}/files/share`, {
                       expected_revision: area.revision,
                       files: files
                         .filter((f) => selected.includes(f.file_id))
@@ -828,7 +842,7 @@ function FileOperations({
               disabled={busy || patchPreview.revision !== area.revision}
               onClick={() =>
                 void act(() =>
-                  mutate(`/runs/${run}/patch`, {
+                  mutate(`/executions/${run}/patch`, {
                     expected_revision: patchPreview.revision,
                     preconditions: patchPreview.preconditions,
                     patch,
@@ -848,20 +862,17 @@ function FileOperations({
         area={area.id}
         revision={area.revision}
         files={area.manifest}
-        thread={area.thread_id}
       />
-      <CapabilityApprovals area={area.id} />
+      <CapabilityApprovals area={area.id} inlineIds={inlineIds} />
       {error && <Alert>{error}</Alert>}
     </>
   );
 }
 export function ThreadCapabilities({
-  workspace,
   thread,
   data,
   onDeleted,
 }: {
-  workspace: string;
   thread: string;
   data: State;
   onDeleted: () => void;
@@ -883,14 +894,14 @@ export function ThreadCapabilities({
     undefined,
   );
   const query = useQuery({
-    queryKey: ["core-areas", workspace, thread],
+    queryKey: ["core-areas", thread],
     queryFn: async ({ signal }) => {
       const items: Area[] = [];
       let cursor: string | null = null;
       do {
         const page: { items: Area[]; next_cursor: string | null } =
           await apiFetch(
-            `/api/working-areas?workspace_id=${workspace}&thread_id=${thread}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
+            `/api/working-areas?thread_id=${thread}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
             { signal },
           );
         items.push(...page.items);
@@ -903,6 +914,10 @@ export function ThreadCapabilities({
   });
   const area =
     query.data?.items.find((a) => a.id === selected) ?? query.data?.items[0];
+  // Follow the shell inbox's and the Thread list's caches without adding a
+  // polling observer or fetching every page of approval history.
+  const inbox = usePendingApprovalInbox(false);
+  const list = useThreadApprovalList(false);
   const session = useQuery({
     queryKey: ["core-session", area?.id],
     queryFn: ({ signal }) =>
@@ -912,6 +927,25 @@ export function ThreadCapabilities({
     retry: false,
   });
   const active = session.data?.active_run_id ?? session.data?.last_run_id;
+  // Whichever poll sees a card first offers it inline, so a card never moves
+  // from the Thread's list to the top of the panel before a decision. The
+  // list's copy wins because it polls more often, but only while the list is
+  // shown: nothing refreshes its cache otherwise, not even a decision.
+  const known = new Map<string, Approval>();
+  for (const item of inbox.data ?? []) known.set(item.id, item);
+  if (area && active)
+    for (const item of list.data?.pages.flatMap((p) => p.items) ?? [])
+      known.set(item.id, item);
+  const areaIds = new Set(query.data?.items.map((item) => item.id) ?? []);
+  const inlineApprovals = [...known.values()].filter(
+    (item) =>
+      item.viewer_can_decide_inline &&
+      item.state === "pending" &&
+      ["outbound", "tool_call"].includes(item.kind) &&
+      item.area_id != null &&
+      areaIds.has(item.area_id),
+  );
+  const inlineIds = new Set(inlineApprovals.map((item) => item.id));
   const agents = data.registry.filter(
     (e) => e.kind === "agent" && e.config?.schema_version === 1,
   );
@@ -956,16 +990,16 @@ export function ThreadCapabilities({
   const target = availableAgents.find(
     (e) => `${e.id}@${e.version}` === effectiveAgent,
   );
-  const research = useResearch(target, data);
+  const registryNode = registryDeployment(data);
+  const canRead = bindsPageReading(target, data.registry, registryNode);
   // Steering reaches the active Run, which reads pages only through the
   // Agent version it was pinned to, whichever version the selector shows.
-  // The research panel reports on that Run, or else the last one, the same way.
   const activeRunId = area ? (session.data?.active_run_id ?? null) : null;
   const shownRun = useQuery({
     queryKey: ["run-agent", active],
     // The Run details carry the inspection under `run`.
     queryFn: async ({ signal }) => {
-      const details = await apiFetch<RunDetails>(`/api/runs/${active}`, {
+      const details = await apiFetch<RunDetails>(`/api/executions/${active}`, {
         signal,
       });
       return {
@@ -982,18 +1016,16 @@ export function ThreadCapabilities({
       e.id === shownRun.data?.agent_id &&
       e.version === shownRun.data?.agent_version,
   );
-  const steering = useResearch(pinned, data);
-  const nextIsPinned =
-    !!pinned && target?.id === pinned.id && target.version === pinned.version;
+  const steeringCanRead = bindsPageReading(pinned, data.registry, registryNode);
   // The server records a steering URL intent only when the Run was admitted
-  // with Page reading, so a definition approved since then does not count.
+  // with page reading, so a definition approved since then does not count.
   const activeContext = activeRunId ? shownRun.data?.context : undefined;
   const steerReads =
-    steering.canRead &&
+    steeringCanRead &&
     (!activeContext || snapshotReadsPages(activeContext.binding_snapshot));
   // A URL intent is offered only when an Agent it would reach can read pages
   // on this Node, and each action sends only the pages its Agent can read.
-  const queued = research.canRead ? urlIntents(prompt) : [];
+  const queued = canRead ? urlIntents(prompt) : [];
   const steered = activeRunId && steerReads ? urlIntents(prompt) : [];
   const intents = [...new Set([...queued, ...steered])];
   const selectedPages = readPages.filter((page) => intents.includes(page));
@@ -1009,6 +1041,15 @@ export function ThreadCapabilities({
   return (
     <section className={panelClass}>
       <h3>{ja ? "Agent の作業" : "Agent work"}</h3>
+      {inlineApprovals.length > 0 && (
+        <section
+          aria-label={ja ? "このスレッドの承認" : "Approvals for this Thread"}
+        >
+          {inlineApprovals.map((item) => (
+            <ApprovalCardView key={item.id} item={item} />
+          ))}
+        </section>
+      )}
       {query.isError && <Alert>{query.error.message}</Alert>}
       {
         <Field label={ja ? "実行する Agent" : "Agent to run"}>
@@ -1038,17 +1079,6 @@ export function ThreadCapabilities({
             ))}
           </NativeSelect>
         </Field>
-      )}
-      {/* A Run's usage and disclosures belong to the Agent version it was
-          pinned to; a different version selected for the next Run shows its
-          own readiness apart. */}
-      {pinned && <ResearchPanel research={steering} run={active} />}
-      {!nextIsPinned && (
-        <ResearchPanel
-          research={research}
-          run={pinned ? undefined : active}
-          next={!!pinned}
-        />
       )}
       <Field label={ja ? "次の指示" : "Next instruction"}>
         <Textarea
@@ -1094,7 +1124,7 @@ export function ThreadCapabilities({
                 });
               } else if (target)
                 await enqueueRun(
-                  `/workspaces/${workspace}/threads/${thread}/agents/${encodeURIComponent(target.id)}/runs`,
+                  `/threads/${thread}/agents/${encodeURIComponent(target.id)}/executions`,
                   {
                     agent_version: target.version,
                     title: prompt.slice(0, 80),
@@ -1155,7 +1185,7 @@ export function ThreadCapabilities({
               type="button"
               onClick={() =>
                 void act(() =>
-                  post(`/runs/${session.data!.active_run_id}/control`, {
+                  post(`/executions/${session.data!.active_run_id}/control`, {
                     action: "cancel",
                   }),
                 )
@@ -1187,10 +1217,10 @@ export function ThreadCapabilities({
           run={active}
           data={data}
           refresh={refresh}
+          inlineIds={inlineIds}
         />
       )}
       <ThreadDeletion
-        workspace={workspace}
         thread={thread}
         areas={query.data?.items ?? []}
         loaded={query.isSuccess}
@@ -1210,7 +1240,7 @@ export function ThreadCapabilities({
               ? "作業が終了しました。ファイルは保持されています。設定で復元可能な整理を選べます。"
               : "Work has ended. Files are retained; recoverable cleanup is available in settings."}{" "}
             <a
-              href={`/settings?view=workingFiles&channel=${encodeURIComponent(workspace)}`}
+              href={`/settings?view=workingFiles&channel=${encodeURIComponent(thread)}`}
             >
               {ja ? "作業ファイルの設定" : "Working file settings"}
             </a>
@@ -1222,13 +1252,11 @@ export function ThreadCapabilities({
 }
 
 function ThreadDeletion({
-  workspace,
   thread,
   areas,
   loaded,
   onDeleted,
 }: {
-  workspace: string;
   thread: string;
   areas: Area[];
   loaded: boolean;
@@ -1333,21 +1361,18 @@ function ThreadDeletion({
               setBusy(true);
               setError("");
               try {
-                await post(
-                  `/workspaces/${workspace}/threads/${thread}/delete`,
-                  {
-                    idempotency_key: crypto.randomUUID(),
-                    files: areas.map((a) => ({
-                      area_id: a.id,
-                      expected_revision: a.revision,
-                      choice,
-                      confirmation_id:
-                        choice === "irreversible"
-                          ? confirmations?.[a.id]?.confirmation_id
-                          : null,
-                    })),
-                  },
-                );
+                await post(`/threads/${thread}/delete`, {
+                  idempotency_key: crypto.randomUUID(),
+                  files: areas.map((a) => ({
+                    area_id: a.id,
+                    expected_revision: a.revision,
+                    choice,
+                    confirmation_id:
+                      choice === "irreversible"
+                        ? confirmations?.[a.id]?.confirmation_id
+                        : null,
+                  })),
+                });
                 onDeleted();
               } catch (e) {
                 setError(String(e));

@@ -21,7 +21,27 @@ use crate::apps::workspaces::models::{
 	ScratchSpace as SpaceRecord, ScratchSpaceMember as MemberRecord,
 	ScratchSpaceSettings as SettingsRecord,
 };
-use crate::{Error, Result, apps::identity::services::access::Access};
+use crate::{
+	Error, Result,
+	apps::{execution::repositories::egress, identity::services::access::Access},
+	store::Store,
+};
+
+/// Resolve an operator-named Space before opening its Tenant transaction.
+pub(crate) async fn tenant_by_id(pool: &crate::database::native::Pool, id: Uuid) -> Result<String> {
+	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::ScratchSpaceTenant);
+	let tenant: Option<String> = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("tenant"))
+			.from(Alias::new("scratch_spaces"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(pool.in_scope(&scope))
+	.await?;
+	tenant.ok_or_else(|| Error::NotFound("Scratch Space".into()))
+}
 
 /// Locks the row before loading dependent settings and members. The Tenant is
 /// always the caller's scoped Tenant, never supplied by an API request.
@@ -30,7 +50,7 @@ pub(crate) async fn load(
 	tenant: &str,
 	id: Uuid,
 ) -> Result<Option<ScratchSpace>> {
-	load_with_lock(tx, tenant, id, true).await
+	load_with_lock(tx, tenant, id, Some(LockType::NoKeyUpdate)).await
 }
 
 /// Reads without a lock, for a check that decides nothing about the row's future.
@@ -39,14 +59,23 @@ pub(crate) async fn read(
 	tenant: &str,
 	id: Uuid,
 ) -> Result<Option<ScratchSpace>> {
-	load_with_lock(tx, tenant, id, false).await
+	load_with_lock(tx, tenant, id, None).await
+}
+
+/// Hold membership, state and settings stable until the caller commits.
+pub(crate) async fn hold_for_use(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	id: Uuid,
+) -> Result<Option<ScratchSpace>> {
+	load_with_lock(tx, tenant, id, Some(LockType::Share)).await
 }
 
 async fn load_with_lock(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	id: Uuid,
-	lock: bool,
+	lock: Option<LockType>,
 ) -> Result<Option<ScratchSpace>> {
 	let mut query = Query::select();
 	query
@@ -67,8 +96,8 @@ async fn load_with_lock(
 		.from(Alias::new("scratch_spaces"))
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
 		.and_where(Expr::col("id").eq(Expr::value(id)));
-	if lock {
-		query.lock(LockType::NoKeyUpdate);
+	if let Some(lock) = lock {
+		query.lock(lock);
 	}
 	let (sql, values) = query.build(PostgresQueryBuilder);
 	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
@@ -390,22 +419,122 @@ pub(crate) async fn delete(tx: &mut dyn TransactionExecutor, tenant: &str, id: U
 	Ok(())
 }
 
-/// A receiving Node keeps one space per home Workspace and mapped person.
-fn remote_space_id(
+/// The Home person a Run executing here for another Home acts for: the credential's subject, or
+/// for a Node of the Run's own Tenant the root of the chain its admission recorded (#751). It
+/// keys the Delegated Run Scratch Space and the receiving Working Area, so both belong to one
+/// person. Only this Run's own admission can name it, and the person must be on the caller's
+/// chain.
+pub(crate) async fn remote_person(
+	access: &mut Access,
+	run: &aidash_domain::RunMetadata,
+) -> aidash_application::Result<String> {
+	// A receiver may only allocate for its own already-admitted Run.
+	// A shared lock keeps the admission from changing meanwhile without
+	// blocking activation, which shares it too; the Node lock below
+	// serializes first allocation.
+	let tenant = access.identity.tenant.clone();
+	let (sql, values) = Query::select()
+		.column(Alias::new("credential_id"))
+		.expr_as(
+			Expr::cust("COALESCE(subject_chain[1], '')"),
+			Alias::new("root_subject"),
+		)
+		.from(Alias::new("authorization_remote_admissions"))
+		.and_where(Expr::col("id").eq(Expr::value(run.id)))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
+		.and_where(Expr::col("node").eq(Expr::value(run.node.as_str().to_owned())))
+		.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+		.and_where(Expr::col("source_node").eq(Expr::value(run.home_node.clone())))
+		.and_where(
+			Expr::col("id").in_subquery(
+				Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
+					.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+					.and_where(Expr::col("home_node").eq(Expr::value(run.home_node.clone())))
+					.to_owned(),
+			),
+		)
+		.lock(LockType::Share)
+		.build(PostgresQueryBuilder);
+	let admission = access
+		.tx
+		.fetch_optional(&sql, convert_values(values))
+		.await
+		.map_err(crate::Error::from)?
+		.ok_or(aidash_application::Error::Forbidden)?;
+	let credential: Uuid = admission
+		.get("credential_id")
+		.map_err(reinhardt::core::exception::Error::from)
+		.map_err(crate::Error::from)?;
+	let person: String = if credential.is_nil() {
+		// A Node of the Run's own Tenant acts for a subject of that Tenant
+		// without a credential (ADR 0064), so the person who started the
+		// work is the root of the chain the admission recorded (#751).
+		let root: String = admission
+			.get("root_subject")
+			.map_err(reinhardt::core::exception::Error::from)
+			.map_err(crate::Error::from)?;
+		if root.is_empty() {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		root
+	} else {
+		let (sql, values) = Query::select()
+			.column(Alias::new("subject"))
+			.from(Alias::new("authorization_credentials"))
+			.and_where(Expr::col("id").eq(Expr::value(credential)))
+			.and_where(Expr::col("tenant").eq(tenant.clone()))
+			.and_where(Expr::col("revoked_at").is_null())
+			.and_where(Expr::col("expires_at").gt(Expr::value(chrono::Utc::now())))
+			.lock(LockType::Share)
+			.build(PostgresQueryBuilder);
+		let row = access
+			.tx
+			.fetch_optional(&sql, convert_values(values))
+			.await
+			.map_err(crate::Error::from)?
+			.ok_or(aidash_application::Error::Forbidden)?;
+		row.get("subject")
+			.map_err(reinhardt::core::exception::Error::from)
+			.map_err(crate::Error::from)?
+	};
+	if !access.subjects.contains(&person) {
+		return Err(aidash_application::Error::Forbidden);
+	}
+	Ok(person)
+}
+
+/// A receiving Node keeps one space per home Thread and mapped person.
+pub(crate) fn remote_space_id(
 	tenant: &str,
 	node: &NodeName,
 	home: &str,
-	workspace: Uuid,
+	thread: Uuid,
+	person: &str,
+) -> Uuid {
+	remote_space_key(tenant, node.as_str(), home, thread, person)
+}
+
+/// [`remote_space_id`] for a caller that holds the Node as text, such as a Run's row. The
+/// identity must be resolvable after authorization has been revoked, without a new admission,
+/// so every caller derives it through this one function.
+pub(crate) fn remote_space_key(
+	tenant: &str,
+	node: &str,
+	home: &str,
+	thread: Uuid,
 	person: &str,
 ) -> Uuid {
 	use sha2::{Digest, Sha256};
 	let mut hash = Sha256::new();
 	hash.update(b"aidash:remote-scratch-space:v1");
-	for value in [tenant, node.as_str(), home, person] {
+	for value in [tenant, node, home, person] {
 		hash.update((value.len() as u64).to_be_bytes());
 		hash.update(value.as_bytes());
 	}
-	hash.update(workspace.as_bytes());
+	hash.update(thread.as_bytes());
 	let digest = hash.finalize();
 	let mut bytes = [0_u8; 16];
 	bytes.copy_from_slice(&digest[..16]);
@@ -610,7 +739,7 @@ impl aidash_application::scratch::ScratchScope for ScratchAdapter<'_> {
 	}
 	async fn load(&mut self, id: Uuid) -> aidash_application::Result<ScratchSpace> {
 		let tenant = self.access.identity.tenant.clone();
-		load_with_lock(&mut **self.access.tx, &tenant, id, false)
+		load_with_lock(&mut **self.access.tx, &tenant, id, None)
 			.await
 			.map_err(aidash_application::Error::from)?
 			.ok_or_else(|| aidash_application::Error::NotFound("Scratch Space".into()))
@@ -692,42 +821,36 @@ impl ScratchServices for NativeScratchServices<'_> {
 		settings: &ScratchSettings,
 	) -> aidash_application::Result<()> {
 		self.validate_runtime(access, node, settings).await?;
-		for id in &settings.external_services {
-			let (sql, values) = Query::select()
-				.column(Alias::new("version"))
-				.from(Alias::new("registry"))
-				.and_where(Expr::col("tenant").eq(Expr::value(access.identity.tenant.clone())))
-				.and_where(Expr::col("id").eq(Expr::value(id.clone())))
-				.and_where(Expr::col("kind").eq(Expr::value("external_service")))
-				.build(PostgresQueryBuilder);
-			let rows = access
-				.tx
-				.fetch_all(&sql, convert_values(values))
-				.await
-				.map_err(crate::Error::from)?;
-			let mut versions = Vec::new();
-			for row in rows {
-				let version: String = row
-					.get("version")
-					.map_err(reinhardt::core::exception::Error::from)
-					.map_err(crate::Error::from)?;
-				if let Ok(parsed) = semver::Version::parse(&version) {
-					versions.push((parsed, version));
+		// A service is added only when a Catalog Approval for this Node, not limited
+		// to certain subjects or Agents, covers it (#738). Services already on the
+		// Space are not passed here, so a later withdrawal never blocks a save.
+		let tenant = access.identity.tenant.clone();
+		let usable = egress::usable_services(
+			&mut access.tx,
+			&tenant,
+			node.as_str(),
+			&settings.external_services,
+		)
+		.await
+		.map_err(aidash_application::Error::from)?;
+		for (id, result) in usable {
+			match result {
+				Ok(entry) => {
+					// Whoever adds it must still be able to read the definition. The
+					// approval was checked on the Space's Node above, so this asks
+					// policy alone rather than the caller's own Node.
+					let resource = crate::authorization::catalog::resource(access, &entry);
+					if !access
+						.decide(&resource, "registry.read")
+						.await
+						.map_err(aidash_application::Error::from)?
+					{
+						return Err(aidash_application::Error::Forbidden);
+					}
+					aidash_domain::egress::definition(&entry)?;
 				}
+				Err(reason) => return Err(refusal(&id, reason)),
 			}
-			let version = versions
-				.into_iter()
-				.max_by(|a, b| a.0.cmp(&b.0))
-				.map(|(_, version)| version)
-				.ok_or(aidash_application::Error::Forbidden)?;
-			let reference = aidash_domain::registry::EntityRef {
-				id: id.clone(),
-				version,
-			};
-			let entry =
-				crate::authorization::catalog::entry(access, &reference, "registry.read").await?;
-			crate::marketplace::check_pinned(access, &entry).await?;
-			aidash_domain::egress::definition(&entry)?;
 		}
 		Ok(())
 	}
@@ -776,93 +899,13 @@ impl NativeScratchServices<'_> {
 		run: &aidash_domain::RunMetadata,
 	) -> aidash_application::Result<(Uuid, String)> {
 		if !run.is_local(&access.node_id) {
-			// A receiver may only allocate for its own already-admitted Run.
-			// A shared lock keeps the admission from changing meanwhile without
-			// blocking activation, which shares it too; the Node lock below
-			// serializes first allocation.
 			let tenant = access.identity.tenant.clone();
-			let (sql, values) = Query::select()
-				.column(Alias::new("credential_id"))
-				.expr_as(
-					Expr::cust("COALESCE(subject_chain[1], '')"),
-					Alias::new("root_subject"),
-				)
-				.from(Alias::new("authorization_remote_admissions"))
-				.and_where(Expr::col("id").eq(Expr::value(run.id)))
-				.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
-				.and_where(Expr::col("node").eq(Expr::value(run.node.as_str().to_owned())))
-				.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
-				.and_where(Expr::col("source_node").eq(Expr::value(run.home_node.clone())))
-				.and_where(
-					Expr::col("id").in_subquery(
-						Query::select()
-							.column(Alias::new("id"))
-							.from(Alias::new("runs"))
-							.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
-							.and_where(Expr::col("workspace_id").eq(Expr::value(run.workspace_id)))
-							.and_where(
-								Expr::col("home_node").eq(Expr::value(run.home_node.clone())),
-							)
-							.to_owned(),
-					),
-				)
-				.lock(LockType::Share)
-				.build(PostgresQueryBuilder);
-			let admission = access
-				.tx
-				.fetch_optional(&sql, convert_values(values))
-				.await
-				.map_err(crate::Error::from)?
-				.ok_or(aidash_application::Error::Forbidden)?;
-			let credential: Uuid = admission
-				.get("credential_id")
-				.map_err(reinhardt::core::exception::Error::from)
-				.map_err(crate::Error::from)?;
-			let person: String = if credential.is_nil() {
-				// A Node of the Run's own Tenant acts for a subject of that Tenant
-				// without a credential (ADR 0064), so the person who started the
-				// work is the root of the chain the admission recorded (#751).
-				let root: String = admission
-					.get("root_subject")
-					.map_err(reinhardt::core::exception::Error::from)
-					.map_err(crate::Error::from)?;
-				if root.is_empty() {
-					return Err(aidash_application::Error::Forbidden);
-				}
-				root
-			} else {
-				let (sql, values) = Query::select()
-					.column(Alias::new("subject"))
-					.from(Alias::new("authorization_credentials"))
-					.and_where(Expr::col("id").eq(Expr::value(credential)))
-					.and_where(Expr::col("tenant").eq(tenant.clone()))
-					.and_where(Expr::col("revoked_at").is_null())
-					.and_where(Expr::col("expires_at").gt(Expr::value(chrono::Utc::now())))
-					.lock(LockType::Share)
-					.build(PostgresQueryBuilder);
-				let row = access
-					.tx
-					.fetch_optional(&sql, convert_values(values))
-					.await
-					.map_err(crate::Error::from)?
-					.ok_or(aidash_application::Error::Forbidden)?;
-				row.get("subject")
-					.map_err(reinhardt::core::exception::Error::from)
-					.map_err(crate::Error::from)?
-			};
-			if !access.subjects.contains(&person) {
-				return Err(aidash_application::Error::Forbidden);
-			}
+			let person = remote_person(access, run).await?;
 			// UUIDv8 is domain-separated from user-created UUIDv4 spaces and stable
 			// across retries. Existing spaces need no Node allocation lock.
-			let scratch_id = remote_space_id(
-				&tenant,
-				&run.node,
-				&run.home_node,
-				run.workspace_id,
-				&person,
-			);
-			if let Some(space) = load_with_lock(&mut **access.tx, &tenant, scratch_id, false)
+			let scratch_id =
+				remote_space_id(&tenant, &run.node, &run.home_node, run.thread_id, &person);
+			if let Some(space) = load_with_lock(&mut **access.tx, &tenant, scratch_id, None)
 				.await
 				.map_err(aidash_application::Error::from)?
 			{
@@ -922,8 +965,8 @@ impl NativeScratchServices<'_> {
 		}
 		let (sql, values) = Query::select()
 			.columns([Alias::new("scratch_space_id"), Alias::new("created_by")])
-			.from(Alias::new("workspaces"))
-			.and_where(Expr::col("id").eq(Expr::value(run.workspace_id)))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
 			.and_where(Expr::col("tenant").eq(Expr::value(access.identity.tenant.clone())))
 			.and_where(Expr::col("node").eq(Expr::value(run.node.as_str().to_owned())))
 			.build(PostgresQueryBuilder);
@@ -957,3 +1000,126 @@ impl NativeScratchServices<'_> {
 
 #[cfg(test)]
 mod tests;
+
+/// The refusal for adding an External service that is not usable now.
+fn refusal(id: &str, reason: &str) -> aidash_application::Error {
+	use aidash_domain::egress::SERVICE_APPROVAL_LIMITED;
+	aidash_application::Error::Invalid(if reason == SERVICE_APPROVAL_LIMITED {
+		format!(
+			"External service {id} is approved only for certain users or Agents; a Scratch Space needs a Catalog Approval for everyone on this Node"
+		)
+	} else {
+		format!(
+			"External service {id} has no Catalog Approval for everyone on this Node, or it is not registered"
+		)
+	})
+}
+
+/// Whether an External service is registered for the Tenant at any version.
+async fn registered_service(access: &mut Access, id: &str) -> Result<bool> {
+	let (sql, values) = Query::select()
+		.column(Alias::new("version"))
+		.from(Alias::new("registry"))
+		.and_where(Expr::col("tenant").eq(Expr::value(access.identity.tenant.clone())))
+		.and_where(Expr::col("id").eq(Expr::value(id.to_owned())))
+		.and_where(Expr::col("kind").eq(Expr::value("external_service")))
+		.build(PostgresQueryBuilder);
+	Ok(!access
+		.tx
+		.fetch_all(&sql, convert_values(values))
+		.await
+		.map_err(crate::Error::from)?
+		.is_empty())
+}
+
+/// Whether one External service on a Scratch Space is usable now.
+pub(crate) struct ServiceState {
+	pub id: String,
+	pub usable: bool,
+	pub reason: Option<&'static str>,
+}
+
+/// The state of every External service on `space`, for its settings display.
+pub(crate) async fn service_states(
+	store: &Store,
+	access: &mut Access,
+	space: &ScratchSpace,
+) -> Result<Vec<ServiceState>> {
+	let tenant = access.identity.tenant.clone();
+	let usable = egress::usable_services(
+		&mut access.tx,
+		&tenant,
+		space.node.as_str(),
+		&space.settings.external_services,
+	)
+	.await?;
+	let mut states = Vec::new();
+	for (id, result) in usable {
+		let reason = match result {
+			Ok(entry) => {
+				let exceeds_limits =
+					aidash_domain::egress::definition(&entry).is_ok_and(|definition| {
+						egress::check_service_limits(store, &definition).is_err()
+					});
+				exceeds_limits.then_some("limits_exceeded")
+			}
+			Err(reason) if reason == aidash_domain::egress::SERVICE_APPROVAL_LIMITED => {
+				Some("approval_limited")
+			}
+			Err(_) if !registered_service(access, &id).await? => Some("not_found"),
+			Err(_) => Some("not_approved"),
+		};
+		states.push(ServiceState {
+			id,
+			usable: reason.is_none(),
+			reason,
+		});
+	}
+	Ok(states)
+}
+
+/// The External services of a Run's Scratch Space that are usable now, as its
+/// starting instructions list them. Empty when the Space is gone or not Active.
+pub(crate) async fn usable_lines(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	space: Uuid,
+) -> Result<Vec<aidash_application::ports::execution::ExternalServiceLine>> {
+	let Some(space) = read(&mut **tx, tenant, space).await? else {
+		return Ok(Vec::new());
+	};
+	if space.state != aidash_domain::scratch::ScratchState::Active {
+		return Ok(Vec::new());
+	}
+	let usable = egress::usable_services(
+		tx,
+		tenant,
+		space.node.as_str(),
+		&space.settings.external_services,
+	)
+	.await?;
+	let mut lines = Vec::new();
+	for (id, result) in usable {
+		let Ok(entry) = result else { continue };
+		let Ok(definition) = aidash_domain::egress::definition(&entry) else {
+			continue;
+		};
+		if egress::check_service_limits(store, &definition).is_err() {
+			continue;
+		}
+		let description = entry
+			.description
+			.get("en")
+			.or_else(|| entry.description.values().next())
+			.cloned()
+			.unwrap_or_default();
+		lines.push(aidash_application::ports::execution::ExternalServiceLine {
+			url: format!("http://{}/{id}/", aidash_domain::egress::SERVICES_HOST),
+			id,
+			methods: definition.methods,
+			description,
+		});
+	}
+	Ok(lines)
+}

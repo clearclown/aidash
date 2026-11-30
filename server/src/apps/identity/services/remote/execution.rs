@@ -1,7 +1,9 @@
 //! Source-side activation and command journal for subject-scoped remote work.
-//! Receiver admissions never enter the legacy offer/workspace authority path.
+//! Receiver admissions never enter the legacy offer/thread authority path.
 #[path = "execution/commands.rs"]
 pub(crate) mod commands;
+#[path = "execution/deliveries.rs"]
+pub(crate) mod deliveries;
 use super::*;
 pub(crate) use crate::apps::identity::repositories::remote_grants::HomeBinding;
 pub use aidash_domain::federation::execution::home::FollowUpInput;
@@ -57,6 +59,7 @@ pub(crate) async fn decline_call(
 		task,
 		id,
 		&input.call,
+		input.rest_of_run,
 	)
 	.await
 	.map(Into::into)

@@ -18,7 +18,12 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { state as getState, session as getSession } from "./generated/aidash";
+import {
+  session as getSession,
+  suspendedExecutions,
+  suspendedExecutionsResume,
+  threadGet,
+} from "./generated/aidash";
 import { nodeLabel, nodeView } from "./node-selection";
 import { discoveryQuery, useNodeSelection } from "./nodes";
 import { AdministratorTenantNotice } from "./administrator-notice";
@@ -26,7 +31,9 @@ import { subscribe } from "./event-stream";
 import { coalescedRefresh } from "./query-refresh";
 import {
   AUTHENTICATION_EXPIRED,
+  apiFetch,
   sessionFetch,
+  authenticatedFetch,
   signIn,
   signOut,
   dashboardContext,
@@ -36,7 +43,7 @@ import {
 import { ConnectionGate } from "./connection-gate";
 import { LocaleContext, useI18n, type Locale } from "./ui";
 import { Channel } from "./collaboration/channel";
-import { RequestWelcome } from "./collaboration/request/welcome";
+import { ThreadDashboard } from "./collaboration/request/dashboard";
 import { Graph } from "./collaboration/graph";
 import { Workbench } from "./workbench";
 const Configuration = lazy(() =>
@@ -45,6 +52,38 @@ const Configuration = lazy(() =>
   })),
 );
 
+import type { TenantState, HumanRequest, Thread } from "./types";
+import { mergeWindow } from "./window-pages";
+import { useWindowPages } from "./use-window-pages";
+
+const noThreads: Thread[] = [];
+
+/** One page of a Node's Threads beyond the `/api/state` window. */
+async function readThreadPage(
+  node: string | undefined,
+  cursor: string,
+  signal?: AbortSignal,
+) {
+  const params = new URLSearchParams({ cursor });
+  if (node) params.set("node", node);
+  return (await (
+    await authenticatedFetch(`/api/threads?${params}`, { signal })
+  ).json()) as { items: Thread[]; next_cursor: string | null };
+}
+
+/** One page of a Node's pending Human Requests (`GET /api/human-requests`). */
+async function readHumanPage(
+  node: string | undefined,
+  cursor: string,
+  signal?: AbortSignal,
+) {
+  const params = new URLSearchParams({ cursor });
+  if (node) params.set("node", node);
+  return (await (
+    await authenticatedFetch(`/api/human-requests?${params}`, { signal })
+  ).json()) as { items: HumanRequest[]; next_cursor: string | null };
+}
+const noHumanRequests: HumanRequest[] = [];
 import type { Selection } from "./collaboration/details";
 const OperationsDialog = lazy(() =>
   import("./collaboration/details").then((module) => ({
@@ -70,6 +109,7 @@ import { Button } from "./components/ui/button";
 import { TooltipProvider } from "./components/ui/tooltip";
 import { NotificationProvider } from "./notifications";
 import { useApprovalInbox } from "./capabilities/inbox";
+import type { DutyNotices } from "./duties-model";
 import type { NoticeTarget } from "./notifications/model";
 import {
   storedThemePreference,
@@ -140,9 +180,17 @@ function SignInEntry({
 const queryClient = new QueryClient({
   defaultOptions: { queries: { retry: 1, staleTime: 1000 } },
 });
-type Search = { channel?: string; focus?: string; view?: string };
+type Search = {
+  channel?: string;
+  focus?: string;
+  view?: string;
+  tenant?: string;
+  node?: string;
+  request?: string;
+};
 type BrowserSession = {
   id: string;
+  sign_in_method_prompt?: { identity_id: string; account_url: string };
   deployment_administrator: boolean;
   personal_account?: boolean;
   /** Whether the Tenancy Rules let this identity create Tenants now. */
@@ -162,7 +210,127 @@ type BrowserSession = {
   /** Whether this identity's Personal Tenant is deleted and it may start a new one. */
   personal_tenant_deleted?: boolean;
 };
+
+function SignInMethodPrompt({
+  prompt,
+}: {
+  prompt: { identity_id: string; account_url: string };
+}) {
+  const { t } = useI18n();
+  const storageKey = `aidash.sign-in-method-prompt.${prompt.identity_id}`;
+  const [dismissed, setDismissed] = useState(() => {
+    try {
+      return Number(localStorage.getItem(storageKey) ?? 0) > Date.now();
+    } catch {
+      return false;
+    }
+  });
+  if (dismissed) return null;
+  return (
+    <div
+      role="status"
+      className="flex items-center justify-between gap-4 border-b bg-muted px-4 py-2 text-sm"
+    >
+      <span>
+        {t("signInMethodPrompt")}{" "}
+        <a className="underline" href={prompt.account_url}>
+          {t("signInMethodPromptAccount")}
+        </a>
+      </span>
+      <button
+        type="button"
+        onClick={() => {
+          try {
+            localStorage.setItem(
+              storageKey,
+              String(Date.now() + 30 * 24 * 60 * 60 * 1000),
+            );
+          } catch {
+            /* Keep the prompt dismissed for this page. */
+          }
+          setDismissed(true);
+        }}
+      >
+        {t("signInMethodPromptDismiss")}
+      </button>
+    </div>
+  );
+}
+/**
+ * One action that resumes every Run of this person that an Account suspension
+ * paused (#876). The server lists them, since `/api/state` holds only a window
+ * of Runs (#664) and does not say who started one.
+ */
+function SuspendedRunsPrompt() {
+  const { t } = useI18n();
+  const client = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  const [outcome, setOutcome] = useState("");
+  const listed = useQuery({
+    queryKey: ["suspended-executions"],
+    queryFn: () => suspendedExecutions(),
+    refetchInterval: 60_000,
+  });
+  const paused = listed.data?.runs ?? [];
+  if (paused.length === 0) return null;
+  async function resume() {
+    setBusy(true);
+    setOutcome("");
+    try {
+      const { runs: results } = await suspendedExecutionsResume();
+      const resumed = results.filter(
+        (result) => result.outcome === "resumed",
+      ).length;
+      if (results.length > 0)
+        setOutcome(
+          t("suspendedRunsResumed")
+            .replace("{resumed}", String(resumed))
+            .replace("{total}", String(results.length)),
+        );
+    } catch (reason) {
+      setOutcome(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["suspended-executions"] }),
+        client.invalidateQueries({ queryKey: ["state"] }),
+      ]);
+      setBusy(false);
+    }
+  }
+  return (
+    <div
+      role="status"
+      className="flex items-center justify-between gap-4 border-b bg-muted px-4 py-2 text-sm"
+    >
+      <span>{outcome || t("suspendedRunsPaused")}</span>
+      <Button
+        type="button"
+        size="sm"
+        disabled={busy}
+        onClick={() => void resume()}
+      >
+        {t("suspendedExecutionsResume")}
+      </Button>
+    </div>
+  );
+}
 type Registration = { status: string; expires_at: string } | null;
+/** The Mapping an emailed approval link (`?tenant=`) names, when the saved
+ *  selection is in another Tenant and exactly one active Mapping is in it. */
+function linkedContext(
+  session: BrowserSession,
+  selected: string | null,
+): string | null {
+  const tenant = new URLSearchParams(window.location.search).get("tenant");
+  if (!tenant) return selected;
+  const active = session.mappings.filter(
+    (mapping) =>
+      mapping.tenant === tenant && mapping.credential_active !== false,
+  );
+  if (active.some((mapping) => mappingContext(mapping) === selected))
+    return selected;
+  return active.length === 1 ? mappingContext(active[0]) : selected;
+}
 function sessionContext(session: BrowserSession, selected: string | null) {
   // An inactive credential fails with 401 and ends the browser session, so
   // neither a saved selection nor the default may use it.
@@ -298,12 +466,6 @@ function Dashboard({
     enabled: connected,
     refetchInterval: 5000,
   });
-  const state = useQuery({
-    queryKey: ["state"],
-    queryFn: () => getState(),
-    enabled: connected,
-    refetchInterval: 5000,
-  });
   // A Deployment Administrator's role grants no Tenant content authority
   // (ADR 0102): the server refuses Tenant content routes and event streams in
   // this context, so the dashboard does not ask for them.
@@ -323,12 +485,122 @@ function Dashboard({
       (mapping) => mappingContext(mapping) === context,
     )?.tenant ?? null;
   const remembered = useNodeSelection(subjectTenant ?? mappedTenant);
-  // State lists every Node of the Tenant; the dashboard works in one: the Node
-  // of the open Workspace, whichever way it was reached, and otherwise the
-  // Node this browser remembers.
-  const everything = state.isError ? undefined : state.data;
+  const nodeGeneration = useRef(0);
+  useEffect(() => {
+    nodeGeneration.current += 1;
+  }, [remembered.selected?.name]);
+  const state = useQuery({
+    queryKey: ["state", remembered.selected?.name],
+    queryFn: async (): Promise<TenantState> => {
+      const params = new URLSearchParams();
+      if (remembered.selected?.name)
+        params.set("node", remembered.selected.name);
+      const result = (await (
+        await authenticatedFetch(`/api/state?${params}`)
+      ).json()) as TenantState;
+      return result;
+    },
+    enabled: connected && (administratorContext || !remembered.pending),
+    refetchInterval: 60_000,
+  });
+  // "Show more" pages beyond the Thread and pending Human Request windows
+  // of `/api/state` (#664) belong to one Node: a refresh re-reads them from
+  // the fresh window's cursor instead of dropping them, and only a Node
+  // change resets them. The pending list is how the dashboard learns that a
+  // request was answered (a request leaves it once answered), and a new
+  // Thread moves the Thread window's boundary, so each fresh window
+  // re-reads the loaded range rather than keeping pages read after the old
+  // boundary.
+  const pagesKey = `${context ?? ""}:${remembered.selected?.name ?? ""}`;
+  const selectedNode = remembered.selected?.name;
+  const threadPages = useWindowPages<Thread>({
+    key: pagesKey,
+    windowCursor: state.data?.next_cursors.threads ?? null,
+    freshAt: state.dataUpdatedAt,
+    readPage: (cursor, signal) => readThreadPage(selectedNode, cursor, signal),
+    none: noThreads,
+  });
+  const olderThreads = threadPages.older;
+  const threadCursor = threadPages.cursor;
+  const humanPages = useWindowPages<HumanRequest>({
+    key: pagesKey,
+    windowCursor: state.data?.next_cursors.human_requests ?? null,
+    freshAt: state.dataUpdatedAt,
+    readPage: (cursor, signal) => readHumanPage(selectedNode, cursor, signal),
+    none: noHumanRequests,
+  });
+  const olderHumans = humanPages.older;
+  const humanCursor = humanPages.cursor;
+  // State is scoped to the selected Node.
+  const projected = useMemo(() => {
+    const fresh = state.isError ? undefined : state.data;
+    if (!fresh) return fresh;
+    return {
+      ...fresh,
+      threads: mergeWindow(fresh.threads, olderThreads),
+      next_cursors: {
+        ...fresh.next_cursors,
+        threads: threadCursor,
+        human_requests: humanCursor,
+      },
+    };
+  }, [state.isError, state.data, olderThreads, threadCursor, humanCursor]);
+  const selectedThread = useQuery({
+    queryKey: ["thread", route.channel],
+    queryFn: () => threadGet(route.channel),
+    enabled: Boolean(
+      projected &&
+        route.channel &&
+        !projected.threads.some((row) => row.id === route.channel),
+    ),
+  });
+  // React Query keeps the last snapshot after a failed re-read (for example
+  // 403 once access is withdrawn), so a failed snapshot counts as none: it
+  // must not move the Node or bring the Thread, its Tasks and Artifacts
+  // back into State.
+  const selectedSnapshot = selectedThread.isError
+    ? undefined
+    : selectedThread.data;
+  useEffect(() => {
+    const thread = selectedSnapshot?.thread;
+    if (
+      thread &&
+      thread.id === route.channel &&
+      thread.node !== remembered.selected?.name &&
+      remembered.nodes.some((node) => node.name === thread.node)
+    ) {
+      remembered.select(thread.node);
+    }
+  }, [selectedSnapshot, route.channel, remembered]);
+  const everything = useMemo(() => {
+    const snapshot = selectedSnapshot;
+    if (
+      !projected ||
+      !snapshot ||
+      snapshot.thread.node !== remembered.selected?.name ||
+      projected.threads.some((row) => row.id === snapshot.thread.id)
+    )
+      return projected;
+    return {
+      ...projected,
+      threads: [...projected.threads, snapshot.thread],
+      tasks: [
+        ...new Map(
+          [...projected.tasks, ...snapshot.tasks].map((row) => [row.id, row]),
+        ).values(),
+      ],
+      artifacts: [
+        ...new Map(
+          [...projected.artifacts, ...snapshot.artifacts].map((row) => [
+            row.id,
+            row,
+          ]),
+        ).values(),
+      ],
+    };
+  }, [projected, selectedSnapshot, remembered.selected?.name]);
   const channelNode = route.channel
-    ? everything?.workspaces.find((value) => value.id === route.channel)?.node
+    ? everything?.threads.find((value) => value.id === route.channel)?.node
     : undefined;
   const current =
     remembered.nodes.find((value) => value.name === channelNode) ??
@@ -338,11 +610,25 @@ function Dashboard({
     [remembered, current],
   );
   const nodeState = useMemo(
-    () => (everything ? nodeView(everything, current) : undefined),
-    [everything, current],
+    () =>
+      everything
+        ? {
+            ...nodeView(everything, current),
+            human_requests: mergeWindow(everything.human_requests, olderHumans),
+          }
+        : undefined,
+    [everything, current, olderHumans],
   );
   // Capability approvals are addressed to tenant subjects, never to Deployment Administrators.
   const inbox = useApprovalInbox(connected && subjectTenant !== null);
+  // Stopped Schedules and the Tasks Schedules started, for the bell (#557).
+  const dutyNotices = useQuery({
+    queryKey: ["schedule-notices"],
+    queryFn: () => apiFetch<DutyNotices>("/api/duties/notices"),
+    refetchInterval: 15000,
+    retry: false,
+    enabled: connected && subjectTenant !== null,
+  });
   const [queueOpen, setQueueOpen] = useState(false);
   const discovery = useQuery({
     ...discoveryQuery(current),
@@ -400,7 +686,10 @@ function Dashboard({
         const previousSession = sessionStorage.getItem("aidash-session-id");
         if (previousSession !== session.id) selectDashboardContext(null);
         sessionStorage.setItem("aidash-session-id", session.id);
-        const selected = sessionContext(session, dashboardContext());
+        const selected = sessionContext(
+          session,
+          linkedContext(session, dashboardContext()),
+        );
         selectDashboardContext(selected);
         setBrowserSession(session);
         setContext(selected);
@@ -555,34 +844,38 @@ function Dashboard({
   }, [browserSessionId, client]);
   useEffect(() => {
     if (!connected) return;
-    if (administratorContext) return;
     const controller = new AbortController();
     const refresher = coalescedRefresh(client);
+    const onFocus = () => refresher.refresh("state");
+    window.addEventListener("focus", onFocus);
     let timer: ReturnType<typeof setTimeout> | undefined;
-    void subscribe(
-      controller.signal,
-      () => {
-        if (timer) return;
-        timer = setTimeout(() => {
-          for (const key of [
-            "state",
-            "workspace",
-            "channel-history",
-            "run",
-            "marketplace",
-            "generation",
-            "provider-credentials",
-            "provider-credential-bindings",
-            "scratch-space",
-          ]) {
-            refresher.refresh(key);
-          }
-          timer = undefined;
-        }, 250);
-      },
-      setStreamStatus,
-    );
+    if (!administratorContext)
+      void subscribe(
+        controller.signal,
+        () => {
+          if (timer) return;
+          timer = setTimeout(() => {
+            for (const key of [
+              "state",
+              "human-request",
+              "thread",
+              "channel-history",
+              "run",
+              "marketplace",
+              "generation",
+              "provider-credentials",
+              "provider-credential-bindings",
+              "scratch-space",
+            ]) {
+              refresher.refresh(key);
+            }
+            timer = undefined;
+          }, 250);
+        },
+        setStreamStatus,
+      );
     return () => {
+      window.removeEventListener("focus", onFocus);
       controller.abort();
       refresher.close();
       clearTimeout(timer);
@@ -626,12 +919,38 @@ function Dashboard({
     setError("");
     try {
       const result = await request();
-      if (selection?.kind === "workspace" || selection?.kind === "goal") {
+      if (selection?.kind === "entity" || selection?.kind === "cluster") {
+        const registration = result as {
+          id?: string;
+          version?: string;
+          carry_results?: {
+            node: string;
+            source_version: string | null;
+            changed: string[];
+            unapproved_dependencies: { id: string; version: string }[];
+            carried: boolean;
+          }[];
+        };
+        if (
+          registration.id &&
+          registration.version &&
+          registration.carry_results?.some((item) => !item.carried)
+        ) {
+          void client.invalidateQueries();
+          setSelection({
+            kind: "registrationCarry",
+            entity: result as Selection["entity"],
+            carryResults: registration.carry_results,
+          });
+          return true;
+        }
+      }
+      if (selection?.kind === "thread" || selection?.kind === "goal") {
         // A channel renders only once the dashboard state lists it, so the
         // new one is opened after the refresh.
         await client.invalidateQueries();
-        const value = result as { id?: string; workspace?: { id?: string } };
-        const id = value?.workspace?.id ?? value?.id;
+        // Opening a Thread returns the Thread's own fields (#1008).
+        const id = (result as { id?: string })?.id;
         if (id) go("collaboration", { channel: id });
       } else {
         // The request has succeeded, so the dialog closes now and the
@@ -795,37 +1114,41 @@ function Dashboard({
     );
   const data = nodes.pending ? undefined : nodeState;
   const selectedRef = data
-    ? chooseChannel(data.workspaces, route.channel)
+    ? chooseChannel(data.threads, route.channel)
     : undefined;
-  const workspace =
-    selectedRef &&
-    data?.workspaces.find((value) => value.id === selectedRef.id);
-  const currentChannel = workspace?.id ?? route.channel;
+  const thread =
+    selectedRef && data?.threads.find((value) => value.id === selectedRef.id);
+  const currentChannel = thread?.id ?? route.channel;
   const runs = data
     ? data.runs.map((run) => ({ run, node: data.node.id }))
     : [];
-  // What awaits the person is Tenant-wide: a request in another Node's
-  // Workspace is as pending as one in the selected Node's.
-  const requests = (everything?.human_requests ?? []).map((request) => {
-    const owner = everything?.workspaces.find(
-      (value) => value.id === request.workspace_id,
+  // The queue includes the selected Node's pending requests.
+  const requests = (data?.human_requests ?? []).map((request) => {
+    const owner = everything?.threads.find(
+      (value) => value.id === request.thread_id,
     );
     const title = owner?.title ?? "";
     return {
       request,
       node:
         nodes.nodes.find((value) => value.name === owner?.node)?.address ??
+        current?.address ??
         everything?.deployment.id ??
         "",
-      workspace:
+      thread:
         owner && nodes.nodes.length > 1
           ? `${nodeLabel(nodes.nodes, owner.node)} / ${title}`
           : title,
     };
   });
-  const visit = (target: NoticeTarget) => {
+  const visit = async (target: NoticeTarget) => {
     // An approval is decided in the decision queue, where its card lives.
     if (target.kind === "approval") return setQueueOpen(true);
+    if (target.kind === "administration")
+      return window.location.assign("/trust?view=authorization");
+    // A stopped Schedule is resumed or handed over among the person's Schedules.
+    if (target.kind === "duty")
+      return go("settings", { settings: "schedules" });
     const item =
       target.kind === "human"
         ? requests.find(
@@ -833,14 +1156,54 @@ function Dashboard({
               item.request.id === target.id && item.request.response === null,
           )
         : undefined;
-    const task =
+    let task =
       target.kind === "task"
         ? everything?.tasks.find((task) => task.id === target.id)
         : undefined;
-    const owner = everything?.workspaces.find(
-      (workspace) => workspace.id === target.workspace,
+    let owner = everything?.threads.find(
+      (thread) => thread.id === target.thread,
     );
-    if ((!item && !task) || !owner) return;
+    if (target.kind === "human" && !item) return;
+    if ((!owner && item) || (target.kind === "task" && !task)) {
+      const generation = nodeGeneration.current;
+      try {
+        const snapshot = await threadGet(target.thread);
+        if (
+          nodeGeneration.current !== generation ||
+          client.getQueryState(["state", remembered.selected?.name])
+            ?.dataUpdatedAt !== state.dataUpdatedAt
+        )
+          return;
+        owner = snapshot.thread;
+        if (target.kind === "task") {
+          task = snapshot.tasks.find((value) => value.id === target.id);
+          if (!task) return;
+          client.setQueryData(["thread", target.thread], snapshot);
+        }
+        client.setQueryData<TenantState>(
+          ["state", remembered.selected?.name],
+          (old) =>
+            old
+              ? {
+                  ...old,
+                  threads: [
+                    ...new Map(
+                      [...old.threads, snapshot.thread].map((row) => [
+                        row.id,
+                        row,
+                      ]),
+                    ).values(),
+                  ],
+                }
+              : old,
+          { updatedAt: state.dataUpdatedAt },
+        );
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : String(reason));
+        return;
+      }
+    }
+    if (!owner) return;
     nodes.select(owner.node);
     go("collaboration", { channel: owner.id, focus: "" });
     if (item) open({ kind: "human", request: item.request, node: item.node });
@@ -851,11 +1214,20 @@ function Dashboard({
       <NotificationProvider
         key={`${browserSessionId}:${context}`}
         data={everything}
+        node={remembered.selected?.name ?? ""}
         approvals={inbox.pending}
+        schedules={dutyNotices.data}
         locale={locale}
         theme={theme}
         onSelect={visit}
       >
+        {browserSession?.sign_in_method_prompt && (
+          <SignInMethodPrompt
+            key={browserSession.sign_in_method_prompt.identity_id}
+            prompt={browserSession.sign_in_method_prompt}
+          />
+        )}
+        {subjectTenant !== null && <SuspendedRunsPrompt />}
         <AppShell
           section={route.section}
           settings={route.settings}
@@ -864,6 +1236,18 @@ function Dashboard({
           deploymentAdministrator={deploymentAdministrator}
           streamStatus={administratorContext ? "live" : streamStatus}
           decisions={requests.filter((item) => item.request.response === null)}
+          threadMore={{
+            available: threadCursor !== null,
+            loading: threadPages.loading,
+            error: threadPages.error,
+            load: () => void threadPages.loadMore(),
+          }}
+          humanMore={{
+            available: humanCursor !== null,
+            loading: humanPages.loading,
+            error: humanPages.error,
+            load: humanPages.loadMore,
+          }}
           inbox={inbox}
           queueOpen={queueOpen}
           setQueueOpen={setQueueOpen}
@@ -872,7 +1256,7 @@ function Dashboard({
               kind: "human",
               id: request.id,
               node,
-              workspace: request.workspace_id,
+              thread: request.thread_id,
             })
           }
           go={go}
@@ -884,7 +1268,7 @@ function Dashboard({
           prepareChannel={() =>
             administratorContext
               ? go("collaboration", { channel: "" })
-              : open({ kind: "workspace" })
+              : open({ kind: "thread" })
           }
           theme={theme}
           account={{
@@ -916,8 +1300,8 @@ function Dashboard({
             chooseContext,
             chooseNode: (name) => {
               nodes.select(name);
-              // The open Workspace belongs to the Node being left.
-              if (workspace && workspace.node !== name)
+              // The open Thread belongs to the Node being left.
+              if (thread && thread.node !== name)
                 go("collaboration", { channel: "" });
             },
             setLocale,
@@ -987,18 +1371,17 @@ function Dashboard({
                   route.section === "creator") && <AdministratorTenantNotice />}
               {!administratorContext &&
                 route.section === "collaboration" &&
-                (workspace ? (
+                (thread ? (
                   <Channel
-                    key={workspace.id}
-                    workspace={workspace}
+                    key={thread.id}
+                    thread={thread}
                     data={data}
                     discovery={discovery.isError ? undefined : discovery.data}
-                    threadList={location.search.view === "threads"}
                     tools={(view) => {
                       void navigate({
                         to: "/$section",
                         params: { section: "collaboration" },
-                        search: { channel: workspace.id, view },
+                        search: { channel: thread.id, view },
                       });
                     }}
                     runs={runs}
@@ -1006,15 +1389,23 @@ function Dashboard({
                     open={open}
                     graph={(focus) =>
                       go("graph", {
-                        channel: workspace.id,
+                        channel: thread.id,
                         focus: focus ?? "",
                       })
                     }
                   />
                 ) : (
-                  <RequestWelcome
+                  <ThreadDashboard
+                    data={data}
                     unavailable={!!route.channel}
                     create={() => open({ kind: "goal" })}
+                    select={(id) => {
+                      void navigate({
+                        to: "/$section",
+                        params: { section: "collaboration" },
+                        search: { channel: id },
+                      });
+                    }}
                   />
                 ))}
               {!administratorContext && route.section === "graph" && (
@@ -1053,7 +1444,6 @@ function Dashboard({
                           tenant={subjectTenant}
                           subject={subjectName}
                           initiallyOpen={route.integration === "authorization"}
-                          evidenceOpen={route.integration === "evidence"}
                         />
                       )
                     }
@@ -1090,7 +1480,6 @@ function Dashboard({
                   tenant={subjectTenant}
                   subject={subjectName}
                   initiallyOpen={route.integration === "authorization"}
-                  evidenceOpen={route.integration === "evidence"}
                 />
               </div>
             )}
@@ -1107,7 +1496,7 @@ function Dashboard({
             stateError={state.isError ? state.error.message : undefined}
             nodeId={current?.address ?? ""}
             deploymentAdministrator={deploymentAdministrator}
-            workspace={currentChannel || undefined}
+            thread={currentChannel || undefined}
             close={() => go("collaboration", { focus: "" })}
           />
         )}
@@ -1136,6 +1525,9 @@ const rootRoute = createRootRoute({
     channel: typeof search.channel === "string" ? search.channel : undefined,
     focus: typeof search.focus === "string" ? search.focus : undefined,
     view: typeof search.view === "string" ? search.view : undefined,
+    tenant: typeof search.tenant === "string" ? search.tenant : undefined,
+    node: typeof search.node === "string" ? search.node : undefined,
+    request: typeof search.request === "string" ? search.request : undefined,
   }),
 });
 const indexRoute = createRoute({ getParentRoute: () => rootRoute, path: "/" });

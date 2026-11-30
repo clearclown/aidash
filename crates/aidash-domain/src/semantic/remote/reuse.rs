@@ -1,4 +1,4 @@
-//! A remote Ordered Run reuses one semantic retrieval across steps (ADR 0020).
+//! A remote Run reuses one semantic retrieval across steps (ADR 0020).
 //! A reuse step creates no semantic operation, so its usage admission cites the
 //! operation whose retrieval it reuses. Each node judges the citation against
 //! its own journal; neither ever trusts the citing peer's account of it.
@@ -41,7 +41,7 @@ impl CitedOperation {
 		Ok(())
 	}
 
-	/// The Home: the Workspace corpus still has the digest recorded before the
+	/// The Home: the Thread corpus still has the digest recorded before the
 	/// retrieval, so the reused result is the one a new retrieval would draw from.
 	pub fn current(&self, corpus_digest: &str) -> Result<(), Refusal> {
 		if self.corpus_digest.as_deref() != Some(corpus_digest) {

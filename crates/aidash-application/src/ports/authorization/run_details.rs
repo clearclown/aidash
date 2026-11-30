@@ -11,6 +11,8 @@ use uuid::Uuid;
 pub struct RunDetails {
 	pub provider_tool_activity: Vec<aidash_domain::tool::provider_tools::Activity>,
 	pub egress_requests: Vec<aidash_domain::egress::RequestRecord>,
+	pub egress_waits: Vec<EgressWait>,
+	pub stints: Vec<aidash_domain::model_call::Stint>,
 	pub run: RunInspection,
 	/// The call the Run is paused on, only for a caller who may decline it.
 	pub declinable_call: Option<aidash_domain::run_state::DeclinableCall>,
@@ -18,13 +20,43 @@ pub struct RunDetails {
 	pub memory: Option<aidash_domain::memory::Binding>,
 	pub media_input_routes: Vec<Vec<String>>,
 }
+/// A Host connection that waited before the gateway admitted it.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub struct EgressWait {
+	pub id: Uuid,
+	pub host: String,
+	pub wait_ms: u64,
+}
+
 #[async_trait]
 pub trait RunDetailsScope: Send {
 	fn node_id(&self) -> &str;
 	fn set_context(&mut self, context: Value);
+	/// A Run's check begins: forget the Node an earlier Run's check gave up on (#770).
+	fn begin_run_check(&mut self) {}
+	/// The Node this Run's check gave up on because it did not answer (#770).
+	fn take_run_silence(&mut self) -> Option<String> {
+		None
+	}
 	async fn run(&mut self, id: Uuid) -> Result<Option<RawRun>>;
-	async fn workspace(&mut self, id: Uuid) -> Result<Resource>;
+	/// The existing Runs among `ids`, in no particular order. One read where the
+	/// adapter can batch it.
+	async fn runs(&mut self, ids: &[Uuid]) -> Result<Vec<RawRun>> {
+		let mut runs = Vec::with_capacity(ids.len());
+		for id in ids {
+			if let Some(run) = self.run(*id).await? {
+				runs.push(run);
+			}
+		}
+		Ok(runs)
+	}
+	async fn thread(&mut self, id: Uuid) -> Result<Resource>;
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()>;
+	/// State can preload under the exact authority used by these visibility checks.
+	/// Every Run given here is checked under that same authority.
+	async fn prepare_visible(&mut self, _runs: &[RunInspection]) -> Result<()> {
+		Ok(())
+	}
 	async fn run_visible(&mut self, run: &RunInspection) -> Result<bool>;
 	/// What the failed [`Self::run_visible`] found in the Run's reads, in terms
 	/// this reader may see. `None` when the reader's own policy hides the Run.
@@ -40,6 +72,16 @@ pub trait RunDetailsScope: Send {
 		_id: Uuid,
 		_offset: u64,
 	) -> Result<Vec<aidash_domain::egress::RequestRecord>> {
+		Ok(vec![])
+	}
+	async fn egress_waits(&mut self, _run: &RunMetadata, _offset: u64) -> Result<Vec<EgressWait>> {
+		Ok(vec![])
+	}
+	async fn stints(
+		&mut self,
+		_id: Uuid,
+		_offset: u64,
+	) -> Result<Vec<aidash_domain::model_call::Stint>> {
 		Ok(vec![])
 	}
 	async fn provider_tool_activity(

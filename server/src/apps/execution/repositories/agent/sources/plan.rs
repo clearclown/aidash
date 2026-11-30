@@ -60,7 +60,7 @@ fn compile_context_source_plan(
 	let bindings: aidash_domain::registry::bindings::AgentBindings =
 		serde_json::from_value(agent.definition.config.clone())?;
 	let deferred = bindings.exposure_policy().budgets().is_some();
-	let local_skills = local_authority
+	let mounted_skills = (local_authority || remote)
 		&& snapshot.bindings.iter().any(|binding| {
 			binding.excluded_reason.is_none() && binding.alias.as_deref() == Some("skill_list")
 		});
@@ -71,11 +71,13 @@ fn compile_context_source_plan(
 			.any(|plugin| !plugin.skills.is_empty());
 	let snapshot_digest = digest(&serde_json::to_value(snapshot)?);
 	if remote {
-		for binding in snapshot
-			.bindings
-			.iter()
-			.filter(|binding| Slot::Semantic.matches(binding))
-		{
+		for binding in snapshot.bindings.iter().filter(|binding| {
+			Slot::Semantic.matches(binding)
+				&& !(binding.identity.id
+					== aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+					&& binding.identity.version
+						== aidash_domain::registry::bindings::memory_defaults::VERSION)
+		}) {
 			if binding
 				.definition
 				.config
@@ -112,7 +114,7 @@ fn compile_context_source_plan(
 		if (matches!(slot, Slot::ResidentSkills) && !deferred)
 			|| (matches!(slot, Slot::ReferenceImages) && bindings.reference_embedding.is_none())
 			|| (matches!(slot, Slot::RegistrySkills | Slot::Skills) && deferred)
-			|| (matches!(slot, Slot::Skills) && !local_skills)
+			|| (matches!(slot, Slot::Skills) && !mounted_skills)
 		{
 			continue;
 		}
@@ -197,7 +199,7 @@ impl Environment<'_> {
 			"skills" => Ok(Slot::Skills),
 			"references" => Ok(Slot::References),
 			"reference_images" => Ok(Slot::ReferenceImages),
-			"workspace" => Ok(Slot::Observation),
+			"thread" => Ok(Slot::Observation),
 			"semantic_memory" => Ok(Slot::Semantic),
 			_ => Err(aidash_application::Error::Forbidden),
 		}
@@ -271,7 +273,7 @@ impl Environment<'_> {
 			Slot::Skills => self.skill_context(run).await.map(|text| Some(json!(text))),
 			Slot::Observation => self
 				.home(run)
-				.observation(0, aidash_domain::context::observation::DEFAULT_LIMIT)
+				.step_observation(0, aidash_domain::context::observation::DEFAULT_LIMIT)
 				.await
 				.map(Some),
 			Slot::Semantic => {
@@ -291,7 +293,7 @@ impl Environment<'_> {
 		SemanticContextRead {
 			selections: vec![],
 			contributions: vec![],
-			workspace_retrieved: false,
+			thread_retrieved: false,
 			result,
 		}
 	}

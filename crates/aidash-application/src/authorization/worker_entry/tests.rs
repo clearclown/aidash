@@ -13,7 +13,7 @@ use uuid::Uuid;
 #[fixture]
 fn run() -> Run {
 	serde_json::from_value::<RawRun>(json!({
-		"id":Uuid::from_u128(1),"task_id":Uuid::from_u128(2),"workspace_id":Uuid::from_u128(3),
+		"id":Uuid::from_u128(1),"task_id":Uuid::from_u128(2),"thread_id":Uuid::from_u128(3),
 		"node":"brave-otter-k3m9q2xa","home_node":"aidash://home","agent_id":"agent","agent_version":"1",
 		"phase":"READY","control":"ACTIVE","step":4,"revision":7,
 		"observed_input_seq":9,"ledger_worker_ready":true,"error":null,
@@ -113,7 +113,7 @@ impl WorkerEntryRepository<Scope> for Repository {
 		read_context: bool,
 	) -> Result<AgentConfig> {
 		assert!(!scope.remote);
-		assert_eq!(run.workspace_id, Uuid::from_u128(3));
+		assert_eq!(run.thread_id, Uuid::from_u128(3));
 		self.step(if read_context {
 			"authorize_execution"
 		} else {
@@ -122,12 +122,31 @@ impl WorkerEntryRepository<Scope> for Repository {
 		.await?;
 		Ok(agent(self.0.lock().unwrap().files))
 	}
-	async fn initialize(&self, scope: &Scope, run: &Run, config: &AgentConfig) -> Result<()> {
+	async fn initialize(
+		&self,
+		scope: &Scope,
+		run: &Run,
+		config: &AgentConfig,
+	) -> Result<Initialization> {
 		assert!(!scope.remote);
 		assert_eq!(run.revision, 7);
 		assert!(config.core_capabilities.enabled());
 		assert_eq!(self.0.lock().unwrap().alive, 1);
-		self.step("initialize").await
+		self.step("initialize").await?;
+		Ok(Initialization::Ready)
+	}
+	async fn initialize_remote(
+		&self,
+		scope: &Scope,
+		run: &Run,
+		config: &AgentConfig,
+	) -> Result<Initialization> {
+		assert!(scope.remote);
+		assert_eq!(run.revision, 7);
+		assert!(config.core_capabilities.enabled());
+		assert_eq!(self.0.lock().unwrap().alive, 1);
+		self.step("initialize_remote").await?;
+		Ok(Initialization::Ready)
 	}
 	async fn scratch_space(&self, _: &mut Scope, _: &Run) -> Result<Uuid> {
 		self.step("scratch").await?;
@@ -183,10 +202,51 @@ async fn scoped_receivers_keep_their_agent_without_entering_the_local_path(
 	let expected = if delivery_only {
 		vec!["receiver"]
 	} else {
-		vec!["receiver", "scratch"]
+		vec!["receiver", "scratch", "initialize_remote"]
 	};
 	assert_eq!(repository.0.lock().unwrap().calls, expected);
 	drop(entry);
+	assert_eq!(repository.0.lock().unwrap().alive, 0);
+}
+#[rstest]
+#[case::disabled(false, RunControl::Active)]
+#[case::cancelled(true, RunControl::Cancelled)]
+#[tokio::test]
+async fn a_receiving_area_is_bound_only_for_a_run_that_may_still_use_files(
+	repository: Repository,
+	mut run: Run,
+	#[case] files: bool,
+	#[case] control: RunControl,
+) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.remote = true;
+		state.files = files;
+	}
+	run.control = control;
+	let entry = execution(&repository, &run).await.unwrap();
+	assert!(entry.remote);
+	assert_eq!(
+		repository.0.lock().unwrap().calls,
+		vec!["receiver", "scratch"]
+	);
+	drop(entry);
+}
+#[rstest]
+#[tokio::test]
+async fn a_refused_receiving_area_stops_the_remote_run_before_it_works(
+	repository: Repository,
+	run: Run,
+) {
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.remote = true;
+		state.failure = Some("initialize_remote");
+	}
+	assert!(matches!(
+		execution(&repository, &run).await,
+		Err(Error::Forbidden)
+	));
 	assert_eq!(repository.0.lock().unwrap().alive, 0);
 }
 #[rstest]

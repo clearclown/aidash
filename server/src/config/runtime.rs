@@ -4,7 +4,9 @@ use std::env;
 
 #[derive(Clone)]
 pub struct Config {
+	pub smtp: Option<crate::apps::operations::serializers::deployment::SmtpSettings>,
 	pub scratch_policy: ScratchOperatorPolicy,
+	pub egress_prices: aidash_domain::egress::price::EgressPrices,
 	pub deployment: aidash_domain::nodes::DeploymentId,
 	pub endpoint: String,
 	pub database_url: String,
@@ -13,6 +15,7 @@ pub struct Config {
 	pub web_dir: String,
 	pub lease_seconds: i32,
 	pub tenancy: aidash_domain::identity::tenancy::TenancyRules,
+	pub credential_max_seconds: i64,
 	/// `[deployment] federation`: whether this Deployment federates with other
 	/// Deployments. Exchange between Nodes of this Deployment never depends on it.
 	pub federation: bool,
@@ -38,6 +41,20 @@ pub struct Config {
 	/// The dashboard origin a ticket's `frame-ancestors` names when the request
 	/// carries none.
 	pub dashboard_origin: String,
+	/// The key, derived from `core.secret_key`, from which a coordinator
+	/// derives each atomic transaction's seed (ADR 0146). Deriving rather than
+	/// drawing the seed lets a resubmission after a crash seal the manifest as
+	/// the preflights it already sent did.
+	pub transaction_seed_key: [u8; 32],
+}
+
+/// The transaction seed key for `secret_key`.
+pub fn transaction_seed_key(secret_key: &str) -> Result<[u8; 32]> {
+	use hmac::{Hmac, Mac};
+	let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret_key.as_bytes())
+		.map_err(|_| Error::Invalid("invalid core.secret_key".into()))?;
+	mac.update(b"aidash/transaction-seed-key/1");
+	Ok(mac.finalize().into_bytes().into())
 }
 
 #[derive(Clone, Default)]
@@ -153,6 +170,11 @@ impl Config {
 		let node = &settings.deployment;
 		let web_dir = settings.core.base_dir.join(&node.web_dir);
 		Ok(Self {
+			smtp: node.smtp.clone(),
+			egress_prices: aidash_domain::egress::price::EgressPrices {
+				sent: node.egress_sent_nanocredits_per_gib,
+				received: node.egress_received_nanocredits_per_gib,
+			},
 			scratch_policy: ScratchOperatorPolicy {
 				ceilings: aidash_domain::scratch::ScratchCeilings {
 					capacity_bytes: node.scratch_capacity_bytes,
@@ -175,6 +197,7 @@ impl Config {
 			web_dir: web_dir.to_string_lossy().into_owned(),
 			lease_seconds: node.lease_seconds,
 			tenancy: settings.tenancy.rules(settings.deployment.offering),
+			credential_max_seconds: i64::from(settings.tenancy.credential_max_days) * 24 * 60 * 60,
 			federation: node.federation,
 			deployment_key: None,
 			demo_data: settings.demo_data.enabled,
@@ -191,6 +214,7 @@ impl Config {
 				.transpose()?,
 			preview,
 			dashboard_origin,
+			transaction_seed_key: transaction_seed_key(&settings.core.secret_key)?,
 		})
 	}
 	/// What `/.well-known/aidash` publishes: this Deployment and its public key,

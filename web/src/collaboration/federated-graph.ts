@@ -1,3 +1,4 @@
+import type { Unconfirmed } from "../unconfirmed";
 import { entityKey } from "../agent-graph/model";
 import { ApiError, apiFetch } from "../transport";
 import { retryFreshGraphPage } from "./graph-retry";
@@ -20,7 +21,7 @@ export type GraphNode = {
   name: Record<string, string>;
   resource_id: string | null;
   version: string | null;
-  workspace_id: string | null;
+  thread_id: string | null;
   status: string | null;
   goal_body: string | null;
   at: string | null;
@@ -38,13 +39,14 @@ export type GraphPage = {
     layer: string;
   }[];
   activity: GraphActivity[];
+  unconfirmed?: Unconfirmed[];
   next_cursor: string | null;
 };
 export type GraphRequest = {
   node_id: string;
   /** The Node of the viewer's Tenant that asks; its default Node when null. */
   sending_node: string | null;
-  scope_workspace: string | null;
+  scope_thread: string | null;
   depth: 1;
   mode: MeshMode;
   kinds: readonly MeshKind[];
@@ -73,7 +75,6 @@ export type RemoteExpansion = {
 const projectedKinds = new Set<string>(meshKinds);
 const projectedRelations = new Set<MeshRelation>([
   "contains",
-  "goal",
   "depends",
   "produces",
   "executes",
@@ -129,6 +130,18 @@ export function validateGraphPage(page: GraphPage, peer: string): boolean {
     page.nodes.length > 80 ||
     page.edges.length > 600 ||
     page.activity.length > 80 ||
+    (page.unconfirmed !== undefined &&
+      (!Array.isArray(page.unconfirmed) ||
+        page.unconfirmed.length > 4096 ||
+        page.unconfirmed.some(
+          (item) =>
+            item.node !== peer ||
+            !["task", "run", "artifact"].includes(item.kind) ||
+            typeof item.thread_id !== "string" ||
+            !item.thread_id ||
+            !Number.isSafeInteger(item.count) ||
+            item.count <= 0,
+        ))) ||
     typeof page.generation !== "string" ||
     typeof page.checked_at !== "string" ||
     (page.next_cursor !== null && typeof page.next_cursor !== "string")
@@ -228,12 +241,11 @@ export function mergeGraphPages(
         homeNodeId: nodes.get(item.id)?.homeNodeId,
         available: true,
         resourceId: item.resource_id ?? undefined,
-        workspaceId: item.workspace_id ?? undefined,
+        threadId: item.thread_id ?? undefined,
         entity: item.version
           ? { id: item.resource_id!, version: item.version }
           : undefined,
         status: item.status ?? undefined,
-        goalBody: item.goal_body ?? undefined,
         at: item.at ?? undefined,
         remote: true,
         projected: true,

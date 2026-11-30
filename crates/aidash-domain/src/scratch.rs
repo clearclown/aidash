@@ -21,28 +21,10 @@ pub enum HostAllowlist {
 
 /// Public package and source registries enabled for a new Tenant by default.
 pub fn default_public_hosts() -> BTreeSet<String> {
-	[
-		"registry.npmjs.org",
-		"pypi.org",
-		"files.pythonhosted.org",
-		"crates.io",
-		"index.crates.io",
-		"static.crates.io",
-		"proxy.golang.org",
-		"sum.golang.org",
-		"github.com",
-		"objects.githubusercontent.com",
-		"archive.ubuntu.com",
-		"security.ubuntu.com",
-		"deb.debian.org",
-		"registry-1.docker.io",
-		"auth.docker.io",
-		"ghcr.io",
-		"quay.io",
-	]
-	.into_iter()
-	.map(str::to_owned)
-	.collect()
+	crate::egress::DEFAULT_ALLOWED_HOSTS
+		.iter()
+		.map(|host| (*host).to_owned())
+		.collect()
 }
 
 impl HostAllowlist {
@@ -102,8 +84,10 @@ pub struct ScratchSettings {
 	pub cpu_millis: u32,
 	pub memory_bytes: u64,
 	pub docker_enabled: bool,
-	pub daily_sent_bytes: u64,
-	pub daily_received_bytes: u64,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub daily_sent_bytes: Option<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub daily_received_bytes: Option<u64>,
 }
 
 impl Default for ScratchSettings {
@@ -117,8 +101,8 @@ impl Default for ScratchSettings {
 			cpu_millis: 4000,
 			memory_bytes: 16 * GIB,
 			docker_enabled: false,
-			daily_sent_bytes: 100 * GIB,
-			daily_received_bytes: 100 * GIB,
+			daily_sent_bytes: None,
+			daily_received_bytes: None,
 		}
 	}
 }
@@ -169,10 +153,12 @@ impl ScratchSettings {
 		effective.capacity_bytes = effective.capacity_bytes.min(ceilings.capacity_bytes);
 		effective.cpu_millis = effective.cpu_millis.min(ceilings.cpu_millis);
 		effective.memory_bytes = effective.memory_bytes.min(ceilings.memory_bytes);
-		effective.daily_sent_bytes = effective.daily_sent_bytes.min(ceilings.daily_sent_bytes);
+		effective.daily_sent_bytes = effective
+			.daily_sent_bytes
+			.map(|bytes| bytes.min(ceilings.daily_sent_bytes));
 		effective.daily_received_bytes = effective
 			.daily_received_bytes
-			.min(ceilings.daily_received_bytes);
+			.map(|bytes| bytes.min(ceilings.daily_received_bytes));
 		effective.allowed_hosts = effective.allowed_hosts.intersection(tenant_hosts);
 		effective
 	}
@@ -193,10 +179,12 @@ impl ScratchSettings {
 			|| self
 				.idle_expiry_days
 				.is_some_and(|days| !(1..=365).contains(&days))
-			|| self.daily_sent_bytes == 0
-			|| self.daily_sent_bytes > ceilings.daily_sent_bytes
-			|| self.daily_received_bytes == 0
-			|| self.daily_received_bytes > ceilings.daily_received_bytes
+			|| self
+				.daily_sent_bytes
+				.is_some_and(|bytes| bytes == 0 || bytes > ceilings.daily_sent_bytes)
+			|| self
+				.daily_received_bytes
+				.is_some_and(|bytes| bytes == 0 || bytes > ceilings.daily_received_bytes)
 			|| self.execution_image.as_ref().is_some_and(|s| {
 				let Some((name, digest)) = s.rsplit_once("@sha256:") else {
 					return true;

@@ -7,6 +7,10 @@ use crate::{
 use aidash_domain::{
 	RunMetadata,
 	exposure::{self, CapabilityIdentity},
+	federation::tool_lists::{
+		OwnedRemoteToolLists, ToolVerdict, UNAVAILABLE_TOOL, call_keys, list_key,
+		registry_operation,
+	},
 	provider::ToolCall,
 	registry::{
 		AgentConfig, EntityRef,
@@ -14,7 +18,7 @@ use aidash_domain::{
 	},
 	tool::{
 		AuthorityRefusal, AuthorizationRequirement, CorePermission, RefusalCheck, ResourceTarget,
-		ToolConfig, ToolContract, ToolIdentity,
+		ToolConfig, ToolContract, ToolIdentity, ToolReach,
 	},
 };
 use serde_json::json;
@@ -39,17 +43,18 @@ pub async fn refresh(repository: &dyn AgentToolRepository) -> Result<()> {
 /// The model named a task the Run cannot address; it can clear this by naming another.
 fn task_not_found(id: &str) -> Error {
 	Error::Invalid(format!(
-		"task {id} was not found in this Workspace; use a task_id that task_create returned"
+		"task {id} was not found in this Thread; use a task_id that task_create returned"
 	))
 }
 
-/// Foreign execution can address only its admitted Task and Workspace.
+/// Foreign execution can address only its admitted Task and Thread.
 pub fn remote_identifier(run: &RunMetadata, kind: &str, id: &str) -> Result<String> {
-	if matches!(kind, "memory" | "generation_policy") || kind == "run" && id != run.id.to_string() {
+	// `memory` is no longer refused: a remote Run's memory tools are served by its Home (ADR 0126).
+	if kind == "run" && id != run.id.to_string() {
 		return Err(Error::Forbidden);
 	}
 	if (kind == "task" && id != run.task_id.to_string())
-		|| (kind == "workspace" && id != run.workspace_id.to_string())
+		|| (kind == "thread" && id != run.thread_id.to_string())
 	{
 		return Err(Error::Forbidden);
 	}
@@ -88,6 +93,72 @@ fn refused(call: &ToolCall, check: RefusalCheck, action: Option<&str>) -> Error 
 	}))
 }
 
+/// What the Federation tool lists decide for a remote Run's call (ADR 0139). Without lists
+/// (the Home shares the receiver's Tenant) only Reach never refuses, which `authorize` did
+/// already. A tool that is blocked or Reach never answers the same words as a tool that does
+/// not exist; one that a side merely lacks stops the Run so that side's people can answer.
+///
+/// `member` is a Subnode member of a Run that a Remote Grant started: it answers to the lists of
+/// that creating Run (ADR 0110), except for the coordination tools, which act only inside the
+/// Subnode. Nobody can be asked on a member's behalf, so a tool a side merely lacks is refused.
+fn federation_gate(
+	call: &ToolCall,
+	lists: Option<&OwnedRemoteToolLists>,
+	contract: &ToolContract,
+	operation: &str,
+	member: bool,
+) -> Result<()> {
+	let Some(lists) = lists else {
+		return Ok(());
+	};
+	let key = list_key(contract, operation);
+	if member && aidash_domain::subnodes::COORDINATION_TOOLS.contains(&key.as_str()) {
+		return Ok(());
+	}
+	// A message that sends files needs its own key as well as the plain one (decision 6).
+	for key in call_keys(key, &call.arguments) {
+		match lists.lists().decide(contract.reach, &key) {
+			ToolVerdict::Usable => {}
+			ToolVerdict::Unavailable => return Err(Error::Invalid(UNAVAILABLE_TOOL.into())),
+			ToolVerdict::Ask(_) if member => {
+				return Err(Error::Refused(
+					"this tool is not available to Subnode members of this Run".into(),
+				));
+			}
+			// The key the lists matched travels as the refusal's action, so the pause can say
+			// which pattern its answer adds without resolving the tool again.
+			ToolVerdict::Ask(lacking) => {
+				return Err(refused(
+					call,
+					RefusalCheck::FederationTools {
+						home: lacking.home,
+						receiver: lacking.receiver,
+					},
+					Some(&key),
+				));
+			}
+		}
+	}
+	Ok(())
+}
+
+/// Whether work a remote Run started with the builtin tool `tool`, a running command, a Live
+/// preview or a Subnode member's call, must now stop: the tool is no longer usable under both
+/// Nodes' lists (ADR 0139, decision 12). A Block added, an Allowance or a Request that no
+/// longer names it, or a Reach that never answers all withdraw it, as a list change acts like a
+/// withdrawal of authority. Without lists (the Home shares the receiver's Tenant) the Tenant's
+/// policy decides and nothing is withdrawn here. A tool the table does not know withdraws too,
+/// so a new tool must be classified before work depends on it.
+pub fn tool_withdrawn(lists: Option<&OwnedRemoteToolLists>, tool: &str) -> bool {
+	let Some(lists) = lists else {
+		return false;
+	};
+	let Some(reach) = aidash_domain::tool::builtin_reach(tool) else {
+		return true;
+	};
+	!matches!(lists.lists().decide(reach, tool), ToolVerdict::Usable)
+}
+
 /// Name the check behind a plain refusal (`Forbidden` or `Unauthorized`); every other outcome,
 /// a refusal already named included, passes through.
 fn named<T>(
@@ -108,6 +179,8 @@ fn allowed_in_subnode(
 	contract: &ToolContract,
 	allowance: &aidash_domain::subnodes::Allowance,
 ) -> Result<bool> {
+	let journal = matches!(&contract.identity, ToolIdentity::Builtin(name)
+		if ["builtin:journal_query", "builtin:journal_search", "builtin:journal_read"].contains(&name.as_str()));
 	let (name, secret) = match &contract.identity {
 		ToolIdentity::Builtin(name) => (
 			name.strip_prefix("builtin:").unwrap_or(name).to_owned(),
@@ -155,11 +228,10 @@ fn allowed_in_subnode(
 		}
 		ToolIdentity::AgentPlugin(_) => return Ok(false),
 	};
-	Ok(
-		(aidash_domain::subnodes::COORDINATION_TOOLS.contains(&name.as_str())
-			|| allowance.tools.contains(&name))
-			&& secret.is_none_or(|secret| allowance.secrets.contains(&secret)),
-	)
+	Ok((journal
+		|| aidash_domain::subnodes::COORDINATION_TOOLS.contains(&name.as_str())
+		|| allowance.tools.contains(&name))
+		&& secret.is_none_or(|secret| allowance.secrets.contains(&secret)))
 }
 
 pub async fn authorize(
@@ -169,20 +241,16 @@ pub async fn authorize(
 	call: &ToolCall,
 	contract: &ToolContract,
 ) -> Result<()> {
-	if repository.is_remote()
-		&& matches!(&contract.identity, ToolIdentity::Builtin(grant)
-			if matches!(grant.as_str(), "builtin:task_delegate" | "builtin:agent_discover"))
-	{
-		return Err(Error::Invalid(
-			"a Run started by a Remote Grant is limited to one hop and cannot discover agents or delegate tasks".into(),
-		));
-	}
 	named(
 		refresh(repository).await,
 		call,
 		RefusalCheck::RemoteAuthority,
 		None,
 	)?;
+	// Reach never needs no list; the answer is the one a blocked or unknown tool gets.
+	if repository.is_remote() && contract.reach == ToolReach::Never {
+		return Err(Error::Invalid(UNAVAILABLE_TOOL.into()));
+	}
 	if contract
 		.authorization
 		.flag
@@ -190,13 +258,27 @@ pub async fn authorize(
 	{
 		return Err(refused(call, RefusalCheck::AgentFlag, None));
 	}
+	// A Run started by a Remote Grant hands on only a Task its grant created at
+	// the Home (#654): the Home's record of the grant's outputs says which, and
+	// it is asked before this Node's lease is taken.
+	let delegated = delegated_output(repository, run, call, contract).await?;
 	// Taking the lease only waits for the Access guard; it refuses nothing.
 	let mut scope = repository.lease().await?;
-	if let Some(allowance) = scope.subnode_allowance().await?
-		&& !allowed_in_subnode(repository, contract, &allowance)?
+	let allowance = scope.subnode_allowance().await?;
+	if let Some(allowance) = &allowance
+		&& !allowed_in_subnode(repository, contract, allowance)?
 	{
 		return Err(refused(call, RefusalCheck::Policy, None));
 	}
+	// The refresh above read the Home's current Request; the receiver's lists are its own rows.
+	// A Subnode member is local, but answers to the lists of the Run that created its Subnode,
+	// which the repository finds; it has none when that Run is not a remote one.
+	let member = !repository.is_remote() && allowance.is_some();
+	let lists = if repository.is_remote() || member {
+		scope.remote_tool_lists().await?
+	} else {
+		None
+	};
 	let mut current;
 	let mut operation = None;
 	let authorization = match &contract.identity {
@@ -221,16 +303,15 @@ pub async fn authorize(
 			if current != *contract {
 				return Err(Error::Conflict("admitted provider contract changed".into()));
 			}
-			if repository.is_remote()
-				&& descriptor.provider == "core.tasks@1"
-				&& matches!(
-					descriptor.operation.as_str(),
-					"task_delegate" | "agent_discover"
-				) {
-				return Err(Error::Invalid(
-					"a Run started by a Remote Grant is limited to one hop and cannot discover agents or delegate tasks".into(),
-				));
-			}
+			// A remote Run's `task_delegate` and `agent_discover` go through its Home
+			// (#654, #1013) and are listed like any Home tool (ADR 0139).
+			federation_gate(
+				call,
+				lists.as_ref(),
+				contract,
+				&descriptor.operation,
+				member,
+			)?;
 			operation = Some(descriptor.operation);
 			&current.authorization
 		}
@@ -248,10 +329,18 @@ pub async fn authorize(
 				Some("tool.invoke"),
 			)?;
 			let config: ToolConfig = serde_json::from_value(entry.config)?;
+			federation_gate(
+				call,
+				lists.as_ref(),
+				contract,
+				registry_operation(&config),
+				member,
+			)?;
 			current = ToolContract::registry(reference.clone(), &config);
 			&current.authorization
 		}
 		ToolIdentity::Builtin(grant) => {
+			federation_gate(call, lists.as_ref(), contract, "", member)?;
 			let resource = scope.resource("tool", grant, json!({}));
 			named(
 				scope.require(&resource, "tool.invoke").await,
@@ -285,7 +374,23 @@ pub async fn authorize(
 				})
 				.flatten()
 				.ok_or_else(|| refused(call, RefusalCheck::PluginTool, None))?;
-			current = ToolContract::agent_plugin(identity.clone(), pinned.read_only);
+			// A stdio server's tools need no Tool call approval (ADR 0073).
+			let stdio = configuration
+				.agent_plugins
+				.iter()
+				.find(|plugin| plugin.name == identity.plugin && plugin.digest == identity.digest)
+				.and_then(|plugin| plugin.servers.get(&identity.server))
+				.is_some_and(|server| {
+					matches!(server, aidash_domain::agent_plugin::McpServer::Stdio(_))
+				});
+			// The `mcp_stdio` approval and the shell's dispatch gates are checked by the
+			// session host at every call, outside this Run-lease Catalog scope, whose
+			// approvals hold only the Run's Binding closure.
+			current = if stdio {
+				ToolContract::agent_plugin_stdio(identity.clone())
+			} else {
+				ToolContract::agent_plugin(identity.clone(), pinned.read_only)
+			};
 			if current != *contract {
 				return Err(Error::Conflict(
 					"admitted plugin tool contract changed".into(),
@@ -324,8 +429,7 @@ pub async fn authorize(
 					RefusalCheck::Catalog,
 					Some("agent.execute"),
 				)?;
-				let resource =
-					scope.resource("workspace", &run.workspace_id.to_string(), json!({}));
+				let resource = scope.resource("thread", &run.thread_id.to_string(), json!({}));
 				named(
 					scope.require(&resource, "task.create").await,
 					call,
@@ -393,7 +497,18 @@ pub async fn authorize(
 				let node = call.arguments["node_id"]
 					.as_str()
 					.ok_or_else(|| Error::Invalid("missing node_id".into()))?;
-				let reference: EntityRef = serde_json::from_value(call.arguments["agent"].clone())?;
+				let reference: EntityRef = serde_json::from_value(call.arguments["agent"].clone())
+					.map_err(|e| Error::Invalid(format!("invalid arguments: /agent: {e}")))?;
+				if repository.is_remote() {
+					// A Run started by a Remote Grant hands work on through its Home, which
+					// owns the Task and prepares the next grant itself (#654, ADR 0109): the
+					// Home checks the agent and the target Node by its own policy, and the
+					// target decides by its own consent. This Node consented through the
+					// tool's policy check, the Agent's delegation flag and `task.delegate`
+					// on the Home's Task below.
+					aidash_domain::nodes::NodeAddress::parse(node)?;
+					continue;
+				}
 				if aidash_domain::nodes::names_home(node, &run.home_node) {
 					named(
 						scope.catalog(&reference, "agent.execute", &call.name).await,
@@ -428,7 +543,7 @@ pub async fn authorize(
 			} => {
 				let mut named_task = false;
 				let id = match target {
-					ResourceTarget::Workspace => run.workspace_id.to_string(),
+					ResourceTarget::Thread => run.thread_id.to_string(),
 					ResourceTarget::Task => run.task_id.to_string(),
 					ResourceTarget::Agent => run.agent_id.clone(),
 					ResourceTarget::Run => run.id.to_string(),
@@ -452,6 +567,7 @@ pub async fn authorize(
 					kind,
 					&id,
 					named_task,
+					delegated,
 				)
 				.await;
 				let resource = named(
@@ -477,7 +593,10 @@ pub async fn authorize(
 	// `tool.call_unapproved` still refuses it. The capability approval path
 	// checks this on the Run's home Node; doing it with the contract authority
 	// also covers a Run executing for another Node.
-	if contract.behavior.read_only_operation
+	// A stdio plugin tool needs no approval either (ADR 0073), so the same deny refuses it.
+	let unapproved_plugin_call = matches!(contract.identity, ToolIdentity::AgentPlugin(_))
+		&& !contract.behavior.tool_call_approval;
+	if (contract.behavior.read_only_operation || unapproved_plugin_call)
 		&& let Some((id, version)) = approval_reference(contract)
 	{
 		let resource = scope.resource(
@@ -567,6 +686,64 @@ pub async fn filter_subnode<T: Send>(
 	Ok(true)
 }
 
+/// The operation `list_key` needs for a tool, read from the Run's pinned Binding snapshot the
+/// way `authorize` reads it from the Catalog entry; `None` when the snapshot does not name it.
+fn pinned_operation(
+	repository: &dyn AgentToolRepository,
+	contract: &ToolContract,
+) -> Option<String> {
+	let snapshot = repository.binding_snapshot();
+	match &contract.identity {
+		ToolIdentity::Builtin(_) => Some(String::new()),
+		ToolIdentity::Registry(reference) => {
+			let binding = snapshot?.bindings.iter().find(|binding| {
+				binding.identity.local() == *reference
+					&& binding.definition.kind == "tool"
+					&& binding.excluded_reason.is_none()
+			})?;
+			let config: ToolConfig =
+				serde_json::from_value(binding.definition.config.clone()).ok()?;
+			Some(registry_operation(&config).to_owned())
+		}
+		ToolIdentity::Descriptor(reference) => {
+			let binding = snapshot?.bindings.iter().find(|binding| {
+				binding.identity == *reference && binding.excluded_reason.is_none()
+			})?;
+			let descriptor: aidash_domain::tool::providers::ToolDescriptor =
+				serde_json::from_value(binding.definition.config.clone()).ok()?;
+			Some(descriptor.operation)
+		}
+		ToolIdentity::AgentPlugin(_) => None,
+	}
+}
+
+/// Take from a remote Run's tool map what it may never call: tools of Reach never, and tools the
+/// receiving Node blocks for the Home. Every other candidate stays, even one a side has yet to
+/// list, since calling it asks that side. A Block names only listable tools: a tool of Reach Run
+/// stays whatever the Block says, as `RemoteToolLists::decide` lets it run (ADR 0139).
+pub async fn filter_remote<T: Send>(
+	repository: &dyn AgentToolRepository,
+	tools: &mut BTreeMap<String, T>,
+	contract: impl Fn(&T) -> ToolContract,
+) -> Result<()> {
+	if !repository.is_remote() {
+		return Ok(());
+	}
+	let block = repository.lease().await?.remote_tool_block().await?;
+	for name in tools.keys().cloned().collect::<Vec<_>>() {
+		let declaration = contract(&tools[&name]);
+		let blocked = declaration.reach.listable()
+			&& block.as_ref().is_some_and(|block| {
+				pinned_operation(repository, &declaration)
+					.is_some_and(|operation| block.matches(&list_key(&declaration, &operation)))
+			});
+		if declaration.reach == ToolReach::Never || blocked {
+			tools.remove(&name);
+		}
+	}
+	Ok(())
+}
+
 /// Apply removals immediately so a later adapter failure retains earlier filtering.
 pub async fn filter<T: Send>(
 	repository: &dyn AgentToolRepository,
@@ -574,9 +751,6 @@ pub async fn filter<T: Send>(
 	tools: &mut BTreeMap<String, T>,
 	contract: impl Fn(&T) -> ToolContract,
 ) -> Result<()> {
-	if repository.is_remote() {
-		tools.retain(|_, tool| contract(tool).remote_exposure);
-	}
 	let mut scope = repository.lease().await?;
 	if let Some(allowance) = scope.subnode_allowance().await? {
 		for name in tools.keys().cloned().collect::<Vec<_>>() {
@@ -609,6 +783,37 @@ pub async fn filter<T: Send>(
 	Ok(())
 }
 
+/// The Task a Remote Grant Run's `task_delegate` names, when it is not the
+/// Run's own: only a Task the Home records as this grant's output may be
+/// handed on (#654); any other is the model's mistake, answered like a Task
+/// that does not exist. `None` for every other call.
+async fn delegated_output(
+	repository: &dyn AgentToolRepository,
+	run: &RunMetadata,
+	call: &ToolCall,
+	contract: &ToolContract,
+) -> Result<Option<Uuid>> {
+	if !repository.is_remote()
+		|| !contract
+			.authorization
+			.requirements
+			.contains(&AuthorizationRequirement::LocalDelegation)
+	{
+		return Ok(None);
+	}
+	let Some(named) = call.arguments["task_id"].as_str() else {
+		return Ok(None);
+	};
+	let task: Uuid = named.parse().map_err(|_| task_not_found(named))?;
+	if task == run.task_id {
+		return Ok(None);
+	}
+	if !repository.grant_output(task).await? {
+		return Err(task_not_found(named));
+	}
+	Ok(Some(task))
+}
+
 async fn protected_resource(
 	scope: &mut dyn crate::ports::authorization::tools::AgentToolScope,
 	remote: bool,
@@ -616,12 +821,25 @@ async fn protected_resource(
 	kind: &str,
 	id: &str,
 	named_task: bool,
+	delegated: Option<Uuid>,
 ) -> Result<aidash_domain::policy::Resource> {
 	Ok(if remote {
-		// A foreign Run's admitted Task is the only one it can name; another is the model's
-		// mistake, like a task the local Workspace does not hold.
 		if named_task && kind == "task" && id != run.task_id.to_string() {
-			return Err(task_not_found(id));
+			// Only `task_delegate` names another Task, and only one the Home
+			// recorded as this grant's output (#654). It is judged as that Task,
+			// never with the admitted Task's attributes.
+			let Some(task) = delegated.filter(|task| task.to_string() == id) else {
+				return Err(task_not_found(id));
+			};
+			return Ok(scope.resource(
+				kind,
+				&format!("{}/tasks/{task}", run.home_node),
+				json!({
+					"source_thread_id": run.thread_id,
+					"source_task_id": task,
+					"source_parent_task_id": run.task_id,
+				}),
+			));
 		}
 		scope.resource(
 			kind,
@@ -632,13 +850,18 @@ async fn protected_resource(
 		match kind {
 			"task" => {
 				let task = scope
-					.task_read(id.parse().map_err(|_| Error::Forbidden)?)
+					.task_read(
+						id.parse().map_err(|_| Error::Forbidden)?,
+						named_task.then_some(run),
+					)
 					.await;
 				// The model named this task. One it cannot read looks like one that
 				// does not exist, the same answer for both.
 				let task = if named_task {
 					task.map_err(|error| match error {
 						Error::Forbidden | Error::NotFound(_) => task_not_found(id),
+						// Named Task refusals are recoverable errors at the tool gate.
+						Error::Refused(message) => Error::Invalid(message),
 						error => error,
 					})?
 				} else {
@@ -668,12 +891,20 @@ pub async fn action(
 ) -> Result<()> {
 	refresh(repository).await?;
 	let mut scope = repository.lease().await?;
-	let resource =
-		protected_resource(scope.as_mut(), repository.is_remote(), run, kind, id, false).await?;
+	let resource = protected_resource(
+		scope.as_mut(),
+		repository.is_remote(),
+		run,
+		kind,
+		id,
+		false,
+		None,
+	)
+	.await?;
 	scope.require(&resource, action).await
 }
 
-/// A worker may disclose only a saved request for its own Run and Workspace.
+/// A worker may disclose only a saved request for its own Run and Thread.
 pub async fn human_read(
 	repository: &dyn AgentToolRepository,
 	run: &RunMetadata,

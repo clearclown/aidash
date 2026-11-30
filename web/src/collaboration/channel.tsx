@@ -1,10 +1,12 @@
+import { ThreadCapabilities } from "../capabilities/thread";
 import { ReferenceName, RecordView } from "../record-view";
 import { skippedServers } from "../agent-plugins";
-import { WorkspaceScratchSpace } from "../scratch-spaces";
+import { ThreadScratchSpace } from "../scratch-spaces";
 import { useState, useCallback, useRef, useSyncExternalStore } from "react";
 import { Alert } from "../components/patterns";
 import { useNavigate } from "@tanstack/react-router";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { uniqueById } from "../window-pages";
 import {
   ChevronRight,
   FileText,
@@ -17,7 +19,7 @@ import {
   Play,
   Plus,
 } from "lucide-react";
-import { workspaceGet } from "../generated/aidash";
+import { threadGet, threadExecutions } from "../generated/aidash";
 import type {
   Artifact,
   Discovery,
@@ -26,14 +28,20 @@ import type {
   Run,
   State,
   Task,
-  Workspace,
+  Thread,
 } from "../types";
 import { Badge, JsonView, useI18n, useAgentLabel } from "../ui";
 import { cn } from "../lib/utils";
+import {
+  readUnconfirmed,
+  unconfirmedFor,
+  type UnconfirmedKind,
+  type UnconfirmedLine,
+} from "../unconfirmed";
+import { UnconfirmedNotice } from "../unconfirmed-notice";
 import { isLocalRun } from "../node-selection";
 import { answeredAtDeadline } from "../approval-settings-model";
 import { collaborationCopy } from "./copy";
-import { workspaceCopy } from "./workspace-copy";
 import { threadCopy } from "./thread-copy";
 import { taskProgress } from "./model";
 import { entityKey } from "../agent-graph/model";
@@ -44,7 +52,7 @@ import {
   type SystemLine,
 } from "./conversation";
 import { ChannelStatus, useRunControl } from "./status";
-import { channelAgents, terminalRun } from "./workspace-model";
+import { channelAgents, terminalRun } from "./thread-model";
 import { ChannelRequests } from "./requests";
 import { ChannelFiles } from "./attachments";
 import { RequestCanvas } from "./request/canvas";
@@ -59,6 +67,7 @@ import { FileCitationProvider } from "./file-citations";
 import { corePreviewAvailability } from "../generated/aidash";
 import type { PreviewAvailability } from "../generated/models";
 import { TimelineStrip } from "./request/timeline";
+import { DutiesPanel } from "../duties";
 import { Phase, SegmentedProgress } from "./request/progress";
 import { parseOwner, runDisplayStatus } from "./request/canvas-model";
 import { Button } from "../components/ui/button";
@@ -89,6 +98,7 @@ const requestCopy = {
     files: "ファイル",
     viewProgress: "進捗を見る",
     progressTitle: "依頼の進捗",
+    schedules: "職務",
     overview: "概要",
     recovery: "整合性と復旧",
     details: "依頼の詳細",
@@ -109,12 +119,12 @@ const requestCopy = {
       "task.delegated": "タスクを委任しました",
       "task.completed": "タスクを完了しました",
       "task.abandoned": "タスクを中止しました",
-      "run.created": "実行を開始しました",
-      "run.data_protection_exemption":
-        "Plan Connection のデータ保護レベル免除を使用しました",
-      "run.cancelled": "実行を中止しました",
-      "run.semantic_degraded": "Degraded contextで続行しました",
-      "run.plugin_tools_pinned": "Agent Plugin のツールを確定しました",
+      "execution.created": "実行を開始しました",
+      "execution.plan_connection_used":
+        "ChatGPT サブスクリプション（Plan Connection）で内容を送りました",
+      "execution.cancelled": "実行を中止しました",
+      "execution.semantic_degraded": "Degraded contextで続行しました",
+      "execution.plugin_tools_pinned": "Agent Plugin のツールを確定しました",
     } as Record<string, string>,
     skippedServers: "使えなかったサーバー",
   },
@@ -123,6 +133,7 @@ const requestCopy = {
     files: "Files",
     viewProgress: "View progress",
     progressTitle: "Request progress",
+    schedules: "Duties",
     overview: "Overview",
     recovery: "Consistency and recovery",
     details: "Request details",
@@ -143,12 +154,12 @@ const requestCopy = {
       "task.delegated": "Task delegated",
       "task.completed": "Task completed",
       "task.abandoned": "Task abandoned",
-      "run.created": "Run started",
-      "run.data_protection_exemption":
-        "Used the Plan Connection Data Protection Level exemption",
-      "run.cancelled": "Run cancelled",
-      "run.semantic_degraded": "Continued with Degraded context",
-      "run.plugin_tools_pinned": "Pinned Agent Plugin tools",
+      "execution.created": "Run started",
+      "execution.plan_connection_used":
+        "Sent content through a ChatGPT subscription (Plan Connection)",
+      "execution.cancelled": "Run cancelled",
+      "execution.semantic_degraded": "Continued with Degraded context",
+      "execution.plugin_tools_pinned": "Pinned Agent Plugin tools",
     } as Record<string, string>,
     skippedServers: "unavailable servers",
   },
@@ -176,7 +187,7 @@ function deadlineLabel(event: MeshEvent, label: string) {
     : label;
 }
 
-/** Task referenced by a workspace event payload (`Task`, `{ task }` or `Run`). */
+/** Task referenced by a thread event payload (`Task`, `{ task }` or `Run`). */
 function eventTask(event: MeshEvent, tasks: readonly Task[]) {
   const data = event.data as {
     id?: unknown;
@@ -189,13 +200,30 @@ function eventTask(event: MeshEvent, tasks: readonly Task[]) {
   return tasks.find((task) => task.id === id);
 }
 
-export function ArtifactList({ artifacts }: { artifacts: Artifact[] }) {
+export function ArtifactList({
+  artifacts,
+  unconfirmed = [],
+  hasOlder = false,
+}: {
+  artifacts: Artifact[];
+  /** Artifacts a silent Node kept out of `artifacts`. */
+  unconfirmed?: UnconfirmedLine[];
+  hasOlder?: boolean;
+}) {
   const { locale } = useI18n();
   const copy = collaborationCopy[locale];
   return (
     <section className="grid gap-2" aria-label={copy.results}>
       <h3 className="text-[11px] font-medium text-faint">{copy.results}</h3>
-      {artifacts.length === 0 && (
+      <UnconfirmedNotice lines={unconfirmed} />
+      {hasOlder && (
+        <p className="text-xs text-faint">
+          {locale === "ja-JP"
+            ? "以前の成果物があります"
+            : "Older artifacts exist"}
+        </p>
+      )}
+      {artifacts.length === 0 && unconfirmed.length === 0 && (
         <p className="text-xs text-faint">{copy.empty}</p>
       )}
       {artifacts.length > 0 && (
@@ -227,10 +255,7 @@ export function ArtifactList({ artifacts }: { artifacts: Artifact[] }) {
                 <div className="px-3 pb-3">
                   {artifact.run_id && typeof artifact.content === "string" ? (
                     <p className="max-h-96 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-background p-3 text-[13px] leading-relaxed text-foreground [overflow-wrap:anywhere]">
-                      <MessageText
-                        text={artifact.content}
-                        run={artifact.run_id}
-                      />
+                      <MessageText text={artifact.content} />
                     </p>
                   ) : (
                     <JsonView value={artifact.content} />
@@ -253,39 +278,34 @@ const channelState = {
 } as const;
 
 export function Channel({
-  workspace,
+  thread,
   data,
   discovery,
   runs,
   requests,
   open,
   graph,
-  threadList = false,
   tools,
 }: {
   discovery?: Discovery;
-  workspace: Workspace;
+  thread: Thread;
   data: State;
   runs: { run: Run; node: string }[];
   requests: { request: HumanRequest; node: string }[];
   open: (selection: Selection) => void;
   graph: (focus?: string) => void;
-  threadList?: boolean;
   tools: (view: "files" | "progress") => void;
 }) {
   const { locale, t } = useI18n();
   const agentLabel = useAgentLabel(data, discovery);
   const copy = collaborationCopy[locale];
-  const words = workspaceCopy[locale];
+  const words = threadCopy[locale];
   const view = requestCopy[locale];
   const navigate = useNavigate();
+  const client = useQueryClient();
   const desktop = useDesktop();
-  const [thread, setThread] = useState<string | null>(null);
-  const [threadContainer, setThreadContainer] = useState<HTMLElement | null>(
-    null,
-  );
   const [tab, setTab] = useState<
-    "conversation" | "canvas" | "tasks" | "results"
+    "conversation" | "canvas" | "tasks" | "results" | "schedules"
   >("conversation");
   const [dockOpen, setDockOpen] = useState(true);
   const [sheetTab, setSheetTab] = useState<
@@ -338,24 +358,54 @@ export function Channel({
       ? { available: false, preview_domain: null }
       : null);
   const query = useQuery({
-    queryKey: ["workspace", workspace.id],
-    queryFn: ({ signal }) => workspaceGet(workspace.id, { signal }),
+    queryKey: ["thread", thread.id],
+    queryFn: ({ signal }) => threadGet(thread.id, { signal }),
     refetchInterval: 2000,
     retry: false,
   });
   const tasks: Task[] = query.isError
     ? []
     : (query.data?.tasks ??
-      data.tasks.filter((task) => task.workspace_id === workspace.id));
+      data.tasks.filter((task) => task.thread_id === thread.id));
+  const liveRuns = useQuery({
+    queryKey: ["thread-live-runs", thread.id],
+    queryFn: async ({ signal }) => {
+      const items: Run[] = [];
+      let cursor: string | null = null;
+      do {
+        const page = await threadExecutions(
+          thread.id,
+          { live: true, cursor: cursor ?? undefined },
+          { signal },
+        );
+        items.push(...page.items);
+        cursor = page.next_cursor;
+      } while (cursor);
+      // Pages follow `updated_at`, so a Run that changes while they are read
+      // can come back on a later page; the later copy is the newer one.
+      return uniqueById(items);
+    },
+    refetchInterval: 2000,
+    retry: false,
+  });
   const scopedRuns = runs.filter(
-    ({ run }) => run.workspace_id === workspace.id && isLocalRun(run, data),
+    ({ run }) => run.thread_id === thread.id && isLocalRun(run, data),
+  );
+  const terminal = scopedRuns.filter(({ run }) => terminalRun(run));
+  scopedRuns.splice(
+    0,
+    scopedRuns.length,
+    ...terminal,
+    ...(liveRuns.isError ? [] : (liveRuns.data ?? []))
+      .filter((run) => isLocalRun(run, data))
+      .map((run) => ({ run, node: data.node.id })),
   );
   const scopedRequests = requests.filter(
     ({ request }) =>
-      request.workspace_id === workspace.id && request.response === null,
+      request.thread_id === thread.id && request.response === null,
   );
   const agents = channelAgents(scopedRuns);
-  const progress = taskProgress(tasks, workspace.id);
+  const progress = taskProgress(tasks, thread.id);
   const control = useRunControl(scopedRuns, data.node.id);
   const active = scopedRuns.filter((item) => !terminalRun(item.run));
   const state = active.length
@@ -368,7 +418,24 @@ export function Channel({
       : "preparing";
   const artifacts = query.isError ? [] : (query.data?.artifacts ?? []);
   const events = query.isError ? [] : (query.data?.events ?? []);
-  // The workspace snapshot refreshes every 2 s; its fetch time is the render's "now".
+  // Tasks, Artifacts and events are read with the snapshot; Runs and requests
+  // come from State. Until the snapshot answers, Tasks fall back to State.
+  const missing = (kinds: UnconfirmedKind[], fromSnapshot: boolean) =>
+    query.isError
+      ? []
+      : unconfirmedFor(
+          fromSnapshot && query.data
+            ? readUnconfirmed(query.data)
+            : data.unconfirmed,
+          kinds,
+          [thread.id],
+        );
+  const missingTasks = missing(["task"], true);
+  const missingArtifacts = missing(["artifact"], true);
+  const missingEvents = missing(["event"], true);
+  const missingRuns = missing(["run"], false);
+  const missingRequests = missing(["human_request"], false);
+  // The thread snapshot refreshes every 2 s; its fetch time is the render's "now".
   const now = query.dataUpdatedAt;
   const system: SystemLine[] = events.flatMap((event) => {
     const label =
@@ -378,7 +445,7 @@ export function Channel({
     if (!label) return [];
     const task = eventTask(event, tasks);
     const skipped =
-      event.kind === "run.plugin_tools_pinned"
+      event.kind === "execution.plugin_tools_pinned"
         ? skippedServers(event.data)
         : [];
     const text = task ? `${label}: ${task.title}` : label;
@@ -421,10 +488,16 @@ export function Channel({
     </Alert>
   );
   const decisions = (
-    <ChannelRequests className="mt-3" requests={scopedRequests} open={open} />
+    <>
+      <UnconfirmedNotice className="mt-3" lines={missingRequests} />
+      <ChannelRequests className="mt-3" requests={scopedRequests} open={open} />
+    </>
   );
   const canvas = (
     <>
+      {desktop && (
+        <UnconfirmedNotice className="mx-5 mt-3" lines={missingRequests} />
+      )}
       <RequestCanvas
         data={data}
         discovery={discovery}
@@ -432,7 +505,7 @@ export function Channel({
         runs={scopedRuns}
         requests={desktop ? scopedRequests : []}
         open={open}
-        addTask={() => open({ kind: "task", workspace })}
+        addTask={() => open({ kind: "task", thread })}
       />
       {query.data && (
         <TimelineStrip
@@ -481,13 +554,14 @@ export function Channel({
           variant="outline"
           size="sm"
           type="button"
-          onClick={() => open({ kind: "task", workspace })}
+          onClick={() => open({ kind: "task", thread })}
         >
           <Plus />
           {copy.newTask}
         </Button>
       </div>
-      {tasks.length === 0 && (
+      <UnconfirmedNotice className="mx-4 mb-2" lines={missingTasks} />
+      {tasks.length === 0 && missingTasks.length === 0 && (
         <p className="px-4 py-6 text-center text-xs text-muted-foreground">
           {copy.noTasks}
         </p>
@@ -545,22 +619,39 @@ export function Channel({
   );
   const resultPane = (
     <div className="grid min-h-0 flex-1 content-start gap-5 overflow-y-auto p-4">
-      <ArtifactList artifacts={artifacts} />
-      <ChannelFiles workspace={workspace.id} />
+      <ArtifactList
+        artifacts={artifacts}
+        unconfirmed={missingArtifacts}
+        hasOlder={data.next_cursors.artifacts !== null}
+      />
+      <ChannelFiles thread={thread.id} />
+      {data.access.kind === "subject" && (
+        <ThreadCapabilities
+          thread={thread.id}
+          data={data}
+          onDeleted={() =>
+            // The section opens the first listed Thread, so the list is read
+            // again first: the cached one still names the deleted Thread.
+            void client.invalidateQueries({ queryKey: ["state"] }).finally(
+              () =>
+                void navigate({
+                  to: "/$section",
+                  params: { section: "collaboration" },
+                }),
+            )
+          }
+        />
+      )}
     </div>
   );
   const conversation = query.isError ? null : (
     <ChannelConversation
-      key={workspace.id}
-      workspace={workspace.id}
-      title={workspace.title}
+      key={thread.id}
+      thread={thread.id}
+      title={thread.title}
       data={data}
       discovery={discovery}
       visible={shownTab === "conversation"}
-      threadList={threadList}
-      thread={thread}
-      selectThread={setThread}
-      threadContainer={threadContainer}
       system={system}
       requests={desktop ? undefined : decisions}
     />
@@ -571,14 +662,12 @@ export function Channel({
   return (
     <section
       className="flex h-full min-h-0 min-w-0 flex-1 flex-col"
-      aria-label={workspace.title}
+      aria-label={thread.title}
     >
       <header className="flex shrink-0 flex-wrap items-center gap-x-6 gap-y-2 border-b border-border px-4 py-2.5 md:px-5 md:py-3">
         <div className="min-w-0 flex-1 basis-60">
           <div className="flex items-center gap-1.5 text-[11px]">
-            <span className="truncate font-mono text-faint">
-              {workspace.id}
-            </span>
+            <span className="truncate font-mono text-faint">{thread.id}</span>
             <span aria-hidden className="text-faint">
               ·
             </span>
@@ -600,17 +689,14 @@ export function Channel({
             </span>
           </div>
           <h1
-            aria-label={`# ${workspace.title}`}
+            aria-label={`# ${thread.title}`}
             className="truncate font-mono text-lg font-semibold tracking-tight text-foreground md:text-xl"
           >
-            {workspace.title}
+            {thread.title}
           </h1>
-          <p className="line-clamp-1 text-xs text-muted-foreground md:text-[13px]">
-            {workspace.goal}
-          </p>
-          <WorkspaceScratchSpace
-            id={workspace.scratch_space_id}
-            channel={workspace.id}
+          <ThreadScratchSpace
+            id={thread.scratch_space_id}
+            channel={thread.id}
           />
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -666,23 +752,7 @@ export function Channel({
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              <DropdownMenuItem
-                onSelect={() => {
-                  void navigate({
-                    to: "/$section",
-                    params: { section: "collaboration" },
-                    search: {
-                      channel: workspace.id,
-                      view: threadList ? undefined : "threads",
-                    },
-                  });
-                }}
-              >
-                {threadList ? copy.conversation : words.threads}
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                onSelect={() => open({ kind: "task", workspace })}
-              >
+              <DropdownMenuItem onSelect={() => open({ kind: "task", thread })}>
                 {copy.newTask}
               </DropdownMenuItem>
               <DropdownMenuItem onSelect={() => graph()}>
@@ -738,6 +808,7 @@ export function Channel({
                   {view.results}
                   {count(artifacts.length)}
                 </TabsTrigger>
+                <TabsTrigger value="schedules">{view.schedules}</TabsTrigger>
               </TabsList>
             )}
             {desktop ? (
@@ -754,12 +825,6 @@ export function Channel({
                 {canvas}
               </TabsContent>
             )}
-            <aside
-              ref={setThreadContainer}
-              aria-label={threadCopy[locale].thread}
-              hidden={!thread || query.isError || shownTab !== "conversation"}
-              className="absolute inset-0 z-40 flex min-h-0 flex-col bg-surface md:static md:z-auto md:w-[360px] md:shrink-0 md:border-l md:border-border"
-            />
             {preview?.kind === "file" && shownTab === "conversation" && (
               <FilePreviewPane
                 key={`${preview.selection.area}:${preview.selection.file.file_id}:${preview.selection.file.digest}`}
@@ -794,6 +859,9 @@ export function Channel({
                       {view.results}
                       {count(artifacts.length)}
                     </TabsTrigger>
+                    <TabsTrigger value="schedules">
+                      {view.schedules}
+                    </TabsTrigger>
                   </TabsList>
                   <Button
                     variant="ghost"
@@ -827,6 +895,12 @@ export function Channel({
               >
                 {resultPane}
               </TabsContent>
+              <TabsContent
+                value="schedules"
+                className="flex min-h-0 flex-1 flex-col overflow-y-auto"
+              >
+                <DutiesPanel scope={{ kind: "thread", thread: thread.id }} />
+              </TabsContent>
             </aside>
           </Tabs>
         </FilePreviewContextProvider>
@@ -836,7 +910,7 @@ export function Channel({
           <SheetHeader className="border-b border-border px-5 pb-3 pt-4">
             <SheetTitle>{view.progressTitle}</SheetTitle>
             <SheetDescription className="text-xs">
-              {workspace.title}
+              {thread.title}
             </SheetDescription>
           </SheetHeader>
           <Tabs
@@ -869,7 +943,7 @@ export function Channel({
               className="flex min-h-0 flex-1 flex-col px-5 py-4"
             >
               <ChannelStatus
-                workspace={workspace}
+                thread={thread}
                 data={data}
                 tasks={tasks}
                 runs={scopedRuns}
@@ -877,6 +951,7 @@ export function Channel({
                 discovery={discovery}
                 open={inspect}
                 showTasks={() => setSheetTab("work")}
+                unconfirmed={missingTasks}
               />
             </TabsContent>
             <TabsContent
@@ -905,14 +980,19 @@ export function Channel({
                   variant="outline"
                   size="sm"
                   type="button"
-                  onClick={() => inspect({ kind: "task", workspace })}
+                  onClick={() => inspect({ kind: "task", thread })}
                 >
                   <Plus />
                   {copy.newTask}
                 </Button>
               </div>
+              <UnconfirmedNotice lines={missingTasks} />
               {tasks.length === 0 ? (
-                <p className="text-xs text-muted-foreground">{copy.noTasks}</p>
+                missingTasks.length === 0 && (
+                  <p className="text-xs text-muted-foreground">
+                    {copy.noTasks}
+                  </p>
+                )
               ) : (
                 <ul className="divide-y divide-border rounded-md border border-border">
                   {tasks.map((task) => (
@@ -938,13 +1018,13 @@ export function Channel({
               )}
               <section className="grid gap-2">
                 <h3
-                  id={`participants-${workspace.id}`}
+                  id={`participants-${thread.id}`}
                   className="text-[11px] font-medium text-faint"
                 >
                   {copy.participants}
                 </h3>
                 <ul
-                  aria-labelledby={`participants-${workspace.id}`}
+                  aria-labelledby={`participants-${thread.id}`}
                   className="divide-y divide-border rounded-md border border-border"
                 >
                   {agents.map((item) => {
@@ -989,8 +1069,12 @@ export function Channel({
               value="results"
               className="grid min-h-0 flex-1 content-start gap-5 overflow-y-auto px-5 py-4"
             >
-              <ArtifactList artifacts={artifacts} />
-              <ChannelFiles workspace={workspace.id} />
+              <ArtifactList
+                artifacts={artifacts}
+                unconfirmed={missingArtifacts}
+                hasOlder={data.next_cursors.artifacts !== null}
+              />
+              <ChannelFiles thread={thread.id} />
             </TabsContent>
             <TabsContent
               value="activity"
@@ -999,6 +1083,7 @@ export function Channel({
               <p className="text-xs text-muted-foreground">
                 {copy.limitedHistory}
               </p>
+              <UnconfirmedNotice lines={missingRuns} />
               {scopedRuns.length > 0 && (
                 <ul className="divide-y divide-border rounded-md border border-border">
                   {scopedRuns.map((item) => (
@@ -1022,6 +1107,7 @@ export function Channel({
                   ))}
                 </ul>
               )}
+              <UnconfirmedNotice lines={missingEvents} />
               {events.length > 0 && (
                 <ul className="divide-y divide-border rounded-md border border-border">
                   {[...events].reverse().map((event) => (

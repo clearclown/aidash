@@ -22,11 +22,11 @@ async fn smaller_candidate_policy_preserves_review_and_participant_upgrade_atomi
 	bounds: Bounds,
 ) {
 	let database = database.await;
-	let (store, registry, workspace) = setup(&database, bounds).await;
+	let (store, registry, thread) = setup(&database, bounds).await;
 	let participant = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -224,12 +224,12 @@ async fn replacement_history_count_is_enforced_for_unchanged_units_during_mainte
 	#[case] participant: bool,
 ) {
 	let database = database.await;
-	let (store, registry, workspace) = setup(&database, bounds).await;
+	let (store, registry, thread) = setup(&database, bounds).await;
 	let bank = if participant {
 		memory::create_participant(
 			&store,
 			&administrator(&store).await,
-			workspace,
+			thread,
 			memory::CreateParticipant {
 				agent: reference("a"),
 			},
@@ -242,7 +242,7 @@ async fn replacement_history_count_is_enforced_for_unchanged_units_during_mainte
 			home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
 				.to_string(),
 			tenant: "acme".into(),
-			workspace,
+			thread,
 			participant: None,
 		}
 	};
@@ -250,7 +250,10 @@ async fn replacement_history_count_is_enforced_for_unchanged_units_during_mainte
 	for last_revision in [6, 3] {
 		let id = Uuid::now_v7();
 		for revision in 0..last_revision {
-			let content = content("Revision retained until its pinned count expires");
+			// Each revision differs: an identical correction is not a change (#127).
+			let content = content(&format!(
+				"Revision {revision} retained until its pinned count expires"
+			));
 			let change = if revision == 0 {
 				Change::Add { id, content }
 			} else {
@@ -388,12 +391,12 @@ async fn smaller_storage_policy_rolls_back_shared_changes_and_participant_upgrad
 	#[case] record_cap: bool,
 ) {
 	let database = database.await;
-	let (store, registry, workspace) = setup(&database, bounds).await;
+	let (store, registry, thread) = setup(&database, bounds).await;
 	let bank = if participant {
 		memory::create_participant(
 			&store,
 			&administrator(&store).await,
-			workspace,
+			thread,
 			memory::CreateParticipant {
 				agent: reference("a"),
 			},
@@ -406,7 +409,7 @@ async fn smaller_storage_policy_rolls_back_shared_changes_and_participant_upgrad
 			home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
 				.to_string(),
 			tenant: "acme".into(),
-			workspace,
+			thread,
 			participant: None,
 		}
 	};
@@ -577,12 +580,12 @@ async fn smaller_operation_policy_preserves_durable_capacity_and_participant_rev
 	// Admit the model's full output reservation before injecting transport failure.
 	bounds.max_model_tokens = 32_768;
 	let database = database.await;
-	let (store, registry, workspace) = setup(&database, bounds.clone()).await;
+	let (store, registry, thread) = setup(&database, bounds.clone()).await;
 	let bank = if participant {
 		memory::create_participant(
 			&store,
 			&administrator(&store).await,
-			workspace,
+			thread,
 			memory::CreateParticipant {
 				agent: reference("a"),
 			},
@@ -595,7 +598,7 @@ async fn smaller_operation_policy_preserves_durable_capacity_and_participant_rev
 			home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
 				.to_string(),
 			tenant: "acme".into(),
-			workspace,
+			thread,
 			participant: None,
 		}
 	};
@@ -645,7 +648,8 @@ async fn smaller_operation_policy_preserves_durable_capacity_and_participant_rev
 					Change::Correct {
 						id,
 						expected_revision: revision,
-						content: content("Corrected capacity fixture"),
+						// Distinct text: an identical correction keeps the revision (#127).
+						content: content(&format!("Corrected capacity fixture {revision}")),
 					},
 				),
 			)
@@ -789,7 +793,7 @@ async fn expiry_drains_in_batches_no_larger_than_mutation_capacity(
 	bounds.max_candidates = 2;
 	bounds.max_results = 2;
 	let database = database.await;
-	let (store, _, workspace) = setup_endpoint_retention(
+	let (store, _, thread) = setup_endpoint_retention(
 		&database,
 		bounds,
 		"http://127.0.0.1:9/v1",
@@ -800,7 +804,7 @@ async fn expiry_drains_in_batches_no_larger_than_mutation_capacity(
 	let bank = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -904,11 +908,11 @@ async fn semantic_sources_allow_the_pinned_provenance_limit_above_1024(
 	bounds.max_units = 32;
 	bounds.max_graph_visits = 4096;
 	let database = database.await;
-	let (store, _, workspace) = setup_endpoint(&database, bounds, &endpoint).await;
+	let (store, _, thread) = setup_endpoint(&database, bounds, &endpoint).await;
 	let bank = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -951,7 +955,7 @@ async fn semantic_sources_allow_the_pinned_provenance_limit_above_1024(
 		.await
 		.unwrap();
 	let entries =
-		aidash_server::semantic::service::entries(&store, &administrator(&store).await, workspace)
+		aidash_server::semantic::service::entries(&store, &administrator(&store).await, thread)
 			.await
 			.unwrap();
 	assert_eq!(
@@ -970,12 +974,11 @@ async fn deleting_an_unprojected_unit_does_not_consume_full_search_capacity(
 ) {
 	let database = database.await;
 	let (store, _, indexed) = setup(&database, bounds).await;
-	let workspace = store
-		.create_workspace(
+	let thread = store
+		.create_thread(
 			&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
 			"deployment_administrator",
 			"Late index",
-			"Deletion must remain usable",
 		)
 		.await
 		.unwrap()
@@ -989,9 +992,10 @@ async fn deleting_an_unprojected_unit_does_not_consume_full_search_capacity(
 	aidash_server::semantic::service::configure(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		aidash_server::semantic::ConfigureIndex {
 			expected_revision: 0,
+			acknowledge_memory_embeddings: false,
 			spec,
 		},
 	)
@@ -1000,7 +1004,7 @@ async fn deleting_an_unprojected_unit_does_not_consume_full_search_capacity(
 	let bank = memory::create_participant(
 		&store,
 		&administrator(&store).await,
-		workspace,
+		thread,
 		memory::CreateParticipant {
 			agent: reference("a"),
 		},
@@ -1073,7 +1077,7 @@ async fn deleting_an_unprojected_unit_does_not_consume_full_search_capacity(
 	.unwrap();
 	assert!(deleted[0].deleted);
 	let entries =
-		aidash_server::semantic::service::entries(&store, &administrator(&store).await, workspace)
+		aidash_server::semantic::service::entries(&store, &administrator(&store).await, thread)
 			.await
 			.unwrap();
 	assert_eq!(entries.iter().filter(|entry| !entry.deleted).count(), 1);
@@ -1113,7 +1117,7 @@ async fn deleting_an_unprojected_unit_does_not_consume_full_search_capacity(
 	)
 	.await;
 	assert!(
-		matches!(denied, Err(aidash_server::Error::Conflict(message)) if message == "Workspace search source limit reached")
+		matches!(denied, Err(aidash_server::Error::Conflict(message)) if message == "Thread search source limit reached")
 	);
 }
 
@@ -1126,8 +1130,8 @@ pub(super) async fn recorded_run(
 	store: &Store,
 	bank: &Bank,
 	units: &[Uuid],
-) -> (aidash_server::authorization::workspace::Workspaces, Uuid) {
-	// Workspace inspection now resolves built-in capabilities through Registry.
+) -> (aidash_server::authorization::thread::Threads, Uuid) {
+	// Thread inspection now resolves built-in capabilities through Registry.
 	aidash_server::registry::Registry::new(store.pool.clone(), &store.deployment)
 		.unwrap()
 		.seed_system()
@@ -1167,7 +1171,7 @@ pub(super) async fn recorded_run(
 	let task = store
 		.create_task(
 			&TEST_FIXTURE,
-			bank.workspace,
+			bank.thread,
 			&aidash_domain::NewTask {
 				title: "Large provenance Run".into(),
 				description: "Read the admitted graph".into(),
@@ -1189,11 +1193,11 @@ pub(super) async fn recorded_run(
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	for (table, columns, values) in [
 		(
-			"runs",
+			"task_executions",
 			vec![
 				"id",
 				"task_id",
-				"workspace_id",
+				"thread_id",
 				"home_node",
 				"node",
 				"agent_id",
@@ -1206,7 +1210,7 @@ pub(super) async fn recorded_run(
 			vec![
 				Expr::value(run),
 				Expr::value(task.id),
-				Expr::value(bank.workspace),
+				Expr::value(bank.thread),
 				Expr::value(
 					aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
 						.to_string(),
@@ -1276,7 +1280,7 @@ pub(super) async fn recorded_run(
 	}
 
 	tx.commit().await.unwrap();
-	let scope = aidash_server::authorization::workspace::Workspaces {
+	let scope = aidash_server::authorization::thread::Threads {
 		store: store.clone(),
 		identity,
 	};
@@ -1284,18 +1288,65 @@ pub(super) async fn recorded_run(
 }
 
 pub(super) async fn run_visible(
-	scope: &aidash_server::authorization::workspace::Workspaces,
+	scope: &aidash_server::authorization::thread::Threads,
 	store: &Store,
 	run: Uuid,
 ) -> bool {
-	let state = scope
-		.state(aidash_server::config::DeploymentIdentity {
-			id: store.deployment.to_string(),
+	// The state projection needs a Federation for pending Human Requests. This
+	// fixture has only local Runs, so reuse its Store and construct the remaining
+	// handles without starting any services.
+	let federation = aidash_server::federation::Federation {
+		sandbox: Default::default(),
+		store: store.clone(),
+		registry: aidash_server::registry::Registry::new(store.pool.clone(), &store.deployment)
+			.unwrap(),
+		config: aidash_server::config::Config {
+			smtp: None,
+			tenancy: aidash_domain::identity::tenancy::TenancyRules::of(
+				aidash_domain::offering::Offering::SelfHosted,
+			),
+			deployment: store.deployment.clone(),
 			endpoint: "http://127.0.0.1:9".into(),
-			protocol_version: "0.1".into(),
-			key_rollover: None,
-			key: None,
-		})
+			database_url: String::new(),
+			nats_url: "nats://127.0.0.1:9".into(),
+			api_token: "fixture-deployment-administrator".into(),
+			web_dir: "web/dist".into(),
+			lease_seconds: 30,
+			demo_data: false,
+			oidc: None,
+			federation: false,
+			deployment_key: None,
+			sign_in: None,
+			marketplace: aidash_server::config::marketplace::MarketplaceSettings {
+				endpoint: None,
+				connections: Vec::new(),
+				poll_seconds: 60,
+			},
+			common_auth: None,
+			common_issuers: None,
+			tier_limits: Arc::new(aidash_application::ports::nodes::NoTierLimits),
+			preview: None,
+			dashboard_origin: "http://localhost:3000".into(),
+			transaction_seed_key: [7; 32],
+			scratch_policy: Default::default(),
+			egress_prices: Default::default(),
+			credential_max_seconds: 90 * 24 * 60 * 60,
+		},
+		client: reqwest::Client::new(),
+		notify: Arc::new(tokio::sync::Notify::new()),
+	};
+	let state = scope
+		.state(
+			aidash_server::config::DeploymentIdentity {
+				id: store.deployment.to_string(),
+				endpoint: "http://127.0.0.1:9".into(),
+				protocol_version: "0.1".into(),
+				key_rollover: None,
+				key: None,
+			},
+			&federation,
+			None,
+		)
 		.await
 		.unwrap();
 	state.runs.iter().any(|inspection| inspection.id == run)
@@ -1318,12 +1369,12 @@ async fn smaller_content_policy_rejects_existing_units_atomically(
 	#[case] limit: &str,
 ) {
 	let database = database.await;
-	let (store, registry, workspace) = setup(&database, bounds).await;
+	let (store, registry, thread) = setup(&database, bounds).await;
 	let bank = if participant {
 		memory::create_participant(
 			&store,
 			&administrator(&store).await,
-			workspace,
+			thread,
 			memory::CreateParticipant {
 				agent: reference("a"),
 			},
@@ -1336,7 +1387,7 @@ async fn smaller_content_policy_rejects_existing_units_atomically(
 			home: aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
 				.to_string(),
 			tenant: "acme".into(),
-			workspace,
+			thread,
 			participant: None,
 		}
 	};

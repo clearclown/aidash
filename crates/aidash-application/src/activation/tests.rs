@@ -22,7 +22,7 @@ fn raw(now: DateTime<Utc>) -> RawRun {
 			node: "brave-otter-k3m9q2xa".parse().unwrap(),
 			id: Uuid::from_u128(1),
 			task_id: Uuid::from_u128(2),
-			workspace_id: Uuid::from_u128(3),
+			thread_id: Uuid::from_u128(3),
 			home_node: "aidash://home/brave-otter-k3m9q2xa".into(),
 			agent_id: "fixture".into(),
 			agent_version: "1.0.0".into(),
@@ -101,7 +101,7 @@ async fn an_operation_wait_wakes_for_input_or_completion_unless_paused(
 #[case::task_finished(false, Some(2), Some(2))]
 #[case::no_change(false, None, Some(300))]
 #[tokio::test]
-async fn workspace_wait_selects_input_or_a_coalesced_task_event(
+async fn thread_wait_selects_input_or_a_coalesced_task_event(
 	now: DateTime<Utc>,
 	repository: Repository,
 	#[case] input: bool,
@@ -111,7 +111,7 @@ async fn workspace_wait_selects_input_or_a_coalesced_task_event(
 	let mut row = raw(now);
 	row.metadata.phase = RunPhase::Waiting;
 	row.pending = aidash_domain::run_state::encode(
-		&RunState::Waiting(Box::new(WaitingState::Workspace {
+		&RunState::Waiting(Box::new(WaitingState::TaskWait {
 			wake_at: now + chrono::Duration::minutes(5),
 			cursor: 4,
 			resume: aidash_domain::ResumeState::ToolCall(Box::default()),
@@ -120,7 +120,7 @@ async fn workspace_wait_selects_input_or_a_coalesced_task_event(
 	)
 	.unwrap();
 	repository.0.input.store(input, Ordering::Release);
-	*repository.0.workspace_event.lock().unwrap() =
+	*repository.0.thread_event.lock().unwrap() =
 		event_in.map(|seconds| now + chrono::Duration::seconds(seconds));
 	let mut scope = Scope {
 		state: repository.0.clone(),
@@ -137,7 +137,7 @@ async fn workspace_wait_selects_input_or_a_coalesced_task_event(
 
 #[rstest]
 #[tokio::test]
-async fn a_workspace_wait_on_a_remote_home_is_polled_without_waiting_for_the_ceiling(
+async fn a_thread_wait_on_a_remote_home_is_polled_without_waiting_for_the_ceiling(
 	now: DateTime<Utc>,
 	repository: Repository,
 ) {
@@ -145,7 +145,7 @@ async fn a_workspace_wait_on_a_remote_home_is_polled_without_waiting_for_the_cei
 	row.metadata.phase = RunPhase::Waiting;
 	row.metadata.home_node = "aidash://other/brave-otter-k3m9q2xa".into();
 	row.pending = aidash_domain::run_state::encode(
-		&RunState::Waiting(Box::new(WaitingState::Workspace {
+		&RunState::Waiting(Box::new(WaitingState::TaskWait {
 			wake_at: now + chrono::Duration::hours(1),
 			cursor: 0,
 			resume: aidash_domain::ResumeState::Thinking(Default::default()),
@@ -161,7 +161,7 @@ async fn a_workspace_wait_on_a_remote_home_is_polled_without_waiting_for_the_cei
 		due(&mut scope, &row, now, repository.node_id())
 			.await
 			.unwrap(),
-		Some(now + chrono::Duration::seconds(15))
+		Some(now + chrono::Duration::seconds(2))
 	);
 }
 
@@ -187,7 +187,7 @@ async fn home_owned_human_waits_poll_without_querying_local_requests(
 		state: repository.0.clone(),
 		committed: false,
 	};
-	let polling = now + chrono::Duration::seconds(1);
+	let polling = now + chrono::Duration::seconds(2);
 	assert_eq!(
 		due(&mut scope, &row, now, repository.node_id())
 			.await
@@ -224,6 +224,51 @@ async fn home_owned_human_waits_poll_without_querying_local_requests(
 			.unwrap()
 			.iter()
 			.any(|event| event == "answered")
+	);
+}
+
+/// An outbound read of a Run executing for another Home waits on the Home's person. Nothing here
+/// decides it, so the Run wakes to ask the Home again at the polling cadence instead of at once,
+/// which re-ran the call in a loop; a pending local approval still waits until it expires and a
+/// decided one is due at once.
+#[rstest]
+#[case::awaiting_home("awaiting_home", Some(2))]
+#[case::pending_here("pending", Some(600))]
+#[case::approved("approved", Some(0))]
+#[case::denied("denied", Some(0))]
+#[tokio::test]
+async fn an_approval_awaiting_the_home_is_polled_not_rerun_at_once(
+	now: DateTime<Utc>,
+	repository: Repository,
+	#[case] state: &str,
+	#[case] seconds: Option<i64>,
+) {
+	let mut row = raw(now);
+	row.metadata.phase = RunPhase::Waiting;
+	row.metadata.updated_at = now;
+	row.pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::Approval {
+			approval: ApprovalRef::Capability {
+				approval_id: Uuid::from_u128(9),
+			},
+			resume: Box::default(),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	*repository.0.approval.lock().unwrap() = Some(Approval {
+		state: state.into(),
+		expires_at: Some(now + chrono::Duration::seconds(600)),
+	});
+	let mut scope = Scope {
+		state: repository.0.clone(),
+		committed: false,
+	};
+	assert_eq!(
+		due(&mut scope, &row, now, repository.node_id())
+			.await
+			.unwrap(),
+		seconds.map(|seconds| now + chrono::Duration::seconds(seconds))
 	);
 }
 
@@ -337,7 +382,7 @@ struct State {
 	/// Whether the Run accepted input after the sequence asked about.
 	input: AtomicBool,
 	operation_done: AtomicBool,
-	workspace_event: Mutex<Option<DateTime<Utc>>>,
+	thread_event: Mutex<Option<DateTime<Utc>>>,
 	dependencies: AtomicBool,
 	claimable: AtomicBool,
 	repairable: AtomicBool,
@@ -346,6 +391,12 @@ struct State {
 	/// What the worker leasing through this fake advertises; tests swap it to roll a fleet.
 	capabilities: Mutex<&'static [PersistedCapability]>,
 	deferred: Mutex<Vec<Option<DateTime<Utc>>>>,
+	/// Whether this process reached the database again within a lease period.
+	holds_recoveries: AtomicBool,
+	/// The owning Tenant's Lease Recovery limit; `None` keeps the default.
+	lease_recovery_limit: Mutex<Option<u32>>,
+	/// The capability approval record a Run waits on, when one exists.
+	approval: Mutex<Option<Approval>>,
 }
 impl State {
 	fn record(&self, event: impl Into<String>) {
@@ -378,7 +429,7 @@ fn repository(now: DateTime<Utc>) -> Repository {
 		answered: AtomicBool::new(false),
 		input: AtomicBool::new(false),
 		operation_done: AtomicBool::new(false),
-		workspace_event: Mutex::new(None),
+		thread_event: Mutex::new(None),
 		dependencies: AtomicBool::new(false),
 		claimable: AtomicBool::new(true),
 		repairable: AtomicBool::new(true),
@@ -386,6 +437,9 @@ fn repository(now: DateTime<Utc>) -> Repository {
 		quarantine_error: AtomicBool::new(false),
 		capabilities: Mutex::new(PersistedCapability::supported()),
 		deferred: Mutex::new(vec![]),
+		holds_recoveries: AtomicBool::new(false),
+		lease_recovery_limit: Mutex::new(None),
+		approval: Mutex::new(None),
 	}))
 }
 struct Scope {
@@ -403,6 +457,17 @@ impl Drop for Scope {
 impl SchedulingScope for Scope {
 	fn capabilities(&self) -> &[PersistedCapability] {
 		*self.state.capabilities.lock().unwrap()
+	}
+	fn holds_recoveries(&self) -> bool {
+		self.state.holds_recoveries.load(Ordering::Acquire)
+	}
+	async fn lease_recovery_limit(&mut self, _run: Uuid) -> Result<u32> {
+		Ok(self
+			.state
+			.lease_recovery_limit
+			.lock()
+			.unwrap()
+			.unwrap_or(LEASE_RECOVERY_LIMIT))
 	}
 	async fn now(&mut self) -> Result<DateTime<Utc>> {
 		self.state.record("now");
@@ -439,12 +504,21 @@ impl SchedulingScope for Scope {
 	async fn operation_finished(&mut self, _: Uuid, _: Uuid) -> Result<bool> {
 		Ok(self.state.operation_done.load(Ordering::Acquire))
 	}
-	async fn workspace_event_after(&mut self, _: Uuid, _: i64) -> Result<Option<DateTime<Utc>>> {
-		Ok(*self.state.workspace_event.lock().unwrap())
+	async fn thread_event_after(&mut self, _: Uuid, _: i64) -> Result<Option<DateTime<Utc>>> {
+		Ok(*self.state.thread_event.lock().unwrap())
 	}
 	async fn approval(&mut self, _: Uuid) -> Result<Option<Approval>> {
 		self.state.record("approval");
-		Ok(None)
+		Ok(self
+			.state
+			.approval
+			.lock()
+			.unwrap()
+			.as_ref()
+			.map(|approval| Approval {
+				state: approval.state.clone(),
+				expires_at: approval.expires_at,
+			}))
 	}
 	async fn dependencies_ready(&mut self, _: Uuid) -> Result<bool> {
 		self.state.record("dependencies");
@@ -614,11 +688,26 @@ impl ActivationRepository for Repository {
 	async fn reconcile(&self) -> Result<u64> {
 		Ok(0)
 	}
-	async fn publish_batch(&self, _: Uuid) -> Result<Vec<Obligation>> {
-		self.0.record("publish_batch");
+	async fn publish_batch(
+		&self,
+		_: Uuid,
+		position: Option<StreamPosition>,
+	) -> Result<Vec<Obligation>> {
+		self.0.record(format!(
+			"publish_batch:{}",
+			position.map_or(-1, |p| p.first_sequence as i64)
+		));
 		Ok(self.0.publications.lock().unwrap().clone())
 	}
-	async fn published(&self, row: &Obligation, _: Uuid) -> Result<()> {
+	async fn published(
+		&self,
+		row: &Obligation,
+		_: Uuid,
+		sequence: u64,
+		stream: Option<DateTime<Utc>>,
+	) -> Result<()> {
+		assert_eq!(sequence, 100 + row.publication_epoch as u64);
+		assert_eq!(stream, Some(stream_created()));
 		self.0
 			.record(format!("published:{}", row.publication_epoch));
 		Ok(())
@@ -1016,14 +1105,23 @@ impl ActivationTransport for Transport {
 	fn connected(&self) -> bool {
 		true
 	}
-	async fn publish(&self, _: &Envelope, epoch: i64) -> Result<bool> {
+	async fn publish(&self, _: &Envelope, epoch: i64) -> Result<Publish> {
 		assert!(self.state.suspended.load(Ordering::Acquire));
 		assert_eq!(self.state.visibility.load(Ordering::Acquire), 1);
 		let active = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
 		self.peak.fetch_max(active, Ordering::AcqRel);
 		let _send = SendGuard(&self.in_flight);
 		tokio::time::sleep(Duration::from_millis(1)).await;
-		Ok(!self.backpressure || epoch != 1)
+		Ok(if self.backpressure && epoch == 1 {
+			Publish::Backpressured
+		} else {
+			Publish::Stored {
+				sequence: 100 + epoch as u64,
+			}
+		})
+	}
+	async fn status(&self) -> Result<StreamStatus> {
+		Err(crate::Error::Invalid("unexpected status".into()))
 	}
 	async fn fetch(&self) -> Result<Option<Box<dyn ActivationDelivery>>> {
 		Err(crate::Error::Invalid("unexpected pull".into()))
@@ -1048,7 +1146,13 @@ async fn backpressure_retains_unaccepted_rows_and_sends_at_most_eight(repository
 		backpressure: true,
 	};
 	// Act
-	let result = publish(&repository, &transport).await.unwrap();
+	let position = StreamPosition {
+		created: stream_created(),
+		first_sequence: 7,
+	};
+	let result = publish(&repository, &transport, Some(position))
+		.await
+		.unwrap();
 	// Assert
 	assert!(matches!(result, Publication::Backpressured));
 	assert_eq!(transport.peak.load(Ordering::Acquire), 8);
@@ -1061,14 +1165,20 @@ async fn backpressure_retains_unaccepted_rows_and_sends_at_most_eight(repository
 		19
 	);
 	assert!(!events.iter().any(|e| e == "published:1"));
+	assert!(events.iter().any(|e| e == "publish_batch:7"));
 	assert_eq!(repository.0.visibility.load(Ordering::Acquire), 0);
+}
+
+/// The creation time the publication tests report for the activation stream.
+fn stream_created() -> DateTime<Utc> {
+	DateTime::from_timestamp(1_800_000_000, 0).unwrap()
 }
 
 #[rstest]
 #[case::first(0, false)]
 #[case::waited_behind_isolation(1, false)]
-#[case::third(3, false)]
-#[case::fourth(4, true)]
+#[case::fifth(5, false)]
+#[case::sixth(6, true)]
 #[tokio::test]
 async fn consecutive_lease_recoveries_are_bounded(
 	repository: Repository,
@@ -1099,7 +1209,7 @@ async fn consecutive_lease_recoveries_are_bounded(
 	if fails {
 		assert!(claimed.is_none());
 		assert!(events.iter().any(|event| event == "repair_lease"));
-		assert!(events.iter().any(|event| event == "crash_loop:3:The worker process stopped 3 times in a row while running this step, so Aidash stopped retrying it."));
+		assert!(events.iter().any(|event| event == "crash_loop:5:This step was taken over from its worker 5 times in a row because the worker stopped, stalled or was cut off from the database, so Aidash stopped retrying it."));
 		assert!(!events.iter().any(|event| event == "lease"));
 	} else {
 		// Only the first recovery is charged at claim; an Isolated Step charges
@@ -1107,6 +1217,46 @@ async fn consecutive_lease_recoveries_are_bounded(
 		assert_eq!(claimed.unwrap().recovery.lease_recoveries, count.max(1));
 		assert!(events.iter().any(|event| event == "lease"));
 	}
+}
+
+/// A Tenant may set its own limit from 1 to 20 (#1009).
+#[rstest]
+#[case::within_the_limit(2, false)]
+#[case::above_the_limit(3, true)]
+#[tokio::test]
+async fn a_tenant_sets_its_own_lease_recovery_limit(
+	repository: Repository,
+	now: DateTime<Utc>,
+	#[case] count: u32,
+	#[case] fails: bool,
+) {
+	*repository.0.lease_recovery_limit.lock().unwrap() = Some(2);
+	let mut row = raw(now);
+	row.metadata.lease_owner = Some(Uuid::new_v4());
+	row.metadata.lease_until = Some(now);
+	row.pending["recovery"]["lease_recoveries"] = serde_json::json!(count);
+	*repository.0.run.lock().unwrap() = Some(row);
+	let mut scope = Scope {
+		state: repository.0.clone(),
+		committed: false,
+	};
+	let claimed = lease(
+		&mut scope,
+		Uuid::new_v4(),
+		30,
+		None,
+		repository.node_id(),
+		&mut None,
+	)
+	.await
+	.unwrap();
+	let events = repository.0.events.lock().unwrap();
+	assert_eq!(claimed.is_none(), fails);
+	assert_eq!(
+		events.iter().any(|event| event
+			.starts_with("crash_loop:2:This step was taken over from its worker 2 times in a row")),
+		fails
+	);
 }
 
 #[rstest]
@@ -1133,4 +1283,98 @@ async fn cancelled_run_bypasses_crash_loop_bound(repository: Repository, now: Da
 	.unwrap()
 	.unwrap();
 	assert_eq!(claimed.control, RunControl::Cancelled);
+}
+
+/// Right after a database outage, a Run whose expired lease still names an owner
+/// is left for that owner to renew; Runs with no owner and cancelled Runs are
+/// claimed as before, and once the hold ends the Run is recovered (#786).
+#[rstest]
+#[case::owned_during_hold(true, RunControl::Active, true, false)]
+#[case::ownerless_during_hold(false, RunControl::Active, true, true)]
+#[case::cancelled_during_hold(true, RunControl::Cancelled, true, true)]
+#[case::owned_after_hold(true, RunControl::Active, false, true)]
+#[tokio::test]
+async fn an_expired_lease_is_left_to_its_owner_after_an_outage(
+	repository: Repository,
+	now: DateTime<Utc>,
+	#[case] owned: bool,
+	#[case] control: RunControl,
+	#[case] holds: bool,
+	#[case] claims: bool,
+) {
+	// Arrange
+	let mut row = raw(now);
+	if owned {
+		row.metadata.lease_owner = Some(Uuid::new_v4());
+		row.metadata.lease_until = Some(now - chrono::Duration::seconds(5));
+	}
+	row.metadata.control = control;
+	*repository.0.run.lock().unwrap() = Some(row);
+	repository
+		.0
+		.holds_recoveries
+		.store(holds, Ordering::Release);
+	let mut scope = Scope {
+		state: repository.0.clone(),
+		committed: false,
+	};
+	// Act
+	let claimed = lease(
+		&mut scope,
+		Uuid::new_v4(),
+		30,
+		None,
+		repository.node_id(),
+		&mut None,
+	)
+	.await
+	.unwrap();
+	// Assert
+	assert_eq!(claimed.is_some(), claims);
+	let events = repository.0.events.lock().unwrap();
+	assert_eq!(events.iter().any(|event| event == "lease"), claims);
+	if owned && control == RunControl::Active && claims {
+		assert_eq!(claimed.unwrap().recovery.lease_recoveries, 1);
+	}
+}
+
+/// A notification for a Run left to its owner comes back after one lease period
+/// instead of being renotified at once, which would spin for the whole hold.
+#[rstest]
+#[tokio::test]
+async fn a_notification_for_a_held_run_comes_back_after_the_hold(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	// Arrange
+	let mut row = raw(now);
+	row.metadata.lease_owner = Some(Uuid::new_v4());
+	row.metadata.lease_until = Some(now - chrono::Duration::seconds(5));
+	*repository.0.run.lock().unwrap() = Some(row);
+	repository.0.holds_recoveries.store(true, Ordering::Release);
+	let envelope = repository
+		.0
+		.obligation
+		.lock()
+		.unwrap()
+		.as_ref()
+		.unwrap()
+		.envelope(repository.node_id());
+	// Act
+	let result = claim(&repository, &envelope).await.unwrap();
+	// Assert
+	assert!(matches!(result, Handoff::Recorded));
+	assert!(
+		!repository
+			.0
+			.events
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|e| e == "lease")
+	);
+	assert_eq!(
+		*repository.0.deferred.lock().unwrap(),
+		vec![Some(now + chrono::Duration::seconds(30))]
+	);
 }

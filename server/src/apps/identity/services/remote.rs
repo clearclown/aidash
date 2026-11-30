@@ -16,6 +16,8 @@ use serde_json::json;
 
 use uuid::Uuid;
 
+use crate::apps::identity::services::remote_renewal as renewal;
+
 // A receiver may describe only the requested Agent's exact direct dependencies.
 // Never use peer-provided node IDs or arbitrary resource lists as authority.
 
@@ -40,19 +42,30 @@ pub(crate) async fn description_lease(
 	.map(|(scope, description)| (scope.into_access(), description))
 	.map_err(Into::into)
 }
+/// The Home's lease for one request of a delivery from a Run executing for another Home (ADR
+/// 0139): the live grant's own authority, rechecked exactly as a Home command rechecks it, with
+/// the command lock so deliveries and commands of one grant do not interleave.
+pub(crate) async fn delivery_lease(
+	f: &Federation,
+	node: &str,
+	id: Uuid,
+) -> Result<(Access, Description)> {
+	let (mut access, description) = description_lease_mode(f, node, id, true).await?;
+	access.worker();
+	access.read_grant = Some(id);
+	Ok((access, description))
+}
 async fn description_lease_mode(
 	f: &Federation,
 	node: &str,
 	id: Uuid,
 	command: bool,
-	revision_race: &mut bool,
 ) -> Result<(Access, Description)> {
 	aidash_application::authorization::source::grants::description_mode(
 		&crate::bootstrap::peer_home_execution_repository(f),
 		node,
 		id,
 		command,
-		revision_race,
 	)
 	.await
 	.map(|(scope, description)| (scope.into_access(), description))
@@ -63,14 +76,14 @@ async fn description_lease_mode(
 /// for each remote retrieval. Read after the live-grant checks above, and only
 /// when the grant carries Home semantic access.
 ///
-/// The digest covers every live entry of the Workspace, as it does for a local
+/// The digest covers every live entry of the Thread, as it does for a local
 /// Run, so it also moves when an entry the executor may not retrieve changes.
-/// The receiver learns only that the Workspace corpus changed, never content.
+/// The receiver learns only that the Thread corpus changed, never content.
 async fn corpus_digest(store: &Store, description: &Description) -> Result<Option<String>> {
 	if description.semantic.disabled() {
 		return Ok(None);
 	}
-	// Home reads its own Workspace, in the Tenant that issued the grant.
+	// Home reads its own Thread, in the Tenant that issued the grant.
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&description.source_tenant)?;
 	crate::semantic::services::memory_context::remote_corpus_digest(
 		store.pool.in_scope(&scope),
@@ -142,7 +155,7 @@ impl RemoteGrants {
 		.await
 		.map_err(Into::into)
 	}
-	/// The pinned Description, plus the Workspace's current corpus digest.
+	/// The pinned Description, plus the Thread's current corpus digest.
 	pub(crate) async fn describe(
 		&self,
 		admitted: Admitted,
@@ -152,6 +165,15 @@ impl RemoteGrants {
 		let (access, description) =
 			description_lease(&f, &admitted.sender.to_string(), input.grant_id).await?;
 		let description = access.finish(Ok(description)).await?;
+		// The chain was just re-evaluated, so a grant near its hour is renewed
+		// while its Run lives (ADR 0109); never fails the description.
+		renewal::after_use(
+			&f,
+			&description.source_tenant,
+			&admitted.sender.to_string(),
+			description.grant_id,
+		)
+		.await;
 		let corpus_digest = corpus_digest(&f.store, &description).await?;
 		Ok(Described {
 			description,
@@ -160,22 +182,24 @@ impl RemoteGrants {
 	}
 	pub(crate) async fn verify(&self, admitted: Admitted, input: VerifyInput) -> Result<bool> {
 		let f = self.runtime.clone();
-		let (access, _) =
-			description_lease(&f, &admitted.sender.to_string(), input.grant_id).await?;
-		access.finish(Ok(true)).await
+		let node = admitted.sender.to_string();
+		let (access, description) = description_lease(&f, &node, input.grant_id).await?;
+		let verified = access.finish(Ok(true)).await?;
+		renewal::after_use(&f, &description.source_tenant, &node, description.grant_id).await;
+		Ok(verified)
 	}
 	pub(crate) async fn snapshot(
 		&self,
 		admitted: Admitted,
 		input: VerifyInput,
-	) -> Result<crate::domain::WorkspaceSnapshot> {
+	) -> Result<crate::domain::ThreadSnapshot> {
 		let f = self.runtime.clone();
 		let (mut access, description) =
 			description_lease(&f, &admitted.sender.to_string(), input.grant_id).await?;
 		let result = aidash_application::authorization::source::snapshot::read(
 			&mut crate::bootstrap::source_snapshot_scope(&mut access),
 			description.grant_id,
-			description.task.workspace_id,
+			description.task.thread_id,
 		)
 		.await
 		.map_err(Into::into);

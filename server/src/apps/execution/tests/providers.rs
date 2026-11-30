@@ -35,21 +35,22 @@ fn config(
 		reasoning_effort: None,
 		context_window: 128000,
 		max_output_tokens: Some(65536),
+		provider_max_output_tokens: None,
 		modalities: vec!["text".into()],
 		media_routes: vec![],
 		cost: json!({}),
-		projection_versions: vec![],
 		cache_mode: None,
 		request_estimator: None,
 		provider_route: None,
 		estimate_diagnostics: None,
+		reasoning_passback: None,
 	}
 }
 
 #[rstest::rstest]
 fn model_configuration_uses_the_catalog_limit_and_preserves_legacy_records() {
 	let selected: ModelConfig = serde_json::from_value(json!({
-		"provider":"openrouter", "model_id":"google/gemini-3.8-flash",
+		"provider":"openai_compatible", "model_id":"google/gemini-3.8-flash",
 		"endpoint":"https://openrouter.ai/api/v1", "context_window":1048576, "max_output_tokens":65536,
 		"modalities":["text"], "cost":{}
 	}))
@@ -57,7 +58,7 @@ fn model_configuration_uses_the_catalog_limit_and_preserves_legacy_records() {
 	assert_eq!(selected.output_token_limit(), 65536);
 
 	let legacy: ModelConfig = serde_json::from_value(json!({
-		"provider":"openrouter", "model_id":"vendor/legacy",
+		"provider":"openai_compatible", "model_id":"vendor/legacy",
 		"endpoint":"https://openrouter.ai/api/v1", "context_window":128000, "modalities":["text"], "cost":{}
 	}))
 	.unwrap();
@@ -69,7 +70,7 @@ fn local_model_registration_requires_a_valid_catalog_output_limit() {
 	let mut entry: Entry = serde_json::from_value(json!({
 		"id":"router-model","version":"1.0.0","kind":"model",
 		"name":{"en":"Router model"},"description":{"en":"Test model"},
-		"config":config("openrouter","https://openrouter.ai/api/v1".into())
+		"config":config("openai_compatible","https://openrouter.ai/api/v1".into())
 	}))
 	.unwrap();
 	validate(&entry).unwrap();
@@ -86,11 +87,11 @@ fn local_model_registration_requires_a_valid_catalog_output_limit() {
 }
 
 #[rstest::rstest]
-fn registry_accepts_openrouter_and_rejects_unknown_providers(http_client: Client) {
+fn registry_accepts_keyless_models_and_rejects_unknown_providers(http_client: Client) {
 	let mut entry: Entry = serde_json::from_value(json!({
 		"id":"router-model","version":"1.0.0","kind":"model",
 		"name":{"en":"Router model"},"description":{"en":"Test model"},
-		"config":config("openrouter","https://openrouter.ai/api/v1".into())
+		"config":config("openai_compatible","https://openrouter.ai/api/v1".into())
 	}))
 	.unwrap();
 	validate(&entry).unwrap();
@@ -194,7 +195,10 @@ async fn openrouter_enforces_zdr_and_preserves_reasoning_tools_and_usage(
 			assert_eq!(request["stream_options"], json!({"include_usage": true}));
 			assert_eq!(request["provider"]["zdr"], true);
 			assert_eq!(request["provider"]["require_parameters"], true);
-			if let Some(effort) = effort {
+			// OpenRouter disables reasoning with `enabled: false`, not effort "none".
+			if matches!(effort, Some(aidash_server::registry::ReasoningEffort::None)) {
+				assert_eq!(request["reasoning"], json!({"enabled": false}));
+			} else if let Some(effort) = effort {
 				assert_eq!(request["reasoning"]["effort"], json!(effort));
 			} else {
 				assert!(request.get("reasoning").is_none());
@@ -221,17 +225,17 @@ async fn openrouter_sends_cache_control_only_to_opted_in_explicit_routes(
 ) {
 	use aidash_domain::{
 		model::CacheMode,
-		projection::ProjectionVersion,
-		provider::{ModelContext, OrderedContext},
+		projection::native::{self, NativeContext},
+		provider::ModelContext,
 	};
 	let mut fixture = completion_server.await;
 	let endpoint = format!("{}/api/v1/", fixture.server.url);
-	let ordered = |cache_breakpoints| ModelRequest {
+	let request_for_step = |cache_breakpoints| ModelRequest {
 		provider_tools: vec![],
 		instructions: "Follow the task".into(),
-		context: ModelContext::Ordered(OrderedContext {
-			stable: r#"{"task":"Read notes","history":[{"n":1},{"n":2}]}"#.into(),
-			volatile: r#"{"agent_state":{"step":3}}"#.into(),
+		context: ModelContext::Native(NativeContext {
+			volatile: r#"{"semantic_memory":{"value":"fixture"}}"#.into(),
+			..native::native_context(&Default::default(), &json!({"task":"Read notes"}))
 		}),
 		tools: vec![],
 		max_output_tokens: 1024,
@@ -247,10 +251,12 @@ async fn openrouter_sends_cache_control_only_to_opted_in_explicit_routes(
 	let mut explicit = config("openrouter", endpoint.clone());
 	explicit.model_id = "anthropic/claude-fixture".into();
 	explicit.cache_mode = Some(CacheMode::Explicit);
-	explicit.projection_versions = vec![ProjectionVersion::Legacy, ProjectionVersion::Ordered];
 	let model = fixture_provider(http_client.clone(), explicit).unwrap();
 
-	model.infer(ordered(true), &NoProgress).await.unwrap();
+	model
+		.infer(request_for_step(true), &NoProgress)
+		.await
+		.unwrap();
 	let request = fixture.received.recv().await.unwrap();
 	let ephemeral = json!({"type":"ephemeral"});
 	assert_eq!(
@@ -263,18 +269,26 @@ async fn openrouter_sends_cache_control_only_to_opted_in_explicit_routes(
 		.iter()
 		.map(|part| part.get("cache_control").is_some())
 		.collect::<Vec<_>>();
-	assert_eq!(marked, [true, false]);
+	assert_eq!(marked, [true]);
+	assert!(!request["messages"][2].to_string().contains("cache_control"));
 	assert_eq!(request["provider"]["zdr"], true);
 
-	model.infer(ordered(false), &NoProgress).await.unwrap();
+	model
+		.infer(request_for_step(false), &NoProgress)
+		.await
+		.unwrap();
 	let request = fixture.received.recv().await.unwrap();
 	assert!(!request.to_string().contains("cache_control"));
 
 	let mut automatic = config("openrouter", endpoint);
 	automatic.cache_mode = Some(CacheMode::Automatic);
-	automatic.projection_versions = vec![ProjectionVersion::Legacy, ProjectionVersion::Ordered];
 	let model = fixture_provider(http_client, automatic).unwrap();
-	assert!(model.infer(ordered(true), &NoProgress).await.is_err());
+	assert!(
+		model
+			.infer(request_for_step(true), &NoProgress)
+			.await
+			.is_err()
+	);
 	assert!(
 		fixture.received.try_recv().is_err(),
 		"nothing reaches the route"

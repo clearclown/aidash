@@ -33,6 +33,7 @@ pub enum Effect<'a> {
 		revision: i64,
 		next: TaskStatus,
 		through: Option<i64>,
+		reason: Option<&'static str>,
 	},
 	Artifact {
 		artifact: &'a ArtifactInput,
@@ -51,6 +52,13 @@ pub enum Effect<'a> {
 	Delegate {
 		child: Uuid,
 		agent: &'a EntityRef,
+	},
+	/// A `task_assign` forwarded to the Home: the Home's Generation policy decides, and the
+	/// assignee is only an Agent of the Home's own Node.
+	Assign {
+		child: Uuid,
+		policy: &'a str,
+		reason: &'a str,
 	},
 	Message {
 		content: &'a str,
@@ -109,18 +117,33 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource;
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()>;
-	async fn workspace(&mut self, id: Uuid) -> Result<Resource>;
+	async fn thread(&mut self, id: Uuid) -> Result<Resource>;
 	async fn artifact_creation_resource(&mut self, task: Uuid, owner: &str) -> Result<Resource>;
-	async fn snapshot(&mut self, workspace: Uuid) -> Result<Value>;
-	async fn observation(&mut self, workspace: Uuid, offset: usize, limit: usize) -> Result<Value>;
-	async fn record(&mut self, workspace: Uuid, kind: &str, id: Uuid) -> Result<Value>;
-	async fn children(&mut self, workspace: Uuid, parent: Uuid) -> Result<Value>;
+	async fn snapshot(&mut self, thread: Uuid) -> Result<Value>;
+	/// `exclude_run` leaves that Run's own events out of the view (#942).
+	async fn observation(
+		&mut self,
+		thread: Uuid,
+		offset: usize,
+		limit: usize,
+		exclude_run: Option<Uuid>,
+	) -> Result<Value>;
+	async fn record(&mut self, thread: Uuid, kind: &str, id: Uuid) -> Result<Value>;
+	async fn children(&mut self, thread: Uuid, parent: Uuid) -> Result<Value>;
+	/// The Agents the Node of `thread` finds for the grant's chain, as the
+	/// cards a model sees (#654): a Remote Grant Run discovers through its
+	/// Home, which is where every Task it hands on is granted from.
+	async fn discover(
+		&mut self,
+		thread: Uuid,
+		search: &aidash_domain::registry::Search,
+	) -> Result<aidash_domain::federation::DiscoveryCards>;
 	async fn created_by_grant(&mut self, grant: Uuid, child: Uuid) -> Result<bool>;
 	async fn apply(&mut self, context: WriteContext<'_>, effect: Effect<'_>) -> Result<Applied>;
 	async fn record_output(
 		&mut self,
 		grant: Uuid,
-		workspace: Uuid,
+		thread: Uuid,
 		kind: &str,
 		id: Uuid,
 	) -> Result<()>;
@@ -132,7 +155,7 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 	) -> Result<aidash_domain::HumanRequest>;
 	async fn history(
 		&mut self,
-		workspace: Uuid,
+		thread: Uuid,
 		task: Uuid,
 		node: &str,
 		offset: usize,
@@ -146,4 +169,32 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 		result: &Value,
 	) -> Result<()>;
 	async fn live(&mut self, grant: Uuid) -> Result<bool>;
+	/// A Thread search on the Home, text only. The Home authorizes `semantic.search` and
+	/// `semantic.disclose` for the delegation chain. (ADR 0139)
+	async fn thread_search(&mut self, _thread: Uuid, _input: &Value) -> Result<Value> {
+		Err(crate::Error::Forbidden)
+	}
+	/// A memory recall or reflection served from the grant's saved Home bindings: the
+	/// published Thread bank and the Agent's participant bank. The banks come from the
+	/// grant, never from the request. (ADR 0126, 0139)
+	async fn memory_recall(
+		&mut self,
+		_grant: Uuid,
+		_admission: Uuid,
+		_key: &str,
+		_query: &aidash_domain::memory::RecallQuery,
+		_reflect: bool,
+	) -> Result<Value> {
+		Err(crate::Error::Forbidden)
+	}
+	/// A memory write. It goes to the Agent's participant bank only. (ADR 0126, 0139)
+	async fn memory_mutate(
+		&mut self,
+		_grant: Uuid,
+		_admission: Uuid,
+		_key: &str,
+		_changes: &[aidash_domain::memory::Change],
+	) -> Result<Value> {
+		Err(crate::Error::Forbidden)
+	}
 }

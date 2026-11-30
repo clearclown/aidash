@@ -18,6 +18,13 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct State {
 	mark_activated_fails: bool,
+	task_read_unreachable: bool,
+	grant_revoked: bool,
+	grant_expired: bool,
+	/// The Home Task's status when it is not the fixture's Running.
+	task_status: Option<TaskStatus>,
+	/// The Home binding recorded no activation.
+	unactivated: bool,
 	calls: Vec<String>,
 	scopes: usize,
 	rpcs: usize,
@@ -34,6 +41,8 @@ struct State {
 	semantic: bool,
 	delay_status: bool,
 	delay_recheck: bool,
+	close_error: bool,
+	delay_close: bool,
 	created: Option<(NewTask, String, String)>,
 	cancelled: Option<(i64, String, Vec<String>)>,
 	/// The Home's remote semantic operation holds a scheduled retry.
@@ -45,6 +54,7 @@ struct State {
 	grant_root: Option<&'static str>,
 	/// The Home events written for a declined call.
 	declined: Vec<Value>,
+	requests: Vec<(String, Value)>,
 }
 #[derive(Clone, Default)]
 struct Repository {
@@ -75,7 +85,7 @@ fn principal() -> ExecutionPrincipal {
 fn task() -> Task {
 	Task {
 		id: Uuid::from_u128(2),
-		workspace_id: Uuid::from_u128(3),
+		thread_id: Uuid::from_u128(3),
 		title: "old intent".into(),
 		description: "invalid producer context".into(),
 		status: TaskStatus::Running,
@@ -84,6 +94,7 @@ fn task() -> Task {
 		created_by: "requester".into(),
 		dependencies: vec![Uuid::from_u128(90)],
 		parent_id: Some(Uuid::from_u128(91)),
+		started_by_duty: None,
 		revision: 7,
 		created_at: Utc.timestamp_opt(1, 0).unwrap(),
 	}
@@ -92,18 +103,19 @@ fn grant(required: bool) -> Grant {
 	let binding: Binding = if required {
 		serde_json::from_value(json!({"mode":"required_home","home_lineage":[],"execution_lineage":[],"version":1,"index_revision":1,"index_digest":"index","embedding":{"node_id":"aidash://home","entry":{"id":"embedding","version":"1"},"digest":"digest","configuration_digest":"config"}})).unwrap()
 	} else {
-		Binding::Disabled { summarizer: None }
+		Binding::Disabled {}
 	};
 	Grant {
 		id: Uuid::from_u128(4),
 		task_id: task().id,
 		task_revision: 7,
-		workspace_id: task().workspace_id,
+		thread_id: task().thread_id,
 		node_id: "aidash://receiver".into(),
 		tenant: "tenant".into(),
 		credential_id: principal().credential_id,
 		root_subject: "requester".into(),
-		subject_chain: vec!["requester".into()],
+		// The receiver's executor, which holds the fixture's Task (#1013).
+		subject_chain: vec!["requester".into(), "agent".into()],
 		inspection: json!({"node_id":"aidash://receiver","authority_digest":"authority","agent":crate::test_support::agent("agent"),"definitions":[],"binding_snapshot":crate::test_support::snapshot("aidash://receiver","agent")}),
 		expires_at: Utc.timestamp_opt(3600, 0).unwrap(),
 		revoked: false,
@@ -112,6 +124,7 @@ fn grant(required: bool) -> Grant {
 }
 fn description() -> Description {
 	Description {
+		authorization_details: Vec::new(),
 		grant_id: Uuid::from_u128(4),
 		source_node: "aidash://home/airy-hawk-2lu4as22".into(),
 		target_node: "aidash://receiver".into(),
@@ -120,7 +133,7 @@ fn description() -> Description {
 		task: task(),
 		inspection: serde_json::from_value::<Inspection>(grant(false).inspection).unwrap(),
 		expires_at: grant(false).expires_at,
-		semantic: Binding::Disabled { summarizer: None },
+		semantic: Binding::Disabled {},
 	}
 }
 fn activation() -> Value {
@@ -187,11 +200,18 @@ impl HomeRepository for Repository {
 			state.rpcs += 1;
 			state.max_rpcs = state.max_rpcs.max(state.rpcs);
 			state.calls.push(format!("rpc:{path}"));
-			state.delay_status
+			state.requests.push((path.to_owned(), input.clone()));
+			if state.delay_status {
+				std::time::Duration::from_secs(3)
+			} else if state.delay_close && input["grant_id"] == json!(Uuid::from_u128(5)) {
+				std::time::Duration::from_millis(1500)
+			} else {
+				std::time::Duration::ZERO
+			}
 		};
 		let _guard = RpcGuard(self.clone());
-		if path.ends_with("/status") && delay {
-			tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+		if path.ends_with("/status") && !delay.is_zero() {
+			tokio::time::sleep(delay).await;
 		}
 		let value = {
 			let mut state = self.state.lock().unwrap();
@@ -247,6 +267,20 @@ impl HomeScope for Scope {
 		self.repository.call("human_requests");
 		Ok(self.repository.state.lock().unwrap().human_requests.clone())
 	}
+	async fn close_human_requests(&mut self, _: Uuid, _: Uuid) -> Result<()> {
+		self.repository.call("close_human_requests");
+		let (delay, fail) = {
+			let state = self.repository.state.lock().unwrap();
+			(state.delay_close, state.close_error)
+		};
+		if delay {
+			tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+		}
+		if fail {
+			return Err(Error::External("journal unavailable".into()));
+		}
+		Ok(())
+	}
 	async fn answer_human(
 		&mut self,
 		_: Uuid,
@@ -254,6 +288,7 @@ impl HomeScope for Scope {
 		_: Uuid,
 		_: Value,
 	) -> Result<aidash_domain::HumanRequest> {
+		self.repository.call("answer_human");
 		Err(Error::Forbidden)
 	}
 
@@ -270,20 +305,34 @@ impl HomeScope for Scope {
 	}
 	async fn task_read(&mut self, _: Uuid) -> Result<Task> {
 		self.repository.call("task.read");
+		if self.repository.state.lock().unwrap().task_read_unreachable {
+			return Err(Error::NodeUnreachable {
+				node: "aidash://other".into(),
+				after_effect: false,
+			});
+		}
 		if self.repository.state.lock().unwrap().denied == Some("task.read") {
 			return Err(Error::Forbidden);
 		}
-		Ok(task())
+		let mut read = task();
+		if let Some(status) = self.repository.state.lock().unwrap().task_status {
+			read.status = status;
+		}
+		Ok(read)
 	}
-	async fn control_task(&mut self, _: Uuid) -> Result<Option<Task>> {
-		self.repository.call("task.control_projection");
+	async fn control_task(&mut self, _: Uuid, lock: bool) -> Result<Option<Task>> {
+		self.repository.call(if lock {
+			"task.control_lock"
+		} else {
+			"task.control_projection"
+		});
 		Ok(Some(task()))
 	}
 	async fn task_resource(&mut self, task: &Task) -> Result<Resource> {
 		Ok(self.resource("task", task.id, json!({})))
 	}
-	async fn workspace(&mut self, id: Uuid) -> Result<Resource> {
-		Ok(self.resource("workspace", id, json!({})))
+	async fn thread(&mut self, id: Uuid) -> Result<Resource> {
+		Ok(self.resource("thread", id, json!({})))
 	}
 	async fn require(&mut self, _: &Resource, action: &str) -> Result<()> {
 		self.repository.call(action);
@@ -297,6 +346,12 @@ impl HomeScope for Scope {
 		self.repository.call("grant.by_task");
 		let state = self.repository.state.lock().unwrap();
 		let mut found = grant(state.semantic);
+		found.revoked = state.grant_revoked;
+		found.expires_at = if state.grant_expired {
+			Utc::now() - chrono::Duration::hours(1)
+		} else {
+			Utc::now() + chrono::Duration::hours(1)
+		};
 		if let Some(root) = state.grant_root {
 			found.root_subject = root.into();
 		}
@@ -314,14 +369,16 @@ impl HomeScope for Scope {
 	async fn requester_grant(&mut self, _: Uuid, _: Uuid) -> Result<Option<Grant>> {
 		Ok(Some(grant(self.repository.state.lock().unwrap().semantic)))
 	}
-	async fn binding(&mut self, _: Uuid) -> Result<Option<HomeBinding>> {
+	async fn binding(&mut self, grant: Uuid) -> Result<Option<HomeBinding>> {
 		let changed = self.repository.state.lock().unwrap().binding_changed;
+		let unactivated = self.repository.state.lock().unwrap().unactivated;
 		Ok(Some(HomeBinding {
-			grant_id: Uuid::from_u128(4),
+			grant_id: grant,
 			admission_id: Uuid::from_u128(5),
 			task_id: task().id,
 			task_revision: 7,
 			initial_task: if changed { json!({}) } else { json!(task()) },
+			activated: !unactivated,
 		}))
 	}
 	async fn grants(&mut self, _: Uuid) -> Result<Vec<Grant>> {
@@ -333,6 +390,9 @@ impl HomeScope for Scope {
 				g
 			})
 			.collect())
+	}
+	async fn holder_grants(&mut self, _: Uuid) -> Result<Vec<Grant>> {
+		Ok(vec![])
 	}
 	async fn delegation_grants(&mut self, _: &Task, _: &str) -> Result<Vec<Grant>> {
 		Ok(vec![grant(false)])
@@ -497,8 +557,13 @@ async fn cancellation_fences_delivered_messages_and_task_revision_after_receiver
 	let calls = repository.calls();
 	let rpc = calls.iter().position(|c| c.ends_with("/control")).unwrap();
 	let revoke = calls.iter().position(|c| c == "revoke").unwrap();
+	let task_lock = calls.iter().position(|c| c == "task.control_lock").unwrap();
+	let close = calls
+		.iter()
+		.position(|c| c == "close_human_requests")
+		.unwrap();
 	let cancel = calls.iter().position(|c| c == "cancel_task").unwrap();
-	assert!(rpc < revoke && revoke < cancel);
+	assert!(rpc < revoke && revoke < task_lock && task_lock < close && close < cancel);
 	let state = repository.state.lock().unwrap();
 	assert_eq!(
 		state.cancelled,
@@ -590,12 +655,12 @@ async fn an_ask_after_admission_stays_an_authority_pause_for_the_tool(#[case] as
 	// Arrange: a person on the target Node can lift an ask, so ADR 0109 keeps it a pause.
 	let repository = Repository::default();
 	repository.state.lock().unwrap().rpc_error =
-		Some((ACTIVATE, Error::RemoteExecutionRefused(ask)));
+		Some((ACTIVATE, Error::RemoteExecutionRefused(ask.clone())));
 	// Act
 	let result = activate_as(&repository, task().id, Uuid::from_u128(4), true).await;
 	// Assert
 	assert!(
-		matches!(&result, Err(Error::RemoteExecutionRefused(reason)) if *reason == ask),
+		matches!(&result, Err(Error::RemoteExecutionRefused(reason)) if reason == &ask),
 		"{result:?}"
 	);
 }
@@ -825,7 +890,7 @@ async fn slow_peer_status_preserves_home_owned_human_continuations() {
 	let request = aidash_domain::HumanRequest {
 		id: Uuid::from_u128(8),
 		run_id: Uuid::from_u128(5),
-		workspace_id: task().workspace_id,
+		thread_id: task().thread_id,
 		kind: "APPROVAL_REQUIRED".into(),
 		prompt: "Approve the saved effect".into(),
 		response: None,
@@ -873,6 +938,52 @@ async fn authority_recheck_uses_the_same_status_deadline() {
 	assert_eq!(statuses[0].semantic.reason, Some(Failure::Unavailable));
 	assert_eq!(repository.state.lock().unwrap().scopes, 0);
 }
+#[rstest]
+#[case::wrong_admission(true, false, false)]
+#[case::journal_error(false, true, false)]
+#[case::journal_timeout(false, false, true)]
+#[tokio::test(start_paused = true)]
+async fn ended_grant_cleanup_failure_is_isolated(
+	#[case] wrong_admission: bool,
+	#[case] close_error: bool,
+	#[case] delay_close: bool,
+) {
+	let repository = Repository::default();
+	{
+		let mut state = repository.state.lock().unwrap();
+		state.grants = 2;
+		state.close_error = close_error;
+		state.delay_close = delay_close;
+		let mut ended = activation();
+		ended["grant_id"] = json!(Uuid::from_u128(5));
+		ended["phase"] = json!(RemoteExecutionPhase::Failed);
+		if wrong_admission {
+			ended["admission_id"] = json!(Uuid::from_u128(6));
+			ended["run_id"] = ended["admission_id"].clone();
+		}
+		state.replies = vec![activation(), ended];
+	}
+
+	let statuses = list(&repository, task().id).await.unwrap();
+
+	assert_eq!(statuses.len(), 2);
+	assert!(!statuses[0].unavailable);
+	assert_eq!(
+		statuses[0].execution.as_ref().unwrap().phase,
+		RemoteExecutionPhase::Ready,
+	);
+	assert!(statuses[1].unavailable);
+	assert!(statuses[1].execution.is_none());
+	if wrong_admission {
+		assert!(
+			!repository
+				.calls()
+				.iter()
+				.any(|call| call == "close_human_requests")
+		);
+	}
+}
+
 /// A cancelled or finished remote Run keeps its semantic cause visible but
 /// offers no recovery action, matching the local management view.
 #[rstest]
@@ -985,14 +1096,24 @@ fn declined_reply() -> Value {
 	json!({"activation":activation(),"tool":"task_delegate","kind":"policy"})
 }
 #[rstest]
+#[case::single_call(false)]
+#[case::rest_of_run(true)]
 #[tokio::test]
-async fn the_requester_declines_under_what_resuming_needs_and_the_home_names_them() {
+async fn the_requester_declines_under_what_resuming_needs_and_the_home_names_them(
+	#[case] rest_of_run: bool,
+) {
 	let repository = Repository::default();
 	repository.state.lock().unwrap().semantic = true;
 	repository.state.lock().unwrap().replies = vec![declined_reply()];
-	decline_call(&repository, task().id, Uuid::from_u128(4), "run:7:0")
-		.await
-		.unwrap();
+	decline_call(
+		&repository,
+		task().id,
+		Uuid::from_u128(4),
+		"run:7:0",
+		rest_of_run,
+	)
+	.await
+	.unwrap();
 	let calls = repository.calls();
 	// The same checks as resuming: the requester's `task.delegate`, then `run.control`.
 	assert!(calls.contains(&"task.delegate".into()));
@@ -1012,6 +1133,17 @@ async fn the_requester_declines_under_what_resuming_needs_and_the_home_names_the
 		1
 	);
 	let state = repository.state.lock().unwrap();
+	let request = &state
+		.requests
+		.iter()
+		.find(|(path, _)| path.ends_with("/declined-calls"))
+		.unwrap()
+		.1;
+	assert_eq!(
+		request.get("rest_of_run"),
+		rest_of_run.then_some(&json!(true)),
+		"{request}"
+	);
 	let event = &state.declined[0];
 	assert_eq!(event["by"], "requester");
 	assert_eq!(event["tool"], "task_delegate");
@@ -1028,7 +1160,7 @@ async fn someone_else_declines_under_run_decline_call_alone() {
 		state.grant_root = Some("other");
 		state.replies = vec![declined_reply()];
 	}
-	decline_call(&repository, task().id, Uuid::from_u128(4), "run:7:0")
+	decline_call(&repository, task().id, Uuid::from_u128(4), "run:7:0", false)
 		.await
 		.unwrap();
 	let calls = repository.calls();
@@ -1037,6 +1169,67 @@ async fn someone_else_declines_under_run_decline_call_alone() {
 	assert!(!calls.contains(&"task.delegate".into()));
 	assert!(!calls.contains(&"run.control".into()));
 	assert!(calls.contains(&"task.read".into()));
+}
+#[rstest]
+#[tokio::test]
+async fn a_tool_ask_is_declined_by_a_list_holder_without_the_runs_own_rights() {
+	let repository = Repository::default();
+	{
+		let mut state = repository.state.lock().unwrap();
+		// Neither the requester nor a holder of `run.decline_call`: only the caller's list
+		// permission, checked before this function, stands for the right.
+		state.grant_root = Some("other");
+		state.replies = vec![declined_reply()];
+	}
+	decline_tool_ask(
+		&repository,
+		task().id,
+		Uuid::from_u128(4),
+		"run:7:0",
+		"file_read",
+	)
+	.await
+	.unwrap();
+	let calls = repository.calls();
+	for held in ["run.decline_call", "run.control", "task.delegate"] {
+		assert!(!calls.contains(&held.into()), "{held}: {calls:?}");
+	}
+	assert!(calls.iter().any(|c| c.ends_with("/declined-calls")));
+	let state = repository.state.lock().unwrap();
+	assert_eq!(state.declined[0]["call"], "run:7:0");
+	assert_eq!(state.declined[0]["tool_ask"], true);
+}
+#[rstest]
+#[tokio::test]
+async fn an_answer_that_allows_the_tool_resumes_the_remote_run_without_the_runs_own_rights() {
+	let repository = Repository::default();
+	{
+		let mut state = repository.state.lock().unwrap();
+		state.grant_root = Some("other");
+		state.replies = vec![activation()];
+	}
+	resume_after_tool_answer(
+		&repository,
+		task().id,
+		Uuid::from_u128(4),
+		&aidash_domain::federation::execution::admission::ToolAskTarget {
+			call: "run:7:0".into(),
+			key: "file_read".into(),
+		},
+	)
+	.await
+	.unwrap();
+	let calls = repository.calls();
+	assert!(calls.iter().any(|c| c.ends_with("/control")), "{calls:?}");
+	assert!(!calls.contains(&"run.control".into()));
+	let state = repository.state.lock().unwrap();
+	let request = &state
+		.requests
+		.iter()
+		.find(|(path, _)| path.ends_with("/control"))
+		.unwrap()
+		.1;
+	assert_eq!(request["action"], "resume");
 }
 #[rstest]
 #[case::requester_without_run_control(None, "run.control")]
@@ -1053,7 +1246,7 @@ async fn nobody_declines_without_the_right_for_their_relation(
 		state.grant_root = root;
 		state.denied = Some(denied);
 	}
-	let result = decline_call(&repository, task().id, Uuid::from_u128(4), "run:7:0").await;
+	let result = decline_call(&repository, task().id, Uuid::from_u128(4), "run:7:0", false).await;
 	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
 	assert!(!repository.calls().iter().any(|c| c.starts_with("rpc:")));
 }
@@ -1078,4 +1271,83 @@ async fn a_list_shows_the_paused_call_only_to_someone_who_may_decline_it() {
 			.and_then(|e| e.declinable_call.as_ref());
 		assert_eq!(call.is_some(), shown, "{denied:?}");
 	}
+}
+
+#[tokio::test]
+async fn requester_list_survives_unreachable_holder_task_read() {
+	let repository = Repository::default();
+	repository.state.lock().unwrap().task_read_unreachable = true;
+	let statuses = list(&repository, task().id).await.unwrap();
+	assert_eq!(statuses.len(), 1);
+	assert!(statuses[0].requester);
+}
+
+#[tokio::test]
+async fn holder_authority_rechecks_grant_liveness() {
+	let repository = Repository::default();
+	repository.state.lock().unwrap().grant_root = Some("other");
+	assert!(
+		holder_may_decline(&repository, task().id, Uuid::from_u128(4))
+			.await
+			.unwrap()
+	);
+	repository.state.lock().unwrap().grant_revoked = true;
+	assert!(
+		!holder_may_decline(&repository, task().id, Uuid::from_u128(4))
+			.await
+			.unwrap()
+	);
+	repository.state.lock().unwrap().grant_revoked = false;
+	repository.state.lock().unwrap().grant_expired = true;
+	// Past its lifetime a started grant still lives while its Task is open,
+	// however long the remote Run sleeps (#1013).
+	assert!(
+		holder_may_decline(&repository, task().id, Uuid::from_u128(4))
+			.await
+			.unwrap()
+	);
+	// It ends with the Task.
+	repository.state.lock().unwrap().task_status = Some(TaskStatus::Completed);
+	assert!(
+		!holder_may_decline(&repository, task().id, Uuid::from_u128(4))
+			.await
+			.unwrap()
+	);
+	// A running Task never stands in for an activation the binding did not record.
+	repository.state.lock().unwrap().task_status = None;
+	repository.state.lock().unwrap().unactivated = true;
+	assert!(
+		!holder_may_decline(&repository, task().id, Uuid::from_u128(4))
+			.await
+			.unwrap()
+	);
+}
+
+#[tokio::test]
+async fn a_person_answers_a_sleeping_remote_run_after_its_grants_lifetime() {
+	// The fixture's grant expired long ago; its Task is still running, asleep
+	// on this question, so the answer reaches the Run's question (#1013).
+	let repository = Repository::default();
+	let _ = answer_human(
+		&repository,
+		task().id,
+		Uuid::from_u128(4),
+		Uuid::from_u128(6),
+		json!({"answer":"yes"}),
+	)
+	.await;
+	assert!(repository.calls().contains(&"answer_human".to_owned()));
+	// Once the Task has ended the grant has too, and the question is not open.
+	let repository = Repository::default();
+	repository.state.lock().unwrap().task_status = Some(TaskStatus::Cancelled);
+	let result = answer_human(
+		&repository,
+		task().id,
+		Uuid::from_u128(4),
+		Uuid::from_u128(6),
+		json!({"answer":"yes"}),
+	)
+	.await;
+	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(!repository.calls().contains(&"answer_human".to_owned()));
 }

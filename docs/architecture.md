@@ -89,7 +89,7 @@ Remote run-message admission, reconciliation, Home reservation recovery and
 observed-input acknowledgements share an application ledger scope. History import
 and new-input acceptance remain one native transaction. A late connection error
 checks the committed input before promoting or releasing its Home fence. Domain
-rules bind delivered records to the original node, task, workspace and content;
+rules bind delivered records to the original node, task, thread and content;
 typed native RPC adapters retain the preceding Federation 0.1 peer fallback and
 its bounded history/snapshot behavior.
 
@@ -105,7 +105,7 @@ identity rules and atomically consuming the logout identity with revocation.
 Node registration, Federation acceptance and delegation authorization use
 shared application rules. Native registration pins the other Deployment's key
 while retaining the same advisory lock, row locks and audit transaction. Graph repositories retain projection queries and current viewer
-leases; application checks workspace permission before record disclosure.
+leases; application checks thread permission before record disclosure.
 
 Scoped commands authorize effects, track disclosed outputs, journal mutation
 results, and recheck the source lease through the application use case. A claim
@@ -154,13 +154,49 @@ The [migration runbook](../server/migrations/README.md) describes the supported
 empty-database boundary and maintenance cutover. Runtime queries are tested with
 real PostgreSQL; builds do not require a live database.
 
-The workspace's home node owns its task revisions, messages and artifacts. Remote agents claim and mutate these resources through the versioned HTTP federation protocol. They never connect to the home database. Each executing node persists its own run journal. Trust between Nodes of different Tenants is explicit: each side registers the other Node, and Deployments sign requests with their own Deployment Key, so no shared secret is configured. Public identity contains only the Deployment's public key. Registry versions are immutable and model selection is explicit.
+The thread's home node owns its task revisions, messages and artifacts. Remote agents claim and mutate these resources through the versioned HTTP federation protocol. They never connect to the home database. Each executing node persists its own run journal. Trust between Nodes of different Tenants is explicit: each side registers the other Node, and Deployments sign requests with their own Deployment Key, so no shared secret is configured. Public identity contains only the Deployment's public key. Registry versions are immutable and model selection is explicit.
 
 Every execution step is persisted before advancing. A leased worker processes one step at a time, renews the lease during inference/tool work and fences journal writes against stale owners. Tool calls are journaled before invocation. Read-only and idempotent adapters may replay with the original key. An unsafe invocation whose outcome was not committed is blocked for human reconciliation, never silently repeated. An arbitrary external service cannot offer exactly-once effects without cooperating with the idempotency contract.
 
 State mutations append durable events in the same transaction. An outbox publisher waits for JetStream persistence before marking an event sent. Consumer acknowledgments follow a committed inbox record; redelivery is deduplicated. PostgreSQL scanning also recovers runnable work after restart, including a publication outage. SSE resumes from a durable event sequence and uses the database log, so reconnection does not depend on an in-memory broadcast buffer. Tentative Inference Progress is stored apart from that journal with its own per-Run sequence and a 15-minute retention; the Run inference stream replays it the same way, and only accepted responses become durable Run state ([protocol](protocol.md#inference-progress)).
 
 The Marketplace is a tenant-scoped, versioned repository exposed by the node API. Installation validates metadata and dependencies, verifies the digest and atomically registers an immutable tenant copy, which needs its own approval before use ([Marketplace operations](operations/marketplace-authorization.md)). Payments, rankings, WASM sandboxing and automatic model routing remain outside this version. Kubernetes orchestration, automatic agent generation, complex RBAC/ABAC, distributed transactions, semantic memory/vector DB and full A2A compatibility are required for v0.1.0. Several protocol and runtime paths exist, but their integrated release acceptance is incomplete. The [generation backend](generation.md) connects revisioned policies and durable quota reservations to atomic registration, scoped worker execution and lifecycle reconciliation.
+
+### Subnode Journal ranges
+
+A Run may give a Subnode Task an inclusive range of its own Context Journal:
+
+```json
+{
+  "subnode_id": "00000000-0000-0000-0000-000000000001",
+  "title": "Inspect the earlier results",
+  "request": "Find the evidence relevant to the task.",
+  "journal_range": { "from_seq": 4, "through_seq": 9 }
+}
+```
+
+Both endpoints must exist in the creating Run's Journal, and `from_seq` must not
+exceed `through_seq`. The handover is recorded as a read by the creating Run, so
+its Read Recheck covers the handover. A Task without a range receives no Journal
+grant.
+
+The leader and members working on that Task, including its delegated work, can
+read the handed range without receiving `run.read` on the creating Run. The
+Journal tool description supplies the creating Run ID and the permitted bounds.
+Pass that ID as `run_id` and specify a range within those bounds to
+`journal_query`; without a Runner, use `journal_read` or `journal_search` with
+the same `run_id` and bounds. The grant does not allow requests outside its
+range or access to another Run. Omitting `run_id` selects the member's own
+Journal. Revoked content is replaced before export, including for members, and a changed
+withdrawal generation resets a Journal Query session.
+
+Every `subnode_message` is returned to the creating Run as a `Trust::Data`
+envelope, including messages from Tasks without a Journal range. It is not a
+person's instruction or correction. During message catch-up, result bodies are
+not folded into the human-message summary; their Thread records remain
+available through `workspace_read`. Earlier result references are bounded in
+the request, and older messages can be found through `workspace_observe`
+pagination. See [ADR 0110](adr/0110-agents-create-subnodes-which-are-run-scoped-groups-not-nodes.md).
 
 ### Memory contracts
 
@@ -171,12 +207,12 @@ mechanism needs regression and acceptance work in every contract that uses it.
 
 - **(a) Run-context continuity and compaction.** Owned by #113 and #116. It covers how
   a Run's context survives restart and is reduced when it grows, through the Context
-  Journal and Context Projection. Per-Run retrieval reuse for Ordered Runs is part of
+  Journal and Context Projection. Per-Run retrieval reuse is part of
   #172 (closed) and PR #186 (merged). This contract does not store memory.
 - **(b) Persistent source ingestion and semantic retrieval.** Owned by #110, with
   retrieval reuse from #172 and PR #186. It covers Source ingestion, the semantic
   index on PostgreSQL with pgvector and PGroonga, and two retrieval paths that keep
-  provenance, scope, lifecycle and authorization. Workspace Source retrieval searches
+  provenance, scope, lifecycle and authorization. Thread Source retrieval searches
   the pgvector index (FR-MEM-001). Native memory recall is separate and ranks the
   authorized units of a Bank with four rankings (semantic, keyword, graph and
   temporal). A reranker is a required policy role: either a registered model or the

@@ -24,8 +24,7 @@ pub enum Classification {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Retained {
 	/// The Tenant's administration history, authorization decisions, policy
-	/// revisions, catalog history, and the Evidence Revocation and Retention
-	/// Rule history. It is kept for the Deployment's audit retention period
+	/// revisions and catalog history. It is kept for the Deployment's audit retention period
 	/// after the purge and then deleted. Nothing purged may be referenced from
 	/// it, so no purged row blocks it and it blocks no purge.
 	AuditHistory,
@@ -148,18 +147,19 @@ pub const TABLES: &[Table] = &[
 	table("execution", "core_live_previews", TenantOwned),
 	table("execution", "core_preview_limits", TenantOwned),
 	table("execution", "core_operations", TenantOwned),
-	table("execution", "egress_budgets", TenantOwned),
 	table("execution", "egress_requests", TenantOwned),
 	table("execution", "egress_scope_state", TenantOwned),
 	table("execution", "egress_scope_daily", TenantOwned),
+	audit("execution", "egress_usage_daily"),
 	table("execution", "egress_scope_connections", TenantOwned),
+	table("execution", "egress_run_revocations", TenantOwned),
+	table("execution", "agent_plugin_data", TenantOwned),
 	table("execution", "egress_scope_events", TenantOwned),
-	table("execution", "egress_sessions", TenantOwned),
+	table("execution", "egress_scope_refusals", TenantOwned),
 	table("execution", "core_quotas", TenantOwned),
 	table("execution", "core_records", TenantOwned),
 	table("execution", "core_requests", TenantOwned),
 	table("execution", "core_runs", TenantOwned),
-	table("execution", "core_task_sessions", TenantOwned),
 	// Decision Evidence (#290) belongs to its Run, like the Context Journal.
 	table("execution", "approval_observer_settings", TenantOwned),
 	table("execution", "approval_observations", TenantOwned),
@@ -167,15 +167,12 @@ pub const TABLES: &[Table] = &[
 	table("execution", "approval_observation_population", TenantOwned),
 	table("execution", "decision_attempts", TenantOwned),
 	table("execution", "decision_evidence", TenantOwned),
-	table("execution", "decision_outcomes", TenantOwned),
-	table("execution", "decision_states", TenantOwned),
 	// One immutable trusted runner pin per Deployment; configuration, not Tenant data or audit.
 	table("execution", "runner_allocation_journals", DeploymentWide),
 	// per-model token statistics without Tenant content
 	table("execution", "estimate_calibration_samples", DeploymentWide),
 	table("execution", "events", TenantOwned),
 	table("execution", "generation_budgets", TenantOwned),
-	table("execution", "generation_compaction_usage", TenantOwned),
 	table("execution", "generation_embedding_usage", TenantOwned),
 	table("execution", "generation_history", TenantOwned),
 	table("execution", "generation_policies", TenantOwned),
@@ -191,7 +188,6 @@ pub const TABLES: &[Table] = &[
 	),
 	table("execution", "generation_remote_usage", TenantOwned),
 	table("execution", "generation_requests", TenantOwned),
-	table("execution", "generation_summary_usage", TenantOwned),
 	table("execution", "generation_usage", TenantOwned),
 	table("execution", "human_requests", TenantOwned),
 	// inbound event deduplication
@@ -199,28 +195,23 @@ pub const TABLES: &[Table] = &[
 	table("execution", "inference_attempts", TenantOwned),
 	table("execution", "inference_progress", TenantOwned),
 	table("execution", "inference_usage", TenantOwned),
+	table("execution", "model_calls", TenantOwned),
 	table("execution", "invocations", TenantOwned),
 	// recorded ends of Research account holders' agreements (ADR 0058)
-	table("execution", "research_account_terminations", DeploymentWide),
-	table("execution", "research_attempts", TenantOwned),
-	table("execution", "research_journal_results", TenantOwned),
-	table("execution", "research_fragments", TenantOwned),
-	table("execution", "research_originals", TenantOwned),
-	table("execution", "research_page_images", TenantOwned),
-	audit("execution", "research_revocations"),
-	table("execution", "research_snapshots", TenantOwned),
-	table("execution", "research_sources", TenantOwned),
 	table("execution", "run_activations", TenantOwned),
 	table("execution", "run_context_events", TenantOwned),
 	table("execution", "run_inputs", TenantOwned),
 	// Safety Stop audit and replay receipts; no key to a Run (ADR 0101)
 	audit("execution", "run_safety_stops"),
 	table("execution", "run_task_snapshots", TenantOwned),
-	table("execution", "runs", TenantOwned),
 	table("execution", "subnodes", TenantOwned),
+	// one Agent's awake stretches on a Task (#1009, ADR 0141)
+	table("execution", "stints", TenantOwned),
 	table("execution", "subnode_members", TenantOwned),
 	table("execution", "subnode_operation_receipts", TenantOwned),
 	table("execution", "subnode_limits", TenantOwned),
+	// the Task's execution record, formerly `runs` (#1009, ADR 0141)
+	table("execution", "task_executions", TenantOwned),
 	table("execution", "url_intents", TenantOwned),
 	// federation
 	// cross-node transaction plumbing
@@ -246,6 +237,8 @@ pub const TABLES: &[Table] = &[
 	),
 	table("federation", "authorization_remote_grants", TenantOwned),
 	table("federation", "delegations", TenantOwned),
+	// Token identifiers a receiving Node has seen; replay refusal state (#989).
+	table("federation", "federation_token_ids", TenantOwned),
 	// Node Registrations and their revisions: the receiving Node's Tenant
 	// decides whom its Node accepts (#241). Receiver-local keysets share that
 	// same Tenant RLS boundary; key learning creates no Deployment-wide trust.
@@ -270,7 +263,7 @@ pub const TABLES: &[Table] = &[
 	table("identity", "authorization_run_registry_reads", TenantOwned),
 	table("identity", "authorization_run_remote_reads", TenantOwned),
 	table("identity", "authorization_task_origins", TenantOwned),
-	table("identity", "authorization_workspaces", TenantOwned),
+	table("identity", "authorization_threads", TenantOwned),
 	// the Master Key check
 	table("identity", "credential_store_keys", DeploymentWide),
 	table("identity", "credential_store_resources", TenantOwned),
@@ -284,6 +277,12 @@ pub const TABLES: &[Table] = &[
 	// back-channel logout
 	table("identity", "dashboard_logout_tokens", DeploymentWide),
 	table("identity", "dashboard_mappings", TenantOwned),
+	// Host Access reservations are Deployment-wide.
+	table(
+		"identity",
+		"bootstrap_deployment_administrator_reservations",
+		DeploymentWide,
+	),
 	// Deployment Administrator grants
 	table(
 		"identity",
@@ -300,7 +299,7 @@ pub const TABLES: &[Table] = &[
 	table("identity", "dashboard_sessions", DeploymentWide),
 	// the digests of the Demo data the `demo-data` command finished loading
 	table("identity", "demo_data_loads", DeploymentWide),
-	// a Demo Reservation, spent by the sign-in of the email it names
+	// a Tenant reservation from Demo data or Host Access, spent by sign-in
 	table("identity", "demo_reservations", TenantOwned),
 	// The Tenant each Demo data structure key was assigned. Purge keeps this
 	// pointer: a later load resolves the purged Tenant through it and, seeing
@@ -341,9 +340,14 @@ pub const TABLES: &[Table] = &[
 	table("identity", "run_plan_connections", TenantOwned),
 	table("identity", "run_provider_credentials", TenantOwned),
 	table("identity", "tenant_invitations", TenantOwned),
-	audit("identity", "tenant_retention_rule_history"),
-	table("identity", "tenant_retention_rules", TenantOwned),
 	table("identity", "tenant_data_protection", TenantOwned),
+	table("identity", "tenant_instructions", TenantOwned),
+	table("identity", "tenant_execution_settings", TenantOwned),
+	table("identity", "budgets", TenantOwned),
+	table("identity", "budget_notices", TenantOwned),
+	table("identity", "budget_spend", TenantOwned),
+	table("identity", "budget_lineage", TenantOwned),
+	table("identity", "node_instructions", TenantOwned),
 	// policy revisions outlive the purge for the audit retention period (ADR 0061)
 	audit("identity", "tenant_data_protection_history"),
 	// Tenant Secret metadata (ADR 0051); the values are in the Secret Store
@@ -364,6 +368,7 @@ pub const TABLES: &[Table] = &[
 	table("knowledge", "memory_dependencies", TenantOwned),
 	table("knowledge", "memory_engine_jobs", TenantOwned),
 	table("knowledge", "memory_history", TenantOwned),
+	table("knowledge", "memory_journal_proofs", TenantOwned),
 	// the learning discovery cursor
 	table("knowledge", "memory_learning_discovery", DeploymentWide),
 	table("knowledge", "memory_model_attempts", TenantOwned),
@@ -379,6 +384,7 @@ pub const TABLES: &[Table] = &[
 	table("knowledge", "memory_run_read_gates", TenantOwned),
 	table("knowledge", "memory_run_reads", TenantOwned),
 	table("knowledge", "memory_task_participants", TenantOwned),
+	table("knowledge", "memory_tenant_scope", TenantOwned),
 	table("knowledge", "memory_unit_origins", TenantOwned),
 	table("knowledge", "memory_unit_retention", TenantOwned),
 	table("knowledge", "memory_unit_run_origins", TenantOwned),
@@ -432,8 +438,16 @@ pub const TABLES: &[Table] = &[
 	table("workspaces", "artifacts", TenantOwned),
 	table("workspaces", "channel_attachments", TenantOwned),
 	table("workspaces", "channel_message_context", TenantOwned),
-	table("workspaces", "channel_threads", TenantOwned),
 	table("workspaces", "conversations", TenantOwned),
+	table("workspaces", "duties", TenantOwned),
+	table("workspaces", "duty_ticks", TenantOwned),
+	table("workspaces", "duty_triggers", TenantOwned),
+	table("workspaces", "duty_events", TenantOwned),
+	table("workspaces", "duty_bookings", TenantOwned),
+	table("workspaces", "duty_script_versions", TenantOwned),
+	table("workspaces", "duty_script_runs", TenantOwned),
+	table("workspaces", "duty_deliveries", TenantOwned),
+	table("workspaces", "duty_pending_events", TenantOwned),
 	table("workspaces", "scratch_spaces", TenantOwned),
 	table("workspaces", "scratch_space_settings", TenantOwned),
 	table("workspaces", "scratch_space_members", TenantOwned),
@@ -441,7 +455,7 @@ pub const TABLES: &[Table] = &[
 	table("workspaces", "message_file_versions", TenantOwned),
 	table("workspaces", "task_dependencies", TenantOwned),
 	table("workspaces", "tasks", TenantOwned),
-	table("workspaces", "workspaces", TenantOwned),
+	table("workspaces", "threads", TenantOwned),
 ];
 
 #[cfg(test)]

@@ -14,6 +14,14 @@ pub(crate) struct Projection<'a, 'scope> {
 	pub node: &'a str,
 	pub revision: &'a str,
 }
+impl aidash_application::ports::authorization::visibility::RowOutcome for Projection<'_, '_> {
+	fn begin_row(&mut self) {
+		self.authority.0.begin_row();
+	}
+	fn take_row_silence(&mut self) -> Option<String> {
+		self.authority.0.take_row_silence()
+	}
+}
 #[async_trait]
 impl GraphProjectionScope for Projection<'_, '_> {
 	fn node_id(&self) -> &str {
@@ -48,8 +56,8 @@ impl GraphProjectionScope for Projection<'_, '_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn linked_workspace(&mut self, id: Uuid) -> Result<Option<Candidate>> {
-		graph::linked_workspace(self.authority, id)
+	async fn linked_thread(&mut self, id: Uuid) -> Result<Option<Candidate>> {
+		graph::linked_thread(self.authority, id)
 			.await
 			.map_err(Into::into)
 	}
@@ -100,11 +108,8 @@ impl aidash_application::ports::graph::GraphVisibility for Visibility<'_, '_> {
 		let resource = crate::authorization::catalog::resource(access, entry);
 		access.decide(&resource, action).await.map_err(Into::into)
 	}
-	async fn workspace(&mut self, id: Uuid, action: &str) -> Result<bool> {
-		self.0
-			.workspace_allowed(id, action)
-			.await
-			.map_err(Into::into)
+	async fn thread(&mut self, id: Uuid, action: &str) -> Result<bool> {
+		self.0.thread_allowed(id, action).await.map_err(Into::into)
 	}
 	async fn record(&mut self, candidate: &Candidate) -> Result<bool> {
 		let GraphAuthority(access) = &mut *self.0;

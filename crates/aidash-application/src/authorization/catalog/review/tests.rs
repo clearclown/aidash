@@ -15,6 +15,8 @@ struct Fixture {
 	provider_missing: BTreeSet<(String, String)>,
 	slot_missing: BTreeSet<(String, String)>,
 	groups: BTreeMap<String, BTreeSet<String>>,
+	/// Other Nodes where every approved item here is still unapproved.
+	unapproved_elsewhere: Vec<String>,
 }
 fn key(id: &str, version: &str) -> (String, String) {
 	(id.into(), version.into())
@@ -40,7 +42,7 @@ fn tool(id: &str, tier: &str) -> Entry {
 		json!({
 			"registry_deployment": "aidash://test-deployment",
 			"provider": "core",
-			"operation": if tier == "builtin" {"workspace_read"} else {"workspace_write"},
+			"operation": if tier == "builtin" {"workspace_read"} else {"thread_write"},
 			"default_alias": id,
 			"tier": tier,
 		}),
@@ -59,15 +61,9 @@ fn agent(model: &str, dependencies: &[(&str, &str)]) -> Entry {
 				"target": {"registry_deployment": "aidash://test-deployment", "id": id, "version": "1.0.0"},
 				"narrow": {},
 			})).collect::<Vec<_>>(),
-			"remove_default": ["compaction"],
+			"remove_default": [],
 		}),
 	)
-}
-/// An Agent that keeps the Node's default compaction Binding.
-fn agent_with_default_compaction() -> Entry {
-	let mut agent = agent("model", &[]);
-	agent.config["remove_default"] = json!([]);
-	agent
 }
 impl Fixture {
 	fn new(entries: Vec<Entry>) -> Self {
@@ -84,6 +80,7 @@ impl Fixture {
 			provider_missing: BTreeSet::new(),
 			slot_missing: BTreeSet::new(),
 			groups: BTreeMap::new(),
+			unapproved_elsewhere: Vec::new(),
 		}
 	}
 	fn approve(&mut self, id: &str, restriction: Option<CatalogRestriction>) {
@@ -112,8 +109,33 @@ impl ApprovalReviewScope for Fixture {
 			.map(|(enabled, revision, restriction)| ApprovalSnapshot {
 				enabled: *enabled,
 				revision: *revision,
+				carry_over: false,
+				scope: aidash_domain::identity::catalog::ApprovalScope::Node,
 				restriction: restriction.clone(),
 			}))
+	}
+	async fn unapproved_nodes(&mut self, _reference: &EntityRef) -> Result<Vec<String>> {
+		Ok(self.unapproved_elsewhere.clone())
+	}
+	async fn previous_approved(&mut self, entry: &Entry) -> Result<Option<Entry>> {
+		let candidates: Vec<_> = self
+			.approvals
+			.iter()
+			.filter(|((id, _), _)| id == &entry.id)
+			.map(|((_, version), (enabled, _, _))| {
+				aidash_domain::catalog::carry_over::CarryCandidate {
+					version,
+					enabled: *enabled,
+					carry_over: true,
+				}
+			})
+			.collect();
+		let Some(version) =
+			aidash_domain::catalog::carry_over::source_version(&entry.version, &candidates)?
+		else {
+			return Ok(None);
+		};
+		Ok(self.definitions.get(&key(&entry.id, version)).cloned())
 	}
 	async fn installed(&mut self, projection: &Projection) -> Result<Option<InstalledRevision>> {
 		let Some(installed) = self.installed.get(&key(&projection.installation, "1.0.0")) else {
@@ -442,6 +464,9 @@ fn submission(review: &ApprovalReview, ids: &[&str]) -> ApprovalReviewSubmission
 					.find(|item| item.reference.id == *id)
 					.unwrap();
 				ReviewApproval {
+					expected_node_revisions: item.expected_node_revisions.clone(),
+					carry_over: Some(false),
+					scope: Some(aidash_domain::identity::catalog::ApprovalScope::Node),
 					provider_warning_acknowledged: false,
 					reference: item.reference.clone(),
 					digest: item.digest.clone().unwrap(),
@@ -452,6 +477,48 @@ fn submission(review: &ApprovalReview, ids: &[&str]) -> ApprovalReviewSubmission
 			.collect(),
 		installations: vec![],
 	}
+}
+
+#[tokio::test]
+async fn omitted_carry_options_keep_existing_values_and_default_new_approvals() {
+	let mut fixture = Fixture::new(vec![
+		agent("model", &[]),
+		entry("model", "model", json!({})),
+	]);
+	fixture.approve(
+		"model",
+		Some(CatalogRestriction {
+			subjects: ["someone-else".into()].into(),
+			groups: BTreeSet::new(),
+		}),
+	);
+	let review = review(&mut fixture, &reference("writer")).await.unwrap();
+	let mut request = submission(&review, &["model", "writer"]);
+	for item in &mut request.items {
+		item.carry_over = None;
+		item.scope = None;
+	}
+	let plan = plan(&review, &request).unwrap();
+	let existing = plan
+		.approvals
+		.iter()
+		.find(|item| item.entry.id == "model")
+		.unwrap();
+	assert!(!existing.carry_over);
+	assert_eq!(
+		existing.scope,
+		aidash_domain::identity::catalog::ApprovalScope::Node
+	);
+	let new = plan
+		.approvals
+		.iter()
+		.find(|item| item.entry.id == "writer")
+		.unwrap();
+	assert!(new.carry_over);
+	assert_eq!(
+		new.scope,
+		aidash_domain::identity::catalog::ApprovalScope::Deployment
+	);
 }
 
 #[rstest]
@@ -570,6 +637,10 @@ async fn an_installation_plan_uses_the_review_node_and_restriction() {
 	let review = review(&mut fixture, &reference("writer")).await.unwrap();
 	let mut submission = submission(&review, &[]);
 	submission.installations.push(ReviewActivation {
+		expected_node_revisions: Default::default(),
+		carry_over: Some(true),
+		scope: Some(aidash_domain::identity::catalog::ApprovalScope::Deployment),
+		provider_warning_acknowledged: false,
 		installation: "package".into(),
 		revision: 2,
 		digest: "revision-digest".into(),
@@ -632,6 +703,10 @@ async fn widening_the_active_revision_skips_activation_while_a_newer_one_is_stag
 	// Act: widen it together with an unrelated local approval of the root.
 	let mut submission = submission(&review, &["writer"]);
 	submission.installations.push(ReviewActivation {
+		expected_node_revisions: Default::default(),
+		carry_over: Some(true),
+		scope: Some(aidash_domain::identity::catalog::ApprovalScope::Deployment),
+		provider_warning_acknowledged: false,
 		installation: "package".into(),
 		revision: 1,
 		digest: "revision-digest".into(),
@@ -652,50 +727,6 @@ async fn widening_the_active_revision_skips_activation_while_a_newer_one_is_stag
 	assert_eq!(
 		Some(selection.restriction.clone()),
 		item.proposed_restriction
-	);
-}
-
-#[rstest]
-#[tokio::test]
-async fn the_review_includes_the_compaction_decider_the_node_binds_by_default() {
-	// Arrange
-	let mut fixture = Fixture::new(vec![
-		agent_with_default_compaction(),
-		entry("model", "model", json!({})),
-		crate::registry::system::compaction_decider().unwrap(),
-	]);
-	fixture.approve("writer", None);
-	fixture.approve("model", None);
-	// Act
-	let pending = review(&mut fixture, &reference("writer")).await.unwrap();
-	fixture.approve("aidash.compaction-decider", None);
-	let approved = review(&mut fixture, &reference("writer")).await.unwrap();
-	// Assert
-	let decider = pending
-		.items
-		.iter()
-		.find(|item| item.reference.id == "aidash.compaction-decider")
-		.expect("the default compaction Decider is a review item");
-	assert!(!decider.approved && !pending.ready);
-	assert!(approved.ready);
-}
-
-#[rstest]
-#[tokio::test]
-async fn the_review_omits_the_compaction_decider_when_the_default_is_removed() {
-	// Arrange
-	let mut fixture = Fixture::new(vec![
-		agent("model", &[]),
-		entry("model", "model", json!({})),
-	]);
-	// Act
-	let review = review(&mut fixture, &reference("writer")).await.unwrap();
-	// Assert
-	assert!(
-		review
-			.items
-			.iter()
-			.all(|item| item.reference.id != "aidash.compaction-decider")
 	);
 }
 
@@ -919,4 +950,77 @@ async fn consumers_reach_children_of_an_already_expanded_shared_bundle() {
 			.subjects,
 		BTreeSet::from([subject("a"), subject("b")])
 	);
+}
+
+#[tokio::test]
+async fn review_reports_changes_from_highest_lower_approved_version() {
+	let old = agent("model", &[]);
+	let mut later = old.clone();
+	later.version = "1.1.0".into();
+	let mut new = old.clone();
+	new.version = "1.2.0".into();
+	new.config["model"] = json!({"id":"other", "version":"1.0.0"});
+	let mut fixture = Fixture::new(vec![old, later, new, entry("model", "other", json!({}))]);
+	fixture
+		.approvals
+		.insert(key("writer", "1.0.0"), (true, 1, None));
+	fixture
+		.approvals
+		.insert(key("writer", "1.1.0"), (true, 1, None));
+	let review = review(
+		&mut fixture,
+		&EntityRef {
+			id: "writer".into(),
+			version: "1.2.0".into(),
+		},
+	)
+	.await
+	.unwrap();
+	let item = item(&review, "writer");
+	assert_eq!(item.previous_version.as_deref(), Some("1.1.0"));
+	assert!(
+		item.consent_changes
+			.iter()
+			.any(|change| change == "dependency"),
+		"{:?}",
+		item.consent_changes
+	);
+}
+
+#[tokio::test]
+async fn a_deployment_wide_submission_may_approve_a_dependency_missing_on_other_nodes() {
+	use aidash_domain::identity::catalog::ApprovalScope;
+	let mut fixture = Fixture::new(vec![
+		agent("model", &[]),
+		entry("model", "model", json!({})),
+	]);
+	fixture.approve("model", None);
+	fixture.unapproved_elsewhere = vec!["calm-heron-p4t7w2zb".into()];
+	let review = review(&mut fixture, &reference("writer")).await.unwrap();
+	assert_eq!(
+		item(&review, "model").unapproved_nodes,
+		["calm-heron-p4t7w2zb"]
+	);
+	assert!(item(&review, "writer").unapproved_nodes.is_empty());
+	let mut request = submission(&review, &["model", "writer"]);
+	for item in &mut request.items {
+		item.scope = Some(ApprovalScope::Deployment);
+		item.restriction = None;
+	}
+	let planned = plan(&review, &request).unwrap();
+	assert_eq!(planned.approvals.len(), 2);
+	assert!(
+		planned
+			.approvals
+			.iter()
+			.all(|approval| approval.scope == ApprovalScope::Deployment)
+	);
+	// On this Node alone the dependency has nothing left to change.
+	for item in &mut request.items {
+		item.scope = Some(ApprovalScope::Node);
+	}
+	assert!(matches!(
+		plan(&review, &request),
+		Err(Error::Invalid(message)) if message == "APPROVAL_REVIEW_NO_CHANGE"
+	));
 }

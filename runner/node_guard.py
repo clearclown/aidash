@@ -106,6 +106,27 @@ def volume(pod, name):
     return Path('/var/lib/kubelet/pods') / pod / 'volumes/kubernetes.io~empty-dir' / name
 
 
+def cell_result_path(pod, operation_id):
+    operation = str(uuid.UUID(operation_id))
+    return volume(pod, 'control-temp') / 'cells' / (operation + '.result')
+
+
+def read_cell_result(pod, operation_id):
+    with cell_result_path(pod, operation_id).open('rb') as file:
+        data = file.read((24 << 20) + 1)
+    if len(data) > 24 << 20:
+        raise ValueError('result budget')
+    return json.loads(data)
+
+
+def cell_finished(pod, operation_id):
+    try:
+        result = read_cell_result(pod, operation_id)
+    except (OSError, ValueError):
+        return False
+    return isinstance(result, dict) and result.get('status') in ('completed', 'failed')
+
+
 def open_file(root, path):
     parts = path.split('/')
     if len(path.encode()) > 1024 or not parts or any(p in ('', '.', '..') for p in parts) or '\\' in path or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in path):
@@ -450,6 +471,8 @@ def handle(request):
             if previous.get('container_id') == cid and not bound:
                 raise ValueError('terminated execution cannot be reused')
             if not previous.get('terminated'):
+                if previous.get('action') == 'cell' and previous.get('deadline') is not None and time.time() < previous['deadline']:
+                    previous.update(cell_operation_id=previous.get('operation_id'), cell_deadline_expired=False)
                 previous.update(terminated=True, deadline=None, frozen=False)
                 save(path, previous)
             handoff_cleanup(path, previous)
@@ -458,7 +481,10 @@ def handle(request):
                 raise ValueError('previous native cleanup handoff is not durable')
         if bound and previous_stopped:
             if request['action'] in ('terminate', 'status', 'cell_status'):
-                return {'termination_confirmed': True, 'status': 'stopped'}
+                result = {'termination_confirmed': True, 'status': 'stopped'}
+                if request.get('operation_id') == previous.get('cell_operation_id') and isinstance(previous.get('cell_deadline_expired'), bool):
+                    result['deadline_expired'] = previous['cell_deadline_expired']
+                return result
             if request['action'] not in ('export', 'read', 'logs'):
                 raise ValueError('sandbox terminated; reset required')
             cid, pod, state = previous['container_id'], str(uuid.UUID(previous['pod_uid'])), {'status': 'stopped'}
@@ -589,6 +615,7 @@ def handle(request):
             save(path, binding(request, state, frozen=True, deadline=time.time()+min(request.get('idle_seconds',1800),1800)))
             return {'writer_frozen': state['status']=='paused', 'termination_confirmed': state['status']=='stopped', 'container_id': cid, 'pod_uid': pod}
         if op == 'terminate':
+            stop_requested_at = time.time()
             if state['status'] in ('running', 'paused'):
                 stopped = binding(request, state)
                 kill_sandbox(state)
@@ -596,10 +623,20 @@ def handle(request):
                 stopped = dict(request, native_cleanup_root=RUNTIME, native_cleanup_namespace=NAMESPACE)
             else:
                 raise ValueError('physical writer stop unconfirmed')
+            if bound and previous.get('action') == 'cell' and previous.get('deadline') is not None:
+                was_live = state['status'] in ('running', 'paused')
+                after_deadline = stop_requested_at >= previous['deadline']
+                if was_live or not after_deadline:
+                    operation = previous['operation_id']
+                    stopped.update(cell_operation_id=operation, cell_deadline_expired=(
+                        was_live and after_deadline and not cell_finished(pod, operation)))
             stopped.update(frozen=False, terminated=True, deadline=None)
             save(path, stopped)
             handoff_cleanup(path, stopped)
-            return {'termination_confirmed': True}
+            result = {'termination_confirmed': True}
+            if request.get('operation_id') == stopped.get('cell_operation_id') and isinstance(stopped.get('cell_deadline_expired'), bool):
+                result['deadline_expired'] = stopped['cell_deadline_expired']
+            return result
         if op == 'cell':
             # Refuse admission without an independent deadline enforcer.
             with (ROOT / 'watch.lock').open('a') as watcher:
@@ -621,8 +658,6 @@ def handle(request):
             os.chown(inputs, 10000, 10000)
             target = inputs / (operation + '.input')
             cell = {'operation_id': operation, 'code': request['code'], 'digest': request['digest']}
-            if request.get('egress'):
-                cell['egress'] = request['egress']
             if target.exists():
                 if json.loads(target.read_bytes()) != cell:
                     raise ValueError('cell identity changed')
@@ -638,13 +673,10 @@ def handle(request):
         if op == 'cell_status':
             if state['status'] == 'stopped':
                 return {'status': 'stopped', 'termination_confirmed': True}
-            operation = str(uuid.UUID(request['operation_id']))
-            target = volume(pod, 'control-temp') / 'cells' / (operation + '.result')
-            if not target.exists():
+            try:
+                return read_cell_result(pod, request['operation_id'])
+            except FileNotFoundError:
                 return {'status': 'running'}
-            if target.stat().st_size > 24 << 20:
-                raise ValueError('result budget')
-            return json.loads(target.read_bytes())
         if op not in ('export', 'read', 'logs') or state['status'] not in ('paused', 'stopped'):
             raise ValueError('verified frozen writer required')
         if op == 'logs':

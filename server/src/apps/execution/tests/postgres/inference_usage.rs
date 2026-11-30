@@ -69,10 +69,11 @@ fn dispatch(token: Uuid) -> UsageDispatch {
 		response_epoch: 3,
 		model_id: "model".into(),
 		model_version: "1.0.0".into(),
-		projection_version: ProjectionVersion::Legacy.number(),
-		harness_contract: aidash_domain::harness_contract::HarnessContract::Legacy.number(),
+		projection_version: ProjectionVersion::Native.number(),
+		harness_contract: aidash_domain::harness_contract::HarnessContract::Structured4.number(),
 		upstream_model: "vendor/model".into(),
 		purpose: UsagePurpose::Main,
+		model_call: None,
 		requested_route: None,
 		shadow_estimates: vec![],
 		estimate: EstimateSnapshot::conservative(0).request_estimate(&BYTES),
@@ -129,17 +130,14 @@ async fn usage_records_complete_once_and_stale_dispatches_become_unknown(
 	let (store, url, schema) = _store_fixture.parts();
 	let registry = Registry::new(store.pool.clone(), &store.deployment).unwrap();
 	let agent = seed(&registry).await;
-	let workspace = store
-		.create_workspace(&ACME, "alice", "Usage", "Record inference usage")
-		.await
-		.unwrap();
+	let thread = store.create_thread(&ACME, "alice", "Usage").await.unwrap();
 	let task = store
-		.create_task(&ACME, workspace.id, &new_task(), "human", None)
+		.create_task(&ACME, thread.id, &new_task(), "human", None)
 		.await
 		.unwrap();
 	common::local_run(&store, &ACME, &task, &agent).await;
 	let token = Uuid::new_v4();
-	let run = store.lease_run(token, 30).await.unwrap().unwrap();
+	let run = common::lease_entered_run(&store, token).await;
 	let completed = dispatch(token);
 	let reported = ReportedUsage {
 		server_tool_use: std::collections::BTreeMap::from([("web_search_requests".into(), 2)]),
@@ -272,16 +270,13 @@ async fn usage_records_complete_once_and_stale_dispatches_become_unknown(
 async fn leased_run(store: &Store, token: Uuid) -> Run {
 	let registry = Registry::new(store.pool.clone(), &store.deployment).unwrap();
 	let agent = seed(&registry).await;
-	let workspace = store
-		.create_workspace(&ACME, "alice", "Usage", "Record inference usage")
-		.await
-		.unwrap();
+	let thread = store.create_thread(&ACME, "alice", "Usage").await.unwrap();
 	let task = store
-		.create_task(&ACME, workspace.id, &new_task(), "human", None)
+		.create_task(&ACME, thread.id, &new_task(), "human", None)
 		.await
 		.unwrap();
 	common::local_run(store, &ACME, &task, &agent).await;
-	store.lease_run(token, 30).await.unwrap().unwrap()
+	common::lease_entered_run(store, token).await
 }
 
 /// The worker's retained authority transaction keeps key-share locks on its Run
@@ -303,7 +298,7 @@ async fn dispatch_does_not_wait_for_the_workers_own_run_references(
 	sqlx::query(
 		&Query::select()
 			.column(Alias::new("id"))
-			.from(Alias::new("runs"))
+			.from(Alias::new("task_executions"))
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)))
 			.lock(LockType::KeyShare)
 			.to_string(PostgresQueryBuilder),
@@ -363,7 +358,7 @@ async fn recovering_an_expired_lease_finalizes_its_dispatched_attempts(
 	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
 	sqlx::query(
 		&Query::update()
-			.table(Alias::new("runs"))
+			.table(Alias::new("task_executions"))
 			.value_expr(
 				Alias::new("lease_until"),
 				Expr::cust("CURRENT_TIMESTAMP - INTERVAL '1 SECOND'"),
@@ -613,7 +608,7 @@ async fn complete_sample_attempts_record_anonymous_calibration_samples(
 		)
 	);
 	let samples = store
-		.calibration_samples("vendor/model", ProjectionVersion::Legacy.number())
+		.calibration_samples("vendor/model", ProjectionVersion::Native.number())
 		.await
 		.unwrap();
 	assert_eq!(
@@ -625,7 +620,7 @@ async fn complete_sample_attempts_record_anonymous_calibration_samples(
 	);
 	assert!(
 		store
-			.calibration_samples("vendor/model", ProjectionVersion::Ordered.number())
+			.calibration_samples("vendor/model", 2)
 			.await
 			.unwrap()
 			.is_empty()
@@ -691,7 +686,7 @@ async fn calibration_samples_keep_only_the_newest_window_per_key(
 
 	// Act
 	let samples = store
-		.calibration_samples("vendor/model", ProjectionVersion::Legacy.number())
+		.calibration_samples("vendor/model", ProjectionVersion::Native.number())
 		.await
 		.unwrap();
 
@@ -708,7 +703,7 @@ async fn calibration_samples_keep_only_the_newest_window_per_key(
 	);
 	assert_eq!(
 		store
-			.calibration_samples("other/model", ProjectionVersion::Legacy.number())
+			.calibration_samples("other/model", ProjectionVersion::Native.number())
 			.await
 			.unwrap()
 			.len(),
@@ -732,6 +727,18 @@ async fn summary_usage_is_independent_from_main_and_keeps_prompt_free_evidence(
 	let snapshot = EstimateSnapshot::calibrated(3, 250_000, 20);
 	let auxiliary = UsageDispatch {
 		purpose: UsagePurpose::Summary,
+		model_call: Some(
+			aidash_domain::model_call::Dispatch::new(
+				aidash_domain::model_call::Purpose::CompactionSummary,
+				&aidash_domain::provider::ModelRequest {
+					context: aidash_domain::provider::ModelContext::native_data(
+						&serde_json::json!({"history":"private summary source"}),
+					),
+					..Default::default()
+				},
+			)
+			.unwrap(),
+		),
 		requested_route: Some("fixture-route".into()),
 		shadow_estimates: vec![ShadowEstimate {
 			snapshot,
@@ -763,16 +770,39 @@ async fn summary_usage_is_independent_from_main_and_keeps_prompt_free_evidence(
 		provider_identity: Some(identity.clone()),
 		..Default::default()
 	};
-	assert!(
-		store
-			.complete_usage_record(
-				&ACME,
-				&run,
-				auxiliary.attempt,
-				&UsageOutcome::Completed(usage)
-			)
+	aidash_application::ports::execution::ExecutionStore::complete_model_call(
+		&store.for_run((*ACME).clone()),
+		&run,
+		auxiliary.attempt,
+		&UsageOutcome::Completed(usage),
+		aidash_domain::model_call::Outcome::Accepted,
+	)
+	.await
+	.unwrap();
+	let summary: (Uuid, Uuid, String, String) = sqlx::query_as(
+		"SELECT m.run_id, m.stint_id, m.purpose, m.outcome
+		 FROM context_compaction_attempts c JOIN model_calls m ON c.model_call_id = m.id
+		 JOIN inference_usage u ON u.model_call_id = m.id AND u.stint_id IS NULL
+		 WHERE c.id = $1 AND u.attempt_id = $1",
+	)
+	.bind(auxiliary.attempt)
+	.fetch_one(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let stint: Uuid =
+		sqlx::query_scalar("SELECT id FROM stints WHERE run_id = $1 AND ended_at IS NULL")
+			.bind(run.id)
+			.fetch_one(store.pool.fixture_driver())
 			.await
-			.unwrap()
+			.unwrap();
+	assert_eq!(
+		summary,
+		(
+			run.id,
+			stint,
+			"compaction_summary".into(),
+			"accepted".into()
+		)
 	);
 	let sql = Query::select()
 		.columns(
@@ -816,7 +846,7 @@ async fn summary_usage_is_independent_from_main_and_keeps_prompt_free_evidence(
 	);
 	assert!(
 		store
-			.calibration_samples("vendor/model", ProjectionVersion::Legacy.number())
+			.calibration_samples("vendor/model", ProjectionVersion::Native.number())
 			.await
 			.unwrap()
 			.is_empty()
@@ -853,7 +883,7 @@ async fn evaluation_export_keeps_usage_and_recovery_without_private_context(
 	run.context.estimate.demoted = true;
 	let context = serde_json::to_value(&run.context).unwrap();
 	let update = Query::update()
-		.table(Alias::new("runs"))
+		.table(Alias::new("task_executions"))
 		.value_expr(Alias::new("context"), Expr::value(context))
 		.and_where(Expr::col("id").eq(Expr::value(run.id)))
 		.to_string(PostgresQueryBuilder);
@@ -1030,4 +1060,299 @@ async fn summary_dispatch_proof_is_atomic_and_independent_from_compaction_outcom
 	.unwrap();
 	assert_eq!(count, 0);
 	cleanup(store, &url, &schema).await;
+}
+
+async fn ledger(store: &Store) -> (i64, i64) {
+	sqlx::query_as(
+		"SELECT COALESCE(SUM(spent_nanocredits), 0)::bigint, COALESCE(SUM(unpriced_calls), 0)::bigint FROM budget_spend WHERE tenant = 'acme'",
+	)
+	.fetch_one(store.pool.fixture_driver())
+	.await
+	.unwrap()
+}
+
+/// A model call's reported cost, or one unpriced call, reaches the Budget
+/// ledger; a Tenant Budget at its Hard Limit refuses the next dispatch with
+/// its action, and raising the limit lets it through (#1012).
+#[rstest::rstest]
+#[tokio::test]
+async fn budget_ledger_records_spend_and_a_hard_limit_refuses_dispatch(
+	#[future(awt)]
+	#[from(store)]
+	_store_fixture: StoreFixture,
+) {
+	// Arrange
+	let (store, _url, _schema) = _store_fixture.parts();
+	let token = Uuid::new_v4();
+	let run = leased_run(&store, token).await;
+	let priced = dispatch(token);
+	let reported = ReportedUsage {
+		cost: Some(ProviderCost {
+			nanocredits: 150_000,
+			upstream_nanocredits: None,
+		}),
+		..Default::default()
+	};
+	// Act: one priced call, then one whose cost no provider reported.
+	store
+		.record_usage_dispatch(&ACME, &run, token, &priced)
+		.await
+		.unwrap();
+	store
+		.complete_usage_record(
+			&ACME,
+			&run,
+			priced.attempt,
+			&UsageOutcome::Completed(reported),
+		)
+		.await
+		.unwrap();
+	let unpriced = dispatch(token);
+	store
+		.record_usage_dispatch(&ACME, &run, token, &unpriced)
+		.await
+		.unwrap();
+	store
+		.complete_usage_record(
+			&ACME,
+			&run,
+			unpriced.attempt,
+			&UsageOutcome::Completed(ReportedUsage::default()),
+		)
+		.await
+		.unwrap();
+	// Assert
+	assert_eq!(ledger(&store).await, (150_000, 1));
+
+	// Arrange: a Tenant Budget whose Hard Limit the spend has reached.
+	let budget = Uuid::now_v7();
+	sqlx::query("INSERT INTO budgets (id, tenant, scope_kind, scope_key, period, hard_limit_nanocredits, on_hard_limit, recipients, revision, created_at, created_by, updated_at) VALUES ($1, 'acme', 'tenant', '', 'monthly', 100000, 'stop', '{}', 1, now(), 'alice', now())")
+		.bind(budget)
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+	// Act / Assert: Stop, then Sleep, refuse without recording a dispatch.
+	let refused = dispatch(token);
+	let stopped = store
+		.record_usage_dispatch(&ACME, &run, token, &refused)
+		.await
+		.unwrap_err();
+	assert!(
+		matches!(
+			stopped,
+			aidash_server::Error::BudgetExhausted { stop: true, .. }
+		),
+		"{stopped:?}"
+	);
+	sqlx::query("UPDATE budgets SET on_hard_limit = 'sleep' WHERE id = $1")
+		.bind(budget)
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let sleeping = store
+		.record_usage_dispatch(&ACME, &run, token, &refused)
+		.await
+		.unwrap_err();
+	assert!(
+		matches!(
+			sleeping,
+			aidash_server::Error::BudgetExhausted { stop: false, .. }
+		),
+		"{sleeping:?}"
+	);
+	let recorded: i64 =
+		sqlx::query_scalar("SELECT count(*) FROM inference_usage WHERE attempt_id = $1")
+			.bind(refused.attempt)
+			.fetch_one(store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(recorded, 0);
+	// Act / Assert: a raised limit lets the same call through.
+	sqlx::query("UPDATE budgets SET hard_limit_nanocredits = 1000000000 WHERE id = $1")
+		.bind(budget)
+		.execute(store.pool.fixture_driver())
+		.await
+		.unwrap();
+	store
+		.record_usage_dispatch(&ACME, &run, token, &refused)
+		.await
+		.unwrap();
+}
+
+/// An attempt a newer dispatch made unknown still finishes at the provider,
+/// which bills it: its late completion is not written to the record, but the
+/// Budget ledger takes its cost (#1012).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_late_completion_of_an_abandoned_attempt_still_reaches_the_budget_ledger(
+	#[future(awt)]
+	#[from(store)]
+	_store_fixture: StoreFixture,
+) {
+	// Arrange: a dispatched attempt that the next dispatch of its purpose
+	// made unknown.
+	let (store, _url, _schema) = _store_fixture.parts();
+	let token = Uuid::new_v4();
+	let run = leased_run(&store, token).await;
+	let stale = dispatch(token);
+	store
+		.record_usage_dispatch(&ACME, &run, token, &stale)
+		.await
+		.unwrap();
+	store
+		.record_usage_dispatch(&ACME, &run, token, &dispatch(token))
+		.await
+		.unwrap();
+	assert_eq!(usage_row(&store, stale.attempt).await.0, "unknown");
+	// Act: its completion arrives after all.
+	let written = store
+		.complete_usage_record(
+			&ACME,
+			&run,
+			stale.attempt,
+			&UsageOutcome::Completed(ReportedUsage {
+				cost: Some(ProviderCost {
+					nanocredits: 70_000,
+					upstream_nanocredits: None,
+				}),
+				..Default::default()
+			}),
+		)
+		.await
+		.unwrap();
+	// Assert: the record stays unknown; the ledger has the cost.
+	assert!(!written);
+	assert_eq!(usage_row(&store, stale.attempt).await.0, "unknown");
+	assert_eq!(ledger(&store).await, (70_000, 0));
+}
+
+#[rstest::rstest]
+#[case(
+	aidash_domain::model_call::Purpose::CompactionSummary,
+	UsagePurpose::Summary
+)]
+#[case(aidash_domain::model_call::Purpose::McpSampling, UsagePurpose::Main)]
+#[tokio::test]
+async fn retried_model_calls_record_late_usage_once_under_the_original_owner(
+	#[future(awt)]
+	#[from(store)]
+	fixture: StoreFixture,
+	#[case] purpose: aidash_domain::model_call::Purpose,
+	#[case] lane: UsagePurpose,
+) {
+	use aidash_application::ports::execution::ExecutionStore;
+	use aidash_domain::model_call::{Dispatch, Outcome};
+	let (store, _, _) = fixture.parts();
+	let worker = Uuid::new_v4();
+	let run = leased_run(&store, worker).await;
+	let call = Dispatch::new(purpose, &Default::default())
+		.unwrap()
+		.with_retry_key("original-request");
+	let first = UsageDispatch {
+		model_call: Some(call.clone()),
+		purpose: lane,
+		..dispatch(worker)
+	};
+	if lane == UsagePurpose::Summary {
+		prepare_summary_usage(&store, &run, worker, &first).await;
+	}
+	store
+		.record_usage_dispatch(&ACME, &run, worker, &first)
+		.await
+		.unwrap();
+
+	// Complete the initial recovery scan while the original lease is live.
+	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
+	sqlx::query(
+		&Query::update()
+			.table(Alias::new("task_executions"))
+			.value_expr(
+				Alias::new("lease_until"),
+				Expr::value(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH),
+			)
+			.and_where(Expr::col("id").eq(Expr::value(run.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+
+	let replacement = Uuid::new_v4();
+	let recovered = common::lease_entered_run(&store, replacement).await;
+	assert_eq!(recovered.id, run.id);
+	assert!(recovered.recovery.lease_recoveries > run.recovery.lease_recoveries);
+	assert_eq!(usage_row(&store, first.attempt).await.0, "unknown");
+
+	let retry = UsageDispatch {
+		model_call: Some(call),
+		purpose: lane,
+		..dispatch(replacement)
+	};
+	if lane == UsagePurpose::Summary {
+		prepare_summary_usage(&store, &recovered, replacement, &retry).await;
+	}
+	store
+		.record_usage_dispatch(&ACME, &recovered, replacement, &retry)
+		.await
+		.unwrap();
+	let late = UsageOutcome::Completed(ReportedUsage {
+		input_tokens: Some(5),
+		cost: Some(ProviderCost {
+			nanocredits: 70_000,
+			upstream_nanocredits: None,
+		}),
+		..Default::default()
+	});
+	let scoped = store.for_run((*ACME).clone());
+	for _ in 0..2 {
+		scoped
+			.complete_model_call(&run, first.attempt, &late, Outcome::Accepted)
+			.await
+			.unwrap();
+	}
+	let call_query = Query::select()
+		.columns(["outcome", "usage"])
+		.from("model_calls")
+		.and_where(Expr::col("id").eq(Expr::value(first.attempt)))
+		.to_string(PostgresQueryBuilder);
+	let active: (Option<String>, serde_json::Value) = sqlx::query_as(&call_query)
+		.fetch_one(store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(
+		(active.0, &active.1["input_tokens"]),
+		(None, &json!(5)),
+		"a late attempt supplies facts without closing the retry"
+	);
+	assert_eq!(ledger(&store).await, (70_000, 0));
+	let accepted = UsageOutcome::Completed(ReportedUsage {
+		input_tokens: Some(10),
+		cost: Some(ProviderCost {
+			nanocredits: 30_000,
+			upstream_nanocredits: None,
+		}),
+		..Default::default()
+	});
+	scoped
+		.complete_model_call(&recovered, retry.attempt, &accepted, Outcome::Accepted)
+		.await
+		.unwrap();
+	let attempts: Vec<Uuid> = sqlx::query_scalar(
+		&Query::select()
+			.column("model_call_id")
+			.from("inference_usage")
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(attempts, [first.attempt, first.attempt]);
+	let accepted: (String, serde_json::Value) = sqlx::query_as(&call_query)
+		.fetch_one(store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(accepted.0, "accepted");
+	assert_eq!(accepted.1["input_tokens"], json!(15));
+	assert_eq!(ledger(&store).await, (100_000, 0));
 }

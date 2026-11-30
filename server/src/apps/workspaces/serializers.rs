@@ -4,8 +4,8 @@ pub(crate) mod activity;
 pub mod entities;
 
 pub use channels::{
-	ChannelAttachment, ChannelAttachmentUploadQuery, ChannelHistoryQuery, ChannelMessage,
-	ChannelMessageInput, ChannelMessagePage, ChannelThread, ChannelThreadInput,
+	ChannelAttachment, ChannelAttachmentDescription, ChannelAttachmentUploadQuery,
+	ChannelHistoryQuery, ChannelMessage, ChannelMessageInput, ChannelMessagePage,
 };
 
 pub mod channels;
@@ -18,4 +18,6 @@ pub mod tasks;
 
 pub(crate) mod openapi;
 
+pub(crate) mod duties;
+pub mod duty_settings;
 pub(crate) mod scratch;

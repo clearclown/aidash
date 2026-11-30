@@ -52,21 +52,18 @@ fn provider_activity_growth_covers_every_replay(#[case] activity: Value) {
 		text: "Reported".into(),
 		calls: vec![],
 		provider_activity: vec![activity],
+		reasoning: None,
 	};
 	let mut after = before.clone();
 	after.push(event.clone());
 	let reserved = crate::context::tool_event_growth(&before, &event);
-	for native in [false, true] {
+	{
 		for input_format in [InputFormat::Chat, InputFormat::Responses] {
 			let request = |context: &Context| ModelRequest {
-				context: if native {
-					ModelContext::Native(crate::projection::native::native_context(
-						context,
-						&Value::Null,
-					))
-				} else {
-					context.model_view(&Value::Null).into()
-				},
+				context: ModelContext::Native(crate::projection::native::native_context(
+					context,
+					&Value::Null,
+				)),
 				input_format,
 				..Default::default()
 			};
@@ -75,7 +72,7 @@ fn provider_activity_growth_covers_every_replay(#[case] activity: Value) {
 				.saturating_sub(request(&before).estimated_total_tokens());
 			assert!(
 				reserved >= actual,
-				"reserved {reserved}, actual {actual}, native {native}, {input_format:?}"
+				"reserved {reserved}, actual {actual}, {input_format:?}"
 			);
 		}
 	}
@@ -95,6 +92,7 @@ fn responses_estimates_count_the_openrouter_activity_replay() {
 		provider_activity: vec![
 			json!({"type":"shell_call_output","call_id":"call_1","output":"x".repeat(20_000)}),
 		],
+		reasoning: None,
 	});
 	let request = ModelRequest {
 		context: ModelContext::Native(crate::projection::native::native_context(
@@ -225,7 +223,7 @@ fn replayed_provider_items_must_stay_inside_the_closed_observable_shape() {
 
 #[test]
 fn provider_activity_replays_an_admitted_search_schema() {
-	let item = json!({"type":"tool_search_output","tools":[{"type":"function","name":"search","parameters":crate::research::search::search_schema()}]});
+	let item = json!({"type":"tool_search_output","tools":[{"type":"function","name":"search","parameters":{"type":"object","properties":{"freshness":{"oneOf":[{"type":"string"}]}}}}]});
 	assert!(replay_item_is_closed(&item, None));
 	let mut forged = item.clone();
 	forged["tools"][0]["parameters"]["properties"]["freshness"]["oneOf"][0]["type"] =

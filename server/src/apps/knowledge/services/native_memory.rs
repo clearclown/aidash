@@ -5,12 +5,16 @@ use crate::{
 	Error, Result, authorization::identity::Actor, database::native, federation::Federation,
 	store::Store,
 };
+use aidash_application::memory::start_recall_content;
 use aidash_domain::{memory::*, registry::EntityRef};
+use icu_segmenter::WordSegmenter;
 use reinhardt::{
 	injectable,
 	query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -129,6 +133,12 @@ pub enum Outcome {
 	Recall(Recall),
 	Reflection(Reflection),
 	Units(Vec<Unit>),
+	/// The units a retain request stored, and how many extracted facts were
+	/// dropped because they could not be admitted (#1163).
+	Retained {
+		units: Vec<Unit>,
+		dropped: usize,
+	},
 	Candidates(Vec<Candidate>),
 	Reviewed(Option<Box<Unit>>),
 	Settings(Option<BankSettings>),
@@ -186,13 +196,13 @@ pub async fn operate(store: &Store, actor: &Actor, input: Operation) -> Result<O
 			| Action::Jobs { .. }
 			| Action::Usage { .. }
 	) {
-		let mut lease = Lease::begin(store, actor, input.bank.workspace).await?;
+		let mut lease = Lease::begin(store, actor, input.bank.thread).await?;
 		let result = operate_in(store, &mut lease, input, None).await;
 		return lease.finish(result).await;
 	}
 	// Establish the empty bank before the independently committed model ledger
 	// can reference it. No source knowledge is admitted by this initialization.
-	let mut initialization = Lease::begin(store, actor, input.bank.workspace).await?;
+	let mut initialization = Lease::begin(store, actor, input.bank.thread).await?;
 	let initialized = async {
 		if matches!(
 			input.action,
@@ -200,12 +210,14 @@ pub async fn operate(store: &Store, actor: &Actor, input: Operation) -> Result<O
 		) {
 			super::super::repositories::candidates::human(&mut initialization)?;
 		}
-		repository::lock_workspace(&mut initialization, input.bank.workspace, true).await?;
-		scope(
+		repository::lock_thread(&mut initialization, input.bank.thread, true).await?;
+		scope_for_operation(
 			store,
 			&mut initialization,
 			&input.bank,
 			input.action.permission(),
+			&input.provider,
+			matches!(input.action, Action::ConfigureBank { .. }),
 		)
 		.await?;
 		if !matches!(input.action, Action::ConfigureBank { .. }) {
@@ -216,7 +228,15 @@ pub async fn operate(store: &Store, actor: &Actor, input: Operation) -> Result<O
 				.await?
 				.is_none()
 		{
-			scope(store, &mut initialization, &input.bank, "memory.configure").await?;
+			scope_for_operation(
+				store,
+				&mut initialization,
+				&input.bank,
+				"memory.configure",
+				&input.provider,
+				matches!(input.action, Action::ConfigureBank { .. }),
+			)
+			.await?;
 		}
 		policy(&mut initialization, &input.bank.tenant, &input.provider).await?;
 		repository::bank_id(&mut initialization, &input.bank, true).await?;
@@ -232,7 +252,7 @@ pub async fn operate(store: &Store, actor: &Actor, input: Operation) -> Result<O
 	}
 	.await;
 	initialization.finish(initialized).await?;
-	let mut lease = Lease::begin(store, actor, input.bank.workspace).await?;
+	let mut lease = Lease::begin(store, actor, input.bank.thread).await?;
 	let result = operate_in(store, &mut lease, input, None).await;
 	lease.finish(result).await
 }
@@ -268,7 +288,7 @@ async fn retry_cycle(lease: &mut Lease<'_>, run: Option<Uuid>) -> Result<i32> {
 	native::query_scalar(
 		&Query::select()
 			.column(Alias::new("semantic_retry_cycle"))
-			.from(Alias::new("runs"))
+			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -284,10 +304,34 @@ pub(crate) async fn operate_staged(
 	run: Option<Uuid>,
 	delivered: &mut Vec<Unit>,
 ) -> Result<Outcome> {
+	operate_staged_in(store, lease, input, run, delivered, None).await
+}
+
+struct TaskStartSearch<'a> {
+	keywords: &'a [&'a str],
+	scores: &'a mut HashMap<Uuid, i32>,
+}
+
+async fn operate_staged_in(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	input: Operation,
+	run: Option<Uuid>,
+	delivered: &mut Vec<Unit>,
+	start_search: Option<TaskStartSearch<'_>>,
+) -> Result<Outcome> {
 	use super::super::repositories::{candidates, memory_scope::Scope, publications};
 	use aidash_application::ports::memory::MemoryScope;
-	repository::lock_workspace(lease, input.bank.workspace, input.action.writes()).await?;
-	scope(store, lease, &input.bank, input.action.permission()).await?;
+	repository::lock_thread(lease, input.bank.thread, input.action.writes()).await?;
+	scope_for_operation(
+		store,
+		lease,
+		&input.bank,
+		input.action.permission(),
+		&input.provider,
+		matches!(input.action, Action::ConfigureBank { .. }),
+	)
+	.await?;
 	if !matches!(
 		input.action,
 		Action::ConfigureBank { .. } | Action::Settings
@@ -461,6 +505,24 @@ pub(crate) async fn operate_staged(
 		} => Some(*id),
 		_ => run,
 	};
+	// Tenant widening (#852 decision 6) lets a Run's model roles serve another
+	// Thread's built-in bank only to recall from it, never to change it.
+	if let Some(id) = model_run
+		&& !matches!(input.action, Action::Recall { .. })
+	{
+		let thread: Uuid = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("thread_id"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **lease.tx())
+		.await?;
+		if thread != input.bank.thread {
+			return Err(Error::Forbidden);
+		}
+	}
 	let cycle = retry_cycle(lease, run).await?;
 	let mut models = super::memory_models::Models::resolve(
 		store,
@@ -473,17 +535,23 @@ pub(crate) async fn operate_staged(
 		model_run,
 	)
 	.await?;
+	models.work_run = run;
 	models.cycle = cycle;
 	let engine = aidash_application::memory::Engine {
 		provider: &input.provider,
 		policy: &policy,
 		models: &models,
 	};
+	let (start_keywords, start_keyword_scores) = match start_search {
+		Some(search) => (Some(search.keywords), Some(search.scores)),
+		None => (None, None),
+	};
 	let mut authority = Scope {
 		store,
 		lease,
 		models: &models,
 		delivered,
+		start_keyword_scores,
 	};
 	match &input.action {
 		Action::RecallIncludingDormant { query } => Ok(Outcome::Recall(
@@ -491,14 +559,21 @@ pub(crate) async fn operate_staged(
 				.recall_including_dormant(&mut authority, &input.bank, query)
 				.await?,
 		)),
-		Action::Recall { query } => Ok(Outcome::Recall(
-			engine.recall(&mut authority, &input.bank, query).await?,
-		)),
+		Action::Recall { query } => {
+			let recall = if let Some(keywords) = start_keywords {
+				engine
+					.recall_at_task_start(&mut authority, &input.bank, query, keywords)
+					.await?
+			} else {
+				engine.recall(&mut authority, &input.bank, query).await?
+			};
+			Ok(Outcome::Recall(recall))
+		}
 		Action::Reflect { query } => Ok(Outcome::Reflection(
 			engine.reflect(&mut authority, &input.bank, query).await?,
 		)),
-		Action::Retain { text, evidence } => Ok(Outcome::Units(
-			engine
+		Action::Retain { text, evidence } => {
+			let retained = engine
 				.retain(
 					&mut authority,
 					&input.bank,
@@ -506,14 +581,19 @@ pub(crate) async fn operate_staged(
 					text,
 					evidence,
 				)
-				.await?,
-		)),
+				.await?;
+			Ok(Outcome::Retained {
+				units: retained.units,
+				dropped: retained.dropped,
+			})
+		}
 		Action::Learn { run } => {
 			let (text, evidence) = learning.expect("validated learning input");
 			Ok(Outcome::Candidates(
 				engine
 					.learn(&mut authority, &input.bank, run, &text, &evidence)
-					.await?,
+					.await?
+					.candidates,
 			))
 		}
 		Action::Derive {
@@ -568,10 +648,10 @@ pub(crate) async fn run_mutate(
 	if !run.is_local(store.deployment.as_str()) {
 		return Err(Error::Forbidden);
 	}
-	// Before `lock_workspace`, so `subnodes` is locked before `workspaces`.
-	crate::apps::execution::repositories::subnodes::require_writable(lease.tx(), run.workspace_id)
+	// Before `lock_thread`, so `subnodes` is locked before `threads`.
+	crate::apps::execution::repositories::subnodes::require_writable(lease.tx(), run.thread_id)
 		.await?;
-	let binding = super::super::repositories::bindings::load(&mut **lease.tx(), &run.metadata())
+	let binding = super::super::repositories::bindings::for_run(store, lease, run)
 		.await?
 		.ok_or(Error::Forbidden)?;
 	let mutation = Mutation {
@@ -580,26 +660,42 @@ pub(crate) async fn run_mutate(
 		bank: binding.bank,
 		changes: changes.to_vec(),
 	};
-	repository::lock_workspace(lease, run.workspace_id, true).await?;
+	repository::lock_thread(lease, run.thread_id, true).await?;
 	scope(store, lease, &mutation.bank, "memory.write").await?;
 	bank_provider(lease, &mutation.bank, &mutation.provider).await?;
 	let policy = policy(lease, &mutation.bank.tenant, &mutation.provider).await?;
-	// Model tools may only change unverified content. Check targets under the
-	// same Workspace mutation lock as CAS; supplied replacement content cannot
+	// Model tools may only change content with their provider's non-attesting
+	// status. Check targets under the
+	// same Thread mutation lock as CAS; supplied replacement content cannot
 	// downgrade an existing human verification or bypass it through deletion.
+	let model_status = if mutation.provider.id
+		== aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+		&& mutation.provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION
+	{
+		Verification::Recorded
+	} else {
+		Verification::Unverified
+	};
 	for change in &mutation.changes {
 		if let Change::Add { content, .. } | Change::Correct { content, .. } = change
-			&& content.verification != Verification::Unverified
+			&& content.verification != model_status
 		{
 			return Err(Error::Forbidden);
+		}
+		if model_status == Verification::Recorded
+			&& let Change::Add { content, .. } | Change::Correct { content, .. } = change
+			&& !content.evidence.iter().any(
+				|source| matches!(source, Evidence::JournalRange { run_id, .. } if *run_id == run.id),
+			) {
+			return Err(Error::Invalid(
+				"built-in memory requires the current Run's Journal range".into(),
+			));
 		}
 		if let Change::Correct { id, .. } | Change::Delete { id, .. } = change {
 			let existing = units::load(lease, *id, false)
 				.await?
 				.ok_or(Error::Forbidden)?;
-			if existing.bank != mutation.bank
-				|| existing.content.verification != Verification::Unverified
-			{
+			if existing.bank != mutation.bank || existing.content.verification != model_status {
 				return Err(Error::Forbidden);
 			}
 		}
@@ -618,9 +714,18 @@ pub(crate) async fn run_recall(
 	if !run.is_local(store.deployment.as_str()) {
 		return Err(Error::Forbidden);
 	}
-	let binding = super::super::repositories::bindings::load(&mut **lease.tx(), &run.metadata())
+	let binding = super::super::repositories::bindings::for_run(store, lease, run)
 		.await?
 		.ok_or(Error::Forbidden)?;
+	if !reflect
+		&& binding.provider.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+		&& binding.provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION
+		&& super::super::repositories::sharing::get(&mut **lease.tx(), &binding.bank.tenant)
+			.await?
+			.0 == SharingScope::TenantAgent
+	{
+		return run_shared_recall(store, lease, run, &query, key, None).await;
+	}
 	operate_in(
 		store,
 		lease,
@@ -637,6 +742,297 @@ pub(crate) async fn run_recall(
 		Some(run.id),
 	)
 	.await
+}
+
+const START_RECALL_MAX_TERMS: usize = 16;
+const START_RECALL_MIN_TERM_CHARS: usize = 2;
+const SHARED_RECALL_MAX_RESULTS: usize = 8;
+
+fn start_recall_keywords(text: &str) -> Vec<&str> {
+	let mut seen = HashSet::new();
+	let segmenter = WordSegmenter::new_dictionary(Default::default());
+	let mut start = 0;
+	segmenter
+		.segment_str(text)
+		.map(|end| {
+			let word = &text[start..end];
+			start = end;
+			word
+		})
+		.flat_map(|word| word.split(|ch: char| !ch.is_alphanumeric()))
+		.filter(|term| {
+			term.chars().take(START_RECALL_MIN_TERM_CHARS).count() == START_RECALL_MIN_TERM_CHARS
+		})
+		.filter(|term| seen.insert(term.to_lowercase()))
+		.take(START_RECALL_MAX_TERMS)
+		.collect()
+}
+
+/// Search once at Run start. Tenant widening considers only this Agent's
+/// provenance in other authorized Threads, and refuses an unbounded scan.
+pub(crate) async fn run_start_recall(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	run: &aidash_domain::Run,
+	query: RecallQuery,
+) -> Result<Outcome> {
+	let keywords = start_recall_keywords(&query.text);
+	if keywords.is_empty() {
+		return Ok(Outcome::Recall(Recall::Empty));
+	}
+	run_shared_recall(store, lease, run, &query, "start", Some(&keywords)).await
+}
+
+async fn run_shared_recall(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	run: &aidash_domain::Run,
+	query: &RecallQuery,
+	key: &str,
+	start_keywords: Option<&[&str]>,
+) -> Result<Outcome> {
+	if !run.is_local(store.deployment.as_str()) {
+		return Err(Error::Forbidden);
+	}
+	let binding = super::super::repositories::bindings::for_run(store, lease, run)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	let scope = super::super::repositories::sharing::get(&mut **lease.tx(), &binding.bank.tenant)
+		.await?
+		.0;
+	let start_result_limit = if start_keywords.is_some() {
+		policy(lease, &binding.bank.tenant, &binding.provider)
+			.await?
+			.bounds
+			.max_results
+			.min(SHARED_RECALL_MAX_RESULTS)
+	} else {
+		0
+	};
+	let mut banks = vec![binding.bank.clone()];
+	if scope == SharingScope::TenantAgent {
+		let rows = native::query(
+			&Query::select()
+				.columns(
+					["home", "tenant", "thread_id", "participant_id"]
+						.map(|name| (Alias::new("b"), Alias::new(name))),
+				)
+				.from_as(Alias::new("memory_banks"), Alias::new("b"))
+				.inner_join(
+					Alias::new("memory_bank_settings"),
+					Expr::col(("memory_bank_settings", "bank_id")).equals(("b", "id")),
+				)
+				.and_where(Expr::col(("b", "tenant")).eq(binding.bank.tenant.as_str()))
+				.and_where(Expr::col(("b", "thread_id")).ne(Expr::value(run.thread_id)))
+				.and_where(
+					Expr::col(("memory_bank_settings", "provider_id"))
+						.eq(aidash_domain::registry::bindings::memory_defaults::MEMORY_ID),
+				)
+				.and_where(
+					Expr::col(("memory_bank_settings", "provider_version"))
+						.eq(aidash_domain::registry::bindings::memory_defaults::VERSION),
+				)
+				.order_by(
+					(Alias::new("b"), Alias::new("id")),
+					reinhardt::query::Order::Asc,
+				)
+				.limit(257)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **lease.tx())
+		.await?;
+		if rows.len() > 256 {
+			return Err(Error::Invalid(
+				"Tenant memory exceeds the 256-bank recall bound".into(),
+			));
+		}
+		for row in rows {
+			banks.push(Bank {
+				home: row.try_get("home")?,
+				tenant: row.try_get("tenant")?,
+				thread: row.try_get("thread_id")?,
+				participant: row.try_get("participant_id")?,
+			});
+		}
+	}
+	let mut selected = Vec::new();
+	let mut start_candidates = Vec::new();
+	for bank in banks {
+		let foreign = bank.thread != run.thread_id;
+		let mut delivered = Vec::new();
+		let mut scores = HashMap::new();
+		let operation = Operation {
+			operation_id: request_id(
+				run.id,
+				&format!(
+					"builtin-recall:{key}:{}:{:?}",
+					bank.thread, bank.participant
+				),
+			)?,
+			provider: binding.provider.clone(),
+			bank,
+			action: Action::Recall {
+				query: query.clone(),
+			},
+		};
+		let outcome = match operate_staged_in(
+			store,
+			lease,
+			operation,
+			Some(run.id),
+			&mut delivered,
+			start_keywords.map(|keywords| TaskStartSearch {
+				keywords,
+				scores: &mut scores,
+			}),
+		)
+		.await
+		{
+			Ok(value) => value,
+			Err(Error::Forbidden | Error::Conflict(_)) if foreign => continue,
+			Err(error) => return Err(error),
+		};
+		if let Outcome::Recall(Recall::Ready { units }) = outcome {
+			if start_keywords.is_some() {
+				start_candidates.extend(
+					units
+						.into_iter()
+						.map(|unit| (scores.get(&unit.id).copied().unwrap_or_default(), unit)),
+				);
+				continue;
+			}
+			for unit in units {
+				if selected.len() >= SHARED_RECALL_MAX_RESULTS {
+					break;
+				}
+				selected.push(unit);
+				let size = serde_json::to_vec(&Outcome::Recall(Recall::Ready {
+					units: selected.clone(),
+				}))?
+				.len();
+				if size > query.max_tokens {
+					selected.pop();
+				}
+			}
+		}
+	}
+	// Distinct keyword counts are comparable across banks. Stable sorting
+	// preserves the existing bank and rerank order when counts tie.
+	start_candidates.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+	for (_, unit) in start_candidates {
+		if selected.len() >= start_result_limit {
+			break;
+		}
+		selected.push(unit);
+		if serde_json::to_vec(&start_recall_content(&selected))?.len() > query.max_tokens {
+			selected.pop();
+		}
+	}
+	if !selected.is_empty() {
+		super::super::repositories::memory_reads::record(lease, run.id, &selected).await?;
+	}
+	Ok(Outcome::Recall(if selected.is_empty() {
+		Recall::Empty
+	} else {
+		Recall::Ready { units: selected }
+	}))
+}
+
+/// Hydrate exactly the Units selected at Run start, with current authority and
+/// provenance. The Run Journal contains only their identities and revisions.
+pub(crate) async fn run_hydrate(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	run: &aidash_domain::Run,
+	sources: &[Evidence],
+) -> Result<Value> {
+	let binding = super::super::repositories::bindings::for_run(store, lease, run)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	scope(store, lease, &binding.bank, "memory.read").await?;
+	bank_provider(lease, &binding.bank, &binding.provider).await?;
+	let policy = policy(lease, &binding.bank.tenant, &binding.provider).await?;
+	if sources.len() > policy.bounds.max_results {
+		return Err(Error::Invalid(
+			"initial memory exceeds its result bound".into(),
+		));
+	}
+	if sources
+		.iter()
+		.any(|source| !matches!(source, Evidence::Unit { .. }))
+	{
+		return Err(Error::Invalid(
+			"initial memory requires Unit references".into(),
+		));
+	}
+	// Each Unit is hydrated on its own. One that changed, left the bank or is
+	// no longer readable is dropped from this inference; the others stay, so
+	// the context changes only by what actually changed (#852 decision 8).
+	let mut recalled = Vec::with_capacity(sources.len());
+	for source in sources {
+		match hydrate_unit(store, lease, run, &binding, &policy, source).await {
+			Ok(unit) => recalled.push(unit),
+			Err(Error::Forbidden | Error::Conflict(_)) => continue,
+			Err(error) => return Err(error),
+		}
+	}
+	Ok(start_recall_content(&recalled))
+}
+
+/// One Run-start Unit under the Run's current authority and provenance.
+async fn hydrate_unit(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	run: &aidash_domain::Run,
+	binding: &Binding,
+	policy: &Policy,
+	source: &Evidence,
+) -> Result<Unit> {
+	let Evidence::Unit { bank, id, revision } = source else {
+		return Err(Error::Invalid(
+			"initial memory requires Unit references".into(),
+		));
+	};
+	let foreign = bank != &binding.bank;
+	if foreign {
+		if bank.tenant != binding.bank.tenant
+			|| bank.thread == run.thread_id
+			|| super::super::repositories::sharing::get(&mut **lease.tx(), &bank.tenant)
+				.await?
+				.0 != SharingScope::TenantAgent
+		{
+			return Err(Error::Forbidden);
+		}
+		scope(store, lease, bank, "memory.read").await?;
+		bank_provider(lease, bank, &binding.provider).await?;
+	}
+	let unit = units::load(lease, *id, false)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	if unit.bank != *bank || unit.revision != *revision || !unit.visible() {
+		return Err(Error::Conflict("initial memory changed".into()));
+	}
+	if foreign
+		&& !super::super::repositories::sharing::agent_unit(
+			lease,
+			&unit,
+			&run.agent_id,
+			policy.bounds.max_graph_visits,
+		)
+		.await?
+	{
+		return Err(Error::Forbidden);
+	}
+	units::unexpired(lease, &unit).await?;
+	units::current_for_run(
+		lease,
+		bank.thread,
+		&unit.content.evidence,
+		policy.bounds.max_graph_visits,
+		Some(run.id),
+	)
+	.await?;
+	Ok(unit)
 }
 
 /// Role configuration comes from the immutable definition, never an installation overlay.
@@ -664,7 +1060,9 @@ pub(crate) async fn definition(
 	if entry.kind != kind {
 		return Err(Error::Invalid(format!("memory role requires {kind}")));
 	}
-	if let Some(access) = lease.access() {
+	if !aidash_application::registry::system::is_builtin(&entry)
+		&& let Some(access) = lease.access()
+	{
 		let permitted =
 			crate::authorization::catalog::entry(access, reference, "registry.read").await?;
 		if permitted.config != entry.config {
@@ -691,23 +1089,45 @@ pub(crate) async fn scope(
 	bank: &Bank,
 	action: &str,
 ) -> Result<()> {
+	scope_inner(store, lease, bank, action, false).await
+}
+
+async fn scope_for_operation(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	bank: &Bank,
+	action: &str,
+	provider: &EntityRef,
+	configure: bool,
+) -> Result<()> {
+	let initial_builtin = configure
+		&& provider.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+		&& provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION;
+	scope_inner(store, lease, bank, action, initial_builtin).await
+}
+
+async fn scope_inner(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	bank: &Bank,
+	action: &str,
+	initial_builtin: bool,
+) -> Result<()> {
 	bank.validate()?;
 	if aidash_domain::nodes::deployment_of(&bank.home) != store.deployment {
 		return Err(Error::Forbidden);
 	}
 	let node: Option<String> = native::query_scalar(
 		&Query::select()
-			.column(("workspaces", "node"))
-			.from(Alias::new("authorization_workspaces"))
+			.column(("threads", "node"))
+			.from(Alias::new("authorization_threads"))
 			.inner_join(
-				Alias::new("workspaces"),
-				Expr::col(("authorization_workspaces", "workspace_id"))
-					.equals(("workspaces", "id")),
+				Alias::new("threads"),
+				Expr::col(("authorization_threads", "thread_id")).equals(("threads", "id")),
 			)
-			.and_where(Expr::col(("workspaces", "id")).eq(Expr::value(bank.workspace)))
+			.and_where(Expr::col(("threads", "id")).eq(Expr::value(bank.thread)))
 			.and_where(
-				Expr::col(("authorization_workspaces", "tenant"))
-					.eq(Expr::value(bank.tenant.clone())),
+				Expr::col(("authorization_threads", "tenant")).eq(Expr::value(bank.tenant.clone())),
 			)
 			.to_string(PostgresQueryBuilder),
 	)
@@ -723,14 +1143,22 @@ pub(crate) async fn scope(
 	if bank.home != home {
 		return Err(Error::Forbidden);
 	}
-	units::authorize(lease, bank, action).await
+	if initial_builtin {
+		units::authorize_initial_builtin(lease, bank, action).await
+	} else {
+		units::authorize(lease, bank, action).await
+	}
 }
 pub(crate) async fn bank_provider(
 	lease: &mut Lease<'_>,
 	bank: &Bank,
 	provider: &EntityRef,
 ) -> Result<()> {
-	if let Some(id) = bank.participant {
+	let builtin = provider.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+		&& provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION;
+	if let Some(id) = bank.participant
+		&& !builtin
+	{
 		let row = native::query(
 			&Query::select()
 				.columns(["tenant", "agent_id", "agent_version"].map(Alias::new))
@@ -774,9 +1202,9 @@ pub(crate) async fn bank_provider(
 	Ok(())
 }
 pub async fn mutate(store: &Store, actor: &Actor, mutation: Mutation) -> Result<Vec<Unit>> {
-	let mut lease = Lease::begin(store, actor, mutation.bank.workspace).await?;
+	let mut lease = Lease::begin(store, actor, mutation.bank.thread).await?;
 	let result = async {
-		repository::lock_workspace(&mut lease, mutation.bank.workspace, true).await?;
+		repository::lock_thread(&mut lease, mutation.bank.thread, true).await?;
 		scope(store, &mut lease, &mutation.bank, "memory.write").await?;
 		bank_provider(&mut lease, &mutation.bank, &mutation.provider).await?;
 		let policy = policy(&mut lease, &mutation.bank.tenant, &mutation.provider).await?;
@@ -787,7 +1215,7 @@ pub async fn mutate(store: &Store, actor: &Actor, mutation: Mutation) -> Result<
 	lease.finish(result).await
 }
 
-async fn validate_direct_mutation(
+pub(crate) async fn validate_direct_mutation(
 	lease: &mut Lease<'_>,
 	mutation: &Mutation,
 	policy: &Policy,
@@ -822,19 +1250,41 @@ async fn validate_direct_mutation(
 	}
 	Ok(())
 }
+/// The units a reader may see, and the units a Node's silence left out (#770).
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[schemars(rename = "MemoryUnitList")]
+pub struct UnitList {
+	pub units: Vec<Unit>,
+	/// Units this read scanned and could not confirm because a Node did not
+	/// answer, for each Node. `[]` when none.
+	pub unconfirmed: Vec<aidash_domain::unconfirmed::Unconfirmed>,
+}
+
 pub async fn list(store: &Store, actor: &Actor, input: ReadBank) -> Result<Vec<Unit>> {
-	let mut lease = Lease::begin(store, actor, input.bank.workspace).await?;
+	list_counted(store, actor, input)
+		.await
+		.map(|list| list.units)
+}
+
+/// The units a reader may see, and those a silent Node left out (#770).
+pub async fn list_counted(store: &Store, actor: &Actor, input: ReadBank) -> Result<UnitList> {
+	let mut lease = Lease::begin(store, actor, input.bank.thread).await?;
+	lease.lists();
 	let result = async {
 		scope(store, &mut lease, &input.bank, "memory.read").await?;
 		bank_provider(&mut lease, &input.bank, &input.provider).await?;
 		let policy = policy(&mut lease, &input.bank.tenant, &input.provider).await?;
-		repository::list(
+		let units = repository::list(
 			&mut lease,
 			&input.bank,
 			policy.bounds.max_units,
 			policy.bounds.max_graph_visits,
 		)
-		.await
+		.await?;
+		Ok(UnitList {
+			units,
+			unconfirmed: lease.take_unconfirmed().into_entries(),
+		})
 	}
 	.await;
 	lease.finish(result).await
@@ -854,9 +1304,9 @@ pub async fn upgrade_participant(
 	let id = bank
 		.participant
 		.ok_or_else(|| Error::Invalid("shared memory has no Agent participant".into()))?;
-	let mut lease = Lease::begin(store, actor, bank.workspace).await?;
+	let mut lease = Lease::begin(store, actor, bank.thread).await?;
 	let result = async {
-		repository::lock_workspace(&mut lease, bank.workspace, true).await?;
+		repository::lock_thread(&mut lease, bank.thread, true).await?;
 		scope(store, &mut lease, &bank, "memory.participant.manage").await?;
 		let accepted = definition(&mut lease, &bank.tenant, &input.agent, "agent").await?;
 		let configuration = super::super::repositories::bindings::configuration(
@@ -929,20 +1379,18 @@ pub async fn upgrade_participant(
 pub async fn create_participant(
 	store: &Store,
 	actor: &Actor,
-	workspace: Uuid,
+	thread: Uuid,
 	input: CreateParticipant,
 ) -> Result<Participant> {
-	let mut lease = Lease::begin(store, actor, workspace).await?;
+	let mut lease = Lease::begin(store, actor, thread).await?;
 	let result = async {
-		repository::lock_workspace(&mut lease, workspace, true).await?;
-		lease
-			.workspace(workspace, "memory.participant.manage")
-			.await?;
+		repository::lock_thread(&mut lease, thread, true).await?;
+		lease.thread(thread, "memory.participant.manage").await?;
 		let tenant: String = native::query_scalar(
 			&Query::select()
 				.column(Alias::new("tenant"))
-				.from(Alias::new("authorization_workspaces"))
-				.and_where(Expr::col("workspace_id").eq(Expr::value(workspace)))
+				.from(Alias::new("authorization_threads"))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 				.to_string(PostgresQueryBuilder),
 		)
 		.scalar_one(&mut **lease.tx())
@@ -950,8 +1398,8 @@ pub async fn create_participant(
 		let node: String = native::query_scalar(
 			&Query::select()
 				.column(Alias::new("node"))
-				.from(Alias::new("workspaces"))
-				.and_where(Expr::col("id").eq(Expr::value(workspace)))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("id").eq(Expr::value(thread)))
 				.to_string(PostgresQueryBuilder),
 		)
 		.scalar_one(&mut **lease.tx())
@@ -972,7 +1420,7 @@ pub async fn create_participant(
 		let bank = Bank {
 			home: format!("{}/{node}", store.deployment),
 			tenant,
-			workspace,
+			thread,
 			participant: Some(id),
 		};
 		bank.validate()?;
@@ -984,7 +1432,7 @@ pub async fn create_participant(
 						"id",
 						"home",
 						"tenant",
-						"workspace_id",
+						"thread_id",
 						"principal",
 						"agent_id",
 						"agent_version",
@@ -998,7 +1446,7 @@ pub async fn create_participant(
 						.expr(Expr::value(id))
 						.expr(Expr::value(&bank.home))
 						.expr(Expr::value(&bank.tenant))
-						.expr(Expr::value(workspace))
+						.expr(Expr::value(thread))
 						.expr(Expr::value(principal))
 						.expr(Expr::value(&input.agent.id))
 						.expr(Expr::value(&input.agent.version))
@@ -1026,13 +1474,8 @@ pub async fn create_participant(
 }
 
 impl NativeMemory {
-	pub async fn operate(
-		&self,
-		actor: Actor,
-		workspace: Uuid,
-		input: Operation,
-	) -> Result<Outcome> {
-		if input.bank.workspace != workspace {
+	pub async fn operate(&self, actor: Actor, thread: Uuid, input: Operation) -> Result<Outcome> {
+		if input.bank.thread != thread {
 			return Err(Error::Forbidden);
 		}
 		operate(&self.runtime.store, &actor, input).await
@@ -1040,15 +1483,15 @@ impl NativeMemory {
 	pub async fn upgrade(
 		&self,
 		actor: Actor,
-		workspace: Uuid,
+		thread: Uuid,
 		participant: Uuid,
 		input: UpgradeParticipant,
 	) -> Result<Participant> {
-		let mut lease = Lease::begin(&self.runtime.store, &actor, workspace).await?;
+		let mut lease = Lease::begin(&self.runtime.store, &actor, thread).await?;
 		let found = async {
 			let row = native::query(
 				&Query::select()
-					.columns(["home", "tenant", "workspace_id"].map(Alias::new))
+					.columns(["home", "tenant", "thread_id"].map(Alias::new))
 					.from(Alias::new("memory_participants"))
 					.and_where(Expr::col("id").eq(Expr::value(participant)))
 					.to_string(PostgresQueryBuilder),
@@ -1059,10 +1502,10 @@ impl NativeMemory {
 			let bank = Bank {
 				home: row.try_get("home")?,
 				tenant: row.try_get("tenant")?,
-				workspace: row.try_get("workspace_id")?,
+				thread: row.try_get("thread_id")?,
 				participant: Some(participant),
 			};
-			if bank.workspace != workspace {
+			if bank.thread != thread {
 				return Err(Error::Forbidden);
 			}
 			Ok(bank)
@@ -1074,38 +1517,40 @@ impl NativeMemory {
 	pub async fn mutate(
 		&self,
 		actor: Actor,
-		workspace: Uuid,
+		thread: Uuid,
 		input: Mutation,
-	) -> Result<Vec<Unit>> {
-		if input.bank.workspace != workspace {
+	) -> Result<Vec<aidash_domain::memory::Mutated>> {
+		if input.bank.thread != thread {
 			return Err(Error::Forbidden);
 		}
-		mutate(&self.runtime.store, &actor, input).await
+		let changes = input.changes.clone();
+		let units = mutate(&self.runtime.store, &actor, input).await?;
+		Ok(aidash_domain::memory::Mutated::of(&changes, units))
 	}
 	pub async fn impact(
 		&self,
 		actor: Actor,
-		workspace: Uuid,
+		thread: Uuid,
 		input: impact::ImpactQuery,
 	) -> Result<impact::Impact> {
-		if input.bank.workspace != workspace {
+		if input.bank.thread != thread {
 			return Err(Error::Forbidden);
 		}
 		super::memory_impact::impact(&self.runtime.store, &actor, input).await
 	}
-	pub async fn list(&self, actor: Actor, workspace: Uuid, input: ReadBank) -> Result<Vec<Unit>> {
-		if input.bank.workspace != workspace {
+	pub async fn list(&self, actor: Actor, thread: Uuid, input: ReadBank) -> Result<UnitList> {
+		if input.bank.thread != thread {
 			return Err(Error::Forbidden);
 		}
-		list(&self.runtime.store, &actor, input).await
+		list_counted(&self.runtime.store, &actor, input).await
 	}
 	pub async fn participant(
 		&self,
 		actor: Actor,
-		workspace: Uuid,
+		thread: Uuid,
 		input: CreateParticipant,
 	) -> Result<Participant> {
-		create_participant(&self.runtime.store, &actor, workspace, input).await
+		create_participant(&self.runtime.store, &actor, thread, input).await
 	}
 }
 
@@ -1131,18 +1576,18 @@ pub struct TaskAssignment {
 pub async fn task_assignment(
 	store: &Store,
 	actor: &Actor,
-	workspace: Uuid,
+	thread: Uuid,
 	task: Uuid,
 ) -> Result<TaskAssignment> {
-	let mut lease = Lease::begin(store, actor, workspace).await?;
+	let mut lease = Lease::begin(store, actor, thread).await?;
 	let result = async {
-		lease.workspace(workspace, "workspace.read").await?;
+		lease.thread(thread, "thread.read").await?;
 		let record: crate::domain::Task = crate::database::query_as(
 			&Query::select()
 				.column(reinhardt::query::ColumnRef::Asterisk)
 				.from(Alias::new("tasks"))
 				.and_where(Expr::col("id").eq(Expr::value(task)))
-				.and_where(Expr::col("workspace_id").eq(Expr::value(workspace)))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 				.lock(reinhardt::query::LockType::Share)
 				.to_string(PostgresQueryBuilder),
 		)
@@ -1173,7 +1618,7 @@ pub async fn task_assignment(
 		if let Some(assigned) = &participant {
 			let row = native::query(
 				&Query::select()
-					.columns(["home", "tenant", "workspace_id"].map(Alias::new))
+					.columns(["home", "tenant", "thread_id"].map(Alias::new))
 					.from(Alias::new("memory_participants"))
 					.and_where(Expr::col("id").eq(Expr::value(assigned.participant_id)))
 					.to_string(PostgresQueryBuilder),
@@ -1186,7 +1631,7 @@ pub async fn task_assignment(
 				&Bank {
 					home: row.try_get("home")?,
 					tenant: row.try_get("tenant")?,
-					workspace: row.try_get("workspace_id")?,
+					thread: row.try_get("thread_id")?,
 					participant: Some(assigned.participant_id),
 				},
 				"memory.read",
@@ -1210,12 +1655,12 @@ pub struct ParticipantPage {
 pub async fn participants(
 	store: &Store,
 	actor: &Actor,
-	workspace: Uuid,
+	thread: Uuid,
 	after: Option<Uuid>,
 ) -> Result<ParticipantPage> {
-	let mut lease = Lease::begin(store, actor, workspace).await?;
+	let mut lease = Lease::begin(store, actor, thread).await?;
 	let result = async {
-		lease.workspace(workspace, "workspace.read").await?;
+		lease.thread(thread, "thread.read").await?;
 		let mut query = Query::select();
 		query
 			.column(reinhardt::query::ColumnRef::Asterisk)
@@ -1224,7 +1669,7 @@ pub async fn participants(
 				"home",
 				store.deployment.as_str(),
 			))
-			.and_where(Expr::col("workspace_id").eq(Expr::value(workspace)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.and_where(Expr::col("deleted").eq(false))
 			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 			.limit(101);
@@ -1245,7 +1690,7 @@ pub async fn participants(
 			let bank = Bank {
 				home: row.try_get("home")?,
 				tenant: row.try_get("tenant")?,
-				workspace,
+				thread,
 				participant: Some(id),
 			};
 			match scope(store, &mut lease, &bank, "memory.read").await {
@@ -1271,23 +1716,21 @@ pub async fn participants(
 pub async fn assign_participant(
 	store: &Store,
 	actor: &Actor,
-	workspace: Uuid,
+	thread: Uuid,
 	task: Uuid,
 	input: AssignmentChange,
 ) -> Result<Option<AssignedParticipant>> {
-	let mut lease = Lease::begin(store, actor, workspace).await?;
+	let mut lease = Lease::begin(store, actor, thread).await?;
 	let result = async {
 		super::super::repositories::candidates::human(&mut lease)?;
-		repository::lock_workspace(&mut lease, workspace, true).await?;
-		lease
-			.workspace(workspace, "memory.participant.manage")
-			.await?;
+		repository::lock_thread(&mut lease, thread, true).await?;
+		lease.thread(thread, "memory.participant.manage").await?;
 		let task_row: crate::domain::Task = crate::database::query_as(
 			&Query::select()
 				.column(reinhardt::query::ColumnRef::Asterisk)
 				.from(Alias::new("tasks"))
 				.and_where(Expr::col("id").eq(Expr::value(task)))
-				.and_where(Expr::col("workspace_id").eq(Expr::value(workspace)))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 				.lock(reinhardt::query::LockType::Update)
 				.to_string(PostgresQueryBuilder),
 		)
@@ -1342,10 +1785,10 @@ pub async fn assign_participant(
 			let bank = Bank {
 				home: row.try_get("home")?,
 				tenant: row.try_get("tenant")?,
-				workspace: row.try_get("workspace_id")?,
+				thread: row.try_get("thread_id")?,
 				participant: Some(target.participant_id),
 			};
-			if bank.workspace != workspace {
+			if bank.thread != thread {
 				return Err(Error::Forbidden);
 			}
 			scope(store, &mut lease, &bank, "memory.participant.use").await?;
@@ -1401,26 +1844,26 @@ impl NativeMemory {
 	pub async fn assignment(
 		&self,
 		actor: Actor,
-		workspace: Uuid,
+		thread: Uuid,
 		task: Uuid,
 	) -> Result<TaskAssignment> {
-		task_assignment(&self.runtime.store, &actor, workspace, task).await
+		task_assignment(&self.runtime.store, &actor, thread, task).await
 	}
 	pub async fn participants(
 		&self,
 		actor: Actor,
-		workspace: Uuid,
+		thread: Uuid,
 		after: Option<Uuid>,
 	) -> Result<ParticipantPage> {
-		participants(&self.runtime.store, &actor, workspace, after).await
+		participants(&self.runtime.store, &actor, thread, after).await
 	}
 	pub async fn assign(
 		&self,
 		actor: Actor,
-		workspace: Uuid,
+		thread: Uuid,
 		task: Uuid,
 		input: AssignmentChange,
 	) -> Result<Option<AssignedParticipant>> {
-		assign_participant(&self.runtime.store, &actor, workspace, task, input).await
+		assign_participant(&self.runtime.store, &actor, thread, task, input).await
 	}
 }

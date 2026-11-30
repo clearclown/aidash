@@ -219,6 +219,7 @@ pub(crate) async fn record(
 	let (sql, values) = Query::update()
 		.table(Alias::new(TenantInvitation::table_name()))
 		.value_expr(Alias::new("revoked_at"), Expr::value(now))
+		.value_expr(Alias::new("issued_by_token_hash"), Expr::value(Option::<Vec<u8>>::None))
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 		.and_where(Expr::col("revoked_at").is_null())
 		.and_where(Expr::col("redeemed_at").is_null())
@@ -227,6 +228,8 @@ pub(crate) async fn record(
 		.build(PostgresQueryBuilder);
 	tx.execute(&sql, convert_values(values)).await?;
 	stop_runs(tx, tenant).await?;
+	// A restore leaves them stopped, as it leaves stopped Runs (#557).
+	crate::apps::workspaces::services::duties::stop_for_tenant(tx, tenant).await?;
 	Ok(row)
 }
 
@@ -300,7 +303,7 @@ async fn control_plane(tx: &mut dyn TransactionExecutor) -> Result<()> {
 async fn stop_runs(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<()> {
 	control_plane(tx).await?;
 	let (sql, values) = Query::update()
-		.table(Alias::new("runs"))
+		.table(Alias::new("task_executions"))
 		.value_expr(Alias::new("control"), Expr::value("PAUSED"))
 		.value_expr(Alias::new("error"), Expr::value(RUN_REASON))
 		.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
@@ -323,7 +326,7 @@ async fn stop_runs(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<()>
 async fn cancel_stopped_runs(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<()> {
 	control_plane(tx).await?;
 	let (sql, values) = Query::update()
-		.table(Alias::new("runs"))
+		.table(Alias::new("task_executions"))
 		.value_expr(Alias::new("control"), Expr::value("CANCELLED"))
 		.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
 		.value_expr(Alias::new("updated_at"), Expr::cust("CURRENT_TIMESTAMP"))
@@ -335,7 +338,13 @@ async fn cancel_stopped_runs(tx: &mut dyn TransactionExecutor, tenant: &str) -> 
 				Expr::value(RUN_REASON).into(),
 			],
 		))
+		.returning(["id"])
 		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
+	for row in tx.fetch_all(&sql, convert_values(values)).await? {
+		let run = row
+			.get("id")
+			.map_err(reinhardt::core::exception::Error::from)?;
+		crate::apps::execution::models::HumanRequest::close_for_run(tx, run).await?;
+	}
 	Ok(())
 }

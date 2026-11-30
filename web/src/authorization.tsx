@@ -32,6 +32,7 @@ import { ApiError, apiFetch } from "./transport";
 import { useBusyRetry } from "./policy-busy";
 import {
   Badge,
+  credentialEndReason,
   Empty,
   Field,
   JsonView,
@@ -67,6 +68,7 @@ const accessTones = {
   authDenied: "danger",
   authRevoked: "danger",
   authExpired: "warning",
+  authExpiringSoon: "warning",
   authDisabled: "neutral",
 } satisfies Record<string, StatusTone>;
 
@@ -380,6 +382,7 @@ function TenantAuthorization({
           tenant={tenant}
           assignable={assignableGroups(current.bundle)}
           canCreate={invitations}
+          canApprove
           canRead
           canRevoke
         />
@@ -456,6 +459,12 @@ function TenantAuthorization({
                               locale,
                             )}
                           </time>
+                          {credential.end_reason && (
+                            <>
+                              {" · "}
+                              {credentialEndReason(t, credential.end_reason)}
+                            </>
+                          )}
                         </span>
                       </div>
                       <AccessBadge
@@ -465,7 +474,11 @@ function TenantAuthorization({
                             : Date.parse(credential.expires_at) <=
                                 credentials.dataUpdatedAt
                               ? "authExpired"
-                              : "authActive"
+                              : Date.parse(credential.expires_at) <=
+                                  credentials.dataUpdatedAt +
+                                    7 * 24 * 60 * 60 * 1000
+                                ? "authExpiringSoon"
+                                : "authActive"
                         }
                       />
                       {!credential.revoked_at && canRevoke && (
@@ -922,7 +935,7 @@ function EvaluationPanel({
               <Input
                 name="action"
                 required
-                defaultValue="workspace.read"
+                defaultValue="thread.read"
                 className="font-mono"
               />
             </Field>
@@ -930,7 +943,7 @@ function EvaluationPanel({
               <Input
                 name="kind"
                 required
-                defaultValue="workspace"
+                defaultValue="thread"
                 className="font-mono"
               />
             </Field>

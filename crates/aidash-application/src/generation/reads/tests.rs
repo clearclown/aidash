@@ -155,12 +155,8 @@ fn usage_value() -> Usage {
 		token_limit: 10000,
 		used_tokens: 2000,
 		inference_attempts: 3,
-		compaction_call_limit: 10,
-		compaction_calls: 2,
 		embedding_calls: 4,
 		embedding_call_limit: 20,
-		summary_calls: 0,
-		summary_call_limit: 0,
 	}
 }
 #[async_trait]
@@ -203,10 +199,10 @@ impl GenerationVisibility for Scope {
 			attributes,
 		}
 	}
-	async fn workspace(&mut self, _id: Uuid) -> Result<Resource> {
-		panic!("foreign request must not query a local workspace")
+	async fn thread(&mut self, _id: Uuid) -> Result<Resource> {
+		panic!("foreign request must not query a local thread")
 	}
-	async fn task(&mut self, _id: Uuid, _workspace: Uuid) -> Result<Option<Task>> {
+	async fn task(&mut self, _id: Uuid, _thread: Uuid) -> Result<Option<Task>> {
 		panic!("foreign request must not query a local task")
 	}
 	async fn task_visible(&mut self, _task: &Task) -> Result<bool> {

@@ -29,10 +29,14 @@ fn tenant_row(node: &str, id: &str) -> RegistryJournalRow {
 }
 struct Scope {
 	rows: Vec<RegistryJournalRow>,
-	cache: BTreeMap<(Uuid, u8), bool>,
+	cache: BTreeMap<(Uuid, u8), RemoteReads>,
 	authority: u8,
 	frontier: Option<Vec<Dependency>>,
 	unavailable: BTreeSet<String>,
+	row_silence: Option<String>,
+	/// Nodes a check stopped at without asking, one entry per stop (#770).
+	skipped: Vec<String>,
+	answered: Vec<String>,
 	missing_peer: bool,
 	denied: Option<&'static str>,
 	fail: Option<&'static str>,
@@ -40,6 +44,17 @@ struct Scope {
 	calls: Vec<String>,
 	decisions: Vec<(Resource, String)>,
 	entries: BTreeMap<String, Entry>,
+}
+impl crate::ports::authorization::visibility::RowOutcome for Scope {
+	fn row_silence(&self) -> Option<String> {
+		self.row_silence.clone()
+	}
+	fn take_row_silence(&mut self) -> Option<String> {
+		self.row_silence.take()
+	}
+	fn set_row_silence(&mut self, node: Option<String>) {
+		self.row_silence = node;
+	}
 }
 #[fixture]
 fn scope() -> Scope {
@@ -49,6 +64,9 @@ fn scope() -> Scope {
 		authority: 0,
 		frontier: None,
 		unavailable: BTreeSet::new(),
+		row_silence: None,
+		skipped: vec![],
+		answered: vec![],
 		missing_peer: false,
 		denied: None,
 		fail: None,
@@ -83,16 +101,17 @@ impl RegistryReadScope for Scope {
 	fn identity(&self) -> (&str, &str) {
 		("tenant", "reader")
 	}
-	fn cached(&self, run: Uuid) -> Option<bool> {
+	fn cached(&self, run: Uuid) -> Option<RemoteReads> {
 		self.frontier
 			.is_none()
-			.then(|| self.cache.get(&(run, self.authority)).copied())
+			.then(|| self.cache.get(&(run, self.authority)).cloned())
 			.flatten()
 	}
-	fn remember(&mut self, run: Uuid, visible: bool) {
+	fn remember(&mut self, run: Uuid, reads: RemoteReads) {
 		if self.frontier.is_none() {
+			let visible = reads == RemoteReads::Visible;
 			self.calls.push(format!("remember:{visible}"));
-			self.cache.insert((run, self.authority), visible);
+			self.cache.insert((run, self.authority), reads);
 		}
 	}
 	fn frontier(&mut self) -> Option<&mut Vec<Dependency>> {
@@ -104,6 +123,15 @@ impl RegistryReadScope for Scope {
 	fn mark_unavailable(&mut self, node: &str) {
 		self.calls.push(format!("unavailable:{node}"));
 		self.unavailable.insert(node.into());
+		self.row_silence.get_or_insert_with(|| node.into());
+	}
+	fn skipped(&mut self, node: &str) {
+		self.calls.push(format!("skipped:{node}"));
+		self.skipped.push(node.into());
+		self.row_silence.get_or_insert_with(|| node.into());
+	}
+	fn answered(&mut self, node: &str) {
+		self.answered.push(node.into());
 	}
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource {
 		Self::resource_for(kind, id, attributes)
@@ -379,6 +407,37 @@ async fn transport_unavailability_is_distinct_from_a_negative_proof(
 	assert_eq!(transport.calls.lock().unwrap().len(), 1);
 }
 #[rstest]
+#[case::refused(Verification::Rejected, 1)]
+#[case::confirmed(Verification::Verified, 1)]
+#[case::silent(Verification::Unavailable, 0)]
+#[tokio::test]
+async fn only_a_node_that_answered_is_reported_as_answering(
+	mut scope: Scope,
+	#[case] reply: Verification,
+	#[case] answers: usize,
+) {
+	let transport = Transport {
+		replies: vec![reply],
+		..Default::default()
+	};
+	let _ = reads_visible(&mut scope, &transport, Uuid::from_u128(1)).await;
+	assert_eq!(scope.answered.len(), answers);
+	assert!(scope.skipped.is_empty());
+}
+#[rstest]
+#[tokio::test]
+async fn a_node_already_known_silent_is_reported_as_the_one_the_check_stopped_at(mut scope: Scope) {
+	scope.unavailable.insert("aidash://leaf".into());
+	let transport = Transport::default();
+	assert!(
+		!reads_visible(&mut scope, &transport, Uuid::from_u128(1))
+			.await
+			.unwrap()
+	);
+	assert_eq!(scope.skipped, ["aidash://leaf"]);
+	assert!(transport.calls.lock().unwrap().is_empty());
+}
+#[rstest]
 #[tokio::test]
 async fn unavailable_peer_still_requires_saved_metadata_policy(mut scope: Scope) {
 	scope.unavailable.insert("aidash://leaf".into());
@@ -394,7 +453,9 @@ async fn unavailable_peer_still_requires_saved_metadata_policy(mut scope: Scope)
 			"dependencies",
 			"registry.read",
 			"federation.discover",
-			"unavailable:aidash://leaf",
+			"peer",
+			"aidash://leaf",
+			"skipped:aidash://leaf",
 			"remember:false"
 		]
 	);
@@ -432,8 +493,8 @@ async fn changed_authority_does_not_reuse_the_prior_true_cache(mut scope: Scope)
 		scope.calls,
 		vec!["dependencies", "registry.read", "remember:false"]
 	);
-	assert!(scope.cache[&(run, 0)]);
-	assert!(!scope.cache[&(run, 1)]);
+	assert_eq!(scope.cache[&(run, 0)], RemoteReads::Visible);
+	assert_eq!(scope.cache[&(run, 1)], RemoteReads::Unconfirmed);
 }
 #[rstest]
 #[case::all(Verification::Verified, true)]
@@ -674,6 +735,82 @@ async fn a_same_tenant_node_still_needs_both_policies(
 }
 #[rstest]
 #[tokio::test]
+async fn a_same_tenant_agent_is_named_as_the_tenant_names_it(mut scope: Scope) {
+	scope.rows = vec![tenant_row("aidash://sibling", "agent")];
+	assert!(
+		reads_visible(&mut scope, &Transport::default(), Uuid::from_u128(1))
+			.await
+			.unwrap()
+	);
+	let (resource, action) = &scope.decisions[0];
+	assert_eq!(action, "registry.read");
+	assert_eq!(
+		(resource.kind.as_str(), resource.id.as_str()),
+		("agent", "agent")
+	);
+	assert_eq!(resource.attributes["remote_node"], "aidash://sibling");
+	assert_eq!(resource.attributes["version"], "1.0.0");
+}
+#[rstest]
+#[tokio::test]
+async fn a_denied_same_tenant_agent_is_a_definition_not_an_unconfirmed_read(mut scope: Scope) {
+	scope.rows = vec![tenant_row("aidash://sibling", "agent")];
+	scope.denied = Some("registry.read");
+	assert_eq!(
+		reads(&mut scope, &Transport::default(), Uuid::from_u128(1))
+			.await
+			.unwrap(),
+		RemoteReads::Definition(EntityRef {
+			id: "agent".into(),
+			version: "1.0.0".into(),
+		})
+	);
+	assert_eq!(
+		scope.cache.values().next(),
+		Some(&RemoteReads::Definition(EntityRef {
+			id: "agent".into(),
+			version: "1.0.0".into(),
+		}))
+	);
+}
+#[rstest]
+#[case::registry("registry.read")]
+#[case::discover("federation.discover")]
+#[tokio::test]
+async fn another_tenant_refusal_and_a_same_tenant_node_refusal_stay_unconfirmed(
+	mut scope: Scope,
+	#[case] denied: &'static str,
+) {
+	scope.denied = Some(denied);
+	assert_eq!(
+		reads(&mut scope, &Transport::default(), Uuid::from_u128(1))
+			.await
+			.unwrap(),
+		RemoteReads::Unconfirmed
+	);
+	if denied == "federation.discover" {
+		scope.rows = vec![tenant_row("aidash://sibling", "agent")];
+		scope.cache.clear();
+		assert_eq!(
+			reads(&mut scope, &Transport::default(), Uuid::from_u128(1))
+				.await
+				.unwrap(),
+			RemoteReads::Unconfirmed
+		);
+	}
+}
+#[test]
+fn only_another_tenant_agent_is_named_by_its_node() {
+	let local = Scope::resource_for("agent", "agent", json!({"version":"1.0.0"}));
+	let own = remote_agent_resource(local.clone(), "aidash://sibling", "1.0.0", true);
+	let foreign = remote_agent_resource(local, "aidash://leaf", "1.0.0", false);
+	assert_eq!(own.id, "agent");
+	assert_eq!(foreign.id, "aidash://leaf/agents/agent@1.0.0");
+	assert_eq!(own.attributes["remote_node"], "aidash://sibling");
+	assert_eq!(foreign.attributes["remote_node"], "aidash://leaf");
+}
+#[rstest]
+#[tokio::test]
 async fn a_same_tenant_node_adds_nothing_to_the_frontier(mut scope: Scope) {
 	scope.rows = vec![
 		tenant_row("aidash://sibling", "agent"),
@@ -702,4 +839,38 @@ async fn a_withdrawn_approval_is_invisible_to_the_remote_read_check(mut scope: S
 			.await
 			.unwrap()
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_silent_node_does_not_hide_a_refusal_by_another_registry_node(mut scope: Scope) {
+	scope.rows = vec![row("aidash://a", "agent"), row("aidash://b", "other")];
+	let transport = Transport {
+		calls: Mutex::new(vec![]),
+		replies: vec![Verification::Unavailable, Verification::Rejected],
+	};
+	assert_eq!(
+		reads(&mut scope, &transport, Uuid::from_u128(1))
+			.await
+			.unwrap(),
+		RemoteReads::Unconfirmed
+	);
+	assert_eq!(scope.row_silence, None);
+	assert_eq!(transport.calls.lock().unwrap().len(), 2);
+}
+#[rstest]
+#[tokio::test]
+async fn a_node_remembered_silent_without_a_route_stays_a_refusal(mut scope: Scope) {
+	// The Node did not answer, then its registration was disabled.
+	scope.unavailable.insert("aidash://leaf".into());
+	scope.missing_peer = true;
+	let transport = Transport::default();
+	assert!(
+		!reads_visible(&mut scope, &transport, Uuid::from_u128(1))
+			.await
+			.unwrap()
+	);
+	assert!(scope.skipped.is_empty());
+	assert_eq!(scope.row_silence, None);
+	assert!(transport.calls.lock().unwrap().is_empty());
 }

@@ -18,6 +18,8 @@ use reinhardt::query::{
 use serde_json::json;
 use uuid::Uuid;
 
+pub(crate) mod tools;
+
 pub(crate) fn descriptor(home: &str, entry: &Entry) -> Result<Provider> {
 	Ok(Provider {
 		node_id: home.into(),
@@ -33,7 +35,7 @@ pub(crate) fn descriptor(home: &str, entry: &Entry) -> Result<Provider> {
 pub(crate) async fn bind(
 	deployment: &str,
 	lease: &mut Lease<'_>,
-	workspace: Uuid,
+	thread: Uuid,
 	selection: &NativeRequest,
 	generation: Option<&NativeOrigin>,
 ) -> Result<NativeBinding> {
@@ -45,19 +47,19 @@ pub(crate) async fn bind(
 	let tenant: String = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("tenant"))
-			.from(Alias::new("authorization_workspaces"))
-			.and_where(Expr::col("workspace_id").eq(Expr::value(workspace)))
+			.from(Alias::new("authorization_threads"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.lock(LockType::Share)
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_one(&mut **lease.tx())
 	.await?;
-	// The Workspace's memory lives at the Node the Workspace belongs to.
+	// The Thread's memory lives at the Node the Thread belongs to.
 	let node: String = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("node"))
-			.from(Alias::new("workspaces"))
-			.and_where(Expr::col("id").eq(Expr::value(workspace)))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_one(&mut **lease.tx())
@@ -67,7 +69,7 @@ pub(crate) async fn bind(
 	let mut bank = Bank {
 		home: home.into(),
 		tenant,
-		workspace,
+		thread,
 		participant: Some(selection.participant),
 	};
 	for action in ["memory.participant.use"] {
@@ -132,7 +134,7 @@ pub(crate) async fn bind(
 			));
 		}
 		let mut selected = bank.clone();
-		if source.scope == SourceScope::Workspace {
+		if source.scope == SourceScope::Thread {
 			selected.participant = None;
 		}
 		super::memory_context::declare_bank(
@@ -154,14 +156,7 @@ pub(crate) async fn bind(
 		let policy = memory::policy(lease, &bank.tenant, &provider).await?;
 		let definition = memory::definition(lease, &bank.tenant, &provider, "memory").await?;
 		let mut roles = Vec::new();
-		for (reference, kind) in [
-			(&policy.extraction, "model"),
-			(&policy.derivation, "model"),
-			(&policy.reflection, "model"),
-			(&policy.embedding, "embedding"),
-			(&policy.reranker, "reranker"),
-			(&policy.tokenizer, "tokenizer"),
-		] {
+		for (reference, kind) in policy.role_references() {
 			let entry = memory::definition(lease, &bank.tenant, reference, kind).await?;
 			if kind == "reranker"
 				&& let RerankerConfig::Model { model } =
@@ -219,7 +214,7 @@ pub(crate) async fn stamp(
 	let current = bind(
 		store.deployment.as_str(),
 		lease,
-		binding.participant.bank.workspace,
+		binding.participant.bank.thread,
 		&binding.selection,
 		binding.generation.as_ref(),
 	)
@@ -333,6 +328,7 @@ pub(crate) async fn retrieve(
 				lease,
 				models: &models,
 				delivered: &mut Vec::new(),
+				start_keyword_scores: None,
 			};
 			engine.recall(&mut scope, &declared.bank, &query).await?
 		};

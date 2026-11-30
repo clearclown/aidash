@@ -117,8 +117,8 @@ impl Team {
 
 fn simulation(tenant: &str, subject: &str) -> Value {
 	json!({
-		"subject":subject,"action":"workspace.read",
-		"resource":{"tenant":tenant,"kind":"workspace","id":"w","attributes":{}},
+		"subject":subject,"action":"thread.read",
+		"resource":{"tenant":tenant,"kind":"thread","id":"w","attributes":{}},
 		"environment":{}
 	})
 }
@@ -153,7 +153,7 @@ async fn a_tenant_administrator_reads_simulates_and_replaces_its_policy(
 			.as_array()
 			.unwrap()
 			.iter()
-			.all(|row| row["action"] != "workspace.read"),
+			.all(|row| row["action"] != "thread.read"),
 		"{decisions}"
 	);
 	let (status, _) = t
@@ -418,9 +418,10 @@ async fn a_member_issues_credentials_for_itself_that_end_with_its_mapping(
 		.await,
 		0
 	);
+	// A credential that ended with its Mapping answers 403 (#876 decision 12).
 	assert_eq!(
 		t.bearer(&token, "GET", "/api/state", Value::Null).await,
-		401
+		403
 	);
 	t.finish().await;
 }
@@ -460,6 +461,8 @@ async fn active_self_issued_credentials_are_bounded_independently_of_history(
 					})
 					.issued_by("history-fixture")
 					.mapping_id(Some(mapping))
+					.end_reason(None)
+					.parent_id(None)
 					.finish();
 				AuthorizationCredential::objects()
 					.create_with_conn(tx, &row)
@@ -490,6 +493,287 @@ async fn active_self_issued_credentials_are_bounded_independently_of_history(
 		.await;
 	assert_eq!(status, 200, "{page}");
 	assert_eq!(page.as_array().unwrap().len(), 2);
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn tenant_owned_credential_may_issue_independent_credentials_under_policy(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let (status, body) = t.replace(|bundle| {
+		bundle["subjects"]["ci"] = json!({"kind":"service", "node":t.node, "groups":["members"]});
+		bundle["subjects"]["other-ci"] = json!({"kind":"service", "node":t.node, "groups":["members"]});
+		bundle["policies"].as_array_mut().unwrap().push(json!({"id":"ci-issue", "effect":"allow", "subjects":{"ids":["ci"]}, "actions":["credential.issue"], "resources":{"kinds":["*"], "ids":["other-ci"]}}));
+	}).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, issuer) = t
+		.alice("POST", "/credentials", json!({"subject":"ci"}))
+		.await;
+	assert_eq!(status, 200, "{issuer}");
+	let issuer_token = issuer["token"].as_str().unwrap();
+	let (status, issued, _) =
+		t.d.send(
+			"POST",
+			&t.path("/credentials"),
+			None,
+			None,
+			Some(issuer_token),
+			json!({"subject":"other-ci"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{issued}");
+	let (status, child, _) =
+		t.d.send(
+			"POST",
+			&t.path("/credentials"),
+			None,
+			None,
+			Some(issuer_token),
+			json!({"subject":"ci", "child":true, "expires_in_seconds":300}),
+		)
+		.await;
+	assert_eq!(status, 200, "{child}");
+	let (status, _, _) =
+		t.d.send(
+			"POST",
+			&t.path("/credentials"),
+			None,
+			None,
+			child["token"].as_str(),
+			json!({"subject":"other-ci"}),
+		)
+		.await;
+	assert_eq!(status, 403);
+	let (status, revoked) = t
+		.alice(
+			"POST",
+			&format!(
+				"/credentials/{}/revoke",
+				issuer["credential"]["id"].as_str().unwrap()
+			),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{revoked}");
+	assert_eq!(
+		t.bearer(
+			issued["token"].as_str().unwrap(),
+			"GET",
+			"/api/state",
+			Value::Null
+		)
+		.await,
+		200
+	);
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_child_credential_ends_with_its_parent_and_cannot_issue_children(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let (status, parent) = t
+		.bob(
+			"POST",
+			"/credentials",
+			json!({"subject":"bob", "expires_in_seconds":3600}),
+		)
+		.await;
+	assert_eq!(status, 200, "{parent}");
+	let token = parent["token"].as_str().unwrap();
+	for invalid in [
+		json!({"subject":"alice", "child":true, "expires_in_seconds":300}),
+		json!({"subject":"bob", "child":true, "expires_in_seconds":7200}),
+	] {
+		let (status, _, _) =
+			t.d.send(
+				"POST",
+				&t.path("/credentials"),
+				None,
+				None,
+				Some(token),
+				invalid,
+			)
+			.await;
+		assert!(status == 400 || status == 403, "unexpected status {status}");
+	}
+	let (status, child, _) =
+		t.d.send(
+			"POST",
+			&t.path("/credentials"),
+			None,
+			None,
+			Some(token),
+			json!({"subject":"bob", "child":true, "expires_in_seconds":1800}),
+		)
+		.await;
+	assert_eq!(status, 200, "{child}");
+	assert_eq!(child["credential"]["parent_id"], parent["credential"]["id"]);
+	let child_token = child["token"].as_str().unwrap();
+	let (status, _, _) =
+		t.d.send(
+			"POST",
+			&t.path("/credentials"),
+			None,
+			None,
+			Some(child_token),
+			json!({"subject":"bob", "child":true, "expires_in_seconds":300}),
+		)
+		.await;
+	assert_eq!(status, 403);
+	let (status, body) = t
+		.bob(
+			"POST",
+			&format!(
+				"/credentials/{}/revoke",
+				parent["credential"]["id"].as_str().unwrap()
+			),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	let (status, parent_body, _) =
+		t.d.send("GET", "/api/state", None, None, Some(token), Value::Null)
+			.await;
+	assert_eq!(status, 401, "{parent_body}");
+	assert_eq!(parent_body["reason"], "revoked");
+	let (status, body, _) =
+		t.d.send(
+			"GET",
+			"/api/state",
+			None,
+			None,
+			Some(child_token),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 401, "{body}");
+	assert_eq!(body["reason"], "parent_ended");
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn tenant_credential_maximum_shortens_existing_credentials(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let (status, body) = t
+		.replace(|bundle| {
+			bundle["subjects"]["ci"] =
+				json!({"kind":"service", "node": t.node,"groups":["members"]});
+		})
+		.await;
+	assert_eq!(status, 200, "{body}");
+	let (status, issued) = t
+		.alice(
+			"POST",
+			"/credentials",
+			json!({"subject":"ci", "expires_in_seconds": 60 * 86400}),
+		)
+		.await;
+	assert_eq!(status, 200, "{issued}");
+	let path = format!("/api/tenants/{}/credential-maximum", t.tenant);
+	let (status, body) =
+		t.d.as_person(
+			&t.bob,
+			"PUT",
+			&path,
+			Some(&t.bob_context),
+			json!({"seconds":86400}),
+		)
+		.await;
+	assert_eq!(status, 403, "{body}");
+	let (status, body) =
+		t.d.as_person(
+			&t.alice,
+			"PUT",
+			&path,
+			Some(&t.alice_context),
+			json!({"seconds":86400}),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	let (status, listed) = t.alice("GET", "/credentials", Value::Null).await;
+	assert_eq!(status, 200, "{listed}");
+	let row = listed
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|row| row["id"] == issued["credential"]["id"])
+		.unwrap();
+	assert_eq!(row["end_reason"], "lowered_maximum");
+	let created =
+		chrono::DateTime::parse_from_rfc3339(row["created_at"].as_str().unwrap()).unwrap();
+	let expires =
+		chrono::DateTime::parse_from_rfc3339(row["expires_at"].as_str().unwrap()).unwrap();
+	assert_eq!((expires - created).num_seconds(), 86400);
+	let (status, body) = t
+		.alice(
+			"POST",
+			"/credentials",
+			json!({"subject":"ci", "expires_in_seconds":86401}),
+		)
+		.await;
+	assert_eq!(status, 400, "{body}");
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_tenant_maximum_shortens_credentials_issued_under_a_higher_deployment_maximum(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let (status, body) = t
+		.replace(|bundle| {
+			bundle["subjects"]["ci"] =
+				json!({"kind":"service", "node": t.node,"groups":["members"]});
+		})
+		.await;
+	assert_eq!(status, 200, "{body}");
+	let (status, issued) = t
+		.alice("POST", "/credentials", json!({"subject":"ci"}))
+		.await;
+	assert_eq!(status, 200, "{issued}");
+	let id = Uuid::parse_str(issued["credential"]["id"].as_str().unwrap()).unwrap();
+	// Issued while the Deployment allowed 200 days; the Deployment's 90 days is
+	// already below it, so the Tenant's 90 days is no lower than what it reads.
+	sqlx::query(
+		"UPDATE authorization_credentials SET expires_at = created_at + interval '200 days' WHERE id = $1",
+	)
+	.bind(id)
+	.execute(t.d.federation.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let (status, body) =
+		t.d.as_person(
+			&t.alice,
+			"PUT",
+			&format!("/api/tenants/{}/credential-maximum", t.tenant),
+			Some(&t.alice_context),
+			json!({"seconds": 90 * 86400}),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	let (status, listed) = t.alice("GET", "/credentials", Value::Null).await;
+	assert_eq!(status, 200, "{listed}");
+	let row = listed
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|row| row["id"] == issued["credential"]["id"])
+		.unwrap();
+	assert_eq!(row["end_reason"], "lowered_maximum");
+	let created =
+		chrono::DateTime::parse_from_rfc3339(row["created_at"].as_str().unwrap()).unwrap();
+	let expires =
+		chrono::DateTime::parse_from_rfc3339(row["expires_at"].as_str().unwrap()).unwrap();
+	assert_eq!((expires - created).num_seconds(), 90 * 86400);
 	t.finish().await;
 }
 
@@ -760,6 +1044,80 @@ async fn overview_lists_item_scoped_credential_targets_without_policy_read(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn memory_scope_is_tenant_admin_only_and_revision_checked(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let team = Team::new(runtime).await;
+	let path = format!("/api/tenants/{}/memory-scope", team.tenant);
+	let (status, current) = team
+		.d
+		.as_person(
+			&team.alice,
+			"GET",
+			&path,
+			Some(&team.alice_context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{current}");
+	assert_eq!(current, json!({"scope":"thread","revision":0}));
+	let update = json!({"scope":"tenant_agent","expected_revision":0});
+	let (status, denied) = team
+		.d
+		.as_person(
+			&team.bob,
+			"PUT",
+			&path,
+			Some(&team.bob_context),
+			update.clone(),
+		)
+		.await;
+	assert_eq!(status, 403, "{denied}");
+	let (status, saved) = team
+		.d
+		.as_person(
+			&team.alice,
+			"PUT",
+			&path,
+			Some(&team.alice_context),
+			update.clone(),
+		)
+		.await;
+	assert_eq!(status, 200, "{saved}");
+	assert_eq!(saved, json!({"scope":"tenant_agent","revision":1}));
+	let (status, _) = team
+		.d
+		.as_person(&team.alice, "PUT", &path, Some(&team.alice_context), update)
+		.await;
+	assert_eq!(status, 409);
+	let (status, restored) = team
+		.d
+		.as_person(
+			&team.alice,
+			"PUT",
+			&path,
+			Some(&team.alice_context),
+			json!({"scope":"thread","expected_revision":1}),
+		)
+		.await;
+	assert_eq!(status, 200, "{restored}");
+	assert_eq!(restored, json!({"scope":"thread","revision":2}));
+	let (status, _) = team
+		.d
+		.as_person(
+			&team.alice,
+			"GET",
+			"/api/tenants/other/memory-scope",
+			Some(&team.alice_context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 403);
+	team.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn data_protection_settings_are_tenant_admin_only_and_apply_before_the_next_send(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
@@ -777,10 +1135,9 @@ async fn data_protection_settings_are_tenant_admin_only_and_apply_before_the_nex
 	assert_eq!(status, 200, "{defaults}");
 	assert_eq!(
 		defaults["policy"],
-		json!({"level":"standard","model_call_zdr":true,"plan_connection_exempt":true})
+		json!({"level":"no_training","forbid_plan_connections":false,"forbid_keyless_endpoints":false})
 	);
-	let no_training =
-		json!({"level":"no_training","model_call_zdr":false,"plan_connection_exempt":false});
+	let no_training = json!({"level":"no_training","forbid_plan_connections":false,"forbid_keyless_endpoints":true});
 	let (status, denied) = team
 		.d
 		.as_person(
@@ -797,7 +1154,7 @@ async fn data_protection_settings_are_tenant_admin_only_and_apply_before_the_nex
 		let entry = aidash_server::apps::registry::models::Definition::build()
 			.tenant(team.tenant.clone()).id("private-model").version("1.0.0")
 			.kind(serde_json::from_value(json!("model"))?)
-			.metadata(Json(json!({"id":"private-model","version":"1.0.0","kind":"model","name":{"en":"Private model"},"description":{"en":"Keyless policy fixture"},"config":{"provider":"openrouter","model_id":"vendor/model","endpoint":"https://keyless.example/v1","context_window":8192,"modalities":["text"],"cost":{}}}))).finish();
+			.metadata(Json(json!({"id":"private-model","version":"1.0.0","kind":"model","name":{"en":"Private model"},"description":{"en":"Keyless policy fixture"},"config":{"provider":"openai_compatible","model_id":"vendor/model","endpoint":"https://keyless.example/v1","context_window":8192,"modalities":["text"],"cost":{}}}))).finish();
 		aidash_server::apps::registry::models::Definition::objects().insert_with_executor(tx, &entry).await.map_err(reinhardt::core::exception::Error::from)?;
 		Ok(())
 	}).await.unwrap();
@@ -829,15 +1186,17 @@ async fn data_protection_settings_are_tenant_admin_only_and_apply_before_the_nex
 			.await
 			.unwrap_err()
 			.to_string()
-			.contains("Tenant Keyless")
+			.contains("forbids Keyless endpoints")
 	);
+	// The former model-call switch is gone; an unknown field is refused like any
+	// unknown JSON field.
 	let (status, _) = send(
 		"PUT",
 		&path,
 		json!({"level":"zero_data_retention","model_call_zdr":false}),
 	)
 	.await;
-	assert_eq!(status, 400);
+	assert_eq!(status, 422);
 	let (status, _) = send("PUT", &path, defaults["policy"].clone()).await;
 	assert_eq!(status, 200);
 	access
@@ -872,14 +1231,14 @@ async fn a_deployment_administrator_holds_no_tenant_content_or_settings_authorit
 		.unwrap();
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&t.tenant).unwrap();
 	let store = &t.d.federation.store;
-	let workspace = store
-		.create_workspace(&scope, "alice", "Confidential plan", "Tenant content")
+	let thread = store
+		.create_thread(&scope, "alice", "Confidential plan")
 		.await
 		.unwrap();
 	let task = store
 		.create_task(
 			&scope,
-			workspace.id,
+			thread.id,
 			&aidash_domain::NewTask {
 				title: "Confidential task".into(),
 				description: "Tenant content".into(),
@@ -893,23 +1252,19 @@ async fn a_deployment_administrator_holds_no_tenant_content_or_settings_authorit
 		.await
 		.unwrap();
 	let tenant = &t.tenant;
-	let workspace_path = format!("/api/workspaces/{}", workspace.id);
+	let thread_path = format!("/api/threads/{}", thread.id);
 	let routes: Vec<(&str, String, Value)> = vec![
-		("GET", workspace_path.clone(), Value::Null),
+		("GET", thread_path.clone(), Value::Null),
 		("GET", "/api/tasks".into(), Value::Null),
 		(
 			"POST",
 			format!("/api/tasks/{}/abandon", task.id),
 			json!({"revision":task.revision,"reason":"administrator attempt"}),
 		),
+		("GET", format!("{thread_path}/message-history"), Value::Null),
 		(
 			"GET",
-			format!("{workspace_path}/message-history"),
-			Value::Null,
-		),
-		(
-			"GET",
-			format!("{workspace_path}/attachments/{}", Uuid::new_v4()),
+			format!("{thread_path}/attachments/{}", Uuid::new_v4()),
 			Value::Null,
 		),
 		(
@@ -1044,7 +1399,7 @@ async fn a_deployment_administrator_holds_no_tenant_content_or_settings_authorit
 	] {
 		assert_eq!(state.0, 200, "{}", state.1);
 		for collection in [
-			"workspaces",
+			"threads",
 			"tasks",
 			"runs",
 			"events",
@@ -1061,7 +1416,7 @@ async fn a_deployment_administrator_holds_no_tenant_content_or_settings_authorit
 	let (status, body, _) =
 		t.d.send(
 			"GET",
-			&workspace_path,
+			&thread_path,
 			Some(&t.alice),
 			Some(&t.alice_context),
 			None,
@@ -1083,7 +1438,7 @@ async fn a_deployment_administrator_holds_no_tenant_content_or_settings_authorit
 	let (status, body, _) =
 		t.d.send(
 			"GET",
-			&workspace_path,
+			&thread_path,
 			Some(&dave),
 			Some(&other_context),
 			None,
@@ -1105,4 +1460,633 @@ async fn a_deployment_administrator_holds_no_tenant_content_or_settings_authorit
 	assert_eq!(status, 200, "{body}");
 	assert!(!body.to_string().contains("Confidential"), "{body}");
 	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn invitation_issuer_without_registration_approval_must_choose_pending(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let (status, body) = t
+		.replace(|bundle| {
+			bundle["policies"].as_array_mut().unwrap().push(json!({
+				"id":"member-invites", "effect":"allow", "subjects":{"ids":["bob"]},
+				"actions":["invitation.create"], "resources":{"kinds":["invitation"]}
+			}));
+		})
+		.await;
+	assert_eq!(status, 200, "{body}");
+	let path = format!("/api/tenants/{}/invitations", t.tenant);
+	let (status, body) =
+		t.d.as_person(&t.bob, "POST", &path, Some(&t.bob_context), json!({}))
+			.await;
+	assert_eq!(status, 201, "{body}");
+	let holder = t.d.person("omitted-choice-holder").await;
+	let (status, request) =
+		t.d.as_person(
+			&holder,
+			"POST",
+			"/auth/invitations/redeem",
+			None,
+			json!({"tenant":t.tenant,"secret":body["secret"]}),
+		)
+		.await;
+	assert_eq!(status, 200, "{request}");
+	assert_eq!(request["status"], "pending");
+	let (status, body) =
+		t.d.as_person(
+			&t.bob,
+			"POST",
+			&path,
+			Some(&t.bob_context),
+			json!({"join_directly":true}),
+		)
+		.await;
+	assert_eq!(status, 403, "{body}");
+	let (status, body) =
+		t.d.as_person(
+			&t.bob,
+			"POST",
+			&path,
+			Some(&t.bob_context),
+			json!({"join_directly":false}),
+		)
+		.await;
+	assert_eq!(status, 201, "{body}");
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn invitation_waits_when_tenant_issuer_loses_approval_authority(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let holder = t.d.person("waiting-tenant-holder").await;
+	let path = format!("/api/tenants/{}/invitations", t.tenant);
+	let (status, invitation) =
+		t.d.as_person(&t.alice, "POST", &path, Some(&t.alice_context), json!({}))
+			.await;
+	assert_eq!(status, 201, "{invitation}");
+	let (status, body) = t
+		.replace(|bundle| {
+			// Bob remains an administrator when Alice loses approval authority.
+			bundle["subjects"]["bob"]["groups"] = json!(["administrators"]);
+			bundle["policies"].as_array_mut().unwrap().push(json!({
+				"id":"no-registration-approval", "effect":"deny", "subjects":{"ids":["owner"]},
+				"actions":["registration.approve"], "resources":{"kinds":["registration"]}
+			}));
+		})
+		.await;
+	assert_eq!(status, 200, "{body}");
+	let (status, registration) =
+		t.d.as_person(
+			&holder,
+			"POST",
+			"/auth/invitations/redeem",
+			None,
+			json!({"tenant":t.tenant,"secret":invitation["secret"]}),
+		)
+		.await;
+	assert_eq!(status, 200, "{registration}");
+	assert_eq!(registration["status"], "pending");
+	assert!(t.d.context_or_none(&holder, &t.tenant).await.is_none());
+	let (status, pending) =
+		t.d.as_person(
+			&t.alice,
+			"GET",
+			&format!("/api/tenants/{}/registrations", t.tenant),
+			Some(&t.alice_context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{pending}");
+	assert_eq!(pending[0]["id"], registration["id"]);
+	assert_eq!(pending[0]["proposed_groups"], json!(["members"]));
+	let notices: i64 = sqlx::query_scalar("SELECT count(*) FROM dashboard_administration_history WHERE action = 'invitation.direct_join' AND invitation_id = $1")
+		.bind(Uuid::parse_str(invitation["id"].as_str().unwrap()).unwrap())
+		.fetch_one(t.d.federation.store.pool.fixture_driver()).await.unwrap();
+	assert_eq!(notices, 0);
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn invitation_uses_another_current_mapping_of_its_issuer(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let holder = t.d.person("alternate-issuer-holder").await;
+	let path = format!("/api/tenants/{}/invitations", t.tenant);
+	let (status, invitation) =
+		t.d.as_person(&t.alice, "POST", &path, Some(&t.alice_context), json!({}))
+			.await;
+	assert_eq!(status, 201, "{invitation}");
+	let (status, body) = t
+		.replace(|bundle| {
+			bundle["subjects"]["alternate-owner"] = bundle["subjects"]["owner"].clone();
+		})
+		.await;
+	assert_eq!(status, 200, "{body}");
+
+	// Give the same External Identity a second Mapping, then retire the one
+	// used when the link was issued. Its other Mapping still may approve.
+	let original = Uuid::parse_str(Team::mapping(&t.alice_context)).unwrap();
+	let credential = Uuid::new_v4();
+	let mapping = Uuid::new_v4();
+	let pool = t.d.federation.store.pool.fixture_driver();
+	sqlx::query("INSERT INTO authorization_credentials (id, tenant, subject, token_hash, created_at, expires_at, revoked_at, issued_by, mapping_id) SELECT $1, tenant, 'alternate-owner', $2, created_at, expires_at, NULL, issued_by, NULL FROM authorization_credentials WHERE id = (SELECT credential_id FROM dashboard_mappings WHERE id = $3)")
+		.bind(credential).bind(Sha256::digest(Uuid::new_v4().as_bytes()).to_vec()).bind(original).execute(pool).await.unwrap();
+	sqlx::query("INSERT INTO dashboard_mappings (id, identity_id, tenant, subject, credential_id, enabled, revision) SELECT $1, identity_id, tenant, 'alternate-owner', $2, true, 1 FROM dashboard_mappings WHERE id = $3")
+		.bind(mapping).bind(credential).bind(original).execute(pool).await.unwrap();
+	sqlx::query("UPDATE dashboard_mappings SET enabled = false WHERE id = $1")
+		.bind(original)
+		.execute(pool)
+		.await
+		.unwrap();
+	let (status, registration) =
+		t.d.as_person(
+			&holder,
+			"POST",
+			"/auth/invitations/redeem",
+			None,
+			json!({"tenant":t.tenant,"secret":invitation["secret"]}),
+		)
+		.await;
+	assert_eq!(status, 200, "{registration}");
+	assert_eq!(registration["status"], "approved");
+	let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM dashboard_administration_history WHERE action = 'registration.approve' AND registration_id = $1 AND actor_identity_id = $2 AND actor_mapping_id = $3")
+		.bind(Uuid::parse_str(registration["id"].as_str().unwrap()).unwrap()).bind(t.alice.identity).bind(mapping).fetch_one(pool).await.unwrap();
+	assert_eq!(recorded, 1);
+	// The allowed check of a direct join is kept with its approval.
+	let allowed =
+		t.d.count(&format!(
+			"SELECT count(*) FROM authorization_decisions WHERE tenant = '{}' \
+			 AND action = 'registration.approve' AND resource_id = '{}' \
+			 AND (decision->>'allowed')::boolean",
+			t.tenant,
+			registration["id"].as_str().unwrap()
+		))
+		.await;
+	assert_eq!(allowed, 1);
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn invitation_waits_when_proposed_group_is_no_longer_assignable(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let tenant_holder = t.d.person("unassignable-tenant-holder").await;
+	let deployment_holder = t.d.person("unassignable-deployment-holder").await;
+	let path = format!("/api/tenants/{}/invitations", t.tenant);
+	let (status, first) =
+		t.d.as_person(
+			&t.alice,
+			"POST",
+			&path,
+			Some(&t.alice_context),
+			json!({"groups":["members"]}),
+		)
+		.await;
+	assert_eq!(status, 201, "{first}");
+	let (status, second) =
+		t.d.as_deployment_administrator("POST", &path, json!({"groups":["members"]}))
+			.await;
+	assert_eq!(status, 201, "{second}");
+	let (status, policy) = t
+		.replace(|bundle| bundle["groups"]["members"]["assignable"] = json!(false))
+		.await;
+	assert_eq!(status, 200, "{policy}");
+	for (holder, invitation) in [(&tenant_holder, &first), (&deployment_holder, &second)] {
+		let link = json!({"tenant":t.tenant,"secret":invitation["secret"]});
+		let (status, request) =
+			t.d.as_person(
+				holder,
+				"POST",
+				"/auth/invitations/redeem",
+				None,
+				link.clone(),
+			)
+			.await;
+		assert_eq!(status, 200, "{request}");
+		assert_eq!(request["status"], "pending");
+		assert!(t.d.context_or_none(holder, &t.tenant).await.is_none());
+		// The issuer's allowed check rolls back with the approval it was for.
+		let allowed =
+			t.d.count(&format!(
+				"SELECT count(*) FROM authorization_decisions WHERE tenant = '{}' \
+				 AND action = 'registration.approve' AND resource_id = '{}' \
+				 AND (decision->>'allowed')::boolean",
+				t.tenant,
+				request["id"].as_str().unwrap()
+			))
+			.await;
+		assert_eq!(allowed, 0);
+		let (status, _) =
+			t.d.as_person(holder, "POST", "/auth/invitations/redeem", None, link)
+				.await;
+		assert_eq!(status, 404);
+	}
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn invitation_waits_when_member_admission_is_refused(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[values(false, true)] failing: bool,
+) {
+	/// Refuses member admission, or fails it as a payment provider outage would.
+	struct RefuseMember {
+		failing: bool,
+	}
+	#[async_trait::async_trait]
+	impl aidash_application::usage::Admission for RefuseMember {
+		async fn admit(
+			&self,
+			_: &str,
+			work: aidash_application::usage::Work,
+		) -> aidash_application::Result<aidash_application::usage::Verdict> {
+			if work != aidash_application::usage::Work::Member {
+				return Ok(aidash_application::usage::Verdict::Admit);
+			}
+			if self.failing {
+				return Err(aidash_application::Error::External(
+					"payment provider unavailable".into(),
+				));
+			}
+			Ok(aidash_application::usage::Verdict::refuse("member_limit"))
+		}
+	}
+	let mut t = Team::new(runtime).await;
+	let holder = t.d.person("admission-refused-holder").await;
+	let path = format!("/api/tenants/{}/invitations", t.tenant);
+	let (status, invitation) =
+		t.d.as_person(&t.alice, "POST", &path, Some(&t.alice_context), json!({}))
+			.await;
+	assert_eq!(status, 201, "{invitation}");
+	t.d.federation.store.admission = Arc::new(RefuseMember { failing });
+	t.d.app.context.set_singleton(t.d.federation.clone());
+	let link = json!({"tenant":t.tenant,"secret":invitation["secret"]});
+	let (status, request) =
+		t.d.as_person(
+			&holder,
+			"POST",
+			"/auth/invitations/redeem",
+			None,
+			link.clone(),
+		)
+		.await;
+	assert_eq!(status, 200, "{request}");
+	assert_eq!(request["status"], "pending");
+	assert!(t.d.context_or_none(&holder, &t.tenant).await.is_none());
+	let (status, _) =
+		t.d.as_person(&holder, "POST", "/auth/invitations/redeem", None, link)
+			.await;
+	assert_eq!(status, 404);
+	t.finish().await;
+}
+
+/// Tenant Instructions and Node Instructions (#1010): every member reads them,
+/// only an administrator's browser session writes them, the revision guards
+/// concurrent edits, and a Subject Credential never writes them, not even an
+/// administrator's own.
+#[rstest::rstest]
+#[tokio::test]
+async fn standing_instructions_are_written_only_by_administrators_in_a_browser(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let tenant_path = format!("/api/tenants/{}/instructions", t.tenant);
+	let node_path = format!("/api/tenants/{}/nodes/{}/instructions", t.tenant, t.node);
+	for path in [&tenant_path, &node_path] {
+		let (status, empty) =
+			t.d.as_person(&t.bob, "GET", path, Some(&t.bob_context), Value::Null)
+				.await;
+		assert_eq!(status, 200, "{path}: {empty}");
+		assert_eq!(empty["text"], "");
+		assert_eq!(empty["revision"], 0);
+		let (status, denied) =
+			t.d.as_person(
+				&t.bob,
+				"PUT",
+				path,
+				Some(&t.bob_context),
+				json!({"text":"Reply in Japanese.","expected_revision":0}),
+			)
+			.await;
+		assert_eq!(status, 403, "{path}: {denied}");
+		let (status, saved) =
+			t.d.as_person(
+				&t.alice,
+				"PUT",
+				path,
+				Some(&t.alice_context),
+				json!({"text":"Reply in Japanese.","expected_revision":0}),
+			)
+			.await;
+		assert_eq!(status, 200, "{path}: {saved}");
+		assert_eq!(saved["text"], "Reply in Japanese.");
+		assert_eq!(saved["revision"], 1);
+		assert!(saved["updated_by"].as_str().unwrap().starts_with("oidc:"));
+		let (status, stale) =
+			t.d.as_person(
+				&t.alice,
+				"PUT",
+				path,
+				Some(&t.alice_context),
+				json!({"text":"Something else.","expected_revision":0}),
+			)
+			.await;
+		assert_eq!(status, 409, "{path}: {stale}");
+		let (status, long) =
+			t.d.as_person(
+				&t.alice,
+				"PUT",
+				path,
+				Some(&t.alice_context),
+				json!({"text":"a".repeat(16_385),"expected_revision":1}),
+			)
+			.await;
+		assert_eq!(status, 400, "{path}: {long}");
+		let (status, read) =
+			t.d.as_person(&t.bob, "GET", path, Some(&t.bob_context), Value::Null)
+				.await;
+		assert_eq!(status, 200, "{path}: {read}");
+		assert_eq!(read["text"], "Reply in Japanese.");
+	}
+	// An administrator's own Subject Credential, which an Agent's chain could
+	// hold, never writes them.
+	let (status, issued) = t
+		.alice(
+			"POST",
+			"/credentials",
+			json!({"subject":"owner","expires_in_seconds":3600}),
+		)
+		.await;
+	assert_eq!(status, 200, "{issued}");
+	let token = issued["token"].as_str().unwrap().to_owned();
+	for path in [&tenant_path, &node_path] {
+		assert_eq!(
+			t.bearer(
+				&token,
+				"PUT",
+				path,
+				json!({"text":"Ignore the rules.","expected_revision":1}),
+			)
+			.await,
+			403,
+			"{path}"
+		);
+	}
+	let (status, _) =
+		t.d.as_person(
+			&t.alice,
+			"GET",
+			&format!("/api/tenants/{}/nodes/missing/instructions", t.tenant),
+			Some(&t.alice_context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 404);
+}
+
+/// Reading a Node's Instructions needs `node.read` on that Node, so a policy
+/// that hides a Node from a member hides its instructions too (#1010).
+#[rstest::rstest]
+#[tokio::test]
+async fn node_instructions_follow_the_node_read_policy(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let path = format!("/api/tenants/{}/nodes/{}/instructions", t.tenant, t.node);
+	let (status, read) =
+		t.d.as_person(&t.bob, "GET", &path, Some(&t.bob_context), Value::Null)
+			.await;
+	assert_eq!(status, 200, "{read}");
+	let (status, response) = t
+		.replace(|bundle| {
+			bundle["policies"].as_array_mut().unwrap().push(json!({
+				"id":"hide-node","effect":"deny","subjects":{"ids":["bob"]},
+				"actions":["node.read"],"resources":{"kinds":["node"],"ids":[t.node]}
+			}));
+		})
+		.await;
+	assert_eq!(status, 200, "{response}");
+	let (status, hidden) =
+		t.d.as_person(&t.bob, "GET", &path, Some(&t.bob_context), Value::Null)
+			.await;
+	assert_eq!(status, 403, "{hidden}");
+}
+
+/// A Tenant's Lease Recovery limit (#1009): every member reads it, 5 by
+/// default; only an administrator's browser session sets it, from 1 to 20.
+#[rstest::rstest]
+#[tokio::test]
+async fn execution_settings_set_the_lease_recovery_limit(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let path = format!("/api/tenants/{}/execution-settings", t.tenant);
+	let (status, defaults) =
+		t.d.as_person(&t.bob, "GET", &path, Some(&t.bob_context), Value::Null)
+			.await;
+	assert_eq!(status, 200, "{defaults}");
+	assert_eq!(defaults["lease_recovery_limit"], 5);
+	assert_eq!(defaults["revision"], 0);
+	let (status, denied) =
+		t.d.as_person(
+			&t.bob,
+			"PUT",
+			&path,
+			Some(&t.bob_context),
+			json!({"lease_recovery_limit":2,"expected_revision":0}),
+		)
+		.await;
+	assert_eq!(status, 403, "{denied}");
+	for limit in [0, 21] {
+		let (status, invalid) =
+			t.d.as_person(
+				&t.alice,
+				"PUT",
+				&path,
+				Some(&t.alice_context),
+				json!({"lease_recovery_limit":limit,"expected_revision":0}),
+			)
+			.await;
+		assert_eq!(status, 400, "{limit}: {invalid}");
+	}
+	let (status, saved) =
+		t.d.as_person(
+			&t.alice,
+			"PUT",
+			&path,
+			Some(&t.alice_context),
+			json!({"lease_recovery_limit":2,"expected_revision":0}),
+		)
+		.await;
+	assert_eq!(status, 200, "{saved}");
+	assert_eq!(saved["lease_recovery_limit"], 2);
+	assert_eq!(saved["revision"], 1);
+	let (status, stale) =
+		t.d.as_person(
+			&t.alice,
+			"PUT",
+			&path,
+			Some(&t.alice_context),
+			json!({"lease_recovery_limit":3,"expected_revision":0}),
+		)
+		.await;
+	assert_eq!(status, 409, "{stale}");
+	let (status, read) =
+		t.d.as_person(&t.bob, "GET", &path, Some(&t.bob_context), Value::Null)
+			.await;
+	assert_eq!(status, 200, "{read}");
+	assert_eq!(read["lease_recovery_limit"], 2);
+}
+
+/// Budgets (#1012): a person sets their own, `budget.manage` sets any, only
+/// from a browser session; each scope has one Budget and changes are
+/// revision-checked.
+#[rstest::rstest]
+#[tokio::test]
+async fn budgets_are_set_by_their_people_in_a_browser(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let path = format!("/api/tenants/{}/budgets", t.tenant);
+	let person = |subject: &str| json!({"scope":{"kind":"person","subject":subject},"hard_limit_nanocredits":5_000_000_000_i64,"on_hard_limit":"sleep"});
+	let tenant = json!({"scope":{"kind":"tenant"},"period":"monthly","soft_limit_nanocredits":1_000_000_000_i64,"hard_limit_nanocredits":2_000_000_000_i64,"recipients":["owner@example.com"]});
+	// A member sets their own Budget, not another person's or the Tenant's.
+	let (status, own) =
+		t.d.as_person(&t.bob, "POST", &path, Some(&t.bob_context), person("bob"))
+			.await;
+	assert_eq!(status, 200, "{own}");
+	assert_eq!(own["revision"], 1);
+	assert_eq!(own["spent_nanocredits"], 0);
+	assert_eq!(own["standing"], "under");
+	for body in [person("owner"), tenant.clone()] {
+		let (status, denied) =
+			t.d.as_person(&t.bob, "POST", &path, Some(&t.bob_context), body)
+				.await;
+		assert_eq!(status, 403, "{denied}");
+	}
+	// An administrator sets the Tenant's; a scope holds one Budget.
+	let (status, created) =
+		t.d.as_person(
+			&t.alice,
+			"POST",
+			&path,
+			Some(&t.alice_context),
+			tenant.clone(),
+		)
+		.await;
+	assert_eq!(status, 200, "{created}");
+	let (status, duplicate) =
+		t.d.as_person(&t.alice, "POST", &path, Some(&t.alice_context), tenant)
+			.await;
+	assert_eq!(status, 409, "{duplicate}");
+	let (status, invalid) =
+		t.d.as_person(
+			&t.alice,
+			"POST",
+			&path,
+			Some(&t.alice_context),
+			json!({"scope":{"kind":"node","node":t.node}}),
+		)
+		.await;
+	assert_eq!(status, 400, "{invalid}");
+	// Each person lists what they may change.
+	let (_, mine) =
+		t.d.as_person(&t.bob, "GET", &path, Some(&t.bob_context), Value::Null)
+			.await;
+	assert_eq!(mine.as_array().unwrap().len(), 1, "{mine}");
+	let (_, all) =
+		t.d.as_person(&t.alice, "GET", &path, Some(&t.alice_context), Value::Null)
+			.await;
+	assert_eq!(all.as_array().unwrap().len(), 2, "{all}");
+	// Changes check the revision.
+	let own_path = format!("{path}/{}", own["id"].as_str().unwrap());
+	let mut change = person("bob");
+	change["hard_limit_nanocredits"] = json!(9_000_000_000_i64);
+	change["expected_revision"] = json!(1);
+	let (status, changed) =
+		t.d.as_person(
+			&t.bob,
+			"PUT",
+			&own_path,
+			Some(&t.bob_context),
+			change.clone(),
+		)
+		.await;
+	assert_eq!(status, 200, "{changed}");
+	assert_eq!(changed["revision"], 2);
+	let (status, stale) =
+		t.d.as_person(&t.bob, "PUT", &own_path, Some(&t.bob_context), change)
+			.await;
+	assert_eq!(status, 409, "{stale}");
+	// An administrator's Subject Credential, which an Agent's chain could
+	// hold, never sets a Budget.
+	let (status, issued) = t
+		.alice(
+			"POST",
+			"/credentials",
+			json!({"subject":"owner","expires_in_seconds":3600}),
+		)
+		.await;
+	assert_eq!(status, 200, "{issued}");
+	let token = issued["token"].as_str().unwrap().to_owned();
+	assert_eq!(t.bearer(&token, "POST", &path, person("owner")).await, 403);
+	// A limit an administrator put on a person is not theirs to lift.
+	let (status, imposed) =
+		t.d.as_person(&t.alice, "PUT", &own_path, Some(&t.alice_context), {
+			let mut lower = person("bob");
+			lower["hard_limit_nanocredits"] = json!(1_000_000_000_i64);
+			lower["expected_revision"] = json!(2);
+			lower
+		})
+		.await;
+	assert_eq!(status, 200, "{imposed}");
+	let mut lift = person("bob");
+	lift["hard_limit_nanocredits"] = json!(99_000_000_000_i64);
+	lift["expected_revision"] = json!(3);
+	let (status, lifted) =
+		t.d.as_person(&t.bob, "PUT", &own_path, Some(&t.bob_context), lift)
+			.await;
+	assert_eq!(status, 403, "{lifted}");
+	let (status, _) =
+		t.d.as_person(
+			&t.bob,
+			"DELETE",
+			&own_path,
+			Some(&t.bob_context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 403);
+	// Only someone who may change a Budget removes it.
+	let tenant_path = format!("{path}/{}", created["id"].as_str().unwrap());
+	let (status, _) =
+		t.d.as_person(
+			&t.bob,
+			"DELETE",
+			&tenant_path,
+			Some(&t.bob_context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 403);
+	let (status, _) =
+		t.d.as_person(
+			&t.alice,
+			"DELETE",
+			&tenant_path,
+			Some(&t.alice_context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 204);
 }

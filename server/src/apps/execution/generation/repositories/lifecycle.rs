@@ -13,6 +13,9 @@ use reinhardt::query::{
 use serde_json::{Value, json};
 
 use uuid::Uuid;
+
+pub(super) mod retirement_cleanup;
+
 pub(crate) struct NativeLifecycle<'a> {
 	pub runtime: &'a Federation,
 	pub transaction: &'a mut crate::database::native::Transaction,
@@ -31,7 +34,7 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 		job: &Request,
 	) -> aidash_application::Result<(i64, aidash_domain::generation::policy::Allowances)> {
 		let tx = &mut *self.transaction;
-		let (tokens, compaction_calls, embedding_calls, summary_calls): (i64, i64, i64, i64) = {
+		let (tokens, embedding_calls): (i64, i64) = {
 			let query_bind_1 = job.id;
 			crate::database::native::query_as(
 				&reinhardt::query::Query::select()
@@ -40,16 +43,8 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 						reinhardt::query::Alias::new("remaining_tokens"),
 					)
 					.expr_as(
-						reinhardt::query::Expr::cust("compaction_call_limit - compaction_calls"),
-						reinhardt::query::Alias::new("remaining_compaction_calls"),
-					)
-					.expr_as(
 						reinhardt::query::Expr::cust("embedding_call_limit - embedding_calls"),
 						reinhardt::query::Alias::new("remaining_embedding_calls"),
-					)
-					.expr_as(
-						reinhardt::query::Expr::cust("summary_call_limit - summary_calls"),
-						reinhardt::query::Alias::new("remaining_summary_calls"),
 					)
 					.from(reinhardt::query::Alias::new("generation_budgets"))
 					.and_where(SimpleExpr::CustomWithExpr(
@@ -59,22 +54,13 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 					.lock(reinhardt::query::LockType::Update)
 					.to_string(reinhardt::query::PostgresQueryBuilder),
 			)
-			.columns(&[
-				"remaining_tokens",
-				"remaining_compaction_calls",
-				"remaining_embedding_calls",
-				"remaining_summary_calls",
-			])
+			.columns(&["remaining_tokens", "remaining_embedding_calls"])
 			.fetch_one(&mut **tx)
 			.await?
 		};
 		Ok((
 			tokens,
-			aidash_domain::generation::policy::Allowances {
-				compaction_calls,
-				embedding_calls,
-				summary_calls,
-			},
+			aidash_domain::generation::policy::Allowances { embedding_calls },
 		))
 	}
 
@@ -89,9 +75,7 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 		let query_bind_1 = &job.tenant;
 		let query_bind_2 = &job.policy_id;
 		let query_bind_3 = unused;
-		let query_bind_4 = unused_calls.compaction_calls;
 		let query_bind_5 = unused_calls.embedding_calls;
-		let query_bind_6 = unused_calls.summary_calls;
 		crate::database::native::query(
 			&reinhardt::query::Query::update()
 				.table(reinhardt::query::Alias::new("generation_policies"))
@@ -103,24 +87,10 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 					),
 				)
 				.value_expr(
-					reinhardt::query::Alias::new("allocated_compaction_calls"),
-					SimpleExpr::CustomWithExpr(
-						"(allocated_compaction_calls - ?)".to_owned(),
-						vec![Expr::value(query_bind_4.to_owned()).into()],
-					),
-				)
-				.value_expr(
 					reinhardt::query::Alias::new("allocated_embedding_calls"),
 					SimpleExpr::CustomWithExpr(
 						"(allocated_embedding_calls - ?)".to_owned(),
 						vec![Expr::value(query_bind_5.to_owned()).into()],
-					),
-				)
-				.value_expr(
-					reinhardt::query::Alias::new("allocated_summary_calls"),
-					SimpleExpr::CustomWithExpr(
-						"(allocated_summary_calls - ?)".to_owned(),
-						vec![Expr::value(query_bind_6.to_owned()).into()],
 					),
 				)
 				.and_where(SimpleExpr::CustomWithExpr(
@@ -164,7 +134,7 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 	async fn cancel_runs(&mut self, job: &Request) -> aidash_application::Result<()> {
 		let mut query = Query::select()
 			.column(Alias::new("id"))
-			.from(Alias::new("runs"))
+			.from(Alias::new("task_executions"))
 			.and_where(reinhardt::query::ExprTrait::eq(
 				Expr::col("tenant"),
 				Expr::value(job.tenant.clone()),
@@ -172,10 +142,6 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 			.and_where(reinhardt::query::ExprTrait::eq(
 				Expr::col("node"),
 				Expr::value(job.node.as_str().to_owned()),
-			))
-			.and_where(reinhardt::query::ExprTrait::eq(
-				Expr::col("task_id"),
-				Expr::value(job.task_id),
 			))
 			.and_where(reinhardt::query::ExprTrait::eq(
 				Expr::col("home_node"),
@@ -193,6 +159,15 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 			.and_where(Expr::col("control").ne("CANCELLED"))
 			.lock(LockType::Update)
 			.to_owned();
+		// A local generated agent may work on any Task of its root person's
+		// chains (#1012 decision 49), so stopping it reaches every one of
+		// them; a foreign one works only on the Task it was prepared for.
+		if !job.is_local() {
+			query.and_where(reinhardt::query::ExprTrait::eq(
+				Expr::col("task_id"),
+				Expr::value(job.task_id),
+			));
+		}
 		if let Some(id) = job.admission_id {
 			query.and_where(reinhardt::query::ExprTrait::eq(
 				Expr::col("id"),
@@ -203,7 +178,30 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 			crate::database::native::query_scalar(&query.to_string(PostgresQueryBuilder))
 				.scalar_all(&mut **self.transaction)
 				.await?;
+		// Every end must take its Subnode locks before any control appends an event.
+		for &id in &ids {
+			crate::apps::execution::repositories::subnodes::lock_for_end(
+				&mut **self.transaction,
+				id,
+			)
+			.await?;
+		}
 		for id in ids {
+			// An earlier creator's cascade may already have cancelled this Run.
+			let raw: aidash_domain::run_state::RawRun = crate::database::query_as(
+				&Query::select()
+					.column(ColumnRef::Asterisk)
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_one(&mut **self.transaction)
+			.await?;
+			if raw.metadata.phase.is_terminal()
+				|| raw.metadata.control == aidash_domain::RunControl::Cancelled
+			{
+				continue;
+			}
 			self.runtime
 				.store
 				.control_in(
@@ -306,7 +304,7 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 
 	async fn retire_catalog(&mut self, job: &Request) -> aidash_application::Result<Option<i64>> {
 		let tx = &mut *self.transaction;
-		Ok({
+		let revision = {
 			let query_bind_1 = &job.tenant;
 			let query_bind_2 = &job.agent_id;
 			let query_bind_3 = &job.agent_version;
@@ -338,7 +336,13 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 			)
 			.scalar_optional(&mut **tx)
 			.await?
-		})
+		};
+		// A prepared or active version may have only its subject retired,
+		// including foreign versions previously published without Catalog Approval.
+		if revision.is_some() || job.prepared || job.status == "ACTIVE" {
+			retirement_cleanup::enqueue(tx, job.id).await?;
+		}
+		Ok(revision)
 	}
 
 	async fn record_retirement(
@@ -512,13 +516,13 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 
 	async fn event(
 		&mut self,
-		workspace: Uuid,
+		thread: Uuid,
 		kind: &str,
 		data: Value,
 	) -> aidash_application::Result<()> {
 		self.runtime
 			.store
-			.event(self.transaction, Some(workspace), kind, data)
+			.event(self.transaction, Some(thread), kind, data)
 			.await
 			.map(|_| ())
 			.map_err(Into::into)

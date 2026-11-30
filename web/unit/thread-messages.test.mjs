@@ -9,6 +9,9 @@ import {
   validRunMediaAttachments,
   runMediaAccept,
   validRunMediaRoute,
+  uploadDescription,
+  descriptionTooLong,
+  MAX_IMAGE_DESCRIPTION_CHARS,
 } from "../src/collaboration/conversation-model.ts";
 import {
   MAX_FILE_CITATIONS,
@@ -20,7 +23,6 @@ import {
 
 const message = (id, content = id) => ({
   message: { id, content, created_at: `2026-09-23T00:00:0${id}Z` },
-  thread_id: null,
 });
 
 test("unreadable attachments warn before posting and a changed set warns again", () => {
@@ -58,24 +60,17 @@ test("history is chronological and refreshed messages win over older pages", () 
   );
 });
 
-test("identical retry keeps its key and a different thread cannot reuse it", () => {
+test("identical retry keeps its key and another Thread cannot reuse it", () => {
   let n = 0;
   const key = () => String(++n);
-  const first = submissionFor(null, "channel", null, "  hello  ", key);
+  const first = submissionFor(null, "channel", "  hello  ", key);
   assert.equal(first.content, "hello");
-  assert.equal(
-    submissionFor(first, "channel", null, "hello", key).key,
-    first.key,
-  );
-  for (const [workspace, thread, content] of [
-    ["channel", "thread", "hello"],
-    ["other-channel", null, "hello"],
-    ["channel", null, "changed"],
+  assert.equal(submissionFor(first, "channel", "hello", key).key, first.key);
+  for (const [thread, content] of [
+    ["other-channel", "hello"],
+    ["channel", "changed"],
   ]) {
-    assert.notEqual(
-      submissionFor(first, workspace, thread, content, key).key,
-      first.key,
-    );
+    assert.notEqual(submissionFor(first, thread, content, key).key, first.key);
   }
 });
 
@@ -86,24 +81,21 @@ test("empty page list remains empty without inventing conversation data", () => 
 test("message retry identity includes attachment order", () => {
   let n = 0;
   const key = () => String(++n);
-  const first = submissionFor(null, "workspace", null, "source", key, [
-    "b",
-    "a",
-  ]);
+  const first = submissionFor(null, "thread", "source", key, ["b", "a"]);
   assert.notEqual(
-    submissionFor(first, "workspace", null, "source", key, ["a", "b"]).key,
+    submissionFor(first, "thread", "source", key, ["a", "b"]).key,
     first.key,
   );
   assert.equal(
-    submissionFor(first, "workspace", null, "source", key, ["b", "a"]).key,
+    submissionFor(first, "thread", "source", key, ["b", "a"]).key,
     first.key,
   );
   assert.notEqual(
-    submissionFor(first, "workspace", null, "source", key, ["b"]).key,
+    submissionFor(first, "thread", "source", key, ["b"]).key,
     first.key,
   );
   assert.notEqual(
-    submissionFor(first, "workspace", null, "source", key, []).key,
+    submissionFor(first, "thread", "source", key, []).key,
     first.key,
   );
 });
@@ -155,7 +147,7 @@ test("run media routes require one current route for every selected format", () 
 
 test("participants keep node and version identity and prefer a still-active run", async () => {
   const { channelAgents } = await import(
-    "../src/collaboration/workspace-model.ts"
+    "../src/collaboration/thread-model.ts"
   );
   const located = (node, id, phase, updated_at, version = "1.0.0") => ({
     node,
@@ -189,27 +181,17 @@ test("participants keep node and version identity and prefer a still-active run"
 test("message retry identity includes cited File versions", () => {
   let n = 0;
   const key = () => String(++n);
-  const first = submissionFor(
-    null,
-    "workspace",
-    null,
-    "source",
-    key,
-    [],
-    ["area:one"],
-  );
+  const first = submissionFor(null, "thread", "source", key, [], ["area:one"]);
   assert.equal(
-    submissionFor(first, "workspace", null, "source", key, [], ["area:one"])
-      .key,
+    submissionFor(first, "thread", "source", key, [], ["area:one"]).key,
     first.key,
   );
   assert.notEqual(
-    submissionFor(first, "workspace", null, "source", key, [], ["area:two"])
-      .key,
+    submissionFor(first, "thread", "source", key, [], ["area:two"]).key,
     first.key,
   );
   assert.notEqual(
-    submissionFor(first, "workspace", null, "source", key, [], []).key,
+    submissionFor(first, "thread", "source", key, [], []).key,
     first.key,
   );
 });
@@ -265,4 +247,26 @@ test("a remote citation pins its source Run in the message payload", () => {
   assert.deepEqual(fileCitationPayload([citation]), [
     { area_id: "remote-area", file_id: "version", run_id: "source-run" },
   ]);
+});
+
+test("only an image sends its trimmed Image Description", () => {
+  assert.equal(
+    uploadDescription("image/png", "  A red bicycle  "),
+    "A red bicycle",
+  );
+  assert.equal(uploadDescription("image/png", "   "), undefined);
+  assert.equal(uploadDescription("image/png", undefined), undefined);
+  assert.equal(uploadDescription("text/plain", "Notes"), undefined);
+});
+
+test("a long Image Description is reported, not dropped, in characters", () => {
+  const japanese = "画".repeat(MAX_IMAGE_DESCRIPTION_CHARS);
+  assert.equal(descriptionTooLong(japanese), false);
+  assert.equal(uploadDescription("image/jpeg", japanese), japanese);
+  assert.equal(descriptionTooLong(`${japanese}画`), true);
+  assert.equal(
+    uploadDescription("image/jpeg", `${japanese}画`),
+    `${japanese}画`,
+  );
+  assert.equal(descriptionTooLong(undefined), false);
 });

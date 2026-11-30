@@ -20,10 +20,10 @@ pub struct Task {
 	#[rel(
 		foreign_key,
 		shared_fields = ["tenant"],
-		db_constraint = "tasks_workspace_id_fkey",
+		db_constraint = "tasks_thread_id_fkey",
 		db_index = false
 	)]
-	pub workspace: ForeignKeyField<crate::apps::workspaces::models::Workspace>,
+	pub thread: ForeignKeyField<crate::apps::workspaces::models::Thread>,
 	#[field(field_type = "text")]
 	pub title: String,
 	#[field(field_type = "text")]
@@ -32,6 +32,8 @@ pub struct Task {
 	pub status: TaskStatus,
 	#[field]
 	pub requirements: Json<Value>,
+	#[field(null = true)]
+	pub journal_range: Option<Json<Value>>,
 	#[field(field_type = "text", null = true)]
 	pub owner: Option<String>,
 	#[field(field_type = "text")]
@@ -47,6 +49,8 @@ pub struct Task {
 		null = true
 	)]
 	pub parent: ForeignKeyField<crate::apps::workspaces::models::Task>,
+	#[field(null = true)]
+	pub started_by_duty: Option<Uuid>,
 	#[field(default = 0)]
 	pub revision: i64,
 	#[field(field_type = "text", null = true)]

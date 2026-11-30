@@ -207,7 +207,7 @@ async fn each_request_carries_a_token_minted_for_it() {
 		.await
 		.unwrap();
 	// Assert
-	assert_eq!(reply.body["headers"]["protocol"], "0.5");
+	assert_eq!(reply.body["headers"]["protocol"], "0.6");
 	assert_eq!(reply.body["body"], json!({"revision":42}));
 	let mut headers = HeaderMap::new();
 	headers.insert(
@@ -376,6 +376,11 @@ async fn a_plaintext_network_endpoint_cannot_receive_tokens() {
 	None,
 	Some("future_failure"),
 	Some(aidash_domain::semantic::Failure::ContextBudget)
+)]
+#[case::index_repair(
+	Some("index_repair"),
+	Some("unavailable"),
+	Some(aidash_domain::semantic::Failure::IndexRepair)
 )]
 #[case::ordinary(None, None, None)]
 #[tokio::test]

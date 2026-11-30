@@ -44,7 +44,7 @@ struct State {
 struct World(Arc<Mutex<State>>);
 fn config() -> EmbeddingConfig {
 	EmbeddingConfig {
-		provider: "openai".into(),
+		provider: "openai_compatible".into(),
 		endpoint: "https://embedding.example/v1".into(),
 		provider_credential: None,
 		model: "fixture".into(),
@@ -430,7 +430,7 @@ async fn authority_and_all_ancestors_commit_before_returning_a_receipt(
 	assert_eq!(first, &state.ledger.attempts[&Uuid::from_u128(22)]);
 	assert_eq!(
 		(
-			first.workspace,
+			first.thread,
 			first.origin,
 			first.request_bytes,
 			first.amount
@@ -595,6 +595,24 @@ async fn rejected_authority_or_provider_pins_never_charge_ancestors(
 		);
 	} else {
 		assert!(matches!(result, Err(Error::Forbidden)));
+	}
+	let optional = authorize_for_search(
+		&mut Authority(world.clone()),
+		"aidash://origin",
+		&config(),
+		true,
+	)
+	.await;
+	if matches!(
+		reason,
+		"missing_embedding_parent"
+			| "provider_revision_parent"
+			| "wrong_kind"
+			| "changed_configuration"
+	) {
+		assert!(matches!(optional, Err(Error::SemanticUnavailable)));
+	} else {
+		assert!(matches!(optional, Err(Error::Forbidden)));
 	}
 	assert_empty(&world);
 	assert!(

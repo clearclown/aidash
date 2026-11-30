@@ -2,7 +2,7 @@
 use super::{RecoveryRepository, store::run_state::FailureDelivery};
 use crate::{
 	Error as NativeError,
-	authorization::execution::{self, DeliveryGuard, Guard},
+	authorization::execution::{self, DeliveryGuard, Guard, GuardEntry},
 	federation::{Federation, Home},
 	store::Store,
 	transactions::gate::ReadLease,
@@ -14,7 +14,7 @@ use aidash_application::{
 		ExecutionRecoveryStore,
 		execution::{
 			terminal::{FailureScope, TerminalRepository},
-			worker::{WorkerLeases, WorkerStep},
+			worker::{Admission, WorkerLeases, WorkerStep},
 		},
 	},
 	recovery::{AuthorityFailure, ExecutionFailure},
@@ -47,7 +47,10 @@ impl WorkerLeases for Leases {
 		self.store
 			.renew_lease(&claimed(), run, token, seconds)
 			.await
-			.map_err(Into::into)
+			.map_err(|error| {
+				self.store.recovery_cursors.outage.note(&error, seconds);
+				error.into()
+			})
 	}
 	fn transient(&self, error: &Error) -> bool {
 		matches!(
@@ -76,6 +79,72 @@ pub(crate) struct Step {
 	pub(crate) visibility: ReadLease,
 	/// The Run's Tenant, known once the step is admitted.
 	pub(crate) tenant: Option<String>,
+	pub(crate) offloaded: Vec<aidash_application::context::offload::JournalRange>,
+}
+impl Step {
+	/// A lease is only a scheduling claim. Open the Stint after entry
+	/// authorizes a runnable phase and confirms its turn in the Working Area.
+	async fn open_stint(&mut self, token: Uuid) -> Result<()> {
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
+			QueryStatementBuilder as _,
+		};
+
+		if !matches!(
+			self.run.phase(),
+			aidash_domain::RunPhase::Ready
+				| aidash_domain::RunPhase::Thinking
+				| aidash_domain::RunPhase::ToolCall
+		) {
+			return Ok(());
+		}
+		let open = Query::select()
+			.expr(Expr::val(1))
+			.from(Alias::new("stints"))
+			.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)))
+			.and_where(Expr::col("ended_at").is_null())
+			.to_owned();
+		let execution = Query::select()
+			.expr(Expr::value(Uuid::new_v4()))
+			.columns(["tenant", "id", "agent_id", "agent_version", "node"].map(Alias::new))
+			.expr(Expr::current_timestamp())
+			.column(Alias::new("lease_owner"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(self.run.id)))
+			.and_where(Expr::col("lease_owner").eq(Expr::value(token)))
+			.and_where(Expr::col("lease_until").gt(Expr::current_timestamp()))
+			.and_where(Expr::col("control").eq("ACTIVE"))
+			.and_where(Expr::exists(open).not())
+			.lock(reinhardt::query::LockType::NoKeyUpdate)
+			.to_owned();
+		let insert = Query::insert()
+			.into_table(Alias::new("stints"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"run_id",
+					"agent_id",
+					"agent_version",
+					"node",
+					"started_at",
+					"lease_owner",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(execution)
+			.on_conflict(OnConflict::new().do_nothing().to_owned())
+			.to_string(PostgresQueryBuilder);
+		self.federation
+			.store
+			.pool
+			.atomic(&claimed(), async |tx| {
+				crate::database::native::query(&insert).execute(tx).await?;
+				Ok(())
+			})
+			.await?;
+		Ok(())
+	}
 }
 #[async_trait]
 impl WorkerStep for Step {
@@ -119,7 +188,7 @@ impl WorkerStep for Step {
 			.await
 			.map_err(Into::into)
 	}
-	async fn admit(&mut self) -> Result<()> {
+	async fn admit(&mut self) -> Result<Admission> {
 		// A new step is new work: it waits behind an Authority Change, giving up
 		// its visibility lease while it does (ADR 0121). A Run whose Tenant cannot
 		// be read goes on to `Guard::begin`, which meets the same failure itself.
@@ -132,10 +201,32 @@ impl WorkerStep for Step {
 			.await?;
 			self.tenant = Some(tenant.as_str().to_owned());
 		}
-		self.guard = Some(Guard::begin(&self.federation, &self.run).await?);
-		Ok(())
+		match Guard::begin(&self.federation, &self.run).await? {
+			GuardEntry::Ready(guard) => {
+				self.guard = Some(*guard);
+				Ok(Admission::Ready)
+			}
+			GuardEntry::Queued(notice) => {
+				if let Some(notice) = notice {
+					let home = Home::for_delivery(self.federation.clone(), self.run.metadata());
+					// The queue row has committed. Delivery is one best-effort
+					// attempt and cannot delay releasing this worker lease.
+					drop(tokio::spawn(async move {
+						let run = notice.run_id;
+						if let Err(error) = home
+							.command::<serde_json::Value>("run_queued", serde_json::json!(notice))
+							.await
+						{
+							tracing::warn!(%error, %run, "remote queue notice could not be delivered");
+						}
+					}));
+				}
+				Ok(Admission::Queued)
+			}
+		}
 	}
 	async fn invoke(&mut self, token: Uuid) -> Result<()> {
+		self.open_stint(token).await?;
 		let environment = crate::bootstrap::execution_environment(
 			&self.federation,
 			self.guard.as_ref(),
@@ -146,19 +237,39 @@ impl WorkerStep for Step {
 			store: &self.federation.store,
 			tenant: self.tenant.as_deref(),
 		};
-		aidash_harness::agent::Executor::new(&environment)
+		let result = aidash_harness::agent::Executor::new(&environment)
 			.advance(&mut self.run, token, &mut visibility)
-			.await
+			.await;
+		self.offloaded = environment.take_offloaded();
+		result
 	}
 	async fn finish_authority(&mut self, result: Result<()>) -> Result<()> {
-		if let Some(guard) = self.guard.take() {
+		let result = if let Some(guard) = self.guard.take() {
 			guard
 				.finish(result.map_err(NativeError::from))
 				.await
 				.map_err(Into::into)
 		} else {
 			result
+		};
+		if result.is_ok() && !self.offloaded.is_empty() {
+			let queue = std::sync::Arc::new(
+				crate::apps::knowledge::repositories::engine_jobs::offloads::OffloadQueue {
+					store: self.federation.store.clone(),
+				},
+			);
+			// The extraction runs detached after the commit; the step does not wait for it.
+			drop(
+				crate::apps::knowledge::repositories::engine_jobs::offloads::schedule(
+					queue,
+					self.run.id,
+					std::mem::take(&mut self.offloaded),
+				),
+			);
+		} else {
+			self.offloaded.clear();
 		}
+		result
 	}
 	async fn resume_visibility(&mut self) -> Result<()> {
 		self.visibility
@@ -262,6 +373,7 @@ impl FailureScope for Failure {
 				&self.record.metadata,
 				status,
 				self.guard.as_ref().and_then(DeliveryGuard::local_authority),
+				self.record.target.reason(),
 			)
 			.await
 			.map_err(Into::into)
@@ -283,7 +395,7 @@ impl FailureScope for Failure {
 				&self.record.metadata,
 				self.token,
 				&failure.reason(),
-				"run.authorization_blocked",
+				"execution.authorization_blocked",
 				failure.refusal(),
 			)
 			.await
@@ -303,15 +415,27 @@ impl FailureScope for Failure {
 	}
 }
 
+/// The service a Run waits for while native memory is closed (ADR 0129).
+const MEMORY: &str = "Native memory";
+
 /// Keep backend codes and native failure identity out of the application use case.
 pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 	match error {
+		NativeError::QueueLimit => ExecutionFailure::QueueLimit,
 		// A local embedding or vector outage is typed `Unavailable` where it
 		// occurs, so it retries and pauses like a Home one. `SemanticUnavailable`
 		// also reports invariant and allowance violations, which never retry.
 		NativeError::RemoteSemantic(reason) => ExecutionFailure::Semantic(*reason),
 		NativeError::Context(reason) => ExecutionFailure::Context(*reason),
+		NativeError::ProjectionRetired(reason) => {
+			ExecutionFailure::ProjectionRetired(reason.clone())
+		}
 		NativeError::DeciderOutage => ExecutionFailure::DeciderOutage,
+		NativeError::MemoryClosed => ExecutionFailure::ServiceOutage(MEMORY.into()),
+		NativeError::BudgetExhausted { stop, message } => ExecutionFailure::Budget {
+			stop: *stop,
+			message: message.clone(),
+		},
 		NativeError::NodeUnreachable { node, after_effect } => ExecutionFailure::NodeUnreachable {
 			node: node.clone(),
 			retry: !after_effect,
@@ -321,7 +445,9 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		NativeError::ContextOverflow => ExecutionFailure::Context(
 			aidash_domain::context::recovery::Failure::OverflowRetriesExhausted,
 		),
-		NativeError::Forbidden | NativeError::Unauthorized => {
+		NativeError::Forbidden
+		| NativeError::Unauthorized
+		| NativeError::CredentialForbidden(_) => {
 			ExecutionFailure::Authority(AuthorityFailure::Denied(None))
 		}
 		NativeError::AuthorityRefused(refusal) => {
@@ -329,6 +455,9 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		}
 		NativeError::IdentityStatusUnavailable => {
 			ExecutionFailure::Authority(AuthorityFailure::IdentityUnavailable)
+		}
+		NativeError::AccountSuspended { epoch } => {
+			ExecutionFailure::Authority(AuthorityFailure::AccountSuspended { epoch: *epoch })
 		}
 		NativeError::MediaRouteUnavailable { .. } => {
 			ExecutionFailure::MediaRoute(error.to_string())
@@ -356,8 +485,12 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			status: Some(*status),
 			message: error.to_string(),
 		},
-		// The owner must act (connect, reconnect or wait for their plan's
-		// limit); retrying the same Run would not help (ADR 0007).
+		// A reached usage limit lifts by itself, so the Run waits for it (ADR
+		// 0129). For every other plan failure the owner must act (connect or
+		// reconnect); retrying the same Run would not help (ADR 0007).
+		NativeError::Plan(aidash_domain::plan_connections::Failure::UsageLimit) => {
+			ExecutionFailure::PlanAllowance(error.to_string())
+		}
 		NativeError::Plan(_) => ExecutionFailure::Inference {
 			transport: false,
 			status: None,

@@ -5,7 +5,7 @@ An Agent can bind the Deployment's standard Provider tools:
 `provider.openrouter.datetime` and `provider.openrouter.fusion`, version `1.0.0`.
 Each definition and its one-tool bundle require Catalog Approval. A Tenant cannot
 replace these definitions. The approval is the only consent; Provider tools do
-not use runtime Approval Rules or Web disclosure approvals.
+not use runtime Approval Rules or Tool call approvals.
 
 Only Run inference on OpenRouter with the Tenant's OpenRouter Provider Credential
 may send them. Plan Connections, Keyless calls, maintenance, Deciders and
@@ -69,7 +69,7 @@ Thread inspection shows them read-only from paged Context Journal entries, so co
 on the Inference Attempt's Usage Record alongside OpenRouter's exact total cost;
 the Run-linked Usage Records remain the cost ledger. No separate tool Request
 Estimate or duplicate cost charge is manufactured. URLs, snippets and Fusion
-results never create Research Sources, Evidence fragments or Source citations.
+results are recorded in the Context Journal like any other provider activity.
 
 Registry migration `0061_provider_tools` extends the installed Tool descriptor and
 Agent Binding validation functions while preserving the earlier contracts and
@@ -133,7 +133,7 @@ container id and network policy. The remote container is created lazily by
 OpenRouter, and later sends and worker recovery reuse the durable pin. The
 network policy defaults to `disabled`; a Binding may instead pin at most 32
 exact lowercase hostnames. Wildcards, unrestricted egress, local/native engines,
-caller-selected container ids and attached workspace files are refused. The
+caller-selected container ids and attached thread files are refused. The
 policy cannot change during a Run. Ended Runs cannot initiate another shell send.
 
 **Aidash does not delete containers.** OpenRouter exposes no container deletion
@@ -172,7 +172,7 @@ to the Run's signed shell container.
 | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `bash`, including `engine: openrouter` | Messages-only; Aidash does not implement that transport. Client-side bash is also outside the Provider tool execution boundary.                                                                       |
 | `apply_patch`                          | OpenRouter validates a patch but requires the client to execute it and return a result. There is no provider-owned patch executor to bind here.                                                       |
-| `files`                                | API-key-wide workspace access, indefinite storage and no configurable per-call file count, size or path limits; mandatory Binding bounds cannot be guaranteed.                                        |
+| `files`                                | API-key-wide thread access, indefinite storage and no configurable per-call file count, size or path limits; mandatory Binding bounds cannot be guaranteed.                                           |
 | `image_generation`                     | The documented tool has no enforceable image-count parameter; size/options depend on the chosen image model. A bounded image contract is needed before adding it. The outer broker remains text-only. |
 
 Registry migration `0062_provider_warning_tools` extends the previous closed union

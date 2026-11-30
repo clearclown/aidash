@@ -597,7 +597,12 @@ impl ModelProvider for NeverInfer {
 	}
 }
 impl SandboxModels for Repository {
-	fn provider(&self, tenant: &str, model: ModelConfig) -> Result<Arc<dyn ModelProvider>> {
+	fn provider(
+		&self,
+		tenant: &str,
+		_: &EntityRef,
+		model: ModelConfig,
+	) -> Result<Arc<dyn ModelProvider>> {
 		assert_eq!(tenant, draft().tenant);
 		assert_eq!(model.model_id, "model");
 		let mut s = self.state.lock().unwrap();
@@ -661,7 +666,8 @@ async fn admission_preserves_current_authority_locks_and_exact_plugin_indices() 
 		assert!(!names.contains(&excluded));
 	}
 	assert_eq!(admitted.job.request.max_output_tokens, 96);
-	assert_eq!(admitted.job.agent_max_steps, 5);
+	// Agents have no step limit (#1009); the test keeps its own.
+	assert_eq!(admitted.job.agent_max_steps, i32::MAX);
 	assert_eq!(admitted.job.limits.max_steps, 3);
 	assert_eq!(admitted.job.pinned_draft.revision, 7);
 	assert_eq!(
@@ -670,12 +676,13 @@ async fn admission_preserves_current_authority_locks_and_exact_plugin_indices() 
 	);
 	assert_eq!(
 		admitted.session.scenario,
-		json!({"mode":"simulated","profile_id":null,"profile_revision":null,"continue_from":null,"fixtures":{},"binding_snapshot":crate::test_support::resolve("aidash://fixture",&agent(),false,(0..3).map(|i|crate::test_support::http_tool("aidash://fixture",&format!("tool_{i}"),&format!("plugin_{i}"))).collect()),"plugin_tools":{"servers":[],"findings":[]}})
+		json!({"mode":"simulated","profile_id":null,"profile_revision":null,"continue_from":null,"fixtures":{},"binding_snapshot":crate::test_support::resolve("aidash://fixture",&agent(),false,(0..3).map(|i|crate::test_support::http_tool("aidash://fixture",&format!("tool_{i}"),&format!("plugin_{i}"))).collect()).for_workbench_test(),"plugin_tools":{"servers":[],"findings":[]}})
 	);
-	let aidash_domain::provider::ModelContext::Legacy(context) = &admitted.job.request.context
+	let aidash_domain::provider::ModelContext::Native(context) = &admitted.job.request.context
 	else {
-		panic!("Legacy request context");
+		panic!("Native request context");
 	};
+	let context: Value = serde_json::from_str(&context.volatile).unwrap();
 	assert!(!context.as_object().unwrap().contains_key("conversation"));
 }
 #[tokio::test]
@@ -716,10 +723,11 @@ async fn continuation_reuses_only_the_matching_completed_conversation() {
 			json!({"role":"user","content":"current"})
 		]
 	);
-	let aidash_domain::provider::ModelContext::Legacy(context) = &admitted.job.request.context
+	let aidash_domain::provider::ModelContext::Native(context) = &admitted.job.request.context
 	else {
-		panic!("Legacy request context");
+		panic!("Native request context");
 	};
+	let context: Value = serde_json::from_str(&context.volatile).unwrap();
 	assert_eq!(
 		context["conversation"],
 		json!(admitted.job.initial_conversation)
@@ -870,7 +878,7 @@ async fn cancellation_during_authorization_releases_the_exclusive_draft_scope() 
 #[tokio::test]
 async fn sole_skill_source_instructions_are_included_in_the_admitted_request(#[case] root: bool) {
 	let mut repository = Repository::new();
-	let instructions = "---\nname: fixture-skill\ndescription: skill source fixture\n---\nAlways inspect the selected workspace.";
+	let instructions = "---\nname: fixture-skill\ndescription: skill source fixture\n---\nAlways inspect the selected thread.";
 	let attachment = aidash_domain::capabilities::skills::imported(
 		format!("area:{}:.agents/skills/fixture", Uuid::from_u128(10)),
 		instructions.into(),
@@ -910,7 +918,7 @@ async fn sole_skill_source_instructions_are_included_in_the_admitted_request(#[c
 			.job
 			.request
 			.instructions
-			.contains("Always inspect the selected workspace.")
+			.contains("Always inspect the selected thread.")
 	);
 	assert!(admitted.job.request.instructions.contains("fixture-skill"));
 	assert!(repository.state.lock().unwrap().committed);
@@ -935,7 +943,7 @@ async fn unresolved_mounted_skill_context_cannot_produce_behavioral_evidence() {
 async fn deferred_agents_simulate_the_selected_first_request(#[case] attachment: bool) {
 	let mut repository = Repository::new();
 	repository.deferred = true;
-	let instructions = "---\nname: fixture-skill\ndescription: skill source fixture\n---\nAlways inspect the selected workspace.";
+	let instructions = "---\nname: fixture-skill\ndescription: skill source fixture\n---\nAlways inspect the selected thread.";
 	if attachment {
 		let attachment = aidash_domain::capabilities::skills::imported(
 			"fixture".into(),
@@ -970,7 +978,7 @@ async fn deferred_agents_simulate_the_selected_first_request(#[case] attachment:
 		assert!(
 			!request
 				.instructions
-				.contains("Always inspect the selected workspace.")
+				.contains("Always inspect the selected thread.")
 		);
 	} else {
 		assert!(names.contains("plugin_0"));
@@ -1075,7 +1083,13 @@ async fn listing_reservation_does_not_charge_an_unavailable_warning_to_the_final
 	let admitted = admit(&repository.admission(), draft().id, request)
 		.await
 		.unwrap();
-	let final_bytes = serde_json::to_vec(&admitted.job.request).unwrap().len();
+	let final_bytes = admitted
+		.job
+		.request
+		.model_input_body()
+		.unwrap()
+		.to_string()
+		.len();
 	assert!(
 		!admitted
 			.job
@@ -1094,7 +1108,13 @@ async fn listing_reservation_does_not_charge_an_unavailable_warning_to_the_final
 		.await
 		.expect("the actual final request fits exactly within the input byte limit");
 	assert_eq!(
-		serde_json::to_vec(&admitted.job.request).unwrap().len(),
+		admitted
+			.job
+			.request
+			.model_input_body()
+			.unwrap()
+			.to_string()
+			.len(),
 		final_bytes
 	);
 	assert_eq!(sessions.listings().len(), 1);

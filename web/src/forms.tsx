@@ -1,3 +1,4 @@
+import { useTaskPickerPages } from "./task-picker-pages";
 import { contextSourceConfiguration } from "./context-source-model";
 import { selfHostedPlanConnections } from "@slots/plan-connections";
 import { coordinatorDefaults, hasInstructionalBinding } from "./agent-bindings";
@@ -43,13 +44,13 @@ import { useNodes } from "./nodes";
 import { RegistryModelPicker } from "./registry-model-picker";
 import { PlanModelPicker } from "./plan-model-picker";
 import { OpenRouterModelPicker } from "./openrouter-model-picker";
+import { EmbeddingModelFields } from "./embedding-model-fields";
 import { useForm } from "@tanstack/react-form";
 import { Field, useAgentLabel, useEntityLabel, useI18n } from "./ui";
 import type { State, EntityRef, Discovery, Task } from "./types";
 import {
-  conversationCreate,
   scratchList,
-  workspaceCreate,
+  threadCreate,
   taskCreate,
   registryCreate,
   personalAgentCreate,
@@ -57,7 +58,7 @@ import {
 } from "./generated/aidash";
 export type Submit = (request: () => Promise<unknown>) => Promise<boolean>;
 /**
- * Where a new Workspace goes: the Node the person works in, unless the Tenant
+ * Where a new Thread goes: the Node the person works in, unless the Tenant
  * has others to choose from. `field` is that choice (absent while there is
  * nothing to choose) and `follow` moves the dashboard to the Node chosen.
  */
@@ -122,11 +123,6 @@ const deciderContracts: Record<
   string,
   { builder: string; option_source: string; rule: string }
 > = {
-  compaction: {
-    builder: "aidash.compaction/3",
-    option_source: "history_event/1",
-    rule: "compaction.keep/1",
-  },
   approval_observation: {
     builder: "aidash.approval-observation/1",
     option_source: "pending_action/1",
@@ -145,7 +141,7 @@ function probabilityBits(value: number): string {
   view.setFloat64(0, value);
   return view.getBigUint64(0).toString(16).padStart(16, "0");
 }
-export function GoalForm({ data, submit }: { data: State; submit: Submit }) {
+export function RequestForm({ data, submit }: { data: State; submit: Submit }) {
   const { t } = useI18n();
   const where = useNodeChoice();
   const [scratchChoice, setScratchChoice] = useState<{
@@ -168,7 +164,7 @@ export function GoalForm({ data, submit }: { data: State; submit: Submit }) {
     ["agent", "cluster"].includes(e.kind),
   );
   const form = useForm({
-    defaultValues: { title: "", goal: "", target: "" },
+    defaultValues: { title: "", request: "", target: "" },
     onSubmit: async ({ value }) => {
       const target = targets.find(
         (e) => `${e.id}@${e.version}` === value.target,
@@ -176,7 +172,7 @@ export function GoalForm({ data, submit }: { data: State; submit: Submit }) {
       if (!target) throw new Error(t("choose"));
       if (
         await submit(() =>
-          conversationCreate({
+          threadCreate({
             ...value,
             target: ref(value.target),
             target_kind: target.kind,
@@ -203,19 +199,19 @@ export function GoalForm({ data, submit }: { data: State; submit: Submit }) {
               required
               value={f.state.value}
               onChange={(e) => f.handleChange(e.target.value)}
-              placeholder={t("goalTitle")}
+              placeholder={t("requestTitle")}
             />
           </Field>
         )}
       </form.Field>
-      <form.Field name="goal">
+      <form.Field name="request">
         {(f) => (
-          <Field label={t("goal")}>
+          <Field label={t("request")}>
             <Textarea
               required
               value={f.state.value}
               onChange={(e) => f.handleChange(e.target.value)}
-              placeholder={t("goalPlaceholder")}
+              placeholder={t("requestPlaceholder")}
               rows={5}
             />
           </Field>
@@ -269,14 +265,14 @@ export function GoalForm({ data, submit }: { data: State; submit: Submit }) {
             className="justify-self-end"
             type="submit"
           >
-            {t("newGoal")}
+            {t("newRequest")}
           </Button>
         )}
       </form.Subscribe>
     </form>
   );
 }
-export function WorkspaceForm({ submit }: { submit: Submit }) {
+export function ThreadForm({ submit }: { submit: Submit }) {
   const { t } = useI18n();
   const where = useNodeChoice();
   return (
@@ -286,9 +282,8 @@ export function WorkspaceForm({ submit }: { submit: Submit }) {
         e.preventDefault();
         const d = new FormData(e.currentTarget);
         void submit(() =>
-          workspaceCreate({
+          threadCreate({
             title: String(d.get("title")),
-            goal: String(d.get("goal")),
             node: where.node,
           }),
         ).then((created) => {
@@ -299,9 +294,6 @@ export function WorkspaceForm({ submit }: { submit: Submit }) {
       <Field label={t("title")}>
         <Input name="title" required />
       </Field>
-      <Field label={t("goal")}>
-        <Textarea name="goal" rows={4} required />
-      </Field>
       {where.field}
       <Button className="justify-self-end">{t("create")}</Button>
     </form>
@@ -310,18 +302,17 @@ export function WorkspaceForm({ submit }: { submit: Submit }) {
 export function TaskForm({
   data,
   submit,
-  workspace,
+  thread,
 }: {
   data: State;
   submit: Submit;
-  workspace?: string;
+  thread?: string;
 }) {
-  const { t } = useI18n();
-  const [selectedWorkspace, setSelectedWorkspace] = useState(workspace ?? "");
+  const { t, locale } = useI18n();
+  const [selectedThread, setSelectedThread] = useState(thread ?? "");
   const [parent, setParent] = useState("");
-  const tasks = data.tasks.filter(
-    (task) => task.workspace_id === selectedWorkspace,
-  );
+  const pages = useTaskPickerPages(data, selectedThread);
+  const tasks = pages.tasks;
   const ancestors = new Set<string>();
   let ancestor: string | null | undefined = parent;
   while (ancestor && !ancestors.has(ancestor)) {
@@ -344,7 +335,7 @@ export function TaskForm({
           return;
         }
         void submit(() =>
-          taskCreate(String(d.get("workspace")), {
+          taskCreate(String(d.get("thread")), {
             title: String(d.get("title")),
             description: String(d.get("description")),
             requirements,
@@ -354,18 +345,18 @@ export function TaskForm({
         );
       }}
     >
-      <Field label={t("workspace")}>
+      <Field label={t("thread")}>
         <NativeSelect
-          name="workspace"
+          name="thread"
           required
-          value={selectedWorkspace}
+          value={selectedThread}
           onChange={(event) => {
-            setSelectedWorkspace(event.target.value);
+            setSelectedThread(event.target.value);
             setParent("");
           }}
         >
           <option value="">{t("choose")}</option>
-          {data.workspaces.map((w) => (
+          {data.threads.map((w) => (
             <option key={w.id} value={w.id}>
               {w.title}
             </option>
@@ -397,7 +388,7 @@ export function TaskForm({
           className={multiSelectClass}
           name="dependencies"
           multiple
-          key={`${selectedWorkspace}:${parent}`}
+          key={`${selectedThread}:${parent}`}
         >
           {tasks
             .filter((task) => !ancestors.has(task.id))
@@ -408,6 +399,23 @@ export function TaskForm({
             ))}
         </select>
       </Field>
+      {selectedThread && pages.more && (
+        <Button
+          type="button"
+          variant="outline"
+          disabled={pages.loading}
+          onClick={pages.load}
+        >
+          {locale === "ja-JP" ? "タスクをさらに表示" : "Show more tasks"}
+        </Button>
+      )}
+      {pages.error && (
+        <p role="alert">
+          {locale === "ja-JP"
+            ? "タスクを読み込めませんでした。"
+            : "Unable to load tasks."}
+        </p>
+      )}
       <Field label={t("requirements")}>
         <Textarea
           name="requirements"
@@ -466,7 +474,7 @@ export function EntityForm({
   const [core, setCore] = useState(emptyCore);
   const [pluginConfig, setPluginConfig] = useState<Record<string, unknown>>({});
   const [coordinator, setCoordinator] = useState(false);
-  const [deciderHook, setDeciderHook] = useState("compaction");
+  const [deciderHook, setDeciderHook] = useState("approval_observation");
   const [readingDocuments, setReadingDocuments] = useState(false);
   return (
     <form
@@ -486,7 +494,6 @@ export function EntityForm({
                   model: ref(s("model")),
                   instructions: s("instructions"),
                   schema_version: 1,
-                  max_steps: 64,
                   ...(s("reference_embedding")
                     ? { reference_embedding: ref(s("reference_embedding")) }
                     : {}),
@@ -499,13 +506,15 @@ export function EntityForm({
                 }
               : kind === "model"
                 ? {
+                    // A Keyless endpoint gets only Chat Completions fields.
                     provider:
-                      modelSource === "keyless" ? "openrouter" : modelSource,
+                      modelSource === "keyless"
+                        ? "openai_compatible"
+                        : modelSource,
                     ...(modelSource === "chatgpt"
                       ? {
                           plan_connection: "chatgpt",
                           streaming: true,
-                          projection_versions: ["legacy", "ordered", "native"],
                         }
                       : modelSource === "openrouter"
                         ? {
@@ -518,12 +527,6 @@ export function EntityForm({
                             ...(s("cache_mode")
                               ? { cache_mode: s("cache_mode") }
                               : {}),
-                            // Native lets new Agents default to structured@3 (#532).
-                            projection_versions: [
-                              "legacy",
-                              "ordered",
-                              "native",
-                            ],
                           }
                         : {}),
                     model_id: s("model_id"),
@@ -568,10 +571,9 @@ export function EntityForm({
                             provider_contract: "typesafe.jev/1",
                             model: s("model_id"),
                             hosts: [],
-                            threshold:
-                              deciderHook === "compaction"
-                                ? "3fe0000000000000"
-                                : probabilityBits(Number(s("route_threshold"))),
+                            threshold: probabilityBits(
+                              Number(s("route_threshold")),
+                            ),
                           },
                           ...(d.has("clef_route") ? [CLEF_ROUTE] : []),
                         ],
@@ -582,10 +584,8 @@ export function EntityForm({
                             : s("decider_mode"),
                         max_calls_per_run: Number(s("max_calls_per_run")),
                         state_retention: {
-                          enabled:
-                            deciderHook === "compaction" &&
-                            d.has("retain_state"),
-                          days: Number(s("retention_days")),
+                          enabled: false,
+                          days: 7,
                         },
                       }
                     : (memoryConfiguration(kind, d) ?? JSON.parse(s("config")));
@@ -840,7 +840,19 @@ export function EntityForm({
             </Field>
             <div key={modelSource} className="grid min-w-0 gap-4">
               {modelSource === "openrouter" ? (
-                <OpenRouterModelPicker onNameChange={setModelName} />
+                <OpenRouterModelPicker
+                  onNameChange={setModelName}
+                  tenant={
+                    data.access.kind === "subject"
+                      ? data.access.tenant
+                      : undefined
+                  }
+                  subject={
+                    data.access.kind === "subject"
+                      ? data.access.subject
+                      : undefined
+                  }
+                />
               ) : selfHostedPlanConnections &&
                 modelSource === "chatgpt" &&
                 data.access.kind === "subject" ? (
@@ -901,11 +913,14 @@ export function EntityForm({
                 name="embedding_provider"
                 defaultValue="openrouter"
                 onChange={(event) => {
-                  if (event.target.value === "openai") setEmbeddingImage(false);
+                  if (event.target.value === "openai_compatible")
+                    setEmbeddingImage(false);
                 }}
               >
                 <option value="openrouter">OpenRouter</option>
-                <option value="openai">{t("openaiCompatible")}</option>
+                <option value="openai_compatible">
+                  {t("openaiCompatible")}
+                </option>
               </NativeSelect>
             </Field>
             <Field label={t("endpoint")}>
@@ -916,28 +931,20 @@ export function EntityForm({
                 defaultValue="https://openrouter.ai/api/v1"
               />
             </Field>
-            <Field label={t("modelId")}>
-              <Input
-                name="model_id"
-                required
-                defaultValue="google/gemini-embedding-2"
-              />
-            </Field>
-            <div className={pairClass}>
-              <Field label={t("embeddingModelVersion")}>
-                <Input name="model_version" required defaultValue="1.0.0" />
-              </Field>
-              <Field label={t("embeddingDimensions")}>
-                <Input
-                  name="dimensions"
-                  type="number"
-                  required
-                  min={1}
-                  max={8192}
-                  defaultValue={3072}
-                />
-              </Field>
-            </div>
+            <EmbeddingModelFields
+              tenant={
+                data.access.kind === "subject" ? data.access.tenant : undefined
+              }
+              modelLabel={t("modelId")}
+              modelName="model_id"
+              dimensionsName="dimensions"
+              versionField={
+                <Field label={t("embeddingModelVersion")}>
+                  <Input name="model_version" required defaultValue="1.0.0" />
+                </Field>
+              }
+              dimensionsLabel={t("embeddingDimensions")}
+            />
             <Check
               name="embedding_image"
               checked={embeddingImage}
@@ -949,20 +956,15 @@ export function EntityForm({
         ) : kind === "decider" ? (
           <>
             <Hint>
-              {deciderHook === "compaction"
-                ? t("deciderHelp")
-                : ja
-                  ? "Jev の正確なリリースを選び、この不変バージョンを Node の Tenant Catalog で承認してください。Tenant の OpenRouter 接続を使います。Shadow は観測や提案を記録し、保護された操作やリクエストを変更しません。"
-                  : "Select an exact Jev release and approve this immutable version in the Node's Tenant Catalog. It uses the Tenant's OpenRouter connection. Shadow records observations or proposals without changing the protected action or request."}
+              {ja
+                ? "Jev の正確なリリースを選び、この不変バージョンを Node の Tenant Catalog で承認してください。Tenant の OpenRouter 接続を使います。Shadow は観測や提案を記録し、保護された操作やリクエストを変更しません。"
+                : "Select an exact Jev release and approve this immutable version in the Node's Tenant Catalog. It uses the Tenant's OpenRouter connection. Shadow records observations or proposals without changing the protected action or request."}
             </Hint>
             <Field label={ja ? "判断の用途" : "Decision hook"}>
               <NativeSelect
                 value={deciderHook}
                 onChange={(event) => setDeciderHook(event.target.value)}
               >
-                <option value="compaction">
-                  {ja ? "履歴の圧縮" : "History compaction"}
-                </option>
                 <option value="approval_observation">
                   {ja
                     ? "独立した Shadow 承認の観測"
@@ -980,21 +982,17 @@ export function EntityForm({
                 ? "契約と質問は用途ごとにバージョンで固定されます。しきい値を変更するには新しい不変バージョンと Catalog Approval が必要です。承認の観測は Auto の強制判断を変更しません。"
                 : "Each hook pins its versioned contract and questions. A threshold change requires a new immutable version and Catalog Approval. Observation does not change Auto enforcement."}
             </Hint>
-            {deciderHook !== "compaction" && (
-              <Field
-                label={ja ? "Jev Route のしきい値" : "Jev Route threshold"}
-              >
-                <Input
-                  name="route_threshold"
-                  type="number"
-                  min={0.000001}
-                  max={0.5}
-                  step="any"
-                  required
-                  defaultValue={0.5}
-                />
-              </Field>
-            )}
+            <Field label={ja ? "Jev Route のしきい値" : "Jev Route threshold"}>
+              <Input
+                name="route_threshold"
+                type="number"
+                min={0.000001}
+                max={0.5}
+                step="any"
+                required
+                defaultValue={0.5}
+              />
+            </Field>
             <Field label={t("model")}>
               <Input
                 name="model_id"
@@ -1030,28 +1028,10 @@ export function EntityForm({
                   defaultValue={20}
                 />
               </Field>
-              <Field label={t("deciderRetentionDays")}>
-                <Input
-                  name="retention_days"
-                  type="number"
-                  required
-                  min={1}
-                  max={30}
-                  defaultValue={7}
-                />
-              </Field>
             </div>
             <label className="flex items-center gap-2 text-sm">
               <input type="checkbox" name="clef_route" />
               {t("deciderClefRoute")}
-            </label>
-            <label className="flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                name="retain_state"
-                disabled={deciderHook !== "compaction"}
-              />
-              {t("deciderRetainState")}
             </label>
           </>
         ) : ["reranker", "tokenizer"].includes(kind) ? (
@@ -1141,7 +1121,6 @@ export function AssignForm({
               agent: { id: a.entity.id, version: a.entity.version },
             });
           }
-          const decider = String(d.get("decider") ?? "").trim();
           const input = request.current
             ? JSON.parse(request.current.binding)
             : {
@@ -1155,7 +1134,6 @@ export function AssignForm({
                       ...(nativeMemoryRequest(d)
                         ? { native: nativeMemoryRequest(d) }
                         : {}),
-                      ...(decider ? { decider: ref(decider) } : {}),
                     }
                   : { mode: "disabled" },
               };
@@ -1269,17 +1247,6 @@ export function AssignForm({
                       ))}
                   </NativeSelect>
                 </label>
-                <label className="grid gap-1.5 text-xs font-medium text-muted-foreground">
-                  {ja
-                    ? "任意: 実行 Node で承認済みの圧縮 Decider"
-                    : "Optional: compaction Decider approved at the execution node"}
-                  <Input
-                    name="decider"
-                    placeholder="decider-id@1.0.0"
-                    pattern=".+@[0-9]+\.[0-9]+\.[0-9]+.*"
-                    className="font-mono text-xs"
-                  />
-                </label>
                 <Hint>
                   {ja
                     ? "検索結果を選択した Agent のモデルへ開示します。予算や権限が不足すると実行は一時停止します。"
@@ -1287,7 +1254,7 @@ export function AssignForm({
                 </Hint>
                 <HomeNativeMemoryFields
                   key={selected}
-                  workspace={task.workspace_id}
+                  thread={task.thread_id}
                   entries={data.registry}
                   required={nativeRequired}
                 />

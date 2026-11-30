@@ -14,20 +14,24 @@ New Tool registrations require qualified Provider descriptors. Old transport-tag
 
 Every Tenant's Registry holds the built-in declarations at exact immutable versions (`aidash.<operation>@1.0.0`): the 17 legacy required/default operations, `capability_search`, `capability_describe`, `capability_load`, `capability_unload`, `skill_asset_read` and `task_assign`. Tenant creation writes them, and startup writes any that a Tenant lacks (ADR 0033). All are seeded whatever Exposure policies Agents use; an Agent's [Exposure policy](#deferred-capability-exposure) decides which of them it binds implicitly. Seeding verifies existing bytes and fails on a reserved-name conflict. These built-ins need no Catalog Approval and add no resource grants. Built-ins cannot be published, installed or mutated through Marketplace.
 
-## Sandboxed and research built-ins
+A Keyless model uses a non-catalog endpoint and must support OpenAI-compatible
+Chat Completions tool calls. It must accept tool definitions, return tool
+calls with IDs, and accept the matching tool results in later messages.
+Every Run sends Native messages. Registration validates the definition without
+contacting its endpoint.
 
-The Sandboxed tools (shell, code, package installs, outbound requests, patches and file sharing) and the research providers are built-in definitions too, but each Tenant approves them before use, because they act outside Aidash (ADR 0034). The Deployment offers a group only when it runs its provider: a Deployment without a runner offers no shell or Python group, and one whose `[research_providers]` settings do not declare a research provider offers no group for it. Startup and Tenant creation write the offered groups into every Tenant's Registry, unapproved.
+## Sandboxed built-ins and page reading
 
-| Group              | Bundle                           | Operations                                              |
-| ------------------ | -------------------------------- | ------------------------------------------------------- |
-| `shell`            | `aidash.bundle.shell`            | `shell`, `shell_poll`, `shell_cancel`                   |
-| `python`           | `aidash.bundle.python`           | `code_interpreter`, `python_poll`, `python_cancel`      |
-| `outbound_get`     | `aidash.bundle.outbound_get`     | `outbound_get`                                          |
-| `apply_patch`      | `aidash.bundle.apply_patch`      | `apply_patch`                                           |
-| `file_share`       | `aidash.bundle.file_share`       | `file_share`                                            |
-| `research_brave`   | `aidash.bundle.research_brave`   | `research.brave@1`: `search`                            |
-| `research_page`    | `aidash.bundle.research_page`    | `research.page@1`: `fetch`, `find`, `view`              |
-| `research_fixture` | `aidash.bundle.research_fixture` | `research.fixture@1`: `search`, `fetch`, `find`, `view` |
+The Sandboxed tools (shell, code, package installs, outbound requests, patches and file sharing) and page reading are built-in definitions too, but each Tenant approves them before use, because they act outside Aidash (ADR 0034). The Deployment offers a group only when it runs its provider: a Deployment without a runner offers no shell or Python group, and one without `page_reading = true` under `[research_providers]` offers no page reading group. Startup and Tenant creation write the offered groups into every Tenant's Registry, unapproved.
+
+| Group           | Bundle                        | Operations                                         |
+| --------------- | ----------------------------- | -------------------------------------------------- |
+| `shell`         | `aidash.bundle.shell`         | `shell`, `shell_poll`, `shell_cancel`              |
+| `python`        | `aidash.bundle.python`        | `code_interpreter`, `python_poll`, `python_cancel` |
+| `outbound_get`  | `aidash.bundle.outbound_get`  | `outbound_get`                                     |
+| `apply_patch`   | `aidash.bundle.apply_patch`   | `apply_patch`                                      |
+| `file_share`    | `aidash.bundle.file_share`    | `file_share`                                       |
+| `research_page` | `aidash.bundle.research_page` | `research.page@1`: `fetch`                         |
 
 `shell` and `code_interpreter` wait for completion by default without another
 model call. Their poll companions do the same: `wait_seconds` defaults to 300,
@@ -40,7 +44,7 @@ output; if the window has advanced past an older offset, the reply starts at the
 available window. When nothing has changed they omit `output` and set
 `output_unchanged`.
 
-Sandboxed operations have the `sandboxed` tier and research operations the `research` tier. Research entries are named `aidash.research.<provider>.<operation>@1.0.0` and use the default Model aliases `research_search`, `research_fetch`, `research_find` and `research_view` with the same schema for every provider, so a Tenant can replace one provider group with another without changing its Agents. Descriptors with a `core.` or `research.` provider cannot be registered by Tenants. See [Web research](../web-research.md) for the contract, evidence store, citation checks and disclosure approval.
+Sandboxed operations have the `sandboxed` tier and page reading the `research` tier, a name kept from the removed Research category (ADR 0138). Page reading is `aidash.research.page.fetch@2.0.0` with the default Model alias `research_fetch`. It takes `url` and an optional 1-based `part`, fetches the page again on every call and returns one bounded part of its text; each call waits for a Tool call approval, and a Run grant covers one host until the next input from a person. Descriptors with a `core.` or `research.` provider cannot be registered by Tenants. Brave search, the fixture provider and page reading's `find` and `view` are removed; their definitions stay so pinned Agent versions resolve, but they no longer bind.
 
 A Tenant subject with `catalog.approve` approves a group by approving its bundle and every member in one `POST /api/authorization/{tenant}/catalog/approvals` request; a bundle's approval is refused while a member is unapproved. `task_assign` only starts a generation inside Aidash, so it is an ordinary built-in.
 
@@ -70,7 +74,7 @@ Cluster coordinators require all three coordination tools.
 {
   "schema_version": 1,
   "model": { "id": "model", "version": "1.0.0" },
-  "instructions": "Work within the authorized workspace.",
+  "instructions": "Work within the authorized thread.",
   "bindings": [
     {
       "kind": "memory",
@@ -82,8 +86,7 @@ Cluster coordinators require all three coordination tools.
       "narrow": {}
     }
   ],
-  "remove_default": ["task_delegate"],
-  "max_steps": 64
+  "remove_default": ["task_delegate"]
 }
 ```
 
@@ -97,21 +100,20 @@ operations. An Agent whose only memory Binding is a native conversation or
 semantic memory source is not offered `memory_recall`, `memory_reflect` or
 `memory_mutate`; that memory reaches the model only as automatic context.
 `memory_mutate` alone does not enable reading. Supported native
-context declarations wrap the existing conversation/semantic memory, workspace
+context declarations wrap the existing conversation/semantic memory, thread
 retrieval, private-reference, original-reference and Skill adapters. Private
 Agent documents become immutable private Source definitions. Their contents
 retain separate knowledge/reference authorization and are never made public by
 Registry visibility. Inference journals a bounded content observation before
 calling the model; recovery at the same boundary reuses that content after
-checking current authority. On the Legacy Projection Version a later boundary
-observes current mutable content. On the Ordered Projection Version the
-semantic observation is reused across steps while its Retrieval Key (query
-inputs, Run-fixed retrieval budget, binding, authorization scope and the policy,
-index and memory-binding revisions) is unchanged, and Skill context while the
-Run's Skill record revision is unchanged; every reuse is rechecked first, a
-revoked or narrowed authority pauses the Run, and a stale reuse retrieves again
-once. Run inspection and state responses omit the Source observation cache;
-durable storage retains it for authorized recovery.
+checking current authority. A Run reuses semantic retrieval while the query
+inputs, Run-fixed retrieval budget, binding, authorization scope and the
+policy, index and memory-binding revisions in its Retrieval Key hold. It
+reuses Skill context while the Skill record revision is unchanged. Each
+reuse checks current authority. Revoked or narrowed authority pauses the
+Run, and stale retrieval is refreshed once. The Source observation cache
+is retained for authorized recovery and omitted from Run inspection and
+state responses.
 
 Local execution, remote admission and Workbench save the same complete Binding
 snapshot. Updating an active installation does not replace an admitted Run's
@@ -247,7 +249,7 @@ Lines are added while they fit `metadata_bytes`; the rest are replaced by
 
 Each request records `context.usage.exposure`:
 `{"metadata_bytes", "schema_bytes", "skill_bytes", "exposed": [[alias, digest], …]}`.
-Legacy requests omit it.
+Requests with eager Exposure omit it.
 
 ### Capability tools
 
@@ -273,7 +275,7 @@ and change only the Run's Exposure set. Identities serialize as
 An invalid search cursor is a recoverable tool error. A description is recorded
 whole or not at all: when it would not fit the remaining request budget, with
 room reserved for the response's later calls, the step is deferred like a
-`skill_read` that does not fit (`run.description_deferred`). The retained
+`skill_read` that does not fit (`execution.description_deferred`). The retained
 context is compacted and the next request asks the model to retry the call.
 
 A search page is recorded with only its leading results that fit the remaining
@@ -281,7 +283,7 @@ request budget, with the same reserve. A cut page sets `truncated` and
 `budget_limited`, and its `next_cursor` resumes at the first dropped result.
 When no result fits but the empty page does, the page also sets `deferred` and
 a `message` to continue on a later turn. When not even the empty page fits, the
-step is deferred (`run.search_deferred`) like a description.
+step is deferred (`execution.search_deferred`) like a description.
 
 A successful load or unload also returns an `exposure_update`. The Executor
 stages it in `context.exposure` only for tools whose contract declares
@@ -392,8 +394,11 @@ findings it was imported with.
 ### Catalog Approval
 
 The Catalog Approval of an Agent version lists every MCP server of its plugins,
-with a remote server's URL and headers, and every entry the import skipped, and
-approving it admits that they exist. A plugin is not a Registry definition, so
+with a remote server's URL and header names, and every entry the import skipped,
+and approving it admits that they exist. For a remote server it also shows how
+it authenticates: the Tenant Secret name, the effective header and form (Bearer
+or raw), and whether only each person's own secret may be used, never the value.
+It lists the tools declared Read-only. A plugin is not a Registry definition, so
 it adds no dependency to approve first.
 
 ### Skills
@@ -410,7 +415,7 @@ Only `streamable-http` servers are called from the server process. A Run lists
 every remote server of its Agent's plugins (`tools/list`) at its first step,
 before its first model request and outside any transaction, at most four at a
 time, for up to 15 s per server and 30 s in all. The per-server budget includes the modern discovery probe and legacy fallback. The result is the Run's
-`plugin_tools`. It is saved with `run.plugin_tools_pinned`, so a recovered Run
+`plugin_tools`. It is saved with `execution.plugin_tools_pinned`, so a recovered Run
 never lists again, and the Binding snapshot stays what admission resolved.
 
 The tools a server listed are pinned as follows.
@@ -432,10 +437,87 @@ The tools a server listed are pinned as follows.
   changed since the declaration is not Read-only for the Run, and that is
   reported. What a server says about its own tools, such as `readOnlyHint`, never
   declares anything.
+- `secret` names the pasted secret a remote server authenticates with when it
+  offers no OAuth; see below.
+
+### Authentication of remote servers
+
+A remote server authenticates as a Registry MCP tool does (ADR 0100, ADR 0073
+amended 2026-11-16). The Run's chain-root person's OAuth Connection to the
+server comes first. Without one, the server uses the pasted secret its
+`agent_plugin_settings` entry names:
+
+```json
+{
+  "secret": { "name": "docs-token", "header": "X-Api-Key", "owner": "personal" }
+}
+```
+
+`name` is a Tenant Secret name. The person's own secret of that name wins over
+the shared Tenant Secret; `owner: personal` refuses the shared one. `header`
+defaults to `Authorization`. `form` is `bearer` or `raw`; without it,
+`Authorization` carries `Bearer <value>` and any other header the raw value.
+`form: raw` sends the raw value in `Authorization` too, for a server that
+expects `Authorization: <key>`. `form: bearer` is refused on any other header,
+because the Credential Broker sends the Bearer form only in `Authorization`.
+The secret replaces a header of the plugin with the same
+name, compared without case. A header name is refused when either the plugin
+transport's list above or the Credential Broker's rule refuses it: the broker
+accepts only letters, digits and `-`, and refuses `cookie`, `expect`,
+`proxy-authorization`, `sec-*`, `x-forwarded-*` and `x-aidash-*` besides the
+framing headers. There is no separate per-server Tenant Secret binding.
+Registering or installing the Agent refuses a server secret on a Deployment
+without Tenant Secrets or toward plain HTTP other than a loopback literal, and,
+unless `owner` is `personal`, one whose shared Tenant Secret does not exist or
+does not record the server's host. Naming such a secret also needs `secret.use`
+on it, as for a Tool's `secret`, when the Agent is registered (including a
+personal Agent or a Workbench draft), installed from the Marketplace, or
+written as a Generation Policy's Agent template; a personal-only server secret
+names only each person's own row and needs none.
+The Agent version's secret readiness lists each such server as
+`agent_plugin_server` with item `<plugin>/<server>`, so a missing or
+host-mismatched shared secret shows as a warning.
+
+The secret is resolved at each session, after the arguments are valid and
+before anything is sent, with the same checks as a Registry tool's: the row
+must be active and record the server's host. On Cloud and Dedicated the
+Credential Broker attaches it and the application host never reads it. A call
+that carried a secret records its id, pinned version and host. A missing
+personal secret answers the call with `secret_unavailable` and a hint, and the
+listing at Run start leaves the server out with the cause `secret_unavailable`;
+the server never receives an unauthenticated request in its place. A Run with no
+person at the root of its chain can use only the shared secret.
+
+When a server refuses a pasted secret with `401`, or with `403` and
+`insufficient_scope`, the call fails with `secret_rejected` instead of
+`connection_required`: the operation did not execute, no connection a person
+could make would change the answer, and nothing waits. The model reads it as an
+ordinary tool result, and the listing at Run start leaves the server out with
+the cause `secret_rejected`. Registry HTTP and MCP tools that carry a pasted
+secret answer the same way.
+
+### Declaring Read-only tools at attach time
+
+`POST /api/agent-plugins/tools` lists one remote server of the Tenant's copy of
+a plugin for the person attaching or editing it, with `digest`, `server` and
+optionally the `secret` the definition names. It needs `registry.create` on an
+Agent, as importing does. It uses that person's OAuth Connection, otherwise
+their own personal secret of the named secret's name, through the same
+public-address rule and transport as a Run's sessions. It never uses the shared
+Tenant Secret, whatever `owner` says: a listing has no Run and no Catalog
+Approval. The answer is
+`{"outcome": "listed", "tools": [{"name", "schema_digest"}]}`, with digests
+computed as the Run-start pin computes them, or
+`{"outcome": "unavailable", "reason": "<code>"}` such as `connection_required`,
+`secret_unavailable` (no personal secret of that name) or `secret_rejected`
+(the server refused it). Nothing is stored: no row is written. The Agent form offers the secret
+choice, the listing and a Read-only checkbox per listed tool, and Read-only
+cannot be declared for a server it could not list. Run start still checks every
+declared digest against the Run's own listing.
 
 A server that times out, is refused, cannot initialize or answers nonsense is
 left out with a typed cause and the Run continues without its tools. The event
-`run.plugin_tools_pinned` carries `skipped`, a list of `plugin`, `server` and
+`execution.plugin_tools_pinned` carries `skipped`, a list of `plugin`, `server` and
 `reason` codes, and no URL, header, detail or server answer. The Run channel
 shows which servers could not be reached.
 
@@ -464,7 +546,7 @@ overlapping or out-of-call requests are refused. Roots are not advertised and
 root requests are refused; resources, prompts, URL elicitation and sampling tools
 are not used.
 
-Sampling is addressed to a Designated approver through the existing capability
+Sampling is decided by an Eligible approver through the existing capability
 approval API, with `kind: sampling`. Its card shows the server, copy, origin,
 messages, system prompt and capped maxTokens. `includeContext` is always `none`,
 model preferences are ignored, and the completion uses the Run's model and
@@ -490,11 +572,12 @@ Deadline and the remaining MCP human-wait allowance; expiry declines the form.
 Late answers are rejected atomically under the request lock.
 
 The capability profile (`AIDASH_CAPABILITY_PROFILE`) accepts an optional `mcp`
-object. Defaults are `human_wait_seconds: 900`, `continuation_sends: 10`, and
+object. Defaults are `human_wait_seconds: 604800` (7 days: the Stint sleeps while
+a person answers), `continuation_sends: 10`, and
 `sampling_tokens: 4096`. Human waiting is cumulative across all inputs and rounds
 of one logical call and is also capped by `approval_seconds`; sampling output is
 further capped by the Run model's output limit. Supported Deployment ranges are
-1-3600 seconds, 1-100 continuation sends, and 1-1,000,000 sampling tokens. Initial
+1-2592000 seconds (30 days), 1-100 continuation sends, and 1-1,000,000 sampling tokens. Initial
 requests do not count as continuations; state-only continuation rounds do.
 Exhaustion produces `MCP_CONTINUATION_LIMIT` and an `mcp.input_failed` event.
 
@@ -505,15 +588,15 @@ responses in both protocols. Lost sent calls and continuations are reconciled;
 even Read-only calls are never automatically replayed.
 
 Stdio servers are currently left out with `stdio_session_unavailable`. Their
-runner, package preparation/installation, PLUGIN_DATA and remote Tenant Secret
-bindings follow the remaining #405-dependent phase; importing their package
+runner, package preparation/installation and PLUGIN_DATA follow the remaining
+#405-dependent phase; importing their package
 still executes nothing. See [the accepted remaining-work decisions](../design/agent-plugin-mcp-continuations.md).
 
 ### Tool call approval
 
 A call of a plugin tool needs a Tool call approval, like a call of a Tenant's
 HTTP or MCP tool, unless the Agent declares the tool Read-only against the
-pinned schema digest. The approval is addressed to a Designated approver, who
+pinned schema digest. The approval is decided by an Eligible approver, who
 sees the plugin, the server, the tool, the copy of the plugin and the exact
 call, and decides through the capability approval API. The approved call runs as
 asked.
@@ -563,8 +646,8 @@ request pinned.
 Peer execution requires protocol `0.2` or later; the `/v0.1/` URL namespace remains
 a path name and does not negotiate an old contract. Both Nodes verify that the
 protocol header is a version they accept, and the Provider contracts. Protocol
-`0.3` additionally lets a remote Ordered Run see changes to the Home's semantic
-corpus (see [context projection](../features/context-projection.md)). Remote mandatory workspace and Human operations
+`0.3` additionally lets a remote Run see changes to the Home's semantic
+corpus (see [context projection](../features/context-projection.md)). Remote mandatory thread and Human operations
 use Home authority under the exact task, grant, admission and Run. Unsupported
 remote defaults have persisted placement exclusions; explicit incompatible
 Bindings fail admission.
@@ -642,16 +725,16 @@ back with the `revision` they were read at; another write in between answers
 refused. Whoever runs the Deployment sets the ceilings in
 `[workbench_test_limits]`:
 
-| Setting                  | Default | Bounds                               |
-| ------------------------ | ------- | ------------------------------------ |
-| `max_input_bytes`        | 1000000 | Test input bytes                     |
-| `max_output_tokens`      | 8192    | Output tokens per model call         |
-| `max_total_tokens`       | 1000000 | Tokens across the test               |
-| `max_steps`              | 64      | Model steps                          |
-| `max_duration_secs`      | 900     | Seconds per test                     |
-| `max_concurrent`         | 32      | Tests running at once for one Tenant |
-| `payload_days`           | 365     | Days a test payload is kept          |
-| `incident_evidence_days` | 3650    | Days incident evidence is kept       |
+| Setting                  | Default | Bounds                                           |
+| ------------------------ | ------- | ------------------------------------------------ |
+| `max_input_bytes`        | 1000000 | Test input bytes                                 |
+| `max_output_tokens`      | 8192    | Output tokens per model call                     |
+| `max_total_tokens`       | 1000000 | Tokens across the test                           |
+| `max_steps`              | 64      | Model steps of a Workbench test (Runs have none) |
+| `max_duration_secs`      | 900     | Seconds per test                                 |
+| `max_concurrent`         | 32      | Tests running at once for one Tenant             |
+| `payload_days`           | 365     | Days a test payload is kept                      |
+| `incident_evidence_days` | 3650    | Days incident evidence is kept                   |
 
 The defaults are the largest values a Tenant may set at all, so a Deployment
 that sets nothing leaves its Tenants the full range. Lowering a ceiling also
@@ -689,12 +772,10 @@ production isolation profile.
 
 ## Native Memory providers
 
-A `memory` Binding may target the immutable Rust Hindsight provider. Its exact extraction, derivation, reflection, embedding, reranker and tokenizer dependencies join the admitted closure. Native workspace `source` Bindings must share one exact provider, use compatible embedding configuration and fit its policy bounds; participant Sources must use the Agent's Memory provider. The Agent schema remains Binding-only. The `memory_mutate`, `memory_recall` and `memory_reflect` operations replace the historical `memory_write` operation. Cached native memory observations recheck current visibility before restart recovery uses them.
+A `memory` Binding may target the immutable Rust Hindsight provider. Its exact extraction, derivation, reflection, embedding, reranker and tokenizer dependencies join the admitted closure. Native thread `source` Bindings must share one exact provider, use compatible embedding configuration and fit its policy bounds; participant Sources must use the Agent's Memory provider. The Agent schema remains Binding-only. The `memory_mutate`, `memory_recall` and `memory_reflect` operations replace the historical `memory_write` operation. Cached native memory observations recheck current visibility before restart recovery uses them.
 
 A `memory` descriptor's configuration is the `ProviderConfig` in `crates/aidash-domain/src/memory.rs`: the engine and its policy only. It rejects unknown fields, so do not add operation, pinning, disclosure or binding controls to it. Those are separate Registry and admission controls: the memory operations are their own builtin Tool descriptors, the admitted Binding snapshot pins exact versions, authorization governs disclosure, and the Agent's Binding list selects the provider. Private memory bodies and credentials are not part of a descriptor: they stay in authorized provider storage, and catalog metadata never exposes them (see [Registry boundary](../architecture.md#registry-boundary)). The memory contracts that these providers serve are described in [architecture](../architecture.md#memory-contracts).
 
-The page and fixture research bundles publish page viewing in version `1.1.0`
-(#391). Existing `1.0.0` bundle declarations remain immutable and are left in
-place during seeding; approve and bind the new bundle version to add `view`.
-A viewed page is admitted against the Run's current model-media headroom before
-its fragment/image is recorded or its page-view quota is consumed.
+Page reading's definitions moved to `2.0.0` when it became an ordinary tool
+(#987). Earlier declarations remain immutable and are left in place during
+seeding; approve and bind `2.0.0` to read pages.

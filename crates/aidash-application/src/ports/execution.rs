@@ -17,17 +17,20 @@ use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
-pub struct WorkspaceEvent {
+pub struct ThreadEvent {
 	pub generation: i64,
 	pub task_id: Uuid,
 	pub status: String,
+	/// A Duty event delivered to this Run, which booked it (#1011): its
+	/// trigger and content, given to the model as data.
+	pub duty_event: Option<serde_json::Value>,
 }
 
-/// The Workspace task changes a waiting Run is told about.
+/// The Thread task changes a waiting Run is told about.
 #[derive(Debug, Clone, Default)]
-pub struct WorkspaceEvents {
+pub struct ThreadEvents {
 	/// The newest changes, oldest first. The store bounds how many it returns.
-	pub events: Vec<WorkspaceEvent>,
+	pub events: Vec<ThreadEvent>,
 	/// How many older changes the bound left out. The Run's cursor moves past
 	/// them, so only this count tells the Agent that it was not told of them.
 	pub dropped: u64,
@@ -42,6 +45,7 @@ pub struct ExecutionAgent {
 	pub reference_files: usize,
 	pub tools: Vec<EntityRef>,
 	pub skills: Vec<EntityRef>,
+	/// No longer a limit (#1009, ADR 0141): always `i32::MAX`.
 	pub max_steps: i32,
 	pub allow_task_creation: Option<bool>,
 	pub conversation_memory: bool,
@@ -49,10 +53,7 @@ pub struct ExecutionAgent {
 	pub context_policy: Option<aidash_domain::context::policy::ContextPolicy>,
 	/// The Run Tool Parallelism ceiling pinned with the Binding snapshot.
 	pub tool_parallelism: usize,
-	/// Pinned through the Run's Binding snapshot; Legacy when the definition
-	/// names none.
-	pub projection_version: aidash_domain::projection::ProjectionVersion,
-	/// Pinned through the Run's Binding snapshot; `legacy@1` when the
+	/// Pinned through the Run's Binding snapshot; `structured@4` when the
 	/// definition names none.
 	pub harness_contract: aidash_domain::harness_contract::HarnessContract,
 	/// Pinned through the Run's Binding snapshot; `off` when the definition
@@ -62,11 +63,24 @@ pub struct ExecutionAgent {
 	/// verification before the Run completes (#112).
 	pub completion: Option<aidash_domain::completion::CompletionPolicy>,
 }
+/// One External service a Run's Scratch Space can use now (#738), as its
+/// starting instructions describe it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalServiceLine {
+	pub id: String,
+	/// The address code in the Execution Pod calls, through its proxy.
+	pub url: String,
+	pub methods: Vec<String>,
+	/// The registry entry's English description; empty when it has none.
+	pub description: String,
+}
 pub struct InvocationOutcome {
 	pub status: String,
 	pub result: Option<Value>,
 	pub uncertain_reason: Option<String>,
 	pub retrying: bool,
+	/// A new or previously refused invocation with no earlier delivery.
+	pub unexecuted: bool,
 }
 /// One call journaled by Tool Batch admission.
 pub struct BatchInvocation<'a> {
@@ -120,8 +134,8 @@ pub enum InferenceInterruption {
 
 #[async_trait]
 pub trait ExecutionStore: Send + Sync {
-	/// Workspace task changes after the Run's durable cursor, in generation order.
-	async fn workspace_events(&self, run: &Run, after: i64) -> Result<WorkspaceEvents>;
+	/// Thread task changes after the Run's durable cursor, in generation order.
+	async fn workspace_events(&self, run: &Run, after: i64) -> Result<ThreadEvents>;
 	/// Number of locally created or delegated Tasks that remain unfinished.
 	async fn unfinished_owned_tasks(&self, run: &Run) -> Result<u64>;
 	/// Saving `model.completed` also closes the Run's pending Inference Attempt as
@@ -158,49 +172,35 @@ pub trait ExecutionStore: Send + Sync {
 	/// Persist inference inputs without ending the worker's current lease. Return
 	/// the updated Run revision so the response uses the same durable boundary.
 	async fn observe_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "run.sources_observed").await
+		self.save_run(run, token, "execution.sources_observed")
+			.await
 	}
 	/// Persist a step that ran with Degraded context without ending the
-	/// worker's lease, and emit `run.semantic_degraded` (ADR 0059).
+	/// worker's lease, and emit `execution.semantic_degraded` (ADR 0059).
 	async fn degrade_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "run.semantic_degraded").await
+		self.save_run(run, token, "execution.semantic_degraded")
+			.await
 	}
-	/// Resolve immutable Research references for this execution projection.
-	/// A store without Research references keeps the supplied context.
-	async fn resolve_research(&self, _run: &mut Run) -> Result<()> {
-		Ok(())
-	}
-	/// Persist a workspace's recovery before a later memory failure reloads the
+	/// Persist a thread's recovery before a later memory failure reloads the
 	/// Run. Keep the current lease and adopt the saved Run revision.
 	async fn recover_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "run.semantic_recovered").await
-	}
-	/// Whether the Run's Research evidence was revoked (ADR 0046). A store
-	/// without research evidence has nothing to revoke.
-	async fn research_revoked(&self, _run: &Run) -> Result<bool> {
-		Ok(false)
-	}
-	/// The Run's Provider results purged under the Research account terms
-	/// (ADR 0058). A store without research evidence has none.
-	async fn expired_research(
-		&self,
-		_run: &Run,
-	) -> Result<aidash_domain::research::expiry::ExpiredResults> {
-		Ok(Default::default())
+		self.save_run(run, token, "execution.semantic_recovered")
+			.await
 	}
 	/// Persist a newly pinned Estimate Snapshot without ending the worker's
 	/// lease, before the step relies on it, so a resumed step reuses it.
 	async fn pin_estimate(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "run.estimate_pinned").await
+		self.save_run(run, token, "execution.estimate_pinned").await
 	}
 	/// Persist the plugin tools the Run just pinned without ending the worker's
 	/// lease, so a recovered Run never lists its servers again (ADR 0073).
 	async fn pin_plugin_tools(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "run.plugin_tools_pinned").await
+		self.save_run(run, token, "execution.plugin_tools_pinned")
+			.await
 	}
 	/// A known MCP wire outcome or input answer, retaining the current lease.
 	async fn checkpoint_mcp(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "run.mcp_checkpoint").await
+		self.save_run(run, token, "execution.mcp_checkpoint").await
 	}
 	/// Publish a sampling completion and finish its attempt atomically.
 	async fn finish_sampling(
@@ -223,20 +223,17 @@ pub trait ExecutionStore: Send + Sync {
 	async fn calibration_samples(
 		&self,
 		_upstream_model: &str,
-		_projection_version: u8,
 	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
 		Ok(Vec::new())
 	}
-	/// The cited Evidence fragments this Run's evidence store does not hold.
-	/// A store without research evidence fails closed: nothing is known.
-	async fn unknown_evidence(
-		&self,
-		_run: &Run,
-		references: &[aidash_domain::research::citations::EvidenceRef],
-	) -> Result<Vec<aidash_domain::research::citations::EvidenceRef>> {
-		Ok(references.to_vec())
+	async fn emit(&self, thread: Option<Uuid>, kind: &str, data: Value) -> Result<Event>;
+	/// The Duty script this Run executes instead of asking a model (#1011,
+	/// ADR 0142). Only the Duty service records one, for a Task it started to
+	/// run its Router or Watcher, so every other Run asks a model. A Task
+	/// started for a script that went with its Duty answers `Gone`.
+	async fn duty_script(&self, _run: &Run) -> Result<aidash_domain::duties::scripts::TaskScript> {
+		Ok(aidash_domain::duties::scripts::TaskScript::Model)
 	}
-	async fn emit(&self, workspace: Option<Uuid>, kind: &str, data: Value) -> Result<Event>;
 	async fn run_inputs(&self, run: Uuid) -> Result<Vec<aidash_domain::run_input::RunInput>>;
 	/// The commit fence before Task completion. Unless a newer input is
 	/// accepted, it also persists the Run's Completion Gate progress, so a Task
@@ -298,6 +295,19 @@ pub trait ExecutionStore: Send + Sync {
 	) -> Result<()> {
 		Ok(())
 	}
+	/// Record the calls that never dispatched when a batch paused during admission.
+	async fn batch_admission_refused(
+		&self,
+		_run: &Run,
+		_token: Uuid,
+		_refused_key: &str,
+		_undispatched: &[&str],
+		_refusal: &aidash_domain::tool::AuthorityRefusal,
+	) -> Result<()> {
+		Err(crate::Error::Invalid(
+			"tool batch refusal journal unavailable".into(),
+		))
+	}
 	/// Record an answer lost after sending, before releasing the worker lease.
 	async fn invocation_answer_lost(&self, _run: &Run, _token: Uuid, _key: &str) -> Result<()> {
 		Err(crate::Error::Invalid(
@@ -315,8 +325,7 @@ pub trait ExecutionStore: Send + Sync {
 		calls: &[BatchInvocation<'_>],
 	) -> Result<Vec<InvocationOutcome>>;
 	/// Records `output` and returns the result as stored, which the caller
-	/// carries on: an expired research result's tombstone when its account
-	/// terms ended meanwhile (ADR 0058).
+	/// carries on.
 	/// Atomically persists typed refusal state and removes only this attempt's STARTED row.
 	async fn connection_refused(&self, run: &Run, token: Uuid, key: &str) -> Result<()> {
 		let _ = (run, token, key);
@@ -355,6 +364,16 @@ pub trait ExecutionStore: Send + Sync {
 		attempt: Uuid,
 		outcome: &UsageOutcome,
 	) -> Result<()>;
+	/// Settle both the provider facts and the outcome of an auxiliary call.
+	async fn complete_model_call(
+		&self,
+		run: &Run,
+		attempt: Uuid,
+		usage: &UsageOutcome,
+		_outcome: aidash_domain::model_call::Outcome,
+	) -> Result<()> {
+		self.complete_usage_record(run, attempt, usage).await
+	}
 	async fn run_message_has_media(&self, messages: &[Uuid]) -> Result<bool>;
 	/// Original Context Journal entries with `from <= seq <= through`, in order.
 	async fn context_journal(
@@ -367,6 +386,15 @@ pub trait ExecutionStore: Send + Sync {
 	/// by the lease and without saving the Run. A projection imported from a
 	/// pre-journal Run is journaled whole here before any lossy compaction.
 	async fn journal_context(&self, run: &Run, token: Uuid) -> Result<()>;
+	/// Hook for memory extraction after an offloaded projection is saved. The
+	/// ranges refer to originals in this Run's Context Journal.
+	async fn results_offloaded(
+		&self,
+		_run: &Run,
+		_ranges: &[crate::context::offload::JournalRange],
+	) -> Result<()> {
+		Ok(())
+	}
 	/// Record a Compaction Attempt before provider I/O, fenced by the lease.
 	/// Unsettled earlier attempts of the Run become `abandoned` in the same
 	/// transaction. Returns `Error::Context(SummaryUnavailable)` once the Run
@@ -397,7 +425,6 @@ pub trait ExecutionStore: Send + Sync {
 		token: Uuid,
 		attempt: Uuid,
 		settlement: &aidash_domain::context::recovery::Settlement,
-		staged: Option<&crate::decision::StagedDecision>,
 	) -> Result<()>;
 }
 #[async_trait]
@@ -448,10 +475,10 @@ pub trait ExecutionHome: Send + Sync {
 		offset: usize,
 		maximum: usize,
 	) -> Result<Value>;
-	/// Read a Workspace owned by a Subnode created by this Run.
+	/// Read a Thread owned by a Subnode created by this Run.
 	async fn read_subnode_record_chunk(
 		&self,
-		_workspace: Uuid,
+		_thread: Uuid,
 		_kind: &str,
 		_id: &str,
 		_offset: usize,
@@ -459,7 +486,12 @@ pub trait ExecutionHome: Send + Sync {
 	) -> Result<Value> {
 		Err(crate::Error::Forbidden)
 	}
+	/// The Thread view the model's observe tool reads: every event.
 	async fn observation(&self, offset: usize, limit: usize) -> Result<Value>;
+	/// The Thread view a step pins as evidence: `observation` without the
+	/// Run's own events, which its history already holds and every step
+	/// renews (#942).
+	async fn step_observation(&self, offset: usize, limit: usize) -> Result<Value>;
 	async fn observation_fitted(
 		&self,
 		offset: usize,
@@ -472,8 +504,9 @@ pub trait ExecutionHome: Send + Sync {
 	async fn complete(&self, key: &str, artifact: &ArtifactInput, abandon: &[Uuid])
 	-> Result<Task>;
 	/// Abandon those of `ids` that are still Unassigned Tasks of `parent`
-	/// created by a Run of it, without completing the parent.
-	async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<()>;
+	/// created by a Run of it, without completing the parent. Returns only
+	/// the Task IDs changed by this operation.
+	async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>>;
 	async fn report(&self, key: &str, kind: &str, data: Value) -> Result<()>;
 	async fn response_message(
 		&self,
@@ -497,6 +530,11 @@ pub trait ExecutionTool: Send + Sync {
 		Vec::new()
 	}
 	fn replay_safe(&self) -> bool;
+	/// Check arguments against the bound declaration before a caller reads
+	/// directly from Home to fit a result.
+	fn validate_input(&self, _input: &Value) -> Result<()> {
+		Ok(())
+	}
 	async fn invoke(&self, run: &Run, input: Value, key: &str) -> Result<Value>;
 	fn mcp_rounds(&self) -> bool {
 		false
@@ -630,7 +668,6 @@ pub trait ExecutionAuthority: Send + Sync {
 		&self,
 		messages: &[(i64, Uuid, usize)],
 		model: &ModelConfig,
-		projection: aidash_domain::projection::ProjectionVersion,
 	) -> Result<HumanMediaBatch>;
 	async fn reserve_inference(
 		&self,
@@ -639,31 +676,6 @@ pub trait ExecutionAuthority: Send + Sync {
 		output: u32,
 		request: &ModelRequest,
 	) -> Result<Option<Box<dyn InferenceReservation>>>;
-	/// Authorize one Summary Stage request for the exact pinned summarizer and
-	/// charge its allowance before I/O: catalog approval, remote RequiredHome
-	/// summarizer pin and disclosure, and every generated ancestor's summary
-	/// allowance. Returns `Error::Context(SummaryUnavailable)` when any approval
-	/// is missing; it never substitutes another provider.
-	async fn reserve_summary(
-		&self,
-		token: Uuid,
-		summarizer: &aidash_domain::context::summary::SummaryProvider,
-		window: usize,
-		output: u32,
-		request: &ModelRequest,
-	) -> Result<Option<Box<dyn InferenceReservation>>>;
-	/// Repeat `reserve_summary`'s approval checks for the exact summarizer,
-	/// without charging another call, after authority is resumed and before a
-	/// Summary Stage candidate is adopted.
-	async fn recheck_summary(
-		&self,
-		summarizer: &aidash_domain::context::summary::SummaryProvider,
-	) -> Result<()>;
-	/// Repeat the Catalog Approval check of the exact pinned Decider version
-	/// after a Summary Stage, before the staged decision it completes is
-	/// adopted (ADR 0056). Returns `Error::Context(DeciderUnapproved)` when
-	/// the approval was withdrawn.
-	async fn recheck_decider(&self, decider: &aidash_domain::decision::DeciderPin) -> Result<()>;
 	async fn suspend(&self) -> Result<()>;
 	/// While suspended for inference, briefly reacquire the authority boundary,
 	/// authorize inference again, and release it. Failure means the Run may no
@@ -676,13 +688,13 @@ pub trait ExecutionVisibility: Send {
 	async fn suspend(&mut self) -> Result<()>;
 	async fn resume(&mut self) -> Result<()>;
 }
-/// Workspace retrieval progress survives a later native-memory failure. The
+/// Thread retrieval progress survives a later native-memory failure. The
 /// executor persists recovery of an earlier outage before propagating `result`.
 #[derive(Debug)]
 pub struct SemanticContextRead {
 	pub selections: Vec<aidash_domain::context::source::SelectionEvidence>,
 	pub contributions: Vec<aidash_domain::context::source::SourceContribution>,
-	pub workspace_retrieved: bool,
+	pub thread_retrieved: bool,
 	pub result: Result<Option<Value>>,
 }
 
@@ -696,6 +708,12 @@ pub use super::context_source::{
 	ContextSourceCache, ContextSourceFrame, ContextSourceHandle, ContextSourcePhase,
 	ContextSourceTarget, PlannedContextSource,
 };
+
+/// References and transient data from the Run's one initial memory search.
+pub struct StartMemory {
+	pub sources: Vec<aidash_domain::memory::Evidence>,
+	pub content: Value,
+}
 
 /// Composition supplies concrete adapters without exposing their framework types.
 /// A native authority owns its policy scope for the complete step, suspends only
@@ -711,20 +729,28 @@ pub trait ExecutionEnvironment: Send + Sync {
 	fn authority(&self) -> Option<&dyn ExecutionAuthority>;
 	fn home(&self, run: &Run) -> Box<dyn ExecutionHome>;
 	fn agent(&self, entry: &Entry) -> Result<ExecutionAgent>;
+	/// One bounded data recall at Run start; explicit memory providers opt out.
+	async fn run_start_memory(&self, _run: &Run, _task: &Task) -> Result<Option<StartMemory>> {
+		Ok(None)
+	}
+	/// The External services of the Run's Scratch Space that are usable now,
+	/// for its starting instructions. None when it has none.
+	async fn external_services(&self, _run: &Run) -> Result<Vec<ExternalServiceLine>> {
+		Ok(Vec::new())
+	}
+	/// Recheck and hydrate only the exact Units recalled at Run start.
+	async fn hydrate_start_memory(
+		&self,
+		_run: &Run,
+		_sources: &[aidash_domain::memory::Evidence],
+	) -> Result<Value> {
+		Err(crate::Error::Forbidden)
+	}
 	/// The process's Tool Parallelism ceiling. `None` keeps every call sequential.
 	fn tool_slots(&self) -> Option<&ToolSlots> {
 		None
 	}
 	fn provider(&self, model: ModelConfig) -> Result<Arc<dyn ModelProvider>>;
-	/// The Run's compaction Decider and the ports its decisions use under the
-	/// current lease, or `None` when the Run has no compaction Decider.
-	async fn compaction_decider(
-		&self,
-		_run: &Run,
-		_token: Uuid,
-	) -> Result<Option<super::decision::DecisionPorts<'_>>> {
-		Ok(None)
-	}
 	/// The approval Decider the Tenant chose for `run`, with the Agent Binding's
 	/// narrowing of its thresholds, and the ports its decisions use under the
 	/// current lease. `None` when Auto is not available to the Run, which then
@@ -800,7 +826,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// cache the request may share and the current Cache Salt Key version. Fails
 	/// with a typed error when the node has no Cache Salt Key; never unsalted.
 	async fn cache_scope(&self, run: &Run) -> Result<aidash_domain::projection::CacheScope>;
-	/// Authority scope and source revisions of an Ordered Retrieval Key. Cheap
+	/// Authority scope and source revisions of a Retrieval Key. Cheap
 	/// reads only; a remote Run reports its admission values.
 	async fn retrieval_scope(
 		&self,
@@ -851,8 +877,6 @@ pub mod cancellation;
 pub mod completion;
 
 pub mod admission;
-
-pub mod summary;
 
 pub mod terminal;
 pub mod worker;

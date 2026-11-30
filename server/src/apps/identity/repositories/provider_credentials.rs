@@ -142,7 +142,7 @@ impl Scope for NativeScope {
 			.await
 			.map_err(reinhardt::core::exception::Error::from)
 			.map_err(crate::Error::from)?;
-		crate::apps::execution::models::event_records::append(self.tx.as_mut(),None,event,json!({"tenant":value.tenant,"id":value.id,"provider":value.provider,"state":value.state,"revision":value.revision,"actor":actor})).await?;
+		crate::apps::execution::models::event_records::append(self.tx.as_mut(),None,event,json!({"tenant":value.tenant,"id":value.id,"provider":value.provider,"key_origin":value.key_origin,"state":value.state,"revision":value.revision,"actor":actor})).await?;
 		Ok(())
 	}
 	async fn bindings(&mut self) -> Result<Vec<Binding>> {
@@ -275,19 +275,28 @@ pub(crate) fn selected_providers(
 		if entry.config.get("schema_version").is_some() {
 			continue;
 		}
+		let built_in_memory =
+			aidash_domain::registry::bindings::memory_defaults::is_builtin_memory(entry);
 		let memory: aidash_domain::memory::ProviderConfig =
 			serde_json::from_value(entry.config.clone())?;
-		definitions.extend([
+		for role in [
 			memory.policy.extraction,
 			memory.policy.derivation,
 			memory.policy.reflection,
-			memory.policy.embedding,
-		]);
-		let reranker = definition(&memory.policy.reranker)?;
-		if let aidash_domain::memory::RerankerConfig::Model { model } =
-			serde_json::from_value(reranker.config.clone())?
-		{
-			definitions.push(model);
+		] {
+			if let aidash_domain::memory::RoleModel::Entry(reference) = role {
+				definitions.push(reference);
+			}
+		}
+		definitions.extend(memory.policy.embedding);
+		// The built-in memory's RRF algorithm has no model or credential.
+		if !built_in_memory {
+			let reranker = definition(&memory.policy.reranker)?;
+			if let aidash_domain::memory::RerankerConfig::Model { model } =
+				serde_json::from_value(reranker.config.clone())?
+			{
+				definitions.push(model);
+			}
 		}
 	}
 	let mut providers = std::collections::BTreeSet::new();
@@ -492,12 +501,8 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		policy.permits(destination)?;
 		if let Source::Plan { provider } = source {
 			let (service, pin) = self.plan(context, endpoint, provider).await?;
-			if policy
-				.permits(aidash_domain::data_protection::Destination::PlanConnection)?
-				.plan_connection_exemption
-			{
-				super::data_protection::record_plan_exemption(&self.store, context, policy).await?;
-			}
+			// Runs record that a Plan Connection carried their content (#962).
+			super::data_protection::record_plan_connection(&self.store, context).await?;
 			return Ok(aidash_application::provider_access::Access {
 				endpoint: aidash_domain::provider_credentials::Provider::Chatgpt
 					.base_url()
@@ -693,11 +698,11 @@ impl AdmittedAccess {
 	}
 }
 
-#[allow(clippy::too_many_arguments)] // Keep the workspace and current policy inputs explicit at admission.
-pub(crate) async fn admit_workspace(
+#[allow(clippy::too_many_arguments)] // Keep the thread and current policy inputs explicit at admission.
+pub(crate) async fn admit_thread(
 	tx: &mut dyn TransactionExecutor,
 	run: Uuid,
-	workspace: Uuid,
+	thread: Uuid,
 	snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
 	configured: bool,
 	floor: aidash_domain::data_protection::Level,
@@ -707,8 +712,8 @@ pub(crate) async fn admit_workspace(
 	use reinhardt::query::{Alias, ExprTrait};
 	let (sql, values) = Query::select()
 		.column(Alias::new("tenant"))
-		.from(Alias::new("authorization_workspaces"))
-		.and_where(Expr::col("workspace_id").eq(Expr::value(workspace)))
+		.from(Alias::new("authorization_threads"))
+		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 		.build(PostgresQueryBuilder);
 	let row = tx.fetch_optional(&sql, convert_values(values)).await?;
 	let tenant = match row {
@@ -723,11 +728,11 @@ pub(crate) async fn admit_workspace(
 		refuse_plans(&selected)?;
 	}
 	let mut providers = selected.credentials;
-	// Workspace retrieval is another admitted provider consumer, even when the
+	// Thread retrieval is another admitted provider consumer, even when the
 	// Agent's own Model uses an environment source. Lock the index generation
 	// with the Run admission so configuration cannot change while pins are made.
 	if let Some(index) =
-		crate::apps::knowledge::models::SemanticIndexe::locked(tx, workspace, false).await?
+		crate::apps::knowledge::models::SemanticIndexe::locked(tx, thread, false).await?
 	{
 		let spec = index.configuration()?;
 		if spec.enabled

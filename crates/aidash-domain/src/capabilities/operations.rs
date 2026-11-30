@@ -20,12 +20,19 @@ pub struct MountedFile {
 	pub scope: FileScope,
 	pub provenance: Value,
 }
+pub const DEFAULT_BACKGROUND_MAXIMUM_SECONDS: u64 = 14_400;
+pub const BACKGROUND_MAXIMUM_SECONDS: u64 = 86_400;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShellRequest {
 	pub idempotency_key: Uuid,
 	pub command: String,
 	pub timeout_seconds: Option<u64>,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub background: bool,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub notify_on_exit: bool,
 	pub expected_revision: i64,
 }
 #[derive(Clone, Copy)]
@@ -39,7 +46,7 @@ pub struct AdmissionLimits {
 #[derive(Clone)]
 pub struct AreaSnapshot {
 	pub id: Uuid,
-	pub workspace_id: Uuid,
+	pub thread_id: Uuid,
 	pub state: String,
 	pub epoch: i64,
 	pub revision: i64,
@@ -62,9 +69,6 @@ impl ShellRequest {
 	pub fn key(&self, run: Uuid) -> String {
 		format!("core:{run}:{}", self.idempotency_key)
 	}
-}
-pub fn package_files(extra: &Value) -> std::result::Result<Vec<MountedFile>, serde_json::Error> {
-	serde_json::from_value(extra.get("package_files").cloned().unwrap_or(json!([])))
 }
 pub fn has_input_path_collision(files: &[MountedFile]) -> bool {
 	let mut seen = std::collections::BTreeSet::new();
@@ -165,7 +169,10 @@ pub fn export_quota_refusal(quota: ExportQuota, path: &str, limit: u64) -> Value
 pub const VERIFICATION: &str = "verification";
 /// The bound operation whose authority an operation kind runs under.
 pub fn capability_of(kind: &str) -> &str {
-	if kind == VERIFICATION { "shell" } else { kind }
+	match kind {
+		VERIFICATION => "shell",
+		_ => kind,
+	}
 }
 /// A lost outcome leaves the last saved Area intact. It remains fenced while
 /// the original writer may still run, and reopens once its stop is proven.
@@ -196,7 +203,19 @@ pub struct OperationState {
 	pub principal: String,
 	pub kind: String,
 	pub state: String,
+	/// Runs in the Execution Pod of the Run's Scratch Space and holds no
+	/// Working Area writer, so its cancellation leaves the Area alone (#745).
+	pub pod: bool,
 }
+/// `input.runtime` of an operation that runs in an Execution Pod (#745).
+pub const POD_RUNTIME: &str = "pod";
+/// Whether an operation's recorded input says it runs in an Execution Pod.
+pub fn runs_in_pod(input: &Value) -> bool {
+	input["runtime"] == POD_RUNTIME
+}
+/// The epoch of a Pod operation. It holds no Working Area writer, so no Area
+/// epoch ever equals it and withdrawal or cancellation never reopens the Area.
+pub const POD_EPOCH: i64 = -1;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cancellation {
 	pub state: &'static str,
@@ -208,7 +227,7 @@ impl OperationState {
 		self.area_id == area
 			&& self.run_id == run
 			&& self.principal == principal
-			&& (self.kind == kind || (kind == "code_interpreter" && self.kind == "python_install"))
+			&& self.kind == kind
 	}
 	pub fn cancellation(&self) -> Option<Cancellation> {
 		if matches!(

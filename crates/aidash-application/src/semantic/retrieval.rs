@@ -14,6 +14,7 @@ use aidash_domain::{
 		results::{Match, SearchResult},
 		retrieval::{Search, provenance},
 	},
+	unconfirmed::{Kind, Tally},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -26,28 +27,38 @@ pub struct PreparedSearch {
 	pub result: SearchResult,
 	limit: usize,
 	max_tokens: usize,
+	/// Some entries were not READY yet; `allowed` holds only the READY ones.
+	/// Set only when the caller accepts a partial read (ADR 0129).
+	incomplete: bool,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum Candidate {
 	Text(String),
-	Image(Value),
+	/// What a match may show of an image, and the digest its point records.
+	Image {
+		pointer: Value,
+		digest: String,
+	},
 }
 impl Candidate {
 	fn digest(&self) -> String {
 		match self {
 			Self::Text(text) => content_digest(text),
-			Self::Image(pointer) => pointer["digest"].as_str().unwrap_or_default().to_owned(),
+			Self::Image { digest, .. } => digest.clone(),
 		}
 	}
 }
-/// Discard any adapter-supplied fields outside the File pointer contract.
-fn image_pointer(source: &Source, pointer: Value) -> Option<Value> {
-	let Source::WorkingImage { file_id, path, .. } = source else {
-		return None;
-	};
-	if pointer["file_id"] != file_id.to_string() || pointer["path"] != *path {
-		return None;
-	}
+/// The refusal of a Thread Attachment image query the Run has not selected
+/// for itself. It says what to do and nothing about the attachment.
+pub const ATTACHMENT_NOT_SEEN: &str = "ATTACHMENT_NOT_SEEN: this Run has not selected that Thread Attachment; open it with thread_read (workspace_read in an Agent from before #1008) representation=model_input before using it as an image query";
+pub fn attachment_not_seen() -> Error {
+	Error::Invalid(ATTACHMENT_NOT_SEEN.into())
+}
+/// The surrounding message text an attachment match carries, in characters.
+pub const ATTACHMENT_MESSAGE_TEXT_CHARS: usize = 1000;
+/// Discard any adapter-supplied fields outside the pointer contract, and
+/// derive the digest the image's point must record.
+fn image_pointer(source: &Source, pointer: Value) -> Option<(Value, String)> {
 	let name = pointer["name"].as_str()?;
 	let media_type = pointer["media_type"].as_str()?;
 	let size = pointer["size"].as_u64()?;
@@ -55,9 +66,49 @@ fn image_pointer(source: &Source, pointer: Value) -> Option<Value> {
 	if !media_type.starts_with("image/") || digest.is_empty() {
 		return None;
 	}
-	Some(
-		json!({"file_id":file_id,"path":path,"name":name,"media_type":media_type,"size":size,"digest":digest}),
-	)
+	match source {
+		Source::WorkingImage { file_id, path, .. } => {
+			if pointer["file_id"] != file_id.to_string() || pointer["path"] != *path {
+				return None;
+			}
+			Some((
+				json!({"file_id":file_id,"path":path,"name":name,"media_type":media_type,"size":size,"digest":digest}),
+				digest.to_owned(),
+			))
+		}
+		// A match names the message and attachment, carries the message text
+		// and Image Description, and never the bytes (#622 decision 5).
+		Source::AttachmentImage {
+			message_id,
+			attachment_id,
+		} => {
+			if pointer["message_id"] != message_id.to_string()
+				|| pointer["attachment_id"] != attachment_id.to_string()
+			{
+				return None;
+			}
+			let description = match &pointer["description"] {
+				Value::Null => None,
+				Value::String(text) => Some(text.as_str()),
+				_ => return None,
+			};
+			let message_text: String = pointer["message_text"]
+				.as_str()?
+				.chars()
+				.take(ATTACHMENT_MESSAGE_TEXT_CHARS)
+				.collect();
+			let mut shown = json!({"message_id":message_id,"attachment_id":attachment_id,"name":name,
+				"media_type":media_type,"size":size,"digest":digest,"message_text":message_text});
+			if let Some(text) = description {
+				shown["description"] = json!(text);
+			}
+			Some((
+				shown,
+				aidash_domain::semantic::indexing::image_digest(digest, description),
+			))
+		}
+		_ => None,
+	}
 }
 impl PreparedSearch {
 	pub fn candidate_digest(&self) -> String {
@@ -68,8 +119,9 @@ impl PreparedSearch {
 	pub async fn check_points(&self, vector: &dyn VectorIndex) -> Result<()> {
 		if !self.points_present(vector).await? {
 			// Indexed points the entries still require are missing from the
-			// vector backend: an outage of that backend, retried by a Run.
-			return Err(Error::RemoteSemantic(Failure::Unavailable));
+			// vector backend: the index needs repair, which waiting will not
+			// bring (ADR 0059). A backend that does not answer is `Unavailable`.
+			return Err(Error::RemoteSemantic(Failure::IndexRepair));
 		}
 		Ok(())
 	}
@@ -98,10 +150,11 @@ impl PreparedSearch {
 }
 /// An unreachable or failing vector backend is a transient outage that a Run
 /// retries (#233); a rejected query or invariant violation is not. A `Port`
-/// error is untyped, so only the adapter can tell a transient database failure
-/// from a permanent one and must type the former `Unavailable` itself.
+/// error is untyped, so only the adapter can identify a temporary database
+/// failure and preserve it for the Run's database recovery path.
 fn vector_outage(error: Error) -> Error {
 	match error {
+		Error::TemporaryDatabase(_) => error,
 		Error::RemoteSemantic(Failure::Unavailable) | Error::External(_) => {
 			Error::RemoteSemantic(Failure::Unavailable)
 		}
@@ -110,12 +163,24 @@ fn vector_outage(error: Error) -> Error {
 }
 pub async fn prepare(
 	scope: &mut dyn SemanticRetrievalSession,
-	workspace: Uuid,
+	thread: Uuid,
 	input: &Search,
 	agent_controls: Option<&AgentConfig>,
 ) -> Result<PreparedSearch> {
-	scope.workspace(workspace, "semantic.search").await?;
-	let index = scope.index(workspace).await?;
+	prepare_reads(scope, thread, input, agent_controls, false).await
+}
+
+/// [`prepare`], optionally keeping the READY part of an incomplete index for a
+/// Run step's optional context, which may degrade (ADR 0129).
+async fn prepare_reads(
+	scope: &mut dyn SemanticRetrievalSession,
+	thread: Uuid,
+	input: &Search,
+	agent_controls: Option<&AgentConfig>,
+	partial: bool,
+) -> Result<PreparedSearch> {
+	scope.thread(thread, "semantic.search").await?;
+	let index = scope.index(thread).await?;
 	let spec = index.configuration()?;
 	if !spec.enabled {
 		return Err(Error::Conflict("semantic index is disabled".into()));
@@ -126,12 +191,15 @@ pub async fn prepare(
 	let rows = if agent_controls.is_some() && !spec.auto_context {
 		Vec::new()
 	} else {
-		scope.candidates(workspace).await?
+		scope.candidates(thread).await?
 	};
 	if rows
 		.iter()
 		.filter(|entry| {
-			entry.source.get("kind").and_then(|kind| kind.as_str()) != Some("working_image")
+			!matches!(
+				entry.source.get("kind").and_then(|kind| kind.as_str()),
+				Some("working_image" | "attachment_image")
+			)
 		})
 		.count()
 		> spec.max_sources
@@ -140,19 +208,23 @@ pub async fn prepare(
 	}
 	let mut allowed = BTreeMap::new();
 	let mut incomplete = false;
+	let mut unconfirmed = Tally::new();
 	for entry in rows {
+		scope.begin_row();
 		let source: Source = serde_json::from_value(entry.source.clone())?;
-		if matches!(source, Source::WorkingImage { .. })
-			&& (entry.state != "READY" || entry.index_revision != index.revision)
-		{
+		let optional = source.is_image()
+			|| (matches!(source, Source::Unit { .. })
+				&& entry.metadata["thread_index_embedding"].as_bool() == Some(true));
+		if optional && (entry.state != "READY" || entry.index_revision != index.revision) {
 			continue;
 		}
 		if agent_controls.is_some_and(|agent| match &source {
 			Source::Unit { .. } => true,
-			Source::Memory { .. } => agent.memory.is_some() || !agent.semantic_memory,
-			Source::Artifact { .. } | Source::Message { .. } | Source::WorkingImage { .. } => {
-				!agent.workspace_context
-			}
+			Source::Memory { .. } => bound_provider(agent) || !agent.semantic_memory,
+			Source::Artifact { .. }
+			| Source::Message { .. }
+			| Source::WorkingImage { .. }
+			| Source::AttachmentImage { .. } => !agent.thread_context,
 		}) {
 			continue;
 		}
@@ -169,19 +241,25 @@ pub async fn prepare(
 			continue;
 		}
 		if !scope.permits(&entry, "semantic.read").await? {
+			let silence = scope.take_row_silence();
+			unconfirmed.settle(silence, Kind::SemanticEntry, thread, false);
 			continue;
 		}
-		let content = if matches!(source, Source::WorkingImage { .. }) {
-			let Some(pointer) = scope
-				.image_pointer(workspace, &source)
+		let content = if source.is_image() {
+			let Some((pointer, digest)) = scope
+				.image_pointer(thread, &source)
 				.await?
 				.and_then(|value| image_pointer(&source, value))
 			else {
+				let silence = scope.take_row_silence();
+				unconfirmed.settle(silence, Kind::SemanticEntry, thread, false);
 				continue;
 			};
-			Candidate::Image(pointer)
+			Candidate::Image { pointer, digest }
 		} else {
-			let Some(text) = scope.source(workspace, &source).await? else {
+			let Some(text) = scope.source(thread, &source).await? else {
+				let silence = scope.take_row_silence();
+				unconfirmed.settle(silence, Kind::SemanticEntry, thread, false);
 				continue;
 			};
 			Candidate::Text(text)
@@ -193,17 +271,16 @@ pub async fn prepare(
 			|| entry.index_revision != index.revision
 			|| digest != content.digest()
 		{
-			if !matches!(content, Candidate::Image(_)) {
+			if !optional {
 				incomplete = true;
 			}
 			continue;
 		}
 		allowed.insert(entry.point_id, (entry, content));
 	}
-	if incomplete {
-		// A Run waits for the complete index under its bounded outage policy.
-		// Keep this outside search_or_outage's degradable provider failures:
-		// opting into degraded context must not turn indexing into a partial read.
+	if incomplete && !(partial && agent_controls.is_some()) {
+		// A Run waits for the complete index in an Outage Wait. Only a Run
+		// step's optional context reads the READY part, and says so (ADR 0129).
 		if agent_controls.is_some() {
 			return Err(Error::RemoteSemantic(Failure::Unavailable));
 		}
@@ -212,13 +289,14 @@ pub async fn prepare(
 		));
 	}
 	let mut result = SearchResult {
-		workspace_id: workspace,
+		thread_id: thread,
 		index_revision: index.revision,
 		model: spec.embedding.model.clone(),
 		model_version: spec.embedding.model_version.clone(),
 		matches: vec![],
 		estimated_tokens: 0,
 		truncated: false,
+		unconfirmed: unconfirmed.into_entries(),
 	};
 	result.estimated_tokens = result_tokens(&result)?;
 	if result.estimated_tokens > input.max_tokens {
@@ -233,6 +311,7 @@ pub async fn prepare(
 		result,
 		limit: input.limit,
 		max_tokens: input.max_tokens,
+		incomplete,
 	})
 }
 pub async fn finish(
@@ -249,8 +328,9 @@ pub async fn finish(
 		mut result,
 		limit,
 		max_tokens,
+		incomplete: _,
 	} = prepared;
-	let workspace = index.workspace_id;
+	let thread = index.thread_id;
 	let points = backend
 		.query(
 			&spec.vector,
@@ -258,7 +338,7 @@ pub async fn finish(
 			vector,
 			VectorFilter {
 				allowed: &allowed.keys().copied().collect::<Vec<_>>(),
-				workspace,
+				thread,
 				tenant: &index.tenant,
 			},
 			limit,
@@ -287,7 +367,7 @@ pub async fn finish(
 			|| point.payload["revision"] != entry.revision
 			|| point.payload["index_revision"] != index.revision
 			|| point.payload["tenant"] != index.tenant
-			|| point.payload["workspace_id"] != workspace.to_string()
+			|| point.payload["thread_id"] != thread.to_string()
 		{
 			if strict {
 				return Err(Error::RemoteSemantic(Failure::ProviderContract));
@@ -297,18 +377,19 @@ pub async fn finish(
 		// Check again at delivery while the authority and source row leases are
 		// still held. Backend payload never supplies content or permission.
 		let source: Source = serde_json::from_value(entry.source.clone())?;
+		scope.begin_row();
 		let current = if scope.permits(entry, "semantic.read").await? {
 			match content {
 				Candidate::Text(text) => {
-					scope.source(workspace, &source).await?.as_ref() == Some(text)
+					scope.source(thread, &source).await?.as_ref() == Some(text)
 				}
-				Candidate::Image(pointer) => {
-					scope
-						.image_pointer(workspace, &source)
-						.await?
-						.and_then(|value| image_pointer(&source, value))
-						.as_ref() == Some(pointer)
-				}
+				Candidate::Image { pointer, digest } => scope
+					.image_pointer(thread, &source)
+					.await?
+					.and_then(|value| image_pointer(&source, value))
+					.is_some_and(|(current, current_digest)| {
+						current == *pointer && current_digest == *digest
+					}),
 			}
 		} else {
 			false
@@ -316,6 +397,14 @@ pub async fn finish(
 		if !current {
 			if strict {
 				return Err(Error::RemoteSemantic(Failure::Invalidated));
+			}
+			// A source that a Node has stopped confirming since `prepare` is left
+			// out of this answer and counted with it (#770).
+			if let Some(node) = scope.take_row_silence() {
+				let mut tally = Tally::from_entries(std::mem::take(&mut result.unconfirmed));
+				tally.record(&node, Kind::SemanticEntry, thread);
+				result.unconfirmed = tally.into_entries();
+				refit(&mut result, max_tokens)?;
 			}
 			continue;
 		}
@@ -326,11 +415,11 @@ pub async fn finish(
 			agent: entry.agent.clone(),
 			metadata: match content {
 				Candidate::Text(_) => entry.metadata.clone(),
-				Candidate::Image(pointer) => pointer.clone(),
+				Candidate::Image { pointer, .. } => pointer.clone(),
 			},
 			text: match content {
 				Candidate::Text(text) => text.clone(),
-				Candidate::Image(_) => String::new(),
+				Candidate::Image { .. } => String::new(),
 			},
 			score: point.score,
 		};
@@ -345,40 +434,100 @@ pub async fn finish(
 	}
 	Ok(result)
 }
+/// Keep a result within its budget after a count added at delivery grew it:
+/// the latest matches give way first, and a budget that cannot hold the
+/// counts alone fails as it would have in `prepare` (#770).
+fn refit(result: &mut SearchResult, max_tokens: usize) -> Result<()> {
+	loop {
+		let tokens = result_tokens(result)?;
+		if tokens <= max_tokens {
+			result.estimated_tokens = tokens;
+			return Ok(());
+		}
+		if result.matches.pop().is_none() {
+			return Err(Error::Invalid(
+				"semantic token budget cannot hold provenance".into(),
+			));
+		}
+		result.truncated = true;
+	}
+}
 pub async fn search(
 	scope: &mut dyn SemanticRetrievalSession,
 	vector: &dyn VectorIndex,
-	workspace: Uuid,
+	thread: Uuid,
 	input: &Search,
 	run: Option<Uuid>,
 	controls: Option<&AgentConfig>,
 ) -> Result<SearchResult> {
-	search_or_outage(scope, vector, workspace, input, run, controls)
-		.await?
-		.map_err(|_| Error::RemoteSemantic(Failure::Unavailable))
+	match search_or_outage(scope, vector, thread, input, run, controls, false).await? {
+		Retrieval::Found(result) => Ok(result),
+		Retrieval::Incomplete(_) => Err(Error::RemoteSemantic(Failure::Unavailable)),
+		Retrieval::Outage(cause) => Err(unavailable(cause)),
+	}
+}
+
+fn unavailable(cause: OutageCause) -> Error {
+	Error::RemoteSemantic(match cause {
+		OutageCause::DataProtection => Failure::DataProtection,
+		OutageCause::EmbeddingProvider
+		| OutageCause::VectorBackend
+		| OutageCause::IndexIncomplete => Failure::Unavailable,
+	})
+}
+
+/// What a search found: everything it asked for, only the READY part of an
+/// incomplete index, or an outage that waiting can fix.
+enum Retrieval {
+	Found(SearchResult),
+	Incomplete(SearchResult),
+	Outage(OutageCause),
 }
 
 /// Search, returning an outage that waiting can fix as its cause instead of an
-/// error (ADR 0059). Missing vector points stay an `Unavailable` error: the
-/// index needs repair, so they never degrade.
+/// error (ADR 0059). Missing vector points are an `IndexRepair` error: the
+/// index needs repair, so they never degrade and never wait.
 async fn search_or_outage(
 	scope: &mut dyn SemanticRetrievalSession,
 	vector: &dyn VectorIndex,
-	workspace: Uuid,
+	thread: Uuid,
 	input: &Search,
 	run: Option<Uuid>,
 	controls: Option<&AgentConfig>,
-) -> Result<std::result::Result<SearchResult, OutageCause>> {
+	partial: bool,
+) -> Result<Retrieval> {
 	let outage = |error: &Error| matches!(error, Error::RemoteSemantic(Failure::Unavailable));
 	if let Some(image) = &input.image
 		&& run != Some(image.run_id)
 	{
 		return Err(Error::Forbidden);
 	}
-	let prepared = prepare(scope, workspace, input, controls).await?;
-	let query_image = if let Some(image) = &input.image {
+	// An attachment is a query only once this Run selected it for its own
+	// inference; anything else would disclose an image it never opened (#622
+	// decision 4). Check before any read of the bytes.
+	if let Some(attachment) = &input.attachment {
+		if run != Some(attachment.run_id) {
+			return Err(Error::Forbidden);
+		}
+		if !scope.attachment_seen(attachment).await? {
+			return Err(attachment_not_seen());
+		}
+	}
+	let prepared = prepare_reads(scope, thread, input, controls, partial).await?;
+	let found = if prepared.incomplete {
+		Retrieval::Incomplete
+	} else {
+		Retrieval::Found
+	};
+	let query_image = if let Some(attachment) = &input.attachment {
 		let content = scope
-			.query_image(workspace, image, prepared.spec.max_image_bytes)
+			.query_attachment(thread, attachment, prepared.spec.max_image_bytes)
+			.await?;
+		content.input().validate(&prepared.spec.embedding)?;
+		Some(content)
+	} else if let Some(image) = &input.image {
+		let content = scope
+			.query_image(thread, image, prepared.spec.max_image_bytes)
 			.await?;
 		aidash_domain::semantic::EmbeddingInput::Image {
 			media_type: &content.media_type,
@@ -390,65 +539,79 @@ async fn search_or_outage(
 		None
 	};
 	if prepared.allowed.is_empty() {
-		return Ok(Ok(prepared.result));
+		return Ok(found(prepared.result));
 	}
 	match prepared.points_present(vector).await {
 		Ok(true) => {}
-		Ok(false) => return Err(Error::RemoteSemantic(Failure::Unavailable)),
-		Err(error) if outage(&error) => return Ok(Err(OutageCause::VectorBackend)),
+		Ok(false) => return Err(Error::RemoteSemantic(Failure::IndexRepair)),
+		Err(error) if outage(&error) => return Ok(Retrieval::Outage(OutageCause::VectorBackend)),
 		Err(error) => return Err(error),
 	}
 	let embedding = match if let Some(image) = &query_image {
 		scope
-			.embed_image(
-				workspace,
-				&prepared.spec.embedding,
-				image,
-				Some(input.image.as_ref().expect("image query").run_id),
-			)
+			.embed_image(thread, &prepared.spec.embedding, image, run)
 			.await
 	} else {
 		scope
-			.embed(workspace, &prepared.spec.embedding, &input.query, run)
+			.embed(thread, &prepared.spec.embedding, &input.query, run)
 			.await
 	} {
-		Err(error) if outage(&error) => return Ok(Err(OutageCause::EmbeddingProvider)),
+		Err(error) if outage(&error) => {
+			return Ok(Retrieval::Outage(OutageCause::EmbeddingProvider));
+		}
+		Err(Error::RemoteSemantic(Failure::DataProtection)) => {
+			return Ok(Retrieval::Outage(OutageCause::DataProtection));
+		}
 		embedding => embedding?,
 	};
 	let max_image_bytes = prepared.spec.max_image_bytes;
 	match finish(vector, scope, prepared, &embedding, false).await {
-		Err(error) if outage(&error) => Ok(Err(OutageCause::VectorBackend)),
+		Err(error) if outage(&error) => Ok(Retrieval::Outage(OutageCause::VectorBackend)),
 		Err(error) => Err(error),
 		Ok(result) => {
-			if let (Some(selection), Some(original)) = (&input.image, &query_image) {
-				let current = scope
-					.query_image(workspace, selection, max_image_bytes)
-					.await?;
+			if let Some(original) = &query_image {
+				let current = if let Some(attachment) = &input.attachment {
+					scope
+						.query_attachment(thread, attachment, max_image_bytes)
+						.await?
+				} else {
+					let selection = input.image.as_ref().expect("image query");
+					scope
+						.query_image(thread, selection, max_image_bytes)
+						.await?
+				};
 				if current.media_type != original.media_type || current.bytes != original.bytes {
 					return Err(Error::Conflict(
 						"image query changed during retrieval".into(),
 					));
 				}
 			}
-			Ok(Ok(result))
+			Ok(found(result))
 		}
 	}
 }
 
-/// The workspace slot of an Agent's semantic context.
+/// The thread slot of an Agent's semantic context.
 #[derive(Debug)]
-pub enum WorkspaceContext {
+pub enum ThreadContext {
 	Retrieved(Option<SearchResult>),
-	/// Retrieval failed with an outage that waiting can fix. The caller pauses
-	/// unless the slot may degrade (ADR 0059).
+	/// The index is not complete yet: only its READY part was searched. The
+	/// caller waits for the complete index unless the slot may degrade, in
+	/// which case this part is its Degraded context (ADR 0129).
+	Partial(SearchResult),
+	/// Retrieval failed with an outage that waiting can fix. The caller waits
+	/// unless the slot may degrade (ADR 0059, ADR 0129).
 	Unavailable(OutageCause),
 }
-impl WorkspaceContext {
-	/// The result, or the `Unavailable` error a Run retries and then pauses on.
+impl ThreadContext {
+	/// The result, or the `Unavailable` error a Run retries and then pauses
+	/// on. A Data Protection refusal stops the Run instead, since waiting
+	/// never fixes it (#963).
 	pub fn required(self) -> Result<Option<SearchResult>> {
 		match self {
 			Self::Retrieved(result) => Ok(result),
-			Self::Unavailable(_) => Err(Error::RemoteSemantic(Failure::Unavailable)),
+			Self::Partial(_) => Err(Error::RemoteSemantic(Failure::Unavailable)),
+			Self::Unavailable(cause) => Err(unavailable(cause)),
 		}
 	}
 }
@@ -461,43 +624,48 @@ pub async fn context(
 	budget: usize,
 	agent: &AgentConfig,
 ) -> Result<Option<SearchResult>> {
-	workspace_context(scope, vector, run, query, budget, agent)
+	thread_context(scope, vector, run, query, budget, agent, false)
 		.await?
 		.required()
 }
 
-pub async fn workspace_context(
+/// `partial`: return the READY part of an incomplete index as
+/// [`ThreadContext::Partial`] for a step that may degrade (ADR 0129). A step
+/// that may not fails before embedding, so waiting costs no provider call.
+pub async fn thread_context(
 	scope: &mut dyn SemanticRetrievalSession,
 	vector: &dyn VectorIndex,
 	run: &aidash_domain::Run,
 	query: &str,
 	budget: usize,
 	agent: &AgentConfig,
-) -> Result<WorkspaceContext> {
-	// A native provider opts into its own Bank retrieval. Ordinary workspace
-	// indexing remains available only through an explicit workspace Source.
-	if (!agent.semantic_memory || agent.memory.is_some()) && !agent.workspace_context {
-		return Ok(WorkspaceContext::Retrieved(None));
+	partial: bool,
+) -> Result<ThreadContext> {
+	// A native provider opts into its own Bank retrieval. Ordinary thread
+	// indexing remains available only through an explicit thread Source.
+	if (!agent.semantic_memory || bound_provider(agent)) && !agent.thread_context {
+		return Ok(ThreadContext::Retrieved(None));
 	}
-	let configured = scope.configured(run.workspace_id).await?;
+	let configured = scope.configured(run.thread_id).await?;
 	let Some(configured) = configured else {
-		return Ok(WorkspaceContext::Retrieved(None));
+		return Ok(ThreadContext::Retrieved(None));
 	};
 	let spec = configured.configuration()?;
 	if !spec.enabled || !spec.auto_context {
-		return Ok(WorkspaceContext::Retrieved(None));
+		return Ok(ThreadContext::Retrieved(None));
 	}
 	let minimum = SearchResult {
-		workspace_id: run.workspace_id,
+		thread_id: run.thread_id,
 		index_revision: configured.revision,
 		model: spec.embedding.model.clone(),
 		model_version: spec.embedding.model_version.clone(),
 		matches: vec![],
 		estimated_tokens: 0,
 		truncated: false,
+		unconfirmed: vec![],
 	};
 	if budget.min(spec.max_result_tokens) < result_tokens(&minimum)? {
-		return Ok(WorkspaceContext::Retrieved(None));
+		return Ok(ThreadContext::Retrieved(None));
 	}
 	let mut query = query.to_owned();
 	if query.len() > spec.max_input_bytes {
@@ -510,10 +678,11 @@ pub async fn workspace_context(
 	let result = search_or_outage(
 		scope,
 		vector,
-		run.workspace_id,
+		run.thread_id,
 		&Search {
 			query,
 			image: None,
+			attachment: None,
 			agent: Some(aidash_domain::agent_subject(
 				&run.home_node,
 				&run.agent_id,
@@ -525,11 +694,13 @@ pub async fn workspace_context(
 		},
 		Some(run.id),
 		Some(agent),
+		partial,
 	)
 	.await?;
 	Ok(match result {
-		Ok(result) => WorkspaceContext::Retrieved(Some(result)),
-		Err(cause) => WorkspaceContext::Unavailable(cause),
+		Retrieval::Found(result) => ThreadContext::Retrieved(Some(result)),
+		Retrieval::Incomplete(result) => ThreadContext::Partial(result),
+		Retrieval::Outage(cause) => ThreadContext::Unavailable(cause),
 	})
 }
 
@@ -541,14 +712,12 @@ pub async fn recheck(
 	scope: &mut dyn SemanticRetrievalSession,
 	result: &SearchResult,
 ) -> Result<()> {
-	scope
-		.workspace(result.workspace_id, "semantic.search")
-		.await?;
-	let index = scope.index(result.workspace_id).await?;
+	scope.thread(result.thread_id, "semantic.search").await?;
+	let index = scope.index(result.thread_id).await?;
 	if index.revision != result.index_revision {
 		return Err(Error::Conflict("observed semantic index changed".into()));
 	}
-	let entries = scope.candidates(result.workspace_id).await?;
+	let entries = scope.candidates(result.thread_id).await?;
 	for matched in &result.matches {
 		let entry = entries
 			.iter()
@@ -562,20 +731,28 @@ pub async fn recheck(
 			return Err(Error::Forbidden);
 		}
 		let source: Source = serde_json::from_value(entry.source.clone())?;
-		let current = if matches!(source, Source::WorkingImage { .. }) {
+		let current = if source.is_image() {
 			matched.text.is_empty()
 				&& scope
-					.image_pointer(result.workspace_id, &source)
+					.image_pointer(result.thread_id, &source)
 					.await?
 					.and_then(|value| image_pointer(&source, value))
-					.as_ref() == Some(&matched.metadata)
+					.is_some_and(|(pointer, _)| pointer == matched.metadata)
 		} else {
-			scope.source(result.workspace_id, &source).await?.as_deref()
-				== Some(matched.text.as_str())
+			scope.source(result.thread_id, &source).await?.as_deref() == Some(matched.text.as_str())
 		};
 		if !current {
 			return Err(Error::Forbidden);
 		}
 	}
 	Ok(())
+}
+
+/// Whether the Agent binds its own memory provider. Built-in Memory recalls
+/// once at Run start (#852), so it does not replace a native semantic memory
+/// Source in per-step retrieval.
+fn bound_provider(agent: &AgentConfig) -> bool {
+	agent.memory.as_ref().is_some_and(|memory| {
+		memory.id != aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+	})
 }

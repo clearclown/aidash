@@ -17,7 +17,7 @@ pub(crate) struct ApprovalQuery {
 	/// `pending`: approvals awaiting a decision; `active`: unexpired Run
 	/// grants. Both exclude what has expired.
 	pub(crate) state: Option<ApprovalState>,
-	/// `approver`: only records addressed to the reader as approver.
+	/// `approver`: only records the reader may decide, or as an approver revoke.
 	pub(crate) role: Option<ApprovalRole>,
 }
 
@@ -39,7 +39,6 @@ pub(crate) enum ApprovalRole {
 pub(crate) struct AreaQuery {
 	pub(crate) cursor: Option<Uuid>,
 	pub(crate) thread_id: Option<Uuid>,
-	pub(crate) workspace_id: Option<Uuid>,
 }
 
 #[derive(serde::Serialize, schemars::JsonSchema)]

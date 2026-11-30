@@ -43,7 +43,10 @@ fn runs_on(node: &aidash_domain::nodes::NodeName) -> SimpleExpr {
 			.from_as(Alias::new("core_runs"), Alias::new("q"))
 			.join(
 				reinhardt::query::JoinType::InnerJoin,
-				reinhardt::query::TableRef::table_alias(Alias::new("runs"), Alias::new("r")),
+				reinhardt::query::TableRef::table_alias(
+					Alias::new("task_executions"),
+					Alias::new("r"),
+				),
 				Expr::col((Alias::new("r"), Alias::new("id")))
 					.equals((Alias::new("q"), Alias::new("run_id"))),
 			)
@@ -89,7 +92,17 @@ impl ReceiverRepository for Repository<'_> {
 				&receiver.address
 			})
 	}
+	fn delivery(
+		&self,
+	) -> Option<aidash_application::ports::capabilities::transfer::receiver::DeliveryMode> {
+		self.delivery.as_ref().map(|delivery| delivery.mode)
+	}
 	async fn callback(&self, source: &str, path: &str, body: &Value) -> Result<Value> {
+		// The description of a delivery is the Home's own: there is no sender to call back, and
+		// what the receiving Node asked for was bound into it by the input digest.
+		if let Some(delivery) = &self.delivery {
+			return Ok(serde_json::to_value(&delivery.description)?);
+		}
 		let receiver = &self.receiving()?.node;
 		let sender = aidash_domain::federation::route::Sender {
 			tenant: self.federation.node_tenant_of(receiver).await?,
@@ -101,6 +114,24 @@ impl ReceiverRepository for Repository<'_> {
 			.map_err(Into::into)
 	}
 	async fn begin_peer(&self, source: &str, subject: &str) -> Result<Box<dyn ReceiverScope + '_>> {
+		if let Some(delivery) = &self.delivery {
+			// The grant's own authority, rechecked live, instead of a Peer Mapping.
+			let (mut access, _) = crate::apps::identity::services::remote::delivery_lease(
+				self.federation,
+				source,
+				delivery.grant,
+			)
+			.await?;
+			// The Node the sender addressed, which a grant's authority does not know: without it
+			// the Tenant's default Node would answer for the Runs this Node admitted.
+			access.set_node(self.receiving()?.node.clone());
+			return Ok(Box::new(Scope {
+				store: Some(&self.federation.store),
+				authority: Authority::Owned(Box::new(access)),
+				receiving: Some(self.receiving()?.node.clone()),
+				pending: None,
+			}));
+		}
 		let access =
 			peer::mapped_access(self.federation, &self.receiving()?.node, source, subject).await?;
 		Ok(Box::new(Scope {
@@ -237,7 +268,7 @@ impl ReceiverScope for Scope<'_> {
 				crate::database::native::query_scalar(
 					&Query::select()
 						.column((Alias::new("r"), Alias::new("id")))
-						.from_as(Alias::new("runs"), Alias::new("r"))
+						.from_as(Alias::new("task_executions"), Alias::new("r"))
 						.and_where(
 							Expr::col((Alias::new("r"), Alias::new("node"))).eq(node.as_str()),
 						)
@@ -321,7 +352,7 @@ impl ReceiverScope for Scope<'_> {
 					&Query::select()
 						.distinct()
 						.column((Alias::new("r"), Alias::new("agent_version")))
-						.from_as(Alias::new("runs"), Alias::new("r"))
+						.from_as(Alias::new("task_executions"), Alias::new("r"))
 						.and_where(
 							Expr::col((Alias::new("r"), Alias::new("node"))).eq(node.as_str()),
 						)
@@ -446,15 +477,10 @@ impl ReceiverScope for Scope<'_> {
 		*area = row.into();
 		result.map_err(Into::into)
 	}
-	async fn event(&mut self, workspace: Uuid, kind: &str, data: Value) -> Result<()> {
+	async fn event(&mut self, thread: Uuid, kind: &str, data: Value) -> Result<()> {
 		self.store
 			.ok_or_else(missing)?
-			.event(
-				&mut self.authority.get_mut().tx,
-				Some(workspace),
-				kind,
-				data,
-			)
+			.event(&mut self.authority.get_mut().tx, Some(thread), kind, data)
 			.await
 			.map(|_| ())
 			.map_err(Into::into)

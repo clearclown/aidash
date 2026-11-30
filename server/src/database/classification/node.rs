@@ -7,8 +7,9 @@ use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Root {
-	Workspace,
+	Thread,
 	Run,
+	ModelCall,
 	Task,
 	Area,
 	Request,
@@ -20,17 +21,15 @@ pub enum Root {
 	MemoryOperation,
 	SemanticOperation,
 	RemoteUsage,
-	Thread,
-	Operation,
 	Observation,
 	Message,
 	RetentionHold,
 	Preview,
 	LivePreview,
-	EgressSession,
 	Subnode,
 	ScratchSpace,
 	Record,
+	Duty,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ownership {
@@ -62,8 +61,8 @@ use Root::*;
 /// classification is itself proof that a reviewed table survives Node purge.
 pub fn ownership(name: &str) -> Result<Ownership> {
 	Ok(match name {
-		"workspaces"
-		| "runs"
+		"threads"
+		| "task_executions"
 		| "generation_requests"
 		| "node_cancellation_jobs"
 		| "authorization_catalog"
@@ -73,12 +72,15 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "authorization_peer_mapping_history"
 		| "authorization_remote_admissions"
 		| "authorization_remote_grants"
+		| "federation_token_ids"
 		| "subnodes"
+		| "node_instructions"
 		| "scratch_spaces"
 		| "egress_scope_state"
 		| "egress_scope_daily"
 		| "egress_scope_connections"
-		| "egress_scope_events" => Node("node"),
+		| "egress_scope_events"
+		| "egress_scope_refusals" => Node("node"),
 		"nodes" => Audit,
 		"authorization_remote_terminal_receipts" => Recovery,
 		"node_registrations" => Registrations,
@@ -99,17 +101,22 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"registry_requests" | "core_requests" => Subject("principal"),
 		"subnode_members" => Link("subnode_id", Subnode),
 		"scratch_space_settings" | "scratch_space_members" => Link("space_id", ScratchSpace),
+		"agent_plugin_data" => Link("scratch_space_id", ScratchSpace),
 		"identity_thread_approval_modes" => Link("thread_id", Thread),
 		"approval_observations" | "approval_observation_population" => Approvals,
 		"approval_observation_attempts" => Link("observation", Observation),
 		"tasks"
+		| "duties"
+		| "duty_ticks"
+		| "duty_triggers"
+		| "duty_events"
+		| "duty_bookings"
 		| "artifacts"
 		| "messages"
 		| "conversations"
-		| "channel_threads"
 		| "channel_attachments"
 		| "channel_message_context"
-		| "authorization_workspaces"
+		| "authorization_threads"
 		| "semantic_image_ledgers"
 		| "semantic_image_publications"
 		| "semantic_indexes"
@@ -118,11 +125,16 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "semantic_history"
 		| "semantic_vectors"
 		| "memory_banks"
-		| "memory_participants" => Link("workspace_id", Workspace),
+		| "memory_participants" => Link("thread_id", Thread),
+		// Script versions, script runs and delivery records go with their Duty.
+		"duty_script_versions" | "duty_script_runs" | "duty_deliveries" | "duty_pending_events" => {
+			Link("duty_id", Duty)
+		}
 		"core_operations" => Link("area_id", Area),
-		"core_runs" => Link("run_id", Run),
-		"core_task_sessions"
-		| "delegations"
+		"core_runs" | "egress_run_revocations" | "stints" => Link("run_id", Run),
+		"model_calls" => Node("node"),
+		"inference_usage" => Either("run_id", Run, "model_call_id", ModelCall),
+		"delegations"
 		| "memory_task_participants"
 		| "generation_remote_intents" => Link("task_id", Task),
 		"authorization_task_origins" => Link("task_id", Task),
@@ -138,12 +150,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "run_context_events"
 		| "run_activations"
 		| "inference_progress"
-		| "decision_states"
-		| "research_revocations"
-		| "research_fragments"
-		| "research_originals"
-		| "research_page_images"
-		| "research_snapshots"
+		| "memory_journal_proofs"
 		| "memory_run_bindings"
 		| "memory_run_reads"
 		| "memory_run_read_gates"
@@ -152,23 +159,16 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "context_compaction_attempts"
 		| "decision_attempts"
 		| "decision_evidence"
-		| "decision_outcomes"
 		| "generation_usage"
-		| "generation_compaction_usage"
-		| "generation_summary_usage"
 		| "human_requests"
 		| "inference_attempts"
-		| "inference_usage"
 		| "invocations"
-		| "research_attempts"
-		| "research_journal_results"
-		| "research_sources"
 		| "run_inputs"
 		| "run_task_snapshots"
 		| "subnode_operation_receipts" => Link("run_id", Run),
 		"generation_budgets" => Link("request_id", Request),
 		"generation_remote_usage" => RemoteUsageRows,
-		"generation_embedding_usage" => Link("workspace_id", Workspace),
+		"generation_embedding_usage" => Link("thread_id", Thread),
 		"generation_history" => Link("request_id", Request),
 		"generation_remote_finalizations" => Finalizations,
 		"generation_remote_dispatches" => Dispatches,
@@ -201,9 +201,9 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"memory_unit_origins" | "memory_unit_run_origins" => Link("unit_id", Unit),
 		"memory_model_attempts" => Link("operation_id", MemoryOperation),
 		"remote_run_message_fences" => Link("task_id", Task),
-		// A Live preview's Egress request has no core operation (develop #405).
-		"egress_requests" => Either("operation_id", Operation, "session_id", EgressSession),
-		"egress_budgets" => Link("operation_id", Operation),
+		// Every Egress request names its Run; the operation it once named is
+		// historical (#738).
+		"egress_requests" => Link("run_id", Run),
 		"core_manifest_revisions" => Link("area_id", Area),
 		// Each reference is a revision of an Area or a receipt of a record.
 		"core_blob_references" => Either("area_id", Area, "record_id", Record),
@@ -213,7 +213,6 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"core_previews" => Either("area_id", Area, "live_preview_id", LivePreview),
 		"core_preview_tickets" | "core_preview_sessions" => Link("preview_id", Preview),
 		"core_live_previews" => Either("run_id", Run, "area_id", Area),
-		"egress_sessions" => Either("run_id", Run, "live_preview_id", LivePreview),
 		"events" => Event,
 		"atomic_authority_attempts"
 		| "atomic_coordinators"
@@ -233,7 +232,6 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "generation_policies"
 		| "generation_policy_history"
 		| "inbox"
-		| "research_account_terminations"
 		| "authorization_bundles"
 		| "authorization_decisions"
 		| "authorization_revisions"
@@ -244,6 +242,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "dashboard_login_transactions"
 		| "dashboard_logout_tokens"
 		| "dashboard_mappings"
+		| "bootstrap_deployment_administrator_reservations"
 		| "dashboard_deployment_administrator_grants"
 		| "dashboard_registration_requests"
 		| "dashboard_sessions"
@@ -265,12 +264,11 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "provider_credential_bindings"
 		| "provider_credentials"
 		| "tenant_invitations"
-		| "tenant_retention_rule_history"
-		| "tenant_retention_rules"
 		| "tenant_secrets"
 		| "tenant_deletions"
 		| "tenants"
 		| "memory_learning_discovery"
+		| "memory_tenant_scope"
 		| "semantic_vector_collections"
 		| "marketplace_audiences"
 		| "marketplace_consents"
@@ -289,6 +287,16 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "subnode_limits"
 		| "tenant_data_protection_history"
 		| "tenant_data_protection"
+		| "tenant_instructions"
+		| "tenant_execution_settings"
+		// A Node's Budget stays until a person removes it, and spend stays with
+		// the Tenant so purging a Node gives no money back (#1012); so does
+		// the lineage that carves a created Node's spend out of its creator's.
+		| "budgets"
+		| "budget_notices"
+		| "budget_spend"
+		| "egress_usage_daily"
+		| "budget_lineage"
 		| "agent_knowledge"
 		| "agent_plugin_copies"
 		| "agent_test_limits"

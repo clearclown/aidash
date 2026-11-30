@@ -11,6 +11,7 @@ import {
 } from "react";
 import {
   Bell,
+  CalendarX2,
   CheckCircle2,
   CircleHelp,
   ShieldCheck,
@@ -18,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
+import { useQuery } from "@tanstack/react-query";
 import { Toaster } from "./components/ui/sonner";
 import { Button } from "./components/ui/button";
 import { cn } from "./lib/utils";
@@ -29,8 +31,13 @@ import {
   SheetTitle,
 } from "./components/ui/sheet";
 import type { TenantState } from "./types";
+import { apiFetch } from "./transport";
+import {
+  useTenantAdministration,
+  type TenantAdministration,
+} from "./tenant-administration";
 import type { ApprovalCard } from "./generated/models";
-import { approvalNotice } from "./research";
+import { approvalNotice } from "./approval-notice";
 import { connect } from "./connections/connect";
 import { connectionError, outcomeMessage } from "./connections/install";
 import {
@@ -41,11 +48,18 @@ import type { Locale } from "./ui";
 import { Hint } from "./components/patterns";
 import {
   NoticeStore,
+  storedWatermarks,
+  taskEventScope,
   type Notice,
   type NoticeEntry,
   type NoticeFrame,
   type NoticeTarget,
 } from "./notifications/model";
+import {
+  quietCompletion,
+  dutyNoticeEntries,
+  type DutyNotices,
+} from "./duties-model";
 
 const copy = {
   "ja-JP": {
@@ -59,6 +73,8 @@ const copy = {
     input: "回答が必要です",
     completed: "タスクが完了しました",
     failed: "タスクが失敗しました",
+    duty_stopped: "職務が止まりました",
+    joined: "招待による参加",
     updates: (count: number) => `${count}件の更新があります`,
     view: "通知を確認",
     close: "通知を閉じる",
@@ -74,6 +90,8 @@ const copy = {
     input: "Your response is needed",
     completed: "Task completed",
     failed: "Task failed",
+    duty_stopped: "Duty stopped",
+    joined: "Invitation accepted",
     updates: (count: number) => `${count} updates`,
     view: "View notifications",
     close: "Dismiss notification",
@@ -84,48 +102,130 @@ const icons = {
   input: CircleHelp,
   completed: CheckCircle2,
   failed: TriangleAlert,
+  duty_stopped: CalendarX2,
+  joined: CheckCircle2,
 };
 const iconTone = {
   approval: "text-warning",
   input: "text-warning",
   completed: "text-success",
   failed: "text-destructive",
+  duty_stopped: "text-warning",
+  joined: "text-success",
+};
+type InvitationApprovalNotice = {
+  id: string;
+  identity: { display_name: string | null; verified_email: string | null };
+  subject: string;
+  occurred_at: string;
 };
 function frame(
   data: TenantState | undefined,
+  node: string,
   approvals: ApprovalCard[] | undefined,
+  schedules: DutyNotices | undefined,
+  administration: TenantAdministration | undefined,
+  joins: InvitationApprovalNotice[] | undefined,
   ja: boolean,
 ): NoticeFrame | null {
   if (!data) return null;
-  const scopes = data.workspaces.map((workspace) =>
-    JSON.stringify([data.deployment.id, workspace.id]),
+  const scopes = data.threads.map((thread) =>
+    JSON.stringify([data.deployment.id, thread.id]),
   );
+  const eventScope = taskEventScope(data.deployment.id, node);
+  scopes.push(eventScope);
   scopes.push(
     ...data.human_requests.map((request) =>
-      JSON.stringify([data.deployment.id, request.workspace_id]),
+      JSON.stringify([data.deployment.id, request.thread_id]),
     ),
   );
-  const entries: NoticeEntry[] = data.tasks.map((task) => ({
-    key: JSON.stringify([data.deployment.id, "task", task.id]),
-    scope: JSON.stringify([data.deployment.id, task.workspace_id]),
-    signature: `${task.revision}:${task.status}`,
-    kind:
+  const entries: NoticeEntry[] = data.tasks.map((task) => {
+    const kind =
       task.status === "FAILED"
         ? "failed"
         : task.status === "COMPLETED"
           ? "completed"
-          : null,
-    detail: task.title.slice(0, 180),
-    workspaceTitle:
-      data.workspaces.find((workspace) => workspace.id === task.workspace_id)
-        ?.title ?? "",
-    target: {
-      kind: "task",
-      id: task.id,
-      node: data.deployment.id,
-      workspace: task.workspace_id,
-    },
-  }));
+          : null;
+    return {
+      key: JSON.stringify([data.deployment.id, "task", task.id]),
+      scope: JSON.stringify([data.deployment.id, task.thread_id]),
+      signature: `${task.revision}:${task.status}`,
+      kind,
+      quiet: quietCompletion(kind, task.started_by_duty),
+      detail: task.title.slice(0, 180),
+      threadTitle:
+        data.threads.find((thread) => thread.id === task.thread_id)?.title ??
+        "",
+      target: {
+        kind: "task",
+        id: task.id,
+        node: data.deployment.id,
+        thread: task.thread_id,
+      },
+    };
+  });
+  for (const event of [...data.events].sort(
+    (a, b) => a.sequence - b.sequence,
+  )) {
+    if (
+      !event.thread_id ||
+      !["task.updated", "task.completed"].includes(event.kind)
+    )
+      continue;
+    const payload = event.data;
+    if (!payload || typeof payload !== "object") continue;
+    const object = payload as Record<string, unknown>;
+    const value = (
+      object.task && typeof object.task === "object" ? object.task : object
+    ) as Record<string, unknown>;
+    if (
+      typeof value.id !== "string" ||
+      typeof value.status !== "string" ||
+      typeof value.title !== "string"
+    )
+      continue;
+    const windowed = data.tasks.find((task) => task.id === value.id);
+    if (
+      windowed &&
+      (typeof value.revision !== "number" || value.revision < windowed.revision)
+    )
+      continue;
+    const scope = JSON.stringify([data.deployment.id, event.thread_id]);
+    if (!scopes.includes(scope)) scopes.push(scope);
+    const key = JSON.stringify([data.deployment.id, "task", value.id]);
+    const prior = entries.findIndex((entry) => entry.key === key);
+    const kind =
+      value.status === "FAILED"
+        ? "failed"
+        : value.status === "COMPLETED"
+          ? "completed"
+          : null;
+    const entry: NoticeEntry = {
+      key,
+      scope,
+      eventId: event.id,
+      eventScope,
+      eventSequence: event.sequence,
+      signature: `${value.revision}:${value.status}`,
+      kind,
+      quiet: quietCompletion(
+        kind,
+        value.started_by_duty ?? windowed?.started_by_duty,
+      ),
+      detail: value.title.slice(0, 180),
+      threadTitle:
+        data.threads.find((thread) => thread.id === event.thread_id)?.title ??
+        "",
+      target: {
+        kind: "task",
+        id: value.id,
+        node: data.deployment.id,
+        thread: event.thread_id,
+      },
+    };
+    if (prior < 0) entries.push(entry);
+    else entries[prior] = entry;
+  }
   const requests = data.human_requests.map((request) => ({
     request,
     node: data.deployment.id,
@@ -133,7 +233,7 @@ function frame(
   for (const { request, node } of requests)
     entries.push({
       key: JSON.stringify([node, "human", request.id]),
-      scope: JSON.stringify([node, request.workspace_id]),
+      scope: JSON.stringify([node, request.thread_id]),
       signature: request.kind,
       kind:
         request.response !== null
@@ -142,17 +242,16 @@ function frame(
             ? "approval"
             : "input",
       detail: request.prompt.slice(0, 180),
-      workspaceTitle:
+      threadTitle:
         node === data.deployment.id
-          ? (data.workspaces.find(
-              (workspace) => workspace.id === request.workspace_id,
-            )?.title ?? node)
+          ? (data.threads.find((thread) => thread.id === request.thread_id)
+              ?.title ?? node)
           : node,
       target: {
         kind: "human",
         id: request.id,
         node,
-        workspace: request.workspace_id,
+        thread: request.thread_id,
       },
     });
   // Capability approvals addressed to this person. Their scope appears only
@@ -167,16 +266,66 @@ function frame(
         signature: `${approval.revision}:${approval.state}`,
         kind: approval.state === "pending" ? "approval" : null,
         detail: approvalNotice(approval, ja).slice(0, 180),
-        workspaceTitle: approval.agent_id ?? "",
+        threadTitle: approval.agent_id ?? "",
         target: {
           kind: "approval",
           id: approval.id,
           node: data.deployment.id,
-          workspace: "",
+          thread: "",
         },
       });
   }
-  return { scopes, entries };
+  // Stopped Duties wait in the pending section (#557). Their scope appears
+  // once the list has loaded, so Duties already stopped stay quiet.
+  if (schedules) {
+    const stopped = dutyNoticeEntries(
+      data.deployment.id,
+      schedules,
+      (id) => data.threads.find((thread) => thread.id === id)?.title ?? "",
+      ja,
+    );
+    scopes.push(stopped.scope);
+    entries.push(...stopped.entries);
+  }
+  if (joins && administration?.actions?.includes("registration.read")) {
+    const scope = JSON.stringify([
+      data.deployment.id,
+      administration.tenant,
+      "invitation-approvals",
+    ]);
+    scopes.push(scope);
+    for (const approval of joins) {
+      const person =
+        approval.identity?.display_name ||
+        approval.identity?.verified_email ||
+        approval.subject;
+      entries.push({
+        key: JSON.stringify([scope, approval.id]),
+        scope,
+        signature: approval.id,
+        kind: "joined",
+        detail: ja
+          ? `${person} が招待で参加しました`
+          : `${person} joined through an invitation`,
+        threadTitle: administration.label ?? administration.tenant,
+        occurredAt: approval.occurred_at,
+        target: {
+          kind: "administration",
+          id: approval.id,
+          node: data.deployment.id,
+          thread: "",
+        },
+      });
+    }
+  }
+  return {
+    scopes,
+    entries,
+    eventWatermark: {
+      scope: eventScope,
+      sequence: Math.max(0, ...data.events.map((event) => event.sequence)),
+    },
+  };
 }
 const NotificationContext = createContext<{
   store: NoticeStore;
@@ -214,22 +363,47 @@ export function NotificationBell({ className }: { className?: string }) {
 
 export function NotificationProvider({
   data,
+  node,
   approvals,
+  schedules,
   locale,
   theme,
   onSelect,
   children,
 }: {
   data: TenantState | undefined;
+  /** The Node `data` was read for; empty for the whole Tenant. */
+  node: string;
   /** Pending capability approvals addressed to the signed-in person. */
   approvals?: ApprovalCard[];
+  /** Stopped Duties and the Tasks Duties started (#557). */
+  schedules?: DutyNotices;
   locale: Locale;
   theme: "light" | "dark";
   onSelect: (target: NoticeTarget) => void;
   children: ReactNode;
 }) {
   const words = copy[locale];
-  const [store] = useState(() => new NoticeStore());
+  const tenant = data?.access.kind === "subject" ? data.access.tenant : null;
+  const administration = useTenantAdministration(tenant);
+  const joins = useQuery({
+    queryKey: ["invitation-approvals", tenant],
+    queryFn: () =>
+      apiFetch<InvitationApprovalNotice[]>(
+        `/api/tenants/${encodeURIComponent(tenant!)}/invitation-approvals`,
+      ),
+    enabled:
+      tenant !== null &&
+      !administration.isError &&
+      !!administration.data?.actions?.includes("registration.read"),
+    refetchInterval: 60_000,
+  });
+  const [store] = useState(
+    () =>
+      new NoticeStore(
+        storedWatermarks(localStorage, "aidash-notice-watermarks"),
+      ),
+  );
   const [centerOpen, setCenterOpen] = useState(false);
   const view = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -258,7 +432,17 @@ export function NotificationProvider({
     [store, toastId],
   );
   useEffect(() => {
-    store.observe(frame(data, approvals, locale === "ja-JP"));
+    store.observe(
+      frame(
+        data,
+        node,
+        approvals,
+        schedules,
+        administration.isError ? undefined : administration.data,
+        joins.isError ? undefined : joins.data,
+        locale === "ja-JP",
+      ),
+    );
     if (centerOpen) store.markRead();
     if (
       active.current.length &&
@@ -306,7 +490,7 @@ export function NotificationProvider({
                 </span>
                 {item && (
                   <small className="truncate font-mono text-[11px] font-normal text-faint">
-                    {item.workspaceTitle}
+                    {item.threadTitle}
                   </small>
                 )}
               </span>
@@ -331,7 +515,22 @@ export function NotificationProvider({
         },
       );
     }, delay);
-  }, [data, approvals, locale, store, toastId, show, visit, centerOpen]);
+  }, [
+    data,
+    node,
+    approvals,
+    schedules,
+    administration.data,
+    administration.isError,
+    joins.data,
+    joins.isError,
+    locale,
+    store,
+    toastId,
+    show,
+    visit,
+    centerOpen,
+  ]);
   useEffect(
     () => () => {
       clearTimeout(timer.current);
@@ -339,7 +538,7 @@ export function NotificationProvider({
     },
     [toastId],
   );
-  const recent = view.recent.filter((item) => item.target.kind === "task");
+  const recent = view.recent;
   return (
     <NotificationContext value={{ store, show, label: words.notifications }}>
       {children}
@@ -420,7 +619,7 @@ export function NotificationProvider({
                               {item.detail}
                             </span>
                             <small className="truncate font-mono text-[11px] font-normal text-faint">
-                              {item.workspaceTitle}
+                              {item.threadTitle}
                             </small>
                           </span>
                         </Button>

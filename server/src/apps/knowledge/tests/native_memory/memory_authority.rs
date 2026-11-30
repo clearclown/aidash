@@ -31,7 +31,7 @@ fn authority_router(#[from(authority_state)] state: Arc<ModelState>) -> Arc<Rout
                     1 => vec![("delegate", "task_delegate", json!({"task_id":state.child.lock().unwrap().unwrap(),"node_id":aidash_domain::nodes::NodeAddress::derived("aidash://native-memory", "acme").to_string(),"agent":{"id":"a","version":"1.0.0"}}))],
                     _ if state.member_calls.fetch_add(1, Ordering::SeqCst) == 0 => vec![
                         ("recall", "memory_recall", json!({"text":"evidence","time":null,"kinds":[],"max_tokens":8192})),
-                        ("observe", "workspace_observe", json!({})),
+                        ("observe", "thread_observe", json!({})),
                     ],
                     _ => vec![],
                 };
@@ -48,8 +48,9 @@ fn authority_router(#[from(authority_state)] state: Arc<ModelState>) -> Arc<Rout
 }
 
 #[rstest]
-#[case::empty_dependency(false)]
-#[case::lost_run_authority(true)]
+#[case::fresh_thread(None)]
+#[case::empty_dependency(Some(false))]
+#[case::lost_run_authority(Some(true))]
 #[tokio::test]
 async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 	#[future] database: DatabaseFixture,
@@ -63,11 +64,11 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 	#[with(_router.clone())]
 	provider: reinhardt::test::fixtures::server::TestServerGuard,
 	runtime_controls: RuntimeControls,
-	#[case] revoke_run: bool,
+	#[case] revoke_run: Option<bool>,
 ) {
 	let database = database.await;
 	let endpoint = format!("{}/v1", provider.url);
-	let (store, registry, _) = setup_endpoint(&database, bounds, &endpoint).await;
+	let (store, registry, _) = setup_endpoint_window(&database, bounds, &endpoint, 65_536).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let coordinator = entry(
 		"agent",
@@ -101,6 +102,7 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 		sandbox: Default::default(),
 		registry,
 		config: Config {
+			smtp: None,
 			tenancy: aidash_domain::identity::tenancy::TenancyRules::of(
 				aidash_domain::offering::Offering::SelfHosted,
 			),
@@ -126,7 +128,10 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 			tier_limits: Arc::new(aidash_application::ports::nodes::NoTierLimits),
 			preview: None,
 			dashboard_origin: "http://localhost:3000".into(),
+			transaction_seed_key: [7; 32],
 			scratch_policy: Default::default(),
+			egress_prices: Default::default(),
+			credential_max_seconds: 90 * 24 * 60 * 60,
 		},
 		store,
 		client: runtime_controls.client,
@@ -135,9 +140,9 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 	let conversation = aidash_server::authorization::interaction::conversation(
 		&f,
 		identity,
-		aidash_application::workspaces::ConversationRequest {
+		aidash_application::threads::ConversationRequest {
 			title: "Conversation",
-			goal: "Delegate research",
+			request: "Delegate research",
 			target: &reference("coordinator"),
 			target_kind: "agent",
 			node: None,
@@ -146,10 +151,11 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 	)
 	.await
 	.unwrap();
-	aidash_server::semantic::service::configure(&f.store, &actor, conversation.workspace.id, aidash_server::semantic::ConfigureIndex {
+	aidash_server::semantic::service::configure(&f.store, &actor, conversation.thread.id, aidash_server::semantic::ConfigureIndex {
         expected_revision: 0,
+        acknowledge_memory_embeddings: false,
         spec: aidash_server::semantic::IndexSpec {
-            embedding: serde_json::from_value(json!({"provider":"openai","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3})).unwrap(),
+            embedding: serde_json::from_value(json!({"provider":"openai_compatible","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3})).unwrap(),
             vector: aidash_domain::semantic::VectorConfig { provider:"postgres".into(), endpoint:"local".into(), credential_env:None },
             enabled:true, auto_context:false, max_sources:64, max_results:4, max_result_tokens:8192, max_input_bytes:16384, max_image_bytes: 8 * 1024 * 1024, max_images: 256,
         },
@@ -181,7 +187,7 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 			);
 			let tasks = f
 				.store
-				.tasks(&TEST_FIXTURE, Some(conversation.workspace.id))
+				.tasks(&TEST_FIXTURE, Some(conversation.thread.id))
 				.await
 				.unwrap();
 			if let Some(task) = tasks
@@ -251,9 +257,8 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 		.await
 		.unwrap();
 	state.stage.store(2, Ordering::SeqCst);
-	// Let inference record the coordinator event under the original authority.
-	// Then revoke access to the coordinator's private memory before the two
-	// tool calls; it has never read a memory Unit.
+	// Let inference record the coordinator event before the two tool calls.
+	// The authority cases then change policy; the fresh-thread case does not.
 	tokio::time::timeout(std::time::Duration::from_secs(90), async {
 		loop {
 			worker.worker_once().await.unwrap();
@@ -272,24 +277,27 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 	})
 	.await
 	.expect("member reaches its first tool calls");
-	let denial = if revoke_run {
-		json!({"id":"revoke-run","effect":"deny","subjects":{"ids":[member_subject]},"actions":["run.read"],"resources":{"kinds":["run"],"ids":[member.id.to_string()]}})
-	} else {
-		json!({"id":"private-coordinator","effect":"deny","subjects":{"ids":[member_subject]},"actions":["memory.read"],"resources":{"kinds":["memory"]},"condition":{"op":"eq","left":{"source":"resource","path":"/created_by"},"right":{"source":"literal","value":coordinator_subject}}})
-	};
-	policy["policies"].as_array_mut().unwrap().push(denial);
-	tokio::time::timeout(
-		std::time::Duration::from_secs(60),
-		authorization.replace(
-			"acme",
-			2,
-			serde_json::from_value(policy).unwrap(),
-			"deployment_administrator",
-		),
-	)
-	.await
-	.expect("policy update must pass the suspended authority boundary")
-	.unwrap();
+	if let Some(revoke_run) = revoke_run {
+		let denial = if revoke_run {
+			json!({"id":"revoke-run","effect":"deny","subjects":{"ids":[member_subject]},"actions":["run.read"],"resources":{"kinds":["run"],"ids":[member.id.to_string()]}})
+		} else {
+			json!({"id":"private-coordinator","effect":"deny","subjects":{"ids":[member_subject]},"actions":["memory.read"],"resources":{"kinds":["memory"]},"condition":{"op":"eq","left":{"source":"resource","path":"/created_by"},"right":{"source":"literal","value":coordinator_subject}}})
+		};
+		policy["policies"].as_array_mut().unwrap().push(denial);
+		tokio::time::timeout(
+			std::time::Duration::from_secs(60),
+			authorization.replace(
+				"acme",
+				2,
+				serde_json::from_value(policy).unwrap(),
+				"deployment_administrator",
+			),
+		)
+		.await
+		.expect("policy update must pass the suspended authority boundary")
+		.unwrap();
+	}
+
 	let settled = tokio::time::timeout(std::time::Duration::from_secs(90), async {
 		loop {
 			worker.worker_once().await.unwrap();
@@ -331,7 +339,7 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 		coordinator_reads, 1,
 		"the coordinator must be an actual dependency"
 	);
-	if revoke_run {
+	if revoke_run == Some(true) {
 		assert_eq!(settled.control, aidash_domain::RunControl::Paused);
 		assert_eq!(
 			settled.error.as_deref(),
@@ -351,12 +359,7 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 		"both calls must reach the model continuation"
 	);
 	let requests = state.member_requests.lock().unwrap();
-	let context: serde_json::Value = serde_json::from_str(
-		requests.last().unwrap()["messages"][1]["content"]
-			.as_str()
-			.unwrap(),
-	)
-	.unwrap();
+	let context = native_request::captured_context(requests.last().unwrap());
 	let history = context["history"].as_array().unwrap();
 	let result = |id: &str| {
 		&history

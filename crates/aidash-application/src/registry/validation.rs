@@ -50,6 +50,33 @@ pub struct DefinitionValidation {
 	egress_limits: aidash_domain::egress::Limits,
 	core_tools: Arc<dyn CoreToolCatalog>,
 }
+/// Validate current registration fields before deserializing immutable pin types.
+pub(crate) fn check_registration_pins(entry: &Entry) -> Result<()> {
+	match entry.kind.as_str() {
+		"model" if entry.config.get("projection_versions").is_some() => Err(Error::Invalid(
+			"model field projection_versions has been removed. Models use native.".into(),
+		)),
+		"agent" => {
+			for (field, allowed) in [
+				("projection_version", &["native"][..]),
+				("harness_contract", &["structured@3", "structured@4"][..]),
+			] {
+				if let Some(value) = entry.config.get(field)
+					&& !value.is_null()
+					&& !value.as_str().is_some_and(|pin| allowed.contains(&pin))
+				{
+					return Err(Error::Invalid(format!(
+						"{field} value {value} is invalid or retired. Allowed values: {}.",
+						allowed.join(", ")
+					)));
+				}
+			}
+			Ok(())
+		}
+		_ => Ok(()),
+	}
+}
+
 impl DefinitionValidation {
 	pub fn new(core_tools: Arc<dyn CoreToolCatalog>) -> Self {
 		Self {
@@ -111,6 +138,18 @@ impl DefinitionValidation {
 	) -> Result<()> {
 		for plugin in &bindings.agent_plugins {
 			self.validate_agent_plugin(plugin)?;
+		}
+		for (_, server) in aidash_domain::agent_plugin::server_secrets(
+			&bindings.agent_plugins,
+			&bindings.agent_plugin_settings,
+		) {
+			if !self.tenant_secrets_enabled {
+				return Err(Error::Invalid(
+					"Tenant Secrets are not available on this Deployment".into(),
+				));
+			}
+			// The value never travels in plaintext.
+			aidash_domain::tenant_secrets::endpoint_host(server.url.as_str())?;
 		}
 		Ok(())
 	}
@@ -194,7 +233,7 @@ impl DefinitionValidation {
 	pub fn source_slot_available(&self, entry: &Entry) -> Result<bool> {
 		if entry.kind == "model" {
 			let model: aidash_domain::model::ModelConfig =
-				serde_json::from_value(entry.config.clone())?;
+				aidash_domain::model::ModelConfig::from_stored(entry.config.clone())?;
 			if model.provider_credential.is_some() && !self.provider_credentials_enabled {
 				return Ok(false);
 			}
@@ -205,6 +244,12 @@ impl DefinitionValidation {
 		Ok(true)
 	}
 
+	/// The 1.0.0 declarations of native tools that changed for #745.
+	pub fn legacy_node_specifications(
+		&self,
+	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
+		self.core_tools.legacy_specifications()
+	}
 	pub fn node_specifications(
 		&self,
 	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
@@ -226,6 +271,16 @@ impl DefinitionValidation {
 		specifications
 	}
 	pub fn validate_in(&self, e: &Entry, local: bool) -> Result<()> {
+		check_registration_pins(e)?;
+		self.validate_definition(e, local, false)
+	}
+
+	/// References to immutable definitions can contain fields retired since registration.
+	pub(super) fn validate_stored(&self, e: &Entry, local: bool) -> Result<()> {
+		self.validate_definition(e, local, true)
+	}
+
+	fn validate_definition(&self, e: &Entry, local: bool, stored: bool) -> Result<()> {
 		aidash_domain::registry::rules::validate_metadata(e, local)?;
 		match e.kind.as_str() {
 			"external_service" => {
@@ -239,7 +294,9 @@ impl DefinitionValidation {
 			}
 			"decider" => {
 				let config: aidash_domain::decision::DeciderConfig =
-					serde_json::from_value(e.config.clone())?;
+					serde_json::from_value(e.config.clone()).map_err(|error| {
+						Error::Invalid(format!("invalid Decider config: {error}"))
+					})?;
 				config.validate()?;
 				if local && !self.provider_credentials_enabled {
 					return Err(Error::Invalid("Secret Store is not configured".into()));
@@ -289,13 +346,21 @@ impl DefinitionValidation {
 					.map_err(|e| Error::Invalid(e.to_string()))?,
 			)?,
 			"model" => {
-				let m: ModelConfig = serde_json::from_value(e.config.clone())
-					.map_err(|e| Error::Invalid(e.to_string()))?;
-				// A plan model names `chatgpt`; every other model is an OpenRouter route.
+				let m: ModelConfig = if stored {
+					ModelConfig::from_stored(e.config.clone())?
+				} else {
+					serde_json::from_value(e.config.clone())
+						.map_err(|error| Error::Invalid(error.to_string()))?
+				};
+				// A plan model names `chatgpt`, a Provider Credential model
+				// `openrouter` and a Keyless endpoint `openai_compatible` (#1169).
+				m.validate_provider_grant()?;
 				let provider = if m.uses_plan_connection() {
 					"chatgpt"
-				} else {
+				} else if m.provider_credential.is_some() {
 					"openrouter"
+				} else {
+					aidash_domain::model::OPENAI_COMPATIBLE
 				};
 				if m.provider != provider
 					|| m.model_id.trim().is_empty()
@@ -303,16 +368,17 @@ impl DefinitionValidation {
 					|| (local && m.max_output_tokens.is_none())
 					|| m.max_output_tokens
 						.is_some_and(|tokens| tokens == 0 || tokens as usize > m.context_window)
+					|| m.provider_max_output_tokens
+						.is_some_and(|tokens| tokens == 0 || tokens as usize > m.context_window)
 					|| !m.modalities.iter().any(|m| m == "text")
 				{
 					return Err(Error::Invalid(
-					"model requires openrouter (or chatgpt with plan_connection), model_id, text modality, context_window >= 2048 and a valid max_output_tokens value"
+					"model requires openrouter with provider_credential, chatgpt with plan_connection or openai_compatible for a Keyless endpoint, model_id, text modality, context_window >= 2048 and a valid max_output_tokens value"
 						.into(),
 				));
 				}
 				m.request_timeout()?;
 				m.stream_stall_timeout()?;
-				m.validate_projection_versions()?;
 				m.validate_cache_mode()?;
 				m.validate_provider_route()?;
 				m.validate_wire_api()?;
@@ -417,6 +483,7 @@ impl DefinitionValidation {
 		if config.provider_credential.is_some() {
 			aidash_domain::provider_credentials::validate_model_id(&config.model)?;
 		}
+		config.validate_provider_grant()?;
 		self.provider_source(
 			&config.endpoint,
 			&config.provider,
@@ -516,6 +583,22 @@ impl DefinitionValidation {
 		snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
 		private_context: &Value,
 	) -> Result<usize> {
+		self.bound_prompt_headroom_under(
+			snapshot,
+			private_context,
+			&aidash_domain::standing_instructions::StandingInstructions::default(),
+		)
+	}
+
+	/// [`Self::bound_prompt_headroom`] for a Run that pinned Tenant and Node
+	/// Instructions (#1010): they are part of its system text, so they are
+	/// measured with it.
+	pub fn bound_prompt_headroom_under(
+		&self,
+		snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
+		private_context: &Value,
+		standing: &aidash_domain::standing_instructions::StandingInstructions,
+	) -> Result<usize> {
 		snapshot.validate()?;
 		let config = AgentConfig::from_snapshot(snapshot)?;
 		let model = snapshot
@@ -526,16 +609,13 @@ impl DefinitionValidation {
 					&& d.identity.local() == config.model
 			})
 			.ok_or_else(|| Error::NotFound(config.model.id.clone()))?;
-		let model: ModelConfig = serde_json::from_value(model.definition.config.clone())?;
-		let version = config.projection_version.unwrap_or_default();
-		let contract = config.harness_contract.unwrap_or_default();
-		if !contract.supports(version) {
-			return Err(Error::Invalid(format!(
-				"Harness Contract {contract} does not support Projection Version {version}"
-			)));
-		}
-		model.require_projection(version)?;
-		model.require_prompt_cache(config.prompt_cache.unwrap_or_default(), version)?;
+		let model = ModelConfig::from_stored(model.definition.config.clone())?;
+		let contract = aidash_domain::registry::execution_contract(
+			config.projection_version,
+			config.harness_contract,
+		)
+		.map_err(Error::ProjectionRetired)?;
+		model.require_prompt_cache(config.prompt_cache.unwrap_or_default())?;
 		if let Some(budgets) = config.exposure_policy().budgets() {
 			return self.deferred_headroom(
 				snapshot,
@@ -543,7 +623,8 @@ impl DefinitionValidation {
 				&model,
 				budgets,
 				private_context,
-				version,
+				contract,
+				standing,
 			);
 		}
 		let mut fragments: Vec<(&str, String)> = vec![];
@@ -577,7 +658,7 @@ impl DefinitionValidation {
 			.collect::<Vec<_>>();
 		let instructions = aidash_domain::harness_contract::system_text(
 			contract,
-			version,
+			standing,
 			&config.instructions,
 			&fragments,
 			"",
@@ -588,8 +669,8 @@ impl DefinitionValidation {
 			&instructions,
 			&specifications,
 			private_context,
-			&registration_projection(version),
-			aidash_domain::provider::InputFormat::for_model(&model, version),
+			&registration_projection(),
+			aidash_domain::provider::InputFormat::for_model(&model),
 			// Registration measures the conservative byte estimate (ADR 0017).
 			aidash_domain::provider::estimate::EstimateSnapshot::default(),
 		)
@@ -599,6 +680,7 @@ impl DefinitionValidation {
 	/// `deferred@1`: the request carries Mandatory exposure, eager tools and
 	/// eager Skill blocks, and may grow to the full exposure budgets. Every
 	/// single Discoverable capability must also fit its own budget.
+	#[allow(clippy::too_many_arguments)]
 	fn deferred_headroom(
 		&self,
 		snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
@@ -606,7 +688,8 @@ impl DefinitionValidation {
 		model: &ModelConfig,
 		budgets: &DeferredBudgets,
 		private_context: &Value,
-		version: aidash_domain::projection::ProjectionVersion,
+		contract: aidash_domain::harness_contract::HarnessContract,
+		standing: &aidash_domain::standing_instructions::StandingInstructions,
 	) -> Result<usize> {
 		let node = self.node_specifications();
 		let specifications = crate::registry::bindings::execution::bound_specifications(
@@ -667,8 +750,8 @@ impl DefinitionValidation {
 			.map(|(slot, text)| (*slot, text.as_str()))
 			.collect::<Vec<_>>();
 		let instructions = aidash_domain::harness_contract::system_text(
-			config.harness_contract.unwrap_or_default(),
-			version,
+			contract,
+			standing,
 			&config.instructions,
 			&fragments,
 			"",
@@ -691,8 +774,8 @@ impl DefinitionValidation {
 			&instructions,
 			&exposed,
 			private_context,
-			&registration_projection(version),
-			aidash_domain::provider::InputFormat::for_model(model, version),
+			&registration_projection(),
+			aidash_domain::provider::InputFormat::for_model(model),
 			// Registration measures the conservative byte estimate (ADR 0017).
 			aidash_domain::provider::estimate::EstimateSnapshot::default(),
 		)?
@@ -707,21 +790,12 @@ impl DefinitionValidation {
 	}
 }
 
-/// The request shape Run creation will use for `version`. The Cache Scope's
-/// values do not affect the estimate; only its presence reserves the salt line.
-fn registration_projection(
-	version: aidash_domain::projection::ProjectionVersion,
-) -> aidash_domain::context::RequestProjection {
-	use aidash_domain::{context::RequestProjection, projection::ProjectionVersion};
-	let scope = aidash_domain::projection::CacheScope {
+/// Only the presence of the Cache Scope affects the registration estimate.
+fn registration_projection() -> aidash_domain::context::RequestProjection {
+	aidash_domain::context::RequestProjection::Native(aidash_domain::projection::CacheScope {
 		tenant: String::new(),
 		key_version: 0,
-	};
-	match version {
-		ProjectionVersion::Legacy => RequestProjection::Legacy,
-		ProjectionVersion::Ordered => RequestProjection::Ordered(scope),
-		ProjectionVersion::Native => RequestProjection::Native(scope),
-	}
+	})
 }
 
 /// The Node's Decision Provider: Jev through OpenRouter's System One API with

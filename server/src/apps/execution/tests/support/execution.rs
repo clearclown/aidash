@@ -69,28 +69,11 @@ pub fn execution(
 			.keyless
 			.permit_origin_of(endpoint)
 			.unwrap();
-		// The Node binds its compaction Decider to every Agent by default, so a
-		// Run starts only once the Tenant approves it (#540).
-		authorization
-			.set_catalog(
-				"acme",
-				&aidash_domain::nodes::NodeName::derived("acme"),
-				&EntityRef {
-					id: aidash_application::registry::system::COMPACTION_DECIDER_ID.into(),
-					version: aidash_application::registry::system::COMPACTION_DECIDER_VERSION
-						.into(),
-				},
-				0,
-				true,
-				"deployment_administrator",
-			)
-			.await
-			.unwrap();
 		for (kind, id, config) in [
 			(
 				"model",
 				"model",
-				json!({"provider":"openrouter","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+				json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 			),
 			(
 				"tool",
@@ -132,13 +115,9 @@ pub fn execution(
 			.set_header("Authorization", &format!("Bearer {subject_token}"))
 			.await
 			.unwrap();
-		let workspace = assert_json(
+		let thread = assert_json(
 			subject
-				.post(
-					"/api/workspaces",
-					&json!({"title":"Approved task","goal":"Use approved tools"}),
-					"json",
-				)
+				.post("/api/threads", &json!({"title":"Approved task"}), "json")
 				.await
 				.unwrap(),
 			200,
@@ -146,10 +125,7 @@ pub fn execution(
 		let task = assert_json(
 			subject
 				.post(
-					&format!(
-						"/api/workspaces/{}/tasks",
-						workspace["id"].as_str().unwrap()
-					),
+					&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
 					&json!({"title":"Research","description":"Use approved tools"}),
 					"json",
 				)

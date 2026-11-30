@@ -1,6 +1,6 @@
 //! A Catalog Approval decides use, not who can read what Runs produced (#769, ADR 0122).
 //!
-//! Three Runs share a Workspace. `planner` runs `fixture-agent@1.0.0` and `reviewer` runs
+//! Three Runs share a Thread. `planner` runs `fixture-agent@1.0.0` and `reviewer` runs
 //! `listed-agent@1.0.0`; `reviewer` read the `planner` Run, as a Run reads the output of the Run
 //! it follows. `upgrader` runs `fixture-agent@2.0.0`. Withdrawing `fixture-agent@1.0.0` stops
 //! only what uses it.
@@ -10,7 +10,7 @@ use aidash_domain::registry::EntityRef;
 use aidash_server::{authorization::identity::Actor, federation::Federation, harness::Harness};
 use serde_json::{Value, json};
 use uuid::Uuid;
-#[path = "../../execution/tests/support/legacy.rs"]
+#[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 
 const OLD: &str = "fixture-agent";
@@ -37,9 +37,9 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 	let app = fixture.application.clone();
 	let alice = common::tenant_token(&f.store, "acme").await;
 	let acme = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let workspace = f
+	let thread = f
 		.store
-		.create_workspace(&acme, "alice", "Upgrade", "Replace an Agent version")
+		.create_thread(&acme, "alice", "Upgrade")
 		.await
 		.unwrap();
 	let tenant = acme.tenant_name().unwrap();
@@ -49,7 +49,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 			"model",
 			"fixture-model",
 			"1.0.0",
-			json!({"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"agent",
@@ -86,7 +86,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 			.store
 			.create_task(
 				&acme,
-				workspace.id,
+				thread.id,
 				&aidash_server::domain::NewTask {
 					title: format!("Work {title}"),
 					description: "A Run in the upgrade".into(),
@@ -103,11 +103,11 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 	}
 	// `reviewer` read `planner`, as a Run reads the Run it follows.
 	sqlx::query(
-		"INSERT INTO authorization_run_reads (run_id, tenant, workspace_id, resource_kind, resource_id) \
+		"INSERT INTO authorization_run_reads (run_id, tenant, thread_id, resource_kind, resource_id) \
 		 VALUES ($1, 'acme', $2, 'run', $3)",
 	)
 	.bind(runs[1].id)
-	.bind(workspace.id)
+	.bind(thread.id)
 	.bind(runs[0].id)
 	.execute(f.store.pool.fixture_driver())
 	.await
@@ -125,22 +125,14 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 
 impl World {
 	async fn get(&self, token: &str, run: Uuid) -> (u16, Value) {
-		common::request(
-			&self.app,
-			token,
-			"GET",
-			&format!("/api/runs/{run}"),
-			Value::Null,
-		)
-		.await
+		common::get(&self.app, token, &format!("/api/executions/{run}")).await
 	}
 
 	async fn control(&self, token: &str, run: Uuid, action: &str) -> (u16, Value) {
-		common::request(
+		common::post(
 			&self.app,
 			token,
-			"POST",
-			&format!("/api/runs/{run}/control"),
+			&format!("/api/executions/{run}/control"),
 			json!({"action":action}),
 		)
 		.await
@@ -321,10 +313,9 @@ async fn narrowing_a_restriction_does_not_hide_outputs_but_still_refuses_a_start
 	.into_iter()
 	.find(|binding| binding.entry_id == OLD && binding.entry_version == "1.0.0")
 	.unwrap();
-	let (status, body) = common::request(
+	let (status, body) = common::post(
 		&w.app,
 		&alice,
-		"POST",
 		"/api/authorization/acme/catalog",
 		json!({"node":node.node,"entry":{"id":OLD,"version":"1.0.0"},"enabled":true,
 			"expected_revision":current.revision,"restriction":{"subjects":["carol"],"groups":[]}}),
@@ -338,16 +329,16 @@ async fn narrowing_a_restriction_does_not_hide_outputs_but_still_refuses_a_start
 
 	// A new Run of the restricted version is still refused to them.
 	let acme = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let workspace =
+	let thread =
 		w.f.store
-			.create_workspace(&acme, "alice", "Another", "Start under a restriction")
+			.create_thread(&acme, "alice", "Another")
 			.await
 			.unwrap();
 	let task =
 		w.f.store
 			.create_task(
 				&acme,
-				workspace.id,
+				thread.id,
 				&aidash_server::domain::NewTask {
 					title: "Start".into(),
 					description: "Refused".into(),
@@ -360,10 +351,9 @@ async fn narrowing_a_restriction_does_not_hide_outputs_but_still_refuses_a_start
 			)
 			.await
 			.unwrap();
-	let (status, body) = common::request(
+	let (status, body) = common::post(
 		&w.app,
 		&alice,
-		"POST",
 		&format!("/api/tasks/{}/claim", task.id),
 		json!({"revision":task.revision,"agent":{"id":OLD,"version":"1.0.0"}}),
 	)
@@ -384,21 +374,14 @@ async fn a_worker_pauses_a_run_whose_binding_names_a_withdrawn_version_and_resum
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let approval = |enabled: bool, revision: i64| json!({"node":node,"entry":{"id":"model","version":"1.0.0"},"enabled":enabled,"expected_revision":revision});
 	let set = async |body: Value| {
-		common::request(
-			&app,
-			&token,
-			"POST",
-			"/api/authorization/acme/catalog",
-			body,
-		)
-		.await
-		.0
+		common::post(&app, &token, "/api/authorization/acme/catalog", body)
+			.await
+			.0
 	};
 	assert_eq!(
-		common::request(
+		common::post(
 			&app,
 			&token,
-			"POST",
 			&format!("/api/tasks/{task}/claim"),
 			json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}})
 		)
@@ -423,18 +406,18 @@ async fn a_worker_pauses_a_run_whose_binding_names_a_withdrawn_version_and_resum
 			.unwrap()
 			.iter()
 			.filter(|event| {
-				event.kind == "run.authorization_blocked" && event.data["run_id"] == json!(run.id)
+				event.kind == "execution.authorization_blocked"
+					&& event.data["run_id"] == json!(run.id)
 			})
 			.count()
 	};
 	assert_eq!(blocked().await, 1);
 
 	// Resume says why and leaves the Run paused, so nothing wakes only to pause again.
-	let (status, body) = common::request(
+	let (status, body) = common::post(
 		&app,
 		&token,
-		"POST",
-		&format!("/api/runs/{}/control", run.id),
+		&format!("/api/executions/{}/control", run.id),
 		json!({"action":"resume"}),
 	)
 	.await;
@@ -456,11 +439,10 @@ async fn a_worker_pauses_a_run_whose_binding_names_a_withdrawn_version_and_resum
 
 	// Approved again, it resumes and the next boundary does not block it a second time.
 	assert_eq!(set(approval(true, 2)).await, 200);
-	let (status, body) = common::request(
+	let (status, body) = common::post(
 		&app,
 		&token,
-		"POST",
-		&format!("/api/runs/{}/control", run.id),
+		&format!("/api/executions/{}/control", run.id),
 		json!({"action":"resume"}),
 	)
 	.await;
@@ -520,10 +502,9 @@ impl World {
 		.into_iter()
 		.find(|binding| binding.entry_id == id && binding.entry_version == version)
 		.unwrap();
-		let (status, body) = common::request(
+		let (status, body) = common::post(
 			&self.app,
 			&self.alice,
-			"POST",
 			"/api/authorization/acme/catalog",
 			json!({"node":node.node,"entry":{"id":id,"version":version},"enabled":true,
 				"expected_revision":current.revision,"restriction":{"subjects":subjects,"groups":[]}}),
@@ -700,31 +681,25 @@ async fn the_use_recheck_follows_the_node_the_run_executes_on(
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
 	common::approve_agent_on(&f, "acme", &agent, &second).await;
-	let (status, workspace) = common::request(
+	let (status, thread) = common::post(
 		&app,
 		&token,
-		"POST",
-		"/api/workspaces",
-		json!({"node":second.node,"title":"Second Node","goal":"Run elsewhere"}),
+		"/api/threads",
+		json!({"node":second.node,"title":"Second Node"}),
 	)
 	.await;
-	assert_eq!(status, 200, "{workspace}");
-	let (status, task) = common::request(
+	assert_eq!(status, 200, "{thread}");
+	let (status, task) = common::post(
 		&app,
 		&token,
-		"POST",
-		&format!(
-			"/api/workspaces/{}/tasks",
-			workspace["id"].as_str().unwrap()
-		),
+		&format!("/api/threads/{}/tasks", thread["id"].as_str().unwrap()),
 		json!({"title":"Work","description":"On the second Node"}),
 	)
 	.await;
 	assert_eq!(status, 200, "{task}");
-	let (status, body) = common::request(
+	let (status, body) = common::post(
 		&app,
 		&token,
-		"POST",
 		&format!("/api/tasks/{}/claim", task["id"].as_str().unwrap()),
 		json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
 	)
@@ -732,31 +707,23 @@ async fn the_use_recheck_follows_the_node_the_run_executes_on(
 	assert_eq!(status, 200, "{body}");
 	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0).id;
 	let set = async |node: &aidash_domain::nodes::NodeName, enabled: bool, revision: i64| {
-		common::request(
-			&app,
-			&token,
-			"POST",
-			"/api/authorization/acme/catalog",
-			json!({"node":node,"entry":{"id":"research","version":"1.0.0"},"enabled":enabled,"expected_revision":revision}),
-		)
+		common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":node,"entry":{"id":"research","version":"1.0.0"},"enabled":enabled,"expected_revision":revision,"scope":"node"}))
 		.await
 		.0
 	};
 	let resume = async || {
-		let (status, paused) = common::request(
+		let (status, paused) = common::post(
 			&app,
 			&token,
-			"POST",
-			&format!("/api/runs/{run}/control"),
+			&format!("/api/executions/{run}/control"),
 			json!({"action":"pause"}),
 		)
 		.await;
 		assert_eq!(status, 200, "{paused}");
-		common::request(
+		common::post(
 			&app,
 			&token,
-			"POST",
-			&format!("/api/runs/{run}/control"),
+			&format!("/api/executions/{run}/control"),
 			json!({"action":"resume"}),
 		)
 		.await
@@ -824,12 +791,11 @@ async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_it
 		.await
 		.unwrap();
 	let first = f.store.task(&TEST_FIXTURE, first).await.unwrap();
-	let workspace = first.workspace_id;
-	let (status, second) = common::request(
+	let thread = first.thread_id;
+	let (status, second) = common::post(
 		&app,
 		&token,
-		"POST",
-		&format!("/api/workspaces/{workspace}/tasks"),
+		&format!("/api/threads/{thread}/tasks"),
 		json!({"title":"Reader","description":"Reads the first Run"}),
 	)
 	.await;
@@ -845,22 +811,16 @@ async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_it
 	let planner = common::admitted_run(&f, "acme", &first, &research).await;
 	let reader = common::admitted_run(&f, "acme", &second, &other).await;
 	sqlx::query(
-		"INSERT INTO authorization_run_reads (run_id, tenant, workspace_id, resource_kind, resource_id) \
+		"INSERT INTO authorization_run_reads (run_id, tenant, thread_id, resource_kind, resource_id) \
 		 VALUES ($1, 'acme', $2, 'run', $3)",
 	)
 	.bind(reader.id)
-	.bind(workspace)
+	.bind(thread)
 	.bind(planner.id)
 	.execute(f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	let (status, body) = common::request(
-		&app,
-		&token,
-		"POST",
-		"/api/authorization/acme/catalog",
-		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.0"},"enabled":false,"expected_revision":1}),
-	)
+	let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.0"},"enabled":false,"expected_revision":1}))
 	.await;
 	assert_eq!(status, 200, "{body}");
 
@@ -875,7 +835,8 @@ async fn a_run_that_read_from_a_run_of_the_withdrawn_version_is_not_paused_at_it
 		events
 			.iter()
 			.filter(|event| {
-				event.kind == "run.authorization_blocked" && event.data["run_id"] == json!(run)
+				event.kind == "execution.authorization_blocked"
+					&& event.data["run_id"] == json!(run)
 			})
 			.count()
 	};

@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 #[derive(Clone, Serialize, Deserialize, Validate)]
 pub struct DeploymentSettings {
 	/// Minimum Data Protection Level for every Tenant on this Deployment.
-	#[setting(default = "aidash_domain::data_protection::Level::Standard", leaf)]
+	#[setting(default = "aidash_domain::data_protection::Level::LOWEST", leaf)]
 	pub data_protection_floor: aidash_domain::data_protection::Level,
 	/// Origins of models hosted by this Deployment, not merely network-permitted.
 	#[setting(default = "Vec::new()", leaf)]
@@ -63,6 +63,12 @@ pub struct DeploymentSettings {
 	pub scratch_daily_sent_bytes: u64,
 	#[setting(default = "1099511627776")]
 	pub scratch_daily_received_bytes: u64,
+	/// USD nanocredits per GiB sent through the Egress gateway.
+	#[setting(default = "200000000")]
+	pub egress_sent_nanocredits_per_gib: u32,
+	/// USD nanocredits per GiB received through the Egress gateway.
+	#[setting(default = "60000000")]
+	pub egress_received_nanocredits_per_gib: u32,
 	/// Whether every Tenant on this Offering may enable Docker.
 	#[setting(default = "false")]
 	pub scratch_docker_allowed: bool,
@@ -78,10 +84,45 @@ pub struct DeploymentSettings {
 	/// Execution image references approved for each Tenant.
 	#[setting(default = "BTreeMap::new()", leaf)]
 	pub scratch_tenant_images: BTreeMap<String, Vec<String>>,
+	/// Optional outgoing mail for Catalog Approval Requests.
+	#[setting(optional, node)]
+	pub smtp: Option<SmtpSettings>,
 	/// `[deployment.key]`: where the Deployment Key lives. Without it this
 	/// Deployment cannot federate with other Deployments.
 	#[setting(optional, node)]
 	pub key: Option<DeploymentKeySettings>,
+}
+
+/// `[deployment.smtp]`: an optional outgoing mail server. Invalid or missing
+/// connection details are reported on delivery, never during startup.
+#[settings(fragment = true)]
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SmtpSettings {
+	#[setting(default = "String::new()")]
+	pub host: String,
+	#[setting(default = "587")]
+	pub port: u16,
+	#[setting(default = "String::new()")]
+	pub from: String,
+	#[setting(default = "None")]
+	pub username: Option<String>,
+	#[setting(default = "None", secret)]
+	pub password: Option<String>,
+	#[setting(default = "true")]
+	pub starttls: bool,
+}
+
+impl fmt::Debug for SmtpSettings {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("SmtpSettings")
+			.field("host", &self.host)
+			.field("port", &self.port)
+			.field("from", &self.from)
+			.field("username", &self.username)
+			.field("password", &self.password.as_ref().map(|_| "[redacted]"))
+			.field("starttls", &self.starttls)
+			.finish()
+	}
 }
 
 /// `[deployment.key]`. Name exactly one of `file` and `kms`.
@@ -143,11 +184,11 @@ impl SettingsValidation for DeploymentSettings {
 		if !(107374182400..=1099511627776).contains(&self.scratch_capacity_bytes)
 			|| self.scratch_cpu_millis < 4000
 			|| self.scratch_memory_bytes < 17179869184
-			|| self.scratch_daily_sent_bytes < 107374182400
-			|| self.scratch_daily_received_bytes < 107374182400
+			|| self.scratch_daily_sent_bytes == 0
+			|| self.scratch_daily_received_bytes == 0
 		{
 			return Err(ValidationError::Constraint(
-				"scratch ceilings must accommodate defaults and capacity must not exceed 1 TiB"
+				"scratch ceilings must accommodate resource defaults and daily ceilings must be positive"
 					.into(),
 			));
 		}
@@ -238,8 +279,10 @@ mod tests {
 			.is_err()
 		);
 		assert!(check(&settings(json!({"scratch_cpu_millis": 1000}))).is_err());
-		assert!(check(&settings(json!({"scratch_daily_sent_bytes": 1}))).is_err());
-		assert!(check(&settings(json!({"scratch_daily_received_bytes": 1}))).is_err());
+		check(&settings(json!({"scratch_daily_sent_bytes": 1}))).unwrap();
+		assert!(check(&settings(json!({"scratch_daily_sent_bytes": 0}))).is_err());
+		check(&settings(json!({"scratch_daily_received_bytes": 1}))).unwrap();
+		assert!(check(&settings(json!({"scratch_daily_received_bytes": 0}))).is_err());
 		assert!(
 			check(&settings(
 				json!({"scratch_tenant_hosts": {"example": ["*", "example.com"]}})

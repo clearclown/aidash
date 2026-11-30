@@ -22,12 +22,12 @@ const entry = (id: string, kind: string, config: Record<string, unknown>) => ({
   config,
 });
 const approvedKeyless = entry("approved-keyless-model", "model", {
-  provider: "openrouter",
+  provider: "openai_compatible",
   model_id: "fixture",
   endpoint: "http://ollama.lan:11434/v1",
 });
 const pendingKeyless = entry("pending-keyless-embedding", "embedding", {
-  provider: "openai",
+  provider: "openai_compatible",
   endpoint: "https://embeddings.example/v1",
   model: "fixture",
   model_version: "1",
@@ -75,12 +75,20 @@ async function registry(page: Page, actions: string[]) {
           registry: versions()
             .filter((version) => version.approval?.enabled)
             .map((version) => version.entry),
-          workspaces: [],
+          threads: [],
           tasks: [],
           artifacts: [],
           events: [],
           runs: [],
           conversations: [],
+          next_cursors: {
+            threads: null,
+            tasks: null,
+            runs: null,
+            artifacts: null,
+            human_requests: null,
+            conversations: null,
+          },
           human_requests: [],
           installations: [],
         },
@@ -159,6 +167,8 @@ test("an approved Keyless definition keeps saying where it sends requests", asyn
       entry: { id: "pending-keyless-embedding", version: "1.0.0" },
       enabled: true,
       expected_revision: 0,
+      carry_over: true,
+      scope: "deployment",
       node: defaultNode.name,
     },
   ]);

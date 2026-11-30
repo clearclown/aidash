@@ -6,7 +6,7 @@ use crate::{context::Context, entities::RunControl};
 pub struct RunMetadata {
 	pub id: Uuid,
 	pub task_id: Uuid,
-	pub workspace_id: Uuid,
+	pub thread_id: Uuid,
 	pub node: crate::nodes::NodeName,
 	pub home_node: String,
 	pub agent_id: String,
@@ -44,7 +44,7 @@ impl RawRun {
 		Ok(Run {
 			id: m.id,
 			task_id: m.task_id,
-			workspace_id: m.workspace_id,
+			thread_id: m.thread_id,
 			node: m.node.clone(),
 			home_node: m.home_node.clone(),
 			agent_id: m.agent_id.clone(),
@@ -73,7 +73,15 @@ impl RawRun {
 			.and_then(|(_, recovery)| recovery.paused_call)
 	}
 	pub fn inspect(self) -> RunInspection {
-		let declinable_call = self.paused_call().map(|paused| paused.declinable());
+		let declinable_call = self.paused_call().map(|paused| {
+			let mut call = paused.declinable();
+			if self.metadata.control != crate::RunControl::Paused
+				|| self.metadata.control_source != crate::ControlSource::System
+			{
+				call.home_list_key = None;
+			}
+			call
+		});
 		let lease_wait = StateRequirements::from_pending(&self.pending)
 			.ok()
 			.and_then(|requires| self.metadata.lease_wait(&requires));
@@ -118,7 +126,7 @@ impl Run {
 		RunMetadata {
 			id: self.id,
 			task_id: self.task_id,
-			workspace_id: self.workspace_id,
+			thread_id: self.thread_id,
 			node: self.node.clone(),
 			home_node: self.home_node.clone(),
 			agent_id: self.agent_id.clone(),
@@ -250,6 +258,8 @@ impl RawRun {
 		// Resuming lifts the refusal, so the call is paused on no longer. Declined calls stay
 		// until the worker has answered them.
 		let had_call = recovery.paused_call.take().is_some();
+		let had_outage = recovery.outage.take().is_some();
+		let had_suspension = recovery.account_suspension_epoch.take().is_some();
 		if recovery.semantic_reason.is_some() || recovery.context_reason.is_some() {
 			recovery.retry = None;
 			recovery.semantic_reason = None;
@@ -260,12 +270,12 @@ impl RawRun {
 			Ok(Some(encode(&state, &recovery)?))
 		} else if self.control == RunControl::Paused && recovery.node_retry > 0 {
 			// A pause after a Node did not answer (#751): resuming checks again
-			// with a fresh set of retries. It is not a compaction decision, so
+			// with a fresh set of retries. It is not a Decider pause, so
 			// the decision cycle stays where it was.
 			recovery.retry = None;
 			recovery.node_retry = 0;
 			Ok(Some(encode(&state, &recovery)?))
-		} else if had_call {
+		} else if had_call || had_outage || had_suspension {
 			Ok(Some(encode(&state, &recovery)?))
 		} else {
 			Ok(None)

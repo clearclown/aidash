@@ -4,6 +4,7 @@ import { selfHostedPlanConnections } from "@slots/plan-connections";
 import {
   Bot,
   Boxes,
+  CalendarClock,
   ChevronRight,
   Container,
   KeyRound,
@@ -61,6 +62,7 @@ import { ModelSource } from "../model-source";
 import { PlanConnectionsPage } from "../plan-connections";
 import { ProviderCredentialsPage } from "../provider-credentials";
 import { RecordView } from "../record-view";
+import { DutiesPanel } from "../duties";
 import { SemanticPage } from "../semantic";
 import type { State } from "../types";
 import { Badge, Empty, Panel, useEntityName, useI18n } from "../ui";
@@ -89,6 +91,7 @@ const sectionIcons: Partial<Record<SettingsSection, LucideIcon>> = {
   planConnections: KeyRound,
   marketplace: Store,
   approvals: ShieldCheck,
+  schedules: CalendarClock,
 };
 
 const listCopy = {
@@ -552,7 +555,28 @@ export function Configuration({
 }) {
   const { t, locale } = useI18n();
   const { can } = useTenantActions(data.access);
-  const selectedNode = useNodes().selected;
+  const nodeSelection = useNodes();
+  const selectedNode = nodeSelection.selected;
+  const link = new URLSearchParams(window.location.search);
+  const linkTenant = link.get("tenant");
+  const linkNode = link.get("node");
+  const linkRequest = link.get("request");
+  // An emailed link selects its Node once; choosing another Node afterwards
+  // is the approver's own choice and is kept.
+  const linkedNodeApplied = useRef<string | null>(null);
+  useEffect(() => {
+    const target = `${linkTenant}/${linkNode}/${linkRequest}`;
+    if (
+      linkTenant === nodeSelection.tenant &&
+      linkNode &&
+      linkedNodeApplied.current !== target &&
+      nodeSelection.nodes.some((node) => node.name === linkNode)
+    ) {
+      linkedNodeApplied.current = target;
+      if (nodeSelection.selected?.name !== linkNode)
+        nodeSelection.select(linkNode);
+    }
+  }, [linkTenant, linkNode, linkRequest, nodeSelection]);
   const deploymentAdministrator =
     data.access.kind === "deployment_administrator";
   const restricted =
@@ -605,7 +629,10 @@ export function Configuration({
               </Notice>
             ))}
           {section === "providerCredentials" && (
-            <ProviderCredentialsPage access={data.access} />
+            <ProviderCredentialsPage
+              access={data.access}
+              offering={data.offering}
+            />
           )}
           {(section === "agents" ||
             section === "registry" ||
@@ -625,11 +652,20 @@ export function Configuration({
             data.access.kind === "subject" &&
             selectedNode !== undefined &&
             (can("catalog.approve") || itemPendingRequests) && (
-              <ToolSection title={t("approvalPendingTitle")}>
+              <ToolSection
+                title={t("approvalPendingTitle")}
+                initiallyOpen={!!linkRequest}
+              >
                 <CatalogRequestQueue
                   tenant={data.access.tenant}
                   node={selectedNode.name}
                   subject={data.access.subject}
+                  initialRequestId={
+                    linkTenant === data.access.tenant &&
+                    linkNode === selectedNode.name
+                      ? (linkRequest ?? undefined)
+                      : undefined
+                  }
                 />
               </ToolSection>
             )}
@@ -640,7 +676,7 @@ export function Configuration({
               }
               initiallyOpen={integration === "semantic"}
             >
-              <SemanticPage data={data} workspaceId={channel} />
+              <SemanticPage data={data} threadId={channel} />
             </ToolSection>
           )}
           {section === "registry" &&
@@ -671,6 +707,16 @@ export function Configuration({
           {section === "marketplace" && deploymentAdministrator && (
             <MarketplaceAdministration />
           )}
+          {section === "schedules" &&
+            (data.access.kind === "subject" ? (
+              <DutiesPanel
+                key={`${data.node.id}:${data.access.tenant}:${data.access.subject}`}
+                scope={{ kind: "mine" }}
+                administrator={can("duty.administer")}
+              />
+            ) : (
+              <Notice role="status">{approvalCopy[locale].personalOnly}</Notice>
+            ))}
           {section === "approvals" &&
             (data.access.kind === "subject" ? (
               <ApprovalSettingsPage

@@ -48,7 +48,10 @@ export function TransactionsPage({
 }) {
   const { t, locale } = useI18n();
   const nodeLabel = useNodeLabel();
-  const transactionLabel = (manifest: TransactionManifest) =>
+  // A participant's record holds its share, which has the same header (ADR 0146).
+  const transactionLabel = (
+    manifest: Pick<TransactionManifest, "coordinator" | "deadline">,
+  ) =>
     `${nodeLabel(manifest.coordinator)} · ${new Date(manifest.deadline).toLocaleString()}`;
   const client = useQueryClient();
   const [selected, setSelected] = useState<string | null>(null);
@@ -110,10 +113,10 @@ export function TransactionsPage({
           node_id: coordinator,
           mutations: [
             {
-              kind: "workspace_state",
-              workspace_id: "",
+              kind: "thread_title",
+              thread_id: "",
               expected_revision: 0,
-              state: {},
+              title: "",
             },
           ],
         },

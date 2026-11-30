@@ -2,135 +2,17 @@
 import ctypes
 import os
 
-# Linux capability numbers; Docker requires these, normal commands must never
-# regain them even through setuid binaries or file capabilities.
-_BLOCKED = (12, 13, 18, 21)  # NET_ADMIN, NET_RAW, SYS_CHROOT, SYS_ADMIN
-_PR_SET_DUMPABLE = 4
-_PR_CAPBSET_DROP = 24
-_PR_SET_NO_NEW_PRIVS = 38
-_PR_CAP_AMBIENT = 47
-_PR_CAP_AMBIENT_CLEAR_ALL = 4
-_CAP_VERSION_3 = 0x20080522
-
-
-class _Header(ctypes.Structure):
-    _fields_ = [('version', ctypes.c_uint32), ('pid', ctypes.c_int)]
-
-
-class _Data(ctypes.Structure):
-    _fields_ = [('effective', ctypes.c_uint32), ('permitted', ctypes.c_uint32),
-                ('inheritable', ctypes.c_uint32)]
-
-
-def drop_user_capabilities(docker_enabled):
-    """Permanently reduce this process only; call after forking bootstrap."""
-    if type(docker_enabled) is not bool:
-        raise ValueError('docker_enabled must be a boolean')
-    libc = ctypes.CDLL(None, use_errno=True)
-
-    def check(result):
-        if result != 0:
-            code = ctypes.get_errno()
-            raise OSError(code, os.strerror(code))
-
-    if not docker_enabled:
-        # Removing a capability from the bounding set requires CAP_SETPCAP,
-        # which must still be effective while this loop executes.
-        for capability in _BLOCKED:
-            check(libc.prctl(_PR_CAPBSET_DROP, capability, 0, 0, 0))
-        header, data = _Header(_CAP_VERSION_3, 0), (_Data * 2)()
-        check(libc.capget(ctypes.byref(header), ctypes.byref(data)))
-        for capability in _BLOCKED:
-            item, bit = data[capability // 32], 1 << (capability % 32)
-            item.effective &= ~bit
-            item.permitted &= ~bit
-            item.inheritable &= ~bit
-        check(libc.capset(ctypes.byref(header), ctypes.byref(data)))
-        check(libc.prctl(_PR_CAP_AMBIENT, _PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0))
-    check(libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
-
-
-def validate_system_root(root):
-    """Reject attacker-controlled links in the privileged chroot path."""
-    import stat
-    root = os.path.abspath(root)
-    if root == '/' or os.path.realpath(root) == '/':
-        raise ValueError('system root cannot be the container root')
-    for path in (os.path.dirname(root), root):
-        if not stat.S_ISDIR(os.lstat(path).st_mode):
-            raise ValueError('system root must be a directory without symlinks')
-
-
-def enter_user_root(root, cwd, docker_enabled):
-    if not isinstance(cwd, str):
-        raise ValueError('cwd is required')
-    if cwd.startswith('/') or '..' in cwd.split('/'):
-        raise ValueError('cwd must be relative to /scratch')
-    validate_system_root(root)
-    import resource
-    process_limit = int(os.environ['AIDASH_PROCESS_LIMIT'])
-    if process_limit < 32:
-        raise ValueError('invalid guest process ceiling')
-    resource.setrlimit(resource.RLIMIT_NPROC, (process_limit, process_limit))
-    os.chroot(root)
-    target = os.path.realpath(os.path.join('/scratch', cwd))
-    if os.path.commonpath(['/scratch', target]) != '/scratch':
-        raise ValueError('cwd must resolve beneath /scratch')
-    os.chdir(target)
-    drop_user_capabilities(docker_enabled)
-
-
-def save_image_environment(store, environ):
-    """Capture image-provided environment outside the guest filesystem."""
-    import json
-    import uuid
-    from pathlib import Path
-    store = Path(store)
-    values = {key: value for key, value in environ.items()
-              if not key.startswith(('AIDASH_', 'KUBERNETES_')) and key != 'HOSTNAME'}
-    data = json.dumps(values, separators=(',', ':')).encode()
-    if len(data) > 131072:
-        raise ValueError('image environment exceeds the limit')
-    temporary = store / ('environment.' + uuid.uuid4().hex + '.new')
-    try:
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, 'wb') as file:
-            file.write(data)
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(temporary, store / 'environment.json')
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def image_environment(root):
-    import json
-    fd = os.open(os.path.join(os.path.dirname(root), 'environment.json'), os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd, 'rb') as file:
-        data = file.read(131073)
-    if len(data) > 131072:
-        raise ValueError('image environment exceeds the limit')
-    values = json.loads(data)
-    if not isinstance(values, dict) or any(not isinstance(k, str) or not isinstance(v, str)
-            or not k or '=' in k or '\x00' in k or '\x00' in v for k, v in values.items()):
-        raise ValueError('invalid image environment')
-    environment = {key: value for key, value in values.items()
-                   if not key.startswith(('AIDASH_', 'KUBERNETES_'))}
-    for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY', 'no_proxy'):
-        if key in os.environ:
-            environment[key] = os.environ[key]
-    return environment
-
-
-def chroot_command(root, cwd, argv, docker_enabled):
-    """Enter the persistent system root and permanently reduce user authority."""
-    if not argv:
-        raise ValueError('command is required')
-    validate_system_root(root)
-    environment = image_environment(root)
-    enter_user_root(root, cwd, docker_enabled)
-    os.execvpe(argv[0], argv, environment)
-
+# Script mode under -I has no script directory on sys.path. Streamed
+# modules resolve through the launcher's in-memory importer first.
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from helper_protocol import HELPER_PROTOCOL
+from pod_base import (
+    _PR_SET_DUMPABLE, OPERATION_DIRECTORY, OUTPUT_DIRECTORY,
+    bootstrap, bootstrap_ready, chroot_command, drop_user_capabilities,
+    enter_user_root, save_image_environment,
+)
 
 def run_admission_probe(root, docker_enabled, kind, targets):
     # Load trusted code and dependencies before entering the writable image.
@@ -152,53 +34,36 @@ def run_admission_probe(root, docker_enabled, kind, targets):
     raise ValueError('invalid probe kind')
 
 
-def mount_rootfs(docker_enabled):
-    """Bind runtime mounts into the persisted root before starting commands."""
-    import stat
-
-    root = '/scratch-system/image-root/rootfs'
-    validate_system_root(root)
-    libc = ctypes.CDLL(None, use_errno=True)
-    runtime = root
-    for component in ('run', 'aidash'):
-        runtime = os.path.join(runtime, component)
-        try:
-            os.mkdir(runtime, 0o700)
-        except FileExistsError:
-            pass
-        if not stat.S_ISDIR(os.lstat(runtime).st_mode):
-            raise ValueError('Python session directory must not be a symlink')
-    mounts = [('/proc', 'proc'), ('/dev', 'dev'), ('/tmp', 'tmp'),
-              ('/scratch-system/scratch', 'scratch'), ('/.aidash-helpers', '.aidash-helpers')]
-    if docker_enabled:
-        mounts.append(('/docker-storage', 'var/lib/docker'))
-    for source, relative in mounts:
-        target = root
-        for component in relative.split('/'):
-            target = os.path.join(target, component)
-            try:
-                os.mkdir(target, 0o755)
-            except FileExistsError:
-                pass
-            if not stat.S_ISDIR(os.lstat(target).st_mode):
-                raise ValueError('mount target must be a directory: ' + target)
-        # /dev contains the nested devpts mount; a plain bind omits it.
-        flags = 4096 | (16384 if source in ('/dev', '/proc') else 0)  # MS_BIND | MS_REC
-        if libc.mount(os.fsencode(source), os.fsencode(target), None, flags, None) != 0:
-            code = ctypes.get_errno()
-            raise OSError(code, os.strerror(code), target)
-
-
 FORWARD_GRACE_SECONDS = 5
 
 
-def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None, operation_id=None, output_limit=8388608):
+def validate_operation_id(operation_id):
+    import uuid
+    if not isinstance(operation_id, str):
+        raise ValueError('invalid operation ID')
+    base = operation_id[:-5] if operation_id.endswith('.left') else operation_id
+    if str(uuid.UUID(base)) != base:
+        raise ValueError('canonical operation UUID required')
+
+
+def sign_result(result, key):
+    import hashlib
+    import hmac
+    import json
+    payload = {name: value for name, value in result.items() if name != 'auth'}
+    data = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()
+    return hmac.new(key, data, hashlib.sha256).hexdigest()
+
+
+def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None, operation_id=None, output_limit=8388608,
+                   on_left=None, capture_tail=False):
     """Run one command in a dedicated supervisor and reap escaped descendants.
 
     This must be called in a single-purpose process: becoming a subreaper also
     adopts orphan descendants. A failure to prove termination is reported to
     the controller, which must stop the Pod rather than replay the command.
     """
+    import base64
     import signal
     import subprocess
     import time
@@ -215,7 +80,9 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
     streams = {}
     readers = []
     output_state = {'used': 0, 'incomplete': False, 'truncated': False, 'forward_incomplete': False}
+    tail = bytearray()
     output_lock = threading.Lock()
+    forward_lock = threading.Lock()
     reader_stop = threading.Event()
     forward_stop = threading.Event()
     if output_directory is not None:
@@ -242,6 +109,9 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
                 if not data:
                     break
                 with output_lock:
+                    if capture_tail:
+                        tail.extend(data[-4096:])
+                        del tail[:-4096]
                     chunk = data[:max(0, output_limit - output_state['used'])]
                     output_state['used'] += len(chunk)
                     if len(chunk) < len(data):
@@ -270,12 +140,15 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
                     try:
                         view = memoryview(data)
                         while view and not reader_stop.is_set() and not forward_stop.is_set():
-                            _, writable, _ = select.select([], [target], [], .1)
-                            if writable:
-                                count = os.write(target, view[:4096])
-                                if not count:
-                                    raise BrokenPipeError()
-                                view = view[count:]
+                            with forward_lock:
+                                if forward_stop.is_set():
+                                    break
+                                _, writable, _ = select.select([], [target], [], .1)
+                                if writable:
+                                    count = os.write(target, view[:4096])
+                                    if not count:
+                                        raise BrokenPipeError()
+                                    view = view[count:]
                         if view:
                             forwarding = False
                             output_state['forward_incomplete'] = True
@@ -317,13 +190,30 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
             result['output_incomplete'] = output_state['incomplete'] or unfinished
             result['output_truncated'] = output_state['truncated']
             result['forward_incomplete'] = output_state['forward_incomplete'] or unfinished
+        if capture_tail:
+            with output_lock:
+                result['output_tail'] = base64.b64encode(tail).decode('ascii')
         return result
+    def stop_forwarding():
+        forward_stop.set()
+        with forward_lock:
+            null = os.open('/dev/null', os.O_WRONLY)
+            try:
+                os.dup2(null, 1)
+                os.dup2(null, 2)
+            finally:
+                os.close(null)
+
     expires = None if timeout is None else time.monotonic() + timeout
+    exited_at = None
     while expires is None or time.monotonic() < expires:
         if stop_requested is not None and stop_requested.is_set():
             break
         exit_code = process.poll()
         if exit_code is not None:
+            if on_left is not None and exited_at is None:
+                exited_at = time.monotonic()
+                expires = None
             # Orphaned descendants are adopted by this supervisor, even after
             # the shell has exited. Keep them tracked until they have stopped.
             try:
@@ -331,6 +221,11 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
                     pass
             except ChildProcessError:
                 return finish({'status': 'completed', 'exit_code': exit_code})
+            if on_left is not None and time.monotonic() - exited_at >= 2:
+                with output_lock:
+                    state = dict(output_state)
+                on_left(exit_code, stop_forwarding, state)
+                on_left = None
         time.sleep(0.02)
 
     stopped = stop_requested is not None and stop_requested.is_set()
@@ -344,7 +239,7 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
         except FileNotFoundError:
             return finish({'status': 'termination_unconfirmed'})
         if not children:
-            return finish({'status': 'stopped' if stopped else 'timed_out'})
+            return finish({'status': 'stopped' if stopped else 'timed_out', 'exit_code': process.returncode})
         for pid in children:
             try:
                 fd = os.pidfd_open(pid)
@@ -395,13 +290,14 @@ def disk_tolerant_track(action, reserve, on_full=None):
 
 
 def supervise_command(operation_id, run_id, cwd, code, timeout, docker_enabled, *, expected_pod_uid,
-                      record_changes=True, output_limit=8388608):
+                      record_changes=True, output_limit=8388608, notify_left=None, left_auth=None, capture_tail=False):
     """Execute once, persist its outcome, and record its observed system changes."""
     import json
     from pathlib import Path
     import signal
     import sys
     import threading
+    import time
     import uuid
 
     if str(uuid.UUID(operation_id)) != operation_id:
@@ -410,13 +306,13 @@ def supervise_command(operation_id, run_id, cwd, code, timeout, docker_enabled, 
         raise ValueError('run_id must be a nonempty string')
     if not isinstance(code, str) or len(code.encode('utf-8')) > 131072:
         raise ValueError('command exceeds the code limit')
-    if timeout is not None and (type(timeout) is not int or not 1 <= timeout <= 3600):
+    if timeout is not None and (type(timeout) is not int or not 1 <= timeout <= 86400):
         raise ValueError('invalid command timeout')
     pod_uid = os.environ.get('AIDASH_POD_UID')
     if not pod_uid or pod_uid != expected_pod_uid:
         raise ValueError('Execution Pod identity changed')
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from execution_pod import change_interval, helper_command
+    from execution_pod import change_interval, chroot_helper_command
 
     state = Path(OPERATION_DIRECTORY)
     state.mkdir(mode=0o700, exist_ok=True)
@@ -427,11 +323,51 @@ def supervise_command(operation_id, run_id, cwd, code, timeout, docker_enabled, 
     signal.signal(signal.SIGUSR1, lambda *_: stopping.set())
     running = state / (operation_id + '.running')
     pending_running = state / (operation_id + '.running.new')
-    with pending_running.open('x', encoding='utf-8') as file:
-        json.dump({'pid': os.getpid(), 'start_time': process_start_time(os.getpid()), 'pod_uid': pod_uid}, file)
-        file.flush()
-        os.fsync(file.fileno())
-    os.replace(pending_running, running)
+    marker = {'pid': os.getpid(), 'start_time': process_start_time(os.getpid()), 'pod_uid': pod_uid}
+    def publish_running(payload):
+        with pending_running.open('x', encoding='utf-8') as file:
+            json.dump(payload, file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(pending_running, running)
+    publish_running(marker)
+    left_id = operation_id + '.left'
+    adopted = False
+    def persist_result(identifier, result):
+        temporary = state / (identifier + '.new')
+        with temporary.open('x', encoding='utf-8') as file:
+            json.dump(result, file, separators=(',', ':'))
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, state / (identifier + '.json'))
+        directory = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    def adopt(exit_code, stop_forwarding, output_state):
+        nonlocal adopted
+        if not claim_operation(left_id, state):
+            raise FileExistsError('adopted operation already exists')
+        for stream in ('stdout', 'stderr'):
+            source = Path(OUTPUT_DIRECTORY) / (operation_id + '.' + stream)
+            try:
+                os.link(source, Path(OUTPUT_DIRECTORY) / (left_id + '.' + stream), follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+        left_running = state / (left_id + '.running')
+        with left_running.open('x', encoding='utf-8') as file:
+            json.dump({'pid': os.getpid(), 'start_time': process_start_time(os.getpid()), 'pod_uid': pod_uid}, file)
+            file.flush()
+            os.fsync(file.fileno())
+        result = {'operation_id': operation_id, 'run_id': run_id, 'status': 'completed',
+                  'exit_code': exit_code, 'left_running': left_id,
+                  'output_incomplete': output_state['incomplete'], 'output_truncated': output_state['truncated']}
+        persist_result(operation_id, result)
+        adopted = True
+        stop_forwarding()
+        notify_left(result)
     interval_stop = threading.Event()
     interval_errors = []
     disk_full = threading.Event()
@@ -455,11 +391,16 @@ def supervise_command(operation_id, run_id, cwd, code, timeout, docker_enabled, 
         if tracking_started:
             tracker = threading.Thread(target=track, daemon=True)
             tracker.start()
-    argv = helper_command('chroot', 'docker' if docker_enabled else 'normal', root, cwd, '/bin/sh', '-c', code)
+    argv = chroot_helper_command('docker' if docker_enabled else 'normal', root, cwd, '/bin/sh', '-c', code)
     try:
+        if capture_tail and left_auth:
+            marker.update(operation_id=operation_id, running_at=time.time(), protocol_version=HELPER_PROTOCOL)
+            marker['auth'] = sign_result(marker, left_auth)
+            publish_running(marker)
         result = run_supervised(argv, timeout, stop_requested=stopping,
                                 output_directory=OUTPUT_DIRECTORY,
-                                operation_id=operation_id, output_limit=output_limit)
+                                operation_id=operation_id, output_limit=output_limit,
+                                on_left=adopt if notify_left else None, capture_tail=capture_tail)
     finally:
         if tracking_started:
             interval_stop.set()
@@ -472,20 +413,59 @@ def supervise_command(operation_id, run_id, cwd, code, timeout, docker_enabled, 
         raise RuntimeError('change tracking failed: ' + str(interval_errors[0]))
     if disk_full.is_set():
         result.update(error_code='disk_full', message='System change tracking was incomplete because the Scratch Space is full')
-    result.update(operation_id=operation_id, run_id=run_id)
-    temporary = state / (operation_id + '.new')
-    with temporary.open('x', encoding='utf-8') as file:
-        json.dump(result, file, separators=(',', ':'))
-        file.flush()
-        os.fsync(file.fileno())
-    os.replace(temporary, state / (operation_id + '.json'))
+    result.update(operation_id=left_id if adopted else operation_id, run_id=run_id,
+                  protocol_version=HELPER_PROTOCOL)
+    if left_auth:
+        result['auth'] = sign_result(result, left_auth)
+    persist_result(result['operation_id'], result)
     running.unlink(missing_ok=True)
-    directory = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+    if adopted:
+        (state / (left_id + '.running')).unlink(missing_ok=True)
     return result
+
+
+def supervise_foreground(*args, **kwargs):
+    return supervise_detached(*args, adopt_left=True, **kwargs)
+
+
+def supervise_detached(*args, adopt_left=False, **kwargs):
+    """Keep the supervisor alive independently of the exec transport session."""
+    import json
+    read_fd, write_fd = os.pipe()
+    child = os.fork()
+    if child:
+        os.close(write_fd)
+        with os.fdopen(read_fd, 'rb') as stream:
+            data = stream.readline(65537)
+        if not data or len(data) > 65536:
+            os.waitpid(child, 0)
+            raise RuntimeError('foreground supervisor failed')
+        result = json.loads(data)
+        if not result.get('left_running'):
+            os.waitpid(child, 0)
+        if 'supervisor_error' in result:
+            raise RuntimeError('foreground supervisor failed')
+        return result
+    os.close(read_fd)
+    sent = False
+    def notify(result):
+        nonlocal sent
+        sent = True
+        try:
+            os.write(write_fd, json.dumps(result, separators=(',', ':')).encode() + b'\n')
+        except BrokenPipeError:
+            pass
+    try:
+        os.setsid()
+        result = supervise_command(*args, notify_left=notify if adopt_left else None, **kwargs)
+        if not sent:
+            notify(result)
+    except BaseException:
+        if not sent:
+            notify({'supervisor_error': True})
+    finally:
+        os.close(write_fd)
+        os._exit(0)
 
 
 def process_start_time(pid):
@@ -498,12 +478,10 @@ def process_start_time(pid):
 def stop_operation(operation_id):
     import json
     import signal
-    import uuid
     from pathlib import Path
 
-    if str(uuid.UUID(operation_id)) != operation_id:
-        raise ValueError('canonical operation UUID required')
-    path = Path('/scratch-system/operations') / (operation_id + '.running')
+    validate_operation_id(operation_id)
+    path = Path(OPERATION_DIRECTORY) / (operation_id + '.running')
     record = json.loads(path.read_bytes())
     if not os.environ.get('AIDASH_POD_UID') or record['pod_uid'] != os.environ['AIDASH_POD_UID']:
         raise ValueError('operation belongs to another Pod')
@@ -522,25 +500,26 @@ def stop_operation(operation_id):
 def log_chunk(path, offset, limit):
     import base64
     import fcntl
-    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 262144:
+    if (offset is not None and (type(offset) is not int or offset < 0)) or type(limit) is not int or not 1 <= limit <= 262144:
         raise ValueError('invalid log offset or limit')
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
-        return {'data': '', 'next_offset': offset, 'eof': True}
+        return {'data': '', 'next_offset': offset or 0, 'eof': True, 'size': 0}
     with os.fdopen(fd, 'rb') as file:
         fcntl.flock(file, fcntl.LOCK_SH)
+        size = os.fstat(file.fileno()).st_size
+        if offset is None:
+            offset = max(0, size - limit)
         file.seek(offset)
         data = file.read(limit)
-        eof = file.tell() >= os.fstat(file.fileno()).st_size
-    return {'data': base64.b64encode(data).decode('ascii'), 'next_offset': offset + len(data), 'eof': eof}
+        eof = file.tell() >= size
+    return {'data': base64.b64encode(data).decode('ascii'), 'next_offset': offset + len(data), 'eof': eof, 'size': size}
 
 
 def claim_operation(operation_id, directory='/scratch-system/operations'):
-    import uuid
     from pathlib import Path
-    if str(uuid.UUID(operation_id)) != operation_id:
-        raise ValueError('canonical operation UUID required')
+    validate_operation_id(operation_id)
     directory = Path(directory)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
@@ -561,9 +540,9 @@ def claim_operation(operation_id, directory='/scratch-system/operations'):
 
 
 def operation_output(operation_id, stream, offset, limit, directory='/scratch-system/operation-output'):
-    import uuid
     from pathlib import Path
-    if str(uuid.UUID(operation_id)) != operation_id or stream not in ('stdout', 'stderr'):
+    validate_operation_id(operation_id)
+    if stream not in ('stdout', 'stderr'):
         raise ValueError('invalid operation output')
     path = Path(directory) / (operation_id + '.' + stream)
     if not path.exists():
@@ -572,10 +551,8 @@ def operation_output(operation_id, stream, offset, limit, directory='/scratch-sy
 
 
 def forget_operation(operation_id, directory='/scratch-system/operations', output_directory='/scratch-system/operation-output'):
-    import uuid
     from pathlib import Path
-    if str(uuid.UUID(operation_id)) != operation_id:
-        raise ValueError('canonical operation UUID required')
+    validate_operation_id(operation_id)
     for suffix in ('.started', '.running', '.running.new', '.new', '.json'):
         (Path(directory) / (operation_id + suffix)).unlink(missing_ok=True)
     for suffix in ('.stdout', '.stderr'):
@@ -583,30 +560,31 @@ def forget_operation(operation_id, directory='/scratch-system/operations', outpu
 
 
 def operation_running(operation_id):
+    return operation_state(operation_id)['running']
+
+
+def operation_state(operation_id):
     import json
-    import uuid
     from pathlib import Path
-    if str(uuid.UUID(operation_id)) != operation_id:
-        raise ValueError('canonical operation UUID required')
-    path = Path('/scratch-system/operations') / (operation_id + '.running')
+    validate_operation_id(operation_id)
+    path = Path(OPERATION_DIRECTORY) / (operation_id + '.running')
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd, 'rb') as file:
-            record = json.load(file)
-        if record.get('pod_uid') != os.environ.get('AIDASH_POD_UID'):
-            return False
-        return process_start_time(record['pid']) == record['start_time']
+            record = json.loads(file.read(8192))
+        if (record.get('pod_uid') == os.environ.get('AIDASH_POD_UID')
+                and process_start_time(record['pid']) == record['start_time']):
+            return {'running': True, 'supervisor': record}
     except (FileNotFoundError, ProcessLookupError):
-        return False
+        pass
+    return {'running': False}
 
 
 def read_result(operation_id):
     import json
-    import uuid
     from pathlib import Path
-    if str(uuid.UUID(operation_id)) != operation_id:
-        raise ValueError('canonical operation UUID required')
-    path = Path('/scratch-system/operations') / (operation_id + '.json')
+    validate_operation_id(operation_id)
+    path = Path(OPERATION_DIRECTORY) / (operation_id + '.json')
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(fd, 'rb') as file:
         data = file.read(65537)
@@ -615,84 +593,150 @@ def read_result(operation_id):
     return json.loads(data)
 
 
-OPERATION_DIRECTORY = '/scratch-system/operations'
-OUTPUT_DIRECTORY = '/scratch-system/operation-output'
-BOOTSTRAP_READY_PATH = '/scratch-system/operations/.bootstrap-ready'
-BOOTSTRAP_TRACKER_PATH = '/scratch-system/change-tracker.json'
-
-
-def bootstrap_ready():
-    uid = os.environ.get('AIDASH_POD_UID', '')
-    if not uid or len(uid.encode('utf-8')) > 256:
-        return False
-    try:
-        fd = os.open(BOOTSTRAP_READY_PATH, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd, 'rb') as file:
-            return file.read(257) == uid.encode('utf-8')
-    except OSError:
-        return False
-
-
-def bootstrap():
-    import resource
-    import signal
-    from pathlib import Path
-    uid = os.environ.get('AIDASH_POD_UID', '')
-    if not uid or len(uid.encode('utf-8')) > 256:
-        raise ValueError('invalid Execution Pod UID')
-    Path(BOOTSTRAP_READY_PATH).unlink(missing_ok=True)
-    process_limit = int(os.environ['AIDASH_PROCESS_LIMIT'])
-    if process_limit < 32:
-        raise ValueError('invalid guest process ceiling')
-    resource.setrlimit(resource.RLIMIT_NPROC, (process_limit, process_limit))
-    import shutil
-    output = Path(OUTPUT_DIRECTORY)
-    try:
-        if output.is_symlink():
-            output.unlink()
-        elif output.exists():
-            shutil.rmtree(output)
-        output.mkdir(mode=0o700)
-    except OSError:
-        pass
-    mount_rootfs(os.environ.get('AIDASH_DOCKER_ENABLED') == 'true')
-    Path(BOOTSTRAP_TRACKER_PATH).unlink(missing_ok=True)
-    fd = os.open(BOOTSTRAP_READY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'wb') as file:
-        file.write(uid.encode('utf-8'))
-    while True:
-        signal.pause()
-
-
 if __name__ == '__main__':
     import sys
+    if sys.argv[1:] == ['protocol']:
+        import json
+        print(json.dumps({'version': HELPER_PROTOCOL}))
+        raise SystemExit(0)
     if sys.argv[1:] == ['init']:
         from pathlib import Path
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from execution_pod import initialize_system_root
-        copied = initialize_system_root('/', '/scratch-image', reset=os.environ.get('AIDASH_RESET_SYSTEM') == 'true')
+        from pod_base import initialize_system_root
+        copied = initialize_system_root('/', '/scratch-image', reset=os.environ.get('AIDASH_RESET_SYSTEM') == 'true',
+                                        image_identity=os.environ['AIDASH_IMAGE_ID'])
         if copied or not (Path('/scratch-image') / 'environment.json').exists():
             save_image_environment('/scratch-image', os.environ)
+        raise SystemExit(0)
+    if len(sys.argv) == 3 and sys.argv[1] == 'image-status':
+        import json
+        from pathlib import Path
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from execution_pod import system_image_changed
+        print(json.dumps({'image_changed': system_image_changed('/scratch-system/image-root', sys.argv[2])}))
+        raise SystemExit(0)
+    if sys.argv[1:] == ['ingress-listen']:
+        import json
+        import select
+        import socket
+        import time
+        # A re-admitted Pod can contain user processes with the same UID.
+        if sys.platform.startswith('linux') and ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), 'prctl')
+        with socket.socket() as server:
+            server.bind(('0.0.0.0', 0))
+            server.listen(4)
+            print(json.dumps({'port': server.getsockname()[1]}), flush=True)
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([server, sys.stdin], [], [], max(0, deadline - time.monotonic()))
+                if sys.stdin in ready:
+                    break
+                if server in ready:
+                    connection, _ = server.accept()
+                    connection.close()
         raise SystemExit(0)
     if sys.argv[1:] == ['bootstrap']:
         bootstrap()
     if sys.argv[1:] == ['ready']:
         raise SystemExit(0 if bootstrap_ready() else 1)
-    if (len(sys.argv) == 11 and sys.argv[1] == 'supervise' and sys.argv[2] in ('docker', 'normal')
-            and sys.argv[3] in ('command', 'session')):
+    if len(sys.argv) in (4, 5) and sys.argv[1] == 'port-check':
+        import ipaddress
+        import json
+        import socket
+        if os.environ.get('AIDASH_POD_UID') != sys.argv[2]:
+            raise ValueError('Execution Pod identity changed')
+        port = int(sys.argv[3])
+        if not 1 <= port <= 65535:
+            raise ValueError('invalid port')
+        # The Pod's own address unless a caller names one (loopback for an occupancy check).
+        host = str(ipaddress.ip_address(sys.argv[4])) if len(sys.argv) == 5 else '127.0.0.1'
+        try:
+            with socket.create_connection((host, port), timeout=1):
+                ready = True
+        except OSError:
+            ready = False
+        print(json.dumps({'ready': ready}))
+        raise SystemExit(0)
+    if len(sys.argv) == 4 and sys.argv[1] == 'files':
+        import json
+        from pathlib import Path
+        if os.environ.get('AIDASH_POD_UID') != sys.argv[3]:
+            raise ValueError('Execution Pod identity changed')
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from files_v2 import FileService, InvalidPath, PatchReceiptUnavailable, run_bounded
+        try:
+            request = json.loads(sys.stdin.buffer.read(2 * 1048576 + 1))
+            service = FileService('/scratch-system/scratch', '/scratch-system/file-writes')
+            operation = sys.argv[2]
+            if operation not in ('read', 'search', 'write', 'manifest', 'patch'):
+                raise ValueError('invalid file operation')
+            result = {'result': run_bounded(service, operation, request)}
+        except PatchReceiptUnavailable as error:
+            result = {'error': {'code': 'patch_receipt_unavailable', 'message': str(error)}}
+        except InvalidPath as error:
+            result = {'error': {'code': 'invalid_path', 'message': str(error)}}
+        except (ValueError, KeyError, TypeError, OSError) as error:
+            result = {'error': {'code': 'file_error', 'message': str(error)}}
+        print(json.dumps(result, separators=(',', ':')))
+        raise SystemExit(0)
+    if len(sys.argv) == 4 and sys.argv[1] == 'python-check' and sys.argv[2] in ('docker', 'normal'):
+        import json
+        import subprocess
+        from pathlib import Path
+        if os.environ.get('AIDASH_POD_UID') != sys.argv[3]:
+            raise ValueError('Execution Pod identity changed')
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from execution_pod import chroot_helper_command
+        probe = subprocess.run(chroot_helper_command(sys.argv[2], '/scratch-system/image-root/rootfs', '.',
+            'python3', '-c', 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)'),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        print(json.dumps({'available': probe.returncode == 0}))
+        raise SystemExit(0)
+    if (len(sys.argv) in (11, 12, 13) and sys.argv[1] == 'supervise' and sys.argv[2] in ('docker', 'normal')
+            and sys.argv[3] in ('command', 'session', 'background')):
         seconds = None if sys.argv[7] == 'background' else int(sys.argv[7])
         token = None
-        if sys.argv[2] == 'docker':
+        options = sys.argv[11:]
+        if options not in ([], ['proof-stdin'], ['proxy-stdin'], ['proof-stdin', 'proxy-stdin']):
+            raise ValueError('invalid supervisor input')
+        docker = sys.argv[2] == 'docker'
+        proof = 'proof-stdin' in options
+        for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NODE_USE_ENV_PROXY'):
+            os.environ.pop(key, None)
+        if docker or proof:
             import re
-            token = sys.stdin.buffer.readline(66).strip()
-            if not re.fullmatch(b'[0-9a-f]{64}', token):
-                raise ValueError('invalid result nonce')
+            if ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+                raise OSError(ctypes.get_errno(), 'prctl')
+            def read_key():
+                key = sys.stdin.buffer.readline(66).strip()
+                if not re.fullmatch(b'[0-9a-f]{64}', key):
+                    raise ValueError('invalid result nonce')
+                return key
+            token = read_key() if docker else None
+            left_auth = read_key() if proof else token
+        else:
+            left_auth = None
+        if 'proxy-stdin' in options:
+            proxy = sys.stdin.buffer.readline(2049).decode('ascii').strip()
+            if not proxy.startswith('http://aidash:') or len(proxy) > 2048:
+                raise ValueError('invalid process proxy')
+            for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'):
+                os.environ[key] = proxy
+        if docker or proof or 'proxy-stdin' in options:
             null = os.open('/dev/null', os.O_RDONLY)
             os.dup2(null, 0)
             os.close(null)
-        outcome = supervise_command(sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[9], seconds,
+        supervise = supervise_foreground if seconds is not None and sys.argv[3] == 'command' else supervise_command
+        background = sys.argv[3] == 'background'
+        if background:
+            if seconds is None or not proof:
+                raise ValueError('Background process requires a deadline and result proof')
+            supervise = supervise_detached
+        outcome = supervise(sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[9], seconds,
                                     sys.argv[2] == 'docker', expected_pod_uid=sys.argv[8],
-                                    record_changes=sys.argv[3] == 'command', output_limit=int(sys.argv[10]))
+                                    record_changes=sys.argv[3] != 'session', output_limit=int(sys.argv[10]),
+                                    left_auth=left_auth, capture_tail=background)
         if token is not None:
             import json
             frame = b'\x1eaidash-result:' + token + b':' + json.dumps(outcome, separators=(',', ':')).encode() + b'\n'
@@ -704,7 +748,8 @@ if __name__ == '__main__':
         raise SystemExit(0)
     if len(sys.argv) == 6 and sys.argv[1] == 'output':
         import json
-        print(json.dumps(operation_output(sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]))))
+        offset = None if sys.argv[4] == 'tail' else int(sys.argv[4])
+        print(json.dumps(operation_output(sys.argv[2], sys.argv[3], offset, int(sys.argv[5]))))
         raise SystemExit(0)
     if len(sys.argv) == 3 and sys.argv[1] == 'stop':
         stop_operation(sys.argv[2])
@@ -718,7 +763,7 @@ if __name__ == '__main__':
         raise SystemExit(0)
     if len(sys.argv) == 3 and sys.argv[1] == 'running':
         import json
-        print(json.dumps({'running': operation_running(sys.argv[2])}))
+        print(json.dumps(operation_state(sys.argv[2])))
         raise SystemExit(0)
     if len(sys.argv) == 3 and sys.argv[1] == 'result':
         import json

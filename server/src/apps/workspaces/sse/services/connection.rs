@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-	authorization::{identity::Actor, workspace::Workspaces},
+	authorization::{identity::Actor, thread::Threads},
 	dashboard_auth::BrowserOrigin,
 	domain::Event,
 	federation::Federation,
@@ -183,20 +183,41 @@ impl<T> Stream for EventStream<T> {
 #[derive(Clone)]
 struct Context {
 	f: Federation,
-	scope: Workspaces,
+	scope: Threads,
 	browser: Option<BrowserOrigin>,
 	headers: HeaderMap,
-	workspace: Option<Uuid>,
+	thread: Option<Uuid>,
 	service: Service,
 }
 impl Context {
-	async fn browser_authorized(&self) -> bool {
+	fn admitted(&mut self) {
+		if let Some(session) = &mut self.scope.identity.http_session {
+			session.recheck = aidash_application::ports::accounts::Recheck::WithinT;
+		}
+	}
+	async fn browser_authorized(
+		&self,
+		recheck: aidash_application::ports::accounts::Recheck,
+	) -> bool {
 		let Some(origin) = &self.browser else {
 			return true;
 		};
 		metrics::counter!("aidash_sse_browser_checks_total").increment(1);
-		match crate::dashboard_auth::actor_from_headers(&self.f, &self.headers, &Method::GET).await
-		{
+		let result = match recheck {
+			aidash_application::ports::accounts::Recheck::Online => {
+				crate::dashboard_auth::actor_from_headers(&self.f, &self.headers, &Method::GET)
+					.await
+			}
+			aidash_application::ports::accounts::Recheck::WithinT => {
+				crate::dashboard_auth::stream_actor_from_headers(
+					&self.f,
+					&self.headers,
+					&Method::GET,
+				)
+				.await
+			}
+		};
+		match result {
 			Ok((actor, current)) => {
 				current.identity_id == origin.identity_id
 					&& current.mapping_id == origin.mapping_id
@@ -212,8 +233,12 @@ impl Context {
 			.checks
 			.fetch_add(1, Ordering::Relaxed);
 		metrics::counter!("aidash_sse_authority_checks_total").increment(1);
-		self.scope.stream_authority(self.workspace).await?;
-		if browser && !self.browser_authorized().await {
+		self.scope.stream_authority(self.thread).await?;
+		if browser
+			&& !self
+				.browser_authorized(aidash_application::ports::accounts::Recheck::Online)
+				.await
+		{
 			return Err(Error::Unauthorized);
 		}
 		Ok(())
@@ -229,7 +254,10 @@ impl Watch<Event> for Context {
 		self.authority(false).await
 	}
 	async fn periodic_authority(&self) -> std::result::Result<(), Closed> {
-		if self.browser_authorized().await {
+		if self
+			.browser_authorized(aidash_application::ports::accounts::Recheck::WithinT)
+			.await
+		{
 			Ok(())
 		} else {
 			Err(Closed::Browser)
@@ -245,7 +273,10 @@ impl Watch<Event> for Context {
 			match ReadLease::begin(&self.f.store).await {
 				Ok(visibility) => {
 					control.waiting_for_gate(&self.service, false);
-					if !self.browser_authorized().await {
+					if !self
+						.browser_authorized(aidash_application::ports::accounts::Recheck::WithinT)
+						.await
+					{
 						return Err(Closed::Browser);
 					}
 					let scope = &self.scope;
@@ -257,7 +288,7 @@ impl Watch<Event> for Context {
 							.map_err(|_| Closed::Authority)?
 					} else {
 						scope
-							.can_emit(event)
+							.can_emit_listing(event)
 							.await
 							.map_err(|_| Closed::Authority)?
 							.then(|| {
@@ -294,7 +325,7 @@ pub(crate) struct StreamRequest {
 	pub browser: Option<BrowserOrigin>,
 	pub headers: HeaderMap,
 	pub cursor: i64,
-	pub workspace: Option<Uuid>,
+	pub thread: Option<Uuid>,
 	pub lease: Option<crate::http::SseLeaseHandle>,
 }
 
@@ -305,29 +336,30 @@ impl Service {
 			browser,
 			headers,
 			mut cursor,
-			workspace,
+			thread,
 			lease,
 		} = request;
 		// Register before validation/high-water lookup/initial read.
-		let observation = self.register(workspace);
+		let observation = self.register(thread);
 		// The event stream is Tenant content: an administrator reads none (#484).
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
 		let tenancy = identity.tenancy()?;
-		let scope = Workspaces {
+		let scope = Threads {
 			store: f.store.clone(),
 			identity,
 		};
-		let context = Context {
+		let mut context = Context {
 			f,
 			scope,
 			browser,
 			headers,
-			workspace,
+			thread,
 			service: self.clone(),
 		};
 		context.authority(true).await?;
+		context.admitted();
 		if cursor < 0 {
 			let _visibility = ReadLease::begin(&context.f.store).await?;
 			self.record_read(Reasons::INITIAL);
@@ -479,7 +511,7 @@ async fn read(
 		control.waiting_for_gate(&context.service, false);
 		let (events, scanned, more) = context
 			.scope
-			.stream_page(cursor, context.workspace, || {
+			.stream_page(cursor, context.thread, || {
 				context.service.record_read(reasons)
 			})
 			.await?;

@@ -10,13 +10,220 @@ use std::sync::{
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+/// The proxy credential the Sandbox in these tests holds.
+const CREDENTIAL: &str = "operation-token";
+
+/// Admits External service requests for gateway tests. Only the request for a
+/// service reaches it: it is never asked about a Host.
+#[async_trait]
+trait Authority: Send + Sync {
+	async fn admit(
+		&self,
+		credential: &str,
+		service: &str,
+		method: &str,
+		path: &str,
+		digest: &str,
+	) -> Result<Admission>;
+	async fn admit_external(
+		&self,
+		credential: &str,
+		service: &str,
+		method: &str,
+		path: &str,
+		digest: &str,
+	) -> Result<ExternalAdmission> {
+		self.admit(credential, service, method, path, digest)
+			.await
+			.map(|admission| ExternalAdmission::Admitted(Box::new(admission)))
+	}
+}
+
+/// Serves an [`Authority`] as the gateway's scopes.
+struct AuthorityScopes(Arc<dyn Authority>);
+#[async_trait]
+impl EgressScopes for AuthorityScopes {
+	async fn resolve(&self, _: &str) -> Result<aidash_application::egress::ScopeSettings> {
+		Ok(scope_settings())
+	}
+	async fn admit_external(
+		&self,
+		credential: &str,
+		service: &str,
+		method: &str,
+		path: &str,
+		digest: &str,
+	) -> Result<ExternalAdmission> {
+		self.0
+			.admit_external(credential, service, method, path, digest)
+			.await
+	}
+	async fn admit_connection(&self, _: &aidash_application::egress::ScopeSettings) -> Result<()> {
+		unreachable!("a service request is not a Host connection")
+	}
+	async fn check_active(
+		&self,
+		_: &aidash_application::egress::ScopeSettings,
+		_: &str,
+	) -> Result<aidash_application::egress::ScopeSettings> {
+		unreachable!("a service request is not a Host connection")
+	}
+	async fn debit(
+		&self,
+		_: &aidash_application::egress::ScopeSettings,
+		_: Direction,
+		_: u64,
+		_: chrono::NaiveDate,
+		_: uuid::Uuid,
+	) -> Result<()> {
+		unreachable!("a service request is metered by its own meter")
+	}
+	async fn refund(
+		&self,
+		_: &aidash_application::egress::ScopeSettings,
+		_: Direction,
+		_: u64,
+		_: chrono::NaiveDate,
+	) -> Result<()> {
+		unreachable!("a service request is metered by its own meter")
+	}
+	async fn record(&self, _: aidash_application::egress::ConnectionRecord) -> Result<()> {
+		unreachable!("a service request is not a Host connection")
+	}
+	async fn record_refusals(
+		&self,
+		_: Vec<aidash_application::egress::RefusalTally>,
+	) -> Result<()> {
+		unreachable!("a service request is not a Host connection")
+	}
+	async fn notify_many_hosts(&self, _: &aidash_domain::egress::ScopeId, _: usize) -> Result<()> {
+		unreachable!("a service request is not a Host connection")
+	}
+}
+
+async fn serve(
+	listener: TcpListener,
+	authority: Arc<dyn Authority>,
+	stopping: watch::Receiver<bool>,
+) -> crate::Result<()> {
+	serve_with_scopes(
+		listener,
+		Arc::new(AuthorityScopes(authority)),
+		Default::default(),
+		stopping,
+	)
+	.await
+}
+
+fn basic(credential: &str) -> String {
+	use base64::Engine;
+	format!(
+		"Basic {}",
+		base64::engine::general_purpose::STANDARD.encode(format!("aidash:{credential}"))
+	)
+}
+
+/// Where the Sandbox addresses `<service>/<path>`: a plain-HTTP proxy request.
+fn service_url(path: &str) -> String {
+	format!("http://{}/{path}", aidash_domain::egress::SERVICES_HOST)
+}
+
+/// A client that reaches the gateway as the Sandbox's HTTP proxy.
+fn proxy_builder(origin: &str, credential: &str) -> reqwest::ClientBuilder {
+	reqwest::Client::builder().proxy(
+		reqwest::Proxy::http(origin)
+			.unwrap()
+			.basic_auth("aidash", credential),
+	)
+}
+
+fn proxy_client(origin: &str) -> reqwest::Client {
+	proxy_builder(origin, CREDENTIAL).build().unwrap()
+}
+
+async fn service_get(origin: &str, path: &str) -> reqwest::Result<reqwest::Response> {
+	service_get_as(origin, CREDENTIAL, path).await
+}
+
+async fn service_get_as(
+	origin: &str,
+	credential: &str,
+	path: &str,
+) -> reqwest::Result<reqwest::Response> {
+	proxy_builder(origin, credential)
+		.build()?
+		.get(service_url(path))
+		.send()
+		.await
+}
+
+/// The head of a raw proxy request for `<service>/<path>`.
+fn request_head(method: &str, credential: &str, path: &str, length: Option<usize>) -> String {
+	let length = length
+		.map(|length| format!("content-length: {length}\r\n"))
+		.unwrap_or_default();
+	format!(
+		"{method} {} HTTP/1.1\r\nhost: {}\r\nproxy-authorization: {}\r\n{length}\r\n",
+		service_url(path),
+		aidash_domain::egress::SERVICES_HOST,
+		basic(credential),
+	)
+}
+
 #[test]
-fn inactive_operation_is_forbidden_with_its_own_code() {
-	let refusal = Refusal::of(&aidash_application::Error::Conflict(
-		aidash_domain::egress::OPERATION_INACTIVE.into(),
-	));
-	assert_eq!(refusal.status, StatusCode::FORBIDDEN);
-	assert_eq!(refusal.code, "operation_inactive");
+fn debit_refusals_use_their_public_codes_and_store_failures_are_temporary() {
+	use aidash_application::Error;
+	let authority = aidash_domain::tool::AuthorityRefusal {
+		tool: "fixture".into(),
+		check: aidash_domain::tool::RefusalCheck::Policy,
+		action: None,
+		subject: None,
+		call: None,
+	};
+	for (error, status, code) in [
+		(
+			Error::Conflict(aidash_domain::egress::LIMIT_EXCEEDED.into()),
+			StatusCode::TOO_MANY_REQUESTS,
+			aidash_domain::egress::LIMIT_EXCEEDED,
+		),
+		(
+			Error::Conflict(aidash_domain::egress::OPERATION_EXPIRED.into()),
+			StatusCode::FORBIDDEN,
+			aidash_domain::egress::OPERATION_EXPIRED,
+		),
+		(
+			Error::Conflict(aidash_domain::egress::OPERATION_INACTIVE.into()),
+			StatusCode::FORBIDDEN,
+			aidash_domain::egress::OPERATION_INACTIVE,
+		),
+		(
+			Error::Refused("egress_budget_exhausted".into()),
+			StatusCode::TOO_MANY_REQUESTS,
+			"egress_budget_exhausted",
+		),
+		(Error::Forbidden, StatusCode::FORBIDDEN, "egress_forbidden"),
+		(
+			Error::Unauthorized,
+			StatusCode::FORBIDDEN,
+			"egress_forbidden",
+		),
+		(
+			Error::AuthorityRefused(Box::new(authority)),
+			StatusCode::FORBIDDEN,
+			"egress_forbidden",
+		),
+	] {
+		let refusal = Refusal::of(&error);
+		assert_eq!((refusal.status, refusal.code), (status, code));
+		assert!(!refusal.temporary());
+	}
+	for error in [
+		Error::External("unavailable".into()),
+		Error::Conflict("other".into()),
+		Error::Refused("other".into()),
+	] {
+		assert!(Refusal::of(&error).temporary(), "{error}");
+	}
 }
 
 #[derive(Default)]
@@ -31,6 +238,7 @@ struct Audit {
 	charges: AtomicU64,
 	requests: Mutex<Vec<(String, String, String)>>,
 	finished_records: Mutex<Vec<(u16, Option<String>)>>,
+	finished_received: Mutex<Vec<u64>>,
 	times: Mutex<Vec<RequestTimes>>,
 	finished: Notify,
 }
@@ -84,6 +292,10 @@ impl Meter for Audit {
 	}
 	async fn finish(&self, status: u16, times: RequestTimes, error: Option<&str>) -> Result<()> {
 		self.times.lock().unwrap().push(times);
+		self.finished_received
+			.lock()
+			.unwrap()
+			.push(self.received.load(Ordering::Relaxed));
 		self.finished_records
 			.lock()
 			.unwrap()
@@ -127,14 +339,11 @@ async fn idle_monitor_fixture(
 		listener,
 		Arc::new(FixtureAuthority {
 			upstream: upstream_url,
-			origin: origin.clone(),
 			audit,
 		}),
 		receiver,
 	));
-	let response = reqwest::get(format!("{origin}/v1/operation-token/images/idle"))
-		.await
-		.unwrap();
+	let response = service_get(&origin, "images/idle").await.unwrap();
 	(response, stop, gateway, upstream_task)
 }
 
@@ -225,14 +434,11 @@ async fn a_stopped_operation_interrupts_an_idle_response() {
 		listener,
 		Arc::new(FixtureAuthority {
 			upstream: upstream_url,
-			origin: origin.clone(),
 			audit: audit.clone(),
 		}),
 		receiver,
 	));
-	let response = reqwest::get(format!("{origin}/v1/operation-token/images/idle"))
-		.await
-		.unwrap();
+	let response = service_get(&origin, "images/idle").await.unwrap();
 	let mut body = response.bytes_stream();
 	assert_eq!(
 		body.next().await.unwrap().unwrap(),
@@ -276,14 +482,11 @@ async fn a_stopped_operation_releases_an_unread_response() {
 		listener,
 		Arc::new(FixtureAuthority {
 			upstream: upstream_url,
-			origin: origin.clone(),
 			audit: audit.clone(),
 		}),
 		receiver,
 	));
-	let response = reqwest::get(format!("{origin}/v1/operation-token/images/large"))
-		.await
-		.unwrap();
+	let response = service_get(&origin, "images/large").await.unwrap();
 	// Let the unread client fill its network buffers and stall the response.
 	tokio::time::sleep(Duration::from_millis(500)).await;
 	audit.stopped.store(true, Ordering::Release);
@@ -304,7 +507,6 @@ async fn a_stopped_operation_releases_an_unread_response() {
 
 struct FixtureAuthority {
 	upstream: String,
-	origin: String,
 	audit: Arc<Audit>,
 }
 #[async_trait]
@@ -326,11 +528,8 @@ impl Authority for FixtureAuthority {
 			.unwrap()
 			.push((method.into(), path.into(), digest.into()));
 		Ok(Admission {
-			gateway_origin: self.origin.clone(),
 			destination: Destination::Permitted,
 			request: Uuid::new_v4(),
-			operation: Some(Uuid::new_v4()),
-			session: None,
 			service: service.into(),
 			definition: ExternalService {
 				base_url: self.upstream.clone(),
@@ -386,7 +585,6 @@ async fn upload_and_download_stream_before_the_upload_finishes_and_audits_exclud
 	let (stop, receiver) = watch::channel(false);
 	let authority = Arc::new(FixtureAuthority {
 		upstream: upstream_url,
-		origin: origin.clone(),
 		audit: audit.clone(),
 	});
 	let gateway = tokio::spawn(serve(listener, authority, receiver));
@@ -397,16 +595,14 @@ async fn upload_and_download_stream_before_the_upload_finishes_and_audits_exclud
 		released.notified().await;
 		for _ in 0..160 { yield Ok(Bytes::from(vec![0x89;64*1024])); }
 	};
-	let client = reqwest::Client::builder()
+	let client = proxy_builder(&origin, CREDENTIAL)
 		.timeout(Duration::from_secs(15))
 		.build()
 		.unwrap();
 	let response = tokio::time::timeout(
 		Duration::from_secs(5),
 		client
-			.post(format!(
-				"{origin}/v1/operation-token/images/upload?private=never-audit-this"
-			))
+			.post(service_url("images/upload?private=never-audit-this"))
 			.header("content-type", "image/png")
 			.header("authorization", "untrusted")
 			.header("cookie", "dashboard=not-forwarded")
@@ -449,7 +645,7 @@ async fn upload_and_download_stream_before_the_upload_finishes_and_audits_exclud
 		)]
 	);
 	let redirect = client
-		.get(format!("{origin}/v1/operation-token/images/redirect"))
+		.get(service_url("images/redirect"))
 		.send()
 		.await
 		.unwrap();
@@ -516,14 +712,11 @@ async fn a_stalled_budget_store_cannot_hold_a_response_past_the_operation_deadli
 	let audit = Arc::new(Audit::default());
 	let authority = Arc::new(DeadlineAuthority(FixtureAuthority {
 		upstream: upstream_url,
-		origin: origin.clone(),
 		audit: audit.clone(),
 	}));
 	let (stop, receiver) = watch::channel(false);
 	let gateway = tokio::spawn(serve(listener, authority, receiver));
-	let response = reqwest::get(format!("{origin}/v1/operation-token/images/image"))
-		.await
-		.unwrap();
+	let response = service_get(&origin, "images/image").await.unwrap();
 	assert_eq!(response.status(), StatusCode::OK);
 	assert!(
 		tokio::time::timeout(Duration::from_secs(1), response.bytes())
@@ -542,50 +735,6 @@ async fn a_stalled_budget_store_cannot_hold_a_response_past_the_operation_deadli
 	gateway.await.unwrap().unwrap();
 	upstream_task.abort();
 	let _ = upstream_task.await;
-}
-
-#[test]
-fn pypi_and_npm_indexes_rewrite_only_pinned_package_hosts_and_keep_integrity_data() {
-	let index = Url::parse("https://pypi.org/simple/project/").unwrap();
-	let html=br#"<a href="https://files.pythonhosted.org/packages/a.whl#sha256=abc" data-requires-python="&gt;=3">a</a>"#;
-	let rewritten = String::from_utf8(
-		rewrite_html(
-			html,
-			&index,
-			"http://10.0.0.9:8950",
-			"operation",
-			"core.pypi",
-		)
-		.unwrap(),
-	)
-	.unwrap();
-	assert!(rewritten.contains("http://10.0.0.9:8950/v1/operation/core.pypi/__asset/"));
-	assert!(rewritten.contains("#sha256=abc"));
-	assert!(rewritten.contains("data-requires-python=\"&gt;=3\""));
-	let npm=br#"{"dist":{"tarball":"https://registry.npmjs.org/a/-/a.tgz","integrity":"sha512-fixed"},"url":"https://attacker.invalid/file"}"#;
-	let json: serde_json::Value = serde_json::from_slice(
-		&rewrite_json(
-			npm,
-			&Url::parse("https://registry.npmjs.org/a").unwrap(),
-			"http://10.0.0.9:8950",
-			"operation",
-			"core.npm",
-		)
-		.unwrap(),
-	)
-	.unwrap();
-	assert!(
-		json["dist"]["tarball"]
-			.as_str()
-			.unwrap()
-			.starts_with("http://10.0.0.9:8950/v1/operation/core.npm/__asset/")
-	);
-	assert_eq!(json["dist"]["integrity"], "sha512-fixed");
-	assert_eq!(json["url"], "https://attacker.invalid/file");
-	assert!(!package_url(
-		"core.pypi",
-		&Url::parse("https://files.pythonhosted.org.attacker.invalid/a").unwrap()
-	));
 }
 
 #[derive(Default)]
@@ -657,7 +806,6 @@ async fn broker(
 
 struct BrokerAuthority {
 	broker: String,
-	origin: String,
 	audit: Arc<Audit>,
 	definition: ExternalService,
 }
@@ -680,11 +828,8 @@ impl Authority for BrokerAuthority {
 			.unwrap()
 			.push((method.into(), path.into(), digest.into()));
 		Ok(Admission {
-			gateway_origin: self.origin.clone(),
 			destination: Destination::PublicOnly,
 			request: Uuid::new_v4(),
-			operation: Some(Uuid::new_v4()),
-			session: None,
 			service: service.into(),
 			definition: self.definition.clone(),
 			expires_at: chrono::Utc::now() + chrono::Duration::seconds(30),
@@ -734,19 +879,18 @@ async fn a_secret_bearing_service_streams_through_the_broker_and_rewrites_redire
 	let audit = Arc::new(Audit::default());
 	let authority = Arc::new(BrokerAuthority {
 		broker: format!("{broker_url}/v1/forward"),
-		origin: origin.clone(),
 		audit: audit.clone(),
 		definition: secret_service(),
 	});
 	let (stop, receiver) = watch::channel(false);
 	let gateway = tokio::spawn(serve(listener, authority, receiver));
-	let client = reqwest::Client::builder()
+	let client = proxy_builder(&origin, CREDENTIAL)
 		.timeout(Duration::from_secs(15))
 		.redirect(reqwest::redirect::Policy::none())
 		.build()
 		.unwrap();
 	let get = client
-		.get(format!("{origin}/v1/operation-token/images/models?q=1"))
+		.get(service_url("images/models?q=1"))
 		.header("authorization", "sandbox-supplied")
 		.send()
 		.await
@@ -765,7 +909,7 @@ async fn a_secret_bearing_service_streams_through_the_broker_and_rewrites_redire
 	let response = tokio::time::timeout(
 		Duration::from_secs(5),
 		client
-			.post(format!("{origin}/v1/operation-token/images/upload"))
+			.post(service_url("images/upload"))
 			.header("content-type", "application/octet-stream")
 			.body(reqwest::Body::wrap_stream(upload))
 			.send(),
@@ -788,14 +932,14 @@ async fn a_secret_bearing_service_streams_through_the_broker_and_rewrites_redire
 	}
 	assert_eq!(total, b"first-broker-chunk".len() + 64 * 64 * 1024);
 	let redirect = client
-		.get(format!("{origin}/v1/operation-token/images/redirect"))
+		.get(service_url("images/redirect"))
 		.send()
 		.await
 		.unwrap();
 	assert_eq!(redirect.status(), StatusCode::FOUND);
 	assert_eq!(
 		redirect.headers()["location"],
-		"/v1/operation-token/images/models/2?page=2"
+		"http://services.aidash.internal/images/models/2?page=2"
 	);
 	// Both directions are debited through the gateway's own meter.
 	assert_eq!(audit.sent.load(Ordering::Relaxed), total as u64);
@@ -828,15 +972,12 @@ async fn invalid_broker_capability_is_rejected_before_contacting_the_broker() {
 	let audit = Arc::new(Audit::default());
 	let authority = Arc::new(BrokerAuthority {
 		broker: "http://127.0.0.1:9/v1/forward".into(),
-		origin: origin.clone(),
 		audit: audit.clone(),
 		definition: secret_service(),
 	});
 	let (stop, receiver) = watch::channel(false);
 	let gateway = tokio::spawn(serve(listener, authority, receiver));
-	let response = reqwest::get(format!("{origin}/v1/operation-token/images/invalid-token"))
-		.await
-		.unwrap();
+	let response = service_get(&origin, "images/invalid-token").await.unwrap();
 	assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 	assert_eq!(
 		response.text().await.unwrap(),
@@ -871,13 +1012,12 @@ async fn every_broker_error_code_is_reported_without_the_broker_body() {
 	let audit = Arc::new(Audit::default());
 	let authority = Arc::new(BrokerAuthority {
 		broker: format!("{broker_url}/v1/forward"),
-		origin: origin.clone(),
 		audit: audit.clone(),
 		definition: secret_service(),
 	});
 	let (stop, receiver) = watch::channel(false);
 	let gateway = tokio::spawn(serve(listener, authority, receiver));
-	let client = reqwest::Client::builder()
+	let client = proxy_builder(&origin, CREDENTIAL)
 		.timeout(Duration::from_secs(15))
 		.build()
 		.unwrap();
@@ -890,7 +1030,7 @@ async fn every_broker_error_code_is_reported_without_the_broker_body() {
 		("upstream_unreachable", StatusCode::BAD_GATEWAY),
 	] {
 		let response = client
-			.get(format!("{origin}/v1/operation-token/images/error/{code}"))
+			.get(service_url(&format!("images/error/{code}")))
 			.send()
 			.await
 			.unwrap();
@@ -935,7 +1075,6 @@ async fn every_broker_error_code_is_reported_without_the_broker_body() {
 
 struct DirectAuthority {
 	upstream: String,
-	origin: String,
 	audit: Arc<Audit>,
 }
 #[async_trait]
@@ -957,11 +1096,8 @@ impl Authority for DirectAuthority {
 			.unwrap()
 			.push((method.into(), path.into(), digest.into()));
 		Ok(Admission {
-			gateway_origin: self.origin.clone(),
 			destination: Destination::Permitted,
 			request: Uuid::new_v4(),
-			operation: Some(Uuid::new_v4()),
-			session: None,
 			service: service.into(),
 			definition: ExternalService {
 				base_url: self.upstream.clone(),
@@ -1006,14 +1142,11 @@ async fn a_service_without_a_secret_still_goes_direct() {
 	let audit = Arc::new(Audit::default());
 	let authority = Arc::new(DirectAuthority {
 		upstream: upstream_url,
-		origin: origin.clone(),
 		audit: audit.clone(),
 	});
 	let (stop, receiver) = watch::channel(false);
 	let gateway = tokio::spawn(serve(listener, authority, receiver));
-	let response = reqwest::get(format!("{origin}/v1/operation-token/images/plain"))
-		.await
-		.unwrap();
+	let response = service_get(&origin, "images/plain").await.unwrap();
 	assert_eq!(response.status(), StatusCode::IM_A_TEAPOT);
 	assert_eq!(response.text().await.unwrap(), "direct");
 	tokio::time::timeout(Duration::from_secs(5), audit.finished.notified())
@@ -1075,7 +1208,6 @@ fn a_brokered_request_keeps_the_service_path_exactly() {
 struct ScopeServiceFixture {
 	scopes: Arc<aidash_application::egress::test_support::MemoryScopes>,
 	upstream: String,
-	origin: String,
 	audit: Arc<Audit>,
 }
 #[async_trait]
@@ -1090,18 +1222,18 @@ impl aidash_application::egress::EgressScopes for ScopeServiceFixture {
 		_: &str,
 		_: &str,
 		_: &str,
-	) -> Result<Admission> {
+	) -> Result<ExternalAdmission> {
 		let scope = self.scopes.resolve(credential).await?;
 		self.scopes.check_active(&scope, credential).await?;
 		if service != "images" {
-			return Err(aidash_application::Error::Forbidden);
+			return Ok(ExternalAdmission::Refused(ServiceRefusal {
+				code: aidash_domain::egress::SERVICE_NOT_AVAILABLE,
+				available: vec!["images".into()],
+			}));
 		}
-		Ok(Admission {
-			gateway_origin: self.origin.clone(),
+		Ok(ExternalAdmission::Admitted(Box::new(Admission {
 			destination: Destination::Permitted,
 			request: Uuid::new_v4(),
-			operation: None,
-			session: None,
 			service: service.into(),
 			definition: ExternalService {
 				base_url: self.upstream.clone(),
@@ -1114,7 +1246,7 @@ impl aidash_application::egress::EgressScopes for ScopeServiceFixture {
 			credential: Some("canary-tenant-secret".into()),
 			route: None,
 			meter: self.audit.clone(),
-		})
+		})))
 	}
 	async fn admit_connection(
 		&self,
@@ -1135,8 +1267,11 @@ impl aidash_application::egress::EgressScopes for ScopeServiceFixture {
 		direction: Direction,
 		bytes: u64,
 		day: chrono::NaiveDate,
+		reservation: uuid::Uuid,
 	) -> Result<()> {
-		self.scopes.debit(scope, direction, bytes, day).await
+		self.scopes
+			.debit(scope, direction, bytes, day, reservation)
+			.await
 	}
 	async fn refund(
 		&self,
@@ -1150,15 +1285,68 @@ impl aidash_application::egress::EgressScopes for ScopeServiceFixture {
 	async fn record(&self, record: aidash_application::egress::ConnectionRecord) -> Result<()> {
 		self.scopes.record(record).await
 	}
-	async fn lift_suspension(&self, scope: &aidash_domain::egress::ScopeId) -> Result<()> {
-		self.scopes.lift_suspension(scope).await
+	async fn record_refusals(
+		&self,
+		tallies: Vec<aidash_application::egress::RefusalTally>,
+	) -> Result<()> {
+		self.scopes.record_refusals(tallies).await
+	}
+	async fn notify_many_hosts(
+		&self,
+		scope: &aidash_domain::egress::ScopeId,
+		hosts: usize,
+	) -> Result<()> {
+		self.scopes.notify_many_hosts(scope, hosts).await
 	}
 }
 
-#[tokio::test]
-async fn external_service_accepts_scope_credential_without_forwarding_it() {
-	use aidash_application::egress::{ScopeSettings, test_support::MemoryScopes};
+/// A Scratch Space whose every Host connection would be refused: nothing is
+/// allowed, and the first connection of a minute is already an anomaly.
+fn scope_settings() -> aidash_application::egress::ScopeSettings {
 	use aidash_domain::egress::{AllowedHosts, AnomalyRule, DailyBudget, ScopeId};
+	aidash_application::egress::ScopeSettings {
+		run_id: None,
+		id: ScopeId {
+			tenant: "tenant".into(),
+			node: "node".into(),
+			scratch_space: Uuid::new_v4(),
+		},
+		allowed_hosts: AllowedHosts::default(),
+		budget: DailyBudget::default(),
+		anomaly: AnomalyRule {
+			distinct_hosts_per_minute: 0,
+		},
+		operator_allows_all: false,
+		tunnel_limits: Default::default(),
+	}
+}
+
+/// A gateway over an in-memory Scratch Space that has no External services.
+async fn memory_gateway() -> (
+	String,
+	Arc<aidash_application::egress::test_support::MemoryScopes>,
+	tokio::task::JoinHandle<()>,
+	watch::Sender<bool>,
+) {
+	let scopes = Arc::new(aidash_application::egress::test_support::MemoryScopes::new(
+		"scope-token".into(),
+		scope_settings(),
+	));
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let origin = format!("http://{}", listener.local_addr().unwrap());
+	let (stop, stopping) = watch::channel(false);
+	let served = scopes.clone();
+	let gateway = tokio::spawn(async move {
+		serve_with_scopes(listener, served, Default::default(), stopping)
+			.await
+			.unwrap()
+	});
+	(origin, scopes, gateway, stop)
+}
+
+#[tokio::test]
+async fn external_service_accepts_proxy_credential_without_forwarding_it() {
+	use aidash_application::egress::test_support::MemoryScopes;
 	let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let upstream_url = format!("http://{}/", upstream.local_addr().unwrap());
 	let upstream_task = tokio::spawn(async move {
@@ -1171,7 +1359,9 @@ async fn external_service_accepts_scope_credential_without_forwarding_it() {
 						request.headers()["authorization"],
 						"Bearer canary-tenant-secret"
 					);
+					// The Sandbox's own credential stays at the gateway (#738).
 					assert!(request.headers().get("proxy-authorization").is_none());
+					assert!(request.headers().get("proxy-connection").is_none());
 					if request.uri().path() == "/redirect" {
 						return Response::builder()
 							.status(StatusCode::FOUND)
@@ -1186,74 +1376,171 @@ async fn external_service_accepts_scope_credential_without_forwarding_it() {
 		.await
 		.unwrap();
 	});
-	let settings = ScopeSettings {
-		id: ScopeId {
-			tenant: "tenant".into(),
-			node: "node".into(),
-			scratch_space: Uuid::new_v4(),
-		},
-		allowed_hosts: AllowedHosts::default(),
-		budget: DailyBudget::default(),
-		anomaly: AnomalyRule::default(),
-		operator_allows_all: false,
-		tunnel_limits: Default::default(),
-	};
+	let settings = scope_settings();
+	// Not allowed as a Host, and a Host connection would be an anomaly.
+	assert!(
+		!settings
+			.allowed_hosts
+			.permits(aidash_domain::egress::SERVICES_HOST, false)
+	);
+	let memory = Arc::new(MemoryScopes::new("scope-token".into(), settings));
 	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let origin = format!("http://{}", listener.local_addr().unwrap());
-	let audit = Arc::new(Audit::default());
-	let authority = Arc::new(FixtureAuthority {
-		upstream: upstream_url.clone(),
-		origin: origin.clone(),
-		audit: audit.clone(),
-	});
 	let scopes = Arc::new(ScopeServiceFixture {
-		scopes: Arc::new(MemoryScopes::new("scope-token".into(), settings)),
+		scopes: memory.clone(),
 		upstream: upstream_url,
-		origin: origin.clone(),
-		audit,
+		audit: Arc::new(Audit::default()),
 	});
 	let (stop, stopping) = watch::channel(false);
 	let gateway = tokio::spawn(serve_with_scopes(
 		listener,
-		authority,
-		Some(scopes),
-		ProxyLimits::default(),
+		scopes,
+		Default::default(),
 		stopping,
 	));
-	let client = reqwest::Client::builder()
-		.redirect(reqwest::redirect::Policy::none())
-		.build()
-		.unwrap();
-	let url = format!("{origin}/v2/services/images/photo?private=yes");
-	assert_eq!(
-		client
-			.get(&url)
-			.bearer_auth("wrong")
-			.send()
-			.await
+	let client = |credential: &str| {
+		proxy_builder(&origin, credential)
+			.redirect(reqwest::redirect::Policy::none())
+			.build()
 			.unwrap()
-			.status(),
-		StatusCode::FORBIDDEN
-	);
-	let response = client
-		.get(&url)
-		.bearer_auth("scope-token")
-		.send()
-		.await
-		.unwrap();
+	};
+	let url = service_url("images/photo?private=yes");
+	let wrong = client("wrong").get(&url).send().await.unwrap();
+	assert_eq!(wrong.status(), StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+	let response = client("scope-token").get(&url).send().await.unwrap();
 	assert_eq!(response.status(), StatusCode::OK);
 	assert_eq!(response.text().await.unwrap(), "ok");
-	let redirect = client
-		.get(format!("{origin}/v2/services/images/redirect"))
-		.bearer_auth("scope-token")
+	// A redirect inside the service stays on the reserved host.
+	let redirect = client("scope-token")
+		.get(service_url("images/redirect"))
 		.send()
 		.await
 		.unwrap();
 	assert_eq!(redirect.status(), StatusCode::FOUND);
-	assert_eq!(redirect.headers()["location"], "/v2/services/images/next");
+	assert_eq!(
+		redirect.headers()["location"],
+		"http://services.aidash.internal/images/next"
+	);
+	// A service the Scratch Space cannot use says which ones it can.
+	let refused = client("scope-token")
+		.get(service_url("elsewhere/photo"))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+	assert_eq!(refused.headers()["content-type"], "application/json");
+	let body: serde_json::Value = refused.json().await.unwrap();
+	assert_eq!(
+		body,
+		serde_json::json!({
+			"error": aidash_domain::egress::SERVICE_NOT_AVAILABLE,
+			"available_services": ["images"],
+		})
+	);
+	// None of it was a Host connection: it was not counted, which would have
+	// suspended the Scratch Space, and no connection record was written.
+	assert_eq!(memory.notifications(), 0);
+	assert!(memory.records().is_empty());
 	stop.send(true).unwrap();
 	gateway.await.unwrap().unwrap();
 	upstream_task.abort();
+}
+
+#[tokio::test]
+async fn a_connect_to_the_services_host_is_refused_as_not_plain_http() {
+	let (origin, memory, gateway, stop) = memory_gateway().await;
+	let host = aidash_domain::egress::SERVICES_HOST;
+	let (line, body) = raw_exchange(
+		&origin,
+		&format!(
+			"CONNECT {host}:443 HTTP/1.1\r\nhost: {host}:443\r\nproxy-authorization: {}\r\n\r\n",
+			basic("scope-token")
+		),
+	)
+	.await;
+	assert!(line.starts_with("HTTP/1.1 400"), "{line}");
+	assert_eq!(body, r#"{"error":"external_service_requires_http"}"#);
+	assert_eq!(memory.notifications(), 0);
+	assert!(memory.records().is_empty());
+	stop.send(true).unwrap();
+	gateway.await.unwrap();
+}
+
+#[tokio::test]
+async fn the_former_origin_form_routes_are_gone() {
+	let (origin, _memory, gateway, stop) = memory_gateway().await;
+	for path in [
+		"/v1/scope-token/images/photo",
+		"/v2/services/images/photo",
+		"/",
+	] {
+		let (line, body) = raw_exchange(
+			&origin,
+			&format!(
+				"GET {path} HTTP/1.1\r\nhost: gateway\r\nauthorization: Bearer scope-token\r\nconnection: close\r\n\r\n"
+			),
+		)
+		.await;
+		assert!(line.starts_with("HTTP/1.1 404"), "{path}: {line}");
+		assert_eq!(body, r#"{"error":"egress_route_not_found"}"#, "{path}");
+	}
+	stop.send(true).unwrap();
+	gateway.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_service_request_without_a_proxy_credential_is_asked_for_one() {
+	let (origin, memory, gateway, stop) = memory_gateway().await;
+	let host = aidash_domain::egress::SERVICES_HOST;
+	let url = service_url("images/photo");
+	// A missing credential, one the proxy cannot read, and one for the wrong
+	// header: the Bearer `authorization` of the former route is not accepted.
+	for headers in [
+		"".to_owned(),
+		"proxy-authorization: Basic !!!\r\n".to_owned(),
+		format!("proxy-authorization: Basic {}\r\n", {
+			use base64::Engine;
+			base64::engine::general_purpose::STANDARD.encode("no-colon")
+		}),
+		"authorization: Bearer scope-token\r\n".to_owned(),
+	] {
+		let (line, body) = raw_exchange(
+			&origin,
+			&format!("GET {url} HTTP/1.1\r\nhost: {host}\r\n{headers}connection: close\r\n\r\n"),
+		)
+		.await;
+		assert!(line.starts_with("HTTP/1.1 407"), "{headers}: {line}");
+		assert_eq!(body, r#"{"error":"proxy_auth_required"}"#, "{headers}");
+	}
+	assert_eq!(memory.notifications(), 0);
+	stop.send(true).unwrap();
+	gateway.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_service_says_why_and_which_services_are_available() {
+	let (origin, _memory, gateway, stop) = memory_gateway().await;
+	let (line, body) = raw_exchange(
+		&origin,
+		&format!(
+			"GET {} HTTP/1.1\r\nhost: {}\r\nproxy-authorization: {}\r\nconnection: close\r\n\r\n",
+			service_url("images/photo"),
+			aidash_domain::egress::SERVICES_HOST,
+			basic("scope-token"),
+		),
+	)
+	.await;
+	assert!(line.starts_with("HTTP/1.1 403"), "{line}");
+	let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+	assert_eq!(
+		body,
+		serde_json::json!({
+			"error": aidash_domain::egress::SERVICE_NOT_AVAILABLE,
+			"available_services": [],
+		})
+	);
+	stop.send(true).unwrap();
+	gateway.await.unwrap();
 }
 
 /// Commits every debit like the server meter, then refuses once a counter
@@ -1280,11 +1567,6 @@ impl Meter for BudgetMeter {
 		if self.limit == 0 {
 			return Err(aidash_application::Error::Refused(
 				"egress_budget_exhausted".into(),
-			));
-		}
-		if self.limit == 1 {
-			return Err(aidash_application::Error::Refused(
-				"egress_suspended".into(),
 			));
 		}
 		if used >= self.limit {
@@ -1427,7 +1709,6 @@ async fn gateway_admitting_after(
 	let authority = Arc::new(MeterAuthority {
 		inner: FixtureAuthority {
 			upstream: upstream_url,
-			origin: origin.clone(),
 			audit: audit.clone(),
 		},
 		limit,
@@ -1476,7 +1757,6 @@ async fn gateway_metered_by(
 	let authority = Arc::new(FixedMeter {
 		inner: FixtureAuthority {
 			upstream: upstream_url,
-			origin: origin.clone(),
 			audit: Arc::new(Audit::default()),
 		},
 		meter,
@@ -1511,9 +1791,7 @@ async fn drain(response: reqwest::Response) -> (usize, bool) {
 #[tokio::test]
 async fn a_large_download_is_debited_in_batches_and_totals_the_streamed_bytes() {
 	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
-	let response = reqwest::get(format!("{origin}/v1/operation-token/images/download/160"))
-		.await
-		.unwrap();
+	let response = service_get(&origin, "images/download/160").await.unwrap();
 	assert_eq!(response.status(), StatusCode::OK);
 	let (total, clean) = drain(response).await;
 	assert!(clean);
@@ -1535,7 +1813,7 @@ async fn a_request_records_how_long_its_admission_took() {
 	let admission = Duration::from_millis(50);
 	let (origin, audit, tasks, stop) = gateway_admitting_after(u64::MAX, false, admission).await;
 	for path in ["download/1", "sized/1"] {
-		let response = reqwest::get(format!("{origin}/v1/operation-token/images/{path}"))
+		let response = service_get(&origin, &format!("images/{path}"))
 			.await
 			.unwrap();
 		drain(response).await;
@@ -1559,9 +1837,7 @@ async fn a_request_records_how_long_its_admission_took() {
 #[tokio::test]
 async fn a_download_with_a_content_length_is_recorded_as_complete() {
 	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
-	let response = reqwest::get(format!("{origin}/v1/operation-token/images/sized/40"))
-		.await
-		.unwrap();
+	let response = service_get(&origin, "images/sized/40").await.unwrap();
 	assert_eq!(response.content_length(), Some(40 * CHUNK as u64));
 	let (total, clean) = drain(response).await;
 	assert!(clean);
@@ -1578,9 +1854,7 @@ async fn a_download_with_a_content_length_is_recorded_as_complete() {
 async fn a_download_the_client_abandons_is_recorded_as_interrupted() {
 	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
 	// Far more than the socket buffers hold, so the gateway is still writing.
-	let mut response = reqwest::get(format!("{origin}/v1/operation-token/images/sized/1600"))
-		.await
-		.unwrap();
+	let mut response = service_get(&origin, "images/sized/1600").await.unwrap();
 	response.chunk().await.unwrap().unwrap();
 	drop(response);
 	tokio::time::timeout(Duration::from_secs(5), audit.finished.notified())
@@ -1596,9 +1870,7 @@ async fn a_download_the_client_abandons_is_recorded_as_interrupted() {
 #[tokio::test]
 async fn an_interrupted_download_still_debits_every_streamed_byte() {
 	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
-	let response = reqwest::get(format!("{origin}/v1/operation-token/images/broken"))
-		.await
-		.unwrap();
+	let response = service_get(&origin, "images/broken").await.unwrap();
 	let (total, clean) = drain(response).await;
 	assert!(!clean);
 	assert_eq!(total, 40 * CHUNK);
@@ -1617,9 +1889,7 @@ async fn an_interrupted_download_still_debits_every_streamed_byte() {
 async fn an_exhausted_budget_stops_a_download_after_at_most_one_batch_over() {
 	let limit = 2 * BATCH_BYTES + 1;
 	let (origin, audit, tasks, stop) = metered_gateway(limit, false).await;
-	let response = reqwest::get(format!("{origin}/v1/operation-token/images/download/160"))
-		.await
-		.unwrap();
+	let response = service_get(&origin, "images/download/160").await.unwrap();
 	let (total, clean) = drain(response).await;
 	assert!(!clean, "the refused debit ends the body early");
 	tokio::time::timeout(Duration::from_secs(5), audit.finished.notified())
@@ -1644,8 +1914,8 @@ async fn an_exhausted_upload_budget_is_reported_as_the_limit_not_the_upstream() 
 	let upload = futures_util::stream::iter(std::iter::once(Ok::<_, std::io::Error>(Bytes::from(
 		vec![1; BATCH_BYTES as usize],
 	))));
-	let response = reqwest::Client::new()
-		.post(format!("{origin}/v1/operation-token/images/upload"))
+	let response = proxy_client(&origin)
+		.post(service_url("images/upload"))
 		.body(reqwest::Body::wrap_stream(upload))
 		.send()
 		.await
@@ -1666,16 +1936,13 @@ async fn an_exhausted_upload_budget_is_reported_as_the_limit_not_the_upstream() 
 
 #[tokio::test]
 async fn scoped_refusals_are_reported_on_upload() {
-	for (limit, status, code) in [
-		(0, StatusCode::TOO_MANY_REQUESTS, "egress_budget_exhausted"),
-		(1, StatusCode::FORBIDDEN, "egress_suspended"),
-	] {
+	for (limit, status, code) in [(0, StatusCode::TOO_MANY_REQUESTS, "egress_budget_exhausted")] {
 		let (origin, audit, tasks, stop) = metered_gateway(limit, false).await;
 		let upload = futures_util::stream::iter(
 			(0..32).map(|_| Ok::<_, std::io::Error>(Bytes::from(vec![1; CHUNK]))),
 		);
-		let response = reqwest::Client::new()
-			.post(format!("{origin}/v1/operation-token/images/upload"))
+		let response = proxy_client(&origin)
+			.post(service_url("images/upload"))
 			.body(reqwest::Body::wrap_stream(upload))
 			.send()
 			.await
@@ -1696,9 +1963,7 @@ async fn scoped_refusals_are_reported_on_upload() {
 #[tokio::test]
 async fn an_expired_operation_is_reported_as_expired_not_as_an_exhausted_budget() {
 	let (origin, audit, tasks, stop) = metered_gateway(u64::MAX, true).await;
-	let response = reqwest::get(format!("{origin}/v1/operation-token/images/download/1"))
-		.await
-		.unwrap();
+	let response = service_get(&origin, "images/download/1").await.unwrap();
 	let (_, clean) = drain(response).await;
 	assert!(!clean);
 	tokio::time::timeout(Duration::from_secs(5), audit.finished.notified())
@@ -1710,8 +1975,8 @@ async fn an_expired_operation_is_reported_as_expired_not_as_an_exhausted_budget(
 	let upload = futures_util::stream::iter(std::iter::once(Ok::<_, std::io::Error>(Bytes::from(
 		vec![1; CHUNK],
 	))));
-	let response = reqwest::Client::new()
-		.post(format!("{origin}/v1/operation-token/images/upload"))
+	let response = proxy_client(&origin)
+		.post(service_url("images/upload"))
 		.body(reqwest::Body::wrap_stream(upload))
 		.send()
 		.await
@@ -1731,17 +1996,6 @@ async fn an_expired_operation_is_reported_as_expired_not_as_an_exhausted_budget(
 	shutdown(tasks, stop).await;
 }
 
-#[test]
-fn a_rewritten_package_index_never_forwards_the_clients_accept_encoding() {
-	// npm and uv always send Accept-Encoding. Forwarding it beside the gateway's
-	// `identity` made registry.npmjs.org answer with gzip, which the JSON
-	// rewrite cannot read (#679).
-	assert!(!request_header_forwarded("accept-encoding", &[], true));
-	assert!(request_header_forwarded("accept-encoding", &[], false));
-	assert!(request_header_forwarded("accept", &[], true));
-	assert!(!request_header_forwarded("cookie", &[], false));
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_stalled_client_write_times_out() {
 	use tokio::io::AsyncWriteExt;
@@ -1758,15 +2012,17 @@ async fn a_stalled_client_write_times_out() {
 
 /// Sends a whole request before reading anything, as a client without a
 /// concurrent reader does, so a reset cannot be mistaken for a slow answer.
-async fn upload_then_read(origin: &str, path: &str, chunks: usize) -> std::io::Result<String> {
+async fn upload_then_read(
+	origin: &str,
+	credential: &str,
+	path: &str,
+	chunks: usize,
+) -> std::io::Result<String> {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 	let mut socket = tokio::net::TcpStream::connect(origin.trim_start_matches("http://")).await?;
 	let length = chunks * CHUNK;
 	socket
-		.write_all(
-			format!("POST {path} HTTP/1.1\r\nhost: gateway\r\ncontent-length: {length}\r\n\r\n")
-				.as_bytes(),
-		)
+		.write_all(request_head("POST", credential, path, Some(length)).as_bytes())
 		.await?;
 	for _ in 0..chunks {
 		socket.write_all(&[1; CHUNK]).await?;
@@ -1781,7 +2037,7 @@ async fn a_refusal_during_an_upload_reaches_a_client_that_sends_everything_first
 	let (origin, audit, tasks, stop) = metered_gateway(BATCH_BYTES, false).await;
 	let answer = tokio::time::timeout(
 		Duration::from_secs(15),
-		upload_then_read(&origin, "/v1/operation-token/images/upload", 64),
+		upload_then_read(&origin, "operation-token", "images/upload", 64),
 	)
 	.await
 	.unwrap()
@@ -1801,34 +2057,13 @@ async fn a_refusal_at_admission_reaches_a_client_that_sends_everything_first() {
 	let (origin, _audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
 	let answer = tokio::time::timeout(
 		Duration::from_secs(15),
-		upload_then_read(&origin, "/v1/wrong-token/images/upload", 64),
+		upload_then_read(&origin, "wrong-token", "images/upload", 64),
 	)
 	.await
 	.unwrap()
 	.unwrap();
 	assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
 	assert!(answer.contains("egress_forbidden"), "{answer}");
-	shutdown(tasks, stop).await;
-}
-
-#[tokio::test]
-async fn a_refusal_for_full_slots_reaches_a_client_that_sends_everything_first() {
-	let (origin, _audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
-	let address = origin.trim_start_matches("http://").to_owned();
-	let mut held = Vec::new();
-	for _ in 0..CONNECTION_SLOTS {
-		held.push(tokio::net::TcpStream::connect(&address).await.unwrap());
-	}
-	let answer = tokio::time::timeout(
-		Duration::from_secs(15),
-		upload_then_read(&origin, "/v1/operation-token/images/upload", 64),
-	)
-	.await
-	.unwrap()
-	.unwrap();
-	assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
-	assert!(answer.contains(CONNECTION_LIMIT), "{answer}");
-	drop(held);
 	shutdown(tasks, stop).await;
 }
 
@@ -1883,7 +2118,7 @@ async fn an_upgraded_connection_keeps_reading_after_closing_its_sending_side() {
 	});
 	let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
 	client
-		.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nhost: example.com:443\r\n\r\n")
+		.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nhost: example.com:443\r\ncontent-length: 5\r\n\r\n")
 		.await
 		.unwrap();
 	let mut answer = Vec::new();
@@ -1905,7 +2140,7 @@ async fn an_upload_past_the_discard_limit_is_cut_off_and_counted() {
 	let chunks = 4 * LINGER_BYTES as usize / CHUNK;
 	let cut_off = tokio::time::timeout(
 		Duration::from_secs(15),
-		upload_then_read(&origin, "/v1/wrong-token/images/upload", chunks),
+		upload_then_read(&origin, "wrong-token", "images/upload", chunks),
 	)
 	.await
 	.unwrap();
@@ -1919,43 +2154,59 @@ async fn an_upload_past_the_discard_limit_is_cut_off_and_counted() {
 
 /// A refused client that keeps its connection open holds a slot until the time
 /// limit and no longer.
+/// Once the gateway has read the full upload, a client that holds its socket
+/// open must not make the discard timer count an upload cut off by that timer.
 #[tokio::test]
-async fn lingering_connections_give_their_slots_back_at_the_time_limit() {
+async fn a_received_upload_held_open_is_not_counted_at_the_time_limit() {
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
-	let (origin, _audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
-	let address = origin.trim_start_matches("http://").to_owned();
-	let started = Instant::now();
-	let mut held = Vec::new();
-	for _ in 0..CONNECTION_SLOTS {
-		let mut socket = tokio::net::TcpStream::connect(&address).await.unwrap();
-		socket
-			.write_all(
-				b"POST /v1/wrong-token/images/upload HTTP/1.1\r\nhost: gateway\r\ncontent-length: 1048576\r\n\r\n",
-			)
+	let observed = Observed::start();
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let address = listener.local_addr().unwrap();
+	let gateway = tokio::spawn(async move {
+		let (socket, _) = listener.accept().await.unwrap();
+		let unread = UnreadBody::default();
+		let noting = unread.clone();
+		let service = service_fn(move |request: Request<hyper::body::Incoming>| {
+			noting.note(&request);
+			async move {
+				drop(request);
+				Ok::<_, Infallible>(
+					Response::builder()
+						.status(403)
+						.header(hyper::header::CONNECTION, "close")
+						.body(Full::new(Bytes::new()))
+						.unwrap(),
+				)
+			}
+		});
+		hyper::server::conn::http1::Builder::new()
+			.serve_connection(TokioIo::new(LingeringClose::new(socket, unread)), service)
 			.await
 			.unwrap();
-		let mut status = [0; 12];
-		socket.read_exact(&mut status).await.unwrap();
-		assert_eq!(&status, b"HTTP/1.1 403");
-		held.push(socket);
-	}
-	tokio::time::timeout(Duration::from_secs(15), async {
-		loop {
-			let response = reqwest::get(format!("{origin}/v1/wrong-token/images/download/1"))
-				.await
-				.unwrap();
-			if response.status() == StatusCode::FORBIDDEN {
-				return;
-			}
-			assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-			tokio::time::sleep(Duration::from_millis(100)).await;
-		}
-	})
-	.await
-	.unwrap();
-	assert!(started.elapsed() >= LINGER_TIME);
-	drop(held);
-	shutdown(tasks, stop).await;
+	});
+	let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+	client
+		.write_all(b"POST /upload HTTP/1.1\r\nhost: gateway\r\ncontent-length: 1024\r\n\r\n")
+		.await
+		.unwrap();
+	let mut status = [0; 12];
+	client.read_exact(&mut status).await.unwrap();
+	assert_eq!(&status, b"HTTP/1.1 403");
+	client.write_all(&[1; 1024]).await.unwrap();
+	let mut answer = Vec::new();
+	tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut answer))
+		.await
+		.unwrap()
+		.unwrap();
+	tokio::time::timeout(LINGER_TIME + Duration::from_secs(10), gateway)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(
+		observed.count(r#"aidash_egress_linger_limit_total{limit="time"}"#),
+		0
+	);
+	drop(client);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1964,7 +2215,14 @@ async fn a_client_still_sending_at_the_time_limit_is_counted() {
 	let observed = Observed::start();
 	let (socket, mut client) = tokio::io::duplex(1024);
 	let closing = tokio::spawn(async move {
-		let unread = UnreadBody(Arc::new(true.into()));
+		let unread = UnreadBody::default();
+		unread.0.store(true, Ordering::Relaxed);
+		unread
+			.1
+			.lock()
+			.unwrap()
+			.read(b"POST / HTTP/1.1\r\ncontent-length: 100\r\n\r\n");
+		unread.1.lock().unwrap().note(Some(100), true);
 		LingeringClose::new(socket, unread).shutdown().await
 	});
 	client.write_all(b"unread").await.unwrap();
@@ -2064,11 +2322,9 @@ async fn gateway_with(
 async fn an_unexpected_admission_failure_is_logged_and_counted_without_the_request_contents() {
 	let observed = Observed::start();
 	let (origin, gateway, stop) = gateway_with(Arc::new(UnavailableAuthority)).await;
-	let response = reqwest::get(format!(
-		"{origin}/v1/operation-token/images/private-path?q=private-query"
-	))
-	.await
-	.unwrap();
+	let response = service_get(&origin, "images/private-path?q=private-query")
+		.await
+		.unwrap();
 	assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 	assert_eq!(
 		response.text().await.unwrap(),
@@ -2094,7 +2350,7 @@ async fn an_unexpected_admission_failure_is_logged_and_counted_without_the_reque
 async fn an_expected_refusal_is_counted_by_reason_and_not_logged_as_an_error() {
 	let observed = Observed::start();
 	let (origin, _audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
-	let response = reqwest::get(format!("{origin}/v1/wrong-token/images/download/1"))
+	let response = service_get_as(&origin, "wrong-token", "images/download/1")
 		.await
 		.unwrap();
 	assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -2106,26 +2362,24 @@ async fn an_expected_refusal_is_counted_by_reason_and_not_logged_as_an_error() {
 	shutdown(tasks, stop).await;
 }
 
-struct InactiveAuthority;
+struct ExhaustedAuthority;
 #[async_trait]
-impl Authority for InactiveAuthority {
+impl Authority for ExhaustedAuthority {
 	async fn admit(&self, _: &str, _: &str, _: &str, _: &str, _: &str) -> Result<Admission> {
-		Err(aidash_application::Error::Conflict(
-			aidash_domain::egress::OPERATION_INACTIVE.into(),
+		Err(aidash_application::Error::Refused(
+			"egress_budget_exhausted".into(),
 		))
 	}
 }
 
 #[tokio::test]
-async fn an_inactive_operation_is_refused_and_counted_by_its_own_reason() {
+async fn an_exhausted_scope_is_refused_and_counted_by_its_own_reason() {
 	let observed = Observed::start();
-	let (origin, gateway, stop) = gateway_with(Arc::new(InactiveAuthority)).await;
-	let response = reqwest::get(format!("{origin}/v1/operation-token/images/private-path"))
-		.await
-		.unwrap();
-	assert_eq!(response.status(), StatusCode::FORBIDDEN);
+	let (origin, gateway, stop) = gateway_with(Arc::new(ExhaustedAuthority)).await;
+	let response = service_get(&origin, "images/private-path").await.unwrap();
+	assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
 	assert_eq!(
-		observed.count(r#"aidash_egress_refused_total{reason="operation_inactive"}"#),
+		observed.count(r#"aidash_egress_refused_total{reason="egress_budget_exhausted"}"#),
 		1
 	);
 	shutdown(vec![gateway], stop).await;
@@ -2140,14 +2394,11 @@ async fn an_unreachable_upstream_is_logged_with_its_cause_and_without_the_url() 
 	drop(unused);
 	let authority = FixtureAuthority {
 		upstream,
-		origin: "http://gateway.invalid".into(),
 		audit: Arc::new(Audit::default()),
 	};
 	let audit = authority.audit.clone();
 	let (origin, gateway, stop) = gateway_with(Arc::new(authority)).await;
-	let response = reqwest::get(format!("{origin}/v1/operation-token/images/private-path"))
-		.await
-		.unwrap();
+	let response = service_get(&origin, "images/private-path").await.unwrap();
 	assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
 	assert_eq!(
 		*audit.finished_records.lock().unwrap(),
@@ -2160,62 +2411,6 @@ async fn an_unreachable_upstream_is_logged_with_its_cause_and_without_the_url() 
 		assert!(!logs.contains(private), "{private} in {logs}");
 	}
 	shutdown(vec![gateway], stop).await;
-}
-
-#[tokio::test]
-async fn full_connection_slots_answer_with_a_named_503_and_then_drop() {
-	use tokio::io::{AsyncReadExt, AsyncWriteExt};
-	let observed = Observed::start();
-	let (origin, _audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
-	let address = origin.trim_start_matches("http://").to_owned();
-	let mut held = Vec::new();
-	for _ in 0..CONNECTION_SLOTS {
-		held.push(tokio::net::TcpStream::connect(&address).await.unwrap());
-	}
-
-	let mut refused = tokio::net::TcpStream::connect(&address).await.unwrap();
-	refused
-		.write_all(b"GET /v1/operation-token/images/download/1 HTTP/1.1\r\nhost: gateway\r\n\r\n")
-		.await
-		.unwrap();
-	let mut answer = Vec::new();
-	tokio::time::timeout(Duration::from_secs(5), refused.read_to_end(&mut answer))
-		.await
-		.unwrap()
-		.unwrap();
-	let answer = String::from_utf8_lossy(&answer);
-	assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
-	assert!(answer.contains(CONNECTION_LIMIT), "{answer}");
-
-	// Silent clients occupy every refusal, so the next connection is dropped.
-	for _ in 0..REFUSAL_SLOTS {
-		held.push(tokio::net::TcpStream::connect(&address).await.unwrap());
-	}
-	let mut dropped = tokio::net::TcpStream::connect(&address).await.unwrap();
-	let mut nothing = Vec::new();
-	let _ = tokio::time::timeout(Duration::from_secs(1), dropped.read_to_end(&mut nothing))
-		.await
-		.expect("the connection is closed before the refusal window ends");
-	assert!(nothing.is_empty());
-
-	assert_eq!(
-		observed.count(r#"aidash_egress_connections_refused_total{outcome="answered"}"#),
-		1 + REFUSAL_SLOTS as u64
-	);
-	assert_eq!(
-		observed.count(r#"aidash_egress_connections_refused_total{outcome="dropped"}"#),
-		1
-	);
-	assert_eq!(
-		observed
-			.logs()
-			.matches("Egress connection slots are full")
-			.count(),
-		1,
-		"the log is thinned"
-	);
-	drop(held);
-	shutdown(tasks, stop).await;
 }
 
 /// Fails the given number of calls of each kind, then succeeds.
@@ -2284,6 +2479,20 @@ impl Meter for SlowDebit {
 	async fn finish(&self, status: u16, times: RequestTimes, error: Option<&str>) -> Result<()> {
 		self.0.finish(status, times, error).await
 	}
+}
+
+#[tokio::test]
+async fn failure_response_and_record_share_the_client_status() {
+	let meter = FlakyMeter::failing(0, 0);
+	let mut completion = completion(meter.clone(), None);
+	let response = completion
+		.fail(StatusCode::FORBIDDEN, "operation_expired", "egress_expired")
+		.await;
+	assert_eq!(response.status(), StatusCode::FORBIDDEN);
+	assert_eq!(
+		*meter.audit.finished_records.lock().unwrap(),
+		vec![(403, Some("operation_expired".into()))]
+	);
 }
 
 fn assert_final_debit_timed(audit: &Audit) {
@@ -2459,6 +2668,196 @@ async fn a_refused_final_debit_is_recorded_and_not_retried() {
 	);
 }
 
+// Every refusal the gateway makes after it has opened an audit record must
+// record the status the client received (#729). These drive `forward`, so the
+// response and the record are compared as the client and the store see them.
+
+/// Admits `operation-token` for `service` against `base`, after `shape` has
+/// changed the admission.
+struct ShapedAuthority {
+	audit: Arc<Audit>,
+	service: &'static str,
+	base: String,
+	methods: Vec<String>,
+	shape: Box<dyn Fn(&mut Admission) + Send + Sync>,
+}
+#[async_trait]
+impl Authority for ShapedAuthority {
+	async fn admit(
+		&self,
+		token: &str,
+		service: &str,
+		_: &str,
+		_: &str,
+		_: &str,
+	) -> Result<Admission> {
+		if token != "operation-token" || service != self.service {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let mut admission = Admission {
+			destination: Destination::Permitted,
+			request: Uuid::new_v4(),
+			service: service.into(),
+			definition: ExternalService {
+				base_url: self.base.clone(),
+				methods: self.methods.clone(),
+				secret: None,
+				authentication: Default::default(),
+				limits: None,
+			},
+			expires_at: chrono::Utc::now() + chrono::Duration::seconds(30),
+			credential: None,
+			route: None,
+			meter: self.audit.clone(),
+		};
+		(self.shape)(&mut admission);
+		Ok(admission)
+	}
+}
+
+/// Sends a request head as written and returns the raw status line and the body.
+async fn raw_exchange(origin: &str, head: &str) -> (String, String) {
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+	let mut socket = tokio::net::TcpStream::connect(origin.trim_start_matches("http://"))
+		.await
+		.unwrap();
+	socket.write_all(head.as_bytes()).await.unwrap();
+	let mut raw = Vec::new();
+	socket.read_to_end(&mut raw).await.unwrap();
+	let text = String::from_utf8_lossy(&raw).into_owned();
+	let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+	(head.lines().next().unwrap().to_owned(), body.to_owned())
+}
+
+/// Sends `GET <service path>` through the proxy as the Sandbox does and returns
+/// the raw status line and the body.
+async fn raw_get(origin: &str, path: &str) -> (String, String) {
+	raw_exchange(
+		origin,
+		&format!(
+			"GET {} HTTP/1.1\r\nhost: {}\r\nproxy-authorization: {}\r\nconnection: close\r\n\r\n",
+			service_url(path),
+			aidash_domain::egress::SERVICES_HOST,
+			basic(CREDENTIAL),
+		),
+	)
+	.await
+}
+
+#[tokio::test]
+async fn every_refusal_after_the_record_opens_records_the_status_the_client_received() {
+	let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let base = format!("http://{}/", upstream.local_addr().unwrap());
+	let upstream_task = tokio::spawn(async move {
+		axum::serve(
+			upstream,
+			Router::new().route(
+				"/redirect",
+				any(|| async {
+					Response::builder()
+						.status(302)
+						.header("location", "http://other.example/elsewhere")
+						.body(AxumBody::empty())
+						.unwrap()
+				}),
+			),
+		)
+		.await
+		.unwrap();
+	});
+	type Shape = fn(&mut Admission);
+	let closed = "http://127.0.0.1:1/";
+	let cases: Vec<(&str, String, String, Shape, StatusCode, &str, &str)> = vec![
+		(
+			"images",
+			"download/1".into(),
+			base.clone(),
+			|a| a.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1),
+			StatusCode::FORBIDDEN,
+			"operation_expired",
+			"egress_expired",
+		),
+		(
+			"images",
+			"download/1".into(),
+			base.clone(),
+			|a| a.destination = Destination::Forbidden,
+			StatusCode::FORBIDDEN,
+			"destination_forbidden",
+			"egress_forbidden",
+		),
+		(
+			"images",
+			"download/1".into(),
+			base.clone(),
+			|a| {
+				a.definition.authentication = aidash_domain::egress::Authentication::Header {
+					name: "x-api-key".into(),
+				};
+				a.credential = Some("bad\nvalue".into());
+			},
+			StatusCode::FAILED_DEPENDENCY,
+			"secret_unavailable",
+			"secret_unavailable",
+		),
+		(
+			"images",
+			"http://other.example/x".into(),
+			base.clone(),
+			|_| {},
+			StatusCode::BAD_REQUEST,
+			"invalid_path",
+			"invalid_egress_path",
+		),
+		(
+			"images",
+			"redirect".into(),
+			base.clone(),
+			|_| {},
+			StatusCode::BAD_GATEWAY,
+			"redirect_refused",
+			"egress_redirect_refused",
+		),
+		(
+			"images",
+			"download/1".into(),
+			closed.into(),
+			|_| {},
+			StatusCode::BAD_GATEWAY,
+			"upstream_unavailable",
+			"EGRESS_UNAVAILABLE",
+		),
+	];
+	for (service, path, base, shape, status, error, message) in cases {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let origin = format!("http://{}", listener.local_addr().unwrap());
+		let audit = Arc::new(Audit::default());
+		let authority = Arc::new(ShapedAuthority {
+			audit: audit.clone(),
+			service,
+			base,
+			methods: vec!["GET".into(), "POST".into()],
+			shape: Box::new(shape),
+		});
+		let (stop, receiver) = watch::channel(false);
+		let gateway =
+			tokio::spawn(async move { serve(listener, authority, receiver).await.unwrap() });
+		let (line, body) = raw_get(&origin, &format!("{service}/{path}")).await;
+		assert!(
+			line.starts_with(&format!("HTTP/1.1 {}", status.as_u16())),
+			"{error}: {line}"
+		);
+		assert_eq!(body, format!(r#"{{"error":"{message}"}}"#), "{error}");
+		assert_eq!(
+			*audit.finished_records.lock().unwrap(),
+			vec![(status.as_u16(), Some(error.into()))],
+			"{error}"
+		);
+		shutdown(vec![gateway], stop).await;
+	}
+	upstream_task.abort();
+}
+
 /// Keeps its record from being written for `STALL`, then writes it.
 struct StalledRecord(Audit);
 const STALL: Duration = Duration::from_secs(3);
@@ -2509,9 +2908,7 @@ async fn a_record_stalled_in_the_store_still_arrives_after_the_client_disconnect
 async fn a_client_that_leaves_while_its_record_is_written_does_not_lose_the_record() {
 	let meter = Arc::new(StalledRecord(Audit::default()));
 	let (origin, tasks, stop) = gateway_metered_by(meter.clone()).await;
-	let response = reqwest::get(format!("{origin}/v1/operation-token/images/download/1"))
-		.await
-		.unwrap();
+	let response = service_get(&origin, "images/download/1").await.unwrap();
 	let mut body = response.bytes_stream();
 	let mut total = 0;
 	while total < CHUNK {
@@ -2626,9 +3023,7 @@ async fn a_download_survives_a_final_debit_that_the_store_drops() {
 	// Fewer bytes than a batch, so the only debit is the last one.
 	let meter = FlakyMeter::failing(1, 0);
 	let (origin, tasks, stop) = gateway_metered_by(meter.clone()).await;
-	let response = reqwest::get(format!("{origin}/v1/operation-token/images/download/4"))
-		.await
-		.unwrap();
+	let response = service_get(&origin, "images/download/4").await.unwrap();
 	assert_eq!(response.status(), StatusCode::OK);
 	let (total, clean) = drain(response).await;
 	assert_eq!(total, 4 * CHUNK);
@@ -2662,9 +3057,7 @@ async fn a_short_path_does_not_garble_the_logged_cause() {
 	let (origin, gateway, stop) = gateway_with(Arc::new(UnavailableAuthority)).await;
 	// An empty path, and one a sandbox picked to match as many letters as it can.
 	for path in ["images", "images/a"] {
-		let response = reqwest::get(format!("{origin}/v1/operation-token/{path}"))
-			.await
-			.unwrap();
+		let response = service_get(&origin, path).await.unwrap();
 		assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 	}
 	let logs = observed.logs();
@@ -2677,130 +3070,4 @@ async fn a_short_path_does_not_garble_the_logged_cause() {
 	assert!(logs.contains("admitting [token] for a"), "{logs}");
 	assert!(!logs.contains("operation-token"), "{logs}");
 	shutdown(vec![gateway], stop).await;
-}
-
-/// A client that needs longer than the window for answering to send its upload.
-#[tokio::test]
-async fn a_slow_upload_still_reads_the_refusal_for_full_slots() {
-	use tokio::io::{AsyncReadExt, AsyncWriteExt};
-	let observed = Observed::start();
-	let (origin, _audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
-	let address = origin.trim_start_matches("http://").to_owned();
-	let mut held = Vec::new();
-	for _ in 0..CONNECTION_SLOTS {
-		held.push(tokio::net::TcpStream::connect(&address).await.unwrap());
-	}
-	let mut socket = tokio::net::TcpStream::connect(&address).await.unwrap();
-	socket
-		.write_all(
-			b"POST /v1/operation-token/images/upload HTTP/1.1\r\nhost: gateway\r\ncontent-length: 1048576\r\n\r\n",
-		)
-		.await
-		.unwrap();
-	let started = Instant::now();
-	for _ in 0..6 {
-		tokio::time::sleep(REFUSAL_WINDOW / 4).await;
-		socket.write_all(&[1; CHUNK]).await.unwrap();
-	}
-	assert!(started.elapsed() > REFUSAL_WINDOW);
-	let mut answer = Vec::new();
-	tokio::time::timeout(Duration::from_secs(15), socket.read_to_end(&mut answer))
-		.await
-		.unwrap()
-		.unwrap();
-	let answer = String::from_utf8_lossy(&answer);
-	assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
-	assert!(answer.contains(CONNECTION_LIMIT), "{answer}");
-	// The gateway closes its side with the answer and then discards what is
-	// left. The client is still open when that runs out of time, and that is counted.
-	tokio::time::sleep((LINGER_TIME + Duration::from_secs(1)).saturating_sub(started.elapsed()))
-		.await;
-	assert_eq!(
-		observed.count(r#"aidash_egress_linger_limit_total{limit="time"}"#),
-		1
-	);
-	// The refusal slot is back.
-	let mut next = tokio::net::TcpStream::connect(&address).await.unwrap();
-	next.write_all(b"GET /v1/operation-token/images/download/1 HTTP/1.1\r\nhost: gateway\r\n\r\n")
-		.await
-		.unwrap();
-	let mut answer = Vec::new();
-	tokio::time::timeout(Duration::from_secs(5), next.read_to_end(&mut answer))
-		.await
-		.unwrap()
-		.unwrap();
-	assert!(String::from_utf8_lossy(&answer).contains(CONNECTION_LIMIT));
-	assert_eq!(
-		observed.count(r#"aidash_egress_connections_refused_total{outcome="answered"}"#),
-		2
-	);
-	assert_eq!(
-		observed.count(r#"aidash_egress_connections_refused_total{outcome="dropped"}"#),
-		0
-	);
-	drop(held);
-	shutdown(tasks, stop).await;
-}
-
-/// Every refusal slot is held by a client that has its answer and keeps its
-/// connection open: the next one is dropped, and all of them are back once the
-/// discard has run out of time (#726).
-#[tokio::test]
-async fn refusal_slots_are_held_for_the_discard_and_then_given_back() {
-	use tokio::io::{AsyncReadExt, AsyncWriteExt};
-	let observed = Observed::start();
-	let (origin, _audit, tasks, stop) = metered_gateway(u64::MAX, false).await;
-	let address = origin.trim_start_matches("http://").to_owned();
-	let mut held = Vec::new();
-	for _ in 0..CONNECTION_SLOTS {
-		held.push(tokio::net::TcpStream::connect(&address).await.unwrap());
-	}
-	let started = Instant::now();
-	for _ in 0..REFUSAL_SLOTS {
-		let mut socket = tokio::net::TcpStream::connect(&address).await.unwrap();
-		socket
-			.write_all(
-				b"POST /v1/operation-token/images/upload HTTP/1.1\r\nhost: gateway\r\ncontent-length: 1048576\r\n\r\n",
-			)
-			.await
-			.unwrap();
-		socket.write_all(&[1; 1024]).await.unwrap();
-		let mut status = [0; 12];
-		socket.read_exact(&mut status).await.unwrap();
-		assert_eq!(&status, b"HTTP/1.1 503");
-		// Bytes that arrive after the answer are the ones the gateway discards.
-		socket.write_all(&[1; 1024]).await.unwrap();
-		held.push(socket);
-	}
-	// Every refusal is lingering, so there is no slot to answer one more.
-	let mut dropped = tokio::net::TcpStream::connect(&address).await.unwrap();
-	let mut nothing = Vec::new();
-	tokio::time::timeout(Duration::from_secs(1), dropped.read_to_end(&mut nothing))
-		.await
-		.expect("the connection is closed unanswered")
-		.unwrap();
-	assert!(nothing.is_empty());
-	assert_eq!(
-		observed.count(r#"aidash_egress_connections_refused_total{outcome="dropped"}"#),
-		1
-	);
-	// The discard ends at its time limit whether or not the clients leave.
-	tokio::time::sleep((LINGER_TIME + Duration::from_secs(1)).saturating_sub(started.elapsed()))
-		.await;
-	assert_eq!(
-		observed.count(r#"aidash_egress_linger_limit_total{limit="time"}"#),
-		REFUSAL_SLOTS as u64
-	);
-	let mut next = tokio::net::TcpStream::connect(&address).await.unwrap();
-	next.write_all(b"GET /v1/operation-token/images/download/1 HTTP/1.1\r\nhost: gateway\r\n\r\n")
-		.await
-		.unwrap();
-	let mut answer = Vec::new();
-	tokio::time::timeout(Duration::from_secs(5), next.read_to_end(&mut answer))
-		.await
-		.unwrap()
-		.unwrap();
-	assert!(String::from_utf8_lossy(&answer).contains(CONNECTION_LIMIT));
-	drop(held);
-	shutdown(tasks, stop).await;
 }

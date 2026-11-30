@@ -133,7 +133,14 @@ fn media(part: &Value) -> Result<ContentPart, Failure> {
 	ContentPart::from_media(mime, bytes).map_err(|_| Failure::ClaimViolation)
 }
 
-/// The embedding adapter sends one image as a single inline media part.
+/// The longest Image Description an embedding request may carry with its
+/// image, in bytes: `MAX_IMAGE_DESCRIPTION_CHARS` characters of up to four
+/// bytes each.
+const MAX_EMBEDDING_TEXT_BYTES: usize =
+	aidash_domain::semantic::indexing::MAX_IMAGE_DESCRIPTION_CHARS * 4;
+
+/// The embedding adapter sends one image as a single inline media part,
+/// optionally after one text part holding its Image Description (#622).
 pub(crate) fn embedding_input(input: Option<&Value>) -> Result<(), Failure> {
 	let input = input.ok_or(Failure::ClaimViolation)?;
 	if input.is_string() {
@@ -150,13 +157,29 @@ pub(crate) fn embedding_input(input: Option<&Value>) -> Result<(), Failure> {
 	if document.len() != 1 {
 		return Err(Failure::ClaimViolation);
 	}
-	let [part] = document
+	let part = match document
 		.get("content")
 		.and_then(Value::as_array)
 		.map(Vec::as_slice)
 		.ok_or(Failure::ClaimViolation)?
-	else {
-		return Err(Failure::ClaimViolation);
+	{
+		[part] => part,
+		[text, part] => {
+			let text = text.as_object().ok_or(Failure::ClaimViolation)?;
+			let words = text
+				.get("text")
+				.and_then(Value::as_str)
+				.ok_or(Failure::ClaimViolation)?;
+			if text.len() != 2
+				|| text.get("type").and_then(Value::as_str) != Some("text")
+				|| words.trim().is_empty()
+				|| words.len() > MAX_EMBEDDING_TEXT_BYTES
+			{
+				return Err(Failure::ClaimViolation);
+			}
+			part
+		}
+		_ => return Err(Failure::ClaimViolation),
 	};
 	let fields = part.as_object().ok_or(Failure::ClaimViolation)?;
 	let image = fields
@@ -398,11 +421,24 @@ pub(crate) fn decision_input(
 		expected["only"] = json!(hosts);
 		expected["allow_fallbacks"] = json!(true);
 	}
+	// A strict zero data retention System One body also lists the routes
+	// it may use; the broker checks them against the ZDR catalog.
+	let mut provider = provider.cloned();
+	if !decisions
+		&& requirement == aidash_domain::data_protection::Requirement::Zdr
+		&& let Some(Value::Object(fields)) = provider.as_mut()
+		&& fields
+			.get("only")
+			.and_then(Value::as_array)
+			.is_some_and(|only| !only.is_empty() && only.iter().all(Value::is_string))
+	{
+		fields.remove("only");
+	}
 	let routed = (if decisions {
 		!hosts.is_empty()
 	} else {
 		hosts.is_empty()
-	}) && provider == Some(&expected);
+	}) && provider.as_ref() == Some(&expected);
 	if fields
 		.keys()
 		.any(|key| !matches!(key.as_str(), "model" | "state" | "questions" | "provider"))

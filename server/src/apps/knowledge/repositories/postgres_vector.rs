@@ -55,16 +55,12 @@ fn vector(values: &[f32]) -> Result<SimpleExpr> {
 		vec![Expr::value(value).into()],
 	))
 }
-/// A transient database failure is the vector outage a Run retries (#233). The
-/// use case cannot inspect an untyped port error, so type it here; a permanent
-/// one, such as an undefined table, stays a non-retried failure.
+/// Preserve temporary database failures so Runs wait without consuming attempts.
+/// Permanent failures remain non-retried failures.
 fn lookup_failure(error: Error) -> aidash_application::Error {
-	if error.is_transient_database() {
-		aidash_application::Error::RemoteSemantic(aidash_domain::semantic::Failure::Unavailable)
-	} else {
-		error.into()
-	}
+	error.into()
 }
+
 #[async_trait]
 impl EmbeddingProvider for Transport {
 	async fn embed(
@@ -148,7 +144,7 @@ impl VectorIndex for Transport {
 		let result: Result<()> = async {
 			provider(config)?;
 			let embedding = vector(values)?;
-			let workspace: Uuid = serde_json::from_value(payload["workspace_id"].clone())?;
+			let thread: Uuid = serde_json::from_value(payload["thread_id"].clone())?;
 			let tenant = payload["tenant"]
 				.as_str()
 				.ok_or_else(|| Error::Invalid("missing vector tenant".into()))?;
@@ -195,7 +191,7 @@ impl VectorIndex for Transport {
 					.columns([
 						Alias::new("id"),
 						Alias::new("collection"),
-						Alias::new("workspace_id"),
+						Alias::new("thread_id"),
 						Alias::new("tenant"),
 						Alias::new("embedding"),
 						Alias::new("payload"),
@@ -204,7 +200,7 @@ impl VectorIndex for Transport {
 						Query::select()
 							.expr(Expr::value(point))
 							.expr(Expr::value(collection))
-							.expr(Expr::value(workspace))
+							.expr(Expr::value(thread))
 							.expr(Expr::value(tenant))
 							.expr(embedding)
 							.expr(Expr::value(payload.clone()))
@@ -309,7 +305,7 @@ impl VectorIndex for Transport {
 			)
 			.from(Alias::new("semantic_vectors"))
 			.and_where(Expr::col(Alias::new("collection")).eq(collection))
-			.and_where(Expr::col(Alias::new("workspace_id")).eq(Expr::value(filter.workspace)))
+			.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(filter.thread)))
 			.and_where(Expr::col(Alias::new("tenant")).eq(filter.tenant))
 			.and_where(
 				Expr::col(Alias::new("id")).is_in(filter.allowed.iter().copied().map(Expr::value)),
@@ -365,5 +361,32 @@ impl VectorIndex for Transport {
 		.await
 		.map_err(lookup_failure)?;
 		Ok(count as usize == ids.iter().collect::<std::collections::BTreeSet<_>>().len())
+	}
+}
+
+#[cfg(test)]
+mod database_failure_tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn pool_timeout_reaches_database_unavailable_recovery() {
+		let driver = sqlx::postgres::PgPoolOptions::new()
+			.acquire_timeout(std::time::Duration::from_millis(100))
+			.connect_lazy("postgres://nobody@127.0.0.1:1/nothing")
+			.unwrap();
+		let pool = crate::database::native::Pool::from(driver);
+		let scope = aidash_application::tenancy::TenancyScope::Deployment(
+			aidash_application::tenancy::DeploymentScopeReason::SemanticMaintenance,
+		);
+		let failure = lookup_failure(pool.begin(&scope).await.err().unwrap());
+		assert!(matches!(
+			failure,
+			aidash_application::Error::TemporaryDatabase(_)
+		));
+		let native = Error::from(failure);
+		assert!(matches!(
+			crate::apps::execution::repositories::worker::classify_failure(&native),
+			aidash_application::recovery::ExecutionFailure::DatabaseUnavailable
+		));
 	}
 }

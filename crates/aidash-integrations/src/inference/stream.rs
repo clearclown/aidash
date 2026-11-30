@@ -4,7 +4,10 @@
 //! and validated by `parse_openai`, so a streamed and a non-streamed response
 //! with the same content are accepted or rejected identically. Only sanitized
 //! progress (text, and tool-call identity plus argument size) is offered while
-//! the stream is open; argument text and reasoning never leave the assembler.
+//! the stream is open; argument text and reasoning never leave the assembler
+//! before the completion is assembled. Reasoning is assembled into the same
+//! `reasoning_details` and plain reasoning fields a non-streamed message has,
+//! so `parse_openai` captures it identically (#942).
 use super::{parse_openai, provider_identity, safe_upstream_reason};
 use crate::{Error, Result};
 use aidash_application::ports::InferenceProgressSink;
@@ -69,6 +72,13 @@ pub(crate) struct StreamAssembler<'a> {
 	received: usize,
 	assembled: usize,
 	content: String,
+	/// Assembled `reasoning_details` entries in first-seen order. Fragments
+	/// sharing an `index` form one entry; see [`Self::reasoning_detail`].
+	reasoning_details: Vec<Value>,
+	/// Position in `reasoning_details` of each entry `index` seen so far.
+	reasoning_positions: BTreeMap<u64, usize>,
+	/// Plain reasoning text by the delta key it arrived under.
+	reasoning_text: BTreeMap<&'static str, String>,
 	annotations: Vec<Value>,
 	refusal: Option<String>,
 	calls: BTreeMap<u64, PartialCall>,
@@ -81,6 +91,7 @@ pub(crate) struct StreamAssembler<'a> {
 	/// unknown even if a later chunk repeats one of the alternatives.
 	ambiguous_identity: BTreeSet<&'static str>,
 	done: bool,
+	output_started: bool,
 }
 
 impl<'a> StreamAssembler<'a> {
@@ -97,6 +108,9 @@ impl<'a> StreamAssembler<'a> {
 			received: 0,
 			assembled: 0,
 			content: String::new(),
+			reasoning_details: Vec::new(),
+			reasoning_positions: BTreeMap::new(),
+			reasoning_text: BTreeMap::new(),
 			annotations: Vec::new(),
 			refusal: None,
 			calls: BTreeMap::new(),
@@ -106,6 +120,7 @@ impl<'a> StreamAssembler<'a> {
 			identity: ProviderIdentity::default(),
 			ambiguous_identity: BTreeSet::new(),
 			done: false,
+			output_started: false,
 		}
 	}
 
@@ -114,9 +129,8 @@ impl<'a> StreamAssembler<'a> {
 		self.done
 	}
 
-	/// Consume one network chunk. Returns whether it dispatched a nonempty
-	/// `data` event, the only liveness signal; comments, empty `data:` fields and
-	/// events still being received never count.
+	/// Consume one network chunk. Dispatched data is live in both phases;
+	/// comments are live until the first output.
 	pub(crate) fn push(&mut self, mut chunk: &[u8]) -> Result<bool> {
 		let stream_limit = self.limit.saturating_mul(STREAM_ENVELOPE_FACTOR);
 		if chunk.len() > stream_limit.saturating_sub(self.received) {
@@ -166,6 +180,15 @@ impl<'a> StreamAssembler<'a> {
 		};
 		let mut message = Map::new();
 		message.insert("content".into(), Value::String(self.content));
+		if !self.reasoning_details.is_empty() {
+			message.insert(
+				"reasoning_details".into(),
+				Value::Array(self.reasoning_details),
+			);
+		}
+		for (key, text) in self.reasoning_text {
+			message.insert(key.into(), Value::String(text));
+		}
 		if !self.annotations.is_empty() {
 			message.insert("annotations".into(), json!(self.annotations));
 		}
@@ -227,7 +250,7 @@ impl<'a> StreamAssembler<'a> {
 			return Ok(false);
 		}
 		if line[0] == b':' {
-			return Ok(false);
+			return Ok(!self.output_started);
 		}
 		let (name, value) = match line.iter().position(|byte| *byte == b':') {
 			Some(colon) => {
@@ -329,6 +352,18 @@ impl<'a> StreamAssembler<'a> {
 
 	fn choice(&mut self, choice: &Value) -> Result<()> {
 		let delta = &choice["delta"];
+		self.output_started |= ["content", "reasoning", "reasoning_content"]
+			.into_iter()
+			.any(|key| delta[key].as_str().is_some_and(|text| !text.is_empty()))
+			|| delta["reasoning_details"].as_array().is_some_and(|items| {
+				items.iter().any(|item| {
+					["text", "summary", "data"]
+						.into_iter()
+						.any(|key| item[key].as_str().is_some_and(|text| !text.is_empty()))
+				})
+			}) || delta["tool_calls"]
+			.as_array()
+			.is_some_and(|calls| !calls.is_empty());
 		if let Some(annotations) = delta.get("annotations").and_then(Value::as_array) {
 			let size = serde_json::to_vec(annotations)?.len();
 			if size > self.limit.saturating_sub(self.assembled) {
@@ -373,7 +408,25 @@ impl<'a> StreamAssembler<'a> {
 		let Some(delta) = choice.get("delta") else {
 			return Ok(());
 		};
-		// Reasoning fields are dropped; their arrival already counted as liveness.
+		// Reasoning is assembled for the completion, never offered as progress.
+		for key in ["reasoning", "reasoning_content"] {
+			if let Some(text) = delta
+				.get(key)
+				.and_then(Value::as_str)
+				.filter(|text| !text.is_empty())
+			{
+				self.grow(text.len())?;
+				self.reasoning_text.entry(key).or_default().push_str(text);
+			}
+		}
+		for detail in delta
+			.get("reasoning_details")
+			.and_then(Value::as_array)
+			.into_iter()
+			.flatten()
+		{
+			self.reasoning_detail(detail)?;
+		}
 		if let Some(text) = delta.get("content").and_then(Value::as_str) {
 			self.grow(text.len())?;
 			self.content.push_str(text);
@@ -417,6 +470,67 @@ impl<'a> StreamAssembler<'a> {
 			}
 		}
 		Ok(())
+	}
+
+	/// Add one streamed `reasoning_details` fragment. A fragment whose `index`
+	/// was seen before continues that entry: its `text`, `summary` and `data`
+	/// strings are appended, and its other non-null fields are set, such as a
+	/// signature that arrives last. Any other fragment is a new entry. This is
+	/// OpenRouter's documented rule that the sequence is built by concatenating
+	/// chunks in order, and it yields the entries a non-streamed body carries.
+	fn reasoning_detail(&mut self, fragment: &Value) -> Result<()> {
+		// An entry that is not an object cannot continue another one; it is
+		// kept as received, as a non-streamed body keeps it.
+		let Value::Object(fragment) = fragment else {
+			self.grow(serde_json::to_vec(fragment)?.len())?;
+			self.reasoning_details.push(fragment.clone());
+			return Ok(());
+		};
+		// A fragment continues an entry only with the same `index` and type;
+		// a reused index with another type starts a new entry.
+		let position = fragment
+			.get("index")
+			.and_then(Value::as_u64)
+			.and_then(|index| self.reasoning_positions.get(&index).copied())
+			.filter(|&position| {
+				fragment.get("type").is_none_or(|kind| {
+					self.reasoning_details[position]
+						.get("type")
+						.is_none_or(|seen| seen == kind)
+				})
+			});
+		let Some(position) = position else {
+			self.grow(serde_json::to_vec(fragment)?.len())?;
+			if let Some(index) = fragment.get("index").and_then(Value::as_u64) {
+				self.reasoning_positions
+					.insert(index, self.reasoning_details.len());
+			}
+			self.reasoning_details.push(Value::Object(fragment.clone()));
+			return Ok(());
+		};
+		let Value::Object(entry) = &mut self.reasoning_details[position] else {
+			unreachable!("indexed entries are objects");
+		};
+		let mut growth = 0_usize;
+		for (key, value) in fragment {
+			let current = entry.get(key);
+			let append = matches!(key.as_str(), "text" | "summary" | "data")
+				&& matches!(current, Some(Value::String(_)))
+				&& value.is_string();
+			if append {
+				let more = value.as_str().unwrap_or_default();
+				growth = growth.saturating_add(more.len());
+				if let Some(Value::String(current)) = entry.get_mut(key) {
+					current.push_str(more);
+				}
+			} else if !(value.is_null() && current.is_some()) {
+				growth = growth
+					.saturating_add(serde_json::to_vec(value)?.len())
+					.saturating_add(key.len());
+				entry.insert(key.clone(), value.clone());
+			}
+		}
+		self.grow(growth)
 	}
 
 	fn tool_call(&mut self, index: u64, fragment: &Value) -> Result<()> {

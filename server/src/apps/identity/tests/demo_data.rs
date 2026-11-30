@@ -202,6 +202,29 @@ async fn demo_data_loads_once_and_adds_only_what_is_missing(#[future] database: 
 		stdout(&first)
 	);
 	let loaded = rows(&f).await;
+	f.fixture(async |tx| {
+		for binding in AuthorizationCatalog::objects()
+			.all()
+			.all_with_db(tx)
+			.await?
+		{
+			let carries = matches!(
+				binding.entry_key.as_str(),
+				"aidash.compaction-decider"
+					| "research-assistant"
+					| "summarizer" | "support-triage"
+			);
+			assert_eq!(binding.carry_over, carries, "{}", binding.entry_key);
+			assert_eq!(
+				binding.scope,
+				if carries { "deployment" } else { "node" },
+				"{}",
+				binding.entry_key
+			);
+		}
+		Ok(())
+	})
+	.await;
 	assert_eq!(loaded.loads, 1);
 	assert_eq!(loaded.roots, 2);
 	assert_eq!(
@@ -240,7 +263,6 @@ async fn demo_data_loads_once_and_adds_only_what_is_missing(#[future] database: 
 	assert_eq!(
 		loaded.approved[acme],
 		[
-			"aidash.compaction-decider@1.0.0",
 			"demo-gpt-4o-mini@1.0.0",
 			"research-assistant@1.0.0",
 			"summarizer@1.0.0",
@@ -249,13 +271,9 @@ async fn demo_data_loads_once_and_adds_only_what_is_missing(#[future] database: 
 	);
 	assert_eq!(
 		loaded.approved[globex],
-		[
-			"aidash.compaction-decider@1.0.0",
-			"demo-gpt-4o-mini@1.0.0",
-			"support-triage@1.0.0"
-		]
+		["demo-gpt-4o-mini@1.0.0", "support-triage@1.0.0"]
 	);
-	assert_eq!(loaded.history, 8);
+	assert_eq!(loaded.history, 6);
 	// The Registry holds the entries, with the tool bound to this Deployment.
 	let registry = aidash_server::apps::registry::repositories::Registry::new(
 		f.pool().await,

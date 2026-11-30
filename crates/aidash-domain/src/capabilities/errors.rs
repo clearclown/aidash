@@ -16,6 +16,9 @@ pub struct CapabilityError {
 fn bounded(value: &str) -> String {
 	value.chars().take(2048).collect()
 }
+pub const BACKGROUND_LIMIT_PREFIX: &str =
+	"BACKGROUND_TIME_LIMIT_EXCEEDED: the Background time limit ceiling is ";
+
 const REVISION_PREFIX: &str = "AREA_REVISION_CHANGED: the working area is at revision ";
 /// Refusal text for a stale `expected_revision`; it carries the revision the
 /// model must send next so it can recover without guessing.
@@ -51,6 +54,28 @@ pub fn also_timed_out(message: &str, limit_seconds: u64) -> String {
 	)
 }
 impl CapabilityError {
+	/// A Pod timeout leaves its Scratch Space on disk for subsequent tools.
+	pub fn command_timed_out_in_pod(stop: &TimedOut) -> Self {
+		let longer = if stop.limit_seconds < stop.maximum_seconds {
+			format!("raise timeout_seconds (at most {}), ", stop.maximum_seconds)
+		} else {
+			String::new()
+		};
+		let pieces = if stop.python {
+			"shorter cells"
+		} else {
+			"shorter commands"
+		};
+		Self {
+			code: COMMAND_TIMED_OUT.into(),
+			message: format!(
+				"Stopped at its {} s time limit. The Scratch Space keeps what the command wrote. Running it again unchanged will stop the same way: {longer}split it into {pieces} or print progress.",
+				stop.limit_seconds,
+			),
+			retryable: false,
+			details: Some(json!({"limit_seconds": stop.limit_seconds, "revision": stop.revision})),
+		}
+	}
 	pub fn message(status: u16, message: &str) -> Self {
 		let code = leading_code(message).unwrap_or(match status {
 			400 | 413 | 415 | 422 => "INVALID_INPUT",
@@ -66,7 +91,14 @@ impl CapabilityError {
 			message: bounded(message),
 			retryable: matches!(status, 429 | 503),
 			details: current_revision(message)
-				.map(|revision| json!({"current_revision": revision})),
+				.map(|revision| json!({"current_revision": revision}))
+				.or_else(|| {
+					let ceiling = message
+						.strip_prefix(BACKGROUND_LIMIT_PREFIX)?
+						.parse::<u64>()
+						.ok()?;
+					Some(json!({"maximum_seconds": ceiling}))
+				}),
 		}
 	}
 	/// `retryable: false` alone did not stop an Agent repeating a stopped
@@ -96,10 +128,11 @@ impl CapabilityError {
 		} else {
 			String::new()
 		};
+		let advice = format!("{longer}split it into {pieces} or print progress.");
 		Self {
 			code: COMMAND_TIMED_OUT.into(),
 			message: format!(
-				"Stopped at its {limit_seconds} s time limit{stopped}. File changes in /work were saved as revision {revision}; {lost}. Running it again unchanged will stop the same way: {longer}split it into {pieces} or print progress."
+				"Stopped at its {limit_seconds} s time limit{stopped}. File changes in /work were saved as revision {revision}; {lost}. Running it again unchanged will stop the same way: {advice}"
 			),
 			retryable: false,
 			details: Some(json!({"limit_seconds": limit_seconds, "revision": revision})),

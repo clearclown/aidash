@@ -9,12 +9,18 @@ use crate::{
 };
 use aidash_domain::{
 	model::ModelConfig,
-	projection::ProjectionVersion,
 	provider::{ContentPart, InputFormat, ModelContext, ModelRequest},
 };
-use serde_json::json;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+/// Whether opening this attachment gives the model its Image Description and
+/// message text instead of the image: an image, for a model whose Registry
+/// modalities do not include images (#622 decision 6).
+pub fn describes_instead(model: &ModelConfig, media_type: &str) -> bool {
+	media_type.starts_with("image/") && !model.modalities.iter().any(|item| item == "image")
+}
 
 /// Select the original format or a WAV rendition using the current route evidence.
 pub fn thread_attachment_wav(model: &ModelConfig, media_type: &str) -> Result<bool> {
@@ -100,23 +106,14 @@ pub fn route_selected_renditions(
 	None
 }
 /// Conservative media pre-admission in the selected provider input shape.
-/// Native plan labels use the same provenance envelopes as the final request.
-/// Other routes retain their established Chat probe for compatibility.
+/// Native labels use the same provenance envelopes as the final request.
 pub fn admission_request(
 	model: &ModelConfig,
-	projection: ProjectionVersion,
 	context: serde_json::Value,
 	content_parts: Vec<ContentPart>,
 ) -> ModelRequest {
-	let input_format = InputFormat::for_model(model, projection);
-	let context = if input_format == InputFormat::Responses {
-		ModelContext::Native(aidash_domain::projection::native::native_context(
-			&Default::default(),
-			&context,
-		))
-	} else {
-		context.into()
-	};
+	let input_format = InputFormat::for_model(model);
+	let context = ModelContext::native_data(&context);
 	ModelRequest {
 		context,
 		content_parts,
@@ -125,32 +122,47 @@ pub fn admission_request(
 	}
 }
 
+/// Budget Native media with the same wire framing as a Run request.
+pub(super) fn run_media_budget_request(
+	model: &ModelConfig,
+	content_parts: Vec<ContentPart>,
+) -> ModelRequest {
+	let input_format = InputFormat::for_model(model);
+	let context = ModelContext::Native(aidash_domain::projection::native::native_context(
+		&Default::default(),
+		&Value::Null,
+	));
+	ModelRequest {
+		input_format,
+		context,
+		content_parts,
+		..Default::default()
+	}
+}
 pub async fn authorized<S: AuthorizedMediaScope + ?Sized>(
 	scope: &mut S,
-	workspace: Uuid,
+	thread: Uuid,
 	messages: &[(i64, Uuid, usize)],
 	model: &ModelConfig,
-	projection: ProjectionVersion,
 ) -> Result<HumanMediaBatch> {
 	for (_, message, _) in messages {
-		scope.authorize_message(workspace, *message).await?;
+		scope.authorize_message(thread, *message).await?;
 	}
-	load(scope, workspace, messages, model, projection).await
+	load(scope, thread, messages, model).await
 }
 pub async fn load<S: MediaAttachments + ?Sized>(
 	scope: &mut S,
-	workspace: Uuid,
+	thread: Uuid,
 	messages: &[(i64, Uuid, usize)],
 	model: &ModelConfig,
-	projection: ProjectionVersion,
 ) -> Result<HumanMediaBatch> {
 	let mut parts = Vec::new();
 	let mut accepted: Vec<(i64, crate::ports::execution::media::MediaAttachment)> = Vec::new();
 	let mut through_seq = None;
 	let mut has_more = false;
-	let request = admission_request(model, projection, json!({}), Vec::new());
+	let request = run_media_budget_request(model, Vec::new());
 	for (seq, id, headroom) in messages {
-		let attachments = scope.attachments(workspace, *id).await?;
+		let attachments = scope.attachments(thread, *id).await?;
 		let message_bytes = attachments
 			.iter()
 			.fold(0_usize, |sum, a| sum.saturating_add(a.content.len()));
@@ -198,7 +210,7 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 		for (index, (sequence, attachment)) in accepted.iter().enumerate() {
 			let wav = choice & (1 << index) != 0;
 			let bytes = if wav {
-				scope.wav_rendition(workspace, attachment).await?
+				scope.wav_rendition(thread, attachment).await?
 			} else {
 				attachment.content.clone()
 			};
@@ -301,11 +313,9 @@ pub async fn selected(
 		let (label, media_type, bytes) = match selection {
 			ModelMedia::File(selection) => {
 				let selected;
-				let file = match (selection.workspace_id, selection.area_id) {
-					(Some(workspace), Some(area)) => {
-						selected = scope
-							.subnode_file(workspace, area, selection.file_id)
-							.await?;
+				let file = match (selection.thread_id, selection.area_id) {
+					(Some(thread), Some(area)) => {
+						selected = scope.subnode_file(thread, area, selection.file_id).await?;
 						&selected
 					}
 					(None, None) => files
@@ -314,7 +324,7 @@ pub async fn selected(
 						.ok_or_else(|| Error::NotFound("file unavailable".into()))?,
 					_ => {
 						return Err(Error::Invalid(
-							"workspace_id and area_id must be supplied together".into(),
+							"thread_id and area_id must be supplied together".into(),
 						));
 					}
 				};
@@ -335,7 +345,7 @@ pub async fn selected(
 			}
 			ModelMedia::WorkingImage(selection) => {
 				let file = scope
-					.workspace_image(
+					.thread_image(
 						selection.area_id,
 						selection.generation,
 						selection.file_id,
@@ -379,33 +389,6 @@ pub async fn selected(
 				}
 				(
 					format!("Selected Thread Attachment: {filename}"),
-					media_type,
-					bytes,
-				)
-			}
-			ModelMedia::PageImage(selection) => {
-				// A revoked page leaves the Run's durable selection behind;
-				// failing on it would stop the Run on every retry, so the
-				// model is told the page is gone instead.
-				let Some((media_type, bytes)) = scope.page_image(&selection.evidence_ref).await?
-				else {
-					parts.push(ContentPart::Text(format!(
-						"Page image unavailable: {} was revoked.",
-						selection.evidence_ref
-					)));
-					continue;
-				};
-				if format!("sha256:{:x}", Sha256::digest(&bytes)) != selection.expected_digest {
-					return Err(Error::Conflict("PAGE_IMAGE_CHANGED".into()));
-				}
-				total = total.saturating_add(bytes.len() as u64);
-				if total > 8 * 1024 * 1024 {
-					return Err(Error::Invalid(
-						"model media input exceeds byte limit".into(),
-					));
-				}
-				(
-					format!("Page image: {}", selection.evidence_ref),
 					media_type,
 					bytes,
 				)

@@ -17,12 +17,14 @@ use reinhardt::db::orm::Model;
 use rstest::{fixture, rstest};
 use serde_json::{Value, json};
 
+/// The default tools, including the Schedule tools (#557), outgrow a 32,768
+/// window for an Agent registered on this model.
 #[fixture]
 fn timeout_model() -> Value {
 	json!({"id":"timeout-model","version":"1.0.0","kind":"model",
         "name":{"en":"Timeout fixture"},"description":{"en":"Persistence test"},
-        "config":{"provider":"openrouter","model_id":"vendor/model",
-            "endpoint":"http://127.0.0.1:1/v1","context_window":32768,"max_output_tokens":4096,
+        "config":{"provider":"openai_compatible","model_id":"vendor/model",
+            "endpoint":"http://127.0.0.1:1/v1","context_window":65536,"max_output_tokens":4096,
             "modalities":["text"],"cost":{}}})
 }
 
@@ -277,7 +279,7 @@ fn dashboard_model() -> Value {
 	json!({"id":"","version":"1.0.0","kind":"model",
 		"name":{"en":"Dashboard fixture"},"description":{"en":"Persistence test"},
 		"capabilities":[],"languages":["ja","en"],"tags":[],"skills":[],"schema":{},
-		"config":{"provider":"openrouter","model_id":"vendor/model",
+		"config":{"provider":"openai_compatible","model_id":"vendor/model",
 			"endpoint":"https://openrouter.ai/api/v1",
 			"reasoning_effort":null,"context_window":32768,"max_output_tokens":4096,
 			"modalities":["text"],"media_routes":[],"cost":{},
@@ -304,6 +306,24 @@ async fn projection_measurement_options_round_trip_without_changing_defaults(
 		"token_encoding":"o200k_base",
 		"calibrations":{"native":{"ratio_ppm":250000,"samples":20}}
 	});
+	// A Provider Route restricts OpenRouter routing, which needs a Provider
+	// Credential (#1169). This Node has no Secret Store, so the Keyless model
+	// refuses the route and round-trips only the estimate diagnostics.
+	let refused = assert_json(
+		registrar
+			.post("/api/registry", &entry, "json")
+			.await
+			.unwrap(),
+		400,
+	);
+	assert_eq!(
+		refused["error"],
+		"provider_route requires OpenRouter API usage"
+	);
+	entry["config"]
+		.as_object_mut()
+		.unwrap()
+		.remove("provider_route");
 	let created = assert_json(
 		registrar
 			.post("/api/registry", &entry, "json")
@@ -443,28 +463,13 @@ fn agent_on(id: &str, model: &str, version: &str) -> Value {
 
 #[rstest]
 #[tokio::test]
-async fn projection_versions_persist_and_gate_agent_registration(
+async fn native_definitions_register_and_retired_fields_are_refused(
 	#[future] endpoint: EndpointFixture,
 	timeout_model: Value,
 ) {
-	// Arrange
 	let app = endpoint.await;
 	let registrar = tenant_subject(&app, "registrar").await;
 	let mut connection = app.database.lease.handle();
-	let mut declared = timeout_model.clone();
-	declared["id"] = json!("ordered-model");
-	declared["config"]["projection_versions"] = json!(["legacy", "ordered"]);
-	let mut native_model = timeout_model.clone();
-	native_model["id"] = json!("native-model");
-	native_model["config"]["projection_versions"] = json!(["legacy", "native"]);
-	// Act
-	let created = assert_json(
-		registrar
-			.post("/api/registry", &declared, "json")
-			.await
-			.unwrap(),
-		200,
-	);
 	assert_json(
 		registrar
 			.post("/api/registry", &timeout_model, "json")
@@ -472,57 +477,44 @@ async fn projection_versions_persist_and_gate_agent_registration(
 			.unwrap(),
 		200,
 	);
-	let accepted = assert_json(
-		registrar
-			.post(
-				"/api/registry",
-				&agent_on("ordered-agent", "ordered-model", "ordered"),
-				"json",
-			)
-			.await
-			.unwrap(),
-		200,
-	);
-	let undeclared = registrar
-		.post(
-			"/api/registry",
-			&agent_on("undeclared-agent", "timeout-model", "ordered"),
-			"json",
-		)
+	let mut obsolete_model = timeout_model.clone();
+	obsolete_model["id"] = json!("obsolete-model");
+	obsolete_model["config"]["projection_versions"] = json!(["native"]);
+	let failure = registrar
+		.post("/api/registry", &obsolete_model, "json")
 		.await
 		.unwrap();
-	let undeclared_native = registrar
-		.post(
-			"/api/registry",
-			&agent_on("undeclared-native-agent", "ordered-model", "native"),
-			"json",
-		)
-		.await
-		.unwrap();
-	assert_json(
+	assert_json(failure, 400);
+	let mut agent = agent_on("native-agent", "timeout-model", "native");
+	agent["config"]
+		.as_object_mut()
+		.unwrap()
+		.remove("projection_version");
+	let stored = assert_json(
 		registrar
-			.post("/api/registry", &native_model, "json")
+			.post("/api/registry", &agent, "json")
 			.await
 			.unwrap(),
 		200,
 	);
-	let native = assert_json(
-		registrar
-			.post(
-				"/api/registry",
-				&agent_on("native-agent", "native-model", "native"),
-				"json",
-			)
-			.await
-			.unwrap(),
-		200,
-	);
-	// Assert
-	assert_eq!(created["config"], declared["config"]);
-	assert_eq!(accepted["config"]["projection_version"], "ordered");
-	assert_eq!(native["config"]["projection_version"], "native");
-	assert_json(undeclared, 400);
-	assert_json(undeclared_native, 400);
+	assert_eq!(stored["config"]["projection_version"], "native");
+	assert_eq!(stored["config"]["harness_contract"], "structured@4");
+	for (field, value) in [
+		("projection_version", "legacy"),
+		("projection_version", "ordered"),
+		("harness_contract", "legacy@1"),
+	] {
+		let mut agent = agent_on("retired-agent", "timeout-model", "native");
+		agent["config"][field] = json!(value);
+		assert_json(
+			registrar
+				.post("/api/registry", &agent, "json")
+				.await
+				.unwrap(),
+			400,
+		);
+	}
+	// The historical constraint still lets original model rows coexist with new ones.
 	for (index, versions) in [json!("ordered"), json!(["v4"]), json!([1]), json!(null)]
 		.into_iter()
 		.enumerate()

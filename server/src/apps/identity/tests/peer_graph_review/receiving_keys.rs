@@ -81,7 +81,7 @@ async fn token(
 }
 
 fn graph(subject: &str, limit: u64, cursor: Value) -> Value {
-	json!({"subject":subject,"scope_workspace":null,"mode":"mesh","kinds":["workspace"],"relations":[],"hours":0,"limit":limit,"cursor":cursor})
+	json!({"subject":subject,"scope_thread":null,"mode":"mesh","kinds":["thread"],"relations":[],"hours":0,"limit":limit,"cursor":cursor})
 }
 
 async fn post(app: &common::TestApplication, raw: &str, body: &Value) -> (u16, Value) {
@@ -120,8 +120,8 @@ async fn receiving_rollover_survives_discovery_outage_restart_and_cursor_continu
 			&app,
 			&local_token,
 			"POST",
-			"/api/workspaces",
-			json!({"title":title,"goal":"cursor"}),
+			"/api/threads",
+			json!({"title":title}),
 		)
 		.await;
 		assert_eq!(status, 200, "{body}");
@@ -211,7 +211,26 @@ async fn receiving_rollover_survives_discovery_outage_restart_and_cursor_continu
 			.revision,
 		1
 	);
-	assert_eq!(post(&app, &raw, &body).await.0, 200); // duplicate does not advance again
+	// The same token again is a replay and is refused (#989). A fresh token
+	// carrying the same rollover proof is a duplicate request: it is answered
+	// and does not advance the keys again.
+	assert_eq!(post(&app, &raw, &body).await.0, 401);
+	let duplicate = token(
+		&next,
+		&sender.to_string(),
+		&receiver.to_string(),
+		"source-subject",
+		&RequestDigest {
+			method: "POST",
+			path: "/scoped/graph",
+			body: body.to_string().as_bytes(),
+		},
+		Some(proof.clone()),
+		now,
+	)
+	.await;
+	let (status, page) = post(&app, &duplicate, &body).await;
+	assert_eq!(status, 200, "{page}");
 	assert_eq!(f.receiving_keys(&owner).await.unwrap().unwrap(), learned);
 	let history: i64 =
 		sqlx::query_scalar("SELECT count(*) FROM node_registration_history WHERE tenant='acme'")
@@ -352,6 +371,9 @@ async fn receiving_cas_preserves_concurrent_disable_quarantine_and_newer_keys(
 		node: source.receiver.node.clone(),
 		source_node: NodeAddress::parse(&source_node).unwrap(),
 	};
+	// Create the Mapping before holding the registration row: its setup takes
+	// Tenant authority, which the concurrent key advancement also holds.
+	let administrator = common::BrowserMapping::new(&f, "acme", "alice").await;
 	let mut blocker = f.store.pool.fixture_driver().begin().await.unwrap();
 	let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
 		.fetch_one(&mut *blocker)
@@ -377,7 +399,6 @@ async fn receiving_cas_preserves_concurrent_disable_quarantine_and_newer_keys(
 	input["expected_revision"] = json!(1);
 	input["atomic_transactions"] = json!(true);
 	// Registrations are Tenant administration, held through a Mapping (#484).
-	let administrator = common::BrowserMapping::new(&f, "acme", "alice").await;
 	let edit = tokio::spawn(async move { administrator.send("POST", &path, input).await });
 	common::wait_for_blocked(&f.store.pool, pid, 2).await;
 	blocker.commit().await.unwrap();

@@ -34,7 +34,7 @@ fn reference_matches_are_ranked_and_limited_across_sources() {
 }
 
 #[test]
-fn reference_matches_use_only_tokens_remaining_after_workspace_results() {
+fn reference_matches_use_only_tokens_remaining_after_thread_results() {
 	let first = serde_json::json!({"name":"first.png"});
 	let second = serde_json::json!({"name":"second.png"});
 	let one_cost = crate::context::estimated_tokens(
@@ -137,7 +137,7 @@ fn private_image_collection_ranks_only_its_own_vectors_and_never_contains_bytes(
 	.unwrap();
 	let embedding: crate::registry::Entry = serde_json::from_value(serde_json::json!({
 		"id":"embed","version":"1.0.0","kind":"embedding","name":{"en":"Embed"},"description":{"en":"Embed"},
-		"config":{"provider":"openai","endpoint":"https://example.com","model":"test","model_version":"1","dimensions":2,"inputs":["text","image"]}
+		"config":{"provider":"openai_compatible","endpoint":"https://example.com","model":"test","model_version":"1","dimensions":2,"inputs":["text","image"]}
 	})).unwrap();
 	let index = ImageCollection::new(
 		"agent",

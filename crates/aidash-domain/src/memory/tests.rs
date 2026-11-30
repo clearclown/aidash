@@ -2,6 +2,64 @@ use super::*;
 use crate::memory::recall::{Rankings, fuse, graph, temporal};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[test]
+fn tenant_memory_scope_widens_only_for_the_same_agent_and_tenant() {
+	assert!(SharingScope::Thread.permits(true, true, false));
+	assert!(!SharingScope::Thread.permits(true, false, true));
+	assert!(SharingScope::TenantAgent.permits(true, false, true));
+	assert!(!SharingScope::TenantAgent.permits(true, false, false));
+	assert!(!SharingScope::TenantAgent.permits(false, true, true));
+}
+
+#[test]
+fn policy_accepts_agent_roles_without_embedding() {
+	let mut value: serde_json::Value = serde_json::from_str(include_str!(
+		"../../../../tests/fixtures/native_memory_policy_baseline.json"
+	))
+	.unwrap();
+	for role in ["extraction", "derivation", "reflection"] {
+		value[role] = serde_json::json!("agent_model");
+	}
+	value["embedding"] = serde_json::Value::Null;
+	let policy: Policy = serde_json::from_value(value).unwrap();
+	assert!(policy.validate().is_ok());
+}
+
+#[test]
+fn role_model_accepts_agent_model_or_a_pinned_entry() {
+	let own: RoleModel = serde_json::from_str("\"agent_model\"").unwrap();
+	assert!(own.validate().is_ok());
+	assert_eq!(
+		serde_json::to_value(&own).unwrap(),
+		serde_json::json!("agent_model")
+	);
+	let entry: RoleModel =
+		serde_json::from_value(serde_json::json!({"id":"model","version":"1.0.0"})).unwrap();
+	assert!(entry.validate().is_ok());
+	assert_eq!(
+		serde_json::to_value(&entry).unwrap(),
+		serde_json::json!({"id":"model","version":"1.0.0"})
+	);
+	let invalid: RoleModel =
+		serde_json::from_value(serde_json::json!({"id":"model","version":""})).unwrap();
+	assert!(invalid.validate().is_err());
+	assert!(serde_json::from_str::<RoleModel>("\"other\"").is_err());
+}
+
+#[test]
+fn journal_evidence_accepts_only_a_nonempty_ordered_range() {
+	let run = Uuid::from_u128(42);
+	let mut fact = unit(1).content;
+	for (from, through, valid) in [(1, 1, true), (1, 5, true), (0, 1, false), (5, 4, false)] {
+		let source: Evidence = serde_json::from_value(serde_json::json!({
+			"kind": "journal_range", "run_id": run, "from_seq": from, "through_seq": through
+		}))
+		.unwrap();
+		fact.evidence = vec![source];
+		assert_eq!(fact.validate(&bounds()).is_ok(), valid);
+	}
+}
+
 fn bounds() -> Bounds {
 	Bounds {
 		max_unit_bytes: 1024,
@@ -28,7 +86,7 @@ fn unit(id: u128) -> Unit {
 		bank: Bank {
 			home: "home".into(),
 			tenant: "tenant".into(),
-			workspace: Uuid::from_u128(100),
+			thread: Uuid::from_u128(100),
 			participant: Some(Uuid::from_u128(101)),
 		},
 		revision: 1,
@@ -72,7 +130,7 @@ fn recovery_fences_never_lower_revisions_or_revive_deleted_identities() {
 	corrected.revision = 4;
 	assert!(ledger.observe(&corrected).is_err());
 	let mut other = unit(1);
-	other.bank.workspace = Uuid::new_v4();
+	other.bank.thread = Uuid::new_v4();
 	other.revision = 4;
 	other.deleted = true;
 	assert!(ledger.observe(&other).is_err());
@@ -276,25 +334,50 @@ fn graph_ranks_all_valid_explicit_and_semantic_neighbors_before_the_link_cap() {
 	}
 }
 
+fn journal_proof() -> Evidence {
+	Evidence::JournalRange {
+		run_id: Uuid::from_u128(200),
+		from_seq: 3,
+		through_seq: 9,
+	}
+}
+
+fn extracted(text: &str, evidence: Vec<usize>) -> extraction::ExtractedFact {
+	extraction::ExtractedFact {
+		text: text.into(),
+		kind: extraction::ExtractedKind::World,
+		learning: Learning::Fact,
+		occurred: None,
+		entities: vec![],
+		evidence,
+	}
+}
+
 #[test]
 fn causal_extraction_binds_only_admitted_batch_ids_and_keeps_claims_unverified() {
 	use extraction::{CausalRelation, Extraction};
-	let first = unit(1);
-	let mut second = unit(2);
-	second.content.text = "雨で列車が遅れた。 The train was delayed by rain.".into();
+	let (first, second) = (Uuid::from_u128(1), Uuid::from_u128(2));
+	let proof = journal_proof();
 	let batch = || Extraction {
-		facts: vec![first.content.clone(), second.content.clone()],
+		facts: vec![
+			extracted("日本語で回答する", vec![0]),
+			extracted("雨で列車が遅れた。 The train was delayed by rain.", vec![0]),
+		],
 		causal: vec![CausalRelation {
 			cause: 0,
 			effect: 1,
 			weight: 0.8,
 		}],
 	};
-	let result = batch().resolve(&[first.id, second.id], &bounds()).unwrap();
+	let admit = |batch: Extraction| batch.admit(std::slice::from_ref(&proof), &bounds());
+	let result = admit(batch())
+		.unwrap()
+		.resolve(&[first, second], &bounds())
+		.unwrap();
 	assert_eq!(
 		result[0].links[0],
 		Link {
-			target: second.id,
+			target: second,
 			revision: 1,
 			kind: LinkKind::Causes,
 			weight: 0.8
@@ -303,14 +386,19 @@ fn causal_extraction_binds_only_admitted_batch_ids_and_keeps_claims_unverified()
 	assert_eq!(
 		result[1].links[0],
 		Link {
-			target: first.id,
+			target: first,
 			revision: 1,
 			kind: LinkKind::CausedBy,
 			weight: 0.8
 		}
 	);
 	assert_eq!(result[1].verification, Verification::Unverified);
-	assert_eq!(result[1].text, second.content.text);
+	assert_eq!(result[1].evidence, vec![proof.clone()]);
+	assert_eq!(
+		result[1].text,
+		"雨で列車が遅れた。 The train was delayed by rain."
+	);
+	// An invented causal target or a repeated edge refuses the whole answer.
 	for (cause, effect, weight) in [
 		(0, 2, 1.),
 		(0, 0, 1.),
@@ -324,25 +412,123 @@ fn causal_extraction_binds_only_admitted_batch_ids_and_keeps_claims_unverified()
 			effect,
 			weight,
 		}];
-		assert!(
-			malformed
-				.resolve(&[first.id, second.id], &bounds())
-				.is_err()
-		);
+		assert!(admit(malformed).is_err());
 	}
 	let mut repeated = batch();
 	repeated.causal.push(repeated.causal[0].clone());
-	assert!(repeated.resolve(&[first.id, second.id], &bounds()).is_err());
-	assert!(batch().resolve(&[first.id, first.id], &bounds()).is_err());
-	assert!(
-		batch()
-			.resolve(&[Uuid::nil(), second.id], &bounds())
-			.is_err()
-	);
-	assert!(batch().resolve(&[first.id], &bounds()).is_err());
+	assert!(admit(repeated).is_err());
+	let resolve = |ids: &[Uuid], bounds: &Bounds| admit(batch()).unwrap().resolve(ids, bounds);
+	assert!(resolve(&[first, first], &bounds()).is_err());
+	assert!(resolve(&[Uuid::nil(), second], &bounds()).is_err());
+	assert!(resolve(&[first], &bounds()).is_err());
 	let mut small = bounds();
 	small.max_links = 0;
-	assert!(batch().resolve(&[first.id, second.id], &small).is_err());
+	assert!(resolve(&[first, second], &small).is_err());
+}
+
+/// #1163: one fact the host cannot admit is dropped on its own; the rest of
+/// the range is still learned, and causal relations follow the kept facts.
+#[rstest::rstest]
+#[case::no_evidence(extracted("dropped", vec![]), "fact cites no evidence")]
+#[case::unsupplied_evidence(extracted("dropped", vec![1]), "not supplied")]
+#[case::blank_text(extracted("  ", vec![0]), "exceeds its declared bounds")]
+fn an_unadmittable_fact_is_dropped_without_losing_the_batch(
+	#[case] bad: extraction::ExtractedFact,
+	#[case] reason: &str,
+) {
+	use extraction::{CausalRelation, Extraction};
+	// Arrange
+	let proof = journal_proof();
+	let batch = Extraction {
+		facts: vec![
+			extracted("kept before", vec![0, 0]),
+			bad,
+			extracted("kept after", vec![0]),
+		],
+		causal: vec![
+			CausalRelation {
+				cause: 0,
+				effect: 1,
+				weight: 0.5,
+			},
+			CausalRelation {
+				cause: 0,
+				effect: 2,
+				weight: 0.7,
+			},
+		],
+	};
+
+	// Act
+	let admitted = batch
+		.admit(std::slice::from_ref(&proof), &bounds())
+		.unwrap();
+
+	// Assert
+	let texts: Vec<_> = admitted
+		.facts
+		.iter()
+		.map(|fact| fact.text.as_str())
+		.collect();
+	assert_eq!(texts, ["kept before", "kept after"]);
+	assert_eq!(admitted.dropped.len(), 1);
+	assert_eq!(admitted.dropped[0].index, 1);
+	assert!(
+		admitted.dropped[0].reason.contains(reason),
+		"{}",
+		admitted.dropped[0].reason
+	);
+	// A repeated position cites the evidence once.
+	assert_eq!(admitted.facts[0].evidence, vec![proof]);
+	assert_eq!(admitted.causal.len(), 1);
+	assert_eq!(
+		(admitted.causal[0].cause, admitted.causal[0].effect),
+		(0, 1)
+	);
+}
+
+#[test]
+fn the_extraction_contract_offers_no_derived_kind_or_verification() {
+	let format = extraction::Extraction::response_format();
+	let fact = &format["json_schema"]["schema"]["properties"]["facts"]["items"];
+	assert_eq!(format["json_schema"]["strict"], true);
+	assert_eq!(
+		fact["properties"]["kind"]["enum"],
+		serde_json::json!(["world", "experience"])
+	);
+	assert!(fact["properties"].get("verification").is_none());
+	assert!(fact["properties"].get("mental_model").is_none());
+	// Strict schemas require every property the contract declares.
+	let declared: BTreeSet<_> = fact["properties"]
+		.as_object()
+		.unwrap()
+		.keys()
+		.cloned()
+		.collect();
+	let required: BTreeSet<_> = fact["required"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|key| key.as_str().unwrap().to_owned())
+		.collect();
+	assert_eq!(declared, required);
+	// The schema accepts what the contract type serializes.
+	let parsed: extraction::Extraction = serde_json::from_value(serde_json::json!({
+		"facts":[{"text":"t","kind":"experience","learning":"failure","occurred":null,
+			"entities":[{"name":"n","category":"c","aliases":[]}],"evidence":[0]}],
+		"causal":[]
+	}))
+	.unwrap();
+	assert_eq!(parsed.facts[0].kind, extraction::ExtractedKind::Experience);
+	assert!(
+		serde_json::from_value::<extraction::Extraction>(serde_json::json!({
+			"facts":[{"text":"t","kind":"observation","learning":"fact","occurred":null,
+				"entities":[],"evidence":[0]}],
+			"causal":[]
+		}))
+		.is_err(),
+		"a derived kind is not part of the contract"
+	);
 }
 
 #[test]
@@ -639,7 +825,7 @@ fn graph_resolves_explicit_multilingual_aliases_and_occurrence_edges_with_curren
 	}];
 	let mut other_bank = alias.clone();
 	other_bank.id = Uuid::from_u128(5);
-	other_bank.bank.workspace = Uuid::from_u128(999);
+	other_bank.bank.thread = Uuid::from_u128(999);
 	let mut other_kind = alias.clone();
 	other_kind.id = Uuid::from_u128(6);
 	other_kind.content.entities[0].category = "person".into();
@@ -1257,4 +1443,69 @@ fn diversity_lambda_is_optional_validated_and_omitted_when_unset() {
 	}
 	policy.diversity_lambda_millionths = None;
 	assert_eq!(serde_json::to_string(&policy).unwrap(), baseline);
+}
+
+#[test]
+fn mutated_flags_only_a_correct_that_kept_its_expected_revision() {
+	// Arrange: a repeated Unit kept revision 1; a corrected one moved to 2; an
+	// added one starts at 1; a deleted one moved to 3.
+	let (kept, edited, added, deleted) = (unit(1), unit(2), unit(3), unit(4));
+	let mut edited = edited;
+	edited.revision = 2;
+	let mut deleted = deleted;
+	deleted.revision = 3;
+	deleted.deleted = true;
+	let changes = [
+		Change::Correct {
+			id: kept.id,
+			expected_revision: 1,
+			content: kept.content.clone(),
+		},
+		Change::Correct {
+			id: edited.id,
+			expected_revision: 1,
+			content: edited.content.clone(),
+		},
+		Change::Add {
+			id: added.id,
+			content: added.content.clone(),
+		},
+		Change::Delete {
+			id: deleted.id,
+			expected_revision: 2,
+		},
+	];
+
+	// Act
+	let flags: Vec<_> = Mutated::of(&changes, vec![kept, edited, added, deleted])
+		.into_iter()
+		.map(|mutated| mutated.unchanged)
+		.collect();
+
+	// Assert
+	assert_eq!(flags, vec![true, false, false, false]);
+}
+
+#[test]
+fn mutated_serializes_every_unit_field_beside_its_flag() {
+	// Arrange
+	let mutated = Mutated {
+		unit: unit(1),
+		unchanged: true,
+	};
+
+	// Act
+	let value = serde_json::to_value(&mutated).unwrap();
+	let schema = serde_json::to_value(schemars::schema_for!(Mutated)).unwrap();
+
+	// Assert: a Unit reader sees the same fields, and the flag is declared.
+	assert_eq!(value["unchanged"], serde_json::json!(true));
+	assert_eq!(value["revision"], serde_json::json!(1));
+	assert_eq!(
+		serde_json::from_value::<Mutated>(value).unwrap(),
+		mutated,
+		"the flattened Unit round-trips despite its closed field set"
+	);
+	assert!(schema["properties"]["unchanged"].is_object(), "{schema}");
+	assert!(schema["properties"]["revision"].is_object(), "{schema}");
 }

@@ -1,9 +1,10 @@
 //! The Context Journal is authoritative; `runs.context` is its lossy projection.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
-#[path = "support/legacy.rs"]
+#[path = "support/fixtures.rs"]
 mod common;
 
 use aidash_application::ports::execution::ExecutionStore;
+use aidash_application::ports::journal_export::JournalSource;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::context::{
 	ContextEvent, HistoryEntry, JournalCursor,
@@ -31,8 +32,8 @@ fn event(n: u64) -> ContextEvent {
 /// A leased Run whose projection holds `1..=head`, with `1..=imported` recovered
 /// from a pre-journal projection.
 async fn leased(f: &Federation, app: &TestApplication, token: &str) -> (Run, Uuid) {
-	let (status, created) = request(app, token, "POST", "/api/conversations", json!({
-		"title":"Journal", "goal":"Reply", "target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
+	let (status, created) = request(app, token, "POST", "/api/threads", json!({
+		"title":"Journal", "request":"Reply", "target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
 	}))
 	.await;
 	assert_eq!(status, 200, "{created}");
@@ -49,7 +50,6 @@ async fn leased(f: &Federation, app: &TestApplication, token: &str) -> (Run, Uui
 fn project(run: &mut Run, head: u64, imported: u64) {
 	run.context.history = (1..=head)
 		.map(|seq| HistoryEntry {
-			research: None,
 			seq,
 			event: event(seq),
 		})
@@ -151,7 +151,7 @@ async fn saves_journal_original_events_with_their_origin(
 	project(&mut run, 3, 2);
 	// Act
 	f.store
-		.save_run(&TEST_FIXTURE, &run, worker, "run.sources_observed")
+		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
 		.await
 		.unwrap();
 	// Assert
@@ -171,7 +171,7 @@ async fn saves_journal_original_events_with_their_origin(
 	run.context.push(event(4));
 	// Act
 	f.store
-		.save_run(&TEST_FIXTURE, &run, worker, "run.sources_observed")
+		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
 		.await
 		.unwrap();
 	// Assert: the journal keeps the originals; the projection is lossy.
@@ -204,16 +204,26 @@ async fn saves_journal_original_events_with_their_origin(
 		range,
 		vec![
 			HistoryEntry {
-				research: None,
 				seq: 2,
 				event: event(2)
 			},
 			HistoryEntry {
-				research: None,
 				seq: 3,
 				event: event(3)
 			},
 		]
+	);
+	let exported = f
+		.store
+		.export(&TEST_FIXTURE, run.id, run.id, Some((2, 3)))
+		.await
+		.unwrap();
+	assert_eq!(
+		exported
+			.iter()
+			.map(|entry| (entry.seq, entry.text.as_deref()))
+			.collect::<Vec<_>>(),
+		vec![(2, Some("observation 2")), (3, Some("observation 3"))]
 	);
 	assert!(
 		ExecutionStore::context_journal(&f.store.for_run(TEST_FIXTURE), run.id, 5, 9)
@@ -223,6 +233,139 @@ async fn saves_journal_original_events_with_their_origin(
 	);
 	f.store
 		.release_lease(&TEST_FIXTURE, run.id, worker)
+		.await
+		.unwrap();
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn export_tracks_cross_run_reads_and_refuses_them_without_run_read(
+	#[future(awt)]
+	#[from(native_application)]
+	fixture: ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application.clone();
+	let (mut policy, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (reader, reader_worker) = leased(&f, &app, &token).await;
+	let (target, target_worker) = leased(&f, &app, &token).await;
+	let (other, other_worker) = leased(&f, &app, &token).await;
+	let (denied_reader, denied_worker) = leased(&f, &app, &token).await;
+	// A model may send its Task ID as the optional Journal Run ID. The
+	// reader exists, but the named target does not; this is a correctable
+	// input error, not a missing reader or a lost execution lease.
+	let tenant = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let missing_target = f
+		.store
+		.export(&tenant, reader.id, reader.task_id, None)
+		.await;
+	assert!(
+		matches!(missing_target, Err(aidash_application::Error::Invalid(_))),
+		"{missing_target:?}"
+	);
+	let missing_reader = f
+		.store
+		.export(&tenant, Uuid::new_v4(), target.id, None)
+		.await;
+	assert!(
+		matches!(missing_reader, Err(aidash_application::Error::NotFound(_))),
+		"{missing_reader:?}"
+	);
+	f.store
+		.export(&TEST_FIXTURE, reader.id, target.id, None)
+		.await
+		.unwrap();
+	let tracked: i64 = sqlx::query_scalar("SELECT count(*) FROM authorization_run_reads WHERE run_id=$1 AND resource_kind='run' AND resource_id=$2")
+		.bind(reader.id).bind(target.id).fetch_one(f.store.pool.fixture_driver()).await.unwrap();
+	assert_eq!(tracked, 1);
+	policy["policies"].as_array_mut().unwrap().push(json!({"id":"deny-journal-run-read","effect":"deny","subjects":{"any":true},"actions":["run.read"],"resources":{"kinds":["run"]}}));
+	let (status, body) = request(
+		&app,
+		&f.config.api_token,
+		"POST",
+		"/api/authorization/acme",
+		json!({"expected_revision":1,"bundle":policy}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let result = f
+		.store
+		.export(&TEST_FIXTURE, denied_reader.id, other.id, None)
+		.await;
+	assert!(
+		matches!(result, Err(aidash_application::Error::Forbidden)),
+		"{result:?}"
+	);
+	let count: i64 = sqlx::query_scalar("SELECT count(*) FROM authorization_run_reads WHERE run_id=$1 AND resource_kind='run' AND resource_id=$2")
+		.bind(denied_reader.id).bind(other.id).fetch_one(f.store.pool.fixture_driver()).await.unwrap();
+	assert_eq!(count, 0);
+	f.store
+		.release_lease(&TEST_FIXTURE, reader.id, reader_worker)
+		.await
+		.unwrap();
+	f.store
+		.release_lease(&TEST_FIXTURE, target.id, target_worker)
+		.await
+		.unwrap();
+	f.store
+		.release_lease(&TEST_FIXTURE, other.id, other_worker)
+		.await
+		.unwrap();
+	f.store
+		.release_lease(&TEST_FIXTURE, denied_reader.id, denied_worker)
+		.await
+		.unwrap();
+	cleanup(f, &url, &schema).await;
+}
+
+/// A Run executing for another Home reads its own Journal with the `journal_*` tools and no
+/// other Run's (ADR 0139, decision 25). Its worker holds no execution grant here, so the read
+/// is not tracked as a cross-Run read either.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_remote_run_reads_only_its_own_journal(
+	#[future(awt)]
+	#[from(native_application)]
+	fixture: ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application.clone();
+	let (_policy, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (remote, remote_worker) = leased(&f, &app, &token).await;
+	let (other, other_worker) = leased(&f, &app, &token).await;
+	sqlx::query("UPDATE task_executions SET home_node=$1 WHERE id=$2")
+		.bind("aidash://elsewhere")
+		.bind(remote.id)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	f.store
+		.export(&TEST_FIXTURE, remote.id, remote.id, None)
+		.await
+		.unwrap();
+	let cross = f
+		.store
+		.export(&TEST_FIXTURE, remote.id, other.id, None)
+		.await;
+	assert!(
+		matches!(cross, Err(aidash_application::Error::Forbidden)),
+		"{cross:?}"
+	);
+	let tracked: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM authorization_run_reads WHERE run_id=$1 AND resource_kind='run'",
+	)
+	.bind(remote.id)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(tracked, 0);
+	f.store
+		.release_lease(&TEST_FIXTURE, remote.id, remote_worker)
+		.await
+		.unwrap();
+	f.store
+		.release_lease(&TEST_FIXTURE, other.id, other_worker)
 		.await
 		.unwrap();
 	cleanup(f, &url, &schema).await;
@@ -241,7 +384,7 @@ async fn begin_compaction_abandons_open_attempts_and_enforces_the_call_budget(
 	let (mut run, worker) = leased(&f, &app, &token).await;
 	project(&mut run, 3, 0);
 	f.store
-		.save_run(&TEST_FIXTURE, &run, worker, "run.sources_observed")
+		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
 		.await
 		.unwrap();
 	let first = attempt(&run, 1, 2);
@@ -311,7 +454,7 @@ async fn adoption_requires_an_open_attempt_and_its_journaled_range(
 	let (mut run, worker) = leased(&f, &app, &token).await;
 	project(&mut run, 3, 0);
 	f.store
-		.save_run(&TEST_FIXTURE, &run, worker, "run.sources_observed")
+		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
 		.await
 		.unwrap();
 	let mut compacted = run.clone();
@@ -325,7 +468,6 @@ async fn adoption_requires_an_open_attempt_and_its_journaled_range(
 			worker,
 			Uuid::new_v4(),
 			&adopted(),
-			None,
 		)
 		.await,
 		Err(aidash_application::Error::Conflict(_))
@@ -342,7 +484,6 @@ async fn adoption_requires_an_open_attempt_and_its_journaled_range(
 			worker,
 			beyond.id,
 			&adopted(),
-			None,
 		)
 		.await,
 		Err(aidash_application::Error::Conflict(_))
@@ -393,7 +534,6 @@ async fn adoption_requires_an_open_attempt_and_its_journaled_range(
 			worker,
 			insufficient.id,
 			&adopted(),
-			None,
 		)
 		.await,
 		Err(aidash_application::Error::Conflict(_))
@@ -409,7 +549,6 @@ async fn adoption_requires_an_open_attempt_and_its_journaled_range(
 		worker,
 		accepted.id,
 		&adopted(),
-		None,
 	)
 	.await
 	.unwrap();
@@ -449,7 +588,6 @@ async fn adoption_requires_an_open_attempt_and_its_journaled_range(
 			worker,
 			accepted.id,
 			&adopted(),
-			None,
 		)
 		.await,
 		Err(aidash_application::Error::Conflict(_))
@@ -462,10 +600,10 @@ async fn adoption_requires_an_open_attempt_and_its_journaled_range(
 }
 
 /// Source checkpoints adopt their stored revision and retain the lease so
-/// the same step can continue after a pinned estimate or workspace recovery.
+/// the same step can continue after a pinned estimate or thread recovery.
 #[rstest::rstest]
 #[case::estimate(false)]
-#[case::workspace_recovered(true)]
+#[case::thread_recovered(true)]
 #[tokio::test]
 async fn a_source_checkpoint_is_durable_and_keeps_the_lease(
 	#[case] recovered: bool,
@@ -481,7 +619,7 @@ async fn a_source_checkpoint_is_durable_and_keeps_the_lease(
 	run.recovery.degraded.outage = true;
 	run = f
 		.store
-		.save_run(&TEST_FIXTURE, &run, worker, "run.sources_observed")
+		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
 		.await
 		.unwrap();
 	let snapshot =
@@ -504,7 +642,7 @@ async fn a_source_checkpoint_is_durable_and_keeps_the_lease(
 	assert_eq!(run.revision, revision + 1);
 	assert_eq!(run.recovery.degraded.outage, !recovered);
 	f.store
-		.save_run(&TEST_FIXTURE, &run, worker, "run.sources_observed")
+		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
 		.await
 		.unwrap();
 	assert_eq!(
@@ -542,22 +680,23 @@ async fn provider_tools_activity_remains_inspectable_after_projection_compaction
 		text: "Reported source".into(),
 		calls: vec![],
 		provider_activity: vec![activity.clone()],
+		reasoning: None,
 	});
 	run.context.push(event(2));
 	f.store
-		.save_run(&TEST_FIXTURE, &run, worker, "run.sources_observed")
+		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
 		.await
 		.unwrap();
 	run.context.history.clear();
 	f.store
-		.save_run(&TEST_FIXTURE, &run, worker, "run.sources_observed")
+		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
 		.await
 		.unwrap();
 	let (status, details) = request(
 		&app,
 		&token,
 		"GET",
-		&format!("/api/runs/{}", run.id),
+		&format!("/api/executions/{}", run.id),
 		Value::Null,
 	)
 	.await;
@@ -580,7 +719,7 @@ async fn provider_tools_activity_remains_inspectable_after_projection_compaction
 		&app,
 		&token,
 		"GET",
-		&format!("/api/runs/{}?offset=100", run.id),
+		&format!("/api/executions/{}?offset=100", run.id),
 		Value::Null,
 	)
 	.await;
@@ -616,6 +755,32 @@ async fn provider_container_pin_survives_recovery_and_terminal_state(
 	let app = fixture.application.clone();
 	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	let (run, worker) = leased(&f, &app, &token).await;
+	// Provider tools need Data Protection Level No Restriction, and a new
+	// Tenant starts at No Training (#961).
+	f.store
+		.pool
+		.atomic(&TenancyScope::tenant("acme").unwrap(), async |tx| {
+			use aidash_server::apps::identity::models::TenantDataProtection;
+			TenantDataProtection::objects()
+				.delete_with_executor(tx, "acme".to_owned())
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?;
+			let policy = TenantDataProtection::build()
+				.tenant("acme".to_owned())
+				.level("no_restriction".to_owned())
+				.forbid_plan_connections(false)
+				.forbid_keyless_endpoints(false)
+				.updated_at(chrono::Utc::now())
+				.updated_by("fixture".to_owned())
+				.finish();
+			TenantDataProtection::objects()
+				.insert_with_executor(tx, &policy)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?;
+			Ok(())
+		})
+		.await
+		.unwrap();
 	let context = Context {
 		tenant: "acme".into(),
 		run: Some(run.id),
