@@ -173,6 +173,7 @@ async fn page_image(
 		page,
 		source_path: format!("Drive {}:{}", location.node, entry.file.path),
 		source_digest: entry.file.digest.clone(),
+		drive_entry: Some(entry.id),
 	};
 	Ok(
 		json!({"status":"completed","file":entry.file,"page":page,"page_count":rendered.page_count,

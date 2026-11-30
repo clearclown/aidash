@@ -376,11 +376,20 @@ pub async fn render_once(
 pub struct Collected {
 	pub bytes: Vec<u8>,
 	pub digest: Option<String>,
+	/// The most the caller holds in memory; a larger output is refused by
+	/// name before any of it is fetched.
+	pub limit: Option<u64>,
 }
 
 #[async_trait]
 impl OutputSink for Collected {
 	async fn begin(&mut self, size: u64) -> Result<()> {
+		if self.limit.is_some_and(|limit| size > limit) {
+			return Err(Error::Invalid(format!(
+				"OUTPUT_OVER_MEMORY_BOUND: {size} bytes, more than the {} this caller holds",
+				self.limit.unwrap_or_default()
+			)));
+		}
 		self.bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0).min(64 << 20));
 		Ok(())
 	}

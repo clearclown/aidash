@@ -587,6 +587,7 @@ async fn page_image(
 		page,
 		source_path: file.path.clone(),
 		source_digest: file.digest.clone(),
+		drive_entry: None,
 	};
 	Ok(
 		json!({"metadata":file,"page":page,"page_count":rendered.page_count,

@@ -468,13 +468,17 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		if self.lease.is_none() {
 			self.lease = Some(self.access.clone().write_owned().await);
 		}
-		let tenant = self
+		let access = self
 			.lease
-			.as_ref()
-			.ok_or(aidash_application::Error::Forbidden)?
-			.identity
-			.tenant
-			.clone();
+			.as_mut()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		// A Drive page is shown only while its source stays visible to the Run.
+		if let Some(entry) = selection.drive_entry
+			&& !crate::apps::drives::repository::source_visible(access, entry).await?
+		{
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let tenant = access.identity.tenant.clone();
 		crate::apps::execution::capabilities::services::extraction::page_image(
 			self.store,
 			&tenant,

@@ -522,12 +522,20 @@ async fn extract(
 		// the document's size is bounded only by the Tenant's storage.
 		let mut source =
 			extraction::BlobSource::new(store, tenant, &file.digest, file.size as u64).await?;
-		match extraction::extract_text(store, tenant, &mut source).await {
+		// Its text is embedded from server memory, so the same per-file bound
+		// as for text files applies to the extracted text.
+		match extraction::extract_text(store, tenant, &mut source, Some(MAX_EXTRACT_BYTES)).await {
 			Ok((_, text)) => text,
-			// A document the extractor cannot read gets no passages, like an
-			// unsupported type; it stays readable as a file.
-			Err(Error::Conflict(reason)) if reason == "EXTRACTION_FAILED" => {
-				tracing::warn!(digest = %file.digest, "Drive document has no extractable text");
+			// A document the extractor cannot read, whose text passes the
+			// memory bound, or that no admitted Runner can extract gets no
+			// passages, like an unsupported type; it stays readable as a file.
+			Err(Error::Conflict(reason) | Error::Invalid(reason))
+				if reason == "EXTRACTION_FAILED"
+					|| reason == "CAPABILITIES_DISABLED"
+					|| reason.starts_with("RUNTIME_UNAVAILABLE")
+					|| reason.starts_with("OUTPUT_OVER_MEMORY_BOUND") =>
+			{
+				tracing::warn!(digest = %file.digest, %reason, "Drive document is not indexed");
 				return Ok(vec![]);
 			}
 			Err(error) => return Err(error),

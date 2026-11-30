@@ -304,10 +304,10 @@ pub async fn selected(
 	// Only page images, the Run's own evidence, skip the file authority; an
 	// empty request still requires it.
 	let files = if selections.is_empty()
-		|| selections
-			.iter()
-			.any(|selection| matches!(selection, ModelMedia::File(_)))
-	{
+		|| selections.iter().any(|selection| {
+			matches!(selection, ModelMedia::File(_))
+				|| matches!(selection, ModelMedia::PageImage(page) if page.drive_entry.is_none())
+		}) {
 		scope.current_files().await?
 	} else {
 		Vec::new()
@@ -359,6 +359,15 @@ pub async fn selected(
 				(format!("Selected Drive file: {path}"), media_type, bytes)
 			}
 			ModelMedia::PageImage(selection) => {
+				// The page shows a Reference file only while the Run can still
+				// read it; a Drive source is checked by the scope (#1168).
+				if selection.drive_entry.is_none()
+					&& !files
+						.iter()
+						.any(|file| file.digest == selection.source_digest)
+				{
+					return Err(Error::NotFound("file unavailable".into()));
+				}
 				let bytes = scope.page_image(selection).await?;
 				total = total.saturating_add(bytes.len() as u64);
 				(

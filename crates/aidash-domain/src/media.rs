@@ -81,6 +81,10 @@ pub struct PageImageSelection {
 	pub source_path: String,
 	/// SHA-256 of the document the page was drawn from.
 	pub source_digest: String,
+	/// The Drive entry the page was drawn from; none for a Reference file.
+	/// The inference that uses the page checks the source is still readable.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub drive_entry: Option<Uuid>,
 }
 
 /// A Drive image selected by its immutable entry and digest.
@@ -171,6 +175,7 @@ mod tests {
 			page: 12,
 			source_path: "references/book.pdf".into(),
 			source_digest: "b".repeat(64),
+			drive_entry: None,
 		});
 		let stored = serde_json::to_value(&page).unwrap();
 		assert_eq!(serde_json::from_value::<ModelMedia>(stored).unwrap(), page);

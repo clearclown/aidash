@@ -633,6 +633,13 @@ impl SelectedMediaScope for FileScope {
 		}
 		Ok(self.content[&file].clone())
 	}
+	async fn page_image(
+		&mut self,
+		_selection: &aidash_domain::media::PageImageSelection,
+	) -> Result<Vec<u8>> {
+		self.calls.push(("page_image", Uuid::nil()));
+		Ok(image().content)
+	}
 	async fn thread_attachment(
 		&mut self,
 		selection: &aidash_domain::media::ThreadAttachmentSelection,
@@ -1035,4 +1042,43 @@ fn a_text_only_model_gets_the_description_of_an_image_not_an_error(mut model: Mo
 	assert!(text_only);
 	assert!(!image_capable);
 	assert!(!audio, "audio keeps its explicit tool error");
+}
+
+fn page(source_digest: String) -> ModelMedia {
+	ModelMedia::PageImage(aidash_domain::media::PageImageSelection {
+		page_image: "c".repeat(64),
+		page: 3,
+		source_path: "references/book.pdf".into(),
+		source_digest,
+		drive_entry: None,
+	})
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_page_image_of_a_bound_reference_is_sent_as_a_labelled_png(mut file_scope: FileScope) {
+	let source = file_scope.files[0].digest.clone();
+	let output = selected(&mut file_scope, &[page(source)]).await.unwrap();
+	assert_eq!(
+		parts(&output),
+		vec![
+			json!({"text":"Page 3 of references/book.pdf (drawn at 150 dpi)"}),
+			json!({"image":"image/png","bytes":image().content}),
+		]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_page_image_whose_reference_is_no_longer_bound_is_not_sent(mut file_scope: FileScope) {
+	let error = selected(&mut file_scope, &[page("d".repeat(64))])
+		.await
+		.unwrap_err();
+	assert!(matches!(error, Error::NotFound(_)), "{error:?}");
+	assert!(
+		!file_scope
+			.calls
+			.iter()
+			.any(|(call, _)| *call == "page_image")
+	);
 }

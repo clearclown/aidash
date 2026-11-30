@@ -69,6 +69,10 @@ impl OriginalSource for BlobSource {
 /// The Runner, verified against this Deployment's execution profile, and its
 /// own operation limit.
 async fn runner(store: &Store) -> Result<(aidash_integrations::runner::RunnerHttp, u64)> {
+	// Like Reference extraction, nothing reaches the Runner while admission is off.
+	if !store.capabilities.0.admission {
+		return Err(Error::Conflict("CAPABILITIES_DISABLED".into()));
+	}
 	let health = super::operations::verified_health(store, false).await?;
 	let maximum_seconds = health["maximum_seconds"].as_u64().ok_or_else(|| {
 		Error::Conflict("RUNTIME_UNAVAILABLE: the Runner names no operation limit".into())
@@ -83,6 +87,7 @@ pub(crate) async fn extract_text(
 	store: &Store,
 	tenant: &str,
 	source: &mut BlobSource,
+	limit: Option<u64>,
 ) -> Result<(Extracted, String)> {
 	let (transport, maximum_seconds) = runner(store).await?;
 	let shot = OneShot {
@@ -91,7 +96,10 @@ pub(crate) async fn extract_text(
 		maximum_seconds,
 	};
 	let original = source.original.clone();
-	let mut sink = Collected::default();
+	let mut sink = Collected {
+		limit,
+		..Collected::default()
+	};
 	let extracted = use_cases::extract_once(&shot, source, &original, &mut sink).await?;
 	let text = String::from_utf8(sink.bytes)
 		.map_err(|_| Error::Conflict("EXTRACTION_OUTPUT_CHANGED".into()))?;
