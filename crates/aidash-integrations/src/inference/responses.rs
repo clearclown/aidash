@@ -104,6 +104,13 @@ pub(crate) fn plan_rejection(status: u16, body: Option<&Value>) -> PlanRejection
 			disposition: None,
 		};
 	}
+	// The input itself was too large: nothing about the Plan Connection is wrong.
+	if let Some(error) = super::unnamed_input_too_large(status, body, false) {
+		return PlanRejection {
+			error,
+			disposition: None,
+		};
+	}
 	let disposition = aidash_domain::plan_connections::classify(status, code, param);
 	let error = match disposition {
 		Disposition::Fail(failure) => Error::Plan(failure),
@@ -248,6 +255,7 @@ impl ModelProvider for ResponsesProvider {
 		})
 		.await
 		.map_err(|_| Error::External("model inference timed out".into()))?
+		.map_err(|error| super::name_input_too_large(error, &self.config))
 	}
 }
 
@@ -935,6 +943,9 @@ fn stream_failure(error: Option<&Value>) -> Error {
 		Some(code) if code.ends_with("_unavailable") => 503,
 		_ => 502,
 	};
+	if let Some(error) = super::unnamed_input_too_large(status, body.as_ref(), true) {
+		return error;
+	}
 	let rejection = plan_rejection(status, body.as_ref());
 	match rejection.error {
 		Error::External(_) => Error::External(safe_upstream_reason(

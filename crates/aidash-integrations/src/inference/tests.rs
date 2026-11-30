@@ -1828,3 +1828,31 @@ fn chat_reasoning_details_are_captured_and_sent_back_unchanged() {
 	assert!(assistant.get("reasoning").is_none());
 	assert!(!sent.to_string().contains("_reasoning_items"));
 }
+#[rstest::rstest]
+fn a_size_refusal_from_a_stream_or_a_plan_is_named_at_the_provider() {
+	// #1168 decision 12: the model is added where the provider knows it.
+	let body = json!({"error":{"message":"Request too large for this model"}});
+	assert!(unnamed_input_too_large(502, Some(&body), false).is_none());
+	let unnamed = unnamed_input_too_large(502, Some(&body), true).unwrap();
+	let named = name_input_too_large(unnamed, &rejecting_model(false));
+	assert!(
+		matches!(&named, Error::ProviderRejected { status: 502, reason }
+			if reason == "provider_input_too_large: openrouter refused the input to vendor/model as too large: Request too large for this model"),
+		"{named:?}"
+	);
+	let plan =
+		responses::plan_rejection(413, Some(&json!({"error":{"message":"payload too large"}})));
+	assert!(plan.disposition.is_none());
+	assert!(matches!(
+		name_input_too_large(plan.error, &rejecting_model(false)),
+		Error::ProviderRejected { status: 413, reason } if reason.starts_with("provider_input_too_large: openrouter")
+	));
+	let other = Error::ProviderRejected {
+		status: 400,
+		reason: "upstream rejected the request".into(),
+	};
+	assert!(matches!(
+		name_input_too_large(other, &rejecting_model(false)),
+		Error::ProviderRejected { reason, .. } if reason == "upstream rejected the request"
+	));
+}

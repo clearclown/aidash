@@ -681,6 +681,7 @@ impl ModelProvider for OpenRouterProvider {
 		})
 		.await
 		.map_err(|_| Error::External("model inference timed out".into()))?
+		.map_err(|error| name_input_too_large(error, &self.config))
 	}
 }
 
@@ -807,13 +808,60 @@ fn stream_rejection(status: u16, body: Option<&Value>, byok: bool) -> Error {
 	if matches!(status, 400 | 413) && body.is_some_and(context_overflow) {
 		return Error::ContextOverflow;
 	}
+	if let Some(error) = unnamed_input_too_large(status, body, true) {
+		return error;
+	}
 	crate::response::rejection(status, body, byok)
+}
+
+/// Marks a size refusal classified where the model is not at hand: a plan
+/// rejection or a failure inside a stream. [`name_input_too_large`] adds the
+/// provider and model before the error leaves the provider.
+const UNNAMED_INPUT_TOO_LARGE: &str = "provider_input_too_large\u{1f}";
+
+/// [`input_too_large`] where the model is not at hand. Inside a stream the
+/// status is often not the provider's own, so `in_stream` trusts the phrase.
+pub(crate) fn unnamed_input_too_large(
+	status: u16,
+	body: Option<&Value>,
+	in_stream: bool,
+) -> Option<Error> {
+	input_too_large(status, body)
+		.or_else(|| in_stream.then(|| size_phrase(body)).flatten())
+		.map(|message| Error::ProviderRejected {
+			status,
+			reason: format!("{UNNAMED_INPUT_TOO_LARGE}{message}"),
+		})
+}
+
+/// Complete a size refusal classified without the model with its provider and model.
+pub(crate) fn name_input_too_large(error: Error, config: &ModelConfig) -> Error {
+	match error {
+		Error::ProviderRejected { status, reason } => {
+			match reason.strip_prefix(UNNAMED_INPUT_TOO_LARGE) {
+				Some(message) => Error::ProviderRejected {
+					status,
+					reason: provider_input_too_large(&config.provider, &config.model_id, message),
+				},
+				None => Error::ProviderRejected { status, reason },
+			}
+		}
+		other => other,
+	}
 }
 
 /// The provider's own words when it refused the request's input as too large:
 /// a `413`, or a `400` whose message says so. Aidash checks no size
 /// beforehand, so this is how a size limit reaches the Run (#1168 decision 12).
 fn input_too_large(status: u16, body: Option<&Value>) -> Option<String> {
+	if status == 413 {
+		return Some(provider_message(body).unwrap_or_else(|| format!("HTTP {status}")));
+	}
+	(status == 400).then(|| size_phrase(body)).flatten()
+}
+
+/// The provider's message when it names the input's own size.
+fn size_phrase(body: Option<&Value>) -> Option<String> {
 	// Phrases about the size of the input itself, never about a parameter
 	// such as `max_tokens` or a malformed payload.
 	const PATTERNS: [&str; 9] = [
@@ -827,25 +875,27 @@ fn input_too_large(status: u16, body: Option<&Value>) -> Option<String> {
 		"request size",
 		"maximum allowed size",
 	];
+	let message = provider_message(body)?;
+	let lower = message.to_ascii_lowercase();
+	PATTERNS
+		.iter()
+		.any(|pattern| lower.contains(pattern))
+		.then_some(message)
+}
+
+/// The provider's own message, bounded and single-line so it cannot carry
+/// much of the input back.
+fn provider_message(body: Option<&Value>) -> Option<String> {
 	let message = ["/error/message", "/error/metadata/raw", "/detail"]
 		.iter()
-		.find_map(|pointer| body?.pointer(pointer).and_then(Value::as_str))
-		.unwrap_or_default();
-	let lower = message.to_ascii_lowercase();
-	(status == 413 || (status == 400 && PATTERNS.iter().any(|pattern| lower.contains(pattern))))
-		.then(|| {
-			// Bounded and single-line, so it cannot carry much of the input back.
-			let text: String = message
-				.chars()
-				.map(|c| if c.is_control() { ' ' } else { c })
-				.take(300)
-				.collect();
-			if text.trim().is_empty() {
-				format!("HTTP {status}")
-			} else {
-				text.trim().to_owned()
-			}
-		})
+		.find_map(|pointer| body?.pointer(pointer).and_then(Value::as_str))?;
+	let text: String = message
+		.chars()
+		.map(|c| if c.is_control() { ' ' } else { c })
+		.take(300)
+		.collect();
+	let text = text.trim();
+	(!text.is_empty()).then(|| text.to_owned())
 }
 
 /// The `provider_input_too_large` refusal, naming the provider, the model and
