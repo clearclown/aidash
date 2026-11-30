@@ -357,7 +357,6 @@ async fn finish(f: &Federation, worker: &Harness) -> Vec<Run> {
 /// Run gets another one (ADR 0115).
 #[rstest::rstest]
 #[tokio::test]
-#[ignore = "bug: #1242"]
 async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 	#[future(awt)]
 	#[from(common::native_application)]
