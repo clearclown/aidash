@@ -74,8 +74,12 @@ pub(super) async fn copy(
 
 	let size = u64::try_from(admitted.entry.file.size)
 		.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+	// Set once bytes may have reached the destination: a copy refused or
+	// failed before that leaves an earlier file there untouched.
+	let mut began = false;
 	let copied = async {
 		let reader = transfer::open(store, &admitted.grant, &admitted.entry, None).await?;
+		began = true;
 		files::write_stream(
 			&admitted.pod,
 			&run.id.to_string(),
@@ -101,13 +105,14 @@ pub(super) async fn copy(
 		{
 			Ok(value)
 		}
-		other => {
+		other if began => {
 			if let Err(error) = empty(&admitted, run).await {
 				tracing::warn!(run = %run.id, path = %admitted.path, %error,
 					"a refused Drive copy could not be emptied");
 			}
 			other
 		}
+		other => other,
 	}
 }
 
