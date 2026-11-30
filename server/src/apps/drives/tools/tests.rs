@@ -39,12 +39,16 @@ fn a_cursor_passes_only_files_before_it(
 }
 
 #[rstest]
-#[case::markdown("notes/a.md", true)]
-#[case::csv("data.csv", true)]
-#[case::pdf("books/a.pdf", false)]
-#[case::image("photo.png", false)]
-fn text_files_are_known_by_name(#[case] path: &str, #[case] text: bool) {
-	assert_eq!(text_path(path), text);
+#[case::markdown("text/markdown", false)]
+#[case::makefile("application/octet-stream", false)]
+#[case::pdf("application/pdf", true)]
+#[case::image("image/png", true)]
+#[case::workbook(
+	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	true
+)]
+fn only_media_that_never_hold_text_are_skipped_unread(#[case] media: &str, #[case] binary: bool) {
+	assert_eq!(binary_media(media), binary);
 }
 
 #[tokio::test]

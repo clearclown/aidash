@@ -201,7 +201,10 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 	let drives_query = db::select("drives", &tenant)
 		.order_by(Alias::new("node"), Order::Asc)
 		.to_owned();
-	let drives = db::rows::<db::Drive>(access.tx.as_mut(), &drives_query).await?;
+	let mut drives = db::rows::<db::Drive>(access.tx.as_mut(), &drives_query).await?;
+	// The cursor compares bytes, so the walk sorts by bytes too, whatever the
+	// database collation orders.
+	drives.sort_by(|a, b| a.node.cmp(&b.node));
 	let glob = input.glob.as_deref().map(simple_glob).transpose()?;
 	let mut matches = Vec::new();
 	let mut unavailable = Vec::new();
@@ -235,7 +238,9 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 		}
 		entries_query.order_by(Alias::new("path"), Order::Asc);
 		let mut readable = BTreeMap::new();
-		for entry in db::rows::<db::Entry>(access.tx.as_mut(), &entries_query).await? {
+		let mut entries = db::rows::<db::Entry>(access.tx.as_mut(), &entries_query).await?;
+		entries.sort_by(|a, b| a.file.path.cmp(&b.file.path));
+		for entry in entries {
 			let path = entry.file.path.clone();
 			if resume
 				.as_ref()
@@ -253,7 +258,7 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 			let location = json!({"node": drive.node, "path": path, "version": version});
 			if matches!(input.mode, SearchMode::Path) {
 				if path.contains(&input.query) {
-					if matches.len() == limit {
+					if matches.len() + unavailable.len() >= limit {
 						next = Some(SearchCursor {
 							query: query.clone(),
 							node: drive.node.clone(),
@@ -269,15 +274,18 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 				}
 				continue;
 			}
-			// A file without text says so; it is never skipped silently.
-			if !entry.file.media_type.starts_with("text/")
-				&& !matches!(
-					entry.file.media_type.as_str(),
-					"application/json" | "application/xml" | "application/x-ndjson"
-				) && !entry.file.media_type.ends_with("+json")
-				&& !entry.file.media_type.ends_with("+xml")
-				&& !text_path(&path)
-			{
+			// A file without text says so; it is never skipped silently. Every
+			// other file is read until it shows it is not UTF-8 text.
+			if binary_media(&entry.file.media_type) {
+				if matches.len() + unavailable.len() >= limit {
+					next = Some(SearchCursor {
+						query: query.clone(),
+						node: drive.node.clone(),
+						path,
+						line: 0,
+					});
+					break 'drives;
+				}
 				unavailable.push(json!({"drive":location,"error":"REPRESENTATION_UNAVAILABLE","media_type":entry.file.media_type}));
 				continue;
 			}
@@ -290,35 +298,47 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 			let mut line = Vec::new();
 			let mut index = 0_usize;
 			loop {
-				let read = match bounded_line(&mut reader, &mut line).await? {
+				let read = bounded_line(&mut reader, &mut line).await?;
+				let unreadable = match read {
 					Line::End => break,
-					Line::Read(read) => read,
+					Line::Read(_) => None,
 					// One very long line, such as minified JSON, names its file
 					// and the search goes on with the next one.
-					Line::TooLong => {
-						unavailable.push(
-							json!({"drive":location,"error":"SEARCH_LINE_LIMIT","line":index + 1}),
-						);
-						break;
-					}
+					Line::TooLong => Some("SEARCH_LINE_LIMIT"),
 				};
 				index += 1;
-				if index <= start_line {
+				if unreadable.is_none() && index <= start_line {
 					continue;
 				}
-				scanned += read as u64;
-				let Ok(text) = std::str::from_utf8(&line) else {
-					unavailable.push(
-						json!({"drive":location,"error":"REPRESENTATION_UNAVAILABLE","line":index}),
-					);
+				let unreadable = unreadable.or_else(|| {
+					std::str::from_utf8(&line)
+						.is_err()
+						.then_some("REPRESENTATION_UNAVAILABLE")
+				});
+				if let Some(error) = unreadable {
+					if matches.len() + unavailable.len() >= limit {
+						next = Some(SearchCursor {
+							query: query.clone(),
+							node: drive.node.clone(),
+							path: path.clone(),
+							line: index - 1,
+						});
+						break 'drives;
+					}
+					unavailable.push(json!({"drive":location,"error":error,"line":index}));
 					break;
+				}
+				let Line::Read(read) = read else {
+					unreachable!("an unreadable line ended the file above")
 				};
+				scanned += read as u64;
+				let text = std::str::from_utf8(&line).expect("checked above");
 				let body = text.trim_end_matches(['\n', '\r']);
 				let found = matcher
 					.as_ref()
 					.map_or_else(|| body.contains(&input.query), |regex| regex.is_match(body));
 				if found {
-					if matches.len() == limit {
+					if matches.len() + unavailable.len() >= limit {
 						next = Some(SearchCursor {
 							query: query.clone(),
 							node: drive.node.clone(),
@@ -391,24 +411,15 @@ async fn bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
 	}
 }
 
-/// File names whose contents are text whatever media type they were stored with.
-fn text_path(path: &str) -> bool {
-	matches!(
-		path.rsplit('.').next(),
-		Some(
-			"txt"
-				| "md" | "csv"
-				| "tsv" | "json"
-				| "jsonl" | "rs"
-				| "py" | "ts"
-				| "tsx" | "js"
-				| "jsx" | "toml"
-				| "yaml" | "yml"
-				| "sh" | "sql"
-				| "xml" | "html"
-				| "css" | "log"
-		)
-	)
+/// Media types whose files never hold searchable text.
+fn binary_media(media_type: &str) -> bool {
+	media_type.starts_with("image/")
+		|| media_type.starts_with("audio/")
+		|| media_type.starts_with("video/")
+		|| matches!(
+			media_type,
+			"application/pdf" | "application/zip" | "application/gzip" | "application/x-tar"
+		) || media_type.starts_with("application/vnd.")
 }
 
 pub(crate) async fn model_file(
