@@ -291,10 +291,19 @@ async fn a_synced_save_prunes_missing_files_and_replays_the_original_receipt(#[f
 	assert_eq!(saved[1]["unchanged"], 2, "{}", saved[1]);
 	assert_eq!(saved[1]["saved"], json!([]));
 	assert_eq!(saved[2]["removed"], json!(["notes/b.txt"]), "{}", saved[2]);
-	assert_eq!(
-		saved[3], saved[0],
-		"the replay returns the original receipt"
-	);
+	// The envelope identifies this tool call. The saved receipt identifies
+	// the original publication, even after subsequent revisions.
+	assert_ne!(saved[3]["operation_id"], saved[0]["operation_id"]);
+	for field in [
+		"area_id",
+		"revision",
+		"saved",
+		"unchanged",
+		"removed",
+		"skipped_symlinks",
+	] {
+		assert_eq!(saved[3][field], saved[0][field], "replayed {field}");
+	}
 	let manifest = p.runner.bodies("/v2/files/manifest");
 	assert_eq!(manifest.len(), 3);
 	assert_eq!(manifest[2]["missing_ok"], true);
