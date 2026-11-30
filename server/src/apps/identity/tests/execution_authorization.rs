@@ -7138,6 +7138,7 @@ impl SubnodeRig {
 						"skill_read",
 						"thread_search",
 						"drive_search",
+						"drive_copy",
 					]
 				} else {
 					&[
@@ -7147,6 +7148,7 @@ impl SubnodeRig {
 						"attachment_copy",
 						"thread_search",
 						"drive_search",
+						"drive_copy",
 					]
 				};
 				for name in narrow

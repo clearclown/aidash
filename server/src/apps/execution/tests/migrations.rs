@@ -503,9 +503,9 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0094_thread_target_kind_state"]);
+	assert_eq!(head("registry"), ["0096_reference_document_text_state"]);
 	assert_eq!(head("identity"), ["0123_goal_judge_model"]);
-	assert_eq!(head("execution"), ["0184_retire_area_holds"]);
+	assert_eq!(head("execution"), ["0185_drive_copy_contract"]);
 	assert_eq!(head("knowledge"), ["0063_drive_index_state"]);
 	assert_eq!(head("workspaces"), ["0074_thread_scratch_wipes"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
@@ -800,12 +800,15 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0185_policy_probe")
+		.get_migration("execution", "0186_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("execution".to_owned(), "0184_retire_area_holds".to_owned())]
+		vec![(
+			"execution".to_owned(),
+			"0185_drive_copy_contract".to_owned()
+		)]
 	);
 	assert!(generated.operations.is_empty());
 }
@@ -7687,14 +7690,19 @@ async fn drive_tool_contract_admits_seeded_descriptors_and_independent_default_r
 	let accepts_descriptor = async |descriptor| {
 		contract_accepts(&pool, "aidash_descriptor_is_valid", vec![descriptor]).await
 	};
-	for operation in ["drive_publish", "drive_publish_status", "drive_search"] {
+	for operation in [
+		"drive_publish",
+		"drive_publish_status",
+		"drive_search",
+		"drive_copy",
+	] {
 		let descriptor = serde_json::to_value(
 			aidash_domain::tool::providers::core_descriptor("aidash://fixture", operation).unwrap(),
 		)
 		.unwrap();
 		assert!(accepts_descriptor(descriptor.clone()).await, "{operation}");
 		let mut wrong = descriptor;
-		wrong["tier"] = if operation == "drive_search" {
+		wrong["tier"] = if matches!(operation, "drive_search" | "drive_copy") {
 			json!("sandboxed")
 		} else {
 			json!("builtin")
@@ -7715,6 +7723,10 @@ async fn drive_tool_contract_admits_seeded_descriptors_and_independent_default_r
 	};
 	assert!(accepts_agent(json!(["file_search", "drive_search"])).await);
 	assert!(!accepts_agent(json!(["drive_search", "drive_search"])).await);
+	// drive_copy is a default of its own (#1168, execution 0185).
+	assert!(accepts_agent(json!(["drive_copy"])).await);
+	assert!(accepts_agent(json!(["attachment_copy", "drive_search", "drive_copy"])).await);
+	assert!(!accepts_agent(json!(["drive_copy", "drive_copy"])).await);
 }
 
 /// The new write contract is enforced by PostgreSQL, even outside the worker.

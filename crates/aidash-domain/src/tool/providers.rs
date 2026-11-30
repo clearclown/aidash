@@ -189,7 +189,6 @@ pub fn requires_runner(operation: &str) -> bool {
 			| "live_preview_start"
 			| "live_preview_stop"
 			| "drive_publish"
-			| "drive_copy"
 			| "file_save"
 			| "file_remove"
 			| "file_copy"
