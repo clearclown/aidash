@@ -367,7 +367,7 @@ pub async fn stage(
 	);
 	validation.validate_in(&staged.revision.entry, false)?;
 	let entry = &staged.revision.entry;
-	let mut private_documents = None;
+	let mut private_documents: Option<(Entry, Value)> = None;
 	if matches!(entry.kind.as_str(), "source" | "memory")
 		&& entry.config.get("schema_version").is_some()
 	{
@@ -385,14 +385,22 @@ pub async fn stage(
 			if aidash_domain::registry::knowledge::contains_images(&documents) {
 				return Err(Error::Invalid("private reference images cannot be copied; register a new version from the originals".into()));
 			}
-			private_documents = Some(documents);
+			private_documents = Some((original, documents));
 		}
 	}
 	scope
 		.persist_revision(&staged.installation, &staged.revision)
 		.await?;
-	if let Some(documents) = private_documents {
+	if let Some((original, documents)) = private_documents {
+		let stored_text = documents.as_array().is_some_and(|documents| {
+			documents
+				.iter()
+				.any(|document| document.get("text_digest").is_some())
+		});
 		scope.insert_documents(entry, documents).await?;
+		if stored_text {
+			scope.copy_texts(&original, entry).await?;
+		}
 	}
 	scope.save_provenance(entry, &staged.provenance).await?;
 	let mut copies = scope

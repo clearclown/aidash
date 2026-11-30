@@ -225,4 +225,13 @@ impl PrivateKnowledgeScope for TenantRegistration<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn insert_texts(
+		&mut self,
+		entry: &Entry,
+		texts: Vec<aidash_domain::registry::knowledge::StoredText>,
+	) -> Result<()> {
+		transaction_records::insert_texts(&mut **self.access.tx, entry, texts)
+			.await
+			.map_err(Into::into)
+	}
 }

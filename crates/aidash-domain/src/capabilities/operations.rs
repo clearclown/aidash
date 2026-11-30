@@ -9,6 +9,9 @@ pub enum FileScope {
 	Working,
 	References,
 	Received,
+	/// An Agent version's Reference Documents, read by the Runs of that
+	/// version only (#624).
+	ReferenceDocuments,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MountedFile {
@@ -79,6 +82,7 @@ pub fn has_input_path_collision(files: &[MountedFile]) -> bool {
 			FileScope::Working => 0,
 			FileScope::References => 1,
 			FileScope::Received => 2,
+			FileScope::ReferenceDocuments => 3,
 		};
 		if !seen.insert((scope, file.path.as_str())) {
 			return true;

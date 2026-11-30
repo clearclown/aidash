@@ -56,6 +56,9 @@ impl From<FileEntry> for MountedFile {
 					aidash_domain::capabilities::operations::FileScope::References
 				}
 				FileScope::Received => aidash_domain::capabilities::operations::FileScope::Received,
+				FileScope::ReferenceDocuments => {
+					aidash_domain::capabilities::operations::FileScope::ReferenceDocuments
+				}
 			},
 			provenance: file.provenance,
 		}
@@ -75,6 +78,9 @@ impl From<MountedFile> for FileEntry {
 					FileScope::References
 				}
 				aidash_domain::capabilities::operations::FileScope::Received => FileScope::Received,
+				aidash_domain::capabilities::operations::FileScope::ReferenceDocuments => {
+					FileScope::ReferenceDocuments
+				}
 			},
 			provenance: file.provenance,
 		}

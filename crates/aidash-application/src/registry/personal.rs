@@ -4,7 +4,10 @@ use crate::{
 	Error, Result,
 	ports::registry::{DefinitionLookup, PrivateKnowledgeRead, PrivateKnowledgeScope},
 };
-use aidash_domain::registry::{AgentConfig, Entry, ReferenceDocument, knowledge};
+use aidash_domain::registry::{
+	AgentConfig, Entry, ReferenceDocument,
+	knowledge::{self, delivery},
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -63,13 +66,11 @@ pub async fn prepare(
 	draft: PersonalDraft,
 	node: &str,
 ) -> Result<PersonalRegistration> {
-	let visible = knowledge::visible_documents(&draft.documents)?;
 	let (canonical, _) = knowledge::canonical_documents(&draft.documents)?;
 	let documents = serde_json::to_value(&canonical)?;
-	let raw_documents = serde_json::to_value(draft.documents)?;
+	let raw_documents = serde_json::to_value(&draft.documents)?;
 	let mut entry = draft.entry;
 	let source = super::bindings::private::attach(&mut entry, node, &documents)?;
-	let context = json!({"reference_documents":visible});
 
 	let mut preview = super::bindings::private::Preview {
 		scope,
@@ -96,7 +97,10 @@ pub async fn prepare(
 		false,
 	)
 	.await?;
-	validation.bound_prompt_headroom(&snapshot, &context)?;
+	// Measure what a Run of this version would send: the documents, or their
+	// table of contents when they are too large to send whole (#624).
+	let visible = draft_documents(&draft.documents, &snapshot)?;
+	validation.bound_prompt_headroom(&snapshot, &json!({"reference_documents":visible}))?;
 	entry.binding_normalization = snapshot
 		.definitions
 		.iter()
@@ -175,6 +179,9 @@ pub async fn register(
 	scope
 		.insert_documents(&registration.source, registration.documents)
 		.await?;
+	scope
+		.insert_texts(&registration.source, knowledge::stored_texts(&documents))
+		.await?;
 	if let Some(collection) = image_collection {
 		scope
 			.insert_image_data(&registration.source, image_data)
@@ -223,14 +230,149 @@ pub async fn load(scope: &mut dyn PrivateKnowledgeRead, entry: &Entry) -> Result
 	Ok(documents)
 }
 
-/// Automatic references follow each admitted Source before touching its private store.
-/// Manual document reads continue through `load`, including OnDemand Sources.
-pub async fn automatic_documents(
-	scope: &mut dyn PrivateKnowledgeRead,
-	bindings: &[aidash_domain::registry::bindings::ResolvedBinding],
+/// The Reference Document budgets of the snapshot's model (#624). They come
+/// from the model's declared limits, so they are the same at registration and
+/// on every step of every Run of the version.
+pub fn reference_budget(
+	snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
+) -> Result<delivery::Budget> {
+	let config = AgentConfig::from_snapshot(snapshot)?;
+	let model = snapshot
+		.definitions
+		.iter()
+		.find(|definition| {
+			definition.identity.registry_deployment == snapshot.agent.registry_deployment
+				&& definition.identity.local() == config.model
+		})
+		.ok_or_else(|| Error::NotFound(config.model.id.clone()))?;
+	let model = aidash_domain::model::ModelConfig::from_stored(model.definition.config.clone())?;
+	Ok(budget_for_model(&model))
+}
+
+pub fn budget_for_model(model: &aidash_domain::model::ModelConfig) -> delivery::Budget {
+	delivery::Budget::from_stable_quota(aidash_domain::context::stable_snapshot_quota(
+		model.context_window,
+		model.output_token_limit(),
+	))
+}
+
+/// What a Run would send of documents that are not registered yet, such as a
+/// draft's or a registration's input, whose texts are inline.
+pub fn draft_documents(
+	documents: &[ReferenceDocument],
+	snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
 ) -> Result<Value> {
+	if documents.is_empty() {
+		return Ok(json!([]));
+	}
+	let budget = reference_budget(snapshot)?;
+	render_inline(documents, &budget)
+}
+
+/// [`draft_documents`] for a caller that already knows its budget.
+pub fn render_inline(documents: &[ReferenceDocument], budget: &delivery::Budget) -> Result<Value> {
+	if documents.is_empty() {
+		return Ok(json!([]));
+	}
+	delivery::render(
+		&delivery::Listed::all("draft", "0.0.0", documents.to_vec()),
+		budget,
+	)
+	.map_err(Into::into)
+}
+
+/// The Reference Documents of these private Sources, in order.
+pub async fn listed(
+	scope: &mut dyn PrivateKnowledgeRead,
+	sources: &[Entry],
+) -> Result<Vec<delivery::Listed>> {
+	let mut listed = Vec::new();
+	for source in sources {
+		let stored: Vec<ReferenceDocument> = serde_json::from_value(load(scope, source).await?)?;
+		listed.extend(delivery::Listed::all(&source.id, &source.version, stored));
+	}
+	Ok(listed)
+}
+
+/// Load the stored texts of the listed documents of `source` that are not
+/// loaded. Each text must match the digest its record carries.
+pub async fn load_texts(
+	scope: &mut dyn PrivateKnowledgeRead,
+	source: &Entry,
+	listed: &mut [delivery::Listed],
+) -> Result<()> {
+	if listed
+		.iter()
+		.filter(|item| item.source_id == source.id && item.source_version == source.version)
+		.all(delivery::Listed::text_loaded)
+	{
+		return Ok(());
+	}
+	for (index, text) in scope.texts(source).await? {
+		let Some(item) = listed.iter_mut().find(|item| {
+			item.source_id == source.id
+				&& item.source_version == source.version
+				&& item.index == index
+		}) else {
+			continue;
+		};
+		if item.text_loaded() {
+			continue;
+		}
+		if item.document.text_digest.as_deref()
+			!= Some(
+				aidash_domain::semantic::indexing::content_digest_bytes(text.as_bytes()).as_str(),
+			) {
+			return Err(Error::Conflict(
+				"private document text digest mismatch".into(),
+			));
+		}
+		item.document.text = text;
+	}
+	Ok(())
+}
+
+/// The `reference_documents` value for these private Sources: the documents,
+/// or their table of contents. Stored texts are read only when the set could
+/// be sent whole.
+pub async fn deliver(
+	scope: &mut dyn PrivateKnowledgeRead,
+	sources: &[Entry],
+	budget: &delivery::Budget,
+) -> Result<Value> {
+	let mut listed = listed(scope, sources).await?;
+	if listed.is_empty() {
+		return Ok(json!([]));
+	}
+	if delivery::may_load_full(&listed, budget) {
+		for source in sources {
+			load_texts(scope, source, &mut listed).await?;
+		}
+	}
+	delivery::render(&listed, budget).map_err(Into::into)
+}
+
+/// The private Sources a Run reads its automatic references from, in binding order.
+pub fn automatic_sources(
+	bindings: &[aidash_domain::registry::bindings::ResolvedBinding],
+) -> Result<Vec<Entry>> {
+	sources(bindings, false)
+}
+
+/// Every private Source of a Run, OnDemand ones included: an Agent may open
+/// any of them with `file_read` in scope `reference_documents`.
+pub fn readable_sources(
+	bindings: &[aidash_domain::registry::bindings::ResolvedBinding],
+) -> Result<Vec<Entry>> {
+	sources(bindings, true)
+}
+
+fn sources(
+	bindings: &[aidash_domain::registry::bindings::ResolvedBinding],
+	on_demand: bool,
+) -> Result<Vec<Entry>> {
 	use aidash_domain::registry::bindings::sources::{NativeSource, validate_definition};
-	let mut documents = Vec::new();
+	let mut sources = Vec::new();
 	for binding in bindings
 		.iter()
 		.filter(|binding| binding.excluded_reason.is_none() && binding.definition.kind == "source")
@@ -239,27 +381,29 @@ pub async fn automatic_documents(
 			continue;
 		};
 		if !matches!(descriptor.source, NativeSource::PrivateReferences { .. })
-			|| descriptor
-				.context_source
-				.as_ref()
-				.is_some_and(|declaration| {
-					matches!(
-						declaration.pin,
-						aidash_domain::context::source::PinPolicy::OnDemand
-					)
-				}) {
+			|| (!on_demand
+				&& descriptor
+					.context_source
+					.as_ref()
+					.is_some_and(|declaration| {
+						matches!(
+							declaration.pin,
+							aidash_domain::context::source::PinPolicy::OnDemand
+						)
+					})) {
 			continue;
 		}
-		let value = load(scope, &binding.definition).await?;
-		let stored: Vec<ReferenceDocument> = serde_json::from_value(value)?;
-		let visible = knowledge::visible_documents(&stored)?;
-		documents.extend(
-			visible
-				.as_array()
-				.ok_or_else(|| Error::Invalid("private Source requires a document list".into()))?
-				.iter()
-				.cloned(),
-		);
+		sources.push(binding.definition.clone());
 	}
-	Ok(json!(documents))
+	Ok(sources)
+}
+
+/// Automatic references follow each admitted Source before touching its private store.
+/// Manual document reads continue through `load`, including OnDemand Sources.
+pub async fn automatic_documents(
+	scope: &mut dyn PrivateKnowledgeRead,
+	bindings: &[aidash_domain::registry::bindings::ResolvedBinding],
+	budget: &delivery::Budget,
+) -> Result<Value> {
+	deliver(scope, &automatic_sources(bindings)?, budget).await
 }

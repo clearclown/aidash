@@ -123,12 +123,22 @@ impl Definitions for Scope {
 	async fn definition(&self, _: &RunMetadata, _: &str, _: &str) -> Result<Entry> {
 		panic!("headroom reads only the admitted closure")
 	}
-	async fn documents(&self, _: &RunMetadata, entry: &Entry) -> Result<Value> {
+	async fn documents(
+		&self,
+		_: &RunMetadata,
+		sources: &[Entry],
+		_: &aidash_domain::registry::knowledge::delivery::Budget,
+	) -> Result<Value> {
 		self.trace.lock().unwrap().push("documents".into());
 		if self.document_error {
 			Err(Error::External("private contents unavailable".into()))
 		} else {
-			Ok(json!([format!("private instruction from {}", entry.id)]))
+			Ok(json!(
+				sources
+					.iter()
+					.map(|entry| format!("private instruction from {}", entry.id))
+					.collect::<Vec<_>>()
+			))
 		}
 	}
 	fn validation(&self) -> DefinitionValidation {
@@ -226,7 +236,7 @@ async fn multiple_private_sources_share_one_flat_prompt_document_list(
 	assert_eq!(request(&scope, &run).await.unwrap(), expected);
 	assert_eq!(
 		*scope.trace.lock().unwrap(),
-		["snapshot", "documents", "documents", "contracts"]
+		["snapshot", "documents", "contracts"]
 	);
 }
 

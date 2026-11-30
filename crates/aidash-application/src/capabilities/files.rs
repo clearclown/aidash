@@ -483,6 +483,22 @@ async fn dispatch(
 				)
 				.await?
 		}
+		"file_read" if input["scope"] == "reference_documents" => {
+			let mut input = input;
+			if let Some(object) = input.as_object_mut() {
+				object.remove("scope");
+			}
+			let selection: FileRead =
+				serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+			if matches!(selection.representation, Representation::ModelInput) {
+				return Err(Error::Invalid(
+					"REPRESENTATION_UNAVAILABLE: a Reference Document is read as text or metadata"
+						.into(),
+				));
+			}
+			let documents = reference_documents(scope, run, area).await?;
+			read(scope, &documents, selection).await?
+		}
 		"file_read" => {
 			let selection: FileRead =
 				serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
@@ -517,9 +533,18 @@ async fn dispatch(
 		"file_search" => {
 			let selection: FileSearch =
 				serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+			if selection.scope == FileScope::ReferenceDocuments {
+				let documents = reference_documents(scope, run, area).await?;
+				return tokio::time::timeout(
+					std::time::Duration::from_secs(scope.limits()?.search_seconds),
+					search(scope, &documents, selection),
+				)
+				.await
+				.map_err(|_| Error::Invalid("SEARCH_TIME_LIMIT".into()))?;
+			}
 			if selection.scope != FileScope::References {
 				return Err(Error::Invalid(
-					"file_search addresses the Scratch Space or the Run's Reference set".into(),
+					"file_search addresses the Scratch Space, the Run's Reference set or its Reference Documents".into(),
 				));
 			}
 			let config = settings(scope, run).await?;
@@ -534,6 +559,18 @@ async fn dispatch(
 		}
 		_ => return Err(Error::Forbidden),
 	})
+}
+/// The Run's Reference Documents as an Area manifest, under the Run's current
+/// settings: only Runs of the Agent version whose Sources hold them see them.
+async fn reference_documents(
+	scope: &mut dyn FileScopePort,
+	run: &RunMetadata,
+	area: &Area,
+) -> Result<Area> {
+	settings(scope, run).await?;
+	let mut documents = area.clone();
+	documents.manifest = json!(scope.reference_documents(run).await?);
+	Ok(documents)
 }
 /// Shape a tool result as the Envelope Agents read.
 pub fn envelope(
@@ -617,13 +654,19 @@ pub async fn read(scope: &mut dyn FileScopePort, area: &Area, input: FileRead) -
 	if limit == 0 || limit > scope.limits()?.read_bytes || offset as u64 > file.size {
 		return Err(Error::Invalid("INVALID_READ_RANGE".into()));
 	}
-	let mut object = tokio::time::timeout(
-		std::time::Duration::from_secs(scope.limits()?.search_seconds),
-		scope.open(&file),
-	)
-	.await
-	.map_err(|_| Error::Invalid("READ_TIME_LIMIT".into()))??;
-	let bytes = object.read_range(offset as u64, limit as u64).await?;
+	let bytes = if file.scope == FileScope::ReferenceDocuments {
+		scope
+			.reference_document_range(&file, offset as u64, limit as u64)
+			.await?
+	} else {
+		let mut object = tokio::time::timeout(
+			std::time::Duration::from_secs(scope.limits()?.search_seconds),
+			scope.open(&file),
+		)
+		.await
+		.map_err(|_| Error::Invalid("READ_TIME_LIMIT".into()))??;
+		object.read_range(offset as u64, limit as u64).await?
+	};
 	let text = match std::str::from_utf8(&bytes) {
 		Ok(text) => text,
 		Err(error) if error.error_len().is_none() => {

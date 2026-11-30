@@ -11,7 +11,9 @@ mod native_database;
 #[path = "../../execution/tests/provider_fixtures.rs"]
 mod provider_fixtures;
 
-use aidash_server::apps::registry::models::{AgentKnowledge, AgentKnowledgeImage};
+use aidash_server::apps::registry::models::{
+	AgentKnowledge, AgentKnowledgeImage, AgentKnowledgeText,
+};
 use aidash_server::{context, harness::Harness, knowledge, registry::Entry, tool};
 use endpoint::assert_json;
 use execution_fixtures::{ExecutionFixture, execution};
@@ -283,7 +285,19 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 		.get_with_db(&mut app.database.lease.handle())
 		.await
 		.unwrap();
-	assert_eq!(documents.documents[0]["text"], expected_text);
+	// The record keeps the text's size and digest; the text is stored apart (#624).
+	assert_eq!(documents.documents[0]["text"], "");
+	assert_eq!(
+		documents.documents[0]["text_size"],
+		expected_text.as_str().unwrap().len()
+	);
+	let stored = AgentKnowledgeText::objects()
+		.filter(AgentKnowledgeText::field_agent_key().eq(source["id"].as_str().unwrap()))
+		.filter(AgentKnowledgeText::field_agent_version().eq(source["version"].as_str().unwrap()))
+		.get_with_db(&mut app.database.lease.handle())
+		.await
+		.unwrap();
+	assert_eq!(stored.bytes, expected_text.as_str().unwrap().as_bytes());
 	let mut changed = input.clone();
 	changed["documents"][0]["text"] = json!("Different");
 	assert_eq!(personal(subject, key, changed).await.0, 409);
@@ -306,7 +320,9 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 			.unwrap(),
 		knowledge::load(&f.registry, &tenant, &entry).await.unwrap()
 	);
+	// A text document needs text; a PDF without a text layer registers (#1168).
 	let mut invalid = input;
+	invalid["documents"][0]["media_type"] = json!("text/plain");
 	invalid["documents"][0]["text"] = json!(" ");
 	assert_eq!(personal(subject, Uuid::new_v4(), invalid).await.0, 400);
 	let model = &entry.config["model"];
@@ -354,10 +370,15 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 		.try_recv()
 		.unwrap_or_else(|error| panic!("no inference ({error}): {}", diagnostic_state["runs"]));
 	let context: Value = crate::native_request::captured_context(&body);
-	assert_eq!(
-		context["snapshot"]["reference_documents"][0]["text"],
-		expected_text
-	);
+	let delivered = &context["snapshot"]["reference_documents"];
+	if large_documents {
+		// Too large to send whole: the request carries a table of contents.
+		let line = delivered["table_of_contents"][0].as_str().unwrap();
+		assert!(line.contains("| private.pdf |"), "{delivered}");
+		assert!(!delivered.to_string().contains("PRIVATE-REFERENCE-123"));
+	} else {
+		assert_eq!(delivered[0]["text"], expected_text);
+	}
 	let instructions = body["messages"][0]["content"].as_str().unwrap();
 	assert!(instructions.contains("Use the provided reference documents."));
 	assert!(!instructions.contains("PRIVATE-REFERENCE-123"));

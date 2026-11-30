@@ -5,9 +5,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// Total original image bytes accepted in one private reference set.
-pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
-
 /// Identify image-bearing private documents before a copy or transfer.
 pub fn contains_images(documents: &Value) -> bool {
 	documents.as_array().is_some_and(|documents| {
@@ -30,17 +27,24 @@ pub struct ValidatedImage {
 }
 
 /// Validate the entire reference set before the first embedding request.
+///
+/// The set has no count, text or image byte cap (#1168): a large set is sent
+/// as a table of contents (`delivery`), and the Tenant's storage bounds what
+/// it holds.
 pub fn validated_images(documents: &[ReferenceDocument]) -> Result<Vec<ValidatedImage>> {
-	if documents.is_empty() || documents.len() > 8 {
+	if documents.is_empty() {
 		return Err(Error::Invalid("invalid reference document count".into()));
 	}
 	let mut images = Vec::new();
-	let mut image_total = 0_usize;
-	let mut text_total = 0_usize;
 	for (document_index, document) in documents.iter().enumerate() {
 		if document.image_digest.is_some() || document.image_size.is_some() {
 			return Err(Error::Invalid(
 				"reference image metadata is read-only".into(),
+			));
+		}
+		if document.text_digest.is_some() || document.text_size.is_some() {
+			return Err(Error::Invalid(
+				"reference text metadata is read-only".into(),
 			));
 		}
 		if document.name.contains('\0') {
@@ -50,36 +54,37 @@ pub fn validated_images(documents: &[ReferenceDocument]) -> Result<Vec<Validated
 			return Err(Error::Invalid("invalid reference document name".into()));
 		}
 		if let Some(bytes) = image_bytes(document)? {
-			image_total = image_total
-				.checked_add(bytes.len())
-				.ok_or_else(|| Error::Invalid("reference image limit exceeded".into()))?;
-			if image_total > MAX_IMAGE_BYTES {
-				return Err(Error::Invalid("reference image limit exceeded".into()));
-			}
 			images.push(ValidatedImage {
 				document_index,
 				media_type: document.media_type.clone(),
 				bytes,
 			});
 		} else {
-			validate_text(std::slice::from_ref(document))?;
-			text_total = text_total
-				.checked_add(document.text.len())
-				.ok_or_else(|| Error::Invalid("reference text limit exceeded".into()))?;
+			validate_text(document)?;
 		}
-	}
-	if text_total > 65536 {
-		return Err(Error::Invalid("reference text limit exceeded".into()));
 	}
 	Ok(images)
 }
 
-/// Separate image bytes from the source document identity and run context.
+/// Separate image bytes and extracted text from the source document identity
+/// and run context. The stored record keeps each text's size and digest; the
+/// text itself is stored apart (`stored_texts`), so a request that sends only
+/// the table of contents never reads it (#624).
 pub fn canonical_documents(
 	documents: &[ReferenceDocument],
 ) -> Result<(Vec<ReferenceDocument>, Value)> {
 	let images = validated_images(documents)?;
 	let mut canonical = documents.to_vec();
+	for document in canonical
+		.iter_mut()
+		.filter(|document| document.data_base64.is_none())
+	{
+		let text = std::mem::take(&mut document.text);
+		document.text_size = Some(text.len() as u64);
+		document.text_digest = Some(crate::semantic::indexing::content_digest_bytes(
+			text.as_bytes(),
+		));
+	}
 	let mut stored = Vec::with_capacity(images.len());
 	for image in images {
 		let document = &mut canonical[image.document_index];
@@ -195,7 +200,6 @@ impl ImageCollection {
 			|| semver::Version::parse(agent_version).is_err()
 			|| embedding.kind != "embedding"
 			|| documents.is_empty()
-			|| documents.len() > 8
 		{
 			return Err(Error::Invalid("invalid reference image collection".into()));
 		}
@@ -343,32 +347,32 @@ pub fn image_bytes(document: &ReferenceDocument) -> Result<Option<Vec<u8>>> {
 	let Some(encoded) = &document.data_base64 else {
 		return Ok(None);
 	};
-	if encoded.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 || !document.text.is_empty() {
+	if !document.text.is_empty() {
 		return Err(Error::Invalid(
-			"invalid or oversized reference image".into(),
+			"a reference image carries no extracted text".into(),
 		));
 	}
 	let bytes = STANDARD
 		.decode(encoded)
 		.map_err(|_| Error::Invalid("invalid reference image encoding".into()))?;
-	if bytes.len() > MAX_IMAGE_BYTES {
-		return Err(Error::Invalid(
-			"invalid or oversized reference image".into(),
-		));
-	}
 	crate::provider::validate_image(&document.media_type, &bytes)?;
 	Ok(Some(bytes))
 }
 
 /// Text remains available as before; an image contributes only its name
-/// until the Agent explicitly opens a retrieved match.
+/// until the Agent explicitly opens a retrieved match. A document loaded in
+/// full carries its name, media type and text; stored-text bookkeeping stays
+/// out of the request.
 pub fn visible_documents(documents: &[ReferenceDocument]) -> Result<Value> {
 	let mut visible = Vec::with_capacity(documents.len());
 	for document in documents {
 		if document.data_base64.is_some() || document.media_type.starts_with("image/") {
 			visible.push(serde_json::json!({"name":document.name}));
 		} else {
-			visible.push(serde_json::to_value(document)?);
+			let mut shown = document.clone();
+			shown.text_size = None;
+			shown.text_digest = None;
+			visible.push(serde_json::to_value(shown)?);
 		}
 	}
 	Ok(Value::Array(visible))
@@ -378,42 +382,70 @@ pub fn validate(documents: &[ReferenceDocument]) -> Result<()> {
 	validated_images(documents).map(|_| ())
 }
 
-fn validate_text(documents: &[ReferenceDocument]) -> Result<()> {
-	if documents.is_empty()
-		|| documents.len() > 8
-		|| documents.iter().map(|d| d.text.len()).sum::<usize>() > 65536
-	{
+/// A text document has no size cap. A PDF may carry no text at all, such as
+/// a scan without a text layer: its pages are read as images (#1168).
+fn validate_text(d: &ReferenceDocument) -> Result<()> {
+	if d.data_base64.is_some() {
+		return Err(Error::Invalid("unexpected image in text validation".into()));
+	}
+	if d.name.contains('\0') || d.text.contains('\0') {
+		return Err(Error::Invalid("reference document names and text must not contain NUL characters; decode text as UTF-8 before upload".into()));
+	}
+	let pdf = d.media_type == "application/pdf";
+	if d.name.trim().is_empty()
+		|| d.name.len() > 255
+		|| (!pdf && d.text.trim().is_empty())
+		|| !matches!(
+			d.media_type.as_str(),
+			"application/pdf"
+				| "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+				| "text/plain"
+		) {
 		return Err(Error::Invalid(
-			"attach 1..8 reference documents with at most 64 KiB of extracted text in total".into(),
+			"invalid or empty reference document: use a PDF, an XLSX workbook or UTF-8 text".into(),
 		));
 	}
-	for d in documents {
-		if d.data_base64.is_some() {
-			return Err(Error::Invalid("unexpected image in text validation".into()));
-		}
-		if d.name.contains('\0') || d.text.contains('\0') {
-			return Err(Error::Invalid("reference document names and text must not contain NUL characters; decode text as UTF-8 before upload".into()));
-		}
-		if d.name.trim().is_empty()
-			|| d.name.len() > 255
-			|| d.text.trim().is_empty()
-			|| !matches!(
-				d.media_type.as_str(),
-				"application/pdf"
-					| "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-					| "text/plain"
-			) {
-			return Err(Error::Invalid(
-				"invalid or empty reference document; scanned PDFs require OCR before upload"
-					.into(),
-			));
-		}
+	if d.bookmarks.iter().any(|bookmark| {
+		bookmark.page == 0
+			|| d.pages.is_some_and(|pages| bookmark.page > pages)
+			|| bookmark.title.contains('\0')
+	}) {
+		return Err(Error::Invalid(
+			"reference document bookmarks must point at one of its pages".into(),
+		));
 	}
 	Ok(())
+}
+
+/// Extracted text kept apart from its document record, keyed by the
+/// document's index in the set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredText {
+	pub document_index: usize,
+	pub size: u64,
+	pub sha256: String,
+	pub text: String,
+}
+
+/// The extracted texts of a validated set, for storage beside its canonical
+/// records. Images carry no text and have no entry.
+pub fn stored_texts(documents: &[ReferenceDocument]) -> Vec<StoredText> {
+	documents
+		.iter()
+		.enumerate()
+		.filter(|(_, document)| document.data_base64.is_none())
+		.map(|(document_index, document)| StoredText {
+			document_index,
+			size: document.text.len() as u64,
+			sha256: crate::semantic::indexing::content_digest_bytes(document.text.as_bytes()),
+			text: document.text.clone(),
+		})
+		.collect()
 }
 
 pub fn digest(value: &Value) -> String {
 	format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
 }
+pub mod delivery;
 #[cfg(test)]
 mod tests;

@@ -139,6 +139,10 @@ pub trait StagingScope: crate::ports::registry::PrivateKnowledgeRead {
 	) -> Result<()>;
 	async fn insert_documents(&mut self, entry: &Entry, documents: serde_json::Value)
 	-> Result<()>;
+	/// Copy the stored Reference Document texts of `original` to `entry`.
+	async fn copy_texts(&mut self, _original: &Entry, _entry: &Entry) -> Result<()> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn save_provenance(
 		&mut self,
 		entry: &Entry,

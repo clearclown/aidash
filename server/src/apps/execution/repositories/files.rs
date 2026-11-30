@@ -43,6 +43,36 @@ fn missing() -> Error {
 	Error::External("file repository scope invariant".into())
 }
 
+mod reference_documents;
+
+/// A Reference Document text held for one search pass.
+struct TextReader {
+	bytes: Vec<u8>,
+	offset: usize,
+}
+
+#[async_trait]
+impl VerifiedFile for TextReader {
+	async fn read_range(&mut self, offset: u64, limit: u64) -> Result<Vec<u8>> {
+		let start =
+			usize::try_from(offset).map_err(|_| Error::Invalid("INVALID_READ_RANGE".into()))?;
+		if start > self.bytes.len() {
+			return Err(Error::Invalid("INVALID_READ_RANGE".into()));
+		}
+		let end = self
+			.bytes
+			.len()
+			.min(start.saturating_add(usize::try_from(limit).unwrap_or(usize::MAX)));
+		Ok(self.bytes[start..end].to_vec())
+	}
+	async fn fill_buf(&mut self) -> Result<&[u8]> {
+		Ok(&self.bytes[self.offset..])
+	}
+	fn consume(&mut self, count: usize) {
+		self.offset = self.bytes.len().min(self.offset + count);
+	}
+}
+
 #[async_trait]
 impl VerifiedFile for Reader {
 	async fn read_range(&mut self, offset: u64, limit: u64) -> Result<Vec<u8>> {
@@ -326,7 +356,31 @@ impl FileScopePort for Scope<'_> {
 		.map_err(Into::into)
 	}
 
+	async fn reference_documents(&mut self, _run: &RunMetadata) -> Result<Vec<MountedFile>> {
+		let snapshot = self.binding_snapshot()?.clone();
+		reference_documents::files(self.access, &snapshot)
+			.await
+			.map_err(Into::into)
+	}
+
+	async fn reference_document_range(
+		&mut self,
+		file: &MountedFile,
+		offset: u64,
+		limit: u64,
+	) -> Result<Vec<u8>> {
+		let snapshot = self.binding_snapshot()?.clone();
+		reference_documents::range(self.access, &snapshot, file, offset, limit)
+			.await
+			.map_err(Into::into)
+	}
+
 	async fn open(&mut self, file: &MountedFile) -> Result<Box<dyn VerifiedFile>> {
+		if file.scope == aidash_domain::capabilities::operations::FileScope::ReferenceDocuments {
+			let snapshot = self.binding_snapshot()?.clone();
+			let bytes = reference_documents::text(self.access, &snapshot, file).await?;
+			return Ok(Box::new(TextReader { bytes, offset: 0 }));
+		}
 		let row: FileEntry = file.clone().into();
 		let file = self
 			.store

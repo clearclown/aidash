@@ -8,6 +8,7 @@ pub enum FileScope {
 	Working,
 	References,
 	Received,
+	ReferenceDocuments,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -396,6 +397,10 @@ use uuid::Uuid;
 pub struct ToolFileRead {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub drive: Option<aidash_domain::drive::FileLocation>,
+	/// Only `reference_documents`: read one of your Reference Documents by the
+	/// `file_id` its table of contents or a `file_search` result shows.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub scope: Option<ToolFileScope>,
 	/// A Reference file. Leave it out to read `path`.
 	pub file_id: Option<Uuid>,
 	/// A file in the Scratch Space, relative to its root. Leave out `file_id`.
@@ -412,6 +417,8 @@ pub struct ToolFileRead {
 pub enum ToolFileScope {
 	Drive,
 	References,
+	/// Your Agent version's Reference Documents (#624).
+	ReferenceDocuments,
 	Scratch,
 }
 

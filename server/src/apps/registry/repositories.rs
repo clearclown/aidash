@@ -235,19 +235,67 @@ impl Registry {
 			})
 			.await
 	}
-	/// Automatic context excludes OnDemand before private payload reads.
+	/// Automatic context excludes OnDemand before private payload reads. A
+	/// set too large to send whole becomes its table of contents (#624).
 	pub(crate) async fn automatic_documents(
 		&self,
 		tenant: &TenantName,
-		bindings: &[aidash_domain::registry::bindings::ResolvedBinding],
+		snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
 	) -> Result<Value> {
+		let budget = aidash_application::registry::personal::reference_budget(snapshot)?;
 		self.pool
 			.atomic(&scope(tenant), async |tx| {
 				Ok(aidash_application::registry::personal::automatic_documents(
 					&mut OrmScope::new(tx, tenant),
-					bindings,
+					&snapshot.bindings,
+					&budget,
 				)
 				.await?)
+			})
+			.await
+	}
+	/// The `reference_documents` value for these private Sources under `budget`.
+	pub(crate) async fn deliver_documents(
+		&self,
+		tenant: &TenantName,
+		sources: &[Entry],
+		budget: &aidash_domain::registry::knowledge::delivery::Budget,
+	) -> Result<Value> {
+		self.pool
+			.atomic(&scope(tenant), async |tx| {
+				Ok(aidash_application::registry::personal::deliver(
+					&mut OrmScope::new(tx, tenant),
+					sources,
+					budget,
+				)
+				.await?)
+			})
+			.await
+	}
+	/// The Reference Documents of these private Sources, with their stored
+	/// texts when `texts` is set.
+	pub(crate) async fn reference_listed(
+		&self,
+		tenant: &TenantName,
+		sources: &[Entry],
+		texts: bool,
+	) -> Result<Vec<aidash_domain::registry::knowledge::delivery::Listed>> {
+		self.pool
+			.atomic(&scope(tenant), async |tx| {
+				let mut scope = OrmScope::new(tx, tenant);
+				let mut listed =
+					aidash_application::registry::personal::listed(&mut scope, sources).await?;
+				if texts {
+					for source in sources {
+						aidash_application::registry::personal::load_texts(
+							&mut scope,
+							source,
+							&mut listed,
+						)
+						.await?;
+					}
+				}
+				Ok(listed)
 			})
 			.await
 	}
@@ -518,12 +566,18 @@ impl<E: OrmExecutor> PrivateKnowledgeRead for OrmScope<'_, E> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn texts(&mut self, entry: &Entry) -> aidash_application::Result<Vec<(usize, String)>> {
+		records::texts(self.db, self.tenant, entry)
+			.await
+			.map_err(Into::into)
+	}
 }
 async fn private_documents<E: OrmExecutor>(
 	connection: &mut E,
 	tenant: &TenantName,
 	entry: &Entry,
 ) -> Result<Value> {
+	let mut sources = vec![];
 	if entry.kind == "agent" {
 		let input: aidash_domain::registry::bindings::AgentBindings =
 			serde_json::from_value(entry.config.clone())?;
@@ -535,7 +589,6 @@ async fn private_documents<E: OrmExecutor>(
 			})?
 			.registry_deployment
 			.as_str();
-		let mut documents = vec![];
 		for binding in input
 			.bindings
 			.iter()
@@ -563,34 +616,23 @@ async fn private_documents<E: OrmExecutor>(
 			) {
 				continue;
 			}
-			let value = aidash_application::registry::personal::load(
-				&mut OrmScope::new(&mut *connection, tenant),
-				&source,
-			)
-			.await?;
-			let stored: Vec<aidash_domain::registry::ReferenceDocument> =
-				serde_json::from_value(value)?;
-			let value = aidash_domain::registry::knowledge::visible_documents(&stored)?;
-			documents.extend(
-				value
-					.as_array()
-					.ok_or_else(|| {
-						crate::Error::Invalid("private Source requires a document list".into())
-					})?
-					.iter()
-					.cloned(),
-			);
+			sources.push(source);
 		}
-		return Ok(serde_json::json!(documents));
+	} else {
+		sources.push(entry.clone());
 	}
-	let value = aidash_application::registry::personal::load(
-		&mut OrmScope::new(&mut *connection, tenant),
-		entry,
-	)
-	.await?;
-	let stored: Vec<aidash_domain::registry::ReferenceDocument> = serde_json::from_value(value)?;
+	// A manual read sees every document whole, its stored text included.
+	let mut scope = OrmScope::new(&mut *connection, tenant);
+	let mut listed = aidash_application::registry::personal::listed(&mut scope, &sources).await?;
+	for source in &sources {
+		aidash_application::registry::personal::load_texts(&mut scope, source, &mut listed).await?;
+	}
+	let documents = listed
+		.into_iter()
+		.map(|item| item.document)
+		.collect::<Vec<_>>();
 	Ok(aidash_domain::registry::knowledge::visible_documents(
-		&stored,
+		&documents,
 	)?)
 }
 
