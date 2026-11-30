@@ -8,7 +8,7 @@ import {
 } from "./components/ui/popover";
 import { Alert, Disclosure, Hint, pairClass } from "./components/patterns";
 import { cn } from "./lib/utils";
-import { useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Check, ChevronsUpDown, Ellipsis, Star } from "lucide-react";
 import { openrouterModels } from "./generated/aidash";
@@ -160,6 +160,14 @@ export function OpenRouterModelPicker({
   const selected = models.find((m) => m.id === selectedId);
   const efforts = effortOptions(selected?.reasoning);
   const query = search.trim();
+  // Scroll only when the highlight moves: the picker stays open while ☆ and the
+  // effort buttons re-render it, and those must not pull the list back.
+  useEffect(() => {
+    if (!open) return;
+    document
+      .getElementById(`${listId}-${active}`)
+      ?.scrollIntoView?.({ block: "nearest" });
+  }, [open, active, tab, query, listId]);
   // Text searches every vendor; clearing it returns to the tab.
   const matches = query
     ? searchModels(models, query)
@@ -229,10 +237,14 @@ export function OpenRouterModelPicker({
             <button
               type="button"
               aria-haspopup="dialog"
+              aria-describedby={selected ? `${listId}-value` : undefined}
               className="flex h-8 w-full min-w-0 cursor-pointer items-center gap-2 rounded-md border border-input bg-surface px-2.5 text-left text-[13px] text-foreground transition-colors hover:border-edge focus-visible:border-brand-line focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-brand-line"
             >
               {selected ? (
-                <>
+                <span
+                  id={`${listId}-value`}
+                  className="flex min-w-0 items-center gap-2"
+                >
                   <VendorLogo vendor={selectedVendor} />
                   <span className="min-w-0 truncate font-medium">
                     {selected.name}
@@ -242,7 +254,7 @@ export function OpenRouterModelPicker({
                       · {effort ? effortLabel(effort) : t("modelEffortDefault")}
                     </span>
                   )}
-                </>
+                </span>
               ) : (
                 <span className="min-w-0 truncate text-faint">
                   {t("modelPickerPlaceholder")}
@@ -369,10 +381,6 @@ export function OpenRouterModelPicker({
                       aria-selected={index === active}
                       aria-disabled={refusal !== null}
                       tabIndex={-1}
-                      ref={(element) => {
-                        if (index === active)
-                          element?.scrollIntoView?.({ block: "nearest" });
-                      }}
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => {
                         setActive(index);
