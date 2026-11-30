@@ -72,12 +72,40 @@ async fn only_deployment_administrators_set_tenant_storage_and_a_write_over_it_n
 	assert_eq!(listed["tenants"][0]["tenant"], "acme");
 	assert_eq!(listed["tenants"][0]["retained_bytes"], 8);
 
-	// A write over the override is refused with the usage it would reach and the limit.
+	// A write over the override is refused with the usage it would reach and
+	// the limit. The upload itself counts against Tenant storage (ADR 0168),
+	// so the refusal comes while its bytes arrive.
 	let text = "x".repeat(64);
-	let (status, refused) = add(&c, &c.token, vec![file("big.txt", &text)]).await;
-	assert_eq!(status, 409, "{refused}");
-	assert_eq!(refused["error"]["code"], "STORAGE_QUOTA", "{refused}");
-	let message = refused.to_string();
+	let metadata = tus_metadata("big.txt", "text/plain", text.as_bytes());
+	let length = text.len().to_string();
+	let created = tus_request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/uploads",
+		&[("Upload-Length", &length), ("Upload-Metadata", &metadata)],
+		&[],
+	)
+	.await;
+	let refused = if created.status_code() == 201 {
+		let location = created.header("Location").unwrap().to_owned();
+		tus_request(
+			&c.app,
+			&c.token,
+			"PATCH",
+			&location,
+			&[
+				("Upload-Offset", "0"),
+				("Content-Type", "application/offset+octet-stream"),
+			],
+			text.as_bytes(),
+		)
+		.await
+	} else {
+		created
+	};
+	let message = String::from_utf8_lossy(refused.body()).into_owned();
+	assert_eq!(refused.status_code(), 409, "{message}");
 	assert!(message.contains("STORAGE_QUOTA"), "{message}");
 	assert!(message.contains("limit of 8 bytes"), "{message}");
 
