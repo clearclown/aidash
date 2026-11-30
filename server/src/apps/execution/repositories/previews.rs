@@ -445,6 +445,13 @@ async fn insert_live_preview(
 	))
 }
 
+/// What the gateway decided about one Live preview request.
+enum Gate {
+	Serve(aidash_domain::preview::live::LivePreview),
+	/// It stopped the preview, a decision to commit, and refuses the request.
+	Stopped(NativeError),
+}
+
 /// The gateway: a separate listener holding only the pool and the domain.
 pub(crate) struct Gateway {
 	pub store: Store,
@@ -957,7 +964,9 @@ impl Gateway {
 			)
 			.await?;
 		let now = Utc::now();
-		let outcome: NativeResult<aidash_domain::preview::live::LivePreview> = async {
+		// A stop the gateway decides is committed before the request is refused:
+		// returning the refusal as an error would roll the stop back with it.
+		let outcome: NativeResult<Gate> = async {
 			let row = CoreLivePreviews::objects()
 				.filter(CoreLivePreviews::field_id().eq(live_id))
 				.select_for_update()
@@ -976,7 +985,9 @@ impl Gateway {
 					.save_with_executor(&mut **access.tx, &super::live_previews::to_row(&live))
 					.await
 					.map_err(reinhardt::core::exception::Error::from)?;
-				return Err(NativeError::Conflict("PREVIEW_EXPIRED".into()));
+				return Ok(Gate::Stopped(NativeError::Conflict(
+					"PREVIEW_EXPIRED".into(),
+				)));
 			}
 			// A Node on the Run's chain did not answer its Read Recheck: hold
 			// the responses back until a check is confirmed (ADR 0129).
@@ -984,13 +995,24 @@ impl Gateway {
 				return Err(NativeError::Conflict("PREVIEW_UNAVAILABLE".into()));
 			}
 			// The cookie is not authority: the same Working Area read decides.
-			if let Err(error) = sessions::load(&mut access, live.area_id).await {
-				live.stopping(StopReason::RunAuthorityRevoked);
-				CoreLivePreviews::objects()
-					.save_with_executor(&mut **access.tx, &super::live_previews::to_row(&live))
-					.await
-					.map_err(reinhardt::core::exception::Error::from)?;
-				return Err(error);
+			// Only a refusal stops the preview; an outage refuses nothing.
+			match sessions::load(&mut access, live.area_id).await {
+				Ok(_) => {}
+				Err(
+					error @ (NativeError::Forbidden
+					| NativeError::Unauthorized
+					| NativeError::CredentialForbidden(_)
+					| NativeError::AccountSuspended { .. }
+					| NativeError::NotFound(_)),
+				) => {
+					live.stopping(StopReason::RunAuthorityRevoked);
+					CoreLivePreviews::objects()
+						.save_with_executor(&mut **access.tx, &super::live_previews::to_row(&live))
+						.await
+						.map_err(reinhardt::core::exception::Error::from)?;
+					return Ok(Gate::Stopped(error));
+				}
+				Err(error) => return Err(error),
 			}
 			if activity && now - live.last_request_at >= chrono::Duration::seconds(60) {
 				live.last_request_at = now;
@@ -999,10 +1021,13 @@ impl Gateway {
 					.await
 					.map_err(reinhardt::core::exception::Error::from)?;
 			}
-			Ok(live)
+			Ok(Gate::Serve(live))
 		}
 		.await;
-		let live = access.finish(outcome).await?;
+		let live = match access.finish(outcome).await? {
+			Gate::Serve(live) => live,
+			Gate::Stopped(refusal) => return Err(refusal),
+		};
 		let pod_host = live
 			.pod_host
 			.clone()
