@@ -181,8 +181,29 @@ impl ScratchSettings {
 	}
 
 	/// Default settings restricted to the current operator and Tenant limits.
+	/// A new space starts at the 100 GiB default, or at the ceiling when
+	/// that is lower.
 	pub fn for_policy(ceilings: &ScratchCeilings, tenant_hosts: &HostAllowlist) -> Self {
-		Self::for_tenant(tenant_hosts).effective_for(ceilings, tenant_hosts)
+		let mut settings = Self::for_tenant(tenant_hosts).effective_for(ceilings, tenant_hosts);
+		if let Some(ceiling) = ceilings.capacity_bytes {
+			settings.capacity_bytes = settings.capacity_bytes.min(ceiling);
+		}
+		settings
+	}
+
+	/// Recheck a space that exists against the current limits. A capacity
+	/// ceiling lowered after the space was made never shrinks its volume, so
+	/// only the other limits apply (#1168 decision 4).
+	pub fn validate_existing(
+		&self,
+		ceilings: &ScratchCeilings,
+		tenant_hosts: &HostAllowlist,
+	) -> Result<()> {
+		let ceilings = ScratchCeilings {
+			capacity_bytes: None,
+			..ceilings.clone()
+		};
+		self.validate(&ceilings, tenant_hosts)
 	}
 
 	pub fn validate(&self, ceilings: &ScratchCeilings, tenant_hosts: &HostAllowlist) -> Result<()> {

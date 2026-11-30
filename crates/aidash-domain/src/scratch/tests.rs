@@ -182,3 +182,28 @@ fn tenant_defaults_never_expand_the_tenant_hosts() {
 		.validate(&ScratchCeilings::default(), &tenant)
 		.unwrap();
 }
+
+#[test]
+fn a_new_space_starts_at_the_default_or_a_lower_ceiling() {
+	let hosts = HostAllowlist::All;
+	let open = ScratchCeilings::default();
+	assert_eq!(
+		ScratchSettings::for_policy(&open, &hosts).capacity_bytes,
+		100 * GIB
+	);
+	let low = ScratchCeilings {
+		capacity_bytes: Some(50 * GIB),
+		..ScratchCeilings::default()
+	};
+	assert_eq!(
+		ScratchSettings::for_policy(&low, &hosts).capacity_bytes,
+		50 * GIB
+	);
+	// A space made before the ceiling was lowered stays usable as it is.
+	let existing = ScratchSettings {
+		capacity_bytes: 300 * GIB,
+		..ScratchSettings::default()
+	};
+	assert!(existing.validate(&low, &hosts).is_err());
+	assert!(existing.validate_existing(&low, &hosts).is_ok());
+}
