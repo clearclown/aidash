@@ -70,8 +70,15 @@ fn invalid_grant() -> MockResponse {
 	MockResponse::json(json!({"error":"invalid_grant"})).with_status(400)
 }
 
+#[derive(Clone, Copy)]
+enum Discovery {
+	Rfc8414,
+	OpenIdFallback,
+	MismatchedIssuer,
+}
+
 /// The MCP server and authorization server on one loopback origin.
-async fn issuer() -> (MockServiceWorker, Arc<Mutex<Issuer>>) {
+async fn issuer(discovery: Discovery) -> (MockServiceWorker, Arc<Mutex<Issuer>>) {
 	let server = MockServiceWorker::new();
 	server.start().await;
 	let origin = server.url();
@@ -93,6 +100,11 @@ async fn issuer() -> (MockServiceWorker, Arc<Mutex<Issuer>>) {
 			);
 		}
 		if bearer.is_none() || bearer != state.accepted {
+			if matches!(discovery, Discovery::OpenIdFallback) {
+				return MockResponse::empty()
+					.with_status(401)
+					.with_header("www-authenticate", "Bearer");
+			}
 			return MockResponse::empty().with_status(401).with_header(
 				"www-authenticate",
 				format!("Bearer resource_metadata=\"{hint}\""),
@@ -115,16 +127,25 @@ async fn issuer() -> (MockServiceWorker, Arc<Mutex<Issuer>>) {
 			"resource": resource, "authorization_servers": [issuer], "scopes_supported": ["read", "write"]
 		}))),
 	);
-	server.handle(
-		rest::get("/.well-known/oauth-authorization-server").respond(MockResponse::json(json!({
-			"issuer": origin,
+	let authorization_document = |issuer: &str| {
+		MockResponse::json(json!({
+			"issuer": issuer,
 			"authorization_endpoint": format!("{origin}/authorize"),
 			"token_endpoint": format!("{origin}/token"),
 			"registration_endpoint": format!("{origin}/register"),
 			"revocation_endpoint": format!("{origin}/revoke"),
 			"scopes_supported": ["read", "write"],
 			"code_challenge_methods_supported": ["S256"],
-		}))),
+		}))
+	};
+	let rfc8414 = match discovery {
+		Discovery::Rfc8414 => authorization_document(&origin),
+		Discovery::OpenIdFallback => MockResponse::empty().with_status(404),
+		Discovery::MismatchedIssuer => authorization_document(&format!("{origin}/another-issuer")),
+	};
+	server.handle(rest::get("/.well-known/oauth-authorization-server").respond(rfc8414));
+	server.handle(
+		rest::get("/.well-known/openid-configuration").respond(authorization_document(&origin)),
 	);
 	server.handle(rest::post("/register").respond(MockResponse::json(
 		json!({"client_id":"dynamic-client","client_secret":CLIENT_SECRET}),
@@ -166,8 +187,16 @@ struct Lifecycle {
 
 impl Lifecycle {
 	async fn new(fixture: common::ApplicationFixture, model: Option<&str>) -> Self {
+		Self::with_discovery(fixture, model, Discovery::Rfc8414).await
+	}
+
+	async fn with_discovery(
+		fixture: common::ApplicationFixture,
+		model: Option<&str>,
+		discovery: Discovery,
+	) -> Self {
 		let (mut f, url, schema) = fixture.runtime.parts();
-		let (issuer, state) = issuer().await;
+		let (issuer, state) = issuer(discovery).await;
 		let resource = format!("{}/mcp", issuer.url());
 		let endpoint = model.map_or_else(|| "http://127.0.0.1:9".to_owned(), str::to_owned);
 		let (_, token, _) = common::bootstrap(&f, &fixture.application, &endpoint).await;
@@ -458,6 +487,67 @@ async fn oauth_callback_exchanges_one_pkce_bound_code_and_never_returns_tokens(
 	t.cleanup().await;
 }
 
+#[rstest::rstest]
+#[case::openid_when_rfc8414_is_missing(Discovery::OpenIdFallback, true)]
+#[case::reject_rfc8414_for_another_issuer(Discovery::MismatchedIssuer, false)]
+#[tokio::test]
+async fn oauth_discovery_falls_back_only_when_metadata_is_absent(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] discovery: Discovery,
+	#[case] can_use_openid: bool,
+) {
+	let t = Lifecycle::with_discovery(fixture, None, discovery).await;
+
+	let (status, started) = t
+		.browser
+		.send(
+			"POST",
+			"/api/tenants/acme/connections/authorizations",
+			json!({"resource":t.resource,"scopes":["read"]}),
+		)
+		.await;
+
+	assert_eq!(
+		t.issuer
+			.calls_to("/.well-known/oauth-protected-resource/mcp")
+			.count(),
+		1
+	);
+	assert_eq!(
+		t.issuer
+			.calls_to("/.well-known/oauth-authorization-server")
+			.count(),
+		1
+	);
+	assert_eq!(
+		t.issuer
+			.calls_to("/.well-known/openid-configuration")
+			.count(),
+		usize::from(can_use_openid)
+	);
+	if can_use_openid {
+		assert_eq!(status, 200, "{started}");
+		let authorization =
+			reqwest::Url::parse(started["authorization_url"].as_str().unwrap()).unwrap();
+		assert_eq!(authorization.origin().ascii_serialization(), t.issuer.url());
+		assert_eq!(authorization.path(), "/authorize");
+		assert_eq!(t.issuer.calls_to("/register").count(), 1);
+	} else {
+		assert_eq!(status, 400, "{started}");
+		assert!(
+			started
+				.to_string()
+				.contains("metadata names another issuer"),
+			"{started}"
+		);
+		assert_eq!(t.issuer.calls_to("/register").count(), 0);
+		assert_eq!(t.issuer.calls_to("/token").count(), 0);
+	}
+	t.cleanup().await;
+}
+
 /// Disconnecting revokes the grant at the issuer (RFC 7009): a forced
 /// disconnect by a Tenant Administrator, and the owner losing her last
 /// Mapping, both send the refresh token to the revocation endpoint and drop
@@ -682,16 +772,18 @@ async fn calling_model() -> MockServiceWorker {
 	server
 }
 
-/// A Run whose MCP server needs a connection its owner has not made waits
-/// for her (ADR 0100): the call is checkpointed unexecuted, a connection
-/// request is raised and the worker is released. Her consent answers the
-/// request, and the same call is dispatched again with her new token.
+/// A missing MCP connection opens a consent wait in Manual mode, then the
+/// same call uses the owner's new token. In Don't Ask mode the refusal goes
+/// straight back to the model as a tool result (ADR 0100).
 #[rstest::rstest]
+#[case::manual_waits_and_redispatches(true)]
+#[case::dont_ask_returns_a_tool_refusal(false)]
 #[tokio::test]
-async fn a_run_waits_for_its_owners_consent_and_redispatches_the_same_call(
+async fn a_run_handles_missing_consent_according_to_its_approval_mode(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
+	#[case] waits_for_consent: bool,
 ) {
 	use aidash_server::domain::{RunPhase, RunState, WaitingState};
 	let model = calling_model().await;
@@ -716,13 +808,71 @@ async fn a_run_waits_for_its_owners_consent_and_redispatches_the_same_call(
 		federation: t.f.for_workers().await.unwrap(),
 	};
 	let run_of = async || t.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let tools_called = |t: &Lifecycle| {
+		t.issuer
+			.calls_to("/mcp")
+			.all()
+			.into_iter()
+			.filter(|call| {
+				call.body_json::<Value>()
+					.is_ok_and(|body| body["method"] == "tools/call")
+			})
+			.collect::<Vec<_>>()
+	};
 	let mut run = run_of().await;
+	if !waits_for_consent {
+		let (status, mode) = t
+			.browser
+			.send(
+				"PUT",
+				&format!("/api/threads/{}/approval-mode", run.thread_id),
+				json!({"mode":"dont_ask"}),
+			)
+			.await;
+		assert_eq!(status, 200, "{mode}");
+		assert_eq!(mode["mode"], "dont_ask");
+	}
 	for _ in 0..10 {
-		if run.recovery.connection_wait.is_some() || run.phase() == RunPhase::Failed {
+		if run.recovery.connection_wait.is_some()
+			|| matches!(run.phase(), RunPhase::Completed | RunPhase::Failed)
+		{
 			break;
 		}
 		worker.worker_once().await.unwrap();
 		run = run_of().await;
+	}
+	if !waits_for_consent {
+		assert_eq!(run.phase(), RunPhase::Completed, "{run:?}");
+		assert!(run.recovery.connection_wait.is_none(), "{run:?}");
+		assert!(
+			tools_called(&t).is_empty(),
+			"the unconsented call must not run"
+		);
+		let requests: i64 =
+			sqlx::query_scalar("SELECT count(*) FROM human_requests WHERE kind = $1")
+				.bind(aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND)
+				.fetch_one(t.f.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		assert_eq!(requests, 0);
+		let turns = model.calls_to("/v1/chat/completions");
+		assert_eq!(turns.count(), 2);
+		let last: Value = turns.last().unwrap().body_json().unwrap();
+		let refusal = last["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|message| message["role"] == "tool" && message["tool_call_id"] == "call-mcp")
+			.unwrap_or_else(|| panic!("no result for call-mcp: {last}"));
+		assert!(
+			refusal["content"]
+				.as_str()
+				.unwrap()
+				.contains("connection_required"),
+			"{refusal}"
+		);
+		t.cleanup().await;
+		return;
 	}
 	let wait = run
 		.recovery
@@ -751,17 +901,6 @@ async fn a_run_waits_for_its_owners_consent_and_redispatches_the_same_call(
 	);
 	assert!(request.1.contains(&t.canonical()), "{}", request.1);
 	assert!(request.2.is_none());
-	let tools_called = |t: &Lifecycle| {
-		t.issuer
-			.calls_to("/mcp")
-			.all()
-			.into_iter()
-			.filter(|call| {
-				call.body_json::<Value>()
-					.is_ok_and(|body| body["method"] == "tools/call")
-			})
-			.collect::<Vec<_>>()
-	};
 	assert!(tools_called(&t).is_empty(), "nothing ran before consent");
 	worker.worker_once().await.unwrap();
 	assert_eq!(model.calls_to("/v1/chat/completions").count(), 1);

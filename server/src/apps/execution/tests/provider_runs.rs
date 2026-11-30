@@ -187,6 +187,7 @@ async fn retryable_provider_failures_back_off_five_times_then_fail_the_run(
 	for attempt in 1..=5_u32 {
 		let before = chrono::Utc::now();
 		let run = s.step_to(attempt as usize).await;
+		let after = chrono::Utc::now();
 		assert_eq!(s.sent(), attempt as usize, "{failure:?} attempt {attempt}");
 		let retry = run
 			.recovery
@@ -194,11 +195,15 @@ async fn retryable_provider_failures_back_off_five_times_then_fail_the_run(
 			.clone()
 			.unwrap_or_else(|| panic!("{failure:?} attempt {attempt}: {run:?}"));
 		assert_eq!(retry.count, attempt, "{run:?}");
-		let delay = (retry.at - before).num_seconds();
-		let expected = 2_i64.pow(attempt);
+		// The failure happened somewhere inside the step, which can take
+		// seconds on a loaded host, so bound the due time by both ends.
+		let expected = chrono::Duration::seconds(2_i64.pow(attempt));
+		let slack = chrono::Duration::seconds(1);
 		assert!(
-			(expected - 1..=expected + 1).contains(&delay),
-			"{failure:?} attempt {attempt} waits {delay}s, not {expected}s"
+			retry.at >= before + expected - slack && retry.at <= after + expected + slack,
+			"{failure:?} attempt {attempt} is due at {}, not {expected} after the failure \
+			 (step ran {before}..{after})",
+			retry.at
 		);
 		assert_eq!(run.control.as_str(), "ACTIVE");
 		assert!(run.error.is_some(), "{run:?}");
@@ -354,7 +359,8 @@ async fn finish(f: &Federation, worker: &Harness) -> Vec<Run> {
 /// A Responses route replays the provider's encrypted reasoning with the tool
 /// result it led to (#942), and every step of one salted Run carries the same
 /// opaque `session_id`, which names neither the Tenant nor the Run; another
-/// Run gets another one (ADR 0115).
+/// Run gets another one (ADR 0115). Provider-owned results and citations are
+/// visible in the Run with private provider traces removed.
 #[rstest::rstest]
 #[tokio::test]
 async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
@@ -373,7 +379,16 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 			.is_some_and(|items| items.iter().any(|item| item["type"] == "function_call_output"));
 		*counter.lock().unwrap() += 1;
 		let output = if replayed {
-			json!([{"type":"message","content":[{"type":"output_text","text":"Done"}]}])
+			json!([
+				{"type":"function_call","name":"openrouter:web_search","call_id":"provider-search",
+					"arguments":"{}"},
+				{"type":"function_call_output","call_id":"provider-search","output":json!({
+					"results":[{"url":"https://example.com/source","reasoning_details":"private-tool-trace"}]
+				}).to_string()},
+				{"type":"message","content":[{"type":"output_text","text":"Done","annotations":[
+					{"type":"url_citation","url":"https://example.com/source","title":"Source"}
+				]}]}
+			])
 		} else {
 			json!([
 				{"type":"reasoning","id":"rs_fixture","summary":[],"encrypted_content":"encrypted-reasoning-fixture"},
@@ -415,6 +430,32 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 	};
 	let runs = finish(&f, &worker).await;
 	assert_eq!(runs[0].phase(), RunPhase::Completed, "{:?}", runs[0]);
+	let activity: Vec<_> = runs[0]
+		.context
+		.events()
+		.filter_map(|event| match event {
+			aidash_domain::context::ContextEvent::Assistant {
+				provider_activity, ..
+			} => Some(provider_activity.iter()),
+			_ => None,
+		})
+		.flatten()
+		.collect();
+	assert!(
+		activity
+			.iter()
+			.any(|item| item["type"] == "url_citation"
+				&& item["url"] == "https://example.com/source"),
+		"{activity:?}"
+	);
+	let result = activity
+		.iter()
+		.find(|item| item["type"] == "function_call_output" && item["call_id"] == "provider-search")
+		.unwrap_or_else(|| panic!("provider search result missing: {activity:?}"));
+	assert_eq!(
+		result["output"],
+		json!({"results":[{"url":"https://example.com/source"}]})
+	);
 	let requests: Vec<Value> = server
 		.calls_to("/v1/responses")
 		.all()
@@ -472,11 +513,9 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 }
 
 /// A Tenant's Data Protection Level shapes each OpenRouter call made with its
-/// Provider Credential (ADR 0137b). No Training asks for
-/// `data_collection: deny`; strict ZDR pins `provider.only` to the catalog's
-/// strict routes, leaving out Safety Retention entries, entries without the
-/// flag and parents of a Safety Retention tag, and an unreadable catalog
-/// sends nothing rather than falling back.
+/// Provider Credential (ADR 0137b). Each of the four levels sends the provider
+/// fields and selects the catalog routes that meet that level. An unreadable
+/// catalog prevents a strict ZDR send.
 #[rstest::rstest]
 #[tokio::test]
 async fn provider_credential_calls_follow_the_tenants_data_protection_level(
@@ -537,14 +576,17 @@ async fn provider_credential_calls_follow_the_tenants_data_protection_level(
 	assert_eq!(server.calls_to("/v1/endpoints/zdr").count(), 0);
 
 	let admin = common::BrowserMapping::new(&f, "acme", "alice").await;
-	let (status, updated) = admin
-		.send(
-			"PUT",
-			"/api/tenants/acme/data-protection",
-			json!({"level":"zero_data_retention","forbid_plan_connections":false,"forbid_keyless_endpoints":false}),
-		)
-		.await;
-	assert_eq!(status, 200, "{updated}");
+	let set_level = async |level: &str| {
+		let (status, updated) = admin
+			.send(
+				"PUT",
+				"/api/tenants/acme/data-protection",
+				json!({"level":level,"forbid_plan_connections":false,"forbid_keyless_endpoints":false}),
+			)
+			.await;
+		assert_eq!(status, 200, "{updated}");
+	};
+	set_level("zero_data_retention").await;
 
 	// The catalog cannot be read: nothing is sent and the Run does not complete.
 	let before = completions(&server).len();
@@ -591,5 +633,40 @@ async fn provider_credential_calls_follow_the_tenants_data_protection_level(
 	assert_eq!(pinned["provider"]["zdr"], true, "{pinned}");
 	assert_eq!(pinned["provider"]["only"], json!(["strict"]), "{pinned}");
 	assert!(pinned["provider"].get("data_collection").is_none());
+
+	// The same catalog entries have different eligibility at Safety Retention.
+	set_level("safety_retention").await;
+	new_run(&app, &token, "byok-agent").await;
+	finish(&f, &worker).await;
+	let sent = completions(&server);
+	assert_eq!(sent.len(), before + 2);
+	let safety = &sent.last().unwrap()["provider"];
+	assert_eq!(safety["zdr"], true, "{safety}");
+	assert_eq!(
+		safety["only"],
+		json!(["parent", "parent/child", "retains", "strict", "unflagged"]),
+		"{safety}"
+	);
+	assert!(safety.get("data_collection").is_none());
+
+	// No Restriction requires neither a catalog fetch nor privacy fields.
+	set_level("no_restriction").await;
+	let discoveries = server.calls_to("/v1/endpoints/zdr").count();
+	new_run(&app, &token, "byok-agent").await;
+	let runs = finish(&f, &worker).await;
+	assert_eq!(
+		runs.iter()
+			.filter(|run| run.phase() == RunPhase::Completed)
+			.count(),
+		4,
+		"{runs:?}"
+	);
+	let sent = completions(&server);
+	assert_eq!(sent.len(), before + 3);
+	let unrestricted = &sent.last().unwrap()["provider"];
+	for field in ["data_collection", "zdr", "only"] {
+		assert!(unrestricted.get(field).is_none(), "{unrestricted}");
+	}
+	assert_eq!(server.calls_to("/v1/endpoints/zdr").count(), discoveries);
 	common::cleanup(f, &url, &schema).await;
 }

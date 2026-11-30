@@ -422,29 +422,32 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 /// An exhausted plan allowance does not fail the Run (ADR 0129): the worker
 /// that meets OpenAI's `subscription_sharing_usage_limit_exceeded` puts the
 /// Run in an Outage Wait on the plan's usage limit that checks again in an
-/// hour, sends nothing before then, and goes on by itself at the first check
-/// that gets an answer.
+/// hour and sends nothing before then. It resumes on the first answer or
+/// pauses for a person when the outage reaches the 24-hour bound.
 #[rstest::rstest]
+#[case::recovers("gpt-allowance-recovers", true)]
+#[case::pauses_at_the_bound("gpt-allowance-pauses", false)]
 #[tokio::test]
-async fn an_exhausted_plan_allowance_waits_hourly_and_resumes_by_itself(
+async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 	#[from(parts)] parts: Parts,
 	#[future(awt)]
 	#[from(journey_application)]
 	#[with(parts.clone())]
 	application: common::ApplicationFixture,
+	#[case] model_id: &str,
+	#[case] recovers: bool,
 ) {
-	use aidash_domain::{RunPhase, RunState, WaitingState, run_state::OutageCadence};
+	use aidash_domain::{RunControl, RunPhase, RunState, WaitingState, run_state::OutageCadence};
 	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 	let fixture = Fixture::new(application, parts);
 	let (status, dashboard_context) = map(&fixture, "browser-a", "alice").await;
 	assert_eq!(status, 200);
 	connect(&fixture, "browser-a", &dashboard_context).await;
 	// The model id is this test's own, so its redirect reaches no other test.
-	const MODEL: &str = "gpt-allowance-fixture";
 	let openai = MockServiceWorker::new();
 	openai.start().await;
 	aidash_integrations::inference::responses::plan_endpoint_for_test::redirect(
-		MODEL,
+		model_id,
 		&openai.url(),
 	);
 	let exhausted = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -465,7 +468,7 @@ async fn an_exhausted_plan_allowance_waits_hourly_and_resumes_by_itself(
 	let model: aidash_server::registry::Entry = serde_json::from_value(json!({
 		"id":"allowance-model","version":"1.0.0","kind":"model",
 		"name":{"en":"Plan model"},"description":{"en":"Allowance journey"},
-		"config":{"provider":"chatgpt","model_id":MODEL,"endpoint":"https://api.openai.com/v1",
+		"config":{"provider":"chatgpt","model_id":model_id,"endpoint":"https://api.openai.com/v1",
 			"plan_connection":"chatgpt","context_window":128000,"max_output_tokens":1024,
 			"modalities":["text"],"cost":{}}
 	}))
@@ -543,6 +546,7 @@ async fn an_exhausted_plan_allowance_waits_hourly_and_resumes_by_itself(
 	let hour = (*wake_at - *started_at).num_minutes();
 	assert!((59..=61).contains(&hour), "next check after {hour} minutes");
 	assert_eq!(run.control.as_str(), "ACTIVE");
+	assert!(run.lease_owner.is_none(), "{run:?}");
 	let error = run.error.clone().unwrap_or_default();
 	assert!(error.contains("usage limit"), "{error}");
 	assert!(!error.contains("limit detail"), "{error}");
@@ -553,15 +557,40 @@ async fn an_exhausted_plan_allowance_waits_hourly_and_resumes_by_itself(
 		"nothing is sent before the next check"
 	);
 
-	// The allowance lifts; the next check goes on without anyone resuming.
-	exhausted.store(false, std::sync::atomic::Ordering::SeqCst);
+	// Advance the persisted wait to its next check. In the second case,
+	// advance to the last scheduled check, 24 hours after the first refusal.
+	exhausted.store(!recovers, std::sync::atomic::Ordering::SeqCst);
+	let now = chrono::Utc::now();
+	let RunState::Waiting(wait) = &mut run.state else {
+		unreachable!("the Run is waiting");
+	};
+	let WaitingState::Outage {
+		started_at,
+		wake_at,
+		..
+	} = wait.as_mut()
+	else {
+		unreachable!("the Run is in an Outage Wait");
+	};
+	*wake_at = now;
+	if !recovers {
+		*started_at = now - aidash_domain::run_state::OUTAGE_BOUND;
+		run.recovery.outage.as_mut().unwrap().started_at = *started_at;
+	}
+	let pending = run
+		.worker_snapshot("execution.outage_waiting")
+		.unwrap()
+		.pending;
 	execute(
 		&fixture.f,
 		Query::update()
 			.table(Alias::new("task_executions"))
 			.value_expr(
 				Alias::new("pending"),
-				Expr::cust("JSONB_SET(pending, '{data,wake_at}', TO_JSONB(CLOCK_TIMESTAMP()))"),
+				reinhardt::query::SimpleExpr::CustomWithExpr(
+					"CAST(? AS jsonb)".to_owned(),
+					vec![Expr::value(pending.to_string()).into()],
+				),
 			)
 			.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
 				"(id = ? AND set_config('aidash.input_ledger_worker','true',true)='true')"
@@ -573,13 +602,31 @@ async fn an_exhausted_plan_allowance_waits_hourly_and_resumes_by_itself(
 	.await;
 	for _ in 0..10 {
 		run = run_of().await;
-		if run.phase() == RunPhase::Completed {
+		if run.phase() == RunPhase::Completed || run.control == RunControl::Paused {
 			break;
 		}
 		worker.worker_once().await.unwrap();
 	}
-	assert_eq!(run.phase(), RunPhase::Completed, "{run:?}");
-	assert!(run.recovery.outage.is_none(), "{run:?}");
+	if recovers {
+		assert_eq!(run.phase(), RunPhase::Completed, "{run:?}");
+		assert!(run.recovery.outage.is_none(), "{run:?}");
+	} else {
+		assert_eq!(run.control, RunControl::Paused, "{run:?}");
+		assert!(
+			!matches!(run.phase(), RunPhase::Failed | RunPhase::Completed),
+			"{run:?}"
+		);
+		assert!(run.lease_owner.is_none(), "{run:?}");
+		let notification_count: i64 = sqlx::query_scalar(
+			"SELECT count(*) FROM events WHERE kind = 'execution.plan_allowance_exhausted' AND data->>'run_id' = $1",
+		)
+		.bind(run.id.to_string())
+		.fetch_one(fixture.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		assert_eq!(notification_count, 1);
+		worker.worker_once().await.unwrap();
+	}
 	assert_eq!(openai.calls_to("/responses").count(), 2);
 	fixture.cleanup().await;
 }
