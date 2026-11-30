@@ -1,5 +1,11 @@
 # Aidash native migration history
 
+`knowledge/0062_thread_index_fallback` (after `knowledge/0061_keyless_openai_compatible`)
+adds `thread_index_fallback` to `memory_model_attempts` (#1132). The first
+required model attempt at each ordinal records whether optional Thread index
+search fell back to keywords, including after a successful embedding.
+Existing attempts default to `false` and keep their previous replay behavior.
+
 `knowledge/0060_engine_job_error_detail` (after `knowledge/0059_threads_state`)
 adds two columns to `memory_engine_jobs` (#1163): the nullable `text`
 `last_error_detail`, the error text that ended the last attempt (at most 512

@@ -207,6 +207,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0059_threads_state"),
 	("knowledge", "0060_engine_job_error_detail"),
 	("knowledge", "0061_keyless_openai_compatible"),
+	("knowledge", "0062_thread_index_fallback"),
 	("federation", "0030_threads"),
 	("federation", "0031_transaction_parts"),
 	("federation", "0032_transaction_parts_state"),
@@ -291,6 +292,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0059_threads_state"),
 	("knowledge", "0060_engine_job_error_detail"),
 	("knowledge", "0061_keyless_openai_compatible"),
+	("knowledge", "0062_thread_index_fallback"),
 	("federation", "0030_threads"),
 	("federation", "0031_transaction_parts"),
 	("federation", "0032_transaction_parts_state"),
@@ -404,7 +406,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("federation"), ["0032_transaction_parts_state"]);
 	assert_eq!(head("registry"), ["0083_keyless_openai_compatible"]);
 	assert_eq!(head("execution"), ["0168_activation_stream_model_state"]);
-	assert_eq!(head("knowledge"), ["0061_keyless_openai_compatible"]);
+	assert_eq!(head("knowledge"), ["0062_thread_index_fallback"]);
 	assert_eq!(head("workspaces"), ["0067_task_duty_start"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
@@ -808,6 +810,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
 			("knowledge", "0061_keyless_openai_compatible"),
+			("knowledge", "0062_thread_index_fallback"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -2591,6 +2594,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
 			("knowledge", "0061_keyless_openai_compatible"),
+			("knowledge", "0062_thread_index_fallback"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -5274,6 +5278,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0059_threads_state"),
 	("knowledge", "0060_engine_job_error_detail"),
 	("knowledge", "0061_keyless_openai_compatible"),
+	("knowledge", "0062_thread_index_fallback"),
 	("federation", "0030_threads"),
 	("federation", "0031_transaction_parts"),
 	("federation", "0032_transaction_parts_state"),
@@ -5880,6 +5885,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
 			("knowledge", "0061_keyless_openai_compatible"),
+			("knowledge", "0062_thread_index_fallback"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -5996,6 +6002,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
 			("knowledge", "0061_keyless_openai_compatible"),
+			("knowledge", "0062_thread_index_fallback"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -6120,6 +6127,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
 			("knowledge", "0061_keyless_openai_compatible"),
+			("knowledge", "0062_thread_index_fallback"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -7448,6 +7456,7 @@ async fn keyless_definitions_move_to_openai_compatible_and_reverse(
 		.migrate_excluding(&[
 			("registry", "0083_keyless_openai_compatible"),
 			("knowledge", "0061_keyless_openai_compatible"),
+			("knowledge", "0062_thread_index_fallback"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;

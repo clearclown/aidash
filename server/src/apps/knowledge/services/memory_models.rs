@@ -24,7 +24,7 @@ use reinhardt::query::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use uuid::Uuid;
 mod origins;
 use origins::{Authorities, OriginLease};
@@ -53,6 +53,7 @@ pub(crate) struct Models {
 	agent_model: Option<EntityRef>,
 	agent_entry: Option<Entry>,
 	ordinal: AtomicUsize,
+	thread_index_fallback: AtomicBool,
 }
 pub(crate) struct Reservation {
 	id: Uuid,
@@ -371,6 +372,7 @@ impl Models {
 			agent_model,
 			agent_entry,
 			ordinal: AtomicUsize::new(0),
+			thread_index_fallback: AtomicBool::new(false),
 		})
 	}
 	async fn require_origin_live(
@@ -525,17 +527,20 @@ impl Models {
 		// derivation origins. Reports count this attempt once, not once per Run.
 		let source_run_ids = serde_json::to_value(&self.inference.lock().await.runs)?;
 		let next_required = self.ordinal.load(Ordering::SeqCst) as i32;
-		let ordinal = match step {
+		let (ordinal, thread_index_fallback) = match step {
 			ModelStep::Required => {
 				let ordinal = self.ordinal.fetch_add(1, Ordering::SeqCst);
 				if ordinal >= self.policy.bounds.max_model_calls {
 					return Err(Error::Invalid("memory call limit exhausted".into()));
 				}
-				ordinal as i32
+				(
+					ordinal as i32,
+					self.thread_index_fallback.swap(false, Ordering::SeqCst),
+				)
 			}
 			// Each reflection step can ask for another recall. Give that search
 			// the negative ordinal paired with the next required model call.
-			ModelStep::ThreadIndexEmbedding => -1 - next_required,
+			ModelStep::ThreadIndexEmbedding => (-1 - next_required, false),
 		};
 		let digest =
 			aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(request)?);
@@ -658,22 +663,26 @@ impl Models {
 		let last_state = last
 			.map(|attempt| attempt.try_get::<String>("state"))
 			.transpose()?;
-		if matches!(step, ModelStep::ThreadIndexEmbedding)
-			&& exists && !matches!(last_state.as_deref(), Some("complete" | "purged"))
-		{
-			let required_started = native::query(
+		if matches!(step, ModelStep::ThreadIndexEmbedding) && exists {
+			let without_embedding = !matches!(last_state.as_deref(), Some("complete" | "purged"));
+			let replay_fallback = native::query(
 				&Query::select()
 					.column(Alias::new("id"))
 					.from(Alias::new("memory_model_attempts"))
 					.and_where(Expr::col("operation_id").eq(Expr::value(self.operation)))
 					.and_where(Expr::col("ordinal").eq(next_required))
+					.and_where(
+						Expr::col("thread_index_fallback")
+							.eq(true)
+							.or(Expr::value(without_embedding)),
+					)
 					.limit(1)
 					.to_string(PostgresQueryBuilder),
 			)
 			.fetch_optional(&mut *tx)
 			.await?
 			.is_some();
-			if required_started {
+			if replay_fallback {
 				// The next model call already took its input from keyword recall.
 				// A newly ready index or recovered provider must not change it on replay.
 				return Ok(Prepared::SkipOnReplay);
@@ -778,6 +787,7 @@ impl Models {
 						"reserved_tokens",
 						"reserved_cost_micros",
 						"ordinal",
+						"thread_index_fallback",
 						"cycle",
 						"digest",
 						"state",
@@ -796,6 +806,8 @@ impl Models {
 						.expr(Expr::value(tokens as i64))
 						.expr(Expr::value(cost as i64))
 						.expr(Expr::value(ordinal))
+						// The first attempt fixes the decision for this ordinal.
+						.expr(Expr::value(thread_index_fallback && last.is_none()))
 						.expr(Expr::value(self.cycle))
 						.expr(Expr::value(digest))
 						.expr(Expr::value("pending"))
@@ -1204,6 +1216,10 @@ impl Models {
 			allowance,
 		))
 		.await
+	}
+	/// If a required call uses keyword context, persist that decision with its reservation.
+	pub(crate) fn record_thread_index_fallback(&self) {
+		self.thread_index_fallback.store(true, Ordering::SeqCst);
 	}
 	async fn embed_with(
 		&self,
