@@ -187,7 +187,7 @@ pub(crate) fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 		),
 		(
 			"file_read",
-			"Read authorized text or metadata. Give file_id for a Reference file, or path for a file relative to the Scratch Space root. Use drive={node,path,version?} to read a Drive File. Continue text reads with next_offset. Use model_input to select a Scratch Space image, or use it with the exact digest of a Reference or Drive file.",
+			"Read authorized text or metadata. Give file_id for a Reference file, or path for a file relative to the Scratch Space root. Use drive={node,path,version?} to read a Drive File. Continue text reads with next_offset. Use model_input to select a Scratch Space image, or use it with the exact digest of a Reference or Drive file. Use page_image with page (counted from 1) to see one page of a Reference or Drive PDF as an image in the next inference, for pages whose text is missing or whose layout matters.",
 			schema::<pod::ToolFileRead>(),
 		),
 		(

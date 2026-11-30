@@ -231,6 +231,17 @@ impl ToolBehavior {
 			return None;
 		}
 		if self.yields_model_media
+			&& input["representation"] == "page_image"
+			&& output["status"] == "completed"
+		{
+			return serde_json::from_value::<crate::media::PageImageSelection>(
+				output["selection"].clone(),
+			)
+			.ok()
+			.filter(|selection| input["page"].as_u64() == Some(u64::from(selection.page)))
+			.map(ModelMedia::PageImage);
+		}
+		if self.yields_model_media
 			&& !input["drive"].is_null()
 			&& input["representation"] == "model_input"
 			&& output["status"] == "completed"

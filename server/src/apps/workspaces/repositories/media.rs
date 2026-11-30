@@ -456,6 +456,33 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		})?;
 		Ok((media_type.to_owned(), bytes))
 	}
+	async fn page_image(
+		&mut self,
+		selection: &aidash_domain::media::PageImageSelection,
+	) -> Result<Vec<u8>> {
+		// This Run drew the page under its own file authority; the image is
+		// kept by digest in its Tenant's store (#1168 decision 8).
+		if !self.run.is_local(self.store.deployment.as_str()) {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		if self.lease.is_none() {
+			self.lease = Some(self.access.clone().write_owned().await);
+		}
+		let tenant = self
+			.lease
+			.as_ref()
+			.ok_or(aidash_application::Error::Forbidden)?
+			.identity
+			.tenant
+			.clone();
+		crate::apps::execution::capabilities::services::extraction::page_image(
+			self.store,
+			&tenant,
+			&selection.page_image,
+		)
+		.await
+		.map_err(Into::into)
+	}
 	async fn read(&mut self, file: Uuid) -> Result<Vec<u8>> {
 		let access = self
 			.lease

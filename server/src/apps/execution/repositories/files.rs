@@ -367,6 +367,24 @@ impl FileScopePort for Scope<'_> {
 			size: row.size,
 		}))
 	}
+	async fn render_page(
+		&mut self,
+		file: &MountedFile,
+		page: u32,
+	) -> Result<aidash_domain::capabilities::extraction::RenderedPage> {
+		use crate::apps::execution::capabilities::services::extraction;
+		let store = self.store.ok_or_else(missing)?;
+		let row: FileEntry = file.clone().into();
+		store
+			.capabilities
+			.validate_object(self.access, &row)
+			.await?;
+		let tenant = self.access.identity.tenant.clone();
+		let mut source = extraction::BlobSource::new(store, &tenant, &row.digest, row.size).await?;
+		extraction::render_page(store, &tenant, &mut source, page)
+			.await
+			.map_err(Into::into)
+	}
 	async fn cached(&mut self, key: Uuid, digest: &str) -> Result<Option<Value>> {
 		sessions::cached(self.access, key, digest)
 			.await

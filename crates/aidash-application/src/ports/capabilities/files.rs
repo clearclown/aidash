@@ -92,6 +92,17 @@ pub trait FileScopePort: Send {
 		Ok(Vec::new())
 	}
 	async fn unusable_references(&mut self, ids: &[Uuid]) -> Result<BTreeSet<Uuid>>;
+	/// Draw `page` of a Reference PDF on the Runner and keep the PNG by its
+	/// digest for the next inference (#1168 decision 8).
+	async fn render_page(
+		&mut self,
+		_file: &MountedFile,
+		_page: u32,
+	) -> Result<aidash_domain::capabilities::extraction::RenderedPage> {
+		Err(crate::Error::Conflict(
+			"RUNTIME_UNAVAILABLE: page images need the Runner".into(),
+		))
+	}
 	async fn cached(&mut self, key: Uuid, digest: &str) -> Result<Option<Value>>;
 	async fn cache(&mut self, key: Uuid, digest: &str, result: &Value) -> Result<()>;
 	/// Replace a pending Scratch patch claim while holding the request lock.

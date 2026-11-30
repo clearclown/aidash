@@ -489,28 +489,18 @@ async fn dispatch(
 			let config = settings(scope, run).await?;
 			let mut references = area.clone();
 			references.manifest = json!(scope.bound_references(&config).await?);
+			if matches!(selection.representation, Representation::PageImage) {
+				return page_image(scope, run, &references, selection).await;
+			}
 			if matches!(selection.representation, Representation::ModelInput) {
 				let file = files(&references)?
 					.into_iter()
 					.find(|file| file.file_id == selection.file_id)
 					.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
 				ContentPart::modality_for_media_type(&file.media_type)?;
-				let agent = scope
-					.effective(&EntityRef {
-						id: run.agent_id.clone(),
-						version: run.agent_version.clone(),
-					})
-					.await?;
-				let agent: AgentConfig = serde_json::from_value(agent.config)?;
-				let entry = scope.entry(&agent.model, "registry.read").await?;
-				let effective = scope
-					.effective(&EntityRef {
-						id: entry.id,
-						version: entry.version,
-					})
-					.await?;
-				let model: ModelConfig = ModelConfig::from_stored(effective.config)?;
-				model.require_media_types([file.media_type.as_str()])?;
+				run_model(scope, run)
+					.await?
+					.require_media_types([file.media_type.as_str()])?;
 			}
 			read(scope, &references, selection).await?
 		}
@@ -534,6 +524,76 @@ async fn dispatch(
 		}
 		_ => return Err(Error::Forbidden),
 	})
+}
+/// The model the Run's Agent version uses.
+async fn run_model(scope: &mut dyn FileScopePort, run: &RunMetadata) -> Result<ModelConfig> {
+	let agent = scope
+		.effective(&EntityRef {
+			id: run.agent_id.clone(),
+			version: run.agent_version.clone(),
+		})
+		.await?;
+	let agent: AgentConfig = serde_json::from_value(agent.config)?;
+	let entry = scope.entry(&agent.model, "registry.read").await?;
+	let effective = scope
+		.effective(&EntityRef {
+			id: entry.id,
+			version: entry.version,
+		})
+		.await?;
+	Ok(ModelConfig::from_stored(effective.config)?)
+}
+/// Draw one page of a Reference PDF and select it for the next inference
+/// (#1168 decision 8). Pages a PDF's text layer lacks, such as scans and
+/// figures, become readable this way.
+async fn page_image(
+	scope: &mut dyn FileScopePort,
+	run: &RunMetadata,
+	references: &Area,
+	input: FileRead,
+) -> Result<Value> {
+	use aidash_domain::capabilities::extraction::PAGE_IMAGE_MEDIA_TYPE;
+	let page = input.page.filter(|page| *page >= 1).ok_or_else(|| {
+		Error::Invalid("PAGE_REQUIRED: page_image draws one page; give page, counted from 1".into())
+	})?;
+	if input.offset.is_some() || input.max_bytes.is_some() {
+		return Err(Error::Invalid(
+			"a page image has no read range; give page instead".into(),
+		));
+	}
+	let file = files(references)?
+		.into_iter()
+		.find(|file| file.file_id == input.file_id)
+		.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
+	require_usable(scope, &file).await?;
+	if input
+		.expected_digest
+		.as_ref()
+		.is_some_and(|digest| digest != &file.digest)
+	{
+		return Err(Error::Conflict("FILE_CHANGED".into()));
+	}
+	if file.media_type != "application/pdf" {
+		return Err(Error::Invalid(
+			"PAGE_IMAGE_UNSUPPORTED: page images are drawn from PDF files".into(),
+		));
+	}
+	run_model(scope, run)
+		.await?
+		.require_media_types([PAGE_IMAGE_MEDIA_TYPE])?;
+	let rendered = scope.render_page(&file, page).await?;
+	let selection = aidash_domain::media::PageImageSelection {
+		page_image: rendered.digest.clone(),
+		page,
+		source_path: file.path.clone(),
+		source_digest: file.digest.clone(),
+	};
+	Ok(
+		json!({"metadata":file,"page":page,"page_count":rendered.page_count,
+		"image":{"media_type":PAGE_IMAGE_MEDIA_TYPE,"size":rendered.size,"digest":rendered.digest,
+			"dpi":aidash_domain::capabilities::extraction::PAGE_IMAGE_DPI},
+		"selection":selection}),
+	)
 }
 /// Shape a tool result as the Envelope Agents read.
 pub fn envelope(
@@ -611,6 +671,11 @@ pub async fn read(scope: &mut dyn FileScopePort, area: &Area, input: FileRead) -
 	}
 	if matches!(input.representation, Representation::Metadata) {
 		return Ok(json!({"metadata":file,"digest":file.digest,"truncated":false}));
+	}
+	if matches!(input.representation, Representation::PageImage) || input.page.is_some() {
+		return Err(Error::Invalid(
+			"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Reference files".into(),
+		));
 	}
 	let offset = input.offset.unwrap_or(0);
 	let limit = input.max_bytes.unwrap_or(scope.limits()?.read_bytes);

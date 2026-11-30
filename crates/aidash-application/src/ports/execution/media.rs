@@ -44,6 +44,13 @@ pub trait SelectedMediaScope: Send {
 	) -> Result<(String, String, Vec<u8>)> {
 		Err(crate::Error::Forbidden)
 	}
+	/// The PNG of a page a `file_read` drew (#1168 decision 8), by its digest.
+	async fn page_image(
+		&mut self,
+		_selection: &aidash_domain::media::PageImageSelection,
+	) -> Result<Vec<u8>> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn read(&mut self, file: Uuid) -> Result<Vec<u8>>;
 	/// Resolve a Thread Attachment under current message authority, or None if deleted.
 	async fn thread_attachment(

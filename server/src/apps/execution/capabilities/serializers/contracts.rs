@@ -390,6 +390,18 @@ pub struct OperationResult {
 
 use uuid::Uuid;
 
+/// What a `file_read` returns. The pinned 1.0 schemas keep [`Representation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadRepresentation {
+	Text,
+	Metadata,
+	ModelInput,
+	/// One page of a PDF Reference or Drive file, drawn at 150 dpi and sent to
+	/// the model as an image in the next inference (#1168 decision 8).
+	PageImage,
+}
+
 /// Read a Reference file by `file_id` or a Scratch Space file by `path`.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
 #[serde(deny_unknown_fields)]
@@ -400,10 +412,13 @@ pub struct ToolFileRead {
 	pub file_id: Option<Uuid>,
 	/// A file in the Scratch Space, relative to its root. Leave out `file_id`.
 	pub path: Option<String>,
-	pub representation: Option<Representation>,
+	pub representation: Option<ReadRepresentation>,
 	pub offset: Option<usize>,
 	pub max_bytes: Option<usize>,
 	pub expected_digest: Option<String>,
+	/// With representation=page_image: the PDF page to draw, counted from 1.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub page: Option<u32>,
 }
 
 /// Where `file_search` looks; `scratch` is the Run's Scratch Space (#745).

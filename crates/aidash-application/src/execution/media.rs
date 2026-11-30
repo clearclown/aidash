@@ -358,6 +358,20 @@ pub async fn selected(
 				total += bytes.len() as u64;
 				(format!("Selected Drive file: {path}"), media_type, bytes)
 			}
+			ModelMedia::PageImage(selection) => {
+				let bytes = scope.page_image(selection).await?;
+				total = total.saturating_add(bytes.len() as u64);
+				(
+					format!(
+						"Page {} of {} (drawn at {} dpi)",
+						selection.page,
+						selection.source_path,
+						aidash_domain::capabilities::extraction::PAGE_IMAGE_DPI
+					),
+					aidash_domain::capabilities::extraction::PAGE_IMAGE_MEDIA_TYPE.to_owned(),
+					bytes,
+				)
+			}
 			ModelMedia::ThreadAttachment(selection) => {
 				let Some((filename, media_type, bytes)) =
 					scope.thread_attachment(selection).await?
