@@ -388,20 +388,6 @@ impl ModelRequest {
 		Ok(reserved)
 	}
 
-	pub fn media_within_limits(parts: &[ContentPart]) -> bool {
-		let mut count = 0_usize;
-		let mut bytes = 0_usize;
-		for part in parts {
-			if let ContentPart::Image { bytes: content, .. }
-			| ContentPart::Audio { bytes: content, .. } = part
-			{
-				count += 1;
-				bytes = bytes.saturating_add(content.len());
-			}
-		}
-		count <= 8 && bytes <= 8 * 1024 * 1024
-	}
-
 	/// Canonical Chat payload, shared by Chat transport and accounting.
 	/// Responses accounting measures [`responses::estimate_input_body`], which
 	/// covers both Responses transports.
@@ -586,13 +572,10 @@ impl ModelRequest {
 		if let ModelContext::Native(native) = &self.context {
 			crate::projection::native::check_model_turns(&native.history)?;
 		}
+		// No media count or size is checked beforehand: a provider that refuses
+		// the size says so as `provider_input_too_large` (#1168 decision 12).
 		for part in &self.content_parts {
 			part.validate()?;
-		}
-		if !Self::media_within_limits(&self.content_parts) {
-			return Err(Error::Invalid(
-				"model media input exceeds count or byte limit".into(),
-			));
 		}
 		Ok(())
 	}

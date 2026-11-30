@@ -17,6 +17,11 @@ pub trait ReceiverScope: Send {
 	async fn insert(&mut self, id: Uuid, data: Value, expires: DateTime<Utc>) -> Result<Record>;
 	async fn update(&mut self, record: &mut Record) -> Result<()>;
 	async fn reserve(&mut self, bytes: i64) -> Result<()>;
+	/// The bytes the receiver's Tenant storage has left, or `None` when it has
+	/// no limit (#1168 decision 11).
+	async fn free_bytes(&mut self) -> Result<Option<u64>> {
+		Ok(None)
+	}
 	/// Serialize allocation and quota settlement within the Tenant.
 	async fn lock_conversion(&mut self) -> Result<()>;
 	async fn put_staging(&mut self, bytes: &[u8]) -> Result<(Uuid, String)>;

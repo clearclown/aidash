@@ -47,6 +47,24 @@ async fn inference_interruption_poll_errors_do_not_signal_interruption(
 	}
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn a_store_hands_the_deployment_capacity_to_its_object_runtime(
+	#[future(awt)] interruption_store: crate::store::Store,
+) {
+	// Without `[deployment]` the object store volume is not measured; startup
+	// passes the Deployment's values to both (#1168 decision 3).
+	assert_eq!(interruption_store.capabilities.2, None);
+	let capacity = aidash_domain::capacity::DeploymentCapacity {
+		search_seconds: 7,
+		object_storage_full_percent: 80,
+		scratch_capacity_bytes: Some(1 << 40),
+	};
+	let store = interruption_store.with_capacity(capacity);
+	assert_eq!(store.capacity, capacity);
+	assert_eq!(store.capabilities.2, Some(capacity));
+}
+
 #[rstest::fixture]
 async fn interruption_store(
 	#[from(reinhardt::test::fixtures::http_client)] http_client: reqwest::Client,
@@ -81,6 +99,7 @@ async fn interruption_store(
 		duty_poll: std::time::Duration::from_secs(15),
 		schedule_tier: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
 		preview_limits: Default::default(),
+		capacity: Default::default(),
 		preview_domain: None,
 		preview_pod_port: None,
 		recovery_cursors: Default::default(),

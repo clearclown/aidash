@@ -277,27 +277,106 @@ class FileService:
         finally:
             os.close(fd)
 
+    def _ordered_files(self, root, after):
+        """Regular files under `root` as component tuples in lexicographic order,
+        from `after` on: a depth-first walk with each directory's names sorted."""
+        prefix = tuple(parts(root, allow_root=True))
+
+        def wanted(components):
+            # A subtree wholly before `after` is skipped without being listed.
+            return after is None or components >= after[:len(components)]
+
+        def walk(components):
+            fd = open_dir(self.root, list(components))
+            try:
+                names = sorted(os.listdir(fd))
+                entries = []
+                for name in names:
+                    try:
+                        entries.append((name, os.stat(name, dir_fd=fd, follow_symlinks=False)))
+                    except FileNotFoundError:
+                        continue
+            finally:
+                os.close(fd)
+            for name, info in entries:
+                child = components + (name,)
+                if not wanted(child):
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    try:
+                        yield from walk(child)
+                    except (FileNotFoundError, InvalidPath):
+                        continue
+                elif stat.S_ISREG(info.st_mode):
+                    yield child
+
+        if prefix:
+            parent = open_dir(self.root, list(prefix[:-1]))
+            try:
+                info = os.stat(prefix[-1], dir_fd=parent, follow_symlinks=False)
+            finally:
+                os.close(parent)
+            if stat.S_ISLNK(info.st_mode):
+                raise InvalidPath('symlinks are not allowed')
+            if stat.S_ISREG(info.st_mode):
+                if wanted(prefix):
+                    yield prefix
+                return
+        yield from walk(prefix)
+
     def usage(self, _request):
         # The Scratch Space lives on its own persistent volume.
         stats = os.statvfs(self.root)
         return {'bytes': (stats.f_blocks - stats.f_bfree) * stats.f_frsize}
 
     def search(self, request):
+        """Search lines in path order. With `seconds`, stop when the slice ends and
+        answer with what was found and `next`, where the following slice continues
+        (#1168 decision 10). `after` is the `next` of an earlier slice."""
         import codecs
+        import time
         pattern = request['pattern']
         regex = request['regex']
         limit = request['max_results']
         if not isinstance(pattern, str) or len(pattern) > 4096 or type(regex) is not bool or type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError('invalid search request')
+        seconds = request.get('seconds')
+        if seconds is not None and (type(seconds) is not int or seconds < 1):
+            raise ValueError('invalid search slice')
+        after = request.get('after')
+        if after is not None:
+            if (not isinstance(after, dict) or set(after) != {'path', 'line'}
+                    or type(after['line']) is not int or after['line'] < 0):
+                raise ValueError('invalid search position')
+            after_key = tuple(parts(after['path']))
+        deadline = None if seconds is None else time.monotonic() + seconds
         expression = re.compile(pattern) if regex else None
         glob = request.get('glob')
+        # Files come in path-component order, so a position stays meaningful
+        # when files appear or disappear between slices. The walk is lazy and
+        # skips what lies before `after`, so a slice starts at once.
+        paths = self._ordered_files(request.get('path') or '.', after_key if after is not None else None)
         matches = []
         truncated = False
-        for path, fd, name, info in self._walk(request.get('path') or '.'):
-            if not stat.S_ISREG(info.st_mode) or (glob and not fnmatch.fnmatch(path, glob)):
+        scanned = False
+
+        def stopped(path, line):
+            return {'matches': matches, 'truncated': True, 'next': {'path': path, 'line': line}}
+
+        for components in paths:
+            if glob and not fnmatch.fnmatch('/'.join(components), glob):
                 continue
+            path = '/'.join(components)
+            skip = after['line'] if after is not None and components == after_key else 0
+            if scanned and deadline is not None and time.monotonic() > deadline:
+                return stopped(path, skip)
             try:
-                with os.fdopen(open_file(fd, name), 'rb') as file:
+                directory = open_dir(self.root, list(components[:-1]))
+                try:
+                    handle = open_file(directory, components[-1])
+                finally:
+                    os.close(directory)
+                with os.fdopen(handle, 'rb') as file:
                     decoder = codecs.getincrementaldecoder('utf-8')()
                     binary = False
                     while True:
@@ -323,10 +402,15 @@ class FileService:
                             while raw and not raw.endswith(b'\n'):
                                 raw = file.readline(1048577)
                             continue
+                        if index <= skip:
+                            continue
+                        if scanned and deadline is not None and index % 64 == 0 and time.monotonic() > deadline:
+                            return stopped(path, index - 1)
+                        scanned = True
                         line = raw.decode('utf-8').rstrip('\r\n')
                         if (expression.search(line) if expression else pattern in line):
                             if len(matches) == limit:
-                                return {'matches': matches, 'truncated': True}
+                                return stopped(path, index - 1)
                             # Keep long source lines from consuming the search response budget.
                             snippet = line[:2000]
                             match = {'path': path, 'line': index, 'text': snippet}
@@ -457,8 +541,9 @@ class FileService:
         import fcntl
 
         text, run = request['patch'], request['run_id']
-        if not isinstance(text, str) or len(text.encode()) > 1048576:
-            raise ValueError('invalid patch size')
+        # No size of its own: the model's output limit bounds a patch (#1168 decision 11).
+        if not isinstance(text, str):
+            raise ValueError('invalid patch')
         if not isinstance(run, str) or not run or len(run) > 256 or type(request['apply']) is not bool:
             raise ValueError('invalid patch request')
         claim = uuid.UUID(request['claim_id'])
@@ -652,6 +737,7 @@ class FileService:
 
 # Read-only operations end well before the Runner's 45 s transport limit, which
 # holds the Scratch Space's lock while it waits.
+# A search slice ends inside this budget: MAX_SEARCH_SECONDS (20 s) in aidash-domain capacity.rs.
 FILE_OPERATION_SECONDS = 30
 
 

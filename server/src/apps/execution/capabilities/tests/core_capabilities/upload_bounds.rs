@@ -324,11 +324,19 @@ async fn a_whole_of_repeated_parts_cannot_pass_tenant_storage(
 		.await
 		.unwrap()
 		.unwrap_or(0);
+	let limit = used as u64 + 3 * 1024;
 	let mut profile = (*c.f.store.capabilities.0).clone();
-	profile.retained_bytes = used as u64 + 3 * 1024;
-	profile.working_bytes = profile.retained_bytes;
+	profile.working_bytes = limit;
 	c.f.store.capabilities = Runtime::new(profile).unwrap();
 	c.app.context.set_singleton(c.f.clone());
+	// A Deployment Administrator limits the Tenant's storage (#1168 decision 2).
+	sqlx::query(
+		"INSERT INTO core_capacity_limits (tenant, retained_bytes, revision) VALUES ('acme', $1, 1)",
+	)
+	.bind(limit as i64)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
 	let whole = vec![b'r'; 8 * 1024];
 	let metadata = tus_metadata("repeated.bin", "", &whole);
 	let created = tus_request(

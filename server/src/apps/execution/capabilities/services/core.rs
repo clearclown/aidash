@@ -49,14 +49,14 @@ impl Default for Profile {
 	fn default() -> Self {
 		Self {
 			mcp: Default::default(),
-			limits: limits::ContentLimits::default(),
+			legacy_limits: None,
 			egress: None,
 			admission: false,
 			outbound_origins: vec![],
 			storage: PathBuf::from("/var/lib/aidash/capabilities"),
 			blob_storage: Default::default(),
 			working_bytes: 1 << 30,
-			retained_bytes: 10 << 30,
+			legacy_retained_bytes: None,
 			temporary_bytes: 256 << 20,
 			cpu: 2,
 			memory_bytes: 2 << 30,
@@ -80,10 +80,29 @@ impl Default for Profile {
 		}
 	}
 }
+impl Profile {
+	/// The removed keys an old profile still names, for the startup warning.
+	pub(crate) fn ignored_keys(&self) -> Option<String> {
+		let keys = [
+			self.legacy_limits.as_ref().map(|_| "limits"),
+			self.legacy_retained_bytes
+				.as_ref()
+				.map(|_| "retained_bytes"),
+		]
+		.into_iter()
+		.flatten()
+		.collect::<Vec<_>>();
+		(!keys.is_empty()).then(|| keys.join(", "))
+	}
+}
 #[derive(Clone)]
 pub struct Runtime(
 	pub Arc<Profile>,
 	Arc<tokio::sync::OnceCell<Arc<dyn aidash_application::ports::blob_store::BlobStore>>>,
+	/// The Deployment's capacity values of `[deployment]` (#1168). Unset until
+	/// startup reads them; a Runtime built without the Deployment's settings,
+	/// as by a test or a command, does not measure the object store volume.
+	pub(crate) Option<aidash_domain::capacity::DeploymentCapacity>,
 );
 impl std::fmt::Debug for Runtime {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -91,6 +110,11 @@ impl std::fmt::Debug for Runtime {
 	}
 }
 impl Runtime {
+	/// The Deployment's capacity values, set at startup from `[deployment]`.
+	pub fn with_capacity(mut self, capacity: aidash_domain::capacity::DeploymentCapacity) -> Self {
+		self.2 = Some(capacity);
+		self
+	}
 	#[cfg(feature = "capability-runtime-tests")]
 	pub fn with_blob_store(
 		mut self,
@@ -122,13 +146,10 @@ impl Runtime {
 		if !(1..=30 * 86_400).contains(&profile.mcp.human_wait_seconds)
 			|| !(1..=100).contains(&profile.mcp.continuation_sends)
 			|| !(1..=1_000_000).contains(&profile.mcp.sampling_tokens)
-			|| !profile.limits.valid()
 			|| !profile.storage.is_absolute()
 			|| profile.storage.parent().is_none()
 			|| profile.working_bytes == 0
 			|| profile.working_bytes > 1 << 30
-			|| profile.retained_bytes < profile.working_bytes
-			|| profile.retained_bytes > i64::MAX as u64
 			|| profile.temporary_bytes == 0
 			|| profile.temporary_bytes > i64::MAX as u64
 			|| !(1..=64).contains(&profile.cpu)
@@ -172,6 +193,7 @@ impl Runtime {
 		Ok(Self(
 			Arc::new(profile),
 			Arc::new(tokio::sync::OnceCell::new()),
+			None,
 		))
 	}
 	pub(crate) async fn blob_store(
@@ -206,11 +228,20 @@ impl Runtime {
 		Ok(store.clone())
 	}
 	pub fn from_env() -> Result<Self> {
-		let profile = match std::env::var("AIDASH_CAPABILITY_PROFILE") {
+		let profile: Profile = match std::env::var("AIDASH_CAPABILITY_PROFILE") {
 			Ok(path) => serde_json::from_slice(&std::fs::read(path)?)?,
 			Err(std::env::VarError::NotPresent) => Profile::default(),
 			Err(_) => return Err(Error::Invalid("invalid capability profile path".into())),
 		};
+		if let Some(keys) = profile.ignored_keys() {
+			static WARNED: std::sync::Once = std::sync::Once::new();
+			WARNED.call_once(|| {
+				tracing::warn!(
+					keys = %keys,
+					"the capability profile names keys #1168 removed; they are ignored (see docs/operations/core-capabilities.md)"
+				);
+			});
+		}
 		Self::new(profile)
 	}
 }

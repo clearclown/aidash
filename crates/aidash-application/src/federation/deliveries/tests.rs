@@ -129,32 +129,19 @@ async fn a_finished_task_takes_no_delivery(mut scope: Scope, #[case] status: Tas
 	));
 }
 #[rstest]
-fn the_manifest_is_held_to_the_deployments_budgets() {
-	let share = Limits {
-		files: 2,
-		file_bytes: 10,
-		bytes: 15,
-	};
+fn a_message_manifest_is_bounded_by_storage_not_by_a_share_cap() {
 	let file = |path: &str, size| File {
 		path: path.into(),
 		digest: "b".repeat(64),
 		size,
 		media_type: "text/plain".into(),
 	};
+	let large = 300 * 1024 * 1024;
 	assert_eq!(
-		check_manifest(&message(), &[file("a", 10), file("b", 5)], share).unwrap(),
-		15
+		check_manifest(&message(), &[file("a", large), file("b", 5)]).unwrap(),
+		large + 5
 	);
-	assert!(check_manifest(&message(), &[file("a", 11)], share).is_err());
-	assert!(check_manifest(&message(), &[file("a", 10), file("b", 10)], share).is_err());
-	assert!(
-		check_manifest(
-			&message(),
-			&[file("a", 1), file("b", 1), file("c", 1)],
-			share
-		)
-		.is_err()
-	);
+	assert!(check_manifest(&message(), &[file("a", 1), file("a", 1)]).is_err());
 }
 #[rstest]
 fn only_the_home_may_receive() {

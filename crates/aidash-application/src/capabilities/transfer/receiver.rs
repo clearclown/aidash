@@ -90,14 +90,20 @@ pub async fn prepare(
 				{
 					return Err(Error::Conflict("TRANSFER_IDENTITY_CHANGED".into()));
 				}
-				return Ok(view(&record));
+				return advertised(&mut *scope, view(&record)).await;
 			}
 			Err(Error::NotFound(_)) => {}
 			Err(error) => return Err(error),
 		}
 		// Reserve provisional chunks and the bytes needed to publish them.
 		scope.lock_conversion().await?;
-		let reserved = (2 * total) as i64;
+		// The receiver's own Tenant storage bounds the transfer (#1168 decision 11).
+		let reserved = total
+			.checked_mul(2)
+			.and_then(|bytes| i64::try_from(bytes).ok())
+			.ok_or_else(|| {
+				Error::Conflict("STORAGE_QUOTA: the transfer exceeds any storage".into())
+			})?;
 		scope.reserve(reserved).await?;
 		let data = json!({
 			"description":description,
@@ -108,10 +114,20 @@ pub async fn prepare(
 		let record = scope
 			.insert(input.transfer_id, data, description.expires_at)
 			.await?;
-		Ok(view(&record))
+		advertised(&mut *scope, view(&record)).await
 	}
 	.await;
 	finish(scope, result).await
+}
+
+/// The receiver advertises what its Tenant storage has left after this
+/// transfer's reservation, as `free_bytes`; absent means no limit. It informs
+/// the sender: the receiver's own `STORAGE_QUOTA` refusal is the check.
+async fn advertised(scope: &mut dyn ReceiverScope, mut reply: Value) -> Result<Value> {
+	if let Some(free) = scope.free_bytes().await? {
+		reply["free_bytes"] = json!(free);
+	}
+	Ok(reply)
 }
 
 pub async fn chunk(
@@ -232,7 +248,7 @@ pub async fn settle(
 	let (mut scope, mut record, _) = current(repository, source, &input).await?;
 	let result = async {
 		if record.state == "committed" {
-			return Ok(view(&record));
+			return advertised(&mut *scope, view(&record)).await;
 		}
 		if record.state != "staging" {
 			return Err(Error::Conflict("TRANSFER_UNAVAILABLE".into()));
@@ -246,7 +262,7 @@ pub async fn settle(
 		scope.update(&mut record).await?;
 		// The chunks drew half of what `prepare` reserved; the rest is released with them.
 		scope.reserve(-reserved).await?;
-		Ok(view(&record))
+		advertised(&mut *scope, view(&record)).await
 	}
 	.await;
 	finish(scope, result).await
@@ -299,3 +315,6 @@ pub async fn staged_parts(
 	})();
 	finish(scope, result).await
 }
+
+#[cfg(test)]
+mod tests;

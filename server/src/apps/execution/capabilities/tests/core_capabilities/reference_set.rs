@@ -1058,11 +1058,28 @@ async fn ninety_documents_register_and_a_run_finds_a_passage_within_budget(
 	let starting = started_at.elapsed();
 	assert_eq!(status, 200, "{started}");
 	let run = latest_run(&c).await;
-	assert_eq!(
-		paths(&c, &token, run.id).await.len(),
-		50,
-		"one listing page"
-	);
+	// A page holds what fits the Run's read size (#1168 decision 10), and the
+	// cursor reaches every path.
+	let mut listed = Vec::new();
+	let mut cursor = Value::Null;
+	loop {
+		let (status, page) = request(
+			&c.app,
+			&token,
+			"POST",
+			&format!("/api/executions/{}/files/search", run.id),
+			json!({"query":"","mode":"path","scope":"references","cursor":cursor}),
+		)
+		.await;
+		assert_eq!(status, 200, "{page}");
+		listed.extend(page["matches"].as_array().unwrap().iter().cloned());
+		cursor = page["next_cursor"].clone();
+		if cursor.is_null() {
+			break;
+		}
+		assert!(listed.len() < 90, "a cut page leaves paths for the cursor");
+	}
+	assert_eq!(listed.len(), 90, "every path is listed");
 	let searched_at = std::time::Instant::now();
 	let (status, found) = request(
 		&c.app,

@@ -6,7 +6,7 @@ use crate::{
 	ports::capabilities::{
 		execution_pod::{
 			ExecutionPodError, ExecutionPodErrorCode, FileManifestRequest, FilePatchRequest,
-			FileReadRequest, FileSearchRequest, FileWriteRequest,
+			FileReadRequest, FileSearchRequest, FileWriteRequest, SearchPosition,
 		},
 		pod_operations::PodContext,
 	},
@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 
 /// The most a Runner file route moves in one call.
 pub const CHUNK_BYTES: usize = 1024 * 1024;
-/// The most matches one Runner search returns.
+/// The most matches one Runner search page returns. It bounds the Runner's
+/// response, not the search: the next page continues with the cursor.
 pub const SEARCH_RESULTS: usize = 500;
 
 pub(crate) fn unavailable(error: &ExecutionPodError) -> bool {
@@ -68,7 +69,8 @@ pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -
 				"Scratch Space image reads do not accept text ranges".into(),
 			));
 		}
-		let (digest, bytes) = read_snapshot(context, &input.path, 8 * 1024 * 1024).await?;
+		// No size is checked beforehand (#1168 decision 12).
+		let (digest, bytes) = read_snapshot(context, &input.path, u64::MAX).await?;
 		if input
 			.expected_digest
 			.is_some_and(|expected| expected != digest)
@@ -95,8 +97,10 @@ pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -
 		}));
 	}
 
-	let limit = input.max_bytes.unwrap_or(read_bytes);
-	if limit == 0 || limit > read_bytes {
+	// A larger request reads the Run's most; `truncated` and `next_offset` say
+	// where the rest starts (#1168 decision 9).
+	let limit = input.max_bytes.unwrap_or(read_bytes).min(read_bytes);
+	if limit == 0 {
 		return Err(Error::Invalid("INVALID_READ_RANGE".into()));
 	}
 	let offset = input.offset.unwrap_or(0);
@@ -202,17 +206,16 @@ pub async fn read_snapshot(
 
 /// Search Scratch Space files. In `path` mode the query matches paths, listed
 /// from the selection `.gitignore` files leave; otherwise it matches lines.
-/// `max_matches` and `max_bytes` are the Deployment's search ceilings, as for
-/// the Working Area: a larger `limit` is refused, and matches stop before
-/// their JSON exceeds `max_bytes`.
+/// A page holds at most `limits.search_bytes` of results (#1168 decision 10).
+/// A line search runs for one slice of `limits.search_seconds` and then
+/// answers with what it found and a `next_cursor`; it never refuses for time.
 pub async fn search(
 	context: &PodContext,
 	input: ScratchSearch,
-	max_matches: usize,
-	max_bytes: usize,
+	limits: crate::ports::capabilities::files::Limits,
 ) -> Result<Value> {
-	let limit = input.limit.unwrap_or(max_matches);
-	if !(1..=max_matches.min(SEARCH_RESULTS)).contains(&limit)
+	let limit = input.limit.unwrap_or(SEARCH_RESULTS);
+	if !(1..=SEARCH_RESULTS).contains(&limit)
 		|| input.query.len() > 1024
 		|| (input.query.is_empty() && !matches!(input.mode, SearchMode::Path))
 	{
@@ -221,7 +224,16 @@ pub async fn search(
 	if let Some(path) = &input.path {
 		aidash_domain::registry::rules::validate_path(path)?;
 	}
+	let max_bytes = limits.search_bytes;
+	let query = search_digest(&input);
+	let after = input
+		.cursor
+		.as_deref()
+		.map(|cursor| decode_cursor(cursor, &query))
+		.transpose()?;
 	if matches!(input.mode, SearchMode::Path) {
+		// Paths are listed in the manifest's path order, so a cursor is the last
+		// path a page reached; each call looks at the next 10,000 files.
 		let request = FileManifestRequest {
 			scratch_space_id: context.scratch_space_id().to_owned(),
 			root: input.path.clone().unwrap_or_else(|| ".".into()),
@@ -229,20 +241,45 @@ pub async fn search(
 			exclude: vec![],
 			include: vec![],
 			max_files: Some(10_000),
-			after: None,
+			after: after.map(|position| position.path),
 			missing_ok: false,
 		};
 		let manifest = in_pod!(context, context.runtime.file_manifest(&request))?;
 		let glob = input.glob.as_deref().map(glob_matcher).transpose()?;
-		let mut matches = manifest
+		let found: Vec<_> = manifest
 			.files
 			.iter()
 			.filter(|file| file.path.contains(&input.query))
 			.filter(|file| glob.as_ref().is_none_or(|glob| glob.is_match(&file.path)))
-			.map(|file| json!({"path": file.path, "size": file.size}));
-		let (page, cut) = within_bytes(matches.by_ref().take(limit), max_bytes);
-		let truncated = cut || manifest.truncated || matches.next().is_some();
-		return Ok(json!({"matches": page, "truncated": truncated}));
+			.collect();
+		let (page, cut) = within_bytes(
+			found
+				.iter()
+				.take(limit)
+				.map(|file| json!({"path": file.path, "size": file.size})),
+			max_bytes,
+		);
+		let cut = cut || found.len() > page.len();
+		if cut && page.is_empty() {
+			return Err(Error::Invalid(
+				"SEARCH_RESULT_LIMIT: one path exceeds the page budget".into(),
+			));
+		}
+		// A cut page continues after its last path; a full manifest after the
+		// last file it looked at.
+		let next = if cut {
+			Some(found[page.len() - 1].path.clone())
+		} else if manifest.truncated {
+			manifest.files.last().map(|file| file.path.clone())
+		} else {
+			None
+		};
+		let next_cursor = next.map(|path| encode_cursor(&query, SearchPosition { path, line: 0 }));
+		return Ok(json!({
+			"matches": page,
+			"truncated": next_cursor.is_some(),
+			"next_cursor": next_cursor,
+		}));
 	}
 	let request = FileSearchRequest {
 		scratch_space_id: context.scratch_space_id().to_owned(),
@@ -251,6 +288,8 @@ pub async fn search(
 		glob: input.glob,
 		regex: matches!(input.mode, SearchMode::Regex),
 		max_results: u32::try_from(limit).expect("bounded search"),
+		after,
+		seconds: limits.search_seconds,
 	};
 	let found = in_pod!(context, context.runtime.file_search(&request))?;
 	let (page, cut) = within_bytes(
@@ -264,7 +303,76 @@ pub async fn search(
 		}),
 		max_bytes,
 	);
-	Ok(json!({"matches": page, "truncated": cut || found.truncated}))
+	// A page cut by its bytes continues at the first match it left out.
+	let next = if cut {
+		let first_left = &found.matches[page.len()];
+		Some(SearchPosition {
+			path: first_left.path.clone(),
+			line: first_left.line.saturating_sub(1),
+		})
+	} else {
+		found.next
+	};
+	if page.is_empty() && cut {
+		return Err(Error::Invalid(
+			"SEARCH_RESULT_LIMIT: one match exceeds the page budget".into(),
+		));
+	}
+	let next_cursor = next.map(|position| encode_cursor(&query, position));
+	Ok(json!({
+		"matches": page,
+		"truncated": cut || found.truncated || next_cursor.is_some(),
+		"next_cursor": next_cursor,
+	}))
+}
+
+/// What a Scratch Space cursor is bound to: the same query over the same selection.
+fn search_digest(input: &ScratchSearch) -> String {
+	aidash_domain::registry::rules::digest(&json!([
+		"scratch_search",
+		input.query,
+		input.mode,
+		input.path,
+		input.glob
+	]))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ScratchCursor {
+	query: String,
+	path: String,
+	line: u64,
+}
+
+fn encode_cursor(query: &str, position: SearchPosition) -> String {
+	use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+	URL_SAFE_NO_PAD.encode(
+		serde_json::to_vec(&ScratchCursor {
+			query: query.to_owned(),
+			path: position.path,
+			line: position.line,
+		})
+		.expect("cursor serialization"),
+	)
+}
+
+fn decode_cursor(cursor: &str, query: &str) -> Result<SearchPosition> {
+	use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+	let invalid = || Error::Invalid("INVALID_CURSOR".into());
+	if cursor.len() > 8192 {
+		return Err(invalid());
+	}
+	let decoded: ScratchCursor =
+		serde_json::from_slice(&URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?)
+			.map_err(|_| invalid())?;
+	if decoded.query != query {
+		return Err(Error::Conflict("STALE_CURSOR".into()));
+	}
+	aidash_domain::registry::rules::validate_path(&decoded.path)?;
+	Ok(SearchPosition {
+		path: decoded.path,
+		line: decoded.line,
+	})
 }
 
 /// The leading matches whose JSON fits `max_bytes`, and whether any was left out.

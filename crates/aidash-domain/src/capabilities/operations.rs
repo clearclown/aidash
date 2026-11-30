@@ -38,11 +38,18 @@ pub struct ShellRequest {
 	pub notify_on_exit: bool,
 	pub expected_revision: i64,
 }
+/// Linux `MAX_ARG_STRLEN`: the most bytes of one argv string, 32 pages of
+/// 4 KiB including its terminating NUL.
+pub const MAX_ARG_STRLEN: usize = 32 * 4096;
+/// The longest command or Python cell a Runner accepts. It travels whole in
+/// one argv string, sometimes base64-encoded (4/3 larger), so half of
+/// [`MAX_ARG_STRLEN`] keeps it under the kernel's limit. It follows the
+/// kernel, not a setting (ADR 0146 amendment, #1168 decision 11).
+pub const COMMAND_BYTES: usize = MAX_ARG_STRLEN / 2;
 #[derive(Clone, Copy)]
 pub struct AdmissionLimits {
 	pub admission: bool,
 	pub working_bytes: u64,
-	pub command_bytes: usize,
 	pub operation_seconds: u64,
 	pub maximum_seconds: u64,
 }
@@ -57,10 +64,9 @@ pub struct AreaSnapshot {
 impl ShellRequest {
 	pub fn seconds(&self, limits: AdmissionLimits) -> Result<u64> {
 		let seconds = self.timeout_seconds.unwrap_or(limits.operation_seconds);
-		if self.command.len() > limits.command_bytes {
+		if self.command.len() > COMMAND_BYTES {
 			return Err(Error::Invalid(format!(
-				"INVALID_SHELL_LIMIT: command exceeds {} bytes (Linux MAX_ARG_STRLEN is 128 KiB)",
-				limits.command_bytes
+				"INVALID_SHELL_LIMIT: command exceeds {COMMAND_BYTES} bytes (Linux MAX_ARG_STRLEN is 128 KiB)"
 			)));
 		}
 		if self.command.is_empty() || seconds == 0 || seconds > limits.maximum_seconds {

@@ -89,6 +89,11 @@ impl Home {
 		}
 		Ok(receipt)
 	}
+	/// What the Home's Tenant storage had left after a delivery, from its
+	/// receipt; `None` when the Home has no limit (#1168 decision 11).
+	pub(crate) fn free_bytes(receipt: &Value) -> Option<u64> {
+		receipt["free_bytes"].as_u64()
+	}
 	async fn delivery_request(
 		&self,
 		sender: &aidash_domain::federation::route::Sender,

@@ -50,7 +50,6 @@ export function submissionFor(
   };
 }
 
-export const MAX_ATTACHMENTS = 8;
 export function attachmentWarningText(
   mediaType: string,
   words: {
@@ -102,7 +101,8 @@ export function validAttachments(
   files: readonly { name: string; size: number }[],
 ): boolean {
   return (
-    files.length <= MAX_ATTACHMENTS &&
+    // No count or size cap: Tenant storage bounds attachments, and a provider
+    // that refuses model input names itself (#1168 decision 12).
     files.every(
       (file) =>
         file.name.length > 0 &&

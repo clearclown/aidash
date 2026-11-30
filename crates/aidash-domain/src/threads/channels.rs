@@ -102,9 +102,6 @@ pub struct ChannelMessagePage {
 	pub unconfirmed: Vec<crate::unconfirmed::Unconfirmed>,
 }
 
-/// One attachment may use the whole 8 MiB that a Run accepts as media input.
-pub const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
-
 /// Only an image carries an Image Description, and the description is bounded
 /// prose (#622 decision 7).
 pub fn validate_attachment_description(media_type: &str, description: &str) -> Result<()> {
@@ -120,9 +117,8 @@ pub fn validate_attachment(filename: &str, media_type: &str, content: &[u8]) -> 
 	if content.is_empty() {
 		return Err(Error::Invalid("attachment must not be empty".into()));
 	}
-	if content.len() > MAX_ATTACHMENT_BYTES {
-		return Err(Error::Invalid("attachment exceeds 8 MiB".into()));
-	}
+	// No size of its own: Tenant storage bounds an attachment, and a provider
+	// that refuses one as model input says so (#1168 decision 12).
 	validate_attachment_metadata(filename, media_type)
 }
 

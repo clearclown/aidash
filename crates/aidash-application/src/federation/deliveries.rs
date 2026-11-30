@@ -6,7 +6,7 @@ use crate::{Error, Result, ports::authorization::commands::RemoteCommandScope};
 use aidash_domain::{
 	Task, TaskStatus,
 	federation::{
-		delivery::{File, Limits, Purpose, validate},
+		delivery::{File, Purpose, validate},
 		tool_lists::FederationToolRequest,
 	},
 };
@@ -76,9 +76,10 @@ pub async fn verify(
 }
 
 /// A delivery's manifest against the Home's budgets. The receiving Node checked the same before
-/// it sent anything; the Home never relies on that.
-pub fn check_manifest(purpose: &Purpose, files: &[File], share: Limits) -> Result<u64> {
-	validate(purpose, files, share).map_err(Into::into)
+/// it sent anything; the Home never relies on that. Message files have no count or size of their
+/// own: the Home's Tenant storage refuses them when it stages them (#1168 decision 11).
+pub fn check_manifest(purpose: &Purpose, files: &[File]) -> Result<u64> {
+	validate(purpose, files).map_err(Into::into)
 }
 
 /// Which Node a Run executing for another Home may send its files to: the Home that started it

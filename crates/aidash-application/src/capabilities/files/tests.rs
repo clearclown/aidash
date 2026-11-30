@@ -54,9 +54,7 @@ impl FileScopePort for Scope {
 	}
 	fn limits(&self) -> Result<Limits> {
 		Ok(Limits {
-			patch_bytes: 64000,
 			read_bytes: 16,
-			search_matches: 20,
 			search_bytes: 10_000,
 			search_seconds: self.search_seconds,
 		})
@@ -672,15 +670,19 @@ async fn message_files_are_bounded_snapshots_of_scratch_paths() {
 		snapshot_message_files(&mut scope, &run, &["missing.png".into()]).await,
 		Err(Error::NotFound(_))
 	));
-	assert!(matches!(
-		snapshot_message_files(&mut scope, &run, &vec![file.path; 9]).await,
-		Err(Error::Invalid(_))
-	));
+	// Neither a ninth file nor one over 8 MiB is refused (#1168 decision 12).
+	assert_eq!(
+		snapshot_message_files(&mut scope, &run, &vec![file.path; 9])
+			.await
+			.unwrap()
+			.len(),
+		9
+	);
 	runtime.file("large.txt", &vec![0; 8 * 1024 * 1024 + 1]);
-	assert!(matches!(
-		snapshot_message_files(&mut scope, &run, &["large.txt".into()]).await,
-		Err(Error::Invalid(message)) if message.contains("byte limit")
-	));
+	let large = snapshot_message_files(&mut scope, &run, &["large.txt".into()])
+		.await
+		.unwrap();
+	assert_eq!(large[0].1.len(), 8 * 1024 * 1024 + 1);
 }
 
 #[tokio::test]

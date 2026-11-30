@@ -272,7 +272,7 @@ pub async fn select_for_thread(
 	}
 	let (ceilings, tenant_hosts) = scope.limits(node).await?;
 	let effective = space.settings.effective_for(&ceilings, &tenant_hosts);
-	effective.validate(&ceilings, &tenant_hosts)?;
+	effective.validate_existing(&ceilings, &tenant_hosts)?;
 	scope.validate_runtime(node, &effective).await?;
 	Ok(id)
 }
@@ -298,7 +298,7 @@ pub async fn scratch_space_for_run(
 	// executing Agent's individual Registry permissions.
 	let (ceilings, tenant_hosts) = scope.limits(&space.node).await?;
 	let effective = space.settings.effective_for(&ceilings, &tenant_hosts);
-	effective.validate(&ceilings, &tenant_hosts)?;
+	effective.validate_existing(&ceilings, &tenant_hosts)?;
 	scope.validate_runtime(&space.node, &effective).await?;
 	scope.touch(id, now).await?;
 	Ok(id)

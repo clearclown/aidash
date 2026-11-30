@@ -414,8 +414,9 @@ separate. Tenant purge removes committed and orphaned blob keys, temporary
 keys, and local upload intents.
 
 The Execution Pod receives the command as an argument. Its 64 KiB input
-ceiling leaves room for shell wrapping within Linux's `MAX_ARG_STRLEN` of
-128 KiB on 4 KiB pages.
+ceiling (`COMMAND_BYTES`) is half of Linux's `MAX_ARG_STRLEN` of 128 KiB on
+4 KiB pages, so the command still fits one argv string when it travels
+base64-encoded. It follows the kernel and is not a setting.
 
 ## Activity polling
 
@@ -429,45 +430,78 @@ When `partial` is true, another page is available immediately.
 | -------------------------------------- | -------------------------------------------------------------- |
 | CPU / memory / processes               | 2 CPUs / 2 GiB / 128                                           |
 | Working files / temporary scratch      | 1 GiB / 256 MiB per area                                       |
-| Retained objects                       | 10 GiB per Tenant, counted once per distinct blob              |
+| Retained objects (Tenant storage)      | Unset (no limit); see [Capacity limits](#capacity-limits)      |
 | Ordinary / maximum execution           | 120 / 600 seconds                                              |
 | Package installation                   | 300 seconds                                                    |
 | Idle interpreter                       | 30 minutes                                                     |
-| Inline read / search page              | 16 KiB / 50 matches                                            |
-| Command / patch input                  | 64 KiB / 256 KiB                                               |
-| Search response / duration             | 32 KiB / 5 seconds                                             |
+| Inline read / search page              | The model's window / 8, 16 KiB to 1 MiB                        |
+| Command input                          | 64 KiB, half of Linux `MAX_ARG_STRLEN`                         |
+| Search slice                           | 5 seconds, then a cursor (`file_search_seconds`)               |
 | Captured operation / broker output     | 8 MiB, with bounded continuation                               |
 | Run permission grant                   | At most 1 hour and no later than Run termination               |
 | Pending approval / uncommitted staging | 24 hours                                                       |
 | Cleanup recovery                       | 7 days                                                         |
 | Reference set                          | No cap on files, size, pages or text; Tenant storage bounds it |
 | Extraction of one PDF page             | 30 s; a page over it is skipped and listed in `skipped_pages`  |
-| Shared snapshot                        | 64 files, 100 MiB each, 256 MiB total; 4 MiB transfer chunks   |
+| Shared snapshot                        | No count or size; Tenant storage; 4 MiB transfer chunks        |
 
 Working storage cannot exceed the 1-GiB runner export ceiling.
 The profile can lower applicable ceilings. Agent input cannot raise them. Disk
 and process enforcement is probed rather than inferred from manifest settings.
-Content budgets live in the same profile's `limits` object. Omitted keys retain
-their defaults; unknown keys, zero values and values above the supported wire
-ceilings are rejected. Legacy `skill_files`, `skill_bytes` and `reference_*`
-keys are accepted and ignored. For example, this fragment lowers content budgets while
-keeping the deployment's existing runner, storage and resource settings:
 
-```json
-{
-  "limits": {
-    "command_bytes": 32768,
-    "patch_bytes": 131072,
-    "search_matches": 25,
-    "search_bytes": 16384,
-    "search_seconds": 3,
-    "read_bytes": 8192,
-    "share_files": 32,
-    "share_file_bytes": 52428800,
-    "share_bytes": 134217728
-  }
-}
-```
+The profile's `limits` object (`ContentLimits`) and `retained_bytes` were
+removed by #1168 (ADR 0146 amendment). A profile that still names them starts,
+and startup warns once that they are ignored. Their limits now follow a
+resource or are Deployment settings:
+
+- `read_bytes` and `search_bytes`: one `file_read` call or one search page
+  returns at most the model's window / 8 in tokens, converted with the
+  harness's token estimator, between 16 KiB and 1 MiB. That is also the
+  default. Results keep `next_offset` and `truncated`; a search page keeps
+  `next_cursor`. A call outside a Run gets 16 KiB.
+- `search_matches`: removed. A page holds what fits its bytes; the Runner
+  answers at most 500 matches per page and the cursor continues, in line and
+  path mode alike.
+- `search_seconds`: a search runs for one slice of `[deployment]
+file_search_seconds` (default 5, at most 20, inside the Runner's 30 s file
+  call) and then returns what it found with a cursor. It no longer refuses.
+- `command_bytes`: 64 KiB, half of Linux `MAX_ARG_STRLEN`, so a command that
+  travels base64-encoded in one argv string still fits.
+- `patch_bytes` and the 4,096-precondition cap: removed. The model's output
+  limit bounds a patch.
+- `share_files`, `share_file_bytes` and `share_bytes`: removed. The sender's and
+  receiver's Tenant storage bound a transfer, which moves in 4 MiB chunks; the
+  receiver refuses with `STORAGE_QUOTA` when it reserves the transfer. Its
+  `prepare` and `commit` replies advertise `free_bytes`, what its Tenant
+  storage has left (absent without a limit), and `thread_message` shows it to
+  the sending Agent as `home_free_bytes`.
+- `reference_*`: removed (#1168 decision 5). Tenant storage bounds a Reference
+  set, and extraction gives each page 30 s.
+
+## Capacity limits
+
+A limit on a cost or capacity the Deployment pays for is a Deployment setting
+with a per-Tenant override, and only Deployment Administrators set it. Unset
+means no limit (ADR 0146 amendment).
+
+| Limit                     | Where it is set                                                 | Refusal                                   |
+| ------------------------- | --------------------------------------------------------------- | ----------------------------------------- |
+| Tenant storage            | `PUT /api/capacity-limits/deployment` or `.../tenants/{tenant}` | `STORAGE_QUOTA`, naming usage and limit   |
+| Scratch Space ceiling     | The same API, then `[deployment] scratch_capacity_bytes`        | Settings over it are refused when changed |
+| Local object store volume | `[deployment] object_storage_full_percent` (default 90)         | `object_storage_full`, naming the volume  |
+
+`GET /api/capacity-limits` lists the Deployment's row and each Tenant override.
+A Tenant's value comes first, then the Deployment's row, then the
+`[deployment]` file; a change names the `expected_revision` it was made against.
+`DELETE /api/capacity-limits/tenants/{tenant}` returns a Tenant to the
+Deployment's limits. A lowered Scratch Space ceiling never shrinks an existing
+volume. A volume the cluster cannot provision is refused with the cluster's
+own reason (`volume_unprovisionable`); the Runner's `max_capacity_bytes`
+(Helm `execution.pods.maxCapacityBytes`) is unset by default.
+
+The object store volume is measured with `statvfs` on the store's own
+directory, so put Local object storage on its own volume: on a shared host
+disk, other work fills the percentage.
 
 Files arrive through resumable uploads (tus 1.0, [ADR 0168](../adr/0168-uploads-use-tus-1-0.md)):
 `POST /api/uploads` with `Upload-Length` and `Upload-Metadata` (`filename`,
@@ -477,8 +511,7 @@ is the 2 GiB API memory limit (#1117). When the last byte arrives the server
 assembles the parts and checks the `sha256`; a mismatch removes the upload with 422. An unfinished upload is removed `[deployment] upload_expiry_seconds` (24 h by
 default) after its last part, and until then counts against Tenant storage.
 `POST /api/references` with the upload's id makes it a Reference file.
-Bounded management pagination is a protocol framing limit. Transfer negotiation advertises the Node's lowered file/count/total
-budgets. A Reference set has no count, size, page or text cap (#1168): the
+Bounded management pagination is a protocol framing limit. A Reference set has no count, size, page or text cap (#1168): the
 Tenant's storage bounds its files.
 
 The working-file byte ceiling includes received files. These read-only mounts

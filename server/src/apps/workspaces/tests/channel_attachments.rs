@@ -717,7 +717,10 @@ async fn startup_grandfathers_legacy_attachments_above_retained_limit(
 	.execute(app.runtime.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	let limit = app.runtime.store.capabilities.0.retained_bytes as i64;
+	// The Tenant is at its storage limit (#1168: a Deployment Administrator sets it).
+	let limit = 10_i64 << 30;
+	sqlx::query("INSERT INTO core_capacity_limits (tenant, retained_bytes, revision) SELECT tenant, $1, 1 FROM channel_attachments WHERE id=$2")
+        .bind(limit).bind(id).execute(app.runtime.store.pool.fixture_driver()).await.unwrap();
 	sqlx::query("UPDATE core_quotas SET used_bytes=$1 WHERE tenant=(SELECT tenant FROM channel_attachments WHERE id=$2)")
         .bind(limit).bind(id).execute(app.runtime.store.pool.fixture_driver()).await.unwrap();
 	let mut settings = crate::endpoint::settings_for(&app.database.url);

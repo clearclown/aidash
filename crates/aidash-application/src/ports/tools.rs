@@ -319,16 +319,18 @@ pub trait ToolOperations: Send + Sync {
 	}
 	async fn message(&self, key: &str, content: &str) -> Result<()>;
 	/// `descriptions` holds the Image Description of each attached image, by path.
+	/// Files sent to another Home return the bytes its Tenant storage has left
+	/// after taking them, when it has a limit (#1168 decision 11).
 	async fn message_with_files(
 		&self,
 		key: &str,
 		content: &str,
 		files: &[String],
 		descriptions: &std::collections::BTreeMap<String, String>,
-	) -> Result<()> {
+	) -> Result<Option<u64>> {
 		let _ = descriptions;
 		if files.is_empty() {
-			self.message(key, content).await
+			self.message(key, content).await.map(|()| None)
 		} else {
 			Err(crate::Error::Invalid(
 				"message attachments unavailable".into(),

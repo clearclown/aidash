@@ -601,7 +601,7 @@ async fn existing_default_settings_follow_reduced_resource_ceilings() {
 	space.settings.daily_received_bytes = Some(100 * 1024 * 1024 * 1024);
 	create(&mut scope, &space).await.unwrap();
 	let ceilings = ScratchCeilings {
-		capacity_bytes: 50 * 1024 * 1024 * 1024,
+		capacity_bytes: Some(50 * 1024 * 1024 * 1024),
 		cpu_millis: 2000,
 		memory_bytes: 8 * 1024 * 1024 * 1024,
 		daily_sent_bytes: 10 * 1024 * 1024 * 1024,
@@ -627,7 +627,8 @@ async fn existing_default_settings_follow_reduced_resource_ceilings() {
 			settings.daily_received_bytes
 		),
 		(
-			ceilings.capacity_bytes,
+			// A lowered capacity ceiling never shrinks an existing volume (#1168).
+			space.settings.capacity_bytes,
 			ceilings.cpu_millis,
 			ceilings.memory_bytes,
 			Some(ceilings.daily_sent_bytes),

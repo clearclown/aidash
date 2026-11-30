@@ -641,6 +641,11 @@ fn rejected(error: &Value) -> Error {
 	if matches!(status, 400 | 413) && super::context_overflow(&json!({"error": error})) {
 		return Error::ContextOverflow;
 	}
+	if let Some(error) =
+		super::unnamed_input_too_large(status, Some(&json!({"error": error})), true)
+	{
+		return error;
+	}
 	let detail = error
 		.get("message")
 		.and_then(Value::as_str)

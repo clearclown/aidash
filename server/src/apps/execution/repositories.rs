@@ -165,6 +165,8 @@ pub(crate) mod sessions;
 
 pub(crate) mod files;
 
+pub(crate) mod capacity_limits;
+
 pub(crate) mod configuration;
 
 pub(crate) mod skills;

@@ -316,9 +316,6 @@ async fn prepare_pod_file(
 				.as_str()
 				.ok_or_else(|| Error::Invalid("patch must be a string".into()))?
 				.to_owned();
-			if patch.len() > scope.limits()?.patch_bytes {
-				return Err(Error::Invalid("PATCH_BYTE_LIMIT".into()));
-			}
 			let digest =
 				aidash_domain::registry::rules::digest(&json!(["scratch_patch", run.id, patch]));
 			require_scratch_write(scope, run, area).await?;
@@ -371,14 +368,10 @@ impl DeferredPodFile {
 			PodFile::Read(read, bytes) => {
 				PodFileResult::Read(pod_files::read(pod, read, bytes).await?)
 			}
-			PodFile::Search(search, limits) => PodFileResult::Read(
-				tokio::time::timeout(
-					std::time::Duration::from_secs(limits.search_seconds),
-					pod_files::search(pod, search, limits.search_matches, limits.search_bytes),
-				)
-				.await
-				.map_err(|_| Error::Invalid("SEARCH_TIME_LIMIT".into()))??,
-			),
+			// The Runner stops at the slice and answers with a cursor; it never refuses for time.
+			PodFile::Search(search, limits) => {
+				PodFileResult::Read(pod_files::search(pod, search, limits).await?)
+			}
 			PodFile::Patch {
 				patch,
 				key,
@@ -543,12 +536,19 @@ async fn dispatch(
 			let config = settings(scope, run).await?;
 			let mut references = area.clone();
 			references.manifest = json!(scope.bound_references(&config).await?);
+			// The search returns at its slice with a cursor. This guard only ends a
+			// search whose file stopped answering mid-read, after twice the slice.
+			let stalled = 2 * scope.limits()?.search_seconds;
 			tokio::time::timeout(
-				std::time::Duration::from_secs(scope.limits()?.search_seconds),
+				std::time::Duration::from_secs(stalled),
 				search(scope, &references, selection),
 			)
 			.await
-			.map_err(|_| Error::Invalid("SEARCH_TIME_LIMIT".into()))??
+			.map_err(|_| {
+				Error::Invalid(format!(
+					"SEARCH_STALLED: a Reference file did not answer within {stalled} s; retry"
+				))
+			})??
 		}
 		_ => return Err(Error::Forbidden),
 	})
@@ -752,11 +752,8 @@ pub async fn read(scope: &mut dyn FileScopePort, area: &Area, input: FileRead) -
 				"model input requires an exact digest and no read range".into(),
 			));
 		}
-		if file.size > 8 * 1024 * 1024 {
-			return Err(Error::Invalid(
-				"model media input exceeds byte limit".into(),
-			));
-		}
+		// No size is checked beforehand: a provider that refuses the size says so
+		// as `provider_input_too_large` (#1168 decision 12).
 		ContentPart::modality_for_media_type(&file.media_type)?;
 		return Ok(json!({"metadata":file,"digest":file.digest,"truncated":false}));
 	}
@@ -769,8 +766,11 @@ pub async fn read(scope: &mut dyn FileScopePort, area: &Area, input: FileRead) -
 		));
 	}
 	let offset = input.offset.unwrap_or(0);
-	let limit = input.max_bytes.unwrap_or(scope.limits()?.read_bytes);
-	if limit == 0 || limit > scope.limits()?.read_bytes || offset as u64 > file.size {
+	// A larger request reads the Run's most; `truncated` and `next_offset` say
+	// where the rest starts (#1168 decision 9).
+	let read_bytes = scope.limits()?.read_bytes;
+	let limit = input.max_bytes.unwrap_or(read_bytes).min(read_bytes);
+	if limit == 0 || offset as u64 > file.size {
 		return Err(Error::Invalid("INVALID_READ_RANGE".into()));
 	}
 	let bytes = if file.scope == FileScope::ReferenceDocuments {
@@ -812,11 +812,12 @@ pub async fn search(
 	area: &Area,
 	input: FileSearch,
 ) -> Result<Value> {
-	let limit = input.limit.unwrap_or(scope.limits()?.search_matches);
+	// Without a limit a page holds as many results as its bytes allow.
+	let limit = input.limit.unwrap_or(usize::MAX);
 	// An empty query lists paths; only path mode has a meaning for it.
 	if (input.query.is_empty() && !matches!(input.mode, SearchMode::Path))
 		|| input.query.len() > 1024
-		|| !(1..=scope.limits()?.search_matches).contains(&limit)
+		|| limit == 0
 	{
 		return Err(Error::Invalid("INVALID_SEARCH_BUDGET".into()));
 	}
@@ -877,9 +878,9 @@ pub async fn search(
 		BTreeSet::new()
 	};
 	let started = std::time::Instant::now();
-	// Stop early enough to return what was found before the caller's timeout,
-	// with a cursor to continue. Always make some progress first.
-	let budget = std::time::Duration::from_secs(scope.limits()?.search_seconds).mul_f32(0.8);
+	// Return what was found when the slice ends, with a cursor to continue.
+	// Always make some progress first.
+	let budget = std::time::Duration::from_secs(scope.limits()?.search_seconds);
 	let mut scanned = false;
 	let mut matches = vec![];
 	let mut unavailable: Vec<Value> = vec![];
@@ -1076,9 +1077,8 @@ pub async fn snapshot_message_files(
 	run: &RunMetadata,
 	paths: &[String],
 ) -> Result<Vec<(FileEntry, Vec<u8>)>> {
-	if paths.len() > 8 {
-		return Err(Error::Invalid("at most 8 attachments".into()));
-	}
+	// No count or size cap: Tenant storage bounds the attachments these become
+	// (#1168 decision 12).
 	if !settings(scope, run).await?.core_capabilities.files {
 		return Err(Error::Forbidden);
 	}
@@ -1087,10 +1087,8 @@ pub async fn snapshot_message_files(
 		.await?
 		.ok_or_else(|| Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into()))?;
 	let mut result = Vec::with_capacity(paths.len());
-	let mut remaining = 8 * 1024 * 1024;
 	for path in paths {
-		let (digest, bytes) = pod_files::read_snapshot(&pod, path, remaining).await?;
-		remaining -= bytes.len() as u64;
+		let (digest, bytes) = pod_files::read_snapshot(&pod, path, u64::MAX).await?;
 		let entry = FileEntry {
 			file_id: Uuid::new_v4(),
 			path: path.clone(),

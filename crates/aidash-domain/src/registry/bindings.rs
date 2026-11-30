@@ -1025,17 +1025,19 @@ impl BindingSnapshot {
 	/// 0053): it declares image input and holds a current media route for the
 	/// PNG a viewed page is delivered as.
 	pub fn model_reads_page_images(&self) -> bool {
-		let Some(model) = self
+		self.model().is_some_and(|model| {
+			model.modalities.iter().any(|modality| modality == "image")
+				&& model.has_current_media_route_for_type("image/png")
+		})
+	}
+	/// The Agent's pinned model, as the snapshot admitted it.
+	pub fn model(&self) -> Option<crate::model::ModelConfig> {
+		let model = self
 			.definitions
 			.iter()
 			.find(|definition| definition.identity == self.agent)
-			.map(|agent| &agent.definition.config["model"])
-		else {
-			return false;
-		};
-		let (Some(id), Some(version)) = (model["id"].as_str(), model["version"].as_str()) else {
-			return false;
-		};
+			.map(|agent| &agent.definition.config["model"])?;
+		let (id, version) = (model["id"].as_str()?, model["version"].as_str()?);
 		self.definitions
 			.iter()
 			.find(|definition| {
@@ -1046,10 +1048,13 @@ impl BindingSnapshot {
 			.and_then(|model| {
 				crate::model::ModelConfig::from_stored(model.definition.config.clone()).ok()
 			})
-			.is_some_and(|model| {
-				model.modalities.iter().any(|modality| modality == "image")
-					&& model.has_current_media_route_for_type("image/png")
-			})
+	}
+	/// The most bytes one `file_read` call or search page of this Run returns
+	/// (#1168 decision 9), from its pinned model's window.
+	pub fn read_bytes(&self) -> usize {
+		crate::capabilities::files::window_read_bytes(
+			self.model().map(|model| model.context_window),
+		)
 	}
 }
 

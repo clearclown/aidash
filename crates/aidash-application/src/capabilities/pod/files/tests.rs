@@ -1,6 +1,6 @@
 use super::*;
 use crate::capabilities::pod::tests::{Runtime, context};
-use crate::ports::capabilities::execution_pod::FileSearchResult;
+use crate::ports::capabilities::execution_pod::{FileSearchResult, SearchPosition};
 use aidash_domain::capabilities::files::ScratchScope;
 use std::sync::Arc;
 
@@ -35,6 +35,21 @@ async fn a_read_stops_before_a_cut_character_and_continues_from_there() {
 }
 
 #[tokio::test]
+async fn a_read_larger_than_the_runs_most_returns_its_most_and_where_to_continue() {
+	// #1168 decision 9: the Run's window decides the most; asking for more is
+	// not refused, and the result says where the rest starts.
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("book.txt", &[b'x'; 40]);
+	let context = context(runtime.clone());
+	let page = read(&context, scratch_read("book.txt", None, Some(1 << 20)), 16)
+		.await
+		.unwrap();
+	assert_eq!(page["content"].as_str().unwrap().len(), 16);
+	assert_eq!(page["next_offset"], 16);
+	assert_eq!(page["truncated"], true);
+}
+
+#[tokio::test]
 async fn a_read_outside_the_scratch_space_is_refused_before_the_runner() {
 	let runtime = Arc::new(Runtime::default());
 	let context = context(runtime.clone());
@@ -60,8 +75,28 @@ async fn a_stopped_pod_is_started_once_and_the_read_repeated() {
 	assert_eq!(runtime.calls(), ["file_read", "ensure", "file_read"]);
 }
 
+fn limits(search_bytes: usize) -> crate::ports::capabilities::files::Limits {
+	crate::ports::capabilities::files::Limits {
+		read_bytes: 16 << 10,
+		search_bytes,
+		search_seconds: 5,
+	}
+}
+
+fn line_search(limit: Option<usize>, cursor: Option<String>) -> ScratchSearch {
+	ScratchSearch {
+		query: "fn main".into(),
+		mode: SearchMode::Literal,
+		scope: ScratchScope::Scratch,
+		path: Some("src".into()),
+		glob: Some("*.rs".into()),
+		cursor,
+		limit,
+	}
+}
+
 #[tokio::test]
-async fn a_line_search_is_bounded_and_keeps_the_runners_matches() {
+async fn a_line_search_runs_one_slice_and_keeps_the_runners_matches() {
 	let runtime = Arc::new(Runtime::default());
 	*runtime.search.lock().unwrap() = Some(FileSearchResult {
 		matches: vec![crate::ports::capabilities::execution_pod::FileMatch {
@@ -70,35 +105,60 @@ async fn a_line_search_is_bounded_and_keeps_the_runners_matches() {
 			text: "fn main() {}".into(),
 			truncated: true,
 		}],
-		truncated: true,
+		truncated: false,
+		next: Some(SearchPosition {
+			path: "src/main.rs".into(),
+			line: 9,
+		}),
 	});
 	let context = context(runtime.clone());
-	let input = |limit| ScratchSearch {
-		query: "fn main".into(),
-		mode: SearchMode::Literal,
-		scope: ScratchScope::Scratch,
-		path: Some("src".into()),
-		glob: Some("*.rs".into()),
-		limit: Some(limit),
-	};
-	// A limit over the Deployment's ceiling is refused, as for the Working Area.
+	// A page holds at most the Runner's page of matches.
 	assert!(matches!(
-		search(&context, input(21), 20, 32_768).await,
+		search(&context, line_search(Some(SEARCH_RESULTS + 1), None), limits(32_768)).await,
 		Err(Error::Invalid(code)) if code == "INVALID_SEARCH_BUDGET"
 	));
-	let result = search(&context, input(10), 20, 32_768).await.unwrap();
+	let result = search(&context, line_search(Some(10), None), limits(32_768))
+		.await
+		.unwrap();
 	let request = runtime.searches.lock().unwrap()[0].clone();
 	assert_eq!(request.max_results, 10);
+	assert_eq!(request.seconds, 5);
+	assert_eq!(request.after, None);
 	assert!(!request.regex);
 	assert_eq!(request.path.as_deref(), Some("src"));
 	assert_eq!(result["matches"][0]["path"], "src/main.rs");
 	assert_eq!(result["matches"][0]["location"]["line"], 3);
 	assert_eq!(result["matches"][0]["truncated"], true);
+	// The slice ended, so the result says where the next one continues.
 	assert_eq!(result["truncated"], true);
+	let cursor = result["next_cursor"].as_str().unwrap().to_owned();
+
+	search(
+		&context,
+		line_search(Some(10), Some(cursor.clone())),
+		limits(32_768),
+	)
+	.await
+	.unwrap();
+	let resumed = runtime.searches.lock().unwrap()[1].clone();
+	assert_eq!(
+		resumed.after,
+		Some(SearchPosition {
+			path: "src/main.rs".into(),
+			line: 9
+		})
+	);
+	// A cursor belongs to its query.
+	let mut other = line_search(Some(10), Some(cursor));
+	other.query = "fn other".into();
+	assert!(matches!(
+		search(&context, other, limits(32_768)).await,
+		Err(Error::Conflict(code)) if code == "STALE_CURSOR"
+	));
 }
 
 #[tokio::test]
-async fn line_matches_stop_before_the_deployments_byte_ceiling() {
+async fn line_matches_stop_at_the_page_bytes_and_continue_from_the_first_left_out() {
 	let runtime = Arc::new(Runtime::default());
 	*runtime.search.lock().unwrap() = Some(FileSearchResult {
 		matches: (1..=50)
@@ -112,27 +172,28 @@ async fn line_matches_stop_before_the_deployments_byte_ceiling() {
 			)
 			.collect(),
 		truncated: false,
+		next: None,
 	});
 	let context = context(runtime.clone());
-	let result = search(
-		&context,
-		ScratchSearch {
-			query: "x".into(),
-			mode: SearchMode::Literal,
-			scope: ScratchScope::Scratch,
-			path: None,
-			glob: None,
-			limit: None,
-		},
-		50,
-		32_768,
-	)
-	.await
-	.unwrap();
+	let mut input = line_search(None, None);
+	input.query = "x".into();
+	let result = search(&context, input.clone(), limits(32_768))
+		.await
+		.unwrap();
 	let matches = result["matches"].as_array().unwrap();
 	assert!(!matches.is_empty() && matches.len() < 50);
 	assert!(result["matches"].to_string().len() <= 32_768);
 	assert_eq!(result["truncated"], true);
+	let first_left = matches.len() as u64 + 1;
+	input.cursor = result["next_cursor"].as_str().map(str::to_owned);
+	search(&context, input, limits(32_768)).await.unwrap();
+	assert_eq!(
+		runtime.searches.lock().unwrap()[1].after,
+		Some(SearchPosition {
+			path: "big.txt".into(),
+			line: first_left - 1
+		})
+	);
 }
 
 #[tokio::test]
@@ -150,10 +211,10 @@ async fn a_path_search_lists_matching_paths_from_the_manifest() {
 			scope: ScratchScope::Scratch,
 			path: None,
 			glob: Some("src/*.rs".into()),
+			cursor: None,
 			limit: Some(1),
 		},
-		20,
-		32_768,
+		limits(32_768),
 	)
 	.await
 	.unwrap();
@@ -163,6 +224,31 @@ async fn a_path_search_lists_matching_paths_from_the_manifest() {
 		runtime.manifests.lock().unwrap()[0].ignore_files,
 		[".gitignore"]
 	);
+	// The cursor continues after the last path listed (#1168).
+	let first = result["matches"][0]["path"].as_str().unwrap().to_owned();
+	let rest = search(
+		&context,
+		ScratchSearch {
+			query: String::new(),
+			mode: SearchMode::Path,
+			scope: ScratchScope::Scratch,
+			path: None,
+			glob: Some("src/*.rs".into()),
+			cursor: result["next_cursor"].as_str().map(str::to_owned),
+			limit: Some(1),
+		},
+		limits(32_768),
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		runtime.manifests.lock().unwrap()[1].after,
+		Some(first.clone())
+	);
+	let second = rest["matches"][0]["path"].as_str().unwrap();
+	assert_ne!(second, first);
+	assert!(second.starts_with("src/"));
+	assert!(rest["next_cursor"].is_null(), "{rest}");
 }
 
 #[tokio::test]

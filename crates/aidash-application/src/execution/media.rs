@@ -45,9 +45,6 @@ pub fn route_selected_renditions(
 	parts: &[ContentPart],
 ) -> Option<Vec<aidash_domain::media::ModelMedia>> {
 	use aidash_domain::media::ModelMedia;
-	if selections.len() > 8 {
-		return None;
-	}
 	let mut candidates = Vec::new();
 	let mut part = 0;
 	for (index, selection) in selections.iter().enumerate() {
@@ -84,13 +81,16 @@ pub fn route_selected_renditions(
 			},
 		})
 		.collect();
-	let mut choices: Vec<_> = (0..(1_usize << candidates.len())).collect();
-	choices.sort_by_key(|choice| choice.count_ones());
-	for choice in choices {
+	let audio_format = |part: usize| match &parts[part] {
+		ContentPart::Audio { format, .. } => format.as_str(),
+		_ => unreachable!("a candidate is an audio part"),
+	};
+	let plans = conversion_plans(candidates.iter().map(|(_, part)| audio_format(*part)))?;
+	for converts in plans {
 		let mut proposed = formats.clone();
 		let mut selected = selections.to_vec();
-		for (bit, (selection, part)) in candidates.iter().enumerate() {
-			if choice & (1 << bit) != 0 {
+		for (selection, part) in &candidates {
+			if converts.contains(audio_format(*part)) {
 				if let ContentPart::Audio { format, .. } = &mut proposed[*part] {
 					*format = "wav".into();
 				}
@@ -104,6 +104,43 @@ pub fn route_selected_renditions(
 		}
 	}
 	None
+}
+
+/// The sets of audio formats to convert to WAV, fewest converted files first.
+/// A route accepts or refuses a request by the formats it carries, so
+/// converting only some files of a format never helps: plans choose among
+/// the distinct formats, which the supported media types keep few, never
+/// among the files, whose number has no cap (#1168 decision 12).
+fn conversion_plans<'a>(
+	formats: impl Iterator<Item = &'a str> + Clone,
+) -> Option<Vec<std::collections::BTreeSet<&'a str>>> {
+	let distinct: Vec<&str> = formats
+		.clone()
+		.collect::<std::collections::BTreeSet<_>>()
+		.into_iter()
+		.collect();
+	// Every audio media type was validated against the supported formats, so
+	// this only guards the enumeration below.
+	if distinct.len() > 16 {
+		return None;
+	}
+	let mut plans: Vec<std::collections::BTreeSet<&str>> = (0..(1_u32 << distinct.len()))
+		.map(|plan| {
+			distinct
+				.iter()
+				.enumerate()
+				.filter(|(bit, _)| plan & (1 << bit) != 0)
+				.map(|(_, format)| *format)
+				.collect()
+		})
+		.collect();
+	plans.sort_by_key(|plan| {
+		formats
+			.clone()
+			.filter(|format| plan.contains(format))
+			.count()
+	});
+	Some(plans)
 }
 /// Conservative media pre-admission in the selected provider input shape.
 /// Native labels use the same provenance envelopes as the final request.
@@ -163,24 +200,10 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 	let request = run_media_budget_request(model, Vec::new());
 	for (seq, id, headroom) in messages {
 		let attachments = scope.attachments(thread, *id).await?;
-		let message_bytes = attachments
-			.iter()
-			.fold(0_usize, |sum, a| sum.saturating_add(a.content.len()));
-		if attachments.len() > 8 || message_bytes > 8 * 1024 * 1024 {
-			return Err(Error::Invalid(
-				"run media input exceeds count or byte limit".into(),
-			));
-		}
+		// No count or size is checked beforehand: the request's own headroom
+		// below bounds a batch, and a provider that refuses the size says so
+		// as `provider_input_too_large` (#1168 decision 12).
 		let old_len = accepted.len();
-		let accepted_bytes = accepted.iter().fold(0_usize, |sum, (_, attachment)| {
-			sum.saturating_add(attachment.content.len())
-		});
-		if old_len + attachments.len() > 8
-			|| accepted_bytes.saturating_add(message_bytes) > 8 * 1024 * 1024
-		{
-			has_more = true;
-			break;
-		}
 		for attachment in attachments {
 			if attachment.size_bytes != attachment.content.len() as i64 {
 				return Err(Error::Invalid("run media input size changed".into()));
@@ -206,15 +229,13 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 			break;
 		};
 		let mut proposed = Vec::new();
-		let mut total = 0_usize;
 		for (index, (sequence, attachment)) in accepted.iter().enumerate() {
-			let wav = choice & (1 << index) != 0;
+			let wav = choice[index];
 			let bytes = if wav {
 				scope.wav_rendition(thread, attachment).await?
 			} else {
 				attachment.content.clone()
 			};
-			total = total.saturating_add(bytes.len());
 			proposed.push(ContentPart::Text(format!(
 				"Run message {sequence} attachment: {}",
 				attachment.filename
@@ -227,16 +248,6 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 				},
 				bytes,
 			)?);
-		}
-		if total > 8 * 1024 * 1024 {
-			accepted.truncate(old_len);
-			if through_seq.is_none() {
-				return Err(Error::Invalid(
-					"run media input exceeds count or byte limit".into(),
-				));
-			}
-			has_more = true;
-			break;
 		}
 		if let Err(error) = Reservation::check_request_with_parts(*headroom, &request, &proposed) {
 			accepted.truncate(old_len);
@@ -257,30 +268,37 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 }
 
 /// Find one current route for the whole batch, preferring fewer conversions.
+/// Which attachments to send as WAV, by index, so one current route accepts
+/// the whole batch with the fewest conversions.
 fn select_renditions(
 	model: &ModelConfig,
 	attachments: &[(i64, crate::ports::execution::media::MediaAttachment)],
-) -> Option<usize> {
-	let mut choices: Vec<_> = (0..(1_usize << attachments.len())).collect();
-	choices.sort_by_key(|choice| choice.count_ones());
-	choices.into_iter().find(|choice| {
-		let mut formats = Vec::with_capacity(attachments.len());
-		for (index, (_, attachment)) in attachments.iter().enumerate() {
-			let wav = choice & (1 << index) != 0;
-			if wav
-				&& (!attachment.media_type.starts_with("audio/")
-					|| matches!(attachment.media_type.as_str(), "audio/wav" | "audio/x-wav"))
-			{
-				return false;
-			}
-			formats.push(if wav {
-				"audio/wav"
-			} else {
-				&attachment.media_type
+) -> Option<Vec<bool>> {
+	let convertible = |media_type: &str| {
+		media_type.starts_with("audio/") && !matches!(media_type, "audio/wav" | "audio/x-wav")
+	};
+	let candidates = attachments
+		.iter()
+		.map(|(_, attachment)| attachment.media_type.as_str())
+		.filter(|media_type| convertible(media_type));
+	conversion_plans(candidates)?
+		.into_iter()
+		.map(|converts| {
+			attachments
+				.iter()
+				.map(|(_, attachment)| converts.contains(attachment.media_type.as_str()))
+				.collect::<Vec<_>>()
+		})
+		.find(|wav| {
+			let formats = attachments.iter().zip(wav).map(|((_, attachment), wav)| {
+				if *wav {
+					"audio/wav"
+				} else {
+					attachment.media_type.as_str()
+				}
 			});
-		}
-		model.require_media_types(formats).is_ok()
-	})
+			model.require_media_types(formats).is_ok()
+		})
 }
 
 /// Resolve one inference's explicit file references and page images under its
@@ -291,11 +309,7 @@ pub async fn selected(
 	selections: &[aidash_domain::media::ModelMedia],
 ) -> Result<Vec<ContentPart>> {
 	use aidash_domain::media::ModelMedia;
-	if selections.len() > 8 {
-		return Err(Error::Invalid(
-			"model media input exceeds count limit".into(),
-		));
-	}
+	// No count or size is checked beforehand (#1168 decision 12).
 	if selections.iter().any(|selection| {
         matches!(selection, ModelMedia::File(file) if file.thread_id.is_some() || file.area_id.is_some())
     }) {
@@ -314,7 +328,6 @@ pub async fn selected(
 		Vec::new()
 	};
 	let mut parts = Vec::with_capacity(selections.len() * 2);
-	let mut total = 0_u64;
 	for selection in selections {
 		let (label, media_type, bytes) = match selection {
 			ModelMedia::File(selection) => {
@@ -325,12 +338,6 @@ pub async fn selected(
 				if file.digest != selection.expected_digest {
 					return Err(Error::Conflict("FILE_CHANGED".into()));
 				}
-				total = total.saturating_add(file.size);
-				if total > 8 * 1024 * 1024 {
-					return Err(Error::Invalid(
-						"model media input exceeds byte limit".into(),
-					));
-				}
 				(
 					format!("Selected file: {}", file.path),
 					file.media_type.clone(),
@@ -338,15 +345,7 @@ pub async fn selected(
 				)
 			}
 			ModelMedia::ScratchImage(selection) => {
-				let (media_type, bytes) = scope
-					.scratch_image(selection, (8 * 1024 * 1024_u64).saturating_sub(total))
-					.await?;
-				total = total.saturating_add(bytes.len() as u64);
-				if total > 8 * 1024 * 1024 {
-					return Err(Error::Invalid(
-						"model media input exceeds byte limit".into(),
-					));
-				}
+				let (media_type, bytes) = scope.scratch_image(selection, u64::MAX).await?;
 				(
 					format!("Selected Scratch Space image: {}", selection.scratch_path),
 					media_type,
@@ -354,9 +353,7 @@ pub async fn selected(
 				)
 			}
 			ModelMedia::DriveFile(selection) => {
-				let (path, media_type, bytes) =
-					scope.drive_file(selection, 8 * 1024 * 1024 - total).await?;
-				total += bytes.len() as u64;
+				let (path, media_type, bytes) = scope.drive_file(selection, u64::MAX).await?;
 				(format!("Selected Drive file: {path}"), media_type, bytes)
 			}
 			ModelMedia::PageImage(selection) => {
@@ -378,7 +375,6 @@ pub async fn selected(
 					return Err(Error::NotFound("file unavailable".into()));
 				}
 				let bytes = scope.page_image(selection).await?;
-				total = total.saturating_add(bytes.len() as u64);
 				(
 					format!(
 						"Page {} of {} (drawn at {} dpi)",
@@ -400,12 +396,6 @@ pub async fn selected(
 					)));
 					continue;
 				};
-				total = total.saturating_add(bytes.len() as u64);
-				if total > 8 * 1024 * 1024 {
-					return Err(Error::Invalid(
-						"model media input exceeds byte limit".into(),
-					));
-				}
 				(
 					format!("Selected Thread Attachment: {filename}"),
 					media_type,

@@ -200,6 +200,7 @@ impl ExecutionPodRuntime for Runtime {
 			.unwrap_or(FileSearchResult {
 				matches: vec![],
 				truncated: false,
+				next: None,
 			}))
 	}
 	async fn file_patch(&self, request: &FilePatchRequest) -> PodResult<FilePatchResult> {
@@ -237,6 +238,8 @@ impl ExecutionPodRuntime for Runtime {
 					|| **path == request.root
 					|| path.starts_with(&format!("{}/", request.root))
 			})
+			// Paths after the earlier page's last one, in this fake's path order.
+			.filter(|(path, _)| request.after.as_ref().is_none_or(|after| *path > after))
 			.map(|(path, bytes)| ManifestFile {
 				path: path.clone(),
 				size: bytes.len() as u64,

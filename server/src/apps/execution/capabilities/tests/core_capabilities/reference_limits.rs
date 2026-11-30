@@ -9,15 +9,9 @@ async fn a_reference_set_has_no_aggregate_cap_and_configuring_never_rewrites_ver
 	reference_fixture: (CoreFixture, CapabilityWorker),
 ) {
 	// #1168 decision 5: no file count, size or text cap; the Tenant's storage
-	// bounds the files. A profile that still names the old caps changes nothing.
-	let (mut c, worker) = Box::pin(reference_fixture).await;
-	let mut profile = (*c.f.store.capabilities.0).clone();
-	profile.limits = serde_json::from_value(
-		json!({"reference_files":1,"reference_text_bytes":50,"reference_bytes":1}),
-	)
-	.unwrap();
-	c.f.store.capabilities = Runtime::new(profile).unwrap();
-	c.app.context.set_singleton(c.f.clone());
+	// bounds the files. A profile that still names the old caps is ignored with
+	// a startup warning (services_limits_tests).
+	let (c, worker) = Box::pin(reference_fixture).await;
 	let stop = worker.stop.clone();
 	let mut bindings = vec![];
 	for index in 0..2 {

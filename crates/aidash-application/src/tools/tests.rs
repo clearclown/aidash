@@ -160,14 +160,15 @@ impl ToolOperations for Operations {
 		content: &str,
 		files: &[String],
 		descriptions: &std::collections::BTreeMap<String, String>,
-	) -> Result<()> {
+	) -> Result<Option<u64>> {
 		self.record("message.files");
 		let mut input = json!({"content":content,"files":files});
 		if !descriptions.is_empty() {
 			input["image_descriptions"] = json!(descriptions);
 		}
 		self.inputs.lock().unwrap().push((key.to_owned(), input));
-		Ok(())
+		// A Home with a storage limit says how much it has left.
+		Ok((content == "to a limited Home").then_some(4096))
 	}
 	async fn observation(&self, _offset: usize, _limit: usize) -> Result<Value> {
 		panic!("unexpected tool effect: observation")
@@ -705,6 +706,7 @@ async fn thread_message_passes_paths_to_the_snapshot_operation_and_enforces_coun
 		.await
 		.unwrap();
 	assert_eq!(output["sent"], true);
+	assert!(output.get("home_free_bytes").is_none(), "{output}");
 	assert_eq!(
 		fixture.operations.inputs.lock().unwrap()[0],
 		(
@@ -725,6 +727,24 @@ async fn thread_message_passes_paths_to_the_snapshot_operation_and_enforces_coun
 		fixture.operations.calls.lock().unwrap().as_slice(),
 		&["message.files"]
 	);
+}
+#[rstest]
+#[tokio::test]
+async fn thread_message_shows_how_much_storage_the_receiving_home_has_left(fixture: Fixture) {
+	let tool = builtins().remove("thread_message").unwrap();
+	let context = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let output = tool
+		.invoke(
+			&context,
+			json!({"content":"to a limited Home", "files":["report.pdf"]}),
+			"call-1",
+		)
+		.await
+		.unwrap();
+	assert_eq!(output, json!({"sent":true,"home_free_bytes":4096}));
 }
 #[rstest]
 #[case("http://other.invalid/path")]

@@ -22,3 +22,12 @@ Decided on 2026-11-24 in the #996 grilling (umbrella Issue #1117). The Runner ke
 - Limits that already refuse with a typed reason naming the limit, but lack a stated basis for the number, are left until their area is next touched.
 - Reviews of new code ask the three questions of every new number that bounds work or data.
 - Extends ADR 0143.
+
+## Amendment: costs and capacity are settings, fixed resources are computed (#1168, 2026-11-30)
+
+The #1168 grilling found that "Make every limit configurable" above was rejected for the wrong reason in one case. A limit on a cost or a capacity the Deployment pays for has no right number in the code: only the operator knows how much storage or disk the Deployment has. A limit on a fixed resource does have one, and a setting would only let an operator get it wrong.
+
+- **A limit on a cost or capacity the Deployment pays for, such as storage or disk, has no fixed number.** It is a Deployment setting with a per-Tenant override, and only Deployment Administrators set it. Unset means no limit. Tenant storage (`retained_bytes`) and the Scratch Space ceiling (`scratch_capacity_bytes`) are such limits; they are set through `/api/capacity-limits` and the `[deployment]` settings, and a Tenant's override comes before the Deployment's value. The Local object store's volume percentage (`object_storage_full_percent`, default 90) is a Deployment setting measured on the volume the store lives on.
+- **A limit on a fixed resource is computed from that resource and is not a setting.** A command's length follows the kernel's argv limit (`COMMAND_BYTES`, half of `MAX_ARG_STRLEN`). What one `file_read` call or search page returns follows the model's window: an eighth of it in tokens, converted with the harness's estimator, between 16 KiB and 1 MiB.
+- A limit the operator could only lower, such as `ContentLimits`, is removed: its numbers either follow one of the two rules above or go.
+- The refusals name what they measured: `STORAGE_QUOTA` names the usage a write would reach and the limit, `object_storage_full` names the volume and its usage, and a Scratch Space volume the cluster cannot provision is refused with the cluster's reason (`volume_unprovisionable`).

@@ -118,6 +118,8 @@ pub struct Store {
 	/// The Deployment's ceilings on Live preview lifetimes from
 	/// `[preview_limits]` (ADR 0070).
 	pub preview_limits: aidash_domain::preview::live::Limits,
+	/// The Deployment-wide capacity values of `[deployment]` (#1168).
+	pub capacity: aidash_domain::capacity::DeploymentCapacity,
 	/// The preview domain this Deployment serves; `None` offers no Previews.
 	pub preview_domain: Option<String>,
 	/// The only Pod port the Preview NetworkPolicy admits.
@@ -621,6 +623,7 @@ impl Store {
 			duty_poll: std::time::Duration::from_secs(15),
 			schedule_tier: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
 			preview_limits: aidash_domain::preview::live::Limits::default(),
+			capacity: Default::default(),
 			preview_domain: None,
 			preview_pod_port: None,
 			recovery_cursors: Default::default(),
@@ -673,6 +676,12 @@ impl Store {
 		self.data_protection_floor = floor;
 		self
 	}
+	pub fn with_capacity(mut self, capacity: aidash_domain::capacity::DeploymentCapacity) -> Self {
+		self.capacity = capacity;
+		self.capabilities = self.capabilities.with_capacity(capacity);
+		self
+	}
+
 	pub fn with_preview_limits(mut self, limits: aidash_domain::preview::live::Limits) -> Self {
 		self.preview_limits = limits;
 		self
@@ -785,6 +794,7 @@ impl Store {
 			duty_poll: self.duty_poll,
 			schedule_tier: self.schedule_tier.clone(),
 			preview_limits: self.preview_limits.clone(),
+			capacity: self.capacity,
 			preview_domain: self.preview_domain.clone(),
 			preview_pod_port: self.preview_pod_port,
 			recovery_cursors: self.recovery_cursors.clone(),
@@ -861,6 +871,7 @@ impl Store {
 			duty_poll: self.duty_poll,
 			schedule_tier: self.schedule_tier.clone(),
 			preview_limits: self.preview_limits.clone(),
+			capacity: self.capacity,
 			preview_domain: self.preview_domain.clone(),
 			preview_pod_port: self.preview_pod_port,
 			recovery_cursors: self.recovery_cursors.clone(),

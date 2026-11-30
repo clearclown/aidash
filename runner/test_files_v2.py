@@ -306,3 +306,86 @@ def test_manifest_save_discovers_more_than_the_previous_file_count_cap(tmp_path)
     assert len(manifest['files']) == 4097
     assert not manifest['truncated']
     assert service.manifest({**request, 'max_files': 4})['truncated']
+
+
+def test_a_search_slice_answers_with_where_the_next_slice_continues(tmp_path):
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    (scratch / 'a.txt').write_text('hit 1\nmiss\nhit 2\n')
+    (scratch / 'sub').mkdir()
+    (scratch / 'sub' / 'b.txt').write_text('hit 3\n')
+    (scratch / 'z.txt').write_text('hit 4\n')
+    service = FileService(scratch, tmp_path / 'state')
+    request = {'pattern': 'hit', 'regex': False, 'max_results': 2, 'seconds': 5}
+
+    first = service.search(request)
+    assert [m['line'] for m in first['matches']] == [1, 3]
+    assert first['truncated'] is True
+    assert first['next'] == {'path': 'sub/b.txt', 'line': 0}
+    second = service.search(dict(request, after=first['next']))
+    # The last page reaches the end, so it says where to continue no more.
+    assert second == {'matches': [{'path': 'sub/b.txt', 'line': 1, 'text': 'hit 3'},
+                                  {'path': 'z.txt', 'line': 1, 'text': 'hit 4'}], 'truncated': False}
+    resumed = service.search(dict(request, after={'path': 'a.txt', 'line': 1}))
+    assert [(m['path'], m['line']) for m in resumed['matches']] == [('a.txt', 3), ('sub/b.txt', 1)]
+
+
+def test_a_search_slice_continues_when_its_file_was_removed(tmp_path):
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    (scratch / 'b.txt').write_text('hit\n')
+    service = FileService(scratch, tmp_path / 'state')
+    result = service.search({'pattern': 'hit', 'regex': False, 'max_results': 5, 'seconds': 5,
+                             'after': {'path': 'a.txt', 'line': 7}})
+    assert result == {'matches': [{'path': 'b.txt', 'line': 1, 'text': 'hit'}], 'truncated': False}
+
+
+def test_an_ended_search_slice_returns_its_matches_instead_of_refusing(tmp_path, monkeypatch):
+    import time
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    for name in ('a.txt', 'b.txt'):
+        (scratch / name).write_text('hit\n')
+    service = FileService(scratch, tmp_path / 'state')
+    import itertools
+    clock = itertools.chain([0.0], itertools.repeat(10.0))
+    monkeypatch.setattr(time, 'monotonic', lambda: next(clock))
+    result = service.search({'pattern': 'hit', 'regex': False, 'max_results': 5, 'seconds': 1})
+    assert result == {'matches': [{'path': 'a.txt', 'line': 1, 'text': 'hit'}], 'truncated': True,
+                      'next': {'path': 'b.txt', 'line': 0}}
+
+
+def test_a_patch_over_one_mebibyte_applies(tmp_path):
+    # The model's output limit bounds a patch, not a size of its own (#1168 decision 11).
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    service = FileService(scratch, tmp_path / 'state')
+    line = 'x' * 1023
+    body = ''.join('+' + line + '\n' for _ in range(1100))
+    patch = '*** Begin Patch\n*** Add File: big.txt\n' + body + '*** End Patch\n'
+    assert len(patch.encode()) > 1 << 20
+    result = service.patch({'run_id': 'r', 'patch': patch, 'claim_id': str(uuid.uuid4()), 'apply': True})
+    assert result == {'changed': ['big.txt']}
+    assert (scratch / 'big.txt').stat().st_size == 1100 * 1024
+
+
+def test_search_order_is_path_component_order_and_pages_reach_every_file(tmp_path):
+    scratch = tmp_path / 'scratch'
+    (scratch / 'a').mkdir(parents=True)
+    (scratch / 'b').mkdir()
+    (scratch / 'a' / 'x').write_text('hit\n')
+    (scratch / 'a.txt').write_text('hit\n')
+    (scratch / 'b' / 'y').write_text('hit\n')
+    service = FileService(scratch, tmp_path / 'state')
+    request = {'pattern': 'hit', 'regex': False, 'max_results': 1, 'seconds': 5}
+    seen, after = [], None
+    while True:
+        page = service.search(dict(request, after=after) if after else request)
+        seen += [m['path'] for m in page['matches']]
+        after = page.get('next')
+        if after is None:
+            break
+    assert seen == ['a/x', 'a.txt', 'b/y']
+    # A path naming one file searches that file alone.
+    only = service.search({'path': 'a.txt', 'pattern': 'hit', 'regex': False, 'max_results': 5, 'seconds': 5})
+    assert [m['path'] for m in only['matches']] == ['a.txt']

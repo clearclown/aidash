@@ -15,6 +15,8 @@ pub enum ExecutionPodErrorCode {
 	AdmissionFailed,
 	AdmissionUnverified,
 	CapacityMismatch,
+	/// The cluster cannot provision the Scratch Space volume; the message is its reason (#1168).
+	VolumeUnprovisionable,
 	ChangeLogUnavailable,
 	CommandNotFound,
 	NotBackground,
@@ -54,6 +56,7 @@ impl From<&str> for ExecutionPodErrorCode {
 			"admission_failed" => Self::AdmissionFailed,
 			"admission_unverified" => Self::AdmissionUnverified,
 			"capacity_mismatch" => Self::CapacityMismatch,
+			"volume_unprovisionable" => Self::VolumeUnprovisionable,
 			"change_log_unavailable" => Self::ChangeLogUnavailable,
 			"command_not_found" => Self::CommandNotFound,
 			"not_background" => Self::NotBackground,
@@ -94,6 +97,7 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 			Self::AdmissionFailed => "admission_failed",
 			Self::AdmissionUnverified => "admission_unverified",
 			Self::CapacityMismatch => "capacity_mismatch",
+			Self::VolumeUnprovisionable => "volume_unprovisionable",
 			Self::ChangeLogUnavailable => "change_log_unavailable",
 			Self::CommandNotFound => "command_not_found",
 			Self::NotBackground => "not_background",
@@ -294,6 +298,18 @@ pub struct FileSearchRequest {
 	pub glob: Option<String>,
 	pub regex: bool,
 	pub max_results: u32,
+	/// Continue after this line of this file, from an earlier slice.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub after: Option<SearchPosition>,
+	/// How long this slice runs before it answers with what it found and `next`.
+	pub seconds: u64,
+}
+/// A line of a file in the Runner's search order; the line is 1-based, and 0
+/// stands before the file's first line.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SearchPosition {
+	pub path: String,
+	pub line: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileMatch {
@@ -307,6 +323,9 @@ pub struct FileMatch {
 pub struct FileSearchResult {
 	pub matches: Vec<FileMatch>,
 	pub truncated: bool,
+	/// Where the next slice continues; absent once the search reached the end.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub next: Option<SearchPosition>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FilePatchRequest {

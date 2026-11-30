@@ -1270,8 +1270,14 @@ async fn node_deletion_retries_original_terminal_writer_without_rewriting_output
 		let profile = (*c.f.store.capabilities.0).clone();
 		let mut constrained = profile.clone();
 		constrained.working_bytes = 4;
-		constrained.retained_bytes = 4;
 		c.f.store.capabilities = Runtime::new(constrained).unwrap();
+		// A Deployment Administrator limits the Tenant's storage (#1168).
+		sqlx::query(
+			"INSERT INTO core_capacity_limits (tenant, retained_bytes, revision) VALUES ('acme', 4, 1)",
+		)
+		.execute(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
 		let (stop, receiver) = tokio::sync::watch::channel(false);
 		let failed = CapabilityWorker {
 			stop,
@@ -1330,6 +1336,10 @@ async fn node_deletion_retries_original_terminal_writer_without_rewriting_output
 			"failed adoption rolls back objects and quota together"
 		);
 		c.f.store.capabilities = Runtime::new(profile).unwrap();
+		sqlx::query("DELETE FROM core_capacity_limits WHERE tenant = 'acme'")
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
 	}
 	if !acknowledged {
 		// Stop proof alone cannot retire the queue. Let the production receipt

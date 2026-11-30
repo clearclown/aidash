@@ -39,6 +39,15 @@ struct Reader {
 	digest: aidash_domain::capabilities::Digest,
 	size: u64,
 }
+/// The most one file call of this Run returns, from its pinned model's window
+/// (#1168 decision 9). A call outside a Run has no window and gets the floor.
+pub(crate) fn run_read_bytes(run: Option<&Run>) -> usize {
+	run.and_then(|run| run.context.binding_snapshot.as_deref())
+		.map_or_else(
+			|| aidash_domain::capabilities::files::window_read_bytes(None),
+			|snapshot| snapshot.read_bytes(),
+		)
+}
 fn missing() -> Error {
 	Error::External("file repository scope invariant".into())
 }
@@ -140,13 +149,12 @@ impl FileScopePort for Scope<'_> {
 	}
 
 	fn limits(&self) -> Result<Limits> {
-		let p = &self.store.ok_or_else(missing)?.capabilities.0;
+		let store = self.store.ok_or_else(missing)?;
+		let bytes = run_read_bytes(self.run);
 		Ok(Limits {
-			patch_bytes: p.limits.patch_bytes,
-			read_bytes: p.limits.read_bytes,
-			search_matches: p.limits.search_matches,
-			search_bytes: p.limits.search_bytes,
-			search_seconds: p.limits.search_seconds,
+			read_bytes: bytes,
+			search_bytes: bytes,
+			search_seconds: store.capacity.search_seconds,
 		})
 	}
 	fn policy_revision(&self) -> i64 {

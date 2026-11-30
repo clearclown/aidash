@@ -93,12 +93,29 @@ fn ceilings_and_operator_control_bound_settings() {
 	assert!(settings.validate(&ceilings, &hosts).is_err());
 	ceilings.all_hosts_allowed = true;
 	assert!(settings.validate(&ceilings, &hosts).is_ok());
-	settings.capacity_bytes = 1024 * 1024 * 1024 * 1024 + 1;
-	assert!(settings.validate(&ceilings, &hosts).is_err());
-	ceilings.capacity_bytes = u64::MAX;
-	assert!(settings.validate(&ceilings, &hosts).is_err());
-	settings.capacity_bytes = 1024 * 1024 * 1024 * 1024;
+	// No ceiling: a space may take more than 1 TiB (#1168 decision 4).
+	settings.capacity_bytes = 4 * 1024 * 1024 * 1024 * 1024;
 	assert!(settings.validate(&ceilings, &hosts).is_ok());
+	ceilings.capacity_bytes = Some(2 * 1024 * 1024 * 1024 * 1024);
+	assert!(settings.validate(&ceilings, &hosts).is_err());
+	settings.capacity_bytes = 2 * 1024 * 1024 * 1024 * 1024;
+	assert!(settings.validate(&ceilings, &hosts).is_ok());
+	settings.capacity_bytes = 0;
+	assert!(settings.validate(&ceilings, &hosts).is_err());
+}
+
+#[test]
+fn a_lowered_ceiling_never_shrinks_an_existing_space() {
+	let settings = ScratchSettings {
+		capacity_bytes: 300 * GIB,
+		..ScratchSettings::default()
+	};
+	let ceilings = ScratchCeilings {
+		capacity_bytes: Some(100 * GIB),
+		..ScratchCeilings::default()
+	};
+	let effective = settings.effective_for(&ceilings, &HostAllowlist::All);
+	assert_eq!(effective.capacity_bytes, 300 * GIB);
 }
 
 #[test]
@@ -164,4 +181,29 @@ fn tenant_defaults_never_expand_the_tenant_hosts() {
 	settings
 		.validate(&ScratchCeilings::default(), &tenant)
 		.unwrap();
+}
+
+#[test]
+fn a_new_space_starts_at_the_default_or_a_lower_ceiling() {
+	let hosts = HostAllowlist::All;
+	let open = ScratchCeilings::default();
+	assert_eq!(
+		ScratchSettings::for_policy(&open, &hosts).capacity_bytes,
+		100 * GIB
+	);
+	let low = ScratchCeilings {
+		capacity_bytes: Some(50 * GIB),
+		..ScratchCeilings::default()
+	};
+	assert_eq!(
+		ScratchSettings::for_policy(&low, &hosts).capacity_bytes,
+		50 * GIB
+	);
+	// A space made before the ceiling was lowered stays usable as it is.
+	let existing = ScratchSettings {
+		capacity_bytes: 300 * GIB,
+		..ScratchSettings::default()
+	};
+	assert!(existing.validate(&low, &hosts).is_err());
+	assert!(existing.validate_existing(&low, &hosts).is_ok());
 }

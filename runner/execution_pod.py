@@ -360,7 +360,11 @@ def execution_manifests(settings, config):
             raise ValueError(key + ' must be a positive integer')
     for key, ceiling in (('cpu', config.get('max_cpu', 256)),
                          ('memory_bytes', config.get('max_memory_bytes', 1 << 40)),
-                         ('capacity_bytes', min(config.get('max_capacity_bytes', 1 << 40), 1 << 40))):
+                         # Unset is no ceiling (#1168 decision 4): the cluster's
+                         # storage bounds a volume, and refuses what it cannot provision.
+                         ('capacity_bytes', config.get('max_capacity_bytes'))):
+        if key == 'capacity_bytes' and ceiling in (None, 0):
+            continue
         if type(ceiling) is not int or ceiling <= 0 or settings[key] > ceiling:
             raise ValueError(key + ' exceeds the Deployment ceiling')
     command_slots = settings.get('command_slots', 8)
@@ -487,6 +491,17 @@ def quantity_bytes(value):
         return result
     except (InvalidOperation, OverflowError) as error:
         raise ValueError('invalid Kubernetes storage quantity') from error
+
+
+def unprovisionable(message):
+    """Whether the cluster refused a claim for its storage, not for a transient API failure."""
+    text = message.lower()
+    return 'exceeded quota' in text or 'requests.storage' in text or 'persistentvolumeclaims' in text and 'forbidden' in text
+
+
+def volume_refusal(settings, detail):
+    return ('The cluster cannot provision a {}-byte Scratch Space volume: {}'
+            .format(settings['capacity_bytes'], str(detail).strip()[-1000:]))
 
 
 class ExecutionPodError(RuntimeError):
@@ -1008,7 +1023,12 @@ print(json.dumps(r))'''
         self._require_space_termination_confirmed(settings['scratch_space_id'])
         existing_claim = self._get('pvc', name)
         if existing_claim is None:
-            self.backend.kube(['create', '-f', '-'], json.dumps(claim).encode())
+            try:
+                self.backend.kube(['create', '-f', '-'], json.dumps(claim).encode())
+            except RuntimeError as error:
+                if not unprovisionable(str(error)):
+                    raise
+                raise ExecutionPodError('volume_unprovisionable', volume_refusal(settings, str(error))) from None
         else:
             current = existing_claim['spec']['resources']['requests']['storage']
             if quantity_bytes(current) != settings['capacity_bytes']:
@@ -1079,13 +1099,30 @@ print(json.dumps(r))'''
             raise
         except Exception as error:
             detail = str(error).strip() or type(error).__name__
+            # A Pod that waited on a volume the cluster could not provision says so.
+            refusal = self._claim_refusal(name)
             try:
                 self.stop(settings['scratch_space_id'])
             except Exception as cleanup:
                 self._mark_space_unconfirmed(settings['scratch_space_id'])
                 raise ExecutionPodError('termination_unconfirmed', 'Admission cleanup failed: ' + str(cleanup)) from cleanup
+            if refusal:
+                raise ExecutionPodError('volume_unprovisionable', volume_refusal(settings, refusal)) from error
             raise ExecutionPodError('startup_failed', 'Execution Pod did not become ready: ' + detail[-2000:]) from error
         return self._pod_receipt(name, settings['image'])
+
+    def _claim_refusal(self, name):
+        """The cluster's last ProvisioningFailed message for this Scratch Space's claim, if any."""
+        import json
+        try:
+            result = self.backend.kube(['get', 'events', '-o', 'json', '--field-selector',
+                                        'involvedObject.kind=PersistentVolumeClaim,involvedObject.name=' + name
+                                        + ',reason=ProvisioningFailed'], check=False)
+            items = json.loads(result.stdout or b'{}').get('items', [])
+        except Exception:
+            return None
+        messages = [item.get('message') for item in items if isinstance(item, dict) and item.get('message')]
+        return messages[-1] if messages else None
 
     def stop(self, scratch_space_id, *, reason='stopped'):
         with self._space_lock(scratch_space_id):

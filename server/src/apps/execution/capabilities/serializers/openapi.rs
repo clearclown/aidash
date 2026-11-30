@@ -421,6 +421,33 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 			200,
 			"application/json",
 		)?;
+	{
+		use crate::apps::execution::capabilities::serializers::capacity::{
+			CapacityLimitsInput, CapacityLimitsList, CapacityLimitsRow,
+		};
+		contracts.response::<_, CapacityLimitsList>(
+			document,
+			views::capacity::list,
+			200,
+			"application/json",
+		)?;
+		contracts.request::<_, CapacityLimitsInput>(document, views::capacity::set_deployment)?;
+		contracts.response::<_, CapacityLimitsRow>(
+			document,
+			views::capacity::set_deployment,
+			200,
+			"application/json",
+		)?;
+		contracts.request::<_, CapacityLimitsInput>(document, views::capacity::set_tenant)?;
+		contracts.path(document, views::capacity::set_tenant, &["String"])?;
+		contracts.response::<_, CapacityLimitsRow>(
+			document,
+			views::capacity::set_tenant,
+			200,
+			"application/json",
+		)?;
+		contracts.path(document, views::capacity::remove_tenant, &["String"])?;
+	}
 	contracts.path(document, views::live_previews::preview_limits, &["String"])?;
 	contracts
 		.response::<_, crate::apps::execution::capabilities::serializers::previews::TenantPreviewLimits>(
