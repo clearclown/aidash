@@ -366,6 +366,15 @@ impl<'a, E: OrmExecutor> OrmScope<'a, E> {
 }
 #[async_trait]
 impl<E: OrmExecutor> DefinitionLookup for OrmScope<'_, E> {
+	async fn extracting_documents(&mut self, entry: &Entry) -> aidash_application::Result<usize> {
+		crate::apps::registry::models::extraction_records::extracting(
+			self.db,
+			self.tenant.as_str(),
+			entry,
+		)
+		.await
+		.map_err(Into::into)
+	}
 	async fn definition(&mut self, id: &str, version: &str) -> aidash_application::Result<Entry> {
 		Ok(serde_json::from_value(
 			records::definition(self.db, self.tenant, id, version)
@@ -471,6 +480,11 @@ impl<E: OrmExecutor> RegistryRead for OrmScope<'_, E> {
 pub(crate) struct NativeScope<'a>(pub(crate) &'a mut dyn TransactionExecutor);
 #[async_trait]
 impl DefinitionLookup for NativeScope<'_> {
+	async fn extracting_documents(&mut self, entry: &Entry) -> aidash_application::Result<usize> {
+		crate::apps::registry::models::extraction_records::extracting_in(self.0, entry)
+			.await
+			.map_err(Into::into)
+	}
 	async fn agent_plugin(
 		&mut self,
 		digest: &str,
@@ -570,6 +584,23 @@ impl<E: OrmExecutor> PrivateKnowledgeRead for OrmScope<'_, E> {
 		records::texts(self.db, self.tenant, entry)
 			.await
 			.map_err(Into::into)
+	}
+	async fn extractions(
+		&mut self,
+		entry: &Entry,
+	) -> aidash_application::Result<
+		Vec<(
+			usize,
+			aidash_domain::registry::knowledge::extraction::DocumentExtraction,
+		)>,
+	> {
+		crate::apps::registry::models::extraction_records::read(
+			self.db,
+			self.tenant.as_str(),
+			entry,
+		)
+		.await
+		.map_err(Into::into)
 	}
 }
 async fn private_documents<E: OrmExecutor>(

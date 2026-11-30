@@ -120,10 +120,12 @@ async fn upload(client: &APIClient, filename: &str, bytes: &[u8]) -> String {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn an_uploaded_document_is_read_on_the_server_and_keeps_its_original(
+async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their_cause(
 	#[future] execution: ExecutionFixture,
 ) {
-	// Arrange: the original goes up through tus; the browser extracts nothing
+	use aidash_domain::registry::knowledge::extraction::Attempt;
+	use aidash_server::apps::registry::services::reference_documents::{extract, work_once};
+	// Arrange: two originals go up through tus; the browser extracts nothing
 	// (#1168 decision 16).
 	let execution = Box::pin(execution).await;
 	let app = &execution.app;
@@ -138,17 +140,44 @@ async fn an_uploaded_document_is_read_on_the_server_and_keeps_its_original(
 			.status_code(),
 		200
 	);
-	let text = "# Plan\nUPLOADED-REFERENCE-456\n";
-	let upload_id = upload(subject, "plan.md", text.as_bytes()).await;
+	let plan = "# Plan\nUPLOADED-REFERENCE-456\n";
+	let notes = "# Notes\nSECOND-UPLOADED-DOCUMENT\n";
+	let plan_upload = upload(subject, "plan.md", plan.as_bytes()).await;
+	let notes_upload = upload(subject, "notes.md", notes.as_bytes()).await;
 	let entry = json!({"id":"","version":"1.0.0","kind":"agent","name":{"en":"Uploaded"},"description":{"en":"Uploaded documents"},"config":{"model":{"id":"model","version":"1.0.0"},"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"notes","version":"1.0.0"},"narrow":{}}],"remove_default":[]}});
-	let input = json!({"entry":entry,"documents":[{"name":"plan.md","media_type":"text/plain","upload_id":upload_id}]});
-	// Act
+	let input = json!({"entry":entry,"documents":[
+		{"name":"plan.md","media_type":"text/plain","upload_id":plan_upload},
+		{"name":"notes.md","media_type":"text/plain","upload_id":notes_upload}
+	]});
+	// Act: registration answers at once; nothing is extracted yet.
 	let key = Uuid::new_v4();
 	let first = personal(subject, key, input.clone()).await;
-	// Assert: the text is stored apart and the record names its original.
 	assert_eq!(first.0, 200, "{first:?}");
 	assert_replay(&first, personal(subject, key, input.clone()).await);
 	let registered = registered_entry(first.1);
+	let status_path = format!(
+		"/api/agents/personal/{}/{}/documents",
+		registered.id, registered.version
+	);
+	let status = |path: String| async move {
+		let response = subject.get(&path).await.unwrap();
+		(
+			response.status_code(),
+			response.json_value().unwrap_or_default(),
+		)
+	};
+	let (code, waiting) = status(status_path.clone()).await;
+	assert_eq!(code, 200, "{waiting}");
+	assert_eq!(waiting["extracting"], 2, "{waiting}");
+	assert_eq!(waiting["documents"][0]["name"], "plan.md");
+	// Only the person who registered the Agent sees its documents' names.
+	let refused = app
+		.deployment_administrator
+		.get(&status_path)
+		.await
+		.unwrap()
+		.status_code();
+	assert!([403, 404].contains(&refused), "{refused}");
 	let source = registered.config["bindings"]
 		.as_array()
 		.unwrap()
@@ -162,20 +191,75 @@ async fn an_uploaded_document_is_read_on_the_server_and_keeps_its_original(
 		.get_with_db(&mut app.database.lease.handle())
 		.await
 		.unwrap();
-	let record = &documents.documents[0];
-	assert_eq!(record["media_type"], "text/plain");
-	assert_eq!(record["upload_id"], Value::Null);
+	// The pinned record names its original only; the text comes later.
+	assert_eq!(documents.documents[0]["upload_id"], Value::Null);
+	assert_eq!(documents.documents[0]["text"], "");
 	assert_eq!(
-		record["original"],
-		json!({"digest": aidash_server::capabilities::objects::digest(text.as_bytes()), "size": text.len()})
+		documents.documents[0]["original"],
+		json!({"digest": aidash_server::capabilities::objects::digest(plan.as_bytes()), "size": plan.len()})
 	);
+	// A Runner that cannot work leaves the extraction waiting, showing why.
+	assert!(
+		work_once(&f.store, async |_| Attempt::Unavailable(
+			"runner_disk_full".into()
+		))
+		.await
+		.unwrap()
+	);
+	let (_, after_outage) = status(status_path.clone()).await;
+	assert_eq!(after_outage["extracting"], 2, "{after_outage}");
+	assert!(
+		after_outage.to_string().contains("runner_disk_full"),
+		"{after_outage}"
+	);
+	// The outage clears; the waiting extraction is claimable again.
+	sqlx::query("UPDATE agent_knowledge_extractions SET claimed_until = NULL")
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	// One document cannot be read; it fails with its own reason.
+	assert!(
+		work_once(&f.store, async |_| Attempt::Unreadable("encrypted".into()))
+			.await
+			.unwrap()
+	);
+	// The other is read without a Runner, as text.
+	assert!(
+		work_once(&f.store, async |claimed| extract(&f.store, claimed).await)
+			.await
+			.unwrap()
+	);
+	assert!(
+		!work_once(&f.store, async |_| -> Attempt {
+			unreachable!("nothing waits")
+		})
+		.await
+		.unwrap()
+	);
+	// Assert
+	let (_, settled) = status(status_path).await;
+	assert_eq!(settled["extracting"], 0, "{settled}");
+	let states = settled["documents"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|document| document["state"].as_str().unwrap().to_owned())
+		.collect::<std::collections::BTreeSet<_>>();
+	assert_eq!(
+		states,
+		["failed".to_owned(), "ready".to_owned()]
+			.into_iter()
+			.collect()
+	);
+	assert!(settled.to_string().contains("encrypted"), "{settled}");
 	let stored = AgentKnowledgeText::objects()
 		.filter(AgentKnowledgeText::field_agent_key().eq(source["id"].as_str().unwrap()))
 		.filter(AgentKnowledgeText::field_agent_version().eq(source["version"].as_str().unwrap()))
-		.get_with_db(&mut app.database.lease.handle())
+		.all_with_db(&mut app.database.lease.handle())
 		.await
 		.unwrap();
-	assert_eq!(stored.bytes, text.as_bytes());
+	assert_eq!(stored.len(), 1);
+	assert!(stored[0].bytes == plan.as_bytes() || stored[0].bytes == notes.as_bytes());
 	// Only the server records an original; a submitted one is refused.
 	let forged = json!({"entry":entry,"documents":[{"name":"forged.pdf","media_type":"application/pdf","text":"forged","original":{"digest":"a".repeat(64),"size":1}}]});
 	let refused = personal(subject, Uuid::new_v4(), forged).await;

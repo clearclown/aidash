@@ -36,6 +36,11 @@ pub trait CoreToolCatalog: Send + Sync {
 #[async_trait]
 pub trait DefinitionLookup: Send {
 	async fn definition(&mut self, id: &str, version: &str) -> Result<Entry>;
+	/// How many of a private Source's documents are still being extracted
+	/// (#1168). A lookup that stores no extractions has none.
+	async fn extracting_documents(&mut self, _source: &Entry) -> Result<usize> {
+		Ok(0)
+	}
 	/// A Source can bind only what the person registering it may read, because
 	/// whoever may run its Agent can then read it too (ADR 0114).
 	async fn require_reference_read(&mut self, _: uuid::Uuid) -> Result<()> {
@@ -114,6 +119,19 @@ pub trait PrivateKnowledgeRead: Send {
 	async fn texts(&mut self, _entry: &Entry) -> Result<Vec<(usize, String)>> {
 		Ok(Vec::new())
 	}
+	/// The extractions of a private Source's documents sent as uploads, by
+	/// document index (#1168).
+	async fn extractions(
+		&mut self,
+		_entry: &Entry,
+	) -> Result<
+		Vec<(
+			usize,
+			aidash_domain::registry::knowledge::extraction::DocumentExtraction,
+		)>,
+	> {
+		Ok(Vec::new())
+	}
 }
 
 /// Definition reservation, private contents and event publication commit together.
@@ -131,6 +149,15 @@ pub trait PrivateKnowledgeScope: RegistrationScope + PrivateKnowledgeRead {
 		&mut self,
 		_entry: &Entry,
 		_texts: Vec<aidash_domain::registry::knowledge::StoredText>,
+	) -> Result<()> {
+		Err(crate::Error::Forbidden)
+	}
+	/// Record the extractions of `entry`'s uploaded documents, each with the
+	/// object that keeps its original.
+	async fn insert_extractions(
+		&mut self,
+		_entry: &Entry,
+		_extractions: Vec<(aidash_domain::registry::knowledge::NewExtraction, Uuid)>,
 	) -> Result<()> {
 		Err(crate::Error::Forbidden)
 	}

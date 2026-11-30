@@ -32,10 +32,25 @@ impl BindingCatalog for LookupCatalog<'_> {
 		self.definitions.binding_installation(projection).await
 	}
 	async fn source(&mut self, definition: &Entry) -> Result<()> {
+		use aidash_domain::registry::bindings::sources::NativeSource;
 		if definition.kind == "skill" {
 			return Ok(());
 		}
-		aidash_domain::registry::bindings::sources::validate_definition(definition)?;
+		let descriptor =
+			aidash_domain::registry::bindings::sources::validate_definition(definition)?;
+		// A Run of an Agent version starts once its uploaded Reference Documents
+		// are extracted, so what it is sent never changes between its steps
+		// (#1168, #624). The caller may try again later.
+		if descriptor.is_some_and(|descriptor| {
+			matches!(descriptor.source, NativeSource::PrivateReferences { .. })
+		}) {
+			let extracting = self.definitions.extracting_documents(definition).await?;
+			if extracting > 0 {
+				return Err(Error::Conflict(format!(
+					"REFERENCE_DOCUMENTS_EXTRACTING: {extracting} Reference Documents of this Agent version are still being extracted; try again once they are ready"
+				)));
+			}
+		}
 		Ok(())
 	}
 }
@@ -58,3 +73,6 @@ impl BindingCatalog for LocalCatalog<'_> {
 		self.0.source(definition).await
 	}
 }
+
+#[cfg(test)]
+mod tests;

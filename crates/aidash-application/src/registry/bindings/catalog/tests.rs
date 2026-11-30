@@ -1,0 +1,50 @@
+use super::*;
+use serde_json::json;
+
+/// A lookup that only counts a private Source's documents still extracting.
+struct Extracting(usize);
+
+#[async_trait]
+impl DefinitionLookup for Extracting {
+	async fn definition(&mut self, _: &str, _: &str) -> Result<Entry> {
+		unreachable!("the Source is given")
+	}
+	async fn extracting_documents(&mut self, _: &Entry) -> Result<usize> {
+		Ok(self.0)
+	}
+}
+
+fn private_source() -> Entry {
+	let mut agent: Entry = serde_json::from_value(json!({
+		"id": "personal", "version": "1.0.0", "kind": "agent",
+		"name": {"en": "Personal"}, "description": {"en": "Personal"},
+		"config": {"model": {"id": "model", "version": "1.0.0"}, "bindings": [], "remove_default": []}
+	}))
+	.unwrap();
+	crate::registry::bindings::private::attach(&mut agent, "aidash://local", &json!([])).unwrap()
+}
+
+#[tokio::test]
+async fn a_run_waits_while_its_reference_documents_are_extracted() {
+	// Arrange: one uploaded document of the Agent version is not extracted yet.
+	let source = private_source();
+	let mut waiting = Extracting(1);
+	let mut catalog = LookupCatalog {
+		definitions: &mut waiting,
+		node: "aidash://local",
+	};
+	// Act
+	let refused = catalog.source(&source).await;
+	// Assert: a named reason to try again, not a step failure (#1168).
+	assert!(
+		matches!(&refused, Err(Error::Conflict(message))
+			if message.starts_with("REFERENCE_DOCUMENTS_EXTRACTING: 1 ")),
+		"{refused:?}"
+	);
+	let mut done = Extracting(0);
+	let mut catalog = LookupCatalog {
+		definitions: &mut done,
+		node: "aidash://local",
+	};
+	catalog.source(&source).await.unwrap();
+}

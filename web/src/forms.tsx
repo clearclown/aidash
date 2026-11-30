@@ -32,7 +32,11 @@ import {
   emptyCore,
 } from "./capabilities/configuration";
 import { ReferenceName } from "./record-view";
-import { AgentDocuments } from "./agent-documents";
+import {
+  AgentDocuments,
+  DocumentExtraction,
+  type DocumentInput,
+} from "./agent-documents";
 import { AgentPluginImport } from "./agent-plugin-import";
 import { agentPlugins } from "./agent-plugins";
 import type { ReferenceDocument } from "./generated/models";
@@ -464,6 +468,10 @@ export function EntityForm({
   const [pluginConfig, setPluginConfig] = useState<Record<string, unknown>>({});
   const [coordinator, setCoordinator] = useState(false);
   const [readingDocuments, setReadingDocuments] = useState(false);
+  const [extracting, setExtracting] = useState<{
+    id: string;
+    version: string;
+  } | null>(null);
   return (
     <form
       className={formClass}
@@ -574,14 +582,23 @@ export function EntityForm({
             registration.current = { body, key: crypto.randomUUID() };
           }
           const key = registration.current.key;
-          void submit(() =>
-            personal
-              ? personalAgentCreate(
-                  { entry, documents },
-                  { headers: { "Idempotency-Key": key } },
-                )
-              : registryCreate(entry, { headers: { "Idempotency-Key": key } }),
+          const uploaded = documents.some(
+            (document) => (document as DocumentInput).upload_id,
           );
+          void submit(async () => {
+            if (!personal)
+              return registryCreate(entry, {
+                headers: { "Idempotency-Key": key },
+              });
+            const created = await personalAgentCreate(
+              { entry, documents },
+              { headers: { "Idempotency-Key": key } },
+            );
+            // Uploaded documents are extracted after registration (#1168).
+            if (uploaded)
+              setExtracting({ id: created.id, version: created.version });
+            return created;
+          });
         } catch (err) {
           setError(String(err));
         }
@@ -700,6 +717,12 @@ export function EntityForm({
               change={setDocuments}
               busyChange={setReadingDocuments}
             />
+            {extracting && (
+              <DocumentExtraction
+                id={extracting.id}
+                version={extracting.version}
+              />
+            )}
             {documents.some((document) =>
               document.media_type.startsWith("image/"),
             ) && (

@@ -6,7 +6,7 @@ use reinhardt::Depends;
 use reinhardt::Request;
 use reinhardt::Response;
 use reinhardt::http::ViewResult;
-use reinhardt::post;
+use reinhardt::{Path, get, post};
 
 #[post(
 	"/api/agents/personal",
@@ -20,4 +20,17 @@ pub async fn create(
 	Json(input): Json<PersonalAgent>,
 ) -> ViewResult<Response> {
 	crate::http::json(service.create(actor, request.headers, input).await)
+}
+
+#[get(
+	"/api/agents/personal/{id}/{version}/documents",
+	name = "personal-agent-documents",
+	auth = "protected"
+)]
+pub async fn documents(
+	#[inject] service: Depends<PersonalAgents>,
+	#[inject] actor: crate::authorization::identity::Actor,
+	Path((id, version)): Path<(String, String)>,
+) -> ViewResult<Response> {
+	crate::http::json(service.documents(actor, &id, &version).await)
 }

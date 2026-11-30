@@ -52,6 +52,8 @@ ADDITIONS = {
     ("PUT", "/api/capacity-limits/deployment"): ("capacity-limits-deployment", CAPACITY_SOURCE),
     ("PUT", "/api/capacity-limits/tenants/{tenant}"): ("capacity-limits-tenant", CAPACITY_SOURCE),
     ("DELETE", "/api/capacity-limits/tenants/{tenant}"): ("capacity-limits-tenant-remove", CAPACITY_SOURCE),
+    # Where a personal Agent's uploaded Reference Documents stand (#1168).
+    ("GET", "/api/agents/personal/{id}/{version}/documents"): ("personal-agent-documents", "registry/personal_agents"),
     ("GET", "/api/execution-scopes/{id}/session"): ("core_session_status", EXECUTION_SCOPE_SOURCE),
     ("POST", "/api/execution-scopes/{id}/steer"): ("core_session_steer", EXECUTION_SCOPE_SOURCE),
     ("GET", "/api/executions/{id}/execution-scope"): ("execution_scope", EXECUTION_SCOPE_SOURCE),

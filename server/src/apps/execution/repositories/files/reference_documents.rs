@@ -39,6 +39,20 @@ async fn stored(access: &mut Access, source: &Entry) -> Result<Vec<ReferenceDocu
 	Ok(serde_json::from_value(documents)?)
 }
 
+/// The documents of one private Source as a Run sees them: each uploaded one
+/// with what its extraction found (#1168).
+async fn listed(access: &mut Access, source: &Entry) -> Result<Vec<Listed>> {
+	let mut items = Listed::all(&source.id, &source.version, stored(access, source).await?);
+	for (index, extraction) in
+		crate::apps::registry::models::extraction_records::read_in(&mut **access.tx, source).await?
+	{
+		if let Some(item) = items.get_mut(index) {
+			item.with_extraction(extraction);
+		}
+	}
+	Ok(items)
+}
+
 fn mounted(item: &Listed) -> MountedFile {
 	let document = &item.document;
 	MountedFile {
@@ -70,11 +84,12 @@ pub(crate) async fn files(
 ) -> Result<Vec<MountedFile>> {
 	let mut files = Vec::new();
 	for source in aidash_application::registry::personal::readable_sources(&snapshot.bindings)? {
-		let documents = stored(access, &source).await?;
+		// A document whose extraction failed has no text to read.
 		files.extend(
-			Listed::all(&source.id, &source.version, documents)
+			listed(access, &source)
+				.await?
 				.iter()
-				.filter(|item| !item.is_image())
+				.filter(|item| !item.is_image() && item.readable())
 				.map(mounted),
 		);
 	}
@@ -102,10 +117,11 @@ async fn document(
 		.into_iter()
 		.find(|source| source.id == id && source.version == version)
 		.ok_or_else(unavailable)?;
-	let item = Listed::all(id, version, stored(access, &source).await?)
+	let item = listed(access, &source)
+		.await?
 		.into_iter()
 		.nth(index)
-		.filter(|item| !item.is_image() && item.file_id() == file.file_id)
+		.filter(|item| !item.is_image() && item.readable() && item.file_id() == file.file_id)
 		.ok_or_else(unavailable)?;
 	if mounted(&item).digest != file.digest {
 		return Err(Error::Conflict("FILE_CHANGED".into()));

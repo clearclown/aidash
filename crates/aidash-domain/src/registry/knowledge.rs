@@ -59,11 +59,75 @@ pub fn validated_images(documents: &[ReferenceDocument]) -> Result<Vec<Validated
 				media_type: document.media_type.clone(),
 				bytes,
 			});
+		} else if awaits_extraction(document) {
+			validate_pending(document)?;
 		} else {
 			validate_text(document)?;
 		}
 	}
 	Ok(images)
+}
+
+/// Whether a document was sent as an upload whose text the server extracts
+/// after registration (#1168 decision 16). Only the server records an
+/// original, so a submitted document never qualifies.
+pub fn awaits_extraction(document: &ReferenceDocument) -> bool {
+	document.original.is_some()
+		&& document.data_base64.is_none()
+		&& document.image_digest.is_none()
+		&& !document.media_type.starts_with("image/")
+}
+
+/// A document waiting for its extraction carries no text yet, only a type the
+/// extractor reads.
+fn validate_pending(document: &ReferenceDocument) -> Result<()> {
+	if !document.text.is_empty()
+		|| document.pages.is_some()
+		|| !document.bookmarks.is_empty()
+		|| !matches!(
+			document.media_type.as_str(),
+			"application/pdf"
+				| "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+				| "text/plain"
+		) {
+		return Err(Error::Invalid(
+			"an uploaded reference document must be a PDF, an XLSX workbook or UTF-8 text".into(),
+		));
+	}
+	Ok(())
+}
+
+/// A document that becomes extracted after registration, by its index in the
+/// set, with the state its extraction starts in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewExtraction {
+	pub document_index: usize,
+	pub original: super::DocumentOriginal,
+	pub media_type: String,
+	pub state: extraction::ExtractionState,
+}
+
+/// The documents of a set whose originals the server keeps: an uploaded text
+/// document starts `extracting`, an uploaded image is `ready` at once. Every
+/// kept original has one, so reclaiming the object waits for its last row.
+pub fn new_extractions(documents: &[ReferenceDocument]) -> Vec<NewExtraction> {
+	documents
+		.iter()
+		.enumerate()
+		.filter_map(|(document_index, document)| {
+			let original = document.original.clone()?;
+			Some(NewExtraction {
+				document_index,
+				original,
+				media_type: document.media_type.clone(),
+				state: if awaits_extraction(document) {
+					extraction::ExtractionState::Extracting
+				} else {
+					extraction::ExtractionState::Ready
+				},
+			})
+		})
+		.collect()
 }
 
 /// Separate image bytes and extracted text from the source document identity
@@ -77,7 +141,7 @@ pub fn canonical_documents(
 	let mut canonical = documents.to_vec();
 	for document in canonical
 		.iter_mut()
-		.filter(|document| document.data_base64.is_none())
+		.filter(|document| document.data_base64.is_none() && !awaits_extraction(document))
 	{
 		let text = std::mem::take(&mut document.text);
 		document.text_size = Some(text.len() as u64);
@@ -386,13 +450,19 @@ pub fn visible_documents(documents: &[ReferenceDocument]) -> Result<Value> {
 /// upload before this, and only it records where an original is stored, so a
 /// submitted document carries neither.
 pub fn validate(documents: &[ReferenceDocument]) -> Result<()> {
-	if documents
-		.iter()
-		.any(|document| document.upload_id.is_some() || document.original.is_some())
-	{
-		return Err(Error::Invalid(
-			"reference document uploads and originals are read-only".into(),
-		));
+	validate_with_originals(documents, &[])
+}
+
+/// [`validate`] for a set where the server resolved the uploads at `uploaded`
+/// and recorded their originals; no other document may name one.
+pub fn validate_with_originals(documents: &[ReferenceDocument], uploaded: &[usize]) -> Result<()> {
+	for (index, document) in documents.iter().enumerate() {
+		let server_set = uploaded.contains(&index);
+		if document.upload_id.is_some() || document.original.is_some() != server_set {
+			return Err(Error::Invalid(
+				"reference document uploads and originals are read-only".into(),
+			));
+		}
 	}
 	validated_images(documents).map(|_| ())
 }
@@ -448,7 +518,7 @@ pub fn stored_texts(documents: &[ReferenceDocument]) -> Vec<StoredText> {
 	documents
 		.iter()
 		.enumerate()
-		.filter(|(_, document)| document.data_base64.is_none())
+		.filter(|(_, document)| document.data_base64.is_none() && !awaits_extraction(document))
 		.map(|(document_index, document)| StoredText {
 			document_index,
 			size: document.text.len() as u64,
@@ -462,5 +532,6 @@ pub fn digest(value: &Value) -> String {
 	format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
 }
 pub mod delivery;
+pub mod extraction;
 #[cfg(test)]
 mod tests;

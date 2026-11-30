@@ -1,27 +1,37 @@
 //! Reference Documents from finished uploads (#1168 decisions 7, 16, 17).
 //!
-//! A person sends each original through tus (ADR 0168) and registration
-//! extracts it on the Runner, as Reference files and Drive indexing are, so
-//! nothing is extracted in the browser. The original stays stored by its
-//! digest so an Agent can draw its pages (decision 8).
+//! A person sends each original through tus (ADR 0168). Registration only
+//! looks the upload up and records where the original is stored; the
+//! extraction worker below then extracts it on the Runner, as Reference files
+//! and Drive indexing are, so a book never holds the registration request
+//! open and nothing is extracted in the browser. Runs of the Agent version
+//! start once every document is extracted.
 //!
-//! No database transaction is open while the Runner works: each upload is
-//! looked up in a short transaction of its own, extraction runs with none,
-//! and the uploads are taken in the registration's change transaction, so a
-//! registration that fails leaves them to be sent again.
+//! No database transaction is open while an original is read or extracted:
+//! each upload is looked up in a short transaction of its own, the worker
+//! holds its claim by a lease it renews, and a result is stored in a short
+//! transaction that still finds the claim.
 use crate::{
 	Error, Result,
-	apps::{execution::capabilities::services::extraction, uploads::service as uploads},
+	apps::{
+		execution::capabilities::services::extraction,
+		registry::models::extraction_records::{self, Claimed},
+		uploads::service as uploads,
+	},
 	authorization::{access::Access, identity::SubjectIdentity},
 	store::Store,
 };
-use aidash_application::capabilities::extraction::{Extracted, OriginalSource};
+use aidash_application::{capabilities::extraction::OriginalSource, tenancy::TenancyScope};
 use aidash_domain::{
 	capabilities::references::lifecycle::{Readability, readability},
-	registry::{Bookmark, DocumentOriginal, ReferenceDocument},
+	registry::{
+		Bookmark, DocumentOriginal, ReferenceDocument,
+		knowledge::extraction::{Attempt, ExtractionDetails, Settlement, settle},
+	},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use std::{collections::BTreeMap, time::Duration};
 use uuid::Uuid;
 
 /// The key of the claim a Reference Document records on the upload it takes.
@@ -29,13 +39,26 @@ const CLAIM: &str = "reference_document";
 
 /// PostgreSQL holds at most 1 GiB in one field. A Reference Document's image
 /// or text is stored whole in one row (`agent_knowledge_images`,
-/// `agent_knowledge_texts`), so one past it could never be stored; it is
-/// refused before it is read (ADR 0146: a fixed resource, not a setting).
+/// `agent_knowledge_texts`), so one past it could never be stored (ADR 0146:
+/// a fixed resource, not a setting).
 const WHOLE_FIELD_BYTES: u64 = 1 << 30;
 
 const PDF: &str = "application/pdf";
 const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const TEXT: &str = "text/plain";
+
+/// How long a worker's claim on an extraction lasts without renewal. It is
+/// renewed while the Runner works, so it bounds only how soon a crashed
+/// worker's extraction is taken up again.
+const LEASE_SECONDS: i64 = 600;
+/// How often a held claim is renewed: well inside its lease.
+const RENEW: Duration = Duration::from_secs(120);
+/// How long an extraction that could not run waits before it is tried again.
+const RETRY_SECONDS: i64 = 60;
+
+const MAINTENANCE: TenancyScope = TenancyScope::Deployment(
+	aidash_application::tenancy::DeploymentScopeReason::CapabilityMaintenance,
+);
 
 /// The uploads a set of documents came from, by document index.
 #[derive(Debug, Default)]
@@ -50,13 +73,32 @@ impl Uploads {
 	}
 
 	/// Take every upload in the registration's change transaction: its bytes
-	/// become a stored object the Agent version's original refers to. A
-	/// replayed registration finds them already taken with the same original.
-	pub(crate) async fn take(&self, store: &Store, access: &mut Access) -> Result<()> {
-		for (_, upload, original) in &self.0 {
+	/// become a `reference_document` object, which the document's extraction
+	/// row names. Returns those objects by document index. An upload another
+	/// registration already took for the same original gets an object of its
+	/// own for the same bytes.
+	pub(crate) async fn take(
+		&self,
+		store: &Store,
+		access: &mut Access,
+	) -> Result<BTreeMap<usize, Uuid>> {
+		let mut objects = BTreeMap::new();
+		for (index, upload, original) in &self.0 {
 			let file = uploads::uploaded(store, access, *upload).await?;
-			match &file.claim {
-				Some(claim) if claimed(claim).as_ref() == Some(original) => {}
+			let object = match &file.claim {
+				Some(claim) if claimed(claim).as_ref() == Some(original) => {
+					let tenant = access.identity.tenant.clone();
+					store
+						.capabilities
+						.adopt_blob(
+							access.tx.as_mut(),
+							&tenant,
+							"reference_document",
+							&original.digest,
+							original.size,
+						)
+						.await?
+				}
 				Some(_) => return Err(Error::Conflict("UPLOAD_CLAIMED".into())),
 				None => {
 					uploads::adopt(
@@ -66,11 +108,13 @@ impl Uploads {
 						"reference_document",
 						&json!({ CLAIM: original }),
 					)
-					.await?;
+					.await?
+					.0
 				}
-			}
+			};
+			objects.insert(*index, object);
 		}
-		Ok(())
+		Ok(objects)
 	}
 }
 
@@ -79,9 +123,10 @@ fn claimed(claim: &Value) -> Option<DocumentOriginal> {
 	serde_json::from_value(claim.get(CLAIM)?.clone()).ok()
 }
 
-/// Fill in every document sent as an upload: its text, pages and bookmarks
-/// from the Runner, or its bytes for an image. Documents sent with their text
-/// are left as they are.
+/// Look up every document sent as an upload. An image is read now, as the
+/// image path keeps its bytes; any other document records its type and waits
+/// for the extraction worker. Documents sent with their text are left as they
+/// are.
 pub(crate) async fn resolve(
 	store: &Store,
 	identity: &SubjectIdentity,
@@ -116,54 +161,32 @@ pub(crate) async fn resolve(
 				claimed(claim).ok_or_else(|| Error::Conflict("UPLOAD_CLAIMED".into()))?
 			}
 		};
-		fill(store, &identity.tenant, document, &original).await?;
+		let mut source =
+			extraction::BlobSource::new(store, &identity.tenant, &original.digest, original.size)
+				.await?;
+		let head = source.read_part(0).await?;
+		if let Some(media_type) = aidash_domain::provider::detect_image(&head) {
+			if original.size > WHOLE_FIELD_BYTES {
+				return Err(too_large(document));
+			}
+			// An image is kept whole, as the image path stores it; the
+			// provider's own limits apply when the set is validated.
+			let bytes = read_all(&mut source, head, original.size).await?;
+			document.media_type = media_type.to_owned();
+			document.data_base64 = Some(STANDARD.encode(bytes));
+		} else {
+			document.media_type = if head.starts_with(b"%PDF-") {
+				PDF
+			} else if head.starts_with(b"PK\x03\x04") {
+				XLSX
+			} else {
+				TEXT
+			}
+			.to_owned();
+		}
 		taken.0.push((index, upload, original));
 	}
 	Ok(taken)
-}
-
-/// Read and extract one original into its document.
-async fn fill(
-	store: &Store,
-	tenant: &str,
-	document: &mut ReferenceDocument,
-	original: &DocumentOriginal,
-) -> Result<()> {
-	let mut source =
-		extraction::BlobSource::new(store, tenant, &original.digest, original.size).await?;
-	let head = source.read_part(0).await?;
-	let parsed = head.starts_with(b"%PDF-") || head.starts_with(b"PK\x03\x04");
-	if !parsed && original.size > WHOLE_FIELD_BYTES {
-		return Err(too_large(document));
-	}
-	if let Some(media_type) = aidash_domain::provider::detect_image(&head) {
-		// An image is kept whole, as the image path stores it; the provider's
-		// own limits apply when the set is validated.
-		let bytes = read_all(&mut source, head, original.size).await?;
-		document.media_type = media_type.to_owned();
-		document.data_base64 = Some(STANDARD.encode(bytes));
-		return Ok(());
-	}
-	if parsed {
-		let (extracted, text) = extraction::extract_text(store, tenant, &mut source).await?;
-		if text.bytes.len() as u64 > WHOLE_FIELD_BYTES {
-			return Err(too_large(document));
-		}
-		document.media_type = if head.starts_with(b"%PDF-") {
-			PDF
-		} else {
-			XLSX
-		}
-		.to_owned();
-		return settle(document, extracted, text.bytes);
-	}
-	let bytes = read_all(&mut source, head, original.size).await?;
-	if readability(&bytes) != Readability::Text {
-		return Err(unreadable(document, "not UTF-8 text"));
-	}
-	document.media_type = TEXT.to_owned();
-	document.text = String::from_utf8(bytes).map_err(|_| unreadable(document, "not UTF-8 text"))?;
-	Ok(())
 }
 
 /// The rest of an original after `head`, read in parts. A text or image is
@@ -184,23 +207,81 @@ async fn read_all(
 	Ok(bytes)
 }
 
-/// Record what the Runner extracted. A PDF without a text layer is kept: its
-/// pages are read as images. A document the Runner cannot open is refused
-/// with the reason.
-fn settle(document: &mut ReferenceDocument, extracted: Extracted, text: Vec<u8>) -> Result<()> {
+fn too_large(document: &ReferenceDocument) -> Error {
+	Error::Invalid(format!(
+		"REFERENCE_DOCUMENT_TOO_LARGE: {}: an image or text is stored whole in one PostgreSQL field, which holds at most 1 GiB; add it as a Reference file or a Drive file instead",
+		document.name
+	))
+}
+
+/// Extract one claimed original. Only what the document itself causes makes
+/// it unreadable; anything else leaves it to be tried again.
+pub async fn extract(store: &Store, claimed: &Claimed) -> Attempt {
+	let source = extraction::BlobSource::new(
+		store,
+		&claimed.tenant,
+		&claimed.original.digest,
+		claimed.original.size,
+	)
+	.await;
+	let mut source = match source {
+		Ok(source) => source,
+		Err(error) => return Attempt::Unavailable(error.to_string()),
+	};
+	if claimed.media_type == PDF || claimed.media_type == XLSX {
+		return match extraction::extract_text(store, &claimed.tenant, &mut source).await {
+			Ok((extracted, text)) => attempt(extracted, text.bytes),
+			Err(Error::Conflict(code)) if code == "EXTRACTION_FAILED" => {
+				Attempt::Unreadable("extraction_failed".into())
+			}
+			Err(Error::NotFound(_)) => Attempt::Unreadable("the original is unavailable".into()),
+			Err(error) => Attempt::Unavailable(error.to_string()),
+		};
+	}
+	if claimed.original.size > WHOLE_FIELD_BYTES {
+		return Attempt::Unreadable(
+			"REFERENCE_DOCUMENT_TOO_LARGE: text is stored whole in one PostgreSQL field, which holds at most 1 GiB".into(),
+		);
+	}
+	let head = match source.read_part(0).await {
+		Ok(head) => head,
+		Err(error) => return Attempt::Unavailable(error.to_string()),
+	};
+	match read_all(&mut source, head, claimed.original.size).await {
+		Ok(bytes) if readability(&bytes) == Readability::Text => Attempt::Extracted {
+			text: String::from_utf8(bytes).unwrap_or_default(),
+			details: ExtractionDetails::default(),
+		},
+		Ok(_) => Attempt::Unreadable("not UTF-8 text".into()),
+		Err(error) => Attempt::Unavailable(error.to_string()),
+	}
+}
+
+/// What a finished Runner extraction means for a Reference Document. A PDF
+/// without a text layer is kept: its pages are read as images.
+fn attempt(
+	extracted: aidash_application::capabilities::extraction::Extracted,
+	text: Vec<u8>,
+) -> Attempt {
 	let summary = extracted.summary;
 	if !matches!(summary.state.as_str(), "ready" | "non_extractable") {
-		return Err(unreadable(document, &summary.state));
+		return Attempt::Unreadable(summary.state);
 	}
-	document.text = if extracted.text {
-		String::from_utf8(text).map_err(|_| unreadable(document, "text is not UTF-8"))?
+	if text.len() as u64 > WHOLE_FIELD_BYTES {
+		return Attempt::Unreadable(
+			"REFERENCE_DOCUMENT_TOO_LARGE: its text passes the 1 GiB a PostgreSQL field holds"
+				.into(),
+		);
+	}
+	let text = if extracted.text {
+		match String::from_utf8(text) {
+			Ok(text) => text,
+			Err(_) => return Attempt::Unreadable("text is not UTF-8".into()),
+		}
 	} else {
 		String::new()
 	};
-	document.pages = summary.page_count;
-	document.pages_without_text = summary.pages_without_text;
-	document.skipped_pages = summary.skipped_pages;
-	document.bookmarks = extracted
+	let bookmarks = extracted
 		.bookmarks
 		.into_iter()
 		.filter_map(|bookmark| {
@@ -214,22 +295,102 @@ fn settle(document: &mut ReferenceDocument, extracted: Extracted, text: Vec<u8>)
 			})
 		})
 		.collect();
-	document.bookmarks_omitted = extracted.bookmarks_omitted;
+	Attempt::Extracted {
+		text,
+		details: ExtractionDetails {
+			pages: summary.page_count,
+			pages_without_text: summary.pages_without_text,
+			skipped_pages: summary.skipped_pages,
+			bookmarks,
+			bookmarks_omitted: extracted.bookmarks_omitted,
+		},
+	}
+}
+
+/// Claim one waiting extraction, run it holding the claim, and store what it
+/// settled to. `false` when nothing waits.
+pub async fn work_once(
+	store: &Store,
+	extract: impl AsyncFnOnce(&Claimed) -> Attempt,
+) -> Result<bool> {
+	let lease = chrono::Duration::seconds(LEASE_SECONDS);
+	let Some(mut claimed) = store
+		.pool
+		.atomic(&MAINTENANCE, async |tx| {
+			extraction_records::claim(tx, lease).await
+		})
+		.await?
+	else {
+		return Ok(false);
+	};
+	let held = claimed.clone();
+	let running = extract(&held);
+	tokio::pin!(running);
+	let mut renew = tokio::time::interval(RENEW);
+	renew.tick().await;
+	let attempt = loop {
+		tokio::select! {
+			attempt = &mut running => break attempt,
+			_ = renew.tick() => {
+				let renewed = store
+					.pool
+					.atomic(&MAINTENANCE, async |tx| extraction_records::renew(tx, &mut claimed, lease).await)
+					.await?;
+				if !renewed {
+					// Another worker took it over; its result counts.
+					return Ok(true);
+				}
+			}
+		}
+	};
+	let tenant = TenancyScope::tenant(&claimed.tenant)?;
+	let settled = settle(attempt);
+	store
+		.pool
+		.atomic(&tenant, async |tx| match settled {
+			Settlement::Ready { text, details } => {
+				extraction_records::ready(tx, &claimed, text, &details).await
+			}
+			Settlement::Failed(reason) => {
+				extraction_records::unfinished(tx, &claimed, &reason, None).await
+			}
+			Settlement::Retry(reason) => {
+				extraction_records::unfinished(
+					tx,
+					&claimed,
+					&reason,
+					Some(chrono::Duration::seconds(RETRY_SECONDS)),
+				)
+				.await
+			}
+		})
+		.await?;
+	Ok(true)
+}
+
+/// The extraction worker: it shares the capability worker's lifetime and
+/// resumes from the stored rows after a restart.
+pub(crate) async fn run(
+	store: Store,
+	mut stopping: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+	while !*stopping.borrow() {
+		loop {
+			match work_once(&store, async |claimed| extract(&store, claimed).await).await {
+				Ok(true) if !*stopping.borrow() => continue,
+				Ok(_) => break,
+				Err(error) => {
+					tracing::warn!(%error, "Reference Document extraction will retry");
+					break;
+				}
+			}
+		}
+		tokio::select! {
+			_ = stopping.changed() => {},
+			_ = tokio::time::sleep(Duration::from_secs(2)) => {},
+		}
+	}
 	Ok(())
-}
-
-fn too_large(document: &ReferenceDocument) -> Error {
-	Error::Invalid(format!(
-		"REFERENCE_DOCUMENT_TOO_LARGE: {}: an image or text is stored whole in one PostgreSQL field, which holds at most 1 GiB; add it as a Reference file or a Drive file instead",
-		document.name
-	))
-}
-
-fn unreadable(document: &ReferenceDocument, reason: &str) -> Error {
-	Error::Invalid(format!(
-		"REFERENCE_DOCUMENT_UNREADABLE: {}: {reason}",
-		document.name
-	))
 }
 
 #[cfg(test)]

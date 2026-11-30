@@ -286,6 +286,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "agent_incident_events"
 		| "agent_incidents"
 		| "agent_knowledge_images"
+		| "agent_knowledge_extractions"
 		| "agent_knowledge_texts"
 		| "subnode_limits"
 		| "tenant_data_protection_history"

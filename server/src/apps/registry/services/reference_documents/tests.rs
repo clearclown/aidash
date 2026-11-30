@@ -1,10 +1,7 @@
 use super::*;
+use aidash_application::capabilities::extraction::Extracted;
 use aidash_domain::capabilities::extraction::{Bookmark as Outline, Summary};
 use rstest::rstest;
-
-fn document() -> ReferenceDocument {
-	serde_json::from_value(json!({"name": "book.pdf", "media_type": PDF})).unwrap()
-}
 
 fn extracted(state: &str, text: bool) -> Extracted {
 	Extracted {
@@ -38,17 +35,18 @@ fn extracted(state: &str, text: bool) -> Extracted {
 
 #[test]
 fn an_extracted_book_records_its_pages_and_the_bookmarks_that_open_a_page() {
-	// Arrange
-	let mut book = document();
 	// Act
-	settle(&mut book, extracted("ready", true), "one\x0ctwo".into()).unwrap();
+	let attempt = attempt(extracted("ready", true), "one\x0ctwo".into());
 	// Assert: the table of contents reads pages and bookmarks from here.
-	assert_eq!(book.text, "one\x0ctwo");
-	assert_eq!(book.pages, Some(3));
-	assert_eq!(book.pages_without_text, [2]);
-	assert_eq!(book.skipped_pages, [3]);
+	let Attempt::Extracted { text, details } = attempt else {
+		panic!("{attempt:?}")
+	};
+	assert_eq!(text, "one\x0ctwo");
+	assert_eq!(details.pages, Some(3));
+	assert_eq!(details.pages_without_text, [2]);
+	assert_eq!(details.skipped_pages, [3]);
 	assert_eq!(
-		book.bookmarks,
+		details.bookmarks,
 		[Bookmark {
 			title: "Part 1".into(),
 			page: 1,
@@ -59,23 +57,22 @@ fn an_extracted_book_records_its_pages_and_the_bookmarks_that_open_a_page() {
 
 #[test]
 fn a_scan_without_a_text_layer_is_kept_for_page_images() {
-	let mut scan = document();
-	settle(&mut scan, extracted("non_extractable", false), Vec::new()).unwrap();
-	assert_eq!(scan.text, "");
-	assert_eq!(scan.pages, Some(3));
+	let attempt = attempt(extracted("non_extractable", false), Vec::new());
+	let Attempt::Extracted { text, details } = attempt else {
+		panic!("{attempt:?}")
+	};
+	assert_eq!(text, "");
+	assert_eq!(details.pages, Some(3));
 }
 
 #[rstest]
 #[case::encrypted("encrypted")]
 #[case::malformed("malformed")]
 #[case::unsupported("unsupported")]
-fn a_document_the_runner_cannot_open_is_refused_with_its_reason(#[case] state: &str) {
-	let mut book = document();
-	let refused = settle(&mut book, extracted(state, false), Vec::new()).unwrap_err();
-	assert!(
-		matches!(&refused, Error::Invalid(message)
-			if message == &format!("REFERENCE_DOCUMENT_UNREADABLE: book.pdf: {state}")),
-		"{refused:?}"
+fn a_document_the_runner_cannot_open_is_unreadable_with_its_reason(#[case] state: &str) {
+	assert_eq!(
+		attempt(extracted(state, false), Vec::new()),
+		Attempt::Unreadable(state.into())
 	);
 }
 

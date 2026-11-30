@@ -311,15 +311,17 @@ impl PersonalAgents {
 			.and_then(|value| Uuid::parse_str(value).ok())
 			.ok_or_else(|| Error::Invalid("Idempotency-Key must be a UUID".into()))?;
 		let f = &self.runtime;
-		// Uploaded originals are extracted on the Runner first, with no
-		// transaction open; the documents are then validated as if their text
-		// had been sent, and the server records where each original is stored.
+		// Uploaded originals are looked up, not extracted: the extraction
+		// worker reads them after registration, so a book never holds this
+		// request open (#1168). Only the server records where they are stored.
 		let mut documents = input.documents;
 		let uploads =
 			super::reference_documents::resolve(&f.store, &identity, &mut documents).await?;
-		let mut draft =
-			aidash_application::registry::personal::validate_input(input.entry, documents)?;
-		draft.record_originals(uploads.originals())?;
+		let draft = aidash_application::registry::personal::validate_with_uploads(
+			input.entry,
+			documents,
+			uploads.originals().collect(),
+		)?;
 		let mut access = crate::authorization::access::Access::begin(&f.store, &identity).await?;
 		let preflight: Result<_> = async {
 			let mut scope = crate::apps::registry::repositories::requests::TenantRegistration {
@@ -361,8 +363,117 @@ impl PersonalAgents {
 		)
 		.await?;
 		let result = async {
-			uploads.take(&f.store, &mut access).await?;
+			let mut registration = registration;
+			registration.objects = uploads.take(&f.store, &mut access).await?;
 			register(f, &mut access, registration, prepared, key).await
+		}
+		.await;
+		access.finish(result).await
+	}
+}
+
+impl PersonalAgents {
+	/// Where each Reference Document of a personal Agent version stands, for
+	/// the person who registered it; anyone else gets the same `NotFound` as
+	/// for a version that does not exist.
+	pub(crate) async fn documents(
+		&self,
+		actor: crate::authorization::identity::Actor,
+		id: &str,
+		version: &str,
+	) -> Result<crate::apps::registry::serializers::knowledge::PersonalDocuments> {
+		use crate::apps::registry::models::{Definition, extraction_records, transaction_records};
+		use crate::apps::registry::serializers::knowledge::{
+			PersonalDocumentState, PersonalDocuments,
+		};
+		use aidash_domain::registry::{ReferenceDocument, knowledge::extraction::ExtractionState};
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		};
+		let crate::authorization::identity::Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		let f = &self.runtime;
+		let mut access = crate::authorization::access::Access::begin(&f.store, &identity).await?;
+		let result: Result<PersonalDocuments> = async {
+			let unavailable = || Error::NotFound("personal agent unavailable".into());
+			let registered: Option<i32> = crate::database::native::query_scalar(
+				&Query::select()
+					.expr(Expr::value(1_i32))
+					.from(Alias::new("registry_requests"))
+					.and_where(Expr::col("tenant").eq(Expr::value(&identity.tenant)))
+					.and_where(Expr::col("principal").eq(Expr::value(&identity.subject)))
+					.and_where(Expr::col("entity_id").eq(Expr::value(id)))
+					.limit(1)
+					.to_owned()
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **access.tx)
+			.await?;
+			if registered.is_none() {
+				return Err(unavailable());
+			}
+			let entry = Definition::read_in(&mut **access.tx, id, version)
+				.await
+				.map_err(|_| unavailable())?;
+			let mut states = Vec::new();
+			for binding in entry.config["bindings"].as_array().into_iter().flatten() {
+				if binding["kind"] != "source" {
+					continue;
+				}
+				let (Some(source_id), Some(source_version)) = (
+					binding["target"]["id"].as_str(),
+					binding["target"]["version"].as_str(),
+				) else {
+					continue;
+				};
+				let source =
+					Definition::read_in(&mut **access.tx, source_id, source_version).await?;
+				let Some(stored) =
+					transaction_records::documents(&mut **access.tx, &source).await?
+				else {
+					continue;
+				};
+				let stored: Vec<ReferenceDocument> = serde_json::from_value(stored)?;
+				let mut extractions: std::collections::BTreeMap<_, _> =
+					extraction_records::read_in(&mut **access.tx, &source)
+						.await?
+						.into_iter()
+						.collect();
+				for (index, document) in stored.into_iter().enumerate() {
+					let extraction = extractions.remove(&index);
+					let (state, reason, details) = match extraction {
+						Some(extraction) => {
+							(extraction.state, extraction.reason, extraction.details)
+						}
+						None => (
+							ExtractionState::Ready,
+							None,
+							aidash_domain::registry::knowledge::extraction::ExtractionDetails {
+								pages: document.pages,
+								..Default::default()
+							},
+						),
+					};
+					states.push(PersonalDocumentState {
+						name: document.name,
+						media_type: document.media_type,
+						state: state.as_str().into(),
+						reason,
+						pages: details.pages,
+						pages_without_text: details.pages_without_text,
+						skipped_pages: details.skipped_pages,
+					});
+				}
+			}
+			let extracting = states
+				.iter()
+				.filter(|document| document.state == ExtractionState::Extracting.as_str())
+				.count();
+			Ok(PersonalDocuments {
+				documents: states,
+				extracting,
+			})
 		}
 		.await;
 		access.finish(result).await

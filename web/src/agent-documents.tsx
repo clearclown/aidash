@@ -1,9 +1,10 @@
 import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
 import { Alert, Disclosure, Group, Hint, Pre } from "./components/patterns";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Field, useI18n } from "./ui";
 import { uploadFile } from "./uploads";
+import { apiFetch } from "./transport";
 import type { ReferenceDocument } from "./generated/models";
 
 // Reference Documents have no count, size, page or text caps (#1168): a set
@@ -129,6 +130,94 @@ export function AgentDocuments({
           ))}
         </ul>
       )}
+    </Group>
+  );
+}
+
+type DocumentState = {
+  name: string;
+  media_type: string;
+  state: string;
+  reason?: string | null;
+  pages?: number | null;
+  pages_without_text: number[];
+  skipped_pages: number[];
+};
+type DocumentStates = { documents: DocumentState[]; extracting: number };
+
+/**
+ * Follows the extraction of a new Agent version's uploaded Reference
+ * Documents (#1168): the server extracts them after registration, and Runs of
+ * the version start once none is still being extracted.
+ */
+export function DocumentExtraction({
+  id,
+  version,
+}: {
+  id: string;
+  version: string;
+}) {
+  const { locale } = useI18n();
+  const ja = locale === "ja-JP";
+  const [status, setStatus] = useState<DocumentStates | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
+      try {
+        const next = await apiFetch<DocumentStates>(
+          `/api/agents/personal/${encodeURIComponent(id)}/${encodeURIComponent(version)}/documents`,
+        );
+        if (stopped) return;
+        setStatus(next);
+        setError("");
+        if (next.extracting > 0) timer = setTimeout(poll, 3000);
+      } catch (e) {
+        if (stopped) return;
+        setError(String(e));
+        timer = setTimeout(poll, 10000);
+      }
+    };
+    void poll();
+    return () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [id, version]);
+  if (error) return <Alert>{error}</Alert>;
+  if (!status) return null;
+  const done = status.documents.length - status.extracting;
+  return (
+    <Group legend={ja ? "資料の抽出" : "Document extraction"}>
+      <Hint role="status">
+        {status.extracting > 0
+          ? ja
+            ? `${status.documents.length} 件中 ${done} 件を抽出しました。すべて終わるとこのエージェントを実行できます。`
+            : `${done} of ${status.documents.length} documents extracted. The agent can run once all are done.`
+          : ja
+            ? "すべての資料の抽出が終わりました。"
+            : "Every document is extracted."}
+      </Hint>
+      <ul className="grid min-w-0 gap-1">
+        {status.documents.map((document, index) => (
+          <li key={`${index}-${document.name}`} className="min-w-0 text-sm">
+            {document.name}
+            {" · "}
+            {document.state === "extracting"
+              ? ja
+                ? "抽出中"
+                : "extracting"
+              : document.state === "failed"
+                ? `${ja ? "読み取れません" : "could not be read"}${document.reason ? ` (${document.reason})` : ""}`
+                : `${document.pages ? `${document.pages} ${ja ? "ページ" : "pages"}` : ja ? "完了" : "ready"}${
+                    document.skipped_pages.length
+                      ? ` · ${ja ? "飛ばしたページ" : "skipped pages"}: ${document.skipped_pages.join(", ")}`
+                      : ""
+                  }`}
+          </li>
+        ))}
+      </ul>
     </Group>
   );
 }

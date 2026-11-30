@@ -206,6 +206,19 @@ impl PrivateKnowledgeRead for TenantRegistration<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn extractions(
+		&mut self,
+		entry: &Entry,
+	) -> Result<
+		Vec<(
+			usize,
+			aidash_domain::registry::knowledge::extraction::DocumentExtraction,
+		)>,
+	> {
+		crate::apps::registry::models::extraction_records::read_in(&mut **self.access.tx, entry)
+			.await
+			.map_err(Into::into)
+	}
 }
 
 #[async_trait]
@@ -233,5 +246,21 @@ impl PrivateKnowledgeScope for TenantRegistration<'_> {
 		transaction_records::insert_texts(&mut **self.access.tx, entry, texts)
 			.await
 			.map_err(Into::into)
+	}
+	async fn insert_extractions(
+		&mut self,
+		entry: &Entry,
+		extractions: Vec<(
+			aidash_domain::registry::knowledge::NewExtraction,
+			uuid::Uuid,
+		)>,
+	) -> Result<()> {
+		crate::apps::registry::models::extraction_records::insert(
+			&mut **self.access.tx,
+			entry,
+			extractions,
+		)
+		.await
+		.map_err(Into::into)
 	}
 }

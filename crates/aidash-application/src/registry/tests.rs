@@ -140,6 +140,7 @@ async fn reference_embedding_failure_precedes_all_registration_writes() {
 		entry,
 		documents: json!([{"name":"chart.png","media_type":"image/png","data_base64":"iVBORw0KGgo="}]),
 		source: definition("private", "source", json!({})),
+		objects: Default::default(),
 	};
 	let (reference, images) = personal::reference_images(&registration).unwrap().unwrap();
 	let error = scope.embed_fixture(&reference, &images).await.unwrap_err();
@@ -166,6 +167,7 @@ async fn malformed_reference_set_is_refused_before_any_embedding() {
 			{"name":"bad.png","media_type":"image/png","data_base64":"%%%"}
 		]),
 		source: definition("private", "source", json!({})),
+		objects: Default::default(),
 	};
 	assert!(personal::reference_images(&registration).is_err());
 	assert!(scope.trace.is_empty());
@@ -196,6 +198,7 @@ async fn reference_images_are_embedded_before_the_private_index_is_written(
 		entry,
 		documents: documents.clone(),
 		source,
+		objects: Default::default(),
 	};
 	let (reference, images) = personal::reference_images(&registration).unwrap().unwrap();
 	let prepared = scope.embed_fixture(&reference, &images).await.unwrap();
@@ -241,6 +244,7 @@ async fn reference_images_are_embedded_before_the_private_index_is_written(
 			entry: retry_entry,
 			documents,
 			source: retry_source,
+			objects: Default::default(),
 		},
 		Some((retry_embedding, vec![vec![1.0, 0.0]])),
 		key,

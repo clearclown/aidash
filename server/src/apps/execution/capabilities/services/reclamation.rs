@@ -12,6 +12,7 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 		},
 		crate::apps::drives::maintenance::run(store.clone(), stopping.clone()),
 		crate::apps::uploads::maintenance::run(store.clone(), stopping.clone()),
+		crate::apps::registry::services::reference_documents::run(store.clone(), stopping.clone()),
 	)?;
 	Ok(())
 }

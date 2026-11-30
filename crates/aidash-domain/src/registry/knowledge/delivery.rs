@@ -31,6 +31,9 @@ pub struct Listed {
 	pub source_version: String,
 	pub index: usize,
 	pub document: ReferenceDocument,
+	/// The extraction of a document sent as an upload (#1168), applied with
+	/// [`Listed::with_extraction`]; none for a document sent with its text.
+	pub extraction: Option<super::extraction::DocumentExtraction>,
 }
 
 impl Listed {
@@ -48,8 +51,31 @@ impl Listed {
 				source_version: source_version.into(),
 				index,
 				document,
+				extraction: None,
 			})
 			.collect()
+	}
+
+	/// Apply what the document's extraction found. The pinned record is not
+	/// changed; this copy carries the pages, bookmarks and stored text size a
+	/// request shows.
+	pub fn with_extraction(&mut self, extraction: super::extraction::DocumentExtraction) {
+		let details = &extraction.details;
+		self.document.pages = details.pages;
+		self.document.pages_without_text = details.pages_without_text.clone();
+		self.document.skipped_pages = details.skipped_pages.clone();
+		self.document.bookmarks = details.bookmarks.clone();
+		self.document.bookmarks_omitted = details.bookmarks_omitted.clone();
+		self.document.text_size = extraction.text_size;
+		self.document.text_digest = extraction.text_digest.clone();
+		self.extraction = Some(extraction);
+	}
+
+	/// Whether the document can be read: sent with its text, or extracted.
+	pub fn readable(&self) -> bool {
+		self.extraction
+			.as_ref()
+			.is_none_or(|extraction| extraction.state == super::extraction::ExtractionState::Ready)
 	}
 
 	/// The id `file_read` and `file_search` use for this document.
@@ -139,7 +165,14 @@ pub fn render(listed: &[Listed], budget: &Budget) -> Result<Value> {
 			.iter()
 			.map(|item| item.document.clone())
 			.collect::<Vec<_>>();
-		let full = super::visible_documents(&documents)?;
+		let mut full = super::visible_documents(&documents)?;
+		// A document that failed to extract says so instead of looking empty.
+		for (item, shown) in listed.iter().zip(full.as_array_mut().into_iter().flatten()) {
+			if let Some(extraction) = item.extraction.as_ref().filter(|_| !item.readable()) {
+				shown["extraction"] =
+					json!({"state": extraction.state, "reason": extraction.reason});
+			}
+		}
 		if estimated_tokens(&full.to_string()) < budget.full_below {
 			return Ok(full);
 		}
@@ -154,8 +187,24 @@ pub fn line(item: &Listed) -> String {
 		return format!("{name} | image");
 	}
 	let mut line = format!("{} | {name}", item.file_id());
+	if let Some(extraction) = item.extraction.as_ref().filter(|_| !item.readable()) {
+		line.push_str(&format!(" | {}", extraction.state.as_str()));
+		if let Some(reason) = &extraction.reason {
+			line.push_str(&format!(": {}", reason.replace(['\n', '\r'], " ")));
+		}
+		return line;
+	}
 	if let Some(pages) = item.document.pages {
 		line.push_str(&format!(" | {pages} pages"));
+	}
+	if !item.document.skipped_pages.is_empty() {
+		let skipped = item
+			.document
+			.skipped_pages
+			.iter()
+			.map(u32::to_string)
+			.collect::<Vec<_>>();
+		line.push_str(&format!(" | skipped pages: {}", skipped.join(", ")));
 	}
 	line.push_str(&format!(" | ~{} tokens", item.tokens()));
 	let top = item

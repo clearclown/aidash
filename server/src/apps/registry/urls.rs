@@ -8,6 +8,8 @@ pub fn url_patterns() -> UnifiedRouter {
 		server
 			.endpoint(personal_agents::create)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(personal_agents::documents)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::registry_list)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::registry_versions)

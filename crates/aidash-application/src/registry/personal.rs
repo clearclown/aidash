@@ -19,6 +19,9 @@ pub struct PersonalRegistration {
 	pub entry: Entry,
 	pub documents: Value,
 	pub source: Entry,
+	/// The object keeping each uploaded original, by document index; the
+	/// server takes the uploads in the registration's transaction.
+	pub objects: std::collections::BTreeMap<usize, Uuid>,
 }
 
 /// Validate private image inputs before provider work or Registry writes.
@@ -43,26 +46,28 @@ pub fn reference_images(
 	Ok(Some((reference, images)))
 }
 
-impl PersonalDraft {
-	/// Record where the server stored each uploaded original, by document
-	/// index. Only the server knows this, so it is set after the submitted
-	/// documents were validated (#1168 decision 16).
-	pub fn record_originals(
-		&mut self,
-		originals: impl IntoIterator<Item = (usize, aidash_domain::registry::DocumentOriginal)>,
-	) -> Result<()> {
-		for (index, original) in originals {
-			self.documents
-				.get_mut(index)
-				.ok_or_else(|| Error::Invalid("reference document order changed".into()))?
-				.original = Some(original);
-		}
-		Ok(())
-	}
-}
-
 /// Shape validation precedes transport-level idempotency-key parsing.
 pub fn validate_input(entry: Entry, documents: Vec<ReferenceDocument>) -> Result<PersonalDraft> {
+	validate_with_uploads(entry, documents, Vec::new())
+}
+
+/// [`validate_input`] for documents some of which the server resolved from
+/// uploads (#1168 decision 16): it records where each original is stored, by
+/// document index, which only the server knows; such a document is validated
+/// as waiting for its extraction.
+pub fn validate_with_uploads(
+	entry: Entry,
+	mut documents: Vec<ReferenceDocument>,
+	originals: Vec<(usize, aidash_domain::registry::DocumentOriginal)>,
+) -> Result<PersonalDraft> {
+	let mut uploaded = Vec::with_capacity(originals.len());
+	for (index, original) in originals {
+		documents
+			.get_mut(index)
+			.ok_or_else(|| Error::Invalid("reference document order changed".into()))?
+			.original = Some(original);
+		uploaded.push(index);
+	}
 	if entry.binding_normalization.is_some() {
 		return Err(Error::Invalid("Binding normalization is read-only".into()));
 	}
@@ -73,7 +78,7 @@ pub fn validate_input(entry: Entry, documents: Vec<ReferenceDocument>) -> Result
 	}
 	let _: AgentConfig = serde_json::from_value(entry.config.clone())
 		.map_err(|error| Error::Invalid(error.to_string()))?;
-	knowledge::validate(&documents)?;
+	knowledge::validate_with_originals(&documents, &uploaded)?;
 	Ok(PersonalDraft { entry, documents })
 }
 
@@ -128,6 +133,7 @@ pub async fn prepare(
 		entry,
 		documents: raw_documents,
 		source,
+		objects: std::collections::BTreeMap::new(),
 	})
 }
 
@@ -200,6 +206,24 @@ pub async fn register(
 	scope
 		.insert_texts(&registration.source, knowledge::stored_texts(&documents))
 		.await?;
+	// Uploaded originals are extracted after registration (#1168); each keeps
+	// its object until no row names it.
+	let extractions = knowledge::new_extractions(&documents)
+		.into_iter()
+		.map(|extraction| {
+			let object = registration
+				.objects
+				.get(&extraction.document_index)
+				.copied()
+				.ok_or_else(|| Error::Invalid("an uploaded original was not taken".into()))?;
+			Ok((extraction, object))
+		})
+		.collect::<Result<Vec<_>>>()?;
+	if !extractions.is_empty() {
+		scope
+			.insert_extractions(&registration.source, extractions)
+			.await?;
+	}
 	if let Some(collection) = image_collection {
 		scope
 			.insert_image_data(&registration.source, image_data)
@@ -307,7 +331,13 @@ pub async fn listed(
 	let mut listed = Vec::new();
 	for source in sources {
 		let stored: Vec<ReferenceDocument> = serde_json::from_value(load(scope, source).await?)?;
-		listed.extend(delivery::Listed::all(&source.id, &source.version, stored));
+		let mut items = delivery::Listed::all(&source.id, &source.version, stored);
+		for (index, extraction) in scope.extractions(source).await? {
+			if let Some(item) = items.get_mut(index) {
+				item.with_extraction(extraction);
+			}
+		}
+		listed.extend(items);
 	}
 	Ok(listed)
 }
