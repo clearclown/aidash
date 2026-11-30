@@ -4,6 +4,7 @@ import argparse
 import collections
 from fnmatch import fnmatch
 import os
+import posixpath
 from pathlib import Path
 import re
 import sys
@@ -16,7 +17,8 @@ IGNORED = ("/tests/", "/migrations/")
 # `#[cfg(test)]`, `#[cfg(all(test, ...))]` and `#[cfg(any(test, ...))]` items.
 # Unit-test builds instrument them, but they are test code, not production code.
 TEST_ATTRIBUTE = re.compile(r"^\s*#\[cfg\((test|all\(test\b.*|any\(test\b.*)\)\]\s*$")
-OUTLINE_MODULE = re.compile(r"^\s*(pub(\([^)]*\))?\s+)?mod\s+\w+\s*;")
+OUTLINE_MODULE = re.compile(r"^\s*(pub(\([^)]*\))?\s+)?mod\s+(?P<name>\w+)\s*;")
+PATH_ATTRIBUTE = re.compile(r'^\s*#\[path\s*=\s*"(?P<path>[^"]+)"\]')
 
 
 def relative(path, root):
@@ -51,24 +53,31 @@ def code_only(line):
     return line.split("//")[0]
 
 
-def test_only_lines(text):
-    """Return the 1-based line numbers of items gated on cfg(test).
+def scan_test_items(text):
+    """Return (line numbers of inline cfg(test) items, outline cfg(test) modules).
 
-    Brace counting is approximate (raw strings and block comments are not
-    parsed); it errs toward the item's own braces, which rustfmt keeps simple.
+    Each outline module is `(name, path attribute or None)`. Brace counting is
+    approximate (raw strings and block comments are not parsed); it errs toward
+    the item's own braces, which rustfmt keeps simple.
     """
     lines = text.splitlines()
     found = set()
+    modules = []
     index = 0
     while index < len(lines):
         if not TEST_ATTRIBUTE.match(lines[index]):
             index += 1
             continue
         item = index + 1
+        explicit = None
         while item < len(lines) and lines[item].strip().startswith("#["):
+            attribute = PATH_ATTRIBUTE.match(lines[item])
+            explicit = attribute["path"] if attribute else explicit
             item += 1
-        if item < len(lines) and OUTLINE_MODULE.match(lines[item]):
-            # `mod tests;` lives in its own file, which the path rules remove.
+        outline = OUTLINE_MODULE.match(lines[item]) if item < len(lines) else None
+        if outline:
+            # `mod name;` lives in its own file, which is test code as a whole.
+            modules.append((outline["name"], explicit))
             index = item + 1
             continue
         depth, opened, end = 0, False, item
@@ -81,7 +90,38 @@ def test_only_lines(text):
             end += 1
         found.update(range(index + 1, end + 2))
         index = end + 1
-    return found
+    return found, modules
+
+
+def test_only_lines(text):
+    """Return the 1-based line numbers of inline items gated on cfg(test)."""
+    return scan_test_items(text)[0]
+
+
+def module_files(parent, name, explicit):
+    """Candidate repository paths of an outline module declared in `parent`."""
+    directory = posixpath.dirname(parent)
+    if explicit:
+        return [posixpath.normpath(posixpath.join(directory, explicit))]
+    stem = posixpath.splitext(posixpath.basename(parent))[0]
+    base = directory if stem in ("lib", "main", "mod") else posixpath.join(directory, stem)
+    return [posixpath.join(base, f"{name}.rs"), posixpath.join(base, name, "mod.rs")]
+
+
+def test_module_files(sources, root):
+    """Files that are cfg(test) modules, plus every file nested under them."""
+    excluded = set()
+    for source in sources:
+        file = Path(root) / source
+        if not file.is_file():
+            continue
+        for name, explicit in scan_test_items(file.read_text())[1]:
+            for candidate in module_files(source, name, explicit):
+                if (Path(root) / candidate).is_file():
+                    excluded.add(candidate)
+                    # Its submodules live in the sibling directory of the same stem.
+                    excluded.add(posixpath.splitext(candidate)[0] + "/")
+    return excluded
 
 
 def component(path):
@@ -128,8 +168,13 @@ def measure(parts, config, root=ROOT):
         raise ValueError("No E2E partition LCOV files were found")
     components = collections.defaultdict(lambda: [0, 0])
     covered = total = 0
+    test_modules = test_module_files(every, root)
     for source, lines in every.items():
         if not in_scope(source, excludes):
+            continue
+        if source in test_modules or any(
+            prefix.endswith("/") and source.startswith(prefix) for prefix in test_modules
+        ):
             continue
         reached = e2e.get(source, {})
         file = Path(root) / source
