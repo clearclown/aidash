@@ -197,6 +197,93 @@ async fn update_run_state(
 	.map(|_| ())
 }
 
+/// #1242: `wire_api` (ADR 0103), `reasoning_passback` (#942) and
+/// `provider_max_output_tokens` are ModelConfig fields, so PostgreSQL must
+/// admit them with values the domain accepts and refuse any other value.
+#[rstest::rstest]
+#[tokio::test]
+async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_limit(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	// Arrange
+	let (f, _url, _schema) = fixture.parts();
+	let pool = f.store.pool.fixture_driver();
+	let good = serde_json::to_value(model()).unwrap();
+	let accepted = [
+		("wire_api", json!("responses")),
+		("wire_api", json!("chat")),
+		("reasoning_passback", json!(false)),
+		("reasoning_passback", json!(true)),
+		("provider_max_output_tokens", json!(1)),
+		("provider_max_output_tokens", json!(4_294_967_295_u64)),
+		("provider_max_output_tokens", Value::Null),
+	];
+	let refused = [
+		("wire_api", json!("completions"), "registry_model_wire_api"),
+		("wire_api", json!(true), "registry_model_wire_api"),
+		(
+			"reasoning_passback",
+			json!("false"),
+			"registry_model_reasoning_passback",
+		),
+		(
+			"reasoning_passback",
+			json!(0),
+			"registry_model_reasoning_passback",
+		),
+		(
+			"provider_max_output_tokens",
+			json!(0),
+			"registry_model_provider_max_output_tokens",
+		),
+		(
+			"provider_max_output_tokens",
+			json!(-1),
+			"registry_model_provider_max_output_tokens",
+		),
+		(
+			"provider_max_output_tokens",
+			json!(4096.5),
+			"registry_model_provider_max_output_tokens",
+		),
+		(
+			"provider_max_output_tokens",
+			json!(4_294_967_296_u64),
+			"registry_model_provider_max_output_tokens",
+		),
+		(
+			"provider_max_output_tokens",
+			json!("4096"),
+			"registry_model_provider_max_output_tokens",
+		),
+	];
+
+	// Act / Assert: each admitted value is stored under its own version.
+	for (index, (field, value)) in accepted.into_iter().enumerate() {
+		let mut entry = good.clone();
+		entry["version"] = json!(format!("1.1.{index}"));
+		entry["config"][field] = value.clone();
+		insert_entry(pool, &entry)
+			.await
+			.unwrap_or_else(|error| panic!("{field} = {value} must be admitted: {error}"));
+	}
+	for (index, (field, value, constraint)) in refused.into_iter().enumerate() {
+		let mut entry = good.clone();
+		entry["version"] = json!(format!("1.2.{index}"));
+		entry["config"][field] = value;
+		check_rejected(insert_entry(pool, &entry).await, constraint);
+	}
+	// All three together, as an OpenRouter Responses model declares them.
+	let mut combined = good.clone();
+	combined["version"] = json!("1.3.0");
+	combined["config"]["wire_api"] = json!("responses");
+	combined["config"]["reasoning_passback"] = json!(false);
+	combined["config"]["provider_max_output_tokens"] = json!(128_000);
+	insert_entry(pool, &combined).await.unwrap();
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn registry_constraints_reject_invalid_models_without_application_validation(
