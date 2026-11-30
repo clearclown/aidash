@@ -18,7 +18,7 @@ import sys
 import time
 import zipfile
 from pathlib import Path
-from xml.etree import ElementTree
+from xml.parsers import expat
 
 ORIGINAL = Path('/references/original')
 OUTPUT = Path('/work/extracted.txt')
@@ -134,20 +134,51 @@ def office_kind(archive):
     return None
 
 
+class UnsafeXml(Exception):
+    pass
+
+
+def _refuse(*_):
+    raise UnsafeXml()
+
+
 def xml_text(archive, name, paragraph):
-    """The text runs of one Office XML part, a line per paragraph or row."""
-    lines, current = [], []
+    """The text runs of one Office XML part, a line per paragraph or row. Office
+    parts never declare a DTD; one that does, or that declares an entity, is
+    refused rather than expanded."""
+    lines, current, inside = [], [], [False]
+    parser = expat.ParserCreate(namespace_separator='}')
+    parser.StartDoctypeDeclHandler = _refuse
+    parser.EntityDeclHandler = _refuse
+    parser.ExternalEntityRefHandler = _refuse
+
+    def local(tag):
+        return tag.rsplit('}', 1)[-1]
+
+    def start(tag, _attributes):
+        tag = local(tag)
+        inside[0] = tag == 't'
+        if tag == 'tab':
+            current.append('\t')
+
+    def end(tag):
+        tag = local(tag)
+        inside[0] = False
+        if tag == paragraph:
+            lines.append(''.join(current))
+            current.clear()
+
+    def text(data):
+        if inside[0]:
+            current.append(data)
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CharacterDataHandler = text
     with archive.open(name) as part:
-        for event, element in ElementTree.iterparse(part, events=('end',)):
-            tag = element.tag.rsplit('}', 1)[-1]
-            if tag == 't' and element.text:
-                current.append(element.text)
-            elif tag == 'tab':
-                current.append('\t')
-            elif tag == paragraph:
-                lines.append(''.join(current))
-                current = []
-            element.clear()
+        while data := part.read(1048576):
+            parser.Parse(data, False)
+    parser.Parse(b'', True)
     if current:
         lines.append(''.join(current))
     return '\n'.join(lines)

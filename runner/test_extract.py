@@ -181,6 +181,17 @@ class Extraction(unittest.TestCase):
         self.assertIn("Slide text 1", segments[0])
         self.assertIn("Slide text 10", segments[2])
 
+    def test_an_office_part_that_declares_entities_is_refused_not_expanded(self):
+        docx = self.directory / "bomb.docx"
+        with zipfile.ZipFile(docx, "w") as archive:
+            archive.writestr("word/document.xml",
+                             '<?xml version="1.0"?><!DOCTYPE d [<!ENTITY a "aaaaaaaaaa">'
+                             '<!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">]>'
+                             '<w:document xmlns:w="w"><w:p><w:r><w:t>&b;</w:t></w:r></w:p></w:document>')
+        with self.assertRaises(self.extract.UnsafeXml):
+            self.extract.extract(docx, self.output)
+        self.assertNotIn("aaaa", self.output.read_text())
+
     def test_a_workbook_is_extracted_cell_by_cell(self):
         import openpyxl
         workbook = openpyxl.Workbook()
