@@ -1520,12 +1520,14 @@ async fn a_hard_budget_limit_fences_the_next_model_request(
 }
 
 /// Two individually valid Sources may not mount the same Skill identity into
-/// one Run. Admission must reject the aggregate before either reaches a model.
+/// one Run. The registry refuses the aggregate when the Agent version is
+/// published, so no Run can be admitted with it and no model is called.
 #[rstest::rstest]
 #[tokio::test]
-async fn repeated_skill_identity_across_sources_refuses_run_admission(
+async fn repeated_skill_identity_across_sources_is_refused_at_registration(
 	#[future] scripted_core: Deferred,
 ) {
+	// Arrange: a second Source carrying the same Skills as `fixture-skills`.
 	let d = Box::pin(scripted_core).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let mut duplicate =
@@ -1536,7 +1538,6 @@ async fn repeated_skill_identity_across_sources_refuses_run_admission(
 			.unwrap();
 	duplicate.id = "duplicate-fixture-skills".into();
 	register_approved(&d.c, json!(duplicate)).await;
-
 	let mut agent =
 		d.c.f
 			.registry
@@ -1546,6 +1547,7 @@ async fn repeated_skill_identity_across_sources_refuses_run_admission(
 	let version = "2.1.0";
 	agent.version = version.into();
 	agent.binding_normalization = None;
+	// Version 1.1.0 already binds `fixture-skills`.
 	agent.config["bindings"]
 		.as_array_mut()
 		.unwrap()
@@ -1553,12 +1555,27 @@ async fn repeated_skill_identity_across_sources_refuses_run_admission(
 			"kind":"source","target":{"registry_deployment":d.c.f.config.deployment,
 				"id":"duplicate-fixture-skills","version":"1.0.0"}
 		}));
-	register_approved(&d.c, json!(agent)).await;
-	let mut policy = d.c.policy.clone();
-	let node = aidash_domain::nodes::NodeAddress::derived(d.c.f.config.deployment.as_str(), "acme");
-	policy["subjects"][aidash_server::domain::qualified_agent(&node, "research", version)] =
-		json!({"kind":"agent","node":node.node});
-	common::replace_policy(&d.c.f.store, "acme", policy).await;
+
+	// Act
+	let (status, response) =
+		request(&d.c.app, &d.c.token, "POST", "/api/registry", json!(agent)).await;
+
+	// Assert: refused with the aggregate reason; nothing was published, so a
+	// delegation to that version is refused too and reaches no model.
+	assert_eq!(status, 400, "{response}");
+	assert!(
+		response
+			.to_string()
+			.contains("ambiguous or excessive aggregate Skill Sources"),
+		"{response}"
+	);
+	assert!(
+		d.c.f
+			.registry
+			.get(&tenant, "research", version)
+			.await
+			.is_err()
+	);
 	let (status, response) = request(
 		&d.c.app,
 		&d.c.token,
@@ -1567,14 +1584,289 @@ async fn repeated_skill_identity_across_sources_refuses_run_admission(
 		json!({"node_id":d.c.f.config.deployment,"agent":{"id":"research","version":version}}),
 	)
 	.await;
-	assert_eq!(status, 400, "{response}");
-	assert!(
-		response
-			.to_string()
-			.contains("ambiguous or excessive aggregate Skill Sources"),
-		"{response}"
-	);
+	assert_ne!(status, 200, "{response}");
 	assert!(d.c.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
 	assert!(d.requests().is_empty());
+	d.close().await;
+}
+
+/// The registry refuses an Agent version whose Bindings or Completion Policy
+/// break a definition rule, before anything is stored: each case names the
+/// reason the caller sees. One fixture serves the table, because every
+/// refusal leaves the registry unchanged.
+#[rstest::rstest]
+#[tokio::test]
+async fn agent_definitions_breaking_binding_or_completion_rules_are_refused(
+	#[future] scripted_core: Deferred,
+) {
+	let d = Box::pin(scripted_core).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let base =
+		d.c.f
+			.registry
+			.get(&tenant, "research", "1.1.0")
+			.await
+			.unwrap();
+	let node = d.c.f.config.deployment.clone();
+	let target = |id: &str| json!({"registry_deployment":node,"id":id,"version":"1.0.0"});
+	let tool = |narrow: Value| json!({"kind":"tool","target":target("http"),"alias":"fetch","narrow":narrow});
+	// Any sandboxed bundle the fixture approved for the Node.
+	let bundle = d
+		.c
+		.f
+		.registry
+		.list(
+			&tenant,
+			&aidash_server::registry::Search {
+				kind: Some("bundle".into()),
+				..Default::default()
+			},
+		)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|bundle| bundle.tags.iter().any(|tag| tag == "sandboxed"))
+		.map(|bundle| json!({"registry_deployment":node,"id":bundle.id,"version":bundle.version}))
+		.unwrap();
+	let check = |name: &str, capability: &str, command: &str| json!({"name":name,"capability":capability,"command":command});
+	let cases: Vec<(&str, Box<dyn Fn(&mut Value)>, &str)> = vec![
+		(
+			"exposure without the deferred policy",
+			Box::new(|config: &mut Value| {
+				let mut binding = tool(json!({}));
+				binding["exposure"] = json!("eager");
+				config["bindings"] = json!([binding]);
+			}),
+			"Binding exposure requires the deferred@1 policy",
+		),
+		(
+			"the same target twice",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([tool(json!({})), {"kind":"tool","target":target("http"),"alias":"fetch_again","narrow":{}}]);
+			}),
+			"duplicate Binding target",
+		),
+		(
+			"an alias on a Source",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([{"kind":"source","target":target("fixture-skills"),"alias":"named","narrow":{}}]);
+			}),
+			"invalid Binding alias or member selection",
+		),
+		(
+			"members on a Tool",
+			Box::new(|config: &mut Value| {
+				let mut binding = tool(json!({}));
+				binding["members"] = json!(["one"]);
+				config["bindings"] = json!([binding]);
+			}),
+			"invalid Binding alias or member selection",
+		),
+		(
+			"an alias with a space",
+			Box::new(|config: &mut Value| {
+				let mut binding = tool(json!({}));
+				binding["alias"] = json!("two words");
+				config["bindings"] = json!([binding]);
+			}),
+			"alias",
+		),
+		(
+			"decision restrictions on a Tool",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([tool(
+					json!({"decision":{"threshold":"3fd3333333333333","preserve_recent":6,"forbid_apply":false,"max_calls_per_run":null}})
+				)]);
+			}),
+			"decision restrictions require a Decider Binding",
+		),
+		(
+			"concurrency on a Source",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([{"kind":"source","target":target("fixture-skills"),"narrow":{"concurrency":"sequential"}}]);
+			}),
+			"concurrency restrictions require a Tool or Bundle Binding",
+		),
+		(
+			"no permitted host",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([tool(json!({"allowed_hosts":[]}))]);
+			}),
+			"capability restrictions have an empty intersection",
+		),
+		(
+			"a zero limit",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([tool(json!({"limits":{"max_bytes":0}}))]);
+			}),
+			"capability restrictions have an empty intersection",
+		),
+		(
+			"a host restriction on a Tool without URLs",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([tool(json!({"allowed_hosts":["example.com"]}))]);
+			}),
+			"provider does not support the submitted restriction",
+		),
+		(
+			"a Tool Binding to a Source",
+			Box::new(|config: &mut Value| {
+				config["bindings"] =
+					json!([{"kind":"tool","target":target("fixture-skills"),"narrow":{}}]);
+			}),
+			"Tool Binding requires a Tool descriptor",
+		),
+		(
+			"a bundle Binding to a Tool",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([{"kind":"bundle","target":target("http"),"narrow":{}}]);
+			}),
+			"invalid or recursive bundle expansion",
+		),
+		(
+			"a bundle member the bundle does not declare",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([{"kind":"bundle","target":bundle.clone(),"members":["no_such_operation"],"narrow":{}}]);
+			}),
+			"bundle member selection names an undeclared operation",
+		),
+		(
+			"an alias of a reserved operation",
+			Box::new(|config: &mut Value| {
+				let mut binding = tool(json!({}));
+				binding["alias"] = json!("shell");
+				config["bindings"] = json!([binding]);
+			}),
+			"tool alias impersonates a reserved operation",
+		),
+		(
+			"a model reference to a Tool",
+			Box::new(|config: &mut Value| {
+				config["model"] = json!({"id":"http","version":"1.0.0"});
+			}),
+			"http must reference a model",
+		),
+		(
+			"a Decider on another Node",
+			Box::new(|config: &mut Value| {
+				config["bindings"] = json!([{"kind":"decider","target":{"registry_deployment":"aidash://elsewhere","id":"decider","version":"1.0.0"},"narrow":{}}]);
+			}),
+			"Decider requires an execution-node Binding",
+		),
+		(
+			"a Completion Policy without Checks",
+			Box::new(|config: &mut Value| {
+				config["completion"] = json!({"version":"checks/1","checks":[]});
+			}),
+			"Completion Policy requires 1 to 8 Checks",
+		),
+		(
+			"a repair allowance above the ceiling",
+			Box::new(|config: &mut Value| {
+				config["completion"] = json!({"version":"checks/1","checks":[check("tests","shell","true")],"repair_allowance":17});
+			}),
+			"Completion Policy requires 1 to 8 Checks",
+		),
+		(
+			"a Check on another capability",
+			Box::new(|config: &mut Value| {
+				config["completion"] =
+					json!({"version":"checks/1","checks":[check("tests","python","print(1)")]});
+			}),
+			"requires a lowercase name, capability \\\"shell\\\"",
+		),
+		(
+			"a Check name in capitals",
+			Box::new(|config: &mut Value| {
+				config["completion"] =
+					json!({"version":"checks/1","checks":[check("Tests","shell","true")]});
+			}),
+			"requires a lowercase name",
+		),
+		(
+			"a Check timeout above the ceiling",
+			Box::new(|config: &mut Value| {
+				let mut slow = check("tests", "shell", "true");
+				slow["timeout_seconds"] = json!(601);
+				config["completion"] = json!({"version":"checks/1","checks":[slow]});
+			}),
+			"timeout_seconds within 1..=600",
+		),
+		(
+			"two Checks with one name",
+			Box::new(|config: &mut Value| {
+				config["completion"] = json!({"version":"checks/1","checks":[check("tests","shell","true"),check("tests","shell","false")]});
+			}),
+			"duplicate Check name tests",
+		),
+	];
+	for (index, (case, mutate, reason)) in cases.into_iter().enumerate() {
+		let mut agent = base.clone();
+		agent.version = format!("9.0.{index}");
+		agent.binding_normalization = None;
+		mutate(&mut agent.config);
+		let (status, response) =
+			request(&d.c.app, &d.c.token, "POST", "/api/registry", json!(agent)).await;
+		assert_eq!(status, 400, "{case}: {response}");
+		assert!(
+			response.to_string().contains(reason),
+			"{case}: expected {reason:?} in {response}"
+		);
+		assert!(
+			d.c.f
+				.registry
+				.get(&tenant, "research", &agent.version)
+				.await
+				.is_err(),
+			"{case}: a refused version was stored"
+		);
+	}
+	// The same definition without the breaking field is accepted.
+	let mut agent = base.clone();
+	agent.version = "9.1.0".into();
+	agent.binding_normalization = None;
+	agent.config["completion"] =
+		json!({"version":"checks/1","checks":[check("tests","shell","true")]});
+	let (status, response) =
+		request(&d.c.app, &d.c.token, "POST", "/api/registry", json!(agent)).await;
+	assert_eq!(status, 200, "{response}");
+	assert!(d.requests().is_empty());
+	d.close().await;
+}
+
+/// A Run executes only the Binding closure its admission pinned. A retained
+/// snapshot that no longer matches what was admitted fails the Run closed with
+/// the reason, before any model request.
+#[rstest::rstest]
+#[case::schema("{binding_snapshot,schema_version}", json!(99), "invalid or oversized Run Binding snapshot")]
+#[case::agent("{binding_snapshot,agent,version}", json!("9.9.9"), "snapshot lacks its Agent definition")]
+#[case::digest("{binding_snapshot,bindings,0,digest}", json!("0000"), "Run Binding definition identity or digest changed")]
+#[tokio::test]
+async fn a_run_whose_pinned_bindings_changed_fails_before_any_model_request(
+	#[case] path: &str,
+	#[case] value: Value,
+	#[case] reason: &str,
+	#[future] deferred_fixture: Deferred,
+) {
+	let d = Box::pin(deferred_fixture).await;
+	let run = d.delegate(d.c.task, LEGACY).await;
+	assert!(run.context.binding_snapshot.is_some());
+	let changed = sqlx::query(
+		"UPDATE task_executions SET context = jsonb_set(context, $1::text[], $2::jsonb) WHERE id = $3",
+	)
+	.bind(path)
+	.bind(&value)
+	.bind(run.id)
+	.execute(d.c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(changed.rows_affected(), 1);
+
+	let failed = d.drive(run.id).await;
+
+	assert_eq!(failed.phase(), RunPhase::Failed, "{failed:?}");
+	let error = failed.error.as_deref().unwrap_or_default();
+	assert!(error.contains(reason), "{error}");
+	assert!(d.requests().is_empty(), "no model request was sent");
 	d.close().await;
 }
