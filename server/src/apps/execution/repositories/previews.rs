@@ -811,7 +811,7 @@ impl Gateway {
 					(files, root)
 				}
 			};
-			let root_kind = application::media_type(&root.media_type);
+			let root_kind = application::file_media_type(&root.media_type, &root.path);
 			let wanted = relative_path(path)?;
 			let entry = if wanted.is_empty() {
 				root.clone()

@@ -173,7 +173,7 @@ async fn issue_file(
 		.ok_or_else(|| Error::Conflict("PREVIEW_UNAVAILABLE".into()))?
 		.to_owned();
 	let version = scope.authorize_file(area_id, file_id).await?;
-	let base = media_type(&version.media_type);
+	let base = file_media_type(&version.media_type, &version.path);
 	if !federated
 		&& !matches!(
 			base,
@@ -232,6 +232,20 @@ pub mod live;
 /// The media type without its parameters.
 pub fn media_type(value: &str) -> &str {
 	value.split(';').next().unwrap_or(value).trim()
+}
+
+/// The File preview media type without its parameters. A Working Area patch
+/// stores all text as plain text, and a saved Pod file may have a generic type.
+/// Recognize HTML filenames on the isolated preview domain for both cases.
+pub fn file_media_type<'a>(stored: &'a str, path: &str) -> &'a str {
+	let base = media_type(stored);
+	if matches!(base, "text/plain" | "application/octet-stream")
+		&& aidash_domain::capabilities::retention::is_html(base, path)
+	{
+		"text/html"
+	} else {
+		base
+	}
 }
 
 #[cfg(test)]
