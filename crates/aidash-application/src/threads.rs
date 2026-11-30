@@ -95,7 +95,7 @@ pub async fn authorized_conversation_agent(
 	if kind == "cluster" {
 		scope.registry_entry(target, "cluster.execute").await?;
 	}
-	conversation_agent(&entry, target)
+	conversation_agent(&entry, target).map_err(Into::into)
 }
 
 #[cfg(test)]
