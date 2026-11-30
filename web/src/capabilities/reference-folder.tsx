@@ -5,7 +5,7 @@ import { Input } from "../components/ui/input";
 import { apiFetch } from "../transport";
 import { Field, useI18n } from "../ui";
 import { post } from "./client";
-import { uploadFile } from "../uploads";
+import { uploadFile, whenRateAllows } from "../uploads";
 import {
   folderFiles,
   MAX_REFERENCE_FILES,
@@ -74,7 +74,9 @@ export function ReferenceFolder({
       const added = new Map<string, string>();
       for (const { path, file } of chosen) {
         const upload_id = await uploadFile(file);
-        const result = await post<Added>("/references", { upload_id, path });
+        const result = await whenRateAllows(() =>
+          post<Added>("/references", { upload_id, path }),
+        );
         const first = added.get(result.attachment.reference_id);
         if (first) {
           messages.push(

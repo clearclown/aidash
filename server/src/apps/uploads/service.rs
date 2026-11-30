@@ -40,7 +40,8 @@ impl From<&Row> for Upload {
 			length: row.length as u64,
 			received: row.received as u64,
 			expires_at: row.expires_at,
-			assembled: row.digest.is_some(),
+			// A taken upload no longer names its blob, but it was assembled.
+			assembled: row.digest.is_some() || row.claim.is_some(),
 		}
 	}
 }
@@ -273,7 +274,7 @@ pub(crate) async fn assemble(store: &Store, access: Access, id: Uuid) -> Result<
 	let mut sealed = None;
 	let result = async {
 		let row = load(&mut access, id).await?;
-		if row.digest.is_some() {
+		if row.digest.is_some() || row.claim.is_some() {
 			return Ok(Assembled::Verified(row));
 		}
 		if row.received != row.length {
@@ -300,7 +301,7 @@ pub(crate) async fn assemble(store: &Store, access: Access, id: Uuid) -> Result<
 		store
 			.capabilities
 			.check_capacity(
-				access.tx.native_mut(),
+				&store.pool,
 				&tenant,
 				if stored {
 					0
@@ -392,6 +393,24 @@ pub(crate) async fn assemble(store: &Store, access: Access, id: Uuid) -> Result<
 /// as a consumer takes it.
 pub(crate) async fn uploaded(store: &Store, access: &mut Access, id: Uuid) -> Result<UploadedFile> {
 	let row = load(access, id).await?;
+	let claim = row
+		.claim
+		.as_deref()
+		.map(serde_json::from_str::<Value>)
+		.transpose()?;
+	if claim.is_some() {
+		// A taken upload answers a replay from its claim; its bytes now
+		// belong to what took them.
+		return Ok(UploadedFile {
+			id: row.id,
+			filename: row.filename,
+			media_type: row.media_type,
+			size: row.length as u64,
+			digest: String::new(),
+			prefix: Vec::new(),
+			claim,
+		});
+	}
 	let digest = row
 		.digest
 		.clone()
@@ -415,11 +434,6 @@ pub(crate) async fn uploaded(store: &Store, access: &mut Access, id: Uuid) -> Re
 			.ok_or_else(unavailable)?;
 		reader.take(end).read_to_end(&mut prefix).await?;
 	}
-	let claim = row
-		.claim
-		.as_deref()
-		.map(serde_json::from_str::<Value>)
-		.transpose()?;
 	Ok(UploadedFile {
 		id: row.id,
 		filename: row.filename,
@@ -432,6 +446,8 @@ pub(crate) async fn uploaded(store: &Store, access: &mut Access, id: Uuid) -> Re
 }
 
 /// Records that a consumer took the upload. A second consumer is refused.
+/// The row stops naming its blob, so the blob lives exactly as long as what
+/// took it does; the row stays until it expires to answer replays.
 pub(crate) async fn claim(access: &mut Access, id: Uuid, claim: &Value) -> Result<()> {
 	let row = load(access, id).await?;
 	if row.digest.is_none() {
@@ -445,7 +461,10 @@ pub(crate) async fn claim(access: &mut Access, id: Uuid, claim: &Value) -> Resul
 		access.tx.as_mut(),
 		&tenant,
 		id,
-		[("claim", Expr::value(claim.to_string()).into())],
+		[
+			("claim", Expr::value(claim.to_string()).into()),
+			("digest", Expr::value(Option::<String>::None).into()),
+		],
 	)
 	.await
 }
@@ -459,10 +478,15 @@ pub(crate) async fn adopt(
 	kind: &str,
 	claim_value: &Value,
 ) -> Result<(Uuid, String)> {
-	claim(access, id, claim_value).await?;
 	let row = load(access, id).await?;
-	let digest = row.digest.ok_or_else(unavailable)?;
+	if row.claim.is_some() {
+		return Err(Error::Conflict("UPLOAD_CLAIMED".into()));
+	}
+	let digest = row
+		.digest
+		.ok_or_else(|| Error::Conflict("UPLOAD_INCOMPLETE".into()))?;
 	let tenant = access.identity.tenant.clone();
+	// The object names the blob before the claim lets go of it.
 	let object = store
 		.capabilities
 		.adopt_blob(
@@ -473,5 +497,6 @@ pub(crate) async fn adopt(
 			row.length as u64,
 		)
 		.await?;
+	claim(access, id, claim_value).await?;
 	Ok((object, digest))
 }

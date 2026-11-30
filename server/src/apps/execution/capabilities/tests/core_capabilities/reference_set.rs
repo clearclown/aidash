@@ -30,15 +30,23 @@ pub(super) async fn add(c: &CoreFixture, token: &str, files: Vec<Value>) -> (u16
 		let name = path.rsplit('/').next().unwrap();
 		let length = bytes.len().to_string();
 		let metadata = tus_metadata(name, "", &bytes);
-		let created = tus_request(
-			&c.app,
-			token,
-			"POST",
-			"/api/uploads",
-			&[("Upload-Length", &length), ("Upload-Metadata", &metadata)],
-			&[],
-		)
-		.await;
+		// Three requests per file meet the per-person request rate; a client
+		// waits and sends again, as the web does.
+		let created = loop {
+			let response = tus_request(
+				&c.app,
+				token,
+				"POST",
+				"/api/uploads",
+				&[("Upload-Length", &length), ("Upload-Metadata", &metadata)],
+				&[],
+			)
+			.await;
+			if response.status_code() != 429 {
+				break response;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+		};
 		if created.status_code() != 201 {
 			let body: Value = serde_json::from_slice(created.body()).unwrap_or_default();
 			outcomes.push(
@@ -48,29 +56,41 @@ pub(super) async fn add(c: &CoreFixture, token: &str, files: Vec<Value>) -> (u16
 		}
 		let location = created.header("Location").unwrap().to_owned();
 		if !bytes.is_empty() {
-			let sent = tus_request(
-				&c.app,
-				token,
-				"PATCH",
-				&location,
-				&[
-					("Upload-Offset", "0"),
-					("Content-Type", "application/offset+octet-stream"),
-				],
-				&bytes,
-			)
-			.await;
+			let sent = loop {
+				let response = tus_request(
+					&c.app,
+					token,
+					"PATCH",
+					&location,
+					&[
+						("Upload-Offset", "0"),
+						("Content-Type", "application/offset+octet-stream"),
+					],
+					&bytes,
+				)
+				.await;
+				if response.status_code() != 429 {
+					break response;
+				}
+				tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+			};
 			assert_eq!(sent.status_code(), 204);
 		}
 		let upload_id = location.strip_prefix("/api/uploads/").unwrap();
-		let (status, added) = request(
-			&c.app,
-			token,
-			"POST",
-			"/api/references",
-			json!({"upload_id": upload_id, "path": path}),
-		)
-		.await;
+		let (status, added) = loop {
+			let answer = request(
+				&c.app,
+				token,
+				"POST",
+				"/api/references",
+				json!({"upload_id": upload_id, "path": path}),
+			)
+			.await;
+			if answer.0 != 429 {
+				break answer;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+		};
 		if matches!(status, 401 | 403) {
 			return (status, added);
 		}

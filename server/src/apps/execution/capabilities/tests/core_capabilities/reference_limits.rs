@@ -54,7 +54,7 @@ async fn reference_configuration_enforces_aggregate_and_lowered_limits_without_r
 		};
 		assert_eq!(ready["extraction_state"], "ready");
 		assert!(ready["extraction"].is_null());
-		bindings.push(json!({"reference_id":upload["reference_id"],"digest":digest,"path":format!("fixture-{index}.txt")}));
+		bindings.push(json!({"reference_id":added["reference"]["reference_id"],"digest":added["reference"]["digest"],"path":format!("fixture-{index}.txt")}));
 	}
 	let before =
 		c.f.registry

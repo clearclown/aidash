@@ -789,17 +789,22 @@ impl Runtime {
 		self.0.storage.join(id.simple().to_string())
 	}
 	/// Refuses with `STORAGE_QUOTA` when `additional` bytes would pass the
-	/// Tenant's retained storage (an assembled upload beyond its parts).
+	/// Tenant's retained storage (an assembled upload beyond its parts). The
+	/// check runs in its own short transaction, as a reservation does, so the
+	/// quota row is not held while the caller then stores the bytes.
 	pub(crate) async fn check_capacity(
 		&self,
-		tx: &mut crate::database::native::Transaction,
+		pool: &crate::database::native::Pool,
 		tenant: &str,
 		additional: u64,
 	) -> Result<()> {
 		let additional =
 			i64::try_from(additional).map_err(|_| Error::Conflict("STORAGE_QUOTA".into()))?;
-		self.check_upload_quota(tx, tenant, additional, true, 0)
-			.await
+		let mut tx = pool.begin(&TenancyScope::tenant(tenant)?).await?;
+		self.check_upload_quota(&mut tx, tenant, additional, true, 0)
+			.await?;
+		tx.commit().await?;
+		Ok(())
 	}
 	/// Names an already stored, verified blob as a new object, without writing
 	/// its bytes again. The caller's transaction must hold another row naming

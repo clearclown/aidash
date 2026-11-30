@@ -8,7 +8,7 @@ import {
   type HttpResponse,
   type HttpStack,
 } from "tus-js-client";
-import { dashboardContext, sessionFetch } from "./transport";
+import { ApiError, dashboardContext, sessionFetch } from "./transport";
 
 /**
  * One PATCH body. The server accepts up to 16 MiB, which protects its memory;
@@ -136,6 +136,17 @@ export async function uploadFile(
       storeFingerprintForResuming: true,
       removeFingerprintOnSuccess: true,
       httpStack: new SessionStack(),
+      // A refused rate (429) clears with time, so it is retried like a
+      // dropped connection; other client errors are not.
+      onShouldRetry: (error) => {
+        const status = error.originalResponse?.getStatus() ?? 0;
+        return (
+          status === 429 ||
+          status === 409 ||
+          status === 423 ||
+          !(status >= 400 && status < 500)
+        );
+      },
       onProgress: onProgress ?? null,
       onError: reject,
       onSuccess: () => {
@@ -151,4 +162,29 @@ export async function uploadFile(
       upload.start();
     }, reject);
   });
+}
+
+/**
+ * Sends `request` again while the server refuses the request rate (429),
+ * waiting as long as it asks. Adding a folder sends three requests per file.
+ */
+export async function whenRateAllows<T>(
+  request: () => Promise<T>,
+  attempts = 30,
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await request();
+    } catch (error) {
+      if (
+        !(error instanceof ApiError) ||
+        error.status !== 429 ||
+        attempt >= attempts
+      )
+        throw error;
+      await new Promise((resolve) =>
+        setTimeout(resolve, (error.retryAfter ?? 1) * 1000),
+      );
+    }
+  }
 }

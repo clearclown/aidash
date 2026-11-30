@@ -11,6 +11,15 @@ pub struct DesktopCors;
 #[async_trait]
 impl Middleware for DesktopCors {
 	async fn process(&self, request: Request, next: Arc<dyn Handler>) -> ViewResult<Response> {
+		// Only an OPTIONS naming the method it wants is a CORS preflight. Any
+		// other OPTIONS reaches its route, such as tus discovery (ADR 0168).
+		if request.method == http::Method::OPTIONS
+			&& !request
+				.headers
+				.contains_key(http::header::ACCESS_CONTROL_REQUEST_METHOD)
+		{
+			return next.handle(request).await;
+		}
 		let preflight = request.method == http::Method::OPTIONS;
 		let mut settings = CorsSettings::default();
 		settings.allow_origins = [
