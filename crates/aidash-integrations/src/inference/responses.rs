@@ -635,8 +635,13 @@ async fn read_stream(
 	stall: std::time::Duration,
 	openrouter: bool,
 ) -> Result<ModelResponse> {
+	let untyped = !response
+		.headers()
+		.contains_key(reqwest::header::CONTENT_TYPE);
 	match super::stream::media_type(&response) {
 		super::stream::MediaType::EventStream => {}
+		// ChatGPT plan responses can stream SSE without a Content-Type header.
+		super::stream::MediaType::Other if untyped && !openrouter => {}
 		// OpenRouter may answer a streamed request with one JSON response.
 		super::stream::MediaType::Json if openrouter => {
 			return parse_response(&crate::response::bytes(response, MAX_RESPONSE_BYTES).await?);
@@ -918,7 +923,12 @@ impl<'a> Assembler<'a> {
 				self.finished = Some(Err(if self.openrouter {
 					openrouter_stream_failure(event.get("error").or(Some(&event)))
 				} else {
-					stream_failure(Some(&event))
+					stream_failure(
+						event
+							.get("error")
+							.filter(|error| error.is_object())
+							.or(Some(&event)),
+					)
 				}));
 			}
 			// Lifecycle, reasoning and other events are liveness only.
