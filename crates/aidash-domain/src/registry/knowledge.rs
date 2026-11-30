@@ -372,6 +372,10 @@ pub fn visible_documents(documents: &[ReferenceDocument]) -> Result<Value> {
 			let mut shown = document.clone();
 			shown.text_size = None;
 			shown.text_digest = None;
+			// Where the original is stored is the server's bookkeeping, not
+			// material for the model.
+			shown.original = None;
+			shown.upload_id = None;
 			visible.push(serde_json::to_value(shown)?);
 		}
 	}

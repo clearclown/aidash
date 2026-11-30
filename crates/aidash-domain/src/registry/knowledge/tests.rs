@@ -119,10 +119,38 @@ fn stored_text_metadata_is_read_only_and_text_is_kept_apart() {
 	// Bookkeeping never reaches a request.
 	let mut loaded = canonical[0].clone();
 	loaded.text = "Evidence".into();
+	loaded.original = Some(crate::registry::DocumentOriginal {
+		digest: "a".repeat(64),
+		size: 8,
+	});
 	let visible = visible_documents(&[loaded]).unwrap();
 	assert!(visible[0].get("text_size").is_none());
 	assert!(visible[0].get("text_digest").is_none());
+	assert!(visible[0].get("original").is_none());
 	assert_eq!(visible[0]["text"], "Evidence");
+}
+
+#[test]
+fn a_submitted_document_names_no_upload_or_original() {
+	// Only the server resolves an upload and records an original (#1168).
+	for field in [
+		serde_json::json!({"upload_id": uuid::Uuid::nil()}),
+		serde_json::json!({"original": {"digest": "a".repeat(64), "size": 1}}),
+	] {
+		let mut value =
+			serde_json::json!({"name":"plan.md","media_type":"text/plain","text":"plan"});
+		value
+			.as_object_mut()
+			.unwrap()
+			.extend(field.as_object().unwrap().clone());
+		let document: ReferenceDocument = serde_json::from_value(value).unwrap();
+		assert!(
+			validate(&[document])
+				.unwrap_err()
+				.to_string()
+				.contains("read-only")
+		);
+	}
 }
 
 #[test]
