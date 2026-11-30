@@ -417,24 +417,26 @@ pub enum Publication {
 pub async fn publish(
 	repository: &dyn ActivationRepository,
 	transport: &dyn ActivationTransport,
+	position: Option<StreamPosition>,
 ) -> Result<Publication> {
 	if transport.disconnected() {
 		return Err(unavailable());
 	}
 	let mut visibility = repository.visibility().await?;
 	let token = Uuid::new_v4();
-	let rows = repository.publish_batch(token).await?;
+	let rows = repository.publish_batch(token, position).await?;
 	// A broker acknowledgement never retains the ordinary-state visibility lock.
 	visibility.suspend().await?;
 	let count = rows.len();
+	let stream = position.map(|p| p.created);
 	let mut sends = futures_util::stream::iter(rows.into_iter().map(|row| async move {
-		if !transport
+		let Publish::Stored { sequence } = transport
 			.publish(&row.envelope(repository.node_id()), row.publication_epoch)
 			.await?
-		{
+		else {
 			return Ok(false);
-		}
-		repository.published(&row, token).await?;
+		};
+		repository.published(&row, token, sequence, stream).await?;
 		metrics::counter!("aidash_activation_published_total").increment(1);
 		Result::Ok(true)
 	}))

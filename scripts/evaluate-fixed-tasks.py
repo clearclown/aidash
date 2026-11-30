@@ -347,7 +347,7 @@ def memory_matrix_deterministic(api, experiment, corpus, memory_corpus, model_re
     api_scenarios = [item for item in memory_corpus["scenarios"] if item["evidence"] == "deterministic-api"]
     roles = {"model": {"id": model_refs["standard"]["id"], "version": "1.0.0"}}
     try:
-        embedding_config = {"provider": "openai", "endpoint": fixture_url + "/v1",
+        embedding_config = {"provider": "openai_compatible", "endpoint": fixture_url + "/v1",
                             "model": f"{experiment.prefix}-embedding", "model_version": "1", "dimensions": 8}
         embedding = experiment.register("embedding", f"{experiment.prefix}-embedding", embedding_config)
         roles["embedding"] = {"id": embedding["id"], "version": "1.0.0"}
@@ -560,6 +560,14 @@ def run_deterministic(args, binary_directory):
     for index, task in enumerate(corpus["tasks"]):
         task["_index"] = index
     planned_runs = evaluation.plan(corpus, args.task, args.comparison, getattr(args, "arm", None))
+    # Explicit prompt caching is measured only by live runs on OpenRouter models (#1169).
+    kept = [planned for planned in planned_runs if runner.keyless_runnable(planned)]
+    live_only = {planned["comparison"]["id"] for planned in planned_runs} - {planned["comparison"]["id"] for planned in kept}
+    planned_runs = kept
+    if live_only & set(args.comparison or []) or not planned_runs:
+        print(f"error: explicit prompt caching runs only in the live tier: {sorted(live_only)}", file=sys.stderr)
+        return 2
+    live_only = {comparison: "explicit prompt caching runs only in the live tier (#1169)" for comparison in live_only}
     for planned in planned_runs:
         planned["corpus"] = corpus
     checked(["docker", "info", "--format", "{{.ServerVersion}}"])
@@ -583,7 +591,7 @@ def run_deterministic(args, binary_directory):
     source = evaluation.source_identity(binary)
     log_directory = DEFAULT_OUTPUT / f"logs-{tag}"
     model_ids = runner.fixture_model_ids(corpus, prefix)
-    runs, variants, availability, error = [], [], evaluation.feature_availability(corpus, args.comparison), None
+    runs, variants, availability, error = [], [], evaluation.feature_availability(corpus, args.comparison, live_only), None
     memory = evaluation.memory_matrix(memory_corpus, {})
     model_refs = {}
     fixture = server = None
@@ -593,7 +601,8 @@ def run_deterministic(args, binary_directory):
     # its error, not an empty file that would refuse a retry with the same --output.
     try:
         log_directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-        fixture = Fixture({model_ids[name]: spec["context_window"] for name, spec in corpus["models"].items()})
+        fixture = Fixture({model_ids[name]: spec["context_window"] for name, spec in corpus["models"].items()
+                           if name in model_ids})
         server = fixture.serve({task["id"]: task for task in corpus["tasks"]})
         fixture_url = f"http://127.0.0.1:{server.server_port}"
         with tempfile.TemporaryDirectory(prefix="aidash-fixed-task-") as private_path, contextlib.ExitStack() as stack:
@@ -667,13 +676,15 @@ def run_deterministic(args, binary_directory):
                 return json.loads(issued.stdout.strip().splitlines()[-1])
             experiment.authorize(agent_ids, issue_credential)
             for name, spec in corpus["models"].items():
+                if name not in model_ids:
+                    continue
                 config = runner.model_config(dict(spec, model_id=model_ids[name]), fixture_url, name)
                 model_refs[name] = dict(experiment.register("model", f"{prefix}-model-{name}", config),
                                         model_id=model_ids[name])
             variants, registration_errors = runner.register_variants(
                 experiment, corpus, planned_runs, model_refs, fixture_url,
                 remove_all_defaults=corpus["version"] != "fixed-task-corpus-v1")
-            availability = evaluation.feature_availability(corpus, args.comparison, registration_errors)
+            availability = evaluation.feature_availability(corpus, args.comparison, live_only | registration_errors)
             if registration_errors and not args.allow_unavailable_arms:
                 # An arm the corpus marks available was rejected: a harness regression, not an absent feature.
                 error = unavailable_arms_error(registration_errors)

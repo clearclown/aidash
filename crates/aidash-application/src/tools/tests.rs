@@ -644,6 +644,84 @@ async fn thread_read_selects_an_image_by_its_exact_file_version(fixture: Fixture
 	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["thread.image"]);
 }
 
+/// The four Runs of #1165 browsed with `kind=file` and left out the fields of a thread_search
+/// match. Each is a Rejected Call that says how to use `kind=file`, and nothing is read.
+#[rstest]
+#[case::no_digest(json!({"kind":"file","id":Uuid::from_u128(10),"path":"/","area_id":Uuid::from_u128(10),"generation":1}))]
+#[case::no_area(json!({"kind":"file","id":Uuid::from_u128(10),"path":"/","thread_id":Uuid::from_u128(10),"generation":1}))]
+#[case::document_id(json!({"kind":"file","id":"DOC-N3-814-39","path":"DOC-N3-814-39","area_id":Uuid::from_u128(9),"generation":1}))]
+#[tokio::test]
+async fn thread_read_of_a_file_without_its_match_fields_is_a_rejected_call(
+	fixture: Fixture,
+	#[case] input: Value,
+) {
+	// Act
+	let result = builtins()["thread_read"]
+		.invoke(
+			&ToolContext {
+				operations: &fixture.operations,
+				run: &fixture.run,
+			},
+			input,
+			"key",
+		)
+		.await;
+	// Assert
+	let Err(Error::Invalid(message)) = result else {
+		panic!("expected a Rejected Call, got {result:?}");
+	};
+	assert_eq!(message, super::FILE_SELECTION_HINT);
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+}
+
+/// A File id that is not a UUID is a Rejected Call that names the problem, not a failure of
+/// the Run.
+#[rstest]
+#[tokio::test]
+async fn thread_read_of_a_file_with_a_malformed_id_is_a_rejected_call(fixture: Fixture) {
+	// Act
+	let result = builtins()["thread_read"]
+		.invoke(
+			&ToolContext {
+				operations: &fixture.operations,
+				run: &fixture.run,
+			},
+			json!({"kind":"file","id":"DOC-N3-814-39","area_id":Uuid::from_u128(9),"generation":1,"path":"a.png","expected_digest":"digest"}),
+			"key",
+		)
+		.await;
+	// Assert
+	let Err(Error::Invalid(message)) = result else {
+		panic!("expected a Rejected Call, got {result:?}");
+	};
+	assert!(message.starts_with("invalid arguments: "), "{message}");
+	assert!(message.ends_with(super::FILE_SELECTION_HINT), "{message}");
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+}
+
+/// A schema mismatch names the field and what the schema expects, never the value.
+#[rstest]
+#[case::null(json!({"kind":"file","id":null}), "invalid arguments: /id: expected string, got null")]
+#[case::missing(json!({"id":"secret-value"}), "invalid arguments: /: missing required property \"kind\"")]
+#[case::unexpected(json!({"kind":"thread","id":"x","extra":"secret-value"}), "invalid arguments: /: unexpected properties extra")]
+#[case::wrong_type(json!({"kind":"thread","id":"x","offset":"secret-value"}), "invalid arguments: /offset: expected integer, got string")]
+fn schema_mismatch_names_the_field_without_its_value(#[case] input: Value, #[case] expected: &str) {
+	// Act
+	let result = super::check_call_arguments(&builtins()["thread_read"].schema, &input);
+	// Assert
+	let Err(Error::Invalid(message)) = result else {
+		panic!("expected a Rejected Call, got {result:?}");
+	};
+	assert_eq!(message, expected);
+	assert!(!message.contains("secret-value"));
+}
+
+/// A schema that does not compile is left to the tool's own check.
+#[rstest]
+fn an_uncompilable_schema_does_not_reject_a_call() {
+	assert!(super::check_call_arguments(&json!({"type":"no-such-type"}), &json!({})).is_ok());
+}
+
 #[rstest]
 #[tokio::test]
 async fn thread_search_accepts_only_one_current_image_or_text_query(fixture: Fixture) {

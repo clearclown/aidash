@@ -264,7 +264,7 @@ async fn world(provider: Provider) -> World {
 	if semantic {
 		f.store.keyless.permit_origin_of(&endpoint).unwrap();
 		f.store.keyless.declare_hosted_origin_of(&endpoint).unwrap();
-		let embedding = json!({"provider":"openai","endpoint":format!("{endpoint}/v1"),"model":"home-vector","model_version":"1","dimensions":3});
+		let embedding = json!({"provider":"openai_compatible","endpoint":format!("{endpoint}/v1"),"model":"home-vector","model_version":"1","dimensions":3});
 		let (status, body) = request(&app, &token, "POST", "/api/registry", json!({"id":"home-embedding","version":"1.0.0","kind":"embedding","name":{"en":"Home embedding"},"description":{"en":"Deterministic semantic fixture"},"config":embedding})).await;
 		assert_eq!(status, 200, "{body}");
 		let (status, body) = request(&app, &token, "POST", "/api/authorization/acme/catalog", json!({"node":NodeName::derived("acme"),"entry":{"id":"home-embedding","version":"1.0.0"},"expected_revision":0,"enabled":true})).await;

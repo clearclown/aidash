@@ -1,6 +1,7 @@
 //! Native obligation mutations retain triggers, publication epochs and lease fences.
 use super::Result;
 use crate::{Error, apps::execution::activation::models::RunActivations, store::Store};
+use aidash_application::ports::activation::StreamPosition;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{Run, activation::Obligation};
 use reinhardt::core::exception::Error as FrameworkError;
@@ -174,31 +175,118 @@ pub(super) async fn reconcile(store: &Store) -> Result<u64> {
 	.rows_affected)
 }
 
-pub(super) async fn publish_batch(store: &Store, token: Uuid) -> Result<Vec<Obligation>> {
-	let due = |state: Option<&str>| {
-		let mut query = Query::select();
+/// Due rows that are neither claimed nor held by another publisher.
+fn due_rows(state: Option<&str>) -> reinhardt::query::SelectStatement {
+	let mut query = Query::select();
+	query
+		.column(a("generation"))
+		.from(a("run_activations"))
+		.and_where(Expr::col("state").ne(Expr::value("settled")))
+		.and_where(Expr::col("due_at").lte(Expr::current_timestamp()))
+		.cond_where(
+			Condition::any()
+				.add(Expr::col("publish_until").is_null())
+				.add(Expr::col("publish_until").lte(Expr::current_timestamp())),
+		)
+		.lock(LockType::Update)
+		.lock_behavior(LockBehavior::SkipLocked);
+	if let Some(state) = state {
+		query.and_where(Expr::col("state").eq(Expr::value(state)));
+	} else {
+		query.and_where(Expr::col("state").is_in(["pending", "deferred"]));
+	}
+	query.to_owned()
+}
+
+/// Rows settled per publication tick. It bounds how many obligation locks one
+/// settlement transaction holds while workers lock obligations to claim them; at a
+/// 250 ms tick it still settles 1,024 rows a second.
+const SETTLE_BATCH: u64 = 256;
+
+/// The Run of the outer `run_activations` row, as `r`.
+fn row_run() -> reinhardt::query::SelectStatement {
+	Query::select()
+		.expr(Expr::value(1_i64))
+		.from_as(a("task_executions"), a("r"))
+		.and_where(Expr::col((a("r"), a("id"))).equals((a("run_activations"), a("run_id"))))
+		.to_owned()
+}
+
+/// Settles due rows the way `claim()` would settle their message, without
+/// publishing one: the Run is gone, has ended, or a later row carries a newer
+/// transition. `task_executions` is read, never locked, so the Run-then-obligation
+/// lock order of `claim()` cannot deadlock with this statement (#1203).
+async fn settle_due(store: &Store) -> Result<()> {
+	let terminal = {
+		let mut query = row_run();
+		query.and_where(Expr::col((a("r"), a("phase"))).is_in([
+			"COMPLETED",
+			"FAILED",
+			"CANCELLED",
+		]));
 		query
-			.column(a("generation"))
-			.from(a("run_activations"))
-			.and_where(Expr::col("state").ne(Expr::value("settled")))
-			.and_where(Expr::col("due_at").lte(Expr::current_timestamp()))
-			.cond_where(
-				Condition::any()
-					.add(Expr::col("publish_until").is_null())
-					.add(Expr::col("publish_until").lte(Expr::current_timestamp())),
-			)
-			.order_by(a("due_at"), Order::Asc)
-			.order_by(a("generation"), Order::Asc)
-			.limit(64)
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked);
-		if let Some(state) = state {
-			query.and_where(Expr::col("state").eq(Expr::value(state)));
-		} else {
-			query.and_where(Expr::col("state").is_in(["pending", "deferred"]));
-		}
-		query.to_owned()
 	};
+	let later = Query::select()
+		.expr(Expr::value(1_i64))
+		.from_as(a("run_activations"), a("n"))
+		.and_where(Expr::col((a("n"), a("run_id"))).equals((a("run_activations"), a("run_id"))))
+		.and_where(
+			Expr::col((a("n"), a("generation")))
+				.gt(Expr::col((a("run_activations"), a("generation")))),
+		)
+		.and_where(Expr::col((a("n"), a("run_revision"))).gte(Expr::col((a("r"), a("revision")))))
+		.to_owned();
+	let superseded = {
+		let mut query = row_run();
+		query
+			.and_where(
+				Expr::col((a("r"), a("revision")))
+					.gt(Expr::col((a("run_activations"), a("run_revision")))),
+			)
+			.and_where(Expr::exists(later));
+		query
+	};
+	let disposition = Expr::case()
+		.when(Expr::exists(row_run()).not(), Expr::value("run_removed"))
+		.when(Expr::exists(terminal.clone()), Expr::value("terminal"))
+		.else_result(Expr::value("newer_transition"));
+	// Only rows that need settling are locked, a batch per publication tick, so the
+	// pass never holds a backlog-sized lock set against workers' obligation locks.
+	let mut candidates = due_rows(None);
+	candidates
+		.cond_where(
+			Condition::any()
+				.add(Expr::exists(row_run()).not())
+				.add(Expr::exists(terminal.clone()))
+				.add(Expr::exists(superseded)),
+		)
+		.order_by(a("generation"), Order::Asc)
+		.limit(SETTLE_BATCH);
+	let (sql, values) = Query::update()
+		.table(a("run_activations"))
+		.value(a("state"), "settled")
+		.value(a("due_at"), None::<chrono::DateTime<chrono::Utc>>)
+		.value_expr(a("disposition"), disposition)
+		.and_where(Expr::col("generation").in_subquery(candidates))
+		.build(PostgresQueryBuilder);
+	let mut tx = claim(store).await?;
+	let settled = tx
+		.execute(&sql, convert_values(values))
+		.await?
+		.rows_affected;
+	tx.commit().await?;
+	if settled > 0 {
+		metrics::counter!("aidash_activation_settled_before_publish_total").increment(settled);
+	}
+	Ok(())
+}
+
+pub(super) async fn publish_batch(
+	store: &Store,
+	token: Uuid,
+	position: Option<StreamPosition>,
+) -> Result<Vec<Obligation>> {
+	let no_time = || Expr::value(None::<chrono::DateTime<chrono::Utc>>);
 	// Correlated owner checks preserve heartbeat postponement and supersession.
 	let owner = Query::select()
 		.expr(Expr::value(1_i64))
@@ -232,6 +320,8 @@ pub(super) async fn publish_batch(store: &Store, token: Uuid) -> Result<Vec<Obli
 			Expr::col((a("r"), a("lease_owner"))).equals((a("run_activations"), a("lease_token"))),
 		)
 		.to_owned();
+	let mut claimed = due_rows(Some("claimed"));
+	claimed.limit(64);
 	let (sql, values) = Query::update()
 		.table(a("run_activations"))
 		.value_expr(a("state"), state)
@@ -240,11 +330,10 @@ pub(super) async fn publish_batch(store: &Store, token: Uuid) -> Result<Vec<Obli
 			a("publication_epoch"),
 			Expr::col("publication_epoch").add(Expr::value(1_i64)),
 		)
-		.value_expr(
-			a("published_at"),
-			Expr::value(None::<chrono::DateTime<chrono::Utc>>),
-		)
-		.and_where(Expr::col("generation").in_subquery(due(Some("claimed"))))
+		.value_expr(a("published_at"), no_time())
+		.value(a("published_seq"), None::<i64>)
+		.value_expr(a("published_stream"), no_time())
+		.and_where(Expr::col("generation").in_subquery(claimed))
 		.build(PostgresQueryBuilder);
 	{
 		let mut tx = claim(store).await?;
@@ -252,9 +341,62 @@ pub(super) async fn publish_batch(store: &Store, token: Uuid) -> Result<Vec<Obli
 		tx.commit().await?;
 		result
 	};
+	settle_due(store).await?;
+	// A due row gets a message only while it has none in the stream: it was never
+	// published in its current epoch, or the stream no longer holds its message.
+	let mut needs_message = Condition::any().add(
+		Condition::all()
+			.add(Expr::col("due_at").lte(Expr::current_timestamp()))
+			.add(Expr::col("published_at").is_null()),
+	);
+	if let Some(position) = position {
+		let first = i64::try_from(position.first_sequence).unwrap_or(i64::MAX);
+		let created = crate::database::postgres_timestamp(position.created);
+		// A message is gone when it went to an older stream than the one this
+		// publisher sees, or to the same stream below its first sequence. A message
+		// recorded against a newer stream than this publisher's possibly stale view
+		// is left alone, so publishers with different views never replace each
+		// other's messages back and forth. This assumes a recreated stream reports a
+		// later creation time; if broker clock skew breaks that, the row is left to
+		// database recovery rather than republished.
+		needs_message = needs_message.add(
+			Condition::all()
+				.add(Expr::col("state").eq(Expr::value("pending")))
+				.add(Expr::col("published_at").is_not_null())
+				.add(
+					Condition::any()
+						.add(Expr::col("published_seq").is_null())
+						.add(Expr::col("published_stream").is_null())
+						.add(Expr::col("published_stream").lt(Expr::value(created)))
+						.add(
+							Condition::all()
+								.add(Expr::col("published_stream").eq(Expr::value(created)))
+								.add(Expr::col("published_seq").lt(Expr::value(first))),
+						),
+				),
+		);
+	}
+	let candidates = Query::select()
+		.column(a("generation"))
+		.from(a("run_activations"))
+		.and_where(Expr::col("state").is_in(["pending", "deferred"]))
+		.cond_where(
+			Condition::any()
+				.add(Expr::col("publish_until").is_null())
+				.add(Expr::col("publish_until").lte(Expr::current_timestamp())),
+		)
+		.cond_where(needs_message)
+		.order_by(a("due_at"), Order::Asc)
+		.order_by(a("generation"), Order::Asc)
+		.limit(64)
+		.lock(LockType::Update)
+		.lock_behavior(LockBehavior::SkipLocked)
+		.to_owned();
 	let (sql, values) = Query::update()
 		.table(a("run_activations"))
 		.value(a("state"), "pending")
+		// A new epoch gives a replacement message a new `Nats-Msg-Id`; an unconfirmed
+		// publish keeps its epoch so that a retry is deduplicated.
 		.value_expr(
 			a("publication_epoch"),
 			Expr::col("publication_epoch").add(
@@ -263,13 +405,12 @@ pub(super) async fn publish_batch(store: &Store, token: Uuid) -> Result<Vec<Obli
 					.else_result(Expr::value(1_i64)),
 			),
 		)
-		.value_expr(
-			a("published_at"),
-			Expr::value(None::<chrono::DateTime<chrono::Utc>>),
-		)
+		.value_expr(a("published_at"), no_time())
+		.value(a("published_seq"), None::<i64>)
+		.value_expr(a("published_stream"), no_time())
 		.value(a("publish_token"), token)
 		.value_expr(a("publish_until"), crate::database::lease_deadline(5))
-		.and_where(Expr::col("generation").in_subquery(due(None)))
+		.and_where(Expr::col("generation").in_subquery(candidates))
 		.returning_all()
 		.build(PostgresQueryBuilder);
 	{
@@ -283,11 +424,26 @@ pub(super) async fn publish_batch(store: &Store, token: Uuid) -> Result<Vec<Obli
 	.collect()
 }
 
-pub(super) async fn published(store: &Store, row: &Obligation, token: Uuid) -> Result<()> {
+/// Records the row's live message. The row stays out of publication until it is
+/// claimed, deferred, or its message is gone from the stream (#1203).
+pub(super) async fn published(
+	store: &Store,
+	row: &Obligation,
+	token: Uuid,
+	sequence: u64,
+	stream: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<()> {
 	let (sql, values) = Query::update()
 		.table(a("run_activations"))
 		.value_expr(a("published_at"), Expr::current_timestamp())
-		.value_expr(a("due_at"), crate::database::lease_deadline(5))
+		.value(
+			a("published_seq"),
+			i64::try_from(sequence).unwrap_or(i64::MAX),
+		)
+		.value(
+			a("published_stream"),
+			stream.map(crate::database::postgres_timestamp),
+		)
 		.value_expr(
 			a("publish_until"),
 			Expr::value(None::<chrono::DateTime<chrono::Utc>>),
