@@ -21,6 +21,22 @@ use uuid::Uuid;
 /// authorization, including source constraints; this check only admits the
 /// reference itself.
 async fn authorize(scope: &mut dyn RetentionScope, area: &Area) -> Result<()> {
+	// A Working Area of Runs executing here for another Home has no Thread on
+	// this Node; the peer's mapped subject owns it, as for its reads (ADR 0095).
+	if area.is_remote_home() {
+		if area.tenant != scope.tenant() || !scope.subjects().contains(&area.owner) {
+			return Err(Error::NotFound("working area unavailable".into()));
+		}
+		let resource = scope.resource(
+			"working_area",
+			area.id,
+			json!({"owner":area.owner,"agent_id":area.agent_id,"thread_id":area.thread_id}),
+		);
+		return scope
+			.require(&resource, "file.read")
+			.await
+			.map_err(|_| Error::NotFound("working area unavailable".into()));
+	}
 	let thread = scope.thread(area.thread_id).await?;
 	scope.set_context(thread.attributes.clone());
 	if area.tenant != scope.tenant() || area.owner != scope.principal() {

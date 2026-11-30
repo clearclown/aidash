@@ -28,6 +28,8 @@ pub struct RetentionLimits {
 pub trait RetentionScope: Send {
 	fn tenant(&self) -> &str;
 	fn principal(&self) -> &str;
+	/// Every subject the caller acts as, such as a peer's mapped subject.
+	fn subjects(&self) -> &[String];
 	fn limits(&self) -> Result<RetentionLimits>;
 	fn set_context(&mut self, context: Value);
 	fn resource(&self, kind: &str, id: Uuid, attributes: Value) -> Resource;

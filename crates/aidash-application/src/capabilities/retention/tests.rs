@@ -72,6 +72,9 @@ impl RetentionScope for Fake {
 	fn principal(&self) -> &str {
 		"alice"
 	}
+	fn subjects(&self) -> &[String] {
+		&[]
+	}
 	fn limits(&self) -> Result<RetentionLimits> {
 		Ok(RetentionLimits {
 			working_bytes: self.working_bytes,

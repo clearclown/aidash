@@ -109,6 +109,9 @@ impl RetentionScope for Scope<'_> {
 	fn principal(&self) -> &str {
 		&self.access.identity.subject
 	}
+	fn subjects(&self) -> &[String] {
+		&self.access.subjects
+	}
 	fn limits(&self) -> Result<RetentionLimits> {
 		let profile = &self.store.ok_or_else(missing)?.capabilities.0;
 		Ok(RetentionLimits {
