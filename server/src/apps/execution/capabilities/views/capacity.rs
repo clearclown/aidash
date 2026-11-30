@@ -2,7 +2,8 @@
 //! Space ceiling, for the Deployment and per Tenant (#1168 decisions 1–4).
 use crate::{
 	apps::execution::{
-		capabilities::serializers::capacity::CapacityLimitsInput, repositories::capacity_limits,
+		capabilities::serializers::capacity::{CapacityLimitsInput, CapacityLimitsRemoved},
+		repositories::capacity_limits,
 	},
 	authorization::identity::Actor,
 	capabilities::endpoints::CapabilitiesManagement,
@@ -60,6 +61,6 @@ pub async fn remove_tenant(
 	crate::http::json(
 		capacity_limits::remove(&service.runtime.store, &actor, &tenant)
 			.await
-			.map(|()| serde_json::json!({"removed": true})),
+			.map(|()| CapacityLimitsRemoved { removed: true }),
 	)
 }

@@ -38,3 +38,10 @@ pub struct CapacityLimitsList {
 	/// Space ceiling.
 	pub file_scratch_capacity_bytes: Option<u64>,
 }
+
+/// `DELETE /api/capacity-limits/tenants/{tenant}`: the Tenant follows the
+/// Deployment's limits again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CapacityLimitsRemoved {
+	pub removed: bool,
+}

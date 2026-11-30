@@ -45505,6 +45505,25 @@
     "name": "capacity-limits-tenant-remove",
     "path": "/api/capacity-limits/tenants/{tenant}",
     "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "CapacityLimitsRemoved": {
+            "description": "`DELETE /api/capacity-limits/tenants/{tenant}`: the Tenant follows the\nDeployment's limits again.",
+            "properties": {
+              "removed": {
+                "type": "boolean"
+              }
+            },
+            "required": ["removed"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/CapacityLimitsRemoved"
+        }
+      }
+    },
     "source": "server/src/apps/execution/capabilities/views/capacity.rs",
     "uuid_parameters": []
   },
