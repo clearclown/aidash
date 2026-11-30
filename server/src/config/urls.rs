@@ -37,8 +37,9 @@ const GROUPS: &[Group] = &[
 	(EVERY_OFFERING, knowledge::urls::url_patterns),
 	(EVERY_OFFERING, federation::transactions::urls::url_patterns),
 	(EVERY_OFFERING, registry::workbench::urls::url_patterns),
-	(EVERY_OFFERING, execution::urls::url_patterns),
 	(EVERY_OFFERING, uploads::urls::url_patterns),
+	// Last: it holds the dashboard's catch-all GET and HEAD routes.
+	(EVERY_OFFERING, execution::urls::url_patterns),
 ];
 
 /// The routes this process serves for its Deployment's Offering.
