@@ -190,11 +190,7 @@ async fn process(store: &Store, pending: &Pending) -> Result<()> {
 		}
 	}
 	tx.commit().await?;
-	let mut extracted = Vec::with_capacity(missing.len());
-	for entry in missing {
-		let bodies = extract(store, tenant, &entry.file, &embedding).await?;
-		extracted.push((entry, bodies));
-	}
+	let extracted = extract_all(store, tenant, missing, &embedding).await?;
 	let Some(mut tx) = lock_request(store, pending).await? else {
 		return Ok(());
 	};
@@ -382,12 +378,7 @@ async fn rebuild_generation(store: &Store, tenant: &str, reference: &EmbeddingRe
 	let missing =
 		db::rows::<db::Entry>(tx.as_mut(), &entries_for_pending(tenant, &key, 16)).await?;
 	tx.commit().await?;
-	// Documents are extracted on the Runner with no transaction open (#1168).
-	let mut extracted = Vec::with_capacity(missing.len());
-	for entry in missing {
-		let bodies = extract(store, tenant, &entry.file, &embedding).await?;
-		extracted.push((entry, bodies));
-	}
+	let extracted = extract_all(store, tenant, missing, &embedding).await?;
 	let Some(mut tx) = lock_pending(store, tenant, reference).await? else {
 		return Ok(());
 	};
@@ -501,6 +492,30 @@ fn supported(media: &str, file: &str) -> bool {
 		)
 }
 
+/// The passages of each entry, extracted with no transaction open (#1168). A
+/// batch with documents first checks that an admitted Runner can take them;
+/// if not, the batch fails and is retried, so nothing is recorded as indexed
+/// without its text.
+async fn extract_all(
+	store: &Store,
+	tenant: &str,
+	missing: Vec<db::Entry>,
+	embedding: &EmbeddingConfig,
+) -> Result<Vec<(db::Entry, Vec<Content>)>> {
+	if missing
+		.iter()
+		.any(|entry| document(&entry.file.media_type, &entry.file.path))
+	{
+		crate::apps::execution::capabilities::services::extraction::ready(store).await?;
+	}
+	let mut extracted = Vec::with_capacity(missing.len());
+	for entry in missing {
+		let bodies = extract(store, tenant, &entry.file, embedding).await?;
+		extracted.push((entry, bodies));
+	}
+	Ok(extracted)
+}
+
 /// Whether the Runner extractor reads this file (#1168 decision 7): PDF and
 /// Office documents, which the server never parses itself.
 fn document(media: &str, file: &str) -> bool {
@@ -527,13 +542,13 @@ async fn extract(
 		match extraction::extract_text(store, tenant, &mut source, Some(MAX_EXTRACT_BYTES)).await {
 			Ok((_, text)) => text,
 			// A document the extractor cannot read, whose text passes the
-			// memory bound, or that no admitted Runner can extract gets no
+			// memory bound, or that does not fit the Runner's sandbox gets no
 			// passages, like an unsupported type; it stays readable as a file.
-			Err(Error::Conflict(reason) | Error::Invalid(reason))
+			// A Runner that is down was refused before the batch began.
+			Err(Error::Conflict(reason) | Error::Invalid(reason) | Error::External(reason))
 				if reason == "EXTRACTION_FAILED"
-					|| reason == "CAPABILITIES_DISABLED"
-					|| reason.starts_with("RUNTIME_UNAVAILABLE")
-					|| reason.starts_with("OUTPUT_OVER_MEMORY_BOUND") =>
+					|| reason.starts_with("OUTPUT_OVER_MEMORY_BOUND")
+					|| reason.contains("working quota") =>
 			{
 				tracing::warn!(digest = %file.digest, %reason, "Drive document is not indexed");
 				return Ok(vec![]);

@@ -445,6 +445,7 @@ pub async fn bound_files(
 /// authority, and the stored object its text is written to in parts.
 struct ExtractionTarget<'a> {
 	scope: &'a mut dyn ReferenceScope,
+	size: u64,
 	stored: Option<(Uuid, String)>,
 }
 
@@ -454,6 +455,7 @@ impl extraction::OutputTransfer for ExtractionTarget<'_> {
 		self.scope.request(method, path, body).await
 	}
 	async fn begin(&mut self, size: u64) -> Result<()> {
+		self.size = size;
 		self.scope.begin_object("reference_extraction", size).await
 	}
 	async fn write(&mut self, bytes: &[u8]) -> Result<()> {
@@ -592,6 +594,7 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 				}
 				let mut target = ExtractionTarget {
 					scope: &mut *scope,
+					size: 0,
 					stored: None,
 				};
 				let Some(extracted) =
@@ -600,11 +603,12 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 					finish_extraction(&mut record, "extraction_failed", &digest);
 					return scope.update(&mut record).await;
 				};
+				let size = target.size;
 				if let Some((file_id, stored)) = target.stored.take() {
 					record.data["extraction"] = json!(FileEntry {
 						file_id,
 						path: "extracted.txt".into(),
-						size: extracted.summary.bytes,
+						size,
 						digest: stored,
 						media_type: "text/plain; charset=utf-8".into(),
 						scope: FileScope::References,
@@ -694,5 +698,7 @@ pub async fn sweep(repository: &dyn ReferenceRepository, cursor: &mut Cursor) ->
 }
 use sha2::Digest as _;
 
+#[cfg(test)]
+mod extraction_tests;
 #[cfg(test)]
 mod tests;

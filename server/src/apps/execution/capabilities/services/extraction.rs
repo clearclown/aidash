@@ -80,6 +80,13 @@ async fn runner(store: &Store) -> Result<(aidash_integrations::runner::RunnerHtt
 	Ok((crate::bootstrap::operation_runner(store)?, maximum_seconds))
 }
 
+/// Whether an admitted Runner can take extraction now. Callers check this once
+/// before a batch, so a Runner that is down defers the batch instead of
+/// leaving its documents unindexed.
+pub(crate) async fn ready(store: &Store) -> Result<()> {
+	runner(store).await.map(|_| ())
+}
+
 /// Extract a document on the Runner and return its summary and its text. The
 /// text of a book is a few megabytes, far less than the PDF; the document
 /// itself is staged in parts and never held whole (#1168 decisions 6, 7).
