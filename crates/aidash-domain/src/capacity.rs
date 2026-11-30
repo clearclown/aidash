@@ -8,9 +8,13 @@ use serde::{Deserialize, Serialize};
 /// How long one file search slice runs by default before it returns what it
 /// found so far with a cursor (#1168 decision 10).
 pub const DEFAULT_SEARCH_SECONDS: u64 = 5;
-/// The longest slice a Deployment may set: the Runner's file helper stops any
-/// one file call after 30 s, so a slice ends well inside it and still has
-/// time to finish the line it is reading and answer.
+/// The longest slice a Deployment may set. It protects the Runner's file
+/// call: the file helper is stopped after 30 s (`FILE_OPERATION_SECONDS` in
+/// `runner/files_v2.py`) and its `kubectl exec` after 45 s, and a slice that
+/// ran into either would be refused instead of answering. A slice checks the
+/// clock between lines and files, so it ends within the line being read;
+/// 20 s leaves 10 s of the helper's budget for that line, the walk to it and
+/// the answer. A longer slice needs a longer helper budget, not a setting.
 pub const MAX_SEARCH_SECONDS: u64 = 20;
 /// How full the Local object store's own volume may become by default before
 /// a write is refused with `object_storage_full` (#1168 decision 3).

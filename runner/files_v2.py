@@ -737,6 +737,7 @@ class FileService:
 
 # Read-only operations end well before the Runner's 45 s transport limit, which
 # holds the Scratch Space's lock while it waits.
+# A search slice ends inside this budget: MAX_SEARCH_SECONDS (20 s) in aidash-domain capacity.rs.
 FILE_OPERATION_SECONDS = 30
 
 
