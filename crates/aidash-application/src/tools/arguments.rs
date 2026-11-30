@@ -7,10 +7,11 @@
 //! a short scalar the model itself sent.
 use crate::{Error, Result};
 use jsonschema::{
-	ValidationError,
+	Keyword, ValidationError,
 	error::{TypeKind, ValidationErrorKind as Kind},
+	paths::{LazyLocation, Location},
 };
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
 /// Check a call against the schema the model was shown, before any other check reads its
@@ -41,9 +42,70 @@ pub(crate) fn parse<T: DeserializeOwned>(value: Value) -> Result<T> {
 		.map_err(|error| Error::Invalid(format!("invalid arguments: {error}")))
 }
 
+/// Diagnose typed memory inputs the JSON Schema accepted. Schemars emits Rust
+/// formats as annotations, so ordinary schema validation accepts values such
+/// as 1.0 for an i64. Serde errors inside tagged changes can omit the field.
+pub(super) fn parse_memory_arguments<T: DeserializeOwned>(
+	schema: &Value,
+	input: &Value,
+) -> Result<T> {
+	T::deserialize(input).map_err(|error| {
+		let validator = jsonschema::options()
+			.with_keyword("format", |_, format, path| {
+				Ok(Box::new(MemoryArgumentFormat {
+					format: format.as_str().unwrap_or_default().to_owned(),
+					path,
+				}))
+			})
+			.build(schema);
+		let message = validator
+			.ok()
+			.and_then(|validator| validator.validate(input).err())
+			.map_or_else(
+				|| format!("invalid arguments: {error}"),
+				|error| argument_error(&error),
+			);
+		Error::Invalid(message)
+	})
+}
+
+struct MemoryArgumentFormat {
+	format: String,
+	path: Location,
+}
+
+impl Keyword for MemoryArgumentFormat {
+	fn validate<'a>(
+		&self,
+		instance: &'a Value,
+		location: &LazyLocation,
+	) -> std::result::Result<(), ValidationError<'a>> {
+		if self.is_valid(instance) {
+			return Ok(());
+		}
+		Err(ValidationError::custom(
+			self.path.clone(),
+			location.into(),
+			instance,
+			format!("expected a valid {}", self.format),
+		))
+	}
+
+	fn is_valid(&self, instance: &Value) -> bool {
+		match self.format.as_str() {
+			"int64" => i64::deserialize(instance).is_ok(),
+			"uint64" => u64::deserialize(instance).is_ok(),
+			"uint" => usize::deserialize(instance).is_ok(),
+			"uuid" => uuid::Uuid::deserialize(instance).is_ok(),
+			"date-time" => chrono::DateTime::<chrono::Utc>::deserialize(instance).is_ok(),
+			_ => true,
+		}
+	}
+}
+
 fn argument_error(error: &ValidationError<'_>) -> String {
-	let path = error.instance_path.to_string();
-	let path = if path.is_empty() { "/" } else { path.as_str() };
+	let path = error.instance_path.as_str();
+	let path = if path.is_empty() { "/" } else { path };
 	let problem = match &error.kind {
 		Kind::Type { kind } => {
 			let expected = match kind {
@@ -74,9 +136,76 @@ fn argument_error(error: &ValidationError<'_>) -> String {
 		Kind::ExclusiveMaximum { limit } => format!("expected less than {limit}"),
 		Kind::Pattern { pattern } => format!("expected a string matching {pattern}"),
 		Kind::Format { format } => format!("expected a valid {format}"),
+		Kind::Custom { message } => message.clone(),
+		Kind::AnyOf { context } | Kind::OneOfNotValid { context }
+			if let Some(detail) = union_error(error.instance_path.as_str(), context) =>
+		{
+			return detail;
+		}
 		_ => format!("does not match the schema at {}", error.schema_path),
 	};
 	format!("invalid arguments: {path}: {problem}")
+}
+
+fn union_error(path: &str, branches: &[Vec<ValidationError<'_>>]) -> Option<String> {
+	// A branch for a different type or tag cannot explain a field in the
+	// supplied variant. Nested type or tag errors belong to that variant.
+	let mut matching = branches.iter().filter(|errors| {
+		!errors.iter().any(|error| {
+			let field = error.instance_path.as_str();
+			match error.kind {
+				Kind::Type { .. } => field == path,
+				Kind::Constant { .. } => field
+					.strip_prefix(path)
+					.and_then(|suffix| suffix.strip_prefix('/'))
+					.is_some_and(|suffix| !suffix.contains('/')),
+				_ => false,
+			}
+		})
+	});
+	if let Some(errors) = matching.next()
+		&& matching.next().is_none()
+	{
+		return errors.first().map(argument_error);
+	}
+
+	// A missing tag is required by every variant. Report the shared field
+	// without choosing any of the competing variant-specific fields.
+	let first = branches.first()?;
+	for error in first {
+		let Kind::Required { property } = &error.kind else {
+			continue;
+		};
+		if branches.iter().skip(1).all(|branch| {
+			branch.iter().any(|other| {
+				other.instance_path == error.instance_path
+					&& matches!(&other.kind, Kind::Required { property: other } if other == property)
+			})
+		}) {
+			return Some(argument_error(error));
+		}
+	}
+
+	// When every variant refused the same tag, list its accepted values.
+	let (tag, _) = first.iter().find_map(|error| match &error.kind {
+		Kind::Constant { expected_value } => Some((&error.instance_path, expected_value)),
+		_ => None,
+	})?;
+	let allowed = branches
+		.iter()
+		.map(|branch| {
+			branch.iter().find_map(|error| match &error.kind {
+				Kind::Constant { expected_value } if &error.instance_path == tag => {
+					Some(expected_value.to_string())
+				}
+				_ => None,
+			})
+		})
+		.collect::<Option<Vec<_>>>()?;
+	Some(format!(
+		"invalid arguments: {tag}: expected one of {}",
+		allowed.join(", ")
+	))
 }
 
 fn json_type(value: &Value) -> &'static str {
