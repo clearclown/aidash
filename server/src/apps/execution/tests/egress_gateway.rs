@@ -28,9 +28,7 @@ use aidash_server::apps::identity::repositories::{
 use aidash_server::authorization::Authorization;
 use aidash_server::registry::EntityRef;
 use aidash_server::store::Store;
-use endpoint_fixtures::{
-	EndpointFixture, endpoint, replace_policy, subject_credential, tenant_root,
-};
+use endpoint_fixtures::{EndpointFixture, endpoint, subject_credential, tenant_root};
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -271,13 +269,18 @@ fn space_settings(daily_received_bytes: Option<u64>) -> ScratchSettings {
 async fn rig(f: EndpointFixture, settings: ScratchSettings) -> Rig {
 	let mut f = f;
 	tenant_root(&f.runtime, TENANT).await;
-	replace_policy(
-		&f.runtime.store,
+	Authorization {
+		pool: f.runtime.store.pool.clone(),
+	}
+	.replace(
 		TENANT,
-		json!({"tenant":TENANT,"subjects":{"alice":{"kind":"user"}},
-			"policies":[{"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}),
+		0,
+		serde_json::from_value(json!({"tenant":TENANT,"subjects":{"alice":{"kind":"user"}},
+			"policies":[{"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).unwrap(),
+		"deployment_administrator",
 	)
-	.await;
+	.await
+	.expect("the Tenant's initial policy is written");
 	// The operator lets this Tenant's Spaces name the test hosts.
 	f.runtime.config.scratch_policy.tenant_hosts.insert(
 		TENANT.to_owned(),
@@ -331,7 +334,8 @@ async fn rig(f: EndpointFixture, settings: ScratchSettings) -> Rig {
 				"id":SERVICE,"version":"1.0.0","kind":"external_service",
 				"name":{"en":"Maps"},"description":{"en":"Egress fixture service"},
 				"config":{"base_url":format!("https://{SERVICE_HOST}/v1/"),"methods":["GET","POST"],
-					"secret":SECRET_NAME,"authentication":{"type":"bearer"}}
+					"secret":SECRET_NAME,"authentication":{"type":"bearer"},
+					"limits":aidash_domain::egress::Limits::default()}
 			}))
 			.unwrap(),
 		)
@@ -885,32 +889,56 @@ async fn a_spent_daily_budget_stops_the_tunnel_and_refuses_what_follows(
 ) {
 	let rig = rig(endpoint.await, space_settings(Some(MIB as u64))).await;
 	let pki = pki();
-	let upstream = TlsUpstream::start(pki.server.clone()).await;
-	let gateway = rig
-		.gateway(
-			&[
-				(TLS_HOST, upstream.address),
-				(SERVICE_HOST, upstream.address),
-			],
-			&pki.ca,
-		)
-		.await;
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let address = listener.local_addr().unwrap();
+	let (continue_tx, continue_rx) = tokio::sync::oneshot::channel();
+	let upstream = tokio::spawn(async move {
+		let (mut socket, _) = listener.accept().await.unwrap();
+		// CONNECT is an opaque byte tunnel. Spend exactly the allowance before
+		// offering another batch, independent of TLS records and read boundaries.
+		socket.write_all(&vec![b'x'; MIB]).await.unwrap();
+		continue_rx.await.unwrap();
+		let _ = socket.write_all(&vec![b'x'; 2 * MIB]).await;
+	});
+	let gateway = rig.gateway(&[(TLS_HOST, address)], &pki.ca).await;
 	let client = rig.client(&gateway, &pki.ca);
-
-	let body = match client.get(format!("https://{TLS_HOST}/big")).send().await {
-		Ok(response) => response.bytes().await.map(|bytes| bytes.len()).ok(),
-		Err(_) => None,
-	};
+	let mut tunnel = tokio::net::TcpStream::connect(gateway.address)
+		.await
+		.unwrap();
+	tunnel
+		.write_all(connect(&format!("{TLS_HOST}:443"), Some(&rig.credential)).as_bytes())
+		.await
+		.unwrap();
+	let mut response = Vec::new();
+	while !response.ends_with(b"\r\n\r\n") {
+		response.push(tunnel.read_u8().await.unwrap());
+		assert!(response.len() < 8192, "the CONNECT response is bounded");
+	}
+	assert_eq!(status_of(&String::from_utf8(response).unwrap()), 200);
+	let mut body = vec![0; MIB];
+	tunnel.read_exact(&mut body).await.unwrap();
+	assert_eq!(body, vec![b'x'; MIB]);
+	continue_tx.send(()).unwrap();
+	let _ = tokio::time::timeout(Duration::from_secs(30), tunnel.read_to_end(&mut body))
+		.await
+		.expect("the exhausted tunnel closes");
 	assert!(
-		body.is_none_or(|length| length < 3 * MIB),
-		"the 3 MiB body crossed a 1 MiB budget: {body:?}"
+		body.len() < 3 * MIB,
+		"the 3 MiB body crossed a 1 MiB budget"
+	);
+	assert_eq!(
+		body.len(),
+		MIB,
+		"no bytes cross beyond the prepaid allowance"
 	);
 	let rows = rig.settled_connections(1).await;
 	assert_eq!(rows[0]["outcome"], "egress_budget_exhausted", "{rows:?}");
 	let received = rows[0]["received_bytes"].as_i64().unwrap();
-	// At most one batch past the limit crosses before the debit that reaches it.
+	// The debit is prepaid; the synchronized first batch spends it exactly.
 	assert!(received >= MIB as i64, "{rows:?}");
 	assert!(received <= (2 * MIB + 64 * 1024) as i64, "{rows:?}");
+	assert_eq!(received, MIB as i64, "{rows:?}");
+	assert_eq!(rows[0]["charged_received"], MIB, "{rows:?}");
 
 	let refused = raw(
 		&gateway,
@@ -945,7 +973,7 @@ async fn a_spent_daily_budget_stops_the_tunnel_and_refuses_what_follows(
 			.await
 			.unwrap();
 	assert_eq!(requests, 0);
-	assert_eq!(upstream.requests().len(), 1);
+	upstream.await.unwrap();
 }
 
 /// ADR 0112 and ADR 0136: an open tunnel rechecks its authority every 5 s and
