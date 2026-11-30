@@ -375,10 +375,13 @@ impl Template {
 	pub fn validate(&self, now: DateTime<Utc>) -> Result<()> {
 		// The same bounds as the Duty it becomes, with a placeholder Agent:
 		// the installing person picks the real one.
-		self.definition(EntityRef {
-			id: "template".into(),
-			version: "0.0.0".into(),
-		})
+		self.definition(
+			EntityRef {
+				id: "template".into(),
+				version: "0.0.0".into(),
+			},
+			None,
+		)
 		.validate(now)?;
 		let mut slots = BTreeSet::new();
 		for trigger in &self.triggers {
@@ -428,10 +431,11 @@ impl Template {
 
 	/// The definition of the Duty it becomes, staffed with `agent`: its
 	/// time trigger as given, the Requester's own default Approval Mode and
-	/// the default lateness and failure pause.
-	pub fn definition(&self, agent: EntityRef) -> Definition {
+	/// the default lateness and failure pause. `task_model` is the person's
+	/// pick for an Agent without its own model.
+	pub fn definition(&self, agent: EntityRef, task_model: Option<crate::TaskModel>) -> Definition {
 		Definition {
-			task_model: None,
+			task_model,
 			title: self.title.trim().to_owned(),
 			mission: self.mission.clone(),
 			procedure: self.procedure.clone(),

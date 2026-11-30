@@ -686,7 +686,7 @@ mod templates {
 		let mut scope = Fake::new("bob");
 		scope.threads.insert(thread);
 		// Act
-		let duty = install_template(&mut scope, thread, &template(), None, source("1.0.0"))
+		let duty = install_template(&mut scope, thread, &template(), None, None, source("1.0.0"))
 			.await
 			.unwrap();
 		// Assert: bob's Duty, with the suggested Agent and the time trigger.
@@ -714,6 +714,7 @@ mod templates {
 			thread,
 			&template(),
 			Some(chosen.clone()),
+			None,
 			source("1.0.0"),
 		)
 		.await
@@ -722,11 +723,13 @@ mod templates {
 		// A suggested Agent this Node never approved is refused, as any is.
 		let mut foreign = template();
 		foreign.agent.as_mut().unwrap().id = "unknown".into();
-		let refused = install_template(&mut scope, thread, &foreign, None, source("1.0.0")).await;
+		let refused =
+			install_template(&mut scope, thread, &foreign, None, None, source("1.0.0")).await;
 		assert!(matches!(refused, Err(Error::Forbidden)), "{refused:?}");
 		// No suggestion and no choice: the person must pick one.
 		foreign.agent = None;
-		let unstaffed = install_template(&mut scope, thread, &foreign, None, source("1.0.0")).await;
+		let unstaffed =
+			install_template(&mut scope, thread, &foreign, None, None, source("1.0.0")).await;
 		assert!(matches!(unstaffed, Err(Error::Invalid(_))), "{unstaffed:?}");
 	}
 
@@ -739,7 +742,8 @@ mod templates {
 			scope.threads.insert(thread);
 			scope.refused.insert(action);
 			let result =
-				install_template(&mut scope, thread, &template(), None, source("1.0.0")).await;
+				install_template(&mut scope, thread, &template(), None, None, source("1.0.0"))
+					.await;
 			assert!(matches!(result, Err(Error::Forbidden)), "{action}");
 			assert!(scope.duties.is_empty());
 		}
@@ -752,7 +756,7 @@ mod templates {
 		let thread = Uuid::new_v4();
 		let mut scope = Fake::new("bob");
 		scope.threads.insert(thread);
-		let duty = install_template(&mut scope, thread, &template(), None, source("1.0.0"))
+		let duty = install_template(&mut scope, thread, &template(), None, None, source("1.0.0"))
 			.await
 			.unwrap();
 		let renamed = update(
