@@ -86,8 +86,8 @@ async fn graph_custom(
 ) -> (u16, Value) {
 	let mut payload = json!({
 		"subject":subject,"scope_thread":null,"mode":"mesh",
-		"kinds":["thread","goal","task","agent","tool","model"],
-		"relations":["goal","contains","tool","model"],
+		"kinds":["thread","task","agent","tool","model"],
+		"relations":["contains","tool","model"],
 		"hours":0,"limit":80,"cursor":null,
 	});
 	payload
@@ -99,7 +99,7 @@ async fn graph_custom(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn scoped_graph_sends_only_authorized_projection_and_full_goal(
+async fn scoped_graph_sends_only_authorized_projection(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -134,7 +134,7 @@ async fn scoped_graph_sends_only_authorized_projection_and_full_goal(
 			"/api/federation/graph",
 			json!({
 				"node_id":source.address(),"scope_thread":null,"mode":"mesh",
-				"kinds":["thread","goal"],"relations":[],"hours":0,"limit":80,"cursor":null,
+				"kinds":["thread"],"relations":[],"hours":0,"limit":80,"cursor":null,
 			})
 		)
 		.await
@@ -190,9 +190,9 @@ async fn scoped_graph_sends_only_authorized_projection_and_full_goal(
 		json!({"kinds":["goal"],"relations":["goal"]}),
 	)
 	.await;
-	assert_eq!(status, 200, "{goals}");
-	// The goal kind is still accepted, but no Thread produces one any more.
-	assert!(goals["nodes"].as_array().unwrap().is_empty(), "{goals}");
+	// Goals are no longer a graph kind or relation.
+	assert_eq!(status, 400, "{goals}");
+	assert_eq!(goals["error"], "invalid graph bounds");
 	let (status, first) = graph(&app, &source, viewer, None, 2).await;
 	assert_eq!(status, 200, "{first}");
 	let cursor = first["next_cursor"]
@@ -654,7 +654,7 @@ async fn the_removed_administrator_token_and_grant_routes_admit_nothing(
 	let identity = Uuid::new_v4();
 	let payload = json!({
 		"subject":format!("oidc:{identity}"),"scope_thread":null,"mode":"mesh",
-		"kinds":["thread","goal"],"relations":[],"hours":0,"limit":80,"cursor":null,
+		"kinds":["thread"],"relations":[],"hours":0,"limit":80,"cursor":null,
 	});
 	let response = common::peering::post_as(
 		&app.client(),
@@ -701,7 +701,7 @@ async fn the_removed_administrator_token_and_grant_routes_admit_nothing(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn sparse_goal_pages_advance_and_activity_reaches_older_page_events(
+async fn sparse_thread_pages_advance_and_activity_reaches_older_page_events(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -891,7 +891,7 @@ async fn sparse_goal_pages_advance_and_activity_reaches_older_page_events(
 			.iter()
 			.any(|node| node["kind"] == "thread" && node["name"]["en"] == "Last")
 	);
-	let options = json!({"kinds":["thread","goal"],"relations":[],"limit":2});
+	let options = json!({"kinds":["thread"],"relations":[],"limit":2});
 	let (status, first) = graph_custom(&app, &source, viewer, options.clone()).await;
 	assert_eq!(status, 200, "{first}");
 	assert!(first["nodes"].as_array().unwrap().is_empty());
