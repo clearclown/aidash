@@ -24,6 +24,7 @@ pub(super) async fn add(c: &CoreFixture, token: &str, files: Vec<Value>) -> (u16
 	let mut outcomes = Vec::new();
 	let mut references = Vec::new();
 	let mut first = std::collections::BTreeMap::<String, String>::new();
+	let mut throttled = false;
 	for file in files {
 		let path = file["path"].as_str().unwrap().to_owned();
 		let bytes = STANDARD.decode(file["data"].as_str().unwrap()).unwrap();
@@ -45,6 +46,7 @@ pub(super) async fn add(c: &CoreFixture, token: &str, files: Vec<Value>) -> (u16
 			if response.status_code() != 429 {
 				break response;
 			}
+			throttled = true;
 			tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 		};
 		if created.status_code() != 201 {
@@ -72,23 +74,30 @@ pub(super) async fn add(c: &CoreFixture, token: &str, files: Vec<Value>) -> (u16
 				if response.status_code() != 429 {
 					break response;
 				}
+				throttled = true;
 				tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 			};
 			assert_eq!(sent.status_code(), 204);
 		}
 		let upload_id = location.strip_prefix("/api/uploads/").unwrap();
 		let (status, added) = loop {
-			let answer = request(
-				&c.app,
-				token,
-				"POST",
-				"/api/references",
-				json!({"upload_id": upload_id, "path": path}),
-			)
-			.await;
-			if answer.0 != 429 {
-				break answer;
+			// A refused rate answers in plain text, so read the status first.
+			let response = c
+				.app
+				.api_http
+				.request(http::Method::POST, "/api/references")
+				.header("Authorization", format!("Bearer {token}"))
+				.json(&json!({"upload_id": upload_id, "path": path}))
+				.send()
+				.await
+				.unwrap();
+			if response.status_code() != 429 {
+				break (
+					response.status_code(),
+					serde_json::from_slice::<Value>(response.body()).unwrap(),
+				);
 			}
+			throttled = true;
 			tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 		};
 		if matches!(status, 401 | 403) {
@@ -113,6 +122,10 @@ pub(super) async fn add(c: &CoreFixture, token: &str, files: Vec<Value>) -> (u16
 		first.insert(id, path.clone());
 		references.push(added["attachment"].clone());
 		outcomes.push(json!({"path":path,"reference":added["reference"],"reused":added["reused"],"duplicate_of":null,"error":null}));
+	}
+	if throttled {
+		// Leave the caller's next requests room in the per-person rate.
+		tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 	}
 	(200, json!({"files": outcomes, "references": references}))
 }

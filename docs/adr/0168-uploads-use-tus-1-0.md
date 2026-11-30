@@ -27,6 +27,6 @@ The web uses `tus-js-client`.
 
 - The base64 uploads/chunks/commit flows, `POST /api/references/batch` and the single-body Thread Attachment upload are removed. `capabilities::multipart` now holds the tus rules: metadata, offsets, contiguous parts and block-by-block assembly.
 - `BODY_LIMIT` (1 MiB) stays for every other route. Only `PATCH /api/uploads/{id}` gets 16 MiB.
-- No upload size is fixed. Tenant storage bounds an upload, part by part. The parts and the whole briefly count twice while the whole is assembled. The parts already passed the storage check, so assembly is not refused for that overlap.
+- No upload size is fixed. Tenant storage bounds an upload, part by part, and its whole: assembly must fit what the whole adds beyond the part blobs it frees, and one Tenant's assemblies run one at a time so two cannot count the same free bytes. The parts and the whole briefly count twice while the whole is assembled. The parts already passed the storage check, so assembly is not refused for that overlap.
 - `core_tus_uploads` and `core_tus_upload_parts` replace `drive_uploads` and `drive_upload_parts`. Blob collection keeps every blob that an upload or a part names.
 - A Thread Attachment image or audio file larger than one part (16 MiB) is attached without decoding it for its dimensions or duration. Decoding reads the file whole into API memory. A provider that cannot take the file says so when it is sent (#1168 decision 12).

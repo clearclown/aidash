@@ -14,6 +14,7 @@ use crate::{
 use aidash_application::capabilities::multipart::{self, TUS_EXTENSIONS, TUS_VERSION};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use reinhardt::core::endpoint::EndpointInfo;
 use reinhardt::http::{Handler, ViewResult};
 use reinhardt::{Path, Request, Response, StatusCode, delete, get, patch, post};
 use uuid::Uuid;
@@ -140,7 +141,8 @@ pub async fn create(
 	)
 }
 
-/// `HEAD` reaches this handler too, and is answered without a body.
+/// `HEAD` reaches this handler through [`status_head`], and is answered
+/// without a body.
 #[get("/api/uploads/{id}", name = "upload-status", auth = "protected")]
 pub async fn status(
 	#[inject] f: Federation,
@@ -160,6 +162,35 @@ pub async fn status(
 		}
 		.await,
 	)
+}
+
+/// `HEAD /api/uploads/{id}`, the request tus clients resume with. It is
+/// registered explicitly: the dashboard's catch-all HEAD route for bundle
+/// assets would otherwise answer it before HEAD falls back to GET.
+pub fn status_head() -> impl Handler + EndpointInfo {
+	Head(status())
+}
+
+/// Reuses the GET endpoint's extractors and dependencies for HEAD.
+struct Head<E>(E);
+
+impl<E: EndpointInfo> EndpointInfo for Head<E> {
+	fn path() -> &'static str {
+		E::path()
+	}
+	fn method() -> reinhardt::Method {
+		reinhardt::Method::HEAD
+	}
+	fn name() -> &'static str {
+		"upload-status-head"
+	}
+}
+
+#[async_trait]
+impl<E: Handler> Handler for Head<E> {
+	async fn handle(&self, request: Request) -> ViewResult<Response> {
+		self.0.handle(request).await
+	}
 }
 
 #[patch("/api/uploads/{id}", name = "upload-append", auth = "protected")]

@@ -788,6 +788,26 @@ impl Runtime {
 	fn object_path(&self, id: Uuid) -> PathBuf {
 		self.0.storage.join(id.simple().to_string())
 	}
+	/// Serializes the assemblies of one Tenant's uploads until the caller's
+	/// transaction ends, so each checks storage after the last one's whole is
+	/// charged and two cannot pass the check on the same free bytes.
+	pub(crate) async fn serialize_assembly(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		tenant: &str,
+	) -> Result<()> {
+		crate::database::native::query(
+			&Query::select()
+				.expr(SimpleExpr::CustomWithExpr(
+					"(pg_advisory_xact_lock(hashtextextended(?, 0)))".into(),
+					vec![Expr::value(format!("core-upload-assembly:{tenant}")).into()],
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **tx)
+		.await?;
+		Ok(())
+	}
 	/// Refuses with `STORAGE_QUOTA` when `additional` bytes would pass the
 	/// Tenant's retained storage (an assembled upload beyond its parts). The
 	/// check runs in its own short transaction, as a reservation does, so the

@@ -1,4 +1,4 @@
-//! Upload routes. `HEAD /api/uploads/{id}` is served by the GET endpoint.
+//! Upload routes. `HEAD /api/uploads/{id}` reuses the GET endpoint.
 use super::views;
 use crate::apps::identity::services::boundary::AccessBoundary;
 use reinhardt::UnifiedRouter;
@@ -12,6 +12,8 @@ pub fn url_patterns() -> UnifiedRouter {
 			.handler_for_method("/api/uploads", http::Method::OPTIONS, views::Discovery)
 			.with_route_middleware(AccessBoundary::public())
 			.endpoint(views::status)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(views::status_head)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(views::append)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())

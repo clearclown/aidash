@@ -62629,5 +62629,14 @@
     "query_parameters": [],
     "source": "server/src/apps/uploads/views.rs",
     "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "HEAD",
+    "name": "upload-status-head",
+    "path": "/api/uploads/{id}",
+    "query_parameters": [],
+    "source": null,
+    "uuid_parameters": ["id"]
   }
 ]

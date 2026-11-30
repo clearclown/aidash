@@ -281,6 +281,10 @@ pub(crate) async fn assemble(store: &Store, access: Access, id: Uuid) -> Result<
 			return Err(Error::Conflict("UPLOAD_INCOMPLETE".into()));
 		}
 		let tenant = access.identity.tenant.clone();
+		store
+			.capabilities
+			.serialize_assembly(access.tx.native_mut(), &tenant)
+			.await?;
 		let parts = db::parts(access.tx.as_mut(), &tenant, id).await?;
 		let blobs = store.capabilities.blob_store().await?;
 		// The parts already count against Tenant storage, and the whole
