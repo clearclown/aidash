@@ -422,7 +422,6 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 	async fn drive_file(
 		&mut self,
 		selection: &aidash_domain::media::DriveFileSelection,
-		remaining: u64,
 	) -> Result<(String, String, Vec<u8>)> {
 		if !self.run.is_local(self.store.deployment.as_str()) {
 			return Err(aidash_application::Error::Forbidden);
@@ -434,7 +433,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 			.lease
 			.as_mut()
 			.ok_or(aidash_application::Error::Forbidden)?;
-		crate::apps::drives::tools::model_file(self.store, access, selection, remaining)
+		crate::apps::drives::tools::model_file(self.store, access, selection)
 			.await
 			.map_err(Into::into)
 	}

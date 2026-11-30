@@ -133,11 +133,14 @@ async fn read(store: &Store, access: &mut Access, run: &Run, input: Value) -> Re
 			)
 		}
 		Representation::ModelInput => {
+			// No size of its own: a provider that refuses the image says so as
+			// provider_input_too_large (#1168 decision 12, ADR 0146).
 			if input.expected_digest.as_deref() != Some(entry.file.digest.as_str())
 				|| !entry.file.media_type.starts_with("image/")
-				|| entry.file.size > 8 * 1024 * 1024
 			{
-				return Err(Error::Invalid("model_input requires an image and its exact digest within the model input limit".into()));
+				return Err(Error::Invalid(
+					"model_input requires an image and its exact digest".into(),
+				));
 			}
 			Ok(
 				json!({"status": "completed", "metadata": entry.file, "selection": {
@@ -482,7 +485,6 @@ pub(crate) async fn model_file(
 	store: &Store,
 	access: &mut Access,
 	selection: &aidash_domain::media::DriveFileSelection,
-	remaining: u64,
 ) -> Result<(String, String, Vec<u8>)> {
 	if !db::source_visible(access, selection.drive_entry).await? {
 		return Err(Error::Forbidden);
@@ -496,13 +498,8 @@ pub(crate) async fn model_file(
 		.pop()
 		.ok_or_else(|| Error::NotFound("Drive file not found".into()))?
 		.file;
-	if file.digest != selection.expected_digest
-		|| !file.media_type.starts_with("image/")
-		|| file.size as u64 > remaining
-	{
-		return Err(Error::Conflict(
-			"Drive model image changed or exceeds the model input limit".into(),
-		));
+	if file.digest != selection.expected_digest || !file.media_type.starts_with("image/") {
+		return Err(Error::Conflict("Drive model image changed".into()));
 	}
 	let digest = file
 		.digest

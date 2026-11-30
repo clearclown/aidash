@@ -40,7 +40,6 @@ pub trait SelectedMediaScope: Send {
 	async fn drive_file(
 		&mut self,
 		_selection: &aidash_domain::media::DriveFileSelection,
-		_remaining: u64,
 	) -> Result<(String, String, Vec<u8>)> {
 		Err(crate::Error::Forbidden)
 	}

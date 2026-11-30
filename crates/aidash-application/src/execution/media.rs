@@ -353,7 +353,7 @@ pub async fn selected(
 				)
 			}
 			ModelMedia::DriveFile(selection) => {
-				let (path, media_type, bytes) = scope.drive_file(selection, u64::MAX).await?;
+				let (path, media_type, bytes) = scope.drive_file(selection).await?;
 				(format!("Selected Drive file: {path}"), media_type, bytes)
 			}
 			ModelMedia::PageImage(selection) => {
