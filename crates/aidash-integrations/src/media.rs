@@ -17,11 +17,17 @@ pub struct Measurements {
 	pub duration_ms: Option<i64>,
 }
 
+/// The longest audio the decoder reads, in milliseconds. It bounds the
+/// decoder's work within its 20 s deadline, and with it every WAV rendition:
+/// 16 kHz mono 16-bit PCM of ten minutes is at most [`MAX_WAV_BYTES`].
+pub const MAX_AUDIO_MILLIS: u64 = 600_000;
+/// The largest WAV rendition the decoder can produce, from [`MAX_AUDIO_MILLIS`].
+pub const MAX_WAV_BYTES: u64 = 44 + MAX_AUDIO_MILLIS * 32;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
 	Undecodable,
 	TooLarge,
-	RenditionTooLong,
 }
 
 pub fn validate(media_type: &str, bytes: &[u8]) -> Result<Measurements, Refusal> {
@@ -261,7 +267,7 @@ fn audio(
 		nanos = nanos
 			.checked_add(u128::from(count) * 1_000_000_000 / u128::from(sample_rate))
 			.ok_or(Refusal::TooLarge)?;
-		if nanos > 600_000_000_000 {
+		if nanos > u128::from(MAX_AUDIO_MILLIS) * 1_000_000 {
 			return Err(Refusal::TooLarge);
 		}
 		if render {
@@ -278,9 +284,7 @@ fn audio(
 				while phase >= u64::from(sample_rate) {
 					phase -= u64::from(sample_rate);
 					let sample = (mono.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
-					if pcm.len() + 2 + 44 > 8 * 1024 * 1024 {
-						return Err(Refusal::RenditionTooLong);
-					}
+					// The duration check above bounds this at MAX_WAV_BYTES.
 					pcm.extend_from_slice(&sample.to_le_bytes());
 				}
 			}
@@ -392,12 +396,14 @@ mod tests {
 	}
 
 	#[test]
-	fn rendition_refuses_audio_that_cannot_fit_in_an_inference() {
-		let fits = render_wav("audio/wav", &pcm_wav(262)).unwrap();
-		assert!(fits.len() <= 8 * 1024 * 1024);
+	fn a_rendition_is_bounded_by_the_longest_decodable_audio() {
+		// No byte cap of its own (#1168): ten minutes render, within MAX_WAV_BYTES.
+		let longest = render_wav("audio/wav", &pcm_wav(600)).unwrap();
+		assert!(longest.len() as u64 <= MAX_WAV_BYTES);
+		assert!(longest.len() > 8 * 1024 * 1024);
 		assert_eq!(
-			render_wav("audio/wav", &pcm_wav(263)),
-			Err(Refusal::RenditionTooLong)
+			render_wav("audio/wav", &pcm_wav(601)),
+			Err(Refusal::TooLarge)
 		);
 	}
 

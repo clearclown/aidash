@@ -185,7 +185,6 @@ impl MediaAttachments for ScopedMedia<'_> {
 			if let (Some(id), Some(digest), Some(size)) =
 				(row.wav_object_id, row.wav_sha256, row.wav_size_bytes)
 			{
-				check_wav_size(size)?;
 				return read_attachment_object(self.store, self.access, id, &digest, size).await;
 			}
 			// Decode before taking the attachment row lock. Concurrent requests can
@@ -235,7 +234,6 @@ impl MediaAttachments for ScopedMedia<'_> {
 				if let (Some(id), Some(digest), Some(size)) =
 					(row.wav_object_id, row.wav_sha256, row.wav_size_bytes)
 				{
-					check_wav_size(size)?;
 					return read_attachment_object(
 						self.store,
 						&mut cache_access,
@@ -281,14 +279,6 @@ impl AuthorizedMediaScope for ScopedMedia<'_> {
 			.map(|_| ())
 			.map_err(Into::into)
 	}
-}
-fn check_wav_size(size: i64) -> NativeResult<()> {
-	if size > 8 * 1024 * 1024 {
-		return Err(crate::Error::Invalid(
-			"audio is too long to convert to WAV within the inference byte limit".into(),
-		));
-	}
-	Ok(())
 }
 
 pub(crate) async fn read_attachment_object(

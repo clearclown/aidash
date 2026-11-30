@@ -691,68 +691,10 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 			.unwrap()
 			.is_empty()
 	);
-	// The route accepts WAV, but this MP3 would expand beyond the inference budget.
-	let long_audio = upload(
-		&app,
-		&token,
-		&thread,
-		"long.mp3",
-		"audio/mpeg",
-		include_bytes!("support/media/too-long-for-wav.mp3"),
-	)
-	.await;
-	let long_id: Uuid = long_audio["id"].as_str().unwrap().parse().unwrap();
-	let (status, refused) = common::post(
-		&app,
-		&token,
-		&path,
-		json!({"content":"", "idempotency_key":Uuid::new_v4(), "attachment_ids":[long_id]}),
-	)
-	.await;
-	assert_eq!(status, 400, "{refused}");
-	assert!(
-		refused["error"]
-			.as_str()
-			.unwrap()
-			.contains("too long to convert"),
-		"{refused}"
-	);
-	let (cached,): (Option<Uuid>,) =
-		sqlx::query_as("SELECT wav_object_id FROM channel_attachments WHERE id = $1")
-			.bind(long_id)
-			.fetch_one(f.store.pool.fixture_driver())
-			.await
-			.unwrap();
-	assert!(cached.is_none());
+	// Long audio and large attachments are not refused beforehand (#1168
+	// decision 12); the media unit tests cover that, and a provider that
+	// refuses the size says so itself. The large audio is used by later batches.
 	let large_audio = wav_bytes(512 * 1024);
-	let first_large = upload(
-		&app,
-		&token,
-		&thread,
-		"large-a.wav",
-		"audio/wav",
-		&large_audio,
-	)
-	.await;
-	let second_large = upload(
-		&app,
-		&token,
-		&thread,
-		"large-b.wav",
-		"audio/wav",
-		&large_audio,
-	)
-	.await;
-	let (status, rejected) = common::post(&app, &token, &path, json!({"content":"","idempotency_key":Uuid::new_v4(),"attachment_ids":[first_large["id"],second_large["id"]]}))
-	.await;
-	assert_eq!(status, 400, "{rejected}");
-	assert!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.is_empty()
-	);
 	let audio = upload(
 		&app,
 		&token,
