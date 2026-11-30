@@ -203,7 +203,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0115_suspension_resume_refusal"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
-	("knowledge", "0060_keyless_openai_compatible"),
+	("knowledge", "0060_engine_job_error_detail"),
+	("knowledge", "0061_keyless_openai_compatible"),
 	("federation", "0030_threads"),
 	("federation", "0031_transaction_parts"),
 	("federation", "0032_transaction_parts_state"),
@@ -284,7 +285,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0115_suspension_resume_refusal"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
-	("knowledge", "0060_keyless_openai_compatible"),
+	("knowledge", "0060_engine_job_error_detail"),
+	("knowledge", "0061_keyless_openai_compatible"),
 	("federation", "0030_threads"),
 	("federation", "0031_transaction_parts"),
 	("federation", "0032_transaction_parts_state"),
@@ -396,7 +398,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("federation"), ["0032_transaction_parts_state"]);
 	assert_eq!(head("registry"), ["0083_keyless_openai_compatible"]);
 	assert_eq!(head("execution"), ["0166_scope_connection_debits"]);
-	assert_eq!(head("knowledge"), ["0060_keyless_openai_compatible"]);
+	assert_eq!(head("knowledge"), ["0061_keyless_openai_compatible"]);
 	assert_eq!(head("workspaces"), ["0067_task_duty_start"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
@@ -796,7 +798,8 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("identity", "0115_suspension_resume_refusal"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
-			("knowledge", "0060_keyless_openai_compatible"),
+			("knowledge", "0060_engine_job_error_detail"),
+			("knowledge", "0061_keyless_openai_compatible"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -2561,7 +2564,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("identity", "0115_suspension_resume_refusal"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
-			("knowledge", "0060_keyless_openai_compatible"),
+			("knowledge", "0060_engine_job_error_detail"),
+			("knowledge", "0061_keyless_openai_compatible"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -5243,7 +5247,8 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0115_suspension_resume_refusal"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
-	("knowledge", "0060_keyless_openai_compatible"),
+	("knowledge", "0060_engine_job_error_detail"),
+	("knowledge", "0061_keyless_openai_compatible"),
 	("federation", "0030_threads"),
 	("federation", "0031_transaction_parts"),
 	("federation", "0032_transaction_parts_state"),
@@ -5844,7 +5849,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("identity", "0115_suspension_resume_refusal"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
-			("knowledge", "0060_keyless_openai_compatible"),
+			("knowledge", "0060_engine_job_error_detail"),
+			("knowledge", "0061_keyless_openai_compatible"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -5957,7 +5963,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("identity", "0115_suspension_resume_refusal"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
-			("knowledge", "0060_keyless_openai_compatible"),
+			("knowledge", "0060_engine_job_error_detail"),
+			("knowledge", "0061_keyless_openai_compatible"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -6078,7 +6085,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("identity", "0115_suspension_resume_refusal"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
-			("knowledge", "0060_keyless_openai_compatible"),
+			("knowledge", "0060_engine_job_error_detail"),
+			("knowledge", "0061_keyless_openai_compatible"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -7385,7 +7393,7 @@ async fn thread_source_scope_migration_admits_thread_and_reverses(
 }
 
 /// `registry/0083_keyless_openai_compatible` and
-/// `knowledge/0060_keyless_openai_compatible` (#1169): stored Keyless model and
+/// `knowledge/0061_keyless_openai_compatible` (#1169): stored Keyless model and
 /// embedding definitions, and pending requests, name `openai_compatible`; a
 /// Keyless model loses its explicit `cache_mode`; definitions with a grant keep
 /// their bytes; and the reverse restores `openrouter` (models) and `openai`
@@ -7400,7 +7408,7 @@ async fn keyless_definitions_move_to_openai_compatible_and_reverse(
 	fixture
 		.migrate_excluding(&[
 			("registry", "0083_keyless_openai_compatible"),
-			("knowledge", "0060_keyless_openai_compatible"),
+			("knowledge", "0061_keyless_openai_compatible"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -7513,7 +7521,7 @@ async fn keyless_definitions_move_to_openai_compatible_and_reverse(
 		.await
 		.unwrap();
 	let knowledge = source
-		.get_migration("knowledge", "0060_keyless_openai_compatible")
+		.get_migration("knowledge", "0061_keyless_openai_compatible")
 		.await
 		.unwrap();
 	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());

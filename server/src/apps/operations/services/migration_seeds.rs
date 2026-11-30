@@ -185,11 +185,11 @@ fn assets() -> [(&'static str, String); 41] {
 			crate::apps::registry::services::keyless_provider_backfill::backward(),
 		),
 		(
-			"knowledge/sql/forward/0060_keyless_openai_compatible.sql",
+			"knowledge/sql/forward/0061_keyless_openai_compatible.sql",
 			crate::apps::knowledge::services::keyless_embedding_backfill::forward(),
 		),
 		(
-			"knowledge/sql/backward/0060_keyless_openai_compatible.sql",
+			"knowledge/sql/backward/0061_keyless_openai_compatible.sql",
 			crate::apps::knowledge::services::keyless_embedding_backfill::backward(),
 		),
 	]

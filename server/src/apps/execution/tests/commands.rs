@@ -365,7 +365,7 @@ async fn migration_seed_command_detects_drift_and_regenerates_only_owned_assets(
 	]);
 	for (app, migration) in [
 		("registry", "0083_keyless_openai_compatible"),
-		("knowledge", "0060_keyless_openai_compatible"),
+		("knowledge", "0061_keyless_openai_compatible"),
 	] {
 		paths.extend(
 			["forward", "backward"]

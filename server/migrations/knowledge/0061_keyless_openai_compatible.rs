@@ -10,18 +10,18 @@
 // version accepted.
 use reinhardt::db::migrations::prelude::*;
 pub(super) fn migration() -> Migration {
-	Migration::new("0060_keyless_openai_compatible", "knowledge")
-		.add_dependency("knowledge", "0059_threads_state")
+	Migration::new("0061_keyless_openai_compatible", "knowledge")
+		.add_dependency("knowledge", "0060_engine_job_error_detail")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0060_keyless_provider_checks.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0060_keyless_provider_checks.sql").into()),
+			sql: include_str!("sql/forward/0061_keyless_provider_checks.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0061_keyless_provider_checks.sql").into()),
 		})
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0060_keyless_openai_compatible.sql").into(),
+			sql: include_str!("sql/forward/0061_keyless_openai_compatible.sql").into(),
 			reverse_sql: Some(
-				include_str!("sql/backward/0060_keyless_openai_compatible.sql").into(),
+				include_str!("sql/backward/0061_keyless_openai_compatible.sql").into(),
 			),
 		})
 }
