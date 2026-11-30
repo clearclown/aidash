@@ -213,6 +213,8 @@ fn a_provider_size_refusal_names_the_provider_model_and_message(
 }
 #[rstest::rstest]
 #[case::invalid(400, Some(json!({"error":{"message":"Invalid tool schema: secret detail"}})))]
+#[case::parameter(400, Some(json!({"error":{"message":"max_tokens is too large: secret detail"}})))]
+#[case::malformed(400, Some(json!({"error":{"message":"Invalid JSON payload received. Unknown name: secret detail"}})))]
 #[case::unreadable(400, None)]
 #[case::overflow_wording_on_other_status(401, Some(json!({"error":{"message":"maximum context length is 10 tokens"}})))]
 fn unrelated_rejections_stay_provider_rejected_without_the_body(

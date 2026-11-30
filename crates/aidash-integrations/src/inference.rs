@@ -814,12 +814,17 @@ fn stream_rejection(status: u16, body: Option<&Value>, byok: bool) -> Error {
 /// a `413`, or a `400` whose message says so. Aidash checks no size
 /// beforehand, so this is how a size limit reaches the Run (#1168 decision 12).
 fn input_too_large(status: u16, body: Option<&Value>) -> Option<String> {
-	const PATTERNS: [&str; 6] = [
-		"too large",
+	// Phrases about the size of the input itself, never about a parameter
+	// such as `max_tokens` or a malformed payload.
+	const PATTERNS: [&str; 9] = [
+		"file too large",
+		"image too large",
+		"request too large",
+		"payload too large",
+		"entity too large",
 		"file size",
 		"image size",
-		"payload",
-		"exceeds the maximum",
+		"request size",
 		"maximum allowed size",
 	];
 	let message = ["/error/message", "/error/metadata/raw", "/detail"]
