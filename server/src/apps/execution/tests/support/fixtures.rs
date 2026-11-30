@@ -748,7 +748,12 @@ fn json_response(method: &str, path: &str, status: u16, body: &[u8]) -> (u16, Va
 	} else {
 		(
 			status,
-			serde_json::from_slice(body).expect("JSON endpoint response"),
+			serde_json::from_slice(body).unwrap_or_else(|error| {
+				panic!(
+					"JSON endpoint response for {method} {path} ({status}): {error}: {}",
+					String::from_utf8_lossy(&body[..body.len().min(512)])
+				)
+			}),
 		)
 	}
 }
