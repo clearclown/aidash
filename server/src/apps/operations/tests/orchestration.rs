@@ -347,3 +347,47 @@ async fn e2e_knowledge_evaluation_queries_read_run_counters_inside_tenant_scope(
 	}
 	common::cleanup(f, &url, &schema).await;
 }
+
+#[rstest]
+#[tokio::test]
+async fn e2e_knowledge_management_startup_rejects_an_invalid_nats_endpoint(
+	#[from(reinhardt::test::fixtures::temp_dir)] directory: tempfile::TempDir,
+) {
+	let root = directory.path();
+	let mut settings: toml::Table = toml::from_str(include_str!(concat!(
+		env!("CARGO_MANIFEST_DIR"),
+		"/settings/base.example.toml"
+	)))
+	.unwrap();
+	let deployment = settings
+		.get_mut("deployment")
+		.unwrap()
+		.as_table_mut()
+		.unwrap();
+	let token = "deployment-validation-test-token";
+	deployment.insert("api_token".into(), toml::Value::String(token.into()));
+	deployment.insert(
+		"nats_url".into(),
+		toml::Value::String("https://127.0.0.1:9".into()),
+	);
+	std::fs::write(root.join("base.toml"), toml::to_string(&settings).unwrap()).unwrap();
+
+	let output = manage(
+		root,
+		&[
+			"memory-recovery",
+			"status",
+			"--directory",
+			root.to_str().unwrap(),
+		],
+	)
+	.await;
+	assert!(!output.status.success());
+	let diagnostic = String::from_utf8_lossy(&output.stderr);
+	assert!(
+		diagnostic.contains("deployment.nats_url must identify a NATS server"),
+		"{diagnostic}"
+	);
+	assert!(!diagnostic.contains(token), "{diagnostic}");
+	assert!(output.stdout.is_empty());
+}
