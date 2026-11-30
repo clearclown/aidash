@@ -64,11 +64,17 @@ larger one is sent as a table of contents that the Agent opens on demand (see
 "Table of contents" below). A project's documents belong in a Reference set
 instead, which a Run reads on demand: see [Reference sets](../operations/core-capabilities.md#reference-sets).
 
-The agent form accepts PDF, Excel `.xlsx`, `.txt`/`.md`/`.csv`, and PNG, JPEG, GIF or WebP images. It extracts
-text in the browser, displays a preview, and allows removal before registration.
-PDF text retains page numbers; Excel values retain sheet names and cell addresses.
-It does not perform OCR, recalculate formulas, preserve formatting or images, or
-store the original text-document binary. Image originals are retained privately. Old `.xls` files must first be converted to `.xlsx`.
+The agent form accepts PDF, Excel `.xlsx`, `.txt`/`.md`/`.csv`, and PNG, JPEG, GIF or WebP images. It uploads
+each original through resumable uploads (tus 1.0, ADR 0168) and sends its
+`upload_id`; nothing is extracted in the browser (#1168 decision 16). When the
+agent is saved, the server extracts PDF and Excel originals on the Runner, page by
+page with 30 s per page (decision 6), reads text files as they are and keeps images
+whole. PDF text separates pages with a form feed and the document records its
+pages, pages without text, skipped pages and top-level bookmarks; Excel values
+retain sheet names and cell addresses. It does not perform OCR, recalculate
+formulas or preserve formatting. The original is kept privately by its digest, so
+an Agent can read a PDF page as an image with `file_read` `representation=page_image`
+in scope `reference_documents`. Old `.xls` files must first be converted to `.xlsx`.
 
 There is no limit on the number of documents, their size, their pages, their
 extracted text or their image bytes (#1168). The Tenant's storage bounds what a
@@ -106,8 +112,9 @@ never reads it.
 `POST /api/agents/personal` requires a Tenant Subject with `registry.create` and accepts an `entry`, `documents`,
 and a required `Idempotency-Key` UUID. Registration, private document storage, and
 the registration event share a database transaction. Retries preserve the assigned
-agent ID; changing documents with the same key is rejected. The server validates
-extracted text and bounds independently of the browser.
+agent ID; changing documents with the same key is rejected. A document sent with
+its text is validated as it is; one sent as an upload is extracted first, and only
+the server records where its original is stored.
 
 Document records live in `agent_knowledge` and their extracted texts in
 `agent_knowledge_texts`, bound to the exact agent ID/version. Registry
