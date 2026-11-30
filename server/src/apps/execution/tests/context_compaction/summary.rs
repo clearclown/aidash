@@ -1,0 +1,212 @@
+//! The Summary Stage on the Agent's own model, and repeated Journal reads (ADR 0125).
+use super::*;
+
+/// Compaction attempts of one Run: stage, outcome and the summarized range.
+async fn attempts(l: &LongRun, run: Uuid) -> Vec<(String, Option<String>, i64, i64)> {
+	sqlx::query_as(
+		"SELECT stage, outcome, source_from_seq, source_through_seq FROM context_compaction_attempts \
+		 WHERE run_id = $1 ORDER BY created_at, id",
+	)
+	.bind(run)
+	.fetch_all(l.f.store.pool.fixture_driver())
+	.await
+	.unwrap()
+}
+
+/// Queue `turns` tool-call turns whose assistant text is too large to offload.
+fn talkative(l: &LongRun, turns: usize) {
+	for n in 0..turns {
+		let text = format!("reasoning{n} ").repeat(650);
+		l.call(
+			&format!("call-{n}"),
+			"plugin_0",
+			json!({"n":n}),
+			Some(&text),
+		);
+		l.tool_result(json!({"n":n}));
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn history_offloading_cannot_fit_is_summarized_on_the_agents_own_model(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+) {
+	// Arrange: assistant text dominates the history, so markers cannot help.
+	let l = LongRun::new(runtime, json!({})).await;
+	let run = l.delegate().await;
+	talkative(&l, 10);
+	l.reply(json!({"role":"assistant","content":"Finished"}), 1);
+
+	// Act
+	let done = l.complete(run.id).await;
+
+	// Assert: one Summary Stage request went to the Agent's own model.
+	let summaries = l.summary_calls();
+	assert!(!summaries.is_empty(), "no Summary Stage request was sent");
+	for body in &summaries {
+		assert_eq!(body["model"], "fixture-small", "{body}");
+	}
+	let attempts = attempts(&l, run.id).await;
+	let adopted: Vec<_> = attempts
+		.iter()
+		.filter(|(stage, outcome, _, _)| {
+			stage == "summary" && outcome.as_deref() == Some("adopted")
+		})
+		.collect();
+	assert!(!adopted.is_empty(), "{attempts:?}");
+	let (_, _, from, through) = adopted[0];
+	assert!(from <= through);
+	// Its Usage Record is a Summary Model Call on the same model, never a
+	// calibration sample of the main request.
+	let usage = l.usage(run.id).await;
+	let summary_usage: Vec<&Usage> = usage.iter().filter(|u| u.purpose == "summary").collect();
+	assert_eq!(summary_usage.len(), summaries.len(), "{usage:?}");
+	assert!(
+		summary_usage
+			.iter()
+			.all(|u| u.model_id == "small" && u.outcome == "completed" && !u.calibration_sample),
+		"{summary_usage:?}"
+	);
+	// Later requests carry the Execution Summary instead of the folded turns,
+	// while the Journal keeps every original turn.
+	let inferences = l.inferences();
+	let last = inferences.last().unwrap().to_string();
+	assert!(
+		last.contains("Continue the task."),
+		"the summary prose is not in the request"
+	);
+	assert!(
+		!last.contains("reasoning0 reasoning0"),
+		"folded history reached the provider"
+	);
+	let journal = l.journal(run.id).await;
+	assert!(
+		journal
+			.iter()
+			.any(|(_, event)| event.to_string().contains("reasoning0 reasoning0"))
+	);
+	assert!(done.context.execution_summary.is_some());
+	assert!(
+		l.events(run.id)
+			.await
+			.contains(&"context.compacted".to_owned())
+	);
+	l.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_invalid_summary_that_was_needed_pauses_the_run_with_its_reason(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+) {
+	// Arrange: the history needs a summary, and every summary answer is not JSON.
+	let l = LongRun::new(runtime, json!({})).await;
+	let run = l.delegate().await;
+	talkative(&l, 10);
+	for _ in 0..8 {
+		l.summaries
+			.lock()
+			.unwrap()
+			.push_back(json!("not a summary"));
+	}
+
+	// Act
+	let paused = l.context_paused(run.id, Failure::SummaryInvalid).await;
+
+	// Assert: the projection stays unsummarized and the attempt is recorded as invalid.
+	assert!(paused.context.execution_summary.is_none());
+	let attempts = attempts(&l, run.id).await;
+	assert!(
+		attempts
+			.iter()
+			.any(|(_, outcome, _, _)| outcome.as_deref() == Some("invalid")),
+		"{attempts:?}"
+	);
+	assert!(
+		!l.events(run.id)
+			.await
+			.contains(&"context.compacted".to_owned())
+	);
+	l.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn reading_one_journal_range_repeatedly_requests_a_summary_while_the_request_fits(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+) {
+	// Arrange: one result is offloaded on arrival. Its sentinel lies past the
+	// marker's 300-character head, so only a Journal read can return it.
+	let l = LongRun::new(runtime, json!({})).await;
+	let run = l.delegate().await;
+	l.call("call-big", "plugin_0", json!({}), None);
+	l.tool_result(
+		json!({"body":format!("{}JOURNAL-SENTINEL{}", "a".repeat(400), "b".repeat(18_000))}),
+	);
+	// The Agent reads the offloaded entry three times. Its seq is learned below.
+	let first = l
+		.step_until(run.id, 16, |run| {
+			tool_results(run)
+				.iter()
+				.any(|(_, result)| result["contract"] == "aidash.context.offloaded-result/1")
+		})
+		.await;
+	let (_, marker) = tool_results(&first)
+		.into_iter()
+		.find(|(id, _)| id == "call-big")
+		.unwrap();
+	let seq = marker["journal"]["from_seq"].as_u64().unwrap();
+	for n in 0..3 {
+		l.call(
+			&format!("read-{n}"),
+			"journal_read",
+			json!({"from_seq":seq,"through_seq":seq,"max_chars":1500}),
+			None,
+		);
+	}
+	l.reply(json!({"role":"assistant","content":"Finished"}), 1);
+
+	// Act
+	let done = l.complete(run.id).await;
+
+	// Assert: each read returned the original from the Journal, not the marker.
+	let inferences = l.inferences();
+	for n in 0..3 {
+		let id = format!("read-{n}");
+		assert!(
+			inferences
+				.iter()
+				.flat_map(wire_tool_results)
+				.any(|(call, content)| { call == id && content.contains("JOURNAL-SENTINEL") }),
+			"{id} did not return the original"
+		);
+	}
+	// The third read of one range asked for the Summary Stage although the
+	// request fits, and the Agent was told why.
+	assert!(
+		!l.summary_calls().is_empty(),
+		"repeated reads did not request a summary"
+	);
+	assert!(
+		inferences
+			.iter()
+			.any(|body| body.to_string().contains("read repeatedly")),
+		"no request carried the repeated-read notice"
+	);
+	assert!(
+		l.usage(run.id)
+			.await
+			.iter()
+			.filter(|u| u.purpose == "main")
+			.all(|u| u.estimated_tokens <= WINDOW as i64)
+	);
+	assert!(!done.context.offload_reads.summary_pending);
+	l.close().await;
+}
