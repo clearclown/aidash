@@ -1,11 +1,13 @@
 // reinhardt-migration-source: 1
 //! Tenant storage and the Scratch Space ceiling become Deployment settings
 //! with per-Tenant overrides that Deployment Administrators set (#1168).
+//! The physical table; 0186 records its model state.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
 	Migration::new("0185_capacity_limits", "execution")
 		.add_dependency("execution", "0184_retire_area_holds")
+		.database_only(true)
 		.add_operation(Operation::CreateTable {
 			name: "core_capacity_limits".into(),
 			columns: vec![
