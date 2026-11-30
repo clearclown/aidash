@@ -13,7 +13,19 @@ pub(super) async fn provider(script: &ModelScript) -> MockServiceWorker {
 	);
 	let calls = script.material_calls.clone();
 	let round = AtomicUsize::new(0);
-	worker.handle(rest::post("/v1/chat/completions").respond_with(move |_| {
+	worker.handle(rest::post("/v1/chat/completions").respond_with(move |request| {
+		let body: Value = request.body_json().unwrap();
+		if let Some(input) = reflection_input(&body) {
+			let unit = &input["context"][0];
+			let answer = json!({"step":"answer","reflection":{
+				"text":"The report cites an admitted participant fact.",
+				"evidence":[{"kind":"unit","bank":unit["bank"],"id":unit["id"],"revision":unit["revision"]}]
+			}});
+			return MockResponse::json(json!({
+				"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":answer.to_string()}}],
+				"usage":{"prompt_tokens":5,"completion_tokens":3}
+			}));
+		}
 		let round = round.fetch_add(1, Ordering::Relaxed) + 1;
 		let (reason, message) = match calls.try_lock().unwrap().pop_front() {
 			Some((name, arguments)) => (
@@ -31,6 +43,12 @@ pub(super) async fn provider(script: &ModelScript) -> MockServiceWorker {
 	}));
 	worker.start().await;
 	worker
+}
+
+fn reflection_input(model_request: &Value) -> Option<Value> {
+	let input =
+		serde_json::from_str::<Value>(model_request["messages"][1]["content"].as_str()?).ok()?;
+	input["context"].is_array().then_some(input)
 }
 
 #[rstest::rstest]
@@ -55,8 +73,8 @@ async fn e2e_knowledge_remote_memory_writes_only_the_home_participant_bank(
 			json!({"text":"Rhodium","time":null,"kinds":[],"max_tokens":8192}),
 		),
 		(
-			"memory_mutate".into(),
-			json!({"changes":[{"operation":"delete","id":native["shared"],"expected_revision":1}]}),
+			"memory_reflect".into(),
+			json!({"text":"Rhodium research","time":null,"kinds":[],"max_tokens":8192}),
 		),
 	]);
 
@@ -74,6 +92,16 @@ async fn e2e_knowledge_remote_memory_writes_only_the_home_participant_bank(
 			.any(|row| row["id"] == json!(unit) && row["content"]["text"] == text),
 		"{recalled}"
 	);
+	let reflected = receiver_material::read_result(&p, 3).await;
+	assert_eq!(reflected["result"], "reflection", "{reflected}");
+	assert_eq!(
+		reflected["value"]["text"], "The report cites an admitted participant fact.",
+		"{reflected}"
+	);
+	let evidence = reflected["value"]["evidence"].as_array().unwrap();
+	assert_eq!(evidence.len(), 1, "{reflected}");
+	assert_eq!(evidence[0]["bank"], native["bank"], "{reflected}");
+
 	let (status, refused) = common::peer_request(
 		&p.aa,
 		(&p.b, "acme"),
@@ -106,7 +134,19 @@ async fn e2e_knowledge_remote_memory_writes_only_the_home_participant_bank(
 		.unwrap();
 	assert_eq!(receiver, 0);
 	let provider = p._msw_provider.as_ref().unwrap();
-	assert_eq!(provider.calls_to("/v1/chat/completions").count(), 2);
+	let reflection = provider
+		.all_calls()
+		.iter()
+		.filter_map(|call| {
+			call.body_json::<Value>()
+				.ok()
+				.and_then(|body| reflection_input(&body))
+		})
+		.collect::<Vec<_>>();
+	assert_eq!(reflection.len(), 1);
+	let context = reflection[0]["context"].as_array().unwrap();
+	assert!(!context.is_empty());
+	assert!(context.iter().all(|row| row["bank"] == native["bank"]));
 	assert!(provider.calls_to("/v1/embeddings").count() > 0);
 	provider.verify();
 	p.close().await;
@@ -271,7 +311,7 @@ async fn e2e_knowledge_memory_history_keeps_audit_revisions_and_withholds_delete
 		json!({"operation":"correct","id":unit,"expected_revision":1,"content":content});
 	let (status, changed) = mutate(corrected, correction.clone()).await;
 	assert_eq!(status, 200, "{changed}");
-	let (status, repeated) = mutate(corrected, correction).await;
+	let (status, repeated) = mutate(corrected, correction.clone()).await;
 	assert_eq!(status, 200, "{repeated}");
 	assert_eq!(repeated, changed);
 
@@ -295,6 +335,18 @@ async fn e2e_knowledge_memory_history_keeps_audit_revisions_and_withholds_delete
 	)
 	.await;
 	assert_eq!(status, 200, "{deleted}");
+	let (status, obsolete) = mutate(corrected, correction).await;
+	assert_eq!(status, 409, "{obsolete}");
+	assert!(
+		obsolete
+			.to_string()
+			.contains("its result has since changed"),
+		"{obsolete}"
+	);
+	assert!(
+		!obsolete.to_string().contains("Corrected research claim"),
+		"{obsolete}"
+	);
 	let (status, audit) = operate(history(3, None::<i64>)).await;
 	assert_eq!(status, 200, "{audit}");
 	let revisions = audit["value"].as_array().unwrap();
