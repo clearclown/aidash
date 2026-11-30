@@ -497,7 +497,8 @@ pub async fn authorize(
 				let node = call.arguments["node_id"]
 					.as_str()
 					.ok_or_else(|| Error::Invalid("missing node_id".into()))?;
-				let reference: EntityRef = serde_json::from_value(call.arguments["agent"].clone())?;
+				let reference: EntityRef = serde_json::from_value(call.arguments["agent"].clone())
+					.map_err(|e| Error::Invalid(format!("invalid arguments: /agent: {e}")))?;
 				if repository.is_remote() {
 					// A Run started by a Remote Grant hands work on through its Home, which
 					// owns the Task and prepares the next grant itself (#654, ADR 0109): the
