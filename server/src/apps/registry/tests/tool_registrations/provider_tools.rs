@@ -79,6 +79,8 @@ async fn a_provider_tool_binding_pins_caps_within_limits_on_an_eligible_openrout
 		.unwrap()
 		.remove("provider_credential");
 	keyless.as_object_mut().unwrap().remove("wire_api");
+	// A Keyless endpoint is an OpenAI-compatible route, never an OpenRouter one (#1169).
+	keyless["provider"] = json!("openai_compatible");
 	let (status, body) = register(&owner, model("router-keyless", keyless)).await;
 	assert_eq!(status, 200, "{body}");
 	let valid = json!({"engine":"exa","max_results":5,"max_total_results":15});
