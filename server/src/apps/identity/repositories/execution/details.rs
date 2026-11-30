@@ -322,6 +322,14 @@ impl RunDetailsScope for Scope<'_> {
 		.await
 		.map_err(Into::into)
 	}
+	async fn memory_notice_received(&mut self, id: Uuid) -> Result<bool> {
+		crate::apps::execution::repositories::context_journal::has_memory_notice(
+			&mut **self.access.get().tx,
+			id,
+		)
+		.await
+		.map_err(Into::into)
+	}
 	async fn provider_tool_activity(
 		&mut self,
 		id: Uuid,

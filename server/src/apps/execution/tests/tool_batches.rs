@@ -1847,6 +1847,11 @@ async fn person_deletion_marks_transitive_facts_and_notifies_the_active_reader(
 					assert_eq!(notices.len(), 1);
 					assert_eq!(notices[0]["notice"]["deleted_text"], deleted);
 					assert_eq!(notices[0]["notice"]["read_deleted_unit"], false);
+					let (status, details) =
+						common::get(&b.app, &b.token, &format!("/api/executions/{}", active.id))
+							.await;
+					assert_eq!(status, 200, "{details}");
+					assert_eq!(details["memory_notice_received"], true);
 					assert!(
 						notices[0]["notice"]["marked_facts"]
 							.as_array()

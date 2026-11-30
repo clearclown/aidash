@@ -3584,6 +3584,7 @@ pub async fn details_page(
 	)
 	.await?;
 	Ok(RunDetails {
+		memory_notice_received: details.memory_notice_received.then_some(true),
 		provider_tool_activity: details.provider_tool_activity,
 		egress_requests: details.egress_requests,
 		egress_waits: details.egress_waits,
