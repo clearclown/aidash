@@ -1641,6 +1641,7 @@ async fn narrowing_the_scope_stops_a_run_that_recalled_a_changed_foreign_fact(
 						&b,
 						&source,
 						&["The staging deploy key rotates every quarter."],
+						"staging deploy key",
 					)
 					.await[0];
 					sqlx::query(
