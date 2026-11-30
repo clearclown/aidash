@@ -33,6 +33,10 @@ PAGE_SECONDS = 30
 MAXIMUM_ENTRIES = 10000
 MAXIMUM_EXPANDED_BYTES = 100 * 1048576
 PAGE_BREAK = '\f'
+# pypdf keeps every object it resolved, such as a scanned page's image, for the
+# reader's life. Opening the reader again after this many pages drops them, so
+# memory follows a few pages rather than the whole book.
+READER_PAGES = 16
 
 page_count = None
 pages_without_text = []
@@ -40,8 +44,9 @@ skipped_pages = []
 written = 0
 
 
-class PageTimeout(Exception):
-    pass
+class PageTimeout(BaseException):
+    """Not an Exception: pypdf catches Exception inside text extraction, which
+    would swallow the alarm and let the page run on."""
 
 
 def _alarm(_signum, _frame):
@@ -73,10 +78,11 @@ class Writer:
         self.file.close()
 
 
-def page_text(reader, index):
-    """The text of one page, or None when it took longer than PAGE_SECONDS."""
+def page_text(reader, index, seconds=None):
+    """The text of one page, or None when it took longer than its time: PAGE_SECONDS,
+    or less when the operation's budget ends sooner."""
     signal.signal(signal.SIGALRM, _alarm)
-    signal.setitimer(signal.ITIMER_REAL, PAGE_SECONDS)
+    signal.setitimer(signal.ITIMER_REAL, PAGE_SECONDS if seconds is None else min(PAGE_SECONDS, seconds))
     try:
         return reader.pages[index].extract_text(extraction_mode='plain') or ''
     except PageTimeout:
@@ -95,14 +101,19 @@ def extract_pdf(file, writer, deadline):
     page_count = len(reader.pages)
     for index in range(page_count):
         number = index + 1
-        if deadline is not None and time.monotonic() >= deadline:
+        if index and index % READER_PAGES == 0:
+            reader = PdfReader(file, strict=True)
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
             skipped_pages.append(number)
             writer.segment(f'Page {number}: skipped, the operation ran out of time', '')
             continue
-        text = page_text(reader, index)
+        text = page_text(reader, index, remaining)
         if text is None:
             skipped_pages.append(number)
-            writer.segment(f'Page {number}: skipped after {PAGE_SECONDS} s', '')
+            writer.segment(f'Page {number}: skipped after {PAGE_SECONDS} s'
+                           if remaining is None or remaining >= PAGE_SECONDS
+                           else f'Page {number}: skipped, the operation ran out of time', '')
         elif len(''.join(text.split())) < MINIMUM_PAGE_TEXT:
             pages_without_text.append(number)
             writer.segment(f'Page {number}: no text', text)

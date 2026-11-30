@@ -27,23 +27,39 @@ def text_page(text):
 
 
 def write_pdf(path, pages, padding=0):
-    """A PDF of `pages` (text or None for a blank page); `padding` bytes of an
-    unused stream per page make the file as large as a scanned book."""
+    """A PDF of `pages` (text or None for a blank page). With `padding`, each
+    page also draws its own grey image of about that many bytes, as a scanned
+    book does, so the reader resolves every page's image."""
     from pypdf import PdfWriter
-    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+    from pypdf.generic import (DecodedStreamObject, DictionaryObject, NameObject,
+                               NumberObject)
     writer = PdfWriter()
     font = None
-    for index, text in enumerate(pages):
+    for text in pages:
         page = writer.add_blank_page(width=200, height=200)
+        resources = DictionaryObject()
+        content = ""
         if text:
             stream, font = text_page(text) if font is None else (text_page(text)[0], font)
-            page[NameObject("/Contents")] = writer._add_object(stream)
-            page[NameObject("/Resources")] = DictionaryObject({
-                NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})})
+            content += stream.get_data().decode()
+            resources[NameObject("/Font")] = DictionaryObject({NameObject("/F1"): font})
         if padding:
-            blob = DecodedStreamObject()
-            blob.set_data(os.urandom(padding))
-            page[NameObject("/AidashPadding")] = writer._add_object(blob)
+            width = 1024
+            image = DecodedStreamObject()
+            image.set_data(os.urandom(width * max(1, padding // width)))
+            image.update({NameObject("/Type"): NameObject("/XObject"),
+                          NameObject("/Subtype"): NameObject("/Image"),
+                          NameObject("/Width"): NumberObject(width),
+                          NameObject("/Height"): NumberObject(max(1, padding // width)),
+                          NameObject("/ColorSpace"): NameObject("/DeviceGray"),
+                          NameObject("/BitsPerComponent"): NumberObject(8)})
+            resources[NameObject("/XObject")] = DictionaryObject({NameObject("/Im1"): writer._add_object(image)})
+            content += " q 200 0 0 200 0 0 cm /Im1 Do Q"
+        if content:
+            stream = DecodedStreamObject()
+            stream.set_data(content.encode())
+            page[NameObject("/Contents")] = writer._add_object(stream)
+            page[NameObject("/Resources")] = resources
     with path.open("wb") as handle:
         writer.write(handle)
     return path
@@ -104,14 +120,18 @@ class Extraction(unittest.TestCase):
         self.assertEqual(self.extract.skipped_pages, [])
         self.assertEqual(self.extract.summary(state)["bytes"], self.output.stat().st_size)
 
-    def test_a_page_over_its_time_is_skipped_by_number(self):
+    def test_a_page_over_its_time_is_skipped_even_where_pypdf_catches_errors(self):
         class Page:
             def __init__(self, slow):
                 self.slow = slow
 
             def extract_text(self, **_):
-                if self.slow:
-                    time.sleep(5)
+                # pypdf catches Exception inside its own text extraction.
+                try:
+                    if self.slow:
+                        time.sleep(5)
+                except Exception:
+                    return "swallowed"
                 return "Readable text on a page that renders quickly."
 
         class Reader:
@@ -124,6 +144,11 @@ class Extraction(unittest.TestCase):
         self.assertIsNotNone(texts[0])
         self.assertIsNone(texts[1])
         self.assertIsNotNone(texts[2])
+        # The operation's remaining budget shortens a page's own time.
+        self.extract.PAGE_SECONDS = 30
+        started = time.monotonic()
+        self.assertIsNone(self.extract.page_text(Reader, 1, 0.2))
+        self.assertLess(time.monotonic() - started, 2)
 
     def test_pages_left_when_the_operation_budget_ends_are_skipped_by_number(self):
         state = self.extract.extract(self.pdf(["Readable text on the only page."] * 3), self.output, budget=0)
