@@ -1,5 +1,9 @@
 //! Provider adapters use native HTTP server and client fixtures.
-#![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
+#![allow(clippy::disallowed_methods)]
+// Fixtures reach the database outside a tenancy scope.
+// The Run fixtures and the adapter fixtures each load the shared upstream
+// server module; both copies are independent and stateless.
+#![allow(clippy::duplicate_mod)]
 #[path = "support/fixtures.rs"]
 mod common;
 #[path = "provider_fixtures.rs"]
