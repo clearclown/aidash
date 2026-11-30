@@ -102,6 +102,32 @@ class E2ECoverageGateTests(unittest.TestCase):
         # Assert
         self.assertEqual(skipped, {4, 5, 6, 7, 8, 9, 10, 11, 12})
 
+    def test_out_of_line_cfg_test_modules_leave_the_denominator(self):
+        # Arrange: `#[cfg(test)] mod fixtures;` in a file with no test-like name,
+        # a `#[path]` test module, and a production sibling that must stay.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "crates/aidash-domain/src"
+            (source / "plugin").mkdir(parents=True)
+            (source / "plugin.rs").write_text(
+                "mod live;\n#[cfg(test)]\npub(crate) mod fixtures;\n"
+                "#[cfg(test)]\n#[path = \"plugin/probe_impl.rs\"]\nmod probe;\n"
+            )
+            (source / "plugin/live.rs").write_text("pub fn live() {}\n")
+            (source / "plugin/fixtures.rs").write_text("pub fn fixture() {}\n")
+            (source / "plugin/probe_impl.rs").write_text("pub fn probe() {}\n")
+            lcov = "".join(
+                record(f"{root}/crates/aidash-domain/src/{name}", [(1, 0)])
+                for name in ("plugin.rs", "plugin/live.rs", "plugin/fixtures.rs", "plugin/probe_impl.rs")
+            )
+            (root / "rust-identity-1.lcov").write_text(lcov)
+
+            # Act
+            covered, total, _ = GATE.measure(root, CONFIG, root=root)
+
+        # Assert: plugin.rs line 1 and live.rs remain; the two test modules leave.
+        self.assertEqual((covered, total), (0, 2))
+
     def test_a_run_without_e2e_partitions_is_refused(self):
         # Arrange
         files = {"rust-foundation-1.lcov": record("/repo/crates/aidash-domain/src/a.rs", [(1, 1)])}
