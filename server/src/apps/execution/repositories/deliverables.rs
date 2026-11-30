@@ -156,7 +156,7 @@ pub(crate) async fn stage_attachments(
 				ignore_files: Vec::new(),
 				exclude: Vec::new(),
 				include: Vec::new(),
-				max_files: 1,
+				max_files: Some(1),
 				after: None,
 				missing_ok: false,
 			})

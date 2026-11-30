@@ -1,5 +1,5 @@
-//! PostgreSQL adapters share worker pools, visibility leases and authorized execution.
-use crate::{Error, Result, harness::Harness, transactions::gate::ReadLease};
+//! PostgreSQL adapters share worker pools, Visibility Epochs and authorized execution.
+use crate::{Error, Result, database::visibility::VisibilityEpoch, harness::Harness};
 use aidash_application::ports::activation::*;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{
@@ -51,6 +51,14 @@ impl Repository {
 
 #[async_trait]
 impl ActivationRepository for Repository {
+	async fn admit_step(&self) -> aidash_application::Result<StepPermit> {
+		Ok(Box::new(
+			self.harness.federation.store.step_admission.admit().await,
+		))
+	}
+	fn publication_pool_size(&self) -> usize {
+		self.harness.federation.store.pool.usage().max as usize
+	}
 	fn node_id(&self) -> &str {
 		self.harness.federation.store.deployment.as_str()
 	}
@@ -60,7 +68,7 @@ impl ActivationRepository for Repository {
 	async fn visibility(&self) -> aidash_application::Result<Box<dyn VisibilityScope>> {
 		Ok(Box::new(Visibility {
 			harness: self.harness.clone(),
-			visibility: ReadLease::begin(&self.harness.federation.store)
+			visibility: VisibilityEpoch::begin_for(&self.harness.federation.store, "step")
 				.await
 				.map_err(|e| self.noted(e))?,
 		}))
@@ -92,7 +100,7 @@ impl ActivationRepository for Repository {
 			.map_err(|e| self.noted(e))
 	}
 	async fn reconcile(&self) -> aidash_application::Result<u64> {
-		let visibility = ReadLease::begin(&self.harness.federation.store)
+		let visibility = VisibilityEpoch::begin_for(&self.harness.federation.store, "activation")
 			.await
 			.map_err(|e| self.noted(e))?;
 		let count = durable::reconcile(&self.harness.federation.store)
@@ -135,13 +143,10 @@ impl ActivationRepository for Repository {
 
 struct Visibility {
 	harness: Harness,
-	visibility: ReadLease,
+	visibility: VisibilityEpoch,
 }
 #[async_trait]
 impl VisibilityScope for Visibility {
-	async fn suspend(&mut self) -> aidash_application::Result<()> {
-		self.visibility.suspend().await.map_err(error)
-	}
 	async fn advance(self: Box<Self>, run: Run, token: Uuid) -> aidash_application::Result<()> {
 		let Self {
 			harness,

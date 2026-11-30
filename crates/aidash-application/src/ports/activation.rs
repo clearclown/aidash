@@ -110,19 +110,28 @@ pub trait ClaimScope: SchedulingScope {
 
 #[async_trait]
 pub trait VisibilityScope: Send {
-	async fn suspend(&mut self) -> Result<()>;
-	/// Execution consumes the retained lease and applies normal worker authorization.
+	/// Execution takes over the Visibility Epoch and applies normal worker authorization.
 	async fn advance(self: Box<Self>, run: Run, token: Uuid) -> Result<()>;
 }
 
+/// Held while a worker slot claims and runs one step (Step Admission, ADR
+/// 0153). Dropping it admits the next waiting slot.
+pub type StepPermit = Box<dyn Send + Sync>;
+
 #[async_trait]
 pub trait ActivationRepository: Send + Sync {
+	/// Wait until the database can give one step every connection it may hold
+	/// at once. A slot waits here before it claims or recovers a Run.
+	async fn admit_step(&self) -> Result<StepPermit> {
+		Ok(Box::new(()))
+	}
+	fn publication_pool_size(&self) -> usize;
 	fn node_id(&self) -> &str;
 	fn lease_seconds(&self) -> i32;
 	async fn visibility(&self) -> Result<Box<dyn VisibilityScope>>;
 	async fn claim_scope(&self) -> Result<Box<dyn ClaimScope>>;
 	async fn recover(&self) -> Result<Option<(Run, Uuid)>>;
-	/// One batch, protected by the ordinary-state visibility barrier.
+	/// Reconcile one batch under a Visibility Epoch.
 	async fn reconcile(&self) -> Result<u64>;
 	async fn publish_batch(&self, token: Uuid) -> Result<Vec<Obligation>>;
 	async fn published(&self, row: &Obligation, token: Uuid) -> Result<()>;

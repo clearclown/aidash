@@ -1,3 +1,4 @@
+use aidash_application::ports::tools::ListFailure;
 use aidash_domain::identity::tenancy::CreationRefusal;
 use http::{HeaderValue, header::RETRY_AFTER};
 use reinhardt::core::exception::{DatabaseErrorKind, Error as FrameworkError};
@@ -41,7 +42,7 @@ pub enum Error {
 	#[error("{}", .0.code())]
 	Connection(aidash_domain::agent_plugin::ConnectionCause),
 	#[error("{0}")]
-	Framework(#[from] FrameworkError),
+	Framework(FrameworkError),
 	#[error("{0}")]
 	Invalid(String),
 	#[error("PROJECTION_RETIRED: {0}")]
@@ -102,6 +103,16 @@ pub enum Error {
 	AccountSuspended { epoch: u64 },
 	#[error("OAuth Client secret storage is unavailable")]
 	OAuthClientSecretsUnavailable,
+	#[error("media decoder slot was unavailable for 10 seconds")]
+	MediaDecoderBusy,
+	#[error("media decoding exceeded 20 seconds")]
+	MediaDecodeTimeout,
+	#[error(transparent)]
+	RunnerTimeout(aidash_application::ports::capabilities::execution_pod::RunnerTimeout),
+	#[error(transparent)]
+	McpListing(aidash_application::ports::tools::ListFailure),
+	#[error(transparent)]
+	McpSessionMemoryShort(aidash_application::ports::tools::McpSessionMemoryShort),
 	#[error("verified model media route unavailable for {model}{}", aidash_application::route_refusal::CandidateRefusals(.candidates))]
 	MediaRouteUnavailable {
 		model: String,
@@ -113,7 +124,12 @@ pub enum Error {
 	/// which was not applied (503). The same request can be sent again.
 	#[error("POLICY_BUSY")]
 	PolicyBusy { retry_after: u64 },
-	#[error("an atomic transaction committed during inference; retrying from fresh state")]
+	/// An Atomic Transaction committed while the work was in progress, or a
+	/// newer input arrived during inference: the work starts again from fresh
+	/// state (ADR 0153). Over HTTP it is a 503 with code `visibility_changed`.
+	#[error(
+		"an atomic transaction committed while this work was in progress; retrying from fresh state"
+	)]
 	StaleInference,
 	#[error("semantic backend unavailable or invalid; inspect index status and retry")]
 	SemanticUnavailable,
@@ -167,13 +183,40 @@ pub enum Error {
 	Io(#[from] std::io::Error),
 }
 
+impl From<FrameworkError> for Error {
+	fn from(error: FrameworkError) -> Self {
+		// A transaction refused by its Visibility Epoch check (ADR 0153).
+		if error.database_error().is_some_and(|error| {
+			error.code() == Some(crate::database::visibility::VISIBILITY_CHANGED_CODE)
+		}) {
+			return Self::StaleInference;
+		}
+		Self::Framework(error)
+	}
+}
+
 impl Error {
 	pub fn http_response(self) -> HttpResponse {
 		let transaction_pending =
 			matches!(&self, Self::TransactionPending) || self.has_database_code("55P03");
+		let pool_refusal = [
+			crate::database::fair_share::FAIR_SHARE_CODE,
+			crate::database::fair_share::POOL_BUSY_CODE,
+			crate::database::limits::CONNECTIONS_EXHAUSTED_CODE,
+		]
+		.into_iter()
+		.find(|code| self.has_database_code(code));
 		let run_message_pending = self.has_database_code("A3301");
 		let (status, message) = match &self {
 			Self::Invalid(s) => (StatusCode::BAD_REQUEST, s.clone()),
+			Self::McpListing(failure) => {
+				let status = match failure {
+					ListFailure::ListingTimeout => StatusCode::GATEWAY_TIMEOUT,
+					ListFailure::ListingTooLarge => StatusCode::BAD_GATEWAY,
+					_ => StatusCode::BAD_REQUEST,
+				};
+				(status, self.to_string())
+			}
 			Self::ProjectionRetired(_) => (StatusCode::CONFLICT, self.to_string()),
 			Self::Conflict(s) => {
 				tracing::debug!(reason = s, "request conflicts with current state");
@@ -209,6 +252,12 @@ impl Error {
 				},
 				self.to_string(),
 			),
+			Self::MediaDecoderBusy | Self::McpSessionMemoryShort(_) => {
+				(StatusCode::SERVICE_UNAVAILABLE, self.to_string())
+			}
+			Self::MediaDecodeTimeout | Self::RunnerTimeout(_) => {
+				(StatusCode::GATEWAY_TIMEOUT, self.to_string())
+			}
 			Self::IdentityStatusUnavailable
 			| Self::OAuthClientSecretsUnavailable
 			| Self::MediaRouteUnavailable { .. } => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
@@ -227,7 +276,13 @@ impl Error {
 				},
 				self.to_string(),
 			),
-			Self::StaleInference => (StatusCode::CONFLICT, self.to_string()),
+			Self::StaleInference => (
+				StatusCode::SERVICE_UNAVAILABLE,
+				format!(
+					"{}: {self}",
+					crate::database::visibility::VISIBILITY_CHANGED_CODE
+				),
+			),
 			Self::Context(_) => (StatusCode::CONFLICT, self.to_string()),
 			Self::DeciderOutage | Self::NodeUnreachable { .. } => {
 				(StatusCode::SERVICE_UNAVAILABLE, self.to_string())
@@ -277,6 +332,14 @@ impl Error {
 				"atomic transaction visibility pending; retry after recovery".into(),
 			),
 			Self::PolicyBusy { .. } => (StatusCode::SERVICE_UNAVAILABLE, "POLICY_BUSY".into()),
+			Self::Framework(error) if pool_refusal.is_some() => (
+				StatusCode::SERVICE_UNAVAILABLE,
+				error
+					.database_error()
+					.expect("coded database error")
+					.message()
+					.to_owned(),
+			),
 			_ if self.is_transient_database() => {
 				tracing::warn!(error = %self, "request failed on a temporary database error");
 				(
@@ -307,6 +370,15 @@ impl Error {
 			}
 		};
 		let mut envelope = match &self {
+			Self::MediaDecoderBusy => json!({"error": message, "code": "media_decoder_busy"}),
+			Self::MediaDecodeTimeout => json!({"error": message, "code": "media_decode_timeout"}),
+			Self::RunnerTimeout(_) => {
+				json!({"error": message, "code": aidash_application::ports::capabilities::execution_pod::RunnerTimeout::CODE})
+			}
+			Self::McpListing(failure) => json!({"error": message, "code": failure.code()}),
+			Self::McpSessionMemoryShort(_) => {
+				json!({"error": message, "code": aidash_application::ports::tools::McpSessionMemoryShort::CODE})
+			}
 			Self::ProjectionRetired(_) => json!({"error": message, "code": "projection_retired"}),
 			Self::NodeUnreachable { node, after_effect } => {
 				json!({"error": message, "code": "node_unreachable", "node": node, "after_effect": after_effect})
@@ -320,6 +392,7 @@ impl Error {
 				"decided_by": decided_by,
 				"outcome": outcome,
 			}),
+			_ if pool_refusal.is_some() => json!({"error": message, "code": pool_refusal}),
 			_ => json!({"error": message}),
 		};
 		if let Self::RemoteExecutionRefused(
@@ -412,7 +485,7 @@ impl Error {
 }
 
 impl Error {
-	pub(crate) fn has_database_code(&self, expected: &str) -> bool {
+	pub fn has_database_code(&self, expected: &str) -> bool {
 		match self {
 			Self::Database(error) => error
 				.as_database_error()
@@ -606,11 +679,39 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Plan(failure) => Self::Plan(failure),
 			ApplicationError::InferenceStalled => Self::InferenceStalled,
 			ApplicationError::TransactionPending => Self::TransactionPending,
+			ApplicationError::VisibilityChanged => Self::StaleInference,
 			ApplicationError::PolicyBusy { retry_after } => Self::PolicyBusy { retry_after },
 			ApplicationError::RunLockContended => Self::External("Run row lock contended".into()),
 			// The broker fault keeps its generic Deployment Administrator message and correlation.
 			error @ (ApplicationError::BrokerUnavailable { .. }
 			| ApplicationError::BrokerRejected { .. }) => Self::External(error.to_string()),
+			ApplicationError::Port(error)
+				if error
+					.is::<aidash_application::ports::capabilities::execution_pod::RunnerTimeout>(
+					) =>
+			{
+				Self::RunnerTimeout(*error.downcast().expect("checked RunnerTimeout type"))
+			}
+			ApplicationError::Port(error)
+				if error.is::<aidash_application::ports::tools::McpSessionMemoryShort>() =>
+			{
+				Self::McpSessionMemoryShort(
+					*error
+						.downcast()
+						.expect("checked McpSessionMemoryShort type"),
+				)
+			}
+			ApplicationError::Port(error)
+				if matches!(
+					error.downcast_ref::<aidash_application::ports::tools::ListFailure>(),
+					Some(
+						aidash_application::ports::tools::ListFailure::ListingTooLarge
+							| aidash_application::ports::tools::ListFailure::ListingTimeout
+					)
+				) =>
+			{
+				Self::McpListing(*error.downcast().expect("checked ListFailure type"))
+			}
 			ApplicationError::Port(error) | ApplicationError::TemporaryDatabase(error) => {
 				match error.downcast::<Self>() {
 					Ok(error) => *error,
@@ -663,6 +764,9 @@ impl From<Error> for aidash_application::Error {
 			Error::Refused(code) => Self::Refused(code),
 			Error::Unauthorized => Self::Unauthorized,
 			Error::External(message) => Self::External(message),
+			Error::RunnerTimeout(error) => Self::Port(Box::new(error)),
+			Error::McpListing(error) => error.into(),
+			Error::McpSessionMemoryShort(error) => Self::Port(Box::new(error)),
 			Error::Json(error) => Self::Json(error),
 			Error::RemoteSemantic(reason) => Self::RemoteSemantic(reason),
 			Error::Context(reason) => Self::Context(reason),
@@ -679,6 +783,7 @@ impl From<Error> for aidash_application::Error {
 			Error::AccountSuspended { epoch } => Self::AccountSuspended { epoch },
 			Error::ConnectionStoreUnavailable => Self::ConnectionStoreUnavailable,
 			Error::TransactionPending => Self::TransactionPending,
+			Error::StaleInference => Self::VisibilityChanged,
 			Error::PolicyBusy { retry_after } => Self::PolicyBusy { retry_after },
 			Error::InferenceStalled => Self::InferenceStalled,
 			Error::ToolNotDelivered {

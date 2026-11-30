@@ -351,7 +351,7 @@ async fn manifest(
 			ignore_files: selector.ignore_files.clone(),
 			include: selector.include.clone(),
 			exclude: selector.exclude.clone(),
-			max_files: 800,
+			max_files: Some(800),
 			after: Some(String::new()),
 			missing_ok: selector.sync,
 		};

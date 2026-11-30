@@ -20,8 +20,15 @@ pub async fn sweep(
 	let mut processed = 0;
 	for id in ids {
 		let _visibility = repository.begin_visibility().await?;
-		if process(repository, vector, id).await? {
-			processed += 1;
+		match process(repository, vector, id).await {
+			Ok(true) => processed += 1,
+			Ok(false) => {}
+			// An Atomic Transaction committed mid-entry (ADR 0153); the entry
+			// is still due, and the next sweep sees its fresh state.
+			Err(crate::Error::VisibilityChanged) => {
+				tracing::debug!(entry = %id, "an atomic transaction committed during indexing; next sweep");
+			}
+			Err(error) => return Err(error),
 		}
 	}
 	cleanup(repository, vector).await?;
@@ -268,7 +275,7 @@ pub async fn cleanup(
 	let batch = repository.cleanup_due().await?;
 	drop(visibility);
 	// Each tombstone keeps its original lock through deletion and acknowledgement.
-	// Visibility is released between independent effects.
+	// Each independent effect starts a new Visibility Epoch.
 	for id in batch.points {
 		let _visibility = repository.begin_visibility().await?;
 		let mut scope = repository.begin_cleanup().await?;

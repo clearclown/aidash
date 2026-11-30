@@ -5,7 +5,7 @@ use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
 	Migration::new("0090_prune_definition_fields", "registry")
-		.add_dependency("registry", "0082_thread_source_scope")
+		.add_dependency("registry", "0083_remove_plugin_and_completion_limits")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::RunSQL {

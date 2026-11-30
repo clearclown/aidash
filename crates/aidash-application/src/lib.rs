@@ -15,6 +15,7 @@ pub mod execution;
 pub mod federation;
 pub mod flows;
 pub mod lifecycle;
+pub mod mcp_listing;
 pub mod memory;
 pub mod model_calls;
 pub mod nodes;
@@ -199,6 +200,13 @@ pub enum Error {
 	ProjectionRetired(String),
 	#[error("atomic transaction visibility pending; retry after recovery")]
 	TransactionPending,
+	/// An Atomic Transaction committed while the work was in progress: it
+	/// starts again from fresh state (ADR 0153). Recurring work leaves the rest
+	/// for its next pass.
+	#[error(
+		"an atomic transaction committed while this work was in progress; retrying from fresh state"
+	)]
+	VisibilityChanged,
 	/// Running work did not finish within the limit of an Authority Change,
 	/// which was not applied. Recurring work leaves it for its next pass.
 	#[error("POLICY_BUSY")]

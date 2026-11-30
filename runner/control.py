@@ -36,9 +36,9 @@ TERMINAL = {"completed", "cancelled", "failed", "uncertain"}
 PROBE_PROTOCOL = "aidash-admission-probe/2"
 ALLOCATION_OBSERVATION_ATTEMPTS = 5
 STOP_WATCH_SECONDS = 1800
-# Bounds the wait for a Pod to be ready and the retries of a start that keeps
-# failing. It does not bound the input upload or the dispatch: a command that
-# is ready to start is not refused for having uploaded many files (#709).
+# Bounds retries of a failing start. Execution Pod readiness has its own
+# 1800 s wait for scheduling and image pull in execution_pod.py. Uploading
+# files before dispatch does not count against the retry window (#709).
 START_LIMIT_SECONDS = 120
 DEFAULT_UNCERTAIN_RETENTION_SECONDS = 86400
 
@@ -523,8 +523,8 @@ class Runner(AllocationJournal):
         # through /v2 (#745). "shell" stays for Reference extraction.
         if kind not in ("shell", "journal") or not isinstance(request["code"], str):
             raise Rejected(400, "invalid command kind")
-        if len(request["code"].encode()) > self.config.get("limits", {}).get("command_bytes", 65536) or len(request["files"]) > 4096:
-            raise Rejected(400, "command or file limit")
+        if len(request["code"].encode()) > self.config.get("limits", {}).get("command_bytes", 65536):
+            raise Rejected(400, "command byte limit")
         if not isinstance(request["epoch"], int) or request["epoch"] < 1:
             raise Rejected(400, "invalid epoch")
         maximum = self.config["maximum_seconds"]

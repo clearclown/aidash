@@ -40,8 +40,8 @@ pub(crate) async fn control(
 			"Resume the Task with a rewritten Goal".into(),
 		));
 	}
-	// Resuming waits behind an Authority Change at the boundary, before the
-	// visibility lease begins; pausing and cancelling do not (ADR 0121).
+	// Resuming waits behind an Authority Change before its Visibility Epoch begins.
+	// Pausing and cancelling bypass that wait (ADR 0121).
 	aidash_application::authorization::home::control(
 		&crate::bootstrap::home_execution_repository(&f, actor),
 		task,

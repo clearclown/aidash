@@ -1,6 +1,7 @@
 //! Native persistence and authority adapters for the application agent executor.
 use crate::{
 	authorization::execution::Guard,
+	database::visibility::VisibilityEpoch,
 	federation::{Federation, Home},
 	registry::AgentConfig,
 	registry::Registry,
@@ -806,7 +807,7 @@ impl InferenceReservation for Reservation {
 	}
 }
 pub(crate) struct Visibility<'a> {
-	pub visibility: &'a mut crate::transactions::gate::ReadLease,
+	pub visibility: &'a mut VisibilityEpoch,
 	pub store: &'a Store,
 	pub tenant: Option<&'a str>,
 }
@@ -815,9 +816,9 @@ impl ExecutionVisibility for Visibility<'_> {
 	async fn suspend(&mut self) -> Result<()> {
 		self.visibility.suspend().await.map_err(Into::into)
 	}
-	/// The harness takes this lease back before the authority it gave up for a
-	/// model or plugin wait. So a Run waits behind an Authority Change here, while
-	/// it holds neither (ADR 0121).
+	/// After a model or plugin wait, the harness rechecks its Visibility Epoch
+	/// before reacquiring authority. The Run can wait behind an Authority Change
+	/// here without holding an authority transaction (ADR 0121).
 	async fn resume(&mut self) -> Result<()> {
 		if let Some(tenant) = self.tenant {
 			crate::database::authority_change::enter(&self.store.pool, tenant).await;

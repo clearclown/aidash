@@ -511,9 +511,6 @@ impl DispatchVisibility for Visibility {
 	async fn pending(&mut self) -> Result<Vec<Uuid>> {
 		panic!("admission does not reconcile")
 	}
-	async fn suspend(&mut self) -> Result<()> {
-		self.0.point("visibility.suspend").await
-	}
 }
 #[async_trait]
 impl GenerationDispatchRepository for World {

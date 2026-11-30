@@ -3536,6 +3536,13 @@
                 },
                 "type": "array"
               },
+              "activity_cursor": {
+                "type": ["string", "null"]
+              },
+              "activity_more": {
+                "default": false,
+                "type": "boolean"
+              },
               "checked_at": {
                 "format": "date-time",
                 "type": "string"
@@ -3577,6 +3584,8 @@
               "nodes",
               "edges",
               "activity",
+              "activity_cursor",
+              "activity_more",
               "unconfirmed",
               "next_cursor"
             ],
@@ -3727,6 +3736,13 @@
                 },
                 "type": "array"
               },
+              "activity_cursor": {
+                "type": ["string", "null"]
+              },
+              "activity_more": {
+                "default": false,
+                "type": "boolean"
+              },
               "checked_at": {
                 "format": "date-time",
                 "type": "string"
@@ -3768,6 +3784,8 @@
               "nodes",
               "edges",
               "activity",
+              "activity_cursor",
+              "activity_more",
               "unconfirmed",
               "next_cursor"
             ],
@@ -10910,7 +10928,7 @@
     "method": "GET",
     "name": "thread-get",
     "path": "/api/threads/{id}",
-    "query_parameters": [],
+    "query_parameters": ["events_before"],
     "responses": {
       "200": {
         "definitions": {
@@ -11204,6 +11222,14 @@
                   "$ref": "#/components/schemas/Unconfirmed"
                 },
                 "type": "array"
+              },
+              "next_event_cursor": {
+                "description": "Exclusive sequence boundary for older events, when the page is partial.",
+                "type": ["string", "null"]
+              },
+              "partial": {
+                "default": false,
+                "type": "boolean"
               }
             },
             "required": [
@@ -11211,7 +11237,9 @@
               "tasks",
               "events",
               "messages",
-              "unconfirmed"
+              "unconfirmed",
+              "next_event_cursor",
+              "partial"
             ],
             "type": "object"
           },
@@ -22860,8 +22888,7 @@
                   "path_outside_root",
                   "skill_invalid",
                   "skill_limit",
-                  "tool_invalid",
-                  "tool_limit"
+                  "tool_invalid"
                 ],
                 "type": "string"
               },
@@ -22873,6 +22900,11 @@
               {
                 "description": "The Agent's allowlist names a tool the server did not list.",
                 "enum": ["tool_not_listed"],
+                "type": "string"
+              },
+              {
+                "description": "A historical finding from before tool count limits were removed.",
+                "enum": ["tool_limit"],
                 "type": "string"
               },
               {
@@ -22954,7 +22986,7 @@
       "200": {
         "definitions": {
           "AttachListing": {
-            "description": "The answer of an attach-time listing. When it is `unavailable`, Read-only cannot be declared\nfor the server; `reason` is a typed cause code, never a URL or a response body:\n`connection_required` or `connection_scope_insufficient` (no usable OAuth Connection),\n`secret_unavailable` (the person has no personal secret of the named secret's name; the\nshared Tenant Secret is never used here), `secret_rejected` (the server refused the person's\nsecret), or a transport cause such as `unreachable`, `initialize_failed`, `invalid_response`,\n`forbidden` or `timeout`.",
+            "description": "The answer of an attach-time listing. When it is `unavailable`, Read-only cannot be declared\nfor the server; `reason` names a typed cause and any limit it hit:\n`connection_required` or `connection_scope_insufficient` (no usable OAuth Connection),\n`secret_unavailable` (the person has no personal secret of the named secret's name; the\nshared Tenant Secret is never used here), `secret_rejected` (the server refused the person's\nsecret), or a transport cause such as `unreachable`, `initialize_failed`, `invalid_response`,\n`forbidden` or `timeout`.",
             "oneOf": [
               {
                 "properties": {
@@ -25394,7 +25426,7 @@
               },
               "manifest": {
                 "$ref": "#/components/schemas/TransactionShare",
-                "description": "The participant's own share (ADR 0146)."
+                "description": "The participant's own share (ADR 0151)."
               },
               "phase": {
                 "type": "string"
@@ -28931,7 +28963,7 @@
     "method": "GET",
     "name": "state",
     "path": "/api/state",
-    "query_parameters": ["node"],
+    "query_parameters": ["events_before", "node"],
     "responses": {
       "200": {
         "definitions": {
@@ -30015,6 +30047,9 @@
               },
               "threads": {
                 "type": ["string", "null"]
+              },
+              "events": {
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -30022,7 +30057,8 @@
               "tasks",
               "runs",
               "human_requests",
-              "conversations"
+              "conversations",
+              "events"
             ],
             "type": "object"
           },
@@ -30690,6 +30726,9 @@
                   "$ref": "#/components/schemas/Thread"
                 },
                 "type": "array"
+              },
+              "partial": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -30704,7 +30743,8 @@
               "conversations",
               "events",
               "unconfirmed",
-              "next_cursors"
+              "next_cursors",
+              "partial"
             ],
             "type": "object"
           },
@@ -34288,8 +34328,7 @@
                   "path_outside_root",
                   "skill_invalid",
                   "skill_limit",
-                  "tool_invalid",
-                  "tool_limit"
+                  "tool_invalid"
                 ],
                 "type": "string"
               },
@@ -34301,6 +34340,11 @@
               {
                 "description": "The Agent's allowlist names a tool the server did not list.",
                 "enum": ["tool_not_listed"],
+                "type": "string"
+              },
+              {
+                "description": "A historical finding from before tool count limits were removed.",
+                "enum": ["tool_limit"],
                 "type": "string"
               },
               {
@@ -37084,13 +37128,20 @@
             "type": "string"
           },
           "EventPage": {
-            "description": "One read of the events, with the rows it could not confirm because a Node\ndid not answer (#770). The cursor to continue from is in a header.",
+            "description": "One read of the events, with the rows it could not confirm because a Node\ndid not answer (#770). The cursor also appears in the response header.",
             "properties": {
+              "cursor": {
+                "format": "int64",
+                "type": "integer"
+              },
               "events": {
                 "items": {
                   "$ref": "#/components/schemas/Event"
                 },
                 "type": "array"
+              },
+              "partial": {
+                "type": "boolean"
               },
               "unconfirmed": {
                 "items": {
@@ -37099,7 +37150,7 @@
                 "type": "array"
               }
             },
-            "required": ["events", "unconfirmed"],
+            "required": ["cursor", "partial", "events", "unconfirmed"],
             "type": "object"
           },
           "Unconfirmed": {
@@ -41989,7 +42040,7 @@
                 "type": "array"
               },
               "next_cursor": {
-                "description": "Resume scanning Home Grants, even if this page found no Home asks.",
+                "description": "Resume scanning Receiver Asks or Home Grants, even when this page found no asks.",
                 "type": ["string", "null"]
               }
             },

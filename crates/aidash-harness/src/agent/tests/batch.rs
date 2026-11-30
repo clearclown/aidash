@@ -1580,14 +1580,13 @@ async fn an_unsafe_call_is_reexecuted_after_a_not_delivered_attempt() {
 }
 
 /// An Authority Change takes the Tenant's policy exclusively; the Run's own
-/// shared lease would make it wait on itself, so the Run releases its leases
-/// around the call and takes them again after it, whatever the call answered
-/// (#1012).
+/// shared authority lease would make it wait on itself. The Run releases it
+/// for the call and rechecks visibility before reacquiring authority (#1012).
 #[rstest::rstest]
 #[case::answered(false)]
 #[case::refused(true)]
 #[tokio::test]
-async fn an_authority_change_runs_with_the_runs_leases_released(#[case] refused: bool) {
+async fn an_authority_change_runs_with_the_runs_authority_released(#[case] refused: bool) {
 	// Arrange
 	let lab = Lab::new(move |_, call| {
 		async move {
@@ -1637,7 +1636,7 @@ async fn an_ordinary_call_keeps_the_runs_leases() {
 }
 
 #[tokio::test]
-async fn a_scratch_read_releases_visibility_before_invoking_and_resumes_it_before_authority() {
+async fn a_scratch_read_rechecks_visibility_before_reacquiring_authority() {
 	let lab = Lab::echo();
 	let (bench, mut run) = bench(&lab, &["file_read"], 2, Some(ToolSlots::new(2)));
 	run.state.tool_mut().unwrap().response.tool_calls[0].arguments = json!({"path": "p0"});

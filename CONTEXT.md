@@ -569,6 +569,10 @@ _Avoid_: NAT pool, egress pool
 The record of one request that Sandboxed code makes through the Egress gateway to an External service. Its status is the one the client received, not the one the upstream answered. Like a Host connection's, the Run it names is the one the code says it is.
 _Avoid_: egress log, audit entry
 
+**Database fair share**:
+The share of a server process's database connections for Tenant work that each Tenant holding some gets while most of them are in use: an equal part of them, and never less than one. Otherwise nothing caps a Tenant. Work over its Tenant's share waits its turn behind the other Tenants, so many Tenants are served in rotation, and after a short wait it is refused with a reason naming the share. Connections for state changes and for maintenance are not shared out by Tenant.
+_Avoid_: connection limit, DB quota, connection quota
+
 **Retention Rules**:
 The rules for how long Aidash keeps content it holds only for a while. The deployment-wide periods are the same in every Offering unless whoever runs the deployment sets other finite periods, and they are also the longest any Tenant may keep. A Tenant may keep its own shorter periods. A change applies to everything already kept, not only to what is kept afterwards.
 _Avoid_: retention policy (collides with a memory policy's retention), TTL
@@ -584,6 +588,10 @@ _Avoid_: quarantine, exclusive run
 **Crash Loop Failure**:
 The terminal failure of a Run whose step never got saved across a bounded number of consecutive Lease Recoveries. The Run is not handed out again, and its failure says the worker kept stopping on that step.
 _Avoid_: crash (unqualified), poison Run, retries exhausted
+
+**Step Admission** (#1166, ADR 0153):
+A worker waiting, before it claims a Run, until the database can give that step every connection it may hold at once. A step that cannot be admitted waits; it never starts and then fails for lack of a connection.
+_Avoid_: worker slots, throttling, concurrency limit
 
 ### Preview
 
@@ -1086,7 +1094,11 @@ _Avoid_: digest, dashboard, status report (a message an Agent writes)
 A set of Thread, Task and Run changes on one or more Nodes that a coordinator Node commits on all of them or on none. The submitter's manifest names every change; only the coordinator holds it.
 _Avoid_: distributed transaction (fine in prose), saga, batch
 
-**Transaction Share** (#1107, ADR 0146):
+**Visibility Epoch** (#1166, ADR 0153):
+A number that moves forward each time an Atomic Transaction commits on a Node. A unit of work remembers the number it started at; if the number has moved when it next touches the database, it discards what it saw and starts again, so it never mixes what it saw before and after one Atomic Transaction.
+_Avoid_: read lease, visibility lock, gate lease
+
+**Transaction Share** (#1107, ADR 0151):
 What one participant of an Atomic Transaction holds: the transaction header, every participant's Seal and only its own changes. A Task completion in that share carries its Completion Message text. Other participants see the corresponding Claim in the Seal.
 _Avoid_: manifest (the coordinator's whole list), slice
 
