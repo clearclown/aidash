@@ -456,6 +456,14 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		})?;
 		Ok((media_type.to_owned(), bytes))
 	}
+	async fn reference_document_readable(
+		&mut self,
+		source: &aidash_domain::media::ReferenceDocumentSource,
+	) -> Result<bool> {
+		// Reference Documents are read only in Runs of their Agent version.
+		let run = self.run.metadata();
+		Ok(run.agent_id == source.agent_id && run.agent_version == source.agent_version)
+	}
 	async fn page_image(
 		&mut self,
 		selection: &aidash_domain::media::PageImageSelection,

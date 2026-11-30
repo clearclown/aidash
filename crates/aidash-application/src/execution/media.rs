@@ -306,7 +306,8 @@ pub async fn selected(
 	let files = if selections.is_empty()
 		|| selections.iter().any(|selection| {
 			matches!(selection, ModelMedia::File(_))
-				|| matches!(selection, ModelMedia::PageImage(page) if page.drive_entry.is_none())
+				|| matches!(selection, ModelMedia::PageImage(page)
+					if page.drive_entry.is_none() && page.reference_document.is_none())
 		}) {
 		scope.current_files().await?
 	} else {
@@ -360,12 +361,16 @@ pub async fn selected(
 			}
 			ModelMedia::PageImage(selection) => {
 				// The page shows a Reference file only while the Run can still
-				// read it; a Drive source is checked by the scope (#1168).
-				if selection.drive_entry.is_none()
-					&& !files
+				// read it, and a Reference Document only to Runs of its Agent
+				// version; a Drive source is checked by the scope (#1168).
+				let readable = match (&selection.reference_document, selection.drive_entry) {
+					(Some(source), _) => scope.reference_document_readable(source).await?,
+					(None, Some(_)) => true,
+					(None, None) => files
 						.iter()
-						.any(|file| file.digest == selection.source_digest)
-				{
+						.any(|file| file.digest == selection.source_digest),
+				};
+				if !readable {
 					return Err(Error::NotFound("file unavailable".into()));
 				}
 				let bytes = scope.page_image(selection).await?;

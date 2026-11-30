@@ -6,6 +6,8 @@ use rstest::rstest;
 #[case::reference_staging("reference", "reference_staging", true)]
 #[case::reference_original("reference", "reference_original", true)]
 #[case::reference_extraction("reference", "reference_extraction", true)]
+#[case::page_image("page_images", "page_image", true)]
+#[case::page_image_not_an_original("page_images", "reference_original", false)]
 #[case::wrong_transfer_owner("transfer_out", "transfer_staging", false)]
 #[case::published_working("reference", "working", false)]
 #[case::published_received("transfer_in", "received", false)]

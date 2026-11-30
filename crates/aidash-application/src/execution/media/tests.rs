@@ -633,6 +633,12 @@ impl SelectedMediaScope for FileScope {
 		}
 		Ok(self.content[&file].clone())
 	}
+	async fn reference_document_readable(
+		&mut self,
+		source: &aidash_domain::media::ReferenceDocumentSource,
+	) -> Result<bool> {
+		Ok(source.agent_id == "research" && source.agent_version == "1.0.0")
+	}
 	async fn page_image(
 		&mut self,
 		_selection: &aidash_domain::media::PageImageSelection,
@@ -1051,6 +1057,7 @@ fn page(source_digest: String) -> ModelMedia {
 		source_path: "references/book.pdf".into(),
 		source_digest,
 		drive_entry: None,
+		reference_document: None,
 	})
 }
 
@@ -1065,6 +1072,35 @@ async fn a_page_image_of_a_bound_reference_is_sent_as_a_labelled_png(mut file_sc
 			json!({"text":"Page 3 of references/book.pdf (drawn at 150 dpi)"}),
 			json!({"image":"image/png","bytes":image().content}),
 		]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_reference_document_page_is_sent_only_to_runs_of_its_agent_version(
+	mut file_scope: FileScope,
+) {
+	let ModelMedia::PageImage(mut page) = page("e".repeat(64)) else {
+		unreachable!()
+	};
+	page.reference_document = Some(aidash_domain::media::ReferenceDocumentSource {
+		agent_id: "other".into(),
+		agent_version: "1.0.0".into(),
+	});
+	let error = selected(&mut file_scope, &[ModelMedia::PageImage(page.clone())])
+		.await
+		.unwrap_err();
+	assert!(matches!(error, Error::NotFound(_)), "{error:?}");
+	page.reference_document = Some(aidash_domain::media::ReferenceDocumentSource {
+		agent_id: "research".into(),
+		agent_version: "1.0.0".into(),
+	});
+	assert_eq!(
+		selected(&mut file_scope, &[ModelMedia::PageImage(page)])
+			.await
+			.unwrap()
+			.len(),
+		2
 	);
 }
 

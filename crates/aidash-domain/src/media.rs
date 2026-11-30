@@ -85,6 +85,18 @@ pub struct PageImageSelection {
 	/// The inference that uses the page checks the source is still readable.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub drive_entry: Option<Uuid>,
+	/// The Agent version whose Reference Documents the page was drawn from.
+	/// Only Runs of that version may use it (#1168 decision 15).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reference_document: Option<ReferenceDocumentSource>,
+}
+
+/// The Agent version a Reference Document belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceDocumentSource {
+	pub agent_id: String,
+	pub agent_version: String,
 }
 
 /// A Drive image selected by its immutable entry and digest.
@@ -176,6 +188,7 @@ mod tests {
 			source_path: "references/book.pdf".into(),
 			source_digest: "b".repeat(64),
 			drive_entry: None,
+			reference_document: None,
 		});
 		let stored = serde_json::to_value(&page).unwrap();
 		assert_eq!(serde_json::from_value::<ModelMedia>(stored).unwrap(), page);

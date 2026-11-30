@@ -141,10 +141,10 @@ async fn read(store: &Store, access: &mut Access, run: &Run, input: Value) -> Re
 }
 
 /// Draw one page of a Drive PDF on the Runner for the next inference (#1168
-/// decision 8). The image is kept in the reading Run's Tenant by its digest.
+/// decision 8). The image is a cached object the reading Run's Tenant owns.
 async fn page_image(
 	store: &Store,
-	access: &Access,
+	access: &mut Access,
 	grant: &db::Grant,
 	entry: &db::Entry,
 	location: &aidash_domain::drive::FileLocation,
@@ -166,14 +166,14 @@ async fn page_image(
 		entry.file.size as u64,
 	)
 	.await?;
-	let rendered =
-		extraction::render_page(store, &access.identity.tenant, &mut source, page).await?;
+	let rendered = extraction::render_page(store, access, &mut source, page).await?;
 	let selection = aidash_domain::media::PageImageSelection {
 		page_image: rendered.digest.clone(),
 		page,
 		source_path: format!("Drive {}:{}", location.node, entry.file.path),
 		source_digest: entry.file.digest.clone(),
 		drive_entry: Some(entry.id),
+		reference_document: None,
 	};
 	Ok(
 		json!({"status":"completed","file":entry.file,"page":page,"page_count":rendered.page_count,

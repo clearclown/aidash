@@ -381,7 +381,7 @@ impl FileScopePort for Scope<'_> {
 			.await?;
 		let tenant = self.access.identity.tenant.clone();
 		let mut source = extraction::BlobSource::new(store, &tenant, &row.digest, row.size).await?;
-		extraction::render_page(store, &tenant, &mut source, page)
+		extraction::render_page(store, self.access, &mut source, page)
 			.await
 			.map_err(Into::into)
 	}

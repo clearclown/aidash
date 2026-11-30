@@ -2,16 +2,24 @@
 //! store (#1168 decisions 6–8). Reference files, Drive files and Reference
 //! Documents are all stored there by digest, so one adapter serves them all.
 //! The caller authorizes the document before handing it here.
-use crate::{Error, Result, store::Store};
+use crate::{
+	Error, Result, apps::execution::repositories::core_records as records,
+	authorization::access::Access, store::Store,
+};
 use aidash_application::{
 	capabilities::extraction::{
-		self as use_cases, Collected, Extracted, OneShot, Original, OriginalSource,
+		self as use_cases, Collected, Held, OneShot, Original, OriginalSource, OutputSink,
 	},
 	ports::blob_store::BlobStore,
 };
-use aidash_domain::capabilities::extraction::{OUTPUT_PART_BYTES, RenderedPage};
+use aidash_domain::capabilities::{
+	extraction::{OUTPUT_PART_BYTES, PAGE_IMAGE_DPI, PAGE_IMAGE_MEDIA_TYPE, RenderedPage},
+	operations::{FileScope, MountedFile},
+};
+use serde_json::json;
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
+use uuid::Uuid;
 
 /// One document in the Tenant's blob store, read in parts.
 pub(crate) struct BlobSource {
@@ -66,18 +74,14 @@ impl OriginalSource for BlobSource {
 	}
 }
 
-/// The Runner, verified against this Deployment's execution profile, and its
-/// own operation limit.
-async fn runner(store: &Store) -> Result<(aidash_integrations::runner::RunnerHttp, u64)> {
-	// Like Reference extraction, nothing reaches the Runner while admission is off.
+/// The Runner, verified against this Deployment's execution profile. Like
+/// Reference extraction, nothing reaches it while admission is off.
+async fn runner(store: &Store) -> Result<aidash_integrations::runner::RunnerHttp> {
 	if !store.capabilities.0.admission {
 		return Err(Error::Conflict("CAPABILITIES_DISABLED".into()));
 	}
-	let health = super::operations::verified_health(store, false).await?;
-	let maximum_seconds = health["maximum_seconds"].as_u64().ok_or_else(|| {
-		Error::Conflict("RUNTIME_UNAVAILABLE: the Runner names no operation limit".into())
-	})?;
-	Ok((crate::bootstrap::operation_runner(store)?, maximum_seconds))
+	super::operations::verified_health(store, false).await?;
+	crate::bootstrap::operation_runner(store)
 }
 
 /// Whether an admitted Runner can take extraction now. Callers check this once
@@ -87,45 +91,107 @@ pub(crate) async fn ready(store: &Store) -> Result<()> {
 	runner(store).await.map(|_| ())
 }
 
-/// Extract a document on the Runner and return its summary and its text. The
-/// text of a book is a few megabytes, far less than the PDF; the document
-/// itself is staged in parts and never held whole (#1168 decisions 6, 7).
-pub(crate) async fn extract_text(
+/// Count and extract a document on the Runner and leave its text there to be
+/// streamed in parts (#1168 decisions 6, 7). The document is staged in parts
+/// and never held whole. Call [`release`] once done.
+pub(crate) async fn extract_held(
 	store: &Store,
 	tenant: &str,
 	source: &mut BlobSource,
-	limit: Option<u64>,
-) -> Result<(Extracted, String)> {
-	let (transport, maximum_seconds) = runner(store).await?;
+) -> Result<Held> {
+	let transport = runner(store).await?;
 	let shot = OneShot {
 		transport: &transport,
 		tenant,
-		maximum_seconds,
 	};
 	let original = source.original.clone();
-	let mut sink = Collected {
-		limit,
-		..Collected::default()
-	};
-	let extracted = use_cases::extract_once(&shot, source, &original, &mut sink).await?;
-	let text = String::from_utf8(sink.bytes)
-		.map_err(|_| Error::Conflict("EXTRACTION_OUTPUT_CHANGED".into()))?;
-	Ok((extracted, text))
+	use_cases::extract_held(&shot, source, &original)
+		.await
+		.map_err(Into::into)
 }
 
-/// Draw one page on the Runner and keep the PNG in the Tenant's blob store by
-/// its digest, where the next inference reads it (#1168 decision 8).
-pub(crate) async fn render_page(
+/// Stream a held extraction's text into `sink`.
+pub(crate) async fn stream_text(
 	store: &Store,
 	tenant: &str,
+	held: &Held,
+	sink: &mut dyn OutputSink,
+) -> Result<()> {
+	let transport = crate::bootstrap::operation_runner(store)?;
+	let shot = OneShot {
+		transport: &transport,
+		tenant,
+	};
+	use_cases::stream_text(&shot, held, sink)
+		.await
+		.map_err(Into::into)
+}
+
+/// Remove a held extraction from the Runner.
+pub(crate) async fn release(store: &Store, tenant: &str, held: &Held) {
+	if let Ok(transport) = crate::bootstrap::operation_runner(store) {
+		let shot = OneShot {
+			transport: &transport,
+			tenant,
+		};
+		use_cases::release(&shot, held).await;
+	}
+}
+
+/// The cache of one document's page images in the reading Tenant: a record
+/// keyed by the document's digest, holding one stored object per page and
+/// resolution (#1168 decision 8).
+fn cache_id(tenant: &str, digest: &str) -> Uuid {
+	Uuid::new_v5(
+		&Uuid::NAMESPACE_OID,
+		format!("page_images\0{tenant}\0{digest}").as_bytes(),
+	)
+}
+
+/// Draw one page on the Runner, or reuse the image drawn before, and keep it as
+/// an object the reading Tenant owns: it counts against the Tenant's storage
+/// like any capability object, and the object reclamation removes it once it
+/// has gone unused for the Deployment's recovery window.
+pub(crate) async fn render_page(
+	store: &Store,
+	access: &mut Access,
 	source: &mut BlobSource,
 	page: u32,
 ) -> Result<RenderedPage> {
-	let (transport, maximum_seconds) = runner(store).await?;
+	let tenant = access.identity.tenant.clone();
+	let source_digest = source.original.digest.clone();
+	let id = cache_id(&tenant, &source_digest);
+	let key = format!("{page}@{PAGE_IMAGE_DPI}");
+	let expires_at = chrono::Utc::now()
+		+ chrono::Duration::seconds(store.capabilities.0.recovery_seconds as i64);
+	let cached = match records::get(access, id, "page_images").await {
+		Ok(record) => Some(record),
+		Err(Error::NotFound(_)) => None,
+		Err(error) => return Err(error),
+	};
+	if let Some(mut record) = cached.clone()
+		&& let Some(image) = record.data["images"].get(&key).cloned()
+	{
+		let image: MountedFile = serde_json::from_value(image)?;
+		let blobs = store.capabilities.blob_store().await?;
+		let digest = image
+			.digest
+			.parse()
+			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+		if blobs.exists(&tenant, digest).await? {
+			record.expires_at = Some(expires_at);
+			records::update(access, &mut record).await?;
+			return Ok(RenderedPage {
+				digest: image.digest,
+				size: image.size,
+				page_count: record.data["page_count"].as_u64().map(|pages| pages as u32),
+			});
+		}
+	}
+	let transport = runner(store).await?;
 	let shot = OneShot {
 		transport: &transport,
-		tenant,
-		maximum_seconds,
+		tenant: &tenant,
 	};
 	let original = source.original.clone();
 	let mut sink = Collected::default();
@@ -135,17 +201,46 @@ pub(crate) async fn render_page(
 		.clone()
 		.ok_or_else(|| Error::Conflict("PAGE_IMAGE_FAILED".into()))?;
 	let size = sink.bytes.len() as u64;
-	let blobs = store.capabilities.blob_store().await?;
-	blobs
-		.put_if_absent(
-			tenant,
-			digest
-				.parse()
-				.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?,
-			size,
-			Box::pin(std::io::Cursor::new(sink.bytes)),
-		)
+	let mut object = store
+		.capabilities
+		.begin_object(access, None, "page_image", size)
 		.await?;
+	object.write_block(&sink.bytes).await?;
+	let (file_id, digest) = object.finish(access, Some(&digest)).await?;
+	let image = MountedFile {
+		file_id,
+		path: format!("page-{page}.png"),
+		digest: digest.clone(),
+		size,
+		media_type: PAGE_IMAGE_MEDIA_TYPE.into(),
+		scope: FileScope::References,
+		provenance: json!({"kind":"page_image","source":source_digest,"page":page,"dpi":PAGE_IMAGE_DPI}),
+	};
+	match cached {
+		Some(mut record) => {
+			if !record.data["images"].is_object() {
+				record.data["images"] = json!({});
+			}
+			record.data["images"][&key] = json!(image);
+			record.data["page_count"] = json!(summary.page_count);
+			record.data["objects_released"] = json!(false);
+			record.state = "ready".into();
+			record.expires_at = Some(expires_at);
+			records::update(access, &mut record).await?;
+		}
+		None => {
+			records::insert(
+				access,
+				id,
+				None,
+				"page_images",
+				"ready",
+				json!({"source":source_digest,"images":{key:image},"page_count":summary.page_count}),
+				Some(expires_at),
+			)
+			.await?;
+		}
+	}
 	Ok(RenderedPage {
 		digest,
 		size,
