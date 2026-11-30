@@ -188,55 +188,6 @@ pub async fn chunk(
 	.await;
 	finish(scope, result).await
 }
-/// A verified snapshot of the staged Thread Attachments.
-pub enum Staged {
-	/// The delivery already committed: its stored view.
-	Committed(Value),
-	Ready {
-		description: Box<Description>,
-		files: Vec<(FileEntry, Vec<u8>)>,
-	},
-}
-/// Verify a delivery's complete bytes before the Home creates attachments.
-pub async fn staged_files(
-	repository: &dyn ReceiverRepository,
-	source: &str,
-	input: Identity,
-) -> Result<Staged> {
-	require_admission(repository)?;
-	let (mut scope, record, description) = current(repository, source, &input).await?;
-	let result = async {
-		if record.state == "committed" {
-			return Ok(Staged::Committed(view(&record)));
-		}
-		if record.state != "staging" || description.expires_at <= Utc::now() {
-			return Err(Error::Conflict("TRANSFER_UNAVAILABLE".into()));
-		}
-		let mut files = Vec::with_capacity(description.files.len());
-		for (index, file) in description.files.iter().enumerate() {
-			let mut bytes = Vec::with_capacity(usize::try_from(file.size).unwrap_or(0));
-			let mut offset = 0;
-			while offset < file.size {
-				let chunk: FileEntry = serde_json::from_value(
-					record.data["chunks"][format!("{index}:{offset}")].clone(),
-				)
-				.map_err(|_| Error::Conflict("TRANSFER_INCOMPLETE".into()))?;
-				bytes.extend_from_slice(&scope.read_file(&chunk).await?);
-				offset += chunk.size;
-			}
-			if bytes.len() as u64 != file.size || chunk_digest(&bytes) != file.digest {
-				return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-			}
-			files.push((file.clone(), bytes));
-		}
-		Ok(Staged::Ready {
-			description: Box::new(description.clone()),
-			files,
-		})
-	}
-	.await;
-	finish(scope, result).await
-}
 /// Second half: record the delivery as committed under `receipt` and release what it reserved.
 /// A repeat finds it committed and returns the stored view, never a second receipt.
 pub async fn settle(

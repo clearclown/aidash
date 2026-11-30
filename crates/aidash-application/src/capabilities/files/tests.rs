@@ -661,9 +661,10 @@ async fn message_files_are_bounded_snapshots_of_scratch_paths() {
 	let files = snapshot_message_files(&mut scope, &run, std::slice::from_ref(&file.path))
 		.await
 		.unwrap();
-	assert_eq!(files[0].0.path, file.path);
-	assert_eq!(files[0].1, b"abcdefgh");
-	assert_eq!(runtime.calls(), ["file_manifest", "file_read"]);
+	assert_eq!(files.files[0].0.path, file.path);
+	assert_eq!(files.files[0].0.size, 8);
+	assert_eq!(files.part(0, 0).await.unwrap(), b"abcdefgh");
+	assert_eq!(runtime.calls(), ["file_manifest", "file_read", "file_read"]);
 	assert_eq!(scope.opens, 0);
 
 	assert!(matches!(
@@ -675,14 +676,29 @@ async fn message_files_are_bounded_snapshots_of_scratch_paths() {
 		snapshot_message_files(&mut scope, &run, &vec![file.path; 9])
 			.await
 			.unwrap()
+			.files
 			.len(),
 		9
 	);
+	// A large file is named, not read: it is read part by part as it is sent.
 	runtime.file("large.txt", &vec![0; 8 * 1024 * 1024 + 1]);
 	let large = snapshot_message_files(&mut scope, &run, &["large.txt".into()])
 		.await
 		.unwrap();
-	assert_eq!(large[0].1.len(), 8 * 1024 * 1024 + 1);
+	assert_eq!(large.files[0].0.size, 8 * 1024 * 1024 + 1);
+	let mut offset = 0;
+	while offset < large.files[0].0.size {
+		let part = large.part(0, offset).await.unwrap();
+		assert!(part.len() <= crate::capabilities::pod::files::CHUNK_BYTES);
+		offset += part.len() as u64;
+	}
+	assert_eq!(offset, 8 * 1024 * 1024 + 1);
+	// A file that changed size since it was named is refused.
+	runtime.file("large.txt", b"short");
+	assert!(matches!(
+		large.part(0, 0).await,
+		Err(Error::Conflict(code)) if code == "FILE_CHANGED"
+	));
 }
 
 #[tokio::test]
@@ -698,7 +714,7 @@ async fn committed_message_replay_never_reopens_a_changed_or_deleted_file() {
 		.await
 		.unwrap()
 		.unwrap();
-	assert_eq!(first[0].1, b"abcdefgh");
+	assert_eq!(first.files[0].0.size, 8);
 	scope
 		.cache(key, digest, &json!({"sent":true}))
 		.await

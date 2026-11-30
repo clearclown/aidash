@@ -3,6 +3,7 @@ use super::pod::files as pod_files;
 use crate::{
 	Error, Result,
 	ports::capabilities::{
+		execution_pod::ManifestFile,
 		files::{Action, FileScopePort, VerifiedFile},
 		pod_operations::PodContext,
 	},
@@ -1062,7 +1063,24 @@ impl VerifiedFile for MemoryReader {
 		self.offset = self.bytes.len().min(self.offset + count);
 	}
 }
-/// Read a stable snapshot of each requested Scratch Space file.
+/// The Scratch Space files a message attaches. Each is named by its size and
+/// digest here and read part by part as it is sent, so no file is held whole
+/// (#1168); what arrives must match the digest.
+pub struct MessageFiles {
+	pub pod: PodContext,
+	pub files: Vec<(FileEntry, ManifestFile)>,
+}
+impl MessageFiles {
+	/// The bytes of file `index` from `offset`, at most one Runner part.
+	pub async fn part(&self, index: usize, offset: u64) -> Result<Vec<u8>> {
+		let (_, file) = self
+			.files
+			.get(index)
+			.ok_or_else(|| Error::Invalid("message file index out of range".into()))?;
+		pod_files::read_part(&self.pod, file, offset).await
+	}
+}
+/// Name each requested Scratch Space file for a message.
 /// A committed message receipt is checked before reading mutable files; the
 /// owner must cache the receipt in the same transaction as the message.
 pub async fn snapshot_message_files_once(
@@ -1072,7 +1090,7 @@ pub async fn snapshot_message_files_once(
 	digest: &str,
 	committed: bool,
 	paths: &[String],
-) -> Result<Option<Vec<(FileEntry, Vec<u8>)>>> {
+) -> Result<Option<MessageFiles>> {
 	if scope.cached(key, digest).await?.is_some() || committed {
 		return Ok(None);
 	}
@@ -1083,7 +1101,7 @@ pub async fn snapshot_message_files(
 	scope: &mut dyn FileScopePort,
 	run: &RunMetadata,
 	paths: &[String],
-) -> Result<Vec<(FileEntry, Vec<u8>)>> {
+) -> Result<MessageFiles> {
 	// No count or size cap: Tenant storage bounds the attachments these become
 	// (#1168 decision 12).
 	if !settings(scope, run).await?.core_capabilities.files {
@@ -1093,23 +1111,29 @@ pub async fn snapshot_message_files(
 		.pod(run)
 		.await?
 		.ok_or_else(|| Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into()))?;
-	let mut result = Vec::with_capacity(paths.len());
+	let mut files = Vec::with_capacity(paths.len());
 	for path in paths {
-		let (digest, bytes) = pod_files::read_snapshot(&pod, path, u64::MAX).await?;
+		let file = pod_files::snapshot_file(&pod, path).await?;
+		// The first part tells an image by its signature.
+		let head = if file.size == 0 {
+			Vec::new()
+		} else {
+			pod_files::read_part(&pod, &file, 0).await?
+		};
 		let entry = FileEntry {
 			file_id: Uuid::new_v4(),
 			path: path.clone(),
-			digest,
-			size: bytes.len() as u64,
+			digest: file.sha256.clone(),
+			size: file.size,
 			scope: FileScope::Received,
-			media_type: aidash_domain::provider::detect_image(&bytes)
+			media_type: aidash_domain::provider::detect_image(&head)
 				.unwrap_or("application/octet-stream")
 				.into(),
 			provenance: json!({"kind":"scratch", "scratch_space_id":pod.scratch_space_id()}),
 		};
-		result.push((entry, bytes));
+		files.push((entry, file));
 	}
-	Ok(result)
+	Ok(MessageFiles { pod, files })
 }
 #[cfg(test)]
 mod tests;

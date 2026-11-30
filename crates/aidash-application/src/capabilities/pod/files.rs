@@ -6,7 +6,7 @@ use crate::{
 	ports::capabilities::{
 		execution_pod::{
 			ExecutionPodError, ExecutionPodErrorCode, FileManifestRequest, FilePatchRequest,
-			FileReadRequest, FileSearchRequest, FileWriteRequest, SearchPosition,
+			FileReadRequest, FileSearchRequest, FileWriteRequest, ManifestFile, SearchPosition,
 		},
 		pod_operations::PodContext,
 	},
@@ -151,6 +151,28 @@ pub async fn read_snapshot(
 	max_bytes: u64,
 ) -> Result<(String, Vec<u8>)> {
 	use sha2::{Digest as _, Sha256};
+	let file = snapshot_file(context, path).await?;
+	if file.size > max_bytes {
+		return Err(Error::Invalid(
+			"Scratch Space file read exceeds its byte limit".into(),
+		));
+	}
+	let mut bytes = Vec::with_capacity(file.size as usize);
+	while (bytes.len() as u64) < file.size {
+		let block = read_part(context, &file, bytes.len() as u64).await?;
+		bytes.extend(block);
+	}
+	let digest = format!("{:x}", Sha256::digest(&bytes));
+	if digest != file.sha256 {
+		return Err(Error::Conflict("FILE_CHANGED".into()));
+	}
+	Ok((digest, bytes))
+}
+
+/// The size and SHA-256 of one Scratch Space file, without reading it. Read
+/// it with [`read_part`] and check the digest of what arrives: a file that
+/// changes while it is read is refused with `FILE_CHANGED`.
+pub async fn snapshot_file(context: &PodContext, path: &str) -> Result<ManifestFile> {
 	aidash_domain::registry::rules::validate_path(path)?;
 	let manifest = FileManifestRequest {
 		scratch_space_id: context.scratch_space_id().to_owned(),
@@ -171,37 +193,26 @@ pub async fn read_snapshot(
 	if file.path != path || discovered.truncated {
 		return Err(Error::Invalid(format!("Path must name one file: {path}")));
 	}
-	if file.size > max_bytes {
-		return Err(Error::Invalid(
-			"Scratch Space file read exceeds its byte limit".into(),
-		));
-	}
-	let mut bytes = Vec::with_capacity(file.size as usize);
-	while (bytes.len() as u64) < file.size {
-		let offset = bytes.len() as u64;
-		let input = FileReadRequest {
-			scratch_space_id: context.scratch_space_id().to_owned(),
-			path: path.to_owned(),
-			offset: Some(offset),
-			limit: (file.size - offset).min(CHUNK_BYTES as u64) as u32,
-		};
-		let chunk = in_pod!(context, context.runtime.file_read(&input))?;
-		let block = STANDARD
-			.decode(chunk.data)
-			.map_err(|_| Error::External("invalid Runner file encoding".into()))?;
-		if chunk.size != file.size
-			|| block.is_empty()
-			|| block.len() as u64 > u64::from(input.limit)
-		{
-			return Err(Error::Conflict("FILE_CHANGED".into()));
-		}
-		bytes.extend(block);
-	}
-	let digest = format!("{:x}", Sha256::digest(&bytes));
-	if digest != file.sha256 {
+	Ok(file.clone())
+}
+
+/// The bytes of `file` from `offset`, at most [`CHUNK_BYTES`]; never empty
+/// before the end. A file whose size changed is refused with `FILE_CHANGED`.
+pub async fn read_part(context: &PodContext, file: &ManifestFile, offset: u64) -> Result<Vec<u8>> {
+	let input = FileReadRequest {
+		scratch_space_id: context.scratch_space_id().to_owned(),
+		path: file.path.clone(),
+		offset: Some(offset),
+		limit: file.size.saturating_sub(offset).min(CHUNK_BYTES as u64) as u32,
+	};
+	let chunk = in_pod!(context, context.runtime.file_read(&input))?;
+	let block = STANDARD
+		.decode(chunk.data)
+		.map_err(|_| Error::External("invalid Runner file encoding".into()))?;
+	if chunk.size != file.size || block.is_empty() || block.len() as u64 > u64::from(input.limit) {
 		return Err(Error::Conflict("FILE_CHANGED".into()));
 	}
-	Ok((digest, bytes))
+	Ok(block)
 }
 
 /// Search Scratch Space files. In `path` mode the query matches paths, listed

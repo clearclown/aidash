@@ -805,7 +805,7 @@ impl WorkerAuthority {
 		let Some(snapshots) = snapshots else {
 			return Ok(None);
 		};
-		if let Some((file, _)) = snapshots.iter().find(|(file, _)| {
+		if let Some((file, _)) = snapshots.files.iter().find(|(file, _)| {
 			file.media_type.starts_with("image/") && !descriptions.contains_key(&file.path)
 		}) {
 			return Err(Error::Invalid(format!(
@@ -941,7 +941,7 @@ impl WorkerAuthority {
 		};
 		// An Agent describes every image it posts, so people and Agents that
 		// cannot see it can still find and understand it (#622 decision 7).
-		if let Some((file, _)) = snapshots.iter().find(|(file, _)| {
+		if let Some((file, _)) = snapshots.files.iter().find(|(file, _)| {
 			file.media_type.starts_with("image/") && !descriptions.contains_key(&file.path)
 		}) {
 			let missing = Error::Invalid(format!(
@@ -952,8 +952,8 @@ impl WorkerAuthority {
 		}
 		let mut lease = crate::collaboration::access::Lease::from_access(access);
 		let result: Result<()> = async {
-			let mut ids = Vec::with_capacity(snapshots.len());
-			for (index, (file, bytes)) in snapshots.iter().enumerate() {
+			let mut ids = Vec::with_capacity(snapshots.files.len());
+			for (index, (file, _)) in snapshots.files.iter().enumerate() {
 				let filename = file.path.rsplit('/').next().unwrap_or("").to_owned();
 				let input = crate::collaboration::ChannelAttachmentUploadQuery {
 					filename,
@@ -961,13 +961,14 @@ impl WorkerAuthority {
 					idempotency_key: operation_id(run.id, key, index),
 					description: descriptions.get(&file.path).cloned(),
 				};
-				let attachment = crate::collaboration::attachments::upload_for_run(
+				let attachment = crate::collaboration::attachments::stream_for_run(
 					store,
 					&mut lease,
 					run.thread_id,
 					input,
-					bytes,
-					Some(run.id),
+					&snapshots,
+					index,
+					run.id,
 				)
 				.await?;
 				ids.push(attachment.id);
