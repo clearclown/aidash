@@ -521,12 +521,19 @@ async fn dispatch(
 				serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
 			if selection.scope == FileScope::ReferenceDocuments {
 				let documents = reference_documents(scope, run, area).await?;
+				// As for Reference files: the search returns at its slice with a
+				// cursor (#1168 decision 10); this only ends a stalled read.
+				let stalled = 2 * scope.limits()?.search_seconds;
 				return tokio::time::timeout(
-					std::time::Duration::from_secs(scope.limits()?.search_seconds),
+					std::time::Duration::from_secs(stalled),
 					search(scope, &documents, selection),
 				)
 				.await
-				.map_err(|_| Error::Invalid("SEARCH_TIME_LIMIT".into()))?;
+				.map_err(|_| {
+					Error::Invalid(format!(
+						"SEARCH_STALLED: a Reference Document did not answer within {stalled} s; retry"
+					))
+				})?;
 			}
 			if selection.scope != FileScope::References {
 				return Err(Error::Invalid(
