@@ -119,6 +119,15 @@ impl StagingScope for NativeStaging<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn copy_texts(
+		&mut self,
+		original: &Entry,
+		entry: &Entry,
+	) -> aidash_application::Result<()> {
+		copy_texts(self.tx, original, entry)
+			.await
+			.map_err(Into::into)
+	}
 	async fn save_provenance(
 		&mut self,
 		entry: &Entry,
@@ -201,6 +210,15 @@ impl StagingScope for NativeDefinitions<'_, &Store> {
 		documents: Value,
 	) -> aidash_application::Result<()> {
 		insert_documents(&mut self.access.tx, entry, documents)
+			.await
+			.map_err(Into::into)
+	}
+	async fn copy_texts(
+		&mut self,
+		original: &Entry,
+		entry: &Entry,
+	) -> aidash_application::Result<()> {
+		copy_texts(&mut self.access.tx, original, entry)
 			.await
 			.map_err(Into::into)
 	}
@@ -399,6 +417,56 @@ async fn documents(
 		.await?
 	};
 	Ok(documents)
+}
+/// Copy the stored Reference Document texts of the original knowledge row to
+/// the installed copy, in the same Tenant scope as its documents.
+async fn copy_texts(
+	tx: &mut crate::database::native::Transaction,
+	original: &Entry,
+	entry: &Entry,
+) -> Result<()> {
+	crate::database::native::query(
+		&Query::insert()
+			.into_table(Alias::new("agent_knowledge_texts"))
+			.columns(
+				[
+					"tenant",
+					"agent_id",
+					"agent_version",
+					"document_index",
+					"size",
+					"sha256",
+					"bytes",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.column(Alias::new("tenant"))
+					.expr(SimpleExpr::CustomWithExpr(
+						"(?)".to_owned(),
+						vec![Expr::value(entry.id.clone()).into()],
+					))
+					.expr(SimpleExpr::CustomWithExpr(
+						"(?)".to_owned(),
+						vec![Expr::value(entry.version.clone()).into()],
+					))
+					.columns(["document_index", "size", "sha256", "bytes"].map(Alias::new))
+					.from(Alias::new("agent_knowledge_texts"))
+					.and_where(SimpleExpr::CustomWithExpr(
+						"(tenant=current_setting('aidash.tenant', true) AND agent_id=? AND agent_version=?)".to_owned(),
+						vec![
+							Expr::value(original.id.clone()).into(),
+							Expr::value(original.version.clone()).into(),
+						],
+					))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(())
 }
 async fn insert_documents(
 	tx: &mut crate::database::native::Transaction,

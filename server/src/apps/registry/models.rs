@@ -4,6 +4,8 @@ mod agent_knowledge;
 pub use agent_knowledge::AgentKnowledge;
 mod agent_knowledge_images;
 pub use agent_knowledge_images::AgentKnowledgeImage;
+mod agent_knowledge_texts;
+pub use agent_knowledge_texts::AgentKnowledgeText;
 mod agent_plugin_copies;
 pub use agent_plugin_copies::AgentPluginCopy;
 mod registry;

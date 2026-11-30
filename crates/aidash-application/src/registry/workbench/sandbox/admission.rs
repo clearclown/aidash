@@ -300,7 +300,12 @@ async fn prepare(
 	});
 	let documents: Vec<aidash_domain::registry::ReferenceDocument> =
 		serde_json::from_value(draft.documents.clone())?;
-	let visible = aidash_domain::registry::knowledge::visible_documents(&documents)?;
+	// A test request carries what a Run would: the documents, or their table
+	// of contents when they are too large to send whole (#624).
+	let visible = crate::registry::personal::render_inline(
+		&documents,
+		&crate::registry::personal::budget_for_model(&model_config),
+	)?;
 	let mut data = json!({"test_message":input.message,"private_references":visible,"test_mode":input.mode,"profile_id":input.profile_id});
 	if input.continue_from.is_some() {
 		data["conversation"] = json!(conversation);

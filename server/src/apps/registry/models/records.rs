@@ -172,3 +172,39 @@ use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
+
+/// The stored extracted texts of a knowledge row, by document index.
+pub(crate) async fn texts<E: OrmExecutor>(
+	db: &mut E,
+	tenant: &TenantName,
+	entry: &Entry,
+) -> Result<Vec<(usize, String)>> {
+	use super::AgentKnowledgeText;
+	let (sql, values) = Query::select()
+		.column(Alias::new("document_index"))
+		.expr_as(
+			Expr::cust("convert_from(bytes, 'UTF8')"),
+			Alias::new("text"),
+		)
+		.from(Alias::new(AgentKnowledgeText::table_name()))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant.as_str())))
+		.and_where(Expr::col("agent_id").eq(Expr::value(&entry.id)))
+		.and_where(Expr::col("agent_version").eq(Expr::value(&entry.version)))
+		.order_by(Alias::new("document_index"), reinhardt::query::Order::Asc)
+		.build(PostgresQueryBuilder);
+	db.fetch_all(&sql, convert_values(values))
+		.await?
+		.into_iter()
+		.map(|row| {
+			let row = QueryRow::from_backend_row(row).data;
+			let index = row["document_index"]
+				.as_u64()
+				.and_then(|index| usize::try_from(index).ok())
+				.ok_or_else(|| Error::Invalid("invalid private text index".into()))?;
+			let text = row["text"]
+				.as_str()
+				.ok_or_else(|| Error::Invalid("invalid private text".into()))?;
+			Ok((index, text.to_owned()))
+		})
+		.collect()
+}

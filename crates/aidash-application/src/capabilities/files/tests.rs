@@ -39,6 +39,9 @@ struct Scope {
 
 	cache_entry: Option<(Uuid, String, Value)>,
 	references: Vec<FileEntry>,
+	/// The Run's Reference Documents, and the range reads made of them.
+	documents: Vec<FileEntry>,
+	document_ranges: Vec<(Uuid, u64, u64)>,
 	pod: Option<PodContext>,
 }
 #[async_trait::async_trait]
@@ -111,6 +114,21 @@ impl FileScopePort for Scope {
 	}
 	async fn bound_references(&mut self, _: &AgentConfig) -> Result<Vec<FileEntry>> {
 		Ok(self.references.clone())
+	}
+	async fn reference_documents(&mut self, _: &RunMetadata) -> Result<Vec<FileEntry>> {
+		Ok(self.documents.clone())
+	}
+	async fn reference_document_range(
+		&mut self,
+		file: &FileEntry,
+		offset: u64,
+		limit: u64,
+	) -> Result<Vec<u8>> {
+		self.document_ranges.push((file.file_id, offset, limit));
+		let bytes = self.contents.get(&file.path).expect("document text");
+		let start = offset as usize;
+		let end = bytes.len().min(start + limit as usize);
+		Ok(bytes[start..end].to_vec())
 	}
 	async fn authorize(&mut self, _area: &Area, action: &str) -> Result<()> {
 		assert!(matches!(action, "file.read" | "file.write"));
@@ -209,6 +227,8 @@ fn fixture(bytes: &[u8]) -> (Scope, Area, FileEntry) {
 
 			cache_entry: None,
 			references: Vec::new(),
+			documents: Vec::new(),
+			document_ranges: Vec::new(),
 			pod: None,
 		},
 		area,
@@ -849,4 +869,116 @@ fn a_working_area_read_in_the_new_schema_reaches_the_strict_legacy_shape() {
 		json!({"query": "x", "mode": "literal", "scope": "working", "glob": null}),
 	);
 	serde_json::from_value::<aidash_domain::capabilities::files::FileSearch>(search).unwrap();
+}
+
+fn reference_document(path: &str, text: &str) -> FileEntry {
+	FileEntry {
+		file_id: aidash_domain::registry::knowledge::delivery::file_id("source", "1.0.0", 0),
+		path: path.into(),
+		digest: aidash_domain::semantic::indexing::content_digest_bytes(text.as_bytes()),
+		size: text.len() as u64,
+		media_type: "text/plain; charset=utf-8".into(),
+		scope: FileScope::ReferenceDocuments,
+		provenance: json!({"kind":"reference_document","source":{"id":"source","version":"1.0.0"},"index":0}),
+	}
+}
+
+#[tokio::test]
+async fn a_reference_document_is_read_in_ranges_by_its_file_id() {
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let document = reference_document("Strategy.pdf", "page one\x0cpage two");
+	scope
+		.contents
+		.insert(document.path.clone(), b"page one\x0cpage two".to_vec());
+	scope.documents = vec![document.clone()];
+	let result = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"scope":"reference_documents","file_id":document.file_id,"representation":"text","max_bytes":8}),
+		"request",
+	)
+	.await
+	.unwrap();
+	assert_eq!(result.result["content"], "page one");
+	assert_eq!(result.result["next_offset"], 8);
+	assert_eq!(result.result["truncated"], true);
+	assert_eq!(scope.document_ranges, [(document.file_id, 0, 8)]);
+	// Reading never opens the whole text.
+	assert_eq!(scope.opens, 0);
+	let unknown = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"scope":"reference_documents","file_id":Uuid::new_v4(),"representation":"text"}),
+		"request",
+	)
+	.await;
+	assert!(matches!(unknown, Err(Error::NotFound(_))), "{unknown:?}");
+}
+
+#[tokio::test]
+async fn a_reference_file_id_is_not_a_reference_document() {
+	let (mut scope, run, file) = invoke_fixture("file_read", json!({}));
+	let result = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"scope":"reference_documents","file_id":file.file_id,"representation":"text"}),
+		"request",
+	)
+	.await;
+	assert!(matches!(result, Err(Error::NotFound(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn a_reference_document_is_never_model_input() {
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let document = reference_document("chart.pdf", "text");
+	scope.documents = vec![document.clone()];
+	let result = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"scope":"reference_documents","file_id":document.file_id,"representation":"model_input","expected_digest":document.digest}),
+		"request",
+	)
+	.await;
+	assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn reference_documents_are_searched_and_listed_by_name() {
+	let (mut scope, run, _) = invoke_fixture("file_search", json!({}));
+	let document = reference_document("Strategy.pdf", "intro\nthe needle is here\n");
+	scope.contents.insert(
+		document.path.clone(),
+		b"intro\nthe needle is here\n".to_vec(),
+	);
+	scope.documents = vec![document.clone()];
+	let found = invoke(
+		&mut scope,
+		&run,
+		"file_search",
+		json!({"query":"needle","mode":"literal","scope":"reference_documents"}),
+		"request",
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		found.result["matches"][0]["file_id"],
+		json!(document.file_id)
+	);
+	assert_eq!(found.result["matches"][0]["location"]["line"], 2);
+	let listed = invoke(
+		&mut scope,
+		&run,
+		"file_search",
+		json!({"query":"","mode":"path","scope":"reference_documents"}),
+		"request",
+	)
+	.await
+	.unwrap();
+	assert_eq!(listed.result["matches"][0]["path"], "Strategy.pdf");
+	assert_eq!(scope.reference_queries, 0);
 }

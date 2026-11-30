@@ -108,6 +108,12 @@ pub trait PrivateKnowledgeRead: Send {
 	async fn image_index(&mut self, _entry: &Entry) -> Result<Option<Value>> {
 		Ok(None)
 	}
+	/// The stored extracted texts of a private Source's Reference Documents,
+	/// by document index. A store that keeps none leaves stored documents
+	/// unloaded, so they are listed in a table of contents (#624).
+	async fn texts(&mut self, _entry: &Entry) -> Result<Vec<(usize, String)>> {
+		Ok(Vec::new())
+	}
 }
 
 /// Definition reservation, private contents and event publication commit together.
@@ -118,6 +124,14 @@ pub trait PrivateKnowledgeScope: RegistrationScope + PrivateKnowledgeRead {
 		Err(crate::Error::Forbidden)
 	}
 	async fn insert_image_data(&mut self, _entry: &Entry, _data: Value) -> Result<()> {
+		Err(crate::Error::Forbidden)
+	}
+	/// Store the extracted texts the canonical records of `entry` describe.
+	async fn insert_texts(
+		&mut self,
+		_entry: &Entry,
+		_texts: Vec<aidash_domain::registry::knowledge::StoredText>,
+	) -> Result<()> {
 		Err(crate::Error::Forbidden)
 	}
 }

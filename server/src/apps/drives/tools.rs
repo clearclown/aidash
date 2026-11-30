@@ -20,7 +20,7 @@ pub(super) const MAINTENANCE: TenancyScope =
 pub(crate) fn handles(name: &str, input: &Value) -> bool {
 	matches!(
 		name,
-		"drive_publish" | "drive_publish_status" | "drive_search"
+		"drive_publish" | "drive_publish_status" | "drive_search" | "drive_copy"
 	) || name == "file_read" && input.get("drive").is_some_and(|value| !value.is_null())
 		|| name == "file_search" && input["scope"] == "drive"
 }
@@ -51,6 +51,9 @@ pub(crate) async fn invoke(
 	let result = match name {
 		"drive_search" => {
 			index::search(store, &mut access, run, serde_json::from_value(input)?).await
+		}
+		"drive_copy" => {
+			super::copy::copy(store, &mut access, run, serde_json::from_value(input)?).await
 		}
 		"file_read" => read(store, &mut access, run, input).await,
 		"file_search" => files(store, &mut access, run, input).await,
@@ -183,14 +186,54 @@ async fn page_image(
 		"selection":selection}),
 	)
 }
+/// Drive content one `file_search` call reads. Above it the call returns what
+/// it found with a cursor, so a search of a large Drive answers in parts
+/// instead of holding one call open; nothing is skipped.
+const SEARCH_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+/// Longest line a match shows, in characters.
+const SNIPPET_CHARS: usize = 2000;
+
+/// Where a Drive search continues: the next line of one file in Drive order.
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SearchCursor {
+	pub query: String,
+	pub node: String,
+	pub path: String,
+	pub line: usize,
+}
+
+impl SearchCursor {
+	pub(super) fn encode(&self) -> String {
+		use base64::Engine as _;
+		base64::engine::general_purpose::URL_SAFE_NO_PAD
+			.encode(serde_json::to_vec(self).expect("cursor serialization"))
+	}
+	pub(super) fn decode(encoded: &str, query: &str) -> Result<Self> {
+		use base64::Engine as _;
+		let invalid = || Error::Invalid("INVALID_CURSOR".into());
+		let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+			.decode(encoded)
+			.map_err(|_| invalid())?;
+		let cursor: Self = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+		if cursor.query != query {
+			return Err(Error::Conflict("STALE_CURSOR".into()));
+		}
+		Ok(cursor)
+	}
+	/// Whether a file comes before this cursor in Drive order.
+	pub(super) fn passed(&self, node: &str, path: &str) -> bool {
+		(node, path) < (self.node.as_str(), self.path.as_str())
+	}
+}
 
 async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> Result<Value> {
 	use crate::apps::execution::capabilities::serializers::contracts::ToolFileSearch;
 	let input: ToolFileSearch = serde_json::from_value(input)?;
 	let limit = input.limit.unwrap_or(50);
-	if input.query.len() > 1024 || !(1..=100).contains(&limit) || input.cursor.is_some() {
+	if input.query.len() > 1024 || !(1..=100).contains(&limit) {
 		return Err(Error::Invalid(
-			"invalid Drive file search limit, query or cursor".into(),
+			"invalid Drive file search limit or query".into(),
 		));
 	}
 	let matcher = match input.mode {
@@ -199,90 +242,235 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 		),
 		_ => None,
 	};
+	let query = crate::registry::digest(&json!([input.query, input.mode, input.path, input.glob]));
+	let resume = input
+		.cursor
+		.as_deref()
+		.map(|cursor| SearchCursor::decode(cursor, &query))
+		.transpose()?;
 	let tenant = access.identity.tenant.clone();
-	let query = db::select("drives", &tenant)
+	let drives_query = db::select("drives", &tenant)
 		.order_by(Alias::new("node"), Order::Asc)
 		.to_owned();
-	let drives = db::rows::<db::Drive>(access.tx.as_mut(), &query).await?;
+	let mut drives = db::rows::<db::Drive>(access.tx.as_mut(), &drives_query).await?;
+	// The cursor compares bytes, so the walk sorts by bytes too, whatever the
+	// database collation orders.
+	drives.sort_by(|a, b| a.node.cmp(&b.node));
+	let glob = input.glob.as_deref().map(simple_glob).transpose()?;
 	let mut matches = Vec::new();
+	let mut unavailable = Vec::new();
 	let mut reads = BTreeSet::new();
 	let mut scanned = 0_u64;
-	for drive in drives {
+	let mut next: Option<SearchCursor> = None;
+	'drives: for drive in drives {
+		if resume
+			.as_ref()
+			.is_some_and(|cursor| drive.node.as_str() < cursor.node.as_str())
+		{
+			continue;
+		}
 		let grant = match db::grant(access, &NodeName::parse(&drive.node)?).await {
 			Ok(grant) if grant.authority().reads(drive.closed, "") => grant,
 			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden) => continue,
 			Err(error) => return Err(error),
 		};
-		let mut query = db::snapshot(&drive, &grant.tenant, drive.head)?;
-		db::readable(&mut query, &grant);
+		let mut entries_query = db::snapshot(&drive, &grant.tenant, drive.head)?;
+		db::readable(&mut entries_query, &grant);
 		if let Some(prefix) = &input.path {
 			let prefix = prefix.trim_matches('/');
 			if !prefix.is_empty() {
 				aidash_domain::registry::rules::validate_path(prefix)?;
-				query.cond_where(
+				entries_query.cond_where(
 					reinhardt::query::Condition::any()
 						.add(db::col("path").eq(Expr::value(prefix)))
 						.add(db::col("path").like(format!("{}/%", db::escape_like(prefix)))),
 				);
 			}
 		}
-		query.order_by(Alias::new("path"), Order::Asc);
-		let glob = input.glob.as_deref().map(simple_glob).transpose()?;
+		entries_query.order_by(Alias::new("path"), Order::Asc);
 		let mut readable = BTreeMap::new();
-		for entry in db::rows::<db::Entry>(access.tx.as_mut(), &query).await? {
+		let mut entries = db::rows::<db::Entry>(access.tx.as_mut(), &entries_query).await?;
+		entries.sort_by(|a, b| a.file.path.cmp(&b.file.path));
+		for entry in entries {
+			let path = entry.file.path.clone();
+			if resume
+				.as_ref()
+				.is_some_and(|cursor| cursor.passed(&drive.node, &path))
+			{
+				continue;
+			}
 			let version = entry.file.added_in_version;
 			if let std::collections::btree_map::Entry::Vacant(slot) = readable.entry(version) {
 				slot.insert(db::producer_readable(access, &tenant, drive.id, version).await?);
 			}
-			if !readable[&version] {
+			if !readable[&version] || glob.as_ref().is_some_and(|glob| !glob.is_match(&path)) {
 				continue;
 			}
-			let path = &entry.file.path;
-			if glob.as_ref().is_some_and(|glob| !glob.is_match(path)) {
-				continue;
-			}
-			let location =
-				json!({"node": drive.node, "path": path, "version": entry.file.added_in_version});
+			let location = json!({"node": drive.node, "path": path, "version": version});
 			if matches!(input.mode, SearchMode::Path) {
 				if path.contains(&input.query) {
+					if matches.len() + unavailable.len() >= limit {
+						next = Some(SearchCursor {
+							query: query.clone(),
+							node: drive.node.clone(),
+							path,
+							line: 0,
+						});
+						break 'drives;
+					}
 					reads.insert(entry.id);
 					matches.push(
 						json!({"drive":location,"digest":entry.file.digest,"size":entry.file.size}),
 					);
 				}
-			} else if (1..=1024 * 1024).contains(&entry.file.size) {
-				scanned += entry.file.size as u64;
-				if scanned > 16 * 1024 * 1024 {
-					db::record_reads(access, run, reads).await?;
-					return Ok(json!({"matches":matches,"truncated":true}));
-				}
-				let mut reader = transfer::open(store, &grant, &entry, None).await?;
-				let mut data = Vec::new();
-				reader.read_to_end(&mut data).await?;
-				if let Ok(text) = std::str::from_utf8(&data) {
-					for (line, body) in text.lines().enumerate() {
-						if matcher.as_ref().map_or_else(
-							|| body.contains(&input.query),
-							|regex| regex.is_match(body),
-						) {
-							reads.insert(entry.id);
-							matches.push(json!({"drive":location,"digest":entry.file.digest,"line":line+1,"text":body.chars().take(2000).collect::<String>()}));
-							if matches.len() == limit {
-								db::record_reads(access, run, reads).await?;
-								return Ok(json!({"matches":matches,"truncated":true}));
-							}
-						}
-					}
-				}
+				continue;
 			}
-			if matches.len() == limit {
-				db::record_reads(access, run, reads).await?;
-				return Ok(json!({"matches":matches,"truncated":true}));
+			// A file without text says so; it is never skipped silently. Every
+			// other file is read until it shows it is not UTF-8 text.
+			if binary_media(&entry.file.media_type) {
+				if matches.len() + unavailable.len() >= limit {
+					next = Some(SearchCursor {
+						query: query.clone(),
+						node: drive.node.clone(),
+						path,
+						line: 0,
+					});
+					break 'drives;
+				}
+				unavailable.push(json!({"drive":location,"error":"REPRESENTATION_UNAVAILABLE","media_type":entry.file.media_type}));
+				continue;
+			}
+			let start_line = resume
+				.as_ref()
+				.filter(|cursor| cursor.node == drive.node && cursor.path == path)
+				.map_or(0, |cursor| cursor.line);
+			let mut reader =
+				tokio::io::BufReader::new(transfer::open(store, &grant, &entry, None).await?);
+			let mut line = Vec::new();
+			let mut index = 0_usize;
+			loop {
+				let read = bounded_line(&mut reader, &mut line).await?;
+				let unreadable = match read {
+					Line::End => break,
+					Line::Read(_) => None,
+					// One very long line, such as minified JSON, names its file
+					// and the search goes on with the next one.
+					Line::TooLong => Some("SEARCH_LINE_LIMIT"),
+				};
+				index += 1;
+				if unreadable.is_none() && index <= start_line {
+					continue;
+				}
+				let unreadable = unreadable.or_else(|| {
+					std::str::from_utf8(&line)
+						.is_err()
+						.then_some("REPRESENTATION_UNAVAILABLE")
+				});
+				if let Some(error) = unreadable {
+					if matches.len() + unavailable.len() >= limit {
+						next = Some(SearchCursor {
+							query: query.clone(),
+							node: drive.node.clone(),
+							path: path.clone(),
+							line: index - 1,
+						});
+						break 'drives;
+					}
+					unavailable.push(json!({"drive":location,"error":error,"line":index}));
+					break;
+				}
+				let Line::Read(read) = read else {
+					unreachable!("an unreadable line ended the file above")
+				};
+				scanned += read as u64;
+				let text = std::str::from_utf8(&line).expect("checked above");
+				let body = text.trim_end_matches(['\n', '\r']);
+				let found = matcher
+					.as_ref()
+					.map_or_else(|| body.contains(&input.query), |regex| regex.is_match(body));
+				if found {
+					if matches.len() + unavailable.len() >= limit {
+						next = Some(SearchCursor {
+							query: query.clone(),
+							node: drive.node.clone(),
+							path: path.clone(),
+							line: index - 1,
+						});
+						break 'drives;
+					}
+					reads.insert(entry.id);
+					matches.push(json!({"drive":location,"digest":entry.file.digest,"line":index,"text":body.chars().take(SNIPPET_CHARS).collect::<String>()}));
+				}
+				if scanned >= SEARCH_SCAN_BYTES {
+					next = Some(SearchCursor {
+						query: query.clone(),
+						node: drive.node.clone(),
+						path: path.clone(),
+						line: index,
+					});
+					break 'drives;
+				}
 			}
 		}
 	}
 	db::record_reads(access, run, reads).await?;
-	Ok(json!({"matches":matches,"truncated":false}))
+	Ok(json!({
+		"matches": matches,
+		"unavailable": unavailable,
+		"truncated": next.is_some(),
+		"next_cursor": next.map(|cursor| cursor.encode()),
+	}))
+}
+
+/// The longest line a Drive search holds: one line is read into memory whole,
+/// so a file without line breaks cannot make the server hold all of it.
+const SEARCH_LINE_BYTES: usize = 64 * 1024;
+
+enum Line {
+	End,
+	Read(usize),
+	TooLong,
+}
+
+/// Read the next line, with its line break, into `line`, holding at most
+/// [`SEARCH_LINE_BYTES`] of it.
+async fn bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+	reader: &mut R,
+	line: &mut Vec<u8>,
+) -> std::io::Result<Line> {
+	use tokio::io::AsyncBufReadExt as _;
+	line.clear();
+	loop {
+		let buffer = reader.fill_buf().await?;
+		if buffer.is_empty() {
+			return Ok(if line.is_empty() {
+				Line::End
+			} else {
+				Line::Read(line.len())
+			});
+		}
+		let end = buffer.iter().position(|byte| *byte == b'\n');
+		let count = end.map_or(buffer.len(), |at| at + 1);
+		if line.len() + count > SEARCH_LINE_BYTES {
+			return Ok(Line::TooLong);
+		}
+		line.extend_from_slice(&buffer[..count]);
+		reader.consume(count);
+		if end.is_some() {
+			return Ok(Line::Read(line.len()));
+		}
+	}
+}
+
+/// Media types whose files never hold searchable text.
+fn binary_media(media_type: &str) -> bool {
+	media_type.starts_with("image/")
+		|| media_type.starts_with("audio/")
+		|| media_type.starts_with("video/")
+		|| matches!(
+			media_type,
+			"application/pdf" | "application/zip" | "application/gzip" | "application/x-tar"
+		) || media_type.starts_with("application/vnd.")
 }
 
 pub(crate) async fn model_file(
@@ -342,3 +530,6 @@ fn simple_glob(pattern: &str) -> Result<regex::Regex> {
 	regex.push('$');
 	regex::Regex::new(&regex).map_err(|error| Error::Invalid(error.to_string()))
 }
+
+#[cfg(test)]
+mod tests;

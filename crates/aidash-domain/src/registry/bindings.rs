@@ -35,6 +35,7 @@ pub const DEFAULT_TOOLS: &[&str] = &[
 	"skill_read",
 	"file_search",
 	"drive_search",
+	"drive_copy",
 	"file_read",
 	"task_create",
 	"task_delegate",

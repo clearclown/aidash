@@ -2098,47 +2098,14 @@ export function Workbench({
               event.target.value = "";
               setReadingImages(true);
               try {
-                if (documents.length + files.length > 8)
-                  throw new Error(
-                    ja
-                      ? "参考資料は最大 8 件です。"
-                      : "At most 8 reference files are allowed.",
-                  );
                 const added = (await Promise.all(
                   files.map(extractDocument),
                 )) as Document[];
                 const next = [...documents, ...added];
-                const total = next.reduce((sum, document) => {
-                  const encoded = document.data_base64;
-                  return (
-                    sum +
-                    (encoded
-                      ? Math.floor((encoded.length * 3) / 4) -
-                        (encoded.endsWith("==")
-                          ? 2
-                          : encoded.endsWith("=")
-                            ? 1
-                            : 0)
-                      : 0)
-                  );
-                }, 0);
-                if (total > 8 * 1024 * 1024)
-                  throw new Error(
-                    ja
-                      ? "参照画像の合計は 8 MiB 以下にしてください。"
-                      : "Reference images exceed 8 MiB.",
-                  );
                 setDocuments(next);
                 setDirty(true);
               } catch (error) {
-                setError(
-                  error instanceof Error &&
-                    error.message === "documentImageLimit"
-                    ? ja
-                      ? "参照画像の合計は 8 MiB 以下にしてください。"
-                      : "Reference images exceed 8 MiB."
-                    : String(error),
-                );
+                setError(String(error));
               } finally {
                 setReadingImages(false);
               }

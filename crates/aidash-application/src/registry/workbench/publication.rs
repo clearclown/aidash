@@ -259,6 +259,12 @@ where
 		registry::register_definition(&mut scope, validation, &source, repository.node_id())
 			.await?;
 		scope.insert_documents(&source, canonical.clone()).await?;
+		scope
+			.insert_texts(
+				&source,
+				aidash_domain::registry::knowledge::stored_texts(&documents),
+			)
+			.await?;
 		if let Some(index) = image_index {
 			scope.insert_image_data(&source, image_data).await?;
 			if let Some(existing) = scope.image_index(&source).await? {

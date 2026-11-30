@@ -103,6 +103,21 @@ pub trait FileScopePort: Send {
 			"RUNTIME_UNAVAILABLE: page images need the Runner".into(),
 		))
 	}
+	/// The Reference Documents of the Run's own Agent version, as files in
+	/// scope `reference_documents` (#624). Images are not listed.
+	async fn reference_documents(&mut self, _run: &RunMetadata) -> Result<Vec<MountedFile>> {
+		Ok(Vec::new())
+	}
+	/// Up to `limit` bytes of a Reference Document's text from `offset`,
+	/// without reading the rest of it.
+	async fn reference_document_range(
+		&mut self,
+		_file: &MountedFile,
+		_offset: u64,
+		_limit: u64,
+	) -> Result<Vec<u8>> {
+		Err(crate::Error::NotFound("file unavailable".into()))
+	}
 	async fn cached(&mut self, key: Uuid, digest: &str) -> Result<Option<Value>>;
 	async fn cache(&mut self, key: Uuid, digest: &str, result: &Value) -> Result<()>;
 	/// Replace a pending Scratch patch claim while holding the request lock.
