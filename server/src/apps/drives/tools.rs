@@ -178,7 +178,6 @@ impl SearchCursor {
 
 async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> Result<Value> {
 	use crate::apps::execution::capabilities::serializers::contracts::ToolFileSearch;
-	use tokio::io::AsyncBufReadExt as _;
 	let input: ToolFileSearch = serde_json::from_value(input)?;
 	let limit = input.limit.unwrap_or(50);
 	if input.query.len() > 1024 || !(1..=100).contains(&limit) {
@@ -291,11 +290,18 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 			let mut line = Vec::new();
 			let mut index = 0_usize;
 			loop {
-				line.clear();
-				let read = reader.read_until(b'\n', &mut line).await?;
-				if read == 0 {
-					break;
-				}
+				let read = match bounded_line(&mut reader, &mut line).await? {
+					Line::End => break,
+					Line::Read(read) => read,
+					// One very long line, such as minified JSON, names its file
+					// and the search goes on with the next one.
+					Line::TooLong => {
+						unavailable.push(
+							json!({"drive":location,"error":"SEARCH_LINE_LIMIT","line":index + 1}),
+						);
+						break;
+					}
+				};
 				index += 1;
 				if index <= start_line {
 					continue;
@@ -343,6 +349,46 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 		"truncated": next.is_some(),
 		"next_cursor": next.map(|cursor| cursor.encode()),
 	}))
+}
+
+/// The longest line a Drive search holds: one line is read into memory whole,
+/// so a file without line breaks cannot make the server hold all of it.
+const SEARCH_LINE_BYTES: usize = 64 * 1024;
+
+enum Line {
+	End,
+	Read(usize),
+	TooLong,
+}
+
+/// Read the next line, with its line break, into `line`, holding at most
+/// [`SEARCH_LINE_BYTES`] of it.
+async fn bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+	reader: &mut R,
+	line: &mut Vec<u8>,
+) -> std::io::Result<Line> {
+	use tokio::io::AsyncBufReadExt as _;
+	line.clear();
+	loop {
+		let buffer = reader.fill_buf().await?;
+		if buffer.is_empty() {
+			return Ok(if line.is_empty() {
+				Line::End
+			} else {
+				Line::Read(line.len())
+			});
+		}
+		let end = buffer.iter().position(|byte| *byte == b'\n');
+		let count = end.map_or(buffer.len(), |at| at + 1);
+		if line.len() + count > SEARCH_LINE_BYTES {
+			return Ok(Line::TooLong);
+		}
+		line.extend_from_slice(&buffer[..count]);
+		reader.consume(count);
+		if end.is_some() {
+			return Ok(Line::Read(line.len()));
+		}
+	}
 }
 
 /// File names whose contents are text whatever media type they were stored with.

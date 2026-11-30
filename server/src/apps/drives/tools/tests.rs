@@ -46,3 +46,41 @@ fn a_cursor_passes_only_files_before_it(
 fn text_files_are_known_by_name(#[case] path: &str, #[case] text: bool) {
 	assert_eq!(text_path(path), text);
 }
+
+#[tokio::test]
+async fn a_line_longer_than_the_bound_is_never_held_whole() {
+	let mut text = b"short\n".to_vec();
+	text.extend(std::iter::repeat_n(b'x', SEARCH_LINE_BYTES + 1));
+	text.extend(b"\nafter\n");
+	let mut reader = tokio::io::BufReader::with_capacity(1024, text.as_slice());
+	let mut line = Vec::new();
+	assert!(matches!(
+		bounded_line(&mut reader, &mut line).await.unwrap(),
+		Line::Read(6)
+	));
+	assert_eq!(line, b"short\n");
+	assert!(matches!(
+		bounded_line(&mut reader, &mut line).await.unwrap(),
+		Line::TooLong
+	));
+	assert!(line.len() <= SEARCH_LINE_BYTES);
+}
+
+#[tokio::test]
+async fn the_last_line_needs_no_line_break() {
+	let mut reader = tokio::io::BufReader::new(b"one\ntwo".as_slice());
+	let mut line = Vec::new();
+	assert!(matches!(
+		bounded_line(&mut reader, &mut line).await.unwrap(),
+		Line::Read(4)
+	));
+	assert!(matches!(
+		bounded_line(&mut reader, &mut line).await.unwrap(),
+		Line::Read(3)
+	));
+	assert_eq!(line, b"two");
+	assert!(matches!(
+		bounded_line(&mut reader, &mut line).await.unwrap(),
+		Line::End
+	));
+}
