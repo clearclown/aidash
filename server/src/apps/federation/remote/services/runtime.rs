@@ -152,6 +152,20 @@ impl Federation {
 		.map_err(Into::into)
 	}
 
+	/// Size the initiating input before the new execution's admission commits.
+	pub(crate) async fn new_run_message_limit(
+		&self,
+		run: &Run,
+		tenant: &aidash_domain::tenancy::TenantName,
+	) -> Result<usize> {
+		aidash_application::execution::headroom::message_limit(
+			&super::super::repositories::headroom::Context(self, Some((run, tenant))),
+			&run.metadata(),
+		)
+		.await
+		.map_err(Into::into)
+	}
+
 	pub(crate) async fn run_media_input_routes(
 		&self,
 		run: &RunMetadata,

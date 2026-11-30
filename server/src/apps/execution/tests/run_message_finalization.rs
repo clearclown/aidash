@@ -598,11 +598,38 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 	let endpoint = server.url.clone();
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, &endpoint).await;
+	let (policy, token, _) = bootstrap(&f, &app, &endpoint).await;
 	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Finalization race","request":"Give a short answer","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
 	.await;
 	assert_eq!(status, 200, "{created}");
 	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let first_key = Uuid::new_v4();
+	let path = format!("/api/executions/{}/message", run.id);
+	let composer = format!("/api/threads/{}/channel-messages", run.thread_id);
+	let message = json!({"content":"first correction","idempotency_key":first_key});
+	let mut denied = policy.clone();
+	denied["policies"].as_array_mut().unwrap().push(json!({
+		"id":"deny-run-message","effect":"deny","subjects":{"any":true},
+		"actions":["run.message"],"resources":{"kinds":["run"],"ids":[run.id]}
+	}));
+	let (status, body) = common::post(
+		&app,
+		&f.config.api_token,
+		"/api/authorization/acme",
+		json!({"expected_revision":1,"bundle":denied}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = common::post(&app, &token, &composer, message.clone()).await;
+	assert_eq!(status, 403, "{body}");
+	let (status, body) = common::post(
+		&app,
+		&f.config.api_token,
+		"/api/authorization/acme",
+		json!({"expected_revision":2,"bundle":policy}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
 	let worker = Harness {
 		federation: f.clone(),
 	};
@@ -614,16 +641,17 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 	tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
 		.await
 		.expect("provider did not receive first inference");
-	let first_key = Uuid::new_v4();
-	let path = format!("/api/executions/{}/message", run.id);
-	let (status, body) = common::post(
-		&app,
-		&token,
-		&path,
-		json!({"content":"first correction","idempotency_key":first_key}),
-	)
-	.await;
+	let ((status, body), replay) = tokio::join!(
+		common::post(&app, &token, &composer, message.clone()),
+		common::post(&app, &token, &composer, message),
+	);
 	assert_eq!(status, 200, "{body}");
+	assert_eq!(replay.0, 200, "{}", replay.1);
+	assert_eq!(body["message"]["id"], replay.1["message"]["id"]);
+	let message_id: Uuid = serde_json::from_value(body["message"]["id"].clone()).unwrap();
+	let inputs = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	assert_eq!(inputs.len(), 1);
+	assert_eq!(inputs[0].message_id, Some(message_id));
 	release.notify_one();
 	assert!(first.await.unwrap().unwrap());
 	assert_eq!(
@@ -766,12 +794,55 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 		common::post(
 			&app,
 			&token,
-			&path,
+			&composer,
 			json!({"content":"first correction","idempotency_key":first_key})
 		)
 		.await
 		.0,
 		200
+	);
+	assert_eq!(f.store.runs(&TEST_FIXTURE).await.unwrap().len(), 1);
+
+	let follow_up = json!({"content":"Continue the conversation","idempotency_key":Uuid::new_v4()});
+	let (first, replay) = tokio::join!(
+		common::post(&app, &token, &composer, follow_up.clone()),
+		common::post(&app, &token, &composer, follow_up),
+	);
+	assert_eq!(first.0, 200, "{}", first.1);
+	assert_eq!(replay.0, 200, "{}", replay.1);
+	assert_eq!(first.1["message"]["id"], replay.1["message"]["id"]);
+	let runs = f.store.runs(&TEST_FIXTURE).await.unwrap();
+	assert_eq!(runs.len(), 2);
+	let next = runs.iter().find(|next| next.id != run.id).unwrap();
+	assert_eq!(next.thread_id, run.thread_id);
+	assert_eq!(next.agent_id, run.agent_id);
+	assert_eq!(next.agent_version, run.agent_version);
+	assert_ne!(next.task_id, run.task_id);
+	let task = f.store.task(&TEST_FIXTURE, next.task_id).await.unwrap();
+	assert_eq!(task.parent_id, None);
+	assert_eq!(
+		f.store
+			.task(&TEST_FIXTURE, run.task_id)
+			.await
+			.unwrap()
+			.status
+			.as_str(),
+		"COMPLETED"
+	);
+	for _ in 0..5 {
+		if requests.lock().await.len() > 3 {
+			break;
+		}
+		assert!(worker.worker_once().await.unwrap());
+	}
+	let next_request = requests.lock().await[3].to_string();
+	assert!(
+		next_request.contains("Continue the conversation"),
+		"{next_request}"
+	);
+	assert!(
+		next_request.contains("answer with both corrections"),
+		"{next_request}"
 	);
 	drop(server);
 	cleanup(f, &url, &schema).await;
