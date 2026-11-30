@@ -78,6 +78,13 @@ fn reclaimable_working() -> Condition {
 		)
 		.add(kind("received"))
 		.add(kind("transfer_snapshot"))
+		// A Reference Document's original, once no extraction row names it:
+		// its Agent version was purged (#1168).
+		.add(
+			Condition::all()
+				.add(kind("reference_document"))
+				.add(crate::apps::registry::models::extraction_records::unnamed_reference_document()),
+		)
 }
 pub(crate) struct Repository<'a> {
 	store: &'a Store,
