@@ -48,12 +48,17 @@ pub(crate) async fn invoke(
 		let input = serde_json::from_value(input)?;
 		return jobs::publish(store, access, run, input, key).await;
 	}
+	if name == "drive_copy" {
+		// The copy streams with no transaction open, so it takes the access.
+		let input = match serde_json::from_value(input) {
+			Ok(input) => input,
+			Err(error) => return access.finish(Err(error.into())).await,
+		};
+		return super::copy::copy(store, access, run, input).await;
+	}
 	let result = match name {
 		"drive_search" => {
 			index::search(store, &mut access, run, serde_json::from_value(input)?).await
-		}
-		"drive_copy" => {
-			super::copy::copy(store, &mut access, run, serde_json::from_value(input)?).await
 		}
 		"file_read" => read(store, &mut access, run, input).await,
 		"file_search" => files(store, &mut access, run, input).await,

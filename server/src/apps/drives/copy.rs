@@ -2,8 +2,17 @@
 //! 21). The copy is refused when someone who can read the Scratch Space could
 //! not read the Drive file, and it streams in parts, so neither side holds the
 //! whole file.
+//!
+//! The copy holds no database transaction while it streams: one short
+//! transaction admits it and records the read, the bytes move with no lease
+//! held, and a second short transaction checks the Run and the disclosure
+//! again and records the result under the call's idempotency key.
 use super::{repository as db, transfer};
 use crate::{Error, Result, authorization::access::Access, store::Store};
+use aidash_application::{
+	capabilities::pod::files, ports::capabilities::pod_operations::PodContext,
+	scratch::copy_would_disclose,
+};
 use aidash_domain::{Run, nodes::NodeName};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -29,12 +38,63 @@ pub(crate) fn destination(path: &str) -> Result<String> {
 	Ok(path)
 }
 
+/// A copy the caller may make now.
+struct Admitted {
+	node: String,
+	grant: db::Grant,
+	entry: db::Entry,
+	pod: PodContext,
+	path: String,
+	digest: String,
+}
+
+/// What admission decided.
+enum Admission {
+	Copy(Box<Admitted>),
+	/// The answer without copying: an earlier result under the same key, or a
+	/// refusal such as `copy_would_disclose`.
+	Answer(Value),
+}
+
 pub(super) async fn copy(
 	store: &Store,
-	access: &mut Access,
+	mut access: Access,
 	run: &Run,
 	input: Copy,
 ) -> Result<Value> {
+	let admitted = match admit(store, &mut access, run, &input).await {
+		Ok(Admission::Copy(admitted)) => admitted,
+		Ok(Admission::Answer(value)) => return access.finish(Ok(value)).await,
+		Err(error) => return access.finish(Err(error)).await,
+	};
+	// A copy is a read of the Drive file; the read is recorded before a byte moves.
+	let recorded = db::record_reads(&mut access, run, [admitted.entry.id]).await;
+	access.finish(recorded).await?;
+
+	let size = u64::try_from(admitted.entry.file.size)
+		.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+	let reader = transfer::open(store, &admitted.grant, &admitted.entry, None).await?;
+	let written = files::write_stream(
+		&admitted.pod,
+		&run.id.to_string(),
+		&admitted.path,
+		reader,
+		size,
+		None,
+	)
+	.await?;
+
+	let mut access =
+		crate::apps::identity::services::execution::access_for_run(store, &run.metadata(), false)
+			.await?
+			.ok_or(Error::Forbidden)?;
+	let result = complete(store, &mut access, run, &input, &admitted, written).await;
+	access.finish(result).await
+}
+
+/// Check the Run, the Drive read authority and the disclosure, and find an
+/// earlier result of the same call.
+async fn admit(store: &Store, access: &mut Access, run: &Run, input: &Copy) -> Result<Admission> {
 	use crate::apps::{
 		execution::{
 			capabilities::sessions,
@@ -42,7 +102,6 @@ pub(super) async fn copy(
 		},
 		workspaces::repositories::scratch,
 	};
-	use aidash_application::{capabilities::pod::files, scratch::copy_would_disclose};
 
 	let metadata = run.metadata();
 	if metadata.phase.is_terminal() || run.control != aidash_domain::RunControl::Active {
@@ -68,7 +127,7 @@ pub(super) async fn copy(
 		.ok_or(Error::Forbidden)?;
 	// Everyone who can read the Scratch Space must be able to read the file.
 	let Some(readers) = scratch::copy_audience(access, &space).await? else {
-		return Ok(copy_would_disclose());
+		return Ok(Admission::Answer(copy_would_disclose()));
 	};
 	for subject in readers {
 		if !access
@@ -89,7 +148,7 @@ pub(super) async fn copy(
 		match visible {
 			Ok(true) => {}
 			Ok(false) | Err(Error::NotFound(_) | Error::Forbidden) => {
-				return Ok(copy_would_disclose());
+				return Ok(Admission::Answer(copy_would_disclose()));
 			}
 			Err(error) => return Err(error),
 		}
@@ -103,24 +162,67 @@ pub(super) async fn copy(
 		entry.file.digest
 	]));
 	if let Some(cached) = sessions::cached(access, input.idempotency_key, &digest).await? {
-		return Ok(cached);
+		return Ok(Admission::Answer(cached));
 	}
-	// A copy is a read of the Drive file.
-	db::record_reads(access, run, [entry.id]).await?;
-	let size =
-		u64::try_from(entry.file.size).map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-	let reader = transfer::open(store, &grant, &entry, None).await?;
-	let written = files::write_stream(&pod, &run.id.to_string(), &path, reader, size, None).await?;
+	Ok(Admission::Copy(Box::new(Admitted {
+		node: drive.node.to_string(),
+		grant,
+		entry,
+		pod,
+		path,
+		digest,
+	})))
+}
+
+/// Admit the copy again now that its bytes are in place, and record its result.
+/// A copy that would now disclose the file is emptied and refused; a Drive
+/// file that changed meanwhile is reported, since the copy holds the old bytes.
+async fn complete(
+	store: &Store,
+	access: &mut Access,
+	run: &Run,
+	input: &Copy,
+	copied: &Admitted,
+	written: u64,
+) -> Result<Value> {
+	use crate::apps::execution::capabilities::sessions;
+	let now = match admit(store, access, run, input).await? {
+		Admission::Copy(now) => now,
+		Admission::Answer(value) => {
+			if value
+				.get("status")
+				.is_some_and(|status| status == "completed")
+			{
+				// Another call with the same key finished first.
+				return Ok(value);
+			}
+			files::write_stream(
+				&copied.pod,
+				&run.id.to_string(),
+				&copied.path,
+				tokio::io::empty(),
+				0,
+				None,
+			)
+			.await?;
+			return Ok(value);
+		}
+	};
+	if now.entry.id != copied.entry.id || now.digest != copied.digest {
+		return Err(Error::Conflict(
+			"FILE_CHANGED: the Drive file changed while it was copied; copy it again".into(),
+		));
+	}
 	let value = json!({
 		"status": "completed",
 		"location": "scratch",
-		"path": path,
+		"path": copied.path,
 		"size": written,
-		"digest": entry.file.digest,
-		"media_type": entry.file.media_type,
-		"source": {"drive": {"node": drive.node, "path": entry.file.path, "version": entry.file.added_in_version}},
+		"digest": copied.entry.file.digest,
+		"media_type": copied.entry.file.media_type,
+		"source": {"drive": {"node": copied.node, "path": copied.entry.file.path, "version": copied.entry.file.added_in_version}},
 	});
-	sessions::cache(access, input.idempotency_key, &digest, &value).await?;
+	sessions::cache(access, input.idempotency_key, &copied.digest, &value).await?;
 	Ok(value)
 }
 
