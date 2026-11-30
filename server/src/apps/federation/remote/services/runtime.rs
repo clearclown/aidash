@@ -1208,18 +1208,19 @@ impl Home {
 			return Err(Error::Forbidden);
 		}
 		let mut command = json!({"key":key,"task_id":task_id,"node_id":node,"agent":agent});
-		let inherited = if selection.is_none() {
-			self.execution_run()?
-				.context
-				.binding_snapshot
-				.as_deref()
-				.map(|s| s.inherited_model())
-				.transpose()?
-		} else {
-			None
-		};
-		if let Some(model) = selection.or(inherited.as_ref()) {
+		// The Home applies the inherited model only to a child without its own,
+		// so an explicit selection and the inherited fallback travel apart.
+		if let Some(model) = selection {
 			command["task_model"] = json!(model);
+		} else if let Some(model) = self
+			.execution_run()?
+			.context
+			.binding_snapshot
+			.as_deref()
+			.map(|s| s.inherited_model())
+			.transpose()?
+		{
+			command["inherited_task_model"] = json!(model);
 		}
 		self.command("delegate", command).await
 	}
