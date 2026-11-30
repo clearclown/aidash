@@ -301,7 +301,7 @@ async fn admitted_graph_runs_use_receiver_authority_and_scope_bound_generations(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (mut policy, token, task_id) = bootstrap(&f, &app, "http://localhost:1").await;
+	let (_, token, task_id) = bootstrap(&f, &app, "http://localhost:1").await;
 	let (subject, credential, source) = viewer(&f, &app).await;
 	let task: Task = {
 		let query_bind_1 = task_id;
@@ -446,6 +446,10 @@ async fn admitted_graph_runs_use_receiver_authority_and_scope_bound_generations(
 	assert_eq!(status, 200, "{continued}");
 	bump_run(&f, expected[0]).await;
 	assert_eq!(project(&app, &source, subject, paged).await.0, 409);
+	let (status, snapshot) =
+		common::get(&app, &f.config.api_token, "/api/authorization/acme").await;
+	assert_eq!(status, 200, "{snapshot}");
+	let mut policy = snapshot["bundle"].clone();
 	policy["policies"].as_array_mut().unwrap().push(json!({
 		"id":"deny-remote-run","effect":"deny","subjects":{"ids":["alice"]},
 		"actions":["run.read"],"resources":{"kinds":["run"]},
@@ -457,7 +461,7 @@ async fn admitted_graph_runs_use_receiver_authority_and_scope_bound_generations(
 		&f.config.api_token,
 		"POST",
 		"/api/authorization/acme",
-		json!({"expected_revision":1,"bundle":policy}),
+		json!({"expected_revision":snapshot["revision"],"bundle":policy}),
 	)
 	.await;
 	assert_eq!(status, 200, "{written}");
@@ -490,7 +494,7 @@ async fn graph_activity_is_newest_first_and_checks_workspace_events_once(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (mut policy, _, task_id) = bootstrap(&f, &app, "http://localhost:1").await;
+	let (_, _, task_id) = bootstrap(&f, &app, "http://localhost:1").await;
 	let (subject, _, source) = viewer(&f, &app).await;
 	let thread: Uuid = {
 		let query_bind_1 = task_id;
@@ -527,6 +531,10 @@ async fn graph_activity_is_newest_first_and_checks_workspace_events_once(
 			.windows(2)
 			.all(|pair| { pair[0]["at"].as_str().unwrap() >= pair[1]["at"].as_str().unwrap() })
 	);
+	let (status, snapshot) =
+		common::get(&app, &f.config.api_token, "/api/authorization/acme").await;
+	assert_eq!(status, 200, "{snapshot}");
+	let mut policy = snapshot["bundle"].clone();
 	policy["policies"].as_array_mut().unwrap().push(json!({
 		"id":"deny-events","effect":"deny","subjects":{"ids":["alice"]},
 		"actions":["thread.events"],"resources":{"kinds":["thread"]},
@@ -536,7 +544,7 @@ async fn graph_activity_is_newest_first_and_checks_workspace_events_once(
 		&f.config.api_token,
 		"POST",
 		"/api/authorization/acme",
-		json!({"expected_revision":1,"bundle":policy}),
+		json!({"expected_revision":snapshot["revision"],"bundle":policy}),
 	)
 	.await;
 	assert_eq!(status, 200, "{written}");
