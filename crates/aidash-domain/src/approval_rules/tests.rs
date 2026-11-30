@@ -5,6 +5,8 @@ use Resolution::{Approve, Ask, Judge, Proceed, Refuse};
 use rstest::rstest;
 use serde_json::Value;
 
+mod properties;
+
 const TOOL: &str = "tool:crm#invoke";
 const OPEN: Ceiling = Ceiling {
 	may_approve: true,
