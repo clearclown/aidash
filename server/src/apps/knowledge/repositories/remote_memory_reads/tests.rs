@@ -132,6 +132,7 @@ async fn node_purge_source_record_retains_tenant_existence_and_historical_revisi
 					updated_at: now,
 					deleted: false,
 					stale: false,
+					deletion_marks: vec![],
 				}],
 			},
 		}],

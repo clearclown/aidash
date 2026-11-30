@@ -272,6 +272,10 @@ pub async fn execute(
 				.await?
 				.value
 		}
+		"memory_deletion_notices" => {
+			only_fields(data, &["run_id"])?;
+			scope.memory_deletion_notices(input.grant_id).await?
+		}
 		"memory_recall" | "memory_reflect" => {
 			only_fields(data, &["run_id", "key", "query"])?;
 			let query: aidash_domain::memory::RecallQuery =

@@ -416,6 +416,56 @@ impl Content {
 	}
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DeletionMark {
+	PersonDeleted {
+		deleted_unit: Uuid,
+		deleted_bank: Bank,
+		deleted_text: String,
+		note: String,
+	},
+}
+
+impl DeletionMark {
+	pub fn new(deleted_unit: Uuid, deleted_bank: Bank, deleted_text: String) -> Self {
+		Self::PersonDeleted {
+			deleted_unit,
+			deleted_bank,
+			deleted_text,
+			note: "Check before use: a person deleted the quoted fact as wrong. Rely on this fact only if it does not depend on the deleted fact.".into(),
+		}
+	}
+
+	pub fn deleted_bank(&self) -> &Bank {
+		match self {
+			Self::PersonDeleted { deleted_bank, .. } => deleted_bank,
+		}
+	}
+
+	pub fn deleted_unit(&self) -> Uuid {
+		match self {
+			Self::PersonDeleted { deleted_unit, .. } => *deleted_unit,
+		}
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeletionNotice {
+	pub deleted_unit: Uuid,
+	pub deleted_text: String,
+	pub read_deleted_unit: bool,
+	pub marked_facts: Vec<MarkedFact>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MarkedFact {
+	pub id: Uuid,
+	pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Unit {
@@ -427,6 +477,8 @@ pub struct Unit {
 	pub updated_at: DateTime<Utc>,
 	pub deleted: bool,
 	pub stale: bool,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub deletion_marks: Vec<DeletionMark>,
 }
 impl Unit {
 	pub fn evidence(&self) -> Evidence {

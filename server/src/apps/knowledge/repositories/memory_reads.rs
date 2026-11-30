@@ -3,7 +3,7 @@ use super::{access::Lease, bindings, units};
 use crate::{Error, Result, database::native};
 use aidash_domain::{
 	RunMetadata,
-	memory::{Evidence, Unit},
+	memory::{Bank, Evidence, Unit},
 	semantic::Failure,
 };
 use reinhardt::query::{
@@ -11,6 +11,44 @@ use reinhardt::query::{
 	PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use uuid::Uuid;
+
+/// The exact non-Unit source references survive changes to the selected revision.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ReadSources {
+	pub(super) bank: Bank,
+	pub(super) evidence: Vec<Evidence>,
+}
+
+async fn source_references(lease: &mut Lease<'_>, unit: &Unit, cap: usize) -> Result<ReadSources> {
+	let mut pending = unit.content.evidence.clone();
+	let mut seen = std::collections::BTreeSet::new();
+	let mut evidence = Vec::new();
+	while let Some(source) = pending.pop() {
+		if !seen.insert(source.clone()) {
+			continue;
+		}
+		if seen.len() > cap {
+			return Err(Error::Conflict(
+				"Run memory read journal exceeds its provenance bound".into(),
+			));
+		}
+		if let Evidence::Unit { id, revision, .. } = source {
+			let source = units::load(lease, id, false)
+				.await?
+				.ok_or(Error::Forbidden)?;
+			if source.revision != revision {
+				return Err(Error::Conflict("memory support revision changed".into()));
+			}
+			pending.extend(source.content.evidence);
+		} else {
+			evidence.push(source);
+		}
+	}
+	Ok(ReadSources {
+		bank: unit.bank.clone(),
+		evidence,
+	})
+}
 
 pub(crate) async fn record(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Result<()> {
 	// The delivery transaction owns durability. A savepoint also prevents a
@@ -78,6 +116,14 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 	let mut ordered: Vec<_> = selected.iter().collect();
 	ordered.sort_by_key(|unit| unit.id);
 	for unit in ordered {
+		let current = units::load(lease, unit.id, false)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		if current.bank != unit.bank || current.revision != unit.revision || !current.visible() {
+			return Err(Error::Conflict(
+				"memory source changed before delivery".into(),
+			));
+		}
 		let prior: Option<Uuid> = native::query_scalar(
 			&Query::select()
 				.column(Alias::new("unit_id"))
@@ -89,10 +135,21 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 		)
 		.scalar_optional(&mut **lease.tx())
 		.await?;
+		let references = source_references(lease, &current, policy.bounds.max_graph_visits).await?;
 		let inserted = native::query(
 			&Query::insert()
 				.into_table(Alias::new("memory_run_reads"))
-				.columns(["run_id", "unit_id", "revision", "tenant"].map(Alias::new))
+				.columns(
+					[
+						"run_id",
+						"unit_id",
+						"revision",
+						"tenant",
+						"source_references",
+						"deletion_causes",
+					]
+					.map(Alias::new),
+				)
 				.from_subquery(
 					Query::select()
 						.expr(Expr::value(run))
@@ -103,6 +160,8 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 							"id",
 							run,
 						))
+						.expr(Expr::value(serde_json::to_value(references)?))
+						.expr(Expr::value(super::deletion_marks::read_causes(&current)?))
 						.to_owned(),
 				)
 				.on_conflict(
@@ -142,7 +201,7 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 	let journal_visits = policy.bounds.max_graph_visits - reserved;
 	let reads = native::query(
 		&Query::select()
-			.columns(["unit_id", "revision"].map(Alias::new))
+			.columns(["unit_id", "revision", "source_references"].map(Alias::new))
 			.from(Alias::new("memory_run_reads"))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.order_by(Alias::new("unit_id"), Order::Asc)
@@ -168,8 +227,16 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 	let mut evidence = std::collections::BTreeMap::<Uuid, Vec<Evidence>>::new();
 	for read in reads {
 		let revision: i64 = read.try_get("revision")?;
+		let references: Option<ReadSources> = read.try_get("source_references")?;
 		let Some(unit) = units::load(lease, read.try_get("unit_id")?, false).await? else {
 			if builtin {
+				if let Some(references) = references {
+					check_retained_bank(lease, &binding.bank, &references.bank).await?;
+					evidence
+						.entry(references.bank.thread)
+						.or_default()
+						.extend(references.evidence);
+				}
 				continue;
 			}
 			return Err(Error::Forbidden);
@@ -191,6 +258,16 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 				}
 				units::authorize(lease, &unit.bank, "memory.read").await?;
 			}
+		}
+		if builtin
+			&& !unit.stale
+			&& let Some(references) = references
+		{
+			evidence
+				.entry(references.bank.thread)
+				.or_default()
+				.extend(references.evidence);
+			continue;
 		}
 		evidence
 			.entry(unit.bank.thread)
@@ -230,6 +307,18 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 		}
 	}
 	Ok(())
+}
+
+async fn check_retained_bank(lease: &mut Lease<'_>, bound: &Bank, source: &Bank) -> Result<()> {
+	if bound.tenant != source.tenant
+		|| (source.thread != bound.thread
+			&& super::sharing::get(&mut **lease.tx(), &source.tenant)
+				.await?
+				.0 != aidash_domain::memory::SharingScope::TenantAgent)
+	{
+		return Err(Error::Forbidden);
+	}
+	units::authorize(lease, source, "memory.read").await
 }
 
 /// Whether a built-in Run may still read a Unit from another Thread: the
@@ -364,7 +453,7 @@ pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Op
 	loop {
 		let mut query = Query::select();
 		query
-			.columns(["unit_id", "revision"].map(Alias::new))
+			.columns(["unit_id", "revision", "source_references"].map(Alias::new))
 			.from(Alias::new("memory_run_reads"))
 			.and_where(Expr::col("run_id").eq(Expr::value(run_id)))
 			.order_by(Alias::new("unit_id"), Order::Asc)
@@ -391,9 +480,29 @@ pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Op
 			let id: Uuid = read.try_get("unit_id")?;
 			let revision: i64 = read.try_get("revision")?;
 			cursor = Some((id, revision));
+			let references: Option<ReadSources> = read.try_get("source_references")?;
 			let Some(unit) = units::load(lease, id, false).await? else {
-				// An evicted built-in Unit leaves nothing to check its sources by.
 				if builtin {
+					if let Some(references) = references {
+						if let Err(error) =
+							check_retained_bank(lease, &binding.bank, &references.bank).await
+						{
+							return source(error);
+						}
+						if let Err(error) = units::sources_in_reader(
+							lease,
+							references.bank.thread,
+							&references.evidence,
+							policy.bounds.max_graph_visits,
+							&mut 0,
+							Some(run_id),
+							units::UnitChanges::Forgive,
+						)
+						.await
+						{
+							return source(error);
+						}
+					}
 					continue;
 				}
 				return Ok(Some(Failure::Invalidated));
@@ -418,6 +527,25 @@ pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Op
 				}
 			}
 			if builtin {
+				if unit.stale {
+					return Ok(Some(Failure::Invalidated));
+				}
+				if let Some(references) = references {
+					if let Err(error) = units::sources_in_reader(
+						lease,
+						references.bank.thread,
+						&references.evidence,
+						policy.bounds.max_graph_visits,
+						&mut 0,
+						Some(run_id),
+						units::UnitChanges::Forgive,
+					)
+					.await
+					{
+						return source(error);
+					}
+					continue;
+				}
 				// A Unit that changed, left the bank or expired is forgiven, but
 				// a withdrawn source behind it (revoked or expired Research, ADR
 				// 0046) still invalidates the Run: its earlier memory_recall and

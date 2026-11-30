@@ -666,6 +666,18 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 			.await
 			.map_err(Into::into)
 	}
+	async fn memory_deletion_notices(&mut self, grant: Uuid) -> Result<Value> {
+		let result: NativeResult<Value> = async {
+			let mut lease = crate::semantic::service::Lease::Inherited(self.access);
+			let notices = crate::apps::knowledge::repositories::deletion_marks::remote_notices(
+				&mut lease, grant,
+			)
+			.await?;
+			Ok(serde_json::to_value(notices)?)
+		}
+		.await;
+		result.map_err(Into::into)
+	}
 	async fn memory_recall(
 		&mut self,
 		grant: Uuid,
