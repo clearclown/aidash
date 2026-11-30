@@ -282,13 +282,18 @@ pub(crate) async fn assemble(store: &Store, access: Access, id: Uuid) -> Result<
 		let tenant = access.identity.tenant.clone();
 		let parts = db::parts(access.tx.as_mut(), &tenant, id).await?;
 		let blobs = store.capabilities.blob_store().await?;
-		// The parts already count against Tenant storage, each distinct part
-		// once; the whole replaces them. Only what the whole adds beyond them
-		// must fit, so a whole made of repeated parts cannot pass storage, and
-		// a near-full Tenant is not refused for the bytes it briefly holds twice.
-		let charged = parts
-			.iter()
-			.map(|part| (part.digest.as_str(), part.size as u64))
+		// The parts already count against Tenant storage, and the whole
+		// replaces them. Only the parts' blobs that nothing else names are
+		// freed when they go, so only those are credited: a whole made of
+		// repeated parts, or of copies of blobs the Tenant already holds,
+		// still has to fit. A near-full Tenant is not refused for the bytes
+		// it briefly holds twice while assembling, and a whole the Tenant
+		// already stores (such as a one-part upload) adds nothing.
+		let stored = db::blob_exists(access.tx.as_mut(), &tenant, &row.sha256).await?;
+		let freed = db::freed_by_parts(access.tx.as_mut(), &tenant, id)
+			.await?
+			.into_iter()
+			.map(|part| (part.digest, part.size as u64))
 			.collect::<std::collections::BTreeMap<_, _>>()
 			.values()
 			.sum::<u64>();
@@ -297,7 +302,11 @@ pub(crate) async fn assemble(store: &Store, access: Access, id: Uuid) -> Result<
 			.check_capacity(
 				access.tx.native_mut(),
 				&tenant,
-				(row.length as u64).saturating_sub(charged),
+				if stored {
+					0
+				} else {
+					(row.length as u64).saturating_sub(freed)
+				},
 			)
 			.await?;
 		let mut pending = store

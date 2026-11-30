@@ -182,19 +182,23 @@ let ids: Vec<Uuid> = {
 	}
 }
 
+/// Every table whose rows keep a Tenant blob by its `digest`. A blob none of
+/// them names is collected.
+pub(crate) const BLOB_OWNERS: [&str; 7] = [
+	"core_objects",
+	"core_blob_references",
+	"core_blob_uploads",
+	"drive_entries",
+	"drive_job_blobs",
+	"core_tus_uploads",
+	"core_tus_upload_parts",
+];
+
 /// Blobs nothing names any more: no object, reference or upload.
 fn unreferenced_blobs_query() -> reinhardt::query::SelectStatement {
 	let mut query = Query::select();
 	query.from(Alias::new("core_blobs"));
-	for table in [
-		"core_objects",
-		"core_blob_references",
-		"core_blob_uploads",
-		"drive_entries",
-		"drive_job_blobs",
-		"core_tus_uploads",
-		"core_tus_upload_parts",
-	] {
+	for table in BLOB_OWNERS {
 		query.and_where(Expr::not_exists(
 			Query::select()
 				.expr(Expr::value(1))
@@ -314,15 +318,7 @@ pub(crate) async fn reclaim_blob(
 		});
 	};
 	let mut referenced = false;
-	for table in [
-		"core_objects",
-		"core_blob_references",
-		"core_blob_uploads",
-		"drive_entries",
-		"drive_job_blobs",
-		"core_tus_uploads",
-		"core_tus_upload_parts",
-	] {
+	for table in BLOB_OWNERS {
 		let id: Option<Uuid> = crate::database::native::query_scalar(
 			&Query::select()
 				.column(Alias::new("id"))

@@ -136,3 +136,59 @@ pub(super) async fn delete(
 	tx.execute(&sql, convert_values(values)).await?;
 	Ok(())
 }
+
+/// Of this upload's part digests, those that nothing but this upload's own
+/// parts names: the blobs collection frees once the parts go.
+pub(super) async fn freed_by_parts(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	upload: Uuid,
+) -> Result<Vec<Part>> {
+	let part = |column: &str| Expr::col((Alias::new(PARTS), Alias::new(column)));
+	let mut query = Query::select();
+	query
+		.columns([
+			(Alias::new(PARTS), Alias::new("offset")),
+			(Alias::new(PARTS), Alias::new("size")),
+			(Alias::new(PARTS), Alias::new("digest")),
+		])
+		.from(Alias::new(PARTS))
+		.and_where(part("tenant").eq(Expr::value(tenant)))
+		.and_where(part("upload_id").eq(Expr::value(upload)));
+	for table in crate::apps::execution::repositories::reclamation::BLOB_OWNERS {
+		let mut owner = Query::select();
+		owner
+			.expr(Expr::value(1))
+			.from_as(Alias::new(table), Alias::new("owner"))
+			.and_where(
+				Expr::col((Alias::new("owner"), Alias::new("tenant")))
+					.equals((Alias::new(PARTS), Alias::new("tenant"))),
+			)
+			.and_where(
+				Expr::col((Alias::new("owner"), Alias::new("digest")))
+					.equals((Alias::new(PARTS), Alias::new("digest"))),
+			);
+		if table == PARTS {
+			owner.and_where(
+				Expr::col((Alias::new("owner"), Alias::new("upload_id"))).ne(Expr::value(upload)),
+			);
+		}
+		query.and_where(Expr::not_exists(owner));
+	}
+	rows(tx, &query).await
+}
+
+/// Whether the Tenant already stores a blob with this digest.
+pub(super) async fn blob_exists(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	digest: &str,
+) -> Result<bool> {
+	let query = Query::select()
+		.column(Alias::new("digest"))
+		.from(Alias::new("core_blobs"))
+		.and_where(col("tenant").eq(Expr::value(tenant)))
+		.and_where(col("digest").eq(Expr::value(digest)))
+		.to_owned();
+	Ok(!rows::<serde_json::Value>(tx, &query).await?.is_empty())
+}
