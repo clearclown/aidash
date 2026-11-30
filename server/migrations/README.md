@@ -7,6 +7,13 @@ checks, and uses a typed check to limit the optional value to `chat`, `responses
 or null. The catalog-derived allowlist edit requires SQL DDL. Rollback refuses
 while an immutable model Definition carries the key; no model data is rewritten.
 
+`knowledge/0060_engine_job_error_detail` (after `knowledge/0059_threads_state`)
+adds two columns to `memory_engine_jobs` (#1163): the nullable `text`
+`last_error_detail`, the error text that ended the last attempt (at most 512
+bytes, beside the fixed `last_error` code), and `dropped_facts` (`integer NOT
+NULL DEFAULT 0`), the extracted facts a completed job dropped because they could
+not be admitted. It uses only Reinhardt operations.
+
 `federation/0031_transaction_parts` (after `federation/0030_threads`) adds the
 `text NOT NULL` column `seed` to `atomic_coordinators`: the coordinator's
 per-transaction secret that seals every participant's part (ADR 0146, #1107).

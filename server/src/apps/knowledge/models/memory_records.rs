@@ -468,6 +468,14 @@ pub struct MemoryEngineJob {
 	pub next_attempt: DateTime<Utc>,
 	#[field(field_type = "text", null = true)]
 	pub last_error: Option<String>,
+	/// The text of the error that ended the last attempt, at most 512 bytes;
+	/// `last_error` keeps only its fixed code (#1163).
+	#[field(field_type = "text", null = true)]
+	pub last_error_detail: Option<String>,
+	/// Extracted facts the completed job dropped because they could not be
+	/// admitted (#1163).
+	#[field(default = 0)]
+	pub dropped_facts: i32,
 	#[field]
 	pub created_at: DateTime<Utc>,
 	#[field]
