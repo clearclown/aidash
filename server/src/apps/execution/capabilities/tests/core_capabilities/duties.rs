@@ -1285,11 +1285,34 @@ async fn a_router_run_without_bound_python_fails_without_calling_a_model(
 	d.close().await;
 }
 
+/// What the Runner reports for the script's last command.
+#[derive(Clone, Copy, Debug)]
+enum ScriptReply {
+	/// The script printed the Router's decision.
+	Decides,
+	/// Output longer than one tool result page, read through `shell_poll`.
+	Paged,
+	/// The Runner cut the output at its limit.
+	Truncated,
+	/// The script exited with a nonzero code and wrote to stderr.
+	Exited,
+	/// The command ran but never reached the script.
+	NeverRan,
+}
+
 /// A webhook Router with a bound shell runs as a real script Run. The
-/// persisted stdout is interpreted by the Duty scheduler on its next pass.
+/// persisted stdout is interpreted by the Duty scheduler on its next pass;
+/// output that cannot be read whole, or a script that failed or never ran,
+/// fails the Run with the reason and settles the event as failed (ADR 0142).
 #[rstest::rstest]
+#[case::decides(ScriptReply::Decides)]
+#[case::paged(ScriptReply::Paged)]
+#[case::truncated(ScriptReply::Truncated)]
+#[case::exited(ScriptReply::Exited)]
+#[case::never_ran(ScriptReply::NeverRan)]
 #[tokio::test]
 async fn a_bound_router_records_its_script_result_without_model_inference(
+	#[case] reply: ScriptReply,
 	#[from(super::completion_gate_tests::check_runner)] runner: Shared<
 		BoxFuture<'static, Arc<reinhardt_test::msw::MockServiceWorker>>,
 	>,
@@ -1315,6 +1338,30 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 	let c = core.await;
 	let runner = runner.await;
 	let stdout = r#"{"action":"drop"}"#;
+	const MARK: &str = "\u{1e}aidash-duty-script-output\n";
+	// Before the mark: what ran ahead of the script, never part of its output.
+	let preamble = match reply {
+		ScriptReply::Paged => "shell startup notice\n".repeat(2048),
+		_ => "shell startup notice\n".to_owned(),
+	};
+	let (printed, exit_code, truncated) = match reply {
+		ScriptReply::Decides | ScriptReply::Paged => {
+			(format!("{preamble}{MARK}{stdout}"), 0, false)
+		}
+		ScriptReply::Truncated => (format!("{preamble}{MARK}{stdout}"), 0, true),
+		ScriptReply::Exited => (
+			format!("{preamble}{MARK}\n\u{1e}aidash-duty-script-error 3\nrouter table is missing"),
+			3,
+			false,
+		),
+		ScriptReply::NeverRan => ("base64: command not found".to_owned(), 0, false),
+	};
+	let reason = match reply {
+		ScriptReply::Decides | ScriptReply::Paged => None,
+		ScriptReply::Truncated => Some("cut at the Runner's limit"),
+		ScriptReply::Exited => Some("router table is missing"),
+		ScriptReply::NeverRan => Some("the script did not run: base64: command not found"),
+	};
 	runner.handle(rest::post("/v2/pods/ensure").respond(MockResponse::json(
 		json!({"protocol":"aidash-runner/2","pod":"duty-pod","claim":"duty-claim"}),
 	)));
@@ -1326,13 +1373,15 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 				MockResponse::json(json!({"operation_id":body["operation_id"],"status":"running"}))
 			}),
 	);
-	runner.handle(rest::post("/v2/commands/result").respond_with(move |request| {
-		let body: Value = request.body_json().unwrap();
-		MockResponse::json(json!({
-			"operation_id":body["operation_id"],"status":"completed","exit_code":0,
-			"stdout":STANDARD.encode(format!("shell startup notice\n\u{1e}aidash-duty-script-output\n{stdout}"))
-		}))
-	}));
+	runner.handle(
+		rest::post("/v2/commands/result").respond_with(move |request| {
+			let body: Value = request.body_json().unwrap();
+			MockResponse::json(json!({
+				"operation_id":body["operation_id"],"status":"completed","exit_code":exit_code,
+				"truncated":truncated,"stdout":STANDARD.encode(&printed)
+			}))
+		}),
+	);
 	runner.handle(rest::post("/v2/runs/stop").respond(MockResponse::json(json!({"stopped":[]}))));
 	runner.handle(
 		rest::get("/v1/health").respond(MockResponse::json(json!({"instance":RUNNER_INSTANCE}))),
@@ -1386,7 +1435,6 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 		assert!(tokio::time::Instant::now() < deadline, "{current:?}");
 		tokio::time::sleep(Duration::from_millis(50)).await;
 	};
-	assert_eq!(finished.phase(), RunPhase::Completed, "{finished:?}");
 	assert!(waited, "the script must wait for the Pod result");
 	assert_eq!(runner.calls_to(CHAT).count(), 0);
 	let submitted: Value = runner
@@ -1410,7 +1458,19 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 		.filter(|artifact| artifact.task_id == task)
 		.map(|artifact| &artifact.content)
 		.collect();
-	assert_eq!(results, [&json!(stdout)]);
+	match reason {
+		None => {
+			assert_eq!(finished.phase(), RunPhase::Completed, "{finished:?}");
+			// Paged output is read whole: only the stdout after the mark remains.
+			assert_eq!(results, [&json!(stdout)]);
+		}
+		Some(reason) => {
+			assert_eq!(finished.phase(), RunPhase::Failed, "{finished:?}");
+			let error = finished.error.as_deref().unwrap_or_default();
+			assert!(error.contains(reason), "{error}");
+			assert!(results.is_empty(), "a failed script leaves no result");
+		}
+	}
 
 	assert_eq!(pass(&c.f, Utc::now()).await.unwrap().scripts_settled, 1);
 	let events = events_of(&c, id).await;
@@ -1418,7 +1478,16 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 		.iter()
 		.find(|event| event["id"] == receipt["event_id"])
 		.unwrap();
-	assert_eq!(event["outcome"], "dropped", "{event}");
+	match reason {
+		None => assert_eq!(event["outcome"], "dropped", "{event}"),
+		Some(reason) => {
+			assert_eq!(event["outcome"], "failed", "{event}");
+			assert!(
+				event["reason"].as_str().unwrap().contains(reason),
+				"{event}"
+			);
+		}
+	}
 	assert!(ticks(&c, id).await.is_empty());
 	worker.stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();
