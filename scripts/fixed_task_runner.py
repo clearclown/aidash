@@ -187,20 +187,26 @@ class Experiment:
 
 
 def model_config(model, fixture_url, name):
-    config = {"provider": "openrouter", "model_id": model["model_id"], "endpoint": fixture_url + "/v1",
+    config = {"provider": "openai_compatible", "model_id": model["model_id"], "endpoint": fixture_url + "/v1",
               "context_window": model["context_window"],
               "max_output_tokens": model["max_output_tokens"], "modalities": ["text"], "cost": {},
               "request_estimator": "bytes",
               "reasoning_effort": "medium"}
-    if model.get("cache_mode"):
-        config["cache_mode"] = model["cache_mode"]
     return config
 
 
+def keyless_runnable(planned):
+    """Whether a planned run can use the Keyless fixture model. A Keyless model never
+    declares explicit prompt caching (#1169), so explicit-cache runs belong to the
+    live tier, on OpenRouter models."""
+    return (planned["model_configuration"].get("cache_mode") != "explicit"
+            and planned["agent_fields"].get("prompt_cache") != "explicit")
+
+
 def fixture_model_ids(corpus, prefix):
-    """Deterministic-tier model ids. `anthropic/` is required for explicit caching (ADR 0019)."""
-    return {name: (f"anthropic/{prefix}-{name}" if spec.get("cache_mode") == "explicit" else f"fixture/{prefix}-{name}")
-            for name, spec in corpus["models"].items()}
+    """Deterministic-tier model ids for the corpus models the Keyless fixture serves."""
+    return {name: f"fixture/{prefix}-{name}" for name, spec in corpus["models"].items()
+            if spec.get("cache_mode") != "explicit"}
 
 
 def tool_config(experiment, endpoint, alias):

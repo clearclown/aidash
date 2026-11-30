@@ -363,6 +363,15 @@ async fn migration_seed_command_detects_drift_and_regenerates_only_owned_assets(
 		"execution/sql/forward/0090_run_created_at.sql".to_owned(),
 		"execution/sql/backward/0090_run_created_at.sql".to_owned(),
 	]);
+	for (app, migration) in [
+		("registry", "0083_keyless_openai_compatible"),
+		("knowledge", "0061_keyless_openai_compatible"),
+	] {
+		paths.extend(
+			["forward", "backward"]
+				.map(|direction| format!("{app}/sql/{direction}/{migration}.sql")),
+		);
+	}
 	for path in &paths {
 		let path = root.join(path);
 		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
