@@ -124,9 +124,12 @@ impl StagingScope for NativeStaging<'_> {
 		original: &Entry,
 		entry: &Entry,
 	) -> aidash_application::Result<()> {
-		copy_texts(self.tx, original, entry)
-			.await
-			.map_err(Into::into)
+		copy_texts(self.tx, original, entry).await?;
+		crate::apps::registry::models::extraction_records::copy(
+			self.tx, self.store, original, entry,
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn save_provenance(
 		&mut self,
@@ -218,9 +221,15 @@ impl StagingScope for NativeDefinitions<'_, &Store> {
 		original: &Entry,
 		entry: &Entry,
 	) -> aidash_application::Result<()> {
-		copy_texts(&mut self.access.tx, original, entry)
-			.await
-			.map_err(Into::into)
+		copy_texts(&mut self.access.tx, original, entry).await?;
+		crate::apps::registry::models::extraction_records::copy(
+			&mut self.access.tx,
+			self.events,
+			original,
+			entry,
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn save_provenance(
 		&mut self,

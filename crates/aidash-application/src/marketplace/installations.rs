@@ -392,10 +392,12 @@ pub async fn stage(
 		.persist_revision(&staged.installation, &staged.revision)
 		.await?;
 	if let Some((original, documents)) = private_documents {
+		// Stored texts, and the extractions of uploaded documents with their
+		// originals, are copied with the records (#624, #1168).
 		let stored_text = documents.as_array().is_some_and(|documents| {
-			documents
-				.iter()
-				.any(|document| document.get("text_digest").is_some())
+			documents.iter().any(|document| {
+				document.get("text_digest").is_some() || document.get("original").is_some()
+			})
 		});
 		scope.insert_documents(entry, documents).await?;
 		if stored_text {
