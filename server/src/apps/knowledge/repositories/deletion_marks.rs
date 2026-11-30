@@ -272,7 +272,7 @@ pub(crate) async fn active_remote_thread(
 			)
 			.and_where(Expr::col(("e", "grant_id")).eq(Expr::value(grant)))
 			.and_where(Expr::col(("e", "activated_at")).is_not_null())
-			.and_where(Expr::col(("tasks", "status")).not_in([
+			.and_where(Expr::col(("tasks", "status")).is_not_in([
 				"COMPLETED",
 				"FAILED",
 				"CANCELLED",
@@ -488,7 +488,7 @@ pub(crate) async fn inherited(
 					("memory_run_reads", Expr::col("run_id").eq(Expr::value(*id))),
 					(
 						"memory_remote_reads",
-						Expr::col("grant_id").in_subquery(grant),
+						Expr::col("grant_id").in_subquery(grant).into(),
 					),
 				] {
 					let read_units = Query::select()

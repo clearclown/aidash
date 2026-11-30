@@ -13,7 +13,7 @@ use reinhardt::query::{
 use uuid::Uuid;
 
 /// The exact non-Unit source references survive changes to the selected revision.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReadSources {
 	pub(super) bank: Bank,
 	pub(super) evidence: Vec<Evidence>,

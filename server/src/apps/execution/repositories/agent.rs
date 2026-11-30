@@ -1422,7 +1422,10 @@ impl ExecutionEnvironment for Environment<'_> {
 		if !run.is_local(self.federation.store.deployment.as_str()) {
 			let notices = self
 				.native_home()
-				.command("memory_deletion_notices", json!({"run_id": run.id}))
+				.command(
+					"memory_deletion_notices",
+					serde_json::json!({"run_id": run.id}),
+				)
 				.await?;
 			let mut lease = crate::semantic::service::Lease::within(
 				&self.federation.store,
