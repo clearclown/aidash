@@ -20,6 +20,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     if [ -f /cargo-vendor/config.toml ]; then \
       set -- --offline --config /cargo-vendor/config.toml \
         --config 'source.vendored-sources.directory="/cargo-vendor"'; \
+    elif [ -n "$(ls -A /cargo-vendor)" ]; then \
+      echo "the cargo-vendor build context has no config.toml" >&2; exit 1; \
     else \
       set --; \
     fi && \
