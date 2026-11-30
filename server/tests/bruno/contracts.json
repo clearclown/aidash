@@ -63198,5 +63198,91 @@
     "query_parameters": [],
     "source": null,
     "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "personal-agent-documents",
+    "path": "/api/agents/personal/{id}/{version}/documents",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "PersonalDocumentState": {
+            "properties": {
+              "media_type": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "pages": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "pages_without_text": {
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "description": "Why it waits or failed.",
+                "type": ["string", "null"]
+              },
+              "skipped_pages": {
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "state": {
+                "description": "`extracting`, `ready` or `failed`; a document sent with its text is `ready`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "media_type",
+              "state",
+              "reason",
+              "pages",
+              "pages_without_text",
+              "skipped_pages"
+            ],
+            "type": "object"
+          },
+          "PersonalDocuments": {
+            "description": "`GET /api/agents/personal/{id}/{version}/documents`: where each Reference\nDocument of the version stands, for the person who registered it. Runs of\nthe version start once none is `extracting` (#1168).",
+            "properties": {
+              "documents": {
+                "items": {
+                  "$ref": "#/components/schemas/PersonalDocumentState"
+                },
+                "type": "array"
+              },
+              "extracting": {
+                "description": "How many are still being extracted.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["documents", "extracting"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/PersonalDocuments"
+        }
+      }
+    },
+    "source": "server/src/apps/registry/views/personal_agents.rs",
+    "uuid_parameters": []
   }
 ]
