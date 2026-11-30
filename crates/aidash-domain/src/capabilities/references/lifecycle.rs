@@ -32,6 +32,9 @@ pub struct Reference {
 	pub original: Option<MountedFile>,
 	pub extraction: Option<MountedFile>,
 	pub extraction_state: Option<String>,
+	/// Why the extraction waits or failed, such as which Runner volume is full.
+	#[serde(default)]
+	pub extraction_reason: Option<String>,
 	/// Pages of a PDF, counted from 1, whose text an Agent cannot read.
 	pub pages_without_text: Vec<u32>,
 	/// Pages, counted from 1, that took longer than their time to extract and
@@ -218,6 +221,7 @@ pub fn view(record: &Record) -> serde_json::Result<Reference> {
 		original: serde_json::from_value(record.data["original"].clone())?,
 		extraction: serde_json::from_value(record.data["extraction"].clone())?,
 		extraction_state: record.data["extraction_state"].as_str().map(str::to_owned),
+		extraction_reason: record.data["extraction_reason"].as_str().map(str::to_owned),
 		pages_without_text: serde_json::from_value(record.data["pages_without_text"].clone())
 			.unwrap_or_default(),
 		skipped_pages: serde_json::from_value(record.data["skipped_pages"].clone())

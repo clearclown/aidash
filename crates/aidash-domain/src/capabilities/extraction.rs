@@ -10,14 +10,24 @@ use uuid::Uuid;
 
 /// The file `extract.py` writes its text to; pages are separated by `\f`.
 pub const EXTRACTION_OUTPUT: &str = "extracted.txt";
+/// The file `extract.py` writes a PDF's top-level bookmarks to.
+pub const OUTLINE_OUTPUT: &str = "outline.json";
 /// The file `render.py` draws a page image into.
 pub const PAGE_IMAGE_OUTPUT: &str = "page.png";
 /// The media type of a page image.
 pub const PAGE_IMAGE_MEDIA_TYPE: &str = "image/png";
 /// The resolution a page image is drawn at (#1168 decision 8).
 pub const PAGE_IMAGE_DPI: u32 = 150;
-/// Time kept back from the Runner's operation limit for the extractor to write
-/// its summary after its own budget ends, so pages it had no time for are named
+/// One page, slide or sheet may take this long to extract or draw (#1168
+/// decision 6). It protects the operation from one pathological page.
+pub const PAGE_SECONDS: u64 = 30;
+/// Added to a document operation's time for opening the document and reading
+/// its outline once the sandbox runs. The Runner allows the same value
+/// (`DOCUMENT_START_SECONDS` in runner/control.py) and bounds sandbox start-up
+/// separately, so the operation's time follows its pages only.
+pub const DOCUMENT_START_SECONDS: u64 = 120;
+/// Time kept back from the operation's time for the extractor to write its
+/// summary after its own budget ends, so pages it had no time for are named
 /// as skipped rather than lost with the operation.
 pub const BUDGET_MARGIN_SECONDS: u64 = 30;
 /// The bytes the Runner returns per output read.
@@ -37,9 +47,29 @@ pub struct Summary {
 	/// Pages, counted from 1, whose text an Agent cannot read.
 	#[serde(default)]
 	pub pages_without_text: Vec<u32>,
+	/// The file holding the top-level bookmarks, when the PDF has any.
+	#[serde(default)]
+	pub outline: Option<String>,
 	/// Pages, counted from 1, that took longer than their time and were skipped.
 	#[serde(default)]
 	pub skipped_pages: Vec<u32>,
+}
+
+/// One top-level PDF bookmark: its title and the page it opens, counted from 1.
+/// A Reference Document's table of contents lists them (#1168 decision 15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bookmark {
+	pub title: String,
+	pub page: Option<u32>,
+}
+
+/// How much work a document is, as `extract.py --count` prints it: its pages,
+/// slides or sheets. A document it cannot open settles with `state` instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CountSummary {
+	pub state: String,
+	#[serde(default)]
+	pub units: Option<u64>,
 }
 
 /// What one page render found, as `render.py` prints it.
@@ -85,11 +115,26 @@ pub fn state_supported(state: &str) -> bool {
 	)
 }
 
-/// The command and the operation time for an extraction. The Runner's own
-/// maximum bounds the operation; the extractor stops `BUDGET_MARGIN_SECONDS`
-/// before it and names the pages it had no time for (#1168 decision 6).
-pub fn extraction_command(maximum_seconds: u64) -> (String, u64) {
-	let seconds = maximum_seconds.max(1);
+/// The time a document operation over `units` pages, slides or sheets gets:
+/// `PAGE_SECONDS` each plus the start allowance, so a 630-page book needs no
+/// operator action (#1168 decision 6).
+pub fn document_seconds(units: u64) -> u64 {
+	DOCUMENT_START_SECONDS.saturating_add(units.saturating_mul(PAGE_SECONDS))
+}
+
+/// The command that counts a document's pages, slides or sheets, and its time.
+pub fn count_command() -> (String, u64) {
+	(
+		"python -I /opt/aidash/extract.py --count".to_owned(),
+		document_seconds(0),
+	)
+}
+
+/// The command and the operation time for extracting `units` pages, slides or
+/// sheets. The extractor stops `BUDGET_MARGIN_SECONDS` before the operation's
+/// time and names any pages it had no time for.
+pub fn extraction_command(units: u64) -> (String, u64) {
+	let seconds = document_seconds(units);
 	let budget = seconds.saturating_sub(BUDGET_MARGIN_SECONDS).max(1);
 	(
 		format!("python -I /opt/aidash/extract.py {budget}"),
@@ -112,14 +157,23 @@ pub struct OperationRequest<'a> {
 	pub file: Uuid,
 	pub size: u64,
 	pub file_digest: &'a str,
-	pub output: &'a str,
+	pub outputs: &'a [&'a str],
+	/// The pages, slides or sheets the operation's time was computed from.
+	pub work_units: u64,
+	/// Remove the operation's record from the Runner once its result was collected.
+	pub release_on_ack: bool,
 }
 
 impl OperationRequest<'_> {
 	pub fn body(&self) -> Value {
-		json!({"operation_id":self.operation,"area_id":self.area,"epoch":1,"digest":self.digest,
-			"kind":"shell","code":self.code,"seconds":self.seconds,"outputs":[self.output],
-			"files":[{"file_id":self.file,"path":"original","scope":"references","size":self.size,"digest":self.file_digest}]})
+		let mut body = json!({"operation_id":self.operation,"area_id":self.area,"epoch":1,"digest":self.digest,
+			"kind":"shell","code":self.code,"seconds":self.seconds,"outputs":self.outputs,
+			"work_units":self.work_units,
+			"files":[{"file_id":self.file,"path":"original","scope":"references","size":self.size,"digest":self.file_digest}]});
+		if self.release_on_ack {
+			body["release_on_ack"] = json!(true);
+		}
+		body
 	}
 }
 

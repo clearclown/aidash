@@ -9611,6 +9611,11 @@
                   }
                 ]
               },
+              "extraction_reason": {
+                "default": null,
+                "description": "Why the extraction waits or failed, such as which Runner volume is full.",
+                "type": ["string", "null"]
+              },
               "extraction_state": {
                 "type": ["string", "null"]
               },
@@ -9765,6 +9770,11 @@
                     "type": "null"
                   }
                 ]
+              },
+              "extraction_reason": {
+                "default": null,
+                "description": "Why the extraction waits or failed, such as which Runner volume is full.",
+                "type": ["string", "null"]
               },
               "extraction_state": {
                 "type": ["string", "null"]
@@ -9921,6 +9931,11 @@
                   }
                 ]
               },
+              "extraction_reason": {
+                "default": null,
+                "description": "Why the extraction waits or failed, such as which Runner volume is full.",
+                "type": ["string", "null"]
+              },
               "extraction_state": {
                 "type": ["string", "null"]
               },
@@ -10075,6 +10090,11 @@
                     "type": "null"
                   }
                 ]
+              },
+              "extraction_reason": {
+                "default": null,
+                "description": "Why the extraction waits or failed, such as which Runner volume is full.",
+                "type": ["string", "null"]
               },
               "extraction_state": {
                 "type": ["string", "null"]
@@ -10427,6 +10447,11 @@
                     "type": "null"
                   }
                 ]
+              },
+              "extraction_reason": {
+                "default": null,
+                "description": "Why the extraction waits or failed, such as which Runner volume is full.",
+                "type": ["string", "null"]
               },
               "extraction_state": {
                 "type": ["string", "null"]
@@ -51107,6 +51132,11 @@
                   }
                 ]
               },
+              "extraction_reason": {
+                "default": null,
+                "description": "Why the extraction waits or failed, such as which Runner volume is full.",
+                "type": ["string", "null"]
+              },
               "extraction_state": {
                 "type": ["string", "null"]
               },
@@ -62524,6 +62554,13 @@
                 },
                 "type": "array"
               },
+              "index_states": {
+                "description": "Why listed files are or are not indexed, such as waiting for a Runner.",
+                "items": {
+                  "$ref": "#/components/schemas/DriveFileIndexState"
+                },
+                "type": "array"
+              },
               "next_after": {
                 "type": ["string", "null"]
               },
@@ -62561,7 +62598,8 @@
               "drive_bytes",
               "scratch_capacity_bytes",
               "scratch_bytes",
-              "index_confirmations"
+              "index_confirmations",
+              "index_states"
             ],
             "type": "object"
           },
@@ -62592,6 +62630,22 @@
               "media_type",
               "added_in_version"
             ],
+            "type": "object"
+          },
+          "DriveFileIndexState": {
+            "description": "One Drive file's index state under the Tenant's current embedding model:\n`indexed`, `waiting` or `not_indexed`, with the reason (#1168).",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "reason": {
+                "type": ["string", "null"]
+              },
+              "state": {
+                "type": "string"
+              }
+            },
+            "required": ["path", "state", "reason"],
             "type": "object"
           },
           "DriveIndexConfirmation": {

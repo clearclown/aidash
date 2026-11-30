@@ -3,23 +3,24 @@ use super::*;
 use crate::ports::capabilities::references::Limits;
 use aidash_domain::capabilities::extraction::Summary;
 use async_trait::async_trait;
-use sha2::Digest as _;
 use std::sync::{Arc, Mutex};
 
 const TEXT: &[u8] = b"[Page 1]\nfirst\n\x0c[Page 2: skipped after 30 s]\n\n";
 const ORIGINAL: &[u8] = b"%PDF-1.7 a two page book";
+const OUTLINE: &[u8] = br#"[{"title":"Chapter 1","page":1},{"title":"Chapter 2","page":2}]"#;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Runner {
 	Completes,
 	TruncatesSummary,
-	RefusesQuota,
+	DiskFull,
 }
 
 struct State {
 	record: Record,
 	runner: Runner,
 	dispatched: Option<Value>,
+	commands: std::collections::BTreeMap<String, Value>,
 	staged: Vec<u8>,
 	object: Option<(String, u64, Vec<u8>)>,
 }
@@ -28,6 +29,7 @@ struct State {
 struct Shared(Arc<Mutex<State>>);
 
 fn digest(bytes: &[u8]) -> String {
+	use sha2::Digest as _;
 	format!("{:x}", sha2::Sha256::digest(bytes))
 }
 
@@ -57,6 +59,7 @@ fn shared(runner: Runner) -> Shared {
 		},
 		runner,
 		dispatched: None,
+		commands: Default::default(),
 		staged: Vec::new(),
 		object: None,
 	})))
@@ -169,12 +172,21 @@ impl ReferenceScope for Shared {
 		let mut state = self.0.lock().unwrap();
 		match (method, path) {
 			("POST", "/v1/operations") => {
-				if state.runner == Runner::RefusesQuota {
-					return Err(Error::External("runner 413: \"working quota\"".into()));
+				if state.runner == Runner::DiskFull {
+					return Err(Error::External(
+						"runner 507: runner_disk_full: the Runner state volume /state would be 91.00% used (limit 90%)".into(),
+					));
 				}
-				state.dispatched = body;
+				let body = body.unwrap();
+				if !body["code"].as_str().unwrap().ends_with("--count") {
+					state.dispatched = Some(body.clone());
+				}
+				state
+					.commands
+					.insert(body["operation_id"].as_str().unwrap().to_owned(), body);
 				Ok(json!({"status":"awaiting_files"}))
 			}
+			("POST", path) if path.ends_with("/ack") => Ok(json!({"acknowledged":true})),
 			("POST", path) if path.contains("/inputs/") => {
 				let data = STANDARD
 					.decode(body.unwrap()["data"].as_str().unwrap())
@@ -184,9 +196,24 @@ impl ReferenceScope for Shared {
 			}
 			("POST", path) if path.ends_with("/start") => Ok(json!({"status":"running"})),
 			("GET", path) if path.contains("/files/") => {
-				let offset: usize = path.rsplit_once("offset=").unwrap().1.parse().unwrap();
-				let end = (offset + 5).min(TEXT.len());
-				Ok(json!({"data":STANDARD.encode(&TEXT[offset..end])}))
+				let (path, offset) = path.rsplit_once("?offset=").unwrap();
+				let bytes = if path.ends_with(&digest(OUTLINE)) {
+					OUTLINE
+				} else {
+					TEXT
+				};
+				let offset: usize = offset.parse().unwrap();
+				let end = (offset + 5).min(bytes.len());
+				Ok(json!({"data":STANDARD.encode(&bytes[offset..end])}))
+			}
+			("GET", path)
+				if state
+					.commands
+					.get(path.rsplit('/').next().unwrap())
+					.is_some_and(|body| body["code"].as_str().unwrap().ends_with("--count")) =>
+			{
+				Ok(json!({"status":"completed","termination_confirmed":true,
+					"stdout":STANDARD.encode(r#"{"state":"counted","units":2}"#),"truncated":false,"files":[]}))
 			}
 			("GET", _) => {
 				let summary = Summary {
@@ -196,11 +223,13 @@ impl ReferenceScope for Shared {
 					page_count: Some(2),
 					pages_without_text: vec![],
 					skipped_pages: vec![2],
+					outline: Some("outline.json".into()),
 				};
 				Ok(json!({"status":"completed","termination_confirmed":true,
 					"stdout":STANDARD.encode(serde_json::to_vec(&summary).unwrap()),
 					"truncated":state.runner == Runner::TruncatesSummary,
-					"files":[{"path":"extracted.txt","size":TEXT.len(),"object_id":digest(TEXT),"digest":digest(TEXT)}]}))
+					"files":[{"path":"extracted.txt","size":TEXT.len(),"object_id":digest(TEXT),"digest":digest(TEXT)},
+						{"path":"outline.json","size":OUTLINE.len(),"object_id":digest(OUTLINE),"digest":digest(OUTLINE)}]}))
 			}
 			other => unreachable!("{other:?}"),
 		}
@@ -229,13 +258,17 @@ async fn a_book_is_dispatched_with_its_output_staged_in_parts_and_its_text_store
 	// Act
 	let record = drive_until_ready(&shared).await;
 
-	// Assert: the dispatch names the output and the Runner's own time limit.
+	// Assert: the pages were counted first; the dispatch gets 30 s for each.
 	let state = shared.0.lock().unwrap();
 	let dispatched = state.dispatched.clone().unwrap();
-	assert_eq!(dispatched["outputs"], json!(["extracted.txt"]));
-	assert_eq!(dispatched["code"], "python -I /opt/aidash/extract.py 570");
-	assert_eq!(dispatched["seconds"], 600);
-	assert_eq!(state.staged, ORIGINAL);
+	assert_eq!(
+		dispatched["outputs"],
+		json!(["extracted.txt", "outline.json"])
+	);
+	assert_eq!(dispatched["code"], "python -I /opt/aidash/extract.py 150");
+	assert_eq!(dispatched["seconds"], 120 + 2 * 30);
+	assert_eq!(dispatched["work_units"], 2);
+	assert_eq!(state.staged, [ORIGINAL, ORIGINAL].concat());
 	let (kind, size, bytes) = state.object.clone().unwrap();
 	assert_eq!(
 		(kind.as_str(), size, bytes.as_slice()),
@@ -245,6 +278,10 @@ async fn a_book_is_dispatched_with_its_output_staged_in_parts_and_its_text_store
 	assert_eq!(record.data["extraction"]["size"], TEXT.len());
 	assert_eq!(record.data["skipped_pages"], json!([2]));
 	assert_eq!(record.data["page_count"], 2);
+	assert_eq!(
+		record.data["bookmarks"],
+		json!([{"title":"Chapter 1","page":1},{"title":"Chapter 2","page":2}])
+	);
 	assert_eq!(record.data["receipt_pending"], true);
 }
 
@@ -257,9 +294,16 @@ async fn a_truncated_summary_settles_as_a_failed_extraction() {
 }
 
 #[tokio::test]
-async fn a_runner_without_room_for_the_book_settles_by_name_instead_of_retrying() {
-	let shared = shared(Runner::RefusesQuota);
-	let record = drive_until_ready(&shared).await;
-	assert_eq!(record.data["extraction_state"], "runner_working_quota");
-	assert_eq!(record.data["receipt_pending"], false);
+async fn a_runner_without_disk_room_names_the_volume_and_retries() {
+	let shared = shared(Runner::DiskFull);
+	drive(&shared, Uuid::from_u128(7)).await.unwrap();
+	let record = shared.0.lock().unwrap().record.clone();
+	assert_eq!(record.state, "extracting");
+	assert_eq!(record.data["extraction_state"], "runner_disk_full");
+	assert!(
+		record.data["extraction_reason"]
+			.as_str()
+			.unwrap()
+			.contains("/state would be 91.00% used")
+	);
 }

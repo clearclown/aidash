@@ -35,15 +35,14 @@ fn a_truncated_summary_is_not_trusted() {
 }
 
 #[test]
-fn the_extractor_stops_before_the_runner_limit_and_names_what_it_skipped() {
+fn an_extraction_gets_30_s_a_page_plus_its_start_allowance() {
+	// A 630-page book gets 120 + 630 x 30 s with no operator setting.
 	assert_eq!(
-		extraction_command(600),
-		("python -I /opt/aidash/extract.py 570".to_owned(), 600)
+		extraction_command(630),
+		("python -I /opt/aidash/extract.py 18990".to_owned(), 19_020)
 	);
-	assert_eq!(
-		extraction_command(10),
-		("python -I /opt/aidash/extract.py 1".to_owned(), 10)
-	);
+	assert_eq!(count_command().1, 120);
+	assert_eq!(document_seconds(1), 150);
 }
 
 #[test]
@@ -65,10 +64,14 @@ fn an_operation_request_declares_its_output() {
 		file: Uuid::from_u128(3),
 		size: 10,
 		file_digest: "f",
-		output: PAGE_IMAGE_OUTPUT,
+		outputs: &[PAGE_IMAGE_OUTPUT],
+		work_units: 1,
+		release_on_ack: true,
 	}
 	.body();
 	assert_eq!(body["outputs"], json!(["page.png"]));
+	assert_eq!(body["work_units"], 1);
+	assert_eq!(body["release_on_ack"], true);
 	assert_eq!(body["files"][0]["path"], "original");
 	assert_eq!(body["kind"], "shell");
 }

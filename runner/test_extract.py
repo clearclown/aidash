@@ -202,6 +202,30 @@ class Extraction(unittest.TestCase):
         self.assertEqual(self.extract.extract(path, self.output), "ready")
         self.assertIn("[Sheet Costs!B2]\n42\n", self.output.read_text())
 
+    def test_counting_names_the_pages_so_the_extraction_gets_30_s_each(self):
+        original = self.pdf(["Readable text on a page."] * 7)
+        self.assertEqual(self.extract.count(original), ("counted", 7))
+        plain = self.directory / "plain"
+        plain.write_bytes(b"text")
+        self.assertEqual(self.extract.count(plain), ("unsupported", None))
+
+    def test_top_level_bookmarks_are_written_with_their_pages(self):
+        from pypdf import PdfReader, PdfWriter
+        original = self.pdf(["Chapter one text here.", "More text on page two.", "Chapter two text here."])
+        writer = PdfWriter(clone_from=PdfReader(original))
+        first = writer.add_outline_item("Chapter 1", 0)
+        writer.add_outline_item("Section 1.1", 1, parent=first)
+        writer.add_outline_item("Chapter 2", 2)
+        marked = self.directory / "marked.pdf"
+        with marked.open("wb") as handle:
+            writer.write(handle)
+        self.assertEqual(self.extract.extract(marked, self.output), "ready")
+        outline = self.directory / "outline.json"
+        self.assertEqual(self.extract.write_outline(outline), "outline.json")
+        self.assertEqual(json.loads(outline.read_text()),
+                         [{"title": "Chapter 1", "page": 1}, {"title": "Chapter 2", "page": 3}])
+        self.assertEqual(self.extract.summary("ready", "outline.json")["outline"], "outline.json")
+
     def test_plain_text_never_reaches_the_parser(self):
         path = self.directory / "plain.md"
         path.write_bytes(b"# plain\n")

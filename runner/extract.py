@@ -8,9 +8,14 @@ document (#1168 decision 6). Pages are separated by a form feed, and every page
 keeps its slot, so page N is always the Nth segment of the file. Standard output
 carries only a small summary; the server reads the text file in parts.
 
-Usage: extract.py [budget_seconds]. The budget is the time the Runner allows the
-whole operation, less a margin; pages left when it runs out are recorded as
-skipped, by number, like a page over its own time.
+Usage: extract.py --count | extract.py [budget_seconds]. `--count` only reports
+how many pages, slides or sheets the document has, so the server can give the
+extraction 30 s for each (#1168 decision 6). The budget is the time the Runner
+allows the extraction, less a margin; pages left when it runs out are recorded
+as skipped, by number, like a page over its own time.
+
+A PDF's top-level bookmarks (title and page) go to /work/outline.json, which a
+Reference Document's table of contents reads.
 """
 import json
 import signal
@@ -22,6 +27,7 @@ from xml.parsers import expat
 
 ORIGINAL = Path('/references/original')
 OUTPUT = Path('/work/extracted.txt')
+OUTLINE = Path('/work/outline.json')
 # ADR 0053: a page with fewer non-whitespace characters than this carries no text.
 MINIMUM_PAGE_TEXT = 16
 # One page may take this long (#1168 decision 6). A page over it is skipped and
@@ -39,6 +45,7 @@ PAGE_BREAK = '\f'
 READER_PAGES = 16
 
 page_count = None
+bookmarks = []
 pages_without_text = []
 skipped_pages = []
 written = 0
@@ -99,6 +106,7 @@ def extract_pdf(file, writer, deadline):
     if reader.is_encrypted:
         return 'encrypted'
     page_count = len(reader.pages)
+    read_bookmarks(reader)
     for index in range(page_count):
         number = index + 1
         if index and index % READER_PAGES == 0:
@@ -121,6 +129,55 @@ def extract_pdf(file, writer, deadline):
             writer.segment(f'Page {number}', text)
     # A scan with no text layer has nothing to read, though every page is named.
     return 'non_extractable' if len(pages_without_text) + len(skipped_pages) == page_count else 'ready'
+
+
+def read_bookmarks(reader):
+    """The PDF's top-level bookmarks with the page each opens, within one page's time."""
+    signal.signal(signal.SIGALRM, _alarm)
+    signal.setitimer(signal.ITIMER_REAL, PAGE_SECONDS)
+    try:
+        for item in reader.outline:
+            # A nested list holds an item's children; only the top level is read.
+            if isinstance(item, list):
+                continue
+            try:
+                page = reader.get_destination_page_number(item)
+            except Exception:
+                page = None
+            bookmarks.append({'title': str(item.title), 'page': None if page is None or page < 0 else page + 1})
+    except (PageTimeout, Exception):
+        pass
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def count(path):
+    """The state and the pages, slides or sheets of a document, without its text."""
+    with path.open('rb') as file:
+        magic = file.read(8)
+        if magic.startswith(b'%PDF-'):
+            from pypdf import PdfReader
+            file.seek(0)
+            reader = PdfReader(file, strict=True)
+            if reader.is_encrypted:
+                return 'encrypted', None
+            return 'counted', len(reader.pages)
+    if magic.startswith(b'PK'):
+        with zipfile.ZipFile(path) as archive:
+            entries = archive.infolist()
+            if len(entries) > MAXIMUM_ENTRIES or sum(e.file_size for e in entries) > MAXIMUM_EXPANDED_BYTES:
+                return 'expanded_size_limit', None
+            if any(e.flag_bits & 1 for e in entries):
+                return 'encrypted', None
+            names = archive.namelist()
+            kind = office_kind(archive)
+            if kind == 'pptx':
+                return 'counted', sum(1 for n in names if n.startswith('ppt/slides/slide') and n.endswith('.xml'))
+            if kind == 'xlsx':
+                return 'counted', max(1, sum(1 for n in names if n.startswith('xl/worksheets/sheet') and n.endswith('.xml')))
+            if kind == 'docx':
+                return 'counted', 1
+    return 'unsupported', None
 
 
 def office_kind(archive):
@@ -251,19 +308,36 @@ def extract(path, output=OUTPUT, budget=None):
     return 'unsupported'
 
 
-def summary(state):
+def write_outline(path=OUTLINE):
+    """Write the bookmarks, if any; return the file name for the summary."""
+    if not bookmarks:
+        return None
+    path.write_text(json.dumps(bookmarks, ensure_ascii=False), encoding='utf-8')
+    return path.name
+
+
+def summary(state, outline=None):
     return {'state': state, 'output': OUTPUT.name if state in ('ready', 'non_extractable') and written else None,
             'bytes': written, 'page_count': page_count, 'pages_without_text': pages_without_text,
-            'skipped_pages': skipped_pages}
+            'skipped_pages': skipped_pages, 'outline': outline}
 
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--count']:
+        try:
+            state, units = count(ORIGINAL)
+        except Exception:
+            state, units = 'malformed', None
+        print(json.dumps({'state': state, 'units': units}))
+        sys.exit(0)
     budget = int(sys.argv[1]) if len(sys.argv) == 2 else None
     assert budget is None or budget >= 1
+    outline = None
     try:
         state = extract(ORIGINAL, OUTPUT, budget)
-    except Exception:
+        outline = write_outline() if state in ('ready', 'non_extractable') else None
+    except BaseException:
         state = 'malformed'
         written = 0
         OUTPUT.unlink(missing_ok=True)
-    print(json.dumps(summary(state), ensure_ascii=False))
+    print(json.dumps(summary(state, outline), ensure_ascii=False))
