@@ -60,6 +60,12 @@ def _alarm(_signum, _frame):
     raise PageTimeout()
 
 
+def plain(text):
+    """`text` without page breaks: only the writer puts `\\f` between pages, so
+    a reader that splits on it finds every page where it starts."""
+    return text.replace(PAGE_BREAK, '\n')
+
+
 class Writer:
     """Appends labelled segments to the output file, flushing as it goes."""
 
@@ -69,14 +75,14 @@ class Writer:
 
     def segment(self, label, text):
         global written
-        value = (PAGE_BREAK if self.segments else '') + f'[{label}]\n{text}\n'
+        value = (PAGE_BREAK if self.segments else '') + f'[{plain(label)}]\n{plain(text)}\n'
         self.file.write(value)
         written += len(value.encode('utf-8'))
         self.segments += 1
 
     def cell(self, label, text):
         global written
-        value = f'[{label}]\n{text}\n'
+        value = f'[{plain(label)}]\n{plain(text)}\n'
         self.file.write(value)
         written += len(value.encode('utf-8'))
 

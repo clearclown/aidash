@@ -202,6 +202,17 @@ class Extraction(unittest.TestCase):
         self.assertEqual(self.extract.extract(path, self.output), "ready")
         self.assertIn("[Sheet Costs!B2]\n42\n", self.output.read_text())
 
+    def test_a_form_feed_in_page_text_never_reads_as_a_page_break(self):
+        writer = self.extract.Writer(self.output)
+        writer.segment("Page 1", "before\fafter")
+        writer.cell("Sheet\fA!A1", "x\fy")
+        writer.segment("Page 2", "next")
+        writer.close()
+        segments = self.segments()
+        self.assertEqual(len(segments), 2)
+        self.assertIn("before\nafter", segments[0])
+        self.assertIn("[Sheet\nA!A1]\nx\ny\n", segments[0])
+
     def test_counting_names_the_pages_so_the_extraction_gets_30_s_each(self):
         original = self.pdf(["Readable text on a page."] * 7)
         self.assertEqual(self.extract.count(original), ("counted", 7))
