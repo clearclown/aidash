@@ -565,6 +565,9 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		// and node events act as that person too (#1012, #1013).
 		"mcp_stdio" | "duty_create" | "duty_update" | "duty_delete" | "duty_list"
 		| "duty_notify" | "node_create" | "node_delete" | "setting_request" => ToolReach::Never,
+		// The Agent Browser's screen is shown by this Node to the person asked, and a Saved
+		// Site Sign-in is never loaded for a Federation-delegated Run (ADR 0163, 0164).
+		op if crate::browser::is_browser_tool(op) => ToolReach::Never,
 		op if super::configurator::TOOLS.contains(&op) => ToolReach::Never,
 		_ => return None,
 	})
@@ -803,6 +806,30 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::Unsafe;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
+		// The Agent Browser (ADR 0163): the forwarded Playwright tools act on pages in the Run's
+		// Execution Pod and never replay after an uncertain outcome, except for the ones that
+		// only read the page.
+		op if crate::browser::FORWARDED_TOOLS.contains(&op) => {
+			auth.core = Some(CorePermission::Shell);
+			behavior.effect = if matches!(
+				op,
+				"browser_snapshot" | "browser_take_screenshot" | "browser_wait_for"
+			) {
+				ToolEffect::ReadOnly
+			} else {
+				ToolEffect::Unsafe
+			};
+			contract.disclosure = DisclosureBoundary::External;
+		}
+		// Hands the browser to the person at the root of the Run's chain and waits for them
+		// (Browser Handover). The request and its deadline are the Run's, like any human request.
+		"browser_handover" => {
+			auth.core = Some(CorePermission::Shell);
+			auth.requirements
+				.push(resource("human.request", "run", Run));
+			behavior.continuation = Continuation::Human;
+			contract.disclosure = DisclosureBoundary::Local;
+		}
 		// Duties act as the person at the root of the Run's chain (ADR 0134).
 		// A change passes that person's Approval Mode and Approval Rules as a
 		// Tool call approval; the use case checks `schedule.create` as them.
@@ -940,11 +967,68 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"agent_create",
 	"generation_policy_set",
 	"node_registration",
+	// The Agent Browser (ADR 0163); `crate::browser::FORWARDED_TOOLS` plus its handover,
+	// checked by a test.
+	"browser_navigate",
+	"browser_navigate_back",
+	"browser_snapshot",
+	"browser_click",
+	"browser_type",
+	"browser_fill_form",
+	"browser_press_key",
+	"browser_select_option",
+	"browser_hover",
+	"browser_drag",
+	"browser_file_upload",
+	"browser_handle_dialog",
+	"browser_wait_for",
+	"browser_tabs",
+	"browser_take_screenshot",
+	"browser_close",
+	"browser_handover",
 ];
 
 #[cfg(test)]
 mod tests {
 	use super::ALL_BUILTINS;
+	#[test]
+	fn browser_tools_are_sandboxed_builtins_with_human_handover() {
+		for name in crate::browser::FORWARDED_TOOLS
+			.iter()
+			.chain([&crate::browser::HANDOVER_TOOL])
+		{
+			assert!(ALL_BUILTINS.contains(name), "{name}");
+			let contract = super::builtin_contract(name).unwrap();
+			assert_eq!(contract.reach, ToolReach::Never, "{name}");
+			assert_eq!(
+				contract.authorization.core,
+				Some(CorePermission::Shell),
+				"{name}"
+			);
+			assert_eq!(
+				crate::tool::providers::core_provider(name),
+				Some(crate::browser::PROVIDER)
+			);
+			assert_eq!(
+				crate::tool::providers::tier(name),
+				Some(crate::tool::providers::ToolTier::Sandboxed)
+			);
+			assert!(crate::tool::providers::requires_runner(name));
+			assert_eq!(
+				contract.behavior.continuation == Continuation::Human,
+				*name == crate::browser::HANDOVER_TOOL,
+				"{name}"
+			);
+		}
+		assert_eq!(
+			ALL_BUILTINS
+				.iter()
+				.filter(|name| crate::browser::is_browser_tool(name))
+				.count(),
+			crate::browser::FORWARDED_TOOLS.len() + 1
+		);
+		assert!(super::builtin_contract("browser_evaluate").is_none());
+	}
 	#[test]
 	fn command_calls_declare_an_operation_continuation() {
 		for name in ["shell", "shell_poll", "code_interpreter", "python_poll"] {
@@ -1164,6 +1248,8 @@ mod tests {
 					"node_delete"
 				]
 				.into_iter()
+				.chain(crate::browser::FORWARDED_TOOLS.iter().copied())
+				.chain([crate::browser::HANDOVER_TOOL])
 				.chain(crate::tool::configurator::TOOLS.iter().copied())
 				.collect()
 			)

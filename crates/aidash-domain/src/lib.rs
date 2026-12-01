@@ -2,6 +2,7 @@
 pub mod accounts;
 pub mod agent_plugin;
 pub mod approval_rules;
+pub mod browser;
 pub mod budgets;
 pub mod catalog;
 pub mod completion;
@@ -31,6 +32,7 @@ pub mod run_input;
 pub mod run_state;
 pub mod safety_stop;
 pub mod scratch;
+pub mod site_signins;
 pub mod subnodes;
 pub mod unassigned;
 

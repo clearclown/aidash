@@ -3822,6 +3822,8 @@ pub(crate) mod management;
 #[path = "execution/safety_stop.rs"]
 pub(crate) mod safety_stop;
 
+#[path = "execution/browser.rs"]
+mod browser;
 #[path = "execution/plugin_stdio.rs"]
 mod plugin_stdio;
 #[path = "execution/subnodes.rs"]

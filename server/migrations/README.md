@@ -1205,3 +1205,9 @@ Issue #1154 adds three migrations. `registry/0084_optional_agent_model` lets an 
 `registry/0087_configurator_scratch_tool` admits the Configurator's Scratch Space settings operation. Reversal requires removing definitions that use it.
 
 Issue #1155 adds `identity/0120_oauth_client_provider` for the optional registered provider endpoints, resource and scopes on an OAuth Client. Existing clients continue to use discovery.
+
+Issue #1182 adds `execution/0185_handover_previews` and `0186_handover_previews_state` for Browser Handover screens (ADR 0163). A `handover` Preview row names its human request, the Execution Pod's address and the handover port the Preview gateway forwards to; the human request kind list gains `BROWSER_HANDOVER`. The replaced check constraints use Reinhardt Query constraint operations.
+
+Issue #1183 adds `identity/0124_site_signins` for Saved Site Sign-ins (ADR 0164): one row per person, Tenant and site, whose value lives in the Secret Store. `identity/0125_site_signins_rls` adds the Tenant row-level security policy; PostgreSQL policies need raw DDL, as in the other `*_row_level_security` migrations. `identity/0126_site_signins_state` records the ORM state; the tenant reference and check stay database-only in 0124.
+
+Issue #1181 adds `registry/0095_browser_tools`, which admits the Agent Browser's built-in `core.browser@1` tools in the descriptor validator by checking each pinned operation against the stdio group's Sandboxed descriptor. PostgreSQL validation function bodies need raw DDL; reversal refuses while a definition declares a browser tool.

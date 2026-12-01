@@ -56,3 +56,4 @@ pub(crate) mod org_chart;
 pub(crate) mod standing_instructions;
 
 pub mod oauth_connections;
+pub mod site_signins;

@@ -64,6 +64,9 @@ pub struct Store {
 		Option<std::sync::Arc<aidash_application::provider_credentials::Service>>,
 	/// Per-person MCP OAuth grants (ADR 0100).
 	pub oauth_connections: Option<std::sync::Arc<aidash_application::oauth_connections::Service>>,
+	/// Per-person Saved Site Sign-ins of the Agent Browser (ADR 0164). Also
+	/// the `SiteSignins` port the browser tool group takes.
+	pub site_signins: Option<std::sync::Arc<aidash_application::site_signins::Service>>,
 	/// Present whenever the Store can hold Plan Tokens (PostgreSQL), so owners
 	/// can still read and disconnect their connections after
 	/// `plan_connections_enabled` is turned off (ADR 0007).
@@ -101,6 +104,8 @@ pub struct Store {
 	/// The stdio MCP sessions of Runs in their Execution Pods (ADR 0073), shared like
 	/// `plugin_sessions`.
 	pub stdio_sessions: std::sync::Arc<aidash_application::plugin_stdio::StdioSessions>,
+	/// The live Agent Browsers of this process's Runs (ADR 0163).
+	pub browser_sessions: std::sync::Arc<aidash_application::browser::BrowserSessions>,
 	/// The Deployment Key and the switch Federation requests to other
 	/// Deployments are signed and gated by, for callers that hold a Store and
 	/// no Federation runtime (ADR 0064).
@@ -564,6 +569,7 @@ impl Store {
 			provider_clients,
 			plugin_sessions: plugin_sessions(&keyless, &tool_clients),
 			stdio_sessions: Default::default(),
+			browser_sessions: Default::default(),
 			tool_clients,
 			keyless,
 			egress: Default::default(),
@@ -582,6 +588,7 @@ impl Store {
 			admission: std::sync::Arc::new(aidash_application::usage::AlwaysAdmit),
 			provider_credentials: None,
 			oauth_connections: None,
+			site_signins: None,
 			plan_connections: None,
 			plan_connections_enabled: false,
 			tenant_secrets: None,
@@ -717,6 +724,7 @@ impl Store {
 			keyless: self.keyless.clone(),
 			plugin_sessions: self.plugin_sessions.clone(),
 			stdio_sessions: self.stdio_sessions.clone(),
+			browser_sessions: self.browser_sessions.clone(),
 			egress: self.egress.clone(),
 			data_protection_floor: self.data_protection_floor,
 			test_limit_ceilings: self.test_limit_ceilings,
@@ -733,6 +741,7 @@ impl Store {
 			admission: self.admission.clone(),
 			provider_credentials: self.provider_credentials.clone(),
 			oauth_connections: self.oauth_connections.clone(),
+			site_signins: self.site_signins.clone(),
 			plan_connections: self.plan_connections.clone(),
 			plan_connections_enabled: self.plan_connections_enabled,
 			tenant_secrets: self.tenant_secrets.clone(),
@@ -784,6 +793,7 @@ impl Store {
 			keyless: self.keyless.clone(),
 			plugin_sessions: self.plugin_sessions.clone(),
 			stdio_sessions: self.stdio_sessions.clone(),
+			browser_sessions: self.browser_sessions.clone(),
 			egress: self.egress.clone(),
 			data_protection_floor: self.data_protection_floor,
 			test_limit_ceilings: self.test_limit_ceilings,
@@ -800,6 +810,7 @@ impl Store {
 			admission: self.admission.clone(),
 			provider_credentials: self.provider_credentials.clone(),
 			oauth_connections: self.oauth_connections.clone(),
+			site_signins: self.site_signins.clone(),
 			plan_connections: self.plan_connections.clone(),
 			plan_connections_enabled: self.plan_connections_enabled,
 			tenant_secrets: self.tenant_secrets.clone(),
@@ -3948,7 +3959,10 @@ impl Store {
 	fn close_plugin_sessions_soon(&self, run: Uuid) {
 		let sessions = self.plugin_sessions.clone();
 		let stdio = self.stdio_sessions.clone();
+		let browser = self.browser_sessions.clone();
 		tokio::spawn(async move {
+			// The browser first: the stdio close stops every Runner MCP session, the browser's too.
+			browser.close(run).await;
 			aidash_application::ports::tools::PluginSessions::close(sessions.as_ref(), run).await;
 			stdio.close(run).await;
 		});
@@ -4220,7 +4234,7 @@ impl Store {
 			}
 			serde_json::from_str::<aidash_domain::setting_requests::Form>(prompt)?.validate()?;
 		} else {
-			human_interaction::validate_request(kind, prompt)?;
+			human_interaction::validate_request(kind, prompt, run.id)?;
 		}
 		let (request, created) =
 			HumanRequestRecord::admit(tx, run.thread_id, run.id, kind, prompt, key).await?;

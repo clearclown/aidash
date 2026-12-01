@@ -452,6 +452,9 @@ class StartupStorageRegressionTest(unittest.TestCase):
         self.assertEqual(volume['emptyDir']['medium'], 'Memory')
         self.assertGreater(int(volume['emptyDir']['sizeLimit']), 0)
         self.assertIn('ephemeral-storage', execution['resources']['limits'])
+        shm = next(m for m in execution['volumeMounts'] if m['mountPath'] == '/dev/shm')
+        shm_volume = next(v for v in spec['volumes'] if v['name'] == shm['name'])
+        self.assertEqual(shm_volume['emptyDir'], {'medium': 'Memory', 'sizeLimit': str(512 << 20)})
 
 
 class ProcessCapabilityTest(unittest.TestCase):

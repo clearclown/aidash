@@ -196,3 +196,4 @@ pub(crate) mod subnodes;
 pub mod connection_policy;
 
 pub mod oauth_connections;
+pub mod site_signins;

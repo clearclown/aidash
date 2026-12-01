@@ -151,6 +151,31 @@ async fn registry_contract_bounds_tool_parallelism_and_concurrency_narrowing(
 		))
 		.await
 	);
+	// The Agent Browser's built-in tools (registry 0095, ADR 0163) are admitted as seeded,
+	// and only the pinned operations are.
+	for operation in aidash_domain::browser::FORWARDED_TOOLS
+		.iter()
+		.chain([&aidash_domain::browser::HANDOVER_TOOL])
+	{
+		let seeded = aidash_domain::tool::providers::core_descriptor(
+			f.config.deployment.as_str(),
+			operation,
+		)
+		.unwrap();
+		assert!(
+			describes(vec![serde_json::to_value(seeded).unwrap()]).await,
+			"{operation}"
+		);
+	}
+	assert!(
+		!describes(descriptor(
+			"browser_evaluate",
+			"core.browser@1",
+			"sandboxed",
+			"sequential"
+		))
+		.await
+	);
 	common::cleanup(f, &url, &schema).await;
 }
 

@@ -461,6 +461,8 @@ impl PluginSessions for Sessions {
 			.await
 	}
 	async fn close(&self, run: Uuid) {
+		// The browser first: the stdio close stops every Runner MCP session, the browser's too.
+		self.store.browser_sessions.close(run).await;
 		self.store.plugin_sessions.close(run).await;
 		self.store.stdio_sessions.close(run).await;
 	}

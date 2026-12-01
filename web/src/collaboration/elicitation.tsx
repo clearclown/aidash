@@ -1,3 +1,4 @@
+import { requestText } from "./browser-handover-model";
 import { formTitle } from "./setting-validation";
 import { useMemo, useState } from "react";
 import { Validator, format } from "@cfworker/json-schema";
@@ -58,6 +59,7 @@ export function elicitationMessage(request: HumanRequest): string {
   try {
     if (request.kind === "SETTING_REQUEST")
       return formTitle(JSON.parse(request.prompt));
+    if (request.kind === "BROWSER_HANDOVER") return requestText(request);
     if (request.kind !== "MCP_ELICITATION") return request.prompt;
     return (JSON.parse(request.prompt) as Form).message;
   } catch {

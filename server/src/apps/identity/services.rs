@@ -56,6 +56,7 @@ pub(crate) mod org_chart;
 pub(crate) mod standing_instructions;
 
 pub mod oauth_connections;
+pub mod site_signins;
 
 pub(crate) mod data_protection_backfill;
 pub(crate) mod duty_actions_backfill;

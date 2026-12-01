@@ -28,6 +28,9 @@ pub enum HumanRequestKind {
 	#[model_enum(value = "SETTING_REQUEST")]
 	#[serde(rename = "SETTING_REQUEST")]
 	SettingRequest,
+	#[model_enum(value = "BROWSER_HANDOVER")]
+	#[serde(rename = "BROWSER_HANDOVER")]
+	BrowserHandover,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, ModelEnum)]

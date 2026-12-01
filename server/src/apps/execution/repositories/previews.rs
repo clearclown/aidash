@@ -15,8 +15,9 @@ use crate::{
 	authorization::access::Access,
 	store::Store,
 };
+use aidash_application::ports::authorization::ExecutionGrantRepository as _;
 use aidash_application::preview::{
-	self as application, Exchange, FileVersion, Page, Preview, TicketIssue,
+	self as application, Exchange, FileVersion, HandoverScreen, Page, Preview, TicketIssue,
 };
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::capabilities::retention::RetainedFile;
@@ -35,14 +36,98 @@ use uuid::Uuid;
 
 const PREVIEW_SCOPE: DeploymentScopeReason = DeploymentScopeReason::PreviewGateway;
 
-type ResolvedRow = (
-	Uuid,
-	String,
-	String,
-	Option<Uuid>,
-	Option<Uuid>,
-	Option<Uuid>,
-);
+struct ResolvedRecord {
+	id: Uuid,
+	tenant: String,
+	kind: String,
+	area_id: Option<Uuid>,
+	file_id: Option<Uuid>,
+	live_preview_id: Option<Uuid>,
+	handover_request_id: Option<Uuid>,
+	target_port: Option<i32>,
+	pod_host: Option<String>,
+}
+crate::native_record!(ResolvedRecord {
+	id,
+	tenant,
+	kind,
+	area_id,
+	file_id,
+	live_preview_id,
+	handover_request_id,
+	target_port,
+	pod_host
+});
+
+/// The Pod address the Runner reported, if it is one the gateway may connect to:
+/// a unicast address that is not loopback, link-local (metadata) or unspecified.
+pub(crate) fn usable_pod_address(address: &str) -> Option<std::net::IpAddr> {
+	use std::net::IpAddr;
+	let address: IpAddr = address.trim().parse().ok()?;
+	let usable = match address {
+		IpAddr::V4(address) => {
+			!(address.is_unspecified()
+				|| address.is_loopback()
+				|| address.is_link_local()
+				|| address.is_multicast()
+				|| address.is_broadcast())
+		}
+		IpAddr::V6(address) => {
+			!(address.is_unspecified()
+				|| address.is_loopback()
+				|| address.is_multicast()
+				|| (address.segments()[0] & 0xffc0) == 0xfe80
+				|| address.to_ipv4_mapped().is_some())
+		}
+	};
+	usable.then_some(address)
+}
+
+/// A `BROWSER_HANDOVER` human request as the screen's checks read it.
+struct HandoverRequestRow {
+	run_id: Uuid,
+	kind: String,
+	prompt: String,
+	created_at: DateTime<Utc>,
+	answered: bool,
+}
+crate::native_record!(HandoverRequestRow {
+	run_id,
+	kind,
+	prompt,
+	created_at,
+	answered
+});
+
+async fn handover_request(
+	access: &mut Access,
+	request: Uuid,
+) -> NativeResult<Option<HandoverRequestRow>> {
+	let row: Option<HandoverRequestRow> = crate::database::native::query_as(
+		&Query::select()
+			.columns(["run_id", "kind", "prompt", "created_at"].map(Alias::new))
+			.expr_as(Expr::cust("response IS NOT NULL"), Alias::new("answered"))
+			.from(Alias::new("human_requests"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(request)))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["run_id", "kind", "prompt", "created_at", "answered"])
+	.fetch_optional(&mut **access.tx)
+	.await?;
+	Ok(row.filter(|row| row.kind == aidash_domain::browser::HANDOVER_REQUEST_KIND))
+}
+
+/// The person at the root of the Run's chain: the only one a Browser Handover
+/// screen opens for (ADR 0163). A Run without a durable local grant has none.
+async fn root_person(store: &Store, run: Uuid, tenant: &str) -> NativeResult<Option<String>> {
+	let grant = crate::apps::identity::repositories::execution::Grants { store }
+		.grant(run)
+		.await?;
+	Ok(grant
+		.filter(|grant| grant.tenant == tenant)
+		.map(|grant| grant.root_subject))
+}
 
 pub(crate) struct PeerRunAdmission {
 	pub node: String,
@@ -228,6 +313,77 @@ impl Scope<'_> {
 		))
 	}
 
+	/// Check that the request is an open Browser Handover the caller may open
+	/// the screen of, and return its parsed prompt. The caller is the person at
+	/// the root of the Run's chain; the prompt names that Run.
+	pub(crate) async fn check_handover(
+		&mut self,
+		request: Uuid,
+	) -> NativeResult<crate::apps::execution::services::human_interaction::HandoverScreen> {
+		let row = handover_request(self.access, request)
+			.await?
+			.ok_or_else(|| NativeError::NotFound("handover unavailable".into()))?;
+		let tenant = self.access.identity.tenant.clone();
+		if root_person(self.store, row.run_id, &tenant)
+			.await?
+			.as_deref()
+			!= Some(self.access.identity.subject.as_str())
+		{
+			return Err(NativeError::Forbidden);
+		}
+		if row.answered {
+			return Err(NativeError::Conflict("BROWSER_HANDOVER_ANSWERED".into()));
+		}
+		if Utc::now()
+			>= row.created_at + chrono::Duration::seconds(aidash_domain::browser::HANDOVER_SECONDS)
+		{
+			return Err(NativeError::Conflict("BROWSER_HANDOVER_EXPIRED".into()));
+		}
+		let screen =
+			crate::apps::execution::services::human_interaction::handover_screen(&row.prompt)?;
+		if screen.run_id != row.run_id.to_string() {
+			return Err(NativeError::Forbidden);
+		}
+		Ok(screen)
+	}
+
+	/// The screen of an open Browser Handover. It records one Preview row per
+	/// request with the Pod address the server resolved; the row opens nothing
+	/// without a ticket and a session that passes the gateway's recheck.
+	async fn handover_screen_native(
+		&mut self,
+		request: Uuid,
+		port: u16,
+		pod_host: &str,
+	) -> NativeResult<HandoverScreen> {
+		let screen = self.check_handover(request).await?;
+		let stored = match preview_of_handover(self.access, request).await? {
+			Some(stored) => stored,
+			None => insert_handover_preview(self.access, request, port, pod_host).await?,
+		};
+		// Pod addresses change when a Pod restarts: each ticket refreshes it.
+		crate::database::native::query(
+			&Query::update()
+				.table(Alias::new("core_previews"))
+				.value(Alias::new("pod_host"), pod_host.to_owned())
+				.value(Alias::new("target_port"), i32::from(port))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(stored.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **self.access.tx)
+		.await?;
+		Ok(HandoverScreen {
+			preview: Preview {
+				id: stored.id,
+				label: stored.label,
+				kind: PreviewKind::Handover {
+					request_id: request,
+				},
+			},
+			landing: aidash_domain::preview::handover_landing(&screen.screen_token),
+		})
+	}
+
 	async fn ticket_native(&mut self, ticket: TicketIssue) -> NativeResult<()> {
 		let peer = ticket.peer.as_ref();
 		let query = Query::insert()
@@ -311,6 +467,16 @@ impl application::Scope for Scope<'_> {
 		sessions::load(self.access, area_id)
 			.await
 			.map(drop)
+			.map_err(Into::into)
+	}
+	async fn handover_screen(
+		&mut self,
+		request: Uuid,
+		port: u16,
+		pod_host: &str,
+	) -> aidash_application::Result<HandoverScreen> {
+		self.handover_screen_native(request, port, pod_host)
+			.await
 			.map_err(Into::into)
 	}
 	async fn live_preview(&mut self, id: Uuid) -> aidash_application::Result<Preview> {
@@ -398,6 +564,87 @@ async fn preview_of_live(access: &mut Access, live: Uuid) -> NativeResult<Option
 	}
 }
 
+/// The Preview row of a Browser Handover, one random subdomain per request.
+async fn preview_of_handover(
+	access: &mut Access,
+	request: Uuid,
+) -> NativeResult<Option<StoredPreview>> {
+	let row: Option<(Uuid, String)> = crate::database::native::query_as(
+		&Query::select()
+			.columns([Alias::new("id"), Alias::new("label")])
+			.from(Alias::new("core_previews"))
+			.and_where(
+				Expr::col(Alias::new("kind"))
+					.eq(Expr::value(aidash_domain::preview::HANDOVER_KIND)),
+			)
+			.and_where(Expr::col(Alias::new("handover_request_id")).eq(Expr::value(request)))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["id", "label"])
+	.fetch_optional(&mut **access.tx)
+	.await?;
+	match row {
+		Some((id, label)) => Ok(Some(StoredPreview {
+			id,
+			label: PreviewLabel::parse(label)?,
+		})),
+		None => Ok(None),
+	}
+}
+
+async fn insert_handover_preview(
+	access: &mut Access,
+	request: Uuid,
+	port: u16,
+	pod_host: &str,
+) -> NativeResult<StoredPreview> {
+	for _ in 0..4 {
+		let label = PreviewLabel::generate()?;
+		let query = Query::insert()
+			.into_table(Alias::new("core_previews"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"kind",
+					"handover_request_id",
+					"target_port",
+					"pod_host",
+					"label",
+					"created_by",
+				]
+				.map(Alias::new),
+			)
+			.values(vec![
+				Uuid::new_v4().into(),
+				access.identity.tenant.clone().into(),
+				aidash_domain::preview::HANDOVER_KIND.into(),
+				request.into_value(),
+				i32::from(port).into(),
+				pod_host.to_owned().into(),
+				label.as_str().to_owned().into(),
+				access.identity.subject.clone().into(),
+			])
+			.map_err(NativeError::Invalid)?
+			.on_conflict(
+				OnConflict::column(Alias::new("handover_request_id"))
+					.do_nothing()
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder);
+		crate::database::native::query(&query)
+			.execute(&mut **access.tx)
+			.await?;
+		if let Some(existing) = preview_of_handover(access, request).await? {
+			return Ok(existing);
+		}
+	}
+	Err(NativeError::External(
+		"preview label could not be allocated".into(),
+	))
+}
+
 async fn insert_live_preview(
 	access: &mut Access,
 	live: Uuid,
@@ -459,6 +706,9 @@ struct Resolved {
 	area_id: Option<Uuid>,
 	file_id: Option<Uuid>,
 	live_preview_id: Option<Uuid>,
+	handover_request_id: Option<Uuid>,
+	target_port: Option<u16>,
+	pod_host: Option<String>,
 }
 
 impl Gateway {
@@ -562,7 +812,7 @@ impl Gateway {
 	async fn resolve(&self, host: &str) -> NativeResult<Resolved> {
 		let label = label_of(host, &self.domain).ok_or(NativeError::Forbidden)?;
 		let label = PreviewLabel::parse(label)?;
-		let row: Option<ResolvedRow> = crate::database::native::query_as(
+		let row: Option<ResolvedRecord> = crate::database::native::query_as(
 			&Query::select()
 				.columns([
 					Alias::new("id"),
@@ -571,6 +821,9 @@ impl Gateway {
 					Alias::new("area_id"),
 					Alias::new("file_id"),
 					Alias::new("live_preview_id"),
+					Alias::new("handover_request_id"),
+					Alias::new("target_port"),
+					Alias::new("pod_host"),
 				])
 				.from(Alias::new("core_previews"))
 				.and_where(Expr::col(Alias::new("label")).eq(Expr::value(label.as_str())))
@@ -584,6 +837,9 @@ impl Gateway {
 			"area_id",
 			"file_id",
 			"live_preview_id",
+			"handover_request_id",
+			"target_port",
+			"pod_host",
 		])
 		.fetch_optional(
 			self.store
@@ -591,15 +847,17 @@ impl Gateway {
 				.in_scope(&TenancyScope::Deployment(PREVIEW_SCOPE)),
 		)
 		.await?;
-		let (preview_id, tenant, kind, area_id, file_id, live_preview_id) =
-			row.ok_or(NativeError::Forbidden)?;
+		let row = row.ok_or(NativeError::Forbidden)?;
 		Ok(Resolved {
-			tenant,
-			preview_id,
-			kind,
-			area_id,
-			file_id,
-			live_preview_id,
+			tenant: row.tenant,
+			preview_id: row.id,
+			kind: row.kind,
+			area_id: row.area_id,
+			file_id: row.file_id,
+			live_preview_id: row.live_preview_id,
+			handover_request_id: row.handover_request_id,
+			target_port: row.target_port.and_then(|port| u16::try_from(port).ok()),
+			pod_host: row.pod_host,
 		})
 	}
 
@@ -886,6 +1144,9 @@ impl Gateway {
 			Err(NativeError::Forbidden) => return Ok(None),
 			Err(error) => return Err(error),
 		};
+		if resolved.kind == aidash_domain::preview::HANDOVER_KIND {
+			return self.handover_native(resolved, cookie).await.map(Some);
+		}
 		if resolved.kind != "live" {
 			return Ok(None);
 		}
@@ -1014,7 +1275,134 @@ impl Gateway {
 			session: session_id,
 			frame_ancestor: origin,
 			upstream: format!("{pod_host}:{}", live.port),
+			screen_token: None,
 		}))
+	}
+}
+
+impl Gateway {
+	/// A request to a Browser Handover screen: the session must still belong
+	/// to the person at the root of the Run's chain, and the request must
+	/// still be open. The Pod address and port never reach the browser.
+	async fn handover_native(
+		&self,
+		resolved: Resolved,
+		cookie: &str,
+	) -> NativeResult<application::Proxy> {
+		let request_id = resolved
+			.handover_request_id
+			.ok_or_else(|| NativeError::NotFound("preview unavailable".into()))?;
+		let port = resolved
+			.target_port
+			.ok_or_else(|| NativeError::NotFound("preview unavailable".into()))?;
+		let secret = PreviewSecret::parse(cookie)?;
+		let session: Option<PreviewSessionRow> = crate::database::native::query_as(
+			&Query::select()
+				.columns([
+					Alias::new("id"),
+					Alias::new("subject"),
+					Alias::new("credential_id"),
+					Alias::new("origin"),
+					Alias::new("expires_at"),
+					Alias::new("peer_sender"),
+					Alias::new("peer_receiver"),
+					Alias::new("peer_subject"),
+					Alias::new("peer_run_id"),
+				])
+				.from(Alias::new("core_preview_sessions"))
+				.and_where(Expr::col(Alias::new("preview_id")).eq(Expr::value(resolved.preview_id)))
+				.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(secret.digest())))
+				.and_where(Expr::cust("expires_at > CURRENT_TIMESTAMP"))
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&[
+			"id",
+			"subject",
+			"credential_id",
+			"origin",
+			"expires_at",
+			"peer_sender",
+			"peer_receiver",
+			"peer_subject",
+			"peer_run_id",
+		])
+		.fetch_optional(
+			self.store
+				.pool
+				.in_scope(&TenancyScope::tenant(&resolved.tenant)?),
+		)
+		.await?;
+		let Some(PreviewSessionRow {
+			id: session_id,
+			subject,
+			credential_id,
+			origin,
+			expires_at,
+			peer_sender: sender,
+			peer_receiver: receiver,
+			peer_subject: source,
+			peer_run_id: run_id,
+		}) = session
+		else {
+			return Err(NativeError::Forbidden);
+		};
+		if (Session { expires_at }).accept(Utc::now()).is_err() {
+			return Err(NativeError::Forbidden);
+		}
+		crate::database::authority_change::enter(&self.store.pool, &resolved.tenant).await;
+		let mut access = self
+			.viewer_access(
+				&resolved.tenant,
+				subject,
+				credential_id,
+				&origin,
+				(sender, receiver, source, run_id),
+			)
+			.await?;
+		let outcome: NativeResult<String> = async {
+			// The cookie is not authority: the request must still be open and
+			// the session's person must still be the Run's root person.
+			let row = handover_request(&mut access, request_id)
+				.await?
+				.ok_or(NativeError::Forbidden)?;
+			if root_person(&self.store, row.run_id, &resolved.tenant)
+				.await?
+				.as_deref() != Some(access.identity.subject.as_str())
+			{
+				return Err(NativeError::Forbidden);
+			}
+			if row.answered
+				|| Utc::now()
+					>= row.created_at
+						+ chrono::Duration::seconds(aidash_domain::browser::HANDOVER_SECONDS)
+			{
+				return Err(NativeError::Conflict("PREVIEW_EXPIRED".into()));
+			}
+			let screen =
+				crate::apps::execution::services::human_interaction::handover_screen(&row.prompt)?;
+			Ok(screen.screen_token)
+		}
+		.await;
+		let screen_token = access.finish(outcome).await?;
+		// The address the server resolved when it issued the ticket.
+		let pod_host: std::net::IpAddr = resolved
+			.pod_host
+			.as_deref()
+			.and_then(|host| host.parse().ok())
+			.ok_or_else(|| NativeError::NotFound("preview unavailable".into()))?;
+		let upstream = match pod_host {
+			std::net::IpAddr::V4(address) => format!("{address}:{port}"),
+			std::net::IpAddr::V6(address) => format!("[{address}]:{port}"),
+		};
+		Ok(application::Proxy {
+			preview_id: resolved.preview_id,
+			tenant: resolved.tenant,
+			session: session_id,
+			frame_ancestor: origin,
+			upstream,
+			screen_token: Some(screen_token),
+		})
 	}
 }
 
@@ -1118,6 +1506,23 @@ async fn read_all(store: &Store, access: &mut Access, entry: &FileEntry) -> Nati
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_pod_address_is_a_unicast_address_the_gateway_may_reach() {
+		assert!(usable_pod_address("10.1.2.3").is_some());
+		assert!(usable_pod_address("fd00::7").is_some());
+		for bad in [
+			"127.0.0.1",
+			"169.254.169.254",
+			"0.0.0.0",
+			"::1",
+			"fe80::1",
+			"pod.example",
+			"",
+		] {
+			assert!(usable_pod_address(bad).is_none(), "{bad}");
+		}
+	}
 
 	#[test]
 	fn a_preview_path_is_relative_to_the_manifest() {

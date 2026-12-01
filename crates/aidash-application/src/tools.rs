@@ -996,9 +996,17 @@ impl Builtin {
 				Ok(json!({"human_request_id":request.id}))
 			}
 			"human_request" => {
+				let kind = required(&input, "kind")?;
+				// A Browser Handover is asked only by `browser_handover`, which names the Run's
+				// own browser screen (ADR 0163).
+				if kind == aidash_domain::browser::HANDOVER_REQUEST_KIND {
+					return Err(Error::Invalid(
+						"use browser_handover to hand the browser to a person".into(),
+					));
+				}
 				let request = ctx
 					.operations
-					.human_request(required(&input, "kind")?, required(&input, "prompt")?, key)
+					.human_request(kind, required(&input, "prompt")?, key)
 					.await?;
 				Ok(json!({"human_request_id":request.id}))
 			}

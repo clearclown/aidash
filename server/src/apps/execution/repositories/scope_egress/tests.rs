@@ -1305,6 +1305,98 @@ async fn a_scope_credential_opens_its_live_scratch_space_until_the_space_is_dele
 	));
 }
 
+/// The Agent Browser's credential reaches any host the Tenant may choose, while
+/// the Run credential keeps the Scratch Space's own list, and the Deployment's
+/// all-hosts switch and the Tenant's host list still win (ADR 0154, ADR 0163).
+#[rstest::rstest]
+#[tokio::test]
+#[timeout(std::time::Duration::from_secs(180))]
+async fn the_browser_credential_reaches_every_host_the_tenant_may_choose(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let context = reinhardt::InjectionContext::builder(reinhardt::SingletonScope::new()).build();
+	let settings = settings::settings_for(&database.url);
+	let federation = crate::bootstrap::initialize(&context, &settings, database.connection.clone())
+		.await
+		.unwrap();
+	tenant_roots::tenant_root(&federation, "acme").await;
+	let chosen = aidash_domain::scratch::ScratchSettings {
+		allowed_hosts: aidash_domain::scratch::HostAllowlist::Hosts(
+			["registry.npmjs.org"].map(str::to_owned).into(),
+		),
+		..Default::default()
+	};
+	let space = insert_space(&federation, "acme", chosen).await;
+	let run = Uuid::new_v4();
+	let reach = |scope: &ScopeSettings, host: &str| {
+		scope.allowed_hosts.permits(host, scope.operator_allows_all)
+	};
+	let durable_for = |policy| {
+		let authority = Arc::new(ScratchAuthority::with_key(
+			federation.store.clone(),
+			policy,
+			KEY,
+		));
+		(
+			authority.clone(),
+			DurableScopes::new(federation.store.clone(), authority),
+		)
+	};
+
+	let (authority, durable) = durable_for(federation.config.scratch_policy.clone());
+	let browser = authority.browser_credential("acme", space, run).unwrap();
+	let run_credential = authority.credential("acme", space, run).unwrap();
+	let resolved = durable.resolve(&browser).await.unwrap();
+	assert_eq!(resolved.run_id, Some(run));
+	assert!(reach(&resolved, "example.org"), "any host for the browser");
+	assert!(
+		durable
+			.check_active(&resolved, &browser)
+			.await
+			.map(|current| reach(&current, "example.org"))
+			.unwrap()
+	);
+	let narrow = durable.resolve(&run_credential).await.unwrap();
+	assert!(reach(&narrow, "registry.npmjs.org"));
+	assert!(
+		!reach(&narrow, "example.org"),
+		"the Run credential is unchanged"
+	);
+
+	// The Deployment turned all hosts off: the browser has no more than the Space.
+	let mut off = federation.config.scratch_policy.clone();
+	off.ceilings.all_hosts_allowed = false;
+	let (authority, durable) = durable_for(off);
+	let browser = authority.browser_credential("acme", space, run).unwrap();
+	let resolved = durable.resolve(&browser).await.unwrap();
+	assert!(!reach(&resolved, "example.org"));
+	assert!(reach(&resolved, "registry.npmjs.org"));
+
+	// An explicit Tenant host list does the same.
+	let mut listed = federation.config.scratch_policy.clone();
+	listed
+		.tenant_hosts
+		.insert("acme".into(), vec!["registry.npmjs.org".into()]);
+	let (authority, durable) = durable_for(listed);
+	let browser = authority.browser_credential("acme", space, run).unwrap();
+	let resolved = durable.resolve(&browser).await.unwrap();
+	assert!(!reach(&resolved, "example.org"));
+
+	// Another key's credential is refused.
+	let foreign = ScratchAuthority::with_key(
+		federation.store.clone(),
+		federation.config.scratch_policy.clone(),
+		"another-key",
+	)
+	.browser_credential("acme", space, run)
+	.unwrap();
+	assert!(matches!(
+		durable.resolve(&foreign).await,
+		Err(aidash_application::Error::Unauthorized)
+	));
+}
+
 /// An External service request refused at admission, for a spent daily share
 /// or for limits above the Deployment's current maximums, is refused before
 /// its request record is written, so the Run lists no unfinished request (#738).

@@ -427,6 +427,20 @@ async fn answer_request(
 						"Use the Setting Request answer endpoint.".into(),
 					));
 				}
+				// A Browser Handover hands the screen to the person at the root of
+				// the Run's chain and to nobody else (ADR 0163).
+				if request.kind == aidash_domain::browser::HANDOVER_REQUEST_KIND {
+					let root =
+						crate::apps::identity::repositories::oauth_connections::owner_of_run(
+							&f.store, &run,
+						)
+						.await?;
+					if root.is_none_or(|owner| {
+						owner.tenant != identity.tenant || owner.subject != identity.subject
+					}) {
+						return Err(Error::Forbidden);
+					}
+				}
 				f.store
 					.answer_in(access.tx.as_mut(), id, response, &identity.subject)
 					.await

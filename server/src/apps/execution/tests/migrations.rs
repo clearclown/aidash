@@ -202,6 +202,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0170_setting_requests"),
 	("execution", "0171_setting_requests_state"),
 	("execution", "0172_artifact_file_retention"),
+	("execution", "0185_handover_previews"),
+	("execution", "0186_handover_previews_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -211,6 +213,9 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0118_mcp_client_sign_in"),
 	("identity", "0119_model_approval_scope"),
 	("identity", "0120_oauth_client_provider"),
+	("identity", "0124_site_signins"),
+	("identity", "0125_site_signins_rls"),
+	("identity", "0126_site_signins_state"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
 	("knowledge", "0060_engine_job_error_detail"),
@@ -229,6 +234,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0085_configurator_tools"),
 	("registry", "0086_configurator_review_tool"),
 	("registry", "0087_configurator_scratch_tool"),
+	("registry", "0095_browser_tools"),
 ];
 
 /// Exclude the content-store cutover to seed legacy data for its migration test.
@@ -302,6 +308,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0170_setting_requests"),
 	("execution", "0171_setting_requests_state"),
 	("execution", "0172_artifact_file_retention"),
+	("execution", "0185_handover_previews"),
+	("execution", "0186_handover_previews_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -311,6 +319,9 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0118_mcp_client_sign_in"),
 	("identity", "0119_model_approval_scope"),
 	("identity", "0120_oauth_client_provider"),
+	("identity", "0124_site_signins"),
+	("identity", "0125_site_signins_rls"),
+	("identity", "0126_site_signins_state"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
 	("knowledge", "0060_engine_job_error_detail"),
@@ -357,6 +368,8 @@ async fn reverse_task_executions(
 		"0170_setting_requests",
 		"0171_setting_requests_state",
 		"0172_artifact_file_retention",
+		"0185_handover_previews",
+		"0186_handover_previews_state",
 	] {
 		renamed.push(source.get_migration("execution", name).await.unwrap());
 	}
@@ -433,8 +446,8 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0032_transaction_parts_state"]);
-	assert_eq!(head("registry"), ["0087_configurator_scratch_tool"]);
-	assert_eq!(head("execution"), ["0172_artifact_file_retention"]);
+	assert_eq!(head("registry"), ["0095_browser_tools"]);
+	assert_eq!(head("execution"), ["0186_handover_previews_state"]);
 	assert_eq!(head("knowledge"), ["0064_memory_read_source_lifetime"]);
 	assert_eq!(head("workspaces"), ["0068_task_models"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
@@ -448,7 +461,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		141
+		143
 	);
 	let tables = migrations
 		.iter()
@@ -716,14 +729,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0173_policy_probe")
+		.get_migration("execution", "0187_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0172_artifact_file_retention".to_owned()
+			"0186_handover_previews_state".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -834,6 +847,8 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0170_setting_requests"),
 			("execution", "0171_setting_requests_state"),
 			("execution", "0172_artifact_file_retention"),
+			("execution", "0185_handover_previews"),
+			("execution", "0186_handover_previews_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -843,6 +858,9 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("identity", "0118_mcp_client_sign_in"),
 			("identity", "0119_model_approval_scope"),
 			("identity", "0120_oauth_client_provider"),
+			("identity", "0124_site_signins"),
+			("identity", "0125_site_signins_rls"),
+			("identity", "0126_site_signins_state"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
@@ -1351,7 +1369,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		141
+		143
 	);
 }
 
@@ -1620,6 +1638,9 @@ async fn budget_notice_delivery_preserves_sent_windows_on_upgrade_and_rollback(
 			("identity", "0118_mcp_client_sign_in"),
 			("identity", "0119_model_approval_scope"),
 			("identity", "0120_oauth_client_provider"),
+			("identity", "0124_site_signins"),
+			("identity", "0125_site_signins_rls"),
+			("identity", "0126_site_signins_state"),
 		])
 		.await;
 	fixture.tenant_root("notice-upgrade").await;
@@ -2631,6 +2652,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0170_setting_requests"),
 			("execution", "0171_setting_requests_state"),
 			("execution", "0172_artifact_file_retention"),
+			("execution", "0185_handover_previews"),
+			("execution", "0186_handover_previews_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -2640,6 +2663,9 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("identity", "0118_mcp_client_sign_in"),
 			("identity", "0119_model_approval_scope"),
 			("identity", "0120_oauth_client_provider"),
+			("identity", "0124_site_signins"),
+			("identity", "0125_site_signins_rls"),
+			("identity", "0126_site_signins_state"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
@@ -2658,6 +2684,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("registry", "0085_configurator_tools"),
 			("registry", "0086_configurator_review_tool"),
 			("registry", "0087_configurator_scratch_tool"),
+			("registry", "0095_browser_tools"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -5335,6 +5362,9 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0118_mcp_client_sign_in"),
 	("identity", "0119_model_approval_scope"),
 	("identity", "0120_oauth_client_provider"),
+	("identity", "0124_site_signins"),
+	("identity", "0125_site_signins_rls"),
+	("identity", "0126_site_signins_state"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
 	("knowledge", "0060_engine_job_error_detail"),
@@ -5366,6 +5396,8 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0170_setting_requests"),
 	("execution", "0171_setting_requests_state"),
 	("execution", "0172_artifact_file_retention"),
+	("execution", "0185_handover_previews"),
+	("execution", "0186_handover_previews_state"),
 ];
 
 struct SourceLifetimeMigration {
@@ -5946,6 +5978,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0170_setting_requests"),
 			("execution", "0171_setting_requests_state"),
 			("execution", "0172_artifact_file_retention"),
+			("execution", "0185_handover_previews"),
+			("execution", "0186_handover_previews_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -5955,6 +5989,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("identity", "0118_mcp_client_sign_in"),
 			("identity", "0119_model_approval_scope"),
 			("identity", "0120_oauth_client_provider"),
+			("identity", "0124_site_signins"),
+			("identity", "0125_site_signins_rls"),
+			("identity", "0126_site_signins_state"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
@@ -6073,6 +6110,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0170_setting_requests"),
 			("execution", "0171_setting_requests_state"),
 			("execution", "0172_artifact_file_retention"),
+			("execution", "0185_handover_previews"),
+			("execution", "0186_handover_previews_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6082,6 +6121,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("identity", "0118_mcp_client_sign_in"),
 			("identity", "0119_model_approval_scope"),
 			("identity", "0120_oauth_client_provider"),
+			("identity", "0124_site_signins"),
+			("identity", "0125_site_signins_rls"),
+			("identity", "0126_site_signins_state"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
@@ -6208,6 +6250,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0170_setting_requests"),
 			("execution", "0171_setting_requests_state"),
 			("execution", "0172_artifact_file_retention"),
+			("execution", "0185_handover_previews"),
+			("execution", "0186_handover_previews_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6217,6 +6261,9 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("identity", "0118_mcp_client_sign_in"),
 			("identity", "0119_model_approval_scope"),
 			("identity", "0120_oauth_client_provider"),
+			("identity", "0124_site_signins"),
+			("identity", "0125_site_signins_rls"),
+			("identity", "0126_site_signins_state"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
@@ -6769,6 +6816,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0170_setting_requests"),
 			("execution", "0171_setting_requests_state"),
 			("execution", "0172_artifact_file_retention"),
+			("execution", "0185_handover_previews"),
+			("execution", "0186_handover_previews_state"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -6902,6 +6951,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0170_setting_requests"),
 			("execution", "0171_setting_requests_state"),
 			("execution", "0172_artifact_file_retention"),
+			("execution", "0185_handover_previews"),
+			("execution", "0186_handover_previews_state"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -7151,6 +7202,9 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("identity", "0118_mcp_client_sign_in"),
 			("identity", "0119_model_approval_scope"),
 			("identity", "0120_oauth_client_provider"),
+			("identity", "0124_site_signins"),
+			("identity", "0125_site_signins_rls"),
+			("identity", "0126_site_signins_state"),
 			("execution", "0150_task_executions"),
 			("execution", "0151_task_executions_state"),
 			("execution", "0152_stint_leases"),
@@ -7172,6 +7226,8 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0170_setting_requests"),
 			("execution", "0171_setting_requests_state"),
 			("execution", "0172_artifact_file_retention"),
+			("execution", "0185_handover_previews"),
+			("execution", "0186_handover_previews_state"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -7358,6 +7414,9 @@ async fn default_member_policy_upgrade_preserves_authorization_history(
 			("identity", "0118_mcp_client_sign_in"),
 			("identity", "0119_model_approval_scope"),
 			("identity", "0120_oauth_client_provider"),
+			("identity", "0124_site_signins"),
+			("identity", "0125_site_signins_rls"),
+			("identity", "0126_site_signins_state"),
 		])
 		.await;
 
@@ -7734,6 +7793,8 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0170_setting_requests"),
 			("execution", "0171_setting_requests_state"),
 			("execution", "0172_artifact_file_retention"),
+			("execution", "0185_handover_previews"),
+			("execution", "0186_handover_previews_state"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -7872,6 +7933,9 @@ async fn task_model_approval_migration_widens_only_within_the_tenant(
 		.migrate_excluding(&[
 			("identity", "0119_model_approval_scope"),
 			("identity", "0120_oauth_client_provider"),
+			("identity", "0124_site_signins"),
+			("identity", "0125_site_signins_rls"),
+			("identity", "0126_site_signins_state"),
 		])
 		.await;
 	for tenant in ["acme", "other"] {

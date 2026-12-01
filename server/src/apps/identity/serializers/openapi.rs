@@ -729,6 +729,18 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	}
 
 	{
+		use super::site_signins as s;
+		use aidash_application::site_signins::{Deletion, Summary};
+		use views::site_signins as v;
+		contracts.response::<_, Vec<Summary>>(document, v::mine, 200, "application/json")?;
+		contracts.path(document, v::mine, &["String"])?;
+		contracts.response::<_, Deletion>(document, v::delete_mine, 200, "application/json")?;
+		contracts.path(document, v::delete_mine, &["String", "String"])?;
+		contracts.response::<_, Deletion>(document, v::administer, 200, "application/json")?;
+		contracts.query::<_, s::AdministerQuery>(document, v::administer)?;
+		contracts.path(document, v::administer, &["String"])?;
+	}
+	{
 		use super::provider_authorizations as pa;
 		contracts.request::<_, pa::Start>(document, views::provider_authorizations::start)?;
 		contracts.response::<_, pa::Started>(

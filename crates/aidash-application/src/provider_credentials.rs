@@ -106,6 +106,19 @@ pub trait Store: Send + Sync {
 			"this Secret Store does not hold Tenant Secrets".into(),
 		))
 	}
+	/// The resource holding one person's Saved Site Sign-in for one site
+	/// (ADR 0164), under its own namespace.
+	fn site_signin_resource(&self, id: Uuid) -> String {
+		format!("aidash-store/site-signins/{id}")
+	}
+	/// Creates one Saved Site Sign-in's resource. A Store whose values the
+	/// server cannot read back, such as Cloud's write-only Secret Manager
+	/// adapter, refuses: a storage state is read by the server itself.
+	async fn create_site_signin(&self, _tenant: &str, _id: Uuid) -> Result<()> {
+		Err(Error::Invalid(
+			"this Secret Store does not hold Saved Site Sign-ins".into(),
+		))
+	}
 	/// Writes one Tenant Secret version. A Store that seals hosts with the
 	/// value uses them; a Store that does not ignores them and calls
 	/// [`Store::add_version`].
