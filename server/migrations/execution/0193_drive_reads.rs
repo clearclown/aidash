@@ -16,6 +16,8 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("entry_id", FieldType::Uuid).with_not_null(true),
 			],
 			constraints: vec![
+				// Every Tenant-owned table references the Tenant root.
+				Constraint::ForeignKey { name: "drive_run_reads_tenant_fkey".into(), columns: vec!["tenant".into()], referenced_table: "tenants".into(), referenced_columns: vec!["name".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::Unique { name: "drive_run_reads_source_key".into(), columns: vec!["tenant".into(), "run_id".into(), "entry_id".into()] },
 			],
 			without_rowid: None,

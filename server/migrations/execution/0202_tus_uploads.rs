@@ -83,8 +83,8 @@ pub(super) fn migration() -> Migration {
 					columns: vec!["tenant".into()],
 					referenced_table: "tenants".into(),
 					referenced_columns: vec!["name".into()],
-					on_delete: ForeignKeyAction::Cascade,
-					on_update: ForeignKeyAction::Restrict,
+					on_delete: ForeignKeyAction::NoAction,
+					on_update: ForeignKeyAction::NoAction,
 					deferrable: None,
 				},
 				Constraint::ForeignKey {

@@ -17,9 +17,6 @@ pub(crate) fn sandbox_description(operation: &str) -> Option<&'static str> {
 			"Wait for an interpreter operation. Use next_offset to read later output. wait_seconds defaults to 300, up to 3600."
 		}
 		"python_cancel" => "Cancel an interpreter operation. Earlier file changes may persist.",
-		"file_save" => {
-			"Save selected Scratch Space files or directories to the Working Area. Include deliverables and reusable source files. Exclude installed dependencies and temporary files. Sync removes previously saved files under the selected paths that are now gone."
-		}
 		"apply_patch" => {
 			"Apply file additions, updates and deletions in patch format. Supply the current revision and the expected digest or absence of every affected path. A new area starts at revision 1."
 		}

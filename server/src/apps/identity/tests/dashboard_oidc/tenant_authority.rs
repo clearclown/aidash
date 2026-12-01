@@ -2158,8 +2158,9 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 	let entry: aidash_server::registry::Entry = serde_json::from_value(json!({
 		"id":"configurator-test-model","version":"1.0.0","kind":"model",
 		"name":{"en":"Test model"},"description":{"en":"Worker fixture"},
+		// #1275: the Configurator's tools no longer fit a 128k window.
 		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":endpoint,
-			"context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}
+			"context_window":262144,"max_output_tokens":4096,"modalities":["text"],"cost":{}}
 	}))
 	.unwrap();
 	let model = json!({"id":entry.id,"version":entry.version});

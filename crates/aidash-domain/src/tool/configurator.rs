@@ -5,10 +5,8 @@ use crate::registry::bindings::QualifiedRef;
 pub const SANDBOX: &[&str] = &[
 	"shell",
 	"code_interpreter",
-	"file_save",
-	"file_remove",
-	"file_copy",
-	"file_share",
+	// file_save, file_remove, file_copy and file_share were retired with the
+	// Working Area (#1176); commands write the Scratch Space directly.
 	"outbound_get",
 	"apply_patch",
 	"process_list",
