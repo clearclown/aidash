@@ -1,7 +1,8 @@
 //! Node-scoped JetStream transport carries durable references, never execution authority.
 use crate::{Error, Result};
 use aidash_application::ports::activation::{
-	ActivationConnector, ActivationDelivery, ActivationTransport,
+	ActivationConnector, ActivationDelivery, ActivationTransport, Publish, StreamPosition,
+	StreamStatus,
 };
 use aidash_domain::activation::Envelope;
 use async_nats::jetstream::{
@@ -10,6 +11,7 @@ use async_nats::jetstream::{
 	stream,
 };
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::{
@@ -25,10 +27,15 @@ use uuid::Uuid;
 pub struct Configuration {
 	pub namespace: String,
 	pub bootstrap: bool,
-	pub max_age: Duration,
-	pub max_bytes: i64,
 	pub replicas: usize,
 }
+
+/// How long JetStream remembers a `Nats-Msg-Id`, so that an uncertain publish
+/// retried with the same id is stored once.
+const DUPLICATE_WINDOW: Duration = Duration::from_secs(120);
+
+/// How long one stream or consumer read may take before the caller skips it.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct Broker {
@@ -101,13 +108,15 @@ impl Broker {
 			retention: stream::RetentionPolicy::WorkQueue,
 			storage: stream::StorageType::File,
 			discard: stream::DiscardPolicy::New,
-			max_age: settings.max_age,
-			max_bytes: settings.max_bytes,
-			duplicate_window: Duration::from_secs(120).min(settings.max_age),
+			// No byte or age limit (ADR 0167): the stream holds at most one message
+			// per unsettled obligation, so its size follows the database's backlog.
+			max_age: Duration::ZERO,
+			max_bytes: -1,
+			duplicate_window: DUPLICATE_WINDOW,
 			num_replicas: settings.replicas,
 			..Default::default()
 		};
-		let stream = if settings.bootstrap {
+		let mut stream = if settings.bootstrap {
 			context
 				.get_or_create_stream(wanted.clone())
 				.await
@@ -118,16 +127,35 @@ impl Broker {
 				.await
 				.map_err(|_| unavailable())?
 		};
+		if settings.bootstrap && !unlimited(&stream.cached_info().config) {
+			// Provisioning lifts the limits of a stream created before #1203 in place.
+			// Messages and the consumer are kept; only the limits change.
+			let mut lifted = stream.cached_info().config.clone();
+			lifted.max_age = Duration::ZERO;
+			lifted.max_bytes = -1;
+			lifted.duplicate_window = DUPLICATE_WINDOW;
+			context
+				.update_stream(&lifted)
+				.await
+				.map_err(|_| unavailable())?;
+			stream = context
+				.get_stream(&stream_name)
+				.await
+				.map_err(|_| unavailable())?;
+		}
 		let actual = &stream.cached_info().config;
 		let maximum_message_size = maximum_message_size(node)?;
+		if !unlimited(actual) {
+			return Err(Error::Invalid(
+				"activation stream still has a byte or age limit; run `manage activation-provision`"
+					.into(),
+			));
+		}
 		if actual.subjects != wanted.subjects
 			|| actual.subject_transform.is_some()
 			|| actual.retention != wanted.retention
 			|| actual.storage != wanted.storage
 			|| actual.discard != wanted.discard
-			|| actual.max_age != wanted.max_age
-			|| actual.max_bytes != wanted.max_bytes
-			|| actual.duplicate_window != wanted.duplicate_window
 			|| actual.num_replicas != wanted.num_replicas
 			|| (actual.max_message_size > 0
 				&& (actual.max_message_size as usize) < maximum_message_size)
@@ -206,6 +234,27 @@ fn unavailable() -> Error {
 	Error::External("activation broker unavailable".into())
 }
 
+fn timed_out() -> Error {
+	Error::External("activation broker did not answer in time".into())
+}
+
+fn publish_error(reason: &'static str) {
+	metrics::counter!("aidash_activation_publish_errors_total", "reason" => reason).increment(1);
+}
+
+/// The stream has neither a byte nor an age limit and the expected duplicate window.
+/// JetStream reports an unset byte limit as -1 and an unset age as zero.
+fn unlimited(config: &stream::Config) -> bool {
+	config.max_bytes <= 0
+		&& config.max_age == Duration::ZERO
+		&& config.duplicate_window == DUPLICATE_WINDOW
+}
+
+/// JetStream reports times as nanoseconds since the Unix epoch.
+fn utc(nanos: i128) -> DateTime<Utc> {
+	DateTime::from_timestamp_nanos(i64::try_from(nanos).unwrap_or(i64::MAX))
+}
+
 /// JetStream's message limit includes the payload and serialized NATS headers.
 fn maximum_message_size(node: &str) -> Result<usize> {
 	let envelope = Envelope {
@@ -256,14 +305,14 @@ impl ActivationTransport for Broker {
 	fn connected(&self) -> bool {
 		self.context.client().connection_state() == async_nats::connection::State::Connected
 	}
-	async fn publish(&self, envelope: &Envelope, epoch: i64) -> Result<bool> {
+	async fn publish(&self, envelope: &Envelope, epoch: i64) -> Result<Publish> {
 		let mut headers = async_nats::HeaderMap::new();
 		headers.insert(
 			"Nats-Msg-Id",
 			format!("{}:{}", envelope.activation_id, epoch),
 		);
 		let bytes = serde_json::to_vec(envelope)?;
-		tokio::time::timeout(Duration::from_secs(2), async {
+		let sent = tokio::time::timeout(Duration::from_secs(2), async {
 			let ack = self
 				.context
 				.publish_with_headers(self.subject.clone(), headers, bytes.into())
@@ -271,7 +320,10 @@ impl ActivationTransport for Broker {
 				.map_err(|_| unavailable())?
 				.await;
 			match ack {
-				Ok(_) => Ok(true),
+				// A duplicate within the window reports the original message's sequence.
+				Ok(ack) => Ok(Publish::Stored {
+					sequence: ack.sequence,
+				}),
 				Err(error)
 					if std::error::Error::source(&error)
 						.and_then(|source| source.downcast_ref::<jetstream::Error>())
@@ -286,13 +338,57 @@ impl ActivationTransport for Broker {
 							)
 						}) =>
 				{
-					Ok(false)
+					Ok(Publish::Backpressured)
 				}
 				Err(_) => Err(unavailable()),
 			}
 		})
-		.await
-		.map_err(|_| unavailable())?
+		.await;
+		match sent {
+			Ok(Ok(Publish::Backpressured)) => {
+				publish_error("backpressured");
+				Ok(Publish::Backpressured)
+			}
+			Ok(Ok(stored)) => Ok(stored),
+			Ok(Err(error)) => {
+				publish_error("unavailable");
+				Err(error)
+			}
+			Err(_) => {
+				publish_error("timeout");
+				Err(timed_out())
+			}
+		}
+	}
+	async fn status(&self) -> Result<StreamStatus> {
+		let stream =
+			tokio::time::timeout(STATUS_TIMEOUT, self.context.get_stream(&self.stream_name))
+				.await
+				.map_err(|_| timed_out())?
+				.map_err(|_| unavailable())?;
+		let info = stream.cached_info();
+		// Server identities may not read the consumer; only workers report its backlog.
+		let consumer_pending = match self.consumer.clone() {
+			Some(mut consumer) => Some(
+				tokio::time::timeout(STATUS_TIMEOUT, consumer.info())
+					.await
+					.map_err(|_| timed_out())?
+					.map_err(|_| unavailable())?
+					.num_pending,
+			),
+			None => None,
+		};
+		Ok(StreamStatus {
+			position: StreamPosition {
+				created: utc(info.created.unix_timestamp_nanos()),
+				first_sequence: info.state.first_sequence,
+			},
+			messages: info.state.messages,
+			bytes: info.state.bytes,
+			oldest: (info.state.messages > 0)
+				.then(|| utc(info.state.first_timestamp.unix_timestamp_nanos())),
+			consumer_pending,
+		})
 	}
 	async fn fetch(&self) -> Result<Option<Box<dyn ActivationDelivery>>> {
 		let consumer = self

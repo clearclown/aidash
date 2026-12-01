@@ -282,7 +282,7 @@ fn memory() -> MemoryEmbedding {
 			version: "3".into(),
 		},
 		embedding: EmbeddingConfig {
-			provider: "openai".into(),
+			provider: "openai_compatible".into(),
 			endpoint: "https://embeddings.example/v1".into(),
 			provider_credential: None,
 			model: "fixture-embedding".into(),

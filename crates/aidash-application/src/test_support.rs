@@ -197,7 +197,7 @@ fn try_resolve_with_plugins(
 		let mut model_entry = entry(
 			model["id"].as_str().unwrap(),
 			"model",
-			json!({"provider":"openrouter","model_id":"fixture","endpoint":"https://fixture.invalid","context_window":200000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"https://fixture.invalid","context_window":200000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}),
 		);
 		model_entry.version = model["version"].as_str().unwrap().into();
 		entries.push(model_entry);
@@ -267,7 +267,7 @@ pub(crate) fn native_memory_entries() -> Vec<Entry> {
 		entry(
 			"native-embedding",
 			"embedding",
-			json!({"provider":"openai","endpoint":"https://embedding.invalid","model":"fixture","model_version":"1","dimensions":3}),
+			json!({"provider":"openai_compatible","endpoint":"https://embedding.invalid","model":"fixture","model_version":"1","dimensions":3}),
 		),
 		entry("native-reranker", "reranker", json!({"provider":"rrf"})),
 		entry(

@@ -31,8 +31,6 @@ never pull or acknowledge activation messages. No consumer is tied to a Pod name
 | `AIDASH_ACTIVATION_NATS_URL`         | `node.nats_url` | Optional dedicated activation connection/role credentials. Never print this URL in diagnostics.                                                                                                              |
 | `AIDASH_ACTIVATION_NATS_CREDENTIALS` | Unset           | Optional mounted NATS credentials file; takes precedence over URL credentials.                                                                                                                               |
 | `AIDASH_ACTIVATION_BOOTSTRAP`        | `false`         | Explicit local-development creation of identical objects; production provisions separately.                                                                                                                  |
-| `AIDASH_ACTIVATION_MAX_AGE_SECONDS`  | `86400`         | Broker retention; unresolved database obligations do not expire.                                                                                                                                             |
-| `AIDASH_ACTIVATION_MAX_BYTES`        | `1073741824`    | File/WorkQueue capacity with DiscardNew.                                                                                                                                                                     |
 | `AIDASH_ACTIVATION_REPLICAS`         | `1`             | Broker replicas, 1–5; whoever runs the Deployment must provision matching JetStream capacity.                                                                                                                |
 | `AIDASH_WORKER_SLOTS`                | `64`            | Upper bound on execution slots per process, 0–64. Step Admission decides from the Work pool how many steps run at once, and startup logs it (ADR 0153).                                                      |
 | `AIDASH_TOOL_PARALLELISM`            | `1`             | 1–4 concurrent [read batch](../features/parallel-read-batches.md) calls per process. Each holds one data connection. Step Admission counts every call of a step against the shared [Work pool](database.md). |
@@ -78,10 +76,26 @@ and newer inputs retain independent rows. External effects continue through the
 existing execution authority, lease fencing, and replay-safety checks.
 
 Publish claims expire after five seconds. Uncertain publish retries retain the same
-`Nats-Msg-Id`; intentional re-notification increments the durable publication epoch.
+`Nats-Msg-Id`; a replacement message increments the durable publication epoch.
 The indexed 250-ms due scheduler handles wake/retry/approval/owner-expiry deadlines.
-Published, unclaimed obligations are re-notified after five seconds, so broker expiry
-or storage loss cannot make publish confirmation into permanent settlement.
+
+A row has at most one live message in the stream ([ADR 0167](../adr/0167-the-activation-stream-holds-one-message-per-unsettled-activation.md)).
+The publish ack's stream sequence and the stream's creation time are stored on the row.
+The publisher reads the stream right after connecting and every 30 seconds; a published,
+unclaimed row is sent again only when the stream's first sequence has passed its message
+(consumed, expired or purged) or the stream was created again. A read that fails or takes
+longer than two seconds is skipped, and no message counts as lost until a read succeeds.
+Broker expiry or storage loss therefore never settles an obligation, and recovery
+delivers the Run while a message is missing.
+
+Before choosing rows to send, the publisher settles due rows that a claim would settle
+without work: the Run is gone (`run_removed`), has ended (`terminal`), or a later row
+carries a newer transition (`newer_transition`). It reads the Run without locking it.
+
+The stream has no byte or age limit, so its size follows the number of unsettled rows.
+`manage activation-provision` lifts the limits of a stream created before #1203 in place,
+keeping its messages and consumer; the runtime refuses a stream that still has a byte or
+age limit and stays in recovery until it is provisioned.
 
 Workers perform startup recovery and bounded broad recovery every five seconds,
 or every second during known transport loss. Connection attempts run separately,
@@ -210,7 +224,20 @@ persistence precedes TERM and arbitrary payloads are not retained.
 Private metrics include `aidash_activation_mode{mode=...}` with `recovering`,
 `event_driven`, `fallback`, or `stopping`; claims by `notification`/`recovery`;
 publish/ACK/defer/quarantine counts; oldest due age; and last successful recovery
-scan time. Mode readiness is distinct from observed publication/consumption
+scan time. `aidash_activation_publish_errors_total{reason}` separates `backpressured`
+(the broker refused storage), `timeout` and `unavailable`. Each stream read sets
+`aidash_activation_stream_messages`, `aidash_activation_stream_bytes`,
+`aidash_activation_oldest_message_age_seconds` and, in consuming processes,
+`aidash_activation_consumer_pending`. `aidash_activation_settled_before_publish_total`
+counts rows settled without a message.
+
+Event delivery has stalled when `aidash_activation_oldest_message_age_seconds` keeps
+rising, or when `aidash_activation_claims_total{source="recovery"}` grows while
+`{source="notification"}` does not. Runs still finish through recovery, more slowly.
+A stream filled by a build from before #1203 can be cleared with
+`nats stream purge <stream> -f` (the stream name is printed by `activation-provision`).
+PostgreSQL holds every obligation, so purging loses nothing; the publisher sends one
+message for each unsettled row again. Mode readiness is distinct from observed publication/consumption
 progress. Logs correlate committed claims with activation generation and worker
 PID. Do not use successful broker connection as execution proof.
 
@@ -223,7 +250,8 @@ PIDs, and per-sample upper-bound admission-to-lease timings under
 cluster deployments use `scripts/test-cluster.sh kubernetes`.
 
 Only with `AIDASH_ENV=test`, `AIDASH_ACTIVATION_TEST_RECOVERY_MS` can delay recovery
-up to 60 seconds and `AIDASH_ACTIVATION_TEST_PAUSE_FILE` can suppress consumption
+up to 60 seconds, `AIDASH_ACTIVATION_TEST_STATUS_MS` can shorten the 30-second stream
+read interval, and `AIDASH_ACTIVATION_TEST_PAUSE_FILE` can suppress consumption
 while that file exists. `AIDASH_ACTIVATION_TEST_AFTER_ACK_PAUSE_FILE` pauses a claimed step after ACK
 and before execution for the crash/lease-expiry test. These fault controls leave
 publishers and durable state active. They are rejected outside an explicitly identified test environment.
