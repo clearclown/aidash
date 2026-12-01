@@ -1760,7 +1760,7 @@ async fn person_deletion_marks_transitive_facts_and_notifies_the_active_reader(
 				.build()
 				.unwrap()
 				.block_on(async move {
-					let b = Batching::new(runtime, scripted_model, 1, 1).await;
+					let b = Batching::new(runtime, scripted_model, 1).await;
 					let source = b.delegate(b.task).await;
 					let thread = source.thread_id;
 					let deleted = "The staging deploy key rotates every quarter.";
