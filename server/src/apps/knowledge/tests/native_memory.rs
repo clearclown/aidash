@@ -1479,7 +1479,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	// schema. Admission still fails explicitly if their whole request exceeds
 	// the pinned allowance; do not rely on a truncated journal to make it fit.
 	bounds.max_model_tokens = 32_768;
-	let (store, _, thread) =
+	let (store, registry, thread) =
 		setup_endpoint_flags(&database, bounds, &endpoint, (true, false, false)).await;
 
 	let authorization = aidash_server::authorization::Authorization {
@@ -1490,6 +1490,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 		"a",
 		"1.0.0",
 	);
+	let claimant = owner.clone();
 	authorization.replace("acme",1,serde_json::from_value(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},owner:{"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")}},"policies":[{"id":"learning","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).unwrap(),"deployment_administrator").await.unwrap();
 	for id in ["m", "e", "a"] {
 		authorization
@@ -1555,6 +1556,56 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 		)
 		.await
 		.unwrap();
+	// Built-in Memory extracts with the Run's own model (ADR 0126), which it
+	// reads from the Run's Binding snapshot. Claim a probe Task to obtain the
+	// snapshot a real claim pins for Agent `a`.
+	let probe = store
+		.create_task(
+			&TEST_FIXTURE,
+			thread,
+			&aidash_domain::NewTask {
+				task_model: None,
+				title: "Snapshot probe".into(),
+				description: "Pin Agent a".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: None,
+			},
+			"deployment_administrator",
+			None,
+		)
+		.await
+		.unwrap();
+	let agent = registry
+		.get(
+			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
+			"a",
+			"1.0.0",
+		)
+		.await
+		.unwrap();
+	store
+		.claim(
+			&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
+			probe.id,
+			probe.revision,
+			&claimant,
+			&agent,
+		)
+		.await
+		.unwrap();
+	let probe_context: serde_json::Value = sqlx::query_scalar(
+		&Query::select()
+			.column(Alias::new("context"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("task_id").eq(Expr::value(probe.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let context = json!({"binding_snapshot": probe_context["binding_snapshot"]});
 	let id = Uuid::now_v7();
 	let pending = aidash_domain::run_state::encode(
 		&aidash_domain::run_state::RunState::Completed(aidash_domain::run_state::TerminalState {}),
@@ -1578,6 +1629,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 					"pending",
 					"revision",
 					"tenant",
+					"context",
 				]
 				.map(Alias::new),
 			)
@@ -1602,6 +1654,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 					.expr(Expr::value(pending))
 					.expr(Expr::value(1_i64))
 					.expr(Expr::value("acme"))
+					.expr(Expr::value(context.clone()))
 					.to_owned(),
 			)
 			.to_string(PostgresQueryBuilder),

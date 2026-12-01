@@ -257,6 +257,8 @@ struct Batching {
 	root: tempfile::TempDir,
 	responses: Arc<Mutex<VecDeque<Value>>>,
 	requests: Arc<Mutex<Vec<Value>>>,
+	/// The research version `delegate` admits; [`Batching::with_files`] moves it.
+	agent_version: Mutex<String>,
 }
 
 const AGENT_VERSION: &str = "1.0.1";
@@ -319,6 +321,7 @@ impl Batching {
 			root,
 			responses,
 			requests,
+			agent_version: Mutex::new(AGENT_VERSION.into()),
 		}
 	}
 	async fn close(self) {
@@ -331,7 +334,7 @@ impl Batching {
 			&self.app,
 			&self.token,
 			&format!("/api/tasks/{task}/delegate"),
-			json!({"node_id":self.f.config.deployment,"agent":{"id":"research","version":AGENT_VERSION}}),
+			json!({"node_id":self.f.config.deployment,"agent":{"id":"research","version":*self.agent_version.lock().unwrap()}}),
 		)
 		.await;
 		assert_eq!(status, 200, "{body}");
@@ -364,27 +367,96 @@ impl Batching {
 		assert_eq!(status, 200, "{task}");
 		serde_json::from_value(task["id"].clone()).unwrap()
 	}
-	/// Materialize a text file into the Run's Working Area.
-	async fn file(&self, run: &Run, path: &str, text: &str) -> Value {
-		let (status, message) = common::post(
+	/// Attach text files to a new research version as a Reference set (#719),
+	/// the file source a Run reads without an Execution Pod since the Working
+	/// Area was removed (#1176). Later [`Self::delegate`] calls admit it.
+	async fn with_files(&self, version: &str, files: &[(&str, &str)]) {
+		let mut references = vec![];
+		for (path, text) in files {
+			let upload = common::tus_upload_in_parts(
+				&self.app,
+				&self.token,
+				path.rsplit('/').next().unwrap(),
+				"text/plain",
+				text.as_bytes(),
+				usize::MAX,
+			)
+			.await;
+			let added = loop {
+				let response = self
+					.app
+					.api_http
+					.request(http::Method::POST, "/api/references")
+					.header("Authorization", format!("Bearer {}", self.token))
+					.json(&json!({"upload_id": upload, "path": path}))
+					.send()
+					.await
+					.unwrap();
+				// A refused rate answers in plain text; wait and send again.
+				if response.status_code() == 429 {
+					tokio::time::sleep(Duration::from_millis(200)).await;
+					continue;
+				}
+				let body: Value = serde_json::from_slice(response.body()).unwrap();
+				assert_eq!(response.status_code(), 200, "{body}");
+				break body;
+			};
+			references.push(added["attachment"].clone());
+		}
+		let source = format!("batch-files-{}", version.replace('.', "-"));
+		let node = aidash_domain::nodes::NodeName::derived("acme");
+		let (status, body) = common::post(&self.app, &self.token, "/api/registry", json!({"id":source,"version":"1.0.0","kind":"source","name":{"en":source},"description":{"en":"Batch files"},"schema":{},"config":{"schema_version":1,"source":{"adapter":"reference_attachments","references":references}}})).await;
+		assert_eq!(status, 200, "{body}");
+		let (status, body) = common::post(&self.app, &self.token, "/api/authorization/acme/catalog", json!({"node":node,"entry":{"id":source,"version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
+		assert_eq!(status, 200, "{body}");
+		let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+		let mut agent = self
+			.f
+			.registry
+			.get(&tenant, "research", AGENT_VERSION)
+			.await
+			.unwrap();
+		agent.version = version.into();
+		agent.binding_normalization = None;
+		agent.config["bindings"].as_array_mut().unwrap().push(json!({"kind":"source","target":{"registry_deployment":self.f.config.deployment,"id":source,"version":"1.0.0"},"narrow":{}}));
+		let (status, body) =
+			common::post(&self.app, &self.token, "/api/registry", json!(agent)).await;
+		assert_eq!(status, 200, "{body}");
+		let (status, body) = common::post(&self.app, &self.token, "/api/authorization/acme/catalog", json!({"node":node,"entry":{"id":"research","version":version},"expected_revision":0,"enabled":true})).await;
+		assert_eq!(status, 200, "{body}");
+		let snapshot = aidash_server::authorization::Authorization {
+			pool: self.f.store.pool.clone(),
+		}
+		.snapshot("acme")
+		.await
+		.unwrap();
+		let mut policy = serde_json::to_value(&snapshot.bundle).unwrap();
+		policy["subjects"][aidash_server::domain::qualified_agent(
+			&aidash_domain::nodes::NodeAddress::derived(self.f.config.deployment.as_str(), "acme"),
+			"research",
+			version,
+		)] = json!({"kind":"agent", "node": node});
+		common::replace_policy(&self.f.store, "acme", policy).await;
+		*self.agent_version.lock().unwrap() = version.into();
+	}
+	/// The Reference file the Run sees at `path` (mounted under `references/`).
+	async fn file(&self, run: &Run, path: &str) -> Value {
+		let (status, found) = common::post(
 			&self.app,
 			&self.token,
-			&format!("/api/threads/{}/channel-messages", run.thread_id),
-			json!({"content":text,"idempotency_key":Uuid::new_v4()}),
+			&format!("/api/executions/{}/files/search", run.id),
+			json!({"query":"","mode":"path","scope":"references"}),
 		)
 		.await;
-		assert_eq!(status, 200, "{message}");
-		let (status, area) = common::get(
-			&self.app,
-			&self.token,
-			&format!("/api/executions/{}/execution-scope", run.id),
-		)
-		.await;
-		assert_eq!(status, 200, "{area}");
-		let (status, created) = common::post(&self.app, &self.token, &format!("/api/executions/{}/files/materialize", run.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":area["revision"],"path":path,"source":{"kind":"message","message_id":message["message"]["id"]}}))
-		.await;
-		assert_eq!(status, 200, "{created}");
-		created["file"].clone()
+		assert_eq!(status, 200, "{found}");
+		let path = format!("references/{path}");
+		found["matches"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|item| item["path"] == path)
+			.unwrap_or_else(|| panic!("{path} is not mounted: {found}"))
+			.clone()
 	}
 	fn script(&self, calls: &[(&str, &str, Value)]) {
 		let tool_calls = calls
@@ -512,17 +584,20 @@ async fn model_response_reads_run_as_one_batch_and_are_adopted_in_call_order(
 	runtime: RuntimeFixture,
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
-	// Arrange: a Node ceiling of two, one text file in the Working Area.
+	// Arrange: a Node ceiling of two, one text file in the Reference set.
 	let b = Batching::new(runtime, scripted_model, 2).await;
-	let run = b.delegate(b.task).await;
-	let file = b
-		.file(&run, "notes/東京.txt", &"東京の資料\n".repeat(4))
+	b.with_files("1.0.2", &[("notes/東京.txt", &"東京の資料\n".repeat(4))])
 		.await;
+	let run = b.delegate(b.task).await;
+	let file = b.file(&run, "notes/東京.txt").await;
+	// A search page may return the model's window / 8 (#1168 decision 9), whose
+	// worst-case escaping never fits a batch's budget, so the batch pairs a
+	// metadata read with a bounded text read.
 	b.script(&[
 		(
 			"provider-search",
-			"file_search",
-			json!({"query":"東京","mode":"literal","scope":"working"}),
+			"file_read",
+			json!({"file_id":file["file_id"],"representation":"metadata"}),
 		),
 		(
 			"provider-read",
@@ -557,7 +632,7 @@ async fn model_response_reads_run_as_one_batch_and_are_adopted_in_call_order(
 			))
 			.collect::<Vec<_>>(),
 		vec![
-			(keys[0].as_str(), "file_search", "COMPLETED", true),
+			(keys[0].as_str(), "file_read", "COMPLETED", true),
 			(keys[1].as_str(), "file_read", "COMPLETED", true),
 		]
 	);
@@ -581,13 +656,13 @@ async fn model_response_reads_run_as_one_batch_and_are_adopted_in_call_order(
 			.map(|(id, name, _)| (id.as_str(), name.as_str()))
 			.collect::<Vec<_>>(),
 		vec![
-			("provider-search", "file_search"),
+			("provider-search", "file_read"),
 			("provider-read", "file_read")
 		]
 	);
 	let (_, _, search) = &observed[0];
 	let (_, _, read) = &observed[1];
-	assert_eq!(search["matches"][0]["file_id"], file["file_id"], "{search}");
+	assert_eq!(search["metadata"]["file_id"], file["file_id"], "{search}");
 	assert!(
 		read["content"].as_str().unwrap().starts_with("東京"),
 		"{read}"
@@ -635,13 +710,14 @@ async fn batched_reads_share_the_working_area_row(
 	};
 	// Arrange: a Run positioned at a two-read model response.
 	let b = Batching::new(runtime, scripted_model, 2).await;
+	b.with_files("1.0.2", &[("notes/a.txt", "東京\n")]).await;
 	let run = b.delegate(b.task).await;
-	let file = b.file(&run, "notes/a.txt", "東京\n").await;
+	let file = b.file(&run, "notes/a.txt").await;
 	b.script(&[
 		(
 			"provider-search",
-			"file_search",
-			json!({"query":"東京","mode":"literal","scope":"working"}),
+			"file_read",
+			json!({"file_id":file["file_id"],"representation":"metadata"}),
 		),
 		(
 			"provider-read",
@@ -1014,11 +1090,19 @@ async fn tool_batch_latency_benchmark(
 	const ITERATIONS: usize = 10;
 	const READS: usize = 4;
 	let b = Batching::new(runtime, scripted_model, 4).await;
+	let text = "東京の資料 with a few searchable words\n".repeat(16);
+	let paths: Vec<String> = (0..READS)
+		.map(|index| format!("bench/{index}.txt"))
+		.collect();
+	let files: Vec<(&str, &str)> = paths
+		.iter()
+		.map(|path| (path.as_str(), text.as_str()))
+		.collect();
+	b.with_files("1.0.2", &files).await;
 	let first = b.delegate(b.task).await;
 	complete(&b.f, first.id).await;
 	let mut sequential = b.f.clone();
 	sequential.store.tool_slots = ToolSlots::new(1);
-	let text = "東京の資料 with a few searchable words\n".repeat(16);
 	for (workload, writes) in [("reads", false), ("interleaved read/write", true)] {
 		for (label, federation) in [("parallelism 1", &sequential), ("parallelism 4", &b.f)] {
 			let mut tool_phases = Vec::new();
@@ -1028,11 +1112,8 @@ async fn tool_batch_latency_benchmark(
 				let task = b.new_task().await;
 				let run = b.delegate(task).await;
 				let mut files = Vec::new();
-				for index in 0..READS {
-					files.push(
-						b.file(&run, &format!("bench/{iteration}-{index}.txt"), &text)
-							.await,
-					);
+				for path in &paths {
+					files.push(b.file(&run, path).await);
 				}
 				let mut calls = Vec::new();
 				for (index, file) in files.iter().enumerate() {
@@ -1204,12 +1285,12 @@ async fn offloaded_result_enqueues_while_the_next_worker_step_runs(
 				.unwrap()
 				.block_on(async move {
 					let b = Batching::new(runtime, scripted_model, 1).await;
-					let run = b.delegate(b.task).await;
 					// JSON escaping makes this result exceed a quarter of the model window
 					// while remaining within the file tool's admitted byte limit.
-					let file = b
-						.file(&run, "notes/large.txt", &"\u{0001}".repeat(7000))
+					b.with_files("1.0.2", &[("notes/large.txt", &"\u{0001}".repeat(7000))])
 						.await;
+					let run = b.delegate(b.task).await;
+					let file = b.file(&run, "notes/large.txt").await;
 					b.script(&[(
 						"large-read",
 						"file_read",

@@ -1223,6 +1223,11 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 	#[from(upstream)]
 	#[with(_router.clone())]
 	server: TestServerGuard,
+	#[from(scratch_runner)] _runner_router: Arc<Router>,
+	#[future(awt)]
+	#[from(upstream)]
+	#[with(_runner_router.clone())]
+	runner: TestServerGuard,
 ) {
 	let mut received = selected_thread_requests
 		.receiver
@@ -1230,7 +1235,8 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 		.unwrap()
 		.take()
 		.unwrap();
-	let (f, url, schema) = fixture.runtime.parts();
+	let (mut f, url, schema) = fixture.runtime.parts();
+	with_scratch_runner(&mut f, &runner);
 	let app = fixture.application;
 	let (mut policy, token, _) = common::bootstrap_with_area(&f, &app, &server.url).await;
 	policy["subjects"][aidash_server::domain::qualified_agent(
@@ -1587,14 +1593,104 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 	cleanup(f, &url, &schema).await;
 }
 
+/// A stand-in Runner for the Execution Pod file routes. Since the Node
+/// Scratch Space (#1176), attachment_copy writes into the Run's Scratch Space
+/// and thread_message reads the files it posts from there, both through the
+/// Runner; this keeps those files in memory.
+#[rstest::fixture]
+fn scratch_runner() -> Arc<Router> {
+	use base64::engine::general_purpose::STANDARD;
+	use sha2::{Digest as _, Sha256};
+	type Files = Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>;
+	let files: Files = Arc::default();
+	let (write, manifest, read) = (files.clone(), files.clone(), files);
+	Arc::new(
+		reinhardt::test::stub::StubRouter::new()
+			.route("/v2/files/write", http::Method::POST, reply(move |request: reinhardt::Request| {
+				let files = write.clone();
+				async move {
+					let body = request.json::<Value>().unwrap();
+					let data = STANDARD.decode(body["data"].as_str().unwrap()).unwrap();
+					let offset = body["offset"].as_u64().unwrap() as usize;
+					let mut files = files.lock().unwrap();
+					let file = files.entry(body["path"].as_str().unwrap().to_owned()).or_default();
+					file.truncate(offset);
+					file.extend(data);
+					reinhardt::Response::ok().with_json(&json!({"size": file.len()})).unwrap()
+				}
+			}))
+			.route("/v2/files/manifest", http::Method::POST, reply(move |request: reinhardt::Request| {
+				let files = manifest.clone();
+				async move {
+					let body = request.json::<Value>().unwrap();
+					let root = body["root"].as_str().unwrap_or_default().to_owned();
+					let listed: Vec<Value> = files
+						.lock()
+						.unwrap()
+						.iter()
+						.filter(|(path, _)| root.is_empty() || **path == root || path.starts_with(&format!("{root}/")))
+						.map(|(path, bytes)| json!({"path": path, "size": bytes.len(), "sha256": format!("{:x}", Sha256::digest(bytes))}))
+						.collect();
+					reinhardt::Response::ok()
+						.with_json(&json!({"files": listed, "skipped_symlinks": [], "truncated": false}))
+						.unwrap()
+				}
+			}))
+			.route("/v2/files/read", http::Method::POST, reply(move |request: reinhardt::Request| {
+				let files = read.clone();
+				async move {
+					let body = request.json::<Value>().unwrap();
+					let files = files.lock().unwrap();
+					let Some(file) = files.get(body["path"].as_str().unwrap()) else {
+						return reinhardt::Response::new(reinhardt::StatusCode::NOT_FOUND)
+							.with_json(&json!({"code":"not_found","message":"no such file"}))
+							.unwrap();
+					};
+					let offset = (body["offset"].as_u64().unwrap_or(0) as usize).min(file.len());
+					let end = (offset + body["limit"].as_u64().unwrap() as usize).min(file.len());
+					reinhardt::Response::ok()
+						.with_json(&json!({"data": STANDARD.encode(&file[offset..end]), "size": file.len(), "next_offset": end, "eof": end == file.len()}))
+						.unwrap()
+				}
+			}))
+			.route("/v2/runs/stop", http::Method::POST, reply(|_request: reinhardt::Request| async {
+				reinhardt::Response::ok().with_json(&json!({"stopped": []})).unwrap()
+			}))
+			.into_server_router(),
+	)
+}
+
+/// Point this federation's capability profile at the stand-in Runner, so
+/// its worker gives a Run an Execution Pod.
+fn with_scratch_runner(f: &mut Federation, runner: &TestServerGuard) {
+	let mut profile = (*f.store.capabilities.0).clone();
+	profile.runner = Some(
+		serde_json::from_value(json!({
+			"endpoint": runner.url, "token_env": "AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+			"image": "stub", "runtime_class": "stub", "namespace": "stub",
+		}))
+		.unwrap(),
+	);
+	f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+}
+
 /// Run one scripted tool call and return what the Run recorded for it. The
 /// invocation key is `run:epoch:cursor`, so `epoch` names the call.
 async fn run_tool(f: &Federation, run: Uuid, epoch: u64, name: &str, arguments: Value) -> Value {
 	let call = format!("call-{epoch}");
 	let response = json!({"text":"","tool_calls":[{"id":call,"name":name,"arguments":arguments}],"input_tokens":0,"output_tokens":0});
+	// Thread messages reach the Root Task's Run as inputs (#1251); a response
+	// that predates one is discarded, so this one includes them all.
+	let included = f
+		.store
+		.run_inputs(&TEST_FIXTURE, run)
+		.await
+		.unwrap()
+		.last()
+		.map_or(0, |input| input.seq);
 	sqlx::query("UPDATE task_executions SET phase = 'TOOL_CALL', pending = $1 WHERE id = $2")
 		.bind(common::tool_pending(
-			json!({"response":response,"response_epoch":epoch,"cursor":0,"request_window":120000,"request_tokens":0}),
+			json!({"response":response,"response_epoch":epoch,"cursor":0,"request_window":120000,"request_tokens":0,"included_input_seq":included}),
 		))
 		.bind(run)
 		.execute(f.store.pool.fixture_driver())
@@ -1603,16 +1699,28 @@ async fn run_tool(f: &Federation, run: Uuid, epoch: u64, name: &str, arguments: 
 	let worker = Harness {
 		federation: f.clone(),
 	};
-	assert!(worker.worker_once().await.unwrap() || worker.worker_once().await.unwrap());
+	// Thread messages are delivered to the Root Task's Run (#1251), so its
+	// worker may first admit that input before it runs the call.
+	for _ in 0..10 {
+		worker.worker_once().await.unwrap();
+		let saved = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+		if let Some(result) = json!(saved.context)["history"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.rev()
+			.find(|entry| entry["event"]["call"]["id"] == call)
+			.map(|entry| entry["event"]["result"].clone())
+		{
+			return result;
+		}
+	}
 	let saved = f.store.run(&TEST_FIXTURE, run).await.unwrap();
-	json!(saved.context)["history"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.rev()
-		.find(|entry| entry["event"]["call"]["id"] == call)
-		.map(|entry| entry["event"]["result"].clone())
-		.unwrap_or_else(|| panic!("missing result of {call}"))
+	panic!(
+		"missing result of {call}: phase {:?}, error {:?}",
+		saved.phase(),
+		saved.error
+	)
 }
 
 async fn message_history(app: &common::TestApplication, token: &str, thread: &str) -> Vec<Value> {
@@ -1690,8 +1798,14 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 	#[from(upstream)]
 	#[with(_router.clone())]
 	server: TestServerGuard,
+	#[from(scratch_runner)] _runner_router: Arc<Router>,
+	#[future(awt)]
+	#[from(upstream)]
+	#[with(_runner_router.clone())]
+	runner: TestServerGuard,
 ) {
-	let (f, url, schema) = fixture.runtime.parts();
+	let (mut f, url, schema) = fixture.runtime.parts();
+	with_scratch_runner(&mut f, &runner);
 	let app = fixture.application;
 	let (mut policy, token, _) = common::bootstrap_with_area(&f, &app, &server.url).await;
 	policy["subjects"]["bob"] = json!({"kind":"user"});
@@ -1705,18 +1819,13 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 	assert_eq!(status, 200, "{body}");
 	let bob = common::issued_credential(&f.store, "acme", "bob").await;
 	let bob = bob["token"].as_str().unwrap();
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Report", "request":"Report with a file", "target":{"id":"research","version":"1.0.0"}, "target_kind":"agent"})).await;
+	// The messages are posted before the Thread has a Root Task: once it has
+	// one, a composer message is delivered to it as input (#1251), and the Run
+	// would then have read Alice's note too.
+	let (status, created) =
+		common::post(&app, &token, "/api/threads", json!({"title":"Report"})).await;
 	assert_eq!(status, 200, "{created}");
 	let thread = created["id"].as_str().unwrap().to_owned();
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.thread_id.to_string() == thread)
-		.unwrap();
-	let agent = run.executor_subject(f.config.deployment.as_str());
 	// The Run reads Bob's message, because its outputs stay hidden from a reader
 	// who may not read what it read. Alice's own message stays out of that.
 	let attachment = upload(&app, bob, &thread, "selected.png", "image/png", PNG).await;
@@ -1731,6 +1840,31 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
+	let (status, task) = common::post(
+		&app,
+		&token,
+		&format!("/api/threads/{thread}/tasks"),
+		json!({"title":"Report", "description":"Report with a file"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{task}");
+	let (status, body) = common::post(
+		&app,
+		&token,
+		&format!("/api/tasks/{}/delegate", task["id"].as_str().unwrap()),
+		json!({"node_id":f.config.deployment, "agent":{"id":"research", "version":"1.0.0"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let run = f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.thread_id.to_string() == thread)
+		.unwrap();
+	let agent = run.executor_subject(f.config.deployment.as_str());
 	let (status, area) = common::get(
 		&app,
 		&token,
@@ -1746,7 +1880,9 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 		json!({"id":attachment["id"], "path":"copied.png", "idempotency_key":Uuid::new_v4()}),
 	)
 	.await;
-	assert_eq!(copied["file"]["path"], "copied.png", "{copied}");
+	// attachment_copy writes into the Scratch Space and names the path (#1176).
+	assert_eq!(copied["path"], "copied.png", "{copied}");
+	assert_eq!(copied["location"], "scratch", "{copied}");
 	// An Agent describes every image it posts (#622 decision 7).
 	let undescribed = run_tool(
 		&f,
