@@ -296,7 +296,7 @@ impl BudgetRig {
 				"model",
 				"traffic-model",
 				serde_json::json!({
-					"provider": "openrouter", "model_id": "fixture", "endpoint": endpoint,
+					"provider": "openai_compatible", "model_id": "fixture", "endpoint": endpoint,
 					"context_window": 128000, "max_output_tokens": 4096, "modalities": ["text"], "cost": {},
 				}),
 			),
@@ -528,7 +528,7 @@ async fn reversing_connection_accounting_restores_the_scoped_receipt_table(
 		.await
 		.unwrap();
 	let plugin_data_bounds = source
-		.get_migration("execution", "0167_plugin_data_file_count")
+		.get_migration("execution", "0169_plugin_data_file_count")
 		.await
 		.unwrap();
 	let owner = database.owner_connection.clone();

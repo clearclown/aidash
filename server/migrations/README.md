@@ -1,5 +1,12 @@
 # Aidash native migration history
 
+`knowledge/0060_engine_job_error_detail` (after `knowledge/0059_threads_state`)
+adds two columns to `memory_engine_jobs` (#1163): the nullable `text`
+`last_error_detail`, the error text that ended the last attempt (at most 512
+bytes, beside the fixed `last_error` code), and `dropped_facts` (`integer NOT
+NULL DEFAULT 0`), the extracted facts a completed job dropped because they could
+not be admitted. It uses only Reinhardt operations.
+
 `federation/0031_transaction_parts` (after `federation/0030_threads`) adds the
 `text NOT NULL` column `seed` to `atomic_coordinators`: the coordinator's
 per-transaction secret that seals every participant's part (ADR 0151, #1107).
@@ -1055,7 +1062,10 @@ Federation retains its pre-existing separate `0007_model_state` leaf alongside
 
 `registry/0082_thread_source_scope` lets the native memory Source validator (`aidash_native_context_before_sources`, behind `aidash_native_context_is_valid`) accept the scope `thread`, which Sources name since #1008, beside `participant` and `workspace` (stored versions, which Rust reads as the Thread). Nothing enforces that validator on stored rows: `registry_context_config` skips native configurations (no `schema_version`) since `registry/0015_binding_memory_merge`, and its only other caller, the `packages` check, went with that table in `registry/0026_remove_legacy_installations`. The migration only keeps the function consistent with what the code writes. The function body has no typed Reinhardt operation, so it is a reversible SQL asset copied from `registry/0067_optional_memory_roles` with the extra value; the reverse restores the 0067 body.
 
-`registry/0083_remove_plugin_and_completion_limits` removes the Agent Plugin and Completion
+`registry/0083_keyless_openai_compatible` and `knowledge/0061_keyless_openai_compatible` (after `knowledge/0060_engine_job_error_detail`) move Keyless definitions to `provider: "openai_compatible"` (#1169), so a Keyless endpoint receives only OpenAI-compatible fields. Each first extends the provider allowlist of the current CHECK read from the catalog (`registry_model_config` and `registry_embedding_config`; `semantic_indexes_revision`), which Reinhardt cannot express, so that DDL is SQL that raises when its anchor is missing. Each then rewrites stored rows without a grant with Reinhardt Query output checked by `migrationseeds` (`registry::services::keyless_provider_backfill`, `knowledge::services::keyless_embedding_backfill`): models on `openrouter` without `provider_credential` and `plan_connection`, and embeddings on `openrouter` or `openai` without `provider_credential`, in `registry`, `registry_requests` and the embedding of `semantic_indexes` specs. A Keyless model also loses its `provider_route` and an explicit `cache_mode`, which only an OpenRouter route can use. The `registry` rewrite runs in Deployment Scope with the Marketplace fence disabled, as in `registry/0054`; published Marketplace versions keep their original content, so an affected one needs republication. The reverse restores `openrouter` on models and `openai` on embeddings before narrowing the checks; it cannot restore the removed keys or which embeddings said `openrouter`.
+
+`registry/0084_remove_plugin_and_completion_limits` (after
+`registry/0083_keyless_openai_compatible`) removes the Agent Plugin and Completion
 Check count ceilings from the Agent config validator. The repair allowance defaults to 3 and
 accepts the full range of the Rust `u32` field.
 
@@ -1161,5 +1171,12 @@ physical `scope` default is retained for existing write paths.
 
 `workspaces/0067_task_duty_start` adds the optional `tasks.started_by_duty` field (#990). It records the Duty that started the Task automatically and remains available after the Duty is deleted. The Query-backed migration assets recover provenance from existing automatic ticks and script Tasks and copy it into their stored Task events. Reversal removes the event field and drops the column.
 
-`execution/0167_plugin_data_file_count` removes the file count ceiling on saved plugin
+`execution/0168_activation_stream_model_state` follows the activation stream
+position migration (#1203). It removes `activation_published` only from the
+logical ORM state; PostgreSQL retains the composite partial index for pending,
+published activations. The ORM does not declare this physical lookup index, so
+`makemigrations --check --dry-run` must not propose dropping it.
+
+`execution/0169_plugin_data_file_count` (after
+`execution/0168_activation_stream_model_state`) removes the file count ceiling on saved plugin
 data. The table still limits file content to 64 MiB and the packed value to 72 MiB.

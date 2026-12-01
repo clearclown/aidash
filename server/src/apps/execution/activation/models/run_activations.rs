@@ -30,6 +30,12 @@ pub struct RunActivations {
 	pub publish_until: Option<DateTime<Utc>>,
 	#[field(null = true)]
 	pub published_at: Option<DateTime<Utc>>,
+	/// Stream sequence of the live message that `published_at` refers to.
+	#[field(null = true)]
+	pub published_seq: Option<i64>,
+	/// Creation time of the stream that holds that message.
+	#[field(null = true)]
+	pub published_stream: Option<DateTime<Utc>>,
 	#[field(null = true)]
 	pub lease_token: Option<uuid::Uuid>,
 	#[field(null = true)]

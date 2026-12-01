@@ -3,8 +3,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0167_plugin_data_file_count", "execution")
-		.add_dependency("execution", "0166_scope_connection_debits")
+	Migration::new("0169_plugin_data_file_count", "execution")
+		.add_dependency("execution", "0168_activation_stream_model_state")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::DropConstraintDefinition {

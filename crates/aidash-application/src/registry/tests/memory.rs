@@ -31,8 +31,8 @@ async fn agent_memory_sources_require_the_same_embedding_configuration(
 		json!({"provider":"utf8_upper_bound"}),
 	));
 	let reference = |id: &str| json!({"id":id,"version":"1.0.0"});
-	scope.put(definition("model", "model", json!({"provider":"openai","model_id":"fixture","endpoint":"https://model.example.test","context_window":32768,"modalities":["text"],"cost":{}})));
-	let embedding = json!({"provider":"openai","endpoint":"https://embedding.example.test","model":"text","model_version":"1","dimensions":3});
+	scope.put(definition("model", "model", json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"https://model.example.test","context_window":32768,"modalities":["text"],"cost":{}})));
+	let embedding = json!({"provider":"openai_compatible","endpoint":"https://embedding.example.test","model":"text","model_version":"1","dimensions":3});
 	let mut other = embedding.clone();
 	if !changed.starts_with("participant_") && !changed.starts_with("thread_") && changed != "same"
 	{

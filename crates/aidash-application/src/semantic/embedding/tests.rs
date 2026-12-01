@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 type Calls = Arc<Mutex<Vec<&'static str>>>;
 fn configuration() -> EmbeddingConfig {
 	EmbeddingConfig {
-		provider: "openai".into(),
+		provider: "openai_compatible".into(),
 		endpoint: "https://embedding.invalid".into(),
 		provider_credential: None,
 		model: "fixture".into(),
