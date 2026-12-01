@@ -280,3 +280,40 @@ async fn an_unknown_delivery_tool_is_refused_before_the_binding(mut scope: Scope
 	));
 	assert!(scope.calls.is_empty());
 }
+#[rstest]
+#[tokio::test]
+async fn completion_attachments_need_the_runs_live_binding(mut scope: Scope) {
+	scope.binding = None;
+	assert!(matches!(
+		verify(&mut scope, &who(1), "completion_attachments").await,
+		Err(Error::Forbidden)
+	));
+	assert_eq!(scope.calls, ["binding"]);
+}
+#[rstest]
+#[tokio::test]
+async fn completion_attachments_from_another_admission_are_refused(mut scope: Scope) {
+	assert!(matches!(
+		verify(&mut scope, &who(9), "completion_attachments").await,
+		Err(Error::Forbidden)
+	));
+	assert_eq!(scope.calls, ["binding"], "the Task is never read");
+}
+#[rstest]
+#[tokio::test]
+async fn completion_attachments_for_another_agents_task_are_refused(mut scope: Scope) {
+	scope.task.owner = Some(aidash_domain::agent_subject("aidash://peer", "other", "1"));
+	assert!(matches!(
+		verify(&mut scope, &who(1), "completion_attachments").await,
+		Err(Error::Forbidden)
+	));
+}
+#[rstest]
+#[tokio::test]
+async fn completion_attachments_for_a_finished_task_are_refused(mut scope: Scope) {
+	scope.task.status = TaskStatus::Completed;
+	assert!(matches!(
+		verify(&mut scope, &who(1), "completion_attachments").await,
+		Err(Error::Conflict(_))
+	));
+}
