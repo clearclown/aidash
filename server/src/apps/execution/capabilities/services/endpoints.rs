@@ -285,12 +285,25 @@ pub(crate) async fn enqueue(
 		let thread = access.thread(area.thread_id).await?;
 		access.require(&thread, "task.create").await?;
 		let creator = access.identity.subject.clone();
+		// A follow-up without its own selection keeps the Area's Task Model, so
+		// a model-less Agent (such as the Configurator) can take a second item.
+		let task_model = match input.task_model {
+			Some(selection) => Some(selection),
+			None => {
+				crate::apps::execution::repositories::sessions::latest_task_model(
+					&mut access,
+					area.id,
+				)
+				.await?
+			}
+		};
 		let task = f
 			.store
 			.create_task_in(
 				&mut access.tx,
 				area.thread_id,
 				&NewTask {
+					task_model,
 					title: input.title,
 					description: input.description,
 					requirements: json!({}),
@@ -581,6 +594,7 @@ pub(crate) async fn start_in_thread(
 			version: input.agent_version,
 		},
 		&NewTask {
+			task_model: input.task_model,
 			title: input.title,
 			description: input.description,
 			requirements: json!({}),

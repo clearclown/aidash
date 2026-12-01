@@ -101,6 +101,10 @@ instances before applying it so their reservations settle under the old schema.
 Reversal recreates the empty receipt table and restores its database-only
 constraints, index, and forced Tenant policy. Reinhardt cannot express the
 row-level policy, so the migration uses SQL assets.
+Execution migrations 0170 and 0171 admit Setting Requests and track their enum state.
+`execution/0172_artifact_file_retention` lets a file-reference Artifact hold its
+exact File version. Its deletion trigger uses a SQL asset because Reinhardt
+cannot express triggers. Rollback requires releasing all Artifact holds first.
 
 `registry/0056_attachment_tools` (after `registry/0055_remove_structured_harness_contracts`) extends the existing PostgreSQL descriptor
 and Agent default validators for the built-in `attachment_copy` operation.
@@ -1189,3 +1193,15 @@ Deployments.
 `knowledge/0063_deletion_marks` (after `knowledge/0062_thread_index_fallback`) adds Built-in Memory deletion marks, the tombstone's removal cause and quote, recalled revision source references, and the local and Home-side queues for platform notices. Existing Units and reads retain their earlier behavior until a new deletion or read records the new fields.
 
 `knowledge/0064_memory_read_source_lifetime` drops the database-only foreign key from local Run reads to Unit identities. Read provenance can outlive a physically removed Unit. Rolling back requires every retained read to refer to an existing Unit.
+
+`registry/0084_setting_request_descriptor` admits the Tenant Configurator's `core.human@1` Setting Request descriptor under the Human Request descriptor rules. Its reversible SQL updates the PostgreSQL validation function, whose body has no typed Reinhardt operation.
+
+`registry/0085_configurator_tools` admits the `core.configurator@1` provider for the Tenant Configurator. Its PostgreSQL descriptor validation function requires raw DDL. Rollback refuses while a definition uses the provider.
+
+Issue #1154 adds three migrations. `registry/0084_optional_agent_model` lets an Agent defer its model choice to Task start and omits the corresponding foreign key row. `workspaces/0068_task_models` records the selected model version and reasoning effort as nullable JSONB on Tasks and Duties. `identity/0119_model_approval_scope` materializes each model approval on every live Node in its Tenant and records each revision in the approval history. When old Node decisions differ, enabled consent takes precedence and the source Node name breaks ties. Agent subjects in a restriction are translated to the target Node. Reversal retains the recorded consent history.
+
+`registry/0086_configurator_review_tool` extends the descriptor validator with the Configurator’s closure approval operation.
+
+`registry/0087_configurator_scratch_tool` admits the Configurator's Scratch Space settings operation. Reversal requires removing definitions that use it.
+
+Issue #1155 adds `identity/0120_oauth_client_provider` for the optional registered provider endpoints, resource and scopes on an OAuth Client. Existing clients continue to use discovery.

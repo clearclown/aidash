@@ -178,6 +178,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0065_duty_pending_events"),
 	("workspaces", "0066_deleted_duty_flow_ancestry"),
 	("workspaces", "0067_task_duty_start"),
+	("workspaces", "0068_task_models"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -198,6 +199,9 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0167_activation_stream_position"),
 	("execution", "0168_activation_stream_model_state"),
 	("execution", "0169_auxiliary_dispatch_deployment"),
+	("execution", "0170_setting_requests"),
+	("execution", "0171_setting_requests_state"),
+	("execution", "0172_artifact_file_retention"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -205,6 +209,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0114_policy_revision_backfill"),
 	("identity", "0115_suspension_resume_refusal"),
 	("identity", "0118_mcp_client_sign_in"),
+	("identity", "0119_model_approval_scope"),
+	("identity", "0120_oauth_client_provider"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
 	("knowledge", "0060_engine_job_error_detail"),
@@ -218,6 +224,11 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0081_thread_tools"),
 	("registry", "0082_thread_source_scope"),
 	("registry", "0083_keyless_openai_compatible"),
+	("registry", "0084_optional_agent_model"),
+	("registry", "0084_setting_request_descriptor"),
+	("registry", "0085_configurator_tools"),
+	("registry", "0086_configurator_review_tool"),
+	("registry", "0087_configurator_scratch_tool"),
 ];
 
 /// Exclude the content-store cutover to seed legacy data for its migration test.
@@ -267,6 +278,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0065_duty_pending_events"),
 	("workspaces", "0066_deleted_duty_flow_ancestry"),
 	("workspaces", "0067_task_duty_start"),
+	("workspaces", "0068_task_models"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -287,6 +299,9 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0167_activation_stream_position"),
 	("execution", "0168_activation_stream_model_state"),
 	("execution", "0169_auxiliary_dispatch_deployment"),
+	("execution", "0170_setting_requests"),
+	("execution", "0171_setting_requests_state"),
+	("execution", "0172_artifact_file_retention"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -294,6 +309,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0114_policy_revision_backfill"),
 	("identity", "0115_suspension_resume_refusal"),
 	("identity", "0118_mcp_client_sign_in"),
+	("identity", "0119_model_approval_scope"),
+	("identity", "0120_oauth_client_provider"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
 	("knowledge", "0060_engine_job_error_detail"),
@@ -337,6 +354,9 @@ async fn reverse_task_executions(
 		"0167_activation_stream_position",
 		"0168_activation_stream_model_state",
 		"0169_auxiliary_dispatch_deployment",
+		"0170_setting_requests",
+		"0171_setting_requests_state",
+		"0172_artifact_file_retention",
 	] {
 		renamed.push(source.get_migration("execution", name).await.unwrap());
 	}
@@ -413,10 +433,10 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0032_transaction_parts_state"]);
-	assert_eq!(head("registry"), ["0083_keyless_openai_compatible"]);
-	assert_eq!(head("execution"), ["0169_auxiliary_dispatch_deployment"]);
+	assert_eq!(head("registry"), ["0087_configurator_scratch_tool"]);
+	assert_eq!(head("execution"), ["0172_artifact_file_retention"]);
 	assert_eq!(head("knowledge"), ["0064_memory_read_source_lifetime"]);
-	assert_eq!(head("workspaces"), ["0067_task_duty_start"]);
+	assert_eq!(head("workspaces"), ["0068_task_models"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations
@@ -428,7 +448,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		140
+		141
 	);
 	let tables = migrations
 		.iter()
@@ -696,14 +716,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0170_policy_probe")
+		.get_migration("execution", "0173_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0169_auxiliary_dispatch_deployment".to_owned()
+			"0172_artifact_file_retention".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -790,6 +810,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0065_duty_pending_events"),
 			("workspaces", "0066_deleted_duty_flow_ancestry"),
 			("workspaces", "0067_task_duty_start"),
+			("workspaces", "0068_task_models"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -810,6 +831,9 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0167_activation_stream_position"),
 			("execution", "0168_activation_stream_model_state"),
 			("execution", "0169_auxiliary_dispatch_deployment"),
+			("execution", "0170_setting_requests"),
+			("execution", "0171_setting_requests_state"),
+			("execution", "0172_artifact_file_retention"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -817,6 +841,8 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
 			("identity", "0118_mcp_client_sign_in"),
+			("identity", "0119_model_approval_scope"),
+			("identity", "0120_oauth_client_provider"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
@@ -1015,12 +1041,12 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 	let generated = after
 		.iter()
 		.find(|migration| {
-			migration.app_label == "workspaces" && migration.name == "0068_content_probe"
+			migration.app_label == "workspaces" && migration.name == "0069_content_probe"
 		})
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("workspaces".to_owned(), "0067_task_duty_start".to_owned())]
+		vec![("workspaces".to_owned(), "0068_task_models".to_owned())]
 	);
 	assert_eq!(generated.operations.len(), 1);
 	let reinhardt::db::migrations::Operation::AlterColumn {
@@ -1325,7 +1351,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		140
+		141
 	);
 }
 
@@ -1592,6 +1618,8 @@ async fn budget_notice_delivery_preserves_sent_windows_on_upgrade_and_rollback(
 			backfill,
 			("identity", "0115_suspension_resume_refusal"),
 			("identity", "0118_mcp_client_sign_in"),
+			("identity", "0119_model_approval_scope"),
+			("identity", "0120_oauth_client_provider"),
 		])
 		.await;
 	fixture.tenant_root("notice-upgrade").await;
@@ -2579,6 +2607,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0065_duty_pending_events"),
 			("workspaces", "0066_deleted_duty_flow_ancestry"),
 			("workspaces", "0067_task_duty_start"),
+			("workspaces", "0068_task_models"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -2599,6 +2628,9 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0167_activation_stream_position"),
 			("execution", "0168_activation_stream_model_state"),
 			("execution", "0169_auxiliary_dispatch_deployment"),
+			("execution", "0170_setting_requests"),
+			("execution", "0171_setting_requests_state"),
+			("execution", "0172_artifact_file_retention"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -2606,6 +2638,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
 			("identity", "0118_mcp_client_sign_in"),
+			("identity", "0119_model_approval_scope"),
+			("identity", "0120_oauth_client_provider"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
@@ -2619,6 +2653,11 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("registry", "0081_thread_tools"),
 			("registry", "0082_thread_source_scope"),
 			("registry", "0083_keyless_openai_compatible"),
+			("registry", "0084_optional_agent_model"),
+			("registry", "0084_setting_request_descriptor"),
+			("registry", "0085_configurator_tools"),
+			("registry", "0086_configurator_review_tool"),
+			("registry", "0087_configurator_scratch_tool"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -5284,6 +5323,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0065_duty_pending_events"),
 	("workspaces", "0066_deleted_duty_flow_ancestry"),
 	("workspaces", "0067_task_duty_start"),
+	("workspaces", "0068_task_models"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("identity", "0110_threads"),
@@ -5293,6 +5333,8 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0114_policy_revision_backfill"),
 	("identity", "0115_suspension_resume_refusal"),
 	("identity", "0118_mcp_client_sign_in"),
+	("identity", "0119_model_approval_scope"),
+	("identity", "0120_oauth_client_provider"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
 	("knowledge", "0060_engine_job_error_detail"),
@@ -5321,6 +5363,9 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0167_activation_stream_position"),
 	("execution", "0168_activation_stream_model_state"),
 	("execution", "0169_auxiliary_dispatch_deployment"),
+	("execution", "0170_setting_requests"),
+	("execution", "0171_setting_requests_state"),
+	("execution", "0172_artifact_file_retention"),
 ];
 
 struct SourceLifetimeMigration {
@@ -5898,6 +5943,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0167_activation_stream_position"),
 			("execution", "0168_activation_stream_model_state"),
 			("execution", "0169_auxiliary_dispatch_deployment"),
+			("execution", "0170_setting_requests"),
+			("execution", "0171_setting_requests_state"),
+			("execution", "0172_artifact_file_retention"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -5905,6 +5953,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
 			("identity", "0118_mcp_client_sign_in"),
+			("identity", "0119_model_approval_scope"),
+			("identity", "0120_oauth_client_provider"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
@@ -5923,6 +5973,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0065_duty_pending_events"),
 			("workspaces", "0066_deleted_duty_flow_ancestry"),
 			("workspaces", "0067_task_duty_start"),
+			("workspaces", "0068_task_models"),
 		])
 		.await;
 	fixture.tenant_root("scratch-upgrade").await;
@@ -6019,6 +6070,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0167_activation_stream_position"),
 			("execution", "0168_activation_stream_model_state"),
 			("execution", "0169_auxiliary_dispatch_deployment"),
+			("execution", "0170_setting_requests"),
+			("execution", "0171_setting_requests_state"),
+			("execution", "0172_artifact_file_retention"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6026,6 +6080,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
 			("identity", "0118_mcp_client_sign_in"),
+			("identity", "0119_model_approval_scope"),
+			("identity", "0120_oauth_client_provider"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
@@ -6044,6 +6100,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0065_duty_pending_events"),
 			("workspaces", "0066_deleted_duty_flow_ancestry"),
 			("workspaces", "0067_task_duty_start"),
+			("workspaces", "0068_task_models"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -6148,6 +6205,9 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0167_activation_stream_position"),
 			("execution", "0168_activation_stream_model_state"),
 			("execution", "0169_auxiliary_dispatch_deployment"),
+			("execution", "0170_setting_requests"),
+			("execution", "0171_setting_requests_state"),
+			("execution", "0172_artifact_file_retention"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6155,6 +6215,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
 			("identity", "0118_mcp_client_sign_in"),
+			("identity", "0119_model_approval_scope"),
+			("identity", "0120_oauth_client_provider"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
@@ -6173,6 +6235,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0065_duty_pending_events"),
 			("workspaces", "0066_deleted_duty_flow_ancestry"),
 			("workspaces", "0067_task_duty_start"),
+			("workspaces", "0068_task_models"),
 		])
 		.await;
 	fixture.tenant_root("scratch-workspace-upgrade").await;
@@ -6703,6 +6766,9 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0167_activation_stream_position"),
 			("execution", "0168_activation_stream_model_state"),
 			("execution", "0169_auxiliary_dispatch_deployment"),
+			("execution", "0170_setting_requests"),
+			("execution", "0171_setting_requests_state"),
+			("execution", "0172_artifact_file_retention"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -6833,6 +6899,9 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0167_activation_stream_position"),
 			("execution", "0168_activation_stream_model_state"),
 			("execution", "0169_auxiliary_dispatch_deployment"),
+			("execution", "0170_setting_requests"),
+			("execution", "0171_setting_requests_state"),
+			("execution", "0172_artifact_file_retention"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -7080,6 +7149,8 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
 			("identity", "0118_mcp_client_sign_in"),
+			("identity", "0119_model_approval_scope"),
+			("identity", "0120_oauth_client_provider"),
 			("execution", "0150_task_executions"),
 			("execution", "0151_task_executions_state"),
 			("execution", "0152_stint_leases"),
@@ -7098,6 +7169,9 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0167_activation_stream_position"),
 			("execution", "0168_activation_stream_model_state"),
 			("execution", "0169_auxiliary_dispatch_deployment"),
+			("execution", "0170_setting_requests"),
+			("execution", "0171_setting_requests_state"),
+			("execution", "0172_artifact_file_retention"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -7282,6 +7356,8 @@ async fn default_member_policy_upgrade_preserves_authorization_history(
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
 			("identity", "0118_mcp_client_sign_in"),
+			("identity", "0119_model_approval_scope"),
+			("identity", "0120_oauth_client_provider"),
 		])
 		.await;
 
@@ -7655,6 +7731,9 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0167_activation_stream_position"),
 			("execution", "0168_activation_stream_model_state"),
 			("execution", "0169_auxiliary_dispatch_deployment"),
+			("execution", "0170_setting_requests"),
+			("execution", "0171_setting_requests_state"),
+			("execution", "0172_artifact_file_retention"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -7781,4 +7860,64 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 		!pending,
 		"upgraded reports start with no late settlement pending"
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn task_model_approval_migration_widens_only_within_the_tenant(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[
+			("identity", "0119_model_approval_scope"),
+			("identity", "0120_oauth_client_provider"),
+		])
+		.await;
+	for tenant in ["acme", "other"] {
+		fixture.tenant_root(tenant).await;
+	}
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO authorization_bundles (tenant, revision, document) VALUES ('acme', 1, $1)",
+	)
+	.bind(json!({"tenant":"acme","subjects":{},"policies":[]}))
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let home = aidash_domain::nodes::NodeName::derived("acme");
+	let second = aidash_domain::nodes::NodeName::derived("second").to_string();
+	sqlx::query("INSERT INTO node_names (name,tenant,created_at) VALUES ($1,'acme',now())")
+		.bind(&second)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO nodes (name,tenant,label,is_default,created_at,created_by_kind) VALUES ($1,'acme','Second',false,now(),'deployment_administrator')").bind(&second).execute(&mut *tx).await.unwrap();
+	let model = json!({"id":"task-model-test","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"Fixture"},"config":{"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":32768,"max_output_tokens":4096,"modalities":["text"],"cost":{}}});
+	sqlx::query("INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme','task-model-test','1.0.0','model',$1)").bind(model).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO authorization_catalog (tenant,node,entry_id,entry_version,enabled,revision,scope) VALUES ('acme',$1,'task-model-test','1.0.0',true,1,'node')").bind(home.as_str()).execute(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+	fixture.migrate().await;
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let rows:Vec<(String,String,String,bool,i64)>=sqlx::query_as("SELECT tenant,node,scope,enabled,revision FROM authorization_catalog WHERE entry_id='task-model-test' ORDER BY revision").fetch_all(&mut *tx).await.unwrap();
+	assert_eq!(
+		rows,
+		vec![
+			("acme".into(), second, "deployment".into(), true, 1),
+			(
+				"acme".into(),
+				home.to_string(),
+				"deployment".into(),
+				true,
+				2
+			)
+		]
+	);
+	let changed:i64=sqlx::query_scalar("SELECT count(*) FROM authorization_catalog_history WHERE entry_id='task-model-test' AND actor='migration:identity/0119_model_approval_scope'").fetch_one(&mut *tx).await.unwrap();
+	assert_eq!(changed, 2);
 }

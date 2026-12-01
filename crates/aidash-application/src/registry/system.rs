@@ -12,6 +12,7 @@ use aidash_domain::{
 	tool::providers::core_descriptor,
 };
 use serde_json::json;
+pub mod configurator;
 
 /// The Decider that judges pending Tool calls in the Auto Approval Mode (ADR 0077).
 pub const APPROVAL_DECIDER_ID: &str = "aidash.approval-decider";
@@ -24,11 +25,12 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		.chain(DEFAULT_TOOLS)
 		.chain(EXPOSURE_TOOLS)
 		.copied()
-		.chain([SKILL_ASSET_READ, TASK_ASSIGN])
+		.chain([SKILL_ASSET_READ, TASK_ASSIGN, "setting_request"])
 		.chain(SUBNODE_TOOLS.iter().copied())
 		.chain(JOURNAL_TOOLS.iter().copied())
 		.chain(NODE_TOOLS.iter().copied())
 		.chain(NOTIFY_TOOLS.iter().copied())
+		.chain(aidash_domain::tool::configurator::TOOLS.iter().copied())
 		// The Workspace tools the Thread tools replace (#1008): saved Agent
 		// versions pin them, so they stay declared with their original bytes.
 		.chain(aidash_domain::tool::thread_tools::WORKSPACE_TOOLS)
@@ -247,11 +249,49 @@ pub fn legacy_journal_entries(validation: &DefinitionValidation, node: &str) -> 
 	Ok(old)
 }
 
+/// The tool schemas an Agent could pin before Task Models were introduced.
+pub fn legacy_task_model_entries(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<Vec<Entry>> {
+	let mut legacy = Vec::new();
+	for mut entry in entries(validation, node)? {
+		let version = match entry.id.as_str() {
+			"aidash.subnode_task" => "1.1.0",
+			"aidash.task_create"
+			| "aidash.task_delegate"
+			| "aidash.duty_create"
+			| "aidash.duty_update" => "1.0.0",
+			_ => continue,
+		};
+		if entry.id == "aidash.task_create" {
+			entry.description.insert("en".into(),"Decompose a goal or task. Create a subtask in this workspace; returns its ID. Delegate it next. A subtask nobody is given is abandoned when this Run finishes.".into());
+		}
+		if let Some(props) = entry.schema["properties"].as_object_mut() {
+			for key in ["model", "reasoning_effort", "task_model", "assignee"] {
+				props.remove(key);
+			}
+		}
+		if let Some(defs) = entry
+			.schema
+			.get_mut("$defs")
+			.and_then(|v| v.as_object_mut())
+		{
+			defs.remove("TaskModel");
+			defs.remove("ReasoningEffort");
+		}
+		entry.version = version.into();
+		legacy.push(entry);
+	}
+	Ok(legacy)
+}
+
 /// Every definition the Node declares to every Tenant's Registry: the built-in
 /// tools and the approval Decider. Unlike a tool, the Decider needs a Tenant's
 /// Catalog Approval before anything may use it.
 pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
 	let mut declared = entries(validation, node)?;
+	declared.extend(configurator::definitions(node)?);
 	declared.push(approval_decider()?);
 	declared.push(aidash_domain::registry::bindings::source_defaults::workspace_observation()?);
 	declared.extend(aidash_domain::registry::bindings::memory_defaults::definitions()?);
@@ -267,6 +307,7 @@ pub fn pinned_declarations(
 		.into_iter()
 		.chain(legacy_workspace_entries(validation, node)?)
 		.chain(legacy_journal_entries(validation, node)?)
+		.chain(legacy_task_model_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?))
 }
 
@@ -362,9 +403,11 @@ pub async fn seed(
 		.into_iter()
 		.chain(legacy_workspace_entries(validation, node)?)
 		.chain(legacy_journal_entries(validation, node)?)
+		.chain(legacy_task_model_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(offered)
 		.chain(deciders)
+		.chain(configurator::definitions(node)?)
 		.chain(aidash_domain::registry::bindings::memory_defaults::definitions()?)
 		.chain([aidash_domain::registry::bindings::source_defaults::workspace_observation()?])
 		.collect();
@@ -416,6 +459,16 @@ fn dependencies_first(entries: Vec<Entry>, node: &str) -> Vec<Entry> {
 }
 
 pub fn is_builtin(entry: &Entry) -> bool {
+	if entry.version == configurator::VERSION
+		&& matches!(entry.id.as_str(), configurator::ID | configurator::GUIDE)
+	{
+		let node = entry
+			.config
+			.pointer("/bindings/0/target/registry_deployment")
+			.and_then(|v| v.as_str())
+			.unwrap_or("");
+		return configurator::definitions(node).is_ok_and(|canonical| canonical.contains(entry));
+	}
 	if aidash_domain::registry::bindings::memory_defaults::definitions()
 		.is_ok_and(|entries| entries.contains(entry))
 	{
@@ -436,6 +489,13 @@ pub fn is_builtin(entry: &Entry) -> bool {
 
 pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool {
 	use aidash_domain::registry::bindings::memory_defaults;
+	if reference.version == configurator::VERSION
+		&& matches!(
+			reference.id.as_str(),
+			configurator::ID | configurator::GUIDE
+		) {
+		return true;
+	}
 	if reference.version == memory_defaults::VERSION
 		&& [
 			memory_defaults::MEMORY_ID,
@@ -447,6 +507,7 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 		return true;
 	}
 	(reference.version == "1.0.0"
+		|| (reference.version == "1.2.0" && reference.id == "aidash.subnode_task")
 		|| (matches!(
 			reference.id.as_str(),
 			"aidash.workspace_read"
@@ -454,6 +515,10 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 				| "aidash.workspace_message"
 				| "aidash.memory_mutate"
 				| "aidash.subnode_task"
+				| "aidash.task_create"
+				| "aidash.task_delegate"
+				| "aidash.duty_create"
+				| "aidash.duty_update"
 				| "aidash.task_assign"
 				| "aidash.workspace_wait"
 		) && reference.version == "1.1.0")

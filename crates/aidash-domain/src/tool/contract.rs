@@ -8,6 +8,51 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Explain the live Execution Pod layout in model-facing specs without
+/// changing the declarations already pinned in Binding snapshots.
+pub fn describe_scratch_paths(
+	reference: &crate::registry::bindings::QualifiedRef,
+	spec: &mut crate::provider::ToolSpec,
+) {
+	let guidance = match (reference.id.as_str(), reference.version.as_str()) {
+		("aidash.shell" | "aidash.code_interpreter", "1.0.0") => {
+			if let Some(timeout) = spec
+				.parameters
+				.pointer_mut("/properties/timeout_seconds/description")
+			{
+				*timeout = if reference.id == "aidash.code_interpreter" {
+					"Time limit in seconds after the cell starts. On timeout the cell stops and the session resets."
+				} else {
+					"Time limit in seconds after the command starts. On timeout the command stops."
+				}
+				.into();
+			}
+			"In an Execution Pod, the initial working directory is /scratch. /work is another mount of the same Scratch Space. Use file_save to register selected files in the Working Area."
+		}
+		("aidash.file_save", "1.0.0") => {
+			"Give paths relative to the Scratch Space root. For example, save /work/out.png or /scratch/out.png with paths=[\"out.png\"]. The files result gives each newly saved file's path, file_id and digest. To view an image, call file_read with that file_id, expected_digest set to the digest, and representation=model_input. For an already saved file, get its file_id and digest from file_search with scope=working and mode=path."
+		}
+		("aidash.file_read", "1.0.1") => {
+			"For Scratch Space text, give a path relative to /scratch (also mounted at /work)."
+		}
+		("aidash.file_search", "1.0.1") => {
+			"With scope=scratch, use paths relative to /scratch (also mounted at /work)."
+		}
+		("aidash.file_copy", "1.0.0") => {
+			"A destination is relative to /scratch (also mounted at /work)."
+		}
+		("aidash.apply_patch", "1.0.0") => {
+			"In an Execution Pod, patch paths are relative to /scratch (also mounted at /work)."
+		}
+		("aidash.artifact_publish", "1.0.0") => {
+			"For kind=file_reference, save the file with file_save, then give the Working Area relative path as content. The artifact points to the exact saved version."
+		}
+		_ => return,
+	};
+	spec.description.push(' ');
+	spec.description.push_str(guidance);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum ToolEffect {
 	/// Addressed user resources remain unchanged; audit receipts are allowed.
@@ -519,7 +564,8 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		// person of its own Tenant (ADR 0134), which a remote Run cannot be, and Node tools
 		// and node events act as that person too (#1012, #1013).
 		"mcp_stdio" | "duty_create" | "duty_update" | "duty_delete" | "duty_list"
-		| "duty_notify" | "node_create" | "node_delete" => ToolReach::Never,
+		| "duty_notify" | "node_create" | "node_delete" | "setting_request" => ToolReach::Never,
+		op if super::configurator::TOOLS.contains(&op) => ToolReach::Never,
 		_ => return None,
 	})
 }
@@ -632,7 +678,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			));
 			behavior.effect = ToolEffect::ReadOnly;
 		}
-		"human_request" | "connection_request" => {
+		"human_request" | "connection_request" | "setting_request" => {
 			auth.requirements
 				.push(resource("human.request", "run", Run));
 			behavior.continuation = Continuation::Human;
@@ -773,6 +819,15 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		// approval. Creating a Node copies the Tenant's Catalog Approvals and
 		// their Agent subjects into the policy, and deleting one fences its
 		// admissions, so both are Authority Changes the Run must not block.
+		"aidash_api_catalog" | "tenant_overview" => {
+			behavior.effect = ToolEffect::ReadOnly;
+			behavior.authority_change = true;
+		}
+		op if super::configurator::TOOLS.contains(&op) => {
+			behavior.effect = ToolEffect::Unsafe;
+			behavior.tool_call_approval = true;
+			behavior.authority_change = true;
+		}
 		"node_create" | "node_delete" => {
 			behavior.effect = ToolEffect::Unsafe;
 			behavior.tool_call_approval = true;
@@ -828,6 +883,7 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"subnode_message",
 	"human_request",
 	"connection_request",
+	"setting_request",
 	"outbound_get",
 	"shell",
 	"shell_poll",
@@ -856,6 +912,34 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"duty_notify",
 	"node_create",
 	"node_delete",
+	"aidash_api",
+	"aidash_api_catalog",
+	"tenant_overview",
+	"scratch_space_configure",
+	"node_update",
+	"member_invite",
+	"member_set_groups",
+	"registry_create",
+	"catalog_approve",
+	"catalog_review_approve",
+	"provider_binding_set",
+	"budget_set",
+	"approval_mode_set",
+	"approval_rule_set",
+	"tenant_instructions_set",
+	"data_protection_set",
+	"tenant_secret_set",
+	"stint_start",
+	"marketplace_install",
+	"mcp_server_add",
+	"tool_add",
+	"agent_plugin_add",
+	"skill_add",
+	"reference_upload",
+	"duty_template_install",
+	"agent_create",
+	"generation_policy_set",
+	"node_registration",
 ];
 
 #[cfg(test)]
@@ -1067,16 +1151,22 @@ mod tests {
 		);
 		assert_eq!(
 			by_reach(ToolReach::Never),
-			sorted(vec![
-				"mcp_stdio",
-				"duty_create",
-				"duty_update",
-				"duty_delete",
-				"duty_list",
-				"duty_notify",
-				"node_create",
-				"node_delete"
-			])
+			sorted(
+				vec![
+					"mcp_stdio",
+					"duty_create",
+					"duty_update",
+					"duty_delete",
+					"duty_list",
+					"duty_notify",
+					"node_create",
+					"setting_request",
+					"node_delete"
+				]
+				.into_iter()
+				.chain(crate::tool::configurator::TOOLS.iter().copied())
+				.collect()
+			)
 		);
 		// A pinned Workspace tool reaches what its Thread tool does (#1008).
 		for (current, former) in crate::tool::thread_tools::RENAMED {
@@ -1500,6 +1590,7 @@ mod tests {
 		let digest = crate::registry::rules::digest(&legacy);
 		for config in [
 			ToolConfig::Http {
+				oauth_connection: None,
 				endpoint: "https://example.invalid".into(),
 				replay: "read_only".into(),
 				secret: None,
@@ -1551,6 +1642,7 @@ mod tests {
 		] {
 			for config in [
 				ToolConfig::Http {
+					oauth_connection: None,
 					endpoint: "https://example.invalid".into(),
 					replay: replay.into(),
 					secret: None,

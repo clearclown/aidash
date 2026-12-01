@@ -77,6 +77,7 @@ pub(crate) async fn deliver(
 			thread,
 			&agent,
 			&NewTask {
+				task_model: task.task_model,
 				title: task.title,
 				description: if message.message.content.trim().is_empty() {
 					"Review the attachments in the latest Thread message.".into()

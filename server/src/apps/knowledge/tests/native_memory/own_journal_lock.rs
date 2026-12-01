@@ -31,6 +31,7 @@ async fn journal_run(store: &crate::store::Store, thread: Uuid, state: RunState)
 				requirements: json!({}),
 				dependencies: vec![],
 				parent_id: None,
+				task_model: None,
 			},
 			"deployment_administrator",
 			None,

@@ -54,6 +54,52 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		&["String"],
 	)?;
 	{
+		use super::{oidc, tenant_administration as a};
+		use views::tenant_administration as v;
+		contracts.path(document, v::registrations, &["String"])?;
+		contracts.query::<_, oidc::AdminMappingPage>(document, v::registrations)?;
+		contracts.response::<_, Vec<a::TenantRegistration>>(
+			document,
+			v::registrations,
+			200,
+			"application/json",
+		)?;
+		contracts.path(document, v::approve, &["String", "Uuid"])?;
+		contracts.request::<_, a::TenantApproval>(document, v::approve)?;
+		contracts.response::<_, oidc::ApprovedMapping>(
+			document,
+			v::approve,
+			200,
+			"application/json",
+		)?;
+		contracts.path(document, v::reject, &["String", "Uuid"])?;
+		contracts.response::<_, oidc::Registration>(
+			document,
+			v::reject,
+			200,
+			"application/json",
+		)?;
+		contracts.path(document, v::mappings, &["String"])?;
+		contracts.query::<_, oidc::AdminMappingPage>(document, v::mappings)?;
+		contracts.response::<_, Vec<a::TenantMapping>>(
+			document,
+			v::mappings,
+			200,
+			"application/json",
+		)?;
+		contracts.path(document, v::disable_mapping, &["String", "Uuid"])?;
+		contracts.request::<_, oidc::MappingRevision>(document, v::disable_mapping)?;
+		contracts.empty(document, v::disable_mapping, 204)?;
+		contracts.path(document, v::update_memberships, &["String", "String"])?;
+		contracts.request::<_, a::MembershipUpdate>(document, v::update_memberships)?;
+		contracts.response::<_, a::Membership>(
+			document,
+			v::update_memberships,
+			200,
+			"application/json",
+		)?;
+	}
+	{
 		use super::tenant_administration::CredentialMaximum;
 		use views::tenant_administration::{credential_maximum, set_credential_maximum};
 		contracts.response::<_, CredentialMaximum>(
@@ -197,12 +243,12 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		contracts.path(document, view::stop_flow, &["String", "Uuid"])?;
 	}
 	{
-		use super::data_protection::{Impact, Settings};
+		use super::data_protection::{Impact, Settings, Update};
 		use aidash_domain::data_protection::DataProtection;
 		use views::data_protection as view;
 		contracts.response::<_, Settings>(document, view::get_policy, 200, "application/json")?;
 		contracts.path(document, view::get_policy, &["String"])?;
-		contracts.request::<_, DataProtection>(document, view::update_policy)?;
+		contracts.request::<_, Update>(document, view::update_policy)?;
 		contracts.response::<_, Settings>(
 			document,
 			view::update_policy,
@@ -210,6 +256,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 			"application/json",
 		)?;
 		contracts.path(document, view::update_policy, &["String"])?;
+		contracts.query::<_, DataProtection>(document, view::impact_preview)?;
+		contracts.response::<_, Impact>(document, view::impact_preview, 200, "application/json")?;
+		contracts.path(document, view::impact_preview, &["String"])?;
 		contracts.request::<_, DataProtection>(document, view::impact)?;
 		contracts.response::<_, Impact>(document, view::impact, 200, "application/json")?;
 		contracts.path(document, view::impact, &["String"])?;
@@ -1123,6 +1172,27 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	)?;
 	contracts.request::<_, PeerMappingInput>(document, views::peer_mappings::set)?;
 	contracts.path(document, views::peer_mappings::set, &["String"])?;
+	contracts.response::<_, Vec<aidash_domain::federation::execution::TaskModelOption>>(
+		document,
+		views::remote_grants::task_models,
+		200,
+		"application/json",
+	)?;
+	contracts.request::<_, aidash_domain::federation::execution::TaskModelOptionsInput>(
+		document,
+		views::remote_grants::task_models,
+	)?;
+	contracts.path(document, views::remote_grants::task_models, &["Uuid"])?;
+	contracts.response::<_, Vec<aidash_domain::federation::execution::TaskModelOption>>(
+		document,
+		views::peer_mappings::discover_task_models,
+		200,
+		"application/json",
+	)?;
+	contracts.request::<_, aidash_domain::registry::EntityRef>(
+		document,
+		views::peer_mappings::discover_task_models,
+	)?;
 	contracts.response::<_, aidash_domain::federation::execution::AgentMemoryRequirements>(
 		document,
 		views::remote_grants::agent_inspection,

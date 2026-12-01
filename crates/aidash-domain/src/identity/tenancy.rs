@@ -345,6 +345,7 @@ fn group_policy(id: &str, group: &str, actions: BTreeSet<String>) -> Policy {
 pub fn initial_policy(tenant: &str, creator: bool) -> Result<PolicyBundle> {
 	identifier(tenant)?;
 	let bundle = PolicyBundle {
+		evaluation_chain: None,
 		tenant: tenant.into(),
 		subjects: if creator {
 			[(

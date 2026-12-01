@@ -138,6 +138,7 @@ pub struct Store {
 	/// What a running server binds so that a caller holding only this Store
 	/// reaches the other Nodes of its Deployment (#751). Empty in a process
 	/// that never built a `Federation`. Shared by every clone of this Store.
+	pub(crate) http_services: std::sync::Weak<reinhardt::SingletonScope>,
 	pub(crate) in_process: std::sync::Arc<std::sync::OnceLock<crate::federation::InProcess>>,
 	pub(crate) grant_peer_cache:
 		std::sync::Arc<aidash_application::authorization::source::grants::GrantPeerCache>,
@@ -587,6 +588,7 @@ impl Store {
 			provider_key_material_reader: None,
 			capability_issuer: None,
 			capabilities: crate::capabilities::Runtime::from_env()?,
+			http_services: Default::default(),
 			in_process: Default::default(),
 			grant_peer_cache: Default::default(),
 			silent_nodes: Default::default(),
@@ -737,6 +739,7 @@ impl Store {
 			provider_key_material_reader: self.provider_key_material_reader.clone(),
 			capability_issuer: self.capability_issuer.clone(),
 			capabilities: self.capabilities.clone(),
+			http_services: self.http_services.clone(),
 			in_process: self.in_process.clone(),
 			grant_peer_cache: self.grant_peer_cache.clone(),
 			silent_nodes: self.silent_nodes.clone(),
@@ -803,6 +806,7 @@ impl Store {
 			provider_key_material_reader: self.provider_key_material_reader.clone(),
 			capability_issuer: self.capability_issuer.clone(),
 			capabilities: self.capabilities.clone(),
+			http_services: self.http_services.clone(),
 			in_process: self.in_process.clone(),
 			grant_peer_cache: self.grant_peer_cache.clone(),
 			silent_nodes: self.silent_nodes.clone(),
@@ -1301,6 +1305,7 @@ impl Store {
 						reinhardt::query::Alias::new("creation_key"),
 						reinhardt::query::Alias::new("duty_id"),
 						reinhardt::query::Alias::new("started_by_duty"),
+						reinhardt::query::Alias::new("task_model"),
 						reinhardt::query::Alias::new("tenant"),
 					])
 					.from_subquery(
@@ -1343,6 +1348,13 @@ impl Store {
 							))
 							.expr(Expr::value(duty_id))
 							.expr(Expr::value(started_by_duty))
+							.expr(Expr::value(
+								input
+									.task_model
+									.as_ref()
+									.map(serde_json::to_value)
+									.transpose()?,
+							))
 							.expr(crate::database::scope::tenant_of(
 								"threads",
 								"id",
@@ -1393,6 +1405,7 @@ impl Store {
 					|| t.requirements != input.requirements
 					|| t.dependencies != input.dependencies
 					|| t.parent_id != input.parent_id
+					|| t.task_model != input.task_model
 					|| t.started_by_duty != started_by_duty
 					|| t.created_by != creator
 				{
@@ -1470,16 +1483,18 @@ impl Store {
 			let snapshot = if let Some(snapshot) = admitted {
 				snapshot.clone()
 			} else {
-				crate::apps::registry::repositories::bindings::snapshot(
+				crate::apps::registry::repositories::bindings::snapshot_mode(
 					tx,
 					self.deployment.as_str(),
 					agent,
 					false,
+					true,
 					self.provider_credentials.is_some(),
+					claimed.task_model.as_ref(),
 				)
 				.await?
 			};
-			snapshot.validate()?;
+			aidash_domain::registry::AgentConfig::from_snapshot(&snapshot)?.required_model()?;
 			self.require_run_projection(&snapshot)?;
 			let tenant: String = crate::database::native::query_scalar(
 				&Query::select()
@@ -2352,6 +2367,40 @@ impl Store {
 		publication: Publication,
 	) -> Result<Artifact> {
 		input.validate()?;
+		if input.kind == "file_reference" {
+			return Err(Error::Invalid("Publish file_reference with artifact_publish in the Run that saved the Working Area file. Use thread_message with files to deliver it to a remote Thread.".into()));
+		}
+		self.write_artifact_in(tx, task_id, owner, key, input, publication)
+			.await
+	}
+
+	pub(crate) async fn artifact_by_key(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		key: &str,
+	) -> Result<Option<Artifact>> {
+		aidash_server::database::query_as(
+			&Query::select()
+				.expr(Expr::col(ColumnRef::Asterisk))
+				.from(Alias::new("artifacts"))
+				.and_where(Expr::col("idempotency_key").eq(Expr::value(key)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **tx)
+		.await
+	}
+
+	/// The caller has validated the input and resolved any private File version
+	/// inside this transaction.
+	pub(crate) async fn write_artifact_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		task_id: Uuid,
+		owner: &str,
+		key: &str,
+		input: &ArtifactInput,
+		publication: Publication,
+	) -> Result<Artifact> {
 		let thread: Uuid = crate::database::native::query_scalar(
 			&Query::select()
 				.column(Alias::new("thread_id"))
@@ -2469,21 +2518,10 @@ impl Store {
 				a
 			}
 			None => {
-				let a: Artifact = {
-					let query_bind_1 = key;
-					aidash_server::database::query_as(
-						&Query::select()
-							.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
-							.from(Alias::new("artifacts"))
-							.and_where(SimpleExpr::CustomWithExpr(
-								"(idempotency_key = ?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							))
-							.to_string(PostgresQueryBuilder),
-					)
-					.fetch_one(&mut **tx)
+				let a = self
+					.artifact_by_key(tx, key)
 					.await?
-				};
+					.ok_or_else(|| Error::NotFound("artifact unavailable".into()))?;
 				if a.task_id != task_id
 					|| a.kind != input.kind
 					|| a.name != input.name
@@ -4174,7 +4212,16 @@ impl Store {
 		prompt: &str,
 		key: &str,
 	) -> Result<HumanRequest> {
-		human_interaction::validate_request(kind, prompt)?;
+		if kind == aidash_domain::setting_requests::KIND {
+			if !aidash_domain::setting_requests::is_tenant_configurator(&run.agent_id)
+				|| !run.is_local(self.deployment.as_str())
+			{
+				return Err(Error::Forbidden);
+			}
+			serde_json::from_str::<aidash_domain::setting_requests::Form>(prompt)?.validate()?;
+		} else {
+			human_interaction::validate_request(kind, prompt)?;
+		}
 		let (request, created) =
 			HumanRequestRecord::admit(tx, run.thread_id, run.id, kind, prompt, key).await?;
 		human_interaction::validate_replay(&request, run, kind, prompt)?;
@@ -4308,6 +4355,15 @@ impl Store {
 		let old = HumanRequestRecord::read_in(tx, id, true)
 			.await?
 			.ok_or_else(|| Error::NotFound("human request".into()))?;
+		if old.kind == aidash_domain::setting_requests::KIND
+			&& !(actor == "system"
+				&& response
+					== aidash_application::capabilities::approvals::answer_deadline_response())
+		{
+			return Err(Error::Invalid(
+				"Answer this form through the Setting Request endpoint.".into(),
+			));
+		}
 		let run = RunRecord::read_in(tx, old.run_id, None)
 			.await?
 			.ok_or_else(|| Error::NotFound("run".into()))?;
@@ -4316,17 +4372,17 @@ impl Store {
 		else {
 			return Ok(old);
 		};
-		let request = HumanRequestRecord::answer_locked(tx, id, response, &actor).await?;
-		event_records::append_run(
+		HumanRequestRecord::record_answer(
 			tx,
-			run.id,
-			(run.is_local(self.deployment.as_str())).then_some(run.thread_id),
-			"human.answered",
-			json!(request),
+			id,
+			response,
+			&actor,
+			run.is_local(self.deployment.as_str())
+				.then_some(run.thread_id),
 		)
-		.await?;
-		Ok(request)
+		.await
 	}
+
 	#[allow(clippy::too_many_arguments)] // The tenancy scope joins existing parameters.
 	pub async fn invocation_start(
 		&self,

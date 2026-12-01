@@ -99,6 +99,7 @@ impl<'a> Executor<'a> {
 				Err(Error::AuthorityRefused(refusal))
 			}
 			// A swallowed denial could leave a note behind; never read it here.
+			Err(Error::TaskModel(reason)) => Ok(json!({"error": reason})),
 			Err(Error::NotFound(message)) => {
 				tracing::info!(run_id = %run.id, tool = tool.name, %message, "tool call found nothing");
 				Ok(json!({"error":format!(
@@ -149,6 +150,14 @@ impl<'a> Executor<'a> {
 			) => {
 				tracing::info!(run_id = %run.id, tool = tool.name, %message, "tool call refused");
 				return Ok(Err(message));
+			}
+			// Arguments that do not deserialize are the model's to fix, not a
+			// reason to fail the Run (#1155 live check: a path given as a file id).
+			Err(Error::Json(error)) => {
+				tracing::info!(run_id = %run.id, tool = tool.name, %error, "tool input unreadable");
+				return Ok(Err(format!(
+					"The tool input could not be read: {error}. Correct the arguments to match the tool's schema and call it again."
+				)));
 			}
 			Err(Error::AuthorityRefused(refusal)) => *refusal,
 			Err(Error::Forbidden | Error::Unauthorized) => match note {
@@ -890,7 +899,7 @@ impl<'a> Executor<'a> {
 				&entry,
 			)?),
 		};
-		let model_cfg: ModelConfig = ModelConfig::from_stored(entry.config)?;
+		let model_cfg = run_model_config(run, entry.config)?;
 		let summary_window = model_cfg.context_window;
 		let max_tokens = max_tokens
 			.min(summary.max_tokens)
@@ -926,7 +935,9 @@ impl<'a> Executor<'a> {
 			summary_model.max_output_tokens = Some(request.max_output_tokens);
 			request
 		} else {
-			summary_model.reasoning_effort = Some(aidash_domain::model::ReasoningEffort::None);
+			summary_model.reasoning_effort = Some(
+				task_reasoning_effort(run).unwrap_or(aidash_domain::model::ReasoningEffort::None),
+			);
 			summary_model.max_output_tokens = Some(max_tokens);
 			loop {
 				if let Some(last) = plan.absorbed.last() {
@@ -1601,7 +1612,7 @@ impl<'a> Executor<'a> {
 					.environment
 					.catalog().get_for_run(&*run, &agent.model.id, &agent.model.version)
 					.await?;
-				let model_cfg: ModelConfig = ModelConfig::from_stored(model_entry.config)?;
+				let model_cfg = run_model_config(run,model_entry.config)?;
 				// Registration enforces the same pairing; never drop an opt-in
 				// silently or send breakpoints to another route (ADR 0019).
 				model_cfg.require_prompt_cache(agent.prompt_cache)?;
@@ -1752,6 +1763,7 @@ impl<'a> Executor<'a> {
 					}
 				}
 				// Appended after the composed text so the slot ranges above stay valid.
+				append_thread_language(&mut instructions, &task.description);
 				if let Some(pinned) = &run.context.plugin_tools {
 					let resources: std::collections::BTreeSet<_> = pinned
 						.findings
@@ -3476,29 +3488,9 @@ connection: None,
 				} else if let Some(output) = prepared_result {
 					output
 				} else {
-					// Authority Changes enter without the Run's policy locks. A Scratch
-					// Space file call keeps them through Binding admission and releases
-					// them at the tool's Runner boundary.
-					let runner_file = pod_file_call(run, &contract.identity, &call.arguments);
-					if let Some(guard) = guard {
-						if contract.behavior.authority_change {
-							guard.suspend().await?;
-						}
-						if contract.behavior.authority_change || runner_file {
-							visibility.suspend().await?;
-						}
-					}
-					let (invoked, note) = refusal_note::scoped(tool.invoke(run, call.arguments.clone(), &key)).await;
-					if (contract.behavior.authority_change || runner_file) && let Some(guard) = guard {
-						// The file tool reacquired authority to settle. Release it before
-						// the visibility gate so a waiting Authority Change can proceed.
-						if runner_file {
-							guard.suspend().await?;
-						}
-						let resumed = visibility.resume().await;
-						guard.resume().await?;
-						resumed?;
-					}
+					let (invoked, note) = invoke_sequential(
+						tool.as_ref(), run, call, &key, &contract, guard, visibility,
+					).await?;
 					match invoked {
                         Ok(output) => {
                             if contract.behavior.tenant_tool_call() {
@@ -3514,7 +3506,7 @@ connection: None,
 				if matches!(selection, Some(aidash_domain::media::ModelMedia::WorkingImage(_))) {
 					let entry = self.environment.catalog()
 						.get_for_run(&*run, &agent.model.id, &agent.model.version).await?;
-					let model: ModelConfig = ModelConfig::from_stored(entry.config)?;
+					let model = run_model_config(run,entry.config)?;
 					if !selection.as_ref().expect("image selection").supported_by(&model.modalities) {
 						selection = None;
 					}
@@ -3554,7 +3546,7 @@ connection: None,
 					// References. A withdrawn Source still stops the Run.
 					let headroom = self.environment.run_request_headroom(run).await?;
 					let model_entry = self.environment.catalog().get_for_run(&*run, &agent.model.id, &agent.model.version).await?;
-					let model: ModelConfig = ModelConfig::from_stored(model_entry.config)?;
+					let model = run_model_config(run,model_entry.config)?;
 					if let Some(adjusted) = aidash_application::execution::media::route_selected_renditions(&model, &selections, &parts)
 						&& adjusted != selections {
 						parts = tool_step!(*call, Box::pin(guard.model_media(&adjusted)), unfinished_key);
@@ -3810,9 +3802,11 @@ connection: None,
 						&& !matches!(waiting, WaitingState::Reconciliation { .. })
 					{
 						run.context.push(ContextEvent::Human {
-							request: h.prompt,
-							request_kind: h.kind,
-							response: answer_for_model(response),
+							response: if h.kind == aidash_domain::setting_requests::KIND && response == answer_deadline_response() {
+                                serde_json::from_str::<aidash_domain::setting_requests::Form>(&h.prompt)?.outcome("unanswered")
+                            } else {answer_for_model(response)},
+                            request: h.prompt,
+                            request_kind: h.kind,
 						});
 					}
 				}
@@ -4410,6 +4404,46 @@ fn remote_budget(guard: Option<&dyn ExecutionAuthority>, error: Error) -> Error 
 	}
 }
 
+/// A bound Authority Change needs the Run's lease to validate and narrow
+/// the call. Dispatch then needs that lease released to change policy.
+async fn invoke_sequential(
+	tool: &dyn ExecutionTool,
+	run: &Run,
+	call: &aidash_domain::provider::ToolCall,
+	key: &str,
+	contract: &aidash_domain::tool::ToolContract,
+	guard: Option<&dyn ExecutionAuthority>,
+	visibility: &mut dyn ExecutionVisibility,
+) -> Result<(Result<Value>, Option<RefusalNote>)> {
+	let invoke = || refusal_note::scoped(tool.invoke(run, call.arguments.clone(), key));
+	let Some(guard) = guard else {
+		return Ok(invoke().await);
+	};
+	let outcome = if contract.behavior.authority_change {
+		let (admitted, note) = refusal_note::scoped(tool.admit(run, call.arguments.clone())).await;
+		let admitted = match admitted {
+			Ok(input) => input,
+			Err(error) => return Ok((Err(error), note)),
+		};
+		guard.suspend().await?;
+		visibility.suspend().await?;
+		refusal_note::scoped(tool.dispatch(run, admitted, key)).await
+	} else if pod_file_call(run, &contract.identity, &call.arguments) {
+		// The file tool releases authority at its Runner boundary and
+		// reacquires it to settle. Drop it before retaking visibility.
+		visibility.suspend().await?;
+		let outcome = invoke().await;
+		guard.suspend().await?;
+		outcome
+	} else {
+		return Ok(invoke().await);
+	};
+	let resumed = visibility.resume().await;
+	guard.resume().await?;
+	resumed?;
+	Ok(outcome)
+}
+
 fn pod_file_call(run: &Run, identity: &ToolIdentity, input: &Value) -> bool {
 	use aidash_domain::tool::{concurrency, providers::core_provider};
 	let uses_runner =
@@ -4883,6 +4917,20 @@ fn thread_tool_names(
 	}
 }
 
+/// Set the reply language before the provider can emit its first progress text.
+fn append_thread_language(instructions: &mut String, task: &str) {
+	// Inspect a bounded prefix of the authorized Task description. Short or
+	// ambiguous text leaves language selection to the model.
+	let end = task.char_indices().nth(4096).map_or(task.len(), |(i, _)| i);
+	let detected = whatlang::detect(&task[..end]).filter(whatlang::Info::is_reliable);
+	instructions.push_str("\n\n# Thread language\n\nFollow explicit reply-language instructions. Otherwise use the requesting person's language for every message they see, including the first progress update, questions, and the final reply.");
+	if let Some(info) = detected {
+		instructions.push_str("\nDetected Task language: ");
+		instructions.push_str(info.lang().eng_name());
+		instructions.push('.');
+	}
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -5082,4 +5130,21 @@ pub(crate) fn cited_versions(record: &serde_json::Value) -> Vec<String> {
 				.collect()
 		})
 		.unwrap_or_default()
+}
+
+fn task_reasoning_effort(run: &Run) -> Option<aidash_domain::model::ReasoningEffort> {
+	run.context
+		.binding_snapshot
+		.as_deref()?
+		.task_model
+		.as_ref()?
+		.reasoning_effort
+}
+
+fn run_model_config(run: &Run, config: serde_json::Value) -> Result<ModelConfig> {
+	let mut model = ModelConfig::from_stored(config)?;
+	if let Some(effort) = task_reasoning_effort(run) {
+		model.reasoning_effort = Some(effort);
+	}
+	Ok(model)
 }
