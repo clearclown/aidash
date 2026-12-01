@@ -71,12 +71,17 @@ agent records each original and answers at once; a server worker then extracts P
 and Excel originals on the Runner, page by page with 30 s per page (decision 6),
 and reads text files as they are, while images are kept whole when the agent is
 saved. `GET /api/agents/personal/{id}/{version}/documents` shows the person who
-registered the agent where each document stands (`extracting`, `ready` or
-`failed` with its reason), and the form shows it as it changes. No Run of the
-version starts while a document is still `extracting`: claiming its Task is
-refused with `REFERENCE_DOCUMENTS_EXTRACTING` and can be tried again. A document
-the Runner cannot open fails with its reason and does not hold the agent up; one
-that waits on the Runner shows why and is tried again. PDF text separates pages with a form feed and the document records its
+registered the agent where each document stands (`extracting`, `ready`, `failed`
+or `cancelled`, with its reason), and the form and the agent's details show it
+as it changes. No Run of the version starts while a document is still
+`extracting`: claiming its Task is refused with `REFERENCE_DOCUMENTS_EXTRACTING`
+and can be tried again. A document the Runner cannot open fails with its reason
+and does not hold the agent up. One that waits on the Runner shows why and when
+it is tried next: 60 s after the first wait, doubling to at most an hour, and
+never given up. The person who registered the agent may try it now
+(`POST /api/agents/personal/{id}/{version}/documents/{document}/retry`) or cancel
+it (`.../cancel`); a cancelled document keeps the version from running, refused
+with `REFERENCE_DOCUMENTS_CANCELLED`, until it is retried. PDF text separates pages with a form feed and the document records its
 pages, pages without text, skipped pages and top-level bookmarks; Excel values
 retain sheet names and cell addresses. It does not perform OCR, recalculate
 formulas or preserve formatting. The original is kept privately by its digest, so

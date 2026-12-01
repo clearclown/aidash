@@ -128,7 +128,8 @@ and digest are checked against the bytes. The forced Tenant row policy is a SQL
 asset because Reinhardt has no row policy operation (reinhardt-web#6770).
 The same migrations add `agent_knowledge_extractions`, one row per Reference
 Document sent as an upload (#1168): the `reference_document` object keeping its
-original, the state of its extraction (`extracting`, `ready`, `failed`), why it
+original, the state of its extraction (`extracting`, `ready`, `failed`,
+`cancelled`), how many times in a row it waited and when it is tried again, why it
 waits or failed, and what it found. Object reclamation removes a
 `reference_document` object no row names.
 
