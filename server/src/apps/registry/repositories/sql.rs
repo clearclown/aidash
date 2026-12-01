@@ -10,6 +10,8 @@ use async_trait::async_trait;
 pub(crate) struct SqlScope<'a>(pub(crate) &'a mut crate::database::native::Transaction);
 #[async_trait]
 impl DefinitionLookup for SqlScope<'_> {
+	/// Only a Run's admission counts them: previews and registrations of
+	/// other versions are not held up by an extraction (#1168).
 	async fn extracting_documents(&mut self, entry: &Entry) -> Result<usize> {
 		crate::apps::registry::models::extraction_records::extracting_in(&mut **self.0, entry)
 			.await

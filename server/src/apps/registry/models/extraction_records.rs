@@ -108,21 +108,9 @@ pub(crate) async fn read_in(
 		.collect()
 }
 
-/// How many of `entry`'s documents are still being extracted; Runs of an
-/// Agent version wait until none are (#1168).
-pub(crate) async fn extracting<E: OrmExecutor>(
-	db: &mut E,
-	tenant: &str,
-	entry: &Entry,
-) -> Result<usize> {
-	Ok(read(db, tenant, entry)
-		.await?
-		.iter()
-		.filter(|(_, extraction)| extraction.state == ExtractionState::Extracting)
-		.count())
-}
-
-/// [`extracting`] on a native transaction, in the Tenant of its scope.
+/// How many of `entry`'s documents are still being extracted, in the Tenant
+/// of the transaction's scope; Runs of an Agent version wait until none are
+/// (#1168).
 pub(crate) async fn extracting_in(
 	tx: &mut dyn TransactionExecutor,
 	entry: &Entry,

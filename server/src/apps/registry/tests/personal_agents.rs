@@ -198,6 +198,49 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 		documents.documents[0]["original"],
 		json!({"digest": aidash_server::capabilities::objects::digest(plan.as_bytes()), "size": plan.len()})
 	);
+	// No Run of the version starts while its documents are extracted; the
+	// Task stays open to be claimed again.
+	let approvals: Vec<Value> = [
+		json!({"id":"notes","version":"1.0.0"}),
+		source.clone(),
+		json!({"id":registered.id,"version":registered.version}),
+	]
+	.into_iter()
+	.map(|reference| json!({"entry":{"id":reference["id"],"version":reference["version"]},"enabled":true,"expected_revision":0}))
+	.collect();
+	assert_json(
+		subject
+			.post(
+				"/api/authorization/acme/catalog/approvals",
+				&json!({"node":aidash_domain::nodes::NodeName::derived("acme"), "approvals": approvals }),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	let claim = || async {
+		let response = subject
+			.post(
+				&format!("/api/tasks/{}/claim", execution.task),
+				&json!({"revision":0,"agent":{"id":registered.id,"version":registered.version}}),
+				"json",
+			)
+			.await
+			.unwrap();
+		(
+			response.status_code(),
+			response.json_value().unwrap_or_default(),
+		)
+	};
+	let (code, waiting_run) = claim().await;
+	assert_eq!(code, 409, "{waiting_run}");
+	assert!(
+		waiting_run
+			.to_string()
+			.contains("REFERENCE_DOCUMENTS_EXTRACTING"),
+		"{waiting_run}"
+	);
 	// A Runner that cannot work leaves the extraction waiting, showing why.
 	assert!(
 		work_once(&f.store, async |_| Attempt::Unavailable(
@@ -252,6 +295,49 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 			.collect()
 	);
 	assert!(settled.to_string().contains("encrypted"), "{settled}");
+	// Every document settled, a failure included: the Run starts.
+	let (code, started) = claim().await;
+	assert_eq!(code, 200, "{started}");
+	// Each original is an object its extraction names. Object reclamation
+	// keeps a named one and removes one no row names any more, as after its
+	// version is purged (#1168).
+	let originals = || async {
+		sqlx::query_scalar::<_, uuid::Uuid>(
+			"SELECT id FROM core_objects WHERE kind = 'reference_document' ORDER BY id",
+		)
+		.fetch_all(f.store.pool.fixture_driver())
+		.await
+		.unwrap()
+	};
+	let kept = originals().await;
+	assert_eq!(kept.len(), 2, "{kept:?}");
+	let named: Vec<uuid::Uuid> =
+		sqlx::query_scalar("SELECT object_id FROM agent_knowledge_extractions ORDER BY object_id")
+			.fetch_all(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(named, kept);
+	sqlx::query("DELETE FROM agent_knowledge_extractions WHERE object_id = $1")
+		.bind(kept[0])
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let sweep = tokio::spawn(aidash_server::capabilities::reclamation::run(
+		f.store.clone(),
+		stopping,
+	));
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+	while originals().await.len() != 1 {
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"an original no extraction names was not reclaimed"
+		);
+		tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+	}
+	stop.send(true).unwrap();
+	sweep.await.unwrap().unwrap();
+	assert_eq!(originals().await, [kept[1]]);
 	let stored = AgentKnowledgeText::objects()
 		.filter(AgentKnowledgeText::field_agent_key().eq(source["id"].as_str().unwrap()))
 		.filter(AgentKnowledgeText::field_agent_version().eq(source["version"].as_str().unwrap()))
