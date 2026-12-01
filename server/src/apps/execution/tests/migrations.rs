@@ -235,6 +235,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0086_configurator_review_tool"),
 	("registry", "0087_configurator_scratch_tool"),
 	("registry", "0095_browser_tools"),
+	("registry", "0096_model_config_keys"),
 ];
 
 /// Exclude the content-store cutover to seed legacy data for its migration test.
@@ -446,7 +447,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0032_transaction_parts_state"]);
-	assert_eq!(head("registry"), ["0095_browser_tools"]);
+	assert_eq!(head("registry"), ["0096_model_config_keys"]);
 	assert_eq!(head("execution"), ["0186_handover_previews_state"]);
 	assert_eq!(head("knowledge"), ["0064_memory_read_source_lifetime"]);
 	assert_eq!(head("workspaces"), ["0068_task_models"]);
@@ -2685,6 +2686,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("registry", "0086_configurator_review_tool"),
 			("registry", "0087_configurator_scratch_tool"),
 			("registry", "0095_browser_tools"),
+			("registry", "0096_model_config_keys"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -7629,6 +7631,7 @@ async fn keyless_definitions_move_to_openai_compatible_and_reverse(
 	fixture
 		.migrate_excluding(&[
 			("registry", "0083_keyless_openai_compatible"),
+			("registry", "0096_model_config_keys"),
 			("knowledge", "0061_keyless_openai_compatible"),
 			("knowledge", "0062_thread_index_fallback"),
 			("knowledge", "0063_deletion_marks"),
