@@ -13,7 +13,7 @@ pub struct RunDetails {
 	pub provider_tool_activity: Vec<aidash_domain::tool::provider_tools::Activity>,
 	pub egress_requests: Vec<aidash_domain::egress::RequestRecord>,
 	pub egress_waits: Vec<EgressWait>,
-	pub stints: Vec<aidash_domain::model_call::Stint>,
+	pub stints: StintPage,
 	pub run: RunInspection,
 	/// The call the Run is paused on, only for a caller who may decline it.
 	pub declinable_call: Option<aidash_domain::run_state::DeclinableCall>,
@@ -21,6 +21,26 @@ pub struct RunDetails {
 	pub memory: Option<aidash_domain::memory::Binding>,
 	pub media_input_routes: Vec<Vec<String>>,
 }
+#[derive(Debug, Clone, Copy)]
+pub struct InspectionCursor {
+	pub started_at: chrono::DateTime<chrono::Utc>,
+	pub id: Uuid,
+}
+
+#[derive(Debug, Default)]
+pub struct InspectionPage {
+	pub offset: u64,
+	pub stints_after: Option<InspectionCursor>,
+	pub model_calls_after: Option<InspectionCursor>,
+}
+
+#[derive(Debug, Default)]
+pub struct StintPage {
+	pub items: Vec<aidash_domain::model_call::Stint>,
+	pub next_stints_after: Option<InspectionCursor>,
+	pub next_model_calls_after: Option<InspectionCursor>,
+}
+
 /// A Host connection that waited before the gateway admitted it.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct EgressWait {
@@ -78,12 +98,8 @@ pub trait RunDetailsScope: Send {
 	async fn egress_waits(&mut self, _run: &RunMetadata, _offset: u64) -> Result<Vec<EgressWait>> {
 		Ok(vec![])
 	}
-	async fn stints(
-		&mut self,
-		_id: Uuid,
-		_offset: u64,
-	) -> Result<Vec<aidash_domain::model_call::Stint>> {
-		Ok(vec![])
+	async fn stints(&mut self, _id: Uuid, _page: &InspectionPage) -> Result<StintPage> {
+		Ok(StintPage::default())
 	}
 	/// Whether a memory deletion notice reached this Run's Context Journal.
 	async fn memory_notice_received(&mut self, _id: Uuid) -> Result<bool> {

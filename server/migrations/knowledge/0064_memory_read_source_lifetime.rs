@@ -5,8 +5,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0063_memory_read_source_lifetime", "knowledge")
-		.add_dependency("knowledge", "0062_deletion_marks")
+	Migration::new("0064_memory_read_source_lifetime", "knowledge")
+		.add_dependency("knowledge", "0063_deletion_marks")
 		.database_only(true)
 		.add_operation(Operation::DropConstraintDefinition {
 			table: "memory_run_reads".into(),

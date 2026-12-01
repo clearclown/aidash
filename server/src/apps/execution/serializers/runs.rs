@@ -1,7 +1,47 @@
 //! API response contracts.
-use crate::store::Invocation;
+use crate::{Error, Result, store::Invocation};
+use aidash_application::ports::authorization::run_details::{InspectionCursor, InspectionPage};
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+#[derive(Default, Deserialize, JsonSchema)]
+pub struct RunDetailsQuery {
+	/// Offset for other diagnostics and legacy Stint and Model Call paging.
+	#[serde(default)]
+	pub offset: u64,
+	/// Continue the Stint stream with the value of `next_stints_after`.
+	/// When either cursor is supplied, only streams with supplied cursors advance.
+	pub stints_after: Option<String>,
+	/// Continue the Model Call stream with the value of `next_model_calls_after`.
+	pub model_calls_after: Option<String>,
+}
+
+impl RunDetailsQuery {
+	pub(crate) fn into_page(self) -> Result<InspectionPage> {
+		Ok(InspectionPage {
+			offset: self.offset,
+			stints_after: self.stints_after.as_deref().map(parse_cursor).transpose()?,
+			model_calls_after: self
+				.model_calls_after
+				.as_deref()
+				.map(parse_cursor)
+				.transpose()?,
+		})
+	}
+}
+
+fn parse_cursor(cursor: &str) -> Result<InspectionCursor> {
+	let invalid = || Error::Invalid("invalid execution inspection cursor".into());
+	let (started_at, id) = cursor.split_once(',').ok_or_else(invalid)?;
+	Ok(InspectionCursor {
+		started_at: started_at.parse().map_err(|_| invalid())?,
+		id: id.parse().map_err(|_| invalid())?,
+	})
+}
+
+pub(crate) fn format_cursor(cursor: InspectionCursor) -> String {
+	format!("{},{}", cursor.started_at.to_rfc3339(), cursor.id)
+}
 
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct RunDetails {
@@ -17,9 +57,17 @@ pub struct RunDetails {
 	/// Host connections that waited for their Egress fair share.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub egress_waits: Vec<aidash_application::ports::authorization::run_details::EgressWait>,
-	/// Awake stretches of this execution, in start order.
+	/// Up to 100 Stints without calls and the owners of up to 100 Model Calls, in
+	/// start order. A Stint with calls can span call pages. When merging pages,
+	/// merge its `model_calls` by ID and retain calls from earlier pages.
 	#[serde(default)]
 	pub stints: Vec<aidash_domain::model_call::Stint>,
+	/// Cursor for the next page of Stints without calls, when more are available.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub next_stints_after: Option<String>,
+	/// Cursor for the next page of Model Calls, when more are available.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub next_model_calls_after: Option<String>,
 	pub run: crate::domain::RunInspection,
 	/// The tool call a paused Run stopped on, present only when the caller may decline it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]

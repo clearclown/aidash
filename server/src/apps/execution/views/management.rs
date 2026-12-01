@@ -1,6 +1,6 @@
 //! Management HTTP endpoints.
 use crate::http::json::Json;
-use crate::{apps::workspaces::serializers::tasks::PageQuery, authorization::identity::Actor};
+use crate::{apps::execution::serializers::runs::RunDetailsQuery, authorization::identity::Actor};
 use reinhardt::Depends;
 use reinhardt::Path;
 use reinhardt::Query;
@@ -101,7 +101,7 @@ pub async fn run_get(
 	#[inject] service: Depends<HarnessManagement>,
 	#[inject] actor: Actor,
 	Path(id): Path<Uuid>,
-	Query(page): Query<PageQuery>,
+	Query(page): Query<RunDetailsQuery>,
 ) -> ViewResult<Response> {
 	crate::http::json(service.run_get(actor, id, page).await)
 }

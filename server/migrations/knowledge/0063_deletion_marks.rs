@@ -2,8 +2,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0062_deletion_marks", "knowledge")
-		.add_dependency("knowledge", "0061_keyless_openai_compatible")
+	Migration::new("0063_deletion_marks", "knowledge")
+		.add_dependency("knowledge", "0062_thread_index_fallback")
 		.add_operation(Operation::AddColumn {
 			table: "memory_units".into(),
 			column: ColumnDefinition::new("deletion_marks", FieldType::Jsonb),

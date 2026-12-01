@@ -1,5 +1,11 @@
 # Aidash native migration history
 
+`knowledge/0062_thread_index_fallback` (after `knowledge/0061_keyless_openai_compatible`)
+adds `thread_index_fallback` to `memory_model_attempts` (#1132). The first
+required model attempt at each ordinal records whether optional Thread index
+search fell back to keywords, including after a successful embedding.
+Existing attempts default to `false` and keep their previous replay behavior.
+
 `knowledge/0060_engine_job_error_detail` (after `knowledge/0059_threads_state`)
 adds two columns to `memory_engine_jobs` (#1163): the nullable `text`
 `last_error_detail`, the error text that ended the last attempt (at most 512
@@ -1172,6 +1178,13 @@ logical ORM state; PostgreSQL retains the composite partial index for pending,
 published activations. The ORM does not declare this physical lookup index, so
 `makemigrations --check --dry-run` must not propose dropping it.
 
-`knowledge/0062_deletion_marks` adds Built-in Memory deletion marks, the tombstone's removal cause and quote, recalled revision source references, and the local and Home-side queues for platform notices. Existing Units and reads retain their earlier behavior until a new deletion or read records the new fields.
+`execution/0169_auxiliary_dispatch_deployment` records the dispatching
+Deployment on new auxiliary Usage Records. Recovery scopes attributed rows
+to that Deployment. Earlier Usage Records have no attribution and remain
+eligible for deadline-based recovery under their original single-Deployment
+database ownership. Recover those rows before sharing a database across
+Deployments.
 
-`knowledge/0063_memory_read_source_lifetime` drops the database-only foreign key from local Run reads to Unit identities. Read provenance can outlive a physically removed Unit. Rolling back requires every retained read to refer to an existing Unit.
+`knowledge/0063_deletion_marks` (after `knowledge/0062_thread_index_fallback`) adds Built-in Memory deletion marks, the tombstone's removal cause and quote, recalled revision source references, and the local and Home-side queues for platform notices. Existing Units and reads retain their earlier behavior until a new deletion or read records the new fields.
+
+`knowledge/0064_memory_read_source_lifetime` drops the database-only foreign key from local Run reads to Unit identities. Read provenance can outlive a physically removed Unit. Rolling back requires every retained read to refer to an existing Unit.

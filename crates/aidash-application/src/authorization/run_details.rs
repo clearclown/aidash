@@ -1,7 +1,9 @@
 //! Inspection discloses persisted diagnostics only after the current Run visibility decision.
 use crate::{
 	Error, Result,
-	ports::authorization::run_details::{RunDetails, RunDetailsRepository, RunDetailsScope},
+	ports::authorization::run_details::{
+		InspectionPage, RunDetails, RunDetailsRepository, RunDetailsScope,
+	},
 };
 use aidash_domain::RunInspection;
 use std::collections::{BTreeMap, HashMap};
@@ -9,10 +11,10 @@ use uuid::Uuid;
 pub async fn inspect(
 	repository: &dyn RunDetailsRepository,
 	id: Uuid,
-	offset: u64,
+	page: InspectionPage,
 ) -> Result<RunDetails> {
 	let mut scope = repository.begin().await?;
-	let result = inspect_in(scope.as_mut(), id, offset).await;
+	let result = inspect_in(scope.as_mut(), id, page).await;
 	scope.finish(result).await
 }
 /// The same visibility decision as [`inspect`], without reading the Run's
@@ -148,7 +150,7 @@ async fn in_thread(scope: &mut dyn RunDetailsScope, id: Uuid) -> Result<RunInspe
 pub async fn inspect_in(
 	scope: &mut dyn RunDetailsScope,
 	id: Uuid,
-	offset: u64,
+	page: InspectionPage,
 ) -> Result<RunDetails> {
 	let mut run = in_thread(scope, id).await?;
 	if !scope.run_visible(&run).await? {
@@ -169,6 +171,7 @@ pub async fn inspect_in(
 		}
 		_ => None,
 	};
+	let offset = page.offset;
 	let invocations = scope.invocations(id, offset).await?;
 	let memory = scope.memory(&run.metadata).await?;
 	let media_input_routes = scope.media_input_routes(&run.metadata).await?;
@@ -177,7 +180,7 @@ pub async fn inspect_in(
 		provider_tool_activity: scope.provider_tool_activity(id, offset).await?,
 		egress_requests: scope.egress_requests(id, offset).await?,
 		egress_waits: scope.egress_waits(&run.metadata, offset).await?,
-		stints: scope.stints(id, offset).await?,
+		stints: scope.stints(id, &page).await?,
 		run,
 		declinable_call,
 		invocations,

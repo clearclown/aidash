@@ -7,7 +7,9 @@ use crate::{
 };
 use aidash_application::{
 	Result,
-	ports::authorization::run_details::{RunDetails, RunDetailsRepository, RunDetailsScope},
+	ports::authorization::run_details::{
+		InspectionPage, RunDetails, RunDetailsRepository, RunDetailsScope, StintPage,
+	},
 };
 use aidash_domain::{
 	RawRun, RunInspection, RunMetadata, invocation::InvocationSummary, policy::Resource,
@@ -307,17 +309,13 @@ impl RunDetailsScope for Scope<'_> {
 			})
 			.collect())
 	}
-	async fn stints(
-		&mut self,
-		id: Uuid,
-		offset: u64,
-	) -> Result<Vec<aidash_domain::model_call::Stint>> {
+	async fn stints(&mut self, id: Uuid, page: &InspectionPage) -> Result<StintPage> {
 		let access = self.access.get();
 		crate::apps::execution::repositories::model_calls::stints(
 			&mut **access.tx,
 			&access.identity.tenant,
 			id,
-			offset,
+			page,
 		)
 		.await
 		.map_err(Into::into)
