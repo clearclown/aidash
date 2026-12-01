@@ -23,11 +23,11 @@ class ScratchResourceNameTest(unittest.TestCase):
 
 
 class CommandQueueTest(unittest.TestCase):
-    def test_more_than_eight_commands_and_python_sessions_start_in_the_same_space(self):
+    def test_node_space_runs_more_than_eight_commands_and_python_sessions(self):
         import threading
         from execution_pod import CommandQueue
 
-        queue, release = CommandQueue(), threading.Event()
+        queue, release = CommandQueue(command_slots=32), threading.Event()
         started = threading.Barrier(21)
 
         def run(command):
@@ -556,25 +556,31 @@ class ExecutionPodControllerTest(unittest.TestCase):
 
     def test_cancel_run_only_cancels_the_named_scratch_space(self):
         import tempfile
+        from threading import Event
         from pathlib import Path
         from types import SimpleNamespace
-        from unittest.mock import Mock, patch
+        from unittest.mock import Mock
         from execution_pod import CommandQueue, ExecutionPodController
 
-        with tempfile.TemporaryDirectory() as directory, patch('execution_pod.Thread') as thread:
+        release = Event()
+        with tempfile.TemporaryDirectory() as directory:
             controller = ExecutionPodController(SimpleNamespace(root=Path(directory)), {}, admitted=True)
-            controller.queues.update(one=CommandQueue(), two=CommandQueue())
+            controller.queues.update(one=CommandQueue(command_slots=1), two=CommandQueue(command_slots=1))
             execute = Mock(return_value='executed')
-            first = controller.queues['one'].submit('same-run', 'one', execute)
-            first_target = thread.call_args.kwargs['target']
-            second = controller.queues['two'].submit('same-run', 'two', execute)
-            second_target = thread.call_args.kwargs['target']
-            controller.cancel_run('one', 'same-run')
-            first_target()
-            second_target()
-            self.assertTrue(first.cancelled())
-            self.assertEqual(second.result(timeout=1), 'executed')
-            execute.assert_called_once_with('two')
+            try:
+                for queue in controller.queues.values():
+                    queue.submit('another-run', None, lambda _: release.wait(5))
+                first = controller.queues['one'].submit('same-run', 'one', execute)
+                second = controller.queues['two'].submit('same-run', 'two', execute)
+                controller.cancel_run('one', 'same-run')
+                self.assertTrue(first.cancelled())
+                release.set()
+                self.assertEqual(second.result(timeout=1), 'executed')
+                execute.assert_called_once_with('two')
+            finally:
+                release.set()
+                for queue in controller.queues.values():
+                    queue.close()
 
     def test_credential_is_not_exposed_by_pod_creation_failure(self):
         import contextlib
@@ -3133,12 +3139,15 @@ class LongRunningBackgroundTest(unittest.TestCase):
         request = {'operation_id': operation, 'scratch_space_id': 'space', 'run_id': 'run',
                    'code': 'sleep 9000', 'cwd': cwd, 'timeout_seconds': 9000,
                    'background': True, 'notify_on_exit': True}
-        with patch.object(self.controller, '_admitted_uid', return_value='original'):
+        with patch.object(self.controller, '_admitted_uid', return_value='original'), \
+             patch.object(self.controller, '_start_background', side_effect=lambda record: record):
             self.controller._execute_command = Mock()
             self.controller.submit_command(request)
+            self.assertNotIn('space', self.controller.queues)
 
         record = self.controller._read_command(operation)
         self.assertEqual(record['cwd'], cwd)
+        self.assertEqual(record['command_slots'], 32)
         self.assertEqual(record['timeout_seconds'], 9000)
         self.assertEqual(record['helper_protocol'], HELPER_PROTOCOL)
         self.assertTrue(record['time_limited'])

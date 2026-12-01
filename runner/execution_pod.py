@@ -1,6 +1,6 @@
 """Scheduling primitives for commands sharing an Execution Pod."""
 from collections import Counter
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Lock, RLock, Thread
 from helper_protocol import HELPER_PROTOCOL, LEGACY_HELPER_PROTOCOL, protocol_supported
 
@@ -121,9 +121,10 @@ def verify_adopted_result(result, key):
 
 
 class CommandQueue:
-    """Track command threads and cancel only work that has yet to enter its thread."""
+    """Queue foreground commands and track independent Python sessions."""
 
-    def __init__(self):
+    def __init__(self, command_slots=8):
+        self._executor = ThreadPoolExecutor(max_workers=command_slots, thread_name_prefix='execution-pod')
         self._lock = Lock()
         self._workers = {}
         self._closed = False
@@ -131,7 +132,17 @@ class CommandQueue:
     def submit(self, run_id, command, execute):
         if not isinstance(run_id, str) or not run_id:
             raise ValueError('run_id must be a nonempty string')
-        return self._start(run_id, command, execute, 'execution-pod')
+        with self._lock:
+            if self._closed:
+                raise RuntimeError('command scheduler is closed')
+            future = self._executor.submit(execute, command)
+            self._workers[future] = (run_id, None)
+        future.add_done_callback(self._forget)
+        return future
+
+    def _forget(self, future):
+        with self._lock:
+            del self._workers[future]
 
     def submit_session(self, operation_id, execute):
         return self._start(None, operation_id, execute, 'python-session')
@@ -174,9 +185,11 @@ class CommandQueue:
             workers = tuple(self._workers.items())
         for future, _ in workers:
             future.cancel()
+        self._executor.shutdown(wait=wait, cancel_futures=True)
         if wait:
             for _, (_, worker) in workers:
-                worker.join()
+                if worker is not None:
+                    worker.join()
 
 
 def system_tree_index(root):
@@ -1526,7 +1539,7 @@ print(json.dumps(r))'''
                     foreground = not record.get('background')
                     with self.lock:
                         if scratch_id not in self.queues:
-                            self.queues[scratch_id] = CommandQueue()
+                            self.queues[scratch_id] = CommandQueue(record.get('command_slots', 8))
                         queue = self.queues[scratch_id]
                         if foreground:
                             self.foreground_jobs[scratch_id] = self.foreground_jobs.get(scratch_id, 0) + 1
@@ -1806,7 +1819,7 @@ print(json.dumps(r))'''
             if not background:
                 self.foreground_jobs[scratch_id] = self.foreground_jobs.get(scratch_id, 0) + 1
             if scratch_id not in self.queues:
-                self.queues[scratch_id] = CommandQueue()
+                self.queues[scratch_id] = CommandQueue(record.get('command_slots', 8))
             queue = self.queues[scratch_id]
             try:
                 if kind == 'python_session':

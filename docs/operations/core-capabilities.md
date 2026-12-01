@@ -140,7 +140,9 @@ with one command is attributed to its Run; overlapping commands produce an
 `ambiguous` record listing the Runs. The index does not capture every possible
 metadata-only change, and a sudden Pod loss can lose the latest interval.
 
-Foreground commands and Python sessions each start on their own Runner thread.
+Foreground commands queue beyond the Scratch Space's configured command slots
+(32 by default for a Node default space and eight for a named space). Python
+sessions each start on their own Runner thread.
 A Background start waits up to 25 seconds for the detached Pod supervisor to
 report startup. One Runner thread per Pod polls Background results and saved logs
 every five seconds. Each poll reads up to 256 KiB per process per stream and
