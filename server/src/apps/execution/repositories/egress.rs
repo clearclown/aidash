@@ -431,11 +431,21 @@ impl ServiceSecrets {
 				.await
 			{
 				Ok((token, route)) => (token, route, None),
-				Err(_) => {
+				// Only a missing, refused or lapsed connection asks the person to
+				// reconnect; a database or broker outage stays an error.
+				Err(Error::Forbidden | Error::NotFound(_)) => {
 					return Ok(ExternalAdmission::Reconnect {
 						resource: resource.clone(),
 					});
 				}
+				Err(Error::Invalid(message))
+					if message == aidash_domain::oauth_connections::CONNECTION_REQUIRED =>
+				{
+					return Ok(ExternalAdmission::Reconnect {
+						resource: resource.clone(),
+					});
+				}
+				Err(error) => return Err(error),
 			}
 		} else {
 			self.material(&scope.id, &key, &definition).await?
