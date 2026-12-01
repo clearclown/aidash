@@ -451,7 +451,10 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0032_transaction_parts_state"]);
-	assert_eq!(head("registry"), ["0097_remove_plugin_and_completion_limits"]);
+	assert_eq!(
+		head("registry"),
+		["0097_remove_plugin_and_completion_limits"]
+	);
 	assert_eq!(head("execution"), ["0187_plugin_data_file_count"]);
 	assert_eq!(head("knowledge"), ["0064_memory_read_source_lifetime"]);
 	assert_eq!(head("workspaces"), ["0068_task_models"]);
