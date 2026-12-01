@@ -1063,3 +1063,23 @@ fn conversion_plans_choose_among_formats_not_files() {
 		std::collections::BTreeSet::from(["audio/mpeg", "audio/ogg"])
 	);
 }
+
+#[rstest]
+#[tokio::test]
+async fn selected_media_past_worker_memory_are_refused_before_they_are_read(
+	mut file_scope: FileScope,
+) {
+	// Arrange: a file declared larger than one inference may hold.
+	file_scope.files[0].size = MEDIA_MEMORY_BYTES + 1;
+	let selections = [selection(&file_scope, id(1))];
+
+	// Act
+	let error = selected(&mut file_scope, &selections).await.err().unwrap();
+
+	// Assert
+	assert!(
+		matches!(&error, Error::Invalid(message) if message.starts_with("MEDIA_MEMORY")),
+		"{error:?}"
+	);
+	assert_eq!(file_scope.calls, vec![("snapshot", Uuid::nil())]);
+}

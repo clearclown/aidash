@@ -306,6 +306,37 @@ fn select_renditions(
 		})
 }
 
+/// The most selected media one inference holds. It protects worker memory,
+/// not a provider: the media sit in memory raw, base64-encoded and again in
+/// the serialized request, about four copies, and a quarter of the worker's
+/// 1 GiB limit (`deploy/helm/aidash/values.yaml`) leaves room for the rest of
+/// the step (ADR 0146: a fixed resource, not a setting). It stays far above
+/// what any provider accepts inline, so a provider still names its own limit
+/// first (#1168 decision 12).
+pub const MEDIA_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Counts the selected media's bytes against [`MEDIA_MEMORY_BYTES`].
+struct MediaMemory(u64);
+
+impl MediaMemory {
+	/// Admits `bytes` more, before they are read where their size is known.
+	fn admit(&mut self, bytes: u64) -> Result<()> {
+		let total = self.0.saturating_add(bytes);
+		if total > MEDIA_MEMORY_BYTES {
+			return Err(Error::Invalid(format!(
+				"MEDIA_MEMORY: the selected media need {total} bytes; one inference holds at most \
+				 {MEDIA_MEMORY_BYTES} in worker memory. Select fewer or smaller files, or read a \
+				 document a page at a time"
+			)));
+		}
+		self.0 = total;
+		Ok(())
+	}
+	fn remaining(&self) -> u64 {
+		MEDIA_MEMORY_BYTES.saturating_sub(self.0)
+	}
+}
+
 /// Resolve one inference's explicit file references and page images under its
 /// current execution authority. A request of page images alone, the Run's own
 /// evidence, needs no file access (ADR 0053).
@@ -314,7 +345,9 @@ pub async fn selected(
 	selections: &[aidash_domain::media::ModelMedia],
 ) -> Result<Vec<ContentPart>> {
 	use aidash_domain::media::ModelMedia;
-	// No count or size is checked beforehand (#1168 decision 12).
+	// No count or provider size is checked beforehand (#1168 decision 12); only
+	// the worker's own memory bounds the total.
+	let mut memory = MediaMemory(0);
 	if selections.iter().any(|selection| {
         matches!(selection, ModelMedia::File(file) if file.thread_id.is_some() || file.area_id.is_some())
     }) {
@@ -343,14 +376,20 @@ pub async fn selected(
 				if file.digest != selection.expected_digest {
 					return Err(Error::Conflict("FILE_CHANGED".into()));
 				}
+				memory.admit(file.size)?;
+				let bytes = scope.read(file.file_id).await?;
+				// The size was admitted; a file that grew since counts in full.
+				memory.admit((bytes.len() as u64).saturating_sub(file.size))?;
 				(
 					format!("Selected file: {}", file.path),
 					file.media_type.clone(),
-					scope.read(file.file_id).await?,
+					bytes,
 				)
 			}
 			ModelMedia::ScratchImage(selection) => {
-				let (media_type, bytes) = scope.scratch_image(selection, u64::MAX).await?;
+				let (media_type, bytes) =
+					scope.scratch_image(selection, memory.remaining()).await?;
+				memory.admit(bytes.len() as u64)?;
 				(
 					format!("Selected Scratch Space image: {}", selection.scratch_path),
 					media_type,
@@ -382,6 +421,7 @@ pub async fn selected(
 					return Err(Error::NotFound("file unavailable".into()));
 				}
 				let bytes = scope.page_image(selection).await?;
+				memory.admit(bytes.len() as u64)?;
 				(
 					format!(
 						"Page {} of {} (drawn at {} dpi)",
@@ -403,6 +443,7 @@ pub async fn selected(
 					)));
 					continue;
 				};
+				memory.admit(bytes.len() as u64)?;
 				(
 					format!("Selected Thread Attachment: {filename}"),
 					media_type,
