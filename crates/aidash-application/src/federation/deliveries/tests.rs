@@ -258,3 +258,25 @@ async fn a_retired_file_share_cannot_stage_a_delivery(mut scope: Scope) {
 	));
 	assert!(scope.calls.is_empty());
 }
+#[rstest]
+#[tokio::test]
+async fn completion_attachments_are_admitted_without_a_requested_tool(mut scope: Scope) {
+	// The Home's request names no delivery tool, but a Completion Message needs none (#1019).
+	let request = requesting(&["task_create"]);
+	let mut identity = who(1);
+	identity.request = Some(&request);
+	let task = verify(&mut scope, &identity, "completion_attachments")
+		.await
+		.unwrap();
+	assert_eq!(task.id, Uuid::from_u128(2));
+	assert_eq!(scope.calls, ["binding", "task"]);
+}
+#[rstest]
+#[tokio::test]
+async fn an_unknown_delivery_tool_is_refused_before_the_binding(mut scope: Scope) {
+	assert!(matches!(
+		verify(&mut scope, &who(1), "task_create").await,
+		Err(Error::Invalid(message)) if message == "unknown delivery tool"
+	));
+	assert!(scope.calls.is_empty());
+}

@@ -37,7 +37,9 @@ pub async fn verify(
 ) -> Result<Task> {
 	// A Workspace tool a saved Agent pins is its Thread tool here, as on the lists (#1008).
 	let tool = aidash_domain::tool::thread_tools::current(tool);
-	if tool != "thread_message" {
+	// A Completion Message carries the Task's Scratch Space attachments without a tool call of
+	// its own, so it is admitted beside `thread_message` (ADR 0161).
+	if !matches!(tool, "thread_message" | "completion_attachments") {
 		return Err(Error::Invalid("unknown delivery tool".into()));
 	}
 	let bound = scope.binding(who.grant_id).await?.ok_or(Error::Forbidden)?;
