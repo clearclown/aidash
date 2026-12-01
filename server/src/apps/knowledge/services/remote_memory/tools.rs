@@ -294,6 +294,7 @@ mod tests {
 			updated_at: now,
 			deleted: false,
 			stale: false,
+			deletion_marks: vec![],
 		}
 	}
 
