@@ -39947,6 +39947,33 @@
               {
                 "properties": {
                   "result": {
+                    "enum": ["retained"],
+                    "type": "string"
+                  },
+                  "value": {
+                    "properties": {
+                      "dropped": {
+                        "format": "uint",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "units": {
+                        "items": {
+                          "$ref": "#/components/schemas/Unit"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": ["units", "dropped"],
+                    "type": "object"
+                  }
+                },
+                "required": ["result", "value"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "result": {
                     "enum": ["candidates"],
                     "type": "string"
                   },

@@ -4,6 +4,22 @@ use aidash_domain::{memory::*, registry::EntityRef};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+/// The units one retain request stored, and how many extracted facts the host
+/// dropped because it could not admit them.
+#[derive(Debug, Clone)]
+pub struct Retained {
+	pub units: Vec<Unit>,
+	pub dropped: usize,
+}
+
+/// The candidates one Run learning step proposed, and how many extracted facts
+/// the host dropped because it could not admit them.
+#[derive(Debug, Clone)]
+pub struct Learned {
+	pub candidates: Vec<Candidate>,
+	pub dropped: usize,
+}
+
 struct Budget(Allowance);
 impl Budget {
 	fn new(bounds: &Bounds) -> Self {
@@ -107,13 +123,15 @@ impl Engine<'_> {
 		scope.mutate(mutation, &self.policy.bounds).await
 	}
 
+	/// Ask the model for facts and keep those the host can admit. A fact that
+	/// cannot be admitted is dropped and logged on its own (#1163).
 	async fn extract(
 		&self,
 		text: &str,
 		evidence: &[Evidence],
 		mode: extraction::Mode,
 		budget: &mut Budget,
-	) -> Result<extraction::Extraction> {
+	) -> Result<extraction::Admitted> {
 		if text.trim().is_empty()
 			|| text.len() > self.policy.bounds.max_input_bytes
 			|| evidence.is_empty()
@@ -133,27 +151,16 @@ impl Engine<'_> {
 			)
 			.await?;
 		budget.charge(output.usage)?;
-		if output.output.facts.len() > self.policy.bounds.max_candidates {
-			return Err(Error::Invalid("extractor exceeded candidate limit".into()));
+		let admitted = output.output.admit(evidence, &self.policy.bounds)?;
+		for dropped in &admitted.dropped {
+			tracing::warn!(
+				?mode,
+				fact = dropped.index,
+				reason = %dropped.reason,
+				"memory extraction dropped a fact it could not admit"
+			);
 		}
-		for content in &output.output.facts {
-			content.validate(&self.policy.bounds)?;
-			if content.kind.derived()
-				|| content.verification != Verification::Unverified
-				|| content.evidence.is_empty()
-				|| content.evidence.iter().any(|e| !evidence.contains(e))
-				|| content.links.iter().any(|link| {
-					!evidence.iter().any(|proof| {
-						matches!(proof,
-					Evidence::Unit { id, revision, .. } if *id == link.target && *revision == link.revision)
-					})
-				}) {
-				return Err(Error::Invalid(
-					"extractor invented evidence or verification".into(),
-				));
-			}
-		}
-		Ok(output.output)
+		Ok(admitted)
 	}
 
 	/// Caller explicitly requested admission. Run learning uses `learn` and remains a candidate.
@@ -164,7 +171,7 @@ impl Engine<'_> {
 		operation_id: Uuid,
 		text: &str,
 		evidence: &[Evidence],
-	) -> Result<Vec<Unit>> {
+	) -> Result<Retained> {
 		self.validate()?;
 		scope.authorize(bank, self.provider, "memory.write").await?;
 		scope.current(bank, evidence).await?;
@@ -176,12 +183,16 @@ impl Engine<'_> {
 				&mut Budget::new(&self.policy.bounds),
 			)
 			.await?;
+		let dropped = extracted.dropped.len();
 		let ids: Vec<_> = (0..extracted.facts.len())
 			.map(|index| operation_unit(operation_id, index))
 			.collect();
 		let content = extracted.resolve(&ids, &self.policy.bounds)?;
 		if content.is_empty() {
-			return Ok(vec![]);
+			return Ok(Retained {
+				units: vec![],
+				dropped,
+			});
 		}
 		let mutation = Mutation {
 			operation_id,
@@ -197,7 +208,10 @@ impl Engine<'_> {
 				.collect(),
 		};
 		// The adapter locks and rechecks all evidence after model I/O.
-		self.mutate(scope, &mutation).await
+		Ok(Retained {
+			units: self.mutate(scope, &mutation).await?,
+			dropped,
+		})
 	}
 
 	pub async fn learn(
@@ -207,7 +221,7 @@ impl Engine<'_> {
 		run: &Evidence,
 		text: &str,
 		evidence: &[Evidence],
-	) -> Result<Vec<Candidate>> {
+	) -> Result<Learned> {
 		self.validate()?;
 		if !self.policy.learn_from_runs {
 			return Err(Error::Forbidden);
@@ -254,9 +268,12 @@ impl Engine<'_> {
 				"Run extraction cannot bind causal links to unadmitted batch identities".into(),
 			));
 		}
-		scope
-			.propose(bank, run, &extracted.facts, &self.policy.bounds)
-			.await
+		Ok(Learned {
+			candidates: scope
+				.propose(bank, run, &extracted.facts, &self.policy.bounds)
+				.await?,
+			dropped: extracted.dropped.len(),
+		})
 	}
 
 	/// Reconcile semantic neighbors against complete mandatory support. Model
