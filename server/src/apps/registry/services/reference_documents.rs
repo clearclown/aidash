@@ -21,7 +21,10 @@ use crate::{
 	authorization::{access::Access, identity::SubjectIdentity},
 	store::Store,
 };
-use aidash_application::{capabilities::extraction::OriginalSource, tenancy::TenancyScope};
+use aidash_application::{
+	capabilities::{extraction::OriginalSource, multipart::PATCH_BYTES},
+	tenancy::TenancyScope,
+};
 use aidash_domain::{
 	capabilities::references::lifecycle::{Readability, readability},
 	registry::{
@@ -47,8 +50,12 @@ const CLAIM: &str = "reference_document";
 /// Drive file, which keep their text as an object read in parts.
 const TEXT_BYTES: u64 = 256 * 1024 * 1024;
 
-/// The largest image a Reference Document keeps, for the same reasons.
-const IMAGE_BYTES: u64 = TEXT_BYTES;
+/// The largest image a Reference Document keeps. An image is decoded and
+/// stored whole, in API memory and in one row of `agent_knowledge_images`.
+/// Like a Thread Attachment image decoded for its dimensions (ADR 0168), one
+/// larger than one upload part ([`PATCH_BYTES`], whose basis is API memory,
+/// #1117) is not read whole in the API.
+const IMAGE_BYTES: u64 = PATCH_BYTES as u64;
 
 const PDF: &str = "application/pdf";
 const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
@@ -171,6 +178,7 @@ pub(crate) async fn resolve(
 				.await?;
 		let head = source.read_part(0).await?;
 		if let Some(media_type) = aidash_domain::provider::detect_image(&head) {
+			// Refused before any more of it is read.
 			if original.size > IMAGE_BYTES {
 				return Err(image_too_large(document));
 			}
@@ -215,7 +223,7 @@ async fn read_all(
 
 fn image_too_large(document: &ReferenceDocument) -> Error {
 	Error::Invalid(format!(
-		"REFERENCE_DOCUMENT_TOO_LARGE: {}: an image is stored whole in one database field, so one past {IMAGE_BYTES} bytes is not kept as a Reference Document; add it as a Reference file or a Drive file instead",
+		"REFERENCE_DOCUMENT_TOO_LARGE: {}: an image is decoded and stored whole, so one past {IMAGE_BYTES} bytes (one upload part, which API memory bounds) is not kept as a Reference Document; add it as a Reference file or a Drive file instead",
 		document.name
 	))
 }
