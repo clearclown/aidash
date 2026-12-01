@@ -107,6 +107,44 @@ async fn journal_run(store: &crate::store::Store, thread: Uuid, state: RunState)
 	run
 }
 
+/// Open the leased Run's Stint, as worker entry does: an inference attempt
+/// needs exactly one owner (execution/0155).
+async fn open_stint(store: &crate::store::Store, run: Uuid, worker: Uuid) {
+	let execution = Query::select()
+		.expr(Expr::value(Uuid::new_v4()))
+		.columns(["tenant", "id", "agent_id", "agent_version", "node"].map(Alias::new))
+		.expr(Expr::current_timestamp())
+		.column(Alias::new("lease_owner"))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(run)))
+		.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
+		.to_owned();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("stints"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"run_id",
+					"agent_id",
+					"agent_version",
+					"node",
+					"started_at",
+					"lease_owner",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(execution)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+}
+
 async fn try_lock_run(
 	tx: &mut native::Transaction,
 	run: Uuid,
@@ -190,6 +228,7 @@ async fn background_journal_evidence_allows_worker_journal_and_inference_writes(
 	let worker = Uuid::new_v4();
 	let mut run = store.lease_run(worker, 120).await.unwrap().unwrap();
 	assert_eq!(run.id, run_id);
+	open_stint(&store, run_id, worker).await;
 	run.context.journal.head = 1;
 	let event = ContextEvent::ModelMediaObservation {
 		text: "new observation".into(),
