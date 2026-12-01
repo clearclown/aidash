@@ -7449,6 +7449,7 @@ async fn keyless_definitions_move_to_openai_compatible_and_reverse(
 	fixture
 		.migrate_excluding(&[
 			("registry", "0083_keyless_openai_compatible"),
+			("registry", "0087_model_config_keys"),
 			("knowledge", "0061_keyless_openai_compatible"),
 		])
 		.await;
