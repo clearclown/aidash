@@ -1051,6 +1051,17 @@ async fn a_reference_document_page_names_its_agent_version_and_original() {
 	let document = reference_document("scan.pdf", "");
 	scope.documents = vec![document.clone()];
 	scope.rendered = Some(Vec::new());
+	// The Run's pinned model reads PNG pages.
+	let now = chrono::Utc::now();
+	for saved in &mut scope.snapshot.as_mut().unwrap().definitions {
+		if saved.definition.kind == "model" {
+			saved.definition.config["modalities"] = json!(["text", "image"]);
+			saved.definition.config["media_routes"] = json!([{
+				"tag": "fixture/png", "formats": ["image/png"], "source": "fixture",
+				"verified_at": now, "expires_at": now + chrono::Duration::hours(1)
+			}]);
+		}
+	}
 	// Act
 	let result = invoke(
 		&mut scope,

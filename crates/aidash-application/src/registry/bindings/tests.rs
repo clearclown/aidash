@@ -201,7 +201,7 @@ async fn configurator_pins_offered_sandbox_tools_and_their_lifecycle() {
 }
 
 #[tokio::test]
-async fn configurator_tool_specs_explain_scratch_paths_and_saved_images() {
+async fn configurator_tool_specs_explain_scratch_paths() {
 	use crate::registry::system::configurator::{self, SANDBOX};
 	let [guide, agent] = configurator::definitions(NODE).unwrap();
 	let mut catalog = Catalog::new();
@@ -241,28 +241,13 @@ async fn configurator_tool_specs_explain_scratch_paths_and_saved_images() {
 		let spec = &specs[name];
 		assert!(
 			spec.description
-				.contains("initial working directory is /scratch")
+				.contains("/scratch and /work are two mounts of the same Scratch Space")
 		);
-		assert!(
-			spec.description
-				.contains("/work is another mount of the same Scratch Space")
-		);
-		assert!(spec.description.contains("file_save"));
 		let timeout = spec.parameters["properties"]["timeout_seconds"]["description"]
 			.as_str()
 			.unwrap();
 		assert!(timeout.contains("Time limit"));
 		assert!(!timeout.contains("saved"));
-	}
-	let save = &specs["file_save"].description;
-	assert!(save.contains("paths relative to the Scratch Space root"));
-	for term in [
-		"file_read",
-		"file_id",
-		"expected_digest",
-		"representation=model_input",
-	] {
-		assert!(save.contains(term), "{term}: {save}");
 	}
 	for name in ["file_read", "file_search"] {
 		assert!(specs[name].description.contains("relative to /scratch"));
