@@ -17,6 +17,8 @@ use tokio::{sync::watch, time::Instant};
 pub struct Settings {
 	pub recovery: Duration,
 	pub fallback: Duration,
+	/// Interval between stream reads; the first read follows each connection.
+	pub status: Duration,
 	pub test_pause_file: Option<PathBuf>,
 	pub test_after_ack_pause_file: Option<PathBuf>,
 }
@@ -81,6 +83,9 @@ impl Runtime {
 					);
 					let mut observation = Instant::now();
 					let mut publish_after = Instant::now();
+					let mut position = None;
+					let mut position_read = Instant::now();
+					let mut status_after = Instant::now();
 					let mut publish_backoff = Duration::from_millis(500);
 					let mut ticks = tokio::time::interval(Duration::from_millis(250));
 					ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -96,14 +101,39 @@ impl Runtime {
 						{
 							break;
 						}
+						if Instant::now() >= status_after {
+							// Without a fresh position no message is treated as lost;
+							// database recovery still delivers in the meantime.
+							match broker.status().await {
+								Ok(status) => {
+									position = Some(status.position);
+									position_read = Instant::now();
+									stream_gauges(&status);
+								}
+								Err(error) => {
+									tracing::debug!(%error, "activation stream status skipped");
+									// A position kept across failing reads may describe a
+									// stream that has since been recreated; judging messages
+									// lost against it would replace live ones every tick.
+									if position_read.elapsed() > self.settings.status * 2 {
+										position = None;
+									}
+								}
+							}
+							status_after = Instant::now() + self.settings.status;
+						}
 						if Instant::now() < publish_after {
 							continue;
 						}
-						match activation::publish(self.repository.as_ref(), broker.as_ref()).await {
+						match activation::publish(
+							self.repository.as_ref(),
+							broker.as_ref(),
+							position,
+						)
+						.await
+						{
 							Ok(Publication::Backpressured) => {
 								// Consumers must keep draining retained messages to free capacity.
-								metrics::counter!("aidash_activation_publish_errors_total")
-									.increment(1);
 								publish_after = Instant::now() + publish_backoff;
 								publish_backoff = (publish_backoff * 2).min(Duration::from_secs(5));
 							}
@@ -126,8 +156,6 @@ impl Runtime {
 							Err(aidash_application::Error::TransactionPending) => {}
 							Err(error) => {
 								tracing::warn!(%error, "activation publication failed; durable obligations retained");
-								metrics::counter!("aidash_activation_publish_errors_total")
-									.increment(1);
 								break;
 							}
 						}
@@ -358,6 +386,20 @@ impl Contention {
 		*self = Self::default();
 	}
 }
+/// Operator view of the stream (#1203). A rising oldest-message age, or notification
+/// claims that stop while recovery claims continue, means event delivery has stalled.
+fn stream_gauges(status: &StreamStatus) {
+	metrics::gauge!("aidash_activation_stream_messages").set(status.messages as f64);
+	metrics::gauge!("aidash_activation_stream_bytes").set(status.bytes as f64);
+	let age = status.oldest.map_or(0., |oldest| {
+		(chrono::Utc::now() - oldest).num_milliseconds().max(0) as f64 / 1000.
+	});
+	metrics::gauge!("aidash_activation_oldest_message_age_seconds").set(age);
+	if let Some(pending) = status.consumer_pending {
+		metrics::gauge!("aidash_activation_consumer_pending").set(pending as f64);
+	}
+}
+
 async fn stopped(receiver: &mut watch::Receiver<bool>) {
 	while !*receiver.borrow_and_update() {
 		if receiver.changed().await.is_err() {

@@ -34,8 +34,6 @@ class LocalActivationTest(unittest.TestCase):
         settings = {
             'AIDASH_DEPLOYMENT_ID': 'aidash://activation-fixture',
             'AIDASH_ACTIVATION_NAMESPACE': 'local-activation-fixture',
-            'AIDASH_ACTIVATION_MAX_AGE_SECONDS': '3600',
-            'AIDASH_ACTIVATION_MAX_BYTES': '10485760',
             'AIDASH_ACTIVATION_REPLICAS': '3',
             'AIDASH_ACTIVATION_NATS_URL': 'nats://activation-fixture:4222',
         }
