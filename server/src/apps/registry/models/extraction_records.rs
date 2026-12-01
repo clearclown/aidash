@@ -8,7 +8,7 @@ use aidash_domain::registry::{
 	DocumentOriginal,
 	knowledge::{
 		NewExtraction,
-		extraction::{DocumentExtraction, ExtractionDetails, ExtractionState},
+		extraction::{DocumentExtraction, ExtractionDetails, ExtractionState, Unsettled},
 	},
 };
 use reinhardt::db::backends::TransactionExecutor;
@@ -45,6 +45,8 @@ fn selected() -> SelectStatement {
 				"details",
 				"text_size",
 				"text_sha256",
+				"waits",
+				"retry_at",
 			]
 			.map(Alias::new),
 		)
@@ -73,6 +75,11 @@ fn parse(row: &Value) -> Result<(usize, DocumentExtraction)> {
 			details,
 			text_size: row["text_size"].as_u64(),
 			text_digest: row["text_sha256"].as_str().map(str::to_owned),
+			waits: row["waits"]
+				.as_u64()
+				.and_then(|waits| u32::try_from(waits).ok())
+				.unwrap_or_default(),
+			retry_at: serde_json::from_value(row["retry_at"].clone()).map_err(|_| invalid())?,
 		},
 	))
 }
@@ -108,18 +115,21 @@ pub(crate) async fn read_in(
 		.collect()
 }
 
-/// How many of `entry`'s documents are still being extracted, in the Tenant
-/// of the transaction's scope; Runs of an Agent version wait until none are
-/// (#1168).
-pub(crate) async fn extracting_in(
+/// Which of `entry`'s documents keep its Runs from starting, in the Tenant of
+/// the transaction's scope: still extracting or cancelled (#1168).
+pub(crate) async fn unsettled_in(
 	tx: &mut dyn TransactionExecutor,
 	entry: &Entry,
-) -> Result<usize> {
-	Ok(read_in(tx, entry)
-		.await?
-		.iter()
-		.filter(|(_, extraction)| extraction.state == ExtractionState::Extracting)
-		.count())
+) -> Result<Unsettled> {
+	let mut unsettled = Unsettled::default();
+	for (_, extraction) in read_in(tx, entry).await? {
+		match extraction.state {
+			ExtractionState::Extracting => unsettled.extracting += 1,
+			ExtractionState::Cancelled => unsettled.cancelled += 1,
+			ExtractionState::Ready | ExtractionState::Failed => {}
+		}
+	}
+	Ok(unsettled)
 }
 
 /// Record the extractions a registration starts, in the Tenant of the
@@ -161,6 +171,7 @@ async fn insert_row(
 				"media_type",
 				"state",
 				"details",
+				"waits",
 				"updated_at",
 			]
 			.map(Alias::new),
@@ -176,6 +187,7 @@ async fn insert_row(
 			reinhardt::query::IntoValue::into_value(extraction.media_type.clone()),
 			reinhardt::query::IntoValue::into_value(extraction.state.as_str().to_owned()),
 			reinhardt::query::IntoValue::into_value(json!({})),
+			reinhardt::query::IntoValue::into_value(0_i32),
 			reinhardt::query::IntoValue::into_value(now),
 		])
 		.build(PostgresQueryBuilder);
@@ -192,6 +204,8 @@ pub struct Claimed {
 	pub(crate) document_index: i32,
 	pub(crate) original: DocumentOriginal,
 	pub(crate) media_type: String,
+	/// How many times in a row it waited before this attempt.
+	pub(crate) waits: u32,
 	pub(crate) claimed_until: chrono::DateTime<chrono::Utc>,
 }
 
@@ -212,6 +226,7 @@ pub(crate) async fn claim(
 				"original_sha256",
 				"original_size",
 				"media_type",
+				"waits",
 			]
 			.map(Alias::new),
 		)
@@ -221,6 +236,11 @@ pub(crate) async fn claim(
 			Expr::col("claimed_until")
 				.is_null()
 				.or(Expr::col("claimed_until").lt(Expr::value(now))),
+		)
+		.and_where(
+			Expr::col("retry_at")
+				.is_null()
+				.or(Expr::col("retry_at").lte(Expr::value(now))),
 		)
 		.order_by(Alias::new("updated_at"), reinhardt::query::Order::Asc)
 		.limit(1)
@@ -251,6 +271,10 @@ pub(crate) async fn claim(
 			size: row["original_size"].as_u64().ok_or_else(invalid)?,
 		},
 		media_type: row["media_type"].as_str().ok_or_else(invalid)?.to_owned(),
+		waits: row["waits"]
+			.as_u64()
+			.and_then(|waits| u32::try_from(waits).ok())
+			.ok_or_else(invalid)?,
 		claimed_until: now + lease,
 	};
 	let mut update = Query::update();
@@ -330,6 +354,11 @@ pub(crate) async fn ready(
 		)
 		.value(Alias::new("text_size"), Expr::value(size))
 		.value(Alias::new("text_sha256"), Expr::value(sha256.clone()))
+		.value(Alias::new("waits"), Expr::value(0_i32))
+		.value(
+			Alias::new("retry_at"),
+			Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
+		)
 		.value(
 			Alias::new("claimed_until"),
 			Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
@@ -374,33 +403,40 @@ pub(crate) async fn ready(
 }
 
 /// Mark the extraction failed with the document's own reason, or leave it
-/// `extracting` with the reason it waits and try again after `retry`.
+/// `extracting` with the reason it waits and try it again after the next
+/// wait: 60 s, doubling with each wait in a row, at most an hour (#1168). An
+/// extraction is never given up; the person who registered the version may
+/// cancel it or have it tried at once.
 pub(crate) async fn unfinished(
 	tx: &mut dyn TransactionExecutor,
 	claimed: &Claimed,
 	reason: &str,
-	retry: Option<chrono::Duration>,
+	waits: bool,
 ) -> Result<bool> {
+	use aidash_domain::registry::knowledge::extraction::retry_delay_seconds;
+	let now = chrono::Utc::now();
+	let none = Option::<chrono::DateTime<chrono::Utc>>::None;
 	let mut update = Query::update();
 	update
 		.table(table())
 		.value(Alias::new("reason"), Expr::value(reason.to_owned()))
-		.value(Alias::new("updated_at"), Expr::value(chrono::Utc::now()));
-	match retry {
-		Some(after) => {
-			update.value(
-				Alias::new("claimed_until"),
-				Expr::value(chrono::Utc::now() + after),
+		.value(Alias::new("claimed_until"), Expr::value(none))
+		.value(Alias::new("updated_at"), Expr::value(now));
+	if waits {
+		let delay = i64::try_from(retry_delay_seconds(claimed.waits)).unwrap_or(i64::MAX);
+		update
+			.value(
+				Alias::new("retry_at"),
+				Expr::value(now + chrono::Duration::seconds(delay)),
+			)
+			.value(
+				Alias::new("waits"),
+				Expr::value(i32::try_from(claimed.waits.saturating_add(1)).unwrap_or(i32::MAX)),
 			);
-		}
-		None => {
-			update
-				.value(Alias::new("state"), ExtractionState::Failed.as_str())
-				.value(
-					Alias::new("claimed_until"),
-					Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
-				);
-		}
+	} else {
+		update
+			.value(Alias::new("state"), ExtractionState::Failed.as_str())
+			.value(Alias::new("retry_at"), Expr::value(none));
 	}
 	held(&mut update, claimed, Some(claimed.claimed_until));
 	let (sql, values) = update.build(PostgresQueryBuilder);
@@ -409,6 +445,80 @@ pub(crate) async fn unfinished(
 		.await?
 		.rows_affected
 		== 1)
+}
+
+/// Stop a waiting extraction of `entry`'s document `index`, in the Tenant of
+/// the transaction's scope: it becomes `cancelled` and Runs of the version
+/// are refused until it is retried. A worker running it keeps no result, as
+/// its completion needs the row still `extracting`. `false` if the document
+/// is not `extracting`.
+pub(crate) async fn cancel(
+	tx: &mut dyn TransactionExecutor,
+	entry: &Entry,
+	index: usize,
+) -> Result<bool> {
+	let none = Option::<chrono::DateTime<chrono::Utc>>::None;
+	let mut update = Query::update();
+	update
+		.table(table())
+		.value(Alias::new("state"), ExtractionState::Cancelled.as_str())
+		.value(Alias::new("claimed_until"), Expr::value(none))
+		.value(Alias::new("retry_at"), Expr::value(none))
+		.value(Alias::new("updated_at"), Expr::value(chrono::Utc::now()))
+		.and_where(Expr::col("state").eq(ExtractionState::Extracting.as_str()));
+	of_document(&mut update, entry, index)?;
+	let (sql, values) = update.build(PostgresQueryBuilder);
+	Ok(tx
+		.execute(&sql, convert_values(values))
+		.await?
+		.rows_affected
+		== 1)
+}
+
+/// Have a waiting or cancelled extraction of `entry`'s document `index` tried
+/// at once, with its waits counted again from the first. One a worker is
+/// running keeps that claim. `false` if the document is neither.
+pub(crate) async fn retry_now(
+	tx: &mut dyn TransactionExecutor,
+	entry: &Entry,
+	index: usize,
+) -> Result<bool> {
+	let mut update = Query::update();
+	update
+		.table(table())
+		.value(Alias::new("state"), ExtractionState::Extracting.as_str())
+		.value(
+			Alias::new("retry_at"),
+			Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
+		)
+		.value(Alias::new("waits"), Expr::value(0_i32))
+		.value(Alias::new("updated_at"), Expr::value(chrono::Utc::now()))
+		.and_where(Expr::col("state").is_in([
+			ExtractionState::Extracting.as_str(),
+			ExtractionState::Cancelled.as_str(),
+		]));
+	of_document(&mut update, entry, index)?;
+	let (sql, values) = update.build(PostgresQueryBuilder);
+	Ok(tx
+		.execute(&sql, convert_values(values))
+		.await?
+		.rows_affected
+		== 1)
+}
+
+fn of_document(
+	update: &mut reinhardt::query::UpdateStatement,
+	entry: &Entry,
+	index: usize,
+) -> Result<()> {
+	let index = i32::try_from(index)
+		.map_err(|_| Error::NotFound("Reference Document unavailable".into()))?;
+	update
+		.and_where(Expr::col("tenant").eq(Expr::cust(SCOPE_TENANT)))
+		.and_where(Expr::col("agent_id").eq(Expr::value(&entry.id)))
+		.and_where(Expr::col("agent_version").eq(Expr::value(&entry.version)))
+		.and_where(Expr::col("document_index").eq(Expr::value(index)));
+	Ok(())
 }
 
 /// Copy `original`'s extractions and stored texts to the installed `copy` in
@@ -432,6 +542,8 @@ pub(crate) async fn copy(
 		details: Value,
 		text_size: Option<i64>,
 		text_sha256: Option<String>,
+		waits: i32,
+		retry_at: Option<chrono::DateTime<chrono::Utc>>,
 	}
 	let tenant = super::transaction_records::scope_tenant(&mut **tx).await?;
 	let mut query = Query::select()
@@ -446,6 +558,8 @@ pub(crate) async fn copy(
 				"details",
 				"text_size",
 				"text_sha256",
+				"waits",
+				"retry_at",
 			]
 			.map(Alias::new),
 		)
@@ -494,6 +608,8 @@ pub(crate) async fn copy(
 					"details",
 					"text_size",
 					"text_sha256",
+					"waits",
+					"retry_at",
 					"updated_at",
 				]
 				.map(Alias::new),
@@ -512,6 +628,8 @@ pub(crate) async fn copy(
 				reinhardt::query::IntoValue::into_value(row.details),
 				reinhardt::query::IntoValue::into_value(row.text_size),
 				reinhardt::query::IntoValue::into_value(row.text_sha256),
+				reinhardt::query::IntoValue::into_value(row.waits),
+				reinhardt::query::IntoValue::into_value(row.retry_at),
 				reinhardt::query::IntoValue::into_value(now),
 			])
 			.build(PostgresQueryBuilder);

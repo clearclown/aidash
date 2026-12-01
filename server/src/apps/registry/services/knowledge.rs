@@ -382,11 +382,74 @@ impl PersonalAgents {
 		id: &str,
 		version: &str,
 	) -> Result<crate::apps::registry::serializers::knowledge::PersonalDocuments> {
-		use crate::apps::registry::models::{Definition, extraction_records, transaction_records};
-		use crate::apps::registry::serializers::knowledge::{
-			PersonalDocumentState, PersonalDocuments,
-		};
-		use aidash_domain::registry::{ReferenceDocument, knowledge::extraction::ExtractionState};
+		let (access, listed) = self.registered_documents(actor, id, version).await?;
+		let result = listed.map(|listed| listed.view());
+		access.finish(result).await
+	}
+
+	/// Stop a waiting extraction of the document at `document` in the
+	/// version's list (#1168): Runs of the version are refused until it is
+	/// retried.
+	pub(crate) async fn cancel_document(
+		&self,
+		actor: crate::authorization::identity::Actor,
+		id: &str,
+		version: &str,
+		document: usize,
+	) -> Result<crate::apps::registry::serializers::knowledge::PersonalDocuments> {
+		use crate::apps::registry::models::extraction_records;
+		let (mut access, listed) = self.registered_documents(actor, id, version).await?;
+		let result = async {
+			let mut listed = listed?;
+			let (source, index) = listed.extraction(document, cancellable)?;
+			if !extraction_records::cancel(&mut **access.tx, &source, index).await? {
+				return Err(Error::Conflict(
+					"DOCUMENT_STATE: only a document still being extracted can be cancelled".into(),
+				));
+			}
+			listed.reread(&mut **access.tx).await?;
+			Ok(listed.view())
+		}
+		.await;
+		access.finish(result).await
+	}
+
+	/// Have a waiting or cancelled extraction of the document at `document`
+	/// tried at once (#1168).
+	pub(crate) async fn retry_document(
+		&self,
+		actor: crate::authorization::identity::Actor,
+		id: &str,
+		version: &str,
+		document: usize,
+	) -> Result<crate::apps::registry::serializers::knowledge::PersonalDocuments> {
+		use crate::apps::registry::models::extraction_records;
+		let (mut access, listed) = self.registered_documents(actor, id, version).await?;
+		let result = async {
+			let mut listed = listed?;
+			let (source, index) = listed.extraction(document, retriable)?;
+			if !extraction_records::retry_now(&mut **access.tx, &source, index).await? {
+				return Err(Error::Conflict(
+					"DOCUMENT_STATE: only a waiting or cancelled extraction can be retried".into(),
+				));
+			}
+			listed.reread(&mut **access.tx).await?;
+			Ok(listed.view())
+		}
+		.await;
+		access.finish(result).await
+	}
+
+	/// The documents of a version the actor registered, with the open access
+	/// the caller finishes. Only that person sees them, so anyone else is told
+	/// the agent is unavailable.
+	async fn registered_documents(
+		&self,
+		actor: crate::authorization::identity::Actor,
+		id: &str,
+		version: &str,
+	) -> Result<(crate::authorization::access::Access, Result<Listed>)> {
+		use crate::apps::registry::models::Definition;
 		use reinhardt::query::{
 			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 		};
@@ -395,7 +458,7 @@ impl PersonalAgents {
 		};
 		let f = &self.runtime;
 		let mut access = crate::authorization::access::Access::begin(&f.store, &identity).await?;
-		let result: Result<PersonalDocuments> = async {
+		let listed = async {
 			let unavailable = || Error::NotFound("personal agent unavailable".into());
 			let registered: Option<i32> = crate::database::native::query_scalar(
 				&Query::select()
@@ -422,67 +485,181 @@ impl PersonalAgents {
 			let entry = Definition::read_in(&mut **access.tx, id, version)
 				.await
 				.map_err(|_| unavailable())?;
-			let mut states = Vec::new();
-			for binding in entry.config["bindings"].as_array().into_iter().flatten() {
-				if binding["kind"] != "source" {
-					continue;
-				}
-				let (Some(source_id), Some(source_version)) = (
-					binding["target"]["id"].as_str(),
-					binding["target"]["version"].as_str(),
-				) else {
-					continue;
-				};
-				let source =
-					Definition::read_in(&mut **access.tx, source_id, source_version).await?;
-				let Some(stored) =
-					transaction_records::documents(&mut **access.tx, &source).await?
-				else {
-					continue;
-				};
-				let stored: Vec<ReferenceDocument> = serde_json::from_value(stored)?;
-				let mut extractions: std::collections::BTreeMap<_, _> =
-					extraction_records::read_in(&mut **access.tx, &source)
-						.await?
-						.into_iter()
-						.collect();
-				for (index, document) in stored.into_iter().enumerate() {
-					let extraction = extractions.remove(&index);
-					let (state, reason, details) = match extraction {
-						Some(extraction) => {
-							(extraction.state, extraction.reason, extraction.details)
-						}
-						None => (
-							ExtractionState::Ready,
-							None,
-							aidash_domain::registry::knowledge::extraction::ExtractionDetails {
-								pages: document.pages,
-								..Default::default()
-							},
-						),
-					};
-					states.push(PersonalDocumentState {
-						name: document.name,
-						media_type: document.media_type,
-						state: state.as_str().into(),
-						reason,
-						pages: details.pages,
-						pages_without_text: details.pages_without_text,
-						skipped_pages: details.skipped_pages,
-					});
-				}
-			}
-			let extracting = states
-				.iter()
-				.filter(|document| document.state == ExtractionState::Extracting.as_str())
-				.count();
-			Ok(PersonalDocuments {
-				documents: states,
-				extracting,
-			})
+			Listed::read(&mut **access.tx, &entry).await
 		}
 		.await;
-		access.finish(result).await
+		Ok((access, listed))
+	}
+}
+
+use aidash_domain::registry::knowledge::extraction::{
+	DocumentExtraction, ExtractionState, cancellable, retriable,
+};
+
+/// The Reference Documents of a personal Agent version, in the order the
+/// status lists them: by Source binding, then by document index. A version
+/// never changes, so a position names the same document every time.
+struct Listed {
+	documents: Vec<ListedDocument>,
+}
+
+struct ListedDocument {
+	source: Entry,
+	index: usize,
+	name: String,
+	media_type: String,
+	pages: Option<u32>,
+	/// `None` for a document sent with its text.
+	extraction: Option<DocumentExtraction>,
+}
+
+impl Listed {
+	async fn read(
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		entry: &Entry,
+	) -> Result<Self> {
+		use crate::apps::registry::models::{Definition, extraction_records, transaction_records};
+		use aidash_domain::registry::ReferenceDocument;
+		let mut documents = Vec::new();
+		for binding in entry.config["bindings"].as_array().into_iter().flatten() {
+			if binding["kind"] != "source" {
+				continue;
+			}
+			let (Some(source_id), Some(source_version)) = (
+				binding["target"]["id"].as_str(),
+				binding["target"]["version"].as_str(),
+			) else {
+				continue;
+			};
+			let source = Definition::read_in(tx, source_id, source_version).await?;
+			let Some(stored) = transaction_records::documents(tx, &source).await? else {
+				continue;
+			};
+			let stored: Vec<ReferenceDocument> = serde_json::from_value(stored)?;
+			let mut extractions: std::collections::BTreeMap<_, _> =
+				extraction_records::read_in(tx, &source)
+					.await?
+					.into_iter()
+					.collect();
+			for (index, document) in stored.into_iter().enumerate() {
+				documents.push(ListedDocument {
+					source: source.clone(),
+					index,
+					name: document.name,
+					media_type: document.media_type,
+					pages: document.pages,
+					extraction: extractions.remove(&index),
+				});
+			}
+		}
+		Ok(Self { documents })
+	}
+
+	/// Read the extractions again after a change.
+	async fn reread(
+		&mut self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	) -> Result<()> {
+		use crate::apps::registry::models::extraction_records;
+		let mut sources: Vec<Entry> = Vec::new();
+		for document in &self.documents {
+			if !sources.iter().any(|source| {
+				source.id == document.source.id && source.version == document.source.version
+			}) {
+				sources.push(document.source.clone());
+			}
+		}
+		for source in sources {
+			let mut extractions: std::collections::BTreeMap<_, _> =
+				extraction_records::read_in(tx, &source)
+					.await?
+					.into_iter()
+					.collect();
+			for document in self.documents.iter_mut().filter(|document| {
+				document.source.id == source.id && document.source.version == source.version
+			}) {
+				document.extraction = extractions.remove(&document.index);
+			}
+		}
+		Ok(())
+	}
+
+	/// The Source and index of the document at `position`, if its extraction
+	/// is in a state `allowed` accepts.
+	fn extraction(
+		&self,
+		position: usize,
+		allowed: fn(ExtractionState) -> bool,
+	) -> Result<(Entry, usize)> {
+		let document = self
+			.documents
+			.get(position)
+			.ok_or_else(|| Error::NotFound("Reference Document unavailable".into()))?;
+		match &document.extraction {
+			Some(extraction) if allowed(extraction.state) => {
+				Ok((document.source.clone(), document.index))
+			}
+			_ => Err(Error::Conflict(format!(
+				"DOCUMENT_STATE: {} is {}",
+				document.name,
+				document
+					.extraction
+					.as_ref()
+					.map_or(ExtractionState::Ready, |extraction| extraction.state)
+					.as_str()
+			))),
+		}
+	}
+
+	fn view(&self) -> crate::apps::registry::serializers::knowledge::PersonalDocuments {
+		use crate::apps::registry::serializers::knowledge::{
+			PersonalDocumentState, PersonalDocuments,
+		};
+		let documents: Vec<PersonalDocumentState> = self
+			.documents
+			.iter()
+			.enumerate()
+			.map(|(id, document)| {
+				let extraction = document.extraction.clone();
+				let state = extraction
+					.as_ref()
+					.map_or(ExtractionState::Ready, |extraction| extraction.state);
+				let details = extraction
+					.as_ref()
+					.map(|extraction| extraction.details.clone())
+					.unwrap_or_default();
+				PersonalDocumentState {
+					id,
+					name: document.name.clone(),
+					media_type: document.media_type.clone(),
+					state: state.as_str().into(),
+					reason: extraction
+						.as_ref()
+						.and_then(|extraction| extraction.reason.clone()),
+					// Only a waiting extraction has a next try.
+					retry_at: extraction
+						.as_ref()
+						.filter(|extraction| extraction.state == ExtractionState::Extracting)
+						.and_then(|extraction| extraction.retry_at),
+					cancellable: cancellable(state) && extraction.is_some(),
+					retriable: retriable(state) && extraction.is_some(),
+					pages: details.pages.or(document.pages),
+					pages_without_text: details.pages_without_text,
+					skipped_pages: details.skipped_pages,
+				}
+			})
+			.collect();
+		let count = |state: ExtractionState| {
+			documents
+				.iter()
+				.filter(|document| document.state == state.as_str())
+				.count()
+		};
+		PersonalDocuments {
+			extracting: count(ExtractionState::Extracting),
+			cancelled: count(ExtractionState::Cancelled),
+			documents,
+		}
 	}
 }
 

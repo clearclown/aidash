@@ -33,7 +33,7 @@ pub struct AgentKnowledgeExtraction {
 	pub original_size: i64,
 	#[field(field_type = "text")]
 	pub media_type: String,
-	/// `extracting`, `ready` or `failed`.
+	/// `extracting`, `ready`, `failed` or `cancelled`.
 	#[field(field_type = "text")]
 	pub state: String,
 	/// Why the extraction waits or failed.
@@ -49,6 +49,13 @@ pub struct AgentKnowledgeExtraction {
 	/// Until when a worker holds the extraction.
 	#[field(null = true)]
 	pub claimed_until: Option<DateTime<Utc>>,
+	/// How many times in a row the extraction waited on something outside
+	/// the document; its next wait doubles, to at most an hour.
+	#[field]
+	pub waits: i32,
+	/// When a waiting extraction is tried again.
+	#[field(null = true)]
+	pub retry_at: Option<DateTime<Utc>>,
 	#[field]
 	pub updated_at: DateTime<Utc>,
 }

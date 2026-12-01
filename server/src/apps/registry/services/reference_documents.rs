@@ -53,8 +53,6 @@ const TEXT: &str = "text/plain";
 const LEASE_SECONDS: i64 = 600;
 /// How often a held claim is renewed: well inside its lease.
 const RENEW: Duration = Duration::from_secs(120);
-/// How long an extraction that could not run waits before it is tried again.
-const RETRY_SECONDS: i64 = 60;
 
 const MAINTENANCE: TenancyScope = TenancyScope::Deployment(
 	aidash_application::tenancy::DeploymentScopeReason::CapabilityMaintenance,
@@ -369,16 +367,10 @@ pub async fn work_once(
 				extraction_records::ready(tx, &claimed, text, &details).await
 			}
 			Settlement::Failed(reason) => {
-				extraction_records::unfinished(tx, &claimed, &reason, None).await
+				extraction_records::unfinished(tx, &claimed, &reason, false).await
 			}
 			Settlement::Retry(reason) => {
-				extraction_records::unfinished(
-					tx,
-					&claimed,
-					&reason,
-					Some(chrono::Duration::seconds(RETRY_SECONDS)),
-				)
-				.await
+				extraction_records::unfinished(tx, &claimed, &reason, true).await
 			}
 		})
 		.await?;

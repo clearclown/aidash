@@ -40,15 +40,14 @@ impl BindingCatalog for LookupCatalog<'_> {
 			aidash_domain::registry::bindings::sources::validate_definition(definition)?;
 		// A Run of an Agent version starts once its uploaded Reference Documents
 		// are extracted, so what it is sent never changes between its steps
-		// (#1168, #624). The caller may try again later.
+		// (#1168, #624). The caller may try again later; a cancelled document waits
+		// until the person who registered the version retries it.
 		if descriptor.is_some_and(|descriptor| {
 			matches!(descriptor.source, NativeSource::PrivateReferences { .. })
 		}) {
-			let extracting = self.definitions.extracting_documents(definition).await?;
-			if extracting > 0 {
-				return Err(Error::Conflict(format!(
-					"REFERENCE_DOCUMENTS_EXTRACTING: {extracting} Reference Documents of this Agent version are still being extracted; try again once they are ready"
-				)));
+			let unsettled = self.definitions.unsettled_documents(definition).await?;
+			if let Some(refusal) = unsettled.refusal() {
+				return Err(Error::Conflict(refusal));
 			}
 		}
 		Ok(())

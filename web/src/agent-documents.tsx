@@ -135,20 +135,30 @@ export function AgentDocuments({
 }
 
 type DocumentState = {
+  id: number;
   name: string;
   media_type: string;
   state: string;
   reason?: string | null;
+  retry_at?: string | null;
+  cancellable: boolean;
+  retriable: boolean;
   pages?: number | null;
   pages_without_text: number[];
   skipped_pages: number[];
 };
-type DocumentStates = { documents: DocumentState[]; extracting: number };
+type DocumentStates = {
+  documents: DocumentState[];
+  extracting: number;
+  cancelled: number;
+};
 
 /**
  * Follows the extraction of a new Agent version's uploaded Reference
  * Documents (#1168): the server extracts them after registration, and Runs of
- * the version start once none is still being extracted.
+ * the version start once none is still being extracted or cancelled. An
+ * extraction that waits on the Runner shows why and when it is tried again;
+ * the person who registered the agent may cancel it or try it now.
  */
 export function DocumentExtraction({
   id,
@@ -161,14 +171,16 @@ export function DocumentExtraction({
   const ja = locale === "ja-JP";
   const [status, setStatus] = useState<DocumentStates | null>(null);
   const [error, setError] = useState("");
+  const [acting, setActing] = useState(false);
+  // A new poll starts after each cancel or retry.
+  const [round, setRound] = useState(0);
+  const base = `/api/agents/personal/${encodeURIComponent(id)}/${encodeURIComponent(version)}/documents`;
   useEffect(() => {
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
       try {
-        const next = await apiFetch<DocumentStates>(
-          `/api/agents/personal/${encodeURIComponent(id)}/${encodeURIComponent(version)}/documents`,
-        );
+        const next = await apiFetch<DocumentStates>(base);
         if (stopped) return;
         setStatus(next);
         setError("");
@@ -184,37 +196,98 @@ export function DocumentExtraction({
       stopped = true;
       if (timer) clearTimeout(timer);
     };
-  }, [id, version]);
-  if (error) return <Alert>{error}</Alert>;
-  if (!status) return null;
-  const done = status.documents.length - status.extracting;
+  }, [base, round]);
+  const act = async (document: DocumentState, action: "cancel" | "retry") => {
+    setActing(true);
+    try {
+      setStatus(
+        await apiFetch<DocumentStates>(`${base}/${document.id}/${action}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        }),
+      );
+      setError("");
+      setRound((value) => value + 1);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setActing(false);
+    }
+  };
+  if (!status) return error ? <Alert>{error}</Alert> : null;
+  const done = status.documents.length - status.extracting - status.cancelled;
+  const at = (value: string) =>
+    new Date(value).toLocaleString(locale, {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  const describe = (document: DocumentState) => {
+    switch (document.state) {
+      case "extracting":
+        return document.retry_at
+          ? `${ja ? "待機中" : "waiting"}${document.reason ? ` (${document.reason})` : ""} · ${ja ? "次の試行" : "next try"} ${at(document.retry_at)}`
+          : ja
+            ? "抽出中"
+            : "extracting";
+      case "cancelled":
+        return `${ja ? "取り消しました" : "cancelled"}${document.reason ? ` (${document.reason})` : ""}`;
+      case "failed":
+        return `${ja ? "読み取れません" : "could not be read"}${document.reason ? ` (${document.reason})` : ""}`;
+      default:
+        return `${document.pages ? `${document.pages} ${ja ? "ページ" : "pages"}` : ja ? "完了" : "ready"}${
+          document.skipped_pages.length
+            ? ` · ${ja ? "飛ばしたページ" : "skipped pages"}: ${document.skipped_pages.join(", ")}`
+            : ""
+        }`;
+    }
+  };
   return (
     <Group legend={ja ? "資料の抽出" : "Document extraction"}>
+      {error && <Alert>{error}</Alert>}
       <Hint role="status">
-        {status.extracting > 0
+        {status.cancelled > 0
           ? ja
-            ? `${status.documents.length} 件中 ${done} 件を抽出しました。すべて終わるとこのエージェントを実行できます。`
-            : `${done} of ${status.documents.length} documents extracted. The agent can run once all are done.`
-          : ja
-            ? "すべての資料の抽出が終わりました。"
-            : "Every document is extracted."}
+            ? `${status.cancelled} 件の抽出を取り消しました。再試行するまでこのエージェントは実行できません。`
+            : `${status.cancelled} extractions are cancelled. The agent cannot run until they are retried.`
+          : status.extracting > 0
+            ? ja
+              ? `${status.documents.length} 件中 ${done} 件を抽出しました。すべて終わるとこのエージェントを実行できます。`
+              : `${done} of ${status.documents.length} documents extracted. The agent can run once all are done.`
+            : ja
+              ? "すべての資料の抽出が終わりました。"
+              : "Every document is extracted."}
       </Hint>
       <ul className="grid min-w-0 gap-1">
-        {status.documents.map((document, index) => (
-          <li key={`${index}-${document.name}`} className="min-w-0 text-sm">
+        {status.documents.map((document) => (
+          <li key={document.id} className="min-w-0 text-sm">
             {document.name}
             {" · "}
-            {document.state === "extracting"
-              ? ja
-                ? "抽出中"
-                : "extracting"
-              : document.state === "failed"
-                ? `${ja ? "読み取れません" : "could not be read"}${document.reason ? ` (${document.reason})` : ""}`
-                : `${document.pages ? `${document.pages} ${ja ? "ページ" : "pages"}` : ja ? "完了" : "ready"}${
-                    document.skipped_pages.length
-                      ? ` · ${ja ? "飛ばしたページ" : "skipped pages"}: ${document.skipped_pages.join(", ")}`
-                      : ""
-                  }`}
+            {describe(document)}
+            {document.cancellable && (
+              <Button
+                variant="ghost"
+                size="sm"
+                type="button"
+                disabled={acting}
+                onClick={() => void act(document, "cancel")}
+              >
+                {ja ? "取り消す" : "Cancel"}
+              </Button>
+            )}
+            {document.retriable &&
+              (document.state === "cancelled" || document.retry_at) && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  type="button"
+                  disabled={acting}
+                  onClick={() => void act(document, "retry")}
+                >
+                  {ja ? "今すぐ再試行" : "Retry now"}
+                </Button>
+              )}
           </li>
         ))}
       </ul>

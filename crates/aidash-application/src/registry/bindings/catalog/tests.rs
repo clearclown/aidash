@@ -1,15 +1,17 @@
 use super::*;
 use serde_json::json;
 
-/// A lookup that only counts a private Source's documents still extracting.
-struct Extracting(usize);
+use aidash_domain::registry::knowledge::extraction::Unsettled;
+
+/// A lookup that only counts a private Source's unsettled documents.
+struct Extracting(Unsettled);
 
 #[async_trait]
 impl DefinitionLookup for Extracting {
 	async fn definition(&mut self, _: &str, _: &str) -> Result<Entry> {
 		unreachable!("the Source is given")
 	}
-	async fn extracting_documents(&mut self, _: &Entry) -> Result<usize> {
+	async fn unsettled_documents(&mut self, _: &Entry) -> Result<Unsettled> {
 		Ok(self.0)
 	}
 }
@@ -28,7 +30,10 @@ fn private_source() -> Entry {
 async fn a_run_waits_while_its_reference_documents_are_extracted() {
 	// Arrange: one uploaded document of the Agent version is not extracted yet.
 	let source = private_source();
-	let mut waiting = Extracting(1);
+	let mut waiting = Extracting(Unsettled {
+		extracting: 1,
+		cancelled: 0,
+	});
 	let mut catalog = LookupCatalog {
 		definitions: &mut waiting,
 		node: "aidash://local",
@@ -41,7 +46,22 @@ async fn a_run_waits_while_its_reference_documents_are_extracted() {
 			if message.starts_with("REFERENCE_DOCUMENTS_EXTRACTING: 1 ")),
 		"{refused:?}"
 	);
-	let mut done = Extracting(0);
+	// A cancelled document keeps the version from running, with its reason.
+	let mut cancelled = Extracting(Unsettled {
+		extracting: 0,
+		cancelled: 1,
+	});
+	let mut catalog = LookupCatalog {
+		definitions: &mut cancelled,
+		node: "aidash://local",
+	};
+	let refused = catalog.source(&source).await;
+	assert!(
+		matches!(&refused, Err(Error::Conflict(message))
+			if message.starts_with("REFERENCE_DOCUMENTS_CANCELLED: ")),
+		"{refused:?}"
+	);
+	let mut done = Extracting(Unsettled::default());
 	let mut catalog = LookupCatalog {
 		definitions: &mut done,
 		node: "aidash://local",

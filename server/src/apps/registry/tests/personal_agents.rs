@@ -241,7 +241,48 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 			.contains("REFERENCE_DOCUMENTS_EXTRACTING"),
 		"{waiting_run}"
 	);
-	// A Runner that cannot work leaves the extraction waiting, showing why.
+	// A Runner that cannot work leaves each extraction waiting, showing why
+	// and when it is tried again.
+	for _ in 0..2 {
+		assert!(
+			work_once(&f.store, async |_| Attempt::Unavailable(
+				"runner_disk_full".into()
+			))
+			.await
+			.unwrap()
+		);
+	}
+	assert!(
+		!work_once(&f.store, async |_| -> Attempt {
+			unreachable!("both wait for their next try")
+		})
+		.await
+		.unwrap()
+	);
+	let (_, after_outage) = status(status_path.clone()).await;
+	assert_eq!(after_outage["extracting"], 2, "{after_outage}");
+	for document in after_outage["documents"].as_array().unwrap() {
+		assert_eq!(document["reason"], "runner_disk_full", "{after_outage}");
+		assert!(document["retry_at"].is_string(), "{after_outage}");
+		assert_eq!(document["cancellable"], true, "{after_outage}");
+		assert_eq!(document["retriable"], true, "{after_outage}");
+	}
+	// The waits double: 60 s after the first, 120 s after the second in a row.
+	let waits = || async {
+		sqlx::query_as::<_, (i32, i32, Option<f64>)>(
+			"SELECT document_index, waits, EXTRACT(EPOCH FROM retry_at - updated_at)::float8 FROM agent_knowledge_extractions ORDER BY document_index",
+		)
+		.fetch_all(f.store.pool.fixture_driver())
+		.await
+		.unwrap()
+	};
+	for (_, count, delay) in waits().await {
+		assert_eq!((count, delay.map(f64::round)), (1, Some(60.0)));
+	}
+	sqlx::query("UPDATE agent_knowledge_extractions SET retry_at = now() - interval '1 second' WHERE document_index = 0")
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
 	assert!(
 		work_once(&f.store, async |_| Attempt::Unavailable(
 			"runner_disk_full".into()
@@ -249,17 +290,78 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 		.await
 		.unwrap()
 	);
-	let (_, after_outage) = status(status_path.clone()).await;
-	assert_eq!(after_outage["extracting"], 2, "{after_outage}");
-	assert!(
-		after_outage.to_string().contains("runner_disk_full"),
-		"{after_outage}"
+	let doubled = waits().await;
+	assert_eq!(
+		(doubled[0].1, doubled[0].2.map(f64::round)),
+		(2, Some(120.0)),
+		"{doubled:?}"
 	);
-	// The outage clears; the waiting extraction is claimable again.
-	sqlx::query("UPDATE agent_knowledge_extractions SET claimed_until = NULL")
+	// The person who registered the version cancels one; its Runs are
+	// refused with that reason, and a cancelled extraction is never claimed.
+	let document = |position: usize, action: &str| format!("{status_path}/{position}/{action}");
+	let act = |path: String| async move {
+		let response = subject.post(&path, &json!({}), "json").await.unwrap();
+		(
+			response.status_code(),
+			response.json_value().unwrap_or_default(),
+		)
+	};
+	let refused = app
+		.deployment_administrator
+		.post(&document(0, "cancel"), &json!({}), "json")
+		.await
+		.unwrap()
+		.status_code();
+	assert!([403, 404].contains(&refused), "{refused}");
+	let (code, cancelled) = act(document(0, "cancel")).await;
+	assert_eq!(code, 200, "{cancelled}");
+	assert_eq!(
+		cancelled["documents"][0]["state"], "cancelled",
+		"{cancelled}"
+	);
+	assert_eq!(cancelled["documents"][0]["retry_at"], Value::Null);
+	assert_eq!(cancelled["cancelled"], 1, "{cancelled}");
+	assert_eq!(cancelled["extracting"], 1, "{cancelled}");
+	let (code, again) = act(document(0, "cancel")).await;
+	assert_eq!(code, 409, "{again}");
+	let (code, unknown) = act(document(9, "retry")).await;
+	assert_eq!(code, 404, "{unknown}");
+	let (code, waiting_run) = claim().await;
+	assert_eq!(code, 409, "{waiting_run}");
+	assert!(
+		waiting_run
+			.to_string()
+			.contains("REFERENCE_DOCUMENTS_CANCELLED"),
+		"{waiting_run}"
+	);
+	sqlx::query("UPDATE agent_knowledge_extractions SET retry_at = now() - interval '1 second'")
 		.execute(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
+	assert!(
+		work_once(&f.store, async |_| Attempt::Unavailable(
+			"runner_disk_full".into()
+		))
+		.await
+		.unwrap()
+	);
+	assert!(
+		!work_once(&f.store, async |_| -> Attempt {
+			unreachable!("the cancelled one is not claimed")
+		})
+		.await
+		.unwrap()
+	);
+	// Retrying now resumes both at once, their waits counted from the first.
+	for position in [0, 1] {
+		let (code, retried) = act(document(position, "retry")).await;
+		assert_eq!(code, 200, "{retried}");
+		assert_eq!(retried["documents"][position]["state"], "extracting");
+		assert_eq!(retried["documents"][position]["retry_at"], Value::Null);
+	}
+	for (_, count, delay) in waits().await {
+		assert_eq!((count, delay), (0, None));
+	}
 	// One document cannot be read; it fails with its own reason.
 	assert!(
 		work_once(&f.store, async |_| Attempt::Unreadable("encrypted".into()))

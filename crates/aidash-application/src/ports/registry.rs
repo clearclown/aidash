@@ -36,10 +36,14 @@ pub trait CoreToolCatalog: Send + Sync {
 #[async_trait]
 pub trait DefinitionLookup: Send {
 	async fn definition(&mut self, id: &str, version: &str) -> Result<Entry>;
-	/// How many of a private Source's documents are still being extracted
-	/// (#1168). A lookup that stores no extractions has none.
-	async fn extracting_documents(&mut self, _source: &Entry) -> Result<usize> {
-		Ok(0)
+	/// The documents of a private Source that keep its Runs from starting:
+	/// still being extracted or cancelled (#1168). A lookup that stores no
+	/// extractions has none.
+	async fn unsettled_documents(
+		&mut self,
+		_source: &Entry,
+	) -> Result<aidash_domain::registry::knowledge::extraction::Unsettled> {
+		Ok(Default::default())
 	}
 	/// A Source can bind only what the person registering it may read, because
 	/// whoever may run its Agent can then read it too (ADR 0114).

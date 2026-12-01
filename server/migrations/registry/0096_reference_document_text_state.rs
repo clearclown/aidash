@@ -48,6 +48,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("original_sha256", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("original_size", FieldType::BigInteger).with_not_null(true),
 				ColumnDefinition::new("reason", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("retry_at", FieldType::TimestampTz).with_not_null(false),
 				ColumnDefinition::new("state", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("tenant", FieldType::Text)
 					.with_not_null(true)
@@ -55,6 +56,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("text_sha256", FieldType::Text).with_not_null(false),
 				ColumnDefinition::new("text_size", FieldType::BigInteger).with_not_null(false),
 				ColumnDefinition::new("updated_at", FieldType::TimestampTz).with_not_null(true),
+				ColumnDefinition::new("waits", FieldType::Integer).with_not_null(true),
 			],
 			constraints: vec![],
 			without_rowid: None,
