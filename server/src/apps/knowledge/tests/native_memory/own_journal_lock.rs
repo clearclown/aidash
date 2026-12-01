@@ -217,7 +217,7 @@ async fn journal_evidence_check_never_blocks_the_runs_own_updates(
 
 #[rstest]
 #[tokio::test]
-async fn background_journal_evidence_allows_worker_journal_and_inference_writes(
+async fn background_journal_evidence_allows_worker_journal_inference_and_save_writes(
 	#[future] database: DatabaseFixture,
 	bounds: Bounds,
 ) {
@@ -270,6 +270,12 @@ async fn background_journal_evidence_allows_worker_journal_and_inference_writes(
 		.start_inference(&TEST_FIXTURE, run_id, worker, InferenceAttemptId::new())
 		.await
 		.expect("inference start must coexist with the evidence check");
+	// An accepted response takes the Run row lock that message admission
+	// shares; it must not wait on the evidence check's KEY SHARE either.
+	store
+		.save_run(&TEST_FIXTURE, &run, worker, "model.completed")
+		.await
+		.expect("an accepted response save must coexist with the evidence check");
 	lease.finish(Ok::<(), crate::Error>(())).await.unwrap();
 
 	// Assert: the fenced Journal append committed the new event.

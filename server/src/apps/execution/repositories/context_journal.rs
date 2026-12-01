@@ -354,21 +354,11 @@ pub(crate) fn abandon_open(run: Uuid) -> UpdateStatement {
 /// a memory evidence check, which waited on this Run's own memory work and
 /// hung the Run (#1121).
 async fn fence(tx: &mut native::Transaction, run: Uuid, worker: Uuid) -> Result<()> {
-	let leased: Option<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
-			.and_where(Expr::col("lease_until").gt(Expr::current_timestamp()))
-			.lock(LockType::NoKeyUpdate)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?;
-	leased
-		.map(|_| ())
-		.ok_or_else(|| Error::Conflict("worker lease lost".into()))
+	if crate::apps::execution::models::Run::hold_worker_lease(tx.as_mut(), run, worker).await? {
+		Ok(())
+	} else {
+		Err(Error::Conflict("worker lease lost".into()))
+	}
 }
 
 /// Settle `attempt` only while it is open; returns whether it was.
