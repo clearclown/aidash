@@ -3058,6 +3058,8 @@ impl Store {
 		worker: Uuid,
 	) -> Result<bool> {
 		let mut tx = self.pool.begin(scope).await?;
+		// `FOR NO KEY UPDATE`, as `Run::hold_worker_lease`: only `pending` and
+		// `context` change, so `FOR KEY SHARE` readers need not wait (#1157).
 		let mut current: Run = {
 			let query_bind_1 = run.id;
 			aidash_server::database::query_as(
@@ -3070,7 +3072,7 @@ impl Store {
 						"(id = ? AND lease_until > CURRENT_TIMESTAMP)".to_owned(),
 						vec![Expr::value(query_bind_1.to_owned()).into()],
 					))
-					.lock(reinhardt::query::LockType::Update)
+					.lock(reinhardt::query::LockType::NoKeyUpdate)
 					.to_string(reinhardt::query::PostgresQueryBuilder),
 			)
 			.fetch_optional(&mut *tx)
@@ -3331,6 +3333,7 @@ impl Store {
 		nonempty(content, "message")?;
 		self.message_in_with_attachments(tx, thread, sender, content, key)
 			.await
+			.map(|(message, _)| message)
 	}
 
 	/// The channel may carry a media-only message. The caller must check that
@@ -3342,7 +3345,7 @@ impl Store {
 		sender: &str,
 		content: &str,
 		key: Option<&str>,
-	) -> Result<Message> {
+	) -> Result<(Message, bool)> {
 		// No message commits into a Thread being deleted (#1008).
 		crate::apps::workspaces::models::Thread::lock_live(&mut **tx, thread).await?;
 		let inserted: Option<Message> = {
@@ -3402,10 +3405,10 @@ impl Store {
 			.fetch_optional(&mut **tx)
 			.await?
 		};
-		let message = if let Some(message) = inserted {
+		if let Some(message) = inserted {
 			self.event(tx, Some(thread), "message.created", json!(message))
 				.await?;
-			message
+			Ok((message, true))
 		} else {
 			let message: Message = {
 				let query_bind_1 = key;
@@ -3430,9 +3433,8 @@ impl Store {
 			{
 				return Err(Error::Conflict("message idempotency key reused".into()));
 			}
-			message
-		};
-		Ok(message)
+			Ok((message, false))
+		}
 	}
 }
 
@@ -3557,6 +3559,9 @@ impl Store {
 		if kind == "model.completed" {
 			// Message admission takes this same row lock. A response is durable only
 			// when every accepted input was present in its provider request.
+			// `FOR NO KEY UPDATE`: this save changes no key column, and a
+			// `FOR KEY SHARE` reader such as a memory evidence check must not
+			// block it (#1157).
 			let _: Uuid = {
 				let query_bind_1 = run.id;
 				crate::database::native::query_scalar(
@@ -3567,7 +3572,7 @@ impl Store {
 							"(id = ?)".to_owned(),
 							vec![Expr::value(query_bind_1.to_owned()).into()],
 						))
-						.lock(reinhardt::query::LockType::Update)
+						.lock(reinhardt::query::LockType::NoKeyUpdate)
 						.to_string(reinhardt::query::PostgresQueryBuilder),
 				)
 				.scalar_one(&mut **tx)
@@ -4445,8 +4450,13 @@ impl Store {
 			false
 		};
 		if !continuation && !admitted_send {
-			self.ensure_run_response_current_in(&mut tx, run.id, worker, run.included_input_seq())
-				.await?;
+			RunRecord::ensure_response_current(
+				tx.as_mut(),
+				run.id,
+				worker,
+				run.included_input_seq(),
+			)
+			.await?;
 		}
 		self.persist_tool_input_in(&mut tx, run, worker).await?;
 		let (invocation, _) = self
@@ -4465,7 +4475,7 @@ impl Store {
 		calls: &[(&str, &str, &Value)],
 	) -> Result<Vec<(Invocation, bool)>> {
 		let mut tx = self.pool.begin(scope).await?;
-		self.ensure_run_response_current_in(&mut tx, run.id, worker, run.included_input_seq())
+		RunRecord::ensure_response_current(tx.as_mut(), run.id, worker, run.included_input_seq())
 			.await?;
 		self.persist_tool_input_in(&mut tx, run, worker).await?;
 		let mut invocations = Vec::with_capacity(calls.len());
@@ -4794,7 +4804,7 @@ impl Store {
 		failure: &Value,
 	) -> Result<u32> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if !RunRecord::hold_worker(tx.as_mut(), run.id, worker).await? {
+		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
 			return Err(Error::Conflict(
 				"worker lease lost while recording tool delivery".into(),
 			));
@@ -4855,7 +4865,7 @@ impl Store {
 		refusal: &aidash_domain::tool::AuthorityRefusal,
 	) -> Result<()> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if !RunRecord::hold_worker(tx.as_mut(), run.id, worker).await? {
+		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
 			return Err(Error::Conflict(
 				"worker lease lost while recording tool refusal".into(),
 			));
@@ -4881,7 +4891,7 @@ impl Store {
 		key: &str,
 	) -> Result<()> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if !RunRecord::hold_worker(tx.as_mut(), run.id, worker).await? {
+		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
 			return Err(Error::Conflict(
 				"worker lease lost while recording lost tool answer".into(),
 			));
@@ -4927,7 +4937,7 @@ impl Store {
 		sampling: Option<aidash_domain::provider::progress::InferenceAttemptId>,
 	) -> Result<Value> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if !RunRecord::hold_worker(tx.as_mut(), run.id, worker).await? {
+		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
 			return Err(Error::Conflict(
 				"worker lease lost while recording tool result".into(),
 			));
@@ -5959,65 +5969,6 @@ pub(crate) mod declines;
 pub(crate) mod run_state;
 #[path = "store/tenancies.rs"]
 pub(crate) mod tenancies;
-
-impl Store {
-	async fn ensure_run_response_current_in(
-		&self,
-		tx: &mut crate::database::native::Transaction,
-		run_id: Uuid,
-		worker: Uuid,
-		included_input_seq: i64,
-	) -> Result<()> {
-		let valid: Option<Uuid> = {
-			let query_bind_1 = run_id;
-			let query_bind_2 = worker;
-			crate::database::native::query_scalar(
-				&reinhardt::query::Query::select()
-					.column(reinhardt::query::Alias::new("id"))
-					.from(reinhardt::query::Alias::new("task_executions"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ? AND lease_owner = ? AND lease_until > CURRENT_TIMESTAMP)"
-							.to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-						],
-					))
-					.lock(reinhardt::query::LockType::Update)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut **tx)
-			.await?
-		};
-		if valid.is_none() {
-			return Err(Error::Conflict(
-				"worker lease lost before response effect".into(),
-			));
-		}
-		let stale: bool = {
-			let query_bind_1 = run_id;
-			let query_bind_2 = included_input_seq;
-			crate::database::native::query_scalar(
-				&reinhardt::query::Query::select()
-					.expr(SimpleExpr::CustomWithExpr(
-						"(EXISTS(SELECT 1 FROM run_inputs WHERE run_id = ? AND seq > ?))"
-							.to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-						],
-					))
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.scalar_one(&mut **tx)
-			.await?
-		};
-		if stale {
-			return Err(Error::StaleInference);
-		}
-		Ok(())
-	}
-}
 
 /// Dashboard journals expose bounded previews; durable invocation records keep
 /// the original values for recovery and execution.

@@ -1813,6 +1813,13 @@ impl<'a> Executor<'a> {
 					source_frame,
 				)
 				.await?;
+				let notices = self.environment.memory_deletion_notices(run).await?;
+				if !notices.is_empty() {
+					for notice in notices {
+						run.context.push(ContextEvent::MemoryDeletionNotice { notice });
+					}
+					store.checkpoint_memory_notices(run, token).await?;
+				}
 				let mut context = run.context.clone();
 				for entry in &mut context.history {
 					if let context::ContextEvent::MemoryRecall {
@@ -1975,6 +1982,15 @@ impl<'a> Executor<'a> {
 				}
 				let mut pinned = json!({"identity":{"node_id":self.environment.node_id(),"agent_id":run.agent_id,"agent_version":run.agent_version},"task":task,"agent_state":agent_state});
                 pinned.as_object_mut().expect("request snapshot").extend(snapshot_sources);
+				if pinned.get("thread").is_none()
+					&& inputs.iter().any(|input| {
+						input.idempotency_key.starts_with(aidash_domain::run_input::THREAD_CONTINUATION_PREFIX)
+					})
+				{
+					pinned["thread"] = home
+						.step_observation(0, aidash_domain::context::observation::DEFAULT_LIMIT)
+						.await?;
+				}
 				if let Some(deferred_read) = &thinking.deferred_thread_read {
 					pinned["deferred_thread_read"] = json!(deferred_read);
 				}
@@ -1996,7 +2012,9 @@ impl<'a> Executor<'a> {
 				let mut new_messages = Vec::new();
 				for (position, (index, _)) in page.entries.iter().enumerate() {
 					let input = &inputs[*index];
-					if input.seq > context.media_inferred_seq {
+					// Thread attachments are available through Thread reads and
+					// explicit media selection, as with any other channel post.
+					if input.seq > context.media_inferred_seq && !input.is_channel_message() {
 						let id = input.message_id.ok_or_else(|| {
 							Error::External("run message home delivery is pending".into())
 						})?;
@@ -4830,7 +4848,9 @@ fn continuation_dependencies(
 	for entry in &rendered {
 		match &entry.event {
 			ContextEvent::Tool { .. } if !summarizable(&entry.event, tools) => return None,
-			ContextEvent::MemoryRecall { .. } => return None,
+			ContextEvent::MemoryRecall { .. } | ContextEvent::MemoryDeletionNotice { .. } => {
+				return None;
+			}
 			ContextEvent::ModelMediaObservation {
 				through_seq: Some(through_seq),
 				..

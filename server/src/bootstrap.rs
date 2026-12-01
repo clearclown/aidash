@@ -1154,6 +1154,7 @@ pub(crate) fn channel_scope<'a>(
 		lease,
 		federation: None,
 		run_id: None,
+		inserted: false,
 		agent: None,
 	}
 }
@@ -2767,7 +2768,7 @@ pub(crate) fn execution_message_scope<'a>(
 pub(crate) fn execution_headroom(
 	federation: &Federation,
 ) -> crate::apps::federation::remote::repositories::headroom::Context<'_> {
-	crate::apps::federation::remote::repositories::headroom::Context(federation)
+	crate::apps::federation::remote::repositories::headroom::Context(federation, None)
 }
 
 pub(crate) fn oidc_settings(

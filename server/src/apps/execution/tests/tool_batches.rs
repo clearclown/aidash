@@ -1355,12 +1355,12 @@ fn start_recall_units(run: &Run) -> Vec<Uuid> {
 
 /// Have `run` add each of `facts` to its built-in memory through the model's
 /// `memory_mutate`, citing the Run's first Journal event, and finish the Run.
-async fn learn(b: &Batching, run: &Run, facts: &[&str]) -> Vec<Uuid> {
+async fn learn(b: &Batching, run: &Run, facts: &[&str], probe: &str) -> Vec<Uuid> {
 	let pool = b.f.store.pool.fixture_driver().clone();
 	b.script(&[(
 		"probe",
 		"memory_recall",
-		json!({"text":"staging deploy key","time":null,"kinds":[],"max_tokens":8192}),
+		json!({"text":probe,"time":null,"kinds":[],"max_tokens":8192}),
 	)]);
 	let worker = Harness {
 		federation: b.f.clone(),
@@ -1454,7 +1454,7 @@ async fn a_recalled_builtin_unit_leaving_the_bank_does_not_stop_the_run(
 						.collect();
 					let mut facts = vec![gone, retained[0], retained[1]];
 					facts.extend(oversized.iter().map(String::as_str));
-					let units = learn(&b, &source, &facts).await;
+					let units = learn(&b, &source, &facts, "staging deploy key").await;
 					let reader = b
 						.delegate(
 							task_in_thread(
@@ -1579,7 +1579,7 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 						"Toner inventory updated. ".repeat(28)
 					);
 					let source = b.delegate(b.task).await;
-					let units = learn(&b, &source, &[weaker, fact, unrelated, &printer]).await;
+					let units = learn(&b, &source, &[weaker, fact, unrelated, &printer], "staging deploy key").await;
 					let title = "Rotate the staging deploy key";
 					let description = "Check who can handle this before Friday.";
 
@@ -1587,7 +1587,7 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 					let local = b
 						.delegate(task_in_new_thread(&b, title, description).await)
 						.await;
-					let local_units = learn(&b, &local, &[&printer]).await;
+					let local_units = learn(&b, &local, &[&printer], "staging deploy key").await;
 					let local_only = b
 						.delegate(task_in_thread(&b, local.thread_id, title, description).await)
 						.await;
@@ -1666,6 +1666,7 @@ async fn narrowing_the_scope_stops_a_run_that_recalled_a_changed_foreign_fact(
 						&b,
 						&source,
 						&["The staging deploy key rotates every quarter."],
+						"staging deploy key",
 					)
 					.await[0];
 					sqlx::query(
@@ -1747,6 +1748,259 @@ async fn narrowing_the_scope_stops_a_run_that_recalled_a_changed_foreign_fact(
 						"lost authority must stop the Run: {:?}",
 						reader.state
 					);
+					b.close().await;
+				});
+		})
+		.unwrap()
+		.join()
+		.unwrap();
+}
+
+/// Exercise the person-facing deletion, the Run's read journal and the next
+/// provider request together. The learned facts cite the reader's Journal.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn person_deletion_marks_transitive_facts_and_notifies_the_active_reader(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	std::thread::Builder::new()
+		.stack_size(16 * 1024 * 1024)
+		.spawn(move || {
+			tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(4)
+				.thread_stack_size(16 * 1024 * 1024)
+				.enable_all()
+				.build()
+				.unwrap()
+				.block_on(async move {
+					let b = Batching::new(runtime, scripted_model, 1, 1).await;
+					let source = b.delegate(b.task).await;
+					let thread = source.thread_id;
+					let deleted = "The staging deploy key rotates every quarter.";
+					let first = learn(&b, &source, &[deleted], "staging deploy key").await[0];
+					let reader = b
+						.delegate(
+							task_in_thread(
+								&b,
+								thread,
+								"Staging deploy key",
+								"Check this before Friday.",
+							)
+							.await,
+						)
+						.await;
+					let quote = "The warehouse dispatch schedule allows same-day orders.";
+					let unrelated = "Invoices are settled by bank transfer.";
+					let learned =
+						learn(&b, &reader, &[quote, unrelated], "staging deploy key").await;
+					let reader = b.f.store.run(&TEST_FIXTURE, reader.id).await.unwrap();
+					assert!(start_recall_units(&reader).contains(&first));
+
+					let downstream = b
+						.delegate(
+							task_in_thread(
+								&b,
+								thread,
+								"Warehouse dispatch schedule",
+								"Check this before Friday.",
+							)
+							.await,
+						)
+						.await;
+					let invoice = "Warehouse dispatch logs use consecutive numbers.";
+					let downstream_id =
+						learn(&b, &downstream, &[invoice], "warehouse dispatch schedule").await[0];
+					let downstream = b.f.store.run(&TEST_FIXTURE, downstream.id).await.unwrap();
+					assert!(start_recall_units(&downstream).contains(&learned[0]));
+					assert!(!start_recall_units(&downstream).contains(&first));
+
+					let active = b
+						.delegate(
+							task_in_thread(
+								&b,
+								thread,
+								"Warehouse dispatch schedule",
+								"Check this before Friday.",
+							)
+							.await,
+						)
+						.await;
+					let worker = Harness {
+						federation: b.f.clone(),
+					};
+					assert!(worker.worker_once().await.unwrap());
+					let active = b.f.store.run(&TEST_FIXTURE, active.id).await.unwrap();
+					assert_eq!(active.phase(), RunPhase::Thinking);
+					assert!(start_recall_units(&active).contains(&learned[0]));
+
+					let bank = reader
+						.context
+						.history
+						.iter()
+						.find_map(|entry| {
+							let ContextEvent::MemoryRecall { sources, .. } = &entry.event else {
+								return None;
+							};
+							sources.iter().find_map(|source| match source {
+								aidash_domain::memory::Evidence::Unit { id, bank, .. }
+									if *id == first =>
+								{
+									Some(bank)
+								}
+								_ => None,
+							})
+						})
+						.unwrap();
+					let provider = json!({"id":"aidash.memory","version":"1.0.0"});
+					let (status, preview) = common::post(
+						&b.app,
+						&b.token,
+						&format!("/api/threads/{thread}/memory/units/impact"),
+						json!({"bank":bank,"provider":provider,"units":[first]}),
+					)
+					.await;
+					assert_eq!(status, 200, "{preview}");
+					assert_eq!(
+						preview["units"][0]["person_deletion"],
+						json!({"facts_to_mark":3,"runs_to_notify":1})
+					);
+					assert!(!preview.to_string().contains(deleted));
+
+					let (status, outcome) = common::post(
+						&b.app,
+						&b.token,
+						&format!("/api/threads/{thread}/memory/units/mutate"),
+						json!({"operation_id":Uuid::now_v7(),"bank":bank,"provider":provider,"changes":[
+							{"operation":"delete","id":first,"expected_revision":1}
+						]}),
+					)
+					.await;
+					assert_eq!(status, 200, "{outcome}");
+
+					let request_start = b.requests.lock().unwrap().len();
+					complete(&b.f, active.id).await;
+					let active = b.f.store.run(&TEST_FIXTURE, active.id).await.unwrap();
+					assert_eq!(active.phase(), RunPhase::Completed, "{:?}", active.error);
+					let notices: Vec<_> = active
+						.context
+						.events()
+						.map(|event| serde_json::to_value(event).unwrap())
+						.filter(|event| event["kind"] == "memory_deletion_notice")
+						.collect();
+					assert_eq!(notices.len(), 1);
+					assert_eq!(notices[0]["notice"]["deleted_text"], deleted);
+					assert_eq!(notices[0]["notice"]["read_deleted_unit"], false);
+					let (status, details) =
+						common::get(&b.app, &b.token, &format!("/api/executions/{}", active.id))
+							.await;
+					assert_eq!(status, 200, "{details}");
+					assert_eq!(details["memory_notice_received"], true);
+					assert!(
+						notices[0]["notice"]["marked_facts"]
+							.as_array()
+							.unwrap()
+							.contains(&json!({"id":learned[0],"text":quote}))
+					);
+					assert!(
+						b.requests.lock().unwrap()[request_start]
+							.to_string()
+							.contains(deleted)
+					);
+
+					let (status, listed) = common::post(
+						&b.app,
+						&b.token,
+						&format!("/api/threads/{thread}/memory/units/query"),
+						json!({"bank":bank,"provider":provider}),
+					)
+					.await;
+					assert_eq!(status, 200, "{listed}");
+					for id in [learned[0], learned[1], downstream_id] {
+						let fact = listed["units"]
+							.as_array()
+							.unwrap()
+							.iter()
+							.find(|fact| fact["id"] == id.to_string())
+							.unwrap();
+						assert_eq!(fact["revision"], 1);
+						assert_eq!(fact["stale"], false);
+						assert_eq!(fact["deletion_marks"][0]["deleted_text"], deleted);
+					}
+
+					// Purging the deleted Unit drops its quote everywhere it was
+					// copied, but keeps each mark and queued notice.
+					use reinhardt::query::{
+						Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
+						QueryStatementBuilder as _,
+					};
+					let pool = b.f.store.pool.fixture_driver().clone();
+					sqlx::query(
+						&Query::update()
+							.table(Alias::new("memory_purge_jobs"))
+							.value(
+								Alias::new("purge_after"),
+								chrono::Utc::now() - chrono::Duration::seconds(1),
+							)
+							.and_where(Expr::col("unit_id").eq(Expr::value(first)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&pool)
+					.await
+					.unwrap();
+					aidash_server::semantic::worker::sweep(&b.f.store)
+						.await
+						.unwrap();
+					let state: String = sqlx::query_scalar(
+						&Query::select()
+							.column(Alias::new("state"))
+							.from(Alias::new("memory_purge_jobs"))
+							.and_where(Expr::col("unit_id").eq(Expr::value(first)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.fetch_one(&pool)
+					.await
+					.unwrap();
+					assert_eq!(state, "purged");
+					let quote: Option<String> = sqlx::query_scalar(
+						&Query::select()
+							.column(Alias::new("deleted_quote"))
+							.from(Alias::new("memory_units"))
+							.and_where(Expr::col("id").eq(Expr::value(first)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.fetch_one(&pool)
+					.await
+					.unwrap();
+					assert_eq!(
+						quote.as_deref(),
+						Some(aidash_domain::memory::DeletionMark::PURGED_TEXT)
+					);
+					for (table, column) in [
+						("memory_units", "deletion_marks"),
+						("memory_run_read_gates", "deletion_notices"),
+						("memory_remote_read_gates", "deletion_notices"),
+					] {
+						let copies: Vec<Option<Value>> = sqlx::query_scalar(
+							&Query::select()
+								.column(Alias::new(column))
+								.from(Alias::new(table))
+								.to_string(PostgresQueryBuilder),
+						)
+						.fetch_all(&pool)
+						.await
+						.unwrap();
+						let copies = serde_json::to_string(&copies).unwrap();
+						assert!(!copies.contains(deleted), "{table} kept the quote");
+						if table != "memory_remote_read_gates" {
+							assert!(
+								copies.contains(&json!(first).to_string()),
+								"{table} must keep the mark or notice"
+							);
+						}
+					}
 					b.close().await;
 				});
 		})

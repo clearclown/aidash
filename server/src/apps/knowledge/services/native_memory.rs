@@ -701,7 +701,7 @@ pub(crate) async fn run_mutate(
 		}
 	}
 	validate_direct_mutation(lease, &mutation, &policy).await?;
-	repository::mutate(lease, &mutation, &policy.bounds).await
+	repository::mutate_by_agent(lease, &mutation, &policy.bounds).await
 }
 pub(crate) async fn run_recall(
 	store: &Store,
@@ -856,7 +856,7 @@ async fn run_shared_recall(
 		}
 	}
 	let mut selected = Vec::new();
-	let mut start_candidates = Vec::new();
+	let mut candidates = Vec::new();
 	for bank in banks {
 		let foreign = bank.thread != run.thread_id;
 		let mut delivered = Vec::new();
@@ -894,37 +894,39 @@ async fn run_shared_recall(
 		};
 		if let Outcome::Recall(Recall::Ready { units }) = outcome {
 			if start_keywords.is_some() {
-				start_candidates.extend(
+				candidates.extend(
 					units
 						.into_iter()
 						.map(|unit| (scores.get(&unit.id).copied().unwrap_or_default(), unit)),
 				);
 				continue;
 			}
-			for unit in units {
-				if selected.len() >= SHARED_RECALL_MAX_RESULTS {
-					break;
-				}
-				selected.push(unit);
-				let size = serde_json::to_vec(&Outcome::Recall(Recall::Ready {
-					units: selected.clone(),
-				}))?
-				.len();
-				if size > query.max_tokens {
-					selected.pop();
-				}
-			}
+			candidates.extend(units.into_iter().map(|unit| (0, unit)));
 		}
 	}
 	// Distinct keyword counts are comparable across banks. Stable sorting
 	// preserves the existing bank and rerank order when counts tie.
-	start_candidates.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-	for (_, unit) in start_candidates {
-		if selected.len() >= start_result_limit {
+	candidates
+		.sort_by_key(|(score, unit)| (!unit.deletion_marks.is_empty(), std::cmp::Reverse(*score)));
+	let limit = if start_keywords.is_some() {
+		start_result_limit
+	} else {
+		SHARED_RECALL_MAX_RESULTS
+	};
+	for (_, unit) in candidates {
+		if selected.len() >= limit {
 			break;
 		}
 		selected.push(unit);
-		if serde_json::to_vec(&start_recall_content(&selected))?.len() > query.max_tokens {
+		let bytes = if start_keywords.is_some() {
+			serde_json::to_vec(&start_recall_content(&selected))?.len()
+		} else {
+			serde_json::to_vec(&Outcome::Recall(Recall::Ready {
+				units: selected.clone(),
+			}))?
+			.len()
+		};
+		if bytes > query.max_tokens {
 			selected.pop();
 		}
 	}
@@ -1024,6 +1026,7 @@ async fn hydrate_unit(
 		return Err(Error::Forbidden);
 	}
 	units::unexpired(lease, &unit).await?;
+	super::super::repositories::deletion_marks::require_read(lease, &unit).await?;
 	units::current_for_run(
 		lease,
 		bank.thread,
@@ -1209,7 +1212,19 @@ pub async fn mutate(store: &Store, actor: &Actor, mutation: Mutation) -> Result<
 		bank_provider(&mut lease, &mutation.bank, &mutation.provider).await?;
 		let policy = policy(&mut lease, &mutation.bank.tenant, &mutation.provider).await?;
 		validate_direct_mutation(&mut lease, &mutation, &policy).await?;
-		repository::mutate(&mut lease, &mutation, &policy.bounds).await
+		let by_person = lease.access().is_some_and(|access| {
+			access
+				.snapshot
+				.bundle
+				.subjects
+				.get(&access.identity.subject)
+				.is_some_and(|subject| subject.kind == aidash_domain::policy::SubjectKind::User)
+		});
+		if by_person {
+			repository::mutate_by_person(&mut lease, &mutation, &policy.bounds).await
+		} else {
+			repository::mutate(&mut lease, &mutation, &policy.bounds).await
+		}
 	}
 	.await;
 	lease.finish(result).await

@@ -1067,6 +1067,7 @@ Federation retains its pre-existing separate `0007_model_state` leaf alongside
 
 `identity/0114_policy_revision_backfill` repairs the current authorization revision for each Tenant whose history row is missing (#1025). It copies the live document in Deployment Scope and preserves existing history on conflict. Superseded policy documents are unavailable and their gaps stay unfilled. The four member policy migrations now record every revision they advance, including on renames during rollback. Reinhardt Query builds the update and insert, with a PostgreSQL data-modifying CTE to pass the returned snapshots between them because Reinhardt cannot express that composition. `manage migrationseeds --check` checks the generated assets. Reversing 0114 preserves the history rows because authorization decisions can reference them.
 `identity/0115_suspension_resume_refusal` adds a nullable field to the saved execution origin (#977). The periodic suspension resume pass uses it to recognize an unchanged refusal. The first refusal and its authorization decisions commit together.
+`identity/0118_mcp_client_sign_in` adds the Deployment's own authorization server for MCP clients (#1207, ADR 0166). `mcp_authorization_requests` holds an authorization from the client's request through the person's consent to the code exchange, `mcp_sessions` names the client holding each MCP session, which is a native `dashboard_sessions` row like a Desktop session, and `mcp_refresh_credentials` keeps the rotating refresh tokens, each naming its successor once used. All three are Deployment-wide and cascade with their session. Typed operations express everything; reversing drops the three tables, which ends every MCP client sign-in.
 
 `registry/0081_thread_tools` admits the `core.threads@1` builtins `thread_read`, `thread_observe`, `thread_search`, `thread_message` and `task_wait`, the default tools that replace the `core.workspace@1` ones (#1008), with exactly the rules of the tools they replace, and lets an Agent remove them from its defaults. The Workspace tools stay valid: saved Agent versions pin them. Its SQL replaces PostgreSQL validation functions, which Reinhardt migrations cannot express; the rollback refuses with SQLSTATE `55000` while stored definitions declare the Thread tools.
 
@@ -1189,17 +1190,21 @@ eligible for deadline-based recovery under their original single-Deployment
 database ownership. Recover those rows before sharing a database across
 Deployments.
 
+`knowledge/0063_deletion_marks` (after `knowledge/0062_thread_index_fallback`) adds Built-in Memory deletion marks, the tombstone's removal cause and quote, recalled revision source references, and the local and Home-side queues for platform notices. Existing Units and reads retain their earlier behavior until a new deletion or read records the new fields.
+
+`knowledge/0064_memory_read_source_lifetime` drops the database-only foreign key from local Run reads to Unit identities. Read provenance can outlive a physically removed Unit. Rolling back requires every retained read to refer to an existing Unit.
+
 `registry/0084_setting_request_descriptor` admits the Tenant Configurator's `core.human@1` Setting Request descriptor under the Human Request descriptor rules. Its reversible SQL updates the PostgreSQL validation function, whose body has no typed Reinhardt operation.
 
 `registry/0085_configurator_tools` admits the `core.configurator@1` provider for the Tenant Configurator. Its PostgreSQL descriptor validation function requires raw DDL. Rollback refuses while a definition uses the provider.
 
-Issue #1154 adds three migrations. `registry/0084_optional_agent_model` lets an Agent defer its model choice to Task start and omits the corresponding foreign key row. `workspaces/0068_task_models` records the selected model version and reasoning effort as nullable JSONB on Tasks and Duties. `identity/0116_model_approval_scope` materializes each model approval on every live Node in its Tenant and records each revision in the approval history. When old Node decisions differ, enabled consent takes precedence and the source Node name breaks ties. Agent subjects in a restriction are translated to the target Node. Reversal retains the recorded consent history.
+Issue #1154 adds three migrations. `registry/0084_optional_agent_model` lets an Agent defer its model choice to Task start and omits the corresponding foreign key row. `workspaces/0068_task_models` records the selected model version and reasoning effort as nullable JSONB on Tasks and Duties. `identity/0119_model_approval_scope` materializes each model approval on every live Node in its Tenant and records each revision in the approval history. When old Node decisions differ, enabled consent takes precedence and the source Node name breaks ties. Agent subjects in a restriction are translated to the target Node. Reversal retains the recorded consent history.
 
 `registry/0086_configurator_review_tool` extends the descriptor validator with the Configurator’s closure approval operation.
 
 `registry/0087_configurator_scratch_tool` admits the Configurator's Scratch Space settings operation. Reversal requires removing definitions that use it.
 
-Issue #1155 adds `identity/0117_oauth_client_provider` for the optional registered provider endpoints, resource and scopes on an OAuth Client. Existing clients continue to use discovery.
+Issue #1155 adds `identity/0120_oauth_client_provider` for the optional registered provider endpoints, resource and scopes on an OAuth Client. Existing clients continue to use discovery.
 
 Issue #1182 adds `execution/0185_handover_previews` and `0186_handover_previews_state` for Browser Handover screens (ADR 0163). A `handover` Preview row names its human request, the Execution Pod's address and the handover port the Preview gateway forwards to; the human request kind list gains `BROWSER_HANDOVER`. The replaced check constraints use Reinhardt Query constraint operations.
 

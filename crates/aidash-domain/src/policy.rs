@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_ENTITIES: usize = 512;
+pub(crate) const MAX_ENTITIES: usize = 512;
 const MAX_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]

@@ -23,6 +23,8 @@ pub mod dashboard;
 
 pub mod desktop;
 
+pub mod mcp_clients;
+
 pub mod tenancy;
 
 pub mod tenant_administration;

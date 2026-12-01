@@ -6,7 +6,7 @@ use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
 	Migration::new("0124_site_signins", "identity")
-		.add_dependency("identity", "0117_oauth_client_provider")
+		.add_dependency("identity", "0120_oauth_client_provider")
 		.atomic(true)
 		.database_only(true)
 		.add_operation(Operation::CreateTable {
