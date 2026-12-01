@@ -2998,13 +2998,36 @@ connection: None,
 								return Ok(());
 							}
 						};
+						// Read the attachment list before paying for a Goal judgment: an
+						// invalid list goes back to the model once as a correction, and a
+						// repeat of the same mistake fails as before.
+						let answer = match aidash_domain::deliverable::Answer::parse(&result.text) {
+							Ok(answer) => answer,
+							Err(error) => {
+								let instruction = format!(
+									"The final answer was not published: {error}. Answer again with a valid attachment list."
+								);
+								let repeated = matches!(
+									run.context.events().next_back(),
+									Some(ContextEvent::GoalFeedback { instruction: last }) if *last == instruction
+								);
+								if repeated {
+									return Err(error.into());
+								}
+								record_model_turn(run, &result.text, &[])?;
+								run.context.push(ContextEvent::GoalFeedback { instruction });
+								run.step += 1;
+								run.state = RunState::Thinking(ThinkingState::default());
+								store.save_run(run, token, "execution.answer_invalid").await?;
+								return Ok(());
+							}
+						};
 						let judged_goal = home.task().await?.goal;
 						let Some(verdict) = Box::pin(self.judge_goal(run, token, &agent, home.as_ref(), visibility, &result.text)).await? else {
 							return Ok(());
 						};
 						// What people and coordinating Agents read says what was
 						// abandoned. The Model Turn keeps the model's own words.
-						let answer = aidash_domain::deliverable::Answer::parse(&result.text)?;
 						let published = unassigned::completion_answer(
 							&answer.text, &run.recovery.early_abandoned_tasks, &abandoning,
 						);
