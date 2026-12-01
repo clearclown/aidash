@@ -329,9 +329,14 @@ pub fn observe(operation: &PodOperation, reply: &CommandResult, now: f64) -> (St
 	if terminal {
 		// A deadline is shown only while the command runs (#756).
 		object.remove("started_at");
+		// A `failed` Background start whose watcher never ran still owes its
+		// stop until the Runner clears `stop_pending`.
 		object.insert(
 			"termination_confirmed".into(),
-			json!(state != "uncertain" || reply.stop_reason.is_some()),
+			json!(
+				(state != "uncertain" || reply.stop_reason.is_some())
+					&& reply.stop_pending != Some(true)
+			),
 		);
 		object.insert(
 			"effects_may_have_occurred".into(),

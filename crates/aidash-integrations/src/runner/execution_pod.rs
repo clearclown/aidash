@@ -151,10 +151,13 @@ impl RunnerHttp {
 			.await?;
 		let deadline = tokio::time::Instant::now() + STOP_CONFIRMATION;
 		loop {
-			if matches!(
-				reply.status.as_str(),
-				"completed" | "stopped" | "cancelled" | "timed_out"
-			) {
+			// `failed` ends the command only once the Runner has no stop pending.
+			let ended = match reply.status.as_str() {
+				"completed" | "stopped" | "cancelled" | "timed_out" => true,
+				"failed" => reply.stop_pending != Some(true),
+				_ => false,
+			};
+			if ended {
 				return Ok(());
 			}
 			if tokio::time::Instant::now() >= deadline {

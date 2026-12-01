@@ -112,6 +112,7 @@ impl ExecutionPodRuntime for Pod {
 			stop_reason: None,
 			output_tail: None,
 			session_replaced: None,
+			stop_pending: None,
 		})
 	}
 	async fn result(&self, _: &str) -> PodResult<CommandResult> {

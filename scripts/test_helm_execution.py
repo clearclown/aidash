@@ -61,6 +61,16 @@ class ChartsTest(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.database_budgets(dict(values, database=dict(database, sharedBuffersMiB=108)))
 
+    def test_database_budget_reserves_the_rolling_update_surge(self):
+        # Without a shared claim both Deployments roll with maxSurge: 1, so two
+        # server, one worker and one surge Pod each share the connections.
+        values = {'deployment': {'id': 'aidash://fixture'}, 'existingSecret': 'fixture',
+                  'server': {'replicas': 2}}
+        rolling = self.database_budgets(values)
+        recreated = self.database_budgets(dict(values, capabilities=self.base['capabilities']))
+        # The default 565 available connections split five ways, then three ways.
+        self.assertEqual((rolling, recreated), ([113, 113], [188, 188]))
+
     def test_database_sizing_agrees_across_application_and_environment_charts(self):
         values = {'postgres': POSTGRES,
                   'edge': {'hostname': 'fixture.example', 'admissionImage': 'admission' + DIGEST},

@@ -323,7 +323,12 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
         except FileNotFoundError:
             return finish({'status': 'termination_unconfirmed'})
         if not children:
-            return finish({'status': 'stopped' if stopped else 'timed_out', 'exit_code': process.returncode})
+            result = finish({'status': 'stopped' if stopped else 'timed_out', 'exit_code': process.returncode})
+            if reader_start_failed:
+                # An output reader thread usually fails to start at pids.max:
+                # report the process limit, not a cancelled start.
+                result.update(process_limit_refusal())
+            return result
         for pid in children:
             try:
                 fd = os.pidfd_open(pid)

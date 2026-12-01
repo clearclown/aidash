@@ -135,9 +135,9 @@ A Background start waits up to 25 seconds for the detached Pod supervisor to
 report startup. One Runner thread per Pod polls Background results and saved logs
 every five seconds. Each poll reads up to 256 KiB per process per stream and
 4 MiB in total, then continues from the saved offsets. After three consecutive
-failed polls, the watcher probes operations individually. Live preview and stdio
-MCP starts that hit `v2_processes` return `pod_process_limit` with the effective
-limit. A watcher that cannot start records `watcher_start_failed`.
+failed polls, the watcher probes operations individually. Background shell,
+Live preview and stdio MCP starts that hit `v2_processes` return
+`pod_process_limit` with the effective limit. A watcher that cannot start records `watcher_start_failed`.
 
 The foreground `maximum_seconds` profile ceiling may be set as high as 86400. The Runner's
 command transport allows a further 180 seconds to collect the outcome.
@@ -618,8 +618,6 @@ Skill scripts or package requests.
 Git repositories can be cloned through an approved Egress gateway service; see
 [GitHub repository access](../tenant-secrets.md#clone-a-github-repository).
 
-The offline wheel installer checks available disk space before extraction.
-Insufficient space returns `wheel_disk_full` with the needed and free bytes.
 Additional Python dependencies use explicitly authorized, hash-pinned wheel
 objects fetched by the broker from permitted package origins. Installation is
 offline in the sandbox, with no dependency auto-download or source build. It
@@ -633,8 +631,9 @@ If retained storage fills after an operation executes, its poll result exposes
 retained. Restore capacity to reconcile that same operation ID; submitting the
 operation again does not reinstall packages or repeat code.
 
-Scratch `file_save` checks the Working Area's byte quota. An incomplete Runner
-manifest refuses the whole save with `save_manifest_incomplete`. Line searches
+Scratch `file_save` checks the Working Area's byte quota. A Runner manifest
+whose file list exceeds 30 MiB, the Runner's share of the 32 MiB response bound,
+refuses the whole save with `save_manifest_incomplete`. Line searches
 show `truncated: true` on a match when the line exceeds the 2,000-character
 snippet limit.
 

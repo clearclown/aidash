@@ -11,6 +11,9 @@ import tempfile
 import uuid
 from pathlib import Path
 
+# Leave 2 MiB of the server's 32 MiB Runner response bound for the envelope.
+MANIFEST_RESPONSE_BYTES = 30 * 1024 * 1024
+
 
 class InvalidPath(ValueError):
     pass
@@ -374,8 +377,15 @@ class FileService:
                     return True
             return False
         entries, skipped = [], []
+        # The server reads at most 32 MiB of Runner response. Stop listing at
+        # MANIFEST_RESPONSE_BYTES and report truncation instead, so an
+        # oversized list ends as save_manifest_incomplete, not a transport error.
+        budget = MANIFEST_RESPONSE_BYTES
         for path, fd, name, info in self._walk(root):
             if stat.S_ISLNK(info.st_mode):
+                budget -= len(json.dumps(path)) + 2
+                if budget < 0:
+                    return {'files': entries, 'skipped_symlinks': sorted(skipped), 'truncated': True}
                 skipped.append(path)
                 continue
             if not stat.S_ISREG(info.st_mode):
@@ -398,7 +408,11 @@ class FileService:
                         digest.update(data)
             except (FileNotFoundError, InvalidPath):
                 continue
-            entries.append({'path': path, 'size': size, 'sha256': digest.hexdigest()})
+            entry = {'path': path, 'size': size, 'sha256': digest.hexdigest()}
+            budget -= len(json.dumps(entry)) + 2
+            if budget < 0:
+                return {'files': entries, 'skipped_symlinks': sorted(skipped), 'truncated': True}
+            entries.append(entry)
         return {'files': entries, 'skipped_symlinks': sorted(skipped), 'truncated': False}
 
     def patch(self, request):

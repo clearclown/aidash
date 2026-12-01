@@ -268,3 +268,20 @@ def test_manifest_save_discovers_more_than_the_previous_file_count_cap(tmp_path)
     assert len(manifest['files']) == 4097
     assert not manifest['truncated']
     assert service.manifest({**request, 'max_files': 4})['truncated']
+
+
+def test_manifest_stops_within_the_runner_response_bound(tmp_path, monkeypatch):
+    import files_v2
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    for index in range(10):
+        (scratch / str(index)).touch()
+    service = FileService(scratch, tmp_path / 'state')
+    request = {'root': '.', 'ignore_files': [], 'exclude': [], 'include': []}
+    # Each entry serializes to about 90 bytes, so 300 bytes holds three.
+    monkeypatch.setattr(files_v2, 'MANIFEST_RESPONSE_BYTES', 300)
+
+    manifest = service.manifest(request)
+
+    assert manifest['truncated']
+    assert 1 <= len(manifest['files']) < 10

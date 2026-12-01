@@ -57,6 +57,14 @@ fn mcp_session_share_refusal_reports_503_and_the_share() {
 	assert!(body["error"].as_str().unwrap().contains("4 sessions"));
 }
 
+#[test]
+fn stale_inference_reports_503_with_the_visibility_changed_code() {
+	let response = Error::StaleInference.http_response();
+	assert_eq!(response.status.as_u16(), 503);
+	let body: Value = serde_json::from_slice(&response.body).unwrap();
+	assert_eq!(body["code"], "visibility_changed");
+}
+
 #[rstest]
 #[case::timeout(
 	ListFailure::ListingTimeout,

@@ -380,6 +380,10 @@ impl Error {
 				json!({"error": message, "code": aidash_application::ports::tools::McpSessionMemoryShort::CODE})
 			}
 			Self::ProjectionRetired(_) => json!({"error": message, "code": "projection_retired"}),
+			Self::StaleInference => json!({
+				"error": message,
+				"code": crate::database::visibility::VISIBILITY_CHANGED_CODE,
+			}),
 			Self::NodeUnreachable { node, after_effect } => {
 				json!({"error": message, "code": "node_unreachable", "node": node, "after_effect": after_effect})
 			}

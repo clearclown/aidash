@@ -204,9 +204,12 @@ impl Save {
 				missing_ok: input.sync,
 			};
 			let manifest = in_pod!(context, context.runtime.file_manifest(&request))?;
+			// No file count is requested, so the Runner truncates only when the
+			// list would exceed its 30 MiB share of the 32 MiB response bound.
 			if manifest.truncated {
 				return Err(Error::Conflict(format!(
-					"{SAVE_MANIFEST_INCOMPLETE}: incomplete manifest for {root}. Nothing was saved."
+					"{SAVE_MANIFEST_INCOMPLETE}: the file list for {root} exceeds the 30 MiB \
+					 manifest bound. Nothing was saved; save narrower paths or exclude more files."
 				)));
 			}
 			skipped.extend(manifest.skipped_symlinks);

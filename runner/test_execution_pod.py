@@ -853,6 +853,37 @@ class SupervisorTest(unittest.TestCase):
             self.assertTrue(result['output_incomplete'])
             self.assertEqual(len(forwarded), 200000)
 
+    def test_background_reader_start_failure_reports_the_process_limit(self):
+        import builtins
+        import io
+        import os
+        import sys
+        import tempfile
+        import threading
+        from unittest.mock import Mock, patch
+        from sandbox_v2 import run_supervised
+        libc = Mock()
+        libc.prctl.return_value = 0
+        original_open, original_start = builtins.open, threading.Thread.start
+        def no_children(path, *args, **kwargs):
+            if str(path).startswith('/proc/self/task/') and str(path).endswith('/children'):
+                return io.StringIO('')
+            return original_open(path, *args, **kwargs)
+        def start(thread):
+            # pids.max refuses the output reader threads.
+            if getattr(thread, '_target', None) is not None and thread._target.__name__ == 'drain':
+                raise RuntimeError("can't start new thread")
+            return original_start(thread)
+        started = Mock()
+        with tempfile.TemporaryDirectory() as directory, patch('sandbox_v2.ctypes.CDLL', return_value=libc), \
+             patch('builtins.open', side_effect=no_children), patch.object(threading.Thread, 'start', start), \
+             patch.dict(os.environ, {'AIDASH_PROCESS_LIMIT': '64'}):
+            result = run_supervised([sys.executable, '-c', 'pass'], timeout=5, output_directory=directory,
+                                    operation_id='op', on_started=started)
+        started.assert_not_called()
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual((result['error_code'], result['process_limit']), ('pod_process_limit', 64))
+
     def test_reader_join_is_bounded_when_descendant_holds_pipe(self):
         import builtins
         import os

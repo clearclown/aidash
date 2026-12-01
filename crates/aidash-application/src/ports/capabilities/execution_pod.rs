@@ -225,6 +225,10 @@ pub struct CommandResult {
 	/// was replaced), so earlier variables are gone.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub session_replaced: Option<bool>,
+	/// The Runner still owes a stop for this ended command: a `failed` result
+	/// whose process may still run until the Pod stops it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stop_pending: Option<bool>,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
