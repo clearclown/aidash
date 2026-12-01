@@ -142,6 +142,8 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("state", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("result", FieldType::Text).with_not_null(false),
 				ColumnDefinition::new("created_at", FieldType::TimestampTz).with_not_null(true),
+				ColumnDefinition::new("attempts", FieldType::BigInteger).with_not_null(true).with_default(Some("0".into())),
+				ColumnDefinition::new("retry_at", FieldType::TimestampTz).with_not_null(false),
 			],
 			constraints: vec![
 				Constraint::ForeignKey { name: "drive_jobs_drives_fkey".into(), columns: vec!["tenant".into(), "drive_id".into()], referenced_table: "drives".into(), referenced_columns: vec!["tenant".into(), "id".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },

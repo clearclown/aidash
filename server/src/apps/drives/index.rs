@@ -66,6 +66,7 @@ struct Pending {
 	drive_id: Uuid,
 	version: i64,
 	state: String,
+	attempts: i64,
 }
 
 pub(super) async fn confirmations(
@@ -105,11 +106,15 @@ pub(super) async fn confirm(
 }
 
 pub(super) async fn tick(store: &Store) -> Result<()> {
+	// The queue spans Tenants. Requests are served in creation order (time-ordered ids), and one
+	// that fails waits out its own backoff, so a Tenant without an embedding model cannot hold
+	// back another Tenant's requests.
 	let queue = Query::select()
 		.expr(Expr::cust("*"))
 		.from(Alias::new("drive_index_requests"))
 		.and_where(db::col("state").is_in(["pending", "confirmed"]))
-		.order_by(Alias::new("version"), Order::Asc)
+		.and_where(db::due())
+		.order_by(Alias::new("id"), Order::Asc)
 		.limit(16)
 		.to_owned();
 	let requests = store
@@ -121,16 +126,38 @@ pub(super) async fn tick(store: &Store) -> Result<()> {
 	for request in requests {
 		if let Err(error) = process(store, &request).await {
 			tracing::warn!(request = %request.id, %error, "Drive indexing will retry");
+			let deferred = defer(store, &request).await;
+			if let Err(error) = deferred {
+				tracing::warn!(request = %request.id, %error, "Drive indexing retry not recorded");
+			}
 		}
 	}
 	rebuild_pending(store).await
 }
 
-async fn process(store: &Store, pending: &Pending) -> Result<()> {
-	let tenant = &pending.tenant;
-	let scope = TenancyScope::tenant(tenant)?;
-	let mut tx = store.pool.begin(&scope).await?;
-	// Serialize the active generation with Tenant embedding promotion.
+async fn defer(store: &Store, request: &Pending) -> Result<()> {
+	let scope = TenancyScope::tenant(&request.tenant)?;
+	store
+		.pool
+		.atomic(&scope, async |tx| {
+			db::defer(
+				tx,
+				"drive_index_requests",
+				&request.tenant,
+				request.id,
+				request.attempts,
+			)
+			.await
+		})
+		.await
+}
+
+/// Lock the Tenant row in share mode, so a publish step serializes with Tenant embedding
+/// promotion, and return the Tenant's current embedding.
+async fn fence(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> Result<(String, EmbeddingConfig)> {
 	let tenant_fence = Query::select()
 		.expr(Expr::value(1_i32))
 		.from(Alias::new("tenants"))
@@ -138,38 +165,59 @@ async fn process(store: &Store, pending: &Pending) -> Result<()> {
 		.lock(LockType::Share)
 		.to_owned();
 	let (sql, values) = tenant_fence.build(PostgresQueryBuilder);
-	tx.as_mut()
-		.fetch_optional(&sql, reinhardt::db::orm::execution::convert_values(values))
+	tx.fetch_optional(&sql, reinhardt::db::orm::execution::convert_values(values))
 		.await?;
-	let request = db::select("drive_index_requests", tenant)
+	config(tx, tenant).await
+}
+
+/// The request row, if it is still in the state the queue saw.
+async fn still(tx: &mut dyn TransactionExecutor, pending: &Pending, lock: bool) -> Result<bool> {
+	let mut request = db::select("drive_index_requests", &pending.tenant);
+	request
 		.and_where(db::col("id").eq(Expr::value(pending.id)))
-		.and_where(db::col("state").eq(Expr::value(&pending.state)))
-		.lock(LockType::Update)
-		.to_owned();
-	if db::rows::<Pending>(tx.as_mut(), &request).await?.is_empty() {
+		.and_where(db::col("state").eq(Expr::value(&pending.state)));
+	if lock {
+		request.lock(LockType::Update);
+	}
+	Ok(!db::rows::<Pending>(tx, &request).await?.is_empty())
+}
+
+/// Index one published version. Blob reads, extraction and provider calls run outside any
+/// transaction; each file's passages commit as soon as they are embedded, so a later failure
+/// does not buy them again, and only the final publish step takes the Tenant fence.
+async fn process(store: &Store, pending: &Pending) -> Result<()> {
+	let tenant = &pending.tenant;
+	let scope = TenancyScope::tenant(tenant)?;
+	let snapshot = store
+		.pool
+		.atomic(&scope, async |tx| {
+			if !still(tx, pending, false).await? {
+				return Ok(None);
+			}
+			let (key, embedding) = config(tx, tenant).await?;
+			let query = db::select("drive_entries", tenant)
+				.and_where(db::col("drive_id").eq(Expr::value(pending.drive_id)))
+				.and_where(db::col("added_in_version").eq(Expr::value(pending.version)))
+				.and_where(db::col("indexed").eq(true))
+				.and_where(db::col("removed_in_version").is_null())
+				.to_owned();
+			let mut missing = Vec::new();
+			let mut seen = BTreeSet::new();
+			for entry in db::rows::<db::Entry>(tx, &query).await? {
+				if seen.insert(entry.file.digest.clone())
+					&& passages(tx, tenant, &entry.file.digest, &key)
+						.await?
+						.is_empty()
+				{
+					missing.push(entry);
+				}
+			}
+			Ok(Some((key, embedding, missing)))
+		})
+		.await?;
+	let Some((key, embedding, missing)) = snapshot else {
 		return Ok(());
-	}
-	let (key, embedding) = config(tx.as_mut(), tenant).await?;
-	let query = db::select("drive_entries", tenant)
-		.and_where(db::col("drive_id").eq(Expr::value(pending.drive_id)))
-		.and_where(db::col("added_in_version").eq(Expr::value(pending.version)))
-		.and_where(db::col("indexed").eq(true))
-		.and_where(db::col("removed_in_version").is_null())
-		.to_owned();
-	let entries = db::rows::<db::Entry>(tx.as_mut(), &query).await?;
-	let mut missing = Vec::new();
-	let mut seen = BTreeSet::new();
-	for entry in entries {
-		if !seen.insert(entry.file.digest.clone()) {
-			continue;
-		}
-		if passages(tx.as_mut(), tenant, &entry.file.digest, &key)
-			.await?
-			.is_empty()
-		{
-			missing.push(entry);
-		}
-	}
+	};
 	// Apply the built-in memory rate to what the provider will actually see.
 	// Compressed documents can yield far more input tokens than their blob size.
 	let estimate = if pending.state == "pending" {
@@ -178,34 +226,53 @@ async fn process(store: &Store, pending: &Pending) -> Result<()> {
 		0
 	};
 	if estimate > CONFIRM_MICROS {
-		db::update(
-			tx.as_mut(),
-			"drive_index_requests",
-			tenant,
-			pending.id,
-			[
-				("state", Expr::value("awaiting_confirmation").into()),
-				(
-					"estimated_micros",
-					Expr::value(i64::try_from(estimate).unwrap_or(i64::MAX)).into(),
-				),
-			],
-		)
-		.await?;
-		tx.commit().await?;
-		return Ok(());
+		return store
+			.pool
+			.atomic(&scope, async |tx| {
+				if !still(tx, pending, true).await? {
+					return Ok(());
+				}
+				db::update(
+					tx,
+					"drive_index_requests",
+					tenant,
+					pending.id,
+					[
+						("state", Expr::value("awaiting_confirmation").into()),
+						(
+							"estimated_micros",
+							Expr::value(i64::try_from(estimate).unwrap_or(i64::MAX)).into(),
+						),
+					],
+				)
+				.await
+			})
+			.await;
 	}
-	populate(store, tx.as_mut(), tenant, &key, &embedding, missing).await?;
-	db::update(
-		tx.as_mut(),
-		"drive_index_requests",
-		tenant,
-		pending.id,
-		[("state", Expr::value("ready").into())],
-	)
-	.await?;
-	tx.commit().await?;
-	Ok(())
+	populate(store, tenant, &key, &embedding, missing, async |_| Ok(true)).await?;
+	store
+		.pool
+		.atomic(&scope, async |tx| {
+			// A promotion that changed the Tenant's model since the snapshot leaves the
+			// request queued; the next pass indexes it with the new model.
+			let (current, _) = fence(tx, tenant).await?;
+			if current != key || !still(tx, pending, true).await? {
+				return Ok(());
+			}
+			db::update(
+				tx,
+				"drive_index_requests",
+				tenant,
+				pending.id,
+				[
+					("state", Expr::value("ready").into()),
+					("attempts", Expr::value(0_i64).into()),
+					("retry_at", Expr::cust("NULL").into()),
+				],
+			)
+			.await
+		})
+		.await
 }
 
 async fn estimate_indexing(
@@ -228,13 +295,16 @@ async fn estimate_indexing(
 	Ok(rate.charge(tokens, 0)?)
 }
 
+/// Embed each file outside any transaction, then commit its passages in a short transaction of
+/// their own. `publishable` runs in that transaction first and may refuse the write, for a
+/// generation that was cancelled meanwhile.
 async fn populate(
 	store: &Store,
-	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	key: &str,
 	embedding: &EmbeddingConfig,
 	missing: Vec<db::Entry>,
+	publishable: impl AsyncFn(&mut dyn TransactionExecutor) -> Result<bool>,
 ) -> Result<()> {
 	let transport = crate::bootstrap::admitted_semantic_transport(
 		store,
@@ -242,25 +312,42 @@ async fn populate(
 		tenant.to_owned(),
 		Some(MaintenancePurpose::MemoryIndexing),
 	);
+	let scope = TenancyScope::tenant(tenant)?;
 	for entry in missing {
 		let file = &entry.file;
 		let bodies = extract(store, tenant, file, embedding).await?;
-		if bodies.is_empty() {
-			record(tx, tenant, &file.digest, key, 0, None, vec![]).await?;
-		}
-		for (ordinal, body) in bodies.iter().enumerate() {
+		let mut vectors = Vec::with_capacity(bodies.len());
+		for body in &bodies {
 			let input = body.input(&file.media_type);
-			let vector = transport.embed(embedding, input).await?.vector;
-			record(
-				tx,
-				tenant,
-				&file.digest,
-				key,
-				ordinal as i64,
-				Some(body),
-				vector,
-			)
+			vectors.push(transport.embed(embedding, input).await?.vector);
+		}
+		let written = store
+			.pool
+			.atomic(&scope, async |tx| {
+				let tx: &mut dyn TransactionExecutor = tx;
+				if !publishable(&mut *tx).await? {
+					return Ok(false);
+				}
+				if bodies.is_empty() {
+					record(tx, tenant, &file.digest, key, 0, None, vec![]).await?;
+				}
+				for (ordinal, (body, vector)) in bodies.iter().zip(vectors).enumerate() {
+					record(
+						tx,
+						tenant,
+						&file.digest,
+						key,
+						ordinal as i64,
+						Some(body),
+						vector,
+					)
+					.await?;
+				}
+				Ok(true)
+			})
 			.await?;
+		if !written {
+			return Ok(());
 		}
 	}
 	Ok(())
@@ -330,28 +417,52 @@ async fn rebuild_pending(store: &Store) -> Result<()> {
 	Ok(())
 }
 
-async fn rebuild_generation(store: &Store, tenant: &str, reference: &EmbeddingRef) -> Result<()> {
-	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
-	let settings = db::select("tenant_embedding_settings", tenant)
-		.lock(LockType::Update)
-		.to_owned();
-	#[derive(Deserialize)]
-	struct PendingSetting {
-		pending: Option<EmbeddingRef>,
+#[derive(Deserialize)]
+struct PendingSetting {
+	pending: Option<EmbeddingRef>,
+}
+
+/// Whether `reference` is still the Tenant's pending embedding generation.
+async fn generation_pending(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	reference: &EmbeddingRef,
+	lock: bool,
+) -> Result<bool> {
+	let mut settings = db::select("tenant_embedding_settings", tenant);
+	if lock {
+		settings.lock(LockType::Share);
 	}
-	let current = db::rows::<PendingSetting>(tx.as_mut(), &settings)
+	let current = db::rows::<PendingSetting>(tx, &settings)
 		.await?
 		.pop()
 		.and_then(|row| row.pending);
-	if current.as_ref() != Some(reference) {
+	Ok(current.as_ref() == Some(reference))
+}
+
+/// Re-embed ready Drive passages for a pending Tenant generation. The settings row is read
+/// without a lock while embedding and share-locked only while each file's passages commit, so
+/// promotion or cancellation never waits on a provider call.
+async fn rebuild_generation(store: &Store, tenant: &str, reference: &EmbeddingRef) -> Result<()> {
+	let scope = TenancyScope::tenant(tenant)?;
+	let snapshot = store
+		.pool
+		.atomic(&scope, async |tx| {
+			if !generation_pending(tx, tenant, reference, false).await? {
+				return Ok(None);
+			}
+			let (key, embedding) = config_for_reference(tx, tenant, reference).await?;
+			let missing = db::rows::<db::Entry>(tx, &entries_for_pending(tenant, &key, 16)).await?;
+			Ok(Some((key, embedding, missing)))
+		})
+		.await?;
+	let Some((key, embedding, missing)) = snapshot else {
 		return Ok(());
-	}
-	let (key, embedding) = config_for_reference(tx.as_mut(), tenant, reference).await?;
-	let missing =
-		db::rows::<db::Entry>(tx.as_mut(), &entries_for_pending(tenant, &key, 16)).await?;
-	populate(store, tx.as_mut(), tenant, &key, &embedding, missing).await?;
-	tx.commit().await?;
-	Ok(())
+	};
+	populate(store, tenant, &key, &embedding, missing, async |tx| {
+		generation_pending(tx, tenant, reference, true).await
+	})
+	.await
 }
 
 #[derive(Deserialize)]

@@ -79,6 +79,45 @@ pub(super) async fn update(
 	Ok(())
 }
 
+/// How long a failed background item waits before its next try: 30 seconds doubling with each
+/// failed attempt, at most an hour. One item that keeps failing cannot hold back the rest.
+pub(crate) fn retry_delay(attempts: i64) -> chrono::Duration {
+	let doublings = attempts.clamp(0, 7) as u32;
+	chrono::Duration::seconds((30_i64 << doublings).min(3600))
+}
+
+/// Rows of a background queue whose next try is due.
+pub(super) fn due() -> SimpleExpr {
+	col("retry_at")
+		.is_null()
+		.or(col("retry_at").lte(Expr::cust("now()")))
+}
+
+/// Count a failed attempt on a background queue row and schedule its next try.
+pub(super) async fn defer(
+	tx: &mut dyn TransactionExecutor,
+	table: &str,
+	tenant: &str,
+	id: Uuid,
+	attempts: i64,
+) -> Result<()> {
+	let attempts = attempts.saturating_add(1);
+	update(
+		tx,
+		table,
+		tenant,
+		id,
+		[
+			("attempts", Expr::value(attempts).into()),
+			(
+				"retry_at",
+				Expr::value(chrono::Utc::now() + retry_delay(attempts)).into(),
+			),
+		],
+	)
+	.await
+}
+
 pub(super) async fn delete(
 	tx: &mut dyn TransactionExecutor,
 	table: &str,
@@ -535,7 +574,8 @@ async fn write_manifest(
 			"drive_index_requests",
 			["id", "tenant", "drive_id", "version", "requester", "state"],
 			[
-				Uuid::new_v4().into(),
+				// Time-ordered, so the indexing queue serves requests in creation order.
+				Uuid::now_v7().into(),
 				tenant.to_owned().into(),
 				drive.id.into(),
 				version.into(),

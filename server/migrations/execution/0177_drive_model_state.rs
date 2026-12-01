@@ -137,6 +137,10 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("state", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("result", FieldType::Text).with_not_null(false),
 				ColumnDefinition::new("created_at", FieldType::TimestampTz).with_not_null(true),
+				ColumnDefinition::new("attempts", FieldType::BigInteger)
+					.with_not_null(true)
+					.with_default(Some("0".into())),
+				ColumnDefinition::new("retry_at", FieldType::TimestampTz).with_not_null(false),
 			],
 			constraints: vec![],
 			without_rowid: None,

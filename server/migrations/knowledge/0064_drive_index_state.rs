@@ -20,6 +20,10 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("estimated_micros", FieldType::BigInteger)
 					.with_not_null(false),
 				ColumnDefinition::new("state", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("attempts", FieldType::BigInteger)
+					.with_not_null(true)
+					.with_default(Some("0".into())),
+				ColumnDefinition::new("retry_at", FieldType::TimestampTz).with_not_null(false),
 			],
 			constraints: vec![],
 			without_rowid: None,
