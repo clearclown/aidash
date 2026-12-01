@@ -455,14 +455,17 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 	assert!(refused.1.to_string().contains("read-only"), "{refused:?}");
 }
 
-/// A registration that fails keeps no original: its uploads are taken in the
-/// registration's own transaction, and an upload nothing took expires
-/// (#1168). The upload stays free for the next registration.
+/// A registration refused before its uploads are taken keeps no original,
+/// and the upload stays free for the next one (#1168). Two versions of the
+/// same bytes each keep their own object: reclaiming one, once no extraction
+/// names it, leaves the other's bytes readable.
 #[rstest::rstest]
 #[tokio::test]
-async fn a_failed_registration_keeps_no_reference_document_original(
+async fn reference_document_originals_are_kept_per_version_and_none_for_a_refusal(
 	#[future] execution: ExecutionFixture,
 ) {
+	use aidash_domain::registry::knowledge::extraction::Attempt;
+	use aidash_server::apps::registry::services::reference_documents::{extract, work_once};
 	// Arrange
 	let execution = Box::pin(execution).await;
 	let app = &execution.app;
@@ -477,14 +480,14 @@ async fn a_failed_registration_keeps_no_reference_document_original(
 			.status_code(),
 		200
 	);
-	let plan = "# Plan\nKEPT-ONLY-ONCE\n";
+	let plan = "# Plan\nKEPT-PER-VERSION\n";
 	let plan_upload = upload(subject, "plan.md", plan.as_bytes()).await;
-	let entry = json!({"id":"","version":"1.0.0","kind":"agent","name":{"en":"Uploaded"},"description":{"en":"Uploaded documents"},"config":{"model":{"id":"model","version":"1.0.0"},"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"notes","version":"1.0.0"},"narrow":{}}],"remove_default":[]}});
+	let entry = |name: &str| json!({"id":"","version":"1.0.0","kind":"agent","name":{"en":name},"description":{"en":"Uploaded documents"},"config":{"model":{"id":"model","version":"1.0.0"},"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"notes","version":"1.0.0"},"narrow":{}}],"remove_default":[]}});
 	let originals = || async {
-		sqlx::query_scalar::<_, i64>(
-			"SELECT count(*) FROM core_objects WHERE kind = 'reference_document'",
+		sqlx::query_scalar::<_, uuid::Uuid>(
+			"SELECT id FROM core_objects WHERE kind = 'reference_document' ORDER BY id",
 		)
-		.fetch_one(f.store.pool.fixture_driver())
+		.fetch_all(f.store.pool.fixture_driver())
 		.await
 		.unwrap()
 	};
@@ -492,7 +495,7 @@ async fn a_failed_registration_keeps_no_reference_document_original(
 	let failed = personal(
 		subject,
 		Uuid::new_v4(),
-		json!({"entry":entry,"documents":[
+		json!({"entry":entry("Refused"),"documents":[
 			{"name":"plan.md","media_type":"text/plain","upload_id":plan_upload},
 			{"name":"gone.md","media_type":"text/plain","upload_id":Uuid::new_v4()}
 		]}),
@@ -500,22 +503,62 @@ async fn a_failed_registration_keeps_no_reference_document_original(
 	.await;
 	// Assert
 	assert!((400..500).contains(&failed.0), "{failed:?}");
-	assert_eq!(originals().await, 0);
-	let extractions: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_knowledge_extractions")
-		.fetch_one(f.store.pool.fixture_driver())
+	assert!(originals().await.is_empty());
+	// The same upload goes into two versions, each with an object of its own.
+	for name in ["First", "Second"] {
+		let registered = personal(
+			subject,
+			Uuid::new_v4(),
+			json!({"entry":entry(name),"documents":[
+				{"name":"plan.md","media_type":"text/plain","upload_id":plan_upload}
+			]}),
+		)
+		.await;
+		assert_eq!(registered.0, 200, "{registered:?}");
+	}
+	let kept = originals().await;
+	assert_eq!(kept.len(), 2, "{kept:?}");
+	// One version's extraction goes, as when its version is purged; its
+	// object is reclaimed and the other's bytes stay.
+	sqlx::query("DELETE FROM agent_knowledge_extractions WHERE object_id = $1")
+		.bind(kept[0])
+		.execute(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	assert_eq!(extractions, 0);
-	let registered = personal(
-		subject,
-		Uuid::new_v4(),
-		json!({"entry":entry,"documents":[
-			{"name":"plan.md","media_type":"text/plain","upload_id":plan_upload}
-		]}),
-	)
-	.await;
-	assert_eq!(registered.0, 200, "{registered:?}");
-	assert_eq!(originals().await, 1);
+	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let sweep = tokio::spawn(aidash_server::capabilities::reclamation::run(
+		f.store.clone(),
+		stopping,
+	));
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+	while originals().await.len() != 1 {
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"an original no extraction names was not reclaimed"
+		);
+		tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+	}
+	stop.send(true).unwrap();
+	sweep.await.unwrap().unwrap();
+	assert_eq!(originals().await, [kept[1]]);
+	assert!(
+		work_once(&f.store, async |claimed| extract(&f.store, claimed).await)
+			.await
+			.unwrap()
+	);
+	let states: Vec<(String, Option<String>)> =
+		sqlx::query_as("SELECT state, reason FROM agent_knowledge_extractions")
+			.fetch_all(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(states, [("ready".to_owned(), None)]);
+	assert!(
+		!work_once(&f.store, async |_| -> Attempt {
+			unreachable!("nothing waits")
+		})
+		.await
+		.unwrap()
+	);
 }
 
 #[rstest::rstest]
