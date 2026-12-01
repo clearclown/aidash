@@ -456,6 +456,7 @@
   "authRevoke": "失効",
   "authRevokeHelp": "この認証情報を失効します。以降、この認証情報を使った操作とストリーム配信は拒否されます。",
   "authConfirmRevoke": "失効を確定",
+  "authPolicyNoAdministratorGroup": "このポリシーには、メンバーにテナント管理の操作をすべて許すグループがありません。このままでは登録を承認しても、誰も Tenant Administrator になれません。administrators などのグループと、そのグループにすべての操作を許すポリシーを追加してください。",
   "authIssuedCredential": "認証情報を発行しました",
   "authTokenOnce": "トークンを保存してください。この画面でのみ表示され、閉じるか別のページへ移動すると消去されます。",
   "authIssuedToken": "発行したトークン",

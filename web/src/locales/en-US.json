@@ -456,6 +456,7 @@
   "authRevoke": "Revoke",
   "authRevokeHelp": "Revoke this specific credential. Subsequent authorized operations and stream deliveries using it will be rejected.",
   "authConfirmRevoke": "Confirm revocation",
+  "authPolicyNoAdministratorGroup": "No group in this policy gives its members every Tenant administration action, so approving a registration cannot make anyone a Tenant Administrator. Add a group such as administrators with a policy that allows it every action.",
   "authIssuedCredential": "Credential issued",
   "authTokenOnce": "Save this token now. It is shown only here and is removed when you close this dialog or leave the page.",
   "authIssuedToken": "Issued token",
