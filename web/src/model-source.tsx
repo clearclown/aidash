@@ -70,8 +70,8 @@ export function RunPlanUsage({
       <ManagePlanUsage />
       <p>
         {locale === "ja-JP"
-          ? "失敗や使用量の上限到達時は Run を停止し、他の認証情報には切り替えません。"
-          : "Failures and usage limits stop the Run without falling back to other credentials."}
+          ? "利用上限に達すると、Run は待機し、同じ Plan 接続で 1 時間ごとに再試行します。"
+          : "When the usage limit is reached, the Run waits and retries hourly with the same Plan Connection."}
       </p>
     </Notice>
   );

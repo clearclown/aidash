@@ -1,9 +1,13 @@
 //! Model Call ownership, durable dispatch and prompt-free usage.
 use crate::{Error, Result, database::native, store::Store};
-use aidash_application::tenancy::TenancyScope;
+use aidash_application::{
+	ports::authorization::run_details::{InspectionCursor, InspectionPage, StintPage},
+	tenancy::TenancyScope,
+};
 use aidash_domain::{
 	model::ModelConfig,
 	model_call::{Dispatch, Outcome, Purpose},
+	nodes::DeploymentId,
 	provider::{
 		ModelRequest,
 		usage::{ReportedUsage, UsageDispatch, UsageOutcome, UsagePurpose},
@@ -12,7 +16,8 @@ use aidash_domain::{
 };
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SelectStatement,
 };
 use uuid::Uuid;
 
@@ -179,6 +184,7 @@ pub(crate) fn reported(usage: &UsageOutcome) -> Option<&ReportedUsage> {
 
 /// Start a call whose admission and Budget settlement are owned by its caller.
 pub(crate) struct Auxiliary<'a> {
+	pub deployment: &'a DeploymentId,
 	pub model: &'a EntityRef,
 	pub config: &'a ModelConfig,
 	pub request: &'a ModelRequest,
@@ -200,6 +206,7 @@ pub(crate) async fn start_auxiliary(
 	prior_attempts: &[Uuid],
 ) -> Result<Attempt> {
 	let Auxiliary {
+		deployment,
 		model,
 		config,
 		request,
@@ -249,6 +256,7 @@ pub(crate) async fn start_auxiliary(
 		&Query::update()
 			.table(Alias::new("inference_usage"))
 			.value_expr(Alias::new("recovery_after"), Expr::value(deadline))
+			.value_expr("auxiliary_deployment", Expr::value(deployment.as_str()))
 			.and_where(Expr::col("attempt_id").eq(Expr::value(id)))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -306,6 +314,8 @@ async fn reopen(
 	Ok(Some((call, row.try_get("run_id")?)))
 }
 
+/// Reopen the logical call without rewriting its original Stint or request
+/// digest. Each retry has its own attempt and contributes usage to that call.
 async fn reopen_call(tx: &mut dyn TransactionExecutor, call: Uuid) -> Result<()> {
 	native::query(
 		&Query::update()
@@ -459,6 +469,7 @@ impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 					tx,
 					&owner,
 					Auxiliary {
+						deployment: &self.store.deployment,
 						model: &self.model,
 						config: &self.config,
 						request: &request,
@@ -511,7 +522,7 @@ impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 /// are posted only when a provider report arrives, including a late report.
 pub(crate) async fn recover_auxiliary(store: &Store) -> Result<usize> {
 	use aidash_application::tenancy::DeploymentScopeReason;
-	use reinhardt::query::{LockType, Order};
+	use reinhardt::query::LockType;
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
 	store
 		.control_pool
@@ -531,7 +542,14 @@ pub(crate) async fn recover_auxiliary(store: &Store) -> Result<usize> {
 					)
 					.and_where(Expr::col("outcome").eq(Expr::value("dispatched")))
 					.and_where(Expr::col("model_call_id").is_not_null())
+					.and_where(
+						Expr::col("auxiliary_deployment")
+							.eq(Expr::value(store.deployment.as_str()))
+							// Earlier dispatches have no recorded Deployment.
+							.or(Expr::col("auxiliary_deployment").is_null()),
+					)
 					.and_where(expired)
+					.order_by_expr(Expr::col("recovery_after").is_null(), Order::Desc)
 					.order_by("recovery_after", Order::Asc)
 					.order_by("attempt_id", Order::Asc)
 					.limit(100)
@@ -552,47 +570,81 @@ pub(crate) async fn recover_auxiliary(store: &Store) -> Result<usize> {
 		.await
 }
 
-/// Read Stints and their Model Calls under the Run inspection disclosure lease.
+const INSPECTION_PAGE_SIZE: usize = 100;
+
+fn call_scope(tenant: &str, run: Uuid) -> SelectStatement {
+	Query::select()
+		.from("model_calls")
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+		.and_where(
+			Expr::col("purpose").is_in(Purpose::ALL.map(|purpose| Expr::value(purpose.as_str()))),
+		)
+		.to_owned()
+}
+
+fn paginate_inspection(
+	query: &mut SelectStatement,
+	after: Option<InspectionCursor>,
+	legacy: bool,
+	offset: u64,
+) {
+	query
+		.order_by("started_at", Order::Asc)
+		.order_by("id", Order::Asc)
+		.limit((INSPECTION_PAGE_SIZE + 1) as u64);
+	if let Some(after) = after {
+		query.and_where(
+			Expr::col("started_at")
+				.gt(Expr::value(after.started_at))
+				.or(Expr::col("started_at")
+					.eq(Expr::value(after.started_at))
+					.and(Expr::col("id").gt(Expr::value(after.id)))),
+		);
+	} else if legacy {
+		query.offset(offset);
+	} else {
+		query.limit(0);
+	}
+}
+
+/// Page call-less Stints and Model Calls independently under the disclosure
+/// lease. Stints with calls travel only with their calls.
 pub(crate) async fn stints(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	run: Uuid,
-	offset: u64,
-) -> Result<Vec<aidash_domain::model_call::Stint>> {
+	page: &InspectionPage,
+) -> Result<StintPage> {
 	use aidash_domain::model_call::{ModelCall, Owner, Stint};
-	use reinhardt::query::Order;
-	let calls = native::query(
-		&Query::select()
-			.columns(
-				[
-					"id",
-					"stint_id",
-					"purpose",
-					"model_id",
-					"model_version",
-					"request_digest",
-					"outcome",
-					"usage",
-					"started_at",
-					"ended_at",
-				]
-				.map(Alias::new),
-			)
-			.from(Alias::new("model_calls"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
-			.and_where(
-				Expr::col("purpose")
-					.is_in(Purpose::ALL.map(|purpose| Expr::value(purpose.as_str()))),
-			)
-			.order_by("started_at", Order::Asc)
-			.order_by("id", Order::Asc)
-			.limit(100)
-			.offset(offset)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(&mut *tx)
-	.await?;
+	let legacy = page.stints_after.is_none() && page.model_calls_after.is_none();
+	let mut calls = call_scope(tenant, run);
+	calls.columns([
+		"id",
+		"stint_id",
+		"purpose",
+		"model_id",
+		"model_version",
+		"request_digest",
+		"outcome",
+		"usage",
+		"started_at",
+		"ended_at",
+	]);
+	paginate_inspection(&mut calls, page.model_calls_after, legacy, page.offset);
+	let mut calls = native::query(&calls.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut *tx)
+		.await?;
+	let next_model_calls_after = if calls.len() > INSPECTION_PAGE_SIZE {
+		calls.pop();
+		let last = &calls[INSPECTION_PAGE_SIZE - 1];
+		Some(InspectionCursor {
+			started_at: last.try_get("started_at")?,
+			id: last.try_get("id")?,
+		})
+	} else {
+		None
+	};
 	let mut grouped = std::collections::BTreeMap::<Uuid, Vec<ModelCall>>::new();
 	for row in calls {
 		let stint_id = row.try_get("stint_id")?;
@@ -629,16 +681,18 @@ pub(crate) async fn stints(
 		"end_reason",
 	]
 	.map(Alias::new);
-	// A call can outnumber its owner's page, so include the owners of this call page too.
-	let mut page = Query::select();
-	page.column(Alias::new("id"))
-		.from(Alias::new("stints"))
+	let has_calls = call_scope(tenant, run)
+		.column("id")
+		.and_where(Expr::col("stint_id").equals(("stints", "id")))
+		.to_owned();
+	let mut empty_stints = Query::select();
+	empty_stints
+		.column("id")
+		.from("stints")
 		.and_where(Expr::col("run_id").eq(Expr::value(run)))
-		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
-		.order_by("started_at", Order::Asc)
-		.order_by("id", Order::Asc)
-		.limit(100)
-		.offset(offset);
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+		.and_where(Expr::not_exists(has_calls));
+	paginate_inspection(&mut empty_stints, page.stints_after, legacy, page.offset);
 	let rows = native::query(
 		&Query::select()
 			.columns(columns)
@@ -647,7 +701,7 @@ pub(crate) async fn stints(
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.and_where(
 				Expr::col("id")
-					.in_subquery(page)
+					.in_subquery(empty_stints)
 					.or(Expr::col("id").is_in(grouped.keys().copied().map(Expr::value))),
 			)
 			.order_by("started_at", Order::Asc)
@@ -656,21 +710,43 @@ pub(crate) async fn stints(
 	)
 	.fetch_all(&mut *tx)
 	.await?;
-	rows.into_iter()
-		.map(|row| {
-			let id = row.try_get("id")?;
-			Ok(Stint {
-				id,
-				node: row.try_get("node")?,
-				agent_id: row.try_get("agent_id")?,
-				agent_version: row.try_get("agent_version")?,
-				started_at: row.try_get("started_at")?,
-				ended_at: row.try_get("ended_at")?,
-				end_reason: row.try_get("end_reason")?,
-				model_calls: grouped.remove(&id).unwrap_or_default(),
-			})
+	let mut empty = Vec::new();
+	let mut items = Vec::new();
+	for row in rows {
+		let id = row.try_get("id")?;
+		let stint = Stint {
+			id,
+			node: row.try_get("node")?,
+			agent_id: row.try_get("agent_id")?,
+			agent_version: row.try_get("agent_version")?,
+			started_at: row.try_get("started_at")?,
+			ended_at: row.try_get("ended_at")?,
+			end_reason: row.try_get("end_reason")?,
+			model_calls: grouped.remove(&id).unwrap_or_default(),
+		};
+		if stint.model_calls.is_empty() {
+			empty.push(stint);
+		} else {
+			items.push(stint);
+		}
+	}
+	let next_stints_after = if empty.len() > INSPECTION_PAGE_SIZE {
+		empty.pop();
+		let last = &empty[INSPECTION_PAGE_SIZE - 1];
+		Some(InspectionCursor {
+			started_at: last.started_at,
+			id: last.id,
 		})
-		.collect()
+	} else {
+		None
+	};
+	items.extend(empty);
+	items.sort_unstable_by_key(|stint| (stint.started_at, stint.id));
+	Ok(StintPage {
+		items,
+		next_stints_after,
+		next_model_calls_after,
+	})
 }
 
 pub(crate) async fn tenant_usage(

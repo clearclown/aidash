@@ -1067,6 +1067,7 @@ impl Models {
 					tx,
 					&owner,
 					model_calls::Auxiliary {
+						deployment: &self.store.deployment,
 						model: reference,
 						config: &config,
 						request: &request,
