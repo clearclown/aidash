@@ -571,38 +571,25 @@ pub(crate) async fn start_in_thread(
 		return Ok((sessions::load(access, id).await?, None));
 	}
 	check_url_intents(&input.read_pages)?;
-	let resource = access.thread(thread).await?;
-	access.require(&resource, "task.create").await?;
 	let creator = access.identity.subject.clone();
-	let task = f
-		.store
-		.create_task_with_duty_in(
-			&mut access.tx,
-			thread,
-			&NewTask {
-				title: input.title,
-				description: input.description,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: None,
-			},
-			&creator,
-			None,
-			duty,
-		)
-		.await?;
-	let delegation = execution::delegate_in(
+	let run = start_root_execution(
 		f,
 		access,
-		task.id,
+		thread,
 		&EntityRef {
 			id: agent,
 			version: input.agent_version,
 		},
+		&NewTask {
+			title: input.title,
+			description: input.description,
+			requirements: json!({}),
+			dependencies: vec![],
+			parent_id: None,
+		},
+		duty,
 	)
 	.await?;
-	let run = run_of_task(access, task.id).await?;
-	let _ = delegation;
 	record_url_intents(&mut *access.tx, &run, None, &input.read_pages, &creator).await?;
 	let area = sessions::for_run(access, &run).await?;
 	sessions::cache(
@@ -612,7 +599,28 @@ pub(crate) async fn start_in_thread(
 		&json!({"area_id":area.id}),
 	)
 	.await?;
-	Ok((area, Some(task.id)))
+	Ok((area, Some(run.task_id)))
+}
+
+/// Admit a new Root Task for a caller holding the live Thread lock and
+/// Thread read authority. Delegation checks Task and target authority.
+pub(crate) async fn start_root_execution(
+	f: &Federation,
+	access: &mut Access,
+	thread: Uuid,
+	agent: &EntityRef,
+	input: &NewTask,
+	duty: Option<DutyTaskStart>,
+) -> Result<Run> {
+	let resource = access.thread(thread).await?;
+	access.require(&resource, "task.create").await?;
+	let creator = access.identity.subject.clone();
+	let task = f
+		.store
+		.create_task_with_duty_in(&mut access.tx, thread, input, &creator, None, duty)
+		.await?;
+	execution::delegate_in(f, access, task.id, agent).await?;
+	run_of_task(access, task.id).await
 }
 
 pub(crate) async fn thread_run(

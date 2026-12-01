@@ -3284,6 +3284,7 @@ impl Store {
 		nonempty(content, "message")?;
 		self.message_in_with_attachments(tx, thread, sender, content, key)
 			.await
+			.map(|(message, _)| message)
 	}
 
 	/// The channel may carry a media-only message. The caller must check that
@@ -3295,7 +3296,7 @@ impl Store {
 		sender: &str,
 		content: &str,
 		key: Option<&str>,
-	) -> Result<Message> {
+	) -> Result<(Message, bool)> {
 		// No message commits into a Thread being deleted (#1008).
 		crate::apps::workspaces::models::Thread::lock_live(&mut **tx, thread).await?;
 		let inserted: Option<Message> = {
@@ -3355,10 +3356,10 @@ impl Store {
 			.fetch_optional(&mut **tx)
 			.await?
 		};
-		let message = if let Some(message) = inserted {
+		if let Some(message) = inserted {
 			self.event(tx, Some(thread), "message.created", json!(message))
 				.await?;
-			message
+			Ok((message, true))
 		} else {
 			let message: Message = {
 				let query_bind_1 = key;
@@ -3383,9 +3384,8 @@ impl Store {
 			{
 				return Err(Error::Conflict("message idempotency key reused".into()));
 			}
-			message
-		};
-		Ok(message)
+			Ok((message, false))
+		}
 	}
 }
 

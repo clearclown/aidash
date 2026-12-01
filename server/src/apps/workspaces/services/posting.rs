@@ -8,10 +8,10 @@ pub(crate) async fn post<'a>(
 	lease: &'a mut Lease,
 	thread: Uuid,
 	input: ChannelMessageInput,
-) -> Result<ChannelMessage> {
+) -> Result<(ChannelMessage, bool)> {
 	let mut scope = crate::bootstrap::channel_scope(store, lease);
 	scope.federation = federation;
-	aidash_application::threads::channels::post(
+	let message = aidash_application::threads::channels::post(
 		&mut scope,
 		thread,
 		aidash_application::threads::channels::MessageSubmission {
@@ -21,6 +21,98 @@ pub(crate) async fn post<'a>(
 			citations: &input.file_versions,
 		},
 	)
-	.await
-	.map_err(Into::into)
+	.await?;
+	Ok((message, scope.inserted))
+}
+
+/// Deliver a new composer submission while the message and the selected
+/// execution still share the caller's transaction. Returns whether the message
+/// was delivered.
+///
+/// A Root Task that has not ended but whose Run is closing (cancelled, a tool
+/// call finalizing, or a failure being delivered) can take no input and must
+/// not get a successor while it is still settling. The message then stays in
+/// the Thread undelivered instead of failing the whole post.
+pub(crate) async fn deliver(
+	f: &crate::federation::Federation,
+	lease: &mut Lease,
+	(current, task): (aidash_domain::Run, aidash_domain::Task),
+	message: &ChannelMessage,
+) -> Result<bool> {
+	use crate::apps::execution::{capabilities::services::endpoints, models::RunInput};
+	use crate::apps::workspaces::repositories::{channels, conversations::NativeConversation};
+	use aidash_domain::{NewTask, registry::EntityRef};
+	use serde_json::json;
+
+	let thread = task.thread_id;
+	let continuation = task.status.is_terminal();
+	if !continuation && crate::apps::execution::services::input_ledger::closing(&current) {
+		return Ok(false);
+	}
+	let run = if continuation {
+		endpoints::readable_thread(lease.access_mut(), thread).await?;
+		let agent =
+			if let Some((reference, kind)) = channels::conversation_target(lease, thread).await? {
+				let (id, version) = reference
+					.rsplit_once('@')
+					.ok_or_else(|| crate::Error::Conflict("invalid conversation target".into()))?;
+				aidash_application::threads::authorized_conversation_agent(
+					&mut NativeConversation::new(f, lease.access_mut()),
+					&EntityRef {
+						id: id.into(),
+						version: version.into(),
+					},
+					&kind,
+				)
+				.await?
+			} else {
+				EntityRef {
+					id: current.agent_id,
+					version: current.agent_version,
+				}
+			};
+		endpoints::start_root_execution(
+			f,
+			lease.access_mut(),
+			thread,
+			&agent,
+			&NewTask {
+				title: task.title,
+				description: if message.message.content.trim().is_empty() {
+					"Review the attachments in the latest Thread message.".into()
+				} else {
+					message.message.content.clone()
+				},
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: None,
+			},
+			None,
+		)
+		.await?
+	} else {
+		let access = lease.access_mut();
+		let run = access.run_for_interaction(current.id).await?;
+		access
+			.require(&access.resource("run", run.id, json!({})), "run.message")
+			.await?;
+		run
+	};
+	let limit = if continuation {
+		let tenant =
+			aidash_domain::tenancy::TenantName::new(lease.access_mut().identity.tenant.as_str())?;
+		f.new_run_message_limit(&run, &tenant).await?
+	} else {
+		f.run_message_limit(&run).await?
+	};
+	RunInput::admit_channel_message(
+		&mut **lease.tx(),
+		f.config.deployment.as_str(),
+		&run,
+		&message.message,
+		(!message.attachments.is_empty(), continuation),
+		limit,
+	)
+	.await?;
+	Ok(true)
 }
