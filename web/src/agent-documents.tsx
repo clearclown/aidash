@@ -163,9 +163,15 @@ type DocumentStates = {
 export function DocumentExtraction({
   id,
   version,
+  quiet = false,
 }: {
   id: string;
   version: string;
+  /**
+   * Shown beside any agent: say nothing when the version has no uploaded
+   * documents or the viewer did not register it (the server answers 404).
+   */
+  quiet?: boolean;
 }) {
   const { locale } = useI18n();
   const ja = locale === "ja-JP";
@@ -187,6 +193,7 @@ export function DocumentExtraction({
         if (next.extracting > 0) timer = setTimeout(poll, 3000);
       } catch (e) {
         if (stopped) return;
+        if (quiet) return;
         setError(String(e));
         timer = setTimeout(poll, 10000);
       }
@@ -196,7 +203,7 @@ export function DocumentExtraction({
       stopped = true;
       if (timer) clearTimeout(timer);
     };
-  }, [base, round]);
+  }, [base, round, quiet]);
   const act = async (document: DocumentState, action: "cancel" | "retry") => {
     setActing(true);
     try {
@@ -216,6 +223,7 @@ export function DocumentExtraction({
     }
   };
   if (!status) return error ? <Alert>{error}</Alert> : null;
+  if (quiet && status.documents.length === 0) return null;
   const done = status.documents.length - status.extracting - status.cancelled;
   const at = (value: string) =>
     new Date(value).toLocaleString(locale, {
