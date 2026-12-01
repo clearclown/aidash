@@ -47,6 +47,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 			&acme,
 			thread.id,
 			&aidash_server::domain::NewTask {
+				task_model: None,
 				title: "Work".into(),
 				description: "A Run whose owner stops it".into(),
 				goal: None,
@@ -64,7 +65,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		(
 			"model",
 			"fixture-model",
-			json!({"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"agent",
@@ -212,6 +213,7 @@ impl World {
 				&acme,
 				self.thread,
 				&aidash_server::domain::NewTask {
+					task_model: None,
 					title: "Parent".into(),
 					description: "The Run that delegated the Task".into(),
 					goal: None,
@@ -604,6 +606,7 @@ async fn an_agent_that_bound_a_removed_package_index_starts_after_the_migrations
 			&acme,
 			thread.id,
 			&aidash_server::domain::NewTask {
+				task_model: None,
 				title: "Work".into(),
 				description: "An Agent that bound core.npm".into(),
 				goal: None,
@@ -628,7 +631,7 @@ async fn an_agent_that_bound_a_removed_package_index_starts_after_the_migrations
 		(
 			"model",
 			"fixture-model",
-			json!({"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"agent",

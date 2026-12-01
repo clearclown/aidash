@@ -77,6 +77,15 @@ spec:
 
 {{- define "aidash.databaseConnectionBudget" -}}
 {{- $replicas := add .Values.server.replicas .Values.worker.replicas -}}
+{{- /* A rolling Deployment update surges one extra server and one extra worker
+      Pod (maxSurge: 1 in workloads.yaml) while the old Pods still hold their
+      connections. Colocated releases use Recreate and StatefulSets do not surge. */ -}}
+{{- $colocated := or .Values.memoryRecovery.existingClaim .Values.capabilities.storage.existingClaim -}}
+{{- if and (eq (include "aidash.workloadKind" .) "Deployment") (not $colocated) -}}
+  {{- range $count := list .Values.server.replicas .Values.worker.replicas -}}
+    {{- if gt (int $count) 0 -}}{{- $replicas = add $replicas 1 -}}{{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- $gateways := 0 -}}
 {{- if .Values.execution.egress.enabled -}}
   {{- $groups := merge (dict "shared" dict) .Values.execution.egress.ipGroups -}}
@@ -93,7 +102,7 @@ spec:
 {{- /* A managed release may temporarily suspend both workloads during migration. */ -}}
 {{- $budget := div $available (max 1 $replicas) -}}
 {{- if lt $budget 12 -}}
-  {{- fail (printf "database connection budget is %d per server/worker process (minimum 12): max_connections=%d, server+worker replicas=%d, maximum Egress replicas=%d, maximum Preview replicas=%d" $budget $maxConnections $replicas $gateways $previews) -}}
+  {{- fail (printf "database connection budget is %d per server/worker process (minimum 12): max_connections=%d, server+worker replicas (with rollout surge)=%d, maximum Egress replicas=%d, maximum Preview replicas=%d" $budget $maxConnections $replicas $gateways $previews) -}}
 {{- end -}}
 {{- $budget -}}
 {{- end -}}

@@ -2907,8 +2907,11 @@ async fn node_deletion_settles_generation_once_after_restore(
 			.unwrap();
 		assert_eq!(f.store.runs(&TEST_FIXTURE).await.unwrap().len(), 1);
 	}
-	let sibling = second_node_in(f.store.pool.fixture_driver(), "acme").await;
 	let base = "/api/tenants/acme/nodes";
+	let (status, created) =
+		common::administer_node(&f, "acme", base, json!({"label":"Sibling"})).await;
+	assert_eq!(status, 201, "{created}");
+	let sibling = aidash_domain::nodes::NodeName::parse(created["name"].as_str().unwrap()).unwrap();
 	let (status, body) = common::administer_node(
 		&f,
 		"acme",
@@ -2919,7 +2922,8 @@ async fn node_deletion_settles_generation_once_after_restore(
 	assert_eq!(status, 200, "{body}");
 	// A live sibling uses the same Tenant policy; deleting the target may
 	// release only its allocation and must not disable the sibling executor.
-	for id in ["model", "http", "research"] {
+	// Model approval was copied when the sibling Node was created.
+	for id in ["http", "research"] {
 		aidash_server::authorization::Authorization {
 			pool: f.store.pool.clone(),
 		}
@@ -3184,7 +3188,7 @@ async fn generated_agent_budget_includes_the_models_full_output_limit(
 		"name":{"en":"Large output model"},"description":{"en":"Budget fixture"},
 		"capabilities":[],"languages":["en"],"tags":[],
 		"schema":{"type":"object"},
-		"config":{"provider":"openrouter","model_id":"google/gemini-3.8-flash",
+		"config":{"provider":"openai_compatible","model_id":"google/gemini-3.8-flash",
 			"endpoint":"https://openrouter.ai/api/v1","context_window":1048576,"max_output_tokens":65536,
 			"modalities":["text"],"cost":{}}
 	});

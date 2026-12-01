@@ -24,7 +24,7 @@ struct BindingScope {
 }
 impl BindingScope {
 	fn new() -> Self {
-		let embedding = json!({"provider":"openai","endpoint":"https://embedding.invalid","model":"embed","model_version":"1","dimensions":3});
+		let embedding = json!({"provider":"openai_compatible","endpoint":"https://embedding.invalid","model":"embed","model_version":"1","dimensions":3});
 		let spec:IndexingSpec=serde_json::from_value(json!({"embedding":embedding,"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":true,"max_sources":100,"max_results":4,"max_result_tokens":1024,"max_input_bytes":32768})).unwrap();
 		let mut entry = entry("embedding");
 		entry.config = embedding;

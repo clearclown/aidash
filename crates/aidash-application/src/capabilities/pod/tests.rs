@@ -319,6 +319,7 @@ pub(crate) fn context(runtime: Arc<Runtime>) -> PodContext {
 			tenant_id: Some("acme".into()),
 		},
 		credential: Some(EgressCredential("run-credential".into())),
+		browser_credential: "browser-credential".into(),
 	}
 }
 
@@ -407,6 +408,7 @@ pub(crate) fn reply(status: &str) -> CommandResult {
 		stop_reason: None,
 		output_tail: None,
 		session_replaced: None,
+		stop_pending: None,
 	}
 }
 
@@ -530,6 +532,19 @@ fn a_lost_command_is_uncertain_and_never_confirmed() {
 	assert_eq!(state, "uncertain");
 	assert_eq!(result["termination_confirmed"], false);
 	assert_eq!(result["error"]["code"], "EXECUTION_UNVERIFIED");
+}
+
+#[test]
+fn a_failed_background_start_with_a_pending_stop_is_not_confirmed_ended() {
+	let mut failed = reply("failed");
+	failed.error_code = Some("watcher_start_failed".into());
+	failed.stop_pending = Some(true);
+	let (state, result) = observe(&operation(SHELL, "running"), &failed, 1.0);
+	assert_eq!(state, "failed");
+	assert_eq!(result["termination_confirmed"], false);
+	failed.stop_pending = Some(false);
+	let (_, result) = observe(&operation(SHELL, "running"), &failed, 1.0);
+	assert_eq!(result["termination_confirmed"], true);
 }
 
 #[tokio::test]

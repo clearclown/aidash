@@ -11,6 +11,7 @@ _PR_SET_NO_NEW_PRIVS = 38
 _PR_CAP_AMBIENT = 47
 _PR_CAP_AMBIENT_CLEAR_ALL = 4
 _CAP_VERSION_3 = 0x20080522
+SCRATCH_ROOT = '/scratch-system/scratch'
 
 
 class _Header(ctypes.Structure):
@@ -188,8 +189,10 @@ def mount_rootfs(docker_enabled):
             pass
         if not stat.S_ISDIR(os.lstat(runtime).st_mode):
             raise ValueError('Python session directory must not be a symlink')
+    # The Scratch Space appears at both /scratch and /work, so shell commands
+    # and the file tools see the same files whichever path a model uses.
     mounts = [('/proc', 'proc'), ('/dev', 'dev'), ('/tmp', 'tmp'),
-              ('/scratch-system/scratch', 'scratch'), ('/scratch-system/scratch', 'work'),
+              (SCRATCH_ROOT, 'scratch'), (SCRATCH_ROOT, 'work'),
               ('/.aidash-helpers', '.aidash-helpers')]
     if docker_enabled:
         mounts.append(('/docker-storage', 'var/lib/docker'))

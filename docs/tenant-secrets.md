@@ -396,3 +396,32 @@ the host, and under "allow all hosts" a Pod chooses it freely.
 failure, with `kind` one of `dns`, `connect`, `handshake`, `request`, `upgrade`
 or `transfer`. `transfer` counts only ends with no named code, and one failed
 connection can count under both `transfer` and `request`.
+
+## Saved Site Sign-ins
+
+A Saved Site Sign-in is not a Tenant Secret, but it is as sensitive as one: the
+cookies and local storage a person's sign-in left in the Agent Browser (ADR
+0164). One row per person, Tenant and site (`site_signins`, unique on
+`tenant, subject, domain`) holds metadata only. The value, the JSON slice of one
+site's browser storage state, is in the Secret Store under the
+`aidash-store/site-signins/<id>` namespace, one pinned version per row; a save
+writes a new version and destroys the old ones. A person's slices together are
+capped at 1 MiB; a larger save is refused.
+
+The server reads these values itself, to hand them to the browser of a Run
+acting for that person, so they need a Secret Store the server can read: the
+PostgreSQL Store of a Self-hosted Deployment. Cloud's Secret Manager adapter is
+write-only and its reads go through the broker, which has no route for storage
+states. There the endpoints below list and delete (nothing), a load returns
+nothing and a save is dropped with a warning.
+
+| Request                                                   | Who                     | Effect                                |
+| --------------------------------------------------------- | ----------------------- | ------------------------------------- |
+| `GET /api/tenants/{tenant}/site-signins/mine`             | the person              | `[{domain, saved_at}]`, never a value |
+| `DELETE /api/tenants/{tenant}/site-signins/mine/{domain}` | the person              | deletes one site; `{deleted}`         |
+| `DELETE /api/tenants/{tenant}/site-signins?subject=<id>`  | `connection.administer` | deletes one person's sites            |
+| `DELETE /api/tenants/{tenant}/site-signins`               | `connection.administer` | deletes everyone's                    |
+
+A person's sign-ins are also deleted when their last enabled Mapping in the
+Tenant ends (they leave, or an administrator disables it) and when the Tenant
+is purged.

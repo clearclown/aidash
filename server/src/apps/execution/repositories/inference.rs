@@ -669,7 +669,7 @@ pub(crate) fn record_interruptions(closed: &[ProgressOutcome]) {
 }
 
 async fn fence(tx: &mut dyn TransactionExecutor, run: Uuid, token: Uuid) -> Result<()> {
-	if crate::apps::execution::models::Run::hold_worker(tx, run, token).await? {
+	if crate::apps::execution::models::Run::hold_worker_lease(tx, run, token).await? {
 		Ok(())
 	} else {
 		Err(Error::Conflict("worker lease lost".into()))

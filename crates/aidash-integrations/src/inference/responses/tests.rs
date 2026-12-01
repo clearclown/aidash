@@ -43,6 +43,15 @@ fn request() -> ModelRequest {
 	}
 }
 
+/// The plan body's history after the leading instructions message, which
+/// replaces top-level `instructions` (#1188).
+fn plan_history(body: &Value) -> &[Value] {
+	let input = body["input"].as_array().unwrap();
+	assert_eq!(input[0]["role"], "developer");
+	assert_eq!(body["instructions"], "");
+	&input[1..]
+}
+
 #[rstest::rstest]
 #[case("none", json!({"enabled": false}))]
 #[case("medium", json!({"effort": "medium"}))]
@@ -88,10 +97,10 @@ fn completed_event(output: Value) -> Value {
 
 #[test]
 fn plan_keeps_its_request_bytes_and_ignores_openrouter_only_events_and_usage() {
-	let body = request_body(&config(), &request(), Some("salt-line\n")).unwrap();
+	let body = request_body(&config(), &request(), Some("salt-line\n"), None).unwrap();
 	assert_eq!(
 		body.to_string(),
-		r#"{"include":["reasoning.encrypted_content"],"input":[{"content":[{"text":"{\"task\":\"summarize\"}","type":"input_text"}],"role":"user"}],"instructions":"salt-line\nBe precise.","model":"gpt-fixture","reasoning":{"effort":"high"},"store":false,"stream":true,"tools":[{"description":"Tools of this Aidash agent.","name":"aidash","tools":[{"description":"Search the thread","name":"search","parameters":{"properties":{"q":{"type":"string"}},"type":"object"},"type":"function"}],"type":"namespace"}]}"#
+		r#"{"include":["reasoning.encrypted_content"],"input":[{"content":[{"text":"salt-line\nBe precise.","type":"input_text"}],"role":"developer"},{"content":[{"text":"{\"task\":\"summarize\"}","type":"input_text"}],"role":"user"}],"instructions":"","model":"gpt-fixture","reasoning":{"effort":"high"},"store":false,"stream":true,"tools":[{"description":"Tools of this Aidash agent.","name":"aidash","tools":[{"description":"Search the thread","name":"search","parameters":{"properties":{"q":{"type":"string"}},"type":"object"},"type":"function"}],"type":"namespace"}]}"#
 	);
 	let mut terminal = completed_event(
 		json!([{"type":"message","content":[{"type":"output_text","text":"complete"}]}]),
@@ -113,6 +122,19 @@ fn plan_keeps_its_request_bytes_and_ignores_openrouter_only_events_and_usage() {
 	assert!(progress.is_empty());
 }
 
+/// With neither a salt nor instructions there is nothing to lead with: the
+/// body adds no empty developer message and still sends `instructions` empty.
+#[test]
+fn plan_requests_without_instructions_add_no_developer_message() {
+	let mut request = request();
+	request.instructions.clear();
+	let body = request_body(&config(), &request, None, None).unwrap();
+	assert_eq!(body["instructions"], "");
+	let input = body["input"].as_array().unwrap();
+	assert_eq!(input.len(), 1);
+	assert_eq!(input[0]["role"], "user");
+}
+
 #[test]
 fn requests_carry_the_projected_context_without_server_state() {
 	let mut request = request();
@@ -122,14 +144,20 @@ fn requests_carry_the_projected_context_without_server_state() {
 	}];
 	request.response_format =
 		Some(aidash_domain::context::summary::SummaryContent::response_format());
-	let body = request_body(&config(), &request, Some("salt-line\n")).unwrap();
+	let body = request_body(&config(), &request, Some("salt-line\n"), None).unwrap();
 	assert_eq!(body["model"], "gpt-fixture");
-	assert_eq!(body["instructions"], "salt-line\nBe precise.");
+	// The salt line starts the first input item, not top-level `instructions`,
+	// which GPT-6.2+ would place after the conversation (#1188).
+	assert_eq!(body["instructions"], "");
+	assert_eq!(
+		body["input"][0],
+		json!({"role":"developer","content":[{"type":"input_text","text":"salt-line\nBe precise."}]})
+	);
 	// Plan usage requires both, on every request.
 	assert_eq!(body["store"], false);
 	assert_eq!(body["stream"], true);
-	let content = body["input"][0]["content"].as_array().unwrap();
-	assert_eq!(body["input"][0]["role"], "user");
+	let content = body["input"][1]["content"].as_array().unwrap();
+	assert_eq!(body["input"][1]["role"], "user");
 	assert_eq!(content[0]["type"], "input_text");
 	assert_eq!(content[0]["text"], json!({"task":"summarize"}).to_string());
 	assert_eq!(content[1]["type"], "input_image");
@@ -178,9 +206,12 @@ fn request_contexts_preserve_all_content_and_message_roles(
 	let mut request = request();
 	request.context = context;
 	request.tools.clear();
-	let body = request_body(&config(), &request, None).unwrap();
-	assert_eq!(body["input"], expected);
-	assert_eq!(body["instructions"], "Be precise.");
+	let body = request_body(&config(), &request, None, None).unwrap();
+	assert_eq!(Value::Array(plan_history(&body).to_vec()), expected);
+	assert_eq!(
+		body["input"][0]["content"],
+		json!([{"type":"input_text","text":"Be precise."}])
+	);
 }
 
 fn envelope(source: NativeSource, content: Value) -> Envelope {
@@ -255,11 +286,14 @@ fn native_requests_preserve_all_messages_calls_results_and_media_in_order() {
 		bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
 	}];
 	request.validate().unwrap();
-	let body = request_body(&config(), &request, Some("salt-line\n")).unwrap();
-	assert_eq!(body["instructions"], "salt-line\nBe precise.");
+	let body = request_body(&config(), &request, Some("salt-line\n"), None).unwrap();
+	assert_eq!(
+		body["input"][0]["content"][0]["text"],
+		"salt-line\nBe precise."
+	);
 	assert_eq!(body["store"], false);
 	assert_eq!(body["stream"], true);
-	let input = body["input"].as_array().unwrap();
+	let input = plan_history(&body);
 	assert_eq!(input.len(), 10);
 	let data = |index: usize| {
 		serde_json::from_str::<Value>(input[index]["content"][0]["text"].as_str().unwrap()).unwrap()
@@ -340,9 +374,9 @@ fn plan_requests_replay_only_reasoning_with_encrypted_content() {
 	];
 	request.validate().unwrap();
 	// Act
-	let body = request_body(&config(), &request, None).unwrap();
+	let body = request_body(&config(), &request, None, None).unwrap();
 	// Assert
-	let input = body["input"].as_array().unwrap();
+	let input = plan_history(&body);
 	let kinds = input
 		.iter()
 		.map(|item| item["type"].as_str().or(item["role"].as_str()).unwrap())
@@ -378,11 +412,11 @@ fn plan_requests_replay_only_reasoning_with_encrypted_content() {
 /// back, and not when the model turns passback off (#942).
 #[test]
 fn plan_requests_ask_for_encrypted_reasoning_only_with_passback() {
-	let body = request_body(&config(), &request(), None).unwrap();
+	let body = request_body(&config(), &request(), None, None).unwrap();
 	assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
 	let mut off = config();
 	off.reasoning_passback = Some(false);
-	let body = request_body(&off, &request(), None).unwrap();
+	let body = request_body(&off, &request(), None, None).unwrap();
 	assert!(body.get("include").is_none());
 	// OpenRouter is stateless and never sends it.
 	let body = openrouter_request_body(
@@ -405,7 +439,7 @@ fn audio_input_is_refused_before_any_request() {
 			bytes: vec![0; 4],
 		}];
 		assert!(matches!(
-			request_body(&config(), &request, None),
+			request_body(&config(), &request, None, None),
 			Err(Error::Plan(Failure::Unsupported(
 				aidash_domain::plan_connections::Unsupported::Input
 			)))
@@ -454,15 +488,27 @@ fn completed_streams_yield_text_tool_calls_and_usage_without_cost() {
 	assert!(!format!("{progress:?}").contains("Rust"));
 }
 
-#[test]
-fn usage_limits_after_the_stream_opened_fail_the_run() {
+#[rstest::rstest]
+#[case::response_failed(json!({"type":"response.failed","response":{"status":"failed","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"limit canary"}}}))]
+#[case::nested_error(json!({"type":"error","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"The ChatGPT user has reached their Subscription Sharing usage limit…"},"sequence_number":3}))]
+#[case::flat_error(json!({"type":"error","code":"subscription_sharing_usage_limit_exceeded","message":"limit canary"}))]
+#[case::flat_error_with_non_object_error(json!({"type":"error","code":"subscription_sharing_usage_limit_exceeded","message":"limit canary","error":"detail"}))]
+fn usage_limits_after_the_stream_opened_keep_the_plan_failure(#[case] event: Value) {
 	let stream = sse(&[
 		json!({"type":"response.output_text.delta","output_index":0,"delta":"partial"}),
-		json!({"type":"response.failed","response":{"status":"failed","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"limit canary"}}}),
+		event,
 	]);
 	let (result, _) = assemble(&stream);
 	let error = result.unwrap_err();
-	assert!(matches!(error, Error::Plan(Failure::UsageLimit)));
+	assert!(
+		matches!(error, Error::Plan(Failure::UsageLimit)),
+		"{error:?}"
+	);
+	assert!(
+		error
+			.to_string()
+			.contains("https://chatgpt.com/settings/usage")
+	);
 	assert!(!error.to_string().contains("canary"));
 }
 
@@ -789,8 +835,13 @@ fn stream_response(events: &[Value]) -> axum::response::Response {
 	([(header::CONTENT_TYPE, "text/event-stream")], sse(events)).into_response()
 }
 
+#[rstest::rstest]
+#[case::typed(true)]
+#[case::untyped(false)]
 #[tokio::test]
-async fn plan_calls_stream_from_the_responses_endpoint_with_the_plan_bearer() {
+async fn plan_calls_stream_from_the_responses_endpoint_with_the_plan_bearer(
+	#[case] with_content_type: bool,
+) {
 	let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
 	let history = seen.clone();
 	let app = Router::new().route(
@@ -800,9 +851,13 @@ async fn plan_calls_stream_from_the_responses_endpoint_with_the_plan_bearer() {
 			async move {
 				let bearer = headers[header::AUTHORIZATION].to_str().unwrap().to_owned();
 				history.lock().unwrap().push((bearer, body));
-				stream_response(&[completed_event(json!([
+				let mut response = stream_response(&[completed_event(json!([
 					{"type":"message","content":[{"type":"output_text","text":"done"}]}
-				]))])
+				]))]);
+				if !with_content_type {
+					response.headers_mut().remove(header::CONTENT_TYPE);
+				}
+				response
 			}
 		}),
 	);
@@ -816,6 +871,77 @@ async fn plan_calls_stream_from_the_responses_endpoint_with_the_plan_bearer() {
 	assert_eq!(seen[0].1["store"], false);
 	assert_eq!(seen[0].1["stream"], true);
 	assert!(access.reports.lock().unwrap().is_empty());
+}
+
+/// Plan usage keeps a Run on the machine holding its cache only when each
+/// request names the Run in a `session-id` header (#1188). The header and the
+/// body `prompt_cache_key` carry the opaque Sticky-routing id; a request
+/// outside a Run sends neither.
+#[rstest::rstest]
+#[case::run_step(Some(uuid::Uuid::from_u128(7)))]
+#[case::outside_a_run(None)]
+#[tokio::test]
+async fn plan_steps_of_a_run_name_it_in_the_session_id_header(#[case] run: Option<uuid::Uuid>) {
+	// Arrange
+	let seen = Arc::new(Mutex::new(Vec::<(Option<String>, Value)>::new()));
+	let history = seen.clone();
+	let app = Router::new().route(
+		"/responses",
+		post(move |headers: HeaderMap, Json(body): Json<Value>| {
+			let history = history.clone();
+			async move {
+				let session = headers
+					.get("session-id")
+					.map(|value| value.to_str().unwrap().to_owned());
+				history.lock().unwrap().push((session, body));
+				stream_response(&[completed_event(json!([
+					{"type":"message","content":[{"type":"output_text","text":"done"}]}
+				]))])
+			}
+		}),
+	);
+	let (url, _server) = serve(app).await;
+	let (mut plan, _access) = provider(&url, true);
+	let keys = CacheSaltKeys::new(
+		&[crate::inference::CacheSaltKey {
+			version: 1,
+			secret: "fixture-key".into(),
+		}],
+		1,
+	)
+	.unwrap();
+	plan.cache_salt = Some(keys.clone());
+	let scope = aidash_domain::projection::CacheScope {
+		tenant: "tenant-a".into(),
+		key_version: 1,
+	};
+	let mut request = request();
+	request.cache_scope = Some(scope.clone());
+	request.routing_run = run;
+	// Act
+	plan.infer(request, &Recorder::default()).await.unwrap();
+	// Assert
+	let seen = seen.lock().unwrap();
+	let (header, body) = &seen[0];
+	match run {
+		Some(run) => {
+			let id = keys.session_id(&scope, run).unwrap();
+			assert_eq!(header.as_deref(), Some(id.as_str()));
+			assert_eq!(body["prompt_cache_key"], id);
+			assert!(!id.contains("tenant-a") && !id.contains(&run.simple().to_string()));
+		}
+		None => {
+			assert_eq!(header, &None);
+			assert!(body.get("prompt_cache_key").is_none());
+		}
+	}
+	// The salt still starts the leading instructions message.
+	assert!(
+		body["input"][0]["content"][0]["text"]
+			.as_str()
+			.unwrap()
+			.starts_with("aidash-cache-scope:v1:")
+	);
 }
 
 /// The provider's streamed calls survive a complete tool step and a persisted
@@ -908,9 +1034,12 @@ async fn native_streamed_tool_steps_resume_with_the_complete_observable_history(
 	assert!(result.tool_calls.is_empty());
 	let seen = seen.lock().unwrap();
 	assert_eq!(seen.len(), 3);
-	let first = seen[0]["input"].as_array().unwrap();
-	let second = seen[1]["input"].as_array().unwrap();
-	let third = seen[2]["input"].as_array().unwrap();
+	let first = plan_history(&seen[0]);
+	let second = plan_history(&seen[1]);
+	let third = plan_history(&seen[2]);
+	// The leading instructions message is the same on every step, so the
+	// whole input of each request starts the next one (#1188).
+	assert_eq!(seen[0]["input"][0], seen[2]["input"][0]);
 	assert_eq!(first.len(), 2);
 	assert_eq!(second.len(), 8);
 	assert_eq!(third.len(), 10);
@@ -1319,7 +1448,12 @@ mod openrouter {
 			body["provider"],
 			json!({"zdr":true,"require_parameters":true,"only":["vendor/route"],"allow_fallbacks":true})
 		);
-		assert_eq!(body["instructions"], "Be precise.");
+		assert_eq!(body["instructions"], "");
+		assert_eq!(
+			body["input"][0],
+			json!({"role":"developer","content":[{"type":"input_text","text":"Be precise."}]}),
+		);
+		assert_eq!(body["input"][1]["role"], "user");
 		assert!(body.get("store").is_none());
 		assert!(body.get("previous_response_id").is_none());
 		// OpenRouter takes flat function tools and carries no namespace.
@@ -1505,7 +1639,12 @@ mod openrouter {
 				seen[0]["provider"],
 				json!({"zdr":true,"require_parameters":true,"only":["vendor/route"],"allow_fallbacks":false})
 			);
-			let instructions = seen[0]["instructions"].as_str().unwrap();
+			assert_eq!(seen[0]["instructions"], "");
+			let first_item = &seen[0]["input"][0];
+			assert_eq!(first_item["role"], "developer");
+			let content = &first_item["content"][0];
+			assert_eq!(content["type"], "input_text");
+			let instructions = content["text"].as_str().unwrap();
 			assert!(instructions.starts_with("aidash-cache-scope:v1:"));
 			assert!(instructions.ends_with(&format!("\n{}", request.instructions)));
 			assert_eq!(seen[0]["truncation"], "disabled");

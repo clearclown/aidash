@@ -56,6 +56,9 @@ pub(crate) async fn load(lease: &mut Lease<'_>, id: Uuid, exclusive: bool) -> Re
 		updated_at: row.try_get("updated_at")?,
 		deleted: row.try_get("deleted")?,
 		stale: row.try_get("stale")?,
+		deletion_marks: row
+			.try_get::<Option<Vec<_>>>("deletion_marks")?
+			.unwrap_or_default(),
 	};
 	if !super::bank_settings::is_builtin(lease, &unit.bank).await? {
 		lease.tx().require_memory_current(&unit)?;
@@ -541,7 +544,9 @@ pub(crate) fn sources_in_reader<'a>(
 						// traversal budget and ancestry (no recursive budget reset).
 						let reads = native::query(
 							&Query::select()
-								.columns(["unit_id", "revision"].map(Alias::new))
+								.columns(
+									["unit_id", "revision", "source_references"].map(Alias::new),
+								)
 								.from(Alias::new("memory_run_reads"))
 								.and_where(Expr::col("run_id").eq(Expr::value(id)))
 								.limit(max_visits as u64 + 1)
@@ -562,6 +567,23 @@ pub(crate) fn sources_in_reader<'a>(
 							authorize(lease, &binding.bank, "memory.read").await?;
 						}
 						for read in reads {
+							if forgive
+								&& let Some(snapshot) = read.try_get::<Option<
+									super::memory_reads::ReadSources,
+								>>("source_references")?
+							{
+								if snapshot.bank.thread != thread {
+									return Err(Error::Forbidden);
+								}
+								authorize(lease, &snapshot.bank, "memory.read").await?;
+								pending.extend(
+									snapshot
+										.evidence
+										.into_iter()
+										.map(|source| (source, ancestry.clone())),
+								);
+								continue;
+							}
 							let unit = load(lease, read.try_get("unit_id")?, false)
 								.await?
 								.ok_or(Error::Forbidden)?;

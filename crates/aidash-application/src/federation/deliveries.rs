@@ -37,7 +37,17 @@ pub async fn verify(
 ) -> Result<Task> {
 	// A Workspace tool a saved Agent pins is its Thread tool here, as on the lists (#1008).
 	let tool = aidash_domain::tool::thread_tools::current(tool);
-	if tool != "thread_message" {
+	// A Completion Message carries the Task's Scratch Space attachments without a tool call of
+	// its own, so it is admitted beside `thread_message` (ADR 0161). It is neither a Binding
+	// operation nor a Request tool, so the tool checks below skip it; what gates it instead:
+	// - here, the live Binding must be this admission's, and the Task must be the executing
+	//   Agent's and not finished;
+	// - the Home's `admit` (identity/services/remote/execution/deliveries.rs) requires the
+	//   grant subject's `task.complete` on the Task and `message.create` on its Thread, and
+	//   `stage_completion` checks both again under the Task's row lock;
+	// - staged files only stay planned rows: `ChannelAttachment::attach_completion` attaches
+	//   them only to the Completion Message they name, from the same sender and Thread.
+	if !matches!(tool, "thread_message" | "completion_attachments") {
 		return Err(Error::Invalid("unknown delivery tool".into()));
 	}
 	let bound = scope.binding(who.grant_id).await?.ok_or(Error::Forbidden)?;

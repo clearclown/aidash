@@ -5,10 +5,13 @@ mod isolated;
 #[rstest::fixture]
 fn wait_router(#[from(upstream_fixtures::hits)] calls: Arc<AtomicUsize>) -> Arc<Router> {
 	Arc::new(reinhardt::test::stub::StubRouter::new().route(
-		"/v1/chat/completions", http::Method::POST, reply(move |_request: reinhardt::Request| {
+		"/v1/chat/completions", http::Method::POST, reply(move |request: reinhardt::Request| {
 			let calls = calls.clone();
 			async move {
 				let n = calls.fetch_add(1, Ordering::SeqCst);
+				if n == 3 {
+					assert!(request.json::<Value>().unwrap().to_string().contains("New instruction"));
+				}
 				let message = if n.is_multiple_of(2) {
 					json!({"role":"assistant","content":null,"tool_calls":[{"id":"wait","type":"function","function":{"name":"task_wait","arguments":json!({"seconds":if n == 6 {5} else {300}}).to_string()}}]})
 				} else { json!({"role":"assistant","content":"Awake"}) };
@@ -78,7 +81,7 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 			post_json(
 				&f,
 				&token,
-				&format!("/api/executions/{run}/message"),
+				&format!("/api/threads/{}/channel-messages", parent.thread_id),
 				json!({"content":"New instruction","idempotency_key":Uuid::new_v4()}),
 			)
 			.await;

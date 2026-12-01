@@ -184,7 +184,7 @@ fn workbench(
 			(
 				"fixture-model",
 				"model",
-				json!({"provider":"openrouter","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":65536,"max_output_tokens":2048,"modalities":["text"],"cost":{}}),
+				json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":65536,"max_output_tokens":2048,"modalities":["text"],"cost":{}}),
 			),
 			(
 				"fixture-tool",
@@ -840,24 +840,114 @@ async fn expired_workbench_dispatch_recovers_and_settles_a_late_provider_report(
 ) {
 	let (wb, started) = model_waiting_for_real_tool;
 	let pool = wb.f.store.pool.fixture_driver();
-	let id: uuid::Uuid = sqlx::query_scalar(
+	let epoch = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+	let (id, deployment): (uuid::Uuid, String) = sqlx::query_as(
 		&Query::update()
 			.table("inference_usage")
-			.value(
-				"recovery_after",
-				chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
-			)
+			.value("recovery_after", epoch)
 			.and_where(Expr::col("tenant").eq("acme"))
 			.and_where(Expr::col("purpose").eq("auxiliary"))
 			.and_where(Expr::col("outcome").eq("dispatched"))
-			.returning(["model_call_id"])
+			.returning(["model_call_id", "auxiliary_deployment"])
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_one(pool)
 	.await
 	.unwrap();
-	assert_eq!(wb.f.store.close_orphaned_inference().await.unwrap(), 1);
-	assert_eq!(wb.f.store.close_orphaned_inference().await.unwrap(), 0);
+	assert_eq!(deployment, wb.f.store.deployment.as_str());
+
+	let mut other = wb.f.store.clone();
+	other.deployment = "aidash://other-recovery-deployment".parse().unwrap();
+	assert_eq!(other.close_orphaned_inference().await.unwrap(), 0);
+
+	// One hundred expired, attributed dispatches fill a batch. The older
+	// pre-migration attempt must still be selected by the first local pass.
+	let backlog_call = uuid::Uuid::new_v4();
+	let call_columns = [
+		"tenant",
+		"node",
+		"purpose",
+		"model_id",
+		"model_version",
+		"request_digest",
+		"started_at",
+	];
+	sqlx::query(
+		&Query::insert()
+			.into_table("model_calls")
+			.columns(["id"].into_iter().chain(call_columns))
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(backlog_call))
+					.columns(call_columns)
+					.from("model_calls")
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(pool)
+	.await
+	.unwrap();
+	let usage_columns = [
+		"tenant",
+		"lease_token",
+		"response_epoch",
+		"model_id",
+		"model_version",
+		"projection_version",
+		"harness_contract",
+		"purpose",
+		"estimated_tokens",
+		"estimator",
+		"estimator_version",
+		"estimate_confidence",
+		"outcome",
+		"created_at",
+		"recovery_after",
+		"auxiliary_deployment",
+	];
+	sqlx::query(
+		&Query::insert()
+			.into_table("inference_usage")
+			.columns(
+				["attempt_id", "model_call_id"]
+					.into_iter()
+					.chain(usage_columns),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::cust("gen_random_uuid()"))
+					.expr(Expr::value(backlog_call))
+					.columns(usage_columns)
+					.from("inference_usage")
+					.from_subquery(
+						Query::select()
+							.expr(Expr::cust("generate_series(1, 100)"))
+							.to_owned(),
+						"batch",
+					)
+					.and_where(Expr::col("model_call_id").eq(Expr::value(id)))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(pool)
+	.await
+	.unwrap();
+	sqlx::query(
+		&Query::update()
+			.table("inference_usage")
+			.value("created_at", epoch)
+			.value("recovery_after", None::<chrono::DateTime<chrono::Utc>>)
+			.value("auxiliary_deployment", None::<String>)
+			.and_where(Expr::col("model_call_id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(pool)
+	.await
+	.unwrap();
+	assert_eq!(wb.f.store.close_orphaned_inference().await.unwrap(), 100);
 	let state_query = Query::select()
 		.columns([
 			("model_calls", "outcome"),
@@ -876,6 +966,8 @@ async fn expired_workbench_dispatch_recovers_and_settles_a_late_provider_report(
 		state().await.unwrap(),
 		("failed".into(), "unknown".into(), None)
 	);
+	assert_eq!(wb.f.store.close_orphaned_inference().await.unwrap(), 1);
+	assert_eq!(wb.f.store.close_orphaned_inference().await.unwrap(), 0);
 	// Prevent the returned tool request from starting a second model call.
 	assert_eq!(
 		request(
@@ -1135,6 +1227,7 @@ async fn trust_run_backlog(
 					&TEST_FIXTURE,
 					thread,
 					&aidash_server::domain::NewTask {
+						task_model: None,
 						title: "History".into(),
 						description: "Fixture".into(),
 						goal: None,

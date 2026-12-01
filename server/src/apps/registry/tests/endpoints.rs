@@ -58,7 +58,17 @@ async fn registry_validation_and_query_filters_are_applied_before_persistence(
 	assert_json(removed_hook_response, 400);
 	assert_eq!(assert_json(created, 200)["id"], skill["id"]);
 	assert_eq!(assert_json(found, 200)["config"], skill["config"]);
-	assert_eq!(assert_json(excluded, 200), json!([]));
+	// The kind filter leaves no registered Agent; only the built-in Tenant
+	// Configurator is listed (#1155).
+	let agents = assert_json(excluded, 200);
+	assert!(
+		agents
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|agent| agent["id"] == aidash_application::registry::system::configurator::ID),
+		"{agents}"
+	);
 	let records = Definition::objects()
 		.all()
 		.all_with_db(&mut app.database.lease.handle())
@@ -151,7 +161,7 @@ async fn registration_rolls_back_invalid_requests_and_replays_concurrent_retries
 #[fixture]
 fn model() -> Value {
 	// The default tools, including the Schedule tools (#557), outgrow 32,768.
-	json!({"id":"personal-model","version":"1.0.0","kind":"model","name":{"en":"Fixture model"},"description":{"en":"No provider request is made"},"config":{"provider":"openrouter","model_id":"fixture","endpoint":"http://localhost","context_window":65536,"max_output_tokens":4096,"modalities":["text"],"cost":{}}})
+	json!({"id":"personal-model","version":"1.0.0","kind":"model","name":{"en":"Fixture model"},"description":{"en":"No provider request is made"},"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://localhost","context_window":65536,"max_output_tokens":4096,"modalities":["text"],"cost":{}}})
 }
 
 #[rstest]

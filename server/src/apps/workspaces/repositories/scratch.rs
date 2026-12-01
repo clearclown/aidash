@@ -599,6 +599,41 @@ pub(crate) async fn running_tasks_in_default(
 		.await
 }
 
+/// Wipes that failed in this process, with their failed attempts and when each may be tried
+/// again. A wipe that keeps failing waits out its own backoff, so the others behind it in the
+/// queue still run. The backoff is kept in memory: a restart retries every wipe at once.
+static WIPE_RETRIES: std::sync::LazyLock<
+	std::sync::Mutex<std::collections::HashMap<Uuid, (i64, chrono::DateTime<chrono::Utc>)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Wipes still waiting out their backoff.
+fn deferred_wipes() -> Vec<reinhardt::query::Expr> {
+	let now = chrono::Utc::now();
+	WIPE_RETRIES
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
+		.iter()
+		.filter(|(_, (_, retry_at))| *retry_at > now)
+		.map(|(id, _)| Expr::value(*id))
+		.collect()
+}
+
+fn wipe_failed(id: Uuid) {
+	let mut retries = WIPE_RETRIES
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner);
+	let entry = retries.entry(id).or_insert((0, chrono::Utc::now()));
+	entry.0 = entry.0.saturating_add(1);
+	entry.1 = chrono::Utc::now() + crate::apps::drives::repository::retry_delay(entry.0);
+}
+
+fn wipe_done(id: Uuid) {
+	WIPE_RETRIES
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner)
+		.remove(&id);
+}
+
 /// Process one wipe while holding the row. The acknowledgment follows physical
 /// deletion; a lost acknowledgment retries before this space can start a Pod.
 pub(crate) async fn wipe_pending_space(store: &Store) -> Result<()> {
@@ -621,6 +656,7 @@ pub(crate) async fn wipe_pending_space(store: &Store) -> Result<()> {
 		.columns(["id", "tenant", "wipe_generation"].map(Alias::new))
 		.from(Alias::new("scratch_spaces"))
 		.and_where(Expr::col("wipe_generation").gt(Expr::col("wipe_completed_generation")))
+		.and_where(Expr::col("id").is_not_in(deferred_wipes()))
 		.order_by(Alias::new("last_used_at"), reinhardt::query::Order::Asc)
 		.limit(1)
 		.lock(LockType::NoKeyUpdate)
@@ -631,10 +667,10 @@ pub(crate) async fn wipe_pending_space(store: &Store) -> Result<()> {
 		let id: Uuid = row.get("id").map_err(err)?;
 		let tenant: String = row.get("tenant").map_err(err)?;
 		let generation: i64 = row.get("wipe_generation").map_err(err)?;
-		runner
-			.delete(&id.to_string())
-			.await
-			.map_err(|error| Error::External(error.to_string()))?;
+		if let Err(error) = runner.delete(&id.to_string()).await {
+			wipe_failed(id);
+			return Err(Error::External(error.to_string()));
+		}
 		let (sql, values) = Query::update()
 			.table(Alias::new("scratch_spaces"))
 			.value(Alias::new("wipe_completed_generation"), generation)
@@ -642,6 +678,9 @@ pub(crate) async fn wipe_pending_space(store: &Store) -> Result<()> {
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
+		tx.commit().await?;
+		wipe_done(id);
+		return Ok(());
 	}
 	tx.commit().await?;
 	Ok(())
@@ -691,6 +730,20 @@ pub(crate) async fn wipe_pending_thread(store: &Store) -> Result<()> {
 		.expr_as(Expr::col("deleted_at").is_not_null(), Alias::new("deleted"))
 		.from(Alias::new("threads"))
 		.and_where(Expr::col("scratch_wipe_requested").eq(true))
+		.and_where(Expr::col("id").is_not_in(deferred_wipes()))
+		// A Thread whose Scratch Space wipe is still pending waits for it without
+		// holding back the Threads queued behind it.
+		.and_where(
+			Expr::col("scratch_space_id").not_in_subquery(
+				Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("scratch_spaces"))
+					.and_where(
+						Expr::col("wipe_generation").gt(Expr::col("wipe_completed_generation")),
+					)
+					.to_owned(),
+			),
+		)
 		.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 		.limit(1)
 		.lock(LockType::NoKeyUpdate)
@@ -708,7 +761,10 @@ pub(crate) async fn wipe_pending_thread(store: &Store) -> Result<()> {
 		if space.wipe_pending() {
 			return Ok(());
 		}
-		if space.state == ScratchState::Active {
+		let cleared: Result<()> = async {
+			if space.state != ScratchState::Active {
+				return Ok(());
+			}
 			let settings = crate::apps::execution::services::execution_pod_command::pod_settings(
 				&space,
 				&tenant,
@@ -744,7 +800,12 @@ pub(crate) async fn wipe_pending_thread(store: &Store) -> Result<()> {
 			runner
 				.clear_thread(&settings, thread)
 				.await
-				.map_err(|error| Error::External(error.to_string()))?;
+				.map_err(|error| Error::External(error.to_string()))
+		}
+		.await;
+		if let Err(error) = cleared {
+			wipe_failed(thread);
+			return Err(error);
 		}
 		let (sql, values) = Query::update()
 			.table(Alias::new("threads"))
@@ -753,6 +814,9 @@ pub(crate) async fn wipe_pending_thread(store: &Store) -> Result<()> {
 			.and_where(Expr::col("id").eq(Expr::value(thread)))
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
+		tx.commit().await?;
+		wipe_done(thread);
+		return Ok(());
 	}
 	tx.commit().await?;
 	Ok(())
@@ -861,15 +925,10 @@ pub(crate) fn effective_policy(
 ) -> (ScratchCeilings, HostAllowlist) {
 	let mut ceilings = policy.ceilings.clone();
 	ceilings.docker_allowed |= policy.docker_tenants.contains(tenant);
-	let hosts = policy.tenant_hosts.get(tenant).cloned().unwrap_or_else(|| {
-		aidash_domain::scratch::default_public_hosts()
-			.into_iter()
-			.collect()
-	});
-	let allowed = if hosts.len() == 1 && hosts[0] == "*" {
-		HostAllowlist::All
-	} else {
-		HostAllowlist::Hosts(hosts.into_iter().collect())
+	let allowed = match policy.tenant_hosts.get(tenant).map(Vec::as_slice) {
+		None => HostAllowlist::All,
+		Some([host]) if host == "*" => HostAllowlist::All,
+		Some(hosts) => HostAllowlist::Hosts(hosts.iter().cloned().collect()),
 	};
 	(ceilings, allowed)
 }

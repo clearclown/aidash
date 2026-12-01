@@ -21,6 +21,10 @@ fn pod_timeout(path: &str, body: &Value) -> Duration {
 			.and_then(Value::as_u64)
 			.unwrap_or(0)
 			.saturating_add(15),
+		// Starting a browser prepares a display and Chromium; a call may wait 30 s on a page.
+		"/v2/browser/start" => 120,
+		"/v2/browser/call" => 180,
+		"/v2/browser/state" | "/v2/browser/stop" => 60,
 		// These routes share the 60 s stop loop (runner/execution_pod.py:2287).
 		"/v2/runs/stop" | "/v2/mcp/stop_run" | "/v2/runs/stop_sessions" | "/v2/python/stop" => 75,
 		// Python start/cell cover Kubernetes lookup via kube() (runner/control.py:420).
@@ -166,10 +170,13 @@ impl RunnerHttp {
 			.await?;
 		let deadline = tokio::time::Instant::now() + STOP_CONFIRMATION;
 		loop {
-			if matches!(
-				reply.status.as_str(),
-				"completed" | "stopped" | "cancelled" | "timed_out"
-			) {
+			// `failed` ends the command only once the Runner has no stop pending.
+			let ended = match reply.status.as_str() {
+				"completed" | "stopped" | "cancelled" | "timed_out" => true,
+				"failed" => reply.stop_pending != Some(true),
+				_ => false,
+			};
+			if ended {
 				return Ok(());
 			}
 			if tokio::time::Instant::now() >= deadline {
@@ -314,6 +321,36 @@ impl ExecutionPodRuntime for RunnerHttp {
 			)
 			.await?;
 		Ok(())
+	}
+	async fn browser_start(&self, request: &BrowserStartRequest) -> Result<BrowserStarted> {
+		self.pod_call("/v2/browser/start", request).await
+	}
+	async fn browser_address(&self, scratch_space_id: &str, run_id: &str) -> Result<String> {
+		let answered: Value = self
+			.pod_call(
+				"/v2/browser/address",
+				&json!({"scratch_space_id": scratch_space_id, "run_id": run_id}),
+			)
+			.await?;
+		answered
+			.get("address")
+			.and_then(Value::as_str)
+			.map(str::to_owned)
+			.ok_or_else(|| {
+				aidash_application::Error::External("the Runner returned no browser address".into())
+					.into()
+			})
+	}
+	async fn browser_call(&self, request: &BrowserCallRequest) -> Result<BrowserCallResult> {
+		self.pod_call("/v2/browser/call", request).await
+	}
+	async fn browser_state(&self, run_id: &str) -> Result<BrowserState> {
+		self.pod_call("/v2/browser/state", &json!({"run_id": run_id}))
+			.await
+	}
+	async fn browser_stop(&self, run_id: &str) -> Result<BrowserStopped> {
+		self.pod_call("/v2/browser/stop", &json!({"run_id": run_id}))
+			.await
 	}
 	async fn python_cell(&self, request: &CommandRequest) -> Result<CommandResult> {
 		self.pod_call("/v2/python/cell", request).await

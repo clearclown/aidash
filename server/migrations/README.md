@@ -1,5 +1,18 @@
 # Aidash native migration history
 
+`knowledge/0062_thread_index_fallback` (after `knowledge/0061_keyless_openai_compatible`)
+adds `thread_index_fallback` to `memory_model_attempts` (#1132). The first
+required model attempt at each ordinal records whether optional Thread index
+search fell back to keywords, including after a successful embedding.
+Existing attempts default to `false` and keep their previous replay behavior.
+
+`knowledge/0060_engine_job_error_detail` (after `knowledge/0059_threads_state`)
+adds two columns to `memory_engine_jobs` (#1163): the nullable `text`
+`last_error_detail`, the error text that ended the last attempt (at most 512
+bytes, beside the fixed `last_error` code), and `dropped_facts` (`integer NOT
+NULL DEFAULT 0`), the extracted facts a completed job dropped because they could
+not be admitted. It uses only Reinhardt operations.
+
 `federation/0031_transaction_parts` (after `federation/0030_threads`) adds the
 `text NOT NULL` column `seed` to `atomic_coordinators`: the coordinator's
 per-transaction secret that seals every participant's part (ADR 0151, #1107).
@@ -88,39 +101,45 @@ instances before applying it so their reservations settle under the old schema.
 Reversal recreates the empty receipt table and restores its database-only
 constraints, index, and forced Tenant policy. Reinhardt cannot express the
 row-level policy, so the migration uses SQL assets.
+Execution migrations 0170 and 0171 admit Setting Requests and track their enum state.
+`execution/0172_artifact_file_retention` lets a file-reference Artifact hold its
+exact File version. Its deletion trigger uses a SQL asset because Reinhardt
+cannot express triggers. Rollback requires releasing all Artifact holds first.
 
-`execution/0170_goal_judge_calls` through `0173_authorization_read_model_state`
+`execution/0188_goal_judge_calls` (after `execution/0187_plugin_data_file_count`)
+through `0191_authorization_read_model_state`
 add Goal judgment and Outside Versions and retire the Completion Gate. The
-Goal registry validator runs after Registry pruning at `registry/0094`;
-`identity/0123_goal_judge_model` follows the Tenant embedding settings at
-`identity/0122`.
+Goal registry validator runs after Registry pruning at `registry/0102`;
+`identity/0130_goal_judge_model` follows the Tenant embedding settings at
+`identity/0129`.
 
-`execution/0175_node_drives` through `0179_drive_tool_contract` add Node Drives,
+`execution/0192_node_drives` through `0196_drive_tool_contract` add Node Drives,
 versioned manifests, trash, resumable uploads, publication jobs and read
 dependencies. The migration backfills Drive ownership for existing Nodes,
-and the Node insert trigger creates a Drive for each new Node. `knowledge/0062_drive_index` and
-`0063_drive_index_state` add the Drive index and its model state. SQL assets
+and the Node insert trigger creates a Drive for each new Node. `knowledge/0065_drive_index`
+(after `knowledge/0064_memory_read_source_lifetime`) and
+`0066_drive_index_state` add the Drive index and its model state. SQL assets
 define the Node trigger, forced Tenant row policies and PostgreSQL validators
 because Reinhardt has no typed operations for them. Reversing the tool
 contract requires removing persisted Drive tool definitions and Agent
 configurations that remove the `drive_search` default.
 
-`execution/0180_unorder_runs` through `0184_retire_area_holds` follow the Drive
-tool contract at `0179`. They retire the Working Area queue and file manifests
-while retaining the fileless execution scopes. `workspaces/0072_node_scratch_spaces`
-through `0074_thread_scratch_wipes` follow Completion Messages at `0071` and
+`execution/0197_unorder_runs` through `0201_retire_area_holds` follow the Drive
+tool contract at `0196`. They retire the Working Area queue and file manifests
+while retaining the fileless execution scopes. `workspaces/0071_node_scratch_spaces`
+through `0073_thread_scratch_wipes` follow Completion Messages at `0070` and
 replace the former Scratch Space allocation with shared default and named
 Node Scratch Spaces.
 
-`execution/0187_drive_copy_contract` (after `0186_tus_upload_model_state`, #1168)
+`execution/0204_drive_copy_contract` (after `0203_tus_upload_model_state`, #1168)
 extends the PostgreSQL descriptor and Agent default validators for the
 `drive_copy` operation of `core.drives@1`, which writes one Drive file into the
 Run's Scratch Space as `attachment_copy` writes an attachment. Function bodies
 have no typed Reinhardt operation, so they are SQL assets. Reversal refuses
 while a definition uses `drive_copy` or an Agent removes its default.
 
-`registry/0095_reference_document_texts` and `0096_reference_document_text_state`
-(after `registry/0094_thread_target_kind_state`, #624 and #1168) add
+`registry/0103_reference_document_texts` and `0104_reference_document_text_state`
+(after `registry/0102_thread_target_kind_state`, #624 and #1168) add
 `agent_knowledge_texts`, which holds each Reference Document's extracted text
 apart from its `agent_knowledge` record, so a Run that sends only the table of
 contents never reads it. Rows cascade with their knowledge row, and their size
@@ -1094,12 +1113,19 @@ Federation retains its pre-existing separate `0007_model_state` leaf alongside
 
 `identity/0114_policy_revision_backfill` repairs the current authorization revision for each Tenant whose history row is missing (#1025). It copies the live document in Deployment Scope and preserves existing history on conflict. Superseded policy documents are unavailable and their gaps stay unfilled. The four member policy migrations now record every revision they advance, including on renames during rollback. Reinhardt Query builds the update and insert, with a PostgreSQL data-modifying CTE to pass the returned snapshots between them because Reinhardt cannot express that composition. `manage migrationseeds --check` checks the generated assets. Reversing 0114 preserves the history rows because authorization decisions can reference them.
 `identity/0115_suspension_resume_refusal` adds a nullable field to the saved execution origin (#977). The periodic suspension resume pass uses it to recognize an unchanged refusal. The first refusal and its authorization decisions commit together.
+`identity/0118_mcp_client_sign_in` adds the Deployment's own authorization server for MCP clients (#1207, ADR 0166). `mcp_authorization_requests` holds an authorization from the client's request through the person's consent to the code exchange, `mcp_sessions` names the client holding each MCP session, which is a native `dashboard_sessions` row like a Desktop session, and `mcp_refresh_credentials` keeps the rotating refresh tokens, each naming its successor once used. All three are Deployment-wide and cascade with their session. Typed operations express everything; reversing drops the three tables, which ends every MCP client sign-in.
 
 `registry/0081_thread_tools` admits the `core.threads@1` builtins `thread_read`, `thread_observe`, `thread_search`, `thread_message` and `task_wait`, the default tools that replace the `core.workspace@1` ones (#1008), with exactly the rules of the tools they replace, and lets an Agent remove them from its defaults. The Workspace tools stay valid: saved Agent versions pin them. Its SQL replaces PostgreSQL validation functions, which Reinhardt migrations cannot express; the rollback refuses with SQLSTATE `55000` while stored definitions declare the Thread tools.
 
 `registry/0082_thread_source_scope` lets the native memory Source validator (`aidash_native_context_before_sources`, behind `aidash_native_context_is_valid`) accept the scope `thread`, which Sources name since #1008, beside `participant` and `workspace` (stored versions, which Rust reads as the Thread). Nothing enforces that validator on stored rows: `registry_context_config` skips native configurations (no `schema_version`) since `registry/0015_binding_memory_merge`, and its only other caller, the `packages` check, went with that table in `registry/0026_remove_legacy_installations`. The migration only keeps the function consistent with what the code writes. The function body has no typed Reinhardt operation, so it is a reversible SQL asset copied from `registry/0067_optional_memory_roles` with the extra value; the reverse restores the 0067 body.
 
-`registry/0083_remove_plugin_and_completion_limits` removes the Agent Plugin and Completion
+`registry/0083_keyless_openai_compatible` and `knowledge/0061_keyless_openai_compatible` (after `knowledge/0060_engine_job_error_detail`) move Keyless definitions to `provider: "openai_compatible"` (#1169), so a Keyless endpoint receives only OpenAI-compatible fields. Each first extends the provider allowlist of the current CHECK read from the catalog (`registry_model_config` and `registry_embedding_config`; `semantic_indexes_revision`), which Reinhardt cannot express, so that DDL is SQL that raises when its anchor is missing. Each then rewrites stored rows without a grant with Reinhardt Query output checked by `migrationseeds` (`registry::services::keyless_provider_backfill`, `knowledge::services::keyless_embedding_backfill`): models on `openrouter` without `provider_credential` and `plan_connection`, and embeddings on `openrouter` or `openai` without `provider_credential`, in `registry`, `registry_requests` and the embedding of `semantic_indexes` specs. A Keyless model also loses its `provider_route` and an explicit `cache_mode`, which only an OpenRouter route can use. The `registry` rewrite runs in Deployment Scope with the Marketplace fence disabled, as in `registry/0054`; published Marketplace versions keep their original content, so an affected one needs republication. The reverse restores `openrouter` on models and `openai` on embeddings before narrowing the checks; it cannot restore the removed keys or which embeddings said `openrouter`.
+
+`registry/0098_prune_definition_fields` through `0102_thread_target_kind_state` (Registry pruning, #1022) follow `registry/0097_remove_plugin_and_completion_limits`, so the Keyless rewrite, the optional Agent model and the limit removals see definitions before their pruned fields are removed and the pruning wraps the validators as they stand after them.
+`registry/0096_model_config_keys` (after `registry/0095_browser_tools`) admits three ModelConfig keys that Registry validation already accepted but `registry_model_config` refused with a CheckViolation (#1242): `wire_api` (ADR 0103), `reasoning_passback` (#942) and `provider_max_output_tokens`. It adds the keys after `request_estimator` in the current allowlist read from `pg_get_constraintdef`, raising if the anchor is missing; a catalog-driven CHECK edit has no typed Reinhardt operation, so only that DDL is SQL. Typed checks then limit the values: `registry_model_wire_api` to `chat` or `responses`, `registry_model_reasoning_passback` to a boolean, and `registry_model_provider_max_output_tokens` to an integer from 1 to 4294967295 (each may also be `null`). Rollback refuses with SQLSTATE `55000` while any model Definition carries one of the keys, then removes exactly those allowlist entries.
+
+`registry/0097_remove_plugin_and_completion_limits` (after
+`registry/0096_model_config_keys`) removes the Agent Plugin and Completion
 Check count ceilings from the Agent config validator. The repair allowance defaults to 3 and
 accepts the full range of the Rust `u32` field.
 
@@ -1205,5 +1231,40 @@ physical `scope` default is retained for existing write paths.
 
 `workspaces/0067_task_duty_start` adds the optional `tasks.started_by_duty` field (#990). It records the Duty that started the Task automatically and remains available after the Duty is deleted. The Query-backed migration assets recover provenance from existing automatic ticks and script Tasks and copy it into their stored Task events. Reversal removes the event field and drops the column.
 
-`execution/0167_plugin_data_file_count` removes the file count ceiling on saved plugin
-data. The table still limits file content to 64 MiB and the packed value to 72 MiB.
+`execution/0168_activation_stream_model_state` follows the activation stream
+position migration (#1203). It removes `activation_published` only from the
+logical ORM state; PostgreSQL retains the composite partial index for pending,
+published activations. The ORM does not declare this physical lookup index, so
+`makemigrations --check --dry-run` must not propose dropping it.
+
+`execution/0169_auxiliary_dispatch_deployment` records the dispatching
+Deployment on new auxiliary Usage Records. Recovery scopes attributed rows
+to that Deployment. Earlier Usage Records have no attribution and remain
+eligible for deadline-based recovery under their original single-Deployment
+database ownership. Recover those rows before sharing a database across
+Deployments.
+
+`knowledge/0063_deletion_marks` (after `knowledge/0062_thread_index_fallback`) adds Built-in Memory deletion marks, the tombstone's removal cause and quote, recalled revision source references, and the local and Home-side queues for platform notices. Existing Units and reads retain their earlier behavior until a new deletion or read records the new fields.
+
+`knowledge/0064_memory_read_source_lifetime` drops the database-only foreign key from local Run reads to Unit identities. Read provenance can outlive a physically removed Unit. Rolling back requires every retained read to refer to an existing Unit.
+
+`registry/0084_setting_request_descriptor` admits the Tenant Configurator's `core.human@1` Setting Request descriptor under the Human Request descriptor rules. Its reversible SQL updates the PostgreSQL validation function, whose body has no typed Reinhardt operation.
+
+`registry/0085_configurator_tools` admits the `core.configurator@1` provider for the Tenant Configurator. Its PostgreSQL descriptor validation function requires raw DDL. Rollback refuses while a definition uses the provider.
+
+Issue #1154 adds three migrations. `registry/0084_optional_agent_model` lets an Agent defer its model choice to Task start and omits the corresponding foreign key row. `workspaces/0068_task_models` records the selected model version and reasoning effort as nullable JSONB on Tasks and Duties. `identity/0119_model_approval_scope` materializes each model approval on every live Node in its Tenant and records each revision in the approval history. When old Node decisions differ, enabled consent takes precedence and the source Node name breaks ties. Agent subjects in a restriction are translated to the target Node. Reversal retains the recorded consent history.
+
+`registry/0086_configurator_review_tool` extends the descriptor validator with the Configurator’s closure approval operation.
+
+`registry/0087_configurator_scratch_tool` admits the Configurator's Scratch Space settings operation. Reversal requires removing definitions that use it.
+
+Issue #1155 adds `identity/0120_oauth_client_provider` for the optional registered provider endpoints, resource and scopes on an OAuth Client. Existing clients continue to use discovery.
+
+Issue #1182 adds `execution/0185_handover_previews` and `0186_handover_previews_state` for Browser Handover screens (ADR 0163). A `handover` Preview row names its human request, the Execution Pod's address and the handover port the Preview gateway forwards to; the human request kind list gains `BROWSER_HANDOVER`. The replaced check constraints use Reinhardt Query constraint operations.
+
+Issue #1183 adds `identity/0124_site_signins` for Saved Site Sign-ins (ADR 0164): one row per person, Tenant and site, whose value lives in the Secret Store. `identity/0125_site_signins_rls` adds the Tenant row-level security policy; PostgreSQL policies need raw DDL, as in the other `*_row_level_security` migrations. `identity/0126_site_signins_state` records the ORM state; the tenant reference and check stay database-only in 0124.
+
+Issue #1181 adds `registry/0095_browser_tools`, which admits the Agent Browser's built-in `core.browser@1` tools in the descriptor validator by checking each pinned operation against the stdio group's Sandboxed descriptor. PostgreSQL validation function bodies need raw DDL; reversal refuses while a definition declares a browser tool.
+
+`execution/0187_plugin_data_file_count` (after
+`execution/0186_handover_previews_state`) removes the file count ceiling on saved plugin

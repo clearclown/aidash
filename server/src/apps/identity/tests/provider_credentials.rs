@@ -951,7 +951,7 @@ async fn thread_embedding_credential_is_pinned_with_environment_model_admission(
 		(
 			"model",
 			"environment-agent-fixture-model",
-			json!({"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"agent",
@@ -1006,6 +1006,7 @@ async fn thread_embedding_credential_is_pinned_with_environment_model_admission(
 			&TEST_FIXTURE,
 			thread.id,
 			&aidash_domain::NewTask {
+				task_model: None,
 				title: "Embedding admission".into(),
 				description: "Env model, Tenant embedding".into(),
 				goal: None,

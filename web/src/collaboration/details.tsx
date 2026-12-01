@@ -1,7 +1,9 @@
 import { uploadFile } from "../uploads";
 import { ProviderToolActivity } from "../provider-tools";
 import { SafetyStopPanel } from "./safety-stop";
+import { SettingRequest } from "./setting-request";
 import { ElicitationForm, elicitationMessage } from "./elicitation";
+import { BrowserHandover } from "./browser-handover";
 import { RunPlanUsage } from "../model-source";
 import { X } from "lucide-react";
 import { Button } from "../components/ui/button";
@@ -273,7 +275,15 @@ export function OperationsDialog({
                 <ThreadForm submit={submit} />
               </>
             )}
-            {d.kind === "goal" && <RequestForm data={data} submit={submit} />}
+            {d.kind === "goal" && (
+              <RequestForm
+                data={data}
+                submit={submit}
+                initialAgent={
+                  d.entity ? `${d.entity.id}@${d.entity.version}` : undefined
+                }
+              />
+            )}
             {d.kind === "task" && (
               <TaskForm data={data} thread={d.thread?.id} submit={submit} />
             )}
@@ -316,7 +326,23 @@ export function OperationsDialog({
               (request &&
               request.response === null &&
               (!d.node || d.node === data.node.id) ? (
-                request.kind === "MCP_ELICITATION" ? (
+                request.kind === "SETTING_REQUEST" ? (
+                  data.access.kind === "subject" && (
+                    <SettingRequest
+                      key={request.id}
+                      request={request}
+                      tenant={data.access.tenant}
+                      subject={data.access.subject}
+                      submit={submit}
+                    />
+                  )
+                ) : request.kind === "BROWSER_HANDOVER" ? (
+                  <BrowserHandover
+                    key={request.id}
+                    request={request}
+                    submit={submit}
+                  />
+                ) : request.kind === "MCP_ELICITATION" ? (
                   <ElicitationForm request={request} submit={submit} />
                 ) : (
                   <form
@@ -742,6 +768,13 @@ function RunPanel({
         <p className="text-xs leading-relaxed text-destructive [overflow-wrap:anywhere]">
           {run.error}
         </p>
+      )}
+      {query.data?.pages[0].memory_notice_received && (
+        <Hint role="status">
+          {locale === "ja-JP"
+            ? "メモリの削除通知を受け取りました"
+            : "Received a memory deletion notice"}
+        </Hint>
       )}
       <OutageWait run={run} />
       <DegradedContext run={run} />

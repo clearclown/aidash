@@ -389,3 +389,20 @@ def test_search_order_is_path_component_order_and_pages_reach_every_file(tmp_pat
     # A path naming one file searches that file alone.
     only = service.search({'path': 'a.txt', 'pattern': 'hit', 'regex': False, 'max_results': 5, 'seconds': 5})
     assert [m['path'] for m in only['matches']] == ['a.txt']
+
+
+def test_manifest_stops_within_the_runner_response_bound(tmp_path, monkeypatch):
+    import files_v2
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    for index in range(10):
+        (scratch / str(index)).touch()
+    service = FileService(scratch, tmp_path / 'state')
+    request = {'root': '.', 'ignore_files': [], 'exclude': [], 'include': []}
+    # Each entry serializes to about 90 bytes, so 300 bytes holds three.
+    monkeypatch.setattr(files_v2, 'MANIFEST_RESPONSE_BYTES', 300)
+
+    manifest = service.manifest(request)
+
+    assert manifest['truncated']
+    assert 1 <= len(manifest['files']) < 10

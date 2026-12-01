@@ -130,12 +130,14 @@ fn plan_unavailable() -> Error {
 }
 
 /// The model-visible Responses body is shared with request accounting. The
-/// adapter adds only route controls, model configuration and the Tenant salt.
-/// This is the Plan Connection body and stays byte-identical (ADR 0007).
+/// adapter adds only route controls, model configuration, the Tenant salt and
+/// the Run's Sticky-routing id, and moves the instructions to the front of
+/// `input` (see [`lead_with_instructions`]).
 pub(crate) fn request_body(
 	config: &ModelConfig,
 	request: &ModelRequest,
 	salt: Option<&str>,
+	session: Option<&str>,
 ) -> Result<Value> {
 	if request
 		.content_parts
@@ -149,11 +151,10 @@ pub(crate) fn request_body(
 	let mut body = input::encoded_input_body(request)?;
 	drop_unreplayable_reasoning(&mut body);
 	body["model"] = json!(config.model_id);
-	body["instructions"] = json!(format!(
-		"{}{}",
-		salt.unwrap_or_default(),
-		request.instructions
-	));
+	lead_with_instructions(
+		&mut body,
+		&format!("{}{}", salt.unwrap_or_default(), request.instructions),
+	);
 	// Plan usage requires both; neither is configurable (ADR 0007).
 	body["store"] = json!(false);
 	body["stream"] = json!(true);
@@ -166,7 +167,39 @@ pub(crate) fn request_body(
 	if let Some(effort) = config.reasoning_effort {
 		body["reasoning"] = json!({"effort": effort});
 	}
+	// The same value goes in the `session-id` header (see `infer_plan`).
+	if let Some(session) = session {
+		body["prompt_cache_key"] = json!(session);
+	}
 	Ok(body)
+}
+
+/// Send the salt line and the instructions as the first `input` item, a
+/// `developer` message, and leave top-level `instructions` empty (#1188, #1199).
+///
+/// From GPT-6.2 on, OpenAI appends top-level `instructions` after
+/// `input`, beyond every cache breakpoint, and bills them uncached on every
+/// request (OpenAI prompt caching guide). Left there, every request re-sent
+/// the whole instruction block at full price, and the Tenant Cache Salt no
+/// longer started the cached prefix (ADR 0016). As the first item they are
+/// part of every request's reusable prefix. Earlier models render
+/// `instructions` before `input` anyway, so for them only the message
+/// wrapper changes. A body without an `input` array keeps them top-level
+/// rather than losing them.
+fn lead_with_instructions(body: &mut Value, text: &str) {
+	let moved = match body["input"].as_array_mut() {
+		Some(items) => {
+			if !text.is_empty() {
+				items.insert(
+					0,
+					json!({"role":"developer","content":[{"type":"input_text","text":text}]}),
+				);
+			}
+			true
+		}
+		None => false,
+	};
+	body["instructions"] = json!(if moved { "" } else { text });
 }
 
 /// Remove replayed `reasoning` items that carry no encrypted content. Under
@@ -200,11 +233,10 @@ fn openrouter_request_body(
 ) -> Result<Value> {
 	let mut body = input::encoded_openrouter_input_body(request)?;
 	body["model"] = json!(config.model_id);
-	body["instructions"] = json!(format!(
-		"{}{}",
-		salt.unwrap_or_default(),
-		request.instructions
-	));
+	lead_with_instructions(
+		&mut body,
+		&format!("{}{}", salt.unwrap_or_default(), request.instructions),
+	);
 	body["max_output_tokens"] = json!(request.max_output_tokens);
 	if request.disable_provider_transforms {
 		body["truncation"] = json!("disabled");
@@ -293,7 +325,14 @@ impl ResponsesProvider {
 			}
 		}
 		let salt = salt_line(self, request)?;
-		let body = request_body(&self.config, request, salt.as_deref())?;
+		// Plan usage keeps a Run's requests on the machine that holds its cache
+		// only when each one names the Run in a `session-id` header. A body
+		// `prompt_cache_key` alone changed nothing in the #1188 measurements;
+		// with the header, a single Run read at least the previous input minus
+		// 1,024 tokens on 21 of 23 calls instead of none. The value is the
+		// opaque Sticky-routing id (ADR 0115).
+		let session = super::routing_session(self.cache_salt.as_ref(), request)?;
+		let body = request_body(&self.config, request, salt.as_deref(), session.as_deref())?;
 		let context = self.call_context(request.max_output_tokens, request.provider_tools.clone());
 		let source = self.source();
 		// OpenAI may reject an access token that has not expired; one
@@ -304,22 +343,21 @@ impl ResponsesProvider {
 				.resolve(&context, &self.config.endpoint, &source)
 				.await?;
 			let client = self.clients.select(&access)?;
+			let mut call = client
+				.post(format!(
+					"{}/responses",
+					access.endpoint.trim_end_matches('/')
+				))
+				.timeout(deadline)
+				.bearer_auth(access.bearer.expose_secret());
+			if let Some(session) = &session {
+				call = call.header("session-id", session);
+			}
 			let started = std::time::Instant::now();
-			let response = tokio::time::timeout(
-				stall,
-				client
-					.post(format!(
-						"{}/responses",
-						access.endpoint.trim_end_matches('/')
-					))
-					.timeout(deadline)
-					.bearer_auth(access.bearer.expose_secret())
-					.json(&body)
-					.send(),
-			)
-			.await
-			.map_err(|_| Error::InferenceStalled)?
-			.map_err(crate::keyless::send_error)?;
+			let response = tokio::time::timeout(stall, call.json(&body).send())
+				.await
+				.map_err(|_| Error::InferenceStalled)?
+				.map_err(crate::keyless::send_error)?;
 			metrics::histogram!("aidash_model_response_headers_seconds")
 				.record(started.elapsed().as_secs_f64());
 			if response.status().is_success() {
@@ -600,8 +638,13 @@ async fn read_stream(
 	stall: std::time::Duration,
 	openrouter: bool,
 ) -> Result<ModelResponse> {
+	let untyped = !response
+		.headers()
+		.contains_key(reqwest::header::CONTENT_TYPE);
 	match super::stream::media_type(&response) {
 		super::stream::MediaType::EventStream => {}
+		// ChatGPT plan responses can stream SSE without a Content-Type header.
+		super::stream::MediaType::Other if untyped && !openrouter => {}
 		// OpenRouter may answer a streamed request with one JSON response.
 		super::stream::MediaType::Json if openrouter => {
 			return parse_response(&crate::response::bytes(response, MAX_RESPONSE_BYTES).await?);
@@ -883,7 +926,12 @@ impl<'a> Assembler<'a> {
 				self.finished = Some(Err(if self.openrouter {
 					openrouter_stream_failure(event.get("error").or(Some(&event)))
 				} else {
-					stream_failure(Some(&event))
+					stream_failure(
+						event
+							.get("error")
+							.filter(|error| error.is_object())
+							.or(Some(&event)),
+					)
 				}));
 			}
 			// Lifecycle, reasoning and other events are liveness only.

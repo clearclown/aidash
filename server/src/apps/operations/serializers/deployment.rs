@@ -93,10 +93,10 @@ pub struct DeploymentSettings {
 	/// Operator-approved Tenants that may enable Docker.
 	#[setting(default = "Vec::new()", leaf)]
 	pub scratch_docker_tenants: Vec<String>,
-	/// Whether this Offering permits selecting all hosts.
-	#[setting(default = "false")]
+	/// Whether this Deployment permits selecting all hosts.
+	#[setting(default = "true")]
 	pub scratch_all_hosts_allowed: bool,
-	/// Per-Tenant allowed hosts; a single `*` denotes all hosts.
+	/// Per-Tenant allowed hosts. An absent entry or a single `*` permits all hosts.
 	#[setting(default = "BTreeMap::new()", leaf)]
 	pub scratch_tenant_hosts: BTreeMap<String, Vec<String>>,
 	/// Execution image references approved for each Tenant.
@@ -305,11 +305,15 @@ mod tests {
 
 	#[test]
 	fn scratch_ceilings_and_tenant_host_policies_are_validated() {
-		check(&settings(json!({}))).unwrap();
+		let defaults = settings(json!({}));
+		check(&defaults).unwrap();
+		assert!(defaults.scratch_all_hosts_allowed);
+		assert!(defaults.scratch_tenant_hosts.is_empty());
+		assert!(!settings(json!({"scratch_all_hosts_allowed": false})).scratch_all_hosts_allowed);
 		// No upper bound: a Deployment may give a Scratch Space more than 1 TiB (#1168).
 		check(&settings(json!({"scratch_capacity_bytes": 10_u64 << 40}))).unwrap();
 		assert!(check(&settings(json!({"scratch_capacity_bytes": 0}))).is_err());
-		assert_eq!(settings(json!({})).scratch_capacity_bytes, None);
+		assert_eq!(defaults.scratch_capacity_bytes, None);
 		assert!(check(&settings(json!({"scratch_cpu_millis": 1000}))).is_err());
 		check(&settings(json!({"scratch_daily_sent_bytes": 1}))).unwrap();
 		assert!(check(&settings(json!({"scratch_daily_sent_bytes": 0}))).is_err());

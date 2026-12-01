@@ -121,9 +121,12 @@ pub async fn prepare(
 	)
 	.await?;
 	// Measure what a Run of this version would send: the documents, or their
-	// table of contents when they are too large to send whole (#624).
+	// table of contents when they are too large to send whole (#624). An Agent
+	// without a model has no window to measure until a Task Model is chosen.
 	let visible = draft_documents(&draft.documents, &snapshot)?;
-	validation.bound_prompt_headroom(&snapshot, &json!({"reference_documents":visible}))?;
+	if !entry.config["model"].is_null() {
+		validation.bound_prompt_headroom(&snapshot, &json!({"reference_documents":visible}))?;
+	}
 	entry.binding_normalization = snapshot
 		.definitions
 		.iter()

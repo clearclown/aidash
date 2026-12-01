@@ -36,6 +36,7 @@ pub(crate) struct DutyView {
 	pub procedure: String,
 	pub goal: Option<String>,
 	pub agent: EntityRef,
+	pub task_model: Option<aidash_domain::TaskModel>,
 	/// When it wakes by the clock, if it does.
 	pub trigger: Option<Trigger>,
 	/// None follows the Requester's own default mode.
@@ -101,6 +102,7 @@ impl DutyView {
 			procedure: definition.procedure,
 			goal: definition.goal,
 			agent: definition.agent,
+			task_model: definition.task_model,
 			trigger: definition.trigger,
 			approval_mode: definition.approval_mode,
 			max_lateness_seconds: definition.max_lateness_seconds,

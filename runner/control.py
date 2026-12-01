@@ -441,7 +441,7 @@ class Runner(AllocationJournal):
     def ensure_v2_network_policy(self):
         with self.lock:
             config = dict(self.execution_pods.config)
-            for key in ('preview_port', 'preview_namespace', 'preview_selector'):
+            for key in ('preview_port', 'preview_namespace', 'preview_selector', 'handover_port'):
                 config.pop(key, None)
             observed = self.kube(['get', 'networkpolicies', '-o', 'json'])
             preview = preview_ingress_from_legacy(json.loads(observed.stdout)['items'])
@@ -455,7 +455,7 @@ class Runner(AllocationJournal):
                           'spec': {'podSelector': {'matchLabels': {'aidash-sandbox': 'true', 'aidash-v2': 'true'}},
                                    'policyTypes': ['Ingress', 'Egress'], 'ingress': v2_preview_ingress(config), 'egress': []}}
             self.kube(['apply', '-f', '-'], json.dumps(policy).encode())
-            for key in ('preview_port', 'preview_namespace', 'preview_selector'):
+            for key in ('preview_port', 'preview_namespace', 'preview_selector', 'handover_port'):
                 self.execution_pods.config.pop(key, None)
                 if key in config:
                     self.execution_pods.config[key] = config[key]
@@ -1747,9 +1747,10 @@ class Handler(BaseHTTPRequestHandler):
                 '/v2/files/read', '/v2/files/search', '/v2/files/write', '/v2/files/manifest', '/v2/files/patch', '/v2/files/clear-thread', '/v2/files/usage',
                 '/v2/previews/start', '/v2/previews/stop',
                 '/v2/mcp/start', '/v2/mcp/call', '/v2/mcp/stop', '/v2/mcp/stop_run',
+                '/v2/browser/start', '/v2/browser/call', '/v2/browser/state', '/v2/browser/stop', '/v2/browser/address',
                 '/v2/python/start', '/v2/python/cell', '/v2/python/stop'):
             size = int(self.headers.get('Content-Length', '0'))
-            if not 0 < size <= (6 if path == '/v2/mcp/call' else 2) * 1048576:
+            if not 0 < size <= (6 if path in ('/v2/mcp/call', '/v2/browser/call') else 2) * 1048576:
                 raise Rejected(413, 'runner request limit')
             request = json.loads(self.rfile.read(size))
             if not isinstance(request, dict):
@@ -1803,6 +1804,16 @@ class Handler(BaseHTTPRequestHandler):
                 return runner.execution_pods.stop_mcp(request['operation_id'])
             if path == '/v2/mcp/stop_run':
                 return runner.execution_pods.stop_mcp_run(request['scratch_space_id'], request['run_id'])
+            if path == '/v2/browser/start':
+                return runner.execution_pods.start_browser(request)
+            if path == '/v2/browser/call':
+                return runner.execution_pods.call_browser(request)
+            if path == '/v2/browser/state':
+                return runner.execution_pods.browser_state(request['run_id'])
+            if path == '/v2/browser/address':
+                return runner.execution_pods.browser_address(request['scratch_space_id'], request['run_id'])
+            if path == '/v2/browser/stop':
+                return runner.execution_pods.stop_browser(request['run_id'])
             if path == '/v2/viewers/heartbeat':
                 return runner.execution_pods.viewer_heartbeat(request['scratch_space_id'], request['viewer_id'])
             if path == '/v2/python/start':
@@ -1881,7 +1892,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             data, status = self.handle_request(), 200
         except ExecutionPodError as error:
-            status = (404 if error.code == 'command_not_found' else
+            status = (404 if error.code in ('command_not_found', 'browser_unavailable', 'browser_not_started') else
                       503 if error.code in ('admission_unverified', 'startup_failed', 'pod_unavailable', 'pod_updating',
                                             'change_log_unavailable') else 409)
             data = {'code': error.code, 'message': error.message}

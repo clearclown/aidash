@@ -64,7 +64,7 @@ class SystemTreeTest(unittest.TestCase):
             (root / 'etc' / 'removed').unlink()
             (root / 'etc' / 'added').write_text('new')
             (root / 'scratch' / 'ignored').write_text('ignored')
-            (root / 'work' / 'ignored').write_text('ignored')
+            (root / 'work' / 'output').write_text('ignored via the other mount')
             after = system_tree_index(root)
             self.assertEqual(system_tree_diff(before, after), {
                 'added': ['etc/added'], 'modified': ['etc', 'etc/edited'],
@@ -151,6 +151,65 @@ class SystemTreeTest(unittest.TestCase):
             initialize_system_root(image, store, reset=True)
             self.assertFalse((root / 'usr' / 'bin' / 'installed').exists())
             self.assertEqual((root / 'usr' / 'bin' / 'base').read_text(), 'image')
+
+
+class ScratchMountTest(unittest.TestCase):
+    @unittest.skipUnless(__import__('os').environ.get('AIDASH_EXECUTION_MOUNTS_TEST') == '1',
+                         'requires a disposable Linux container with mount capabilities')
+    def test_first_command_and_file_helper_share_work_and_scratch(self):
+        import base64
+        import hashlib
+        import json
+        import os
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import sys
+
+        from pod_base import mount_rootfs, save_image_environment
+
+        scratch = Path('/scratch-system/scratch')
+        scratch.mkdir(parents=True)
+        root = scratch.parent / 'image-root' / 'rootfs'
+        (root / 'work').mkdir(parents=True)
+        for name in ('bin', 'lib', 'usr'):
+            source = Path('/') / name
+            if source.is_symlink():
+                (root / name).symlink_to(source.readlink())
+            else:
+                shutil.copytree(source, root / name, symlinks=True)
+        Path('/.aidash-helpers').mkdir()
+        save_image_environment(root.parent, {'PATH': '/bin:/usr/bin'})
+        helper = Path(__file__).with_name('sandbox_v2.py')
+        environment = dict(os.environ, AIDASH_PROCESS_LIMIT='128', AIDASH_POD_UID='scratch-mount-test')
+
+        mount_rootfs(False)
+        subprocess.run(
+            [sys.executable, '-I', str(helper), 'chroot', 'normal', str(root), '.', '/bin/sh', '-ec',
+             'mkdir /work/nested; printf absolute > /work/nested/absolute.txt; printf relative > relative.txt'],
+            env=environment, check=True,
+        )
+
+        def files(operation, request):
+            output = subprocess.check_output(
+                [sys.executable, '-I', str(helper), 'files', operation, environment['AIDASH_POD_UID']],
+                input=json.dumps(request), text=True, env=environment,
+            )
+            response = json.loads(output)
+            self.assertIn('result', response)
+            return response['result']
+
+        for path, content in [('nested/absolute.txt', b'absolute'), ('relative.txt', b'relative')]:
+            with self.subTest(path=path):
+                read = files('read', {'path': path, 'limit': 64})
+                self.assertEqual(base64.b64decode(read['data']), content)
+                search = files('search', {'pattern': content.decode(), 'regex': False, 'max_results': 2})
+                self.assertEqual([match['path'] for match in search['matches']], [path])
+                manifest = files('manifest', {'root': path, 'max_files': 1, 'include': [],
+                                              'exclude': [], 'ignore_files': []})
+                self.assertEqual(manifest['files'], [{
+                    'path': path, 'size': len(content), 'sha256': hashlib.sha256(content).hexdigest(),
+                }])
 
 
 class FullDiskRegressionTest(unittest.TestCase):
@@ -365,6 +424,9 @@ class StartupStorageRegressionTest(unittest.TestCase):
         self.assertEqual(volume['emptyDir']['medium'], 'Memory')
         self.assertGreater(int(volume['emptyDir']['sizeLimit']), 0)
         self.assertIn('ephemeral-storage', execution['resources']['limits'])
+        shm = next(m for m in execution['volumeMounts'] if m['mountPath'] == '/dev/shm')
+        shm_volume = next(v for v in spec['volumes'] if v['name'] == shm['name'])
+        self.assertEqual(shm_volume['emptyDir'], {'medium': 'Memory', 'sizeLimit': str(512 << 20)})
 
 
 class ProcessCapabilityTest(unittest.TestCase):
@@ -928,6 +990,37 @@ class SupervisorTest(unittest.TestCase):
             self.assertEqual(result['status'], 'completed')
             self.assertTrue(result['output_incomplete'])
             self.assertEqual(len(forwarded), 200000)
+
+    def test_background_reader_start_failure_reports_the_process_limit(self):
+        import builtins
+        import io
+        import os
+        import sys
+        import tempfile
+        import threading
+        from unittest.mock import Mock, patch
+        from sandbox_v2 import run_supervised
+        libc = Mock()
+        libc.prctl.return_value = 0
+        original_open, original_start = builtins.open, threading.Thread.start
+        def no_children(path, *args, **kwargs):
+            if str(path).startswith('/proc/self/task/') and str(path).endswith('/children'):
+                return io.StringIO('')
+            return original_open(path, *args, **kwargs)
+        def start(thread):
+            # pids.max refuses the output reader threads.
+            if getattr(thread, '_target', None) is not None and thread._target.__name__ == 'drain':
+                raise RuntimeError("can't start new thread")
+            return original_start(thread)
+        started = Mock()
+        with tempfile.TemporaryDirectory() as directory, patch('sandbox_v2.ctypes.CDLL', return_value=libc), \
+             patch('builtins.open', side_effect=no_children), patch.object(threading.Thread, 'start', start), \
+             patch.dict(os.environ, {'AIDASH_PROCESS_LIMIT': '64'}):
+            result = run_supervised([sys.executable, '-c', 'pass'], timeout=5, output_directory=directory,
+                                    operation_id='op', on_started=started)
+        started.assert_not_called()
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual((result['error_code'], result['process_limit']), ('pod_process_limit', 64))
 
     def test_reader_join_is_bounded_when_descendant_holds_pipe(self):
         import builtins
@@ -2719,7 +2812,7 @@ class JournalRetentionTest(unittest.TestCase):
                 operation = str(UUID(int=index))
                 controller._command_path(operation).write_text(json.dumps(dict(record, operation_id=operation)))
             operation = str(UUID(int=4096))
-            with patch('shutil.disk_usage', return_value=SimpleNamespace(used=30, total=100)):
+            with patch('shutil.disk_usage', return_value=SimpleNamespace(used=30, total=100, free=70 << 30)):
                 result = controller.submit_command({'operation_id': operation, 'scratch_space_id': 's',
                                                     'run_id': 'r', 'code': 'true'})
             self.assertEqual((result['operation_id'], result['status']), (operation, 'queued'))
@@ -2851,14 +2944,16 @@ class JournalRetentionTest(unittest.TestCase):
             controller = ExecutionPodController(Mock(root=Path(directory)), {}, admitted=True)
             controller._command_path(op).write_text(json.dumps({'operation_id': op, 'scratch_space_id': 's',
                 'run_id': 'r', 'status': 'completed', 'terminal_at': 1_000_000, 'request_digest': digest}))
-            with patch('shutil.disk_usage', return_value=SimpleNamespace(used=91, total=100)) as usage, \
+            # Plenty of the volume used, but what counts is the free space left.
+            with patch('shutil.disk_usage',
+                       return_value=SimpleNamespace(used=99, total=100, free=1 << 29)) as usage, \
                     patch('time.time', return_value=1_000_001):
                 self.assertEqual(controller.submit_command(request)['status'], 'completed')
                 with self.assertRaises(ExecutionPodError) as refused:
                     controller.submit_command(dict(request, operation_id='e6ded09d-f783-4ce8-98e9-dbfca68884f2'))
                 self.assertEqual(refused.exception.code, 'runner_disk_full')
-                self.assertIn('91.00%', refused.exception.message)
-                self.assertIn('90%', refused.exception.message)
+                self.assertIn('0.5 GiB free', refused.exception.message)
+                self.assertIn('needs at least 1.0 GiB', refused.exception.message)
                 usage.assert_called_once_with(controller._command_path(op).parent)
             controller.backend.kube.assert_not_called()
             controller._get = Mock(return_value={'metadata': {'uid': 'uid'}, 'status': {'phase': 'Running'},
@@ -2867,7 +2962,7 @@ class JournalRetentionTest(unittest.TestCase):
             queue = Mock()
             queue.submit.return_value = Future()
             controller.queues['s'] = queue
-            with patch('shutil.disk_usage', return_value=SimpleNamespace(used=90, total=100)), \
+            with patch('shutil.disk_usage', return_value=SimpleNamespace(used=99, total=100, free=1 << 30)), \
                     patch('time.time', return_value=1_000_000 + JOURNAL_RETENTION_SECONDS + 1):
                 new_request = dict(request, operation_id='e6ded09d-f783-4ce8-98e9-dbfca68884f2')
                 self.assertEqual(controller.submit_command(new_request)['status'], 'queued')
@@ -3099,7 +3194,7 @@ class LongRunningBackgroundTest(unittest.TestCase):
             self.controller.stop_idle(now=now)
             return {item['operation_id']: item for item in self.controller.background_processes('space')['processes']}
 
-    def test_timed_command_preserves_the_node_space_slots_and_helper_protocol(self):
+    def test_timed_command_preserves_the_node_space_helper_protocol(self):
         import uuid
         from unittest.mock import Mock, patch
         from helper_protocol import HELPER_PROTOCOL
@@ -3338,6 +3433,41 @@ class PythonSessionTest(unittest.TestCase):
                 self.assertEqual(result['status'], 'completed')
                 self.assertEqual((root / 'child' / 'relative').read_text(), 'ok')
                 self.assertEqual(send_cell(socket_path, "__import__('os').getcwd()", 2, 1024)['stdout'], repr(str(root.resolve())) + '\n')
+            finally:
+                server.terminate()
+                server.wait(timeout=3)
+                server.stderr.close()
+
+    def test_first_cell_in_a_new_thread_creates_its_task_folder(self):
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        import time
+        import uuid
+        from pathlib import Path
+        from python_session import send_cell
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            thread = str(uuid.uuid4())
+            (root / 'outside').mkdir()
+            (root / 'threads').mkdir()
+            socket_path = os.path.relpath(root / 'session.sock')
+            server = subprocess.Popen([sys.executable, '-I', str(Path(__file__).resolve().parent / 'python_session.py'),
+                                       'serve', 'session.sock'], cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            try:
+                deadline = time.monotonic() + 3
+                while not os.path.exists(socket_path) and time.monotonic() < deadline:
+                    time.sleep(.01)
+                result = send_cell(socket_path, "open('first', 'w').write('ok')", 2, 1024, cwd=f'threads/{thread}')
+                self.assertEqual(result['status'], 'completed', result)
+                self.assertEqual((root / 'threads' / thread / 'first').read_text(), 'ok')
+                # A Thread folder replaced by a link is refused, not followed.
+                linked = str(uuid.uuid4())
+                os.symlink(root / 'outside', root / 'threads' / linked, target_is_directory=True)
+                refused = send_cell(socket_path, "open('escaped', 'w').write('no')", 2, 1024, cwd=f'threads/{linked}')
+                self.assertEqual(refused['status'], 'failed')
+                self.assertFalse((root / 'outside' / 'escaped').exists())
             finally:
                 server.terminate()
                 server.wait(timeout=3)

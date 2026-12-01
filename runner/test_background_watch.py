@@ -174,6 +174,9 @@ def test_watcher_start_failure_is_recorded_and_signals_process(controller):
     assert (result['status'], result['error_code']) == ('failed', 'watcher_start_failed')
     assert not controller.background_watches
     assert controller.backend.kube.call_args.args[0][-3:] == ['stop', result['operation_id'], 'uid']
+    # The confirmed stop is visible to the server, which treats `failed` as
+    # ended only once no stop is pending.
+    assert controller.command_result(result['operation_id'], retry_stop=False)['stop_pending'] is False
 
 
 @pytest.mark.parametrize('kind', ['preview', 'stdio MCP'])

@@ -10,7 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from helper_protocol import HELPER_PROTOCOL
 from pod_base import (
-    _PR_SET_DUMPABLE, OPERATION_DIRECTORY, OUTPUT_DIRECTORY,
+    _PR_SET_DUMPABLE, OPERATION_DIRECTORY, OUTPUT_DIRECTORY, SCRATCH_ROOT,
     bootstrap, bootstrap_ready, chroot_command, drop_user_capabilities,
     enter_user_root, save_image_environment,
 )
@@ -323,7 +323,12 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
         except FileNotFoundError:
             return finish({'status': 'termination_unconfirmed'})
         if not children:
-            return finish({'status': 'stopped' if stopped else 'timed_out', 'exit_code': process.returncode})
+            result = finish({'status': 'stopped' if stopped else 'timed_out', 'exit_code': process.returncode})
+            if reader_start_failed:
+                # An output reader thread usually fails to start at pids.max:
+                # report the process limit, not a cancelled start.
+                result.update(process_limit_refusal())
+            return result
         for pid in children:
             try:
                 fd = os.pidfd_open(pid)
@@ -857,7 +862,7 @@ if __name__ == '__main__':
         from files_v2 import FileService, InvalidPath, PatchReceiptUnavailable, run_bounded
         try:
             request = json.loads(sys.stdin.buffer.read(2 * 1048576 + 1))
-            service = FileService('/scratch-system/scratch', '/scratch-system/file-writes')
+            service = FileService(SCRATCH_ROOT, '/scratch-system/file-writes')
             operation = sys.argv[2]
             if operation not in ('read', 'search', 'write', 'manifest', 'patch', 'clear_thread', 'usage'):
                 raise ValueError('invalid file operation')

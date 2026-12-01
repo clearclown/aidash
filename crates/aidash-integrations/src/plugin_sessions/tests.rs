@@ -1072,8 +1072,16 @@ async fn a_server_that_rejects_initialization_is_reported_as_initialize_failed()
 
 #[tokio::test]
 async fn a_server_nobody_answers_for_is_reported_as_unreachable() {
-	let (listener, origin) = bind().await;
-	drop(listener);
+	// Keep a client's ephemeral port allocated without a listener. Releasing a
+	// listener first lets another fixture receive these requests instead.
+	// A bound, unconnected socket drops SYNs on Darwin instead of refusing them.
+	let (listener, _) = bind().await;
+	let reservation = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+		.await
+		.unwrap();
+	let (_peer, _) = listener.accept().await.unwrap();
+	let address = reservation.local_addr().unwrap();
+	let origin = format!("http://{address}");
 	let sessions = sessions(&[&origin], IDLE_LIMIT);
 
 	let listed = sessions

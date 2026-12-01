@@ -8,6 +8,7 @@ use aidash_domain::{
 use serde_json::json;
 
 pub struct ConversationRequest<'a> {
+	pub task_model: Option<aidash_domain::TaskModel>,
 	pub title: &'a str,
 	/// The person's request: the first message and the Root Task's description.
 	pub request: &'a str,
@@ -49,11 +50,7 @@ pub async fn conversation(
 	scope.thread_context(thread.id).await?;
 	scope.require_thread("thread.read").await?;
 	let agent = if target_node.is_none() {
-		let entry = scope.registry_entry(input.target, "registry.read").await?;
-		if entry.kind != "agent" {
-			return Err(Error::Invalid("Thread target must be an Agent".into()));
-		}
-		Some(input.target)
+		Some(authorized_conversation_agent(scope, input.target, input.target_kind).await?)
 	} else {
 		None
 	};
@@ -77,6 +74,7 @@ pub async fn conversation(
 		.create_task(
 			thread.id,
 			&NewTask {
+				task_model: input.task_model,
 				title: input.title.into(),
 				description: input.request.into(),
 				goal: input.goal.map(str::to_owned),
@@ -114,6 +112,23 @@ pub async fn conversation(
 		task,
 		delegation,
 	})
+}
+
+/// Resolve a pinned Agent conversation target using the same catalog checks for
+/// the initial request and a later Root Task in that Thread.
+pub async fn authorized_conversation_agent(
+	scope: &mut dyn ConversationScope,
+	target: &EntityRef,
+	kind: &str,
+) -> Result<EntityRef> {
+	if kind != "agent" {
+		return Err(Error::Invalid("Thread target must be an Agent".into()));
+	}
+	let entry = scope.registry_entry(target, "registry.read").await?;
+	if entry.kind != "agent" {
+		return Err(Error::Invalid("Thread target must be an Agent".into()));
+	}
+	Ok(target.clone())
 }
 
 #[cfg(test)]

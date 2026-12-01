@@ -317,6 +317,11 @@ pub const TABLES: &[Table] = &[
 	table("identity", "desktop_handoffs", DeploymentWide),
 	// desktop sessions
 	table("identity", "desktop_refresh_credentials", DeploymentWide),
+	// MCP client sign-in (#1207)
+	table("identity", "mcp_authorization_requests", DeploymentWide),
+	// MCP client sessions and their rotating refresh tokens
+	table("identity", "mcp_refresh_credentials", DeploymentWide),
+	table("identity", "mcp_sessions", DeploymentWide),
 	// Node names are never reused and name the receiving Node's Tenant before
 	// any scope opens (#241)
 	table("identity", "node_names", DeploymentWide),
@@ -362,6 +367,8 @@ pub const TABLES: &[Table] = &[
 	// Tenant Secret metadata (ADR 0051); the values are in the Secret Store
 	table("identity", "tenant_secrets", TenantOwned),
 	table("identity", "oauth_clients", TenantOwned),
+	// Saved Site Sign-in metadata (ADR 0164); the values are in the Secret Store
+	table("identity", "site_signins", TenantOwned),
 	table("identity", "connection_scope_ceilings", TenantOwned),
 	// Tenant Deletions outlive purge and are read while the Tenant refuses everyone (ADR 0060)
 	table("identity", "tenant_deletions", DeploymentWide),

@@ -44,7 +44,7 @@ struct State {
 struct World(Arc<Mutex<State>>);
 fn config() -> EmbeddingConfig {
 	EmbeddingConfig {
-		provider: "openai".into(),
+		provider: "openai_compatible".into(),
 		endpoint: "https://embedding.example/v1".into(),
 		provider_credential: None,
 		model: "fixture".into(),

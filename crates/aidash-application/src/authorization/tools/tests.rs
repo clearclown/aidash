@@ -526,6 +526,7 @@ impl AgentToolScope for Scope<'_> {
 			created_by: "saved creator".into(),
 			dependencies: vec![],
 			parent_id: None,
+			task_model: None,
 			started_by_duty: None,
 			revision: 7,
 			created_at: Utc::now(),
@@ -1190,7 +1191,7 @@ async fn an_unauthorized_policy_require_is_an_authority_pause_naming_the_tool(
 }
 #[rstest]
 #[tokio::test]
-async fn malformed_delegate_agent_keeps_the_json_error(
+async fn malformed_delegate_agent_is_a_rejected_call(
 	repository: Repository,
 	run: RunMetadata,
 	agent: AgentConfig,
@@ -1206,7 +1207,7 @@ async fn malformed_delegate_agent_keeps_the_json_error(
 			)
 		)
 		.await,
-		Err(Error::Json(_))
+		Err(Error::Invalid(message)) if message.starts_with("invalid arguments: /agent: ")
 	));
 	assert_eq!(repository.decisions().len(), 1);
 }
@@ -1559,6 +1560,7 @@ fn asset_snapshot(repository: &mut Repository, run: &RunMetadata) -> String {
 		json!({"model":{"id":"model","version":"1"},"instructions":"Work.","bindings":[],"exposure":{"version":"deferred@1"}}),
 	);
 	let snapshot = BindingSnapshot {
+		task_model: None,
 		schema_version: 1,
 		agent: agent.clone(),
 		remote: false,
@@ -2395,6 +2397,7 @@ async fn subnode_enforces_pinned_tool_and_secret_even_with_a_renamed_alias(
 		secrets: Default::default(),
 	});
 	let config = ToolConfig::Http {
+		oauth_connection: None,
 		endpoint: "https://example.com".into(),
 		replay: "idempotent".into(),
 		secret: Some("named-secret".into()),

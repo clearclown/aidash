@@ -1126,7 +1126,8 @@ pub async fn snapshot_message_files(
 			digest: file.sha256.clone(),
 			size: file.size,
 			scope: FileScope::Received,
-			media_type: aidash_domain::provider::detect_image(&head)
+			// Generated media and saved HTML open by type in File preview.
+			media_type: aidash_domain::provider::generated_file_media_type(path, &head)
 				.unwrap_or("application/octet-stream")
 				.into(),
 			provenance: json!({"kind":"scratch", "scratch_space_id":pod.scratch_space_id()}),

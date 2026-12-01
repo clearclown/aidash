@@ -383,6 +383,7 @@ impl Cloud {
 				&scope,
 				workspace.id,
 				&aidash_server::domain::NewTask {
+					task_model: None,
 					title: "Task".into(),
 					description: "Admission".into(),
 					goal: None,
@@ -402,7 +403,7 @@ impl Cloud {
 			(
 				"model",
 				model.clone(),
-				json!({"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+				json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 			),
 			(
 				"agent",

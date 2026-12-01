@@ -142,6 +142,7 @@ impl ToolOperations for Operations {
 		id: Uuid,
 		node: &str,
 		agent: &EntityRef,
+		_selection: Option<&aidash_domain::TaskModel>,
 	) -> Result<Value> {
 		self.record("task.delegate");
 		assert_eq!(id, self.task.id);
@@ -206,6 +207,7 @@ impl ToolOperations for Operations {
 		_query: &aidash_domain::memory::RecallQuery,
 		_reflect: bool,
 	) -> Result<Value> {
+		self.record("memory.recall");
 		Err(Error::SemanticUnavailable)
 	}
 	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
@@ -338,6 +340,50 @@ async fn builtin_memory_failures_are_tool_data(mut fixture: Fixture) {
 		.await
 		.unwrap();
 	assert_eq!(result["error"]["kind"], "memory_unavailable");
+}
+
+#[rstest]
+#[case("memory_mutate", json!({"changes":[{"operation":"delete","id":Uuid::nil()}]}), "expected_revision")]
+#[case("memory_mutate", json!({"changes":[{"operation":"delete","id":Uuid::nil(),"expected_revision":false}]}), "/changes/0/expected_revision")]
+#[case("memory_mutate", json!({"changes":[{"operation":"delete","id":Uuid::nil(),"expected_revision":1.0}]}), "/changes/0/expected_revision")]
+#[case("memory_mutate", json!({"changes":[{"operation":false,"id":Uuid::nil(),"expected_revision":1}]}), "/changes/0/operation")]
+#[case("memory_recall", json!({"text":"question","kinds":[],"max_tokens":100.0}), "/max_tokens")]
+#[case("memory_reflect", json!({"text":"question","kinds":[],"max_tokens":100,"time":{"start":false,"end":"2026-11-30T00:00:00Z"}}), "/time/start")]
+#[case("memory_reflect", json!({"text":"question","kinds":[],"max_tokens":100,"time":{"start":"invalid-date","end":"2026-11-30T00:00:00Z"}}), "/time/start")]
+#[tokio::test]
+async fn memory_argument_errors_are_rejected_before_dispatch(
+	mut fixture: Fixture,
+	#[values(true, false)] builtin: bool,
+	#[case] tool: &str,
+	#[case] input: Value,
+	#[case] field: &str,
+) {
+	let node = "aidash://fixture";
+	let mut agent = crate::test_support::agent("agent");
+	let mut entries = crate::test_support::builtin_entries(node);
+	if !builtin {
+		agent.config["bindings"] = json!([crate::test_support::binding("memory", node, "native")]);
+		entries.extend(crate::test_support::native_memory_entries());
+	}
+	fixture.run.context.binding_snapshot = Some(Box::new(crate::test_support::resolve(
+		node, &agent, false, entries,
+	)));
+	let result = builtins()[tool]
+		.invoke(
+			&ToolContext {
+				operations: &fixture.operations,
+				run: &fixture.run,
+			},
+			input,
+			"invalid-memory-arguments",
+		)
+		.await;
+	let Err(Error::Invalid(message)) = result else {
+		panic!("expected a Rejected Call, got {result:?}");
+	};
+	assert!(message.starts_with("invalid arguments: "), "{message}");
+	assert!(message.contains(field), "expected {field} in {message}");
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 }
 
 #[rstest]
@@ -565,6 +611,7 @@ fn fixture() -> Fixture {
 		created_by: "fixture".into(),
 		dependencies: vec![],
 		parent_id: Some(run.task_id),
+		task_model: None,
 		started_by_duty: None,
 		revision: 0,
 		created_at: now,
@@ -590,6 +637,29 @@ fn plugin(config: ToolConfig, schema: Value) -> Plugin {
 		alias: "plugin_0".into(),
 		config,
 	}
+}
+
+/// A schema mismatch names the field and what the schema expects, never the value.
+#[rstest]
+#[case::null(json!({"kind":"thread","id":null}), "invalid arguments: /id: expected string, got null")]
+#[case::missing(json!({"id":"secret-value"}), "invalid arguments: /: missing required property \"kind\"")]
+#[case::unexpected(json!({"kind":"thread","id":"x","extra":"secret-value"}), "invalid arguments: /: unexpected properties extra")]
+#[case::wrong_type(json!({"kind":"thread","id":"x","offset":"secret-value"}), "invalid arguments: /offset: expected integer, got string")]
+fn schema_mismatch_names_the_field_without_its_value(#[case] input: Value, #[case] expected: &str) {
+	// Act
+	let result = super::check_call_arguments(&builtins()["thread_read"].schema, &input);
+	// Assert
+	let Err(Error::Invalid(message)) = result else {
+		panic!("expected a Rejected Call, got {result:?}");
+	};
+	assert_eq!(message, expected);
+	assert!(!message.contains("secret-value"));
+}
+
+/// A schema that does not compile is left to the tool's own check.
+#[rstest]
+fn an_uncompilable_schema_does_not_reject_a_call() {
+	assert!(super::check_call_arguments(&json!({"type":"no-such-type"}), &json!({})).is_ok());
 }
 
 #[rstest]
@@ -792,6 +862,7 @@ async fn schema_rejection_precedes_every_tool_effect(fixture: Fixture) {
 	// Arrange
 	let tool = plugin(
 		ToolConfig::Http {
+			oauth_connection: None,
 			endpoint: "http://fixture.invalid".into(),
 			replay: "idempotent".into(),
 			secret: None,
@@ -1042,6 +1113,7 @@ async fn native_memory_model_tool_cannot_attest_claim_verification(
 fn secret_tool(secret: Option<&str>) -> Plugin {
 	plugin(
 		ToolConfig::Http {
+			oauth_connection: None,
 			endpoint: "https://api.example.com/run".into(),
 			replay: "idempotent".into(),
 			secret: secret.map(str::to_owned),
@@ -1203,6 +1275,7 @@ async fn personal_only_tools_never_use_an_ownerless_shared_secret(
 		}
 	} else {
 		ToolConfig::Http {
+			oauth_connection: None,
 			endpoint: "https://api.example.com/tool".into(),
 			replay: "idempotent".into(),
 			secret: Some("search".into()),
@@ -1275,6 +1348,7 @@ async fn a_home_personal_call_returns_its_result_before_any_local_secret_or_tran
 		}
 	} else {
 		ToolConfig::Http {
+			oauth_connection: None,
 			endpoint: "https://api.example.com/run".into(),
 			replay: "idempotent".into(),
 			secret: Some("personal".into()),
@@ -1445,4 +1519,33 @@ async fn a_non_oauth_mcp_endpoint_sends_its_personal_secret_call_home(mut fixtur
 	assert_eq!(saved[0].1["resource"], endpoint);
 	assert_eq!(saved[0].1["secret_name"], "personal");
 	assert_eq!(saved[0].1["tool_name"], "lookup");
+}
+
+#[rstest]
+#[tokio::test]
+async fn setting_request_only_admits_valid_forms_from_the_configurator(mut fixture: Fixture) {
+	let builtin = builtins().remove("setting_request").unwrap();
+	let form = json!({"kind":"secret","label":"Key","name":"key","hosts":["api.example.com"]});
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	assert!(matches!(
+		builtin.invoke(&ctx, form.clone(), "form").await,
+		Err(Error::Forbidden)
+	));
+	fixture.run.agent_id = "aidash.tenant-configurator".into();
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let mut invalid = form.clone();
+	invalid["hosts"] = json!(["localhost"]);
+	assert!(builtin.invoke(&ctx, invalid, "form").await.is_err());
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+	let result = builtin.invoke(&ctx, form.clone(), "form").await.unwrap();
+	assert!(result["human_request_id"].is_string());
+	let inputs = fixture.operations.inputs.lock().unwrap();
+	assert_eq!(inputs[0].1["kind"], "SETTING_REQUEST");
+	assert_eq!(inputs[0].1["prompt"], form);
 }

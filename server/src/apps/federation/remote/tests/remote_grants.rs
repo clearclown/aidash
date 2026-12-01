@@ -110,8 +110,12 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	let (b, bu, bschema) = second.runtime.parts();
 	let aa = first.application;
 	let ba = second.application;
-	let (mut policy, token, task) = bootstrap(&a, &aa, "http://localhost:1").await;
+	let (_, token, task) = bootstrap(&a, &aa, "http://localhost:1").await;
 	bootstrap(&b, &ba, "http://localhost:1").await;
+	let (status, current_policy) =
+		common::get(&aa, &a.config.api_token, "/api/authorization/acme").await;
+	assert_eq!(status, 200, "{current_policy}");
+	let mut policy = current_policy["bundle"].clone();
 	let executor = aidash_domain::agent_subject(
 		&default_node(&b.store, "acme").await.to_string(),
 		"research",
@@ -119,17 +123,14 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	);
 	policy["subjects"][&executor] =
 		json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
-	assert_eq!(
-		common::post(
-			&aa,
-			&a.config.api_token,
-			"/api/authorization/acme",
-			json!({"expected_revision":1,"bundle":policy})
-		)
-		.await
-		.0,
-		200
-	);
+	let (status, written) = common::post(
+		&aa,
+		&a.config.api_token,
+		"/api/authorization/acme",
+		json!({"expected_revision":current_policy["revision"],"bundle":policy}),
+	)
+	.await;
+	assert_eq!(status, 200, "{written}");
 	common::register_pair((&a, &aa, "acme"), (&b, &ba, "acme")).await;
 	let issued = common::issued_credential(&b.store, "acme", "alice").await;
 	assert_eq!(common::set_peer_mapping(&b, "acme", "alice", json!({"node":default_node(&b.store,"acme").await.node,"source_node":default_node(&a.store,"acme").await,"source_subject":"alice","credential_id":issued["credential"]["id"],"expected_revision":0,"enabled":true})).await.0,200);
@@ -187,19 +188,22 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	.await;
 	assert_eq!(status, 200);
 	let sibling_id = sibling["id"].as_str().unwrap();
+	// Registration and restart fixtures may seed built-in Agent subjects.
+	// Preserve the current bundle before testing policy changes on the grant.
+	let (status, current_policy) =
+		common::get(&aa, &a.config.api_token, "/api/authorization/acme").await;
+	assert_eq!(status, 200, "{current_policy}");
+	policy = current_policy["bundle"].clone();
 	let mut hidden = policy.clone();
 	hidden["policies"].as_array_mut().unwrap().push(json!({"id":"hide-sibling","effect":"deny","subjects":{"ids":[executor]},"actions":["task.read"],"resources":{"kinds":["task"],"ids":[sibling_id]}}));
-	assert_eq!(
-		common::post(
-			&aa,
-			&a.config.api_token,
-			"/api/authorization/acme",
-			json!({"expected_revision":2,"bundle":hidden})
-		)
-		.await
-		.0,
-		200
-	);
+	let (status, written) = common::post(
+		&aa,
+		&a.config.api_token,
+		"/api/authorization/acme",
+		json!({"expected_revision":current_policy["revision"],"bundle":hidden}),
+	)
+	.await;
+	assert_eq!(status, 200, "{written}");
 	let (status, snapshot) = grant_request(&fresh_app, (&a, &b), id, "snapshot").await;
 	assert_eq!(status, 200, "{snapshot}");
 	assert!(!snapshot.to_string().contains("Sibling secret"));
@@ -230,17 +234,14 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 		tracked, 0,
 		"filtered data must not become a read dependency"
 	);
-	assert_eq!(
-		common::post(
-			&aa,
-			&a.config.api_token,
-			"/api/authorization/acme",
-			json!({"expected_revision":3,"bundle":policy})
-		)
-		.await
-		.0,
-		200
-	);
+	let (status, written) = common::post(
+		&aa,
+		&a.config.api_token,
+		"/api/authorization/acme",
+		json!({"expected_revision":written["revision"],"bundle":policy}),
+	)
+	.await;
+	assert_eq!(status, 200, "{written}");
 	let (status, snapshot) = grant_request(&fresh_app, (&a, &b), id, "snapshot").await;
 	assert_eq!(status, 200, "{snapshot}");
 	assert!(snapshot.to_string().contains("Sibling secret"));
@@ -267,17 +268,14 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	}
 	.unwrap();
 	assert_eq!(tracked, 1, "record reads before releasing the response");
-	assert_eq!(
-		common::post(
-			&aa,
-			&a.config.api_token,
-			"/api/authorization/acme",
-			json!({"expected_revision":4,"bundle":hidden})
-		)
-		.await
-		.0,
-		200
-	);
+	let (status, written) = common::post(
+		&aa,
+		&a.config.api_token,
+		"/api/authorization/acme",
+		json!({"expected_revision":written["revision"],"bundle":hidden}),
+	)
+	.await;
+	assert_eq!(status, 200, "{written}");
 	assert_eq!(verify(&aa, (&a, &b), id).await.0, 403);
 	assert_eq!(
 		grant_request(&fresh_app, (&a, &b), id, "snapshot").await.0,
@@ -287,17 +285,14 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 		grant_request(&fresh_app, (&a, &b), id, "describe").await.0,
 		403
 	);
-	assert_eq!(
-		common::post(
-			&aa,
-			&a.config.api_token,
-			"/api/authorization/acme",
-			json!({"expected_revision":5,"bundle":policy})
-		)
-		.await
-		.0,
-		200
-	);
+	let (status, written) = common::post(
+		&aa,
+		&a.config.api_token,
+		"/api/authorization/acme",
+		json!({"expected_revision":written["revision"],"bundle":policy}),
+	)
+	.await;
+	assert_eq!(status, 200, "{written}");
 	assert_eq!(verify(&fresh_app, (&a, &b), id).await.0, 200);
 	// Receiver model metadata changes invalidate the exact execution snapshot,
 	// even when the Agent's public definition remains unchanged.
@@ -356,62 +351,50 @@ async fn durable_grants_bind_both_nodes_and_revalidate_after_restarts_and_revoca
 	.unwrap();
 	assert_eq!(verify_uncached(&a, &b, id).await.0, 200);
 	let mut denied = policy.clone();
-	denied["policies"].as_array_mut().unwrap().push(json!({"id":"deny-remote-model","effect":"deny","subjects":{"ids":[executor]},"actions":["model.infer"],"resources":{"kinds":["model"]},"condition":{"op":"eq","left":{"source":"resource","path":"/config/provider"},"right":{"source":"literal","value":"openrouter"}}}));
-	assert_eq!(
-		common::post(
-			&aa,
-			&a.config.api_token,
-			"/api/authorization/acme",
-			json!({"expected_revision":6,"bundle":denied})
-		)
-		.await
-		.0,
-		200
-	);
+	denied["policies"].as_array_mut().unwrap().push(json!({"id":"deny-remote-model","effect":"deny","subjects":{"ids":[executor]},"actions":["model.infer"],"resources":{"kinds":["model"]},"condition":{"op":"eq","left":{"source":"resource","path":"/config/provider"},"right":{"source":"literal","value":"openai_compatible"}}}));
+	let (status, written) = common::post(
+		&aa,
+		&a.config.api_token,
+		"/api/authorization/acme",
+		json!({"expected_revision":written["revision"],"bundle":denied}),
+	)
+	.await;
+	assert_eq!(status, 200, "{written}");
 	assert_eq!(verify(&fresh_app, (&a, &b), id).await.0, 403);
 	assert_eq!(common::post(&aa, &token, &path, json!({"id":Uuid::new_v4(),"node_id":default_node(&b.store,"acme").await,"agent":{"id":"research","version":"1.0.0"},"ttl_seconds":300})).await.0,403);
-	assert_eq!(
-		common::post(
-			&aa,
-			&a.config.api_token,
-			"/api/authorization/acme",
-			json!({"expected_revision":7,"bundle":policy})
-		)
-		.await
-		.0,
-		200
-	);
+	let (status, written) = common::post(
+		&aa,
+		&a.config.api_token,
+		"/api/authorization/acme",
+		json!({"expected_revision":written["revision"],"bundle":policy}),
+	)
+	.await;
+	assert_eq!(status, 200, "{written}");
 	assert_eq!(verify(&fresh_app, (&a, &b), id).await.0, 200);
 	let mut denied_read = policy.clone();
 	denied_read["policies"].as_array_mut().unwrap().push(json!({"id":"hide-task","effect":"deny","subjects":{"ids":["alice"]},"actions":["task.read"],"resources":{"kinds":["task"],"ids":[task.to_string()]}}));
-	assert_eq!(
-		common::post(
-			&aa,
-			&a.config.api_token,
-			"/api/authorization/acme",
-			json!({"expected_revision":8,"bundle":denied_read})
-		)
-		.await
-		.0,
-		200
-	);
+	let (status, written) = common::post(
+		&aa,
+		&a.config.api_token,
+		"/api/authorization/acme",
+		json!({"expected_revision":written["revision"],"bundle":denied_read}),
+	)
+	.await;
+	assert_eq!(status, 200, "{written}");
 	let (status, state) = request(&aa, &token, "GET", "/api/state", json!({})).await;
 	assert_eq!(status, 200);
 	assert!(
 		!state.to_string().contains(&id.to_string()),
 		"grant audit events must respect task visibility"
 	);
-	assert_eq!(
-		common::post(
-			&aa,
-			&a.config.api_token,
-			"/api/authorization/acme",
-			json!({"expected_revision":9,"bundle":policy})
-		)
-		.await
-		.0,
-		200
-	);
+	let (status, written) = common::post(
+		&aa,
+		&a.config.api_token,
+		"/api/authorization/acme",
+		json!({"expected_revision":written["revision"],"bundle":policy}),
+	)
+	.await;
+	assert_eq!(status, 200, "{written}");
 	// A Node of another Deployment that `a` registers is authenticated, yet no
 	// grant names it. The grant's own Node stays registered, but disabled.
 	let unrelated = common::peering::Remote::start("aidash://unrelated").await;

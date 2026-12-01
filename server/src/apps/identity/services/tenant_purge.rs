@@ -137,6 +137,9 @@ async fn provider_credentials(store: &Store, tenant: &str) -> Result<()> {
 	if let Some(service) = &store.tenant_secrets {
 		service.purge_tenant(tenant).await?;
 	}
+	if let Some(service) = &store.site_signins {
+		service.delete_tenant(tenant).await?;
+	}
 	Ok(())
 }
 

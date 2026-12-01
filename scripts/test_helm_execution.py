@@ -61,6 +61,16 @@ class ChartsTest(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.database_budgets(dict(values, database=dict(database, sharedBuffersMiB=108)))
 
+    def test_database_budget_reserves_the_rolling_update_surge(self):
+        # Without a shared claim both Deployments roll with maxSurge: 1, so two
+        # server, one worker and one surge Pod each share the connections.
+        values = {'deployment': {'id': 'aidash://fixture'}, 'existingSecret': 'fixture',
+                  'server': {'replicas': 2}}
+        rolling = self.database_budgets(values)
+        recreated = self.database_budgets(dict(values, capabilities=self.base['capabilities']))
+        # The default 565 available connections split five ways, then three ways.
+        self.assertEqual((rolling, recreated), ([113, 113], [188, 188]))
+
     def test_database_sizing_agrees_across_application_and_environment_charts(self):
         values = {'postgres': POSTGRES,
                   'edge': {'hostname': 'fixture.example', 'admissionImage': 'admission' + DIGEST},
@@ -1162,6 +1172,7 @@ class ChartsTest(unittest.TestCase):
         self.assertEqual(env['AIDASH_PREVIEW_IN_PROCESS'], 'false')
         self.assertEqual(env['AIDASH_PREVIEW_PUBLIC_PORT'], '443')
         self.assertEqual(env['AIDASH_PREVIEW_POD_PORT'], '3000')
+        self.assertEqual(env['AIDASH_PREVIEW_HANDOVER_PORT'], '6080')
         self.assertTrue(container['securityContext']['readOnlyRootFilesystem'])
         ingress = select(objects, 'Ingress', '-preview')
         self.assertEqual(ingress['spec']['rules'][0]['host'], '*.aidashusercontent.app')
@@ -1171,7 +1182,9 @@ class ChartsTest(unittest.TestCase):
                       and value['metadata']['name'] == 'fixture-preview-sandbox')
         self.assertEqual(policy['metadata']['namespace'], 'fixture-sandbox')
         self.assertEqual(policy['spec']['podSelector']['matchLabels'], {'aidash-sandbox': 'true'})
-        self.assertEqual(policy['spec']['ingress'][0]['ports'], [{'protocol': 'TCP', 'port': 3000}])
+        # The Live preview port and the Agent Browser handover screen.
+        self.assertEqual(policy['spec']['ingress'][0]['ports'],
+                         [{'protocol': 'TCP', 'port': 3000}, {'protocol': 'TCP', 'port': 6080}])
         self.assertEqual(policy['spec']['ingress'][0]['from'][0]['podSelector']['matchLabels'],
                          {'app.kubernetes.io/instance': 'fixture',
                           'app.kubernetes.io/component': 'preview'})

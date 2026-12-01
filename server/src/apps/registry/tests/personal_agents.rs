@@ -596,7 +596,7 @@ async fn reference_image_replay_uses_saved_binary_without_another_provider_call(
 	let runtime = &app.runtime;
 	runtime.store.keyless.permit_origin_of(&endpoint).unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let embedding: Entry = serde_json::from_value(json!({"id":"reference-image-test","version":"1.0.0","kind":"embedding","name":{"en":"Reference embedding"},"description":{"en":"Fixture"},"config":{"provider":"openai","endpoint":format!("{endpoint}/v1"),"model":"image-test","model_version":"1","dimensions":2,"inputs":["text","image"]}})).unwrap();
+	let embedding: Entry = serde_json::from_value(json!({"id":"reference-image-test","version":"1.0.0","kind":"embedding","name":{"en":"Reference embedding"},"description":{"en":"Fixture"},"config":{"provider":"openai_compatible","endpoint":format!("{endpoint}/v1"),"model":"image-test","model_version":"1","dimensions":2,"inputs":["text","image"]}})).unwrap();
 	runtime.registry.register(&tenant, embedding).await.unwrap();
 	let authority = aidash_server::authorization::Authorization {
 		pool: runtime.store.pool.clone(),
@@ -711,8 +711,9 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 	if large_documents {
 		let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
 		model.id = "small-model".into();
-		// The default tools include the Schedule tools (#557), which outgrow 32,768.
-		model.config["context_window"] = json!(65536);
+		// The default tools include the Schedule tools (#557) and the Tenant
+		// Configurator's tools (#1155), which outgrow 65,536.
+		model.config["context_window"] = json!(131072);
 		f.registry.register(&tenant, model).await.unwrap();
 		input["entry"]["config"]["model"]["id"] = json!("small-model");
 		let tools = tool::builtins()
@@ -721,7 +722,7 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 			.collect::<Vec<_>>();
 		let budget = context::RequestBudget {
 			input_format: Default::default(),
-			window: 65536,
+			window: 131072,
 			instructions: "",
 			tools: &tools,
 			max_output_tokens: 4096,

@@ -89,6 +89,15 @@ reports `SESSION_RESET`; a subsequent call starts with a fresh kernel. The
 kernel also ends when the Run ends or its idle session expires. Each completed
 Journal read records its range for the offload loop guard.
 
+If the Runner does not settle a cell within the server's wait limit,
+`journal_query` returns `JOURNAL_OPERATION_PENDING` and the Run continues.
+If the Runner reports a cell as failed, cancelled or uncertain without output
+and does not confirm that its kernel stopped, `journal_query` returns
+`JOURNAL_TERMINATION_UNCONFIRMED` and the Run continues.
+While the kernel is stopping, new Journal Query calls return
+`JOURNAL_TERMINATION_UNCONFIRMED`. Once the stop is confirmed, the next call
+reports `SESSION_RESET` and a subsequent call can run in a fresh kernel.
+
 Before returning a cell's output, the server checks access to the exported
 Journal again. If access was withdrawn or the Journal generation changed, the server
 records the discard and invalidates the kernel before acknowledging the
@@ -138,9 +147,9 @@ A Background start waits up to 25 seconds for the detached Pod supervisor to
 report startup. One Runner thread per Pod polls Background results and saved logs
 every five seconds. Each poll reads up to 256 KiB per process per stream and
 4 MiB in total, then continues from the saved offsets. After three consecutive
-failed polls, the watcher probes operations individually. Live preview and stdio
-MCP starts that hit `v2_processes` return `pod_process_limit` with the effective
-limit. A watcher that cannot start records `watcher_start_failed`.
+failed polls, the watcher probes operations individually. Background shell,
+Live preview and stdio MCP starts that hit `v2_processes` return
+`pod_process_limit` with the effective limit. A watcher that cannot start records `watcher_start_failed`.
 
 The foreground `maximum_seconds` profile ceiling may be set as high as 86400. The Runner's
 command transport allows a further 180 seconds to collect the outcome.
@@ -169,8 +178,9 @@ to deliver the exit status, exit code, stop reason and last 4 KiB of output
 as a Task input. A closed Task retains the operation record.
 Unsettled stops are kept while the Runner needs to confirm them. The Runner
 retains terminal foreground command records for 24 hours and 15 minutes. When
-its state volume is more than 90% used, the Runner refuses new commands with
-`runner_disk_full` and reports the used percentage.
+its state volume has less than 1 GiB free, the Runner refuses new commands with
+`runner_disk_full` and reports the free space and the floor. Set
+`AIDASH_RUNNER_MIN_FREE_BYTES` on the Runner to change the floor (ADR 0153).
 
 Python interpreters are per Run. Pass the last result's `session_id` as
 `expected_session_id` when a cell depends on that interpreter's state. If that
@@ -690,8 +700,6 @@ Skill scripts or package requests.
 Git repositories can be cloned through an approved Egress gateway service; see
 [GitHub repository access](../tenant-secrets.md#clone-a-github-repository).
 
-The offline wheel installer checks available disk space before extraction.
-Insufficient space returns `wheel_disk_full` with the needed and free bytes.
 Additional Python dependencies use explicitly authorized, hash-pinned wheel
 objects fetched by the broker from permitted package origins. Installation is
 offline in the sandbox, with no dependency auto-download or source build. It

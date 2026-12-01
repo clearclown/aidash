@@ -296,6 +296,10 @@ preview:
   # The port a Live preview Pod declares. W6 wires the Pod to it; the policy
   # below is the only ingress that port admits.
   podPort: 3000
+  # The port an Execution Pod's one noVNC/websockify serves Agent Browser
+  # handover screens on (aidash_domain::browser::DEFAULT_HANDOVER_POD_PORT).
+  # The same policy admits it from the gateway; it must differ from podPort.
+  handoverPort: 6080
   # The Deployment's ceilings on a Live preview (ADR 0070). A Tenant may only
   # lower them through `/api/preview-limits/{tenant}`.
   limits:
@@ -312,8 +316,8 @@ preview:
 
 # Stable across Pod replacements. Provision once with `aidash activation-provision`
 # using NATS operator credentials and these same values; runtime does not create objects.
+# The stream has no byte or age limit: it holds at most one message per unsettled
+# activation (ADR 0167).
 activation:
   namespace: default
-  maxAgeSeconds: 86400
-  maxBytes: 1073741824
   replicas: 1

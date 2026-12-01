@@ -70,6 +70,7 @@ struct Pending {
 	drive_id: Uuid,
 	version: i64,
 	state: String,
+	attempts: i64,
 }
 
 /// One Drive file's index state under the Tenant's current embedding model:
@@ -162,7 +163,11 @@ pub(super) async fn tick(store: &Store) -> Result<()> {
 		.expr(Expr::cust("*"))
 		.from(Alias::new("drive_index_requests"))
 		.and_where(db::col("state").is_in(["pending", "confirmed"]))
-		.order_by(Alias::new("version"), Order::Asc)
+		// The queue spans Tenants. Requests are served in creation order (time-ordered ids), and
+		// one that fails waits out its own backoff, so a Tenant without an embedding model cannot
+		// hold back another Tenant's requests.
+		.and_where(db::due())
+		.order_by(Alias::new("id"), Order::Asc)
 		.limit(16)
 		.to_owned();
 	let requests = store
@@ -174,9 +179,30 @@ pub(super) async fn tick(store: &Store) -> Result<()> {
 	for request in requests {
 		if let Err(error) = process(store, &request).await {
 			tracing::warn!(request = %request.id, %error, "Drive indexing will retry");
+			let deferred = defer(store, &request).await;
+			if let Err(error) = deferred {
+				tracing::warn!(request = %request.id, %error, "Drive indexing retry not recorded");
+			}
 		}
 	}
 	rebuild_pending(store).await
+}
+
+async fn defer(store: &Store, request: &Pending) -> Result<()> {
+	let scope = TenancyScope::tenant(&request.tenant)?;
+	store
+		.pool
+		.atomic(&scope, async |tx| {
+			db::defer(
+				tx,
+				"drive_index_requests",
+				&request.tenant,
+				request.id,
+				request.attempts,
+			)
+			.await
+		})
+		.await
 }
 
 /// Lock the request and the Tenant's active embedding generation for one
@@ -291,7 +317,11 @@ async fn index_prepared(
 		"drive_index_requests",
 		tenant,
 		pending.id,
-		[("state", Expr::value("ready").into())],
+		[
+			("state", Expr::value("ready").into()),
+			("attempts", Expr::value(0_i64).into()),
+			("retry_at", Expr::cust("NULL").into()),
+		],
 	)
 	.await?;
 	tx.commit().await?;

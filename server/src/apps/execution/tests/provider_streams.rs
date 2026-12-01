@@ -830,6 +830,8 @@ fn registry_validates_streaming_settings() {
 		"config":serde_json::to_value(model_config("https://openrouter.ai/api/v1", Some(false))).unwrap()
 	}))
 	.unwrap();
+	// Registered without a grant, the model is a Keyless endpoint (#1169).
+	entry.config["provider"] = json!("openai_compatible");
 
 	// Act / Assert
 	for streaming in [json!(true), json!(false), Value::Null] {

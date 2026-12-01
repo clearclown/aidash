@@ -1,4 +1,4 @@
-//! Durable channel conversations; message creation does not authorize execution.
+//! Durable channel conversations and authorized composer delivery.
 #[path = "access.rs"]
 pub mod access;
 #[path = "attachments.rs"]

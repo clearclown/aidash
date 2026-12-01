@@ -1009,6 +1009,7 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 			&TEST_FIXTURE,
 			thread,
 			&NewTask {
+				task_model: None,
 				title: "Tokyo transport".into(),
 				description: "移動方法を確認する".into(),
 				goal: None,
@@ -1541,6 +1542,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 			&TEST_FIXTURE,
 			thread,
 			&aidash_domain::NewTask {
+				task_model: None,
 				title: "Canonical learning".into(),
 				description: "Read complete results".into(),
 				goal: None,
@@ -2242,9 +2244,8 @@ fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results_route
         let capture = capture.clone();
         async move {
             let input: serde_json::Value = serde_json::from_str(input["messages"][1]["content"].as_str().unwrap()).unwrap();
-            let mut result = content("Learned from a complete journal. 完全な記録からの候補。");
-            result.kind = Kind::Experience;
-            result.evidence = serde_json::from_value(input["evidence"].clone()).unwrap();
+            let all: Vec<usize> = (0..input["evidence"].as_array().unwrap().len()).collect();
+            let result = extraction::ExtractedFact { text: "Learned from a complete journal. 完全な記録からの候補。".into(), kind: extraction::ExtractedKind::Experience, learning: Learning::Fact, occurred: None, entities: vec![], evidence: all };
             let mut pending = result.clone();
             pending.learning = Learning::Procedure;
             pending.text = "Pending procedure from the same journal / 同じ記録に基づく未承認の手順".into();
@@ -2374,6 +2375,7 @@ async fn memory_mutate_after_the_subnode_ended_is_refused(
 			&TEST_FIXTURE,
 			thread,
 			&NewTask {
+				task_model: None,
 				title: "Remember".into(),
 				description: "Remember something".into(),
 				goal: None,

@@ -1,4 +1,7 @@
 use super::*;
+use crate::ports::capabilities::pod_usage::{
+	AllocationPage, AllocationReceipt, PodUsageRepository,
+};
 use crate::ports::capabilities::reconciliation::{
 	OperationReconciliationRepository, OperationReconciliationScope,
 };
@@ -8,6 +11,9 @@ use rstest::{fixture, rstest};
 use std::{collections::VecDeque, sync::Mutex};
 type Row = (Uuid, String, Option<String>);
 struct Trace {
+	runner_configured: bool,
+	allocation_scan_failure: bool,
+	allocation_more_pages: bool,
 	allocation_scans: usize,
 	calls: Vec<String>,
 	after: Vec<Uuid>,
@@ -52,6 +58,9 @@ impl crate::ports::capabilities::processing::ReceiptOutputScope for OutputScope<
 #[fixture]
 fn repository() -> Repository {
 	Repository(Mutex::new(Trace {
+		runner_configured: true,
+		allocation_scan_failure: false,
+		allocation_more_pages: false,
 		allocation_scans: 0,
 		calls: vec![],
 		after: vec![],
@@ -98,6 +107,11 @@ impl OperationReconciliationRepository for Repository {
 }
 #[async_trait]
 impl OperationProcessingRepository for Repository {
+	fn pod_usage(&self) -> Option<&dyn PodUsageRepository> {
+		let usage: &dyn PodUsageRepository = self;
+		self.0.lock().unwrap().runner_configured.then_some(usage)
+	}
+
 	async fn begin_receipt_output(
 		&self,
 		_: &Receipt,
@@ -466,35 +480,93 @@ fn publication_disclosure_preserves_conflict_classification_across_the_domain_bo
 }
 
 #[async_trait]
-impl crate::ports::capabilities::pod_usage::PodUsageRepository for Repository {
-	async fn pending_allocations(
-		&self,
-		_: Option<Uuid>,
-	) -> Result<crate::ports::capabilities::pod_usage::AllocationPage> {
-		self.0.lock().unwrap().allocation_scans += 1;
-		Ok(crate::ports::capabilities::pod_usage::AllocationPage {
+impl PodUsageRepository for Repository {
+	async fn pending_allocations(&self, _: Option<Uuid>) -> Result<AllocationPage> {
+		let mut trace = self.0.lock().unwrap();
+		trace.allocation_scans += 1;
+		if !trace.runner_configured || trace.allocation_scan_failure {
+			return Err(Error::External("Runner unavailable".into()));
+		}
+		// A further page stands for a full page: the scan continues past it
+		// while other allocations (for example quarantined ones) stay incomplete.
+		let more = trace.allocation_more_pages;
+		Ok(AllocationPage {
 			instance: Uuid::nil(),
 			receipts: vec![],
-			next_after: None,
-			pending_evidence: 0,
+			next_after: more.then(|| Uuid::from_u128(trace.allocation_scans as u128)),
+			pending_evidence: u64::from(more),
 		})
 	}
 	async fn deliver_allocation(&self, _: crate::usage::PodTime) -> Result<()> {
 		Err(Error::Forbidden)
 	}
-	async fn acknowledge_allocation(
-		&self,
-		_: &crate::ports::capabilities::pod_usage::AllocationReceipt,
-	) -> Result<()> {
+	async fn acknowledge_allocation(&self, _: &AllocationReceipt) -> Result<()> {
 		Err(Error::Forbidden)
 	}
 }
 
 #[rstest]
+#[case::configured(true, 2)]
+#[case::runnerless(false, 0)]
 #[tokio::test]
-async fn allocations_are_polled_even_when_no_operations_remain(repository: Repository) {
-	sweep(&repository, &mut ReceiptCursor::default())
-		.await
-		.unwrap();
-	assert_eq!(repository.0.lock().unwrap().allocation_scans, 1);
+async fn allocation_polling_depends_on_runner_configuration(
+	repository: Repository,
+	#[case] runner_configured: bool,
+	#[case] expected_scans: usize,
+) {
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.runner_configured = runner_configured;
+		trace.rows.clear();
+	}
+	let mut cursor = ReceiptCursor::default();
+	sweep(&repository, &mut cursor).await.unwrap();
+	sweep(&repository, &mut cursor).await.unwrap();
+	assert_eq!(
+		repository.0.lock().unwrap().allocation_scans,
+		expected_scans
+	);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn unavailable_runner_delays_only_allocation_polling_for_sixty_seconds(
+	repository: Repository,
+) {
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.allocation_scan_failure = true;
+		trace.rows.clear();
+	}
+	let mut cursor = ReceiptCursor::default();
+	sweep(&repository, &mut cursor).await.unwrap();
+	tokio::time::advance(Duration::from_millis(59_999)).await;
+	sweep(&repository, &mut cursor).await.unwrap();
+	{
+		let mut trace = repository.0.lock().unwrap();
+		assert_eq!(trace.allocation_scans, 1);
+		assert_eq!(trace.calls, ["active", "receipts", "active", "receipts"]);
+		trace.allocation_scan_failure = false;
+	}
+
+	tokio::time::advance(Duration::from_millis(1)).await;
+	sweep(&repository, &mut cursor).await.unwrap();
+	assert_eq!(repository.0.lock().unwrap().allocation_scans, 2);
+	sweep(&repository, &mut cursor).await.unwrap();
+	assert_eq!(repository.0.lock().unwrap().allocation_scans, 3);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn pending_evidence_does_not_delay_the_next_page_of_a_scan(repository: Repository) {
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.allocation_more_pages = true;
+		trace.rows.clear();
+	}
+	let mut cursor = ReceiptCursor::default();
+	sweep(&repository, &mut cursor).await.unwrap();
+	sweep(&repository, &mut cursor).await.unwrap();
+	assert_eq!(repository.0.lock().unwrap().allocation_scans, 2);
+	assert!(cursor.allocation_retry_at.is_none());
 }

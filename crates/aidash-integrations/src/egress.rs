@@ -1009,6 +1009,26 @@ pub async fn serve_with_scopes(
 	serve_with_clients(listener, scopes, settings, stopping, client, public).await
 }
 
+/// A test listener whose permitted-origin client trusts the local fixture CA.
+#[cfg(feature = "test-support")]
+pub async fn serve_with_test_client(
+	listener: TcpListener,
+	scopes: Arc<dyn EgressScopes>,
+	stopping: watch::Receiver<bool>,
+	client: reqwest::Client,
+) -> crate::Result<()> {
+	let public = crate::keyless::public_client(IDLE, IDLE)?;
+	serve_with_clients(
+		listener,
+		scopes,
+		GatewaySettings::default(),
+		stopping,
+		client,
+		public,
+	)
+	.await
+}
+
 /// The serving loop, with the upstream clients supplied. Tests give it clients
 /// that reach a local stand-in for the package registries.
 async fn serve_with_clients(
@@ -1082,7 +1102,7 @@ async fn serve_with_clients(
 								// is not counted, allowlisted or resolved as one (#738).
 								let mut response = if is_services_host(&request) {
 									if connect { refuse(StatusCode::BAD_REQUEST, "external_service_requires_http") } else { forward_service(request, client, public, scopes, tunnels, settings, connection_lease).await }
-								} else { proxy::forward(request, scopes, tunnels, &settings, connection_lease).await };
+								} else { proxy::forward(request, scopes, tunnels, &settings, connection_lease, proxy::public_addresses).await };
 								if !connect || response.status() != StatusCode::OK { response.headers_mut().insert(hyper::header::CONNECTION, hyper::header::HeaderValue::from_static("close")); }
 								response
 							} else { refuse(StatusCode::NOT_FOUND, "egress_route_not_found") };
@@ -1107,6 +1127,9 @@ fn target(admission: &Admission, path: &str, query: Option<&str>) -> Result<Url,
 		|| url.password().is_some()
 	{
 		return Err(io_error("invalid_egress_path"));
+	}
+	if let Some(resource) = &admission.definition.oauth_connection {
+		aidash_domain::oauth_connections::validate_destination(resource, url.as_str())?;
 	}
 	url.set_query(query);
 	url.set_fragment(None);
@@ -1245,6 +1268,19 @@ async fn forward_service(
 	let admission_ms = millis(admitting.elapsed());
 	let admission = match admitted {
 		Ok(ExternalAdmission::Admitted(value)) => *value,
+		Ok(ExternalAdmission::Reconnect { resource }) => {
+			let body = serde_json::json!({"error":"connection_required","resource":resource,"hint":aidash_domain::oauth_connections::reconnect(&resource)});
+			return Response::builder()
+				.status(StatusCode::FAILED_DEPENDENCY)
+				.header("content-type", "application/json")
+				.header("cache-control", "no-store")
+				.body(
+					Full::new(Bytes::from(body.to_string()))
+						.map_err(|never| match never {})
+						.boxed_unsync(),
+				)
+				.unwrap();
+		}
 		Ok(ExternalAdmission::Refused(refusal)) => return service_refused(&refusal),
 		Err(aidash_application::Error::Unauthorized) => return proxy::auth_required(),
 		Err(aidash_application::Error::Forbidden) => {

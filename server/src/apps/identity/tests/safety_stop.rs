@@ -31,6 +31,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		.await
 		.unwrap();
 	let new_task = |title: &str| aidash_server::domain::NewTask {
+		task_model: None,
 		title: title.into(),
 		description: "A Run an administrator stops".into(),
 		goal: None,
@@ -48,7 +49,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		(
 			"model",
 			"fixture-model",
-			json!({"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"agent",
@@ -195,6 +196,7 @@ async fn a_safety_stop_controls_three_levels_of_nested_subnodes(
 					&scope,
 					thread.id,
 					&aidash_server::domain::NewTask {
+						task_model: None,
 						title,
 						description: "A member of a nested Subnode".into(),
 						goal: None,

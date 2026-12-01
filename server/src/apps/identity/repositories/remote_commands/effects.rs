@@ -329,18 +329,30 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					let id = value.id;
 					(json!(value), Some(id))
 				}
-				Effect::Delegate { child, agent } => (
-					json!(
-						crate::authorization::execution::delegate_in(
-							self.runtime,
-							self.access,
-							child,
-							agent
-						)
-						.await?
-					),
-					None,
-				),
+				Effect::Delegate {
+					child,
+					agent,
+					task_model,
+				} => {
+					crate::authorization::execution::set_task_model(
+						self.access,
+						child,
+						task_model.as_ref(),
+					)
+					.await?;
+					(
+						json!(
+							crate::authorization::execution::delegate_in(
+								self.runtime,
+								self.access,
+								child,
+								agent
+							)
+							.await?
+						),
+						None,
+					)
+				}
 				Effect::Assign {
 					child,
 					policy,
@@ -658,6 +670,18 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		super::search::thread_search(self.access, &self.runtime.store, thread, input)
 			.await
 			.map_err(Into::into)
+	}
+	async fn memory_deletion_notices(&mut self, grant: Uuid) -> Result<Value> {
+		let result: NativeResult<Value> = async {
+			let mut lease = crate::semantic::service::Lease::Inherited(self.access);
+			let notices = crate::apps::knowledge::repositories::deletion_marks::remote_notices(
+				&mut lease, grant,
+			)
+			.await?;
+			Ok(serde_json::to_value(notices)?)
+		}
+		.await;
+		result.map_err(Into::into)
 	}
 	async fn memory_recall(
 		&mut self,

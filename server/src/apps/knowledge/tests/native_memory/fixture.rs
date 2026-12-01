@@ -255,12 +255,12 @@ async fn setup_endpoint_policy_with_window(
 		(
 			"model",
 			"m",
-			json!({"provider":"openrouter","model_id":"fixture","endpoint":endpoint,"context_window":context_window,"max_output_tokens":8192,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":endpoint,"context_window":context_window,"max_output_tokens":8192,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"embedding",
 			"e",
-			json!({"provider":"openai","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3}),
+			json!({"provider":"openai_compatible","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3}),
 		),
 		(
 			"agent",
@@ -276,8 +276,16 @@ async fn setup_endpoint_policy_with_window(
 			.await
 			.unwrap();
 	}
-	let bundle: aidash_domain::policy::PolicyBundle =
+	let mut bundle: aidash_domain::policy::PolicyBundle =
 		serde_json::from_value(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).unwrap();
+	// Like `tenants::create`, the first policy holds the Tenant Configurator's
+	// subject, so a later `seed_system` leaves the revision alone.
+	aidash_application::registry::system::configurator::install_subject(
+		&mut bundle,
+		&store
+			.deployment
+			.node(aidash_domain::nodes::NodeName::derived("acme")),
+	);
 	// Written through the Authorization service so the revision history and the
 	// decision log's revision reference exist, as for a real Tenant.
 	aidash_server::authorization::Authorization {
@@ -302,7 +310,7 @@ async fn setup_endpoint_policy_with_window(
 			expected_revision: 0,
 			acknowledge_memory_embeddings: false,
 			spec: aidash_server::semantic::IndexSpec {
-				embedding: serde_json::from_value(json!({"provider":"openai","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3})).unwrap(),
+				embedding: serde_json::from_value(json!({"provider":"openai_compatible","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3})).unwrap(),
 				vector: aidash_domain::semantic::VectorConfig { provider: "postgres".into(), endpoint: "local".into(), credential_env: None },
 				enabled: true, auto_context: false, max_sources: 64, max_results: 4,
 				max_result_tokens: 8192, max_input_bytes: 16384, max_image_bytes: 8 * 1024 * 1024, max_images: 256,

@@ -18,6 +18,9 @@ pub struct PodContext {
 	/// The Run credential of ADR 0136. Recomputed for each request and never
 	/// persisted, so a retried request carries the same value.
 	pub credential: Option<EgressCredential>,
+	/// The Run's Agent Browser credential (ADR 0163): the same Run, but every
+	/// host the Deployment and Tenant allow. Only the browser process gets it.
+	pub browser_credential: String,
 }
 impl PodContext {
 	pub fn scratch_space_id(&self) -> &str {

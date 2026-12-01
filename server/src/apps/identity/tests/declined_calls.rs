@@ -41,6 +41,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 			&acme,
 			thread.id,
 			&aidash_server::domain::NewTask {
+				task_model: None,
 				title: "Work".into(),
 				description: "A Run whose owner stops it".into(),
 				goal: None,
@@ -58,7 +59,7 @@ async fn world(fixture: common::ApplicationFixture) -> World {
 		(
 			"model",
 			"fixture-model",
-			json!({"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"agent",
@@ -450,6 +451,7 @@ async fn a_new_child_run_does_not_inherit_the_parent_decision(
 				&scope,
 				w.task.thread_id,
 				&aidash_domain::NewTask {
+					task_model: None,
 					title: "Child".into(),
 					description: "Child task".into(),
 					goal: None,

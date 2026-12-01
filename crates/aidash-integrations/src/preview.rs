@@ -176,6 +176,18 @@ async fn exchange(authority: &dyn Authority, host: &str, query: &str) -> Respons
 	let Some(ticket) = ticket else {
 		return plain(StatusCode::FORBIDDEN, "preview forbidden");
 	};
+	// A Browser Handover screen lands on its noVNC page; any other ticket on
+	// the Preview's root. Only a path of this origin is followed.
+	let landing = query
+		.split('&')
+		.find_map(|pair| {
+			let value = pair.strip_prefix("next=")?;
+			percent_encoding::percent_decode_str(value)
+				.decode_utf8()
+				.ok()
+				.map(|value| value.replace('+', " "))
+		})
+		.filter(|next| aidash_domain::preview::landing_path_is_safe(next));
 	match authority.exchange(host, &ticket).await {
 		Ok(exchange) => {
 			let Ok(cookie) = header::HeaderValue::from_str(&session_cookie(
@@ -186,7 +198,7 @@ async fn exchange(authority: &dyn Authority, host: &str, query: &str) -> Respons
 			};
 			Response::builder()
 				.status(StatusCode::SEE_OTHER)
-				.header(header::LOCATION, "/")
+				.header(header::LOCATION, landing.as_deref().unwrap_or("/"))
 				.header(header::SET_COOKIE, cookie)
 				.header(header::CACHE_CONTROL, "no-store")
 				.header("referrer-policy", "no-referrer")
@@ -542,6 +554,11 @@ async fn respond(
 	};
 	match authority.live(&host, cookie, true).await {
 		Ok(Some(proxy)) => {
+			if let Some(token) = &proxy.screen_token
+				&& !aidash_domain::browser::screen_request_admitted(&path, &query, token)
+			{
+				return plain(StatusCode::FORBIDDEN, "preview forbidden");
+			}
 			if let Err(refusal) = admit(slots, connection, &host) {
 				return refused(refusal);
 			}

@@ -132,7 +132,7 @@ pub struct AgentConfig {
 	pub thread_degrades: bool,
 	pub bindings: Vec<bindings::Binding>,
 	pub remove_default: Vec<String>,
-	pub model: EntityRef,
+	pub model: Option<EntityRef>,
 	pub reference_embedding: Option<EntityRef>,
 	pub instructions: String,
 	/// Omitted uses immediate exposure; see [`AgentConfig::exposure_policy`].

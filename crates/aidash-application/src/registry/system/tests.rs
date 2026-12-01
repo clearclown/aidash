@@ -26,6 +26,7 @@ fn compare_develop_builtin_declarations() {
 		.chain(legacy_goal_entries(&validation, NODE).unwrap())
 		.chain(legacy_file_entries(&validation, NODE).unwrap())
 		.chain(pre_scratch_entries(&validation, NODE).unwrap())
+		.chain(legacy_task_model_entries(&validation, NODE).unwrap())
 		.collect::<Vec<_>>();
 	let mut seen = std::collections::BTreeSet::new();
 	let mut changed = vec![];
@@ -199,9 +200,10 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 			+ JOURNAL_TOOLS.len()
 			+ NODE_TOOLS.len()
 			+ NOTIFY_TOOLS.len()
+			+ aidash_domain::tool::configurator::TOOLS.len()
 			// The Workspace tools the Thread tools replace stay declared (#1008).
 			+ aidash_domain::tool::thread_tools::WORKSPACE_TOOLS.len()
-			+ 2
+			+ 3
 	);
 	let specifications = validation.node_specifications();
 	for entry in &entries {
@@ -278,18 +280,22 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 
 	let declared = declarations(&validation, NODE).unwrap();
 
-	assert_eq!(declared.len(), builtins.len() + 5);
+	assert_eq!(declared.len(), builtins.len() + 7);
 	assert_eq!(declared[..builtins.len()], builtins);
 	assert_eq!(
-		declared[builtins.len()],
+		&declared[builtins.len()..builtins.len() + 2],
+		&configurator::definitions(NODE).unwrap()
+	);
+	assert_eq!(
+		declared[builtins.len() + 2],
 		tenant_default_embedding().unwrap()
 	);
 	assert_eq!(
-		declared[builtins.len() + 1],
+		declared[builtins.len() + 3],
 		aidash_domain::registry::bindings::source_defaults::workspace_observation().unwrap()
 	);
 	assert_eq!(
-		&declared[builtins.len() + 2..],
+		&declared[builtins.len() + 4..],
 		aidash_domain::registry::bindings::memory_defaults::definitions().unwrap()
 	);
 	assert!(
@@ -597,4 +603,147 @@ fn builtin_memory_definitions_pin_agent_roles_and_no_embedding() {
 	assert_eq!(provider.policy.bounds.max_units, 64);
 	assert!(provider.policy.learn_from_runs);
 	assert!(provider.policy.maintain_observations);
+}
+
+#[test]
+fn configurator_instructions_changes_require_both_the_administrator_and_its_agent() {
+	use aidash_domain::{
+		identity::{tenancy, tenant_administration as admin},
+		policy::{Evaluation, Resource},
+	};
+	let mut bundle = tenancy::initial_policy("tenant", true).unwrap();
+	let node = aidash_domain::nodes::NodeAddress::derived("aidash://local", "home");
+	let groups = [tenancy::MEMBERS.to_owned()].into();
+	admin::add_user_subject(&mut bundle, "member", &groups).unwrap();
+	let mut node_settings = bundle.policies[0].clone();
+	node_settings.id = "member-node-settings".into();
+	node_settings.subjects.groups = groups.clone();
+	node_settings.actions = [admin::NODE_UPDATE.to_owned()].into();
+	bundle.policies.push(node_settings);
+	assert!(admin::configurator_administrator(
+		&bundle,
+		tenancy::OWNER,
+		"aidash://local"
+	));
+	assert!(!admin::configurator_administrator(
+		&bundle,
+		"member",
+		"aidash://local"
+	));
+	let ordinary = aidash_domain::qualified_agent(&node, "ordinary", "1.0.0");
+	admin::add_agent_subject(&mut bundle, &ordinary, &node.node, &groups).unwrap();
+	assert!(super::configurator::install_subject(&mut bundle, &node));
+	let configurator = aidash_domain::qualified_agent(
+		&node,
+		super::configurator::ID,
+		super::configurator::VERSION,
+	);
+	for (person, executor, allowed) in [
+		(tenancy::OWNER, &configurator, true),
+		("member", &configurator, false),
+		(tenancy::OWNER, &ordinary, false),
+	] {
+		bundle.evaluation_chain = Some((person.to_owned(), executor.clone()));
+		let decision = bundle.evaluate(&Evaluation {
+			subject: person.into(),
+			action: admin::TENANT_INSTRUCTIONS_UPDATE.into(),
+			resource: Resource {
+				tenant: "tenant".into(),
+				id: admin::COLLECTION.into(),
+				kind: admin::resource_kind(admin::TENANT_INSTRUCTIONS_UPDATE).into(),
+				attributes: serde_json::json!({}),
+			},
+			environment: serde_json::json!({}),
+		});
+		assert_eq!(decision.allowed, allowed, "{person} / {executor}");
+	}
+}
+
+#[test]
+fn configurator_guide_can_be_loaded_as_a_run_skill() {
+	let [guide, agent] = super::configurator::definitions(NODE).unwrap();
+	let attachment = aidash_domain::capabilities::skills::imported(
+		guide.id.clone(),
+		guide.config["instructions"].as_str().unwrap().into(),
+		vec![],
+	)
+	.unwrap();
+	assert_eq!(
+		aidash_domain::capabilities::skills::validate(&attachment)
+			.unwrap()
+			.name,
+		"tenant-configuration-guide"
+	);
+	assert_eq!(agent.config["bindings"][0]["target"]["id"], guide.id);
+	let request = agent.config["bindings"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|binding| binding["alias"] == "setting_request")
+		.unwrap();
+	assert_eq!(request["target"]["id"], "aidash.setting_request");
+	assert_eq!(request["target"]["version"], "1.0.0");
+	assert_eq!(
+		aidash_domain::tool::providers::core_provider("setting_request"),
+		Some("core.human@1")
+	);
+	assert!(agent.config.get("model").is_none());
+	assert!(is_builtin(&agent));
+	assert!(is_builtin(&guide));
+}
+
+#[test]
+fn configurator_sandbox_metadata_is_limited_to_pinned_local_operations() {
+	use super::configurator::{ID, VERSION, sandbox_operation};
+	use aidash_domain::registry::bindings::QualifiedRef;
+	let [_, declaration] = super::configurator::definitions(NODE).unwrap();
+	let agent = QualifiedRef {
+		registry_deployment: NODE.into(),
+		id: ID.into(),
+		version: VERSION.into(),
+	};
+	for name in [
+		"shell",
+		"code_interpreter",
+		"file_save",
+		"file_copy",
+		"file_remove",
+		"file_share",
+		"outbound_get",
+		"apply_patch",
+		"process_list",
+		"process_log",
+		"process_stop",
+	] {
+		let target = QualifiedRef::builtin(NODE, name);
+		assert_eq!(sandbox_operation(&agent, &target), Some(name));
+		let bindings = declaration.config["bindings"].as_array().unwrap();
+		assert!(
+			bindings
+				.iter()
+				.any(|b| b["target"] == serde_json::json!(target))
+		);
+	}
+	for name in ["shell_poll", "shell_cancel", "python_poll", "python_cancel"] {
+		assert_eq!(
+			sandbox_operation(&agent, &QualifiedRef::builtin(NODE, name)),
+			Some(name)
+		);
+	}
+	let shell = QualifiedRef::builtin(NODE, "shell");
+	let ordinary = QualifiedRef {
+		id: "ordinary".into(),
+		..agent.clone()
+	};
+	assert!(sandbox_operation(&ordinary, &shell).is_none());
+	for target in [
+		QualifiedRef::builtin("aidash://elsewhere", "shell"),
+		QualifiedRef::builtin(NODE, "setting_request"),
+		QualifiedRef {
+			version: "2.0.0".into(),
+			..shell
+		},
+	] {
+		assert!(sandbox_operation(&agent, &target).is_none());
+	}
 }

@@ -114,6 +114,11 @@ pub struct DriveJobsRow {
 	pub result: Option<String>,
 	#[field]
 	pub created_at: DateTime<Utc>,
+	/// Failed attempts since the last success; the next try waits for `retry_at`.
+	#[field(default = 0)]
+	pub attempts: i64,
+	#[field(null = true)]
+	pub retry_at: Option<DateTime<Utc>>,
 }
 
 #[model(app_label = "execution", table_name = "drive_job_blobs")]
@@ -161,6 +166,11 @@ pub struct DriveIndexRequestsRow {
 	pub estimated_micros: Option<i64>,
 	#[field(field_type = "text")]
 	pub state: String,
+	/// Failed attempts since the last success; the next try waits for `retry_at`.
+	#[field(default = 0)]
+	pub attempts: i64,
+	#[field(null = true)]
+	pub retry_at: Option<DateTime<Utc>>,
 }
 
 /// Why a Drive file's content is or is not indexed under an embedding model:

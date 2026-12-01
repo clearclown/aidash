@@ -748,7 +748,7 @@ async fn index_configuration_refuses_client_embedding_overrides(
 	let member = crate::endpoint::tenant_subject(&app, "member").await;
 	let thread = thread(&member, "Private embeddings").await;
 	let options = json!({"expected_revision":0,"spec":index_spec});
-	index_spec["embedding"] = json!({"provider":"openai","endpoint":address,"model":"injected","model_version":"1","dimensions":8});
+	index_spec["embedding"] = json!({"provider":"openai_compatible","endpoint":address,"model":"injected","model_version":"1","dimensions":8});
 	let override_request = json!({"expected_revision":0,"spec":index_spec});
 	let path = format!(
 		"/api/threads/{}/semantic/index",

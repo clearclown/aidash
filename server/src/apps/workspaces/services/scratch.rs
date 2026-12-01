@@ -3,7 +3,8 @@ use super::super::repositories::scratch::service_states;
 use super::super::{
 	repositories::scratch::{NativeScratchServices, ScratchAdapter, running_tasks_in_default},
 	serializers::scratch::{
-		ScratchClear, ScratchClearResult, ScratchCreate, ScratchSettingsUpdate, ScratchView,
+		ScratchClear, ScratchClearResult, ScratchCreate, ScratchLimits, ScratchSettingsUpdate,
+		ScratchView,
 	},
 };
 use crate::{
@@ -91,8 +92,12 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 			Operation::Limits(node) => {
 				let person = scope.person().to_owned();
 				scope.require_node_use(&node, &person).await?;
-				let (ceilings, tenant_hosts) = scope.limits(&node).await?;
-				json!({"ceilings": ceilings, "tenant_hosts": tenant_hosts})
+				let (mut ceilings, tenant_hosts) = scope.limits(&node).await?;
+				ceilings.all_hosts_allowed = ceilings.allows_all_hosts(&tenant_hosts);
+				serde_json::to_value(ScratchLimits {
+					ceilings,
+					tenant_hosts,
+				})?
 			}
 			Operation::Read(id) => {
 				let space = app::read(&mut scope, id, now).await?;

@@ -15,7 +15,7 @@ fn embedding_registration_accepts_explicit_text_and_image_inputs() {
 
 #[test]
 fn omitted_inputs_are_text_only_and_text_is_required() {
-	let mut value = json!({"provider":"openai","endpoint":"https://example.com/v1", "model":"fixture", "model_version":"1", "dimensions":2});
+	let mut value = json!({"provider":"openai_compatible","endpoint":"https://example.com/v1", "model":"fixture", "model_version":"1", "dimensions":2});
 	let config: EmbeddingConfig = serde_json::from_value(value.clone()).unwrap();
 	assert_eq!(
 		serde_json::to_value(config).unwrap()["inputs"],

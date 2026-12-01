@@ -410,6 +410,30 @@ pub async fn tus_reference(
 	.await
 }
 
+/// Every row of `GET /api/registry/versions` for `node`, read page by page: the
+/// built-in definitions alone can fill the first page of 100.
+#[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
+pub async fn registry_versions(app: &TestApplication, token: &str, node: &str) -> (u16, Value) {
+	let mut versions = Vec::new();
+	let mut offset = Some(0);
+	while let Some(at) = offset {
+		let (status, page) = request(
+			app,
+			token,
+			"GET",
+			&format!("/api/registry/versions?node={node}&offset={at}"),
+			Value::Null,
+		)
+		.await;
+		if status != 200 {
+			return (status, page);
+		}
+		versions.extend(page["versions"].as_array().unwrap().iter().cloned());
+		offset = page["next_offset"].as_u64();
+	}
+	(200, serde_json::json!({ "versions": versions }))
+}
+
 #[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
 pub async fn get(app: &TestApplication, token: &str, path: &str) -> (u16, Value) {
 	request(app, token, "GET", path, Value::Null).await
@@ -1000,7 +1024,7 @@ async fn bootstrap_with_policy(
 		(
 			"model",
 			"model",
-			json!({"provider":"openrouter","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{endpoint}/v1"),"context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 		),
 		(
 			"tool",

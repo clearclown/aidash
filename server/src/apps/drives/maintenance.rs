@@ -52,11 +52,7 @@ async fn retention(store: &Store) -> Result<()> {
 		})
 		.await?;
 	for Tenant { tenant } in tenants {
-		let scope = TenancyScope::tenant(&tenant)?;
-		let result = store
-			.pool
-			.atomic(&scope, async |tx| retain_tenant(tx, &tenant).await)
-			.await;
+		let result = retain_tenant(store, &tenant).await;
 		if let Err(error) = result
 			&& !matches!(error, Error::TenantDeleted)
 		{
@@ -66,9 +62,32 @@ async fn retention(store: &Store) -> Result<()> {
 	Ok(())
 }
 
-async fn retain_tenant(
+/// Each Drive is retained in its own transaction, so a Tenant's sweep holds one Drive's row lock
+/// at a time instead of every Drive's until the whole Tenant is done.
+async fn retain_tenant(store: &Store, tenant: &str) -> Result<()> {
+	let scope = TenancyScope::tenant(tenant)?;
+	let drives = store
+		.pool
+		.atomic(&scope, async |tx| {
+			db::rows::<db::Drive>(tx, &db::select("drives", tenant)).await
+		})
+		.await?;
+	for drive in drives {
+		store
+			.pool
+			.atomic(&scope, async |tx| retain_drive(tx, tenant, drive.id).await)
+			.await?;
+	}
+	store
+		.pool
+		.atomic(&scope, async |tx| retain_cache(tx, tenant).await)
+		.await
+}
+
+async fn retain_drive(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	tenant: &str,
+	drive: Uuid,
 ) -> Result<()> {
 	use crate::apps::identity::models::AuthorizationBundle;
 	use aidash_domain::{
@@ -83,14 +102,13 @@ async fn retain_tenant(
 		entry_id: Uuid,
 		drive_id: Uuid,
 	}
-	let drives = db::rows::<db::Drive>(tx, &db::select("drives", tenant)).await?;
-	for drive in drives {
+	{
 		let query = db::select("drives", tenant)
-			.and_where(db::col("id").eq(Expr::value(drive.id)))
+			.and_where(db::col("id").eq(Expr::value(drive)))
 			.lock(LockType::Update)
 			.to_owned();
 		let Some(drive) = db::rows::<db::Drive>(tx, &query).await?.pop() else {
-			continue;
+			return Ok(());
 		};
 		let mut query = db::snapshot(&drive, tenant, drive.head)?;
 		query.and_where(db::col("path").like("private/%"));
@@ -240,6 +258,18 @@ async fn retain_tenant(
 			}
 		}
 	}
+	Ok(())
+}
+
+async fn retain_cache(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+) -> Result<()> {
+	#[derive(Deserialize)]
+	struct Upload {
+		id: Uuid,
+	}
+	let now = Utc::now();
 	// Passages belong to the Tenant's digest cache, so Node purge can
 	// remove one Drive without deleting embeddings another Drive still uses.
 	let referenced = Query::select()

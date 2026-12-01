@@ -1283,8 +1283,15 @@ async fn retried_model_calls_record_late_usage_once_under_the_original_owner(
 	assert!(recovered.recovery.lease_recoveries > run.recovery.lease_recoveries);
 	assert_eq!(usage_row(&store, first.attempt).await.0, "unknown");
 
+	let original_digest = call.request_digest.clone();
+	let mut retried_call = call;
+	if lane == UsagePurpose::Summary {
+		// A truncated summary can retry with a smaller body under the same key.
+		retried_call.request_digest = format!("sha256:{}", "1".repeat(64));
+		assert_ne!(retried_call.request_digest, original_digest);
+	}
 	let retry = UsageDispatch {
-		model_call: Some(call),
+		model_call: Some(retried_call),
 		purpose: lane,
 		..dispatch(replacement)
 	};
@@ -1311,11 +1318,11 @@ async fn retried_model_calls_record_late_usage_once_under_the_original_owner(
 			.unwrap();
 	}
 	let call_query = Query::select()
-		.columns(["outcome", "usage"])
+		.columns(["outcome", "usage", "request_digest"])
 		.from("model_calls")
 		.and_where(Expr::col("id").eq(Expr::value(first.attempt)))
 		.to_string(PostgresQueryBuilder);
-	let active: (Option<String>, serde_json::Value) = sqlx::query_as(&call_query)
+	let active: (Option<String>, serde_json::Value, String) = sqlx::query_as(&call_query)
 		.fetch_one(store.pool.fixture_driver())
 		.await
 		.unwrap();
@@ -1324,6 +1331,7 @@ async fn retried_model_calls_record_late_usage_once_under_the_original_owner(
 		(None, &json!(5)),
 		"a late attempt supplies facts without closing the retry"
 	);
+	assert_eq!(active.2, original_digest);
 	assert_eq!(ledger(&store).await, (70_000, 0));
 	let accepted = UsageOutcome::Completed(ReportedUsage {
 		input_tokens: Some(10),
@@ -1348,7 +1356,7 @@ async fn retried_model_calls_record_late_usage_once_under_the_original_owner(
 	.await
 	.unwrap();
 	assert_eq!(attempts, [first.attempt, first.attempt]);
-	let accepted: (String, serde_json::Value) = sqlx::query_as(&call_query)
+	let accepted: (String, serde_json::Value, String) = sqlx::query_as(&call_query)
 		.fetch_one(store.pool.fixture_driver())
 		.await
 		.unwrap();

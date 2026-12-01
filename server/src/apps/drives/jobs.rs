@@ -48,6 +48,8 @@ struct Job {
 	plan: Plan,
 	state: String,
 	result: Option<String>,
+	#[serde(default)]
+	attempts: i64,
 }
 
 #[derive(Deserialize)]
@@ -432,6 +434,9 @@ pub(super) async fn tick(store: &Store) -> Result<()> {
 		.expr(Expr::cust("*"))
 		.from(Alias::new("drive_jobs"))
 		.and_where(db::col("state").eq(Expr::value("pending")))
+		// A job whose copy keeps failing waits out its own backoff instead of
+		// taking a slot from newer jobs on every pass.
+		.and_where(db::due())
 		.order_by(Alias::new("created_at"), Order::Asc)
 		.limit(8)
 		.to_owned();
@@ -441,6 +446,7 @@ pub(super) async fn tick(store: &Store) -> Result<()> {
 	for job in jobs {
 		let id = job.id;
 		let tenant = job.tenant.clone();
+		let attempts = job.attempts;
 		if let Err(error) = process(store, job).await {
 			if matches!(
 				error,
@@ -449,10 +455,23 @@ pub(super) async fn tick(store: &Store) -> Result<()> {
 				mark_failed(store, &tenant, id, &error).await?;
 			} else {
 				tracing::warn!(job = %id, %error, "Drive publication will retry");
+				if let Err(error) = defer(store, &tenant, id, attempts).await {
+					tracing::warn!(job = %id, %error, "Drive publication retry not recorded");
+				}
 			}
 		}
 	}
 	Ok(())
+}
+
+async fn defer(store: &Store, tenant: &str, id: Uuid, attempts: i64) -> Result<()> {
+	let scope = TenancyScope::tenant(tenant)?;
+	store
+		.pool
+		.atomic(&scope, async |tx| {
+			db::defer(tx, "drive_jobs", tenant, id, attempts).await
+		})
+		.await
 }
 
 async fn mark_failed(store: &Store, tenant: &str, id: Uuid, error: &Error) -> Result<()> {

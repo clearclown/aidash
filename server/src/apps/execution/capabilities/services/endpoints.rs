@@ -469,39 +469,27 @@ pub(crate) async fn start_in_thread(
 		return Ok((sessions::load(access, id).await?, None));
 	}
 	check_url_intents(&input.read_pages)?;
-	let resource = access.thread(thread).await?;
-	access.require(&resource, "task.create").await?;
 	let creator = access.identity.subject.clone();
-	let task = f
-		.store
-		.create_task_with_duty_in(
-			&mut access.tx,
-			thread,
-			&NewTask {
-				title: input.title,
-				description: input.description,
-				goal: None,
-				requirements: json!({}),
-				dependencies: vec![],
-				parent_id: None,
-			},
-			&creator,
-			None,
-			duty,
-		)
-		.await?;
-	let delegation = execution::delegate_in(
+	let run = start_root_execution(
 		f,
 		access,
-		task.id,
+		thread,
 		&EntityRef {
 			id: agent,
 			version: input.agent_version,
 		},
+		&NewTask {
+			task_model: input.task_model,
+			title: input.title,
+			description: input.description,
+			goal: None,
+			requirements: json!({}),
+			dependencies: vec![],
+			parent_id: None,
+		},
+		duty,
 	)
 	.await?;
-	let run = run_of_task(access, task.id).await?;
-	let _ = delegation;
 	record_url_intents(&mut *access.tx, &run, None, &input.read_pages, &creator).await?;
 	let area = sessions::for_run(access, &run).await?;
 	sessions::cache(
@@ -511,7 +499,28 @@ pub(crate) async fn start_in_thread(
 		&json!({"area_id":area.id}),
 	)
 	.await?;
-	Ok((area, Some(task.id)))
+	Ok((area, Some(run.task_id)))
+}
+
+/// Admit a new Root Task for a caller holding the live Thread lock and
+/// Thread read authority. Delegation checks Task and target authority.
+pub(crate) async fn start_root_execution(
+	f: &Federation,
+	access: &mut Access,
+	thread: Uuid,
+	agent: &EntityRef,
+	input: &NewTask,
+	duty: Option<DutyTaskStart>,
+) -> Result<Run> {
+	let resource = access.thread(thread).await?;
+	access.require(&resource, "task.create").await?;
+	let creator = access.identity.subject.clone();
+	let task = f
+		.store
+		.create_task_with_duty_in(&mut access.tx, thread, input, &creator, None, duty)
+		.await?;
+	execution::delegate_in(f, access, task.id, agent).await?;
+	run_of_task(access, task.id).await
 }
 
 pub(crate) async fn thread_run(
@@ -1238,6 +1247,59 @@ pub(crate) async fn preview_live_ticket(
 			peer: None,
 		};
 		aidash_application::preview::issue_live(&mut scope, input.live_preview_id).await
+	};
+	access.finish(result.map_err(Into::into)).await
+}
+
+/// Issue a one-time ticket for the Agent Browser's screen of one open Browser
+/// Handover. Only the person at the root of the Run's chain gets one, while the
+/// request is unanswered and before its deadline (ADR 0163).
+pub(crate) async fn handover_ticket(
+	f: Federation,
+	actor: Actor,
+	request: Uuid,
+	origin: String,
+) -> Result<aidash_application::preview::Issued> {
+	use crate::apps::execution::repositories::previews::{Scope, usable_pod_address};
+	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime as _;
+	let preview = f.config.preview.as_ref();
+	let port = preview
+		.map(|preview| preview.handover_port)
+		.unwrap_or(aidash_domain::browser::DEFAULT_HANDOVER_POD_PORT);
+	// First decide who may open the screen, then ask the Runner for the Pod's
+	// current address outside any transaction, then record the screen.
+	let screen = {
+		let mut access = access(&f, actor.clone()).await?;
+		let mut scope = Scope {
+			access: &mut access,
+			store: &f.store,
+			domain: preview.map(|preview| preview.domain.as_str()),
+			public_port: preview.and_then(|preview| preview.public_port),
+			origin: &origin,
+			peer: None,
+		};
+		let result = scope.check_handover(request).await;
+		access.finish(result).await?
+	};
+	let runner = crate::bootstrap::operation_runner(&f.store)?;
+	let address = runner
+		.browser_address(&screen.scratch_space_id, &screen.run_id)
+		.await
+		.map_err(|_| Error::Conflict("BROWSER_UNAVAILABLE".into()))?;
+	let pod_host = usable_pod_address(&address)
+		.ok_or_else(|| Error::Conflict("BROWSER_UNAVAILABLE".into()))?
+		.to_string();
+	let mut access = access(&f, actor).await?;
+	let result = {
+		let mut scope = Scope {
+			access: &mut access,
+			store: &f.store,
+			domain: preview.map(|preview| preview.domain.as_str()),
+			public_port: preview.and_then(|preview| preview.public_port),
+			origin: &origin,
+			peer: None,
+		};
+		aidash_application::preview::issue_handover(&mut scope, request, port, &pod_host).await
 	};
 	access.finish(result.map_err(Into::into)).await
 }

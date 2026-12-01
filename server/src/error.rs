@@ -39,12 +39,16 @@ impl CredentialReason {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+	#[error(transparent)]
+	TaskModel(#[from] aidash_domain::TaskModelRefusal),
 	#[error("{}", .0.code())]
 	Connection(aidash_domain::agent_plugin::ConnectionCause),
 	#[error("{0}")]
 	Framework(FrameworkError),
 	#[error("{0}")]
 	Invalid(String),
+	#[error(transparent)]
+	ScratchSettings(Box<aidash_domain::scratch::ScratchSettingsRefusal>),
 	#[error("PROJECTION_RETIRED: {0}")]
 	ProjectionRetired(String),
 	#[error("{0}")]
@@ -208,6 +212,15 @@ impl Error {
 		.find(|code| self.has_database_code(code));
 		let run_message_pending = self.has_database_code("A3301");
 		let (status, message) = match &self {
+			Self::Invalid(s)
+				if matches!(
+					s.as_str(),
+					"tenant_configurator_administrator_required"
+						| "tenant_configurator_remote_grant_forbidden"
+				) =>
+			{
+				(StatusCode::FORBIDDEN, s.clone())
+			}
 			Self::Invalid(s) => (StatusCode::BAD_REQUEST, s.clone()),
 			Self::McpListing(failure) => {
 				let status = match failure {
@@ -217,6 +230,7 @@ impl Error {
 				};
 				(status, self.to_string())
 			}
+			Self::ScratchSettings(refusal) => (StatusCode::BAD_REQUEST, refusal.to_string()),
 			Self::ProjectionRetired(_) => (StatusCode::CONFLICT, self.to_string()),
 			Self::Conflict(s) => {
 				tracing::debug!(reason = s, "request conflicts with current state");
@@ -226,6 +240,7 @@ impl Error {
 				(StatusCode::CONFLICT, self.to_string())
 			}
 			Self::NotFound(s) => (StatusCode::NOT_FOUND, s.clone()),
+			Self::TaskModel(_) => (StatusCode::UNPROCESSABLE_ENTITY, self.to_string()),
 			Self::Unprocessable(s) => (StatusCode::UNPROCESSABLE_ENTITY, s.clone()),
 			Self::Unauthorized | Self::CredentialUnauthorized(_) => {
 				(StatusCode::UNAUTHORIZED, "unauthorized".into())
@@ -379,7 +394,29 @@ impl Error {
 			Self::McpSessionMemoryShort(_) => {
 				json!({"error": message, "code": aidash_application::ports::tools::McpSessionMemoryShort::CODE})
 			}
+			Self::ScratchSettings(refusal) => {
+				use crate::apps::workspaces::serializers::scratch::ScratchSettingsError;
+				json!(ScratchSettingsError::new(&message, refusal))
+			}
+			Self::Invalid(s)
+				if matches!(
+					s.as_str(),
+					"tenant_configurator_administrator_required"
+						| "tenant_configurator_remote_grant_forbidden"
+				) =>
+			{
+				json!({"error":s,"code":s})
+			}
+			Self::TaskModel(reason) => {
+				let mut value = json!(reason);
+				value["error"] = json!(message);
+				value
+			}
 			Self::ProjectionRetired(_) => json!({"error": message, "code": "projection_retired"}),
+			Self::StaleInference => json!({
+				"error": message,
+				"code": crate::database::visibility::VISIBILITY_CHANGED_CODE,
+			}),
 			Self::NodeUnreachable { node, after_effect } => {
 				json!({"error": message, "code": "node_unreachable", "node": node, "after_effect": after_effect})
 			}
@@ -586,6 +623,7 @@ impl From<aidash_domain::Error> for Error {
 	fn from(error: aidash_domain::Error) -> Self {
 		match error {
 			aidash_domain::Error::Invalid(message) => Self::Invalid(message),
+			aidash_domain::Error::ScratchSettings(refusal) => Self::ScratchSettings(refusal),
 			aidash_domain::Error::Conflict(message) => Self::Conflict(message),
 			error @ aidash_domain::Error::UnsupportedState(_) => Self::Conflict(error.to_string()),
 		}
@@ -610,6 +648,7 @@ impl From<aidash_application::Error> for Error {
 				outcome,
 			},
 			ApplicationError::NotFound(message) => Self::NotFound(message),
+			ApplicationError::TaskModel(reason) => Self::TaskModel(reason),
 			ApplicationError::Unprocessable(message) => Self::Unprocessable(message),
 			ApplicationError::FederationDisabled => Self::FederationDisabled,
 			ApplicationError::Refused(code) => Self::Refused(code),
@@ -728,6 +767,9 @@ impl From<Error> for aidash_application::Error {
 		match error {
 			Error::Connection(cause) => Self::Connection(cause),
 			Error::Invalid(message) => Self::Invalid(message),
+			Error::ScratchSettings(refusal) => {
+				aidash_domain::Error::ScratchSettings(refusal).into()
+			}
 			Error::Conflict(message) => Self::Conflict(message),
 			Error::QueueLimit => Self::QueueLimit,
 			Error::ApprovalDecided {
@@ -738,6 +780,7 @@ impl From<Error> for aidash_application::Error {
 				outcome,
 			},
 			Error::NotFound(message) => Self::NotFound(message),
+			Error::TaskModel(reason) => Self::TaskModel(reason),
 			Error::Unprocessable(message) => Self::Unprocessable(message),
 			Error::FederationDisabled => Self::FederationDisabled,
 			Error::Forbidden => Self::Forbidden,

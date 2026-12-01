@@ -72,6 +72,7 @@ async fn bound_run(store: &Store, bank: &Bank, provider: &str, read: Option<Uuid
 			&TEST_FIXTURE,
 			bank.thread,
 			&aidash_domain::NewTask {
+				task_model: None,
 				title: "Reader".into(),
 				description: "Read one Unit".into(),
 				goal: None,

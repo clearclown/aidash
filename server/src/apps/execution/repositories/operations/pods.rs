@@ -89,14 +89,20 @@ fn context(
 		.ok_or_else(|| NativeError::Conflict("RUNTIME_UNAVAILABLE: no isolated runner".into()))?
 		.image;
 	let settings = pod_settings(space, tenant, policy, image)?;
-	let credential =
-		ScratchAuthority::new(store.clone(), policy.clone()).credential(tenant, space.id, run)?;
+	let authority = ScratchAuthority::new(store.clone(), policy.clone());
+	let credential = authority.credential(tenant, space.id, run)?;
+	// Only the Agent Browser needs it; without one, browser tools refuse and every other Pod
+	// use goes on (ADR 0163).
+	let browser_credential = authority
+		.browser_credential(tenant, space.id, run)
+		.unwrap_or_default();
 	let runtime: Arc<dyn ExecutionPodRuntime> =
 		Arc::new(crate::bootstrap::operation_runner(store)?);
 	Ok(PodContext {
 		runtime,
 		settings,
 		credential: Some(EgressCredential(credential)),
+		browser_credential,
 	})
 }
 

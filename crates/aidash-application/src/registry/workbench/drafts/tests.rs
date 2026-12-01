@@ -145,7 +145,7 @@ impl DefinitionLookup for Scope {
 		}
 		if id == "model" {
 			return Ok(serde_json::from_value(
-				json!({"id":id,"version":version,"kind":"model","name":{"en":"Fixture model"},"description":{"en":"Publication model"},"config":{"provider":"openrouter","model_id":"model","endpoint":"https://openrouter.ai/api/v1","context_window":32768,"max_output_tokens":1024,"modalities":["text"],"cost":{}}}),
+				json!({"id":id,"version":version,"kind":"model","name":{"en":"Fixture model"},"description":{"en":"Publication model"},"config":{"provider":"openai_compatible","model_id":"model","endpoint":"https://openrouter.ai/api/v1","context_window":32768,"max_output_tokens":1024,"modalities":["text"],"cost":{}}}),
 			)?);
 		}
 		let mut entry: Entry = serde_json::from_value(self.draft.entry.clone())?;
@@ -1003,7 +1003,7 @@ async fn publication_embeds_all_reference_images_before_writes(
 		json!([{"name":"chart.png","media_type":"image/png","data_base64":"iVBORw0KGgo="}]);
 	let mut repository = Repository::new(draft.clone());
 	repository.fail_image_embedding = fail;
-	repository.definitions.push(serde_json::from_value(json!({"id":"embed","version":"1.0.0","kind":"embedding","name":{"en":"Embedding"},"description":{"en":"Fixture"},"config":{"provider":"openai","endpoint":"https://example.com","model":"fixture","model_version":"1","dimensions":2,"inputs":["text","image"]}})).unwrap());
+	repository.definitions.push(serde_json::from_value(json!({"id":"embed","version":"1.0.0","kind":"embedding","name":{"en":"Embedding"},"description":{"en":"Fixture"},"config":{"provider":"openai_compatible","endpoint":"https://example.com","model":"fixture","model_version":"1","dimensions":2,"inputs":["text","image"]}})).unwrap());
 	let result = publication::register(
 		&repository,
 		&validation(),
@@ -1132,7 +1132,7 @@ async fn repeat_registration_preserves_original_test_evidence(mut draft: Draft, 
 	draft.documents =
 		json!([{"name":"chart.png","media_type":"image/png","data_base64":"iVBORw0KGgo="}]);
 	let mut repository = Repository::new(draft.clone());
-	repository.definitions.push(serde_json::from_value(json!({"id":"embed","version":"1.0.0","kind":"embedding","name":{"en":"Embedding"},"description":{"en":"Fixture"},"config":{"provider":"openai","endpoint":"https://example.com","model":"fixture","model_version":"1","dimensions":2,"inputs":["text","image"]}})).unwrap());
+	repository.definitions.push(serde_json::from_value(json!({"id":"embed","version":"1.0.0","kind":"embedding","name":{"en":"Embedding"},"description":{"en":"Fixture"},"config":{"provider":"openai_compatible","endpoint":"https://example.com","model":"fixture","model_version":"1","dimensions":2,"inputs":["text","image"]}})).unwrap());
 	let mut preview = repository.begin().await.unwrap();
 	let saved =
 		super::super::validate_content(&mut preview, &validation(), &draft, repository.node_id())

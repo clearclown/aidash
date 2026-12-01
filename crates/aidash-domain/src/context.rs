@@ -816,6 +816,9 @@ pub fn bound_snapshot(pinned: &mut Value, budget: usize) -> Result<()> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ContextEvent {
+	MemoryDeletionNotice {
+		notice: crate::memory::DeletionNotice,
+	},
 	/// Bounded cross-Run memory recalled from the Task at Run start.
 	MemoryRecall {
 		sources: Vec<crate::memory::Evidence>,

@@ -14,7 +14,7 @@ fn model() -> Entry {
 	serde_json::from_value(json!({
 		"id":"test-model", "version":"1.0.0", "kind":"model",
 		"name":{"en":"Test model"}, "description":{"en":"Fixture"},
-		"config":{"provider":"openrouter", "model_id":"vendor/model",
+		"config":{"provider":"openai_compatible", "model_id":"vendor/model",
 			"endpoint":"http://localhost:9999/v1",
 			"context_window":4096, "max_output_tokens":1024, "modalities":["text"], "cost":{}}
 	}))
@@ -197,6 +197,133 @@ async fn update_run_state(
 	.map(|_| ())
 }
 
+/// #1242: `wire_api` (ADR 0103), `reasoning_passback` (#942) and
+/// `provider_max_output_tokens` are ModelConfig fields, so PostgreSQL must
+/// admit them with values the domain accepts and refuse any other value.
+#[rstest::rstest]
+#[tokio::test]
+async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_limit(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	// Arrange
+	let (f, _url, _schema) = fixture.parts();
+	let pool = f.store.pool.fixture_driver();
+	let good = serde_json::to_value(model()).unwrap();
+	let accepted = [
+		("wire_api", json!("responses")),
+		("wire_api", json!("chat")),
+		("reasoning_passback", json!(false)),
+		("reasoning_passback", json!(true)),
+		("provider_max_output_tokens", json!(1)),
+		("provider_max_output_tokens", json!(4_294_967_295_u64)),
+		("provider_max_output_tokens", Value::Null),
+	];
+	let refused = [
+		("wire_api", json!("completions"), "registry_model_wire_api"),
+		("wire_api", json!(true), "registry_model_wire_api"),
+		(
+			"reasoning_passback",
+			json!("false"),
+			"registry_model_reasoning_passback",
+		),
+		(
+			"reasoning_passback",
+			json!(0),
+			"registry_model_reasoning_passback",
+		),
+		(
+			"provider_max_output_tokens",
+			json!(0),
+			"registry_model_provider_max_output_tokens",
+		),
+		(
+			"provider_max_output_tokens",
+			json!(-1),
+			"registry_model_provider_max_output_tokens",
+		),
+		(
+			"provider_max_output_tokens",
+			json!(4096.5),
+			"registry_model_provider_max_output_tokens",
+		),
+		(
+			"provider_max_output_tokens",
+			json!(4_294_967_296_u64),
+			"registry_model_provider_max_output_tokens",
+		),
+		(
+			"provider_max_output_tokens",
+			json!("4096"),
+			"registry_model_provider_max_output_tokens",
+		),
+	];
+
+	// Act / Assert: each admitted value is stored under its own version.
+	for (index, (field, value)) in accepted.into_iter().enumerate() {
+		let mut entry = good.clone();
+		entry["version"] = json!(format!("1.1.{index}"));
+		entry["config"][field] = value.clone();
+		insert_entry(pool, &entry)
+			.await
+			.unwrap_or_else(|error| panic!("{field} = {value} must be admitted: {error}"));
+	}
+	for (index, (field, value, constraint)) in refused.into_iter().enumerate() {
+		let mut entry = good.clone();
+		entry["version"] = json!(format!("1.2.{index}"));
+		entry["config"][field] = value;
+		check_rejected(insert_entry(pool, &entry).await, constraint);
+	}
+	// All three together, as an OpenRouter Responses model declares them.
+	let mut combined = good.clone();
+	combined["version"] = json!("1.3.0");
+	combined["config"]["wire_api"] = json!("responses");
+	combined["config"]["reasoning_passback"] = json!(false);
+	combined["config"]["provider_max_output_tokens"] = json!(128_000);
+	insert_entry(pool, &combined).await.unwrap();
+}
+
+/// #1242: reversing registry 0096 as the migration owner, whom row-level
+/// security binds, must see every Tenant's models. A stored `wire_api` refuses
+/// the rollback with SQLSTATE 55000 and its hint, not a raw CheckViolation.
+#[rstest::rstest]
+#[tokio::test]
+async fn reversing_model_config_keys_refuses_stored_wire_api_as_the_owner(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	// Arrange: a Tenant's model declares wire_api.
+	let (f, _url, _schema) = fixture.parts();
+	let pool = f.store.pool.fixture_driver();
+	let mut entry = serde_json::to_value(model()).unwrap();
+	entry["config"]["wire_api"] = json!("responses");
+	insert_entry(pool, &entry).await.unwrap();
+	let owner = sqlx::PgPool::connect(fixture.owner_url()).await.unwrap();
+	let mut tx = owner.begin().await.unwrap();
+
+	// Act: the reverse SQL runs in one transaction, as the atomic migration does.
+	let error = sqlx::raw_sql(include_str!(
+		"../../../../migrations/registry/sql/backward/0096_model_config_keys.sql"
+	))
+	.execute(&mut *tx)
+	.await
+	.unwrap_err();
+	tx.rollback().await.unwrap();
+	owner.close().await;
+
+	// Assert: the guard counted the row and refused before any DDL ran.
+	let error = error.as_database_error().expect("a database error");
+	assert_eq!(error.code().as_deref(), Some("55000"), "{error}");
+	assert!(
+		error
+			.message()
+			.starts_with("registry 0096_model_config_keys cannot be reversed: 1 Definitions"),
+		"{error}"
+	);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn registry_constraints_reject_invalid_models_without_application_validation(
@@ -354,6 +481,7 @@ async fn thread_task_and_run_constraints_preserve_local_and_remote_boundaries(
 		.await
 		.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
 		goal: None,
@@ -560,6 +688,7 @@ async fn nonblank_constraints_match_rust_unicode_whitespace(
 			&ACME,
 			thread.id,
 			&NewTask {
+				task_model: None,
 				title: "Task".into(),
 				description: "Work".into(),
 				goal: None,
@@ -839,13 +968,23 @@ async fn model_and_agent_configs_reject_unusable_shapes(
 	agent["id"] = json!("agent");
 	agent["kind"] = json!("agent");
 	agent["config"] = json!({"bindings":[],"remove_default":[],"instructions":"Work"});
-	check_rejected(
-		insert_entry(f.store.pool.fixture_driver(), &agent).await,
-		"registry_agent_config",
-	);
 	insert_entry(f.store.pool.fixture_driver(), &good)
 		.await
 		.unwrap();
+	// An Agent may omit its model, or name none, and use the Task Model (#1154).
+	for (id, model) in [
+		("modelless-agent", None),
+		("null-model-agent", Some(Value::Null)),
+	] {
+		let mut modelless = agent.clone();
+		modelless["id"] = json!(id);
+		if let Some(model) = model {
+			modelless["config"]["model"] = model;
+		}
+		insert_entry(f.store.pool.fixture_driver(), &modelless)
+			.await
+			.unwrap();
+	}
 	let mut other_kind = serde_json::to_value(model()).unwrap();
 	other_kind["id"] = json!("not-a-model");
 	other_kind["kind"] = json!("tool");
@@ -861,7 +1000,6 @@ async fn model_and_agent_configs_reject_unusable_shapes(
 		.await
 		.unwrap();
 	for invalid in [
-		Value::Null,
 		json!([]),
 		json!({}),
 		json!({"id":"m"}),
@@ -1151,6 +1289,7 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 			&ACME,
 			thread.id,
 			&NewTask {
+				task_model: None,
 				title: "Task".into(),
 				description: "Work".into(),
 				goal: None,
@@ -1287,6 +1426,7 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 			&ACME,
 			thread.id,
 			&NewTask {
+				task_model: None,
 				title: "Other request task".into(),
 				description: "Work".into(),
 				goal: None,
@@ -1395,6 +1535,7 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 			&ACME,
 			thread.id,
 			&NewTask {
+				task_model: None,
 				title: "Second task".into(),
 				description: "Work".into(),
 				goal: None,
@@ -1438,6 +1579,7 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 			&ACME,
 			thread.id,
 			&NewTask {
+				task_model: None,
 				title: "Third task".into(),
 				description: "Work".into(),
 				goal: None,
@@ -1528,7 +1670,7 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 }
 
 fn index_spec() -> Value {
-	json!({"embedding":{"provider":"openai","endpoint":"http://localhost:9999/v1","model":"embedding","model_version":"1","dimensions":3},
+	json!({"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9999/v1","model":"embedding","model_version":"1","dimensions":3},
         "vector":{"provider":"postgres","endpoint":"local"},
         "enabled":true,"auto_context":false,"max_sources":64,"max_results":10,"max_result_tokens":4096,"max_input_bytes":8192})
 }
@@ -1948,6 +2090,7 @@ async fn concurrent_dependency_changes_cannot_race_target_deletion(
 	common::tenant_scope(&f.store, "acme").await;
 	let thread = f.store.create_thread(&ACME, "alice", "Main").await.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
 		goal: None,
@@ -2028,6 +2171,7 @@ async fn task_parent_cycle_guard_rejects_direct_cycles(
 	common::tenant_scope(&f.store, "acme").await;
 	let thread = f.store.create_thread(&ACME, "alice", "Main").await.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
 		goal: None,
@@ -2079,6 +2223,7 @@ async fn task_dependency_cycles_include_parent_edges(
 	common::tenant_scope(&f.store, "acme").await;
 	let thread = f.store.create_thread(&ACME, "alice", "Main").await.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
 		goal: None,
@@ -2153,6 +2298,7 @@ async fn task_cycle_checks_deduplicate_diamond_reachability(
 	common::tenant_scope(&f.store, "acme").await;
 	let thread = f.store.create_thread(&ACME, "alice", "Main").await.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
 		goal: None,
@@ -2211,6 +2357,7 @@ async fn concurrent_parent_cycle_checks_are_serialized(
 	common::tenant_scope(&f.store, "acme").await;
 	let thread = f.store.create_thread(&ACME, "alice", "Main").await.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
 		goal: None,
@@ -2326,6 +2473,7 @@ async fn task_dependencies_enforce_existence_ownership_and_reverse_changes(
 		.await
 		.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
 		goal: None,

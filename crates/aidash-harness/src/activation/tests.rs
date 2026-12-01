@@ -110,10 +110,16 @@ impl ActivationRepository for Repository {
 	async fn reconcile(&self) -> Result<u64> {
 		Ok(0)
 	}
-	async fn publish_batch(&self, _: Uuid) -> Result<Vec<Obligation>> {
+	async fn publish_batch(&self, _: Uuid, _: Option<StreamPosition>) -> Result<Vec<Obligation>> {
 		Err(unexpected())
 	}
-	async fn published(&self, _: &Obligation, _: Uuid) -> Result<()> {
+	async fn published(
+		&self,
+		_: &Obligation,
+		_: Uuid,
+		_: u64,
+		_: Option<chrono::DateTime<chrono::Utc>>,
+	) -> Result<()> {
 		Err(unexpected())
 	}
 	async fn quarantine(&self, _: &[u8], _: QuarantineReason, _: Option<u64>) -> Result<()> {
@@ -138,6 +144,7 @@ fn driver(repository: &Repository) -> Arc<Runtime> {
 		Settings {
 			recovery: Duration::from_millis(200),
 			fallback: Duration::from_millis(100),
+			status: Duration::from_secs(30),
 			test_pause_file: None,
 			test_after_ack_pause_file: None,
 		},
@@ -193,7 +200,10 @@ impl ActivationTransport for Transport {
 	fn connected(&self) -> bool {
 		true
 	}
-	async fn publish(&self, _: &Envelope, _: i64) -> Result<bool> {
+	async fn publish(&self, _: &Envelope, _: i64) -> Result<Publish> {
+		Err(unexpected())
+	}
+	async fn status(&self) -> Result<StreamStatus> {
 		Err(unexpected())
 	}
 	async fn fetch(&self) -> Result<Option<Box<dyn ActivationDelivery>>> {

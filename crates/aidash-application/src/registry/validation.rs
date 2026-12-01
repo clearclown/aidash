@@ -357,11 +357,15 @@ impl DefinitionValidation {
 					serde_json::from_value(e.config.clone())
 						.map_err(|error| Error::Invalid(error.to_string()))?
 				};
-				// A plan model names `chatgpt`; every other model is an OpenRouter route.
+				// A plan model names `chatgpt`, a Provider Credential model
+				// `openrouter` and a Keyless endpoint `openai_compatible` (#1169).
+				m.validate_provider_grant()?;
 				let provider = if m.uses_plan_connection() {
 					"chatgpt"
-				} else {
+				} else if m.provider_credential.is_some() {
 					"openrouter"
+				} else {
+					aidash_domain::model::OPENAI_COMPATIBLE
 				};
 				if m.provider != provider
 					|| m.model_id.trim().is_empty()
@@ -374,7 +378,7 @@ impl DefinitionValidation {
 					|| !m.modalities.iter().any(|m| m == "text")
 				{
 					return Err(Error::Invalid(
-					"model requires openrouter (or chatgpt with plan_connection), model_id, text modality, context_window >= 2048 and a valid max_output_tokens value"
+					"model requires openrouter with provider_credential, chatgpt with plan_connection or openai_compatible for a Keyless endpoint, model_id, text modality, context_window >= 2048 and a valid max_output_tokens value"
 						.into(),
 				));
 				}
@@ -471,6 +475,7 @@ impl DefinitionValidation {
 		if config.provider_credential.is_some() {
 			aidash_domain::provider_credentials::validate_model_id(&config.model)?;
 		}
+		config.validate_provider_grant()?;
 		self.provider_source(
 			&config.endpoint,
 			&config.provider,
@@ -511,6 +516,19 @@ impl DefinitionValidation {
 			} => {
 				validate_endpoint(endpoint)?;
 				self.validate_tool_endpoint(endpoint)?;
+				if let ToolConfig::Http {
+					oauth_connection: Some(resource),
+					secret_owner,
+					..
+				} = &cfg
+				{
+					aidash_domain::oauth_connections::validate_destination(resource, endpoint)?;
+					if secret.is_some() || !secret_owner.is_any() {
+						return Err(Error::Invalid(
+							"Choose either an OAuth Connection or a Tenant Secret.".into(),
+						));
+					}
+				}
 				if let Some(name) = secret {
 					if !self.tenant_secrets_enabled {
 						return Err(Error::Invalid(
@@ -588,14 +606,15 @@ impl DefinitionValidation {
 	) -> Result<usize> {
 		snapshot.validate()?;
 		let config = AgentConfig::from_snapshot(snapshot)?;
+		let reference = config.required_model()?;
 		let model = snapshot
 			.definitions
 			.iter()
 			.find(|d| {
 				d.identity.registry_deployment == snapshot.agent.registry_deployment
-					&& d.identity.local() == config.model
+					&& d.identity.local() == *reference
 			})
-			.ok_or_else(|| Error::NotFound(config.model.id.clone()))?;
+			.ok_or_else(|| Error::NotFound(reference.id.clone()))?;
 		let model = ModelConfig::from_stored(model.definition.config.clone())?;
 		let contract = aidash_domain::registry::execution_contract(
 			config.projection_version,

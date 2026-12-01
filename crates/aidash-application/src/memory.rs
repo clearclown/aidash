@@ -4,6 +4,22 @@ use aidash_domain::{memory::*, registry::EntityRef};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+/// The units one retain request stored, and how many extracted facts the host
+/// dropped because it could not admit them.
+#[derive(Debug, Clone)]
+pub struct Retained {
+	pub units: Vec<Unit>,
+	pub dropped: usize,
+}
+
+/// The candidates one Run learning step proposed, and how many extracted facts
+/// the host dropped because it could not admit them.
+#[derive(Debug, Clone)]
+pub struct Learned {
+	pub candidates: Vec<Candidate>,
+	pub dropped: usize,
+}
+
 struct Budget(Allowance);
 impl Budget {
 	fn new(bounds: &Bounds) -> Self {
@@ -47,12 +63,16 @@ pub fn start_recall_content(units: &[Unit]) -> serde_json::Value {
 	let facts: Vec<_> = units
 		.iter()
 		.map(|unit| {
-			serde_json::json!({
+			let mut fact = serde_json::json!({
 				"id": unit.id,
 				"revision": unit.revision,
 				"text": unit.content.text,
 				"evidence": unit.content.evidence,
-			})
+			});
+			if !unit.deletion_marks.is_empty() {
+				fact["deletion_marks"] = serde_json::json!(unit.deletion_marks);
+			}
+			fact
 		})
 		.collect();
 	serde_json::json!({"status": "ready", "facts": facts})
@@ -107,13 +127,15 @@ impl Engine<'_> {
 		scope.mutate(mutation, &self.policy.bounds).await
 	}
 
+	/// Ask the model for facts and keep those the host can admit. A fact that
+	/// cannot be admitted is dropped and logged on its own (#1163).
 	async fn extract(
 		&self,
 		text: &str,
 		evidence: &[Evidence],
 		mode: extraction::Mode,
 		budget: &mut Budget,
-	) -> Result<extraction::Extraction> {
+	) -> Result<extraction::Admitted> {
 		if text.trim().is_empty()
 			|| text.len() > self.policy.bounds.max_input_bytes
 			|| evidence.is_empty()
@@ -133,27 +155,16 @@ impl Engine<'_> {
 			)
 			.await?;
 		budget.charge(output.usage)?;
-		if output.output.facts.len() > self.policy.bounds.max_candidates {
-			return Err(Error::Invalid("extractor exceeded candidate limit".into()));
+		let admitted = output.output.admit(evidence, &self.policy.bounds)?;
+		for dropped in &admitted.dropped {
+			tracing::warn!(
+				?mode,
+				fact = dropped.index,
+				reason = %dropped.reason,
+				"memory extraction dropped a fact it could not admit"
+			);
 		}
-		for content in &output.output.facts {
-			content.validate(&self.policy.bounds)?;
-			if content.kind.derived()
-				|| content.verification != Verification::Unverified
-				|| content.evidence.is_empty()
-				|| content.evidence.iter().any(|e| !evidence.contains(e))
-				|| content.links.iter().any(|link| {
-					!evidence.iter().any(|proof| {
-						matches!(proof,
-					Evidence::Unit { id, revision, .. } if *id == link.target && *revision == link.revision)
-					})
-				}) {
-				return Err(Error::Invalid(
-					"extractor invented evidence or verification".into(),
-				));
-			}
-		}
-		Ok(output.output)
+		Ok(admitted)
 	}
 
 	/// Caller explicitly requested admission. Run learning uses `learn` and remains a candidate.
@@ -164,7 +175,7 @@ impl Engine<'_> {
 		operation_id: Uuid,
 		text: &str,
 		evidence: &[Evidence],
-	) -> Result<Vec<Unit>> {
+	) -> Result<Retained> {
 		self.validate()?;
 		scope.authorize(bank, self.provider, "memory.write").await?;
 		scope.current(bank, evidence).await?;
@@ -176,12 +187,16 @@ impl Engine<'_> {
 				&mut Budget::new(&self.policy.bounds),
 			)
 			.await?;
+		let dropped = extracted.dropped.len();
 		let ids: Vec<_> = (0..extracted.facts.len())
 			.map(|index| operation_unit(operation_id, index))
 			.collect();
 		let content = extracted.resolve(&ids, &self.policy.bounds)?;
 		if content.is_empty() {
-			return Ok(vec![]);
+			return Ok(Retained {
+				units: vec![],
+				dropped,
+			});
 		}
 		let mutation = Mutation {
 			operation_id,
@@ -197,7 +212,10 @@ impl Engine<'_> {
 				.collect(),
 		};
 		// The adapter locks and rechecks all evidence after model I/O.
-		self.mutate(scope, &mutation).await
+		Ok(Retained {
+			units: self.mutate(scope, &mutation).await?,
+			dropped,
+		})
 	}
 
 	pub async fn learn(
@@ -207,7 +225,7 @@ impl Engine<'_> {
 		run: &Evidence,
 		text: &str,
 		evidence: &[Evidence],
-	) -> Result<Vec<Candidate>> {
+	) -> Result<Learned> {
 		self.validate()?;
 		if !self.policy.learn_from_runs {
 			return Err(Error::Forbidden);
@@ -254,9 +272,12 @@ impl Engine<'_> {
 				"Run extraction cannot bind causal links to unadmitted batch identities".into(),
 			));
 		}
-		scope
-			.propose(bank, run, &extracted.facts, &self.policy.bounds)
-			.await
+		Ok(Learned {
+			candidates: scope
+				.propose(bank, run, &extracted.facts, &self.policy.bounds)
+				.await?,
+			dropped: extracted.dropped.len(),
+		})
 	}
 
 	/// Reconcile semantic neighbors against complete mandatory support. Model
@@ -671,7 +692,7 @@ impl Engine<'_> {
 		} else {
 			BTreeMap::new()
 		};
-		let fused = recall::fuse_with_prior(
+		let mut fused = recall::fuse_with_prior(
 			&recall::Rankings {
 				semantic,
 				keyword,
@@ -679,13 +700,15 @@ impl Engine<'_> {
 				temporal,
 			},
 			&allowed,
-			limit,
+			allowed.len(),
 			self.policy.decay.as_ref(),
 			&retention,
 		)?;
 		let by_id: BTreeMap<_, _> = units.into_iter().map(|unit| (unit.id, unit)).collect();
+		fused.sort_by_key(|hit| !by_id[&hit.id].deletion_marks.is_empty());
 		let candidates: Vec<_> = fused
 			.iter()
+			.take(limit)
 			.map(|ranked| by_id[&ranked.id].clone())
 			.collect();
 		if candidates.is_empty() {
@@ -733,7 +756,7 @@ impl Engine<'_> {
 				self.policy.decay.as_ref().map(|_| &retention),
 			)
 		});
-		let scores = match self.policy.diversity_lambda_millionths {
+		let mut scores = match self.policy.diversity_lambda_millionths {
 			Some(lambda) if scores.len() > 1 => {
 				self.diversify(
 					scope,
@@ -747,6 +770,7 @@ impl Engine<'_> {
 			}
 			_ => scores,
 		};
+		scores.sort_by_key(|(id, _)| !by_id[id].deletion_marks.is_empty());
 		let mut selected = Vec::new();
 		if matches!(mode, RecallMode::TaskStart { .. }) {
 			for (id, _) in scores {
