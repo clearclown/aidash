@@ -619,14 +619,22 @@ async fn bank_with_thread_embedding(
 	(bank, provider, id, actor)
 }
 
+#[derive(Clone, Copy)]
+enum SearchFailure {
+	PendingProjection,
+	EmbeddingUnavailable,
+	MissingVector,
+}
+
 #[rstest]
-#[case::pending_projection(false)]
-#[case::failed_embedding(true)]
+#[case::pending_projection(SearchFailure::PendingProjection)]
+#[case::failed_embedding(SearchFailure::EmbeddingUnavailable)]
+#[case::missing_vector(SearchFailure::MissingVector)]
 #[tokio::test]
 async fn builtin_memory_uses_thread_index_embedding_in_reflection_replay(
 	#[future] database: DatabaseFixture,
 	bounds: Bounds,
-	#[case] fail_embedding: bool,
+	#[case] failure: SearchFailure,
 	#[future(awt)]
 	#[from(builtin_semantic_provider)]
 	fixture: BuiltinSemanticProvider,
@@ -635,8 +643,9 @@ async fn builtin_memory_uses_thread_index_embedding_in_reflection_replay(
 	let database = database.await;
 	let (store, registry, thread) = setup_endpoint(&database, bounds, &endpoint).await;
 	let mut config = person_config(builtin_config());
-	// A failed dispatched embedding still counts toward the durable budget.
-	config["policy"]["bounds"]["max_model_calls"] = json!(4 + usize::from(fail_embedding));
+	let index_ready = !matches!(failure, SearchFailure::PendingProjection);
+	// An embedding dispatched before fallback still counts toward the durable budget.
+	config["policy"]["bounds"]["max_model_calls"] = json!(4 + usize::from(index_ready));
 	config["policy"]["bounds"]["max_model_tokens"] = json!(65536);
 	// A replay waits as Pending until the last attempt's call deadline passes,
 	// so backdate the attempts by more than the policy's own deadline.
@@ -650,20 +659,52 @@ async fn builtin_memory_uses_thread_index_embedding_in_reflection_replay(
 		.state
 		.replay_reflection
 		.store(true, Ordering::SeqCst);
-	if fail_embedding {
+	if index_ready {
 		aidash_server::semantic::worker::sweep(&store)
 			.await
 			.unwrap();
 		assert_eq!(projection_state(&store, id).await.as_deref(), Some("READY"));
+	}
+	if matches!(failure, SearchFailure::EmbeddingUnavailable) {
 		fixture.state.fail_embeddings.store(true, Ordering::SeqCst);
 	}
+	let vector = index_change(&endpoint, 1, true, false).spec.vector;
+	let transport = aidash_server::bootstrap::semantic_transport(&store);
+	let missing_point = if matches!(failure, SearchFailure::MissingVector) {
+		// Keep the projection READY while removing its point from the vector backend.
+		let (point, collection, payload): (Uuid, String, serde_json::Value) =
+			aidash_server::database::native::query_as(
+				&Query::select()
+					.columns(["id", "collection", "payload"].map(Alias::new))
+					.from(Alias::new("semantic_vectors"))
+					.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.columns(&["id", "collection", "payload"])
+			.fetch_one(store.pool.in_scope(&TEST_FIXTURE))
+			.await
+			.unwrap();
+		transport
+			.delete_point(&vector, &collection, point)
+			.await
+			.unwrap();
+		Some((point, collection, payload))
+	} else {
+		None
+	};
 	let mut operation = memory::Operation {
 		operation_id: Uuid::now_v7(),
 		provider,
 		bank,
 		action: memory::Action::Reflect {
 			query: RecallQuery {
-				text: "plants".into(),
+				// A recovered vector search adds a fact that keyword search cannot find.
+				text: if missing_point.is_some() {
+					"irrigation"
+				} else {
+					"plants"
+				}
+				.into(),
 				time: None,
 				kinds: vec![],
 				max_tokens: 8192,
@@ -676,7 +717,7 @@ async fn builtin_memory_uses_thread_index_embedding_in_reflection_replay(
 			.is_err()
 	);
 	assert_eq!(fixture.state.reflection_calls.load(Ordering::SeqCst), 1);
-	if fail_embedding {
+	if index_ready {
 		assert_eq!(fixture.state.embedding_calls.load(Ordering::SeqCst), 2);
 		fixture.state.fail_embeddings.store(false, Ordering::SeqCst);
 	} else {
@@ -685,6 +726,12 @@ async fn builtin_memory_uses_thread_index_embedding_in_reflection_replay(
 			.await
 			.unwrap();
 		assert_eq!(projection_state(&store, id).await.as_deref(), Some("READY"));
+	}
+	if let Some((point, collection, payload)) = missing_point {
+		transport
+			.upsert(&vector, &collection, point, &[0.0, 1.0, 0.0], payload)
+			.await
+			.unwrap();
 	}
 	let calls_before_retry = fixture.state.embedding_calls.load(Ordering::SeqCst);
 	sqlx::query("UPDATE memory_model_attempts SET created_at = now() - make_interval(secs => $2) WHERE operation_id = $1")

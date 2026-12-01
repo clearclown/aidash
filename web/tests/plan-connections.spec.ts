@@ -509,7 +509,7 @@ test("a Plan Run explains its source and links to personal usage management", as
     dialog.getByRole("link", { name: "Manage usage", exact: true }),
   ).toHaveAttribute("href", "https://chatgpt.com/settings/usage");
   await expect(dialog).toContainText(
-    "Failures and usage limits stop the Run without falling back to other credentials.",
+    "When the usage limit is reached, the Run waits and retries hourly with the same Plan Connection.",
   );
   expect(errors).toEqual([]);
 });
