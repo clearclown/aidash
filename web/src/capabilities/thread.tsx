@@ -988,7 +988,8 @@ export function ThreadCapabilities({
   const target = availableAgents.find(
     (e) => `${e.id}@${e.version}` === effectiveAgent,
   );
-  const taskModel = useTaskModel(data, area ? undefined : target);
+  // A follow-up keeps the Area's Task Model unless the person picks another.
+  const taskModel = useTaskModel(data, target, undefined, undefined, !!area);
   const registryNode = registryDeployment(data);
   const canRead = bindsPageReading(target, data.registry, registryNode);
   // Steering reaches the active Run, which reads pages only through the
@@ -1124,11 +1125,14 @@ export function ThreadCapabilities({
                   target?.id === area.agent_id ? target.version : undefined;
                 if (!version)
                   throw new Error("Select an available Agent version");
-                await enqueueRun(`/working-areas/${area.id}/queue`, {
-                  agent_version: version,
-                  title: prompt.slice(0, 80),
-                  description: prompt,
-                });
+                await taskModel.run((fields) =>
+                  enqueueRun(`/working-areas/${area.id}/queue`, {
+                    ...fields,
+                    agent_version: version,
+                    title: prompt.slice(0, 80),
+                    description: prompt,
+                  }),
+                );
               } else if (target)
                 await taskModel.run((fields) =>
                   enqueueRun(

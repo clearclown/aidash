@@ -8,14 +8,13 @@ use crate::apps::execution::serializers::management::InferenceStreamQuery;
 use crate::apps::execution::serializers::management::{
 	ControlInput, DeclineCallInput, SuspendedRuns, SuspendedRunsResume,
 };
-use crate::apps::execution::serializers::runs::RunDetails;
+use crate::apps::execution::serializers::runs::{RunDetails, RunDetailsQuery};
 use crate::apps::execution::serializers::state::{
 	StateQuery, StateResponse, ThreadPage, ThreadPageQuery,
 };
 use crate::apps::federation::remote::serializers::actions::SentResponse;
 use crate::apps::workspaces::serializers::entities::Task;
 use crate::apps::workspaces::serializers::management::MessageInput;
-use crate::apps::workspaces::serializers::tasks::PageQuery;
 use crate::{Result, config::openapi::Contracts};
 use reinhardt::rest::openapi::OpenApiSchema;
 use serde_json::Value;
@@ -104,7 +103,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
-	contracts.query::<_, PageQuery>(document, views::management::run_get)?;
+	contracts.query::<_, RunDetailsQuery>(document, views::management::run_get)?;
 	contracts.path(document, views::management::run_get, &["Uuid"])?;
 	contracts
 		.response::<_, crate::apps::identity::services::execution::management::RunManagement>(

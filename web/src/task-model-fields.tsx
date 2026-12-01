@@ -105,6 +105,9 @@ export function useTaskModel(
   agent: State["registry"][number] | undefined,
   requestedNode?: string,
   initial?: TaskModel,
+  // An optional choice: leaving it empty lets the server keep the model the
+  // Working Area already runs (a queued follow-up).
+  optional = false,
 ) {
   const { locale, t, local } = useI18n();
   const { selected } = useNodes();
@@ -150,14 +153,15 @@ export function useTaskModel(
     choice: ModelChoice;
     ref?: EntityRef;
   }>(undefined);
-  const required = needsTaskModel(agent);
+  const picker = needsTaskModel(agent);
+  const required = picker && !optional;
   const run = async <T,>(
     action: (fields: TaskModelFields) => Promise<T>,
   ): Promise<T> => {
     const context = active.current;
     if (required && !choice) throw new Error(t("modelChoose"));
     const fields: TaskModelFields = {};
-    if (required && choice) {
+    if (picker && choice) {
       if (
         !registration.current ||
         registration.current.key !== choice.registrationKey
@@ -184,7 +188,7 @@ export function useTaskModel(
         );
       try {
         const result = await action(fields);
-        if (required) {
+        if (picker) {
           setPicked({ identity });
           resetPicker((n) => n + 1);
         }
@@ -222,7 +226,7 @@ export function useTaskModel(
       );
     }
   };
-  const fields = required && (
+  const fields = picker && (
     <TaskModelPicker
       key={identity + generation}
       tenant={tenant}

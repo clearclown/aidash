@@ -79,7 +79,7 @@ pub fn route(name: &str) -> Option<Route> {
 		"tenant_secret_set" => (
 			"PUT",
 			"/api/tenants/{tenant}/secrets/{name}",
-			"Change the hosts for an existing Tenant Secret. Use setting_request for its value.",
+			"Refused for the Configurator: a Tenant Secret's hosts and value change only when the person answers a setting_request secret form.",
 		),
 		"stint_start" => (
 			"POST",

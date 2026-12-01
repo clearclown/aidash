@@ -18,18 +18,25 @@ struct Api<'a> {
 
 impl Api<'_> {
 	async fn call(&self, method: &str, path: &str, body: Value) -> Result<Value> {
+		let secrets = path
+			.split('?')
+			.next()
+			.unwrap_or("")
+			.split('/')
+			.any(|p| p == "secrets");
+		// A Tenant Secret's hosts decide where its value is sent. A prompt-injected
+		// Configurator must not redirect one, so the person changes them (ADR 0151).
+		if secrets && method != "GET" && body.get("hosts").is_some() {
+			return Err(Error::Invalid(
+				"The Tenant Configurator cannot change a Tenant Secret's hosts. Ask the person with setting_request using a secret form that names the Secret and its hosts.".into(),
+			));
+		}
 		if !permits(self.caller.tenant(), method, path)
 			|| body
 				.get("tenant")
 				.and_then(Value::as_str)
 				.is_some_and(|t| t != self.caller.tenant())
-			|| path
-				.split('?')
-				.next()
-				.unwrap_or("")
-				.split('/')
-				.any(|p| p == "secrets")
-				&& body.get("value").is_some()
+			|| secrets && body.get("value").is_some()
 		{
 			return Err(Error::Forbidden);
 		}

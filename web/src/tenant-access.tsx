@@ -45,7 +45,7 @@ export function TenantAccess({
     <>
       {configure &&
         !overview.isError &&
-        overview.data?.policy_revision != null && (
+        overview.data?.can_start_configurator === true && (
           <Button onClick={configure}>
             {locale === "ja-JP"
               ? "エージェントに設定を頼む"

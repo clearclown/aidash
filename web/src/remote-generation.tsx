@@ -18,7 +18,7 @@ import {
   nativeMemoryRequest,
 } from "./remote-native-memory";
 
-type Prepared = RemoteGenerationPrepared & { task_model_required?: boolean };
+type Prepared = RemoteGenerationPrepared;
 
 function reference(value: string): EntityRef {
   const at = value.lastIndexOf("@");
@@ -52,9 +52,7 @@ export function RemoteGenerationAssignForm({
     task,
     prepared?.node_id,
     prepared?.agent,
-    prepared?.prepared && !terminalPrepared
-      ? (prepared.task_model_required ?? "inspect")
-      : false,
+    prepared?.prepared && !terminalPrepared ? "inspect" : false,
   );
   const prepare = async (input: RemoteGenerationInput) => {
     setDraft(input);

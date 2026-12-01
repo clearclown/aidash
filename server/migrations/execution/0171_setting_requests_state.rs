@@ -2,8 +2,8 @@
 // Keep the ORM domain in sync with the additional human-request kind.
 use reinhardt::db::migrations::prelude::*;
 pub(super) fn migration() -> Migration {
-	Migration::new("0170_setting_requests_state", "execution")
-		.add_dependency("execution", "0169_setting_requests")
+	Migration::new("0171_setting_requests_state", "execution")
+		.add_dependency("execution", "0170_setting_requests")
 		.atomic(true)
 		.state_only(true)
 		.add_operation(Operation::DropConstraintDefinition {
