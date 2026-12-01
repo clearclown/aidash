@@ -105,6 +105,7 @@ fn unit(id: u128) -> Unit {
 		updated_at: Utc::now(),
 		deleted: false,
 		stale: false,
+		deletion_marks: vec![],
 	}
 }
 #[test]

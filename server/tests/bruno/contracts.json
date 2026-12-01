@@ -5222,10 +5222,37 @@
               "revision": {
                 "format": "int64",
                 "type": "integer"
+              },
+              "warnings": {
+                "items": {
+                  "$ref": "#/components/schemas/PolicyWarning"
+                },
+                "type": "array"
               }
             },
-            "required": ["revision", "bundle", "pending_transactions"],
+            "required": [
+              "revision",
+              "bundle",
+              "pending_transactions",
+              "warnings"
+            ],
             "type": "object"
+          },
+          "PolicyWarning": {
+            "properties": {
+              "code": {
+                "$ref": "#/components/schemas/PolicyWarningCode"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": ["code", "message"],
+            "type": "object"
+          },
+          "PolicyWarningCode": {
+            "enum": ["no_administrator_group"],
+            "type": "string"
           },
           "ResourceSelector": {
             "additionalProperties": false,
@@ -5657,10 +5684,37 @@
               "revision": {
                 "format": "int64",
                 "type": "integer"
+              },
+              "warnings": {
+                "items": {
+                  "$ref": "#/components/schemas/PolicyWarning"
+                },
+                "type": "array"
               }
             },
-            "required": ["revision", "bundle", "pending_transactions"],
+            "required": [
+              "revision",
+              "bundle",
+              "pending_transactions",
+              "warnings"
+            ],
             "type": "object"
+          },
+          "PolicyWarning": {
+            "properties": {
+              "code": {
+                "$ref": "#/components/schemas/PolicyWarningCode"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": ["code", "message"],
+            "type": "object"
+          },
+          "PolicyWarningCode": {
+            "enum": ["no_administrator_group"],
+            "type": "string"
           },
           "ResourceSelector": {
             "additionalProperties": false,
@@ -66519,6 +66573,123 @@
       }
     },
     "source": "server/src/apps/identity/views/data_protection.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "DELETE",
+    "name": "mcp-clients-revoke",
+    "path": "/api/mcp-clients/{id}",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-authorization-server-metadata",
+    "path": "/.well-known/oauth-authorization-server",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-protected-resource-metadata-root",
+    "path": "/.well-known/oauth-protected-resource",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-protected-resource-metadata",
+    "path": "/.well-known/oauth-protected-resource/mcp",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-clients-list",
+    "path": "/api/mcp-clients",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-entrance-stream",
+    "path": "/mcp",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-authorize",
+    "path": "/oauth/authorize",
+    "query_parameters": [
+      "client_id",
+      "code_challenge",
+      "code_challenge_method",
+      "redirect_uri",
+      "resource",
+      "response_type",
+      "scope",
+      "state"
+    ],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-consent-page",
+    "path": "/oauth/consent",
+    "query_parameters": ["request"],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "mcp-entrance",
+    "path": "/mcp",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "mcp-consent",
+    "path": "/oauth/consent",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "mcp-revoke",
+    "path": "/oauth/revoke",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "mcp-token",
+    "path": "/oauth/token",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
     "uuid_parameters": []
   }
 ]

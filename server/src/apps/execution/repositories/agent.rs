@@ -258,6 +258,17 @@ impl ExecutionStore for RunStore {
 		.await?;
 		Ok(())
 	}
+	async fn checkpoint_memory_notices(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		*run = Store::save_run(
+			&self.store,
+			&self.scope,
+			run,
+			token,
+			"execution.memory_notice",
+		)
+		.await?;
+		Ok(())
+	}
 	async fn checkpoint_mcp(&self, run: &mut Run, token: Uuid) -> Result<()> {
 		*run = Store::save_run(
 			&self.store,
@@ -449,7 +460,7 @@ impl ExecutionStore for RunStore {
 				use crate::apps::execution::models::{
 					Invocation as InvocationRecord, Run as RunRecord,
 				};
-				if !RunRecord::hold_worker(tx, run.id, token).await? {
+				if !RunRecord::hold_worker_lease(tx, run.id, token).await? {
 					return Err(crate::Error::Conflict(
 						"worker lease lost while recalling sampling".into(),
 					));
@@ -1393,6 +1404,46 @@ impl ExecutionEnvironment for Environment<'_> {
 			lease.finish(result).await
 		};
 		result.map_err(Into::into)
+	}
+	async fn memory_deletion_notices(
+		&self,
+		run: &Run,
+	) -> Result<Vec<aidash_domain::memory::DeletionNotice>> {
+		if let Some(authority) = self
+			.authority
+			.as_ref()
+			.and_then(|authority| authority.guard.local_authority())
+		{
+			return authority
+				.memory_deletion_notices(&self.federation.store, run)
+				.await
+				.map_err(Into::into);
+		}
+		if !run.is_local(self.federation.store.deployment.as_str()) {
+			let notices = self
+				.native_home()
+				.command(
+					"memory_deletion_notices",
+					serde_json::json!({"run_id": run.id}),
+				)
+				.await?;
+			let mut lease = crate::semantic::service::Lease::within(
+				&self.federation.store,
+				&self.run_store.scope,
+			)
+			.await?;
+			let result = crate::apps::knowledge::repositories::deletion_marks::undelivered(
+				&mut lease, run.id, notices,
+			)
+			.await;
+			return lease.finish(result).await.map_err(Into::into);
+		}
+		let mut lease =
+			crate::semantic::service::Lease::within(&self.federation.store, &self.run_store.scope)
+				.await?;
+		let result =
+			crate::apps::knowledge::repositories::deletion_marks::notices(&mut lease, run.id).await;
+		lease.finish(result).await.map_err(Into::into)
 	}
 	fn context_source_plan(&self, run: &Run) -> Result<Vec<PlannedContextSource>> {
 		self.native_context_source_plan(run)

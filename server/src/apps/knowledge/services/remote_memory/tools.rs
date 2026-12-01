@@ -97,7 +97,7 @@ pub(crate) async fn recall(
 		)
 		.await;
 	}
-	let mut selected: Vec<Unit> = Vec::new();
+	let mut candidates = Vec::new();
 	let mut context = NativeContext { banks: vec![] };
 	for declared in binding.read_banks() {
 		let own = declared.bank == *binding.write_bank();
@@ -126,31 +126,41 @@ pub(crate) async fn recall(
 			Err(Error::Forbidden | Error::Conflict(_)) if !own => continue,
 			Err(error) => return Err(error),
 		};
-		let mut kept = Vec::new();
-		if let memory::Outcome::Recall(Recall::Ready { units }) = outcome {
-			for unit in units {
-				if selected.len() >= MAX_UNITS {
-					break;
-				}
-				let mut candidate = selected.clone();
-				candidate.push(unit.clone());
-				if serde_json::to_vec(&memory::Outcome::Recall(Recall::Ready { units: candidate }))?
-					.len() <= query.max_tokens
-				{
-					selected.push(unit.clone());
-					kept.push(unit);
-				}
-			}
+		let recall = match outcome {
+			memory::Outcome::Recall(recall) => recall,
+			_ => Recall::Empty,
+		};
+		if let Recall::Ready { units } = &recall {
+			candidates.extend(units.iter().cloned());
 		}
 		context.banks.push(NativeRecall {
 			bank: declared.bank.clone(),
 			provider: declared.provider.entry.clone(),
-			recall: if kept.is_empty() {
-				Recall::Empty
-			} else {
-				Recall::Ready { units: kept }
-			},
+			recall,
 		});
+	}
+	candidates.sort_by_key(|unit| !unit.deletion_marks.is_empty());
+	let mut selected = Vec::new();
+	for unit in candidates {
+		if selected.len() >= MAX_UNITS {
+			break;
+		}
+		selected.push(unit);
+		if serde_json::to_vec(&memory::Outcome::Recall(Recall::Ready {
+			units: selected.clone(),
+		}))?
+		.len() > query.max_tokens
+		{
+			selected.pop();
+		}
+	}
+	for item in &mut context.banks {
+		if let Recall::Ready { units } = &mut item.recall {
+			units.retain(|unit| selected.iter().any(|selected| selected.id == unit.id));
+			if units.is_empty() {
+				item.recall = Recall::Empty;
+			}
+		}
 	}
 	if !selected.is_empty() {
 		let capacity = remote_memory_reads::capacity(lease, &binding).await?;
@@ -220,5 +230,5 @@ pub(crate) async fn mutate(
 		}
 	}
 	memory::validate_direct_mutation(lease, &mutation, &policy).await?;
-	repository::mutate(lease, &mutation, &policy.bounds).await
+	repository::mutate_by_agent(lease, &mutation, &policy.bounds).await
 }

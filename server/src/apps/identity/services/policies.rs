@@ -46,7 +46,7 @@ use crate::apps::identity::serializers::policies::{
 	CatalogApprovalRequestView, CatalogImpactQuery, CatalogInput, CatalogMailPreference,
 	CatalogPendingCount, CatalogRequestDecline, CatalogRequestInput, CatalogRequestNextAction,
 	CatalogRequestPage, CatalogRequestReview, CatalogReviewQuery, CatalogReviewResult,
-	CredentialInput, CredentialPage, CredentialRevocation, PolicyReplacement,
+	CredentialInput, CredentialPage, CredentialRevocation, PolicyReplacement, PolicyWarning,
 };
 use aidash_application::authorization::catalog::review::{
 	ApprovalReview, ApprovalReviewSubmission, ReviewItem,
@@ -2383,6 +2383,7 @@ impl PolicyAdministration {
 		if deleted {
 			return Err(crate::Error::TenantDeleted);
 		}
+		let warnings = PolicyWarning::for_bundle(&input.bundle);
 		let snapshot = if matches!(actor, Actor::DeploymentAdministrator) {
 			// A browser session records which Deployment Administrator replaced it.
 			let revision_actor = match &origin {
@@ -2428,6 +2429,7 @@ impl PolicyAdministration {
 			PolicyReplacement {
 				snapshot,
 				pending_transactions,
+				warnings,
 			},
 		))
 	}

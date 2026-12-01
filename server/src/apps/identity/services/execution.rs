@@ -2258,6 +2258,29 @@ impl WorkerAuthority {
 		restore_outer(&mut outer, store, run, result).await
 	}
 
+	pub async fn memory_deletion_notices(
+		&self,
+		store: &Store,
+		run: &Run,
+	) -> Result<Vec<aidash_domain::memory::DeletionNotice>> {
+		let mut outer = self.access.write().await;
+		if outer.tx.is_active() {
+			outer.suspend().await?;
+		}
+		let result = async {
+			let Some(access) = access_for_run(store, &run.metadata(), true).await? else {
+				return Ok(Vec::new());
+			};
+			let mut lease = crate::semantic::service::Lease::Scoped(Box::new(access));
+			let result =
+				crate::apps::knowledge::repositories::deletion_marks::notices(&mut lease, run.id)
+					.await;
+			lease.finish(result).await
+		}
+		.await;
+		restore_outer(&mut outer, store, run, result).await
+	}
+
 	pub async fn memory_start_recall(
 		&self,
 		store: &Store,
@@ -3717,6 +3740,7 @@ pub async fn details_page(
 	)
 	.await?;
 	Ok(RunDetails {
+		memory_notice_received: details.memory_notice_received.then_some(true),
 		provider_tool_activity: details.provider_tool_activity,
 		egress_requests: details.egress_requests,
 		egress_waits: details.egress_waits,

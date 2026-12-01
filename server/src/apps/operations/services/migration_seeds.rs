@@ -169,7 +169,7 @@ fn assets() -> [(&'static str, String); 42] {
 			crate::apps::execution::services::area_queue_sleep_backfill::forward(),
 		),
 		(
-			"identity/sql/forward/0116_model_approval_scope.sql",
+			"identity/sql/forward/0119_model_approval_scope.sql",
 			crate::apps::identity::services::model_approval_backfill::forward(),
 		),
 		(

@@ -119,7 +119,7 @@ pub(crate) fn forward() -> String {
 		.from_subquery(
 			Query::select()
 				.columns(fields.map(Alias::new))
-				.expr(Expr::value("migration:identity/0116_model_approval_scope"))
+				.expr(Expr::value("migration:identity/0119_model_approval_scope"))
 				.from(Alias::new("widened"))
 				.to_owned(),
 		)

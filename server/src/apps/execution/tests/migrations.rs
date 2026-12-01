@@ -208,13 +208,16 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0113_budget_notice_delivery"),
 	("identity", "0114_policy_revision_backfill"),
 	("identity", "0115_suspension_resume_refusal"),
-	("identity", "0116_model_approval_scope"),
-	("identity", "0117_oauth_client_provider"),
+	("identity", "0118_mcp_client_sign_in"),
+	("identity", "0119_model_approval_scope"),
+	("identity", "0120_oauth_client_provider"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
 	("knowledge", "0060_engine_job_error_detail"),
 	("knowledge", "0061_keyless_openai_compatible"),
 	("knowledge", "0062_thread_index_fallback"),
+	("knowledge", "0063_deletion_marks"),
+	("knowledge", "0064_memory_read_source_lifetime"),
 	("federation", "0030_threads"),
 	("federation", "0031_transaction_parts"),
 	("federation", "0032_transaction_parts_state"),
@@ -305,13 +308,16 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0113_budget_notice_delivery"),
 	("identity", "0114_policy_revision_backfill"),
 	("identity", "0115_suspension_resume_refusal"),
-	("identity", "0116_model_approval_scope"),
-	("identity", "0117_oauth_client_provider"),
+	("identity", "0118_mcp_client_sign_in"),
+	("identity", "0119_model_approval_scope"),
+	("identity", "0120_oauth_client_provider"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
 	("knowledge", "0060_engine_job_error_detail"),
 	("knowledge", "0061_keyless_openai_compatible"),
 	("knowledge", "0062_thread_index_fallback"),
+	("knowledge", "0063_deletion_marks"),
+	("knowledge", "0064_memory_read_source_lifetime"),
 	("federation", "0030_threads"),
 	("federation", "0031_transaction_parts"),
 	("federation", "0032_transaction_parts_state"),
@@ -429,7 +435,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("federation"), ["0032_transaction_parts_state"]);
 	assert_eq!(head("registry"), ["0087_configurator_scratch_tool"]);
 	assert_eq!(head("execution"), ["0172_artifact_file_retention"]);
-	assert_eq!(head("knowledge"), ["0062_thread_index_fallback"]);
+	assert_eq!(head("knowledge"), ["0064_memory_read_source_lifetime"]);
 	assert_eq!(head("workspaces"), ["0068_task_models"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
@@ -834,13 +840,16 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("identity", "0113_budget_notice_delivery"),
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
-			("identity", "0116_model_approval_scope"),
-			("identity", "0117_oauth_client_provider"),
+			("identity", "0118_mcp_client_sign_in"),
+			("identity", "0119_model_approval_scope"),
+			("identity", "0120_oauth_client_provider"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
 			("knowledge", "0061_keyless_openai_compatible"),
 			("knowledge", "0062_thread_index_fallback"),
+			("knowledge", "0063_deletion_marks"),
+			("knowledge", "0064_memory_read_source_lifetime"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -1608,8 +1617,9 @@ async fn budget_notice_delivery_preserves_sent_windows_on_upgrade_and_rollback(
 			("identity", name),
 			backfill,
 			("identity", "0115_suspension_resume_refusal"),
-			("identity", "0116_model_approval_scope"),
-			("identity", "0117_oauth_client_provider"),
+			("identity", "0118_mcp_client_sign_in"),
+			("identity", "0119_model_approval_scope"),
+			("identity", "0120_oauth_client_provider"),
 		])
 		.await;
 	fixture.tenant_root("notice-upgrade").await;
@@ -2627,13 +2637,16 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("identity", "0113_budget_notice_delivery"),
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
-			("identity", "0116_model_approval_scope"),
-			("identity", "0117_oauth_client_provider"),
+			("identity", "0118_mcp_client_sign_in"),
+			("identity", "0119_model_approval_scope"),
+			("identity", "0120_oauth_client_provider"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
 			("knowledge", "0061_keyless_openai_compatible"),
 			("knowledge", "0062_thread_index_fallback"),
+			("knowledge", "0063_deletion_marks"),
+			("knowledge", "0064_memory_read_source_lifetime"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -5319,13 +5332,16 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0113_budget_notice_delivery"),
 	("identity", "0114_policy_revision_backfill"),
 	("identity", "0115_suspension_resume_refusal"),
-	("identity", "0116_model_approval_scope"),
-	("identity", "0117_oauth_client_provider"),
+	("identity", "0118_mcp_client_sign_in"),
+	("identity", "0119_model_approval_scope"),
+	("identity", "0120_oauth_client_provider"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
 	("knowledge", "0060_engine_job_error_detail"),
 	("knowledge", "0061_keyless_openai_compatible"),
 	("knowledge", "0062_thread_index_fallback"),
+	("knowledge", "0063_deletion_marks"),
+	("knowledge", "0064_memory_read_source_lifetime"),
 	("federation", "0030_threads"),
 	("federation", "0031_transaction_parts"),
 	("federation", "0032_transaction_parts_state"),
@@ -5936,13 +5952,16 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("identity", "0113_budget_notice_delivery"),
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
-			("identity", "0116_model_approval_scope"),
-			("identity", "0117_oauth_client_provider"),
+			("identity", "0118_mcp_client_sign_in"),
+			("identity", "0119_model_approval_scope"),
+			("identity", "0120_oauth_client_provider"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
 			("knowledge", "0061_keyless_openai_compatible"),
 			("knowledge", "0062_thread_index_fallback"),
+			("knowledge", "0063_deletion_marks"),
+			("knowledge", "0064_memory_read_source_lifetime"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -6060,13 +6079,16 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("identity", "0113_budget_notice_delivery"),
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
-			("identity", "0116_model_approval_scope"),
-			("identity", "0117_oauth_client_provider"),
+			("identity", "0118_mcp_client_sign_in"),
+			("identity", "0119_model_approval_scope"),
+			("identity", "0120_oauth_client_provider"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
 			("knowledge", "0061_keyless_openai_compatible"),
 			("knowledge", "0062_thread_index_fallback"),
+			("knowledge", "0063_deletion_marks"),
+			("knowledge", "0064_memory_read_source_lifetime"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -6192,13 +6214,16 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("identity", "0113_budget_notice_delivery"),
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
-			("identity", "0116_model_approval_scope"),
-			("identity", "0117_oauth_client_provider"),
+			("identity", "0118_mcp_client_sign_in"),
+			("identity", "0119_model_approval_scope"),
+			("identity", "0120_oauth_client_provider"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
 			("knowledge", "0061_keyless_openai_compatible"),
 			("knowledge", "0062_thread_index_fallback"),
+			("knowledge", "0063_deletion_marks"),
+			("knowledge", "0064_memory_read_source_lifetime"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -7123,8 +7148,9 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("identity", "0113_budget_notice_delivery"),
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
-			("identity", "0116_model_approval_scope"),
-			("identity", "0117_oauth_client_provider"),
+			("identity", "0118_mcp_client_sign_in"),
+			("identity", "0119_model_approval_scope"),
+			("identity", "0120_oauth_client_provider"),
 			("execution", "0150_task_executions"),
 			("execution", "0151_task_executions_state"),
 			("execution", "0152_stint_leases"),
@@ -7329,8 +7355,9 @@ async fn default_member_policy_upgrade_preserves_authorization_history(
 		.migrate_excluding(&[
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
-			("identity", "0116_model_approval_scope"),
-			("identity", "0117_oauth_client_provider"),
+			("identity", "0118_mcp_client_sign_in"),
+			("identity", "0119_model_approval_scope"),
+			("identity", "0120_oauth_client_provider"),
 		])
 		.await;
 
@@ -7545,6 +7572,8 @@ async fn keyless_definitions_move_to_openai_compatible_and_reverse(
 			("registry", "0083_keyless_openai_compatible"),
 			("knowledge", "0061_keyless_openai_compatible"),
 			("knowledge", "0062_thread_index_fallback"),
+			("knowledge", "0063_deletion_marks"),
+			("knowledge", "0064_memory_read_source_lifetime"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -7841,8 +7870,8 @@ async fn task_model_approval_migration_widens_only_within_the_tenant(
 	let fixture = fresh_database.await;
 	fixture
 		.migrate_excluding(&[
-			("identity", "0116_model_approval_scope"),
-			("identity", "0117_oauth_client_provider"),
+			("identity", "0119_model_approval_scope"),
+			("identity", "0120_oauth_client_provider"),
 		])
 		.await;
 	for tenant in ["acme", "other"] {
@@ -7889,6 +7918,6 @@ async fn task_model_approval_migration_widens_only_within_the_tenant(
 			)
 		]
 	);
-	let changed:i64=sqlx::query_scalar("SELECT count(*) FROM authorization_catalog_history WHERE entry_id='task-model-test' AND actor='migration:identity/0116_model_approval_scope'").fetch_one(&mut *tx).await.unwrap();
+	let changed:i64=sqlx::query_scalar("SELECT count(*) FROM authorization_catalog_history WHERE entry_id='task-model-test' AND actor='migration:identity/0119_model_approval_scope'").fetch_one(&mut *tx).await.unwrap();
 	assert_eq!(changed, 2);
 }

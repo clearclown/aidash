@@ -223,4 +223,42 @@ pub(crate) struct PolicyReplacement {
 	#[serde(flatten)]
 	pub(crate) snapshot: crate::apps::identity::serializers::contracts::Snapshot,
 	pub(crate) pending_transactions: Vec<uuid::Uuid>,
+	/// What the saved policy makes impossible, computed from the policy
+	/// itself; empty when nothing is wrong (#1170).
+	pub(crate) warnings: Vec<PolicyWarning>,
+}
+
+/// A consequence of a saved policy that its writer may not have intended.
+/// The policy is saved regardless.
+#[derive(serde::Serialize, JsonSchema)]
+pub(crate) struct PolicyWarning {
+	pub(crate) code: PolicyWarningCode,
+	pub(crate) message: String,
+}
+
+/// `no_administrator_group`: no group gives its members every Tenant
+/// administration action, so no approval can make anyone a Tenant
+/// Administrator.
+#[derive(serde::Serialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PolicyWarningCode {
+	NoAdministratorGroup,
+}
+
+impl PolicyWarning {
+	/// The warnings `bundle` deserves once saved.
+	pub(crate) fn for_bundle(bundle: &aidash_domain::policy::PolicyBundle) -> Vec<Self> {
+		let mut warnings = Vec::new();
+		if !aidash_domain::identity::tenancy::has_administrator_group(bundle) {
+			warnings.push(Self {
+				code: PolicyWarningCode::NoAdministratorGroup,
+				message: "No group in this policy gives its members every Tenant administration \
+					action, so approving a registration cannot make anyone a Tenant \
+					Administrator. Add a group such as `administrators` with a policy that \
+					allows it every action, as in the Initial Policy."
+					.into(),
+			});
+		}
+		warnings
+	}
 }

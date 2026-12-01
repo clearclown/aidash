@@ -7,7 +7,10 @@ use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::apps::knowledge::repositories::{access::Lease, units};
 use crate::database::native;
 use aidash_application::tenancy::TEST_FIXTURE;
+use aidash_domain::context::{ContextEvent, HistoryEntry};
 use aidash_domain::memory::*;
+use aidash_domain::provider::progress::InferenceAttemptId;
+use aidash_domain::run_state::{RecoveryState, RunState, TerminalState, encode};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
@@ -16,8 +19,8 @@ use rstest::rstest;
 use serde_json::json;
 use uuid::Uuid;
 
-/// A completed Run in `thread` whose Journal holds one event at seq 1.
-async fn journal_run(store: &crate::store::Store, thread: Uuid) -> Uuid {
+/// A Run in `thread` whose Journal holds one event at seq 1.
+async fn journal_run(store: &crate::store::Store, thread: Uuid, state: RunState) -> Uuid {
 	let task = store
 		.create_task(
 			&TEST_FIXTURE,
@@ -36,11 +39,7 @@ async fn journal_run(store: &crate::store::Store, thread: Uuid) -> Uuid {
 		.await
 		.unwrap();
 	let run = Uuid::now_v7();
-	let pending = aidash_domain::run_state::encode(
-		&aidash_domain::run_state::RunState::Completed(aidash_domain::run_state::TerminalState {}),
-		&aidash_domain::run_state::RecoveryState::default(),
-	)
-	.unwrap();
+	let pending = encode(&state, &RecoveryState::default()).unwrap();
 	let event = json!({"source": "own journal fixture"});
 	let digest = aidash_domain::registry::rules::digest(&event);
 	let home =
@@ -75,7 +74,7 @@ async fn journal_run(store: &crate::store::Store, thread: Uuid) -> Uuid {
 					.expr(Expr::value(node))
 					.expr(Expr::value("a"))
 					.expr(Expr::value("1.0.0"))
-					.expr(Expr::value("COMPLETED"))
+					.expr(Expr::value(state.phase().as_str()))
 					.expr(Expr::value(pending))
 					.expr(Expr::value(1_i64))
 					.expr(Expr::value("acme"))
@@ -109,6 +108,62 @@ async fn journal_run(store: &crate::store::Store, thread: Uuid) -> Uuid {
 	run
 }
 
+/// Open the leased Run's Stint, as worker entry does: an inference attempt
+/// needs exactly one owner (execution/0155).
+async fn open_stint(store: &crate::store::Store, run: Uuid, worker: Uuid) {
+	let execution = Query::select()
+		.expr(Expr::value(Uuid::new_v4()))
+		.columns(["tenant", "id", "agent_id", "agent_version", "node"].map(Alias::new))
+		.expr(Expr::current_timestamp())
+		.column(Alias::new("lease_owner"))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(run)))
+		.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
+		.to_owned();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("stints"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"run_id",
+					"agent_id",
+					"agent_version",
+					"node",
+					"started_at",
+					"lease_owner",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(execution)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+}
+
+async fn try_lock_run(
+	tx: &mut native::Transaction,
+	run: Uuid,
+	mode: LockType,
+) -> crate::Result<Option<Uuid>> {
+	native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.lock(mode)
+			.lock_behavior(LockBehavior::Nowait)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await
+}
+
 /// The reading Run's own row stays unlocked. Another Run's row is kept from
 /// removal (`FOR UPDATE` waits) but its ordinary updates (`FOR NO KEY UPDATE`,
 /// as lease renewal and step saves take) do not wait.
@@ -128,7 +183,7 @@ async fn journal_evidence_check_never_blocks_the_runs_own_updates(
 	// Arrange
 	let database = database.await;
 	let (store, _, thread) = setup(&database, bounds).await;
-	let run = journal_run(&store, thread).await;
+	let run = journal_run(&store, thread, RunState::Completed(TerminalState {})).await;
 	let proof = Evidence::JournalRange {
 		run_id: run,
 		from_seq: 1,
@@ -148,20 +203,86 @@ async fn journal_evidence_check_never_blocks_the_runs_own_updates(
 	.await
 	.unwrap();
 	let mut other = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	let update = native::query(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.lock(mode)
-			.lock_behavior(LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut *other)
-	.await;
+	let update = try_lock_run(&mut other, run, mode).await;
 
 	// Assert
-	assert_eq!(update.is_err(), locked, "{:?}", update.err());
-	drop(other);
+	if locked {
+		let error = update.expect_err("a key-share reader holds the Run row");
+		assert!(error.has_database_code("55P03"), "{error:?}");
+	} else {
+		assert_eq!(update.unwrap(), Some(run));
+	}
+	other.rollback().await.unwrap();
 	lease.finish(Ok::<(), crate::Error>(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn background_journal_evidence_allows_worker_journal_inference_and_save_writes(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	// Arrange: lease an active Run and give its worker an event to journal.
+	let database = database.await;
+	let (mut store, _, thread) = setup(&database, bounds).await;
+	let run_id = journal_run(&store, thread, RunState::default()).await;
+	let worker = Uuid::new_v4();
+	let mut run = store.lease_run(worker, 120).await.unwrap().unwrap();
+	assert_eq!(run.id, run_id);
+	open_stint(&store, run_id, worker).await;
+	run.context.journal.head = 1;
+	let event = ContextEvent::ModelMediaObservation {
+		text: "new observation".into(),
+		through_seq: None,
+		truncated: false,
+	};
+	run.context.push(event.clone());
+
+	let options: sqlx::postgres::PgConnectOptions = database.url.parse().unwrap();
+	store.pool = sqlx::postgres::PgPoolOptions::new()
+		.max_connections(2)
+		.connect_with(options.options([("lock_timeout", "1s")]))
+		.await
+		.unwrap()
+		.into();
+	let mut lease = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
+	let proof = Evidence::JournalRange {
+		run_id,
+		from_seq: 1,
+		through_seq: 1,
+	};
+	// A background evidence check has no reading Run and keeps KEY SHARE.
+	units::current_for_run(&mut lease, thread, &[proof], 64, None)
+		.await
+		.unwrap();
+	let mut probe = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let blocked = try_lock_run(&mut probe, run_id, LockType::Update)
+		.await
+		.expect_err("the evidence check still holds a row lock");
+	assert!(blocked.has_database_code("55P03"), "{blocked:?}");
+	probe.rollback().await.unwrap();
+
+	// Act: both writes must commit while the evidence transaction is open.
+	store
+		.journal_context(&TEST_FIXTURE, &run, worker)
+		.await
+		.expect("journal append must coexist with the evidence check");
+	store
+		.start_inference(&TEST_FIXTURE, run_id, worker, InferenceAttemptId::new())
+		.await
+		.expect("inference start must coexist with the evidence check");
+	// An accepted response takes the Run row lock that message admission
+	// shares; it must not wait on the evidence check's KEY SHARE either.
+	store
+		.save_run(&TEST_FIXTURE, &run, worker, "model.completed")
+		.await
+		.expect("an accepted response save must coexist with the evidence check");
+	lease.finish(Ok::<(), crate::Error>(())).await.unwrap();
+
+	// Assert: the fenced Journal append committed the new event.
+	let entries = store
+		.context_journal(&TEST_FIXTURE, run_id, 2, 2)
+		.await
+		.unwrap();
+	assert_eq!(entries, vec![HistoryEntry::new(2, event)]);
 }

@@ -164,6 +164,8 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 			)
 			.await?;
 			max_retries = Some(policy.bounds.max_retries);
+			// A person's deletion copied the quote into marks and notices.
+			super::deletion_marks::redact(&mut lease, id).await?;
 			native::query(
 				&Query::delete()
 					.from_table(Alias::new("memory_unit_retention"))

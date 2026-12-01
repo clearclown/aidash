@@ -309,6 +309,11 @@ pub const TABLES: &[Table] = &[
 	table("identity", "desktop_handoffs", DeploymentWide),
 	// desktop sessions
 	table("identity", "desktop_refresh_credentials", DeploymentWide),
+	// MCP client sign-in (#1207)
+	table("identity", "mcp_authorization_requests", DeploymentWide),
+	// MCP client sessions and their rotating refresh tokens
+	table("identity", "mcp_refresh_credentials", DeploymentWide),
+	table("identity", "mcp_sessions", DeploymentWide),
 	// Node names are never reused and name the receiving Node's Tenant before
 	// any scope opens (#241)
 	table("identity", "node_names", DeploymentWide),

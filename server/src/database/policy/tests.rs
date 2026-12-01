@@ -104,7 +104,7 @@ const IN_DEPLOYMENT_SCOPE: &[&str] = &[
 	"identity.0111_thread_member_policy forward",
 	"identity.0113_budget_notice_delivery backward",
 	"identity.0114_policy_revision_backfill forward",
-	"identity.0116_model_approval_scope forward",
+	"identity.0119_model_approval_scope forward",
 	"knowledge.0061_keyless_openai_compatible backward",
 	"knowledge.0061_keyless_openai_compatible forward",
 	"registry.0054_remove_agent_cluster forward",
