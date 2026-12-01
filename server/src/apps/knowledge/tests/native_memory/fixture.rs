@@ -440,6 +440,7 @@ pub(super) async fn completed_run(store: &Store, bank: &Bank) -> Uuid {
 			&TEST_FIXTURE,
 			thread,
 			&aidash_domain::NewTask {
+				task_model: None,
 				title: "Learned facts".into(),
 				description: "The Run whose Journal the facts cite".into(),
 				goal: None,
