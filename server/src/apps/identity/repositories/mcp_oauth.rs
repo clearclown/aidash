@@ -774,7 +774,23 @@ async fn refresh(f: &Federation, input: TokenRequest) -> std::result::Result<Tok
 			let used: Option<Option<Vec<u8>>> =
 				query_scalar(&used).scalar_optional(&mut *tx).await?;
 			Some(match used {
-				Some(None) => SuccessorState::Unused,
+				Some(None) => {
+					// A lost response is recoverable only shortly after the
+					// successor was issued; later, the old token is a replay.
+					let recent = Query::select()
+						.expr(Expr::cust(format!(
+							"created_at > clock_timestamp() - make_interval(secs => {})",
+							mcp_clients::RECOVERY_SECONDS
+						)))
+						.from(table("mcp_refresh_credentials"))
+						.and_where(Expr::col(table("token_hash")).eq(Expr::value(hash.clone())))
+						.to_string(PostgresQueryBuilder);
+					if query_scalar::<bool>(&recent).scalar_one(&mut *tx).await? {
+						SuccessorState::Unused
+					} else {
+						SuccessorState::Stale
+					}
+				}
 				// Used, or already replaced: either way the old token was replayed.
 				_ => SuccessorState::Used,
 			})

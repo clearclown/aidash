@@ -89,6 +89,7 @@ fn loopback_redirects_match_on_any_port(#[case] presented: &str, #[case] ok: boo
 #[rstest]
 #[case(None, Refresh::Issue)]
 #[case(Some(SuccessorState::Unused), Refresh::Recover)]
+#[case(Some(SuccessorState::Stale), Refresh::Revoke)]
 #[case(Some(SuccessorState::Used), Refresh::Revoke)]
 fn refresh_recovers_a_lost_response_and_ends_a_replayed_family(
 	#[case] successor: Option<SuccessorState>,

@@ -225,15 +225,22 @@ pub fn redirect_registered(registered: &[String], presented: &str) -> bool {
 	})
 }
 
+/// How long after a successor is issued a client may still present its
+/// predecessor to recover a lost refresh response. Past this window the
+/// predecessor counts as replayed, so a stolen old token cannot keep
+/// minting successors while the real client is idle.
+pub const RECOVERY_SECONDS: i64 = 60;
+
 /// What a refresh does with a presented refresh token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refresh {
 	/// The token has no successor yet: issue one.
 	Issue,
-	/// Its successor was issued but never used, so the response was probably
-	/// lost: replace the successor.
+	/// Its successor was issued moments ago and never used, so the response
+	/// was probably lost: replace the successor.
 	Recover,
-	/// Its successor was already used, so the token was replayed: end the family.
+	/// Its successor was already used, or was left unused past the recovery
+	/// window, so the token was replayed: end the sign-in.
 	Revoke,
 }
 
@@ -242,14 +249,17 @@ pub fn refresh(successor: Option<SuccessorState>) -> Refresh {
 	match successor {
 		None => Refresh::Issue,
 		Some(SuccessorState::Unused) => Refresh::Recover,
-		Some(SuccessorState::Used) => Refresh::Revoke,
+		Some(SuccessorState::Stale | SuccessorState::Used) => Refresh::Revoke,
 	}
 }
 
 /// Whether a refresh token's successor has itself been presented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuccessorState {
+	/// Not presented, and issued within [`RECOVERY_SECONDS`].
 	Unused,
+	/// Not presented, but issued more than [`RECOVERY_SECONDS`] ago.
+	Stale,
 	Used,
 }
 
