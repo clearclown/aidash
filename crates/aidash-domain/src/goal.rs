@@ -36,8 +36,10 @@ pub struct Judgment {
 }
 
 impl Judgment {
+	/// Parse the judge's reply. The request names no response format, which not every provider
+	/// supports, so a reply wrapped in one Markdown code fence is accepted too.
 	pub fn parse(text: &str) -> Result<Self> {
-		let judgment: Self = serde_json::from_str(text)?;
+		let judgment: Self = serde_json::from_str(strip_code_fence(text))?;
 		if judgment.reason.trim().is_empty()
 			|| judgment.reason.chars().count() > MAX_REASON_CHARACTERS
 		{
@@ -47,6 +49,19 @@ impl Judgment {
 		}
 		Ok(judgment)
 	}
+}
+
+/// The body of a reply wrapped in a single ```` ``` ```` or ```` ```json ```` fence.
+fn strip_code_fence(text: &str) -> &str {
+	let trimmed = text.trim();
+	let Some(rest) = trimmed.strip_prefix("```") else {
+		return trimmed;
+	};
+	let Some(body) = rest.strip_suffix("```") else {
+		return trimmed;
+	};
+	// The opening fence's line may name a language.
+	body.split_once('\n').map_or(body, |(_, body)| body).trim()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -105,5 +120,18 @@ mod tests {
 		] {
 			assert!(Judgment::parse(&invalid.to_string()).is_err());
 		}
+	}
+
+	#[test]
+	fn a_verdict_in_a_code_fence_is_read() {
+		let verdict = r#"{"verdict": "met", "reason": "Done"}"#;
+		for reply in [
+			format!("```json\n{verdict}\n```"),
+			format!("```\n{verdict}\n```"),
+			format!("  {verdict}\n"),
+		] {
+			assert_eq!(Judgment::parse(&reply).unwrap().verdict, Verdict::Met);
+		}
+		assert!(Judgment::parse(&format!("Sure: {verdict}")).is_err());
 	}
 }
