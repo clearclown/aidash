@@ -507,7 +507,7 @@ impl Middleware for Gateway {
 		let response = if request.body().len() > limit {
 			Response::new(StatusCode::PAYLOAD_TOO_LARGE)
 				.with_body(b"request body too large".to_vec())
-		} else if path.starts_with("/auth/")
+		} else if (path.starts_with("/auth/") || path.starts_with("/oauth/"))
 			&& protection.auth_ip(&request).is_some_and(|ip| {
 				// Sign-in discovery, which resolves an email address to a sign-in,
 				// has its own budget, so probing cannot exhaust ordinary sign-in.
@@ -516,7 +516,16 @@ impl Middleware for Gateway {
 				let discovers = context
 					.get_singleton::<crate::federation::Federation>()
 					.is_some_and(|f| f.config.sign_in.is_some());
-				let (key, burst, period) = if discovers
+				// MCP client sign-in (`/oauth/*`) gets the `/auth/*` budget under its
+				// own key, checked here before `/oauth/authorize` fetches client
+				// metadata or holds a pending request.
+				let (key, burst, period) = if path.starts_with("/oauth/") {
+					(
+						format!("oauth:{ip}"),
+						protection.settings.auth_burst,
+						protection.settings.auth_period,
+					)
+				} else if discovers
 					&& request.method == http::Method::POST
 					&& request.uri.path() == "/auth/login"
 				{

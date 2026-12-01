@@ -122,6 +122,8 @@ pub fn url_patterns() -> UnifiedRouter {
 			)
 			.endpoint(super::views::live_previews::live_ticket)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(super::views::live_previews::handover_ticket)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(super::views::live_previews::preview_limits)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(super::views::live_previews::set_preview_limits)

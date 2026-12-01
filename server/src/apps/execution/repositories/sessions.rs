@@ -105,6 +105,42 @@ pub(crate) async fn run_area(
 	.await?;
 	Ok(Some(area))
 }
+/// The Task Model of the Area's latest Run that recorded one. A follow-up
+/// queued without a selection keeps running on that model (ADR 0151).
+pub(crate) async fn latest_task_model(
+	access: &mut Access,
+	area: Uuid,
+) -> NativeResult<Option<aidash_domain::TaskModel>> {
+	let value: Option<Value> = crate::database::native::query_scalar(
+		&Query::select()
+			.column((Alias::new("t"), Alias::new("task_model")))
+			.from_as(Alias::new("core_runs"), Alias::new("q"))
+			.join(
+				reinhardt::query::JoinType::InnerJoin,
+				reinhardt::query::TableRef::table_alias(
+					Alias::new("task_executions"),
+					Alias::new("r"),
+				),
+				Expr::col((Alias::new("q"), Alias::new("run_id")))
+					.equals((Alias::new("r"), Alias::new("id"))),
+			)
+			.join(
+				reinhardt::query::JoinType::InnerJoin,
+				reinhardt::query::TableRef::table_alias(Alias::new("tasks"), Alias::new("t")),
+				Expr::col((Alias::new("r"), Alias::new("task_id")))
+					.equals((Alias::new("t"), Alias::new("id"))),
+			)
+			.and_where(Expr::col((Alias::new("q"), Alias::new("area_id"))).eq(Expr::value(area)))
+			.and_where(Expr::col((Alias::new("t"), Alias::new("task_model"))).is_not_null())
+			.order_by((Alias::new("q"), Alias::new("generation")), Order::Desc)
+			.order_by((Alias::new("q"), Alias::new("sequence")), Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?;
+	Ok(value.map(serde_json::from_value).transpose()?)
+}
 /// The Working Areas among `ids` in the caller's tenant, read together, each as
 /// [`run_area`] reads one. The dashboard state preload reads its window's areas here.
 pub(crate) async fn areas(access: &mut Access, ids: &[Uuid]) -> NativeResult<Vec<NativeArea>> {

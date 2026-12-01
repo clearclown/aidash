@@ -163,6 +163,7 @@ pub async fn initialize_as(
 				.map(|preview| preview.domain.clone()),
 			config.preview.as_ref().map(|preview| preview.pod_port),
 		);
+	store.http_services = Arc::downgrade(context.singleton_scope());
 	configure_provider_credentials(&mut store, &settings.provider_credentials).await?;
 	configure_plan_connections(
 		&mut store,
@@ -180,6 +181,7 @@ pub async fn initialize_as(
 		role,
 	)?;
 	configure_tenant_secrets(&mut store, &settings.provider_credentials, role)?;
+	configure_site_signins(&mut store);
 	let registry = Registry::new(store.pool.clone(), &store.deployment)?
 		.with_keyless_origins(store.keyless.clone())
 		.with_provider_credentials(store.provider_credentials.is_some())
@@ -1152,6 +1154,7 @@ pub(crate) fn channel_scope<'a>(
 		lease,
 		federation: None,
 		run_id: None,
+		inserted: false,
 		agent: None,
 	}
 }
@@ -2765,7 +2768,7 @@ pub(crate) fn execution_message_scope<'a>(
 pub(crate) fn execution_headroom(
 	federation: &Federation,
 ) -> crate::apps::federation::remote::repositories::headroom::Context<'_> {
-	crate::apps::federation::remote::repositories::headroom::Context(federation)
+	crate::apps::federation::remote::repositories::headroom::Context(federation, None)
 }
 
 pub(crate) fn oidc_settings(
@@ -3111,6 +3114,25 @@ pub(crate) fn admitted_semantic_transport(
 		inference: None,
 	};
 	transport
+}
+
+/// Installs Saved Site Sign-ins (ADR 0164) wherever a Secret Store exists. The
+/// server reads a storage state itself, so only a Store with a local reader (a
+/// PostgreSQL Store) loads and saves; on Cloud, whose Secret Manager adapter
+/// is write-only, the service lists and deletes metadata but holds no value.
+pub fn configure_site_signins(store: &mut Store) {
+	let Some(credentials) = store.provider_credentials.as_ref() else {
+		return;
+	};
+	store.site_signins = Some(Arc::new(aidash_application::site_signins::Service {
+		repository: Arc::new(
+			crate::apps::identity::repositories::site_signins::NativeRepository {
+				pool: store.control_pool.clone(),
+			},
+		),
+		store: credentials.store.clone(),
+		reader: store.provider_key_material_reader.clone(),
+	}));
 }
 
 /// Installs per-person Connections with a local reader on self-hosted or the

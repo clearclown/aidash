@@ -1,5 +1,5 @@
 //! Canonical unit bodies are relational text; JSON columns contain typed provenance only.
-use aidash_domain::memory::{Entity, Evidence, Link, MentalModel};
+use aidash_domain::memory::{DeletionMark, Entity, Evidence, Link, MentalModel};
 use chrono::{DateTime, Utc};
 use reinhardt::db::associations::ForeignKeyField;
 use reinhardt::{db::orm::Json, model};
@@ -107,6 +107,12 @@ pub struct MemoryUnit {
 	pub deleted: bool,
 	#[field]
 	pub stale: bool,
+	#[field(null = true)]
+	pub deletion_marks: Option<Json<Vec<DeletionMark>>>,
+	#[field(field_type = "text", null = true)]
+	pub removed_by: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub deleted_quote: Option<String>,
 }
 
 #[model(app_label = "knowledge", table_name = "memory_run_bindings")]

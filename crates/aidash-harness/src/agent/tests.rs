@@ -1869,6 +1869,7 @@ fn fixture() -> Fixture {
 			created_by: "human".into(),
 			dependencies: vec![],
 			parent_id: None,
+			task_model: None,
 			started_by_duty: None,
 			revision: 0,
 			created_at: now,
@@ -2001,6 +2002,24 @@ fn fixture() -> Fixture {
 		duty_script: Default::default(),
 	}));
 	Fixture { backend, run }
+}
+
+#[rstest]
+fn task_model_effort_reaches_the_provider_configuration(mut fixture: Fixture) {
+	use aidash_domain::model::ReasoningEffort;
+	let config = fixture.backend.entry("model").config;
+	let mut snapshot = DeferredSnapshot::default().snapshot();
+	snapshot.task_model = Some(aidash_domain::TaskModel {
+		model: reference("model").local(),
+		reasoning_effort: Some(ReasoningEffort::High),
+	});
+	fixture.run.context.binding_snapshot = Some(Box::new(snapshot));
+	assert_eq!(
+		run_model_config(&fixture.run, config)
+			.unwrap()
+			.reasoning_effort,
+		Some(ReasoningEffort::High)
+	);
 }
 
 #[rstest]
@@ -4263,6 +4282,19 @@ fn position(calls: &[&str], name: &str) -> usize {
 }
 
 #[rstest]
+#[tokio::test]
+async fn first_inference_knows_the_language_of_a_japanese_task(fixture: Fixture) {
+	let mut fixture = thinking(fixture);
+	fixture.backend.0.task.lock().unwrap().description =
+		"飲食店に関する情報収集を行い、それらの情報を元に動画作成してXを運用したい。".into();
+	advance_sources(&mut fixture).await.unwrap();
+
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert!(requests[0].instructions.contains("Japanese"));
+	assert!(requests[0].instructions.contains("progress"));
+}
+
+#[rstest]
 #[tokio::test(start_paused = true)]
 async fn streamed_progress_is_stored_before_the_response_is_accepted(fixture: Fixture) {
 	// Arrange
@@ -5051,6 +5083,7 @@ impl Scripted {
 					version: "1.0.0".into(),
 				},
 				&aidash_domain::tool::ToolConfig::Http {
+					oauth_connection: None,
 					endpoint: "https://example.invalid".into(),
 					replay: "unsafe".into(),
 					secret: None,
@@ -5077,6 +5110,7 @@ impl Scripted {
 					version: "1.0.0".into(),
 				},
 				&aidash_domain::tool::ToolConfig::Http {
+					oauth_connection: None,
 					endpoint: "https://example.invalid".into(),
 					replay: "read_only".into(),
 					secret: None,
@@ -5219,6 +5253,7 @@ impl DeferredSnapshot {
 		});
 		self.define(&agent, "agent", "", config);
 		BindingSnapshot {
+			task_model: None,
 			schema_version: 1,
 			agent,
 			remote: false,
@@ -6693,6 +6728,7 @@ mod batch;
 mod decider;
 mod degraded;
 mod estimate;
+mod handover;
 mod mcp;
 mod native;
 mod plugins;

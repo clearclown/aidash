@@ -116,6 +116,16 @@ pub async fn resolve(
 	agent_definition: &Entry,
 	remote: bool,
 ) -> Result<BindingSnapshot> {
+	resolve_with_model(catalog, providers, agent, agent_definition, remote, None).await
+}
+pub async fn resolve_with_model(
+	catalog: &mut dyn BindingCatalog,
+	providers: &dyn ProviderCatalog,
+	agent: QualifiedRef,
+	agent_definition: &Entry,
+	remote: bool,
+	task_model: Option<&aidash_domain::TaskModel>,
+) -> Result<BindingSnapshot> {
 	if agent_definition.id != agent.id
 		|| agent_definition.version != agent.version
 		|| agent_definition.kind != "agent"
@@ -156,8 +166,15 @@ pub async fn resolve(
 	let mut aliases = BTreeSet::new();
 	let mut source_skill_support = agent_plugins.iter().any(|plugin| !plugin.skills.is_empty());
 	let mut decision_hooks = BTreeSet::new();
-	{
-		let reference = &config.model;
+	let task_model = task_model.filter(|_| config.model.is_none());
+	if let Some(selection) = task_model {
+		selection.validate()?;
+	}
+	let model_ref = config
+		.model
+		.as_ref()
+		.or_else(|| task_model.map(|m| &m.model));
+	if let Some(reference) = model_ref {
 		let qualified = QualifiedRef {
 			registry_deployment: agent.registry_deployment.clone(),
 			id: reference.id.clone(),
@@ -240,6 +257,20 @@ pub async fn resolve(
 			continue;
 		}
 		target.validate()?;
+		// Sandboxed operations are offered by this Deployment. The Configurator
+		// can still configure the Tenant on a Deployment without a runner.
+		if let Some(op) = super::system::configurator::sandbox_operation(&agent, &target) {
+			let descriptor =
+				aidash_domain::tool::providers::core_descriptor(&target.registry_deployment, op)?;
+			match providers.implementation(&descriptor) {
+				Err(Error::Invalid(message)) if message.starts_with("PROVIDER_UNAVAILABLE:") => {
+					continue;
+				}
+				result => {
+					result?;
+				}
+			}
+		}
 		let entry = if let Some(entry) = definitions.get(&target) {
 			entry.clone()
 		} else {
@@ -325,6 +356,14 @@ pub async fn resolve(
 				));
 			}
 			let descriptor: ToolDescriptor = serde_json::from_value(entry.config.clone())?;
+			if descriptor.operation == "setting_request"
+				&& descriptor.provider == "core.human@1"
+				&& !aidash_domain::setting_requests::is_tenant_configurator(&agent.id)
+			{
+				return Err(Error::Invalid(
+					"Only the Tenant Configurator may bind setting_request.".into(),
+				));
+			}
 			config.exposure_policy().admit_tool(&descriptor)?;
 			let mut contract = providers.contract(&descriptor, &target)?;
 			if remote_without_mounted_skills
@@ -340,22 +379,24 @@ pub async fn resolve(
 				aidash_domain::tool::provider_tools::declaration(&descriptor.provider)
 			{
 				let parameters = effective_narrow.provider_tool.as_ref().ok_or_else(|| {
-					Error::Invalid(
-						"Provider tool Binding requires parameters and spending caps".into(),
-					)
+					Error::from(tool.parameter_error(
+						"missing provider_tool object with max_tool_calls and parameters",
+					))
 				})?;
 				tool.validate(parameters)?;
-				let model = definitions
-					.values()
-					.find(|entry| {
-						entry.kind == "model"
-							&& entry.id == config.model.id
-							&& entry.version == config.model.version
-					})
-					.ok_or_else(|| Error::Invalid("missing Agent model".into()))?;
-				let model: aidash_domain::model::ModelConfig =
-					aidash_domain::model::ModelConfig::from_stored(model.config.clone())?;
-				tool.eligible(&model)?;
+				if let Some(reference) = model_ref {
+					let model = definitions
+						.values()
+						.find(|entry| {
+							entry.kind == "model"
+								&& entry.id == reference.id
+								&& entry.version == reference.version
+						})
+						.ok_or_else(|| Error::Invalid("missing Agent model".into()))?;
+					let model: aidash_domain::model::ModelConfig =
+						aidash_domain::model::ModelConfig::from_stored(model.config.clone())?;
+					tool.eligible(&model)?;
+				}
 				// Mutable Tenant/delegation policy is reloaded at each send, never pinned here.
 			}
 			if let Some((provider, operation)) = &lifecycle
@@ -378,6 +419,14 @@ pub async fn resolve(
 				return Err(Error::Invalid(
 					"mandatory tools retain their canonical aliases".into(),
 				));
+			}
+			if aidash_domain::tool::configurator::TOOLS.contains(&descriptor.operation.as_str())
+				&& (remote
+					|| agent.id != super::system::configurator::ID
+					|| agent.version != super::system::configurator::VERSION
+					|| agent.registry_deployment != descriptor.registry_deployment)
+			{
+				return Err(Error::Forbidden);
 			}
 			excluded_reason = memory_exclusion(origin, &descriptor.operation, memory_provider)?;
 			if remote && excluded_reason.is_none() {
@@ -567,6 +616,12 @@ pub async fn resolve(
 			continue;
 		}
 		for (reference, kind) in definition_references(&identity, &entry)? {
+			if identity == agent
+				&& super::system::configurator::sandbox_operation(&agent, &reference).is_some()
+				&& !resolved.contains_key(&reference)
+			{
+				continue;
+			}
 			let dependency = if let Some(entry) = definitions.get(&reference) {
 				entry.clone()
 			} else {
@@ -674,6 +729,7 @@ pub async fn resolve(
 		.map(|(identity, definition)| ResolvedDefinition::new(identity, definition))
 		.collect::<std::result::Result<Vec<_>, _>>()?;
 	let snapshot = BindingSnapshot {
+		task_model: task_model.cloned(),
 		schema_version: BINDING_SCHEMA,
 		agent,
 		remote,

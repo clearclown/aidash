@@ -46,7 +46,7 @@ use crate::apps::identity::serializers::policies::{
 	CatalogApprovalRequestView, CatalogImpactQuery, CatalogInput, CatalogMailPreference,
 	CatalogPendingCount, CatalogRequestDecline, CatalogRequestInput, CatalogRequestNextAction,
 	CatalogRequestPage, CatalogRequestReview, CatalogReviewQuery, CatalogReviewResult,
-	CredentialInput, CredentialPage, CredentialRevocation, PolicyReplacement,
+	CredentialInput, CredentialPage, CredentialRevocation, PolicyReplacement, PolicyWarning,
 };
 use aidash_application::authorization::catalog::review::{
 	ApprovalReview, ApprovalReviewSubmission, ReviewItem,
@@ -132,6 +132,7 @@ async fn request_review_for(
 	access.set_node(node.clone());
 	let mut scope = ReviewScope {
 		access,
+		live_nodes: None,
 		include_node_revisions: false,
 		node: deployment.node(node.clone()),
 		validation: crate::bootstrap::registry_validation_for(store),
@@ -199,6 +200,20 @@ async fn approve_scoped(
 ) -> Result<Vec<Binding>> {
 	use aidash_domain::identity::catalog::ApprovalScope;
 	let tenant = access.identity.tenant.clone();
+	let mut models = std::collections::BTreeSet::new();
+	let mut resolved = approvals.to_vec();
+	for item in &mut resolved {
+		let entry = crate::apps::identity::repositories::catalog_approvals::definition(
+			&mut access.tx,
+			&item.entry,
+		)
+		.await?;
+		if entry.kind == "model" {
+			models.insert((item.entry.id.clone(), item.entry.version.clone()));
+			item.scope = ApprovalScope::Deployment;
+		}
+	}
+	let approvals = resolved.as_slice();
 	let all_nodes = approvals
 		.iter()
 		.any(|item| item.scope == ApprovalScope::Deployment);
@@ -215,7 +230,7 @@ async fn approve_scoped(
 	access.set_node(source.clone());
 	let source_address = deployment.node(source.clone());
 	let source_bindings =
-		aidash_application::authorization::catalog::approvals::approve_with_satisfied(
+		aidash_application::authorization::catalog::approvals::approve_reviewed_with_satisfied(
 			&mut TenantCatalog {
 				access,
 				node: source_address.clone(),
@@ -250,10 +265,16 @@ async fn approve_scoped(
 					// as it is rather than overwrite it unseen. The
 					// Deployment-wide scope still needs `catalog.approve` on
 					// every current Node (decision 10 of #873).
-					if catalog_row(&mut **access.tx, &tenant, &node, &item.entry)
-						.await?
-						.is_some()
+					if let Some(row) =
+						catalog_row(&mut **access.tx, &tenant, &node, &item.entry).await?
 					{
+						if models.contains(&(item.entry.id.clone(), item.entry.version.clone()))
+							&& (!row.enabled || row.scope != "deployment")
+						{
+							return Err(Error::Conflict(
+								"Review the current model approval revisions on every Node".into(),
+							));
+						}
 						use aidash_application::ports::catalog::CatalogApprovalScope;
 						access.set_node(node.clone());
 						let definition =
@@ -312,7 +333,7 @@ async fn approve_scoped(
 		}
 		let subjects = extra_subjects.iter().map(&translate).collect();
 		access.set_node(node);
-		aidash_application::authorization::catalog::approvals::approve_with_satisfied(
+		aidash_application::authorization::catalog::approvals::approve_reviewed_with_satisfied(
 			&mut TenantCatalog {
 				access,
 				node: address,
@@ -338,6 +359,61 @@ async fn approve_scoped(
 		}
 	}
 	Ok(source_bindings)
+}
+
+/// Complete a Marketplace model activation under the same policy transaction.
+pub(crate) async fn finish_installed_model_approval(
+	access: &mut Access,
+	entry: &crate::registry::Entry,
+) -> Result<()> {
+	if entry.kind != "model" {
+		return Ok(());
+	}
+	let address = access.catalog_address().await?;
+	let tenant = access.identity.tenant.clone();
+	let reference = crate::registry::EntityRef {
+		id: entry.id.clone(),
+		version: entry.version.clone(),
+	};
+	let row = catalog_row(&mut **access.tx, &tenant, &address.node, &reference)
+		.await?
+		.ok_or_else(|| Error::Conflict("activated model approval disappeared".into()))?;
+	let nodes =
+		&crate::apps::identity::repositories::nodes::list_live(&mut **access.tx, &tenant).await?;
+	let mut revisions = std::collections::BTreeMap::new();
+	for node in nodes {
+		if node.name != address.node
+			&& let Some(previous) =
+				catalog_row(&mut **access.tx, &tenant, &node.name, &reference).await?
+		{
+			revisions.insert(node.name.to_string(), previous.revision);
+		}
+	}
+	let approval = aidash_application::authorization::catalog::approvals::Approval {
+		expected_node_revisions: revisions,
+		carry_over: row.carry_over,
+		scope: aidash_domain::identity::catalog::ApprovalScope::Deployment,
+		entry: reference,
+		enabled: row.enabled,
+		expected_revision: row.revision,
+		provider_warning_acknowledged: false,
+		groups: None,
+		restriction: row
+			.restriction
+			.map(|value| serde_json::from_value(value.0))
+			.transpose()?,
+	};
+	approve_scoped(
+		access,
+		&address.deployment,
+		&address.node,
+		&[approval],
+		&Default::default(),
+		&Default::default(),
+		&Default::default(),
+	)
+	.await?;
+	Ok(())
 }
 
 /// Every approval row of one definition on one Node.
@@ -415,7 +491,7 @@ async fn refresh_requests_on_nodes(
 	Ok(())
 }
 
-async fn catalog_row(
+pub(crate) async fn catalog_row(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	tenant: &str,
 	node: &aidash_domain::nodes::NodeName,
@@ -716,6 +792,7 @@ impl PolicyAdministration {
 			let root = review_entry(&query.entry)?;
 			let mut scope = ReviewScope {
 				access: &mut access,
+				live_nodes: None,
 				include_node_revisions: true,
 				node: f.config.deployment.node(node),
 				validation: crate::bootstrap::registry_validation_for(&f.store),
@@ -799,6 +876,7 @@ impl PolicyAdministration {
 			let current = {
 				let mut scope = ReviewScope {
 					access: &mut access,
+					live_nodes: None,
 					include_node_revisions: false,
 					node: node_address.clone(),
 					validation: crate::bootstrap::registry_validation_for(&f.store),
@@ -937,7 +1015,7 @@ impl PolicyAdministration {
 				let set = aidash_application::authorization::catalog::review::restriction_set(
 					&tenant, &node, &current, &plan,
 				)?;
-				aidash_application::marketplace::operations::restriction::restrict_active(
+				aidash_application::marketplace::operations::restriction::restrict_reviewed(
 					&mut crate::bootstrap::marketplace_tenant_activation_scope_at(
 						&f.store,
 						&mut access.tx,
@@ -955,7 +1033,7 @@ impl PolicyAdministration {
 					&tenant, &node, &current, &plan,
 				)?;
 				installations =
-					aidash_application::marketplace::operations::approval_set::approve_and_activate(
+					aidash_application::marketplace::operations::approval_set::activate_reviewed(
 						&mut crate::bootstrap::marketplace_tenant_activation_scope_at(
 							&f.store,
 							&mut access.tx,
@@ -1055,6 +1133,7 @@ impl PolicyAdministration {
 			let after = {
 				let mut scope = ReviewScope {
 					access: &mut access,
+					live_nodes: None,
 					include_node_revisions: false,
 					node: node_address.clone(),
 					validation: crate::bootstrap::registry_validation_for(&f.store),
@@ -1755,6 +1834,9 @@ impl PolicyAdministration {
 			return access.finish(Err(error)).await;
 		}
 		let result = async {
+			aidash_application::authorization::catalog::approvals::validate_direct_count(
+				approvals.len(),
+			)?;
 			if let Some(options) = options {
 				for (first, (carry, scope)) in approvals.iter_mut().zip(options) {
 					let row = AuthorizationCatalog::objects()
@@ -2000,7 +2082,7 @@ impl PolicyAdministration {
 							.collect();
 						for chunk in withdrawals.chunks(128) {
 							access.set_node(other.clone());
-							aidash_application::authorization::catalog::approvals::approve_with_satisfied(
+							aidash_application::authorization::catalog::approvals::approve_reviewed_with_satisfied(
 								&mut TenantCatalog {
 									access: &mut access,
 									node: f.config.deployment.node(other.clone()),
@@ -2301,6 +2383,7 @@ impl PolicyAdministration {
 		if deleted {
 			return Err(crate::Error::TenantDeleted);
 		}
+		let warnings = PolicyWarning::for_bundle(&input.bundle);
 		let snapshot = if matches!(actor, Actor::DeploymentAdministrator) {
 			// A browser session records which Deployment Administrator replaced it.
 			let revision_actor = match &origin {
@@ -2346,6 +2429,7 @@ impl PolicyAdministration {
 			PolicyReplacement {
 				snapshot,
 				pending_transactions,
+				warnings,
 			},
 		))
 	}

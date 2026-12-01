@@ -30,6 +30,10 @@ pub struct PreviewSettings {
 	/// The only Pod port the Preview NetworkPolicy admits; 3000 when absent.
 	#[setting(optional)]
 	pub pod_port: Option<u16>,
+	/// The Pod port the gateway forwards Browser Handover screens to
+	/// (ADR 0163); 6080 when absent.
+	#[setting(optional)]
+	pub handover_port: Option<u16>,
 	/// How long H keeps a File version cited by a remote message when V's
 	/// release notification is lost. This is H's File Retention Rule.
 	#[setting(default = "30")]
@@ -44,6 +48,7 @@ pub struct PreviewConfig {
 	pub in_process: bool,
 	pub public_port: Option<u16>,
 	pub pod_port: u16,
+	pub handover_port: u16,
 	pub federation_hold_days: i64,
 }
 
@@ -98,12 +103,22 @@ impl PreviewSettings {
 				"preview.pod_port must be non-privileged".into(),
 			));
 		}
+		if let Some(port) = self.handover_port
+			&& port < aidash_domain::preview::live::MINIMUM_PORT
+		{
+			return Err(crate::Error::Invalid(
+				"preview.handover_port must be non-privileged".into(),
+			));
+		}
 		Ok(Some(PreviewConfig {
 			domain,
 			listen,
 			in_process: self.in_process,
 			public_port: self.public_port,
 			pod_port,
+			handover_port: self
+				.handover_port
+				.unwrap_or(aidash_domain::browser::DEFAULT_HANDOVER_POD_PORT),
 			federation_hold_days: self.federation_hold_days,
 		}))
 	}
@@ -154,6 +169,7 @@ mod tests {
 			in_process: true,
 			public_port: None,
 			pod_port: None,
+			handover_port: None,
 			federation_hold_days: 30,
 		}
 	}
@@ -191,6 +207,20 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		assert_eq!(configured.domain, "localhost");
+	}
+
+	#[test]
+	fn the_handover_port_defaults_and_stays_non_privileged() {
+		let configured = settings(Some("aidashusercontent.app"))
+			.configured("https://app.example.com")
+			.unwrap()
+			.unwrap();
+		assert_eq!(configured.handover_port, 6080);
+		let privileged = PreviewSettings {
+			handover_port: Some(80),
+			..settings(Some("aidashusercontent.app"))
+		};
+		assert!(privileged.configured("https://app.example.com").is_err());
 	}
 
 	#[test]

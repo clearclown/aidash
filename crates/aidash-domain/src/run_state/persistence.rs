@@ -12,6 +12,7 @@ pub fn retains_lease(event: &str) -> bool {
 			| "execution.estimate_pinned"
 			| "execution.plugin_tools_pinned"
 			| "execution.mcp_checkpoint"
+			| "execution.memory_notice"
 			| "execution.unassigned_tasks_abandoned"
 			| "context.summary_revoked"
 	)

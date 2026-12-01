@@ -21,6 +21,7 @@ pub(crate) mod desktop_cors;
 pub mod approval_preferences;
 
 pub mod bootstrap_command;
+pub(crate) mod configurator;
 pub mod demo_data;
 pub mod invitations;
 pub mod node_registrations;
@@ -55,10 +56,12 @@ pub(crate) mod org_chart;
 pub(crate) mod standing_instructions;
 
 pub mod oauth_connections;
+pub mod site_signins;
 
 pub(crate) mod data_protection_backfill;
 pub(crate) mod duty_actions_backfill;
 pub(crate) mod duty_policy_backfill;
+pub(crate) mod model_approval_backfill;
 pub(crate) mod package_index_approvals;
 pub(crate) mod policy_revision_backfill;
 pub(crate) mod research_approval_cleanup;

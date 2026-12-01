@@ -336,7 +336,16 @@ pub(crate) async fn record(
 				native::query(
 					&Query::insert()
 						.into_table(Alias::new("memory_remote_reads"))
-						.columns(["grant_id", "unit_id", "revision", "tenant"].map(Alias::new))
+						.columns(
+							[
+								"grant_id",
+								"unit_id",
+								"revision",
+								"tenant",
+								"deletion_causes",
+							]
+							.map(Alias::new),
+						)
 						.from_subquery(
 							Query::select()
 								.expr(Expr::value(grant))
@@ -347,6 +356,7 @@ pub(crate) async fn record(
 									"id",
 									grant,
 								))
+								.expr(Expr::value(super::deletion_marks::read_causes(unit)?))
 								.to_owned(),
 						)
 						.on_conflict(
@@ -493,7 +503,12 @@ pub(crate) async fn visible(access: &mut Access, grant: Uuid) -> Result<()> {
 			let unit = units::load(&mut lease, id, false)
 				.await?
 				.ok_or(Error::RemoteSemantic(Failure::Invalidated))?;
-			if !unit.visible() || unit.revision != revision {
+			let person_deleted = unit.deleted
+				&& super::bank_settings::is_builtin(&mut lease, &unit.bank).await?
+				&& super::deletion_marks::deleted_quote(&mut lease, id)
+					.await?
+					.is_some();
+			if !person_deleted && (!unit.visible() || unit.revision != revision) {
 				return Err(Error::RemoteSemantic(Failure::Invalidated));
 			}
 			let (_, policy) = policies
@@ -501,9 +516,10 @@ pub(crate) async fn visible(access: &mut Access, grant: Uuid) -> Result<()> {
 				.find(|(bank, _)| bank == &unit.bank)
 				.ok_or(Error::RemoteSemantic(Failure::Invalidated))?;
 			units::authorize(&mut lease, &unit.bank, "memory.read").await?;
-			if policy
-				.retention
-				.unit_expired(unit.learned_at, chrono::Utc::now())
+			if !person_deleted
+				&& policy
+					.retention
+					.unit_expired(unit.learned_at, chrono::Utc::now())
 			{
 				return Err(Error::Conflict("memory unit retention expired".into()));
 			}

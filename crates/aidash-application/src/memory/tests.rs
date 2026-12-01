@@ -99,6 +99,7 @@ fn unit() -> Unit {
 		updated_at: chrono::Utc::now(),
 		deleted: false,
 		stale: false,
+		deletion_marks: vec![],
 	}
 }
 struct Scope {

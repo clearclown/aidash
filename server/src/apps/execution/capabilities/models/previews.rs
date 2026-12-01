@@ -12,7 +12,7 @@ pub struct CorePreviews {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	/// `file` or (later) `live`; the nullable ids carry the viewable thing.
+	/// `file`, `live` or `handover`; the nullable ids carry the viewable thing.
 	#[field(field_type = "text")]
 	pub kind: String,
 	#[field(null = true)]
@@ -21,6 +21,14 @@ pub struct CorePreviews {
 	pub file_id: Option<Uuid>,
 	#[field(null = true)]
 	pub live_preview_id: Option<Uuid>,
+	/// A Browser Handover screen (`handover`): its human request, the Pod port
+	/// the gateway forwards to and the Pod address the server last resolved.
+	#[field(null = true)]
+	pub handover_request_id: Option<Uuid>,
+	#[field(null = true)]
+	pub target_port: Option<i32>,
+	#[field(field_type = "text", null = true)]
+	pub pod_host: Option<String>,
 	#[field(field_type = "text")]
 	pub label: String,
 	#[field(field_type = "text")]

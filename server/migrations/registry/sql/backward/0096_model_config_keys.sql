@@ -13,7 +13,7 @@ BEGIN
    WHERE kind = 'model'
      AND metadata->'config' ?| ARRAY['wire_api', 'reasoning_passback', 'provider_max_output_tokens'];
   IF definition_count > 0 THEN
-    RAISE EXCEPTION 'registry 0087_model_config_keys cannot be reversed: % Definitions use wire_api, reasoning_passback or provider_max_output_tokens', definition_count
+    RAISE EXCEPTION 'registry 0096_model_config_keys cannot be reversed: % Definitions use wire_api, reasoning_passback or provider_max_output_tokens', definition_count
       USING ERRCODE = '55000',
             HINT = 'The restored constraint rejects these immutable records; delete those model Definitions or restore the pre-upgrade database backup instead of reversing this migration.';
   END IF;

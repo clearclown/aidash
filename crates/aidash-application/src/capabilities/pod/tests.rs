@@ -311,6 +311,7 @@ pub(crate) fn context(runtime: Arc<Runtime>) -> PodContext {
 			tenant_id: Some("acme".into()),
 		},
 		credential: Some(EgressCredential("run-credential".into())),
+		browser_credential: "browser-credential".into(),
 	}
 }
 

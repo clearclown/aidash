@@ -203,8 +203,14 @@ _Avoid_: ChatGPT credential, subscription key, ChatGPT login
 An access or refresh token held by a Plan Connection. Aidash obtains one only by exchanging an authorization code it requested itself, or by refreshing; a Plan Token is never typed, pasted or uploaded into Aidash. It is kept in the Secret Store, is never returned or logged, and is not Key Material.
 _Avoid_: ChatGPT token, plan credential, Key Material
 
+**OAuth Connection**:
+A person's authorization for Aidash to call a particular resource in one Tenant. MCP servers, HTTP tools and External services can use it. At dispatch Aidash refreshes an access token that expires within 60 seconds. The Run's root person owns the grant.
+
+**OAuth Client**:
+A personal or Tenant registration with an OAuth authorization server. For a provider without MCP discovery, it records the authorization and token endpoints, the protected resource and scopes. A confidential client also has a write-only secret.
+
 **Tenant Secret**:
-A named value a Tenant stores so that its own tool definitions can send it to the services they call, and only to the hosts recorded with it. It can be written and replaced but never read back, and it is neither Key Material nor a Provider Credential. On Cloud and Dedicated only the Credential Broker ever reads it, and its hosts are sealed together with each value, so changing where it may go there means entering the value again.
+A named value a Tenant stores so that its External services and tool definitions can send it to the services they call, and only to the hosts recorded with it. It can be written and replaced but never read back, and it is neither Key Material nor a Provider Credential. On Cloud and Dedicated only the Credential Broker ever reads it, and its hosts are sealed together with each value, so changing where it may go there means entering the value again.
 _Avoid_: Secret Vault, vault entry, tool secret, credential (unqualified)
 
 **Deployment secret**:
@@ -550,11 +556,11 @@ A disposable, gVisor-isolated Pod in which Aidash runs one Check against a Worki
 _Avoid_: Execution Pod (the long-running Pod of a Scratch Space), verifier pod
 
 **External service**:
-A definition of one secure Web address with a Tenant Secret that Sandboxed code may reach through the Egress gateway, with the methods it allows; the secret is attached on the way. A Tenant defines its own and makes it available to a Scratch Space, whose users' Agents may then all use it; no Agent definition names one, and only code in an Execution Pod can reach one. It is usable there only through a Catalog Approval that covers the Scratch Space's Node and is not limited to certain users or Agents, and always in the newest version so approved. Withdrawing that approval, or taking the service off the Scratch Space, also stops requests already under way. Approving one admits anything the code sends to it.
+A definition of one secure Web address that Sandboxed code may reach through the Egress gateway using the methods it allows. The gateway can attach a Tenant Secret or the Run owner's OAuth access token. A Tenant defines its own and makes it available to a Scratch Space, whose users' Agents may then all use it; no Agent definition names one, and only code in an Execution Pod can reach one. It is usable there only through a Catalog Approval that covers the Scratch Space's Node and is not limited to certain users or Agents, and always in the newest version so approved. Withdrawing that approval, or taking the service off the Scratch Space, also stops requests already under way. Approving one admits anything the code sends to it.
 _Avoid_: egress allowlist, allowed domain, proxy target, Agent's External service binding
 
 **Egress gateway**:
-The only destination an Execution Pod can reach. It lets code reach the hosts its Scratch Space allows, recording the host and the bytes, and forwards requests to the External services available to that Scratch Space, attaching their Tenant Secrets and recording each request.
+The only destination an Execution Pod can reach. It lets code reach the hosts its Scratch Space allows, recording the host and the bytes, and forwards requests to the External services available to that Scratch Space, attaching their configured credentials and recording each request.
 _Avoid_: proxy (unqualified), NAT, sandbox network
 
 **Host connection**:
@@ -606,6 +612,18 @@ _Avoid_: snapshot, history, backup, pinned file
 **File preview**:
 The dashboard's display of one exact File version as a document rather than as bytes.
 _Avoid_: preview (unqualified), artifact preview, rendered file
+
+**Agent Browser**:
+A real browser an Agent drives inside its Scratch Space's Execution Pod, to work on Web pages for which no API exists. It reaches any public host, ends with its Run, and is not a boundary: other code in the same Execution Pod can use it.
+_Avoid_: browser session (a person's sign-in to Aidash), headless browser, Live preview (a person's view of a Web server)
+
+**Browser Handover**:
+A Run's wait while one person operates its Agent Browser on their own screen, typically to sign in, pass a second factor or solve a CAPTCHA. Only the person asked may see or operate it, and the Agent does not touch the browser until they finish or the wait ends.
+_Avoid_: takeover (a Duty's change of owner), remote desktop, Live preview
+
+**Saved Site Sign-in**:
+What a person's sign-in to one site leaves in the Agent Browser, kept per person and Tenant so that later Runs acting for that person, including Duties, stay signed in for as long as the site allows. It is never used for another person's Run or a Run delegated through Federation.
+_Avoid_: browser sign-in (signing in to Aidash), session cookie, Tenant Secret
 
 **Live preview**:
 A person's view, in their own browser, of a Web server that Sandboxed code runs in an Execution Pod. It belongs to the Run that started it and outlives that Run's completion only within its limits.
@@ -776,7 +794,7 @@ A memory fact that reconciling other facts produces: an observation or a mental 
 _Avoid_: summary fact, inferred fact, consolidated fact
 
 **Deletion Mark**:
-A note on a Built-in Memory fact saying that a Run it was learned from had recalled a fact a person later deleted, quoting the deleted fact. A marked fact stays recallable, ranks below unmarked ones and asks the model to rely on it only if it does not depend on the deleted fact. The mark spreads to facts learned from Runs that recalled a marked fact, and a new revision with new evidence clears it. Adding or clearing it is not a change for Memory Invalidation.
+A note on a Built-in Memory fact saying that a Run it was learned from had recalled a fact a person later deleted, quoting the deleted fact. A marked fact stays recallable, ranks below unmarked ones and asks the model to rely on it only if it does not depend on the deleted fact. The mark spreads to facts learned from Runs that recalled a marked fact and to observations reconciled from it, and a new revision with new evidence clears it. Adding or clearing it is not a change for Memory Invalidation.
 _Avoid_: stale (for this), withdrawn, unverified
 
 **Memory Invalidation**:
@@ -918,7 +936,7 @@ An MCP server's request, made while one of its tool calls is open, for a person 
 _Avoid_: Human Request, server question, form prompt
 
 **Setting Request**:
-A form the Tenant Configurator shows in its Thread for something only a person can do or should type: a secret for a tool, an OAuth consent, a payment, a purge, a choice or a short answer. Aidash checks every answer against the form before using it; a secret goes straight into the setting it names, and the model learns only the setting's name and whether it was saved. An unanswered one is handled like a Human Request.
+A form the Tenant Configurator shows in its Thread for something only a person can do or should type: a secret for a tool, an OAuth consent, a payment, a purge, a choice or a short answer. Aidash checks every answer against the form before using it; a secret goes straight into the setting it names, and the model learns only the setting's name and whether it was saved. A text answer can supply an OAuth Client ID, a secret answer can supply its client secret, and an OAuth button starts the person's consent flow. An unanswered one is handled like a Human Request.
 _Avoid_: secret prompt, setup form, Elicitation (an MCP server's form)
 
 **Task Model**:

@@ -26,6 +26,7 @@ export type MemoryImpact = {
     readable_revision: number | null;
     runs: AffectedRun[];
     derived: DerivedUnit[];
+    person_deletion?: { facts_to_mark: number; runs_to_notify: number };
   }[];
   complete: boolean;
   limits: {
@@ -77,6 +78,8 @@ export function MemoryImpactView({
     retry: false,
   });
   const view = impact.data?.units[0];
+  const builtin =
+    provider.id === "aidash.memory" && provider.version === "1.0.0";
   return (
     <Disclosure
       summary={text(
@@ -112,14 +115,22 @@ export function MemoryImpactView({
           <p className="text-muted-foreground">
             {view.readable_revision === null
               ? text(
-                  "No revision of this Unit can be read; every earlier read is fenced.",
-                  "このUnitに読めるrevisionはありません。以前の読み取りはすべて無効です。",
+                  "No revision of this Unit is available for recall.",
+                  "このUnitに recall できる revision はありません。",
                 )
               : text(
                   `Readable revision: ${view.readable_revision}`,
                   `読み取り可能なrevision: ${view.readable_revision}`,
                 )}
           </p>
+          {view.person_deletion && (
+            <p className="text-muted-foreground">
+              {text(
+                `Deleting this fact would mark ${view.person_deletion.facts_to_mark} facts and notify ${view.person_deletion.runs_to_notify} active executions.`,
+                `削除すると ${view.person_deletion.facts_to_mark} 件の事実に確認マークを付け、実行中の ${view.person_deletion.runs_to_notify} 件に通知します。`,
+              )}
+            </p>
+          )}
           {view.runs.length === 0 && view.derived.length === 0 && (
             <p className="text-muted-foreground">
               {text("No visible dependents.", "表示できる依存先はありません。")}
@@ -139,15 +150,20 @@ export function MemoryImpactView({
                       `read revision ${run.read_revision}; already finished, a change does not stop it`,
                       `revision ${run.read_revision} を読み取り済み。終了済みのため、変更しても停止しません`,
                     )
-                  : run.fenced
+                  : builtin
                     ? text(
-                        `read revision ${run.read_revision}; stops at its next boundary`,
-                        `revision ${run.read_revision} を読み取り済み。次の境界で停止します`,
+                        `read revision ${run.read_revision}`,
+                        `revision ${run.read_revision} を読み取り済み`,
                       )
-                    : text(
-                        `reads revision ${run.read_revision}; a change stops it`,
-                        `revision ${run.read_revision} を読み取り中。変更すると停止します`,
-                      )}
+                    : run.fenced
+                      ? text(
+                          `read revision ${run.read_revision}; stops at its next boundary`,
+                          `revision ${run.read_revision} を読み取り済み。次の境界で停止します`,
+                        )
+                      : text(
+                          `reads revision ${run.read_revision}; a change stops it`,
+                          `revision ${run.read_revision} を読み取り中。変更すると停止します`,
+                        )}
               </span>
             </div>
           ))}

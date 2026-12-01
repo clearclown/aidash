@@ -8,13 +8,13 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0087_model_config_keys", "registry")
-		.add_dependency("registry", "0083_keyless_openai_compatible")
+	Migration::new("0096_model_config_keys", "registry")
+		.add_dependency("registry", "0095_browser_tools")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0087_model_config_keys.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0087_model_config_keys.sql").into()),
+			sql: include_str!("sql/forward/0096_model_config_keys.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0096_model_config_keys.sql").into()),
 		})
 		.add_operation(Operation::AddConstraintDefinition {
 			table: "registry".into(),

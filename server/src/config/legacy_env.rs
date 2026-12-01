@@ -125,6 +125,7 @@ fn values_with_oidc(
 		("listen", "AIDASH_PREVIEW_LISTEN"),
 		("public_port", "AIDASH_PREVIEW_PUBLIC_PORT"),
 		("pod_port", "AIDASH_PREVIEW_POD_PORT"),
+		("handover_port", "AIDASH_PREVIEW_HANDOVER_PORT"),
 	] {
 		if let Some(value) = read(name) {
 			preview.insert(key.into(), Value::String(value));

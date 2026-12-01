@@ -284,7 +284,7 @@ async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_l
 	insert_entry(pool, &combined).await.unwrap();
 }
 
-/// #1242: reversing registry 0087 as the migration owner, whom row-level
+/// #1242: reversing registry 0096 as the migration owner, whom row-level
 /// security binds, must see every Tenant's models. A stored `wire_api` refuses
 /// the rollback with SQLSTATE 55000 and its hint, not a raw CheckViolation.
 #[rstest::rstest]
@@ -305,7 +305,7 @@ async fn reversing_model_config_keys_refuses_stored_wire_api_as_the_owner(
 
 	// Act: the reverse SQL runs in one transaction, as the atomic migration does.
 	let error = sqlx::raw_sql(include_str!(
-		"../../../../migrations/registry/sql/backward/0087_model_config_keys.sql"
+		"../../../../migrations/registry/sql/backward/0096_model_config_keys.sql"
 	))
 	.execute(&mut *tx)
 	.await
@@ -319,7 +319,7 @@ async fn reversing_model_config_keys_refuses_stored_wire_api_as_the_owner(
 	assert!(
 		error
 			.message()
-			.starts_with("registry 0087_model_config_keys cannot be reversed: 1 Definitions"),
+			.starts_with("registry 0096_model_config_keys cannot be reversed: 1 Definitions"),
 		"{error}"
 	);
 }
@@ -481,6 +481,7 @@ async fn thread_task_and_run_constraints_preserve_local_and_remote_boundaries(
 		.await
 		.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
 		requirements: json!({}),
@@ -732,6 +733,7 @@ async fn nonblank_constraints_match_rust_unicode_whitespace(
 			&ACME,
 			thread.id,
 			&NewTask {
+				task_model: None,
 				title: "Task".into(),
 				description: "Work".into(),
 				requirements: json!({}),
@@ -1011,13 +1013,23 @@ async fn model_and_agent_configs_reject_unusable_shapes(
 	agent["kind"] = json!("agent");
 	agent["config"] =
 		json!({"schema_version":1,"bindings":[],"remove_default":[],"instructions":"Work"});
-	check_rejected(
-		insert_entry(f.store.pool.fixture_driver(), &agent).await,
-		"registry_agent_config",
-	);
 	insert_entry(f.store.pool.fixture_driver(), &good)
 		.await
 		.unwrap();
+	// An Agent may omit its model, or name none, and use the Task Model (#1154).
+	for (id, model) in [
+		("modelless-agent", None),
+		("null-model-agent", Some(Value::Null)),
+	] {
+		let mut modelless = agent.clone();
+		modelless["id"] = json!(id);
+		if let Some(model) = model {
+			modelless["config"]["model"] = model;
+		}
+		insert_entry(f.store.pool.fixture_driver(), &modelless)
+			.await
+			.unwrap();
+	}
 	let mut other_kind = serde_json::to_value(model()).unwrap();
 	other_kind["id"] = json!("not-a-model");
 	other_kind["kind"] = json!("tool");
@@ -1033,7 +1045,6 @@ async fn model_and_agent_configs_reject_unusable_shapes(
 		.await
 		.unwrap();
 	for invalid in [
-		Value::Null,
 		json!([]),
 		json!({}),
 		json!({"id":"m"}),
@@ -1326,6 +1337,7 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 			&ACME,
 			thread.id,
 			&NewTask {
+				task_model: None,
 				title: "Task".into(),
 				description: "Work".into(),
 				requirements: json!({}),
@@ -1461,6 +1473,7 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 			&ACME,
 			thread.id,
 			&NewTask {
+				task_model: None,
 				title: "Other request task".into(),
 				description: "Work".into(),
 				requirements: json!({}),
@@ -1568,6 +1581,7 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 			&ACME,
 			thread.id,
 			&NewTask {
+				task_model: None,
 				title: "Second task".into(),
 				description: "Work".into(),
 				requirements: json!({}),
@@ -1610,6 +1624,7 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 			&ACME,
 			thread.id,
 			&NewTask {
+				task_model: None,
 				title: "Third task".into(),
 				description: "Work".into(),
 				requirements: json!({}),
@@ -2122,6 +2137,7 @@ async fn concurrent_dependency_changes_cannot_race_target_deletion(
 	common::tenant_scope(&f.store, "acme").await;
 	let thread = f.store.create_thread(&ACME, "alice", "Main").await.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
 		requirements: json!({}),
@@ -2201,6 +2217,7 @@ async fn task_parent_cycle_guard_rejects_direct_cycles(
 	common::tenant_scope(&f.store, "acme").await;
 	let thread = f.store.create_thread(&ACME, "alice", "Main").await.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
 		requirements: json!({}),
@@ -2251,6 +2268,7 @@ async fn task_dependency_cycles_include_parent_edges(
 	common::tenant_scope(&f.store, "acme").await;
 	let thread = f.store.create_thread(&ACME, "alice", "Main").await.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
 		requirements: json!({}),
@@ -2324,6 +2342,7 @@ async fn task_cycle_checks_deduplicate_diamond_reachability(
 	common::tenant_scope(&f.store, "acme").await;
 	let thread = f.store.create_thread(&ACME, "alice", "Main").await.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
 		requirements: json!({}),
@@ -2381,6 +2400,7 @@ async fn concurrent_parent_cycle_checks_are_serialized(
 	common::tenant_scope(&f.store, "acme").await;
 	let thread = f.store.create_thread(&ACME, "alice", "Main").await.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
 		requirements: json!({}),
@@ -2506,6 +2526,7 @@ async fn task_dependencies_enforce_existence_ownership_and_reverse_changes(
 		.await
 		.unwrap();
 	let input = NewTask {
+		task_model: None,
 		title: "Task".into(),
 		description: "Work".into(),
 		requirements: json!({}),

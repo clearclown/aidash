@@ -64,6 +64,9 @@ pub struct Store {
 		Option<std::sync::Arc<aidash_application::provider_credentials::Service>>,
 	/// Per-person MCP OAuth grants (ADR 0100).
 	pub oauth_connections: Option<std::sync::Arc<aidash_application::oauth_connections::Service>>,
+	/// Per-person Saved Site Sign-ins of the Agent Browser (ADR 0164). Also
+	/// the `SiteSignins` port the browser tool group takes.
+	pub site_signins: Option<std::sync::Arc<aidash_application::site_signins::Service>>,
 	/// Present whenever the Store can hold Plan Tokens (PostgreSQL), so owners
 	/// can still read and disconnect their connections after
 	/// `plan_connections_enabled` is turned off (ADR 0007).
@@ -101,6 +104,8 @@ pub struct Store {
 	/// The stdio MCP sessions of Runs in their Execution Pods (ADR 0073), shared like
 	/// `plugin_sessions`.
 	pub stdio_sessions: std::sync::Arc<aidash_application::plugin_stdio::StdioSessions>,
+	/// The live Agent Browsers of this process's Runs (ADR 0163).
+	pub browser_sessions: std::sync::Arc<aidash_application::browser::BrowserSessions>,
 	/// The Deployment Key and the switch Federation requests to other
 	/// Deployments are signed and gated by, for callers that hold a Store and
 	/// no Federation runtime (ADR 0064).
@@ -138,6 +143,7 @@ pub struct Store {
 	/// What a running server binds so that a caller holding only this Store
 	/// reaches the other Nodes of its Deployment (#751). Empty in a process
 	/// that never built a `Federation`. Shared by every clone of this Store.
+	pub(crate) http_services: std::sync::Weak<reinhardt::SingletonScope>,
 	pub(crate) in_process: std::sync::Arc<std::sync::OnceLock<crate::federation::InProcess>>,
 	pub(crate) grant_peer_cache:
 		std::sync::Arc<aidash_application::authorization::source::grants::GrantPeerCache>,
@@ -563,6 +569,7 @@ impl Store {
 			provider_clients,
 			plugin_sessions: plugin_sessions(&keyless, &tool_clients),
 			stdio_sessions: Default::default(),
+			browser_sessions: Default::default(),
 			tool_clients,
 			keyless,
 			egress: Default::default(),
@@ -581,12 +588,14 @@ impl Store {
 			admission: std::sync::Arc::new(aidash_application::usage::AlwaysAdmit),
 			provider_credentials: None,
 			oauth_connections: None,
+			site_signins: None,
 			plan_connections: None,
 			plan_connections_enabled: false,
 			tenant_secrets: None,
 			provider_key_material_reader: None,
 			capability_issuer: None,
 			capabilities: crate::capabilities::Runtime::from_env()?,
+			http_services: Default::default(),
 			in_process: Default::default(),
 			grant_peer_cache: Default::default(),
 			silent_nodes: Default::default(),
@@ -715,6 +724,7 @@ impl Store {
 			keyless: self.keyless.clone(),
 			plugin_sessions: self.plugin_sessions.clone(),
 			stdio_sessions: self.stdio_sessions.clone(),
+			browser_sessions: self.browser_sessions.clone(),
 			egress: self.egress.clone(),
 			data_protection_floor: self.data_protection_floor,
 			test_limit_ceilings: self.test_limit_ceilings,
@@ -731,12 +741,14 @@ impl Store {
 			admission: self.admission.clone(),
 			provider_credentials: self.provider_credentials.clone(),
 			oauth_connections: self.oauth_connections.clone(),
+			site_signins: self.site_signins.clone(),
 			plan_connections: self.plan_connections.clone(),
 			plan_connections_enabled: self.plan_connections_enabled,
 			tenant_secrets: self.tenant_secrets.clone(),
 			provider_key_material_reader: self.provider_key_material_reader.clone(),
 			capability_issuer: self.capability_issuer.clone(),
 			capabilities: self.capabilities.clone(),
+			http_services: self.http_services.clone(),
 			in_process: self.in_process.clone(),
 			grant_peer_cache: self.grant_peer_cache.clone(),
 			silent_nodes: self.silent_nodes.clone(),
@@ -781,6 +793,7 @@ impl Store {
 			keyless: self.keyless.clone(),
 			plugin_sessions: self.plugin_sessions.clone(),
 			stdio_sessions: self.stdio_sessions.clone(),
+			browser_sessions: self.browser_sessions.clone(),
 			egress: self.egress.clone(),
 			data_protection_floor: self.data_protection_floor,
 			test_limit_ceilings: self.test_limit_ceilings,
@@ -797,12 +810,14 @@ impl Store {
 			admission: self.admission.clone(),
 			provider_credentials: self.provider_credentials.clone(),
 			oauth_connections: self.oauth_connections.clone(),
+			site_signins: self.site_signins.clone(),
 			plan_connections: self.plan_connections.clone(),
 			plan_connections_enabled: self.plan_connections_enabled,
 			tenant_secrets: self.tenant_secrets.clone(),
 			provider_key_material_reader: self.provider_key_material_reader.clone(),
 			capability_issuer: self.capability_issuer.clone(),
 			capabilities: self.capabilities.clone(),
+			http_services: self.http_services.clone(),
 			in_process: self.in_process.clone(),
 			grant_peer_cache: self.grant_peer_cache.clone(),
 			silent_nodes: self.silent_nodes.clone(),
@@ -1301,6 +1316,7 @@ impl Store {
 						reinhardt::query::Alias::new("creation_key"),
 						reinhardt::query::Alias::new("duty_id"),
 						reinhardt::query::Alias::new("started_by_duty"),
+						reinhardt::query::Alias::new("task_model"),
 						reinhardt::query::Alias::new("tenant"),
 					])
 					.from_subquery(
@@ -1343,6 +1359,13 @@ impl Store {
 							))
 							.expr(Expr::value(duty_id))
 							.expr(Expr::value(started_by_duty))
+							.expr(Expr::value(
+								input
+									.task_model
+									.as_ref()
+									.map(serde_json::to_value)
+									.transpose()?,
+							))
 							.expr(crate::database::scope::tenant_of(
 								"threads",
 								"id",
@@ -1393,6 +1416,7 @@ impl Store {
 					|| t.requirements != input.requirements
 					|| t.dependencies != input.dependencies
 					|| t.parent_id != input.parent_id
+					|| t.task_model != input.task_model
 					|| t.started_by_duty != started_by_duty
 					|| t.created_by != creator
 				{
@@ -1470,16 +1494,18 @@ impl Store {
 			let snapshot = if let Some(snapshot) = admitted {
 				snapshot.clone()
 			} else {
-				crate::apps::registry::repositories::bindings::snapshot(
+				crate::apps::registry::repositories::bindings::snapshot_mode(
 					tx,
 					self.deployment.as_str(),
 					agent,
 					false,
+					true,
 					self.provider_credentials.is_some(),
+					claimed.task_model.as_ref(),
 				)
 				.await?
 			};
-			snapshot.validate()?;
+			aidash_domain::registry::AgentConfig::from_snapshot(&snapshot)?.required_model()?;
 			self.require_run_projection(&snapshot)?;
 			let tenant: String = crate::database::native::query_scalar(
 				&Query::select()
@@ -2352,6 +2378,40 @@ impl Store {
 		publication: Publication,
 	) -> Result<Artifact> {
 		input.validate()?;
+		if input.kind == "file_reference" {
+			return Err(Error::Invalid("Publish file_reference with artifact_publish in the Run that saved the Working Area file. Use thread_message with files to deliver it to a remote Thread.".into()));
+		}
+		self.write_artifact_in(tx, task_id, owner, key, input, publication)
+			.await
+	}
+
+	pub(crate) async fn artifact_by_key(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		key: &str,
+	) -> Result<Option<Artifact>> {
+		aidash_server::database::query_as(
+			&Query::select()
+				.expr(Expr::col(ColumnRef::Asterisk))
+				.from(Alias::new("artifacts"))
+				.and_where(Expr::col("idempotency_key").eq(Expr::value(key)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **tx)
+		.await
+	}
+
+	/// The caller has validated the input and resolved any private File version
+	/// inside this transaction.
+	pub(crate) async fn write_artifact_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		task_id: Uuid,
+		owner: &str,
+		key: &str,
+		input: &ArtifactInput,
+		publication: Publication,
+	) -> Result<Artifact> {
 		let thread: Uuid = crate::database::native::query_scalar(
 			&Query::select()
 				.column(Alias::new("thread_id"))
@@ -2469,21 +2529,10 @@ impl Store {
 				a
 			}
 			None => {
-				let a: Artifact = {
-					let query_bind_1 = key;
-					aidash_server::database::query_as(
-						&Query::select()
-							.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
-							.from(Alias::new("artifacts"))
-							.and_where(SimpleExpr::CustomWithExpr(
-								"(idempotency_key = ?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							))
-							.to_string(PostgresQueryBuilder),
-					)
-					.fetch_one(&mut **tx)
+				let a = self
+					.artifact_by_key(tx, key)
 					.await?
-				};
+					.ok_or_else(|| Error::NotFound("artifact unavailable".into()))?;
 				if a.task_id != task_id
 					|| a.kind != input.kind
 					|| a.name != input.name
@@ -3009,6 +3058,8 @@ impl Store {
 		worker: Uuid,
 	) -> Result<bool> {
 		let mut tx = self.pool.begin(scope).await?;
+		// `FOR NO KEY UPDATE`, as `Run::hold_worker_lease`: only `pending` and
+		// `context` change, so `FOR KEY SHARE` readers need not wait (#1157).
 		let mut current: Run = {
 			let query_bind_1 = run.id;
 			aidash_server::database::query_as(
@@ -3021,7 +3072,7 @@ impl Store {
 						"(id = ? AND lease_until > CURRENT_TIMESTAMP)".to_owned(),
 						vec![Expr::value(query_bind_1.to_owned()).into()],
 					))
-					.lock(reinhardt::query::LockType::Update)
+					.lock(reinhardt::query::LockType::NoKeyUpdate)
 					.to_string(reinhardt::query::PostgresQueryBuilder),
 			)
 			.fetch_optional(&mut *tx)
@@ -3282,6 +3333,7 @@ impl Store {
 		nonempty(content, "message")?;
 		self.message_in_with_attachments(tx, thread, sender, content, key)
 			.await
+			.map(|(message, _)| message)
 	}
 
 	/// The channel may carry a media-only message. The caller must check that
@@ -3293,7 +3345,7 @@ impl Store {
 		sender: &str,
 		content: &str,
 		key: Option<&str>,
-	) -> Result<Message> {
+	) -> Result<(Message, bool)> {
 		// No message commits into a Thread being deleted (#1008).
 		crate::apps::workspaces::models::Thread::lock_live(&mut **tx, thread).await?;
 		let inserted: Option<Message> = {
@@ -3353,10 +3405,10 @@ impl Store {
 			.fetch_optional(&mut **tx)
 			.await?
 		};
-		let message = if let Some(message) = inserted {
+		if let Some(message) = inserted {
 			self.event(tx, Some(thread), "message.created", json!(message))
 				.await?;
-			message
+			Ok((message, true))
 		} else {
 			let message: Message = {
 				let query_bind_1 = key;
@@ -3381,9 +3433,8 @@ impl Store {
 			{
 				return Err(Error::Conflict("message idempotency key reused".into()));
 			}
-			message
-		};
-		Ok(message)
+			Ok((message, false))
+		}
 	}
 }
 
@@ -3508,6 +3559,9 @@ impl Store {
 		if kind == "model.completed" {
 			// Message admission takes this same row lock. A response is durable only
 			// when every accepted input was present in its provider request.
+			// `FOR NO KEY UPDATE`: this save changes no key column, and a
+			// `FOR KEY SHARE` reader such as a memory evidence check must not
+			// block it (#1157).
 			let _: Uuid = {
 				let query_bind_1 = run.id;
 				crate::database::native::query_scalar(
@@ -3518,7 +3572,7 @@ impl Store {
 							"(id = ?)".to_owned(),
 							vec![Expr::value(query_bind_1.to_owned()).into()],
 						))
-						.lock(reinhardt::query::LockType::Update)
+						.lock(reinhardt::query::LockType::NoKeyUpdate)
 						.to_string(reinhardt::query::PostgresQueryBuilder),
 				)
 				.scalar_one(&mut **tx)
@@ -3905,7 +3959,10 @@ impl Store {
 	fn close_plugin_sessions_soon(&self, run: Uuid) {
 		let sessions = self.plugin_sessions.clone();
 		let stdio = self.stdio_sessions.clone();
+		let browser = self.browser_sessions.clone();
 		tokio::spawn(async move {
+			// The browser first: the stdio close stops every Runner MCP session, the browser's too.
+			browser.close(run).await;
 			aidash_application::ports::tools::PluginSessions::close(sessions.as_ref(), run).await;
 			stdio.close(run).await;
 		});
@@ -4169,7 +4226,16 @@ impl Store {
 		prompt: &str,
 		key: &str,
 	) -> Result<HumanRequest> {
-		human_interaction::validate_request(kind, prompt)?;
+		if kind == aidash_domain::setting_requests::KIND {
+			if !aidash_domain::setting_requests::is_tenant_configurator(&run.agent_id)
+				|| !run.is_local(self.deployment.as_str())
+			{
+				return Err(Error::Forbidden);
+			}
+			serde_json::from_str::<aidash_domain::setting_requests::Form>(prompt)?.validate()?;
+		} else {
+			human_interaction::validate_request(kind, prompt, run.id)?;
+		}
 		let (request, created) =
 			HumanRequestRecord::admit(tx, run.thread_id, run.id, kind, prompt, key).await?;
 		human_interaction::validate_replay(&request, run, kind, prompt)?;
@@ -4303,6 +4369,15 @@ impl Store {
 		let old = HumanRequestRecord::read_in(tx, id, true)
 			.await?
 			.ok_or_else(|| Error::NotFound("human request".into()))?;
+		if old.kind == aidash_domain::setting_requests::KIND
+			&& !(actor == "system"
+				&& response
+					== aidash_application::capabilities::approvals::answer_deadline_response())
+		{
+			return Err(Error::Invalid(
+				"Answer this form through the Setting Request endpoint.".into(),
+			));
+		}
 		let run = RunRecord::read_in(tx, old.run_id, None)
 			.await?
 			.ok_or_else(|| Error::NotFound("run".into()))?;
@@ -4311,17 +4386,17 @@ impl Store {
 		else {
 			return Ok(old);
 		};
-		let request = HumanRequestRecord::answer_locked(tx, id, response, &actor).await?;
-		event_records::append_run(
+		HumanRequestRecord::record_answer(
 			tx,
-			run.id,
-			(run.is_local(self.deployment.as_str())).then_some(run.thread_id),
-			"human.answered",
-			json!(request),
+			id,
+			response,
+			&actor,
+			run.is_local(self.deployment.as_str())
+				.then_some(run.thread_id),
 		)
-		.await?;
-		Ok(request)
+		.await
 	}
+
 	#[allow(clippy::too_many_arguments)] // The tenancy scope joins existing parameters.
 	pub async fn invocation_start(
 		&self,
@@ -4375,8 +4450,13 @@ impl Store {
 			false
 		};
 		if !continuation && !admitted_send {
-			self.ensure_run_response_current_in(&mut tx, run.id, worker, run.included_input_seq())
-				.await?;
+			RunRecord::ensure_response_current(
+				tx.as_mut(),
+				run.id,
+				worker,
+				run.included_input_seq(),
+			)
+			.await?;
 		}
 		self.persist_tool_input_in(&mut tx, run, worker).await?;
 		let (invocation, _) = self
@@ -4395,7 +4475,7 @@ impl Store {
 		calls: &[(&str, &str, &Value)],
 	) -> Result<Vec<(Invocation, bool)>> {
 		let mut tx = self.pool.begin(scope).await?;
-		self.ensure_run_response_current_in(&mut tx, run.id, worker, run.included_input_seq())
+		RunRecord::ensure_response_current(tx.as_mut(), run.id, worker, run.included_input_seq())
 			.await?;
 		self.persist_tool_input_in(&mut tx, run, worker).await?;
 		let mut invocations = Vec::with_capacity(calls.len());
@@ -4724,7 +4804,7 @@ impl Store {
 		failure: &Value,
 	) -> Result<u32> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if !RunRecord::hold_worker(tx.as_mut(), run.id, worker).await? {
+		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
 			return Err(Error::Conflict(
 				"worker lease lost while recording tool delivery".into(),
 			));
@@ -4785,7 +4865,7 @@ impl Store {
 		refusal: &aidash_domain::tool::AuthorityRefusal,
 	) -> Result<()> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if !RunRecord::hold_worker(tx.as_mut(), run.id, worker).await? {
+		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
 			return Err(Error::Conflict(
 				"worker lease lost while recording tool refusal".into(),
 			));
@@ -4811,7 +4891,7 @@ impl Store {
 		key: &str,
 	) -> Result<()> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if !RunRecord::hold_worker(tx.as_mut(), run.id, worker).await? {
+		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
 			return Err(Error::Conflict(
 				"worker lease lost while recording lost tool answer".into(),
 			));
@@ -4857,7 +4937,7 @@ impl Store {
 		sampling: Option<aidash_domain::provider::progress::InferenceAttemptId>,
 	) -> Result<Value> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if !RunRecord::hold_worker(tx.as_mut(), run.id, worker).await? {
+		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
 			return Err(Error::Conflict(
 				"worker lease lost while recording tool result".into(),
 			));
@@ -5889,65 +5969,6 @@ pub(crate) mod declines;
 pub(crate) mod run_state;
 #[path = "store/tenancies.rs"]
 pub(crate) mod tenancies;
-
-impl Store {
-	async fn ensure_run_response_current_in(
-		&self,
-		tx: &mut crate::database::native::Transaction,
-		run_id: Uuid,
-		worker: Uuid,
-		included_input_seq: i64,
-	) -> Result<()> {
-		let valid: Option<Uuid> = {
-			let query_bind_1 = run_id;
-			let query_bind_2 = worker;
-			crate::database::native::query_scalar(
-				&reinhardt::query::Query::select()
-					.column(reinhardt::query::Alias::new("id"))
-					.from(reinhardt::query::Alias::new("task_executions"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ? AND lease_owner = ? AND lease_until > CURRENT_TIMESTAMP)"
-							.to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-						],
-					))
-					.lock(reinhardt::query::LockType::Update)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut **tx)
-			.await?
-		};
-		if valid.is_none() {
-			return Err(Error::Conflict(
-				"worker lease lost before response effect".into(),
-			));
-		}
-		let stale: bool = {
-			let query_bind_1 = run_id;
-			let query_bind_2 = included_input_seq;
-			crate::database::native::query_scalar(
-				&reinhardt::query::Query::select()
-					.expr(SimpleExpr::CustomWithExpr(
-						"(EXISTS(SELECT 1 FROM run_inputs WHERE run_id = ? AND seq > ?))"
-							.to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-						],
-					))
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.scalar_one(&mut **tx)
-			.await?
-		};
-		if stale {
-			return Err(Error::StaleInference);
-		}
-		Ok(())
-	}
-}
 
 /// Dashboard journals expose bounded previews; durable invocation records keep
 /// the original values for recovery and execution.

@@ -114,6 +114,15 @@ frontend GET/HEAD/ETag behavior and browser activity/all-session logout.
 Malformed JSON comes from a file body so the HTTP client's automatic JSON string
 encoding cannot turn a syntax-error case into valid JSON of the wrong type.
 
+MCP client sign-in contracts cover public authorization/resource discovery,
+the empty-body `/mcp` bearer challenge, invalid grant and PKCE requests, browser
+consent and client-revocation CSRF, and idempotent token revocation. The signed-in
+client-list and CSRF cases run before the journey logs out all browser sessions.
+Successful MCP authorization, token rotation and replay remain owned by the
+native HTTP/PostgreSQL sign-in tests.
+These Request/Response routes appear in `showurls`, but not in public OpenAPI;
+their catalog entries carry reviewed transport metadata without payload schemas.
+
 The Node transport journey creates one disposable Node with HTTP201, switches
 and restores the default, deletes/restores the same Node and reads back its
 state/address. It leaves the original default selected. Rejected lifecycle writes
