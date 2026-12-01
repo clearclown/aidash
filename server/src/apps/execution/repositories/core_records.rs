@@ -16,6 +16,15 @@ async fn sync_receipt_references(
 	let value = match record.kind.as_str() {
 		"transfer_out" if record.data["objects_released"] == true => serde_json::json!([]),
 		"transfer_out" => record.data["description"]["files"].clone(),
+		// A delivery to the Home (ADR 0139) commits into Thread Attachments,
+		// which hold their own objects: its receipt names attachments, not
+		// stored files, so it keeps no blob reference.
+		"transfer_in"
+			if record.state == "committed"
+				&& record.data["receipt"].get("message_id").is_some() =>
+		{
+			serde_json::json!([])
+		}
 		"transfer_in" if record.state == "committed" => record.data["receipt"]["files"].clone(),
 		"collaboration" => record.data["receipt"]["files"].clone(),
 		_ => return Ok(()),
