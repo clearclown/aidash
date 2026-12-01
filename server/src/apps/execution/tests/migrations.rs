@@ -236,6 +236,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0086_configurator_review_tool"),
 	("registry", "0087_configurator_scratch_tool"),
 	("registry", "0095_browser_tools"),
+	("registry", "0096_model_config_keys"),
 	("registry", "0097_remove_plugin_and_completion_limits"),
 ];
 
@@ -2691,6 +2692,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("registry", "0086_configurator_review_tool"),
 			("registry", "0087_configurator_scratch_tool"),
 			("registry", "0095_browser_tools"),
+			("registry", "0096_model_config_keys"),
 			("registry", "0097_remove_plugin_and_completion_limits"),
 		])
 		.await;
@@ -7644,6 +7646,7 @@ async fn keyless_definitions_move_to_openai_compatible_and_reverse(
 	fixture
 		.migrate_excluding(&[
 			("registry", "0083_keyless_openai_compatible"),
+			("registry", "0096_model_config_keys"),
 			("registry", "0097_remove_plugin_and_completion_limits"),
 			("knowledge", "0061_keyless_openai_compatible"),
 			("knowledge", "0062_thread_index_fallback"),

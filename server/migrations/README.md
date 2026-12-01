@@ -1075,8 +1075,10 @@ Federation retains its pre-existing separate `0007_model_state` leaf alongside
 
 `registry/0083_keyless_openai_compatible` and `knowledge/0061_keyless_openai_compatible` (after `knowledge/0060_engine_job_error_detail`) move Keyless definitions to `provider: "openai_compatible"` (#1169), so a Keyless endpoint receives only OpenAI-compatible fields. Each first extends the provider allowlist of the current CHECK read from the catalog (`registry_model_config` and `registry_embedding_config`; `semantic_indexes_revision`), which Reinhardt cannot express, so that DDL is SQL that raises when its anchor is missing. Each then rewrites stored rows without a grant with Reinhardt Query output checked by `migrationseeds` (`registry::services::keyless_provider_backfill`, `knowledge::services::keyless_embedding_backfill`): models on `openrouter` without `provider_credential` and `plan_connection`, and embeddings on `openrouter` or `openai` without `provider_credential`, in `registry`, `registry_requests` and the embedding of `semantic_indexes` specs. A Keyless model also loses its `provider_route` and an explicit `cache_mode`, which only an OpenRouter route can use. The `registry` rewrite runs in Deployment Scope with the Marketplace fence disabled, as in `registry/0054`; published Marketplace versions keep their original content, so an affected one needs republication. The reverse restores `openrouter` on models and `openai` on embeddings before narrowing the checks; it cannot restore the removed keys or which embeddings said `openrouter`.
 
+`registry/0096_model_config_keys` (after `registry/0095_browser_tools`) admits three ModelConfig keys that Registry validation already accepted but `registry_model_config` refused with a CheckViolation (#1242): `wire_api` (ADR 0103), `reasoning_passback` (#942) and `provider_max_output_tokens`. It adds the keys after `request_estimator` in the current allowlist read from `pg_get_constraintdef`, raising if the anchor is missing; a catalog-driven CHECK edit has no typed Reinhardt operation, so only that DDL is SQL. Typed checks then limit the values: `registry_model_wire_api` to `chat` or `responses`, `registry_model_reasoning_passback` to a boolean, and `registry_model_provider_max_output_tokens` to an integer from 1 to 4294967295 (each may also be `null`). Rollback refuses with SQLSTATE `55000` while any model Definition carries one of the keys, then removes exactly those allowlist entries.
+
 `registry/0097_remove_plugin_and_completion_limits` (after
-`registry/0095_browser_tools`) removes the Agent Plugin and Completion
+`registry/0096_model_config_keys`) removes the Agent Plugin and Completion
 Check count ceilings from the Agent config validator. The repair allowance defaults to 3 and
 accepts the full range of the Rust `u32` field.
 
@@ -1219,4 +1221,3 @@ Issue #1181 adds `registry/0095_browser_tools`, which admits the Agent Browser's
 
 `execution/0187_plugin_data_file_count` (after
 `execution/0186_handover_previews_state`) removes the file count ceiling on saved plugin
-data. The table still limits file content to 64 MiB and the packed value to 72 MiB.

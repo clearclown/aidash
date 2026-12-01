@@ -4,7 +4,7 @@ use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
 	Migration::new("0097_remove_plugin_and_completion_limits", "registry")
-		.add_dependency("registry", "0095_browser_tools")
+		.add_dependency("registry", "0096_model_config_keys")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::RunSQL {
