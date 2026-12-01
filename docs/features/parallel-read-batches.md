@@ -41,16 +41,21 @@ gate, keep `AIDASH_TOOL_PARALLELISM` at 1 until every worker is upgraded
 A provider must declare a tool concurrency-safe. Read-only effect or replay
 safety alone does not make a tool eligible. The initial set:
 
-| Tool          | Resource claim                                | Output bound                             |
-| ------------- | --------------------------------------------- | ---------------------------------------- |
-| `file_read`   | Working Area, shared                          | `max_bytes`, at most the Node read limit |
-| `file_search` | Working Area, shared                          | Node search byte limit                   |
-| `skill_list`  | Pinned Skills, shared                         | Page size × Skill metadata               |
-| `skill_load`  | Working Area and Pinned Skills, **exclusive** | Skill package limits                     |
+| Tool          | Resource claim                                    | Output bound                             |
+| ------------- | ------------------------------------------------- | ---------------------------------------- |
+| `file_read`   | Run file sources, shared                          | `max_bytes`, at most the Node read limit |
+| `file_search` | Run file sources, shared                          | Node search byte limit                   |
+| `skill_list`  | Pinned Skills, shared                             | Page size × Skill metadata               |
+| `skill_load`  | Run file sources and Pinned Skills, **exclusive** | Skill package limits                     |
 
+Run file sources are the files a Run reads by `file_id`: its Reference set,
+Thread Attachments and Node Drive files. A `file_read` of a Scratch Space path
+or a `file_search` with `scope: "scratch"` waits on the Execution Pod and stays
+sequential: the Node's Scratch Space is a shared filesystem that other Tasks
+change concurrently ([ADR 0162](../adr/0162-each-node-has-a-shared-scratch-space.md)).
 `file_read` with `representation: "model_input"` stays sequential, because
 selecting model media changes the next request. `skill_load` updates the Run's
-loaded-Skill markers under an exclusive Working Area lock, so a load never
+loaded-Skill markers under an exclusive lock on the Run's file sources, so a load never
 shares a batch with another load, a list, or a file read or search.
 
 Registry configuration can only lower this declaration. A descriptor, or a Tool
@@ -113,7 +118,8 @@ sequential calls.
 
 ## Read receipts
 
-Each `file_read` and `file_search` result carries the Working Area revision and
-generation it actually read. Calls in one batch can observe different
+Each batched `file_read` and `file_search` result carries the revision of the
+file source it actually read, where the source has one. Scratch Space files
+have no revision: they are read live. Calls in one batch can observe different
 revisions, and a batch never claims a consistent snapshot across calls or
 external services.
