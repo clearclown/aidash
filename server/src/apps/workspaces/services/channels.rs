@@ -58,8 +58,7 @@ impl Channels {
 			)
 			.await?;
 			let delivered = if let Some(root) = root.filter(|_| inserted) {
-				posting::deliver(&self.runtime, &mut lease, root, &message).await?;
-				true
+				posting::deliver(&self.runtime, &mut lease, root, &message).await?
 			} else {
 				false
 			};

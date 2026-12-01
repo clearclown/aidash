@@ -2050,6 +2050,65 @@ async fn queued_terminal_transitions_reject_new_run_messages(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn composer_message_to_a_cancelled_unended_root_task_is_kept_undelivered(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Arrange: the Root Task's Run is cancelled but the Task has not ended yet.
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (status, created) = common::post(&app, &token, "/api/threads", json!({
+		"title":"Cancelling","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
+	})).await;
+	assert_eq!(status, 200, "{created}");
+	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	f.store
+		.control(
+			&TEST_FIXTURE,
+			run.id,
+			aidash_server::domain::RunControlAction::Cancel,
+		)
+		.await
+		.unwrap();
+	let task = f.store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+	assert!(!task.status.is_terminal(), "{}", task.status.as_str());
+
+	// Act
+	let (status, body) = common::post(
+		&app,
+		&token,
+		&format!("/api/threads/{}/channel-messages", run.thread_id),
+		json!({"content":"while cancelling","idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+
+	// Assert: the message is kept in the Thread, not delivered, and no
+	// successor Root Task starts while the cancelled one settles.
+	assert_eq!(status, 200, "{body}");
+	assert!(
+		f.store
+			.snapshot(&TEST_FIXTURE, run.thread_id)
+			.await
+			.unwrap()
+			.messages
+			.iter()
+			.any(|message| message.content == "while cancelling")
+	);
+	assert!(
+		f.store
+			.run_inputs(&TEST_FIXTURE, run.id)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	assert_eq!(f.store.runs(&TEST_FIXTURE).await.unwrap().len(), 1);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn expired_worker_lease_cannot_begin_final_completion(
 	#[future(awt)]
 	#[from(common::native_application)]
