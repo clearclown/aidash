@@ -1757,7 +1757,15 @@ async fn person_deletion_marks_transitive_facts_and_notifies_the_active_reader(
 					let deleted = "The staging deploy key rotates every quarter.";
 					let first = learn(&b, &source, &[deleted], "staging deploy key").await[0];
 					let reader = b
-						.delegate(task_in_thread(&b, thread, "Staging deploy key", "").await)
+						.delegate(
+							task_in_thread(
+								&b,
+								thread,
+								"Staging deploy key",
+								"Check this before Friday.",
+							)
+							.await,
+						)
 						.await;
 					let quote = "The warehouse dispatch schedule allows same-day orders.";
 					let unrelated = "Invoices are settled by bank transfer.";
@@ -1768,7 +1776,13 @@ async fn person_deletion_marks_transitive_facts_and_notifies_the_active_reader(
 
 					let downstream = b
 						.delegate(
-							task_in_thread(&b, thread, "Warehouse dispatch schedule", "").await,
+							task_in_thread(
+								&b,
+								thread,
+								"Warehouse dispatch schedule",
+								"Check this before Friday.",
+							)
+							.await,
 						)
 						.await;
 					let invoice = "Warehouse dispatch logs use consecutive numbers.";
@@ -1780,7 +1794,13 @@ async fn person_deletion_marks_transitive_facts_and_notifies_the_active_reader(
 
 					let active = b
 						.delegate(
-							task_in_thread(&b, thread, "Warehouse dispatch schedule", "").await,
+							task_in_thread(
+								&b,
+								thread,
+								"Warehouse dispatch schedule",
+								"Check this before Friday.",
+							)
+							.await,
 						)
 						.await;
 					let worker = Harness {
