@@ -33,21 +33,27 @@ type Added = {
   attachment: ReferenceEntry;
 };
 
-/** A PDF is read by the parser after the request returns; wait for its pages. */
+/** How long to wait before asking again about a document being extracted. */
+const EXTRACTION_POLL_MS = 2000;
+
+/**
+ * A PDF is read by the parser after the request returns; wait for its pages.
+ * There is no time limit: a whole book takes as long as its pages do, and an
+ * extraction the Runner cannot do yet is tried again later by the server.
+ */
 async function settled(reference: AddedReference) {
   let current = reference;
-  for (
-    let attempt = 0;
-    current.state === "extracting" && attempt < 90;
-    attempt++
-  ) {
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-    current = await apiFetch<AddedReference>(
-      `/api/references/${reference.reference_id}`,
+  while (current.state === "extracting") {
+    await new Promise((resolve) => setTimeout(resolve, EXTRACTION_POLL_MS));
+    current = await whenRateAllows(() =>
+      apiFetch<AddedReference>(`/api/references/${reference.reference_id}`),
     );
   }
   return current;
 }
+
+/** States after which an Agent can read a Reference file. */
+const READABLE = new Set(["ready", "non_extractable"]);
 
 /** Adds a whole folder of documents and hands back entries for a Source. */
 export function ReferenceFolder({
@@ -69,9 +75,11 @@ export function ReferenceFolder({
     setNotices([]);
     let references: ReferenceEntry[] = [];
     const messages: string[] = [];
+    const extracting: { path: string; reference: AddedReference }[] = [];
     try {
-      // One file at a time, each in resumable parts (tus 1.0), so a folder of
-      // any size never sits in memory and an interrupted file resumes.
+      // Every file is sent first, one at a time in resumable parts (tus 1.0),
+      // so a folder of any size never sits in memory and an interrupted file
+      // resumes; extraction then runs on the server for all of them at once.
       const added = new Map<string, string>();
       for (const { path, file } of chosen) {
         const upload_id = await uploadFile(file);
@@ -89,26 +97,49 @@ export function ReferenceFolder({
         }
         added.set(result.attachment.reference_id, path);
         references = mergeReferences(references, [result.attachment]);
-        const reference = await settled(result.reference);
-        const notice = pagesWithoutTextNotice(
-          reference.pages_without_text,
-          reference.page_count,
-          ja,
-        );
-        if (notice) messages.push(`${path}: ${notice}`);
-        const skipped = skippedPagesNotice(reference.skipped_pages, ja);
-        if (skipped) messages.push(`${path}: ${skipped}`);
+        extracting.push({ path, reference: result.reference });
       }
       setFiles([]);
       setExcluded(new Set());
     } catch (e) {
       setError(String(e));
-    } finally {
-      // What was added before a failure stays usable.
-      setNotices(messages);
-      if (references.length) onAdded(references);
-      setBusy(false);
     }
+    // What was added stays usable, before and whatever its extraction does.
+    if (references.length) onAdded(references);
+    setNotices([...messages]);
+    const outcomes = await Promise.allSettled(
+      extracting.map(({ reference }) => settled(reference)),
+    );
+    outcomes.forEach((outcome, index) => {
+      const { path } = extracting[index];
+      if (outcome.status === "rejected") {
+        messages.push(
+          ja
+            ? `${path}: 抽出の状態を確認できませんでした。まだ抽出中の可能性があります。後で確認してください。`
+            : `${path}: its extraction could not be checked and may still be running; check it later.`,
+        );
+        return;
+      }
+      const reference = outcome.value;
+      if (!READABLE.has(reference.state)) {
+        messages.push(
+          ja
+            ? `${path}: 抽出できませんでした (${reference.state})。`
+            : `${path}: extraction failed (${reference.state}).`,
+        );
+        return;
+      }
+      const notice = pagesWithoutTextNotice(
+        reference.pages_without_text,
+        reference.page_count,
+        ja,
+      );
+      if (notice) messages.push(`${path}: ${notice}`);
+      const skipped = skippedPagesNotice(reference.skipped_pages, ja);
+      if (skipped) messages.push(`${path}: ${skipped}`);
+    });
+    setNotices(messages);
+    setBusy(false);
   };
   return (
     <>
