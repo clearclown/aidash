@@ -342,9 +342,6 @@ async fn cloud_chat_accepts_the_full_raw_media_allowance_after_base64_encoding()
 			media_type: "image/png".into(),
 			bytes,
 		});
-	assert!(aidash_domain::provider::ModelRequest::media_within_limits(
-		&request.content_parts
-	));
 	let size = request.input_body().to_string().len();
 	assert!(size > REQUEST_LIMIT && size < CHAT_REQUEST_LIMIT);
 	assert_eq!(

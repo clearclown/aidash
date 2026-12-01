@@ -759,9 +759,9 @@ impl Environment<'_> {
 								.collect::<Vec<_>>();
 							let own = aidash_domain::registry::knowledge::visible_documents(&own)?;
 							let own = own.as_array().expect("visible documents are a list");
-							for index in 0..own.len() {
+							for (index, document) in own.iter().enumerate() {
 								let pointer = format!("/{}", reference_offset + index);
-								if content.pointer(&pointer) != Some(&own[index]) {
+								if content.pointer(&pointer) != Some(document) {
 									return Err(aidash_application::Error::Conflict(
 										"private source document placement changed".into(),
 									));

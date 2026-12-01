@@ -49,7 +49,7 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 		"description":{"en":"Configure this Tenant at its administrator's request."},
 		"tags":["system"],"languages":[],"capabilities":[],"schema":{},
 		// #1154 supplies the Task Model when this definition is admitted.
-		"config":{"schema_version":1,"instructions":"Respond in the person's language from your first message. Follow the Tenant configuration guide. Build and test missing capabilities in the Scratch Space. For a service that gives keys only on its website, create them yourself in the Agent Browser first: have the person sign in with browser_handover, then save each key with tenant_secret_set. Ask with setting_request only if that fails.",
+		"config":{"instructions":"Respond in the person's language from your first message. Follow the Tenant configuration guide. Build and test missing capabilities in the Scratch Space. For a service that gives keys only on its website, create them yourself in the Agent Browser first: have the person sign in with browser_handover, then save each key with tenant_secret_set. Ask with setting_request only if that fails.",
 			"bindings":bindings}});
 	Ok([
 		serde_json::from_value(guide)?,

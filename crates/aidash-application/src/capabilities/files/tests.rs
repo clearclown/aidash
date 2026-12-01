@@ -757,8 +757,8 @@ async fn an_agent_attachment_takes_the_type_of_a_generated_html_file() {
 		.await
 		.unwrap();
 
-	assert_eq!(attachments[0].0.media_type, "text/html");
-	assert_eq!(attachments[0].1, b"abcdefgh");
+	assert_eq!(attachments.files[0].0.media_type, "text/html");
+	assert_eq!(attachments.part(0, 0).await.unwrap(), b"abcdefgh");
 }
 
 #[tokio::test]
