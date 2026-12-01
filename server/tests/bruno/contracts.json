@@ -33905,7 +33905,7 @@
     "method": "GET",
     "name": "execution-get",
     "path": "/api/executions/{id}",
-    "query_parameters": ["offset"],
+    "query_parameters": ["model_calls_after", "offset", "stints_after"],
     "responses": {
       "200": {
         "definitions": {
@@ -37345,6 +37345,14 @@
                   }
                 ]
               },
+              "next_model_calls_after": {
+                "description": "Cursor for the next page of Model Calls, when more are available.",
+                "type": ["string", "null"]
+              },
+              "next_stints_after": {
+                "description": "Cursor for the next page of Stints without calls, when more are available.",
+                "type": ["string", "null"]
+              },
               "provider_tool_activity": {
                 "description": "Original provider-owned activity, newest first, paged by inspection offset.",
                 "items": {
@@ -37357,7 +37365,7 @@
               },
               "stints": {
                 "default": [],
-                "description": "Awake stretches of this execution, in start order.",
+                "description": "Up to 100 Stints without calls and the owners of up to 100 Model Calls, in\nstart order. A Stint with calls can span call pages. When merging pages,\nmerge its `model_calls` by ID and retain calls from earlier pages.",
                 "items": {
                   "$ref": "#/components/schemas/Stint"
                 },
@@ -38660,6 +38668,462 @@
               "expected_digest"
             ],
             "type": "object"
+          },
+          "StandingDecline": {
+            "additionalProperties": false,
+            "description": "A decision scoped to this Run, matched only after the same refusal occurs.",
+            "properties": {
+              "by": {
+                "description": "The subject on this Node, or `home` for a decision from the Run's Home.",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/RefusalKind"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": ["tool", "kind", "by"],
+            "type": "object"
+          },
+          "EvidenceItem": {
+            "additionalProperties": false,
+            "description": "One admitted piece of per-step evidence: an entry of a collection, or a\nwhole field, of one pinned key.",
+            "properties": {
+              "content": {},
+              "digest": {
+                "description": "Digest of the key, field and content. It identifies the item after\nits content was offloaded, so a later step never appends it again.",
+                "type": "string"
+              },
+              "field": {
+                "description": "The field of the key's object the item belongs to; absent when the key\nholds a list.",
+                "type": ["string", "null"]
+              },
+              "key": {
+                "description": "The pinned key, such as `thread` or `run_messages`.",
+                "type": "string"
+              },
+              "listed": {
+                "description": "Whether the item is one entry of a list rather than a whole field.",
+                "type": "boolean"
+              }
+            },
+            "required": ["key", "digest", "content"],
+            "type": "object"
+          },
+          "OutageCadence": {
+            "description": "Retry interval for an external service or a plan allowance.",
+            "oneOf": [
+              {
+                "enum": ["service", "plan_allowance"],
+                "type": "string"
+              },
+              {
+                "description": "A Budget at its Hard Limit set to sleep (#1012): rechecked every hour\nuntil the window resets or a person raises the limit, with no deadline.",
+                "enum": ["budget"],
+                "type": "string"
+              }
+            ]
+          },
+          "OutageTracking": {
+            "additionalProperties": false,
+            "properties": {
+              "service": {
+                "type": "string"
+              },
+              "started_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "short_retries_exhausted": {
+                "description": "A semantic or service outage has entered its long retry cadence.",
+                "type": "boolean"
+              }
+            },
+            "required": ["service", "started_at"],
+            "type": "object"
+          },
+          "ChatTextField": {
+            "description": "The Chat message key plain reasoning text arrived under.",
+            "enum": ["reasoning", "reasoning_content"],
+            "type": "string"
+          },
+          "Reasoning": {
+            "description": "The reasoning of one accepted response, in the shape its transport returned\nand accepts back. A Chat request sends only Chat reasoning and a Responses\nrequest only Responses items; a Run never switches transport (ADR 0103).",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "Chat Completions `reasoning_details` entries: reasoning text, summaries,\nencrypted reasoning and signatures such as Gemini's.",
+                "properties": {
+                  "details": {
+                    "items": {},
+                    "type": "array"
+                  },
+                  "format": {
+                    "enum": ["chat_details"],
+                    "type": "string"
+                  }
+                },
+                "required": ["format", "details"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Plain Chat reasoning text, kept only when a route returns no\n`reasoning_details`. `field` is the message key it arrived under,\n`reasoning` or `reasoning_content`, and the key it is sent back under.",
+                "properties": {
+                  "field": {
+                    "$ref": "#/components/schemas/ChatTextField"
+                  },
+                  "format": {
+                    "enum": ["chat_text"],
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": ["format", "field", "text"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Responses `reasoning` output items, sent back before the turn's output.",
+                "properties": {
+                  "format": {
+                    "enum": ["responses"],
+                    "type": "string"
+                  },
+                  "items": {
+                    "items": {},
+                    "type": "array"
+                  }
+                },
+                "required": ["format", "items"],
+                "type": "object"
+              }
+            ]
+          },
+          "Lacking": {
+            "description": "Which side lacks a tool a remote Run called.",
+            "properties": {
+              "home": {
+                "type": "boolean"
+              },
+              "receiver": {
+                "type": "boolean"
+              }
+            },
+            "required": ["home", "receiver"],
+            "type": "object"
+          },
+          "ToolAsk": {
+            "additionalProperties": false,
+            "description": "The tool a remote Run's paused call needs and which sides lack it, recorded on the pause so\nthe people who hold the lists can be asked and can answer (ADR 0139).",
+            "properties": {
+              "key": {
+                "description": "The key the lists match, [`list_key`] of the called tool.",
+                "type": "string"
+              },
+              "lacking": {
+                "$ref": "#/components/schemas/Lacking"
+              }
+            },
+            "required": ["key", "lacking"],
+            "type": "object"
+          },
+          "StandingInstructions": {
+            "additionalProperties": false,
+            "description": "The Tenant and Node Instructions one Run works under, and the mission and\nprocedure of the Duty that started its Task, if one did (#1011).",
+            "properties": {
+              "duty": {
+                "description": "The Duty's mission and procedure, ranked after the Agent's own\ninstructions and Skills and above the task (ADR 0142).",
+                "type": "string"
+              },
+              "node": {
+                "type": "string"
+              },
+              "tenant": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "ModelCall": {
+            "properties": {
+              "ended_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ModelCallOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "owner": {
+                "$ref": "#/components/schemas/ModelCallOwner"
+              },
+              "purpose": {
+                "$ref": "#/components/schemas/ModelCallPurpose"
+              },
+              "request_digest": {
+                "description": "Digest of the first request for this logical call, retained across retries.",
+                "type": "string"
+              },
+              "started_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "usage": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ReportedUsage"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "purpose",
+              "owner",
+              "model",
+              "request_digest",
+              "outcome",
+              "usage",
+              "started_at",
+              "ended_at"
+            ],
+            "type": "object"
+          },
+          "ModelCallOutcome": {
+            "enum": ["accepted", "failed", "refused"],
+            "type": "string"
+          },
+          "ModelCallOwner": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["stint"],
+                    "type": "string"
+                  },
+                  "run_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "stint_id": {
+                    "description": "The Stint that first dispatched the logical Model Call.",
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "stint_id", "run_id"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["node"],
+                    "type": "string"
+                  },
+                  "node": {
+                    "type": "string"
+                  },
+                  "tenant": {
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "tenant", "node"],
+                "type": "object"
+              }
+            ]
+          },
+          "ModelCallPurpose": {
+            "enum": [
+              "compaction_summary",
+              "memory_role",
+              "workbench_test",
+              "mcp_sampling"
+            ],
+            "type": "string"
+          },
+          "ProviderCost": {
+            "description": "Provider cost in billionths of an OpenRouter credit.",
+            "properties": {
+              "nanocredits": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "upstream_nanocredits": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              }
+            },
+            "required": ["nanocredits", "upstream_nanocredits"],
+            "type": "object"
+          },
+          "ProviderIdentity": {
+            "additionalProperties": false,
+            "description": "Allowlisted response metadata. Missing or invalid fields remain unknown.",
+            "properties": {
+              "provider_request_id": {
+                "type": ["string", "null"]
+              },
+              "reported_model": {
+                "type": ["string", "null"]
+              },
+              "reported_provider": {
+                "type": ["string", "null"]
+              },
+              "reported_route": {
+                "type": ["string", "null"]
+              }
+            },
+            "type": "object"
+          },
+          "ReportedUsage": {
+            "description": "Usage exactly as the provider reported it. Scalar counts are `None` when\nomitted or invalid. An empty tool-use map means no counts were reported.",
+            "properties": {
+              "cache_read_tokens": {
+                "description": "Breakdown of `input_tokens` served from the provider's prompt cache.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "cache_write_tokens": {
+                "description": "Breakdown of `input_tokens` written to the provider's prompt cache.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "cost": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProviderCost"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "input_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "output_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "provider_identity": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProviderIdentity"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Only identities explicitly reported upstream, never requested values."
+              },
+              "reasoning_tokens": {
+                "description": "Breakdown of `output_tokens` spent on reasoning.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "server_tool_use": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "description": "Provider-owned tool counts; never added to token usage or Request Estimates.",
+                "type": "object"
+              }
+            },
+            "required": [
+              "server_tool_use",
+              "input_tokens",
+              "output_tokens",
+              "cache_read_tokens",
+              "cache_write_tokens",
+              "reasoning_tokens",
+              "cost",
+              "provider_identity"
+            ],
+            "type": "object"
+          },
+          "Stint": {
+            "description": "One awake stretch and its auxiliary requests in execution inspection.",
+            "properties": {
+              "agent_id": {
+                "type": "string"
+              },
+              "agent_version": {
+                "type": "string"
+              },
+              "end_reason": {
+                "type": ["string", "null"]
+              },
+              "ended_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "model_calls": {
+                "items": {
+                  "$ref": "#/components/schemas/ModelCall"
+                },
+                "type": "array"
+              },
+              "node": {
+                "type": "string"
+              },
+              "started_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "node",
+              "agent_id",
+              "agent_version",
+              "started_at",
+              "ended_at",
+              "end_reason",
+              "model_calls"
+            ],
+            "type": "object"
+          },
+          "HomePollBackoff": {
+            "description": "Polling cadence of a Run waiting on its Home. Persisted with the wait so\nreleasing the worker or restarting the receiver does not restart the cadence.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "schema": {

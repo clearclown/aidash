@@ -97,9 +97,10 @@ ChatGPT plan does not supply that binding or change its data handling.
 
 The dashboard identifies applicable calls with **Using ChatGPT plan** and links
 to [ChatGPT usage settings](https://chatgpt.com/settings/usage). The owner can
-review their allowance and per-app limits there. An exhausted allowance or
-app limit fails the Run; Aidash never switches to OpenRouter or another
-subject's connection. Repeated sign-in does not restore an exhausted allowance.
+review their allowance and per-app limits there. When the plan allowance or
+per-app limit is reached, the Run shows a ChatGPT plan usage limit in Outage Wait
+and retries hourly. After 24 hours it pauses for manual resumption (ADR 0129).
+The Run keeps using the same Plan Connection.
 
 Connection settings and a persistent dashboard notice distinguish a connection
 that needs reconnection from an ineligible account. Refresh occurs only when a

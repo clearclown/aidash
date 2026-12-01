@@ -1,11 +1,10 @@
 //! Management use cases.
 use crate::{
 	Error, Result,
-	apps::execution::serializers::runs::RunDetails,
+	apps::execution::serializers::runs::{RunDetails, RunDetailsQuery},
 	apps::execution::serializers::state::StateResponse,
 	apps::federation::remote::serializers::actions::SentResponse,
 	apps::identity::serializers::session::AccessProfile,
-	apps::workspaces::serializers::tasks::PageQuery,
 	authorization::{execution, identity::Actor, interaction},
 	domain::*,
 	federation::Federation,
@@ -259,14 +258,14 @@ impl HarnessManagement {
 		&self,
 		actor: Actor,
 		id: Uuid,
-		page: PageQuery,
+		page: RunDetailsQuery,
 	) -> Result<RunDetails> {
 		let f = self.runtime.clone();
 		// Run details are Tenant content: an administrator reads none (#484).
 		let Actor::Subject(identity) = actor else {
 			return Err(Error::Forbidden);
 		};
-		let mut details = execution::details_page(&f, &identity, id, page.offset).await?;
+		let mut details = execution::details_page(&f, &identity, id, page.into_page()?).await?;
 		details.media_input_routes = f.run_media_input_routes(&details.run).await?;
 		Ok(details)
 	}

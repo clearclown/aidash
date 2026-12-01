@@ -528,7 +528,7 @@ async fn reversing_connection_accounting_restores_the_scoped_receipt_table(
 		.await
 		.unwrap();
 	let plugin_data_bounds = source
-		.get_migration("execution", "0169_plugin_data_file_count")
+		.get_migration("execution", "0170_plugin_data_file_count")
 		.await
 		.unwrap();
 	let owner = database.owner_connection.clone();
