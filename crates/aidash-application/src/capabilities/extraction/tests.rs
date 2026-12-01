@@ -10,6 +10,10 @@ struct Runner {
 	summary: Value,
 	outputs: BTreeMap<&'static str, Vec<u8>>,
 	part: usize,
+	/// The status the extraction (not the count) ends with.
+	status: &'static str,
+	/// Whether the staging of the original is refused.
+	refuse_inputs: bool,
 	calls: Mutex<Vec<String>>,
 	staged: Mutex<Vec<u8>>,
 	commands: Mutex<BTreeMap<String, Value>>,
@@ -22,6 +26,8 @@ impl Runner {
 			summary,
 			outputs: outputs.iter().cloned().collect(),
 			part: 3,
+			status: "completed",
+			refuse_inputs: false,
 			calls: Mutex::default(),
 			staged: Mutex::default(),
 			commands: Mutex::default(),
@@ -51,6 +57,9 @@ impl RunnerTransport for Runner {
 			return Ok(json!({"status":"awaiting_files"}));
 		}
 		if path.contains("/inputs/") {
+			if self.refuse_inputs {
+				return Err(Error::External("staging refused".into()));
+			}
 			let data = STANDARD
 				.decode(body.unwrap()["data"].as_str().unwrap())
 				.unwrap();
@@ -62,6 +71,9 @@ impl RunnerTransport for Runner {
 		}
 		if path.ends_with("/ack") {
 			return Ok(json!({"acknowledged":true}));
+		}
+		if path.ends_with("/cancel") {
+			return Ok(json!({"status":"cancelled","termination_confirmed":true}));
 		}
 		if let Some((path, offset)) = path.split_once("?offset=") {
 			let object = path.rsplit('/').next().unwrap();
@@ -76,10 +88,10 @@ impl RunnerTransport for Runner {
 		}
 		let operation = path.rsplit('/').next().unwrap();
 		let command = self.commands.lock().unwrap()[operation].clone();
-		let summary = if command["code"].as_str().unwrap().ends_with("--count") {
-			&self.count
+		let (summary, status) = if command["code"].as_str().unwrap().ends_with("--count") {
+			(&self.count, "completed")
 		} else {
-			&self.summary
+			(&self.summary, self.status)
 		};
 		let files = command["outputs"]
 			.as_array()
@@ -93,7 +105,7 @@ impl RunnerTransport for Runner {
 				})
 			})
 			.collect::<Vec<_>>();
-		Ok(json!({"status":"completed","termination_confirmed":true,
+		Ok(json!({"status":status,"termination_confirmed":true,
 			"stdout":STANDARD.encode(summary.to_string()),"truncated":false,"files":files}))
 	}
 }
@@ -212,6 +224,60 @@ async fn a_document_the_count_cannot_open_settles_without_an_extraction() {
 		.unwrap();
 	assert_eq!(held.extracted.summary.state, "encrypted");
 	assert_eq!(runner.commands.lock().unwrap().len(), 1);
+}
+
+#[rstest::rstest]
+#[case::failed("failed")]
+#[case::cancelled("cancelled")]
+#[case::uncertain("uncertain")]
+#[tokio::test(start_paused = true)]
+async fn an_operation_the_runner_ended_is_retried_not_settled_as_unreadable(
+	#[case] status: &'static str,
+) {
+	// Arrange
+	let mut runner = Runner::new(json!({"state":"ready","page_count":1}), &[]);
+	runner.status = status;
+	let document = b"%PDF-1.7".to_vec();
+	let shot = OneShot {
+		transport: &runner,
+		tenant: "acme",
+	};
+
+	// Act
+	let error = extract_held(&shot, &mut Bytes(document.clone()), &original(&document))
+		.await
+		.unwrap_err();
+
+	// Assert
+	assert!(
+		matches!(&error, Error::Conflict(message) if message.starts_with("RUNTIME_UNAVAILABLE")),
+		"{error:?}"
+	);
+	assert!(runner.calls().last().unwrap().ends_with("/ack"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_operation_given_up_on_is_cancelled_and_acknowledged() {
+	// Arrange
+	let mut runner = Runner::new(json!({}), &[]);
+	runner.refuse_inputs = true;
+	let document = b"%PDF-1.7".to_vec();
+	let shot = OneShot {
+		transport: &runner,
+		tenant: "acme",
+	};
+
+	// Act
+	let error = extract_held(&shot, &mut Bytes(document.clone()), &original(&document))
+		.await
+		.unwrap_err();
+
+	// Assert
+	assert!(matches!(&error, Error::External(_)), "{error:?}");
+	let calls = runner.calls();
+	let tail = &calls[calls.len() - 2..];
+	assert!(tail[0].ends_with("/cancel"), "{calls:?}");
+	assert!(tail[1].ends_with("/ack"), "{calls:?}");
 }
 
 #[tokio::test(start_paused = true)]

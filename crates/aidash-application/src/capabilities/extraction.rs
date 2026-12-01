@@ -264,16 +264,32 @@ fn terminal(observed: &Value) -> bool {
 }
 
 /// Run one operation to its end and return what the Runner observed. The
-/// caller fetches outputs before [`acknowledge`] releases them.
+/// caller fetches outputs before [`acknowledge`] releases them. An operation
+/// this gives up on after creating it is cancelled and, once it ends,
+/// acknowledged, so the Runner does not keep its record and files.
 async fn run(
 	port: &mut dyn OneShotPort,
 	original: &Original,
 	request: &OperationRequest<'_>,
 ) -> Result<Value> {
-	let path = format!("/v1/operations/{}", request.operation);
-	let mut observed = port
+	let observed = port
 		.request("POST", "/v1/operations", Some(request.body()))
 		.await?;
+	let result = drive(port, original, request, observed).await;
+	if result.is_err() {
+		abandon(port, request.operation, request.digest).await;
+	}
+	result
+}
+
+/// Stage the original, start the operation and wait for its end.
+async fn drive(
+	port: &mut dyn OneShotPort,
+	original: &Original,
+	request: &OperationRequest<'_>,
+	mut observed: Value,
+) -> Result<Value> {
+	let path = format!("/v1/operations/{}", request.operation);
 	if observed["status"] == "awaiting_files" {
 		let mut offset = 0_u64;
 		while offset < original.size {
@@ -305,7 +321,6 @@ async fn run(
 			));
 		}
 		if tokio::time::Instant::now() >= deadline {
-			let _ = port.request("POST", &format!("{path}/cancel"), None).await;
 			return Err(Error::Conflict(
 				"RUNTIME_UNAVAILABLE: the Runner did not settle the operation after its time"
 					.into(),
@@ -316,6 +331,46 @@ async fn run(
 		observed = port.request("GET", &path, None).await?;
 	}
 	Ok(observed)
+}
+
+/// Cancel an operation given up on and acknowledge it once it ends. The
+/// Runner acknowledges only an ended operation, so a short wait follows the
+/// cancel; one that has not ended by then stays for the Runner's own cleanup.
+async fn abandon(port: &mut dyn OutputTransfer, operation: Uuid, digest: &str) {
+	let path = format!("/v1/operations/{operation}");
+	let mut observed = port
+		.request("POST", &format!("{path}/cancel"), None)
+		.await
+		.unwrap_or(Value::Null);
+	let mut pause = std::time::Duration::from_millis(250);
+	for _ in 0..ABANDON_POLLS {
+		if terminal(&observed) {
+			acknowledge(port, operation, digest).await;
+			return;
+		}
+		tokio::time::sleep(pause).await;
+		pause = (pause * 2).min(std::time::Duration::from_secs(2));
+		observed = port
+			.request("GET", &path, None)
+			.await
+			.unwrap_or(Value::Null);
+	}
+	tracing::warn!(%operation, "a cancelled one-shot Runner operation did not end in time to be acknowledged");
+}
+
+/// How often [`abandon`] looks for the end of a cancelled operation: about
+/// ten seconds in all.
+const ABANDON_POLLS: usize = 8;
+
+/// A terminal operation that did not complete: the Runner, not the document,
+/// ended it (a killed or timed-out sandbox, a cancel, a lost outcome). The
+/// document reads as unreadable only from a completed operation's summary, so
+/// this is an error the caller retries.
+fn ended_without_completing(observed: &Value) -> Error {
+	Error::Conflict(format!(
+		"RUNTIME_UNAVAILABLE: the Runner operation ended {}",
+		observed["status"].as_str().unwrap_or("without a status")
+	))
 }
 
 /// Release a terminal operation's record and files on the Runner.
@@ -365,9 +420,10 @@ pub async fn count(port: &mut dyn OneShotPort, original: &Original) -> Result<Co
 	let request = one_shot_request(original, &code, seconds, 0, &[], &digest);
 	let observed = run(port, original, &request).await?;
 	acknowledge(port, request.operation, &digest).await;
-	let summary = (observed["status"] == "completed")
-		.then(|| rules::summary::<CountSummary>(&observed))
-		.flatten();
+	if observed["status"] != "completed" {
+		return Err(ended_without_completing(&observed));
+	}
+	let summary = rules::summary::<CountSummary>(&observed);
 	Ok(match summary {
 		Some(CountSummary {
 			units: Some(units),
@@ -414,8 +470,9 @@ impl Held {
 
 /// Count and extract `original` on the Runner and leave its text there, so
 /// the caller can decide what to do before streaming it with [`stream_text`].
-/// Call [`release`] once done. An extraction that fails settles with
-/// `extraction_failed` rather than an error.
+/// Call [`release`] once done. A completed extraction whose summary says the
+/// document could not be read settles with `extraction_failed`; an operation
+/// the Runner ended without completing is an error, tried again later.
 pub async fn extract_held(
 	shot: &OneShot<'_>,
 	source: &mut dyn OriginalSource,
@@ -440,10 +497,13 @@ pub async fn extract_held(
 	let outputs = [rules::EXTRACTION_OUTPUT, rules::OUTLINE_OUTPUT];
 	let request = one_shot_request(original, &code, seconds, units, &outputs, &digest);
 	let observed = run(&mut port, original, &request).await?;
-	let finished = (observed["status"] == "completed")
-		.then(|| finished(&observed))
-		.flatten();
-	let Some((summary, text)) = finished else {
+	if observed["status"] != "completed" {
+		acknowledge(&mut port, request.operation, &digest).await;
+		return Err(ended_without_completing(&observed));
+	}
+	// A completed operation without a whole summary is the document's doing:
+	// the script prints one for every document it can read.
+	let Some((summary, text)) = finished(&observed) else {
 		acknowledge(&mut port, request.operation, &digest).await;
 		return Ok(Held::settled("extraction_failed".into()));
 	};
