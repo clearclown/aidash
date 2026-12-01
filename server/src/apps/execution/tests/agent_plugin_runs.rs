@@ -1480,11 +1480,12 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 		Expr::value(digest),
 		Expr::value(now),
 	]);
-	sqlx::query(&calls.to_string(PostgresQueryBuilder))
+	// The single call names a Stint inserted here, so Stints go first.
+	sqlx::query(&stints.to_string(PostgresQueryBuilder))
 		.execute(pool)
 		.await
 		.unwrap();
-	sqlx::query(&stints.to_string(PostgresQueryBuilder))
+	sqlx::query(&calls.to_string(PostgresQueryBuilder))
 		.execute(pool)
 		.await
 		.unwrap();
