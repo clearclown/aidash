@@ -591,6 +591,15 @@ pub(crate) async fn copy(
 			.await?;
 		let state = ExtractionState::parse(&row.state)
 			.ok_or_else(|| Error::Invalid("invalid Reference Document extraction".into()))?;
+		// Only the person who registered the original may cancel or retry
+		// it, so a copy's unsettled extraction starts afresh: its own worker
+		// tries it at once.
+		let (state, waits, retry_at) = match state {
+			ExtractionState::Extracting | ExtractionState::Cancelled => {
+				(ExtractionState::Extracting, 0, None)
+			}
+			settled => (settled, row.waits, row.retry_at),
+		};
 		let (sql, values) = Query::insert()
 			.into_table(table())
 			.columns(
@@ -628,8 +637,8 @@ pub(crate) async fn copy(
 				reinhardt::query::IntoValue::into_value(row.details),
 				reinhardt::query::IntoValue::into_value(row.text_size),
 				reinhardt::query::IntoValue::into_value(row.text_sha256),
-				reinhardt::query::IntoValue::into_value(row.waits),
-				reinhardt::query::IntoValue::into_value(row.retry_at),
+				reinhardt::query::IntoValue::into_value(waits),
+				reinhardt::query::IntoValue::into_value(retry_at),
 				reinhardt::query::IntoValue::into_value(now),
 			])
 			.build(PostgresQueryBuilder);
