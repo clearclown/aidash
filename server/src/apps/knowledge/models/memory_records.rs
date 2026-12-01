@@ -252,6 +252,9 @@ pub struct MemoryModelAttempt {
 	pub provider_usage: Option<Json<Value>>,
 	#[field]
 	pub ordinal: i32,
+	/// Whether the first attempt at this ordinal used keyword fallback for Thread index search.
+	#[field(default = false)]
+	pub thread_index_fallback: bool,
 	/// The Retry Cycle the attempt was charged in (ADR 0057).
 	#[field(default = 0)]
 	pub cycle: i32,
