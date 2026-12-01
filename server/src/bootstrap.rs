@@ -2589,8 +2589,6 @@ pub(crate) fn activation_broker_configuration(
 	aidash_integrations::activation::Configuration {
 		namespace: settings.namespace.clone(),
 		bootstrap: settings.bootstrap,
-		max_age: settings.max_age,
-		max_bytes: settings.max_bytes,
 		replicas: settings.replicas,
 	}
 }
@@ -2616,6 +2614,7 @@ pub(crate) fn activation_driver(
 		aidash_harness::activation::Settings {
 			recovery: settings.recovery,
 			fallback: settings.fallback,
+			status: settings.status,
 			test_pause_file: settings.test_pause_file,
 			test_after_ack_pause_file: settings.test_after_ack_pause_file,
 		},

@@ -1551,7 +1551,7 @@ async fn configure_semantic(
 		// ADR 0104), so it meets the strictest Data Protection Level.
 		a.store.keyless.permit_origin_of(&endpoint).unwrap();
 		a.store.keyless.declare_hosted_origin_of(&endpoint).unwrap();
-		json!({"provider":"openai","endpoint":endpoint,"model":"home-vector","model_version":"1","dimensions":3})
+		json!({"provider":"openai_compatible","endpoint":endpoint,"model":"home-vector","model_version":"1","dimensions":3})
 	};
 	let (status, body) = request(app, token, "POST", "/api/registry", json!({"id":"home-embedding","version":"1.0.0","kind":"embedding","name":{"en":"Home embedding"},"description":{"en":"Deterministic semantic fixture"},"config":embedding})).await;
 	assert_eq!(status, 200, "{body}");

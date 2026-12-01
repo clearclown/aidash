@@ -60,6 +60,22 @@ def observation(**overrides):
 
 
 class CorpusTest(unittest.TestCase):
+    def test_the_keyless_fixture_tier_leaves_explicit_prompt_caching_to_live_runs(self):
+        # A Keyless model never declares explicit prompt caching (#1169).
+        value = corpus()
+        planned = evaluation.plan(value)
+        kept = [item for item in planned if runner.keyless_runnable(item)]
+        self.assertTrue(kept)
+        dropped = {item["comparison"]["id"] for item in planned} - {item["comparison"]["id"] for item in kept}
+        self.assertIn("prompt-cache", dropped)
+        self.assertLessEqual(dropped, {"explicit-projection", "prompt-cache"})
+        ids = runner.fixture_model_ids(value, "fte")
+        self.assertNotIn("explicit-cache", ids)
+        self.assertTrue(all(model_id.startswith("fixture/") for model_id in ids.values()))
+        self.assertNotIn("cache_mode", runner.model_config(
+            {"model_id": "fixture/m", "context_window": 128000, "max_output_tokens": 4096, "cache_mode": "explicit"},
+            "http://127.0.0.1:8080", "standard"))
+
     def test_every_task_declares_an_independent_oracle_and_calibration(self):
         value = corpus()
         kinds = {item["kind"] for item in value["tasks"]}

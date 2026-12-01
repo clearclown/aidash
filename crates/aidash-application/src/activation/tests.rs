@@ -629,11 +629,26 @@ impl ActivationRepository for Repository {
 	async fn reconcile(&self) -> Result<u64> {
 		Ok(0)
 	}
-	async fn publish_batch(&self, _: Uuid) -> Result<Vec<Obligation>> {
-		self.0.record("publish_batch");
+	async fn publish_batch(
+		&self,
+		_: Uuid,
+		position: Option<StreamPosition>,
+	) -> Result<Vec<Obligation>> {
+		self.0.record(format!(
+			"publish_batch:{}",
+			position.map_or(-1, |p| p.first_sequence as i64)
+		));
 		Ok(self.0.publications.lock().unwrap().clone())
 	}
-	async fn published(&self, row: &Obligation, _: Uuid) -> Result<()> {
+	async fn published(
+		&self,
+		row: &Obligation,
+		_: Uuid,
+		sequence: u64,
+		stream: Option<DateTime<Utc>>,
+	) -> Result<()> {
+		assert_eq!(sequence, 100 + row.publication_epoch as u64);
+		assert_eq!(stream, Some(stream_created()));
 		self.0
 			.record(format!("published:{}", row.publication_epoch));
 		Ok(())
@@ -1031,14 +1046,23 @@ impl ActivationTransport for Transport {
 	fn connected(&self) -> bool {
 		true
 	}
-	async fn publish(&self, _: &Envelope, epoch: i64) -> Result<bool> {
+	async fn publish(&self, _: &Envelope, epoch: i64) -> Result<Publish> {
 		assert!(self.state.suspended.load(Ordering::Acquire));
 		assert_eq!(self.state.visibility.load(Ordering::Acquire), 1);
 		let active = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
 		self.peak.fetch_max(active, Ordering::AcqRel);
 		let _send = SendGuard(&self.in_flight);
 		tokio::time::sleep(Duration::from_millis(1)).await;
-		Ok(!self.backpressure || epoch != 1)
+		Ok(if self.backpressure && epoch == 1 {
+			Publish::Backpressured
+		} else {
+			Publish::Stored {
+				sequence: 100 + epoch as u64,
+			}
+		})
+	}
+	async fn status(&self) -> Result<StreamStatus> {
+		Err(crate::Error::Invalid("unexpected status".into()))
 	}
 	async fn fetch(&self) -> Result<Option<Box<dyn ActivationDelivery>>> {
 		Err(crate::Error::Invalid("unexpected pull".into()))
@@ -1063,7 +1087,13 @@ async fn backpressure_retains_unaccepted_rows_and_sends_at_most_eight(repository
 		backpressure: true,
 	};
 	// Act
-	let result = publish(&repository, &transport).await.unwrap();
+	let position = StreamPosition {
+		created: stream_created(),
+		first_sequence: 7,
+	};
+	let result = publish(&repository, &transport, Some(position))
+		.await
+		.unwrap();
 	// Assert
 	assert!(matches!(result, Publication::Backpressured));
 	assert_eq!(transport.peak.load(Ordering::Acquire), 8);
@@ -1076,7 +1106,13 @@ async fn backpressure_retains_unaccepted_rows_and_sends_at_most_eight(repository
 		19
 	);
 	assert!(!events.iter().any(|e| e == "published:1"));
+	assert!(events.iter().any(|e| e == "publish_batch:7"));
 	assert_eq!(repository.0.visibility.load(Ordering::Acquire), 0);
+}
+
+/// The creation time the publication tests report for the activation stream.
+fn stream_created() -> DateTime<Utc> {
+	DateTime::from_timestamp(1_800_000_000, 0).unwrap()
 }
 
 #[rstest]

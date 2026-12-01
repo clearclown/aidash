@@ -591,6 +591,29 @@ fn plugin(config: ToolConfig, schema: Value) -> Plugin {
 	}
 }
 
+/// A schema mismatch names the field and what the schema expects, never the value.
+#[rstest]
+#[case::null(json!({"kind":"thread","id":null}), "invalid arguments: /id: expected string, got null")]
+#[case::missing(json!({"id":"secret-value"}), "invalid arguments: /: missing required property \"kind\"")]
+#[case::unexpected(json!({"kind":"thread","id":"x","extra":"secret-value"}), "invalid arguments: /: unexpected properties extra")]
+#[case::wrong_type(json!({"kind":"thread","id":"x","offset":"secret-value"}), "invalid arguments: /offset: expected integer, got string")]
+fn schema_mismatch_names_the_field_without_its_value(#[case] input: Value, #[case] expected: &str) {
+	// Act
+	let result = super::check_call_arguments(&builtins()["thread_read"].schema, &input);
+	// Assert
+	let Err(Error::Invalid(message)) = result else {
+		panic!("expected a Rejected Call, got {result:?}");
+	};
+	assert_eq!(message, expected);
+	assert!(!message.contains("secret-value"));
+}
+
+/// A schema that does not compile is left to the tool's own check.
+#[rstest]
+fn an_uncompilable_schema_does_not_reject_a_call() {
+	assert!(super::check_call_arguments(&json!({"type":"no-such-type"}), &json!({})).is_ok());
+}
+
 #[rstest]
 #[tokio::test]
 async fn thread_search_refuses_retired_working_area_selectors(fixture: Fixture) {

@@ -519,16 +519,17 @@ async fn verify_separate_format_routes(
 				continue;
 			}
 			assert_eq!(urls.len(), 1, "each request needs one common media route");
-			for (index, (_, mime, bytes, tag)) in images.iter().enumerate() {
+			// The fixture model is a Keyless endpoint, which receives no
+			// OpenRouter `provider.only` (#1169); each format still travels
+			// in a request of its own route.
+			assert!(body.get("provider").is_none());
+			for (index, (_, mime, bytes, _tag)) in images.iter().enumerate() {
 				let expected = format!(
 					"data:{mime};base64,{}",
 					base64::engine::general_purpose::STANDARD.encode(bytes)
 				);
-				if urls[0] == expected {
-					assert_eq!(body["provider"]["only"], json!([tag]));
-					if !seen.contains(&index) {
-						seen.push(index);
-					}
+				if urls[0] == expected && !seen.contains(&index) {
+					seen.push(index);
 				}
 			}
 		}
@@ -831,7 +832,8 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 				types.ends_with(&["text", "input_audio", "text", "image_url"]),
 				"{types:?}"
 			);
-			assert_eq!(body["provider"]["only"], json!(["fixture/verified"]));
+			// A Keyless endpoint gets no OpenRouter routing (#1169).
+			assert!(body.get("provider").is_none());
 			saw_subject_media = true;
 			break;
 		}
@@ -974,7 +976,8 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 				.collect();
 			if !urls.is_empty() {
 				assert_eq!(urls.len(), 5);
-				assert_eq!(body["provider"]["only"], json!(["fixture/verified"]));
+				// A Keyless endpoint gets no OpenRouter routing (#1169).
+				assert!(body.get("provider").is_none());
 				if media_batches.len() < 2 {
 					assert!(body.get("tools").is_none());
 				}
@@ -2243,7 +2246,7 @@ async fn a_posted_image_is_found_by_its_description_and_queried_only_after_selec
 		.into_iter()
 		.find(|run| run.thread_id.to_string() == thread)
 		.unwrap();
-	let spec = json!({"embedding":{"provider":"openai","endpoint":format!("{}/v1", server.url),"model":"fixture","model_version":"1","dimensions":3,"inputs":["text","image"]},
+	let spec = json!({"embedding":{"provider":"openai_compatible","endpoint":format!("{}/v1", server.url),"model":"fixture","model_version":"1","dimensions":3,"inputs":["text","image"]},
 		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":64,"max_results":10,"max_result_tokens":4096,"max_input_bytes":8192});
 	let (status, body) = common::post(

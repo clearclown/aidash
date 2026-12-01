@@ -384,6 +384,10 @@ impl Backend {
 			config["estimate_diagnostics"] = diagnostics.clone();
 		}
 		if self.0.explicit_cache_model {
+			// Only an OpenRouter route reached with a Provider Credential takes
+			// breakpoints; `openrouter` without a grant reads as a Keyless
+			// endpoint and drops `cache_mode` (#1169).
+			config["provider_credential"] = json!("openrouter");
 			config["model_id"] = json!("anthropic/fixture");
 			config["cache_mode"] = json!("explicit");
 		}
@@ -6077,7 +6081,11 @@ async fn a_load_exposes_its_capability_only_from_the_next_request(mut fixture: F
 	respond(
 		&mut fixture.run,
 		vec![
-			call("call-0", "capability_load", json!({"alias":"tool_05"})),
+			call(
+				"call-0",
+				"capability_load",
+				json!({"alias":"tool_05","digest":"sha256:fixture"}),
+			),
 			call("call-1", "tool_05", json!({})),
 		],
 	);
@@ -6145,7 +6153,7 @@ async fn loads_change_the_next_request_and_skill_bodies_stay_resident_once(mut f
 				call(
 					&format!("call-{index}"),
 					"capability_load",
-					json!({"alias": alias}),
+					json!({"alias": alias, "digest": "sha256:fixture"}),
 				)
 			})
 			.collect(),
@@ -6221,7 +6229,7 @@ async fn replayed_load_and_resumed_run_keep_the_same_exposure(mut fixture: Fixtu
 		vec![call(
 			"call-0",
 			"capability_load",
-			json!({"alias":"tool_05"}),
+			json!({"alias":"tool_05","digest":"sha256:fixture"}),
 		)],
 	);
 	fixture.backend.0.invocations.lock().unwrap().insert(
@@ -6410,8 +6418,8 @@ impl ExecutionTool for RefusedEarlyRead {
 #[rstest]
 #[case::thread_read("thread_read", json!({"kind":"message","id":Uuid::new_v4()}))]
 #[case::thread_observe("thread_observe", json!({}))]
-#[case::skill_read("skill_read", json!({"skill":"testing@1.0.0"}))]
-#[case::skill_asset_read("skill_asset_read", json!({"skill":"testing@1.0.0","path":"guide.md"}))]
+#[case::skill_read("skill_read", json!({"skill":{"id":"testing","version":"1.0.0"},"path":"guide.md"}))]
+#[case::skill_asset_read("skill_asset_read", json!({"alias":"testing","digest":"sha256:fixture","path":"guide.md"}))]
 #[case::journal_read("journal_read", json!({"from_seq":1,"through_seq":2}))]
 #[case::journal_search("journal_search", json!({"query":"Correction"}))]
 #[case::capability_search("capability_search", json!({"query":"search"}))]
@@ -6460,15 +6468,16 @@ async fn early_read_refusals_reach_the_next_model_request(
 }
 
 #[rstest]
-#[case::record("thread_read", json!({"kind":"message","id":Uuid::new_v4(),"extra":true}))]
-#[case::observation("thread_observe", json!({"extra":true}))]
+// The arguments match the advertised schema; the pinned declaration refuses them.
+#[case::record("thread_read", json!({"kind":"message","id":Uuid::new_v4(),"max_chars":10}))]
+#[case::observation("thread_observe", json!({"limit":5}))]
 #[tokio::test]
 async fn fitted_reads_return_the_argument_error(
 	mut fixture: Fixture,
 	#[case] name: &'static str,
 	#[case] arguments: Value,
 ) {
-	let message = "The argument extra is not declared.";
+	let message = "The pinned declaration does not declare this argument.";
 	Arc::get_mut(&mut fixture.backend.0)
 		.unwrap()
 		.tools_by_alias
@@ -6512,7 +6521,11 @@ async fn an_early_read_with_a_refusal_note_names_the_stopped_call(mut fixture: F
 				invalid_input: None,
 			}),
 		);
-	let stopped = call("refused-read", name, json!({"skill":"testing@1.0.0"}));
+	let stopped = call(
+		"refused-read",
+		name,
+		json!({"skill":{"id":"testing","version":"1.0.0"},"path":"guide.md"}),
+	);
 	respond(&mut fixture.run, vec![stopped.clone()]);
 	fixture.run.state.tool_mut().unwrap().request_window = 120_000;
 
@@ -7625,4 +7638,51 @@ async fn a_missing_tool_answers_a_remote_run_like_a_blocked_one(
 		"{:?}",
 		fixture.run.context.events().collect::<Vec<_>>()
 	);
+}
+
+/// A call whose arguments do not match the schema the model was shown is a Rejected Call
+/// before any check reads them: the model gets the error, the call is in the Context Journal,
+/// no invocation starts and the Run goes on (#1165).
+#[rstest]
+#[case::null(json!({"name":null}), "invalid arguments: /name: expected string, got null")]
+#[case::missing(json!({}), "invalid arguments: /: missing required property \"name\"")]
+#[case::uuid(json!({"name":"x","task_id":null}), "invalid arguments: /task_id: expected string, got null")]
+#[tokio::test]
+async fn arguments_outside_the_schema_are_a_rejected_call(
+	mut fixture: Fixture,
+	#[case] arguments: Value,
+	#[case] expected: &str,
+) {
+	// Arrange: `Advertised` fails the test if the call is ever invoked.
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.tools_by_alias
+		.insert(
+			"strict_tool".into(),
+			Arc::new(Advertised {
+				specification: ToolSpec {
+					name: "strict_tool".into(),
+					description: "Fixture tool with required string arguments.".into(),
+					parameters: json!({"type":"object","required":["name"],"properties":{"name":{"type":"string"},"task_id":{"type":"string","format":"uuid"}},"additionalProperties":false}),
+				},
+				contract: aidash_domain::tool::builtin_contract("task_delegate").expect("declared builtin"),
+			}),
+		);
+	respond(
+		&mut fixture.run,
+		vec![call("call-1", "strict_tool", arguments)],
+	);
+	// Act
+	advance_sources(&mut fixture).await.unwrap();
+	// Assert
+	assert!(
+		fixture.run.context.events().any(|event| matches!(
+			event,
+			ContextEvent::Tool { result, .. } if result == &json!({"error":expected})
+		)),
+		"{:?}",
+		fixture.run.context.events().collect::<Vec<_>>()
+	);
+	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
+	assert_ne!(fixture.run.phase(), RunPhase::Failed);
 }

@@ -438,12 +438,9 @@ impl Plugin {
 		}
 	}
 }
-pub(crate) fn validate_arguments(schema: &Value, input: &Value) -> Result<()> {
-	jsonschema::validator_for(schema)
-		.map_err(|e| Error::Invalid(e.to_string()))?
-		.validate(input)
-		.map_err(|e| Error::Invalid(e.to_string()))
-}
+pub use arguments::check_call_arguments;
+use arguments::parse;
+pub(crate) use arguments::validate_arguments;
 
 pub struct Builtin {
 	pub name: &'static str,
@@ -467,10 +464,7 @@ impl Builtin {
 	}
 
 	pub async fn invoke(&self, ctx: &ToolContext<'_>, input: Value, key: &str) -> Result<Value> {
-		jsonschema::validator_for(&self.schema)
-			.map_err(|e| Error::Invalid(e.to_string()))?
-			.validate(&input)
-			.map_err(|e| Error::Invalid(e.to_string()))?;
+		validate_arguments(&self.schema, &input)?;
 		// A Workspace tool a saved Agent pins runs as the Thread tool that
 		// replaced it (#1008, ADR 0140).
 		match aidash_domain::tool::thread_tools::current(self.name) {
@@ -616,9 +610,7 @@ impl Builtin {
 				)
 			}
 			"agent_discover" => Ok(json!(
-				ctx.operations
-					.discover(&serde_json::from_value::<Search>(input)?)
-					.await?
+				ctx.operations.discover(&parse::<Search>(input)?).await?
 			)),
 			"task_create" => {
 				let mut task: NewTask =
@@ -679,16 +671,14 @@ impl Builtin {
 				))
 			}
 			"deliverable_note" => {
-				let note: aidash_domain::deliverable::OutsideVersion =
-					serde_json::from_value(input)?;
+				let note: aidash_domain::deliverable::OutsideVersion = parse(input)?;
 				note.validate()?;
 				ctx.operations.deliverable_note(key, &note).await?;
 				Ok(json!({"recorded": true}))
 			}
 			"thread_message" => {
-				let files: Vec<String> = serde_json::from_value(
-					input.get("files").cloned().unwrap_or_else(|| json!([])),
-				)?;
+				let files: Vec<String> =
+					parse(input.get("files").cloned().unwrap_or_else(|| json!([])))?;
 				let descriptions: std::collections::BTreeMap<String, String> =
 					serde_json::from_value(
 						input
@@ -830,9 +820,8 @@ impl Builtin {
 				let resource = aidash_domain::oauth_connections::canonical_resource(required(
 					&input, "resource",
 				)?)?;
-				let scopes: Vec<String> = serde_json::from_value(
-					input.get("scopes").cloned().unwrap_or_else(|| json!([])),
-				)?;
+				let scopes: Vec<String> =
+					parse(input.get("scopes").cloned().unwrap_or_else(|| json!([])))?;
 				let scopes =
 					aidash_domain::oauth_connections::admissible_scopes(&scopes, None, None, None)?;
 				let prompt = json!({"resource":resource,"scopes":scopes,"reason":required(&input,"reason")?,"tool":"connection_request","message":format!("Connect to {resource} to continue this task.")}).to_string();
@@ -1191,6 +1180,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 }
 
 pub mod agent_plugin;
+mod arguments;
 pub mod exposure;
 #[cfg(test)]
 mod tests;

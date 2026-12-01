@@ -14,7 +14,7 @@ fn model() -> Entry {
 	serde_json::from_value(json!({
 		"id":"test-model", "version":"1.0.0", "kind":"model",
 		"name":{"en":"Test model"}, "description":{"en":"Fixture"},
-		"config":{"provider":"openrouter", "model_id":"vendor/model",
+		"config":{"provider":"openai_compatible", "model_id":"vendor/model",
 			"endpoint":"http://localhost:9999/v1",
 			"context_window":4096, "max_output_tokens":1024, "modalities":["text"], "cost":{}}
 	}))
@@ -1528,7 +1528,7 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 }
 
 fn index_spec() -> Value {
-	json!({"embedding":{"provider":"openai","endpoint":"http://localhost:9999/v1","model":"embedding","model_version":"1","dimensions":3},
+	json!({"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9999/v1","model":"embedding","model_version":"1","dimensions":3},
         "vector":{"provider":"postgres","endpoint":"local"},
         "enabled":true,"auto_context":false,"max_sources":64,"max_results":10,"max_result_tokens":4096,"max_input_bytes":8192})
 }

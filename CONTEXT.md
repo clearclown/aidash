@@ -161,7 +161,7 @@ The closed, code-defined list of model providers Aidash calls with a grant, each
 _Avoid_: Provider allowlist
 
 **Keyless endpoint**:
-The endpoint of a model or embedding definition that Aidash calls without any grant. It lies outside the Provider Catalog, and Aidash promises nothing about what it retains. A Tenant's Keyless endpoint must be publicly reachable unless the Deployment Administrators of the Deployment making the call permit its private origin. No Data Protection Level governs it; a Tenant may forbid Keyless endpoints, and then no Run whose delegation chain carries that Tenant's content calls one, nor does a chain that includes a Tenant on another Deployment. A Deployment-hosted model is never forbidden this way, since nothing sent to it leaves the Deployment.
+The endpoint of a model or embedding definition that Aidash calls without any grant. It lies outside the Provider Catalog, and Aidash promises nothing about what it retains. Aidash calls it as an OpenAI-compatible API and sends it nothing that only OpenRouter understands. A Tenant's Keyless endpoint must be publicly reachable unless the Deployment Administrators of the Deployment making the call permit its private origin. No Data Protection Level governs it; a Tenant may forbid Keyless endpoints, and then no Run whose delegation chain carries that Tenant's content calls one, nor does a chain that includes a Tenant on another Deployment. A Deployment-hosted model is never forbidden this way, since nothing sent to it leaves the Deployment.
 _Avoid_: unauthenticated provider, local provider, open endpoint, self-hosted model
 
 **Data Protection Level**:
@@ -755,6 +755,10 @@ _Avoid_: pruned result, truncated result, elided result, cleared result
 The memory every Agent has without any setup. It learns facts from the Agent's Runs with the Agent's own model, finds them by keyword, time and the links between them, and keeps them without a person admitting them; contradictions are reconciled into observations. Each fact names the Run and the range of its Context Journal it came from, and what it recalls reaches the model as data. It is shared within one Workspace unless the Tenant widens it to the Agent across the Tenant. A person's deletion of a fact puts a Deletion Mark on the facts learned from Runs that recalled it, and tells the running Runs that read it; the memory's own evictions, corrections and reconciliations do neither.
 _Avoid_: default memory, preinstalled memory, Hindsight (the upstream project)
 
+**Derived Fact**:
+A memory fact that reconciling other facts produces: an observation or a mental model. It may cite only facts the memory already holds, and learning from a Run or a retain request never produces one; such learning yields only world facts and experiences.
+_Avoid_: summary fact, inferred fact, consolidated fact
+
 **Deletion Mark**:
 A note on a Built-in Memory fact saying that a Run it was learned from had recalled a fact a person later deleted, quoting the deleted fact. A marked fact stays recallable, ranks below unmarked ones and asks the model to rely on it only if it does not depend on the deleted fact. The mark spreads to facts learned from Runs that recalled a marked fact, and a new revision with new evidence clears it. Adding or clearing it is not a change for Memory Invalidation.
 _Avoid_: stale (for this), withdrawn, unverified
@@ -935,6 +939,10 @@ _Avoid_: conversation (starting one creates a Thread), chat, channel
 **Thread target**:
 The Agent or Node a person addresses when starting work in a Thread. Work given to a Node starts as an open Root Task.
 _Avoid_: Cluster (a retired Registry kind), Coordinator (a retired Cluster role)
+
+**Harness Bridge**:
+The way an outside agent harness, such as Claude Code, Codex or an ACP client, hands work to an Aidash Agent and follows it in the name of the person who signed the harness in: the Deployment's MCP entrance and the local ACP command that speaks to it. Answers it gives to approvals and questions count as that person's, and record that they came through it. It is neither Federation, which joins Nodes, nor a Host connection, which leaves the Deployment.
+_Avoid_: ACP server, MCP server (unqualified), outward adapter, connector
 
 **Thread Attachment**:
 A file a person or an Agent posts together with one message in a Thread. Every reader of the Thread sees that it is there; an Agent's model sees its content only after that Agent selects it, under its own Run's authority. Its content belongs to the message.

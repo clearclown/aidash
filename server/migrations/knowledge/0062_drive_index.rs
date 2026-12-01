@@ -5,7 +5,7 @@ pub(super) fn migration() -> Migration {
 	Migration::new("0062_drive_index", "knowledge")
 		.atomic(true)
 		.database_only(true)
-		.add_dependency("knowledge", "0059_threads_state")
+		.add_dependency("knowledge", "0061_keyless_openai_compatible")
 		.add_dependency("execution", "0175_node_drives")
 		.add_operation(Operation::CreateTable {
 			name: "drive_index_requests".into(),
