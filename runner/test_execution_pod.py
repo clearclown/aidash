@@ -3275,6 +3275,41 @@ class PythonSessionTest(unittest.TestCase):
                 server.wait(timeout=3)
                 server.stderr.close()
 
+    def test_first_cell_in_a_new_thread_creates_its_task_folder(self):
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        import time
+        import uuid
+        from pathlib import Path
+        from python_session import send_cell
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            thread = str(uuid.uuid4())
+            (root / 'outside').mkdir()
+            (root / 'threads').mkdir()
+            socket_path = os.path.relpath(root / 'session.sock')
+            server = subprocess.Popen([sys.executable, '-I', str(Path(__file__).resolve().parent / 'python_session.py'),
+                                       'serve', 'session.sock'], cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            try:
+                deadline = time.monotonic() + 3
+                while not os.path.exists(socket_path) and time.monotonic() < deadline:
+                    time.sleep(.01)
+                result = send_cell(socket_path, "open('first', 'w').write('ok')", 2, 1024, cwd=f'threads/{thread}')
+                self.assertEqual(result['status'], 'completed', result)
+                self.assertEqual((root / 'threads' / thread / 'first').read_text(), 'ok')
+                # A Thread folder replaced by a link is refused, not followed.
+                linked = str(uuid.uuid4())
+                os.symlink(root / 'outside', root / 'threads' / linked, target_is_directory=True)
+                refused = send_cell(socket_path, "open('escaped', 'w').write('no')", 2, 1024, cwd=f'threads/{linked}')
+                self.assertEqual(refused['status'], 'failed')
+                self.assertFalse((root / 'outside' / 'escaped').exists())
+            finally:
+                server.terminate()
+                server.wait(timeout=3)
+                server.stderr.close()
+
     def test_cell_captures_file_descriptors_and_subprocess_output(self):
         import os
         import subprocess
