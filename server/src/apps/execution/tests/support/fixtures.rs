@@ -256,6 +256,30 @@ pub async fn request(
 	json_response(method, path, response.status_code(), response.body())
 }
 
+/// Every row of `GET /api/registry/versions` for `node`, read page by page: the
+/// built-in definitions alone can fill the first page of 100.
+#[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
+pub async fn registry_versions(app: &TestApplication, token: &str, node: &str) -> (u16, Value) {
+	let mut versions = Vec::new();
+	let mut offset = Some(0);
+	while let Some(at) = offset {
+		let (status, page) = request(
+			app,
+			token,
+			"GET",
+			&format!("/api/registry/versions?node={node}&offset={at}"),
+			Value::Null,
+		)
+		.await;
+		if status != 200 {
+			return (status, page);
+		}
+		versions.extend(page["versions"].as_array().unwrap().iter().cloned());
+		offset = page["next_offset"].as_u64();
+	}
+	(200, serde_json::json!({ "versions": versions }))
+}
+
 #[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
 pub async fn get(app: &TestApplication, token: &str, path: &str) -> (u16, Value) {
 	request(app, token, "GET", path, Value::Null).await
@@ -515,7 +539,7 @@ pub async fn map_subject(
 	assert_eq!(status, 200, "{mapping}");
 }
 
-/// What the participant at `node` receives for `manifest` (ADR 0146): sealed
+/// What the participant at `node` receives for `manifest` (ADR 0151): sealed
 /// with the seed the coordinator stored, or with a fixed seed when no
 /// coordinator admitted it.
 #[allow(dead_code)]

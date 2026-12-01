@@ -11,18 +11,28 @@ const STOP_POLL: Duration = Duration::from_millis(300);
 
 fn pod_timeout(path: &str, body: &Value) -> Duration {
 	let seconds = match path {
+		// The preview start waits 60 s (runner/execution_pod.py:2638).
 		"/v2/previews/start" => 75,
-		"/v2/mcp/start" => 15 * 60,
+		// The stdio process starts within a 300 s window (runner/execution_pod.py:2498).
+		"/v2/mcp/start" => 315,
+		// The Runner gives the exchange timeout + 10 s (runner/execution_pod.py:2535).
 		"/v2/mcp/call" => body
 			.get("timeout_seconds")
 			.and_then(Value::as_u64)
 			.unwrap_or(0)
 			.saturating_add(15),
-		"/v2/runs/stop" | "/v2/mcp/stop_run" | "/v2/python/start" | "/v2/python/cell" => 60,
-		"/v2/runs/stop_sessions" | "/v2/python/stop" => 75,
-		// Ensuring a Pod waits for its admission and startup.
+		// Starting a browser prepares a display and Chromium; a call may wait 30 s on a page.
+		"/v2/browser/start" => 120,
+		"/v2/browser/call" => 180,
+		"/v2/browser/state" | "/v2/browser/stop" => 60,
+		// These routes share the 60 s stop loop (runner/execution_pod.py:2287).
+		"/v2/runs/stop" | "/v2/mcp/stop_run" | "/v2/runs/stop_sessions" | "/v2/python/stop" => 75,
+		// Python start/cell cover Kubernetes lookup via kube() (runner/control.py:420).
+		"/v2/python/start" | "/v2/python/cell" => 60,
+		// Pod creation includes the 1800 s readiness wait (runner/execution_pod.py:1017, ADR 0113).
 		path if path.starts_with("/v2/pods/") => 1900,
-		_ => 30,
+		// The default covers the 45 s kube() deadline (runner/control.py:420).
+		_ => 60,
 	};
 	Duration::from_secs(seconds)
 }
@@ -109,19 +119,29 @@ impl RunnerHttp {
 			})?;
 		let client = reqwest::Client::builder()
 			.no_proxy()
-			.timeout(pod_timeout(path, &body))
 			.redirect(reqwest::redirect::Policy::none())
 			.build()
 			.map_err(crate::http_error)?;
-		let response = client
-			.post(format!("{}{path}", self.endpoint.trim_end_matches('/')))
-			.bearer_auth(token)
-			.json(&body)
-			.send()
-			.await
-			.map_err(crate::http_error)?;
-		let status = response.status();
-		let value: Value = crate::response::json(response, MAX_RUNNER_RESPONSE_BYTES).await?;
+		let deadline = pod_timeout(path, &body);
+		let (status, value): (_, Value) = tokio::time::timeout(deadline, async {
+			let response = client
+				.post(format!("{}{path}", self.endpoint.trim_end_matches('/')))
+				.bearer_auth(token)
+				.json(&body)
+				.send()
+				.await
+				.map_err(crate::http_error)?;
+			let status = response.status();
+			let value = crate::response::json(response, MAX_RUNNER_RESPONSE_BYTES).await?;
+			Ok::<_, aidash_application::Error>((status, value))
+		})
+		.await
+		.map_err(|_| {
+			aidash_application::Error::Port(Box::new(RunnerTimeout {
+				route: path.to_owned(),
+				seconds: deadline.as_secs(),
+			}))
+		})??;
 		if !status.is_success() {
 			let code = value
 				.get("code")
@@ -150,10 +170,13 @@ impl RunnerHttp {
 			.await?;
 		let deadline = tokio::time::Instant::now() + STOP_CONFIRMATION;
 		loop {
-			if matches!(
-				reply.status.as_str(),
-				"completed" | "stopped" | "cancelled" | "timed_out"
-			) {
+			// `failed` ends the command only once the Runner has no stop pending.
+			let ended = match reply.status.as_str() {
+				"completed" | "stopped" | "cancelled" | "timed_out" => true,
+				"failed" => reply.stop_pending != Some(true),
+				_ => false,
+			};
+			if ended {
 				return Ok(());
 			}
 			if tokio::time::Instant::now() >= deadline {
@@ -299,6 +322,36 @@ impl ExecutionPodRuntime for RunnerHttp {
 			.await?;
 		Ok(())
 	}
+	async fn browser_start(&self, request: &BrowserStartRequest) -> Result<BrowserStarted> {
+		self.pod_call("/v2/browser/start", request).await
+	}
+	async fn browser_address(&self, scratch_space_id: &str, run_id: &str) -> Result<String> {
+		let answered: Value = self
+			.pod_call(
+				"/v2/browser/address",
+				&json!({"scratch_space_id": scratch_space_id, "run_id": run_id}),
+			)
+			.await?;
+		answered
+			.get("address")
+			.and_then(Value::as_str)
+			.map(str::to_owned)
+			.ok_or_else(|| {
+				aidash_application::Error::External("the Runner returned no browser address".into())
+					.into()
+			})
+	}
+	async fn browser_call(&self, request: &BrowserCallRequest) -> Result<BrowserCallResult> {
+		self.pod_call("/v2/browser/call", request).await
+	}
+	async fn browser_state(&self, run_id: &str) -> Result<BrowserState> {
+		self.pod_call("/v2/browser/state", &json!({"run_id": run_id}))
+			.await
+	}
+	async fn browser_stop(&self, run_id: &str) -> Result<BrowserStopped> {
+		self.pod_call("/v2/browser/stop", &json!({"run_id": run_id}))
+			.await
+	}
 	async fn python_cell(&self, request: &CommandRequest) -> Result<CommandResult> {
 		self.pod_call("/v2/python/cell", request).await
 	}
@@ -360,14 +413,17 @@ mod timeout_tests {
 	fn each_pod_route_uses_its_required_wait_limit() {
 		for (path, body, seconds) in [
 			("/v2/previews/start", json!({}), 75),
-			("/v2/mcp/start", json!({}), 900),
+			("/v2/mcp/start", json!({}), 315),
 			("/v2/mcp/call", json!({"timeout_seconds": 42}), 57),
 			("/v2/mcp/call", json!({"timeout_seconds": 0}), 15),
-			("/v2/runs/stop", json!({}), 60),
-			("/v2/mcp/stop_run", json!({}), 60),
+			("/v2/runs/stop", json!({}), 75),
+			("/v2/mcp/stop_run", json!({}), 75),
+			("/v2/runs/stop_sessions", json!({}), 75),
 			("/v2/python/start", json!({}), 60),
-			("/v2/commands/submit", json!({}), 30),
-			("/v2/commands/refuse", json!({}), 30),
+			("/v2/python/cell", json!({}), 60),
+			("/v2/python/stop", json!({}), 75),
+			("/v2/commands/submit", json!({}), 60),
+			("/v2/commands/refuse", json!({}), 60),
 			("/v2/pods/ensure", json!({}), 1900),
 		] {
 			assert_eq!(

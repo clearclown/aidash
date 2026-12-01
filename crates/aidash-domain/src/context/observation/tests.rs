@@ -7,6 +7,8 @@ fn snapshot(rows: usize) -> ThreadSnapshot {
 	let thread_id = Uuid::new_v4();
 	let now = Utc::now();
 	ThreadSnapshot {
+		next_event_cursor: None,
+		partial: false,
 		thread: Thread {
 			scratch_space_id: uuid::Uuid::nil(),
 			id: thread_id,
@@ -29,6 +31,7 @@ fn snapshot(rows: usize) -> ThreadSnapshot {
 				created_by: "subject".into(),
 				dependencies: (0..MAX_LIMIT).map(|_| Uuid::new_v4()).collect(),
 				parent_id: None,
+				task_model: None,
 				started_by_duty: None,
 				revision: 1,
 				created_at: now,

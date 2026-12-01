@@ -87,6 +87,13 @@ impl InProcess {
 }
 
 impl Federation {
+	/// Keep protocol work on the pool available to callers holding Work connections.
+	pub(crate) fn using_control_pool(&self) -> Self {
+		let mut runtime = self.clone();
+		runtime.store.pool = runtime.store.control_pool.clone();
+		runtime
+	}
+
 	/// Let every clone of this Federation's `Store` reach the other Nodes of
 	/// its Deployment. The first binding wins; a second is ignored.
 	pub fn bind_in_process(self) -> Self {
@@ -152,6 +159,20 @@ impl Federation {
 		.map_err(Into::into)
 	}
 
+	/// Size the initiating input before the new execution's admission commits.
+	pub(crate) async fn new_run_message_limit(
+		&self,
+		run: &Run,
+		tenant: &aidash_domain::tenancy::TenantName,
+	) -> Result<usize> {
+		aidash_application::execution::headroom::message_limit(
+			&super::super::repositories::headroom::Context(self, Some((run, tenant))),
+			&run.metadata(),
+		)
+		.await
+		.map_err(Into::into)
+	}
+
 	pub(crate) async fn run_media_input_routes(
 		&self,
 		run: &RunMetadata,
@@ -210,9 +231,7 @@ impl Federation {
 		.map_err(Into::into)
 	}
 
-	/// Workers need reserved database capacity to finish an effect while API
-	/// revocations wait for its authority lease. Embedded runners must use this
-	/// separate pool too; otherwise waiting API requests can exhaust the pool.
+	/// Reuse process pools when moving work to an embedded worker.
 	pub async fn for_workers(&self) -> Result<Self> {
 		let store = self.store.isolated_pool().await?;
 		Ok(Self {
@@ -270,7 +289,7 @@ impl Federation {
 			return Ok(None);
 		}
 		self.store
-			.pool
+			.control_pool
 			.atomic(&TenancyScope::NoTenant, async |tx| {
 				crate::apps::identity::repositories::node_registrations::name_tenant(
 					tx,
@@ -299,13 +318,16 @@ impl Federation {
 	) -> Result<Route> {
 		let target =
 			aidash_domain::nodes::NodeAddress::parse(node).map_err(|_| routes::unregistered())?;
-		self.store
-			.pool
-			.atomic(&TenancyScope::Tenant(sender.tenant.clone()), async |tx| {
-				routes::route_delivery(tx, &self.config.deployment, sender, &target, request).await
-			})
-			.await?
-			.ok_or_else(routes::unregistered)
+		let pool = if super::inbound::is_transaction_protocol(request) {
+			&self.store.control_pool
+		} else {
+			&self.store.pool
+		};
+		pool.atomic(&TenancyScope::Tenant(sender.tenant.clone()), async |tx| {
+			routes::route_delivery(tx, &self.config.deployment, sender, &target, request).await
+		})
+		.await?
+		.ok_or_else(routes::unregistered)
 	}
 	/// Every Node the sender addresses.
 	pub async fn routes(&self, sender: &Sender) -> Result<Vec<Route>> {
@@ -673,6 +695,8 @@ impl Home {
 				.await
 		} else {
 			let mut snapshot = ThreadSnapshot {
+				next_event_cursor: None,
+				partial: false,
 				thread: self.command("snapshot_thread", json!({})).await?,
 				tasks: self.snapshot_collection("tasks").await?,
 				events: self.snapshot_collection("events").await?,
@@ -1179,17 +1203,29 @@ impl Home {
 		node: &str,
 		agent: &EntityRef,
 	) -> Result<Delegation> {
+		self.delegate_selected(key, task_id, node, agent, None)
+			.await
+	}
+	pub async fn delegate_selected(
+		&self,
+		key: &str,
+		task_id: Uuid,
+		node: &str,
+		agent: &EntityRef,
+		selection: Option<&aidash_domain::TaskModel>,
+	) -> Result<Delegation> {
 		// A Run started by a Remote Grant has no local authority: its Home owns
 		// the Task and hands it on, to its own Node or to any other (#654).
 		let _scope = self.tenancy().await?;
 		if let Some(authority) = &self.authority {
 			return authority
-				.delegate(
+				.delegate_selected(
 					&self.federation,
 					self.execution_run()?,
 					task_id,
 					node,
 					agent,
+					selection,
 				)
 				.await
 				.map_err(|error| match error {
@@ -1223,11 +1259,22 @@ impl Home {
 		if self.local() {
 			return Err(Error::Forbidden);
 		}
-		self.command(
-			"delegate",
-			json!({"key":key,"task_id":task_id,"node_id":node,"agent":agent}),
-		)
-		.await
+		let mut command = json!({"key":key,"task_id":task_id,"node_id":node,"agent":agent});
+		// The Home applies the inherited model only to a child without its own,
+		// so an explicit selection and the inherited fallback travel apart.
+		if let Some(model) = selection {
+			command["task_model"] = json!(model);
+		} else if let Some(model) = self
+			.execution_run()?
+			.context
+			.binding_snapshot
+			.as_deref()
+			.map(|s| s.inherited_model())
+			.transpose()?
+		{
+			command["inherited_task_model"] = json!(model);
+		}
+		self.command("delegate", command).await
 	}
 	pub async fn message(&self, key: &str, content: &str) -> Result<()> {
 		let scope = self.tenancy().await?;
@@ -1375,7 +1422,11 @@ mod review_tests;
 impl Injectable for Federation {
 	async fn inject(ctx: &InjectionContext) -> DiResult<Self> {
 		ctx.get_singleton::<Self>()
-			.map(|value| (*value).clone())
+			.map(|value| {
+				let mut runtime = (*value).clone();
+				runtime.store.http_services = std::sync::Arc::downgrade(ctx.singleton_scope());
+				runtime
+			})
 			.ok_or_else(|| DiError::NotFound("Aidash runtime".into()))
 	}
 }

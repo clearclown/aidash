@@ -1,6 +1,129 @@
 import { test, expect, type Page } from "@playwright/test";
 import { setup } from "./collaboration-fixture";
 
+test("Thread files open saved videos, file-reference artifacts and attachments in File preview", async ({
+  page,
+}) => {
+  const bytes = readFileSync(
+    new URL("./fixtures/preview.mp4", import.meta.url),
+  );
+  const area = randomUUID();
+  const file = {
+    area_id: area,
+    file_id: randomUUID(),
+    path: "out/saved.mp4",
+    digest: createHash("sha256").update(bytes).digest("hex"),
+    size: bytes.length,
+    media_type: "application/octet-stream",
+    scope: "working",
+  };
+  await setup(page, {
+    artifacts: [
+      {
+        id: randomUUID(),
+        thread_id: "thread-one",
+        task_id: "task-0",
+        kind: "file_reference",
+        name: "Published video",
+        content: { ...file, media_type: "video/mp4" },
+        created_by: "researcher",
+        idempotency_key: "published-video",
+        created_at: "2026-09-24T01:34:00Z",
+      },
+    ],
+  });
+  await page.route("**/api/working-areas?*", (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          {
+            id: area,
+            thread_id: "thread-one",
+            agent_id: "researcher",
+            revision: 2,
+            generation: 1,
+            state: "active",
+            manifest: [file],
+          },
+        ],
+        next_cursor: null,
+      },
+    }),
+  );
+  await page.route(
+    `**/api/working-areas/${area}/files/${file.file_id}/download?*`,
+    (route) =>
+      route.fulfill({
+        json: { file, data: bytes.toString("base64"), next_offset: null },
+      }),
+  );
+  await page.route("**/api/threads/thread-one/message-history?*", (route) =>
+    route.fulfill({
+      json: {
+        messages: [
+          {
+            message: {
+              id: "video-message",
+              thread_id: "thread-one",
+              sender: "researcher",
+              content: "Rendered video",
+              created_at: "2026-09-24T01:34:00Z",
+            },
+            attachments: [
+              {
+                id: "video-attachment",
+                filename: "attached.mp4",
+                media_type: "video/mp4",
+                size_bytes: bytes.length,
+                no_assigned_agent_can_read: false,
+              },
+            ],
+          },
+        ],
+        next_before: null,
+      },
+    }),
+  );
+  await page.route(
+    "**/api/threads/thread-one/attachments/video-attachment",
+    (route) => route.fulfill({ body: bytes, contentType: "video/mp4" }),
+  );
+  await page.goto("/collaboration?channel=thread-one");
+  await page.getByRole("button", { name: "Files", exact: true }).click();
+  const pane = page.getByRole("complementary", {
+    name: "File preview",
+    exact: true,
+  });
+  async function assertVideo(name: string) {
+    const video = pane.locator("video");
+    await expect(video).toBeVisible();
+    await expect(video).toHaveAttribute("aria-label", name);
+    await expect(video).toHaveJSProperty("controls", true);
+    await expect
+      .poll(() =>
+        video.evaluate((element: HTMLVideoElement) => element.readyState),
+      )
+      .toBeGreaterThanOrEqual(1);
+    await expect(
+      pane.getByRole("button", { name: "Download file" }),
+    ).toBeVisible();
+    await pane.getByRole("button", { name: "Close File preview" }).click();
+    await expect(pane).toHaveCount(0);
+  }
+  await page
+    .getByRole("button", { name: "File preview: out/saved.mp4" })
+    .click();
+  await assertVideo("out/saved.mp4");
+  await page.getByText("Published video", { exact: true }).click();
+  await page
+    .getByRole("button", { name: "File preview: out/saved.mp4" })
+    .last()
+    .click();
+  await assertVideo("out/saved.mp4");
+  await page.getByRole("button", { name: "Preview: attached.mp4" }).click();
+  await assertVideo("attached.mp4");
+});
+
 // UI contract fixtures; real execution/authorization is verified by the Rust
 // core_capabilities integration suite against PostgreSQL and gVisor.
 async function core(page: Page) {
@@ -792,6 +915,132 @@ test("thread run retries reuse an ambiguous idempotency key and changed prompts 
   expect(requests[0].idempotency_key).toBe(requests[1].idempotency_key);
   expect(requests[2].idempotency_key).not.toBe(requests[1].idempotency_key);
   expect(errors).toEqual([]);
+});
+
+test("a Thread registers a chosen Task Model, approves it and retries the same start", async ({
+  page,
+}) => {
+  await setup(page, {
+    subject: true,
+    coreCapabilities: true,
+    taskModelAgent: true,
+  });
+  const reference = { id: "registered-gpt", version: "1.0.0" };
+  let approved = false;
+  const starts: Record<string, unknown>[] = [];
+  const registrations: Record<string, unknown>[] = [];
+  await page.route("**/api/working-areas*", (route) =>
+    route.fulfill({ json: { items: [], next_cursor: null } }),
+  );
+  await page.route("**/api/providers/openrouter/models", (route) =>
+    route.fulfill({
+      json: {
+        models: [
+          {
+            id: "openai/gpt-6.2-sol",
+            name: "GPT Sol",
+            supported_parameters: ["reasoning_effort"],
+            reasoning: {
+              supported_efforts: ["max", "xhigh", "high", "medium", "low"],
+            },
+            context_length: 16000,
+            top_provider: { max_completion_tokens: 1000 },
+            pricing: { prompt: "0.000001", completion: "0.000002" },
+            architecture: {
+              input_modalities: ["text"],
+              output_modalities: ["text"],
+            },
+          },
+        ],
+      },
+    }),
+  );
+  await page.route("**/api/registry", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    registrations.push(route.request().postDataJSON().config);
+    return route.fulfill({ json: reference });
+  });
+  await page.route("**/api/threads/*/agents/*/executions", (route) => {
+    starts.push(route.request().postDataJSON());
+    return approved
+      ? route.fulfill({ json: {} })
+      : route.fulfill({
+          status: 409,
+          json: {
+            code: "task_model_not_approved",
+            model: reference,
+            can_approve: true,
+          },
+        });
+  });
+  await page.route("**/catalog/review**", (route) => {
+    if (route.request().method() === "POST") {
+      expect(route.request().postDataJSON().items[0]).toMatchObject({
+        reference,
+        scope: "deployment",
+      });
+      approved = true;
+      return route.fulfill({ json: {} });
+    }
+    return route.fulfill({
+      json: {
+        root: reference,
+        node: "home",
+        hidden: 0,
+        closure_digest: "digest",
+        ready: approved,
+        items: [
+          {
+            reference,
+            kind: "model",
+            name: { en: "GPT Sol" },
+            description: { en: "Model" },
+            consumers: [],
+            digest: "model-digest",
+            status: approved ? "approved" : "approvable",
+            approved,
+            can_approve: true,
+            expected_revision: 0,
+            widen: false,
+            restriction: null,
+            proposed_restriction: null,
+          },
+        ],
+      },
+    });
+  });
+  await openThread(page);
+  await page.getByLabel("Agent to run").selectOption("researcher@1.0.0");
+  const start = page.getByRole("button", { name: "Start work", exact: true });
+  await page.getByLabel("Next instruction").fill("Investigate this request");
+  await expect(start).toBeDisabled();
+  await page.getByRole("combobox", { name: /model ID/i }).fill("GPT Sol");
+  await page
+    .getByRole("option", { name: /GPT Sol/ })
+    .first()
+    .click();
+  await expect(page.getByRole("slider")).toHaveAttribute(
+    "aria-valuetext",
+    "medium",
+  );
+  await page.getByRole("slider").press("End");
+  await start.click();
+  const review = page.getByRole("dialog");
+  await expect(
+    review.getByLabel("Approval scope").locator("option"),
+  ).toHaveCount(1);
+  await review.getByRole("button", { name: /Approve selected/ }).click();
+  await expect.poll(() => starts.length).toBe(2);
+  expect(starts[0]).toMatchObject({
+    task_model: { model: reference, reasoning_effort: "max" },
+  });
+  expect(starts[1]).toEqual(starts[0]);
+  expect(registrations).toHaveLength(1);
+  expect(registrations[0]).toMatchObject({
+    provider_credential: "openrouter",
+    model_id: "openai/gpt-6.2-sol",
+  });
+  await expect(review).toHaveCount(0);
 });
 
 test("steering retries reuse an ambiguous key and changed prompts get a new key", async ({

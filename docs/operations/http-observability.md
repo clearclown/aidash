@@ -115,7 +115,7 @@ unbounded buffered event queues. The Run inference stream
 heartbeat, per-frame authorization and backpressure close, so the
 `aidash_sse_*` series below also cover it.
 
-The existing four worker slots, durable leases, inference timeouts, cancellation,
+Worker slots and Step Admission, durable leases, inference timeouts, cancellation,
 retry rules and execution budgets remain independent of HTTP admission.
 
 ## Prometheus
@@ -166,7 +166,7 @@ Aidash additionally emits:
 - `aidash_inference_accepted_seconds`: time from the provider call to the durable Accepted Response.
 - `aidash_inference_interruptions_total{reason}`: Inference Attempts closed without an Accepted Response. `reason` is `correction` for a discarded attempt, or `cancelled`, `lease_lost`, `stall`, `stream_error` or `revoked`. The harness counts the outcomes it writes; the server counts the orphaned and stale attempts it closes itself.
 - `aidash_inference_progress_coalesced_total`: progress items merged or dropped because the worker's bounded progress buffer was full. Inference never waits for progress delivery.
-- `aidash_background_service_failures_total{service="preview gateway"}` and `{service="egress gateway"}`: failed attempts to accept a connection, usually because the process ran out of file descriptors. A connection waiting through a shortage is not lost and counts once per attempt, so the counter grows by about one a second while accepts keep failing. The gateway retries once a second and keeps running, and a TCP probe can stay green meanwhile. A standalone `preview-gateway` has no metrics listener, so only its log shows this: one line when failures start, one a minute while they continue, one on recovery.
+- `aidash_background_service_failures_total{service}` with `service` set to `preview gateway`, `egress gateway`, `api listener`, `probe listener` or `metrics listener` counts failed accept attempts, usually because the process ran out of file descriptors. Each retry counts as a separate attempt. Listeners ordinarily wait one second between attempts. The Egress gateway waits 100 ms after `EMFILE` and also increments `aidash_egress_accept_emfile_total`. A TCP probe can stay green during a shortage. The HTTP probe listener's `/live` requests time out until it can accept connections again. Kubernetes restarts the Pod when consecutive failures reach the liveness threshold. The metrics listener can be scraped again once descriptors become available. A standalone `preview-gateway` reports through its log when failures start, once a minute while they continue, and on recovery.
 
 An `execution.lease_recovery_claimed` event records the Run, its Lease Recovery count,
 and whether its next step is isolated before that step starts. An `execution.crash_loop`

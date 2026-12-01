@@ -232,6 +232,7 @@ export async function setup(
     planModel?: boolean;
     latestMessageChangesOnPoll?: boolean;
     messageAttachment?: boolean;
+    artifacts?: Artifact[];
     extraGraphAgent?: boolean;
     referenceLayout?: boolean;
     locale?: "ja-JP" | "en-US";
@@ -239,6 +240,7 @@ export async function setup(
     failFirstUpload?: boolean;
     coreCapabilities?: boolean;
     coreVersion?: boolean;
+    taskModelAgent?: boolean;
     runMediaRoutes?: string[][];
     invalidRun?: boolean;
     semanticPause?: string;
@@ -254,8 +256,10 @@ export async function setup(
     nativeMemoryDisabled?: boolean;
     remoteNativeCollision?: boolean;
     tenantActions?: string[];
+    configuratorRole?: "administrator" | "member" | "node administrator";
     /** When the Run waiting for the question continues without an answer. */
     answerBy?: string;
+    setting?: Record<string, unknown>;
     elicitation?: { message: string; schema: Record<string, unknown> };
     /** Items a silent Node left out; every list response carries them (#770). */
     unconfirmed?: Unconfirmed[];
@@ -271,6 +275,16 @@ export async function setup(
     options.subject ??
     (!options.administrator && options.dashboardContext === undefined);
   let data = fixture(options.referenceLayout);
+  if (options.artifacts) data.artifacts = options.artifacts;
+  if (options.configuratorRole) {
+    data.registry.push({
+      ...data.registry[0],
+      id: "aidash.tenant-configurator",
+      version: "0.1.0",
+      name: { en: "Tenant Configurator" },
+      config: { schema_version: 1, bindings: [], remove_default: [] },
+    });
+  }
   data.unconfirmed = options.unconfirmed ?? [];
   if (options.withoutWork) {
     data.tasks = [];
@@ -409,6 +423,15 @@ export async function setup(
       remove_default: [],
     };
   }
+  if (options.taskModelAgent) {
+    data.registry[0].config = { ...data.registry[0].config, model: null };
+    data.registry[1].config = {
+      ...data.registry[1].config,
+      provider_credential: "openrouter",
+      model_id: "anthropic/claude-sonnet-5.5",
+      reasoning_effort: "high",
+    };
+  }
   if (options.coreVersion)
     data.registry.push({ ...data.registry[0], version: "1.1.0" });
   if (options.extraGraphAgent) {
@@ -433,6 +456,10 @@ export async function setup(
   }
   if (options.approval) data.human_requests[0].kind = "APPROVAL_REQUIRED";
   if (options.answerBy) data.human_requests[0].answer_by = options.answerBy;
+  if (options.setting) {
+    data.human_requests[0].kind = "SETTING_REQUEST";
+    data.human_requests[0].prompt = JSON.stringify(options.setting);
+  }
   if (options.elicitation) {
     data.human_requests[0].kind = "MCP_ELICITATION";
     data.human_requests[0].prompt = JSON.stringify(options.elicitation);
@@ -589,7 +616,8 @@ export async function setup(
           label: null,
           actions: options.tenantActions ?? ["registry.create"],
           assignable_groups: [],
-          policy_revision: null,
+          policy_revision: options.configuratorRole === "member" ? null : 1,
+          can_start_configurator: options.configuratorRole === "administrator",
         },
       });
     if (path === "/api/registry/versions")
@@ -788,6 +816,12 @@ export async function setup(
         declinable = null;
         data.runs[0].control = "ACTIVE";
         return route.fulfill({ json: data.runs[0] });
+      }
+      if (path === "/api/setting-requests/question-one/answer") {
+        data.human_requests[0].response = {
+          outcome: body.action === "decline" ? "declined" : "saved",
+        };
+        return route.fulfill({ json: data.human_requests[0] });
       }
       if (path === "/api/human-requests/question-one/answer") {
         data.human_requests[0].response = body;

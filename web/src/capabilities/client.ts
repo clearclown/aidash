@@ -16,6 +16,7 @@ export type Area = {
   revision: number;
   generation: number;
 };
+
 export type Operation = {
   operation_id: string;
   area_id?: string;

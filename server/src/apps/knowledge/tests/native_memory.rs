@@ -1009,6 +1009,7 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 			&TEST_FIXTURE,
 			thread,
 			&NewTask {
+				task_model: None,
 				title: "Tokyo transport".into(),
 				description: "移動方法を確認する".into(),
 				goal: None,
@@ -1540,6 +1541,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 			&TEST_FIXTURE,
 			thread,
 			&aidash_domain::NewTask {
+				task_model: None,
 				title: "Canonical learning".into(),
 				description: "Read complete results".into(),
 				goal: None,
@@ -2372,6 +2374,7 @@ async fn memory_mutate_after_the_subnode_ended_is_refused(
 			&TEST_FIXTURE,
 			thread,
 			&NewTask {
+				task_model: None,
 				title: "Remember".into(),
 				description: "Remember something".into(),
 				goal: None,

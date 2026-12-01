@@ -1,3 +1,4 @@
+import { finishSettingAuthorization } from "./collaboration/setting-authorization";
 import { ConnectionOutcomeBanner } from "./connections/install";
 import { selfHostedPlanConnections } from "@slots/plan-connections";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
@@ -42,6 +43,7 @@ import {
 } from "./transport";
 import { ConnectionGate } from "./connection-gate";
 import { LocaleContext, useI18n, type Locale } from "./ui";
+import { TENANT_CONFIGURATOR } from "./tenant-administration";
 import { Channel } from "./collaboration/channel";
 import { ThreadDashboard } from "./collaboration/request/dashboard";
 import { Graph } from "./collaboration/graph";
@@ -52,11 +54,12 @@ const Configuration = lazy(() =>
   })),
 );
 
-import type { TenantState, HumanRequest, Thread } from "./types";
-import { mergeWindow } from "./window-pages";
+import type { TenantState, HumanRequest, MeshEvent, Thread } from "./types";
+import { mergeEventWindow, mergeWindow } from "./window-pages";
 import { useWindowPages } from "./use-window-pages";
 
 const noThreads: Thread[] = [];
+const noEvents: MeshEvent[] = [];
 
 /** One page of a Node's Threads beyond the `/api/state` window. */
 async function readThreadPage(
@@ -529,6 +532,25 @@ function Dashboard({
     readPage: (cursor, signal) => readHumanPage(selectedNode, cursor, signal),
     none: noHumanRequests,
   });
+  const eventPages = useWindowPages<MeshEvent>({
+    key: pagesKey,
+    windowCursor: state.data?.next_cursors.events ?? null,
+    freshAt: state.dataUpdatedAt,
+    readPage: async (cursor, signal) => {
+      const params = new URLSearchParams({ events_before: cursor });
+      if (selectedNode) params.set("node", selectedNode);
+      const response = await apiFetch<TenantState>(`/api/state?${params}`, {
+        signal,
+      });
+      return {
+        items: response.events,
+        next_cursor: response.next_cursors.events,
+      };
+    },
+    none: noEvents,
+  });
+  const olderEvents = eventPages.older;
+  const eventCursor = eventPages.cursor;
   const olderHumans = humanPages.older;
   const humanCursor = humanPages.cursor;
   // State is scoped to the selected Node.
@@ -538,13 +560,23 @@ function Dashboard({
     return {
       ...fresh,
       threads: mergeWindow(fresh.threads, olderThreads),
+      events: mergeEventWindow(fresh.events, olderEvents),
       next_cursors: {
         ...fresh.next_cursors,
         threads: threadCursor,
+        events: eventCursor,
         human_requests: humanCursor,
       },
     };
-  }, [state.isError, state.data, olderThreads, threadCursor, humanCursor]);
+  }, [
+    state.isError,
+    state.data,
+    olderThreads,
+    threadCursor,
+    humanCursor,
+    olderEvents,
+    eventCursor,
+  ]);
   const selectedThread = useQuery({
     queryKey: ["thread", route.channel],
     queryFn: () => threadGet(route.channel),
@@ -1110,6 +1142,9 @@ function Dashboard({
     : undefined;
   const thread =
     selectedRef && data?.threads.find((value) => value.id === selectedRef.id);
+  const configurator = data?.registry.find(
+    (entry) => entry.id === TENANT_CONFIGURATOR,
+  );
   const currentChannel = thread?.id ?? route.channel;
   const runs = data
     ? data.runs.map((run) => ({ run, node: data.node.id }))
@@ -1408,6 +1443,9 @@ function Dashboard({
                   runs={runs}
                   channel={currentChannel}
                   focus={route.focus}
+                  loadOlderEvents={() => void eventPages.loadMore()}
+                  loadingOlderEvents={eventPages.loading}
+                  olderEventsError={eventPages.error}
                   setFocus={(focus) => go("graph", { focus })}
                   visitChannel={(channel) => go("collaboration", { channel })}
                   open={open}
@@ -1430,6 +1468,12 @@ function Dashboard({
                         />
                       ) : (
                         <TrustTools
+                          configure={
+                            configurator
+                              ? () =>
+                                  open({ kind: "goal", entity: configurator })
+                              : undefined
+                          }
                           offering={data.offering}
                           deploymentAdministrator={deploymentAdministrator}
                           invitations={browserSession?.invitations ?? false}
@@ -1533,6 +1577,10 @@ const sectionRoute = createRoute({
 // one, or the key a reconnect replaced), the redirect carries that key's
 // settings page; validation warnings about the connected key are flagged.
 const callbackSearch = new URLSearchParams(window.location.search);
+// If the callback cannot submit, the form stays open for the person's manual report.
+void finishSettingAuthorization(new URL(window.location.href))
+  ?.then(() => queryClient.invalidateQueries())
+  .catch(() => undefined);
 const connectionOutcome = callbackSearch.get("connection");
 if (connectionOutcome) {
   const url = new URL(window.location.href);

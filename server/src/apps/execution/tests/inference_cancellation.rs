@@ -14,7 +14,6 @@ use tokio::{
 	task::JoinSet,
 	time::timeout,
 };
-use uuid::Uuid;
 
 struct StalledProvider {
 	endpoint: String,
@@ -581,17 +580,9 @@ async fn inference_completion_waits_for_visibility_gate_reacquisition(
 		.await
 		.expect("worker must reach the provider")
 		.unwrap();
+	// A participant mid-commit holds the gate's exclusive lock (ADR 0153).
 	let mut reservation = f.store.control_pool.fixture_driver().begin().await.unwrap();
-	let update = Query::update()
-		.table(Alias::new("atomic_gate"))
-		.value_expr(Alias::new("transaction_id"), Expr::cust("$1"))
-		.and_where(
-			reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("singleton")))
-				.eq(Expr::cust("TRUE")),
-		)
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&update)
-		.bind(Option::<Uuid>::None)
+	sqlx::query("SELECT pg_advisory_xact_lock(71153001)")
 		.execute(&mut *reservation)
 		.await
 		.unwrap();

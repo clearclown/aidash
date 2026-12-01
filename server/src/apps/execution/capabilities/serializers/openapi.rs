@@ -452,6 +452,14 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 			200,
 			"application/json",
 		)?;
+	contracts.path(document, views::live_previews::handover_ticket, &["Uuid"])?;
+	contracts
+		.response::<_, crate::apps::execution::capabilities::serializers::previews::PreviewTicket>(
+			document,
+			views::live_previews::handover_ticket,
+			200,
+			"application/json",
+		)?;
 	contracts.path(document, views::live_previews::preview_limits, &["String"])?;
 	contracts
 		.response::<_, crate::apps::execution::capabilities::serializers::previews::TenantPreviewLimits>(

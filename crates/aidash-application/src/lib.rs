@@ -1,6 +1,7 @@
 //! Authorized use cases and the external capabilities they require.
 pub mod accounts;
 pub mod authorization;
+pub mod browser;
 pub mod catalog;
 pub mod connection_calls;
 pub mod connection_wait;
@@ -15,6 +16,7 @@ pub mod execution;
 pub mod federation;
 pub mod flows;
 pub mod lifecycle;
+pub mod mcp_listing;
 pub mod memory;
 pub mod model_calls;
 pub mod nodes;
@@ -33,6 +35,7 @@ pub mod research;
 pub mod route_refusal;
 pub mod safety_stop;
 pub mod scratch;
+pub mod site_signins;
 pub mod tenancy;
 pub mod tenant_secrets;
 pub mod usage;
@@ -42,6 +45,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Errors at the use-case boundary contain no transport or database types.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+	#[error(transparent)]
+	TaskModel(#[from] aidash_domain::TaskModelRefusal),
 	/// The transport proved the operation did not execute; never inferred from tool JSON.
 	#[error("{}", .0.code())]
 	Connection(aidash_domain::agent_plugin::ConnectionCause),
@@ -199,6 +204,13 @@ pub enum Error {
 	ProjectionRetired(String),
 	#[error("atomic transaction visibility pending; retry after recovery")]
 	TransactionPending,
+	/// An Atomic Transaction committed while the work was in progress: it
+	/// starts again from fresh state (ADR 0153). Recurring work leaves the rest
+	/// for its next pass.
+	#[error(
+		"an atomic transaction committed while this work was in progress; retrying from fresh state"
+	)]
+	VisibilityChanged,
 	/// Running work did not finish within the limit of an Authority Change,
 	/// which was not applied. Recurring work leaves it for its next pass.
 	#[error("POLICY_BUSY")]

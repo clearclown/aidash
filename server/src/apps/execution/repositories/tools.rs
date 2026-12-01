@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
+mod configurator;
 pub(crate) struct Operations(pub(crate) crate::tool::ToolContext);
 fn operation_error(error: crate::Error) -> aidash_application::Error {
 	match error {
@@ -71,7 +72,7 @@ pub(crate) fn run_model(run: &aidash_domain::Run) -> Result<aidash_domain::model
 		.definitions
 		.iter()
 		.find(|entry| {
-			entry.identity.local() == agent.model
+			Some(entry.identity.local()) == agent.model
 				&& entry.identity.registry_deployment == snapshot.agent.registry_deployment
 		})
 		.ok_or(aidash_application::Error::Forbidden)?;
@@ -184,6 +185,11 @@ impl ToolOperations for Operations {
 		.map_err(Into::into)
 	}
 
+	async fn configure(&self, operation: &str, input: Value) -> Result<Value> {
+		configurator::execute(&self.0.home.federation, &self.0.run, operation, input)
+			.await
+			.map_err(operation_error)
+	}
 	async fn node(&self, key: &str, operation: &str, input: Value) -> Result<Value> {
 		crate::apps::identity::services::nodes::agent_tool(
 			&self.0.home.federation,
@@ -299,15 +305,31 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(Into::into)
 	}
+	async fn authorize_delegation(
+		&self,
+		call: &aidash_domain::provider::ToolCall,
+		contract: &aidash_domain::tool::ToolContract,
+	) -> Result<()> {
+		self.0
+			.home
+			.tool_authority()
+			.ok_or(aidash_application::Error::Forbidden)?
+			.authorize_delegation(&self.0.run, call, contract)
+			.await
+	}
 	async fn delegate_with_key(
 		&self,
 		key: &str,
 		id: Uuid,
 		node: &str,
 		agent: &EntityRef,
+		selection: Option<&aidash_domain::TaskModel>,
 	) -> Result<Value> {
 		Ok(json!(
-			self.0.home.delegate_with_key(key, id, node, agent).await?
+			self.0
+				.home
+				.delegate_selected(key, id, node, agent, selection)
+				.await?
 		))
 	}
 	async fn deliverable_note(

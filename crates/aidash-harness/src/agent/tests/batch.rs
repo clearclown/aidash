@@ -30,7 +30,7 @@ type Hook = Box<dyn Fn(&Lab, Call) -> BoxFuture<'static, Result<Value>> + Send +
 /// Observes every provider execution across the Runs and workers of one test.
 struct Lab {
 	hook: Hook,
-	/// `admit:{path}`, `dispatch:{key}` (batched) and `invoke:{key}` (sequential).
+	/// Admission, dispatch and lease changes in execution order.
 	events: Mutex<Vec<String>>,
 	attempts: Mutex<BTreeMap<String, usize>>,
 	in_flight: AtomicUsize,
@@ -462,6 +462,7 @@ fn bench(
 			created_by: "human".into(),
 			dependencies: vec![],
 			parent_id: None,
+			task_model: None,
 			started_by_duty: None,
 			revision: 0,
 			created_at: now,
@@ -1580,14 +1581,13 @@ async fn an_unsafe_call_is_reexecuted_after_a_not_delivered_attempt() {
 }
 
 /// An Authority Change takes the Tenant's policy exclusively; the Run's own
-/// shared lease would make it wait on itself, so the Run releases its leases
-/// around the call and takes them again after it, whatever the call answered
-/// (#1012).
+/// shared authority lease would make it wait on itself. The Run releases it
+/// for the call and rechecks visibility before reacquiring authority (#1012).
 #[rstest::rstest]
 #[case::answered(false)]
 #[case::refused(true)]
 #[tokio::test]
-async fn an_authority_change_runs_with_the_runs_leases_released(#[case] refused: bool) {
+async fn an_authority_change_runs_with_the_runs_authority_released(#[case] refused: bool) {
 	// Arrange
 	let lab = Lab::new(move |_, call| {
 		async move {
@@ -1603,26 +1603,35 @@ async fn an_authority_change_runs_with_the_runs_leases_released(#[case] refused:
 	bench.0.releases.store(true, SeqCst);
 	// Act
 	advance(&bench, &mut run).await.unwrap();
-	// Assert: released before the call, taken again after it, in that order.
-	let events: Vec<String> = lab
-		.events
-		.lock()
-		.unwrap()
-		.iter()
-		.filter(|event| event.starts_with("lease:") || event.starts_with("invoke:"))
-		.cloned()
-		.collect();
+	// The Binding is checked while authority is held. Even a refused
+	// dispatch takes both leases again before the worker adopts its result.
 	assert_eq!(
-		events,
+		lab.events.lock().unwrap().as_slice(),
 		[
+			"admit:p0".to_owned(),
 			"lease:authority.suspend".to_owned(),
 			"lease:visibility.suspend".to_owned(),
-			format!("invoke:{}", key(&run, 0)),
+			format!("dispatch:{}", key(&run, 0)),
 			"lease:visibility.resume".to_owned(),
 			"lease:authority.resume".to_owned(),
 		]
 	);
 	assert_eq!(adopted(&run).len(), 1);
+}
+
+#[tokio::test]
+async fn a_refused_authority_change_binding_keeps_the_lease_and_skips_dispatch() {
+	let lab = Lab::echo();
+	lab.admit_refusals.store(1, SeqCst);
+	lab.admit_policy.store(true, SeqCst);
+	let (bench, mut run) = bench(&lab, &["authority_test"], 1, None);
+
+	let error = advance(&bench, &mut run).await.unwrap_err();
+	assert!(
+		matches!(error, Error::AuthorityRefused(ref refusal) if refusal.check == RefusalCheck::Policy),
+		"{error:?}"
+	);
+	assert_eq!(lab.events.lock().unwrap().as_slice(), ["admit:p0"]);
 }
 
 #[tokio::test]
@@ -1637,7 +1646,7 @@ async fn an_ordinary_call_keeps_the_runs_leases() {
 }
 
 #[tokio::test]
-async fn a_scratch_read_releases_visibility_before_invoking_and_resumes_it_before_authority() {
+async fn a_scratch_read_rechecks_visibility_before_reacquiring_authority() {
 	let lab = Lab::echo();
 	let (bench, mut run) = bench(&lab, &["file_read"], 2, Some(ToolSlots::new(2)));
 	run.state.tool_mut().unwrap().response.tool_calls[0].arguments = json!({"path": "p0"});

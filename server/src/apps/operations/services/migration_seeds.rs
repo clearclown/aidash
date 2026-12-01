@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 pub struct MigrationSeeds;
 
-fn assets() -> [(&'static str, String); 50] {
+fn assets() -> [(&'static str, String); 51] {
 	use crate::apps::{
 		federation::services::migration_seed as federation,
 		marketplace::services::migration_seed as marketplace,
@@ -169,7 +169,7 @@ fn assets() -> [(&'static str, String); 50] {
 			crate::apps::execution::services::area_queue_sleep_backfill::forward(),
 		),
 		(
-			"execution/sql/forward/0172_goal_backfill.sql",
+			"execution/sql/forward/0190_goal_backfill.sql",
 			crate::apps::execution::services::goal_backfill::execution(),
 		),
 		(
@@ -181,24 +181,28 @@ fn assets() -> [(&'static str, String); 50] {
 			crate::apps::execution::services::goal_backfill::federation_settlement(),
 		),
 		(
-			"execution/sql/backward/0181_unordered_run_bindings.sql",
+			"execution/sql/backward/0198_unordered_run_bindings.sql",
 			crate::apps::execution::services::run_binding_backfill::backward(),
 		),
 		(
-			"execution/sql/backward/0182_unpin_live_previews.sql",
+			"execution/sql/backward/0199_unpin_live_previews.sql",
 			crate::apps::execution::services::live_preview_backfill::backward(),
 		),
 		(
-			"execution/sql/forward/0183_detach_run_area_bindings.sql",
+			"execution/sql/forward/0200_detach_run_area_bindings.sql",
 			crate::apps::execution::services::area_association_backfill::forward(),
 		),
 		(
-			"execution/sql/backward/0183_detach_run_area_bindings.sql",
+			"execution/sql/backward/0200_detach_run_area_bindings.sql",
 			crate::apps::execution::services::area_association_backfill::backward(),
 		),
 		(
-			"execution/sql/forward/0184_retire_area_manifests.sql",
+			"execution/sql/forward/0201_retire_area_manifests.sql",
 			crate::apps::execution::services::area_manifest_cleanup::forward(),
+		),
+		(
+			"identity/sql/forward/0119_model_approval_scope.sql",
+			crate::apps::identity::services::model_approval_backfill::forward(),
 		),
 		(
 			"workspaces/sql/forward/0067_task_duty_start.sql",
@@ -209,7 +213,7 @@ fn assets() -> [(&'static str, String); 50] {
 			crate::apps::workspaces::services::duty_start_backfill::backward(),
 		),
 		(
-			"workspaces/sql/forward/0072_node_scratch_spaces.sql",
+			"workspaces/sql/forward/0071_node_scratch_spaces.sql",
 			crate::apps::workspaces::services::node_scratch_backfill::forward(),
 		),
 		(

@@ -4,7 +4,7 @@ use reinhardt::db::migrations::prelude::*;
 pub(super) fn migration() -> Migration {
 	Migration::new("0033_retire_artifact_reads", "federation")
 		.add_dependency("federation", "0032_transaction_parts_state")
-		.add_dependency("workspaces", "0071_completion_messages")
+		.add_dependency("workspaces", "0070_completion_messages")
 		.atomic(true)
 		.database_only(true)
 		.add_operation(Operation::RunSQL {

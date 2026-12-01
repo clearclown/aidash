@@ -94,7 +94,12 @@ pub fn definition_references(
 		"agent" => {
 			let config: AgentBindings = serde_json::from_value(entry.config.clone())?;
 			config.validate()?;
-			result.push((local(&config.model), "model".into()));
+			result.extend(
+				config
+					.model
+					.iter()
+					.map(|model| (local(model), "model".into())),
+			);
 			if let Some(embedding) = &config.reference_embedding {
 				result.push((local(embedding), "embedding".into()));
 			}
@@ -211,7 +216,7 @@ pub fn reference_kind_matches(expected: &str, actual: &str) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentBindings {
-	pub model: EntityRef,
+	pub model: Option<EntityRef>,
 	/// Exact immutable embedding definition for private reference images.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub reference_embedding: Option<EntityRef>,
@@ -263,23 +268,32 @@ impl AgentBindings {
 		let policy = self.exposure_policy();
 		policy.validate()?;
 		let defaults = policy.default_tools();
-		if self.bindings.len() > MAX_BINDINGS
-			|| self.instructions.trim().is_empty()
-				&& !self.has_plugin_skills()
-				&& !self
-					.bindings
-					.iter()
-					.any(|b| matches!(b.kind, BindingKind::Skill | BindingKind::Source))
-			// Saved definitions name the Workspace tools the Thread tools replace.
-			|| self.remove_default.iter().any(|name| {
-				!defaults.contains(&crate::tool::thread_tools::current(name))
-			})
+		if self.bindings.len() > MAX_BINDINGS {
+			return Err(Error::Invalid(format!(
+				"Agent bindings accepts at most {MAX_BINDINGS} entries"
+			)));
+		}
+		if self.instructions.trim().is_empty()
+			&& !self.has_plugin_skills()
+			&& !self
+				.bindings
+				.iter()
+				.any(|b| matches!(b.kind, BindingKind::Skill | BindingKind::Source))
+		{
+			return Err(Error::Invalid("Provide nonempty Agent instructions, an Agent Plugin Skill, or a Skill or Source Binding".into()));
+		}
+		// Saved definitions name the Workspace tools the Thread tools replace.
+		if self
+			.remove_default
+			.iter()
+			.any(|name| !defaults.contains(&crate::tool::thread_tools::current(name)))
 			|| self.remove_default.iter().collect::<BTreeSet<_>>().len()
 				!= self.remove_default.len()
 		{
-			return Err(Error::Invalid(
-				"invalid Binding schema, defaults or Agent instructions".into(),
-			));
+			return Err(Error::Invalid(format!(
+				"remove_default accepts unique names from the exposure policy defaults: {}",
+				defaults.join(", ")
+			)));
 		}
 		let mut targets = BTreeSet::new();
 		for binding in &self.bindings {
@@ -301,7 +315,10 @@ impl AgentBindings {
 				));
 			}
 			if !targets.insert(&binding.target) {
-				return Err(Error::Invalid("duplicate Binding target".into()));
+				return Err(Error::Invalid(format!(
+					"duplicate Binding target {}@{} on {}; keep one Binding per target",
+					binding.target.id, binding.target.version, binding.target.registry_deployment
+				)));
 			}
 		}
 		if self.bindings.iter().any(|b| b.kind == BindingKind::Skill)
@@ -318,12 +335,6 @@ impl AgentBindings {
 		Ok(())
 	}
 	fn validate_agent_plugins(&self) -> Result<()> {
-		use crate::{agent_plugin::MAX_AGENT_PLUGINS, capabilities::skills::MAX_RUN_SKILLS};
-		if self.agent_plugins.len() > MAX_AGENT_PLUGINS {
-			return Err(Error::Invalid(format!(
-				"AGENT_PLUGIN_LIMIT: an Agent takes in at most {MAX_AGENT_PLUGINS} plugins"
-			)));
-		}
 		let mut names = BTreeSet::new();
 		let mut digests = BTreeSet::new();
 		for plugin in &self.agent_plugins {
@@ -333,17 +344,6 @@ impl AgentBindings {
 					"AGENT_PLUGIN_DUPLICATE: plugin names and digests are unique".into(),
 				));
 			}
-		}
-		if self
-			.agent_plugins
-			.iter()
-			.map(|plugin| plugin.skills.len())
-			.sum::<usize>()
-			> MAX_RUN_SKILLS
-		{
-			return Err(Error::Invalid(format!(
-				"SKILL_BINDING_LIMIT: an Agent pins at most {MAX_RUN_SKILLS} plugin Skills"
-			)));
 		}
 		crate::agent_plugin::validate_settings(
 			&self.agent_plugin_settings,
@@ -370,7 +370,8 @@ impl AgentBindings {
 		previous_scratch_tools: bool,
 	) -> Result<Vec<NormalizedBinding>> {
 		self.validate()?;
-		let previous_builtin_versions = mode >= HISTORICAL_DEFAULT_SETS;
+		let previous_task_models = mode >= 2 * HISTORICAL_DEFAULT_SETS;
+		let previous_builtin_versions = (mode / HISTORICAL_DEFAULT_SETS) % 2 == 1;
 		let mode = mode % HISTORICAL_DEFAULT_SETS;
 		let workspace_tools = mode != 0;
 		let previous_file_tools = mode != 0 && mode != 7;
@@ -430,7 +431,17 @@ impl AgentBindings {
 			} else if mode == 2 && *operation == "workspace_read" {
 				target.version = "1.0.1".into();
 			}
+			if previous_task_models
+				&& matches!(
+					*operation,
+					"task_create" | "task_delegate" | "duty_create" | "duty_update"
+				) {
+				target.version = "1.0.0".into();
+			}
 			let pinned: &[&str] = match *operation {
+				"task_create" | "task_delegate" | "duty_create" | "duty_update" => {
+					&["1.0.0", "1.1.0"]
+				}
 				"workspace_read" if matches!(mode, 0 | 3 | 4 | 5) => &["1.0.0", "1.0.1", "1.1.0"],
 				"workspace_message" if matches!(mode, 0 | 5) => &["1.0.0", "1.0.1", "1.1.0"],
 				"workspace_search" if matches!(mode, 0 | 5) => &["1.0.0", "1.1.0"],
@@ -537,7 +548,7 @@ impl Entry {
 						.is_ok_and(|expected| upgraded(node, expected) == saved_bindings)
 				})
 			};
-			if !(0..2 * HISTORICAL_DEFAULT_SETS).any(matches) {
+			if !(0..4 * HISTORICAL_DEFAULT_SETS).any(matches) {
 				return Err(Error::Invalid(
 					"Agent normalization differs from its immutable definition".into(),
 				));
@@ -636,7 +647,7 @@ impl QualifiedRef {
 			|| semver::Version::parse(&self.version).is_err()
 		{
 			return Err(Error::Invalid(
-				"invalid qualified capability reference".into(),
+				"A Binding target requires a qualified registry_deployment, an id of 1 to 100 ASCII letters, digits, dots, underscores or hyphens starting with a letter or digit, and an exact semantic version".into(),
 			));
 		}
 		Ok(())
@@ -651,13 +662,15 @@ impl QualifiedRef {
 		Self {
 			registry_deployment: node.into(),
 			id: format!("aidash.{operation}"),
+			// Task Goals (#1020) and Task Models (#1155) each changed the task
+			// tools; the versions before both are kept as legacy entries.
 			version: match operation {
-				"workspace_read" => "1.3.0",
-				"workspace_search" | "workspace_message" | "subnode_task" | "thread_read"
-				| "file_read" | "file_search" => "1.2.0",
-				"workspace_observe" | "thread_observe" | "task_create" | "task_delegate"
-				| "thread_search" | "thread_message" | "attachment_copy" | "memory_mutate"
-				| "task_assign" | "workspace_wait" => "1.1.0",
+				"workspace_read" | "subnode_task" => "1.3.0",
+				"workspace_search" | "workspace_message" | "thread_read" | "file_read"
+				| "file_search" | "task_create" | "task_delegate" => "1.2.0",
+				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
+				| "attachment_copy" | "memory_mutate" | "task_assign" | "workspace_wait"
+				| "duty_create" | "duty_update" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),
@@ -890,9 +903,9 @@ impl Binding {
 			|| self.members.len() > MAX_BINDINGS
 			|| self.members.iter().collect::<BTreeSet<_>>().len() != self.members.len()
 		{
-			return Err(Error::Invalid(
-				"invalid Binding alias or member selection".into(),
-			));
+			return Err(Error::Invalid(format!(
+				"Only Tool Bindings accept an alias. Only Bundle Bindings accept members, with at most {MAX_BINDINGS} unique names"
+			)));
 		}
 		self.narrow.intersect(&Narrowing::default())?;
 		Ok(())
@@ -987,6 +1000,8 @@ pub struct ResolvedBinding {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BindingSnapshot {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub task_model: Option<crate::TaskModel>,
 	pub schema_version: u8,
 	pub agent: QualifiedRef,
 	/// Admission placement determines which implicit defaults must remain excluded.
@@ -1002,6 +1017,48 @@ pub struct BindingSnapshot {
 pub const WORKBENCH_SCHEDULE_EXCLUSION: &str = "Schedules are not offered in Workbench tests";
 
 impl BindingSnapshot {
+	/// The model a child Task inherits, including the configured effort of a fixed model.
+	pub fn inherited_model(&self) -> Result<crate::TaskModel> {
+		self.inherited_model_with_effort(None)
+	}
+
+	/// Apply a child's explicit effort before checking which levels a Task permits.
+	pub fn inherited_model_with_effort(
+		&self,
+		effort: Option<crate::model::ReasoningEffort>,
+	) -> Result<crate::TaskModel> {
+		let mut selection = match &self.task_model {
+			Some(selection) => selection.clone(),
+			None => {
+				let definition = self
+					.model_definition()
+					.ok_or_else(|| Error::Invalid("snapshot lacks model".into()))?;
+				crate::TaskModel {
+					model: definition.identity.local(),
+					reasoning_effort: serde_json::from_value(
+						definition.definition.config["reasoning_effort"].clone(),
+					)?,
+				}
+			}
+		};
+		selection.reasoning_effort = effort.or(selection.reasoning_effort);
+		selection.validate()?;
+		Ok(selection)
+	}
+
+	fn model_definition(&self) -> Option<&ResolvedDefinition> {
+		let agent = self.definitions.iter().find(|d| d.identity == self.agent)?;
+		let model = match &self.task_model {
+			Some(selected) => selected.model.clone(),
+			None => serde_json::from_value(agent.definition.config.get("model")?.clone()).ok()?,
+		};
+		self.definitions.iter().find(|d| {
+			d.definition.kind == "model"
+				&& d.identity.registry_deployment == self.agent.registry_deployment
+				&& d.identity.local() == model
+		})
+	}
+
 	/// The Bindings a Workbench test offers. A sandboxed test cannot register a
 	/// real Schedule, and the four Schedule tools would take about a quarter of
 	/// the default test token limit, so the test excludes them (#557). Both the
@@ -1041,24 +1098,7 @@ impl BindingSnapshot {
 	/// 0053): it declares image input and holds a current media route for the
 	/// PNG a viewed page is delivered as.
 	pub fn model_reads_page_images(&self) -> bool {
-		let Some(model) = self
-			.definitions
-			.iter()
-			.find(|definition| definition.identity == self.agent)
-			.map(|agent| &agent.definition.config["model"])
-		else {
-			return false;
-		};
-		let (Some(id), Some(version)) = (model["id"].as_str(), model["version"].as_str()) else {
-			return false;
-		};
-		self.definitions
-			.iter()
-			.find(|definition| {
-				definition.definition.kind == "model"
-					&& definition.identity.id == id
-					&& definition.identity.version == version
-			})
+		self.model_definition()
 			.and_then(|model| {
 				crate::model::ModelConfig::from_stored(model.definition.config.clone()).ok()
 			})
@@ -1176,6 +1216,14 @@ impl BindingSnapshot {
 			for (reference, kind) in
 				definition_references(&definition.identity, &definition.definition)?
 			{
+				// An unavailable Configurator sandbox operation has no snapshot
+				// definition or dispatch. All retained edges must match their type.
+				if definition.identity == self.agent
+					&& crate::tool::configurator::sandbox_operation(&self.agent, &reference)
+						.is_some() && !definitions.contains_key(&reference)
+				{
+					continue;
+				}
 				if definitions
 					.get(&reference)
 					.is_none_or(|target| !reference_kind_matches(&kind, &target.definition.kind))
@@ -1227,14 +1275,27 @@ impl BindingSnapshot {
 			));
 		}
 		let policy = config.exposure_policy();
-		let model = QualifiedRef {
-			registry_deployment: self.agent.registry_deployment.clone(),
-			id: config.model.id,
-			version: config.model.version,
-		};
-		if definitions
-			.get(&model)
-			.is_none_or(|entry| entry.definition.kind != "model")
+		if let Some(task_model) = &self.task_model {
+			task_model.validate()?;
+			if config.model.is_some() {
+				return Err(Error::Invalid(
+					"fixed-model snapshot contains a Task Model".into(),
+				));
+			}
+		}
+		let model = config
+			.model
+			.as_ref()
+			.or_else(|| self.task_model.as_ref().map(|selection| &selection.model))
+			.map(|reference| QualifiedRef {
+				registry_deployment: self.agent.registry_deployment.clone(),
+				id: reference.id.clone(),
+				version: reference.version.clone(),
+			});
+		if let Some(model) = &model
+			&& definitions
+				.get(model)
+				.is_none_or(|entry| entry.definition.kind != "model")
 		{
 			return Err(Error::Invalid(
 				"snapshot lacks its exact model definition".into(),
@@ -1264,11 +1325,13 @@ impl BindingSnapshot {
 					tool.validate(binding.narrow.provider_tool.as_ref().ok_or_else(|| {
 						Error::Invalid("Provider tool snapshot lacks pinned parameters".into())
 					})?)?;
-					let model_config: crate::model::ModelConfig =
-						crate::model::ModelConfig::from_stored(
-							definitions[&model].definition.config.clone(),
-						)?;
-					tool.eligible(&model_config)?;
+					if let Some(model) = &model {
+						let model_config: crate::model::ModelConfig =
+							crate::model::ModelConfig::from_stored(
+								definitions[model].definition.config.clone(),
+							)?;
+						tool.eligible(&model_config)?;
+					}
 				} else if binding.narrow.provider_tool.is_some() {
 					return Err(Error::Invalid(
 						"Provider tool parameters require a Provider tool".into(),

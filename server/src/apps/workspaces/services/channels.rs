@@ -24,30 +24,46 @@ impl Channels {
 		crate::http::validate(&input)?;
 		let mut lease =
 			Lease::begin_message_create(&self.runtime.store, self.actor.clone(), thread).await?;
-		let result = posting::post(
-			&self.runtime.store,
-			Some(&self.runtime),
-			&mut lease,
-			thread,
-			input,
-		)
+		let result = async {
+			// Serialize Root Task selection with concurrent starts and sends.
+			crate::apps::workspaces::models::Thread::lock_existing(&mut **lease.tx(), thread)
+				.await?;
+			// Like direct execution input, lock the execution before appending
+			// any events so finalization can keep the same lock order.
+			let root =
+				crate::apps::workspaces::repositories::channels::root_execution(&mut lease, thread)
+					.await?;
+			let (mut message, inserted) = posting::post(
+				&self.runtime.store,
+				Some(&self.runtime),
+				&mut lease,
+				thread,
+				input,
+			)
+			.await?;
+			let mut attachments: Vec<_> = message.attachments.iter_mut().collect();
+			super::readability::annotate(
+				&mut lease,
+				thread,
+				self.runtime.config.deployment.as_str(),
+				&mut attachments,
+			)
+			.await?;
+			let delivered = if let Some(root) = root.filter(|_| inserted) {
+				posting::deliver(&self.runtime, &mut lease, root, &message).await?
+			} else {
+				false
+			};
+			Ok((message, delivered))
+		}
 		.await;
-		let result = match result {
-			Ok(mut message) => {
-				let mut attachments: Vec<_> = message.attachments.iter_mut().collect();
-				super::readability::annotate(
-					&mut lease,
-					thread,
-					self.runtime.config.deployment.as_str(),
-					&mut attachments,
-				)
-				.await
-				.map(|()| message)
-			}
-			Err(error) => Err(error),
-		};
-		lease.finish(result).await
+		let (message, delivered) = lease.finish(result).await?;
+		if delivered {
+			self.runtime.notify.notify_waiters();
+		}
+		Ok(message)
 	}
+
 	pub async fn history(
 		&self,
 		thread: Uuid,

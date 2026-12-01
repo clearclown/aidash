@@ -40,7 +40,9 @@ pub struct DeploymentSettings {
 	#[setting(default = "30")]
 	#[validate(range(min = 3, max = 3600))]
 	pub lease_seconds: i32,
-	#[setting(default = "4")]
+	/// Worker slots: an upper bound. How many steps run at once is decided by
+	/// Step Admission against the Work pool (ADR 0153), and startup logs it.
+	#[setting(default = "64")]
 	#[validate(range(min = 0, max = 64))]
 	pub worker_count: usize,
 	#[setting(default = "true")]
@@ -75,10 +77,10 @@ pub struct DeploymentSettings {
 	/// Operator-approved Tenants that may enable Docker.
 	#[setting(default = "Vec::new()", leaf)]
 	pub scratch_docker_tenants: Vec<String>,
-	/// Whether this Offering permits selecting all hosts.
-	#[setting(default = "false")]
+	/// Whether this Deployment permits selecting all hosts.
+	#[setting(default = "true")]
 	pub scratch_all_hosts_allowed: bool,
-	/// Per-Tenant allowed hosts; a single `*` denotes all hosts.
+	/// Per-Tenant allowed hosts. An absent entry or a single `*` permits all hosts.
 	#[setting(default = "BTreeMap::new()", leaf)]
 	pub scratch_tenant_hosts: BTreeMap<String, Vec<String>>,
 	/// Execution image references approved for each Tenant.
@@ -271,7 +273,11 @@ mod tests {
 
 	#[test]
 	fn scratch_ceilings_and_tenant_host_policies_are_validated() {
-		check(&settings(json!({}))).unwrap();
+		let defaults = settings(json!({}));
+		check(&defaults).unwrap();
+		assert!(defaults.scratch_all_hosts_allowed);
+		assert!(defaults.scratch_tenant_hosts.is_empty());
+		assert!(!settings(json!({"scratch_all_hosts_allowed": false})).scratch_all_hosts_allowed);
 		assert!(
 			check(&settings(
 				json!({"scratch_capacity_bytes": 1099511627777_u64})

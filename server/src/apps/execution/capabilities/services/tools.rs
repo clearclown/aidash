@@ -10,7 +10,7 @@ struct CoreTool {
 	name: &'static str,
 	contract: aidash_domain::tool::ToolContract,
 	schema: Value,
-	description: &'static str,
+	description: std::borrow::Cow<'static, str>,
 }
 #[async_trait::async_trait]
 impl Tool for CoreTool {
@@ -21,7 +21,7 @@ impl Tool for CoreTool {
 		ToolSpec {
 			name: self.name.into(),
 			parameters: self.schema.clone(),
-			description: self.description.into(),
+			description: self.description.to_string(),
 		}
 	}
 	fn replay_safe(&self) -> bool {
@@ -45,6 +45,25 @@ impl Tool for CoreTool {
 		let Some(authority) = ctx.home.tool_authority() else {
 			return Err(Error::Forbidden);
 		};
+		// The Agent Browser's tools (ADR 0163) run in the Run's Execution Pod through the Run's
+		// browser session, under the Run's own authority. They are never remote (Reach::Never).
+		if aidash_domain::browser::is_browser_tool(self.name) {
+			if !ctx.run.is_local(ctx.store.deployment.as_str()) {
+				return Err(Error::Forbidden);
+			}
+			return ctx
+				.store
+				.browser_sessions
+				.invoke(
+					ctx.run.id,
+					authority.browser_host(&ctx.store, &ctx.run),
+					self.name,
+					input,
+					key,
+				)
+				.await
+				.map_err(Into::into);
+		}
 		// A Run executing here for another Home reaches the Home's person and the Home's Run
 		// through the Home, not through this Node's own people and Areas (ADR 0139). Neither
 		// call holds a transaction across its Federation requests.
@@ -304,7 +323,24 @@ pub(crate) fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 			Arc::new(CoreTool {
 				name,
 				contract: aidash_domain::tool::builtin_contract(name).expect("declared core tool"),
-				description,
+				description: description.into(),
+				schema: parameters,
+			}),
+		);
+	}
+	// The Agent Browser's tools: the pinned Playwright MCP declarations and the handover.
+	for (name, description, parameters) in aidash_application::browser::specifications() {
+		let name: &'static str = aidash_domain::browser::FORWARDED_TOOLS
+			.iter()
+			.chain([&aidash_domain::browser::HANDOVER_TOOL])
+			.find(|tool| **tool == name)
+			.expect("a declared browser tool");
+		tools.insert(
+			name.into(),
+			Arc::new(CoreTool {
+				name,
+				contract: aidash_domain::tool::builtin_contract(name).expect("declared core tool"),
+				description: description.into(),
 				schema: parameters,
 			}),
 		);

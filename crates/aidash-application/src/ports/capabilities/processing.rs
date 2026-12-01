@@ -1,5 +1,5 @@
 //! Native scans and receipt updates do not grant a worker execution authority.
-use super::reconciliation::OperationReconciliationRepository;
+use super::{pod_usage::PodUsageRepository, reconciliation::OperationReconciliationRepository};
 use crate::Result;
 use aidash_domain::capabilities::operations::processing::Receipt;
 use async_trait::async_trait;
@@ -15,9 +15,7 @@ pub trait ReceiptOutputScope: Send {
 	async fn commit(self: Box<Self>, proof: &str, output: Value) -> Result<()>;
 }
 #[async_trait]
-pub trait OperationProcessingRepository:
-	OperationReconciliationRepository + super::pod_usage::PodUsageRepository
-{
+pub trait OperationProcessingRepository: OperationReconciliationRepository {
 	async fn active_operations(&self) -> Result<Vec<Uuid>>;
 	async fn receipts(&self, after: Uuid) -> Result<Vec<Receipt>>;
 	async fn mark_acknowledged(&self, id: Uuid) -> Result<()>;
@@ -27,6 +25,10 @@ pub trait OperationProcessingRepository:
 		&self,
 		receipt: &Receipt,
 	) -> Result<Box<dyn ReceiptOutputScope + '_>>;
+	/// Allocation receipts are collected only when an isolated Runner is configured.
+	fn pod_usage(&self) -> Option<&dyn PodUsageRepository> {
+		None
+	}
 	/// Commands and Python cells that run in Execution Pods (#745). None where
 	/// the Deployment has no Execution Pods.
 	fn pods(&self) -> Option<&dyn super::pod_operations::PodOperationRepository> {

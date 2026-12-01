@@ -63,6 +63,9 @@ pub struct Store {
 		Option<std::sync::Arc<aidash_application::provider_credentials::Service>>,
 	/// Per-person MCP OAuth grants (ADR 0100).
 	pub oauth_connections: Option<std::sync::Arc<aidash_application::oauth_connections::Service>>,
+	/// Per-person Saved Site Sign-ins of the Agent Browser (ADR 0164). Also
+	/// the `SiteSignins` port the browser tool group takes.
+	pub site_signins: Option<std::sync::Arc<aidash_application::site_signins::Service>>,
 	/// Present whenever the Store can hold Plan Tokens (PostgreSQL), so owners
 	/// can still read and disconnect their connections after
 	/// `plan_connections_enabled` is turned off (ADR 0007).
@@ -77,6 +80,8 @@ pub struct Store {
 	pub capabilities: crate::capabilities::Runtime,
 	pub pool: Pool,
 	pub control_pool: Pool,
+	/// Shared maintenance capacity in a long-running server or worker process.
+	pub(crate) process_recovery_pool: Option<Pool>,
 	/// Restoration claims survive external retirement without consuming the
 	/// control connections retirement itself needs. Shared across Store clones.
 	pub restoration_pool: Pool,
@@ -100,6 +105,8 @@ pub struct Store {
 	/// The stdio MCP sessions of Runs in their Execution Pods (ADR 0073), shared like
 	/// `plugin_sessions`.
 	pub stdio_sessions: std::sync::Arc<aidash_application::plugin_stdio::StdioSessions>,
+	/// The live Agent Browsers of this process's Runs (ADR 0163).
+	pub browser_sessions: std::sync::Arc<aidash_application::browser::BrowserSessions>,
 	/// The Deployment Key and the switch Federation requests to other
 	/// Deployments are signed and gated by, for callers that hold a Store and
 	/// no Federation runtime (ADR 0064).
@@ -126,6 +133,9 @@ pub struct Store {
 	pub(crate) tenancies: std::sync::Arc<tenancies::Tenancies>,
 	/// The process Tool Parallelism ceiling, shared by every clone of this Store.
 	pub tool_slots: aidash_application::ports::execution::ToolSlots,
+	/// Step Admission against this Store's Work pool (ADR 0153), shared by
+	/// every clone of this Store.
+	pub step_admission: std::sync::Arc<crate::database::admission::StepAdmission>,
 	/// This node's Cache Salt Keys (ADR 0016); `None` prevents Run admission.
 	pub cache_salt: Option<aidash_integrations::inference::CacheSaltKeys>,
 	/// Where Execution Pod time and storage samples go. The build installs it;
@@ -137,6 +147,7 @@ pub struct Store {
 	/// What a running server binds so that a caller holding only this Store
 	/// reaches the other Nodes of its Deployment (#751). Empty in a process
 	/// that never built a `Federation`. Shared by every clone of this Store.
+	pub(crate) http_services: std::sync::Weak<reinhardt::SingletonScope>,
 	pub(crate) in_process: std::sync::Arc<std::sync::OnceLock<crate::federation::InProcess>>,
 	pub(crate) grant_peer_cache:
 		std::sync::Arc<aidash_application::authorization::source::grants::GrantPeerCache>,
@@ -146,23 +157,22 @@ pub struct Store {
 		std::sync::Arc<crate::apps::federation::remote::services::wire::SilentNodes>,
 }
 
-/// Worker slots are capped at four. Each holds an outer authority transaction
-/// and at most one data connection for the step it is running, including a
-/// sequential tool call.
-const MAX_WORKER_SLOTS: usize = 4;
-/// Data connections of each runtime worker pool without Tool Batches.
-const WORKER_POOL_CONNECTIONS: usize = 2 * MAX_WORKER_SLOTS;
+/// Scratch Space uploads running at once, each on its own connection.
+const SCRATCH_UPLOADS: usize = 4;
+/// Data connections of the Work pool a derived runtime opens for its worker,
+/// before the extra connections of a Tool Batch. Step Admission decides how
+/// many steps share it (ADR 0153).
+const WORKER_POOL_CONNECTIONS: usize = 8;
 const MAX_TOOL_PARALLELISM: usize = 4;
 
-/// A slot running a Tool Batch serves one of its calls with its own step
-/// connection. Tool Slots admit at most `tool_parallelism` batched calls across
-/// the process, so the others need connections beside every other slot's step.
+/// A derived runtime's Work pool: room for several steps and for the batched
+/// calls of one Tool Batch.
 fn worker_pool_connections(tool_parallelism: usize) -> usize {
 	WORKER_POOL_CONNECTIONS + tool_parallelism.max(1) - 1
 }
 
 /// The process Tool Parallelism ceiling from `AIDASH_TOOL_PARALLELISM`; a pool
-/// of `pool_connections` must leave the same headroom beside the worker slots.
+/// of `pool_connections` must hold at least one step at that ceiling.
 pub(crate) fn tool_parallelism(value: Option<&str>, pool_connections: usize) -> Result<usize> {
 	let ceiling = match value {
 		Some(value) => value
@@ -172,9 +182,10 @@ pub(crate) fn tool_parallelism(value: Option<&str>, pool_connections: usize) -> 
 			.ok_or_else(|| Error::Invalid("invalid AIDASH_TOOL_PARALLELISM".into()))?,
 		None => 1,
 	};
-	if ceiling > 1 && ceiling + MAX_WORKER_SLOTS > pool_connections {
+	if ceiling > 1 && crate::database::admission::step_weight(ceiling) > pool_connections {
 		return Err(Error::Invalid(
-			"AIDASH_TOOL_PARALLELISM leaves no database pool headroom for worker slots".into(),
+			"AIDASH_TOOL_PARALLELISM needs more connections for one step than the database pool has"
+				.into(),
 		));
 	}
 	Ok(ceiling)
@@ -497,22 +508,7 @@ impl Store {
 		pool: sqlx::PgPool,
 		deployment: aidash_domain::nodes::DeploymentId,
 	) -> Result<Self> {
-		Self::from_pool_for_role(pool, deployment, false).await
-	}
-
-	/// Egress shares its pool across all adapters, including Tenant Secrets.
-	pub(crate) async fn from_pool_for_role(
-		pool: sqlx::PgPool,
-		deployment: aidash_domain::nodes::DeploymentId,
-		egress_only: bool,
-	) -> Result<Self> {
-		let tool_slots = aidash_application::ports::execution::ToolSlots::new(tool_parallelism(
-			std::env::var("AIDASH_TOOL_PARALLELISM").ok().as_deref(),
-			pool.options().get_max_connections() as usize,
-		)?);
-		let (control_pool, restoration_pool, scratch_upload_pool) = if egress_only {
-			(pool.clone(), pool.clone(), pool.clone())
-		} else {
+		let (control_pool, restoration_pool, scratch_upload_pool) = {
 			let control = pool
 				.options()
 				.clone()
@@ -527,8 +523,70 @@ impl Store {
 					.idle_timeout(std::time::Duration::from_secs(10))
 					.connect_lazy_with(pool.connect_options().as_ref().clone())
 			};
-			(control, lazy(4), lazy(MAX_WORKER_SLOTS as u32 + 1))
+			(control, lazy(4), lazy(SCRATCH_UPLOADS as u32 + 1))
 		};
+		Self::from_pools(
+			pool.into(),
+			control_pool.into(),
+			restoration_pool.into(),
+			scratch_upload_pool.into(),
+			None,
+			deployment,
+		)
+		.await
+	}
+
+	pub(crate) async fn from_process_pools(
+		pools: crate::database::runtime::ProcessPools,
+		deployment: aidash_domain::nodes::DeploymentId,
+	) -> Result<Self> {
+		Self::from_pools(
+			pools.work.clone(),
+			pools.control,
+			pools.work.clone(),
+			pools.work,
+			Some(pools.recovery),
+			deployment,
+		)
+		.await
+	}
+
+	pub(crate) async fn from_gateway_pool(
+		pool: Pool,
+		deployment: aidash_domain::nodes::DeploymentId,
+	) -> Result<Self> {
+		let mut store = Self::from_pools(
+			pool.clone(),
+			pool.clone(),
+			pool.clone(),
+			pool,
+			None,
+			deployment,
+		)
+		.await?;
+		// Standalone gateways share one pool across all handles, including
+		// derived runtimes. They do not run the execution worker.
+		store.process_recovery_pool = Some(store.pool.clone());
+		Ok(store)
+	}
+
+	async fn from_pools(
+		pool: Pool,
+		control_pool: Pool,
+		restoration_pool: Pool,
+		scratch_upload_pool: Pool,
+		process_recovery_pool: Option<Pool>,
+		deployment: aidash_domain::nodes::DeploymentId,
+	) -> Result<Self> {
+		let ceiling = tool_parallelism(
+			std::env::var("AIDASH_TOOL_PARALLELISM").ok().as_deref(),
+			pool.usage().max as usize,
+		)?;
+		let tool_slots = aidash_application::ports::execution::ToolSlots::new(ceiling);
+		let step_admission = std::sync::Arc::new(crate::database::admission::StepAdmission::new(
+			pool.usage().max as usize,
+			ceiling,
+		));
 		let memory_recovery = std::env::var_os("AIDASH_MEMORY_RECOVERY_DIR")
 			.map(|directory| {
 				crate::semantic::repositories::recovery::FileRecovery::from_env(
@@ -550,18 +608,18 @@ impl Store {
 		// an origin permitted later reaches both.
 		let keyless = aidash_application::provider_access::KeylessAccess::default();
 		Ok(Self {
-			pool: pool.into(),
-			control_pool: control_pool.into(),
-			restoration_pool: restoration_pool.into(),
-			scratch_upload_pool: scratch_upload_pool.into(),
-			scratch_upload_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
-				MAX_WORKER_SLOTS,
-			)),
+			pool,
+			control_pool,
+			process_recovery_pool,
+			restoration_pool,
+			scratch_upload_pool,
+			scratch_upload_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(SCRATCH_UPLOADS)),
 			deployment,
 			semantic_client: provider_clients.direct.clone(),
 			provider_clients,
 			plugin_sessions: plugin_sessions(&keyless, &tool_clients),
 			stdio_sessions: Default::default(),
+			browser_sessions: Default::default(),
 			tool_clients,
 			keyless,
 			egress: Default::default(),
@@ -575,17 +633,20 @@ impl Store {
 			recovery_cursors: Default::default(),
 			tenancies: Default::default(),
 			tool_slots,
+			step_admission,
 			cache_salt: None,
 			usage: std::sync::Arc::new(aidash_application::usage::NoUsage),
 			admission: std::sync::Arc::new(aidash_application::usage::AlwaysAdmit),
 			provider_credentials: None,
 			oauth_connections: None,
+			site_signins: None,
 			plan_connections: None,
 			plan_connections_enabled: false,
 			tenant_secrets: None,
 			provider_key_material_reader: None,
 			capability_issuer: None,
 			capabilities: crate::capabilities::Runtime::from_env()?,
+			http_services: Default::default(),
 			in_process: Default::default(),
 			grant_peer_cache: Default::default(),
 			silent_nodes: Default::default(),
@@ -599,7 +660,10 @@ impl Store {
 		policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
 	) -> Self {
 		self.pool = self.pool.with_dashboard_policy(policy.clone());
-		self.control_pool = self.control_pool.with_dashboard_policy(policy);
+		self.control_pool = self.control_pool.with_dashboard_policy(policy.clone());
+		self.process_recovery_pool = self
+			.process_recovery_pool
+			.map(|pool| pool.with_dashboard_policy(policy));
 		self
 	}
 	/// Attach this node's Cache Salt Keys for salted Run creation and inference.
@@ -665,12 +729,19 @@ impl Store {
 		recovery: Option<std::sync::Arc<dyn aidash_application::ports::memory::MemoryRecovery>>,
 	) -> Self {
 		self.pool = self.pool.with_memory_recovery(recovery.clone());
-		self.control_pool = self.control_pool.with_memory_recovery(recovery);
+		self.control_pool = self.control_pool.with_memory_recovery(recovery.clone());
+		self.process_recovery_pool = self
+			.process_recovery_pool
+			.map(|pool| pool.with_memory_recovery(recovery));
 		self
 	}
 
-	/// Share the database and connection settings without sharing pool capacity.
+	/// Production runtimes share the fixed Work and Control pools. Embedded
+	/// fixtures can still open a separately closable handle to simulate restarts.
 	pub async fn isolated_pool(&self) -> Result<Self> {
+		if self.process_recovery_pool.is_some() {
+			return Ok(self.clone());
+		}
 		let mut store = self.worker_pool().await?;
 		store.control_pool = self
 			.control_pool
@@ -688,9 +759,11 @@ impl Store {
 		Ok(store)
 	}
 
-	/// Runtime workers reserve data capacity while sharing visibility leases.
-	/// Callers must not explicitly close the shared control pool.
+	/// Reuse the process Work and Control pools in a runtime worker.
 	pub async fn worker_pool(&self) -> Result<Self> {
+		if self.process_recovery_pool.is_some() {
+			return Ok(self.clone());
+		}
 		let pool = self
 			.pool
 			.options()
@@ -704,6 +777,7 @@ impl Store {
 				.with_memory_recovery(self.pool.memory_recovery())
 				.with_dashboard_policy(self.pool.dashboard_policy()),
 			control_pool: self.control_pool.clone(),
+			process_recovery_pool: None,
 			restoration_pool: self.restoration_pool.clone(),
 			scratch_upload_pool: self.scratch_upload_pool.clone(),
 			scratch_upload_slots: self.scratch_upload_slots.clone(),
@@ -714,6 +788,7 @@ impl Store {
 			keyless: self.keyless.clone(),
 			plugin_sessions: self.plugin_sessions.clone(),
 			stdio_sessions: self.stdio_sessions.clone(),
+			browser_sessions: self.browser_sessions.clone(),
 			egress: self.egress.clone(),
 			data_protection_floor: self.data_protection_floor,
 			test_limit_ceilings: self.test_limit_ceilings,
@@ -725,27 +800,38 @@ impl Store {
 			recovery_cursors: self.recovery_cursors.clone(),
 			tenancies: self.tenancies.clone(),
 			tool_slots: self.tool_slots.clone(),
+			step_admission: std::sync::Arc::new(crate::database::admission::StepAdmission::new(
+				worker_pool_connections(self.tool_slots.ceiling()),
+				self.tool_slots.ceiling(),
+			)),
 			cache_salt: self.cache_salt.clone(),
 			usage: self.usage.clone(),
 			admission: self.admission.clone(),
 			provider_credentials: self.provider_credentials.clone(),
 			oauth_connections: self.oauth_connections.clone(),
+			site_signins: self.site_signins.clone(),
 			plan_connections: self.plan_connections.clone(),
 			plan_connections_enabled: self.plan_connections_enabled,
 			tenant_secrets: self.tenant_secrets.clone(),
 			provider_key_material_reader: self.provider_key_material_reader.clone(),
 			capability_issuer: self.capability_issuer.clone(),
 			capabilities: self.capabilities.clone(),
+			http_services: self.http_services.clone(),
 			in_process: self.in_process.clone(),
 			grant_peer_cache: self.grant_peer_cache.clone(),
 			silent_nodes: self.silent_nodes.clone(),
 		})
 	}
 
-	/// Transaction recovery needs independent control capacity even while
-	/// ordinary work retains visibility leases. Other isolated workers share
-	/// the node's visibility pool instead of multiplying idle connections.
+	/// Use independent Recovery capacity for maintenance data operations.
+	/// Control operations and Visibility Epoch reads still use the process Control pool.
 	pub async fn recovery_pool(&self) -> Result<Self> {
+		if let Some(pool) = &self.process_recovery_pool {
+			return Ok(Self {
+				pool: pool.clone(),
+				..self.clone()
+			});
+		}
 		let pool = self
 			.pool
 			.options()
@@ -767,6 +853,7 @@ impl Store {
 			pool: Pool::from(pool)
 				.with_memory_recovery(self.pool.memory_recovery())
 				.with_dashboard_policy(self.pool.dashboard_policy()),
+			process_recovery_pool: None,
 			restoration_pool: self.restoration_pool.clone(),
 			scratch_upload_pool: self.scratch_upload_pool.clone(),
 			scratch_upload_slots: self.scratch_upload_slots.clone(),
@@ -780,6 +867,7 @@ impl Store {
 			keyless: self.keyless.clone(),
 			plugin_sessions: self.plugin_sessions.clone(),
 			stdio_sessions: self.stdio_sessions.clone(),
+			browser_sessions: self.browser_sessions.clone(),
 			egress: self.egress.clone(),
 			data_protection_floor: self.data_protection_floor,
 			test_limit_ceilings: self.test_limit_ceilings,
@@ -791,17 +879,20 @@ impl Store {
 			recovery_cursors: self.recovery_cursors.clone(),
 			tenancies: self.tenancies.clone(),
 			tool_slots: self.tool_slots.clone(),
+			step_admission: self.step_admission.clone(),
 			cache_salt: self.cache_salt.clone(),
 			usage: self.usage.clone(),
 			admission: self.admission.clone(),
 			provider_credentials: self.provider_credentials.clone(),
 			oauth_connections: self.oauth_connections.clone(),
+			site_signins: self.site_signins.clone(),
 			plan_connections: self.plan_connections.clone(),
 			plan_connections_enabled: self.plan_connections_enabled,
 			tenant_secrets: self.tenant_secrets.clone(),
 			provider_key_material_reader: self.provider_key_material_reader.clone(),
 			capability_issuer: self.capability_issuer.clone(),
 			capabilities: self.capabilities.clone(),
+			http_services: self.http_services.clone(),
 			in_process: self.in_process.clone(),
 			grant_peer_cache: self.grant_peer_cache.clone(),
 			silent_nodes: self.silent_nodes.clone(),
@@ -1308,6 +1399,7 @@ impl Store {
 						reinhardt::query::Alias::new("creation_key"),
 						reinhardt::query::Alias::new("duty_id"),
 						reinhardt::query::Alias::new("started_by_duty"),
+						reinhardt::query::Alias::new("task_model"),
 						reinhardt::query::Alias::new("tenant"),
 					])
 					.from_subquery(
@@ -1351,6 +1443,13 @@ impl Store {
 							))
 							.expr(Expr::value(duty_id))
 							.expr(Expr::value(started_by_duty))
+							.expr(Expr::value(
+								input
+									.task_model
+									.as_ref()
+									.map(serde_json::to_value)
+									.transpose()?,
+							))
 							.expr(crate::database::scope::tenant_of(
 								"threads",
 								"id",
@@ -1401,6 +1500,7 @@ impl Store {
 					|| t.requirements != input.requirements
 					|| t.dependencies != input.dependencies
 					|| t.parent_id != input.parent_id
+					|| t.task_model != input.task_model
 					|| t.started_by_duty != started_by_duty
 					|| t.created_by != creator
 				{
@@ -1478,16 +1578,18 @@ impl Store {
 			let snapshot = if let Some(snapshot) = admitted {
 				snapshot.clone()
 			} else {
-				crate::apps::registry::repositories::bindings::snapshot(
+				crate::apps::registry::repositories::bindings::snapshot_mode(
 					tx,
 					self.deployment.as_str(),
 					agent,
 					false,
+					true,
 					self.provider_credentials.is_some(),
+					claimed.task_model.as_ref(),
 				)
 				.await?
 			};
-			snapshot.validate()?;
+			aidash_domain::registry::AgentConfig::from_snapshot(&snapshot)?.required_model()?;
 			self.require_run_projection(&snapshot)?;
 			let tenant: String = crate::database::native::query_scalar(
 				&Query::select()
@@ -2367,6 +2469,8 @@ impl Store {
 					.await?;
 				}
 				Ok(ThreadSnapshot {
+					next_event_cursor: None,
+					partial: false,
 					thread: ThreadRecord::read(db, id).await?.into(),
 					tasks: TaskRecord::chronological(db, Some(id))
 						.await?
@@ -2788,6 +2892,8 @@ impl Store {
 		worker: Uuid,
 	) -> Result<bool> {
 		let mut tx = self.pool.begin(scope).await?;
+		// `FOR NO KEY UPDATE`, as `Run::hold_worker_lease`: only `pending` and
+		// `context` change, so `FOR KEY SHARE` readers need not wait (#1157).
 		let mut current: Run = {
 			let query_bind_1 = run.id;
 			aidash_server::database::query_as(
@@ -2800,7 +2906,7 @@ impl Store {
 						"(id = ? AND lease_until > CURRENT_TIMESTAMP)".to_owned(),
 						vec![Expr::value(query_bind_1.to_owned()).into()],
 					))
-					.lock(reinhardt::query::LockType::Update)
+					.lock(reinhardt::query::LockType::NoKeyUpdate)
 					.to_string(reinhardt::query::PostgresQueryBuilder),
 			)
 			.fetch_optional(&mut *tx)
@@ -3054,6 +3160,7 @@ impl Store {
 		nonempty(content, "message")?;
 		self.message_in_with_attachments(tx, thread, sender, content, key)
 			.await
+			.map(|(message, _)| message)
 	}
 
 	/// The channel may carry a media-only message. The caller must check that
@@ -3065,7 +3172,7 @@ impl Store {
 		sender: &str,
 		content: &str,
 		key: Option<&str>,
-	) -> Result<Message> {
+	) -> Result<(Message, bool)> {
 		// No message commits into a Thread being deleted (#1008).
 		crate::apps::workspaces::models::Thread::lock_live(&mut **tx, thread).await?;
 		let inserted: Option<Message> = {
@@ -3125,10 +3232,10 @@ impl Store {
 			.fetch_optional(&mut **tx)
 			.await?
 		};
-		let message = if let Some(message) = inserted {
+		if let Some(message) = inserted {
 			self.event(tx, Some(thread), "message.created", json!(message))
 				.await?;
-			message
+			Ok((message, true))
 		} else {
 			let message: Message = {
 				let query_bind_1 = key;
@@ -3153,9 +3260,8 @@ impl Store {
 			{
 				return Err(Error::Conflict("message idempotency key reused".into()));
 			}
-			message
-		};
-		Ok(message)
+			Ok((message, false))
+		}
 	}
 }
 
@@ -3214,10 +3320,17 @@ impl Store {
 		worker: Uuid,
 		seconds: i32,
 	) -> Result<bool> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let expired = RunRecord::expired_lease(tx.as_mut(), id, worker).await?;
-		let renewed = RunRecord::renew(tx.as_mut(), id, worker, seconds).await?;
-		tx.commit().await?;
+		// Housekeeping beside the step, which decides nothing from what it
+		// sees: a commit must not refuse it, or swallow the step's one Stale
+		// report (ADR 0153).
+		let (expired, renewed) = crate::database::visibility::exempt(async {
+			let mut tx = self.pool.begin(scope).await?.into_executor().await?;
+			let expired = RunRecord::expired_lease(tx.as_mut(), id, worker).await?;
+			let renewed = RunRecord::renew(tx.as_mut(), id, worker, seconds).await?;
+			tx.commit().await?;
+			Ok::<_, Error>((expired, renewed))
+		})
+		.await?;
 		if renewed && let Some(expired) = expired {
 			// Nobody took the Run while its lease had expired, so the worker
 			// keeps it and no Lease Recovery is charged (#786).
@@ -3280,6 +3393,9 @@ impl Store {
 		if kind == "model.completed" {
 			// Message admission takes this same row lock. A response is durable only
 			// when every accepted input was present in its provider request.
+			// `FOR NO KEY UPDATE`: this save changes no key column, and a
+			// `FOR KEY SHARE` reader such as a memory evidence check must not
+			// block it (#1157).
 			let _: Uuid = {
 				let query_bind_1 = run.id;
 				crate::database::native::query_scalar(
@@ -3290,7 +3406,7 @@ impl Store {
 							"(id = ?)".to_owned(),
 							vec![Expr::value(query_bind_1.to_owned()).into()],
 						))
-						.lock(reinhardt::query::LockType::Update)
+						.lock(reinhardt::query::LockType::NoKeyUpdate)
 						.to_string(reinhardt::query::PostgresQueryBuilder),
 				)
 				.scalar_one(&mut **tx)
@@ -3677,7 +3793,10 @@ impl Store {
 	fn close_plugin_sessions_soon(&self, run: Uuid) {
 		let sessions = self.plugin_sessions.clone();
 		let stdio = self.stdio_sessions.clone();
+		let browser = self.browser_sessions.clone();
 		tokio::spawn(async move {
+			// The browser first: the stdio close stops every Runner MCP session, the browser's too.
+			browser.close(run).await;
 			aidash_application::ports::tools::PluginSessions::close(sessions.as_ref(), run).await;
 			stdio.close(run).await;
 		});
@@ -3941,7 +4060,16 @@ impl Store {
 		prompt: &str,
 		key: &str,
 	) -> Result<HumanRequest> {
-		human_interaction::validate_request(kind, prompt)?;
+		if kind == aidash_domain::setting_requests::KIND {
+			if !aidash_domain::setting_requests::is_tenant_configurator(&run.agent_id)
+				|| !run.is_local(self.deployment.as_str())
+			{
+				return Err(Error::Forbidden);
+			}
+			serde_json::from_str::<aidash_domain::setting_requests::Form>(prompt)?.validate()?;
+		} else {
+			human_interaction::validate_request(kind, prompt, run.id)?;
+		}
 		let (request, created) =
 			HumanRequestRecord::admit(tx, run.thread_id, run.id, kind, prompt, key).await?;
 		human_interaction::validate_replay(&request, run, kind, prompt)?;
@@ -4075,6 +4203,15 @@ impl Store {
 		let old = HumanRequestRecord::read_in(tx, id, true)
 			.await?
 			.ok_or_else(|| Error::NotFound("human request".into()))?;
+		if old.kind == aidash_domain::setting_requests::KIND
+			&& !(actor == "system"
+				&& response
+					== aidash_application::capabilities::approvals::answer_deadline_response())
+		{
+			return Err(Error::Invalid(
+				"Answer this form through the Setting Request endpoint.".into(),
+			));
+		}
 		let run = RunRecord::read_in(tx, old.run_id, None)
 			.await?
 			.ok_or_else(|| Error::NotFound("run".into()))?;
@@ -4083,17 +4220,17 @@ impl Store {
 		else {
 			return Ok(old);
 		};
-		let request = HumanRequestRecord::answer_locked(tx, id, response, &actor).await?;
-		event_records::append_run(
+		HumanRequestRecord::record_answer(
 			tx,
-			run.id,
-			(run.is_local(self.deployment.as_str())).then_some(run.thread_id),
-			"human.answered",
-			json!(request),
+			id,
+			response,
+			&actor,
+			run.is_local(self.deployment.as_str())
+				.then_some(run.thread_id),
 		)
-		.await?;
-		Ok(request)
+		.await
 	}
+
 	#[allow(clippy::too_many_arguments)] // The tenancy scope joins existing parameters.
 	pub async fn invocation_start(
 		&self,
@@ -4147,8 +4284,13 @@ impl Store {
 			false
 		};
 		if !continuation && !admitted_send {
-			self.ensure_run_response_current_in(&mut tx, run.id, worker, run.included_input_seq())
-				.await?;
+			RunRecord::ensure_response_current(
+				tx.as_mut(),
+				run.id,
+				worker,
+				run.included_input_seq(),
+			)
+			.await?;
 		}
 		self.persist_tool_input_in(&mut tx, run, worker).await?;
 		let (invocation, _) = self
@@ -4167,7 +4309,7 @@ impl Store {
 		calls: &[(&str, &str, &Value)],
 	) -> Result<Vec<(Invocation, bool)>> {
 		let mut tx = self.pool.begin(scope).await?;
-		self.ensure_run_response_current_in(&mut tx, run.id, worker, run.included_input_seq())
+		RunRecord::ensure_response_current(tx.as_mut(), run.id, worker, run.included_input_seq())
 			.await?;
 		self.persist_tool_input_in(&mut tx, run, worker).await?;
 		let mut invocations = Vec::with_capacity(calls.len());
@@ -4496,7 +4638,7 @@ impl Store {
 		failure: &Value,
 	) -> Result<u32> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if !RunRecord::hold_worker(tx.as_mut(), run.id, worker).await? {
+		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
 			return Err(Error::Conflict(
 				"worker lease lost while recording tool delivery".into(),
 			));
@@ -4557,7 +4699,7 @@ impl Store {
 		refusal: &aidash_domain::tool::AuthorityRefusal,
 	) -> Result<()> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if !RunRecord::hold_worker(tx.as_mut(), run.id, worker).await? {
+		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
 			return Err(Error::Conflict(
 				"worker lease lost while recording tool refusal".into(),
 			));
@@ -4583,7 +4725,7 @@ impl Store {
 		key: &str,
 	) -> Result<()> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if !RunRecord::hold_worker(tx.as_mut(), run.id, worker).await? {
+		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
 			return Err(Error::Conflict(
 				"worker lease lost while recording lost tool answer".into(),
 			));
@@ -4629,7 +4771,7 @@ impl Store {
 		sampling: Option<aidash_domain::provider::progress::InferenceAttemptId>,
 	) -> Result<Value> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if !RunRecord::hold_worker(tx.as_mut(), run.id, worker).await? {
+		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
 			return Err(Error::Conflict(
 				"worker lease lost while recording tool result".into(),
 			));
@@ -5662,65 +5804,6 @@ pub(crate) mod run_state;
 #[path = "store/tenancies.rs"]
 pub(crate) mod tenancies;
 
-impl Store {
-	async fn ensure_run_response_current_in(
-		&self,
-		tx: &mut crate::database::native::Transaction,
-		run_id: Uuid,
-		worker: Uuid,
-		included_input_seq: i64,
-	) -> Result<()> {
-		let valid: Option<Uuid> = {
-			let query_bind_1 = run_id;
-			let query_bind_2 = worker;
-			crate::database::native::query_scalar(
-				&reinhardt::query::Query::select()
-					.column(reinhardt::query::Alias::new("id"))
-					.from(reinhardt::query::Alias::new("task_executions"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ? AND lease_owner = ? AND lease_until > CURRENT_TIMESTAMP)"
-							.to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-						],
-					))
-					.lock(reinhardt::query::LockType::Update)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut **tx)
-			.await?
-		};
-		if valid.is_none() {
-			return Err(Error::Conflict(
-				"worker lease lost before response effect".into(),
-			));
-		}
-		let stale: bool = {
-			let query_bind_1 = run_id;
-			let query_bind_2 = included_input_seq;
-			crate::database::native::query_scalar(
-				&reinhardt::query::Query::select()
-					.expr(SimpleExpr::CustomWithExpr(
-						"(EXISTS(SELECT 1 FROM run_inputs WHERE run_id = ? AND seq > ?))"
-							.to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-						],
-					))
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.scalar_one(&mut **tx)
-			.await?
-		};
-		if stale {
-			return Err(Error::StaleInference);
-		}
-		Ok(())
-	}
-}
-
 /// Dashboard journals expose bounded previews; durable invocation records keep
 /// the original values for recovery and execution.
 pub(crate) fn invocation_summary(alias: Option<&str>) -> reinhardt::query::SelectStatement {
@@ -5766,7 +5849,7 @@ impl Store {
 		) {
 			return Err(Error::Invalid("unknown human request kind".into()));
 		}
-		nonempty(prompt, "human request prompt")?;
+		human_interaction::validate_prompt(prompt)?;
 		let h: Option<HumanRequest> = {
 			let query_bind_1 = Uuid::new_v4();
 			let query_bind_2 = run.thread_id;
@@ -5882,3 +5965,6 @@ mod store_tool_parallelism;
 #[cfg(test)]
 #[path = "../tests/declined_calls.rs"]
 mod declined_calls;
+
+#[cfg(test)]
+mod gateway_pool_tests;

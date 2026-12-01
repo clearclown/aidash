@@ -1,3 +1,4 @@
+import { useWindowPages } from "../use-window-pages";
 import { ThreadCapabilities } from "../capabilities/thread";
 import { ReferenceName, RecordView } from "../record-view";
 import { skippedServers } from "../agent-plugins";
@@ -6,7 +7,7 @@ import { useState, useCallback, useRef, useSyncExternalStore } from "react";
 import { Alert } from "../components/patterns";
 import { useNavigate } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { uniqueById } from "../window-pages";
+import { mergeEventWindow, uniqueById } from "../window-pages";
 import {
   ChevronRight,
   FileText,
@@ -111,6 +112,7 @@ const requestCopy = {
       "task.completed": "タスクを完了しました",
       "task.abandoned": "タスクを中止しました",
       "execution.created": "実行を開始しました",
+      "execution.memory_notice": "メモリの削除通知を受け取りました",
       "execution.plan_connection_used":
         "ChatGPT サブスクリプション（Plan Connection）で内容を送りました",
       "execution.cancelled": "実行を中止しました",
@@ -146,6 +148,7 @@ const requestCopy = {
       "task.completed": "Task completed",
       "task.abandoned": "Task abandoned",
       "execution.created": "Run started",
+      "execution.memory_notice": "Received a memory deletion notice",
       "execution.plan_connection_used":
         "Sent content through a ChatGPT subscription (Plan Connection)",
       "execution.cancelled": "Run cancelled",
@@ -197,6 +200,8 @@ const channelState = {
   completed: "COMPLETED",
   preparing: "OPEN",
 } as const;
+
+const noEvents: MeshEvent[] = [];
 
 export function Channel({
   thread,
@@ -261,7 +266,7 @@ export function Channel({
       : null);
   const query = useQuery({
     queryKey: ["thread", thread.id],
-    queryFn: ({ signal }) => threadGet(thread.id, { signal }),
+    queryFn: ({ signal }) => threadGet(thread.id, undefined, { signal }),
     refetchInterval: 2000,
     retry: false,
   });
@@ -318,7 +323,28 @@ export function Channel({
         scopedRuns.every((item) => item.run.phase === "COMPLETED")
       ? "completed"
       : "preparing";
-  const events = query.isError ? [] : (query.data?.events ?? []);
+  const eventPages = useWindowPages<MeshEvent>({
+    key: thread.id,
+    windowCursor: query.isError
+      ? null
+      : (query.data?.next_event_cursor ?? null),
+    freshAt: query.dataUpdatedAt,
+    readPage: async (cursor, signal) => {
+      const page = await threadGet(
+        thread.id,
+        { events_before: Number(cursor) },
+        { signal },
+      );
+      return {
+        items: page.events,
+        next_cursor: page.next_event_cursor ?? null,
+      };
+    },
+    none: noEvents,
+  });
+  const events = query.isError
+    ? noEvents
+    : mergeEventWindow(query.data?.events ?? noEvents, eventPages.older);
   // Tasks and events are read with the snapshot; Runs and requests
   // come from State. Until the snapshot answers, Tasks fall back to State.
   const missing = (kinds: UnconfirmedKind[], fromSnapshot: boolean) =>
@@ -772,7 +798,10 @@ export function Channel({
               value="schedules"
               className="flex min-h-0 flex-1 flex-col overflow-y-auto"
             >
-              <DutiesPanel scope={{ kind: "thread", thread: thread.id }} />
+              <DutiesPanel
+                data={data}
+                scope={{ kind: "thread", thread: thread.id }}
+              />
             </TabsContent>
           </aside>
         </Tabs>
@@ -975,6 +1004,25 @@ export function Channel({
                 </ul>
               )}
               <UnconfirmedNotice lines={missingEvents} />
+              {eventPages.cursor && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={eventPages.loading}
+                  onClick={() => void eventPages.loadMore()}
+                >
+                  {locale === "ja-JP"
+                    ? "以前のイベントを表示"
+                    : "Show older events"}
+                </Button>
+              )}
+              {eventPages.error && (
+                <p role="status">
+                  {locale === "ja-JP"
+                    ? "以前のイベントを取得できませんでした。"
+                    : "Could not load older events."}
+                </p>
+              )}
               {events.length > 0 && (
                 <ul className="divide-y divide-border rounded-md border border-border">
                   {[...events].reverse().map((event) => (

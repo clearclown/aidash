@@ -108,31 +108,26 @@ fn node_approval(tenant: &str, id: &str, version: &str, enabled: bool) -> Value 
 	json!({"node":aidash_domain::nodes::NodeName::derived(tenant),"entry":{"id":id,"version":version},"enabled":enabled,"expected_revision":0})
 }
 /// The versions list, with the approvals of the default Node of `tenant`.
-/// Every page of the versions list: system declarations alone fill the first.
-async fn all_versions(client: &APIClient, tenant: &str) -> Value {
-	let mut versions = Vec::new();
-	let mut offset = 0;
-	loop {
-		let page = assert_json(
-			client
-				.get(&format!("{}&offset={offset}", versions_path(tenant)))
-				.await
-				.unwrap(),
-			200,
-		);
-		versions.extend(page["versions"].as_array().unwrap().iter().cloned());
-		match page["next_offset"].as_u64() {
-			Some(next) => offset = next,
-			None => return json!({"versions": versions}),
-		}
-	}
-}
-
 fn versions_path(tenant: &str) -> String {
 	format!(
 		"/api/registry/versions?node={}",
 		aidash_domain::nodes::NodeName::derived(tenant)
 	)
+}
+/// Every row of a versions list, read page by page: the built-in definitions
+/// alone can fill the first page of 100.
+async fn all_versions(client: &APIClient, path: &str) -> Value {
+	let mut versions = Vec::new();
+	let mut offset = Some(0);
+	while let Some(at) = offset {
+		let page = assert_json(
+			client.get(&format!("{path}&offset={at}")).await.unwrap(),
+			200,
+		);
+		versions.extend(page["versions"].as_array().unwrap().iter().cloned());
+		offset = page["next_offset"].as_u64();
+	}
+	json!({ "versions": versions })
 }
 fn approval(id: &str, version: &str, enabled: bool) -> Value {
 	json!({"entry":{"id":id,"version":version},"enabled":enabled,"expected_revision":0})
@@ -234,7 +229,7 @@ async fn a_tenant_registers_approves_and_runs_its_own_agent_without_a_deployment
 		"{subject}"
 	);
 	assert_eq!(response.status_code(), 200, "{}", response.text());
-	let versions = assert_json(owner.get(&versions_path("acme")).await.unwrap(), 200);
+	let versions = all_versions(&owner, &versions_path("acme")).await;
 	let unapproved = versions["versions"]
 		.as_array()
 		.unwrap()
@@ -257,11 +252,27 @@ async fn the_versions_list_reports_the_approvals_of_the_node_it_names(
 	tenant(&fixture, "acme").await;
 	let owner = credential(&fixture, "acme", "owner").await;
 	assert_eq!(register(&owner, &model("model")).await.0, 200);
+	assert_eq!(
+		register(&owner, &agent("assistant", "1.0.0", "model"))
+			.await
+			.0,
+		200
+	);
 	// A Node-scoped approval stays on its Node; a Deployment-wide one would be
-	// copied to the new Node (#873).
-	let mut node_scoped = approval("model", "1.0.0", true);
+	// copied to the new Node (#873). A model approval always spans every Node
+	// (#1154), so the Node-scoped one is the Agent's.
+	let mut node_scoped = approval("assistant", "1.0.0", true);
 	node_scoped["scope"] = json!("node");
-	assert_eq!(approve(&owner, "acme", json!([node_scoped])).await.0, 200);
+	assert_eq!(
+		approve(
+			&owner,
+			"acme",
+			json!([approval("model", "1.0.0", true), node_scoped])
+		)
+		.await
+		.0,
+		200
+	);
 	// Nodes are administered by a Tenant Administrator Mapping in a browser (#484).
 	let administrator = support::browser_mapping(&fixture, "acme", "owner").await;
 	let (status, second) = administrator
@@ -274,19 +285,13 @@ async fn the_versions_list_reports_the_approvals_of_the_node_it_names(
 			.as_array()
 			.unwrap()
 			.iter()
-			.find(|version| version["entry"]["id"] == "model")
-			.unwrap_or_else(|| panic!("the model is listed: {listed}"))["approval"]
+			.find(|version| version["entry"]["id"] == "assistant")
+			.unwrap_or_else(|| panic!("the Agent is listed: {listed}"))["approval"]
 			.clone()
 	};
 	// Act
-	let default = assert_json(owner.get(&versions_path("acme")).await.unwrap(), 200);
-	let other = assert_json(
-		owner
-			.get(&format!("/api/registry/versions?node={second}"))
-			.await
-			.unwrap(),
-		200,
-	);
+	let default = all_versions(&owner, &versions_path("acme")).await;
+	let other = all_versions(&owner, &format!("/api/registry/versions?node={second}")).await;
 	let missing = owner.get("/api/registry/versions").await.unwrap();
 	// Assert
 	assert_eq!(approval_of(&default)["enabled"], true, "{default}");
@@ -346,7 +351,7 @@ async fn another_tenant_cannot_read_reference_or_approve_the_definition(
 		.await
 		.unwrap()
 		.status_code();
-	let listed = assert_json(globex.get(&versions_path("globex")).await.unwrap(), 200);
+	let listed = all_versions(&globex, &versions_path("globex")).await;
 	// Assert
 	assert_ne!(read, 200);
 	assert_ne!(reference, 200);
@@ -485,7 +490,7 @@ async fn a_sandboxed_built_in_is_usable_only_after_the_tenant_approves_it(
 	let fixture = endpoint.await;
 	tenant(&fixture, "acme").await;
 	let owner = credential(&fixture, "acme", "owner").await;
-	let versions = assert_json(owner.get(&versions_path("acme")).await.unwrap(), 200);
+	let versions = all_versions(&owner, &versions_path("acme")).await;
 	let bundle = versions["versions"]
 		.as_array()
 		.unwrap()
@@ -670,9 +675,9 @@ async fn the_versions_list_decides_each_version_and_shows_agent_subjects_to_appr
 	let reader = credential(&fixture, "acme", "reader").await;
 	let member = credential(&fixture, "acme", "member").await;
 	// Act
-	let read = all_versions(&reader, "acme").await;
-	let approving = all_versions(&member, "acme").await;
-	let administered = all_versions(&owner, "acme").await;
+	let read = all_versions(&reader, &versions_path("acme")).await;
+	let approving = all_versions(&member, &versions_path("acme")).await;
+	let administered = all_versions(&owner, &versions_path("acme")).await;
 	// Assert
 	let find = |page: &Value, id: &str| {
 		page["versions"]
@@ -766,7 +771,7 @@ async fn an_mcp_tool_hint_needs_registry_create_and_stores_nothing(
 			.await
 			.unwrap()
 	};
-	let stored = assert_json(owner.get(&versions_path("acme")).await.unwrap(), 200);
+	let stored = all_versions(&owner, &versions_path("acme")).await;
 	// Act
 	let read_only = hint(owner.clone(), mcp.clone(), "lookup").await;
 	let writes = hint(owner.clone(), mcp.clone(), "write").await;
@@ -803,7 +808,7 @@ async fn an_mcp_tool_hint_needs_registry_create_and_stores_nothing(
 	assert_eq!(administrator.status_code(), 403, "{}", administrator.text());
 	assert_eq!(anonymous.status_code(), 401, "{}", anonymous.text());
 	assert_eq!(
-		assert_json(owner.get(&versions_path("acme")).await.unwrap(), 200),
+		all_versions(&owner, &versions_path("acme")).await,
 		stored,
 		"reading a hint registers and approves nothing"
 	);

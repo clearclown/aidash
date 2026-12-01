@@ -663,6 +663,21 @@ async fn message_files_are_bounded_snapshots_of_scratch_paths() {
 }
 
 #[tokio::test]
+async fn an_agent_attachment_takes_the_type_of_a_generated_html_file() {
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("index.html", b"abcdefgh");
+	scope.pod = Some(context(runtime));
+
+	let attachments = snapshot_message_files(&mut scope, &run, &["index.html".into()])
+		.await
+		.unwrap();
+
+	assert_eq!(attachments[0].0.media_type, "text/html");
+	assert_eq!(attachments[0].1, b"abcdefgh");
+}
+
+#[tokio::test]
 async fn committed_message_replay_never_reopens_a_changed_or_deleted_file() {
 	let (mut scope, run, file) = invoke_fixture("file_read", json!({}));
 	let runtime = Arc::new(Runtime::default());

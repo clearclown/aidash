@@ -633,7 +633,7 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	use std::time::Duration;
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (mut policy, token, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (policy, token, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	let builtin_count = aidash_application::registry::system::operations().count();
 	let (status, catalog) = request(&app, &token, "GET", "/api/registry", Value::Null).await;
 	assert_eq!(status, 200, "{catalog}");
@@ -641,11 +641,21 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	// thread observation Source and the default embedding. Built-in Memory is
 	// composed by the Node, not stored as Registry rows (#1022). Legacy
 	// versions are preserved for pinned Runs but are not automatically listed.
-	assert_eq!(catalog.as_array().unwrap().len(), 5 + builtin_count);
+	// The Tenant Configurator and its configuration guide add two
+	// release-pinned definitions.
+	assert_eq!(catalog.as_array().unwrap().len(), 7 + builtin_count);
 	for (id, version) in [
 		("aidash.workspace_read", "1.3.0"),
 		("aidash.workspace_search", "1.2.0"),
 		("aidash.attachment_copy", "1.1.0"),
+		(
+			aidash_application::registry::system::configurator::ID,
+			aidash_application::registry::system::configurator::VERSION,
+		),
+		(
+			aidash_application::registry::system::configurator::GUIDE,
+			aidash_application::registry::system::configurator::VERSION,
+		),
 	] {
 		assert!(
 			catalog
@@ -706,8 +716,9 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	assert_eq!(status, 200, "{other_catalog}");
 	let other_catalog = other_catalog.as_array().unwrap();
 	// The current declarations are listed for every Tenant: the built-in
-	// tools, the thread observation Source and the default embedding.
-	assert_eq!(other_catalog.len(), builtin_count + 2);
+	// tools, the thread observation Source, the default embedding, the
+	// Configurator and its guide.
+	assert_eq!(other_catalog.len(), builtin_count + 4);
 	assert!(
 		other_catalog
 			.iter()
@@ -928,6 +939,15 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 		)
 		.await
 		.unwrap();
+	// Catalog reads may have installed the Configurator's subject. Preserve it
+	// and use the resulting revision when narrowing the Run's read policy.
+	let snapshot = aidash_server::authorization::Authorization {
+		pool: f.store.pool.clone(),
+	}
+	.snapshot("acme")
+	.await
+	.unwrap();
+	let mut policy = serde_json::to_value(&snapshot.bundle).unwrap();
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"deny-run-read","effect":"deny","subjects":{"any":true},"actions":["run.read"],"resources":{"kinds":["run"],"ids":[run.id.to_string()]}}));
 	assert_eq!(
 		request(
@@ -935,7 +955,7 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 			&f.config.api_token,
 			"POST",
 			"/api/authorization/acme",
-			json!({"expected_revision":1,"bundle":policy})
+			json!({"expected_revision":snapshot.revision,"bundle":policy})
 		)
 		.await
 		.0,
@@ -4923,13 +4943,17 @@ async fn node_closure_fences_existing_authority_and_preserves_the_sibling(
 	assert_eq!(status, 200, "{thread}");
 	let thread = Uuid::parse_str(thread["id"].as_str().unwrap()).unwrap();
 	policy["subjects"]["node-service"] = json!({"kind":"service", "node":target});
+	// Adding the sibling installed its Tenant Configurator subject, a new policy revision.
+	let (status, current) =
+		request(&app, admin, "GET", "/api/authorization/acme", Value::Null).await;
+	assert_eq!(status, 200, "{current}");
 	assert_eq!(
 		request(
 			&app,
 			admin,
 			"POST",
 			"/api/authorization/acme",
-			json!({"expected_revision":1,"bundle":policy})
+			json!({"expected_revision":current["revision"],"bundle":policy})
 		)
 		.await
 		.0,
@@ -9639,7 +9663,7 @@ async fn withdrawing_a_deployment_approval_reaches_every_node_unless_kept_to_one
 		assert_eq!(status, 201, "{node}");
 		node["name"].as_str().unwrap().parse().unwrap()
 	};
-	let model = async |node: &aidash_domain::nodes::NodeName| -> Option<Value> {
+	let tool = async |node: &aidash_domain::nodes::NodeName| -> Option<Value> {
 		let (status, catalog) = request(
 			&app,
 			&alice,
@@ -9653,13 +9677,13 @@ async fn withdrawing_a_deployment_approval_reaches_every_node_unless_kept_to_one
 			.as_array()
 			.unwrap()
 			.iter()
-			.find(|row| row["entry_id"] == "model" && row["entry_version"] == "1.0.0")
+			.find(|row| row["entry_id"] == "http" && row["entry_version"] == "1.0.0")
 			.cloned()
 	};
 	let withdraw = async |node: &aidash_domain::nodes::NodeName, scope: Option<&str>| {
-		let revision = model(node).await.unwrap()["revision"].clone();
+		let revision = tool(node).await.unwrap()["revision"].clone();
 		let mut body = json!({
-			"node": node, "entry": {"id": "model", "version": "1.0.0"},
+			"node": node, "entry": {"id": "http", "version": "1.0.0"},
 			"enabled": false, "expected_revision": revision,
 		});
 		if let Some(scope) = scope {
@@ -9681,29 +9705,29 @@ async fn withdrawing_a_deployment_approval_reaches_every_node_unless_kept_to_one
 		"POST",
 		"/api/authorization/acme/catalog",
 		json!({
-			"node": source, "entry": {"id": "model", "version": "1.0.0"}, "enabled": true,
+			"node": source, "entry": {"id": "http", "version": "1.0.0"}, "enabled": true,
 			"expected_revision": 1, "carry_over": false, "scope": "deployment",
 		}),
 	)
 	.await;
 	assert_eq!(status, 200, "{result}");
 	let sibling = add_node("Sibling").await;
-	assert_eq!(model(&sibling).await.unwrap()["enabled"], true);
+	assert_eq!(tool(&sibling).await.unwrap()["enabled"], true);
 
 	// "This Node only" keeps the others and leaves the row out of new copies.
 	withdraw(&sibling, Some("node")).await;
-	assert_eq!(model(&sibling).await.unwrap()["enabled"], false);
-	assert_eq!(model(&source).await.unwrap()["enabled"], true);
+	assert_eq!(tool(&sibling).await.unwrap()["enabled"], false);
+	assert_eq!(tool(&source).await.unwrap()["enabled"], true);
 	let third = add_node("Third").await;
-	assert_eq!(model(&third).await.unwrap()["enabled"], true);
+	assert_eq!(tool(&third).await.unwrap()["enabled"], true);
 
 	// By default the withdrawal follows the approval's Deployment scope.
 	withdraw(&source, None).await;
-	assert_eq!(model(&source).await.unwrap()["enabled"], false);
-	assert_eq!(model(&third).await.unwrap()["enabled"], false);
+	assert_eq!(tool(&source).await.unwrap()["enabled"], false);
+	assert_eq!(tool(&third).await.unwrap()["enabled"], false);
 	let fourth = add_node("Fourth").await;
 	assert!(
-		model(&fourth)
+		tool(&fourth)
 			.await
 			.is_none_or(|row| row["enabled"] == false)
 	);
@@ -9871,16 +9895,17 @@ async fn stopping_and_withdrawing_carried_versions_reach_partial_carries_on_othe
 		true
 	);
 
-	// The model is withdrawn on the source only, so 1.1.0 carries on the
-	// sibling alone and its row there is Node-scoped.
-	let revision = approval(&source, "model", "1.0.0").await["revision"].clone();
+	// The http tool is withdrawn on the source only (a model approval now
+	// spans every Node, #1154), so 1.1.0 carries on the sibling alone and
+	// its row there is Node-scoped.
+	let revision = approval(&source, "http", "1.0.0").await["revision"].clone();
 	let (status, body) = request(
 		&app,
 		&alice,
 		"POST",
 		"/api/authorization/acme/catalog",
 		json!({
-			"node": source, "entry": {"id": "model", "version": "1.0.0"}, "enabled": false,
+			"node": source, "entry": {"id": "http", "version": "1.0.0"}, "enabled": false,
 			"expected_revision": revision, "scope": "node",
 		}),
 	)
@@ -10255,7 +10280,7 @@ async fn deployment_approval_rejects_another_nodes_stale_revision(
 		"POST",
 		"/api/authorization/acme/catalog",
 		json!({
-			"node":node,"entry":{"id":"model","version":"1.0.0"},"enabled":true,
+			"node":node,"entry":{"id":"http","version":"1.0.0"},"enabled":true,
 			"expected_revision":1,"carry_over":false,"scope":"node"
 		}),
 	)
@@ -10270,7 +10295,7 @@ async fn deployment_approval_rejects_another_nodes_stale_revision(
 	.await;
 	assert_eq!(status, 201, "{sibling}");
 	let other = sibling["name"].as_str().unwrap();
-	let decide_other = |revision| json!({"node":other,"entry":{"id":"model","version":"1.0.0"},"enabled":true,"expected_revision":revision,"carry_over":false,"scope":"node"});
+	let decide_other = |revision| json!({"node":other,"entry":{"id":"http","version":"1.0.0"},"enabled":true,"expected_revision":revision,"carry_over":false,"scope":"node"});
 	let (status, body) = request(
 		&app,
 		&token,
@@ -10284,7 +10309,7 @@ async fn deployment_approval_rejects_another_nodes_stale_revision(
 		&app,
 		&token,
 		"GET",
-		&format!("/api/authorization/acme/catalog/review?node={node}&entry=model@1.0.0"),
+		&format!("/api/authorization/acme/catalog/review?node={node}&entry=http@1.0.0"),
 		Value::Null,
 	)
 	.await;
@@ -10293,7 +10318,7 @@ async fn deployment_approval_rejects_another_nodes_stale_revision(
 		.as_array()
 		.unwrap()
 		.iter()
-		.find(|item| item["reference"]["id"] == "model")
+		.find(|item| item["reference"]["id"] == "http")
 		.unwrap()["expected_node_revisions"]
 		.clone();
 	assert_eq!(revisions[other], 1);
@@ -10312,7 +10337,7 @@ async fn deployment_approval_rejects_another_nodes_stale_revision(
 		"POST",
 		"/api/authorization/acme/catalog",
 		json!({
-			"node":node,"entry":{"id":"model","version":"1.0.0"},"enabled":true,
+			"node":node,"entry":{"id":"http","version":"1.0.0"},"enabled":true,
 			"expected_revision":2,"carry_over":true,"scope":"deployment","expected_node_revisions":revisions
 		}),
 	)

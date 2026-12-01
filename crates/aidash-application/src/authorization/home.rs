@@ -78,6 +78,9 @@ async fn requester<R: HomeRepository>(
 	.await;
 	finish(scope, result).await
 }
+// A remote status pass can query a page of Home grants concurrently.
+const HOME_GRANT_PAGE: usize = 25;
+
 pub async fn message<R: HomeRepository>(
 	repository: &R,
 	task: Uuid,
@@ -640,7 +643,7 @@ pub async fn list<R: HomeRepository>(repository: &R, task: Uuid) -> Result<Vec<S
 			execution,
 		})
 	}))
-	.buffered(4)
+	.buffered(HOME_GRANT_PAGE)
 	.collect()
 	.await;
 	let mut result: Vec<Status> = results.into_iter().collect::<Result<_>>()?;
@@ -695,7 +698,7 @@ pub async fn list<R: HomeRepository>(repository: &R, task: Uuid) -> Result<Vec<S
 				},
 			}))
 		}))
-		.buffered(4)
+		.buffered(HOME_GRANT_PAGE)
 		.collect()
 		.await;
 	match holders.into_iter().collect::<Result<Vec<_>>>() {
@@ -903,6 +906,16 @@ pub async fn delegate<R: HomeRepository>(
 	agent: &EntityRef,
 	by_tool: bool,
 ) -> Result<Delegation> {
+	delegate_with_model(repository, task, node, agent, by_tool, None).await
+}
+pub async fn delegate_with_model<R: HomeRepository>(
+	repository: &R,
+	task: Uuid,
+	node: &str,
+	agent: &EntityRef,
+	by_tool: bool,
+	selection: Option<&aidash_domain::TaskModel>,
+) -> Result<Delegation> {
 	subject(repository)?;
 	let mut scope = repository.begin().await?;
 	let result = async {
@@ -919,6 +932,9 @@ pub async fn delegate<R: HomeRepository>(
 			.find(|g| {
 				g.inspection["agent"]["id"] == agent.id
 					&& g.inspection["agent"]["version"] == agent.version
+					// Inspection attests the selection even when a fixed-model
+					// Agent's binding snapshot does not consume a Task Model.
+					&& selection.is_none_or(|m| g.inspection["task_model"] == json!(m))
 			})
 			.map(|g| g.id))
 	}
@@ -930,6 +946,7 @@ pub async fn delegate<R: HomeRepository>(
 			.prepare(
 				task,
 				PrepareInput {
+					task_model: selection.cloned(),
 					id,
 					node_id: node.into(),
 					agent: agent.clone(),
@@ -968,6 +985,7 @@ pub async fn follow_up<R: HomeRepository>(
 		let key = format!("remote-follow-up:{}:{}", grant.id, input.id);
 		// Independent intent avoids importing invalid producer context through parent or dependency links.
 		let input = NewTask {
+			task_model: None,
 			title: input.title,
 			description: input.description,
 			goal: None,

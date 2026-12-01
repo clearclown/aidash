@@ -97,27 +97,9 @@ impl Run {
 		Ok(serde_json::from_value(serde_json::Value::String(control))?)
 	}
 
-	pub(crate) async fn hold_worker(
-		tx: &mut dyn TransactionExecutor,
-		id: Uuid,
-		worker: Uuid,
-	) -> Result<bool> {
-		let (sql, values) = Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new(Self::table_name()))
-			.and_where(worker_lease(id, worker))
-			.lock(LockType::Update)
-			.build(PostgresQueryBuilder);
-		Ok(tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.is_some())
-	}
-
-	/// Fence the worker lease without waiting for rows that merely reference the
-	/// Run. The worker's own retained authority transaction holds such key-share
-	/// locks until provider I/O, so `FOR UPDATE` would wait on itself. Lease
-	/// changes still conflict with this lock.
+	/// Fence the worker lease against concurrent Run updates and deletion.
+	/// `FOR KEY SHARE` readers can coexist, including memory evidence checks
+	/// and foreign key checks in the worker's retained authority transaction.
 	pub(crate) async fn hold_worker_lease(
 		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
@@ -141,7 +123,7 @@ impl Run {
 		worker: Uuid,
 		sequence: i64,
 	) -> Result<()> {
-		if !Self::hold_worker(tx, id, worker).await? {
+		if !Self::hold_worker_lease(tx, id, worker).await? {
 			return Err(Error::Conflict(
 				"worker lease lost before response effect".into(),
 			));

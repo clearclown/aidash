@@ -169,6 +169,7 @@ pub(crate) mod invitations;
 pub(crate) mod home_execution;
 
 pub(crate) mod desktop;
+pub(crate) mod mcp_oauth;
 
 pub(crate) mod approval_decider;
 pub(crate) mod approval_preferences;
@@ -198,3 +199,4 @@ pub mod connection_policy;
 pub mod oauth_connections;
 
 pub(crate) mod embedding_settings;
+pub mod site_signins;

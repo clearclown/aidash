@@ -176,6 +176,7 @@ pub async fn inspect_in(
 	let memory = scope.memory(&run.metadata).await?;
 	let media_input_routes = scope.media_input_routes(&run.metadata).await?;
 	Ok(RunDetails {
+		memory_notice_received: scope.memory_notice_received(id).await?,
 		provider_tool_activity: scope.provider_tool_activity(id, offset).await?,
 		egress_requests: scope.egress_requests(id, offset).await?,
 		egress_waits: scope.egress_waits(&run.metadata, offset).await?,

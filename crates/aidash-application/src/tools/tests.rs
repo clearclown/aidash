@@ -142,6 +142,7 @@ impl ToolOperations for Operations {
 		id: Uuid,
 		node: &str,
 		agent: &EntityRef,
+		_selection: Option<&aidash_domain::TaskModel>,
 	) -> Result<Value> {
 		self.record("task.delegate");
 		assert_eq!(id, self.task.id);
@@ -609,6 +610,7 @@ fn fixture() -> Fixture {
 		created_by: "fixture".into(),
 		dependencies: vec![],
 		parent_id: Some(run.task_id),
+		task_model: None,
 		started_by_duty: None,
 		revision: 0,
 		created_at: now,
@@ -842,6 +844,7 @@ async fn schema_rejection_precedes_every_tool_effect(fixture: Fixture) {
 	// Arrange
 	let tool = plugin(
 		ToolConfig::Http {
+			oauth_connection: None,
 			endpoint: "http://fixture.invalid".into(),
 			replay: "idempotent".into(),
 			secret: None,
@@ -1092,6 +1095,7 @@ async fn native_memory_model_tool_cannot_attest_claim_verification(
 fn secret_tool(secret: Option<&str>) -> Plugin {
 	plugin(
 		ToolConfig::Http {
+			oauth_connection: None,
 			endpoint: "https://api.example.com/run".into(),
 			replay: "idempotent".into(),
 			secret: secret.map(str::to_owned),
@@ -1253,6 +1257,7 @@ async fn personal_only_tools_never_use_an_ownerless_shared_secret(
 		}
 	} else {
 		ToolConfig::Http {
+			oauth_connection: None,
 			endpoint: "https://api.example.com/tool".into(),
 			replay: "idempotent".into(),
 			secret: Some("search".into()),
@@ -1325,6 +1330,7 @@ async fn a_home_personal_call_returns_its_result_before_any_local_secret_or_tran
 		}
 	} else {
 		ToolConfig::Http {
+			oauth_connection: None,
 			endpoint: "https://api.example.com/run".into(),
 			replay: "idempotent".into(),
 			secret: Some("personal".into()),
@@ -1495,4 +1501,33 @@ async fn a_non_oauth_mcp_endpoint_sends_its_personal_secret_call_home(mut fixtur
 	assert_eq!(saved[0].1["resource"], endpoint);
 	assert_eq!(saved[0].1["secret_name"], "personal");
 	assert_eq!(saved[0].1["tool_name"], "lookup");
+}
+
+#[rstest]
+#[tokio::test]
+async fn setting_request_only_admits_valid_forms_from_the_configurator(mut fixture: Fixture) {
+	let builtin = builtins().remove("setting_request").unwrap();
+	let form = json!({"kind":"secret","label":"Key","name":"key","hosts":["api.example.com"]});
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	assert!(matches!(
+		builtin.invoke(&ctx, form.clone(), "form").await,
+		Err(Error::Forbidden)
+	));
+	fixture.run.agent_id = "aidash.tenant-configurator".into();
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let mut invalid = form.clone();
+	invalid["hosts"] = json!(["localhost"]);
+	assert!(builtin.invoke(&ctx, invalid, "form").await.is_err());
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+	let result = builtin.invoke(&ctx, form.clone(), "form").await.unwrap();
+	assert!(result["human_request_id"].is_string());
+	let inputs = fixture.operations.inputs.lock().unwrap();
+	assert_eq!(inputs[0].1["kind"], "SETTING_REQUEST");
+	assert_eq!(inputs[0].1["prompt"], form);
 }

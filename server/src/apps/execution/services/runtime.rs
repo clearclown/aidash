@@ -1,5 +1,5 @@
 //! Compatibility entry points compose native ports with the shared worker driver.
-use crate::{Result, domain::Run, federation::Federation};
+use crate::{Result, database::visibility::VisibilityEpoch, domain::Run, federation::Federation};
 use aidash_application::ports::execution::InferenceInterruption;
 use aidash_domain::RunControl;
 use std::sync::Arc;
@@ -25,8 +25,10 @@ impl Harness {
 		if aidash_harness::execution::terminal::pending(&terminal).await? {
 			return Ok(true);
 		}
-		let visibility =
-			crate::transactions::gate::ReadLease::begin(&self.federation.store).await?;
+		// Admitted before the claim, so a step never waits for connections
+		// while it holds a Run (ADR 0153).
+		let _admitted = self.federation.store.step_admission.admit().await;
+		let visibility = VisibilityEpoch::begin_for(&self.federation.store, "step").await?;
 		let token = Uuid::new_v4();
 		let Some(run) = self
 			.federation
@@ -44,17 +46,28 @@ impl Harness {
 		&self,
 		run: Run,
 		token: Uuid,
-		visibility: crate::transactions::gate::ReadLease,
+		visibility: VisibilityEpoch,
 	) -> Result<bool> {
+		let tenancy = self
+			.federation
+			.store
+			.run_tenancy(run.id)
+			.await
+			.unwrap_or_else(|_| crate::apps::execution::repositories::worker::claimed());
 		let scope = crate::bootstrap::worker_step(&self.federation, run, visibility);
 		let leases = crate::bootstrap::worker_leases(&self.federation.store);
-		aidash_harness::execution::advance(
-			scope,
-			&leases,
-			token,
-			self.federation.config.lease_seconds,
-		)
-		.await?;
+		self.federation
+			.store
+			.pool
+			.operation(&tenancy, || {
+				aidash_harness::execution::advance(
+					scope,
+					&leases,
+					token,
+					self.federation.config.lease_seconds,
+				)
+			})
+			.await?;
 		Ok(true)
 	}
 
@@ -110,7 +123,16 @@ pub(crate) async fn wait_for_inference_interruption(
 	included_input_seq: i64,
 ) -> Result<InferenceInterruption> {
 	loop {
-		match inference_interruption(store, scope, id, included_input_seq).await {
+		// Polled beside the step: it must not swallow the step's one Stale
+		// report (ADR 0153).
+		match crate::database::visibility::exempt(inference_interruption(
+			store,
+			scope,
+			id,
+			included_input_seq,
+		))
+		.await
+		{
 			Ok(Some(interruption)) => return Ok(interruption),
 			Ok(None) => {}
 			Err(error) => {

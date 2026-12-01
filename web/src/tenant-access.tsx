@@ -1,3 +1,5 @@
+import { Button } from "./components/ui/button";
+import { useI18n } from "./ui";
 import { DataProtectionSettings } from "./data-protection";
 import { StandingInstructionsSettings } from "./standing-instructions";
 import { BudgetSettings } from "./budgets";
@@ -5,6 +7,7 @@ import { OrgChartPanel } from "./org-chart";
 import { TenantEmbeddingSettings } from "./tenant-embedding-settings";
 import { ExecutionSettings } from "./execution-settings";
 import { Connections } from "./connections/settings";
+import { SiteSigninAdministration } from "./site-signins";
 import { OAuthClients } from "./connections/clients";
 import { ScopeCeilings } from "./connections/ceilings";
 import { TenantSecrets } from "./tenant-secrets";
@@ -20,16 +23,28 @@ export function TenantAccess({
   tenant,
   subject,
   fallback,
+  configure,
 }: {
   tenant: string;
   subject: string | null;
   fallback: ReactNode;
+  configure?: () => void;
 }) {
+  const { locale } = useI18n();
   const overview = useTenantAdministration(tenant);
   const actions = overview.isError ? [] : (overview.data?.actions ?? []);
   const can = (action: string) => actions.includes(action);
   return (
     <>
+      {configure &&
+        !overview.isError &&
+        overview.data?.can_start_configurator === true && (
+          <Button onClick={configure}>
+            {locale === "ja-JP"
+              ? "エージェントに設定を頼む"
+              : "Ask an agent to configure this Tenant"}
+          </Button>
+        )}
       {subject && overview.data && (
         <OwnCredentials
           key={tenant}
@@ -86,6 +101,12 @@ export function TenantAccess({
           key={`connections:${tenant}`}
           tenant={tenant}
           canAdminister={can("connection.administer")}
+        />
+      )}
+      {subject && can("connection.administer") && (
+        <SiteSigninAdministration
+          key={`site-signins:${tenant}`}
+          tenant={tenant}
         />
       )}
       {subject && (can("secret.use") || can("secret.manage")) && (

@@ -19,10 +19,23 @@ pub async fn publish(outbox: &dyn EventOutbox, broker: &dyn EventPublisher) -> R
 			}
 		}
 	}))
-	.buffer_unordered(8);
+	// Leave half of the publication pool for other work.
+	.buffer_unordered((batch.publication_pool_size() / 2).max(1));
 	let mut published = 0;
 	while let Some(result) = attempts.next().await {
-		published += result?;
+		match result {
+			Ok(count) => published += count,
+			// An Atomic Transaction committed mid-batch (ADR 0153). Events
+			// published but not yet marked are sent again after the claim's
+			// retry delay, and receivers drop duplicates.
+			Err(crate::Error::VisibilityChanged) => {
+				tracing::debug!(
+					"an atomic transaction committed during outbox publication; next pass"
+				);
+				break;
+			}
+			Err(error) => return Err(error),
+		}
 	}
 	Ok(published)
 }

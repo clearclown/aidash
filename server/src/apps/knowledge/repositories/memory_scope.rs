@@ -663,6 +663,7 @@ impl MemoryScope for Scope<'_, '_> {
 				));
 			}
 			units::unexpired(self.lease, &unit).await?;
+			super::deletion_marks::require_read(self.lease, &unit).await?;
 			units::current_for_run(
 				self.lease,
 				bank.thread,

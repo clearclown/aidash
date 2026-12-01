@@ -66,7 +66,9 @@ endpoint = "http://127.0.0.1:8000"
 nats_url = "nats://127.0.0.1:4222"
 web_dir = "../web/dist"
 lease_seconds = 30
-worker_count = 4
+# An upper bound on worker slots. Step Admission decides how many steps run at
+# once from the Work pool (ADR 0153); startup logs the effective count.
+worker_count = 64
 # Optional dedicated /live and /ready listener for runserver.
 # Worker probe listeners are disabled unless this address is configured.
 # probe_listen = "127.0.0.1:8081"
@@ -75,6 +77,14 @@ background_enabled = true
 # token-bearing request. Exchange between Nodes of this Deployment is not
 # affected.
 federation = true
+
+# Scratch Spaces start with public package hosts. A Tenant can add hosts or
+# select all hosts when no Deployment host policy is configured.
+# scratch_all_hosts_allowed = true
+# To restrict a specific Tenant, list only its permitted hosts here. A single
+# "*" or an absent entry permits all hosts. An empty list permits no hosts.
+# [deployment.scratch_tenant_hosts]
+# example-tenant = ["pypi.org", "files.pythonhosted.org", "api.x.com"]
 
 # The Deployment Key signs Federation tokens, and /.well-known/aidash publishes
 # its public key. Without it this Deployment cannot federate with others. Name

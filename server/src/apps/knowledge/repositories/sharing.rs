@@ -187,6 +187,7 @@ mod tests {
 					&TEST_FIXTURE,
 					thread,
 					&aidash_domain::NewTask {
+						task_model: None,
 						title: "source".into(),
 						description: "source".into(),
 						goal: None,
@@ -288,6 +289,7 @@ mod tests {
 			updated_at: chrono::Utc::now(),
 			deleted: false,
 			stale: false,
+			deletion_marks: vec![],
 		};
 		let mut lease = super::super::access::Lease::within(&store, &TEST_FIXTURE)
 			.await

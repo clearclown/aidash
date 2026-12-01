@@ -11,6 +11,9 @@ import tempfile
 import uuid
 from pathlib import Path
 
+# Leave 2 MiB of the server's 32 MiB Runner response bound for the envelope.
+MANIFEST_RESPONSE_BYTES = 30 * 1024 * 1024
+
 
 class InvalidPath(ValueError):
     pass
@@ -327,17 +330,24 @@ class FileService:
                         if (expression.search(line) if expression else pattern in line):
                             if len(matches) == limit:
                                 return {'matches': matches, 'truncated': True}
-                            matches.append({'path': path, 'line': index, 'text': line[:2000]})
+                            # Keep long source lines from consuming the search response budget.
+                            snippet = line[:2000]
+                            match = {'path': path, 'line': index, 'text': snippet}
+                            if len(snippet) < len(line):
+                                match['truncated'] = True
+                            matches.append(match)
             except (UnicodeDecodeError, FileNotFoundError, InvalidPath):
                 continue
         return {'matches': matches, 'truncated': truncated}
 
     def manifest(self, request):
         root = request.get('root') or '.'
-        limit = request['max_files']
-        if type(limit) is not int or limit < 1:
-            raise ValueError('invalid max_files')
-        limit = min(limit, 10000)
+        limit = request.get('max_files')
+        if limit is not None:
+            if type(limit) is not int or limit < 1:
+                raise ValueError('invalid max_files')
+            # Bound path-search inventory work to at most 10,000 files per request.
+            limit = min(limit, 10000)
         include, exclude = request['include'], request['exclude']
         ignore_files = request['ignore_files']
         if (not isinstance(include, list) or not isinstance(exclude, list) or not isinstance(ignore_files, list)
@@ -417,13 +427,33 @@ class FileService:
         if after:
             parts(after)
         entries, skipped, batch = [], [], []
-        truncated = False
+        truncated = over_budget = False
+        # The server reads at most 32 MiB of Runner response. Stop listing at
+        # MANIFEST_RESPONSE_BYTES and report truncation instead, so an
+        # oversized list ends as save_manifest_incomplete, not a transport error.
+        budget = MANIFEST_RESPONSE_BYTES
+
+        def collect():
+            nonlocal budget, truncated, over_budget
+            for future in batch:
+                entry = future.result()
+                budget -= len(json.dumps(entry)) + 2
+                if budget < 0:
+                    truncated = over_budget = True
+                    break
+                entries.append(entry)
+            batch.clear()
+
         with ThreadPoolExecutor(max_workers=100 if after is not None else 1) as executor:
             for path, fd, name, info in self._walk(root):
                 if after and order(path) <= order(after):
                     continue
                 if stat.S_ISLNK(info.st_mode):
-                    if len(skipped) < limit:
+                    budget -= len(json.dumps(path)) + 2
+                    if budget < 0:
+                        truncated = over_budget = True
+                        break
+                    if limit is None or len(skipped) < limit:
                         skipped.append(path)
                     continue
                 if not stat.S_ISREG(info.st_mode):
@@ -432,7 +462,7 @@ class FileService:
                 if not included and ('.git' in path.split('/') or any(pattern_matches(path, item) for item in exclude)
                                      or ignored(path)):
                     continue
-                if len(entries) + len(batch) == limit:
+                if limit is not None and len(entries) + len(batch) == limit:
                     truncated = True
                     break
                 try:
@@ -441,9 +471,15 @@ class FileService:
                     continue
                 batch.append(executor.submit(hash_file, path, file))
                 if len(batch) == 100:
-                    entries.extend(future.result() for future in batch)
-                    batch.clear()
-            entries.extend(future.result() for future in batch)
+                    collect()
+                    if over_budget:
+                        break
+            if over_budget:
+                # Let the pool finish and close the files it still holds.
+                for future in batch:
+                    future.result()
+            else:
+                collect()
         return {'files': entries, 'skipped_symlinks': sorted(skipped), 'truncated': truncated}
 
     def patch(self, request):

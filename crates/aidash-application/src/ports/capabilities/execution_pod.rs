@@ -33,6 +33,10 @@ pub enum ExecutionPodErrorCode {
 	SessionReset,
 	InvalidPath,
 	PreviewStartFailed,
+	WatcherStartFailed,
+	WheelDiskFull,
+	RunnerDiskFull,
+	PodProcessLimit,
 	/// The operation id was refused before the Runner accepted it.
 	CommandRefused,
 	Unknown(String),
@@ -68,6 +72,10 @@ impl From<&str> for ExecutionPodErrorCode {
 			"session_reset" => Self::SessionReset,
 			"invalid_path" => Self::InvalidPath,
 			"preview_start_failed" => Self::PreviewStartFailed,
+			"pod_process_limit" => Self::PodProcessLimit,
+			"runner_disk_full" => Self::RunnerDiskFull,
+			"wheel_disk_full" => Self::WheelDiskFull,
+			"watcher_start_failed" => Self::WatcherStartFailed,
 			"command_refused" => Self::CommandRefused,
 			other => Self::Unknown(other.into()),
 		}
@@ -104,6 +112,10 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 			Self::SessionReset => "session_reset",
 			Self::InvalidPath => "invalid_path",
 			Self::PreviewStartFailed => "preview_start_failed",
+			Self::PodProcessLimit => "pod_process_limit",
+			Self::RunnerDiskFull => "runner_disk_full",
+			Self::WheelDiskFull => "wheel_disk_full",
+			Self::WatcherStartFailed => "watcher_start_failed",
 			Self::CommandRefused => "command_refused",
 			Self::Unknown(value) => value,
 		};
@@ -121,6 +133,18 @@ pub enum ExecutionPodError {
 	#[error("execution pod transport: {0}")]
 	Transport(#[from] crate::Error),
 }
+/// Local transport deadline. The Runner may already have accepted the request.
+#[derive(Debug, thiserror::Error)]
+#[error("Runner route {route} did not answer within {seconds} seconds")]
+pub struct RunnerTimeout {
+	pub route: String,
+	pub seconds: u64,
+}
+
+impl RunnerTimeout {
+	pub const CODE: &str = "runner_timeout";
+}
+
 pub type Result<T> = std::result::Result<T, ExecutionPodError>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -202,6 +226,10 @@ pub struct CommandResult {
 	/// was replaced), so earlier variables are gone.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub session_replaced: Option<bool>,
+	/// The Runner still owes a stop for this ended command: a `failed` result
+	/// whose process may still run until the Pod stops it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stop_pending: Option<bool>,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -276,6 +304,8 @@ pub struct FileMatch {
 	pub path: String,
 	pub line: u64,
 	pub text: String,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub truncated: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileSearchResult {
@@ -317,7 +347,9 @@ pub struct FileManifestRequest {
 	pub ignore_files: Vec<String>,
 	pub exclude: Vec<String>,
 	pub include: Vec<String>,
-	pub max_files: u32,
+	/// Search asks for a bounded listing; saves need the complete inventory.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub max_files: Option<u32>,
 	/// Drive pagination uses an empty first cursor, then the last returned path.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub after: Option<String>,
@@ -378,6 +410,81 @@ pub struct McpCallRequest {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct McpCallResult {
 	pub message: Value,
+}
+
+/// Starts the Run's Agent Browser (ADR 0163). Starting again for a Run that has a browser
+/// answers with the one it has and loads nothing. Never printed: it holds the Run's browser
+/// credential and a person's Saved Site Sign-in.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct BrowserStartRequest {
+	/// The same for every start of one Run, so a repeated start finds the first.
+	pub operation_id: String,
+	pub scratch_space_id: String,
+	pub run_id: String,
+	/// The Run's browser Egress credential, never stored.
+	pub proxy_credential: String,
+	/// A Playwright storage state to load into the browser, or none.
+	pub storage_state: Option<Value>,
+}
+impl std::fmt::Debug for BrowserStartRequest {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("BrowserStartRequest")
+			.field("operation_id", &self.operation_id)
+			.field("run_id", &self.run_id)
+			.finish_non_exhaustive()
+	}
+}
+/// Where a started browser's screen is served in its Pod.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserStarted {
+	pub handover_port: u16,
+	/// Routes the Pod's one screen port to this Run's browser; it opens nothing on its own.
+	pub handover_token: String,
+	#[serde(default)]
+	pub display: String,
+}
+impl std::fmt::Debug for BrowserStarted {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("BrowserStarted")
+			.field("handover_port", &self.handover_port)
+			.finish_non_exhaustive()
+	}
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BrowserCallRequest {
+	pub run_id: String,
+	/// A Playwright MCP tool name, one of `aidash_domain::browser::FORWARDED_TOOLS`.
+	pub tool: String,
+	pub arguments: Value,
+}
+/// The MCP `tools/call` result of a forwarded call.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BrowserCallResult {
+	#[serde(default)]
+	pub content: Vec<Value>,
+	#[serde(default)]
+	pub is_error: bool,
+}
+/// The browser's Playwright storage state now. Never printed.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct BrowserState {
+	pub storage_state: Value,
+}
+impl std::fmt::Debug for BrowserState {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("BrowserState(..)")
+	}
+}
+/// What a stopped browser held: none when it had already ended. Never printed.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct BrowserStopped {
+	#[serde(default)]
+	pub storage_state: Option<Value>,
+}
+impl std::fmt::Debug for BrowserStopped {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("BrowserStopped(..)")
+	}
 }
 
 /// The Runner's answer to refusing an operation id it may not have received.
@@ -453,6 +560,38 @@ pub trait ExecutionPodRuntime: Send + Sync {
 			"this runtime cannot stop a Run's MCP sessions".into(),
 		)))
 	}
+	/// Start the Run's Agent Browser, or find the one it has (ADR 0163).
+	async fn browser_start(&self, _request: &BrowserStartRequest) -> Result<BrowserStarted> {
+		Err(ExecutionPodError::Transport(crate::Error::External(
+			"this runtime has no Agent Browser".into(),
+		)))
+	}
+	/// The Pod IP address of the Run's Agent Browser, as the Runner of that Scratch
+	/// Space's Pod answers it; an error when the Run has no browser there. The Preview
+	/// gateway connects to it for a Browser Handover screen.
+	async fn browser_address(&self, _scratch_space_id: &str, _run_id: &str) -> Result<String> {
+		Err(ExecutionPodError::Transport(crate::Error::External(
+			"this runtime has no Agent Browser".into(),
+		)))
+	}
+	/// Forward one Playwright MCP tool call to the Run's browser.
+	async fn browser_call(&self, _request: &BrowserCallRequest) -> Result<BrowserCallResult> {
+		Err(ExecutionPodError::Transport(crate::Error::External(
+			"this runtime has no Agent Browser".into(),
+		)))
+	}
+	/// The browser's storage state now; the browser keeps running.
+	async fn browser_state(&self, _run_id: &str) -> Result<BrowserState> {
+		Err(ExecutionPodError::Transport(crate::Error::External(
+			"this runtime has no Agent Browser".into(),
+		)))
+	}
+	/// Stop the Run's browser and return its final storage state, if it had one.
+	async fn browser_stop(&self, _run_id: &str) -> Result<BrowserStopped> {
+		Err(ExecutionPodError::Transport(crate::Error::External(
+			"this runtime has no Agent Browser".into(),
+		)))
+	}
 	async fn python_cell(&self, request: &CommandRequest) -> Result<CommandResult>;
 	async fn python_stop(&self, scratch_space_id: &str, run_id: &str) -> Result<()>;
 	async fn change_log(
@@ -501,6 +640,13 @@ mod tests {
 			(
 				"preview_start_failed",
 				ExecutionPodErrorCode::PreviewStartFailed,
+			),
+			("pod_process_limit", ExecutionPodErrorCode::PodProcessLimit),
+			("runner_disk_full", ExecutionPodErrorCode::RunnerDiskFull),
+			("wheel_disk_full", ExecutionPodErrorCode::WheelDiskFull),
+			(
+				"watcher_start_failed",
+				ExecutionPodErrorCode::WatcherStartFailed,
 			),
 			("command_refused", ExecutionPodErrorCode::CommandRefused),
 		] {

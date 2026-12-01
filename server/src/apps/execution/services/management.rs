@@ -166,6 +166,7 @@ impl HarnessManagement {
 					crate::apps::federation::peer::services::identity::publication(&f).await?,
 					&f,
 					query.node.as_deref(),
+					query.events_before,
 				)
 				.await?;
 			return crate::marketplace::state_response(&scope.store, &scope.identity, state).await;
@@ -183,6 +184,7 @@ impl HarnessManagement {
 			human_requests: Vec::new(),
 			conversations: Vec::new(),
 			events: Vec::new(),
+			partial: false,
 			unconfirmed: Vec::new(),
 			next_cursors: Default::default(),
 		};
@@ -303,9 +305,8 @@ impl HarnessManagement {
 			return Err(Error::Forbidden);
 		};
 		// Stopping never depends on what the Run has read, and there is one
-		// check for it; resuming does depend on it. Resuming waits behind an
-		// Authority Change at the boundary, before the visibility lease begins;
-		// pausing and cancelling do not (ADR 0121).
+		// check for it. Resuming depends on what the Run has read and waits
+		// behind an Authority Change before its Visibility Epoch begins (ADR 0121).
 		let action = match input.action {
 			crate::domain::RunControlAction::Resume => {
 				return Ok(execution::resume(&f, identity, id).await?.into());
@@ -349,6 +350,10 @@ impl HarnessManagement {
 		for id in execution::suspension_paused(f, identity).await? {
 			runs.push(match execution::resume(f, identity, id).await {
 				Ok(_) => SuspendedRunResume::resumed(id),
+				// An Atomic Transaction committed mid-request: the whole request
+				// is answered 503 and sent again, rather than reporting the rest
+				// as refused (ADR 0153). Resuming a resumed Run is a no-op.
+				Err(Error::StaleInference) => return Err(Error::StaleInference),
 				Err(error) => SuspendedRunResume::refused(id, error),
 			});
 		}
@@ -400,21 +405,27 @@ impl HarnessManagement {
 		};
 		interaction::answer(&f, &identity, id, response).await
 	}
+	pub(crate) async fn setting_answer(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		input: aidash_domain::setting_requests::Answer,
+	) -> Result<HumanRequest> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		interaction::setting_answer(&self.runtime, &identity, id, input).await
+	}
 	pub(crate) async fn events(&self, actor: Actor, q: EventQuery) -> Result<Response> {
 		let f = self.runtime.clone();
 		// Events are Tenant content: an administrator reads none (#484).
 		let Some(scope) = scoped(&f, actor) else {
 			return Err(Error::Forbidden);
 		};
-		let (events, cursor, unconfirmed) =
-			scope.events_with_cursor(q.after, q.thread_id, 500).await?;
-		let mut response = crate::marketplace::events::response(
-			&scope.store,
-			&scope.identity,
-			events,
-			unconfirmed,
-		)
-		.await?;
+		let page = scope.events_with_cursor(q.after, q.thread_id, 500).await?;
+		let cursor = page.cursor;
+		let mut response =
+			crate::marketplace::events::response(&scope.store, &scope.identity, page).await?;
 		response
 			.headers
 			.insert("x-aidash-event-cursor", cursor.into());
@@ -573,14 +584,16 @@ impl HarnessManagement {
 				return Ok(());
 			}
 			let tenant = f.store.run_tenant(run.id).await?;
-			let agent = f
-				.registry
-				.get_for_run(&tenant, &run, &run.agent_id, &run.agent_version)
-				.await?;
-			let agent: crate::registry::AgentConfig = serde_json::from_value(agent.config)?;
+			let snapshot = run
+				.context
+				.binding_snapshot
+				.as_ref()
+				.ok_or(Error::Forbidden)?;
+			let agent = crate::registry::AgentConfig::from_snapshot(snapshot)?;
+			let reference = agent.required_model()?;
 			let model = f
 				.registry
-				.get_for_run(&tenant, &run, &agent.model.id, &agent.model.version)
+				.get_for_run(&tenant, &run, &reference.id, &reference.version)
 				.await?;
 			let model: crate::registry::ModelConfig =
 				crate::registry::ModelConfig::from_stored(model.config)?;

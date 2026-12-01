@@ -276,8 +276,16 @@ async fn setup_endpoint_policy_with_window(
 			.await
 			.unwrap();
 	}
-	let bundle: aidash_domain::policy::PolicyBundle =
+	let mut bundle: aidash_domain::policy::PolicyBundle =
 		serde_json::from_value(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"}},"policies":[{"id":"fixture","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).unwrap();
+	// Like `tenants::create`, the first policy holds the Tenant Configurator's
+	// subject, so a later `seed_system` leaves the revision alone.
+	aidash_application::registry::system::configurator::install_subject(
+		&mut bundle,
+		&store
+			.deployment
+			.node(aidash_domain::nodes::NodeName::derived("acme")),
+	);
 	// Written through the Authorization service so the revision history and the
 	// decision log's revision reference exist, as for a real Tenant.
 	aidash_server::authorization::Authorization {

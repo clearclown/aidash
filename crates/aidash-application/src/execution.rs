@@ -35,8 +35,14 @@ pub struct RunMessagePage {
 	pub has_more: bool,
 }
 
-/// Keep a Subnode member's message explicitly below instruction authority.
-pub fn run_message_value(input: &aidash_domain::run_input::RunInput, value: Value) -> Value {
+/// Render the input as it appears in context, including existing channel
+/// records that the model may read for attachments and other details.
+pub fn run_message_value(input: &aidash_domain::run_input::RunInput, mut value: Value) -> Value {
+	if input.is_channel_message()
+		&& let Some(id) = input.message_id
+	{
+		value["record"] = json!({"kind":"message","id":id});
+	}
 	if input.is_data {
 		serde_json::to_value(aidash_domain::projection::native::Envelope::subnode_result(
 			&input.sender,

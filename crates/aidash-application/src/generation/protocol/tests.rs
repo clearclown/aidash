@@ -165,11 +165,13 @@ fn world() -> World {
 			created_by: "creator".into(),
 			dependencies: vec![],
 			parent_id: None,
+			task_model: None,
 			started_by_duty: None,
 			revision: 1,
 			created_at: now,
 		},
 		inspection: Inspection {
+			task_model: None,
 			binding_snapshot: crate::test_support::snapshot("aidash://receiver", "agent"),
 			generation: None,
 			lineage: vec![],
@@ -510,9 +512,6 @@ impl DispatchVisibility for Visibility {
 	}
 	async fn pending(&mut self) -> Result<Vec<Uuid>> {
 		panic!("admission does not reconcile")
-	}
-	async fn suspend(&mut self) -> Result<()> {
-		self.0.point("visibility.suspend").await
 	}
 }
 #[async_trait]

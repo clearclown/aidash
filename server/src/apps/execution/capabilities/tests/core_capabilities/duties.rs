@@ -3,7 +3,7 @@
 //! access, the Duty's own Thread and the Agent tools.
 use super::*;
 use aidash_server::apps::workspaces::services::duties::{agent_tool, pass};
-use chrono::{Duration as Span, Utc};
+use chrono::{DateTime, Duration as Span, Utc};
 
 fn definition(title: &str, every_seconds: i64) -> Value {
 	json!({
@@ -42,6 +42,15 @@ pub(super) async fn make_due(c: &CoreFixture, duty: Uuid) {
 		.unwrap();
 }
 
+/// The time to pass to the scheduler when the persisted tick becomes due.
+async fn next_fire_at(c: &CoreFixture, duty: Uuid) -> DateTime<Utc> {
+	sqlx::query_scalar("SELECT next_fire_at FROM duties WHERE id = $1")
+		.bind(duty)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap()
+}
+
 async fn ticks(c: &CoreFixture, duty: Uuid) -> Vec<(String, Option<String>, Option<Uuid>)> {
 	sqlx::query_as(
 		"SELECT status, reason, task_id FROM duty_ticks WHERE duty_id = $1 ORDER BY recorded_at",
@@ -66,6 +75,52 @@ async fn thread(c: &CoreFixture) -> Uuid {
 		.await
 		.unwrap()
 		.thread_id
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn catch_up_writes_one_mark_at_the_first_missed_grid_tick(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let duty = register(&c, thread(&c).await, definition("Catch-up digest", 3600)).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let anchor: chrono::DateTime<Utc> = "2026-11-27T00:00:00Z".parse().unwrap();
+	let due = anchor + Span::seconds(1);
+	sqlx::query(
+		"UPDATE duties SET anchor = $1, next_scheduled_at = $2, next_fire_at = $2 WHERE id = $3",
+	)
+	.bind(anchor)
+	.bind(due)
+	.bind(id)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+
+	let latest = anchor + Span::hours(3);
+	let now = latest + Span::seconds(10);
+	assert_eq!(pass(&c.f, now).await.unwrap().started.len(), 1);
+	assert!(pass(&c.f, now).await.unwrap().started.is_empty());
+
+	type ScheduledDutyTick = (chrono::DateTime<Utc>, String, Option<String>, Option<Uuid>);
+	let recorded: Vec<ScheduledDutyTick> =
+		sqlx::query_as("SELECT scheduled_at, status, reason, task_id FROM duty_ticks WHERE duty_id = $1 ORDER BY scheduled_at")
+			.bind(id)
+			.fetch_all(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(recorded.len(), 2);
+	assert_eq!(
+		recorded[0],
+		(
+			anchor + Span::hours(1),
+			"skipped".into(),
+			Some("catch_up: 2 skipped ticks".into()),
+			None
+		)
+	);
+	assert_eq!((recorded[1].0, recorded[1].1.as_str()), (latest, "started"));
+	assert!(recorded[1].3.is_some());
 }
 
 #[rstest::rstest]
@@ -279,12 +334,10 @@ async fn a_duty_works_in_its_own_thread_and_stops_when_it_is_deleted(
 	assert_ne!(own, origin, "a Duty opens a Thread of its own");
 	assert_eq!(duty["thread_id"], json!(own));
 	assert_eq!(duty["origin_thread_id"], json!(origin));
-	make_due(&c, id).await;
-	let first = pass(&c.f, Utc::now()).await.unwrap();
+	let first = pass(&c.f, next_fire_at(&c, id).await).await.unwrap();
 	assert_eq!(first.started.len(), 1, "{first:?}");
 	finish_task(&c, first.started[0]).await;
-	make_due(&c, id).await;
-	let second = pass(&c.f, Utc::now()).await.unwrap();
+	let second = pass(&c.f, next_fire_at(&c, id).await).await.unwrap();
 	assert_eq!(second.started.len(), 1, "{second:?}");
 	// Every Task the Duty started lives in its own Thread.
 	for task in [first.started[0], second.started[0]] {
@@ -560,7 +613,8 @@ async fn an_agent_registers_for_its_person_and_so_may_a_run_a_duty_started(
 			.unwrap_or_else(|| other["thread"]["id"].clone()),
 	)
 	.unwrap();
-	let foreign = register(&c, elsewhere, definition("Elsewhere", 86_400)).await;
+	// Its first tick stays beyond the Agent's next weekday cron tick.
+	let foreign = register(&c, elsewhere, definition("Elsewhere", 604_800)).await;
 	let reach = agent_tool(
 		&c.f,
 		&run,
@@ -574,8 +628,7 @@ async fn an_agent_registers_for_its_person_and_so_may_a_run_a_duty_started(
 		"{reach:?}"
 	);
 	// A Run a Duty started may set up Duties too (#1012).
-	make_due(&c, id).await;
-	let report = pass(&c.f, Utc::now()).await.unwrap();
+	let report = pass(&c.f, next_fire_at(&c, id).await).await.unwrap();
 	assert_eq!(report.started.len(), 1, "{report:?}");
 	let scheduled =
 		c.f.store
@@ -2498,8 +2551,10 @@ async fn stopping_a_flow_cancels_the_tasks_of_a_deleted_duty(
 	.await
 	.unwrap();
 	let duty: Uuid = serde_json::from_value(duty["duty_id"].clone()).unwrap();
-	make_due(&c, duty).await;
-	let started = pass(&c.f, Utc::now()).await.unwrap().started;
+	let started = pass(&c.f, next_fire_at(&c, duty).await)
+		.await
+		.unwrap()
+		.started;
 	assert_eq!(started.len(), 1);
 	let run =
 		c.f.store
@@ -2740,5 +2795,215 @@ async fn a_hard_limit_on_a_duty_stops_the_duty_its_agent_set_up(
 	assert_eq!(receipt["outcome"], "skipped");
 	let events = events_of(&c, child).await;
 	assert_eq!(events[0]["reason"], format!("budget: {budget}"));
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let mut c = capability_fixture.await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut agent =
+		c.f.registry
+			.get(&tenant, "research", "1.1.0")
+			.await
+			.unwrap();
+	let original = agent.config["model"].clone();
+	let model: aidash_domain::registry::EntityRef =
+		serde_json::from_value(original.clone()).unwrap();
+	let mut pending =
+		c.f.registry
+			.get(&tenant, &model.id, &model.version)
+			.await
+			.unwrap();
+	pending.id = "task-model-awaiting-approval".into();
+	c.f.registry.register(&tenant, pending).await.unwrap();
+	agent.version = "1.2.0".into();
+	agent.config["model"] = Value::Null;
+	agent.config["context_policy"] = json!({"version":"context-recovery/1","summary":{}});
+	agent.binding_normalization = None;
+	let node = aidash_domain::nodes::NodeAddress::derived(c.f.config.deployment.as_str(), "acme");
+	c.policy["subjects"]
+		[aidash_server::domain::qualified_agent(&node, &agent.id, &agent.version)] =
+		json!({"kind":"agent","node":node.node});
+	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
+	c.f.registry.register(&tenant, agent).await.unwrap();
+	let target = json!({"id":"research","version":"1.2.0"});
+	let (status, body) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/authorization/acme/catalog",
+		json!({"node":node.node,"entry":target,"enabled":true,"expected_revision":0,"scope":"node"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let start = |selection: Value| json!({"title":"Task Model test","request":"Summarize.","target_kind":"agent","target":target,"task_model":selection});
+	let pending = json!({"id":"task-model-awaiting-approval","version":model.version});
+	for (selection, code) in [
+		(Value::Null, "task_model_required"),
+		(
+			json!({"model":{"id":"unknown-task-model","version":"1.0.0"}}),
+			"task_model_not_registered",
+		),
+		(json!({"model":pending}), "task_model_not_approved"),
+		(
+			json!({"model":original,"reasoning_effort":"minimal"}),
+			"task_model_unusable",
+		),
+	] {
+		let (status, body) =
+			request(&c.app, &c.token, "POST", "/api/threads", start(selection)).await;
+		assert_eq!(status, 422, "{body}");
+		assert_eq!(body["code"], code);
+		if code == "task_model_not_approved" {
+			assert_eq!(body["model"], pending);
+			assert_eq!(body["can_approve"], true);
+		}
+		if code == "task_model_unusable" {
+			assert!(!body["reasons"].as_array().unwrap().is_empty());
+		}
+	}
+	// An agent with its own model runs that model, so a selection it inherits
+	// or receives is not checked, even one that is not approved.
+	let fixed = json!({"title":"Fixed model","request":"Summarize.","target_kind":"agent",
+		"target":{"id":"research","version":"1.1.0"},"task_model":{"model":pending}});
+	let (status, body) = request(&c.app, &c.token, "POST", "/api/threads", fixed).await;
+	assert_eq!(status, 200, "{body}");
+	c.policy["policies"].as_array_mut().unwrap().push(json!({
+		"id":"cannot-approve-this-model", "effect":"deny", "subjects":{"ids":["alice"]},
+		"actions":["catalog.approve"], "resources":{"kinds":["registry"],"ids":[
+			format!("model/task-model-awaiting-approval@{}", model.version)
+		]}
+	}));
+	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
+	let (status, denied) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/threads",
+		start(json!({"model":pending})),
+	)
+	.await;
+	assert_eq!(status, 422, "{denied}");
+	assert_eq!(denied["code"], "task_model_not_approved");
+	assert_eq!(denied["model"], pending);
+	assert_eq!(denied["can_approve"], false);
+
+	let selected = json!({"model":original,"reasoning_effort":"high"});
+	let (status, created) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/threads",
+		start(selected.clone()),
+	)
+	.await;
+	assert_eq!(status, 200, "{created}");
+	assert_eq!(created["task"]["task_model"], selected);
+	let id: Uuid = serde_json::from_value(created["task"]["id"].clone()).unwrap();
+	let selected_on_run: Value = sqlx::query_scalar(
+		"SELECT context->'binding_snapshot'->'task_model' FROM task_executions WHERE task_id=$1",
+	)
+	.bind(id)
+	.fetch_one(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(selected_on_run, selected);
+
+	let (status, delegated) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/tasks/{}/delegate", c.task),
+		json!({"node_id":c.f.config.deployment,"agent":target,"task_model":selected}),
+	)
+	.await;
+	assert_eq!(status, 200, "{delegated}");
+	let assigned = c.f.store.task(&TEST_FIXTURE, c.task).await.unwrap();
+	assert_eq!(json!(assigned.task_model), selected);
+	let (status, enqueued) = request(
+		&c.app, &c.token, "POST",
+		&format!("/api/threads/{}/agents/research/executions", assigned.thread_id),
+		json!({"idempotency_key":Uuid::new_v4(),"agent_version":"1.2.0","title":"Task Model enqueue","description":"Summarize.","task_model":selected}),
+	).await;
+	assert_eq!(status, 200, "{enqueued}");
+	let queued_selection: Value = sqlx::query_scalar(
+		"SELECT e.context->'binding_snapshot'->'task_model' FROM tasks t JOIN task_executions e ON t.id=e.task_id WHERE t.thread_id=$1 AND t.title=$2",
+	).bind(assigned.thread_id).bind("Task Model enqueue").fetch_one(c.f.store.pool.fixture_driver()).await.unwrap();
+	assert_eq!(queued_selection, selected);
+	// Follow-ups queued into the Working Area without a selection keep the
+	// Area's Task Model, so a model-less Agent can take more than one item.
+	let area_id: Uuid = serde_json::from_value(enqueued["id"].clone()).unwrap();
+	for title in ["Inherited follow-up 1", "Inherited follow-up 2"] {
+		let (status, queued) = request(
+			&c.app,
+			&c.token,
+			"POST",
+			&format!("/api/working-areas/{area_id}/queue"),
+			json!({"idempotency_key":Uuid::new_v4(),"agent_version":"1.2.0","title":title,"description":"Summarize again."}),
+		)
+		.await;
+		assert_eq!(status, 200, "{title}: {queued}");
+		let (task_selection, run_selection): (Value, Value) = sqlx::query_as(
+			"SELECT to_jsonb(t.task_model), e.context->'binding_snapshot'->'task_model' FROM tasks t JOIN task_executions e ON t.id=e.task_id WHERE t.thread_id=$1 AND t.title=$2",
+		)
+		.bind(assigned.thread_id)
+		.bind(title)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		assert_eq!(task_selection, selected, "{title}");
+		assert_eq!(run_selection, selected, "{title}");
+	}
+
+	let mut input = definition("Scheduled Task Model", 3600);
+	input["agent"] = target;
+	input["task_model"] = selected.clone();
+	let registered = register(&c, thread(&c).await, input).await;
+	let duty: Uuid = serde_json::from_value(registered["id"].clone()).unwrap();
+	make_due(&c, duty).await;
+	let result = pass(&c.f, Utc::now()).await.unwrap();
+	assert_eq!(result.started.len(), 1, "{result:?}");
+	let task =
+		c.f.store
+			.task(&TEST_FIXTURE, ticks(&c, duty).await[0].2.unwrap())
+			.await
+			.unwrap();
+	assert_eq!(json!(task.task_model), selected);
+	finish_task(&c, task.id).await;
+	let edited = json!({"model":original,"reasoning_effort":"low"});
+	let (status, changed) = request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&format!("/api/duties/{duty}"),
+		json!({"task_model":edited}),
+	)
+	.await;
+	assert_eq!(status, 200, "{changed}");
+	assert_eq!(changed["task_model"], edited);
+	let (status, started) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{duty}/run-now"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{started}");
+	let manual = serde_json::from_value(started["task_id"].clone()).unwrap();
+	assert_eq!(
+		json!(
+			c.f.store
+				.task(&TEST_FIXTURE, manual)
+				.await
+				.unwrap()
+				.task_model
+		),
+		edited
+	);
 	c.close().await;
 }

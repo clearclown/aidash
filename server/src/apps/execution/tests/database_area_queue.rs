@@ -83,6 +83,7 @@ impl ScratchRuns {
 				&self.scope,
 				self.thread.id,
 				&NewTask {
+					task_model: None,
 					title: title.into(),
 					description: "Shared Scratch".into(),
 					goal: None,

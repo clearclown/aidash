@@ -149,9 +149,123 @@ impl ProviderCatalog for Providers {
 	}
 	fn implementation(&self, descriptor: &ToolDescriptor) -> Result<String> {
 		if self.unavailable.as_deref() == Some(&descriptor.operation) {
-			return Err(Error::Invalid("PROVIDER_UNAVAILABLE".into()));
+			return Err(Error::Invalid(format!(
+				"PROVIDER_UNAVAILABLE: {}",
+				descriptor.operation
+			)));
 		}
 		Ok("test-implementation".into())
+	}
+}
+#[tokio::test]
+async fn configurator_pins_offered_sandbox_tools_and_their_lifecycle() {
+	use crate::registry::system::configurator::{self, SANDBOX};
+	let [guide, agent] = configurator::definitions(NODE).unwrap();
+	let mut catalog = Catalog::new();
+	catalog.insert(guide);
+	let companions = ["shell_poll", "shell_cancel", "python_poll", "python_cancel"];
+	for name in SANDBOX.iter().copied().chain(companions) {
+		catalog.core(name);
+	}
+	let root = QualifiedRef {
+		registry_deployment: NODE.into(),
+		id: agent.id.clone(),
+		version: agent.version.clone(),
+	};
+	for unavailable in [None, Some("shell")] {
+		let providers = Providers {
+			unavailable: unavailable.map(str::to_owned),
+		};
+		if unavailable.is_some() {
+			catalog
+				.entries
+				.remove(&QualifiedRef::builtin(NODE, "shell"));
+		}
+		let snapshot = resolve(&mut catalog, &providers, root.clone(), &agent, false)
+			.await
+			.unwrap();
+		snapshot.validate().unwrap();
+		for name in SANDBOX.iter().copied().chain(companions) {
+			let offered =
+				unavailable.is_none() || !matches!(name, "shell" | "shell_poll" | "shell_cancel");
+			assert_eq!(
+				snapshot
+					.bindings
+					.iter()
+					.any(|b| b.alias.as_deref() == Some(name)),
+				offered,
+				"{name}"
+			);
+		}
+	}
+}
+
+#[tokio::test]
+async fn configurator_tool_specs_explain_scratch_paths_and_saved_images() {
+	use crate::registry::system::configurator::{self, SANDBOX};
+	let [guide, agent] = configurator::definitions(NODE).unwrap();
+	let mut catalog = Catalog::new();
+	catalog.insert(guide);
+	for name in SANDBOX.iter().copied().chain([
+		"shell_poll",
+		"shell_cancel",
+		"python_poll",
+		"python_cancel",
+	]) {
+		catalog.core(name);
+	}
+	for name in ["shell", "code_interpreter"] {
+		let id = QualifiedRef::builtin(NODE, name);
+		catalog.entries.get_mut(&id).unwrap().schema = json!({
+			"type": "object",
+			"properties": {"timeout_seconds": {"description": "Changes under /work are saved."}},
+		});
+	}
+	let root = QualifiedRef {
+		registry_deployment: NODE.into(),
+		id: agent.id.clone(),
+		version: agent.version.clone(),
+	};
+	let snapshot = resolve(&mut catalog, &providers(), root, &agent, false)
+		.await
+		.unwrap();
+	let specs = execution::bound_specifications(&snapshot, |binding, descriptor| {
+		Ok(ToolSpec {
+			name: descriptor.operation,
+			description: String::new(),
+			parameters: binding.definition.schema.clone(),
+		})
+	})
+	.unwrap();
+	for name in ["shell", "code_interpreter"] {
+		let spec = &specs[name];
+		assert!(
+			spec.description
+				.contains("initial working directory is /scratch")
+		);
+		assert!(
+			spec.description
+				.contains("/work is another mount of the same Scratch Space")
+		);
+		assert!(spec.description.contains("file_save"));
+		let timeout = spec.parameters["properties"]["timeout_seconds"]["description"]
+			.as_str()
+			.unwrap();
+		assert!(timeout.contains("Time limit"));
+		assert!(!timeout.contains("saved"));
+	}
+	let save = &specs["file_save"].description;
+	assert!(save.contains("paths relative to the Scratch Space root"));
+	for term in [
+		"file_read",
+		"file_id",
+		"expected_digest",
+		"representation=model_input",
+	] {
+		assert!(save.contains(term), "{term}: {save}");
+	}
+	for name in ["file_read", "file_search"] {
+		assert!(specs[name].description.contains("relative to /scratch"));
 	}
 }
 fn agent_config() -> AgentBindings {
@@ -265,6 +379,8 @@ async fn previously_normalized_agent_resolves_without_rewriting_its_builtin_bind
 		if matches!(
 			binding.binding.target.id.as_str(),
 			"aidash.workspace_read"
+				| "aidash.task_create"
+				| "aidash.task_delegate"
 				| "aidash.workspace_observe"
 				| "aidash.workspace_message"
 				| "aidash.memory_mutate"
@@ -820,7 +936,7 @@ async fn complete_snapshot_retains_delegation_dependencies_and_rejects_wrong_kin
 	let mut config = agent_config();
 	catalog.insert(agent_entry(&config));
 	let mut delegated = agent_config();
-	delegated.model = reference("delegated-model").local();
+	delegated.model = Some(reference("delegated-model").local());
 	catalog.insert(entry(
 		"delegate",
 		"agent",
@@ -891,7 +1007,8 @@ async fn context_recovery_uses_the_agents_pinned_model() {
 		graph
 			.definitions
 			.iter()
-			.any(|item| item.identity.id == config.model.id && item.definition.kind == "model")
+			.any(|item| item.identity.id == config.model.as_ref().unwrap().id
+				&& item.definition.kind == "model")
 	);
 	assert!(
 		!graph
@@ -2429,7 +2546,9 @@ async fn provider_tools_bind_pinned_caps_and_only_loaded_tools_reach_requests() 
 			.await
 			.unwrap_err()
 			.to_string()
-			.contains("requires parameters")
+			.contains(
+				"PROVIDER_TOOL_PARAMETERS: openrouter:web_search: missing provider_tool object"
+			)
 	);
 	binding.narrow.provider_tool = Some(declaration.defaults());
 	*config.bindings.last_mut().unwrap() = binding;
@@ -2539,4 +2658,87 @@ async fn binding_resolution_skips_a_removed_package_index() {
 			.iter()
 			.any(|binding| binding.definition.kind == "external_service")
 	);
+}
+
+#[tokio::test]
+async fn task_model_pins_the_run_without_changing_the_reviewed_agent() {
+	let mut catalog = Catalog::new();
+	let mut config = agent_config();
+	config.model = None;
+	let definition = agent_entry(&config);
+	let preview = snapshot(&mut catalog, &config, false).await.unwrap();
+	assert!(
+		!preview
+			.definitions
+			.iter()
+			.any(|d| d.definition.kind == "model")
+	);
+	let selection = aidash_domain::TaskModel {
+		model: reference("model").local(),
+		reasoning_effort: Some(aidash_domain::model::ReasoningEffort::High),
+	};
+	let pinned = resolve_with_model(
+		&mut catalog,
+		&providers(),
+		reference("agent"),
+		&definition,
+		false,
+		Some(&selection),
+	)
+	.await
+	.unwrap();
+	let restored: BindingSnapshot = serde_json::from_value(json!(pinned)).unwrap();
+	assert_eq!(restored.inherited_model().unwrap(), selection);
+	assert_eq!(
+		aidash_domain::registry::AgentConfig::from_snapshot(&restored)
+			.unwrap()
+			.model,
+		Some(selection.model.clone())
+	);
+	assert!(
+		restored
+			.definitions
+			.iter()
+			.any(|d| d.identity == reference("model"))
+	);
+	assert!(
+		restored
+			.definitions
+			.iter()
+			.find(|d| d.identity == reference("agent"))
+			.unwrap()
+			.definition
+			.config["model"]
+			.is_null()
+	);
+	let other = aidash_domain::TaskModel {
+		model: reference("unused").local(),
+		..selection
+	};
+	let mut fixed = resolve_with_model(
+		&mut catalog,
+		&providers(),
+		reference("agent"),
+		&agent_entry(&agent_config()),
+		false,
+		Some(&other),
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		fixed.inherited_model().unwrap().model,
+		reference("model").local()
+	);
+	assert!(fixed.task_model.is_none());
+	let model = fixed
+		.definitions
+		.iter_mut()
+		.find(|d| d.identity == reference("model"))
+		.unwrap();
+	model.definition.config["reasoning_effort"] = json!("minimal");
+	assert!(fixed.inherited_model().is_err());
+	let override_effort = Some(aidash_domain::model::ReasoningEffort::High);
+	let child = fixed.inherited_model_with_effort(override_effort).unwrap();
+	assert_eq!(child.model, reference("model").local());
+	assert_eq!(child.reasoning_effort, override_effort);
 }

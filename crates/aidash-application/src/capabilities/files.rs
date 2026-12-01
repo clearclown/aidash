@@ -495,14 +495,10 @@ async fn dispatch(
 					.find(|file| file.file_id == selection.file_id)
 					.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
 				ContentPart::modality_for_media_type(&file.media_type)?;
-				let agent = scope
-					.effective(&EntityRef {
-						id: run.agent_id.clone(),
-						version: run.agent_version.clone(),
-					})
+				let agent = AgentConfig::from_snapshot(scope.binding_snapshot()?)?;
+				let entry = scope
+					.entry(agent.required_model()?, "registry.read")
 					.await?;
-				let agent: AgentConfig = serde_json::from_value(agent.config)?;
-				let entry = scope.entry(&agent.model, "registry.read").await?;
 				let effective = scope
 					.effective(&EntityRef {
 						id: entry.id,
@@ -935,7 +931,8 @@ pub async fn snapshot_message_files(
 			digest,
 			size: bytes.len() as u64,
 			scope: FileScope::Received,
-			media_type: aidash_domain::provider::detect_image(&bytes)
+			// Generated media and saved HTML open by type in File preview.
+			media_type: aidash_domain::provider::generated_file_media_type(path, &bytes)
 				.unwrap_or("application/octet-stream")
 				.into(),
 			provenance: json!({"kind":"scratch", "scratch_space_id":pod.scratch_space_id()}),

@@ -835,6 +835,134 @@ async fn bootstrap_recovers_a_tenant_whose_owner_is_disabled(
 	d.finish().await;
 }
 
+/// #1170: a whole-policy replacement that dropped `administrators` and what
+/// allows it is repaired, and the address is mapped as Tenant Administrator.
+#[rstest::rstest]
+#[tokio::test]
+async fn bootstrap_repairs_a_policy_without_administrators(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	use aidash_domain::identity::tenancy::{
+		has_administrator_group, has_unconditional_administrator,
+	};
+	use aidash_server::apps::identity::services::bootstrap_command::bootstrap;
+	let d = Deployment::with_demo_data(runtime, rules(false), false).await;
+	let tenant = d.demo_tenant("Integration", "worker").await;
+	d.change_policy(&tenant, |bundle| {
+		bundle
+			.subjects
+			.retain(|_, subject| !subject.groups.contains("administrators"));
+		bundle.groups.remove("administrators");
+		bundle
+			.policies
+			.retain(|policy| policy.id != "administrators");
+	})
+	.await;
+	let identity = d
+		.sign_in_as("integrator", Some("integrator@example.com"))
+		.await;
+
+	let outcome = bootstrap(
+		&d.federation.store.pool,
+		&d.federation.config,
+		"integrator@example.com",
+		&tenant,
+	)
+	.await
+	.unwrap();
+
+	assert_eq!(outcome.tenant_administrator, "mapped");
+	assert_eq!(outcome.deployment_administrator, "granted");
+	assert_eq!(d.count(&format!("SELECT count(*) FROM dashboard_mappings WHERE identity_id = '{identity}' AND tenant = '{tenant}' AND subject = '{}' AND enabled", outcome.subject)).await, 1);
+	let bundle = aidash_server::authorization::Authorization {
+		pool: d.federation.store.pool.clone(),
+	}
+	.snapshot(&tenant)
+	.await
+	.unwrap()
+	.bundle;
+	assert!(bundle.groups["administrators"].assignable);
+	assert!(has_unconditional_administrator(
+		&bundle,
+		[outcome.subject.as_str()]
+	));
+	assert!(has_administrator_group(&bundle));
+	// `members` is never restored, and the integration's own subject stays.
+	assert!(bundle.subjects.contains_key("worker"));
+	d.finish().await;
+}
+
+/// #1170: a deny is the Tenant's choice. Bootstrap refuses the Tenant without
+/// changing its policy, and still grants Deployment Administrator.
+#[rstest::rstest]
+#[tokio::test]
+async fn bootstrap_refused_by_a_deny_still_grants_deployment_administrator(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	use aidash_domain::policy::{Effect, Policy, ResourceSelector, SubjectSelector};
+	use aidash_server::apps::identity::services::bootstrap_command::bootstrap;
+	let d = Deployment::with_demo_data(runtime, rules(false), false).await;
+	let tenant = d.demo_tenant("Denied", "worker").await;
+	d.change_policy(&tenant, |bundle| {
+		bundle.policies.push(Policy {
+			id: "no-policy-writers".into(),
+			effect: Effect::Deny,
+			subjects: SubjectSelector {
+				groups: ["administrators".to_owned()].into(),
+				..Default::default()
+			},
+			actions: ["policy.update".to_owned()].into(),
+			resources: ResourceSelector {
+				kinds: ["*".to_owned()].into(),
+				ids: BTreeSet::new(),
+			},
+			condition: None,
+		});
+	})
+	.await;
+	let before = aidash_server::authorization::Authorization {
+		pool: d.federation.store.pool.clone(),
+	}
+	.snapshot(&tenant)
+	.await
+	.unwrap()
+	.revision;
+	let identity = d.sign_in_as("denied", Some("denied@example.com")).await;
+
+	let error = bootstrap(
+		&d.federation.store.pool,
+		&d.federation.config,
+		"denied@example.com",
+		&tenant,
+	)
+	.await
+	.unwrap_err()
+	.to_string();
+
+	assert!(error.contains("denies subject"), "{error}");
+	assert!(
+		error.contains("Deployment Administrator: granted"),
+		"{error}"
+	);
+	assert_eq!(d.count(&format!("SELECT count(*) FROM dashboard_deployment_administrator_grants WHERE identity_id = '{identity}' AND enabled")).await, 1);
+	assert_eq!(d.mappings(identity, &tenant).await, 0);
+	let after = aidash_server::authorization::Authorization {
+		pool: d.federation.store.pool.clone(),
+	}
+	.snapshot(&tenant)
+	.await
+	.unwrap();
+	assert_eq!(after.revision, before);
+	assert!(
+		after
+			.bundle
+			.policies
+			.iter()
+			.all(|policy| policy.id != "administrators-2")
+	);
+	d.finish().await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn bootstrap_keeps_a_removed_administrator_subject_dormant(

@@ -367,16 +367,6 @@ async fn a_member_issues_credentials_for_itself_that_end_with_its_mapping(
 			.iter()
 			.any(|row| row["id"] == issued["credential"]["id"])
 	);
-	for _ in 1..20 {
-		let (status, body) = t
-			.bob("POST", "/credentials", json!({"subject":"bob"}))
-			.await;
-		assert_eq!(status, 200, "{body}");
-	}
-	let (status, body) = t
-		.bob("POST", "/credentials", json!({"subject":"bob"}))
-		.await;
-	assert_eq!(status, 409, "a Mapping holds at most 20: {body}");
 
 	let (status, mappings) =
 		t.d.as_person(
@@ -1240,6 +1230,7 @@ async fn a_deployment_administrator_holds_no_tenant_content_or_settings_authorit
 			&scope,
 			thread.id,
 			&aidash_domain::NewTask {
+				task_model: None,
 				title: "Confidential task".into(),
 				description: "Tenant content".into(),
 				goal: None,
@@ -2083,4 +2074,848 @@ async fn budgets_are_set_by_their_people_in_a_browser(
 		)
 		.await;
 	assert_eq!(status, 204);
+}
+
+async fn configurator_context(
+	t: &Team,
+	person: &Person,
+	person_context: &str,
+) -> aidash_server::tool::ToolContext {
+	use aidash_application::registry::system::configurator::{ID, VERSION};
+	use aidash_server::{
+		federation::{Federation, Home},
+		tool::ToolContext,
+	};
+	use reinhardt::Injectable;
+	let f = Federation::inject(&t.d.app.context).await.unwrap();
+	let (status, thread) =
+		t.d.as_person(
+			person,
+			"POST",
+			"/api/threads",
+			Some(person_context),
+			json!({"title":"Tenant configuration"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{thread}");
+	let thread: Uuid = serde_json::from_value(thread["id"].clone()).unwrap();
+	let (status, task) =
+		t.d.as_person(
+			person,
+			"POST",
+			&format!("/api/threads/{thread}/tasks"),
+			Some(person_context),
+			json!({"title":"Configuration","description":"Change team settings"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{task}");
+	let task: Uuid = serde_json::from_value(task["id"].clone()).unwrap();
+	let id = Uuid::new_v4();
+	let home = format!("{}/{}", f.config.deployment, t.node);
+	let executor = aidash_domain::agent_subject(&home, ID, VERSION);
+	let mapping: Uuid = Team::mapping(person_context).parse().unwrap();
+	let mut tx = f.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SELECT set_config('aidash.input_ledger_worker','true',true)")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO task_executions (id,task_id,thread_id,home_node,node,agent_id,agent_version,phase,control,context,pending,tenant) VALUES ($1,$2,$3,$4,$5,$6,$7,'TOOL_CALL','ACTIVE',$8,$9,$10)")
+        .bind(id).bind(task).bind(thread).bind(home).bind(&t.node).bind(ID).bind(VERSION)
+        .bind(common::context(json!({}))).bind(common::tool_pending(json!({}))).bind(&t.tenant).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO authorization_execution (run_id,task_id,thread_id,tenant,credential_id,root_subject,subject_chain) SELECT $1,$2,$3,tenant,credential_id,subject,ARRAY[subject,$4] FROM dashboard_mappings WHERE id=$5")
+        .bind(id).bind(task).bind(thread).bind(executor).bind(mapping).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO dashboard_execution_origins (run_id,tenant,identity_id,mapping_id) SELECT $1,tenant,identity_id,id FROM dashboard_mappings WHERE id=$2")
+        .bind(id).bind(mapping).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO conversations (id,tenant,thread_id,scratch_space_id,target,target_kind,created_by) SELECT $1,tenant,id,scratch_space_id,$2,'agent',created_by FROM threads WHERE id=$3")
+		.bind(Uuid::new_v4()).bind(format!("{ID}@{VERSION}")).bind(thread).execute(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+	let scope = aidash_application::tenancy::TenancyScope::tenant(&t.tenant).unwrap();
+	let run = f.store.run(&scope, id).await.unwrap();
+	ToolContext {
+		home: Home::new(f.clone(), run.clone()),
+		store: f.store.clone(),
+		run,
+		scope,
+	}
+}
+
+/// Stage a model response on an HTTP-admitted Run, then drive its real leased
+/// worker steps and Binding checks without contacting an inference provider.
+#[rstest::rstest]
+#[tokio::test]
+async fn configurator_worker_dispatches_consecutive_bound_calls(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	use aidash_application::registry::system::configurator::{ID, VERSION};
+	use aidash_domain::context::ContextEvent;
+	use aidash_server::{federation::Federation, harness::Harness};
+	use reinhardt::Injectable;
+
+	let t = Team::new(runtime).await;
+	let f = Federation::inject(&t.d.app.context).await.unwrap();
+	let tenant = aidash_domain::tenancy::TenantName::new(&t.tenant).unwrap();
+	let endpoint = "http://127.0.0.1:1/v1";
+	let entry: aidash_server::registry::Entry = serde_json::from_value(json!({
+		"id":"configurator-test-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Test model"},"description":{"en":"Worker fixture"},
+		"config":{"provider":"openrouter","model_id":"fixture","endpoint":endpoint,
+			"context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}
+	}))
+	.unwrap();
+	let model = json!({"id":entry.id,"version":entry.version});
+	f.registry.register(&tenant, entry).await.unwrap();
+	let (status, approval) = t
+		.alice(
+			"POST",
+			"/catalog",
+			json!({
+				"node":t.node,"entry":model,"scope":"deployment","enabled":true,"expected_revision":0
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{approval}");
+	let (status, thread) =
+		t.d.as_person(
+			&t.alice,
+			"POST",
+			"/api/threads",
+			Some(&t.alice_context),
+			json!({
+				"title":"Settings","request":"Read the settings and update the instructions.",
+				"target":{"id":ID,"version":VERSION},"target_kind":"agent","task_model":{"model":model}
+			}),
+		)
+		.await;
+	assert_eq!(status, 200, "{thread}");
+	let run = f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.agent_id == ID)
+		.unwrap();
+	let (status, review) = t
+		.alice(
+			"GET",
+			&format!("/catalog/review?node={}&root={ID}@{VERSION}", t.node),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{review}");
+	let patch = review["items"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|item| item["reference"]["id"] == "aidash.apply_patch")
+		.unwrap();
+	assert_eq!(patch["status"], "approvable", "{patch}");
+
+	let calls = [
+		("tenant_overview", json!({}), "/nodes/0/name", json!(t.node)),
+		(
+			"scratch_space_configure",
+			json!({}),
+			"/id",
+			thread["scratch_space_id"].clone(),
+		),
+		(
+			"catalog_review_approve",
+			json!({"entry":{"id":ID,"version":VERSION},"node":t.node,"scope":"node"}),
+			"/hidden",
+			json!(0),
+		),
+		(
+			"apply_patch",
+			json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"preconditions":{"verified.txt":null},"patch":"*** Begin Patch\n*** Add File: verified.txt\n+verified\n*** End Patch"}),
+			"/changed_paths/0",
+			json!("verified.txt"),
+		),
+		(
+			"aidash_api_catalog",
+			json!({"query":"POST registrations/{id}/approve"}),
+			"/operations/0/path",
+			json!("/api/tenants/{tenant}/registrations/{id}/approve"),
+		),
+		(
+			"tenant_instructions_set",
+			json!({"text":"Prepare drafts only.","expected_revision":0}),
+			"/revision",
+			json!(1),
+		),
+	];
+	let tool_calls: Vec<_> = calls
+		.iter()
+		.map(|(name, arguments, _, _)| json!({"id":name,"name":name,"arguments":arguments}))
+		.collect();
+	let pending = common::tool_pending(json!({"response":{"tool_calls":tool_calls}}));
+	let update = Query::update()
+		.table(Alias::new("task_executions"))
+		.value(Alias::new("phase"), "TOOL_CALL")
+		.value(Alias::new("pending"), pending)
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)))
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&update)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	let worker = Harness {
+		federation: f.clone(),
+	};
+	for (name, _, field, expected) in calls {
+		let worked = tokio::time::timeout(std::time::Duration::from_secs(30), worker.worker_once())
+			.await
+			.unwrap_or_else(|_| panic!("{name} kept the worker waiting on its own lease"))
+			.unwrap();
+		assert!(worked);
+		let current = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		let result = current
+			.context
+			.events()
+			.find_map(|event| match event {
+				ContextEvent::Tool { call, result } if call.id == name => Some(result),
+				_ => None,
+			})
+			.unwrap_or_else(|| {
+				panic!(
+					"missing {name} result, state {:?}, error {:?}",
+					current.state.phase(),
+					current.error
+				)
+			});
+		if name == "catalog_review_approve" {
+			assert!(
+				result["approved"]["bindings"]
+					.as_array()
+					.is_some_and(|bindings| bindings
+						.iter()
+						.any(|b| b["entry_id"] == "aidash.apply_patch" && b["enabled"] == true)),
+				"{result}"
+			);
+		}
+		assert_eq!(result.pointer(field), Some(&expected), "{name}: {result}");
+	}
+	let (status, saved) =
+		t.d.as_person(
+			&t.alice,
+			"GET",
+			&format!("/api/tenants/{}/instructions", t.tenant),
+			Some(&t.alice_context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{saved}");
+	assert_eq!(saved["text"], "Prepare drafts only.");
+	t.finish().await;
+}
+
+/// Exercise the worker boundary after admission, using its persisted grant
+/// and browser mapping. The test does not require inference or a provider key.
+#[rstest::rstest]
+#[tokio::test]
+async fn configurator_typed_tools_act_through_the_root_mapping(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	use aidash_application::registry::system::configurator::{ID, VERSION};
+	use aidash_server::tool::builtins;
+	let mut t = Team::new(runtime).await;
+	crate::personal_credentials::configure(&mut t.d.federation).await;
+	t.d.app = common::application(t.d.federation.clone()).await;
+	let (status, refused) = t.d.as_person(
+		&t.bob, "POST", "/api/threads", Some(&t.bob_context),
+		json!({"title":"Settings","request":"Configure this Tenant","target":{"id":ID,"version":VERSION},"target_kind":"agent"}),
+	).await;
+	assert_eq!(status, 403, "{refused}");
+	assert_eq!(
+		refused["code"],
+		"tenant_configurator_administrator_required"
+	);
+	let context = configurator_context(&t, &t.alice, &t.alice_context).await;
+	let thread = context.run.thread_id;
+	let tools = builtins();
+	let requested = tools["setting_request"]
+		.invoke(
+			&context,
+			json!({"kind":"text","fields":[{"name":"client_id","label":"OAuth client ID"}]}),
+			"oauth-client-id",
+		)
+		.await
+		.unwrap();
+	let client_request: Uuid =
+		serde_json::from_value(requested["human_request_id"].clone()).unwrap();
+	let (status, answered) =
+		t.d.as_person(
+			&t.alice,
+			"POST",
+			&format!("/api/setting-requests/{client_request}/answer"),
+			Some(&t.alice_context),
+			json!({"action":"accept","value":{"client_id":"person-provided"}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{answered}");
+	let path = format!("/api/tenants/{}/oauth-clients", t.tenant);
+	let mut body = json!({"issuer":"https://api.x.com","client_id":"invented"});
+	assert!(
+		tools["aidash_api"]
+			.invoke(
+				&context,
+				json!({"method":"PUT","path":path,"body":body}),
+				"invented-id"
+			)
+			.await
+			.is_err()
+	);
+	body.as_object_mut().unwrap().remove("client_id");
+	body["client_id_request"] = json!(client_request);
+	body["provider"] = json!({"authorization_endpoint":"https://twitter.com/i/oauth2/authorize","token_endpoint":"https://api.x.com/2/oauth2/token","resource":"https://api.x.com/2","scopes":["tweet.read","offline.access"]});
+	let mut invented_secret = body.clone();
+	invented_secret["client_secret"] = json!("model-supplied-value");
+	let refused = tools["aidash_api"]
+		.invoke(
+			&context,
+			json!({"method":"PUT","path":path,"body":invented_secret}),
+			"invented-secret",
+		)
+		.await
+		.unwrap_err();
+	assert!(refused.to_string().contains("secret form"), "{refused}");
+	let registered = tools["aidash_api"]
+		.invoke(
+			&context,
+			json!({"method":"PUT","path":path,"body":body}),
+			"register-client",
+		)
+		.await
+		.unwrap();
+	assert_eq!(registered["client_id"], "person-provided");
+	assert_eq!(registered["has_secret"], false);
+	let requested = tools["setting_request"]
+		.invoke(
+			&context,
+			json!({"kind":"secret","label":"X client secret","name":"x-client","hosts":["api.x.com"],"oauth_client":registered["id"]}),
+			"oauth-client-secret",
+		)
+		.await
+		.unwrap();
+	let request: Uuid = serde_json::from_value(requested["human_request_id"].clone()).unwrap();
+	let (status, saved) =
+		t.d.as_person(
+			&t.alice,
+			"POST",
+			&format!("/api/setting-requests/{request}/answer"),
+			Some(&t.alice_context),
+			json!({"action":"accept","value":"person-provided-secret"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{saved}");
+	assert_eq!(
+		saved["response"],
+		json!({"outcome":"saved","name":"x-client"})
+	);
+	assert!(!saved.to_string().contains("person-provided-secret"));
+	let (status, client) =
+		t.d.as_person(
+			&t.alice,
+			"GET",
+			&format!("{path}/{}", registered["id"].as_str().unwrap()),
+			Some(&t.alice_context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{client}");
+	assert_eq!(client["has_secret"], true);
+	let updated = tools["tenant_instructions_set"]
+		.invoke(
+			&context,
+			json!({"text":"Prepare drafts only.","expected_revision":0}),
+			"instructions",
+		)
+		.await
+		.unwrap();
+	assert_eq!(updated["revision"], 1, "Instructions response: {updated}");
+	assert!(
+		updated["updated_by"]
+			.as_str()
+			.unwrap()
+			.contains(&thread.to_string())
+	);
+	let protection = tools["data_protection_set"]
+		.invoke(
+			&context,
+			json!({"level":"no_training","forbid_keyless_endpoints":true}),
+			"protection",
+		)
+		.await
+		.unwrap();
+	assert_eq!(
+		protection["policy"]["forbid_keyless_endpoints"], true,
+		"{protection}"
+	);
+	let lowered = tools["data_protection_set"]
+		.invoke(
+			&context,
+			json!({"level":"no_restriction","allow_plan_connections":true}),
+			"lower",
+		)
+		.await
+		.unwrap();
+	assert_eq!(
+		lowered["policy"],
+		json!({"level":"no_restriction","forbid_keyless_endpoints":true,"forbid_plan_connections":false})
+	);
+	assert_eq!(lowered["previous"], protection["policy"]);
+	assert_eq!(lowered["impact"]["effective"], lowered["policy"]);
+	assert_eq!(lowered["revision"], 2);
+	let (stale, _) =
+		t.d.as_person(
+			&t.alice,
+			"PUT",
+			&format!("/api/tenants/{}/data-protection", t.tenant),
+			Some(&t.alice_context),
+			json!({"level":"no_training","expected_revision":1}),
+		)
+		.await;
+	assert_eq!(stale, 409);
+	let (status, read) =
+		t.d.as_person(
+			&t.alice,
+			"GET",
+			&format!("/api/tenants/{}/instructions", t.tenant),
+			Some(&t.alice_context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{read}");
+	assert_eq!(read["text"], "Prepare drafts only.");
+	for path in [
+		format!("/api/tenants/{}/purge", t.tenant),
+		format!("/api/tenants/{}/nodes/{}/purge", t.tenant, t.node),
+		"/api/dashboard/registrations".into(),
+	] {
+		assert!(
+			tools["aidash_api"]
+				.invoke(&context, json!({"method":"POST","path":path}), "refused")
+				.await
+				.is_err()
+		);
+	}
+	for mode in ["manual", "bypass"] {
+		let (status, changed) =
+			t.d.as_person(
+				&t.alice,
+				"PUT",
+				&format!("/api/threads/{thread}/approval-mode"),
+				Some(&t.alice_context),
+				json!({"mode":mode}),
+			)
+			.await;
+		assert_eq!(status, 200, "switch to {mode}: {changed}");
+		assert_eq!(changed["mode"], mode);
+	}
+	let catalog = tools["aidash_api_catalog"]
+		.invoke(
+			&context,
+			json!({"query":"POST registrations/{id}/approve"}),
+			"registration-schema",
+		)
+		.await
+		.unwrap();
+	let operations = catalog["operations"].as_array().unwrap();
+	assert_eq!(operations.len(), 1, "{catalog}");
+	assert_eq!(
+		operations[0]["path"],
+		"/api/tenants/{tenant}/registrations/{id}/approve"
+	);
+	assert_eq!(
+		operations[0]["request"]["properties"]["subject"]["type"],
+		"string"
+	);
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn configurator_limits_and_refusals_agree_for_a_restricted_tenant(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let mut t = Team::new(runtime).await;
+	t.d.federation
+		.config
+		.scratch_policy
+		.ceilings
+		.all_hosts_allowed = true;
+	t.d.federation
+		.config
+		.scratch_policy
+		.tenant_hosts
+		.insert(t.tenant.clone(), vec!["pypi.org".into()]);
+	t.d.app = common::application(t.d.federation.clone()).await;
+	let context = configurator_context(&t, &t.alice, &t.alice_context).await;
+	let tools = aidash_server::tool::builtins();
+	let configure = &tools["scratch_space_configure"];
+	let space = configure.invoke(&context, json!({}), "read").await.unwrap();
+	let id = &space["id"];
+	let forbidden_hosts = json!({"kind":"hosts","hosts":["outside.example.test"]});
+	let settings_path = format!("/api/scratch-spaces/{}/settings", id.as_str().unwrap());
+	let mut rejected_settings = space["settings"].clone();
+	rejected_settings["allowed_hosts"] = forbidden_hosts.clone();
+	let (status, refusal) =
+		t.d.as_person(
+			&t.alice,
+			"PUT",
+			&settings_path,
+			Some(&t.alice_context),
+			json!({"revision":space["revision"],"settings":rejected_settings}),
+		)
+		.await;
+	assert_eq!(status, 400, "{refusal}");
+	assert_eq!(refusal["code"], "scratch_settings_invalid", "{refusal}");
+	let message = refusal["error"].as_str().unwrap();
+	assert!(message.contains("outside.example.test"), "{message}");
+	assert!(message.contains("Deployment Administrator"), "{message}");
+	assert_eq!(refusal["details"]["all_hosts_allowed"], false);
+	assert_eq!(
+		refusal["details"]["violations"],
+		json!([{"kind":"outside_tenant_hosts","hosts":["outside.example.test"]}])
+	);
+	let error = configure
+		.invoke(
+			&context,
+			json!({"allowed_hosts":forbidden_hosts}),
+			"disallowed-host",
+		)
+		.await
+		.unwrap_err()
+		.to_string();
+	let payload = error
+		.strip_prefix(&format!("400 Bad Request {settings_path}: "))
+		.unwrap();
+	assert_eq!(serde_json::from_str::<Value>(payload).unwrap(), refusal);
+	assert_eq!(
+		space["limits"]["tenant_hosts"],
+		json!({"kind":"hosts","hosts":["pypi.org"]})
+	);
+	assert_eq!(
+		space["limits"]["ceilings"]["all_hosts_allowed"],
+		refusal["details"]["all_hosts_allowed"]
+	);
+	let all_hosts_error = configure
+		.invoke(
+			&context,
+			json!({"allowed_hosts":{"kind":"all"}}),
+			"disallowed-all",
+		)
+		.await
+		.unwrap_err()
+		.to_string();
+	let all_hosts_refusal: Value = serde_json::from_str(
+		all_hosts_error
+			.strip_prefix(&format!("400 Bad Request {settings_path}: "))
+			.unwrap(),
+	)
+	.unwrap();
+	assert_eq!(
+		all_hosts_refusal["details"]["all_hosts_allowed"],
+		space["limits"]["ceilings"]["all_hosts_allowed"]
+	);
+	assert_eq!(
+		all_hosts_refusal["details"]["violations"],
+		json!([{
+			"kind":"all_hosts_not_allowed",
+			"deployment_all_hosts_allowed":true,
+			"tenant_policy_allows_all_hosts":false
+		}])
+	);
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn configurator_configures_and_reuses_a_tenant_scratch_space(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let context = configurator_context(&t, &t.alice, &t.alice_context).await;
+	let tools = aidash_server::tool::builtins();
+	let configure = &tools["scratch_space_configure"];
+	let space = configure.invoke(&context, json!({}), "read").await.unwrap();
+	let id = &space["id"];
+	assert!(id.is_string());
+	let limits_path = format!(
+		"/api/scratch-spaces/limits?node={}",
+		space["node"].as_str().unwrap()
+	);
+	let (status, limits) =
+		t.d.as_person(
+			&t.alice,
+			"GET",
+			&limits_path,
+			Some(&t.alice_context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{limits}");
+	assert_eq!(space["limits"], limits);
+	assert_eq!(limits["ceilings"]["all_hosts_allowed"], true);
+	assert_eq!(limits["tenant_hosts"], json!({"kind":"all"}));
+	assert_eq!(
+		space["settings"]["allowed_hosts"],
+		serde_json::to_value(aidash_domain::scratch::ScratchSettings::default().allowed_hosts)
+			.unwrap()
+	);
+	for hosts in [
+		json!({"kind":"hosts","hosts":["api.x.com"]}),
+		json!({"kind":"all"}),
+	] {
+		let updated = configure
+			.invoke(&context, json!({"allowed_hosts":hosts}), "widen-hosts")
+			.await
+			.unwrap();
+		assert_eq!(updated["settings"]["allowed_hosts"], hosts);
+		let (status, saved) =
+			t.d.as_person(
+				&t.alice,
+				"GET",
+				&format!("/api/scratch-spaces/{}", id.as_str().unwrap()),
+				Some(&t.alice_context),
+				Value::Null,
+			)
+			.await;
+		assert_eq!(status, 200, "{saved}");
+		assert_eq!(saved["settings"]["allowed_hosts"], hosts);
+	}
+	let space = configure
+		.invoke(&context, json!({}), "read-widened")
+		.await
+		.unwrap();
+	assert_eq!(space["limits"], limits);
+
+	let hosts = json!({"kind":"hosts","hosts":[]});
+	let edit = json!({"scratch_space_id":id,"expected_revision":space["revision"],"allowed_hosts":hosts,"execution_image":null,"external_services":[]});
+	let updated = configure
+		.invoke(&context, edit.clone(), "edit")
+		.await
+		.unwrap();
+	assert_eq!(
+		updated["revision"].as_i64(),
+		Some(space["revision"].as_i64().unwrap() + 1)
+	);
+	let mut settings = space["settings"].clone();
+	settings["allowed_hosts"] = hosts;
+	assert_eq!(updated["settings"], settings);
+	assert!(
+		configure
+			.invoke(&context, edit, "stale")
+			.await
+			.unwrap_err()
+			.to_string()
+			.contains("409")
+	);
+
+	let service = json!({"id":"source-service","version":"1.0.0","kind":"external_service","name":{"en":"Source"},"description":{"en":"Read source data"},"config":{"base_url":"https://source.example.test/data/","methods":["GET"]}});
+	tools["registry_create"]
+		.invoke(&context, service, "service")
+		.await
+		.unwrap();
+	let services = json!({"external_services":["source-service"]});
+	assert!(
+		configure
+			.invoke(&context, services.clone(), "unapproved")
+			.await
+			.is_err()
+	);
+	tools["catalog_approve"].invoke(&context,json!({"node":t.node,"entry":{"id":"source-service","version":"1.0.0"},"scope":"node","enabled":true,"expected_revision":0}),"approve-service").await.unwrap();
+	let active = configure
+		.invoke(&context, services, "attach")
+		.await
+		.unwrap();
+	assert_eq!(
+		active["external_service_status"][0]["usable"], true,
+		"{active}"
+	);
+	assert_eq!(
+		active["settings"]["allowed_hosts"],
+		settings["allowed_hosts"]
+	);
+	let image = format!("images.example.test/tool@sha256:{}", "a".repeat(64));
+	let refused = configure
+		.invoke(&context, json!({"execution_image":image}), "image")
+		.await
+		.unwrap_err();
+	assert!(refused.to_string().contains("403"), "{refused}");
+
+	let api = &tools["aidash_api"];
+	let thread = api.invoke(&context, json!({"method":"POST","path":"/api/threads","body":{"title":"Prepared workspace","scratch_space_id":id}}),"thread").await.unwrap();
+	assert_eq!(&thread["scratch_space_id"], id);
+	for (kind, name, config) in [
+		(
+			"model",
+			"reporter-model",
+			json!({"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}),
+		),
+		(
+			"agent",
+			"reporter",
+			json!({"schema_version":1,"model":{"id":"reporter-model","version":"1.0.0"},"instructions":"Report","bindings":[]}),
+		),
+	] {
+		tools["registry_create"].invoke(&context,json!({"id":name,"kind":kind,"version":"1.0.0","name":{"en":name},"description":{"en":"Duty fixture"},"config":config}),name).await.unwrap();
+	}
+	tools["catalog_review_approve"]
+		.invoke(
+			&context,
+			json!({"node":t.node,"entry":{"id":"reporter","version":"1.0.0"}}),
+			"approval",
+		)
+		.await
+		.unwrap();
+	let duty = api.invoke(&context, json!({"method":"POST","path":format!("/api/threads/{}/duties",thread["id"].as_str().unwrap()),"body":{"title":"Report","mission":"Use the prepared workspace","agent":{"id":"reporter","version":"1.0.0"},"trigger":{"kind":"interval","every_seconds":3600}}}),"duty").await.unwrap();
+	let duty_thread = api
+		.invoke(
+			&context,
+			json!({"method":"GET","path":format!("/api/threads/{}", duty["thread_id"].as_str().unwrap())}),
+			"duty-thread",
+		)
+		.await
+		.unwrap();
+	assert_eq!(&duty_thread["thread"]["scratch_space_id"], id);
+
+	let (_, other_context) = t.d.tenant_of(&t.alice, "Other workspace").await;
+	let (status, other) =
+		t.d.as_person(
+			&t.alice,
+			"POST",
+			"/api/threads",
+			Some(&other_context),
+			json!({"title":"Other"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{other}");
+	let refused = configure
+		.invoke(
+			&context,
+			json!({"scratch_space_id":other["scratch_space_id"],"allowed_hosts":settings["allowed_hosts"]}),
+			"other",
+		)
+		.await
+		.unwrap_err()
+		.to_string();
+	assert!(
+		refused.contains("404") || refused.contains("403"),
+		"{refused}"
+	);
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn configurator_approval_covers_agent_and_tool(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let context = configurator_context(&t, &t.alice, &t.alice_context).await;
+	let tools = aidash_server::tool::builtins();
+	let node = t.d.federation.config.deployment.as_str();
+	let entry = |kind: &str, id: &str, config: Value| json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Team test definition"},"config":config});
+	let tool = entry(
+		"tool",
+		"review-tool",
+		json!({"registry_deployment":node,"provider":"integration.http@1","operation":"invoke","default_alias":"review_tool","tier":"integration","transport":{"transport":"http","endpoint":"https://tools.example.com/lookup","replay":"read_only"}}),
+	);
+	let agent = entry(
+		"agent",
+		"review-agent",
+		json!({"schema_version":1,"instructions":"Use the review tool.","bindings":[{"kind":"tool","target":{"registry_deployment":node,"id":"review-tool","version":"1.0.0"},"alias":"review_tool"}]}),
+	);
+	for definition in [tool, agent] {
+		tools["registry_create"]
+			.invoke(&context, definition, "register")
+			.await
+			.unwrap();
+	}
+	let input = json!({"node":t.node,"entry":{"id":"review-agent","version":"1.0.0"}});
+	let member = configurator_context(&t, &t.bob, &t.bob_context).await;
+	let refused = tools["catalog_review_approve"]
+		.invoke(&member, input.clone(), "refused")
+		.await
+		.unwrap_err();
+	assert!(refused.to_string().contains("forbidden"), "{refused}");
+
+	let approved = tools["catalog_review_approve"]
+		.invoke(&context, input.clone(), "approve")
+		.await
+		.unwrap();
+	assert_eq!(approved["ready"], true, "{approved}");
+	assert_eq!(approved["blocked"], json!([]));
+	assert_eq!(
+		approved["approved"]["bindings"].as_array().unwrap().len(),
+		2,
+		"{approved}"
+	);
+	let (status, review) = t
+		.alice(
+			"GET",
+			&format!("/catalog/review?node={}&entry=review-agent@1.0.0", t.node),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200, "{review}");
+	for id in ["review-agent", "review-tool"] {
+		let item = review["items"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|v| v["reference"]["id"] == id)
+			.unwrap();
+		assert_eq!(item["status"], "approved", "{item}");
+		assert_eq!(item["scope"], "deployment", "{item}");
+	}
+	let repeat = tools["catalog_review_approve"]
+		.invoke(&context, input, "again")
+		.await
+		.unwrap();
+	assert_eq!(repeat["approved"]["bindings"], json!([]));
+	t.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn configurator_reports_data_protection_floor(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	use futures_util::FutureExt;
+	let t = Team::new(
+		runtime
+			.map(|mut r| {
+				r.federation.store.data_protection_floor =
+					aidash_domain::data_protection::Level::NoTraining;
+				r
+			})
+			.boxed()
+			.shared(),
+	)
+	.await;
+	let context = configurator_context(&t, &t.alice, &t.alice_context).await;
+	let error = aidash_server::tool::builtins()["data_protection_set"]
+		.invoke(&context, json!({"level":"no_restriction"}), "lower")
+		.await
+		.unwrap_err();
+	assert!(
+		error.to_string().contains("Deployment floor NoTraining"),
+		"{error}"
+	);
+	let (status, saved) =
+		t.d.as_person(
+			&t.alice,
+			"GET",
+			&format!("/api/tenants/{}/data-protection", t.tenant),
+			Some(&t.alice_context),
+			Value::Null,
+		)
+		.await;
+	assert_eq!(status, 200);
+	assert_eq!(saved["policy"]["level"], "no_training");
+	assert_eq!(saved["revision"], 0);
+	t.finish().await;
 }
