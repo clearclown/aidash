@@ -488,15 +488,27 @@ fn completed_streams_yield_text_tool_calls_and_usage_without_cost() {
 	assert!(!format!("{progress:?}").contains("Rust"));
 }
 
-#[test]
-fn usage_limits_after_the_stream_opened_fail_the_run() {
+#[rstest::rstest]
+#[case::response_failed(json!({"type":"response.failed","response":{"status":"failed","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"limit canary"}}}))]
+#[case::nested_error(json!({"type":"error","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"The ChatGPT user has reached their Subscription Sharing usage limit…"},"sequence_number":3}))]
+#[case::flat_error(json!({"type":"error","code":"subscription_sharing_usage_limit_exceeded","message":"limit canary"}))]
+#[case::flat_error_with_non_object_error(json!({"type":"error","code":"subscription_sharing_usage_limit_exceeded","message":"limit canary","error":"detail"}))]
+fn usage_limits_after_the_stream_opened_keep_the_plan_failure(#[case] event: Value) {
 	let stream = sse(&[
 		json!({"type":"response.output_text.delta","output_index":0,"delta":"partial"}),
-		json!({"type":"response.failed","response":{"status":"failed","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"limit canary"}}}),
+		event,
 	]);
 	let (result, _) = assemble(&stream);
 	let error = result.unwrap_err();
-	assert!(matches!(error, Error::Plan(Failure::UsageLimit)));
+	assert!(
+		matches!(error, Error::Plan(Failure::UsageLimit)),
+		"{error:?}"
+	);
+	assert!(
+		error
+			.to_string()
+			.contains("https://chatgpt.com/settings/usage")
+	);
 	assert!(!error.to_string().contains("canary"));
 }
 
@@ -823,8 +835,13 @@ fn stream_response(events: &[Value]) -> axum::response::Response {
 	([(header::CONTENT_TYPE, "text/event-stream")], sse(events)).into_response()
 }
 
+#[rstest::rstest]
+#[case::typed(true)]
+#[case::untyped(false)]
 #[tokio::test]
-async fn plan_calls_stream_from_the_responses_endpoint_with_the_plan_bearer() {
+async fn plan_calls_stream_from_the_responses_endpoint_with_the_plan_bearer(
+	#[case] with_content_type: bool,
+) {
 	let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
 	let history = seen.clone();
 	let app = Router::new().route(
@@ -834,9 +851,13 @@ async fn plan_calls_stream_from_the_responses_endpoint_with_the_plan_bearer() {
 			async move {
 				let bearer = headers[header::AUTHORIZATION].to_str().unwrap().to_owned();
 				history.lock().unwrap().push((bearer, body));
-				stream_response(&[completed_event(json!([
+				let mut response = stream_response(&[completed_event(json!([
 					{"type":"message","content":[{"type":"output_text","text":"done"}]}
-				]))])
+				]))]);
+				if !with_content_type {
+					response.headers_mut().remove(header::CONTENT_TYPE);
+				}
+				response
 			}
 		}),
 	);
@@ -1427,7 +1448,12 @@ mod openrouter {
 			body["provider"],
 			json!({"zdr":true,"require_parameters":true,"only":["vendor/route"],"allow_fallbacks":true})
 		);
-		assert_eq!(body["instructions"], "Be precise.");
+		assert_eq!(body["instructions"], "");
+		assert_eq!(
+			body["input"][0],
+			json!({"role":"developer","content":[{"type":"input_text","text":"Be precise."}]}),
+		);
+		assert_eq!(body["input"][1]["role"], "user");
 		assert!(body.get("store").is_none());
 		assert!(body.get("previous_response_id").is_none());
 		// OpenRouter takes flat function tools and carries no namespace.
@@ -1613,7 +1639,12 @@ mod openrouter {
 				seen[0]["provider"],
 				json!({"zdr":true,"require_parameters":true,"only":["vendor/route"],"allow_fallbacks":false})
 			);
-			let instructions = seen[0]["instructions"].as_str().unwrap();
+			assert_eq!(seen[0]["instructions"], "");
+			let first_item = &seen[0]["input"][0];
+			assert_eq!(first_item["role"], "developer");
+			let content = &first_item["content"][0];
+			assert_eq!(content["type"], "input_text");
+			let instructions = content["text"].as_str().unwrap();
 			assert!(instructions.starts_with("aidash-cache-scope:v1:"));
 			assert!(instructions.ends_with(&format!("\n{}", request.instructions)));
 			assert_eq!(seen[0]["truncation"], "disabled");
