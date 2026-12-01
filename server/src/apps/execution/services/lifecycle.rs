@@ -49,7 +49,7 @@ impl ProcessHealth {
 		if self.lifecycle.coordinator.is_shutdown() {
 			return false;
 		}
-		// Probe connection capacity without taking the application visibility lock.
+		// Probe connection capacity outside any Visibility Epoch.
 		let available = tokio::time::timeout(
 			Duration::from_secs(2),
 			super::super::models::health::probe(&self.pool),

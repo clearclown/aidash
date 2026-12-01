@@ -8,9 +8,9 @@ pub async fn deliver_cancel(
 	id: Uuid,
 	target: &str,
 ) -> Result<()> {
-	let mut visibility = repository.begin_visibility().await?;
+	let visibility = repository.begin_visibility().await?;
 	let reserved = repository.reserve_retry(id).await?;
-	visibility.suspend().await?;
+	drop(visibility);
 	if reserved == 0 {
 		return Ok(());
 	}
@@ -63,16 +63,16 @@ pub async fn cancel_at(
 }
 
 pub async fn reconcile(repository: &dyn ForeignGenerationMaintenance) -> Result<()> {
-	let mut visibility = repository.begin_visibility().await?;
+	let visibility = repository.begin_visibility().await?;
 	let pending = repository.pending().await?;
-	visibility.suspend().await?;
+	drop(visibility);
 	for (id, binding) in pending {
 		let intent: Intent = serde_json::from_value(binding)?;
 		if let Err(error) = deliver_cancel(repository, id, &intent.target_node).await {
 			repository.warn_cancel(id, &error, true);
 		}
 	}
-	// Every network wait ends before acquiring the next local visibility lease.
+	// Start a new Visibility Epoch for the local job scan.
 	let _visibility = repository.begin_visibility().await?;
 	for job in repository.jobs().await? {
 		let status = if job.expires_at <= repository.now() {

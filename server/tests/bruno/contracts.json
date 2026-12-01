@@ -3595,6 +3595,13 @@
                 },
                 "type": "array"
               },
+              "activity_cursor": {
+                "type": ["string", "null"]
+              },
+              "activity_more": {
+                "default": false,
+                "type": "boolean"
+              },
               "checked_at": {
                 "format": "date-time",
                 "type": "string"
@@ -3636,6 +3643,8 @@
               "nodes",
               "edges",
               "activity",
+              "activity_cursor",
+              "activity_more",
               "unconfirmed",
               "next_cursor"
             ],
@@ -3791,6 +3800,13 @@
                 },
                 "type": "array"
               },
+              "activity_cursor": {
+                "type": ["string", "null"]
+              },
+              "activity_more": {
+                "default": false,
+                "type": "boolean"
+              },
               "checked_at": {
                 "format": "date-time",
                 "type": "string"
@@ -3832,6 +3848,8 @@
               "nodes",
               "edges",
               "activity",
+              "activity_cursor",
+              "activity_more",
               "unconfirmed",
               "next_cursor"
             ],
@@ -8304,6 +8322,9 @@
               "status": {
                 "type": "string"
               },
+              "stop_reason": {
+                "type": ["string", "null"]
+              },
               "termination_confirmed": {
                 "type": "boolean"
               },
@@ -8312,9 +8333,6 @@
               },
               "writer_frozen": {
                 "type": "boolean"
-              },
-              "stop_reason": {
-                "type": ["string", "null"]
               }
             },
             "required": [
@@ -8555,6 +8573,9 @@
               "status": {
                 "type": "string"
               },
+              "stop_reason": {
+                "type": ["string", "null"]
+              },
               "termination_confirmed": {
                 "type": "boolean"
               },
@@ -8563,9 +8584,6 @@
               },
               "writer_frozen": {
                 "type": "boolean"
-              },
-              "stop_reason": {
-                "type": ["string", "null"]
               }
             },
             "required": [
@@ -8752,6 +8770,9 @@
               "status": {
                 "type": "string"
               },
+              "stop_reason": {
+                "type": ["string", "null"]
+              },
               "termination_confirmed": {
                 "type": "boolean"
               },
@@ -8760,9 +8781,6 @@
               },
               "writer_frozen": {
                 "type": "boolean"
-              },
-              "stop_reason": {
-                "type": ["string", "null"]
               }
             },
             "required": [
@@ -12810,7 +12828,7 @@
     "method": "GET",
     "name": "thread-get",
     "path": "/api/threads/{id}",
-    "query_parameters": [],
+    "query_parameters": ["events_before"],
     "responses": {
       "200": {
         "definitions": {
@@ -13130,6 +13148,14 @@
                 },
                 "type": "array"
               },
+              "next_event_cursor": {
+                "description": "Exclusive sequence boundary for older events, when the page is partial.",
+                "type": ["string", "null"]
+              },
+              "partial": {
+                "default": false,
+                "type": "boolean"
+              },
               "tasks": {
                 "items": {
                   "$ref": "#/components/schemas/Task"
@@ -13153,6 +13179,8 @@
               "tasks",
               "artifacts",
               "events",
+              "next_event_cursor",
+              "partial",
               "messages",
               "unconfirmed"
             ],
@@ -24726,8 +24754,7 @@
                   "path_outside_root",
                   "skill_invalid",
                   "skill_limit",
-                  "tool_invalid",
-                  "tool_limit"
+                  "tool_invalid"
                 ],
                 "type": "string"
               },
@@ -24739,6 +24766,11 @@
               {
                 "description": "The Agent's allowlist names a tool the server did not list.",
                 "enum": ["tool_not_listed"],
+                "type": "string"
+              },
+              {
+                "description": "A historical finding from before tool count limits were removed.",
+                "enum": ["tool_limit"],
                 "type": "string"
               },
               {
@@ -24820,7 +24852,7 @@
       "200": {
         "definitions": {
           "AttachListing": {
-            "description": "The answer of an attach-time listing. When it is `unavailable`, Read-only cannot be declared\nfor the server; `reason` is a typed cause code, never a URL or a response body:\n`connection_required` or `connection_scope_insufficient` (no usable OAuth Connection),\n`secret_unavailable` (the person has no personal secret of the named secret's name; the\nshared Tenant Secret is never used here), `secret_rejected` (the server refused the person's\nsecret), or a transport cause such as `unreachable`, `initialize_failed`, `invalid_response`,\n`forbidden` or `timeout`.",
+            "description": "The answer of an attach-time listing. When it is `unavailable`, Read-only cannot be declared\nfor the server; `reason` names a typed cause and any limit it hit:\n`connection_required` or `connection_scope_insufficient` (no usable OAuth Connection),\n`secret_unavailable` (the person has no personal secret of the named secret's name; the\nshared Tenant Secret is never used here), `secret_rejected` (the server refused the person's\nsecret), or a transport cause such as `unreachable`, `initialize_failed`, `invalid_response`,\n`forbidden` or `timeout`.",
             "oneOf": [
               {
                 "properties": {
@@ -27360,40 +27392,6 @@
               }
             ]
           },
-          "TransactionParticipantStatus": {
-            "properties": {
-              "coordinator": {
-                "type": "string"
-              },
-              "digest": {
-                "type": "string"
-              },
-              "id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "manifest": {
-                "$ref": "#/components/schemas/TransactionShare",
-                "description": "The participant's own share (ADR 0146)."
-              },
-              "phase": {
-                "type": "string"
-              },
-              "updated_at": {
-                "format": "date-time",
-                "type": "string"
-              }
-            },
-            "required": [
-              "id",
-              "coordinator",
-              "digest",
-              "manifest",
-              "phase",
-              "updated_at"
-            ],
-            "type": "object"
-          },
           "TransactionPart": {
             "additionalProperties": false,
             "description": "One participant's mutations with the random value that seals them.",
@@ -27413,6 +27411,40 @@
               }
             },
             "required": ["node_id", "nonce", "mutations"],
+            "type": "object"
+          },
+          "TransactionParticipantStatus": {
+            "properties": {
+              "coordinator": {
+                "type": "string"
+              },
+              "digest": {
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "manifest": {
+                "$ref": "#/components/schemas/TransactionShare",
+                "description": "The participant's own share (ADR 0151)."
+              },
+              "phase": {
+                "type": "string"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "coordinator",
+              "digest",
+              "manifest",
+              "phase",
+              "updated_at"
+            ],
             "type": "object"
           },
           "TransactionSeal": {
@@ -30935,7 +30967,7 @@
     "method": "GET",
     "name": "state",
     "path": "/api/state",
-    "query_parameters": ["node"],
+    "query_parameters": ["events_before", "node"],
     "responses": {
       "200": {
         "definitions": {
@@ -32066,6 +32098,9 @@
               "conversations": {
                 "type": ["string", "null"]
               },
+              "events": {
+                "type": ["string", "null"]
+              },
               "human_requests": {
                 "type": ["string", "null"]
               },
@@ -32085,7 +32120,8 @@
               "runs",
               "artifacts",
               "human_requests",
-              "conversations"
+              "conversations",
+              "events"
             ],
             "type": "object"
           },
@@ -32729,6 +32765,9 @@
                 "description": "The current configured Offering: self-hosted, cloud or dedicated.",
                 "type": "string"
               },
+              "partial": {
+                "type": "boolean"
+              },
               "registry": {
                 "items": {
                   "$ref": "#/components/schemas/Entry"
@@ -32772,6 +32811,7 @@
               "human_requests",
               "conversations",
               "events",
+              "partial",
               "artifacts",
               "unconfirmed",
               "next_cursors"
@@ -36660,8 +36700,7 @@
                   "path_outside_root",
                   "skill_invalid",
                   "skill_limit",
-                  "tool_invalid",
-                  "tool_limit"
+                  "tool_invalid"
                 ],
                 "type": "string"
               },
@@ -36673,6 +36712,11 @@
               {
                 "description": "The Agent's allowlist names a tool the server did not list.",
                 "enum": ["tool_not_listed"],
+                "type": "string"
+              },
+              {
+                "description": "A historical finding from before tool count limits were removed.",
+                "enum": ["tool_limit"],
                 "type": "string"
               },
               {
@@ -37255,6 +37299,13 @@
                 },
                 "type": "array"
               },
+              "egress_waits": {
+                "description": "Host connections that waited for their Egress fair share.",
+                "items": {
+                  "$ref": "#/components/schemas/EgressWait"
+                },
+                "type": "array"
+              },
               "invocations": {
                 "items": {
                   "$ref": "#/components/schemas/Invocation"
@@ -37304,13 +37355,6 @@
                 "description": "Up to 100 Stints without calls and the owners of up to 100 Model Calls, in\nstart order. A Stint with calls can span call pages. When merging pages,\nmerge its `model_calls` by ID and retain calls from earlier pages.",
                 "items": {
                   "$ref": "#/components/schemas/Stint"
-                },
-                "type": "array"
-              },
-              "egress_waits": {
-                "description": "Host connections that waited for their Egress fair share.",
-                "items": {
-                  "$ref": "#/components/schemas/EgressWait"
                 },
                 "type": "array"
               }
@@ -38579,13 +38623,13 @@
               "service": {
                 "type": "string"
               },
-              "short_retries_exhausted": {
-                "description": "A semantic or service outage has entered its long retry cadence.",
-                "type": "boolean"
-              },
               "started_at": {
                 "format": "date-time",
                 "type": "string"
+              },
+              "short_retries_exhausted": {
+                "description": "A semantic or service outage has entered its long retry cadence.",
+                "type": "boolean"
               }
             },
             "required": ["service", "started_at"],
@@ -39472,13 +39516,20 @@
             "type": "object"
           },
           "EventPage": {
-            "description": "One read of the events, with the rows it could not confirm because a Node\ndid not answer (#770). The cursor to continue from is in a header.",
+            "description": "One read of the events, with the rows it could not confirm because a Node\ndid not answer (#770). The cursor also appears in the response header.",
             "properties": {
+              "cursor": {
+                "format": "int64",
+                "type": "integer"
+              },
               "events": {
                 "items": {
                   "$ref": "#/components/schemas/Event"
                 },
                 "type": "array"
+              },
+              "partial": {
+                "type": "boolean"
               },
               "unconfirmed": {
                 "items": {
@@ -39487,7 +39538,7 @@
                 "type": "array"
               }
             },
-            "required": ["events", "unconfirmed"],
+            "required": ["cursor", "partial", "events", "unconfirmed"],
             "type": "object"
           },
           "NodeName": {
@@ -44735,7 +44786,7 @@
                 "type": "array"
               },
               "next_cursor": {
-                "description": "Resume scanning Home Grants, even if this page found no Home asks.",
+                "description": "Resume scanning Receiver Asks or Home Grants, even when this page found no asks.",
                 "type": ["string", "null"]
               }
             },
@@ -49260,8 +49311,18 @@
                 "format": "int64",
                 "type": "integer"
               },
+              "background_maximum_seconds": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "ceiling_absolute_seconds": {
                 "format": "int64",
+                "type": "integer"
+              },
+              "ceiling_background_maximum_seconds": {
+                "format": "uint64",
+                "minimum": 0,
                 "type": "integer"
               },
               "ceiling_idle_seconds": {
@@ -49278,16 +49339,6 @@
               },
               "tenant": {
                 "type": "string"
-              },
-              "background_maximum_seconds": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "ceiling_background_maximum_seconds": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
               }
             },
             "required": [
@@ -49327,8 +49378,18 @@
                 "format": "int64",
                 "type": "integer"
               },
+              "background_maximum_seconds": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
               "ceiling_absolute_seconds": {
                 "format": "int64",
+                "type": "integer"
+              },
+              "ceiling_background_maximum_seconds": {
+                "format": "uint64",
+                "minimum": 0,
                 "type": "integer"
               },
               "ceiling_idle_seconds": {
@@ -49345,16 +49406,6 @@
               },
               "tenant": {
                 "type": "string"
-              },
-              "background_maximum_seconds": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "ceiling_background_maximum_seconds": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
               }
             },
             "required": [

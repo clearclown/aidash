@@ -14,10 +14,9 @@ Two ceilings must both exceed one:
 - **Process ceiling**: `AIDASH_TOOL_PARALLELISM`, 1–4, default 1. All workers in
   one server or worker process share it; each replica has its own. A batched
   call holds its share of the ceiling, and one database connection, until its
-  result is recorded. The runtime worker pool therefore adds one connection for
-  each call beyond the first, beside the connections every worker slot already
-  has. Startup rejects a ceiling that leaves no room in the database pool beside
-  the four worker slots.
+  result is recorded. Step Admission counts one connection for each call beyond
+  the first when it admits a step (ADR 0153), and startup rejects a ceiling at
+  which one step does not fit the database pool.
 
 ```json
 {

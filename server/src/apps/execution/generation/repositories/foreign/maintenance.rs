@@ -1,5 +1,5 @@
 //! Foreign lifecycle queries retain database-time retry CAS and original visibility boundaries.
-use crate::{federation::Federation, transactions::gate::ReadLease};
+use crate::{database::visibility::VisibilityEpoch, federation::Federation};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
 	Result,
@@ -20,13 +20,7 @@ use uuid::Uuid;
 pub(crate) struct NativeMaintenance {
 	pub federation: Federation,
 }
-struct Visibility(ReadLease);
-#[async_trait]
-impl ForeignGenerationVisibility for Visibility {
-	async fn suspend(&mut self) -> Result<()> {
-		self.0.suspend().await.map_err(Into::into)
-	}
-}
+impl ForeignGenerationVisibility for VisibilityEpoch {}
 /// Foreign generation maintenance reconciles intents and requests of every
 /// Tenant.
 fn reconcile() -> TenancyScope {
@@ -39,9 +33,9 @@ impl ForeignGenerationMaintenance for NativeMaintenance {
 		Utc::now()
 	}
 	async fn begin_visibility(&self) -> Result<Box<dyn ForeignGenerationVisibility>> {
-		Ok(Box::new(Visibility(
-			ReadLease::begin(&self.federation.store).await?,
-		)))
+		Ok(Box::new(
+			VisibilityEpoch::begin_for(&self.federation.store, "maintenance").await?,
+		))
 	}
 	async fn reserve_retry(&self, id: Uuid) -> Result<u64> {
 		let f = &self.federation;

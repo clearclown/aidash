@@ -81,6 +81,8 @@ pub struct Store {
 	pub capabilities: crate::capabilities::Runtime,
 	pub pool: Pool,
 	pub control_pool: Pool,
+	/// Shared maintenance capacity in a long-running server or worker process.
+	pub(crate) process_recovery_pool: Option<Pool>,
 	/// Restoration claims survive external retirement without consuming the
 	/// control connections retirement itself needs. Shared across Store clones.
 	pub restoration_pool: Pool,
@@ -132,6 +134,9 @@ pub struct Store {
 	pub(crate) tenancies: std::sync::Arc<tenancies::Tenancies>,
 	/// The process Tool Parallelism ceiling, shared by every clone of this Store.
 	pub tool_slots: aidash_application::ports::execution::ToolSlots,
+	/// Step Admission against this Store's Work pool (ADR 0153), shared by
+	/// every clone of this Store.
+	pub step_admission: std::sync::Arc<crate::database::admission::StepAdmission>,
 	/// This node's Cache Salt Keys (ADR 0016); `None` prevents Run admission.
 	pub cache_salt: Option<aidash_integrations::inference::CacheSaltKeys>,
 	/// Where Execution Pod time and storage samples go. The build installs it;
@@ -153,23 +158,22 @@ pub struct Store {
 		std::sync::Arc<crate::apps::federation::remote::services::wire::SilentNodes>,
 }
 
-/// Worker slots are capped at four. Each holds an outer authority transaction
-/// and at most one data connection for the step it is running, including a
-/// sequential tool call.
-const MAX_WORKER_SLOTS: usize = 4;
-/// Data connections of each runtime worker pool without Tool Batches.
-const WORKER_POOL_CONNECTIONS: usize = 2 * MAX_WORKER_SLOTS;
+/// Scratch Space uploads running at once, each on its own connection.
+const SCRATCH_UPLOADS: usize = 4;
+/// Data connections of the Work pool a derived runtime opens for its worker,
+/// before the extra connections of a Tool Batch. Step Admission decides how
+/// many steps share it (ADR 0153).
+const WORKER_POOL_CONNECTIONS: usize = 8;
 const MAX_TOOL_PARALLELISM: usize = 4;
 
-/// A slot running a Tool Batch serves one of its calls with its own step
-/// connection. Tool Slots admit at most `tool_parallelism` batched calls across
-/// the process, so the others need connections beside every other slot's step.
+/// A derived runtime's Work pool: room for several steps and for the batched
+/// calls of one Tool Batch.
 fn worker_pool_connections(tool_parallelism: usize) -> usize {
 	WORKER_POOL_CONNECTIONS + tool_parallelism.max(1) - 1
 }
 
 /// The process Tool Parallelism ceiling from `AIDASH_TOOL_PARALLELISM`; a pool
-/// of `pool_connections` must leave the same headroom beside the worker slots.
+/// of `pool_connections` must hold at least one step at that ceiling.
 pub(crate) fn tool_parallelism(value: Option<&str>, pool_connections: usize) -> Result<usize> {
 	let ceiling = match value {
 		Some(value) => value
@@ -179,9 +183,10 @@ pub(crate) fn tool_parallelism(value: Option<&str>, pool_connections: usize) -> 
 			.ok_or_else(|| Error::Invalid("invalid AIDASH_TOOL_PARALLELISM".into()))?,
 		None => 1,
 	};
-	if ceiling > 1 && ceiling + MAX_WORKER_SLOTS > pool_connections {
+	if ceiling > 1 && crate::database::admission::step_weight(ceiling) > pool_connections {
 		return Err(Error::Invalid(
-			"AIDASH_TOOL_PARALLELISM leaves no database pool headroom for worker slots".into(),
+			"AIDASH_TOOL_PARALLELISM needs more connections for one step than the database pool has"
+				.into(),
 		));
 	}
 	Ok(ceiling)
@@ -504,22 +509,7 @@ impl Store {
 		pool: sqlx::PgPool,
 		deployment: aidash_domain::nodes::DeploymentId,
 	) -> Result<Self> {
-		Self::from_pool_for_role(pool, deployment, false).await
-	}
-
-	/// Egress shares its pool across all adapters, including Tenant Secrets.
-	pub(crate) async fn from_pool_for_role(
-		pool: sqlx::PgPool,
-		deployment: aidash_domain::nodes::DeploymentId,
-		egress_only: bool,
-	) -> Result<Self> {
-		let tool_slots = aidash_application::ports::execution::ToolSlots::new(tool_parallelism(
-			std::env::var("AIDASH_TOOL_PARALLELISM").ok().as_deref(),
-			pool.options().get_max_connections() as usize,
-		)?);
-		let (control_pool, restoration_pool, scratch_upload_pool) = if egress_only {
-			(pool.clone(), pool.clone(), pool.clone())
-		} else {
+		let (control_pool, restoration_pool, scratch_upload_pool) = {
 			let control = pool
 				.options()
 				.clone()
@@ -534,8 +524,70 @@ impl Store {
 					.idle_timeout(std::time::Duration::from_secs(10))
 					.connect_lazy_with(pool.connect_options().as_ref().clone())
 			};
-			(control, lazy(4), lazy(MAX_WORKER_SLOTS as u32 + 1))
+			(control, lazy(4), lazy(SCRATCH_UPLOADS as u32 + 1))
 		};
+		Self::from_pools(
+			pool.into(),
+			control_pool.into(),
+			restoration_pool.into(),
+			scratch_upload_pool.into(),
+			None,
+			deployment,
+		)
+		.await
+	}
+
+	pub(crate) async fn from_process_pools(
+		pools: crate::database::runtime::ProcessPools,
+		deployment: aidash_domain::nodes::DeploymentId,
+	) -> Result<Self> {
+		Self::from_pools(
+			pools.work.clone(),
+			pools.control,
+			pools.work.clone(),
+			pools.work,
+			Some(pools.recovery),
+			deployment,
+		)
+		.await
+	}
+
+	pub(crate) async fn from_gateway_pool(
+		pool: Pool,
+		deployment: aidash_domain::nodes::DeploymentId,
+	) -> Result<Self> {
+		let mut store = Self::from_pools(
+			pool.clone(),
+			pool.clone(),
+			pool.clone(),
+			pool,
+			None,
+			deployment,
+		)
+		.await?;
+		// Standalone gateways share one pool across all handles, including
+		// derived runtimes. They do not run the execution worker.
+		store.process_recovery_pool = Some(store.pool.clone());
+		Ok(store)
+	}
+
+	async fn from_pools(
+		pool: Pool,
+		control_pool: Pool,
+		restoration_pool: Pool,
+		scratch_upload_pool: Pool,
+		process_recovery_pool: Option<Pool>,
+		deployment: aidash_domain::nodes::DeploymentId,
+	) -> Result<Self> {
+		let ceiling = tool_parallelism(
+			std::env::var("AIDASH_TOOL_PARALLELISM").ok().as_deref(),
+			pool.usage().max as usize,
+		)?;
+		let tool_slots = aidash_application::ports::execution::ToolSlots::new(ceiling);
+		let step_admission = std::sync::Arc::new(crate::database::admission::StepAdmission::new(
+			pool.usage().max as usize,
+			ceiling,
+		));
 		let memory_recovery = std::env::var_os("AIDASH_MEMORY_RECOVERY_DIR")
 			.map(|directory| {
 				crate::semantic::repositories::recovery::FileRecovery::from_env(
@@ -557,13 +609,12 @@ impl Store {
 		// an origin permitted later reaches both.
 		let keyless = aidash_application::provider_access::KeylessAccess::default();
 		Ok(Self {
-			pool: pool.into(),
-			control_pool: control_pool.into(),
-			restoration_pool: restoration_pool.into(),
-			scratch_upload_pool: scratch_upload_pool.into(),
-			scratch_upload_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
-				MAX_WORKER_SLOTS,
-			)),
+			pool,
+			control_pool,
+			process_recovery_pool,
+			restoration_pool,
+			scratch_upload_pool,
+			scratch_upload_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(SCRATCH_UPLOADS)),
 			deployment,
 			semantic_client: provider_clients.direct.clone(),
 			provider_clients,
@@ -583,6 +634,7 @@ impl Store {
 			recovery_cursors: Default::default(),
 			tenancies: Default::default(),
 			tool_slots,
+			step_admission,
 			cache_salt: None,
 			usage: std::sync::Arc::new(aidash_application::usage::NoUsage),
 			admission: std::sync::Arc::new(aidash_application::usage::AlwaysAdmit),
@@ -609,7 +661,10 @@ impl Store {
 		policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
 	) -> Self {
 		self.pool = self.pool.with_dashboard_policy(policy.clone());
-		self.control_pool = self.control_pool.with_dashboard_policy(policy);
+		self.control_pool = self.control_pool.with_dashboard_policy(policy.clone());
+		self.process_recovery_pool = self
+			.process_recovery_pool
+			.map(|pool| pool.with_dashboard_policy(policy));
 		self
 	}
 	/// Attach this node's Cache Salt Keys for salted Run creation and inference.
@@ -675,12 +730,19 @@ impl Store {
 		recovery: Option<std::sync::Arc<dyn aidash_application::ports::memory::MemoryRecovery>>,
 	) -> Self {
 		self.pool = self.pool.with_memory_recovery(recovery.clone());
-		self.control_pool = self.control_pool.with_memory_recovery(recovery);
+		self.control_pool = self.control_pool.with_memory_recovery(recovery.clone());
+		self.process_recovery_pool = self
+			.process_recovery_pool
+			.map(|pool| pool.with_memory_recovery(recovery));
 		self
 	}
 
-	/// Share the database and connection settings without sharing pool capacity.
+	/// Production runtimes share the fixed Work and Control pools. Embedded
+	/// fixtures can still open a separately closable handle to simulate restarts.
 	pub async fn isolated_pool(&self) -> Result<Self> {
+		if self.process_recovery_pool.is_some() {
+			return Ok(self.clone());
+		}
 		let mut store = self.worker_pool().await?;
 		store.control_pool = self
 			.control_pool
@@ -698,9 +760,11 @@ impl Store {
 		Ok(store)
 	}
 
-	/// Runtime workers reserve data capacity while sharing visibility leases.
-	/// Callers must not explicitly close the shared control pool.
+	/// Reuse the process Work and Control pools in a runtime worker.
 	pub async fn worker_pool(&self) -> Result<Self> {
+		if self.process_recovery_pool.is_some() {
+			return Ok(self.clone());
+		}
 		let pool = self
 			.pool
 			.options()
@@ -714,6 +778,7 @@ impl Store {
 				.with_memory_recovery(self.pool.memory_recovery())
 				.with_dashboard_policy(self.pool.dashboard_policy()),
 			control_pool: self.control_pool.clone(),
+			process_recovery_pool: None,
 			restoration_pool: self.restoration_pool.clone(),
 			scratch_upload_pool: self.scratch_upload_pool.clone(),
 			scratch_upload_slots: self.scratch_upload_slots.clone(),
@@ -736,6 +801,10 @@ impl Store {
 			recovery_cursors: self.recovery_cursors.clone(),
 			tenancies: self.tenancies.clone(),
 			tool_slots: self.tool_slots.clone(),
+			step_admission: std::sync::Arc::new(crate::database::admission::StepAdmission::new(
+				worker_pool_connections(self.tool_slots.ceiling()),
+				self.tool_slots.ceiling(),
+			)),
 			cache_salt: self.cache_salt.clone(),
 			usage: self.usage.clone(),
 			admission: self.admission.clone(),
@@ -755,10 +824,15 @@ impl Store {
 		})
 	}
 
-	/// Transaction recovery needs independent control capacity even while
-	/// ordinary work retains visibility leases. Other isolated workers share
-	/// the node's visibility pool instead of multiplying idle connections.
+	/// Use independent Recovery capacity for maintenance data operations.
+	/// Control operations and Visibility Epoch reads still use the process Control pool.
 	pub async fn recovery_pool(&self) -> Result<Self> {
+		if let Some(pool) = &self.process_recovery_pool {
+			return Ok(Self {
+				pool: pool.clone(),
+				..self.clone()
+			});
+		}
 		let pool = self
 			.pool
 			.options()
@@ -780,6 +854,7 @@ impl Store {
 			pool: Pool::from(pool)
 				.with_memory_recovery(self.pool.memory_recovery())
 				.with_dashboard_policy(self.pool.dashboard_policy()),
+			process_recovery_pool: None,
 			restoration_pool: self.restoration_pool.clone(),
 			scratch_upload_pool: self.scratch_upload_pool.clone(),
 			scratch_upload_slots: self.scratch_upload_slots.clone(),
@@ -805,6 +880,7 @@ impl Store {
 			recovery_cursors: self.recovery_cursors.clone(),
 			tenancies: self.tenancies.clone(),
 			tool_slots: self.tool_slots.clone(),
+			step_admission: self.step_admission.clone(),
 			cache_salt: self.cache_salt.clone(),
 			usage: self.usage.clone(),
 			admission: self.admission.clone(),
@@ -2632,6 +2708,8 @@ impl Store {
 					.await?;
 				}
 				Ok(ThreadSnapshot {
+					next_event_cursor: None,
+					partial: false,
 					thread: ThreadRecord::read(db, id).await?.into(),
 					tasks: TaskRecord::chronological(db, Some(id))
 						.await?
@@ -3493,10 +3571,17 @@ impl Store {
 		worker: Uuid,
 		seconds: i32,
 	) -> Result<bool> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let expired = RunRecord::expired_lease(tx.as_mut(), id, worker).await?;
-		let renewed = RunRecord::renew(tx.as_mut(), id, worker, seconds).await?;
-		tx.commit().await?;
+		// Housekeeping beside the step, which decides nothing from what it
+		// sees: a commit must not refuse it, or swallow the step's one Stale
+		// report (ADR 0153).
+		let (expired, renewed) = crate::database::visibility::exempt(async {
+			let mut tx = self.pool.begin(scope).await?.into_executor().await?;
+			let expired = RunRecord::expired_lease(tx.as_mut(), id, worker).await?;
+			let renewed = RunRecord::renew(tx.as_mut(), id, worker, seconds).await?;
+			tx.commit().await?;
+			Ok::<_, Error>((expired, renewed))
+		})
+		.await?;
 		if renewed && let Some(expired) = expired {
 			// Nobody took the Run while its lease had expired, so the worker
 			// keeps it and no Lease Recovery is charged (#786).
@@ -6015,7 +6100,7 @@ impl Store {
 		) {
 			return Err(Error::Invalid("unknown human request kind".into()));
 		}
-		nonempty(prompt, "human request prompt")?;
+		human_interaction::validate_prompt(prompt)?;
 		let h: Option<HumanRequest> = {
 			let query_bind_1 = Uuid::new_v4();
 			let query_bind_2 = run.thread_id;
@@ -6131,3 +6216,6 @@ mod store_tool_parallelism;
 #[cfg(test)]
 #[path = "../tests/declined_calls.rs"]
 mod declined_calls;
+
+#[cfg(test)]
+mod gateway_pool_tests;

@@ -571,6 +571,10 @@ _Avoid_: proxy connection, tunnel, HTTPS proxy
 The share of Host connections and External service requests that each Tenant with open connections gets while an Egress gateway runs short of open files or memory: an equal part of what is open. Otherwise nothing caps them. A new connection over its Tenant's share waits until a shortage of open files ends, and its wait is recorded; during a shortage of memory it is refused instead, because a waiting connection holds memory itself.
 _Avoid_: connection limit, tunnel limit, connection quota, rate limit
 
+**Database fair share**:
+The share of a server process's database connections for Tenant work that each Tenant holding some gets while most of them are in use: an equal part of them, and never less than one. Otherwise nothing caps a Tenant. Work over its Tenant's share waits its turn behind the other Tenants, so many Tenants are served in rotation, and after a short wait it is refused with a reason naming the share. Connections for state changes and for maintenance are not shared out by Tenant.
+_Avoid_: connection limit, DB quota, connection quota
+
 **Scratch Space egress allowance**:
 An optional cap, set in a Scratch Space's settings and absent by default, on the bytes its code may send, and on those it may receive, through the Egress gateway in one day, counted apart. It covers both its Host connections and its requests to External services; an External service may have a smaller share of its own. A slow store does not count as running out of it.
 _Avoid_: budget (an Operation's budget is another thing), quota
@@ -594,6 +598,10 @@ _Avoid_: retry (a step that returned an error), restart, reclaim
 **Isolated Step**:
 The step after a Lease Recovery, run with nothing else in flight in its process, so that a process death during it can be attributed to that Run alone.
 _Avoid_: quarantine, exclusive run
+
+**Step Admission** (#1166, ADR 0153):
+A worker waiting, before it claims a Run, until the database can give that step every connection it may hold at once. A step that cannot be admitted waits; it never starts and then fails for lack of a connection.
+_Avoid_: worker slots, throttling, concurrency limit
 
 **Crash Loop Failure**:
 The terminal failure of a Run whose step never got saved across a bounded number of consecutive Lease Recoveries. The Run is not handed out again, and its failure says the worker kept stopping on that step.
@@ -1163,7 +1171,11 @@ _Avoid_: digest, dashboard, status report (a message an Agent writes)
 A set of Thread, Task and Run changes on one or more Nodes that a coordinator Node commits on all of them or on none. The submitter's manifest names every change; only the coordinator holds it.
 _Avoid_: distributed transaction (fine in prose), saga, batch
 
-**Transaction Share** (#1107, ADR 0146):
+**Visibility Epoch** (#1166, ADR 0153):
+A number that moves forward each time an Atomic Transaction commits on a Node. A unit of work remembers the number it started at; if the number has moved when it next touches the database, it discards what it saw and starts again, so it never mixes what it saw before and after one Atomic Transaction.
+_Avoid_: read lease, visibility lock, gate lease
+
+**Transaction Share** (#1107, ADR 0151):
 What one participant of an Atomic Transaction holds: the transaction header, every participant's Seal and only its own changes. A participant never receives another participant's changes.
 _Avoid_: manifest (the coordinator's whole list), slice
 

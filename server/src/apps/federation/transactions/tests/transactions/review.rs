@@ -94,7 +94,7 @@ async fn authorization_submission_and_abort_work_with_one_control_connection(
 	drop(app);
 	old_pool.close().await;
 	let app = common::application(f.clone()).await;
-	// Each ordinary route holds its visibility lease in the only control slot.
+	// Each ordinary route starts its Visibility Epoch using the only Control slot.
 	for path in ["catalog", "revisions", "decisions"] {
 		// The catalog is the Subject's; revisions and decisions are read through
 		// a Tenant Administrator Mapping.

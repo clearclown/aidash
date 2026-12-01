@@ -1,9 +1,6 @@
 //! Request replay, Home journal approval expiration and answer validation without I/O.
 use crate::apps::execution::serializers::human_requests::HumanRequest;
-use crate::{
-	Error, Result,
-	domain::{Run, nonempty},
-};
+use crate::{Error, Result, domain::Run};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 
@@ -20,7 +17,7 @@ pub(crate) fn validate_request(kind: &str, prompt: &str, run: uuid::Uuid) -> Res
 	) {
 		return Err(Error::Invalid("unknown human request kind".into()));
 	}
-	nonempty(prompt, "human request prompt")?;
+	validate_prompt(prompt)?;
 	if kind == aidash_domain::browser::HANDOVER_REQUEST_KIND {
 		// A prompt names its own Run only, so no Agent can point a screen at another.
 		if handover_screen(prompt)?.run_id != run.to_string() {
@@ -28,6 +25,15 @@ pub(crate) fn validate_request(kind: &str, prompt: &str, run: uuid::Uuid) -> Res
 				"BROWSER_HANDOVER prompt names another Run".into(),
 			));
 		}
+	}
+	Ok(())
+}
+
+pub(crate) fn validate_prompt(prompt: &str) -> Result<()> {
+	if prompt.trim().is_empty() {
+		return Err(Error::Invalid(
+			"human request prompt must not be blank".into(),
+		));
 	}
 	Ok(())
 }

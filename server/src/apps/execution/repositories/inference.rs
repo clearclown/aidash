@@ -728,7 +728,9 @@ impl crate::store::Store {
 		run: Uuid,
 		token: Uuid,
 	) {
-		let result = async {
+		// Bookkeeping for a response already found stale: it runs before the
+		// step acknowledges the Stale, and must not be refused for it (ADR 0153).
+		let result = crate::database::visibility::exempt(async {
 			let mut tx = self.pool.begin(scope).await?;
 			fence(tx.as_mut(), run, token).await?;
 			let closed = close_pending(
@@ -741,7 +743,7 @@ impl crate::store::Store {
 			tx.commit().await?;
 			record_interruptions(&closed);
 			Ok::<_, Error>(())
-		}
+		})
 		.await;
 		if let Err(error) = result {
 			tracing::warn!(run_id = %run, %error, "stale inference attempt left for orphan closure");

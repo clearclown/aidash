@@ -5,6 +5,7 @@ use crate::apps::identity::serializers::peer::PeerMapping;
 use crate::{
 	Result as NativeResult,
 	authorization::{Authorization, access::Access, identity::SubjectIdentity},
+	database::visibility::VisibilityEpoch,
 	federation::Federation,
 };
 use aidash_application::tenancy::TenancyScope;
@@ -31,7 +32,7 @@ pub(crate) struct Repository<'a> {
 }
 pub(crate) struct WriteScope {
 	tx: crate::database::native::Transaction,
-	_visibility: Option<crate::transactions::gate::ReadLease>,
+	_visibility: Option<VisibilityEpoch>,
 	administrator: Option<Arc<TenantAdministrator>>,
 	actor: String,
 }
@@ -48,7 +49,7 @@ impl MappingRepository for Repository<'_> {
 	async fn begin_write(&self, scope: &TenancyScope, enabled: bool) -> Result<WriteScope> {
 		let result: NativeResult<WriteScope> = async {
 			let visibility = if enabled {
-				Some(crate::transactions::gate::ReadLease::begin(&self.runtime.store).await?)
+				Some(VisibilityEpoch::begin_for(&self.runtime.store, "peer_mapping").await?)
 			} else {
 				None
 			};

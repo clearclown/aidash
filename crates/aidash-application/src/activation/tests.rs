@@ -374,7 +374,6 @@ struct State {
 	publications: Mutex<Vec<Obligation>>,
 	events: Mutex<Vec<String>>,
 	visibility: AtomicUsize,
-	suspended: AtomicBool,
 	committed: AtomicBool,
 	newer: AtomicBool,
 	unblocked: AtomicBool,
@@ -422,7 +421,6 @@ fn repository(now: DateTime<Utc>) -> Repository {
 		publications: Mutex::new(vec![]),
 		events: Mutex::new(vec![]),
 		visibility: AtomicUsize::new(0),
-		suspended: AtomicBool::new(false),
 		committed: AtomicBool::new(false),
 		newer: AtomicBool::new(false),
 		unblocked: AtomicBool::new(true),
@@ -649,11 +647,6 @@ impl Drop for Visibility {
 }
 #[async_trait]
 impl VisibilityScope for Visibility {
-	async fn suspend(&mut self) -> Result<()> {
-		self.0.record("suspend");
-		self.0.suspended.store(true, Ordering::Release);
-		Ok(())
-	}
 	async fn advance(self: Box<Self>, _: Run, _: Uuid) -> Result<()> {
 		assert_eq!(self.0.visibility.load(Ordering::Acquire), 1);
 		assert!(self.0.committed.load(Ordering::Acquire));
@@ -663,6 +656,9 @@ impl VisibilityScope for Visibility {
 }
 #[async_trait]
 impl ActivationRepository for Repository {
+	fn publication_pool_size(&self) -> usize {
+		16
+	}
 	fn node_id(&self) -> &str {
 		"aidash://home"
 	}
@@ -693,6 +689,7 @@ impl ActivationRepository for Repository {
 		_: Uuid,
 		position: Option<StreamPosition>,
 	) -> Result<Vec<Obligation>> {
+		assert_eq!(self.0.visibility.load(Ordering::Acquire), 1);
 		self.0.record(format!(
 			"publish_batch:{}",
 			position.map_or(-1, |p| p.first_sequence as i64)
@@ -706,6 +703,7 @@ impl ActivationRepository for Repository {
 		sequence: u64,
 		stream: Option<DateTime<Utc>>,
 	) -> Result<()> {
+		assert_eq!(self.0.visibility.load(Ordering::Acquire), 0);
 		assert_eq!(sequence, 100 + row.publication_epoch as u64);
 		assert_eq!(stream, Some(stream_created()));
 		self.0
@@ -1106,8 +1104,7 @@ impl ActivationTransport for Transport {
 		true
 	}
 	async fn publish(&self, _: &Envelope, epoch: i64) -> Result<Publish> {
-		assert!(self.state.suspended.load(Ordering::Acquire));
-		assert_eq!(self.state.visibility.load(Ordering::Acquire), 1);
+		assert_eq!(self.state.visibility.load(Ordering::Acquire), 0);
 		let active = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
 		self.peak.fetch_max(active, Ordering::AcqRel);
 		let _send = SendGuard(&self.in_flight);

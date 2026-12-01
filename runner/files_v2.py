@@ -11,6 +11,9 @@ import tempfile
 import uuid
 from pathlib import Path
 
+# Leave 2 MiB of the server's 32 MiB Runner response bound for the envelope.
+MANIFEST_RESPONSE_BYTES = 30 * 1024 * 1024
+
 
 class InvalidPath(ValueError):
     pass
@@ -295,17 +298,24 @@ class FileService:
                         if (expression.search(line) if expression else pattern in line):
                             if len(matches) == limit:
                                 return {'matches': matches, 'truncated': True}
-                            matches.append({'path': path, 'line': index, 'text': line[:2000]})
+                            # Keep long source lines from consuming the search response budget.
+                            snippet = line[:2000]
+                            match = {'path': path, 'line': index, 'text': snippet}
+                            if len(snippet) < len(line):
+                                match['truncated'] = True
+                            matches.append(match)
             except (UnicodeDecodeError, FileNotFoundError, InvalidPath):
                 continue
         return {'matches': matches, 'truncated': truncated}
 
     def manifest(self, request):
         root = request.get('root') or '.'
-        limit = request['max_files']
-        if type(limit) is not int or limit < 1:
-            raise ValueError('invalid max_files')
-        limit = min(limit, 10000)
+        limit = request.get('max_files')
+        if limit is not None:
+            if type(limit) is not int or limit < 1:
+                raise ValueError('invalid max_files')
+            # Bound path-search inventory work to at most 10,000 files per request.
+            limit = min(limit, 10000)
         include, exclude = request['include'], request['exclude']
         ignore_files = request['ignore_files']
         if (not isinstance(include, list) or not isinstance(exclude, list) or not isinstance(ignore_files, list)
@@ -367,8 +377,15 @@ class FileService:
                     return True
             return False
         entries, skipped = [], []
+        # The server reads at most 32 MiB of Runner response. Stop listing at
+        # MANIFEST_RESPONSE_BYTES and report truncation instead, so an
+        # oversized list ends as save_manifest_incomplete, not a transport error.
+        budget = MANIFEST_RESPONSE_BYTES
         for path, fd, name, info in self._walk(root):
             if stat.S_ISLNK(info.st_mode):
+                budget -= len(json.dumps(path)) + 2
+                if budget < 0:
+                    return {'files': entries, 'skipped_symlinks': sorted(skipped), 'truncated': True}
                 skipped.append(path)
                 continue
             if not stat.S_ISREG(info.st_mode):
@@ -391,7 +408,11 @@ class FileService:
                         digest.update(data)
             except (FileNotFoundError, InvalidPath):
                 continue
-            entries.append({'path': path, 'size': size, 'sha256': digest.hexdigest()})
+            entry = {'path': path, 'size': size, 'sha256': digest.hexdigest()}
+            budget -= len(json.dumps(entry)) + 2
+            if budget < 0:
+                return {'files': entries, 'skipped_symlinks': sorted(skipped), 'truncated': True}
+            entries.append(entry)
         return {'files': entries, 'skipped_symlinks': sorted(skipped), 'truncated': False}
 
     def patch(self, request):

@@ -3,6 +3,7 @@ use crate::apps::identity::repositories::execution::Grant;
 use crate::{
 	Error, Result,
 	apps::execution::serializers::runs::RunDetails,
+	database::visibility::VisibilityEpoch,
 	domain::*,
 	federation::{Delegation, Discovery, Federation, Home},
 	provider::ToolCall,
@@ -1338,7 +1339,7 @@ impl WorkerAuthority {
 			if !was_active {
 				crate::database::authority_change::enter(&store.pool, &outer.identity.tenant).await;
 			}
-			let mut visibility = crate::transactions::gate::ReadLease::begin(store).await?;
+			let visibility = VisibilityEpoch::begin_for(store, "tool").await?;
 			if !was_active {
 				self.refresh_pod_file_authority(&mut outer, store, run)
 					.await?;
@@ -1401,7 +1402,7 @@ impl WorkerAuthority {
 				AttachmentCopy::Pod(plan) => plan,
 			};
 			let metadata = run.metadata();
-			visibility.suspend().await?;
+			drop(visibility);
 			let (value, _visibility) = self
 				.without_pod_file_authority(&mut outer, store, run, plan.execute(&metadata, &bytes))
 				.await?;
@@ -1568,14 +1569,14 @@ impl WorkerAuthority {
 		store: &Store,
 		run: &Run,
 		wait: impl std::future::Future<Output = aidash_application::Result<T>>,
-	) -> Result<(T, crate::transactions::gate::ReadLease)> {
+	) -> Result<(T, VisibilityEpoch)> {
 		let identity = outer.identity.clone();
 		let subjects = outer.subjects.clone();
 		let policy_revision = outer.snapshot.revision;
 		outer.suspend().await?;
 		let result = wait.await;
 		// Settlement rechecks already-admitted work (ADR 0121).
-		let visibility = crate::transactions::gate::ReadLease::begin(store)
+		let visibility = VisibilityEpoch::begin_for(store, "tool")
 			.await
 			.map_err(after_effect)?;
 		self.refresh_pod_file_authority(outer, store, run)
@@ -1607,14 +1608,14 @@ impl WorkerAuthority {
 		};
 		use crate::capabilities::service::Invocation;
 		let mut outer = self.access.write().await;
-		// The harness suspends its lease and visibility gate before these calls.
-		// Calls from an already active boundary get their outer lease back below.
+		// The harness can carry an active authority lease into preparation.
+		// Settlement restores authority after the Runner call.
 		let was_active = outer.tx.is_active();
 		let result = async {
 			if !was_active {
 				crate::database::authority_change::enter(&store.pool, &outer.identity.tenant).await;
 			}
-			let mut visibility = crate::transactions::gate::ReadLease::begin(store).await?;
+			let visibility = VisibilityEpoch::begin_for(store, "tool").await?;
 			if !was_active {
 				self.refresh_pod_file_authority(&mut outer, store, run)
 					.await?;
@@ -1628,7 +1629,7 @@ impl WorkerAuthority {
 			let metadata = run.metadata();
 			let tenant = outer.identity.tenant.clone();
 			let mut stage = ScratchStaging::new(store, &tenant);
-			visibility.suspend().await?;
+			drop(visibility);
 			let (completed, _visibility) = self
 				.without_pod_file_authority(
 					&mut outer,

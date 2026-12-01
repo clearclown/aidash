@@ -8,7 +8,7 @@ use crate::{
 };
 use aidash_domain::federation::{PeerError, route::Sender};
 use aidash_domain::nodes::{NodeAddress, NodeName};
-use futures_util::{StreamExt, stream};
+use futures_util::{Stream, StreamExt, stream};
 use serde_json::json;
 use std::collections::BTreeSet;
 
@@ -100,7 +100,7 @@ pub(crate) async fn discover_from(
 		}
 	}
 	let body = json!({"search":query});
-	let mut responses = stream::iter(targets.into_iter().map(|target| {
+	let responses = peer_responses(targets, |target| {
 		let body = &body;
 		let sender = &sender;
 		async move {
@@ -115,8 +115,8 @@ pub(crate) async fn discover_from(
 				.await;
 			(target, response)
 		}
-	}))
-	.buffer_unordered(8);
+	});
+	tokio::pin!(responses);
 	while let Some((node, response)) = responses.next().await {
 		let entries = match response {
 			Ok(entries) => entries,
@@ -184,3 +184,15 @@ pub(crate) async fn discover_from(
 pub(crate) fn discoverable(entity: &Entry) -> bool {
 	entity.id != aidash_application::registry::system::configurator::ID
 }
+
+fn peer_responses<T, F: Future<Output = T>>(
+	targets: Vec<String>,
+	request: impl FnMut(String) -> F,
+) -> impl Stream<Item = T> {
+	// Bound concurrent remote Node requests to one page of 25 Nodes.
+	stream::iter(targets).map(request).buffer_unordered(25)
+}
+
+#[cfg(test)]
+#[path = "discovery/tests.rs"]
+mod tests;

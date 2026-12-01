@@ -278,7 +278,7 @@ function RequestFiles({
   const preview = useFilePreview();
   const query = useQuery({
     queryKey: ["thread", thread],
-    queryFn: ({ signal }) => threadGet(thread, { signal }),
+    queryFn: ({ signal }) => threadGet(thread, undefined, { signal }),
     retry: false,
   });
   const working = useQuery({
