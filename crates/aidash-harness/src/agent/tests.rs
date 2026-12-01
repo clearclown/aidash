@@ -391,6 +391,10 @@ impl Backend {
 			config["estimate_diagnostics"] = diagnostics.clone();
 		}
 		if self.0.explicit_cache_model {
+			// Only an OpenRouter route reached with a Provider Credential takes
+			// breakpoints; `openrouter` without a grant reads as a Keyless
+			// endpoint and drops `cache_mode` (#1169).
+			config["provider_credential"] = json!("openrouter");
 			config["model_id"] = json!("anthropic/fixture");
 			config["cache_mode"] = json!("explicit");
 		}

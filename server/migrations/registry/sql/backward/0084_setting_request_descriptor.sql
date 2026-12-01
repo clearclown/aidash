@@ -3,7 +3,7 @@ DO $$
 BEGIN
  IF EXISTS (SELECT 1 FROM registry WHERE kind = 'tool'
   AND metadata #>> '{config,operation}' = 'setting_request') THEN
-  RAISE EXCEPTION 'registry 0083 cannot reverse while setting_request descriptors exist'
+  RAISE EXCEPTION 'registry 0084_setting_request_descriptor cannot reverse while setting_request descriptors exist'
    USING ERRCODE = '55000';
  END IF;
 END $$;

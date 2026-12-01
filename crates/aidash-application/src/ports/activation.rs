@@ -134,8 +134,22 @@ pub trait ActivationRepository: Send + Sync {
 	async fn recover(&self) -> Result<Option<(Run, Uuid)>>;
 	/// One batch, protected by the ordinary-state visibility barrier.
 	async fn reconcile(&self) -> Result<u64>;
-	async fn publish_batch(&self, token: Uuid) -> Result<Vec<Obligation>>;
-	async fn published(&self, row: &Obligation, token: Uuid) -> Result<()>;
+	/// Settles due rows that a claim would settle without work, then reserves due
+	/// rows that have no live message: never published in their current epoch, or,
+	/// when `position` is known, whose message the stream no longer holds (#1203).
+	async fn publish_batch(
+		&self,
+		token: Uuid,
+		position: Option<StreamPosition>,
+	) -> Result<Vec<Obligation>>;
+	/// Records where the row's live message sits; `stream` is the stream's creation time.
+	async fn published(
+		&self,
+		row: &Obligation,
+		token: Uuid,
+		sequence: u64,
+		stream: Option<DateTime<Utc>>,
+	) -> Result<()>;
 	async fn quarantine(
 		&self,
 		payload: &[u8],
@@ -154,11 +168,43 @@ pub trait ActivationDelivery: Send + Sync {
 	async fn discard(&self) -> Result<()>;
 }
 
+/// Identifies which messages the activation stream still holds. A message whose
+/// sequence is below `first_sequence`, or that went to a stream created at another
+/// time, is gone: consumed, expired, purged or lost with the stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamPosition {
+	pub created: DateTime<Utc>,
+	pub first_sequence: u64,
+}
+
+/// One read of the activation stream for the publisher and operator gauges.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamStatus {
+	pub position: StreamPosition,
+	pub messages: u64,
+	pub bytes: u64,
+	/// Publication time of the oldest held message, if any.
+	pub oldest: Option<DateTime<Utc>>,
+	/// Messages the worker consumer has not yet been delivered. Only processes
+	/// that consume can read it.
+	pub consumer_pending: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Publish {
+	/// The broker stored the message (or had already stored it under the same id).
+	Stored { sequence: u64 },
+	/// The broker refused it for lack of storage.
+	Backpressured,
+}
+
 #[async_trait]
 pub trait ActivationTransport: Send + Sync {
 	fn disconnected(&self) -> bool;
 	fn connected(&self) -> bool;
-	async fn publish(&self, envelope: &Envelope, epoch: i64) -> Result<bool>;
+	async fn publish(&self, envelope: &Envelope, epoch: i64) -> Result<Publish>;
+	/// Reads the stream once; a slow or failed read is an error the caller may skip.
+	async fn status(&self) -> Result<StreamStatus>;
 	/// Fetch exactly one reference in a finite batch, with no speculative prefetch.
 	async fn fetch(&self) -> Result<Option<Box<dyn ActivationDelivery>>>;
 }

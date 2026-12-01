@@ -13,7 +13,7 @@ type Calls = Arc<Mutex<Vec<&'static str>>>;
 fn spec() -> IndexingSpec {
 	IndexingSpec {
 		embedding: EmbeddingConfig {
-			provider: "openai".into(),
+			provider: "openai_compatible".into(),
 			endpoint: "https://provider.invalid".into(),
 			provider_credential: None,
 			model: "fixture".into(),

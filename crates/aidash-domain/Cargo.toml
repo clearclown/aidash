@@ -42,5 +42,6 @@ ruzstd = { version = "0.9", optional = true }
 token-encodings = ["dep:tokenizers", "dep:ruzstd"]
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 toml = "1.1"
 rstest.workspace = true

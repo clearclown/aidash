@@ -57,7 +57,8 @@ export function modelDefinitionConfig(
 ) {
   return {
     ...model,
-    provider: source === "keyless" ? "openrouter" : source,
+    // A Keyless endpoint gets only Chat Completions fields.
+    provider: source === "keyless" ? "openai_compatible" : source,
     ...(source === "chatgpt"
       ? { plan_connection: "chatgpt", streaming: true }
       : {}),

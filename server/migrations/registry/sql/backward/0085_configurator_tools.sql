@@ -2,7 +2,7 @@
 DO $$
 BEGIN
  IF EXISTS(SELECT 1 FROM registry WHERE kind = 'tool' AND metadata #>> '{config,provider}' = 'core.configurator@1') THEN
-  RAISE EXCEPTION 'registry 0084_configurator_tools cannot be reversed: definitions declare Configurator tools'
+  RAISE EXCEPTION 'registry 0085_configurator_tools cannot be reversed: definitions declare Configurator tools'
    USING ERRCODE = '55000';
  END IF;
 END $$;

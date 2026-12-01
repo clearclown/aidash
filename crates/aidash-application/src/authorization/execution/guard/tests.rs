@@ -241,7 +241,7 @@ fn with_reference_embedding(scope: &mut Scope, available: bool) {
 		.iter()
 		.map(|d| d.definition.clone())
 		.collect::<Vec<_>>();
-	definitions.push(crate::test_support::entry("reference-embedding", "embedding", json!({"provider":"openai","endpoint":"https://example.com","model":"fixture","model_version":"1","dimensions":2,"inputs":["text","image"]})));
+	definitions.push(crate::test_support::entry("reference-embedding", "embedding", json!({"provider":"openai_compatible","endpoint":"https://example.com","model":"fixture","model_version":"1","dimensions":2,"inputs":["text","image"]})));
 	scope.snapshot = crate::test_support::resolve("aidash://local", &agent, false, definitions);
 	scope.reference_available = available;
 }
@@ -456,7 +456,7 @@ async fn a_delegated_agents_model_is_checked_against_that_agent(
 		crate::test_support::entry(
 			id,
 			"model",
-			json!({"provider":"openrouter","model_id":"fixture","endpoint":"https://fixture.invalid","context_window":200000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}),
+			json!({"provider":"openai_compatible","model_id":"fixture","endpoint":"https://fixture.invalid","context_window":200000,"max_output_tokens":1024,"modalities":["text"],"cost":{}}),
 		)
 	};
 	let mut producer = crate::test_support::agent("producer");

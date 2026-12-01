@@ -112,7 +112,7 @@ fn index_change(
 		expected_revision,
 		acknowledge_memory_embeddings,
 		spec: aidash_server::semantic::IndexSpec {
-			embedding: serde_json::from_value(json!({"provider":"openai","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3})).unwrap(),
+			embedding: serde_json::from_value(json!({"provider":"openai_compatible","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3})).unwrap(),
 			vector: aidash_domain::semantic::VectorConfig {
 				provider: "postgres".into(),
 				endpoint: "local".into(),
