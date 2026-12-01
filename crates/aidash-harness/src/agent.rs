@@ -8,6 +8,7 @@ use aidash_application::{
 	},
 	execution::*,
 	ports::execution::*,
+	tools::check_call_arguments,
 };
 use aidash_domain::{
 	approval_rules::ApprovalMode,
@@ -355,8 +356,20 @@ impl<'a> Executor<'a> {
 				denied[index - cursor] = Some(declined.kind.declined_sentence());
 				continue;
 			}
-			let Some(guard) = guard else { continue };
 			let call = &calls[index];
+			// A call with wrong arguments leaves a fresh batch and is rejected on the sequential
+			// path, as an authority denial does (#1165).
+			if let Err(Error::Invalid(message)) =
+				check_call_arguments(&tool(call)?.specification().parameters, &call.arguments)
+			{
+				if !resumed {
+					end = index;
+					break;
+				}
+				denied[index - cursor] = Some(message);
+				continue;
+			}
+			let Some(guard) = guard else { continue };
 			let contract = tool(call)?.contract();
 			let outcome = refusal_note::scoped(guard.tool(call, &contract)).await;
 			let tool = DeliveredTool {
@@ -3203,6 +3216,11 @@ connection: None,
 						};
 						return self.tool_error(run, token, &call, cursor, message).await;
 					}
+				}
+				// Arguments that do not match the schema the model was shown make a Rejected Call
+				// before any check reads them (#1165).
+				if let Err(Error::Invalid(message)) = check_call_arguments(&tool.specification().parameters, &call.arguments) {
+					return self.tool_error(run, token, &call, cursor, message).await;
 				}
 				let contract = tool.contract();
 				if !pending_selected_media(run.state.tool()?).is_empty() && !contract.behavior.permits(ToolUseMode::MediaPending) {

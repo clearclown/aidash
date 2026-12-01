@@ -1,5 +1,12 @@
 # Aidash native migration history
 
+`knowledge/0060_engine_job_error_detail` (after `knowledge/0059_threads_state`)
+adds two columns to `memory_engine_jobs` (#1163): the nullable `text`
+`last_error_detail`, the error text that ended the last attempt (at most 512
+bytes, beside the fixed `last_error` code), and `dropped_facts` (`integer NOT
+NULL DEFAULT 0`), the extracted facts a completed job dropped because they could
+not be admitted. It uses only Reinhardt operations.
+
 `federation/0031_transaction_parts` (after `federation/0030_threads`) adds the
 `text NOT NULL` column `seed` to `atomic_coordinators`: the coordinator's
 per-transaction secret that seals every participant's part (ADR 0146, #1107).
@@ -88,8 +95,8 @@ instances before applying it so their reservations settle under the old schema.
 Reversal recreates the empty receipt table and restores its database-only
 constraints, index, and forced Tenant policy. Reinhardt cannot express the
 row-level policy, so the migration uses SQL assets.
-Execution migrations 0167 and 0168 admit Setting Requests and track their enum state.
-`execution/0169_artifact_file_retention` lets a file-reference Artifact hold its
+Execution migrations 0169 and 0170 admit Setting Requests and track their enum state.
+`execution/0171_artifact_file_retention` lets a file-reference Artifact hold its
 exact File version. Its deletion trigger uses a SQL asset because Reinhardt
 cannot express triggers. Rollback requires releasing all Artifact holds first.
 
@@ -1059,6 +1066,8 @@ Federation retains its pre-existing separate `0007_model_state` leaf alongside
 
 `registry/0082_thread_source_scope` lets the native memory Source validator (`aidash_native_context_before_sources`, behind `aidash_native_context_is_valid`) accept the scope `thread`, which Sources name since #1008, beside `participant` and `workspace` (stored versions, which Rust reads as the Thread). Nothing enforces that validator on stored rows: `registry_context_config` skips native configurations (no `schema_version`) since `registry/0015_binding_memory_merge`, and its only other caller, the `packages` check, went with that table in `registry/0026_remove_legacy_installations`. The migration only keeps the function consistent with what the code writes. The function body has no typed Reinhardt operation, so it is a reversible SQL asset copied from `registry/0067_optional_memory_roles` with the extra value; the reverse restores the 0067 body.
 
+`registry/0083_keyless_openai_compatible` and `knowledge/0061_keyless_openai_compatible` (after `knowledge/0060_engine_job_error_detail`) move Keyless definitions to `provider: "openai_compatible"` (#1169), so a Keyless endpoint receives only OpenAI-compatible fields. Each first extends the provider allowlist of the current CHECK read from the catalog (`registry_model_config` and `registry_embedding_config`; `semantic_indexes_revision`), which Reinhardt cannot express, so that DDL is SQL that raises when its anchor is missing. Each then rewrites stored rows without a grant with Reinhardt Query output checked by `migrationseeds` (`registry::services::keyless_provider_backfill`, `knowledge::services::keyless_embedding_backfill`): models on `openrouter` without `provider_credential` and `plan_connection`, and embeddings on `openrouter` or `openai` without `provider_credential`, in `registry`, `registry_requests` and the embedding of `semantic_indexes` specs. A Keyless model also loses its `provider_route` and an explicit `cache_mode`, which only an OpenRouter route can use. The `registry` rewrite runs in Deployment Scope with the Marketplace fence disabled, as in `registry/0054`; published Marketplace versions keep their original content, so an affected one needs republication. The reverse restores `openrouter` on models and `openai` on embeddings before narrowing the checks; it cannot restore the removed keys or which embeddings said `openrouter`.
+
 `execution/0150_task_executions` retires the Run's table name (#1009, ADR 0141): `runs` becomes `task_executions`, the Task's execution record, with the same rows, policies and triggers. It depends on the migration of every app whose history names `runs` (`identity/0111_thread_member_policy`, `knowledge/0058_threads`, `federation/0030_threads` and `registry/0081_thread_tools`; the knowledge leaf `0059_threads_state` is state-only and names no table), so reversing one of them reverses this one first: their reverse guards and function bodies read `runs` by name. The `runs_*` keys, checks and indexes, and `activation_dependency_runs` and `dashboard_status_waiting_runs`, take `task_executions` names; renaming them, and re-creating the seven function bodies that name the table (`aidash_activation_trigger`, `aidash_request_activation`, `aidash_thread_task_activation`, `gate_legacy_run_message`, `gate_legacy_run_output`, `legacy_run_input_bridge` and federation's `gate_remote_task_terminal`), are SQL, which Reinhardt cannot express. The ORM names an enum-domain check after its table, so the physical `control_source` check is dropped and added as `task_executions_control_source_model_enum_check` with typed operations, and `execution/0151_task_executions_state` does the same in ORM state for the `phase` and `control` checks, which exist physically as `task_executions_phase_check` and `task_executions_control_check`. Stored event kinds `run.*` become `execution.*` in Deployment Scope; the update is Reinhardt Query output from `execution::services::execution_event_backfill`, checked by `migrationseeds`, and its reverse turns every `execution.*` kind back into `run.*`. Kept on purpose: the `run_id` columns of other tables, their foreign-key names, the `run_*` table names, the trigger names (`gate_legacy_run_worker`, `aidash_run_control_provenance`, `aidash_stint_transition`), the policy actions `run.read`, `run.message`, `run.control`, `run.decline_call` and `run.finish`, and the resource kind `run` are internal names, like the Rust types (`Run`, `RunRecord`, ...). Only `events` rows are rewritten: digested records such as Context Journal entries keep whatever they quoted.
 
 `execution/0153_area_queue_sleep` (after `execution/0152_stint_leases`) lets an execution hold its Working Area's queue only while it is awake (#1008, ADR 0140 amendment of 2026-11-20). `core_runs.asleep` (typed `AddColumn`, default `false`) marks an execution that sleeps in a wait that ends its Stint (every wait but failure delivery, the rule `aidash_stint_transition` follows) or is paused, once no worker holds it: the executions queued behind it run meanwhile, and the lease puts it back at the tail of the queue when it wakes. Existing executions are marked in Deployment Scope by Reinhardt Query output from `execution::services::area_queue_sleep_backfill`, checked by `migrationseeds`. The backfill and trigger both use `aidash_area_queue_should_sleep` to decide which execution states yield the queue. The eligibility function, the trigger `aidash_area_queue_sleep` on `task_executions` that sets the mark, the function `aidash_area_queue_release` that notifies the executions no awake one precedes any longer, and the re-created `aidash_activation_trigger` that calls it when an execution ends are the documented raw-SQL exception: Reinhardt has no operation for a function body or a trigger. Reversal restores 0150's activation trigger and drops the mark, so every execution queues behind the first of its Area that has not ended, as before.
@@ -1161,15 +1170,21 @@ physical `scope` default is retained for existing write paths.
 
 `workspaces/0067_task_duty_start` adds the optional `tasks.started_by_duty` field (#990). It records the Duty that started the Task automatically and remains available after the Duty is deleted. The Query-backed migration assets recover provenance from existing automatic ticks and script Tasks and copy it into their stored Task events. Reversal removes the event field and drops the column.
 
-`registry/0083_setting_request_descriptor` admits the Tenant Configurator's `core.human@1` Setting Request descriptor under the Human Request descriptor rules. Its reversible SQL updates the PostgreSQL validation function, whose body has no typed Reinhardt operation.
+`execution/0168_activation_stream_model_state` follows the activation stream
+position migration (#1203). It removes `activation_published` only from the
+logical ORM state; PostgreSQL retains the composite partial index for pending,
+published activations. The ORM does not declare this physical lookup index, so
+`makemigrations --check --dry-run` must not propose dropping it.
 
-`registry/0084_configurator_tools` admits the `core.configurator@1` provider for the Tenant Configurator. Its PostgreSQL descriptor validation function requires raw DDL. Rollback refuses while a definition uses the provider.
+`registry/0084_setting_request_descriptor` admits the Tenant Configurator's `core.human@1` Setting Request descriptor under the Human Request descriptor rules. Its reversible SQL updates the PostgreSQL validation function, whose body has no typed Reinhardt operation.
 
-Issue #1154 adds three migrations. `registry/0083_optional_agent_model` lets an Agent defer its model choice to Task start and omits the corresponding foreign key row. `workspaces/0068_task_models` records the selected model version and reasoning effort as nullable JSONB on Tasks and Duties. `identity/0116_model_approval_scope` materializes each model approval on every live Node in its Tenant and records each revision in the approval history. When old Node decisions differ, enabled consent takes precedence and the source Node name breaks ties. Agent subjects in a restriction are translated to the target Node. Reversal retains the recorded consent history.
+`registry/0085_configurator_tools` admits the `core.configurator@1` provider for the Tenant Configurator. Its PostgreSQL descriptor validation function requires raw DDL. Rollback refuses while a definition uses the provider.
 
-`registry/0085_configurator_review_tool` extends the descriptor validator with the Configurator’s closure approval operation.
+Issue #1154 adds three migrations. `registry/0084_optional_agent_model` lets an Agent defer its model choice to Task start and omits the corresponding foreign key row. `workspaces/0068_task_models` records the selected model version and reasoning effort as nullable JSONB on Tasks and Duties. `identity/0116_model_approval_scope` materializes each model approval on every live Node in its Tenant and records each revision in the approval history. When old Node decisions differ, enabled consent takes precedence and the source Node name breaks ties. Agent subjects in a restriction are translated to the target Node. Reversal retains the recorded consent history.
 
-`registry/0086_configurator_scratch_tool` admits the Configurator's Scratch Space settings operation. Reversal requires removing definitions that use it.
+`registry/0086_configurator_review_tool` extends the descriptor validator with the Configurator’s closure approval operation.
+
+`registry/0087_configurator_scratch_tool` admits the Configurator's Scratch Space settings operation. Reversal requires removing definitions that use it.
 
 Issue #1155 adds `identity/0117_oauth_client_provider` for the optional registered provider endpoints, resource and scopes on an OAuth Client. Existing clients continue to use discovery.
 

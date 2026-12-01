@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Static checks that need no build and no database (#1200).
+
+Each check turns a correction agents kept needing into a rule CI enforces.
+The first CI job (`scope`) runs `all` before any heavy job starts, so a
+failure here stops the run within seconds.
+
+Usage: python3 scripts/static_checks.py [all|migrations|boundaries|mod-rs|clippy-alignment|markers] [--root DIR]
+"""
+
+import argparse
+import pathlib
+import re
+import subprocess
+import sys
+import tomllib
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+NEW = re.compile(r'Migration::new\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,?\s*\)')
+DEPENDENCY = re.compile(r'\.add_dependency\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,?\s*\)')
+STATE_ONLY = re.compile(r"\.state_only\(\s*true\s*\)")
+MIGRATIONS_TEST = "server/src/apps/execution/tests/migrations.rs"
+
+
+def migration_graph(root):
+    """Reads server/migrations/<app>/<name>.rs into {(app, name): (deps, state_only)}."""
+    graph, errors = {}, []
+    for path in sorted((root / "server" / "migrations").glob("*/*.rs")):
+        text = path.read_text()
+        found = NEW.search(text)
+        if found is None:
+            errors.append(f"{path.relative_to(root)}: no Migration::new(name, app)")
+            continue
+        name, app = found.groups()
+        if (path.parent.name, path.stem) != (app, name):
+            errors.append(
+                f"{path.relative_to(root)}: declares {app}/{name}; the file must be "
+                f"server/migrations/{app}/{name}.rs"
+            )
+        key = (app, name)
+        if key in graph:
+            errors.append(f"{app}/{name} is declared twice")
+        graph[key] = (set(DEPENDENCY.findall(text)), bool(STATE_ONLY.search(text)))
+    return graph, errors
+
+
+def ancestors_of(graph):
+    """Returns {key: every migration it depends on, through any app}."""
+    memo = {}
+
+    def visit(key, path):
+        if key in memo:
+            return memo[key]
+        if key in path:
+            raise ValueError(" -> ".join("/".join(k) for k in [*path, key]))
+        seen = set()
+        for dependency in graph.get(key, (set(), False))[0]:
+            seen.add(dependency)
+            seen |= visit(dependency, path + [key])
+        memo[key] = seen
+        return seen
+
+    for key in graph:
+        visit(key, [])
+    return memo
+
+
+def heads(graph, ancestors):
+    """Same rule as the migrations test: an app's migrations no later migration of that app reaches."""
+    result = {}
+    for app in sorted({app for app, _ in graph}):
+        own = [key for key in graph if key[0] == app]
+        result[app] = sorted(
+            key[1] for key in own if not any(key in ancestors[later] for later in own if later != key)
+        )
+    return result
+
+
+def check_migrations(root):
+    graph, errors = migration_graph(root)
+    for key, (dependencies, _) in sorted(graph.items()):
+        for dependency in sorted(dependencies - graph.keys()):
+            errors.append(f"{'/'.join(key)} depends on {'/'.join(dependency)}, which does not exist")
+    try:
+        ancestors = ancestors_of(graph)
+    except ValueError as cycle:
+        return errors + [f"migration dependency cycle: {cycle}"]
+    by_app = heads(graph, ancestors)
+    for app, names in by_app.items():
+        if len(names) != 1:
+            errors.append(
+                f"{app} has {len(names)} heads ({', '.join(names)}): two branches added migrations "
+                "on the same parent. Renumber the later one onto the other's head."
+            )
+    errors += check_migrations_test(root, graph, by_app)
+    return errors
+
+
+def check_migrations_test(root, graph, by_app):
+    """Compares the literals the migrations test pins with the files."""
+    path = root / MIGRATIONS_TEST
+    if not path.exists():
+        return []
+    text, errors = path.read_text(), []
+    for app, name in re.findall(r'assert_eq!\(head\("(\w+)"\),\s*\["([^"]+)"\]\);', text):
+        actual = by_app.get(app, [])
+        if actual != [name]:
+            errors.append(f'{MIGRATIONS_TEST}: head("{app}") pins {name}, but the files give {", ".join(actual)}')
+    state_only = sum(1 for _, flag in graph.values() if flag)
+    counts = re.findall(r"\.filter\(\|migration\| migration\.state_only\)\s*\.count\(\),\s*(\d+)\s*\)", text)
+    for count in counts:
+        if int(count) != state_only:
+            errors.append(
+                f"{MIGRATIONS_TEST}: pins {count} state-only migrations, but {state_only} files call "
+                ".state_only(true). Both sides of a merge may have raised the same number."
+            )
+    probe = re.search(r'get_migration\("execution",\s*"(\d{4})_policy_probe"\)', text)
+    execution = by_app.get("execution", [])
+    if probe and len(execution) == 1:
+        expected = f"{int(execution[0][:4]) + 1:04d}"
+        if probe.group(1) != expected:
+            errors.append(
+                f"{MIGRATIONS_TEST}: the policy probe is {probe.group(1)}_policy_probe; after "
+                f"execution/{execution[0]} it must be {expected}_policy_probe"
+            )
+        parent = re.search(
+            r'"execution"\.to_owned\(\),\s*"([^"]+)"\.to_owned\(\)', text[probe.end() : probe.end() + 400]
+        )
+        if parent and parent.group(1) != execution[0]:
+            errors.append(
+                f"{MIGRATIONS_TEST}: the policy probe depends on {parent.group(1)}; it must depend on "
+                f"the execution head {execution[0]}"
+            )
+    return errors
+
+
+# AGENTS.md: domain, application and harness must not depend on runtime,
+# integrations, server, Reinhardt, Axum, SQLx, SeaORM or reqwest; application
+# and domain must not depend on harness.
+OUTER = ("aidash-runtime", "aidash-integrations", "aidash-server")
+FRAMEWORKS = ("reinhardt", "axum", "sqlx", "sea-orm", "sea_orm", "reqwest")
+FORBIDDEN = {
+    "aidash-domain": OUTER + ("aidash-harness",),
+    "aidash-application": OUTER + ("aidash-harness",),
+    "aidash-harness": OUTER,
+}
+
+
+def dependencies_of(manifest):
+    """Every package a manifest names, across normal, dev, build and target tables."""
+    data = tomllib.loads(manifest.read_text())
+    tables = [data.get(kind, {}) for kind in ("dependencies", "dev-dependencies", "build-dependencies")]
+    for target in data.get("target", {}).values():
+        tables += [target.get(kind, {}) for kind in ("dependencies", "dev-dependencies", "build-dependencies")]
+    names = set()
+    for table in tables:
+        for key, spec in table.items():
+            names.add(spec.get("package", key) if isinstance(spec, dict) else key)
+    return data.get("package", {}).get("name"), names
+
+
+def forbidden(package, banned):
+    return package in banned or any(
+        package == framework or package.startswith(framework + "-") for framework in FRAMEWORKS
+    )
+
+
+def check_boundaries(root):
+    graph = {}
+    for manifest in [*sorted((root / "crates").glob("*/Cargo.toml")), root / "server" / "Cargo.toml"]:
+        if manifest.exists():
+            name, names = dependencies_of(manifest)
+            graph[name] = names
+    errors = []
+    for crate, banned in FORBIDDEN.items():
+        # Walk the workspace crates this one reaches, so a path through
+        # another workspace crate counts too.
+        stack, seen = [(crate, [crate])], {crate}
+        while stack:
+            current, path = stack.pop()
+            for dependency in sorted(graph.get(current, ())):
+                if forbidden(dependency, banned):
+                    errors.append(
+                        f"{crate} must not depend on {dependency} (AGENTS.md crate boundaries): "
+                        + " -> ".join([*path, dependency])
+                    )
+                elif dependency in graph and dependency not in seen:
+                    seen.add(dependency)
+                    stack.append((dependency, [*path, dependency]))
+    return errors
+
+
+def tracked(root, *pathspecs):
+    output = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z", "--", *pathspecs], check=True, capture_output=True
+    ).stdout
+    return [name for name in output.decode().split("\0") if name]
+
+
+def check_mod_rs(root):
+    return [
+        f"{name}: use module.rs with a sibling module/ directory, not module/mod.rs (AGENTS.md)"
+        for name in tracked(root)
+        if name.endswith(".rs") and name.rsplit("/", 1)[-1] == "mod.rs"
+    ]
+
+
+def check_clippy_alignment(root):
+    community, enterprise = root / "clippy.toml", root / "enterprise" / "clippy.toml"
+    if not enterprise.exists() or community.read_bytes() == enterprise.read_bytes():
+        return []
+    return ["enterprise/clippy.toml differs from clippy.toml; both workspaces share one clippy policy"]
+
+
+MARKER = re.compile(r"\b(TODO|FIXME|HACK|WORKAROUND|XXX)\b")
+ISSUE = re.compile(r"#\d+")
+# Prose, generated or vendored files, and this checker's own definitions.
+MARKER_EXCLUDES = [
+    ":!*.md",
+    ":!**/generated/**",
+    ":!openapi/**",
+    ":!third_party/**",
+    ":!**/vendor/**",
+    ":!**/*.lock",
+    ":!**/package-lock.json",
+    ":!scripts/static_checks.py",
+    ":!scripts/test_static_checks.py",
+]
+
+
+def check_markers(root):
+    result = subprocess.run(
+        ["git", "-C", str(root), "grep", "-I", "-n", "-w", "-E", MARKER.pattern.replace(r"\b", ""), "--", ".", *MARKER_EXCLUDES],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode not in (0, 1):
+        raise SystemExit(result.stderr)
+    return [
+        f"{line}\n    a {MARKER.search(line.split(':', 2)[-1]).group(1)} marker needs an Issue number on the same line, such as TODO(#123)"
+        for line in result.stdout.splitlines()
+        if MARKER.search(line.split(":", 2)[-1]) and not ISSUE.search(line.split(":", 2)[-1])
+    ]
+
+
+CHECKS = {
+    "migrations": check_migrations,
+    "boundaries": check_boundaries,
+    "mod-rs": check_mod_rs,
+    "clippy-alignment": check_clippy_alignment,
+    "markers": check_markers,
+}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("check", nargs="?", default="all", choices=["all", *CHECKS])
+    parser.add_argument("--root", type=pathlib.Path, default=ROOT)
+    args = parser.parse_args(argv)
+    names = list(CHECKS) if args.check == "all" else [args.check]
+    failed = False
+    for name in names:
+        # Two pinned literals can fail for one reason; report each message once.
+        errors = list(dict.fromkeys(CHECKS[name](args.root.resolve())))
+        print(f"{'FAIL' if errors else 'ok  '} {name}")
+        for error in errors:
+            print(f"  {error}")
+        failed |= bool(errors)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

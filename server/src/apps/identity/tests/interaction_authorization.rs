@@ -698,7 +698,7 @@ async fn a_conversation_with_a_memory_target_creates_the_thread_index(
 	let deployment = f.config.deployment.as_str();
 	let reference = |id: &str| json!({"id":id,"version":"1.0.0"});
 	let rate = json!({"input_per_million":0,"output_per_million":0});
-	let embedding = json!({"provider":"openai","endpoint":format!("{endpoint}/v1"),"model":"fixture","model_version":"1.0.0","dimensions":3});
+	let embedding = json!({"provider":"openai_compatible","endpoint":format!("{endpoint}/v1"),"model":"fixture","model_version":"1.0.0","dimensions":3});
 	let provider = json!({"engine":"hindsight_rust","policy":{
 		"extraction":reference("model"),"derivation":reference("model"),"reflection":reference("model"),
 		"embedding":reference("e"),"reranker":reference("r"),"tokenizer":reference("t"),

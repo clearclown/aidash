@@ -1491,21 +1491,28 @@ async fn extracted_causal_batch_is_atomic_and_replays_stable_admitted_identities
 			evidence: vec![seed.evidence()],
 		},
 	};
-	let memory::Outcome::Units(first) =
-		memory::operate(&store, &administrator(&store).await, operation.clone())
-			.await
-			.unwrap()
+	let memory::Outcome::Retained {
+		units: first,
+		dropped,
+	} = memory::operate(&store, &administrator(&store).await, operation.clone())
+		.await
+		.unwrap()
 	else {
 		panic!("retention must return admitted units")
 	};
-	let memory::Outcome::Units(replay) =
-		memory::operate(&store, &administrator(&store).await, operation)
-			.await
-			.unwrap()
+	let memory::Outcome::Retained {
+		units: replay,
+		dropped: replay_dropped,
+	} = memory::operate(&store, &administrator(&store).await, operation)
+		.await
+		.unwrap()
 	else {
 		panic!("replay must return the same units")
 	};
 	assert_eq!(first, replay);
+	// #1163: the fact citing unsupplied evidence is dropped, the rest kept,
+	// and its causal relation goes with it.
+	assert_eq!((dropped, replay_dropped), (1, 1));
 	assert_eq!(first.len(), 2);
 	assert_eq!(calls.load(Ordering::SeqCst), 1);
 	assert_eq!(
@@ -4865,12 +4872,11 @@ fn extracted_causal_batch_is_atomic_and_replays_stable_admitted_identities_route
 			served.fetch_add(1, Ordering::SeqCst);
 			let context: serde_json::Value = serde_json::from_str(input["messages"][1]["content"].as_str().unwrap()).unwrap();
 			assert_eq!(context["mode"], "retain");
-			let evidence: Vec<Evidence> = serde_json::from_value(context["evidence"].clone()).unwrap();
-			let mut rain = content("大雨が降った。 Heavy rain fell.");
-			rain.evidence = evidence.clone();
-			let mut delay = content("雨で列車が遅れた。 Rain delayed the train.");
-			delay.evidence = evidence;
-			let output = extraction::Extraction { facts: vec![rain, delay], causal: vec![extraction::CausalRelation { cause: 0, effect: 1, weight: 0.9 }] };
+			// #1163: extraction enforces its narrow contract as structured output.
+			assert_eq!(input["response_format"], extraction::Extraction::response_format());
+			let fact = |text: &str, evidence: Vec<usize>| extraction::ExtractedFact { text: text.into(), kind: extraction::ExtractedKind::World, learning: Learning::Fact, occurred: None, entities: vec![], evidence };
+			// The third fact cites evidence that was not supplied: it alone is dropped.
+			let output = extraction::Extraction { facts: vec![fact("大雨が降った。 Heavy rain fell.", vec![0]), fact("雨で列車が遅れた。 Rain delayed the train.", vec![0]), fact("Unsupported claim", vec![7])], causal: vec![extraction::CausalRelation { cause: 0, effect: 1, weight: 0.9 }, extraction::CausalRelation { cause: 1, effect: 2, weight: 0.4 }] };
 			reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":serde_json::to_string(&output).unwrap()}}],"usage":{"prompt_tokens":1,"completion_tokens":1}})).unwrap()
 		}
 	})).into_server_router())
@@ -5146,9 +5152,8 @@ fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results_route
         let capture = capture.clone();
         async move {
             let input: serde_json::Value = serde_json::from_str(input["messages"][1]["content"].as_str().unwrap()).unwrap();
-            let mut result = content("Learned from a complete journal. 完全な記録からの候補。");
-            result.kind = Kind::Experience;
-            result.evidence = serde_json::from_value(input["evidence"].clone()).unwrap();
+            let all: Vec<usize> = (0..input["evidence"].as_array().unwrap().len()).collect();
+            let result = extraction::ExtractedFact { text: "Learned from a complete journal. 完全な記録からの候補。".into(), kind: extraction::ExtractedKind::Experience, learning: Learning::Fact, occurred: None, entities: vec![], evidence: all };
             let mut pending = result.clone();
             pending.learning = Learning::Procedure;
             pending.text = "Pending procedure from the same journal / 同じ記録に基づく未承認の手順".into();

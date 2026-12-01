@@ -48,13 +48,14 @@ COMMUNITY_LICENSE = "Apache-2.0"
 ENTERPRISE_LICENSE = "BUSL-1.1"
 PROJECT_LICENSES = {COMMUNITY_LICENSE, ENTERPRISE_LICENSE}
 
-# SHA-256 of the unmodified standard texts. All four are the SPDX
+# SHA-256 of the unmodified standard texts. All five are the SPDX
 # license-list texts; the Apache-2.0 file is the license-list copy, not the
 # apache.org page with its appendix. A new LICENSES/*.txt file needs a pin
 # here before it can land.
 LICENSE_PINS = {
     "LICENSES/Apache-2.0.txt": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
     "LICENSES/BUSL-1.1.txt": "d90560217049db1d6020ec7cf482da4198bfa372dffd22270ba08fd8088cd93b",
+    "LICENSES/CC0-1.0.txt": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
     "LICENSES/MIT.txt": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5",
     "LICENSES/OFL-1.1.txt": "8eea8287e5876b539670cadb82e99f9a7afddec6f6730811be1daf25d2e9bcfd",
 }

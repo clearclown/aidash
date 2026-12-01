@@ -853,11 +853,15 @@ export function EntityForm({
             <div key={modelSource} className="grid min-w-0 gap-4">
               {modelSource === "openrouter" ? (
                 <OpenRouterModelPicker
-                  entries={models}
                   onNameChange={setModelName}
                   tenant={
                     data.access.kind === "subject"
                       ? data.access.tenant
+                      : undefined
+                  }
+                  subject={
+                    data.access.kind === "subject"
+                      ? data.access.subject
                       : undefined
                   }
                 />
@@ -921,11 +925,14 @@ export function EntityForm({
                 name="embedding_provider"
                 defaultValue="openrouter"
                 onChange={(event) => {
-                  if (event.target.value === "openai") setEmbeddingImage(false);
+                  if (event.target.value === "openai_compatible")
+                    setEmbeddingImage(false);
                 }}
               >
                 <option value="openrouter">OpenRouter</option>
-                <option value="openai">{t("openaiCompatible")}</option>
+                <option value="openai_compatible">
+                  {t("openaiCompatible")}
+                </option>
               </NativeSelect>
             </Field>
             <Field label={t("endpoint")}>
@@ -1088,9 +1095,12 @@ export function AssignForm({
     chosen?.entity,
     !!scopedRemote && needsTaskModel(chosen?.entity),
   );
+  // A model-less receiving agent is inspected with the chosen Task Model, or
+  // the receiver refuses it as task_model_required.
+  const inspectionModel = JSON.stringify(remoteModel.payload);
   const inspection = useQuery({
-    queryKey: ["remote-agent-inspection", task.id, selected],
-    enabled: !!scopedRemote,
+    queryKey: ["remote-agent-inspection", task.id, selected, inspectionModel],
+    enabled: !!scopedRemote && remoteModel.ready,
     staleTime: 0,
     retry: false,
     queryFn: () =>
@@ -1102,6 +1112,7 @@ export function AssignForm({
           body: JSON.stringify({
             node_id: chosen!.node_id,
             agent: { id: chosen!.entity.id, version: chosen!.entity.version },
+            ...remoteModel.payload,
           }),
         },
       ),

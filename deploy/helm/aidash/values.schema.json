@@ -446,19 +446,10 @@
     },
     "activation": {
       "type": "object",
-      "required": ["namespace", "maxAgeSeconds", "maxBytes", "replicas"],
+      "required": ["namespace", "replicas"],
+      "additionalProperties": false,
       "properties": {
         "namespace": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "maxAgeSeconds": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 31536000
-        },
-        "maxBytes": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 9223372036854775807
-        },
         "replicas": { "type": "integer", "minimum": 1, "maximum": 5 }
       }
     }

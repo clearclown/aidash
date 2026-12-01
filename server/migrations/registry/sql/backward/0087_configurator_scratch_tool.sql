@@ -2,7 +2,7 @@
 DO $$
 BEGIN
  IF EXISTS(SELECT 1 FROM registry WHERE kind = 'tool' AND metadata #>> '{config,provider}' = 'core.configurator@1' AND metadata #>> '{config,operation}' = 'scratch_space_configure') THEN
-  RAISE EXCEPTION 'registry 0086_configurator_scratch_tool cannot be reversed: definitions declare Configurator tools'
+  RAISE EXCEPTION 'registry 0087_configurator_scratch_tool cannot be reversed: definitions declare Configurator tools'
    USING ERRCODE = '55000';
  END IF;
 END $$;

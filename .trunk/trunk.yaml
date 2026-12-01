@@ -10,12 +10,22 @@ plugins:
       ref: v1.11.0
       uri: https://github.com/trunk-io/plugins
 actions:
+  definitions:
+    # Merge commits skip trunk-fmt-pre-commit, so hand-resolved files reached
+    # CI unformatted. This checks only the files the branch changed (#1200).
+    - id: aidash-format-pre-push
+      display_name: Formatting check before push
+      description: Fails the push when a file the branch changed is not formatted.
+      run: bash scripts/pre-push-format.sh
+      triggers:
+        - git_hooks: [pre-push]
   disabled:
     - trunk-announce
     - trunk-check-pre-push
   enabled:
     # Formats staged files on every commit; Trunk installs the Git hook itself.
     - trunk-fmt-pre-commit
+    - aidash-format-pre-push
     - trunk-upgrade-available
 lint:
   ignore:

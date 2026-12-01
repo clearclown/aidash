@@ -194,7 +194,7 @@ fn inputs(name: &str) -> Value {
 			vec!["key", "digest", "idempotency_key"],
 		),
 		"duty_template_install" => (
-			json!({"key":string,"digest":string,"thread_id":string,"agent":object,"idempotency_key":string}),
+			json!({"key":string,"digest":string,"thread_id":string,"agent":object,"task_model":object,"idempotency_key":string}),
 			vec!["key", "digest", "thread_id", "idempotency_key"],
 		),
 		"registry_create" | "tool_add" | "mcp_server_add" => {

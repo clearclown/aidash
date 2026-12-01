@@ -190,7 +190,8 @@ pub async fn register(
 /// (#1011 D4) from `thread`, as a Duty registered there: it opens its own
 /// Thread beside it (#1008). The person who installs it is its Requester, as
 /// for any Duty they set up, and it is staffed by `agent`, else by the Agent
-/// the template suggests. Its time trigger is the template's; its other
+/// the template suggests, with `task_model` when that Agent has no model of
+/// its own. Its time trigger is the template's; its other
 /// triggers are the person's to create, since only they may hold a webhook
 /// secret. The template version is recorded so a later one can be offered as
 /// an update.
@@ -199,6 +200,7 @@ pub async fn install_template(
 	thread: Uuid,
 	template: &Template,
 	agent: Option<EntityRef>,
+	task_model: Option<aidash_domain::TaskModel>,
 	source: Source,
 ) -> Result<Duty> {
 	template.validate(scope.now())?;
@@ -208,7 +210,7 @@ pub async fn install_template(
 	register_with(
 		scope,
 		thread,
-		template.definition(agent),
+		template.definition(agent, task_model),
 		Origin::Person,
 		Some(source),
 	)

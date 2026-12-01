@@ -1630,7 +1630,7 @@ async fn tool_definitions_are_byte_identical_for_any_binding_order() {
 #[case::read_before_attachments(
 	"workspace_read", "1.0.0",
 	json!({"kind":"attachment","id":"attachment-id","representation":"model_input"}),
-	Some("attachment")
+	Some("/kind")
 )]
 #[case::read_with_attachments(
 	"workspace_read", "1.0.1",

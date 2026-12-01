@@ -106,7 +106,7 @@ async fn reference_image_replay_uses_saved_binary_without_another_provider_call(
 	let runtime = &app.runtime;
 	runtime.store.keyless.permit_origin_of(&endpoint).unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let embedding: Entry = serde_json::from_value(json!({"id":"reference-image-test","version":"1.0.0","kind":"embedding","name":{"en":"Reference embedding"},"description":{"en":"Fixture"},"config":{"provider":"openai","endpoint":format!("{endpoint}/v1"),"model":"image-test","model_version":"1","dimensions":2,"inputs":["text","image"]}})).unwrap();
+	let embedding: Entry = serde_json::from_value(json!({"id":"reference-image-test","version":"1.0.0","kind":"embedding","name":{"en":"Reference embedding"},"description":{"en":"Fixture"},"config":{"provider":"openai_compatible","endpoint":format!("{endpoint}/v1"),"model":"image-test","model_version":"1","dimensions":2,"inputs":["text","image"]}})).unwrap();
 	runtime.registry.register(&tenant, embedding).await.unwrap();
 	let authority = aidash_server::authorization::Authorization {
 		pool: runtime.store.pool.clone(),

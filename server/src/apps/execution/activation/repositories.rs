@@ -101,13 +101,23 @@ impl ActivationRepository for Repository {
 		drop(visibility);
 		Ok(count)
 	}
-	async fn publish_batch(&self, token: Uuid) -> aidash_application::Result<Vec<Obligation>> {
-		durable::publish_batch(&self.harness.federation.store, token)
+	async fn publish_batch(
+		&self,
+		token: Uuid,
+		position: Option<StreamPosition>,
+	) -> aidash_application::Result<Vec<Obligation>> {
+		durable::publish_batch(&self.harness.federation.store, token, position)
 			.await
 			.map_err(|e| self.noted(e))
 	}
-	async fn published(&self, row: &Obligation, token: Uuid) -> aidash_application::Result<()> {
-		durable::published(&self.harness.federation.store, row, token)
+	async fn published(
+		&self,
+		row: &Obligation,
+		token: Uuid,
+		sequence: u64,
+		stream: Option<DateTime<Utc>>,
+	) -> aidash_application::Result<()> {
+		durable::published(&self.harness.federation.store, row, token, sequence, stream)
 			.await
 			.map_err(error)
 	}
@@ -277,6 +287,8 @@ impl ClaimScope for scheduling::Scope<Box<dyn TransactionExecutor>> {
 				Expr::col("publication_epoch").add(Expr::value(1_i64)),
 			)
 			.value(Alias::new("published_at"), None::<DateTime<Utc>>)
+			.value(Alias::new("published_seq"), None::<i64>)
+			.value(Alias::new("published_stream"), None::<DateTime<Utc>>)
 			.value(Alias::new("publish_until"), None::<DateTime<Utc>>)
 			.value(Alias::new("publish_token"), None::<Uuid>)
 			.and_where(Expr::col("id").eq(Expr::value(id)))

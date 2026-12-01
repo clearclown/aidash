@@ -4,7 +4,7 @@
 use reinhardt::db::migrations::prelude::*;
 pub(super) fn migration() -> Migration {
 	Migration::new("0095_browser_tools", "registry")
-		.add_dependency("registry", "0086_configurator_scratch_tool")
+		.add_dependency("registry", "0087_configurator_scratch_tool")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::RunSQL {

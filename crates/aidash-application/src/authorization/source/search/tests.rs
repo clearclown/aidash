@@ -228,7 +228,7 @@ fn description() -> Description {
 fn spec() -> IndexingSpec {
 	IndexingSpec {
 		embedding: EmbeddingConfig {
-			provider: "openai".into(),
+			provider: "openai_compatible".into(),
 			endpoint: "https://embedding.invalid".into(),
 			provider_credential: None,
 			model: "embedding".into(),
