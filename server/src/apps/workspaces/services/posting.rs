@@ -88,6 +88,8 @@ pub(crate) async fn deliver(
 				} else {
 					message.message.content.clone()
 				},
+				// A follow-up Root Task states no Goal of its own.
+				goal: None,
 				requirements: json!({}),
 				dependencies: vec![],
 				parent_id: None,

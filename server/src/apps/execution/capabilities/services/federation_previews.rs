@@ -296,6 +296,7 @@ pub(crate) async fn issue(
 		}
 		let mut scope = crate::apps::execution::repositories::previews::Scope {
 			access: &mut access,
+			store: &f.store,
 			domain: Some(preview.domain.as_str()),
 			public_port: preview.public_port,
 			origin: &pinned,
