@@ -1,8 +1,11 @@
+SET LOCAL aidash.scope = 'deployment';
 -- Restore the registry_model_config allowlist of 0083_keyless_openai_compatible.
 -- Rollback precondition: no model Definition may carry wire_api,
 -- reasoning_passback or provider_max_output_tokens. The restored constraint
 -- would reject those immutable records, so this read-only guard refuses the
 -- rollback instead of leaving rows the constraint no longer accepts.
+-- registry forces row-level security (0037), so the owner counts every
+-- Tenant's Definitions only inside the Deployment Scope.
 DO $$
 DECLARE definition_count bigint;
 BEGIN

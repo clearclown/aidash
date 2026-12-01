@@ -284,6 +284,46 @@ async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_l
 	insert_entry(pool, &combined).await.unwrap();
 }
 
+/// #1242: reversing registry 0087 as the migration owner, whom row-level
+/// security binds, must see every Tenant's models. A stored `wire_api` refuses
+/// the rollback with SQLSTATE 55000 and its hint, not a raw CheckViolation.
+#[rstest::rstest]
+#[tokio::test]
+async fn reversing_model_config_keys_refuses_stored_wire_api_as_the_owner(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	// Arrange: a Tenant's model declares wire_api.
+	let (f, _url, _schema) = fixture.parts();
+	let pool = f.store.pool.fixture_driver();
+	let mut entry = serde_json::to_value(model()).unwrap();
+	entry["config"]["wire_api"] = json!("responses");
+	insert_entry(pool, &entry).await.unwrap();
+	let owner = sqlx::PgPool::connect(fixture.owner_url()).await.unwrap();
+	let mut tx = owner.begin().await.unwrap();
+
+	// Act: the reverse SQL runs in one transaction, as the atomic migration does.
+	let error = sqlx::raw_sql(include_str!(
+		"../../../../migrations/registry/sql/backward/0087_model_config_keys.sql"
+	))
+	.execute(&mut *tx)
+	.await
+	.unwrap_err();
+	tx.rollback().await.unwrap();
+	owner.close().await;
+
+	// Assert: the guard counted the row and refused before any DDL ran.
+	let error = error.as_database_error().expect("a database error");
+	assert_eq!(error.code().as_deref(), Some("55000"), "{error}");
+	assert!(
+		error
+			.message()
+			.starts_with("registry 0087_model_config_keys cannot be reversed: 1 Definitions"),
+		"{error}"
+	);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn registry_constraints_reject_invalid_models_without_application_validation(

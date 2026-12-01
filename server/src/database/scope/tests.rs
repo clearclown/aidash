@@ -106,6 +106,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/knowledge/sql/backward/0061_keyless_openai_compatible.sql",
 			"migrations/knowledge/sql/forward/0061_keyless_openai_compatible.sql",
 			"migrations/registry/sql/backward/0083_keyless_openai_compatible.sql",
+			"migrations/registry/sql/backward/0087_model_config_keys.sql",
 			"migrations/registry/sql/forward/0054_remove_agent_cluster.sql",
 			"migrations/registry/sql/forward/0055_remove_structured_harness_contracts.sql",
 			"migrations/registry/sql/forward/0070_remove_package_index_draft_bindings.sql",
