@@ -490,14 +490,21 @@ async fn cloud_mint_routes_chat_media_discovery_embeddings_and_early_streaming()
 	c.fixture.provider.finish.notify_one();
 	assert!(response.text().await.unwrap().contains("prompt_tokens"));
 	let claims = c.signer.claims.lock().unwrap();
-	assert_eq!(claims.len(), 5);
+	// One Discovery claim reads the media route catalog; another reads the
+	// ZDR list unless another test already cached it for this Tenant.
+	let discoveries = claims
+		.iter()
+		.filter(|claim| claim.ops == vec![Operation::Discovery])
+		.count();
+	assert!((1..=2).contains(&discoveries));
+	assert_eq!(claims.len(), 4 + discoveries);
 	assert_eq!(
 		claims
 			.iter()
 			.map(|claim| claim.jti)
 			.collect::<std::collections::HashSet<_>>()
 			.len(),
-		5
+		claims.len()
 	);
 	assert!(claims.iter().all(|claim| matches!(&claim.sub,TokenSubject::Run{run,call} if run==&c.context.run.unwrap().to_string() && !call.is_nil())));
 	assert!(
@@ -510,7 +517,12 @@ async fn cloud_mint_routes_chat_media_discovery_embeddings_and_early_streaming()
 			.iter()
 			.any(|claim| claim.ops == vec![Operation::Embeddings])
 	);
-	assert_eq!(c.fixture.provider.calls.load(Ordering::SeqCst), 6);
+	// The media route check reads the endpoint and ZDR catalogs; the ZDR-only
+	// read adds one call when the list was not cached.
+	assert_eq!(
+		c.fixture.provider.calls.load(Ordering::SeqCst),
+		5 + discoveries
+	);
 	assert!(
 		c.fixture
 			.logs
