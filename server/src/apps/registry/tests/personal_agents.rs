@@ -541,6 +541,16 @@ async fn reference_document_originals_are_kept_per_version_and_none_for_a_refusa
 	stop.send(true).unwrap();
 	sweep.await.unwrap().unwrap();
 	assert_eq!(originals().await, [kept[1]]);
+	// The sweep's process also runs the extraction worker, which may have read
+	// the document already; read it again now that the other object is gone.
+	sqlx::query("DELETE FROM agent_knowledge_texts")
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	sqlx::query("UPDATE agent_knowledge_extractions SET state = 'extracting', reason = NULL, text_size = NULL, text_sha256 = NULL, claimed_until = NULL, retry_at = NULL, waits = 0")
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
 	assert!(
 		work_once(&f.store, async |claimed| extract(&f.store, claimed).await)
 			.await
