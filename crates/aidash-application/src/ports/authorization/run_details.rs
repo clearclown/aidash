@@ -9,6 +9,7 @@ use serde_json::Value;
 use uuid::Uuid;
 #[derive(Debug)]
 pub struct RunDetails {
+	pub memory_notice_received: bool,
 	pub provider_tool_activity: Vec<aidash_domain::tool::provider_tools::Activity>,
 	pub egress_requests: Vec<aidash_domain::egress::RequestRecord>,
 	pub egress_waits: Vec<EgressWait>,
@@ -99,6 +100,10 @@ pub trait RunDetailsScope: Send {
 	}
 	async fn stints(&mut self, _id: Uuid, _page: &InspectionPage) -> Result<StintPage> {
 		Ok(StintPage::default())
+	}
+	/// Whether a memory deletion notice reached this Run's Context Journal.
+	async fn memory_notice_received(&mut self, _id: Uuid) -> Result<bool> {
+		Ok(false)
 	}
 	async fn provider_tool_activity(
 		&mut self,

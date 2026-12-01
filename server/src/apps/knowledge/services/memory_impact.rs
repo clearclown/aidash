@@ -1,11 +1,13 @@
 //! Authorized impact inspection: which visible Runs and derived Units depend on
 //! a Unit, before or after it changes (Issue #127).
 use super::native_memory::{bank_provider, policy, scope};
-use crate::apps::knowledge::repositories::{access::Lease, memory_impact as repository, units};
+use crate::apps::knowledge::repositories::{
+	access::Lease, deletion_marks, memory_impact as repository, units,
+};
 use crate::{Error, Result, authorization::identity::Actor, store::Store};
 use aidash_domain::memory::impact::{
-	AffectedRun, DerivedUnit, Impact, ImpactQuery, Limits, RUN_SCAN_PER_UNIT, RUNS_PER_UNIT,
-	UnitImpact, fenced,
+	AffectedRun, DeletionImpact, DerivedUnit, Impact, ImpactQuery, Limits, RUN_SCAN_PER_UNIT,
+	RUNS_PER_UNIT, UnitImpact, fenced,
 };
 use std::collections::{BTreeSet, VecDeque};
 use uuid::Uuid;
@@ -16,6 +18,11 @@ pub async fn impact(store: &Store, actor: &Actor, input: ImpactQuery) -> Result<
 		scope(store, &mut lease, &input.bank, "memory.read").await?;
 		bank_provider(&mut lease, &input.bank, &input.provider).await?;
 		let policy = policy(&mut lease, &input.bank.tenant, &input.provider).await?;
+		let builtin = crate::apps::knowledge::repositories::bank_settings::is_builtin(
+			&mut lease,
+			&input.bank,
+		)
+		.await?;
 		input.validate(&policy.bounds)?;
 		let limits = Limits {
 			runs_per_unit: RUNS_PER_UNIT,
@@ -36,6 +43,7 @@ pub async fn impact(store: &Store, actor: &Actor, input: ImpactQuery) -> Result<
 					readable_revision: None,
 					runs: vec![],
 					derived: vec![],
+					person_deletion: None,
 				});
 				continue;
 			};
@@ -48,15 +56,28 @@ pub async fn impact(store: &Store, actor: &Actor, input: ImpactQuery) -> Result<
 				None
 			};
 			let (runs, runs_complete) =
-				runs(store, &mut lease, *id, readable_revision, limits).await?;
+				runs(store, &mut lease, *id, readable_revision, limits, builtin).await?;
 			let (derived, derived_complete) =
 				derived(store, &mut lease, *id, limits.derived_visits).await?;
 			complete &= runs_complete && derived_complete;
+			let person_deletion = if !unit.deleted && builtin {
+				match deletion_preview(store, &mut lease, *id, limits.derived_visits).await {
+					Ok(impact) => Some(impact),
+					Err(Error::Conflict(_)) => {
+						complete = false;
+						None
+					}
+					Err(error) => return Err(error),
+				}
+			} else {
+				None
+			};
 			units.push(UnitImpact {
 				id: *id,
 				readable_revision,
 				runs,
 				derived,
+				person_deletion,
 			});
 		}
 		Ok(Impact {
@@ -70,6 +91,55 @@ pub async fn impact(store: &Store, actor: &Actor, input: ImpactQuery) -> Result<
 	lease.finish(result).await
 }
 
+async fn deletion_preview(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	root: Uuid,
+	cap: usize,
+) -> Result<DeletionImpact> {
+	let impact = deletion_marks::impact(lease, root, cap).await?;
+	let mut facts_to_mark = 0;
+	for id in impact.facts {
+		if let Some(unit) = units::load(lease, id, false).await?
+			&& unit.visible()
+			&& readable(store, lease, &unit).await?
+		{
+			facts_to_mark += 1;
+		}
+	}
+	let mut runs_to_notify = 0;
+	for id in impact.readers.keys() {
+		if let Some(run) = repository::run(lease, *id).await?
+			&& !run.phase.is_terminal()
+			&& run.control != aidash_domain::RunControl::Cancelled
+			&& visible(lease, &run).await?
+		{
+			runs_to_notify += 1;
+		}
+	}
+	for grant in impact.remote_readers.keys() {
+		if let Some(thread) = deletion_marks::active_remote_thread(lease, *grant).await? {
+			let Some(access) = lease.access() else {
+				continue;
+			};
+			let resource = match access.thread(thread).await {
+				Ok(resource) => resource,
+				Err(Error::Forbidden | Error::NotFound(_)) => continue,
+				Err(error) => return Err(error),
+			};
+			match access.require(&resource, "thread.read").await {
+				Ok(()) => runs_to_notify += 1,
+				Err(Error::Forbidden) => {}
+				Err(error) => return Err(error),
+			}
+		}
+	}
+	Ok(DeletionImpact {
+		facts_to_mark,
+		runs_to_notify,
+	})
+}
+
 /// Visible Runs that read `unit`. Hidden Runs are skipped without a trace.
 async fn runs(
 	store: &Store,
@@ -77,6 +147,7 @@ async fn runs(
 	unit: Uuid,
 	readable_revision: Option<i64>,
 	limits: Limits,
+	builtin: bool,
 ) -> Result<(Vec<AffectedRun>, bool)> {
 	let mut reads = repository::run_reads(lease, unit, limits.run_scan_per_unit).await?;
 	let mut complete = reads.len() <= limits.run_scan_per_unit;
@@ -99,7 +170,7 @@ async fn runs(
 			phase: run.phase,
 			control: run.control,
 			read_revision,
-			fenced: fenced(read_revision, readable_revision),
+			fenced: !builtin && fenced(read_revision, readable_revision),
 		});
 	}
 	Ok((runs, complete))

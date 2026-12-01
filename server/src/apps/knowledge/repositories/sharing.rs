@@ -287,6 +287,7 @@ mod tests {
 			updated_at: chrono::Utc::now(),
 			deleted: false,
 			stale: false,
+			deletion_marks: vec![],
 		};
 		let mut lease = super::super::access::Lease::within(&store, &TEST_FIXTURE)
 			.await

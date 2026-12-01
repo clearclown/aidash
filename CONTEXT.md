@@ -776,7 +776,7 @@ A memory fact that reconciling other facts produces: an observation or a mental 
 _Avoid_: summary fact, inferred fact, consolidated fact
 
 **Deletion Mark**:
-A note on a Built-in Memory fact saying that a Run it was learned from had recalled a fact a person later deleted, quoting the deleted fact. A marked fact stays recallable, ranks below unmarked ones and asks the model to rely on it only if it does not depend on the deleted fact. The mark spreads to facts learned from Runs that recalled a marked fact, and a new revision with new evidence clears it. Adding or clearing it is not a change for Memory Invalidation.
+A note on a Built-in Memory fact saying that a Run it was learned from had recalled a fact a person later deleted, quoting the deleted fact. A marked fact stays recallable, ranks below unmarked ones and asks the model to rely on it only if it does not depend on the deleted fact. The mark spreads to facts learned from Runs that recalled a marked fact and to observations reconciled from it, and a new revision with new evidence clears it. Adding or clearing it is not a change for Memory Invalidation.
 _Avoid_: stale (for this), withdrawn, unverified
 
 **Memory Invalidation**:

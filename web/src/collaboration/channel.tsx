@@ -120,6 +120,7 @@ const requestCopy = {
       "task.completed": "タスクを完了しました",
       "task.abandoned": "タスクを中止しました",
       "execution.created": "実行を開始しました",
+      "execution.memory_notice": "メモリの削除通知を受け取りました",
       "execution.plan_connection_used":
         "ChatGPT サブスクリプション（Plan Connection）で内容を送りました",
       "execution.cancelled": "実行を中止しました",
@@ -155,6 +156,7 @@ const requestCopy = {
       "task.completed": "Task completed",
       "task.abandoned": "Task abandoned",
       "execution.created": "Run started",
+      "execution.memory_notice": "Received a memory deletion notice",
       "execution.plan_connection_used":
         "Sent content through a ChatGPT subscription (Plan Connection)",
       "execution.cancelled": "Run cancelled",

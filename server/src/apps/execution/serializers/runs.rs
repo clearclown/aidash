@@ -45,6 +45,9 @@ pub(crate) fn format_cursor(cursor: InspectionCursor) -> String {
 
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct RunDetails {
+	/// A memory deletion notice reached the Run's Context Journal.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub memory_notice_received: Option<bool>,
 	/// Original provider-owned activity, newest first, paged by inspection offset.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub provider_tool_activity: Vec<aidash_domain::tool::provider_tools::Activity>,

@@ -1184,3 +1184,7 @@ to that Deployment. Earlier Usage Records have no attribution and remain
 eligible for deadline-based recovery under their original single-Deployment
 database ownership. Recover those rows before sharing a database across
 Deployments.
+
+`knowledge/0063_deletion_marks` (after `knowledge/0062_thread_index_fallback`) adds Built-in Memory deletion marks, the tombstone's removal cause and quote, recalled revision source references, and the local and Home-side queues for platform notices. Existing Units and reads retain their earlier behavior until a new deletion or read records the new fields.
+
+`knowledge/0064_memory_read_source_lifetime` drops the database-only foreign key from local Run reads to Unit identities. Read provenance can outlive a physically removed Unit. Rolling back requires every retained read to refer to an existing Unit.

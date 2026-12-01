@@ -737,6 +737,13 @@ function RunPanel({
           {run.error}
         </p>
       )}
+      {query.data?.pages[0].memory_notice_received && (
+        <Hint role="status">
+          {locale === "ja-JP"
+            ? "メモリの削除通知を受け取りました"
+            : "Received a memory deletion notice"}
+        </Hint>
+      )}
       <OutageWait run={run} />
       <DegradedContext run={run} />
       {/* The server denies subjects the stream of a foreign-home run. */}

@@ -1800,6 +1800,13 @@ impl<'a> Executor<'a> {
 					source_frame,
 				)
 				.await?;
+				let notices = self.environment.memory_deletion_notices(run).await?;
+				if !notices.is_empty() {
+					for notice in notices {
+						run.context.push(ContextEvent::MemoryDeletionNotice { notice });
+					}
+					store.checkpoint_memory_notices(run, token).await?;
+				}
 				let mut context = run.context.clone();
 				for entry in &mut context.history {
 					if let context::ContextEvent::MemoryRecall {
@@ -4792,7 +4799,9 @@ fn continuation_dependencies(
 	for entry in &rendered {
 		match &entry.event {
 			ContextEvent::Tool { .. } if !summarizable(&entry.event, tools) => return None,
-			ContextEvent::MemoryRecall { .. } => return None,
+			ContextEvent::MemoryRecall { .. } | ContextEvent::MemoryDeletionNotice { .. } => {
+				return None;
+			}
 			ContextEvent::ModelMediaObservation {
 				through_seq: Some(through_seq),
 				..
