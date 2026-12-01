@@ -510,7 +510,8 @@ impl ModelConfig {
 		parts: &[crate::provider::ContentPart],
 	) -> bool {
 		self.has_current_media_route(parts.iter().filter_map(|part| match part {
-			crate::provider::ContentPart::Image { media_type, .. } => Some(media_type.as_str()),
+			crate::provider::ContentPart::Image { media_type, .. }
+			| crate::provider::ContentPart::EncodedImage { media_type, .. } => Some(media_type.as_str()),
 			crate::provider::ContentPart::Audio { format, .. } => Some(format.as_str()),
 			crate::provider::ContentPart::Text(_) => None,
 		}))

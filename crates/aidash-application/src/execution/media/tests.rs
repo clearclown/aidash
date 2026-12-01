@@ -188,6 +188,9 @@ fn parts(parts: &[ContentPart]) -> Vec<Value> {
 		.map(|part| match part {
 			ContentPart::Text(text) => json!({"text":text}),
 			ContentPart::Image { media_type, bytes } => json!({"image":media_type,"bytes":bytes}),
+			ContentPart::EncodedImage {
+				media_type, base64, ..
+			} => json!({"image":media_type,"base64":base64}),
 			ContentPart::Audio { format, bytes } => json!({"audio":format,"bytes":bytes}),
 		})
 		.collect()

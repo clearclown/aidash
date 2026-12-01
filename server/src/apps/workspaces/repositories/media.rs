@@ -422,7 +422,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 	async fn drive_file(
 		&mut self,
 		selection: &aidash_domain::media::DriveFileSelection,
-	) -> Result<(String, String, Vec<u8>)> {
+	) -> Result<(String, aidash_domain::provider::ContentPart)> {
 		if !self.run.is_local(self.store.deployment.as_str()) {
 			return Err(aidash_application::Error::Forbidden);
 		}

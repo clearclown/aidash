@@ -481,11 +481,16 @@ fn binary_media(media_type: &str) -> bool {
 		) || media_type.starts_with("application/vnd.")
 }
 
+/// A selected Drive image for the next inference, read in parts straight
+/// into its base64 request part so only that copy is held, never the bytes
+/// beside it (#1168). The request body still carries the whole image: no size
+/// of Aidash's own bounds it, and a provider that refuses it says so as
+/// `provider_input_too_large` (#1168 decision 12, ADR 0146).
 pub(crate) async fn model_file(
 	store: &Store,
 	access: &mut Access,
 	selection: &aidash_domain::media::DriveFileSelection,
-) -> Result<(String, String, Vec<u8>)> {
+) -> Result<(String, aidash_domain::provider::ContentPart)> {
 	if !db::source_visible(access, selection.drive_entry).await? {
 		return Err(Error::Forbidden);
 	}
@@ -506,13 +511,35 @@ pub(crate) async fn model_file(
 		.parse()
 		.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
 	let blobs = store.capabilities.blob_store().await?;
-	let mut reader = blobs
+	let reader = blobs
 		.get(&tenant, digest, None)
 		.await?
 		.ok_or_else(|| Error::NotFound("Drive file bytes not found".into()))?;
-	let mut bytes = Vec::new();
-	reader.read_to_end(&mut bytes).await?;
-	Ok((file.path, file.media_type, bytes))
+	let part = encode_image(&file.media_type, reader).await?;
+	// The bytes read must be the file the selection named.
+	if !matches!(&part, aidash_domain::provider::ContentPart::EncodedImage { sha256, .. } if *sha256 == file.digest)
+	{
+		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+	}
+	Ok((file.path, part))
+}
+
+/// Encode an image as it is read, a part at a time.
+pub(super) async fn encode_image(
+	media_type: &str,
+	mut reader: impl tokio::io::AsyncRead + Unpin,
+) -> Result<aidash_domain::provider::ContentPart> {
+	let mut builder = aidash_domain::provider::EncodedImageBuilder::new(media_type)?;
+	// A multiple of 3 keeps every part but the last on whole base64 groups.
+	let mut buffer = vec![0_u8; 3 * 21_846];
+	loop {
+		let read = reader.read(&mut buffer).await?;
+		if read == 0 {
+			break;
+		}
+		builder.push(&buffer[..read])?;
+	}
+	builder.finish().map_err(Into::into)
 }
 
 fn simple_glob(pattern: &str) -> Result<regex::Regex> {

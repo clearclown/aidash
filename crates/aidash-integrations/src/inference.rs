@@ -205,7 +205,8 @@ async fn verified_media_routes(
 		.content_parts
 		.iter()
 		.filter_map(|part| match part {
-			ContentPart::Image { media_type, .. } => Some(media_type.as_str()),
+			ContentPart::Image { media_type, .. }
+			| ContentPart::EncodedImage { media_type, .. } => Some(media_type.as_str()),
 			ContentPart::Audio { format, .. } => Some(format.as_str()),
 			ContentPart::Text(_) => None,
 		})
@@ -298,7 +299,7 @@ async fn verified_media_routes(
 	}
 	for part in &request.content_parts {
 		let modality = match part {
-			ContentPart::Image { .. } => "image",
+			ContentPart::Image { .. } | ContentPart::EncodedImage { .. } => "image",
 			ContentPart::Audio { .. } => "audio",
 			ContentPart::Text(_) => continue,
 		};
@@ -562,7 +563,7 @@ impl ModelProvider for OpenRouterProvider {
 				.transpose()?;
 			let session = routing_session(self.cache_salt.as_ref(), &request)?;
 			for modality in request.content_parts.iter().filter_map(|part| match part {
-				ContentPart::Image { .. } => Some("image"),
+				ContentPart::Image { .. } | ContentPart::EncodedImage { .. } => Some("image"),
 				ContentPart::Audio { .. } => Some("audio"),
 				ContentPart::Text(_) => None,
 			}) {

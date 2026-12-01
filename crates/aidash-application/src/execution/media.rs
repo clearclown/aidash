@@ -54,7 +54,11 @@ pub fn route_selected_renditions(
 		part += 1;
 		if matches!(
 			parts.get(part),
-			Some(ContentPart::Image { .. } | ContentPart::Audio { .. })
+			Some(
+				ContentPart::Image { .. }
+					| ContentPart::EncodedImage { .. }
+					| ContentPart::Audio { .. }
+			)
 		) {
 			if matches!(selection, ModelMedia::ThreadAttachment(value) if !value.wav)
 				&& matches!(parts.get(part), Some(ContentPart::Audio { format, .. }) if format != "wav")
@@ -71,7 +75,8 @@ pub fn route_selected_renditions(
 		.iter()
 		.map(|part| match part {
 			ContentPart::Text(_) => ContentPart::Text(String::new()),
-			ContentPart::Image { media_type, .. } => ContentPart::Image {
+			ContentPart::Image { media_type, .. }
+			| ContentPart::EncodedImage { media_type, .. } => ContentPart::Image {
 				media_type: media_type.clone(),
 				bytes: Vec::new(),
 			},
@@ -353,8 +358,10 @@ pub async fn selected(
 				)
 			}
 			ModelMedia::DriveFile(selection) => {
-				let (path, media_type, bytes) = scope.drive_file(selection).await?;
-				(format!("Selected Drive file: {path}"), media_type, bytes)
+				let (path, part) = scope.drive_file(selection).await?;
+				parts.push(ContentPart::Text(format!("Selected Drive file: {path}")));
+				parts.push(part);
+				continue;
 			}
 			ModelMedia::PageImage(selection) => {
 				// The page shows a Reference file only while the Run can still

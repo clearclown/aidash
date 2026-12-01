@@ -37,10 +37,12 @@ pub trait SelectedMediaScope: Send {
 	) -> Result<(String, Vec<u8>)> {
 		Err(crate::Error::Forbidden)
 	}
+	/// A selected Drive image and its path. The image is encoded as it is
+	/// read, so the request holds one copy of it (#1168, ADR 0146).
 	async fn drive_file(
 		&mut self,
 		_selection: &aidash_domain::media::DriveFileSelection,
-	) -> Result<(String, String, Vec<u8>)> {
+	) -> Result<(String, aidash_domain::provider::ContentPart)> {
 		Err(crate::Error::Forbidden)
 	}
 	/// Whether this Run may see a page drawn from the original `digest` of a

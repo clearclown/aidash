@@ -186,8 +186,98 @@ pub struct ModelResponse {
 #[derive(Debug, Clone)]
 pub enum ContentPart {
 	Text(String),
-	Image { media_type: String, bytes: Vec<u8> },
-	Audio { format: String, bytes: Vec<u8> },
+	Image {
+		media_type: String,
+		bytes: Vec<u8>,
+	},
+	/// An image encoded as it was read (see [`EncodedImageBuilder`]), so the
+	/// request holds its base64 text and not the bytes beside it. Its size and
+	/// digest are those of the decoded bytes.
+	EncodedImage {
+		media_type: String,
+		base64: String,
+		size: usize,
+		sha256: String,
+	},
+	Audio {
+		format: String,
+		bytes: Vec<u8>,
+	},
+}
+
+/// Builds a [`ContentPart::EncodedImage`] from an image read in parts: each
+/// part goes into the base64 text, the digest and the size as it arrives,
+/// and the file signature is checked once its first bytes are in (#1168).
+///
+/// The request body still carries the whole image. No size of its own bounds
+/// it: the provider that refuses it says so as `provider_input_too_large`
+/// (#1168 decision 12, ADR 0146).
+pub struct EncodedImageBuilder {
+	media_type: String,
+	encoder: base64::write::EncoderStringWriter<'static, base64::engine::GeneralPurpose, String>,
+	digest: sha2::Sha256,
+	size: usize,
+	/// The first bytes, until the signature can be checked.
+	head: Vec<u8>,
+	checked: bool,
+}
+
+/// Bytes `validate_image` needs to tell every supported signature apart.
+const IMAGE_SIGNATURE_BYTES: usize = 12;
+
+impl EncodedImageBuilder {
+	pub fn new(media_type: &str) -> Result<Self> {
+		use sha2::Digest as _;
+		if ContentPart::modality_for_media_type(media_type)? != "image" {
+			return Err(Error::Invalid(format!(
+				"unsupported model image type: {media_type}"
+			)));
+		}
+		Ok(Self {
+			media_type: media_type.into(),
+			encoder: base64::write::EncoderStringWriter::new(
+				&base64::engine::general_purpose::STANDARD,
+			),
+			digest: sha2::Sha256::new(),
+			size: 0,
+			head: Vec::new(),
+			checked: false,
+		})
+	}
+
+	pub fn push(&mut self, chunk: &[u8]) -> Result<()> {
+		use sha2::Digest as _;
+		use std::io::Write as _;
+		if !self.checked {
+			let wanted = IMAGE_SIGNATURE_BYTES.saturating_sub(self.head.len());
+			self.head
+				.extend_from_slice(&chunk[..wanted.min(chunk.len())]);
+			if self.head.len() >= IMAGE_SIGNATURE_BYTES {
+				validate_image(&self.media_type, &self.head)?;
+				self.checked = true;
+				self.head = Vec::new();
+			}
+		}
+		self.digest.update(chunk);
+		self.size = self.size.saturating_add(chunk.len());
+		self.encoder
+			.write_all(chunk)
+			.map_err(|error| Error::Invalid(format!("image encoding failed: {error}")))
+	}
+
+	pub fn finish(self) -> Result<ContentPart> {
+		use sha2::Digest as _;
+		if !self.checked {
+			// A file shorter than the longest signature.
+			validate_image(&self.media_type, &self.head)?;
+		}
+		Ok(ContentPart::EncodedImage {
+			media_type: self.media_type,
+			base64: self.encoder.into_inner(),
+			size: self.size,
+			sha256: format!("{:x}", self.digest.finalize()),
+		})
+	}
 }
 
 impl ContentPart {
@@ -242,6 +332,11 @@ impl ContentPart {
 			Self::Image { media_type, bytes } => {
 				json!({"type":"image_url","image_url":{"url":format!("data:{media_type};base64,{}",base64::engine::general_purpose::STANDARD.encode(bytes))}})
 			}
+			Self::EncodedImage {
+				media_type, base64, ..
+			} => {
+				json!({"type":"image_url","image_url":{"url":format!("data:{media_type};base64,{base64}")}})
+			}
 			Self::Audio { format, bytes } => {
 				json!({"type":"input_audio","input_audio":{"data":base64::engine::general_purpose::STANDARD.encode(bytes),"format":format}})
 			}
@@ -253,7 +348,7 @@ impl ContentPart {
 	fn estimate_frame(&self) -> Value {
 		match self {
 			Self::Text(_) => self.openrouter(),
-			Self::Image { media_type, .. } => {
+			Self::Image { media_type, .. } | Self::EncodedImage { media_type, .. } => {
 				json!({"type":"image_url","image_url":{"url":format!("data:{media_type};base64,")}})
 			}
 			Self::Audio { format, .. } => {
@@ -266,6 +361,8 @@ impl ContentPart {
 		match self {
 			Self::Text(_) => Ok(()),
 			Self::Image { media_type, bytes } => validate_image(media_type, bytes),
+			// Its signature was checked as it was read.
+			Self::EncodedImage { .. } => Ok(()),
 			Self::Audio { format, bytes } => {
 				let valid = match format.as_str() {
 					"wav" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE"),
@@ -342,6 +439,9 @@ impl ModelRequest {
 				ContentPart::Text(_) => 0,
 				ContentPart::Image { bytes, .. } => {
 					image_token_allowance(bytes.len()).unwrap_or(usize::MAX)
+				}
+				ContentPart::EncodedImage { size, .. } => {
+					image_token_allowance(*size).unwrap_or(usize::MAX)
 				}
 				ContentPart::Audio { bytes, .. } => {
 					1024_usize.saturating_add(bytes.len().div_ceil(16))
@@ -672,6 +772,11 @@ impl ModelRequest {
 				ContentPart::Image { media_type, bytes } => {
 					json!({"media_type":media_type,"digest":format!("{:x}",Sha256::digest(bytes))})
 				}
+				// The same digest the bytes would have, so a cached request
+				// keys alike either way.
+				ContentPart::EncodedImage {
+					media_type, sha256, ..
+				} => json!({"media_type":media_type,"digest":sha256}),
 				ContentPart::Audio { format, bytes } => {
 					json!({"format":format,"digest":format!("{:x}",Sha256::digest(bytes))})
 				}
@@ -687,5 +792,7 @@ pub mod progress;
 mod admission_tests;
 #[cfg(test)]
 mod cache_breakpoint_tests;
+#[cfg(test)]
+mod encoded_image_tests;
 #[cfg(test)]
 mod fit_output_tests;

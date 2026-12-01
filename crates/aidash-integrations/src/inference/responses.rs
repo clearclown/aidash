@@ -277,7 +277,7 @@ impl ResponsesProvider {
 		}
 		for part in &request.content_parts {
 			let modality = match part {
-				ContentPart::Image { .. } => "image",
+				ContentPart::Image { .. } | ContentPart::EncodedImage { .. } => "image",
 				ContentPart::Audio { .. } => {
 					return Err(Error::Plan(Failure::Unsupported(
 						aidash_domain::plan_connections::Unsupported::Input,
@@ -393,7 +393,7 @@ impl ResponsesProvider {
 		}
 		for part in &request.content_parts {
 			let modality = match part {
-				ContentPart::Image { .. } => Some("image"),
+				ContentPart::Image { .. } | ContentPart::EncodedImage { .. } => Some("image"),
 				ContentPart::Audio { .. } => {
 					return Err(Error::Invalid(
 						"The OpenRouter Responses adapter does not accept audio input".into(),
