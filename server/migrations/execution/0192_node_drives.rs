@@ -71,6 +71,7 @@ pub(super) fn migration() -> Migration {
 				Constraint::ForeignKey { name: "drive_entries_tenant_fkey".into(), columns: vec!["tenant".into()], referenced_table: "tenants".into(), referenced_columns: vec!["name".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::ForeignKey { name: "drive_entries_drives_fkey".into(), columns: vec!["tenant".into(), "drive_id".into()], referenced_table: "drives".into(), referenced_columns: vec!["tenant".into(), "id".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::ForeignKey { name: "drive_entries_core_blobs_fkey".into(), columns: vec!["tenant".into(), "digest".into()], referenced_table: "core_blobs".into(), referenced_columns: vec!["tenant".into(), "digest".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
+				Constraint::Unique { name: "drive_entries_tenant_id_key".into(), columns: vec!["tenant".into(), "id".into()] },
 				Constraint::Unique { name: "drive_entries_version_path_key".into(), columns: vec!["drive_id".into(), "added_in_version".into(), "path".into()] },
 				Constraint::Check { name: "drive_entries_lifetime".into(), expression: "size >= 0 AND added_in_version > 0 AND (removed_in_version IS NULL OR removed_in_version > added_in_version)".into() },
 			],
@@ -93,7 +94,7 @@ pub(super) fn migration() -> Migration {
 				// Every Tenant-owned table references the Tenant root.
 				Constraint::ForeignKey { name: "drive_trash_tenant_fkey".into(), columns: vec!["tenant".into()], referenced_table: "tenants".into(), referenced_columns: vec!["name".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::ForeignKey { name: "drive_trash_drives_fkey".into(), columns: vec!["tenant".into(), "drive_id".into()], referenced_table: "drives".into(), referenced_columns: vec!["tenant".into(), "id".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
-				Constraint::ForeignKey { name: "drive_trash_drive_entries_fkey".into(), columns: vec!["entry_id".into()], referenced_table: "drive_entries".into(), referenced_columns: vec!["id".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
+				Constraint::ForeignKey { name: "drive_trash_drive_entries_fkey".into(), columns: vec!["tenant".into(), "entry_id".into()], referenced_table: "drive_entries".into(), referenced_columns: vec!["tenant".into(), "id".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 			],
 			without_rowid: None,
 			interleave_in_parent: None,
@@ -118,6 +119,7 @@ pub(super) fn migration() -> Migration {
 			constraints: vec![
 				// Every Tenant-owned table references the Tenant root.
 				Constraint::ForeignKey { name: "drive_jobs_tenant_fkey".into(), columns: vec!["tenant".into()], referenced_table: "tenants".into(), referenced_columns: vec!["name".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
+				Constraint::Unique { name: "drive_jobs_tenant_id_key".into(), columns: vec!["tenant".into(), "id".into()] },
 				Constraint::ForeignKey { name: "drive_jobs_drives_fkey".into(), columns: vec!["tenant".into(), "drive_id".into()], referenced_table: "drives".into(), referenced_columns: vec!["tenant".into(), "id".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 			],
 			without_rowid: None,
@@ -135,7 +137,7 @@ pub(super) fn migration() -> Migration {
 			constraints: vec![
 				// Every Tenant-owned table references the Tenant root.
 				Constraint::ForeignKey { name: "drive_job_blobs_tenant_fkey".into(), columns: vec!["tenant".into()], referenced_table: "tenants".into(), referenced_columns: vec!["name".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
-				Constraint::ForeignKey { name: "drive_job_blobs_drive_jobs_fkey".into(), columns: vec!["job_id".into()], referenced_table: "drive_jobs".into(), referenced_columns: vec!["id".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
+				Constraint::ForeignKey { name: "drive_job_blobs_drive_jobs_fkey".into(), columns: vec!["tenant".into(), "job_id".into()], referenced_table: "drive_jobs".into(), referenced_columns: vec!["tenant".into(), "id".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::ForeignKey { name: "drive_job_blobs_core_blobs_fkey".into(), columns: vec!["tenant".into(), "digest".into()], referenced_table: "core_blobs".into(), referenced_columns: vec!["tenant".into(), "digest".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::Unique { name: "drive_job_blobs_digest_key".into(), columns: vec!["job_id".into(), "digest".into()] },
 			],
