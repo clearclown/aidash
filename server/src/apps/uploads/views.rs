@@ -140,8 +140,16 @@ pub async fn create(
 			let mut access = subject(&f, actor.clone()).await?;
 			let result = service::create(&mut access, length, metadata, expiry).await;
 			let mut upload = access.finish(result).await?;
+			// An empty upload is assembled at once; one still assembling
+			// after the wait is created all the same, and the client's
+			// empty PATCH at the end waits for it. Failing here would make
+			// a retried POST create a second upload.
 			if length == 0 {
-				upload = assemble(&f, &actor, upload.id).await?;
+				match assemble(&f, &actor, upload.id).await {
+					Ok(assembled) => upload = assembled,
+					Err(Error::Conflict(code)) if code.starts_with("UPLOAD_ASSEMBLING") => {}
+					Err(error) => return Err(error),
+				}
 			}
 			Ok(Response::new(StatusCode::CREATED)
 				.with_header("Location", &location(upload.id))

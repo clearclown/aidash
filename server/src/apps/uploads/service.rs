@@ -315,42 +315,98 @@ const TURN: std::time::Duration = std::time::Duration::from_secs(2);
 /// file can take longer than the HTTP request limit.
 const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Uploads whose assembly runs on this replica, with how many tasks run it,
-/// so the sweep does not start another for them.
-static RUNNING: std::sync::Mutex<std::collections::BTreeMap<Uuid, usize>> =
-	std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// What an assembly task ended with, shared with every request waiting on it.
+type Outcome = std::sync::Arc<std::result::Result<Step, Refusal>>;
+type Waiting = tokio::sync::watch::Receiver<Option<Outcome>>;
 
-fn running_tasks() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<Uuid, usize>> {
-	RUNNING
+/// The assembly task running on this replica for each upload. A second
+/// request for the same upload waits on that task instead of starting one.
+static TASKS: std::sync::Mutex<std::collections::BTreeMap<Uuid, Waiting>> =
+	std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// The most assembly tasks one replica keeps, running or waiting their turn.
+/// A request past it is answered `UPLOAD_ASSEMBLING` and asks again, rather
+/// than adding a task; [`ASSEMBLIES`] bounds how many copy at once.
+const TASK_LIMIT: usize = 64;
+
+fn tasks() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<Uuid, Waiting>> {
+	TASKS
 		.lock()
 		.unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Marks an upload's assembly as running here until dropped.
-struct Running(Uuid);
+/// Removes a task's entry when it ends, however it ends.
+struct Registered(Uuid);
 
-impl Running {
-	fn start(id: Uuid) -> Self {
-		*running_tasks().entry(id).or_default() += 1;
-		Self(id)
-	}
-}
-
-impl Drop for Running {
+impl Drop for Registered {
 	fn drop(&mut self) {
-		let mut tasks = running_tasks();
-		if let Some(count) = tasks.get_mut(&self.0) {
-			*count -= 1;
-			if *count == 0 {
-				tasks.remove(&self.0);
-			}
-		}
+		tasks().remove(&self.0);
 	}
 }
 
 /// Whether an assembly of `id` runs on this replica now.
 pub(crate) fn running(id: Uuid) -> bool {
-	running_tasks().contains_key(&id)
+	tasks().contains_key(&id)
+}
+
+/// The assembly task of `id`: the one already running here, or a new one.
+fn start(store: &Store, tenant: &str, id: Uuid) -> Result<Waiting> {
+	let mut running = tasks();
+	if let Some(waiting) = running.get(&id) {
+		return Ok(waiting.clone());
+	}
+	if running.len() >= TASK_LIMIT {
+		return Err(assembling());
+	}
+	let (done, waiting) = tokio::sync::watch::channel(None);
+	running.insert(id, waiting.clone());
+	drop(running);
+	let store = store.clone();
+	let tenant = tenant.to_owned();
+	tokio::spawn(async move {
+		let _registered = Registered(id);
+		let outcome = assemble_until_done(store, tenant, id)
+			.await
+			.map_err(|error| {
+				tracing::warn!(%id, %error, "an upload's assembly will be tried again");
+				Refusal::from(&error)
+			});
+		let _ = done.send(Some(std::sync::Arc::new(outcome)));
+	});
+	Ok(waiting)
+}
+
+/// An assembly's refusal, kept so every request waiting on it can answer it.
+#[derive(Debug)]
+enum Refusal {
+	Conflict(String),
+	Invalid(String),
+	Unprocessable(String),
+	NotFound(String),
+	Other(String),
+}
+
+impl From<&Error> for Refusal {
+	fn from(error: &Error) -> Self {
+		match error {
+			Error::Conflict(message) => Self::Conflict(message.clone()),
+			Error::Invalid(message) => Self::Invalid(message.clone()),
+			Error::Unprocessable(message) => Self::Unprocessable(message.clone()),
+			Error::NotFound(message) => Self::NotFound(message.clone()),
+			other => Self::Other(other.to_string()),
+		}
+	}
+}
+
+impl Refusal {
+	fn error(&self) -> Error {
+		match self {
+			Self::Conflict(message) => Error::Conflict(message.clone()),
+			Self::Invalid(message) => Error::Invalid(message.clone()),
+			Self::Unprocessable(message) => Error::Unprocessable(message.clone()),
+			Self::NotFound(message) => Error::NotFound(message.clone()),
+			Self::Other(message) => Error::External(message.clone()),
+		}
+	}
 }
 
 /// One attempt to assemble a fully received upload, in a Tenant transaction
@@ -494,7 +550,6 @@ async fn assemble_once(store: &Store, tenant: &str, id: Uuid) -> Result<Step> {
 /// Assembles an upload until it is assembled, removed or refused, taking a
 /// turn when another assembly holds it or its Tenant.
 async fn assemble_until_done(store: Store, tenant: String, id: Uuid) -> Result<Step> {
-	let _running = Running::start(id);
 	loop {
 		let step = {
 			let _permit = ASSEMBLIES
@@ -514,23 +569,36 @@ async fn assemble_until_done(store: Store, tenant: String, id: Uuid) -> Result<S
 /// HTTP request limit never interrupts it, and waits a short while for it.
 /// The caller has checked that the upload is the person's own. A request that
 /// stops waiting is answered with `UPLOAD_ASSEMBLING` and asks again; the
-/// assembly goes on.
+/// assembly goes on, and the next request waits on the same task.
 pub(crate) async fn assemble(store: &Store, tenant: &str, id: Uuid) -> Result<Upload> {
-	let task = tokio::spawn(assemble_until_done(store.clone(), tenant.to_owned(), id));
-	let step = match tokio::time::timeout(WAIT, task).await {
-		Ok(Ok(step)) => step?,
-		Ok(Err(error)) => return Err(Error::External(error.to_string())),
+	let mut waiting = start(store, tenant, id)?;
+	let outcome = tokio::time::timeout(WAIT, async {
+		loop {
+			if let Some(outcome) = waiting.borrow().clone() {
+				return Some(outcome);
+			}
+			if waiting.changed().await.is_err() {
+				return waiting.borrow().clone();
+			}
+		}
+	})
+	.await;
+	let outcome = match outcome {
 		Err(_) => return Err(assembling()),
+		// The task stopped without a result; the next request starts another.
+		Ok(None) => return Err(assembling()),
+		Ok(Some(outcome)) => outcome,
 	};
-	match step {
-		Step::Verified(row) => Ok(Upload::from(&row)),
-		Step::DigestMismatch => Err(Error::Unprocessable(
+	match outcome.as_ref() {
+		Ok(Step::Verified(row)) => Ok(Upload::from(row)),
+		Ok(Step::DigestMismatch) => Err(Error::Unprocessable(
 			"UPLOAD_DIGEST_MISMATCH: the received bytes do not have the sha256 the upload was \
 			 created with; start the upload again"
 				.into(),
 		)),
-		Step::Busy => Err(assembling()),
-		Step::Gone => Err(unavailable()),
+		Ok(Step::Busy) => Err(assembling()),
+		Ok(Step::Gone) => Err(unavailable()),
+		Err(refusal) => Err(refusal.error()),
 	}
 }
 
@@ -545,15 +613,9 @@ fn assembling() -> Error {
 /// is running, for the maintenance sweep: the replica that received its last
 /// byte may have stopped. Its result is the upload's own state.
 pub(crate) fn resume(store: &Store, tenant: String, id: Uuid) {
-	if running(id) {
-		return;
+	if let Err(error) = start(store, &tenant, id) {
+		tracing::debug!(%id, %error, "an upload's assembly waits for the next sweep");
 	}
-	let store = store.clone();
-	tokio::spawn(async move {
-		if let Err(error) = assemble_until_done(store, tenant, id).await {
-			tracing::warn!(%id, %error, "an upload's assembly will be tried again");
-		}
-	});
 }
 
 /// The person's assembled upload, locked until the caller's transaction ends,

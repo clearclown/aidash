@@ -116,15 +116,19 @@ export type UploadProgress = (sent: number, total: number) => void;
 
 /** How long to wait before asking again whether an upload is assembled. */
 const ASSEMBLY_POLL_MS = 2000;
+/** Server errors in a row after which waiting for an assembly stops. */
+const ASSEMBLY_SERVER_TRIES = 5;
 
 /**
  * Waits until the server assembled every part of upload `id` into one file
  * and checked its SHA-256 (ADR 0168). A large file takes longer than one
  * request: an empty PATCH at the end waits for it a while and answers 204
- * once it is done, or 409 while it is still being assembled. There is no
- * overall limit; the assembly itself always ends.
+ * once it is done, or 409 `UPLOAD_ASSEMBLING` while it is still being
+ * assembled. That has no overall limit, as the assembly itself always ends;
+ * any other refusal, such as `STORAGE_QUOTA`, is reported at once.
  */
 export async function whenAssembled(id: string, length: number) {
+  let failures = 0;
   for (;;) {
     const response = await sessionFetch(`/api/uploads/${id}`, {
       method: "PATCH",
@@ -135,16 +139,20 @@ export async function whenAssembled(id: string, length: number) {
       },
     });
     if (response.status === 204) return;
-    // Still assembling (409), the rate (429) or a passing server error.
-    if (
-      response.status === 409 ||
+    const text = await response.text().catch(() => "");
+    // Still assembling, held by another request, or the request rate.
+    const waiting =
       response.status === 429 ||
-      response.status >= 500
-    ) {
+      (response.status === 409 && /UPLOAD_ASSEMBLING|UPLOAD_BUSY/.test(text));
+    // A passing server error is tried a few times, not for ever.
+    const passing =
+      response.status >= 500 && ++failures < ASSEMBLY_SERVER_TRIES;
+    if (waiting || passing) {
+      if (waiting) failures = 0;
       await new Promise((resolve) => setTimeout(resolve, ASSEMBLY_POLL_MS));
       continue;
     }
-    const text = await response.text().catch(() => "");
+    // Anything else, such as STORAGE_QUOTA, will not clear by asking again.
     throw new ApiError(
       response.status === 404
         ? "The upload is gone: it expired or its bytes did not match their SHA-256. Send the file again."
