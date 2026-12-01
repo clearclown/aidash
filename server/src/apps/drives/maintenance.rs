@@ -265,11 +265,6 @@ async fn retain_cache(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	tenant: &str,
 ) -> Result<()> {
-	#[derive(Deserialize)]
-	struct Upload {
-		id: Uuid,
-	}
-	let now = Utc::now();
 	// Passages belong to the Tenant's digest cache, so Node purge can
 	// remove one Drive without deleting embeddings another Drive still uses.
 	let referenced = Query::select()
