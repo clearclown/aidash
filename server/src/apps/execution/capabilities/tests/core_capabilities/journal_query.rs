@@ -34,6 +34,8 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	let change = change_during_cell.clone();
 	let interrupt = interrupt_ack.clone();
 	let stuck = stop_unconfirmed.clone();
+	let cell_uncertain = Arc::new(AtomicBool::new(false));
+	let uncertain = cell_uncertain.clone();
 	let driver = c.f.store.pool.fixture_driver().clone();
 	let run_id = run.id;
 	let profile = (*c.f.store.capabilities.0).clone();
@@ -51,7 +53,9 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		let response = if path == "/v1/health" { health.clone() }
 		else if path == "/v1/operations" { json!({"status":"awaiting_files"}) }
 		else if path.contains("/inputs/") { json!({"received":true}) }
-		else if path.ends_with("/start") && stuck.load(Ordering::SeqCst) {
+		else if path.ends_with("/start") && uncertain.load(Ordering::SeqCst) {
+			json!({"status":"uncertain"})
+		} else if path.ends_with("/start") && stuck.load(Ordering::SeqCst) {
 			json!({"status":"cancelling"})
 		} else if path.ends_with("/start") {
 			let uploaded = calls.iter().rev().find(|call| call["path"].as_str().is_some_and(|path| path.contains("/inputs/"))).unwrap();
@@ -424,7 +428,7 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	assert_eq!(reset["error"]["code"], "SESSION_RESET");
 	assert_ne!(reset["session_id"], session_id);
 	let resumed = tool
-		.invoke(&context, input, "journal-after-reset")
+		.invoke(&context, input.clone(), "journal-after-reset")
 		.await
 		.unwrap();
 	assert!(
@@ -447,6 +451,54 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		requests[ack_index]["body"],
 		json!({"digest":digest,"output_digest":"stopped-cell"})
 	);
+
+	// An uncertain cell whose stop the Runner does not confirm is a call
+	// error too; reclamation finishes the stop while the Run continues.
+	cell_uncertain.store(true, Ordering::SeqCst);
+	stop_unconfirmed.store(true, Ordering::SeqCst);
+	let key = "journal-uncertain";
+	let output = tool.invoke(&context, input.clone(), key).await.unwrap();
+	assert_eq!(output["error"]["code"], "JOURNAL_TERMINATION_UNCONFIRMED");
+	assert_eq!(output["error"]["retryable"], false);
+	let replay = tool.invoke(&context, input.clone(), key).await.unwrap();
+	assert_eq!(replay, output);
+	let (operation_id, digest) = {
+		let calls = calls.lock().unwrap();
+		let request = &calls
+			.iter()
+			.rev()
+			.find(|call| call["path"] == "/v1/operations")
+			.unwrap()["body"];
+		(
+			request["operation_id"].as_str().unwrap().to_owned(),
+			request["digest"].clone(),
+		)
+	};
+	let ack = format!("/v1/operations/{operation_id}/ack");
+	cell_uncertain.store(false, Ordering::SeqCst);
+	stop_unconfirmed.store(false, Ordering::SeqCst);
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+	while !calls.lock().unwrap().iter().any(|call| call["path"] == ack) {
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the uncertain cell's termination was not acknowledged"
+		);
+		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+	}
+	assert_eq!(
+		calls
+			.lock()
+			.unwrap()
+			.iter()
+			.find(|call| call["path"] == ack)
+			.unwrap()["body"],
+		json!({"digest":digest,"output_digest":"stopped-cell"})
+	);
+	let reset = tool
+		.invoke(&context, input, "journal-after-uncertain")
+		.await
+		.unwrap();
+	assert_eq!(reset["error"]["code"], "SESSION_RESET");
 
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,

@@ -462,8 +462,16 @@ pub(crate) async fn execute(
 			if matches!(
 				observed["status"].as_str(),
 				Some("failed" | "cancelled" | "uncertain")
-			) {
-				reset_failed(store, run, &transport).await?;
+			) && !reset_failed(store, run, &transport).await?
+			{
+				// The kernel may still run. Fence the operation for
+				// reclamation and let the Run continue with a call error.
+				let output = call_error(
+					"JOURNAL_TERMINATION_UNCONFIRMED",
+					"The Journal Query cell did not finish and its kernel is still being stopped. No cell output is available. Use another approach for now.",
+				);
+				discard_operation(store, run.id, operation, Some(&output)).await?;
+				return Ok(output);
 			}
 			return Err(error);
 		}
@@ -573,11 +581,14 @@ async fn finish_discard(transport: &dyn RunnerTransport, record: &mut Record) ->
 	Ok(())
 }
 
+/// Stop the kernel of a cell the Runner reported as failed, cancelled or
+/// uncertain. Returns `false`, without changing the record, when the Runner
+/// does not confirm the stop.
 async fn reset_failed(
 	store: &Store,
 	run: &aidash_domain::Run,
 	transport: &dyn RunnerTransport,
-) -> Result<()> {
+) -> Result<bool> {
 	let mut access =
 		crate::apps::identity::services::execution::access_for_run(store, &run.metadata(), true)
 			.await?
@@ -585,7 +596,10 @@ async fn reset_failed(
 	let mut scope = Scope::open(&mut access, transport, run.id).await?;
 	let session = scope.load(run.id).await?.ok_or(Error::Forbidden)?;
 	if !scope.stop(session.id).await? {
-		return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
+		// Release the record before the caller fences it in its own transaction.
+		drop(scope);
+		access.finish(Ok(())).await?;
+		return Ok(false);
 	}
 	scope.record.data["pending"] = json!(false);
 	scope.record.data["receipt_pending"] = json!(false);
@@ -593,7 +607,7 @@ async fn reset_failed(
 	scope.update().await?;
 	drop(scope);
 	access.finish(Ok(())).await?;
-	Ok(())
+	Ok(true)
 }
 
 pub(crate) async fn acknowledge(store: &Store, run: &aidash_domain::Run) -> Result<()> {
