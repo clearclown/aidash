@@ -13,6 +13,7 @@ type Row = (Uuid, String, Option<String>);
 struct Trace {
 	runner_configured: bool,
 	allocation_scan_failure: bool,
+	allocation_more_pages: bool,
 	allocation_scans: usize,
 	calls: Vec<String>,
 	after: Vec<Uuid>,
@@ -72,6 +73,7 @@ fn repository() -> Repository {
 	Repository(Mutex::new(Trace {
 		runner_configured: true,
 		allocation_scan_failure: false,
+		allocation_more_pages: false,
 		allocation_scans: 0,
 		calls: vec![],
 		after: vec![],
@@ -456,11 +458,14 @@ impl PodUsageRepository for Repository {
 		if !trace.runner_configured || trace.allocation_scan_failure {
 			return Err(Error::External("Runner unavailable".into()));
 		}
+		// A further page stands for a full page: the scan continues past it
+		// while other allocations (for example quarantined ones) stay incomplete.
+		let more = trace.allocation_more_pages;
 		Ok(AllocationPage {
 			instance: Uuid::nil(),
 			receipts: vec![],
-			next_after: None,
-			pending_evidence: 0,
+			next_after: more.then(|| Uuid::from_u128(trace.allocation_scans as u128)),
+			pending_evidence: u64::from(more),
 		})
 	}
 	async fn deliver_allocation(&self, _: crate::usage::PodTime) -> Result<()> {
@@ -520,4 +525,19 @@ async fn unavailable_runner_delays_only_allocation_polling_for_sixty_seconds(
 	assert_eq!(repository.0.lock().unwrap().allocation_scans, 2);
 	sweep(&repository, &mut cursor).await.unwrap();
 	assert_eq!(repository.0.lock().unwrap().allocation_scans, 3);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn pending_evidence_does_not_delay_the_next_page_of_a_scan(repository: Repository) {
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.allocation_more_pages = true;
+		trace.rows.clear();
+	}
+	let mut cursor = ReceiptCursor::default();
+	sweep(&repository, &mut cursor).await.unwrap();
+	sweep(&repository, &mut cursor).await.unwrap();
+	assert_eq!(repository.0.lock().unwrap().allocation_scans, 2);
+	assert!(cursor.allocation_retry_at.is_none());
 }
