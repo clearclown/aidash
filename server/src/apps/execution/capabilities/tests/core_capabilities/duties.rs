@@ -2933,30 +2933,8 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 		"SELECT e.context->'binding_snapshot'->'task_model' FROM tasks t JOIN task_executions e ON t.id=e.task_id WHERE t.thread_id=$1 AND t.title=$2",
 	).bind(assigned.thread_id).bind("Task Model enqueue").fetch_one(c.f.store.pool.fixture_driver()).await.unwrap();
 	assert_eq!(queued_selection, selected);
-	// Follow-ups queued into the Working Area without a selection keep the
-	// Area's Task Model, so a model-less Agent can take more than one item.
-	let area_id: Uuid = serde_json::from_value(enqueued["id"].clone()).unwrap();
-	for title in ["Inherited follow-up 1", "Inherited follow-up 2"] {
-		let (status, queued) = request(
-			&c.app,
-			&c.token,
-			"POST",
-			&format!("/api/working-areas/{area_id}/queue"),
-			json!({"idempotency_key":Uuid::new_v4(),"agent_version":"1.2.0","title":title,"description":"Summarize again."}),
-		)
-		.await;
-		assert_eq!(status, 200, "{title}: {queued}");
-		let (task_selection, run_selection): (Value, Value) = sqlx::query_as(
-			"SELECT to_jsonb(t.task_model), e.context->'binding_snapshot'->'task_model' FROM tasks t JOIN task_executions e ON t.id=e.task_id WHERE t.thread_id=$1 AND t.title=$2",
-		)
-		.bind(assigned.thread_id)
-		.bind(title)
-		.fetch_one(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-		assert_eq!(task_selection, selected, "{title}");
-		assert_eq!(run_selection, selected, "{title}");
-	}
+	// The Working Area queue this part once exercised was removed with the
+	// Working Area (#1176); a Thread's executions carry the selection instead.
 
 	let mut input = definition("Scheduled Task Model", 3600);
 	input["agent"] = target;

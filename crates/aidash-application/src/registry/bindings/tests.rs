@@ -91,6 +91,12 @@ impl Catalog {
 			current.version = "1.0.1".into();
 			self.insert(current);
 		}
+		// The Sandboxed group's current declaration (Working Area removal).
+		if operation == "apply_patch" {
+			let mut current = self.entries[&reference].clone();
+			current.version = "1.1.0".into();
+			self.insert(current);
+		}
 		if matches!(operation, "file_read" | "file_search" | "attachment_copy") {
 			// The declarations from before #745 stay seeded for pinned Agents.
 			let mut previous = self.entries[&reference].clone();

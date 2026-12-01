@@ -38,11 +38,16 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 	for &operation in ["node_create", "setting_request"]
 		.iter()
 		.chain(aidash_domain::tool::configurator::TOOLS)
-		.chain(SANDBOX)
 	{
 		bindings.push(
 			json!({"kind":"tool","target":QualifiedRef::builtin(node,operation),"alias":operation}),
 		);
+	}
+	// Sandboxed operations pin their group's current declaration.
+	for &operation in SANDBOX {
+		let mut target = QualifiedRef::builtin(node, operation);
+		target.version = aidash_domain::tool::configurator::sandbox_version(operation).into();
+		bindings.push(json!({"kind":"tool","target":target,"alias":operation}));
 	}
 	let agent = json!({"id":ID,"kind":"agent","version":VERSION,
 		"name":{"en":"Tenant Configurator","ja":"テナント設定エージェント"},

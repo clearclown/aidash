@@ -862,7 +862,9 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 	let delivered = &context["snapshot"]["reference_documents"];
 	if large_documents {
 		// Too large to send whole: the request carries a table of contents.
-		let line = delivered["table_of_contents"][0].as_str().unwrap();
+		let line = delivered["table_of_contents"][0]
+			.as_str()
+			.unwrap_or_else(|| panic!("no table of contents: {delivered}"));
 		assert!(line.contains("| private.pdf |"), "{delivered}");
 		assert!(!delivered.to_string().contains("PRIVATE-REFERENCE-123"));
 	} else {
