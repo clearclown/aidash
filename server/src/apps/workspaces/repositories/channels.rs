@@ -732,7 +732,7 @@ pub(crate) async fn root_execution(
 				Expr::col((run.clone(), Alias::new("task_id")))
 					.equals((task.clone(), Alias::new("id"))),
 			)
-			.and_where(Expr::col((task.clone(), Alias::new("thread_id"))).eq(thread))
+			.and_where(Expr::col((task.clone(), Alias::new("thread_id"))).eq(Expr::value(thread)))
 			.and_where(Expr::col((task.clone(), Alias::new("parent_id"))).is_null())
 			.order_by((task.clone(), Alias::new("created_at")), Order::Desc)
 			.order_by((task, Alias::new("id")), Order::Desc)
@@ -751,7 +751,7 @@ pub(crate) async fn root_execution(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("tasks"))
-			.and_where(Expr::col("id").eq(run.task_id))
+			.and_where(Expr::col("id").eq(Expr::value(run.task_id)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_one(&mut **lease.tx())
@@ -767,7 +767,7 @@ pub(crate) async fn conversation_target(
 		&Query::select()
 			.columns([Alias::new("target"), Alias::new("target_kind")])
 			.from(Alias::new("conversations"))
-			.and_where(Expr::col("thread_id").eq(thread))
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
