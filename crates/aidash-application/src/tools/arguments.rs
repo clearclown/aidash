@@ -45,6 +45,7 @@ pub(crate) fn parse<T: DeserializeOwned>(value: Value) -> Result<T> {
 /// Diagnose typed memory inputs the JSON Schema accepted. Schemars emits Rust
 /// formats as annotations, so ordinary schema validation accepts values such
 /// as 1.0 for an i64. Serde errors inside tagged changes can omit the field.
+#[allow(clippy::result_large_err)] // jsonschema's `with_keyword` fixes the factory's error type.
 pub(super) fn parse_memory_arguments<T: DeserializeOwned>(
 	schema: &Value,
 	input: &Value,
