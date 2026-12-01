@@ -63210,6 +63210,16 @@
         "definitions": {
           "PersonalDocumentState": {
             "properties": {
+              "cancellable": {
+                "description": "Whether it can be cancelled now.",
+                "type": "boolean"
+              },
+              "id": {
+                "description": "Its position in this list, which names it in\n`POST .../documents/{document}/cancel` and `.../retry`.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
               "media_type": {
                 "type": "string"
               },
@@ -63230,7 +63240,16 @@
                 "type": "array"
               },
               "reason": {
-                "description": "Why it waits or failed.",
+                "description": "Why it waits, failed or was waiting when cancelled.",
+                "type": ["string", "null"]
+              },
+              "retriable": {
+                "description": "Whether it can be tried again now.",
+                "type": "boolean"
+              },
+              "retry_at": {
+                "description": "When a waiting extraction is tried again: 60 s after the first wait,\ndoubling, at most an hour later.",
+                "format": "date-time",
                 "type": ["string", "null"]
               },
               "skipped_pages": {
@@ -63242,15 +63261,19 @@
                 "type": "array"
               },
               "state": {
-                "description": "`extracting`, `ready` or `failed`; a document sent with its text is `ready`.",
+                "description": "`extracting`, `ready`, `failed` or `cancelled`; a document sent with\nits text is `ready`.",
                 "type": "string"
               }
             },
             "required": [
+              "id",
               "name",
               "media_type",
               "state",
               "reason",
+              "retry_at",
+              "cancellable",
+              "retriable",
               "pages",
               "pages_without_text",
               "skipped_pages"
@@ -63258,8 +63281,14 @@
             "type": "object"
           },
           "PersonalDocuments": {
-            "description": "`GET /api/agents/personal/{id}/{version}/documents`: where each Reference\nDocument of the version stands, for the person who registered it. Runs of\nthe version start once none is `extracting` (#1168).",
+            "description": "`GET /api/agents/personal/{id}/{version}/documents`: where each Reference\nDocument of the version stands, for the person who registered it. Runs of\nthe version start once none is `extracting` or `cancelled` (#1168).",
             "properties": {
+              "cancelled": {
+                "description": "How many the person who registered the version cancelled.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
               "documents": {
                 "items": {
                   "$ref": "#/components/schemas/PersonalDocumentState"
@@ -63267,13 +63296,243 @@
                 "type": "array"
               },
               "extracting": {
-                "description": "How many are still being extracted.",
+                "description": "How many are still being extracted or wait to be tried again.",
                 "format": "uint",
                 "minimum": 0,
                 "type": "integer"
               }
             },
-            "required": ["documents", "extracting"],
+            "required": ["documents", "extracting", "cancelled"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/PersonalDocuments"
+        }
+      }
+    },
+    "source": "server/src/apps/registry/views/personal_agents.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "personal-agent-document-cancel",
+    "path": "/api/agents/personal/{id}/{version}/documents/{document}/cancel",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "PersonalDocumentState": {
+            "properties": {
+              "cancellable": {
+                "description": "Whether it can be cancelled now.",
+                "type": "boolean"
+              },
+              "id": {
+                "description": "Its position in this list, which names it in\n`POST .../documents/{document}/cancel` and `.../retry`.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "media_type": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "pages": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "pages_without_text": {
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "description": "Why it waits, failed or was waiting when cancelled.",
+                "type": ["string", "null"]
+              },
+              "retriable": {
+                "description": "Whether it can be tried again now.",
+                "type": "boolean"
+              },
+              "retry_at": {
+                "description": "When a waiting extraction is tried again: 60 s after the first wait,\ndoubling, at most an hour later.",
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "skipped_pages": {
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "state": {
+                "description": "`extracting`, `ready`, `failed` or `cancelled`; a document sent with\nits text is `ready`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "media_type",
+              "state",
+              "reason",
+              "retry_at",
+              "cancellable",
+              "retriable",
+              "pages",
+              "pages_without_text",
+              "skipped_pages"
+            ],
+            "type": "object"
+          },
+          "PersonalDocuments": {
+            "description": "`GET /api/agents/personal/{id}/{version}/documents`: where each Reference\nDocument of the version stands, for the person who registered it. Runs of\nthe version start once none is `extracting` or `cancelled` (#1168).",
+            "properties": {
+              "cancelled": {
+                "description": "How many the person who registered the version cancelled.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "documents": {
+                "items": {
+                  "$ref": "#/components/schemas/PersonalDocumentState"
+                },
+                "type": "array"
+              },
+              "extracting": {
+                "description": "How many are still being extracted or wait to be tried again.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["documents", "extracting", "cancelled"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/PersonalDocuments"
+        }
+      }
+    },
+    "source": "server/src/apps/registry/views/personal_agents.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "personal-agent-document-retry",
+    "path": "/api/agents/personal/{id}/{version}/documents/{document}/retry",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "PersonalDocumentState": {
+            "properties": {
+              "cancellable": {
+                "description": "Whether it can be cancelled now.",
+                "type": "boolean"
+              },
+              "id": {
+                "description": "Its position in this list, which names it in\n`POST .../documents/{document}/cancel` and `.../retry`.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "media_type": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "pages": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "pages_without_text": {
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "description": "Why it waits, failed or was waiting when cancelled.",
+                "type": ["string", "null"]
+              },
+              "retriable": {
+                "description": "Whether it can be tried again now.",
+                "type": "boolean"
+              },
+              "retry_at": {
+                "description": "When a waiting extraction is tried again: 60 s after the first wait,\ndoubling, at most an hour later.",
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "skipped_pages": {
+                "items": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "state": {
+                "description": "`extracting`, `ready`, `failed` or `cancelled`; a document sent with\nits text is `ready`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "media_type",
+              "state",
+              "reason",
+              "retry_at",
+              "cancellable",
+              "retriable",
+              "pages",
+              "pages_without_text",
+              "skipped_pages"
+            ],
+            "type": "object"
+          },
+          "PersonalDocuments": {
+            "description": "`GET /api/agents/personal/{id}/{version}/documents`: where each Reference\nDocument of the version stands, for the person who registered it. Runs of\nthe version start once none is `extracting` or `cancelled` (#1168).",
+            "properties": {
+              "cancelled": {
+                "description": "How many the person who registered the version cancelled.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "documents": {
+                "items": {
+                  "$ref": "#/components/schemas/PersonalDocumentState"
+                },
+                "type": "array"
+              },
+              "extracting": {
+                "description": "How many are still being extracted or wait to be tried again.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["documents", "extracting", "cancelled"],
             "type": "object"
           }
         },
