@@ -1188,6 +1188,7 @@ to that Deployment. Earlier Usage Records have no attribution and remain
 eligible for deadline-based recovery under their original single-Deployment
 database ownership. Recover those rows before sharing a database across
 Deployments.
+
 `registry/0084_setting_request_descriptor` admits the Tenant Configurator's `core.human@1` Setting Request descriptor under the Human Request descriptor rules. Its reversible SQL updates the PostgreSQL validation function, whose body has no typed Reinhardt operation.
 
 `registry/0085_configurator_tools` admits the `core.configurator@1` provider for the Tenant Configurator. Its PostgreSQL descriptor validation function requires raw DDL. Rollback refuses while a definition uses the provider.
