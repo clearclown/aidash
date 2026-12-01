@@ -84,10 +84,14 @@ fn progress(upload: &Upload, status: StatusCode) -> Response {
 	}
 }
 
-/// Runs assembly for a fully received upload in its own authority.
-async fn assemble(f: &Federation, actor: Actor, id: Uuid) -> Result<Upload> {
-	let access = subject(f, actor).await?;
-	service::assemble(&f.store, access, id).await
+/// Assembles a fully received upload of the person's outside the request,
+/// waiting a short while for it (`UPLOAD_ASSEMBLING` after that). The caller
+/// has found the upload under the person's own authority.
+async fn assemble(f: &Federation, actor: &Actor, id: Uuid) -> Result<Upload> {
+	let Actor::Subject(identity) = actor else {
+		return Err(Error::Forbidden);
+	};
+	service::assemble(&f.store, &identity.tenant, id).await
 }
 
 #[post("/api/uploads", name = "upload-create", auth = "protected")]
@@ -113,6 +117,13 @@ pub async fn create(
 			"UPLOAD_LENGTH_REQUIRED: Upload-Length must be a non-negative integer",
 		));
 	};
+	// The length is stored as a signed 64-bit integer; no storage holds more.
+	if i64::try_from(length).is_err() {
+		return Ok(refusal(
+			StatusCode::PAYLOAD_TOO_LARGE,
+			"UPLOAD_LENGTH_TOO_LARGE: Upload-Length passes what can be stored",
+		));
+	}
 	if !request.body().is_empty() {
 		return Ok(refusal(
 			StatusCode::BAD_REQUEST,
@@ -130,7 +141,7 @@ pub async fn create(
 			let result = service::create(&mut access, length, metadata, expiry).await;
 			let mut upload = access.finish(result).await?;
 			if length == 0 {
-				upload = assemble(&f, actor, upload.id).await?;
+				upload = assemble(&f, &actor, upload.id).await?;
 			}
 			Ok(Response::new(StatusCode::CREATED)
 				.with_header("Location", &location(upload.id))
@@ -223,8 +234,12 @@ pub async fn append(
 			let access = subject(&f, actor.clone()).await?;
 			let mut upload =
 				service::append(&f.store, access, id, offset, request.body(), expiry).await?;
+			// The last byte (or an empty PATCH at the end, which a client
+			// sends to wait for assembly) assembles the upload. 204 means
+			// it is assembled; `UPLOAD_ASSEMBLING` (409) asks the client to
+			// send it again shortly.
 			if upload.received == upload.length && !upload.assembled {
-				upload = assemble(&f, actor, id).await?;
+				upload = assemble(&f, &actor, id).await?;
 			}
 			Ok(progress(&upload, StatusCode::NO_CONTENT))
 		}
@@ -268,9 +283,18 @@ impl Handler for Discovery {
 
 /// Takes a finished upload for a consumer: assembles it first if its last
 /// PATCH could not, so a client that saw its upload complete never has to
-/// send it again.
+/// send it again. An assembly still running answers `UPLOAD_ASSEMBLING`.
 pub(crate) async fn ensure_assembled(f: &Federation, actor: Actor, id: Uuid) -> Result<()> {
-	assemble(f, actor, id).await.map(|_| ())
+	let mut access = subject(f, actor.clone()).await?;
+	let result = service::status(&mut access, id).await;
+	let upload = access.finish(result).await?;
+	if upload.assembled {
+		return Ok(());
+	}
+	if upload.received < upload.length {
+		return Err(Error::Conflict("UPLOAD_INCOMPLETE".into()));
+	}
+	assemble(f, &actor, id).await.map(|_| ())
 }
 
 pub(crate) fn openapi(

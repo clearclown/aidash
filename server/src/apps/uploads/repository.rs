@@ -6,8 +6,8 @@ use reinhardt::db::{
 	orm::{QueryRow, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SelectStatement, SimpleExpr, Value,
+	Alias, Expr, ExprTrait, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SelectStatement, SimpleExpr, Value,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use uuid::Uuid;
@@ -66,7 +66,8 @@ pub(super) async fn insert<const N: usize>(
 	Ok(())
 }
 
-/// The person's upload, locked against a concurrent request for it.
+/// The person's upload, locked against a concurrent request for it. `None`
+/// also when another transaction holds it: nobody waits behind an assembly.
 pub(super) async fn locked(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -80,8 +81,68 @@ pub(super) async fn locked(
 		.and_where(col("owner").eq(Expr::value(owner)))
 		.and_where(col("id").eq(Expr::value(id)))
 		.lock(LockType::Update)
+		.lock_behavior(LockBehavior::SkipLocked)
 		.to_owned();
 	Ok(rows::<Row>(tx, &query).await?.pop())
+}
+
+/// An upload of the Tenant to assemble, locked for the assembly's whole
+/// transaction. `None` when it is gone or another transaction holds it.
+pub(super) async fn assembling(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	id: Uuid,
+) -> Result<Option<Row>> {
+	let query = Query::select()
+		.expr(Expr::cust("*"))
+		.from(Alias::new(UPLOADS))
+		.and_where(col("tenant").eq(Expr::value(tenant)))
+		.and_where(col("id").eq(Expr::value(id)))
+		.lock(LockType::Update)
+		.lock_behavior(LockBehavior::SkipLocked)
+		.to_owned();
+	Ok(rows::<Row>(tx, &query).await?.pop())
+}
+
+/// An upload as it is now, without a lock; with `owner`, only that person's.
+pub(super) async fn peek(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	owner: Option<&str>,
+	id: Uuid,
+) -> Result<Option<Row>> {
+	let mut query = Query::select();
+	query
+		.expr(Expr::cust("*"))
+		.from(Alias::new(UPLOADS))
+		.and_where(col("tenant").eq(Expr::value(tenant)))
+		.and_where(col("id").eq(Expr::value(id)));
+	if let Some(owner) = owner {
+		query.and_where(col("owner").eq(Expr::value(owner)));
+	}
+	Ok(rows::<Row>(tx, &query).await?.pop())
+}
+
+/// Takes the Tenant's assembly turn until the transaction ends, without
+/// waiting: `false` while another assembly of the Tenant holds it.
+pub(super) async fn assembly_turn(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<bool> {
+	#[derive(Deserialize)]
+	struct Turn {
+		taken: bool,
+	}
+	let query = Query::select()
+		.expr_as(
+			SimpleExpr::CustomWithExpr(
+				"pg_try_advisory_xact_lock(hashtextextended(?, 0))".into(),
+				vec![Expr::value(format!("core-upload-assembly:{tenant}")).into()],
+			),
+			Alias::new("taken"),
+		)
+		.to_owned();
+	Ok(rows::<Turn>(tx, &query)
+		.await?
+		.pop()
+		.is_some_and(|turn| turn.taken))
 }
 
 pub(super) async fn parts(

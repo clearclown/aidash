@@ -114,12 +114,63 @@ class SessionStack implements HttpStack {
 
 export type UploadProgress = (sent: number, total: number) => void;
 
+/** How long to wait before asking again whether an upload is assembled. */
+const ASSEMBLY_POLL_MS = 2000;
+
+/**
+ * Waits until the server assembled every part of upload `id` into one file
+ * and checked its SHA-256 (ADR 0168). A large file takes longer than one
+ * request: an empty PATCH at the end waits for it a while and answers 204
+ * once it is done, or 409 while it is still being assembled. There is no
+ * overall limit; the assembly itself always ends.
+ */
+export async function whenAssembled(id: string, length: number) {
+  for (;;) {
+    const response = await sessionFetch(`/api/uploads/${id}`, {
+      method: "PATCH",
+      headers: {
+        "Tus-Resumable": "1.0.0",
+        "Content-Type": "application/offset+octet-stream",
+        "Upload-Offset": String(length),
+      },
+    });
+    if (response.status === 204) return;
+    // Still assembling (409), the rate (429) or a passing server error.
+    if (
+      response.status === 409 ||
+      response.status === 429 ||
+      response.status >= 500
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, ASSEMBLY_POLL_MS));
+      continue;
+    }
+    const text = await response.text().catch(() => "");
+    throw new ApiError(
+      response.status === 404
+        ? "The upload is gone: it expired or its bytes did not match their SHA-256. Send the file again."
+        : text || `Upload failed (${response.status})`,
+      response.status,
+      true,
+    );
+  }
+}
+
 /**
  * Uploads `file` and resolves with its upload id once every byte arrived and
- * the server checked its SHA-256. An interrupted upload of the same file in
- * this browser resumes where it stopped.
+ * the server assembled it and checked its SHA-256. An interrupted upload of
+ * the same file in this browser resumes where it stopped.
  */
 export async function uploadFile(
+  file: File,
+  onProgress?: UploadProgress,
+): Promise<string> {
+  const id = await sendFile(file, onProgress);
+  await whenAssembled(id, file.size);
+  return id;
+}
+
+/** Sends every byte of `file` (tus 1.0) and resolves with its upload id. */
+async function sendFile(
   file: File,
   onProgress?: UploadProgress,
 ): Promise<string> {

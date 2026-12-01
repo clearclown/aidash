@@ -420,6 +420,8 @@ test("failed-extraction originals stay private and downloadable", async ({
   expect(writes).toEqual([
     { method: "POST", path: "/api/uploads", body: "11" },
     { method: "PATCH", path: `/api/uploads/${upload}`, body: "%PDF-broken" },
+    // An empty PATCH at the end waits until the server assembled the file.
+    { method: "PATCH", path: `/api/uploads/${upload}`, body: undefined },
     { method: "POST", path: "/api/references", body: { upload_id: upload } },
   ]);
   expect(errors).toEqual([]);
