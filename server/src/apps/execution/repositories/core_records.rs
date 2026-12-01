@@ -17,15 +17,17 @@ async fn sync_receipt_references(
 		"transfer_out" if record.data["objects_released"] == true => serde_json::json!([]),
 		"transfer_out" => record.data["description"]["files"].clone(),
 		// A delivery to the Home (ADR 0139) commits into Thread Attachments,
-		// which hold their own objects: its receipt names attachments, not
-		// stored files, so it keeps no blob reference.
-		"transfer_in"
-			if record.state == "committed"
-				&& record.data["receipt"].get("message_id").is_some() =>
-		{
-			serde_json::json!([])
-		}
-		"transfer_in" if record.state == "committed" => record.data["receipt"]["files"].clone(),
+		// which hold their own objects: an entry naming an attachment, not a
+		// stored file, keeps no blob reference.
+		"transfer_in" if record.state == "committed" => serde_json::Value::Array(
+			record.data["receipt"]["files"]
+				.as_array()
+				.into_iter()
+				.flatten()
+				.filter(|file| file.get("file_id").is_some())
+				.cloned()
+				.collect(),
+		),
 		"collaboration" => record.data["receipt"]["files"].clone(),
 		_ => return Ok(()),
 	};
