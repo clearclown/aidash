@@ -4,8 +4,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0063_drive_index_state", "knowledge")
-		.add_dependency("knowledge", "0062_drive_index")
+	Migration::new("0064_drive_index_state", "knowledge")
+		.add_dependency("knowledge", "0063_drive_index")
 		.state_only(true)
 		.add_operation(Operation::CreateTable {
 			name: "drive_index_requests".into(),

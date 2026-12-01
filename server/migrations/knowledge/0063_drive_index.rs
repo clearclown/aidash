@@ -2,10 +2,10 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0062_drive_index", "knowledge")
+	Migration::new("0063_drive_index", "knowledge")
 		.atomic(true)
 		.database_only(true)
-		.add_dependency("knowledge", "0061_keyless_openai_compatible")
+		.add_dependency("knowledge", "0062_thread_index_fallback")
 		.add_dependency("execution", "0175_node_drives")
 		.add_operation(Operation::CreateTable {
 			name: "drive_index_requests".into(),
@@ -54,7 +54,7 @@ pub(super) fn migration() -> Migration {
 		})
 		// Reinhardt has no operations for forced PostgreSQL row-level security.
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0062_drive_index.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0062_drive_index.sql").into()),
+			sql: include_str!("sql/forward/0063_drive_index.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0063_drive_index.sql").into()),
 		})
 }

@@ -105,6 +105,16 @@ fn openapi_distinguishes_input_defaults_from_serialized_responses(document: Valu
 			["schema"],
 		json!({"$ref":"#/components/schemas/RunDetails"})
 	);
+	let details = &schemas["RunDetails"];
+	for next in ["next_stints_after", "next_model_calls_after"] {
+		assert!(details["properties"][next].is_object());
+		assert!(
+			!details["required"]
+				.as_array()
+				.unwrap()
+				.contains(&json!(next))
+		);
+	}
 	for field in [
 		"source_contributions",
 		"source_selections",
@@ -308,6 +318,11 @@ fn openapi_separates_the_subject_and_safety_stop_management_contracts(document: 
 	"/api/tenants/{tenant}/nodes/{node}/registration-history",
 	"get",
 	&[("after", false), ("limit", false)]
+)]
+#[case(
+	"/api/executions/{id}",
+	"get",
+	&[("offset", false), ("stints_after", false), ("model_calls_after", false)]
 )]
 fn openapi_declares_the_node_and_paging_queries(
 	document: Value,

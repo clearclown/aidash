@@ -1,5 +1,11 @@
 # Aidash native migration history
 
+`knowledge/0062_thread_index_fallback` (after `knowledge/0061_keyless_openai_compatible`)
+adds `thread_index_fallback` to `memory_model_attempts` (#1132). The first
+required model attempt at each ordinal records whether optional Thread index
+search fell back to keywords, including after a successful embedding.
+Existing attempts default to `false` and keep their previous replay behavior.
+
 `knowledge/0060_engine_job_error_detail` (after `knowledge/0059_threads_state`)
 adds two columns to `memory_engine_jobs` (#1163): the nullable `text`
 `last_error_detail`, the error text that ended the last attempt (at most 512
@@ -96,7 +102,7 @@ Reversal recreates the empty receipt table and restores its database-only
 constraints, index, and forced Tenant policy. Reinhardt cannot express the
 row-level policy, so the migration uses SQL assets.
 
-`execution/0170_goal_judge_calls` (after `execution/0168_activation_stream_model_state`)
+`execution/0170_goal_judge_calls` (after `execution/0169_auxiliary_dispatch_deployment`)
 through `0173_authorization_read_model_state`
 add Goal judgment and Outside Versions and retire the Completion Gate. The
 Goal registry validator runs after Registry pruning at `registry/0094`;
@@ -106,9 +112,9 @@ Goal registry validator runs after Registry pruning at `registry/0094`;
 `execution/0175_node_drives` through `0179_drive_tool_contract` add Node Drives,
 versioned manifests, trash, resumable uploads, publication jobs and read
 dependencies. The migration backfills Drive ownership for existing Nodes,
-and the Node insert trigger creates a Drive for each new Node. `knowledge/0062_drive_index`
-(after `knowledge/0061_keyless_openai_compatible`) and
-`0063_drive_index_state` add the Drive index and its model state. SQL assets
+and the Node insert trigger creates a Drive for each new Node. `knowledge/0063_drive_index`
+(after `knowledge/0062_thread_index_fallback`) and
+`0064_drive_index_state` add the Drive index and its model state. SQL assets
 define the Node trigger, forced Tenant row policies and PostgreSQL validators
 because Reinhardt has no typed operations for them. Reversing the tool
 contract requires removing persisted Drive tool definitions and Agent
@@ -1198,3 +1204,10 @@ position migration (#1203). It removes `activation_published` only from the
 logical ORM state; PostgreSQL retains the composite partial index for pending,
 published activations. The ORM does not declare this physical lookup index, so
 `makemigrations --check --dry-run` must not propose dropping it.
+
+`execution/0169_auxiliary_dispatch_deployment` records the dispatching
+Deployment on new auxiliary Usage Records. Recovery scopes attributed rows
+to that Deployment. Earlier Usage Records have no attribution and remain
+eligible for deadline-based recovery under their original single-Deployment
+database ownership. Recover those rows before sharing a database across
+Deployments.

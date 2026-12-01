@@ -439,8 +439,8 @@ impl Plugin {
 	}
 }
 pub use arguments::check_call_arguments;
-use arguments::parse;
 pub(crate) use arguments::validate_arguments;
+use arguments::{parse, parse_memory_arguments};
 
 pub struct Builtin {
 	pub name: &'static str,
@@ -780,8 +780,8 @@ impl Builtin {
 				)
 			}
 			"memory_mutate" => {
+				let mut input: MemoryMutationInput = parse_memory_arguments(&self.schema, &input)?;
 				let result = async {
-					let mut input: MemoryMutationInput = serde_json::from_value(input)?;
 					let builtin = builtin_memory(ctx.run);
 					if input.changes.iter().any(|change| matches!(change,
 						aidash_domain::memory::Change::Add { content, .. } | aidash_domain::memory::Change::Correct { content, .. }
@@ -802,13 +802,11 @@ impl Builtin {
 				memory_tool_result(ctx.run, result)
 			}
 			"memory_recall" | "memory_reflect" => {
-				let result = async {
-					let query = serde_json::from_value(input)?;
-					ctx.operations
-						.memory_recall(key, &query, self.name == "memory_reflect")
-						.await
-				}
-				.await;
+				let query = parse_memory_arguments(&self.schema, &input)?;
+				let result = ctx
+					.operations
+					.memory_recall(key, &query, self.name == "memory_reflect")
+					.await;
 				memory_tool_result(ctx.run, result)
 			}
 			"connection_request" => {

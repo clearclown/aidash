@@ -3,7 +3,7 @@ use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
 	Migration::new("0170_goal_judge_calls", "execution")
-		.add_dependency("execution", "0168_activation_stream_model_state")
+		.add_dependency("execution", "0169_auxiliary_dispatch_deployment")
 		.atomic(true)
 		// Reinhardt cannot replace an existing named PostgreSQL check in place.
 		.add_operation(Operation::RunSQL {

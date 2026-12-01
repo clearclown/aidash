@@ -205,6 +205,7 @@ impl ToolOperations for Operations {
 		_query: &aidash_domain::memory::RecallQuery,
 		_reflect: bool,
 	) -> Result<Value> {
+		self.record("memory.recall");
 		Err(Error::SemanticUnavailable)
 	}
 	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
@@ -337,6 +338,50 @@ async fn builtin_memory_failures_are_tool_data(mut fixture: Fixture) {
 		.await
 		.unwrap();
 	assert_eq!(result["error"]["kind"], "memory_unavailable");
+}
+
+#[rstest]
+#[case("memory_mutate", json!({"changes":[{"operation":"delete","id":Uuid::nil()}]}), "expected_revision")]
+#[case("memory_mutate", json!({"changes":[{"operation":"delete","id":Uuid::nil(),"expected_revision":false}]}), "/changes/0/expected_revision")]
+#[case("memory_mutate", json!({"changes":[{"operation":"delete","id":Uuid::nil(),"expected_revision":1.0}]}), "/changes/0/expected_revision")]
+#[case("memory_mutate", json!({"changes":[{"operation":false,"id":Uuid::nil(),"expected_revision":1}]}), "/changes/0/operation")]
+#[case("memory_recall", json!({"text":"question","kinds":[],"max_tokens":100.0}), "/max_tokens")]
+#[case("memory_reflect", json!({"text":"question","kinds":[],"max_tokens":100,"time":{"start":false,"end":"2026-11-30T00:00:00Z"}}), "/time/start")]
+#[case("memory_reflect", json!({"text":"question","kinds":[],"max_tokens":100,"time":{"start":"invalid-date","end":"2026-11-30T00:00:00Z"}}), "/time/start")]
+#[tokio::test]
+async fn memory_argument_errors_are_rejected_before_dispatch(
+	mut fixture: Fixture,
+	#[values(true, false)] builtin: bool,
+	#[case] tool: &str,
+	#[case] input: Value,
+	#[case] field: &str,
+) {
+	let node = "aidash://fixture";
+	let mut agent = crate::test_support::agent("agent");
+	let mut entries = crate::test_support::builtin_entries(node);
+	if !builtin {
+		agent.config["bindings"] = json!([crate::test_support::binding("memory", node, "native")]);
+		entries.extend(crate::test_support::native_memory_entries());
+	}
+	fixture.run.context.binding_snapshot = Some(Box::new(crate::test_support::resolve(
+		node, &agent, false, entries,
+	)));
+	let result = builtins()[tool]
+		.invoke(
+			&ToolContext {
+				operations: &fixture.operations,
+				run: &fixture.run,
+			},
+			input,
+			"invalid-memory-arguments",
+		)
+		.await;
+	let Err(Error::Invalid(message)) = result else {
+		panic!("expected a Rejected Call, got {result:?}");
+	};
+	assert!(message.starts_with("invalid arguments: "), "{message}");
+	assert!(message.contains(field), "expected {field} in {message}");
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
 }
 
 #[rstest]

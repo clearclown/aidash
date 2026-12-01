@@ -200,6 +200,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0166_scope_connection_debits"),
 	("execution", "0167_activation_stream_position"),
 	("execution", "0168_activation_stream_model_state"),
+	("execution", "0169_auxiliary_dispatch_deployment"),
 	("execution", "0180_unorder_runs"),
 	("execution", "0181_unordered_run_bindings"),
 	("execution", "0182_unpin_live_previews"),
@@ -218,6 +219,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0059_threads_state"),
 	("knowledge", "0060_engine_job_error_detail"),
 	("knowledge", "0061_keyless_openai_compatible"),
+	("knowledge", "0062_thread_index_fallback"),
 	("federation", "0030_threads"),
 	("federation", "0031_transaction_parts"),
 	("federation", "0032_transaction_parts_state"),
@@ -300,6 +302,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0166_scope_connection_debits"),
 	("execution", "0167_activation_stream_position"),
 	("execution", "0168_activation_stream_model_state"),
+	("execution", "0169_auxiliary_dispatch_deployment"),
 	("execution", "0180_unorder_runs"),
 	("execution", "0181_unordered_run_bindings"),
 	("execution", "0182_unpin_live_previews"),
@@ -318,6 +321,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0059_threads_state"),
 	("knowledge", "0060_engine_job_error_detail"),
 	("knowledge", "0061_keyless_openai_compatible"),
+	("knowledge", "0062_thread_index_fallback"),
 	("federation", "0030_threads"),
 	("federation", "0031_transaction_parts"),
 	("federation", "0032_transaction_parts_state"),
@@ -391,6 +395,7 @@ async fn reverse_task_executions(
 		"0166_scope_connection_debits",
 		"0167_activation_stream_position",
 		"0168_activation_stream_model_state",
+		"0169_auxiliary_dispatch_deployment",
 	] {
 		renamed.push(source.get_migration("execution", name).await.unwrap());
 	}
@@ -416,8 +421,8 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0177_drive_model_state"),
 	("execution", "0178_drive_departed_folders"),
 	("execution", "0179_drive_tool_contract"),
-	("knowledge", "0062_drive_index"),
-	("knowledge", "0063_drive_index_state"),
+	("knowledge", "0063_drive_index"),
+	("knowledge", "0064_drive_index_state"),
 ];
 
 async fn history_size() -> usize {
@@ -513,7 +518,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("registry"), ["0094_thread_target_kind_state"]);
 	assert_eq!(head("identity"), ["0123_goal_judge_model"]);
 	assert_eq!(head("execution"), ["0184_retire_area_holds"]);
-	assert_eq!(head("knowledge"), ["0063_drive_index_state"]);
+	assert_eq!(head("knowledge"), ["0064_drive_index_state"]);
 	assert_eq!(head("workspaces"), ["0074_thread_scratch_wipes"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
@@ -920,6 +925,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0166_scope_connection_debits"),
 			("execution", "0167_activation_stream_position"),
 			("execution", "0168_activation_stream_model_state"),
+			("execution", "0169_auxiliary_dispatch_deployment"),
 			("execution", "0180_unorder_runs"),
 			("execution", "0181_unordered_run_bindings"),
 			("execution", "0182_unpin_live_previews"),
@@ -935,6 +941,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
 			("knowledge", "0061_keyless_openai_compatible"),
+			("knowledge", "0062_thread_index_fallback"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -2767,6 +2774,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0166_scope_connection_debits"),
 			("execution", "0167_activation_stream_position"),
 			("execution", "0168_activation_stream_model_state"),
+			("execution", "0169_auxiliary_dispatch_deployment"),
 			("execution", "0180_unorder_runs"),
 			("execution", "0181_unordered_run_bindings"),
 			("execution", "0182_unpin_live_previews"),
@@ -2785,6 +2793,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
 			("knowledge", "0061_keyless_openai_compatible"),
+			("knowledge", "0062_thread_index_fallback"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -5485,6 +5494,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0059_threads_state"),
 	("knowledge", "0060_engine_job_error_detail"),
 	("knowledge", "0061_keyless_openai_compatible"),
+	("knowledge", "0062_thread_index_fallback"),
 	("federation", "0030_threads"),
 	("federation", "0031_transaction_parts"),
 	("federation", "0032_transaction_parts_state"),
@@ -5510,6 +5520,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0094_thread_target_kind_state"),
 	("execution", "0167_activation_stream_position"),
 	("execution", "0168_activation_stream_model_state"),
+	("execution", "0169_auxiliary_dispatch_deployment"),
 	("execution", "0180_unorder_runs"),
 	("execution", "0181_unordered_run_bindings"),
 	("execution", "0182_unpin_live_previews"),
@@ -6096,6 +6107,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0166_scope_connection_debits"),
 			("execution", "0167_activation_stream_position"),
 			("execution", "0168_activation_stream_model_state"),
+			("execution", "0169_auxiliary_dispatch_deployment"),
 			("execution", "0180_unorder_runs"),
 			("execution", "0181_unordered_run_bindings"),
 			("execution", "0182_unpin_live_previews"),
@@ -6111,6 +6123,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
 			("knowledge", "0061_keyless_openai_compatible"),
+			("knowledge", "0062_thread_index_fallback"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -6220,6 +6233,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0166_scope_connection_debits"),
 			("execution", "0167_activation_stream_position"),
 			("execution", "0168_activation_stream_model_state"),
+			("execution", "0169_auxiliary_dispatch_deployment"),
 			("execution", "0180_unorder_runs"),
 			("execution", "0181_unordered_run_bindings"),
 			("execution", "0182_unpin_live_previews"),
@@ -6235,6 +6249,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
 			("knowledge", "0061_keyless_openai_compatible"),
+			("knowledge", "0062_thread_index_fallback"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -6352,6 +6367,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0166_scope_connection_debits"),
 			("execution", "0167_activation_stream_position"),
 			("execution", "0168_activation_stream_model_state"),
+			("execution", "0169_auxiliary_dispatch_deployment"),
 			("execution", "0180_unorder_runs"),
 			("execution", "0181_unordered_run_bindings"),
 			("execution", "0182_unpin_live_previews"),
@@ -6367,6 +6383,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
 			("knowledge", "0061_keyless_openai_compatible"),
+			("knowledge", "0062_thread_index_fallback"),
 			("federation", "0030_threads"),
 			("federation", "0031_transaction_parts"),
 			("federation", "0032_transaction_parts_state"),
@@ -6915,6 +6932,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0166_scope_connection_debits"),
 			("execution", "0167_activation_stream_position"),
 			("execution", "0168_activation_stream_model_state"),
+			("execution", "0169_auxiliary_dispatch_deployment"),
 			("execution", "0180_unorder_runs"),
 			("execution", "0181_unordered_run_bindings"),
 			("execution", "0182_unpin_live_previews"),
@@ -7058,6 +7076,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0166_scope_connection_debits"),
 			("execution", "0167_activation_stream_position"),
 			("execution", "0168_activation_stream_model_state"),
+			("execution", "0169_auxiliary_dispatch_deployment"),
 			("execution", "0180_unorder_runs"),
 			("execution", "0181_unordered_run_bindings"),
 			("execution", "0182_unpin_live_previews"),
@@ -7334,6 +7353,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0166_scope_connection_debits"),
 			("execution", "0167_activation_stream_position"),
 			("execution", "0168_activation_stream_model_state"),
+			("execution", "0169_auxiliary_dispatch_deployment"),
 			("execution", "0180_unorder_runs"),
 			("execution", "0181_unordered_run_bindings"),
 			("execution", "0182_unpin_live_previews"),
@@ -7776,6 +7796,7 @@ async fn keyless_definitions_move_to_openai_compatible_and_reverse(
 		.migrate_excluding(&[
 			("registry", "0083_keyless_openai_compatible"),
 			("knowledge", "0061_keyless_openai_compatible"),
+			("knowledge", "0062_thread_index_fallback"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -7932,6 +7953,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0166_scope_connection_debits"),
 			("execution", "0167_activation_stream_position"),
 			("execution", "0168_activation_stream_model_state"),
+			("execution", "0169_auxiliary_dispatch_deployment"),
 			("execution", "0180_unorder_runs"),
 			("execution", "0181_unordered_run_bindings"),
 			("execution", "0182_unpin_live_previews"),
