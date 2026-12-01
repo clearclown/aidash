@@ -39,4 +39,8 @@ The provider puts its tool definitions before any `input`, so the salt cannot co
 - before the move, the most common shared read was the 2,816-token tool block;
 - after it, 50 of 114 calls read the 8,192-token prefix that ends after the instructions, and 1 read the tool block, most likely from an entry written before the move.
 
-The OpenRouter Responses route puts the salt in top-level `instructions` as well. It is tracked in #1199.
+## Amendment (2026-11-30, #1199)
+
+The OpenRouter Responses route (`wire_api = responses`) also sends the Tenant Cache Salt and the instructions together in the first `input` item, a `developer` message, and sends top-level `instructions` empty. When the request has a salt, it is the first line of that message. This puts the salt before the conversation history in the request sent to OpenRouter. OpenRouter's forwarding and the upstream cache behavior remain to be verified with a live probe.
+
+The OpenRouter Chat route continues to send the salt as the first line of its `system` message.
