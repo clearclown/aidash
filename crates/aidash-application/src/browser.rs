@@ -148,6 +148,13 @@ impl BrowserSessions {
 			}) => Err(Error::Invalid(format!(
 				"BROWSER_REQUEST_INVALID: {message}"
 			))),
+			Err(ExecutionPodError::Remote { code, message }) if outcome_unknown(&code) => {
+				// The Runner sent the call but lost its answer: reconciled, never resent.
+				tracing::warn!(%run, tool, %code, "browser call outcome unknown");
+				Err(Error::External(format!(
+					"BROWSER_OUTCOME_UNKNOWN: {message}"
+				)))
+			}
 			Err(ExecutionPodError::Remote { code, message }) => {
 				Err(Error::Invalid(format!("BROWSER_ERROR: {code}: {message}")))
 			}
@@ -239,6 +246,11 @@ fn unsent(code: &ExecutionPodErrorCode) -> bool {
 	UNSENT_CODES.contains(&code.to_string().as_str())
 }
 
+/// Runner codes saying the call may have run in the browser but its answer was lost.
+fn outcome_unknown(code: &ExecutionPodErrorCode) -> bool {
+	matches!(code, ExecutionPodErrorCode::Unknown(code) if code == "browser_call_failed")
+}
+
 fn not_delivered(cause: impl std::fmt::Display) -> Error {
 	Error::ToolNotDelivered {
 		message: format!("the Agent Browser is unavailable: {cause}"),
@@ -280,7 +292,9 @@ async fn ensure_started(state: &mut RunBrowser, run: Uuid) -> Result<()> {
 	let started = pod
 		.runtime
 		.browser_start(&BrowserStartRequest {
-			operation_id: format!("browser-{run}"),
+			// The Runner keys commands by canonical UUID and answers a reused id with its old
+			// (possibly ended) command, so every start needs a fresh one.
+			operation_id: Uuid::now_v7().to_string(),
 			scratch_space_id: pod.scratch_space_id().to_owned(),
 			run_id: run.to_string(),
 			proxy_credential: pod.browser_credential.clone(),

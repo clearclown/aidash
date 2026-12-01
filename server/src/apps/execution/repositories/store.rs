@@ -3956,9 +3956,10 @@ impl Store {
 		let stdio = self.stdio_sessions.clone();
 		let browser = self.browser_sessions.clone();
 		tokio::spawn(async move {
+			// The browser first: the stdio close stops every Runner MCP session, the browser's too.
+			browser.close(run).await;
 			aidash_application::ports::tools::PluginSessions::close(sessions.as_ref(), run).await;
 			stdio.close(run).await;
-			browser.close(run).await;
 		});
 	}
 

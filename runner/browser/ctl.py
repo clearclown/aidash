@@ -109,11 +109,10 @@ def call(run_id, seconds, request):
     module = load_mcp_session()
     message = {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
                'params': {'name': request['tool'], 'arguments': request.get('arguments', {})}}
-    try:
-        response = module.call('/run/aidash/mcp-browser-%s.sock' % tokens.check_run_id(run_id), message, seconds)
-    except RuntimeError as error:
-        # The MCP bridge closes the session on a timeout or a broken stream; report it as a tool error.
-        return {'content': [{'type': 'text', 'text': str(error)[:2000]}], 'is_error': True}
+    # A RuntimeError here means the MCP bridge lost the answer (a timeout or a broken stream) after
+    # the call may have run: it propagates and ctl exits non-zero, so the outcome is reported
+    # unknown and the call is reconciled instead of being retried as an ordinary tool error.
+    response = module.call('/run/aidash/mcp-browser-%s.sock' % tokens.check_run_id(run_id), message, seconds)
     return apply_tab_cap(run_id, tool_result(response))
 
 

@@ -169,8 +169,31 @@ impl Service {
 			.inspect_err(|_| tracing::warn!("a Saved Site Sign-in cannot be parsed"))
 			.ok()
 	}
-	/// Destroys every version of a resource but the pinned one, after a save
-	/// moved the pin. A failure leaves a stale version for the next save.
+	/// After a save committed its new pins: destroys the other versions of the resources it
+	/// wrote. A destroyed version cannot be restored, so this runs only once the pins are
+	/// committed, under the person's lock again, and keeps the pin the store holds now (a later
+	/// save may have moved it) — never one this save merely remembers. A failure leaves stale
+	/// versions for the next save.
+	async fn drop_unpinned_versions(&self, tenant: &str, person: &str, moved: Vec<String>) {
+		let result = async {
+			let mut scope = self.repository.begin(tenant, person).await?;
+			let rows = scope.list().await?;
+			for resource in &moved {
+				// A row deleted meanwhile destroyed its whole resource already.
+				if let Some(row) = rows.iter().find(|row| &row.secret_resource == resource) {
+					self.drop_old_versions(tenant, resource, &row.pinned_version)
+						.await;
+				}
+			}
+			scope.commit().await
+		}
+		.await;
+		if result.is_err() {
+			tracing::warn!("old Saved Site Sign-in versions were not checked");
+		}
+	}
+	/// Destroys every version of a resource but the pinned one. Called with the person's lock
+	/// held. A failure leaves a stale version for the next save.
 	async fn drop_old_versions(&self, tenant: &str, resource: &str, keep: &str) {
 		let result = async {
 			for version in self.store.versions(tenant, resource).await? {
@@ -194,15 +217,17 @@ impl SiteSignins for Service {
 		let Some(reader) = &self.reader else {
 			return Ok(None);
 		};
+		// The person's lock is held until the pinned versions are read, so a concurrent save
+		// cannot destroy a version this load is about to read.
 		let mut scope = self.repository.begin(tenant, person).await?;
 		let rows = scope.list().await?;
-		scope.commit().await?;
 		let mut slices = Vec::new();
 		for row in &rows {
 			if let Some(slice) = self.read_slice(reader.as_ref(), row).await {
 				slices.push(slice);
 			}
 		}
+		scope.commit().await?;
 		let state = StorageState::join(slices).without_expired(now());
 		Ok((!state.is_empty()).then(|| state.to_value()))
 	}
@@ -302,16 +327,16 @@ impl SiteSignins for Service {
 					subject: person.into(),
 					domain,
 					secret_resource: resource.clone(),
-					pinned_version: pinned.clone(),
+					pinned_version: pinned,
 					size_bytes: size,
 					saved_at: Utc::now(),
 				})
 				.await?;
-			moved.push((resource, pinned));
+			moved.push(resource);
 		}
 		scope.commit().await?;
-		for (resource, pinned) in moved {
-			self.drop_old_versions(tenant, &resource, &pinned).await;
+		if !moved.is_empty() {
+			self.drop_unpinned_versions(tenant, person, moved).await;
 		}
 		Ok(())
 	}

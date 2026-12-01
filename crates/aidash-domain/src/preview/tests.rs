@@ -185,7 +185,7 @@ fn a_session_stops_at_its_cookie_lifetime() {
 fn a_handover_screen_opens_the_novnc_client_with_its_token() {
 	assert_eq!(
 		handover_landing("a-b_c"),
-		"/vnc.html?autoconnect=1&resize=scale&path=websockify%3Ftoken%3Da-b_c"
+		"/vnc.html?autoconnect=1&reconnect=1&reconnect_delay=1000&resize=scale&path=websockify%3Ftoken%3Da-b_c"
 	);
 	assert_eq!(
 		PreviewKind::Handover {

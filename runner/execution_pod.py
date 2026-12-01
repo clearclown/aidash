@@ -472,6 +472,8 @@ class ExecutionPodController:
         self.process_proxies = {}
         self.preview_starts = Counter()
         self.mcp_locks = {}
+        # Runs whose browser start this Runner is running now.
+        self.browser_starts = set()
         self.left_result_keys = {}
         self.live_output = {}
         self.foreground_jobs = {}
@@ -2650,11 +2652,7 @@ print(json.dumps(r))'''
                            *BROWSER_CTL, action, record['run_id'], *args), data=data, check=False, timeout=timeout)
 
     def start_browser(self, request):
-        import json
         import re
-        import secrets
-        import shlex
-        import time
         operation, run_id = request.get('operation_id'), request.get('run_id')
         scratch, credential = request.get('scratch_space_id'), request.get('proxy_credential')
         state = request.get('storage_state')
@@ -2665,13 +2663,33 @@ print(json.dumps(r))'''
                 or (state is not None and (not isinstance(state, dict) or not isinstance(state.get('cookies', []), list)
                                            or not isinstance(state.get('origins', []), list)))):
             raise ValueError('invalid browser start request')
+        with self.lock:
+            if run_id in self.browser_starts:
+                # A retried start (its caller lost the answer) must not start a second browser.
+                raise ExecutionPodError('browser_starting', 'The browser is still starting')
+            self.browser_starts.add(run_id)
+        try:
+            return self._start_browser(run_id, operation, scratch, credential, state, runs_path)
+        finally:
+            with self.lock:
+                self.browser_starts.discard(run_id)
+
+    def _start_browser(self, run_id, operation, scratch, credential, state, runs_path):
+        import json
+        import secrets
+        import shlex
+        import time
         try:
             self._browser_record(run_id)
             link = json.loads(runs_path.read_bytes())
-            # Start is idempotent per Run: the running browser answers again and storage_state is ignored.
-            return {key: link[key] for key in ('handover_port', 'handover_token', 'display')}
         except (ExecutionPodError, KeyError, ValueError):
-            pass
+            link = None
+        if link is not None:
+            if 'handover_port' in link:
+                # Start is idempotent per Run: the running browser answers again and storage_state is ignored.
+                return {key: link[key] for key in ('handover_port', 'handover_token', 'display')}
+            # A start no longer running here (the Runner restarted) left it half started: replace it.
+            self._abandon_browser(run_id, link['operation_id'])
         refresh = getattr(self.backend, 'ensure_v2_network_policy', None)
         if refresh is not None:
             refresh()
@@ -2794,12 +2812,16 @@ print(json.dumps(r))'''
         try:
             record = self._read_command(link['operation_id'])
             self.stop_background(link['operation_id'])
+        except ExecutionPodError as error:
+            # Only proof that the browser is already gone counts as stopped; any other failure
+            # keeps the record so a later stop can try again.
+            if error.code not in ('command_not_found', 'pod_interrupted'):
+                raise
+        else:
             try:
                 self._browser_exec(record, 'cleanup', timeout=15)
             except Exception:
                 pass
-        except ExecutionPodError:
-            pass
         self._browser_runs_path(run_id).unlink(missing_ok=True)
         return {'storage_state': state}
 

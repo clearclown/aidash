@@ -75,29 +75,55 @@ def pid_alive(pid):
         return True
 
 
+class slots_locked:
+    """The Pod-wide lock every supervisor holds while it takes or frees a slot, so a slot
+    another supervisor is still claiming is never seen as free."""
+
+    def __init__(self, root):
+        self.base = os.path.join(root, 'slots')
+
+    def __enter__(self):
+        import fcntl
+        os.makedirs(self.base, mode=0o700, exist_ok=True)
+        self.fd = os.open(os.path.join(self.base, '.lock'), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self.base
+
+    def __exit__(self, *_):
+        os.close(self.fd)  # closing releases the lock
+
+
 def allocate_slot(root=ROOT, slots=SLOTS):
     """Take the lowest free slot of this Pod; a slot whose process is gone is reclaimed."""
-    base = os.path.join(root, 'slots')
-    os.makedirs(base, mode=0o700, exist_ok=True)
-    for slot in range(slots):
-        path = os.path.join(base, str(slot))
-        try:
-            os.mkdir(path, 0o700)
-        except FileExistsError:
+    with slots_locked(root) as base:
+        for slot in range(slots):
+            path = os.path.join(base, str(slot))
             try:
-                with open(os.path.join(path, 'pid')) as file:
-                    if pid_alive(int(file.read())):
-                        continue
-            except (OSError, ValueError):
-                pass
-        with open(os.path.join(path, 'pid'), 'w') as file:
-            file.write(str(os.getpid()))
-        return slot
+                os.mkdir(path, 0o700)
+            except FileExistsError:
+                try:
+                    with open(os.path.join(path, 'pid')) as file:
+                        if pid_alive(int(file.read())):
+                            continue
+                except (OSError, ValueError):
+                    pass
+            write_text_atomic(os.path.join(path, 'pid'), str(os.getpid()))
+            return slot
     raise RuntimeError('no free browser slot in this Pod')
 
 
+def write_text_atomic(path, text):
+    """Write a 0600 file atomically, so a reader never sees it half written."""
+    temporary = path + '.new'
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as file:
+        file.write(text)
+    os.replace(temporary, path)
+
+
 def release_slot(slot, root=ROOT):
-    shutil.rmtree(os.path.join(root, 'slots', str(slot)), ignore_errors=True)
+    with slots_locked(root) as base:
+        shutil.rmtree(os.path.join(base, str(slot)), ignore_errors=True)
 
 
 def gateway_from_environment(environ=os.environ):
@@ -254,6 +280,9 @@ class Browser:
                      if name in self.children and self.children[name].poll() is not None), None)
 
     def stop(self):
+        # The Pod's websockify may be this supervisor's child: the Run's command supervisor reaps
+        # every descendant anyway, so it ends here and another Run's supervisor restarts it on its
+        # next tick; open handover screens reconnect (`reconnect=1` in their noVNC URL).
         tokens.remove_token(self.run_id)
         for name in ('mcp', 'x11vnc', 'chromium', 'xvfb', 'websockify'):
             child = self.children.get(name)

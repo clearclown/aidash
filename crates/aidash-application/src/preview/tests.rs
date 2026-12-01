@@ -165,7 +165,7 @@ fn a_ticket_url_can_name_where_the_exchange_lands() {
 	let landing = aidash_domain::preview::handover_landing("tok");
 	let url = ticket_url("x.example", None, &secret, Some(&landing));
 	assert!(url.ends_with(
-		"&next=%2Fvnc.html%3Fautoconnect%3D1%26resize%3Dscale%26path%3Dwebsockify%253Ftoken%253Dtok"
+		"&next=%2Fvnc.html%3Fautoconnect%3D1%26reconnect%3D1%26reconnect_delay%3D1000%26resize%3Dscale%26path%3Dwebsockify%253Ftoken%253Dtok"
 	));
 }
 

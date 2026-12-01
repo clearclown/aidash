@@ -318,7 +318,9 @@ async fn the_first_call_starts_the_browser_with_the_person_sign_in_and_later_cal
 	assert_eq!(start.proxy_credential, "browser-credential");
 	assert_eq!(start.scratch_space_id, "space");
 	assert_eq!(start.run_id, run().to_string());
-	assert_eq!(start.operation_id, format!("browser-{}", run()));
+	// The Runner only accepts a canonical UUID as a command id.
+	let operation = Uuid::parse_str(&start.operation_id).expect("a UUID operation id");
+	assert_eq!(operation.to_string(), start.operation_id);
 	assert_eq!(start.storage_state, Some(cookie("sid")));
 	assert_eq!(*signins.loads.lock().unwrap(), 1);
 	let forwarded = pod.forwarded.lock().unwrap().clone();
@@ -381,7 +383,11 @@ async fn closing_stops_the_browser_and_saves_its_state_against_what_was_loaded()
 	call(&sessions, &host, "browser_snapshot", json!({}))
 		.await
 		.unwrap();
-	assert_eq!(pod.starts.lock().unwrap().len(), 2);
+	let starts = pod.starts.lock().unwrap().clone();
+	assert_eq!(starts.len(), 2);
+	// A restart is a new Runner command, never the ended one again.
+	assert_ne!(starts[0].operation_id, starts[1].operation_id);
+	assert!(Uuid::parse_str(&starts[1].operation_id).is_ok());
 }
 
 #[tokio::test]
@@ -524,18 +530,27 @@ async fn a_lost_answer_is_not_sent_again_and_other_runner_errors_name_their_code
 			code: ExecutionPodErrorCode::Timeout,
 			message: "slow".into(),
 		}),
+		Err(ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::Unknown("browser_call_failed".into()),
+			message: "The browser call outcome is unknown".into(),
+		}),
 	]);
 
 	// Act
 	let lost = call(&sessions, &host, "browser_click", json!({"target": "e1"})).await;
 	let invalid = call(&sessions, &host, "browser_click", json!({"target": "e1"})).await;
 	let timeout = call(&sessions, &host, "browser_click", json!({"target": "e1"})).await;
+	let unknown = call(&sessions, &host, "browser_click", json!({"target": "e1"})).await;
 
 	// Assert
 	assert!(matches!(lost, Err(Error::External(_))));
 	assert!(matches!(&invalid, Err(Error::Invalid(m)) if m.starts_with("BROWSER_REQUEST_INVALID")));
 	assert!(matches!(&timeout, Err(Error::Invalid(m)) if m.starts_with("BROWSER_ERROR: timeout")));
-	assert_eq!(pod.forwarded.lock().unwrap().len(), 3);
+	// The Runner sent the call but cannot say whether it ran: uncertain, not a tool error.
+	assert!(
+		matches!(&unknown, Err(Error::External(m)) if m.starts_with("BROWSER_OUTCOME_UNKNOWN"))
+	);
+	assert_eq!(pod.forwarded.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]

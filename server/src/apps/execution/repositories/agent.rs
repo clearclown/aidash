@@ -1554,10 +1554,12 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn close_plugin_sessions(&self, run: Uuid) {
 		use aidash_application::ports::tools::PluginSessions;
+		// The Run's Agent Browser ends with it and its state is saved for the person (ADR 0164).
+		// It closes first: closing stdio sessions stops every Runner MCP session of the Run,
+		// the browser's supervisor included, and its state could no longer be exported.
+		self.federation.store.browser_sessions.close(run).await;
 		self.federation.store.plugin_sessions.close(run).await;
 		self.federation.store.stdio_sessions.close(run).await;
-		// The Run's Agent Browser ends with it and its state is saved for the person (ADR 0164).
-		self.federation.store.browser_sessions.close(run).await;
 	}
 	async fn approval_decider(
 		&self,

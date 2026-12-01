@@ -51,7 +51,8 @@ try {
   } else {
     const state = await context.storageState();
     // Playwright only knows the origins it saw load through this connection, so also read
-    // localStorage from every open tab, which covers what the Agent browsed before.
+    // localStorage from every open tab, which covers what the Agent browsed before. An origin
+    // no tab shows any more is not read: its saved localStorage stays as it was (a known gap).
     const known = new Map(
       (state.origins ?? []).map((entry) => [entry.origin, entry]),
     );
@@ -64,8 +65,9 @@ try {
             value,
           })),
         }));
-        if (snapshot.origin !== "null" && snapshot.localStorage.length)
-          known.set(snapshot.origin, snapshot);
+        // An empty one is exported too: it tells the merge that the site cleared its storage
+        // (a sign-out), so the saved entries of that origin go.
+        if (snapshot.origin !== "null") known.set(snapshot.origin, snapshot);
       } catch {
         // A tab on a page that denies storage access (or is still loading) adds nothing.
       }

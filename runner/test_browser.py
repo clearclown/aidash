@@ -173,6 +173,19 @@ class SessionHelperTest(unittest.TestCase):
             with self.subTest(bad=list(bad)), self.assertRaises(ValueError):
                 session.validate_request(bad)
 
+    def test_a_lost_mcp_answer_is_not_reported_as_a_tool_error(self):
+        # The bridge's RuntimeError (timeout, broken stream) must make ctl exit non-zero, so the
+        # Runner reports the outcome unknown instead of an ordinary tool error.
+        def lost(*_):
+            raise RuntimeError('MCP call timed out; session closed')
+        original = ctl.load_mcp_session
+        ctl.load_mcp_session = lambda: SimpleNamespace(call=lost)
+        try:
+            with self.assertRaises(RuntimeError):
+                ctl.call(RUN, 5, {'tool': 'browser_click', 'arguments': {}})
+        finally:
+            ctl.load_mcp_session = original
+
     def test_the_mcp_result_is_flattened_and_errors_are_flagged(self):
         self.assertEqual(ctl.tool_result({'result': {'content': [{'type': 'text', 'text': 'ok'}]}}),
                          {'content': [{'type': 'text', 'text': 'ok'}], 'is_error': False})
@@ -289,6 +302,58 @@ class BrowserEndpointTest(unittest.TestCase):
             self.assertEqual(stopped, [OPERATION])
             self.assertFalse((pods.backend.root / 'browser-runs' / (RUN + '.json')).exists())
             self.assertEqual(pods.stop_browser(RUN), {'storage_state': None})  # idempotent
+
+    def test_an_unconfirmed_stop_keeps_the_browser_for_a_later_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pods = controller(tmp)
+            link(pods, RECORD)
+            pods.backend.kube = lambda *a, **k: SimpleNamespace(returncode=1, stdout=b'', stderr=b'')
+
+            def fails(operation):
+                raise ExecutionPodError('stop_failed', 'Could not stop background process')
+            pods.stop_background = fails
+            with self.assertRaises(ExecutionPodError) as caught:
+                pods.stop_browser(RUN)
+            self.assertEqual(caught.exception.code, 'stop_failed')
+            self.assertTrue((pods.backend.root / 'browser-runs' / (RUN + '.json')).exists())
+
+    def test_a_browser_already_gone_counts_as_stopped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pods = controller(tmp)
+            link(pods, RECORD)
+            pods.backend.kube = lambda *a, **k: SimpleNamespace(returncode=1, stdout=b'', stderr=b'')
+
+            def gone(operation):
+                raise ExecutionPodError('pod_interrupted', 'The original Execution Pod is unavailable')
+            pods.stop_background = gone
+            self.assertEqual(pods.stop_browser(RUN), {'storage_state': None})
+            self.assertFalse((pods.backend.root / 'browser-runs' / (RUN + '.json')).exists())
+
+    def test_a_retried_start_while_one_runs_starts_no_second_browser(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pods = controller(tmp)
+            pods.browser_starts.add(RUN)
+            request = {'operation_id': OPERATION, 'scratch_space_id': 'space-1', 'run_id': RUN,
+                       'proxy_credential': 'cred_1', 'storage_state': None}
+            with self.assertRaises(ExecutionPodError) as caught:
+                pods.start_browser(request)
+            self.assertEqual(caught.exception.code, 'browser_starting')
+            self.assertEqual(pods.backend.calls, [])
+            self.assertIn(RUN, pods.browser_starts)  # the running start still owns it
+
+    def test_a_half_started_browser_no_start_owns_is_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pods = controller(tmp)
+            link(pods, RECORD)  # linked and running, but without the answer of a finished start
+            abandoned = []
+            pods._abandon_browser = lambda run, operation: abandoned.append(operation)
+            pods.submit_command = lambda *a, **k: (_ for _ in ()).throw(ExecutionPodError('stop', 'here'))
+            fresh = '22222222-2222-4222-8222-222222222222'
+            with self.assertRaises(ExecutionPodError):
+                pods.start_browser({'operation_id': fresh, 'scratch_space_id': 'space-1', 'run_id': RUN,
+                                    'proxy_credential': 'cred_1', 'storage_state': None})
+            self.assertEqual(abandoned, [OPERATION])
+            self.assertNotIn(RUN, pods.browser_starts)
 
     def test_state_export_failure_is_generic(self):
         with tempfile.TemporaryDirectory() as tmp:

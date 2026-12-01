@@ -311,12 +311,14 @@ pub fn label_of(host: &str, domain: &str) -> Option<String> {
 }
 
 /// The page the Browser Handover screen opens: the Pod's noVNC client, joined
-/// to the Run's screen by its routing token (ADR 0163).
+/// to the Run's screen by its routing token (ADR 0163). The Pod's one screen
+/// router lives in some Run's browser supervisor and ends with that Run; another
+/// supervisor starts it again within seconds, so the client reconnects.
 pub fn handover_landing(screen_token: &str) -> String {
 	let path: String =
 		url::form_urlencoded::byte_serialize(format!("websockify?token={screen_token}").as_bytes())
 			.collect();
-	format!("/vnc.html?autoconnect=1&resize=scale&path={path}")
+	format!("/vnc.html?autoconnect=1&reconnect=1&reconnect_delay=1000&resize=scale&path={path}")
 }
 
 /// Whether `next` may be a ticket exchange's landing path: an absolute path of
