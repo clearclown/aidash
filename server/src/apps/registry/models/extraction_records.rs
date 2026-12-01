@@ -211,10 +211,33 @@ pub struct Claimed {
 
 /// Claim the next extraction no worker holds, across Tenants, for `lease`.
 /// The caller's transaction is in a Deployment scope.
+///
+/// An extraction whose last claim lapsed was not settled by the worker that
+/// held it: the worker stopped, or could neither store a result nor say why.
+/// It is counted as a wait and tried again after the next backoff, not at
+/// once, so a document that makes its worker fail is not extracted again and
+/// again without pause.
 pub(crate) async fn claim(
 	tx: &mut dyn TransactionExecutor,
 	lease: chrono::Duration,
 ) -> Result<Option<Claimed>> {
+	loop {
+		match claim_next(tx, lease).await? {
+			Next::Claimed(claimed) => return Ok(Some(claimed)),
+			Next::Lapsed => continue,
+			Next::None => return Ok(None),
+		}
+	}
+}
+
+enum Next {
+	Claimed(Claimed),
+	/// A lapsed claim was counted as a wait; look again.
+	Lapsed,
+	None,
+}
+
+async fn claim_next(tx: &mut dyn TransactionExecutor, lease: chrono::Duration) -> Result<Next> {
 	let now = chrono::Utc::now();
 	let (sql, values) = Query::select()
 		.columns(
@@ -227,6 +250,7 @@ pub(crate) async fn claim(
 				"original_size",
 				"media_type",
 				"waits",
+				"claimed_until",
 			]
 			.map(Alias::new),
 		)
@@ -248,9 +272,10 @@ pub(crate) async fn claim(
 		.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
 		.build(PostgresQueryBuilder);
 	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
-		return Ok(None);
+		return Ok(Next::None);
 	};
 	let row = QueryRow::from_backend_row(row).data;
+	let lapsed = !row["claimed_until"].is_null();
 	let invalid = || Error::Invalid("invalid Reference Document extraction".into());
 	let claimed = Claimed {
 		tenant: row["tenant"].as_str().ok_or_else(invalid)?.to_owned(),
@@ -277,6 +302,10 @@ pub(crate) async fn claim(
 			.ok_or_else(invalid)?,
 		claimed_until: now + lease,
 	};
+	if lapsed {
+		lapse(tx, &claimed, now).await?;
+		return Ok(Next::Lapsed);
+	}
 	let mut update = Query::update();
 	update.table(table()).value(
 		Alias::new("claimed_until"),
@@ -285,7 +314,39 @@ pub(crate) async fn claim(
 	held(&mut update, &claimed, None);
 	let (sql, values) = update.build(PostgresQueryBuilder);
 	tx.execute(&sql, convert_values(values)).await?;
-	Ok(Some(claimed))
+	Ok(Next::Claimed(claimed))
+}
+
+/// Count a lapsed claim as a wait: release it and try again after the next
+/// backoff, as [`unfinished`] does for a wait the worker reported.
+async fn lapse(
+	tx: &mut dyn TransactionExecutor,
+	claimed: &Claimed,
+	now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+	use aidash_domain::registry::knowledge::extraction::retry_delay_seconds;
+	let delay = i64::try_from(retry_delay_seconds(claimed.waits)).unwrap_or(i64::MAX);
+	let mut update = Query::update();
+	update
+		.table(table())
+		.value(Alias::new("reason"), Expr::value("worker_lost".to_owned()))
+		.value(
+			Alias::new("claimed_until"),
+			Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
+		)
+		.value(
+			Alias::new("retry_at"),
+			Expr::value(now + chrono::Duration::seconds(delay)),
+		)
+		.value(
+			Alias::new("waits"),
+			Expr::value(i32::try_from(claimed.waits.saturating_add(1)).unwrap_or(i32::MAX)),
+		)
+		.value(Alias::new("updated_at"), Expr::value(now));
+	held(&mut update, claimed, None);
+	let (sql, values) = update.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
+	Ok(())
 }
 
 /// Restrict `update` to the claimed row while it is still `extracting`, and,
@@ -499,11 +560,28 @@ pub(crate) async fn retry_now(
 		]));
 	of_document(&mut update, entry, index)?;
 	let (sql, values) = update.build(PostgresQueryBuilder);
-	Ok(tx
+	if tx
 		.execute(&sql, convert_values(values))
 		.await?
 		.rows_affected
-		== 1)
+		!= 1
+	{
+		return Ok(false);
+	}
+	// A claim that lapsed is let go here, so the next worker runs it at once
+	// rather than counting the lapse as a wait.
+	let mut release = Query::update();
+	release
+		.table(table())
+		.value(
+			Alias::new("claimed_until"),
+			Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
+		)
+		.and_where(Expr::col("claimed_until").lt(Expr::value(chrono::Utc::now())));
+	of_document(&mut release, entry, index)?;
+	let (sql, values) = release.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
+	Ok(true)
 }
 
 fn of_document(

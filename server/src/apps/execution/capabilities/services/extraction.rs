@@ -112,11 +112,15 @@ pub(crate) async fn extract_held(
 
 /// Count and extract a document on the Runner and collect its text (#1168
 /// decision 7). Reference Documents use this: their text is stored whole
-/// beside the Agent version's record, so the caller holds it once anyway.
+/// beside the Agent version's record, so the caller holds it once anyway. A
+/// text past `limit` bytes is refused with `TEXT_TOO_LARGE` while it is still
+/// on the Runner, before any of it is fetched; a document that cannot be read
+/// is refused with `EXTRACTION_FAILED`.
 pub(crate) async fn extract_text(
 	store: &Store,
 	tenant: &str,
 	source: &mut BlobSource,
+	limit: u64,
 ) -> Result<(use_cases::Extracted, Collected)> {
 	let transport = runner(store).await?;
 	let shot = OneShot {
@@ -124,9 +128,19 @@ pub(crate) async fn extract_text(
 		tenant,
 	};
 	let original = source.original.clone();
+	let held = use_cases::extract_held(&shot, source, &original).await?;
+	if held.text_bytes().is_some_and(|bytes| bytes > limit) {
+		use_cases::release(&shot, &held).await;
+		return Err(Error::Invalid("TEXT_TOO_LARGE".into()));
+	}
 	let mut text = Collected::default();
-	let extracted = use_cases::extract_once(&shot, source, &original, &mut text).await?;
-	Ok((extracted, text))
+	let streamed = use_cases::stream_text(&shot, &held, &mut text).await;
+	use_cases::release(&shot, &held).await;
+	streamed?;
+	if held.extracted.summary.state == "extraction_failed" {
+		return Err(Error::Conflict("EXTRACTION_FAILED".into()));
+	}
+	Ok((held.extracted, text))
 }
 
 /// Stream a held extraction's text into `sink`.

@@ -37,11 +37,18 @@ use uuid::Uuid;
 /// The key of the claim a Reference Document records on the upload it takes.
 const CLAIM: &str = "reference_document";
 
-/// PostgreSQL holds at most 1 GiB in one field. A Reference Document's image
-/// or text is stored whole in one row (`agent_knowledge_images`,
-/// `agent_knowledge_texts`), so one past it could never be stored (ADR 0146:
-/// a fixed resource, not a setting).
-const WHOLE_FIELD_BYTES: u64 = 1 << 30;
+/// The most text one Reference Document keeps. Its text is stored whole in one
+/// row of `agent_knowledge_texts` and held whole in API memory while it is
+/// stored. PostgreSQL allocates at most 1 GiB at once (`MaxAllocSize`), for
+/// the bound parameter, the stored value and each copy made while it is read
+/// back, so a value near 1 GiB fails in the database however much memory the
+/// API has. A quarter of it keeps every copy clear of that (ADR 0146: a fixed
+/// resource, not a setting). A longer text belongs in a Reference file or a
+/// Drive file, which keep their text as an object read in parts.
+const TEXT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The largest image a Reference Document keeps, for the same reasons.
+const IMAGE_BYTES: u64 = TEXT_BYTES;
 
 const PDF: &str = "application/pdf";
 const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
@@ -164,8 +171,8 @@ pub(crate) async fn resolve(
 				.await?;
 		let head = source.read_part(0).await?;
 		if let Some(media_type) = aidash_domain::provider::detect_image(&head) {
-			if original.size > WHOLE_FIELD_BYTES {
-				return Err(too_large(document));
+			if original.size > IMAGE_BYTES {
+				return Err(image_too_large(document));
 			}
 			// An image is kept whole, as the image path stores it; the
 			// provider's own limits apply when the set is validated.
@@ -188,7 +195,8 @@ pub(crate) async fn resolve(
 }
 
 /// The rest of an original after `head`, read in parts. A text or image is
-/// stored whole, so it is held whole here once.
+/// stored whole, so it is held whole here once; the caller bounds its size
+/// first.
 async fn read_all(
 	source: &mut extraction::BlobSource,
 	head: Vec<u8>,
@@ -205,10 +213,17 @@ async fn read_all(
 	Ok(bytes)
 }
 
-fn too_large(document: &ReferenceDocument) -> Error {
+fn image_too_large(document: &ReferenceDocument) -> Error {
 	Error::Invalid(format!(
-		"REFERENCE_DOCUMENT_TOO_LARGE: {}: an image or text is stored whole in one PostgreSQL field, which holds at most 1 GiB; add it as a Reference file or a Drive file instead",
+		"REFERENCE_DOCUMENT_TOO_LARGE: {}: an image is stored whole in one database field, so one past {IMAGE_BYTES} bytes is not kept as a Reference Document; add it as a Reference file or a Drive file instead",
 		document.name
+	))
+}
+
+/// Why a text past [`TEXT_BYTES`] is not kept.
+fn text_too_large() -> Attempt {
+	Attempt::Unreadable(format!(
+		"REFERENCE_DOCUMENT_TOO_LARGE: its text passes the {TEXT_BYTES} bytes one Reference Document keeps in one database field; add it as a Reference file or a Drive file instead"
 	))
 }
 
@@ -227,19 +242,19 @@ pub async fn extract(store: &Store, claimed: &Claimed) -> Attempt {
 		Err(error) => return unavailable(&error),
 	};
 	if claimed.media_type == PDF || claimed.media_type == XLSX {
-		return match extraction::extract_text(store, &claimed.tenant, &mut source).await {
+		return match extraction::extract_text(store, &claimed.tenant, &mut source, TEXT_BYTES).await
+		{
 			Ok((extracted, text)) => attempt(extracted, text.bytes),
 			Err(Error::Conflict(code)) if code == "EXTRACTION_FAILED" => {
 				Attempt::Unreadable("extraction_failed".into())
 			}
+			Err(Error::Invalid(code)) if code == "TEXT_TOO_LARGE" => text_too_large(),
 			Err(Error::NotFound(_)) => Attempt::Unreadable("the original is unavailable".into()),
 			Err(error) => unavailable(&error),
 		};
 	}
-	if claimed.original.size > WHOLE_FIELD_BYTES {
-		return Attempt::Unreadable(
-			"REFERENCE_DOCUMENT_TOO_LARGE: text is stored whole in one PostgreSQL field, which holds at most 1 GiB".into(),
-		);
+	if claimed.original.size > TEXT_BYTES {
+		return text_too_large();
 	}
 	let head = match source.read_part(0).await {
 		Ok(head) => head,
@@ -282,11 +297,8 @@ fn attempt(
 	if !matches!(summary.state.as_str(), "ready" | "non_extractable") {
 		return Attempt::Unreadable(summary.state);
 	}
-	if text.len() as u64 > WHOLE_FIELD_BYTES {
-		return Attempt::Unreadable(
-			"REFERENCE_DOCUMENT_TOO_LARGE: its text passes the 1 GiB a PostgreSQL field holds"
-				.into(),
-		);
+	if text.len() as u64 > TEXT_BYTES {
+		return text_too_large();
 	}
 	let text = if extracted.text {
 		match String::from_utf8(text) {
@@ -360,7 +372,7 @@ pub async fn work_once(
 	};
 	let tenant = TenancyScope::tenant(&claimed.tenant)?;
 	let settled = settle(attempt);
-	store
+	let stored = store
 		.pool
 		.atomic(&tenant, async |tx| match settled {
 			Settlement::Ready { text, details } => {
@@ -373,7 +385,19 @@ pub async fn work_once(
 				extraction_records::unfinished(tx, &claimed, &reason, true).await
 			}
 		})
-		.await?;
+		.await;
+	if let Err(error) = stored {
+		// What was extracted could not be stored. Left as it is, the claim
+		// would lapse and the extraction start again at once, without end;
+		// counted as a wait, it is tried again after the next backoff.
+		tracing::warn!(%error, "a Reference Document extraction could not be stored");
+		store
+			.pool
+			.atomic(&tenant, async |tx| {
+				extraction_records::unfinished(tx, &claimed, "storage_unavailable", true).await
+			})
+			.await?;
+	}
 	Ok(true)
 }
 
