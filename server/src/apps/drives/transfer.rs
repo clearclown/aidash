@@ -267,6 +267,17 @@ impl multipart::Assembly for DriveAssembly<'_> {
 	}
 }
 
+/// Lock the Drive row for the publish step only. Reassembling an upload reads every part from
+/// the blob store, so holding the Drive's lock across it would stall every other publication.
+async fn lock_drive(access: &mut Access, drive: &Drive) -> Result<Drive> {
+	let node = aidash_domain::nodes::NodeName::parse(&drive.node)?;
+	let (locked, _) = db::drive(access, &node, true).await?;
+	if locked.id != drive.id {
+		return Err(Error::Conflict("Drive changed during upload commit".into()));
+	}
+	Ok(locked)
+}
+
 pub(super) async fn commit(
 	store: &Store,
 	mut access: Access,
@@ -276,6 +287,7 @@ pub(super) async fn commit(
 ) -> Result<Publication> {
 	let mut sealed = None;
 	let result = async {
+		// The upload row lock serializes commits of the same upload.
 		let upload = load(&mut access, drive, grant, id).await?;
 		let mut changes = Vec::new();
 		let path = upload.spec.path;
@@ -288,7 +300,16 @@ pub(super) async fn commit(
 			operation_id: Some(upload.id),
 		};
 		if upload.published_version.is_some() {
-			return db::publish(access.tx.as_mut(), drive, grant, &base, changes, provenance).await;
+			let drive = lock_drive(&mut access, drive).await?;
+			return db::publish(
+				access.tx.as_mut(),
+				&drive,
+				grant,
+				&base,
+				changes,
+				provenance,
+			)
+			.await;
 		}
 		if progress(&mut access, grant, id).await? != upload.spec.size as u64 {
 			return Err(Error::Conflict("UPLOAD_INCOMPLETE_OR_EXPIRED".into()));
@@ -329,8 +350,16 @@ pub(super) async fn commit(
 			media_type,
 			index: upload.spec.index,
 		});
-		let result =
-			db::publish(access.tx.as_mut(), drive, grant, &base, changes, provenance).await?;
+		let drive = lock_drive(&mut access, drive).await?;
+		let result = db::publish(
+			access.tx.as_mut(),
+			&drive,
+			grant,
+			&base,
+			changes,
+			provenance,
+		)
+		.await?;
 		if let Publication::Published { version } = &result {
 			db::update(
 				access.tx.as_mut(),

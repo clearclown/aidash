@@ -654,7 +654,8 @@ pub async fn upload_commit(
 ) -> ViewResult<Response> {
 	let result = async {
 		let mut access = subject(&f, actor).await?;
-		let (drive, grant) = db::drive(&mut access, &NodeName::parse(&node)?, true).await?;
+		// The commit locks the Drive itself, only after reassembling the upload.
+		let (drive, grant) = db::drive(&mut access, &NodeName::parse(&node)?, false).await?;
 		transfer::commit(&f.store, access, &drive, &grant, id).await
 	}
 	.await;
