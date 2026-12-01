@@ -1427,7 +1427,12 @@ mod openrouter {
 			body["provider"],
 			json!({"zdr":true,"require_parameters":true,"only":["vendor/route"],"allow_fallbacks":true})
 		);
-		assert_eq!(body["instructions"], "Be precise.");
+		assert_eq!(body["instructions"], "");
+		assert_eq!(
+			body["input"][0],
+			json!({"role":"developer","content":[{"type":"input_text","text":"Be precise."}]}),
+		);
+		assert_eq!(body["input"][1]["role"], "user");
 		assert!(body.get("store").is_none());
 		assert!(body.get("previous_response_id").is_none());
 		// OpenRouter takes flat function tools and carries no namespace.
@@ -1613,7 +1618,12 @@ mod openrouter {
 				seen[0]["provider"],
 				json!({"zdr":true,"require_parameters":true,"only":["vendor/route"],"allow_fallbacks":false})
 			);
-			let instructions = seen[0]["instructions"].as_str().unwrap();
+			assert_eq!(seen[0]["instructions"], "");
+			let first_item = &seen[0]["input"][0];
+			assert_eq!(first_item["role"], "developer");
+			let content = &first_item["content"][0];
+			assert_eq!(content["type"], "input_text");
+			let instructions = content["text"].as_str().unwrap();
 			assert!(instructions.starts_with("aidash-cache-scope:v1:"));
 			assert!(instructions.ends_with(&format!("\n{}", request.instructions)));
 			assert_eq!(seen[0]["truncation"], "disabled");
