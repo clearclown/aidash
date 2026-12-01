@@ -33856,7 +33856,7 @@
     "method": "GET",
     "name": "execution-get",
     "path": "/api/executions/{id}",
-    "query_parameters": ["offset"],
+    "query_parameters": ["model_calls_after", "offset", "stints_after"],
     "responses": {
       "200": {
         "definitions": {
@@ -36908,6 +36908,14 @@
                   }
                 ]
               },
+              "next_model_calls_after": {
+                "description": "Cursor for the next page of Model Calls, when more are available.",
+                "type": ["string", "null"]
+              },
+              "next_stints_after": {
+                "description": "Cursor for the next page of Stints without calls, when more are available.",
+                "type": ["string", "null"]
+              },
               "provider_tool_activity": {
                 "description": "Original provider-owned activity, newest first, paged by inspection offset.",
                 "items": {
@@ -36920,7 +36928,7 @@
               },
               "stints": {
                 "default": [],
-                "description": "Awake stretches of this execution, in start order.",
+                "description": "Up to 100 Stints without calls and the owners of up to 100 Model Calls, in\nstart order. A Stint with calls can span call pages. When merging pages,\nmerge its `model_calls` by ID and retain calls from earlier pages.",
                 "items": {
                   "$ref": "#/components/schemas/Stint"
                 },
@@ -38338,6 +38346,7 @@
                 "$ref": "#/components/schemas/ModelCallPurpose"
               },
               "request_digest": {
+                "description": "Digest of the first request for this logical call, retained across retries.",
                 "type": "string"
               },
               "started_at": {
@@ -38386,6 +38395,7 @@
                     "type": "string"
                   },
                   "stint_id": {
+                    "description": "The Stint that first dispatched the logical Model Call.",
                     "format": "uuid",
                     "type": "string"
                   }
