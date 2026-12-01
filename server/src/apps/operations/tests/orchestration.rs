@@ -306,7 +306,7 @@ async fn e2e_knowledge_evaluation_queries_read_run_counters_inside_tenant_scope(
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant).unwrap();
 		let mut tx = f.store.pool.begin(&scope).await.unwrap();
 		aidash_server::database::native::query("SET TRANSACTION READ ONLY")
-			.execute(&mut **tx)
+			.execute(&mut *tx)
 			.await
 			.unwrap();
 		for name in [
@@ -319,7 +319,7 @@ async fn e2e_knowledge_evaluation_queries_read_run_counters_inside_tenant_scope(
 		] {
 			let mut rows: Vec<Value> =
 				aidash_server::database::native::query_scalar(document[name].as_str().unwrap())
-					.scalar_all(&mut **tx)
+					.scalar_all(&mut *tx)
 					.await
 					.unwrap_or_else(|error| panic!("{name}: {error}"));
 			if tenant == "acme" && name == "run_recovery" {
