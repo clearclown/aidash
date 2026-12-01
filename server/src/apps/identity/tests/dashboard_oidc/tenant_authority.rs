@@ -2228,9 +2228,12 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 		),
 		(
 			"apply_patch",
-			json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"preconditions":{"verified.txt":null},"patch":"*** Begin Patch\n*** Add File: verified.txt\n+verified\n*** End Patch"}),
-			"/changed_paths/0",
-			json!("verified.txt"),
+			json!({"idempotency_key":Uuid::new_v4(),"patch":"*** Begin Patch\n*** Add File: verified.txt\n+verified\n*** End Patch"}),
+			// apply_patch 1.1.0 patches the Scratch Space in an Execution Pod
+			// (#1176), which this Deployment does not run; the bound call is
+			// still dispatched and answered.
+			"/error/code",
+			json!("RUNTIME_UNAVAILABLE"),
 		),
 		(
 			"aidash_api_catalog",

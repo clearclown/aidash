@@ -18,7 +18,7 @@ pub(crate) fn sandbox_description(operation: &str) -> Option<&'static str> {
 		}
 		"python_cancel" => "Cancel an interpreter operation. Earlier file changes may persist.",
 		"apply_patch" => {
-			"Apply file additions, updates and deletions in patch format. Supply the current revision and the expected digest or absence of every affected path. A new area starts at revision 1."
+			"Apply file additions, updates and deletions in patch format to paths relative to the Scratch Space root."
 		}
 		_ => return None,
 	})
