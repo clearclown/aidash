@@ -1,6 +1,7 @@
 //! Authorized use cases and the external capabilities they require.
 pub mod accounts;
 pub mod authorization;
+pub mod browser;
 pub mod catalog;
 pub mod connection_calls;
 pub mod connection_wait;
@@ -31,6 +32,7 @@ pub mod research;
 pub mod route_refusal;
 pub mod safety_stop;
 pub mod scratch;
+pub mod site_signins;
 pub mod tenancy;
 pub mod tenant_secrets;
 pub mod usage;
@@ -40,6 +42,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Errors at the use-case boundary contain no transport or database types.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+	#[error(transparent)]
+	TaskModel(#[from] aidash_domain::TaskModelRefusal),
 	/// The transport proved the operation did not execute; never inferred from tool JSON.
 	#[error("{}", .0.code())]
 	Connection(aidash_domain::agent_plugin::ConnectionCause),

@@ -63,6 +63,20 @@ Account Status carries both `disabled` and `validSince`. A disabled/deleted acco
 
 The tenant-scoped effect of `firebaseauth.users.get`, applicability of the configured viewer role on tenants, and which password/account events advance `validSince` still require a GCP sandbox. The implementation consumes the returned timestamp without inferring those events. No unsigned/emulator token path exists.
 
+### MCP client sign-in
+
+An MCP client such as Claude Code or Codex signs in to the Deployment's `/mcp` resource with OAuth (#1207, ADR 0166). The token acts as the person who signed in and works only at `/mcp`. Every other API route refuses it, because its prefix (`aidash_mcp_`) matches neither the Desktop token nor a Subject Credential.
+
+- **Who issues tokens:** on Dedicated and Self-hosted Deployments the server is the authorization server and authenticates the person through its normal dashboard sign-in. On Cloud the shared Authentication Server issues the tokens, and the server's own endpoints answer 404.
+- **Discovery:** an unauthenticated `/mcp` request gets 401 with `WWW-Authenticate: Bearer resource_metadata="<origin>/.well-known/oauth-protected-resource/mcp"`. That document names the authorization server, whose metadata is at `/.well-known/oauth-authorization-server`.
+- **Client registration:** clients register only through Client ID Metadata Documents. The `client_id` is the HTTPS URL of the client's document. The server fetches the document under the Keyless rule: public addresses only unless `[keyless_endpoints] permitted_private_origins` permits the origin, no redirects, 5 s and at most 64 KiB. The document must name itself by that URL, be a public client and list the redirect URI. A loopback redirect URI matches on any port (RFC 8252).
+- **Flow:** `GET /oauth/authorize` (S256 PKCE, optional `resource` equal to `<origin>/mcp`) records the request and sends the browser to `/oauth/consent`. There the signed-in person allows or denies the named client. The client then exchanges the code at `POST /oauth/token`. Responses carry `iss` (RFC 9207).
+- **Lifetimes:** access tokens last 5 minutes, and a sign-in lasts 30 days idle and 90 days absolute. `AIDASH_MCP_ACCESS_SECONDS`, `AIDASH_MCP_IDLE_SECONDS` and `AIDASH_MCP_ABSOLUTE_SECONDS` override the values, within 60–900 s for access and 60 s–365 days for the others.
+- **Refresh:** every refresh issues a new refresh token. Presenting a token again within 60 seconds of its successor's issue, while the successor is unused, replaces the successor, which covers a lost response. Presenting it after the successor was used, or later than that, ends the sign-in. `/oauth/*` shares the per-IP budget of `/auth/*` under its own key.
+- **Revocation:** `POST /oauth/revoke` ends the sign-in behind a refresh or access token. The person sees their MCP clients in the account menu (`GET /api/mcp-clients`) and can revoke each one (`DELETE /api/mcp-clients/{id}`). Logging out on all devices ends MCP sign-ins too.
+
+Add the Deployment to Claude Code with `claude mcp add --transport http aidash https://<host>/mcp`, then sign in from `/mcp`. Add it to Codex with `codex mcp add aidash --url https://<host>/mcp`, then sign in with `codex mcp login aidash`. Until the MCP entrance (#1208) lands, a signed-in request to `/mcp` answers 501.
+
 ### Tenant Administrators
 
 A Tenant Administrator approves Registration Requests, manages Mappings, and reads and replaces the policy of its own Tenant, without a Deployment Administrator. It is not a separate account or grant record. It is an External Identity acting through one of its Mappings, whose subject the Tenant's policy permits to perform these actions:
@@ -115,6 +129,8 @@ The Tenant's policy marks the groups a Tenant Administrator may confer without r
 A Tenant created through Aidash starts with two Assignable Groups: `administrators`, allowed every action, and `members`, allowed an explicit list of actions to use the Tenant and author definitions. The initial policy also grants `members` `capability.approve` on resource kind `tool` (policy `members-tool-call-approval`), so they may approve the Tool call approvals of their own Runs. It also grants `approval.advance` and `approval.mode.auto`, so members may approve in advance within what the Tenant's policy lets them approve, and use Auto. A Personal Tenant's initial policy names `approval.mode.bypass` for its owner; other Tenants must name it themselves. Tenant Administrators can therefore appoint each other; unmarking `administrators` stops that. A Tenant Administrator cannot disable its own Mapping or change its own subject's groups (403). Before a Tenant Administrator disables a Mapping, changes Assignable Groups or replaces the policy, and before a member leaves, the same transaction checks that another enabled Mapping of an enabled External Identity keeps every administration action without conditions; otherwise it answers 409. A replacement counts the actor's own Mapping. The administration actions are `registration.read`, `registration.approve`, `registration.reject`, `mapping.read`, `mapping.disable`, `subject.group.update`, `invitation.create`, `policy.read`, `policy.update` and `tenant.delete`, so a Tenant always keeps someone who can repair its policy (ADR 0026) and nobody leaves behind a Tenant no one can delete (ADR 0060). Conditional allows, and allows limited to particular resources, do not count, and every deny counts as matching. Deployment Administrator actions, including replacing the whole policy, are never blocked.
 
 Subjects created, memberships changed and policies replaced by a Tenant Administrator advance the policy revision with the actor `oidc:<identity id>` and the Mapping it acted through (`actor_mapping_id`). A browser Deployment Administrator's replacement records `deployment_administrator:oidc:<identity id>`. A Deployment Administrator replacing the policy at an older `expected_revision` receives 409 and must reload.
+
+A successful replacement, by a Tenant Administrator or a Deployment Administrator, answers with `warnings`, which is empty when nothing is wrong. Warnings never refuse the replacement: they report what the saved policy makes impossible. `no_administrator_group` means that no group gives a user subject that belongs to it alone every administration action, judged as conservatively as the check above. Approvals place new people only in groups, so no approval can then make anyone a Tenant Administrator, and a Deployment Administrator's approval naming a group the policy lacks is refused. The dashboard's policy editor shows the warnings after saving (#1170).
 
 | Method | Path                                               | Body                                                                                                       |
 | ------ | -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -179,6 +195,16 @@ subjects skip names recorded in earlier policy revisions. A rerun keeps its
 reserved subject while it stays usable. The Deployment Administrator grant is
 made even when the Tenant cannot be recovered, for example because it is
 deleted; the command then reports the Tenant's refusal and exits non-zero (#966).
+
+A whole-policy replacement may drop `administrators`, or the policy that allows
+it, from a Tenant's Initial Policy. Bootstrap then puts back what its subject
+needs before reserving the address: the Assignable Group `administrators` when it
+is missing, and, when the subject still lacks an administration action, a policy
+allowing `administrators` every action, under the first free id of
+`administrators`, `administrators-2` and so on. It does not put back `members`.
+It never removes a deny: when one still keeps the subject from an administration
+action, the Tenant is refused with that reason and the Deployment Administrator
+grant is still made (#1170).
 
 Every Tenant starts with one default Node, labelled `Default`, which
 `tenants::create` writes with the root record for every creator, Personal Tenants

@@ -272,6 +272,10 @@ pub async fn execute(
 				.await?
 				.value
 		}
+		"memory_deletion_notices" => {
+			only_fields(data, &["run_id"])?;
+			scope.memory_deletion_notices(input.grant_id).await?
+		}
 		"memory_recall" | "memory_reflect" => {
 			only_fields(data, &["run_id", "key", "query"])?;
 			let query: aidash_domain::memory::RecallQuery =
@@ -501,6 +505,7 @@ pub async fn execute(
 				.apply(
 					context(),
 					Effect::Delegate {
+						task_model: delegated_model(data, &child)?,
 						child: child.id,
 						agent: &agent,
 					},
@@ -644,6 +649,7 @@ pub async fn execute(
 /// talk to the target Node, and the Home releases its locks before peer calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Onward {
+	pub task_model: Option<aidash_domain::TaskModel>,
 	pub child: Uuid,
 	pub node: String,
 	pub agent: EntityRef,
@@ -688,6 +694,23 @@ pub fn is_onward(local_node: &str, operation: &str, data: &Value) -> bool {
 /// harness re-executes a replay-safe call under its key after losing its
 /// lease, and by then the target may have claimed the child, which a fresh
 /// check would refuse for a hand-on that happened.
+/// The Task Model a forwarded `task_delegate` gives `child`, as a local
+/// delegation does: the Run's explicit selection, else the child's own, else
+/// the model the delegating Run passes on (`inherited_task_model`).
+fn delegated_model(
+	data: &Value,
+	child: &aidash_domain::Task,
+) -> Result<Option<aidash_domain::TaskModel>> {
+	let explicit: Option<aidash_domain::TaskModel> =
+		serde_json::from_value(data["task_model"].clone())?;
+	if explicit.is_some() || child.task_model.is_some() {
+		return Ok(explicit.or_else(|| child.task_model.clone()));
+	}
+	Ok(serde_json::from_value(
+		data["inherited_task_model"].clone(),
+	)?)
+}
+
 pub async fn onward(
 	scope: &mut dyn RemoteCommandEffects,
 	input: Command<'_>,
@@ -721,6 +744,7 @@ pub async fn onward(
 		return Err(Error::Forbidden);
 	}
 	Ok(OnwardStep::HandOn(Onward {
+		task_model: delegated_model(data, &child)?,
 		child: child.id,
 		node,
 		agent,

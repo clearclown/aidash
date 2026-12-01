@@ -199,6 +199,7 @@ dependencies = [
  "http 1.5.0",
  "jsonschema",
  "psl",
+ "regex",
  "ruzstd",
  "schemars 1.2.2",
  "semver",
@@ -298,6 +299,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "whatlang",
 ]
 
 [[package]]
@@ -640,15 +642,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "arbitrary"
-version = "1.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
-dependencies = [
- "derive_arbitrary",
 ]
 
 [[package]]
@@ -2463,17 +2456,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
 dependencies = [
  "serde_core",
-]
-
-[[package]]
-name = "derive_arbitrary"
-version = "1.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e567bd82dcff979e4b03460c307b3cdc9e96fde3d73bed1496d2bc75d9dd62a"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -7212,7 +7194,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 [[package]]
 name = "reinhardt-admin"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -7264,7 +7246,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-apps"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7293,7 +7275,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-auth"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "argon2",
  "async-trait",
@@ -7340,7 +7322,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-auth-macros"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7351,7 +7333,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-commands"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "async-trait",
  "bollard",
@@ -7422,7 +7404,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-conf"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -7449,7 +7431,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-core"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -7494,7 +7476,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-db"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "aes-gcm",
  "aho-corasick",
@@ -7552,7 +7534,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-di"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7577,7 +7559,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-di-macros"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -7588,12 +7570,12 @@ dependencies = [
 [[package]]
 name = "reinhardt-event-catalog"
 version = "0.4.0-alpha.1"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 
 [[package]]
 name = "reinhardt-forms"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "aquamarine",
  "chrono",
@@ -7611,7 +7593,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-grpc"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "async-trait",
  "prost",
@@ -7635,7 +7617,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-grpc-macros"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -7647,7 +7629,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-http"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7669,7 +7651,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-macros"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "ctor 0.8.0",
  "inventory",
@@ -7684,7 +7666,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-mail"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "async-trait",
  "chrono",
@@ -7705,7 +7687,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-manouche"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "convert_case",
  "darling 0.20.11",
@@ -7719,7 +7701,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-middleware"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -7751,7 +7733,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-openapi-macros"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -7762,7 +7744,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-pages"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "async-trait",
  "bon",
@@ -7811,7 +7793,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-pages-ast"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "convert_case",
  "darling 0.20.11",
@@ -7824,7 +7806,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-pages-macros"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "convert_case",
  "darling 0.20.11",
@@ -7839,7 +7821,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-query"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "bigdecimal",
  "chrono",
@@ -7853,7 +7835,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-query-macros"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -7864,7 +7846,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-query-sqlx"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "reinhardt-query",
  "sqlx",
@@ -7874,7 +7856,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-rest"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -7917,19 +7899,18 @@ dependencies = [
  "typed-arena",
  "urlencoding",
  "utoipa",
- "utoipa-swagger-ui",
  "uuid",
 ]
 
 [[package]]
 name = "reinhardt-router"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 
 [[package]]
 name = "reinhardt-routers-macros"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7939,7 +7920,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-server"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7957,12 +7938,13 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+ "tracing",
 ]
 
 [[package]]
 name = "reinhardt-shortcuts"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "bytes",
  "hyper",
@@ -7980,7 +7962,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-tasks"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "aquamarine",
  "async-trait",
@@ -8004,7 +7986,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-test"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "cfg_aliases",
  "fantoccini",
@@ -8026,7 +8008,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-testkit"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "astral-tokio-tar",
  "async-dropper",
@@ -8085,7 +8067,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-testkit-macros"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8095,7 +8077,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-throttling"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "async-trait",
  "parking_lot",
@@ -8106,7 +8088,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-urls"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -8141,7 +8123,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-utils"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "alloc-stdlib",
  "async-trait",
@@ -8189,7 +8171,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-views"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "async-trait",
  "bytes",
@@ -8225,7 +8207,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-web"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "async-trait",
  "bytes",
@@ -8267,7 +8249,7 @@ dependencies = [
 [[package]]
 name = "reinhardt-websockets"
 version = "0.4.0-alpha.22"
-source = "git+https://github.com/kent8192/reinhardt-web?rev=b6a006a769ca340c22a51e67fef1bb4be1dc3039#b6a006a769ca340c22a51e67fef1bb4be1dc3039"
+source = "git+https://github.com/kent8192/reinhardt-web?rev=d5ac9691fc0ba52a4d069697b46db4a47043823a#d5ac9691fc0ba52a4d069697b46db4a47043823a"
 dependencies = [
  "async-trait",
  "bytes",
@@ -10709,9 +10691,9 @@ checksum = "0825d2e09dcae814a4273c1e1435979d414ede25b2ee235b1545da6682483765"
 
 [[package]]
 name = "unicode-ident"
-version = "1.0.24"
+version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unicode-normalization"
@@ -10733,9 +10715,9 @@ dependencies = [
 
 [[package]]
 name = "unicode-properties"
-version = "0.1.4"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7df058c713841ad818f1dc5d3fd88063241cc61f49f5fbea4b951e8cf5a8d71d"
+checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
 
 [[package]]
 name = "unicode-segmentation"
@@ -10890,29 +10872,6 @@ dependencies = [
  "url",
  "uuid",
 ]
-
-[[package]]
-name = "utoipa-swagger-ui"
-version = "9.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d047458f1b5b65237c2f6dc6db136945667f40a7668627b3490b9513a3d43a55"
-dependencies = [
- "base64 0.22.1",
- "mime_guess",
- "regex",
- "rust-embed",
- "serde",
- "serde_json",
- "utoipa",
- "utoipa-swagger-ui-vendored",
- "zip",
-]
-
-[[package]]
-name = "utoipa-swagger-ui-vendored"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2eebbbfe4093922c2b6734d7c679ebfebd704a0d7e56dfcb0d05818ce28977d"
 
 [[package]]
 name = "uuid"
@@ -11190,6 +11149,15 @@ name = "weezl"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
+
+[[package]]
+name = "whatlang"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5e8f38b596e2a359b755342473520a99421e43658548c79489ee221b728c107"
+dependencies = [
+ "hashbrown 0.15.5",
+]
 
 [[package]]
 name = "whoami"
@@ -11836,20 +11804,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zip"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12598812502ed0105f607f941c386f43d441e00148fce9dec3ca5ffb0bde9308"
-dependencies = [
- "arbitrary",
- "crc32fast",
- "flate2",
- "indexmap 2.14.2",
- "memchr",
- "zopfli",
-]
-
-[[package]]
 name = "zlib-rs"
 version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11860,18 +11814,6 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zopfli"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f05cd8797d63865425ff89b5c4a48804f35ba0ce8d125800027ad6017d2b5249"
-dependencies = [
- "bumpalo",
- "crc32fast",
- "log",
- "simd-adler32",
-]
 
 [[package]]
 name = "zune-core"

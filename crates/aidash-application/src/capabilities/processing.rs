@@ -2,11 +2,17 @@
 use crate::{Error, Result, ports::capabilities::processing::OperationProcessingRepository};
 use aidash_domain::capabilities::operations::processing::{journal_lost, storage_blockage};
 use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::time::Instant;
 use uuid::Uuid;
+
+const ALLOCATION_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
 pub struct ReceiptCursor {
 	operation: Uuid,
 	allocation: super::pod_usage::Cursor,
+	allocation_retry_at: Option<Instant>,
 }
 pub fn blocked_publication(error: &Error) -> Option<Value> {
 	let message = match error {
@@ -21,8 +27,16 @@ pub async fn sweep(
 	repository: &dyn OperationProcessingRepository,
 	cursor: &mut ReceiptCursor,
 ) -> Result<()> {
-	if let Err(error) = super::pod_usage::sweep(repository, &mut cursor.allocation).await {
-		tracing::warn!(%error, "allocation usage delivery pending");
+	if let Some(usage) = repository.pod_usage()
+		&& cursor
+			.allocation_retry_at
+			.is_none_or(|retry_at| Instant::now() >= retry_at)
+	{
+		cursor.allocation_retry_at = None;
+		if let Err(error) = super::pod_usage::sweep(usage, &mut cursor.allocation).await {
+			tracing::warn!(%error, "allocation usage delivery pending");
+			cursor.allocation_retry_at = Some(Instant::now() + ALLOCATION_RETRY_INTERVAL);
+		}
 	}
 	if let Some(pods) = repository.pods()
 		&& let Err(error) = super::pod::sweep(pods).await

@@ -56,7 +56,17 @@ async fn registry_validation_and_query_filters_are_applied_before_persistence(
 	assert_json(removed_hook_response, 400);
 	assert_eq!(assert_json(created, 200)["id"], skill["id"]);
 	assert_eq!(assert_json(found, 200)["config"], skill["config"]);
-	assert_eq!(assert_json(excluded, 200), json!([]));
+	// The kind filter leaves no registered Agent; only the built-in Tenant
+	// Configurator is listed (#1155).
+	let agents = assert_json(excluded, 200);
+	assert!(
+		agents
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|agent| agent["id"] == aidash_application::registry::system::configurator::ID),
+		"{agents}"
+	);
 	let records = Definition::objects()
 		.all()
 		.all_with_db(&mut app.database.lease.handle())

@@ -11,6 +11,7 @@ use aidash_domain::{
 use serde_json::json;
 
 pub struct ConversationRequest<'a> {
+	pub task_model: Option<aidash_domain::TaskModel>,
 	pub title: &'a str,
 	/// The person's request: the first message and the Root Task's description.
 	pub request: &'a str,
@@ -30,14 +31,7 @@ pub async fn conversation(
 		.await?;
 	scope.thread_context(thread.id).await?;
 	scope.require_thread("thread.read").await?;
-	let entry = scope.registry_entry(input.target, "registry.read").await?;
-	validate_conversation_target(&entry, input.target_kind)?;
-	if input.target_kind == "cluster" {
-		scope
-			.registry_entry(input.target, "cluster.execute")
-			.await?;
-	}
-	let agent = conversation_agent(&entry, input.target)?;
+	let agent = authorized_conversation_agent(scope, input.target, input.target_kind).await?;
 	let scratch_space_id = scope
 		.select_scratch_space(&thread, input.title, input.scratch_space_id)
 		.await?;
@@ -58,6 +52,7 @@ pub async fn conversation(
 		.create_task(
 			thread.id,
 			&NewTask {
+				task_model: input.task_model,
 				title: input.title.into(),
 				description: input.request.into(),
 				requirements: json!({}),
@@ -88,6 +83,21 @@ pub async fn conversation(
 		task,
 		delegation,
 	})
+}
+
+/// Resolve a pinned conversation target using the same catalog checks for the
+/// initial request and a later Root Task in that Thread.
+pub async fn authorized_conversation_agent(
+	scope: &mut dyn ConversationScope,
+	target: &EntityRef,
+	kind: &str,
+) -> Result<EntityRef> {
+	let entry = scope.registry_entry(target, "registry.read").await?;
+	validate_conversation_target(&entry, kind)?;
+	if kind == "cluster" {
+		scope.registry_entry(target, "cluster.execute").await?;
+	}
+	conversation_agent(&entry, target).map_err(Into::into)
 }
 
 #[cfg(test)]

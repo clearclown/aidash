@@ -181,6 +181,10 @@ pub trait ExecutionStore: Send + Sync {
 		self.save_run(run, token, "execution.semantic_degraded")
 			.await
 	}
+	/// Journal platform notices and publish the Run event without ending the lease.
+	async fn checkpoint_memory_notices(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		self.save_run(run, token, "execution.memory_notice").await
+	}
 	/// Persist a thread's recovery before a later memory failure reloads the
 	/// Run. Keep the current lease and adopt the saved Run revision.
 	async fn recover_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
@@ -746,6 +750,13 @@ pub trait ExecutionEnvironment: Send + Sync {
 		_sources: &[aidash_domain::memory::Evidence],
 	) -> Result<Value> {
 		Err(crate::Error::Forbidden)
+	}
+	/// Pending deletion notices under the Run's current Home authority.
+	async fn memory_deletion_notices(
+		&self,
+		_run: &Run,
+	) -> Result<Vec<aidash_domain::memory::DeletionNotice>> {
+		Ok(Vec::new())
 	}
 	/// The process's Tool Parallelism ceiling. `None` keeps every call sequential.
 	fn tool_slots(&self) -> Option<&ToolSlots> {

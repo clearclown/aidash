@@ -153,6 +153,28 @@ fn roots_accept_the_whole_scratch_space_and_refuse_escapes() {
 
 #[test]
 fn a_saved_image_records_its_image_type_so_a_model_can_read_it() {
-	assert_eq!(media_type(b"\x89PNG\r\n\x1a\n\0\0\0\r"), "image/png");
-	assert_eq!(media_type(b"plain text file"), "application/octet-stream");
+	assert_eq!(
+		media_type("preview.bin", b"\x89PNG\r\n\x1a\n\0\0\0\r"),
+		"image/png"
+	);
+	assert_eq!(media_type("preview.MP4", b""), "video/mp4");
+	assert_eq!(
+		media_type("notes.txt", b"plain text file"),
+		"application/octet-stream"
+	);
+}
+
+#[rstest::rstest]
+#[case("site/INDEX.HTML", "text/html")]
+#[case("site/logo.svg", "image/svg+xml")]
+#[case("site/style.css", "text/css")]
+#[case("site/script.js", "text/javascript")]
+#[case("data.json", "application/json")]
+#[case("readme.md", "text/markdown")]
+#[case("table.csv", "text/csv")]
+#[case("voice.mp3", "audio/mpeg")]
+#[case("guide.pdf", "application/pdf")]
+#[case("site.css/data", "application/octet-stream")]
+fn a_saved_file_records_its_type_from_its_extension(#[case] path: &str, #[case] expected: &str) {
+	assert_eq!(media_type(path, b""), expected);
 }

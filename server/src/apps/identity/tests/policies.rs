@@ -1201,3 +1201,41 @@ fn lock_timeout_sql() -> String {
 		))
 		.to_string(PostgresQueryBuilder)
 }
+
+/// A replacement that keeps no group able to administer the Tenant is saved,
+/// and says so (#1170); one that keeps the Initial Policy's groups says nothing.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_replacement_without_an_administrator_group_is_saved_with_a_warning(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let tenant = "acme";
+	crate::endpoint::tenant_root(&app.runtime, tenant).await;
+	let (status, saved) = request(
+		&app,
+		&format!("/api/authorization/{tenant}"),
+		json!({"expected_revision":0,"bundle":thread_policy(tenant)}),
+		true,
+	)
+	.await;
+	assert_eq!(status, 200, "{saved}");
+	assert_eq!(
+		saved["warnings"],
+		json!([{
+			"code": "no_administrator_group",
+			"message": saved["warnings"][0]["message"],
+		}])
+	);
+	let revision = saved["revision"].as_i64().unwrap();
+	let initial = aidash_domain::identity::tenancy::initial_policy(tenant, false).unwrap();
+	let (status, saved) = request(
+		&app,
+		&format!("/api/authorization/{tenant}"),
+		json!({"expected_revision":revision,"bundle":initial}),
+		true,
+	)
+	.await;
+	assert_eq!(status, 200, "{saved}");
+	assert_eq!(saved["warnings"], json!([]));
+}

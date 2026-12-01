@@ -406,6 +406,17 @@ impl HarnessManagement {
 		};
 		interaction::answer(&f, &identity, id, response).await
 	}
+	pub(crate) async fn setting_answer(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		input: aidash_domain::setting_requests::Answer,
+	) -> Result<HumanRequest> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		interaction::setting_answer(&self.runtime, &identity, id, input).await
+	}
 	pub(crate) async fn events(&self, actor: Actor, q: EventQuery) -> Result<Response> {
 		let f = self.runtime.clone();
 		// Events are Tenant content: an administrator reads none (#484).
@@ -574,14 +585,16 @@ impl HarnessManagement {
 				return Ok(());
 			}
 			let tenant = f.store.run_tenant(run.id).await?;
-			let agent = f
-				.registry
-				.get_for_run(&tenant, &run, &run.agent_id, &run.agent_version)
-				.await?;
-			let agent: crate::registry::AgentConfig = serde_json::from_value(agent.config)?;
+			let snapshot = run
+				.context
+				.binding_snapshot
+				.as_ref()
+				.ok_or(Error::Forbidden)?;
+			let agent = crate::registry::AgentConfig::from_snapshot(snapshot)?;
+			let reference = agent.required_model()?;
 			let model = f
 				.registry
-				.get_for_run(&tenant, &run, &agent.model.id, &agent.model.version)
+				.get_for_run(&tenant, &run, &reference.id, &reference.version)
 				.await?;
 			let model: crate::registry::ModelConfig =
 				crate::registry::ModelConfig::from_stored(model.config)?;

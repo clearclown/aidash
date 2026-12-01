@@ -30,10 +30,23 @@ RUN set -eux; \
     rm -rf /tmp/download; \
     apt-get purge -y --auto-remove curl xz-utils; \
     rm -rf /var/lib/apt/lists/*
+# Agent Browser (ADR 0163): headed Chromium on a virtual display, the pinned Playwright MCP driving it
+# over CDP, and a noVNC screen for Browser Handovers. Versions come from browser/package-lock.json, so
+# the Playwright MCP, playwright-core and the Chromium build that `playwright install` fetches stay in step.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
+COPY browser/package.json browser/package-lock.json /opt/playwright-mcp/
+RUN set -eux; \
+    cd /opt/playwright-mcp; \
+    npm ci --omit=dev --ignore-scripts --no-audit --no-fund; \
+    ./node_modules/.bin/playwright install --with-deps --no-shell chromium; \
+    rm -rf "${PLAYWRIGHT_BROWSERS_PATH}"/ffmpeg-*; \
+    apt-get install -y --no-install-recommends xvfb x11vnc websockify novnc; \
+    rm -rf /var/lib/apt/lists/* /root/.npm /tmp/*
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 ENV UV_PYTHON_DOWNLOADS=never UV_PYTHON=/usr/local/bin/python
 COPY requirements.lock /opt/aidash/requirements.lock
 RUN pip install --no-cache-dir --require-hashes -r /opt/aidash/requirements.lock
+COPY browser/ctl.py browser/session.py browser/proxy.py browser/tokens.py browser/tabs.py browser/state.mjs /opt/aidash/browser/
 COPY sandbox.py collector.py working_export.py kernel.py journal_access.py python_cells.py probe.py extract.py install.py overlay.py /opt/aidash/
 WORKDIR /work
 USER 10000:10000

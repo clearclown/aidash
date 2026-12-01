@@ -68,6 +68,10 @@ def background_end_pending(record):
 # that. The other 19 s are for the 5 s kubectl exec of each result read and for scheduling.
 PYTHON_STOP_SECONDS = 60
 RUN_SESSION_KINDS = frozenset(("python_session", "python_cell", "mcp_session"))
+BROWSER_SHM_BYTES = 512 << 20
+# The browser control script and its supervisor ship in the sandbox image (runner/Dockerfile).
+BROWSER_DIR = '/opt/aidash/browser'
+BROWSER_CTL = ('python3', '-I', BROWSER_DIR + '/ctl.py')
 
 
 HELPER_PYTHON = ['/.aidash-helpers/loader', '--library-path',
@@ -183,7 +187,7 @@ def system_tree_index(root):
 
     root = Path(root)
     index = {}
-    excluded = {'scratch', 'proc', 'dev', 'tmp', 'sys', '.aidash-helpers'}
+    excluded = {'scratch', 'work', 'proc', 'dev', 'tmp', 'sys', '.aidash-helpers'}
     for directory, dirs, files, fd in os.fwalk(root, follow_symlinks=False):
         relative = Path(directory).relative_to(root)
         if relative == Path('.'):
@@ -405,11 +409,15 @@ def execution_manifests(settings, config):
                {'name': 'helpers', 'emptyDir': {}},
                {'name': 'operations', 'emptyDir': {'medium': 'Memory', 'sizeLimit': str(64 << 20)}},
                {'name': 'tmp', 'emptyDir': {'medium': 'Memory',
-                                            'sizeLimit': str(min(settings['memory_bytes'], 1 << 30))}}]
+                                            'sizeLimit': str(min(settings['memory_bytes'], 1 << 30))}},
+               # Chromium needs a real shared-memory mount (aidash_domain::browser::SHM_BYTES); the
+               # command root binds /dev recursively, so commands see it at /dev/shm too.
+               {'name': 'shm', 'emptyDir': {'medium': 'Memory', 'sizeLimit': str(BROWSER_SHM_BYTES)}}]
     mounts = [{'name': 'scratch', 'mountPath': '/scratch-system'},
               {'name': 'helpers', 'mountPath': '/.aidash-helpers', 'readOnly': True},
               {'name': 'operations', 'mountPath': '/scratch-system/operations'},
-              {'name': 'tmp', 'mountPath': '/tmp'}]
+              {'name': 'tmp', 'mountPath': '/tmp'},
+              {'name': 'shm', 'mountPath': '/dev/shm'}]
     if docker:
         volumes.append({'name': 'docker', 'emptyDir': {'medium': 'Memory'}})
         mounts.append({'name': 'docker', 'mountPath': '/docker-storage'})
@@ -513,6 +521,8 @@ class ExecutionPodController:
         self.process_proxies = {}
         self.preview_starts = Counter()
         self.mcp_locks = {}
+        # Runs whose browser start this Runner is running now.
+        self.browser_starts = set()
         self.left_result_keys = {}
         self.background_watches = {}
         self.live_output = {}
@@ -2645,6 +2655,18 @@ print(json.dumps(r))'''
             return self._stop_command(operation_id)
 
     def stop_run(self, scratch_space_id, run_id, kinds=None, *, seal_sessions=False, reason='stopped'):
+        result = self._stop_run(scratch_space_id, run_id, kinds, seal_sessions=seal_sessions,
+                                reason=reason)
+        if kinds is None or 'mcp_session' in kinds:
+            # The Run's browser is an `mcp_session` command, which the stop above has ended; its
+            # state is discarded here (the server reads it with /v2/browser/stop first when it can).
+            try:
+                self._browser_runs_path(run_id).unlink(missing_ok=True)
+            except ValueError:
+                pass
+        return result
+
+    def _stop_run(self, scratch_space_id, run_id, kinds=None, *, seal_sessions=False, reason='stopped'):
         import json
         import time
         from control import scratch_resource_name
@@ -2977,6 +2999,217 @@ print(json.dumps(r))'''
         interrupted session counts as stopped only on the same evidence: its Pod was replaced, or
         the Pod shows no process of it. Other Background processes of the Run keep running."""
         return self.stop_run(scratch_space_id, run_id, kinds=('mcp_session',))
+
+    # --- Agent Browser (ADR 0163): one headed Chromium per Run, supervised inside the Pod by
+    # browser/session.py as the Run's `mcp_session` command, so a Run stop ends it like any MCP session.
+
+    def _browser_runs_path(self, run_id):
+        import re
+        if not isinstance(run_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', run_id):
+            raise ValueError('invalid run_id')
+        directory = self.backend.root / 'browser-runs'
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return directory / (run_id + '.json')
+
+    def _browser_record(self, run_id):
+        """The running browser session command of a Run, or `browser_unavailable`."""
+        import json
+        try:
+            link = json.loads(self._browser_runs_path(run_id).read_bytes())
+        except FileNotFoundError:
+            raise ExecutionPodError('browser_not_started', 'The Run has no browser') from None
+        try:
+            record = self._read_command(link['operation_id'])
+        except (KeyError, ValueError, ExecutionPodError):
+            raise ExecutionPodError('browser_unavailable', 'The Run has no browser') from None
+        if record.get('kind') != 'mcp_session' or record.get('run_id') != run_id \
+                or record.get('status') not in ('running', 'queued'):
+            raise ExecutionPodError('browser_unavailable', 'The Run has no browser')
+        return record
+
+    def _browser_exec(self, record, action, *args, data=None, timeout=15):
+        """Run browser/ctl.py inside the Pod's command root, as every Run command does."""
+        pod = self._get('pod', record['pod'])
+        if not pod or pod.get('metadata', {}).get('uid') != record.get('pod_uid'):
+            raise ExecutionPodError('pod_interrupted', 'The original Execution Pod is unavailable')
+        mode = 'docker' if record.get('docker_enabled') else 'normal'
+        return self.backend.kube(['exec', '-i', record['pod'], '-c', 'execution', '--'] +
+            helper_command('chroot', mode, '/scratch-system/image-root/rootfs', '.',
+                           *BROWSER_CTL, action, record['run_id'], *args), data=data, check=False, timeout=timeout)
+
+    def start_browser(self, request):
+        import re
+        operation, run_id = request.get('operation_id'), request.get('run_id')
+        scratch, credential = request.get('scratch_space_id'), request.get('proxy_credential')
+        state = request.get('storage_state')
+        self._command_path(operation)
+        runs_path = self._browser_runs_path(run_id)
+        if (not isinstance(scratch, str) or not scratch
+                or not isinstance(credential, str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,512}', credential)
+                or (state is not None and (not isinstance(state, dict) or not isinstance(state.get('cookies', []), list)
+                                           or not isinstance(state.get('origins', []), list)))):
+            raise ValueError('invalid browser start request')
+        with self.lock:
+            if run_id in self.browser_starts:
+                # A retried start (its caller lost the answer) must not start a second browser.
+                raise ExecutionPodError('browser_starting', 'The browser is still starting')
+            self.browser_starts.add(run_id)
+        try:
+            return self._start_browser(run_id, operation, scratch, credential, state, runs_path)
+        finally:
+            with self.lock:
+                self.browser_starts.discard(run_id)
+
+    def _start_browser(self, run_id, operation, scratch, credential, state, runs_path):
+        import json
+        import secrets
+        import shlex
+        import time
+        try:
+            self._browser_record(run_id)
+            link = json.loads(runs_path.read_bytes())
+        except (ExecutionPodError, KeyError, ValueError):
+            link = None
+        if link is not None:
+            if 'handover_port' in link:
+                # Start is idempotent per Run: the running browser answers again and storage_state is ignored.
+                return {key: link[key] for key in ('handover_port', 'handover_token', 'display')}
+            # A start no longer running here (the Runner restarted) left it half started: replace it.
+            self._abandon_browser(run_id, link['operation_id'])
+        refresh = getattr(self.backend, 'ensure_v2_network_policy', None)
+        if refresh is not None:
+            refresh()
+        handover_port = self.config.get('handover_port') or int(__import__('os').environ.get('AIDASH_HANDOVER_PORT', '6080'))
+        # Only this Runner knows the token before the Pod does; the Pod learns it with the state.
+        token = secrets.token_urlsafe(32)
+        command = {'operation_id': operation, 'scratch_space_id': scratch, 'run_id': run_id, 'background': True,
+                   'code': 'exec ' + shlex.join(('python3', '-I', BROWSER_DIR + '/session.py', run_id)),
+                   'proxy_credential': credential}
+        self.submit_command(command, kind='mcp_session')
+        from control import save
+        save(runs_path, {'operation_id': operation, 'scratch_space_id': scratch})
+        deadline = time.monotonic() + 180
+        try:
+            record = self._read_command(operation)
+            prepared = self._browser_exec(record, 'prepare', data=json.dumps(
+                {'token': token, 'handover_port': handover_port, 'storage_state': state}).encode(), timeout=30)
+            if prepared.returncode != 0:
+                raise ExecutionPodError('browser_start_failed', 'The browser could not be prepared')
+            while time.monotonic() < deadline:
+                if self.command_result(operation).get('status') not in ('queued', 'running'):
+                    break
+                observed = self._browser_exec(self._read_command(operation), 'status', timeout=10)
+                if observed.returncode == 0:
+                    status = json.loads(observed.stdout)
+                    if status.get('state') == 'ready':
+                        answer = {'handover_port': handover_port, 'handover_token': token, 'display': status['display']}
+                        save(runs_path, {'operation_id': operation, 'scratch_space_id': scratch, **answer})
+                        return answer
+                    if status.get('state') == 'failed':
+                        raise ExecutionPodError('browser_start_failed', 'The browser could not start: ' + str(status.get('error')))
+                time.sleep(.5)
+        except Exception:
+            self._abandon_browser(run_id, operation)
+            raise
+        self._abandon_browser(run_id, operation)
+        raise ExecutionPodError('browser_start_failed', 'The browser did not become ready')
+
+    def _abandon_browser(self, run_id, operation):
+        try:
+            self.stop_background(operation)
+        except Exception:
+            pass
+        try:
+            self._browser_runs_path(run_id).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def call_browser(self, request):
+        import json
+        import re
+        run_id, tool, arguments = request.get('run_id'), request.get('tool'), request.get('arguments', {})
+        timeout = request.get('timeout_seconds', 120)
+        if (not isinstance(tool, str) or not re.fullmatch(r'browser_[a-z_]{1,64}', tool)
+                or not isinstance(arguments, dict) or type(timeout) is not int or not 1 <= timeout <= 600):
+            raise ValueError('invalid browser call')
+        data = json.dumps({'tool': tool, 'arguments': arguments}, separators=(',', ':'), ensure_ascii=False).encode()
+        if len(data) > 4 * 1048576:
+            raise ValueError('browser call exceeds 4 MiB')
+        record = self._browser_record(run_id)
+        with self.lock:
+            lock = self.mcp_locks.setdefault('browser:' + run_id, Lock())
+        if not lock.acquire(blocking=False):
+            raise ExecutionPodError('browser_busy', 'A browser call is already in flight')
+        try:
+            try:
+                result = self._browser_exec(record, 'call', str(timeout), data=data, timeout=timeout + 15)
+            except Exception:
+                raise ExecutionPodError('browser_call_failed', 'The browser call outcome is unknown') from None
+            if result.returncode:
+                raise ExecutionPodError('browser_call_failed', 'The browser call outcome is unknown')
+            response = json.loads(result.stdout)
+            if not isinstance(response.get('content'), list) or type(response.get('is_error')) is not bool:
+                raise ExecutionPodError('browser_call_failed', 'Invalid browser response')
+            return {'content': response['content'], 'is_error': response['is_error']}
+        finally:
+            lock.release()
+
+    def browser_state(self, run_id):
+        """The browser's storage state. It is a secret: nothing here logs or journals it."""
+        import json
+        record = self._browser_record(run_id)
+        try:
+            result = self._browser_exec(record, 'state', timeout=90)
+        except Exception:
+            raise ExecutionPodError('browser_state_failed', 'The browser state could not be read') from None
+        if result.returncode:
+            raise ExecutionPodError('browser_state_failed', 'The browser state could not be read')
+        state = json.loads(result.stdout).get('storage_state')
+        if not isinstance(state, dict):
+            raise ExecutionPodError('browser_state_failed', 'The browser state could not be read')
+        return {'storage_state': state}
+
+    def browser_address(self, scratch_space_id, run_id):
+        """The Execution Pod IP of a Run's browser, for the handover screen. `browser_unavailable`
+        (HTTP 404) unless this Run has a running browser in that Scratch Space's current Pod."""
+        record = self._browser_record(run_id)
+        if record.get('scratch_space_id') != scratch_space_id:
+            raise ExecutionPodError('browser_unavailable', 'The Run has no browser')
+        pod = self._get('pod', record['pod'])
+        address = ((pod or {}).get('status') or {}).get('podIP')
+        if (not pod or pod.get('metadata', {}).get('uid') != record.get('pod_uid')
+                or not isinstance(address, str) or not address):
+            raise ExecutionPodError('browser_unavailable', 'The Run has no browser')
+        return {'address': address}
+
+    def stop_browser(self, run_id):
+        """Export the state if the browser still runs, then end it. `storage_state` is null when
+        there was nothing to export (never started, already gone, or the export failed)."""
+        import json
+        try:
+            link = json.loads(self._browser_runs_path(run_id).read_bytes())
+        except FileNotFoundError:
+            return {'storage_state': None}
+        state = None
+        try:
+            state = self.browser_state(run_id)['storage_state']
+        except ExecutionPodError:
+            pass
+        try:
+            record = self._read_command(link['operation_id'])
+            self.stop_background(link['operation_id'])
+        except ExecutionPodError as error:
+            # Only proof that the browser is already gone counts as stopped; any other failure
+            # keeps the record so a later stop can try again.
+            if error.code not in ('command_not_found', 'pod_interrupted'):
+                raise
+        else:
+            try:
+                self._browser_exec(record, 'cleanup', timeout=15)
+            except Exception:
+                pass
+        self._browser_runs_path(run_id).unlink(missing_ok=True)
+        return {'storage_state': state}
 
     def start_preview(self, request):
         operation = request['operation_id']
@@ -3761,9 +3994,16 @@ def preview_ingress_from_legacy(policies):
         raise ValueError('invalid Preview gateway ingress')
     rule = rules[0]
     peers, ports = rule.get('from'), rule.get('ports')
-    if set(rule) != {'from', 'ports'} or not isinstance(peers, list) or len(peers) != 1 or not isinstance(ports, list) or len(ports) != 1:
+    if (set(rule) != {'from', 'ports'} or not isinstance(peers, list) or len(peers) != 1
+            or not isinstance(ports, list) or len(ports) not in (1, 2)):
         raise ValueError('invalid Preview gateway ingress')
     peer, port = peers[0], ports[0]
+    # The optional second port is the Agent Browser's handover screen (ADR 0163).
+    handover = ports[1] if len(ports) == 2 else None
+    for extra in (handover,) if handover is not None else ():
+        if (set(extra) - {'protocol', 'port'} or extra.get('protocol', 'TCP') != 'TCP'
+                or type(extra.get('port')) is not int or not 1 <= extra['port'] <= 65535 or extra['port'] == port.get('port')):
+            raise ValueError('invalid Preview gateway handover port')
     namespace = peer.get('namespaceSelector', {}).get('matchLabels', {})
     selector = peer.get('podSelector', {}).get('matchLabels', {})
     if (set(peer) != {'namespaceSelector', 'podSelector'} or
@@ -3775,8 +4015,11 @@ def preview_ingress_from_legacy(policies):
             set(port) - {'protocol', 'port'} or port.get('protocol', 'TCP') != 'TCP' or
             type(port.get('port')) is not int or not 1 <= port['port'] <= 65535):
         raise ValueError('invalid Preview gateway identity or port')
-    return {'preview_namespace': namespace['kubernetes.io/metadata.name'],
-            'preview_selector': selector, 'preview_port': port['port']}
+    found = {'preview_namespace': namespace['kubernetes.io/metadata.name'],
+             'preview_selector': selector, 'preview_port': port['port']}
+    if handover is not None:
+        found['handover_port'] = handover['port']
+    return found
 
 
 def v2_preview_ingress(config):
@@ -3788,8 +4031,16 @@ def v2_preview_ingress(config):
             not isinstance(selector['app.kubernetes.io/instance'], str) or not selector['app.kubernetes.io/instance'] or
             selector['app.kubernetes.io/component'] not in ('server', 'preview')):
         raise ValueError('invalid Preview gateway configuration')
+    ports = [port]
+    handover = config.get('handover_port')
+    if handover is not None:
+        if type(handover) is not int or not 1 <= handover <= 65535:
+            raise ValueError('invalid handover port')
+        if handover != port:
+            ports.append(handover)
     return [{'from': [{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': namespace}},
-                      'podSelector': {'matchLabels': selector}}], 'ports': [{'protocol': 'TCP', 'port': port}]}]
+                      'podSelector': {'matchLabels': selector}}],
+             'ports': [{'protocol': 'TCP', 'port': value} for value in ports]}]
 
 
 def v2_network_policy(config):

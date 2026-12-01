@@ -56,9 +56,11 @@ import { ChannelStatus, useRunControl } from "./status";
 import { channelAgents, terminalRun } from "./thread-model";
 import { ChannelRequests } from "./requests";
 import { ChannelFiles } from "./attachments";
+import { ArtifactFile, artifactFile } from "./artifact-file";
 import { RequestCanvas } from "./request/canvas";
 import {
   FilePreviewContextProvider,
+  FilePreviewHost,
   FilePreviewPane,
   type FilePreviewSelection,
   type LivePreviewSelection,
@@ -121,6 +123,7 @@ const requestCopy = {
       "task.completed": "タスクを完了しました",
       "task.abandoned": "タスクを中止しました",
       "execution.created": "実行を開始しました",
+      "execution.memory_notice": "メモリの削除通知を受け取りました",
       "execution.plan_connection_used":
         "ChatGPT サブスクリプション（Plan Connection）で内容を送りました",
       "execution.cancelled": "実行を中止しました",
@@ -156,6 +159,7 @@ const requestCopy = {
       "task.completed": "Task completed",
       "task.abandoned": "Task abandoned",
       "execution.created": "Run started",
+      "execution.memory_notice": "Received a memory deletion notice",
       "execution.plan_connection_used":
         "Sent content through a ChatGPT subscription (Plan Connection)",
       "execution.cancelled": "Run cancelled",
@@ -254,13 +258,7 @@ export function ArtifactList({
                   />
                 </summary>
                 <div className="px-3 pb-3">
-                  {artifact.run_id && typeof artifact.content === "string" ? (
-                    <p className="max-h-96 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-background p-3 text-[13px] leading-relaxed text-foreground [overflow-wrap:anywhere]">
-                      <MessageText text={artifact.content} />
-                    </p>
-                  ) : (
-                    <JsonView value={artifact.content} />
-                  )}
+                  <ArtifactContent artifact={artifact} />
                 </div>
               </details>
             </li>
@@ -269,6 +267,20 @@ export function ArtifactList({
       )}
     </section>
   );
+}
+
+function ArtifactContent({ artifact }: { artifact: Artifact }) {
+  const reference =
+    artifact.kind === "file_reference" ? artifactFile(artifact.content) : null;
+  if (reference) return <ArtifactFile file={reference} />;
+  if (artifact.run_id && typeof artifact.content === "string") {
+    return (
+      <p className="max-h-96 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-background p-3 text-[13px] leading-relaxed text-foreground [overflow-wrap:anywhere]">
+        <MessageText text={artifact.content} />
+      </p>
+    );
+  }
+  return <JsonView value={artifact.content} />;
 }
 
 const channelState = {
@@ -849,20 +861,21 @@ export function Channel({
                 {canvas}
               </TabsContent>
             )}
-            {preview?.kind === "file" && shownTab === "conversation" && (
-              <FilePreviewPane
-                key={`${preview.selection.area}:${preview.selection.file.file_id}:${preview.selection.file.digest}`}
-                selection={preview.selection}
-                onClose={closeFilePreview}
-              />
-            )}
-            {preview?.kind === "live" && shownTab === "conversation" && (
-              <LivePreviewPane
-                key={`${preview.selection.run}:${preview.selection.livePreviewId}`}
-                selection={preview.selection}
-                onClose={closeFilePreview}
-              />
-            )}
+            {(shownTab === "conversation" || shownTab === "results") &&
+              preview &&
+              (preview.kind === "file" ? (
+                <FilePreviewPane
+                  key={`${preview.selection.area}:${preview.selection.file.file_id}:${preview.selection.file.digest}`}
+                  selection={preview.selection}
+                  onClose={closeFilePreview}
+                />
+              ) : (
+                <LivePreviewPane
+                  key={`${preview.selection.run}:${preview.selection.livePreviewId}`}
+                  selection={preview.selection}
+                  onClose={closeFilePreview}
+                />
+              ))}
             <aside
               aria-label={view.details}
               hidden={desktop ? !dockOpen : tab === "canvas"}
@@ -923,7 +936,10 @@ export function Channel({
                 value="schedules"
                 className="flex min-h-0 flex-1 flex-col overflow-y-auto"
               >
-                <DutiesPanel scope={{ kind: "thread", thread: thread.id }} />
+                <DutiesPanel
+                  data={data}
+                  scope={{ kind: "thread", thread: thread.id }}
+                />
               </TabsContent>
             </aside>
           </Tabs>
@@ -1093,12 +1109,16 @@ export function Channel({
               value="results"
               className="grid min-h-0 flex-1 content-start gap-5 overflow-y-auto px-5 py-4"
             >
-              <ArtifactList
-                artifacts={artifacts}
-                unconfirmed={missingArtifacts}
-                hasOlder={data.next_cursors.artifacts !== null}
-              />
-              <ChannelFiles thread={thread.id} />
+              {/* The sheet sits outside the Thread's preview provider, so it
+                  hosts its own File preview pane. */}
+              <FilePreviewHost>
+                <ArtifactList
+                  artifacts={artifacts}
+                  unconfirmed={missingArtifacts}
+                  hasOlder={data.next_cursors.artifacts !== null}
+                />
+                <ChannelFiles thread={thread.id} />
+              </FilePreviewHost>
             </TabsContent>
             <TabsContent
               value="activity"

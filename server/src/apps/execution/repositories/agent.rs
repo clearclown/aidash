@@ -259,6 +259,17 @@ impl ExecutionStore for RunStore {
 		.await?;
 		Ok(())
 	}
+	async fn checkpoint_memory_notices(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		*run = Store::save_run(
+			&self.store,
+			&self.scope,
+			run,
+			token,
+			"execution.memory_notice",
+		)
+		.await?;
+		Ok(())
+	}
 	async fn checkpoint_mcp(&self, run: &mut Run, token: Uuid) -> Result<()> {
 		*run = Store::save_run(
 			&self.store,
@@ -450,7 +461,7 @@ impl ExecutionStore for RunStore {
 				use crate::apps::execution::models::{
 					Invocation as InvocationRecord, Run as RunRecord,
 				};
-				if !RunRecord::hold_worker(tx, run.id, token).await? {
+				if !RunRecord::hold_worker_lease(tx, run.id, token).await? {
 					return Err(crate::Error::Conflict(
 						"worker lease lost while recalling sampling".into(),
 					));
@@ -1395,6 +1406,46 @@ impl ExecutionEnvironment for Environment<'_> {
 		};
 		result.map_err(Into::into)
 	}
+	async fn memory_deletion_notices(
+		&self,
+		run: &Run,
+	) -> Result<Vec<aidash_domain::memory::DeletionNotice>> {
+		if let Some(authority) = self
+			.authority
+			.as_ref()
+			.and_then(|authority| authority.guard.local_authority())
+		{
+			return authority
+				.memory_deletion_notices(&self.federation.store, run)
+				.await
+				.map_err(Into::into);
+		}
+		if !run.is_local(self.federation.store.deployment.as_str()) {
+			let notices = self
+				.native_home()
+				.command(
+					"memory_deletion_notices",
+					serde_json::json!({"run_id": run.id}),
+				)
+				.await?;
+			let mut lease = crate::semantic::service::Lease::within(
+				&self.federation.store,
+				&self.run_store.scope,
+			)
+			.await?;
+			let result = crate::apps::knowledge::repositories::deletion_marks::undelivered(
+				&mut lease, run.id, notices,
+			)
+			.await;
+			return lease.finish(result).await.map_err(Into::into);
+		}
+		let mut lease =
+			crate::semantic::service::Lease::within(&self.federation.store, &self.run_store.scope)
+				.await?;
+		let result =
+			crate::apps::knowledge::repositories::deletion_marks::notices(&mut lease, run.id).await;
+		lease.finish(result).await.map_err(Into::into)
+	}
 	fn context_source_plan(&self, run: &Run) -> Result<Vec<PlannedContextSource>> {
 		self.native_context_source_plan(run)
 	}
@@ -1438,7 +1489,7 @@ impl ExecutionEnvironment for Environment<'_> {
 			})?;
 		let config = AgentConfig::from_snapshot(snapshot)?;
 		Ok(ExecutionAgent {
-			model: config.model,
+			model: config.required_model()?.clone(),
 			instructions: config.instructions,
 			knowledge_digest: config.knowledge_digest,
 			reference_files: config.reference_attachments.len(),
@@ -1555,6 +1606,10 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn close_plugin_sessions(&self, run: Uuid) {
 		use aidash_application::ports::tools::PluginSessions;
+		// The Run's Agent Browser ends with it and its state is saved for the person (ADR 0164).
+		// It closes first: closing stdio sessions stops every Runner MCP session of the Run,
+		// the browser's supervisor included, and its state could no longer be exported.
+		self.federation.store.browser_sessions.close(run).await;
 		self.federation.store.plugin_sessions.close(run).await;
 		self.federation.store.stdio_sessions.close(run).await;
 	}

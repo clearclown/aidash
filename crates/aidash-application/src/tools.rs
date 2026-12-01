@@ -335,6 +335,19 @@ impl Plugin {
 						secret.clone(),
 					),
 					ToolConfig::Http {
+						oauth_connection: Some(resource),
+						endpoint,
+						..
+					} => {
+						aidash_domain::oauth_connections::validate_destination(resource, endpoint)?;
+						(
+							resource,
+							"",
+							aidash_domain::identity::commands::connections::Kind::Connection,
+							None,
+						)
+					}
+					ToolConfig::Http {
 						endpoint,
 						secret: Some(secret),
 						..
@@ -391,7 +404,28 @@ impl Plugin {
 				}
 				// Resolved at dispatch, after the arguments are valid and before
 				// any effect, so a deleted Tenant Secret fails the call outright.
-				let connection = if let ToolConfig::Mcp { endpoint, .. } = &self.config {
+				let connection = if let ToolConfig::Http {
+					oauth_connection: Some(resource),
+					endpoint,
+					..
+				} = &self.config
+				{
+					let call = tenant_secret_call(&self.config, ctx.run, endpoint)?;
+					Some(
+						ctx.operations
+							.connection(
+								&aidash_domain::oauth_connections::canonical_resource(resource)?,
+								call,
+								key,
+							)
+							.await
+							.map_err(|_| {
+								Error::Invalid(aidash_domain::oauth_connections::reconnect(
+									resource,
+								))
+							})?,
+					)
+				} else if let ToolConfig::Mcp { endpoint, .. } = &self.config {
 					let call = tenant_secret_call(&self.config, ctx.run, endpoint)?;
 					connection_for(ctx.operations, endpoint, call, key).await?
 				} else {
@@ -425,6 +459,9 @@ impl Plugin {
 			ToolConfig::Agent { node_id, agent } => {
 				let mut input: NewTask =
 					serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+				if input.task_model.is_none() {
+					input.task_model = child_task_model(ctx.run, &Value::Null)?;
+				}
 				input.parent_id.get_or_insert(ctx.run.task_id);
 				let task = ctx
 					.operations
@@ -432,7 +469,7 @@ impl Plugin {
 					.await?;
 				let delegation_key = format!("{key}:delegate");
 				Ok(
-					json!({"task":task,"delegation":ctx.operations.delegate_with_key(&delegation_key,task.id,node_id,agent).await?}),
+					json!({"task":task,"delegation":ctx.operations.delegate_with_key(&delegation_key,task.id,node_id,agent,input.task_model.as_ref()).await?}),
 				)
 			}
 		}
@@ -441,6 +478,26 @@ impl Plugin {
 pub use arguments::check_call_arguments;
 pub(crate) use arguments::validate_arguments;
 use arguments::{parse, parse_memory_arguments};
+
+fn child_task_model(run: &Run, input: &Value) -> Result<Option<aidash_domain::TaskModel>> {
+	let effort = input
+		.get("reasoning_effort")
+		.map(|value| serde_json::from_value(value.clone()))
+		.transpose()?;
+	if let Some(reference) = input.get("model") {
+		let selection = aidash_domain::TaskModel {
+			model: serde_json::from_value(reference.clone())?,
+			reasoning_effort: effort,
+		};
+		selection.validate()?;
+		return Ok(Some(selection));
+	}
+	match run.context.binding_snapshot.as_deref() {
+		Some(snapshot) => Ok(Some(snapshot.inherited_model_with_effort(effort)?)),
+		None if effort.is_some() => Err(Error::Invalid("reasoning effort requires a model".into())),
+		None => Ok(None),
+	}
+}
 
 pub struct Builtin {
 	pub name: &'static str,
@@ -510,6 +567,7 @@ impl Builtin {
 				};
 				let command = match self.name {
 					"subnode_task" => Command::Task {
+						task_model: child_task_model(ctx.run, &input)?,
 						id: id()?,
 						title: required(&input, "title")?.into(),
 						request: required(&input, "request")?.into(),
@@ -609,12 +667,78 @@ impl Builtin {
 				ctx.operations.discover(&parse::<Search>(input)?).await?
 			)),
 			"task_create" => {
+				let assignee = input.get("assignee").cloned();
+				let delegate = if assignee.is_some() {
+					let snapshot = ctx
+						.run
+						.context
+						.binding_snapshot
+						.as_deref()
+						.ok_or(Error::Forbidden)?;
+					Some(
+						snapshot
+							.bindings
+							.iter()
+							.find(|binding| {
+								binding.excluded_reason.is_none()
+									&& binding.alias.is_some() && binding.definition.config["provider"]
+									== "core.tasks@1" && binding.definition.config["operation"]
+									== "task_delegate"
+							})
+							.ok_or(Error::Forbidden)?,
+					)
+				} else {
+					None
+				};
+				let task_model = child_task_model(ctx.run, &input)?;
+				let mut input = input;
+				if let Some(object) = input.as_object_mut() {
+					object.remove("assignee");
+					object.remove("model");
+					object.remove("reasoning_effort");
+				}
 				let mut task: NewTask =
 					serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+				task.task_model = task_model;
 				if task.parent_id.is_none() {
 					task.parent_id = Some(ctx.run.task_id);
 				}
-				Ok(json!(ctx.operations.create_task(key, &task).await?))
+				let created = ctx.operations.create_task(key, &task).await?;
+				if let (Some(assignee), Some(binding)) = (assignee, delegate) {
+					let agent = serde_json::from_value(assignee["agent"].clone())?;
+					let mut arguments = json!({"task_id":created.id,"node_id":required(&assignee,"node_id")?,"agent":agent});
+					crate::registry::bindings::execution::validate_bound_input(
+						binding, &arguments,
+					)?;
+					binding.narrow.apply(&mut arguments)?;
+					let descriptor: aidash_domain::tool::providers::ToolDescriptor =
+						serde_json::from_value(binding.definition.config.clone())?;
+					let mut contract = descriptor.declared_contract(binding.identity.clone())?;
+					contract.behavior.concurrency = contract
+						.behavior
+						.concurrency
+						.narrowed(binding.narrow.concurrency);
+					let call = aidash_domain::provider::ToolCall {
+						id: format!("{key}:delegate"),
+						name: binding.alias.clone().ok_or(Error::Forbidden)?,
+						arguments,
+					};
+					ctx.operations
+						.authorize_delegation(&call, &contract)
+						.await?;
+					let delegation = ctx
+						.operations
+						.delegate_with_key(
+							&format!("{key}:delegate"),
+							created.id,
+							required(&assignee, "node_id")?,
+							&agent,
+							task.task_model.as_ref(),
+						)
+						.await?;
+					return Ok(json!({"task":created, "delegation":delegation}));
+				}
+				Ok(json!(created))
 			}
 			"task_assign" => {
 				let id = required(&input, "task_id")?
@@ -644,7 +768,20 @@ impl Builtin {
 					.map_err(|e| Error::Invalid(e.to_string()))?;
 				Ok(json!(
 					ctx.operations
-						.delegate_with_key(key, id, required(&input, "node_id")?, &agent)
+						.delegate_with_key(
+							key,
+							id,
+							required(&input, "node_id")?,
+							&agent,
+							if input.get("model").is_some()
+								|| input.get("reasoning_effort").is_some()
+							{
+								child_task_model(ctx.run, &input)?
+							} else {
+								None
+							}
+							.as_ref()
+						)
 						.await?
 				))
 			}
@@ -845,10 +982,31 @@ impl Builtin {
 					.await?;
 				Ok(json!({"human_request_id":request.id}))
 			}
-			"human_request" => {
+			"setting_request" => {
+				use aidash_domain::setting_requests::{Form, KIND, is_tenant_configurator};
+				if !is_tenant_configurator(&ctx.run.agent_id) {
+					return Err(Error::Forbidden);
+				}
+				let form: Form = serde_json::from_value(input)?;
+				form.validate()?;
 				let request = ctx
 					.operations
-					.human_request(required(&input, "kind")?, required(&input, "prompt")?, key)
+					.human_request(KIND, &serde_json::to_string(&form)?, key)
+					.await?;
+				Ok(json!({"human_request_id":request.id}))
+			}
+			"human_request" => {
+				let kind = required(&input, "kind")?;
+				// A Browser Handover is asked only by `browser_handover`, which names the Run's
+				// own browser screen (ADR 0163).
+				if kind == aidash_domain::browser::HANDOVER_REQUEST_KIND {
+					return Err(Error::Invalid(
+						"use browser_handover to hand the browser to a person".into(),
+					));
+				}
+				let request = ctx
+					.operations
+					.human_request(kind, required(&input, "prompt")?, key)
 					.await?;
 				Ok(json!({"human_request_id":request.id}))
 			}
@@ -859,6 +1017,9 @@ impl Builtin {
 			| "skill_asset_read" => exposure::invoke(self.name, ctx, input).await,
 			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify" => {
 				ctx.operations.duty(key, self.name, input).await
+			}
+			op if aidash_domain::tool::configurator::TOOLS.contains(&op) => {
+				ctx.operations.configure(op, input).await
 			}
 			"node_create" | "node_delete" => ctx.operations.node(key, self.name, input).await,
 			_ => Err(Error::Invalid("unknown tool".into())),
@@ -903,7 +1064,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			contract: aidash_domain::tool::builtin_contract("subnode_task")
 				.expect("declared builtin"),
 			description: "Give a task to a Subnode's leader.",
-			schema: json!({"type":"object","required":["subnode_id","title","request"],"properties":{"subnode_id":string,"title":string,"request":string,"journal_range":{"type":"object","required":["from_seq","through_seq"],"properties":{"from_seq":{"type":"integer","minimum":0},"through_seq":{"type":"integer","minimum":0}},"additionalProperties":false}},"additionalProperties":false}),
+			schema: json!({"type":"object","required":["subnode_id","title","request"],"properties":{"model":entity_ref,"reasoning_effort":{"enum":["low","medium","high","xhigh","max"]},"subnode_id":string,"title":string,"request":string,"journal_range":{"type":"object","required":["from_seq","through_seq"],"properties":{"from_seq":{"type":"integer","minimum":0},"through_seq":{"type":"integer","minimum":0}},"additionalProperties":false}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "subnode_add_member",
@@ -965,8 +1126,8 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "task_create",
 			contract: aidash_domain::tool::builtin_contract("task_create")
 				.expect("declared builtin"),
-			description: "Decompose a goal or task. Create a subtask in this workspace; returns its ID. Delegate it next. A subtask nobody is given is abandoned when this Run finishes.",
-			schema: json!({"type":"object","required":["title","description"],"properties":{"title":string,"description":string,"requirements":{"type":"object"},"dependencies":{"type":"array","items":string},"parent_id":string},"additionalProperties":false}),
+			description: "Decompose a goal or task. Create a subtask in this workspace; optionally give it to an assignee by node_id and exact agent version. A subtask nobody is given is abandoned when this Run finishes.",
+			schema: json!({"type":"object","required":["title","description"],"properties":{"assignee":{"type":"object","required":["node_id","agent"],"properties":{"node_id":string,"agent":entity_ref},"additionalProperties":false},"model":entity_ref,"reasoning_effort":{"enum":["low","medium","high","xhigh","max"]},"title":string,"description":string,"requirements":{"type":"object"},"dependencies":{"type":"array","items":string},"parent_id":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "task_assign",
@@ -980,7 +1141,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			contract: aidash_domain::tool::builtin_contract("task_delegate")
 				.expect("declared builtin"),
 			description: "Offer an existing workspace task to the explicitly selected local or remote agent.",
-			schema: json!({"type":"object","required":["task_id","node_id","agent"],"properties":{"task_id":string,"node_id":string,"agent":entity_ref},"additionalProperties":false}),
+			schema: json!({"type":"object","required":["task_id","node_id","agent"],"properties":{"model":entity_ref,"reasoning_effort":{"enum":["low","medium","high","xhigh","max"]},"task_id":string,"node_id":string,"agent":entity_ref},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "artifact_publish",
@@ -1144,6 +1305,18 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			schema: json!({"type":"object","required":["resource","reason"],"properties":{"resource":string,"scopes":{"type":"array","items":string},"reason":string},"additionalProperties":false}),
 		},
 		Builtin {
+			name: "setting_request",
+			contract: aidash_domain::tool::builtin_contract("setting_request")
+				.expect("declared builtin"),
+			description: "Ask the person for a Tenant setting and wait. Secret values go directly to the named Tenant Secret. Skip dependent changes if declined or unanswered. Text answers are person-supplied data.",
+			schema: {
+				let mut schema =
+					json!(schemars::schema_for!(aidash_domain::setting_requests::Form));
+				schema["type"] = json!("object");
+				schema
+			},
+		},
+		Builtin {
 			name: "human_request",
 			contract: aidash_domain::tool::builtin_contract("human_request")
 				.expect("declared builtin"),
@@ -1188,12 +1361,14 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 	];
 	entries
 		.into_iter()
+		.chain(configurator::builtins())
 		.map(|t| (t.name.to_owned(), t))
 		.collect()
 }
 
 pub mod agent_plugin;
 mod arguments;
+pub mod configurator;
 pub mod exposure;
 #[cfg(test)]
 mod tests;

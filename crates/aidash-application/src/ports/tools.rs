@@ -300,12 +300,21 @@ pub trait ToolOperations: Send + Sync {
 		reason: &str,
 		draft: Option<&aidash_domain::generation::policy::Draft>,
 	) -> Result<Value>;
+	/// Check the separately bound delegation before a combined create and assign hands on a Task.
+	async fn authorize_delegation(
+		&self,
+		_call: &aidash_domain::provider::ToolCall,
+		_contract: &aidash_domain::tool::ToolContract,
+	) -> Result<()> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn delegate_with_key(
 		&self,
 		key: &str,
 		id: Uuid,
 		node: &str,
 		agent: &EntityRef,
+		_selection: Option<&aidash_domain::TaskModel>,
 	) -> Result<Value>;
 	async fn artifact(&self, key: &str, input: &ArtifactInput) -> Result<Artifact>;
 	async fn message(&self, key: &str, content: &str) -> Result<()>;
@@ -382,6 +391,9 @@ pub trait ToolOperations: Send + Sync {
 	/// A Node tool call (#1012, ADR 0143). The Home acts for the person at the
 	/// root of the Run's chain and refuses a federated Run and a Run whose
 	/// chain starts at no person.
+	async fn configure(&self, _operation: &str, _input: Value) -> Result<Value> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn node(&self, _key: &str, _operation: &str, _input: Value) -> Result<Value> {
 		Err(crate::Error::Invalid(
 			"Nodes are unavailable to this Run".into(),

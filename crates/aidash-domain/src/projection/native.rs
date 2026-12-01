@@ -27,6 +27,7 @@ pub enum Trust {
 #[serde(rename_all = "snake_case")]
 pub enum Source {
 	MemoryRecall,
+	MemoryDeletionNotice,
 	Identity,
 	Task,
 	ReferenceDocuments,
@@ -848,6 +849,17 @@ fn single<'a>(
 	markers: &mut Vec<&'a ContextEvent>,
 ) {
 	match &entry.event {
+		ContextEvent::MemoryDeletionNotice { notice } => history.push(NativeMessage::Data {
+			envelope: Envelope::data(
+				Source::MemoryDeletionNotice,
+				json!({}),
+				Some(entry.seq),
+				json!({
+					"notice": notice,
+					"check_before_use": "A person deleted the quoted fact as wrong. Re-check work that relied on it. Use a marked fact only if it does not depend on the deleted fact.",
+				}),
+			),
+		}),
 		ContextEvent::MemoryRecall { content, .. } => history.push(NativeMessage::Data {
 			envelope: Envelope::data(
 				Source::MemoryRecall,
@@ -856,6 +868,18 @@ fn single<'a>(
 				content
 					.clone()
 					.unwrap_or_else(|| json!({"status":"unavailable"})),
+			),
+		}),
+		ContextEvent::Human {
+			request_kind,
+			response,
+			..
+		} if request_kind == crate::setting_requests::KIND => history.push(NativeMessage::Data {
+			envelope: Envelope::data(
+				Source::HumanRequest,
+				json!({"request_kind":request_kind}),
+				Some(entry.seq),
+				response.clone(),
 			),
 		}),
 		ContextEvent::Human {

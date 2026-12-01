@@ -38,7 +38,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 	let aa = first.application;
 	let ba = second.application;
 	let (mut ap, at, task) = bootstrap(&a, &aa, "http://localhost:1").await;
-	let (bp, bt, _) = bootstrap(&b, &ba, "http://localhost:1").await;
+	let (_, bt, _) = bootstrap(&b, &ba, "http://localhost:1").await;
 	ap["subjects"][aidash_domain::agent_subject(
 		&default_node(&b.store, "acme").await.to_string(),
 		"research",
@@ -166,6 +166,16 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 		409,
 		"another grant cannot replace the task's existing admission"
 	);
+	// Rebuilding the application seeds the Tenant Configurator subject (#1155),
+	// so the receiver's policy writes start from its live revision.
+	let b_snapshot = aidash_server::authorization::Authorization {
+		pool: b.store.pool.clone(),
+	}
+	.snapshot("acme")
+	.await
+	.unwrap();
+	let b_revision = b_snapshot.revision;
+	let bp = serde_json::to_value(b_snapshot.bundle).unwrap();
 	// Receiver policy scopes a foreign thread by its qualified source ID.
 	let mut denied = bp.clone();
 	denied["policies"].as_array_mut().unwrap().push(json!({"id":"deny-foreign-thread","effect":"deny","subjects":{"any":true},"actions":["thread.read"],"resources":{"kinds":["thread"]},"condition":{"op":"eq","left":{"source":"resource","path":"/source_node"},"right":{"source":"literal","value":default_node(&a.store,"acme").await}}}));
@@ -174,7 +184,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 			&ba,
 			&b.config.api_token,
 			"/api/authorization/acme",
-			json!({"expected_revision":1,"bundle":denied})
+			json!({"expected_revision":b_revision,"bundle":denied})
 		)
 		.await
 		.0,
@@ -189,7 +199,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 			&ba,
 			&b.config.api_token,
 			"/api/authorization/acme",
-			json!({"expected_revision":2,"bundle":bp})
+			json!({"expected_revision":b_revision + 1,"bundle":bp})
 		)
 		.await
 		.0,
@@ -206,7 +216,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 			&ba,
 			&b.config.api_token,
 			"/api/authorization/acme",
-			json!({"expected_revision":3,"bundle":denied_model})
+			json!({"expected_revision":b_revision + 2,"bundle":denied_model})
 		)
 		.await
 		.0,
@@ -222,12 +232,22 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 			&ba,
 			&b.config.api_token,
 			"/api/authorization/acme",
-			json!({"expected_revision":4,"bundle":bp})
+			json!({"expected_revision":b_revision + 3,"bundle":bp})
 		)
 		.await
 		.0,
 		200
 	);
+	// Remote reads can also seed the Configurator on the source. Keep its
+	// subject and start the source policy changes from that live revision.
+	let a_snapshot = aidash_server::authorization::Authorization {
+		pool: a.store.pool.clone(),
+	}
+	.snapshot("acme")
+	.await
+	.unwrap();
+	let a_revision = a_snapshot.revision;
+	let ap = serde_json::to_value(a_snapshot.bundle).unwrap();
 	let mut denied = ap.clone();
 	denied["policies"].as_array_mut().unwrap().push(json!({"id":"deny-source-task","effect":"deny","subjects":{"any":true},"actions":["task.read"],"resources":{"kinds":["task"]}}));
 	assert_eq!(
@@ -235,7 +255,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 			&aa,
 			&a.config.api_token,
 			"/api/authorization/acme",
-			json!({"expected_revision":2,"bundle":denied})
+			json!({"expected_revision":a_revision,"bundle":denied})
 		)
 		.await
 		.0,
@@ -249,7 +269,7 @@ async fn receiver_admission_checks_pins_and_revalidates_after_reconnect(
 			&aa,
 			&a.config.api_token,
 			"/api/authorization/acme",
-			json!({"expected_revision":3,"bundle":ap})
+			json!({"expected_revision":a_revision + 1,"bundle":ap})
 		)
 		.await
 		.0,

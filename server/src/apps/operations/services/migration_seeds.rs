@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 pub struct MigrationSeeds;
 
-fn assets() -> [(&'static str, String); 41] {
+fn assets() -> [(&'static str, String); 42] {
 	use crate::apps::{
 		federation::services::migration_seed as federation,
 		marketplace::services::migration_seed as marketplace,
@@ -167,6 +167,10 @@ fn assets() -> [(&'static str, String); 41] {
 		(
 			"execution/sql/forward/0153_area_queue_sleep_backfill.sql",
 			crate::apps::execution::services::area_queue_sleep_backfill::forward(),
+		),
+		(
+			"identity/sql/forward/0119_model_approval_scope.sql",
+			crate::apps::identity::services::model_approval_backfill::forward(),
 		),
 		(
 			"workspaces/sql/forward/0067_task_duty_start.sql",

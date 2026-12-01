@@ -281,6 +281,16 @@ pub async fn delegate(
 	node: &str,
 	agent: &EntityRef,
 ) -> Result<Delegation> {
+	delegate_with_model(f, identity, task, node, agent, None).await
+}
+pub async fn delegate_with_model(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	task: Uuid,
+	node: &str,
+	agent: &EntityRef,
+	selection: Option<&aidash_domain::TaskModel>,
+) -> Result<Delegation> {
 	let target = (node != f.config.deployment)
 		.then(|| aidash_domain::nodes::NodeAddress::parse(node))
 		.transpose()?;
@@ -288,13 +298,14 @@ pub async fn delegate(
 		.as_ref()
 		.is_some_and(|target| target.deployment != f.config.deployment)
 	{
-		return super::remote::execution::delegate(f, identity, task, node, agent).await;
+		return super::remote::execution::delegate(f, identity, task, node, agent, selection).await;
 	}
 	let mut access = Access::begin(&f.store, identity).await?;
 	let result = async {
 		let current = access.task_read(task).await?;
 		let home = access.thread_node(current.thread_id).await?;
 		if target.as_ref().is_none_or(|target| target.node == home) {
+			set_task_model(&mut access, task, selection).await?;
 			delegate_in(f, &mut access, task, agent).await.map(Some)
 		} else {
 			Ok(None)
@@ -307,8 +318,34 @@ pub async fn delegate(
 			f.notify.notify_waiters();
 			Ok(result)
 		}
-		None => super::remote::execution::delegate(f, identity, task, node, agent).await,
+		None => super::remote::execution::delegate(f, identity, task, node, agent, selection).await,
 	}
+}
+
+pub(crate) async fn set_task_model(
+	access: &mut Access,
+	task: Uuid,
+	selection: Option<&aidash_domain::TaskModel>,
+) -> Result<()> {
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	if let Some(selection) = selection {
+		crate::database::native::query(
+			&Query::update()
+				.table(Alias::new("tasks"))
+				.value_expr(
+					Alias::new("task_model"),
+					Expr::value(serde_json::to_value(selection)?),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(task)))
+				.and_where(Expr::col("status").eq(Expr::value("OPEN")))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **access.tx)
+		.await?;
+	}
+	Ok(())
 }
 
 pub(crate) async fn delegate_in(
@@ -1018,6 +1055,70 @@ impl WorkerAuthority {
 		)
 		.await;
 		access.finish(cached).await
+	}
+
+	pub(crate) async fn file_artifact(
+		&self,
+		store: &Store,
+		run: &Run,
+		key: &str,
+		input: &ArtifactInput,
+	) -> Result<Artifact> {
+		use crate::apps::execution::capabilities::{contracts::FileScope, service, sessions};
+		use aidash_domain::capabilities::retention::Holder;
+		input.validate()?;
+		let path = input.content.as_str().expect("validated file_reference");
+		aidash_domain::registry::rules::validate_path(path).map_err(|_| {
+			Error::Invalid("Give a Working Area relative path in artifact_publish content. Save a Scratch Space file with file_save first.".into())
+		})?;
+		let outer = self.access.read().await;
+		let mut access = Access::under_lease(&outer).await?;
+		let result = async {
+			let thread = access.thread(run.thread_id).await?;
+			access.require(&thread, "thread.read").await?;
+			let owner = run.executor_subject(store.deployment.as_str());
+			let resource = access.artifact_creation_resource(run.task_id, &owner).await?;
+			access.require(&resource, "artifact.create").await?;
+			let area = sessions::current_own_area(&mut access, run).await?.ok_or_else(|| {
+				Error::Invalid("Save the file in this Run's Working Area using file_save before publishing a file_reference.".into())
+			})?;
+			sessions::authorize(&mut access, &area, "file.read").await?;
+			if let Some(previous) = store.artifact_by_key(&mut access.tx, key).await? {
+				if previous.run_id != Some(run.id)
+					|| previous.kind != input.kind
+					|| previous.name != input.name
+					|| previous.content["path"] != path
+				{
+					return Err(Error::Conflict("artifact idempotency key reused".into()));
+				}
+				return Ok(previous);
+			}
+			let file = service::files(&area)?.into_iter().find(|file| {
+				file.path == path && matches!(file.scope, FileScope::Working)
+					&& file.provenance["kind"] != "reference"
+			}).ok_or_else(|| {
+				Error::Invalid(format!("Save {path} with file_save, then pass its Working Area relative path as artifact_publish content."))
+			})?;
+			let version = ArtifactInput {
+				content: json!({"area_id":area.id,"file_id":file.file_id,"path":file.path,
+					"digest":file.digest,"size":file.size,"media_type":file.media_type}),
+				..input.clone()
+			};
+			let artifact = store
+				.write_artifact_in(
+					&mut access.tx, run.task_id, &owner, key, &version,
+					crate::store::Publication::by(run.id, true),
+				)
+				.await?;
+			aidash_application::capabilities::retention::retain(
+				&mut crate::bootstrap::retention_scope(Some(store), &mut access),
+				area.id,
+				file.file_id,
+				Holder::Artifact { artifact_id: artifact.id },
+			).await?;
+			Ok(artifact)
+		}.await;
+		access.finish(result).await
 	}
 
 	pub(crate) async fn message_with_files(
@@ -2158,6 +2259,29 @@ impl WorkerAuthority {
 		restore_outer(&mut outer, store, run, result).await
 	}
 
+	pub async fn memory_deletion_notices(
+		&self,
+		store: &Store,
+		run: &Run,
+	) -> Result<Vec<aidash_domain::memory::DeletionNotice>> {
+		let mut outer = self.access.write().await;
+		if outer.tx.is_active() {
+			outer.suspend().await?;
+		}
+		let result = async {
+			let Some(access) = access_for_run(store, &run.metadata(), true).await? else {
+				return Ok(Vec::new());
+			};
+			let mut lease = crate::semantic::service::Lease::Scoped(Box::new(access));
+			let result =
+				crate::apps::knowledge::repositories::deletion_marks::notices(&mut lease, run.id)
+					.await;
+			lease.finish(result).await
+		}
+		.await;
+		restore_outer(&mut outer, store, run, result).await
+	}
+
 	pub async fn memory_start_recall(
 		&self,
 		store: &Store,
@@ -2196,6 +2320,16 @@ impl WorkerAuthority {
 		// Read potential references under the outer lease before opening the mutation transaction.
 		catalog::list_in(&mut lease, &Search::default()).await?;
 		let mut access = Access::under_lease(&lease).await?;
+		let target = lease.delegation_task_read(task, &run.metadata()).await?;
+		if target.thread_id == run.thread_id && target.task_model.is_none() {
+			let model = run
+				.context
+				.binding_snapshot
+				.as_deref()
+				.map(|s| s.inherited_model())
+				.transpose()?;
+			set_task_model(&mut access, task, model.as_ref()).await?;
+		}
 		let result = aidash_application::authorization::worker_tasks::assign(
 			&mut crate::bootstrap::worker_task_scope(f, &mut access),
 			&run.metadata(),
@@ -2298,6 +2432,7 @@ impl WorkerAuthority {
 				catalog::tool_entry(&mut lease, agent, "agent.execute", "subnode_create").await?;
 			crate::marketplace::check_pinned(&mut lease, &entry).await?;
 			let snapshot = crate::apps::registry::repositories::bindings::authorized_child(
+				None,
 				&mut lease,
 				&entry,
 				f.store.provider_credentials.is_some(),
@@ -2420,6 +2555,10 @@ impl WorkerAuthority {
 			};
 			crate::marketplace::check_pinned(&mut lease, &entry).await?;
 			let snapshot = crate::apps::registry::repositories::bindings::authorized_child(
+				match command {
+					Command::Task { task_model, .. } => task_model.as_ref(),
+					_ => None,
+				},
 				&mut lease,
 				&entry,
 				f.store.provider_credentials.is_some(),
@@ -2494,6 +2633,7 @@ impl WorkerAuthority {
 		}
 		let result: Result<Value> = match command {
 			Command::Task {
+				task_model,
 				id,
 				title,
 				request,
@@ -2506,6 +2646,7 @@ impl WorkerAuthority {
 				title,
 				request,
 				*journal_range,
+				task_model.clone(),
 			)
 			.await
 			.map(|task| json!({"task_id":task}))
@@ -2733,33 +2874,66 @@ impl WorkerAuthority {
 			.await
 	}
 
-	pub async fn delegate(
+	pub(crate) async fn authorize_delegation(
+		&self,
+		run: &Run,
+		call: &ToolCall,
+		contract: &aidash_domain::tool::ToolContract,
+	) -> aidash_application::Result<()> {
+		let snapshot = run
+			.context
+			.binding_snapshot
+			.as_deref()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		let agent = AgentConfig::from_snapshot(snapshot)?;
+		aidash_application::authorization::tools::authorize(
+			&crate::bootstrap::agent_tool_repository(self.remote.as_ref(), &self.access, run),
+			&run.metadata(),
+			&agent,
+			call,
+			contract,
+		)
+		.await
+	}
+	pub async fn delegate_selected(
 		&self,
 		f: &Federation,
 		run: &Run,
 		task: Uuid,
 		node: &str,
 		agent: &EntityRef,
+		selection: Option<&aidash_domain::TaskModel>,
 	) -> Result<Delegation> {
 		let mut lease = self.access.write().await;
 		if !run.is_local(f.config.deployment.as_str()) {
 			return Err(Error::Forbidden);
 		}
+		// A missing task and one the Run may not see read the same, as for a local delegation.
+		let not_visible =
+			|| Error::from(aidash_application::authorization::worker_tasks::task_not_visible(task));
+		let record = lease
+			.delegation_task_read(task, &run.metadata())
+			.await
+			.map_err(|error| match error {
+				Error::Forbidden => not_visible(),
+				error => error,
+			})?;
+		if record.thread_id != run.thread_id {
+			return Err(not_visible());
+		}
+		let inherited = if selection.is_none() && record.task_model.is_none() {
+			run.context
+				.binding_snapshot
+				.as_deref()
+				.map(|s| s.inherited_model())
+				.transpose()?
+		} else {
+			None
+		};
+		let selection = selection
+			.or(record.task_model.as_ref())
+			.or(inherited.as_ref());
 		if !aidash_domain::nodes::names_home(node, &run.home_node) {
-			// A missing task and one the Run may not see read the same, as for a local delegation.
-			let not_visible = || {
-				Error::from(aidash_application::authorization::worker_tasks::task_not_visible(task))
-			};
-			let record = lease
-				.delegation_task_read(task, &run.metadata())
-				.await
-				.map_err(|error| match error {
-					Error::Forbidden => not_visible(),
-					error => error,
-				})?;
-			if record.thread_id != run.thread_id {
-				return Err(not_visible());
-			}
 			let identity = lease.identity.clone();
 			if lease.tx.is_active() {
 				lease.suspend().await?;
@@ -2770,12 +2944,13 @@ impl WorkerAuthority {
 				worker: Some(run.metadata()),
 				chain: None,
 			};
-			let result = aidash_application::authorization::home::delegate(
+			let result = aidash_application::authorization::home::delegate_with_model(
 				&repository,
 				task,
 				node,
 				agent,
 				true,
+				selection,
 			)
 			.await
 			.map_err(Into::into);
@@ -2792,12 +2967,14 @@ impl WorkerAuthority {
 		let entry = catalog::entry(&mut lease, agent, "agent.execute").await?;
 		crate::marketplace::check_pinned(&mut lease, &entry).await?;
 		crate::apps::registry::repositories::bindings::authorized_child(
+			selection,
 			&mut lease,
 			&entry,
 			f.store.provider_credentials.is_some(),
 		)
 		.await?;
 		let mut access = Access::under_lease(&lease).await?;
+		set_task_model(&mut access, task, selection).await?;
 		let result = aidash_application::authorization::worker_tasks::delegate(
 			&mut crate::bootstrap::worker_task_scope(f, &mut access),
 			&run.metadata(),
@@ -2910,6 +3087,7 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 		if binding.identity.registry_deployment != access.node_id {
 			return Err(aidash_application::Error::Forbidden);
 		}
+		access.tx.try_native_mut()?;
 		let current =
 			catalog::entry(&mut access, &binding.identity.local(), "registry.read").await?;
 		if aidash_domain::registry::rules::digest(&serde_json::to_value(&current)?)
@@ -2935,6 +3113,7 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 		if binding.identity.registry_deployment != access.node_id {
 			return Err(aidash_application::Error::Forbidden);
 		}
+		access.tx.try_native_mut()?;
 		let current = catalog::metadata(&mut access, &binding.identity.local()).await?;
 		if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?) != binding.digest
 		{
@@ -3562,6 +3741,7 @@ pub async fn details_page(
 	)
 	.await?;
 	Ok(RunDetails {
+		memory_notice_received: details.memory_notice_received.then_some(true),
 		provider_tool_activity: details.provider_tool_activity,
 		egress_requests: details.egress_requests,
 		egress_waits: details.egress_waits,
@@ -3643,6 +3823,8 @@ pub(crate) mod management;
 #[path = "execution/safety_stop.rs"]
 pub(crate) mod safety_stop;
 
+#[path = "execution/browser.rs"]
+mod browser;
 #[path = "execution/plugin_stdio.rs"]
 mod plugin_stdio;
 #[path = "execution/subnodes.rs"]

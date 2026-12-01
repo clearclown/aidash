@@ -301,7 +301,7 @@ fn scratch_read(input: Value) -> Result<ScratchRead> {
 			None | Some("text") => {}
 			Some(_) => {
 				return Err(Error::Invalid(
-					"a Scratch Space file is read as text; save it to the Working Area for other representations".into(),
+					"Scratch Space paths support text reads. For metadata or model_input, save the file with file_save and call file_read with its file_id. For model_input, also pass its digest as expected_digest. Use file_search with scope=working and mode=path to find an already saved file.".into(),
 				));
 			}
 		}
@@ -635,14 +635,10 @@ async fn legacy(
 					.find(|file| file.file_id == selection.file_id)
 					.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
 				ContentPart::modality_for_media_type(&file.media_type)?;
-				let agent = scope
-					.effective(&EntityRef {
-						id: run.agent_id.clone(),
-						version: run.agent_version.clone(),
-					})
+				let agent = AgentConfig::from_snapshot(scope.binding_snapshot()?)?;
+				let entry = scope
+					.entry(agent.required_model()?, "registry.read")
 					.await?;
-				let agent: AgentConfig = serde_json::from_value(agent.config)?;
-				let entry = scope.entry(&agent.model, "registry.read").await?;
 				let effective = scope
 					.effective(&EntityRef {
 						id: entry.id,
@@ -1388,7 +1384,7 @@ pub async fn snapshot_message_files(
 	let mut result = Vec::with_capacity(paths.len());
 	let mut total = 0_u64;
 	for path in paths {
-		let file = entries
+		let mut file = entries
 			.iter()
 			.find(|file| file.path == *path && !reference_digests.contains(file.digest.as_str()))
 			.ok_or_else(|| Error::NotFound("file unavailable".into()))?
@@ -1401,6 +1397,12 @@ pub async fn snapshot_message_files(
 		let bytes = object.read_range(0, file.size).await?;
 		if bytes.len() as u64 != file.size {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		if file.media_type == "application/octet-stream"
+			&& let Some(media_type) =
+				aidash_domain::provider::generated_file_media_type(&file.path, &bytes)
+		{
+			file.media_type = media_type.into();
 		}
 		result.push((file, bytes));
 	}
@@ -1430,7 +1432,9 @@ pub(crate) async fn publish_with_known_media(
 		{
 			let mut reader = scope.open(file).await?;
 			let prefix = reader.read_range(0, file.size.min(12)).await?;
-			if let Some(media_type) = aidash_domain::provider::detect_image(&prefix) {
+			if let Some(media_type) =
+				aidash_domain::provider::generated_file_media_type(&file.path, &prefix)
+			{
 				file.media_type = media_type.into();
 			}
 		}

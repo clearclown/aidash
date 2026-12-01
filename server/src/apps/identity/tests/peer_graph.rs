@@ -106,7 +106,7 @@ async fn scoped_graph_sends_only_authorized_projection_and_full_goal(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (mut policy, subject_token, task_id) = bootstrap(&f, &app, "http://localhost:1").await;
+	let (_, subject_token, task_id) = bootstrap(&f, &app, "http://localhost:1").await;
 	let (status, created) = common::post(
 		&app,
 		&subject_token,
@@ -538,6 +538,12 @@ async fn scoped_graph_sends_only_authorized_projection_and_full_goal(
 	)
 	.await
 	.unwrap();
+	// Browser Mapping startup may seed built-in Agent subjects after bootstrap.
+	// Preserve those subjects and update the policy at its current revision.
+	let (status, current_policy) =
+		common::get(&app, &f.config.api_token, "/api/authorization/acme").await;
+	assert_eq!(status, 200, "{current_policy}");
+	let mut policy = current_policy["bundle"].clone();
 	policy["policies"].as_array_mut().unwrap().push(json!({
 		"id":"deny-thread-graph","effect":"deny","subjects":{"any":true},
 		"actions":["thread.read"],"resources":{"kinds":["thread"]},
@@ -548,7 +554,7 @@ async fn scoped_graph_sends_only_authorized_projection_and_full_goal(
 		&app,
 		&f.config.api_token,
 		"/api/authorization/acme",
-		json!({"expected_revision":1,"bundle":policy}),
+		json!({"expected_revision":current_policy["revision"],"bundle":policy}),
 	)
 	.await;
 	assert_eq!(status, 200, "{written}");
@@ -577,7 +583,7 @@ async fn scoped_graph_sends_only_authorized_projection_and_full_goal(
 		&app,
 		&f.config.api_token,
 		"/api/authorization/acme",
-		json!({"expected_revision":2,"bundle":policy}),
+		json!({"expected_revision":written["revision"],"bundle":policy}),
 	)
 	.await;
 	assert_eq!(status, 200, "{written}");
@@ -596,7 +602,7 @@ async fn scoped_graph_sends_only_authorized_projection_and_full_goal(
 		&app,
 		&f.config.api_token,
 		"/api/authorization/acme",
-		json!({"expected_revision":3,"bundle":policy}),
+		json!({"expected_revision":written["revision"],"bundle":policy}),
 	)
 	.await;
 	assert_eq!(status, 200, "{written}");
@@ -606,7 +612,7 @@ async fn scoped_graph_sends_only_authorized_projection_and_full_goal(
 		&app,
 		&f.config.api_token,
 		"/api/authorization/acme",
-		json!({"expected_revision":4,"bundle":policy}),
+		json!({"expected_revision":written["revision"],"bundle":policy}),
 	)
 	.await;
 	assert_eq!(status, 200, "{written}");

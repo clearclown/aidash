@@ -233,6 +233,11 @@
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "publicPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "podPort": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+        "handoverPort": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535
+        },
         "limits": {
           "type": "object",
           "properties": {

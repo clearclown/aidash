@@ -173,61 +173,13 @@ impl JournalSessions for Scope<'_> {
 			DISCARDED => return Ok(true),
 			_ => {}
 		}
-		let mut cancelled = None;
-		if self.record.data["pending"] == true {
-			let operation = self.record.data["operation_id"]
-				.as_str()
-				.ok_or(Error::Forbidden)?;
-			let digest = self.record.data["digest"]
-				.as_str()
-				.ok_or(Error::Forbidden)?;
-			let instance = self.record.data["runner_instance"]
-				.as_str()
-				.ok_or(Error::Forbidden)?;
-			let observed = self
-				.transport
-				.request(
-					"POST",
-					&format!("/v1/operations/{operation}/cancel"),
-					Some(&json!({"digest":digest,"instance":instance})),
-				)
-				.await?;
-			if observed["termination_confirmed"] != true && observed["writer_frozen"] != true {
-				return Ok(false);
-			}
-			cancelled = Some(observed);
-		}
-		let expected = self.record.data["runner_instance"]
-			.as_str()
-			.map(|instance| json!({"instance":instance}));
-		let stopped = self
-			.transport
-			.request(
-				"POST",
-				&format!("/v1/sessions/{session}/stop"),
-				expected.as_ref(),
-			)
-			.await?;
-		if stopped["termination_confirmed"] != true {
-			return Ok(false);
-		}
-		if cancelled.is_some() || self.record.data["receipt_pending"] == true {
-			let operation = self.record.data["operation_id"]
-				.as_str()
-				.ok_or(Error::Forbidden)?;
-			let digest = self.record.data["digest"]
-				.as_str()
-				.ok_or(Error::Forbidden)?;
-			let mut proof = json!({"digest":digest});
-			if let Some(output_digest) = cancelled
-				.as_ref()
-				.and_then(|observed| observed["output_digest"].as_str())
-			{
-				proof["output_digest"] = json!(output_digest);
-			}
-			acknowledge_runner(self.transport, operation, proof).await?;
-		}
-		Ok(true)
+		stop_session(
+			self.transport,
+			&self.record,
+			session,
+			self.record.data["receipt_pending"] == true,
+		)
+		.await
 	}
 	async fn save(&mut self, run: Uuid, session: &Session) -> Result<()> {
 		if run != self.run {
@@ -243,9 +195,67 @@ impl JournalSessions for Scope<'_> {
 		self.record.data["pending"] = json!(false);
 		self.record.data["receipt_pending"] = json!(false);
 		self.record.data["fresh"] = json!(true);
+		self.record.data["discarded_call_result"] = Value::Null;
 		self.record.state = "ready".into();
 		self.update().await
 	}
+}
+
+async fn stop_session(
+	transport: &dyn RunnerTransport,
+	record: &Record,
+	session: Uuid,
+	acknowledge: bool,
+) -> Result<bool> {
+	let mut cancelled = None;
+	if record.data["pending"] == true {
+		let operation = record.data["operation_id"]
+			.as_str()
+			.ok_or(Error::Forbidden)?;
+		let digest = record.data["digest"].as_str().ok_or(Error::Forbidden)?;
+		let instance = record.data["runner_instance"]
+			.as_str()
+			.ok_or(Error::Forbidden)?;
+		let observed = transport
+			.request(
+				"POST",
+				&format!("/v1/operations/{operation}/cancel"),
+				Some(&json!({"digest":digest,"instance":instance})),
+			)
+			.await?;
+		if observed["termination_confirmed"] != true && observed["writer_frozen"] != true {
+			return Ok(false);
+		}
+		cancelled = Some(observed);
+	}
+	let expected = record.data["runner_instance"]
+		.as_str()
+		.map(|instance| json!({"instance":instance}));
+	let stopped = transport
+		.request(
+			"POST",
+			&format!("/v1/sessions/{session}/stop"),
+			expected.as_ref(),
+		)
+		.await?;
+	if stopped["termination_confirmed"] != true {
+		return Ok(false);
+	}
+	if cancelled.is_some() || acknowledge {
+		let operation = record.data["operation_id"]
+			.as_str()
+			.ok_or(Error::Forbidden)?;
+		let digest = record.data["digest"].as_str().ok_or(Error::Forbidden)?;
+		let mut proof = json!({"digest":digest});
+		if let Some(output_digest) = cancelled
+			.as_ref()
+			.and_then(|observed| observed["output_digest"].as_str())
+		{
+			proof["output_digest"] = json!(output_digest);
+		}
+		acknowledge_runner(transport, operation, proof).await?;
+	}
+	Ok(true)
 }
 
 /// Bytes of cell text a result may carry within the Deployment's output
@@ -262,6 +272,15 @@ fn text_limit(output_bytes: u64) -> Result<usize> {
 		.map(|room| room / 6)
 		.filter(|limit| *limit > 0)
 		.ok_or_else(|| Error::Invalid("JOURNAL_OUTPUT_LIMIT".into()))
+}
+
+fn call_error(code: &str, message: &str) -> Value {
+	json!({"error":aidash_domain::capabilities::errors::CapabilityError {
+		code: code.into(),
+		message: message.into(),
+		retryable: false,
+		details: None,
+	}})
 }
 
 pub(crate) async fn execute(
@@ -328,6 +347,17 @@ pub(crate) async fn execute(
 	};
 	let tenant = access.identity.tenant.clone();
 	let mut scope = Scope::open(&mut access, &transport, run.id).await?;
+	if scope.record.data["discarded_call_result"].is_object() {
+		if scope.record.data["key"] == key {
+			return Ok(scope.record.data["discarded_call_result"].clone());
+		}
+		if scope.record.state == DISCARD_PENDING {
+			return Ok(call_error(
+				"JOURNAL_TERMINATION_UNCONFIRMED",
+				"The previous Journal Query kernel is still being stopped. Use another approach for now.",
+			));
+		}
+	}
 	if scope.record.data["key"] != key
 		&& scope.record.data["pending"] != true
 		&& scope.record.data["fresh"] != true
@@ -414,7 +444,12 @@ pub(crate) async fn execute(
 		Some("accepted" | "starting" | "running" | "finishing" | "cancelling")
 	) {
 		if tokio::time::Instant::now() >= deadline {
-			return Err(Error::Conflict("JOURNAL_OPERATION_PENDING".into()));
+			let output = call_error(
+				"JOURNAL_OPERATION_PENDING",
+				"The Runner did not settle the Journal Query before the wait expired. No cell output is available. The kernel is being stopped.",
+			);
+			discard_operation(store, run.id, operation, Some(&output)).await?;
+			return Ok(output);
 		}
 		tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 		observed = transport
@@ -427,8 +462,16 @@ pub(crate) async fn execute(
 			if matches!(
 				observed["status"].as_str(),
 				Some("failed" | "cancelled" | "uncertain")
-			) {
-				reset_failed(store, run, &transport).await?;
+			) && !reset_failed(store, run, &transport).await?
+			{
+				// The kernel may still run. Fence the operation for
+				// reclamation and let the Run continue with a call error.
+				let output = call_error(
+					"JOURNAL_TERMINATION_UNCONFIRMED",
+					"The Journal Query cell did not finish and its kernel is still being stopped. No cell output is available. Use another approach for now.",
+				);
+				discard_operation(store, run.id, operation, Some(&output)).await?;
+				return Ok(output);
 			}
 			return Err(error);
 		}
@@ -445,7 +488,9 @@ pub(crate) async fn execute(
 		Err(error) => return Err(error),
 	};
 	if let Some(withdrawn) = withdrawn {
-		discard_completed(store, &transport, run.id, operation).await?;
+		if discard_operation(store, run.id, operation, None).await? {
+			recover_receipt(store, &transport, record_id(run.id)).await?;
+		}
 		return Err(withdrawn);
 	}
 	let mut access =
@@ -485,63 +530,65 @@ async fn lock_record(
 	.map_err(Into::into)
 }
 
-async fn discard_completed(
+async fn discard_operation(
 	store: &Store,
-	transport: &dyn RunnerTransport,
 	run: Uuid,
 	operation: Uuid,
-) -> Result<()> {
-	// The original Subject may already be suspended. Only the pending
-	// operation whose completed output was refused may be invalidated here.
+	call_result: Option<&Value>,
+) -> Result<bool> {
+	// The original Subject may already be suspended. Invalidate only the
+	// matching pending operation, and commit before contacting the Runner.
 	let id = record_id(run);
 	let mut tx = store.pool.begin(&MAINTENANCE).await?;
 	let Some(mut record) = lock_record(&mut tx, id).await? else {
-		return Ok(());
+		return Ok(false);
 	};
 	if record.data["run"] != json!(run)
 		|| record.data["operation_id"] != json!(operation)
 		|| record.data["pending"] != true
+		|| record.state != "ready"
 	{
-		return Ok(());
+		return Ok(false);
 	}
 	record.state = DISCARD_PENDING.into();
-	record.data["fingerprint"] = json!("output_withdrawn");
-	record.data["pending"] = json!(false);
+	if let Some(result) = call_result {
+		// Preserve the error across worker recovery and keep the operation
+		// fenced until reclamation confirms the kernel stopped.
+		record.data["fingerprint"] = json!("cell_abandoned");
+		record.data["discarded_call_result"] = result.clone();
+	} else {
+		record.data["fingerprint"] = json!("output_withdrawn");
+		record.data["pending"] = json!(false);
+	}
 	core_records::update_committed(&mut tx, &mut record).await?;
 	tx.commit().await?;
-	// A process cut during stop or acknowledgement leaves a recoverable marker.
-	recover_receipt(store, transport, id).await
+	Ok(true)
 }
 
 async fn finish_discard(transport: &dyn RunnerTransport, record: &mut Record) -> Result<()> {
-	let session = record.data["session_id"].as_str().ok_or(Error::Forbidden)?;
-	let instance = record.data["runner_instance"]
+	let session = record.data["session_id"]
+		.as_str()
+		.and_then(|id| Uuid::parse_str(id).ok())
+		.ok_or(Error::Forbidden)?;
+	record.data["runner_instance"]
 		.as_str()
 		.ok_or(Error::Forbidden)?;
-	let operation = record.data["operation_id"]
-		.as_str()
-		.ok_or(Error::Forbidden)?;
-	let digest = record.data["digest"].as_str().ok_or(Error::Forbidden)?;
-	let stopped = transport
-		.request(
-			"POST",
-			&format!("/v1/sessions/{session}/stop"),
-			Some(&json!({"instance":instance})),
-		)
-		.await?;
-	if stopped["termination_confirmed"] != true {
+	if !stop_session(transport, record, session, true).await? {
 		return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
 	}
-	acknowledge_runner(transport, operation, json!({"digest":digest})).await?;
+	record.data["pending"] = json!(false);
 	record.state = DISCARDED.into();
 	Ok(())
 }
 
+/// Stop the kernel of a cell the Runner reported as failed, cancelled or
+/// uncertain. Returns `false`, without changing the record, when the Runner
+/// does not confirm the stop.
 async fn reset_failed(
 	store: &Store,
 	run: &aidash_domain::Run,
 	transport: &dyn RunnerTransport,
-) -> Result<()> {
+) -> Result<bool> {
 	let mut access =
 		crate::apps::identity::services::execution::access_for_run(store, &run.metadata(), true)
 			.await?
@@ -549,7 +596,10 @@ async fn reset_failed(
 	let mut scope = Scope::open(&mut access, transport, run.id).await?;
 	let session = scope.load(run.id).await?.ok_or(Error::Forbidden)?;
 	if !scope.stop(session.id).await? {
-		return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
+		// Release the record before the caller fences it in its own transaction.
+		drop(scope);
+		access.finish(Ok(())).await?;
+		return Ok(false);
 	}
 	scope.record.data["pending"] = json!(false);
 	scope.record.data["receipt_pending"] = json!(false);
@@ -557,7 +607,7 @@ async fn reset_failed(
 	scope.update().await?;
 	drop(scope);
 	access.finish(Ok(())).await?;
-	Ok(())
+	Ok(true)
 }
 
 pub(crate) async fn acknowledge(store: &Store, run: &aidash_domain::Run) -> Result<()> {
@@ -573,7 +623,8 @@ pub(crate) async fn acknowledge(store: &Store, run: &aidash_domain::Run) -> Resu
 	Ok(())
 }
 
-/// Reclaim terminal Runs without relying on their former Subject's authority.
+/// Retry discarded outputs and reclaim terminal Runs without relying on their
+/// former Subject's authority.
 pub(crate) async fn reap(store: &Store, cursor: &mut Uuid) -> Result<()> {
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, LockType, Order, PostgresQueryBuilder, Query,

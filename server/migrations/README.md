@@ -101,6 +101,10 @@ instances before applying it so their reservations settle under the old schema.
 Reversal recreates the empty receipt table and restores its database-only
 constraints, index, and forced Tenant policy. Reinhardt cannot express the
 row-level policy, so the migration uses SQL assets.
+Execution migrations 0170 and 0171 admit Setting Requests and track their enum state.
+`execution/0172_artifact_file_retention` lets a file-reference Artifact hold its
+exact File version. Its deletion trigger uses a SQL asset because Reinhardt
+cannot express triggers. Rollback requires releasing all Artifact holds first.
 
 `registry/0056_attachment_tools` (after `registry/0055_remove_structured_harness_contracts`) extends the existing PostgreSQL descriptor
 and Agent default validators for the built-in `attachment_copy` operation.
@@ -1063,6 +1067,7 @@ Federation retains its pre-existing separate `0007_model_state` leaf alongside
 
 `identity/0114_policy_revision_backfill` repairs the current authorization revision for each Tenant whose history row is missing (#1025). It copies the live document in Deployment Scope and preserves existing history on conflict. Superseded policy documents are unavailable and their gaps stay unfilled. The four member policy migrations now record every revision they advance, including on renames during rollback. Reinhardt Query builds the update and insert, with a PostgreSQL data-modifying CTE to pass the returned snapshots between them because Reinhardt cannot express that composition. `manage migrationseeds --check` checks the generated assets. Reversing 0114 preserves the history rows because authorization decisions can reference them.
 `identity/0115_suspension_resume_refusal` adds a nullable field to the saved execution origin (#977). The periodic suspension resume pass uses it to recognize an unchanged refusal. The first refusal and its authorization decisions commit together.
+`identity/0118_mcp_client_sign_in` adds the Deployment's own authorization server for MCP clients (#1207, ADR 0166). `mcp_authorization_requests` holds an authorization from the client's request through the person's consent to the code exchange, `mcp_sessions` names the client holding each MCP session, which is a native `dashboard_sessions` row like a Desktop session, and `mcp_refresh_credentials` keeps the rotating refresh tokens, each naming its successor once used. All three are Deployment-wide and cascade with their session. Typed operations express everything; reversing drops the three tables, which ends every MCP client sign-in.
 
 `registry/0081_thread_tools` admits the `core.threads@1` builtins `thread_read`, `thread_observe`, `thread_search`, `thread_message` and `task_wait`, the default tools that replace the `core.workspace@1` ones (#1008), with exactly the rules of the tools they replace, and lets an Agent remove them from its defaults. The Workspace tools stay valid: saved Agent versions pin them. Its SQL replaces PostgreSQL validation functions, which Reinhardt migrations cannot express; the rollback refuses with SQLSTATE `55000` while stored definitions declare the Thread tools.
 
@@ -1070,8 +1075,8 @@ Federation retains its pre-existing separate `0007_model_state` leaf alongside
 
 `registry/0083_keyless_openai_compatible` and `knowledge/0061_keyless_openai_compatible` (after `knowledge/0060_engine_job_error_detail`) move Keyless definitions to `provider: "openai_compatible"` (#1169), so a Keyless endpoint receives only OpenAI-compatible fields. Each first extends the provider allowlist of the current CHECK read from the catalog (`registry_model_config` and `registry_embedding_config`; `semantic_indexes_revision`), which Reinhardt cannot express, so that DDL is SQL that raises when its anchor is missing. Each then rewrites stored rows without a grant with Reinhardt Query output checked by `migrationseeds` (`registry::services::keyless_provider_backfill`, `knowledge::services::keyless_embedding_backfill`): models on `openrouter` without `provider_credential` and `plan_connection`, and embeddings on `openrouter` or `openai` without `provider_credential`, in `registry`, `registry_requests` and the embedding of `semantic_indexes` specs. A Keyless model also loses its `provider_route` and an explicit `cache_mode`, which only an OpenRouter route can use. The `registry` rewrite runs in Deployment Scope with the Marketplace fence disabled, as in `registry/0054`; published Marketplace versions keep their original content, so an affected one needs republication. The reverse restores `openrouter` on models and `openai` on embeddings before narrowing the checks; it cannot restore the removed keys or which embeddings said `openrouter`.
 
-`registry/0084_remove_plugin_and_completion_limits` (after
-`registry/0083_keyless_openai_compatible`) removes the Agent Plugin and Completion
+`registry/0097_remove_plugin_and_completion_limits` (after
+`registry/0095_browser_tools`) removes the Agent Plugin and Completion
 Check count ceilings from the Agent config validator. The repair allowance defaults to 3 and
 accepts the full range of the Rust `u32` field.
 
@@ -1190,6 +1195,28 @@ eligible for deadline-based recovery under their original single-Deployment
 database ownership. Recover those rows before sharing a database across
 Deployments.
 
-`execution/0170_plugin_data_file_count` (after
-`execution/0169_auxiliary_dispatch_deployment`) removes the file count ceiling on saved plugin
+`knowledge/0063_deletion_marks` (after `knowledge/0062_thread_index_fallback`) adds Built-in Memory deletion marks, the tombstone's removal cause and quote, recalled revision source references, and the local and Home-side queues for platform notices. Existing Units and reads retain their earlier behavior until a new deletion or read records the new fields.
+
+`knowledge/0064_memory_read_source_lifetime` drops the database-only foreign key from local Run reads to Unit identities. Read provenance can outlive a physically removed Unit. Rolling back requires every retained read to refer to an existing Unit.
+
+`registry/0084_setting_request_descriptor` admits the Tenant Configurator's `core.human@1` Setting Request descriptor under the Human Request descriptor rules. Its reversible SQL updates the PostgreSQL validation function, whose body has no typed Reinhardt operation.
+
+`registry/0085_configurator_tools` admits the `core.configurator@1` provider for the Tenant Configurator. Its PostgreSQL descriptor validation function requires raw DDL. Rollback refuses while a definition uses the provider.
+
+Issue #1154 adds three migrations. `registry/0084_optional_agent_model` lets an Agent defer its model choice to Task start and omits the corresponding foreign key row. `workspaces/0068_task_models` records the selected model version and reasoning effort as nullable JSONB on Tasks and Duties. `identity/0119_model_approval_scope` materializes each model approval on every live Node in its Tenant and records each revision in the approval history. When old Node decisions differ, enabled consent takes precedence and the source Node name breaks ties. Agent subjects in a restriction are translated to the target Node. Reversal retains the recorded consent history.
+
+`registry/0086_configurator_review_tool` extends the descriptor validator with the Configurator’s closure approval operation.
+
+`registry/0087_configurator_scratch_tool` admits the Configurator's Scratch Space settings operation. Reversal requires removing definitions that use it.
+
+Issue #1155 adds `identity/0120_oauth_client_provider` for the optional registered provider endpoints, resource and scopes on an OAuth Client. Existing clients continue to use discovery.
+
+Issue #1182 adds `execution/0185_handover_previews` and `0186_handover_previews_state` for Browser Handover screens (ADR 0163). A `handover` Preview row names its human request, the Execution Pod's address and the handover port the Preview gateway forwards to; the human request kind list gains `BROWSER_HANDOVER`. The replaced check constraints use Reinhardt Query constraint operations.
+
+Issue #1183 adds `identity/0124_site_signins` for Saved Site Sign-ins (ADR 0164): one row per person, Tenant and site, whose value lives in the Secret Store. `identity/0125_site_signins_rls` adds the Tenant row-level security policy; PostgreSQL policies need raw DDL, as in the other `*_row_level_security` migrations. `identity/0126_site_signins_state` records the ORM state; the tenant reference and check stay database-only in 0124.
+
+Issue #1181 adds `registry/0095_browser_tools`, which admits the Agent Browser's built-in `core.browser@1` tools in the descriptor validator by checking each pinned operation against the stdio group's Sandboxed descriptor. PostgreSQL validation function bodies need raw DDL; reversal refuses while a definition declares a browser tool.
+
+`execution/0187_plugin_data_file_count` (after
+`execution/0186_handover_previews_state`) removes the file count ceiling on saved plugin
 data. The table still limits file content to 64 MiB and the packed value to 72 MiB.

@@ -194,9 +194,39 @@ impl DutyScope for Adapter<'_> {
 		}
 		Ok(true)
 	}
-	async fn require_agent(&mut self, agent: &EntityRef) -> aidash_application::Result<()> {
-		crate::apps::identity::services::catalog::entry(self.access, agent, "agent.execute")
-			.await?;
+	async fn require_agent(
+		&mut self,
+		agent: &EntityRef,
+		selection: Option<&aidash_domain::TaskModel>,
+	) -> aidash_application::Result<()> {
+		let entry =
+			crate::apps::identity::services::catalog::entry(self.access, agent, "agent.execute")
+				.await?;
+		let caller = self.access.subjects.clone();
+		let address = self.access.catalog_address().await?;
+		self.access.subjects.push(aidash_domain::qualified_agent(
+			&address,
+			&agent.id,
+			&agent.version,
+		));
+		let admitted: crate::Result<()> = async {
+			use crate::apps::registry::repositories::bindings::{authorized, check_task_model};
+			check_task_model(self.store, false, self.access, &entry, selection, &caller).await?;
+			if selection.is_some() && entry.config["model"].is_null() {
+				authorized(
+					selection,
+					self.access,
+					&entry,
+					false,
+					self.store.provider_credentials.is_some(),
+				)
+				.await?;
+			}
+			Ok(())
+		}
+		.await;
+		self.access.subjects = caller;
+		admitted?;
 		use reinhardt::query::QueryStatementBuilder as _;
 		// A generated agent staffs only the Duties of the person whose chain
 		// generated it, while it is live (#1012 decision 49); anyone else
@@ -725,6 +755,7 @@ pub(crate) async fn start_with(
 		(thread, definition.agent.id.clone()),
 		crate::apps::execution::capabilities::serializers::contracts::Enqueue {
 			idempotency_key: tick_key(duty.id, key.0, &format!("{}:run", key.1)),
+			task_model: definition.task_model.clone(),
 			agent_version: definition.agent.version.clone(),
 			title,
 			description,
@@ -1373,6 +1404,18 @@ pub(crate) async fn stop_for_tenant(
 		.len())
 }
 
+/// The Tenant Configurator names the dedicated Agent instead of defaulting
+/// to itself; `check_definition` refuses a Duty naming the Configurator.
+fn refuse_configurator_duty(caller: &str, agent: Option<&EntityRef>) -> Result<()> {
+	match aidash_domain::identity::tenant_administration::duty_agent_refusal(
+		caller,
+		agent.map(|agent| agent.id.as_str()),
+	) {
+		Some(reason) => Err(Error::Invalid(reason.into())),
+		None => Ok(()),
+	}
+}
+
 /// A Duty tool call by an Agent (#557 decisions 5 to 7, #1011). It acts for
 /// the person at the root of the Run's chain, with the credential the Run
 /// was admitted with, in the Run's Thread. A Run a Duty started may set
@@ -1453,7 +1496,9 @@ pub async fn agent_tool(
 			"duty_create" => {
 				let input: tool::Create =
 					serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+				refuse_configurator_duty(&run.agent_id, input.agent.as_ref())?;
 				let definition = Definition {
+					task_model: input.task_model,
 					title: input.title,
 					mission: input.mission,
 					procedure: input.procedure.unwrap_or_default(),
@@ -1498,6 +1543,7 @@ pub async fn agent_tool(
 					serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
 				own(&scope.load(input.duty_id).await?)?;
 				let patch = Patch {
+					task_model: input.task_model,
 					title: input.title,
 					mission: input.mission,
 					procedure: input.procedure,

@@ -1,3 +1,8 @@
+import {
+  useConfiguratorAccess,
+  TENANT_CONFIGURATOR,
+} from "../tenant-administration";
+import { useTaskModel } from "../task-model-fields";
 import { ProviderToolActivity } from "../provider-tools";
 import { Input } from "../components/ui/input";
 import {
@@ -32,6 +37,7 @@ import { discoveryQuery, useNodes } from "../nodes";
 import {
   post,
   saveFile,
+  threadWorkingAreas,
   type Area,
   type CoreFile,
   type Operation,
@@ -895,20 +901,7 @@ export function ThreadCapabilities({
   );
   const query = useQuery({
     queryKey: ["core-areas", thread],
-    queryFn: async ({ signal }) => {
-      const items: Area[] = [];
-      let cursor: string | null = null;
-      do {
-        const page: { items: Area[]; next_cursor: string | null } =
-          await apiFetch(
-            `/api/working-areas?thread_id=${thread}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
-            { signal },
-          );
-        items.push(...page.items);
-        cursor = page.next_cursor;
-      } while (cursor);
-      return { items };
-    },
+    queryFn: ({ signal }) => threadWorkingAreas(thread, signal),
     refetchInterval: 2000,
     retry: false,
   });
@@ -979,7 +972,12 @@ export function ThreadCapabilities({
     setRequested(pages);
     setReadPages([]);
   };
-  const availableAgents = agents.filter((e) => !area || e.id === area.agent_id);
+  const admin = useConfiguratorAccess(data.access);
+  const availableAgents = agents.filter(
+    (e) =>
+      (!area || e.id === area.agent_id) &&
+      (e.id !== TENANT_CONFIGURATOR || admin),
+  );
   const effectiveAgent = availableAgents.some(
     (e) => `${e.id}@${e.version}` === agent,
   )
@@ -990,6 +988,8 @@ export function ThreadCapabilities({
   const target = availableAgents.find(
     (e) => `${e.id}@${e.version}` === effectiveAgent,
   );
+  // A follow-up keeps the Area's Task Model unless the person picks another.
+  const taskModel = useTaskModel(data, target, undefined, undefined, !!area);
   const registryNode = registryDeployment(data);
   const canRead = bindsPageReading(target, data.registry, registryNode);
   // Steering reaches the active Run, which reads pages only through the
@@ -1066,6 +1066,8 @@ export function ThreadCapabilities({
           </NativeSelect>
         </Field>
       }
+      {taskModel.fields}
+      {taskModel.dialog}
       {(query.data?.items.length ?? 0) > 1 && (
         <Field label={ja ? "作業領域" : "Working area"}>
           <NativeSelect
@@ -1109,7 +1111,13 @@ export function ThreadCapabilities({
         <Button
           variant="outline"
           type="button"
-          disabled={busy || !prompt.trim() || !target || !queueReadsSelection}
+          disabled={
+            busy ||
+            !prompt.trim() ||
+            !target ||
+            !taskModel.ready ||
+            !queueReadsSelection
+          }
           onClick={() =>
             void act(async () => {
               if (area) {
@@ -1117,19 +1125,25 @@ export function ThreadCapabilities({
                   target?.id === area.agent_id ? target.version : undefined;
                 if (!version)
                   throw new Error("Select an available Agent version");
-                await enqueueRun(`/working-areas/${area.id}/queue`, {
-                  agent_version: version,
-                  title: prompt.slice(0, 80),
-                  description: prompt,
-                });
-              } else if (target)
-                await enqueueRun(
-                  `/threads/${thread}/agents/${encodeURIComponent(target.id)}/executions`,
-                  {
-                    agent_version: target.version,
+                await taskModel.run((fields) =>
+                  enqueueRun(`/working-areas/${area.id}/queue`, {
+                    ...fields,
+                    agent_version: version,
                     title: prompt.slice(0, 80),
                     description: prompt,
-                  },
+                  }),
+                );
+              } else if (target)
+                await taskModel.run((fields) =>
+                  enqueueRun(
+                    `/threads/${thread}/agents/${encodeURIComponent(target.id)}/executions`,
+                    {
+                      ...fields,
+                      agent_version: target.version,
+                      title: prompt.slice(0, 80),
+                      description: prompt,
+                    },
+                  ),
                 );
             })
           }

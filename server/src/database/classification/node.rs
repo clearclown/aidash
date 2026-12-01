@@ -96,6 +96,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"authorization_credentials"
 		| "oauth_connections"
 		| "oauth_authorizations"
+		| "site_signins"
 		| "identity_approval_preferences"
 		| "identity_approval_rules" => Subject("subject"),
 		"registry_requests" | "core_requests" => Subject("principal"),
@@ -251,6 +252,9 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "demo_tenants"
 		| "desktop_handoffs"
 		| "desktop_refresh_credentials"
+		| "mcp_authorization_requests"
+		| "mcp_refresh_credentials"
+		| "mcp_sessions"
 		| "node_names"
 		| "identity_tenant_approval_settings"
 		| "personal_tenants"

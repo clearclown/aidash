@@ -3,8 +3,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0170_plugin_data_file_count", "execution")
-		.add_dependency("execution", "0169_auxiliary_dispatch_deployment")
+	Migration::new("0187_plugin_data_file_count", "execution")
+		.add_dependency("execution", "0186_handover_previews_state")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::DropConstraintDefinition {

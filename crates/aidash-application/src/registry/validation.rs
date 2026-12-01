@@ -524,6 +524,19 @@ impl DefinitionValidation {
 			} => {
 				validate_endpoint(endpoint)?;
 				self.validate_tool_endpoint(endpoint)?;
+				if let ToolConfig::Http {
+					oauth_connection: Some(resource),
+					secret_owner,
+					..
+				} = &cfg
+				{
+					aidash_domain::oauth_connections::validate_destination(resource, endpoint)?;
+					if secret.is_some() || !secret_owner.is_any() {
+						return Err(Error::Invalid(
+							"Choose either an OAuth Connection or a Tenant Secret.".into(),
+						));
+					}
+				}
 				if let Some(name) = secret {
 					if !self.tenant_secrets_enabled {
 						return Err(Error::Invalid(
@@ -601,14 +614,15 @@ impl DefinitionValidation {
 	) -> Result<usize> {
 		snapshot.validate()?;
 		let config = AgentConfig::from_snapshot(snapshot)?;
+		let reference = config.required_model()?;
 		let model = snapshot
 			.definitions
 			.iter()
 			.find(|d| {
 				d.identity.registry_deployment == snapshot.agent.registry_deployment
-					&& d.identity.local() == config.model
+					&& d.identity.local() == *reference
 			})
-			.ok_or_else(|| Error::NotFound(config.model.id.clone()))?;
+			.ok_or_else(|| Error::NotFound(reference.id.clone()))?;
 		let model = ModelConfig::from_stored(model.definition.config.clone())?;
 		let contract = aidash_domain::registry::execution_contract(
 			config.projection_version,

@@ -50,6 +50,7 @@ pub enum Effect<'a> {
 		task: &'a NewTask,
 	},
 	Delegate {
+		task_model: Option<aidash_domain::TaskModel>,
 		child: Uuid,
 		agent: &'a EntityRef,
 	},
@@ -173,6 +174,10 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 	/// `semantic.disclose` for the delegation chain. (ADR 0139)
 	async fn thread_search(&mut self, _thread: Uuid, _input: &Value) -> Result<Value> {
 		Err(crate::Error::Forbidden)
+	}
+	/// Pending platform notices scoped to the executing grant.
+	async fn memory_deletion_notices(&mut self, _grant: Uuid) -> Result<Value> {
+		Ok(serde_json::json!([]))
 	}
 	/// A memory recall or reflection served from the grant's saved Home bindings: the
 	/// published Thread bank and the Agent's participant bank. The banks come from the

@@ -1395,6 +1395,18 @@
     "responses": {
       "200": {
         "definitions": {
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
           "Task": {
             "properties": {
               "created_at": {
@@ -1438,6 +1450,16 @@
               "status": {
                 "$ref": "#/components/schemas/TaskStatus"
               },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
@@ -1460,6 +1482,21 @@
               "revision",
               "created_at"
             ],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
             "type": "object"
           },
           "TaskStatus": {
@@ -5203,10 +5240,37 @@
               "revision": {
                 "format": "int64",
                 "type": "integer"
+              },
+              "warnings": {
+                "items": {
+                  "$ref": "#/components/schemas/PolicyWarning"
+                },
+                "type": "array"
               }
             },
-            "required": ["revision", "bundle", "pending_transactions"],
+            "required": [
+              "revision",
+              "bundle",
+              "pending_transactions",
+              "warnings"
+            ],
             "type": "object"
+          },
+          "PolicyWarning": {
+            "properties": {
+              "code": {
+                "$ref": "#/components/schemas/PolicyWarningCode"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": ["code", "message"],
+            "type": "object"
+          },
+          "PolicyWarningCode": {
+            "enum": ["no_administrator_group"],
+            "type": "string"
           },
           "ResourceSelector": {
             "additionalProperties": false,
@@ -5638,10 +5702,37 @@
               "revision": {
                 "format": "int64",
                 "type": "integer"
+              },
+              "warnings": {
+                "items": {
+                  "$ref": "#/components/schemas/PolicyWarning"
+                },
+                "type": "array"
               }
             },
-            "required": ["revision", "bundle", "pending_transactions"],
+            "required": [
+              "revision",
+              "bundle",
+              "pending_transactions",
+              "warnings"
+            ],
             "type": "object"
+          },
+          "PolicyWarning": {
+            "properties": {
+              "code": {
+                "$ref": "#/components/schemas/PolicyWarningCode"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": ["code", "message"],
+            "type": "object"
+          },
+          "PolicyWarningCode": {
+            "enum": ["no_administrator_group"],
+            "type": "string"
           },
           "ResourceSelector": {
             "additionalProperties": false,
@@ -12271,6 +12362,18 @@
     "responses": {
       "200": {
         "definitions": {
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
           "Task": {
             "properties": {
               "created_at": {
@@ -12314,6 +12417,16 @@
               "status": {
                 "$ref": "#/components/schemas/TaskStatus"
               },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
@@ -12336,6 +12449,21 @@
               "revision",
               "created_at"
             ],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
             "type": "object"
           },
           "TaskPage": {
@@ -12490,6 +12618,18 @@
             "required": ["task_id", "node_id", "agent_id", "agent_version"],
             "type": "object"
           },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
           "NodeName": {
             "description": "The identifier Aidash assigns to a Node, in the same form as a Tenant name:\n`<adjective>-<noun>-<8 random characters>`. Unique within its Deployment,\nnever changed and never reused.",
             "type": "string"
@@ -12537,6 +12677,16 @@
               "status": {
                 "$ref": "#/components/schemas/TaskStatus"
               },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
@@ -12559,6 +12709,21 @@
               "revision",
               "created_at"
             ],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
             "type": "object"
           },
           "TaskStatus": {
@@ -12717,6 +12882,18 @@
             ],
             "type": "object"
           },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
           "Event": {
             "properties": {
               "created_at": {
@@ -12848,6 +13025,16 @@
               "status": {
                 "$ref": "#/components/schemas/TaskStatus"
               },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
@@ -12870,6 +13057,21 @@
               "revision",
               "created_at"
             ],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
             "type": "object"
           },
           "TaskStatus": {
@@ -13103,6 +13305,18 @@
     "responses": {
       "200": {
         "definitions": {
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
           "Task": {
             "properties": {
               "created_at": {
@@ -13146,6 +13360,16 @@
               "status": {
                 "$ref": "#/components/schemas/TaskStatus"
               },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
@@ -13168,6 +13392,21 @@
               "revision",
               "created_at"
             ],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
             "type": "object"
           },
           "TaskStatus": {
@@ -13228,6 +13467,18 @@
     "responses": {
       "200": {
         "definitions": {
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
           "Task": {
             "properties": {
               "created_at": {
@@ -13271,6 +13522,16 @@
               "status": {
                 "$ref": "#/components/schemas/TaskStatus"
               },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
@@ -13293,6 +13554,21 @@
               "revision",
               "created_at"
             ],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
             "type": "object"
           },
           "TaskStatus": {
@@ -31001,11 +31277,6 @@
             ],
             "type": "object"
           },
-          "ChatTextField": {
-            "description": "The Chat message key plain reasoning text arrived under.",
-            "enum": ["reasoning", "reasoning_content"],
-            "type": "string"
-          },
           "Concurrency": {
             "description": "Whether a tool's calls may share a Tool Batch. Registry configuration can\nonly lower a provider's declaration, never raise it.",
             "oneOf": [
@@ -31565,13 +31836,6 @@
             "required": ["key", "call", "approved"],
             "type": "object"
           },
-          "HomePollBackoff": {
-            "description": "Polling cadence of a Run waiting on its Home. Persisted with the wait so\nreleasing the worker or restarting the receiver does not restart the cadence.",
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
           "HumanRequest": {
             "properties": {
               "answer_by": {
@@ -31627,19 +31891,6 @@
               "params": {}
             },
             "required": ["method", "params"],
-            "type": "object"
-          },
-          "Lacking": {
-            "description": "Which side lacks a tool a remote Run called.",
-            "properties": {
-              "home": {
-                "type": "boolean"
-              },
-              "receiver": {
-                "type": "boolean"
-              }
-            },
-            "required": ["home", "receiver"],
             "type": "object"
           },
           "LeaseWait": {
@@ -31891,38 +32142,6 @@
             "required": ["binding", "origin"],
             "type": "object"
           },
-          "OutageCadence": {
-            "description": "Retry interval for an external service or a plan allowance.",
-            "oneOf": [
-              {
-                "enum": ["service", "plan_allowance"],
-                "type": "string"
-              },
-              {
-                "description": "A Budget at its Hard Limit set to sleep (#1012): rechecked every hour\nuntil the window resets or a person raises the limit, with no deadline.",
-                "enum": ["budget"],
-                "type": "string"
-              }
-            ]
-          },
-          "OutageTracking": {
-            "additionalProperties": false,
-            "properties": {
-              "service": {
-                "type": "string"
-              },
-              "short_retries_exhausted": {
-                "description": "A semantic or service outage has entered its long retry cadence.",
-                "type": "boolean"
-              },
-              "started_at": {
-                "format": "date-time",
-                "type": "string"
-              }
-            },
-            "required": ["service", "started_at"],
-            "type": "object"
-          },
           "Parameters": {
             "additionalProperties": false,
             "description": "Binding-owned configuration, copied into the immutable Binding snapshot.\nNo default is deserialized: an author must explicitly pin every spending cap.",
@@ -32023,61 +32242,6 @@
           "ReadyState": {
             "additionalProperties": false,
             "type": "object"
-          },
-          "Reasoning": {
-            "description": "The reasoning of one accepted response, in the shape its transport returned\nand accepts back. A Chat request sends only Chat reasoning and a Responses\nrequest only Responses items; a Run never switches transport (ADR 0103).",
-            "oneOf": [
-              {
-                "additionalProperties": false,
-                "description": "Chat Completions `reasoning_details` entries: reasoning text, summaries,\nencrypted reasoning and signatures such as Gemini's.",
-                "properties": {
-                  "details": {
-                    "items": {},
-                    "type": "array"
-                  },
-                  "format": {
-                    "enum": ["chat_details"],
-                    "type": "string"
-                  }
-                },
-                "required": ["format", "details"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "description": "Plain Chat reasoning text, kept only when a route returns no\n`reasoning_details`. `field` is the message key it arrived under,\n`reasoning` or `reasoning_content`, and the key it is sent back under.",
-                "properties": {
-                  "field": {
-                    "$ref": "#/components/schemas/ChatTextField"
-                  },
-                  "format": {
-                    "enum": ["chat_text"],
-                    "type": "string"
-                  },
-                  "text": {
-                    "type": "string"
-                  }
-                },
-                "required": ["format", "field", "text"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "description": "Responses `reasoning` output items, sent back before the turn's output.",
-                "properties": {
-                  "format": {
-                    "enum": ["responses"],
-                    "type": "string"
-                  },
-                  "items": {
-                    "items": {},
-                    "type": "array"
-                  }
-                },
-                "required": ["format", "items"],
-                "type": "object"
-              }
-            ]
           },
           "RecoveryState": {
             "additionalProperties": false,
@@ -32531,160 +32695,6 @@
               }
             ]
           },
-          "RunSummary": {
-            "properties": {
-              "agent_id": {
-                "type": "string"
-              },
-              "agent_version": {
-                "type": "string"
-              },
-              "control": {
-                "$ref": "#/components/schemas/RunControl"
-              },
-              "control_revision": {
-                "default": 0,
-                "description": "Counts control decisions only; worker progress does not change it.",
-                "format": "int64",
-                "type": "integer"
-              },
-              "control_source": {
-                "$ref": "#/components/schemas/ControlSource",
-                "description": "The kind of actor that last changed `control`."
-              },
-              "error": {
-                "type": ["string", "null"]
-              },
-              "home_node": {
-                "type": "string"
-              },
-              "id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "input_tokens": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "lease_owner": {
-                "format": "uuid",
-                "type": ["string", "null"]
-              },
-              "lease_until": {
-                "format": "date-time",
-                "type": ["string", "null"]
-              },
-              "lease_wait": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/LeaseWait"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "ledger_worker_ready": {
-                "type": "boolean"
-              },
-              "node": {
-                "$ref": "#/components/schemas/NodeName"
-              },
-              "observed_input_seq": {
-                "format": "int64",
-                "type": "integer"
-              },
-              "output_tokens": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "phase": {
-                "$ref": "#/components/schemas/RunPhase"
-              },
-              "recovery": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/RecoveryState"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "revision": {
-                "format": "int64",
-                "type": "integer"
-              },
-              "state": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/RunState"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "state_error": {
-                "type": ["string", "null"]
-              },
-              "state_version": {
-                "$ref": "#/components/schemas/StateVersion"
-              },
-              "step": {
-                "format": "int32",
-                "type": "integer"
-              },
-              "task_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "thread_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "tool_calls": {
-                "format": "uint",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "updated_at": {
-                "format": "date-time",
-                "type": "string"
-              }
-            },
-            "required": [
-              "state_version",
-              "id",
-              "task_id",
-              "thread_id",
-              "node",
-              "home_node",
-              "agent_id",
-              "agent_version",
-              "phase",
-              "control",
-              "control_revision",
-              "control_source",
-              "step",
-              "revision",
-              "observed_input_seq",
-              "ledger_worker_ready",
-              "error",
-              "lease_owner",
-              "lease_until",
-              "updated_at",
-              "state",
-              "recovery",
-              "state_error",
-              "input_tokens",
-              "output_tokens",
-              "tool_calls"
-            ],
-            "type": "object"
-          },
           "SemanticOutageCause": {
             "description": "The outage that waiting can fix. Missing vector points are not one: the\nindex needs repair, so they pause the Run instead.",
             "oneOf": [
@@ -32713,24 +32723,6 @@
               }
             },
             "required": ["key", "input"],
-            "type": "object"
-          },
-          "StandingDecline": {
-            "additionalProperties": false,
-            "description": "A decision scoped to this Run, matched only after the same refusal occurs.",
-            "properties": {
-              "by": {
-                "description": "The subject on this Node, or `home` for a decision from the Run's Home.",
-                "type": "string"
-              },
-              "kind": {
-                "$ref": "#/components/schemas/RefusalKind"
-              },
-              "tool": {
-                "type": "string"
-              }
-            },
-            "required": ["tool", "kind", "by"],
             "type": "object"
           },
           "StateResponse": {
@@ -32874,6 +32866,16 @@
               "status": {
                 "$ref": "#/components/schemas/TaskStatus"
               },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
@@ -32980,47 +32982,6 @@
             ],
             "type": "object"
           },
-          "Thread": {
-            "properties": {
-              "created_at": {
-                "format": "date-time",
-                "type": "string"
-              },
-              "created_by": {
-                "description": "The person (or the Duty's requester) who opened it.",
-                "type": "string"
-              },
-              "id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "node": {
-                "$ref": "#/components/schemas/NodeName",
-                "description": "The Node of its Tenant that the Thread, its Tasks and its Runs belong to."
-              },
-              "revision": {
-                "format": "int64",
-                "type": "integer"
-              },
-              "scratch_space_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "title": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "id",
-              "scratch_space_id",
-              "node",
-              "title",
-              "created_by",
-              "revision",
-              "created_at"
-            ],
-            "type": "object"
-          },
           "ThreadAttachmentSelection": {
             "additionalProperties": false,
             "description": "An immutable attachment selected under the Run's current message authority.",
@@ -33047,21 +33008,6 @@
               "expected_digest",
               "wav"
             ],
-            "type": "object"
-          },
-          "ToolAsk": {
-            "additionalProperties": false,
-            "description": "The tool a remote Run's paused call needs and which sides lack it, recorded on the pause so\nthe people who hold the lists can be asked and can answer (ADR 0139).",
-            "properties": {
-              "key": {
-                "description": "The key the lists match, [`list_key`] of the called tool.",
-                "type": "string"
-              },
-              "lacking": {
-                "$ref": "#/components/schemas/Lacking"
-              }
-            },
-            "required": ["key", "lacking"],
             "type": "object"
           },
           "ToolCall": {
@@ -33312,44 +33258,6 @@
             "required": ["id", "title", "abandonable", "handed_over"],
             "type": "object"
           },
-          "Unconfirmed": {
-            "description": "How many rows one response scanned and could not confirm because `node` did\nnot answer. It is not a total, and it is not \"you should see these\": some\nof the rows can still be refused once the Node answers.",
-            "properties": {
-              "count": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "kind": {
-                "$ref": "#/components/schemas/UnconfirmedKind"
-              },
-              "node": {
-                "description": "The silent Node, except in graph responses where this is the answering Node.",
-                "type": "string"
-              },
-              "thread_id": {
-                "description": "Stored remote receipts say `workspace_id` before #1008.",
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": ["node", "kind", "thread_id", "count"],
-            "type": "object"
-          },
-          "UnconfirmedKind": {
-            "description": "What kind of item was left out, so a view that mixes kinds (`/api/state`)\ncan narrow the entry to the list it sits above.",
-            "enum": [
-              "task",
-              "run",
-              "artifact",
-              "event",
-              "message",
-              "human_request",
-              "semantic_entry",
-              "memory_unit"
-            ],
-            "type": "string"
-          },
           "WaitingState": {
             "oneOf": [
               {
@@ -33591,6 +33499,411 @@
               "expected_digest"
             ],
             "type": "object"
+          },
+          "ChatTextField": {
+            "description": "The Chat message key plain reasoning text arrived under.",
+            "enum": ["reasoning", "reasoning_content"],
+            "type": "string"
+          },
+          "Reasoning": {
+            "description": "The reasoning of one accepted response, in the shape its transport returned\nand accepts back. A Chat request sends only Chat reasoning and a Responses\nrequest only Responses items; a Run never switches transport (ADR 0103).",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "description": "Chat Completions `reasoning_details` entries: reasoning text, summaries,\nencrypted reasoning and signatures such as Gemini's.",
+                "properties": {
+                  "details": {
+                    "items": {},
+                    "type": "array"
+                  },
+                  "format": {
+                    "enum": ["chat_details"],
+                    "type": "string"
+                  }
+                },
+                "required": ["format", "details"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Plain Chat reasoning text, kept only when a route returns no\n`reasoning_details`. `field` is the message key it arrived under,\n`reasoning` or `reasoning_content`, and the key it is sent back under.",
+                "properties": {
+                  "field": {
+                    "$ref": "#/components/schemas/ChatTextField"
+                  },
+                  "format": {
+                    "enum": ["chat_text"],
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": ["format", "field", "text"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "description": "Responses `reasoning` output items, sent back before the turn's output.",
+                "properties": {
+                  "format": {
+                    "enum": ["responses"],
+                    "type": "string"
+                  },
+                  "items": {
+                    "items": {},
+                    "type": "array"
+                  }
+                },
+                "required": ["format", "items"],
+                "type": "object"
+              }
+            ]
+          },
+          "RunSummary": {
+            "properties": {
+              "agent_id": {
+                "type": "string"
+              },
+              "agent_version": {
+                "type": "string"
+              },
+              "control": {
+                "$ref": "#/components/schemas/RunControl"
+              },
+              "control_revision": {
+                "default": 0,
+                "description": "Counts control decisions only; worker progress does not change it.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "control_source": {
+                "$ref": "#/components/schemas/ControlSource",
+                "description": "The kind of actor that last changed `control`."
+              },
+              "error": {
+                "type": ["string", "null"]
+              },
+              "home_node": {
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "input_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "lease_owner": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "lease_until": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "lease_wait": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/LeaseWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "ledger_worker_ready": {
+                "type": "boolean"
+              },
+              "node": {
+                "$ref": "#/components/schemas/NodeName"
+              },
+              "observed_input_seq": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "output_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "phase": {
+                "$ref": "#/components/schemas/RunPhase"
+              },
+              "recovery": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RecoveryState"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "state": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RunState"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state_error": {
+                "type": ["string", "null"]
+              },
+              "state_version": {
+                "$ref": "#/components/schemas/StateVersion"
+              },
+              "step": {
+                "format": "int32",
+                "type": "integer"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "tool_calls": {
+                "format": "uint",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state_version",
+              "id",
+              "task_id",
+              "thread_id",
+              "node",
+              "home_node",
+              "agent_id",
+              "agent_version",
+              "phase",
+              "control",
+              "control_revision",
+              "control_source",
+              "step",
+              "revision",
+              "observed_input_seq",
+              "ledger_worker_ready",
+              "error",
+              "lease_owner",
+              "lease_until",
+              "updated_at",
+              "state",
+              "recovery",
+              "state_error",
+              "input_tokens",
+              "output_tokens",
+              "tool_calls"
+            ],
+            "type": "object"
+          },
+          "StandingDecline": {
+            "additionalProperties": false,
+            "description": "A decision scoped to this Run, matched only after the same refusal occurs.",
+            "properties": {
+              "by": {
+                "description": "The subject on this Node, or `home` for a decision from the Run's Home.",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/RefusalKind"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": ["tool", "kind", "by"],
+            "type": "object"
+          },
+          "Unconfirmed": {
+            "description": "How many rows one response scanned and could not confirm because `node` did\nnot answer. It is not a total, and it is not \"you should see these\": some\nof the rows can still be refused once the Node answers.",
+            "properties": {
+              "count": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/UnconfirmedKind"
+              },
+              "node": {
+                "description": "The silent Node, except in graph responses where this is the answering Node.",
+                "type": "string"
+              },
+              "thread_id": {
+                "description": "Stored remote receipts say `workspace_id` before #1008.",
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": ["node", "kind", "thread_id", "count"],
+            "type": "object"
+          },
+          "UnconfirmedKind": {
+            "description": "What kind of item was left out, so a view that mixes kinds (`/api/state`)\ncan narrow the entry to the list it sits above.",
+            "enum": [
+              "task",
+              "run",
+              "artifact",
+              "event",
+              "message",
+              "human_request",
+              "semantic_entry",
+              "memory_unit"
+            ],
+            "type": "string"
+          },
+          "OutageCadence": {
+            "description": "Retry interval for an external service or a plan allowance.",
+            "oneOf": [
+              {
+                "enum": ["service", "plan_allowance"],
+                "type": "string"
+              },
+              {
+                "description": "A Budget at its Hard Limit set to sleep (#1012): rechecked every hour\nuntil the window resets or a person raises the limit, with no deadline.",
+                "enum": ["budget"],
+                "type": "string"
+              }
+            ]
+          },
+          "OutageTracking": {
+            "additionalProperties": false,
+            "properties": {
+              "service": {
+                "type": "string"
+              },
+              "short_retries_exhausted": {
+                "description": "A semantic or service outage has entered its long retry cadence.",
+                "type": "boolean"
+              },
+              "started_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": ["service", "started_at"],
+            "type": "object"
+          },
+          "Lacking": {
+            "description": "Which side lacks a tool a remote Run called.",
+            "properties": {
+              "home": {
+                "type": "boolean"
+              },
+              "receiver": {
+                "type": "boolean"
+              }
+            },
+            "required": ["home", "receiver"],
+            "type": "object"
+          },
+          "ToolAsk": {
+            "additionalProperties": false,
+            "description": "The tool a remote Run's paused call needs and which sides lack it, recorded on the pause so\nthe people who hold the lists can be asked and can answer (ADR 0139).",
+            "properties": {
+              "key": {
+                "description": "The key the lists match, [`list_key`] of the called tool.",
+                "type": "string"
+              },
+              "lacking": {
+                "$ref": "#/components/schemas/Lacking"
+              }
+            },
+            "required": ["key", "lacking"],
+            "type": "object"
+          },
+          "Thread": {
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "created_by": {
+                "description": "The person (or the Duty's requester) who opened it.",
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "node": {
+                "$ref": "#/components/schemas/NodeName",
+                "description": "The Node of its Tenant that the Thread, its Tasks and its Runs belong to."
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "scratch_space_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "scratch_space_id",
+              "node",
+              "title",
+              "created_by",
+              "revision",
+              "created_at"
+            ],
+            "type": "object"
+          },
+          "HomePollBackoff": {
+            "description": "Polling cadence of a Run waiting on its Home. Persisted with the wait so\nreleasing the worker or restarting the receiver does not restart the cadence.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
+            "type": "object"
           }
         },
         "schema": {
@@ -33637,6 +33950,10 @@
                 "format": "uint",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "created": {
+                "format": "int64",
+                "type": ["integer", "null"]
               },
               "id": {
                 "type": "string"
@@ -33811,6 +34128,18 @@
     "responses": {
       "200": {
         "definitions": {
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
           "Task": {
             "properties": {
               "created_at": {
@@ -33854,6 +34183,16 @@
               "status": {
                 "$ref": "#/components/schemas/TaskStatus"
               },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "thread_id": {
                 "format": "uuid",
                 "type": "string"
@@ -33876,6 +34215,21 @@
               "revision",
               "created_at"
             ],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
             "type": "object"
           },
           "TaskStatus": {
@@ -34160,6 +34514,16 @@
                 "maximum": 255,
                 "minimum": 0,
                 "type": "integer"
+              },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -34299,11 +34663,6 @@
           },
           "CapabilityKind": {
             "enum": ["tool", "skill"],
-            "type": "string"
-          },
-          "ChatTextField": {
-            "description": "The Chat message key plain reasoning text arrived under.",
-            "enum": ["reasoning", "reasoning_content"],
             "type": "string"
           },
           "CheckOutcome": {
@@ -35061,25 +35420,6 @@
             "required": ["step", "cause"],
             "type": "object"
           },
-          "EgressWait": {
-            "description": "A Host connection that waited before the gateway admitted it.",
-            "properties": {
-              "host": {
-                "type": "string"
-              },
-              "id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "wait_ms": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": ["id", "host", "wait_ms"],
-            "type": "object"
-          },
           "EntityRef": {
             "properties": {
               "id": {
@@ -35369,31 +35709,6 @@
               }
             ]
           },
-          "EvidenceItem": {
-            "additionalProperties": false,
-            "description": "One admitted piece of per-step evidence: an entry of a collection, or a\nwhole field, of one pinned key.",
-            "properties": {
-              "content": {},
-              "digest": {
-                "description": "Digest of the key, field and content. It identifies the item after\nits content was offloaded, so a later step never appends it again.",
-                "type": "string"
-              },
-              "field": {
-                "description": "The field of the key's object the item belongs to; absent when the key\nholds a list.",
-                "type": ["string", "null"]
-              },
-              "key": {
-                "description": "The pinned key, such as `thread` or `run_messages`.",
-                "type": "string"
-              },
-              "listed": {
-                "description": "Whether the item is one entry of a list rather than a whole field.",
-                "type": "boolean"
-              }
-            },
-            "required": ["key", "digest", "content"],
-            "type": "object"
-          },
           "ExecutionSummary": {
             "additionalProperties": false,
             "properties": {
@@ -35594,13 +35909,6 @@
             },
             "required": ["key", "call", "approved"],
             "type": "object"
-          },
-          "HomePollBackoff": {
-            "description": "Polling cadence of a Run waiting on its Home. Persisted with the wait so\nreleasing the worker or restarting the receiver does not restart the cadence.",
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
           },
           "InputRequest": {
             "additionalProperties": false,
@@ -35805,19 +36113,6 @@
             "required": ["head", "imported_through", "inferred_through"],
             "type": "object"
           },
-          "Lacking": {
-            "description": "Which side lacks a tool a remote Run called.",
-            "properties": {
-              "home": {
-                "type": "boolean"
-              },
-              "receiver": {
-                "type": "boolean"
-              }
-            },
-            "required": ["home", "receiver"],
-            "type": "object"
-          },
           "LeaseWait": {
             "description": "Why a Run that no worker currently holds is not being claimed.",
             "oneOf": [
@@ -35910,119 +36205,6 @@
             },
             "required": ["total_chars", "ranges"],
             "type": "object"
-          },
-          "ModelCall": {
-            "properties": {
-              "ended_at": {
-                "format": "date-time",
-                "type": ["string", "null"]
-              },
-              "id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "model": {
-                "$ref": "#/components/schemas/EntityRef"
-              },
-              "outcome": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/ModelCallOutcome"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "owner": {
-                "$ref": "#/components/schemas/ModelCallOwner"
-              },
-              "purpose": {
-                "$ref": "#/components/schemas/ModelCallPurpose"
-              },
-              "request_digest": {
-                "type": "string"
-              },
-              "started_at": {
-                "format": "date-time",
-                "type": "string"
-              },
-              "usage": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/ReportedUsage"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              }
-            },
-            "required": [
-              "id",
-              "purpose",
-              "owner",
-              "model",
-              "request_digest",
-              "outcome",
-              "usage",
-              "started_at",
-              "ended_at"
-            ],
-            "type": "object"
-          },
-          "ModelCallOutcome": {
-            "enum": ["accepted", "failed", "refused"],
-            "type": "string"
-          },
-          "ModelCallOwner": {
-            "oneOf": [
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "kind": {
-                    "enum": ["stint"],
-                    "type": "string"
-                  },
-                  "run_id": {
-                    "format": "uuid",
-                    "type": "string"
-                  },
-                  "stint_id": {
-                    "format": "uuid",
-                    "type": "string"
-                  }
-                },
-                "required": ["kind", "stint_id", "run_id"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "kind": {
-                    "enum": ["node"],
-                    "type": "string"
-                  },
-                  "node": {
-                    "type": "string"
-                  },
-                  "tenant": {
-                    "type": "string"
-                  }
-                },
-                "required": ["kind", "tenant", "node"],
-                "type": "object"
-              }
-            ]
-          },
-          "ModelCallPurpose": {
-            "enum": [
-              "compaction_summary",
-              "memory_role",
-              "workbench_test",
-              "mcp_sampling"
-            ],
-            "type": "string"
           },
           "ModelFileSelection": {
             "additionalProperties": false,
@@ -36191,38 +36373,6 @@
               }
             },
             "required": ["binding", "origin"],
-            "type": "object"
-          },
-          "OutageCadence": {
-            "description": "Retry interval for an external service or a plan allowance.",
-            "oneOf": [
-              {
-                "enum": ["service", "plan_allowance"],
-                "type": "string"
-              },
-              {
-                "description": "A Budget at its Hard Limit set to sleep (#1012): rechecked every hour\nuntil the window resets or a person raises the limit, with no deadline.",
-                "enum": ["budget"],
-                "type": "string"
-              }
-            ]
-          },
-          "OutageTracking": {
-            "additionalProperties": false,
-            "properties": {
-              "service": {
-                "type": "string"
-              },
-              "short_retries_exhausted": {
-                "description": "A semantic or service outage has entered its long retry cadence.",
-                "type": "boolean"
-              },
-              "started_at": {
-                "format": "date-time",
-                "type": "string"
-              }
-            },
-            "required": ["service", "started_at"],
             "type": "object"
           },
           "Outcome": {
@@ -36470,40 +36620,6 @@
             "required": ["servers", "findings"],
             "type": "object"
           },
-          "ProviderCost": {
-            "description": "Provider cost in billionths of an OpenRouter credit.",
-            "properties": {
-              "nanocredits": {
-                "format": "int64",
-                "type": "integer"
-              },
-              "upstream_nanocredits": {
-                "format": "int64",
-                "type": ["integer", "null"]
-              }
-            },
-            "required": ["nanocredits", "upstream_nanocredits"],
-            "type": "object"
-          },
-          "ProviderIdentity": {
-            "additionalProperties": false,
-            "description": "Allowlisted response metadata. Missing or invalid fields remain unknown.",
-            "properties": {
-              "provider_request_id": {
-                "type": ["string", "null"]
-              },
-              "reported_model": {
-                "type": ["string", "null"]
-              },
-              "reported_provider": {
-                "type": ["string", "null"]
-              },
-              "reported_route": {
-                "type": ["string", "null"]
-              }
-            },
-            "type": "object"
-          },
           "ProviderToolActivity": {
             "additionalProperties": false,
             "description": "Read-only Context Journal inspection, independent of the lossy projection.",
@@ -36617,61 +36733,6 @@
                 "description": "A Read-only declaration was made against a different input schema.",
                 "enum": ["read_only_changed"],
                 "type": "string"
-              }
-            ]
-          },
-          "Reasoning": {
-            "description": "The reasoning of one accepted response, in the shape its transport returned\nand accepts back. A Chat request sends only Chat reasoning and a Responses\nrequest only Responses items; a Run never switches transport (ADR 0103).",
-            "oneOf": [
-              {
-                "additionalProperties": false,
-                "description": "Chat Completions `reasoning_details` entries: reasoning text, summaries,\nencrypted reasoning and signatures such as Gemini's.",
-                "properties": {
-                  "details": {
-                    "items": {},
-                    "type": "array"
-                  },
-                  "format": {
-                    "enum": ["chat_details"],
-                    "type": "string"
-                  }
-                },
-                "required": ["format", "details"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "description": "Plain Chat reasoning text, kept only when a route returns no\n`reasoning_details`. `field` is the message key it arrived under,\n`reasoning` or `reasoning_content`, and the key it is sent back under.",
-                "properties": {
-                  "field": {
-                    "$ref": "#/components/schemas/ChatTextField"
-                  },
-                  "format": {
-                    "enum": ["chat_text"],
-                    "type": "string"
-                  },
-                  "text": {
-                    "type": "string"
-                  }
-                },
-                "required": ["format", "field", "text"],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "description": "Responses `reasoning` output items, sent back before the turn's output.",
-                "properties": {
-                  "format": {
-                    "enum": ["responses"],
-                    "type": "string"
-                  },
-                  "items": {
-                    "items": {},
-                    "type": "array"
-                  }
-                },
-                "required": ["format", "items"],
-                "type": "object"
               }
             ]
           },
@@ -36914,80 +36975,6 @@
               }
             },
             "required": ["check", "outcome", "exit_code", "diagnostics"],
-            "type": "object"
-          },
-          "ReportedUsage": {
-            "description": "Usage exactly as the provider reported it. Scalar counts are `None` when\nomitted or invalid. An empty tool-use map means no counts were reported.",
-            "properties": {
-              "cache_read_tokens": {
-                "description": "Breakdown of `input_tokens` served from the provider's prompt cache.",
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "cache_write_tokens": {
-                "description": "Breakdown of `input_tokens` written to the provider's prompt cache.",
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "cost": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/ProviderCost"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "input_tokens": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "output_tokens": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "provider_identity": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/ProviderIdentity"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "Only identities explicitly reported upstream, never requested values."
-              },
-              "reasoning_tokens": {
-                "description": "Breakdown of `output_tokens` spent on reasoning.",
-                "format": "uint64",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "server_tool_use": {
-                "additionalProperties": {
-                  "format": "uint64",
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "description": "Provider-owned tool counts; never added to token usage or Request Estimates.",
-                "type": "object"
-              }
-            },
-            "required": [
-              "server_tool_use",
-              "input_tokens",
-              "output_tokens",
-              "cache_read_tokens",
-              "cache_write_tokens",
-              "reasoning_tokens",
-              "cost",
-              "provider_identity"
-            ],
             "type": "object"
           },
           "RequestRecord": {
@@ -37726,91 +37713,10 @@
             "required": ["path", "content"],
             "type": "object"
           },
-          "StandingDecline": {
-            "additionalProperties": false,
-            "description": "A decision scoped to this Run, matched only after the same refusal occurs.",
-            "properties": {
-              "by": {
-                "description": "The subject on this Node, or `home` for a decision from the Run's Home.",
-                "type": "string"
-              },
-              "kind": {
-                "$ref": "#/components/schemas/RefusalKind"
-              },
-              "tool": {
-                "type": "string"
-              }
-            },
-            "required": ["tool", "kind", "by"],
-            "type": "object"
-          },
-          "StandingInstructions": {
-            "additionalProperties": false,
-            "description": "The Tenant and Node Instructions one Run works under, and the mission and\nprocedure of the Duty that started its Task, if one did (#1011).",
-            "properties": {
-              "duty": {
-                "description": "The Duty's mission and procedure, ranked after the Agent's own\ninstructions and Skills and above the task (ADR 0142).",
-                "type": "string"
-              },
-              "node": {
-                "type": "string"
-              },
-              "tenant": {
-                "type": "string"
-              }
-            },
-            "type": "object"
-          },
           "StateVersion": {
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
-          },
-          "Stint": {
-            "description": "One awake stretch and its auxiliary requests in execution inspection.",
-            "properties": {
-              "agent_id": {
-                "type": "string"
-              },
-              "agent_version": {
-                "type": "string"
-              },
-              "end_reason": {
-                "type": ["string", "null"]
-              },
-              "ended_at": {
-                "format": "date-time",
-                "type": ["string", "null"]
-              },
-              "id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "model_calls": {
-                "items": {
-                  "$ref": "#/components/schemas/ModelCall"
-                },
-                "type": "array"
-              },
-              "node": {
-                "type": "string"
-              },
-              "started_at": {
-                "format": "date-time",
-                "type": "string"
-              }
-            },
-            "required": [
-              "id",
-              "node",
-              "agent_id",
-              "agent_version",
-              "started_at",
-              "ended_at",
-              "end_reason",
-              "model_calls"
-            ],
-            "type": "object"
           },
           "SummaryContent": {
             "additionalProperties": false,
@@ -38098,21 +38004,6 @@
               }
             },
             "required": ["id", "title"],
-            "type": "object"
-          },
-          "ToolAsk": {
-            "additionalProperties": false,
-            "description": "The tool a remote Run's paused call needs and which sides lack it, recorded on the pause so\nthe people who hold the lists can be asked and can answer (ADR 0139).",
-            "properties": {
-              "key": {
-                "description": "The key the lists match, [`list_key`] of the called tool.",
-                "type": "string"
-              },
-              "lacking": {
-                "$ref": "#/components/schemas/Lacking"
-              }
-            },
-            "required": ["key", "lacking"],
             "type": "object"
           },
           "ToolCall": {
@@ -39124,6 +39015,40 @@
             "maximum": 255,
             "minimum": 0,
             "type": "integer"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
+            "type": "object"
+          },
+          "EgressWait": {
+            "description": "A Host connection that waited before the gateway admitted it.",
+            "properties": {
+              "host": {
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "wait_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["id", "host", "wait_ms"],
+            "type": "object"
           }
         },
         "schema": {
@@ -43072,6 +42997,10 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "can_start_configurator": {
+                "description": "The mapped person can start the Built-in Tenant Configurator.",
+                "type": "boolean"
+              },
               "issuable_subjects": {
                 "description": "Service/agent subjects this caller may issue a credential for.",
                 "items": {
@@ -43103,6 +43032,7 @@
               "tenant",
               "label",
               "actions",
+              "can_start_configurator",
               "issuable_subjects",
               "assignable_groups",
               "policy_revision"
@@ -43124,6 +43054,76 @@
     "name": "tenant-registrations",
     "path": "/api/tenants/{tenant}/registrations",
     "query_parameters": ["offset"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "TenantIdentity": {
+            "description": "Display Attributes recognize the person; they never decide authority.",
+            "properties": {
+              "display_name": {
+                "type": ["string", "null"]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "verified_email": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["id", "verified_email", "display_name"],
+            "type": "object"
+          },
+          "TenantRegistration": {
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "expires_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "identity": {
+                "$ref": "#/components/schemas/TenantIdentity"
+              },
+              "invitation_id": {
+                "description": "The Invitation the request was made with, if any.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "proposed_groups": {
+                "description": "The Assignable Groups that Invitation proposed; approval starts from them.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "id",
+              "identity",
+              "created_at",
+              "expires_at",
+              "invitation_id",
+              "proposed_groups"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/TenantRegistration"
+          },
+          "type": "array"
+        }
+      }
+    },
     "source": "server/src/apps/identity/views/tenant_administration.rs",
     "uuid_parameters": []
   },
@@ -43133,6 +43133,35 @@
     "name": "tenant-registration-approve",
     "path": "/api/tenants/{tenant}/registrations/{id}/approve",
     "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "ApprovedMapping": {
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "identity_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              },
+              "tenant": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "identity_id", "tenant", "subject"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ApprovedMapping"
+        }
+      }
+    },
     "source": "server/src/apps/identity/views/tenant_administration.rs",
     "uuid_parameters": ["id"]
   },
@@ -43142,6 +43171,56 @@
     "name": "tenant-registration-reject",
     "path": "/api/tenants/{tenant}/registrations/{id}/reject",
     "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AuthorizationOidcRegistration": {
+            "properties": {
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "decided_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "expires_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "identity_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "tenant": {
+                "description": "The Tenant the request is addressed to; absent when only Deployment\nAdministrators may decide it.",
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "id",
+              "identity_id",
+              "status",
+              "created_at",
+              "expires_at",
+              "decided_at",
+              "tenant"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/AuthorizationOidcRegistration"
+        }
+      }
+    },
     "source": "server/src/apps/identity/views/tenant_administration.rs",
     "uuid_parameters": ["id"]
   },
@@ -43151,6 +43230,83 @@
     "name": "tenant-mappings",
     "path": "/api/tenants/{tenant}/mappings",
     "query_parameters": ["offset"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "TenantIdentity": {
+            "description": "Display Attributes recognize the person; they never decide authority.",
+            "properties": {
+              "display_name": {
+                "type": ["string", "null"]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "verified_email": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["id", "verified_email", "display_name"],
+            "type": "object"
+          },
+          "TenantMapping": {
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "groups": {
+                "description": "The subject's Assignable Group memberships.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "identity": {
+                "$ref": "#/components/schemas/TenantIdentity"
+              },
+              "own_identity": {
+                "description": "The caller's own External Identity holds this Mapping, so the caller\ncannot disable it.",
+                "type": "boolean"
+              },
+              "own_subject": {
+                "description": "The caller acts as this subject or its External Identity was ever\nmapped to it in this Tenant, so the caller cannot change its groups.",
+                "type": "boolean"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "subject": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identity",
+              "subject",
+              "enabled",
+              "revision",
+              "groups",
+              "own_identity",
+              "own_subject"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/TenantMapping"
+          },
+          "type": "array"
+        }
+      }
+    },
     "source": "server/src/apps/identity/views/tenant_administration.rs",
     "uuid_parameters": []
   },
@@ -43169,6 +43325,35 @@
     "name": "tenant-subject-groups",
     "path": "/api/tenants/{tenant}/subjects/{subject}/groups",
     "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "Membership": {
+            "properties": {
+              "groups": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "policy_revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "subject": {
+                "type": "string"
+              }
+            },
+            "required": ["subject", "groups", "policy_revision"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/Membership"
+        }
+      }
+    },
     "source": "server/src/apps/identity/views/tenant_administration.rs",
     "uuid_parameters": []
   },
@@ -47628,6 +47813,17 @@
               "approved": {
                 "type": "boolean"
               },
+              "available_scope": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ApprovalScope"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Widest scope the caller can make usable, including this item's dependencies.\nAbsent when a prerequisite or this version cannot be made ready."
+              },
               "can_approve": {
                 "description": "Whether this principal can decide it with the visible review information.",
                 "type": "boolean"
@@ -49070,6 +49266,37 @@
   },
   {
     "json": false,
+    "method": "POST",
+    "name": "core_human_request_handover",
+    "path": "/api/human-requests/{id}/handover",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "PreviewTicket": {
+            "properties": {
+              "expires_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": ["url", "expires_at"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/PreviewTicket"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/capabilities/views/live_previews.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
     "method": "GET",
     "name": "core_preview_limits",
     "path": "/api/preview-limits/{tenant}",
@@ -49589,6 +49816,16 @@
               "owner": {
                 "$ref": "#/components/schemas/SecretOwnership"
               },
+              "provider": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/OAuthProvider"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "revision": {
                 "format": "int64",
                 "type": "integer"
@@ -49602,6 +49839,7 @@
               }
             },
             "required": [
+              "provider",
               "id",
               "tenant",
               "owner",
@@ -49611,6 +49849,34 @@
               "created_at",
               "updated_at",
               "revision"
+            ],
+            "type": "object"
+          },
+          "OAuthProvider": {
+            "additionalProperties": false,
+            "description": "Endpoints and scopes for a registered client without MCP discovery.",
+            "properties": {
+              "authorization_endpoint": {
+                "type": "string"
+              },
+              "resource": {
+                "type": "string"
+              },
+              "scopes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "token_endpoint": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "authorization_endpoint",
+              "token_endpoint",
+              "resource",
+              "scopes"
             ],
             "type": "object"
           },
@@ -49662,6 +49928,16 @@
               "owner": {
                 "$ref": "#/components/schemas/SecretOwnership"
               },
+              "provider": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/OAuthProvider"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "revision": {
                 "format": "int64",
                 "type": "integer"
@@ -49675,6 +49951,7 @@
               }
             },
             "required": [
+              "provider",
               "id",
               "tenant",
               "owner",
@@ -49684,6 +49961,34 @@
               "created_at",
               "updated_at",
               "revision"
+            ],
+            "type": "object"
+          },
+          "OAuthProvider": {
+            "additionalProperties": false,
+            "description": "Endpoints and scopes for a registered client without MCP discovery.",
+            "properties": {
+              "authorization_endpoint": {
+                "type": "string"
+              },
+              "resource": {
+                "type": "string"
+              },
+              "scopes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "token_endpoint": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "authorization_endpoint",
+              "token_endpoint",
+              "resource",
+              "scopes"
             ],
             "type": "object"
           },
@@ -49732,6 +50037,16 @@
               "owner": {
                 "$ref": "#/components/schemas/SecretOwnership"
               },
+              "provider": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/OAuthProvider"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "revision": {
                 "format": "int64",
                 "type": "integer"
@@ -49745,6 +50060,7 @@
               }
             },
             "required": [
+              "provider",
               "id",
               "tenant",
               "owner",
@@ -49754,6 +50070,34 @@
               "created_at",
               "updated_at",
               "revision"
+            ],
+            "type": "object"
+          },
+          "OAuthProvider": {
+            "additionalProperties": false,
+            "description": "Endpoints and scopes for a registered client without MCP discovery.",
+            "properties": {
+              "authorization_endpoint": {
+                "type": "string"
+              },
+              "resource": {
+                "type": "string"
+              },
+              "scopes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "token_endpoint": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "authorization_endpoint",
+              "token_endpoint",
+              "resource",
+              "scopes"
             ],
             "type": "object"
           },
@@ -49802,6 +50146,16 @@
               "owner": {
                 "$ref": "#/components/schemas/SecretOwnership"
               },
+              "provider": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/OAuthProvider"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "revision": {
                 "format": "int64",
                 "type": "integer"
@@ -49815,6 +50169,7 @@
               }
             },
             "required": [
+              "provider",
               "id",
               "tenant",
               "owner",
@@ -49824,6 +50179,34 @@
               "created_at",
               "updated_at",
               "revision"
+            ],
+            "type": "object"
+          },
+          "OAuthProvider": {
+            "additionalProperties": false,
+            "description": "Endpoints and scopes for a registered client without MCP discovery.",
+            "properties": {
+              "authorization_endpoint": {
+                "type": "string"
+              },
+              "resource": {
+                "type": "string"
+              },
+              "scopes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "token_endpoint": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "authorization_endpoint",
+              "token_endpoint",
+              "resource",
+              "scopes"
             ],
             "type": "object"
           },
@@ -50017,6 +50400,9 @@
                 "format": "date-time",
                 "type": ["string", "null"]
               },
+              "configured": {
+                "type": "boolean"
+              },
               "created_at": {
                 "format": "date-time",
                 "type": "string"
@@ -50041,6 +50427,10 @@
                 },
                 "type": "array"
               },
+              "scratch_space": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
               "state": {
                 "$ref": "#/components/schemas/ConnectionState"
               },
@@ -50056,6 +50446,8 @@
               }
             },
             "required": [
+              "configured",
+              "scratch_space",
               "id",
               "tenant",
               "subject",
@@ -50144,6 +50536,9 @@
                 "format": "date-time",
                 "type": ["string", "null"]
               },
+              "configured": {
+                "type": "boolean"
+              },
               "created_at": {
                 "format": "date-time",
                 "type": "string"
@@ -50168,6 +50563,10 @@
                 },
                 "type": "array"
               },
+              "scratch_space": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
               "state": {
                 "$ref": "#/components/schemas/ConnectionState"
               },
@@ -50183,6 +50582,8 @@
               }
             },
             "required": [
+              "configured",
+              "scratch_space",
               "id",
               "tenant",
               "subject",
@@ -51049,9 +51450,14 @@
               },
               "policy": {
                 "$ref": "#/components/schemas/DataProtection"
+              },
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
               }
             },
-            "required": ["policy", "effective", "deployment_floor"],
+            "required": ["revision", "policy", "effective", "deployment_floor"],
             "type": "object"
           }
         },
@@ -51132,9 +51538,14 @@
               },
               "policy": {
                 "$ref": "#/components/schemas/DataProtection"
+              },
+              "revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
               }
             },
-            "required": ["policy", "effective", "deployment_floor"],
+            "required": ["revision", "policy", "effective", "deployment_floor"],
             "type": "object"
           }
         },
@@ -53605,6 +54016,165 @@
         "schema": {
           "$ref": "#/components/schemas/ScratchView"
         }
+      },
+      "400": {
+        "definitions": {
+          "ScratchSettingsError": {
+            "properties": {
+              "code": {
+                "$ref": "#/components/schemas/ScratchSettingsErrorCode"
+              },
+              "details": {
+                "$ref": "#/components/schemas/ScratchSettingsRefusal"
+              },
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": ["error", "code", "details"],
+            "type": "object"
+          },
+          "ScratchSettingsErrorCode": {
+            "enum": ["scratch_settings_invalid"],
+            "type": "string"
+          },
+          "ScratchSettingsRefusal": {
+            "description": "Every setting that must change before the request can be accepted.",
+            "properties": {
+              "all_hosts_allowed": {
+                "description": "Whether both the Deployment switch and the Tenant host policy allow all hosts.",
+                "type": "boolean"
+              },
+              "violations": {
+                "items": {
+                  "$ref": "#/components/schemas/ScratchSettingsViolation"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["all_hosts_allowed", "violations"],
+            "type": "object"
+          },
+          "ScratchSettingsViolation": {
+            "oneOf": [
+              {
+                "properties": {
+                  "hosts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "kind": {
+                    "enum": ["outside_tenant_hosts"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "hosts"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "hosts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "kind": {
+                    "enum": ["invalid_hosts"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "hosts"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "deployment_all_hosts_allowed": {
+                    "type": "boolean"
+                  },
+                  "kind": {
+                    "enum": ["all_hosts_not_allowed"],
+                    "type": "string"
+                  },
+                  "tenant_policy_allows_all_hosts": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "deployment_all_hosts_allowed",
+                  "tenant_policy_allows_all_hosts"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "deployment_admin_can_raise": {
+                    "type": "boolean"
+                  },
+                  "field": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["numeric_limit"],
+                    "type": "string"
+                  },
+                  "max": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "min": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "value": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "field",
+                  "value",
+                  "min",
+                  "max",
+                  "deployment_admin_can_raise"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["docker_not_allowed"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["invalid_execution_image"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ScratchSettingsError"
+        }
       }
     },
     "source": "server/src/apps/workspaces/views/scratch.rs",
@@ -54166,6 +54736,165 @@
         },
         "schema": {
           "$ref": "#/components/schemas/SentResponse"
+        }
+      },
+      "400": {
+        "definitions": {
+          "ScratchSettingsError": {
+            "properties": {
+              "code": {
+                "$ref": "#/components/schemas/ScratchSettingsErrorCode"
+              },
+              "details": {
+                "$ref": "#/components/schemas/ScratchSettingsRefusal"
+              },
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": ["error", "code", "details"],
+            "type": "object"
+          },
+          "ScratchSettingsErrorCode": {
+            "enum": ["scratch_settings_invalid"],
+            "type": "string"
+          },
+          "ScratchSettingsRefusal": {
+            "description": "Every setting that must change before the request can be accepted.",
+            "properties": {
+              "all_hosts_allowed": {
+                "description": "Whether both the Deployment switch and the Tenant host policy allow all hosts.",
+                "type": "boolean"
+              },
+              "violations": {
+                "items": {
+                  "$ref": "#/components/schemas/ScratchSettingsViolation"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["all_hosts_allowed", "violations"],
+            "type": "object"
+          },
+          "ScratchSettingsViolation": {
+            "oneOf": [
+              {
+                "properties": {
+                  "hosts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "kind": {
+                    "enum": ["outside_tenant_hosts"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "hosts"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "hosts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "kind": {
+                    "enum": ["invalid_hosts"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "hosts"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "deployment_all_hosts_allowed": {
+                    "type": "boolean"
+                  },
+                  "kind": {
+                    "enum": ["all_hosts_not_allowed"],
+                    "type": "string"
+                  },
+                  "tenant_policy_allows_all_hosts": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "deployment_all_hosts_allowed",
+                  "tenant_policy_allows_all_hosts"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "deployment_admin_can_raise": {
+                    "type": "boolean"
+                  },
+                  "field": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["numeric_limit"],
+                    "type": "string"
+                  },
+                  "max": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "min": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "value": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "field",
+                  "value",
+                  "min",
+                  "max",
+                  "deployment_admin_can_raise"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["docker_not_allowed"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["invalid_execution_image"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ScratchSettingsError"
         }
       }
     },
@@ -58405,6 +59134,16 @@
               "successor": {
                 "type": ["string", "null"]
               },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "template": {
                 "anyOf": [
                   {
@@ -58471,6 +59210,7 @@
               "mission",
               "procedure",
               "agent",
+              "task_model",
               "trigger",
               "approval_mode",
               "max_lateness_seconds",
@@ -58562,6 +59302,21 @@
               }
             },
             "required": ["language", "source"],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
             "type": "object"
           },
           "Trigger": {
@@ -58821,6 +59576,16 @@
               "successor": {
                 "type": ["string", "null"]
               },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "template": {
                 "anyOf": [
                   {
@@ -58887,6 +59652,7 @@
               "mission",
               "procedure",
               "agent",
+              "task_model",
               "trigger",
               "approval_mode",
               "max_lateness_seconds",
@@ -58978,6 +59744,21 @@
               }
             },
             "required": ["language", "source"],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
             "type": "object"
           },
           "Trigger": {
@@ -59234,6 +60015,16 @@
               "successor": {
                 "type": ["string", "null"]
               },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "template": {
                 "anyOf": [
                   {
@@ -59300,6 +60091,7 @@
               "mission",
               "procedure",
               "agent",
+              "task_model",
               "trigger",
               "approval_mode",
               "max_lateness_seconds",
@@ -59391,6 +60183,21 @@
               }
             },
             "required": ["language", "source"],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
             "type": "object"
           },
           "Trigger": {
@@ -59819,6 +60626,16 @@
               "successor": {
                 "type": ["string", "null"]
               },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "template": {
                 "anyOf": [
                   {
@@ -59885,6 +60702,7 @@
               "mission",
               "procedure",
               "agent",
+              "task_model",
               "trigger",
               "approval_mode",
               "max_lateness_seconds",
@@ -59981,6 +60799,21 @@
               }
             },
             "required": ["language", "source"],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
             "type": "object"
           },
           "Tick": {
@@ -60360,6 +61193,16 @@
               "successor": {
                 "type": ["string", "null"]
               },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "template": {
                 "anyOf": [
                   {
@@ -60426,6 +61269,7 @@
               "mission",
               "procedure",
               "agent",
+              "task_model",
               "trigger",
               "approval_mode",
               "max_lateness_seconds",
@@ -60517,6 +61361,21 @@
               }
             },
             "required": ["language", "source"],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
             "type": "object"
           },
           "Trigger": {
@@ -60773,6 +61632,16 @@
               "successor": {
                 "type": ["string", "null"]
               },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "template": {
                 "anyOf": [
                   {
@@ -60839,6 +61708,7 @@
               "mission",
               "procedure",
               "agent",
+              "task_model",
               "trigger",
               "approval_mode",
               "max_lateness_seconds",
@@ -60930,6 +61800,21 @@
               }
             },
             "required": ["language", "source"],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
             "type": "object"
           },
           "Trigger": {
@@ -61186,6 +62071,16 @@
               "successor": {
                 "type": ["string", "null"]
               },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "template": {
                 "anyOf": [
                   {
@@ -61252,6 +62147,7 @@
               "mission",
               "procedure",
               "agent",
+              "task_model",
               "trigger",
               "approval_mode",
               "max_lateness_seconds",
@@ -61343,6 +62239,21 @@
               }
             },
             "required": ["language", "source"],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
             "type": "object"
           },
           "Trigger": {
@@ -61599,6 +62510,16 @@
               "successor": {
                 "type": ["string", "null"]
               },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "template": {
                 "anyOf": [
                   {
@@ -61665,6 +62586,7 @@
               "mission",
               "procedure",
               "agent",
+              "task_model",
               "trigger",
               "approval_mode",
               "max_lateness_seconds",
@@ -61756,6 +62678,21 @@
               }
             },
             "required": ["language", "source"],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
             "type": "object"
           },
           "Trigger": {
@@ -64113,6 +65050,16 @@
               "successor": {
                 "type": ["string", "null"]
               },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "template": {
                 "anyOf": [
                   {
@@ -64179,6 +65126,7 @@
               "mission",
               "procedure",
               "agent",
+              "task_model",
               "trigger",
               "approval_mode",
               "max_lateness_seconds",
@@ -64270,6 +65218,21 @@
               }
             },
             "required": ["language", "source"],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
             "type": "object"
           },
           "Trigger": {
@@ -64633,6 +65596,16 @@
               "successor": {
                 "type": ["string", "null"]
               },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "template": {
                 "anyOf": [
                   {
@@ -64699,6 +65672,7 @@
               "mission",
               "procedure",
               "agent",
+              "task_model",
               "trigger",
               "approval_mode",
               "max_lateness_seconds",
@@ -64790,6 +65764,21 @@
               }
             },
             "required": ["language", "source"],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
             "type": "object"
           },
           "Trigger": {
@@ -65088,6 +66077,16 @@
               "successor": {
                 "type": ["string", "null"]
               },
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "template": {
                 "anyOf": [
                   {
@@ -65154,6 +66153,7 @@
               "mission",
               "procedure",
               "agent",
+              "task_model",
               "trigger",
               "approval_mode",
               "max_lateness_seconds",
@@ -65247,6 +66247,21 @@
             "required": ["language", "source"],
             "type": "object"
           },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
+            "type": "object"
+          },
           "Trigger": {
             "description": "When a Duty fires.",
             "oneOf": [
@@ -65310,5 +66325,548 @@
     },
     "source": "server/src/apps/workspaces/views/duties.rs",
     "uuid_parameters": ["id"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "setting-request-answer",
+    "path": "/api/setting-requests/{id}/answer",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "HumanRequest": {
+            "properties": {
+              "answer_by": {
+                "description": "When the Run waiting for this question continues without an answer, if\nits person set an Answer Deadline. State and Human Request listings fill\nit from the Run's waiting state.",
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "answered_by": {
+                "type": ["string", "null"]
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "prompt": {
+                "type": "string"
+              },
+              "response": {},
+              "run_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "answered_by",
+              "id",
+              "thread_id",
+              "run_id",
+              "kind",
+              "prompt",
+              "response",
+              "created_at"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/HumanRequest"
+        }
+      }
+    },
+    "source": "server/src/apps/execution/views/management.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "remote-task-models",
+    "path": "/api/tasks/{id}/remote-grants/models",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "Pricing": {
+            "properties": {
+              "completion": {
+                "type": "string"
+              },
+              "prompt": {
+                "type": "string"
+              }
+            },
+            "required": ["prompt", "completion"],
+            "type": "object"
+          },
+          "TaskModelOption": {
+            "description": "A registered model the receiving Node permits this requester and agent to use.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "openrouter_model_id": {
+                "type": "string"
+              },
+              "pricing": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Pricing"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": ["model", "name", "openrouter_model_id", "pricing"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/TaskModelOption"
+          },
+          "type": "array"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/remote_grants.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "peer-task-models",
+    "path": "/federation/v0.1/scoped/task-models",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "Pricing": {
+            "properties": {
+              "completion": {
+                "type": "string"
+              },
+              "prompt": {
+                "type": "string"
+              }
+            },
+            "required": ["prompt", "completion"],
+            "type": "object"
+          },
+          "TaskModelOption": {
+            "description": "A registered model the receiving Node permits this requester and agent to use.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "openrouter_model_id": {
+                "type": "string"
+              },
+              "pricing": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Pricing"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": ["model", "name", "openrouter_model_id", "pricing"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/TaskModelOption"
+          },
+          "type": "array"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/peer_mappings.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "tenant-data-protection-impact-preview",
+    "path": "/api/tenants/{tenant}/data-protection/impact",
+    "query_parameters": [
+      "forbid_keyless_endpoints",
+      "forbid_plan_connections",
+      "level"
+    ],
+    "responses": {
+      "200": {
+        "definitions": {
+          "DataProtection": {
+            "additionalProperties": false,
+            "description": "The Tenant policy.",
+            "properties": {
+              "forbid_keyless_endpoints": {
+                "default": false,
+                "description": "No Run carrying this Tenant's content calls a Tenant Keyless endpoint.",
+                "type": "boolean"
+              },
+              "forbid_plan_connections": {
+                "default": false,
+                "description": "No Run carrying this Tenant's content uses a Plan Connection.",
+                "type": "boolean"
+              },
+              "level": {
+                "$ref": "#/components/schemas/Level"
+              }
+            },
+            "required": [
+              "level",
+              "forbid_plan_connections",
+              "forbid_keyless_endpoints"
+            ],
+            "type": "object"
+          },
+          "DataProtectionAffected": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "version": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["id", "version", "reason"],
+            "type": "object"
+          },
+          "DataProtectionImpact": {
+            "properties": {
+              "agents": {
+                "items": {
+                  "$ref": "#/components/schemas/DataProtectionAffected"
+                },
+                "type": "array"
+              },
+              "catalog_approvals": {
+                "items": {
+                  "$ref": "#/components/schemas/DataProtectionAffected"
+                },
+                "type": "array"
+              },
+              "destinations": {
+                "items": {
+                  "$ref": "#/components/schemas/DataProtectionAffected"
+                },
+                "type": "array"
+              },
+              "effective": {
+                "$ref": "#/components/schemas/DataProtection"
+              }
+            },
+            "required": [
+              "effective",
+              "agents",
+              "catalog_approvals",
+              "destinations"
+            ],
+            "type": "object"
+          },
+          "Level": {
+            "description": "The Data Protection Level. It governs only what Aidash asks of OpenRouter.",
+            "oneOf": [
+              {
+                "description": "Asks OpenRouter for nothing.",
+                "enum": ["no_restriction"],
+                "type": "string"
+              },
+              {
+                "description": "Only endpoints that never train on the content.",
+                "enum": ["no_training"],
+                "type": "string"
+              },
+              {
+                "description": "Only endpoints that keep content at most to prevent abuse.",
+                "enum": ["safety_retention"],
+                "type": "string"
+              },
+              {
+                "description": "Only endpoints that do not keep content; Safety Retention never meets it.",
+                "enum": ["zero_data_retention"],
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/DataProtectionImpact"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/data_protection.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "DELETE",
+    "name": "site-signin-administer",
+    "path": "/api/tenants/{tenant}/site-signins",
+    "query_parameters": ["subject"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "SiteSigninDeletion": {
+            "properties": {
+              "deleted": {
+                "description": "Sites whose sign-in was deleted.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["deleted"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/SiteSigninDeletion"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/site_signins.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "DELETE",
+    "name": "site-signin-delete-mine",
+    "path": "/api/tenants/{tenant}/site-signins/mine/{domain}",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "SiteSigninDeletion": {
+            "properties": {
+              "deleted": {
+                "description": "Sites whose sign-in was deleted.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["deleted"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/SiteSigninDeletion"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/site_signins.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "site-signin-mine",
+    "path": "/api/tenants/{tenant}/site-signins/mine",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "SiteSignin": {
+            "description": "What a person sees of a Saved Site Sign-in: never a value.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "saved_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": ["domain", "saved_at"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/SiteSignin"
+          },
+          "type": "array"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/site_signins.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "DELETE",
+    "name": "mcp-clients-revoke",
+    "path": "/api/mcp-clients/{id}",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-authorization-server-metadata",
+    "path": "/.well-known/oauth-authorization-server",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-protected-resource-metadata-root",
+    "path": "/.well-known/oauth-protected-resource",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-protected-resource-metadata",
+    "path": "/.well-known/oauth-protected-resource/mcp",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-clients-list",
+    "path": "/api/mcp-clients",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-entrance-stream",
+    "path": "/mcp",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-authorize",
+    "path": "/oauth/authorize",
+    "query_parameters": [
+      "client_id",
+      "code_challenge",
+      "code_challenge_method",
+      "redirect_uri",
+      "resource",
+      "response_type",
+      "scope",
+      "state"
+    ],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "mcp-consent-page",
+    "path": "/oauth/consent",
+    "query_parameters": ["request"],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "mcp-entrance",
+    "path": "/mcp",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "mcp-consent",
+    "path": "/oauth/consent",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "mcp-revoke",
+    "path": "/oauth/revoke",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "mcp-token",
+    "path": "/oauth/token",
+    "query_parameters": [],
+    "source": "server/src/apps/identity/views/mcp_oauth.rs",
+    "uuid_parameters": []
   }
 ]

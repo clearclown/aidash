@@ -103,6 +103,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/identity/sql/forward/0110_reply_thread_modes.sql",
 			"migrations/identity/sql/forward/0111_thread_member_policy.sql",
 			"migrations/identity/sql/forward/0114_policy_revision_backfill.sql",
+			"migrations/identity/sql/forward/0119_model_approval_scope.sql",
 			"migrations/knowledge/sql/backward/0061_keyless_openai_compatible.sql",
 			"migrations/knowledge/sql/forward/0061_keyless_openai_compatible.sql",
 			"migrations/registry/sql/backward/0083_keyless_openai_compatible.sql",

@@ -10,6 +10,7 @@ pub(crate) mod memory_decay;
 pub(crate) mod memory_graph;
 #[cfg(test)]
 use crate::apps::execution::test_database::DatabaseFixture;
+pub(crate) mod deletion_marks;
 /// One copy of the native-memory fixture for every repository test module.
 #[cfg(test)]
 #[allow(dead_code)] // Shared fixture includes helpers used only by the integration binary.

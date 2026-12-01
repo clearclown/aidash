@@ -28,6 +28,7 @@ fn snapshot() -> ThreadSnapshot {
 			created_by: "saved".into(),
 			dependencies: vec![],
 			parent_id: None,
+			task_model: None,
 			started_by_duty: None,
 			revision: 1,
 			created_at: Utc::now(),

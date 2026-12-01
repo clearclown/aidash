@@ -89,6 +89,15 @@ reports `SESSION_RESET`; a subsequent call starts with a fresh kernel. The
 kernel also ends when the Run ends or its idle session expires. Each completed
 Journal read records its range for the offload loop guard.
 
+If the Runner does not settle a cell within the server's wait limit,
+`journal_query` returns `JOURNAL_OPERATION_PENDING` and the Run continues.
+If the Runner reports a cell as failed, cancelled or uncertain without output
+and does not confirm that its kernel stopped, `journal_query` returns
+`JOURNAL_TERMINATION_UNCONFIRMED` and the Run continues.
+While the kernel is stopping, new Journal Query calls return
+`JOURNAL_TERMINATION_UNCONFIRMED`. Once the stop is confirmed, the next call
+reports `SESSION_RESET` and a subsequent call can run in a fresh kernel.
+
 Before returning a cell's output, the server checks access to the exported
 Journal again. If access was withdrawn or the Journal generation changed, the server
 records the discard and invalidates the kernel before acknowledging the
