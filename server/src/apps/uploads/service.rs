@@ -321,14 +321,18 @@ type Waiting = tokio::sync::watch::Receiver<Option<Outcome>>;
 
 /// The assembly task running on this replica for each upload. A second
 /// request for the same upload waits on that task instead of starting one.
-static TASKS: std::sync::Mutex<std::collections::BTreeMap<Uuid, Waiting>> =
+static TASKS: std::sync::Mutex<std::collections::BTreeMap<Uuid, (String, Waiting)>> =
 	std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// The most assembly tasks one replica keeps, running or waiting their turn.
 /// A request past it is answered `UPLOAD_ASSEMBLING` and asks again, rather
 /// than adding a task; [`ASSEMBLIES`] bounds how many copy at once.
 const TASK_LIMIT: usize = 64;
+/// The most of those tasks one Tenant holds. A Tenant's assemblies run one at
+/// a time, so more would only wait; without this cap one Tenant's waiting
+/// tasks could fill [`TASK_LIMIT`] and refuse every other Tenant.
+const TENANT_TASK_LIMIT: usize = 4;
 
-fn tasks() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<Uuid, Waiting>> {
+fn tasks() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<Uuid, (String, Waiting)>> {
 	TASKS
 		.lock()
 		.unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -351,14 +355,18 @@ pub(crate) fn running(id: Uuid) -> bool {
 /// The assembly task of `id`: the one already running here, or a new one.
 fn start(store: &Store, tenant: &str, id: Uuid) -> Result<Waiting> {
 	let mut running = tasks();
-	if let Some(waiting) = running.get(&id) {
+	if let Some((_, waiting)) = running.get(&id) {
 		return Ok(waiting.clone());
 	}
-	if running.len() >= TASK_LIMIT {
+	let held = running
+		.values()
+		.filter(|(owner, _)| owner == tenant)
+		.count();
+	if held >= TENANT_TASK_LIMIT || running.len() >= TASK_LIMIT {
 		return Err(assembling());
 	}
 	let (done, waiting) = tokio::sync::watch::channel(None);
-	running.insert(id, waiting.clone());
+	running.insert(id, (tenant.to_owned(), waiting.clone()));
 	drop(running);
 	let store = store.clone();
 	let tenant = tenant.to_owned();
