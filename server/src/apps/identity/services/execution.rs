@@ -3702,25 +3702,33 @@ pub async fn decline_call(
 }
 
 pub async fn details(f: &Federation, identity: &SubjectIdentity, id: Uuid) -> Result<RunDetails> {
-	details_page(f, identity, id, 0).await
+	details_page(f, identity, id, Default::default()).await
 }
 pub async fn details_page(
 	f: &Federation,
 	identity: &SubjectIdentity,
 	id: Uuid,
-	offset: u64,
+	page: aidash_application::ports::authorization::run_details::InspectionPage,
 ) -> Result<RunDetails> {
 	let details = aidash_application::authorization::run_details::inspect(
 		&crate::bootstrap::run_details_repository(f, identity),
 		id,
-		offset,
+		page,
 	)
 	.await?;
 	Ok(RunDetails {
 		provider_tool_activity: details.provider_tool_activity,
 		egress_requests: details.egress_requests,
 		egress_waits: details.egress_waits,
-		stints: details.stints,
+		stints: details.stints.items,
+		next_stints_after: details
+			.stints
+			.next_stints_after
+			.map(crate::apps::execution::serializers::runs::format_cursor),
+		next_model_calls_after: details
+			.stints
+			.next_model_calls_after
+			.map(crate::apps::execution::serializers::runs::format_cursor),
 		run: details.run,
 		declinable_call: details.declinable_call,
 		invocations: details.invocations.into_iter().map(Into::into).collect(),

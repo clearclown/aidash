@@ -1,5 +1,11 @@
 # Aidash native migration history
 
+`knowledge/0062_thread_index_fallback` (after `knowledge/0061_keyless_openai_compatible`)
+adds `thread_index_fallback` to `memory_model_attempts` (#1132). The first
+required model attempt at each ordinal records whether optional Thread index
+search fell back to keywords, including after a successful embedding.
+Existing attempts default to `false` and keep their previous replay behavior.
+
 `knowledge/0060_engine_job_error_detail` (after `knowledge/0059_threads_state`)
 adds two columns to `memory_engine_jobs` (#1163): the nullable `text`
 `last_error_detail`, the error text that ended the last attempt (at most 512
@@ -95,8 +101,8 @@ instances before applying it so their reservations settle under the old schema.
 Reversal recreates the empty receipt table and restores its database-only
 constraints, index, and forced Tenant policy. Reinhardt cannot express the
 row-level policy, so the migration uses SQL assets.
-Execution migrations 0169 and 0170 admit Setting Requests and track their enum state.
-`execution/0171_artifact_file_retention` lets a file-reference Artifact hold its
+Execution migrations 0170 and 0171 admit Setting Requests and track their enum state.
+`execution/0172_artifact_file_retention` lets a file-reference Artifact hold its
 exact File version. Its deletion trigger uses a SQL asset because Reinhardt
 cannot express triggers. Rollback requires releasing all Artifact holds first.
 
@@ -1176,6 +1182,12 @@ logical ORM state; PostgreSQL retains the composite partial index for pending,
 published activations. The ORM does not declare this physical lookup index, so
 `makemigrations --check --dry-run` must not propose dropping it.
 
+`execution/0169_auxiliary_dispatch_deployment` records the dispatching
+Deployment on new auxiliary Usage Records. Recovery scopes attributed rows
+to that Deployment. Earlier Usage Records have no attribution and remain
+eligible for deadline-based recovery under their original single-Deployment
+database ownership. Recover those rows before sharing a database across
+Deployments.
 `registry/0084_setting_request_descriptor` admits the Tenant Configurator's `core.human@1` Setting Request descriptor under the Human Request descriptor rules. Its reversible SQL updates the PostgreSQL validation function, whose body has no typed Reinhardt operation.
 
 `registry/0085_configurator_tools` admits the `core.configurator@1` provider for the Tenant Configurator. Its PostgreSQL descriptor validation function requires raw DDL. Rollback refuses while a definition uses the provider.
