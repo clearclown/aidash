@@ -123,8 +123,8 @@ pub async fn prepare(
 	// Measure what a Run of this version would send: the documents, or their
 	// table of contents when they are too large to send whole (#624). An Agent
 	// without a model has no window to measure until a Task Model is chosen.
-	let visible = draft_documents(&draft.documents, &snapshot)?;
 	if !entry.config["model"].is_null() {
+		let visible = draft_documents(&draft.documents, &snapshot)?;
 		validation.bound_prompt_headroom(&snapshot, &json!({"reference_documents":visible}))?;
 	}
 	entry.binding_normalization = snapshot
@@ -281,16 +281,10 @@ pub async fn load(scope: &mut dyn PrivateKnowledgeRead, entry: &Entry) -> Result
 pub fn reference_budget(
 	snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
 ) -> Result<delivery::Budget> {
-	let config = AgentConfig::from_snapshot(snapshot)?;
+	// The Run's Task Model when one was selected, else the Agent's own model.
 	let model = snapshot
-		.definitions
-		.iter()
-		.find(|definition| {
-			definition.identity.registry_deployment == snapshot.agent.registry_deployment
-				&& definition.identity.local() == config.model
-		})
-		.ok_or_else(|| Error::NotFound(config.model.id.clone()))?;
-	let model = aidash_domain::model::ModelConfig::from_stored(model.definition.config.clone())?;
+		.model()
+		.ok_or_else(|| Error::NotFound("the Agent version has no model".into()))?;
 	Ok(budget_for_model(&model))
 }
 

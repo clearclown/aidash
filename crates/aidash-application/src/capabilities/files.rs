@@ -561,23 +561,13 @@ async fn dispatch(
 		_ => return Err(Error::Forbidden),
 	})
 }
-/// The model the Run's Agent version uses.
-async fn run_model(scope: &mut dyn FileScopePort, run: &RunMetadata) -> Result<ModelConfig> {
-	let agent = scope
-		.effective(&EntityRef {
-			id: run.agent_id.clone(),
-			version: run.agent_version.clone(),
-		})
-		.await?;
-	let agent: AgentConfig = serde_json::from_value(agent.config)?;
-	let entry = scope.entry(&agent.model, "registry.read").await?;
-	let effective = scope
-		.effective(&EntityRef {
-			id: entry.id,
-			version: entry.version,
-		})
-		.await?;
-	Ok(ModelConfig::from_stored(effective.config)?)
+/// The model the Run uses: its Task Model when one was selected, else its
+/// Agent version's model, as the admitted Binding snapshot pinned them.
+async fn run_model(scope: &mut dyn FileScopePort, _run: &RunMetadata) -> Result<ModelConfig> {
+	scope
+		.binding_snapshot()?
+		.model()
+		.ok_or_else(|| Error::NotFound("the Run has no model".into()))
 }
 /// Draw one page of a Reference PDF and select it for the next inference
 /// (#1168 decision 8). Pages a PDF's text layer lacks, such as scans and
