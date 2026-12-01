@@ -10,7 +10,7 @@ import {
   type FilePreviewVersion,
 } from "./file-preview";
 import { resolveRelativeFilePath } from "./file-preview/relative-path";
-import { apiFetch, authenticatedFetch } from "./transport";
+import { ApiError, apiFetch, authenticatedFetch } from "./transport";
 import { desktopAvailable } from "./desktop";
 import { Field, Modal, Panel, useI18n } from "./ui";
 
@@ -114,6 +114,29 @@ export function NodeDrive({ node }: { node: string }) {
       ),
     );
   }
+  /** The base a write to `path` names: the head version when the path holds
+   * a file at head, "new" when the server confirms it does not. The listing
+   * shows one page of one folder, so it cannot tell. */
+  async function baseFor(path: string, head: number): Promise<number | "new"> {
+    try {
+      const response = await authenticatedFetch(fileUrl(node, path, head), {
+        headers: { Range: "bytes=0-0" },
+      });
+      await response.body?.cancel();
+      return head;
+    } catch (reason) {
+      if (reason instanceof ApiError && reason.status === 404) return "new";
+      // An empty file has no first byte to return.
+      if (reason instanceof ApiError && reason.status === 416) return head;
+      throw reason;
+    }
+  }
+  async function restore(id: string, path: string) {
+    if (!data) return;
+    const base = await baseFor(path, data.drive.head);
+    if (base !== "new" && !window.confirm(t("driveRestoreReplace"))) return;
+    await mutate({ action: "restore", id, base_version: base });
+  }
   async function upload(file: File, destination: string, index: boolean) {
     if (!data) return;
     const path = destination.replace(/^\/+/, "");
@@ -124,9 +147,7 @@ export function NodeDrive({ node }: { node: string }) {
       saved === null
         ? {
             idempotency_key: crypto.randomUUID(),
-            base_version: data.files.some((file) => file.path === path)
-              ? data.drive.head
-              : "new",
+            base_version: await baseFor(path, data.drive.head),
           }
         : JSON.parse(saved);
     sessionStorage.setItem(key, JSON.stringify(upload));
@@ -190,14 +211,17 @@ export function NodeDrive({ node }: { node: string }) {
     setFolder(next);
     setAfter(undefined);
   }
-  const rows = new Map<string, DriveFile | null>();
+  // A file and a folder may share a name, so each kind has its own key.
+  const rows = new Map<string, { name: string; file: DriveFile | null }>();
   for (const file of data?.files ?? []) {
     const relative = folder ? file.path.slice(folder.length + 1) : file.path;
     const separator = relative.indexOf("/");
-    rows.set(
-      separator === -1 ? relative : relative.slice(0, separator),
-      separator === -1 ? file : null,
-    );
+    const name = separator === -1 ? relative : relative.slice(0, separator);
+    const isFile = separator === -1;
+    rows.set(`${isFile ? "file" : "folder"}:${name}`, {
+      name,
+      file: isFile ? file : null,
+    });
   }
   return (
     <Panel title={t("driveTitle")}>
@@ -265,11 +289,8 @@ export function NodeDrive({ node }: { node: string }) {
           </Hint>
           {pending && <output>{pending}</output>}
           <RowList>
-            {[...rows].map(([name, file]) => (
-              <div
-                key={name}
-                className="flex flex-wrap items-center gap-2 py-2"
-              >
+            {[...rows].map(([key, { name, file }]) => (
+              <div key={key} className="flex flex-wrap items-center gap-2 py-2">
                 {file ? (
                   <>
                     <span className="min-w-0 flex-1 break-all">{name}</span>
@@ -352,13 +373,7 @@ export function NodeDrive({ node }: { node: string }) {
                         size="sm"
                         disabled={!!pending}
                         onClick={() =>
-                          void act(() =>
-                            mutate({
-                              action: "restore",
-                              id: entry.id,
-                              base_version: "new",
-                            }),
-                          )
+                          void act(() => restore(entry.id, entry.path))
                         }
                       >
                         {t("driveRestore")}

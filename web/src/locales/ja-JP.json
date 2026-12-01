@@ -1256,6 +1256,7 @@
   "driveTrash": "ゴミ箱",
   "driveMore": "次のファイル",
   "driveRestore": "復元",
+  "driveRestoreReplace": "このパスには現在ファイルがあります。上書きして復元しますか?",
   "driveIndexEstimate": "インデックス作成の概算費用。対象バージョン",
   "driveIndexConfirm": "インデックス作成を承認する",
   "driveFile": "ファイル",

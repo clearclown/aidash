@@ -1256,6 +1256,7 @@
   "driveTrash": "Trash",
   "driveMore": "Next files",
   "driveRestore": "Restore",
+  "driveRestoreReplace": "A file now exists at this path. Restore over it?",
   "driveIndexEstimate": "Estimated indexing cost for version",
   "driveIndexConfirm": "Confirm indexing",
   "driveFile": "File",
