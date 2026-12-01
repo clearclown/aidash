@@ -138,10 +138,18 @@ pending. The quota refusal does not create an additional scoped deferral.
 | #151/#152 deploy identity, IAM and alerts        | Pending                               | All ten broker deny permissions and tag lifecycle, authorized controls, correlated test-sink receipts and sandbox teardown                                  |
 | #157 Self-hosted Store                           | Local database regressions passed     | Ciphertext, Master Key recovery and interrupted Plan grant cleanup passed in the consolidated Provider Credential/Plan Connection suites; no GCP dependency |
 | #158 OpenRouter                                  | Pending                               | Owner-authorized OAuth, ordinary model/embedding/compaction calls and supported zero-data-retention paths                                                   |
-| #159 Self-hosted ChatGPT plan                    | Pending                               | Owner-authorized cross-host code exchange, real model/tool stream, lifecycle and no-fallback behavior                                                       |
+| #159 Self-hosted ChatGPT plan                    | Partial live evidence                 | Owner-authorized cross-host code exchange, full model/tool flow, lifecycle and no-fallback behavior remain pending                                          |
 | #249 Native projection                           | Implemented; local regressions passed | ADR 0083 records the selected no-reasoning-retention design; real plan acceptance remains with #159                                                         |
 | #248 hosted Plan Connections / #152 assumption 9 | Explicitly deferred                   | Re-enter after OpenAI approves the hosted app and its contract is known; Cloud/Dedicated endpoints and enablement remain disabled                           |
 | Protected-ref WIF negatives                      | Pending after normal merge            | Exact merge SHA and workflow run URLs; do not weaken ref or Environment controls for a feature-branch rehearsal                                             |
+
+On November 28, 2026, the self-hosted #1179 rig streamed real ChatGPT plan
+Responses with no `Content-Type` header after applying the adapter fix. The rig
+also confirmed that a nested `subscription_sharing_usage_limit_exceeded` event
+was classified as a plan usage limit and the affected Runs waited for the
+allowance to reset. Future live acceptance should verify both stream shapes and
+check that Run details show the plan usage limit beside the **Manage usage**
+link. See the [#1179 rig report](https://github.com/kent8192/aidash/issues/1179).
 
 Only #248's approval-dependent scope is deferred. Other pending entries remain
 required. Keep #135 and children without acceptance evidence open. Protected-ref

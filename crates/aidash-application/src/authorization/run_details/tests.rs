@@ -229,7 +229,16 @@ async fn authorized_inspection_preserves_the_native_page_and_projection(
 	repository: Repository,
 	#[case] offset: u64,
 ) {
-	let details = inspect(&repository, id(1), offset).await.unwrap();
+	let details = inspect(
+		&repository,
+		id(1),
+		InspectionPage {
+			offset,
+			..Default::default()
+		},
+	)
+	.await
+	.unwrap();
 	assert_eq!(details.run.id, id(1));
 	assert_eq!(details.run.revision, 8);
 	assert_eq!(details.memory, None);
@@ -270,7 +279,9 @@ async fn a_foreign_run_uses_its_run_visibility_instead_of_local_thread_authority
 		.unwrap()
 		.metadata
 		.home_node = "aidash://home".into();
-	let details = inspect(&repository, id(1), 0).await.unwrap();
+	let details = inspect(&repository, id(1), InspectionPage::default())
+		.await
+		.unwrap();
 	assert_eq!(details.run.home_node, "aidash://home");
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.calls, expected(false));
@@ -293,7 +304,7 @@ async fn missing_or_invisible_runs_never_read_invocations_memory_or_routes(
 		}
 	}
 	assert!(matches!(
-		inspect(&repository, id(1), 0).await,
+		inspect(&repository, id(1), InspectionPage::default()).await,
 		Err(Error::Forbidden)
 	));
 	let state = repository.0.lock().unwrap();
@@ -312,7 +323,7 @@ async fn inspecting_a_run_hidden_by_its_reads_says_why_but_a_plain_check_does_no
 		state.block = Some(RunReadsBlock::DefinitionNotApproved { definition: None });
 	}
 	assert!(matches!(
-		inspect(&repository, id(1), 0).await,
+		inspect(&repository, id(1), InspectionPage::default()).await,
 		Err(Error::RunHidden(RunReadsBlock::DefinitionNotApproved {
 			definition: None
 		}))
@@ -329,7 +340,7 @@ async fn inspecting_a_run_hidden_by_its_reads_says_why_but_a_plain_check_does_no
 async fn revoked_thread_read_stops_before_run_disclosure(repository: Repository) {
 	repository.0.lock().unwrap().deny = true;
 	assert!(matches!(
-		inspect(&repository, id(1), 0).await,
+		inspect(&repository, id(1), InspectionPage::default()).await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(
@@ -341,7 +352,7 @@ async fn revoked_thread_read_stops_before_run_disclosure(repository: Repository)
 #[tokio::test]
 async fn absent_participant_binding_is_explicitly_disabled(repository: Repository) {
 	assert!(
-		inspect(&repository, id(1), 0)
+		inspect(&repository, id(1), InspectionPage::default())
 			.await
 			.unwrap()
 			.memory
@@ -354,7 +365,9 @@ async fn corrupt_context_remains_a_diagnostic_after_current_disclosure_authoriza
 	repository: Repository,
 ) {
 	repository.0.lock().unwrap().raw.as_mut().unwrap().context = Value::Null;
-	let details = inspect(&repository, id(1), 0).await.unwrap();
+	let details = inspect(&repository, id(1), InspectionPage::default())
+		.await
+		.unwrap();
 	assert!(details.run.context.is_none());
 	assert_eq!(
 		details.run.state_error.as_deref(),
@@ -378,7 +391,11 @@ async fn any_projection_fault_rolls_back_without_reading_later_data(
 	#[case] boundary: &'static str,
 ) {
 	repository.0.lock().unwrap().fail = Some(boundary);
-	let Error::Port(error) = inspect(&repository, id(1), 0).await.err().unwrap() else {
+	let Error::Port(error) = inspect(&repository, id(1), InspectionPage::default())
+		.await
+		.err()
+		.unwrap()
+	else {
 		panic!("expected projection fault")
 	};
 	assert_eq!(
@@ -401,7 +418,7 @@ async fn dropping_an_incomplete_projection_releases_its_disclosure_scope(reposit
 	assert!(
 		tokio::time::timeout(
 			std::time::Duration::from_millis(10),
-			inspect(&repository, id(1), 0)
+			inspect(&repository, id(1), InspectionPage::default())
 		)
 		.await
 		.is_err()
