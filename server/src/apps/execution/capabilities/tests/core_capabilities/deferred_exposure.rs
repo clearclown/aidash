@@ -45,6 +45,7 @@ pub(super) enum Reply {
 	Text(&'static str),
 }
 type Script = Box<dyn FnMut(&Value, &Value) -> Reply + Send>;
+type ConfigEdit<'a> = Box<dyn Fn(&mut Value) + 'a>;
 
 pub(super) struct Deferred {
 	pub(super) c: CoreFixture,
@@ -1629,7 +1630,7 @@ async fn agent_definitions_breaking_binding_or_completion_rules_are_refused(
 		.map(|bundle| json!({"registry_deployment":node,"id":bundle.id,"version":bundle.version}))
 		.unwrap();
 	let check = |name: &str, capability: &str, command: &str| json!({"name":name,"capability":capability,"command":command});
-	let cases: Vec<(&str, Box<dyn Fn(&mut Value)>, &str)> = vec![
+	let cases: Vec<(&str, ConfigEdit<'_>, &str)> = vec![
 		(
 			"exposure without the deferred policy",
 			Box::new(|config: &mut Value| {
