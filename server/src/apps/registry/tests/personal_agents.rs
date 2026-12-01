@@ -455,6 +455,69 @@ async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their
 	assert!(refused.1.to_string().contains("read-only"), "{refused:?}");
 }
 
+/// A registration that fails keeps no original: its uploads are taken in the
+/// registration's own transaction, and an upload nothing took expires
+/// (#1168). The upload stays free for the next registration.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_failed_registration_keeps_no_reference_document_original(
+	#[future] execution: ExecutionFixture,
+) {
+	// Arrange
+	let execution = Box::pin(execution).await;
+	let app = &execution.app;
+	let f = &app.runtime;
+	let subject = &execution.subject;
+	let skill = json!({"id":"notes","version":"1.0.0","kind":"skill","name":{"en":"Notes"},"description":{"en":"Notes"},"config":{"instructions":"Use the provided reference documents."}});
+	assert_eq!(
+		subject
+			.post("/api/registry", &skill, "json")
+			.await
+			.unwrap()
+			.status_code(),
+		200
+	);
+	let plan = "# Plan\nKEPT-ONLY-ONCE\n";
+	let plan_upload = upload(subject, "plan.md", plan.as_bytes()).await;
+	let entry = json!({"id":"","version":"1.0.0","kind":"agent","name":{"en":"Uploaded"},"description":{"en":"Uploaded documents"},"config":{"model":{"id":"model","version":"1.0.0"},"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"notes","version":"1.0.0"},"narrow":{}}],"remove_default":[]}});
+	let originals = || async {
+		sqlx::query_scalar::<_, i64>(
+			"SELECT count(*) FROM core_objects WHERE kind = 'reference_document'",
+		)
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap()
+	};
+	// Act: the second document names an upload that does not exist.
+	let failed = personal(
+		subject,
+		Uuid::new_v4(),
+		json!({"entry":entry,"documents":[
+			{"name":"plan.md","media_type":"text/plain","upload_id":plan_upload},
+			{"name":"gone.md","media_type":"text/plain","upload_id":Uuid::new_v4()}
+		]}),
+	)
+	.await;
+	// Assert
+	assert!((400..500).contains(&failed.0), "{failed:?}");
+	assert_eq!(originals().await, 0);
+	let extractions: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_knowledge_extractions")
+		.fetch_one(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(extractions, 0);
+	let registered = personal(
+		subject,
+		Uuid::new_v4(),
+		json!({"entry":entry,"documents":[
+			{"name":"plan.md","media_type":"text/plain","upload_id":plan_upload}
+		]}),
+	)
+	.await;
+	assert_eq!(registered.0, 200, "{registered:?}");
+	assert_eq!(originals().await, 1);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn reference_image_replay_uses_saved_binary_without_another_provider_call(
