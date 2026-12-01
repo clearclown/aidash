@@ -10,6 +10,9 @@ pub mod federation;
 pub mod inference;
 #[cfg(feature = "cloud-adapters")]
 pub mod keyless;
+
+#[cfg(feature = "cloud-adapters")]
+pub mod client_metadata;
 #[cfg(feature = "cloud-adapters")]
 pub mod kubernetes;
 #[cfg(feature = "cloud-adapters")]

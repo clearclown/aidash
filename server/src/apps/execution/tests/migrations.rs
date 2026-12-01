@@ -204,6 +204,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0113_budget_notice_delivery"),
 	("identity", "0114_policy_revision_backfill"),
 	("identity", "0115_suspension_resume_refusal"),
+	("identity", "0118_mcp_client_sign_in"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
 	("knowledge", "0060_engine_job_error_detail"),
@@ -292,6 +293,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0113_budget_notice_delivery"),
 	("identity", "0114_policy_revision_backfill"),
 	("identity", "0115_suspension_resume_refusal"),
+	("identity", "0118_mcp_client_sign_in"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
 	("knowledge", "0060_engine_job_error_detail"),
@@ -814,6 +816,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("identity", "0113_budget_notice_delivery"),
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
+			("identity", "0118_mcp_client_sign_in"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
@@ -1588,6 +1591,7 @@ async fn budget_notice_delivery_preserves_sent_windows_on_upgrade_and_rollback(
 			("identity", name),
 			backfill,
 			("identity", "0115_suspension_resume_refusal"),
+			("identity", "0118_mcp_client_sign_in"),
 		])
 		.await;
 	fixture.tenant_root("notice-upgrade").await;
@@ -2601,6 +2605,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("identity", "0113_budget_notice_delivery"),
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
+			("identity", "0118_mcp_client_sign_in"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
@@ -5287,6 +5292,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0113_budget_notice_delivery"),
 	("identity", "0114_policy_revision_backfill"),
 	("identity", "0115_suspension_resume_refusal"),
+	("identity", "0118_mcp_client_sign_in"),
 	("knowledge", "0058_threads"),
 	("knowledge", "0059_threads_state"),
 	("knowledge", "0060_engine_job_error_detail"),
@@ -5898,6 +5904,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("identity", "0113_budget_notice_delivery"),
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
+			("identity", "0118_mcp_client_sign_in"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
@@ -6018,6 +6025,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("identity", "0113_budget_notice_delivery"),
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
+			("identity", "0118_mcp_client_sign_in"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
@@ -6146,6 +6154,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("identity", "0113_budget_notice_delivery"),
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
+			("identity", "0118_mcp_client_sign_in"),
 			("knowledge", "0058_threads"),
 			("knowledge", "0059_threads_state"),
 			("knowledge", "0060_engine_job_error_detail"),
@@ -7070,6 +7079,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("identity", "0113_budget_notice_delivery"),
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
+			("identity", "0118_mcp_client_sign_in"),
 			("execution", "0150_task_executions"),
 			("execution", "0151_task_executions_state"),
 			("execution", "0152_stint_leases"),
@@ -7271,6 +7281,7 @@ async fn default_member_policy_upgrade_preserves_authorization_history(
 		.migrate_excluding(&[
 			("identity", "0114_policy_revision_backfill"),
 			("identity", "0115_suspension_resume_refusal"),
+			("identity", "0118_mcp_client_sign_in"),
 		])
 		.await;
 

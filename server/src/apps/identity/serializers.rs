@@ -39,6 +39,7 @@ pub mod remote_execution;
 pub mod remote_execution_commands;
 
 pub(crate) mod desktop;
+pub(crate) mod mcp_oauth;
 
 pub mod provider_credentials;
 pub mod tenant_secrets;
