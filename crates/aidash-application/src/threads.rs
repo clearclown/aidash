@@ -54,6 +54,7 @@ pub async fn conversation(
 	} else {
 		None
 	};
+	let agent = agent.as_ref();
 	let scratch_space_id = scope
 		.select_scratch_space(&thread, input.title, input.scratch_space_id)
 		.await?;
