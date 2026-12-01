@@ -466,7 +466,9 @@ pub(crate) async fn task_goal(
 	let mut access = Access::begin(&f.store, identity).await?;
 	let changed = change.is_some();
 	let result = async {
-		let task = goals::locked_task(&mut **access.tx, id).await?;
+		// A read takes no row lock: a reader the checks below refuse must not
+		// hold up the Task's writers.
+		let task = goals::task(&mut **access.tx, id, changed).await?;
 		let thread = access.thread(task.thread_id).await?;
 		access.context = thread.attributes.clone();
 		access.require(&thread, "thread.read").await?;

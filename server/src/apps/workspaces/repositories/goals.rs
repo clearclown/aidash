@@ -35,17 +35,23 @@ pub(crate) struct Change {
 }
 
 pub(crate) async fn locked_task(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<Task> {
-	crate::database::query_as(
-		&Query::select()
-			.expr(Expr::col(ColumnRef::Asterisk))
-			.from(Alias::new("tasks"))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(tx)
-	.await?
-	.ok_or(Error::Forbidden)
+	task(tx, id, true).await
+}
+
+/// The Task, locked for update only when the caller will change it.
+pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid, lock: bool) -> Result<Task> {
+	let mut query = Query::select();
+	query
+		.expr(Expr::col(ColumnRef::Asterisk))
+		.from(Alias::new("tasks"))
+		.and_where(Expr::col("id").eq(Expr::value(id)));
+	if lock {
+		query.lock(LockType::Update);
+	}
+	crate::database::query_as(&query.to_string(PostgresQueryBuilder))
+		.fetch_optional(tx)
+		.await?
+		.ok_or(Error::Forbidden)
 }
 
 pub(crate) async fn detail(tx: &mut dyn TransactionExecutor, task: &Task) -> Result<Detail> {
