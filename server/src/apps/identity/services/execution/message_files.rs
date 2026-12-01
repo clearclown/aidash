@@ -155,7 +155,6 @@ impl SendPhases for Local<'_> {
 	async fn admit(&mut self) -> Result<Option<Admitted>> {
 		let outer = self.worker.access.read().await;
 		let mut access = Access::under_lease(&outer).await?;
-		drop(outer);
 		let prepare: Result<Option<Admitted>> = async {
 			self.writable(&mut access).await?;
 			// Older successful posts predate the receipt. The invocation
@@ -183,6 +182,27 @@ impl SendPhases for Local<'_> {
 					"{} is an image: give it an Image Description in image_descriptions",
 					file.path
 				)));
+			}
+			// The files reach the object volume before phase 3 reserves them,
+			// so refuse now what the volume or the Tenant's storage cannot
+			// hold, as reserving an object would.
+			let total = files
+				.files
+				.iter()
+				.fold(0_u64, |total, (file, _)| total.saturating_add(file.size));
+			self.store
+				.capabilities
+				.check_object_volume(i64::try_from(total).unwrap_or(i64::MAX))?;
+			if self
+				.store
+				.capabilities
+				.free_bytes(&mut access)
+				.await?
+				.is_some_and(|free| free < total)
+			{
+				return Err(Error::Conflict(
+					"STORAGE_QUOTA: the message's files exceed the Tenant's storage".into(),
+				));
 			}
 			Ok(Some(Admitted {
 				tenant: access.identity.tenant.clone(),
@@ -215,7 +235,6 @@ impl SendPhases for Local<'_> {
 		}
 		let outer = self.worker.access.read().await;
 		let mut access = Access::under_lease(&outer).await?;
-		drop(outer);
 		let checked: Result<bool> = async {
 			self.writable(&mut access).await?;
 			self.posted(&mut access).await
