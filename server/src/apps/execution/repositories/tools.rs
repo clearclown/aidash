@@ -353,9 +353,9 @@ impl ToolOperations for Operations {
 		content: &str,
 		files: &[String],
 		descriptions: &std::collections::BTreeMap<String, String>,
-	) -> Result<()> {
+	) -> Result<Option<u64>> {
 		if files.is_empty() {
-			return self.message(key, content).await;
+			return self.message(key, content).await.map(|()| None);
 		}
 		if !self.0.run.is_local(self.0.store.deployment.as_str()) {
 			// The Home takes the bytes as Thread Attachments of the message it posts for the
@@ -384,6 +384,8 @@ impl ToolOperations for Operations {
 			.authority
 			.as_ref()
 			.ok_or(aidash_application::Error::Forbidden)?;
+		// A local message stays in this Tenant's storage, which the write refuses
+		// itself when full; nothing is advertised.
 		authority
 			.message_with_files(
 				&self.0.store,
@@ -394,6 +396,7 @@ impl ToolOperations for Operations {
 				descriptions,
 			)
 			.await
+			.map(|()| None)
 			.map_err(operation_error)
 	}
 	async fn attachment(&self, id: &str, model_input: bool) -> Result<Value> {
@@ -674,7 +677,9 @@ impl ToolOperations for Operations {
 			.map_err(Into::into)
 	}
 	fn skill_read_bytes(&self) -> Result<usize> {
-		Ok(self.0.store.capabilities.0.limits.read_bytes)
+		Ok(crate::apps::execution::repositories::files::run_read_bytes(
+			Some(&self.0.run),
+		))
 	}
 	async fn tenant_secret(
 		&self,

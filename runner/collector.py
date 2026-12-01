@@ -135,7 +135,10 @@ def hydrate():
         seen.add(identity)
         root = ROOTS[entry["scope"]]
         path = root.joinpath(*parts)
-        total += entry["size"]
+        # A staged document sits on a disk-backed volume (#1168); only files in
+        # the memory-backed areas count against the working allowance.
+        if entry["scope"] != "references":
+            total += entry["size"]
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as f:
             st = os.fstat(f.fileno())

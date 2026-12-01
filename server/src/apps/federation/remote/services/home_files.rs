@@ -9,7 +9,6 @@ use super::runtime::Home;
 use crate::{Error, Result};
 use aidash_domain::{
 	HumanRequest,
-	capabilities::operations::MountedFile,
 	federation::delivery::{self, CHUNK_BYTES, File, Purpose},
 };
 use base64::Engine as _;
@@ -24,7 +23,7 @@ impl Home {
 		&self,
 		key: &str,
 		purpose: &Purpose,
-		files: &[(MountedFile, Vec<u8>)],
+		files: &aidash_application::capabilities::files::MessageFiles,
 	) -> Result<Value> {
 		let grant =
 			crate::authorization::peer::admission::run_grant(&self.federation.store, &self.run)
@@ -34,6 +33,7 @@ impl Home {
 			.admitted_sender("home_delivery", &json!({"key":key}))
 			.await?;
 		let manifest: Vec<File> = files
+			.files
 			.iter()
 			.map(|(file, _)| File {
 				path: file.path.clone(),
@@ -58,10 +58,15 @@ impl Home {
 		if staged["state"] != "staging" || staged["transfer_id"] != json!(id) {
 			return Err(Error::Conflict("DELIVERY_NOT_STAGING".into()));
 		}
-		for (index, (_, bytes)) in files.iter().enumerate() {
-			let mut offset = 0_usize;
-			while offset < bytes.len() {
-				let end = bytes.len().min(offset + CHUNK_BYTES as usize);
+		// Each file is read from the Execution Pod one part at a time as it is
+		// sent, so no file is held whole (#1168).
+		for (index, (file, _)) in files.files.iter().enumerate() {
+			let mut offset = 0_u64;
+			while offset < file.size {
+				let bytes = files.part(index, offset).await?;
+				if bytes.len() as u64 > CHUNK_BYTES {
+					return Err(Error::Conflict("DELIVERY_PART_TOO_LARGE".into()));
+				}
 				let reply = self
 					.delivery_request(
 						&sender,
@@ -73,14 +78,14 @@ impl Home {
 							"tool":purpose.tool(),
 							"file":index,
 							"offset":offset,
-							"data":base64::engine::general_purpose::STANDARD.encode(&bytes[offset..end]),
+							"data":base64::engine::general_purpose::STANDARD.encode(&bytes),
 						}),
 					)
 					.await?;
 				if reply["state"] != "staging" {
 					return Err(Error::Conflict("DELIVERY_CHUNK_UNCONFIRMED".into()));
 				}
-				offset = end;
+				offset += bytes.len() as u64;
 			}
 		}
 		let receipt = self.delivery_request(&sender, "commit", &open).await?;
@@ -88,6 +93,11 @@ impl Home {
 			return Err(Error::Conflict("INVALID_DELIVERY_RECEIPT".into()));
 		}
 		Ok(receipt)
+	}
+	/// What the Home's Tenant storage had left after a delivery, from its
+	/// receipt; `None` when the Home has no limit (#1168 decision 11).
+	pub(crate) fn free_bytes(receipt: &Value) -> Option<u64> {
+		receipt["free_bytes"].as_u64()
 	}
 	async fn delivery_request(
 		&self,

@@ -1920,7 +1920,7 @@ test("run message attachments stay fixed while an upload is pending", async ({
   let finishUpload!: () => void;
   const started = new Promise<void>((resolve) => (uploadStarted = resolve));
   const uploadGate = new Promise<void>((resolve) => (finishUpload = resolve));
-  await page.route("**/api/threads/thread-one/attachments?*", async (route) => {
+  await page.route("**/api/threads/thread-one/attachments", async (route) => {
     uploadStarted();
     await uploadGate;
     await route.fallback();
@@ -2295,18 +2295,24 @@ test("attachment retries preserve uploads, files and message identity", async ({
   expect(errors).toEqual([]);
 });
 
-test("upload failures retain their key and file limits apply before network use", async ({
+test("an upload failure is retried without a size limit before network use", async ({
   page,
 }) => {
   const { submissions, errors } = await setup(page, { failFirstUpload: true });
   await page.goto("/");
   const files = page.locator('input[type="file"]');
+  // Files go in resumable parts (ADR 0168); no size is refused beforehand.
   await files.setInputFiles({
     name: "large.txt",
     mimeType: "text/plain",
     buffer: Buffer.alloc(8 * 1024 * 1024 + 1),
   });
-  await expect(page.getByRole("alert")).toContainText("8 MiB");
+  await expect(
+    page.getByRole("button", { name: "Remove attachment: large.txt" }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Remove attachment: large.txt" })
+    .click();
   expect(submissions).toHaveLength(0);
   await files.setInputFiles({
     name: "source.txt",
@@ -2329,7 +2335,7 @@ test("upload failures retain their key and file limits apply before network use"
     item.path.endsWith("/attachments"),
   );
   expect(uploads).toHaveLength(2);
-  expect(uploads[0].body.idempotency_key).toBe(uploads[1].body.idempotency_key);
+  expect(uploads[1].body.size).toBe(8);
   expect(errors).toEqual([]);
 });
 
@@ -4211,7 +4217,6 @@ test("channel activity keeps its fresh events while paging through an empty cand
       json: {
         thread: data.threads[0],
         tasks: data.tasks,
-        artifacts: [],
         messages: [],
         events:
           cursor === "10"

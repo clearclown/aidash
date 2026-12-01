@@ -60,9 +60,16 @@ impl Definitions for Context<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn documents(&self, run: &RunMetadata, agent: &Entry) -> Result<Value> {
+	async fn documents(
+		&self,
+		run: &RunMetadata,
+		sources: &[Entry],
+		budget: &aidash_domain::registry::knowledge::delivery::Budget,
+	) -> Result<Value> {
 		let tenant = self.tenant(run.id).await?;
-		crate::knowledge::load(&self.0.registry, &tenant, agent)
+		self.0
+			.registry
+			.deliver_documents(&tenant, sources, budget)
 			.await
 			.map_err(Into::into)
 	}

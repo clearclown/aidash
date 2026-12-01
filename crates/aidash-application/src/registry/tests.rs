@@ -53,6 +53,8 @@ struct Scope {
 	denied_documents: BTreeSet<String>,
 	secret_hosts: BTreeMap<String, Vec<String>>,
 	plugins: BTreeMap<String, crate::ports::bindings::StoredAgentPlugin>,
+	/// Stored Reference Document texts, by document index.
+	texts: Vec<(usize, String)>,
 }
 
 #[async_trait]
@@ -66,6 +68,9 @@ impl PrivateKnowledgeRead for Scope {
 	}
 	async fn image_index(&mut self, _: &Entry) -> Result<Option<Value>> {
 		Ok(self.image_index.clone())
+	}
+	async fn texts(&mut self, _: &Entry) -> Result<Vec<(usize, String)>> {
+		Ok(self.texts.clone())
 	}
 }
 impl Scope {
@@ -106,6 +111,17 @@ impl PrivateKnowledgeScope for Scope {
 		self.image_data = Some(data);
 		Ok(())
 	}
+	async fn insert_texts(
+		&mut self,
+		_: &Entry,
+		texts: Vec<aidash_domain::registry::knowledge::StoredText>,
+	) -> Result<()> {
+		self.texts = texts
+			.into_iter()
+			.map(|text| (text.document_index, text.text))
+			.collect();
+		Ok(())
+	}
 }
 
 #[rstest]
@@ -124,6 +140,7 @@ async fn reference_embedding_failure_precedes_all_registration_writes() {
 		entry,
 		documents: json!([{"name":"chart.png","media_type":"image/png","data_base64":"iVBORw0KGgo="}]),
 		source: definition("private", "source", json!({})),
+		objects: Default::default(),
 	};
 	let (reference, images) = personal::reference_images(&registration).unwrap().unwrap();
 	let error = scope.embed_fixture(&reference, &images).await.unwrap_err();
@@ -150,6 +167,7 @@ async fn malformed_reference_set_is_refused_before_any_embedding() {
 			{"name":"bad.png","media_type":"image/png","data_base64":"%%%"}
 		]),
 		source: definition("private", "source", json!({})),
+		objects: Default::default(),
 	};
 	assert!(personal::reference_images(&registration).is_err());
 	assert!(scope.trace.is_empty());
@@ -180,6 +198,7 @@ async fn reference_images_are_embedded_before_the_private_index_is_written(
 		entry,
 		documents: documents.clone(),
 		source,
+		objects: Default::default(),
 	};
 	let (reference, images) = personal::reference_images(&registration).unwrap().unwrap();
 	let prepared = scope.embed_fixture(&reference, &images).await.unwrap();
@@ -225,6 +244,7 @@ async fn reference_images_are_embedded_before_the_private_index_is_written(
 			entry: retry_entry,
 			documents,
 			source: retry_source,
+			objects: Default::default(),
 		},
 		Some((retry_embedding, vec![vec![1.0, 0.0]])),
 		key,
@@ -632,9 +652,13 @@ async fn mixed_on_demand_references_do_not_read_the_excluded_private_store() {
 	};
 
 	assert_eq!(
-		personal::automatic_documents(&mut scope, &snapshot.bindings)
-			.await
-			.unwrap(),
+		personal::automatic_documents(
+			&mut scope,
+			&snapshot.bindings,
+			&aidash_domain::registry::knowledge::delivery::Budget::from_stable_quota(400_000),
+		)
+		.await
+		.unwrap(),
 		documents
 	);
 	assert_eq!(scope.trace, ["private_read"]);
@@ -668,14 +692,14 @@ async fn private_registration_emits_only_after_private_content_is_saved(
 	);
 	let draft = personal::validate_input(
 		entry,
-		vec![aidash_domain::registry::ReferenceDocument {
-			name: "private.pdf".into(),
-			media_type: "application/pdf".into(),
-			text: "PRIVATE-TEXT".into(),
-			data_base64: None,
-			image_digest: None,
-			image_size: None,
-		}],
+		vec![
+			serde_json::from_value(json!({
+				"name": "private.pdf",
+				"media_type": "application/pdf",
+				"text": "PRIVATE-TEXT",
+			}))
+			.unwrap(),
+		],
 	)
 	.unwrap();
 	let prepared = personal::prepare(&mut scope, &validation, draft, "aidash://home")
@@ -1228,4 +1252,56 @@ fn retired_registry_kinds_are_refused(#[case] kind: &str) {
 			.to_string()
 			.contains(&format!("unsupported Registry kind {kind}"))
 	);
+}
+
+#[tokio::test]
+async fn stored_texts_are_read_only_when_the_set_could_be_sent_whole() {
+	use aidash_domain::registry::knowledge::{self, delivery::Budget};
+	let documents: Vec<aidash_domain::registry::ReferenceDocument> =
+		serde_json::from_value(json!([{"name":"a.txt","media_type":"text/plain","text":"Alpha"}]))
+			.unwrap();
+	let (canonical, _) = knowledge::canonical_documents(&documents).unwrap();
+	let canonical = serde_json::to_value(canonical).unwrap();
+	assert!(!canonical.to_string().contains("Alpha"));
+	let source = definition(
+		"references",
+		"source",
+		json!({"schema_version":1,"source":{"adapter":"private_references","digest":knowledge::digest(&canonical)}}),
+	);
+	let mut scope = Scope {
+		documents: Some(canonical),
+		texts: vec![(0, "Alpha".into())],
+		..Default::default()
+	};
+	let sources = [source];
+	// Small enough: the documents are sent exactly as before #624.
+	assert_eq!(
+		personal::deliver(&mut scope, &sources, &Budget::from_stable_quota(400_000))
+			.await
+			.unwrap(),
+		knowledge::visible_documents(&documents).unwrap()
+	);
+	// Too large: only the table of contents, and the stored text is never read.
+	scope.texts = vec![(0, "Tampered".into())];
+	let contents = personal::deliver(
+		&mut scope,
+		&sources,
+		&Budget {
+			full_below: 3,
+			contents: 10_000,
+		},
+	)
+	.await
+	.unwrap();
+	assert!(
+		contents["table_of_contents"][0]
+			.as_str()
+			.unwrap()
+			.contains("| a.txt |")
+	);
+	// A stored text that no longer matches its record never reaches a request.
+	assert!(matches!(
+		personal::deliver(&mut scope, &sources, &Budget::from_stable_quota(400_000)).await,
+		Err(Error::Conflict(_))
+	));
 }

@@ -303,7 +303,10 @@ pub(crate) async fn execute(
 		ports::{capabilities::journal_query::Authority, journal_export::JournalSource},
 	};
 	let profile = &store.capabilities.0;
-	if !profile.admission || code.is_empty() || code.len() > profile.limits.command_bytes {
+	if !profile.admission
+		|| code.is_empty()
+		|| code.len() > aidash_domain::capabilities::operations::COMMAND_BYTES
+	{
 		return Err(Error::Invalid("JOURNAL_QUERY_UNAVAILABLE".into()));
 	}
 	let text_limit = text_limit(profile.output_bytes)?;

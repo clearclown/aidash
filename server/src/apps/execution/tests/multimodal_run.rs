@@ -50,27 +50,7 @@ async fn upload_response(
 	mime: &str,
 	bytes: &[u8],
 ) -> (u16, Value) {
-	let path = format!(
-		"/api/threads/{thread}/attachments?filename={name}&media_type={}&idempotency_key={}",
-		mime.replace('/', "%2F"),
-		Uuid::new_v4()
-	);
-
-	let authorization = format!("Bearer {token}");
-	let response = async {
-		let client = &(app.api_http);
-		let mut request = client
-			.request(http::Method::POST, &path)
-			.body(bytes::Bytes::copy_from_slice(bytes))
-			.header(http::header::CONTENT_TYPE, "application/octet-stream");
-		request = request.header("authorization", authorization.as_str());
-		request.send().await
-	}
-	.await
-	.unwrap();
-	let status = response.status_code();
-	let body = response.json_value().unwrap();
-	(status, body)
+	common::tus_attach(app, token, thread, name, mime, bytes).await
 }
 
 async fn upload(
@@ -692,68 +672,10 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 			.unwrap()
 			.is_empty()
 	);
-	// The route accepts WAV, but this MP3 would expand beyond the inference budget.
-	let long_audio = upload(
-		&app,
-		&token,
-		&thread,
-		"long.mp3",
-		"audio/mpeg",
-		include_bytes!("support/media/too-long-for-wav.mp3"),
-	)
-	.await;
-	let long_id: Uuid = long_audio["id"].as_str().unwrap().parse().unwrap();
-	let (status, refused) = common::post(
-		&app,
-		&token,
-		&path,
-		json!({"content":"", "idempotency_key":Uuid::new_v4(), "attachment_ids":[long_id]}),
-	)
-	.await;
-	assert_eq!(status, 400, "{refused}");
-	assert!(
-		refused["error"]
-			.as_str()
-			.unwrap()
-			.contains("too long to convert"),
-		"{refused}"
-	);
-	let (cached,): (Option<Uuid>,) =
-		sqlx::query_as("SELECT wav_object_id FROM channel_attachments WHERE id = $1")
-			.bind(long_id)
-			.fetch_one(f.store.pool.fixture_driver())
-			.await
-			.unwrap();
-	assert!(cached.is_none());
+	// Long audio and large attachments are not refused beforehand (#1168
+	// decision 12); the media unit tests cover that, and a provider that
+	// refuses the size says so itself. The large audio is used by later batches.
 	let large_audio = wav_bytes(512 * 1024);
-	let first_large = upload(
-		&app,
-		&token,
-		&thread,
-		"large-a.wav",
-		"audio/wav",
-		&large_audio,
-	)
-	.await;
-	let second_large = upload(
-		&app,
-		&token,
-		&thread,
-		"large-b.wav",
-		"audio/wav",
-		&large_audio,
-	)
-	.await;
-	let (status, rejected) = common::post(&app, &token, &path, json!({"content":"","idempotency_key":Uuid::new_v4(),"attachment_ids":[first_large["id"],second_large["id"]]}))
-	.await;
-	assert_eq!(status, 400, "{rejected}");
-	assert!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.is_empty()
-	);
 	let audio = upload(
 		&app,
 		&token,
@@ -943,7 +865,9 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 		&app,
 		&member,
 		&format!("/api/executions/{}/message", member_run.id),
-		json!({"content":"", "idempotency_key":Uuid::new_v4(), "attachment_ids":&image_ids[..9]}),
+		// A repeated id is refused before anything is recorded; the number of
+		// attachments is not (#1168 decision 12).
+		json!({"content":"", "idempotency_key":Uuid::new_v4(), "attachment_ids":[&image_ids[0], &image_ids[0]]}),
 	)
 	.await;
 	assert_eq!(status, 400, "{rejected}");
@@ -975,23 +899,23 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 				.filter_map(|part| part["image_url"]["url"].as_str().map(str::to_owned))
 				.collect();
 			if !urls.is_empty() {
-				assert_eq!(urls.len(), 5);
+				// Whole messages of five; no count cap splits them (#1168).
+				assert_eq!(urls.len() % 5, 0, "{urls:?}");
 				// A Keyless endpoint gets no OpenRouter routing (#1169).
 				assert!(body.get("provider").is_none());
-				if media_batches.len() < 2 {
-					assert!(body.get("tools").is_none());
-				}
 				media_batches.push(urls);
 			}
 		}
-		if media_batches.len() == 3 || !advanced {
+		if media_batches.concat().len() >= expected_urls.len() || !advanced {
 			break;
 		}
 	}
 	let final_member_run = f.store.run(&TEST_FIXTURE, member_run.id).await.unwrap();
+	// With no count cap both messages fit one request: nothing is deferred
+	// and no media-only observation is retried (#1168 decision 12).
 	assert!(
-		media_batches.len() == 3,
-		"subject run sent {} media batches instead of retrying the empty observation and inferring both accepted batches: {} {} {:?} {:?} lease={:?} until={:?} task={:?}",
+		media_batches.len() == 1,
+		"subject run sent {} media batches instead of one request with both accepted messages: {} {} {:?} {:?} lease={:?} until={:?} task={:?}",
 		media_batches.len(),
 		final_member_run.phase().as_str(),
 		final_member_run.control,
@@ -1005,12 +929,20 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 			.unwrap()
 			.status
 	);
-	assert_eq!(media_batches[0], media_batches[1]);
-	assert_eq!(
-		[media_batches[1].clone(), media_batches[2].clone()].concat(),
-		expected_urls
-	);
-	assert!(worker.worker_once().await.unwrap());
+	assert_eq!(media_batches[0], expected_urls);
+	// The Run finishes the step that answered the media.
+	for _ in 0..4 {
+		if f.store
+			.run(&TEST_FIXTURE, member_run.id)
+			.await
+			.unwrap()
+			.phase()
+			.as_str() == "COMPLETED"
+		{
+			break;
+		}
+		assert!(worker.worker_once().await.unwrap());
+	}
 	assert_eq!(
 		f.store
 			.run(&TEST_FIXTURE, member_run.id)
@@ -1263,7 +1195,7 @@ fn selected_thread_router(
 			let call = match step {
 				0 => Some(("thread_observe", json!({}))),
 				1 | 6 | 7 | 9 => Some(("thread_read", json!({"kind":"attachment", "id":requests.attachment.lock().unwrap().as_ref().unwrap(), "representation":"model_input"}))),
-				2 => Some(("attachment_copy", json!({"id":requests.attachment.lock().unwrap().as_ref().unwrap(), "path":"copied.png", "expected_revision":*requests.revision.lock().unwrap(), "idempotency_key":Uuid::new_v4()}))),
+				2 => Some(("attachment_copy", json!({"id":requests.attachment.lock().unwrap().as_ref().unwrap(), "path":"copied.png", "idempotency_key":Uuid::new_v4()}))),
 				3 => Some(("thread_message", json!({"content":"Agent snapshot", "files":["copied.png"], "image_descriptions":{"copied.png":"A single pixel"}}))),
 				5 => Some(("thread_observe", json!({}))),
 				_ => None,
@@ -1806,7 +1738,14 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 	)
 	.await;
 	assert_eq!(status, 200, "{area}");
-	let copied = run_tool(&f, run.id, 1, "attachment_copy", json!({"id":attachment["id"], "path":"copied.png", "expected_revision":area["revision"], "idempotency_key":Uuid::new_v4()})).await;
+	let copied = run_tool(
+		&f,
+		run.id,
+		1,
+		"attachment_copy",
+		json!({"id":attachment["id"], "path":"copied.png", "idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
 	assert_eq!(copied["file"]["path"], "copied.png", "{copied}");
 	// An Agent describes every image it posts (#622 decision 7).
 	let undescribed = run_tool(
@@ -2249,14 +2188,34 @@ async fn a_posted_image_is_found_by_its_description_and_queried_only_after_selec
 	let spec = json!({"embedding":{"provider":"openai_compatible","endpoint":format!("{}/v1", server.url),"model":"fixture","model_version":"1","dimensions":3,"inputs":["text","image"]},
 		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":64,"max_results":10,"max_result_tokens":4096,"max_input_bytes":8192});
-	let (status, body) = common::post(
+	// The HTTP index settings take their model from the Tenant, so this fixture
+	// configures its own embedding endpoint through the service, as the
+	// semantic suite does.
+	let actor = aidash_server::authorization::Authorization {
+		pool: f.store.pool.clone(),
+	}
+	.authenticate(&token)
+	.await
+	.unwrap();
+	let (status, index) = common::get(
 		&app,
 		&token,
 		&format!("/api/threads/{thread}/semantic/index"),
-		json!({"expected_revision":0,"spec":spec}),
 	)
 	.await;
-	assert_eq!(status, 200, "{body}");
+	assert_eq!(status, 200, "{index}");
+	let revision = index["revision"].as_i64().unwrap_or(0);
+	aidash_server::semantic::service::configure(
+		&f.store,
+		&actor,
+		thread.parse().unwrap(),
+		serde_json::from_value(
+			json!({"expected_revision":revision,"acknowledge_memory_embeddings":false,"spec":spec}),
+		)
+		.unwrap(),
+	)
+	.await
+	.unwrap();
 	let (status, photo) = upload_described(
 		&app,
 		&token,

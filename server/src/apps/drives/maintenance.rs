@@ -265,11 +265,6 @@ async fn retain_cache(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	tenant: &str,
 ) -> Result<()> {
-	#[derive(Deserialize)]
-	struct Upload {
-		id: Uuid,
-	}
-	let now = Utc::now();
 	// Passages belong to the Tenant's digest cache, so Node purge can
 	// remove one Drive without deleting embeddings another Drive still uses.
 	let referenced = Query::select()
@@ -288,26 +283,22 @@ async fn retain_cache(
 		Expr::not_exists(referenced).into(),
 	)
 	.await?;
-	let uploads = db::select("drive_uploads", tenant)
-		.and_where(db::col("expires_at").lte(Expr::value(now)))
-		.limit(256)
-		.lock(LockType::Update)
+	// Index states follow the same digest cache.
+	let referenced = Query::select()
+		.expr(Expr::value(1_i32))
+		.from(Alias::new("drive_entries"))
+		.and_where(db::col("tenant").eq(Expr::value(tenant)))
+		.and_where(db::col("digest").eq(Expr::col((
+			Alias::new("drive_index_files"),
+			Alias::new("digest"),
+		))))
 		.to_owned();
-	for upload in db::rows::<Upload>(tx, &uploads).await? {
-		db::delete(
-			tx,
-			"drive_upload_parts",
-			tenant,
-			db::col("upload_id").eq(Expr::value(upload.id)),
-		)
-		.await?;
-		db::delete(
-			tx,
-			"drive_uploads",
-			tenant,
-			db::col("id").eq(Expr::value(upload.id)),
-		)
-		.await?;
-	}
+	db::delete(
+		tx,
+		"drive_index_files",
+		tenant,
+		Expr::not_exists(referenced).into(),
+	)
+	.await?;
 	Ok(())
 }

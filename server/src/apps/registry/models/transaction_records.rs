@@ -2,7 +2,7 @@
 //! writes reach only the Registry of the Tenant whose scope the transaction was
 //! opened in (`aidash.tenant`), the condition row-level security enforces for
 //! Tenant-owned tables (#265); outside a Tenant scope they see nothing.
-use super::{AgentKnowledge, AgentKnowledgeImage, Definition};
+use super::{AgentKnowledge, AgentKnowledgeImage, AgentKnowledgeText, Definition};
 use crate::apps::registry::serializers::contracts::Entry;
 use crate::{Error, Result};
 use reinhardt::db::backends::TransactionExecutor;
@@ -290,6 +290,134 @@ pub(crate) async fn insert_image_data(
 	Ok(())
 }
 
+/// Store the extracted texts of a knowledge row exactly once. A replay must
+/// carry the same bytes, as the row's documents must.
+pub(crate) async fn insert_texts(
+	tx: &mut dyn TransactionExecutor,
+	entry: &Entry,
+	texts: Vec<aidash_domain::registry::knowledge::StoredText>,
+) -> Result<()> {
+	let tenant = scope_tenant(tx).await?;
+	for text in texts {
+		let index = i32::try_from(text.document_index)
+			.map_err(|_| Error::Invalid("invalid private text index".into()))?;
+		let size = i64::try_from(text.size)
+			.map_err(|_| Error::Invalid("invalid private text size".into()))?;
+		let bytes = text.text.into_bytes();
+		if bytes.len() as u64 != text.size
+			|| aidash_domain::semantic::indexing::content_digest_bytes(&bytes) != text.sha256
+		{
+			return Err(Error::Invalid(
+				"private text metadata does not match its bytes".into(),
+			));
+		}
+		let (sql, values) = Query::insert()
+			.into_table(Alias::new(AgentKnowledgeText::table_name()))
+			.columns(
+				[
+					"tenant",
+					"agent_id",
+					"agent_version",
+					"document_index",
+					"size",
+					"sha256",
+					"bytes",
+				]
+				.map(Alias::new),
+			)
+			.values_panic([
+				reinhardt::query::IntoValue::into_value(tenant.clone()),
+				reinhardt::query::IntoValue::into_value(entry.id.clone()),
+				reinhardt::query::IntoValue::into_value(entry.version.clone()),
+				reinhardt::query::IntoValue::into_value(index),
+				reinhardt::query::IntoValue::into_value(size),
+				reinhardt::query::IntoValue::into_value(text.sha256.clone()),
+				reinhardt::query::IntoValue::into_value(bytes),
+			])
+			.on_conflict(
+				OnConflict::columns(
+					["tenant", "agent_id", "agent_version", "document_index"].map(Alias::new),
+				)
+				.do_nothing()
+				.to_owned(),
+			)
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
+		let (sql, values) = Query::select()
+			.columns(["size", "sha256"].map(Alias::new))
+			.from(Alias::new(AgentKnowledgeText::table_name()))
+			.and_where(Expr::col("tenant").eq(Expr::value(&tenant)))
+			.and_where(Expr::col("agent_id").eq(Expr::value(&entry.id)))
+			.and_where(Expr::col("agent_version").eq(Expr::value(&entry.version)))
+			.and_where(Expr::col("document_index").eq(index))
+			.build(PostgresQueryBuilder);
+		let stored = tx
+			.fetch_optional(&sql, convert_values(values))
+			.await?
+			.map(|row| QueryRow::from_backend_row(row).data);
+		// The digest covers the bytes, and the table checks size and digest shape.
+		if !stored.as_ref().is_some_and(|row| {
+			row["size"].as_i64() == Some(size) && row["sha256"].as_str() == Some(&text.sha256)
+		}) {
+			return Err(Error::Conflict(
+				"private document text is immutable; choose a new version".into(),
+			));
+		}
+	}
+	Ok(())
+}
+
+/// Up to `limit` bytes of one stored Reference Document text from `offset`,
+/// without loading the rest of it. `None` when the knowledge row has no such
+/// text.
+pub(crate) async fn text_range(
+	tx: &mut dyn TransactionExecutor,
+	entry: &Entry,
+	index: usize,
+	offset: u64,
+	limit: u64,
+) -> Result<Option<Vec<u8>>> {
+	let index =
+		i32::try_from(index).map_err(|_| Error::Invalid("invalid private text index".into()))?;
+	// PostgreSQL's bytea substring counts from 1 and takes integer bounds; a
+	// bytea value is at most 1 GiB, so a larger offset is past every text.
+	let from = i32::try_from(offset.saturating_add(1))
+		.map_err(|_| Error::Invalid("INVALID_READ_RANGE".into()))?;
+	let count = i32::try_from(limit).unwrap_or(i32::MAX);
+	let (sql, values) = Query::select()
+		.expr_as(
+			SimpleExpr::CustomWithExpr(
+				"encode(substring(bytes from ? for ?), 'hex')".to_owned(),
+				vec![Expr::value(from).into(), Expr::value(count).into()],
+			),
+			Alias::new("chunk"),
+		)
+		.from(Alias::new(AgentKnowledgeText::table_name()))
+		.and_where(Expr::col("tenant").eq(Expr::cust(SCOPE_TENANT)))
+		.and_where(Expr::col("agent_id").eq(Expr::value(&entry.id)))
+		.and_where(Expr::col("agent_version").eq(Expr::value(&entry.version)))
+		.and_where(Expr::col("document_index").eq(index))
+		.build(PostgresQueryBuilder);
+	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
+		return Ok(None);
+	};
+	let row = QueryRow::from_backend_row(row).data;
+	let hex = row["chunk"]
+		.as_str()
+		.ok_or_else(|| Error::Invalid("invalid private text".into()))?;
+	if hex.len() % 2 != 0 {
+		return Err(Error::Invalid("invalid private text".into()));
+	}
+	(0..hex.len())
+		.step_by(2)
+		.map(|at| {
+			u8::from_str_radix(&hex[at..at + 2], 16)
+				.map_err(|_| Error::Invalid("invalid private text".into()))
+		})
+		.collect::<Result<Vec<_>>>()
+		.map(Some)
+}
+
 /// Attach vectors exactly once to the private row inside its caller's transaction.
 pub(crate) async fn insert_image_index(
 	tx: &mut dyn TransactionExecutor,
@@ -412,5 +540,73 @@ mod image_storage_tests {
 			.await
 			.unwrap();
 		assert_eq!(QueryRow::from_backend_row(row).data["count"], 0);
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn reference_texts_are_immutable_and_read_in_byte_ranges(
+		#[future] database: DatabaseFixture,
+	) {
+		use aidash_domain::registry::knowledge::StoredText;
+		let database = database.await;
+		let mut tx = database.begin_fixture().await;
+		tx.execute("CREATE TEMP TABLE agent_knowledge (tenant text, agent_id text, agent_version text, PRIMARY KEY (tenant, agent_id, agent_version))", vec![]).await.unwrap();
+		tx.execute("CREATE TEMP TABLE agent_knowledge_texts (tenant text, agent_id text, agent_version text, document_index integer, size bigint, sha256 text, bytes bytea, PRIMARY KEY (tenant, agent_id, agent_version, document_index), FOREIGN KEY (tenant, agent_id, agent_version) REFERENCES agent_knowledge (tenant, agent_id, agent_version) ON DELETE CASCADE)", vec![]).await.unwrap();
+		let tenant = scope_tenant(&mut *tx).await.unwrap();
+		let entry: Entry = serde_json::from_value(serde_json::json!({"id":"source", "version":"1.0.0", "kind":"source", "name":{"en":"Source"}, "description":{"en":"Source"}, "config":{}})).unwrap();
+		let (sql, values) = Query::insert()
+			.into_table(Alias::new("agent_knowledge"))
+			.columns(["tenant", "agent_id", "agent_version"].map(Alias::new))
+			.values_panic([
+				reinhardt::query::IntoValue::into_value(tenant),
+				reinhardt::query::IntoValue::into_value(entry.id.clone()),
+				reinhardt::query::IntoValue::into_value(entry.version.clone()),
+			])
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await.unwrap();
+		let text = "第1章 strategy\x0cpage two";
+		let stored = |text: &str| StoredText {
+			document_index: 1,
+			size: text.len() as u64,
+			sha256: aidash_domain::semantic::indexing::content_digest_bytes(text.as_bytes()),
+			text: text.into(),
+		};
+		insert_texts(&mut *tx, &entry, vec![stored(text)])
+			.await
+			.unwrap();
+		// A replay with the same bytes is accepted; different bytes are not.
+		insert_texts(&mut *tx, &entry, vec![stored(text)])
+			.await
+			.unwrap();
+		assert!(matches!(
+			insert_texts(&mut *tx, &entry, vec![stored("different")]).await,
+			Err(Error::Conflict(_))
+		));
+		let mut wrong = stored(text);
+		wrong.size += 1;
+		assert!(matches!(
+			insert_texts(&mut *tx, &entry, vec![wrong]).await,
+			Err(Error::Invalid(_))
+		));
+		assert_eq!(
+			text_range(&mut *tx, &entry, 1, 0, 4)
+				.await
+				.unwrap()
+				.unwrap(),
+			&text.as_bytes()[..4]
+		);
+		assert_eq!(
+			text_range(&mut *tx, &entry, 1, 4, 1024)
+				.await
+				.unwrap()
+				.unwrap(),
+			&text.as_bytes()[4..]
+		);
+		assert!(
+			text_range(&mut *tx, &entry, 0, 0, 4)
+				.await
+				.unwrap()
+				.is_none()
+		);
 	}
 }

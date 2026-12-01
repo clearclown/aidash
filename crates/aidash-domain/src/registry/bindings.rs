@@ -35,6 +35,7 @@ pub const DEFAULT_TOOLS: &[&str] = &[
 	"skill_read",
 	"file_search",
 	"drive_search",
+	"drive_copy",
 	"file_read",
 	"task_create",
 	"task_delegate",
@@ -1098,14 +1099,24 @@ impl BindingSnapshot {
 	/// 0053): it declares image input and holds a current media route for the
 	/// PNG a viewed page is delivered as.
 	pub fn model_reads_page_images(&self) -> bool {
-		self.model_definition()
-			.and_then(|model| {
-				crate::model::ModelConfig::from_stored(model.definition.config.clone()).ok()
-			})
-			.is_some_and(|model| {
-				model.modalities.iter().any(|modality| modality == "image")
-					&& model.has_current_media_route_for_type("image/png")
-			})
+		self.model().is_some_and(|model| {
+			model.modalities.iter().any(|modality| modality == "image")
+				&& model.has_current_media_route_for_type("image/png")
+		})
+	}
+	/// The Run's model, as the snapshot admitted it: its Task Model when one
+	/// was selected, else the Agent's pinned model.
+	pub fn model(&self) -> Option<crate::model::ModelConfig> {
+		self.model_definition().and_then(|model| {
+			crate::model::ModelConfig::from_stored(model.definition.config.clone()).ok()
+		})
+	}
+	/// The most bytes one `file_read` call or search page of this Run returns
+	/// (#1168 decision 9), from its pinned model's window.
+	pub fn read_bytes(&self) -> usize {
+		crate::capabilities::files::window_read_bytes(
+			self.model().map(|model| model.context_window),
+		)
 	}
 }
 

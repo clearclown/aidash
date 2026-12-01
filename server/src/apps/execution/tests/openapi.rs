@@ -151,9 +151,16 @@ fn openapi_distinguishes_input_defaults_from_serialized_responses(document: Valu
 		"#/components/schemas/TransactionManifest"
 	);
 	assert!(schemas.get("PackageRecord").is_none());
+	// A Thread takes a finished upload by its id (ADR 0168); the bytes go to
+	// the tus endpoint as `application/offset+octet-stream` parts.
 	let upload = &document["paths"]["/api/threads/{id}/attachments"]["post"];
 	assert_eq!(
-		upload["requestBody"]["content"]["application/octet-stream"]["schema"]["format"],
+		upload["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+		"#/components/schemas/Request_ChannelAttachmentFromUpload"
+	);
+	let part = &document["paths"]["/api/uploads/{id}"]["patch"];
+	assert_eq!(
+		part["requestBody"]["content"]["application/offset+octet-stream"]["schema"]["format"],
 		"binary"
 	);
 	let parameters =
@@ -436,18 +443,38 @@ fn assert_references_resolve(value: &Value, document: &Value) {
 }
 
 #[rstest]
-fn reference_and_transfer_chunks_have_distinct_schemas(document: Value) {
+fn every_upload_consumer_takes_an_upload_id(document: Value) {
 	let schemas = &document["components"]["schemas"];
-	let reference = &schemas["Request_ReferenceChunk"]["properties"];
-	assert!(reference["offset"].is_object());
-	assert!(reference["data"].is_object());
-	assert!(reference["transfer_id"].is_null());
-	assert!(schemas["Request_Chunk"].is_null());
-	assert_eq!(
-		document["paths"]["/api/references/{id}/chunks"]["post"]["requestBody"]["content"]["application/json"]
-			["schema"]["$ref"],
-		"#/components/schemas/Request_ReferenceChunk"
-	);
+	for (path, schema) in [
+		("/api/references", "Request_ReferenceFromUpload"),
+		("/api/nodes/{node}/drive/uploads", "Request_DriveUploadSpec"),
+		(
+			"/api/threads/{id}/attachments",
+			"Request_ChannelAttachmentFromUpload",
+		),
+	] {
+		assert_eq!(
+			document["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"]
+				["$ref"],
+			format!("#/components/schemas/{schema}"),
+			"{path}"
+		);
+		assert!(
+			schemas[schema]["properties"]["upload_id"].is_object(),
+			"{schema}"
+		);
+	}
+	for retired in [
+		"/api/references/uploads",
+		"/api/references/{id}/chunks",
+		"/api/references/{id}/commit",
+		"/api/references/batch",
+		"/api/nodes/{node}/drive/uploads/{id}/chunks",
+		"/api/nodes/{node}/drive/uploads/{id}/commit",
+	] {
+		assert!(document["paths"][retired].is_null(), "{retired}");
+	}
+	assert!(schemas["Request_ReferenceChunk"].is_null());
 }
 
 #[rstest]

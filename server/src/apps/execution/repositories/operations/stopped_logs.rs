@@ -66,7 +66,8 @@ impl ReceiptOutputScope for Scope<'_> {
 			admission: profile.admission,
 			working_bytes: profile.working_bytes,
 			output_bytes: profile.output_bytes,
-			read_bytes: profile.limits.read_bytes,
+			// Logs of a stopped operation are read outside any Run, without a window.
+			read_bytes: aidash_domain::capabilities::files::window_read_bytes(None),
 			maximum_seconds: profile.maximum_seconds,
 		}
 	}

@@ -821,6 +821,74 @@ class ExecutionPodHttpTest(unittest.TestCase):
         self.assertIn('image pull failed', caught.exception.message)
 
 
+class ScratchCapacityTest(unittest.TestCase):
+    """#1168 decision 4: no fixed Scratch Space ceiling; the cluster refuses with its reason."""
+
+    SETTINGS = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64, 'cpu': 2,
+                'memory_bytes': 2 << 30, 'capacity_bytes': 4 << 40, 'docker_enabled': False}
+    CONFIG = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
+
+    def test_a_volume_above_one_tebibyte_needs_no_ceiling(self):
+        from execution_pod import execution_manifests
+        claim, _ = execution_manifests(self.SETTINGS, self.CONFIG)
+        self.assertEqual(claim['spec']['resources']['requests']['storage'], str(4 << 40))
+
+    def test_a_deployment_ceiling_still_applies_when_set(self):
+        from execution_pod import execution_manifests
+        with self.assertRaisesRegex(ValueError, 'capacity_bytes exceeds'):
+            execution_manifests(self.SETTINGS, dict(self.CONFIG, max_capacity_bytes=1 << 40))
+
+    def _controller(self, kube):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from execution_pod import ExecutionPodController
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        backend = SimpleNamespace(root=Path(temporary.name), kube=kube)
+        controller = ExecutionPodController(backend, dict(self.CONFIG), admitted=True)
+        controller._admit_pod = Mock()
+        controller._verify_running_pod = Mock()
+        return controller
+
+    def test_a_claim_over_the_cluster_quota_is_refused_with_its_reason(self):
+        from types import SimpleNamespace
+        from execution_pod import ExecutionPodError
+
+        def kube(args, data=None, **_kwargs):
+            if args[0] == 'get':
+                return SimpleNamespace(stdout=b'', returncode=0)
+            if args[0] == 'create':
+                raise RuntimeError('persistentvolumeclaims "s" is forbidden: exceeded quota: storage, '
+                                   'requested: requests.storage=4Ti, limited: requests.storage=1Ti')
+            return SimpleNamespace(stdout=b'{}', returncode=0)
+        with self.assertRaises(ExecutionPodError) as caught:
+            self._controller(kube).ensure(dict(self.SETTINGS))
+        self.assertEqual(caught.exception.code, 'volume_unprovisionable')
+        self.assertIn('exceeded quota', caught.exception.message)
+        self.assertIn(str(4 << 40), caught.exception.message)
+
+    def test_a_pod_waiting_on_an_unprovisionable_volume_says_why(self):
+        import json
+        from types import SimpleNamespace
+        from execution_pod import ExecutionPodError
+
+        def kube(args, data=None, **_kwargs):
+            if args[:2] == ['get', 'events']:
+                event = {'reason': 'ProvisioningFailed', 'message': 'insufficient capacity in zone a'}
+                return SimpleNamespace(stdout=json.dumps({'items': [event]}).encode(), returncode=0)
+            if args[0] == 'get':
+                return SimpleNamespace(stdout=b'', returncode=0)
+            if args[0] == 'wait':
+                raise RuntimeError('timed out waiting for the condition')
+            return SimpleNamespace(stdout=b'{}', returncode=0)
+        with self.assertRaises(ExecutionPodError) as caught:
+            self._controller(kube).ensure(dict(self.SETTINGS))
+        self.assertEqual(caught.exception.code, 'volume_unprovisionable')
+        self.assertIn('insufficient capacity', caught.exception.message)
+
+
 class ExecutionRequestTest(unittest.TestCase):
     def test_default_and_maximum_timeouts_are_enforced(self):
         from execution_pod import execution_timeout

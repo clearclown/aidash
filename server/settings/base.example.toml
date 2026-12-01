@@ -73,6 +73,9 @@ worker_count = 64
 # Worker probe listeners are disabled unless this address is configured.
 # probe_listen = "127.0.0.1:8081"
 background_enabled = true
+# How long an unfinished upload is kept after its last part, in seconds (ADR
+# 0168). Until it is removed it counts against Tenant storage.
+upload_expiry_seconds = 86400
 # Federation with other Deployments. Off, this Deployment refuses and sends no
 # token-bearing request. Exchange between Nodes of this Deployment is not
 # affected.

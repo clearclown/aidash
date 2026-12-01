@@ -10,11 +10,16 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use uuid::Uuid;
+/// What one file call of a Run may return (#1168 decisions 9 and 10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-	pub patch_bytes: usize,
+	/// The most bytes one `file_read` returns, and its default: the Run's
+	/// window rule ([`aidash_domain::capabilities::files::window_read_bytes`]).
 	pub read_bytes: usize,
-	pub search_matches: usize,
+	/// The most bytes of results one search page returns, by the same rule.
 	pub search_bytes: usize,
+	/// How long one search slice runs before it returns what it found so far
+	/// with a cursor. A Deployment setting; it never refuses.
 	pub search_seconds: u64,
 }
 pub enum Action<'a> {
@@ -92,6 +97,46 @@ pub trait FileScopePort: Send {
 		Ok(Vec::new())
 	}
 	async fn unusable_references(&mut self, ids: &[Uuid]) -> Result<BTreeSet<Uuid>>;
+	/// Draw `page` of a Reference PDF on the Runner and keep the PNG by its
+	/// digest for the next inference (#1168 decision 8).
+	async fn render_page(
+		&mut self,
+		_file: &MountedFile,
+		_page: u32,
+	) -> Result<aidash_domain::capabilities::extraction::RenderedPage> {
+		Err(crate::Error::Conflict(
+			"RUNTIME_UNAVAILABLE: page images need the Runner".into(),
+		))
+	}
+	/// Draw `page` of the stored original of a Reference Document of the
+	/// Run's own Agent version (#1168 decisions 8, 15).
+	async fn render_reference_document_page(
+		&mut self,
+		_file: &MountedFile,
+		_page: u32,
+	) -> Result<(
+		aidash_domain::registry::DocumentOriginal,
+		aidash_domain::capabilities::extraction::RenderedPage,
+	)> {
+		Err(crate::Error::Conflict(
+			"RUNTIME_UNAVAILABLE: page images need the Runner".into(),
+		))
+	}
+	/// The Reference Documents of the Run's own Agent version, as files in
+	/// scope `reference_documents` (#624). Images are not listed.
+	async fn reference_documents(&mut self, _run: &RunMetadata) -> Result<Vec<MountedFile>> {
+		Ok(Vec::new())
+	}
+	/// Up to `limit` bytes of a Reference Document's text from `offset`,
+	/// without reading the rest of it.
+	async fn reference_document_range(
+		&mut self,
+		_file: &MountedFile,
+		_offset: u64,
+		_limit: u64,
+	) -> Result<Vec<u8>> {
+		Err(crate::Error::NotFound("file unavailable".into()))
+	}
 	async fn cached(&mut self, key: Uuid, digest: &str) -> Result<Option<Value>>;
 	async fn cache(&mut self, key: Uuid, digest: &str, result: &Value) -> Result<()>;
 	/// Replace a pending Scratch patch claim while holding the request lock.

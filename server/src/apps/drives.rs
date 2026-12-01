@@ -1,4 +1,5 @@
 //! Versioned Node Drives.
+pub(crate) mod copy;
 pub(crate) mod index;
 mod jobs;
 pub(crate) mod maintenance;

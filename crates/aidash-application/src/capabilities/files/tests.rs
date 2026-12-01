@@ -39,6 +39,11 @@ struct Scope {
 
 	cache_entry: Option<(Uuid, String, Value)>,
 	references: Vec<FileEntry>,
+	/// The Run's Reference Documents, and the range reads made of them.
+	documents: Vec<FileEntry>,
+	document_ranges: Vec<(Uuid, u64, u64)>,
+	/// The Reference Document pages drawn; `None` where no page may be drawn.
+	rendered: Option<Vec<(Uuid, u32)>>,
 	pod: Option<PodContext>,
 }
 #[async_trait::async_trait]
@@ -51,9 +56,7 @@ impl FileScopePort for Scope {
 	}
 	fn limits(&self) -> Result<Limits> {
 		Ok(Limits {
-			patch_bytes: 64000,
 			read_bytes: 16,
-			search_matches: 20,
 			search_bytes: 10_000,
 			search_seconds: self.search_seconds,
 		})
@@ -96,8 +99,50 @@ impl FileScopePort for Scope {
 		}
 		Ok(())
 	}
-	async fn effective(&mut self, _reference: &EntityRef) -> Result<Entry> {
-		panic!("unexpected effective effect")
+	async fn effective(&mut self, reference: &EntityRef) -> Result<Entry> {
+		// Only a page image reads the Run's model; it sees images.
+		assert!(self.rendered.is_some(), "unexpected effective effect");
+		let mut entry = self
+			.binding_snapshot()?
+			.definitions
+			.iter()
+			.find(|saved| saved.identity.local() == *reference)
+			.unwrap()
+			.definition
+			.clone();
+		if entry.kind == "model" {
+			entry.config["modalities"] = json!(["text", "image"]);
+			let now = chrono::Utc::now();
+			entry.config["media_routes"] = json!([{
+				"tag": "fixture/png", "formats": ["image/png"], "source": "fixture",
+				"verified_at": now, "expires_at": now + chrono::Duration::hours(1)
+			}]);
+		}
+		Ok(entry)
+	}
+	async fn render_reference_document_page(
+		&mut self,
+		file: &FileEntry,
+		page: u32,
+	) -> Result<(
+		aidash_domain::registry::DocumentOriginal,
+		aidash_domain::capabilities::extraction::RenderedPage,
+	)> {
+		self.rendered
+			.as_mut()
+			.expect("a page image was drawn")
+			.push((file.file_id, page));
+		Ok((
+			aidash_domain::registry::DocumentOriginal {
+				digest: "b".repeat(64),
+				size: 4096,
+			},
+			aidash_domain::capabilities::extraction::RenderedPage {
+				digest: "c".repeat(64),
+				size: 120,
+				page_count: Some(9),
+			},
+		))
 	}
 	async fn require(&mut self, _resource: &Resource, _action: &str) -> Result<()> {
 		assert!(self.snapshot.is_some());
@@ -111,6 +156,21 @@ impl FileScopePort for Scope {
 	}
 	async fn bound_references(&mut self, _: &AgentConfig) -> Result<Vec<FileEntry>> {
 		Ok(self.references.clone())
+	}
+	async fn reference_documents(&mut self, _: &RunMetadata) -> Result<Vec<FileEntry>> {
+		Ok(self.documents.clone())
+	}
+	async fn reference_document_range(
+		&mut self,
+		file: &FileEntry,
+		offset: u64,
+		limit: u64,
+	) -> Result<Vec<u8>> {
+		self.document_ranges.push((file.file_id, offset, limit));
+		let bytes = self.contents.get(&file.path).expect("document text");
+		let start = offset as usize;
+		let end = bytes.len().min(start + limit as usize);
+		Ok(bytes[start..end].to_vec())
 	}
 	async fn authorize(&mut self, _area: &Area, action: &str) -> Result<()> {
 		assert!(matches!(action, "file.read" | "file.write"));
@@ -209,6 +269,9 @@ fn fixture(bytes: &[u8]) -> (Scope, Area, FileEntry) {
 
 			cache_entry: None,
 			references: Vec::new(),
+			documents: Vec::new(),
+			document_ranges: Vec::new(),
+			rendered: None,
 			pod: None,
 		},
 		area,
@@ -227,6 +290,7 @@ fn selection(
 		offset,
 		max_bytes,
 		expected_digest: Some(file.digest.clone()),
+		page: None,
 	}
 }
 #[tokio::test]
@@ -642,23 +706,43 @@ async fn message_files_are_bounded_snapshots_of_scratch_paths() {
 	let files = snapshot_message_files(&mut scope, &run, std::slice::from_ref(&file.path))
 		.await
 		.unwrap();
-	assert_eq!(files[0].0.path, file.path);
-	assert_eq!(files[0].1, b"abcdefgh");
-	assert_eq!(runtime.calls(), ["file_manifest", "file_read"]);
+	assert_eq!(files.files[0].0.path, file.path);
+	assert_eq!(files.files[0].0.size, 8);
+	assert_eq!(files.part(0, 0).await.unwrap(), b"abcdefgh");
+	assert_eq!(runtime.calls(), ["file_manifest", "file_read", "file_read"]);
 	assert_eq!(scope.opens, 0);
 
 	assert!(matches!(
 		snapshot_message_files(&mut scope, &run, &["missing.png".into()]).await,
 		Err(Error::NotFound(_))
 	));
-	assert!(matches!(
-		snapshot_message_files(&mut scope, &run, &vec![file.path; 9]).await,
-		Err(Error::Invalid(_))
-	));
+	// Neither a ninth file nor one over 8 MiB is refused (#1168 decision 12).
+	assert_eq!(
+		snapshot_message_files(&mut scope, &run, &vec![file.path; 9])
+			.await
+			.unwrap()
+			.files
+			.len(),
+		9
+	);
+	// A large file is named, not read: it is read part by part as it is sent.
 	runtime.file("large.txt", &vec![0; 8 * 1024 * 1024 + 1]);
+	let large = snapshot_message_files(&mut scope, &run, &["large.txt".into()])
+		.await
+		.unwrap();
+	assert_eq!(large.files[0].0.size, 8 * 1024 * 1024 + 1);
+	let mut offset = 0;
+	while offset < large.files[0].0.size {
+		let part = large.part(0, offset).await.unwrap();
+		assert!(part.len() <= crate::capabilities::pod::files::CHUNK_BYTES);
+		offset += part.len() as u64;
+	}
+	assert_eq!(offset, 8 * 1024 * 1024 + 1);
+	// A file that changed size since it was named is refused.
+	runtime.file("large.txt", b"short");
 	assert!(matches!(
-		snapshot_message_files(&mut scope, &run, &["large.txt".into()]).await,
-		Err(Error::Invalid(message)) if message.contains("byte limit")
+		large.part(0, 0).await,
+		Err(Error::Conflict(code)) if code == "FILE_CHANGED"
 	));
 }
 
@@ -690,7 +774,7 @@ async fn committed_message_replay_never_reopens_a_changed_or_deleted_file() {
 		.await
 		.unwrap()
 		.unwrap();
-	assert_eq!(first[0].1, b"abcdefgh");
+	assert_eq!(first.files[0].0.size, 8);
 	scope
 		.cache(key, digest, &json!({"sent":true}))
 		.await
@@ -863,4 +947,180 @@ fn a_working_area_read_in_the_new_schema_reaches_the_strict_legacy_shape() {
 		json!({"query": "x", "mode": "literal", "scope": "working", "glob": null}),
 	);
 	serde_json::from_value::<aidash_domain::capabilities::files::FileSearch>(search).unwrap();
+}
+
+fn reference_document(path: &str, text: &str) -> FileEntry {
+	FileEntry {
+		file_id: aidash_domain::registry::knowledge::delivery::file_id("source", "1.0.0", 0),
+		path: path.into(),
+		digest: aidash_domain::semantic::indexing::content_digest_bytes(text.as_bytes()),
+		size: text.len() as u64,
+		media_type: "text/plain; charset=utf-8".into(),
+		scope: FileScope::ReferenceDocuments,
+		provenance: json!({"kind":"reference_document","source":{"id":"source","version":"1.0.0"},"index":0}),
+	}
+}
+
+#[tokio::test]
+async fn a_reference_document_is_read_in_ranges_by_its_file_id() {
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let document = reference_document("Strategy.pdf", "page one\x0cpage two");
+	scope
+		.contents
+		.insert(document.path.clone(), b"page one\x0cpage two".to_vec());
+	scope.documents = vec![document.clone()];
+	let result = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"scope":"reference_documents","file_id":document.file_id,"representation":"text","max_bytes":8}),
+		"request",
+	)
+	.await
+	.unwrap();
+	assert_eq!(result.result["content"], "page one");
+	assert_eq!(result.result["next_offset"], 8);
+	assert_eq!(result.result["truncated"], true);
+	assert_eq!(scope.document_ranges, [(document.file_id, 0, 8)]);
+	// Reading never opens the whole text.
+	assert_eq!(scope.opens, 0);
+	let unknown = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"scope":"reference_documents","file_id":Uuid::new_v4(),"representation":"text"}),
+		"request",
+	)
+	.await;
+	assert!(matches!(unknown, Err(Error::NotFound(_))), "{unknown:?}");
+}
+
+#[tokio::test]
+async fn a_reference_file_id_is_not_a_reference_document() {
+	let (mut scope, run, file) = invoke_fixture("file_read", json!({}));
+	let result = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"scope":"reference_documents","file_id":file.file_id,"representation":"text"}),
+		"request",
+	)
+	.await;
+	assert!(matches!(result, Err(Error::NotFound(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn a_reference_document_page_image_names_one_page_of_an_unchanged_document() {
+	// Arrange
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let document = reference_document("scan.pdf", "");
+	scope.documents = vec![document.clone()];
+	// Act: no page, then a document that changed since it was listed.
+	let pageless = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"scope":"reference_documents","file_id":document.file_id,"representation":"page_image"}),
+		"request",
+	)
+	.await;
+	let changed = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"scope":"reference_documents","file_id":document.file_id,"representation":"page_image","page":2,"expected_digest":"0".repeat(64)}),
+		"request",
+	)
+	.await;
+	// Assert: both are refused before anything is drawn.
+	assert!(
+		matches!(&pageless, Err(Error::Invalid(message)) if message.starts_with("PAGE_REQUIRED")),
+		"{pageless:?}"
+	);
+	assert!(
+		matches!(&changed, Err(Error::Conflict(message)) if message == "FILE_CHANGED"),
+		"{changed:?}"
+	);
+	assert!(scope.document_ranges.is_empty());
+}
+
+#[tokio::test]
+async fn a_reference_document_page_names_its_agent_version_and_original() {
+	// Arrange
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let document = reference_document("scan.pdf", "");
+	scope.documents = vec![document.clone()];
+	scope.rendered = Some(Vec::new());
+	// Act
+	let result = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"scope":"reference_documents","file_id":document.file_id,"representation":"page_image","page":4}),
+		"request",
+	)
+	.await
+	.unwrap();
+	// Assert: the inference checks both before it sends the page (#1168).
+	assert_eq!(scope.rendered, Some(vec![(document.file_id, 4)]));
+	let selection = &result.result["selection"];
+	assert_eq!(selection["page"], 4);
+	assert_eq!(selection["source_digest"], "b".repeat(64));
+	assert_eq!(
+		selection["reference_document"],
+		json!({"agent_id": run.agent_id, "agent_version": run.agent_version})
+	);
+	assert_eq!(result.result["page_count"], 9);
+}
+
+#[tokio::test]
+async fn a_reference_document_is_never_model_input() {
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let document = reference_document("chart.pdf", "text");
+	scope.documents = vec![document.clone()];
+	let result = invoke(
+		&mut scope,
+		&run,
+		"file_read",
+		json!({"scope":"reference_documents","file_id":document.file_id,"representation":"model_input","expected_digest":document.digest}),
+		"request",
+	)
+	.await;
+	assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn reference_documents_are_searched_and_listed_by_name() {
+	let (mut scope, run, _) = invoke_fixture("file_search", json!({}));
+	let document = reference_document("Strategy.pdf", "intro\nthe needle is here\n");
+	scope.contents.insert(
+		document.path.clone(),
+		b"intro\nthe needle is here\n".to_vec(),
+	);
+	scope.documents = vec![document.clone()];
+	let found = invoke(
+		&mut scope,
+		&run,
+		"file_search",
+		json!({"query":"needle","mode":"literal","scope":"reference_documents"}),
+		"request",
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		found.result["matches"][0]["file_id"],
+		json!(document.file_id)
+	);
+	assert_eq!(found.result["matches"][0]["location"]["line"], 2);
+	let listed = invoke(
+		&mut scope,
+		&run,
+		"file_search",
+		json!({"query":"","mode":"path","scope":"reference_documents"}),
+		"request",
+	)
+	.await
+	.unwrap();
+	assert_eq!(listed.result["matches"][0]["path"], "Strategy.pdf");
+	assert_eq!(scope.reference_queries, 0);
 }

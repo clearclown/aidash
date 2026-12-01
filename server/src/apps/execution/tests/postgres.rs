@@ -1184,6 +1184,7 @@ fn federation(
 				preview: None,
 				dashboard_origin: "http://localhost:3000".into(),
 				transaction_seed_key: [7; 32],
+				upload_expiry_seconds: 86_400,
 			},
 			client: peer_client,
 			notify: Arc::new(tokio::sync::Notify::new()),
@@ -2728,6 +2729,7 @@ fn authenticated_runtime(
 			preview: None,
 			dashboard_origin: "http://localhost:3000".into(),
 			transaction_seed_key: [7; 32],
+			upload_expiry_seconds: 86_400,
 		};
 		runtime.federation.client = http_client;
 		runtime

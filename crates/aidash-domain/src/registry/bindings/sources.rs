@@ -125,7 +125,6 @@ impl NativeContext {
 				let mut seen = BTreeSet::new();
 				let mut paths = BTreeSet::new();
 				if references.is_empty()
-					|| references.len() > crate::capabilities::references::MAX_REFERENCE_FILES
 					|| references.iter().any(|r| {
 						!seen.insert(r.reference_id)
 							|| !paths.insert(r.path.as_str())
@@ -260,10 +259,9 @@ pub(super) fn validate_mounts(contexts: impl IntoIterator<Item = NativeContext>)
 				for attachment in attachments {
 					if !references.insert(attachment.reference_id)
 						|| !reference_paths.insert(attachment.path)
-						|| references.len() > crate::capabilities::references::MAX_REFERENCE_FILES
 					{
 						return Err(Error::Invalid(
-							"ambiguous or excessive aggregate reference Sources".into(),
+							"ambiguous aggregate reference Sources".into(),
 						));
 					}
 				}
@@ -518,8 +516,8 @@ mod tests {
 				.map(|index| format!("docs/たべちゃお {index}.md"))
 				.collect::<Vec<_>>()
 		};
-		reference_source(&paths(256)).validate("source").unwrap();
-		assert!(reference_source(&paths(257)).validate("source").is_err());
+		// No file count cap: the Tenant's storage bounds the files (#1168 decision 5).
+		reference_source(&paths(1000)).validate("source").unwrap();
 		for invalid in [
 			"../escape.md",
 			"/absolute.md",

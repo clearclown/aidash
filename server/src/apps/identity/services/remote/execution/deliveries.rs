@@ -16,7 +16,7 @@ use aidash_domain::{
 		sharing::Recipient,
 		transfer::{Chunk, Description, Identity},
 	},
-	federation::delivery::{self, Limits, Parties, Purpose},
+	federation::delivery::{self, Parties, Purpose},
 	registry::EntityRef,
 };
 use serde_json::json;
@@ -36,7 +36,6 @@ struct Admission {
 	owner: String,
 	thread: Uuid,
 	task_id: Uuid,
-	limits: Limits,
 	staging_seconds: i64,
 }
 
@@ -108,11 +107,6 @@ async fn admit(
 			},
 			thread: task.thread_id,
 			task_id: task.id,
-			limits: Limits {
-				files: profile.limits.share_files,
-				file_bytes: profile.limits.share_file_bytes,
-				bytes: profile.limits.share_bytes,
-			},
 			staging_seconds: profile.staging_seconds as i64,
 		})
 	}
@@ -160,7 +154,7 @@ pub(crate) async fn prepare(
 	key(&input.key)?;
 	let tool = input.purpose.tool();
 	let admission = admit(&f, &admitted, input.grant_id, input.admission_id, tool).await?;
-	deliveries::check_manifest(&input.purpose, &input.files, admission.limits)?;
+	deliveries::check_manifest(&input.purpose, &input.files)?;
 	let id = delivery::delivery_id(input.admission_id, &input.key);
 	let digest = delivery::input_digest(
 		input.grant_id,
@@ -321,9 +315,9 @@ pub(crate) async fn commit(
 		return Err(crate::Error::Forbidden);
 	};
 	let (description, files) =
-		match receiver::staged_files(&repository, &node, identity.clone()).await? {
-			receiver::Staged::Committed(view) => return Ok(view),
-			receiver::Staged::Ready { description, files } => (description, files),
+		match receiver::staged_parts(&repository, &node, identity.clone()).await? {
+			receiver::Parts::Committed(view) => return Ok(view),
+			receiver::Parts::Ready { description, files } => (description, files),
 		};
 	let receipt = post_message(
 		&f,
@@ -354,7 +348,7 @@ async fn post_message(
 	description: &Description,
 	content: &str,
 	descriptions: &BTreeMap<String, String>,
-	files: Vec<(MountedFile, Vec<u8>)>,
+	parts: Vec<Vec<MountedFile>>,
 ) -> Result<Value> {
 	use aidash_application::ports::authorization::commands::effects::RemoteCommandEffects as _;
 	let id = description.transfer_id;
@@ -367,17 +361,70 @@ async fn post_message(
 			.access_mut()
 			.require(&resource, "message.create")
 			.await?;
+		use crate::apps::execution::capabilities::serializers::contracts::FileEntry;
+		use crate::collaboration::attachments::{StoredAttachment, attach_stored, measured};
+		let files = &description.files;
 		let mut attachments = Vec::with_capacity(files.len());
 		let mut stored = Vec::with_capacity(files.len());
-		for (index, (file, bytes)) in files.iter().enumerate() {
+		// Each file is copied from its staged parts into the attachment's object
+		// one part at a time, so no file is held whole (#1168). The staged parts
+		// drew on the delivery's reservation, which the object converts.
+		let mut credit = 0_i64;
+		for (index, (file, file_parts)) in files.iter().zip(parts).enumerate() {
 			let upload = crate::collaboration::ChannelAttachmentUploadQuery {
 				filename: file.path.rsplit('/').next().unwrap_or("").to_owned(),
 				media_type: file.media_type.clone(),
 				idempotency_key: delivery::part_key(id, index),
 				description: descriptions.get(&file.path).cloned(),
 			};
-			let attachment = crate::collaboration::attachments::upload_for_run(
-				&f.store, &mut lease, thread, upload, bytes, None,
+			aidash_domain::threads::channels::validate_attachment_metadata(
+				&upload.filename,
+				&upload.media_type,
+			)?;
+			if file.size == 0 {
+				return Err(crate::Error::Invalid("attachment must not be empty".into()));
+			}
+			credit += i64::try_from(file.size)
+				.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
+			let keep = measured(&upload.media_type, file.size);
+			let mut kept = Vec::new();
+			let mut object = f
+				.store
+				.capabilities
+				.begin_object_converting(
+					lease.access_mut(),
+					None,
+					"thread_attachment",
+					file.size,
+					credit,
+				)
+				.await?;
+			for part in file_parts {
+				let bytes = f
+					.store
+					.capabilities
+					.read(lease.access_mut(), &FileEntry::from(part))
+					.await?;
+				object.write_block(&bytes).await?;
+				if keep {
+					kept.extend_from_slice(&bytes);
+				}
+			}
+			let (object_id, digest) = object
+				.finish(lease.access_mut(), Some(&file.digest))
+				.await?;
+			let attachment = attach_stored(
+				&f.store,
+				&mut lease,
+				thread,
+				upload,
+				StoredAttachment {
+					object_id,
+					digest,
+					size: file.size,
+					kept: keep.then_some(kept),
+				},
+				None,
 			)
 			.await?;
 			attachments.push(attachment.id);

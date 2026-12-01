@@ -1,8 +1,6 @@
 //! Reference bindings pin source digests and require file capability.
 use crate::{Error, Result, registry::AgentConfig};
 
-/// The most Reference files one Agent version can bind across its Sources.
-pub const MAX_REFERENCE_FILES: usize = 256;
 /// The folder an Agent's file tools show a Reference set under, so a Reference
 /// file's path never collides with a path the Agent writes.
 pub const REFERENCE_SET_ROOT: &str = "references";
@@ -20,8 +18,8 @@ pub fn validate_config(config: &AgentConfig) -> Result<()> {
 	let bindings = &config.reference_attachments;
 	let mut seen = std::collections::BTreeSet::new();
 	let mut paths = std::collections::BTreeSet::new();
-	if bindings.len() > MAX_REFERENCE_FILES
-		|| !bindings.is_empty() && !config.core_capabilities.files
+	// No count cap: the Tenant's storage bounds the files themselves (#1168 decision 5).
+	if !bindings.is_empty() && !config.core_capabilities.files
 		|| bindings.iter().any(|r| {
 			!seen.insert(r.reference_id)
 				|| !paths.insert(r.path.as_str())

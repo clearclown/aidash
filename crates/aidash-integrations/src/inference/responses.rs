@@ -104,6 +104,13 @@ pub(crate) fn plan_rejection(status: u16, body: Option<&Value>) -> PlanRejection
 			disposition: None,
 		};
 	}
+	// The input itself was too large: nothing about the Plan Connection is wrong.
+	if let Some(error) = super::unnamed_input_too_large(status, body, false) {
+		return PlanRejection {
+			error,
+			disposition: None,
+		};
+	}
 	let disposition = aidash_domain::plan_connections::classify(status, code, param);
 	let error = match disposition {
 		Disposition::Fail(failure) => Error::Plan(failure),
@@ -280,6 +287,7 @@ impl ModelProvider for ResponsesProvider {
 		})
 		.await
 		.map_err(|_| Error::External("model inference timed out".into()))?
+		.map_err(|error| super::name_input_too_large(error, &self.config))
 	}
 }
 
@@ -301,7 +309,7 @@ impl ResponsesProvider {
 		}
 		for part in &request.content_parts {
 			let modality = match part {
-				ContentPart::Image { .. } => "image",
+				ContentPart::Image { .. } | ContentPart::EncodedImage { .. } => "image",
 				ContentPart::Audio { .. } => {
 					return Err(Error::Plan(Failure::Unsupported(
 						aidash_domain::plan_connections::Unsupported::Input,
@@ -423,7 +431,7 @@ impl ResponsesProvider {
 		}
 		for part in &request.content_parts {
 			let modality = match part {
-				ContentPart::Image { .. } => Some("image"),
+				ContentPart::Image { .. } | ContentPart::EncodedImage { .. } => Some("image"),
 				ContentPart::Audio { .. } => {
 					return Err(Error::Invalid(
 						"The OpenRouter Responses adapter does not accept audio input".into(),
@@ -525,11 +533,7 @@ impl ResponsesProvider {
 		if !response.status().is_success() {
 			let status = response.status().as_u16();
 			let body = crate::response::json::<Value>(response, 16_384).await.ok();
-			return Err(super::rejection(
-				status,
-				body.as_ref(),
-				self.config.provider_credential.is_some(),
-			));
+			return Err(super::rejection(status, body.as_ref(), &self.config));
 		}
 		let result = if streaming {
 			read_stream(response, progress, stall, true).await
@@ -987,6 +991,9 @@ fn stream_failure(error: Option<&Value>) -> Error {
 		Some(code) if code.ends_with("_unavailable") => 503,
 		_ => 502,
 	};
+	if let Some(error) = super::unnamed_input_too_large(status, body.as_ref(), true) {
+		return error;
+	}
 	let rejection = plan_rejection(status, body.as_ref());
 	match rejection.error {
 		Error::External(_) => Error::External(safe_upstream_reason(
@@ -1017,7 +1024,8 @@ fn openrouter_stream_failure(error: Option<&Value>) -> Error {
 			_ if body.as_ref().is_some_and(super::context_overflow) => 400,
 			_ => 502,
 		});
-	super::rejection(status, body.as_ref(), true)
+	// A failure inside an open stream names no model, so it keeps the plain mapping.
+	super::stream_rejection(status, body.as_ref(), true)
 }
 
 fn incomplete(

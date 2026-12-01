@@ -34,8 +34,10 @@ impl Reader {
 		}
 		media_type.starts_with("audio/")
 			&& !matches!(media_type, "audio/wav" | "audio/x-wav")
+			// Any audio the decoder reads converts (#1168): its WAV size follows
+			// from the decoder's duration bound.
 			&& duration_ms.is_some_and(|ms| {
-				ms >= 0 && (ms as u64).saturating_mul(32).saturating_add(44) <= 8 * 1024 * 1024
+				u64::try_from(ms).is_ok_and(|ms| ms <= aidash_integrations::media::MAX_AUDIO_MILLIS)
 			}) && model.require_media_types(["audio/wav"]).is_ok()
 	}
 	fn from_entry(

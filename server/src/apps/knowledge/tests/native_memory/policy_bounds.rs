@@ -378,6 +378,7 @@ pub(super) async fn run_visible(
 			preview: None,
 			dashboard_origin: "http://localhost:3000".into(),
 			transaction_seed_key: [7; 32],
+			upload_expiry_seconds: 86_400,
 			scratch_policy: Default::default(),
 			egress_prices: Default::default(),
 			credential_max_seconds: 90 * 24 * 60 * 60,

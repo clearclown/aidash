@@ -1,3 +1,4 @@
+import { uploadFile } from "../uploads";
 import { ProviderToolActivity } from "../provider-tools";
 import { SafetyStopPanel } from "./safety-stop";
 import { SettingRequest } from "./setting-request";
@@ -68,6 +69,7 @@ import {
 import { GenerationAssignForm } from "../generation";
 import { EntityDetails } from "../entity-details";
 import { ApprovalReviewPanel } from "../approval-review";
+import { DocumentExtraction } from "../agent-documents";
 import { TaskGoal } from "./task-goal";
 import { RunSubnodes } from "./subnodes";
 import {
@@ -103,6 +105,8 @@ export type Selection = {
     unapproved_dependencies: { id: string; version: string }[];
     carried: boolean;
   }[];
+  /** A new Agent version whose uploaded documents are being extracted. */
+  extraction?: { id: string; version: string };
 };
 export function OperationsDialog({
   selection,
@@ -209,6 +213,7 @@ export function OperationsDialog({
                   generate: "generationAssign",
                   entity: "register",
                   registrationCarry: "register",
+                  documentExtraction: "register",
                 } as Record<string, string>
               )[d.kind] ?? d.kind,
             )
@@ -223,6 +228,12 @@ export function OperationsDialog({
           <Hint>{copy.deploymentAdministratorExecution}</Hint>
         ) : (
           <>
+            {d.extraction && (
+              <DocumentExtraction
+                id={d.extraction.id}
+                version={d.extraction.version}
+              />
+            )}
             {d.kind === "registrationCarry" &&
               d.entity &&
               data.access.kind === "subject" &&
@@ -817,11 +828,8 @@ function RunPanel({
                   if (!uploaded) {
                     setUploading(true);
                     uploaded = (
-                      await channelAttachmentUpload(run.thread_id, entry.file, {
-                        filename: entry.file.name,
-                        media_type:
-                          entry.file.type || "application/octet-stream",
-                        idempotency_key: entry.key,
+                      await channelAttachmentUpload(run.thread_id, {
+                        upload_id: await uploadFile(entry.file),
                       })
                     ).id;
                     setFiles((current) =>

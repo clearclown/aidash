@@ -256,6 +256,160 @@ pub async fn request(
 	json_response(method, path, response.status_code(), response.body())
 }
 
+/// Sends one tus 1.0 request (ADR 0168) with the Subject token.
+#[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
+pub async fn tus_request(
+	app: &TestApplication,
+	token: &str,
+	method: &str,
+	path: &str,
+	headers: &[(&str, &str)],
+	body: &[u8],
+) -> reinhardt::test::TestResponse {
+	let mut request = app
+		.api_http
+		.request(method.parse().unwrap(), path)
+		.header("Authorization", format!("Bearer {token}"))
+		.header("Tus-Resumable", "1.0.0")
+		.body(bytes::Bytes::copy_from_slice(body));
+	for (name, value) in headers {
+		request = request.header(*name, *value);
+	}
+	request.send().await.unwrap()
+}
+
+/// `Upload-Metadata` for a file name, media type and the SHA-256 of `bytes`.
+#[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
+pub fn tus_metadata(filename: &str, media_type: &str, bytes: &[u8]) -> String {
+	use base64::Engine as _;
+	let encode = |value: &str| base64::engine::general_purpose::STANDARD.encode(value);
+	format!(
+		"filename {},filetype {},sha256 {}",
+		encode(filename),
+		encode(media_type),
+		encode(&aidash_server::capabilities::objects::digest(bytes))
+	)
+}
+
+/// Uploads `bytes` through tus 1.0 in parts of at most `part` bytes and
+/// returns the upload id.
+#[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
+pub async fn tus_upload_in_parts(
+	app: &TestApplication,
+	token: &str,
+	filename: &str,
+	media_type: &str,
+	bytes: &[u8],
+	part: usize,
+) -> Uuid {
+	let length = bytes.len().to_string();
+	let metadata = tus_metadata(filename, media_type, bytes);
+	let created = tus_request(
+		app,
+		token,
+		"POST",
+		"/api/uploads",
+		&[("Upload-Length", &length), ("Upload-Metadata", &metadata)],
+		&[],
+	)
+	.await;
+	assert_eq!(
+		created.status_code(),
+		201,
+		"{}",
+		String::from_utf8_lossy(created.body())
+	);
+	let location = created.header("Location").unwrap().to_owned();
+	let id: Uuid = location
+		.strip_prefix("/api/uploads/")
+		.unwrap()
+		.parse()
+		.unwrap();
+	let mut offset = 0;
+	while offset < bytes.len() {
+		let end = (offset + part.max(1)).min(bytes.len());
+		let at = offset.to_string();
+		let response = tus_request(
+			app,
+			token,
+			"PATCH",
+			&location,
+			&[
+				("Upload-Offset", &at),
+				("Content-Type", "application/offset+octet-stream"),
+			],
+			&bytes[offset..end],
+		)
+		.await;
+		assert_eq!(
+			response.status_code(),
+			204,
+			"{}",
+			String::from_utf8_lossy(response.body())
+		);
+		assert_eq!(
+			response.header("Upload-Offset"),
+			Some(end.to_string().as_str())
+		);
+		offset = end;
+	}
+	id
+}
+
+/// Uploads `bytes` through tus 1.0 in one part and returns the upload id.
+#[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
+pub async fn tus_upload(
+	app: &TestApplication,
+	token: &str,
+	filename: &str,
+	media_type: &str,
+	bytes: &[u8],
+) -> Uuid {
+	tus_upload_in_parts(app, token, filename, media_type, bytes, bytes.len()).await
+}
+
+/// Uploads `bytes` and attaches them to `thread`; the body is the attachment.
+#[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
+pub async fn tus_attach(
+	app: &TestApplication,
+	token: &str,
+	thread: &str,
+	filename: &str,
+	media_type: &str,
+	bytes: &[u8],
+) -> (u16, Value) {
+	let upload_id = tus_upload(app, token, filename, media_type, bytes).await;
+	request(
+		app,
+		token,
+		"POST",
+		&format!("/api/threads/{thread}/attachments"),
+		serde_json::json!({"upload_id": upload_id}),
+	)
+	.await
+}
+
+/// Uploads `bytes` and makes them a Reference file. The body is the
+/// `ReferenceAdded` answer: `reference`, `reused` and `attachment`.
+#[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
+pub async fn tus_reference(
+	app: &TestApplication,
+	token: &str,
+	filename: &str,
+	media_type: &str,
+	bytes: &[u8],
+) -> (u16, Value) {
+	let upload_id = tus_upload(app, token, filename, media_type, bytes).await;
+	request(
+		app,
+		token,
+		"POST",
+		"/api/references",
+		serde_json::json!({"upload_id": upload_id}),
+	)
+	.await
+}
+
 /// Every row of `GET /api/registry/versions` for `node`, read page by page: the
 /// built-in definitions alone can fill the first page of 100.
 #[allow(dead_code)] // Shared fixtures are used by different integration-test binaries.
@@ -618,7 +772,12 @@ fn json_response(method: &str, path: &str, status: u16, body: &[u8]) -> (u16, Va
 	} else {
 		(
 			status,
-			serde_json::from_slice(body).expect("JSON endpoint response"),
+			serde_json::from_slice(body).unwrap_or_else(|error| {
+				panic!(
+					"JSON endpoint response for {method} {path} ({status}): {error}: {}",
+					String::from_utf8_lossy(&body[..body.len().min(512)])
+				)
+			}),
 		)
 	}
 }
@@ -1238,6 +1397,7 @@ pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client)
 				preview: None,
 				dashboard_origin: "http://localhost:3000".into(),
 				transaction_seed_key: [7; 32],
+				upload_expiry_seconds: 86_400,
 			},
 			client: http_client,
 			notify: Arc::new(tokio::sync::Notify::new()),

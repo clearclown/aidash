@@ -46,6 +46,7 @@ fn openapi_for(offering: aidash_domain::offering::Offering) -> Result<OpenApiSch
 	let mut contracts = Contracts::default();
 	apps::identity::serializers::openapi::register(&mut contracts, &mut document)?;
 	apps::drives::views::openapi(&mut contracts, &mut document)?;
+	apps::uploads::views::openapi(&mut contracts, &mut document)?;
 	apps::execution::capabilities::serializers::openapi::register(&mut contracts, &mut document)?;
 	apps::workspaces::serializers::openapi::register(&mut contracts, &mut document)?;
 	apps::execution::generation::serializers::openapi::register(&mut contracts, &mut document)?;
@@ -286,16 +287,19 @@ impl Contracts {
 		);
 		Ok(())
 	}
-	pub fn binary_request<E: EndpointInfo>(
+	/// A request body of raw bytes with its own media type, such as a tus
+	/// PATCH's `application/offset+octet-stream`.
+	pub fn binary_request_as<E: EndpointInfo>(
 		&mut self,
 		document: &mut OpenApiSchema,
 		_endpoint: impl FnOnce() -> E,
+		media_type: &str,
 	) -> Result<()> {
 		let schema = from_value::<RefOr<Schema>>(json!({"type":"string", "format":"binary"}))?;
 		self.operation::<E>(document)?.request_body = Some(
 			RequestBodyBuilder::new()
 				.required(Some(Required::True))
-				.content("application/octet-stream", MediaType::new(Some(schema)))
+				.content(media_type, MediaType::new(Some(schema)))
 				.build(),
 		);
 		Ok(())

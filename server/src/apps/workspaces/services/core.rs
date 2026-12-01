@@ -9,8 +9,8 @@ pub mod history;
 pub mod posting;
 
 pub use crate::apps::workspaces::serializers::{
-	ChannelAttachment, ChannelAttachmentUploadQuery, ChannelHistoryQuery, ChannelMessage,
-	ChannelMessageInput, ChannelMessagePage,
+	ChannelAttachment, ChannelAttachmentFromUpload, ChannelAttachmentUploadQuery,
+	ChannelHistoryQuery, ChannelMessage, ChannelMessageInput, ChannelMessagePage,
 };
 
 #[path = "entities.rs"]

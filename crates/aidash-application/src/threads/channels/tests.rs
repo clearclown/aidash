@@ -161,7 +161,7 @@ impl ChannelScope for Fixture {
 		_: &str,
 		_: &AttachmentUpload<'_>,
 		_: &str,
-		_: &[u8],
+		_: AttachmentContent<'_>,
 	) -> Result<Option<AttachmentState>> {
 		self.record("attachment.insert")?;
 		Ok(None)
@@ -701,4 +701,56 @@ async fn an_unposted_upload_of_someone_else_is_not_found() {
 	// Assert
 	assert!(matches!(result, Err(Error::NotFound(_))), "{result:?}");
 	assert!(scope.described.is_none());
+}
+
+/// ADR 0168: a finished upload is attached by its stored object; a replay is
+/// recognised by its digest, without reading the bytes back.
+#[rstest]
+#[tokio::test]
+async fn a_stored_upload_replay_compares_its_digest_without_reading_bytes() {
+	let key = Uuid::from_u128(100);
+	let mut scope = Fixture {
+		stored: Some(attachment(key)),
+		..Default::default()
+	};
+	let input = || AttachmentUpload {
+		filename: "10.txt",
+		media_type: "text/plain",
+		idempotency_key: key,
+		measurements: MediaMeasurements::default(),
+		description: None,
+	};
+	let digest = format!("{:x}", Sha256::digest(b"x"));
+	let same = upload_stored(
+		&mut scope,
+		thread(),
+		input(),
+		&digest,
+		Uuid::from_u128(5),
+		1,
+	)
+	.await
+	.unwrap();
+	assert_eq!(same.id, Uuid::from_u128(10));
+	assert_eq!(
+		scope.calls,
+		vec!["attachment.insert", "attachment.existing"]
+	);
+
+	let changed = upload_stored(
+		&mut scope,
+		thread(),
+		input(),
+		&"0".repeat(64),
+		Uuid::nil(),
+		1,
+	)
+	.await;
+	assert!(
+		matches!(changed, Err(Error::Conflict(ref value)) if value == "attachment idempotency key was reused with different content or metadata")
+	);
+	let empty = upload_stored(&mut scope, thread(), input(), &digest, Uuid::nil(), 0).await;
+	assert!(
+		matches!(empty, Err(Error::Invalid(ref value)) if value == "attachment must not be empty")
+	);
 }

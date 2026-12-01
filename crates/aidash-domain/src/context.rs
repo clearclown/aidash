@@ -472,7 +472,19 @@ use serde_json::{Value, json};
 // Conservative upper bound for mixed-language text, not a provider tokenizer.
 // The budget includes system instructions, tools, thread and output reserve.
 pub fn estimated_tokens(value: &str) -> usize {
-	value.len()
+	estimated_tokens_for_bytes(value.len() as u64)
+}
+
+/// [`estimated_tokens`] for UTF-8 text known only by its byte length, such
+/// as a stored Reference Document text that is not loaded.
+pub fn estimated_tokens_for_bytes(bytes: u64) -> usize {
+	usize::try_from(bytes).unwrap_or(usize::MAX)
+}
+
+/// The most bytes [`estimated_tokens`] counts as at most `tokens`. It is that
+/// estimator's inverse, so a change there (#1172) must change this with it.
+pub fn bytes_within_tokens(tokens: usize) -> usize {
+	tokens
 }
 
 /// Estimate how much one durable event adds to a complete provider request,

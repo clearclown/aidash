@@ -1151,7 +1151,23 @@ impl ScratchServices for NativeScratchServices<'_> {
 		access: &mut Access,
 		_: &NodeName,
 	) -> aidash_application::Result<(ScratchCeilings, HostAllowlist)> {
-		Ok(effective_policy(self.policy, &access.identity.tenant))
+		let tenant = access.identity.tenant.clone();
+		let (mut ceilings, hosts) = effective_policy(self.policy, &tenant);
+		// A Deployment Administrator's override for the Tenant, then the
+		// Deployment's row, then `[deployment]`; unset is no ceiling (#1168).
+		let file = aidash_domain::capacity::DeploymentCapacity {
+			scratch_capacity_bytes: ceilings.capacity_bytes,
+			..Default::default()
+		};
+		ceilings.capacity_bytes = crate::apps::execution::repositories::capacity_limits::effective(
+			access.tx.native_mut(),
+			&tenant,
+			&file,
+		)
+		.await
+		.map_err(aidash_application::Error::from)?
+		.scratch_capacity_bytes;
+		Ok((ceilings, hosts))
 	}
 
 	async fn validate_runtime(

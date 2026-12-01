@@ -722,31 +722,54 @@ impl Environment<'_> {
 					}) = &native
 					{
 						let tenant = self.federation.store.run_tenant(run.id).await?;
-						let own = crate::knowledge::load(
-							&self.federation.registry,
-							&tenant,
-							&binding.definition,
-						)
-						.await?;
-						for (index, item) in own
-							.as_array()
-							.ok_or_else(|| {
-								aidash_application::Error::Invalid(
-									"private source is not a document list".into(),
-								)
-							})?
-							.iter()
-							.enumerate()
+						// A table of contents places each of this Source's
+						// documents on its own line, if it is listed (#624).
+						if let Some(lines) =
+							content.get("table_of_contents").and_then(Value::as_array)
 						{
-							let pointer = format!("/{}", reference_offset + index);
-							if content.pointer(&pointer) != Some(item) {
-								return Err(aidash_application::Error::Conflict(
-									"private source document placement changed".into(),
-								));
+							let own = self
+								.federation
+								.registry
+								.reference_listed(
+									&tenant,
+									std::slice::from_ref(&binding.definition),
+									false,
+								)
+								.await?;
+							for item in &own {
+								let line = aidash_domain::registry::knowledge::delivery::line(item);
+								if let Some(position) =
+									lines.iter().position(|shown| shown.as_str() == Some(&line))
+								{
+									paths.push(format!("/table_of_contents/{position}"));
+								}
 							}
-							paths.push(pointer);
+						} else {
+							let own = self
+								.federation
+								.registry
+								.reference_listed(
+									&tenant,
+									std::slice::from_ref(&binding.definition),
+									true,
+								)
+								.await?
+								.into_iter()
+								.map(|item| item.document)
+								.collect::<Vec<_>>();
+							let own = aidash_domain::registry::knowledge::visible_documents(&own)?;
+							let own = own.as_array().expect("visible documents are a list");
+							for index in 0..own.len() {
+								let pointer = format!("/{}", reference_offset + index);
+								if content.pointer(&pointer) != Some(&own[index]) {
+									return Err(aidash_application::Error::Conflict(
+										"private source document placement changed".into(),
+									));
+								}
+								paths.push(pointer);
+							}
+							reference_offset += own.len();
 						}
-						reference_offset += own.as_array().unwrap().len();
 					}
 				}
 				Slot::ReferenceImages => {

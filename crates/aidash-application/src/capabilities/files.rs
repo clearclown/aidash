@@ -3,6 +3,7 @@ use super::pod::files as pod_files;
 use crate::{
 	Error, Result,
 	ports::capabilities::{
+		execution_pod::ManifestFile,
 		files::{Action, FileScopePort, VerifiedFile},
 		pod_operations::PodContext,
 	},
@@ -316,9 +317,6 @@ async fn prepare_pod_file(
 				.as_str()
 				.ok_or_else(|| Error::Invalid("patch must be a string".into()))?
 				.to_owned();
-			if patch.len() > scope.limits()?.patch_bytes {
-				return Err(Error::Invalid("PATCH_BYTE_LIMIT".into()));
-			}
 			let digest =
 				aidash_domain::registry::rules::digest(&json!(["scratch_patch", run.id, patch]));
 			require_scratch_write(scope, run, area).await?;
@@ -371,14 +369,10 @@ impl DeferredPodFile {
 			PodFile::Read(read, bytes) => {
 				PodFileResult::Read(pod_files::read(pod, read, bytes).await?)
 			}
-			PodFile::Search(search, limits) => PodFileResult::Read(
-				tokio::time::timeout(
-					std::time::Duration::from_secs(limits.search_seconds),
-					pod_files::search(pod, search, limits.search_matches, limits.search_bytes),
-				)
-				.await
-				.map_err(|_| Error::Invalid("SEARCH_TIME_LIMIT".into()))??,
-			),
+			// The Runner stops at the slice and answers with a cursor; it never refuses for time.
+			PodFile::Search(search, limits) => {
+				PodFileResult::Read(pod_files::search(pod, search, limits).await?)
+			}
 			PodFile::Patch {
 				patch,
 				key,
@@ -483,53 +477,212 @@ async fn dispatch(
 				)
 				.await?
 		}
+		"file_read" if input["scope"] == "reference_documents" => {
+			let mut input = input;
+			if let Some(object) = input.as_object_mut() {
+				object.remove("scope");
+			}
+			let selection: FileRead =
+				serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+			if matches!(selection.representation, Representation::ModelInput) {
+				return Err(Error::Invalid(
+					"REPRESENTATION_UNAVAILABLE: a Reference Document is read as text, metadata or a page image"
+						.into(),
+				));
+			}
+			let documents = reference_documents(scope, run, area).await?;
+			if matches!(selection.representation, Representation::PageImage) {
+				return reference_document_page(scope, run, &documents, selection).await;
+			}
+			read(scope, &documents, selection).await?
+		}
 		"file_read" => {
 			let selection: FileRead =
 				serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
 			let config = settings(scope, run).await?;
 			let mut references = area.clone();
 			references.manifest = json!(scope.bound_references(&config).await?);
+			if matches!(selection.representation, Representation::PageImage) {
+				return page_image(scope, run, &references, selection).await;
+			}
 			if matches!(selection.representation, Representation::ModelInput) {
 				let file = files(&references)?
 					.into_iter()
 					.find(|file| file.file_id == selection.file_id)
 					.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
 				ContentPart::modality_for_media_type(&file.media_type)?;
-				let agent = AgentConfig::from_snapshot(scope.binding_snapshot()?)?;
-				let entry = scope
-					.entry(agent.required_model()?, "registry.read")
-					.await?;
-				let effective = scope
-					.effective(&EntityRef {
-						id: entry.id,
-						version: entry.version,
-					})
-					.await?;
-				let model: ModelConfig = ModelConfig::from_stored(effective.config)?;
-				model.require_media_types([file.media_type.as_str()])?;
+				run_model(scope, run)
+					.await?
+					.require_media_types([file.media_type.as_str()])?;
 			}
 			read(scope, &references, selection).await?
 		}
 		"file_search" => {
 			let selection: FileSearch =
 				serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+			if selection.scope == FileScope::ReferenceDocuments {
+				let documents = reference_documents(scope, run, area).await?;
+				// As for Reference files: the search returns at its slice with a
+				// cursor (#1168 decision 10); this only ends a stalled read.
+				let stalled = 2 * scope.limits()?.search_seconds;
+				return tokio::time::timeout(
+					std::time::Duration::from_secs(stalled),
+					search(scope, &documents, selection),
+				)
+				.await
+				.map_err(|_| {
+					Error::Invalid(format!(
+						"SEARCH_STALLED: a Reference Document did not answer within {stalled} s; retry"
+					))
+				})?;
+			}
 			if selection.scope != FileScope::References {
 				return Err(Error::Invalid(
-					"file_search addresses the Scratch Space or the Run's Reference set".into(),
+					"file_search addresses the Scratch Space, the Run's Reference set or its Reference Documents".into(),
 				));
 			}
 			let config = settings(scope, run).await?;
 			let mut references = area.clone();
 			references.manifest = json!(scope.bound_references(&config).await?);
+			// The search returns at its slice with a cursor. This guard only ends a
+			// search whose file stopped answering mid-read, after twice the slice.
+			let stalled = 2 * scope.limits()?.search_seconds;
 			tokio::time::timeout(
-				std::time::Duration::from_secs(scope.limits()?.search_seconds),
+				std::time::Duration::from_secs(stalled),
 				search(scope, &references, selection),
 			)
 			.await
-			.map_err(|_| Error::Invalid("SEARCH_TIME_LIMIT".into()))??
+			.map_err(|_| {
+				Error::Invalid(format!(
+					"SEARCH_STALLED: a Reference file did not answer within {stalled} s; retry"
+				))
+			})??
 		}
 		_ => return Err(Error::Forbidden),
 	})
+}
+/// The model the Run uses: its Task Model when one was selected, else its
+/// Agent version's model, as the admitted Binding snapshot pinned them.
+async fn run_model(scope: &mut dyn FileScopePort, _run: &RunMetadata) -> Result<ModelConfig> {
+	scope
+		.binding_snapshot()?
+		.model()
+		.ok_or_else(|| Error::NotFound("the Run has no model".into()))
+}
+/// Draw one page of a Reference PDF and select it for the next inference
+/// (#1168 decision 8). Pages a PDF's text layer lacks, such as scans and
+/// figures, become readable this way.
+async fn page_image(
+	scope: &mut dyn FileScopePort,
+	run: &RunMetadata,
+	references: &Area,
+	input: FileRead,
+) -> Result<Value> {
+	use aidash_domain::capabilities::extraction::PAGE_IMAGE_MEDIA_TYPE;
+	let page = requested_page(&input)?;
+	let file = files(references)?
+		.into_iter()
+		.find(|file| file.file_id == input.file_id)
+		.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
+	require_usable(scope, &file).await?;
+	if input
+		.expected_digest
+		.as_ref()
+		.is_some_and(|digest| digest != &file.digest)
+	{
+		return Err(Error::Conflict("FILE_CHANGED".into()));
+	}
+	if file.media_type != "application/pdf" {
+		return Err(Error::Invalid(
+			"PAGE_IMAGE_UNSUPPORTED: page images are drawn from PDF files".into(),
+		));
+	}
+	run_model(scope, run)
+		.await?
+		.require_media_types([PAGE_IMAGE_MEDIA_TYPE])?;
+	let rendered = scope.render_page(&file, page).await?;
+	let selection = aidash_domain::media::PageImageSelection {
+		page_image: rendered.digest.clone(),
+		page,
+		source_path: file.path.clone(),
+		source_digest: file.digest.clone(),
+		drive_entry: None,
+		reference_document: None,
+	};
+	Ok(
+		json!({"metadata":file,"page":page,"page_count":rendered.page_count,
+		"image":{"media_type":PAGE_IMAGE_MEDIA_TYPE,"size":rendered.size,"digest":rendered.digest,
+			"dpi":aidash_domain::capabilities::extraction::PAGE_IMAGE_DPI},
+		"selection":selection}),
+	)
+}
+/// The one page a `page_image` read draws, counted from 1.
+fn requested_page(input: &FileRead) -> Result<u32> {
+	let page = input.page.filter(|page| *page >= 1).ok_or_else(|| {
+		Error::Invalid("PAGE_REQUIRED: page_image draws one page; give page, counted from 1".into())
+	})?;
+	if input.offset.is_some() || input.max_bytes.is_some() {
+		return Err(Error::Invalid(
+			"a page image has no read range; give page instead".into(),
+		));
+	}
+	Ok(page)
+}
+/// Draw one page of a Reference Document's PDF original for the next
+/// inference (#1168 decisions 8, 15). Only Runs of the document's Agent
+/// version see the page, which the inference checks again.
+async fn reference_document_page(
+	scope: &mut dyn FileScopePort,
+	run: &RunMetadata,
+	documents: &Area,
+	input: FileRead,
+) -> Result<Value> {
+	use aidash_domain::capabilities::extraction::PAGE_IMAGE_MEDIA_TYPE;
+	let page = requested_page(&input)?;
+	let file = files(documents)?
+		.into_iter()
+		.find(|file| file.file_id == input.file_id)
+		.ok_or_else(|| Error::NotFound("file unavailable".into()))?;
+	if input
+		.expected_digest
+		.as_ref()
+		.is_some_and(|digest| digest != &file.digest)
+	{
+		return Err(Error::Conflict("FILE_CHANGED".into()));
+	}
+	run_model(scope, run)
+		.await?
+		.require_media_types([PAGE_IMAGE_MEDIA_TYPE])?;
+	let (original, rendered) = scope.render_reference_document_page(&file, page).await?;
+	let selection = aidash_domain::media::PageImageSelection {
+		page_image: rendered.digest.clone(),
+		page,
+		source_path: file.path.clone(),
+		source_digest: original.digest,
+		drive_entry: None,
+		reference_document: Some(aidash_domain::media::ReferenceDocumentSource {
+			agent_id: run.agent_id.clone(),
+			agent_version: run.agent_version.clone(),
+		}),
+	};
+	Ok(
+		json!({"metadata":file,"page":page,"page_count":rendered.page_count,
+		"image":{"media_type":PAGE_IMAGE_MEDIA_TYPE,"size":rendered.size,"digest":rendered.digest,
+			"dpi":aidash_domain::capabilities::extraction::PAGE_IMAGE_DPI},
+		"selection":selection}),
+	)
+}
+/// The Run's Reference Documents as an Area manifest, under the Run's current
+/// settings: only Runs of the Agent version whose Sources hold them see them.
+async fn reference_documents(
+	scope: &mut dyn FileScopePort,
+	run: &RunMetadata,
+	area: &Area,
+) -> Result<Area> {
+	settings(scope, run).await?;
+	let mut documents = area.clone();
+	documents.manifest = json!(scope.reference_documents(run).await?);
+	Ok(documents)
 }
 /// Shape a tool result as the Envelope Agents read.
 pub fn envelope(
@@ -597,29 +750,40 @@ pub async fn read(scope: &mut dyn FileScopePort, area: &Area, input: FileRead) -
 				"model input requires an exact digest and no read range".into(),
 			));
 		}
-		if file.size > 8 * 1024 * 1024 {
-			return Err(Error::Invalid(
-				"model media input exceeds byte limit".into(),
-			));
-		}
+		// No size is checked beforehand: a provider that refuses the size says so
+		// as `provider_input_too_large` (#1168 decision 12).
 		ContentPart::modality_for_media_type(&file.media_type)?;
 		return Ok(json!({"metadata":file,"digest":file.digest,"truncated":false}));
 	}
 	if matches!(input.representation, Representation::Metadata) {
 		return Ok(json!({"metadata":file,"digest":file.digest,"truncated":false}));
 	}
+	if matches!(input.representation, Representation::PageImage) || input.page.is_some() {
+		return Err(Error::Invalid(
+			"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Reference files".into(),
+		));
+	}
 	let offset = input.offset.unwrap_or(0);
-	let limit = input.max_bytes.unwrap_or(scope.limits()?.read_bytes);
-	if limit == 0 || limit > scope.limits()?.read_bytes || offset as u64 > file.size {
+	// A larger request reads the Run's most; `truncated` and `next_offset` say
+	// where the rest starts (#1168 decision 9).
+	let read_bytes = scope.limits()?.read_bytes;
+	let limit = input.max_bytes.unwrap_or(read_bytes).min(read_bytes);
+	if limit == 0 || offset as u64 > file.size {
 		return Err(Error::Invalid("INVALID_READ_RANGE".into()));
 	}
-	let mut object = tokio::time::timeout(
-		std::time::Duration::from_secs(scope.limits()?.search_seconds),
-		scope.open(&file),
-	)
-	.await
-	.map_err(|_| Error::Invalid("READ_TIME_LIMIT".into()))??;
-	let bytes = object.read_range(offset as u64, limit as u64).await?;
+	let bytes = if file.scope == FileScope::ReferenceDocuments {
+		scope
+			.reference_document_range(&file, offset as u64, limit as u64)
+			.await?
+	} else {
+		let mut object = tokio::time::timeout(
+			std::time::Duration::from_secs(scope.limits()?.search_seconds),
+			scope.open(&file),
+		)
+		.await
+		.map_err(|_| Error::Invalid("READ_TIME_LIMIT".into()))??;
+		object.read_range(offset as u64, limit as u64).await?
+	};
 	let text = match std::str::from_utf8(&bytes) {
 		Ok(text) => text,
 		Err(error) if error.error_len().is_none() => {
@@ -646,11 +810,12 @@ pub async fn search(
 	area: &Area,
 	input: FileSearch,
 ) -> Result<Value> {
-	let limit = input.limit.unwrap_or(scope.limits()?.search_matches);
+	// Without a limit a page holds as many results as its bytes allow.
+	let limit = input.limit.unwrap_or(usize::MAX);
 	// An empty query lists paths; only path mode has a meaning for it.
 	if (input.query.is_empty() && !matches!(input.mode, SearchMode::Path))
 		|| input.query.len() > 1024
-		|| !(1..=scope.limits()?.search_matches).contains(&limit)
+		|| limit == 0
 	{
 		return Err(Error::Invalid("INVALID_SEARCH_BUDGET".into()));
 	}
@@ -711,9 +876,9 @@ pub async fn search(
 		BTreeSet::new()
 	};
 	let started = std::time::Instant::now();
-	// Stop early enough to return what was found before the caller's timeout,
-	// with a cursor to continue. Always make some progress first.
-	let budget = std::time::Duration::from_secs(scope.limits()?.search_seconds).mul_f32(0.8);
+	// Return what was found when the slice ends, with a cursor to continue.
+	// Always make some progress first.
+	let budget = std::time::Duration::from_secs(scope.limits()?.search_seconds);
 	let mut scanned = false;
 	let mut matches = vec![];
 	let mut unavailable: Vec<Value> = vec![];
@@ -888,7 +1053,24 @@ impl VerifiedFile for MemoryReader {
 		self.offset = self.bytes.len().min(self.offset + count);
 	}
 }
-/// Read a stable snapshot of each requested Scratch Space file.
+/// The Scratch Space files a message attaches. Each is named by its size and
+/// digest here and read part by part as it is sent, so no file is held whole
+/// (#1168); what arrives must match the digest.
+pub struct MessageFiles {
+	pub pod: PodContext,
+	pub files: Vec<(FileEntry, ManifestFile)>,
+}
+impl MessageFiles {
+	/// The bytes of file `index` from `offset`, at most one Runner part.
+	pub async fn part(&self, index: usize, offset: u64) -> Result<Vec<u8>> {
+		let (_, file) = self
+			.files
+			.get(index)
+			.ok_or_else(|| Error::Invalid("message file index out of range".into()))?;
+		pod_files::read_part(&self.pod, file, offset).await
+	}
+}
+/// Name each requested Scratch Space file for a message.
 /// A committed message receipt is checked before reading mutable files; the
 /// owner must cache the receipt in the same transaction as the message.
 pub async fn snapshot_message_files_once(
@@ -898,7 +1080,7 @@ pub async fn snapshot_message_files_once(
 	digest: &str,
 	committed: bool,
 	paths: &[String],
-) -> Result<Option<Vec<(FileEntry, Vec<u8>)>>> {
+) -> Result<Option<MessageFiles>> {
 	if scope.cached(key, digest).await?.is_some() || committed {
 		return Ok(None);
 	}
@@ -909,10 +1091,9 @@ pub async fn snapshot_message_files(
 	scope: &mut dyn FileScopePort,
 	run: &RunMetadata,
 	paths: &[String],
-) -> Result<Vec<(FileEntry, Vec<u8>)>> {
-	if paths.len() > 8 {
-		return Err(Error::Invalid("at most 8 attachments".into()));
-	}
+) -> Result<MessageFiles> {
+	// No count or size cap: Tenant storage bounds the attachments these become
+	// (#1168 decision 12).
 	if !settings(scope, run).await?.core_capabilities.files {
 		return Err(Error::Forbidden);
 	}
@@ -920,26 +1101,30 @@ pub async fn snapshot_message_files(
 		.pod(run)
 		.await?
 		.ok_or_else(|| Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into()))?;
-	let mut result = Vec::with_capacity(paths.len());
-	let mut remaining = 8 * 1024 * 1024;
+	let mut files = Vec::with_capacity(paths.len());
 	for path in paths {
-		let (digest, bytes) = pod_files::read_snapshot(&pod, path, remaining).await?;
-		remaining -= bytes.len() as u64;
+		let file = pod_files::snapshot_file(&pod, path).await?;
+		// The first part tells an image by its signature.
+		let head = if file.size == 0 {
+			Vec::new()
+		} else {
+			pod_files::read_part(&pod, &file, 0).await?
+		};
 		let entry = FileEntry {
 			file_id: Uuid::new_v4(),
 			path: path.clone(),
-			digest,
-			size: bytes.len() as u64,
+			digest: file.sha256.clone(),
+			size: file.size,
 			scope: FileScope::Received,
 			// Generated media and saved HTML open by type in File preview.
-			media_type: aidash_domain::provider::generated_file_media_type(path, &bytes)
+			media_type: aidash_domain::provider::generated_file_media_type(path, &head)
 				.unwrap_or("application/octet-stream")
 				.into(),
 			provenance: json!({"kind":"scratch", "scratch_space_id":pod.scratch_space_id()}),
 		};
-		result.push((entry, bytes));
+		files.push((entry, file));
 	}
-	Ok(result)
+	Ok(MessageFiles { pod, files })
 }
 #[cfg(test)]
 mod tests;

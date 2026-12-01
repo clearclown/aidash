@@ -8,7 +8,6 @@ use uuid::Uuid;
 use crate::{Error, Result, nodes::NodeName};
 
 const GIB: u64 = 1024 * 1024 * 1024;
-const MAX_CAPACITY_BYTES: u64 = 1024 * GIB;
 
 pub type ScratchSpaceId = Uuid;
 
@@ -105,7 +104,10 @@ impl Default for ScratchSettings {
 /// Effective Deployment ceilings and operator decisions for this Tenant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ScratchCeilings {
-	pub capacity_bytes: u64,
+	/// The largest capacity a Tenant may set; `None` is no ceiling (#1168
+	/// decision 4). It is checked when settings change and never shrinks a
+	/// volume that exists.
+	pub capacity_bytes: Option<u64>,
 	pub cpu_millis: u32,
 	pub memory_bytes: u64,
 	pub daily_sent_bytes: u64,
@@ -117,7 +119,7 @@ pub struct ScratchCeilings {
 impl Default for ScratchCeilings {
 	fn default() -> Self {
 		Self {
-			capacity_bytes: MAX_CAPACITY_BYTES,
+			capacity_bytes: None,
 			cpu_millis: 8000,
 			memory_bytes: 32 * GIB,
 			daily_sent_bytes: 1024 * GIB,
@@ -258,7 +260,6 @@ impl ScratchSettings {
 	/// Settings enforced for use under the current operator and Tenant limits.
 	pub fn effective_for(&self, ceilings: &ScratchCeilings, tenant_hosts: &HostAllowlist) -> Self {
 		let mut effective = self.clone();
-		effective.capacity_bytes = effective.capacity_bytes.min(ceilings.capacity_bytes);
 		effective.cpu_millis = effective.cpu_millis.min(ceilings.cpu_millis);
 		effective.memory_bytes = effective.memory_bytes.min(ceilings.memory_bytes);
 		effective.daily_sent_bytes = effective
@@ -272,8 +273,29 @@ impl ScratchSettings {
 	}
 
 	/// Default settings restricted to the current operator and Tenant limits.
+	/// A new space starts at the 100 GiB default, or at the ceiling when
+	/// that is lower.
 	pub fn for_policy(ceilings: &ScratchCeilings, tenant_hosts: &HostAllowlist) -> Self {
-		Self::for_tenant(tenant_hosts).effective_for(ceilings, tenant_hosts)
+		let mut settings = Self::for_tenant(tenant_hosts).effective_for(ceilings, tenant_hosts);
+		if let Some(ceiling) = ceilings.capacity_bytes {
+			settings.capacity_bytes = settings.capacity_bytes.min(ceiling);
+		}
+		settings
+	}
+
+	/// Recheck a space that exists against the current limits. A capacity
+	/// ceiling lowered after the space was made never shrinks its volume, so
+	/// only the other limits apply (#1168 decision 4).
+	pub fn validate_existing(
+		&self,
+		ceilings: &ScratchCeilings,
+		tenant_hosts: &HostAllowlist,
+	) -> Result<()> {
+		let ceilings = ScratchCeilings {
+			capacity_bytes: None,
+			..ceilings.clone()
+		};
+		self.validate(&ceilings, tenant_hosts)
 	}
 
 	pub fn validate(&self, ceilings: &ScratchCeilings, tenant_hosts: &HostAllowlist) -> Result<()> {
@@ -310,11 +332,12 @@ impl ScratchSettings {
 		// The daily Egress byte limits are optional: an unset limit means the
 		// Scratch Space has no daily cap of its own, so there is nothing to check.
 		for (field, value, ceiling, hard_max) in [
+			// An unset capacity ceiling is no ceiling (#1168).
 			(
 				"capacity_bytes",
 				Some(self.capacity_bytes),
-				ceilings.capacity_bytes,
-				MAX_CAPACITY_BYTES,
+				ceilings.capacity_bytes.unwrap_or(u64::MAX),
+				u64::MAX,
 			),
 			(
 				"cpu_millis",

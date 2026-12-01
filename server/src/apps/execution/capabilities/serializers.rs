@@ -10,7 +10,7 @@ pub mod records;
 
 pub mod references;
 
-pub mod limits;
+pub mod capacity;
 
 pub mod skills;
 

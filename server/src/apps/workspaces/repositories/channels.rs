@@ -373,7 +373,7 @@ impl ChannelScope for NativeChannels<'_> {
 		principal: &str,
 		input: &AttachmentUpload<'_>,
 		digest: &str,
-		content: &[u8],
+		content: aidash_application::threads::channels::AttachmentContent<'_>,
 	) -> Result<Option<AttachmentState>> {
 		let uploader = principal;
 		// Serialize replays before reserving quota for an object that may already exist.
@@ -408,9 +408,16 @@ impl ChannelScope for NativeChannels<'_> {
 		if existing.is_some() {
 			return Ok(None);
 		}
-		let size_bytes = i64::try_from(content.len())
+		use aidash_application::threads::channels::AttachmentContent;
+		let (size_bytes, object_id) = match content {
+			AttachmentContent::Bytes(bytes) => {
+				(bytes.len() as u64, self.put_object(bytes, digest).await?)
+			}
+			// A finished upload's object, adopted in this transaction (ADR 0168).
+			AttachmentContent::Stored { object_id, size } => (size, object_id),
+		};
+		let size_bytes = i64::try_from(size_bytes)
 			.map_err(|_| crate::Error::Invalid("attachment is too large".into()))?;
-		let object_id = self.put_object(content, digest).await?;
 		let tenant = Query::select()
 			.column(Alias::new("tenant"))
 			.from(Alias::new("threads"))

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 pub async fn request(scope: &dyn Definitions, run: &RunMetadata) -> Result<usize> {
 	let snapshot = scope.snapshot(run).await?;
 	let agent = AgentConfig::from_snapshot(&snapshot)?;
-	let mut documents = vec![];
+	let mut sources = vec![];
 	for binding in &snapshot.bindings {
 		if binding.definition.kind == "source"
 			&& binding.definition.config.get("schema_version").is_some()
@@ -19,22 +19,20 @@ pub async fn request(scope: &dyn Definitions, run: &RunMetadata) -> Result<usize
 				source.source,
 				aidash_domain::registry::bindings::sources::NativeSource::PrivateReferences { .. }
 			) {
-				let contents = scope.documents(run, &binding.definition).await?;
-				documents.extend(
-					contents
-						.as_array()
-						.ok_or_else(|| {
-							crate::Error::Invalid(
-								"private Source contents must be a document array".into(),
-							)
-						})?
-						.iter()
-						.cloned(),
-				);
+				sources.push(binding.definition.clone());
 			}
 		}
 	}
-	let private_context = if documents.is_empty() {
+	// One value for all Sources, so the choice between the documents and their
+	// table of contents counts all of them together, as a Run does.
+	let documents = if sources.is_empty() {
+		Value::Null
+	} else {
+		let budget = crate::registry::personal::reference_budget(&snapshot)?;
+		scope.documents(run, &sources, &budget).await?
+	};
+	let empty = documents.is_null() || documents.as_array().is_some_and(Vec::is_empty);
+	let private_context = if empty {
 		Value::Null
 	} else {
 		json!({"reference_documents":documents})

@@ -255,7 +255,6 @@ fn scope(run: RunMetadata) -> Scope {
 		limits: AdmissionLimits {
 			admission: true,
 			working_bytes: 16,
-			command_bytes: 16,
 			operation_seconds: 10,
 			maximum_seconds: 20,
 		},

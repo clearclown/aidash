@@ -60,9 +60,6 @@ async fn decode_bounded<T: Send + 'static>(
 			aidash_integrations::media::Refusal::TooLarge => {
 				crate::Error::Invalid("MEDIA_TOO_LARGE".into())
 			}
-			aidash_integrations::media::Refusal::RenditionTooLong => crate::Error::Invalid(
-				"audio is too long to convert to WAV within the inference byte limit".into(),
-			),
 		})
 }
 
@@ -71,49 +68,212 @@ pub(crate) async fn render_wav(media_type: &str, bytes: &[u8]) -> Result<Vec<u8>
 	let bytes = bytes.to_vec();
 	decode(move || aidash_integrations::media::render_wav(&media_type, &bytes)).await
 }
-pub(crate) async fn upload(
+/// Media this large is attached without measuring it. Decoding reads it whole
+/// into API memory, whose basis is one tus part per request (ADR 0168); a
+/// provider that cannot take it says so when it is sent (decision 12 of #1168).
+const MEASURED_MEDIA_BYTES: u64 = aidash_application::capabilities::multipart::PATCH_BYTES as u64;
+
+/// Attach a finished upload (ADR 0168). Its bytes become the attachment's
+/// object as they are; an image or audio file small enough is decoded first,
+/// as an Agent's attachment is, to measure it and refuse one that does not
+/// decode. Taking the same upload again answers with the same attachment.
+pub(crate) async fn from_upload(
 	store: &Store,
 	lease: &mut Lease,
 	thread: Uuid,
-	input: ChannelAttachmentUploadQuery,
-	content: &[u8],
+	input: super::ChannelAttachmentFromUpload,
 ) -> Result<ChannelAttachment> {
-	upload_for_run(store, lease, thread, input, content, None).await
-}
-pub(crate) async fn upload_for_run(
-	store: &Store,
-	lease: &mut Lease,
-	thread: Uuid,
-	input: ChannelAttachmentUploadQuery,
-	content: &[u8],
-	run_id: Option<Uuid>,
-) -> Result<ChannelAttachment> {
-	aidash_domain::threads::channels::validate_attachment(
-		&input.filename,
-		&input.media_type,
-		content,
-	)?;
-	let media_type = input.media_type.clone();
-	let bytes = content.to_vec();
-	let measured =
-		decode(move || aidash_integrations::media::validate(&media_type, &bytes)).await?;
+	use aidash_application::threads::channels::{
+		AttachmentUpload, MediaMeasurements, replayed, upload_stored,
+	};
+	let file =
+		crate::apps::uploads::service::uploaded(store, lease.access_mut(), input.upload_id).await?;
+	let claim = serde_json::json!({"thread_id": thread});
+	if let Some(previous) = &file.claim {
+		if *previous != claim {
+			return Err(crate::Error::Conflict("UPLOAD_CLAIMED".into()));
+		}
+		let mut scope = crate::bootstrap::channel_scope(store, lease);
+		return replayed(&mut scope, thread, file.id)
+			.await
+			.map_err(Into::into);
+	}
+	let decodable = file.media_type.starts_with("image/") || file.media_type.starts_with("audio/");
+	let measured = if decodable && file.size <= MEASURED_MEDIA_BYTES {
+		let bytes = read_upload(store, lease, &file).await?;
+		let media_type = file.media_type.clone();
+		decode(move || aidash_integrations::media::validate(&media_type, &bytes)).await?
+	} else {
+		aidash_integrations::media::Measurements::default()
+	};
+	let (object_id, digest) = crate::apps::uploads::service::adopt(
+		store,
+		lease.access_mut(),
+		file.id,
+		"thread_attachment",
+		&claim,
+	)
+	.await?;
 	let mut scope = crate::bootstrap::channel_scope(store, lease);
-	scope.run_id = run_id;
-	aidash_application::threads::channels::upload(
+	upload_stored(
 		&mut scope,
 		thread,
-		aidash_application::threads::channels::AttachmentUpload {
-			filename: &input.filename,
-			media_type: &input.media_type,
-			idempotency_key: input.idempotency_key,
-			measurements: aidash_application::threads::channels::MediaMeasurements {
+		AttachmentUpload {
+			filename: &file.filename,
+			media_type: &file.media_type,
+			idempotency_key: file.id,
+			measurements: MediaMeasurements {
 				width: measured.width,
 				height: measured.height,
 				duration_ms: measured.duration_ms,
 			},
 			description: input.description.as_deref(),
 		},
-		content,
+		&digest,
+		object_id,
+		file.size,
+	)
+	.await
+	.map_err(Into::into)
+}
+
+async fn read_upload(
+	store: &Store,
+	lease: &mut Lease,
+	file: &aidash_application::ports::uploads::UploadedFile,
+) -> Result<Vec<u8>> {
+	use tokio::io::AsyncReadExt as _;
+	let digest = file
+		.digest
+		.parse()
+		.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
+	let reader = store
+		.capabilities
+		.blob_store()
+		.await?
+		.get(&lease.access_mut().identity.tenant, digest, None)
+		.await?
+		.ok_or_else(|| crate::Error::NotFound("upload unavailable".into()))?;
+	let mut bytes = Vec::new();
+	reader.take(file.size + 1).read_to_end(&mut bytes).await?;
+	if bytes.len() as u64 != file.size {
+		return Err(crate::Error::Conflict("OBJECT_INTEGRITY".into()));
+	}
+	Ok(bytes)
+}
+/// Attach a Scratch Space file an Agent's message names, from the file it
+/// was staged in after it streamed from the Execution Pod (#1168). The file
+/// is copied into the attachment's object a part at a time, so no file is held
+/// whole; small media is kept as it is copied so it can be measured, as an
+/// upload's is. What is stored must match the digest the file was named by.
+#[allow(clippy::too_many_arguments)] // the call's identity and the staged file
+pub(crate) async fn attach_file_for_run(
+	store: &Store,
+	lease: &mut Lease,
+	thread: Uuid,
+	input: ChannelAttachmentUploadQuery,
+	staged: &std::path::Path,
+	size: u64,
+	digest: &str,
+	run_id: Uuid,
+) -> Result<ChannelAttachment> {
+	use tokio::io::AsyncReadExt as _;
+	aidash_domain::threads::channels::validate_attachment_metadata(
+		&input.filename,
+		&input.media_type,
+	)?;
+	if size == 0 {
+		return Err(crate::Error::Invalid("attachment must not be empty".into()));
+	}
+	let keep = measured(&input.media_type, size);
+	let mut kept = Vec::new();
+	let mut object = store
+		.capabilities
+		.begin_object(lease.access_mut(), None, "thread_attachment", size)
+		.await?;
+	let mut file = tokio::fs::File::open(staged).await?;
+	let mut buffer = vec![0_u8; 1 << 20];
+	loop {
+		let read = file.read(&mut buffer).await?;
+		if read == 0 {
+			break;
+		}
+		object.write_block(&buffer[..read]).await?;
+		if keep {
+			kept.extend_from_slice(&buffer[..read]);
+		}
+	}
+	let (object_id, digest) = object.finish(lease.access_mut(), Some(digest)).await?;
+	attach_stored(
+		store,
+		lease,
+		thread,
+		input,
+		StoredAttachment {
+			object_id,
+			digest,
+			size,
+			kept: keep.then_some(kept),
+		},
+		Some(run_id),
+	)
+	.await
+}
+
+/// An attachment's bytes, already written to an object of kind
+/// `thread_attachment`, with the bytes of small media kept to measure them.
+pub(crate) struct StoredAttachment {
+	pub(crate) object_id: Uuid,
+	pub(crate) digest: String,
+	pub(crate) size: u64,
+	pub(crate) kept: Option<Vec<u8>>,
+}
+
+/// Whether media of this type and size is kept while it streams, so it can be
+/// decoded and measured like an upload.
+pub(crate) fn measured(media_type: &str, size: u64) -> bool {
+	(media_type.starts_with("image/") || media_type.starts_with("audio/"))
+		&& size <= MEASURED_MEDIA_BYTES
+}
+
+/// Attach bytes already stored as an object, measuring media that was kept.
+pub(crate) async fn attach_stored(
+	store: &Store,
+	lease: &mut Lease,
+	thread: Uuid,
+	input: ChannelAttachmentUploadQuery,
+	stored: StoredAttachment,
+	run_id: Option<Uuid>,
+) -> Result<ChannelAttachment> {
+	use aidash_application::threads::channels::{
+		AttachmentUpload, MediaMeasurements, upload_stored,
+	};
+	let measured = match stored.kept {
+		Some(bytes) => {
+			let media_type = input.media_type.clone();
+			decode(move || aidash_integrations::media::validate(&media_type, &bytes)).await?
+		}
+		None => aidash_integrations::media::Measurements::default(),
+	};
+	let mut scope = crate::bootstrap::channel_scope(store, lease);
+	scope.run_id = run_id;
+	upload_stored(
+		&mut scope,
+		thread,
+		AttachmentUpload {
+			filename: &input.filename,
+			media_type: &input.media_type,
+			idempotency_key: input.idempotency_key,
+			measurements: MediaMeasurements {
+				width: measured.width,
+				height: measured.height,
+				duration_ms: measured.duration_ms,
+			},
+			description: input.description.as_deref(),
+		},
+		&stored.digest,
+		stored.object_id,
+		stored.size,
 	)
 	.await
 	.map_err(Into::into)

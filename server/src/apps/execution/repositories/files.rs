@@ -39,8 +39,47 @@ struct Reader {
 	digest: aidash_domain::capabilities::Digest,
 	size: u64,
 }
+/// The most one file call of this Run returns, from its pinned model's window
+/// (#1168 decision 9). A call outside a Run has no window and gets the floor.
+pub(crate) fn run_read_bytes(run: Option<&Run>) -> usize {
+	run.and_then(|run| run.context.binding_snapshot.as_deref())
+		.map_or_else(
+			|| aidash_domain::capabilities::files::window_read_bytes(None),
+			|snapshot| snapshot.read_bytes(),
+		)
+}
 fn missing() -> Error {
 	Error::External("file repository scope invariant".into())
+}
+
+pub(crate) mod reference_documents;
+
+/// A Reference Document text held for one search pass.
+struct TextReader {
+	bytes: Vec<u8>,
+	offset: usize,
+}
+
+#[async_trait]
+impl VerifiedFile for TextReader {
+	async fn read_range(&mut self, offset: u64, limit: u64) -> Result<Vec<u8>> {
+		let start =
+			usize::try_from(offset).map_err(|_| Error::Invalid("INVALID_READ_RANGE".into()))?;
+		if start > self.bytes.len() {
+			return Err(Error::Invalid("INVALID_READ_RANGE".into()));
+		}
+		let end = self
+			.bytes
+			.len()
+			.min(start.saturating_add(usize::try_from(limit).unwrap_or(usize::MAX)));
+		Ok(self.bytes[start..end].to_vec())
+	}
+	async fn fill_buf(&mut self) -> Result<&[u8]> {
+		Ok(&self.bytes[self.offset..])
+	}
+	fn consume(&mut self, count: usize) {
+		self.offset = self.bytes.len().min(self.offset + count);
+	}
 }
 
 #[async_trait]
@@ -110,13 +149,12 @@ impl FileScopePort for Scope<'_> {
 	}
 
 	fn limits(&self) -> Result<Limits> {
-		let p = &self.store.ok_or_else(missing)?.capabilities.0;
+		let store = self.store.ok_or_else(missing)?;
+		let bytes = run_read_bytes(self.run);
 		Ok(Limits {
-			patch_bytes: p.limits.patch_bytes,
-			read_bytes: p.limits.read_bytes,
-			search_matches: p.limits.search_matches,
-			search_bytes: p.limits.search_bytes,
-			search_seconds: p.limits.search_seconds,
+			read_bytes: bytes,
+			search_bytes: bytes,
+			search_seconds: store.capacity.search_seconds,
 		})
 	}
 	fn policy_revision(&self) -> i64 {
@@ -326,7 +364,31 @@ impl FileScopePort for Scope<'_> {
 		.map_err(Into::into)
 	}
 
+	async fn reference_documents(&mut self, _run: &RunMetadata) -> Result<Vec<MountedFile>> {
+		let snapshot = self.binding_snapshot()?.clone();
+		reference_documents::files(self.access, &snapshot)
+			.await
+			.map_err(Into::into)
+	}
+
+	async fn reference_document_range(
+		&mut self,
+		file: &MountedFile,
+		offset: u64,
+		limit: u64,
+	) -> Result<Vec<u8>> {
+		let snapshot = self.binding_snapshot()?.clone();
+		reference_documents::range(self.access, &snapshot, file, offset, limit)
+			.await
+			.map_err(Into::into)
+	}
+
 	async fn open(&mut self, file: &MountedFile) -> Result<Box<dyn VerifiedFile>> {
+		if file.scope == aidash_domain::capabilities::operations::FileScope::ReferenceDocuments {
+			let snapshot = self.binding_snapshot()?.clone();
+			let bytes = reference_documents::text(self.access, &snapshot, file).await?;
+			return Ok(Box::new(TextReader { bytes, offset: 0 }));
+		}
 		let row: FileEntry = file.clone().into();
 		let file = self
 			.store
@@ -366,6 +428,42 @@ impl FileScopePort for Scope<'_> {
 				.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?,
 			size: row.size,
 		}))
+	}
+	async fn render_page(
+		&mut self,
+		file: &MountedFile,
+		page: u32,
+	) -> Result<aidash_domain::capabilities::extraction::RenderedPage> {
+		use crate::apps::execution::capabilities::services::extraction;
+		let store = self.store.ok_or_else(missing)?;
+		let row: FileEntry = file.clone().into();
+		store
+			.capabilities
+			.validate_object(self.access, &row)
+			.await?;
+		let tenant = self.access.identity.tenant.clone();
+		let mut source = extraction::BlobSource::new(store, &tenant, &row.digest, row.size).await?;
+		extraction::render_page(store, self.access, &mut source, page)
+			.await
+			.map_err(Into::into)
+	}
+	async fn render_reference_document_page(
+		&mut self,
+		file: &MountedFile,
+		page: u32,
+	) -> Result<(
+		aidash_domain::registry::DocumentOriginal,
+		aidash_domain::capabilities::extraction::RenderedPage,
+	)> {
+		use crate::apps::execution::capabilities::services::extraction;
+		let store = self.store.ok_or_else(missing)?;
+		let snapshot = self.binding_snapshot()?.clone();
+		let original = reference_documents::original(self.access, &snapshot, file).await?;
+		let tenant = self.access.identity.tenant.clone();
+		let mut source =
+			extraction::BlobSource::new(store, &tenant, &original.digest, original.size).await?;
+		let rendered = extraction::render_page(store, self.access, &mut source, page).await?;
+		Ok((original, rendered))
 	}
 	async fn cached(&mut self, key: Uuid, digest: &str) -> Result<Option<Value>> {
 		sessions::cached(self.access, key, digest)

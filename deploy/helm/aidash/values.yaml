@@ -201,7 +201,9 @@ execution:
     maxCommandSlots: 32
     maxCpu: 256
     maxMemoryBytes: 1099511627776
-    maxCapacityBytes: 1099511627776
+    # Scratch Space volume ceiling; 0 is none (#1168): the cluster's storage
+    # bounds a volume and the Runner reports one it cannot provision.
+    maxCapacityBytes: 0
     allowDocker: false
     dockerRuntimeClass: ""
     proxy:

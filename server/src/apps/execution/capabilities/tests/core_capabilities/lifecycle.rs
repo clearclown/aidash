@@ -349,43 +349,49 @@ async fn a_node_administrator_deleting_a_thread_stops_its_owners_work(
 	c.close().await;
 }
 
-#[rstest::fixture]
-async fn short_staging(#[future] capability_fixture: CoreFixture) -> CoreFixture {
-	let mut c = Box::pin(capability_fixture).await;
-	let mut profile = (*c.f.store.capabilities.0).clone();
-	profile.staging_seconds = 1;
-	c.f.store.capabilities = Runtime::new(profile).unwrap();
-	c.app.context.set_singleton(c.f.clone());
-	c
-}
+/// ADR 0168: an unfinished upload counts against Tenant storage until it
+/// expires; then its parts go, and collection frees their bytes.
 #[rstest::rstest]
 #[tokio::test]
-async fn expired_upload_releases_only_its_owned_staging_bytes(
-	#[future] short_staging: CoreFixture,
+async fn expired_upload_releases_only_its_own_part_bytes(
+	#[future] capability_fixture: CoreFixture,
 	#[from(worker_control)] control_1: WorkerControl,
 ) {
-	use base64::Engine;
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
-	let c = Box::pin(short_staging).await;
+	// Arrange: one part of an upload that never finishes.
+	let c = Box::pin(capability_fixture).await;
 	let bytes = b"expired original upload";
-	let (status,upload)=request(&c.app,&c.token,"POST","/api/references/uploads",json!({"idempotency_key":Uuid::new_v4(),"name":"incomplete.txt","media_type":"text/plain","size":bytes.len(),"digest":aidash_server::capabilities::objects::digest(bytes)})).await;
-	assert_eq!(status, 200, "{upload}");
-	let (status, result) = request(
+	let whole = [bytes.as_slice(), b" that never arrived"].concat();
+	let length = whole.len().to_string();
+	let metadata = tus_metadata("incomplete.txt", "text/plain", &whole);
+	let created = tus_request(
 		&c.app,
 		&c.token,
 		"POST",
-		&format!(
-			"/api/references/{}/chunks",
-			upload["reference_id"].as_str().unwrap()
-		),
-		json!({"offset":0,"data":base64::engine::general_purpose::STANDARD.encode(bytes)}),
+		"/api/uploads",
+		&[("Upload-Length", &length), ("Upload-Metadata", &metadata)],
+		&[],
 	)
 	.await;
-	assert_eq!(status, 200, "{result}");
+	assert_eq!(created.status_code(), 201);
+	let location = created.header("Location").unwrap().to_owned();
+	let part = tus_request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&location,
+		&[
+			("Upload-Offset", "0"),
+			("Content-Type", "application/offset+octet-stream"),
+		],
+		bytes,
+	)
+	.await;
+	assert_eq!(part.status_code(), 204);
 	let digest: String = sqlx::query_scalar(
 		&Query::select()
 			.column(Alias::new("digest"))
-			.from(Alias::new("core_objects"))
+			.from(Alias::new("core_tus_upload_parts"))
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_one(c.f.store.pool.fixture_driver())
@@ -393,9 +399,24 @@ async fn expired_upload_releases_only_its_owned_staging_bytes(
 	.unwrap();
 	let object_path = blob_path(&c, &digest);
 	assert!(object_path.exists());
+	let used: i64 = sqlx::query_scalar(
+		&Query::select()
+			.column(Alias::new("used_bytes"))
+			.from(Alias::new("core_quotas"))
+			.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(used, bytes.len() as i64, "a received part counts at once");
+	sqlx::query("UPDATE core_tus_uploads SET expires_at = now() - interval '1 second'")
+		.execute(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
 	let WorkerControl { stop, receiver: rx } = control_1;
-	// Act: collect only after the incomplete upload has written its staging bytes.
-	let worker = tokio::spawn(aidash_server::capabilities::operations::run(
+	// Act: the maintenance sweep removes the upload; collection frees its part.
+	let worker = tokio::spawn(aidash_server::capabilities::reclamation::run(
 		c.f.store.clone(),
 		rx,
 	));
@@ -416,24 +437,16 @@ async fn expired_upload_releases_only_its_owned_staging_bytes(
 		}
 		assert!(
 			tokio::time::Instant::now() < deadline,
-			"expired staging quota was not released"
+			"an expired upload's bytes were not released"
 		);
 		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 	}
+	// Assert
 	assert!(!object_path.exists());
 	assert_eq!(
-		request(
-			&c.app,
-			&c.token,
-			"GET",
-			&format!(
-				"/api/references/{}",
-				upload["reference_id"].as_str().unwrap()
-			),
-			Value::Null
-		)
-		.await
-		.0,
+		tus_request(&c.app, &c.token, "HEAD", &location, &[], &[])
+			.await
+			.status_code(),
 		404
 	);
 	stop.send(true).unwrap();

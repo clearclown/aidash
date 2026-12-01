@@ -78,6 +78,13 @@ fn reclaimable_working() -> Condition {
 		)
 		.add(kind("received"))
 		.add(kind("transfer_snapshot"))
+		// A Reference Document's original, once no extraction row names it:
+		// its Agent version was purged (#1168).
+		.add(
+			Condition::all()
+				.add(kind("reference_document"))
+				.add(crate::apps::registry::models::extraction_records::unnamed_reference_document()),
+		)
 }
 pub(crate) struct Repository<'a> {
 	store: &'a Store,
@@ -108,13 +115,15 @@ impl ReclamationRepository for Repository<'_> {
 let ids: Vec<Uuid> = {
 			let query_bind_1 = after;
 			crate::database::native::query_scalar(&Query::select().column(Alias::new("id")).from(Alias::new("core_records"))
-            .and_where(Expr::col(Alias::new("kind")).is_in(["transfer_in", "transfer_out", "reference"]))
+            .and_where(Expr::col(Alias::new("kind")).is_in(["transfer_in", "transfer_out", "reference", "page_images"]))
             .and_where(Expr::cust("COALESCE(data->>'objects_released','false') <> 'true'"))
             .and_where(Expr::col(Alias::new("data")).binary(reinhardt::query::BinOper::PgOperator(reinhardt::query::types::PgBinOper::Contains), Expr::value(serde_json::json!({"receipt_retained": true}))).not())
             .and_where(Condition::any()
                 .add(Expr::cust("kind = 'transfer_out' AND (state IN ('delivered','blocked') OR expires_at <= CURRENT_TIMESTAMP)"))
                 .add(Expr::cust("kind = 'transfer_in' AND (state = 'committed' OR expires_at <= CURRENT_TIMESTAMP)"))
-                .add(Expr::cust("kind = 'reference' AND (state = 'revoked' OR expires_at <= CURRENT_TIMESTAMP OR (state IN ('ready','extracting') AND jsonb_array_length(data->'chunks') > 0))")))
+                .add(Expr::cust("kind = 'reference' AND (state = 'revoked' OR expires_at <= CURRENT_TIMESTAMP OR (state IN ('ready','extracting') AND jsonb_array_length(data->'chunks') > 0))"))
+                // A cached page image is removed once it has gone unused for the Deployment's recovery window.
+                .add(Expr::cust("kind = 'page_images' AND state = 'ready' AND expires_at <= CURRENT_TIMESTAMP")))
             .and_where(Expr::col(Alias::new("id")).gt(Expr::value(query_bind_1.to_owned())))
             .order_by(Alias::new("id"), reinhardt::query::Order::Asc)
             .limit(8).to_string(PostgresQueryBuilder)).scalar_all(self.store.pool.in_scope(&MAINTENANCE)).await?
@@ -182,18 +191,23 @@ let ids: Vec<Uuid> = {
 	}
 }
 
+/// Every table whose rows keep a Tenant blob by its `digest`. A blob none of
+/// them names is collected.
+pub(crate) const BLOB_OWNERS: [&str; 7] = [
+	"core_objects",
+	"core_blob_references",
+	"core_blob_uploads",
+	"drive_entries",
+	"drive_job_blobs",
+	"core_tus_uploads",
+	"core_tus_upload_parts",
+];
+
 /// Blobs nothing names any more: no object, reference or upload.
 fn unreferenced_blobs_query() -> reinhardt::query::SelectStatement {
 	let mut query = Query::select();
 	query.from(Alias::new("core_blobs"));
-	for table in [
-		"core_objects",
-		"core_blob_references",
-		"core_blob_uploads",
-		"drive_entries",
-		"drive_upload_parts",
-		"drive_job_blobs",
-	] {
+	for table in BLOB_OWNERS {
 		query.and_where(Expr::not_exists(
 			Query::select()
 				.expr(Expr::value(1))
@@ -313,14 +327,7 @@ pub(crate) async fn reclaim_blob(
 		});
 	};
 	let mut referenced = false;
-	for table in [
-		"core_objects",
-		"core_blob_references",
-		"core_blob_uploads",
-		"drive_entries",
-		"drive_upload_parts",
-		"drive_job_blobs",
-	] {
+	for table in BLOB_OWNERS {
 		let id: Option<Uuid> = crate::database::native::query_scalar(
 			&Query::select()
 				.column(Alias::new("id"))

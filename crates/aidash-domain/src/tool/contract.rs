@@ -270,6 +270,17 @@ impl ToolBehavior {
 			return None;
 		}
 		if self.yields_model_media
+			&& input["representation"] == "page_image"
+			&& output["status"] == "completed"
+		{
+			return serde_json::from_value::<crate::media::PageImageSelection>(
+				output["selection"].clone(),
+			)
+			.ok()
+			.filter(|selection| input["page"].as_u64() == Some(u64::from(selection.page)))
+			.map(ModelMedia::PageImage);
+		}
+		if self.yields_model_media
 			&& !input["drive"].is_null()
 			&& input["representation"] == "model_input"
 			&& output["status"] == "completed"
@@ -586,6 +597,7 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "setting_request"
 		| "drive_publish"
 		| "drive_search"
+		| "drive_copy"
 		| "drive_publish_status" => ToolReach::Never,
 		// The Agent Browser's screen is shown by this Node to the person asked, and a Saved
 		// Site Sign-in is never loaded for a Federation-delegated Run (ADR 0163, 0164).
@@ -771,7 +783,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::ReadOnly;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
-		"drive_publish" => {
+		"drive_publish" | "drive_copy" => {
 			auth.core = Some(CorePermission::Files);
 			contract.disclosure = DisclosureBoundary::Local;
 		}
@@ -933,6 +945,7 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"file_read",
 	"file_search",
 	"drive_search",
+	"drive_copy",
 	"drive_publish",
 	"drive_publish_status",
 	"subnode_create",
@@ -1283,6 +1296,7 @@ mod tests {
 					"node_delete",
 					"drive_publish",
 					"drive_search",
+					"drive_copy",
 					"drive_publish_status"
 				]
 				.into_iter()

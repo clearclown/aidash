@@ -5,7 +5,10 @@ mod common;
 mod late_subnode;
 use aidash_application::tenancy::TEST_FIXTURE;
 use common::upstream_fixtures;
-use common::{bootstrap, cleanup, request};
+use common::{
+	bootstrap, cleanup, request, tus_metadata, tus_reference, tus_request, tus_upload,
+	tus_upload_in_parts,
+};
 use futures_util::{
 	FutureExt,
 	future::{BoxFuture, Shared},
@@ -1131,6 +1134,9 @@ mod upload_scope_tests;
 
 #[path = "core_capabilities/quota_dedup.rs"]
 mod quota_dedup_tests;
+
+#[path = "core_capabilities/capacity_limits.rs"]
+mod capacity_limits_tests;
 
 #[path = "core_capabilities/torn_intents.rs"]
 mod torn_intents_tests;

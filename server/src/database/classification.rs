@@ -133,8 +133,6 @@ pub const TABLES: &[Table] = &[
 	table("execution", "drive_job_blobs", TenantOwned),
 	table("execution", "drive_run_reads", TenantOwned),
 	table("execution", "drive_jobs", TenantOwned),
-	table("execution", "drive_upload_parts", TenantOwned),
-	table("execution", "drive_uploads", TenantOwned),
 	table("execution", "drive_trash", TenantOwned),
 	table("execution", "drive_entries", TenantOwned),
 	table("execution", "drive_versions", TenantOwned),
@@ -145,6 +143,8 @@ pub const TABLES: &[Table] = &[
 	table("execution", "core_execution_scopes", TenantOwned),
 	table("execution", "core_blobs", TenantOwned),
 	table("execution", "core_blob_uploads", TenantOwned),
+	table("execution", "core_tus_uploads", TenantOwned),
+	table("execution", "core_tus_upload_parts", TenantOwned),
 	table("execution", "core_blob_references", TenantOwned),
 	table("execution", "core_objects", TenantOwned),
 	table("execution", "core_previews", TenantOwned),
@@ -163,6 +163,8 @@ pub const TABLES: &[Table] = &[
 	table("execution", "egress_scope_events", TenantOwned),
 	table("execution", "egress_scope_refusals", TenantOwned),
 	table("execution", "core_quotas", TenantOwned),
+	// The Deployment's row and Deployment Administrators' per-Tenant overrides (#1168).
+	named("execution", "core_capacity_limits"),
 	table("execution", "core_records", TenantOwned),
 	table("execution", "core_requests", TenantOwned),
 	table("execution", "core_runs", TenantOwned),
@@ -373,6 +375,7 @@ pub const TABLES: &[Table] = &[
 	// Tenant root records: the Deployment's list of Tenants (ADR 0050)
 	table("identity", "tenants", DeploymentWide),
 	// knowledge
+	table("knowledge", "drive_index_files", TenantOwned),
 	table("knowledge", "drive_index_requests", TenantOwned),
 	table("knowledge", "drive_passages", TenantOwned),
 	table("knowledge", "memory_bank_decay", TenantOwned),
@@ -437,6 +440,8 @@ pub const TABLES: &[Table] = &[
 	table("registry", "agent_incidents", TenantOwned),
 	table("registry", "agent_knowledge", TenantOwned),
 	table("registry", "agent_knowledge_images", TenantOwned),
+	table("registry", "agent_knowledge_extractions", TenantOwned),
+	table("registry", "agent_knowledge_texts", TenantOwned),
 	table("registry", "agent_plugin_copies", TenantOwned),
 	table("registry", "marketplace_plugin_recalls", DeploymentWide),
 	table("registry", "agent_test_limits", TenantOwned),

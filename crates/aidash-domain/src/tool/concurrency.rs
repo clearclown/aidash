@@ -146,7 +146,7 @@ pub fn core_call(operation: &str, input: &Value, ceilings: ReadCeilings) -> Opti
 					.min(ceilings.read_bytes),
 				Representation::Metadata => 0,
 				// Model media selection changes the next request and stays sequential.
-				Representation::ModelInput => return None,
+				Representation::ModelInput | Representation::PageImage => return None,
 			};
 			Some(ConcurrentCall {
 				claims: vec![ResourceClaim::shared(Resource::WorkingArea)],

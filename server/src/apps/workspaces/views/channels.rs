@@ -1,6 +1,6 @@
 use crate::apps::workspaces::{serializers::*, services::channels::Channels};
 use crate::http::json::Json;
-use reinhardt::{Depends, Path, Query, Request, Response, http::ViewResult};
+use reinhardt::{Depends, Path, Query, Response, http::ViewResult};
 use reinhardt::{get, post, put};
 use uuid::Uuid;
 
@@ -30,6 +30,7 @@ pub async fn channel_message_history(
 	crate::http::json(channels.history(id, input).await)
 }
 
+/// Attach a finished upload (`POST /api/uploads`, tus 1.0) to this Thread.
 #[post(
 	"/api/threads/{id}/attachments",
 	name = "channel-attachment-upload",
@@ -38,12 +39,9 @@ pub async fn channel_message_history(
 pub async fn channel_attachment_upload(
 	#[inject] channels: Depends<Channels>,
 	Path(id): Path<Uuid>,
-	Query(input): Query<ChannelAttachmentUploadQuery>,
-	request: Request,
+	Json(input): Json<ChannelAttachmentFromUpload>,
 ) -> ViewResult<Response> {
-	// Gateway admission has already bounded this route to 8 MiB; the generic
-	// Body extractor's fixed 2 MiB limit is too small for attachments.
-	crate::http::json(channels.upload(id, input, request.body()).await)
+	crate::http::json(channels.attach_upload(id, input).await)
 }
 
 #[put(

@@ -87,42 +87,6 @@ pub(super) fn migration() -> Migration {
 			partition: None,
 		})
 		.add_operation(Operation::CreateTable {
-			name: "drive_uploads".into(),
-			columns: vec![
-				ColumnDefinition::new("id", FieldType::Uuid)
-					.with_not_null(true)
-					.with_primary_key(true),
-				ColumnDefinition::new("tenant", FieldType::Text).with_not_null(true),
-				ColumnDefinition::new("drive_id", FieldType::Uuid).with_not_null(true),
-				ColumnDefinition::new("author", FieldType::Text).with_not_null(true),
-				ColumnDefinition::new("spec", FieldType::Jsonb).with_not_null(true),
-				ColumnDefinition::new("expires_at", FieldType::TimestampTz).with_not_null(true),
-				ColumnDefinition::new("published_version", FieldType::BigInteger)
-					.with_not_null(false),
-			],
-			constraints: vec![],
-			without_rowid: None,
-			interleave_in_parent: None,
-			partition: None,
-		})
-		.add_operation(Operation::CreateTable {
-			name: "drive_upload_parts".into(),
-			columns: vec![
-				ColumnDefinition::new("id", FieldType::Uuid)
-					.with_not_null(true)
-					.with_primary_key(true),
-				ColumnDefinition::new("tenant", FieldType::Text).with_not_null(true),
-				ColumnDefinition::new("upload_id", FieldType::Uuid).with_not_null(true),
-				ColumnDefinition::new("number", FieldType::BigInteger).with_not_null(true),
-				ColumnDefinition::new("digest", FieldType::Text).with_not_null(true),
-				ColumnDefinition::new("size", FieldType::BigInteger).with_not_null(true),
-			],
-			constraints: vec![],
-			without_rowid: None,
-			interleave_in_parent: None,
-			partition: None,
-		})
-		.add_operation(Operation::CreateTable {
 			name: "drive_jobs".into(),
 			columns: vec![
 				ColumnDefinition::new("id", FieldType::Uuid)

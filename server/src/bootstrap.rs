@@ -193,6 +193,7 @@ async fn initialize_as(
 		.with_test_limit_ceilings(settings.workbench_test_limits.ceilings()?)
 		.with_duties(settings.duties.poll()?)
 		.with_preview_limits(settings.preview_limits.limits()?)
+		.with_capacity(settings.deployment.capacity()?)
 		.with_preview(
 			config
 				.preview

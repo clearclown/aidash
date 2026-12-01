@@ -73,8 +73,8 @@ impl MediaAttachments for ScopedMedia<'_> {
 				.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)));
 			let pending = self.pending.as_ref().filter(|(id, _, _)| *id == message);
 			if let Some((_, ids, principal)) = pending {
+				// No count cap (#1168 decision 12): only empty or repeated ids are invalid.
 				if ids.is_empty()
-					|| ids.len() > 8
 					|| ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len()
 				{
 					return Err(crate::Error::Invalid("invalid attachment ids".into()));
@@ -185,7 +185,6 @@ impl MediaAttachments for ScopedMedia<'_> {
 			if let (Some(id), Some(digest), Some(size)) =
 				(row.wav_object_id, row.wav_sha256, row.wav_size_bytes)
 			{
-				check_wav_size(size)?;
 				return read_attachment_object(self.store, self.access, id, &digest, size).await;
 			}
 			// Decode before taking the attachment row lock. Concurrent requests can
@@ -235,7 +234,6 @@ impl MediaAttachments for ScopedMedia<'_> {
 				if let (Some(id), Some(digest), Some(size)) =
 					(row.wav_object_id, row.wav_sha256, row.wav_size_bytes)
 				{
-					check_wav_size(size)?;
 					return read_attachment_object(
 						self.store,
 						&mut cache_access,
@@ -282,14 +280,6 @@ impl AuthorizedMediaScope for ScopedMedia<'_> {
 			.map_err(Into::into)
 	}
 }
-fn check_wav_size(size: i64) -> NativeResult<()> {
-	if size > 8 * 1024 * 1024 {
-		return Err(crate::Error::Invalid(
-			"audio is too long to convert to WAV within the inference byte limit".into(),
-		));
-	}
-	Ok(())
-}
 
 pub(crate) async fn read_attachment_object(
 	store: &Store,
@@ -315,6 +305,65 @@ pub(crate) async fn read_attachment_object(
 		}
 		result => result,
 	}
+}
+
+/// One range of an attachment's bytes, so a large attachment is sent in parts
+/// without holding it whole (#1168 decision 13). The caller checks the whole
+/// attachment's digest once every part has arrived.
+pub(crate) async fn attachment_range(
+	store: &Store,
+	access: &mut Access,
+	attachment: &aidash_domain::threads::channels::AttachmentState,
+	range: std::ops::Range<u64>,
+) -> NativeResult<Vec<u8>> {
+	use tokio::io::AsyncReadExt as _;
+	let size = u64::try_from(attachment.size_bytes)
+		.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
+	if range.start > range.end || range.end > size {
+		return Err(crate::Error::Invalid("INVALID_READ_RANGE".into()));
+	}
+	let Some(id) = attachment.object_id else {
+		// A legacy attachment keeps its bytes in its row.
+		let content = attachment
+			.content
+			.as_deref()
+			.ok_or_else(|| crate::Error::NotFound("attachment unavailable".into()))?;
+		return content
+			.get(range.start as usize..range.end as usize)
+			.map(<[u8]>::to_vec)
+			.ok_or_else(|| crate::Error::Conflict("OBJECT_INTEGRITY".into()));
+	};
+	if range.is_empty() {
+		return Ok(Vec::new());
+	}
+	let entry = crate::apps::execution::capabilities::contracts::FileEntry {
+		file_id: id,
+		path: String::new(),
+		digest: attachment.sha256.clone(),
+		size,
+		media_type: String::new(),
+		scope: crate::apps::execution::capabilities::contracts::FileScope::Working,
+		provenance: serde_json::Value::Null,
+	};
+	store.capabilities.validate_object(access, &entry).await?;
+	let digest = attachment
+		.sha256
+		.parse()
+		.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
+	let length = range.end - range.start;
+	let reader = store
+		.capabilities
+		.blob_store()
+		.await?
+		.get(&access.identity.tenant, digest, Some(range))
+		.await?
+		.ok_or_else(|| crate::Error::NotFound("attachment unavailable".into()))?;
+	let mut bytes = Vec::new();
+	reader.take(length + 1).read_to_end(&mut bytes).await?;
+	if bytes.len() as u64 != length {
+		return Err(crate::Error::Conflict("OBJECT_INTEGRITY".into()));
+	}
+	Ok(bytes)
 }
 
 fn attachment_unavailable(error: &crate::Error) -> bool {
@@ -373,8 +422,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 	async fn drive_file(
 		&mut self,
 		selection: &aidash_domain::media::DriveFileSelection,
-		remaining: u64,
-	) -> Result<(String, String, Vec<u8>)> {
+	) -> Result<(String, aidash_domain::provider::ContentPart)> {
 		if !self.run.is_local(self.store.deployment.as_str()) {
 			return Err(aidash_application::Error::Forbidden);
 		}
@@ -385,7 +433,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 			.lease
 			.as_mut()
 			.ok_or(aidash_application::Error::Forbidden)?;
-		crate::apps::drives::tools::model_file(self.store, access, selection, remaining)
+		crate::apps::drives::tools::model_file(self.store, access, selection)
 			.await
 			.map_err(Into::into)
 	}
@@ -455,6 +503,64 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 			)
 		})?;
 		Ok((media_type.to_owned(), bytes))
+	}
+	async fn reference_document_readable(
+		&mut self,
+		source: &aidash_domain::media::ReferenceDocumentSource,
+		digest: &str,
+	) -> Result<bool> {
+		// Reference Documents are read only in Runs of their Agent version,
+		// and the page must come from one of that version's originals.
+		let run = self.run.metadata();
+		if run.agent_id != source.agent_id || run.agent_version != source.agent_version {
+			return Ok(false);
+		}
+		let Some(snapshot) = self.run.context.binding_snapshot.as_deref() else {
+			return Ok(false);
+		};
+		if self.lease.is_none() {
+			self.lease = Some(self.access.clone().write_owned().await);
+		}
+		let access = self
+			.lease
+			.as_mut()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		crate::apps::execution::repositories::files::reference_documents::holds_original(
+			access, snapshot, digest,
+		)
+		.await
+		.map_err(Into::into)
+	}
+	async fn page_image(
+		&mut self,
+		selection: &aidash_domain::media::PageImageSelection,
+	) -> Result<Vec<u8>> {
+		// This Run drew the page under its own file authority; the image is
+		// kept by digest in its Tenant's store (#1168 decision 8).
+		if !self.run.is_local(self.store.deployment.as_str()) {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		if self.lease.is_none() {
+			self.lease = Some(self.access.clone().write_owned().await);
+		}
+		let access = self
+			.lease
+			.as_mut()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		// A Drive page is shown only while its source stays visible to the Run.
+		if let Some(entry) = selection.drive_entry
+			&& !crate::apps::drives::repository::source_visible(access, entry).await?
+		{
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let tenant = access.identity.tenant.clone();
+		crate::apps::execution::capabilities::services::extraction::page_image(
+			self.store,
+			&tenant,
+			&selection.page_image,
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn read(&mut self, file: Uuid) -> Result<Vec<u8>> {
 		let access = self

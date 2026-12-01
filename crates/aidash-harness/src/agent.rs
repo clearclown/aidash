@@ -3536,20 +3536,9 @@ connection: None,
 					}
 				}
 				if let Some(selection) = selection {
+					// No count is checked beforehand (#1168 decision 12).
 					let mut selected = run.state.tool()?.selected_media.clone();
 					let deferred_count = run.state.tool()?.deferred_selected_media.len();
-					if selected.len() + deferred_count >= 8 {
-						return self
-							.tool_invocation_error(
-								run,
-								token,
-								call,
-								cursor,
-								unfinished_key,
-								"model media input exceeds count limit".into(),
-							)
-							.await;
-					}
 					selected.push(selection);
 					let mut selections = run.state.tool()?.deferred_selected_media.clone();
 					selections.extend(selected.iter().cloned());
@@ -4474,8 +4463,10 @@ async fn invoke_sequential(
 
 fn pod_file_call(run: &Run, identity: &ToolIdentity, input: &Value) -> bool {
 	use aidash_domain::tool::{concurrency, providers::core_provider};
-	let uses_runner =
-		|operation| operation == "attachment_copy" || concurrency::pod_file_call(operation, input);
+	let uses_runner = |operation| {
+		matches!(operation, "attachment_copy" | "drive_copy")
+			|| concurrency::pod_file_call(operation, input)
+	};
 	match identity {
 		ToolIdentity::Builtin(name) => name.strip_prefix("builtin:").is_some_and(uses_runner),
 		ToolIdentity::Descriptor(identity) => run

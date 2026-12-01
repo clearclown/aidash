@@ -30,7 +30,6 @@ pub enum Root {
 	Record,
 	Duty,
 	Drive,
-	DriveUpload,
 	DriveJob,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,12 +83,10 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "egress_scope_events"
 		| "egress_scope_refusals" => Node("node"),
 		"drives" => Node("node"),
-		"drive_entries" | "drive_versions" | "drive_trash" | "drive_uploads"
-		| "drive_jobs" | "drive_index_requests" => Link("drive_id", Drive),
-		"drive_upload_parts" => Link("upload_id", DriveUpload),
+		"drive_entries" | "drive_versions" | "drive_trash" | "drive_jobs" | "drive_index_requests" => Link("drive_id", Drive),
 		"drive_job_blobs" => Link("job_id", DriveJob),
 		"drive_run_reads" => Link("run_id", Run),
-		"drive_passages" => Shared,
+		"drive_passages" | "drive_index_files" => Shared,
 		"nodes" => Audit,
 		"authorization_remote_terminal_receipts" => Recovery,
 		"node_registrations" => Registrations,
@@ -232,6 +229,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"activation_quarantine"
 		| "approval_observer_settings"
 		| "core_quotas"
+		| "core_capacity_limits"
 		| "core_preview_limits"
 		| "estimate_calibration_samples"
 		| "generation_policies"
@@ -292,6 +290,8 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "agent_incident_events"
 		| "agent_incidents"
 		| "agent_knowledge_images"
+		| "agent_knowledge_extractions"
+		| "agent_knowledge_texts"
 		| "subnode_limits"
 		| "tenant_data_protection_history"
 		| "tenant_data_protection"
@@ -327,7 +327,11 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		// Content blobs are deduplicated across the Tenant, so they have no Node:
 		// a blob goes when no object, reference or upload names its digest.
 		| "core_blobs"
-		| "core_blob_uploads" => Shared,
+		| "core_blob_uploads"
+		// A resumable upload belongs to the person who started it, not to a
+		// Node, and expires on its own (ADR 0168).
+		| "core_tus_uploads"
+		| "core_tus_upload_parts" => Shared,
 		_ => {
 			// A reviewed build's canonical DeploymentWide classification itself
 			// proves that this table has no Node owner. New Tenant-owned tables

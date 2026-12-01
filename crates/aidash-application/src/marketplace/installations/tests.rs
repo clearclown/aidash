@@ -227,6 +227,10 @@ impl StagingScope for Fixture {
 		self.documents.insert(entry.id.clone(), documents);
 		Ok(())
 	}
+	async fn copy_texts(&mut self, _: &Entry, _: &Entry) -> Result<()> {
+		self.record("copy_texts")
+	}
+
 	async fn save_provenance(
 		&mut self,
 		entry: &Entry,
@@ -928,4 +932,71 @@ async fn installing_an_agent_needs_secret_use_on_a_shared_plugin_server_secret(
 
 	assert_eq!(matches!(refused, Err(Error::Forbidden)), needs_use);
 	assert_eq!(scope.calls.iter().any(|c| c == "secret.use"), needs_use);
+}
+
+/// A private Source whose stored documents are `documents`, staged for install.
+fn private_install(documents: Value) -> (Fixture, Version, Entry) {
+	let mut scope = published();
+	let mut source = scope.versions["package"].clone();
+	scope.documents.insert("source".into(), documents.clone());
+	let mut agent = entry("source");
+	agent.kind = "source".into();
+	agent.config = json!({"schema_version":1,"source":{"adapter":"private_references","digest":aidash_domain::registry::knowledge::digest(&documents)}});
+	let mut package = manifest(&source).unwrap();
+	package.entity = agent.clone();
+	source.kind = "source".into();
+	source.manifest_source = serde_json::to_string(&package).unwrap();
+	use sha2::{Digest, Sha256};
+	source.digest = format!(
+		"sha256:{:x}",
+		Sha256::digest(source.manifest_source.as_bytes())
+	);
+	(scope, source, agent)
+}
+
+#[tokio::test]
+async fn an_installed_copy_takes_its_uploaded_originals_with_it() {
+	// Arrange: a document sent as an upload names its original (#1168).
+	let documents = json!([{"name":"book.pdf","media_type":"application/pdf","text":"",
+		"original":{"digest":"a".repeat(64),"size":4096}}]);
+	let (mut scope, source, agent) = private_install(documents);
+	// Act
+	stage(
+		&mut scope,
+		&validation(),
+		prospective("owner", "package"),
+		&source,
+		json!({}),
+		(agent, vec![], vec![]),
+	)
+	.await
+	.unwrap();
+	// Assert: the copy gets the extractions and an object of its own for the
+	// same original, so page images work for it and reclaiming one version's
+	// objects never takes the copy's.
+	assert!(
+		scope.calls.contains(&"copy_texts".to_owned()),
+		"{:?}",
+		scope.calls
+	);
+}
+
+#[tokio::test]
+async fn a_private_source_the_installing_tenant_cannot_read_is_not_installed() {
+	// The private documents are read in the installing Tenant only; a Source
+	// whose documents are another Tenant's is never copied across (#1168).
+	let documents = json!([{"name":"Private text","media_type":"text/plain","text":"Elsewhere"}]);
+	let (mut scope, source, agent) = private_install(documents);
+	scope.documents.clear();
+	let result = stage(
+		&mut scope,
+		&validation(),
+		prospective("owner", "package"),
+		&source,
+		json!({}),
+		(agent, vec![], vec![]),
+	)
+	.await;
+	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(!scope.calls.contains(&"insert_documents".to_owned()));
 }

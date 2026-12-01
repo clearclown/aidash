@@ -37,11 +37,29 @@ pub trait SelectedMediaScope: Send {
 	) -> Result<(String, Vec<u8>)> {
 		Err(crate::Error::Forbidden)
 	}
+	/// A selected Drive image and its path. The image is encoded as it is
+	/// read, so the request holds one copy of it (#1168, ADR 0146).
 	async fn drive_file(
 		&mut self,
 		_selection: &aidash_domain::media::DriveFileSelection,
-		_remaining: u64,
-	) -> Result<(String, String, Vec<u8>)> {
+	) -> Result<(String, aidash_domain::provider::ContentPart)> {
+		Err(crate::Error::Forbidden)
+	}
+	/// Whether this Run may see a page drawn from the original `digest` of a
+	/// Reference Document of `source`: only Runs of that Agent version read its
+	/// Reference Documents, and the original must be one of them.
+	async fn reference_document_readable(
+		&mut self,
+		_source: &aidash_domain::media::ReferenceDocumentSource,
+		_digest: &str,
+	) -> Result<bool> {
+		Ok(false)
+	}
+	/// The PNG of a page a `file_read` drew (#1168 decision 8), by its digest.
+	async fn page_image(
+		&mut self,
+		_selection: &aidash_domain::media::PageImageSelection,
+	) -> Result<Vec<u8>> {
 		Err(crate::Error::Forbidden)
 	}
 	async fn read(&mut self, file: Uuid) -> Result<Vec<u8>>;

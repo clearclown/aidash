@@ -1940,7 +1940,7 @@ impl Environment<'_> {
 		let tenant = self.federation.store.run_tenant(self.step_run.id).await?;
 		self.federation
 			.registry
-			.automatic_documents(&tenant, &snapshot.bindings)
+			.automatic_documents(&tenant, snapshot)
 			.await
 			.map_err(Into::into)
 	}

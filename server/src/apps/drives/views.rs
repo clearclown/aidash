@@ -1,4 +1,4 @@
-//! Person-facing Drive browsing, lifecycle and multipart endpoints.
+//! Person-facing Drive browsing, lifecycle and upload publication endpoints.
 use super::{index, repository as db, transfer};
 use crate::{
 	Error, Result,
@@ -54,6 +54,8 @@ pub struct Browse {
 	pub scratch_capacity_bytes: Option<u64>,
 	pub scratch_bytes: Option<u64>,
 	pub index_confirmations: Vec<index::Request>,
+	/// Why listed files are or are not indexed, such as waiting for a Runner.
+	pub index_states: Vec<index::FileIndexState>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -195,6 +197,7 @@ async fn browse_inner(
 		}
 		let index_confirmations =
 			index::confirmations(access.tx.as_mut(), drive.id, &grant).await?;
+		let index_states = index::file_states(access.tx.as_mut(), &grant.tenant, &files).await?;
 		let (scratch_capacity_bytes, scratch_spaces) =
 			scratch_capacity(&mut access, &drive, &grant).await?;
 		Ok((
@@ -210,6 +213,7 @@ async fn browse_inner(
 				can_write: grant.may_request_work,
 				can_administer: grant.administrator,
 				index_confirmations,
+				index_states,
 			},
 			scratch_spaces,
 		))
@@ -539,7 +543,8 @@ async fn move_drive(
 			"destination Node Drive already contains work".into(),
 		));
 	}
-	for table in ["drive_uploads", "drive_jobs"] {
+	// Uploads belong to people, not Drives; one waits unpublished in neither.
+	for table in ["drive_jobs"] {
 		let work = db::select(table, &tenant)
 			.and_where(db::col("drive_id").eq(Expr::value(current.id)))
 			.limit(1)
@@ -587,76 +592,27 @@ async fn move_drive(
 	})
 }
 
+/// Publish a finished upload (`POST /api/uploads`, tus 1.0) as a Drive file.
 #[post(
 	"/api/nodes/{node}/drive/uploads",
-	name = "drive-upload-start",
+	name = "drive-upload",
 	auth = "protected"
 )]
-pub async fn upload_start(
+pub async fn upload(
 	#[inject] f: Federation,
 	#[inject] actor: Actor,
 	Path(node): Path<String>,
 	Json(spec): Json<transfer::UploadSpec>,
 ) -> ViewResult<Response> {
 	let result = async {
+		crate::apps::uploads::views::ensure_assembled(&f, actor.clone(), spec.upload_id).await?;
 		let mut access = subject(&f, actor).await?;
 		let result = async {
 			let (drive, grant) = db::drive(&mut access, &NodeName::parse(&node)?, true).await?;
-			transfer::start(&mut access, &drive, &grant, spec).await
+			transfer::publish(&f.store, &mut access, &drive, &grant, spec).await
 		}
 		.await;
 		access.finish(result).await
-	}
-	.await;
-	crate::http::json(result)
-}
-
-#[post(
-	"/api/nodes/{node}/drive/uploads/{id}/chunks",
-	name = "drive-upload-part",
-	auth = "protected"
-)]
-pub async fn upload_part(
-	#[inject] f: Federation,
-	#[inject] actor: Actor,
-	Path((node, id)): Path<(String, Uuid)>,
-	Json(part): Json<crate::capabilities::references::Chunk>,
-) -> ViewResult<Response> {
-	let result = async {
-		let mut access = subject(&f, actor).await?;
-		let (drive, grant) = db::drive(&mut access, &NodeName::parse(&node)?, false).await?;
-		transfer::put_part(
-			&f.store,
-			access,
-			&drive,
-			&grant,
-			id,
-			aidash_domain::capabilities::references::lifecycle::Chunk {
-				offset: part.offset,
-				data: part.data,
-			},
-		)
-		.await
-	}
-	.await;
-	crate::http::json(result)
-}
-
-#[post(
-	"/api/nodes/{node}/drive/uploads/{id}/commit",
-	name = "drive-upload-commit",
-	auth = "protected"
-)]
-pub async fn upload_commit(
-	#[inject] f: Federation,
-	#[inject] actor: Actor,
-	Path((node, id)): Path<(String, Uuid)>,
-) -> ViewResult<Response> {
-	let result = async {
-		let mut access = subject(&f, actor).await?;
-		// The commit locks the Drive itself, only after reassembling the upload.
-		let (drive, grant) = db::drive(&mut access, &NodeName::parse(&node)?, false).await?;
-		transfer::commit(&f.store, access, &drive, &grant, id).await
 	}
 	.await;
 	crate::http::json(result)
@@ -694,13 +650,8 @@ pub(crate) fn openapi(
 	contracts.path(document, mutation, &["String"])?;
 	contracts.request::<_, Mutation>(document, mutation)?;
 	contracts.response::<_, MutationResult>(document, mutation, 200, json)?;
-	contracts.path(document, upload_start, &["String"])?;
-	contracts.request::<_, transfer::UploadSpec>(document, upload_start)?;
-	contracts.response::<_, transfer::UploadReceipt>(document, upload_start, 200, json)?;
-	contracts.path(document, upload_part, &["String", "Uuid"])?;
-	contracts.request::<_, crate::capabilities::references::Chunk>(document, upload_part)?;
-	contracts.response::<_, transfer::UploadReceipt>(document, upload_part, 200, json)?;
-	contracts.path(document, upload_commit, &["String", "Uuid"])?;
-	contracts.response::<_, db::Publication>(document, upload_commit, 200, json)?;
+	contracts.path(document, upload, &["String"])?;
+	contracts.request::<_, transfer::UploadSpec>(document, upload)?;
+	contracts.response::<_, db::Publication>(document, upload, 200, json)?;
 	Ok(())
 }

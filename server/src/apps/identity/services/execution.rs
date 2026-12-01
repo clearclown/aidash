@@ -798,7 +798,7 @@ impl WorkerAuthority {
 		content: &str,
 		paths: &[String],
 		descriptions: &std::collections::BTreeMap<String, String>,
-	) -> Result<()> {
+	) -> Result<Option<u64>> {
 		use sha2::{Digest, Sha256};
 		let receipt_key = {
 			let mut hash = Sha256::new();
@@ -840,9 +840,9 @@ impl WorkerAuthority {
 		};
 		// A cached receipt means the message was already sent.
 		let Some(snapshots) = snapshots else {
-			return Ok(());
+			return Ok(None);
 		};
-		if let Some((file, _)) = snapshots.iter().find(|(file, _)| {
+		if let Some((file, _)) = snapshots.files.iter().find(|(file, _)| {
 			file.media_type.starts_with("image/") && !descriptions.contains_key(&file.path)
 		}) {
 			return Err(Error::Invalid(format!(
@@ -855,16 +855,17 @@ impl WorkerAuthority {
 			.filter(|(path, _)| paths.contains(*path))
 			.map(|(path, text)| (path.clone(), text.clone()))
 			.collect();
-		home.deliver(
-			&format!("message:{key}"),
-			&aidash_domain::federation::delivery::Purpose::Message {
-				content: content.to_owned(),
-				descriptions: attached,
-			},
-			&snapshots,
-		)
-		.await
-		.map_err(after_effect)?;
+		let receipt = home
+			.deliver(
+				&format!("message:{key}"),
+				&aidash_domain::federation::delivery::Purpose::Message {
+					content: content.to_owned(),
+					descriptions: attached,
+				},
+				&snapshots,
+			)
+			.await
+			.map_err(after_effect)?;
 		let outer = self.access.read().await;
 		let mut access = Access::under_lease(&outer).await?;
 		let cached = crate::apps::execution::capabilities::sessions::cache(
@@ -874,7 +875,8 @@ impl WorkerAuthority {
 			&json!({"sent":true}),
 		)
 		.await;
-		access.finish(cached).await
+		access.finish(cached).await?;
+		Ok(Home::free_bytes(&receipt))
 	}
 	pub(crate) async fn message_with_files(
 		&self,
@@ -885,16 +887,7 @@ impl WorkerAuthority {
 		paths: &[String],
 		descriptions: &std::collections::BTreeMap<String, String>,
 	) -> Result<()> {
-		use sha2::{Digest, Sha256};
-		fn operation_id(run: Uuid, key: &str, position: usize) -> Uuid {
-			let mut hash = Sha256::new();
-			hash.update(run.as_bytes());
-			hash.update(key.as_bytes());
-			hash.update((position as u64).to_be_bytes());
-			let digest = hash.finalize();
-			Uuid::from_bytes(digest[..16].try_into().expect("digest has 16 bytes"))
-		}
-		let receipt_key = operation_id(run.id, key, 9);
+		let receipt_key = message_files::operation_id(run.id, key, 9);
 		let receipt_digest = if descriptions.is_empty() {
 			crate::registry::digest(&json!(["thread_message_files", run.id, content, paths]))
 		} else {
@@ -906,131 +899,21 @@ impl WorkerAuthority {
 				descriptions
 			]))
 		};
-		let agent = run.executor_subject(store.deployment.as_str());
-		let outer = self.access.read().await;
-		let mut access = Access::under_lease(&outer).await?;
-		let prepare: Result<_> = async {
-			// First, before the replay check below, so that this transaction holds
-			// the Subnode lock through the upload and the post. A retry after the
-			// Subnode ended is refused even when the first attempt was recorded.
-			crate::apps::execution::repositories::subnodes::require_writable(
-				access.tx.native_mut(),
-				run.thread_id,
-			)
-			.await?;
-			let thread = access.thread(run.thread_id).await?;
-			access.require(&thread, "message.create").await?;
-			// Older successful posts predate the receipt below. The invocation
-			// journal has already checked this key's complete original input.
-			let principal = crate::registry::digest(
-				&json!({"tenant":access.identity.tenant,"subject":access.identity.subject}),
-			);
-			let principal =
-				crate::registry::digest(&json!({"principal":principal,"run_id":run.id}));
-			let message_key = format!(
-				"channel:{}:{}:{}",
-				run.thread_id,
-				principal,
-				operation_id(run.id, key, 8)
-			);
-			use reinhardt::query::{
-				Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
-				QueryStatementBuilder as _,
-			};
-			let previous: Option<(Uuid, String, String, Option<Uuid>)> =
-				crate::database::native::query_as(
-					&Query::select()
-						.columns(["thread_id", "sender", "content", "run_id"].map(Alias::new))
-						.from(Alias::new("messages"))
-						.and_where(Expr::col("idempotency_key").eq(Expr::value(message_key)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.columns(&["thread_id", "sender", "content", "run_id"])
-				.fetch_optional(&mut **access.tx)
-				.await?;
-			if let Some((thread, sender, original, publisher)) = &previous
-				&& (*thread != run.thread_id
-					|| sender != &agent
-					|| original != content
-					|| *publisher != Some(run.id))
-			{
-				return Err(Error::Conflict("message idempotency key reused".into()));
-			}
-			aidash_application::capabilities::files::snapshot_message_files_once(
-				&mut crate::bootstrap::file_scope(Some(store), &mut access, Some(run)),
-				&run.metadata(),
-				receipt_key,
-				&receipt_digest,
-				previous.is_some(),
-				paths,
-			)
-			.await
-			.map_err(Into::into)
-		}
-		.await;
-		let snapshots = match prepare {
-			Ok(Some(snapshots)) => snapshots,
-			Ok(None) => return access.finish(Ok(())).await,
-			Err(error) => return access.finish(Err(error)).await,
-		};
-		// An Agent describes every image it posts, so people and Agents that
-		// cannot see it can still find and understand it (#622 decision 7).
-		if let Some((file, _)) = snapshots.iter().find(|(file, _)| {
-			file.media_type.starts_with("image/") && !descriptions.contains_key(&file.path)
-		}) {
-			let missing = Error::Invalid(format!(
-				"{} is an image: give it an Image Description in image_descriptions",
-				file.path
-			));
-			return access.finish(Err(missing)).await;
-		}
-		let mut lease = crate::collaboration::access::Lease::from_access(access);
-		let result: Result<()> = async {
-			let mut ids = Vec::with_capacity(snapshots.len());
-			for (index, (file, bytes)) in snapshots.iter().enumerate() {
-				let filename = file.path.rsplit('/').next().unwrap_or("").to_owned();
-				let input = crate::collaboration::ChannelAttachmentUploadQuery {
-					filename,
-					media_type: file.media_type.clone(),
-					idempotency_key: operation_id(run.id, key, index),
-					description: descriptions.get(&file.path).cloned(),
-				};
-				let attachment = crate::collaboration::attachments::upload_for_run(
-					store,
-					&mut lease,
-					run.thread_id,
-					input,
-					bytes,
-					Some(run.id),
-				)
-				.await?;
-				ids.push(attachment.id);
-			}
-			let mut scope = crate::bootstrap::channel_scope(store, &mut lease);
-			scope.run_id = Some(run.id);
-			scope.agent = Some(agent);
-			aidash_application::threads::channels::post(
-				&mut scope,
-				run.thread_id,
-				aidash_application::threads::channels::MessageSubmission {
-					content,
-					idempotency_key: operation_id(run.id, key, 8),
-					attachment_ids: &ids,
-					citations: &[],
-				},
-			)
-			.await?;
-			crate::apps::execution::capabilities::sessions::cache(
-				lease.access_mut(),
-				receipt_key,
-				&receipt_digest,
-				&json!({"sent":true}),
-			)
-			.await?;
-			Ok(())
-		}
-		.await;
-		lease.finish(result).await
+		// Admitted, streamed with no transaction open, then admitted again on
+		// the Run as it is now (#1168).
+		message_files::three_phases(&mut message_files::Local {
+			worker: self,
+			store,
+			run,
+			key,
+			content,
+			paths,
+			descriptions,
+			receipt_key,
+			receipt_digest,
+			agent: run.executor_subject(store.deployment.as_str()),
+		})
+		.await
 	}
 	pub(crate) async fn copy_thread_attachment(
 		&self,
@@ -3508,6 +3391,8 @@ impl DeliveryGuard {
 }
 #[path = "execution/management.rs"]
 pub(crate) mod management;
+#[path = "execution/message_files.rs"]
+mod message_files;
 #[path = "execution/safety_stop.rs"]
 pub(crate) mod safety_stop;
 

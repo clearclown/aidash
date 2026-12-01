@@ -213,6 +213,11 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0199_unpin_live_previews"),
 	("execution", "0200_detach_run_area_bindings"),
 	("execution", "0201_retire_area_holds"),
+	("execution", "0202_tus_uploads"),
+	("execution", "0203_tus_upload_model_state"),
+	("execution", "0204_drive_copy_contract"),
+	("execution", "0205_capacity_limits"),
+	("execution", "0206_capacity_limits_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -254,6 +259,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0100_registry_kind_check"),
 	("registry", "0101_registry_kind_state"),
 	("registry", "0102_thread_target_kind_state"),
+	("registry", "0103_reference_document_texts"),
+	("registry", "0104_reference_document_text_state"),
 ];
 
 /// Exclude the content-store cutover to seed legacy data for its migration test.
@@ -338,6 +345,11 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0199_unpin_live_previews"),
 	("execution", "0200_detach_run_area_bindings"),
 	("execution", "0201_retire_area_holds"),
+	("execution", "0202_tus_uploads"),
+	("execution", "0203_tus_upload_model_state"),
+	("execution", "0204_drive_copy_contract"),
+	("execution", "0205_capacity_limits"),
+	("execution", "0206_capacity_limits_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -368,6 +380,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0100_registry_kind_check"),
 	("registry", "0101_registry_kind_state"),
 	("registry", "0102_thread_target_kind_state"),
+	("registry", "0103_reference_document_texts"),
+	("registry", "0104_reference_document_text_state"),
 ];
 
 /// Goal and Completion Message migrations depend on the Thread and Model Call
@@ -390,6 +404,8 @@ const REGISTRY_PRUNING_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0100_registry_kind_check"),
 	("registry", "0101_registry_kind_state"),
 	("registry", "0102_thread_target_kind_state"),
+	("registry", "0103_reference_document_texts"),
+	("registry", "0104_reference_document_text_state"),
 ];
 
 const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
@@ -401,6 +417,11 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0071_node_scratch_spaces"),
 	("workspaces", "0072_default_scratch_index"),
 	("workspaces", "0073_thread_scratch_wipes"),
+	("execution", "0202_tus_uploads"),
+	("execution", "0203_tus_upload_model_state"),
+	("execution", "0204_drive_copy_contract"),
+	("execution", "0205_capacity_limits"),
+	("execution", "0206_capacity_limits_state"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -467,6 +488,8 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0196_drive_tool_contract"),
 	("knowledge", "0065_drive_index"),
 	("knowledge", "0066_drive_index_state"),
+	("knowledge", "0067_drive_index_files"),
+	("knowledge", "0068_drive_index_files_state"),
 ];
 
 async fn history_size() -> usize {
@@ -559,10 +582,10 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0102_thread_target_kind_state"]);
+	assert_eq!(head("registry"), ["0104_reference_document_text_state"]);
 	assert_eq!(head("identity"), ["0130_goal_judge_model"]);
-	assert_eq!(head("execution"), ["0201_retire_area_holds"]);
-	assert_eq!(head("knowledge"), ["0066_drive_index_state"]);
+	assert_eq!(head("execution"), ["0206_capacity_limits_state"]);
+	assert_eq!(head("knowledge"), ["0068_drive_index_files_state"]);
 	assert_eq!(head("workspaces"), ["0073_thread_scratch_wipes"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
@@ -575,7 +598,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		148
+		152
 	);
 	let tables = migrations
 		.iter()
@@ -856,12 +879,15 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0202_policy_probe")
+		.get_migration("execution", "0207_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("execution".to_owned(), "0201_retire_area_holds".to_owned())]
+		vec![(
+			"execution".to_owned(),
+			"0206_capacity_limits_state".to_owned()
+		)]
 	);
 	assert!(generated.operations.is_empty());
 }
@@ -982,6 +1008,11 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0199_unpin_live_previews"),
 			("execution", "0200_detach_run_area_bindings"),
 			("execution", "0201_retire_area_holds"),
+			("execution", "0202_tus_uploads"),
+			("execution", "0203_tus_upload_model_state"),
+			("execution", "0204_drive_copy_contract"),
+			("execution", "0205_capacity_limits"),
+			("execution", "0206_capacity_limits_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -1552,7 +1583,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		148
+		152
 	);
 }
 
@@ -2852,6 +2883,11 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0199_unpin_live_previews"),
 			("execution", "0200_detach_run_area_bindings"),
 			("execution", "0201_retire_area_holds"),
+			("execution", "0202_tus_uploads"),
+			("execution", "0203_tus_upload_model_state"),
+			("execution", "0204_drive_copy_contract"),
+			("execution", "0205_capacity_limits"),
+			("execution", "0206_capacity_limits_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -2893,6 +2929,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("registry", "0100_registry_kind_check"),
 			("registry", "0101_registry_kind_state"),
 			("registry", "0102_thread_target_kind_state"),
+			("registry", "0103_reference_document_texts"),
+			("registry", "0104_reference_document_text_state"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -5628,6 +5666,13 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0199_unpin_live_previews"),
 	("execution", "0200_detach_run_area_bindings"),
 	("execution", "0201_retire_area_holds"),
+	("registry", "0103_reference_document_texts"),
+	("registry", "0104_reference_document_text_state"),
+	("execution", "0202_tus_uploads"),
+	("execution", "0203_tus_upload_model_state"),
+	("execution", "0204_drive_copy_contract"),
+	("execution", "0205_capacity_limits"),
+	("execution", "0206_capacity_limits_state"),
 ];
 
 struct SourceLifetimeMigration {
@@ -6221,6 +6266,11 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0199_unpin_live_previews"),
 			("execution", "0200_detach_run_area_bindings"),
 			("execution", "0201_retire_area_holds"),
+			("execution", "0202_tus_uploads"),
+			("execution", "0203_tus_upload_model_state"),
+			("execution", "0204_drive_copy_contract"),
+			("execution", "0205_capacity_limits"),
+			("execution", "0206_capacity_limits_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6362,6 +6412,11 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0199_unpin_live_previews"),
 			("execution", "0200_detach_run_area_bindings"),
 			("execution", "0201_retire_area_holds"),
+			("execution", "0202_tus_uploads"),
+			("execution", "0203_tus_upload_model_state"),
+			("execution", "0204_drive_copy_contract"),
+			("execution", "0205_capacity_limits"),
+			("execution", "0206_capacity_limits_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6511,6 +6566,11 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0199_unpin_live_previews"),
 			("execution", "0200_detach_run_area_bindings"),
 			("execution", "0201_retire_area_holds"),
+			("execution", "0202_tus_uploads"),
+			("execution", "0203_tus_upload_model_state"),
+			("execution", "0204_drive_copy_contract"),
+			("execution", "0205_capacity_limits"),
+			("execution", "0206_capacity_limits_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6998,7 +7058,14 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
             .bind(Uuid::new_v4()).bind(kind).execute(&pool).await.unwrap();
 	}
 	fixture
-		.migrate_excluding(&[("execution", "0201_retire_area_holds")])
+		.migrate_excluding(&[
+			("execution", "0201_retire_area_holds"),
+			("execution", "0202_tus_uploads"),
+			("execution", "0203_tus_upload_model_state"),
+			("execution", "0204_drive_copy_contract"),
+			("execution", "0205_capacity_limits"),
+			("execution", "0206_capacity_limits_state"),
+		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
 		.fetch_all(&pool)
@@ -7091,6 +7158,11 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0199_unpin_live_previews"),
 			("execution", "0200_detach_run_area_bindings"),
 			("execution", "0201_retire_area_holds"),
+			("execution", "0202_tus_uploads"),
+			("execution", "0203_tus_upload_model_state"),
+			("execution", "0204_drive_copy_contract"),
+			("execution", "0205_capacity_limits"),
+			("execution", "0206_capacity_limits_state"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -7166,6 +7238,11 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0199_unpin_live_previews"),
 			("execution", "0200_detach_run_area_bindings"),
 			("execution", "0201_retire_area_holds"),
+			("execution", "0202_tus_uploads"),
+			("execution", "0203_tus_upload_model_state"),
+			("execution", "0204_drive_copy_contract"),
+			("execution", "0205_capacity_limits"),
+			("execution", "0206_capacity_limits_state"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -7241,6 +7318,11 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0199_unpin_live_previews"),
 			("execution", "0200_detach_run_area_bindings"),
 			("execution", "0201_retire_area_holds"),
+			("execution", "0202_tus_uploads"),
+			("execution", "0203_tus_upload_model_state"),
+			("execution", "0204_drive_copy_contract"),
+			("execution", "0205_capacity_limits"),
+			("execution", "0206_capacity_limits_state"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -7428,6 +7510,11 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0199_unpin_live_previews"),
 			("execution", "0200_detach_run_area_bindings"),
 			("execution", "0201_retire_area_holds"),
+			("execution", "0202_tus_uploads"),
+			("execution", "0203_tus_upload_model_state"),
+			("execution", "0204_drive_copy_contract"),
+			("execution", "0205_capacity_limits"),
+			("execution", "0206_capacity_limits_state"),
 		])
 		.await;
 
@@ -7530,6 +7617,11 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0199_unpin_live_previews"),
 			("execution", "0200_detach_run_area_bindings"),
 			("execution", "0201_retire_area_holds"),
+			("execution", "0202_tus_uploads"),
+			("execution", "0203_tus_upload_model_state"),
+			("execution", "0204_drive_copy_contract"),
+			("execution", "0205_capacity_limits"),
+			("execution", "0206_capacity_limits_state"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -7928,14 +8020,19 @@ async fn drive_tool_contract_admits_seeded_descriptors_and_independent_default_r
 	let accepts_descriptor = async |descriptor| {
 		contract_accepts(&pool, "aidash_descriptor_is_valid", vec![descriptor]).await
 	};
-	for operation in ["drive_publish", "drive_publish_status", "drive_search"] {
+	for operation in [
+		"drive_publish",
+		"drive_publish_status",
+		"drive_search",
+		"drive_copy",
+	] {
 		let descriptor = serde_json::to_value(
 			aidash_domain::tool::providers::core_descriptor("aidash://fixture", operation).unwrap(),
 		)
 		.unwrap();
 		assert!(accepts_descriptor(descriptor.clone()).await, "{operation}");
 		let mut wrong = descriptor;
-		wrong["tier"] = if operation == "drive_search" {
+		wrong["tier"] = if matches!(operation, "drive_search" | "drive_copy") {
 			json!("sandboxed")
 		} else {
 			json!("builtin")
@@ -7956,6 +8053,10 @@ async fn drive_tool_contract_admits_seeded_descriptors_and_independent_default_r
 	};
 	assert!(accepts_agent(json!(["file_search", "drive_search"])).await);
 	assert!(!accepts_agent(json!(["drive_search", "drive_search"])).await);
+	// drive_copy is a default of its own (#1168, execution 0185).
+	assert!(accepts_agent(json!(["drive_copy"])).await);
+	assert!(accepts_agent(json!(["attachment_copy", "drive_search", "drive_copy"])).await);
+	assert!(!accepts_agent(json!(["drive_copy", "drive_copy"])).await);
 }
 
 /// `registry/0083_keyless_openai_compatible` and
@@ -8148,6 +8249,11 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0199_unpin_live_previews"),
 			("execution", "0200_detach_run_area_bindings"),
 			("execution", "0201_retire_area_holds"),
+			("execution", "0202_tus_uploads"),
+			("execution", "0203_tus_upload_model_state"),
+			("execution", "0204_drive_copy_contract"),
+			("execution", "0205_capacity_limits"),
+			("execution", "0206_capacity_limits_state"),
 		])
 		.await;
 	let tenant = "call-owner";

@@ -3,6 +3,32 @@ use super::operations::FileScope;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
+
+/// The least one `file_read` call or one search page returns, whatever the
+/// window: the 16 KiB a call returned before #1168, so a small window still
+/// reads a useful page.
+pub const WINDOW_READ_FLOOR_BYTES: usize = 16 << 10;
+/// The most one `file_read` call or one search page returns. One result is
+/// held whole in server memory and in one journal record, so it is bounded
+/// like one API request body (`BODY_LIMIT`, 1 MiB).
+pub const WINDOW_READ_CAP_BYTES: usize = 1 << 20;
+/// The share of the model's window one call may take: one call returns one
+/// model message, and an eighth leaves room for the instructions, the history
+/// and the reply (#1168 decision 9).
+pub const WINDOW_READ_SHARE: usize = 8;
+
+/// The most bytes one `file_read` call or one search page returns, and its
+/// default: the model's window / 8 in tokens, converted to bytes with the
+/// harness's own estimator, between [`WINDOW_READ_FLOOR_BYTES`] and
+/// [`WINDOW_READ_CAP_BYTES`]. Without a known window (a call outside a Run)
+/// it is the floor.
+pub fn window_read_bytes(context_window: Option<usize>) -> usize {
+	context_window
+		.map(|tokens| crate::context::bytes_within_tokens(tokens / WINDOW_READ_SHARE))
+		.unwrap_or(WINDOW_READ_FLOOR_BYTES)
+		.clamp(WINDOW_READ_FLOOR_BYTES, WINDOW_READ_CAP_BYTES)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchMode {
@@ -26,6 +52,9 @@ pub enum Representation {
 	Text,
 	Metadata,
 	ModelInput,
+	/// One page of a PDF, drawn at 150 dpi on the Runner and sent to the model
+	/// as an image in the next inference (#1168 decision 8).
+	PageImage,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +64,9 @@ pub struct FileRead {
 	pub offset: Option<usize>,
 	pub max_bytes: Option<usize>,
 	pub expected_digest: Option<String>,
+	/// The page a `page_image` read draws, counted from 1.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub page: Option<u32>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,6 +104,10 @@ pub struct ScratchRead {
 	pub expected_digest: Option<String>,
 	pub offset: Option<u64>,
 	pub max_bytes: Option<usize>,
+	/// Accepted so a `page_image` read of a Scratch Space path is refused by
+	/// name rather than as an unknown field.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub page: Option<u32>,
 }
 /// A `file_search` of the Run's Scratch Space (#745). `path` narrows it to a
 /// directory or file and `glob` to matching paths.
@@ -83,6 +119,9 @@ pub struct ScratchSearch {
 	pub scope: ScratchScope,
 	pub path: Option<String>,
 	pub glob: Option<String>,
+	/// The `next_cursor` of the previous page of the same search.
+	#[serde(default)]
+	pub cursor: Option<String>,
 	pub limit: Option<usize>,
 }
 /// Register Scratch Space files in the Working Area (#745). Each of `paths` is
@@ -138,3 +177,5 @@ pub struct WorkingCopy {
 	pub paths: Vec<String>,
 	pub destination: Option<String>,
 }
+#[cfg(test)]
+mod tests;

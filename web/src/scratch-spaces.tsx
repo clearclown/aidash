@@ -101,7 +101,12 @@ function Edit({
         <Input
           type="number"
           min={1}
-          max={limits.ceilings.capacity_bytes / gib}
+          // No ceiling is unset (#1168): the cluster's storage bounds a volume.
+          max={
+            limits.ceilings.capacity_bytes == null
+              ? undefined
+              : limits.ceilings.capacity_bytes / gib
+          }
           value={settings.capacity_bytes / gib}
           onChange={(e) =>
             change("capacity_bytes", bytesFromGiB(e.target.value))

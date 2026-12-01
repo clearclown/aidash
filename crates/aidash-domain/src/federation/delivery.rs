@@ -16,10 +16,6 @@ use uuid::Uuid;
 /// The largest chunk a delivery accepts: the chunk size of `/scoped/files/chunk`, which fits the
 /// 6 MiB request body of the chunk routes once base64 encoded.
 pub const CHUNK_BYTES: u64 = 4 * 1024 * 1024;
-/// A message may carry at most this many files, the same as a local `thread_message`.
-pub const MESSAGE_FILES: usize = 8;
-/// A message's files may total at most this many bytes, the same as a local `thread_message`.
-pub const MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
 /// What a delivery arrives for. Which tool the Run called decides what the Home checks in its
 /// Binding and what the Home does with the bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -62,26 +58,30 @@ pub struct Limits {
 	pub bytes: u64,
 }
 impl Limits {
-	/// The receipt budget for the kind of message being delivered.
-	pub fn of(purpose: &Purpose, share: Limits) -> Self {
+	/// No count or size of its own: the receiver's Tenant storage bounds the files when it
+	/// stages them, and refuses with `STORAGE_QUOTA` (#1168 decision 11).
+	pub const STORAGE_BOUND: Self = Self {
+		files: usize::MAX,
+		file_bytes: u64::MAX,
+		bytes: u64::MAX,
+	};
+	/// The receipt budget for the kind of message being delivered. Completion attachments keep
+	/// #1176's own limits; message files are bounded by the receiver's storage.
+	pub fn of(purpose: &Purpose) -> Self {
 		match purpose {
 			Purpose::CompletionAttachments { .. } => Self {
 				files: crate::deliverable::MAX_COMPLETION_ATTACHMENTS,
 				file_bytes: crate::deliverable::MAX_COMPLETION_ATTACHMENT_BYTES,
 				bytes: crate::deliverable::MAX_COMPLETION_ATTACHMENT_BYTES,
 			},
-			Purpose::Message { .. } => Self {
-				files: MESSAGE_FILES.min(share.files),
-				file_bytes: MESSAGE_BYTES.min(share.file_bytes),
-				bytes: MESSAGE_BYTES.min(share.bytes),
-			},
+			Purpose::Message { .. } => Self::STORAGE_BOUND,
 		}
 	}
 }
 /// Check a delivery's manifest against its budgets and return the total size. The same checks
 /// run at the receiving Node before anything is sent and at the Home before anything is staged.
-pub fn validate(purpose: &Purpose, files: &[File], share: Limits) -> Result<u64> {
-	let limits = Limits::of(purpose, share);
+pub fn validate(purpose: &Purpose, files: &[File]) -> Result<u64> {
+	let limits = Limits::of(purpose);
 	if files.is_empty() || files.len() > limits.files {
 		return Err(Error::Invalid("SHARE_FILE_LIMIT".into()));
 	}

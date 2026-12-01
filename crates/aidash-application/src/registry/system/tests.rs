@@ -165,6 +165,7 @@ impl CoreToolCatalog for Contracts {
 			"file_search",
 			"file_read",
 			"drive_search",
+			"drive_copy",
 		]
 		.into_iter()
 		.chain(

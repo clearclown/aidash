@@ -1,3 +1,4 @@
+import { uploadFile } from "../uploads";
 import { Button } from "../components/ui/button";
 import { ThreadApprovalMode } from "../thread-approval-mode";
 import {
@@ -299,10 +300,10 @@ function ConversationFeed({
         let uploaded = entry.uploaded;
         if (!uploaded) {
           setUploading(true);
-          uploaded = await channelAttachmentUpload(thread, entry.file, {
-            filename: entry.file.name,
-            media_type: entry.file.type || "application/octet-stream",
-            idempotency_key: entry.key,
+          // Any size goes in resumable parts (tus 1.0); the Thread then
+          // takes the finished upload as an attachment.
+          uploaded = await channelAttachmentUpload(thread, {
+            upload_id: await uploadFile(entry.file),
           });
           updateDraft((current) => ({
             ...current,

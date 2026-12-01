@@ -4,8 +4,9 @@ pub(crate) mod activity;
 pub mod entities;
 
 pub use channels::{
-	ChannelAttachment, ChannelAttachmentDescription, ChannelAttachmentUploadQuery,
-	ChannelHistoryQuery, ChannelMessage, ChannelMessageInput, ChannelMessagePage,
+	ChannelAttachment, ChannelAttachmentDescription, ChannelAttachmentFromUpload,
+	ChannelAttachmentUploadQuery, ChannelHistoryQuery, ChannelMessage, ChannelMessageInput,
+	ChannelMessagePage,
 };
 
 pub mod channels;

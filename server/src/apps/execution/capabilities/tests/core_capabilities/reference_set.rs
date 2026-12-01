@@ -6,15 +6,128 @@ pub(super) fn file(path: &str, text: &str) -> Value {
 	json!({"path":path,"data":STANDARD.encode(text)})
 }
 
+/// Adds documents one by one, each through a resumable upload (ADR 0168) and
+/// `POST /api/references`, and reports them as a list: each file's outcome,
+/// and the entries for a `reference_attachments` Source. A file whose content
+/// another file of the same call already added is reported as its duplicate.
 pub(super) async fn add(c: &CoreFixture, token: &str, files: Vec<Value>) -> (u16, Value) {
-	request(
-		&c.app,
-		token,
-		"POST",
-		"/api/references/batch",
-		json!({"files":files}),
-	)
-	.await
+	let code = |body: &Value| {
+		body["error"]["code"]
+			.as_str()
+			.or_else(|| body["error"].as_str())
+			.unwrap_or_default()
+			.split(':')
+			.next()
+			.unwrap()
+			.to_owned()
+	};
+	let mut outcomes = Vec::new();
+	let mut references = Vec::new();
+	let mut first = std::collections::BTreeMap::<String, String>::new();
+	let mut throttled = false;
+	for file in files {
+		let path = file["path"].as_str().unwrap().to_owned();
+		let bytes = STANDARD.decode(file["data"].as_str().unwrap()).unwrap();
+		let name = path.rsplit('/').next().unwrap();
+		let length = bytes.len().to_string();
+		let metadata = tus_metadata(name, "", &bytes);
+		// Three requests per file meet the per-person request rate; a client
+		// waits and sends again, as the web does.
+		let created = loop {
+			let response = tus_request(
+				&c.app,
+				token,
+				"POST",
+				"/api/uploads",
+				&[("Upload-Length", &length), ("Upload-Metadata", &metadata)],
+				&[],
+			)
+			.await;
+			if response.status_code() != 429 {
+				break response;
+			}
+			throttled = true;
+			tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+		};
+		if created.status_code() != 201 {
+			let body: Value = serde_json::from_slice(created.body()).unwrap_or_default();
+			outcomes.push(
+				json!({"path":path,"reference":null,"reused":false,"duplicate_of":null,"error":code(&body)}),
+			);
+			continue;
+		}
+		let location = created.header("Location").unwrap().to_owned();
+		if !bytes.is_empty() {
+			let sent = loop {
+				let response = tus_request(
+					&c.app,
+					token,
+					"PATCH",
+					&location,
+					&[
+						("Upload-Offset", "0"),
+						("Content-Type", "application/offset+octet-stream"),
+					],
+					&bytes,
+				)
+				.await;
+				if response.status_code() != 429 {
+					break response;
+				}
+				throttled = true;
+				tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+			};
+			assert_eq!(sent.status_code(), 204);
+		}
+		let upload_id = location.strip_prefix("/api/uploads/").unwrap();
+		let (status, added) = loop {
+			// A refused rate answers in plain text, so read the status first.
+			let response = c
+				.app
+				.api_http
+				.request(http::Method::POST, "/api/references")
+				.header("Authorization", format!("Bearer {token}"))
+				.json(&json!({"upload_id": upload_id, "path": path}))
+				.send()
+				.await
+				.unwrap();
+			if response.status_code() != 429 {
+				break (
+					response.status_code(),
+					serde_json::from_slice::<Value>(response.body()).unwrap(),
+				);
+			}
+			throttled = true;
+			tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+		};
+		if matches!(status, 401 | 403) {
+			return (status, added);
+		}
+		if status != 200 {
+			outcomes.push(
+				json!({"path":path,"reference":null,"reused":false,"duplicate_of":null,"error":code(&added)}),
+			);
+			continue;
+		}
+		let id = added["reference"]["reference_id"]
+			.as_str()
+			.unwrap()
+			.to_owned();
+		if let Some(original) = first.get(&id) {
+			outcomes.push(
+				json!({"path":path,"reference":null,"reused":false,"duplicate_of":original,"error":null}),
+			);
+			continue;
+		}
+		first.insert(id, path.clone());
+		references.push(added["attachment"].clone());
+		outcomes.push(json!({"path":path,"reference":added["reference"],"reused":added["reused"],"duplicate_of":null,"error":null}));
+	}
+	if throttled {
+		// Leave the caller's next requests room in the per-person rate.
+		tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+	}
+	(200, json!({"files": outcomes, "references": references}))
 }
 
 pub(super) fn agent_subject(c: &CoreFixture, version: &str) -> String {
@@ -283,7 +396,8 @@ async fn adding_documents_twice_creates_no_duplicates_and_reports_each_file(
 	assert_eq!(status, 200, "{second}");
 
 	assert_eq!(first["references"], second["references"]);
-	assert_eq!(first["references"].as_array().unwrap().len(), 2, "{first}");
+	// one.md, b/one.md and the second a/one.md, whose content differs.
+	assert_eq!(first["references"].as_array().unwrap().len(), 3, "{first}");
 	let outcome = &first["files"];
 	assert_eq!(outcome[0]["reference"]["state"], "ready", "{first}");
 	assert_eq!(outcome[0]["reference"]["extraction"], Value::Null);
@@ -291,9 +405,12 @@ async fn adding_documents_twice_creates_no_duplicates_and_reports_each_file(
 	assert_eq!(second["files"][0]["reused"], true);
 	assert_eq!(outcome[2]["duplicate_of"], "a/one.md");
 	assert_eq!(outcome[3]["error"], "INVALID_PATH");
-	assert_eq!(outcome[4]["error"], "REFERENCE_UPLOAD_LIMIT");
-	assert_eq!(outcome[5]["error"], "DUPLICATE_PATH");
-	assert_eq!(outcome[6]["error"], "REFERENCE_UPLOAD_LIMIT");
+	assert_eq!(outcome[4]["error"], "INVALID_REFERENCE_UPLOAD");
+	// One upload per file: a second file at a path is a new Reference, which
+	// the folder's Source entry replaces (`mergeReferences` in the web).
+	assert_eq!(outcome[5]["error"], Value::Null);
+	// A file name over 255 bytes is refused when its upload is created.
+	assert_eq!(outcome[6]["error"], "UPLOAD_METADATA");
 	assert_eq!(outcome[7]["error"], "INVALID_PATH");
 	c.close().await;
 }
@@ -941,11 +1058,28 @@ async fn ninety_documents_register_and_a_run_finds_a_passage_within_budget(
 	let starting = started_at.elapsed();
 	assert_eq!(status, 200, "{started}");
 	let run = latest_run(&c).await;
-	assert_eq!(
-		paths(&c, &token, run.id).await.len(),
-		50,
-		"one listing page"
-	);
+	// A page holds what fits the Run's read size (#1168 decision 10), and the
+	// cursor reaches every path.
+	let mut listed = Vec::new();
+	let mut cursor = Value::Null;
+	loop {
+		let (status, page) = request(
+			&c.app,
+			&token,
+			"POST",
+			&format!("/api/executions/{}/files/search", run.id),
+			json!({"query":"","mode":"path","scope":"references","cursor":cursor}),
+		)
+		.await;
+		assert_eq!(status, 200, "{page}");
+		listed.extend(page["matches"].as_array().unwrap().iter().cloned());
+		cursor = page["next_cursor"].clone();
+		if cursor.is_null() {
+			break;
+		}
+		assert!(listed.len() < 90, "a cut page leaves paths for the cursor");
+	}
+	assert_eq!(listed.len(), 90, "every path is listed");
 	let searched_at = std::time::Instant::now();
 	let (status, found) = request(
 		&c.app,

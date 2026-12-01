@@ -740,22 +740,16 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 			.unwrap()
 			.thread_id;
 	let bytes = include_bytes!("../../execution/tests/support/media/pixel.png");
-	let path = format!(
-		"/api/threads/{thread}/attachments?filename=sample.png&media_type=image%2Fpng&idempotency_key={}",
-		Uuid::new_v4()
-	);
-	let authorization = format!("Bearer {}", p.token);
-	let response =
-		p.aa.api_http
-			.request(http::Method::POST, &path)
-			.body(bytes::Bytes::copy_from_slice(bytes))
-			.header(http::header::CONTENT_TYPE, "application/octet-stream")
-			.header("authorization", authorization.as_str())
-			.send()
-			.await
-			.unwrap();
-	assert_eq!(response.status_code(), 200);
-	let attachment = response.json_value().unwrap();
+	let (status, attachment) = common::tus_attach(
+		&p.aa,
+		&p.token,
+		&thread.to_string(),
+		"sample.png",
+		"image/png",
+		bytes,
+	)
+	.await;
+	assert_eq!(status, 200, "{attachment}");
 	let (status, message) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/channel-messages"), json!({"content":"remote image", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
 	assert_eq!(status, 200, "{message}");
 	let home = Home::new(p.b.clone(), p.run().await);
@@ -974,22 +968,16 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 			.unwrap()
 			.thread_id;
 	let bytes = include_bytes!("../../execution/tests/support/media/pixel.png");
-	let path = format!(
-		"/api/threads/{thread}/attachments?filename=sample.png&media_type=image%2Fpng&idempotency_key={}",
-		Uuid::new_v4()
-	);
-	let authorization = format!("Bearer {}", p.token);
-	let response =
-		p.aa.api_http
-			.request(http::Method::POST, &path)
-			.body(bytes::Bytes::copy_from_slice(bytes))
-			.header(http::header::CONTENT_TYPE, "application/octet-stream")
-			.header("authorization", authorization.as_str())
-			.send()
-			.await
-			.unwrap();
-	assert_eq!(response.status_code(), 200);
-	let attachment = response.json_value().unwrap();
+	let (status, attachment) = common::tus_attach(
+		&p.aa,
+		&p.token,
+		&thread.to_string(),
+		"sample.png",
+		"image/png",
+		bytes,
+	)
+	.await;
+	assert_eq!(status, 200, "{attachment}");
 	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/channel-messages"), json!({"content":"inspect this", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
 	assert_eq!(status, 200, "{body}");
 	let credential = common::issued_credential(&p.a.store, "acme", "alice").await;

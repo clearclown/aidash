@@ -40,6 +40,8 @@ impl Transport for HttpTransport {
 			.and_then(|value| value.to_str().ok())
 			.and_then(|value| value.parse().ok());
 		let body = if status.is_success() {
+			// One attachment part is at most 4 MiB, a third larger in base64,
+			// with its metadata; the whole attachment arrives in parts.
 			let limit = if path == "/thread-attachment/1/fetch" {
 				12 * 1024 * 1024
 			} else {

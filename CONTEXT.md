@@ -520,7 +520,7 @@ A Built-in definition of a model or embedding model, whose model and version (an
 _Avoid_: self-hosted model, self-hosted embeddings, local model, in-deployment model, built-in model
 
 **Reference Document**:
-A text or an image registered together with one agent version as that agent's private knowledge. The agent's definition carries only its digest, so discovering or reading the agent never reveals its content.
+A text or an image registered together with one agent version as that agent's private knowledge. The agent's definition carries only its digest, so discovering or reading the agent never reveals its content. While the version's Reference Documents are small they are sent with every request; above that threshold each request carries only their table of contents, and the agent opens a document when it needs it, in Runs of that version only.
 _Avoid_: personal agent (for an agent registered with them; collides with Personal Tenant), knowledge file, attachment
 
 **Cluster Node**:
@@ -579,6 +579,10 @@ _Avoid_: NAT pool, egress pool
 The record of one request that Sandboxed code makes through the Egress gateway to an External service. Its status is the one the client received, not the one the upstream answered. Like a Host connection's, the Run it names is the one the code says it is.
 _Avoid_: egress log, audit entry
 
+**Database fair share**:
+The share of a server process's database connections for Tenant work that each Tenant holding some gets while most of them are in use: an equal part of them, and never less than one. Otherwise nothing caps a Tenant. Work over its Tenant's share waits its turn behind the other Tenants, so many Tenants are served in rotation, and after a short wait it is refused with a reason naming the share. Connections for state changes and for maintenance are not shared out by Tenant.
+_Avoid_: connection limit, DB quota, connection quota
+
 **Retention Rules**:
 The rules for how long Aidash keeps content it holds only for a while. The deployment-wide periods are the same in every Offering unless whoever runs the deployment sets other finite periods, and they are also the longest any Tenant may keep. A Tenant may keep its own shorter periods. A change applies to everything already kept, not only to what is kept afterwards.
 _Avoid_: retention policy (collides with a memory policy's retention), TTL
@@ -598,6 +602,10 @@ _Avoid_: worker slots, throttling, concurrency limit
 **Crash Loop Failure**:
 The terminal failure of a Run whose step never got saved across a bounded number of consecutive Lease Recoveries. The Run is not handed out again, and its failure says the worker kept stopping on that step.
 _Avoid_: crash (unqualified), poison Run, retries exhausted
+
+**Step Admission** (#1166, ADR 0153):
+A worker waiting, before it claims a Run, until the database can give that step every connection it may hold at once. A step that cannot be admitted waits; it never starts and then fails for lack of a connection.
+_Avoid_: worker slots, throttling, concurrency limit
 
 ### Preview
 
@@ -1004,10 +1012,10 @@ _Avoid_: owner, schedule creator
 
 **Reference file**:
 One document uploaded for Agents to read on demand, placed at a folder path by the Source that binds it. Its text reaches a model only when an Agent reads it, unlike a Reference Document.
-_Avoid_: Reference Document (an agent's private knowledge, sent with every request), attachment (Thread Attachment)
+_Avoid_: Reference Document (an agent's private knowledge, sent with every request or as a table of contents), attachment (Thread Attachment)
 
 **Reference set**:
-All the Reference files one Agent version can read, across every Source it binds. Its limits count all of them together.
+All the Reference files one Agent version can read, across every Source it binds. Its files count against the Tenant's storage like any other; the set itself has no file, size or text limit.
 _Avoid_: document set, knowledge
 
 **Source**:
@@ -1063,7 +1071,7 @@ A Node's collection of versioned files. A person who may give work to the Node c
 _Avoid_: Cabinet, Library, Archive, shared drive, Google Drive (an outside tool), Reference set (an Agent version's fixed reading material)
 
 **Drive File**:
-A file kept at a path in a Drive. A particular Drive Version identifies the bytes at that path.
+A file kept at a path in a Drive. A particular Drive Version identifies the bytes at that path. An Agent reads one in place, or copies it into its Scratch Space when everyone who can read that Scratch Space can read the file.
 _Avoid_: Working Area File, Thread Attachment, Reference File
 
 **Drive Version**:

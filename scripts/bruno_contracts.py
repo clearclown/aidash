@@ -35,6 +35,8 @@ ADMIN_ADMITTED = {
     "tenants-label", "tenants-delete", "tenants-list", "tenants-purge",
     "openrouter-models",
     "deployment-status", "marketplace-administration",
+    "capacity-limits", "capacity-limits-deployment", "capacity-limits-tenant",
+    "capacity-limits-tenant-remove",
     "sessions-admin-approve", "sessions-admin-disable-mapping",
     "sessions-admin-erase-display", "sessions-admin-identities", "sessions-admin-identity",
     "sessions-admin-mappings", "sessions-admin-registrations", "sessions-admin-reject",
@@ -998,8 +1000,7 @@ def render():
                 uri += "?path=bruno-missing-file.txt"
             valid_body = {
                 "drive-update": {"action": "close", "closed": True},
-                "drive-upload-start": {"path": "bruno.txt", "size": 0, "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "idempotency_key": "00000000-0000-0000-0000-000000000001", "base_version": "new", "index": True},
-                "drive-upload-part": {"offset": 0, "data": "YnJ1bm8="},
+                "drive-upload": {"upload_id": MISSING, "path": "bruno.txt", "base_version": "new", "index": True},
             }.get(name)
             body = json.dumps(valid_body) if valid_body is not None else None
             add(endpoint, "Anonymous request is rejected", 401, path=uri, body=body)
@@ -1008,12 +1009,48 @@ def render():
             if name == "drive-browse":
                 add(endpoint, "Tenant member can browse an open Drive", 200, path=uri,
                     headers=SUBJECT, checks='expect(res.getBody().files).to.be.an("array");expect(res.getBody().drive.node).to.equal(bru.getEnvVar("tenant_node"));')
-            elif name in {"drive-download", "drive-upload-part", "drive-upload-commit"}:
+            elif name in {"drive-download", "drive-upload"}:
                 add(endpoint, "Unknown file or upload returns not found", 404, path=uri,
                     headers=SUBJECT, body=body)
             else:
                 add(endpoint, "Mutation requires its typed Drive input", 422, path=uri,
                     headers=SUBJECT, body="{}")
+            continue
+        if path.startswith("/api/uploads"):
+            # Resumable uploads speak tus 1.0 (ADR 0168): every request but
+            # OPTIONS names the version, and an upload is its starter's alone.
+            tus = {"Tus-Resumable": "1.0.0"}
+            name = route["name"]
+            if method == "OPTIONS":
+                discovery = ('expect(res.getHeader("tus-version")).to.equal("1.0.0");'
+                             'expect(res.getHeader("tus-extension")).to.equal("creation,termination,expiration");'
+                             'expect(res.getHeader("tus-max-size")).to.equal(undefined);')
+                add(endpoint, "Discovery names the protocol without a credential", 204,
+                    checks=discovery)
+                add(endpoint, "A Subject sees the same protocol", 204, headers=SUBJECT,
+                    checks=discovery)
+                add(endpoint, "A Deployment Administrator sees the same protocol", 204,
+                    headers=DEPLOYMENT_ADMINISTRATOR, checks=discovery)
+                continue
+            add(endpoint, "Anonymous request is rejected", 401, headers=tus,
+                immutable=method != "GET")
+            add(endpoint, "A client of another tus version is refused", 412,
+                headers=SUBJECT, immutable=True)
+            if name == "upload-create":
+                add(endpoint, "Creation requires Upload-Length", 400,
+                    headers={**SUBJECT, **tus}, immutable=True)
+                add(endpoint, "Creation requires the file's name and SHA-256", 400,
+                    headers={**SUBJECT, **tus, "Upload-Length": "5"}, immutable=True)
+            elif name == "upload-append":
+                add(endpoint, "A part says it carries offset bytes", 415,
+                    headers={**SUBJECT, **tus, "Upload-Offset": "0"}, body="bruno",
+                    media="text/plain", immutable=True)
+                add(endpoint, "Someone else's or an unknown upload is not found", 404,
+                    headers={**SUBJECT, **tus, "Upload-Offset": "0"}, body="bruno",
+                    media="application/offset+octet-stream", immutable=True)
+            else:
+                add(endpoint, "Someone else's or an unknown upload is not found", 404,
+                    headers={**SUBJECT, **tus}, immutable=True)
             continue
         if endpoint == "POST /hooks/duties/{trigger}":
             # A webhook authenticates by the HMAC signature of its body, not a
@@ -1064,6 +1101,32 @@ def render():
                 headers=SUBJECT, immutable=True)
             add(endpoint, "Only a deleted Tenant can be purged", 409,
                 headers=DEPLOYMENT_ADMINISTRATOR, immutable=True)
+            continue
+        if route["source"] == "server/src/apps/execution/capabilities/views/capacity.rs":
+            # Only a Deployment Administrator reads or sets capacity limits (#1168 decision 1).
+            if method == "GET":
+                add(endpoint, "Subject Credential cannot read capacity limits", 403, headers=SUBJECT)
+                add(endpoint, "Deployment Administrator reads the Deployment row and Tenant overrides", 200,
+                    headers=DEPLOYMENT_ADMINISTRATOR,
+                    checks='expect(res.getBody().deployment).to.be.an("object");expect(res.getBody().tenants).to.be.an("array");')
+            elif method == "PUT":
+                tenant_path = path.replace("{tenant}", "{{tenant}}")
+                body = json.dumps({"retained_bytes": 1 << 40, "expected_revision": 99})
+                add(endpoint, "Subject Credential never sets capacity limits", 403, path=tenant_path,
+                    headers=SUBJECT, body=body, immutable=True)
+                add(endpoint, "A change against an old revision is refused", 409, path=tenant_path,
+                    headers=DEPLOYMENT_ADMINISTRATOR, body=body, immutable=True)
+                add(endpoint, "A zero limit is refused; unset means no limit", 400, path=tenant_path,
+                    headers=DEPLOYMENT_ADMINISTRATOR,
+                    body=json.dumps({"retained_bytes": 0, "expected_revision": 0}), immutable=True)
+                add(endpoint, "Malformed JSON cannot reach the use case", 400, path=tenant_path,
+                    headers=DEPLOYMENT_ADMINISTRATOR, body="{", immutable=True)
+            else:
+                tenant_path = path.replace("{tenant}", "{{tenant}}")
+                add(endpoint, "Subject Credential never removes an override", 403, path=tenant_path,
+                    headers=SUBJECT, immutable=True)
+                add(endpoint, "Removing an absent override leaves the Deployment's limits", 200,
+                    path=tenant_path, headers=DEPLOYMENT_ADMINISTRATOR, immutable=True)
             continue
         if route["source"] == "server/src/apps/identity/views/nodes.rs":
             # Reading Nodes needs node.read; creating or relabelling one needs a
@@ -1567,16 +1630,6 @@ def render():
                 headers={"Authorization": "Bearer invalid"},
                 immutable=True,
             )
-            if path == "/api/threads/{id}/attachments":
-                add(
-                    endpoint,
-                    "Attachment upload requires its typed query",
-                    400,
-                    headers=actor,
-                    body="bruno",
-                    media="application/octet-stream",
-                    immutable=True,
-                )
             continue
         if route["source"] in {
             "server/src/apps/registry/views/management.rs",

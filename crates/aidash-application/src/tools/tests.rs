@@ -161,14 +161,15 @@ impl ToolOperations for Operations {
 		content: &str,
 		files: &[String],
 		descriptions: &std::collections::BTreeMap<String, String>,
-	) -> Result<()> {
+	) -> Result<Option<u64>> {
 		self.record("message.files");
 		let mut input = json!({"content":content,"files":files});
 		if !descriptions.is_empty() {
 			input["image_descriptions"] = json!(descriptions);
 		}
 		self.inputs.lock().unwrap().push((key.to_owned(), input));
-		Ok(())
+		// A Home with a storage limit says how much it has left.
+		Ok((content == "to a limited Home").then_some(4096))
 	}
 	async fn observation(&self, _offset: usize, _limit: usize) -> Result<Value> {
 		panic!("unexpected tool effect: observation")
@@ -758,9 +759,7 @@ async fn thread_message_passes_image_descriptions_for_its_own_files(fixture: Fix
 
 #[rstest]
 #[tokio::test]
-async fn thread_message_passes_paths_to_the_snapshot_operation_and_enforces_count(
-	fixture: Fixture,
-) {
+async fn thread_message_passes_paths_to_the_snapshot_operation_with_no_count_cap(fixture: Fixture) {
 	let tool = builtins().remove("workspace_message").unwrap();
 	let context = ToolContext {
 		operations: &fixture.operations,
@@ -775,6 +774,7 @@ async fn thread_message_passes_paths_to_the_snapshot_operation_and_enforces_coun
 		.await
 		.unwrap();
 	assert_eq!(output["sent"], true);
+	assert!(output.get("home_free_bytes").is_none(), "{output}");
 	assert_eq!(
 		fixture.operations.inputs.lock().unwrap()[0],
 		(
@@ -782,19 +782,37 @@ async fn thread_message_passes_paths_to_the_snapshot_operation_and_enforces_coun
 			json!({"content":"sharing","files":["image.png"]})
 		)
 	);
-	assert!(
-		tool.invoke(
-			&context,
-			json!({"content":"too many", "files":vec!["x";9]}),
-			"call-2"
-		)
-		.await
-		.is_err()
-	);
+	// A ninth file is no reason to refuse: Tenant storage bounds a message's
+	// attachments (#1168 decision 12).
+	tool.invoke(
+		&context,
+		json!({"content":"many", "files":vec!["x";9]}),
+		"call-2",
+	)
+	.await
+	.unwrap();
 	assert_eq!(
 		fixture.operations.calls.lock().unwrap().as_slice(),
-		&["message.files"]
+		&["message.files", "message.files"]
 	);
+}
+#[rstest]
+#[tokio::test]
+async fn thread_message_shows_how_much_storage_the_receiving_home_has_left(fixture: Fixture) {
+	let tool = builtins().remove("thread_message").unwrap();
+	let context = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let output = tool
+		.invoke(
+			&context,
+			json!({"content":"to a limited Home", "files":["report.pdf"]}),
+			"call-1",
+		)
+		.await
+		.unwrap();
+	assert_eq!(output, json!({"sent":true,"home_free_bytes":4096}));
 }
 #[rstest]
 #[case("http://other.invalid/path")]

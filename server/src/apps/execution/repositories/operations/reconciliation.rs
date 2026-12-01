@@ -163,7 +163,9 @@ impl OperationReconciliationScope for Scope<'_> {
 			admission: profile.admission,
 			working_bytes: profile.working_bytes,
 			output_bytes: profile.output_bytes,
-			read_bytes: profile.limits.read_bytes,
+			read_bytes: crate::apps::execution::repositories::files::run_read_bytes(
+				self.run.as_ref(),
+			),
 			maximum_seconds: profile.maximum_seconds,
 		}
 	}

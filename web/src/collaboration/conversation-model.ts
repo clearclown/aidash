@@ -50,8 +50,6 @@ export function submissionFor(
   };
 }
 
-export const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
-export const MAX_ATTACHMENTS = 8;
 export function attachmentWarningText(
   mediaType: string,
   words: {
@@ -103,12 +101,12 @@ export function validAttachments(
   files: readonly { name: string; size: number }[],
 ): boolean {
   return (
-    files.length <= MAX_ATTACHMENTS &&
+    // No count or size cap: Tenant storage bounds attachments, and a provider
+    // that refuses model input names itself (#1168 decision 12).
     files.every(
       (file) =>
         file.name.length > 0 &&
         file.size > 0 &&
-        file.size <= MAX_ATTACHMENT_BYTES &&
         new TextEncoder().encode(file.name).length <= 255 &&
         file.name !== "." &&
         file.name !== ".." &&

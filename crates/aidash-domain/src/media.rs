@@ -65,6 +65,38 @@ pub enum ModelMedia {
 	ScratchImage(ScratchImageSelection),
 	DriveFile(DriveFileSelection),
 	ThreadAttachment(ThreadAttachmentSelection),
+	PageImage(PageImageSelection),
+}
+
+/// One PDF page a `file_read` drew as an image (#1168 decision 8). The image
+/// is stored by its digest; the source names the document and page for the
+/// model's label.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PageImageSelection {
+	/// SHA-256 of the PNG.
+	pub page_image: String,
+	pub page: u32,
+	/// The path of the document the page belongs to, as the Agent sees it.
+	pub source_path: String,
+	/// SHA-256 of the document the page was drawn from.
+	pub source_digest: String,
+	/// The Drive entry the page was drawn from; none for a Reference file.
+	/// The inference that uses the page checks the source is still readable.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub drive_entry: Option<Uuid>,
+	/// The Agent version whose Reference Documents the page was drawn from.
+	/// Only Runs of that version may use it (#1168 decision 15).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reference_document: Option<ReferenceDocumentSource>,
+}
+
+/// The Agent version a Reference Document belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceDocumentSource {
+	pub agent_id: String,
+	pub agent_version: String,
 }
 
 /// A Drive image selected by its immutable entry and digest.
@@ -90,8 +122,10 @@ impl ModelMedia {
 	/// Scratch Space image selection degrades to metadata when the selected model
 	/// cannot accept images. Other selections retain their existing behavior.
 	pub fn supported_by(&self, modalities: &[String]) -> bool {
-		!matches!(self, Self::ScratchImage(_) | Self::DriveFile(_))
-			|| modalities.iter().any(|item| item == "image")
+		!matches!(
+			self,
+			Self::ScratchImage(_) | Self::DriveFile(_) | Self::PageImage(_)
+		) || modalities.iter().any(|item| item == "image")
 	}
 }
 
@@ -146,6 +180,21 @@ pub fn selected_attachment(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn a_page_image_round_trips_as_itself_and_needs_image_modality() {
+		let page = ModelMedia::PageImage(PageImageSelection {
+			page_image: "a".repeat(64),
+			page: 12,
+			source_path: "references/book.pdf".into(),
+			source_digest: "b".repeat(64),
+			drive_entry: None,
+			reference_document: None,
+		});
+		let stored = serde_json::to_value(&page).unwrap();
+		assert_eq!(serde_json::from_value::<ModelMedia>(stored).unwrap(), page);
+		assert!(!page.supported_by(&["text".into()]));
+		assert!(page.supported_by(&["image".into()]));
+	}
 	#[test]
 	fn scratch_image_needs_image_modality() {
 		let image = ModelMedia::ScratchImage(ScratchImageSelection {

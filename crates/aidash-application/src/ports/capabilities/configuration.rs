@@ -7,15 +7,9 @@ use aidash_domain::{
 use async_trait::async_trait;
 use serde_json::Value;
 use uuid::Uuid;
-pub struct Limits {
-	pub files: usize,
-	pub bytes: u64,
-	pub text_bytes: usize,
-}
 #[async_trait]
 pub trait ConfigurationScope: Send {
 	fn principal(&self) -> &str;
-	fn limits(&self) -> Limits;
 	async fn entry(&mut self, reference: &EntityRef, action: &str) -> Result<Entry>;
 	async fn cached(&mut self, key: Uuid, digest: &str) -> Result<Option<Value>>;
 	async fn cache(&mut self, key: Uuid, digest: &str, result: &Value) -> Result<()>;

@@ -193,6 +193,10 @@ impl effects::HandOnScope for HandOnAccess {
 
 /// Fetch only for the direct delegate, under both the live grant and the
 /// caller's current Peer Mapping. Bytes are never persisted on the receiver.
+/// The bytes of one part of a remote attachment fetch. Base64 makes a part a
+/// third larger, and the caller reads an answer of at most 12 MiB, so 4 MiB
+/// leaves room for the rest of the answer.
+const ATTACHMENT_PART_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) async fn thread_attachment(
 	f: Federation,
 	admitted: Admitted,
@@ -249,38 +253,47 @@ pub(crate) async fn thread_attachment(
 				_ => return Err(crate::Error::Forbidden),
 			}
 		}
-		if record["size_bytes"]
-			.as_u64()
-			.is_none_or(|size| size > 8 * 1024 * 1024)
-		{
-			return Err(crate::Error::Invalid(
-				"Attachment exceeds the bounded peer read limit".into(),
-			));
-		}
-		let (attachment, bytes) = aidash_application::threads::channels::download(
+		let (attachment, _) = aidash_application::threads::channels::authorize_download(
 			&mut crate::bootstrap::channel_scope(&f.store, &mut lease),
 			thread,
 			input.attachment_id,
 		)
 		.await?;
-		let digest = crate::apps::execution::repositories::capability_objects::digest(&bytes);
-		if record["sha256"] != digest {
+		// The visible record names the attachment the grant may read; its size
+		// comes from the attachment row the bytes belong to.
+		if record["sha256"] != attachment.sha256 {
 			return Err(crate::Error::Conflict(
 				"attachment integrity check failed".into(),
 			));
 		}
+		let size = u64::try_from(attachment.size_bytes)
+			.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
+		if input.offset > size {
+			return Err(crate::Error::Invalid("INVALID_READ_RANGE".into()));
+		}
+		let end = input.offset.saturating_add(ATTACHMENT_PART_BYTES).min(size);
+		let bytes = crate::apps::workspaces::repositories::media::attachment_range(
+			&f.store,
+			lease.access_mut(),
+			&attachment,
+			input.offset..end,
+		)
+		.await?;
 		if !super::super::live(lease.access_mut(), input.grant_id).await? {
 			return Err(crate::Error::Forbidden);
 		}
 		let content_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
 		drop(bytes);
+		let metadata = attachment.metadata();
 		Ok(AttachmentResponse {
-			filename: attachment.filename,
-			media_type: attachment.media_type,
+			filename: metadata.filename,
+			media_type: metadata.media_type,
 			size_bytes: attachment.size_bytes,
 			message_id: serde_json::from_value(record["message_id"].clone())?,
-			sha256: digest,
+			sha256: attachment.sha256,
+			offset: input.offset,
 			content_base64,
+			next_offset: (end < size).then_some(end),
 		})
 	}
 	.await;

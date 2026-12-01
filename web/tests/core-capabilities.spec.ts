@@ -456,26 +456,57 @@ test("failed-extraction originals stay private and downloadable", async ({
   page,
 }) => {
   const { errors } = await core(page);
-  const writes: { path: string; body: unknown }[] = [];
+  const writes: { method: string; path: string; body: unknown }[] = [];
   let uploaded = false;
+  const upload = "11111111-1111-4111-8111-111111111111";
+  // The file goes in resumable parts (tus 1.0, ADR 0168).
+  await page.route("**/api/uploads**", (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    writes.push({
+      method: request.method(),
+      path,
+      body:
+        request.method() === "PATCH"
+          ? request.postDataBuffer()?.toString()
+          : request.headers()["upload-length"],
+    });
+    if (request.method() === "POST")
+      return route.fulfill({
+        status: 201,
+        headers: {
+          "Tus-Resumable": "1.0.0",
+          Location: `/api/uploads/${upload}`,
+          "Upload-Offset": "0",
+        },
+      });
+    return route.fulfill({
+      status: 204,
+      headers: {
+        "Tus-Resumable": "1.0.0",
+        "Upload-Offset": String(request.postDataBuffer()?.length ?? 0),
+      },
+    });
+  });
   await page.route("**/api/references**", (route) => {
     const path = new URL(route.request().url()).pathname;
     if (route.request().method() === "POST") {
-      writes.push({ path, body: route.request().postDataJSON() });
-      if (path.endsWith("/commit")) uploaded = true;
-      // Each chunk receipt advances past the bytes it received.
-      const chunk = route.request().postDataJSON() as {
-        offset?: number;
-        data?: string;
-      } | null;
-      const uploaded_bytes = path.endsWith("/chunks")
-        ? (chunk?.offset ?? 0) + Buffer.from(chunk?.data ?? "", "base64").length
-        : 0;
+      writes.push({
+        method: "POST",
+        path,
+        body: route.request().postDataJSON(),
+      });
+      uploaded = true;
+      const reference = {
+        reference_id: "uploaded-original",
+        state: "extracting",
+        digest: "b".repeat(64),
+      };
       return route.fulfill({
         json: {
-          reference_id: "uploaded-original",
-          state: "uploading",
-          uploaded_bytes,
+          reference,
+          reused: false,
+          attachment: { ...reference, path: "broken.pdf" },
         },
       });
     }
@@ -498,7 +529,7 @@ test("failed-extraction originals stay private and downloadable", async ({
     });
   });
   await page.goto("/settings?view=agents");
-  await page.getByLabel("Add PDF, Excel or text (up to 10 MiB)").setInputFiles({
+  await page.getByLabel("Add PDF, Excel or text").setInputFiles({
     name: "broken.pdf",
     mimeType: "application/pdf",
     buffer: Buffer.from("%PDF-broken"),
@@ -509,15 +540,13 @@ test("failed-extraction originals stay private and downloadable", async ({
   await expect(
     page.getByRole("button", { name: "Download original", exact: true }),
   ).toBeEnabled();
-  expect(writes.map((w) => w.path)).toEqual([
-    "/api/references/uploads",
-    "/api/references/uploaded-original/chunks",
-    "/api/references/uploaded-original/commit",
+  expect(writes).toEqual([
+    { method: "POST", path: "/api/uploads", body: "11" },
+    { method: "PATCH", path: `/api/uploads/${upload}`, body: "%PDF-broken" },
+    // An empty PATCH at the end waits until the server assembled the file.
+    { method: "PATCH", path: `/api/uploads/${upload}`, body: undefined },
+    { method: "POST", path: "/api/references", body: { upload_id: upload } },
   ]);
-  expect(writes[1].body).toEqual({
-    offset: 0,
-    data: Buffer.from("%PDF-broken").toString("base64"),
-  });
   expect(errors).toEqual([]);
 });
 

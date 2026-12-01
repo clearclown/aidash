@@ -1,6 +1,8 @@
 use crate::endpoint::{EndpointFixture, assert_json, endpoint};
 use aidash_server::apps::execution::models::Event;
-use aidash_server::apps::registry::models::{AgentKnowledge, Definition, RegistryRequest};
+use aidash_server::apps::registry::models::{
+	AgentKnowledge, AgentKnowledgeText, Definition, RegistryRequest,
+};
 use reinhardt::db::orm::Model;
 use rstest::{fixture, rstest};
 use serde_json::{Value, json};
@@ -247,7 +249,19 @@ async fn personal_documents_commit_once_and_remain_private_on_public_registry_re
 		.await
 		.unwrap();
 	assert_eq!(documents.len(), 1);
-	assert_eq!(documents[0].documents[0]["text"], "PRIVATE-REFERENCE-ONLY");
+	// The record keeps the text's size and digest; the text is stored apart (#624).
+	assert_eq!(documents[0].documents[0]["text"], "");
+	assert_eq!(
+		documents[0].documents[0]["text_size"],
+		"PRIVATE-REFERENCE-ONLY".len()
+	);
+	let texts = AgentKnowledgeText::objects()
+		.all()
+		.all_with_db(&mut app.database.lease.handle())
+		.await
+		.unwrap();
+	assert_eq!(texts.len(), 1);
+	assert_eq!(texts[0].bytes, b"PRIVATE-REFERENCE-ONLY");
 	let events = Event::objects()
 		.filter(Event::field_kind().eq("registry.registered".to_owned()))
 		.all_with_db(&mut app.database.lease.handle())
