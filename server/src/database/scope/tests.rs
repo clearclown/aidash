@@ -87,6 +87,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/execution/sql/backward/0181_unordered_run_bindings.sql",
 			"migrations/execution/sql/backward/0182_unpin_live_previews.sql",
 			"migrations/execution/sql/backward/0183_detach_run_area_bindings.sql",
+			"migrations/execution/sql/backward/0187_drive_copy_contract.sql",
 			"migrations/execution/sql/forward/0089_remove_agent_cluster.sql",
 			"migrations/execution/sql/forward/0090_run_created_at.sql",
 			"migrations/execution/sql/forward/0113_content_object_references_legacy.sql",
