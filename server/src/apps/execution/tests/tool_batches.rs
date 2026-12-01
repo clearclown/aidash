@@ -1904,6 +1904,78 @@ async fn person_deletion_marks_transitive_facts_and_notifies_the_active_reader(
 						assert_eq!(fact["stale"], false);
 						assert_eq!(fact["deletion_marks"][0]["deleted_text"], deleted);
 					}
+
+					// Purging the deleted Unit drops its quote everywhere it was
+					// copied, but keeps each mark and queued notice.
+					use reinhardt::query::{
+						Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
+						QueryStatementBuilder as _,
+					};
+					let pool = b.f.store.pool.fixture_driver().clone();
+					sqlx::query(
+						&Query::update()
+							.table(Alias::new("memory_purge_jobs"))
+							.value(
+								Alias::new("purge_after"),
+								chrono::Utc::now() - chrono::Duration::seconds(1),
+							)
+							.and_where(Expr::col("unit_id").eq(Expr::value(first)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&pool)
+					.await
+					.unwrap();
+					aidash_server::semantic::worker::sweep(&b.f.store)
+						.await
+						.unwrap();
+					let state: String = sqlx::query_scalar(
+						&Query::select()
+							.column(Alias::new("state"))
+							.from(Alias::new("memory_purge_jobs"))
+							.and_where(Expr::col("unit_id").eq(Expr::value(first)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.fetch_one(&pool)
+					.await
+					.unwrap();
+					assert_eq!(state, "purged");
+					let quote: Option<String> = sqlx::query_scalar(
+						&Query::select()
+							.column(Alias::new("deleted_quote"))
+							.from(Alias::new("memory_units"))
+							.and_where(Expr::col("id").eq(Expr::value(first)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.fetch_one(&pool)
+					.await
+					.unwrap();
+					assert_eq!(
+						quote.as_deref(),
+						Some(aidash_domain::memory::DeletionMark::PURGED_TEXT)
+					);
+					for (table, column) in [
+						("memory_units", "deletion_marks"),
+						("memory_run_read_gates", "deletion_notices"),
+						("memory_remote_read_gates", "deletion_notices"),
+					] {
+						let copies: Vec<Option<Value>> = sqlx::query_scalar(
+							&Query::select()
+								.column(Alias::new(column))
+								.from(Alias::new(table))
+								.to_string(PostgresQueryBuilder),
+						)
+						.fetch_all(&pool)
+						.await
+						.unwrap();
+						let copies = serde_json::to_string(&copies).unwrap();
+						assert!(!copies.contains(deleted), "{table} kept the quote");
+						if table != "memory_remote_read_gates" {
+							assert!(
+								copies.contains(&json!(first).to_string()),
+								"{table} must keep the mark or notice"
+							);
+						}
+					}
 					b.close().await;
 				});
 		})

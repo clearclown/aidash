@@ -549,6 +549,62 @@ pub(crate) async fn inherited(
 	Ok(marks.into_values().collect())
 }
 
+/// Drops a purged Unit's quote from every copy this module made: its tombstone,
+/// the marks on facts that depended on it, and queued notices. Each mark and
+/// notice stays, so a reader is still told to check the fact.
+///
+/// The tombstone keeps a placeholder instead of NULL. `deleted_quote` returning
+/// `Some` is what identifies a person's deletion for later inherited marks and
+/// for remote reads of the tombstone.
+pub(crate) async fn redact(lease: &mut Lease<'_>, unit: Uuid) -> Result<()> {
+	native::query(
+		&Query::update()
+			.table(Alias::new("memory_units"))
+			.value(Alias::new("deleted_quote"), DeletionMark::PURGED_TEXT)
+			.and_where(Expr::col("id").eq(Expr::value(unit)))
+			.and_where(Expr::col("deleted_quote").is_not_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **lease.tx())
+	.await?;
+	// Marks and notices share the `deleted_unit` and `deleted_text` fields.
+	for (table, column) in [
+		("memory_units", "deletion_marks"),
+		("memory_run_read_gates", "deletion_notices"),
+		("memory_remote_read_gates", "deletion_notices"),
+	] {
+		native::query(
+			&Query::update()
+				.table(Alias::new(table))
+				.value_expr(
+					Alias::new(column),
+					Expr::cust_with_values(
+						format!(
+							"(SELECT jsonb_agg(CASE WHEN item->>'deleted_unit' = ? \
+							 THEN jsonb_set(item, '{{deleted_text}}', to_jsonb(?::text)) \
+							 ELSE item END ORDER BY position) \
+							 FROM jsonb_array_elements({column}) WITH ORDINALITY AS items(item, position))"
+						),
+						[
+							Expr::value(unit.to_string()),
+							Expr::value(DeletionMark::PURGED_TEXT),
+						],
+					),
+				)
+				.and_where(Expr::col(Alias::new(column)).binary(
+					reinhardt::query::BinOper::PgOperator(
+						reinhardt::query::types::PgBinOper::Contains,
+					),
+					Expr::value(serde_json::json!([{ "deleted_unit": unit }])),
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **lease.tx())
+		.await?;
+	}
+	Ok(())
+}
+
 pub(crate) async fn deleted_quote(lease: &mut Lease<'_>, id: Uuid) -> Result<Option<String>> {
 	Ok(native::query_scalar::<Option<String>>(
 		&Query::select()

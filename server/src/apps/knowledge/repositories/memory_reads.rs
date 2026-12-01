@@ -103,6 +103,12 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 	)
 	.execute(&mut **lease.tx())
 	.await?;
+	// Lock order: this gate, then each selected Unit. A person's deletion
+	// (`deletion_marks::apply`) and the purge redaction lock Units before they
+	// append to or rewrite this gate's notices, the inverse order. PostgreSQL
+	// then aborts one side with 40P01, a transient error
+	// (`Error::is_transient_database`): nothing stale is delivered and the
+	// aborted transaction may be retried as a whole.
 	native::query(
 		&Query::select()
 			.column(Alias::new("run_id"))
@@ -119,7 +125,13 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 		let current = units::load(lease, unit.id, false)
 			.await?
 			.ok_or(Error::Forbidden)?;
-		if current.bank != unit.bank || current.revision != unit.revision || !current.visible() {
+		// A deletion mark does not bump the revision. Compare marks too, so a
+		// delivery that raced a person's deletion retries and carries the mark.
+		if current.bank != unit.bank
+			|| current.revision != unit.revision
+			|| current.deletion_marks != unit.deletion_marks
+			|| !current.visible()
+		{
 			return Err(Error::Conflict(
 				"memory source changed before delivery".into(),
 			));

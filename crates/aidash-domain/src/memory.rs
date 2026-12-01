@@ -428,6 +428,10 @@ pub enum DeletionMark {
 }
 
 impl DeletionMark {
+	/// Replaces the deleted Unit's quote in marks, notices, and its tombstone
+	/// once the purge job erases that Unit's body. The mark itself remains.
+	pub const PURGED_TEXT: &str = "[Purged: the text of the deleted fact is no longer kept.]";
+
 	pub fn new(deleted_unit: Uuid, deleted_bank: Bank, deleted_text: String) -> Self {
 		Self::PersonDeleted {
 			deleted_unit,
