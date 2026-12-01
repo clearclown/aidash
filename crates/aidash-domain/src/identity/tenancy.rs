@@ -6,8 +6,8 @@ use crate::approval_rules::{APPROVAL_ADVANCE, MODE_AUTO, MODE_BYPASS, MODE_RESOU
 use crate::identity::tenant_administration::{self as administration, COLLECTION};
 use crate::offering::Offering;
 use crate::policy::{
-	Effect, Evaluation, Group, Policy, PolicyBundle, Resource, ResourceSelector, Subject,
-	SubjectKind, SubjectSelector, identifier,
+	Effect, Evaluation, Group, MAX_ENTITIES, Policy, PolicyBundle, Resource, ResourceSelector,
+	Subject, SubjectKind, SubjectSelector, identifier,
 };
 use crate::{Error, Result};
 use chrono::{DateTime, Duration, Utc};
@@ -470,8 +470,14 @@ pub fn has_administrator_group(bundle: &PolicyBundle) -> bool {
 		.map(|n| format!("administrator-group-probe-{n}"))
 		.find(|name| !bundle.subjects.contains_key(name))
 		.expect("a policy holds finitely many subjects");
+	// The probe must not push a full policy past the subject limit, which
+	// would make every evaluation `invalid_policy` and flag a working policy.
+	let mut base = bundle.clone();
+	if base.subjects.len() >= MAX_ENTITIES {
+		make_room_for_probe(&mut base);
+	}
 	bundle.groups.keys().any(|group| {
-		let mut candidate = bundle.clone();
+		let mut candidate = base.clone();
 		candidate.subjects.insert(
 			probe.clone(),
 			Subject {
@@ -486,6 +492,38 @@ pub fn has_administrator_group(bundle: &PolicyBundle) -> bool {
 		);
 		has_unconditional_administrator(&candidate, [probe.as_str()])
 	})
+}
+
+/// Removes one subject that no other subject delegates through, together with
+/// the policies' references to it by id, so a probe fits under the subject
+/// limit. The probe has a fresh name, is in no delegation chain and matches no
+/// policy by id, so neither the removed subject nor a policy that selected only
+/// it can change what the probe is allowed.
+fn make_room_for_probe(bundle: &mut PolicyBundle) {
+	let delegators: BTreeSet<&str> = bundle
+		.subjects
+		.values()
+		.filter_map(|subject| subject.delegated_by.as_deref())
+		.collect();
+	// Delegation has no cycles, so some subject is no one's delegator.
+	let Some(evicted) = bundle
+		.subjects
+		.keys()
+		.find(|name| !delegators.contains(name.as_str()))
+		.cloned()
+	else {
+		return;
+	};
+	bundle.subjects.remove(&evicted);
+	bundle.policies.retain_mut(|policy| {
+		let selectors = &mut policy.subjects;
+		selectors.ids.remove(&evicted);
+		selectors.any
+			|| !selectors.ids.is_empty()
+			|| !selectors.groups.is_empty()
+			|| !selectors.roles.is_empty()
+			|| !selectors.kinds.is_empty()
+	});
 }
 
 /// Makes the subject Bootstrap chose a Tenant Administrator (#966, #1170):

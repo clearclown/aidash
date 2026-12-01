@@ -659,6 +659,48 @@ fn a_policy_without_an_unconditional_administrator_group_is_flagged(
 	assert!(!has_administrator_group(&bundle));
 }
 
+/// The probe subject must not push a policy that is already at the subject
+/// limit past it, or the warning would flag a working policy.
+#[test]
+fn a_policy_at_the_subject_limit_keeps_its_administrator_group() {
+	let mut bundle = initial_policy("t", true).unwrap();
+	let user = |delegated_by: Option<&str>| Subject {
+		kind: SubjectKind::User,
+		node: None,
+		groups: [MEMBERS.to_owned()].into(),
+		roles: BTreeSet::new(),
+		attributes: json!({}),
+		enabled: true,
+		delegated_by: delegated_by.map(str::to_owned),
+	};
+	// The first subjects by name: a delegator, and one a policy selects alone.
+	bundle.subjects.insert("aaa".into(), user(None));
+	bundle.subjects.insert("aab".into(), user(Some("aaa")));
+	bundle.policies.push(Policy {
+		id: "aab-only".into(),
+		effect: Effect::Allow,
+		subjects: SubjectSelector {
+			ids: ["aab".into()].into(),
+			..Default::default()
+		},
+		actions: ["policy.read".to_owned()].into(),
+		resources: ResourceSelector {
+			kinds: ["*".into()].into(),
+			ids: BTreeSet::new(),
+		},
+		condition: None,
+	});
+	let mut n = 0;
+	while bundle.subjects.len() < 512 {
+		bundle.subjects.insert(format!("user-{n}"), user(None));
+		n += 1;
+	}
+	bundle.validate().unwrap();
+	assert!(has_administrator_group(&bundle));
+	bundle.policies.retain(|p| p.id != ADMINISTRATORS);
+	assert!(!has_administrator_group(&bundle));
+}
+
 #[test]
 fn an_administrator_subject_outside_every_group_does_not_count_as_a_group() {
 	let mut bundle = without_administrators(false);
