@@ -338,10 +338,11 @@ async fn drive(
 /// cancel; one that has not ended by then stays for the Runner's own cleanup.
 async fn abandon(port: &mut dyn OutputTransfer, operation: Uuid, digest: &str) {
 	let path = format!("/v1/operations/{operation}");
-	let mut observed = port
-		.request("POST", &format!("{path}/cancel"), None)
-		.await
-		.unwrap_or(Value::Null);
+	// A Runner that does not take the cancel is not asked again here.
+	let Ok(mut observed) = port.request("POST", &format!("{path}/cancel"), None).await else {
+		tracing::warn!(%operation, "a one-shot Runner operation given up on could not be cancelled");
+		return;
+	};
 	let mut pause = std::time::Duration::from_millis(250);
 	for _ in 0..ABANDON_POLLS {
 		if terminal(&observed) {
