@@ -182,19 +182,8 @@ impl Executor<'_> {
 			run.context.goal_transcript.as_ref().ok_or_else(|| {
 				Error::Invalid("The working model transcript is unavailable".into())
 			})?;
-		let request = ModelRequest {
-			instructions: GOAL_JUDGE_PROMPT.into(),
-			context: ModelContext::native_data(&json!({
-				"goal": goal,
-				"transcript": {"context": transcript, "answer": answer},
-			})),
-			max_output_tokens: output,
-			disable_provider_transforms: true,
-			input_format: InputFormat::for_model(&config),
-			..Default::default()
-		};
+		let request = judge_request(goal, transcript, answer, output, &config)?;
 		let provider = self.environment.provider(config.clone())?;
-		request.ensure_fits(config.context_window)?;
 		if let Some(guard) = guard {
 			guard.inference().await?;
 		}
@@ -307,4 +296,72 @@ impl Executor<'_> {
 			response.reported.cost.map(|cost| cost.nanocredits),
 		))
 	}
+}
+
+/// The judge's request. A long Run's transcript may not fit the judge model's window, so the
+/// oldest history messages are left out first, then the Run-stable attachments; the judge
+/// always sees the newest turns, their tool results and the answer, and is told how many
+/// messages were left out.
+pub(super) fn judge_request(
+	goal: &str,
+	transcript: &ModelContext,
+	answer: &str,
+	output: u32,
+	config: &ModelConfig,
+) -> Result<ModelRequest> {
+	let build = |omitted: usize, attachments: bool| {
+		let mut transcript = transcript.clone();
+		let mut omitted_attachments = 0;
+		if let ModelContext::Native(native) = &mut transcript {
+			native.history.drain(..omitted.min(native.history.len()));
+			if !attachments {
+				omitted_attachments = native.attachments.len();
+				native.attachments.clear();
+			}
+		}
+		let mut data = json!({
+			"goal": goal,
+			"transcript": {"context": transcript, "answer": answer},
+		});
+		if omitted > 0 || omitted_attachments > 0 {
+			data["omitted_earlier_messages"] = json!(omitted);
+			data["omitted_attachments"] = json!(omitted_attachments);
+		}
+		ModelRequest {
+			instructions: GOAL_JUDGE_PROMPT.into(),
+			context: ModelContext::native_data(&data),
+			max_output_tokens: output,
+			disable_provider_transforms: true,
+			input_format: InputFormat::for_model(config),
+			..Default::default()
+		}
+	};
+	let window = config.context_window;
+	let full = build(0, true);
+	if full.ensure_fits(window).is_ok() {
+		return Ok(full);
+	}
+	let history = match transcript {
+		ModelContext::Native(native) => native.history.len(),
+		ModelContext::Sampling(_) => 0,
+	};
+	// Leaving out more messages never makes the request larger, so search for the fewest.
+	for attachments in [true, false] {
+		if build(history, attachments).ensure_fits(window).is_err() {
+			continue;
+		}
+		let (mut fits, mut low) = (history, 0);
+		while low < fits {
+			let middle = low + (fits - low) / 2;
+			if build(middle, attachments).ensure_fits(window).is_ok() {
+				fits = middle;
+			} else {
+				low = middle + 1;
+			}
+		}
+		return Ok(build(fits, attachments));
+	}
+	// Not even the Goal and the answer fit: report the full request's own error.
+	full.ensure_fits(window)?;
+	Ok(full)
 }
