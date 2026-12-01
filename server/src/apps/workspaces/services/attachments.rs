@@ -161,48 +161,49 @@ async fn read_upload(
 	}
 	Ok(bytes)
 }
-/// Attach a Scratch Space file an Agent's message names. Its bytes stream part
-/// by part from the Execution Pod into the attachment's object, so no file is
-/// held whole (#1168); small media is kept as it streams so it can be measured,
-/// as an upload's is. What arrives must match the digest the file was named by.
-pub(crate) async fn stream_for_run(
+/// Attach a Scratch Space file an Agent's message names, from the file it
+/// was staged in after it streamed from the Execution Pod (#1168). The file
+/// is copied into the attachment's object a part at a time, so no file is held
+/// whole; small media is kept as it is copied so it can be measured, as an
+/// upload's is. What is stored must match the digest the file was named by.
+#[allow(clippy::too_many_arguments)] // the call's identity and the staged file
+pub(crate) async fn attach_file_for_run(
 	store: &Store,
 	lease: &mut Lease,
 	thread: Uuid,
 	input: ChannelAttachmentUploadQuery,
-	files: &aidash_application::capabilities::files::MessageFiles,
-	index: usize,
+	staged: &std::path::Path,
+	size: u64,
+	digest: &str,
 	run_id: Uuid,
 ) -> Result<ChannelAttachment> {
-	let (file, _) = files
-		.files
-		.get(index)
-		.ok_or_else(|| crate::Error::Invalid("message file index out of range".into()))?;
+	use tokio::io::AsyncReadExt as _;
 	aidash_domain::threads::channels::validate_attachment_metadata(
 		&input.filename,
 		&input.media_type,
 	)?;
-	if file.size == 0 {
+	if size == 0 {
 		return Err(crate::Error::Invalid("attachment must not be empty".into()));
 	}
-	let keep = measured(&input.media_type, file.size);
+	let keep = measured(&input.media_type, size);
 	let mut kept = Vec::new();
 	let mut object = store
 		.capabilities
-		.begin_object(lease.access_mut(), None, "thread_attachment", file.size)
+		.begin_object(lease.access_mut(), None, "thread_attachment", size)
 		.await?;
-	let mut offset = 0_u64;
-	while offset < file.size {
-		let part = files.part(index, offset).await?;
-		object.write_block(&part).await?;
-		if keep {
-			kept.extend_from_slice(&part);
+	let mut file = tokio::fs::File::open(staged).await?;
+	let mut buffer = vec![0_u8; 1 << 20];
+	loop {
+		let read = file.read(&mut buffer).await?;
+		if read == 0 {
+			break;
 		}
-		offset += part.len() as u64;
+		object.write_block(&buffer[..read]).await?;
+		if keep {
+			kept.extend_from_slice(&buffer[..read]);
+		}
 	}
-	let (object_id, digest) = object
-		.finish(lease.access_mut(), Some(&file.digest))
-		.await?;
+	let (object_id, digest) = object.finish(lease.access_mut(), Some(digest)).await?;
 	attach_stored(
 		store,
 		lease,
@@ -211,7 +212,7 @@ pub(crate) async fn stream_for_run(
 		StoredAttachment {
 			object_id,
 			digest,
-			size: file.size,
+			size,
 			kept: keep.then_some(kept),
 		},
 		Some(run_id),
