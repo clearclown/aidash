@@ -6,7 +6,6 @@ export type FolderFile<F = unknown> = {
   file: F;
 };
 
-
 const isHidden = (path: string) =>
   path.split("/").some((segment) => segment.startsWith("."));
 

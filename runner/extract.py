@@ -61,7 +61,7 @@ def _alarm(_signum, _frame):
 
 
 def plain(text):
-    """`text` without page breaks: only the writer puts `\\f` between pages, so
+    r"""`text` without page breaks: only the writer puts `\f` between pages, so
     a reader that splits on it finds every page where it starts."""
     return text.replace(PAGE_BREAK, '\n')
 

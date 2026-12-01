@@ -2,7 +2,6 @@
 import importlib
 import json
 import os
-import resource
 import shutil
 import subprocess
 import sys
