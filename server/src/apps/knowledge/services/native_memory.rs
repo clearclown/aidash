@@ -133,6 +133,12 @@ pub enum Outcome {
 	Recall(Recall),
 	Reflection(Reflection),
 	Units(Vec<Unit>),
+	/// The units a retain request stored, and how many extracted facts were
+	/// dropped because they could not be admitted (#1163).
+	Retained {
+		units: Vec<Unit>,
+		dropped: usize,
+	},
 	Candidates(Vec<Candidate>),
 	Reviewed(Option<Box<Unit>>),
 	Settings(Option<BankSettings>),
@@ -566,8 +572,8 @@ async fn operate_staged_in(
 		Action::Reflect { query } => Ok(Outcome::Reflection(
 			engine.reflect(&mut authority, &input.bank, query).await?,
 		)),
-		Action::Retain { text, evidence } => Ok(Outcome::Units(
-			engine
+		Action::Retain { text, evidence } => {
+			let retained = engine
 				.retain(
 					&mut authority,
 					&input.bank,
@@ -575,14 +581,19 @@ async fn operate_staged_in(
 					text,
 					evidence,
 				)
-				.await?,
-		)),
+				.await?;
+			Ok(Outcome::Retained {
+				units: retained.units,
+				dropped: retained.dropped,
+			})
+		}
 		Action::Learn { run } => {
 			let (text, evidence) = learning.expect("validated learning input");
 			Ok(Outcome::Candidates(
 				engine
 					.learn(&mut authority, &input.bank, run, &text, &evidence)
-					.await?,
+					.await?
+					.candidates,
 			))
 		}
 		Action::Derive {
