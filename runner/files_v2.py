@@ -147,6 +147,32 @@ class FileService:
         self.root = os.fspath(root)
         self.state = Path(state)
 
+    def clear_thread(self, request):
+        """Remove one Thread directory, confined to the Scratch Space root."""
+        import shutil
+
+        thread = request['thread_id']
+        if not isinstance(thread, str) or str(uuid.UUID(thread)) != thread:
+            raise InvalidPath('a canonical Thread ID is required')
+        if not shutil.rmtree.avoids_symlink_attacks:
+            raise RuntimeError('safe directory removal is unavailable')
+        try:
+            directory = open_dir(self.root, ['threads'])
+        except FileNotFoundError:
+            return {'cleared': True}
+        try:
+            try:
+                entry = os.stat(thread, dir_fd=directory, follow_symlinks=False)
+                if stat.S_ISDIR(entry.st_mode):
+                    shutil.rmtree(thread, dir_fd=directory)
+                else:
+                    os.unlink(thread, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+        finally:
+            os.close(directory)
+        return {'cleared': True}
+
     def read(self, request):
         path = parts(request['path'])
         offset = request.get('offset')
@@ -242,6 +268,7 @@ class FileService:
         fd = open_dir(self.root, prefix)
         try:
             for directory, dirs, files, current in os.fwalk('.', dir_fd=fd, follow_symlinks=False):
+                dirs.sort()
                 rel = [] if directory == '.' else directory[2:].split('/')
                 for name in sorted(dirs + files):
                     try:
@@ -252,6 +279,11 @@ class FileService:
                     yield path, current, name, info
         finally:
             os.close(fd)
+
+    def usage(self, _request):
+        # The Scratch Space lives on its own persistent volume.
+        stats = os.statvfs(self.root)
+        return {'bytes': (stats.f_blocks - stats.f_bfree) * stats.f_frsize}
 
     def search(self, request):
         import codecs
@@ -376,44 +408,79 @@ class FileService:
                 if result:
                     return True
             return False
-        entries, skipped = [], []
+        from concurrent.futures import ThreadPoolExecutor
+
+        def hash_file(path, file):
+            with file:
+                digest = hashlib.sha256()
+                size = 0
+                while data := file.read(131072):
+                    size += len(data)
+                    digest.update(data)
+            return {'path': path, 'size': size, 'sha256': digest.hexdigest()}
+
+        def order(path):
+            components = path.split('/')
+            return components[:-1], components[-1]
+
+        after = request.get('after')
+        if after:
+            parts(after)
+        entries, skipped, batch = [], [], []
+        truncated = over_budget = False
         # The server reads at most 32 MiB of Runner response. Stop listing at
         # MANIFEST_RESPONSE_BYTES and report truncation instead, so an
         # oversized list ends as save_manifest_incomplete, not a transport error.
         budget = MANIFEST_RESPONSE_BYTES
-        for path, fd, name, info in self._walk(root):
-            if stat.S_ISLNK(info.st_mode):
-                budget -= len(json.dumps(path)) + 2
+
+        def collect():
+            nonlocal budget, truncated, over_budget
+            for future in batch:
+                entry = future.result()
+                budget -= len(json.dumps(entry)) + 2
                 if budget < 0:
-                    return {'files': entries, 'skipped_symlinks': sorted(skipped), 'truncated': True}
-                skipped.append(path)
-                continue
-            if not stat.S_ISREG(info.st_mode):
-                continue
-            included = any(pattern_matches(path, item) for item in include)
-            if not included and ('.git' in path.split('/') or any(pattern_matches(path, item) for item in exclude)
-                                 or ignored(path)):
-                continue
-            if len(entries) == limit:
-                return {'files': entries, 'skipped_symlinks': sorted(skipped), 'truncated': True}
-            try:
-                with os.fdopen(open_file(fd, name), 'rb') as file:
-                    digest = hashlib.sha256()
-                    size = 0
-                    while True:
-                        data = file.read(131072)
-                        if not data:
-                            break
-                        size += len(data)
-                        digest.update(data)
-            except (FileNotFoundError, InvalidPath):
-                continue
-            entry = {'path': path, 'size': size, 'sha256': digest.hexdigest()}
-            budget -= len(json.dumps(entry)) + 2
-            if budget < 0:
-                return {'files': entries, 'skipped_symlinks': sorted(skipped), 'truncated': True}
-            entries.append(entry)
-        return {'files': entries, 'skipped_symlinks': sorted(skipped), 'truncated': False}
+                    truncated = over_budget = True
+                    break
+                entries.append(entry)
+            batch.clear()
+
+        with ThreadPoolExecutor(max_workers=100 if after is not None else 1) as executor:
+            for path, fd, name, info in self._walk(root):
+                if after and order(path) <= order(after):
+                    continue
+                if stat.S_ISLNK(info.st_mode):
+                    budget -= len(json.dumps(path)) + 2
+                    if budget < 0:
+                        truncated = over_budget = True
+                        break
+                    if limit is None or len(skipped) < limit:
+                        skipped.append(path)
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                included = any(pattern_matches(path, item) for item in include)
+                if not included and ('.git' in path.split('/') or any(pattern_matches(path, item) for item in exclude)
+                                     or ignored(path)):
+                    continue
+                if limit is not None and len(entries) + len(batch) == limit:
+                    truncated = True
+                    break
+                try:
+                    file = os.fdopen(open_file(fd, name), 'rb')
+                except (FileNotFoundError, InvalidPath):
+                    continue
+                batch.append(executor.submit(hash_file, path, file))
+                if len(batch) == 100:
+                    collect()
+                    if over_budget:
+                        break
+            if over_budget:
+                # Let the pool finish and close the files it still holds.
+                for future in batch:
+                    future.result()
+            else:
+                collect()
+        return {'files': entries, 'skipped_symlinks': sorted(skipped), 'truncated': truncated}
 
     def patch(self, request):
         import fcntl

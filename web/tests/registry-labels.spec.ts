@@ -271,7 +271,6 @@ for (const locale of ["en-US", "ja-JP"]) {
       .poll(() => submitted?.config)
       .toMatchObject({
         model: { id: ids[0], version: "2.0.0" },
-        schema_version: 1,
         bindings: [
           {
             kind: "skill",

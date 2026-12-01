@@ -341,6 +341,23 @@ async function setup(
       return route.fulfill({ json: defaultThreadApprovalMode });
     if (path === "/api/tenants/alpha/org-chart")
       return route.fulfill({ json: emptyOrgChart });
+    // Each Node's settings show its Drive (#1019).
+    if (/^\/api\/nodes\/[^/]+\/drive$/.test(path) && method === "GET")
+      return route.fulfill({
+        json: {
+          drive: { closed: false, head: 0 },
+          files: [],
+          versions: [],
+          trash: [],
+          drive_bytes: 0,
+          scratch_capacity_bytes: null,
+          scratch_bytes: null,
+          can_write: false,
+          can_administer: false,
+          next_after: null,
+          index_confirmations: [],
+        },
+      });
     return route.fulfill({ json: [] });
   });
   return { posts, errors, registrations, queries };

@@ -535,7 +535,7 @@ async fn deleting_a_thread_reclaims_its_attachment_object(#[future] scoped_chann
 		&token,
 		"POST",
 		&format!("/api/threads/{thread}/delete"),
-		json!({"idempotency_key":Uuid::new_v4(), "files":[]}),
+		json!({"idempotency_key":Uuid::new_v4()}),
 	)
 	.await;
 	assert_eq!(status, 200, "{deleted}");
@@ -824,18 +824,25 @@ async fn posted_images_enter_the_index_with_the_description_only_their_writer_ed
 	let bob = crate::endpoint::subject_credential(&app.runtime.store, "acme", "bob").await;
 
 	// Act: configure a text-only index, post a second image, and index both.
+	// Over HTTP an index takes the Tenant's embedding; pin a text-only model
+	// through the service, as the semantic tests do.
 	let spec = json!({"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},
 		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256});
-	let (status, index) = request(
-		&app,
-		&alice,
-		"POST",
-		&format!("/api/threads/{thread}/semantic/index"),
-		json!({"expected_revision":0,"spec":spec}),
+	let actor = aidash_server::authorization::Authorization {
+		pool: app.runtime.store.pool.clone(),
+	}
+	.authenticate(&alice)
+	.await
+	.unwrap();
+	let index = aidash_server::semantic::service::configure(
+		&app.runtime.store,
+		&actor,
+		thread.parse().unwrap(),
+		serde_json::from_value(json!({"expected_revision":0,"spec":spec})).unwrap(),
 	)
 	.await;
-	assert_eq!(status, 200, "{index}");
+	assert!(index.is_ok(), "{index:?}");
 	let backfilled = image_entry(&app, early_id).await;
 	let (status, late) = upload_image(&app, &alice, &thread, None).await;
 	assert_eq!(status, 200, "{late}");
@@ -909,8 +916,7 @@ async fn an_image_leaves_the_index_with_its_thread(#[future] scoped_channel: Sco
 	let ScopedChannel {
 		app, token, thread, ..
 	} = Box::pin(scoped_channel).await;
-	let spec = json!({"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},
-		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
+	let spec = json!({"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256});
 	let (status, index) = request(
 		&app,
@@ -944,7 +950,7 @@ async fn an_image_leaves_the_index_with_its_thread(#[future] scoped_channel: Sco
 		&token,
 		"POST",
 		&format!("/api/threads/{thread}/delete"),
-		json!({"idempotency_key":Uuid::new_v4(), "files":[]}),
+		json!({"idempotency_key":Uuid::new_v4()}),
 	)
 	.await;
 
@@ -1034,8 +1040,7 @@ async fn posted_images_use_the_image_limit_not_the_text_source_quota(
 		app, token, thread, ..
 	} = Box::pin(scoped_channel).await;
 	let index_path = format!("/api/threads/{thread}/semantic/index");
-	let mut spec = json!({"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},
-		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
+	let mut spec = json!({"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":1,"max_results":5,"max_result_tokens":128,"max_input_bytes":256,"max_images":1});
 	let (status, index) = request(
 		&app,
@@ -1101,8 +1106,7 @@ async fn backfill_pages_past_images_the_configuring_person_cannot_read(
 	let bob = crate::endpoint::subject_credential(&app.runtime.store, "acme", "bob").await;
 	let hidden = post_image(&app, &bob, &thread, "Bob's photo").await;
 	let visible = post_image(&app, &alice, &thread, "Alice's photo").await;
-	let spec = json!({"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},
-		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
+	let spec = json!({"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256,"max_images":1});
 
 	// Act: Alice configures the index.
@@ -1137,8 +1141,7 @@ async fn image_entry_keys_are_reserved_and_text_entries_hold_no_image_slot(
 	let ScopedChannel {
 		app, token, thread, ..
 	} = Box::pin(scoped_channel).await;
-	let spec = json!({"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},
-		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
+	let spec = json!({"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256,"max_images":1});
 	let (status, index) = request(
 		&app,
@@ -1197,8 +1200,7 @@ async fn backfill_admits_the_older_image_when_one_slot_remains(
 		app, token, thread, ..
 	} = Box::pin(scoped_channel).await;
 	let index_path = format!("/api/threads/{thread}/semantic/index");
-	let mut spec = json!({"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},
-		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
+	let mut spec = json!({"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256,"max_images":2});
 	let (status, index) = request(
 		&app,
@@ -1289,8 +1291,7 @@ async fn a_description_edit_requeues_an_image_its_writer_could_not_index(
 	assert_eq!(status, 200, "{changed}");
 	let bob = crate::endpoint::subject_credential(&app.runtime.store, "acme", "bob").await;
 	let image = post_image(&app, &bob, &thread, "Bob's photo").await;
-	let spec = json!({"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},
-		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
+	let spec = json!({"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256});
 	let (status, index) = request(
 		&app,

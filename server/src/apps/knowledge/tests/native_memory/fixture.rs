@@ -11,37 +11,23 @@ use reinhardt::db::orm::Model;
 use rstest::fixture;
 use serde_json::json;
 use uuid::Uuid;
-/// The Tenant's default Node, as `tenants::create` writes it.
-async fn default_node(pool: &sqlx::PgPool, tenant: &str) {
-	let name = aidash_domain::nodes::NodeName::derived(tenant);
-	sqlx::query("INSERT INTO node_names (name, tenant, created_at) VALUES ($1, $2, clock_timestamp()) ON CONFLICT (name) DO NOTHING")
-		.bind(name.as_str())
-		.bind(tenant)
-		.execute(pool)
-		.await
-		.unwrap();
-	sqlx::query("INSERT INTO nodes (tenant, name, label, is_default, created_at, created_by_kind) VALUES ($1, $2, 'Default', true, clock_timestamp(), 'deployment_administrator') ON CONFLICT DO NOTHING")
-		.bind(tenant)
-		.bind(name.as_str())
-		.execute(pool)
-		.await
-		.unwrap();
-}
+
+use crate::tenant_roots;
+
 pub(super) fn reference(id: &str) -> EntityRef {
 	EntityRef {
 		id: id.into(),
 		version: "1.0.0".into(),
 	}
 }
-pub(super) fn replace_memory_binding(agent: &mut Entry, provider: EntityRef) {
-	agent.binding_normalization = None;
-	let binding = agent.config["bindings"]
-		.as_array_mut()
-		.unwrap()
-		.iter_mut()
-		.find(|binding| binding["kind"] == "memory")
-		.unwrap();
-	binding["target"] = json!({"registry_deployment":"aidash://native-memory","id":provider.id,"version":provider.version});
+/// The built-in memory provider every Agent uses (ADR 0126); Tenants no
+/// longer register their own memory, reranker or tokenizer definitions.
+pub(super) fn builtin_memory() -> EntityRef {
+	use aidash_domain::registry::bindings::memory_defaults;
+	EntityRef {
+		id: memory_defaults::MEMORY_ID.into(),
+		version: memory_defaults::VERSION.into(),
+	}
 }
 pub(super) fn entry(kind: &str, id: &str, mut config: serde_json::Value) -> Entry {
 	if kind == "agent" {
@@ -57,7 +43,7 @@ pub(super) fn entry(kind: &str, id: &str, mut config: serde_json::Value) -> Entr
 		{
 			bindings.push(json!({"kind":"source","target":{"registry_deployment":"aidash://native-memory","id":source["id"],"version":source["version"]},"narrow":{}}));
 		}
-		config = json!({"schema_version":1,"model":config["model"],"instructions":config["instructions"],"bindings":bindings,"remove_default":["file_search","file_read"]});
+		config = json!({"model":config["model"],"instructions":config["instructions"],"bindings":bindings,"remove_default":["file_search","file_read"]});
 	}
 	serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id,"ja":id},"description":{"en":"fixture"},
 		"capabilities":[],"languages":["en","ja"],"config":config})).unwrap()
@@ -204,6 +190,16 @@ async fn setup_endpoint_policy_with_window(
 	diversity_lambda_millionths: Option<u32>,
 ) -> (Store, Registry, Uuid) {
 	let (flags, context_window, thread_owner) = settings;
+	// Built-in Memory fixes its policy (ADR 0126) and Tenants can no longer
+	// register their own, so these policy values configure nothing; they stay
+	// only for the call sites written against Tenant memory policies.
+	let _ = (
+		bounds,
+		flags,
+		unit_max_age_days,
+		decay,
+		diversity_lambda_millionths,
+	);
 	let cache_salt = CacheSaltSettings {
 		keys: Vec::new(),
 		current: None,
@@ -227,6 +223,7 @@ async fn setup_endpoint_policy_with_window(
 	store.keyless.permit_origin_of(endpoint).unwrap();
 	// Every row of a Tenant references its root record (ADR 0050).
 	let tenant = Tenant::build()
+		.goal_judge_model(None)
 		.name("acme".to_owned())
 		.label(Some("acme".to_owned()))
 		.personal(false)
@@ -243,7 +240,7 @@ async fn setup_endpoint_policy_with_window(
 		})
 		.await
 		.unwrap();
-	default_node(store.pool.fixture_driver(), "acme").await;
+	tenant_roots::default_node_in(store.pool.fixture_driver(), "acme").await;
 	let registry = Registry::new(store.pool.clone(), &store.deployment).unwrap();
 	registry
 		.seed(&aidash_domain::tenancy::TenantName::new("acme").unwrap())
@@ -252,7 +249,8 @@ async fn setup_endpoint_policy_with_window(
 	registry.seed_system().await.unwrap();
 	// A Bank's home is a Node address, which lengthens every recalled Unit. The
 	// window leaves the Run's memory budget room for the two Units the
-	// provenance-bound cases read.
+	// provenance-bound cases read. The Agent binds no memory: every Agent uses
+	// Built-in Memory.
 	for (kind, id, config) in [
 		(
 			"model",
@@ -264,71 +262,10 @@ async fn setup_endpoint_policy_with_window(
 			"e",
 			json!({"provider":"openai_compatible","endpoint":endpoint,"model":"fixture","model_version":"1.0.0","dimensions":3}),
 		),
-		("reranker", "r", json!({"provider":"rrf"})),
-		("tokenizer", "t", json!({"provider":"utf8_upper_bound"})),
-		(
-			"memory",
-			"p",
-			serde_json::to_value(ProviderConfig {
-				context_source: None,
-				engine: EngineKind::HindsightRust,
-				policy: Policy {
-					extraction: RoleModel::Entry(reference("m")),
-					derivation: RoleModel::Entry(reference("m")),
-					reflection: RoleModel::Entry(reference("m")),
-					embedding: Some(reference("e")),
-					reranker: reference("r"),
-					tokenizer: reference("t"),
-					semantic_link_min_similarity_millionths: 700_000,
-					decay,
-					diversity_lambda_millionths,
-					retention: Retention {
-						unit_max_age_days,
-						candidate_days: 7,
-						history_days: 30,
-						history_versions: 16,
-						model_result_days: 7,
-						backup_days: 7,
-						purge_after_seconds: 60,
-						purge_batch: 32,
-						max_unit_records: 128.max(bounds.max_units),
-						max_model_operations: 1024,
-					},
-					prices: Prices {
-						extraction: Rate {
-							input_per_million: 0,
-							output_per_million: 0,
-						},
-						derivation: Rate {
-							input_per_million: 0,
-							output_per_million: 0,
-						},
-						reflection: Rate {
-							input_per_million: 0,
-							output_per_million: 0,
-						},
-						embedding: Rate {
-							input_per_million: 0,
-							output_per_million: 0,
-						},
-						reranker: Rate {
-							input_per_million: 0,
-							output_per_million: 0,
-						},
-					},
-					bounds,
-					learn_from_runs: flags.0,
-					maintain_observations: flags.1,
-					refresh_mental_models: flags.2,
-					thread_index_embedding: false,
-				},
-			})
-			.unwrap(),
-		),
 		(
 			"agent",
 			"a",
-			json!({"model":reference("m"),"instructions":"Use current evidence","tools":[],"skills":[],"memory":reference("p"),"allow_memory_write":true}),
+			json!({"model":reference("m"),"instructions":"Use current evidence"}),
 		),
 	] {
 		registry
@@ -398,7 +335,7 @@ pub(super) fn content(text: &str) -> Content {
 pub(super) fn mutation(bank: &Bank, change: Change) -> Mutation {
 	Mutation {
 		operation_id: Uuid::now_v7(),
-		provider: reference("p"),
+		provider: builtin_memory(),
 		bank: bank.clone(),
 		changes: vec![change],
 	}
@@ -446,20 +383,192 @@ pub(super) async fn subject_actor(
 	authorization.authenticate(&issued.token).await.unwrap()
 }
 
-/// Approves a registered entry in the Tenant's Catalog, as a Tenant Subject
-/// needs before it may use the entry (#484).
-pub(super) async fn approve_entry(store: &Store, entry: &EntityRef) {
-	aidash_server::authorization::Authorization {
-		pool: store.pool.clone(),
+/// Gives every fact the mutation adds or corrects without Journal provenance
+/// a one-entry range of a completed Run in the bank's Thread, as a Run that
+/// learned it would. Derived kinds and facts that cite a Journal keep theirs.
+pub(super) async fn with_provenance(store: &Store, mut mutation: Mutation) -> Mutation {
+	let lacks = |content: &Content| {
+		!content.kind.derived()
+			&& !content
+				.evidence
+				.iter()
+				.any(|source| matches!(source, Evidence::JournalRange { .. }))
+	};
+	if !mutation.changes.iter().any(|change| match change {
+		Change::Add { content, .. } | Change::Correct { content, .. } => lacks(content),
+		Change::Delete { .. } => false,
+	}) {
+		return mutation;
 	}
-	.set_catalog(
-		"acme",
-		&aidash_domain::nodes::NodeName::derived("acme"),
-		entry,
-		0,
-		true,
-		"fixture",
+	// One Run per bank learned its facts: a replayed or identical write then
+	// carries the same request and cites the same Journal range. Concurrent
+	// first writes to one bank wait for the Run the first of them creates;
+	// other banks do not wait.
+	type Key = (Uuid, Option<Uuid>);
+	type Proof = std::sync::Arc<tokio::sync::OnceCell<Evidence>>;
+	type Proofs = std::sync::Mutex<std::collections::HashMap<Key, Proof>>;
+	static PROOFS: std::sync::LazyLock<Proofs> = std::sync::LazyLock::new(Default::default);
+	let cell = PROOFS
+		.lock()
+		.unwrap()
+		.entry((mutation.bank.thread, mutation.bank.participant))
+		.or_default()
+		.clone();
+	let proof = cell
+		.get_or_init(|| async {
+			journal_range(store, completed_run(store, &mutation.bank).await).await
+		})
+		.await
+		.clone();
+	for change in &mut mutation.changes {
+		if let Change::Add { content, .. } | Change::Correct { content, .. } = change
+			&& lacks(content)
+		{
+			content.evidence.push(proof.clone());
+		}
+	}
+	mutation
+}
+
+/// A completed Run of Agent "a" in the bank's Thread, bound to its
+/// participant when the bank has one, which recorded nothing yet.
+pub(super) async fn completed_run(store: &Store, bank: &Bank) -> Uuid {
+	let thread = bank.thread;
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let task = store
+		.create_task(
+			&TEST_FIXTURE,
+			thread,
+			&aidash_domain::NewTask {
+				task_model: None,
+				title: "Learned facts".into(),
+				description: "The Run whose Journal the facts cite".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: None,
+			},
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let run = Uuid::now_v7();
+	let pending = aidash_domain::run_state::encode(
+		&aidash_domain::run_state::RunState::Completed(aidash_domain::run_state::TerminalState {}),
+		&aidash_domain::run_state::RecoveryState::default(),
 	)
+	.unwrap();
+	let columns = [
+		"id",
+		"task_id",
+		"thread_id",
+		"home_node",
+		"node",
+		"agent_id",
+		"agent_version",
+		"phase",
+		"pending",
+		"revision",
+		"tenant",
+	];
+	let mut row = Query::select();
+	for value in [
+		Expr::value(run),
+		Expr::value(task.id),
+		Expr::value(thread),
+		Expr::value(
+			aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
+				.to_string(),
+		),
+		Expr::value(aidash_domain::nodes::NodeName::derived("acme").to_string()),
+		Expr::value("a"),
+		Expr::value("1.0.0"),
+		Expr::value("COMPLETED"),
+		Expr::value(pending),
+		Expr::value(1_i64),
+		Expr::value("acme"),
+	] {
+		row.expr(value);
+	}
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::native::query(
+		&Query::insert()
+			.into_table(Alias::new("task_executions"))
+			.columns(columns.map(Alias::new))
+			.from_subquery(row)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
 	.await
 	.unwrap();
+	if let Some(participant) = bank.participant {
+		let mut binding = Query::select();
+		for value in [
+			Expr::value(run),
+			Expr::value(participant),
+			Expr::value(1_i64),
+			Expr::value(builtin_memory().id),
+			Expr::value(builtin_memory().version),
+			Expr::value("acme"),
+		] {
+			binding.expr(value);
+		}
+		aidash_server::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("memory_run_bindings"))
+				.columns(
+					[
+						"run_id",
+						"participant_id",
+						"participant_revision",
+						"provider_id",
+						"provider_version",
+						"tenant",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(binding)
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	}
+	tx.commit().await.unwrap();
+	run
+}
+
+/// Records one Journal entry for the completed `run` and returns its range.
+/// Built-in Memory admits a fact only with Journal provenance.
+pub(super) async fn journal_range(store: &Store, run: Uuid) -> Evidence {
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let event = json!({"source":"journal fixture"});
+	let digest = aidash_domain::registry::rules::digest(&event);
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::native::query(
+		&Query::insert()
+			.into_table(Alias::new("run_context_events"))
+			.columns(["run_id", "seq", "origin", "event", "digest", "tenant"].map(Alias::new))
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(run))
+					.expr(Expr::value(1_i64))
+					.expr(Expr::value("appended"))
+					.expr(Expr::value(event))
+					.expr(Expr::value(digest))
+					.expr(Expr::value("acme"))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	Evidence::JournalRange {
+		run_id: run,
+		from_seq: 1,
+		through_seq: 1,
+	}
 }

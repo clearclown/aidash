@@ -11,6 +11,7 @@ fn task() -> NewTask {
 		task_model: None,
 		title: "Task".into(),
 		description: "Graph test".into(),
+		goal: None,
 		requirements: json!({}),
 		dependencies: vec![],
 		parent_id: None,

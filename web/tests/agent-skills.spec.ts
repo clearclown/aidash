@@ -171,7 +171,6 @@ test("registers an agent with selected versioned skills", async ({ page }) => {
     .click();
   expect((await submitted).postDataJSON().config).toMatchObject({
     model: { id: "model", version: "1.0.0" },
-    schema_version: 1,
     bindings: [
       {
         kind: "skill",

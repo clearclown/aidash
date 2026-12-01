@@ -229,6 +229,7 @@ impl BrowserHost for Host {
 		Ok(Some(PodContext {
 			runtime: self.pod.clone(),
 			settings: ExecutionPodSettings {
+				command_slots: 8,
 				scratch_space_id: "space".into(),
 				image: "image".into(),
 				cpu: 1,

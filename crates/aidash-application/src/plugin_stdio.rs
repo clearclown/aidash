@@ -961,6 +961,7 @@ async fn save_data(
 			// `.git` is listed only when included.
 			include: vec!["**".into()],
 			max_files: None,
+			after: None,
 			missing_ok: false,
 		})
 		.await

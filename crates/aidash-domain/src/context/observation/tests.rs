@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Artifact, Event, Message, Task, Thread};
+use crate::{Event, Message, Task, Thread};
 use chrono::Utc;
 use uuid::Uuid;
 
@@ -25,6 +25,7 @@ fn snapshot(rows: usize) -> ThreadSnapshot {
 				title: "\0".repeat(256),
 				description: "\0".repeat(512),
 				status: crate::TaskStatus::Running,
+				goal: None,
 				requirements: json!({}),
 				owner: Some("\0".repeat(256)),
 				created_by: "subject".into(),
@@ -34,20 +35,6 @@ fn snapshot(rows: usize) -> ThreadSnapshot {
 				started_by_duty: None,
 				revision: 1,
 				created_at: now,
-			})
-			.collect(),
-		artifacts: (0..rows)
-			.map(|_| Artifact {
-				id: Uuid::new_v4(),
-				thread_id,
-				task_id: Uuid::new_v4(),
-				kind: "text".into(),
-				name: "\0".repeat(256),
-				content: json!("omitted"),
-				created_by: "subject".into(),
-				idempotency_key: "artifact".into(),
-				created_at: now,
-				run_id: None,
 			})
 			.collect(),
 		events: (0..rows)
@@ -63,6 +50,7 @@ fn snapshot(rows: usize) -> ThreadSnapshot {
 			.collect(),
 		messages: (0..rows)
 			.map(|_| Message {
+				completion: None,
 				id: Uuid::new_v4(),
 				thread_id,
 				sender: "\0".repeat(256),

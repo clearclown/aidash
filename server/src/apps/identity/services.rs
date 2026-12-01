@@ -23,6 +23,7 @@ pub mod approval_preferences;
 pub mod bootstrap_command;
 pub(crate) mod configurator;
 pub mod demo_data;
+pub mod embedding_settings_command;
 pub mod invitations;
 pub mod node_registrations;
 pub mod nodes;
@@ -69,3 +70,5 @@ pub(crate) mod scratch_policy_backfill;
 pub(crate) mod thread_policy_backfill;
 
 pub(crate) mod catalog_mail;
+
+mod embedding_settings;

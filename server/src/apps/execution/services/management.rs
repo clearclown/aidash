@@ -185,7 +185,6 @@ impl HarnessManagement {
 			conversations: Vec::new(),
 			events: Vec::new(),
 			partial: false,
-			artifacts: Vec::new(),
 			unconfirmed: Vec::new(),
 			next_cursors: Default::default(),
 		};

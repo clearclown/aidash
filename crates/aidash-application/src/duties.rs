@@ -75,13 +75,13 @@ pub trait DutyScope: Send {
 	/// keeps its row, so this reads it whoever may see it.
 	async fn thread_deleted_at(&mut self, thread: Uuid) -> Result<Option<DateTime<Utc>>>;
 	/// Opens a new own Thread for a Duty whose Thread was deleted at
-	/// `deleted_at`, in that Thread's Node and Scratch Space, created by the
-	/// Requester, with the Duty's title and its mission as the first message
-	/// plus a line saying when the previous Thread was deleted. The person
-	/// must be allowed to open a Thread there as anyone would: use the Node
-	/// and the Scratch Space and create a Thread; taking a Duty over grants
-	/// none of these. Refuses when that Scratch Space can no longer be used;
-	/// it never moves the Duty to another one (ADR 0145).
+	/// `deleted_at`, in that Thread's Node and the Node's default Scratch Space
+	/// where a Duty's Tasks work (ADR 0162), created by the Requester, with the
+	/// Duty's title and its mission as the first message plus a line saying
+	/// when the previous Thread was deleted. The person must be allowed to open
+	/// a Thread there as anyone would: use the Node and the Scratch Space and
+	/// create a Thread; taking a Duty over grants none of these. Refuses, saying
+	/// why, when that Scratch Space cannot be used (ADR 0145).
 	async fn reopen_thread(
 		&mut self,
 		deleted: Uuid,
@@ -587,6 +587,8 @@ pub mod tool {
 		/// The checklist the Agent follows on every Task, if any.
 		#[serde(default)]
 		pub procedure: Option<String>,
+		#[serde(default)]
+		pub goal: Option<String>,
 		/// The Agent version to start; this Run's own Agent when omitted.
 		#[serde(default)]
 		pub agent: Option<EntityRef>,
@@ -625,6 +627,8 @@ pub mod tool {
 		pub mission: Option<String>,
 		#[serde(default)]
 		pub procedure: Option<String>,
+		#[serde(default)]
+		pub goal: Option<String>,
 		#[serde(default)]
 		pub agent: Option<EntityRef>,
 		/// A new time trigger, or `{"kind":"none"}` to remove it.

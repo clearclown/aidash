@@ -78,7 +78,8 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 			"core.exposure@1"
 		}
 		"file_search" | "file_read" | "apply_patch" | "attachment_copy" => "core.files@1",
-		"artifact_publish" => "core.artifacts@1",
+		"deliverable_note" => "core.deliverables@1",
+		"drive_publish" | "drive_publish_status" | "drive_search" => "core.drives@1",
 		"memory_mutate" | "memory_recall" | "memory_reflect" => "core.memory@1",
 		"journal_search" | "journal_read" | "journal_query" => "core.journal@1",
 		"shell" | "shell_poll" | "shell_cancel" | "code_interpreter" | "python_poll"
@@ -191,6 +192,7 @@ pub fn requires_runner(operation: &str) -> bool {
 				| "python_cancel"
 				| "live_preview_start"
 				| "live_preview_stop"
+				| "drive_publish"
 				| "file_save"
 				| "file_remove"
 				| "file_copy"
@@ -214,6 +216,8 @@ pub fn tier(operation: &str) -> Option<ToolTier> {
 					| "apply_patch" | "file_share"
 					| "live_preview_start"
 					| "live_preview_stop"
+					| "drive_publish"
+					| "drive_publish_status"
 					| "file_save" | "file_remove"
 					| "file_copy" | "process_list"
 					| "process_log" | "process_stop"

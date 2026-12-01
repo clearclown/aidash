@@ -9,11 +9,10 @@ import { useState, type ReactNode } from "react";
 import { ArrowUpRight, X } from "lucide-react";
 import type { Run, State } from "../types";
 import { cn } from "../lib/utils";
-import { JsonView, statusTone, useI18n } from "../ui";
+import { statusTone, useI18n } from "../ui";
 import { relatedChannels } from "./model";
 import { MeshIcon } from "./mesh-icons";
 import {
-  Disclosure,
   Dot,
   Facts,
   InspectorSection,
@@ -81,10 +80,6 @@ export function MeshInspector({
   const task =
     localNode && node.kind === "task"
       ? data.tasks.find((v) => v.id === node.resourceId)
-      : undefined;
-  const artifact =
-    localNode && node.kind === "artifact"
-      ? data.artifacts.find((v) => v.id === node.resourceId)
       : undefined;
   const thread =
     localNode && node.threadId
@@ -459,16 +454,6 @@ export function MeshInspector({
                 <p className="text-xs text-muted-foreground">
                   {task.description}
                 </p>
-              )}
-              {artifact && (
-                <>
-                  <p className="text-xs text-muted-foreground">
-                    {t(artifact.kind)} · {date(artifact.created_at)}
-                  </p>
-                  <Disclosure summary={copy.open}>
-                    <JsonView value={artifact.content} />
-                  </Disclosure>
-                </>
               )}
             </InspectorSection>
             {run && (

@@ -117,6 +117,7 @@ async fn a_write_waiting_for_a_deletion_is_refused_when_it_commits(
 							task_model: None,
 							title: "Late".into(),
 							description: "Must not land".into(),
+							goal: None,
 							requirements: json!({}),
 							dependencies: vec![],
 							parent_id: None,

@@ -52,7 +52,11 @@ pub(crate) async fn deliver(
 	let run = if continuation {
 		endpoints::readable_thread(lease.access_mut(), thread).await?;
 		let agent =
-			if let Some((reference, kind)) = channels::conversation_target(lease, thread).await? {
+			// A Node target names no Agent; its Thread continues with the current one.
+			if let Some((reference, kind)) = channels::conversation_target(lease, thread)
+				.await?
+				.filter(|(_, kind)| kind != "node")
+			{
 				let (id, version) = reference
 					.rsplit_once('@')
 					.ok_or_else(|| crate::Error::Conflict("invalid conversation target".into()))?;
@@ -84,6 +88,8 @@ pub(crate) async fn deliver(
 				} else {
 					message.message.content.clone()
 				},
+				// A follow-up Root Task states no Goal of its own.
+				goal: None,
 				requirements: json!({}),
 				dependencies: vec![],
 				parent_id: None,

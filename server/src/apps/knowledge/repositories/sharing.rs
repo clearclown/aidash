@@ -190,6 +190,7 @@ mod tests {
 						task_model: None,
 						title: "source".into(),
 						description: "source".into(),
+						goal: None,
 						requirements: serde_json::json!({}),
 						dependencies: vec![],
 						parent_id: None,

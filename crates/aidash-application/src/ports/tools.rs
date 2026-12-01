@@ -2,7 +2,7 @@
 use crate::Result;
 use crate::tenant_secrets::{CallSecret, SecretCall};
 use aidash_domain::{
-	Artifact, ArtifactInput, HumanRequest, NewTask, Task,
+	HumanRequest, NewTask, Task,
 	agent_plugin::{ListedTool, PluginFile, PluginName, RemoteServer, ServerName, StdioServer},
 	exposure::DirectSkill,
 	provider::ToolSpec,
@@ -300,6 +300,9 @@ pub trait ToolOperations: Send + Sync {
 		reason: &str,
 		draft: Option<&aidash_domain::generation::policy::Draft>,
 	) -> Result<Value>;
+	async fn set_child_goal(&self, _key: &str, _task: Uuid, _goal: &str) -> Result<()> {
+		Err(crate::Error::Forbidden)
+	}
 	/// Check the separately bound delegation before a combined create and assign hands on a Task.
 	async fn authorize_delegation(
 		&self,
@@ -316,7 +319,13 @@ pub trait ToolOperations: Send + Sync {
 		agent: &EntityRef,
 		_selection: Option<&aidash_domain::TaskModel>,
 	) -> Result<Value>;
-	async fn artifact(&self, key: &str, input: &ArtifactInput) -> Result<Artifact>;
+	async fn deliverable_note(
+		&self,
+		_key: &str,
+		_input: &aidash_domain::deliverable::OutsideVersion,
+	) -> Result<()> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn message(&self, key: &str, content: &str) -> Result<()>;
 	/// `descriptions` holds the Image Description of each attached image, by path.
 	async fn message_with_files(
@@ -358,14 +367,6 @@ pub trait ToolOperations: Send + Sync {
 		_id: &str,
 		_offset: usize,
 		_maximum: usize,
-	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
-	}
-	/// Resolve a Thread File pointer under the Run's current authority.
-	async fn thread_image(
-		&self,
-		_selection: &aidash_domain::media::WorkingImageSelection,
-		_representation: &str,
 	) -> Result<Value> {
 		Err(crate::Error::Forbidden)
 	}

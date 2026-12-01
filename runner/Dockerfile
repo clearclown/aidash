@@ -47,7 +47,7 @@ ENV UV_PYTHON_DOWNLOADS=never UV_PYTHON=/usr/local/bin/python
 COPY requirements.lock /opt/aidash/requirements.lock
 RUN pip install --no-cache-dir --require-hashes -r /opt/aidash/requirements.lock
 COPY browser/ctl.py browser/session.py browser/proxy.py browser/tokens.py browser/tabs.py browser/state.mjs /opt/aidash/browser/
-COPY sandbox.py collector.py working_export.py kernel.py journal_access.py python_cells.py probe.py extract.py install.py overlay.py /opt/aidash/
+COPY sandbox.py collector.py kernel.py journal_access.py python_cells.py probe.py extract.py install.py overlay.py /opt/aidash/
 WORKDIR /work
 USER 10000:10000
 ENTRYPOINT ["python", "-I", "/opt/aidash/sandbox.py"]

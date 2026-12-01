@@ -32,7 +32,6 @@ pub(super) fn subnode_thread_write(action: &str) -> bool {
 			| "task.execute"
 			| "task.complete"
 			| "task.abandon"
-			| "artifact.create"
 			| "message.create"
 			| "message.update"
 			| "run.message"
@@ -402,6 +401,7 @@ pub(crate) struct Access {
 /// All identity-sensitive caches are isolated across selected-disclosure checks.
 pub(crate) struct PublicationContext {
 	identity: SubjectIdentity,
+	inherited_lease: bool,
 	subjects: Vec<String>,
 	context: Value,
 	environment: Value,
@@ -779,8 +779,41 @@ impl Access {
 					error => error,
 				})?;
 		}
+		Ok(self.replace_publication_context(identity, subjects))
+	}
+
+	/// Evaluate a Scratch Space member's own read permissions under the same
+	/// held Tenant policy and the current database transaction.
+	pub(crate) async fn scratch_reader_view(
+		&mut self,
+		subject: String,
+	) -> Result<PublicationView<'_>> {
+		super::identity::require_live_subject(&mut *self.tx, &self.snapshot, &subject).await?;
+		let identity = SubjectIdentity {
+			http_session: None,
+			credential_id: Uuid::nil(),
+			tenant: self.identity.tenant.clone(),
+			subject: subject.clone(),
+		};
+		let old = self.replace_publication_context(identity, vec![subject]);
+		// The destination reader uses its own authority. Keeping the Run's
+		// inherited flag after clearing its context would make every Thread
+		// unreachable, even for a reader who owns it.
+		self.inherited_lease = false;
+		Ok(PublicationView {
+			access: self,
+			old: Some(old),
+		})
+	}
+
+	fn replace_publication_context(
+		&mut self,
+		identity: SubjectIdentity,
+		subjects: Vec<String>,
+	) -> PublicationContext {
 		let old = PublicationContext {
 			identity: std::mem::replace(&mut self.identity, identity),
+			inherited_lease: self.inherited_lease,
 			subjects: std::mem::replace(&mut self.subjects, subjects),
 			context: std::mem::replace(&mut self.context, json!({})),
 			environment: std::mem::replace(
@@ -808,7 +841,7 @@ impl Access {
 			read_lookups: std::mem::take(&mut self.read_lookups),
 		};
 		self.worker();
-		Ok(old)
+		old
 	}
 	pub(crate) async fn publisher_view(
 		&mut self,
@@ -824,6 +857,7 @@ impl Access {
 
 	pub(crate) fn leave_publisher(&mut self, old: PublicationContext) {
 		self.identity = old.identity;
+		self.inherited_lease = old.inherited_lease;
 		self.subjects = old.subjects;
 		self.context = old.context;
 		self.environment = old.environment;

@@ -1,6 +1,6 @@
 """Scheduling primitives for commands sharing an Execution Pod."""
 from collections import Counter
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Lock, RLock, Thread
 from helper_protocol import HELPER_PROTOCOL, LEGACY_HELPER_PROTOCOL, protocol_supported
 
@@ -121,9 +121,10 @@ def verify_adopted_result(result, key):
 
 
 class CommandQueue:
-    """Track command threads and cancel only work that has yet to enter its thread."""
+    """Queue foreground commands and track independent Python sessions."""
 
-    def __init__(self):
+    def __init__(self, command_slots=8):
+        self._executor = ThreadPoolExecutor(max_workers=command_slots, thread_name_prefix='execution-pod')
         self._lock = Lock()
         self._workers = {}
         self._closed = False
@@ -131,7 +132,17 @@ class CommandQueue:
     def submit(self, run_id, command, execute):
         if not isinstance(run_id, str) or not run_id:
             raise ValueError('run_id must be a nonempty string')
-        return self._start(run_id, command, execute, 'execution-pod')
+        with self._lock:
+            if self._closed:
+                raise RuntimeError('command scheduler is closed')
+            future = self._executor.submit(execute, command)
+            self._workers[future] = (run_id, None)
+        future.add_done_callback(self._forget)
+        return future
+
+    def _forget(self, future):
+        with self._lock:
+            del self._workers[future]
 
     def submit_session(self, operation_id, execute):
         return self._start(None, operation_id, execute, 'python-session')
@@ -174,9 +185,11 @@ class CommandQueue:
             workers = tuple(self._workers.items())
         for future, _ in workers:
             future.cancel()
+        self._executor.shutdown(wait=wait, cancel_futures=True)
         if wait:
             for _, (_, worker) in workers:
-                worker.join()
+                if worker is not None:
+                    worker.join()
 
 
 def system_tree_index(root):
@@ -374,6 +387,9 @@ def execution_manifests(settings, config):
                          ('capacity_bytes', min(config.get('max_capacity_bytes', 1 << 40), 1 << 40))):
         if type(ceiling) is not int or ceiling <= 0 or settings[key] > ceiling:
             raise ValueError(key + ' exceeds the Deployment ceiling')
+    command_slots = settings.get('command_slots', 8)
+    if type(command_slots) is not int or not 1 <= command_slots <= config.get('max_command_slots', 32):
+        raise ValueError('command_slots exceeds the Deployment ceiling')
     processes = v2_process_limit(settings, config)
     if type(processes) is not int or processes < 32:
         raise ValueError('processes must be an integer of at least 32')
@@ -1015,7 +1031,10 @@ print(json.dumps(r))'''
                 item['value'] = 'false'
         fingerprint = hashlib.sha256(json.dumps(fingerprint_spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         pod['metadata']['annotations'] = {
-            'aidash.run/spec-digest': fingerprint, 'aidash.run/helper-protocol': HELPER_PROTOCOL}
+            'aidash.run/spec-digest': fingerprint,
+            'aidash.run/helper-protocol': HELPER_PROTOCOL,
+            'aidash.run/command-slots': str(settings.get('command_slots', 8)),
+        }
         self._require_space_termination_confirmed(settings['scratch_space_id'])
         existing_claim = self._get('pvc', name)
         if existing_claim is None:
@@ -1520,7 +1539,7 @@ print(json.dumps(r))'''
                     foreground = not record.get('background')
                     with self.lock:
                         if scratch_id not in self.queues:
-                            self.queues[scratch_id] = CommandQueue()
+                            self.queues[scratch_id] = CommandQueue(record.get('command_slots', 8))
                         queue = self.queues[scratch_id]
                         if foreground:
                             self.foreground_jobs[scratch_id] = self.foreground_jobs.get(scratch_id, 0) + 1
@@ -1701,7 +1720,7 @@ print(json.dumps(r))'''
             raise ValueError('command exceeds the code limit')
         cwd = request.get('cwd', '.')
         if not isinstance(cwd, str) or '\x00' in cwd or cwd.startswith('/') or '..' in cwd.split('/'):
-            raise ValueError('cwd must be relative to /scratch')
+            raise ValueError('cwd must be relative to /work')
         background = request.get('background', False)
         if type(background) is not bool:
             raise ValueError('background must be a boolean')
@@ -1770,6 +1789,7 @@ print(json.dumps(r))'''
                       'request_digest': digest, 'accepted_at': time.time(), 'kind': kind,
                       'time_limited': time_limited, 'notify_on_exit': notify_on_exit,
                       'helper_protocol': HELPER_PROTOCOL}
+            record['command_slots'] = int(pod.get('metadata', {}).get('annotations', {}).get('aidash.run/command-slots', '8'))
             if kind == 'mcp_session':
                 # The admitted Pod can still have a different limit from the current Runner config.
                 limit = next((item.get('value') for item in execution.get('env', [])
@@ -1799,7 +1819,7 @@ print(json.dumps(r))'''
             if not background:
                 self.foreground_jobs[scratch_id] = self.foreground_jobs.get(scratch_id, 0) + 1
             if scratch_id not in self.queues:
-                self.queues[scratch_id] = CommandQueue()
+                self.queues[scratch_id] = CommandQueue(record.get('command_slots', 8))
             queue = self.queues[scratch_id]
             try:
                 if kind == 'python_session':
@@ -2453,7 +2473,7 @@ print(json.dumps(r))'''
                 if path.exists():
                     return
                 adopted = {key: record[key] for key in ('scratch_space_id', 'run_id', 'pod', 'pod_uid',
-                           'docker_enabled', 'cwd', 'result_proof_key', 'helper_protocol') if key in record}
+                           'docker_enabled', 'cwd', 'result_proof_key', 'command_slots', 'helper_protocol') if key in record}
                 adopted.update(operation_id=operation_id, status='running', background=True,
                                kind='left', accepted_at=time.time(), running_at=time.time())
                 save(path, adopted)
@@ -3304,10 +3324,24 @@ print(json.dumps(r))'''
         except Exception:
             return False
 
+    def clear_thread(self, request):
+        from control import scratch_resource_name
+
+        settings = request['settings']
+        scratch = settings['scratch_space_id']
+        name = scratch_resource_name(scratch)
+        with self._space_lock(scratch):
+            if self._get('pvc', name) is None:
+                return {'cleared': True}
+            self.ensure(settings)
+            return self.file_operation('clear_thread', {
+                'scratch_space_id': scratch, 'thread_id': request['thread_id'],
+            })
+
     def file_operation(self, operation, request):
         import json
         from control import scratch_resource_name
-        if operation not in ('read', 'search', 'write', 'manifest', 'patch'):
+        if operation not in ('read', 'search', 'write', 'manifest', 'patch', 'clear_thread', 'usage'):
             raise ValueError('invalid file operation')
         scratch = request['scratch_space_id']
         name = scratch_resource_name(scratch)

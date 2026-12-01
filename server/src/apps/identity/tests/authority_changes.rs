@@ -461,6 +461,16 @@ async fn deletion(app: &EndpointFixture, tenant: &str, due: i32, purged: Option<
 	.execute(db)
 	.await
 	.unwrap();
+	if purged.is_some() {
+		// A finished Node purge already removed the Node's Drive (ADR 0160);
+		// only the audit rows the erasure deletes remain.
+		sqlx::query("DELETE FROM drives WHERE tenant = $1 AND node = $2")
+			.bind(tenant)
+			.bind(node.as_str())
+			.execute(db)
+			.await
+			.unwrap();
+	}
 	id
 }
 

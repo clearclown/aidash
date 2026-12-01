@@ -23,11 +23,11 @@ class ScratchResourceNameTest(unittest.TestCase):
 
 
 class CommandQueueTest(unittest.TestCase):
-    def test_more_than_eight_commands_and_python_sessions_start_in_the_same_space(self):
+    def test_node_space_runs_more_than_eight_commands_and_python_sessions(self):
         import threading
         from execution_pod import CommandQueue
 
-        queue, release = CommandQueue(), threading.Event()
+        queue, release = CommandQueue(command_slots=32), threading.Event()
         started = threading.Barrier(21)
 
         def run(command):
@@ -63,7 +63,7 @@ class SystemTreeTest(unittest.TestCase):
             (root / 'etc' / 'edited').write_text('new contents')
             (root / 'etc' / 'removed').unlink()
             (root / 'etc' / 'added').write_text('new')
-            (root / 'scratch' / 'work').write_text('ignored')
+            (root / 'scratch' / 'ignored').write_text('ignored')
             (root / 'work' / 'output').write_text('ignored via the other mount')
             after = system_tree_index(root)
             self.assertEqual(system_tree_diff(before, after), {
@@ -556,25 +556,31 @@ class ExecutionPodControllerTest(unittest.TestCase):
 
     def test_cancel_run_only_cancels_the_named_scratch_space(self):
         import tempfile
+        from threading import Event
         from pathlib import Path
         from types import SimpleNamespace
-        from unittest.mock import Mock, patch
+        from unittest.mock import Mock
         from execution_pod import CommandQueue, ExecutionPodController
 
-        with tempfile.TemporaryDirectory() as directory, patch('execution_pod.Thread') as thread:
+        release = Event()
+        with tempfile.TemporaryDirectory() as directory:
             controller = ExecutionPodController(SimpleNamespace(root=Path(directory)), {}, admitted=True)
-            controller.queues.update(one=CommandQueue(), two=CommandQueue())
+            controller.queues.update(one=CommandQueue(command_slots=1), two=CommandQueue(command_slots=1))
             execute = Mock(return_value='executed')
-            first = controller.queues['one'].submit('same-run', 'one', execute)
-            first_target = thread.call_args.kwargs['target']
-            second = controller.queues['two'].submit('same-run', 'two', execute)
-            second_target = thread.call_args.kwargs['target']
-            controller.cancel_run('one', 'same-run')
-            first_target()
-            second_target()
-            self.assertTrue(first.cancelled())
-            self.assertEqual(second.result(timeout=1), 'executed')
-            execute.assert_called_once_with('two')
+            try:
+                for queue in controller.queues.values():
+                    queue.submit('another-run', None, lambda _: release.wait(5))
+                first = controller.queues['one'].submit('same-run', 'one', execute)
+                second = controller.queues['two'].submit('same-run', 'two', execute)
+                controller.cancel_run('one', 'same-run')
+                self.assertTrue(first.cancelled())
+                release.set()
+                self.assertEqual(second.result(timeout=1), 'executed')
+                execute.assert_called_once_with('two')
+            finally:
+                release.set()
+                for queue in controller.queues.values():
+                    queue.close()
 
     def test_credential_is_not_exposed_by_pod_creation_failure(self):
         import contextlib
@@ -3120,6 +3126,33 @@ class LongRunningBackgroundTest(unittest.TestCase):
             self.controller.stop_idle(now=now)
             return {item['operation_id']: item for item in self.controller.background_processes('space')['processes']}
 
+    def test_timed_command_preserves_the_node_space_helper_protocol(self):
+        import uuid
+        from unittest.mock import Mock, patch
+        from helper_protocol import HELPER_PROTOCOL
+
+        annotations = self.pod['metadata']['annotations']
+        annotations['aidash.run/command-slots'] = '32'
+        annotations['aidash.run/helper-protocol'] = HELPER_PROTOCOL
+        operation = str(uuid.UUID(int=1))
+        cwd = 'threads/' + str(uuid.UUID(int=2))
+        request = {'operation_id': operation, 'scratch_space_id': 'space', 'run_id': 'run',
+                   'code': 'sleep 9000', 'cwd': cwd, 'timeout_seconds': 9000,
+                   'background': True, 'notify_on_exit': True}
+        with patch.object(self.controller, '_admitted_uid', return_value='original'), \
+             patch.object(self.controller, '_start_background', side_effect=lambda record: record):
+            self.controller._execute_command = Mock()
+            self.controller.submit_command(request)
+            self.assertNotIn('space', self.controller.queues)
+
+        record = self.controller._read_command(operation)
+        self.assertEqual(record['cwd'], cwd)
+        self.assertEqual(record['command_slots'], 32)
+        self.assertEqual(record['timeout_seconds'], 9000)
+        self.assertEqual(record['helper_protocol'], HELPER_PROTOCOL)
+        self.assertTrue(record['time_limited'])
+        self.assertTrue(record['notify_on_exit'])
+
     def test_different_deadlines_keep_pod_through_runner_restart(self):
         short = self.record(1, seconds=3600)
         long = self.record(2, seconds=9000)
@@ -3332,6 +3365,41 @@ class PythonSessionTest(unittest.TestCase):
                 self.assertEqual(result['status'], 'completed')
                 self.assertEqual((root / 'child' / 'relative').read_text(), 'ok')
                 self.assertEqual(send_cell(socket_path, "__import__('os').getcwd()", 2, 1024)['stdout'], repr(str(root.resolve())) + '\n')
+            finally:
+                server.terminate()
+                server.wait(timeout=3)
+                server.stderr.close()
+
+    def test_first_cell_in_a_new_thread_creates_its_task_folder(self):
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        import time
+        import uuid
+        from pathlib import Path
+        from python_session import send_cell
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            thread = str(uuid.uuid4())
+            (root / 'outside').mkdir()
+            (root / 'threads').mkdir()
+            socket_path = os.path.relpath(root / 'session.sock')
+            server = subprocess.Popen([sys.executable, '-I', str(Path(__file__).resolve().parent / 'python_session.py'),
+                                       'serve', 'session.sock'], cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            try:
+                deadline = time.monotonic() + 3
+                while not os.path.exists(socket_path) and time.monotonic() < deadline:
+                    time.sleep(.01)
+                result = send_cell(socket_path, "open('first', 'w').write('ok')", 2, 1024, cwd=f'threads/{thread}')
+                self.assertEqual(result['status'], 'completed', result)
+                self.assertEqual((root / 'threads' / thread / 'first').read_text(), 'ok')
+                # A Thread folder replaced by a link is refused, not followed.
+                linked = str(uuid.uuid4())
+                os.symlink(root / 'outside', root / 'threads' / linked, target_is_directory=True)
+                refused = send_cell(socket_path, "open('escaped', 'w').write('no')", 2, 1024, cwd=f'threads/{linked}')
+                self.assertEqual(refused['status'], 'failed')
+                self.assertFalse((root / 'outside' / 'escaped').exists())
             finally:
                 server.terminate()
                 server.wait(timeout=3)
@@ -3882,7 +3950,7 @@ from pod_base import chroot_command
 os.environ['AIDASH_PROCESS_LIMIT'] = '128'
 def execute(*args):
     print(*resource.getrlimit(resource.RLIMIT_NPROC))
-with patch('os.chroot'), patch('os.chdir'), patch('pod_base.validate_system_root'), patch('pod_base.image_environment', return_value={}), patch('pod_base.drop_user_capabilities'), patch('os.execvpe', execute):
+with patch('os.chroot'), patch('pod_base.enter_working_directory'), patch('pod_base.validate_system_root'), patch('pod_base.image_environment', return_value={}), patch('pod_base.drop_user_capabilities'), patch('os.execvpe', execute):
     chroot_command('/rootfs', '.', ['/bin/true'], False)
 """
         result = subprocess.run([sys.executable, '-c', code], cwd=os.path.dirname(__file__),

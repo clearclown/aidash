@@ -35,6 +35,11 @@ pub(crate) async fn control(
 	(task, id): (Uuid, Uuid),
 	input: RemoteExecutionControlInput,
 ) -> Result<RemoteExecutionActivation> {
+	if matches!(input.action, RemoteExecutionControl::ResumeGoal { .. }) {
+		return Err(crate::Error::Invalid(
+			"Resume the Task with a rewritten Goal".into(),
+		));
+	}
 	// Resuming waits behind an Authority Change before its Visibility Epoch begins.
 	// Pausing and cancelling bypass that wait (ADR 0121).
 	aidash_application::authorization::home::control(

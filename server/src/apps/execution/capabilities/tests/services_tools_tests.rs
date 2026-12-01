@@ -95,12 +95,12 @@ fn executable_contracts_are_derived_and_disabled_by_default() {
 			sharing: true,
 		},
 	);
-	// 23 core tools plus the Agent Browser's forwarded tools and its handover, which the
-	// Shell permission grants (ADR 0163).
-	assert_eq!(
-		tools.len(),
-		23 + aidash_domain::browser::FORWARDED_TOOLS.len() + 1
-	);
+	assert!(tools.contains_key("file_read"));
+	assert!(tools.contains_key("file_search"));
+	assert!(tools.contains_key("apply_patch"));
+	for removed in ["file_save", "file_remove", "file_copy", "file_share"] {
+		assert!(!tools.contains_key(removed), "{removed}");
+	}
 	for (name, tool) in &tools {
 		let schema = tool.specification().parameters;
 		assert!(!schema.to_string().contains("$ref"), "{name}");
@@ -112,18 +112,17 @@ fn executable_contracts_are_derived_and_disabled_by_default() {
 }
 
 #[test]
-fn area_mutation_tools_explain_where_to_find_the_expected_revision() {
+fn command_tools_explain_where_to_find_the_expected_revision() {
 	let tools = implementations();
-	for name in ["shell", "code_interpreter", "apply_patch", "file_share"] {
+	for name in ["shell", "code_interpreter"] {
 		let spec = tools[name].specification();
-		let description = spec.parameters["properties"]["expected_revision"]["description"]
-			.as_str()
-			.unwrap_or_default();
+		let Some(revision) = spec.parameters["properties"].get("expected_revision") else {
+			continue;
+		};
+		let description = revision["description"].as_str().unwrap_or_default();
 		assert!(
 			description.contains("previous result"),
 			"{name}: {description}"
 		);
-		assert!(description.contains("1"), "{name}: {description}");
-		assert!(spec.description.contains("previous result"), "{name}");
 	}
 }

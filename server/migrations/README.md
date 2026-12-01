@@ -106,6 +106,31 @@ Execution migrations 0170 and 0171 admit Setting Requests and track their enum s
 exact File version. Its deletion trigger uses a SQL asset because Reinhardt
 cannot express triggers. Rollback requires releasing all Artifact holds first.
 
+`execution/0188_goal_judge_calls` (after `execution/0187_plugin_data_file_count`)
+through `0191_authorization_read_model_state`
+add Goal judgment and Outside Versions and retire the Completion Gate. The
+Goal registry validator runs after Registry pruning at `registry/0102`;
+`identity/0130_goal_judge_model` follows the Tenant embedding settings at
+`identity/0129`.
+
+`execution/0192_node_drives` through `0196_drive_tool_contract` add Node Drives,
+versioned manifests, trash, resumable uploads, publication jobs and read
+dependencies. The migration backfills Drive ownership for existing Nodes,
+and the Node insert trigger creates a Drive for each new Node. `knowledge/0065_drive_index`
+(after `knowledge/0064_memory_read_source_lifetime`) and
+`0066_drive_index_state` add the Drive index and its model state. SQL assets
+define the Node trigger, forced Tenant row policies and PostgreSQL validators
+because Reinhardt has no typed operations for them. Reversing the tool
+contract requires removing persisted Drive tool definitions and Agent
+configurations that remove the `drive_search` default.
+
+`execution/0197_unorder_runs` through `0201_retire_area_holds` follow the Drive
+tool contract at `0196`. They retire the Working Area queue and file manifests
+while retaining the fileless execution scopes. `workspaces/0071_node_scratch_spaces`
+through `0073_thread_scratch_wipes` follow Completion Messages at `0070` and
+replace the former Scratch Space allocation with shared default and named
+Node Scratch Spaces.
+
 `registry/0056_attachment_tools` (after `registry/0055_remove_structured_harness_contracts`) extends the existing PostgreSQL descriptor
 and Agent default validators for the built-in `attachment_copy` operation.
 The function bodies use SQL assets because Reinhardt has no typed operation
@@ -1075,6 +1100,7 @@ Federation retains its pre-existing separate `0007_model_state` leaf alongside
 
 `registry/0083_keyless_openai_compatible` and `knowledge/0061_keyless_openai_compatible` (after `knowledge/0060_engine_job_error_detail`) move Keyless definitions to `provider: "openai_compatible"` (#1169), so a Keyless endpoint receives only OpenAI-compatible fields. Each first extends the provider allowlist of the current CHECK read from the catalog (`registry_model_config` and `registry_embedding_config`; `semantic_indexes_revision`), which Reinhardt cannot express, so that DDL is SQL that raises when its anchor is missing. Each then rewrites stored rows without a grant with Reinhardt Query output checked by `migrationseeds` (`registry::services::keyless_provider_backfill`, `knowledge::services::keyless_embedding_backfill`): models on `openrouter` without `provider_credential` and `plan_connection`, and embeddings on `openrouter` or `openai` without `provider_credential`, in `registry`, `registry_requests` and the embedding of `semantic_indexes` specs. A Keyless model also loses its `provider_route` and an explicit `cache_mode`, which only an OpenRouter route can use. The `registry` rewrite runs in Deployment Scope with the Marketplace fence disabled, as in `registry/0054`; published Marketplace versions keep their original content, so an affected one needs republication. The reverse restores `openrouter` on models and `openai` on embeddings before narrowing the checks; it cannot restore the removed keys or which embeddings said `openrouter`.
 
+`registry/0098_prune_definition_fields` through `0102_thread_target_kind_state` (Registry pruning, #1022) follow `registry/0097_remove_plugin_and_completion_limits`, so the Keyless rewrite, the optional Agent model and the limit removals see definitions before their pruned fields are removed and the pruning wraps the validators as they stand after them.
 `registry/0096_model_config_keys` (after `registry/0095_browser_tools`) admits three ModelConfig keys that Registry validation already accepted but `registry_model_config` refused with a CheckViolation (#1242): `wire_api` (ADR 0103), `reasoning_passback` (#942) and `provider_max_output_tokens`. It adds the keys after `request_estimator` in the current allowlist read from `pg_get_constraintdef`, raising if the anchor is missing; a catalog-driven CHECK edit has no typed Reinhardt operation, so only that DDL is SQL. Typed checks then limit the values: `registry_model_wire_api` to `chat` or `responses`, `registry_model_reasoning_passback` to a boolean, and `registry_model_provider_max_output_tokens` to an integer from 1 to 4294967295 (each may also be `null`). Rollback refuses with SQLSTATE `55000` while any model Definition carries one of the keys, then removes exactly those allowlist entries.
 
 `registry/0097_remove_plugin_and_completion_limits` (after

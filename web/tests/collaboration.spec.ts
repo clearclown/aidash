@@ -3,6 +3,78 @@ import { setup, fixture } from "./collaboration-fixture";
 import { defaultNode } from "./registry-fixture";
 import type { ChannelMessagePage } from "../src/generated/models";
 
+test("the requester can resume an impossible Goal from the Task detail", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { subject: true, locale: "en-US" });
+  const data = fixture();
+  const { tasks, threads } = data;
+  const [task] = tasks;
+  task.status = "FAILED";
+  task.created_by = "alice";
+  const initialGoal = "Find evidence in the expired archive.";
+  const rewrittenGoal = "Verify the evidence in the current archive.";
+  let goal = initialGoal;
+  const verdict = {
+    run_id: "run-0",
+    response_epoch: 0,
+    goal: initialGoal,
+    judgment: {
+      verdict: "impossible",
+      reason: "The archive was deleted.",
+    },
+    model: { id: "goal-judge", version: "1.0.0" },
+    cost_nanocredits: 1000000,
+    judged_at: "2026-09-22T10:12:00Z",
+  };
+  const saved: Record<string, unknown>[] = [];
+  await page.route("**/api/threads/thread-one", (route) =>
+    route.fulfill({
+      json: { thread: threads[0], tasks: [task], messages: [], events: [] },
+    }),
+  );
+  await page.route("**/api/tasks/task-0/goal", async (route) => {
+    if (route.request().method() === "PATCH") {
+      const change = route.request().postDataJSON();
+      saved.push(change);
+      goal = change.goal;
+      task.status = "RUNNING";
+    }
+    return route.fulfill({
+      json: {
+        goal,
+        verdicts: [verdict],
+        edits: [
+          { goal: initialGoal, edited_at: task.created_at, edited_by: "alice" },
+        ],
+      },
+    });
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await page.getByRole("button", { name: "Tasks and results" }).click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button")
+    .filter({ hasText: "Collect evidence" })
+    .click();
+  const history = page.getByRole("list", { name: "Verdict history" });
+  await expect(history.getByText("The archive was deleted.")).toBeVisible();
+  await expect(history.getByText("goal-judge@1.0.0")).toBeVisible();
+  await expect(history.getByText("0.001 credits")).toBeVisible();
+  await page.getByText("Edit history", { exact: true }).click();
+  await expect(page.getByText(initialGoal, { exact: true })).toHaveCount(2);
+  await page.getByRole("button", { name: "Edit Goal" }).click();
+  await page
+    .getByRole("textbox", { name: "Goal", exact: true })
+    .fill(rewrittenGoal);
+  await page.getByRole("button", { name: "Save and resume" }).click();
+  await expect(page.getByText(rewrittenGoal, { exact: true })).toBeVisible();
+  expect(saved).toEqual([
+    { goal: rewrittenGoal, expected_revision: task.revision, resume: true },
+  ]);
+  expect(errors).toEqual([]);
+});
+
 for (const locale of ["en-US", "ja-JP"] as const) {
   for (const { native, failure } of [
     { native: false, failure: "none" },
@@ -740,8 +812,8 @@ for (const locale of ["en-US", "ja-JP"] as const) {
                         verification: "unverified",
                         evidence: [
                           {
-                            kind: "artifact",
-                            id: "supporting-artifact",
+                            kind: "message",
+                            id: "supporting-message",
                             revision: 2,
                             digest: "sha256:source",
                           },
@@ -2085,8 +2157,8 @@ for (const locale of ["en-US", "ja-JP"] as const) {
     });
     await expect(pause).toBeVisible();
     for (const name of ja
-      ? ["タスクと成果物", "成果物", "実行履歴"]
-      : ["Tasks and results", "Artifacts", "Execution history"]) {
+      ? ["タスクと成果物", "ファイル", "実行履歴"]
+      : ["Tasks and results", "Files", "Execution history"]) {
       await nav.getByRole("tab", { name, exact: true }).click();
       await expect(pause).toHaveCount(0);
       await nav
@@ -3159,26 +3231,6 @@ for (const locale of ["en-US", "ja-JP"] as const) {
       .toBeLessThanOrEqual(1);
   });
 
-  test(`conversation header warns about an expired Scratch Space in ${locale}`, async ({
-    page,
-  }) => {
-    await setup(page, { subject: true, locale });
-    await page.route(`**${boundSpace}`, (route) =>
-      route.fulfill({ json: { ...namedSpace, expired: true } }),
-    );
-    await page.goto("/collaboration?channel=thread-one");
-    await expect(
-      page.getByRole("link", { name: "Tabechao build", exact: true }),
-    ).toBeVisible();
-    await expect(
-      page.getByText(
-        ja
-          ? "期限切れ。次の実行時に内容が消去されます"
-          : "Expired; contents will be cleared on the next Run",
-      ),
-    ).toBeVisible();
-  });
-
   test(`conversation header follows its Scratch Space as the event stream reports changes in ${locale}`, async ({
     page,
   }) => {
@@ -3203,16 +3255,8 @@ for (const locale of ["en-US", "ja-JP"] as const) {
     await expect(
       page.getByRole("link", { name: "Tabechao build", exact: true }),
     ).toBeVisible();
-    const expired = page.getByText(
-      ja
-        ? "期限切れ。次の実行時に内容が消去されます"
-        : "Expired; contents will be cleared on the next Run",
-    );
-    await expect(expired).toHaveCount(0);
-    // The space expires; the warning appears without a reload.
-    current = { status: 200, body: { ...namedSpace, expired: true } };
-    await expect(expired).toBeVisible();
-    // Another member deletes it; the name gives way to the unavailable label.
+    // Another member deletes it; the name gives way to the unavailable label
+    // without a reload.
     current = { status: 404, body: { error: "gone" } };
     await expect(
       page.getByText(
@@ -3289,7 +3333,6 @@ for (const locale of ["en-US", "ja-JP"] as const) {
       wipe_generation: 0,
       created_at: "2026-01-01T00:00:00Z",
       last_used_at: "2026-01-01T00:00:00Z",
-      expired: true,
       settings: {
         capacity_bytes: 1073741824,
         idle_expiry_days: 14,
@@ -3321,8 +3364,10 @@ for (const locale of ["en-US", "ja-JP"] as const) {
           },
         });
       if (url.pathname.endsWith("/clear")) {
-        cleared++;
-        return route.fulfill({ status: 204 });
+        // The first request asks which Tasks are running; only the
+        // confirmed one clears the Scratch Space.
+        if (route.request().postDataJSON()?.confirmed_tasks) cleared++;
+        return route.fulfill({ json: { running_tasks: [] } });
       }
       if (route.request().method() === "DELETE") {
         deleted++;
@@ -3351,43 +3396,29 @@ for (const locale of ["en-US", "ja-JP"] as const) {
       })
       .click();
     await expect(
-      page.getByText(
-        ja
-          ? "期限切れ。次の実行時に内容が消去されます"
-          : "Expired; contents will be cleared on the next Run",
-      ),
+      page.getByRole("button", {
+        name: ja ? "スクラッチスペースを消去" : "Clear Scratch Space",
+        exact: true,
+      }),
     ).toBeVisible();
-    page.once("dialog", (dialog) => dialog.dismiss());
-    await page
-      .getByRole("button", {
-        name: ja ? "スクラッチスペースを消去" : "Clear Scratch Space",
-        exact: true,
-      })
-      .click();
+    // Clearing asks the server which Tasks are running before it confirms,
+    // so answer each dialog as it opens instead of racing a listener against it.
+    const answer = async (name: string, accept: boolean) => {
+      const handled = page
+        .waitForEvent("dialog")
+        .then((dialog) => (accept ? dialog.accept() : dialog.dismiss()));
+      await page.getByRole("button", { name, exact: true }).click();
+      await handled;
+    };
+    const clear = ja ? "スクラッチスペースを消去" : "Clear Scratch Space";
+    const remove = ja ? "スクラッチスペースを削除" : "Delete Scratch Space";
+    await answer(clear, false);
     expect(cleared).toBe(0);
-    page.once("dialog", (dialog) => dialog.accept());
-    await page
-      .getByRole("button", {
-        name: ja ? "スクラッチスペースを消去" : "Clear Scratch Space",
-        exact: true,
-      })
-      .click();
+    await answer(clear, true);
     await expect.poll(() => cleared).toBe(1);
-    page.once("dialog", (dialog) => dialog.dismiss());
-    await page
-      .getByRole("button", {
-        name: ja ? "スクラッチスペースを削除" : "Delete Scratch Space",
-        exact: true,
-      })
-      .click();
+    await answer(remove, false);
     expect(deleted).toBe(0);
-    page.once("dialog", (dialog) => dialog.accept());
-    await page
-      .getByRole("button", {
-        name: ja ? "スクラッチスペースを削除" : "Delete Scratch Space",
-        exact: true,
-      })
-      .click();
+    await answer(remove, true);
     await expect.poll(() => deleted).toBe(1);
   });
 }
@@ -3768,7 +3799,6 @@ test("pending requests continue within the selected node", async ({ page }) => {
           title: "Older thread",
         },
         tasks: [],
-        artifacts: [],
         events: [],
         messages: [],
       },
@@ -3849,7 +3879,6 @@ test("an opened older thread survives a fresh state window", async ({
           title: "Older thread",
         },
         tasks: [],
-        artifacts: [],
         events: [],
         messages: [],
       },
@@ -3933,7 +3962,6 @@ test("failed task can be abandoned even when older runs exist", async ({
       json: {
         thread: data.threads[0],
         tasks: [task],
-        artifacts: [],
         events: [],
         messages: [],
       },

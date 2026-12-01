@@ -1,7 +1,7 @@
 //! Scratch Space settings and authority, independent of storage and execution.
 use std::{collections::BTreeSet, fmt};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -11,6 +11,14 @@ const GIB: u64 = 1024 * 1024 * 1024;
 const MAX_CAPACITY_BYTES: u64 = 1024 * GIB;
 
 pub type ScratchSpaceId = Uuid;
+
+/// A Run's working directory relative to the Scratch Space root at /work.
+pub fn working_directory(thread: Uuid, duty: Option<Uuid>) -> String {
+	match duty {
+		Some(duty) => format!("duties/{duty}"),
+		None => format!("threads/{thread}"),
+	}
+}
 
 /// All hosts, or an explicit set of canonical DNS names or IP addresses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -65,8 +73,6 @@ fn valid_host(host: &str) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct ScratchSettings {
 	pub capacity_bytes: u64,
-	/// None means the Scratch Space never expires from idleness.
-	pub idle_expiry_days: Option<u32>,
 	pub allowed_hosts: HostAllowlist,
 	pub execution_image: Option<String>,
 	/// Registry identifiers of External services available to users of the space.
@@ -84,7 +90,6 @@ impl Default for ScratchSettings {
 	fn default() -> Self {
 		Self {
 			capacity_bytes: 100 * GIB,
-			idle_expiry_days: Some(14),
 			allowed_hosts: HostAllowlist::Hosts(default_public_hosts()),
 			execution_image: None,
 			external_services: BTreeSet::new(),
@@ -113,8 +118,8 @@ impl Default for ScratchCeilings {
 	fn default() -> Self {
 		Self {
 			capacity_bytes: MAX_CAPACITY_BYTES,
-			cpu_millis: 4000,
-			memory_bytes: 16 * GIB,
+			cpu_millis: 8000,
+			memory_bytes: 32 * GIB,
 			daily_sent_bytes: 1024 * GIB,
 			daily_received_bytes: 1024 * GIB,
 			docker_allowed: false,
@@ -205,9 +210,6 @@ impl fmt::Display for ScratchSettingsRefusal {
 					deployment_admin_can_raise,
 				} => {
 					write!(f, "{field} is {value}. Choose a value from {min} to {max}.")?;
-					if *field == "idle_expiry_days" {
-						write!(f, " Use null to disable idle expiry.")?;
-					}
 					if *deployment_admin_can_raise {
 						write!(
 							f,
@@ -239,6 +241,16 @@ impl ScratchSettings {
 		};
 		Self {
 			allowed_hosts: HostAllowlist::Hosts(hosts),
+			..Self::default()
+		}
+	}
+
+	/// Resources reserved by default for a Node's shared space.
+	pub fn for_node() -> Self {
+		Self {
+			capacity_bytes: 500 * GIB,
+			cpu_millis: 8000,
+			memory_bytes: 32 * GIB,
 			..Self::default()
 		}
 	}
@@ -343,17 +355,6 @@ impl ScratchSettings {
 				});
 			}
 		}
-		if let Some(days) = self.idle_expiry_days
-			&& !(1..=365).contains(&days)
-		{
-			violations.push(V::NumericLimit {
-				field: "idle_expiry_days",
-				value: days.into(),
-				min: 1,
-				max: 365,
-				deployment_admin_can_raise: false,
-			});
-		}
 		if self.docker_enabled && !ceilings.docker_allowed {
 			violations.push(V::DockerNotAllowed);
 		}
@@ -390,6 +391,8 @@ pub enum ScratchState {
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ScratchSpace {
+	/// Access follows Node policy for the default space.
+	pub is_default: bool,
 	pub id: ScratchSpaceId,
 	pub node: NodeName,
 	pub name: String,
@@ -399,6 +402,8 @@ pub struct ScratchSpace {
 	pub revision: i64,
 	/// Monotonic wipe request observed by the Execution Pod runtime.
 	pub wipe_generation: i64,
+	#[serde(skip)]
+	pub wipe_completed_generation: i64,
 	pub settings: ScratchSettings,
 	pub created_at: DateTime<Utc>,
 	pub last_used_at: DateTime<Utc>,
@@ -407,7 +412,7 @@ pub struct ScratchSpace {
 impl ScratchSpace {
 	pub fn may_use(&self, person: &str) -> bool {
 		self.state == ScratchState::Active
-			&& (self.creator == person || self.members.contains(person))
+			&& (self.is_default || self.creator == person || self.members.contains(person))
 	}
 
 	/// Agents inherit the authority of the person who started their conversation.
@@ -415,19 +420,8 @@ impl ScratchSpace {
 		self.may_use(conversation_starter)
 	}
 
-	pub fn may_modify(&self, person: &str) -> bool {
-		self.may_use(person)
-	}
-
-	pub fn expires_at(&self) -> Option<DateTime<Utc>> {
-		self.settings.idle_expiry_days.and_then(|days| {
-			self.last_used_at
-				.checked_add_signed(Duration::days(i64::from(days)))
-		})
-	}
-
-	pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
-		self.expires_at().is_some_and(|expiry| now >= expiry)
+	pub fn wipe_pending(&self) -> bool {
+		self.wipe_generation > self.wipe_completed_generation
 	}
 
 	pub fn tombstone(&mut self) {

@@ -273,7 +273,7 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 			"agent",
 			"research",
 			json!({
-				"schema_version":1,"model":{"id":"model","version":"1.0.0"},
+				"model":{"id":"model","version":"1.0.0"},
 				"instructions":"Use the docs server","bindings":[],
 				"remove_default":["file_search","file_read"],
 				"agent_plugins":[reference],
@@ -312,8 +312,8 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 	)
 	.await;
 	assert_eq!(status, 200, "{thread}");
-	// A Thread created without a conversation has a dedicated space before
-	// its Run reaches worker admission.
+	// Threads work in the Node's shared default Scratch Space (ADR 0162),
+	// which exists before any Run reaches worker admission.
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let (status, spaces) = request(
 		&app,
@@ -329,7 +329,7 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 			.as_array()
 			.unwrap()
 			.iter()
-			.any(|space| space["name"] == "Plugin work" && space["creator"] == "alice")
+			.any(|space| space["is_default"] == true && space["node"] == node.as_str())
 	);
 	let (status, task) = request(
 		&app,
@@ -1969,24 +1969,18 @@ async fn thread_api_binds_a_selected_existing_scratch_space(
 
 	let world = world(fixture, false).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
-	let (status, spaces) = request(
+	// A person creates a named space and selects it when opening a Thread
+	// (ADR 0162).
+	let (status, space) = request(
 		&world.app,
 		&world.token,
-		"GET",
-		&format!("/api/scratch-spaces?node={node}"),
-		Value::Null,
+		"POST",
+		"/api/scratch-spaces",
+		json!({"node":node,"name":"Plugin work"}),
 	)
 	.await;
-	assert_eq!(status, 200, "{spaces}");
-	let spaces = spaces.as_array().unwrap();
-	let selected: uuid::Uuid = serde_json::from_value(
-		spaces
-			.iter()
-			.find(|space| space["name"] == "Plugin work")
-			.unwrap()["id"]
-			.clone(),
-	)
-	.unwrap();
+	assert_eq!(status, 200, "{space}");
+	let selected: uuid::Uuid = serde_json::from_value(space["id"].clone()).unwrap();
 	let (status, thread) = request(
 		&world.app,
 		&world.token,

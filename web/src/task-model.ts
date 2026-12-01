@@ -53,7 +53,6 @@ export function modelDefinitionConfig(
   },
   wireApi = "",
   cacheMode = "",
-  encoding = "",
 ) {
   return {
     ...model,
@@ -69,7 +68,6 @@ export function modelDefinitionConfig(
           ...(cacheMode ? { cache_mode: cacheMode } : {}),
         }
       : {}),
-    request_estimator: encoding ? { tokenized: encoding } : "calibrated",
   };
 }
 export async function resolveChoice(choice: ModelChoice): Promise<TaskModel> {

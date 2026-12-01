@@ -200,53 +200,6 @@ async fn approval_activation_and_stop_are_atomic_and_audited(
 	)
 	.await;
 	let job = &assignment["generation"];
-	let observation = format!(
-		"/api/tenants/acme/approval-observations/generation/{}",
-		job["id"].as_str().unwrap()
-	);
-	assert_eq!(
-		request(&app, &token, "GET", &observation, Value::Null).await,
-		(200, Value::Null),
-		"an existing authorized viewer sees an explicit missing observation"
-	);
-	assert_eq!(
-		request(
-			&app,
-			&token,
-			"GET",
-			&observation.replace("/acme/", "/other/"),
-			Value::Null
-		)
-		.await
-		.0,
-		403
-	);
-	let report = "/api/tenants/acme/approval-observations/report?start=2026-10-01T00:00:00Z&end=2026-10-02T00:00:00Z";
-	assert_eq!(
-		request(&app, &token, "GET", report, Value::Null).await.0,
-		403,
-		"a Subject Credential is not Tenant administrative report authority"
-	);
-	assert_eq!(
-		request(&app, &f.config.api_token, "GET", report, Value::Null)
-			.await
-			.0,
-		403,
-		"Deployment authority never gains a private Tenant aggregate"
-	);
-	assert_eq!(
-		request(
-			&app,
-			&token,
-			"PUT",
-			"/api/tenants/acme/approval-observer",
-			json!({"expected_revision":0,"decider":null})
-		)
-		.await
-		.0,
-		403
-	);
-
 	let path = format!(
 		"/api/generation/acme/requests/{}/control",
 		job["id"].as_str().unwrap()
@@ -307,42 +260,6 @@ async fn approval_activation_and_stop_are_atomic_and_audited(
 	.await;
 	assert_eq!(status, 200, "{stopped}");
 	assert_eq!(stopped["status"], "STOPPED");
-	let settlement: String = sqlx::query_scalar(
-		&Query::select()
-			.column(reinhardt::query::Alias::new("settlement"))
-			.from(reinhardt::query::Alias::new(
-				"approval_observation_population",
-			))
-			.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
-				"approval = ?".into(),
-				vec![
-					Expr::value(uuid::Uuid::parse_str(job["id"].as_str().unwrap()).unwrap()).into(),
-				],
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(
-		settlement, "human_allow",
-		"Stop must not turn the earlier explicit approval into a denial"
-	);
-	let attempts: i64 = sqlx::query_scalar(
-		&Query::select()
-			.expr(Expr::cust("COUNT(*)"))
-			.from(reinhardt::query::Alias::new(
-				"approval_observation_attempts",
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(
-		attempts, 0,
-		"the disabled default never dispatches an observer"
-	);
 
 	assert_eq!(
 		request(
@@ -387,7 +304,14 @@ async fn approval_activation_and_stop_are_atomic_and_audited(
 	.await;
 	assert_eq!(status, 200, "{history}");
 	assert_eq!(history.as_array().unwrap().len(), 4);
+	assert_eq!(history[0]["status"], "PENDING_APPROVAL");
+	assert_eq!(history[1]["status"], "QUEUED");
+	assert_eq!(history[1]["actor"], "alice");
+	assert_eq!(history[1]["reason"], "reviewed definition");
+	assert_eq!(history[2]["status"], "ACTIVE");
+	assert_eq!(history[3]["status"], "STOPPED");
 	assert_eq!(history[3]["actor"], "alice");
+	assert_eq!(history[3]["reason"], "no longer needed");
 	let subject = aidash_server::domain::qualified_agent(
 		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
 		job["agent_id"].as_str().unwrap(),
@@ -875,31 +799,20 @@ async fn concurrent_requests_obey_quota_and_denial_releases_it_once(
 		denied
 	);
 
-	let settlement: String = sqlx::query_scalar(
-		&Query::select()
-			.column(reinhardt::query::Alias::new("settlement"))
-			.from(reinhardt::query::Alias::new(
-				"approval_observation_population",
-			))
-			.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
-				"approval = ?".into(),
-				vec![
-					Expr::value(
-						uuid::Uuid::parse_str(accepted["generation"]["id"].as_str().unwrap())
-							.unwrap(),
-					)
-					.into(),
-				],
-			))
-			.to_string(PostgresQueryBuilder),
+	let (status, history) = request(
+		&app,
+		&token,
+		"GET",
+		&control.replace("/control", "/history"),
+		Value::Null,
 	)
-	.fetch_one(f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(
-		settlement, "human_deny",
-		"explicit Deny and its duplicate delivery keep one typed label"
-	);
+	.await;
+	assert_eq!(status, 200, "{history}");
+	assert_eq!(history.as_array().unwrap().len(), 2);
+	assert_eq!(history[0]["status"], "PENDING_APPROVAL");
+	assert_eq!(history[1]["status"], "DENIED");
+	assert_eq!(history[1]["actor"], "alice");
+	assert_eq!(history[1]["reason"], "unnecessary");
 	assert_eq!(request(&app, &token, "POST", &retry, body).await.0, 200);
 	let (_, policies) = request(
 		&app,
@@ -1664,7 +1577,10 @@ async fn stop_commits_during_inflight_inference_and_discards_its_result(
 			.snapshot(&TEST_FIXTURE, run.thread_id)
 			.await
 			.unwrap()
-			.artifacts
+			.messages
+			.into_iter()
+			.filter(|message| message.completion.is_some())
+			.collect::<Vec<_>>()
 			.is_empty()
 	);
 	let (_, policies) = request(
@@ -3270,7 +3186,7 @@ async fn generated_agent_budget_includes_the_models_full_output_limit(
 	let model = json!({
 		"id":"large-output-model","version":"1.0.0","kind":"model",
 		"name":{"en":"Large output model"},"description":{"en":"Budget fixture"},
-		"capabilities":[],"languages":["en"],"tags":[],"skills":[],
+		"capabilities":[],"languages":["en"],"tags":[],
 		"schema":{"type":"object"},
 		"config":{"provider":"openai_compatible","model_id":"google/gemini-3.8-flash",
 			"endpoint":"https://openrouter.ai/api/v1","context_window":1048576,"max_output_tokens":65536,
