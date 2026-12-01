@@ -945,6 +945,7 @@ function Dashboard({
         const registration = result as {
           id?: string;
           version?: string;
+          extracting_documents?: boolean;
           carry_results?: {
             node: string;
             source_version: string | null;
@@ -963,6 +964,23 @@ function Dashboard({
             kind: "registrationCarry",
             entity: result as Selection["entity"],
             carryResults: registration.carry_results,
+            extraction: registration.extracting_documents
+              ? { id: registration.id, version: registration.version }
+              : undefined,
+          });
+          return true;
+        }
+        // Uploaded Reference Documents are extracted after registration
+        // (#1168): follow them until the agent can run.
+        if (
+          registration.id &&
+          registration.version &&
+          registration.extracting_documents
+        ) {
+          void client.invalidateQueries();
+          setSelection({
+            kind: "documentExtraction",
+            extraction: { id: registration.id, version: registration.version },
           });
           return true;
         }

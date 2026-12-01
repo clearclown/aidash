@@ -66,10 +66,17 @@ instead, which a Run reads on demand: see [Reference sets](../operations/core-ca
 
 The agent form accepts PDF, Excel `.xlsx`, `.txt`/`.md`/`.csv`, and PNG, JPEG, GIF or WebP images. It uploads
 each original through resumable uploads (tus 1.0, ADR 0168) and sends its
-`upload_id`; nothing is extracted in the browser (#1168 decision 16). When the
-agent is saved, the server extracts PDF and Excel originals on the Runner, page by
-page with 30 s per page (decision 6), reads text files as they are and keeps images
-whole. PDF text separates pages with a form feed and the document records its
+`upload_id`; nothing is extracted in the browser (#1168 decision 16). Saving the
+agent records each original and answers at once; a server worker then extracts PDF
+and Excel originals on the Runner, page by page with 30 s per page (decision 6),
+and reads text files as they are, while images are kept whole when the agent is
+saved. `GET /api/agents/personal/{id}/{version}/documents` shows the person who
+registered the agent where each document stands (`extracting`, `ready` or
+`failed` with its reason), and the form shows it as it changes. No Run of the
+version starts while a document is still `extracting`: claiming its Task is
+refused with `REFERENCE_DOCUMENTS_EXTRACTING` and can be tried again. A document
+the Runner cannot open fails with its reason and does not hold the agent up; one
+that waits on the Runner shows why and is tried again. PDF text separates pages with a form feed and the document records its
 pages, pages without text, skipped pages and top-level bookmarks; Excel values
 retain sheet names and cell addresses. It does not perform OCR, recalculate
 formulas or preserve formatting. The original is kept privately by its digest, so

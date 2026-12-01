@@ -126,6 +126,11 @@ apart from its `agent_knowledge` record, so a Run that sends only the table of
 contents never reads it. Rows cascade with their knowledge row, and their size
 and digest are checked against the bytes. The forced Tenant row policy is a SQL
 asset because Reinhardt has no row policy operation (reinhardt-web#6770).
+The same migrations add `agent_knowledge_extractions`, one row per Reference
+Document sent as an upload (#1168): the `reference_document` object keeping its
+original, the state of its extraction (`extracting`, `ready`, `failed`), why it
+waits or failed, and what it found. Object reclamation removes a
+`reference_document` object no row names.
 
 `registry/0056_attachment_tools` (after `registry/0055_remove_structured_harness_contracts`) extends the existing PostgreSQL descriptor
 and Agent default validators for the built-in `attachment_copy` operation.
