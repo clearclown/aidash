@@ -216,10 +216,8 @@ impl Gate {
 	) -> DependencyWait {
 		DependencyWait {
 			service: self.kind.into(),
-			reason: asked.map_or_else(
-				|| reason.to_owned(),
-				|who| format!("{reason}, asked the {who}"),
-			),
+			reason: reason.to_owned(),
+			asked: asked.map(str::to_owned),
 			started_at,
 			next_try,
 		}

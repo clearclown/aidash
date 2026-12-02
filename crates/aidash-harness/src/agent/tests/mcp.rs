@@ -68,6 +68,7 @@ impl ExecutionTool for Remote {
 				aidash_application::recovery::DependencyWait {
 					service: "MCP endpoint".into(),
 					reason: "the endpoint did not answer".into(),
+					asked: None,
 					started_at: chrono::Utc::now(),
 					next_try: chrono::Utc::now(),
 				},

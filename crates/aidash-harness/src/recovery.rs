@@ -68,6 +68,8 @@ async fn wait_outage(
 	service: &str,
 	cadence: OutageCadence,
 	short_retries_exhausted: bool,
+	cause: Option<&str>,
+	asked: Option<&str>,
 	now: DateTime<Utc>,
 ) -> Result<bool> {
 	let outage = track_outage(run, service, now);
@@ -83,6 +85,8 @@ async fn wait_outage(
 			started_at: since,
 			wake_at: next,
 			cadence: every,
+			cause: current_cause,
+			asked: current_asked,
 			..
 		} = wait.as_mut()
 		{
@@ -90,6 +94,8 @@ async fn wait_outage(
 			*since = started_at;
 			*next = wake_at;
 			*every = cadence;
+			*current_cause = cause.map(str::to_owned);
+			*current_asked = asked.map(str::to_owned);
 		} else {
 			// Activation wakes a wait no earlier than its retry (`activation::due`).
 			run.recovery.retry = Some(RetryState {
@@ -104,6 +110,8 @@ async fn wait_outage(
 			wake_at,
 			resume,
 			cadence,
+			cause: cause.map(str::to_owned),
+			asked: asked.map(str::to_owned),
 		})?;
 	}
 	store.save(run, token, "execution.outage_waiting").await?;
@@ -215,6 +223,8 @@ pub async fn recover(
 				SEMANTIC_CONTEXT_OUTAGE,
 				OutageCadence::Service,
 				true,
+				Some("the semantic context service is unavailable"),
+				None,
 				now,
 			)
 			.await?
@@ -259,6 +269,8 @@ pub async fn recover(
 				DECIDER,
 				OutageCadence::Service,
 				false,
+				Some("every Decider Route is unavailable"),
+				None,
 				now,
 			)
 			.await?
@@ -292,6 +304,8 @@ pub async fn recover(
 			&service,
 			OutageCadence::Service,
 			false,
+			Some(&failure.message()),
+			None,
 			now,
 		)
 		.await?
@@ -352,12 +366,16 @@ pub async fn recover(
 				service,
 				started_at,
 				wake_at,
+				cause,
+				asked,
 				..
 			} = existing.as_mut()
 			{
 				service.clone_from(&wait.service);
 				*started_at = wait.started_at;
 				*wake_at = at;
+				*cause = Some(wait.reason.clone());
+				*asked = wait.asked.clone();
 			} else {
 				current.recovery.retry = Some(RetryState { count: 0, at });
 			}
@@ -368,6 +386,8 @@ pub async fn recover(
 				wake_at: at,
 				resume,
 				cadence: OutageCadence::Service,
+				cause: Some(wait.reason.clone()),
+				asked: wait.asked.clone(),
 			})?;
 		}
 		store
@@ -394,6 +414,8 @@ pub async fn recover(
 			service,
 			OutageCadence::Service,
 			true,
+			Some(&failure.message()),
+			None,
 			now,
 		)
 		.await?
@@ -421,6 +443,8 @@ pub async fn recover(
 				BUDGET,
 				OutageCadence::Budget,
 				false,
+				Some(message),
+				None,
 				now,
 			)
 			.await?
@@ -440,6 +464,8 @@ pub async fn recover(
 			PLAN_ALLOWANCE,
 			OutageCadence::PlanAllowance,
 			false,
+			Some(message),
+			None,
 			now,
 		)
 		.await?

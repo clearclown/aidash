@@ -1,6 +1,7 @@
 {
   "systemChanges": "システム変更",
   "systemChangesRunFilter": "Run ID で絞り込み",
+  "systemChangesRunFilterPlaceholder": "Run ID",
   "systemChangesUnavailable": "Execution Pod から変更履歴を取得できませんでした。",
   "systemChangesEmpty": "読み込み済みの履歴に該当する変更はありません。",
   "systemChangesGap": "記録の欠落",
@@ -718,6 +719,8 @@
   "deploymentCause": "原因",
   "deploymentAsked": "依頼先",
   "runOutageWaitPause": "上限",
+  "runOutageWaitCause": "原因",
+  "runOutageWaitAsked": "依頼先",
   "runOutageWaitPauseValue": "24 時間で一時停止",
   "degradedCauseEmbedding": "埋め込みプロバイダーが利用不可",
   "degradedCauseVector": "ベクトルバックエンドが利用不可",

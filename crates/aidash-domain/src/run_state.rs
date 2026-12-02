@@ -285,6 +285,12 @@ pub enum WaitingState {
 		started_at: DateTime<Utc>,
 		wake_at: DateTime<Utc>,
 		cadence: OutageCadence,
+		/// What the dependency reported, including the asked owner when one was.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		cause: Option<String>,
+		/// The manager or operator the representative asked for help.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		asked: Option<String>,
 		resume: ResumeState,
 	},
 	/// A Run waits in `task_wait` for its Tasks, input, or a ceiling (#1008).

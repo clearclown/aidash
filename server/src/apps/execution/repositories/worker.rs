@@ -451,6 +451,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 				PodCode::QueueFull => ExecutionFailure::DependencyWait(DependencyWait {
 					service: "Scratch Space".into(),
 					reason: outage.message.clone(),
+					asked: None,
 					started_at: now,
 					next_try: now + chrono::Duration::seconds(10),
 				}),

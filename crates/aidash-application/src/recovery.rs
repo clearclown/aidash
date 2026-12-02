@@ -70,6 +70,8 @@ pub struct ProviderBackoff {
 pub struct DependencyWait {
 	pub service: String,
 	pub reason: String,
+	/// The manager or operator the representative asked for help, if any.
+	pub asked: Option<String>,
 	pub started_at: chrono::DateTime<chrono::Utc>,
 	pub next_try: chrono::DateTime<chrono::Utc>,
 }

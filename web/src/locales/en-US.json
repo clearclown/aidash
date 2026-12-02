@@ -1,6 +1,7 @@
 {
   "systemChanges": "System changes",
   "systemChangesRunFilter": "Filter by Run ID",
+  "systemChangesRunFilterPlaceholder": "Run ID",
   "systemChangesUnavailable": "The Execution Pod could not provide its change history.",
   "systemChangesEmpty": "No matching changes in the loaded records.",
   "systemChangesGap": "Recording gap",
@@ -718,6 +719,8 @@
   "deploymentCause": "Cause",
   "deploymentAsked": "Asked",
   "runOutageWaitPause": "Bound",
+  "runOutageWaitCause": "Cause",
+  "runOutageWaitAsked": "Asked",
   "runOutageWaitPauseValue": "Pauses after 24 hours",
   "degradedCauseEmbedding": "embedding provider unavailable",
   "degradedCauseVector": "vector backend unavailable",
