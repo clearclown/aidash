@@ -90,6 +90,15 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	assert_eq!(resumed.layer_id, a.layer_id);
 	assert_eq!(resumed.fence.task_generation.get(), 2);
 	assert_eq!(resumed.fence.pod_generation.get(), 2);
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	assert!(matches!(
+		lock_generation(&mut *tx, "acme", a.fence).await,
+		Err(Error::Conflict(_))
+	));
+	lock_generation(&mut *tx, "acme", resumed.fence)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
 	let expected: Digest = a.base_manifest.parse().unwrap();
 	let other = Digest::from_bytes([1; 32]);
 	assert!(

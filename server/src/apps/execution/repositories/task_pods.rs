@@ -23,6 +23,29 @@ fn generation(n: i64) -> Result<NonZeroU64> {
 		.ok_or_else(|| Error::Invalid("invalid execution generation".into()))
 }
 
+/// Keep the source incarnation current until the caller commits its write.
+pub(crate) async fn lock_generation(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	fence: ExecutionFence,
+) -> Result<()> {
+	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
+		.filter(TaskLayer::field_task_id().eq(fence.task_id))
+		.filter(
+			TaskLayer::field_task_generation().eq(i64::try_from(fence.task_generation.get())
+				.map_err(|_| Error::Conflict("stale Task generation".into()))?),
+		)
+		.select_for_update()
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?;
+	if layer.is_empty() {
+		return Err(Error::Conflict("stale Task generation".into()));
+	}
+	Ok(())
+}
+
 async fn base(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
