@@ -59,3 +59,9 @@ pub(crate) struct AbandonInput {
 pub struct ThreadSnapshotQuery {
 	pub events_before: Option<i64>,
 }
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadVisibility {
+	pub node_readable: bool,
+}

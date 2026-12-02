@@ -65604,5 +65604,184 @@
     },
     "source": "server/src/apps/registry/views/personal_agents.rs",
     "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "node-kanban",
+    "path": "/api/nodes/{node}/kanban",
+    "query_parameters": [
+      "doing",
+      "ended",
+      "planning",
+      "stuck",
+      "your_turn"
+    ],
+    "responses": {
+      "200": {
+        "definitions": {
+          "Kanban": {
+            "properties": {
+              "doing": {
+                "$ref": "#/components/schemas/KanbanPage"
+              },
+              "ended": {
+                "$ref": "#/components/schemas/KanbanPage"
+              },
+              "planning": {
+                "$ref": "#/components/schemas/KanbanPage"
+              },
+              "stuck": {
+                "$ref": "#/components/schemas/KanbanPage"
+              },
+              "your_turn": {
+                "$ref": "#/components/schemas/KanbanPage"
+              }
+            },
+            "required": [
+              "planning",
+              "your_turn",
+              "doing",
+              "stuck",
+              "ended"
+            ],
+            "type": "object"
+          },
+          "KanbanCard": {
+            "properties": {
+              "closed_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "column": {
+                "$ref": "#/components/schemas/KanbanColumn"
+              },
+              "conducted": {
+                "type": "boolean"
+              },
+              "ending": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ThreadEnding"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "last_changed_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "number": {
+                "description": "Node-local Card number, displayed as T-<number>.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "open_approvals": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "open_questions": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "requester": {
+                "type": "string"
+              },
+              "tasks_by_status": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "thread_id",
+              "number",
+              "title",
+              "conducted",
+              "requester",
+              "column",
+              "ending",
+              "open_questions",
+              "open_approvals",
+              "tasks_by_status",
+              "last_changed_at",
+              "closed_at"
+            ],
+            "type": "object"
+          },
+          "KanbanColumn": {
+            "enum": ["planning", "your_turn", "doing", "stuck", "ended"],
+            "type": "string"
+          },
+          "KanbanPage": {
+            "properties": {
+              "cards": {
+                "items": {
+                  "$ref": "#/components/schemas/KanbanCard"
+                },
+                "type": "array"
+              },
+              "next_cursor": {
+                "format": "int64",
+                "type": ["integer", "null"]
+              }
+            },
+            "required": ["cards", "next_cursor"],
+            "type": "object"
+          },
+          "ThreadEnding": {
+            "enum": ["completed", "cancelled", "abandoned"],
+            "type": "string"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/Kanban"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/management.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "PUT",
+    "name": "node-thread-visibility-update",
+    "path": "/api/nodes/{node}/thread-visibility",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "ThreadVisibility": {
+            "additionalProperties": false,
+            "properties": {
+              "node_readable": {
+                "type": "boolean"
+              }
+            },
+            "required": ["node_readable"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ThreadVisibility"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/management.rs",
+    "uuid_parameters": []
   }
 ]

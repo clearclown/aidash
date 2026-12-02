@@ -25,6 +25,30 @@ use crate::{Result, config::openapi::Contracts};
 use reinhardt::rest::openapi::OpenApiSchema;
 
 pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) -> Result<()> {
+	contracts.response::<_, aidash_domain::threads::kanban::Board>(
+		document,
+		views::management::kanban,
+		200,
+		"application/json",
+	)?;
+	contracts
+		.query::<_, aidash_domain::threads::kanban::Cursors>(document, views::management::kanban)?;
+	contracts.path(document, views::management::kanban, &["String"])?;
+	contracts.response::<_, super::management::ThreadVisibility>(
+		document,
+		views::management::set_thread_visibility,
+		200,
+		"application/json",
+	)?;
+	contracts.request::<_, super::management::ThreadVisibility>(
+		document,
+		views::management::set_thread_visibility,
+	)?;
+	contracts.path(
+		document,
+		views::management::set_thread_visibility,
+		&["String"],
+	)?;
 	// Duties (#1011, from the Schedules of #557).
 	{
 		use super::duties::{
