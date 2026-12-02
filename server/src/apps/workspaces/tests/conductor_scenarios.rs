@@ -458,13 +458,19 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 				.execute(&mut *tx)
 				.await
 				.unwrap();
-			let q:Uuid=sqlx::query_scalar("SELECT pending_human_request_id FROM task_executions WHERE task_id = $1 AND pending_human_request_id IS NOT NULL")
-                .bind(child).fetch_one(&mut *tx).await.unwrap();
+			let question_id: Uuid = sqlx::query_scalar(
+				"SELECT pending_human_request_id FROM task_executions
+                 WHERE task_id = $1 AND pending_human_request_id IS NOT NULL",
+			)
+			.bind(child)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
 			tx.commit().await.unwrap();
 			let (status, body) = common::post(
 				&scenario.app,
 				&scenario.token,
-				&format!("/api/human-requests/{q}/answer"),
+				&format!("/api/human-requests/{question_id}/answer"),
 				json!({"edition":"current"}),
 			)
 			.await;
@@ -492,8 +498,7 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 	assert_eq!(card["participants"][0]["id"], "worker");
 	assert_eq!(card["participants"][0]["open_questions"], 0);
 	assert_eq!(card["thread_ids"], json!({}));
-	// Later team runtimes publish the readable nested links and remote returns on the
-	// revision. Exercise the read contract independently of a cross-Node execution.
+	// Use the team runtime's stored link map without starting another Node.
 	let mut tx = scenario
 		.runtime
 		.store
@@ -507,12 +512,21 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 		.await
 		.unwrap();
 	let (mut stored, nested): (Value, Uuid) = sqlx::query_as(
-        "SELECT t.topology, s.thread_id FROM threads t JOIN subnodes s ON s.id = (t.topology->>'subnode')::uuid WHERE t.id = $1")
-        .bind(scenario.thread).fetch_one(&mut *tx).await.unwrap();
+		"SELECT t.topology, s.thread_id
+         FROM threads t JOIN subnodes s ON s.id = (t.topology->>'subnode')::uuid
+         WHERE t.id = $1",
+	)
+	.bind(scenario.thread)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
 	stored["document"]["participants"]
 		.as_array_mut()
 		.unwrap()
-		.push(json!({"id":"peer","node":"remote","role":"Check","why":"External service"}));
+		.extend([
+			json!({"id":"peer","node":"remote","role":"Check","why":"External service"}),
+			json!({"id":"reviewer","person":"requester","role":"Approve","why":"Owns the request"}),
+		]);
 	let thread = |name: &str| json!({"id":name,"participants":["worker","peer"],"writers":["worker"],"ask":[],"pass":[],"why":"Updates"});
 	stored["document"]["threads"] = json!([thread("exchange"), thread("missing")]);
 	stored["runtime"] = json!({});
@@ -527,6 +541,8 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 		.unwrap();
 	tx.commit().await.unwrap();
 	let projection = scenario.card().await;
+	assert_eq!(projection["participants"][2]["id"], "reviewer");
+	assert_eq!(projection["participants"][2]["open_questions"], 0);
 	assert_eq!(projection["thread_ids"], json!({"exchange":nested}));
 	assert_eq!(
 		projection["participants"][1],
