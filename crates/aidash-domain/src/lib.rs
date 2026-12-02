@@ -12,6 +12,7 @@ pub mod decision;
 pub mod deliverable;
 pub mod deployment;
 pub mod drive;
+pub mod merge;
 pub mod duties;
 pub mod entities;
 pub mod exposure;

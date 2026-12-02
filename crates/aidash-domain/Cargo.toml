@@ -19,6 +19,10 @@ psl = "=2.1.245"
 serde.workspace = true
 schemars.workspace = true
 serde_json.workspace = true
+csv = "1.4"
+similar = "2.7"
+serde_yaml = "0.9"
+toml = "1.1"
 regex = "1"
 thiserror.workspace = true
 uuid.workspace = true
@@ -43,5 +47,4 @@ token-encodings = ["dep:tokenizers", "dep:ruzstd"]
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
-toml = "1.1"
 rstest.workspace = true

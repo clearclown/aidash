@@ -1,0 +1,189 @@
+use super::*;
+
+struct Bytes;
+impl ContentLoader for Bytes {
+	type Error = std::convert::Infallible;
+	fn load<'a>(&'a self, digest: &str) -> Result<&'a [u8], Self::Error> {
+		unreachable!("unexpected load of {digest}")
+	}
+}
+struct Inputs<'a>([&'a [u8]; 3]);
+impl ContentLoader for Inputs<'_> {
+	type Error = ();
+	fn load(&self, id: &str) -> Result<&[u8], ()> {
+		match id {
+			"b" => Ok(self.0[0]),
+			"o" => Ok(self.0[1]),
+			"t" => Ok(self.0[2]),
+			_ => Err(()),
+		}
+	}
+}
+fn content(path: &str, inputs: [&str; 3], key: Option<&str>) -> Result<String, ConflictKind> {
+	match merge_path(
+		path,
+		Some("b"),
+		Some("o"),
+		Some("t"),
+		key,
+		&Inputs(inputs.map(str::as_bytes)),
+	)
+	.unwrap()
+	{
+		Resolution::Merged(bytes) => Ok(String::from_utf8(bytes).unwrap()),
+		Resolution::Conflict(e) => Err(e.kind),
+		other => panic!("{other:?}"),
+	}
+}
+#[test]
+fn manifest_classifies_one_sided_and_concurrent_changes_without_loading_bytes() {
+	use Resolution::*;
+	let m = |entries: &[(&str, &str)]| {
+		entries
+			.iter()
+			.map(|(k, v)| (k.to_string(), v.to_string()))
+			.collect()
+	};
+	let base = m(&[("stable", "a"), ("removed", "a"), ("race", "a")]);
+	let ours = m(&[
+		("stable", "a"),
+		("new", "b"),
+		("same", "b"),
+		("race", "b"),
+		("both", "b"),
+	]);
+	let theirs = m(&[
+		("stable", "a"),
+		("removed", "a"),
+		("same", "b"),
+		("their", "c"),
+		("both", "c"),
+	]);
+	let result = merge(&base, &ours, &theirs, &BTreeMap::new(), &Bytes).unwrap();
+	assert_eq!(result["stable"], Unchanged);
+	assert_eq!(result["same"], Identical);
+	assert_eq!(result["removed"], TakeOurs);
+	assert_eq!(result["new"], TakeOurs);
+	assert_eq!(result["their"], TakeTheirs);
+	for (path, kind, base, theirs) in [
+		("race", ConflictKind::ModifyDelete, Some("a"), None),
+		("both", ConflictKind::AddAdd, None, Some("c")),
+	] {
+		assert_eq!(
+			result[path],
+			Conflict(super::Conflict {
+				kind,
+				base: base.map(str::to_owned),
+				ours: Some("b".into()),
+				theirs: theirs.map(str::to_owned)
+			})
+		);
+	}
+}
+#[test]
+fn nonoverlapping_lines_and_structured_keys_merge() {
+	assert_eq!(
+		content("a.txt", ["a\nb\nc", "A\nb\nc", "a\nb\nC"], None).unwrap(),
+		"A\nb\nC"
+	);
+	for (ext, b, o, t) in [
+		(
+			"json",
+			r#"{"s":{"a":1,"b":2}}"#,
+			r#"{"s":{"a":3,"b":2}}"#,
+			r#"{"s":{"a":1,"b":4}}"#,
+		),
+		(
+			"yaml",
+			"s: {a: 1, b: 2}",
+			"s: {a: 3, b: 2}",
+			"s: {a: 1, b: 4}",
+		),
+		("toml", "[s]\na=1\nb=2", "[s]\na=3\nb=2", "[s]\na=1\nb=4"),
+	] {
+		let result = content(ext, [b, o, t], None).unwrap();
+		let doc: serde_json::Value = match ext {
+			"toml" => toml::from_str(&result).unwrap(),
+			_ => serde_yaml::from_str(&result).unwrap(),
+		};
+		assert_eq!(doc, serde_json::json!({"s":{"a":3,"b":4}}));
+		assert_eq!(
+			content(ext, [b, o, "[["], None),
+			Err(ConflictKind::FormatParseFailure)
+		);
+		assert_eq!(
+			content(ext, [b, o, &o.replace('3', "7")], None),
+			Err(ConflictKind::BothModified)
+		);
+	}
+}
+#[test]
+fn conflicting_content_never_falls_back_to_overwrite() {
+	assert_eq!(
+		content("x", ["a", "b", "c"], None),
+		Err(ConflictKind::BothModified)
+	);
+	assert_eq!(
+		content("x", ["a\0", "b", "c"], None),
+		Err(ConflictKind::Binary)
+	);
+	for name in [
+		"Cargo.lock",
+		"package-lock.json",
+		"pnpm-lock.yaml",
+		"yarn.lock",
+		"poetry.lock",
+		"uv.lock",
+		"Gemfile.lock",
+		"composer.lock",
+		"go.sum",
+	] {
+		assert_eq!(
+			content(&format!("dir/{name}"), ["a", "b", "c"], None),
+			Err(ConflictKind::Lockfile)
+		);
+	}
+}
+#[test]
+fn csv_key_allows_independent_cells_in_one_row() {
+	let b = "id,x,y\n1,a,b\n";
+	let o = "id,x,y\n1,A,b\n";
+	let t = "id,x,y\n1,a,B\n";
+	assert_eq!(
+		content("t.csv", [b, o, t], Some("id")).unwrap(),
+		"id,x,y\n1,A,B\n"
+	);
+	assert_eq!(
+		content("t.csv", [b, o, t], None),
+		Err(ConflictKind::BothModified)
+	);
+	assert_eq!(
+		content("t.csv", [b, o, "id,x,y\n1,C,b\n"], Some("id")),
+		Err(ConflictKind::CsvCellChanged)
+	);
+	assert_eq!(
+		content("t.csv", [b, o, "id,x,z\n1,a,b\n"], None),
+		Err(ConflictKind::CsvHeaderChanged)
+	);
+}
+#[test]
+fn notebook_keeps_outputs_with_winning_source() {
+	let doc = |source: &str, output: i32| {
+		serde_json::json!({"nbformat":4,"nbformat_minor":5,"cells":[{"id":"x","source":source,"outputs":[output],"execution_count":output}]}).to_string()
+	};
+	let (b, o, t) = (doc("a", 1), doc("b", 2), doc("a", 3));
+	let value: serde_json::Value =
+		serde_json::from_str(&content("x.ipynb", [&b, &o, &t], None).unwrap()).unwrap();
+	assert_eq!(
+		value["cells"][0],
+		serde_json::json!({"id":"x","source":"b","outputs":[2],"execution_count":2})
+	);
+	assert_eq!(
+		content("x.ipynb", [&b, &doc("a", 2), &t], None),
+		Err(ConflictKind::NotebookOutputsChanged)
+	);
+	assert_eq!(
+		content("x.ipynb", [&b, &o, &t.replace("\"id\":\"x\",", "")], None),
+		Err(ConflictKind::NotebookMissingCellIds)
+	);
+}
