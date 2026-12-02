@@ -1286,7 +1286,7 @@ pub(crate) async fn returned(
 }
 
 async fn generation_pending(access: &mut Access, task: Uuid) -> Result<bool> {
-	Ok(native::query_scalar(
+	native::query_scalar(
 		&Query::select()
 			.expr(Expr::exists(
 				Query::select()
@@ -1299,5 +1299,5 @@ async fn generation_pending(access: &mut Access, task: Uuid) -> Result<bool> {
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_one(&mut **access.tx)
-	.await?)
+	.await
 }

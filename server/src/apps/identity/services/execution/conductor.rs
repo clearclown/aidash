@@ -479,7 +479,7 @@ async fn prior_has_pending_draft(
 	if state.is_none_or(|s| s.draft_member.is_none()) {
 		return Ok(false);
 	}
-	Ok(native::query_scalar(
+	native::query_scalar(
 		&Query::select()
 			.expr(Expr::exists(
 				Query::select()
@@ -492,7 +492,7 @@ async fn prior_has_pending_draft(
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_one(&mut **manager.access.tx)
-	.await?)
+	.await
 }
 
 async fn invoke(
