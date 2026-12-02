@@ -1489,6 +1489,17 @@ class Runner(AllocationJournal):
                     if not record.get('executed') and time.time() >= record['startup_at'] + START_LIMIT_SECONDS:
                         self.fail_start(operation, 'Sandbox startup timed out before dispatch')
                         return
+                    if record.get('identity_stop_pending'):
+                        pod = self.pod(operation)
+                        if (pod and pod.get('metadata', {}).get('uid') == record.get('pod_uid')
+                                and pod.get('status', {}).get('phase') not in ('Failed', 'Succeeded')):
+                            self.allocation_harvested(record)
+                            self.close_allocation(record)
+                            time.sleep(2)
+                            continue
+                        self.update(operation, status='uncertain', identity_stop_pending=False,
+                                    termination_confirmed=True, uncertain_at=time.time(), finished_at=time.time())
+                        return
                     self._reconcile_shell_once(operation)
                     return
                 except SandboxGone:
@@ -1503,7 +1514,10 @@ class Runner(AllocationJournal):
                     return
                 except StartupIdentityMismatch as error:
                     if self.get(operation).get('executed'):
-                        self.update(operation, status='uncertain', error=str(error)[-2000:])
+                        self.update(operation, status='cancelling', identity_stop_pending=True,
+                                    output_discarded=True, output_harvested=True, truncated=True, files=[],
+                                    error={'code': 'SANDBOX_LOST', 'message': str(error)[-2000:]})
+                        continue
                     else:
                         self.fail_start(operation, str(error))
                     return

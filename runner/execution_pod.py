@@ -620,12 +620,12 @@ class ExecutionPodController:
                         if session_path.exists() and json.loads(session_path.read_bytes()).get('operation_id') == record['operation_id']:
                             session_path.unlink()
                             self.session_index.get(scratch_space_id, set()).discard(session_path.name)
-                    if record.get('background') and record.get('pod'):
+                    if record.get('pod') and record.get('status') != 'refused':
                         try:
                             pod = self._get('pod', record['pod'])
                             if pod and pod.get('metadata', {}).get('uid') == record.get('pod_uid'):
                                 self.backend.kube(['exec', record['pod'], '-c', 'execution', '--'] +
-                                                  helper_command('forget', record['operation_id']), check=False, timeout=5)
+                                                  helper_command('forget', record['operation_id'], record['pod_uid']), timeout=5)
                         except Exception:
                             continue
                     path.unlink()
@@ -1531,7 +1531,7 @@ print(json.dumps(r))'''
                         continue
                     self._watch_background(record, claim=record.get('kind') != 'left')
                 elif record['status'] == 'running':
-                    if record.get('docker_enabled'):
+                    if record.get('docker_enabled') and not record.get('result_proof_key'):
                         self._update_command(operation, status='interrupted', outcome='unknown')
                         continue
                     scratch_id, run_id = record['scratch_space_id'], record['run_id']
@@ -1613,14 +1613,16 @@ print(json.dumps(r))'''
                 if uid and uid == record['pod_uid']:
                     adopted = False
                     if (not record.get('docker_enabled') or record.get('time_limited')
-                            or (record.get('kind') == 'left' and record.get('result_proof_key'))):
+                            or record.get('result_proof_key')):
                         observed = self.backend.kube(['exec', record['pod'], '-c', 'execution', '--'] +
                                                      helper_command('result', operation_id), check=False, timeout=5)
                         if observed.returncode == 0:
                             outcome = json.loads(observed.stdout)
                             if (outcome.get('operation_id') == operation_id and outcome.get('run_id') == record['run_id']
                                     and outcome.get('status') in ('completed', 'timed_out', 'stopped')
-                                    and self._background_proof_valid(record, outcome)):
+                                    and self._background_proof_valid(record, outcome)
+                                    and (not record.get('result_proof_key') or verify_adopted_result(
+                                        outcome, record['result_proof_key'].encode('ascii')))):
                                 self._finish_command(record, outcome, allow_late=True)
                                 adopted = True
                     if not adopted and retry_stop and record.get('stop_pending') and not record.get('time_limited'):
@@ -2598,6 +2600,14 @@ print(json.dumps(r))'''
             if not current or current.get('metadata', {}).get('uid') != record['pod_uid']:
                 return
             try:
+                if record.get('docker_enabled'):
+                    fence = self.backend.kube(['exec', record['pod'], '-c', 'execution', '--'] +
+                                              helper_command('claim', record['operation_id'], record['pod_uid']),
+                                              timeout=5)
+                    import json
+                    if json.loads(fence.stdout)['created'] is True:
+                        self._update_command(record['operation_id'], status=record['status'], stop_pending=False)
+                        return
                 self._stop_matching_pod(record['scratch_space_id'], record['pod_uid'])
             except Exception:
                 self._mark_space_unconfirmed(record['scratch_space_id'])
@@ -3442,7 +3452,7 @@ print(json.dumps(r))'''
             # finished. Claiming the operation first fences that supervisor out, so it can never start
             # a command that was meant to stop.
             observed = self.backend.kube(['exec', record['pod'], '-c', 'execution', '--'] +
-                                         helper_command('claim', operation_id), check=False, timeout=5)
+                                         helper_command('claim', operation_id, record['pod_uid']), check=False, timeout=5)
             if observed.returncode != 0:
                 raise RuntimeError('Could not fence Docker command start')
             created = json.loads(observed.stdout).get('created')

@@ -201,7 +201,11 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
                             with forward_lock:
                                 if forward_stop.is_set():
                                     break
-                                _, writable, _ = select.select([], [target], [], .1)
+                                _, writable, _ = select.select([], [target], [], 0)
+                                if not writable:
+                                    forwarding = False
+                                    output_state['forward_incomplete'] = True
+                                    break
                                 if writable:
                                     count = os.write(target, view[:4096])
                                     if not count:
@@ -466,7 +470,10 @@ def supervise_command(operation_id, run_id, cwd, code, timeout, docker_enabled, 
             marker.update(operation_id=operation_id, running_at=time.time(), protocol_version=HELPER_PROTOCOL)
             marker['auth'] = sign_result(marker, left_auth)
             publish_running(marker)
-        result = run_supervised(argv, timeout, stop_requested=stopping,
+        if (state / (operation_id + '.stop')).exists():
+            result = {'status': 'stopped', 'exit_code': None}
+        else:
+            result = run_supervised(argv, timeout, stop_requested=stopping,
                                 output_directory=OUTPUT_DIRECTORY,
                                 operation_id=operation_id, output_limit=output_limit,
                                 on_left=adopt if notify_left else None, capture_tail=capture_tail,
@@ -642,7 +649,7 @@ def log_chunk(path, offset, limit):
     return {'data': base64.b64encode(data).decode('ascii'), 'next_offset': offset + len(data), 'eof': eof, 'size': size}
 
 
-def claim_operation(operation_id, directory='/scratch-system/operations'):
+def claim_operation(operation_id, directory='/scratch-system/operations', *, owner=None):
     from pathlib import Path
     validate_operation_id(operation_id)
     directory = Path(directory)
@@ -651,8 +658,16 @@ def claim_operation(operation_id, directory='/scratch-system/operations'):
         fd = os.open(directory / (operation_id + '.started'),
                      os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     except FileExistsError:
-        return False
+        if owner is None:
+            return False
+        fd = os.open(directory / (operation_id + '.started'), os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            return os.read(fd, 512) == owner.encode()
+        finally:
+            os.close(fd)
     try:
+        if owner is not None:
+            os.write(fd, owner.encode())
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -733,7 +748,7 @@ def read_background_results(operations, expected_pod_uid, budget=BACKGROUND_POLL
     results = {}
     for operation, request in operations.items():
         try:
-            if request['claim'] and claim_operation(operation, OPERATION_DIRECTORY):
+            if request['claim'] and claim_operation(operation, OPERATION_DIRECTORY, owner=expected_pod_uid):
                 results[operation] = {'claimed': True}
                 continue
             try:
@@ -915,9 +930,15 @@ if __name__ == '__main__':
         operations = json.load(sys.stdin)
         print(json.dumps(read_background_results(operations, sys.argv[2], int(sys.argv[3])), separators=(',', ':')))
         raise SystemExit(0)
-    if len(sys.argv) == 3 and sys.argv[1] == 'claim':
+    if len(sys.argv) in (3, 4) and sys.argv[1] == 'claim':
         import json
-        print(json.dumps({'created': claim_operation(sys.argv[2])}))
+        owner = os.environ['AIDASH_POD_UID']
+        if len(sys.argv) == 4:
+            if sys.argv[3] != owner:
+                raise ValueError('Execution Pod identity changed')
+            validate_operation_id(sys.argv[2])
+            Path(OPERATION_DIRECTORY, sys.argv[2] + '.stop').touch(mode=0o600, exist_ok=True)
+        print(json.dumps({'created': claim_operation(sys.argv[2], owner=owner)}))
         raise SystemExit(0)
     if len(sys.argv) == 6 and sys.argv[1] == 'output':
         import json
@@ -927,13 +948,17 @@ if __name__ == '__main__':
     if len(sys.argv) in (3, 4) and sys.argv[1] == 'stop':
         if len(sys.argv) == 4 and os.environ.get('AIDASH_POD_UID') != sys.argv[3]:
             raise ValueError('Execution Pod identity changed')
+        validate_operation_id(sys.argv[2])
+        Path(OPERATION_DIRECTORY, sys.argv[2] + '.stop').touch(mode=0o600, exist_ok=True)
         stop_operation(sys.argv[2])
         raise SystemExit(0)
     if len(sys.argv) == 4 and sys.argv[1] == 'changes':
         import json
         print(json.dumps(log_chunk('/scratch-system/changes.jsonl', int(sys.argv[2]), int(sys.argv[3]))))
         raise SystemExit(0)
-    if len(sys.argv) == 3 and sys.argv[1] == 'forget':
+    if len(sys.argv) in (3, 4) and sys.argv[1] == 'forget':
+        if len(sys.argv) == 4 and sys.argv[3] != os.environ.get('AIDASH_POD_UID'):
+            raise ValueError('Execution Pod identity changed')
         forget_operation(sys.argv[2])
         raise SystemExit(0)
     if len(sys.argv) == 3 and sys.argv[1] == 'running':
