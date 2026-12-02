@@ -12,7 +12,6 @@ import {
   ChevronRight,
   FileText,
   MoreHorizontal,
-  Network,
   PanelRight,
   PanelRightClose,
   PanelRightOpen,
@@ -43,7 +42,6 @@ import { answeredAtDeadline } from "../approval-settings-model";
 import { collaborationCopy } from "./copy";
 import { threadCopy } from "./thread-copy";
 import { taskProgress } from "./model";
-import { entityKey } from "../agent-graph/model";
 import type { Selection } from "./details";
 import { ChannelConversation, type SystemLine } from "./conversation";
 import { ChannelStatus, useRunControl } from "./status";
@@ -210,7 +208,6 @@ export function Channel({
   runs,
   requests,
   open,
-  graph,
   tools,
 }: {
   discovery?: Discovery;
@@ -219,7 +216,6 @@ export function Channel({
   runs: { run: Run; node: string }[];
   requests: { request: HumanRequest; node: string }[];
   open: (selection: Selection) => void;
-  graph: (focus?: string) => void;
   tools: (view: "files" | "progress") => void;
 }) {
   const { locale, t } = useI18n();
@@ -641,15 +637,6 @@ export function Channel({
           <Button
             variant="ghost"
             size="sm"
-            aria-label={copy.graphLink}
-            onClick={() => graph()}
-          >
-            <Network />
-            <span className="hidden lg:inline">{copy.graphLink}</span>
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
             aria-label={view.files}
             onClick={() => tools("files")}
           >
@@ -675,9 +662,6 @@ export function Channel({
             <DropdownMenuContent align="end">
               <DropdownMenuItem onSelect={() => open({ kind: "task", thread })}>
                 {copy.newTask}
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => graph()}>
-                {copy.graphLink}
               </DropdownMenuItem>
               <DropdownMenuSeparator />
               <DropdownMenuItem
@@ -945,21 +929,9 @@ export function Channel({
                     );
                     return (
                       <li key={`${item.node}:${JSON.stringify(ref)}`}>
-                        {item.node === data.node.id ? (
-                          <button
-                            className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left transition-colors hover:bg-accent"
-                            type="button"
-                            onClick={() =>
-                              graph(entityKey(item.node, "agent", ref))
-                            }
-                          >
-                            {label}
-                          </button>
-                        ) : (
-                          <div className="flex items-center justify-between gap-3 px-3 py-2">
-                            {label}
-                          </div>
-                        )}
+                        <div className="flex items-center justify-between gap-3 px-3 py-2">
+                          {label}
+                        </div>
                       </li>
                     );
                   })}
