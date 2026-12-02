@@ -1,6 +1,7 @@
 //! OpenAPI payload contracts for native endpoints.
 use super::super::views;
 use crate::apps::federation::remote::serializers::actions::SentResponse;
+use crate::apps::workspaces::repositories::topology::{CardTopology, ThreadDetail};
 use crate::apps::workspaces::serializers::channels::ChannelAttachment;
 use crate::apps::workspaces::serializers::channels::ChannelAttachmentDescription;
 use crate::apps::workspaces::serializers::channels::ChannelAttachmentFromUpload;
@@ -11,7 +12,6 @@ use crate::apps::workspaces::serializers::channels::ChannelMessagePage;
 use crate::apps::workspaces::serializers::entities::NewTask;
 use crate::apps::workspaces::serializers::entities::Task;
 use crate::apps::workspaces::serializers::entities::Thread;
-use crate::apps::workspaces::serializers::entities::ThreadSnapshot;
 use crate::apps::workspaces::serializers::management::AbandonInput;
 use crate::apps::workspaces::serializers::management::MessageInput;
 use crate::apps::workspaces::serializers::management::ThreadInput;
@@ -223,7 +223,14 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		"application/json",
 	)?;
 	contracts.request::<_, ThreadInput>(document, views::management::thread_create)?;
-	contracts.response::<_, ThreadSnapshot>(
+	contracts.path(document, views::management::topology, &["Uuid"])?;
+	contracts.response::<_, CardTopology>(
+		document,
+		views::management::topology,
+		200,
+		"application/json",
+	)?;
+	contracts.response::<_, ThreadDetail>(
 		document,
 		views::management::thread_get,
 		200,

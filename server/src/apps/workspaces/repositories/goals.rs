@@ -248,7 +248,7 @@ pub(crate) async fn locked_execution(
 
 pub(crate) async fn resume(
 	tx: &mut dyn TransactionExecutor,
-	mut run: Run,
+	run: Run,
 	message_id: Uuid,
 ) -> Result<RunInspection> {
 	if run.context.goal_resume_message == Some(message_id) {
@@ -268,6 +268,17 @@ pub(crate) async fn resume(
 			}) {
 		return Err(Error::Conflict("Execution has not settled".into()));
 	}
+	restart(tx, run, message_id).await.map(Into::into)
+}
+
+/// The caller has locked the completed Root Task and accepted this message
+/// as a continuation. Keep the transcript and the execution's pinned bindings.
+pub(crate) async fn restart(
+	tx: &mut dyn TransactionExecutor,
+	mut run: Run,
+	message_id: Uuid,
+) -> Result<Run> {
+	run.recovery.handoff_task = None;
 	run.context.goal_resume_message = Some(message_id);
 	run.context.final_completion = None;
 	run.context.completion_attempt = run
@@ -293,6 +304,7 @@ pub(crate) async fn resume(
 			.value_expr(Alias::new("error"), Expr::value(None::<String>))
 			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
 			.and_where(Expr::col("id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("revision").eq(run.revision))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(tx)
@@ -304,5 +316,5 @@ pub(crate) async fn resume(
 	run.revision += 1;
 	run.control = aidash_domain::RunControl::Active;
 	run.error = None;
-	Ok(run.into())
+	Ok(run)
 }

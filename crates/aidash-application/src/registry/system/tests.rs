@@ -200,6 +200,7 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 			+ JOURNAL_TOOLS.len()
 			+ NODE_TOOLS.len()
 			+ NOTIFY_TOOLS.len()
+			+ aidash_domain::tool::conductor::TOOLS.len()
 			+ aidash_domain::tool::configurator::TOOLS.len()
 			// The Workspace tools the Thread tools replace stay declared (#1008).
 			+ aidash_domain::tool::thread_tools::WORKSPACE_TOOLS.len()
@@ -280,22 +281,26 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 
 	let declared = declarations(&validation, NODE).unwrap();
 
-	assert_eq!(declared.len(), builtins.len() + 7);
+	assert_eq!(declared.len(), builtins.len() + 9);
 	assert_eq!(declared[..builtins.len()], builtins);
 	assert_eq!(
 		&declared[builtins.len()..builtins.len() + 2],
 		&configurator::definitions(NODE).unwrap()
 	);
 	assert_eq!(
-		declared[builtins.len() + 2],
+		&declared[builtins.len() + 2..builtins.len() + 4],
+		&conductor::definitions(NODE).unwrap()
+	);
+	assert_eq!(
+		declared[builtins.len() + 4],
 		tenant_default_embedding().unwrap()
 	);
 	assert_eq!(
-		declared[builtins.len() + 3],
+		declared[builtins.len() + 5],
 		aidash_domain::registry::bindings::source_defaults::workspace_observation().unwrap()
 	);
 	assert_eq!(
-		&declared[builtins.len() + 4..],
+		&declared[builtins.len() + 6..],
 		aidash_domain::registry::bindings::memory_defaults::definitions().unwrap()
 	);
 	assert!(

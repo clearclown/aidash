@@ -147,3 +147,16 @@ pub async fn set_thread_visibility(
 ) -> ViewResult<Response> {
 	crate::http::json(service.set_thread_visibility(actor, node, input).await)
 }
+
+#[reinhardt::get(
+	"/api/threads/{id}/topology",
+	name = "thread-topology",
+	auth = "protected"
+)]
+pub async fn topology(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+) -> ViewResult<Response> {
+	crate::http::json(service.topology(actor, id).await)
+}

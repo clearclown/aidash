@@ -135,6 +135,8 @@ const IN_DEPLOYMENT_SCOPE: &[&str] = &[
 	"workspaces.0067_task_duty_start backward",
 	"workspaces.0067_task_duty_start forward",
 	"workspaces.0071_node_scratch_spaces forward",
+	// The Card-number backfill runs in Deployment Scope for the same reason.
+	"workspaces.0074_conducted_threads forward",
 ];
 
 #[rstest::rstest]

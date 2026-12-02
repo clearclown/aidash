@@ -29,6 +29,7 @@ macro_rules! participants {
 
         #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
         #[serde(untagged, deny_unknown_fields)]
+        #[schemars(rename = "TopologyParticipant")]
         pub enum Participant {
             $($kind {
                 $key: $ty,
@@ -61,6 +62,7 @@ participants!(Agent(agent: String), Draft(draft: Draft), Person(person: String),
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "TopologyDraft")]
 pub struct Draft {
 	pub policy: String,
 	pub instructions: String,
@@ -70,6 +72,7 @@ pub type Pair = [String; 2];
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "TopologyThread")]
 pub struct Thread {
 	pub id: String,
 	pub participants: Vec<String>,

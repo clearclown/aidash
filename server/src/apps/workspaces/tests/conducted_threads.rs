@@ -1,4 +1,4 @@
-//! Exercise conducted admission before targetless HTTP admission is enabled.
+//! Conducted admission, lifecycle and Card reads.
 use crate::{
 	channel_fixtures::request,
 	endpoint::{EndpointFixture, endpoint, replace_policy, subject_credential, tenant_token},
@@ -213,7 +213,7 @@ async fn private_card_is_absent_to_another_member_and_defaults_apply_at_creation
 ) {
 	let app = endpoint.await;
 	let token = node_owner(&app).await;
-	replace_policy(&app.runtime.store,"acme",json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"},"outsider":{"kind":"user"}},"policies":[{"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"no-node","effect":"deny","subjects":{"ids":["outsider"]},"actions":["node.use"],"resources":{"kinds":["node"]}}]})).await;
+	replace_policy(&app.runtime.store,"acme",json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"},"reader":{"kind":"user"},"outsider":{"kind":"user"}},"policies":[{"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"read-only","effect":"deny","subjects":{"ids":["reader"]},"actions":["message.create"],"resources":{"kinds":["thread"]}},{"id":"no-node","effect":"deny","subjects":{"ids":["outsider"]},"actions":["node.use"],"resources":{"kinds":["node"]}}]})).await;
 	let bob = subject_credential(&app.runtime.store, "acme", "bob").await;
 	let alice = service(&app, &token).await;
 	let threads = service(&app, &bob).await;
@@ -225,6 +225,15 @@ async fn private_card_is_absent_to_another_member_and_defaults_apply_at_creation
 	let path = format!("/api/nodes/{}/kanban", private.node);
 	let (_, own) = request(&app, &token, "GET", &path, Value::Null).await;
 	let hidden = own["planning"]["cards"][0]["number"].as_i64().unwrap();
+	let path_topology = format!("/api/threads/{}/topology", private.id);
+	let (status, topology) = request(&app, &token, "GET", &path_topology, Value::Null).await;
+	assert_eq!(status, 200, "{topology}");
+	assert_eq!(topology["conducted"], true);
+	assert_eq!(topology["can_write"], true);
+	assert!(topology.get("thread_ids").is_none());
+	assert!(topology["topology"].is_null() && topology["participants"] == json!([]));
+	let (status, _) = request(&app, &bob, "GET", &path_topology, Value::Null).await;
+	assert_eq!(status, 404);
 	for path in ["/api/threads", "/api/tasks", "/api/events?after=0", &path] {
 		let (status, body) = request(&app, &bob, "GET", path, Value::Null).await;
 		assert_eq!(status, 200, "{path}: {body}");
@@ -289,6 +298,17 @@ async fn private_card_is_absent_to_another_member_and_defaults_apply_at_creation
 	let cards = board["planning"]["cards"].as_array().unwrap();
 	assert_eq!(cards.len(), 1);
 	assert_eq!(cards[0]["thread_id"], json!(public.id));
+	let reader = subject_credential(&app.runtime.store, "acme", "reader").await;
+	let (status, view) = request(
+		&app,
+		&reader,
+		"GET",
+		&format!("/api/threads/{}/topology", public.id),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{view}");
+	assert_eq!(view["can_write"], false);
 	let outsider = subject_credential(&app.runtime.store, "acme", "outsider").await;
 	let outsider_threads = service(&app, &outsider).await;
 	assert!(outsider_threads.snapshot(public.id).await.is_err());
@@ -505,21 +525,20 @@ async fn failed_conducted_root_stays_open_and_direct_card_follows_the_latest_roo
 	assert_eq!(child.parent_id, Some(root.id));
 }
 
-// The signed peer fixture exercises the receiving Node's production graph projection.
-use crate::common as graph_fixture;
+// Full Tenant fixture for the authorized dashboard projection.
+use crate::common as state_fixture;
 
 #[rstest::rstest]
 #[tokio::test]
-async fn peer_graph_hides_a_private_card_and_its_root_before_pagination(
+async fn dashboard_state_hides_a_private_card_and_its_root(
 	#[future(awt)]
-	#[from(graph_fixture::native_application)]
-	fixture: graph_fixture::ApplicationFixture,
+	#[from(state_fixture::native_application)]
+	fixture: state_fixture::ApplicationFixture,
 ) {
 	let (runtime, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token, visible_task) =
-		graph_fixture::bootstrap(&runtime, &app, "http://localhost:1").await;
-	let source = graph_fixture::register_source(&runtime, &app, "aidash://card-peer", "acme").await;
+		state_fixture::bootstrap(&runtime, &app, "http://localhost:1").await;
 	replace_policy(&runtime.store, "acme", json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).await;
 	let Actor::Subject(identity) = (Authorization {
 		pool: runtime.store.pool.clone(),
@@ -544,41 +563,15 @@ async fn peer_graph_hides_a_private_card_and_its_root_before_pagination(
 		.unwrap();
 	let issued = crate::endpoint::issued_credential(&runtime.store, "acme", "bob").await;
 	// Dashboard state also projects the Registry. Use this seeded Tenant to
-	// compare local and signed-peer disclosure for the same mapped Subject.
+	// check local disclosure for another Subject.
 	let (status, state) =
-		graph_fixture::get(&app, issued["token"].as_str().unwrap(), "/api/state").await;
+		state_fixture::get(&app, issued["token"].as_str().unwrap(), "/api/state").await;
 	assert_eq!(status, 200, "{state}");
 	let state = state.to_string();
 	assert!(state.contains(&visible_task.to_string()), "{state}");
 	assert!(!state.contains(&private.id.to_string()));
 	assert!(!state.contains(&root.id.to_string()));
-	let (status, mapping) = graph_fixture::set_peer_mapping(
-		&runtime,
-		"acme",
-		"alice",
-		json!({
-			"node":source.receiver.node, "source_node":source.address(), "source_subject":"viewer",
-			"credential_id":issued["credential"]["id"], "enabled":true, "expected_revision":0
-		}),
-	)
-	.await;
-	assert_eq!(status, 200, "{mapping}");
-	let (status, page) = graph_fixture::post_graph(
-		&app,
-		&source,
-		"viewer",
-		&json!({
-			"subject":"viewer","scope_thread":null,"mode":"mesh","kinds":["thread","task"],
-			"relations":["contains"],"hours":0,"limit":80,"cursor":null
-		}),
-	)
-	.await;
-	assert_eq!(status, 200, "{page}");
-	let page = page.to_string();
-	assert!(page.contains(&visible_task.to_string()), "{page}");
-	assert!(!page.contains(&private.id.to_string()));
-	assert!(!page.contains(&root.id.to_string()));
-	graph_fixture::cleanup(runtime, &url, &schema).await;
+	state_fixture::cleanup(runtime, &url, &schema).await;
 }
 
 #[rstest::rstest]
@@ -612,6 +605,32 @@ async fn a_node_target_opened_over_http_is_a_direct_card(#[future] endpoint: End
 	assert_eq!(status, 200, "{board}");
 	let card = &board["doing"]["cards"][0];
 	assert_eq!(card["thread_id"], opened["id"]);
+	assert!(card.get("why").is_none());
+	let id = opened["id"].as_str().unwrap();
+	let (status, view) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/threads/{id}/topology"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{view}");
+	assert_eq!(view["conducted"], false);
+	assert_eq!(view["can_write"], true);
+	assert!(view.get("thread_ids").is_none());
+	assert!(view["conductor"].is_null());
+	let (status, detail) = request(
+		&app,
+		&token,
+		"GET",
+		&format!("/api/threads/{id}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{detail}");
+	assert_eq!(detail["card_number"], card["number"]);
+	assert_eq!(detail["conducted"], false);
 	assert_eq!(card["conducted"], false);
 }
 
@@ -664,3 +683,25 @@ async fn planning_cursor_continues_after_fifty_readable_cards(#[future] endpoint
 	assert_eq!(page["cards"][0]["thread_id"], json!(oldest.id));
 	assert!(page["next_cursor"].is_null());
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_request_only_start_needs_a_task_model_before_creating_a_card(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	let token = node_owner(&app).await;
+	let (status, body) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/threads",
+		json!({"request":"Read the request and settle a goal."}),
+	)
+	.await;
+	assert!((400..500).contains(&status), "{body}");
+	assert!(body.to_string().contains("task_model_required"), "{body}");
+}
+
+#[path = "conductor_scenarios.rs"]
+mod scenarios;

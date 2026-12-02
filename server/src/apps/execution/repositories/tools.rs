@@ -185,6 +185,15 @@ impl ToolOperations for Operations {
 		.map_err(Into::into)
 	}
 
+	async fn conduct(&self, op: &str, input: Value, key: &str) -> Result<Value> {
+		let home = &self.0.home;
+		home.authority
+			.as_ref()
+			.ok_or(aidash_application::Error::Forbidden)?
+			.conduct(&home.federation, &self.0.run, op, input, key)
+			.await
+			.map_err(operation_error)
+	}
 	async fn configure(&self, operation: &str, input: Value) -> Result<Value> {
 		configurator::execute(&self.0.home.federation, &self.0.run, operation, input)
 			.await
@@ -620,6 +629,9 @@ impl ToolOperations for Operations {
 			scope: self.0.scope.clone(),
 		};
 		let mut specifications = BTreeMap::new();
+		if self.0.run.agent_id == aidash_domain::tool::conductor::ID {
+			return Ok(specifications);
+		}
 		// Journal retrieval, as the Run's tool map receives it (#850 decision 6).
 		let handed =
 			super::context_journal::handed_to_run(&self.0.store, &self.0.scope, &self.0.run)
@@ -640,10 +652,10 @@ impl ToolOperations for Operations {
 		let Some(authority) = &self.0.home.authority else {
 			return Ok(specifications);
 		};
-		if !authority.is_subnode_member(&self.0.run).await? {
+		let Some(coordination) = authority.subnode_coordination(&self.0.run).await? else {
 			return Ok(specifications);
-		}
-		for name in aidash_domain::subnodes::COORDINATION_TOOLS {
+		};
+		for name in coordination {
 			specifications.insert(
 				(*name).to_owned(),
 				providers

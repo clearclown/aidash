@@ -74,3 +74,35 @@ pub async fn judge_update(
 			.await,
 	)
 }
+#[get(
+	"/api/tenants/{tenant}/conductor-model",
+	name = "tenant-conductor-model",
+	auth = "protected"
+)]
+pub async fn conductor_get(
+	#[inject] service: Depends<TenantAdministrations>,
+	#[inject] actor: Actor,
+	#[inject] origin: Option<BrowserOrigin>,
+	Path(tenant): Path<String>,
+) -> ViewResult<Response> {
+	crate::http::json(service.conductor_model(actor, origin, tenant, None).await)
+}
+
+#[put(
+	"/api/tenants/{tenant}/conductor-model",
+	name = "tenant-conductor-model-update",
+	auth = "protected"
+)]
+pub async fn conductor_update(
+	#[inject] service: Depends<TenantAdministrations>,
+	#[inject] actor: Actor,
+	#[inject] origin: Option<BrowserOrigin>,
+	Path(tenant): Path<String>,
+	Json(update): Json<super::super::serializers::execution_settings::ConductorModel>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		service
+			.conductor_model(actor, origin, tenant, Some(update))
+			.await,
+	)
+}

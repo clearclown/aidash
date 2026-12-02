@@ -34,11 +34,30 @@ pub async fn create(
 	key: &str,
 	input: &Create,
 ) -> Result<Subnode> {
-	let creator =
-		aidash_domain::agent_subject(scope.execution_node(), &run.agent_id, &run.agent_version);
-	if scope.subjects().last() != Some(&creator) {
-		return Err(Error::Forbidden);
-	}
+	let creator = if run.agent_id == aidash_domain::tool::conductor::ID
+		&& run.agent_version == aidash_domain::tool::conductor::VERSION
+	{
+		let [requester] = scope.subjects() else {
+			return Err(Error::Forbidden);
+		};
+		if !scope
+			.snapshot()
+			.bundle
+			.subjects
+			.get(requester)
+			.is_some_and(|s| s.kind == aidash_domain::policy::SubjectKind::User)
+		{
+			return Err(Error::Forbidden);
+		}
+		requester.clone()
+	} else {
+		let agent =
+			aidash_domain::agent_subject(scope.execution_node(), &run.agent_id, &run.agent_version);
+		if scope.subjects().last() != Some(&agent) {
+			return Err(Error::Forbidden);
+		}
+		agent
+	};
 	let resource = scope.node_resource(run).await?;
 	let evaluation = Evaluation {
 		subject: creator,
