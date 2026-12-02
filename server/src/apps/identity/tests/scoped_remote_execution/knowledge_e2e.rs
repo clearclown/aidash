@@ -81,6 +81,11 @@ async fn e2e_knowledge_remote_memory_writes_only_the_home_participant_bank(
 	let written = receiver_material::read_result(&p, 1).await;
 	assert_eq!(written[0]["id"], json!(unit), "{written}");
 	assert_eq!(written[0]["bank"], native["bank"], "{written}");
+	// This fixture steps the workers explicitly. Index the newly written unit on
+	// the Home before the receiver asks for its next context and tool recall.
+	aidash_server::semantic::worker::sweep(&p.a.store)
+		.await
+		.unwrap();
 	let recalled = receiver_material::read_result(&p, 2).await;
 	assert_eq!(recalled["result"], "recall", "{recalled}");
 	assert_eq!(recalled["value"]["status"], "ready", "{recalled}");
@@ -102,19 +107,107 @@ async fn e2e_knowledge_remote_memory_writes_only_the_home_participant_bank(
 	assert_eq!(evidence.len(), 1, "{reflected}");
 	assert_eq!(evidence[0]["bank"], native["bank"], "{reflected}");
 
-	let (status, refused) = common::peer_request(
-		&p.aa,
-		(&p.b, "acme"),
-		&node_of(&p.a).parse().unwrap(),
-		"",
-		"/federation/v0.1/scoped/execution/commands",
-		json!({"grant_id":p.grant,"admission_id":p.admission,"operation":"memory_mutate","data":{
-			"run_id":p.admission,"key":"refuse-shared-delete",
-			"changes":[{"operation":"delete","id":native["shared"],"expected_revision":1}]
-		}}),
+	// ADR 0126: the Home writes only what it can verify into the participant bank.
+	let peer_mutate = async |key: &str, changes: Value| {
+		common::peer_request(
+			&p.aa,
+			(&p.b, "acme"),
+			&node_of(&p.a).parse().unwrap(),
+			"",
+			"/federation/v0.1/scoped/execution/commands",
+			json!({"grant_id":p.grant,"admission_id":p.admission,"operation":"memory_mutate","data":{
+				"run_id":p.admission,"key":key,"changes":changes
+			}}),
+		)
+		.await
+	};
+	let (status, refused) = peer_mutate(
+		"refuse-shared-delete",
+		json!([{"operation":"delete","id":native["shared"],"expected_revision":1}]),
 	)
 	.await;
 	assert_eq!(status, 403, "{refused}");
+	let content = |text: &str, verification: &str, evidence: Value| json!({"text":text,"kind":"world","learning":"fact","verification":verification,"entities":[],"evidence":evidence,"links":[]});
+	let asserted = Uuid::new_v4();
+	let (status, body) = peer_mutate(
+		"refuse-asserted-truth",
+		json!([{"operation":"add","id":asserted,"content":content("Asserted by the receiver","supported",json!([]))}]),
+	)
+	.await;
+	assert_eq!(status, 403, "{body}");
+	let journal = Uuid::new_v4();
+	let (status, body) = peer_mutate(
+		"refuse-remote-journal",
+		json!([{"operation":"add","id":journal,"content":content(
+			"Cites the remote Journal","unverified",
+			json!([{"kind":"journal_range","run_id":p.admission,"from_seq":0,"through_seq":1}]),
+		)}]),
+	)
+	.await;
+	assert_eq!(status, 400, "{body}");
+	assert!(
+		body.to_string()
+			.contains("does not hold the Journal of a Run that executes on another Node"),
+		"{body}"
+	);
+	let (status, body) = peer_mutate(
+		"refuse-unknown-unit",
+		json!([{"operation":"delete","id":Uuid::new_v4(),"expected_revision":1}]),
+	)
+	.await;
+	assert_eq!(status, 403, "{body}");
+	// ADR 0057: a resumed Run repeats its call under the same key and gets the same write.
+	let replayed = Uuid::new_v4();
+	let replay = json!([{"operation":"add","id":replayed,"content":content("Replayed receiver fact","unverified",json!([]))}]);
+	let (status, first) = peer_mutate("replayed-write", replay.clone()).await;
+	assert_eq!(status, 200, "{first}");
+	let (status, again) = peer_mutate("replayed-write", replay).await;
+	assert_eq!(status, 200, "{again}");
+	assert_eq!(again, first);
+	let (status, corrected) = peer_mutate(
+		"correct-own-write",
+		json!([{"operation":"correct","id":replayed,"expected_revision":1,"content":content("Corrected receiver fact","unverified",json!([]))}]),
+	)
+	.await;
+	assert_eq!(status, 200, "{corrected}");
+	let rows: Vec<(Uuid, i64, bool)> = sqlx::query_as(
+		"SELECT id, revision, deleted FROM memory_units WHERE id = ANY($1) ORDER BY revision",
+	)
+	.bind(vec![asserted, journal, replayed])
+	.fetch_all(p.a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(rows, [(replayed, 2, false)]);
+
+	// The reflection's model call is charged to the participant bank and visible to its owner.
+	let thread =
+		p.a.store
+			.task(&TEST_FIXTURE, p.task)
+			.await
+			.unwrap()
+			.thread_id;
+	let operate = async |action: Value| {
+		common::post(
+			&p.aa, &p.token, &format!("/api/threads/{thread}/memory/operate"),
+			json!({"operation_id":Uuid::new_v4(),"provider":native["provider"],"bank":native["bank"],"action":action}),
+		).await
+	};
+	let (status, usage) = operate(json!({"action":"usage","after":null})).await;
+	assert_eq!(status, 200, "{usage}");
+	assert_eq!(usage["result"], "usage", "{usage}");
+	let charged = usage["value"]["items"].as_array().unwrap();
+	assert!(!charged.is_empty(), "{usage}");
+	assert!(
+		charged
+			.iter()
+			.all(|item| item["calls"].as_i64().unwrap() >= 1),
+		"{usage}"
+	);
+	assert_eq!(usage["value"]["next"], Value::Null);
+	let (status, tail) =
+		operate(json!({"action":"usage","after":charged.last().unwrap()["id"]})).await;
+	assert_eq!(status, 200, "{tail}");
+	assert_eq!(tail["value"], json!({"items":[], "next":null}));
 
 	let on_home: bool = sqlx::query_scalar("SELECT NOT deleted FROM memory_units WHERE id = $1")
 		.bind(unit)
@@ -154,7 +247,7 @@ async fn e2e_knowledge_remote_memory_writes_only_the_home_participant_bank(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn e2e_knowledge_remote_message_delivers_file_bytes_to_its_home_thread(
+async fn e2e_knowledge_remote_run_cannot_copy_a_home_attachment_to_receiver_scratch(
 	#[future(awt)]
 	#[with(false, false, false, false, (false, false, 32), false, false, false, true, true, true)]
 	scoped_pair: Pair,
@@ -167,7 +260,7 @@ async fn e2e_knowledge_remote_message_delivers_file_bytes_to_its_home_thread(
 			.unwrap()
 			.thread_id;
 	let mut tools = aidash_domain::federation::tool_lists::DEFAULT_TOOLS.to_vec();
-	tools.extend(["attachment_copy", "thread_message:files"]);
+	tools.push("attachment_copy");
 	receiver_material::set_lists(&p.a, &p.b, &tools, 1).await;
 	receiver_material::set_lists(&p.b, &p.a, &tools, 1).await;
 	let home_reader = common::issued_credential(&p.a.store, "acme", "alice").await;
@@ -178,23 +271,21 @@ async fn e2e_knowledge_remote_message_delivers_file_bytes_to_its_home_thread(
 	assert_eq!(status, 200, "{mapping}");
 
 	let bytes = b"Data from the report";
-	let auth = format!("Bearer {}", p.token);
-	let original = common::http_response(
+	let (status, original) = common::tus_attach(
 		&p.aa,
-		"POST",
-		&format!("/api/threads/{thread}/attachments?filename=input.txt&media_type=text%2Fplain&idempotency_key={}", Uuid::new_v4()),
-		&[("authorization", &auth), ("content-type", "application/octet-stream")],
+		&p.token,
+		&thread.to_string(),
+		"input.txt",
+		"text/plain",
 		bytes,
-	).await;
-	assert_eq!(original.status_code(), 200);
-	let original = original.json_value().unwrap();
+	)
+	.await;
+	assert_eq!(status, 200, "{original}");
 	let (status, posted) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/channel-messages"), json!({
 		"content":"Please attach the report","idempotency_key":Uuid::new_v4(),"attachment_ids":[original["id"]]
 	})).await;
 	assert_eq!(status, 200, "{posted}");
 
-	// The Run uses the same tools as an Agent that reads and sends a report.
-	let content = "Report returned to the Home";
 	p.model
 		.material_calls
 		.lock()
@@ -207,61 +298,15 @@ async fn e2e_knowledge_remote_message_delivers_file_bytes_to_its_home_thread(
 			.contains(original["id"].as_str().unwrap()),
 		"{observed}"
 	);
-	let (status, area) = common::get(
-		&p.ba,
-		&p.receiver_token,
-		&format!("/api/executions/{}/working-area", p.admission),
-	)
-	.await;
-	assert_eq!(status, 200, "{area}");
-	p.model.material_calls.lock().await.extend([
-		("attachment_copy".into(), json!({"id":original["id"],"path":"report.txt","expected_revision":area["revision"],"idempotency_key":Uuid::new_v4()})),
-		("thread_message".into(), json!({"content":content,"files":["report.txt"]})),
-	]);
+	let fetched = p.peers.attachment_fetches.load(Ordering::Acquire);
+	p.model.material_calls.lock().await.push_back((
+		"attachment_copy".into(),
+		json!({"id":original["id"],"path":"report.txt","idempotency_key":Uuid::new_v4()}),
+	));
 	let copied = receiver_material::read_result(&p, 2).await;
-	assert_eq!(copied["file"]["path"], "report.txt", "{copied}");
-	let sent = receiver_material::read_result(&p, 3).await;
-	assert_eq!(sent["sent"], true, "{sent}");
-
-	let (status, history) = common::get(
-		&p.aa,
-		&p.token,
-		&format!("/api/threads/{thread}/message-history"),
-	)
-	.await;
-	assert_eq!(status, 200, "{history}");
-	let messages: Vec<_> = history["messages"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.filter(|item| item["message"]["content"] == content)
-		.collect();
-	assert_eq!(messages.len(), 1, "{history}");
-	let files = messages[0]["attachments"].as_array().unwrap();
-	assert_eq!(files.len(), 1, "{history}");
-	assert_eq!(files[0]["filename"], "report.txt");
-	assert_ne!(files[0]["id"], original["id"]);
-	let download = common::http_response(
-		&p.aa,
-		"GET",
-		&format!(
-			"/api/threads/{thread}/attachments/{}",
-			files[0]["id"].as_str().unwrap()
-		),
-		&[("authorization", &auth)],
-		b"",
-	)
-	.await;
-	assert_eq!(download.status_code(), 200);
-	assert_eq!(download.body().as_ref(), bytes);
-
-	let receiver: i64 =
-		sqlx::query_scalar("SELECT count(*) FROM channel_attachments WHERE id = $1")
-			.bind(serde_json::from_value::<Uuid>(files[0]["id"].clone()).unwrap())
-			.fetch_one(p.b.store.pool.fixture_driver())
-			.await
-			.unwrap();
-	assert_eq!(receiver, 0);
+	assert_eq!(copied["status"], "refused", "{copied}");
+	assert_eq!(copied["error"]["code"], "copy_would_disclose", "{copied}");
+	assert_eq!(p.peers.attachment_fetches.load(Ordering::Acquire), fetched);
 	p.close().await;
 }
 
@@ -298,6 +343,13 @@ async fn e2e_knowledge_memory_history_keeps_audit_revisions_and_withholds_delete
 	let (status, initial) = operate(history(1, None::<i64>)).await;
 	assert_eq!(status, 200, "{initial}");
 	assert_eq!(initial["value"][0]["revision"], 1, "{initial}");
+	// History is read through the bank that holds the unit, and only for units that exist.
+	for foreign in [native["shared"].clone(), json!(Uuid::new_v4())] {
+		let (status, body) =
+			operate(json!({"action":"history","id":foreign,"expected_revision":1,"before":null}))
+				.await;
+		assert_eq!(status, 403, "{body}");
+	}
 	let mut content = initial["value"][0]["content"].clone();
 	assert!(
 		content["text"]
@@ -377,5 +429,118 @@ async fn e2e_knowledge_memory_history_keeps_audit_revisions_and_withholds_delete
 			.any(|job| job["unit_id"] == unit && job["revision"] == 3),
 		"{inspected}"
 	);
+
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn e2e_knowledge_task_participant_changes_require_the_observed_assignment(
+	#[future(awt)]
+	#[with(true, false, false, true, (false, false, 32), false, false, false, false, false, true)]
+	scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let native = p.native.as_ref().unwrap();
+	let thread =
+		p.a.store
+			.task(&TEST_FIXTURE, p.task)
+			.await
+			.unwrap()
+			.thread_id;
+	// A Task uses a logical participant only through an observed, open Task revision.
+	let selected = &native["selection"];
+	let (status, page) = common::get(
+		&p.aa,
+		&p.token,
+		&format!("/api/threads/{thread}/memory/participants"),
+	)
+	.await;
+	assert_eq!(status, 200, "{page}");
+	assert!(
+		page["items"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|item| item["id"] == selected["participant"]
+				&& item["revision"] == selected["expected_revision"]),
+		"{page}"
+	);
+	let (status, open) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/threads/{thread}/tasks"),
+		json!({"title":"Assigned research","description":"Use the participant memory"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{open}");
+	let path = format!(
+		"/api/threads/{thread}/tasks/{}/memory-participant",
+		open["id"].as_str().unwrap()
+	);
+	let current = json!({"participant_id":selected["participant"],"participant_revision":selected["expected_revision"]});
+	let assign = async |task_revision: &Value, expected: &Value, target: &Value| {
+		common::post(
+			&p.aa,
+			&p.token,
+			&path,
+			json!({"task_revision":task_revision,"expected":expected,"target":target}),
+		)
+		.await
+	};
+	let (status, unassigned) = common::get(&p.aa, &p.token, &path).await;
+	assert_eq!(status, 200, "{unassigned}");
+	assert_eq!(
+		unassigned,
+		json!({"task_revision":open["revision"],"participant":null})
+	);
+	let revision = &open["revision"];
+	let (status, body) = assign(
+		&json!(revision.as_i64().unwrap() + 1),
+		&Value::Null,
+		&current,
+	)
+	.await;
+	assert_eq!(status, 409, "{body}");
+	assert!(
+		body.to_string()
+			.contains("requires the observed open Task revision"),
+		"{body}"
+	);
+	let foreign = json!({"participant_id":Uuid::new_v4(),"participant_revision":1});
+	let (status, body) = assign(revision, &Value::Null, &foreign).await;
+	assert_eq!(status, 403, "{body}");
+	for _ in 0..2 {
+		// Repeating the observed change returns the same assignment.
+		let (status, assigned) = assign(revision, &Value::Null, &current).await;
+		assert_eq!(status, 200, "{assigned}");
+		assert_eq!(assigned, current);
+	}
+	let (status, shown) = common::get(&p.aa, &p.token, &path).await;
+	assert_eq!(status, 200, "{shown}");
+	assert_eq!(shown["participant"], current);
+	let mut newer = current.clone();
+	newer["participant_revision"] = json!(selected["expected_revision"].as_i64().unwrap() + 1);
+	let (status, body) = assign(revision, &current, &newer).await;
+	assert_eq!(status, 409, "{body}");
+	assert!(
+		body.to_string()
+			.contains("logical participant revision changed"),
+		"{body}"
+	);
+	let (status, body) = assign(revision, &Value::Null, &Value::Null).await;
+	assert_eq!(status, 409, "{body}");
+	assert!(
+		body.to_string()
+			.contains("observed participant assignment changed"),
+		"{body}"
+	);
+	let (status, cleared) = assign(revision, &current, &Value::Null).await;
+	assert_eq!(status, 200, "{cleared}");
+	assert_eq!(cleared, Value::Null);
+	let (status, shown) = common::get(&p.aa, &p.token, &path).await;
+	assert_eq!(status, 200, "{shown}");
+	assert_eq!(shown["participant"], Value::Null);
 	p.close().await;
 }

@@ -230,7 +230,7 @@ async fn manage(root: &std::path::Path, args: &[&str]) -> std::process::Output {
 
 #[rstest]
 #[tokio::test]
-async fn e2e_knowledge_migration_seed_check_detects_and_repairs_drift(
+async fn e2e_knowledge_migration_seed_default_check_leaves_missing_rollback_for_explicit_repair(
 	#[from(reinhardt::test::fixtures::temp_dir)] directory: tempfile::TempDir,
 ) {
 	let root = directory.path();
@@ -257,23 +257,23 @@ async fn e2e_knowledge_migration_seed_check_detects_and_repairs_drift(
 	);
 	assert!(manage(root, &check).await.status.success());
 
-	let asset = "knowledge/sql/forward/0061_keyless_openai_compatible.sql";
+	let asset = "knowledge/sql/backward/0061_keyless_openai_compatible.sql";
 	let path = root.join(asset);
-	let original = std::fs::read(&path).unwrap();
-	let drift = b"-- hand-edited fixture";
-	std::fs::write(&path, drift).unwrap();
-	let rejected = manage(root, &check).await;
+	let committed = std::fs::read(
+		PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+			.join("migrations")
+			.join(asset),
+	)
+	.unwrap();
+	std::fs::remove_file(&path).unwrap();
+	let rejected = manage(root, &["migrationseeds", "--migration-dir", root_arg]).await;
 	assert!(!rejected.status.success());
-	let diagnostic = String::from_utf8_lossy(&rejected.stderr);
-	assert!(diagnostic.contains(asset), "{diagnostic}");
 	assert!(
-		diagnostic.contains("differs from its Reinhardt Query builder"),
-		"{diagnostic}"
+		!path.exists(),
+		"the default check must leave missing assets missing"
 	);
-	assert_eq!(std::fs::read(&path).unwrap(), drift);
-
 	assert!(manage(root, &write).await.status.success());
-	assert_eq!(std::fs::read(path).unwrap(), original);
+	assert_eq!(std::fs::read(path).unwrap(), committed);
 	assert!(manage(root, &check).await.status.success());
 }
 
@@ -291,7 +291,7 @@ async fn e2e_knowledge_evaluation_queries_read_run_counters_inside_tenant_scope(
 	let task = f.store.task(&TEST_FIXTURE, task).await.unwrap();
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
-	let run = common::local_run(&f.store, &TEST_FIXTURE, &task, &agent).await;
+	let run = common::admitted_run(&f, "acme", &task, &agent).await;
 	common::tenant_root(&f, "other").await;
 	std::fs::write(directory.path().join("base.toml"), "invalid settings!").unwrap();
 
@@ -348,9 +348,41 @@ async fn e2e_knowledge_evaluation_queries_read_run_counters_inside_tenant_scope(
 	common::cleanup(f, &url, &schema).await;
 }
 
+/// Each invalid `[deployment]` value stops startup with its reason and without
+/// echoing the administrator token.
 #[rstest]
+#[case::nats_scheme(
+	"nats_url",
+	r#""https://127.0.0.1:9""#,
+	"deployment.nats_url must identify a NATS server"
+)]
+#[case::nats_unparsable("nats_url", r#""not a url""#, "deployment.nats_url must be a NATS URL")]
+#[case::key_both(
+	"key",
+	r#"{ file = "key.pem", kms = "projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1" }"#,
+	"deployment.key names both file and kms; name one"
+)]
+#[case::key_blank(
+	"key",
+	r#"{ file = " " }"#,
+	"deployment.key.file and deployment.key.kms must not be blank"
+)]
+#[case::key_empty("key", "{}", "deployment.key must name a file or a kms key version")]
+#[case::scratch_all_hosts_mixed(
+	"scratch_tenant_hosts",
+	r#"{ acme = ["*", "example.com"] }"#,
+	"scratch all-hosts Tenant policy must contain only *"
+)]
+#[case::scratch_ceiling(
+	"scratch_cpu_millis",
+	"1000",
+	"scratch ceilings must accommodate resource defaults and daily ceilings must be positive"
+)]
 #[tokio::test]
-async fn e2e_knowledge_management_startup_rejects_an_invalid_nats_endpoint(
+async fn e2e_knowledge_management_startup_rejects_invalid_deployment_settings(
+	#[case] key: &str,
+	#[case] value: &str,
+	#[case] reason: &str,
 	#[from(reinhardt::test::fixtures::temp_dir)] directory: tempfile::TempDir,
 ) {
 	let root = directory.path();
@@ -366,10 +398,8 @@ async fn e2e_knowledge_management_startup_rejects_an_invalid_nats_endpoint(
 		.unwrap();
 	let token = "deployment-validation-test-token";
 	deployment.insert("api_token".into(), toml::Value::String(token.into()));
-	deployment.insert(
-		"nats_url".into(),
-		toml::Value::String("https://127.0.0.1:9".into()),
-	);
+	let value: toml::Table = toml::from_str(&format!("value = {value}")).unwrap();
+	deployment.insert(key.into(), value["value"].clone());
 	std::fs::write(root.join("base.toml"), toml::to_string(&settings).unwrap()).unwrap();
 
 	let output = manage(
@@ -384,10 +414,113 @@ async fn e2e_knowledge_management_startup_rejects_an_invalid_nats_endpoint(
 	.await;
 	assert!(!output.status.success());
 	let diagnostic = String::from_utf8_lossy(&output.stderr);
-	assert!(
-		diagnostic.contains("deployment.nats_url must identify a NATS server"),
-		"{diagnostic}"
-	);
+	assert!(diagnostic.contains(reason), "{diagnostic}");
 	assert!(!diagnostic.contains(token), "{diagnostic}");
 	assert!(output.stdout.is_empty());
+}
+
+/// The acceptance, remote-memory and calibration documents are the queries the
+/// deployment acceptance harness runs through `psql`. Each stays valid against
+/// the migrated schema and selects the rows its fixture names.
+#[rstest]
+#[tokio::test]
+async fn e2e_knowledge_acceptance_diagnostics_select_their_fixture_rows_from_the_migrated_schema(
+	#[future(awt)]
+	#[from(common::native_application)]
+	application: common::ApplicationFixture,
+	#[from(reinhardt::test::fixtures::temp_dir)] directory: tempfile::TempDir,
+) {
+	let (f, url, schema) = application.runtime.parts();
+	let app = application.application;
+	let (_, _, task) = common::bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let task = f.store.task(&TEST_FIXTURE, task).await.unwrap();
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	let run = common::admitted_run(&f, "acme", &task, &agent).await;
+	std::fs::write(directory.path().join("base.toml"), "invalid settings!").unwrap();
+
+	let mut documents = serde_json::Map::new();
+	for profile in ["acceptance", "remote-memory", "calibration"] {
+		let exported = manage(directory.path(), &["diagnostics", profile]).await;
+		assert!(
+			exported.status.success(),
+			"{profile}: {}",
+			String::from_utf8_lossy(&exported.stderr)
+		);
+		documents.insert(
+			profile.into(),
+			serde_json::from_slice(&exported.stdout).unwrap(),
+		);
+	}
+	// The harness binds these psql variables; a fixture binds the same names.
+	let bind = |query: &str| {
+		query
+			.replace(":'transaction'", &format!("'{}'", uuid::Uuid::nil()))
+			.replace(":'thread'", &format!("'{}'", task.thread_id))
+			.replace(":'task'", &format!("'{}'", task.id))
+			.replace(":'run'", &format!("'{}'", run.id))
+	};
+	let pool = f.store.pool.fixture_driver();
+	let rows = async |profile: &str, name: &str| -> Vec<Value> {
+		let query = bind(documents[profile][name].as_str().unwrap());
+		sqlx::query_scalar::<_, Value>(&query)
+			.fetch_all(pool)
+			.await
+			.unwrap_or_else(|error| panic!("{profile} {name}: {error}"))
+	};
+	let count = async |profile: &str, name: &str| -> i64 {
+		sqlx::query_scalar(documents[profile][name].as_str().unwrap())
+			.fetch_one(pool)
+			.await
+			.unwrap_or_else(|error| panic!("{profile} {name}: {error}"))
+	};
+
+	let threads = rows("acceptance", "tx_thread").await;
+	assert_eq!(threads.len(), 1, "{threads:?}");
+	assert_eq!(threads[0]["id"], json!(task.thread_id));
+	for name in ["tx_peer", "tx_coordinator", "tx_participant"] {
+		let found = rows("acceptance", name).await;
+		assert!(found.is_empty(), "{name}: {found:?}");
+	}
+	for name in ["remote_admissions", "remote_bindings"] {
+		assert_eq!(count("acceptance", name).await, 0, "{name}");
+	}
+
+	let runs = rows("remote-memory", "runs").await;
+	assert_eq!(runs.len(), 1, "{runs:?}");
+	assert_eq!(runs[0]["id"], json!(run.id));
+	assert_eq!(runs[0]["task_id"], json!(task.id));
+	assert_eq!(runs[0]["thread_id"], json!(task.thread_id));
+	for name in [
+		"origins",
+		"receipts",
+		"operations",
+		"attempts",
+		"usage",
+		"dispatches",
+		"requests",
+	] {
+		let found = rows("remote-memory", name).await;
+		assert!(found.is_empty(), "a local Run has no {name}: {found:?}");
+	}
+	sqlx::query("INSERT INTO estimate_calibration_samples (id, upstream_model, projection_version, byte_basis, prompt_tokens, completed_at) VALUES ($1, 'knowledge-fixture', 1, 100, 20, now()), ($2, 'knowledge-fixture', 1, 100, 40, now())")
+		.bind(uuid::Uuid::new_v4()).bind(uuid::Uuid::new_v4())
+		.execute(pool).await.unwrap();
+	let pools = rows("calibration", "calibration_pools").await;
+	assert_eq!(pools.len(), 1, "{pools:?}");
+	let mut aggregate = pools.into_iter().next().unwrap();
+	assert!(
+		aggregate
+			.as_object_mut()
+			.unwrap()
+			.remove("latest")
+			.unwrap()
+			.is_string()
+	);
+	assert_eq!(
+		aggregate,
+		json!({"upstream_model":"knowledge-fixture", "projection_version":1,
+		"samples":2, "ratio_ppm":400000, "calibrated":false})
+	);
+	common::cleanup(f, &url, &schema).await;
 }
