@@ -859,18 +859,20 @@ pub(crate) async fn start_with(
 	};
 	// The procedure is retained in full in the request even when it exceeds the Goal limit.
 	let procedure = definition.procedure.trim();
-	let goal = definition
-		.goal
-		.as_deref()
-		.unwrap_or(if procedure.is_empty() {
-			&definition.mission
-		} else {
-			procedure
-		});
-	let goal = if goal.chars().count() > 4000 {
-		"Complete the Duty's mission and follow every step of its procedure."
+	let goal = if procedure.is_empty() {
+		definition.goal.as_deref().unwrap_or(&definition.mission)
 	} else {
-		goal
+		procedure
+	};
+	let limit = aidash_domain::goal::MAX_GOAL_CHARACTERS;
+	let goal: String = if goal.chars().count() > limit {
+		let suffix = "… (follow the complete procedure in the request)";
+		goal.chars()
+			.take(limit - suffix.chars().count())
+			.collect::<String>()
+			+ suffix
+	} else {
+		goal.to_owned()
 	};
 	let task_request = format!("{}\n\nProcedure: {}", description, definition.procedure);
 	access.require_thread(thread, "task.create").await?;
@@ -884,7 +886,7 @@ pub(crate) async fn start_with(
 				task_model: Some(model),
 				title,
 				description: task_request,
-				goal: Some(goal.into()),
+				goal: Some(goal.clone()),
 				requirements: json!({}),
 				dependencies: vec![],
 				parent_id: None,
@@ -910,9 +912,16 @@ pub(crate) async fn start_with(
 	let mut run =
 		crate::apps::execution::capabilities::services::endpoints::run_of_task(access, task.id)
 			.await?;
-	let handoff =
-		conductor::handoff_document(access, f, &run, &task, &document, goal, &thread.to_string())
-			.await?;
+	let handoff = conductor::handoff_document(
+		access,
+		f,
+		&run,
+		&task,
+		&document,
+		&goal,
+		&thread.to_string(),
+	)
+	.await?;
 	if scheduled && let Some(mode) = definition.approval_mode {
 		conductor::set_participant_mode(access, thread, mode).await?;
 	}

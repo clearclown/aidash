@@ -38,6 +38,7 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 			"title": "CI watcher",
 			"mission": "Report what CI says.",
 			"procedure":"Read the latest CI result.",
+			"goal":"Legacy instruction.",
 			"agent": {"id": "research", "version": "1.1.0"},
 			"trigger": {"kind": "interval", "every_seconds": 3600},
 		}),
@@ -181,5 +182,46 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 			.all(|c| c["conducted"] == true && c["column"] == "doing")
 	);
 	assert!(leased.contains(&child_run.id), "{leased:?}");
+
+	// Every open Card remains visible alongside the five most recently closed Cards.
+	let mut closed = Vec::new();
+	for _ in 0..6 {
+		let (status, started) = request(
+			&c.app,
+			&c.token,
+			"POST",
+			&format!("/api/duties/{id}/run-now"),
+			json!({}),
+		)
+		.await;
+		assert_eq!(status, 200, "{started}");
+		let task: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
+		sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
+			.bind(task)
+			.execute(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		closed.push(started["thread_id"].clone());
+	}
+	let (status, board) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/nodes/{}/kanban", node.node),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{board}");
+	let stack = board["duty_stacks"][id.to_string()].as_array().unwrap();
+	assert_eq!(stack.len(), 7, "{stack:?}");
+	let visible_closed: Vec<_> = stack
+		.iter()
+		.filter(|card| card["column"] == "ended")
+		.map(|card| card["thread_id"].clone())
+		.collect();
+	assert_eq!(
+		visible_closed,
+		closed.into_iter().rev().take(5).collect::<Vec<_>>()
+	);
 	c.close().await;
 }

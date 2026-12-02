@@ -40,7 +40,8 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 		let mut before = column.cursor(cursors);
 		'scan: loop {
 			let mut q = candidates(access, &node);
-			q.and_where(card_duty().is_null())
+			q.and_where(Expr::col("archived_at").is_null())
+				.and_where(card_duty().is_null())
 				.and_where(column_candidates(column))
 				.order_by(Alias::new("card_number"), Order::Desc)
 				.limit(CARD_WINDOW as u64 + 1);
@@ -71,29 +72,75 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 			}
 		}
 	}
-	let mut q = candidates(access, &node);
-	q.and_where(card_duty().is_not_null())
-		.order_by(Alias::new("closed_at"), Order::Desc)
+	let mut open = candidates(access, &node);
+	open.and_where(card_duty().is_not_null())
+		.and_where(Expr::col("closed_at").is_null())
 		.order_by(Alias::new("card_number"), Order::Desc);
-	let rows: Vec<Candidate> = native::query_as(&q.to_string(PostgresQueryBuilder))
+	let rows: Vec<Candidate> = native::query_as(&open.to_string(PostgresQueryBuilder))
 		.fetch_all(&mut **access.tx)
 		.await?;
-	let mut ended = BTreeMap::<Uuid, usize>::new();
 	for row in rows {
-		let Some(duty) = row.duty_id else { continue };
-		if row.closed_at.is_some() && ended.get(&duty) == Some(&5) {
-			continue;
+		push_duty_card(access, &mut board, row).await?;
+	}
+
+	let mut ended = BTreeMap::<Uuid, usize>::new();
+	let mut cursor = None;
+	loop {
+		let mut closed = candidates(access, &node);
+		closed
+			.and_where(card_duty().is_not_null())
+			.and_where(Expr::col("closed_at").is_not_null())
+			.order_by(Alias::new("closed_at"), Order::Desc)
+			.order_by(Alias::new("card_number"), Order::Desc)
+			.limit(CARD_WINDOW as u64);
+		if let Some((at, number)) = cursor {
+			closed.and_where(
+				Expr::col("closed_at")
+					.lt(Expr::value(at))
+					.or(Expr::col("closed_at")
+						.eq(Expr::value(at))
+						.and(Expr::col("card_number").lt(Expr::value(number)))),
+			);
 		}
-		if access.allowed(row.id, "thread.read").await?
-			&& let Some(card) = card(access, row, DateTime::<Utc>::MIN_UTC).await?
-		{
-			if card.column == Column::Ended {
+		let full: Vec<_> = ended
+			.iter()
+			.filter(|(_, n)| **n >= 5)
+			.map(|(id, _)| Expr::value(*id))
+			.collect();
+		if !full.is_empty() {
+			closed.and_where(card_duty().is_not_in(full));
+		}
+		let rows: Vec<Candidate> = native::query_as(&closed.to_string(PostgresQueryBuilder))
+			.fetch_all(&mut **access.tx)
+			.await?;
+		let more = rows.len() == CARD_WINDOW;
+		for row in rows {
+			cursor = row.closed_at.map(|at| (at, row.card_number));
+			let Some(duty) = row.duty_id else { continue };
+			if ended.get(&duty).copied().unwrap_or_default() < 5
+				&& push_duty_card(access, &mut board, row).await?
+			{
 				*ended.entry(duty).or_default() += 1;
 			}
-			board.duty_stacks.entry(duty).or_default().push(card);
+		}
+		if !more {
+			break;
 		}
 	}
 	Ok(board)
+}
+
+async fn push_duty_card(access: &mut Access, board: &mut Board, row: Candidate) -> Result<bool> {
+	let Some(duty) = row.duty_id else {
+		return Ok(false);
+	};
+	if access.allowed(row.id, "thread.read").await?
+		&& let Some(card) = card(access, row, DateTime::<Utc>::MIN_UTC).await?
+	{
+		board.duty_stacks.entry(duty).or_default().push(card);
+		return Ok(true);
+	}
+	Ok(false)
 }
 
 fn card_duty() -> reinhardt::query::SimpleExpr {
@@ -131,7 +178,6 @@ fn candidates(access: &Access, node: &NodeName) -> reinhardt::query::SelectState
 	.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
 	.and_where(Expr::col("node").eq(node.as_str()))
 	.and_where(Expr::col("deleted_at").is_null())
-	.and_where(Expr::col("archived_at").is_null())
 	.and_where(
 		Expr::col("conducted")
 			.eq(false)

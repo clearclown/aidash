@@ -289,9 +289,8 @@ pub struct Timing {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Duty {
 	pub id: Uuid,
-	/// The Duty's own Thread, opened when it is registered: its Tasks
-	/// belong there, report there, and its Requester talks to it there
-	/// (#1008, ADR 0140).
+	/// Registration Thread holding the Duty's access boundary and history.
+	/// Each invocation opens a separate conducted Thread (ADR 0176).
 	pub thread_id: Uuid,
 	/// The Thread it was registered from: its Agents list and change the
 	/// Duty there too. None for a Duty from before #1008, whose own Thread
