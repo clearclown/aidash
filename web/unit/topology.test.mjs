@@ -72,7 +72,7 @@ test("only identical parallel components above eighty members collapse", () => {
   const stacked = draw(81);
   assert.equal(stacked.positions.size, 1);
   assert.equal(stacked.regions[1].shape.copies, 81);
-  members[80].role = "Review";
+  members[80].role = "Writer";
   assert.equal(draw(81).positions.size, 2);
 });
 test("board notes make a non-carrier reachable from an entering writer", () => {

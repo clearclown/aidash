@@ -66,15 +66,16 @@ function FactList({ rows }: { rows: readonly (readonly [string, string])[] }) {
 }
 
 function ProposedTopology({ args }: { args: string }) {
+  let doc;
   try {
     const value = JSON.parse(args).document;
-    const doc = drawableDocument(
+    doc = drawableDocument(
       typeof value === "string" ? value : JSON.stringify(value),
     );
-    return doc ? <TopologyPicture doc={doc} /> : null;
   } catch {
     return null;
   }
+  return doc ? <TopologyPicture doc={doc} /> : null;
 }
 
 /** What an approver needs to decide one call of a Tenant's tool without the Run. */

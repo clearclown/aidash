@@ -4,6 +4,7 @@ import {
   memberKind,
   type Topology,
   type Member,
+  type Link,
   type Pair,
   type Wake,
 } from "./document";
@@ -135,7 +136,7 @@ function Names({
   );
 }
 export function StructureFields({
-  doc: source,
+  doc,
   change,
 }: {
   doc: Topology;
@@ -144,7 +145,6 @@ export function StructureFields({
   const { t } = useI18n();
   const [unit, choose] = useState(""),
     [newId, setId] = useState("");
-  const doc = structuredClone(source);
   const p = doc.participants.find((el) => "p/" + el.id === unit),
     l = doc.threads.find((el) => "t/" + el.id === unit);
   const ids = doc.participants.map((el) => el.id);
@@ -152,24 +152,44 @@ export function StructureFields({
     !!newId.trim() &&
     !ids.includes(newId.trim()) &&
     !doc.threads.some((el) => el.id === newId.trim());
-  const save = () => change({ ...doc });
+  const saveMember = (member: Member) =>
+    change({
+      ...doc,
+      participants: doc.participants.map((el) => (el === p ? member : el)),
+    });
+  const saveThread = (thread: Link) =>
+    change({
+      ...doc,
+      threads: doc.threads.map((el) => (el === l ? thread : el)),
+    });
   const select = (group: "p" | "t") => {
     const id = newId.trim();
     if (!available) return;
     if (group === "p")
-      doc.participants.push({ id, agent: "", role: "", tools: [], why: "" });
+      change({
+        ...doc,
+        participants: [
+          ...doc.participants,
+          { id, agent: "", role: "", tools: [], why: "" },
+        ],
+      });
     else
-      doc.threads.push({
-        id,
-        participants: [],
-        writers: [],
-        ask: [],
-        pass: [],
-        why: "",
+      change({
+        ...doc,
+        threads: [
+          ...doc.threads,
+          {
+            id,
+            participants: [],
+            writers: [],
+            ask: [],
+            pass: [],
+            why: "",
+          },
+        ],
       });
     setId("");
     choose(group + "/" + id);
-    save();
   };
   const replace = (kind: string) => {
     if (!p) return;
@@ -178,7 +198,7 @@ export function StructureFields({
       kind === "draft"
         ? { draft: { policy: "", instructions: "" } }
         : { [kind]: "" };
-    doc.participants[doc.participants.indexOf(p)] = {
+    saveMember({
       id,
       role,
       why,
@@ -186,8 +206,7 @@ export function StructureFields({
       tools,
       secrets,
       ...reference,
-    } as Member;
-    save();
+    } as Member);
   };
   return (
     <details className="rounded border p-2">
@@ -236,10 +255,9 @@ export function StructureFields({
                     key={k}
                     label={t(k)}
                     value={p.draft[k]}
-                    save={(v) => {
-                      p.draft[k] = v;
-                      save();
-                    }}
+                    save={(v) =>
+                      saveMember({ ...p, draft: { ...p.draft, [k]: v } })
+                    }
                   />
                 ))}
               </>
@@ -249,38 +267,23 @@ export function StructureFields({
                 value={
                   "agent" in p ? p.agent : "person" in p ? p.person : p.node
                 }
-                save={(v) => {
-                  if ("agent" in p) p.agent = v;
-                  else if ("person" in p) p.person = v;
-                  else p.node = v;
-                  save();
-                }}
+                save={(v) => saveMember({ ...p, [memberKind(p)]: v })}
               />
             )}
             <TextField
               label={t("topRole")}
               value={p.role}
-              save={(v) => {
-                p.role = v;
-                save();
-              }}
+              save={(v) => saveMember({ ...p, role: v })}
             />
             <TextField
               label={t("model")}
               value={p.model ?? ""}
-              save={(v) => {
-                if (v) p.model = v;
-                else delete p.model;
-                save();
-              }}
+              save={(v) => saveMember({ ...p, model: v || undefined })}
             />
             <TextField
               label={t("tools")}
               value={p.tools?.join(", ") ?? ""}
-              save={(v) => {
-                p.tools = split(v);
-                save();
-              }}
+              save={(v) => saveMember({ ...p, tools: split(v) })}
             />
           </>
         )}
@@ -290,19 +293,13 @@ export function StructureFields({
               label={t("topMembers")}
               values={l.participants}
               ids={ids}
-              change={(v) => {
-                l.participants = v;
-                save();
-              }}
+              change={(v) => saveThread({ ...l, participants: v })}
             />
             <Names
               label={t("topWriters")}
               values={l.writers}
               ids={l.participants}
-              change={(v) => {
-                l.writers = v;
-                save();
-              }}
+              change={(v) => saveThread({ ...l, writers: v })}
             />
             {(["ask", "pass"] as const).map((kind) => (
               <Traffic
@@ -310,10 +307,7 @@ export function StructureFields({
                 kind={kind}
                 pairs={l[kind]}
                 ids={l.participants}
-                change={(v) => {
-                  l[kind] = v;
-                  save();
-                }}
+                change={(v) => saveThread({ ...l, [kind]: v })}
               />
             ))}
             <label>
@@ -325,13 +319,14 @@ export function StructureFields({
                 }
                 onChange={(e) => {
                   const v = e.target.value;
-                  if (!v) delete l.wake;
-                  else
-                    l.wake =
-                      v === "moderator"
+                  saveThread({
+                    ...l,
+                    wake: !v
+                      ? undefined
+                      : v === "moderator"
                         ? { moderator: l.writers[0] ?? "" }
-                        : (v as Wake);
-                  save();
+                        : (v as Wake),
+                  });
                 }}
               >
                 <option value="">—</option>
@@ -344,10 +339,7 @@ export function StructureFields({
               <TextField
                 label={t("topModerator")}
                 value={l.wake.moderator}
-                save={(v) => {
-                  l.wake = { moderator: v };
-                  save();
-                }}
+                save={(v) => saveThread({ ...l, wake: { moderator: v } })}
               />
             )}
           </>
@@ -357,20 +349,25 @@ export function StructureFields({
             <TextField
               label={t("topWhy")}
               value={(p ?? l)!.why}
-              save={(v) => {
-                (p ?? l)!.why = v;
-                save();
-              }}
+              save={(why) =>
+                p ? saveMember({ ...p, why }) : l && saveThread({ ...l, why })
+              }
             />
             <button
               type="button"
               className="justify-self-start underline"
               onClick={() => {
                 if (p)
-                  doc.participants = doc.participants.filter((el) => el !== p);
-                else doc.threads = doc.threads.filter((el) => el !== l);
+                  change({
+                    ...doc,
+                    participants: doc.participants.filter((el) => el !== p),
+                  });
+                else
+                  change({
+                    ...doc,
+                    threads: doc.threads.filter((el) => el !== l),
+                  });
                 choose("");
-                save();
               }}
             >
               {t("remove")}
@@ -382,27 +379,18 @@ export function StructureFields({
               label={t("topEntry")}
               values={doc.entry_points}
               ids={ids}
-              change={(v) => {
-                doc.entry_points = v;
-                save();
-              }}
+              change={(v) => change({ ...doc, entry_points: v })}
             />
             <Names
               label={t("topExit")}
               values={doc.exit_points}
               ids={ids}
-              change={(v) => {
-                doc.exit_points = v;
-                save();
-              }}
+              change={(v) => change({ ...doc, exit_points: v })}
             />
             <TextField
               label={t("topWhy")}
               value={doc.why_entry_exit}
-              save={(v) => {
-                doc.why_entry_exit = v;
-                save();
-              }}
+              save={(v) => change({ ...doc, why_entry_exit: v })}
             />
           </>
         )}

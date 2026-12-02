@@ -25,12 +25,7 @@ import {
   multiSelectClass,
   pairClass,
 } from "./components/patterns";
-import {
-  ApiError,
-  apiFetch,
-  dashboardContext,
-  transportGeneration,
-} from "./transport";
+import { ApiError, apiFetch } from "./transport";
 import {
   HomeNativeMemoryFields,
   nativeMemoryRequest,
@@ -52,7 +47,6 @@ import { RegistryModelPicker } from "./registry-model-picker";
 import { PlanModelPicker } from "./plan-model-picker";
 import { OpenRouterModelPicker } from "./openrouter-model-picker";
 import { EmbeddingModelFields } from "./embedding-model-fields";
-import { useForm } from "@tanstack/react-form";
 import { Field, useAgentLabel, useEntityLabel, useI18n } from "./ui";
 import type { State, EntityRef, Discovery, Task } from "./types";
 import {
