@@ -312,6 +312,20 @@ impl Batching {
 			let (status, added) =
 				common::tus_reference(&app, &token, &name, "text/plain", text.as_bytes()).await;
 			assert_eq!(status, 200, "{added}");
+			// Bind only what extraction has finished: the Run reads the
+			// Reference set as soon as it is delegated, so an original that is
+			// still extracting would refuse the first file call.
+			let reference = added["reference"]["reference_id"].as_str().unwrap();
+			let path = format!("/api/references/{reference}");
+			let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+			loop {
+				let (_, ready) = common::get(&app, &token, &path).await;
+				if ready["state"] == "ready" && ready["extraction_state"] == "ready" {
+					break;
+				}
+				assert!(tokio::time::Instant::now() < deadline, "{ready}");
+				tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+			}
 			files.push(added["reference"]["original"].clone());
 			references.push(added["attachment"].clone());
 		}
@@ -518,15 +532,18 @@ async fn model_response_reads_run_as_one_batch_and_are_adopted_in_call_order(
 	runtime: RuntimeFixture,
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
-	// Arrange: a Node ceiling of two, one text file in the Working Area.
+	// Arrange: a Node ceiling of two, one text file in the Reference set.
 	let b = Batching::with_files(runtime, scripted_model, 2, &["東京の資料\n".repeat(4)]).await;
 	let run = b.delegate(b.task).await;
 	let file = &b.files[0];
+	// A search page may return the model's window / 8, whose worst-case
+	// escaping never fits a batch's budget (#1168 decision 9), so this batch
+	// pairs a metadata read with a bounded text read.
 	b.script(&[
 		(
 			"provider-search",
-			"file_search",
-			json!({"query":"東京","mode":"literal","scope":"references"}),
+			"file_read",
+			json!({"file_id":file["file_id"],"representation":"metadata"}),
 		),
 		(
 			"provider-read",
@@ -561,7 +578,7 @@ async fn model_response_reads_run_as_one_batch_and_are_adopted_in_call_order(
 			))
 			.collect::<Vec<_>>(),
 		vec![
-			(keys[0].as_str(), "file_search", "COMPLETED", true),
+			(keys[0].as_str(), "file_read", "COMPLETED", true),
 			(keys[1].as_str(), "file_read", "COMPLETED", true),
 		]
 	);
@@ -585,13 +602,13 @@ async fn model_response_reads_run_as_one_batch_and_are_adopted_in_call_order(
 			.map(|(id, name, _)| (id.as_str(), name.as_str()))
 			.collect::<Vec<_>>(),
 		vec![
-			("provider-search", "file_search"),
+			("provider-search", "file_read"),
 			("provider-read", "file_read")
 		]
 	);
 	let (_, _, search) = &observed[0];
 	let (_, _, read) = &observed[1];
-	assert_eq!(search["matches"][0]["file_id"], file["file_id"], "{search}");
+	assert_eq!(search["metadata"]["file_id"], file["file_id"], "{search}");
 	assert!(
 		read["content"].as_str().unwrap().starts_with("東京"),
 		"{read}"
