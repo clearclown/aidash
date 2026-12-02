@@ -160,3 +160,22 @@ pub async fn topology(
 ) -> ViewResult<Response> {
 	crate::http::json(service.topology(actor, id).await)
 }
+
+#[post(
+	"/api/threads/{id}/topology/drafts",
+	name = "thread-topology-save",
+	auth = "protected"
+)]
+pub async fn save_topology(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+	request: Request,
+	Json(input): Json<super::super::serializers::management::SaveTopology>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		service
+			.save_topology(actor, id, request.headers.clone(), input)
+			.await,
+	)
+}

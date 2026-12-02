@@ -185,6 +185,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
+	("workspaces", "0077_saved_topology"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -266,6 +267,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0103_reference_document_texts"),
 	("registry", "0104_reference_document_text_state"),
 	("registry", "0105_conductor_tools"),
+	("registry", "0106_saved_topologies"),
+	("registry", "0107_saved_topology_state"),
 ];
 
 /// Exclude the content-store cutover to seed legacy data for its migration test.
@@ -322,6 +325,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
+	("workspaces", "0077_saved_topology"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -392,6 +396,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0103_reference_document_texts"),
 	("registry", "0104_reference_document_text_state"),
 	("registry", "0105_conductor_tools"),
+	("registry", "0106_saved_topologies"),
+	("registry", "0107_saved_topology_state"),
 ];
 
 /// Goal and Completion Message migrations depend on the Thread and Model Call
@@ -409,6 +415,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
+	("workspaces", "0077_saved_topology"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -422,6 +429,8 @@ const REGISTRY_PRUNING_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0103_reference_document_texts"),
 	("registry", "0104_reference_document_text_state"),
 	("registry", "0105_conductor_tools"),
+	("registry", "0106_saved_topologies"),
+	("registry", "0107_saved_topology_state"),
 ];
 
 const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
@@ -436,6 +445,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
+	("workspaces", "0077_saved_topology"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -603,11 +613,11 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0105_conductor_tools"]);
+	assert_eq!(head("registry"), ["0107_saved_topology_state"]);
 	assert_eq!(head("identity"), ["0132_conductor_model"]);
 	assert_eq!(head("execution"), ["0207_reopen_judge"]);
 	assert_eq!(head("knowledge"), ["0068_drive_index_files_state"]);
-	assert_eq!(head("workspaces"), ["0076_thread_topology"]);
+	assert_eq!(head("workspaces"), ["0077_saved_topology"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations
@@ -998,6 +1008,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0074_conducted_threads"),
 			("workspaces", "0075_thread_card_number_index"),
 			("workspaces", "0076_thread_topology"),
+			("workspaces", "0077_saved_topology"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -2865,6 +2876,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0074_conducted_threads"),
 			("workspaces", "0075_thread_card_number_index"),
 			("workspaces", "0076_thread_topology"),
+			("workspaces", "0077_saved_topology"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -2946,6 +2958,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("registry", "0103_reference_document_texts"),
 			("registry", "0104_reference_document_text_state"),
 			("registry", "0105_conductor_tools"),
+			("registry", "0106_saved_topologies"),
+			("registry", "0107_saved_topology_state"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -5623,6 +5637,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
+	("workspaces", "0077_saved_topology"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("identity", "0110_threads"),
@@ -5687,6 +5702,8 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0103_reference_document_texts"),
 	("registry", "0104_reference_document_text_state"),
 	("registry", "0105_conductor_tools"),
+	("registry", "0106_saved_topologies"),
+	("registry", "0107_saved_topology_state"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -6329,6 +6346,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0074_conducted_threads"),
 			("workspaces", "0075_thread_card_number_index"),
 			("workspaces", "0076_thread_topology"),
+			("workspaces", "0077_saved_topology"),
 		])
 		.await;
 	fixture.tenant_root("scratch-upgrade").await;
@@ -6479,6 +6497,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0074_conducted_threads"),
 			("workspaces", "0075_thread_card_number_index"),
 			("workspaces", "0076_thread_topology"),
+			("workspaces", "0077_saved_topology"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -6637,6 +6656,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0074_conducted_threads"),
 			("workspaces", "0075_thread_card_number_index"),
 			("workspaces", "0076_thread_topology"),
+			("workspaces", "0077_saved_topology"),
 		])
 		.await;
 	fixture.tenant_root("scratch-workspace-upgrade").await;
@@ -6786,6 +6806,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0074_conducted_threads"),
 			("workspaces", "0075_thread_card_number_index"),
 			("workspaces", "0076_thread_topology"),
+			("workspaces", "0077_saved_topology"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();

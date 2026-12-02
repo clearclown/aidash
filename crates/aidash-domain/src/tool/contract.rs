@@ -894,8 +894,11 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::ReadOnly;
 			behavior.authority_change = true;
 		}
-		"topology_check" => behavior.effect = ToolEffect::ReadOnly,
+		"topology_search" | "topology_check" => behavior.effect = ToolEffect::ReadOnly,
 		"goal_propose" | "topology_apply" => {
+			if name == "goal_propose" {
+				behavior.continuation = Continuation::Wait;
+			}
 			behavior.effect = ToolEffect::Unsafe;
 			behavior.tool_call_approval = true;
 		}
@@ -998,6 +1001,7 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"node_delete",
 	"aidash_api",
 	"goal_propose",
+	"topology_search",
 	"topology_check",
 	"topology_apply",
 	"work_handoff",

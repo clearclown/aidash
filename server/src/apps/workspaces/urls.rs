@@ -87,6 +87,7 @@ pub fn url_patterns() -> UnifiedRouter {
 			.endpoint(management::thread_get)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::topology)
+			.endpoint(management::save_topology)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::thread_update)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())

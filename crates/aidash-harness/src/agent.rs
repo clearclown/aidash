@@ -3620,7 +3620,7 @@ connection: None,
 					return Ok(());
 				}
 				if let FrameworkResult::Wait(seconds) = framework && !resumed_operation {
-					let seconds = if run.agent_id == aidash_domain::tool::conductor::ID && call.name == "work_handoff" {
+					let seconds = if run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(), "work_handoff" | "goal_propose") {
 						run.recovery.handoff_task = Some(serde_json::from_value(output["task_id"].clone())?);
 						3600
 					} else if call.arguments.get("seconds").is_none() {

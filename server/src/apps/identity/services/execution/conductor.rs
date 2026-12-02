@@ -258,6 +258,40 @@ async fn check(
 	Ok((violations, team))
 }
 
+async fn approved_document(access: &mut Access, reference: &EntityRef) -> Result<Topology> {
+	let entry = catalog::entry(access, reference, "registry.read").await?;
+	if entry.kind != "topology" {
+		return Err(Error::Invalid("Choose a saved Topology version.".into()));
+	}
+	Ok(serde_json::from_value(entry.config)?)
+}
+
+pub(crate) async fn pin(
+	access: &mut Access,
+	f: &Federation,
+	thread: Uuid,
+	reference: &EntityRef,
+) -> Result<()> {
+	let doc = approved_document(access, reference).await?;
+	let (errors, _) = check(access, f, &doc).await?;
+	if !errors.is_empty() {
+		return Err(Error::Invalid(json!(errors).to_string()));
+	}
+	native::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value(
+				Alias::new("saved_topology"),
+				serde_json::to_value(reference)?,
+			)
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **access.tx)
+	.await?;
+	Ok(())
+}
+
 impl WorkerAuthority {
 	pub(crate) async fn handoff_answer(
 		&self,
@@ -348,6 +382,17 @@ async fn invoke(
 	{
 		return Err(Error::Forbidden);
 	}
+	if op == "topology_search" {
+		let query = input["query"]
+			.as_str()
+			.ok_or_else(|| Error::Invalid("A search query is required.".into()))?;
+		let search = aidash_domain::registry::Search {
+			kind: Some("topology".into()),
+			query: Some(query.into()),
+			..Default::default()
+		};
+		return Ok(json!({"topologies": catalog::list_in(access, &search).await?}));
+	}
 	if op == "goal_propose" {
 		let goal = input["goal"]
 			.as_str()
@@ -363,6 +408,47 @@ async fn invoke(
 			},
 		)
 		.await?;
+		let selected: Option<Value> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("saved_topology"))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **access.tx)
+		.await?;
+		if let Some(reference) = selected {
+			let reference = serde_json::from_value(reference)?;
+			let document = approved_document(access, &reference).await?;
+			let apply_key = format!("{key}:apply");
+			let handoff_key = format!("{key}:handoff");
+			let applied = team_operation(
+				access,
+				f,
+				run,
+				&task,
+				"topology_apply",
+				json!({"document":serde_json::to_string(&document)?}),
+				&apply_key,
+			)
+			.await?;
+			if applied.get("revision").is_none() {
+				return Err(Error::Refused(applied.to_string()));
+			}
+			let instruction = format!("{}\n\nGoal: {}", task.description, goal);
+			let mut output = team_operation(
+				access,
+				f,
+				run,
+				&task,
+				"work_handoff",
+				json!({"instruction":instruction}),
+				&handoff_key,
+			)
+			.await?;
+			output["goal"] = json!(detail.goal);
+			return Ok(output);
+		}
 		return Ok(json!({"goal":detail.goal}));
 	}
 	if op != "topology_check" && task.goal.is_none() {
@@ -370,6 +456,18 @@ async fn invoke(
 			"Agree the Goal with the requester first.".into(),
 		));
 	}
+	team_operation(access, f, run, &task, op, input, key).await
+}
+
+async fn team_operation(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	task: &aidash_domain::Task,
+	op: &str,
+	input: Value,
+	key: &str,
+) -> Result<Value> {
 	let saved = saved(access, run.thread_id).await?;
 	let doc = if op == "work_handoff" {
 		let state = saved

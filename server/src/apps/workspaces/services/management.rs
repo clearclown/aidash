@@ -76,8 +76,14 @@ impl CollaborationManagement {
 				request,
 				input.node.as_ref(),
 				input.task_model,
+				input.saved_topology.as_ref(),
 			)
 			.await;
+		}
+		if input.saved_topology.is_some() {
+			return Err(Error::Invalid(
+				"A saved Topology requires a conducted request.".into(),
+			));
 		}
 		if input.title.is_empty() {
 			return Err(Error::Invalid("Thread title is required".into()));
@@ -137,6 +143,34 @@ impl CollaborationManagement {
 				"target and target_kind are given together".into(),
 			)),
 		}
+	}
+	pub(crate) async fn save_topology(
+		&self,
+		actor: Actor,
+		id: Uuid,
+		headers: HeaderMap,
+		input: super::super::serializers::management::SaveTopology,
+	) -> Result<crate::apps::registry::serializers::contracts::RegistryCreateResult> {
+		let team = self
+			.topology(actor.clone(), id)
+			.await?
+			.topology
+			.ok_or_else(|| Error::Conflict("The Thread has no Topology yet.".into()))?;
+		if team.revision != input.revision {
+			return Err(Error::Conflict(
+				"Read the current Topology before saving.".into(),
+			));
+		}
+		let entry = serde_json::from_value(serde_json::json!({
+			"id":"","version":"1.0.0","kind":"topology",
+			"name":{"en":input.name}, "description":{"en":input.description},
+			"config":team.document
+		}))?;
+		crate::apps::registry::services::management::RegistryManagement {
+			runtime: self.runtime.clone(),
+		}
+		.registry_create(actor, headers, entry)
+		.await
 	}
 	pub(crate) async fn topology(
 		&self,

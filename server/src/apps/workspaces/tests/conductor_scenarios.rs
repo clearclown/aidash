@@ -43,6 +43,15 @@ impl Scenario {
 		tenant_default: bool,
 		script: Vec<Value>,
 	) -> Self {
+		Self::open_with_topology(fixture, tenant_default, script, None).await
+	}
+
+	async fn open_with_topology(
+		fixture: &common::ApplicationFixture,
+		tenant_default: bool,
+		script: Vec<Value>,
+		topology: Option<Value>,
+	) -> Self {
 		let (runtime, _, _) = fixture.runtime.parts();
 		let responses = Arc::new(Mutex::new(VecDeque::from(script)));
 		let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -78,6 +87,23 @@ impl Scenario {
 			assert_eq!(saved["task_model"]["model"], model["model"]);
 		} else {
 			start["task_model"] = model;
+		}
+		if let Some(doc) = topology {
+			let reference = json!({"id":"report-team","version":"1.0.0"});
+			let entry = json!({"id":"report-team","version":"1.0.0","kind":"topology","name":{"en":"Review"},
+				"description":{"en":"Check a report"},"config":doc});
+			let (status, registered) = common::post(&app, &token, "/api/registry", entry).await;
+			assert_eq!(status, 200, "{registered}");
+			start["saved_topology"] = reference.clone();
+			let (status, denied) = common::post(&app, &token, "/api/threads", start.clone()).await;
+			assert_eq!(status, 403, "{denied}");
+			let (status, approved) = common::post(&app,&token,"/api/authorization/acme/catalog/approvals",
+				json!({"node":node.node,"approvals":[{"entry":reference,"expected_revision":0,"enabled":true}]})).await;
+			assert_eq!(status, 200, "{approved}");
+			let (status, found) =
+				common::get(&app, &token, "/api/registry?kind=topology&query=standard").await;
+			assert_eq!(status, 200, "{found}");
+			assert_eq!(found[0]["id"], "report-team");
 		}
 		let (status, opened) = common::post(&app, &token, "/api/threads", start).await;
 		assert_eq!(status, 200, "{opened}");
@@ -490,4 +516,52 @@ async fn an_archived_card_refuses_a_message_before_the_judge(
 		.await
 		.unwrap();
 	assert_eq!(scenario.requests.lock().unwrap().len(), before);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn saved_team_is_approved_then_handed_the_goal_without_a_design_turn(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let doc = document(&[]);
+	let scenario = Scenario::open_with_topology(
+		&fixture,
+		false,
+		vec![call(
+			"goal_propose",
+			json!({"goal":"Identify every inconsistency."}),
+		)],
+		Some(doc.clone()),
+	)
+	.await;
+	assert!(scenario.card().await["topology"].is_null());
+	let run = scenario
+		.advance_until(|r| r.recovery.handoff_task.is_some())
+		.await;
+	let card = scenario.card().await;
+	assert_eq!(
+		card["participants"][0]["current_work"]["id"],
+		json!(run.recovery.handoff_task.unwrap())
+	);
+	assert_eq!(scenario.attempts().await, 1);
+	assert_eq!(card["topology"]["document"]["shape"], doc["shape"]);
+	let (status, draft) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/topology/drafts", scenario.thread),
+		json!({"revision":1,"name":"Review copy","description":"Inspect reports."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{draft}");
+	assert_eq!(draft["kind"], "topology");
+	assert_eq!(draft["config"], card["topology"]["document"]);
+	let (status, hidden) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/registry/{}/1.0.0", draft["id"].as_str().unwrap()),
+	)
+	.await;
+	assert_eq!(status, 403, "{hidden}");
 }
