@@ -322,8 +322,8 @@ def validate_cwd(cwd):
 
 
 def _pod_process_limit_message(limit):
-    return (f'The Execution Pod process limit (v2_processes = {limit}) was reached. '
-            'Stop a Background process and retry.')
+    return (f'The Execution Pod process limit ({limit} threads) was reached; all {limit} threads are in use. '
+            'Use fewer simultaneous processes, for example make -j4, or stop a Background process and retry.')
 
 
 def execution_manifests(settings, config):
@@ -699,8 +699,10 @@ class ExecutionPodController:
                 state['last_good_image'] = image
             if state.get('system_reset_uid'):
                 state.pop('system_reset_uid')
-                if state.get('crash_action', {}).get('cause') == 'broken_system':
-                    state.pop('crash_action')
+            # The shown crash cause belongs to the failed Pod; a healthy allocation
+            # with the same UID clears it.
+            if state.get('crash_action', {}).get('uid') == uid:
+                state.pop('crash_action')
             state.pop('startup_problem', None)
             save(path, state)
 
@@ -768,7 +770,7 @@ class ExecutionPodController:
                 if reason == 'container_exit':
                     reason = self._exit_diagnosis(terminated)
                 history.append(dict(at=now, cause=reason, uid=uid, exit_code=terminated.get('exitCode')))
-                if reason == 'oom':
+                if reason in ('oom', 'host_task_limit'):
                     prior = min(slots, capacity.get('slots', slots) + int(max(0, now - capacity.get('at', now)) // 300))
                     capacity = dict(at=now, slots=max(1, prior // 2))
                     state['oom_capacity'] = capacity
@@ -1395,6 +1397,13 @@ print(json.dumps(r))'''
             if (crash.get('cause') == 'broken_system' and crash.get('uid') == existing_pod['metadata'].get('uid')
                     and reset_uid != crash.get('uid') and not settings.get('_reset_system')):
                 raise PodStartupWait('crash_loop', 'The persisted system tree failed to start; manager action required')
+            # Disk exhaustion and the host task limit would otherwise recreate the
+            # same Pod every 30 s. Wait for a manager or operator change, or 30 min.
+            if (crash.get('cause') in ('disk_full', 'host_task_limit')
+                    and crash.get('uid') == existing_pod['metadata'].get('uid')
+                    and time.time() - crash.get('at', 0) < 1800
+                    and not settings.get('_reset_system')):
+                raise PodStartupWait('crash_loop', 'The allocation failed until a manager acts or 30 minutes pass')
             if status.get('reason') == 'NodeLost' or any(c.get('reason') == 'NodeStatusUnknown'
                                                         for c in status.get('conditions', [])):
                 self._check_startup_problem(name, existing_pod, settings)
@@ -2655,10 +2664,20 @@ print(json.dumps(r))'''
                     marker = state.get('supervisor', {})
                     started = marker.get('running_at')
                     key = record.get('result_proof_key')
+                    timeout = record.get('timeout_seconds')
                     if (deadline is not None and key and type(started) in (float, int)
+                            and type(timeout) in (float, int)
                             and marker.get('operation_id') == operation_id and marker.get('pod_uid') == record['pod_uid']
                             and verify_adopted_result(marker, key.encode('ascii'))):
-                        deadline = time.monotonic() + started + record['timeout_seconds'] + 60 - time.time()
+                        # START_LIMIT bounds the wait for the supervisor to start the
+                        # command. Once it is running, only the command's own Time
+                        # Limit plus the 60 s publication grace may end the wait.
+                        deadline = time.monotonic() + started + timeout + 60 - time.time()
+                    elif deadline is not None and type(timeout) in (float, int):
+                        # The supervisor reports the command running but its signed
+                        # marker is not available yet; do not call it lost at launch
+                        # + START_LIMIT.
+                        deadline = max(deadline, time.monotonic() + timeout + 60)
                 elif running.returncode == 0:
                     if missing_since is None:
                         missing_since = time.monotonic()

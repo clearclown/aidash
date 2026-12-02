@@ -330,6 +330,21 @@ class FullDiskRegressionTest(unittest.TestCase):
             self.assertEqual(json.loads((state / 'changes.jsonl').read_text())['gap'], 'overflow')
             self.assertFalse(reserve.exists())
 
+    def test_change_log_rotates_and_gap_lines_are_rate_limited(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        import system_changes
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            (state / 'changes.jsonl').write_bytes(b'x' * (system_changes.CHANGE_LOG_BYTES + 1))
+            system_changes._last_gap.clear()
+            system_changes.log(state, gap='repeated')
+            system_changes.log(state, gap='repeated')
+            self.assertTrue((state / 'changes.jsonl.1').exists())
+            lines = (state / 'changes.jsonl').read_text().splitlines()
+            self.assertEqual([json.loads(line)['gap'] for line in lines], ['repeated'])
+
 
 class ImageEnvironmentRegressionTest(unittest.TestCase):
     def test_image_environment_is_applied_only_to_guest_commands(self):
@@ -1019,6 +1034,24 @@ class ScratchCapacityTest(unittest.TestCase):
         with patch('time.time', return_value=2200):
             self.assertEqual(controller._crash_capacity(self.SETTINGS, None, 8), {})
 
+    def test_host_task_limit_halves_the_live_cap_like_oom(self):
+        from unittest.mock import patch
+        controller = self._controller(None)
+        controller.touch_space('s')
+        pod = {'metadata': {'uid': 'one'}, 'status': {'containerStatuses': [
+            {'name': 'execution', 'state': {'terminated': {
+                'exitCode': 137, 'message': 'pids.max reached in sentry: resource temporarily unavailable'}}}]}}
+        with patch('time.time', return_value=100):
+            for uid in ('one', 'two', 'three'):
+                pod['metadata']['uid'] = uid
+                reduced = controller._crash_capacity(self.SETTINGS, pod, 8)
+        self.assertEqual(reduced['aidash.run/oom-slots'], '1')
+        from control import scratch_resource_name
+        state = __import__('json').loads(
+            (controller.backend.root / 'execution-v2-spaces' / (scratch_resource_name('s') + '.json')).read_text())
+        self.assertEqual(state['crash_action']['cause'], 'host_task_limit')
+        self.assertEqual(state['crash_action']['asked'], 'operator')
+
     def test_admission_ignores_events_for_an_old_allocation(self):
         from execution_pod import startup_problem
         stale = [{'type': 'Warning', 'involvedObject': {'uid': 'old'}, 'reason': 'FailedMount'}]
@@ -1475,6 +1508,41 @@ class ReconnectedCommandRegressionTest(unittest.TestCase):
             self.assertFalse(first.is_alive() or second.is_alive())
             backend.kube.assert_called_once()
             self.assertFalse(controller._read_command(record['operation_id'])['stop_pending'])
+
+    def test_running_command_outlives_the_start_limit_until_its_time_limit(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from execution_pod import ExecutionPodController
+        operation = 'e6ded09d-f783-4ce8-98e9-dbfca68884f1'
+        with tempfile.TemporaryDirectory() as directory:
+            clock = [0.0]
+            class Backend:
+                root = Path(directory)
+                def kube(self, args, **kwargs):
+                    if 'result' in args:
+                        if clock[0] < 200:
+                            return SimpleNamespace(returncode=1, stdout=b'')
+                        return SimpleNamespace(returncode=0, stdout=json.dumps(
+                            {'operation_id':operation, 'run_id':'r', 'status':'completed'}).encode())
+                    return SimpleNamespace(returncode=0, stdout=b'{"running":true}')
+            controller = ExecutionPodController(Backend(), {}, admitted=True)
+            controller._get = Mock(return_value={'metadata':{'uid':'uid'}, 'status':{'phase':'Running'}})
+            record = {'operation_id':operation, 'run_id':'r', 'status':'running', 'pod':'pod',
+                      'pod_uid':'uid', 'timeout_seconds':300}
+            controller._command_path(operation).write_text(json.dumps(record))
+            def advance(_):
+                clock[0] += 10
+                if clock[0] > 400:
+                    raise AssertionError('a running command was declared lost at START_LIMIT')
+            with patch('time.monotonic', side_effect=lambda: clock[0]), \
+                 patch('time.time', side_effect=lambda: clock[0]), \
+                 patch('time.sleep', side_effect=advance):
+                result = controller._await_normal_result(record, 120)
+            self.assertEqual(result['status'], 'completed')
+            self.assertGreaterEqual(clock[0], 200)
 
     def test_result_wait_survives_a_45_second_kubernetes_timeout(self):
         import json
@@ -3237,7 +3305,9 @@ class RunCancellationRegressionTest(unittest.TestCase):
             controller.cancel_run('s', 'r')
             calls = [call for call in controller.backend.calls if call[0] == 'exec']
             self.assertEqual(len(calls), 1)
-            self.assertEqual(calls[0][-1], 'e6ded09d-f783-4ce8-98e9-dbfca68884f1')
+            # The stop helper receives the operation first and the Pod UID last,
+            # so a recycled Pod name cannot stop a command of the new Pod.
+            self.assertEqual(calls[0][-2:], ['e6ded09d-f783-4ce8-98e9-dbfca68884f1', 'pod-uid'])
 
 
 class IdlePodTest(unittest.TestCase):

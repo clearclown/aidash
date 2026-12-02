@@ -154,7 +154,9 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
     except OSError as error:
         for stream in streams.values():
             stream.close()
-        if on_started is not None and error.errno == errno.EAGAIN:
+        if error.errno == errno.EAGAIN:
+            # A foreground command at the guest process ceiling is Agent-fixable,
+            # exactly like a Background one.
             return process_limit_refusal()
         raise
     def drain(name, source, target):
@@ -280,7 +282,7 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
         if cgroup_evidence is not None and result['status'] == 'completed':
             comparable, reached = cgroup_evidence
             if reached is not None:
-                resource = 'v2_processes' if reached == startup_limit else 'pids.max'
+                resource = 'guest' if reached == startup_limit else 'pids.max'
                 result.update(_process_limit_error(reached, resource))
             elif not comparable:
                 with output_lock:
@@ -488,10 +490,12 @@ def supervise_foreground(*args, **kwargs):
     return supervise_detached(*args, adopt_left=True, **kwargs)
 
 
-def _process_limit_error(limit, resource='v2_processes'):
+def _process_limit_error(limit, resource='guest'):
+    label = ('Sentry host thread limit (pids.max)' if resource == 'pids.max'
+             else 'Execution Pod process limit')
     return {'error_code': 'pod_process_limit',
-            'message': f'The Execution Pod process limit ({resource} = {limit}) was reached. '
-                       'Stop a Background process and retry.',
+            'message': f'{label} ({limit} threads) was reached; all {limit} threads are in use. '
+                       'Use fewer simultaneous processes, for example make -j4, or stop a Background process and retry.',
             'process_limit': limit}
 
 

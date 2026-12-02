@@ -7,6 +7,7 @@ from pathlib import Path
 import select
 import socket
 import struct
+import threading
 import time
 
 
@@ -17,15 +18,41 @@ DIRECTORY = 0x40000000
 OVERFLOW = 0x4000
 IGNORED = 0x8000
 EXCLUDED = {'scratch', 'work', 'proc', 'sys', 'dev', 'tmp', '.aidash-helpers', 'var/lib/docker'}
+CHANGE_LOG_BYTES = 64 * 1024 * 1024
+CHANGE_LOG_FILES = 3
+GAP_SECONDS = 60
+_last_gap = {}
 
 
 class WatchOverflow(Exception):
     pass
 
 
+def rotate(path):
+    """Keep the current changes log and three rotated files."""
+    try:
+        if path.stat().st_size < CHANGE_LOG_BYTES:
+            return
+    except FileNotFoundError:
+        return
+    for index in range(CHANGE_LOG_FILES - 1, 0, -1):
+        older = path.with_name(f'{path.name}.{index}')
+        if older.exists():
+            os.replace(older, path.with_name(f'{path.name}.{index + 1}'))
+    os.replace(path, path.with_name(f'{path.name}.1'))
+
+
 def log(state, **fields):
-    record = dict(recorded_at=time.time(), pod_uid=os.environ.get('AIDASH_POD_UID'), **fields)
+    now = time.time()
+    if 'gap' in fields:
+        # A broken observer would otherwise write the same gap every second.
+        key = (str(state), str(fields['gap']))
+        if now - _last_gap.get(key, 0.0) < GAP_SECONDS:
+            return
+        _last_gap[key] = now
+    record = dict(recorded_at=now, pod_uid=os.environ.get('AIDASH_POD_UID'), **fields)
     def append():
+        rotate(state / 'changes.jsonl')
         fd = os.open(state / 'changes.jsonl', os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, 'a') as file:
             file.write(json.dumps(record, separators=(',', ':')) + '\n')
@@ -49,7 +76,9 @@ def register(state, operation, run):
     client = None
     try:
         client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        client.settimeout(1)
+        # A rescan of a large tree may run before the observer reads this socket;
+        # the registration itself is cheap, so allow for one bounded walk.
+        client.settimeout(5)
         client.connect(str(state / 'change-observer.sock'))
         client.sendall(json.dumps([operation, run]).encode())
         if client.recv(1) != b'+':
@@ -118,7 +147,9 @@ class Tree:
                         os.close(child)
 
     def drain(self, state, active):
-        while True:
+        # A bounded pass keeps registrations and usage samples responsive while a
+        # large change burst is still buffered; the descriptor stays readable.
+        for _ in range(32):
             try:
                 data = os.read(self.fd, 65536)
             except BlockingIOError:
@@ -172,11 +203,27 @@ def publish_usage(state):
     os.replace(temp, state / 'pod-usage.json')
 
 
+def publish_usage_forever(state):
+    while True:
+        try:
+            publish_usage(state)
+        except (OSError, KeyError, ValueError, StopIteration) as error:
+            log(state, gap=f'Pod usage sample unavailable: {error}')
+        time.sleep(1)
+
+
 def observe(root, state):
     path = state / 'change-observer.sock'
     path.unlink(missing_ok=True)
     active = {}
     clients = set()
+    # Publish before the baseline walk so admission never rejects a command for a
+    # sample older than 3 s while a large tree is being scanned.
+    try:
+        publish_usage(state)
+    except (OSError, KeyError, ValueError, StopIteration) as error:
+        log(state, gap=f'Pod usage sample unavailable: {error}')
+    threading.Thread(target=publish_usage_forever, args=(state,), name='pod-usage', daemon=True).start()
     tree = Tree(root)
 
     def drain():
@@ -194,15 +241,8 @@ def observe(root, state):
             listener.bind(str(path))
             os.chmod(path, 0o600)
             listener.listen(128)
-            next_sample = 0
             while True:
-                if time.monotonic() >= next_sample:
-                    try:
-                        publish_usage(state)
-                    except (OSError, KeyError, ValueError, StopIteration) as error:
-                        log(state, gap=f'Pod usage sample unavailable: {error}')
-                    next_sample = time.monotonic() + 1
-                ready, _, _ = select.select([listener, tree.fd, *clients], [], [], max(0, next_sample-time.monotonic()))
+                ready, _, _ = select.select([listener, tree.fd, *clients], [], [], 1)
                 drain()
                 for peer in ready:
                     if peer is listener:
@@ -229,9 +269,12 @@ def observe(root, state):
 
 def serve():
     state = Path('/scratch-system')
+    delay = 1
     while True:
         try:
             observe(state / 'image-root/rootfs', state)
+            delay = 1
         except Exception as error:
             log(state, gap=str(error))
-            time.sleep(1)
+            time.sleep(delay)
+            delay = min(delay * 2, 60)
