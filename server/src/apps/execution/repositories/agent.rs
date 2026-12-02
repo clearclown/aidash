@@ -1916,6 +1916,9 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 				tools.insert((*name).to_owned(), providers.intrinsic_tool(name, note)?);
 			}
 		}
+		if run.agent_id == aidash_domain::tool::conductor::ID {
+			tools.retain(|name, _| aidash_domain::tool::conductor::allows(name));
+		}
 		// Last, so the coordination and journal tools added above are filtered too.
 		self.authority
 			.as_ref()

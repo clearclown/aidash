@@ -620,6 +620,9 @@ impl ToolOperations for Operations {
 			scope: self.0.scope.clone(),
 		};
 		let mut specifications = BTreeMap::new();
+		if self.0.run.agent_id == aidash_domain::tool::conductor::ID {
+			return Ok(specifications);
+		}
 		// Journal retrieval, as the Run's tool map receives it (#850 decision 6).
 		let handed =
 			super::context_journal::handed_to_run(&self.0.store, &self.0.scope, &self.0.run)
