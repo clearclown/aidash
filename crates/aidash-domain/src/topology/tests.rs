@@ -1,3 +1,6 @@
+mod shapes;
+mod simulator;
+
 use super::*;
 use serde_json::{Value, json};
 
@@ -318,9 +321,9 @@ fn duplicate_ids_and_thread_local_references_are_reported_at_their_use() {
 #[test]
 fn a_host_cannot_admit_an_operator_before_its_expansion_exists() {
 	let mut doc = one();
-	doc["shape"] = json!({"chain":["a"],"why":"standard"});
+	doc["shape"] = json!({"tree":{"root":"a","children":{}},"why":"standard"});
 	let host = Support {
-		operators: &[Operator::Chain],
+		operators: &[Operator::Tree],
 		..STAGE_ONE
 	};
 	has(

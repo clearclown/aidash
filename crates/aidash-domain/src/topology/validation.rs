@@ -16,6 +16,12 @@ pub const STAGE_ONE: Support<'static> = Support {
 	participants: &[ParticipantKind::Agent],
 };
 
+/// Stage 2 enables two-party Agent links for asking and passing.
+pub const STAGE_TWO: Support<'static> = Support {
+	operators: &[Operator::One, Operator::Star, Operator::Chain],
+	..STAGE_ONE
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Rule {
@@ -167,7 +173,18 @@ impl Check<'_> {
 		}
 		match shape {
 			Shape::One { one, .. } => self.reference(one, format!("{path}/one")),
-			Shape::Chain { chain, .. } => self.names(chain, &format!("{path}/chain")),
+			Shape::Chain { chain, .. } => {
+				let path = format!("{path}/chain");
+				self.names(chain, &path);
+				if chain.is_empty() {
+					self.error(
+						Rule::Form,
+						"empty_chain",
+						path,
+						"Name the stages of the chain in order so it has a first and last Participant.",
+					);
+				}
+			}
 			Shape::Star { star, .. } => {
 				self.reference(&star.hub, format!("{path}/star/hub"));
 				self.names(&star.spokes, &format!("{path}/star/spokes"));
@@ -360,7 +377,7 @@ fn structure(doc: &Topology, c: &mut Check<'_>) {
 	relations::check(doc, c);
 }
 fn compare(doc: &Topology, host: &Support<'_>, c: &mut Check<'_>) {
-	if let Some(expansion) = expand(&doc.shape) {
+	if let Some(expansion) = expand(&doc.shape, &c.kinds) {
 		expansion.compare(doc, c);
 	} else if host.operators.contains(&doc.shape.operator()) {
 		c.error(Rule::Expansion, "no_expansion", "/shape", "This validator cannot expand the named structure yet. Choose a shape with an implemented expansion.");
@@ -374,8 +391,8 @@ struct Link<'a> {
 	#[serde(rename = "participants")]
 	members: BTreeSet<&'a String>,
 	writers: BTreeSet<&'a String>,
-	ask: BTreeSet<&'a Pair>,
-	pass: BTreeSet<&'a Pair>,
+	ask: BTreeSet<[&'a str; 2]>,
+	pass: BTreeSet<[&'a str; 2]>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	wake: Option<&'a Wake>,
 }
@@ -384,8 +401,16 @@ impl<'a> From<&'a Thread> for Link<'a> {
 		Self {
 			members: t.participants.iter().collect(),
 			writers: t.writers.iter().collect(),
-			ask: t.ask.iter().collect(),
-			pass: t.pass.iter().collect(),
+			ask: t
+				.ask
+				.iter()
+				.map(|[a, b]| [a.as_str(), b.as_str()])
+				.collect(),
+			pass: t
+				.pass
+				.iter()
+				.map(|[a, b]| [a.as_str(), b.as_str()])
+				.collect(),
 			wake: t.wake.as_ref(),
 		}
 	}
@@ -396,13 +421,61 @@ struct Expansion<'a> {
 	exits: BTreeSet<&'a String>,
 }
 
-fn expand(shape: &Shape) -> Option<Expansion<'_>> {
+// Only ring, loop and overlay introduce rule 9 obligations. These base
+// shapes have no declared back pair. All their work pairs go through the
+// ordinary cycle check in rule 5.
+fn expand<'a>(shape: &'a Shape, kinds: &BTreeMap<&str, ParticipantKind>) -> Option<Expansion<'a>> {
+	let link = |from: &'a String, to: &'a String| {
+		let members = BTreeSet::from([from, to]);
+		Link {
+			writers: members.clone(),
+			members,
+			ask: BTreeSet::new(),
+			pass: BTreeSet::new(),
+			wake: None,
+		}
+	};
 	match shape {
 		Shape::One { one, .. } => Some(Expansion {
 			links: BTreeSet::new(),
 			entries: [one].into(),
 			exits: [one].into(),
 		}),
+		Shape::Star { star, .. } => {
+			let links = star
+				.spokes
+				.iter()
+				.map(|spoke| {
+					let mut thread = link(&star.hub, spoke);
+					if kinds.get(spoke.as_str()) != Some(&ParticipantKind::Person) {
+						thread.ask.insert([star.hub.as_str(), spoke.as_str()]);
+					}
+					thread
+				})
+				.collect();
+			Some(Expansion {
+				links,
+				entries: [&star.hub].into(),
+				exits: [&star.hub].into(),
+			})
+		}
+		Shape::Chain { chain, .. } => {
+			let links = chain
+				.windows(2)
+				.map(|pair| {
+					let mut thread = link(&pair[0], &pair[1]);
+					if kinds.get(pair[1].as_str()) != Some(&ParticipantKind::Person) {
+						thread.pass.insert([pair[0].as_str(), pair[1].as_str()]);
+					}
+					thread
+				})
+				.collect();
+			Some(Expansion {
+				links,
+				entries: chain.first().into_iter().collect(),
+				exits: chain.last().into_iter().collect(),
+			})
+		}
 		_ => None,
 	}
 }
