@@ -1787,7 +1787,7 @@ print(json.dumps(r))'''
                       'code': code, 'cwd': cwd, 'timeout_seconds': seconds, 'background': background,
                       'pod': name, 'pod_uid': uid, 'docker_enabled': docker, 'status': 'queued',
                       'request_digest': digest, 'accepted_at': time.time(), 'kind': kind,
-                      'time_limited': time_limited, 'notify_on_exit': notify_on_exit,
+                      'time_limited': time_limited, 'notify_on_exit': notify_on_exit, 'persistent_stop': True,
                       'helper_protocol': HELPER_PROTOCOL}
             record['command_slots'] = int(pod.get('metadata', {}).get('annotations', {}).get('aidash.run/command-slots', '8'))
             if kind == 'mcp_session':
@@ -2467,7 +2467,7 @@ print(json.dumps(r))'''
             return
         try:
             self.backend.kube(['exec', record['pod'], '-c', 'execution', '--'] +
-                              helper_command('forget', operation_id), check=False, timeout=5)
+                              helper_command('forget', operation_id, record['pod_uid']), check=False, timeout=5)
         except Exception:
             pass
 
@@ -2484,7 +2484,7 @@ print(json.dumps(r))'''
                 if path.exists():
                     return
                 adopted = {key: record[key] for key in ('scratch_space_id', 'run_id', 'pod', 'pod_uid',
-                           'docker_enabled', 'cwd', 'result_proof_key', 'command_slots', 'helper_protocol') if key in record}
+                           'docker_enabled', 'cwd', 'result_proof_key', 'command_slots', 'helper_protocol', 'persistent_stop') if key in record}
                 adopted.update(operation_id=operation_id, status='running', background=True,
                                kind='left', accepted_at=time.time(), running_at=time.time())
                 save(path, adopted)
@@ -2513,7 +2513,7 @@ print(json.dumps(r))'''
                         self._update_command(operation_id, status='interrupted', outcome='unknown')
                         return
                     claim = self.backend.kube(['exec', record['pod'], '-c', 'execution', '--'] +
-                                              helper_command('claim', operation_id), check=False, timeout=5)
+                                              helper_command('claim', operation_id, record['pod_uid'], 'recover'), check=False, timeout=5)
                     if claim.returncode != 0:
                         raise RuntimeError('claim unavailable')
                     created = json.loads(claim.stdout)['created']
@@ -3459,32 +3459,22 @@ print(json.dumps(r))'''
             if type(created) is not bool:
                 raise ValueError('Invalid Docker command claim')
             if created:
-                return True
-            # A claim that already exists shows only that the supervisor started. It may have claimed
-            # without publishing `.running` yet, so the command counts as finished only when that marker
-            # stays absent for the same window the stop below waits for it. A Docker command's result
-            # files are never evidence here.
-            # A cancel holds the Space's lock, so only the first stop waits out the window. A later one
-            # still looks once: a supervisor that published late must still get its stop.
-            window = time.monotonic() + (0 if record.get('fence_window_elapsed') else 10)
-            while not docker_running():
-                if time.monotonic() >= window:
-                    return True
-                time.sleep(.1)
-            return False
+                return True, True
+            # The stop fence precedes this read. An unpublished supervisor
+            # must check it after publishing its identity and before spawning.
+            return not docker_running(), bool(record.get('persistent_stop') or record.get('stop_signal_sent'))
         if record.get('time_limited') and record['status'] == 'interrupted':
             self.command_result(operation_id, retry_stop=False)
             if not background_end_pending(self._read_command(operation_id)):
                 return self.command_result(operation_id, retry_stop=False, observe_late=False)
-        if interrupted_docker and docker_finished():
+        absent, confirmed = docker_finished() if interrupted_docker else (False, False)
+        if absent:
             current = self.command_result(operation_id, retry_stop=False)
             if current['status'] in ('completed', 'timed_out', 'stopped', 'cancelled'):
                 return current
-            evidence = {'fence_window_elapsed': True}
-            if record.get('stop_signal_sent'):
-                evidence.update(run_stop_confirmed=True, stop_pending=False,
-                                stop_reason=record['requested_stop_reason'], terminal_at=time.time())
-            self._update_command(operation_id, status='interrupted', **evidence)
+            if confirmed:
+                self._update_command(operation_id, status='interrupted', run_stop_confirmed=True,
+                                     stop_pending=False, stop_reason=record['requested_stop_reason'], terminal_at=time.time())
             return self.command_result(operation_id, retry_stop=False)
         # A future can leave the queue before its in-Pod supervisor publishes
         # the stop marker. Wait for that short startup window instead of losing
@@ -3492,7 +3482,7 @@ print(json.dumps(r))'''
         deadline = time.monotonic() + 10
         while True:
             try:
-                self.backend.kube(['exec', record['pod'], '-c', 'execution', '--'] + helper_command('stop', operation_id))
+                self.backend.kube(['exec', record['pod'], '-c', 'execution', '--'] + helper_command('stop', operation_id, record['pod_uid']))
                 if interrupted_docker:
                     self._update_command(operation_id, status='interrupted', stop_signal_sent=True)
                 return {'operation_id': operation_id, 'status': 'stopping'}

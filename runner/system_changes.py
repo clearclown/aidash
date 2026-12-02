@@ -19,19 +19,36 @@ IGNORED = 0x8000
 EXCLUDED = {'scratch', 'work', 'proc', 'sys', 'dev', 'tmp', '.aidash-helpers', 'var/lib/docker'}
 
 
+class WatchOverflow(Exception):
+    pass
+
+
 def log(state, **fields):
     record = dict(recorded_at=time.time(), pod_uid=os.environ.get('AIDASH_POD_UID'), **fields)
-    try:
+    def append():
         fd = os.open(state / 'changes.jsonl', os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, 'a') as file:
             file.write(json.dumps(record, separators=(',', ':')) + '\n')
+    try:
+        append()
     except OSError as error:
-        print(f'System Change log unavailable: {error}', flush=True)
+        if error.errno in (errno.ENOSPC, errno.EDQUOT):
+            try:
+                (state / '.space-reserve').unlink()
+                append()
+                return
+            except OSError as retry:
+                error = retry
+        try:
+            os.write(2, f'System Change log unavailable: {error}\n'.encode())
+        except OSError:
+            pass
 
 
 def register(state, operation, run):
-    client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    client = None
     try:
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         client.settimeout(1)
         client.connect(str(state / 'change-observer.sock'))
         client.sendall(json.dumps([operation, run]).encode())
@@ -39,7 +56,8 @@ def register(state, operation, run):
             raise OSError('observer registration lost')
         return client
     except OSError as error:
-        client.close()
+        if client is not None:
+            client.close()
         log(state, gap=str(error), operation_id=operation)
         return None
 
@@ -112,7 +130,7 @@ class Tree:
                 name = os.fsdecode(data[offset+16:offset+16+size].split(b'\0', 1)[0])
                 offset += 16 + size
                 if mask & OVERFLOW:
-                    raise OSError('inotify overflow')
+                    raise WatchOverflow()
                 if mask & IGNORED:
                     self.directories.pop(wd, None)
                     continue
@@ -131,7 +149,7 @@ class Tree:
                             del self.directories[descendant]
             if any(changes.values()):
                 runs = sorted({run for _, run in active.values()})
-                ownership = dict(run_id=runs[0]) if len(active) == 1 else dict(
+                ownership = dict(run_id=runs[0]) if len(runs) == 1 else dict(
                     attribution='ambiguous' if runs else 'unobserved', run_ids=runs)
                 log(state, changes={k: sorted(v) for k, v in changes.items()},
                     operation_ids=sorted(op for op, _ in active.values()), **ownership)
@@ -158,6 +176,17 @@ def observe(root, state):
     active = {}
     clients = set()
     tree = Tree(root)
+
+    def drain():
+        nonlocal tree
+        try:
+            tree.drain(state, active)
+        except WatchOverflow:
+            log(state, gap='inotify overflow', operation_ids=sorted(op for op, _ in active.values()))
+            replacement = Tree(root)
+            os.close(tree.fd)
+            tree = replacement
+
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
             listener.bind(str(path))
@@ -166,10 +195,13 @@ def observe(root, state):
             next_sample = 0
             while True:
                 if time.monotonic() >= next_sample:
-                    publish_usage(state)
+                    try:
+                        publish_usage(state)
+                    except (OSError, KeyError, ValueError, StopIteration) as error:
+                        log(state, gap=f'Pod usage sample unavailable: {error}')
                     next_sample = time.monotonic() + 1
                 ready, _, _ = select.select([listener, tree.fd, *clients], [], [], max(0, next_sample-time.monotonic()))
-                tree.drain(state, active)
+                drain()
                 for peer in ready:
                     if peer is listener:
                         client, _ = listener.accept()
@@ -183,7 +215,7 @@ def observe(root, state):
                                 continue
                         except OSError:
                             pass
-                        tree.drain(state, active)
+                        drain()
                         active.pop(peer, None)
                         clients.remove(peer)
                         peer.close()

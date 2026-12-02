@@ -250,6 +250,26 @@ class FullDiskRegressionTest(unittest.TestCase):
                                                  expected_pod_uid='uid')
             self.assertEqual([path.name for path in Path(directory).iterdir()], [operation + '.started'])
 
+    def test_supervisor_checks_durable_stop_before_launch(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import sandbox_v2
+        operation = 'e6ded09d-f783-4ce8-98e9-dbfca68884f1'
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            (state / (operation + '.stop')).touch()
+            with patch.object(sandbox_v2, 'OPERATION_DIRECTORY', directory), \
+                 patch.dict('os.environ', {'AIDASH_POD_UID': 'uid'}), \
+                 patch.object(sandbox_v2, 'process_start_time', return_value=42), \
+                 patch('signal.signal'), patch.object(sandbox_v2, 'run_supervised') as launch:
+                result = sandbox_v2.supervise_command(operation, 'run', '.', 'true', 5, True,
+                                                     expected_pod_uid='uid', record_changes=False)
+            launch.assert_not_called()
+            self.assertEqual(result['status'], 'stopped')
+            self.assertEqual(json.loads((state / (operation + '.json')).read_text()), result)
+
     def test_completed_operation_bookkeeping_is_released(self):
         import tempfile
         from pathlib import Path
@@ -288,24 +308,27 @@ class FullDiskRegressionTest(unittest.TestCase):
                 initialize_system_root(image, store, reset=True)
             self.assertTrue((store / 'rootfs' / 'new').exists())
 
-    def test_full_disk_releases_reserve_and_retries_tracking(self):
+    def test_full_disk_releases_reserve_and_retries_recording(self):
         import errno
+        import json
+        import os
         import tempfile
         from pathlib import Path
-        from sandbox_v2 import disk_tolerant_track
+        from unittest.mock import patch
+        from system_changes import log
         with tempfile.TemporaryDirectory() as directory:
-            reserve = Path(directory) / 'reserve'
+            state = Path(directory)
+            reserve = state / '.space-reserve'
             reserve.write_bytes(b'space')
-            calls = []
-            def tracker():
-                calls.append(1)
+            original = os.open
+            def open_log(*args):
                 if reserve.exists():
                     raise OSError(errno.ENOSPC, 'full')
-            self.assertTrue(disk_tolerant_track(tracker, reserve))
-            self.assertEqual(len(calls), 2)
+                return original(*args)
+            with patch('system_changes.os.open', side_effect=open_log):
+                log(state, gap='overflow')
+            self.assertEqual(json.loads((state / 'changes.jsonl').read_text())['gap'], 'overflow')
             self.assertFalse(reserve.exists())
-            self.assertFalse(disk_tolerant_track(lambda: (_ for _ in ()).throw(OSError(errno.ENOSPC, 'full')), reserve))
-            self.assertFalse(disk_tolerant_track(lambda: (_ for _ in ()).throw(OSError(errno.EDQUOT, 'quota')), reserve))
 
 
 class ImageEnvironmentRegressionTest(unittest.TestCase):
@@ -1958,7 +1981,7 @@ class LeadReviewRegressionTest(unittest.TestCase):
                         self.assertEqual(controller.stop_background(self.op)['status'], 'interrupted')
                 self.assertFalse(any('stop' in call.args[0] for call in kube.call_args_list))
 
-    def test_interrupted_docker_waits_out_the_window_once_and_still_looks_afterwards(self):
+    def test_interrupted_docker_installs_the_fence_and_checks_again_on_later_stops(self):
         import itertools
         import json
         import tempfile
@@ -1982,7 +2005,7 @@ class LeadReviewRegressionTest(unittest.TestCase):
             with patch('time.sleep') as sleep:
                 with patch('time.monotonic', side_effect=itertools.count(step=.5).__next__):
                     controller.stop_background(self.op)
-                    self.assertTrue(sleep.called)
+                    self.assertFalse(sleep.called)
                     sleep.reset_mock()
                     self.assertEqual(controller.stop_background(self.op)['status'], 'interrupted')
                     self.assertFalse(sleep.called)
@@ -4904,26 +4927,16 @@ class DockerLateStartFenceTest(unittest.TestCase):
             self.assertFalse(any('stop' in args for args in calls))
             self.assertFalse(claim_operation(self.op, claims), 'a late supervisor could still start the command')
 
-    def test_a_started_supervisor_that_stays_absent_for_the_whole_window_has_finished(self):
+    def test_an_unpublished_supervisor_is_stopped_by_the_persistent_fence(self):
         import tempfile
         with tempfile.TemporaryDirectory() as directory:
             controller, calls, _ = self._fixture(directory, running=False, started=True)
             with self._clock():
                 self.assertEqual(controller._stop_command(self.op)['status'], 'interrupted')
-            self.assertGreaterEqual(self.now[0], 10)
+            self.assertEqual(self.now[0], 0)
             self.assertFalse(any('stop' in args for args in calls))
             # Result files of a Docker command are never evidence that it finished.
             self.assertFalse(any('result' in args for args in calls))
-
-    def test_a_started_supervisor_that_publishes_its_marker_late_is_still_stopped(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as directory:
-            controller, calls, _ = self._fixture(directory, running=lambda poll: poll >= 4, started=True)
-            with self._clock():
-                result = controller._stop_command(self.op)
-            self.assertEqual(result['status'], 'stopping')
-            self.assertLess(self.now[0], 10)
-            self.assertTrue(any('stop' in args for args in calls))
 
     def test_a_running_supervisor_is_still_stopped(self):
         import tempfile

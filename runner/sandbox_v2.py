@@ -359,29 +359,6 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
     return finish({'status': 'termination_unconfirmed'})
 
 
-def disk_tolerant_track(action, reserve, on_full=None):
-    import errno
-    try:
-        action()
-        return True
-    except OSError as error:
-        if error.errno not in (errno.ENOSPC, errno.EDQUOT):
-            raise
-    if on_full is not None:
-        on_full.set()
-    try:
-        os.unlink(reserve)
-    except FileNotFoundError:
-        pass
-    try:
-        action()
-        return True
-    except OSError as error:
-        if error.errno not in (errno.ENOSPC, errno.EDQUOT):
-            raise
-        return False
-
-
 def supervise_command(operation_id, run_id, cwd, code, timeout, docker_enabled, *, expected_pod_uid,
                       record_changes=True, output_limit=8388608, notify_left=None, left_auth=None, capture_tail=False,
                       notify_started=None):
@@ -480,7 +457,10 @@ def supervise_command(operation_id, run_id, cwd, code, timeout, docker_enabled, 
                                 on_started=notify_started)
     finally:
         if observer is not None:
-            observer.close()
+            try:
+                observer.close()
+            except OSError:
+                pass
     result.update(operation_id=left_id if adopted else operation_id, run_id=run_id,
                   protocol_version=HELPER_PROTOCOL)
     if left_auth:
@@ -654,23 +634,23 @@ def claim_operation(operation_id, directory='/scratch-system/operations', *, own
     validate_operation_id(operation_id)
     directory = Path(directory)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        fd = os.open(directory / (operation_id + '.started'),
-                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    except FileExistsError:
-        if owner is None:
-            return False
-        fd = os.open(directory / (operation_id + '.started'), os.O_RDONLY | os.O_NOFOLLOW)
-        try:
-            return os.read(fd, 512) == owner.encode()
-        finally:
-            os.close(fd)
-    try:
+    import tempfile
+    target = directory / (operation_id + '.started')
+    # link() publishes a fully initialized owner atomically without replacing
+    # an earlier claim. A retried request can immediately read its token.
+    with tempfile.NamedTemporaryFile(dir=directory) as pending:
         if owner is not None:
-            os.write(fd, owner.encode())
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+            pending.write(owner.encode())
+        pending.flush()
+        os.fsync(pending.fileno())
+        try:
+            os.link(pending.name, target)
+        except FileExistsError:
+            if owner is None:
+                return False
+            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, 'rb') as existing:
+                return existing.read(512) == owner.encode()
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
@@ -926,15 +906,18 @@ if __name__ == '__main__':
         operations = json.load(sys.stdin)
         print(json.dumps(read_background_results(operations, sys.argv[2], int(sys.argv[3])), separators=(',', ':')))
         raise SystemExit(0)
-    if len(sys.argv) in (3, 4) and sys.argv[1] == 'claim':
+    if len(sys.argv) in (3, 4, 5) and sys.argv[1] == 'claim':
         import json
         owner = os.environ['AIDASH_POD_UID']
-        if len(sys.argv) == 4:
-            if sys.argv[3] != owner:
-                raise ValueError('Execution Pod identity changed')
-            validate_operation_id(sys.argv[2])
+        if len(sys.argv) >= 4 and sys.argv[3] != owner:
+            raise ValueError('Execution Pod identity changed')
+        validate_operation_id(sys.argv[2])
+        if len(sys.argv) == 5 and sys.argv[4] != 'recover':
+            raise ValueError('invalid operation claim')
+        created = claim_operation(sys.argv[2], owner=owner)
+        if created or len(sys.argv) == 4:
             Path(OPERATION_DIRECTORY, sys.argv[2] + '.stop').touch(mode=0o600, exist_ok=True)
-        print(json.dumps({'created': claim_operation(sys.argv[2], owner=owner)}))
+        print(json.dumps({'created': created}))
         raise SystemExit(0)
     if len(sys.argv) == 6 and sys.argv[1] == 'output':
         import json
