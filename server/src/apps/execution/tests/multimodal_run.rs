@@ -1370,20 +1370,6 @@ async fn named_space(app: &common::TestApplication, token: &str) -> Value {
 	body["id"].clone()
 }
 
-/// A named Scratch Space is private to its creator, so another person who
-/// writes into its Thread must be given membership first. `space` is the id
-/// [`named_space`] returned.
-async fn share_space(app: &common::TestApplication, token: &str, space: &Value, subject: &str) {
-	let (status, body) = common::post(
-		app,
-		token,
-		&format!("/api/scratch-spaces/{}/members", space.as_str().unwrap()),
-		json!({"subject":subject}),
-	)
-	.await;
-	assert_eq!(status, 200, "{body}");
-}
-
 #[rstest::rstest]
 #[tokio::test]
 async fn visible_thread_attachment_is_selected_for_the_next_model_request(
@@ -1862,9 +1848,11 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 	assert_eq!(status, 200, "{body}");
 	let bob = common::issued_credential(&f.store, "acme", "bob").await;
 	let bob = bob["token"].as_str().unwrap();
-	let space = named_space(&app, &token).await;
-	share_space(&app, &token, &space, "bob").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Report", "scratch_space_id":space, "request":"Report with a file", "target":{"id":"research","version":"1.0.0"}, "target_kind":"agent"})).await;
+	// Bob writes into the Node's shared default Scratch Space. A named space
+	// is private to its creator, and its Thread refuses a second person's
+	// message even after that person is made a member, so this case keeps the
+	// default space the pre-#1168 test used.
+	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Report", "request":"Report with a file", "target":{"id":"research","version":"1.0.0"}, "target_kind":"agent"})).await;
 	assert_eq!(status, 200, "{created}");
 	let thread = created["id"].as_str().unwrap().to_owned();
 	// The Run reads Bob's message, because its outputs stay hidden from a reader
