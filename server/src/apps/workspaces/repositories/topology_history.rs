@@ -77,7 +77,7 @@ async fn frame(
 				.from(Alias::new("tasks"))
 				.and_where(Expr::col("thread_id").eq(Expr::value(id)))
 				.and_where(Expr::col("parent_id").is_null())
-				.and_where(Expr::col("created_at").lte(at))
+				.and_where(Expr::col("created_at").lte(Expr::value(at)))
 				.order_by(Alias::new("created_at"), Order::Desc)
 				.limit(1)
 				.to_string(PostgresQueryBuilder),

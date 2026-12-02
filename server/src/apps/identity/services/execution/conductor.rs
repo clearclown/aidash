@@ -1,5 +1,6 @@
 //! Conductor tools execute under the requester's live lease. The Root Task row
 //! serializes Goal edits, team revisions and the creation of Entry Point work.
+#[path = "conductor/teams.rs"]
 pub(crate) mod teams;
 use super::{Access, WorkerAuthority};
 use crate::{

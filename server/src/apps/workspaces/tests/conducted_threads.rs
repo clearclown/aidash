@@ -689,3 +689,36 @@ async fn a_request_only_start_needs_a_task_model_before_creating_a_card(
 
 #[path = "conductor_scenarios.rs"]
 mod scenarios;
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_cluster_is_refused_as_a_registry_kind(#[future] endpoint: EndpointFixture) {
+	let app = endpoint.await;
+	let token = node_owner(&app).await;
+	let (status, body) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/registry",
+		json!({
+			"id":"retired-cluster","version":"1.0.0","kind":"cluster",
+			"name":{"en":"Retired cluster"},"description":{"en":"A Coordinator with members"},
+			"config":{"coordinator":{"id":"research","version":"1.0.0"}}
+		}),
+	)
+	.await;
+	assert!((400..500).contains(&status), "{body}");
+	assert!(
+		body.to_string().contains("unsupported Registry kind"),
+		"{body}"
+	);
+	let (status, get) = request(
+		&app,
+		&token,
+		"GET",
+		"/api/registry/retired-cluster/1.0.0",
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 404, "{get}");
+}
