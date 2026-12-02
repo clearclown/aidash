@@ -623,13 +623,7 @@ impl ExecutionStore for Backend {
 				.remove(key),
 		})
 	}
-	async fn invocation_not_delivered(
-		&self,
-		_run: &Run,
-		token: Uuid,
-		key: &str,
-		failure: &Value,
-	) -> Result<u32> {
+	async fn invocation_not_delivered(&self, _run: &Run, token: Uuid, key: &str) -> Result<u32> {
 		assert_eq!(token, self.0.token);
 		self.0
 			.invocation_delivery_pending
@@ -639,13 +633,6 @@ impl ExecutionStore for Backend {
 		let mut counts = self.0.invocation_delivery_counts.lock().unwrap();
 		let count = counts.entry(key.into()).or_default();
 		*count += 1;
-		if *count > aidash_domain::semantic::OUTAGE_RETRIES {
-			self.0
-				.invocations
-				.lock()
-				.unwrap()
-				.insert(key.into(), ("COMPLETED".into(), Some(failure.clone())));
-		}
 		Ok(*count)
 	}
 	async fn invocation_answer_lost(&self, _run: &Run, token: Uuid, key: &str) -> Result<()> {
@@ -2063,16 +2050,14 @@ async fn refused_tool_call_is_a_model_correctable_result(fixture: Fixture) {
 
 #[rstest]
 #[tokio::test]
-async fn a_node_that_did_not_answer_before_the_effect_is_retried_then_returned_to_the_model(
-	fixture: Fixture,
-) {
+async fn a_node_that_did_not_answer_before_the_effect_remains_retryable(fixture: Fixture) {
 	let node = "aidash://other/sibling";
 	let unreachable = || Error::NodeUnreachable {
 		node: node.into(),
 		after_effect: false,
 	};
-	// Arrange / Act: five retries, each journaled like a request not delivered.
-	for count in 1..=aidash_domain::semantic::OUTAGE_RETRIES {
+	// The call remains pending beyond the five short retries.
+	for count in 1..=6 {
 		let retry = Executor::tool_delivery_result(
 			&fixture.backend,
 			&fixture.run,
@@ -2100,27 +2085,6 @@ async fn a_node_that_did_not_answer_before_the_effect_is_retried_then_returned_t
 		assert_eq!(seen, count);
 		assert!(message.contains(node), "{message}");
 	}
-	// The sixth failure goes back to the model, naming the Node.
-	let result = Executor::tool_delivery_result(
-		&fixture.backend,
-		&fixture.run,
-		fixture.backend.0.token,
-		"call",
-		DeliveredTool {
-			name: "task_delegate",
-			arguments: &Value::Null,
-			index: 0,
-			replay_safe: true,
-		},
-		(Err(unreachable()), None),
-	)
-	.await
-	.unwrap();
-	assert_eq!(result["error"]["kind"], "not_delivered");
-	assert!(
-		result["error"]["message"].as_str().unwrap().contains(node),
-		"{result}"
-	);
 }
 
 #[rstest]

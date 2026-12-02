@@ -609,7 +609,7 @@ async fn plugin_call_definitive_and_retryable_results_are_classified() {
 	fixture.fake.set_mode(Mode::RateCall);
 	let limited = fixture.call("alpha", &digest(&alpha()), json!({})).await;
 	assert!(
-		matches!(limited, Err(Error::ToolNotDelivered { retry_after: Some(delay), .. }) if delay == Duration::from_secs(32))
+		matches!(limited, Err(Error::ToolNotDelivered { retry_after: Some(delay), .. }) if delay == Duration::from_secs(60))
 	);
 	fixture.fake.set_mode(Mode::UnreadableCall);
 	assert!(matches!(

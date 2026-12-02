@@ -403,15 +403,9 @@ impl ExecutionStore for RunStore {
 			unexecuted: false,
 		})
 	}
-	async fn invocation_not_delivered(
-		&self,
-		run: &Run,
-		token: Uuid,
-		key: &str,
-		failure: &Value,
-	) -> Result<u32> {
+	async fn invocation_not_delivered(&self, run: &Run, token: Uuid, key: &str) -> Result<u32> {
 		self.store
-			.invocation_not_delivered(&self.scope, run, token, key, failure)
+			.invocation_not_delivered(&self.scope, run, token, key)
 			.await
 			.map_err(Into::into)
 	}

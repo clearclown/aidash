@@ -638,22 +638,12 @@ impl ExecutionStore for Bench {
 			unexecuted: true,
 		})
 	}
-	async fn invocation_not_delivered(
-		&self,
-		_run: &Run,
-		token: Uuid,
-		key: &str,
-		failure: &Value,
-	) -> Result<u32> {
+	async fn invocation_not_delivered(&self, _run: &Run, token: Uuid, key: &str) -> Result<u32> {
 		assert_eq!(token, self.0.token);
 		let mut journal = self.0.journal.lock().unwrap();
 		let entry = journal.get_mut(key).unwrap();
 		entry.delivery_failures += 1;
 		entry.delivery_pending = true;
-		if entry.delivery_failures > aidash_domain::semantic::OUTAGE_RETRIES {
-			entry.status = "COMPLETED";
-			entry.result = Some(failure.clone());
-		}
 		Ok(entry.delivery_failures)
 	}
 	async fn invocation_refused(
@@ -1682,10 +1672,10 @@ async fn sequential_tool_error_is_recorded_for_the_model() {
 }
 
 #[tokio::test]
-async fn a_batch_retries_not_delivered_calls_then_records_exhaustion() {
+async fn a_batch_retries_not_delivered_calls_and_recovers_without_replaying_its_sibling() {
 	let lab = Lab::new(|_, call| {
 		async move {
-			if call.path == "p1" {
+			if call.path == "p1" && call.attempt <= 6 {
 				Err(Error::ToolNotDelivered {
 					message: "connection refused".into(),
 					retry_after: None,
@@ -1702,24 +1692,15 @@ async fn a_batch_retries_not_delivered_calls_then_records_exhaustion() {
 		2,
 		Some(ToolSlots::new(2)),
 	);
-	for count in 1..=aidash_domain::semantic::OUTAGE_RETRIES {
+	for count in 1..=6 {
 		let result = advance(&bench, &mut run).await;
 		assert!(matches!(result, Err(Error::ToolRetry { count: actual, .. }) if actual == count));
 		run = bench.admitted_run();
 	}
 	advance(&bench, &mut run).await.unwrap();
 	assert_eq!(lab.attempts(&key(&run, 0)), 1);
-	assert_eq!(lab.attempts(&key(&run, 1)), 6);
-	assert_eq!(
-		adopted(&run),
-		expected(&[
-			(0, read("p0")),
-			(
-				1,
-				json!({"error":{"kind":"not_delivered","message":"connection refused"}})
-			)
-		])
-	);
+	assert_eq!(lab.attempts(&key(&run, 1)), 7);
+	assert_eq!(adopted(&run), expected(&[(0, read("p0")), (1, read("p1"))]));
 }
 
 #[tokio::test]

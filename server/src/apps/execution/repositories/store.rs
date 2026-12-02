@@ -4646,7 +4646,6 @@ impl Store {
 		run: &Run,
 		worker: Uuid,
 		key: &str,
-		failure: &Value,
 	) -> Result<u32> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
 		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
@@ -4672,18 +4671,6 @@ impl Store {
 		.await?;
 		let count = u32::try_from(count)
 			.map_err(|_| Error::Conflict("invalid tool delivery count".into()))?;
-		if count > aidash_domain::semantic::OUTAGE_RETRIES
-			&& InvocationRecord::complete(tx.as_mut(), run.id, key, failure).await?
-		{
-			event_records::append_run(
-				tx.as_mut(),
-				run.id,
-				(run.is_local(self.deployment.as_str())).then_some(run.thread_id),
-				"tool.completed",
-				json!({"run_id":run.id,"idempotency_key":key,"result":failure}),
-			)
-			.await?;
-		}
 		tx.commit().await?;
 		Ok(count)
 	}

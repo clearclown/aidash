@@ -113,19 +113,12 @@ impl<'a> Executor<'a> {
 				message,
 				retry_after,
 			}) => {
-				let failure = json!({"error":{"kind":"not_delivered","message":message}});
-				let count = store
-					.invocation_not_delivered(run, token, key, &failure)
-					.await?;
-				if count > aidash_domain::semantic::OUTAGE_RETRIES {
-					Ok(failure)
-				} else {
-					Err(Error::ToolRetry {
-						message,
-						count,
-						retry_after,
-					})
-				}
+				let count = store.invocation_not_delivered(run, token, key).await?;
+				Err(Error::ToolRetry {
+					message,
+					count,
+					retry_after,
+				})
 			}
 			Err(error) if error.answer_may_be_lost() => {
 				store.invocation_answer_lost(run, token, key).await?;

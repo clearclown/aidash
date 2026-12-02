@@ -426,16 +426,34 @@ pub async fn recover(
 		&& current.control != RunControl::Cancelled
 		&& !current.state.failure_delivery()
 	{
-		let backoff = std::time::Duration::from_secs(2_u64.pow(count.min(5)));
-		let delay = backoff.max(
-			retry_after
-				.unwrap_or_default()
-				.min(std::time::Duration::from_secs(32)),
-		);
-		current.recovery.retry = Some(RetryState {
-			count,
-			at: now + chrono::Duration::seconds(delay.as_secs() as i64),
+		let started_at = track_outage(&mut current, "Tool endpoint", now).started_at;
+		let deadline = started_at + aidash_domain::run_state::OUTAGE_BOUND;
+		let backoff = if count <= OUTAGE_RETRIES {
+			2_i64.pow(count)
+		} else {
+			300
+		};
+		// Each persisted retry gets independent jitter. A service's stated
+		// minimum always wins, including when it exceeds our 24-hour bound.
+		let permille = 800 + (Uuid::new_v4().as_u128() % 401) as i64;
+		let local = chrono::Duration::milliseconds(backoff * permille);
+		let minimum = retry_after.map_or(Some(chrono::Duration::zero()), |delay| {
+			chrono::Duration::from_std(delay).ok()
 		});
+		let next = minimum.and_then(|min| now.checked_add_signed(min.max(local)));
+		let Some(at) = next.filter(|at| *at <= deadline) else {
+			store
+				.pause(
+					&current,
+					token,
+					message,
+					"execution.service_unavailable",
+					None,
+				)
+				.await?;
+			return Ok(false);
+		};
+		current.recovery.retry = Some(RetryState { count, at });
 		current.error = Some(message.clone());
 		store.save(&current, token, "execution.retrying").await?;
 		return Ok(true);

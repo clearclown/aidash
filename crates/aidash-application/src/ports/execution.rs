@@ -266,16 +266,9 @@ pub trait ExecutionStore: Send + Sync {
 		input: &Value,
 		replay_safe: bool,
 	) -> Result<InvocationOutcome>;
-	/// Record a not-delivered attempt under the lease. When the retry budget is
-	/// exhausted, atomically complete the invocation with `failure` so a crash
-	/// before the next step cannot dispatch an extra attempt.
-	async fn invocation_not_delivered(
-		&self,
-		_run: &Run,
-		_token: Uuid,
-		_key: &str,
-		_failure: &Value,
-	) -> Result<u32> {
+	/// Record an undelivered attempt under the lease. The operation stays pending
+	/// until it succeeds or its Run stops.
+	async fn invocation_not_delivered(&self, _run: &Run, _token: Uuid, _key: &str) -> Result<u32> {
 		Err(crate::Error::Invalid(
 			"tool delivery journal unavailable".into(),
 		))
