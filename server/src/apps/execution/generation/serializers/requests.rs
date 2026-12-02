@@ -15,5 +15,9 @@ pub struct PolicyUpdate {
 pub struct AssignInput {
 	pub(crate) policy_id: String,
 	pub(crate) reason: String,
+	/// The model and reasoning effort for a Task without one, used when the
+	/// policy leaves the model to each Task start (#1154).
+	#[serde(default)]
+	pub(crate) task_model: Option<aidash_domain::TaskModel>,
 }
 pub use aidash_domain::generation::requests::Usage;

@@ -14,12 +14,6 @@ pub struct Upload {
 	pub digest: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Chunk {
-	pub offset: u64,
-	pub data: String,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Reference {
 	pub reference_id: Uuid,
 	pub revision: i64,
@@ -32,53 +26,34 @@ pub struct Reference {
 	pub original: Option<MountedFile>,
 	pub extraction: Option<MountedFile>,
 	pub extraction_state: Option<String>,
+	/// Why the extraction waits or failed, such as which Runner volume is full.
+	#[serde(default)]
+	pub extraction_reason: Option<String>,
 	/// Pages of a PDF, counted from 1, whose text an Agent cannot read.
 	pub pages_without_text: Vec<u32>,
+	/// Pages, counted from 1, that took longer than their time to extract and
+	/// were skipped; their slot in the extracted text says so (#1168 decision 6).
+	#[serde(default)]
+	pub skipped_pages: Vec<u32>,
 	pub page_count: Option<u32>,
 }
-/// One document of a bulk add. The server works out its type and digest.
+/// Make a finished upload (ADR 0168) a Reference file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct BatchFile {
-	pub path: String,
-	pub data: String,
+pub struct FromUpload {
+	pub upload_id: Uuid,
+	/// Where this document sits in a Reference set, such as `backend/api.md`.
+	/// Defaults to the uploaded file name.
+	pub path: Option<String>,
 }
-/// What happened to one document of a bulk add.
+/// The Reference file a finished upload became.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct BatchOutcome {
-	pub path: String,
-	pub reference: Option<Reference>,
+pub struct Added {
+	pub reference: Reference,
 	/// An existing Reference with the same content was returned.
 	pub reused: bool,
-	/// Another path in this request holds the same content.
-	pub duplicate_of: Option<String>,
-	pub error: Option<String>,
-}
-impl BatchOutcome {
-	pub fn added(path: String, reference: Reference, reused: bool) -> Self {
-		Self {
-			path,
-			reference: Some(reference),
-			reused,
-			duplicate_of: None,
-			error: None,
-		}
-	}
-	pub fn refused(path: String, error: &str) -> Self {
-		Self {
-			path,
-			reference: None,
-			reused: false,
-			duplicate_of: None,
-			error: Some(error.to_owned()),
-		}
-	}
-}
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct BatchResult {
-	pub files: Vec<BatchOutcome>,
-	/// Entries ready to paste into a `reference_attachments` Source.
-	pub references: Vec<crate::capabilities::ReferenceAttachment>,
+	/// The entry to paste into a `reference_attachments` Source.
+	pub attachment: crate::capabilities::ReferenceAttachment,
 }
 /// How a committed original becomes readable, decided by its content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +73,53 @@ pub fn readability(bytes: &[u8]) -> Readability {
 		Readability::Text
 	} else {
 		Readability::Unsupported
+	}
+}
+/// Decides [`Readability`] from an original read in parts, so a large file is
+/// never held whole (#1168). The first part decides a parser file by its magic
+/// bytes; text must be UTF-8 without NUL across every part.
+#[derive(Debug, Default)]
+pub struct ReadabilityCheck {
+	started: bool,
+	decided: Option<Readability>,
+	/// The bytes of a UTF-8 character a part boundary cut.
+	tail: Vec<u8>,
+}
+impl ReadabilityCheck {
+	/// Feed the next part; `Some` once the answer no longer depends on the rest.
+	pub fn feed(&mut self, part: &[u8]) -> Option<Readability> {
+		if self.decided.is_some() {
+			return self.decided;
+		}
+		if !self.started {
+			self.started = true;
+			if part.starts_with(b"%PDF-") || part.starts_with(ZIP_MAGIC) {
+				self.decided = Some(Readability::Parser);
+				return self.decided;
+			}
+		}
+		if part.contains(&0) {
+			self.decided = Some(Readability::Unsupported);
+			return self.decided;
+		}
+		let mut bytes = std::mem::take(&mut self.tail);
+		bytes.extend_from_slice(part);
+		match std::str::from_utf8(&bytes) {
+			Ok(_) => {}
+			Err(error) if error.error_len().is_none() => {
+				self.tail = bytes[error.valid_up_to()..].to_vec();
+			}
+			Err(_) => self.decided = Some(Readability::Unsupported),
+		}
+		self.decided
+	}
+	/// The answer once every part was fed.
+	pub fn finish(self) -> Readability {
+		self.decided.unwrap_or(if self.tail.is_empty() {
+			Readability::Text
+		} else {
+			Readability::Unsupported
+		})
 	}
 }
 /// The type recorded for a file that arrived without a declared one.
@@ -120,9 +142,19 @@ pub fn text_bytes(data: &Value) -> u64 {
 		size(&data["extraction"])
 	}
 }
-pub fn validate_upload(input: &Upload, maximum: u64) -> Result<()> {
+/// The types a Reference original is recorded with.
+pub fn is_reference_media_type(media_type: &str) -> bool {
+	matches!(
+		media_type,
+		"application/pdf"
+			| "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+			| "text/plain"
+	)
+}
+/// A Reference file has no size cap: the Tenant's storage bounds it (#1168
+/// decision 5). The name, digest and type must still be ones a Source can bind.
+pub fn validate_upload(input: &Upload) -> Result<()> {
 	if input.size == 0
-		|| input.size > maximum
 		|| input.name.is_empty()
 		|| input.name.len() > 255
 		|| input.name.chars().any(char::is_control)
@@ -133,23 +165,11 @@ pub fn validate_upload(input: &Upload, maximum: u64) -> Result<()> {
 			.digest
 			.bytes()
 			.all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-		|| !matches!(
-			input.media_type.as_str(),
-			"application/pdf"
-				| "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-				| "text/plain"
-		) {
-		return Err(Error::Invalid("REFERENCE_UPLOAD_LIMIT".into()));
+		|| !is_reference_media_type(&input.media_type)
+	{
+		return Err(Error::Invalid("INVALID_REFERENCE_UPLOAD".into()));
 	}
 	Ok(())
-}
-pub fn valid_chunk(offset: u64, maximum: u64, bytes: &[u8]) -> bool {
-	!bytes.is_empty()
-		&& bytes.len() <= 4 << 20
-		&& bytes.len() as u64 == maximum.saturating_sub(offset).min(4 << 20)
-		&& offset
-			.checked_add(bytes.len() as u64)
-			.is_some_and(|end| end <= maximum)
 }
 pub fn view(record: &Record) -> serde_json::Result<Reference> {
 	let input: Upload = serde_json::from_value(record.data["input"].clone())?;
@@ -165,7 +185,10 @@ pub fn view(record: &Record) -> serde_json::Result<Reference> {
 		original: serde_json::from_value(record.data["original"].clone())?,
 		extraction: serde_json::from_value(record.data["extraction"].clone())?,
 		extraction_state: record.data["extraction_state"].as_str().map(str::to_owned),
+		extraction_reason: record.data["extraction_reason"].as_str().map(str::to_owned),
 		pages_without_text: serde_json::from_value(record.data["pages_without_text"].clone())
+			.unwrap_or_default(),
+		skipped_pages: serde_json::from_value(record.data["skipped_pages"].clone())
 			.unwrap_or_default(),
 		page_count: record.data["page_count"].as_u64().map(|pages| pages as u32),
 	})
@@ -181,27 +204,9 @@ pub fn next_receipt_cursor(receipts: &[(Uuid, Value)]) -> Uuid {
 	receipts.last().map_or_else(Uuid::nil, |(id, _)| *id)
 }
 
-/// Room in the parser's output for everything except the escaped text: its
-/// state and the list of pages without text.
-pub const OUTPUT_OVERHEAD: u64 = 2048;
-pub fn text_budget(record: &Record, maximum: usize, output: u64) -> u64 {
-	record.data["text_budget"]
-		.as_u64()
-		.unwrap_or_else(|| (maximum as u64).min(output.saturating_sub(OUTPUT_OVERHEAD) / 6))
-}
+/// Whether an extraction state is one a Reference file settles in.
 pub fn extraction_state_supported(state: &str) -> bool {
-	matches!(
-		state,
-		"ready"
-			| "text_limit"
-			| "non_extractable"
-			| "unsupported"
-			| "malformed"
-			| "encrypted"
-			| "page_limit"
-			| "file_limit"
-			| "expanded_size_limit"
-	)
+	crate::capabilities::extraction::state_supported(state)
 }
 #[cfg(test)]
 mod tests;

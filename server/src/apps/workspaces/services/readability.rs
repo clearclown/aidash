@@ -34,8 +34,10 @@ impl Reader {
 		}
 		media_type.starts_with("audio/")
 			&& !matches!(media_type, "audio/wav" | "audio/x-wav")
+			// Any audio the decoder reads converts (#1168): its WAV size follows
+			// from the decoder's duration bound.
 			&& duration_ms.is_some_and(|ms| {
-				ms >= 0 && (ms as u64).saturating_mul(32).saturating_add(44) <= 8 * 1024 * 1024
+				u64::try_from(ms).is_ok_and(|ms| ms <= aidash_integrations::media::MAX_AUDIO_MILLIS)
 			}) && model.require_media_types(["audio/wav"]).is_ok()
 	}
 	fn from_entry(
@@ -51,7 +53,10 @@ impl Reader {
 				b.binding.kind == BindingKind::Tool
 					&& b.binding.target.registry_deployment == node
 					&& b.binding.target.id == "aidash.attachment_copy"
-					&& matches!(b.binding.target.version.as_str(), "1.0.0" | "1.0.1")
+					&& matches!(
+						b.binding.target.version.as_str(),
+						"1.0.0" | "1.0.1" | "1.1.0"
+					)
 			})
 		});
 		let model = agent
@@ -210,9 +215,9 @@ mod tests {
 	use serde_json::json;
 
 	fn fixture() -> (Entry, HashMap<(String, String), Entry>) {
-		let mut agent: Entry = serde_json::from_value(json!({"id":"agent", "version":"1.0.0", "kind":"agent", "name":{"en":"Agent"}, "description":{"en":"Agent"}, "schema":{}, "config":{"schema_version":1,"instructions":"Work", "model":{"id":"model", "version":"1.0.0"}}})).unwrap();
+		let mut agent: Entry = serde_json::from_value(json!({"id":"agent", "version":"1.0.0", "kind":"agent", "name":{"en":"Agent"}, "description":{"en":"Agent"}, "schema":{}, "config":{"instructions":"Work", "model":{"id":"model", "version":"1.0.0"}}})).unwrap();
 		agent.normalize_agent("aidash://local").unwrap();
-		let model: Entry = serde_json::from_value(json!({"id":"model", "version":"1.0.0", "kind":"model", "name":{"en":"Model"}, "description":{"en":"Model"}, "schema":{}, "config":{"provider":"openai_compatible", "model_id":"example", "projection_versions":["legacy","ordered"], "endpoint":"https://example.com", "context_window":128000, "modalities":["text","image","audio"], "media_routes":[{"tag":"route", "formats":["image/png", "wav"], "source":"fixture", "verified_at":Utc::now()-Duration::hours(1), "expires_at":Utc::now()+Duration::hours(1)}], "cost":{}}})).unwrap();
+		let model: Entry = serde_json::from_value(json!({"id":"model", "version":"1.0.0", "kind":"model", "name":{"en":"Model"}, "description":{"en":"Model"}, "schema":{}, "config":{"provider":"openai_compatible", "model_id":"example", "endpoint":"https://example.com", "context_window":128000, "modalities":["text","image","audio"], "media_routes":[{"tag":"route", "formats":["image/png", "wav"], "source":"fixture", "verified_at":Utc::now()-Duration::hours(1), "expires_at":Utc::now()+Duration::hours(1)}], "cost":{}}})).unwrap();
 		(
 			agent,
 			[((model.id.clone(), model.version.clone()), model)].into(),

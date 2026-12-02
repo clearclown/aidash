@@ -144,20 +144,11 @@ fn federation_registration_retains_the_previous_undocumented_peer_protocol() {
 		("POST", "/federation/v0.1/scoped/execution/grants/verify"),
 		("POST", "/federation/v0.1/scoped/execution/inspect"),
 		("POST", "/federation/v0.1/scoped/execution/status"),
-		("POST", "/federation/v0.1/scoped/files/chunk"),
-		("POST", "/federation/v0.1/scoped/files/commit"),
-		("POST", "/federation/v0.1/scoped/files/describe"),
-		("POST", "/federation/v0.1/scoped/files/negotiate"),
-		("POST", "/federation/v0.1/scoped/files/prepare"),
-		("POST", "/federation/v0.1/scoped/files/recipients"),
-		("POST", "/federation/v0.1/scoped/files/status"),
 		("POST", "/federation/v0.1/scoped/generation/cancel"),
 		("POST", "/federation/v0.1/scoped/generation/describe"),
 		("POST", "/federation/v0.1/scoped/generation/prepare"),
 		("POST", "/federation/v0.1/scoped/graph"),
 		("POST", "/federation/v0.1/scoped/previews/inspect"),
-		("POST", "/federation/v0.1/scoped/previews/release"),
-		("POST", "/federation/v0.1/scoped/previews/retain"),
 		("POST", "/federation/v0.1/scoped/previews/tickets"),
 		("POST", "/federation/v0.1/scoped/registry/verify"),
 		("POST", "/federation/v0.1/scoped/semantic/query"),
@@ -193,6 +184,17 @@ fn federation_registration_retains_the_previous_undocumented_peer_protocol() {
 		("POST", "/federation/v0.1/offers"),
 		("POST", "/federation/v0.1/thread"),
 		("POST", "/api/remote"),
+		// The Working Area transfer and preview-retention protocol left with
+		// the Working Area (ADR 0162).
+		("POST", "/federation/v0.1/scoped/files/chunk"),
+		("POST", "/federation/v0.1/scoped/files/commit"),
+		("POST", "/federation/v0.1/scoped/files/describe"),
+		("POST", "/federation/v0.1/scoped/files/negotiate"),
+		("POST", "/federation/v0.1/scoped/files/prepare"),
+		("POST", "/federation/v0.1/scoped/files/recipients"),
+		("POST", "/federation/v0.1/scoped/files/status"),
+		("POST", "/federation/v0.1/scoped/previews/release"),
+		("POST", "/federation/v0.1/scoped/previews/retain"),
 	]
 	.into_iter()
 	.filter(|(method, path)| actual.contains(&(method.to_string(), path.to_string())))

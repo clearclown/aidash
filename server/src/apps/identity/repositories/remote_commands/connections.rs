@@ -2,7 +2,7 @@
 use aidash_application::{
 	Error, Result,
 	oauth_connections::Owner,
-	ports::tools::{PluginServer, PluginSessions, ToolTransport},
+	ports::tools::{ListFailure, PluginServer, PluginSessions, ToolTransport},
 	tenant_secrets::{CallSecret, SecretCall, endpoint_destination},
 };
 use aidash_domain::{
@@ -81,6 +81,18 @@ fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Resu
 					&& *secret == call.secret_name
 					&& secret.is_some()
 					&& call.kind == Kind::PersonalSecret => {}
+				ToolConfig::Http {
+					oauth_connection: Some(resource),
+					endpoint,
+					..
+				} if call.kind == Kind::Connection
+					&& call.tool_name.is_empty()
+					&& call.secret_name.is_none()
+					&& canonical_resource(resource)? == call.resource
+					&& aidash_domain::oauth_connections::validate_destination(
+						resource, endpoint,
+					)
+					.is_ok() => {}
 				ToolConfig::Http {
 					endpoint, secret, ..
 				} if *endpoint == call.resource
@@ -194,11 +206,21 @@ pub(super) fn unowned(
 	list: bool,
 ) -> Result<Value> {
 	let target = target(snapshot, call, list)?;
-	Ok(if personal_only(&target) {
-		json!({"outcome":"result","result":{"error":"secret_unavailable","resource":call.resource}})
-	} else {
-		json!({"outcome":"not_personal"})
-	})
+	Ok(
+		if matches!(
+			&target,
+			Target::Registry(ToolConfig::Http {
+				oauth_connection: Some(_),
+				..
+			})
+		) {
+			json!({"outcome":"result","result":{"error":"connection_required","hint":aidash_domain::oauth_connections::reconnect(&call.resource)}})
+		} else if personal_only(&target) {
+			json!({"outcome":"result","result":{"error":"secret_unavailable","resource":call.resource}})
+		} else {
+			json!({"outcome":"not_personal"})
+		},
+	)
 }
 async fn auth(
 	store: &crate::store::Store,
@@ -207,6 +229,21 @@ async fn auth(
 	target: &Target,
 	admission: Uuid,
 ) -> Result<Option<CallSecret>> {
+	if let Target::Registry(ToolConfig::Http {
+		oauth_connection: Some(resource),
+		..
+	}) = target
+	{
+		return crate::apps::execution::repositories::mcp_connections::for_owner(
+			store,
+			owner,
+			resource,
+			secret_call(target, admission)?,
+		)
+		.await
+		.map(Some)
+		.map_err(|_| Error::Invalid(aidash_domain::oauth_connections::reconnect(resource)));
+	}
 	if call.kind == Kind::Connection
 		&& let Some(service) = &store.oauth_connections
 		&& service
@@ -282,6 +319,12 @@ fn error_value(error: &Error, resource: &str) -> Value {
 	if matches!(error, Error::External(message) if message == "connection_unavailable") {
 		return json!({"error":"connection_unavailable","resource":resource});
 	}
+	if let Error::Port(source) = error
+		&& let Some(failure @ (ListFailure::ListingTooLarge | ListFailure::ListingTimeout)) =
+			source.downcast_ref::<ListFailure>()
+	{
+		return json!({"error":failure.code(),"message":failure.to_string()});
+	}
 	// Adapter errors may contain HTTP details. Do not return those over Federation.
 	json!({"error":"mcp_connection_call_failed"})
 }
@@ -330,10 +373,9 @@ pub(super) async fn execute(
 				schema_digest,
 			} => {
 				// A fresh session per call; it is always ended before returning across Nodes.
-				let sessions = aidash_integrations::plugin_sessions::McpPluginSessions::new(
-					store.keyless.clone(),
-					store.tool_clients.clone(),
-				);
+				let sessions =
+					crate::apps::execution::repositories::mcp_connections::session_manager(store)
+						.scoped(&owner.tenant);
 				let session = Uuid::now_v7();
 				let result = if list {
 					sessions
@@ -387,11 +429,29 @@ pub(super) async fn execute(
 			}
 			return Ok(json!({"outcome":"not_personal"}));
 		}
+		Err(Error::Invalid(message))
+			if message == aidash_domain::oauth_connections::reconnect(&call.resource) =>
+		{
+			if let Some(id) = journal {
+				journal::abandon(store, owner, id).await?;
+			}
+			return Ok(
+				json!({"outcome":"result","result":{"error":"connection_required","resource":call.resource,"hint":message}}),
+			);
+		}
 		Err(Error::Connection(cause)) => {
 			if let Some(id) = journal {
 				journal::abandon(store, owner, id).await?;
 			}
 			return Ok(json!({"outcome":"connection","cause":cause}));
+		}
+		Err(Error::Port(error))
+			if error.is::<aidash_application::ports::tools::McpSessionMemoryShort>() =>
+		{
+			if let Some(id) = journal {
+				journal::abandon(store, owner, id).await?;
+			}
+			return Err(Error::Port(error));
 		}
 		Err(error) => (error_value(&error, &call.resource), true),
 	};

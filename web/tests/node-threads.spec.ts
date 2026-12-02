@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { expect, test } from "@playwright/test";
@@ -81,16 +81,38 @@ test("an isolated Node retains real attachment bytes until a normal worker purge
     expect(created.status()).toBe(200);
     const thread: { id: string; node: string } = await created.json();
     expect(thread.node).toBe(node);
-    const query = new URLSearchParams({
-      filename: "lifecycle-evidence.bin",
-      media_type: "application/octet-stream",
-      idempotency_key: randomUUID(),
+    // The bytes arrive as a resumable upload (tus 1.0, ADR 0168).
+    const tus = { ...subject, "tus-resumable": "1.0.0" };
+    const metadata = [
+      ["filename", "lifecycle-evidence.bin"],
+      ["filetype", "application/octet-stream"],
+      ["sha256", createHash("sha256").update(content).digest("hex")],
+    ]
+      .map(([key, value]) => `${key} ${Buffer.from(value).toString("base64")}`)
+      .join(",");
+    const started = await request.post("/api/uploads", {
+      headers: {
+        ...tus,
+        "upload-length": String(content.byteLength),
+        "upload-metadata": metadata,
+      },
     });
+    expect(started.status()).toBe(201);
+    const location = started.headers()["location"];
+    const sent = await request.patch(location, {
+      headers: {
+        ...tus,
+        "upload-offset": "0",
+        "content-type": "application/offset+octet-stream",
+      },
+      data: content,
+    });
+    expect(sent.status()).toBe(204);
     const uploaded = await request.post(
-      `/api/threads/${thread.id}/attachments?${query}`,
+      `/api/threads/${thread.id}/attachments`,
       {
-        headers: { ...subject, "content-type": "application/octet-stream" },
-        data: content,
+        headers: subject,
+        data: { upload_id: location.split("/").pop() },
       },
     );
     expect(uploaded.status()).toBe(200);

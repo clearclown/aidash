@@ -594,12 +594,15 @@ async fn ordinary_native_remote_context_uses_home_units_and_deletion_stops_infer
 	)
 	.await;
 	assert_eq!(status, 200, "{index}");
+	// The HTTP route takes the Thread options; the model is the Tenant's.
+	let mut options = index["spec"].clone();
+	options.as_object_mut().unwrap().remove("embedding");
 	let (status, body) = request(
 		&p.aa,
 		&common::tenant_token(&p.a.store, "acme").await,
 		"POST",
 		&format!("/api/threads/{thread}/semantic/index"),
-		json!({"expected_revision":index["revision"],"spec":index["spec"]}),
+		json!({"expected_revision":index["revision"],"spec":options}),
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");

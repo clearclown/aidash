@@ -30,7 +30,7 @@ fn draft() -> Draft {
 }
 #[fixture]
 fn entry() -> Entry {
-	serde_json::from_value(json!({"id":"managed","version":"1.0.0","kind":"agent","name":{"en":"Managed agent"},"description":{"en":"Publication fixture"},"config":{"schema_version":1,"bindings":[],"remove_default":[],"model":{"id":"model","version":"1.0.0"},"instructions":"Follow the fixture request.","max_steps":8}})).unwrap()
+	serde_json::from_value(json!({"id":"managed","version":"1.0.0","kind":"agent","name":{"en":"Managed agent"},"description":{"en":"Publication fixture"},"config":{"bindings":[],"remove_default":[],"model":{"id":"model","version":"1.0.0"},"instructions":"Follow the fixture request."}})).unwrap()
 }
 struct Repository {
 	definitions: Vec<Entry>,
@@ -311,7 +311,7 @@ async fn create_authorizes_enabled_owner_before_insert(draft: Draft, mut entry: 
 	.await
 	.unwrap();
 	assert_eq!(saved.entry["id"], saved.id.to_string());
-	assert_eq!(saved.entry["config"]["schema_version"], json!(1));
+	assert!(saved.entry["config"].get("schema_version").is_none());
 	assert_eq!(
 		repository.logs(),
 		[
@@ -937,6 +937,13 @@ impl PublicationScope for Scope {
 		self.record("image-index");
 		Ok(())
 	}
+	async fn insert_texts(
+		&mut self,
+		_: &Entry,
+		_: Vec<aidash_domain::registry::knowledge::StoredText>,
+	) -> Result<()> {
+		Ok(())
+	}
 	async fn registrations(&mut self, _: Uuid, _: &str) -> Result<Vec<RegistrationRecord>> {
 		self.record("registrations");
 		Ok(Vec::new())
@@ -1358,10 +1365,15 @@ async fn generated_document_sources_follow_current_draft_content(
 	} else {
 		let mut expected: Entry = serde_json::from_value(draft.entry.clone()).unwrap();
 		expected.config["bindings"] = json!([]);
+		// The Source pins the canonical records, which keep each text apart (#624).
+		let documents: Vec<aidash_domain::registry::ReferenceDocument> =
+			serde_json::from_value(draft.documents.clone()).unwrap();
+		let (canonical, _) =
+			aidash_domain::registry::knowledge::canonical_documents(&documents).unwrap();
 		let source = crate::registry::bindings::private::attach(
 			&mut expected,
 			"aidash://node",
-			&draft.documents,
+			&json!(canonical),
 		)
 		.unwrap();
 		assert_eq!(generated.len(), 1);

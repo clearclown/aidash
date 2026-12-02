@@ -68,9 +68,6 @@ impl Drop for Visibility {
 }
 #[async_trait]
 impl VisibilityScope for Visibility {
-	async fn suspend(&mut self) -> Result<()> {
-		Ok(())
-	}
 	async fn advance(self: Box<Self>, _: Run, _: Uuid) -> Result<()> {
 		self.0.entered.notify_one();
 		self.0.release.notified().await;
@@ -82,6 +79,9 @@ fn unexpected() -> Error {
 }
 #[async_trait]
 impl ActivationRepository for Repository {
+	fn publication_pool_size(&self) -> usize {
+		16
+	}
 	fn node_id(&self) -> &str {
 		"aidash://home"
 	}

@@ -7,7 +7,7 @@ use crate::{
 	},
 };
 use aidash_domain::{
-	ArtifactInput, NewTask, TaskStatus,
+	NewTask, TaskStatus,
 	federation::Delegation,
 	identity::commands::{
 		self, Metadata,
@@ -272,6 +272,10 @@ pub async fn execute(
 				.await?
 				.value
 		}
+		"memory_deletion_notices" => {
+			only_fields(data, &["run_id"])?;
+			scope.memory_deletion_notices(input.grant_id).await?
+		}
 		"memory_recall" | "memory_reflect" => {
 			only_fields(data, &["run_id", "key", "query"])?;
 			let query: aidash_domain::memory::RecallQuery =
@@ -422,36 +426,78 @@ pub async fn execute(
 				.await?
 				.value
 		}
-		"run_message_complete" | "artifact" => {
-			let resource = scope.artifact_creation_resource(task.id, &owner).await?;
-			scope.require(&resource, "artifact.create").await?;
-			let artifact: ArtifactInput = serde_json::from_value(data["artifact"].clone())?;
+		"child_goal" => {
+			let id: Uuid = serde_json::from_value(data["child"].clone())?;
+			let child = scope.task(id).await?;
+			if child.parent_id != Some(task.id)
+				|| child.thread_id != task.thread_id
+				|| child.created_by != owner
+				|| !scope.created_by_grant(input.grant_id, child.id).await?
+			{
+				return Err(Error::Forbidden);
+			}
+			let resource = scope.task_resource(&child).await?;
+			scope.require(&resource, "task.delegate").await?;
+			scope
+				.apply(
+					context(),
+					Effect::ChildGoal {
+						child: id,
+						goal: field(data, "goal")?,
+					},
+				)
+				.await?
+				.value
+		}
+		"goal_verdict" => {
+			scope.require(&task_resource, "task.complete").await?;
+			let verdict: aidash_domain::goal::VerdictRecord =
+				serde_json::from_value(data["verdict"].clone())?;
+			if verdict.run_id != input.admission_id
+				|| task.goal.as_deref() != Some(verdict.goal.as_str())
+			{
+				return Err(Error::Conflict(
+					"Verdict belongs to another Goal or execution".into(),
+				));
+			}
+			scope
+				.apply(context(), Effect::GoalVerdict { verdict: &verdict })
+				.await?
+				.value
+		}
+		"run_message_complete" => {
+			if data["settlement_version"] != 2 {
+				return Err(Error::Invalid(
+					"Unsupported completion settlement version".into(),
+				));
+			}
+			scope.require(&task_resource, "task.complete").await?;
+			let completion: aidash_domain::deliverable::Completion =
+				serde_json::from_value(data["completion"].clone())?;
+			let through: i64 = serde_json::from_value(data["through_seq"].clone())?;
+			if through < 0
+				|| completion.message_id
+					!= aidash_domain::deliverable::Completion::message_id(
+						task.id,
+						field(data, "key")?,
+					) {
+				return Err(Error::Invalid(
+					"Invalid completion settlement identity".into(),
+				));
+			}
 			let abandon = abandon_list(data)?;
-			let complete_through = if input.operation == "run_message_complete" {
-				scope.require(&task_resource, "task.complete").await?;
-				let seq: i64 = serde_json::from_value(data["through_seq"].clone())?;
-				if seq < 0 {
-					return Err(Error::Invalid("invalid input sequence".into()));
-				}
-				Some(seq)
-			} else {
-				if !abandon.is_empty() {
-					return Err(Error::Invalid("only a completion can abandon tasks".into()));
-				}
-				None
-			};
 			require_abandonment(scope, &task, &abandon).await?;
 			let result = scope
 				.apply(
 					context(),
-					Effect::Artifact {
-						artifact: &artifact,
-						complete_through,
+					Effect::Complete {
+						completion: &completion,
+						through,
 						abandon: &abandon,
 					},
 				)
 				.await?;
-			track(scope, &result, input.grant_id, task.thread_id, "artifact").await?;
+			track(scope, &result, input.grant_id, task.thread_id, "message").await?;
 			result.value
 		}
 		"run_abandon_unassigned" => {
@@ -501,6 +547,7 @@ pub async fn execute(
 				.apply(
 					context(),
 					Effect::Delegate {
+						task_model: delegated_model(data, &child)?,
 						child: child.id,
 						agent: &agent,
 					},
@@ -577,32 +624,6 @@ pub async fn execute(
 			}
 			json!({"acknowledged":true})
 		}
-		"run_queued" => {
-			scope.require(&task_resource, "task.execute").await?;
-			let queued: aidash_domain::federation::execution::admission::RunQueued =
-				serde_json::from_value(data.clone())?;
-			if queued.task_id != task.id || queued.run_id != input.admission_id {
-				return Err(Error::Forbidden);
-			}
-			if !(1..100).contains(&queued.runs_ahead) {
-				return Err(Error::Invalid("invalid Run queue position".into()));
-			}
-			scope
-				.apply(
-					context(),
-					Effect::Event {
-						kind: "remote_run.queued",
-						data: json!({
-							"task_id": task.id,
-							"remote_run_id": input.admission_id,
-							"runs_ahead": queued.runs_ahead,
-							"queued_at": queued.queued_at,
-						}),
-					},
-				)
-				.await?
-				.value
-		}
 		"event" => {
 			let (kind, detail) =
 				audit_event(data, input.admission_id).map_err(|error| match error {
@@ -644,6 +665,7 @@ pub async fn execute(
 /// talk to the target Node, and the Home releases its locks before peer calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Onward {
+	pub task_model: Option<aidash_domain::TaskModel>,
 	pub child: Uuid,
 	pub node: String,
 	pub agent: EntityRef,
@@ -688,6 +710,23 @@ pub fn is_onward(local_node: &str, operation: &str, data: &Value) -> bool {
 /// harness re-executes a replay-safe call under its key after losing its
 /// lease, and by then the target may have claimed the child, which a fresh
 /// check would refuse for a hand-on that happened.
+/// The Task Model a forwarded `task_delegate` gives `child`, as a local
+/// delegation does: the Run's explicit selection, else the child's own, else
+/// the model the delegating Run passes on (`inherited_task_model`).
+fn delegated_model(
+	data: &Value,
+	child: &aidash_domain::Task,
+) -> Result<Option<aidash_domain::TaskModel>> {
+	let explicit: Option<aidash_domain::TaskModel> =
+		serde_json::from_value(data["task_model"].clone())?;
+	if explicit.is_some() || child.task_model.is_some() {
+		return Ok(explicit.or_else(|| child.task_model.clone()));
+	}
+	Ok(serde_json::from_value(
+		data["inherited_task_model"].clone(),
+	)?)
+}
+
 pub async fn onward(
 	scope: &mut dyn RemoteCommandEffects,
 	input: Command<'_>,
@@ -721,6 +760,7 @@ pub async fn onward(
 		return Err(Error::Forbidden);
 	}
 	Ok(OnwardStep::HandOn(Onward {
+		task_model: delegated_model(data, &child)?,
 		child: child.id,
 		node,
 		agent,

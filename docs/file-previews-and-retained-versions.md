@@ -1,11 +1,23 @@
 # File previews and Retained versions
 
-A File preview shows one exact File version of a Working Area as a document
+A File preview shows one exact File version of a Node Drive as a document
 rather than as bytes. A Retained version keeps such a File version after a
 later publication replaces it, so a correction can still show what it corrects.
 A thread message quotes a File version by citing it. Live previews, which view
 a Web server that sandboxed code runs, are described separately when that
 feature lands.
+
+> **Working Areas are retired.** Since
+> [ADR 0160](adr/0160-deliverables-live-in-node-drives.md) and
+> [ADR 0162](adr/0162-each-node-has-a-shared-scratch-space.md), files a Task
+> keeps are published to its Node Drive, and files it works on live in the
+> Node's shared Scratch Space. A Drive keeps every File version visible for
+> its interval of Drive versions, keeps trashed files for 30 days, and keeps
+> the versions a Completion Message or Correction Request names, so it no
+> longer needs Working Area holds; Live previews no longer pin a Working Area
+> revision. File previews open Drive versions under the same Drive and folder
+> checks as a download. Read the sections below that mention a Working Area
+> revision, its holds or its byte budget as the design those ADRs replaced.
 
 File previews and Retained versions were decided in
 [ADR 0068](adr/0068-live-previews-are-served-from-a-separate-preview-domain-one-subdomain-each-through-the-preview-gateway.md)

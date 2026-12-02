@@ -21,6 +21,8 @@ const ORIGIN: &str = "https://127.0.0.1:8080";
 
 #[path = "desktop_auth/common_auth.rs"]
 mod common_auth;
+#[path = "desktop_auth/mcp_oauth.rs"]
+mod mcp_oauth;
 
 #[rstest::rstest]
 #[tokio::test]

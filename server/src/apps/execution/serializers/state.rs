@@ -20,7 +20,7 @@ pub struct StateResponse {
 	pub human_requests: Vec<HumanRequest>,
 	pub conversations: Vec<Conversation>,
 	pub events: Vec<Event>,
-	pub artifacts: Vec<Artifact>,
+	pub partial: bool,
 	/// Rows this read scanned and could not confirm because a Node did not
 	/// answer, for each Node, kind and Thread. `[]` when none.
 	pub unconfirmed: Vec<aidash_domain::unconfirmed::Unconfirmed>,
@@ -30,6 +30,7 @@ pub struct StateResponse {
 #[derive(Default, serde::Deserialize, JsonSchema)]
 pub struct StateQuery {
 	pub node: Option<String>,
+	pub events_before: Option<i64>,
 }
 #[derive(Default, serde::Deserialize, JsonSchema)]
 pub struct ThreadPageQuery {

@@ -339,95 +339,6 @@ fn reason(body: &Value, mode: &str) -> Value {
 		.clone()
 }
 
-/// Gives the Tenant's Catalog Approval to version 1.0.0 of `id`.
-async fn approve(f: &Federation, id: &str) {
-	let node = common::default_node(&f.store, TENANT).await.node;
-	set_approval(f, &node, id, 0, true).await;
-}
-
-async fn set_approval(
-	f: &Federation,
-	node: &aidash_domain::nodes::NodeName,
-	id: &str,
-	revision: i64,
-	enabled: bool,
-) {
-	Policies {
-		pool: f.store.pool.clone(),
-	}
-	.set_catalog(
-		TENANT,
-		node,
-		&aidash_domain::registry::EntityRef {
-			id: id.into(),
-			version: "1.0.0".into(),
-		},
-		revision,
-		enabled,
-		"deployment_administrator",
-	)
-	.await
-	.expect("the Node's Decider approval is updated");
-}
-
-/// Registers an entry of the Tenant's Registry: a copy of the built-in approval
-/// Decider under `id`, or a context-selection Decider when `hook` says so.
-async fn register_decider(f: &Federation, id: &str, hook: &str) {
-	let mut entry = aidash_application::registry::system::approval_decider().unwrap();
-	entry.id = id.into();
-	entry.tags.clear();
-	if hook == "context_selection" {
-		entry.config = json!({
-			"hook": "context_selection", "answer_type": "noul", "description": "Select context sources",
-			"provider_credential": "openrouter",
-			"routes": [{"provider_contract": "typesafe.jev/1", "model": "typesafe/jev-1.14", "threshold": "3fe0000000000000"}],
-			"builder": "aidash.context-selection/1", "option_source": "source_candidate/1",
-			"rule": "context-source.keep/1", "mode": "enforce", "max_calls_per_run": 20
-		});
-	}
-	// A Decider that names a Provider Credential registers only where the Node
-	// keeps Provider Credentials.
-	f.registry
-		.clone()
-		.with_provider_credentials(true)
-		.register(
-			&aidash_domain::tenancy::TenantName::new(TENANT).unwrap(),
-			entry,
-		)
-		.await
-		.expect("the Decider is registered");
-}
-
-/// Stores `id` as the Tenant's approval Decider, whatever the Registry holds.
-async fn name_decider(f: &Federation, id: &str) {
-	execute(
-		f,
-		Query::insert()
-			.into_table(Alias::new("identity_tenant_approval_settings"))
-			.columns(
-				[
-					"tenant",
-					"decider_id",
-					"decider_version",
-					"revision",
-					"updated_at",
-				]
-				.map(Alias::new),
-			)
-			.from_subquery(
-				Query::select()
-					.expr(Expr::val(TENANT))
-					.expr(Expr::val(id))
-					.expr(Expr::val("1.0.0"))
-					.expr(Expr::val(1_i64))
-					.expr(Expr::cust("clock_timestamp()"))
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder),
-	)
-	.await;
-}
-
 #[rstest::rstest]
 #[tokio::test]
 async fn a_person_reads_and_saves_their_own_preferences(
@@ -1356,7 +1267,7 @@ async fn a_thread_mode_is_the_callers_own_and_needs_read_access_to_the_thread(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn auto_is_offered_only_while_the_tenants_approval_decider_has_a_catalog_approval(
+async fn auto_is_offered_whenever_the_policy_names_it(
 	#[future(awt)]
 	#[from(approval_application)]
 	application: common::ApplicationFixture,
@@ -1378,21 +1289,11 @@ async fn auto_is_offered_only_while_the_tenants_approval_decider_has_a_catalog_a
 		json_body(&response)
 	};
 
-	// Act + Assert: the policy names Auto, yet nobody approved the Decider.
-	let body = read().await;
-	assert!(!allowed(&body, "auto"), "{body}");
-	assert_eq!(reason(&body, "auto"), "decider_unapproved");
-
-	approve(&fixture.f, BUILT_IN).await;
+	// Act + Assert: Aidash's built-in judge needs no Catalog Approval
+	// (decision 46), so the policy alone offers Auto.
 	let body = read().await;
 	assert!(allowed(&body, "auto"), "{body}");
 	assert_eq!(reason(&body, "auto"), Value::Null);
-
-	// A Decider the Registry does not hold leaves Auto without one.
-	name_decider(&fixture.f, "gone").await;
-	let body = read().await;
-	assert!(!allowed(&body, "auto"), "{body}");
-	assert_eq!(reason(&body, "auto"), "no_decider");
 
 	// Bypass is the member's to choose once the policy names it, and takes
 	// effect after the person accepts its risk.
@@ -1405,7 +1306,7 @@ async fn auto_is_offered_only_while_the_tenants_approval_decider_has_a_catalog_a
 
 #[rstest::rstest]
 #[tokio::test]
-async fn auto_availability_uses_the_selected_node_and_ignores_sibling_approvals(
+async fn auto_availability_follows_access_to_the_selected_node(
 	#[future(awt)]
 	#[from(approval_application)]
 	application: common::ApplicationFixture,
@@ -1414,8 +1315,7 @@ async fn auto_availability_uses_the_selected_node_and_ignores_sibling_approvals(
 	let people = people(&fixture).await;
 	let own = common::default_node(&fixture.f.store, TENANT).await.node;
 	let sibling = common::second_node_in(fixture.f.store.pool.fixture_driver(), TENANT).await;
-	set_approval(&fixture.f, &sibling, BUILT_IN, 0, true).await;
-	let check = async |node: &aidash_domain::nodes::NodeName, expected: bool| {
+	let check = async |node: &aidash_domain::nodes::NodeName| {
 		let preferences = send(
 			&fixture,
 			Person::Member,
@@ -1426,7 +1326,7 @@ async fn auto_availability_uses_the_selected_node_and_ignores_sibling_approvals(
 		)
 		.await;
 		assert_eq!(preferences.status(), 200, "{:?}", json_body(&preferences));
-		assert_eq!(allowed(&json_body(&preferences), "auto"), expected);
+		assert!(allowed(&json_body(&preferences), "auto"));
 		let decider = send(
 			&fixture,
 			Person::Member,
@@ -1437,15 +1337,10 @@ async fn auto_availability_uses_the_selected_node_and_ignores_sibling_approvals(
 		)
 		.await;
 		assert_eq!(decider.status(), 200, "{:?}", json_body(&decider));
-		assert_eq!(json_body(&decider)["approved"], expected);
+		assert_eq!(json_body(&decider)["approved"], true);
 	};
-	check(&own, false).await;
-	check(&sibling, true).await;
-	set_approval(&fixture.f, &own, BUILT_IN, 0, true).await;
-	check(&own, true).await;
-	set_approval(&fixture.f, &own, BUILT_IN, 1, false).await;
-	check(&own, false).await;
-	check(&sibling, true).await;
+	check(&own).await;
+	check(&sibling).await;
 
 	common::tenant_root(&fixture.f, "beta").await;
 	let foreign = common::default_node(&fixture.f.store, "beta").await.node;
@@ -1480,13 +1375,13 @@ async fn auto_availability_uses_the_selected_node_and_ignores_sibling_approvals(
 		.await;
 		assert_eq!(denied.status(), 403, "{:?}", json_body(&denied));
 	}
-	check(&sibling, true).await;
+	check(&sibling).await;
 	fixture.cleanup().await;
 }
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_member_reads_the_tenants_approval_decider(
+async fn a_member_reads_the_built_in_approval_judge(
 	#[future(awt)]
 	#[from(approval_application)]
 	application: common::ApplicationFixture,
@@ -1501,142 +1396,34 @@ async fn a_member_reads_the_tenants_approval_decider(
 	// Act
 	let fresh = read(Person::Member, &people.member).await;
 
-	// Assert: the built-in Decider judges until the Tenant names another.
+	// Assert: Auto approval always uses Aidash's built-in judge, which is not
+	// a Registry entry and needs no Catalog Approval (decision 46).
 	let body = json_body(&fresh);
 	assert_eq!(fresh.status(), 200, "{body}");
 	assert_eq!(fresh.headers()["cache-control"], "no-store");
 	assert_eq!(body["decider"], json!({"id": BUILT_IN, "version": "1.0.0"}));
 	assert_eq!(body["built_in"], true);
-	assert_eq!(body["registered"], true, "{body}");
-	assert_eq!(body["approved"], false);
+	assert_eq!(body["registered"], false, "{body}");
+	assert_eq!(body["approved"], true);
 	assert_eq!(body["revision"], 0);
-	approve(&fixture.f, BUILT_IN).await;
-	let approved = json_body(&read(Person::Other, &people.other).await);
-	assert_eq!(approved["approved"], true);
-	fixture.cleanup().await;
-}
+	let other = read(Person::Other, &people.other).await;
+	assert_eq!(other.status(), 200);
+	assert_eq!(json_body(&other), body);
 
-#[rstest::rstest]
-#[tokio::test]
-async fn only_tenant_update_changes_the_decider_and_it_must_be_an_approval_decider(
-	#[future(awt)]
-	#[from(approval_application)]
-	application: common::ApplicationFixture,
-) {
-	// Arrange
-	let fixture = Fixture::new(application);
-	let people = people(&fixture).await;
-	register_decider(&fixture.f, "strict-approval", "approval").await;
-	register_decider(&fixture.f, "plain-selection", "context_selection").await;
-	let put = async |person: Person, context: &str, body: Value| {
-		send(&fixture, person, context, "PUT", DECIDER, body).await
-	};
-
-	// Act + Assert: a member lacks `tenant.update`.
-	let refused = put(
-		Person::Member,
-		&people.member,
-		json!({"expected_revision": 0, "decider": {"id": "strict-approval", "version": "1.0.0"}}),
-	)
-	.await;
-	assert_eq!(refused.status(), 403, "{}", json_body(&refused));
-
-	// Only a Decider of hook approval can be named.
-	for (target, why) in [
-		(
-			json!({"id": "plain-selection", "version": "1.0.0"}),
-			"a context-selection Decider",
-		),
-		(
-			json!({"id": "gone", "version": "1.0.0"}),
-			"an unknown entry",
-		),
-		(
-			json!({"id": "strict-approval", "version": "9.9.9"}),
-			"an unknown version",
-		),
-	] {
-		let response = put(
-			Person::Owner,
-			&people.owner,
-			json!({"expected_revision": 0, "decider": target}),
-		)
-		.await;
-		assert_eq!(response.status(), 400, "{why}: {}", json_body(&response));
-	}
-	let shape = put(
-		Person::Owner,
-		&people.owner,
-		json!({"expected_revision": 0, "decider": {"id": "strict-approval", "version": "1.0.0"}, "unexpected": true}),
-	)
-	.await;
-	assert!(matches!(shape.status().as_u16(), 400 | 422));
-
-	// The owner names it; the read follows.
-	let named = put(
-		Person::Owner,
-		&people.owner,
-		json!({"expected_revision": 0, "decider": {"id": "strict-approval", "version": "1.0.0"}}),
-	)
-	.await;
-	let body = json_body(&named);
-	assert_eq!(named.status(), 200, "{body}");
-	assert_eq!(
-		body["decider"],
-		json!({"id": "strict-approval", "version": "1.0.0"})
-	);
-	assert_eq!(
-		(
-			&body["built_in"],
-			&body["registered"],
-			&body["approved"],
-			&body["revision"]
-		),
-		(&json!(false), &json!(true), &json!(false), &json!(1))
-	);
-	let read = send(
-		&fixture,
-		Person::Member,
-		&people.member,
-		"GET",
-		DECIDER,
-		Value::Null,
-	)
-	.await;
-	assert_eq!(json_body(&read)["decider"]["id"], "strict-approval");
-
-	// A stale write conflicts; the reset to the built-in keeps counting.
-	let stale = put(
-		Person::Owner,
-		&people.owner,
-		json!({"expected_revision": 0, "decider": null}),
-	)
-	.await;
-	assert_eq!(stale.status(), 409, "{}", json_body(&stale));
-	let reset = put(
-		Person::Owner,
-		&people.owner,
-		json!({"expected_revision": 1, "decider": null}),
-	)
-	.await;
-	let body = json_body(&reset);
-	assert_eq!(reset.status(), 200, "{body}");
-	assert_eq!(body["decider"]["id"], BUILT_IN);
-	assert_eq!(
-		(&body["built_in"], &body["revision"]),
-		(&json!(true), &json!(2))
-	);
-
-	// The Tenant of the path is the caller's own.
-	let elsewhere = send(
+	// Nobody can name another Decider: the write route is gone.
+	let put = send(
 		&fixture,
 		Person::Owner,
 		&people.owner,
 		"PUT",
-		"/api/tenants/beta/approval-decider",
+		DECIDER,
 		json!({"expected_revision": 0, "decider": null}),
 	)
 	.await;
-	assert_eq!(elsewhere.status(), 403, "{}", json_body(&elsewhere));
+	assert!(
+		matches!(put.status().as_u16(), 404 | 405),
+		"{}",
+		put.status()
+	);
 	fixture.cleanup().await;
 }

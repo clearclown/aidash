@@ -2,60 +2,17 @@
 use super::*;
 use chrono::{Duration, Utc};
 
-async fn working_area(c: &CoreFixture, run: Uuid) -> (Uuid, String) {
-	let (status, created) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&path_for_patch(run),
-		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":1,"preconditions":{"index.html":null},"patch":"*** Begin Patch\n*** Add File: index.html\n+<html>live</html>\n*** End Patch"}),
-	)
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let (status, area) = request(
-		&c.app,
-		&c.token,
-		"GET",
-		&format!("/api/executions/{run}/working-area"),
-		Value::Null,
-	)
-	.await;
-	assert_eq!(status, 200, "{area}");
-	let id = serde_json::from_value(area["id"].clone()).unwrap();
-	let digest: String = serde_json::from_value(
-		area["manifest"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.find(|file| file["path"] == "index.html")
-			.unwrap()["digest"]
-			.clone(),
-	)
-	.unwrap();
-	(id, digest)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn insert_running(
-	c: &CoreFixture,
-	id: Uuid,
-	run: Uuid,
-	area: Uuid,
-	revision: i64,
-	state: &str,
-) {
+async fn insert_running(c: &CoreFixture, id: Uuid, run: Uuid, state: &str) {
 	let now = Utc::now();
 	sqlx::query(
 		"INSERT INTO core_live_previews
-		 (id, tenant, run_id, area_id, revision, port, state, idle_seconds,
+		 (id, tenant, run_id, port, state, idle_seconds,
 		  absolute_seconds, started_at, last_request_at, expires_at, pod_host,
 		  termination_confirmed)
-		 VALUES ($1, 'acme', $2, $3, $4, 3000, $5, 900, 7200, $6, $6, $7, '10.0.0.7', false)",
+		 VALUES ($1, 'acme', $2, 3000, $3, 900, 7200, $4, $4, $5, '10.0.0.7', false)",
 	)
 	.bind(id)
 	.bind(run)
-	.bind(area)
-	.bind(revision)
 	.bind(state)
 	.bind(now)
 	.bind(now + Duration::seconds(7200))
@@ -160,9 +117,8 @@ async fn live_preview_stop_authority_belongs_to_the_viewer(
 ) {
 	let mut c = capability_fixture.await;
 	let run = admit(&c).await;
-	let (area, _) = working_area(&c, run.id).await;
 	let preview = Uuid::new_v4();
-	insert_running(&c, preview, run.id, area, 1, "running").await;
+	insert_running(&c, preview, run.id, "running").await;
 	let credential = common::issued_credential(&c.f.store, "acme", "bob").await;
 	let bob = credential["token"].as_str().unwrap();
 	c.policy["policies"].as_array_mut().unwrap().push(json!({
@@ -206,9 +162,8 @@ async fn a_deployment_without_a_preview_domain_issues_no_live_ticket(
 	.await;
 	assert_eq!(status, 404, "{body}");
 	let run = admit(&c).await;
-	let (area, _) = working_area(&c, run.id).await;
 	let preview = Uuid::new_v4();
-	insert_running(&c, preview, run.id, area, 1, "running").await;
+	insert_running(&c, preview, run.id, "running").await;
 	let (status, body) = request(
 		&c.app,
 		&c.token,
@@ -316,9 +271,8 @@ async fn a_tenant_lowers_its_limits_within_the_deployment_ceilings(
 async fn cancelling_the_run_stops_its_live_preview(#[future] capability_fixture: CoreFixture) {
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	let (area, _digest) = working_area(&c, run.id).await;
 	let preview = Uuid::new_v4();
-	insert_running(&c, preview, run.id, area, 1, "running").await;
+	insert_running(&c, preview, run.id, "running").await;
 	let (status, body) = request(
 		&c.app,
 		&c.token,
@@ -336,24 +290,13 @@ async fn cancelling_the_run_stops_its_live_preview(#[future] capability_fixture:
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_newer_revision_marks_a_running_preview_stale(#[future] capability_fixture: CoreFixture) {
+async fn a_live_preview_status_needs_no_working_area_revision(
+	#[future] capability_fixture: CoreFixture,
+) {
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	let (area, digest) = working_area(&c, run.id).await;
 	let preview = Uuid::new_v4();
-	insert_running(&c, preview, run.id, area, 1, "running").await;
-	let (status, body) = request(
-		&c.app,
-		&c.token,
-		"POST",
-		&path_for_patch(run.id),
-		json!({"idempotency_key":Uuid::new_v4(),"expected_revision":2,"preconditions":{"index.html":digest},"patch":"*** Begin Patch\n*** Update File: index.html\n@@\n-<html>live</html>\n+<html>newer</html>\n*** End Patch"}),
-	)
-	.await;
-	assert_eq!(
-		status, 200,
-		"a later publication advances the revision: {body}"
-	);
+	insert_running(&c, preview, run.id, "running").await;
 	let (status, body) = request(
 		&c.app,
 		&c.token,
@@ -363,10 +306,10 @@ async fn a_newer_revision_marks_a_running_preview_stale(#[future] capability_fix
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	assert_eq!(body["live_preview"]["state"], "stale");
-	assert_eq!(body["live_preview"]["revision"], 1);
+	assert_eq!(body["live_preview"]["state"], "running");
+	assert!(body["live_preview"].get("revision").is_none());
+	assert!(body["live_preview"].get("area_id").is_none());
 	assert_eq!(body["live_preview"]["stop_reason"], Value::Null);
-	// The stored state keeps running: stale is a visible state, not a stop.
 	let (state, reason, _) = live_row(&c, preview).await;
 	assert_eq!(state, "running");
 	assert_eq!(reason, None);
@@ -396,7 +339,6 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 		|what: &str, value: &dyn std::fmt::Debug| eprintln!("#781 {case} | {what} | {value:?}");
 	let c = capability_fixture.await;
 	let run = admit(&c).await;
-	let (_area, _) = working_area(&c, run.id).await;
 	let run = c.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	// The stub Runner.
 	let released = Arc::new(AtomicBool::new(false));
@@ -528,28 +470,6 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 			!fail_cancel
 		)
 	);
-	if failed_start {
-		use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
-		let hold: bool = sqlx::query_scalar(
-			&Query::select()
-				.expr(Expr::exists(
-					Query::select()
-						.expr(Expr::value(1))
-						.from(Alias::new("core_retention_holds"))
-						.and_where(Expr::col("holder_kind").eq("live_preview"))
-						.and_where(Expr::col("holder_id").eq(row.0.to_string()))
-						.to_owned(),
-				))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-		assert!(
-			hold,
-			"the revision stays retained until the Runner confirms the stop"
-		);
-	}
 	note(
 		"live_preview_start result",
 		&started
@@ -611,4 +531,90 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 	note("rows of the cancelled Run not stopped", &holds);
 	drop(runner);
 	c.close().await;
+}
+
+async fn insert_handover(c: &CoreFixture, run: &aidash_server::domain::Run, age: Duration) -> Uuid {
+	let id = Uuid::new_v4();
+	let prompt = json!({
+		"reason": "X にログインしてください",
+		"run_id": run.id,
+		"scratch_space_id": Uuid::new_v4(),
+		"screen_token": "0123456789abcdefghij-_ABCDEF",
+	})
+	.to_string();
+	sqlx::query(
+		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key, created_at)
+		 VALUES ($1, 'acme', $2, $3, 'BROWSER_HANDOVER', $4, $1::text, now() - $5 * interval '1 second')",
+	)
+	.bind(id)
+	.bind(run.thread_id)
+	.bind(run.id)
+	.bind(prompt)
+	.bind(age.num_seconds() as f64)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	id
+}
+
+/// A Browser Handover screen opens only for the person at the root of the
+/// Run's chain, only while the request is open (ADR 0163). The fixture has no
+/// Runner, so the last check that passes is the Pod lookup: 409 RUNTIME_UNAVAILABLE.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_handover_screen_opens_only_for_the_root_person_while_the_request_is_open(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let run = admit(&c).await;
+	let path = |id: Uuid| format!("/api/human-requests/{id}/handover");
+
+	let open = insert_handover(&c, &run, Duration::seconds(5)).await;
+	let bob = common::BrowserMapping::new(&c.f, "acme", "bob").await;
+	let (status, body) = bob.send("POST", &path(open), Value::Null).await;
+	assert_eq!(status, 403, "another member is refused: {body}");
+	let (status, body) = request(&c.app, &c.token, "POST", &path(open), Value::Null).await;
+	assert_eq!(status, 409, "{body}");
+	// The fixture runs no Runner, so the Pod address cannot be found.
+	assert_eq!(body["error"]["code"], "RUNTIME_UNAVAILABLE");
+
+	let (status, body) =
+		request(&c.app, &c.token, "POST", &path(Uuid::new_v4()), Value::Null).await;
+	assert_eq!(status, 404, "{body}");
+
+	let expired = insert_handover(&c, &run, Duration::seconds(30 * 60 + 5)).await;
+	let (status, body) = request(&c.app, &c.token, "POST", &path(expired), Value::Null).await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(body["error"]["code"], "BROWSER_HANDOVER_EXPIRED");
+
+	let answered = insert_handover(&c, &run, Duration::seconds(5)).await;
+	sqlx::query("UPDATE human_requests SET response = '{\"done\":true}'::jsonb, answered_by = 'alice' WHERE id = $1")
+		.bind(answered)
+		.execute(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let (status, body) = request(&c.app, &c.token, "POST", &path(answered), Value::Null).await;
+	assert_eq!(status, 409, "{body}");
+	assert_eq!(body["error"]["code"], "BROWSER_HANDOVER_ANSWERED");
+}
+
+/// Only the root person answers a Browser Handover, and only with `{"done": bool}`.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_handover_is_answered_by_its_root_person_with_done_only(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let run = admit(&c).await;
+	let id = insert_handover(&c, &run, Duration::seconds(5)).await;
+	let path = format!("/api/human-requests/{id}/answer");
+	let bob = common::BrowserMapping::new(&c.f, "acme", "bob").await;
+	let (status, body) = bob.send("POST", &path, json!({"done": true})).await;
+	assert_eq!(status, 403, "{body}");
+	let (status, body) = request(&c.app, &c.token, "POST", &path, json!({"done": "yes"})).await;
+	assert!(matches!(status, 400 | 422), "{status} {body}");
+	let (status, body) = request(&c.app, &c.token, "POST", &path, json!({"done": true})).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = request(&c.app, &c.token, "POST", &path, json!({"done": false})).await;
+	assert_eq!(status, 409, "{body}");
 }

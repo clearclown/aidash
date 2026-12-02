@@ -29,12 +29,26 @@ const LABEL_BYTES: usize = 17;
 const LABEL_MIN: usize = 26;
 const LABEL_MAX: usize = 63;
 
-/// What a Preview shows: one File version, or (later) one Live preview.
+/// The `core_previews.kind` of a Browser Handover screen.
+pub const HANDOVER_KIND: &str = "handover";
+
+/// What a Preview shows: one File version, one Live preview, or the screen of
+/// one Browser Handover (ADR 0163).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PreviewKind {
-	File { area_id: Uuid, file_id: Uuid },
-	Live { live_preview_id: Uuid },
+	File {
+		area_id: Uuid,
+		file_id: Uuid,
+	},
+	Live {
+		live_preview_id: Uuid,
+	},
+	/// The Agent Browser's screen for one open `BROWSER_HANDOVER` human request.
+	/// It has no Live preview row and is not counted as the Run's Live preview.
+	Handover {
+		request_id: Uuid,
+	},
 }
 
 impl PreviewKind {
@@ -42,6 +56,7 @@ impl PreviewKind {
 		match self {
 			Self::File { .. } => "file",
 			Self::Live { .. } => "live",
+			Self::Handover { .. } => HANDOVER_KIND,
 		}
 	}
 }
@@ -293,6 +308,27 @@ pub fn label_of(host: &str, domain: &str) -> Option<String> {
 	let domain = domain.to_ascii_lowercase();
 	let label = host.strip_suffix(&domain)?.strip_suffix('.')?;
 	(!label.is_empty() && !label.contains('.')).then(|| label.to_owned())
+}
+
+/// The page the Browser Handover screen opens: the Pod's noVNC client, joined
+/// to the Run's screen by its routing token (ADR 0163). The Pod's one screen
+/// router lives in some Run's browser supervisor and ends with that Run; another
+/// supervisor starts it again within seconds, so the client reconnects.
+pub fn handover_landing(screen_token: &str) -> String {
+	let path: String =
+		url::form_urlencoded::byte_serialize(format!("websockify?token={screen_token}").as_bytes())
+			.collect();
+	format!("/vnc.html?autoconnect=1&reconnect=1&reconnect_delay=1000&resize=scale&path={path}")
+}
+
+/// Whether `next` may be a ticket exchange's landing path: an absolute path of
+/// the Preview's own origin and nothing else.
+pub fn landing_path_is_safe(next: &str) -> bool {
+	next.is_ascii()
+		&& next.starts_with('/')
+		&& !next.starts_with("//")
+		&& !next.contains('\\')
+		&& !next.chars().any(char::is_control)
 }
 
 pub mod live;

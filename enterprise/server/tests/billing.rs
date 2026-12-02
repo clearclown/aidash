@@ -383,8 +383,10 @@ impl Cloud {
 				&scope,
 				workspace.id,
 				&aidash_server::domain::NewTask {
+					task_model: None,
 					title: "Task".into(),
 					description: "Admission".into(),
+					goal: None,
 					requirements: json!({}),
 					dependencies: vec![],
 					parent_id: None,
@@ -406,7 +408,7 @@ impl Cloud {
 			(
 				"agent",
 				agent,
-				json!({"schema_version":1,"model":{"id":model,"version":"1.0.0"},"instructions":"Fixture","bindings":[],"remove_default":[]}),
+				json!({"model":{"id":model,"version":"1.0.0"},"instructions":"Fixture","bindings":[],"remove_default":[]}),
 			),
 		] {
 			registered = Some(
@@ -1781,17 +1783,10 @@ async fn coverage_moves_share_one_half_open_boundary(
 		let file = Uuid::new_v4();
 		let pool = d.federation.store.pool.fixture_driver();
 		let address = format!("{}/{node}", d.federation.store.deployment);
-		sqlx::query("INSERT INTO core_areas (id,tenant,home_node,agent_id,owner,thread_id) VALUES ($1,$2,$3,'fixture-agent','owner',$4)")
+		// Working Areas became execution scopes and keep no manifest (#1020).
+		sqlx::query("INSERT INTO core_execution_scopes (id,tenant,home_node,agent_id,owner,thread_id) VALUES ($1,$2,$3,'fixture-agent','owner',$4)")
 			.bind(area).bind(tenant).bind(address).bind(workspace)
 			.execute(pool).await.unwrap();
-		sqlx::query(
-			"INSERT INTO core_manifest_revisions (tenant,area_id,revision,manifest) VALUES ($1,$2,1,'[]')",
-		)
-		.bind(tenant)
-		.bind(area)
-		.execute(pool)
-		.await
-		.unwrap();
 		let digest = aidash_server::capabilities::objects::digest(bytes);
 		let size = i64::try_from(bytes.len()).unwrap();
 		sqlx::query("INSERT INTO core_blobs (tenant,digest,size) VALUES ($1,$2,$3)")

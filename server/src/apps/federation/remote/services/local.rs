@@ -21,10 +21,10 @@ use crate::{
 	apps::federation::transactions::{
 		Share, serializers::authority::Preflight, services::protocol::Transactions,
 	},
+	database::visibility::VisibilityEpoch,
 	federation::Federation,
-	transactions::gate::ReadLease,
 };
-use aidash_application::federation::inbound::{Admitted, Inbound, Proof, RequestDigest, accept};
+use aidash_application::federation::inbound::{Admitted, Inbound, Proof, RequestDigest};
 use aidash_domain::{federation::route::Route, semantic::Failure};
 use http::HeaderMap;
 use reinhardt::Response;
@@ -162,7 +162,7 @@ pub(crate) async fn call(
 		path,
 		body: &bytes,
 	};
-	let admitted = match accept(
+	let admitted = match super::inbound::accept(
 		Inbound {
 			receiver: route.target.clone(),
 			sender: route.sender.clone(),
@@ -179,11 +179,11 @@ pub(crate) async fn call(
 	};
 	// Visibility fences atomic transactions for everything except their own
 	// protocol, as the peer routes do over HTTP.
-	let _visibility = if path.starts_with("/transactions/") {
+	let _visibility = if super::inbound::is_transaction_protocol(&request) {
 		None
 	} else {
-		match ReadLease::begin(&f.store).await {
-			Ok(lease) => Some(lease),
+		match VisibilityEpoch::begin_for(&f.store, "peer").await {
+			Ok(visibility) => Some(visibility),
 			Err(error) => return Ok(error.into()),
 		}
 	};
@@ -275,28 +275,6 @@ async fn dispatch(
 				.await,
 			)
 		}
-		("POST", ["scoped", "previews", "retain"]) => {
-			let input = input!(body, aidash_domain::federation::preview::RetainRequest);
-			respond(
-				boxed(|| {
-					crate::apps::execution::capabilities::services::federation_previews::retain(
-						f, admitted, input,
-					)
-				})
-				.await,
-			)
-		}
-		("POST", ["scoped", "previews", "release"]) => {
-			let input = input!(body, aidash_domain::federation::preview::ReleaseRequest);
-			respond(
-				boxed(|| {
-					crate::apps::execution::capabilities::services::federation_previews::release(
-						f, admitted, input,
-					)
-				})
-				.await,
-			)
-		}
 		("POST", ["scoped", "execution", "commands"]) => {
 			let input = checked!(body, remote_execution::commands::Input);
 			respond(boxed(|| remote_execution::commands::handle(f, admitted, input)).await)
@@ -354,6 +332,10 @@ async fn dispatch(
 					.await,
 			)
 		}
+		("POST", ["scoped", "task-models"]) => {
+			let input = input!(body, aidash_domain::registry::EntityRef);
+			respond(boxed(|| identity_peer::task_models_for(f, admitted, input)).await)
+		}
 		("POST", ["scoped", "discover"]) => {
 			let input = input!(body, DiscoveryInput);
 			respond(boxed(|| identity_peer::discover_for(f, admitted, input)).await)
@@ -375,9 +357,6 @@ async fn dispatch(
 		("POST", ["scoped", "semantic", "verify-operation"]) => {
 			let input = input!(body, crate::semantic::remote::Operation);
 			respond(boxed(|| identity_peer::semantic::verify_operation(f, admitted, input)).await)
-		}
-		("POST", ["scoped", "files", operation]) => {
-			boxed(|| files(f, admitted, operation, body)).await
 		}
 		// An event for a Duty's `node_event` trigger from another Node of this
 		// Deployment (#1013), as the `duty-node-event` view handles it.
@@ -451,46 +430,6 @@ async fn dispatch(
 			let id = id!(id);
 			let service = Transactions::for_peers(f);
 			respond(boxed(|| service.authority_ticket(admitted, id)).await)
-		}
-		_ => Error::NotFound("not found".into()).into(),
-	}
-}
-
-async fn files(
-	f: Federation,
-	admitted: Admitted,
-	operation: &str,
-	body: Option<&Value>,
-) -> Outcome {
-	use crate::capabilities::transfer::{self, Chunk, Identity, Requester, receiver};
-	match operation {
-		"describe" => {
-			let input = input!(body, Identity);
-			respond(boxed(|| transfer::describe(f, admitted, input)).await)
-		}
-		"negotiate" => {
-			let input = input!(body, Requester);
-			respond(boxed(|| receiver::negotiate(f, admitted, input)).await)
-		}
-		"recipients" => {
-			let input = input!(body, Requester);
-			respond(boxed(|| receiver::recipients(f, admitted, input)).await)
-		}
-		"chunk" => {
-			let input = input!(body, Chunk);
-			respond(boxed(|| receiver::chunk(f, admitted, input)).await)
-		}
-		"prepare" => {
-			let input = input!(body, Identity);
-			respond(boxed(|| receiver::prepare(f, admitted, input)).await)
-		}
-		"commit" => {
-			let input = input!(body, Identity);
-			respond(boxed(|| receiver::commit(f, admitted, input)).await)
-		}
-		"status" => {
-			let input = input!(body, Identity);
-			respond(boxed(|| receiver::status(f, admitted, input)).await)
 		}
 		_ => Error::NotFound("not found".into()).into(),
 	}

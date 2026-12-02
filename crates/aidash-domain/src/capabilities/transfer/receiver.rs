@@ -1,4 +1,4 @@
-//! Manifest and recipient-page limits are independent of the receiver's database.
+//! Validate the bounded manifest of a remote Thread Attachment delivery.
 use super::Description;
 use crate::{Error, Result, capabilities::records::Record};
 use chrono::{DateTime, Duration, Utc};
@@ -9,11 +9,14 @@ pub struct ManifestLimits {
 	pub file_bytes: u64,
 	pub bytes: u64,
 }
-pub const MAX_RECIPIENT_VERSIONS_PER_AREA: usize = 50;
-pub fn cap_recipient_versions(versions: &mut Vec<String>) -> bool {
-	let truncated = versions.len() > MAX_RECIPIENT_VERSIONS_PER_AREA;
-	versions.truncate(MAX_RECIPIENT_VERSIONS_PER_AREA);
-	truncated
+impl ManifestLimits {
+	/// No count or size of its own: the receiver's Tenant storage refuses what it cannot
+	/// hold when it reserves the transfer (#1168 decision 11).
+	pub const STORAGE_BOUND: Self = Self {
+		files: usize::MAX,
+		file_bytes: u64::MAX,
+		bytes: u64::MAX,
+	};
 }
 pub fn validate(
 	description: &Description,
@@ -41,7 +44,8 @@ pub fn validate(
 		{
 			return Err(Error::Invalid("TRANSFER_MANIFEST_LIMIT".into()));
 		}
-		total += file.size;
+		total = u64::checked_add(total, file.size)
+			.ok_or_else(|| Error::Invalid("TRANSFER_MANIFEST_LIMIT".into()))?;
 	}
 	if total > limits.bytes
 		|| crate::registry::rules::digest(&json!(description.files)) != description.manifest_digest

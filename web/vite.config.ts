@@ -38,7 +38,15 @@ export function dashboardConfig(extension?: string): UserConfig {
     },
     server: {
       ...(extension && { fs: { allow: [here("."), extension] } }),
-      proxy: { "/api": backend, "/auth": backend, "/.well-known": backend },
+      proxy: {
+        "/api": backend,
+        "/auth": backend,
+        "/.well-known": backend,
+        // MCP client sign-in and the MCP entrance; `/mcp` is exact so SPA
+        // routes that start with it stay on the dev server.
+        "/oauth/": backend,
+        "^/mcp(?:$|\\?)": backend,
+      },
     },
   };
 }

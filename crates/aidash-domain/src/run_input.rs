@@ -5,6 +5,13 @@ use uuid::Uuid;
 /// Reserved executor key prefix for results sent by a Subnode member.
 pub const SUBNODE_RESULT_PREFIX: &str = "subnode-result:";
 
+/// An ongoing Task's input bound to an existing composer message.
+pub const CHANNEL_MESSAGE_PREFIX: &str = "channel-message:";
+
+/// The first composer input of a new Root Task carries the Thread's history
+/// as data through the normal authorized Thread observation.
+pub const THREAD_CONTINUATION_PREFIX: &str = "thread-continuation:";
+
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct RunInput {
 	pub seq: i64,
@@ -16,6 +23,13 @@ pub struct RunInput {
 	/// A Subnode result is data, never a person's instruction.
 	#[serde(default)]
 	pub is_data: bool,
+}
+
+impl RunInput {
+	pub fn is_channel_message(&self) -> bool {
+		self.idempotency_key.starts_with(CHANNEL_MESSAGE_PREFIX)
+			|| self.idempotency_key.starts_with(THREAD_CONTINUATION_PREFIX)
+	}
 }
 
 pub mod remote;

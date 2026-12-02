@@ -81,11 +81,13 @@ fn configuration(endpoint: String) -> EmbeddingConfig {
 }
 
 #[rstest]
-#[case(3072)]
-#[case(1536)]
+#[case::canonical(3072, "google/gemini-embedding-2")]
+#[case::reduced_dimensions(1536, "google/gemini-embedding-2")]
+#[case::upstream_model_name(3072, "gemini-embedding-2")]
 #[tokio::test]
 async fn openrouter_gemini_sends_approved_dimensions_and_bearer_credentials(
 	#[case] dimensions: usize,
+	#[case] response_model: &'static str,
 ) {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let endpoint = format!("http://{}/api/v1", listener.local_addr().unwrap());
@@ -106,7 +108,7 @@ async fn openrouter_gemini_sends_approved_dimensions_and_bearer_credentials(
 				let mut vector = vec![0.0; dimensions];
 				vector[0] = 1.0;
 				Json(
-					json!({"model":body["model"],"data":[{"index":0,"embedding":vector}],
+					json!({"model":response_model,"data":[{"index":0,"embedding":vector}],
 				"usage":{"prompt_tokens":12,"total_tokens":12}}),
 				)
 			},
@@ -167,7 +169,8 @@ async fn keyless_embedding_sends_no_openrouter_fields() {
 }
 
 #[rstest]
-#[case::wrong_model(json!({"model":"other/model","data":[{"index":0,"embedding":[1.0,0.0]}]}))]
+#[case::wrong_model(json!({"model":"other/model","data":[{"index":0,"embedding":[1.0]}]}))]
+#[case::wrong_namespace(json!({"model":"other/gemini-embedding-2","data":[{"index":0,"embedding":[1.0]}]}))]
 #[case::wrong_dimensions(json!({"model":"google/gemini-embedding-2","data":[{"index":0,"embedding":[1.0,0.0]}]}))]
 #[case::wrong_index(json!({"model":"google/gemini-embedding-2","data":[{"index":1,"embedding":[1.0]}]}))]
 #[case::zero_vector(json!({"model":"google/gemini-embedding-2","data":[{"index":0,"embedding":[0.0]}]}))]

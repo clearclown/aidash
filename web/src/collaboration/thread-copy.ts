@@ -36,10 +36,8 @@ export const threadCopy = {
     task: "タスク",
     scope: "このチャンネルの参加者に共有",
     attach: "ファイルを添付",
-    attachmentLimit:
-      "1ファイル 8 MiB 以下・最大8件。添付のみでも送信できます。",
-    invalidAttachment:
-      "添付できるのは空でない8 MiB以下のファイル（最大8件）です。",
+    attachmentLimit: "最大8件。添付のみでも送信できます。",
+    invalidAttachment: "添付できるのは空でないファイル（最大8件）です。",
     removeAttachment: "添付を削除",
     imageDescription: "画像の説明",
     imageDescriptionPlaceholder:
@@ -120,9 +118,8 @@ export const threadCopy = {
     task: "Tasks",
     scope: "Shared with this channel's participants",
     attach: "Attach files",
-    attachmentLimit:
-      "Up to 8 files, 8 MiB each. You can send attachments without text.",
-    invalidAttachment: "Choose up to 8 non-empty files of 8 MiB or less.",
+    attachmentLimit: "Up to 8 files. You can send attachments without text.",
+    invalidAttachment: "Choose up to 8 non-empty files.",
     removeAttachment: "Remove attachment",
     imageDescription: "Image Description",
     imageDescriptionPlaceholder:

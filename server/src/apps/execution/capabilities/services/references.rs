@@ -1,76 +1,47 @@
 //! Native reference DTO conversion delegates every workflow to application scopes.
-use super::{contracts::Area, records::Record};
+use super::records::Record;
 pub use crate::apps::execution::capabilities::serializers::references::{
-	Batch, BatchResult, Chunk, Reference, Upload,
+	Added, FromUpload, Reference,
 };
 use crate::{Result, authorization::access::Access, registry::AgentConfig, store::Store};
 use uuid::Uuid;
 pub(crate) async fn get(access: &mut Access, id: Uuid, action: &str) -> Result<Record> {
-	let mut scope = crate::bootstrap::reference_scope(None, access, None);
+	let mut scope = crate::bootstrap::reference_scope(None, access);
 	aidash_application::capabilities::references::get(&mut scope, id, action)
 		.await
 		.map(|record| crate::apps::execution::repositories::capability_records::native(&record))
 		.map_err(Into::into)
 }
 pub(crate) async fn inspect(access: &mut Access, id: Uuid) -> Result<Reference> {
-	let mut scope = crate::bootstrap::reference_scope(None, access, None);
+	let mut scope = crate::bootstrap::reference_scope(None, access);
 	aidash_application::capabilities::references::inspect(&mut scope, id)
 		.await
 		.map(Into::into)
 		.map_err(Into::into)
 }
-pub(crate) async fn start(store: &Store, access: &mut Access, input: Upload) -> Result<Reference> {
-	let mut scope = crate::bootstrap::reference_scope(Some(store), access, None);
-	aidash_application::capabilities::references::start(&mut scope, input.into())
-		.await
-		.map(Into::into)
-		.map_err(Into::into)
-}
-pub(crate) async fn chunk(
+/// Make a finished upload a Reference file (ADR 0168).
+pub(crate) async fn from_upload(
 	store: &Store,
 	access: &mut Access,
-	id: Uuid,
-	input: Chunk,
-) -> Result<Reference> {
-	let mut scope = crate::bootstrap::reference_scope(Some(store), access, None);
-	aidash_application::capabilities::references::chunk(&mut scope, id, input.into())
-		.await
-		.map(Into::into)
-		.map_err(Into::into)
-}
-pub(crate) async fn commit(store: &Store, access: &mut Access, id: Uuid) -> Result<Reference> {
-	let mut scope = crate::bootstrap::reference_scope(Some(store), access, None);
-	aidash_application::capabilities::references::commit(&mut scope, id)
-		.await
-		.map(Into::into)
-		.map_err(Into::into)
-}
-pub(crate) async fn batch(
-	store: &Store,
-	access: &mut Access,
-	input: crate::apps::execution::capabilities::serializers::references::Batch,
-) -> Result<BatchResult> {
-	let mut scope = crate::bootstrap::reference_scope(Some(store), access, None);
-	let files = input
-		.files
-		.into_iter()
-		.map(
-			|file| aidash_domain::capabilities::references::lifecycle::BatchFile {
-				path: file.path,
-				data: file.data,
-			},
-		)
-		.collect();
-	aidash_application::capabilities::references::add_batch(&mut scope, files)
-		.await
-		.map(Into::into)
-		.map_err(Into::into)
+	input: FromUpload,
+) -> Result<Added> {
+	let mut scope = crate::bootstrap::reference_scope(Some(store), access);
+	aidash_application::capabilities::references::from_upload(
+		&mut scope,
+		aidash_domain::capabilities::references::lifecycle::FromUpload {
+			upload_id: input.upload_id,
+			path: input.path,
+		},
+	)
+	.await
+	.map(Into::into)
+	.map_err(Into::into)
 }
 pub(crate) async fn revocation(
 	access: &mut Access,
 	id: Uuid,
 ) -> Result<super::management::ReferenceRevocation> {
-	let mut scope = crate::bootstrap::reference_scope(None, access, None);
+	let mut scope = crate::bootstrap::reference_scope(None, access);
 	aidash_application::capabilities::references::revocation(&mut scope, id)
 		.await
 		.map(|record| super::management::ReferenceRevocation {
@@ -81,19 +52,28 @@ pub(crate) async fn revocation(
 		.map_err(Into::into)
 }
 pub(crate) async fn revoke(access: &mut Access, id: Uuid, revision: i64) -> Result<()> {
-	let mut scope = crate::bootstrap::reference_scope(None, access, None);
+	let mut scope = crate::bootstrap::reference_scope(None, access);
 	aidash_application::capabilities::references::revoke(&mut scope, id, revision)
 		.await
 		.map_err(Into::into)
 }
-pub(crate) async fn pin(
+pub(crate) async fn require_bound(
 	store: &Store,
 	access: &mut Access,
-	area: &mut Area,
 	config: &AgentConfig,
 ) -> Result<()> {
-	let mut scope = crate::bootstrap::reference_scope(Some(store), access, Some(area));
-	aidash_application::capabilities::references::pin(&mut scope, config)
+	let mut scope = crate::bootstrap::reference_scope(Some(store), access);
+	aidash_application::capabilities::references::require_bound(&mut scope, config)
+		.await
+		.map_err(Into::into)
+}
+pub(crate) async fn bound_files(
+	store: &Store,
+	access: &mut Access,
+	config: &AgentConfig,
+) -> Result<Vec<aidash_domain::capabilities::operations::MountedFile>> {
+	let mut scope = crate::bootstrap::reference_scope(Some(store), access);
+	aidash_application::capabilities::references::bound_files(&mut scope, config)
 		.await
 		.map_err(Into::into)
 }

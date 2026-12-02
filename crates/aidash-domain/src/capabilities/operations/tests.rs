@@ -90,7 +90,6 @@ fn limits() -> AdmissionLimits {
 	AdmissionLimits {
 		admission: true,
 		working_bytes: 16,
-		command_bytes: 16,
 		operation_seconds: 10,
 		maximum_seconds: 20,
 	}
@@ -120,7 +119,6 @@ fn valid_shell_requests_keep_default_and_explicit_seconds(
 }
 #[rstest]
 #[case::empty("", None)]
-#[case::too_long("01234567890123456", None)]
 #[case::zero("ok", Some(0))]
 #[case::too_long_timeout("ok", Some(21))]
 fn invalid_shell_bounds_keep_the_same_contract_code(
@@ -134,6 +132,20 @@ fn invalid_shell_bounds_keep_the_same_contract_code(
 	assert!(
 		matches!(input.seconds(limits),Err(Error::Invalid(code)) if code=="INVALID_SHELL_LIMIT")
 	);
+}
+#[rstest]
+fn oversized_shell_command_names_the_argv_limit(mut input: ShellRequest, limits: AdmissionLimits) {
+	input.command = "x".repeat(COMMAND_BYTES);
+	assert!(input.seconds(limits).is_ok());
+	input.command.push('x');
+	assert!(matches!(input.seconds(limits), Err(Error::Invalid(message))
+		if message.contains("65536 bytes") && message.contains("MAX_ARG_STRLEN")));
+}
+#[rstest]
+fn command_limit_follows_the_kernel_argv_limit() {
+	// A base64-encoded command (4/3 larger) still fits one argv string.
+	assert_eq!(COMMAND_BYTES, 65536);
+	assert!(COMMAND_BYTES.div_ceil(3) * 4 < MAX_ARG_STRLEN);
 }
 #[rstest]
 fn operation_identity_binds_kind_run_and_complete_request_metadata(input: ShellRequest) {
@@ -172,7 +184,7 @@ fn mounted_file_paths_collide_only_within_the_same_scope() {
 	]));
 }
 #[rstest]
-#[case::working_exact(vec![file(FileScope::Working,"w",16)],None)]
+#[case::working_exact(vec![file(FileScope::Working,"w",16)],Some("WORKING_QUOTA_EXCEEDED"))]
 #[case::too_big(vec![file(FileScope::Working,"w",17)],Some("WORKING_QUOTA_EXCEEDED"))]
 #[case::readonly_full(vec![file(FileScope::References,"r",16)],Some("WORKING_QUOTA_EXCEEDED"))]
 #[case::some_writable(vec![file(FileScope::References,"r",15)],None)]
@@ -205,7 +217,7 @@ fn area_availability_keeps_busy_distinct_from_unavailable(
 }
 
 #[test]
-fn reference_files_use_none_of_the_working_area() {
+fn registered_reference_files_are_distinct_from_other_legacy_entries() {
 	let file = |scope, kind: &str| MountedFile {
 		file_id: Uuid::new_v4(),
 		path: "file".into(),
@@ -215,14 +227,9 @@ fn reference_files_use_none_of_the_working_area() {
 		scope,
 		provenance: json!({"kind":kind}),
 	};
-	let files = [
-		file(FileScope::References, "reference"),
-		file(FileScope::References, "reference_text"),
-		file(FileScope::Working, "reference"),
-		file(FileScope::Received, "transfer_in"),
-	];
-	assert!(files[0].is_reference_file());
-	assert_eq!(counted_files(&files).count(), 3);
+	assert!(file(FileScope::References, "reference").is_reference_file());
+	assert!(!file(FileScope::References, "reference_text").is_reference_file());
+	assert!(!file(FileScope::Working, "reference").is_reference_file());
 }
 
 #[test]

@@ -1,5 +1,4 @@
-//! Unit tests for services::limits.
-use super::*;
+//! Unit tests for the capability profile after `ContentLimits` (#1168).
 #[rstest::fixture]
 fn profile(#[default(1 << 30)] bytes: u64) -> crate::capabilities::Profile {
 	crate::capabilities::Profile {
@@ -21,35 +20,59 @@ fn working_quota_cannot_exceed_runner_export_ceiling(
 }
 
 #[rstest::rstest]
-fn defaults_and_lower_content_limits_preserve_wire_ceilings() {
-	let limits = ContentLimits::default();
-	assert!(limits.valid());
-	let value = serde_json::to_value(&limits).unwrap();
+fn an_old_profile_with_content_limits_still_starts_and_names_the_ignored_key() {
+	// A profile written before #1168, with every old `ContentLimits` key.
+	let old = serde_json::json!({
+		"retained_bytes": 10737418240_u64,
+		"limits": {"command_bytes":65536,"patch_bytes":262144,"search_matches":50,"search_bytes":32768,
+			"search_seconds":5,"read_bytes":16384,"reference_files":256,"reference_bytes":10485760,
+			"reference_pages":200,"reference_text_bytes":33554432,"reference_file_text_bytes":1048576,
+			"share_files":64,"share_file_bytes":104857600,"share_bytes":268435456,"skill_files":1}
+	});
+	let profile: crate::capabilities::Profile = serde_json::from_value(old).unwrap();
+
 	assert_eq!(
-		value,
-		serde_json::json!({"command_bytes":65536,"patch_bytes":262144,"search_matches":50,"search_bytes":32768,"search_seconds":5,"read_bytes":16384,"skill_files":64,"skill_bytes":256000,"reference_files":256,"reference_bytes":10485760,"reference_pages":200,"reference_text_bytes":33554432,"reference_file_text_bytes":1048576,"share_files":64,"share_file_bytes":104857600,"share_bytes":268435456})
+		profile.ignored_keys().as_deref(),
+		Some("limits, retained_bytes")
 	);
-	for key in value.as_object().unwrap().keys() {
-		let mut invalid = value.clone();
-		invalid[key] = serde_json::json!(0);
-		assert!(
-			!serde_json::from_value::<ContentLimits>(invalid)
-				.unwrap()
-				.valid(),
-			"{key}"
-		);
-		let mut invalid = value.clone();
-		invalid[key] = serde_json::json!(value[key].as_u64().unwrap() + 1);
-		assert!(
-			!serde_json::from_value::<ContentLimits>(invalid)
-				.unwrap()
-				.valid(),
-			"{key}"
-		);
-	}
-	let lower: ContentLimits = serde_json::from_value(
-		serde_json::json!({"read_bytes":64,"reference_text_bytes":1024,"share_files":1}),
-	)
+	assert!(crate::capabilities::Runtime::new(profile.clone()).is_ok());
+	let written = serde_json::to_value(&profile).unwrap();
+	assert!(written.get("limits").is_none(), "{written}");
+	assert!(written.get("retained_bytes").is_none(), "{written}");
+}
+
+#[rstest::rstest]
+fn a_current_profile_names_no_ignored_key() {
+	assert_eq!(crate::capabilities::Profile::default().ignored_keys(), None);
+}
+
+#[rstest::rstest]
+fn a_local_write_past_the_volume_percentage_is_refused_and_names_the_volume() {
+	use aidash_domain::capacity::DeploymentCapacity;
+	let directory = tempfile::tempdir().unwrap();
+	let runtime = crate::capabilities::Runtime::new(crate::capabilities::Profile {
+		storage: directory.path().to_owned(),
+		..Default::default()
+	})
 	.unwrap();
-	assert!(lower.valid());
+	// Without the Deployment's settings nothing is measured.
+	assert!(runtime.check_object_volume(1).is_ok());
+
+	// Any volume in use is past 1 %.
+	let strict = runtime.clone().with_capacity(DeploymentCapacity {
+		object_storage_full_percent: 1,
+		..Default::default()
+	});
+	let refusal = strict.check_object_volume(1).unwrap_err().to_string();
+	assert!(refusal.starts_with("object_storage_full"), "{refusal}");
+	assert!(
+		refusal.contains(&directory.path().display().to_string()),
+		"{refusal}"
+	);
+
+	let full = runtime.with_capacity(DeploymentCapacity {
+		object_storage_full_percent: 100,
+		..Default::default()
+	});
+	assert!(full.check_object_volume(1).is_ok());
 }

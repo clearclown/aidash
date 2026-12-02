@@ -52,7 +52,11 @@ pub trait DutyScope: Send {
 	/// Whether the Tenant's policy lets the person use the mode.
 	async fn mode_allowed(&mut self, mode: ApprovalMode) -> Result<bool>;
 	/// Refuses an Agent version of the Tenant this person could not start.
-	async fn require_agent(&mut self, agent: &EntityRef) -> Result<()>;
+	async fn require_agent(
+		&mut self,
+		agent: &EntityRef,
+		_selection: Option<&aidash_domain::TaskModel>,
+	) -> Result<()>;
 	/// The newest version of the Agent the person could start, if newer.
 	async fn newer_agent_version(&mut self, agent: &EntityRef) -> Result<Option<String>>;
 	/// Whether `subject` names an enabled person of the Tenant.
@@ -71,13 +75,13 @@ pub trait DutyScope: Send {
 	/// keeps its row, so this reads it whoever may see it.
 	async fn thread_deleted_at(&mut self, thread: Uuid) -> Result<Option<DateTime<Utc>>>;
 	/// Opens a new own Thread for a Duty whose Thread was deleted at
-	/// `deleted_at`, in that Thread's Node and Scratch Space, created by the
-	/// Requester, with the Duty's title and its mission as the first message
-	/// plus a line saying when the previous Thread was deleted. The person
-	/// must be allowed to open a Thread there as anyone would: use the Node
-	/// and the Scratch Space and create a Thread; taking a Duty over grants
-	/// none of these. Refuses when that Scratch Space can no longer be used;
-	/// it never moves the Duty to another one (ADR 0145).
+	/// `deleted_at`, in that Thread's Node and the Node's default Scratch Space
+	/// where a Duty's Tasks work (ADR 0162), created by the Requester, with the
+	/// Duty's title and its mission as the first message plus a line saying
+	/// when the previous Thread was deleted. The person must be allowed to open
+	/// a Thread there as anyone would: use the Node and the Scratch Space and
+	/// create a Thread; taking a Duty over grants none of these. Refuses, saying
+	/// why, when that Scratch Space cannot be used (ADR 0145).
 	async fn reopen_thread(
 		&mut self,
 		deleted: Uuid,
@@ -141,10 +145,26 @@ async fn check_definition(
 	thread: Uuid,
 	definition: &Definition,
 ) -> Result<()> {
+	if let Some(selection) = &definition.task_model {
+		selection
+			.validate()
+			.map_err(|e| aidash_domain::TaskModelRefusal::TaskModelUnusable {
+				reasons: vec![e.to_string()],
+			})?;
+	}
 	definition.validate(scope.now())?;
+	// Every way in (person, Agent tool, template, resume) meets this rule.
+	if let Some(reason) = aidash_domain::identity::tenant_administration::duty_agent_refusal(
+		"",
+		Some(definition.agent.id.as_str()),
+	) {
+		return Err(Error::Invalid(reason.into()));
+	}
 	// Its Runs start Tasks here, so the Requester must be able to.
 	scope.require_thread(thread, "task.create").await?;
-	scope.require_agent(&definition.agent).await?;
+	scope
+		.require_agent(&definition.agent, definition.task_model.as_ref())
+		.await?;
 	if let Some(mode) = definition.approval_mode
 		&& !scope.mode_allowed(mode).await?
 	{
@@ -170,7 +190,8 @@ pub async fn register(
 /// (#1011 D4) from `thread`, as a Duty registered there: it opens its own
 /// Thread beside it (#1008). The person who installs it is its Requester, as
 /// for any Duty they set up, and it is staffed by `agent`, else by the Agent
-/// the template suggests. Its time trigger is the template's; its other
+/// the template suggests, with `task_model` when that Agent has no model of
+/// its own. Its time trigger is the template's; its other
 /// triggers are the person's to create, since only they may hold a webhook
 /// secret. The template version is recorded so a later one can be offered as
 /// an update.
@@ -179,6 +200,7 @@ pub async fn install_template(
 	thread: Uuid,
 	template: &Template,
 	agent: Option<EntityRef>,
+	task_model: Option<aidash_domain::TaskModel>,
 	source: Source,
 ) -> Result<Duty> {
 	template.validate(scope.now())?;
@@ -188,7 +210,7 @@ pub async fn install_template(
 	register_with(
 		scope,
 		thread,
-		template.definition(agent),
+		template.definition(agent, task_model),
 		Origin::Person,
 		Some(source),
 	)
@@ -555,6 +577,8 @@ pub mod tool {
 	#[derive(Debug, Clone, Deserialize, JsonSchema)]
 	#[serde(deny_unknown_fields)]
 	pub struct Create {
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		pub task_model: Option<aidash_domain::TaskModel>,
 		/// A short name people see in the Duty list.
 		pub title: String,
 		/// What the Duty is for, written as a person would ask it; every Task
@@ -563,6 +587,8 @@ pub mod tool {
 		/// The checklist the Agent follows on every Task, if any.
 		#[serde(default)]
 		pub procedure: Option<String>,
+		#[serde(default)]
+		pub goal: Option<String>,
 		/// The Agent version to start; this Run's own Agent when omitted.
 		#[serde(default)]
 		pub agent: Option<EntityRef>,
@@ -592,6 +618,8 @@ pub mod tool {
 	#[derive(Debug, Clone, Deserialize, JsonSchema)]
 	#[serde(deny_unknown_fields)]
 	pub struct Update {
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		pub task_model: Option<aidash_domain::TaskModel>,
 		pub duty_id: Uuid,
 		#[serde(default)]
 		pub title: Option<String>,
@@ -599,6 +627,8 @@ pub mod tool {
 		pub mission: Option<String>,
 		#[serde(default)]
 		pub procedure: Option<String>,
+		#[serde(default)]
+		pub goal: Option<String>,
 		#[serde(default)]
 		pub agent: Option<EntityRef>,
 		/// A new time trigger, or `{"kind":"none"}` to remove it.
