@@ -536,6 +536,16 @@ async fn write_manifest(
 	}
 	let mut trash_rows = Vec::new();
 	for batch in trash.chunks(10_000) {
+		// A later file created at this path needs its own Agent-declared key.
+		delete(
+			tx,
+			"drive_csv_keys",
+			tenant,
+			col("drive_id")
+				.eq(Expr::value(drive.id))
+				.and(col("path").is_in(batch.iter().map(String::as_str))),
+		)
+		.await?;
 		let mut query = entries_query(drive, tenant);
 		query
 			.and_where(col("removed_in_version").eq(Expr::value(version)))
