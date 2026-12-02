@@ -436,8 +436,7 @@ async fn a_build_finishes_only_the_login_this_browser_began(
 		let refused = b
 			.exchange(origin, cookie.map(String::as_str), state, "build-person")
 			.await
-			.err()
-			.expect("the exchange is refused");
+			.expect_err("the exchange is refused");
 		assert_eq!(
 			refused.http_response().status.as_u16(),
 			expected,
@@ -470,8 +469,7 @@ async fn a_build_finishes_only_the_login_this_browser_began(
 	let replay = b
 		.exchange(ORIGIN, Some(&login.cookie), &login.state, "build-person")
 		.await
-		.err()
-		.expect("a spent login is refused");
+		.expect_err("a spent login is refused");
 	assert_eq!(replay.http_response().status.as_u16(), 401);
 
 	// Signed in, the browser signs in again only through its own issuer.
@@ -509,8 +507,7 @@ async fn an_account_the_build_provider_disabled_signs_nobody_in(
 	let refused = b
 		.exchange(ORIGIN, Some(&login.cookie), &login.state, "never-signed-in")
 		.await
-		.err()
-		.expect("a disabled account is refused");
+		.expect_err("a disabled account is refused");
 	assert_eq!(refused.http_response().status.as_u16(), 403);
 	assert_eq!(b.identity("never-signed-in").await, None);
 
@@ -527,8 +524,7 @@ async fn an_account_the_build_provider_disabled_signs_nobody_in(
 	let refused = b
 		.exchange(ORIGIN, Some(&login.cookie), &login.state, "later-disabled")
 		.await
-		.err()
-		.expect("a disabled account is refused");
+		.expect_err("a disabled account is refused");
 	assert_eq!(refused.http_response().status.as_u16(), 403);
 	let (_, disabled, _) = b.identity("later-disabled").await.unwrap();
 	assert!(disabled, "the existing identity is disabled");

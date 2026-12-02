@@ -72,7 +72,7 @@ impl Rig {
 			Method::GET,
 			&self
 				.app
-				.url(&format!("/auth/callback?code={code}&state={state}")),
+				.url(format!("/auth/callback?code={code}&state={state}")),
 		);
 		if let Some(cookie) = cookie {
 			request = request.header("cookie", cookie);

@@ -21,9 +21,7 @@ use std::{
 	sync::{Arc, Mutex},
 };
 
-#[allow(dead_code)] // Reuse the real Store setup; lifecycle seeds belong to other suites.
-#[path = "../support/personal_credentials.rs"]
-mod personal_credentials;
+use super::personal_credentials;
 
 /// The single code the fake authorization server issues on consent.
 const CODE: &str = "consented-code";
