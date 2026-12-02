@@ -266,7 +266,7 @@ class TaskPods:
                 if not isinstance(ticket, str) or not ticket.isascii() or not ticket.isdigit():
                     raise ValueError('invalid Thread wipe ticket')
                 receipt = marker.parent / 'thread-clears' / str(UUID(body['thread_id']))
-            if path in ('/v2/layer/read', '/v2/layer/release', '/v2/files/clear-status'):
+            if path in ('/v2/layer/read', '/v2/layer/manifest', '/v2/layer/release', '/v2/files/clear-status'):
                 # These durable receipts and archives can be read with the Task stopped.
                 self.confirm(key, body['lease_expires_at'])
                 if path == '/v2/files/clear-status':

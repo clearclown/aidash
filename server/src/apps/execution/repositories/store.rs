@@ -2338,13 +2338,17 @@ impl Store {
 				.await?
 			};
 		}
+		let mut completion = completion.clone();
+		if !impossible && remote_run_fence.is_none() {
+			super::task_pods::fold::complete(self, tx, &t, &mut completion.text).await?;
+		}
 		crate::apps::workspaces::models::Message::append_completion(
 			&mut **tx,
 			&t,
 			owner,
 			key,
 			publication.run,
-			completion,
+			&completion,
 		)
 		.await?;
 		self.record_output_in(
@@ -2399,7 +2403,7 @@ impl Store {
 			json!({"task":t,"message_id":completion.message_id}),
 		)
 		.await?;
-		Ok((t, completion.clone()))
+		Ok((t, completion))
 	}
 
 	pub async fn events(

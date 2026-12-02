@@ -186,41 +186,52 @@ impl SpaceBaseRepository for Store {
 				"Space Base advanced".into(),
 			));
 		}
-		if let Some(mut row) = prior {
-			row.is_current = false;
-			SpaceBaseVersion::objects()
-				.save_with_executor(&mut *tx, &row)
-				.await
-				.map_err(DbError::from)
-				.map_err(Error::from)?;
-		}
-		let version = install(self, &mut tx, tenant, space, manifest).await?;
-		// A layer pins its exact version until that layer is deleted or rebased.
-		crate::database::native::query(
-			&Query::delete()
-				.from_table("execution_space_base_versions")
-				.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
-				.and_where(Expr::col("is_current").eq(false))
-				.and_where(Expr::not_exists(
-					Query::select()
-						.expr(Expr::value(1))
-						.from("execution_task_layers")
-						.and_where(
-							Expr::col(("execution_task_layers", "base_version_id"))
-								.equals(("execution_space_base_versions", "id")),
-						)
-						.to_owned(),
-				))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
+		let version = replace(self, &mut tx, tenant, space, prior, manifest).await?;
 		tx.commit().await?;
 		version
 			.digest
 			.parse()
 			.map_err(|_| aidash_application::Error::Invalid("invalid Space Base digest".into()))
 	}
+}
+
+pub(super) async fn replace(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	prior: Option<SpaceBaseVersion>,
+	manifest: &SpaceBaseManifest,
+) -> Result<SpaceBaseVersion> {
+	if let Some(mut row) = prior {
+		row.is_current = false;
+		SpaceBaseVersion::objects()
+			.save_with_executor(&mut **tx, &row)
+			.await
+			.map_err(DbError::from)?;
+	}
+	let version = install(store, tx, tenant, space, manifest).await?;
+	// A layer pins its exact version until that layer is deleted or rebased.
+	crate::database::native::query(
+		&Query::delete()
+			.from_table("execution_space_base_versions")
+			.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.and_where(Expr::col("is_current").eq(false))
+			.and_where(Expr::not_exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from("execution_task_layers")
+					.and_where(
+						Expr::col(("execution_task_layers", "base_version_id"))
+							.equals(("execution_space_base_versions", "id")),
+					)
+					.to_owned(),
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(version)
 }
 
 /// A Thread wipe also removes its directory from the base used by future Tasks.

@@ -151,6 +151,41 @@ def archive_command(controller, name, stint):
             backend.kube(['delete', 'pod', reader, '--ignore-not-found', '--wait=true'])
 
 
+def manifest_page(data, offset):
+    """Return upper entries and immutable byte ranges in the verified snapshot."""
+    if type(offset) is not int or not 0 <= offset <= data.stat().st_size:
+        raise ValueError('invalid snapshot offset')
+    entries = []
+    with data.open('rb') as source:
+        source.seek(offset)
+        if not source.read(512).strip(b'\0'):
+            return {'entries': [], 'next': None}
+        source.seek(offset)
+        # A page always starts at the first header (including PAX extensions).
+        with tarfile.open(fileobj=source, mode='r:') as tar:
+            for member in tar:
+                path = member.name.removeprefix('./')
+                if path == '.':
+                    continue
+                if not path or any(p in ('', '.', '..') for p in path.split('/')):
+                    raise ValueError('invalid layer member path')
+                entry = {'path': path}
+                if member.isfile():
+                    entry.update(kind='file', size=member.size, offset=member.offset_data)
+                elif member.ischr() and (member.devmajor, member.devminor) == (0, 0):
+                    entry['kind'] = 'deleted'
+                elif member.isdir():
+                    opaque = any(member.pax_headers.get('AIDASH.xattr.' + prefix + '.overlay.opaque') == 'eQ=='
+                                 for prefix in ('trusted', 'user'))
+                    entry['kind'] = 'opaque' if opaque else 'directory'
+                else:
+                    entry['kind'] = 'unsupported'
+                entries.append(entry)
+                if len(entries) == 512:
+                    return {'entries': entries, 'next': tar.offset}
+    return {'entries': entries, 'next': None}
+
+
 def checkpoint(controller, route, request):
     from control import scratch_resource_name
     from runner_journal import save, sync_directory
@@ -166,19 +201,24 @@ def checkpoint(controller, route, request):
         marker.unlink(missing_ok=True)
         sync_directory(directory)
         return {'released': True}
+    if route == '/v2/layer/manifest':
+        return manifest_page(data, request['offset'])
     if route == '/v2/layer/read':
         offset = request['offset']
         if type(offset) is not int or not 0 <= offset <= data.stat().st_size:
             raise ValueError('invalid checkpoint offset')
+        limit = request.get('limit', 1 << 20)
+        if type(limit) is not int or not 1 <= limit <= 1 << 20:
+            raise ValueError('invalid checkpoint chunk size')
         with data.open('rb') as source:
             source.seek(offset)
-            return {'data': base64.b64encode(source.read(1 << 20)).decode('ascii')}
+            return {'data': base64.b64encode(source.read(limit)).decode('ascii')}
     if marker.is_file() and data.is_file():
         return json.loads(marker.read_bytes())
     claim = controller._get('pvc', controller.config['claim_name'])
     if not claim or not claim.get('spec', {}).get('volumeName'):
         raise ValueError('Task Layer volume unavailable')
-    if not local_disk(controller, claim):
+    if request.get('snapshot') is not True and not local_disk(controller, claim):
         return {'local': False}
     name = scratch_resource_name(request['scratch_space_id'])
     with tempfile.NamedTemporaryFile(dir=directory, delete=False) as temp:

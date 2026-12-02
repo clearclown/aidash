@@ -24,6 +24,9 @@ use uuid::Uuid;
 
 pub(crate) enum Operation {
 	Create(ScratchCreate),
+	Layers(Uuid),
+	SystemChanges(Uuid, Uuid),
+	ClearLayer(Uuid, Uuid),
 	List(NodeName),
 	Limits(NodeName),
 	Read(Uuid),
@@ -42,7 +45,11 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 	let mut access = Access::begin(&f.store, &identity).await?;
 	let mutation = !matches!(
 		&op,
-		Operation::List(_) | Operation::Read(_) | Operation::Limits(_)
+		Operation::Layers(_)
+			| Operation::SystemChanges(_, _)
+			| Operation::List(_)
+			| Operation::Read(_)
+			| Operation::Limits(_)
 	);
 	let result: Result<Value> = async {
 		let mut services = NativeScratchServices {
@@ -138,6 +145,40 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					sent,
 					running_tasks,
 				})?
+			}
+			Operation::Layers(id) => {
+				app::read(&mut scope, id, now).await?;
+				serde_json::to_value(
+					crate::apps::execution::repositories::task_pods::inspection::list(
+						&f.store,
+						scope.access,
+						id,
+					)
+					.await?,
+				)?
+			}
+			Operation::SystemChanges(id, task) => {
+				app::read(&mut scope, id, now).await?;
+				serde_json::to_value(
+					crate::apps::execution::repositories::task_pods::inspection::system_changes(
+						&f.store,
+						scope.access,
+						id,
+						task,
+					)
+					.await?,
+				)?
+			}
+			Operation::ClearLayer(id, task) => {
+				app::read(&mut scope, id, now).await?;
+				crate::apps::execution::repositories::task_pods::inspection::clear(
+					&f.store,
+					scope.access,
+					id,
+					task,
+				)
+				.await?;
+				json!({"sent":true})
 			}
 			Operation::ClearThread(thread) => {
 				super::super::repositories::scratch::request_thread_wipe(scope.access, thread)

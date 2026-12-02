@@ -541,3 +541,29 @@ class TaskPodTests(TestCase):
         ):
             self.assertTrue(actual[key].startswith('/var/cache/aidash-packages/'))
         self.assertEqual(actual['CARGO_HOME'], '/var/lib/aidash-cargo')
+
+
+def test_layer_manifest_pages_preserve_snapshot_ranges_and_whiteouts(tmp_path):
+    import io
+    import tarfile
+    from layer_checkpoint import manifest_page
+
+    data = tmp_path / 'checkpoint.tar'
+    with tarfile.open(data, 'w', format=tarfile.PAX_FORMAT) as archive:
+        for i in range(513):
+            path = 'work/threads/t/' + 'a' * 100 + str(i)
+            header = tarfile.TarInfo(path)
+            header.size = 2
+            archive.addfile(header, io.BytesIO(i.to_bytes(2, 'big')))
+        header = tarfile.TarInfo('work/shared/removed')
+        header.type = tarfile.CHRTYPE
+        archive.addfile(header)
+    page = manifest_page(data, 0)
+    last = manifest_page(data, page['next'])
+    assert len(page['entries']) == 512
+    assert last['next'] is None
+    assert last['entries'][1] == {'path': 'work/shared/removed', 'kind': 'deleted'}
+    with data.open('rb') as source:
+        for i, entry in enumerate(page['entries'] + last['entries'][:1]):
+            source.seek(entry['offset'])
+            assert int.from_bytes(source.read(entry['size']), 'big') == i

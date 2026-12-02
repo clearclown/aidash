@@ -557,6 +557,9 @@ pub(crate) async fn existing(
 }
 
 mod bases;
+pub(crate) mod fold;
+pub(crate) mod inspection;
+mod snapshot;
 
 pub(crate) mod checkpoints;
 

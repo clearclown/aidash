@@ -205,7 +205,8 @@ impl RunnerHttp {
 						| "/v2/pods/stop" | "/v2/files/clear-status"
 						| "/v2/runs/stop" | "/v2/runs/stop_sessions"
 						| "/v2/layer/checkpoint"
-						| "/v2/layer/read" | "/v2/layer/release"
+						| "/v2/layer/read" | "/v2/layer/manifest"
+						| "/v2/layer/release"
 				);
 			directory.expires_at(binding.fence, cleanup).await?
 		} else {
@@ -684,17 +685,54 @@ impl RunnerHttp {
 		self.at_placement("/v2/layer/checkpoint", &json!({"stint_id":stint}), binding)
 			.await
 	}
+	pub async fn layer_snapshot(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+		snapshot: uuid::Uuid,
+	) -> Result<Value> {
+		self.at_placement(
+			"/v2/layer/checkpoint",
+			&json!({"stint_id":snapshot, "snapshot":true}),
+			binding,
+		)
+		.await
+	}
+
+	pub async fn layer_manifest(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+		snapshot: uuid::Uuid,
+		offset: u64,
+	) -> Result<Value> {
+		self.at_placement(
+			"/v2/layer/manifest",
+			&json!({"stint_id":snapshot, "offset":offset}),
+			binding,
+		)
+		.await
+	}
+
 	pub async fn checkpoint_chunk(
 		&self,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 		stint: uuid::Uuid,
 		offset: u64,
 	) -> Result<Vec<u8>> {
+		self.layer_chunk(binding, stint, offset, 1 << 20).await
+	}
+
+	pub async fn layer_chunk(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+		stint: uuid::Uuid,
+		offset: u64,
+		limit: u64,
+	) -> Result<Vec<u8>> {
 		use base64::{Engine as _, engine::general_purpose::STANDARD};
 		let r = self
 			.at_placement(
 				"/v2/layer/read",
-				&json!({"stint_id":stint,"offset":offset}),
+				&json!({"stint_id":stint,"offset":offset,"limit":limit}),
 				binding,
 			)
 			.await?;

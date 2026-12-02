@@ -1,0 +1,184 @@
+//! Inspect and clear Task-affine layers under the Scratch Space access transaction.
+use super::*;
+use crate::authorization::access::Access;
+use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
+use aidash_domain::TaskStatus;
+use futures_util::{StreamExt as _, stream};
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct LayerUsage {
+	pub task_id: Uuid,
+	/// The filesystem measurement is unavailable while its Pod is stopped.
+	pub used_bytes: Option<u64>,
+	pub may_clear: bool,
+}
+
+pub(crate) async fn list(
+	store: &Store,
+	access: &mut Access,
+	space: Uuid,
+) -> Result<Vec<LayerUsage>> {
+	let pods = TaskPod::objects()
+		.filter(TaskPod::field_scratch_space_id().eq(space))
+		.filter(TaskPod::field_task_id().is_not_null())
+		.all_with_executor(&mut **access.tx)
+		.await
+		.map_err(DbError::from)?;
+	let mut layers = Vec::new();
+	for pod in pods {
+		let binding = pinned_placement(&mut **access.tx, &pod).await?;
+		let task_id = binding.fence.task_id;
+		let details = task_info(&mut **access.tx, task_id, false).await?;
+		let may_clear = if let Some((thread, status)) = details {
+			status.is_terminal()
+				&& access.allowed(thread, "thread.read").await?
+				&& access.allowed(thread, "message.create").await?
+		} else {
+			false
+		};
+		layers.push((binding, pod.tenant, pod.state == "running", may_clear));
+	}
+	let mut results: Vec<_> = stream::iter(layers)
+		.map(|(binding, tenant, running, may_clear)| async move {
+			let task_id = binding.fence.task_id;
+			let used_bytes = if running {
+				bound_runner(store, &tenant, binding)
+					.await?
+					.scratch_bytes(space)
+					.await
+					.ok()
+			} else {
+				None
+			};
+			Ok::<_, Error>(LayerUsage {
+				task_id,
+				used_bytes,
+				may_clear,
+			})
+		})
+		.buffer_unordered(4)
+		.collect::<Vec<_>>()
+		.await
+		.into_iter()
+		.collect::<Result<_>>()?;
+	results.sort_by_key(|layer| layer.task_id);
+	Ok(results)
+}
+
+async fn task_info(
+	tx: &mut dyn TransactionExecutor,
+	task: Uuid,
+	lock: bool,
+) -> Result<Option<(Uuid, TaskStatus)>> {
+	use reinhardt::query::{
+		Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let mut query = Query::select();
+	query
+		.columns(["thread_id", "status"])
+		.from("tasks")
+		.and_where(Expr::col("id").eq(Expr::value(task)));
+	if lock {
+		query.lock(LockType::Update);
+	}
+	let row = crate::database::native::query(&query.to_string(PostgresQueryBuilder))
+		.fetch_optional(tx)
+		.await?;
+	row.map(|row| {
+		Ok((
+			row.try_get("thread_id")?,
+			serde_json::from_value(serde_json::Value::String(row.try_get("status")?))?,
+		))
+	})
+	.transpose()
+}
+
+pub(crate) async fn clear(
+	store: &Store,
+	access: &mut Access,
+	space: Uuid,
+	task: Uuid,
+) -> Result<()> {
+	let (thread, status) = task_info(&mut **access.tx, task, true)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	access.require_thread(thread, "thread.read").await?;
+	access.require_thread(thread, "message.create").await?;
+	if !status.is_terminal() {
+		return Err(Error::Conflict(
+			"Only an ended Task Layer can be cleared".into(),
+		));
+	}
+	let tenant = access.identity.tenant.clone();
+	lock_space(&mut **access.tx, &tenant, space).await?;
+	let pod = TaskPod::objects()
+		.filter(TaskPod::field_scratch_space_id().eq(space))
+		.filter(TaskPod::field_task_id().eq(Some(task)))
+		.select_for_update()
+		.all_with_executor(&mut **access.tx)
+		.await
+		.map_err(DbError::from)?
+		.pop();
+	if let Some(pod) = pod {
+		let binding = pinned_placement(&mut **access.tx, &pod).await?;
+		let layer = binding.layer_id;
+		bound_runner(store, &tenant, binding)
+			.await?
+			.delete(&space.to_string())
+			.await
+			.map_err(|e| Error::External(e.to_string()))?;
+		TaskPod::objects()
+			.delete_with_executor(&mut **access.tx, pod.id)
+			.await
+			.map_err(DbError::from)?;
+		TaskLayer::objects()
+			.delete_with_executor(&mut **access.tx, layer)
+			.await
+			.map_err(DbError::from)?;
+	}
+	Ok(())
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct SystemChange {
+	pub path: String,
+	pub removed: bool,
+}
+
+pub(crate) async fn system_changes(
+	store: &Store,
+	access: &mut Access,
+	space: Uuid,
+	task: Uuid,
+) -> Result<Vec<SystemChange>> {
+	let binding = existing(&mut **access.tx, space, task).await?;
+	let snapshot = super::snapshot::Snapshot {
+		runner: crate::bootstrap::operation_runner(store)?,
+		binding,
+		id: Uuid::new_v4(),
+	};
+	let entries = snapshot.entries().await;
+	let release = snapshot.release().await;
+	let entries = entries?;
+	release?;
+	Ok(entries
+		.into_iter()
+		.filter(|(p, _)| {
+			![
+				"work",
+				"scratch",
+				"proc",
+				"sys",
+				"dev",
+				"run",
+				"var/cache/aidash-packages",
+			]
+			.iter()
+			.any(|root| p == root || p.strip_prefix(root).is_some_and(|v| v.starts_with('/')))
+		})
+		.map(|(path, entry)| SystemChange {
+			path: format!("/{path}"),
+			removed: matches!(entry, super::snapshot::Entry::Deleted),
+		})
+		.collect())
+}
