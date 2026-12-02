@@ -218,6 +218,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0204_drive_copy_contract"),
 	("execution", "0205_capacity_limits"),
 	("execution", "0206_capacity_limits_state"),
+	("execution", "0207_generation_actual_usage"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -261,6 +262,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0102_thread_target_kind_state"),
 	("registry", "0103_reference_document_texts"),
 	("registry", "0104_reference_document_text_state"),
+	("registry", "0105_reply_room"),
 ];
 
 /// Exclude the content-store cutover to seed legacy data for its migration test.
@@ -350,6 +352,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0204_drive_copy_contract"),
 	("execution", "0205_capacity_limits"),
 	("execution", "0206_capacity_limits_state"),
+	("execution", "0207_generation_actual_usage"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -382,6 +385,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0102_thread_target_kind_state"),
 	("registry", "0103_reference_document_texts"),
 	("registry", "0104_reference_document_text_state"),
+	("registry", "0105_reply_room"),
 ];
 
 /// Goal and Completion Message migrations depend on the Thread and Model Call
@@ -406,6 +410,7 @@ const REGISTRY_PRUNING_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0102_thread_target_kind_state"),
 	("registry", "0103_reference_document_texts"),
 	("registry", "0104_reference_document_text_state"),
+	("registry", "0105_reply_room"),
 ];
 
 const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
@@ -422,6 +427,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0204_drive_copy_contract"),
 	("execution", "0205_capacity_limits"),
 	("execution", "0206_capacity_limits_state"),
+	("execution", "0207_generation_actual_usage"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -491,6 +497,7 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0066_drive_index_state"),
 	("knowledge", "0067_drive_index_files"),
 	("knowledge", "0068_drive_index_files_state"),
+	("knowledge", "0069_actual_model_usage"),
 ];
 
 async fn history_size() -> usize {
@@ -583,10 +590,10 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0104_reference_document_text_state"]);
+	assert_eq!(head("registry"), ["0105_reply_room"]);
 	assert_eq!(head("identity"), ["0130_goal_judge_model"]);
-	assert_eq!(head("execution"), ["0206_capacity_limits_state"]);
-	assert_eq!(head("knowledge"), ["0068_drive_index_files_state"]);
+	assert_eq!(head("execution"), ["0207_generation_actual_usage"]);
+	assert_eq!(head("knowledge"), ["0069_actual_model_usage"]);
 	assert_eq!(head("workspaces"), ["0073_thread_scratch_wipes"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
@@ -880,14 +887,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0207_policy_probe")
+		.get_migration("execution", "0208_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0206_capacity_limits_state".to_owned()
+			"0207_generation_actual_usage".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -1014,6 +1021,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_generation_actual_usage"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -1628,7 +1636,7 @@ async fn remove_agent_cluster_migrates_registry_drafts_requests_and_generation_t
 		.execute(&mut *tx)
 		.await
 		.unwrap();
-	let model = json!({"id":"fixture-model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"Fixture"},"config":{"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":32768,"max_output_tokens":4096,"modalities":["text"],"cost":{}}});
+	let model = json!({"id":"fixture-model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"Fixture"},"config":{"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}});
 	let mut agent = json!({"id":"fixture-agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"Fixture"},"config":{"schema_version":1,"model":{"id":"fixture-model","version":"1.0.0"},"instructions":"Work","bindings":[],"remove_default":[],"cluster":null}});
 	for tenant in ["acme", "beta"] {
 		for entry in [&model, &agent] {
@@ -2889,6 +2897,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_generation_actual_usage"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -2932,6 +2941,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("registry", "0102_thread_target_kind_state"),
 			("registry", "0103_reference_document_texts"),
 			("registry", "0104_reference_document_text_state"),
+			("registry", "0105_reply_room"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -5669,11 +5679,13 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0201_retire_area_holds"),
 	("registry", "0103_reference_document_texts"),
 	("registry", "0104_reference_document_text_state"),
+	("registry", "0105_reply_room"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
 	("execution", "0205_capacity_limits"),
 	("execution", "0206_capacity_limits_state"),
+	("execution", "0207_generation_actual_usage"),
 ];
 
 struct SourceLifetimeMigration {
@@ -6272,6 +6284,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_generation_actual_usage"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6418,6 +6431,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_generation_actual_usage"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6572,6 +6586,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_generation_actual_usage"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7066,6 +7081,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_generation_actual_usage"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -7164,6 +7180,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_generation_actual_usage"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -7244,6 +7261,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_generation_actual_usage"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -7324,6 +7342,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_generation_actual_usage"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -7516,6 +7535,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_generation_actual_usage"),
 		])
 		.await;
 
@@ -7623,6 +7643,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_generation_actual_usage"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -8090,12 +8111,12 @@ async fn keyless_definitions_move_to_openai_compatible_and_reverse(
 	let keyless_model = entry(
 		"keyless-model",
 		"model",
-		json!({"provider":"openrouter","model_id":"anthropic/fixture","endpoint":"http://127.0.0.1:1/v1","context_window":32768,"max_output_tokens":4096,"modalities":["text"],"cost":{},"cache_mode":"explicit"}),
+		json!({"provider":"openrouter","model_id":"anthropic/fixture","endpoint":"http://127.0.0.1:1/v1","context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{},"cache_mode":"explicit"}),
 	);
 	let byok_model = entry(
 		"byok-model",
 		"model",
-		json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"anthropic/fixture","endpoint":"https://openrouter.ai/api/v1","context_window":32768,"max_output_tokens":4096,"modalities":["text"],"cost":{},"cache_mode":"explicit"}),
+		json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"anthropic/fixture","endpoint":"https://openrouter.ai/api/v1","context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{},"cache_mode":"explicit"}),
 	);
 	let keyless_embedding = |id: &str, provider: &str| {
 		entry(
@@ -8255,6 +8276,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_generation_actual_usage"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -8420,7 +8442,7 @@ async fn task_model_approval_migration_widens_only_within_the_tenant(
 		.await
 		.unwrap();
 	sqlx::query("INSERT INTO nodes (name,tenant,label,is_default,created_at,created_by_kind) VALUES ($1,'acme','Second',false,now(),'deployment_administrator')").bind(&second).execute(&mut *tx).await.unwrap();
-	let model = json!({"id":"task-model-test","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"Fixture"},"config":{"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":32768,"max_output_tokens":4096,"modalities":["text"],"cost":{}}});
+	let model = json!({"id":"task-model-test","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"Fixture"},"config":{"provider":"openrouter","model_id":"fixture","endpoint":"http://127.0.0.1:1/v1","context_window":32768,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}});
 	sqlx::query("INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme','task-model-test','1.0.0','model',$1)").bind(model).execute(&mut *tx).await.unwrap();
 	sqlx::query("INSERT INTO authorization_catalog (tenant,node,entry_id,entry_version,enabled,revision,scope) VALUES ('acme',$1,'task-model-test','1.0.0',true,1,'node')").bind(home.as_str()).execute(&mut *tx).await.unwrap();
 	tx.commit().await.unwrap();

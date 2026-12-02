@@ -107,7 +107,6 @@ fn repository() -> Repository {
 		revision: 7,
 		spec: serde_json::from_value(test_support::specification()).unwrap(),
 		generated_count: 0,
-		allocated_tokens: 0,
 		allocated_embedding_calls: 0,
 	};
 	Repository(Arc::new(Mutex::new(World {

@@ -153,7 +153,7 @@ async function createGenerationScenario(
           model_id: "fixture",
           endpoint: `${providerOrigin}/v1`,
           context_window: 128000,
-          max_output_tokens: 4096,
+          provider_max_output_tokens: 4096,
           modalities: ["text"],
           cost: {},
         },
@@ -616,7 +616,7 @@ async function createGenerationScenario(
         credential.token,
       );
       expect(policies[0].generated_count).toBe(3);
-      expect(policies[0].allocated_tokens).toBe(26);
+      expect(policies[0]).not.toHaveProperty("allocated_tokens");
       expect(policies[0].allocated_embedding_calls).toBe(1);
       const jobs = await api(
         `/api/generation/${tenant}/requests`,

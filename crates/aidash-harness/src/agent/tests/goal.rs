@@ -131,7 +131,7 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 	let config = |window: usize| {
 		aidash_domain::model::ModelConfig::from_stored(json!({
 			"provider":"openrouter","model_id":"judge","endpoint":"http://fixture.invalid/v1",
-			"context_window":window,"max_output_tokens":2048,"modalities":["text"],"cost":{}
+			"context_window":window,"provider_max_output_tokens":2048,"modalities":["text"],"cost":{}
 		}))
 		.unwrap()
 	};

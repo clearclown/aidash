@@ -988,15 +988,13 @@ impl ExecutionAuthority for Authority<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn reserve_inference(
+	async fn admit_inference(
 		&self,
 		token: Uuid,
-		window: usize,
-		output: u32,
 		request: &ModelRequest,
 	) -> Result<Option<Box<dyn InferenceReservation>>> {
 		self.guard
-			.reserve_inference(&self.federation.store, token, window, output, request)
+			.admit_inference(&self.federation.store, token, request)
 			.await
 			.map(|value| {
 				value.map(|reservation| {

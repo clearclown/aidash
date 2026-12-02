@@ -175,14 +175,17 @@ impl Executor<'_> {
 			id: definition.id,
 			version: definition.version,
 		};
-		let mut config = ModelConfig::from_stored(definition.config)?;
-		let output = config.output_token_limit().min(2048);
-		config.max_output_tokens = Some(output);
+		let config = ModelConfig::from_stored(definition.config)?;
+		let output = config.reply_room(config.context_window);
 		let transcript =
 			run.context.goal_transcript.as_ref().ok_or_else(|| {
 				Error::Invalid("The working model transcript is unavailable".into())
 			})?;
-		let request = judge_request(goal, transcript, answer, output, &config)?;
+		let mut request = judge_request(goal, transcript, answer, output, &config)?;
+		request.fit_output(
+			config.context_window,
+			config.provider_max_output_tokens as usize,
+		)?;
 		let provider = self.environment.provider(config.clone())?;
 		if let Some(guard) = guard {
 			guard.inference().await?;
@@ -190,18 +193,7 @@ impl Executor<'_> {
 		let attempt = Uuid::new_v4();
 		let dispatch = Dispatch::new(Purpose::GoalJudge, &request)?;
 		let reservation = match guard {
-			Some(guard) => {
-				guard
-					.reserve_inference(
-						attempt,
-						request
-							.estimated_total_tokens()
-							.saturating_sub(output as usize),
-						output,
-						&request,
-					)
-					.await?
-			}
+			Some(guard) => guard.admit_inference(attempt, &request).await?,
 			None => None,
 		};
 		let dispatched = store

@@ -3086,15 +3086,13 @@ impl Guard {
 		.map_err(Into::into)
 	}
 
-	pub async fn reserve_inference(
+	pub async fn admit_inference(
 		&self,
 		store: &Store,
 		attempt: Uuid,
-		window: usize,
-		output: u32,
 		request: &crate::provider::ModelRequest,
 	) -> Result<Option<crate::generation::budget::InferenceReservation>> {
-		aidash_application::execution::admission::reserve(
+		aidash_application::execution::admission::admit(
 			&crate::bootstrap::inference_admission_repository(
 				store,
 				self.remote.as_ref(),
@@ -3102,8 +3100,6 @@ impl Guard {
 				&self.run,
 			),
 			attempt,
-			window,
-			output,
 			request,
 		)
 		.await

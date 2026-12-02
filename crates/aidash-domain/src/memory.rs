@@ -532,8 +532,6 @@ pub struct Bounds {
 	pub max_results: usize,
 	pub max_context_tokens: usize,
 	pub max_model_calls: usize,
-	pub max_model_tokens: usize,
-	pub max_cost_micros: u64,
 	pub max_retries: usize,
 	pub max_call_seconds: u32,
 }
@@ -552,14 +550,11 @@ impl Bounds {
 			self.max_results,
 			self.max_context_tokens,
 			self.max_model_calls,
-			self.max_model_tokens,
 			self.max_retries,
 			self.max_call_seconds as usize,
 		];
 		if finite.contains(&0)
 			|| finite.iter().any(|bound| *bound > i32::MAX as usize)
-			|| self.max_cost_micros == 0
-			|| self.max_cost_micros > i64::MAX as u64
 			|| self.max_retries == 0
 			|| self.max_candidates > self.max_units
 			|| self.max_results > self.max_candidates

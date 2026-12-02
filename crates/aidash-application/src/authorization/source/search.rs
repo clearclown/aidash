@@ -146,7 +146,6 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 						purpose: remote::Purpose::Embedding,
 						provider: (**embedding).clone(),
 						input_digest: operation.digest()?,
-						reserved_tokens: (input.query.len() + 1024) as i64,
 					},
 					boundary: json!(operation),
 				};

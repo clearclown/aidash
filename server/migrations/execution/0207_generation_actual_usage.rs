@@ -1,0 +1,108 @@
+// reinhardt-migration-source: 1
+use reinhardt::db::migrations::prelude::*;
+
+pub(super) fn migration() -> Migration {
+	Migration::new("0207_generation_actual_usage", "execution")
+		.add_dependency("execution", "0206_capacity_limits_state")
+		.add_operation(Operation::DropConstraintDefinition {
+			table: "generation_budgets".into(),
+			constraint: Constraint::Check {
+				name: "generation_budgets_token_limit_check".into(),
+				expression: "(token_limit > 0)".into(),
+			},
+		})
+		.add_operation(Operation::DropConstraintDefinition {
+			table: "generation_budgets".into(),
+			constraint: Constraint::Check {
+				name: "generation_budgets_check".into(),
+				expression: "((used_tokens >= 0) AND (used_tokens <= token_limit))".into(),
+			},
+		})
+		.add_operation(Operation::DropColumn {
+			table: "generation_budgets".into(),
+			column: "token_limit".into(),
+			old_definition: Some(
+				ColumnDefinition::new("token_limit", FieldType::BigInteger).with_not_null(true),
+			),
+		})
+		.add_operation(Operation::DropConstraintDefinition {
+			table: "generation_requests".into(),
+			constraint: Constraint::Check {
+				name: "generation_requests_token_limit_check".into(),
+				expression: "(token_limit > 0)".into(),
+			},
+		})
+		.add_operation(Operation::DropColumn {
+			table: "generation_requests".into(),
+			column: "token_limit".into(),
+			old_definition: Some(
+				ColumnDefinition::new("token_limit", FieldType::BigInteger).with_not_null(true),
+			),
+		})
+		.add_operation(Operation::DropConstraintDefinition {
+			table: "generation_policies".into(),
+			constraint: Constraint::Check {
+				name: "generation_policies_allocated_tokens_check".into(),
+				expression: "(allocated_tokens >= 0)".into(),
+			},
+		})
+		.add_operation(Operation::DropColumn {
+			table: "generation_policies".into(),
+			column: "allocated_tokens".into(),
+			old_definition: Some(
+				ColumnDefinition::new("allocated_tokens", FieldType::BigInteger)
+					.with_not_null(true)
+					.with_default(Some("0".into())),
+			),
+		})
+		.add_operation(Operation::DropConstraintDefinition {
+			table: "generation_embedding_usage".into(),
+			constraint: Constraint::Check {
+				name: "generation_embedding_usage_reserved_tokens_check".into(),
+				expression: "(reserved_tokens > 0)".into(),
+			},
+		})
+		.add_operation(Operation::DropColumn {
+			table: "generation_embedding_usage".into(),
+			column: "reserved_tokens".into(),
+			old_definition: Some(
+				ColumnDefinition::new("reserved_tokens", FieldType::BigInteger).with_not_null(true),
+			),
+		})
+		.add_operation(Operation::DropConstraintDefinition {
+			table: "generation_remote_usage".into(),
+			constraint: Constraint::Check {
+				name: "generation_remote_usage_reserved_tokens_check".into(),
+				expression: "(reserved_tokens >= 0)".into(),
+			},
+		})
+		.add_operation(Operation::DropColumn {
+			table: "generation_remote_usage".into(),
+			column: "reserved_tokens".into(),
+			old_definition: Some(
+				ColumnDefinition::new("reserved_tokens", FieldType::BigInteger).with_not_null(true),
+			),
+		})
+		.add_operation(Operation::DropConstraintDefinition {
+			table: "generation_usage".into(),
+			constraint: Constraint::Check {
+				name: "generation_usage_reserved_tokens_check".into(),
+				expression: "(reserved_tokens > 0)".into(),
+			},
+		})
+		.add_operation(Operation::DropColumn {
+			table: "generation_usage".into(),
+			column: "reserved_tokens".into(),
+			old_definition: Some(
+				ColumnDefinition::new("reserved_tokens", FieldType::BigInteger).with_not_null(true),
+			),
+		})
+		.add_operation(Operation::AddConstraintDefinition {
+			table: "generation_budgets".into(),
+			constraint: Constraint::Check {
+				name: "generation_budgets_used_tokens_check".into(),
+				expression: "(used_tokens >= 0)".into(),
+			},
+		})
+		.atomic(true)
+}

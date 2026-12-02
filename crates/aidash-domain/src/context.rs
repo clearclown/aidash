@@ -532,7 +532,7 @@ pub struct RequestBudget<'a> {
 	pub window: usize,
 	pub instructions: &'a str,
 	pub tools: &'a [crate::provider::ToolSpec],
-	pub max_output_tokens: u32,
+	pub reply_room: u32,
 	pub projection: &'a RequestProjection,
 	/// The step's Estimate Snapshot; every request this budget builds carries it.
 	pub estimate: crate::provider::estimate::EstimateSnapshot,
@@ -574,7 +574,7 @@ impl RequestBudget<'_> {
 			instructions: self.instructions.into(),
 			context,
 			tools,
-			max_output_tokens: self.max_output_tokens,
+			max_output_tokens: self.reply_room,
 			response_format: None,
 			content_parts: vec![],
 			cache_scope: Some(scope.clone()),
@@ -659,8 +659,8 @@ pub(crate) fn volatile_part(pinned: &Value, extra: Option<(&str, &Value)>) -> St
 /// depends only on Run-stable model limits, so bounding the same task yields
 /// the same bytes on every step, whatever the history, Exposure set or
 /// estimator does.
-pub fn stable_snapshot_quota(window: usize, max_output_tokens: u32) -> usize {
-	window.saturating_sub(max_output_tokens as usize) / 4
+pub fn stable_snapshot_quota(window: usize, reply_room: u32) -> usize {
+	window.saturating_sub(reply_room as usize) / 4
 }
 
 /// Bound a Native snapshot: Stable Prefix fields with the Run-stable quota,
@@ -697,15 +697,13 @@ pub fn bound_native_snapshot(
 	stable_fit.and(volatile_fit)
 }
 
-pub const MIN_CONTEXT_RESERVE: usize = 2048;
-
 /// Reserve room for history using the same complete request estimate as
 /// execution. Registration passes the conservative snapshot.
 // These inputs describe the same fixed request at registration and execution.
 #[allow(clippy::too_many_arguments)]
 pub fn request_context_budget(
 	window: usize,
-	max_output_tokens: u32,
+	reply_room: u32,
 	instructions: &str,
 	specifications: &[crate::provider::ToolSpec],
 	private_context: &Value,
@@ -713,22 +711,22 @@ pub fn request_context_budget(
 	input_format: crate::provider::InputFormat,
 	estimate: crate::provider::estimate::EstimateSnapshot,
 ) -> Result<usize> {
-	let budget = RequestBudget {
+	let request = RequestBudget {
 		input_format,
 		window,
 		instructions,
 		tools: specifications,
-		max_output_tokens,
+		reply_room,
 		projection,
 		estimate,
 	}
-	.remaining(&Context::default(), private_context);
-	if budget < MIN_CONTEXT_RESERVE {
+	.request(&Context::default(), private_context);
+	if request.ensure_fits(window).is_err() {
 		return Err(Error::Invalid(
-			"agent instructions, skills, tools and private context cannot fit the model window with output and context reserves".into(),
+			"agent instructions, skills, tools and private context cannot fit the model window with its Reply Room".into(),
 		));
 	}
-	Ok(budget)
+	Ok(window - request.estimated_total_tokens())
 }
 
 /// Strip personal documents before sending pinned context to a compaction

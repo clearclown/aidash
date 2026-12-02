@@ -927,7 +927,6 @@ fn generation(id: u128) -> Request {
 		status: "ACTIVE".into(),
 		reason: "work".into(),
 		depth: 1,
-		token_limit: 10000,
 		quota_released: false,
 		expires_at: timestamp,
 		created_at: timestamp,

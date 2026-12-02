@@ -1268,3 +1268,5 @@ Issue #1181 adds `registry/0095_browser_tools`, which admits the Agent Browser's
 
 `execution/0187_plugin_data_file_count` (after
 `execution/0186_handover_previews_state`) removes the file count ceiling on saved plugin
+
+Issue #1210 adds `execution/0207_generation_actual_usage`, `knowledge/0069_actual_model_usage` and `registry/0105_reply_room`. These migrations remove token reservation columns, require each registered model’s provider output maximum, and update the stored native memory policy validator.

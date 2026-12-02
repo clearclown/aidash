@@ -1007,7 +1007,7 @@ fn the_agent_model_decides_whether_page_images_can_be_delivered(
 			"",
 			json!({
 				"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1",
-				"context_window":128000,"cost":{},"modalities":modalities,
+				"context_window":128000,"provider_max_output_tokens": 1024,"cost":{},"modalities":modalities,
 				"media_routes":[{
 					"tag":"vendor/route","formats":[route_format],"source":"catalog",
 					"verified_at":now - chrono::Duration::hours(2),

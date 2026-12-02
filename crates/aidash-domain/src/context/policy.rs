@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 pub const RECOVERY_V1: &str = "context-recovery/1";
 pub const MIN_PRESERVE_RECENT: usize = 6;
 pub const MAX_OVERFLOW_RETRIES: u8 = 4;
-pub const MAX_SUMMARY_TOKENS: u32 = 4096;
 const DEFAULT_SUMMARY_CALLS: u32 = 8;
 
 /// Context recovery settings, with defaults for every Agent.
@@ -38,9 +37,6 @@ pub enum ContextPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SummaryPolicy {
-	/// Upper bound on summary output, further capped at an eighth of the window.
-	#[serde(default = "summary_tokens")]
-	pub max_tokens: u32,
 	/// Summary requests allowed per Run, including failed attempts.
 	#[serde(default = "summary_calls")]
 	pub call_budget: u32,
@@ -54,9 +50,6 @@ fn overflow_retries() -> u8 {
 }
 fn overflow_shrink() -> f64 {
 	0.75
-}
-fn summary_tokens() -> u32 {
-	MAX_SUMMARY_TOKENS
 }
 fn summary_calls() -> u32 {
 	DEFAULT_SUMMARY_CALLS
@@ -77,7 +70,6 @@ fn reread_summary_threshold() -> u32 {
 impl Default for SummaryPolicy {
 	fn default() -> Self {
 		Self {
-			max_tokens: summary_tokens(),
 			call_budget: summary_calls(),
 		}
 	}
@@ -109,11 +101,10 @@ impl ContextPolicy {
 			));
 		}
 		if let Some(summary) = summary
-			&& (!(256..=MAX_SUMMARY_TOKENS).contains(&summary.max_tokens)
-				|| !(1..=64).contains(&summary.call_budget))
+			&& !(1..=64).contains(&summary.call_budget)
 		{
 			return Err(Error::Invalid(
-				"Context Policy summary requires max_tokens within 256..=4096 and call_budget within 1..=64".into(),
+				"Context Policy summary requires call_budget within 1..=64".into(),
 			));
 		}
 		Ok(())
@@ -170,15 +161,6 @@ impl Effective {
 			},
 		}
 	}
-
-	/// Summary output bound for a given request window.
-	pub fn summary_tokens(&self, window: usize) -> Option<u32> {
-		self.summary.as_ref().map(|summary| {
-			summary
-				.max_tokens
-				.min(u32::try_from(window / 8).unwrap_or(u32::MAX))
-		})
-	}
 }
 
 #[cfg(test)]
@@ -218,15 +200,6 @@ mod tests {
 		let effective = Effective::of(None);
 		assert_eq!(effective.version, RECOVERY_V1);
 		assert_eq!(effective.overflow_retries, 2);
-		assert!(effective.summary_tokens(100_000).is_some());
-	}
-
-	#[test]
-	fn summary_tokens_are_capped_by_window() {
-		let policy =
-			parse(serde_json::json!({"version":"context-recovery/1","summary":{}})).unwrap();
-		let effective = Effective::of(Some(&policy));
-		assert_eq!(effective.summary_tokens(16_000), Some(2000));
-		assert_eq!(effective.summary_tokens(1_000_000), Some(4096));
+		assert!(effective.summary.is_some());
 	}
 }

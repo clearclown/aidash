@@ -74,8 +74,6 @@ fn bounds() -> Bounds {
 		max_results: 4,
 		max_context_tokens: 4096,
 		max_model_calls: 4,
-		max_model_tokens: 8192,
-		max_cost_micros: 1000,
 		max_retries: 2,
 		max_call_seconds: 30,
 	}

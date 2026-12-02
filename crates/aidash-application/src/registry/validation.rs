@@ -370,15 +370,11 @@ impl DefinitionValidation {
 				if m.provider != provider
 					|| m.model_id.trim().is_empty()
 					|| m.context_window < 2048
-					|| (local && m.max_output_tokens.is_none())
-					|| m.max_output_tokens
-						.is_some_and(|tokens| tokens == 0 || tokens as usize > m.context_window)
-					|| m.provider_max_output_tokens
-						.is_some_and(|tokens| tokens == 0 || tokens as usize > m.context_window)
+					|| m.provider_max_output_tokens == 0
 					|| !m.modalities.iter().any(|m| m == "text")
 				{
 					return Err(Error::Invalid(
-					"model requires openrouter with provider_credential, chatgpt with plan_connection or openai_compatible for a Keyless endpoint, model_id, text modality, context_window >= 2048 and a valid max_output_tokens value"
+					"model requires openrouter with provider_credential, chatgpt with plan_connection or openai_compatible for a Keyless endpoint, model_id, text modality, context_window >= 2048 and a valid provider_max_output_tokens value"
 						.into(),
 				));
 				}
@@ -671,7 +667,7 @@ impl DefinitionValidation {
 		);
 		aidash_domain::context::request_context_budget(
 			model.context_window,
-			model.output_token_limit(),
+			model.reply_room(model.context_window),
 			&instructions,
 			&specifications,
 			private_context,
@@ -776,7 +772,7 @@ impl DefinitionValidation {
 				.saturating_sub(selection.usage.skill_bytes);
 		aidash_domain::context::request_context_budget(
 			model.context_window,
-			model.output_token_limit(),
+			model.reply_room(model.context_window),
 			&instructions,
 			&exposed,
 			private_context,
@@ -786,7 +782,6 @@ impl DefinitionValidation {
 			aidash_domain::provider::estimate::EstimateSnapshot::default(),
 		)?
 		.checked_sub(reserve)
-		.filter(|remaining| *remaining >= aidash_domain::context::MIN_CONTEXT_RESERVE)
 		.ok_or_else(|| {
 			Error::Invalid(
 				"deferred@1 exposure budgets cannot fit the model window with output and context reserves"

@@ -113,8 +113,6 @@ pub fn definitions() -> Result<Vec<Entry>> {
 			max_results: 8,
 			max_context_tokens: 8192,
 			max_model_calls: 4,
-			max_model_tokens: 65536,
-			max_cost_micros: 1_000_000,
 			max_retries: 2,
 			max_call_seconds: 180,
 		},

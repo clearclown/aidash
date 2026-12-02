@@ -787,7 +787,6 @@ for (const locale of ["en-US", "ja-JP"] as const) {
                   {
                     request_id: "origin-allowance",
                     used_tokens: 1234,
-                    token_limit: 800000,
                     embedding_calls: 2,
                     embedding_call_limit: 10,
                   },
@@ -869,7 +868,7 @@ for (const locale of ["en-US", "ja-JP"] as const) {
     await expect(
       panel.getByText("origin-allowance", { exact: true }),
     ).toBeVisible();
-    await expect(panel).toContainText("1,234 / 800,000");
+    await expect(panel).toContainText("1,234");
     await expect(
       panel.getByText("canonical-memory-unit", { exact: true }),
     ).toBeVisible();

@@ -971,7 +971,7 @@ def live(args, read_json=None, transport=None, clock=time.monotonic, sleep=time.
                    "provider_credential": args.provider_credential,
                    "disclosure_approval": evaluation.canonical_sha256(approval)}
         limits = {"run_timeout_seconds": args.run_timeout, "wall_seconds": args.max_wall_seconds,
-                  "max_output_tokens": max(config["max_output_tokens"] for config in models.values()),
+                  "max_output_tokens": max(config["provider_max_output_tokens"] for config in models.values()),
                   "spend_ceiling_nanocredits": args.max_spend_nanocredits}
         experiment_value = experiment_manifest("live", corpus, memory_corpus, source, model, harness, variants,
                                                args.repeats, limits, LIVE_LIMITATIONS, evaluator=evaluator,
