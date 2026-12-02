@@ -78,10 +78,15 @@ async fn history_offloading_cannot_fit_is_summarized_on_the_agents_own_model(
 		last.contains("Continue the task."),
 		"the summary prose is not in the request"
 	);
-	assert!(
-		!last.contains("reasoning0 reasoning0"),
-		"folded history reached the provider"
-	);
+	// The folded assistant turns leave the history. Step state outside the
+	// history may still quote the Thread, so only history messages count.
+	let folded = inferences.last().unwrap()["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|message| message["role"] == "assistant")
+		.any(|message| message.to_string().contains("reasoning0 reasoning0"));
+	assert!(!folded, "folded history reached the provider");
 	let journal = l.journal(run.id).await;
 	assert!(
 		journal
