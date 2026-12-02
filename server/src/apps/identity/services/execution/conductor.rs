@@ -259,7 +259,11 @@ async fn check(
 }
 
 impl WorkerAuthority {
-	pub(crate) async fn handoff_answer(&self, run: &Run, id: Uuid) -> Result<Option<String>> {
+	pub(crate) async fn handoff_answer(
+		&self,
+		run: &aidash_domain::RunMetadata,
+		id: Uuid,
+	) -> Result<Option<String>> {
 		if run.agent_id != aidash_domain::tool::conductor::ID {
 			return Err(Error::Forbidden);
 		}

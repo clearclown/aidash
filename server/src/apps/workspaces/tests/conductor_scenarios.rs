@@ -203,29 +203,50 @@ async fn words_only_closes_without_team_and_reopening_uses_the_same_run(
 			.unwrap();
 	tx.commit().await.unwrap();
 	assert!(!learned && !bound);
-	for (text, answers) in [
+	for (text, answers, decline) in [
 		(
 			"An unrelated project",
 			vec![say(r#"{"continues":false,"reason":"Different report."}"#)],
+			Some("Different report."),
 		),
 		(
 			"Another unrelated project",
 			vec![say("bad"), say("unreadable")],
+			Some("could not read"),
 		),
 		(
 			"Correct that report",
 			vec![say(r#"{"continues":true,"reason":"A correction."}"#)],
+			None,
 		),
 	] {
 		let expected = answers.len();
 		scenario.responses.lock().unwrap().extend(answers);
 		let before = scenario.requests.lock().unwrap().len();
 		scenario.followup(text).await;
-		let captured = scenario.requests.lock().unwrap();
-		assert_eq!(captured.len() - before, expected, "{text}");
-		for request in &captured[before..] {
-			assert!(request["tools"].as_array().is_none_or(Vec::is_empty));
-			assert!(request["messages"].to_string().contains(text));
+		{
+			let captured = scenario.requests.lock().unwrap();
+			assert_eq!(captured.len() - before, expected, "{text}");
+			for request in &captured[before..] {
+				assert!(request["tools"].as_array().is_none_or(Vec::is_empty));
+				assert!(request["messages"].to_string().contains(text));
+			}
+		}
+		if let Some(reason) = decline {
+			let (status, page) = common::get(
+				&scenario.app,
+				&scenario.token,
+				&format!("/api/threads/{}/message-history", scenario.thread),
+			)
+			.await;
+			assert_eq!(status, 200, "{page}");
+			assert!(
+				page["messages"].as_array().unwrap().iter().any(|message| {
+					let text = message["message"]["content"].as_str().unwrap();
+					text.contains(reason) && text.contains("@T-")
+				}),
+				"{page}"
+			);
 		}
 	}
 	let resumed = scenario
