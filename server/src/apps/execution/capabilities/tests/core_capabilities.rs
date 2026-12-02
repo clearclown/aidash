@@ -139,11 +139,28 @@ struct CoreFixture {
 	url: String,
 	schema: String,
 	root: std::path::PathBuf,
+	#[cfg(feature = "capability-runtime-tests")]
+	runtime_space: Option<Uuid>,
 }
 impl CoreFixture {
 	async fn close(self) {
 		if let Some(runner) = &self.f.store.capabilities.0.runner {
 			use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
+			#[cfg(feature = "capability-runtime-tests")]
+			if let Some(id) = self.runtime_space {
+				self.http_client
+					.post(format!(
+						"{}/v2/pods/delete",
+						runner.endpoint.trim_end_matches('/')
+					))
+					.bearer_auth(std::env::var(&runner.token_env).unwrap())
+					.json(&json!({"scratch_space_id":id}))
+					.send()
+					.await
+					.unwrap()
+					.error_for_status()
+					.unwrap();
+			}
 			// Tear down only this fixture's persisted interpreter identities. The
 			// real node guardian proves termination before the database is removed.
 			let sessions: Vec<Value> = sqlx::query_scalar(
@@ -420,6 +437,8 @@ http_client,
 		url,
 		schema,
 		root,
+		#[cfg(feature = "capability-runtime-tests")]
+		runtime_space: None,
 	}
 } .boxed().shared()
 }
@@ -457,11 +476,43 @@ async fn runtime_fixture(
 	#[with("aidash://execution-test", async { "http://localhost:19999".into() }.boxed().shared(), FixtureRunner::Profile)]
 	core: CoreFuture,
 ) -> CoreFixture {
-	let c = core.await;
+	let mut c = core.await;
 	assert!(
 		c.f.store.capabilities.0.runner.is_some(),
 		"set a verified isolated runner profile"
 	);
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, spaces) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/scratch-spaces?node={node}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{spaces}");
+	let space = spaces
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|space| space["is_default"] == true)
+		.unwrap();
+	let id: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
+	let mut settings = space["settings"].clone();
+	let profile = &c.f.store.capabilities.0;
+	settings["cpu_millis"] = json!(profile.cpu * 1000);
+	settings["memory_bytes"] = json!(profile.memory_bytes);
+	settings["capacity_bytes"] = json!(5_u64 << 30);
+	let (status, result) = request(
+		&c.app,
+		&c.token,
+		"PUT",
+		&format!("/api/scratch-spaces/{id}/settings"),
+		json!({"revision":space["revision"], "settings":settings}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	c.runtime_space = Some(id);
 	c
 }
 
@@ -473,7 +524,8 @@ async fn operation_until(
 	operation: &Value,
 	wanted: &[&str],
 ) -> Value {
-	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+	// The first operation provisions the PVC, copies the image and admits the Pod.
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
 	loop {
 		let (status, result) = request(
 			&c.app,
@@ -606,7 +658,8 @@ async fn isolated_python_keeps_its_heap_across_a_scratch_patch(
 	let (status, first) = request(&c.app, &c.token, "POST", &path, input.clone()).await;
 	assert_eq!(status, 200, "{first}");
 	let done = operation_until(&c, run.id, "python", &first["operation_id"], &["completed"]).await;
-	assert_eq!(done["writer_frozen"], true, "{done}");
+	assert_eq!(done["termination_confirmed"], true, "{done}");
+	assert!(done["session_id"].is_string(), "{done}");
 	assert!(done["output"].as_str().unwrap().contains("41"));
 	let (status, duplicate) = request(&c.app, &c.token, "POST", &path, input).await;
 	assert_eq!(status, 200, "{duplicate}");

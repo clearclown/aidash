@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Provision v2 admission dependencies in the disposable capability-test cluster.
+set -euo pipefail
+cluster=$1
+state=$2
+node="$cluster-control-plane"
+export KUBECONFIG="$state/private/kubeconfig"
+group=${cluster//-/_}
+image="docker.io/library/aidash-pod-base:$cluster"
+docker buildx build --target pod-base --load --provenance=false --metadata-file "$state/helper.json" \
+  -t "$image" -f runner/control.Dockerfile runner
+digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$state/helper.json")
+helper="docker.io/library/aidash-pod-base@$digest"
+kind load docker-image --name "$cluster" "$image"
+docker exec "$node" ctr -n k8s.io images tag "$image" "$helper"
+
+# A loop-backed volume group gives each Scratch Space its own fixed-size filesystem.
+docker exec "$node" sh -eu -c '
+  apt-get install -y --no-install-recommends lvm2
+  echo "activation { udev_sync = 0 udev_rules = 0 }" > /etc/lvm/lvmlocal.conf
+  truncate -s 24G /var/lib/aidash-test-volumes.img
+  loop=$(losetup --find --show /var/lib/aidash-test-volumes.img)
+  echo "$loop" > /var/lib/aidash-test-loop
+  vgcreate "$1" "$loop"
+' sh "$group"
+helm upgrade --install topolvm topolvm --repo https://topolvm.github.io/topolvm --version 17.3.1 \
+  --namespace topolvm-system --create-namespace --wait --timeout 5m -f - <<VALUES
+scheduler:
+  enabled: false
+cert-manager:
+  enabled: true
+  crds:
+    enabled: true
+controller:
+  replicaCount: 1
+lvmd:
+  deviceClasses:
+    - name: scratch
+      volume-group: $group
+      default: true
+      spare-gb: 1
+storageClasses:
+  - name: aidash-ci-scratch
+    storageClass:
+      fsType: ext4
+      volumeBindingMode: WaitForFirstConsumer
+      reclaimPolicy: Delete
+VALUES
+
+# Admission only needs a reachable TCP peer matching the gateway selector.
+kubectl create namespace aidash-ci-egress
+kubectl -n aidash-ci-egress run gateway --image="$helper" --image-pull-policy=Never \
+  --labels=app=gateway --command -- python3 -I -m http.server 8080 --directory /tmp
+kubectl -n aidash-ci-egress expose pod gateway --port=8080
+kubectl -n aidash-ci-egress wait --for=condition=Ready pod/gateway --timeout=120s
+address=$(kubectl -n aidash-ci-egress get svc gateway -o jsonpath='{.spec.clusterIP}')
+kubectl label namespace aidash-sandbox pod-security.kubernetes.io/enforce=privileged --overwrite
+jq -n --arg helper "$helper" --arg endpoint "http://$address:8080" --argjson absent "${AIDASH_KIND_METADATA_SERVER_ABSENT:-false}" \
+  '{enabled:true,helper_image:$helper,storage_class:"aidash-ci-scratch",proxy_endpoint:$endpoint,
+    proxy_namespace:"aidash-ci-egress",proxy_selector:{app:"gateway"},metadata_server_absent:$absent,
+    allow_docker:false}' > "$state/private/execution-pods.json"

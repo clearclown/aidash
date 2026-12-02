@@ -24,7 +24,14 @@ cleanup() {
   fi
   if [[ -f "$state/private/runner.pid" ]]; then runner_pid=$(cat "$state/private/runner.pid"); fi
   if [[ -n "$runner_pid" ]]; then kill "$runner_pid" 2>/dev/null || true; fi
-  if [[ -f "$state/private/owner.json" ]]; then kind delete cluster --name "$cluster"; fi
+  if [[ -f "$state/private/owner.json" ]]; then
+    node="$cluster-control-plane"
+    if docker exec "$node" test -f /var/lib/aidash-test-loop; then
+      kubectl --kubeconfig "$state/private/kubeconfig" delete namespace aidash-sandbox --timeout=120s
+      docker exec "$node" sh -eu -c 'vgremove -y "$1" && losetup -d "$(cat /var/lib/aidash-test-loop)"' sh "${cluster//-/_}" || evidence_status=1
+    fi
+    kind delete cluster --name "$cluster" || evidence_status=1
+  fi
   if [[ "$command_status" -ne 0 || "$evidence_status" -ne 0 ]]; then exit 1; fi
 }
 trap cleanup EXIT
@@ -32,7 +39,7 @@ if [[ "$mode" == full ]]; then
   python3 scripts/core-capability-evidence.py capture "$evidence"
   # Reject stale acceptance identifiers before provisioning the isolated cluster.
   # Listing tests compiles the same targets but does not execute their fixtures.
-  RUSTC_WRAPPER= cargo test --locked --features capability-runtime-tests --lib \
+  RUSTC_WRAPPER='' cargo test --locked --features capability-runtime-tests --lib \
     --test core_capabilities --test scoped_remote_execution --test migrations \
     -- --list > "$evidence/tests.list" 2>&1
   python3 scripts/core-capability-evidence.py inventory "$evidence"
@@ -63,6 +70,9 @@ with socket.socket() as listener:
 PORT
 )
 python3 scripts/setup-capability-runtime.py --name "$cluster" --directory "$state/private" --port "$runner_port" > "$evidence/setup.log" 2>&1
+if [[ "$mode" == --core-capabilities ]]; then
+  scripts/setup-capability-test-pods.sh "$cluster" "$state" >> "$evidence/setup.log" 2>&1
+fi
 python3 scripts/start-capability-runner.py "$state/private" > "$evidence/runner.log" 2>&1 &
 runner_pid=$!
 printf '%s\n' "$runner_pid" > "$state/private/runner.pid"
@@ -75,7 +85,7 @@ profile=json.loads(pathlib.Path(os.environ['AIDASH_CAPABILITY_PROFILE']).read_te
 runner=profile['runner'];token=pathlib.Path(os.environ['AIDASH_RUNNER_TOKEN_FILE']).read_text().strip()
 client=urllib.request.build_opener(urllib.request.ProxyHandler({}))
 request=urllib.request.Request(runner['endpoint']+'/v1/health',headers={'Authorization':'Bearer '+token})
-for _ in range(180):
+for _ in range(600):
     os.kill(int(sys.argv[1]),0)
     try:
         with client.open(request,timeout=5) as response: health=json.load(response)
