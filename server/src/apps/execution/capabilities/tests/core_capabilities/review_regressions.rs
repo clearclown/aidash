@@ -753,6 +753,8 @@ async fn command_cleanup_fixture(
 			url,
 			schema,
 			root,
+			#[cfg(feature = "capability-runtime-tests")]
+			runtime_space: None,
 		},
 		area,
 		id,
