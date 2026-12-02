@@ -175,7 +175,7 @@ pub(crate) async fn changes(
 
 	authorize_generation(f, &identity, id, page.generation).await?;
 	let runner = crate::bootstrap::operation_runner(&f.store)?;
-	let limit = page.limit.unwrap_or(25).clamp(1, 100);
+	let limit = page.limit.unwrap_or(25).clamp(1, 100) as usize;
 	let mut offset = page.offset;
 	let mut rows = Vec::new();
 	let mut names = BTreeSet::new();
