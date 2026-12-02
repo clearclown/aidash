@@ -140,6 +140,7 @@ test("editor reapplies onto a newer revision before sending one reasoned message
   );
   const posts: Record<string, unknown>[] = [];
   await page.route("**/api/threads/thread-one/topology/requests", (r) => {
+    expect(r.request().headers()["content-type"]).toBe("application/json");
     posts.push(r.request().postDataJSON());
     return r.fulfill({ json: {} });
   });

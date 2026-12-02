@@ -89,7 +89,7 @@ export type EditRequest = {
 export const sendRequest = (id: string, request: EditRequest, key: string) =>
   apiFetch<{ message_id: string }>(base(id) + "/requests", {
     method: "POST",
-    headers: { "Idempotency-Key": key },
+    headers: { "Content-Type": "application/json", "Idempotency-Key": key },
     body: JSON.stringify(request),
   });
 export const startThread = (
@@ -105,7 +105,11 @@ export const startThread = (
     tenant
       ? "/api/tenants/" + encodeURIComponent(tenant) + "/configurator/threads"
       : "/api/threads",
-    { method: "POST", body: JSON.stringify(input) },
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    },
   );
 const modelPath = (tenant: string) =>
   "/api/tenants/" + encodeURIComponent(tenant) + "/conductor-model";
@@ -114,6 +118,7 @@ export const readDefault = (tenant: string, signal: AbortSignal) =>
 export const writeDefault = (tenant: string, model: TaskModel | null) =>
   apiFetch(modelPath(tenant), {
     method: "PUT",
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ task_model: model }),
   });
 export const saveDraft = (
@@ -125,6 +130,6 @@ export const saveDraft = (
 ) =>
   apiFetch<{ id: string; version: string }>(base(id) + "/drafts", {
     method: "POST",
-    headers: { "Idempotency-Key": key },
+    headers: { "Content-Type": "application/json", "Idempotency-Key": key },
     body: JSON.stringify({ revision, name, description }),
   });
