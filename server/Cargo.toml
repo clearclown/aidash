@@ -135,7 +135,7 @@ reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "b19
   "msw",
 ] }
 rcgen = "0.14"
-tokio-rustls = "0.26"
+tokio-rustls = { version = "0.26", features = ["ring"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 flate2 = "1"
 # Test-only Provider Credential write port and fake-provider constructors
@@ -479,6 +479,10 @@ path = "src/apps/registry/tests/tool_registrations.rs"
 [[test]]
 name = "provider_credentials"
 path = "src/apps/identity/tests/provider_credentials.rs"
+
+[[test]]
+name = "egress_gateway"
+path = "src/apps/execution/tests/egress_gateway.rs"
 
 [[test]]
 name = "secret_readiness"
