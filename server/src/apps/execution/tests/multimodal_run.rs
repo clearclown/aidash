@@ -81,18 +81,27 @@ async fn verify_audio_batches(
 	member: &str,
 	case: AudioBatchCase<'_>,
 ) {
-	let (status, audio_created) = common::post(app, member, "/api/threads", json!({"title":"Audio batching", "request":"Inspect both clips", "target":{"id":"research","version":case.agent_version},"target_kind":"agent"}))
+	let handoff = common::start_conducted_handoff(
+		f,
+		member,
+		&aidash_server::registry::EntityRef {
+			id: "research".into(),
+			version: case.agent_version.into(),
+		},
+		Some(aidash_server::domain::TaskModel {
+			model: aidash_server::registry::EntityRef {
+				id: "model".into(),
+				version: "1.0.0".into(),
+			},
+			reasoning_effort: None,
+		}),
+		"Audio batching",
+		"Inspect both clips",
+		"Inspect both clips",
+	)
 	.await;
-	assert_eq!(status, 200, "{audio_created}");
-	let audio_thread = audio_created["id"].as_str().unwrap();
-	let audio_run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.thread_id.to_string() == audio_thread)
-		.unwrap();
+	let audio_run = handoff.agent_run;
+	let audio_thread = audio_run.thread_id.to_string();
 	// Both messages must fit the admitted Binding's ledger budget. The audio
 	// still forces separate provider requests; tool declarations determine the
 	// remaining window, so a fixed text length is not a stable fixture boundary.
@@ -225,18 +234,27 @@ async fn verify_attachment_labels_count_toward_admission(
 	f: &Federation,
 	member: &str,
 ) {
-	let (status, created) = common::post(app, member, "/api/threads", json!({"title":"Media label budget", "request":"Inspect audio", "target":{"id":"research","version":"1.0.1"},"target_kind":"agent"}))
+	let handoff = common::start_conducted_handoff(
+		f,
+		member,
+		&aidash_server::registry::EntityRef {
+			id: "research".into(),
+			version: "1.0.1".into(),
+		},
+		Some(aidash_server::domain::TaskModel {
+			model: aidash_server::registry::EntityRef {
+				id: "model".into(),
+				version: "1.0.0".into(),
+			},
+			reasoning_effort: None,
+		}),
+		"Media label budget",
+		"Inspect audio",
+		"Inspect audio",
+	)
 	.await;
-	assert_eq!(status, 200, "{created}");
-	let thread = created["id"].as_str().unwrap();
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.thread_id.to_string() == thread)
-		.unwrap();
+	let run = handoff.agent_run;
+	let thread = run.thread_id.to_string();
 	let seq = f
 		.store
 		.run_inputs(&TEST_FIXTURE, run.id)
@@ -367,18 +385,27 @@ async fn verify_expired_route_retry(
 	let (status, body) = common::post(app, member, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.2"},"expected_revision":0,"enabled":true}))
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let (status, created) = common::post(app, member, "/api/threads", json!({"title":"Retry after route expiry", "request":"Inspect media", "target":{"id":"research","version":"1.0.2"},"target_kind":"agent"}))
+	let handoff = common::start_conducted_handoff(
+		f,
+		member,
+		&aidash_server::registry::EntityRef {
+			id: "research".into(),
+			version: "1.0.2".into(),
+		},
+		Some(aidash_server::domain::TaskModel {
+			model: aidash_server::registry::EntityRef {
+				id: "model".into(),
+				version: "1.0.0".into(),
+			},
+			reasoning_effort: None,
+		}),
+		"Retry after route expiry",
+		"Inspect media",
+		"Inspect media",
+	)
 	.await;
-	assert_eq!(status, 200, "{created}");
-	let thread = created["id"].as_str().unwrap();
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.thread_id.to_string() == thread)
-		.unwrap();
+	let run = handoff.agent_run;
+	let thread = run.thread_id.to_string();
 	let image = upload(app, member, thread, "retry.png", "image/png", PNG).await;
 	let key = Uuid::new_v4();
 	let input = json!({"content":"retry", "idempotency_key":key, "attachment_ids":[image["id"]]});

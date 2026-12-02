@@ -32,11 +32,7 @@ fn event(n: u64) -> ContextEvent {
 /// A leased Run whose projection holds `1..=head`, with `1..=imported` recovered
 /// from a pre-journal projection.
 async fn leased(f: &Federation, app: &TestApplication, token: &str) -> (Run, Uuid) {
-	let (status, created) = request(app, token, "POST", "/api/threads", json!({
-		"title":"Journal", "request":"Reply", "target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
-	}))
-	.await;
-	assert_eq!(status, 200, "{created}");
+	common::start_research_handoff(f, token, "Journal", "Reply", "Reply").await;
 	let worker = Uuid::new_v4();
 	let run = f
 		.store

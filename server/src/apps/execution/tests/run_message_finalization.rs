@@ -27,11 +27,8 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Worker rollout fence","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token, handoff) = bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let run = handoff.agent_run;
 	let old_worker = Uuid::new_v4();
 	let old_lease = reinhardt::query::Query::update()
 		.table(reinhardt::query::Alias::new("task_executions"))
@@ -283,11 +280,8 @@ async fn upgraded_control_updates_remain_available_while_a_legacy_worker_is_fenc
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Control rollout fence","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token, handoff) = bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let run = handoff.agent_run;
 	let old_worker = Uuid::new_v4();
 	{
 		let query_bind_1 = run.id;
@@ -355,11 +349,8 @@ async fn old_worker_cannot_start_tool_invocation_after_input_backfill(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Invocation rollout fence","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
-	.await;
-	assert_eq!(status, 200, "{created}");
-	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let (_, token, handoff) = bootstrap_conducted(&f, &app, "http://127.0.0.1:9", None, None).await;
+	let run = handoff.agent_run;
 	let pending = common::tool_pending(json!({
 		"included_input_seq":1,
 		"response":{"text":"","tool_calls":[{"id":"stale-call","name":"unsafe","arguments":{"action":"write"}}],"input_tokens":0,"output_tokens":0},
