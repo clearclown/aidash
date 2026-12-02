@@ -10,10 +10,14 @@ import subprocess
 
 
 def process_limit_locked(soft, hard):
+    # Raising the hard ceiling is the operation the guest must not be able to do.
+    if type(soft) is not int or type(hard) is not int or soft < 0 or hard < 0 or soft > hard:
+        return False
     try:
-        resource.setrlimit(resource.RLIMIT_NPROC, (soft, hard))
-    except (ValueError, PermissionError):
+        resource.setrlimit(resource.RLIMIT_NPROC, (soft, hard + 1))
+    except (ValueError, PermissionError, OSError):
         return True
+    resource.setrlimit(resource.RLIMIT_NPROC, (soft, hard))
     return False
 
 

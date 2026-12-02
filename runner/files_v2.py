@@ -828,6 +828,8 @@ def file_error(error):
         code = 'runner_internal_error'
     elif isinstance(error, (TypeError, KeyError)):
         code = 'file_protocol_mismatch'
+    elif isinstance(error, ValueError):
+        code = 'invalid_file_request'
     else:
         code = 'runner_internal_error'
     return {'code': code, 'message': str(error)}

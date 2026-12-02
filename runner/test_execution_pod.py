@@ -3487,6 +3487,15 @@ class LongRunningBackgroundTest(unittest.TestCase):
             sample['memory_bytes'] = 100
             self.controller.room_samples.clear()
             self.assertEqual(self.controller.submit_command(background)['operation_id'], first['operation_id'])
+            # A Python cell is foreground work and shares the same admission cap.
+            self.controller.foreground_jobs['space'] = 2
+            sample.update(memory_bytes=0, threads=0)
+            self.controller.room_samples.clear()
+            with self.assertRaises(ExecutionPodError) as refused:
+                self.controller.submit_command(
+                    dict(request, operation_id=str(uuid.UUID(int=10)), code='1+1'),
+                    kind='python_cell', session_operation_id=str(uuid.UUID(int=9)))
+            self.assertEqual(refused.exception.code, 'queue_full')
 
     def test_timed_command_preserves_the_node_space_helper_protocol(self):
         import uuid
