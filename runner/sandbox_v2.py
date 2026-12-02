@@ -12,7 +12,7 @@ from helper_protocol import HELPER_PROTOCOL
 from pod_base import (
     _PR_SET_DUMPABLE, OPERATION_DIRECTORY, OUTPUT_DIRECTORY, SCRATCH_ROOT,
     bootstrap, bootstrap_ready, chroot_command, drop_user_capabilities,
-    enter_user_root, save_image_environment,
+    enter_user_root, guest_process_limit, save_image_environment,
 )
 
 def run_admission_probe(root, docker_enabled, kind, targets):
@@ -125,9 +125,7 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
     tail = bytearray()
     stderr_tail = bytearray()
     # Detached operations without a command deadline are Live previews or stdio MCP sessions.
-    configured_limit = os.environ.get('AIDASH_PROCESS_LIMIT', '')
-    startup_limit = (int(configured_limit) if on_started is not None and timeout is None
-                     and configured_limit.isascii() and configured_limit.isdecimal() else 0)
+    startup_limit = guest_process_limit() if on_started is not None and timeout is None else 0
     cgroup_evidence = None
     output_lock = threading.Lock()
     forward_lock = threading.Lock()
@@ -485,7 +483,7 @@ def _process_limit_error(limit, resource='v2_processes'):
 
 def process_limit_refusal():
     return dict(status='completed', exit_code=1, output_incomplete=True,
-                **_process_limit_error(int(os.environ['AIDASH_PROCESS_LIMIT'])))
+                **_process_limit_error(guest_process_limit()))
 
 
 def supervise_background(*args, **kwargs):

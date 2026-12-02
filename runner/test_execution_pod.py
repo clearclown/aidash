@@ -418,21 +418,38 @@ class StartupStorageRegressionTest(unittest.TestCase):
             self.assertFalse(initialize_system_root(image, store))
             self.assertFalse(stale.exists())
 
-    def test_v2_process_limit_is_independent_of_legacy_limit(self):
-        from execution_pod import execution_manifests
+    def test_v2_uses_node_share_for_process_limits(self):
+        from execution_pod import execution_manifests, verified_guest_limit, ExecutionPodError
+        from node_guard import derived_task_limits
         settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64, 'cpu': 2,
                     'memory_bytes': 2 << 30, 'capacity_bytes': 2 << 30, 'docker_enabled': False}
         config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64,
                   'namespace': 'sandbox', 'processes': 128}
         _, pod = execution_manifests(settings, config)
-        env = {item['name']: item.get('value') for item in pod['spec']['containers'][0]['env']}
-        self.assertEqual(env['AIDASH_PROCESS_LIMIT'], '128')
-        _, small = execution_manifests(dict(settings, memory_bytes=1 << 30), config)
-        small_env = {item['name']: item.get('value') for item in small['spec']['containers'][0]['env']}
-        self.assertEqual(small_env['AIDASH_PROCESS_LIMIT'], '64')
-        _, overridden = execution_manifests(settings, dict(config, v2_processes=200))
-        override_env = {item['name']: item.get('value') for item in overridden['spec']['containers'][0]['env']}
-        self.assertEqual(override_env['AIDASH_PROCESS_LIMIT'], '200')
+        self.assertNotIn('AIDASH_PROCESS_LIMIT', [item['name'] for item in pod['spec']['containers'][0]['env']])
+        for threads, pids in [(4096, 9999), (9999, 4096)]:
+            host, guest = derived_task_limits(2 << 30, 8 << 30, threads, pids)
+            self.assertEqual((host, guest), (921, 285))
+            self.assertEqual(verified_guest_limit(dict(host_tasks=host, guest_processes=guest, swap_bytes=0)), guest)
+        with self.assertRaises(ValueError):
+            derived_task_limits(64 << 20, 8 << 30, 4096, 9999)
+        with self.assertRaises(ExecutionPodError):
+            verified_guest_limit(dict(host_tasks=512, swap_bytes=0))
+
+    def test_apt_config_replaces_guest_link_on_reuse(self):
+        import tempfile
+        from pathlib import Path
+        from pod_base import initialize_system_root
+        with tempfile.TemporaryDirectory() as directory:
+            store = Path(directory)
+            apt = store / 'rootfs/etc/apt/apt.conf.d'
+            apt.mkdir(parents=True)
+            outside = store / 'outside'
+            outside.write_text('untouched')
+            (apt / '99-aidash-sandbox').symlink_to(outside)
+            self.assertFalse(initialize_system_root('/', store))
+            self.assertEqual(outside.read_text(), 'untouched')
+            self.assertEqual((apt / '99-aidash-sandbox').read_text(), 'APT::Sandbox::User "root";\n')
 
     def test_tmp_is_memory_bounded_and_ephemeral_storage_has_a_limit(self):
         from execution_pod import execution_manifests
@@ -538,6 +555,9 @@ class PodManifestTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             execution_manifests(settings, config)
         config['allow_docker'] = True
+        with self.assertRaisesRegex(ValueError, 'node guard'):
+            execution_manifests(settings, config)
+        config['node_guard_enabled'] = True
         _, pod = execution_manifests(settings, config)
         caps = pod['spec']['containers'][0]['securityContext']['capabilities']['add']
         self.assertEqual(pod['spec']['runtimeClassName'], 'aidash-gvisor-docker')
@@ -4046,7 +4066,7 @@ class RootAdmissionTest(unittest.TestCase):
         from execution_pod import verify_user_probe
         report = {'uid': 0, 'kernel': '4.19.0-gvisor', 'no_new_privs': 1,
                   'caps': {name: 0 for name in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')},
-                  'process_limit': [128, 128], 'process_limit_enforced': True, 'process_limit_unraiseable': True,
+                  'process_limit': [128, 128], 'process_limit_locked': True, 'process_limit_unraiseable': True,
                   'system_absent': True, 'user_namespace_blocked': True, 'proc_root_blocked': True,
                   'service_account_absent': True, 'raw_socket': False,
                   'root_writable': True, 'helpers_read_only': True}
@@ -4058,14 +4078,14 @@ class RootAdmissionTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'chroot'):
                 verify_user_probe(dict(report, **{key: False}), docker=False, processes=128)
         for field in report['caps']:
-            for capability in (18, 21):
+            for capability in (6, 7, 18, 21, 24):
                 bad = dict(report, caps=dict(report['caps'], **{field: 1 << capability}))
                 with self.subTest(field=field, capability=capability), self.assertRaisesRegex(ValueError, 'capabilit'):
                     verify_user_probe(bad, docker=False, processes=128)
         with self.assertRaisesRegex(ValueError, 'service account'):
             verify_user_probe(dict(report, service_account_absent=False), docker=False, processes=128)
         with self.assertRaisesRegex(ValueError, 'process'):
-            verify_user_probe(dict(report, process_limit_enforced=False), docker=False, processes=128)
+            verify_user_probe(dict(report, process_limit_locked=False), docker=False, processes=128)
 
     def test_guard_allows_only_same_sentry_to_transition_from_init_to_execution(self):
         import json
@@ -4183,6 +4203,7 @@ class AdmissionGateOrderTest(unittest.TestCase):
                 return SimpleNamespace(stdout=b'', returncode=0)
             def guard_execution_pod(self, *_args):
                 events.append('guard')
+                return dict(host_tasks=448, guest_processes=128, swap_bytes=0)
         controller = ExecutionPodController(Backend(), {'processes': 128}, admitted=True)
         controller._record_guard = Mock()
         controller._record_volume = Mock()
@@ -4494,7 +4515,7 @@ class DockerAdmissionTest(unittest.TestCase):
         report = {'uid': 0, 'kernel': '4.19.0-gvisor', 'no_new_privs': 1,
                   'caps': {'CapInh': 0, 'CapPrm': allowed, 'CapEff': allowed,
                            'CapBnd': allowed, 'CapAmb': 0},
-                  'process_limit': [128, 128], 'process_limit_enforced': False,
+                  'process_limit': [128, 128], 'process_limit_locked': False,
                   'process_limit_unraiseable': True, 'service_account_absent': True,
                   'system_absent': True, 'user_namespace_blocked': True, 'proc_root_blocked': True,
                   'raw_socket': True, 'root_writable': True, 'helpers_read_only': True}

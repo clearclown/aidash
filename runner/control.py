@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from allocation_usage import AllocationJournal, FINALIZER
 from runner_journal import Rejected, identity, save, sync_directory
 from execution_pod import (ExecutionPodController, ExecutionPodError, preview_ingress_from_legacy,
-                           v2_network_policy, v2_preview_ingress)
+                           v2_network_policy, v2_preview_ingress, quantity_bytes)
 
 TERMINAL = {"completed", "cancelled", "failed", "uncertain"}
 # A document operation's time follows its work (#1168 decision 6): this start-up
@@ -174,6 +174,7 @@ class Runner(AllocationJournal):
             if not isinstance(supplied, dict) or {'namespace', 'runtime_class', 'processes', 'host_tasks', 'node_selector', 'tolerations'} & supplied.keys():
                 raise ValueError('invalid Execution Pod configuration overrides')
             execution_config.update(supplied)
+        execution_config['node_guard_enabled'] = bool(config.get('node_guard'))
         self.execution_pods = ExecutionPodController(self, execution_config)
         self.admission_operation = None
         # Seeded by recover(), the final startup scan; until then only the
@@ -1000,10 +1001,13 @@ class Runner(AllocationJournal):
         record = {'operation_id': area, 'area_id': area, 'pod_uid': pod['metadata']['uid'],
                   'container_id': container_id, 'epoch': epoch, 'image': image,
                   'cluster_node': pod['spec']['nodeName']}
+        if action == 'v2_limits':
+            node = self.kube_json(['get', 'node', record['cluster_node'], '-o', 'json'])
+            fields['node_allocatable_bytes'] = int(quantity_bytes(node['status']['allocatable']['memory']))
         return self.guard(record, action, protocol='aidash-runner/2', pod_name=name,
                           container_name=container_name, cpu=settings['cpu'],
                           memory_bytes=settings['memory_bytes'], capacity_bytes=settings['capacity_bytes'],
-                          host_tasks=self.execution_pods.config.get('host_tasks', 512), **fields)
+                          **fields)
 
     def terminate_execution_pod(self, guard):
         name = guard['pod_name']

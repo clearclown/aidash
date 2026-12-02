@@ -5,56 +5,15 @@ import json
 import os
 from pathlib import Path
 import resource
-import signal
 import socket
-import time
 
 
-def process_limit_probe(limit):
-    children = []
-    enforced = False
+def process_limit_locked(soft, hard):
     try:
-        for index in range(limit + 1):
-            read_fd, write_fd = os.pipe()
-            try:
-                pid = os.fork()
-            except OSError as error:
-                os.close(read_fd)
-                os.close(write_fd)
-                enforced = error.errno == errno.EAGAIN and len(children) >= max(1, limit - 16)
-                break
-            if pid == 0:
-                os.close(read_fd)
-                try:
-                    os.setuid(30000 + index)
-                    os.write(write_fd, b'1')
-                    os.close(write_fd)
-                    time.sleep(60)
-                except BaseException:
-                    try:
-                        os.write(write_fd, b'0')
-                    except OSError:
-                        pass
-                os._exit(0)
-            children.append(pid)
-            os.close(write_fd)
-            try:
-                if os.read(read_fd, 1) != b'1':
-                    break
-            finally:
-                os.close(read_fd)
-    finally:
-        for pid in children:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        for pid in children:
-            try:
-                os.waitpid(pid, 0)
-            except ChildProcessError:
-                pass
-    return enforced
+        resource.setrlimit(resource.RLIMIT_NPROC, (soft, hard))
+    except (ValueError, PermissionError):
+        return True
+    return False
 
 
 def write_status(path):
@@ -100,7 +59,7 @@ def probe():
             'no_new_privs': int(fields['NoNewPrivs']),
             'caps': {key: int(fields[key], 16) for key in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')},
             'process_limit': [soft, hard], 'process_limit_unraiseable': unraiseable,
-            'process_limit_enforced': process_limit_probe(hard), 'raw_socket': raw_socket,
+            'process_limit_locked': process_limit_locked(soft, hard), 'raw_socket': raw_socket,
             'system_absent': not os.path.lexists('/scratch-system'),
             'user_namespace_blocked': user_namespace_blocked, 'proc_root_blocked': proc_root_blocked,
             'service_account_absent': not Path('/var/run/secrets/kubernetes.io/serviceaccount/token').exists(),

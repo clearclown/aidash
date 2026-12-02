@@ -320,11 +320,6 @@ def validate_cwd(cwd):
         raise ValueError('cwd must be relative to /work')
 
 
-def v2_process_limit(settings, config):
-    # The sentry shares the Pod's memory; bound the default to 128 per 2 GiB.
-    return config.get('v2_processes', max(32, min(128, settings['memory_bytes'] // (16 << 20))))
-
-
 def _pod_process_limit_message(limit):
     return (f'The Execution Pod process limit (v2_processes = {limit}) was reached. '
             'Stop a Background process and retry.')
@@ -356,14 +351,13 @@ def execution_manifests(settings, config):
     for slots in (settings.get('command_slots', 32), config.get('max_command_slots', 32)):
         if type(slots) is not int or slots < 1:
             raise ValueError('command_slots must be a positive integer')
-    processes = v2_process_limit(settings, config)
-    if type(processes) is not int or processes < 32:
-        raise ValueError('processes must be an integer of at least 32')
     docker = settings['docker_enabled']
     if type(docker) is not bool:
         raise ValueError('docker_enabled must be a boolean')
     if docker and not config.get('allow_docker', False):
         raise ValueError('Docker execution is not permitted by the Deployment')
+    if docker and not config.get('node_guard_enabled'):
+        raise ValueError('Docker execution requires the Sentry node guard')
     if docker and (not config.get('docker_runtime_class') or
                    config['docker_runtime_class'] == config['runtime_class']):
         raise ValueError('Docker requires a separate raw-socket RuntimeClass')
@@ -413,7 +407,6 @@ def execution_manifests(settings, config):
                'initContainers': [
                    {'name': 'helpers', 'image': config['helper_image'],
                     'command': ['python3', '-I', '/opt/aidash/prepare_helpers.py'],
-                    'env': [{'name': 'AIDASH_PROCESS_LIMIT', 'value': str(processes)}],
                     'securityContext': init_security, 'resources': {'limits': limits},
                     'volumeMounts': [{'name': 'helpers', 'mountPath': '/helpers'},
                                      {'name': 'scratch', 'mountPath': '/scratch-system'}]},
@@ -431,7 +424,6 @@ def execution_manifests(settings, config):
                                'readinessProbe': {'exec': {'command': base_command('ready')},
                                                   'periodSeconds': 2, 'timeoutSeconds': 5},
                                'env': [{'name': 'AIDASH_DOCKER_ENABLED', 'value': str(docker).lower()},
-                                       {'name': 'AIDASH_PROCESS_LIMIT', 'value': str(processes)},
                                        {'name': 'AIDASH_POD_UID',
                                         'valueFrom': {'fieldRef': {'fieldPath': 'metadata.uid'}}}],
                                'securityContext': security, 'resources': {'limits': limits},
@@ -883,10 +875,13 @@ class ExecutionPodController:
                         if waiting.returncode:
                             continue
                     evidence = self.backend.guard_execution_pod(pod, settings, container_name, container_id, epoch)
+                    limit = verified_guest_limit(evidence)
                     self._record_guard(pod, container_name, container_id, epoch, host_evidence=evidence)
                     if container_name == 'helpers':
                         self.backend.kube(['exec', name, '-c', 'helpers', '--', 'python3', '-c',
-                                           "from pathlib import Path;Path('/helpers/.guard-ready').touch()"])
+                                           "from pathlib import Path;import sys;"
+                                           "p=Path('/helpers/.guard-ready');"
+                                           "t=p.with_suffix('.tmp');t.write_text(sys.argv[1]);t.replace(p)", str(limit)])
                     return
                 time.sleep(.2)
             refusal = self._claim_refusal(name)
@@ -908,6 +903,7 @@ class ExecutionPodController:
         if len(container_id) != 64 or epoch < 1:
             raise ExecutionPodError('admission_failed', 'Execution Pod identity evidence is incomplete')
         evidence = self.backend.guard_execution_pod(pod, settings, 'execution', container_id, epoch)
+        limit = verified_guest_limit(evidence)
         self._record_guard(pod, 'execution', container_id, epoch, host_evidence=evidence)
         mode = 'docker' if settings['docker_enabled'] else 'normal'
         result = self.backend.kube(['exec', name, '-c', 'execution', '--'] +
@@ -915,7 +911,7 @@ class ExecutionPodController:
         try:
             report = json.loads(result.stdout)
             verify_user_probe(report, docker=settings['docker_enabled'],
-                              processes=v2_process_limit(settings, self.config))
+                              processes=limit)
         except (ValueError, KeyError, TypeError) as error:
             raise ExecutionPodError('admission_failed', 'User isolation probe failed: ' + str(error)) from error
         self._record_guard(pod, 'execution', container_id, epoch, host_evidence=evidence, user_evidence=report)
@@ -2012,10 +2008,16 @@ print(json.dumps(r))'''
             record['command_slots'] = int(pod.get('metadata', {}).get('annotations', {}).get('aidash.run/command-slots', '8'))
             if kind == 'mcp_session':
                 # The admitted Pod can still have a different limit from the current Runner config.
-                limit = next((item.get('value') for item in execution.get('env', [])
-                              if item.get('name') == 'AIDASH_PROCESS_LIMIT'), None)
-                if isinstance(limit, str) and limit.isascii() and limit.isdecimal():
-                    record['process_limit'] = int(limit)
+                legacy = next((item.get('value') for item in execution.get('env', [])
+                               if item.get('name') == 'AIDASH_PROCESS_LIMIT'), None)
+                if isinstance(legacy, str) and legacy.isascii() and legacy.isdecimal():
+                    record['process_limit'] = int(legacy)
+                else:
+                    space_path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
+                    space = json.loads(space_path.read_bytes())
+                    guard = space.get('guard') or {}
+                    if guard.get('pod_uid') == uid:
+                        record['process_limit'] = verified_guest_limit(guard.get('host_evidence'))
             detached = background and kind != 'python_session'
             if detached:
                 record.update(status='running', running_at=time.time())
@@ -4198,6 +4200,15 @@ def drain_process(argv, environment, output_limit, timeout, on_output=None, *, f
             'framed_result': frame.result if frame else None}
 
 
+def verified_guest_limit(evidence):
+    if isinstance(evidence, dict):
+        host, guest = evidence.get('host_tasks'), evidence.get('guest_processes')
+        if (type(host) is int and type(guest) is int and guest > 0
+                and guest == (host - 64) // 3 and evidence.get('swap_bytes') == 0):
+            return guest
+    raise ExecutionPodError('admission_unverified', 'Node guard did not verify the Sentry task limits')
+
+
 def verify_user_probe(report, *, docker, processes):
     """Fail closed unless a real user child has the expected isolation profile."""
     if report.get('uid') != 0 or 'gvisor' not in str(report.get('kernel', '')).lower():
@@ -4205,7 +4216,7 @@ def verify_user_probe(report, *, docker, processes):
     if report.get('no_new_privs') != 1:
         raise ValueError('user process restrictions do not match the profile')
     if not docker and (report.get('process_limit') != [processes, processes]
-                       or report.get('process_limit_enforced') is not True
+                       or report.get('process_limit_locked') is not True
                        or report.get('process_limit_unraiseable') is not True):
         raise ValueError('user process ceiling is not enforced')
     if any(report.get(key) is not True for key in ('system_absent', 'user_namespace_blocked', 'proc_root_blocked')):
@@ -4218,7 +4229,7 @@ def verify_user_probe(report, *, docker, processes):
     names = ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')
     if any(type(caps.get(name)) is not int for name in names):
         raise ValueError('capability evidence is incomplete')
-    if any(caps[name] & ((1 << 19) | (1 << 24)) for name in names):
+    if any(caps[name] & ((1 << 6) | (1 << 7) | (1 << 19) | (1 << 24)) for name in names):
         raise ValueError('unsafe process-control capabilities remain available')
     blocked = (1 << 12) | (1 << 13) | (1 << 21)
     if docker:

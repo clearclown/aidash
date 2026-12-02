@@ -429,6 +429,17 @@ def stop_network_listener(listener):
     (ROOT / ('network-' + listener['nonce'] + '.seen.control')).unlink(missing_ok=True)
 
 
+def derived_task_limits(memory_bytes, allocatable_bytes, threads_max, pid_max):
+    values = (memory_bytes, allocatable_bytes, threads_max, pid_max)
+    if any(type(value) is not int or value <= 0 for value in values) or memory_bytes > allocatable_bytes:
+        raise ValueError('invalid node or Pod resource capacity')
+    host = 9 * min(threads_max, pid_max) * memory_bytes // (10 * allocatable_bytes)
+    guest = (host - 64) // 3
+    if guest < 1:
+        raise ValueError('insufficient host tasks for an Execution Pod')
+    return host, guest
+
+
 def handle(request):
     # Serialize validation with the watchdog. Its exact-bound pidfd tombstone
     # proves termination even when runsc has already removed its state. Only
@@ -542,7 +553,14 @@ def handle(request):
                 raise ValueError('Execution Pod protocol required')
             root = CGROUP_ROOT
             current = sentry_cgroup(state['pid'])
-            host_tasks = request['host_tasks']
+            guest = None
+            if op == 'v2_limits' and 'node_allocatable_bytes' in request:
+                host_tasks, guest = derived_task_limits(
+                    request['memory_bytes'], request['node_allocatable_bytes'],
+                    int(Path('/proc/sys/kernel/threads-max').read_text()),
+                    int(Path('/proc/sys/kernel/pid_max').read_text()))
+            else:
+                host_tasks = request['host_tasks']
             if type(host_tasks) is not int or host_tasks <= 0:
                 raise ValueError('positive host task ceiling required')
             # The gVisor Sentry uses the Pod sandbox cgroup, which can retain
@@ -569,10 +587,12 @@ def handle(request):
                 raise ValueError('cgroup v2 resource ceilings required')
             if op == 'v2_limits':
                 result = {'cpu': min(cpus), 'memory_bytes': min(memory), 'host_tasks': min(processes)}
-                expected = {key: request[key] for key in result}
+                expected = dict(cpu=request['cpu'], memory_bytes=request['memory_bytes'], host_tasks=host_tasks)
                 if result != expected:
                     raise ValueError('observed cgroup limits differ from execution profile: ' + str(result))
                 result['scratch_capacity_bytes'] = scratch_capacity(pod, request['capacity_bytes'])
+                if guest is not None:
+                    result['guest_processes'] = guest
                 result['swap_bytes'] = 0
                 save(path, binding(request, state, frozen=False, deadline=None))
                 return result

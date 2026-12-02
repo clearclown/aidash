@@ -2,7 +2,6 @@
 import os
 from pathlib import Path
 import platform
-import resource
 import shutil
 import sys
 import time
@@ -39,10 +38,6 @@ def prepare_space_reserve(path, size=16 << 20):
 
 
 def main():
-    process_limit = int(os.environ['AIDASH_PROCESS_LIMIT'])
-    if process_limit < 32:
-        raise ValueError('invalid guest process ceiling')
-    resource.setrlimit(resource.RLIMIT_NPROC, (process_limit, process_limit))
     destination = Path('/helpers')
     arch = platform.machine()
     if arch not in ('aarch64', 'x86_64'):
