@@ -18,7 +18,17 @@ pub(crate) fn forward() -> String {
 		.expr(Expr::value(true))
 		.expr(Expr::cust("CURRENT_TIMESTAMP"))
 		.expr(Expr::cust("CURRENT_TIMESTAMP"))
-		.from(a("nodes"));
+		.from(a("nodes"))
+		// A purged Node gets no default space, as execution/0175 skips it for Drives.
+		.and_where(Expr::not_exists(
+			Query::select()
+				.expr(Expr::value(1))
+				.from_as(a("node_deletions"), a("d"))
+				.and_where(Expr::col((a("d"), a("tenant"))).equals((a("nodes"), a("tenant"))))
+				.and_where(Expr::col((a("d"), a("node"))).equals((a("nodes"), a("name"))))
+				.and_where(Expr::col((a("d"), a("purged_at"))).is_not_null())
+				.to_owned(),
+		));
 	let spaces = Query::insert()
 		.into_table(a("scratch_spaces"))
 		.columns(
@@ -64,8 +74,10 @@ pub(crate) fn forward() -> String {
 		.table(a("threads"))
 		.value_expr(
 			a("scratch_space_id"),
-			SimpleExpr::SubQuery(None, Box::new(selected)),
+			SimpleExpr::SubQuery(None, Box::new(selected.clone())),
 		)
+		// Bind only Threads whose Node has a default space.
+		.and_where(Expr::exists(selected))
 		.to_string(PostgresQueryBuilder);
 	let retired = Query::update()
 		.table(a("scratch_spaces"))
