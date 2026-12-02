@@ -725,6 +725,9 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		"agent_discover" => {
 			behavior.effect = ToolEffect::ReadOnly;
 		}
+		// A Run's own declaration. It names no resource and changes nothing
+		// outside its Task; the last call before the final answer wins.
+		"task_outcome" => {}
 		"thread_read" | "thread_observe" | "task_wait" | "thread_search" => {
 			auth.flag = Some(AgentFlag::WorkspaceRetrieval);
 			behavior.effect = ToolEffect::ReadOnly;
@@ -1185,6 +1188,19 @@ mod tests {
 			Some("core.duties@1")
 		);
 	}
+	#[test]
+	fn task_outcome_declares_its_own_task_and_names_no_resource() {
+		let contract = builtin_contract("task_outcome").expect("declared builtin");
+		assert_eq!(contract.reach, ToolReach::Run);
+		assert_eq!(contract.behavior.effect, ToolEffect::Idempotent);
+		assert_eq!(contract.authorization.flag, None);
+		assert!(contract.authorization.requirements.is_empty());
+		assert_eq!(
+			crate::tool::providers::core_provider("task_outcome"),
+			Some("core.threads@1")
+		);
+	}
+
 	#[test]
 	fn every_builtin_has_an_explicit_reach() {
 		let by_reach = |reach: ToolReach| {

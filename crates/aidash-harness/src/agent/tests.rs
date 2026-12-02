@@ -4666,7 +4666,14 @@ fn run_message_catch_up(fixture: &mut Fixture) {
 )]
 #[case::direct_skill(
 	direct_skill,
-	&["thread_read", "human_request", "skill_list", "skill_load", "skill_read"]
+	&[
+		"thread_read",
+		"human_request",
+		"task_outcome",
+		"skill_list",
+		"skill_load",
+		"skill_read"
+	]
 )]
 #[case::run_message_catch_up(
 	run_message_catch_up,

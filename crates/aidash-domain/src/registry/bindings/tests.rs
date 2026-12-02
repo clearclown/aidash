@@ -171,7 +171,14 @@ fn normalization_records_trusted_origins_and_keeps_required_tools() {
 			.iter()
 			.filter(|b| b.origin == BindingOrigin::Required && b.binding.kind == BindingKind::Tool)
 			.count(),
-		2
+		3
+	);
+	assert!(
+		normalized
+			.iter()
+			.any(|b| b.origin == BindingOrigin::Required
+				&& b.binding.kind == BindingKind::Tool
+				&& b.binding.target.id == "aidash.task_outcome")
 	);
 	assert_eq!(
 		normalized
