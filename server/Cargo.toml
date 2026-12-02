@@ -240,6 +240,10 @@ name = "approval_preferences"
 path = "src/apps/identity/tests/approval_preferences.rs"
 
 [[test]]
+name = "conducted_scenarios"
+path = "src/apps/workspaces/tests/conductor_scenarios_suite.rs"
+
+[[test]]
 name = "endpoints"
 path = "src/apps/execution/tests/endpoint_suite.rs"
 
