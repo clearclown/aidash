@@ -66,6 +66,8 @@ pub struct MemoryParticipant {
 #[model(app_label = "knowledge", table_name = "memory_units")]
 #[derive(Serialize, Deserialize)]
 pub struct MemoryUnit {
+	#[field(default = false)]
+	pub request_scoped: bool,
 	#[field(primary_key = true)]
 	pub id: Uuid,
 	#[field(field_type = "text")]

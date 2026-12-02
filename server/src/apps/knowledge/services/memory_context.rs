@@ -463,7 +463,7 @@ pub(crate) async fn recheck(
 		for bank in observed["memory"]["banks"].as_array().into_iter().flatten() {
 			for item in bank["recall"]["units"].as_array().into_iter().flatten() {
 				let unit: Unit = serde_json::from_value(item.clone())?;
-				current_unit(store, lease, &unit).await?;
+				current_unit(store, lease, run, &unit).await?;
 			}
 		}
 
@@ -478,13 +478,27 @@ pub(crate) async fn recheck(
 	Ok(())
 }
 
-async fn current_unit(store: &Store, lease: &mut Lease<'_>, unit: &Unit) -> Result<()> {
+async fn current_unit(store: &Store, lease: &mut Lease<'_>, run: &Run, unit: &Unit) -> Result<()> {
 	super::native_memory::scope(store, lease, &unit.bank, "memory.read").await?;
 	let current = super::super::repositories::units::load(lease, unit.id, false).await?;
 	if current.as_ref() != Some(unit) || !unit.visible() {
 		return Err(Error::RemoteSemantic(
 			crate::semantic::remote::Failure::Invalidated,
 		));
+	}
+	if let Some(settings) =
+		super::super::repositories::bank_settings::get(lease, &unit.bank).await?
+		&& settings.provider.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+		&& settings.provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION
+	{
+		let policy = memory::policy(lease, &unit.bank.tenant, &settings.provider).await?;
+		super::super::repositories::sharing::require_unit(
+			lease,
+			unit,
+			&run.metadata(),
+			policy.bounds.max_graph_visits,
+		)
+		.await?;
 	}
 	Ok(())
 }
@@ -497,7 +511,7 @@ pub(crate) async fn accept(
 	units: &[Unit],
 ) -> Result<()> {
 	for unit in units {
-		current_unit(store, lease, unit).await?;
+		current_unit(store, lease, run, unit).await?;
 	}
 	if !units.is_empty() {
 		super::super::repositories::memory_reads::record(lease, run.id, units).await?;

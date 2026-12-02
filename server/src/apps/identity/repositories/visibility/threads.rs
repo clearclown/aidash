@@ -76,6 +76,26 @@ fn owned_rows(rows: Vec<(String, Option<Uuid>, Uuid)>) -> Vec<(Uuid, ThreadOwner
 		.map(|(owner, duty_id, id)| (id, ThreadOwner { owner, duty_id }))
 		.collect()
 }
+/// The same live ownership row used by ordinary Thread reads, in the
+/// caller's transaction. Requester proofs do not reuse a worker's cache.
+pub(crate) async fn locked_thread_owner(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	id: Uuid,
+) -> NativeResult<Option<ThreadOwner>> {
+	let mut query = owner_query();
+	query
+		.and_where(Expr::col("thread_id").eq(Expr::value(id)))
+		.and_where(Expr::col("tenant").eq(tenant))
+		.lock(LockType::Share);
+	Ok(crate::database::native::query_as::<(String, Option<Uuid>)>(
+		&query.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["owner_subject", "duty_id"])
+	.fetch_optional(tx)
+	.await?
+	.map(owned))
+}
 #[async_trait]
 impl ThreadResourceScope for Reads<'_> {
 	fn inherited(&self) -> bool {
@@ -134,42 +154,12 @@ impl ThreadAuthorityScope for Reads<'_> {
 		if let Some(owner) = self.access.tx.thread_owner(id, true) {
 			return Ok(Some(owner));
 		}
-		let result: NativeResult<Option<ThreadOwner>> = async {
-			let mut query = owner_query();
-			query
-				.and_where(
-					Condition::all()
-						.add(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("thread_id")))
-								.eq(SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(id).into()],
-								)),
-						)
-						.add(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("tenant"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(self.access.identity.tenant.clone()).into()],
-								),
-							),
-						),
-				)
-				.lock(LockType::Share);
-			let owner = crate::database::native::query_as::<(String, Option<Uuid>)>(
-				&query.to_string(PostgresQueryBuilder),
-			)
-			.columns(&["owner_subject", "duty_id"])
-			.fetch_optional(&mut **self.access.tx)
-			.await?
-			.map(owned);
-			if let Some(owner) = &owner {
-				self.access.tx.remember_thread_owner(id, true, owner);
-			}
-			Ok(owner)
+		let owner =
+			locked_thread_owner(&mut **self.access.tx, &self.access.identity.tenant, id).await?;
+		if let Some(owner) = &owner {
+			self.access.tx.remember_thread_owner(id, true, owner);
 		}
-		.await;
-		result.map_err(Into::into)
+		Ok(owner)
 	}
 	fn identity(&self) -> (&str, &str) {
 		(&self.access.identity.tenant, &self.access.identity.subject)

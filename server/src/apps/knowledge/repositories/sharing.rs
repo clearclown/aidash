@@ -1,11 +1,14 @@
 //! Tenant-controlled reach of built-in cross-Run memory.
+mod requester;
 use crate::{Error, Result, database::native};
-use aidash_domain::memory::SharingScope;
+use aidash_domain::memory::{RecallAudience, SharingScope};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, LockType, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
+pub(crate) use requester::may_read;
+use uuid::Uuid;
 
 pub(crate) async fn get(
 	tx: &mut dyn TransactionExecutor,
@@ -36,7 +39,7 @@ pub(crate) async fn get(
 			from_stored(&row.try_get::<String>("scope")?)?,
 			row.try_get("revision")?,
 		)),
-		None => Ok((SharingScope::Thread, 0)),
+		None => Ok((SharingScope::default(), 0)),
 	}
 }
 
@@ -103,63 +106,177 @@ pub(crate) async fn set(
 	Ok(revision)
 }
 
-/// A cross-Thread Unit belongs to an Agent only if every provenance leaf
-/// names one of its Runs. Derived observations inherit all source leaves.
-pub(crate) async fn agent_unit(
+/// Ownership of a foreign bank is proven from all leaves; a derived Unit
+/// inherits both its sources' audience and its own admission boundary.
+pub(crate) struct Reader<'a> {
+	agent: &'a str,
+	audience: RecallAudience,
+}
+
+impl<'a> Reader<'a> {
+	pub(crate) async fn for_bank(
+		lease: &mut super::access::Lease<'_>,
+		bank: &aidash_domain::memory::Bank,
+		run: &'a aidash_domain::RunMetadata,
+	) -> Result<Self> {
+		if !may_read(lease, run.thread_id, bank).await? {
+			return Err(Error::Forbidden);
+		}
+		let (scope, revision) = get(&mut **lease.tx(), &bank.tenant).await?;
+		let local = bank.thread == run.thread_id;
+		if !local && scope != SharingScope::TenantAgent {
+			return Err(Error::Forbidden);
+		}
+		let duty: Option<Uuid> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("duty_id"))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("id").eq(Expr::value(run.task_id)))
+				.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+				.and_where(Expr::col("tenant").eq(bank.tenant.as_str()))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **lease.tx())
+		.await?;
+		Ok(Self {
+			agent: &run.agent_id,
+			audience: RecallAudience {
+				scope,
+				same_thread: local,
+				duty,
+				legacy_agent_sharing: revision > 0 && run.home_node == bank.home,
+			},
+		})
+	}
+	pub(crate) async fn permits(
+		&self,
+		lease: &mut super::access::Lease<'_>,
+		unit: &aidash_domain::memory::Unit,
+		bound: usize,
+	) -> Result<bool> {
+		let scoped = request_scoped(lease, unit.id).await?;
+		if !scoped && (self.audience.same_thread || !self.audience.admits_legacy()) {
+			return Ok(self.audience.same_thread);
+		}
+		self.provenance(lease, unit, bound, scoped).await
+	}
+	async fn provenance(
+		&self,
+		lease: &mut super::access::Lease<'_>,
+		unit: &aidash_domain::memory::Unit,
+		bound: usize,
+		scoped: bool,
+	) -> Result<bool> {
+		use aidash_domain::memory::Evidence;
+		use std::collections::{BTreeSet, VecDeque};
+		let mut pending: VecDeque<_> = unit
+			.content
+			.evidence
+			.iter()
+			.cloned()
+			.map(|source| (source, scoped))
+			.collect();
+		let mut seen = BTreeSet::new();
+		let mut visits = 0usize;
+		let mut has_run = false;
+		while let Some((source, scoped)) = pending.pop_front() {
+			visits += 1;
+			if visits > bound {
+				return Err(Error::Invalid(
+					"memory sharing provenance exceeds its bound".into(),
+				));
+			}
+			match source {
+				Evidence::JournalRange { run_id, .. } => {
+					has_run = true;
+					let owner = native::query(
+						&Query::select()
+							.column(("task_executions", "agent_id"))
+							.column(("tasks", "duty_id"))
+							.from(Alias::new("task_executions"))
+							.inner_join(
+								Alias::new("tasks"),
+								Expr::col(("tasks", "id")).equals(("task_executions", "task_id")),
+							)
+							.and_where(Expr::col(("task_executions", "id")).eq(Expr::value(run_id)))
+							.and_where(
+								Expr::col(("task_executions", "thread_id"))
+									.eq(Expr::value(unit.bank.thread)),
+							)
+							.and_where(
+								Expr::col(("task_executions", "tenant"))
+									.eq(unit.bank.tenant.as_str()),
+							)
+							.to_string(PostgresQueryBuilder),
+					)
+					.fetch_optional(&mut **lease.tx())
+					.await?;
+					let Some(owner) = owner else { return Ok(false) };
+					let source_duty: Option<Uuid> = owner.try_get("duty_id")?;
+					let allowed = self.audience.permits(
+						scoped,
+						owner.try_get::<String>("agent_id")? == self.agent,
+						source_duty,
+					);
+					if !allowed {
+						return Ok(false);
+					}
+				}
+				Evidence::Unit { bank, id, revision } => {
+					if bank != unit.bank {
+						return Ok(false);
+					}
+					if !seen.insert((id, revision, scoped)) {
+						continue;
+					}
+					let Some(source) = super::units::load(lease, id, false).await? else {
+						return Ok(false);
+					};
+					if source.bank != bank || source.revision != revision || !source.visible() {
+						return Ok(false);
+					}
+					let child_scoped = request_scoped(lease, id).await?;
+					if !child_scoped && !self.audience.admits_legacy() {
+						return Ok(false);
+					}
+					// A new observation of a legacy source must satisfy both audiences.
+					for item in source.content.evidence {
+						pending.push_back((item.clone(), child_scoped));
+						if scoped != child_scoped {
+							pending.push_back((item, scoped));
+						}
+					}
+				}
+				_ if self.audience.same_thread => {}
+				_ => return Ok(false),
+			}
+		}
+		Ok(has_run || self.audience.same_thread)
+	}
+}
+pub(crate) async fn require_unit(
 	lease: &mut super::access::Lease<'_>,
 	unit: &aidash_domain::memory::Unit,
-	agent: &str,
+	run: &aidash_domain::RunMetadata,
 	bound: usize,
-) -> Result<bool> {
-	use aidash_domain::memory::Evidence;
-	use std::collections::{BTreeSet, VecDeque};
-	let mut pending: VecDeque<_> = unit.content.evidence.iter().cloned().collect();
-	let mut seen = BTreeSet::new();
-	let mut visits = 0usize;
-	let mut has_run = false;
-	while let Some(source) = pending.pop_front() {
-		visits += 1;
-		if visits > bound {
-			return Err(Error::Invalid(
-				"memory sharing provenance exceeds its bound".into(),
-			));
-		}
-		match source {
-			Evidence::JournalRange { run_id, .. } => {
-				has_run = true;
-				let owner: Option<String> = native::query_scalar(
-					&Query::select()
-						.column(Alias::new("agent_id"))
-						.from(Alias::new("task_executions"))
-						.and_where(Expr::col("id").eq(Expr::value(run_id)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **lease.tx())
-				.await?;
-				if !SharingScope::TenantAgent.permits(true, false, owner.as_deref() == Some(agent))
-				{
-					return Ok(false);
-				}
-			}
-			Evidence::Unit { bank, id, revision } => {
-				if bank != unit.bank {
-					return Ok(false);
-				}
-				if !seen.insert((id, revision)) {
-					continue;
-				}
-				let Some(source) = super::units::load(lease, id, false).await? else {
-					return Ok(false);
-				};
-				if source.bank != bank || source.revision != revision || !source.visible() {
-					return Ok(false);
-				}
-				pending.extend(source.content.evidence);
-			}
-			_ => return Ok(false),
-		}
+) -> Result<()> {
+	let reader = Reader::for_bank(lease, &unit.bank, run).await?;
+	if !reader.permits(lease, unit, bound).await? {
+		return Err(Error::Forbidden);
 	}
-	Ok(has_run)
+	Ok(())
+}
+
+async fn request_scoped(lease: &mut super::access::Lease<'_>, id: Uuid) -> Result<bool> {
+	Ok(native::query_scalar(
+		&Query::select()
+			.column(Alias::new("request_scoped"))
+			.from(Alias::new("memory_units"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **lease.tx())
+	.await?)
 }
 
 #[cfg(test)]
@@ -296,7 +413,7 @@ mod tests {
 			.unwrap();
 		assert_eq!(
 			get(&mut **lease.tx(), "acme").await.unwrap().0,
-			SharingScope::Thread
+			SharingScope::TenantAgent
 		);
 		assert_eq!(
 			set(&mut **lease.tx(), "acme", SharingScope::TenantAgent, 0)
@@ -304,9 +421,29 @@ mod tests {
 				.unwrap(),
 			1
 		);
-		assert!(agent_unit(&mut lease, &unit, "a", 16).await.unwrap());
+		let audience = RecallAudience {
+			scope: SharingScope::TenantAgent,
+			same_thread: false,
+			legacy_agent_sharing: true,
+			duty: None,
+		};
+		let reader = Reader {
+			agent: "a",
+			audience,
+		};
+		let other = Reader {
+			agent: "other-agent",
+			audience,
+		};
 		assert!(
-			!agent_unit(&mut lease, &unit, "other-agent", 16)
+			reader
+				.provenance(&mut lease, &unit, 16, false)
+				.await
+				.unwrap()
+		);
+		assert!(
+			!other
+				.provenance(&mut lease, &unit, 16, false)
 				.await
 				.unwrap()
 		);
@@ -315,7 +452,12 @@ mod tests {
 			from_seq: 1,
 			through_seq: 1,
 		});
-		assert!(!agent_unit(&mut lease, &unit, "a", 16).await.unwrap());
+		assert!(
+			!reader
+				.provenance(&mut lease, &unit, 16, false)
+				.await
+				.unwrap()
+		);
 		lease.finish(Ok(())).await.unwrap();
 	}
 }

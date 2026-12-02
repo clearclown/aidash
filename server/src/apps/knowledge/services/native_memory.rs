@@ -859,6 +859,11 @@ async fn run_shared_recall(
 	let mut candidates = Vec::new();
 	for bank in banks {
 		let foreign = bank.thread != run.thread_id;
+		if foreign
+			&& !super::super::repositories::sharing::may_read(lease, run.thread_id, &bank).await?
+		{
+			continue;
+		}
 		let mut delivered = Vec::new();
 		let mut scores = HashMap::new();
 		let operation = Operation {
@@ -1014,17 +1019,13 @@ async fn hydrate_unit(
 	if unit.bank != *bank || unit.revision != *revision || !unit.visible() {
 		return Err(Error::Conflict("initial memory changed".into()));
 	}
-	if foreign
-		&& !super::super::repositories::sharing::agent_unit(
-			lease,
-			&unit,
-			&run.agent_id,
-			policy.bounds.max_graph_visits,
-		)
-		.await?
-	{
-		return Err(Error::Forbidden);
-	}
+	super::super::repositories::sharing::require_unit(
+		lease,
+		&unit,
+		&run.metadata(),
+		policy.bounds.max_graph_visits,
+	)
+	.await?;
 	units::unexpired(lease, &unit).await?;
 	super::super::repositories::deletion_marks::require_read(lease, &unit).await?;
 	units::current_for_run(
@@ -1129,6 +1130,7 @@ async fn scope_inner(
 				Expr::col(("authorization_threads", "thread_id")).equals(("threads", "id")),
 			)
 			.and_where(Expr::col(("threads", "id")).eq(Expr::value(bank.thread)))
+			.and_where(Expr::col(("threads", "deleted_at")).is_null())
 			.and_where(
 				Expr::col(("authorization_threads", "tenant")).eq(Expr::value(bank.tenant.clone())),
 			)
