@@ -51,6 +51,10 @@
               "enum": ["auto", "imageVolume", "nodeCache"],
               "default": "auto"
             },
+            "allowSharedTaskPods": {
+              "type": "boolean",
+              "default": false
+            },
             "warmPoolSize": {
               "type": "integer",
               "minimum": 0,

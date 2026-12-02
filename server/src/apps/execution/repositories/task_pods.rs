@@ -23,6 +23,44 @@ fn generation(n: i64) -> Result<NonZeroU64> {
 		.ok_or_else(|| Error::Invalid("invalid execution generation".into()))
 }
 
+/// Keep the source incarnation current until the caller commits its write.
+pub(crate) async fn lock_generation(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	fence: ExecutionFence,
+) -> Result<()> {
+	let pod = TaskPod::objects()
+		.filter(TaskPod::field_tenant().eq(tenant.to_owned()))
+		.filter(TaskPod::field_id().eq(fence.pod_id))
+		.filter(TaskPod::field_task_id().eq(Some(fence.task_id)))
+		.filter(
+			TaskPod::field_generation().eq(i64::try_from(fence.pod_generation.get())
+				.map_err(|_| Error::Conflict("stale Pod generation".into()))?),
+		)
+		.select_for_update()
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.ok_or_else(|| Error::Conflict("stale Task Pod generation".into()))?;
+	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
+		.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
+		.filter(TaskLayer::field_task_id().eq(fence.task_id))
+		.filter(
+			TaskLayer::field_task_generation().eq(i64::try_from(fence.task_generation.get())
+				.map_err(|_| Error::Conflict("stale Task generation".into()))?),
+		)
+		.select_for_update()
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?;
+	if layer.is_empty() {
+		return Err(Error::Conflict("stale Task generation".into()));
+	}
+	Ok(())
+}
+
 async fn base(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
@@ -57,6 +95,16 @@ fn to_binding(
 		scratch_space_id: pod.scratch_space_id,
 		layer_id: layer.id,
 		base_manifest: version.digest,
+		inherited: layer
+			.inherited_snapshot
+			.as_ref()
+			.map(|p| serde_json::from_value(p.0.clone()))
+			.transpose()?,
+		patch: layer
+			.boot_patch
+			.as_ref()
+			.map(|p| serde_json::from_value(p.0.clone()))
+			.transpose()?,
 		manifest_bytes: version.manifest_bytes as u64,
 	})
 }
@@ -92,6 +140,28 @@ async fn lock_space(tx: &mut dyn TransactionExecutor, tenant: &str, space: Uuid)
 	.execute(&mut *tx)
 	.await?;
 	Ok(())
+}
+
+async fn lock_thread_space(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+) -> Result<(String, Uuid)> {
+	use reinhardt::query::{
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let location = crate::database::native::query(
+		&Query::select()
+			.columns(["tenant", "scratch_space_id"])
+			.from("threads")
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut **tx)
+	.await?;
+	let tenant: String = location.try_get("tenant")?;
+	let space: Uuid = location.try_get("scratch_space_id")?;
+	lock_space(&mut **tx, &tenant, space).await?;
+	Ok((tenant, space))
 }
 
 /// Returns None when capacity is occupied. A later worker turn can try again.
@@ -174,17 +244,19 @@ pub(crate) async fn place(
 			.ok_or_else(|| Error::Conflict("Task Layer missing".into()))?
 	} else {
 		let version = base(store, tx, tenant, space).await?;
-		let l = TaskLayer::build()
-			.id(pooled.map_or_else(Uuid::new_v4, |p| p.id))
-			.tenant(tenant.to_owned())
-			.scratch_space_id(space)
-			.task_id(task)
-			.task_generation(1)
-			.base_version_id(version.id)
-			.storage_bytes(size.storage_bytes as i64)
-			.last_active_at(now)
-			.stint_delta(None)
-			.finish();
+		let (space_ancestor_id, version, inherited) =
+			fold::child_base(store, tx, tenant, space, task, version).await?;
+		let mut l = new_layer(
+			pooled.map_or_else(Uuid::new_v4, |p| p.id),
+			tenant,
+			space,
+			task,
+			space_ancestor_id,
+			&version,
+			inherited.as_ref(),
+			size.storage_bytes as i64,
+		);
+		stint::first(store, tx, &mut l, &version).await?;
 		TaskLayer::objects()
 			.insert_with_executor(&mut **tx, &l)
 			.await
@@ -534,6 +606,11 @@ pub(crate) async fn existing(
 }
 
 mod bases;
+pub(crate) mod cleanup;
+pub(crate) mod fold;
+pub(crate) mod inspection;
+mod snapshot;
+pub(crate) mod stint;
 
 pub(crate) mod checkpoints;
 
@@ -628,11 +705,41 @@ pub(crate) async fn wipe_thread(
 	space: Uuid,
 	thread: Uuid,
 	ticket: &str,
+	deleted: bool,
 	budget: &ExecutionPodSettings,
 ) -> Result<()> {
 	use aidash_application::{
 		ports::capabilities::execution_pod::ExecutionPodRuntime, tenancy::TenancyScope,
 	};
+	if deleted {
+		use reinhardt::query::{
+			Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		};
+		let mut tx = store
+			.control_pool
+			.begin(&TenancyScope::tenant(tenant)?)
+			.await?;
+		lock_space(&mut *tx, tenant, space).await?;
+		let tasks = Query::select()
+			.column("id")
+			.from("tasks")
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.to_owned();
+		let owned = crate::database::native::query_scalar::<Uuid>(
+			&Query::select()
+				.column("task_id")
+				.from("execution_task_layers")
+				.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
+				.and_where(Expr::col("task_id").in_subquery(tasks))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut *tx)
+		.await?;
+		for task in owned {
+			inspection::purge(store, &mut *tx, tenant, space, task, false).await?;
+		}
+		tx.commit().await?;
+	}
 	bases::remove_thread(store, tenant, space, thread).await?;
 	let reader = crate::bootstrap::operation_runner(store)?;
 	let external =
@@ -804,4 +911,46 @@ async fn current_deadline(store: &Store, fence: ExecutionFence, cleanup: bool) -
 		return Err(Error::Conflict("expired Task Pod lease".into()));
 	}
 	Ok(deadline.timestamp())
+}
+
+fn new_layer(
+	id: Uuid,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	space_ancestor_id: Uuid,
+	version: &SpaceBaseVersion,
+	inherited: Option<&SpaceBaseVersion>,
+	storage_bytes: i64,
+) -> TaskLayer {
+	TaskLayer::build()
+		.id(id)
+		.tenant(tenant.to_owned())
+		.scratch_space_id(space)
+		.task_id(task)
+		.task_generation(1)
+		.base_version_id(version.id)
+		.inherited_version_id(inherited.map(|v| v.id))
+		.inherited_snapshot(inherited.map(|v| {
+			reinhardt::db::orm::Json(
+				serde_json::json!({"id":v.id,"digest":v.digest,"manifest_bytes":v.manifest_bytes}),
+			)
+		}))
+		.space_ancestor_id(Some(space_ancestor_id))
+		.result_version_id(None)
+		.result_parked(None)
+		.completion_sequence(None)
+		.retained_version_id(None)
+		.retained_bytes(None)
+		.last_stint_id(None)
+		.stint_notices(None)
+		.cleanup_receipt(None)
+		.pruned_generation(None)
+		.prune_retry_at(None)
+		.patch_version_id(None)
+		.boot_patch(None)
+		.storage_bytes(storage_bytes)
+		.last_active_at(Utc::now())
+		.stint_delta(None)
+		.finish()
 }

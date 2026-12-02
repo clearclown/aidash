@@ -135,14 +135,47 @@ impl Step {
 			.from_subquery(execution)
 			.on_conflict(OnConflict::new().do_nothing().to_owned())
 			.to_string(PostgresQueryBuilder);
-		self.federation
+		let stint = self
+			.federation
 			.store
 			.pool
 			.atomic(&claimed(), async |tx| {
-				crate::database::native::query(&insert).execute(tx).await?;
-				Ok(())
+				crate::database::native::query(&insert)
+					.execute(&mut *tx)
+					.await?;
+				Ok(crate::database::native::query_scalar::<Uuid>(
+					&Query::select()
+						.column("id")
+						.from("stints")
+						.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)))
+						.and_where(Expr::col("ended_at").is_null())
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut *tx)
+				.await?)
 			})
 			.await?;
+		if let (Some(stint), Some(tenant), Some(guard)) =
+			(stint, self.tenant.as_deref(), self.guard.as_ref())
+			&& self.run.recovery.task_layer_stint != Some(stint)
+		{
+			guard
+				.mount_task_layer(&self.federation.store, tenant, true)
+				.await?;
+			for instruction in
+				super::task_pods::stint::start(&self.federation.store, &self.run, tenant, stint)
+					.await?
+			{
+				use aidash_domain::context::ContextEvent;
+				self.run
+					.context
+					.push(ContextEvent::TaskLayerNotice { stint, instruction });
+			}
+			guard
+				.mount_task_layer(&self.federation.store, tenant, false)
+				.await?;
+			self.run.recovery.task_layer_stint = Some(stint);
+		}
 		Ok(())
 	}
 }

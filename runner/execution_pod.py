@@ -290,6 +290,10 @@ def change_interval(root, state_dir, operation_id=None, run_id=None, *, finished
             if any(diff.values()):
                 active = list(state['active'].values())
                 record = {'changes': diff, 'recorded_at': time.time()}
+                placement = directory / 'operations' / '.task-placement'
+                if placement.exists():
+                    binding = json.loads(placement.read_bytes())
+                    record.update(task_id=binding['task_id'], task_generation=binding['task_generation'])
                 if len(active) == 1:
                     record['run_id'] = active[0]
                 else:
@@ -377,6 +381,8 @@ def execution_manifests(settings, config):
     from urllib.parse import urlsplit
     from control import scratch_resource_name
 
+    if settings.get('shared_pod', False) is not False:
+        raise ValueError('Shared Task Pod isolation has not been verified')
     name = scratch_resource_name(settings['scratch_space_id'])
     for image in (settings['image'], config['helper_image']):
         if not isinstance(image, str) or not re.search(r'@sha256:[0-9a-f]{64}$', image):
@@ -1080,6 +1086,11 @@ print(json.dumps(r))'''
                 self.stop(settings['scratch_space_id'], reason='pod_lost')
                 raise ExecutionPodError('stale_generation', 'Pod ended; waiting for a new server generation')
         if existing_pod is None:
+            if existing_claim is not None and 'placement' in settings:
+                pruners = self.backend.kube_json(['get', 'pods', '-l',
+                    'aidash.run/layer-pruner=' + settings['placement']['layer_id'], '-o', 'json'])
+                if any(p.get('status', {}).get('phase') not in ('Succeeded', 'Failed') for p in pruners['items']):
+                    raise ExecutionPodError('pod_unavailable', 'Task Layer cleanup is finishing')
             self._terminate_recorded_pod(settings['scratch_space_id'])
             pod['metadata']['annotations']['aidash.run/epoch'] = str(settings['placement']['pod_generation'])
             self.backend.kube(['create', '-f', '-'], json.dumps(pod).encode())

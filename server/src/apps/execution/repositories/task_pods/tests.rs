@@ -90,6 +90,27 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	assert_eq!(resumed.layer_id, a.layer_id);
 	assert_eq!(resumed.fence.task_generation.get(), 2);
 	assert_eq!(resumed.fence.pod_generation.get(), 2);
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	assert!(matches!(
+		lock_generation(&mut *tx, "acme", a.fence).await,
+		Err(Error::Conflict(_))
+	));
+	let wrong_pod = ExecutionFence {
+		pod_generation: a.fence.pod_generation,
+		..resumed.fence
+	};
+	assert!(matches!(
+		lock_generation(&mut *tx, "acme", wrong_pod).await,
+		Err(Error::Conflict(_))
+	));
+	assert!(matches!(
+		lock_generation(&mut *tx, "another", resumed.fence).await,
+		Err(Error::Conflict(_))
+	));
+	lock_generation(&mut *tx, "acme", resumed.fence)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
 	let expected: Digest = a.base_manifest.parse().unwrap();
 	let other = Digest::from_bytes([1; 32]);
 	assert!(
@@ -125,6 +146,54 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		.publish("acme", space, Some(expected), &next)
 		.await
 		.unwrap();
+	// A detached child result pins content without advancing the Space Base.
+	let private = SpaceBaseManifest::new([("child/file".to_owned(), hash)].into()).unwrap();
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let detached = bases::version(&store, &mut tx, "acme", space, &private, false)
+		.await
+		.unwrap();
+	assert!(!detached.is_current);
+	let mut layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(resumed.layer_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	layer.result_version_id = Some(detached.id);
+	TaskLayer::objects()
+		.save_with_executor(&mut *tx, &layer)
+		.await
+		.unwrap();
+	bases::collect_versions(&mut *tx, space).await.unwrap();
+	assert_eq!(
+		base(&store, &mut tx, "acme", space).await.unwrap().digest,
+		next_digest.to_string()
+	);
+	assert_eq!(
+		TaskLayer::objects()
+			.filter(TaskLayer::field_id().eq(layer.id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()[0]
+			.result_version_id,
+		Some(detached.id)
+	);
+	layer.result_version_id = None;
+	TaskLayer::objects()
+		.save_with_executor(&mut *tx, &layer)
+		.await
+		.unwrap();
+	bases::collect_versions(&mut *tx, space).await.unwrap();
+	assert!(
+		SpaceBaseVersion::objects()
+			.filter(SpaceBaseVersion::field_id().eq(detached.id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	tx.commit().await.unwrap();
 	let second_task = Uuid::new_v4();
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let bigger = ExecutionPodSettings {
@@ -200,3 +269,5 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	assert!(existing(&mut *tx, space, first_task).await.is_err());
 	tx.commit().await.unwrap();
 }
+
+mod final_completion;

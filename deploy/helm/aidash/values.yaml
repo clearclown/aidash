@@ -198,6 +198,8 @@ execution:
     storageProfile: auto
     imageSource: auto
     warmPoolSize: 2
+    # Shared Task Pods also require verified isolation on the execution runtime.
+    allowSharedTaskPods: false
     # Provision the release cache root on a dedicated filesystem or a project quota
     # of this size to enforce a hard limit while Tasks write to their package caches.
     nodeCacheBytes: 214748364800

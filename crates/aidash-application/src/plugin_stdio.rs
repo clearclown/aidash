@@ -707,7 +707,7 @@ async fn prepare_start(
 	// Without a saved version the live area stays as it is: a Run's area starts empty, and one
 	// that paused keeps what its servers wrote.
 	let data = if restore {
-		state.host.load_data(&server.plugin).await?
+		state.host.load_data(&pod, &server.plugin).await?
 	} else {
 		None
 	};
@@ -1040,7 +1040,7 @@ async fn save_data(
 			bytes,
 		});
 	}
-	host.save_data(plugin, files)
+	host.save_data(pod, plugin, files)
 		.await
 		.map_err(|error| format!("plugin_data_save_failed: {error}"))
 }
@@ -1080,3 +1080,55 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// Read a stable, packed plugin version from the Task Layer.
+pub async fn read_layer_data(pod: &StdioPod, path: &str) -> Result<Option<Vec<PluginFile>>> {
+	let manifest = pod
+		.runtime
+		.file_manifest(&FileManifestRequest {
+			scratch_space_id: pod.settings.scratch_space_id.clone(),
+			root: path.to_owned(),
+			ignore_files: Vec::new(),
+			exclude: Vec::new(),
+			include: vec!["**".into()],
+			max_files: Some(2),
+			after: None,
+			missing_ok: true,
+		})
+		.await
+		.map_err(|e| Error::External(e.to_string()))?;
+	if manifest.files.is_empty() && manifest.skipped_symlinks.is_empty() && !manifest.truncated {
+		return Ok(None);
+	}
+	let [file] = manifest.files.as_slice() else {
+		return Err(Error::Conflict("invalid saved plugin snapshot".into()));
+	};
+	if file.path != path || file.size > stdio_session::MAX_PACKED_DATA_BYTES || manifest.truncated {
+		return Err(Error::Conflict("invalid saved plugin snapshot".into()));
+	}
+	let bytes = read(pod, path, file.size).await.map_err(Error::Conflict)?;
+	if hex(&Sha256::digest(&bytes)) != file.sha256.trim_start_matches("sha256:") {
+		return Err(Error::Conflict("plugin data changed during read".into()));
+	}
+	stdio_session::unpack_data(&bytes)
+		.map(Some)
+		.ok_or_else(|| Error::Conflict("invalid saved plugin snapshot".into()))
+}
+
+pub async fn save_layer_data(
+	pod: &StdioPod,
+	run: Uuid,
+	path: &str,
+	files: &[PluginFile],
+) -> Result<()> {
+	stdio_session::check_data(
+		files
+			.iter()
+			.map(|f| (f.path.as_str(), f.bytes.len() as u64)),
+		false,
+	)
+	.map_err(|e| Error::Invalid(e.into()))?;
+	write(pod, run, path, &stdio_session::pack_data(files), 0o600)
+		.await
+		.map_err(|e| Error::External(e.0))
+}

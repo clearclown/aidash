@@ -31,6 +31,10 @@ use uuid::Uuid;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Plan {
+	/// Captured from the runtime that supplied the source manifest.
+	/// Jobs accepted before Task fencing cannot safely resume publication.
+	#[serde(default)]
+	fence: Option<aidash_domain::scratch::execution_pod::ExecutionFence>,
 	/// Freeze the managed observations when accepting the call. Later reads by
 	/// the same Run belong to its next publication, including during a retry.
 	#[serde(default)]
@@ -168,7 +172,13 @@ pub(super) async fn publish(
 				.await;
 		}
 	}
+	let fence = context
+		.runtime
+		.execution_fence()
+		.filter(|fence| fence.task_id == run.task_id)
+		.ok_or_else(|| Error::Conflict("Drive source has no Task generation".into()))?;
 	let plan = Plan {
+		fence: Some(fence),
 		control_revision: run.control_revision,
 		dependencies: dependencies::observations(access.tx.as_mut(), &tenant, run.id).await?,
 		csv_keys: input.csv_keys,
@@ -612,6 +622,16 @@ fn process(
 		}
 		let context = pod(store, &mut access, &run.metadata()).await?;
 		access.finish(Ok(())).await?;
+		let fence = job
+			.plan
+			.fence
+			.filter(|fence| fence.task_id == job.task_id)
+			.ok_or_else(|| Error::Conflict("Drive job has no Task generation".into()))?;
+		if context.runtime.execution_fence() != Some(fence) {
+			return Err(Error::Conflict(
+				"Drive source Task generation changed".into(),
+			));
+		}
 		let mut digests = BTreeSet::new();
 		let files: Vec<_> = job
 			.plan
@@ -626,6 +646,12 @@ fn process(
 		let mut access = recheck(store, &run).await?;
 		let current_node = publishing_node(&mut access, &run.metadata()).await?;
 		prepared.recheck_goal(&mut access, &run).await?;
+		crate::apps::execution::repositories::task_pods::lock_generation(
+			access.tx.as_mut(),
+			&job.tenant,
+			fence,
+		)
+		.await?;
 		if !job.plan.dependencies.is_empty() {
 			check_run_fence(access.tx.as_mut(), &job).await?;
 		}

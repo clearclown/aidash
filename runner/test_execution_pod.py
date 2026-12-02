@@ -391,6 +391,8 @@ class PodManifestTest(unittest.TestCase):
                     'docker_enabled': False}
         config = {'runtime_class': 'aidash-gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64,
                   'namespace': 'aidash-sandbox', 'storage_class': 'fast'}
+        with self.assertRaisesRegex(ValueError, 'Shared Task Pod isolation'):
+            execution_manifests(dict(settings, shared_pod=True), config)
         pvc, pod = execution_manifests(settings, config)
         self.assertEqual(pvc['spec']['resources']['requests']['storage'], str(100 << 30))
         self.assertEqual(pvc['spec']['storageClassName'], 'fast')
@@ -4319,12 +4321,17 @@ class ReviewRegressionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root, state = Path(d) / 'root', Path(d) / 'state'
             root.mkdir()
+            (state / 'operations').mkdir(parents=True)
+            (state / 'operations' / '.task-placement').write_text(
+                '{"task_id":"task-one","task_generation":2}')
             change_interval(root, state, 'one', 'run-one')
             (root / 'first').write_text('a')
             change_interval(root, state, 'two', 'run-two')
             (root / 'second').write_text('b')
             change_interval(root, state, 'two', 'run-two', finished=True)
             records = read_change_log(state / 'changes.jsonl')
+            self.assertTrue(records)
+            self.assertTrue(all(row['task_id'] == 'task-one' and row['task_generation'] == 2 for row in records))
             self.assertEqual(records[0]['run_id'], 'run-one')
             self.assertEqual(records[1]['attribution'], 'ambiguous')
             self.assertEqual(records[1]['run_ids'], ['run-one', 'run-two'])

@@ -116,6 +116,28 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		"application/json",
 	)?;
 	contracts.path(document, views::scratch::read, &["Uuid"])?;
+	use crate::apps::execution::repositories::task_pods::inspection::{LayerUsage, SystemChange};
+	contracts.path(document, views::scratch::layers, &["Uuid"])?;
+	contracts.response::<_, Vec<LayerUsage>>(
+		document,
+		views::scratch::layers,
+		200,
+		"application/json",
+	)?;
+	contracts.path(document, views::scratch::system_changes, &["Uuid", "Uuid"])?;
+	contracts.response::<_, Vec<SystemChange>>(
+		document,
+		views::scratch::system_changes,
+		200,
+		"application/json",
+	)?;
+	contracts.path(document, views::scratch::clear_layer, &["Uuid", "Uuid"])?;
+	contracts.response::<_, SentResponse>(
+		document,
+		views::scratch::clear_layer,
+		200,
+		"application/json",
+	)?;
 	contracts
 		.request::<_, super::scratch::ScratchSettingsUpdate>(document, views::scratch::settings)?;
 	contracts.request::<_, ScratchMember>(document, views::scratch::add_member)?;

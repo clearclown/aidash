@@ -273,8 +273,11 @@ def bootstrap():
         while not Path(TASK_BINDING).is_file():
             time.sleep(.1)
         layer = runpy.run_path('/.aidash-helpers/task_layer.py')
+        binding = json.loads(Path(TASK_BINDING).read_bytes())
         layer['mount_task_layer'](Path('/scratch-system'), Path('/space-base'), Path('/task-image'),
-                                  json.loads(Path(TASK_BINDING).read_bytes())['base_manifest'], os.environ['AIDASH_IMAGE_ID'])
+                                  binding['base_manifest'], os.environ['AIDASH_IMAGE_ID'],
+                                  binding.get('patch'),
+                                  binding.get('inherited'))
     mount_rootfs(os.environ.get('AIDASH_DOCKER_ENABLED') == 'true')
     Path(BOOTSTRAP_TRACKER_PATH).unlink(missing_ok=True)
     fd = os.open(BOOTSTRAP_READY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)

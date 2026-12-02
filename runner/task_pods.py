@@ -11,7 +11,7 @@ from uuid import UUID
 
 
 def placement(value, task):
-    if not isinstance(value, dict) or set(value) != {
+    if not isinstance(value, dict) or (set(value) - {'patch', 'inherited'}) != {
         'pod_id',
         'pod_generation',
         'task_id',
@@ -24,6 +24,15 @@ def placement(value, task):
         raise ValueError('complete Task Pod placement required')
     if type(value['manifest_bytes']) is not int or value['manifest_bytes'] < 2:
         raise ValueError('invalid manifest size')
+    for extra in ('patch', 'inherited'):
+        if extra not in value:
+            continue
+        patch = value[extra]
+        if (not isinstance(patch, dict) or set(patch) != {'id', 'digest', 'manifest_bytes'}
+                or str(UUID(patch['id'])) != patch['id']
+                or not re.fullmatch('[0-9a-f]{64}', patch['digest'])
+                or type(patch['manifest_bytes']) is not int or patch['manifest_bytes'] < 2):
+            raise ValueError('invalid layer patch')
     for key in ('pod_id', 'task_id', 'scratch_space_id', 'layer_id'):
         if str(UUID(value[key])) != value[key]:
             raise ValueError(f'invalid {key}')
@@ -252,11 +261,21 @@ class TaskPods:
                 )
                 if not same_layer or not (next_generation or pool_claim):
                     raise ExecutionPodError('stale_generation', 'Task Pod placement has changed')
-            if path in ('/v2/base/has', '/v2/base/chunk'):
+            if path in ('/v2/base/has', '/v2/base/chunk', '/v2/layer/prune-chunk'):
                 from base_transfer import receive
 
                 self.confirm(key, body['lease_expires_at'])
                 return receive(self.staging(binding), path, body)
+            if path in ('/v2/files/usage', '/v2/layer/prune'):
+                from control import scratch_resource_name
+                controller = self.controller(binding)
+                allocation = allocation_key(binding)
+                if not controller._get('pod', scratch_resource_name(allocation)):
+                    self.confirm(key, body['lease_expires_at'])
+                    route = '/v2/layer/usage' if path == '/v2/files/usage' else path
+                    return dispatch(controller, route, dict(body, scratch_space_id=allocation))
+                if path == '/v2/layer/prune':
+                    raise ValueError('Task Pod must stop before pruning')
             receipt = None
             if (
                 path in ('/v2/files/clear-status', '/v2/files/clear-thread')
@@ -266,7 +285,7 @@ class TaskPods:
                 if not isinstance(ticket, str) or not ticket.isascii() or not ticket.isdigit():
                     raise ValueError('invalid Thread wipe ticket')
                 receipt = marker.parent / 'thread-clears' / str(UUID(body['thread_id']))
-            if path in ('/v2/layer/read', '/v2/layer/release', '/v2/files/clear-status'):
+            if path in ('/v2/layer/read', '/v2/layer/manifest', '/v2/layer/release', '/v2/files/clear-status'):
                 # These durable receipts and archives can be read with the Task stopped.
                 self.confirm(key, body['lease_expires_at'])
                 if path == '/v2/files/clear-status':
@@ -698,6 +717,9 @@ def prepare_node_cache(backend, config, pod_name, settings):
         'source': config['resolved_image_source'],
         'image': settings['image'],
     }
+    for extra in ('patch', 'inherited'):
+        if binding.get(extra):
+            request[extra + '_version'] = binding[extra]['digest']
     # Mark this Pod's references before allowing a new entry to evict anything.
     cache_action(backend, args, 'pin', request)
     IMAGE_SOURCES[config['resolved_image_source']].prepare(backend, args, request)
@@ -706,6 +728,9 @@ def prepare_node_cache(backend, config, pod_name, settings):
         != '44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a'
     ):
         backend.runner.task_pods.materialize(backend, args, request)
+    for extra in ('patch', 'inherited'):
+        if binding.get(extra):
+            backend.runner.task_pods.materialize(backend, args, dict(request, version=binding[extra]['digest']))
     if binding['task_id'] is None:
         from runner_journal import save
 
