@@ -65341,5 +65341,129 @@
     },
     "source": "server/src/apps/workspaces/views/management.rs",
     "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "tenant-conductor-model",
+    "path": "/api/tenants/{tenant}/conductor-model",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "ConductorModel": {
+            "additionalProperties": false,
+            "properties": {
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": ["task_model"],
+            "type": "object"
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ConductorModel"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/execution_settings.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "PUT",
+    "name": "tenant-conductor-model-update",
+    "path": "/api/tenants/{tenant}/conductor-model",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "ConductorModel": {
+            "additionalProperties": false,
+            "properties": {
+              "task_model": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskModel"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": ["task_model"],
+            "type": "object"
+          },
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "TaskModel": {
+            "additionalProperties": false,
+            "description": "The exact model and optional reasoning effort selected for a Task.",
+            "properties": {
+              "model": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "reasoning_effort": {
+                "enum": ["low", "medium", "high", "xhigh", "max", null],
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["model", "reasoning_effort"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ConductorModel"
+        }
+      }
+    },
+    "source": "server/src/apps/identity/views/execution_settings.rs",
+    "uuid_parameters": []
   }
 ]
