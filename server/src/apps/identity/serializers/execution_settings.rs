@@ -45,3 +45,9 @@ impl From<crate::apps::identity::repositories::execution_settings::Stored>
 pub struct GoalJudgeModel {
 	pub model: Option<aidash_domain::registry::EntityRef>,
 }
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConductorModel {
+	pub task_model: Option<aidash_domain::TaskModel>,
+}

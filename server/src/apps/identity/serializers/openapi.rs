@@ -205,6 +205,24 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 			200,
 			"application/json",
 		)?;
+		contracts.path(document, view::conductor_get, &["String"])?;
+		contracts.path(document, view::conductor_update, &["String"])?;
+		contracts.request::<_, super::execution_settings::ConductorModel>(
+			document,
+			view::conductor_update,
+		)?;
+		contracts.response::<_, super::execution_settings::ConductorModel>(
+			document,
+			view::conductor_get,
+			200,
+			"application/json",
+		)?;
+		contracts.response::<_, super::execution_settings::ConductorModel>(
+			document,
+			view::conductor_update,
+			200,
+			"application/json",
+		)?;
 		contracts.response::<_, TenantExecutionSettings>(
 			document,
 			view::get,

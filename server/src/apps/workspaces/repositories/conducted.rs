@@ -131,6 +131,7 @@ impl aidash_application::threads::mutations::ConductedAdmission for NativeMutati
 		crate::database::native::query(&sql)
 			.execute(&mut **self.access.tx)
 			.await?;
+		self.access.tx.forget_thread_owner(thread.id);
 		Ok(())
 	}
 }

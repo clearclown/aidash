@@ -693,7 +693,19 @@ impl ExecutionHome for NativeHome {
 	}
 
 	async fn task(&self) -> Result<Task> {
-		Home::task(&self.0).await.map_err(Into::into)
+		let mut task = Home::task(&self.0).await?;
+		if self.0.run.agent_id == aidash_domain::tool::conductor::ID {
+			let authority = self
+				.0
+				.authority
+				.as_ref()
+				.ok_or(aidash_application::Error::Forbidden)?;
+			let refs = authority.conductor_references(task.thread_id).await?;
+			if !refs.is_empty() {
+				task.requirements["referenced_threads"] = serde_json::to_value(refs)?;
+			}
+		}
+		Ok(task)
 	}
 	async fn claim(&self, task: &Task, agent: &Entry) -> Result<Task> {
 		Home::claim(&self.0, task, agent).await.map_err(Into::into)

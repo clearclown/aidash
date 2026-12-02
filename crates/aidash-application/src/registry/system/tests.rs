@@ -281,22 +281,26 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 
 	let declared = declarations(&validation, NODE).unwrap();
 
-	assert_eq!(declared.len(), builtins.len() + 7);
+	assert_eq!(declared.len(), builtins.len() + 9);
 	assert_eq!(declared[..builtins.len()], builtins);
 	assert_eq!(
 		&declared[builtins.len()..builtins.len() + 2],
 		&configurator::definitions(NODE).unwrap()
 	);
 	assert_eq!(
-		declared[builtins.len() + 2],
+		&declared[builtins.len() + 2..builtins.len() + 4],
+		&conductor::definitions(NODE).unwrap()
+	);
+	assert_eq!(
+		declared[builtins.len() + 4],
 		tenant_default_embedding().unwrap()
 	);
 	assert_eq!(
-		declared[builtins.len() + 3],
+		declared[builtins.len() + 5],
 		aidash_domain::registry::bindings::source_defaults::workspace_observation().unwrap()
 	);
 	assert_eq!(
-		&declared[builtins.len() + 4..],
+		&declared[builtins.len() + 6..],
 		aidash_domain::registry::bindings::memory_defaults::definitions().unwrap()
 	);
 	assert!(

@@ -45,6 +45,43 @@ impl CollaborationManagement {
 	) -> Result<aidash_domain::threads::ThreadOpened> {
 		crate::http::validate(&input)?;
 		let f = self.runtime.clone();
+		if input.target.is_none()
+			&& input.target_kind.is_none()
+			&& let Some(request) = &input.request
+		{
+			let Actor::Subject(identity) = actor else {
+				return Err(Error::Forbidden);
+			};
+			if input.goal.is_some() || input.scratch_space_id.is_some() {
+				return Err(Error::Invalid(
+					"Start a conducted Thread with the request, Node and optional Task Model."
+						.into(),
+				));
+			}
+			let title = if input.title.is_empty() {
+				request
+					.lines()
+					.next()
+					.unwrap_or(request)
+					.chars()
+					.take(100)
+					.collect()
+			} else {
+				input.title
+			};
+			return interaction::conducted(
+				&f,
+				&identity,
+				&title,
+				request,
+				input.node.as_ref(),
+				input.task_model,
+			)
+			.await;
+		}
+		if input.title.is_empty() {
+			return Err(Error::Invalid("Thread title is required".into()));
+		}
 		match (&input.target, &input.target_kind) {
 			(Some(target), Some(target_kind)) => {
 				let request = input.request.as_deref().ok_or_else(|| {

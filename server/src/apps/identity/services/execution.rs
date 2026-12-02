@@ -468,6 +468,14 @@ mod image_search_tests {
 }
 
 impl WorkerAuthority {
+	pub(crate) async fn conductor_references(
+		&self,
+		thread: Uuid,
+	) -> Result<Vec<aidash_domain::threads::references::Reference>> {
+		let mut access = self.access.write().await;
+		crate::apps::workspaces::repositories::conducted::request_references(&mut access, thread)
+			.await
+	}
 	pub(crate) async fn is_subnode_member(&self, run: &Run) -> Result<bool> {
 		let mut none = std::collections::BTreeMap::<String, ()>::new();
 		aidash_application::authorization::tools::filter_subnode(
