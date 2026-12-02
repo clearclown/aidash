@@ -42,3 +42,7 @@ reason = "Sealed Tenant Secret envelopes; only the Enterprise Secret Store and B
 [[exclude]]
 glob = "crates/aidash-capability/src/connection/sealed.rs"
 reason = "Sealed Connection envelopes; only the Enterprise Secret Store and Broker use them"
+
+[[exclude]]
+glob = "server/src/database/classification/comparison.rs"
+reason = "Test source compiled by #[path] into the tenancy and Enterprise classification tests, not part of the library"
