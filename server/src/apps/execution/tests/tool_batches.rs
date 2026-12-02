@@ -1640,13 +1640,23 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 						"Toner inventory updated. ".repeat(28)
 					);
 					let source = b.delegate(b.task).await;
-					let units = learn(&b, &source, &[weaker, fact, unrelated, &printer], "staging deploy key").await;
+					let units = learn(
+						&b,
+						&source,
+						&[weaker, fact, unrelated, &printer],
+						"staging deploy key",
+					)
+					.await;
 					let title = "Rotate the staging deploy key";
 					let description = "Check who can handle this before Friday.";
 
 					// Retain the pre-migration local scope while seeding a weak local match.
-					sqlx::query("INSERT INTO memory_tenant_scope (tenant,scope,revision,updated_at) VALUES ('acme','workspace',1,now())")
-						.execute(&pool).await.unwrap();
+					sqlx::query(
+						"INSERT INTO memory_tenant_scope (tenant,scope,revision,updated_at) VALUES ('acme','workspace',1,now())",
+					)
+					.execute(&pool)
+					.await
+					.unwrap();
 					// Seed a weak local match and confirm it fits by itself.
 					let local = b
 						.delegate(task_in_new_thread(&b, title, description).await)
@@ -1659,7 +1669,10 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 					let local_only = b.f.store.run(&TEST_FIXTURE, local_only.id).await.unwrap();
 					assert_eq!(start_recall_units(&local_only), local_units);
 
-					sqlx::query("DELETE FROM memory_tenant_scope WHERE tenant='acme'").execute(&pool).await.unwrap();
+					sqlx::query("DELETE FROM memory_tenant_scope WHERE tenant='acme'")
+						.execute(&pool)
+						.await
+						.unwrap();
 					let seen = b.requests.lock().unwrap().len();
 					let widened = b
 						.delegate(task_in_thread(&b, local.thread_id, title, description).await)
@@ -1689,13 +1702,30 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 					// A row written before the migration has the column default. Keep
 					// its local audience and an existing explicit opt-in to Agent sharing.
 					upgrade_existing_facts(&b).await;
-					let hidden = recall_task(&b,task_in_thread(&b,local.thread_id,title,description).await).await;
-					assert_eq!(hidden,local_units);
-					let visible_here=recall_task(&b,task_in_thread(&b,source.thread_id,title,description).await).await;
+					let hidden = recall_task(
+						&b,
+						task_in_thread(&b, local.thread_id, title, description).await,
+					)
+					.await;
+					assert_eq!(hidden, local_units);
+					let visible_here = recall_task(
+						&b,
+						task_in_thread(&b, source.thread_id, title, description).await,
+					)
+					.await;
 					assert!(visible_here.contains(&units[1]));
-					sqlx::query("INSERT INTO memory_tenant_scope (tenant,scope,revision,updated_at) VALUES ('acme','tenant_agent',1,now())").execute(&pool).await.unwrap();
-					let visible_again=recall_task(&b,task_in_thread(&b,local.thread_id,title,description).await).await;
-					assert_eq!(visible_again,vec![units[1],units[0]]);
+					sqlx::query(
+						"INSERT INTO memory_tenant_scope (tenant,scope,revision,updated_at) VALUES ('acme','tenant_agent',1,now())",
+					)
+					.execute(&pool)
+					.await
+					.unwrap();
+					let visible_again = recall_task(
+						&b,
+						task_in_thread(&b, local.thread_id, title, description).await,
+					)
+					.await;
+					assert_eq!(visible_again, vec![units[1], units[0]]);
 					b.close().await;
 				});
 		})
@@ -1771,15 +1801,24 @@ async fn requester_and_duty(runtime: RuntimeFixture, scripted_model: ScriptedMod
 	let register = |title: &'static str| {
 		let b = &b;
 		async move {
-			let (status,duty)=common::post(&b.app,&b.token,&format!("/api/threads/{thread}/duties"),
-				json!({"title":title,"mission":"Check the staging deploy key","agent":{"id":"research","version":AGENT_VERSION}})).await;
+			let (status, duty) = common::post(
+				&b.app,
+				&b.token,
+				&format!("/api/threads/{thread}/duties"),
+				json!({
+					"title": title,
+					"mission": "Check the staging deploy key",
+					"agent": {"id": "research", "version": AGENT_VERSION},
+				}),
+			)
+			.await;
 			assert_eq!(status, 200, "{duty}");
 			serde_json::from_value::<Uuid>(duty["id"].clone()).unwrap()
 		}
 	};
 	let duty = register("Key rotation").await;
 	let other = register("Release checks").await;
-	// Duty Tasks carry this immutable, database-only identity at creation.
+	// Place the source Task under the Duty so its facts belong to the Duty.
 	sqlx::query("UPDATE tasks SET duty_id=$1 WHERE id=$2")
 		.bind(duty)
 		.bind(b.task)
@@ -1801,7 +1840,7 @@ async fn requester_and_duty(runtime: RuntimeFixture, scripted_model: ScriptedMod
 			.fetch_one(&pool)
 			.await
 			.unwrap();
-	policy["subjects"]["bob"] = json!({"kind":"user"});
+	policy["subjects"]["bob"] = json!({"kind": "user"});
 	common::replace_policy(&b.f.store, "acme", policy.clone()).await;
 	let bob =
 		b.f.store
@@ -1831,7 +1870,13 @@ async fn requester_and_duty(runtime: RuntimeFixture, scripted_model: ScriptedMod
 	assert!(!duty_task(None).await.contains(&fact));
 	assert!(!duty_task(Some(other)).await.contains(&fact));
 	let mut denied = policy.clone();
-	denied["policies"].as_array_mut().unwrap().push(json!({"id":"hide-source","effect":"deny","subjects":{"ids":["bob"]},"actions":["thread.read"],"resources":{"kinds":["thread"],"ids":[source.thread_id]}}));
+	denied["policies"].as_array_mut().unwrap().push(json!({
+		"id": "hide-source",
+		"effect": "deny",
+		"subjects": {"ids": ["bob"]},
+		"actions": ["thread.read"],
+		"resources": {"kinds": ["thread"], "ids": [source.thread_id]},
+	}));
 	common::replace_policy(&b.f.store, "acme", denied).await;
 	assert!(!duty_task(Some(duty)).await.contains(&fact));
 	common::replace_policy(&b.f.store, "acme", policy).await;

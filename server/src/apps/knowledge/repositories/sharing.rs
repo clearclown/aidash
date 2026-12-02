@@ -122,22 +122,30 @@ impl<'a> Reader<'a> {
 		if !may_read(lease, run.thread_id, bank).await? {
 			return Err(Error::Forbidden);
 		}
-		let (scope, revision) = get(&mut **lease.tx(), &bank.tenant).await?;
 		let local = bank.thread == run.thread_id;
-		if !local && scope != SharingScope::TenantAgent {
-			return Err(Error::Forbidden);
-		}
-		let duty: Option<Uuid> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("duty_id"))
-				.from(Alias::new("tasks"))
-				.and_where(Expr::col("id").eq(Expr::value(run.task_id)))
-				.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
-				.and_where(Expr::col("tenant").eq(bank.tenant.as_str()))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(&mut **lease.tx())
-		.await?;
+		// A local Unit needs neither the Tenant scope nor the requester's
+		// Duty: `permits` admits it on the proven Thread read alone.
+		let (scope, revision) = if local {
+			(SharingScope::default(), 0)
+		} else {
+			get(&mut **lease.tx(), &bank.tenant).await?
+		};
+		let duty: Option<Uuid> = if local {
+			None
+		} else {
+			native::query_scalar(
+				&Query::select()
+					.column(Alias::new("duty_id"))
+					.from(Alias::new("tasks"))
+					.and_where(Expr::col("id").eq(Expr::value(run.task_id)))
+					.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+					.and_where(Expr::col("tenant").eq(bank.tenant.as_str()))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **lease.tx())
+			.await?
+			.flatten()
+		};
 		Ok(Self {
 			agent: &run.agent_id,
 			audience: RecallAudience {
@@ -154,9 +162,14 @@ impl<'a> Reader<'a> {
 		unit: &aidash_domain::memory::Unit,
 		bound: usize,
 	) -> Result<bool> {
+		// `for_bank` already proved the requester may read the source Thread.
+		// A Unit in that same Thread then needs no provenance walk.
+		if self.audience.same_thread {
+			return Ok(true);
+		}
 		let scoped = request_scoped(lease, unit.id).await?;
-		if !scoped && (self.audience.same_thread || !self.audience.admits_legacy()) {
-			return Ok(self.audience.same_thread);
+		if !scoped && !self.audience.admits_legacy() {
+			return Ok(false);
 		}
 		self.provenance(lease, unit, bound, scoped).await
 	}

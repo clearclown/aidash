@@ -34,8 +34,9 @@ fn foreign_facts_keep_their_admission_audience_and_duty() {
 	assert!(peer.permits(true, false, duty));
 	assert!(!default.permits(true, true, duty));
 	assert!(!peer.permits(true, true, Some(Uuid::new_v4())));
+	// A Duty's facts cross its Threads even where the Tenant stays within one.
 	assert!(
-		!RecallAudience {
+		RecallAudience {
 			scope: SharingScope::Thread,
 			..peer
 		}
@@ -47,7 +48,14 @@ fn foreign_facts_keep_their_admission_audience_and_duty() {
 	};
 	assert!(local.permits(false, false, duty));
 	assert!(local.permits(true, false, None));
-	assert!(!local.permits(true, true, duty));
+	assert!(local.permits(true, true, duty));
+	assert!(
+		RecallAudience {
+			scope: SharingScope::Thread,
+			..local
+		}
+		.permits(true, false, None)
+	);
 }
 
 #[test]

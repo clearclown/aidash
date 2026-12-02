@@ -49,16 +49,22 @@ impl RecallAudience {
 		same_agent: bool,
 		source_duty: Option<Uuid>,
 	) -> bool {
-		if !self.same_thread && self.scope == SharingScope::Thread {
-			return false;
+		// A fact in the requester's own Thread is one the requester may read,
+		// whatever the Tenant's sharing scope says.
+		if self.same_thread {
+			return true;
 		}
-		if !request_scoped {
-			return self.same_thread || self.legacy_agent_sharing && same_agent;
-		}
+		// A Duty's facts belong to the Duty across all of its Threads.
 		if let Some(duty) = source_duty {
 			return self.duty == Some(duty);
 		}
-		self.scope.permits(true, self.same_thread, same_agent)
+		if self.scope == SharingScope::Thread {
+			return false;
+		}
+		if !request_scoped {
+			return self.legacy_agent_sharing && same_agent;
+		}
+		self.scope.permits(true, false, same_agent)
 	}
 }
 

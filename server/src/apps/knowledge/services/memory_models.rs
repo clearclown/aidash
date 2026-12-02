@@ -269,12 +269,9 @@ impl Models {
 			)
 			.fetch_one(&mut **lease.tx())
 			.await?;
-			let home_allowed = if record.thread_id == bank.thread {
-				record.home_node == bank.home
-			} else {
-				aidash_domain::nodes::same_deployment(&record.home_node, &bank.home)
-					&& tenant_agent_reader(lease, &provider, &bank, record.thread_id).await?
-			};
+			let home_allowed = record.home_node == bank.home
+				&& (record.thread_id == bank.thread
+					|| tenant_agent_reader(lease, &provider, &bank, record.thread_id).await?);
 			if !home_allowed {
 				return Err(Error::Forbidden);
 			}

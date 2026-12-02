@@ -751,11 +751,17 @@ pub(crate) async fn restore_body(lease: &mut Lease<'_>, bank_id: Uuid, unit: &Un
 		.expr(Expr::value(unit.deleted))
 		.expr(Expr::value(unit.stale))
 		.expr(Expr::value(unit.bank.tenant.clone()));
+	// A restored body keeps no admission record. Treat it as request-scoped so
+	// recovery can never widen a fact to a requester who cannot read its source.
+	let mut admission = select.clone();
+	admission.expr(Expr::value(true));
+	let mut admission_columns = columns.clone();
+	admission_columns.push(Alias::new("request_scoped"));
 	native::query(
 		&Query::insert()
 			.into_table(Alias::new("memory_units"))
-			.columns(columns.clone())
-			.from_subquery(select)
+			.columns(admission_columns)
+			.from_subquery(admission)
 			.on_conflict(
 				OnConflict::column(Alias::new("id"))
 					.update_columns(columns.iter().skip(2).cloned())
