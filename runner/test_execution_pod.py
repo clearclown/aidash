@@ -1631,7 +1631,7 @@ class RestartResumeTest(unittest.TestCase):
                 controller._resume_command(self.operation)
                 result = controller._read_command(self.operation)
                 self.assertEqual((result['status'], result['outcome']), expected)
-                self.assertFalse(any('stop' in args.args[0] for args in backend.kube.call_args_list))
+                self.assertFalse(any('stop' in args.args[0] or 'delete' in args.args[0] for args in backend.kube.call_args_list))
 
     def test_successful_claim_cancels_without_another_pod_lookup(self):
         import json
@@ -2363,7 +2363,11 @@ class CommandJournalTest(unittest.TestCase):
                 'scratch_space_id': 's', 'run_id': 'r', 'status': 'running', 'background': True,
                 'kind': 'python_session'}))
             started, release = threading.Event(), threading.Event()
-            controller._resume_command = lambda _: (started.set(), release.wait(3))
+            def resume(_):
+                if threading.current_thread().name.startswith('python-session-'):
+                    started.set()
+                release.wait(3)
+            controller._resume_command = resume
             controller.recover_commands()
             try:
                 self.assertTrue(started.wait(2))
@@ -3641,14 +3645,14 @@ class PythonSessionMappingTest(unittest.TestCase):
                     self.assertEqual(error.exception.code, 'session_reset')
                     controller.submit_command.assert_not_called()
 
-    def test_replacement_notice_is_returned_once_not_persisted(self):
+    def test_replacement_notice_survives_a_refused_first_cell(self):
         import json
         import tempfile
         from pathlib import Path
         from unittest.mock import Mock
         from execution_pod import ExecutionPodController
         with tempfile.TemporaryDirectory() as directory:
-            controller = ExecutionPodController(Mock(root=Path(directory)), {}, admitted=True)
+            controller = ExecutionPodController(Mock(root=Path(directory), config={}), {}, admitted=True)
             op = 'e6ded09d-f783-4ce8-98e9-dbfca68884f1'
             path = controller._python_session_path('s', 'r')
             path.write_text(json.dumps({'operation_id': op, 'scratch_space_id': 's'}))
@@ -3657,9 +3661,14 @@ class PythonSessionMappingTest(unittest.TestCase):
             controller.submit_command = Mock(return_value={'status': 'queued'})
             first = controller.start_python('s', 'r')
             self.assertTrue(first['session_replaced'])
-            self.assertNotIn('session_replaced', json.loads(path.read_text()))
+            self.assertTrue(json.loads(path.read_text())['session_replaced'])
             controller._read_command = Mock(return_value={'status': 'running', 'pod_uid': 'new'})
-            self.assertNotIn('session_replaced', controller.start_python('s', 'r'))
+            request = dict(operation_id='e6ded09d-f783-4ce8-98e9-dbfca68884f2', code='1', scratch_space_id='s', run_id='r')
+            with self.assertRaisesRegex(ValueError, 'cwd'):
+                controller.python_cell(dict(request, cwd='../bad'))
+            controller.python_cell(request)
+            self.assertTrue(controller.submit_command.call_args.kwargs['session_replaced'])
+            self.assertNotIn('session_replaced', json.loads(path.read_text()))
 
     def test_retried_cell_keeps_its_replacement_notice(self):
         import hashlib

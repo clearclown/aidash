@@ -315,6 +315,11 @@ def pod_proxy_url(endpoint, credential):
     return urlunsplit(parts._replace(netloc=f'aidash:{credential}@{parts.netloc}'))
 
 
+def validate_cwd(cwd):
+    if not isinstance(cwd, str) or '\x00' in cwd or cwd.startswith('/') or '..' in cwd.split('/'):
+        raise ValueError('cwd must be relative to /work')
+
+
 def v2_process_limit(settings, config):
     # The sentry shares the Pod's memory; bound the default to 128 per 2 GiB.
     return config.get('v2_processes', max(32, min(128, settings['memory_bytes'] // (16 << 20))))
@@ -1713,8 +1718,7 @@ print(json.dumps(r))'''
         if not isinstance(code, str) or '\x00' in code or len(code.encode('utf-8')) > code_limit:
             raise ValueError('command exceeds the code limit')
         cwd = request.get('cwd', '.')
-        if not isinstance(cwd, str) or '\x00' in cwd or cwd.startswith('/') or '..' in cwd.split('/'):
-            raise ValueError('cwd must be relative to /work')
+        validate_cwd(cwd)
         background = request.get('background', False)
         if type(background) is not bool:
             raise ValueError('background must be a boolean')
@@ -3747,10 +3751,12 @@ print(json.dumps(r))'''
         session = {'operation_id': operation_id, 'scratch_space_id': scratch_space_id,
                    'run_id': run_id, 'socket_path': socket_path}
         self._ensure_journal_index()
+        if replaced:
+            session['session_replaced'] = True
         save(path, session)
         with self.lock:
             self.session_index.setdefault(scratch_space_id, set()).add(path.name)
-        return dict(session, session_replaced=True) if replaced else session
+        return session
 
     def _check_python(self, scratch_space_id):
         import json
@@ -3800,6 +3806,7 @@ print(json.dumps(r))'''
             raise ValueError('Python code exceeds the limit')
         if any(not isinstance(request.get(key, '.'), str) or '\x00' in request.get(key, '.') for key in ('cwd', 'run_id')):
             raise ValueError('Python request contains NUL')
+        validate_cwd(request.get('cwd', '.'))
         seconds = execution_timeout(request)
         session = self._start_python(request['scratch_space_id'], request['run_id'], request.get('proxy_credential'),
                                      expected_session_id=request.get('expected_session_id'))
@@ -3808,11 +3815,15 @@ print(json.dumps(r))'''
         encoded = base64.b64encode(code.encode('utf-8')).decode('ascii')
         cwd_encoded = base64.b64encode(request.get('cwd', '.').encode('utf-8')).decode('ascii')
         command = shlex.join(guest_helper_command('python_session', 'cell', session['socket_path'], str(seconds), str(cell_limit), encoded, cwd_encoded))
-        return self.submit_command({'operation_id': operation_id, 'scratch_space_id': request['scratch_space_id'],
+        result = self.submit_command({'operation_id': operation_id, 'scratch_space_id': request['scratch_space_id'],
                                     'run_id': request['run_id'], 'code': command,
                                     'cwd': request.get('cwd', '.'), 'timeout_seconds': seconds},
                                    kind='python_cell', session_operation_id=session['operation_id'],
                                    client_digest=original_digest, session_replaced=session.get('session_replaced', False))
+        if session.pop('session_replaced', False):
+            from control import save
+            save(self._python_session_path(request['scratch_space_id'], request['run_id']), session)
+        return result
 
     def stop_python(self, scratch_space_id, run_id):
         return self.stop_run(scratch_space_id, run_id, {'python_session'})
