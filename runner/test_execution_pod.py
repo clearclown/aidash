@@ -2993,7 +2993,7 @@ class IdlePodTest(unittest.TestCase):
             controller.viewer_heartbeat('scratch', 'viewer', now=1800)
             controller.stop_idle(now=1802)
             self.assertFalse(backend.deleted)
-            controller.stop_idle(now=3659)
+            controller.stop_idle(now=2159)  # heartbeat touched the Pod at 1860; idle stop after 300 s
             self.assertFalse(backend.deleted)
             controller.foreground_jobs['scratch'] = 1
             controller.stop_idle(now=4000)

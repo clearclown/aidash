@@ -77,7 +77,7 @@ impl ExecutionPod {
 	/// A late renewal cannot revive a lost Pod, even before the loss sweep.
 	pub fn renew(&mut self, generation: NonZeroU64, now: DateTime<Utc>) -> bool {
 		if generation != self.generation
-			|| !self.lease_expires_at.is_some_and(|deadline| deadline > now)
+			|| self.lease_expires_at.is_none_or(|deadline| deadline <= now)
 		{
 			return false;
 		}

@@ -24,17 +24,17 @@ pub(super) fn merge(path: &str, bytes: [&[u8]; 3], key: Option<&str>) -> Result<
 		.as_str()
 	{
 		"json" => {
-			let [b, o, t] = parse3(texts, |s| serde_json::from_str::<Value>(s))?;
+			let [b, o, t] = parse3(texts, serde_json::from_str::<Value>)?;
 			serde_json::to_vec_pretty(&json_merge(&b, &o, &t)?).map_err(|_| K::FormatParseFailure)
 		}
 		"yaml" | "yml" => {
-			let [b, o, t] = parse3(texts, |s| serde_yaml::from_str::<serde_yaml::Value>(s))?;
+			let [b, o, t] = parse3(texts, serde_yaml::from_str::<serde_yaml::Value>)?;
 			serde_yaml::to_string(&yaml_merge(&b, &o, &t)?)
 				.map(String::into_bytes)
 				.map_err(|_| K::FormatParseFailure)
 		}
 		"toml" => {
-			let [b, o, t] = parse3(texts, |s| toml::from_str::<toml::Value>(s))?;
+			let [b, o, t] = parse3(texts, toml::from_str::<toml::Value>)?;
 			toml::to_string_pretty(&toml_merge(&b, &o, &t)?)
 				.map(String::into_bytes)
 				.map_err(|_| K::FormatParseFailure)
@@ -193,8 +193,11 @@ fn csv_merge(texts: [&str; 3], key: Option<&str>) -> Result<Vec<u8>, K> {
 	writer.into_inner().map_err(|_| K::FormatParseFailure)
 }
 
+/// A notebook without its cells, the cell ids in order, and the cells by id.
+type NotebookParts = (Value, Vec<String>, BTreeMap<String, Value>);
+
 fn notebook(texts: [&str; 3]) -> Result<Vec<u8>, K> {
-	fn split(mut doc: Value) -> Result<(Value, Vec<String>, BTreeMap<String, Value>), K> {
+	fn split(mut doc: Value) -> Result<NotebookParts, K> {
 		let major = doc["nbformat"].as_u64().ok_or(K::FormatParseFailure)?;
 		let minor = doc["nbformat_minor"]
 			.as_u64()
@@ -221,7 +224,7 @@ fn notebook(texts: [&str; 3]) -> Result<Vec<u8>, K> {
 		}
 		Ok((doc, order, map))
 	}
-	let [b, o, t] = parse3(texts, |s| serde_json::from_str(s))?;
+	let [b, o, t] = parse3(texts, serde_json::from_str)?;
 	let ((bd, bo, b), (od, oo, o), (td, to, t)) = (split(b)?, split(o)?, split(t)?);
 	let mut doc = json_merge(&bd, &od, &td)?;
 	let mut cells = BTreeMap::new();
