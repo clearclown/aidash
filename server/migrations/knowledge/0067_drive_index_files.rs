@@ -19,6 +19,8 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("reason", FieldType::Text).with_not_null(false),
 			],
 			constraints: vec![
+				// Every Tenant-owned table references the Tenant root.
+				Constraint::ForeignKey { name: "drive_index_files_tenant_fkey".into(), columns: vec!["tenant".into()], referenced_table: "tenants".into(), referenced_columns: vec!["name".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::Unique { name: "drive_index_files_content_key".into(), columns: vec!["tenant".into(), "digest".into(), "embedding_key".into()] },
 			],
 			without_rowid: None,

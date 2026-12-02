@@ -5,10 +5,8 @@ use crate::registry::bindings::QualifiedRef;
 pub const SANDBOX: &[&str] = &[
 	"shell",
 	"code_interpreter",
-	"file_save",
-	"file_remove",
-	"file_copy",
-	"file_share",
+	// file_save, file_remove, file_copy and file_share were retired with the
+	// Working Area (#1176); commands write the Scratch Space directly.
 	"outbound_get",
 	"apply_patch",
 	"process_list",
@@ -34,11 +32,20 @@ pub const SANDBOX: &[&str] = &[
 	"browser_close",
 	"browser_handover",
 ];
+/// The version of a Sandboxed operation's current declaration. Working Area
+/// removal moved `apply_patch` to 1.1.0; the others stay at 1.0.0.
+pub fn sandbox_version(operation: &str) -> &'static str {
+	if operation == "apply_patch" {
+		"1.1.0"
+	} else {
+		"1.0.0"
+	}
+}
 pub fn sandbox_operation<'a>(agent: &QualifiedRef, target: &'a QualifiedRef) -> Option<&'a str> {
 	let operation = target.id.strip_prefix("aidash.")?;
 	(agent.id == crate::identity::tenant_administration::CONFIGURATOR_ID
 		&& agent.version == env!("CARGO_PKG_VERSION")
-		&& target.version == "1.0.0"
+		&& target.version == sandbox_version(operation)
 		&& agent.registry_deployment == target.registry_deployment
 		&& (SANDBOX.contains(&operation)
 			|| matches!(

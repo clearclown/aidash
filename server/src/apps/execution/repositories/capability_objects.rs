@@ -1276,6 +1276,10 @@ impl Runtime {
 
 /// The total and available bytes of the volume `path` lives on.
 #[cfg(unix)]
+#[allow(
+	clippy::useless_conversion,
+	reason = "statvfs field widths differ by platform: u64 on Linux, u32 on macOS"
+)]
 fn volume(path: &std::path::Path) -> std::io::Result<(u64, u64)> {
 	use std::os::unix::ffi::OsStrExt as _;
 	let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;

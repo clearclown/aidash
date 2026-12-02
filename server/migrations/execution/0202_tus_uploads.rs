@@ -77,6 +77,16 @@ pub(super) fn migration() -> Migration {
 					name: "core_tus_upload_parts_size_check".into(),
 					expression: "\"offset\" >= 0 AND size > 0".into(),
 				},
+				// Every Tenant-owned table references the Tenant root.
+				Constraint::ForeignKey {
+					name: "core_tus_upload_parts_tenant_fkey".into(),
+					columns: vec!["tenant".into()],
+					referenced_table: "tenants".into(),
+					referenced_columns: vec!["name".into()],
+					on_delete: ForeignKeyAction::NoAction,
+					on_update: ForeignKeyAction::NoAction,
+					deferrable: None,
+				},
 				Constraint::ForeignKey {
 					name: "core_tus_upload_parts_upload_fkey".into(),
 					columns: vec!["tenant".into(), "upload_id".into()],
