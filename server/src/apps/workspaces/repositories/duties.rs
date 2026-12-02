@@ -197,31 +197,50 @@ pub(crate) async fn insert(
 	creating_task(tx, tenant, duty).await
 }
 
-/// The Duty whose own Thread `thread` is, as a scalar subquery (#1008, ADR
-/// 0140). Every owner lookup of a Thread selects it beside `owner_subject`,
-/// in the same statement, so the `thread` resource's `duty_id` costs no
-/// statement and agrees on reads, lists and `/api/state`.
-///
-/// Only a Duty that opened its Thread counts (`origin_thread_id` is set at
-/// registration). A Duty registered before #1008 kept the former Workspace it
-/// was registered in, which people and other Duties share, so that Thread
-/// names no Duty. A registration always opens a new Thread, so at most one
-/// row matches; the order and limit only keep the expression scalar.
+/// Resolve the registration Thread, an invocation Card, or its participant Thread
+/// in the owner query so policy sees the same Duty on a read, list, stream or state preload.
+/// A legacy shared Workspace never acquires a Duty from an unrelated Task.
 pub(crate) fn own_duty(
 	thread: reinhardt::query::SimpleExpr,
 	tenant: reinhardt::query::SimpleExpr,
 ) -> reinhardt::query::SimpleExpr {
-	let duty = || Alias::new("own_duty");
-	let mut query = Query::select();
-	query
-		.column((duty(), Alias::new("id")))
-		.from_as(Alias::new("duties"), duty())
-		.and_where(Expr::col((duty(), Alias::new("thread_id"))).eq(thread))
-		.and_where(Expr::col((duty(), Alias::new("tenant"))).eq(tenant))
-		.and_where(Expr::col((duty(), Alias::new("origin_thread_id"))).is_not_null())
-		.order_by((duty(), Alias::new("id")), Order::Asc)
-		.limit(1);
-	reinhardt::query::SimpleExpr::SubQuery(None, Box::new(query.to_owned()))
+	let registered = Query::select()
+		.column(("own_duty", "id"))
+		.from_as(Alias::new("duties"), Alias::new("own_duty"))
+		.and_where(Expr::col(("own_duty", "thread_id")).eq(thread.clone()))
+		.and_where(Expr::col(("own_duty", "tenant")).eq(tenant.clone()))
+		.and_where(Expr::col(("own_duty", "origin_thread_id")).is_not_null())
+		.order_by(("own_duty", "id"), Order::Asc)
+		.limit(1)
+		.to_owned();
+	let parent = Query::select()
+		.column(("creator", "thread_id"))
+		.from_as(Alias::new("subnodes"), Alias::new("seat"))
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("tasks"), Alias::new("creator")),
+			Expr::col(("seat", "creator_task_id")).equals(("creator", "id")),
+		)
+		.and_where(Expr::col(("seat", "thread_id")).eq(thread.clone()))
+		.and_where(Expr::col(("creator", "tenant")).eq(tenant.clone()))
+		.limit(1)
+		.to_owned();
+	let card = Func::coalesce(vec![Expr::subquery(parent), thread]);
+	let invocation = Query::select()
+		.column(("root", "duty_id"))
+		.from_as(Alias::new("tasks"), Alias::new("root"))
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(Alias::new("threads"), Alias::new("card")),
+			Expr::col(("root", "thread_id")).equals(("card", "id")),
+		)
+		.and_where(Expr::col(("root", "thread_id")).eq(card))
+		.and_where(Expr::col(("root", "tenant")).eq(tenant))
+		.and_where(Expr::col(("root", "parent_id")).is_null())
+		.and_where(Expr::col(("card", "conducted")).eq(true))
+		.limit(1)
+		.to_owned();
+	Func::coalesce(vec![Expr::subquery(registered), Expr::subquery(invocation)]).into()
 }
 
 /// Records, or clears, the Task whose Run set the Duty up (#1012; see

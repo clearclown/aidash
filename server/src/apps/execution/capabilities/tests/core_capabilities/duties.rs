@@ -470,6 +470,18 @@ async fn a_policy_on_a_duty_id_answers_the_same_on_a_read_and_in_lists(
 	let shown: Uuid = serde_json::from_value(shown["id"].clone()).unwrap();
 	let (hidden_thread, shown_thread) =
 		(duty_thread(&c, hidden).await, duty_thread(&c, shown).await);
+	let (status, started) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{hidden}/run-now"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{started}");
+	let hidden_card: Uuid = serde_json::from_value(started["thread_id"].clone()).unwrap();
+	let hidden_root: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
+	let participant_thread = entry_run(&c, hidden_root).await.thread_id;
 	let mut policy = c.policy.clone();
 	policy["policies"].as_array_mut().unwrap().push(json!({
 		"id": "hide-one-duty",
@@ -484,8 +496,10 @@ async fn a_policy_on_a_duty_id_answers_the_same_on_a_read_and_in_lists(
 	common::replace_policy(&c.f.store, "acme", policy).await;
 	let get = async |path: String| request(&c.app, &c.token, "GET", &path, Value::Null).await;
 	// Act + Assert: a single read.
-	let (status, refused) = get(format!("/api/threads/{hidden_thread}")).await;
-	assert!(status == 403 || status == 404, "{status} {refused}");
+	for denied in [hidden_thread, hidden_card, participant_thread] {
+		let (status, refused) = get(format!("/api/threads/{denied}")).await;
+		assert!(status == 403 || status == 404, "{status} {refused}");
+	}
 	for visible in [origin, shown_thread] {
 		let (status, snapshot) = get(format!("/api/threads/{visible}")).await;
 		assert_eq!(status, 200, "{snapshot}");
@@ -500,6 +514,7 @@ async fn a_policy_on_a_duty_id_answers_the_same_on_a_read_and_in_lists(
 		.map(|thread| thread["id"].clone())
 		.collect();
 	assert!(!listed.contains(&json!(hidden_thread)), "{page}");
+	assert!(!listed.contains(&json!(hidden_card)), "{page}");
 	assert!(listed.contains(&json!(shown_thread)), "{page}");
 	assert!(listed.contains(&json!(origin)), "{page}");
 	// `/api/state`, whose owner preload reads the Duty in the same statement.
@@ -512,6 +527,7 @@ async fn a_policy_on_a_duty_id_answers_the_same_on_a_read_and_in_lists(
 		.map(|thread| thread["id"].clone())
 		.collect();
 	assert!(!threads.contains(&json!(hidden_thread)), "{state}");
+	assert!(!threads.contains(&json!(hidden_card)), "{state}");
 	assert!(threads.contains(&json!(shown_thread)), "{state}");
 	// The events of the hidden Thread.
 	let (status, events) = get(format!("/api/events?thread_id={hidden_thread}&after=0")).await;
