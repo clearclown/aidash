@@ -117,6 +117,9 @@ impl Scenario {
 		card
 	}
 	async fn until(&self, phase: RunPhase) -> Run {
+		self.advance_until(|run| run.phase() == phase).await
+	}
+	async fn advance_until(&self, reached: impl Fn(&Run) -> bool) -> Run {
 		let worker = Harness {
 			federation: self.runtime.clone(),
 		};
@@ -127,7 +130,7 @@ impl Scenario {
 				.run(&TEST_FIXTURE, self.run)
 				.await
 				.unwrap();
-			if run.phase() == phase {
+			if reached(&run) {
 				return run;
 			}
 			assert!(
@@ -142,7 +145,28 @@ impl Scenario {
 				run.state
 			);
 		}
-		panic!("Conductor did not reach {phase:?}");
+		panic!("Conductor did not reach the expected state");
+	}
+	async fn attempts(&self) -> i64 {
+		let mut tx = self
+			.runtime
+			.store
+			.pool
+			.fixture_driver()
+			.begin()
+			.await
+			.unwrap();
+		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		let count = sqlx::query_scalar("SELECT count(*) FROM inference_usage WHERE run_id = $1")
+			.bind(self.run)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		count
 	}
 	async fn followup(&self, text: &str) {
 		let (status, msg) = common::post(
@@ -364,6 +388,49 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 	let (status, approved) =
 		common::decide_tool_call(&scenario.app, &scenario.token, id, "allow_once").await;
 	assert_eq!(status, 200, "{approved}");
+	let waiting = scenario
+		.advance_until(|r| r.recovery.handoff_task.is_some())
+		.await;
+	let attempts = scenario.attempts().await;
+	let child = waiting.recovery.handoff_task.unwrap();
+	let active = scenario.card().await;
+	assert_eq!(
+		active["participants"][0]["current_work"]["id"],
+		json!(child)
+	);
+	let (status, board) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/nodes/{node}/kanban"),
+	)
+	.await;
+	assert_eq!(status, 200, "{board}");
+	assert!(
+		board["doing"]["cards"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|c| c["thread_id"] == json!(scenario.thread)
+				&& c["shape"] == "one"
+				&& c["participant_count"] == 1),
+		"{board}"
+	);
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	for _ in 0..50 {
+		let active = scenario.card().await;
+		if active["participants"][0]["current_work"].is_null() {
+			break;
+		}
+		assert!(worker.worker_once().await.unwrap());
+	}
+	assert!(scenario.card().await["participants"][0]["current_work"].is_null());
+	assert_eq!(
+		scenario.attempts().await,
+		attempts,
+		"The Conductor inferred before its participant returned"
+	);
 	scenario.until(RunPhase::Completed).await;
 	let card = scenario.card().await;
 	assert_eq!(card["topology"]["revision"], 1);
