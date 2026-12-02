@@ -102,7 +102,7 @@ pub struct SubnodeMemberRecord {
 	pub agent_id: String,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field(field_type = "text")]
+	#[field(primary_key = true, field_type = "text")]
 	pub agent_version: String,
 	#[field]
 	pub added_by_run_id: Uuid,

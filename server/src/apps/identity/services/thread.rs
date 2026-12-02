@@ -398,16 +398,24 @@ impl Threads {
 	}
 
 	pub async fn message_keyed(&self, id: Uuid, content: &str, key: Option<Uuid>) -> Result<()> {
+		self.message_with_team(id, content, key, None).await
+	}
+
+	pub(crate) async fn message_with_team(
+		&self,
+		id: Uuid,
+		content: &str,
+		key: Option<Uuid>,
+		runtime: Option<&crate::federation::Federation>,
+	) -> Result<()> {
 		let nonce = key.unwrap_or_else(Uuid::new_v4);
 		let mut access = Access::begin(&self.store, &self.identity).await?;
-		let result = aidash_application::threads::mutations::message(
-			&mut crate::bootstrap::thread_mutations(&mut access, &self.store),
-			id,
-			content,
-			nonce,
-		)
-		.await
-		.map_err(Into::into);
+		let mut scope = crate::bootstrap::thread_mutations(&mut access, &self.store);
+		scope.federation = runtime;
+		let result =
+			aidash_application::threads::mutations::message(&mut scope, id, content, nonce)
+				.await
+				.map_err(Into::into);
 		access.finish(result).await
 	}
 

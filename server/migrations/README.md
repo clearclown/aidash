@@ -1,5 +1,12 @@
 # Aidash native migration history
 
+For #1273, `workspaces/0077_nested_threads` links a nested Thread to its Card.
+A Reinhardt Query backfill attaches existing Conductor-created Subnodes to the
+Card of their creator Task. PostgreSQL triggers copy the owner and visibility
+at creation and propagate later visibility, archive and deletion changes.
+The `execution/0208_conducted_members` check permits a missing leader only for
+a Conductor-created team. Membership identifies an exact Agent version.
+
 For #1272, `identity/0131_thread_card_defaults` stores the Node counter and
 readership default, and the Tenant's archive retention. In
 `workspaces/0074_conducted_threads`, Reinhardt Query ranks historical Threads

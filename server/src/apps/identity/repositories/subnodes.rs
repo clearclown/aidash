@@ -777,6 +777,12 @@ pub(crate) async fn require_admission(
 	target: &EntityRef,
 ) -> crate::Result<()> {
 	use crate::apps::execution::models::subnodes::SubnodeMemberRecord;
+	if target.id == aidash_domain::tool::conductor::ID
+		&& !crate::apps::workspaces::models::Thread::lock_for_task(&mut **access.tx, task.thread_id)
+			.await?
+	{
+		return Err(crate::Error::Forbidden);
+	}
 	let tenant = access.identity.tenant.clone();
 	let rows = SubnodeRecord::objects()
 		.filter(SubnodeRecord::field_tenant().eq(tenant.clone()))

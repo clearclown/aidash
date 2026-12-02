@@ -77,6 +77,8 @@ struct Team {
 	draft: Option<participants::DraftSeat>,
 }
 
+pub(crate) const SUPPORTED: topology::Support<'static> = topology::STAGE_THREE;
+
 async fn check(
 	access: &mut Access,
 	f: &Federation,
@@ -84,7 +86,7 @@ async fn check(
 	run: &Run,
 	previous: Option<&Saved>,
 ) -> Result<(Vec<Violation>, BTreeMap<String, Team>)> {
-	let mut violations = topology::validate(doc, &topology::STAGE_THREE);
+	let mut violations = topology::validate(doc, &SUPPORTED);
 	let mut team = BTreeMap::new();
 	for (i, p) in doc.participants.iter().enumerate() {
 		let template = participants::check(access, f, run, p, i, &mut violations).await?;
@@ -370,24 +372,7 @@ impl WorkerAuthority {
 		if origin != Some(run.id) || !access.task_visible(&task).await? {
 			return Ok(None);
 		}
-		let message: Option<aidash_domain::Message> = crate::database::query_as(
-			&Query::select()
-				.column(reinhardt::query::ColumnRef::Asterisk)
-				.from(Alias::new("messages"))
-				.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)))
-				.and_where(Expr::cust("completion ->> 'task_id'").eq(Expr::value(id.to_string())))
-				.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
-				.limit(1)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_optional(&mut **access.tx)
-		.await?;
-		if let Some(message) = message
-			&& access.message_visible(&message).await?
-		{
-			return Ok(Some(message.content));
-		}
-		Ok(None)
+		crate::apps::workspaces::repositories::topology::visible_return(&mut access, &task).await
 	}
 	pub(crate) async fn conduct(
 		&self,
@@ -527,6 +512,9 @@ async fn invoke(
 		return Err(Error::Forbidden);
 	}
 	access.require(&thread, "thread.read").await?;
+	if op != "topology_check" {
+		teams::lock_root(access, run.thread_id).await?;
+	}
 	let task = goals::task(&mut **access.tx, run.task_id, op != "topology_check").await?;
 	if task.thread_id != run.thread_id
 		|| task.parent_id.is_some()
@@ -566,13 +554,35 @@ async fn invoke(
 			input["instruction"].as_str().ok_or(Error::Forbidden)?,
 		)
 		.await?;
-		if saved(access, run.thread_id)
-			.await?
-			.is_some_and(|s| s.runtime.is_team())
+		if let Some(state) = saved(access, run.thread_id).await?
+			&& state.runtime.is_team()
 		{
+			output["team_tasks"] = json!(
+				state
+					.runtime
+					.members
+					.values()
+					.map(|m| m.task)
+					.collect::<Vec<_>>()
+			);
 			output["team_wait"] = json!(true);
 		}
 		return Ok(output);
+	}
+	if matches!(op, "topology_apply" | "work_handoff") {
+		let signature = crate::registry::digest(&json!([run.id, op, input]));
+		if let Some(result) =
+			crate::apps::execution::models::subnodes::SubnodeOperationReceipt::replay(
+				&mut **access.tx,
+				&access.identity.tenant,
+				run.id,
+				key,
+				&signature,
+			)
+			.await?
+		{
+			return Ok(result);
+		}
 	}
 	let saved = saved(access, run.thread_id).await?;
 	let doc = if op == "work_handoff" {
@@ -589,6 +599,33 @@ async fn invoke(
 	let (violations, team) = check(access, f, &doc, run, saved.as_ref()).await?;
 	if op == "topology_check" || !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
+	}
+	if op == "topology_apply"
+		&& let Some(old) = &saved
+		&& old.key != key
+	{
+		if input["revision"].as_i64() != Some(old.revision) {
+			return Err(Error::Conflict("The Topology revision changed.".into()));
+		}
+		if serde_json::to_value(&doc)? != serde_json::to_value(&old.document)? {
+			if let Some(path) = topology::team::stale_reason(&old.document, &doc) {
+				return Err(Error::Refused(format!("Write a new why for {path}.")));
+			}
+			let request = input["request"]
+				.as_str()
+				.and_then(|v| v.parse::<Uuid>().ok())
+				.ok_or_else(|| {
+					Error::Refused("Name the Topology Request message behind this change.".into())
+				})?;
+			if teams::request_message(access, run.thread_id, request)
+				.await?
+				.is_none()
+			{
+				return Err(Error::Refused(
+					"The Topology Request is unavailable in this Card.".into(),
+				));
+			}
+		}
 	}
 	let workers: Vec<_> = doc
 		.participants
@@ -643,7 +680,7 @@ async fn invoke(
 		.count()
 		> 1 || saved.as_ref().is_some_and(|s| s.runtime.is_team())
 	{
-		return teams::conduct(access, f, run, &task, doc, team, saved, op, &input, key).await;
+		return teams::conduct(access, f, run, &task, doc, team, op, &input, key).await;
 	}
 	let team = team.into_values().next().ok_or(Error::Forbidden)?;
 	let draft_member = team.draft.as_ref().map(|_| team.agent.clone());
@@ -763,6 +800,7 @@ async fn invoke(
 			.await?
 			.id
 	};
+	let reasons = topology::team::change_reasons(saved.as_ref().map(|s| &s.document), &doc);
 	let value = Saved {
 		draft_member,
 		document: doc,
@@ -785,7 +823,7 @@ async fn invoke(
 			&mut management.access.tx,
 			Some(run.thread_id),
 			"topology.updated",
-			json!({"revision":revision,"document":value.document,"request":input.get("request")}),
+			json!({"run_id":run.id, "revision":revision,"reasons":reasons,"document":value.document,"request":input.get("request")}),
 		)
 		.await?;
 	Ok(json!({"revision":revision,"violations":[]}))

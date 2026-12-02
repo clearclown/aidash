@@ -207,7 +207,7 @@ impl CollaborationManagement {
 			return Err(Error::Forbidden);
 		};
 		scope
-			.message_keyed(id, &input.content, input.idempotency_key)
+			.message_with_team(id, &input.content, input.idempotency_key, Some(&f))
 			.await?;
 		Ok(SentResponse { sent: true })
 	}

@@ -74,6 +74,8 @@ pub struct Card {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub shape: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub why: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub participant_count: Option<u32>,
 	pub requester: String,
 	pub column: Column,

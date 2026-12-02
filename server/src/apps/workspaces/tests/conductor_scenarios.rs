@@ -167,11 +167,10 @@ impl Scenario {
 				run.phase(),
 				run.error
 			);
-			assert!(
-				worker.worker_once().await.unwrap(),
-				"Run stopped at {:?}",
-				run.state
-			);
+			// Task-return activations coalesce for two seconds before becoming claimable.
+			if !worker.worker_once().await.unwrap() {
+				tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+			}
 		}
 		panic!("Conductor did not reach the expected state");
 	}
@@ -363,7 +362,7 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let team = document(&["thread_read"]);
+	let team = document(&["thread_read", "human_request"]);
 	let mut bad = document(&["not_bound"]);
 	bad["participants"][0]["secrets"] = json!(["not_available"]);
 	bad["shape"]["why"] = json!("");
@@ -377,6 +376,10 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 			call(
 				"work_handoff",
 				json!({"instruction":"Check the report for errors."}),
+			),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Which edition?"}),
 			),
 			say("No errors found."),
 			say("The report is correct."),
@@ -455,19 +458,52 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 			.iter()
 			.any(|c| c["thread_id"] == json!(scenario.thread)
 				&& c["shape"] == "one"
+				&& c["why"] == "standard"
 				&& c["participant_count"] == 1),
 		"{board}"
 	);
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
+	let mut answered = false;
 	for _ in 0..50 {
 		let active = scenario.card().await;
+		if !answered && active["participants"][0]["open_questions"] == 1 {
+			assert_eq!(active["participants"][0]["state"], "waiting_on_person");
+			let mut tx = scenario
+				.runtime
+				.store
+				.pool
+				.fixture_driver()
+				.begin()
+				.await
+				.unwrap();
+			sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+				.execute(&mut *tx)
+				.await
+				.unwrap();
+			let q:Uuid=sqlx::query_scalar("SELECT pending_human_request_id FROM task_executions WHERE task_id = $1 AND pending_human_request_id IS NOT NULL")
+                .bind(child).fetch_one(&mut *tx).await.unwrap();
+			tx.commit().await.unwrap();
+			let (status, body) = common::post(
+				&scenario.app,
+				&scenario.token,
+				&format!("/api/human-requests/{q}/answer"),
+				json!({"edition":"current"}),
+			)
+			.await;
+			assert_eq!(status, 200, "{body}");
+			answered = true;
+		}
 		if active["participants"][0]["current_work"].is_null() {
 			break;
 		}
 		assert!(worker.worker_once().await.unwrap());
 	}
+	assert!(
+		answered,
+		"The participant question was not visible on the Card"
+	);
 	assert!(scenario.card().await["participants"][0]["current_work"].is_null());
 	assert_eq!(
 		scenario.attempts().await,
@@ -478,6 +514,48 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 	let card = scenario.card().await;
 	assert_eq!(card["topology"]["revision"], 1);
 	assert_eq!(card["participants"][0]["id"], "worker");
+	assert_eq!(card["participants"][0]["open_questions"], 0);
+	assert_eq!(card["thread_ids"], json!({}));
+	// Later team runtimes publish the readable nested links and remote returns on the
+	// revision. Exercise the read contract independently of a cross-Node execution.
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let (mut stored, nested): (Value, Uuid) = sqlx::query_as(
+        "SELECT t.topology, s.thread_id FROM threads t JOIN subnodes s ON s.id = (t.topology->>'subnode')::uuid WHERE t.id = $1")
+        .bind(scenario.thread).fetch_one(&mut *tx).await.unwrap();
+	stored["document"]["participants"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({"id":"peer","node":"remote","role":"Check","why":"External service"}));
+	let thread = |name: &str| json!({"id":name,"participants":["worker","peer"],"writers":["worker"],"ask":[],"pass":[],"why":"Updates"});
+	stored["document"]["threads"] = json!([thread("exchange"), thread("missing")]);
+	stored["runtime"] = json!({});
+	stored["runtime"]["links"] =
+		json!({"exchange":nested,"missing":Uuid::new_v4(),"removed":Uuid::new_v4()});
+
+	sqlx::query("UPDATE threads SET topology = $1 WHERE id = $2")
+		.bind(stored)
+		.bind(scenario.thread)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let projection = scenario.card().await;
+	assert_eq!(projection["thread_ids"], json!({"exchange":nested}));
+	assert_eq!(
+		projection["participants"][1],
+		json!({"id":"peer","state":"asleep","result":null})
+	);
 	assert_eq!(
 		card["conductor"]["goal"]["verdicts"]
 			.as_array()
@@ -520,6 +598,7 @@ async fn an_archived_card_refuses_a_message_before_the_judge(
 	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
 		.await
 		.unwrap();
+	assert_eq!(scenario.card().await["can_write"], false);
 	let before = scenario.requests.lock().unwrap().len();
 	let (status, msg) = common::post(
 		&scenario.app,
@@ -1270,6 +1349,42 @@ async fn graph_edit_is_a_request_and_history_starts_before_the_team(
 	edit["reason"] = json!("Use the reviewer.");
 	let (status, posted) = common::post(&scenario.app, &scenario.token, &path, edit).await;
 	assert_eq!(status, 200, "{posted}");
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let rows:Vec<(Uuid,String,Option<Uuid>)>=sqlx::query_as("SELECT id, content, run_id FROM messages WHERE thread_id=$1 AND content LIKE 'The person edited the team%'")
+        .bind(scenario.thread).fetch_all(&mut *tx).await.unwrap();
+	assert_eq!(rows.len(), 1);
+	assert_eq!(json!(rows[0].0), posted["message_id"]);
+	assert!(rows[0].2.is_none());
+	for expected in [
+		"Revision they started from: 0",
+		"What they changed:",
+		"Add review.",
+		"The structure they want:",
+		"Their reason: Use the reviewer.",
+		"What the editor's check found:",
+	] {
+		assert!(rows[0].1.contains(expected), "{expected}");
+	}
+	let inputs: i64 =
+		sqlx::query_scalar("SELECT count(*) FROM run_inputs WHERE run_id=$1 AND message_id=$2")
+			.bind(scenario.run)
+			.bind(rows[0].0)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+	assert_eq!(inputs, 1);
+	tx.commit().await.unwrap();
 	assert!(scenario.card().await["topology"].is_null());
 	let (status, page) =
 		common::get(&scenario.app, &scenario.token, &format!("{base}/history")).await;
@@ -1284,4 +1399,226 @@ async fn graph_edit_is_a_request_and_history_starts_before_the_team(
 			.count(),
 		1
 	);
+	let (status, _)=common::post(&scenario.app,&scenario.token,&path,json!({
+        "expected_revision":0,"document":document(&[]),"changes":[{"path":"/shape","before":null,"after":{"one":"worker"}}],
+        "reason":"One reviewer is enough.","summary":"Try one reviewer."
+    })).await;
+	assert_eq!(status, 200);
+	let mut ids = std::collections::BTreeSet::new();
+	let mut cursor = None;
+	let mut requests = 0;
+	loop {
+		let suffix = cursor.map_or(String::new(), |v| format!("&cursor={v}"));
+		let (status, page) = common::get(
+			&scenario.app,
+			&scenario.token,
+			&format!("{base}/history?limit=1{suffix}"),
+		)
+		.await;
+		assert_eq!(status, 200);
+		let marks = page["events"].as_array().unwrap();
+		assert!(marks.len() <= 1);
+		for mark in marks {
+			assert!(ids.insert(mark["id"].as_str().unwrap().to_owned()));
+			requests += usize::from(mark["kind"] == "topology_request");
+		}
+		let Some(next) = page["next_cursor"].as_str() else {
+			break;
+		};
+		let next: i64 = next.parse().unwrap();
+		assert!(next > cursor.unwrap_or(0));
+		cursor = Some(next);
+	}
+	assert_eq!(requests, 2);
+}
+
+#[rstest::rstest]
+#[case::tree("tree")]
+#[case::ring("ring")]
+#[case::mesh("mesh")]
+#[case::board("board")]
+#[case::parallel("parallel")]
+#[case::parallel_into_one_critic("series")]
+#[case::substituted_spoke("substitute")]
+#[case::loop_body("loop")]
+#[case::overlay("overlay")]
+#[tokio::test]
+async fn composed_team_returns_to_the_conductor(
+	#[case] name: &str,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let cases: Vec<Value> = serde_json::from_str(include_str!(concat!(
+		env!("CARGO_MANIFEST_DIR"),
+		"/../crates/aidash-domain/src/topology/tests/runtime_cases.json"
+	)))
+	.unwrap();
+	let case = cases.iter().find(|c| c["name"] == name).unwrap();
+	let mut script = vec![
+		call("goal_propose", json!({"goal":"Check the report."})),
+		call(
+			"topology_apply",
+			json!({"document":case["document"].to_string()}),
+		),
+		call("work_handoff", json!({"instruction":"Check the report."})),
+	];
+	for step in case["steps"].as_array().unwrap() {
+		let fields: Vec<_> = step.as_str().unwrap().split(':').collect();
+		script.push(match fields.as_slice() {
+			["ask", link, to] => call(
+				"ask",
+				json!({"thread":format!("link-{link}"),"to":to,"content":"Check this section."}),
+			),
+			["pass"] => call("pass", json!({"content":"Section checked."})),
+			["return"] => call("work_return", json!({"content":"Results checked."})),
+			_ => panic!("Unknown fixture step {step}"),
+		});
+	}
+	script.extend([
+		say("Results checked."),
+		say(r#"{"verdict":"met","reason":"Results checked."}"#),
+	]);
+	let scenario = Scenario::open(&fixture, false, script).await;
+	scenario.advance_until(|r| r.recovery.team_wait).await;
+	let count = scenario.attempts().await;
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	for _ in 0..200 {
+		let run = scenario
+			.runtime
+			.store
+			.run(&TEST_FIXTURE, scenario.run)
+			.await
+			.unwrap();
+		if !run.recovery.team_wait {
+			break;
+		}
+		assert_eq!(scenario.attempts().await, count);
+		assert!(worker.worker_once().await.unwrap());
+	}
+	scenario.until(RunPhase::Completed).await;
+	assert!(scenario.responses.lock().unwrap().is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair_are_refused(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let cases: Vec<Value> = serde_json::from_str(include_str!(concat!(
+		env!("CARGO_MANIFEST_DIR"),
+		"/../crates/aidash-domain/src/topology/tests/runtime_cases.json"
+	)))
+	.unwrap();
+	let doc = &cases.iter().find(|c| c["name"] == "tree").unwrap()["document"];
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":doc.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			call(
+				"ask",
+				json!({"thread":"link-ab","to":"c","content":"This pair is undeclared."}),
+			),
+			call(
+				"topology_request",
+				json!({"reason":"A single reviewer would suffice."}),
+			),
+		],
+	)
+	.await;
+	scenario.advance_until(|r| r.recovery.team_wait).await;
+	let before = scenario.attempts().await;
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let mut request = None;
+	for _ in 0..60 {
+		let mut tx = scenario
+			.runtime
+			.store
+			.pool
+			.fixture_driver()
+			.begin()
+			.await
+			.unwrap();
+		sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		request=sqlx::query_scalar::<_,Uuid>("SELECT (data->>'message_id')::uuid FROM events WHERE kind='topology.requested' AND thread_id IN (SELECT id FROM threads WHERE card_thread_id=$1)").bind(scenario.thread).fetch_optional(&mut *tx).await.unwrap();
+		tx.commit().await.unwrap();
+		if request.is_some() {
+			break;
+		}
+		assert_eq!(scenario.attempts().await, before);
+		assert!(worker.worker_once().await.unwrap());
+	}
+	let request = request.expect("Participant sent the Conductor its reason");
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let lead: Uuid = sqlx::query_scalar(
+		"SELECT (topology->'runtime'->'members'->'a'->>'run')::uuid FROM threads WHERE id=$1",
+	)
+	.bind(scenario.thread)
+	.fetch_one(&mut *tx)
+	.await
+	.unwrap();
+	let invalid_posts:i64=sqlx::query_scalar("SELECT count(*) FROM messages WHERE content=$1 AND thread_id IN (SELECT id FROM threads WHERE card_thread_id=$2)")
+        .bind("This pair is undeclared.").bind(scenario.thread).fetch_one(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(invalid_posts, 0);
+	// Keep the caller's work outstanding while the Conductor handles the request.
+	scenario
+		.runtime
+		.store
+		.control(&TEST_FIXTURE, lead, aidash_domain::RunControlAction::Pause)
+		.await
+		.unwrap();
+	let mut replacement = document(&[]);
+	replacement["shape"]["why"] = json!("The requester asked for one reviewer.");
+	replacement["why_entry_exit"] = json!("All checks would go to the new reviewer.");
+	scenario.responses.lock().unwrap().extend([
+		call(
+			"topology_apply",
+			json!({"document":replacement.to_string(),"revision":1,"request":request}),
+		),
+		call(
+			"human_request",
+			json!({"kind":"question","prompt":"The original Participant still holds work."}),
+		),
+	]);
+	for _ in 0..60 {
+		if scenario.requests.lock().unwrap().iter().any(|q| {
+			q["messages"]
+				.to_string()
+				.contains("unfinished work cannot be removed")
+		}) {
+			break;
+		}
+		assert!(worker.worker_once().await.unwrap());
+	}
+	assert!(scenario.attempts().await > before);
+	assert_eq!(scenario.card().await["topology"]["revision"], 1);
+	assert!(scenario.requests.lock().unwrap().iter().any(|q| {
+		q["messages"]
+			.to_string()
+			.contains("unfinished work cannot be removed")
+	}));
 }

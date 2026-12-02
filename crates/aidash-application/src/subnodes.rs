@@ -104,7 +104,8 @@ pub async fn create(
 	}
 	let mut member_ids = BTreeSet::new();
 	for member in &input.members {
-		if !member_ids.insert(&member.id) {
+		let version = input.leader.is_none().then_some(member.version.as_str());
+		if !member_ids.insert((&member.id, version)) {
 			return Err(refused(subnodes::Refusal::DuplicateMember(
 				member.id.clone(),
 			)));

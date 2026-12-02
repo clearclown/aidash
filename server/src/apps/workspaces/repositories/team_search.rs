@@ -72,27 +72,66 @@ pub(crate) async fn search(
 	}
 	let old = access.context.clone();
 	access.context["subnode_read_threads"] = json!(ids);
-	let result=async {
-        let limit=input["limit"].as_u64().unwrap_or(5).clamp(1,20) as usize;
-        let mut readable=vec![];
-        for id in ids {
-            if let Ok(thread)=access.thread(id).await && access.decide(&thread,"thread.read").await? && access.decide(&thread,"semantic.search").await? {readable.push(id);}
-        }
-        if readable.is_empty(){return Ok(vec![]);}
-        let rows:Vec<Message>=crate::database::query_as(&Query::select().column(ColumnRef::Asterisk).from(Alias::new("messages"))
-            .and_where(Expr::col("thread_id").is_in(readable.into_iter().map(Expr::value)))
-            .and_where(reinhardt::query::SimpleExpr::CustomWithExpr("strpos(lower(content), lower(?)) > 0".into(),vec![Expr::value(query).into()]))
-            .order_by(Alias::new("created_at"),Order::Desc).order_by(Alias::new("id"),Order::Desc).limit(100).to_string(PostgresQueryBuilder)).fetch_all(&mut **access.tx).await?;
-        let mut hits=vec![];
-        for message in rows {
-            if access.message_visible(&message).await? {
-                crate::apps::identity::models::AuthorizationRunRead::record_sources(&mut **access.tx,run.id,message.thread_id,&[("message".into(),message.id)]).await?;
-                hits.push(json!({"thread_id":message.thread_id,"message_id":message.id,"content":message.content.chars().take(512).collect::<String>()}));
-                if hits.len()==limit {break;}
-            }
-        }
-        Ok(hits)
-    }.await;
+	let result = read_hits(access, run, input, query, ids).await;
 	access.context = old;
 	result.map(Some)
+}
+
+async fn read_hits(
+	access: &mut Access,
+	run: &Run,
+	input: &Value,
+	query: &str,
+	ids: Vec<Uuid>,
+) -> Result<Vec<Value>> {
+	let limit = input["limit"].as_u64().unwrap_or(5).clamp(1, 20) as usize;
+	let mut readable = vec![];
+	for id in ids {
+		let thread = match access.thread(id).await {
+			Ok(thread) => thread,
+			Err(crate::Error::NotFound(_) | crate::Error::Forbidden) => continue,
+			Err(error) => return Err(error),
+		};
+		if access.decide(&thread, "thread.read").await?
+			&& access.decide(&thread, "semantic.search").await?
+		{
+			readable.push(id);
+		}
+	}
+	if readable.is_empty() {
+		return Ok(vec![]);
+	}
+	let rows: Vec<Message> = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("messages"))
+			.and_where(Expr::col("thread_id").is_in(readable.into_iter().map(Expr::value)))
+			.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
+				"strpos(lower(content), lower(?)) > 0".into(),
+				vec![Expr::value(query).into()],
+			))
+			.order_by(Alias::new("created_at"), Order::Desc)
+			.order_by(Alias::new("id"), Order::Desc)
+			.limit(100)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **access.tx)
+	.await?;
+	let mut hits = vec![];
+	for message in rows {
+		if access.message_visible(&message).await? {
+			crate::apps::identity::models::AuthorizationRunRead::record_sources(
+				&mut **access.tx,
+				run.id,
+				message.thread_id,
+				&[("message".into(), message.id)],
+			)
+			.await?;
+			hits.push(json!({"thread_id":message.thread_id,"message_id":message.id,"content":message.content.chars().take(512).collect::<String>()}));
+			if hits.len() == limit {
+				break;
+			}
+		}
+	}
+	Ok(hits)
 }

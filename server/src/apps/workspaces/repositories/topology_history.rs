@@ -1,7 +1,9 @@
 //! Replay pages use the event sequence as their cursor. Every Frame is
 //! projected under the current reader's lease, including historical members.
-use super::topology::{CardTopology, Participant, State, TeamDocument};
-use crate::{Error, Result, authorization::access::Access, database::native};
+use super::topology::{
+	CardTopology, Conductor, Participant, ParticipantActivity, State, TeamDocument,
+};
+use crate::{Error, Result, authorization::access::Access};
 use aidash_domain::{Event, RunMetadata, Thread};
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
@@ -9,12 +11,13 @@ use reinhardt::query::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use uuid::Uuid;
 
 #[derive(Deserialize, JsonSchema)]
 pub(crate) struct HistoryQuery {
 	pub cursor: Option<i64>,
+	#[schemars(range(min = 1, max = 100))]
+	pub limit: Option<u16>,
 }
 #[derive(Serialize, JsonSchema)]
 pub(crate) struct HistoryPage {
@@ -37,7 +40,16 @@ struct Mark {
 fn initial(conducted: bool) -> CardTopology {
 	CardTopology {
 		conducted,
-		conductor: None,
+		conductor: conducted.then(|| Conductor {
+			model: None,
+			state: State::Awake,
+			goal: super::goals::Detail {
+				goal: None,
+				edits: vec![],
+				verdicts: vec![],
+			},
+			cost_nanocredits: None,
+		}),
 		topology: None,
 		participants: vec![],
 		thread_ids: Default::default(),
@@ -57,12 +69,73 @@ async fn frame(
 	access: &mut Access,
 	id: Uuid,
 	sequence: i64,
+	at: DateTime<Utc>,
 	conducted: bool,
 ) -> Result<CardTopology> {
 	let mut frame = initial(conducted);
-	let update: Option<Value> = native::query_scalar(
+	if let Some(conductor) = &mut frame.conductor {
+		let mut roots = Query::select();
+		roots
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(id)))
+			.and_where(Expr::col("parent_id").is_null());
+		if sequence == 0 {
+			roots.order_by(Alias::new("created_at"), Order::Asc);
+		} else {
+			roots
+				.and_where(Expr::col("created_at").lte(at))
+				.order_by(Alias::new("created_at"), Order::Desc);
+		}
+		let root: Option<aidash_domain::Task> =
+			crate::database::query_as(&roots.limit(1).to_string(PostgresQueryBuilder))
+				.fetch_optional(&mut **access.tx)
+				.await?;
+		if let Some(task) = root
+			&& access.task_visible(&task).await?
+		{
+			conductor.model = task.task_model.clone();
+			let mut goal = super::goals::detail(&mut **access.tx, &task).await?;
+			goal.edits.retain(|e| e.edited_at <= at);
+			let readable = super::topology::runs(access, task.id).await?;
+			goal.verdicts
+				.retain(|v| v.judged_at <= at && readable.iter().any(|run| run.id == v.run_id));
+			conductor.cost_nanocredits = super::topology::cost_at(
+				access,
+				readable.into_iter().map(|r| r.id).collect(),
+				Some(at),
+			)
+			.await?;
+			goal.goal = goal.edits.last().and_then(|e| e.goal.clone());
+			conductor.goal = goal;
+			let event: Option<Event> = crate::database::query_as(
+				&Query::select()
+					.column(ColumnRef::Asterisk)
+					.from(Alias::new("events"))
+					.and_where(Expr::col("thread_id").eq(Expr::value(id)))
+					.and_where(Expr::col("sequence").lte(sequence))
+					.and_where(Expr::cust("data ->> 'task_id'").eq(task.id.to_string()))
+					.and_where(
+						Expr::cust("data ->> 'phase'")
+							.is_not_null()
+							.or(Expr::col("kind").eq("human.requested")),
+					)
+					.order_by(Alias::new("sequence"), Order::Desc)
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut **access.tx)
+			.await?;
+			if let Some(e) = event
+				&& access.event_visible(&e).await?
+			{
+				conductor.state = member_state(e.data["phase"].as_str().unwrap_or(""), &e.kind);
+			}
+		}
+	}
+	let update: Option<Event> = crate::database::query_as(
 		&Query::select()
-			.column(Alias::new("data"))
+			.column(ColumnRef::Asterisk)
 			.from(Alias::new("events"))
 			.and_where(Expr::col("thread_id").eq(Expr::value(id)))
 			.and_where(Expr::col("kind").eq("topology.updated"))
@@ -71,15 +144,64 @@ async fn frame(
 			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut **access.tx)
+	.fetch_optional(&mut **access.tx)
 	.await?;
 	let Some(update) = update else {
 		return Ok(frame);
 	};
+	if !access.event_visible(&update).await? {
+		return Ok(frame);
+	}
+	let update = update.data;
+	if let Some(links) = update["links"].as_object() {
+		for (name, value) in links {
+			if let Some(id) = value.as_str().and_then(|s| s.parse::<Uuid>().ok())
+				&& access.allowed(id, "thread.read").await?
+			{
+				frame
+					.thread_ids
+					.get_or_insert_with(Default::default)
+					.insert(name.clone(), id);
+			}
+		}
+	}
 	let doc: aidash_domain::topology::Topology =
 		serde_json::from_value(update["document"].clone())?;
+	let children = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("card_thread_id").eq(Expr::value(id)))
+		.to_owned();
+	let activity: Option<Event> = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("events"))
+			.and_where(
+				Expr::col("thread_id")
+					.eq(Expr::value(id))
+					.or(Expr::col("thread_id").in_subquery(children)),
+			)
+			.and_where(Expr::col("kind").eq("topology.work"))
+			.and_where(Expr::col("sequence").lte(sequence))
+			.and_where(Expr::cust("data ->> 'revision'").eq(update["revision"].to_string()))
+			.order_by(Alias::new("sequence"), Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **access.tx)
+	.await?;
+	let held = if let Some(e) = activity
+		&& access.event_visible(&e).await?
+	{
+		serde_json::from_value::<Vec<String>>(e.data["held"].clone())?
+	} else {
+		Vec::new()
+	};
 	for person in &doc.participants {
 		let mut state = State::Asleep;
+		let mut current_work = None;
+		let mut cost = None;
+		let mut open_questions = 0;
 		if let Some(id) = update["runs"][person.id()]
 			.as_str()
 			.and_then(|s| s.parse::<Uuid>().ok())
@@ -96,6 +218,43 @@ async fn frame(
 			if let Some(run) = run
 				&& access.run_visible(&run).await?
 			{
+				cost = super::topology::cost_at(access, vec![id], Some(at)).await?;
+				let last_question: Option<Event> = crate::database::query_as(
+					&Query::select()
+						.column(ColumnRef::Asterisk)
+						.from(Alias::new("events"))
+						.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+						.and_where(Expr::col("sequence").lte(sequence))
+						.and_where(Expr::cust("data ->> 'run_id'").eq(id.to_string()))
+						.and_where(Expr::col("kind").is_in(["human.requested", "human.answered"]))
+						.order_by(Alias::new("sequence"), Order::Desc)
+						.limit(1)
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_optional(&mut **access.tx)
+				.await?;
+				if let Some(event) = last_question
+					&& event.kind == "human.requested"
+					&& access.event_visible(&event).await?
+				{
+					let question: aidash_domain::HumanRequest = serde_json::from_value(event.data)?;
+					if !matches!(question.kind.as_str(), "APPROVAL_REQUIRED" | "CONFIRMATION")
+						&& access.human_visible(&question).await?
+					{
+						open_questions = 1;
+					}
+				}
+
+				if held.iter().any(|p| p == person.id()) {
+					let task = super::goals::task(&mut **access.tx, run.task_id, false).await?;
+					if access.task_visible(&task).await? {
+						current_work = Some(super::topology::Work {
+							id: task.id,
+							title: task.title,
+							status: aidash_domain::TaskStatus::Running,
+						});
+					}
+				}
 				let event: Option<Event> = crate::database::query_as(
 					&Query::select()
 						.column(ColumnRef::Asterisk)
@@ -103,7 +262,11 @@ async fn frame(
 						.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
 						.and_where(Expr::col("sequence").lte(sequence))
 						.and_where(Expr::cust("data ->> 'run_id'").eq(id.to_string()))
-						.and_where(Expr::cust("data ->> 'phase'").is_not_null())
+						.and_where(
+							Expr::cust("data ->> 'phase'")
+								.is_not_null()
+								.or(Expr::col("kind").eq("human.requested")),
+						)
 						.order_by(Alias::new("sequence"), Order::Desc)
 						.limit(1)
 						.to_string(PostgresQueryBuilder),
@@ -117,12 +280,15 @@ async fn frame(
 				}
 			}
 		}
-		frame.participants.push(Participant {
-			id: person.id().into(),
-			state,
-			current_work: None,
-			cost_nanocredits: None,
-		});
+		frame
+			.participants
+			.push(ParticipantActivity::Local(Participant {
+				open_questions,
+				id: person.id().into(),
+				state,
+				current_work,
+				cost_nanocredits: cost,
+			}));
 	}
 	frame.topology = Some(TeamDocument {
 		revision: update["revision"]
@@ -138,6 +304,10 @@ pub(crate) async fn history(
 	id: Uuid,
 	query: HistoryQuery,
 ) -> Result<HistoryPage> {
+	let limit = query.limit.unwrap_or(50);
+	if !(1..=100).contains(&limit) || query.cursor.is_some_and(|cursor| cursor < 0) {
+		return Err(Error::Invalid("Invalid history limit or cursor.".into()));
+	}
 	if !access.allowed(id, "thread.read").await? {
 		return Err(Error::NotFound("Thread".into()));
 	}
@@ -175,7 +345,9 @@ pub(crate) async fn history(
 					"topology.updated",
 					"topology.requested",
 					"topology.verdict",
+					"topology.work",
 					"human.requested",
+					"human.answered",
 				])
 				.or(Expr::col("kind")
 					.like("execution.%")
@@ -183,13 +355,13 @@ pub(crate) async fn history(
 		)
 		.and_where(Expr::col("sequence").gt(query.cursor.unwrap_or(0)))
 		.order_by(Alias::new("sequence"), Order::Asc)
-		.limit(51)
+		.limit(u64::from(limit) + 1)
 		.to_string(PostgresQueryBuilder);
 	let mut events: Vec<Event> = crate::database::query_as(&sql)
 		.fetch_all(&mut **access.tx)
 		.await?;
-	let more = events.len() > 50;
-	events.truncate(50);
+	let more = events.len() > usize::from(limit);
+	events.truncate(usize::from(limit));
 	let next_cursor = events
 		.last()
 		.filter(|_| more)
@@ -199,7 +371,15 @@ pub(crate) async fn history(
 		let Some(source) = event.thread_id else {
 			continue;
 		};
-		if !access.allowed(source, "thread.read").await? || !access.event_visible(&event).await? {
+		if !access.allowed(source, "thread.read").await? {
+			continue;
+		}
+		// Person-authored edits are authorized by their message below. Other
+		// events inherit the run and its recorded sources.
+		let person_edit = event.kind == "topology.requested"
+			&& event.data["run_id"].is_null()
+			&& event.data["message_id"].is_string();
+		if !person_edit && !access.event_visible(&event).await? {
 			continue;
 		}
 		if let Some(message) = event.data["message_id"]
@@ -231,24 +411,35 @@ pub(crate) async fn history(
 			_ if event.data["phase"] == "FAILED" => "failure",
 			_ => "participant_state",
 		};
-		let snapshot = frame(access, id, event.sequence, conducted).await?;
-		let reasons = if kind == "topology_update" {
-			snapshot
-				.topology
-				.iter()
-				.flat_map(|t| {
-					std::iter::once(t.document.shape.why().to_owned())
-						.chain(t.document.participants.iter().map(|p| p.why().to_owned()))
-						.chain(t.document.threads.iter().map(|l| l.why.clone()))
-						.chain(std::iter::once(t.document.why_entry_exit.clone()))
-				})
-				.collect()
+		let snapshot = frame(access, id, event.sequence, event.created_at, conducted).await?;
+		let reasons = event.data["reasons"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter_map(|v| v.as_str().map(str::to_owned))
+			.collect();
+		let request = if kind == "topology_update" {
+			if let Some(request_id) = event.data["request"]
+				.as_str()
+				.and_then(|v| v.parse::<Uuid>().ok())
+			{
+				crate::authorization::execution::conductor::teams::request_message(
+					access, id, request_id,
+				)
+				.await?
+				.map(|message| message.content)
+			} else {
+				None
+			}
 		} else {
-			vec![]
+			event.data["reason"].as_str().map(str::to_owned)
 		};
 		let summary = event.data["summary"]
 			.as_str()
 			.or_else(|| event.data["prompt"].as_str())
+			.or_else(|| event.data["error"].as_str())
+			.or_else(|| event.data["delivery_error"].as_str())
+			.or_else(|| event.data["phase"].as_str())
 			.unwrap_or(&event.kind)
 			.to_owned();
 		marks.push(Mark {
@@ -256,17 +447,14 @@ pub(crate) async fn history(
 			at: event.created_at,
 			kind: kind.into(),
 			summary,
-			request: event.data["request"]
-				.as_str()
-				.or_else(|| event.data["reason"].as_str())
-				.map(str::to_owned),
+			request,
 			reasons,
 			snapshot,
 		});
 	}
 	Ok(HistoryPage {
 		started_at: thread.created_at,
-		initial: initial(conducted),
+		initial: frame(access, id, 0, thread.created_at, conducted).await?,
 		events: marks,
 		next_cursor,
 	})
