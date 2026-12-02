@@ -97,6 +97,19 @@ function CardColumn({ node, column, open }: Props & { column: Column }) {
                 </span>
                 <span className="break-words font-medium">{card.title}</span>
               </button>
+              {card.why && <p className="line-clamp-2 text-sm">{card.why}</p>}
+              {(card.shape || card.participant_count != null) && (
+                <p className="text-sm">
+                  {[
+                    card.shape,
+                    card.participant_count != null
+                      ? t("topMembers") + " · " + card.participant_count
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </p>
+              )}
               {column === "ended" && card.ending && (
                 <span className="w-fit rounded border border-border px-2 py-0.5 text-xs">
                   {t(`kanban_${card.ending}`)}

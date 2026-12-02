@@ -84,3 +84,27 @@ export const sendRequest = (id: string, request: EditRequest) =>
     method: "POST",
     body: JSON.stringify(request),
   });
+export const startThread = (
+  tenant: string | null,
+  input: {
+    request: string;
+    node?: string;
+    saved_topology?: { id: string; version: string };
+    task_model?: import("../task-model").TaskModel;
+  },
+) =>
+  apiFetch<{ id: string }>(
+    tenant
+      ? "/api/tenants/" + encodeURIComponent(tenant) + "/configurator/threads"
+      : "/api/threads",
+    { method: "POST", body: JSON.stringify(input) },
+  );
+const modelPath = (tenant: string) =>
+  "/api/tenants/" + encodeURIComponent(tenant) + "/conductor-model";
+export const readDefault = (tenant: string, signal: AbortSignal) =>
+  apiFetch<{ task_model: TaskModel | null }>(modelPath(tenant), { signal });
+export const writeDefault = (tenant: string, model: TaskModel | null) =>
+  apiFetch(modelPath(tenant), {
+    method: "PUT",
+    body: JSON.stringify({ task_model: model }),
+  });

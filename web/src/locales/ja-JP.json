@@ -1,4 +1,12 @@
 {
+  "topSaved": "保存済みトポロジー",
+  "topDesign": "コンダクターに設計を任せる",
+  "topModel": "コンダクターのモデル（任意）",
+  "topDefaultModel": "Tenant 設定のコンダクター既定モデル",
+  "topBoth": "モデル ID とバージョンを入力してください。",
+  "topModelId": "コンダクターモデル ID",
+  "topModelVersion": "コンダクターモデルのバージョン",
+  "topMembers": "参加者",
   "topEdit": "トポロジーを編集",
   "topDocument": "トポロジー文書",
   "topSend": "トポロジー変更を依頼",

@@ -279,9 +279,7 @@ export function OperationsDialog({
               <RequestForm
                 data={data}
                 submit={submit}
-                initialAgent={
-                  d.entity ? `${d.entity.id}@${d.entity.version}` : undefined
-                }
+                configurator={Boolean(d.entity)}
               />
             )}
             {d.kind === "task" && (
