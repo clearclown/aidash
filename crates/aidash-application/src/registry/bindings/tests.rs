@@ -103,6 +103,12 @@ impl Catalog {
 			previous.version = "1.0.0".into();
 			self.insert(previous);
 		}
+		if operation == "human_request" {
+			// The declaration from before stage 3 added the person Participant.
+			let mut previous = self.entries[&reference].clone();
+			previous.version = "1.0.0".into();
+			self.insert(previous);
+		}
 		reference
 	}
 	fn bundle(&mut self, id: &str, members: Vec<QualifiedRef>) -> QualifiedRef {
@@ -379,6 +385,7 @@ async fn previously_normalized_agent_resolves_without_rewriting_its_builtin_bind
 				| "aidash.file_read"
 				| "aidash.file_search"
 				| "aidash.workspace_wait"
+				| "aidash.human_request"
 		) {
 			binding.binding.target.version = "1.0.0".into();
 		}

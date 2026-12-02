@@ -581,8 +581,6 @@ impl Entry {
 /// rule that a pinned tool does not change. `workspace_wait` 1.0.0 binds as
 /// 1.1.0 on the same grounds: 1.1.0 only adds the optional `on_trigger` and a
 /// longer maximum wait (#1011, lead's call recorded in PR #1014).
-/// `human_request` 1.0.0 binds as 1.1.0 for the same reason: 1.1.0 only adds
-/// the optional person Participant, so an earlier call behaves the same.
 /// `workspace_read` keeps its pins: its versions decide whether an Agent can
 /// select a Thread Attachment at all.
 fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedBinding> {
@@ -594,7 +592,6 @@ fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedB
 				("aidash.workspace_message", "1.0.1")
 					| ("aidash.workspace_search", "1.0.0")
 					| ("aidash.workspace_wait", "1.0.0")
-					| ("aidash.human_request", "1.0.0")
 			) {
 			target.version = "1.1.0".into();
 		}
