@@ -227,6 +227,9 @@ pub(crate) async fn system_changes(
 				"sys",
 				"dev",
 				"run",
+				"tmp",
+				".aidash-helpers",
+				"var/lib/docker",
 				"var/cache/aidash-packages",
 			]
 			.iter()

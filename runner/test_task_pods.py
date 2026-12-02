@@ -641,10 +641,15 @@ class TaskLayerFoldTests(TestCase):
         meta = dict(mode=0o640, uid=os.getuid(), gid=os.getgid(), mtime=12, xattrs={})
         layout = {
             'etc/setting': dict(meta, kind='file', digest=content),
+            'work': dict(meta, kind='opaque', mode=0o750),
             'work/readme': dict(meta, kind='file', digest=content),
         }
         (source / 'layout.json').write_text(json.dumps(layout))
-        result = inherited_lower(volume, cache, {'digest': inherited}, base)
+        (cache / base / 'work/new').write_bytes(b'rebased')
+        with patch('task_layer.os.setxattr', create=True) as set_attr:
+            result = inherited_lower(volume, cache, {'digest': inherited}, base)
+        self.assertEqual(set_attr.call_args.args[1:], ('trusted.overlay.opaque', b'y'))
+        self.assertEqual((result / 'work/new').read_bytes(), b'rebased')
         self.assertEqual((result / 'etc/setting').read_bytes(), data)
         self.assertEqual((result / 'work/readme').read_bytes(), b'current work')
         self.assertEqual((result / 'etc/setting').stat().st_mode & 0o777, 0o640)

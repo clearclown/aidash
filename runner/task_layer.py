@@ -135,6 +135,16 @@ def inherited_lower(volume, cache, version, base):
                 raise ValueError('inherited path descends through a non-directory')
     stage = Path(tempfile.mkdtemp(dir=cache_root))
     try:
+        # An opaque directory must hide the image while exposing every file in
+        # the effective work manifest. Seed it before restoring any guest links.
+        opaque_work = {name for name, item in layout.items() if item['kind'] == 'opaque'
+                       and (name == 'work' or name.startswith('work/'))}
+        for name in sorted(opaque_work):
+            if any(parent.as_posix() in opaque_work for parent in Path(name).parents):
+                continue
+            current = cache / base / name
+            if current.is_dir():
+                shutil.copytree(current, stage / name, dirs_exist_ok=True)
         directories = []
         for name, item in sorted(layout.items()):
             path = stage / name
@@ -160,6 +170,7 @@ def inherited_lower(volume, cache, version, base):
                         and (not name.startswith('work/') or
                              (cache / base / first).is_file() and
                              filecmp.cmp(content, cache / base / first, shallow=False))):
+                    path.unlink(missing_ok=True)
                     os.link(stage / first, path, follow_symlinks=False)
                 else:
                     shutil.copyfile(content, path)
@@ -177,7 +188,7 @@ def inherited_lower(volume, cache, version, base):
             apply_metadata(path, item)
         for path, item in reversed(directories):
             apply_metadata(path, item)
-            if item['kind'] == 'opaque' and path != stage / 'work' and stage / 'work' not in path.parents:
+            if item['kind'] == 'opaque':
                 os.setxattr(path, 'trusted.overlay.opaque', b'y', follow_symlinks=False)
         os.rename(stage, output)
     finally:
