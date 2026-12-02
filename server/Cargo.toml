@@ -511,3 +511,11 @@ path = "src/apps/identity/tests/state_statement_count.rs"
 [[test]]
 name = "state_light_runs"
 path = "src/apps/identity/tests/state_light_runs.rs"
+
+[[test]]
+name = "domain_definitions"
+path = "src/apps/registry/tests/domain_definitions.rs"
+
+[[test]]
+name = "domain_duties"
+path = "src/apps/workspaces/tests/domain_duties.rs"
