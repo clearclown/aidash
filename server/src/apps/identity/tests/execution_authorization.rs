@@ -8874,12 +8874,15 @@ impl LateFiles {
 		>::new()));
 		let saved = files.clone();
 		let run = late.member.id;
+		let task = late.member.task_id;
+		let task_prefix = format!("/v3/tasks/{task}/");
 		let router = reinhardt::ServerRouter::new().handler("/{*rest}", upstream_fixtures::any_handler(move |request: reinhardt::Request| {
 			let input = request.json::<Value>().unwrap();
 			assert_eq!(input["scratch_space_id"], json!(space));
 			let mut files = saved.lock().unwrap();
-			let response = match request.uri.path() {
-				"/v2/files/write" => {
+			assert_eq!(input["placement"]["task_id"], json!(task));
+            let response = match request.uri.path().strip_prefix(&task_prefix).unwrap() {
+				"files/write" => {
 					assert_eq!(input["run_id"], json!(run));
 					assert_eq!(input["offset"], 0);
 					assert_eq!(input["final"], true);
@@ -8889,12 +8892,12 @@ impl LateFiles {
 					files.insert(input["path"].as_str().unwrap().to_owned(), bytes);
 					json!({"size":size})
 				}
-				"/v2/files/manifest" => {
+				"files/manifest" => {
 					let path = input["root"].as_str().unwrap();
 					let bytes = files.get(path).expect("a copied file");
 					json!({"files":[{"path":path,"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}],"skipped_symlinks":[],"truncated":false})
 				}
-				"/v2/files/read" => {
+				"files/read" => {
 					let bytes = files.get(input["path"].as_str().unwrap()).expect("a copied file");
 					assert_eq!(input["offset"], 0);
 					json!({"data":STANDARD.encode(bytes),"size":bytes.len(),"next_offset":bytes.len(),"eof":true})
