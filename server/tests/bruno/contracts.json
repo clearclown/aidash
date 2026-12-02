@@ -59694,6 +59694,11 @@
             "additionalProperties": false,
             "description": "A Tenant that never stored settings reads the defaults at revision 0.",
             "properties": {
+              "archived_thread_retention_days": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "lease_recovery_limit": {
                 "description": "Consecutive Lease Recoveries before a Crash Loop Failure: 1 to 20, 5 by\ndefault.",
                 "format": "uint32",
@@ -59714,6 +59719,7 @@
             },
             "required": [
               "lease_recovery_limit",
+              "archived_thread_retention_days",
               "revision",
               "updated_at",
               "updated_by"
@@ -59742,6 +59748,11 @@
             "additionalProperties": false,
             "description": "A Tenant that never stored settings reads the defaults at revision 0.",
             "properties": {
+              "archived_thread_retention_days": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "lease_recovery_limit": {
                 "description": "Consecutive Lease Recoveries before a Crash Loop Failure: 1 to 20, 5 by\ndefault.",
                 "format": "uint32",
@@ -59762,6 +59773,7 @@
             },
             "required": [
               "lease_recovery_limit",
+              "archived_thread_retention_days",
               "revision",
               "updated_at",
               "updated_by"

@@ -32,6 +32,7 @@ impl TenantAdministrations {
 						tx,
 						&tenant,
 						update.lease_recovery_limit,
+						update.archived_thread_retention_days,
 						update.expected_revision,
 						&by.decision_actor(),
 					)
