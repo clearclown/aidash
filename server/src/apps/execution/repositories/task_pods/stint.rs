@@ -90,6 +90,7 @@ async fn reconcile(
 			&& (p.starts_with("shared/") || p.starts_with(".aidash/saved-plugin-data/"));
 		if ours.is_some()
 			&& (aidash_domain::scratch::fold::file_directory_conflict(current, p)
+				|| special.contains("")
 				|| special.contains(p)
 				|| p.match_indices('/').any(|(i, _)| special.contains(&p[..i])))
 		{

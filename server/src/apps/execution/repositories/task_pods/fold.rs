@@ -73,7 +73,21 @@ impl ContentLoader for Loaded {
 	}
 }
 
+fn work_path(path: &str) -> Option<&str> {
+	if path == "work" {
+		Some("")
+	} else {
+		path.strip_prefix("work/")
+	}
+}
+
 fn hidden(entries: &BTreeMap<String, Entry>, path: &str) -> bool {
+	if matches!(
+		entries.get(""),
+		Some(Entry::Opaque | Entry::Deleted | Entry::Unsupported | Entry::File { .. })
+	) {
+		return true;
+	}
 	path.match_indices('/').any(|(i, _)| {
 		matches!(
 			entries.get(&path[..i]),
@@ -164,7 +178,7 @@ async fn apply(
 		.members()
 		.await?
 		.into_iter()
-		.filter_map(|(path, member)| path.strip_prefix("work/").map(|p| (p.to_owned(), member)))
+		.filter_map(|(path, member)| work_path(&path).map(|p| (p.to_owned(), member)))
 		.collect();
 	let entries: BTreeMap<_, _> = members.iter().map(|(p, m)| (p.clone(), m.entry)).collect();
 	let ancestor = load_base(
@@ -590,7 +604,7 @@ pub(super) async fn effective_work(
 		.entries()
 		.await?
 		.into_iter()
-		.filter_map(|(p, e)| p.strip_prefix("work/").map(|p| (p.to_owned(), e)))
+		.filter_map(|(p, e)| work_path(&p).map(|p| (p.to_owned(), e)))
 		.collect();
 	let mut special = std::collections::BTreeSet::new();
 	if let Some(inherited) = &binding.inherited {
@@ -602,7 +616,7 @@ pub(super) async fn effective_work(
 		let meta: BTreeMap<String, serde_json::Value> =
 			serde_json::from_slice(&blob(store, tenant, *layout, MAX_BYTES).await?)?;
 		for (path, item) in meta {
-			if let Some(p) = path.strip_prefix("work/")
+			if let Some(p) = work_path(&path)
 				&& !entries.contains_key(p)
 				&& !hidden(&entries, p)
 				&& matches!(
@@ -709,5 +723,24 @@ mod tests {
 		] {
 			assert!(!selected.contains_key(&excluded), "{excluded}");
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn opaque_work_root_folds_only_owned_missing_paths_as_deletions() {
+		let thread = Uuid::new_v4();
+		let scope = FoldScope::new(thread, None, std::iter::empty());
+		let owned = format!("threads/{thread}/removed");
+		let digest = Digest::from_bytes([1; 32]);
+		let ancestor = Files::from([(owned.clone(), digest), ("unrelated/config".into(), digest)]);
+		let entries = BTreeMap::from([(work_path("work").unwrap().to_owned(), Entry::Opaque)]);
+		let changed = changes(&scope, &ancestor, &entries, &FoldIgnores::default());
+		assert_eq!(changed.len(), 1);
+		assert!(matches!(changed.get(&owned), Some(Entry::Deleted)));
+		assert!(work_path("work-old/entry").is_none());
 	}
 }
