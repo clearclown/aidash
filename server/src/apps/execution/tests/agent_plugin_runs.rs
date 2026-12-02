@@ -64,7 +64,7 @@ fn plugin_files(url: &str) -> Vec<PluginFile> {
 /// Keeps the model's view of each request: the tools it was offered.
 #[derive(Default)]
 struct Model {
-	only_update: AtomicBool,
+	only_tool: Mutex<Option<&'static str>>,
 	sampling_unavailable: AtomicBool,
 	sampling: Mutex<Vec<Value>>,
 	offered: Mutex<Vec<Vec<String>>>,
@@ -103,10 +103,11 @@ impl Model {
 			.iter()
 			.filter(|event| event["kind"] == "tool")
 			.count();
+		let only_tool = *self.only_tool.lock().unwrap();
 		let calls: Vec<Value> = ["lookup", "update"]
 			.into_iter()
+			.filter(|name| only_tool.is_none_or(|only| *name == only))
 			.map(alias)
-			.filter(|name| !self.only_update.load(SeqCst) || *name == alias("update"))
 			.filter(|name| offered.contains(name))
 			.enumerate()
 			.map(|(n, name)| {
@@ -709,6 +710,85 @@ async fn a_run_continues_without_the_tools_of_a_server_that_is_down_and_the_even
 	}
 	assert!(results(&finished).is_empty());
 	assert_eq!(world.mcp.sessions_issued(), 0);
+	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
+	drop(world);
+	cleanup(f, &url, &schema).await;
+}
+
+/// A 429 schedules a retry of the same lookup. The model receives one answer,
+/// whether the server recovers on retry or exhausts the delivery allowance.
+#[rstest::rstest]
+#[case::recovers(true)]
+#[case::exhausted(false)]
+#[tokio::test]
+async fn a_rate_limited_plugin_call_delivers_one_result_to_the_run(
+	#[case] recovers: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: ApplicationFixture,
+) {
+	let world = world(fixture, false).await;
+	*world.model.only_tool.lock().unwrap() = Some("lookup");
+	world.mcp.set_rate_limited(true);
+	let harness = Harness {
+		federation: world.f.clone(),
+	};
+
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+	let mut retries = Vec::new();
+	let finished = loop {
+		harness.worker_once().await.unwrap();
+		let current = world
+			.f
+			.store
+			.run(&TEST_FIXTURE, world.run.id)
+			.await
+			.unwrap();
+		if current.phase().as_str() == "COMPLETED" {
+			break current;
+		}
+		assert!(
+			!matches!(current.phase().as_str(), "FAILED" | "CANCELLED"),
+			"error={:?} state={:?}",
+			current.error,
+			current.state
+		);
+		if let Some(retry) = &current.recovery.retry {
+			if retries.last() != Some(&retry.count) {
+				retries.push(retry.count);
+			}
+			if recovers {
+				world.mcp.set_rate_limited(false);
+			}
+			if let Ok(delay) = (retry.at - chrono::Utc::now()).to_std() {
+				tokio::time::sleep(delay).await;
+			}
+		}
+		assert!(tokio::time::Instant::now() < deadline, "{current:?}");
+	};
+
+	let attempts = world.mcp.requests("tools/call");
+	let allowance = if recovers {
+		1
+	} else {
+		aidash_domain::semantic::OUTAGE_RETRIES
+	};
+	assert_eq!(attempts.len(), allowance as usize + 1, "{attempts:?}");
+	assert!(attempts.iter().all(|params| params["name"] == "lookup"));
+	assert_eq!(retries, (1..=allowance).collect::<Vec<_>>());
+	let recorded = results(&finished);
+	assert_eq!(recorded.len(), 1, "{recorded:?}");
+	assert_eq!(recorded[0].0, alias("lookup"));
+	if recovers {
+		assert_eq!(recorded[0].1["isError"], false, "{recorded:?}");
+		assert_eq!(recorded[0].1["content"][0]["text"], r#"{"q":"call 0"}"#);
+	} else {
+		assert_eq!(
+			recorded[0].1["error"]["kind"], "not_delivered",
+			"{recorded:?}"
+		);
+	}
+	assert!(finished.error.is_none(), "{:?}", finished.error);
 	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
 	drop(world);
 	cleanup(f, &url, &schema).await;
@@ -1700,7 +1780,7 @@ async fn worker_loss_during_a_live_callback_reconciles_the_original_send_once(
 	use aidash_application::ports::tools::PluginSessions;
 	use aidash_domain::{RunState, WaitingState};
 	let world = world(fixture, false).await;
-	world.model.only_update.store(true, SeqCst);
+	*world.model.only_tool.lock().unwrap() = Some("update");
 	let form = json!({"mode":"form","message":"Choose a label","requestedSchema":{"type":"object","properties":{"label":{"type":"string","enum":["ok","no"]}},"required":["label"]}});
 	if modern_sampling {
 		world

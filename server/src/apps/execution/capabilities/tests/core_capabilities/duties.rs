@@ -1298,6 +1298,8 @@ enum ScriptReply {
 	Exited,
 	/// The command ran but never reached the script.
 	NeverRan,
+	/// The first write of a multi-command script failed before execution.
+	WriteFailed,
 }
 
 /// A webhook Router with a bound shell runs as a real script Run. The
@@ -1310,6 +1312,7 @@ enum ScriptReply {
 #[case::truncated(ScriptReply::Truncated)]
 #[case::exited(ScriptReply::Exited)]
 #[case::never_ran(ScriptReply::NeverRan)]
+#[case::write_failed(ScriptReply::WriteFailed)]
 #[tokio::test]
 async fn a_bound_router_records_its_script_result_without_model_inference(
 	#[case] reply: ScriptReply,
@@ -1354,12 +1357,16 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 			3,
 			false,
 		),
+		ScriptReply::WriteFailed => ("no space left".to_owned(), 1, false),
 		ScriptReply::NeverRan => ("base64: command not found".to_owned(), 0, false),
 	};
 	let reason = match reply {
 		ScriptReply::Decides | ScriptReply::Paged => None,
 		ScriptReply::Truncated => Some("cut at the Runner's limit"),
 		ScriptReply::Exited => Some("router table is missing"),
+		ScriptReply::WriteFailed => {
+			Some("could not be written into the Scratch Space (exit code 1): no space left")
+		}
 		ScriptReply::NeverRan => Some("the script did not run: base64: command not found"),
 	};
 	runner.handle(rest::post("/v2/pods/ensure").respond(MockResponse::json(
@@ -1388,6 +1395,11 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 	);
 
 	let source = r#"echo '{"action":"drop"}'"#;
+	let source = if matches!(reply, ScriptReply::WriteFailed) {
+		format!("#{}\n{source}", "x".repeat(50 * 1024))
+	} else {
+		source.to_owned()
+	};
 	let mut body = router_duty("Shell router");
 	body["router"] = json!({"language":"shell","source":source});
 	let duty = register(&c, thread(&c).await, body).await;
@@ -1445,8 +1457,13 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 		.unwrap();
 	assert_eq!(submitted["run_id"], json!(run.id));
 	let code = submitted["code"].as_str().unwrap();
-	assert!(code.contains(&STANDARD.encode(source)));
-	assert!(code.contains(&STANDARD.encode(stdin)));
+	if matches!(reply, ScriptReply::WriteFailed) {
+		assert!(code.contains(&STANDARD.encode(&source.as_bytes()[..24])));
+		assert!(!code.contains(&STANDARD.encode(stdin)));
+	} else {
+		assert!(code.contains(&STANDARD.encode(source)));
+		assert!(code.contains(&STANDARD.encode(stdin)));
+	}
 	let snapshot =
 		c.f.store
 			.snapshot(&TEST_FIXTURE, run.thread_id)

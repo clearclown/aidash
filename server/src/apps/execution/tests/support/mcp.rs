@@ -33,6 +33,8 @@ pub struct FakeMcp {
 	/// Every request of any method, parsed or not.
 	received: AtomicUsize,
 	deleted: Mutex<Vec<String>>,
+	/// Answer every `tools/call` with 429, as a server that cannot take the request.
+	rate_limited: AtomicBool,
 }
 
 /// A tool whose input schema is `{"type":"object","properties":{"q":{"type":"string"}}}`.
@@ -87,6 +89,11 @@ impl FakeMcp {
 		Response::ok()
 			.with_stream(stream)
 			.with_header("Content-Type", "text/event-stream")
+	}
+
+	/// Control whether a tool call receives HTTP 429.
+	pub fn set_rate_limited(&self, limited: bool) {
+		self.rate_limited.store(limited, SeqCst);
 	}
 
 	/// The requests of one MCP method, as their `params`, in arrival order.
@@ -222,6 +229,9 @@ impl FakeMcp {
 		};
 		match method.as_str() {
 			"tools/list" => answer(id, json!({"tools": self.tools.lock().unwrap().clone()})),
+			"tools/call" if self.rate_limited.load(SeqCst) => {
+				Response::new(StatusCode::TOO_MANY_REQUESTS)
+			}
 			"tools/call" if self.live_input.lock().unwrap().is_some() => self.callback(id),
 			"tools/call" => answer(
 				id,
