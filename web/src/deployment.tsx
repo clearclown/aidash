@@ -141,6 +141,8 @@ function Outages() {
               {[
                 "tenant",
                 "deploymentDependency",
+                "deploymentCause",
+                "deploymentAsked",
                 "deploymentWaitingRuns",
                 "deploymentRepresentative",
                 "runOutageWaitSince",
@@ -154,9 +156,9 @@ function Outages() {
             {query.data.map((row) => (
               <TableRow key={row.id}>
                 <TableCell>{row.tenant}</TableCell>
-                <TableCell>
-                  {row.kind} · {row.reason}
-                </TableCell>
+                <TableCell>{row.kind}</TableCell>
+                <TableCell>{row.reason}</TableCell>
+                <TableCell>{row.asked ?? "—"}</TableCell>
                 <TableCell>{row.waiting}</TableCell>
                 <TableCell className="font-mono">
                   {row.representative}

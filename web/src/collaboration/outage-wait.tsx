@@ -21,11 +21,12 @@ export function OutageWait({
       <p className="text-xs font-medium text-foreground">
         {t("runOutageWait")}: {service}
       </p>
-      <Hint>{run.error || t("runOutageWaitHint")}</Hint>
+      <Hint>{t("runOutageWaitHint")}</Hint>
       <Facts
         items={[
           [t("runOutageWaitSince"), new Date(started_at).toLocaleString()],
           [t("runOutageWaitNextTry"), new Date(wake_at).toLocaleString()],
+          [t("runOutageWaitPause"), t("runOutageWaitPauseValue")],
         ]}
       />
     </section>
