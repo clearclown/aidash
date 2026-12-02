@@ -617,6 +617,20 @@ pub async fn serve(
 	serve_with_slots(listener, authority, Arc::new(Slots::default()), stopping).await
 }
 
+/// [`serve`] with fewer connection slots, so an integration test can fill each
+/// kind within the header timeout (#780). Only `test-support` builds have it,
+/// and no production dependency enables that feature (ADR 0006).
+#[cfg(feature = "test-support")]
+pub async fn serve_with_slot_sizes(
+	listener: TcpListener,
+	authority: Arc<dyn Authority>,
+	(unidentified, admitted, per_preview): (usize, usize, usize),
+	stopping: watch::Receiver<bool>,
+) -> crate::Result<()> {
+	let slots = Slots::with_sizes(unidentified, admitted, per_preview);
+	serve_with_slots(listener, authority, Arc::new(slots), stopping).await
+}
+
 async fn serve_with_slots(
 	listener: TcpListener,
 	authority: Arc<dyn Authority>,

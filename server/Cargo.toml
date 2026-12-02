@@ -271,6 +271,10 @@ name = "migrations"
 path = "src/apps/execution/tests/migrations.rs"
 
 [[test]]
+name = "preview_gateway"
+path = "src/apps/execution/tests/preview_gateway.rs"
+
+[[test]]
 name = "observation"
 path = "src/apps/execution/tests/observation.rs"
 

@@ -760,6 +760,7 @@ async fn command_cleanup_fixture(
 			task,
 			url,
 			schema,
+			owner_url: String::new(),
 			root,
 		},
 		area,
