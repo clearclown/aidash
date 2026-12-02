@@ -1155,11 +1155,17 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 		"id":"viewer-settings-denial", "effect":"deny", "subjects":{"ids":["viewer"]},
 		"actions":["tenant.update"], "resources":{"kinds":["tenant"]},
 	}));
+	// Replace the policy at the revision it holds now, as bootstrap does.
+	let revision: i64 =
+		sqlx::query_scalar("SELECT revision FROM authorization_bundles WHERE tenant = 'acme'")
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
 	let (status, updated_policy) = common::post(
 		&app,
 		&f.config.api_token,
 		"/api/authorization/acme",
-		json!({"expected_revision":1,"bundle":policy}),
+		json!({"expected_revision":revision,"bundle":policy}),
 	)
 	.await;
 	assert_eq!(status, 200, "{updated_policy}");

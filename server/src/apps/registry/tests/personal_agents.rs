@@ -806,9 +806,11 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 	if large_documents {
 		let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
 		model.id = "small-model".into();
-		// The default tools include the Schedule tools (#557) and the Tenant
-		// Configurator's tools (#1155), which outgrow 65,536.
-		model.config["context_window"] = json!(131072);
+		// The default tools include the Schedule tools (#557), the Tenant
+		// Configurator's tools (#1155) and the Drive and browser tools (#1176,
+		// #1187). With them, 131,072 leaves the document under the 4,000-token
+		// whole-set limit, so it would be sent whole.
+		model.config["context_window"] = json!(262144);
 		f.registry.register(&tenant, model).await.unwrap();
 		input["entry"]["config"]["model"]["id"] = json!("small-model");
 		let tools = tool::builtins()
@@ -817,7 +819,7 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 			.collect::<Vec<_>>();
 		let budget = context::RequestBudget {
 			input_format: Default::default(),
-			window: 131072,
+			window: 262144,
 			instructions: "",
 			tools: &tools,
 			max_output_tokens: 4096,
@@ -957,7 +959,9 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 	let delivered = &context["snapshot"]["reference_documents"];
 	if large_documents {
 		// Too large to send whole: the request carries a table of contents.
-		let line = delivered["table_of_contents"][0].as_str().unwrap();
+		let line = delivered["table_of_contents"][0]
+			.as_str()
+			.unwrap_or_else(|| panic!("no table of contents: {delivered}"));
 		assert!(line.contains("| private.pdf |"), "{delivered}");
 		assert!(!delivered.to_string().contains("PRIVATE-REFERENCE-123"));
 	} else {

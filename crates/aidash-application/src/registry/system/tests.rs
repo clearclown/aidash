@@ -705,17 +705,14 @@ fn configurator_sandbox_metadata_is_limited_to_pinned_local_operations() {
 	for name in [
 		"shell",
 		"code_interpreter",
-		"file_save",
-		"file_copy",
-		"file_remove",
-		"file_share",
 		"outbound_get",
 		"apply_patch",
 		"process_list",
 		"process_log",
 		"process_stop",
 	] {
-		let target = QualifiedRef::builtin(NODE, name);
+		let mut target = QualifiedRef::builtin(NODE, name);
+		target.version = aidash_domain::tool::configurator::sandbox_version(name).into();
 		assert_eq!(sandbox_operation(&agent, &target), Some(name));
 		let bindings = declaration.config["bindings"].as_array().unwrap();
 		assert!(

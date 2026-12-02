@@ -1713,9 +1713,18 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 async fn run_tool(f: &Federation, run: Uuid, epoch: u64, name: &str, arguments: Value) -> Value {
 	let call = format!("call-{epoch}");
 	let response = json!({"text":"","tool_calls":[{"id":call,"name":name,"arguments":arguments}],"input_tokens":0,"output_tokens":0});
+	// Thread messages reach the Root Task's Run as inputs (#1251); a response
+	// that predates one is discarded, so this one includes them all.
+	let included = f
+		.store
+		.run_inputs(&TEST_FIXTURE, run)
+		.await
+		.unwrap()
+		.last()
+		.map_or(0, |input| input.seq);
 	sqlx::query("UPDATE task_executions SET phase = 'TOOL_CALL', pending = $1 WHERE id = $2")
 		.bind(common::tool_pending(
-			json!({"response":response,"response_epoch":epoch,"cursor":0,"request_window":120000,"request_tokens":0}),
+			json!({"response":response,"response_epoch":epoch,"cursor":0,"request_window":120000,"request_tokens":0,"included_input_seq":included}),
 		))
 		.bind(run)
 		.execute(f.store.pool.fixture_driver())
@@ -1724,16 +1733,28 @@ async fn run_tool(f: &Federation, run: Uuid, epoch: u64, name: &str, arguments: 
 	let worker = Harness {
 		federation: f.clone(),
 	};
-	assert!(worker.worker_once().await.unwrap() || worker.worker_once().await.unwrap());
+	// Thread messages are delivered to the Root Task's Run (#1251), so its
+	// worker may first admit that input before it runs the call.
+	for _ in 0..10 {
+		worker.worker_once().await.unwrap();
+		let saved = f.store.run(&TEST_FIXTURE, run).await.unwrap();
+		if let Some(result) = json!(saved.context)["history"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.rev()
+			.find(|entry| entry["event"]["call"]["id"] == call)
+			.map(|entry| entry["event"]["result"].clone())
+		{
+			return result;
+		}
+	}
 	let saved = f.store.run(&TEST_FIXTURE, run).await.unwrap();
-	json!(saved.context)["history"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.rev()
-		.find(|entry| entry["event"]["call"]["id"] == call)
-		.map(|entry| entry["event"]["result"].clone())
-		.unwrap_or_else(|| panic!("missing result of {call}"))
+	panic!(
+		"missing result of {call}: phase {:?}, error {:?}",
+		saved.phase(),
+		saved.error
+	)
 }
 
 async fn message_history(app: &common::TestApplication, token: &str, thread: &str) -> Vec<Value> {
@@ -1830,15 +1851,6 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Report", "scratch_space_id":named_space(&app,&token).await, "request":"Report with a file", "target":{"id":"research","version":"1.0.0"}, "target_kind":"agent"})).await;
 	assert_eq!(status, 200, "{created}");
 	let thread = created["id"].as_str().unwrap().to_owned();
-	let run = f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.thread_id.to_string() == thread)
-		.unwrap();
-	let agent = run.executor_subject(f.config.deployment.as_str());
 	// The Run reads Bob's message, because its outputs stay hidden from a reader
 	// who may not read what it read. Alice's own message stays out of that.
 	let attachment = upload(&app, bob, &thread, "selected.png", "image/png", PNG).await;
@@ -1853,6 +1865,31 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
+	let (status, task) = common::post(
+		&app,
+		&token,
+		&format!("/api/threads/{thread}/tasks"),
+		json!({"title":"Report", "description":"Report with a file"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{task}");
+	let (status, body) = common::post(
+		&app,
+		&token,
+		&format!("/api/tasks/{}/delegate", task["id"].as_str().unwrap()),
+		json!({"node_id":f.config.deployment, "agent":{"id":"research", "version":"1.0.0"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let run = f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.thread_id.to_string() == thread)
+		.unwrap();
+	let agent = run.executor_subject(f.config.deployment.as_str());
 	let (status, area) = common::get(
 		&app,
 		&token,

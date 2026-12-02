@@ -84,6 +84,15 @@ NPM_LICENSE_EXCEPTIONS = {
             "the license field."
         ),
     },
+    ("combine-errors", "3.0.4"): {
+        "license": "MIT",
+        "source": "https://github.com/MatthewMueller/combine-errors",
+        "reason": (
+            "The npm package ships License.md with the MIT License text and its "
+            "README states MIT; package.json omits the license field. "
+            "tus-js-client depends on it."
+        ),
+    },
 }
 
 ENTERPRISE_MARKERS = ("aidash-broker", "aidash-gcp", "aidash-enterprise-server")

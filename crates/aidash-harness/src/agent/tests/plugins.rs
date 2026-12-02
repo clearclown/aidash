@@ -168,6 +168,8 @@ async fn oversized_plugin_tool_definitions_stop_before_inference(mut fixture: Fi
 		.iter_mut()
 		.find(|definition| definition.identity == snapshot.agent)
 		.unwrap();
+	// Without an Exposure policy every bound tool is mandatory (legacy@1 is
+	// no longer written; registry 0098 removed it).
 	agent
 		.definition
 		.config

@@ -100,6 +100,7 @@ async fn tenant_owned_tables_reference_the_tenant_root_and_agree_with_their_pare
 	let keys = foreign_keys(&pool).await;
 	// Assert: every Tenant-owned table names its Tenant, and the Tenant root
 	// record survives purge as a tombstone for it to reference.
+	let mut unrooted = Vec::new();
 	for table in &owned {
 		let required = !NULLABLE_TENANT.contains(table);
 		assert_eq!(
@@ -107,14 +108,19 @@ async fn tenant_owned_tables_reference_the_tenant_root_and_agree_with_their_pare
 			Some(&required),
 			"{table}: `tenant` is NOT NULL unless the table is a #264 exception"
 		);
-		assert!(
-			keys.iter().any(|key| key.table == *table
+		if !keys.iter().any(|key| {
+			key.table == *table
 				&& key.columns == ["tenant"]
 				&& key.parent == "tenants"
-				&& key.parent_columns == ["name"]),
-			"{table} has no foreign key from `tenant` to tenants(name)"
-		);
+				&& key.parent_columns == ["name"]
+		}) {
+			unrooted.push(*table);
+		}
 	}
+	assert!(
+		unrooted.is_empty(),
+		"no foreign key from `tenant` to tenants(name): {unrooted:?}"
+	);
 	// Assert: a child keeps its parent's Tenant, so every reference between
 	// two Tenant-owned tables compares the Tenants too.
 	for key in keys
