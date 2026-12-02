@@ -272,59 +272,6 @@ async fn an_approval_awaiting_the_home_is_polled_not_rerun_at_once(
 	);
 }
 
-/// Newer input ends only the Run's own Completion Review (#112): the Run is due
-/// so its step answers the review on the Run's behalf. A request the model
-/// raised, or a review without newer input, still waits for its answer.
-#[rstest]
-#[case::review_with_newer_input(true, true, Some(4))]
-#[case::review_without_newer_input(true, false, Some(4))]
-#[case::model_request_with_newer_input(false, true, None)]
-#[tokio::test]
-async fn newer_input_makes_only_a_completion_review_due(
-	now: DateTime<Utc>,
-	repository: Repository,
-	#[case] review: bool,
-	#[case] input: bool,
-	#[case] asked: Option<i64>,
-) {
-	let request = Uuid::from_u128(9);
-	let mut row = raw(now);
-	row.metadata.phase = RunPhase::Waiting;
-	if review {
-		row.context["completion"] = serde_json::json!({"review": request});
-	}
-	row.pending = aidash_domain::run_state::encode(
-		&RunState::Waiting(Box::new(WaitingState::Human {
-			request_id: request,
-			answer_by: None,
-			resume: aidash_domain::ResumeState::ToolCall(Box::new(aidash_domain::ToolCallState {
-				included_input_seq: 4,
-				..Default::default()
-			})),
-		})),
-		&Default::default(),
-	)
-	.unwrap();
-	repository.0.input.store(input, Ordering::Release);
-	let mut scope = Scope {
-		state: repository.0.clone(),
-		committed: false,
-	};
-	let due = due(&mut scope, &row, now, repository.node_id())
-		.await
-		.unwrap();
-	assert_eq!(due, (review && input).then_some(now));
-	let events = repository.0.events.lock().unwrap().clone();
-	assert_eq!(
-		events
-			.iter()
-			.find_map(|event| event.strip_prefix("input_after:"))
-			.map(|seq| seq.parse::<i64>().unwrap()),
-		asked,
-		"{events:?}"
-	);
-}
-
 /// A model's question waits for its answer, and past the person's Answer
 /// Deadline the Run is due so its step can continue without one.
 #[rstest]
@@ -374,10 +321,8 @@ struct State {
 	publications: Mutex<Vec<Obligation>>,
 	events: Mutex<Vec<String>>,
 	visibility: AtomicUsize,
-	suspended: AtomicBool,
 	committed: AtomicBool,
 	newer: AtomicBool,
-	unblocked: AtomicBool,
 	answered: AtomicBool,
 	/// Whether the Run accepted input after the sequence asked about.
 	input: AtomicBool,
@@ -422,10 +367,8 @@ fn repository(now: DateTime<Utc>) -> Repository {
 		publications: Mutex::new(vec![]),
 		events: Mutex::new(vec![]),
 		visibility: AtomicUsize::new(0),
-		suspended: AtomicBool::new(false),
 		committed: AtomicBool::new(false),
 		newer: AtomicBool::new(false),
-		unblocked: AtomicBool::new(true),
 		answered: AtomicBool::new(false),
 		input: AtomicBool::new(false),
 		operation_done: AtomicBool::new(false),
@@ -488,10 +431,6 @@ impl SchedulingScope for Scope {
 			.into_iter()
 			.filter(|r| target.is_none_or(|id| r.id == id))
 			.collect())
-	}
-	async fn unblocked(&mut self, _: Uuid) -> Result<bool> {
-		self.state.record("unblocked");
-		Ok(self.state.unblocked.load(Ordering::Acquire))
 	}
 	async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
 		self.state.record("answered");
@@ -649,11 +588,6 @@ impl Drop for Visibility {
 }
 #[async_trait]
 impl VisibilityScope for Visibility {
-	async fn suspend(&mut self) -> Result<()> {
-		self.0.record("suspend");
-		self.0.suspended.store(true, Ordering::Release);
-		Ok(())
-	}
 	async fn advance(self: Box<Self>, _: Run, _: Uuid) -> Result<()> {
 		assert_eq!(self.0.visibility.load(Ordering::Acquire), 1);
 		assert!(self.0.committed.load(Ordering::Acquire));
@@ -663,6 +597,9 @@ impl VisibilityScope for Visibility {
 }
 #[async_trait]
 impl ActivationRepository for Repository {
+	fn publication_pool_size(&self) -> usize {
+		16
+	}
 	fn node_id(&self) -> &str {
 		"aidash://home"
 	}
@@ -693,6 +630,7 @@ impl ActivationRepository for Repository {
 		_: Uuid,
 		position: Option<StreamPosition>,
 	) -> Result<Vec<Obligation>> {
+		assert_eq!(self.0.visibility.load(Ordering::Acquire), 1);
 		self.0.record(format!(
 			"publish_batch:{}",
 			position.map_or(-1, |p| p.first_sequence as i64)
@@ -706,6 +644,7 @@ impl ActivationRepository for Repository {
 		sequence: u64,
 		stream: Option<DateTime<Utc>>,
 	) -> Result<()> {
+		assert_eq!(self.0.visibility.load(Ordering::Acquire), 0);
 		assert_eq!(sequence, 100 + row.publication_epoch as u64);
 		assert_eq!(stream, Some(stream_created()));
 		self.0
@@ -1010,12 +949,12 @@ async fn blocked_recovery_rows_advance_the_keyset_cursor(
 		.map(|index| {
 			let mut row = raw(now);
 			row.metadata.id = Uuid::from_u128(index as u128);
+			row.metadata.control = RunControl::Paused;
 			row
 		})
 		.collect();
 	let last = rows.last().unwrap().metadata.id;
 	*repository.0.rows.lock().unwrap() = Some(rows);
-	repository.0.unblocked.store(false, Ordering::Release);
 	let mut scope = Scope {
 		state: repository.0.clone(),
 		committed: false,
@@ -1106,8 +1045,7 @@ impl ActivationTransport for Transport {
 		true
 	}
 	async fn publish(&self, _: &Envelope, epoch: i64) -> Result<Publish> {
-		assert!(self.state.suspended.load(Ordering::Acquire));
-		assert_eq!(self.state.visibility.load(Ordering::Acquire), 1);
+		assert_eq!(self.state.visibility.load(Ordering::Acquire), 0);
 		let active = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
 		self.peak.fetch_max(active, Ordering::AcqRel);
 		let _send = SendGuard(&self.in_flight);

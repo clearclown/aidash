@@ -72,7 +72,7 @@ test("the Agent page shows ready, missing and administrator-repair readiness", a
     "**/api/registry/researcher/1.0.0/secret-readiness",
     (route) => route.fulfill({ json: facts() }),
   );
-  await page.goto("/settings?view=workingFiles");
+  await page.goto("/settings?view=agents");
   const config = page.locator("details", {
     has: page.locator("summary", {
       hasText: "Agent capabilities, Skills and original references",
@@ -118,7 +118,7 @@ test("readiness without secret.manage asks an administrator to repair it", async
     "**/api/registry/researcher/1.0.0/secret-readiness",
     (route) => route.fulfill({ json: facts("ask_administrator") }),
   );
-  await page.goto("/settings?view=workingFiles");
+  await page.goto("/settings?view=agents");
   const config = page.locator("details", {
     has: page.locator("summary", {
       hasText: "Agent capabilities, Skills and original references",

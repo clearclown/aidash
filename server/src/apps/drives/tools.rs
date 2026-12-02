@@ -1,0 +1,564 @@
+//! Agent Drive operations derive their scope from admitted executions.
+use super::{index, jobs, repository as db, transfer};
+use crate::apps::execution::capabilities::serializers::contracts::{
+	ReadRepresentation as Representation, SearchMode, ToolFileRead,
+};
+use crate::{Error, Result, authorization::access::Access, store::Store};
+use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_domain::{Run, nodes::NodeName};
+use reinhardt::query::{Alias, Expr, ExprTrait, Order};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use tokio::io::AsyncReadExt;
+use uuid::Uuid;
+
+pub(super) const MAINTENANCE: TenancyScope =
+	TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+
+pub(crate) fn handles(name: &str, input: &Value) -> bool {
+	matches!(
+		name,
+		"drive_publish" | "drive_publish_status" | "drive_search" | "drive_copy"
+	) || name == "file_read" && input.get("drive").is_some_and(|value| !value.is_null())
+		|| name == "file_search" && input["scope"] == "drive"
+}
+
+pub(crate) use super::index::Search;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Status {
+	pub job_id: Uuid,
+}
+
+pub(crate) async fn invoke(
+	store: &Store,
+	mut access: Access,
+	run: &Run,
+	name: &str,
+	input: Value,
+	key: &str,
+) -> Result<Value> {
+	if !run.is_local(store.deployment.as_str()) {
+		return access.finish(Err(Error::Forbidden)).await;
+	}
+	if name == "drive_publish" {
+		let input = serde_json::from_value(input)?;
+		return jobs::publish(store, access, run, input, key).await;
+	}
+	if name == "drive_copy" {
+		// The copy streams with no transaction open, so it takes the access.
+		let input = match serde_json::from_value(input) {
+			Ok(input) => input,
+			Err(error) => return access.finish(Err(error.into())).await,
+		};
+		return super::copy::copy(store, access, run, input).await;
+	}
+	let result = match name {
+		"drive_search" => {
+			index::search(store, &mut access, run, serde_json::from_value(input)?).await
+		}
+		"file_read" => read(store, &mut access, run, input).await,
+		"file_search" => files(store, &mut access, run, input).await,
+		"drive_publish_status" => {
+			let input: Status = serde_json::from_value(input)?;
+			jobs::status(&mut access, run, input.job_id).await
+		}
+		_ => Err(Error::Invalid("unknown Drive operation".into())),
+	};
+	access.finish(result).await
+}
+
+async fn read(store: &Store, access: &mut Access, run: &Run, input: Value) -> Result<Value> {
+	let input: ToolFileRead = serde_json::from_value(input)?;
+	let Some(location) = input
+		.drive
+		.filter(|_| input.file_id.is_none() && input.path.is_none())
+	else {
+		return Err(Error::Invalid(
+			"provide only the Drive file selector".into(),
+		));
+	};
+	let (drive, grant) = db::drive(access, &NodeName::parse(&location.node)?, false).await?;
+	let entry = db::file(access, &drive, &grant, &location.path, location.version).await?;
+	if input
+		.expected_digest
+		.as_ref()
+		.is_some_and(|expected| expected != &entry.file.digest)
+	{
+		return Err(Error::Conflict("Drive file digest changed".into()));
+	}
+	db::record_reads(access, run, [entry.id]).await?;
+	if input.page.is_some() && input.representation != Some(Representation::PageImage) {
+		return Err(Error::Invalid(
+			"page applies only to representation=page_image".into(),
+		));
+	}
+	match input.representation.unwrap_or(Representation::Text) {
+		Representation::PageImage => {
+			page_image(store, access, &grant, &entry, &location, input.page).await
+		}
+		Representation::Metadata => Ok(serde_json::to_value(entry.file)?),
+		Representation::Text => {
+			let offset = input.offset.unwrap_or(0) as u64;
+			let size = entry.file.size as u64;
+			let limit = input.max_bytes.unwrap_or(64 * 1024);
+			if offset > size || !(1..=1024 * 1024).contains(&limit) {
+				return Err(Error::Invalid("invalid Drive read range".into()));
+			}
+			let end = size.min(offset.saturating_add(limit as u64));
+			let text = if end > offset {
+				let mut reader = transfer::open(store, &grant, &entry, Some(offset..end)).await?;
+				let mut bytes = Vec::new();
+				reader.read_to_end(&mut bytes).await?;
+				match std::str::from_utf8(&bytes) {
+					Ok(text) => text.to_owned(),
+					Err(error) if error.error_len().is_none() && error.valid_up_to() > 0 => {
+						String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned()
+					}
+					Err(_) => {
+						return Err(Error::Invalid(
+							"Drive file is not readable as UTF-8 at that offset".into(),
+						));
+					}
+				}
+			} else {
+				String::new()
+			};
+			let next = offset + text.len() as u64;
+			Ok(
+				json!({"file":entry.file, "content":text, "encoding":"utf8", "next_offset": (next < size).then_some(next)}),
+			)
+		}
+		Representation::ModelInput => {
+			// No size of its own: a provider that refuses the image says so as
+			// provider_input_too_large (#1168 decision 12, ADR 0146).
+			if input.expected_digest.as_deref() != Some(entry.file.digest.as_str())
+				|| !entry.file.media_type.starts_with("image/")
+			{
+				return Err(Error::Invalid(
+					"model_input requires an image and its exact digest".into(),
+				));
+			}
+			Ok(
+				json!({"status": "completed", "metadata": entry.file, "selection": {
+					"drive_entry": entry.id, "expected_digest": entry.file.digest
+				}}),
+			)
+		}
+	}
+}
+
+/// Draw one page of a Drive PDF on the Runner for the next inference (#1168
+/// decision 8). The image is a cached object the reading Run's Tenant owns.
+async fn page_image(
+	store: &Store,
+	access: &mut Access,
+	grant: &db::Grant,
+	entry: &db::Entry,
+	location: &aidash_domain::drive::FileLocation,
+	page: Option<u32>,
+) -> Result<Value> {
+	use crate::apps::execution::capabilities::services::extraction;
+	let page = page.filter(|page| *page >= 1).ok_or_else(|| {
+		Error::Invalid("PAGE_REQUIRED: page_image draws one page; give page, counted from 1".into())
+	})?;
+	if entry.file.media_type != "application/pdf" {
+		return Err(Error::Invalid(
+			"PAGE_IMAGE_UNSUPPORTED: page images are drawn from PDF files".into(),
+		));
+	}
+	let mut source = extraction::BlobSource::new(
+		store,
+		&grant.tenant,
+		&entry.file.digest,
+		entry.file.size as u64,
+	)
+	.await?;
+	let rendered = extraction::render_page(store, access, &mut source, page).await?;
+	let selection = aidash_domain::media::PageImageSelection {
+		page_image: rendered.digest.clone(),
+		page,
+		source_path: format!("Drive {}:{}", location.node, entry.file.path),
+		source_digest: entry.file.digest.clone(),
+		drive_entry: Some(entry.id),
+		reference_document: None,
+	};
+	Ok(
+		json!({"status":"completed","file":entry.file,"page":page,"page_count":rendered.page_count,
+		"image":{"media_type":aidash_domain::capabilities::extraction::PAGE_IMAGE_MEDIA_TYPE,
+			"size":rendered.size,"digest":rendered.digest,
+			"dpi":aidash_domain::capabilities::extraction::PAGE_IMAGE_DPI},
+		"selection":selection}),
+	)
+}
+/// Drive content one `file_search` call reads. Above it the call returns what
+/// it found with a cursor, so a search of a large Drive answers in parts
+/// instead of holding one call open; nothing is skipped.
+const SEARCH_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+/// Longest line a match shows, in characters.
+const SNIPPET_CHARS: usize = 2000;
+
+/// Where a Drive search continues: the next line of one file in Drive order.
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SearchCursor {
+	pub query: String,
+	pub node: String,
+	pub path: String,
+	pub line: usize,
+}
+
+impl SearchCursor {
+	pub(super) fn encode(&self) -> String {
+		use base64::Engine as _;
+		base64::engine::general_purpose::URL_SAFE_NO_PAD
+			.encode(serde_json::to_vec(self).expect("cursor serialization"))
+	}
+	pub(super) fn decode(encoded: &str, query: &str) -> Result<Self> {
+		use base64::Engine as _;
+		let invalid = || Error::Invalid("INVALID_CURSOR".into());
+		let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+			.decode(encoded)
+			.map_err(|_| invalid())?;
+		let cursor: Self = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+		if cursor.query != query {
+			return Err(Error::Conflict("STALE_CURSOR".into()));
+		}
+		Ok(cursor)
+	}
+	/// Whether a file comes before this cursor in Drive order.
+	pub(super) fn passed(&self, node: &str, path: &str) -> bool {
+		(node, path) < (self.node.as_str(), self.path.as_str())
+	}
+}
+
+async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> Result<Value> {
+	use crate::apps::execution::capabilities::serializers::contracts::ToolFileSearch;
+	let input: ToolFileSearch = serde_json::from_value(input)?;
+	let limit = input.limit.unwrap_or(50);
+	if input.query.len() > 1024 || !(1..=100).contains(&limit) {
+		return Err(Error::Invalid(
+			"invalid Drive file search limit or query".into(),
+		));
+	}
+	let matcher = match input.mode {
+		SearchMode::Regex => Some(
+			regex::Regex::new(&input.query).map_err(|error| Error::Invalid(error.to_string()))?,
+		),
+		_ => None,
+	};
+	let query = crate::registry::digest(&json!([input.query, input.mode, input.path, input.glob]));
+	let resume = input
+		.cursor
+		.as_deref()
+		.map(|cursor| SearchCursor::decode(cursor, &query))
+		.transpose()?;
+	let tenant = access.identity.tenant.clone();
+	let drives_query = db::select("drives", &tenant)
+		.order_by(Alias::new("node"), Order::Asc)
+		.to_owned();
+	let mut drives = db::rows::<db::Drive>(access.tx.as_mut(), &drives_query).await?;
+	// The cursor compares bytes, so the walk sorts by bytes too, whatever the
+	// database collation orders.
+	drives.sort_by(|a, b| a.node.cmp(&b.node));
+	let glob = input.glob.as_deref().map(simple_glob).transpose()?;
+	let mut matches = Vec::new();
+	let mut unavailable = Vec::new();
+	let mut reads = BTreeSet::new();
+	let mut scanned = 0_u64;
+	let mut next: Option<SearchCursor> = None;
+	'drives: for drive in drives {
+		if resume
+			.as_ref()
+			.is_some_and(|cursor| drive.node.as_str() < cursor.node.as_str())
+		{
+			continue;
+		}
+		let grant = match db::grant(access, &NodeName::parse(&drive.node)?).await {
+			Ok(grant) if grant.authority().reads(drive.closed, "") => grant,
+			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden) => continue,
+			Err(error) => return Err(error),
+		};
+		let mut entries_query = db::snapshot(&drive, &grant.tenant, drive.head)?;
+		db::readable(&mut entries_query, &grant);
+		if let Some(prefix) = &input.path {
+			let prefix = prefix.trim_matches('/');
+			if !prefix.is_empty() {
+				aidash_domain::registry::rules::validate_path(prefix)?;
+				entries_query.cond_where(
+					reinhardt::query::Condition::any()
+						.add(db::col("path").eq(Expr::value(prefix)))
+						.add(db::col("path").like(format!("{}/%", db::escape_like(prefix)))),
+				);
+			}
+		}
+		entries_query.order_by(Alias::new("path"), Order::Asc);
+		let mut readable = BTreeMap::new();
+		let mut entries = db::rows::<db::Entry>(access.tx.as_mut(), &entries_query).await?;
+		entries.sort_by(|a, b| a.file.path.cmp(&b.file.path));
+		for entry in entries {
+			let path = entry.file.path.clone();
+			if resume
+				.as_ref()
+				.is_some_and(|cursor| cursor.passed(&drive.node, &path))
+			{
+				continue;
+			}
+			let version = entry.file.added_in_version;
+			if let std::collections::btree_map::Entry::Vacant(slot) = readable.entry(version) {
+				slot.insert(db::producer_readable(access, &tenant, drive.id, version).await?);
+			}
+			if !readable[&version] || glob.as_ref().is_some_and(|glob| !glob.is_match(&path)) {
+				continue;
+			}
+			let location = json!({"node": drive.node, "path": path, "version": version});
+			if matches!(input.mode, SearchMode::Path) {
+				if path.contains(&input.query) {
+					if matches.len() + unavailable.len() >= limit {
+						next = Some(SearchCursor {
+							query: query.clone(),
+							node: drive.node.clone(),
+							path,
+							line: 0,
+						});
+						break 'drives;
+					}
+					reads.insert(entry.id);
+					matches.push(
+						json!({"drive":location,"digest":entry.file.digest,"size":entry.file.size}),
+					);
+				}
+				continue;
+			}
+			// A file without text says so; it is never skipped silently. Every
+			// other file is read until it shows it is not UTF-8 text.
+			if binary_media(&entry.file.media_type) {
+				if matches.len() + unavailable.len() >= limit {
+					next = Some(SearchCursor {
+						query: query.clone(),
+						node: drive.node.clone(),
+						path,
+						line: 0,
+					});
+					break 'drives;
+				}
+				unavailable.push(json!({"drive":location,"error":"REPRESENTATION_UNAVAILABLE","media_type":entry.file.media_type}));
+				continue;
+			}
+			let start_line = resume
+				.as_ref()
+				.filter(|cursor| cursor.node == drive.node && cursor.path == path)
+				.map_or(0, |cursor| cursor.line);
+			let mut reader =
+				tokio::io::BufReader::new(transfer::open(store, &grant, &entry, None).await?);
+			let mut line = Vec::new();
+			let mut index = 0_usize;
+			loop {
+				let read = bounded_line(&mut reader, &mut line).await?;
+				let unreadable = match read {
+					Line::End => break,
+					Line::Read(_) => None,
+					// One very long line, such as minified JSON, names its file
+					// and the search goes on with the next one.
+					Line::TooLong => Some("SEARCH_LINE_LIMIT"),
+				};
+				index += 1;
+				if unreadable.is_none() && index <= start_line {
+					continue;
+				}
+				let unreadable = unreadable.or_else(|| {
+					std::str::from_utf8(&line)
+						.is_err()
+						.then_some("REPRESENTATION_UNAVAILABLE")
+				});
+				if let Some(error) = unreadable {
+					if matches.len() + unavailable.len() >= limit {
+						next = Some(SearchCursor {
+							query: query.clone(),
+							node: drive.node.clone(),
+							path: path.clone(),
+							line: index - 1,
+						});
+						break 'drives;
+					}
+					unavailable.push(json!({"drive":location,"error":error,"line":index}));
+					break;
+				}
+				let Line::Read(read) = read else {
+					unreachable!("an unreadable line ended the file above")
+				};
+				scanned += read as u64;
+				let text = std::str::from_utf8(&line).expect("checked above");
+				let body = text.trim_end_matches(['\n', '\r']);
+				let found = matcher
+					.as_ref()
+					.map_or_else(|| body.contains(&input.query), |regex| regex.is_match(body));
+				if found {
+					if matches.len() + unavailable.len() >= limit {
+						next = Some(SearchCursor {
+							query: query.clone(),
+							node: drive.node.clone(),
+							path: path.clone(),
+							line: index - 1,
+						});
+						break 'drives;
+					}
+					reads.insert(entry.id);
+					matches.push(json!({"drive":location,"digest":entry.file.digest,"line":index,"text":body.chars().take(SNIPPET_CHARS).collect::<String>()}));
+				}
+				if scanned >= SEARCH_SCAN_BYTES {
+					next = Some(SearchCursor {
+						query: query.clone(),
+						node: drive.node.clone(),
+						path: path.clone(),
+						line: index,
+					});
+					break 'drives;
+				}
+			}
+		}
+	}
+	db::record_reads(access, run, reads).await?;
+	Ok(json!({
+		"matches": matches,
+		"unavailable": unavailable,
+		"truncated": next.is_some(),
+		"next_cursor": next.map(|cursor| cursor.encode()),
+	}))
+}
+
+/// The longest line a Drive search holds: one line is read into memory whole,
+/// so a file without line breaks cannot make the server hold all of it.
+const SEARCH_LINE_BYTES: usize = 64 * 1024;
+
+enum Line {
+	End,
+	Read(usize),
+	TooLong,
+}
+
+/// Read the next line, with its line break, into `line`, holding at most
+/// [`SEARCH_LINE_BYTES`] of it.
+async fn bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+	reader: &mut R,
+	line: &mut Vec<u8>,
+) -> std::io::Result<Line> {
+	use tokio::io::AsyncBufReadExt as _;
+	line.clear();
+	loop {
+		let buffer = reader.fill_buf().await?;
+		if buffer.is_empty() {
+			return Ok(if line.is_empty() {
+				Line::End
+			} else {
+				Line::Read(line.len())
+			});
+		}
+		let end = buffer.iter().position(|byte| *byte == b'\n');
+		let count = end.map_or(buffer.len(), |at| at + 1);
+		if line.len() + count > SEARCH_LINE_BYTES {
+			return Ok(Line::TooLong);
+		}
+		line.extend_from_slice(&buffer[..count]);
+		reader.consume(count);
+		if end.is_some() {
+			return Ok(Line::Read(line.len()));
+		}
+	}
+}
+
+/// Media types whose files never hold searchable text.
+fn binary_media(media_type: &str) -> bool {
+	media_type.starts_with("image/")
+		|| media_type.starts_with("audio/")
+		|| media_type.starts_with("video/")
+		|| matches!(
+			media_type,
+			"application/pdf" | "application/zip" | "application/gzip" | "application/x-tar"
+		) || media_type.starts_with("application/vnd.")
+}
+
+/// A selected Drive image for the next inference, read in parts straight
+/// into its base64 request part so only that copy is held, never the bytes
+/// beside it (#1168). The request body still carries the whole image: no size
+/// of Aidash's own bounds it, and a provider that refuses it says so as
+/// `provider_input_too_large` (#1168 decision 12, ADR 0146).
+pub(crate) async fn model_file(
+	store: &Store,
+	access: &mut Access,
+	selection: &aidash_domain::media::DriveFileSelection,
+) -> Result<(String, aidash_domain::provider::ContentPart)> {
+	if !db::source_visible(access, selection.drive_entry).await? {
+		return Err(Error::Forbidden);
+	}
+	let tenant = access.identity.tenant.clone();
+	let query = db::select("drive_entries", &tenant)
+		.and_where(db::col("id").eq(Expr::value(selection.drive_entry)))
+		.to_owned();
+	let file = db::rows::<db::Entry>(access.tx.as_mut(), &query)
+		.await?
+		.pop()
+		.ok_or_else(|| Error::NotFound("Drive file not found".into()))?
+		.file;
+	if file.digest != selection.expected_digest || !file.media_type.starts_with("image/") {
+		return Err(Error::Conflict("Drive model image changed".into()));
+	}
+	let digest = file
+		.digest
+		.parse()
+		.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+	let blobs = store.capabilities.blob_store().await?;
+	let reader = blobs
+		.get(&tenant, digest, None)
+		.await?
+		.ok_or_else(|| Error::NotFound("Drive file bytes not found".into()))?;
+	let part = encode_image(&file.media_type, reader).await?;
+	// The bytes read must be the file the selection named.
+	if !matches!(&part, aidash_domain::provider::ContentPart::EncodedImage { sha256, .. } if *sha256 == file.digest)
+	{
+		return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+	}
+	Ok((file.path, part))
+}
+
+/// Encode an image as it is read, a part at a time.
+pub(super) async fn encode_image(
+	media_type: &str,
+	mut reader: impl tokio::io::AsyncRead + Unpin,
+) -> Result<aidash_domain::provider::ContentPart> {
+	let mut builder = aidash_domain::provider::EncodedImageBuilder::new(media_type)?;
+	// A multiple of 3 keeps every part but the last on whole base64 groups.
+	let mut buffer = vec![0_u8; 3 * 21_846];
+	loop {
+		let read = reader.read(&mut buffer).await?;
+		if read == 0 {
+			break;
+		}
+		builder.push(&buffer[..read])?;
+	}
+	builder.finish().map_err(Into::into)
+}
+
+fn simple_glob(pattern: &str) -> Result<regex::Regex> {
+	if pattern.len() > 1024 {
+		return Err(Error::Invalid("Drive glob exceeds 1024 bytes".into()));
+	}
+	let mut regex = String::from("^");
+	let mut chars = pattern.chars().peekable();
+	while let Some(ch) = chars.next() {
+		match ch {
+			'*' if chars.next_if_eq(&'*').is_some() => regex.push_str(".*"),
+			'*' => regex.push_str("[^/]*"),
+			'?' => regex.push_str("[^/]"),
+			ch => regex.push_str(&regex::escape(&ch.to_string())),
+		}
+	}
+	regex.push('$');
+	regex::Regex::new(&regex).map_err(|error| Error::Invalid(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests;

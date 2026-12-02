@@ -1,7 +1,7 @@
 //! Persistent records for capabilities.
 
-mod core_areas;
-pub use core_areas::CoreAreas;
+mod core_execution_scopes;
+pub use core_execution_scopes::CoreExecutionScopes;
 
 mod core_runs;
 pub use core_runs::CoreRuns;
@@ -11,9 +11,6 @@ pub use core_quotas::CoreQuotas;
 
 mod core_objects;
 pub use core_objects::CoreObjects;
-
-mod core_retention;
-pub use core_retention::{CoreRetentionFiles, CoreRetentionHolds};
 
 mod core_requests;
 pub use core_requests::CoreRequest;
@@ -32,3 +29,6 @@ pub use previews::{CorePreviewSessions, CorePreviewTickets, CorePreviews};
 
 mod live_previews;
 pub use live_previews::{CoreLivePreviews, CorePreviewLimits};
+
+pub(crate) mod capacity_limits;
+pub use capacity_limits::CoreCapacityLimits;

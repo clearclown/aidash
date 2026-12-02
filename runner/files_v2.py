@@ -11,6 +11,9 @@ import tempfile
 import uuid
 from pathlib import Path
 
+# Leave 2 MiB of the server's 32 MiB Runner response bound for the envelope.
+MANIFEST_RESPONSE_BYTES = 30 * 1024 * 1024
+
 
 class InvalidPath(ValueError):
     pass
@@ -144,6 +147,32 @@ class FileService:
         self.root = os.fspath(root)
         self.state = Path(state)
 
+    def clear_thread(self, request):
+        """Remove one Thread directory, confined to the Scratch Space root."""
+        import shutil
+
+        thread = request['thread_id']
+        if not isinstance(thread, str) or str(uuid.UUID(thread)) != thread:
+            raise InvalidPath('a canonical Thread ID is required')
+        if not shutil.rmtree.avoids_symlink_attacks:
+            raise RuntimeError('safe directory removal is unavailable')
+        try:
+            directory = open_dir(self.root, ['threads'])
+        except FileNotFoundError:
+            return {'cleared': True}
+        try:
+            try:
+                entry = os.stat(thread, dir_fd=directory, follow_symlinks=False)
+                if stat.S_ISDIR(entry.st_mode):
+                    shutil.rmtree(thread, dir_fd=directory)
+                else:
+                    os.unlink(thread, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+        finally:
+            os.close(directory)
+        return {'cleared': True}
+
     def read(self, request):
         path = parts(request['path'])
         offset = request.get('offset')
@@ -239,6 +268,7 @@ class FileService:
         fd = open_dir(self.root, prefix)
         try:
             for directory, dirs, files, current in os.fwalk('.', dir_fd=fd, follow_symlinks=False):
+                dirs.sort()
                 rel = [] if directory == '.' else directory[2:].split('/')
                 for name in sorted(dirs + files):
                     try:
@@ -250,22 +280,106 @@ class FileService:
         finally:
             os.close(fd)
 
+    def _ordered_files(self, root, after):
+        """Regular files under `root` as component tuples in lexicographic order,
+        from `after` on: a depth-first walk with each directory's names sorted."""
+        prefix = tuple(parts(root, allow_root=True))
+
+        def wanted(components):
+            # A subtree wholly before `after` is skipped without being listed.
+            return after is None or components >= after[:len(components)]
+
+        def walk(components):
+            fd = open_dir(self.root, list(components))
+            try:
+                names = sorted(os.listdir(fd))
+                entries = []
+                for name in names:
+                    try:
+                        entries.append((name, os.stat(name, dir_fd=fd, follow_symlinks=False)))
+                    except FileNotFoundError:
+                        continue
+            finally:
+                os.close(fd)
+            for name, info in entries:
+                child = components + (name,)
+                if not wanted(child):
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    try:
+                        yield from walk(child)
+                    except (FileNotFoundError, InvalidPath):
+                        continue
+                elif stat.S_ISREG(info.st_mode):
+                    yield child
+
+        if prefix:
+            parent = open_dir(self.root, list(prefix[:-1]))
+            try:
+                info = os.stat(prefix[-1], dir_fd=parent, follow_symlinks=False)
+            finally:
+                os.close(parent)
+            if stat.S_ISLNK(info.st_mode):
+                raise InvalidPath('symlinks are not allowed')
+            if stat.S_ISREG(info.st_mode):
+                if wanted(prefix):
+                    yield prefix
+                return
+        yield from walk(prefix)
+
+    def usage(self, _request):
+        # The Scratch Space lives on its own persistent volume.
+        stats = os.statvfs(self.root)
+        return {'bytes': (stats.f_blocks - stats.f_bfree) * stats.f_frsize}
+
     def search(self, request):
+        """Search lines in path order. With `seconds`, stop when the slice ends and
+        answer with what was found and `next`, where the following slice continues
+        (#1168 decision 10). `after` is the `next` of an earlier slice."""
         import codecs
+        import time
         pattern = request['pattern']
         regex = request['regex']
         limit = request['max_results']
         if not isinstance(pattern, str) or len(pattern) > 4096 or type(regex) is not bool or type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError('invalid search request')
+        seconds = request.get('seconds')
+        if seconds is not None and (type(seconds) is not int or seconds < 1):
+            raise ValueError('invalid search slice')
+        after = request.get('after')
+        if after is not None:
+            if (not isinstance(after, dict) or set(after) != {'path', 'line'}
+                    or type(after['line']) is not int or after['line'] < 0):
+                raise ValueError('invalid search position')
+            after_key = tuple(parts(after['path']))
+        deadline = None if seconds is None else time.monotonic() + seconds
         expression = re.compile(pattern) if regex else None
         glob = request.get('glob')
+        # Files come in path-component order, so a position stays meaningful
+        # when files appear or disappear between slices. The walk is lazy and
+        # skips what lies before `after`, so a slice starts at once.
+        paths = self._ordered_files(request.get('path') or '.', after_key if after is not None else None)
         matches = []
         truncated = False
-        for path, fd, name, info in self._walk(request.get('path') or '.'):
-            if not stat.S_ISREG(info.st_mode) or (glob and not fnmatch.fnmatch(path, glob)):
+        scanned = False
+
+        def stopped(path, line):
+            return {'matches': matches, 'truncated': True, 'next': {'path': path, 'line': line}}
+
+        for components in paths:
+            if glob and not fnmatch.fnmatch('/'.join(components), glob):
                 continue
+            path = '/'.join(components)
+            skip = after['line'] if after is not None and components == after_key else 0
+            if scanned and deadline is not None and time.monotonic() > deadline:
+                return stopped(path, skip)
             try:
-                with os.fdopen(open_file(fd, name), 'rb') as file:
+                directory = open_dir(self.root, list(components[:-1]))
+                try:
+                    handle = open_file(directory, components[-1])
+                finally:
+                    os.close(directory)
+                with os.fdopen(handle, 'rb') as file:
                     decoder = codecs.getincrementaldecoder('utf-8')()
                     binary = False
                     while True:
@@ -291,21 +405,33 @@ class FileService:
                             while raw and not raw.endswith(b'\n'):
                                 raw = file.readline(1048577)
                             continue
+                        if index <= skip:
+                            continue
+                        if scanned and deadline is not None and index % 64 == 0 and time.monotonic() > deadline:
+                            return stopped(path, index - 1)
+                        scanned = True
                         line = raw.decode('utf-8').rstrip('\r\n')
                         if (expression.search(line) if expression else pattern in line):
                             if len(matches) == limit:
-                                return {'matches': matches, 'truncated': True}
-                            matches.append({'path': path, 'line': index, 'text': line[:2000]})
+                                return stopped(path, index - 1)
+                            # Keep long source lines from consuming the search response budget.
+                            snippet = line[:2000]
+                            match = {'path': path, 'line': index, 'text': snippet}
+                            if len(snippet) < len(line):
+                                match['truncated'] = True
+                            matches.append(match)
             except (UnicodeDecodeError, FileNotFoundError, InvalidPath):
                 continue
         return {'matches': matches, 'truncated': truncated}
 
     def manifest(self, request):
         root = request.get('root') or '.'
-        limit = request['max_files']
-        if type(limit) is not int or limit < 1:
-            raise ValueError('invalid max_files')
-        limit = min(limit, 10000)
+        limit = request.get('max_files')
+        if limit is not None:
+            if type(limit) is not int or limit < 1:
+                raise ValueError('invalid max_files')
+            # Bound path-search inventory work to at most 10,000 files per request.
+            limit = min(limit, 10000)
         include, exclude = request['include'], request['exclude']
         ignore_files = request['ignore_files']
         if (not isinstance(include, list) or not isinstance(exclude, list) or not isinstance(ignore_files, list)
@@ -366,40 +492,87 @@ class FileService:
                 if result:
                     return True
             return False
-        entries, skipped = [], []
-        for path, fd, name, info in self._walk(root):
-            if stat.S_ISLNK(info.st_mode):
-                skipped.append(path)
-                continue
-            if not stat.S_ISREG(info.st_mode):
-                continue
-            included = any(pattern_matches(path, item) for item in include)
-            if not included and ('.git' in path.split('/') or any(pattern_matches(path, item) for item in exclude)
-                                 or ignored(path)):
-                continue
-            if len(entries) == limit:
-                return {'files': entries, 'skipped_symlinks': sorted(skipped), 'truncated': True}
-            try:
-                with os.fdopen(open_file(fd, name), 'rb') as file:
-                    digest = hashlib.sha256()
-                    size = 0
-                    while True:
-                        data = file.read(131072)
-                        if not data:
-                            break
-                        size += len(data)
-                        digest.update(data)
-            except (FileNotFoundError, InvalidPath):
-                continue
-            entries.append({'path': path, 'size': size, 'sha256': digest.hexdigest()})
-        return {'files': entries, 'skipped_symlinks': sorted(skipped), 'truncated': False}
+        from concurrent.futures import ThreadPoolExecutor
+
+        def hash_file(path, file):
+            with file:
+                digest = hashlib.sha256()
+                size = 0
+                while data := file.read(131072):
+                    size += len(data)
+                    digest.update(data)
+            return {'path': path, 'size': size, 'sha256': digest.hexdigest()}
+
+        def order(path):
+            components = path.split('/')
+            return components[:-1], components[-1]
+
+        after = request.get('after')
+        if after:
+            parts(after)
+        entries, skipped, batch = [], [], []
+        truncated = over_budget = False
+        # The server reads at most 32 MiB of Runner response. Stop listing at
+        # MANIFEST_RESPONSE_BYTES and report truncation instead, so an
+        # oversized list ends as save_manifest_incomplete, not a transport error.
+        budget = MANIFEST_RESPONSE_BYTES
+
+        def collect():
+            nonlocal budget, truncated, over_budget
+            for future in batch:
+                entry = future.result()
+                budget -= len(json.dumps(entry)) + 2
+                if budget < 0:
+                    truncated = over_budget = True
+                    break
+                entries.append(entry)
+            batch.clear()
+
+        with ThreadPoolExecutor(max_workers=100 if after is not None else 1) as executor:
+            for path, fd, name, info in self._walk(root):
+                if after and order(path) <= order(after):
+                    continue
+                if stat.S_ISLNK(info.st_mode):
+                    budget -= len(json.dumps(path)) + 2
+                    if budget < 0:
+                        truncated = over_budget = True
+                        break
+                    if limit is None or len(skipped) < limit:
+                        skipped.append(path)
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                included = any(pattern_matches(path, item) for item in include)
+                if not included and ('.git' in path.split('/') or any(pattern_matches(path, item) for item in exclude)
+                                     or ignored(path)):
+                    continue
+                if limit is not None and len(entries) + len(batch) == limit:
+                    truncated = True
+                    break
+                try:
+                    file = os.fdopen(open_file(fd, name), 'rb')
+                except (FileNotFoundError, InvalidPath):
+                    continue
+                batch.append(executor.submit(hash_file, path, file))
+                if len(batch) == 100:
+                    collect()
+                    if over_budget:
+                        break
+            if over_budget:
+                # Let the pool finish and close the files it still holds.
+                for future in batch:
+                    future.result()
+            else:
+                collect()
+        return {'files': entries, 'skipped_symlinks': sorted(skipped), 'truncated': truncated}
 
     def patch(self, request):
         import fcntl
 
         text, run = request['patch'], request['run_id']
-        if not isinstance(text, str) or len(text.encode()) > 1048576:
-            raise ValueError('invalid patch size')
+        # No size of its own: the model's output limit bounds a patch (#1168 decision 11).
+        if not isinstance(text, str):
+            raise ValueError('invalid patch')
         if not isinstance(run, str) or not run or len(run) > 256 or type(request['apply']) is not bool:
             raise ValueError('invalid patch request')
         claim = uuid.UUID(request['claim_id'])
@@ -593,6 +766,7 @@ class FileService:
 
 # Read-only operations end well before the Runner's 45 s transport limit, which
 # holds the Scratch Space's lock while it waits.
+# A search slice ends inside this budget: MAX_SEARCH_SECONDS (20 s) in aidash-domain capacity.rs.
 FILE_OPERATION_SECONDS = 30
 
 

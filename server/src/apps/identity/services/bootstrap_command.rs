@@ -10,8 +10,7 @@ use crate::database::native::Pool;
 use crate::{Error, Result};
 use aidash_application::ports::authorization::dashboard::AccountPolicy;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
-use aidash_domain::identity::tenancy::{self, BootstrapSubject};
-use aidash_domain::identity::tenant_administration;
+use aidash_domain::identity::tenancy;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::{Model, query::FieldAssignment};
@@ -182,8 +181,9 @@ async fn recover_tenant(
 				earlier.as_ref().map(|r| r.subject.as_str()),
 				&used_names,
 			);
-			if let BootstrapSubject::New(name) = &chosen {
-				tenant_administration::add_bootstrap_administrator(&mut snapshot.bundle, name)?;
+			// A whole-policy replacement may have dropped `administrators` or
+			// what it allows; Bootstrap puts back what its subject needs (#1170).
+			if tenancy::make_bootstrap_administrator(&mut snapshot.bundle, &chosen)? {
 				AuthorizationBundle::replace(
 					tx,
 					&tenant,

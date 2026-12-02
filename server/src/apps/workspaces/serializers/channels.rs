@@ -26,6 +26,18 @@ pub struct ChannelHistoryQuery {
 	pub limit: u16,
 }
 
+/// Attach a finished upload (`POST /api/uploads`, tus 1.0, ADR 0168) to a
+/// Thread. Its file name and media type are the ones it was uploaded with.
+#[derive(Debug, Deserialize, Validate, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelAttachmentFromUpload {
+	/// The upload's id, the last segment of its `Location`.
+	pub upload_id: Uuid,
+	/// The uploader's Image Description of an image (#622).
+	pub description: Option<String>,
+}
+
+/// An attachment an Agent makes from bytes it holds.
 #[derive(Debug, Deserialize, Validate, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelAttachmentUploadQuery {

@@ -103,9 +103,8 @@ async fn file(node: &Node, thread: Uuid) -> Uuid {
 	let area = Uuid::new_v4();
 	let id = Uuid::new_v4();
 	let driver = node.f.store.pool.fixture_driver();
-	sqlx::query("INSERT INTO core_areas(id,tenant,home_node,agent_id,owner,thread_id) VALUES ($1,'acme',$2,'fixture','alice',$3)")
+	sqlx::query("INSERT INTO core_execution_scopes(id,tenant,home_node,agent_id,owner,thread_id) VALUES ($1,'acme',$2,'fixture','alice',$3)")
         .bind(area).bind(&node.address).bind(thread).execute(driver).await.unwrap();
-	sqlx::query("INSERT INTO core_manifest_revisions (tenant,area_id,revision,manifest) VALUES ('acme',$1,1,'[]')").bind(area).execute(driver).await.unwrap();
 	let bytes = fixture_bytes(id);
 	let digest = aidash_server::capabilities::objects::digest(&bytes);
 	sqlx::query("INSERT INTO core_blobs(tenant,digest,size) VALUES ('acme',$1,4)")
@@ -583,7 +582,7 @@ async fn node_purge_terminal_reply_retries_after_physical_erasure_audit_expiry_a
 	}
 }
 
-/// What the participant at `node` receives (ADR 0146): sealed with the seed
+/// What the participant at `node` receives (ADR 0151): sealed with the seed
 /// the coordinator stored, or with a fixed seed when none admitted it.
 async fn share_for(
 	coordinator: &aidash_server::federation::Federation,

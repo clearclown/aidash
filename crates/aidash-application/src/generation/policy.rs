@@ -61,7 +61,7 @@ pub async fn set(
 }
 
 pub async fn list(repository: &dyn GenerationPolicies, tenant: &str) -> Result<Vec<Policy>> {
-	// Preserve the original ID discovery before establishing the read lease.
+	// Discover IDs before opening the authority read transaction.
 	let ids = repository.ids(tenant).await?;
 	same_tenant(repository.principal(), tenant)?;
 	let mut scope = repository

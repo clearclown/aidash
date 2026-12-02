@@ -3,6 +3,7 @@ use super::contracts::RequestAccess;
 use crate::{
 	Error,
 	authorization::{Authorization, access::Access, catalog, execution, identity::SubjectIdentity},
+	database::visibility::VisibilityEpoch,
 	federation::Federation,
 };
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
@@ -46,7 +47,7 @@ struct Terminal {
 const IN_USE: &str = "(EXISTS (SELECT 1 FROM task_executions u JOIN authorization_execution ue ON ue.run_id = u.id WHERE u.tenant = g.tenant AND u.agent_id = g.agent_id AND u.agent_version = g.agent_version AND u.phase NOT IN ('COMPLETED', 'FAILED', 'CANCELLED') AND ue.root_subject = g.root_subject AND u.task_id <> g.task_id) OR EXISTS (SELECT 1 FROM duties d WHERE d.tenant = g.tenant AND d.agent_id = g.agent_id AND d.agent_version = g.agent_version AND d.requester = g.root_subject AND (d.halt IS NULL OR d.halt IN ('paused', 'failures'))))";
 struct Read {
 	runtime: Federation,
-	_visibility: crate::transactions::gate::ReadLease,
+	_visibility: VisibilityEpoch,
 }
 
 #[async_trait]
@@ -71,7 +72,7 @@ impl GenerationProvisioning for NativeProvisioning {
 		Ok(super::lifecycle::retirement_cleanup::reconcile(&self.runtime.store).await?)
 	}
 	async fn begin_read(&self) -> aidash_application::Result<Box<dyn GenerationProvisionRead>> {
-		let visibility = crate::transactions::gate::ReadLease::begin(&self.runtime.store).await?;
+		let visibility = VisibilityEpoch::begin_for(&self.runtime.store, "provisioning").await?;
 		Ok(Box::new(Read {
 			runtime: self.runtime.clone(),
 			_visibility: visibility,

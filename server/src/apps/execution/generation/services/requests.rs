@@ -2,7 +2,11 @@ use crate::apps::execution::generation::{
 	Assignment, Request,
 	policy::{Policy, Spec},
 };
-use crate::{Error, Result, authorization::identity::Actor, federation::Federation};
+use crate::{
+	Error, Result,
+	authorization::{access::Access, identity::Actor},
+	federation::Federation,
+};
 use reinhardt::injectable;
 
 use uuid::Uuid;
@@ -57,6 +61,31 @@ impl GenerationRequests {
 		};
 		if tenant != identity.tenant {
 			return Err(Error::Forbidden);
+		}
+		if let Some(selection) = &input.task_model {
+			// The person may delegate this Task, so they may also pick the model
+			// of a Task that has none; a Task's existing model stays.
+			let mut access = Access::begin(&f.store, &identity).await?;
+			let result = async {
+				let task =
+					crate::apps::workspaces::models::Task::read_many_in(&mut **access.tx, &[id])
+						.await?
+						.pop()
+						.ok_or_else(|| Error::NotFound("task".into()))?;
+				let resource = access.task_resource(&task).await?;
+				access.require(&resource, "task.delegate").await?;
+				if task.task_model.is_none() {
+					crate::authorization::execution::set_task_model(
+						&mut access,
+						id,
+						Some(selection),
+					)
+					.await?;
+				}
+				Ok(())
+			}
+			.await;
+			access.finish(result).await?;
 		}
 		crate::apps::execution::generation::assign(
 			&f,

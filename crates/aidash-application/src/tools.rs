@@ -6,7 +6,7 @@ use crate::{
 };
 use aidash_capability::tenant_secret::{Attach, SecretSubject};
 use aidash_domain::{
-	ArtifactInput, NewTask, Run,
+	NewTask, Run,
 	provider::ToolSpec,
 	registry::{EntityRef, Entry, Search},
 	tool::ToolConfig,
@@ -335,6 +335,19 @@ impl Plugin {
 						secret.clone(),
 					),
 					ToolConfig::Http {
+						oauth_connection: Some(resource),
+						endpoint,
+						..
+					} => {
+						aidash_domain::oauth_connections::validate_destination(resource, endpoint)?;
+						(
+							resource,
+							"",
+							aidash_domain::identity::commands::connections::Kind::Connection,
+							None,
+						)
+					}
+					ToolConfig::Http {
 						endpoint,
 						secret: Some(secret),
 						..
@@ -391,7 +404,28 @@ impl Plugin {
 				}
 				// Resolved at dispatch, after the arguments are valid and before
 				// any effect, so a deleted Tenant Secret fails the call outright.
-				let connection = if let ToolConfig::Mcp { endpoint, .. } = &self.config {
+				let connection = if let ToolConfig::Http {
+					oauth_connection: Some(resource),
+					endpoint,
+					..
+				} = &self.config
+				{
+					let call = tenant_secret_call(&self.config, ctx.run, endpoint)?;
+					Some(
+						ctx.operations
+							.connection(
+								&aidash_domain::oauth_connections::canonical_resource(resource)?,
+								call,
+								key,
+							)
+							.await
+							.map_err(|_| {
+								Error::Invalid(aidash_domain::oauth_connections::reconnect(
+									resource,
+								))
+							})?,
+					)
+				} else if let ToolConfig::Mcp { endpoint, .. } = &self.config {
 					let call = tenant_secret_call(&self.config, ctx.run, endpoint)?;
 					connection_for(ctx.operations, endpoint, call, key).await?
 				} else {
@@ -425,6 +459,9 @@ impl Plugin {
 			ToolConfig::Agent { node_id, agent } => {
 				let mut input: NewTask =
 					serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+				if input.task_model.is_none() {
+					input.task_model = child_task_model(ctx.run, &Value::Null)?;
+				}
 				input.parent_id.get_or_insert(ctx.run.task_id);
 				let task = ctx
 					.operations
@@ -432,15 +469,35 @@ impl Plugin {
 					.await?;
 				let delegation_key = format!("{key}:delegate");
 				Ok(
-					json!({"task":task,"delegation":ctx.operations.delegate_with_key(&delegation_key,task.id,node_id,agent).await?}),
+					json!({"task":task,"delegation":ctx.operations.delegate_with_key(&delegation_key,task.id,node_id,agent,input.task_model.as_ref()).await?}),
 				)
 			}
 		}
 	}
 }
 pub use arguments::check_call_arguments;
-use arguments::parse;
 pub(crate) use arguments::validate_arguments;
+use arguments::{parse, parse_memory_arguments};
+
+fn child_task_model(run: &Run, input: &Value) -> Result<Option<aidash_domain::TaskModel>> {
+	let effort = input
+		.get("reasoning_effort")
+		.map(|value| serde_json::from_value(value.clone()))
+		.transpose()?;
+	if let Some(reference) = input.get("model") {
+		let selection = aidash_domain::TaskModel {
+			model: serde_json::from_value(reference.clone())?,
+			reasoning_effort: effort,
+		};
+		selection.validate()?;
+		return Ok(Some(selection));
+	}
+	match run.context.binding_snapshot.as_deref() {
+		Some(snapshot) => Ok(Some(snapshot.inherited_model_with_effort(effort)?)),
+		None if effort.is_some() => Err(Error::Invalid("reasoning effort requires a model".into())),
+		None => Ok(None),
+	}
+}
 
 pub struct Builtin {
 	pub name: &'static str,
@@ -510,9 +567,14 @@ impl Builtin {
 				};
 				let command = match self.name {
 					"subnode_task" => Command::Task {
+						task_model: child_task_model(ctx.run, &input)?,
 						id: id()?,
 						title: required(&input, "title")?.into(),
 						request: required(&input, "request")?.into(),
+						goal: input
+							.get("goal")
+							.map(|goal| serde_json::from_value(goal.clone()))
+							.transpose()?,
 						journal_range: input
 							.get("journal_range")
 							.map(|value| {
@@ -609,12 +671,78 @@ impl Builtin {
 				ctx.operations.discover(&parse::<Search>(input)?).await?
 			)),
 			"task_create" => {
+				let assignee = input.get("assignee").cloned();
+				let delegate = if assignee.is_some() {
+					let snapshot = ctx
+						.run
+						.context
+						.binding_snapshot
+						.as_deref()
+						.ok_or(Error::Forbidden)?;
+					Some(
+						snapshot
+							.bindings
+							.iter()
+							.find(|binding| {
+								binding.excluded_reason.is_none()
+									&& binding.alias.is_some() && binding.definition.config["provider"]
+									== "core.tasks@1" && binding.definition.config["operation"]
+									== "task_delegate"
+							})
+							.ok_or(Error::Forbidden)?,
+					)
+				} else {
+					None
+				};
+				let task_model = child_task_model(ctx.run, &input)?;
+				let mut input = input;
+				if let Some(object) = input.as_object_mut() {
+					object.remove("assignee");
+					object.remove("model");
+					object.remove("reasoning_effort");
+				}
 				let mut task: NewTask =
 					serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
+				task.task_model = task_model;
 				if task.parent_id.is_none() {
 					task.parent_id = Some(ctx.run.task_id);
 				}
-				Ok(json!(ctx.operations.create_task(key, &task).await?))
+				let created = ctx.operations.create_task(key, &task).await?;
+				if let (Some(assignee), Some(binding)) = (assignee, delegate) {
+					let agent = serde_json::from_value(assignee["agent"].clone())?;
+					let mut arguments = json!({"task_id":created.id,"node_id":required(&assignee,"node_id")?,"agent":agent});
+					crate::registry::bindings::execution::validate_bound_input(
+						binding, &arguments,
+					)?;
+					binding.narrow.apply(&mut arguments)?;
+					let descriptor: aidash_domain::tool::providers::ToolDescriptor =
+						serde_json::from_value(binding.definition.config.clone())?;
+					let mut contract = descriptor.declared_contract(binding.identity.clone())?;
+					contract.behavior.concurrency = contract
+						.behavior
+						.concurrency
+						.narrowed(binding.narrow.concurrency);
+					let call = aidash_domain::provider::ToolCall {
+						id: format!("{key}:delegate"),
+						name: binding.alias.clone().ok_or(Error::Forbidden)?,
+						arguments,
+					};
+					ctx.operations
+						.authorize_delegation(&call, &contract)
+						.await?;
+					let delegation = ctx
+						.operations
+						.delegate_with_key(
+							&format!("{key}:delegate"),
+							created.id,
+							required(&assignee, "node_id")?,
+							&agent,
+							task.task_model.as_ref(),
+						)
+						.await?;
+					return Ok(json!({"task":created, "delegation":delegation}));
+				}
+				Ok(json!(created))
 			}
 			"task_assign" => {
 				let id = required(&input, "task_id")?
@@ -640,19 +768,51 @@ impl Builtin {
 				let id = required(&input, "task_id")?
 					.parse()
 					.map_err(|_| Error::Invalid("invalid task id".into()))?;
+				let goal = input
+					.get("goal")
+					.map(|goal| {
+						goal.as_str()
+							.ok_or_else(|| Error::Invalid("Goal must be text".into()))
+					})
+					.transpose()?;
+				if input.get("node_id").is_none() && input.get("agent").is_none() {
+					let goal = goal.ok_or_else(|| {
+						Error::Invalid("Goal is required without a delegation target".into())
+					})?;
+					ctx.operations.set_child_goal(key, id, goal).await?;
+					return Ok(json!({"task_id": id, "goal": goal}));
+				}
+				let node = required(&input, "node_id")?;
 				let agent: EntityRef = serde_json::from_value(input["agent"].clone())
 					.map_err(|e| Error::Invalid(e.to_string()))?;
+				if let Some(goal) = goal {
+					ctx.operations.set_child_goal(key, id, goal).await?;
+				}
 				Ok(json!(
 					ctx.operations
-						.delegate_with_key(key, id, required(&input, "node_id")?, &agent)
+						.delegate_with_key(
+							key,
+							id,
+							node,
+							&agent,
+							if input.get("model").is_some()
+								|| input.get("reasoning_effort").is_some()
+							{
+								child_task_model(ctx.run, &input)?
+							} else {
+								None
+							}
+							.as_ref()
+						)
 						.await?
 				))
 			}
-			"artifact_publish" => Ok(json!(
-				ctx.operations
-					.artifact(key, &parse::<ArtifactInput>(input)?)
-					.await?
-			)),
+			"deliverable_note" => {
+				let note: aidash_domain::deliverable::OutsideVersion = parse(input)?;
+				note.validate()?;
+				ctx.operations.deliverable_note(key, &note).await?;
+				Ok(json!({"recorded": true}))
+			}
 			"thread_message" => {
 				let files: Vec<String> =
 					parse(input.get("files").cloned().unwrap_or_else(|| json!([])))?;
@@ -672,10 +832,15 @@ impl Builtin {
 				for text in descriptions.values() {
 					aidash_domain::semantic::indexing::validate_image_description(text)?;
 				}
-				ctx.operations
+				let free = ctx
+					.operations
 					.message_with_files(key, required(&input, "content")?, &files, &descriptions)
 					.await?;
-				Ok(json!({"sent":true}))
+				// The receiving Home's remaining storage, so the Agent sees how much more fits.
+				Ok(match free {
+					Some(bytes) => json!({"sent":true,"home_free_bytes":bytes}),
+					None => json!({"sent":true}),
+				})
 			}
 			"thread_observe" => {
 				ctx.operations
@@ -701,40 +866,9 @@ impl Builtin {
 						.attachment(id, input["representation"] == "model_input")
 						.await;
 				}
-				if kind == "file" {
-					if input.get("offset").is_some() || input.get("max_chars").is_some() {
-						return Err(Error::Invalid(
-							"file reads do not accept text ranges".into(),
-						));
-					}
-					// The fields come from a thread_search match. A model that browses with
-					// `path:"/"` or passes a document id leaves them out (#1165).
-					if FILE_SELECTION.iter().any(|field| input[*field].is_null()) {
-						return Err(Error::Invalid(FILE_SELECTION_HINT.into()));
-					}
-					let selection: aidash_domain::media::WorkingImageSelection =
-						parse(
-							json!({"file_id":id,"area_id":input["area_id"],"generation":input["generation"],"path":input["path"],"expected_digest":input["expected_digest"]}),
-						)
-						.map_err(|error| Error::Invalid(format!("{error}. {FILE_SELECTION_HINT}")))?;
-					let representation = input["representation"].as_str().unwrap_or("metadata");
-					return ctx
-						.operations
-						.thread_image(&selection, representation)
-						.await;
-				}
-				if [
-					"area_id",
-					"generation",
-					"path",
-					"expected_digest",
-					"representation",
-				]
-				.iter()
-				.any(|field| input.get(*field).is_some())
-				{
+				if input.get("representation").is_some() {
 					return Err(Error::Invalid(
-						"File selection fields require kind=file".into(),
+						"representation requires kind=attachment".into(),
 					));
 				}
 				let offset = input["offset"].as_u64().unwrap_or(0) as usize;
@@ -765,17 +899,13 @@ impl Builtin {
 					));
 				}
 				if has_image
-					&& serde_json::from_value::<aidash_domain::media::WorkingImageSelection>(
+					&& serde_json::from_value::<aidash_domain::media::ThreadAttachmentSelection>(
 						input["image"].clone(),
 					)
-					.is_err() && serde_json::from_value::<
-					aidash_domain::media::ThreadAttachmentSelection,
-				>(input["image"].clone())
-				.is_err()
+					.is_err()
 				{
 					return Err(Error::Invalid(
-						"image must name a Working Area File version or a selected Thread Attachment"
-							.into(),
+						"image must name a selected Thread Attachment".into(),
 					));
 				}
 				ctx.operations.thread_search(input).await
@@ -792,8 +922,8 @@ impl Builtin {
 				)
 			}
 			"memory_mutate" => {
+				let mut input: MemoryMutationInput = parse_memory_arguments(&self.schema, &input)?;
 				let result = async {
-					let mut input: MemoryMutationInput = serde_json::from_value(input)?;
 					let builtin = builtin_memory(ctx.run);
 					if input.changes.iter().any(|change| matches!(change,
 						aidash_domain::memory::Change::Add { content, .. } | aidash_domain::memory::Change::Correct { content, .. }
@@ -814,13 +944,11 @@ impl Builtin {
 				memory_tool_result(ctx.run, result)
 			}
 			"memory_recall" | "memory_reflect" => {
-				let result = async {
-					let query = serde_json::from_value(input)?;
-					ctx.operations
-						.memory_recall(key, &query, self.name == "memory_reflect")
-						.await
-				}
-				.await;
+				let query = parse_memory_arguments(&self.schema, &input)?;
+				let result = ctx
+					.operations
+					.memory_recall(key, &query, self.name == "memory_reflect")
+					.await;
 				memory_tool_result(ctx.run, result)
 			}
 			"connection_request" => {
@@ -847,10 +975,31 @@ impl Builtin {
 					.await?;
 				Ok(json!({"human_request_id":request.id}))
 			}
-			"human_request" => {
+			"setting_request" => {
+				use aidash_domain::setting_requests::{Form, KIND, is_tenant_configurator};
+				if !is_tenant_configurator(&ctx.run.agent_id) {
+					return Err(Error::Forbidden);
+				}
+				let form: Form = serde_json::from_value(input)?;
+				form.validate()?;
 				let request = ctx
 					.operations
-					.human_request(required(&input, "kind")?, required(&input, "prompt")?, key)
+					.human_request(KIND, &serde_json::to_string(&form)?, key)
+					.await?;
+				Ok(json!({"human_request_id":request.id}))
+			}
+			"human_request" => {
+				let kind = required(&input, "kind")?;
+				// A Browser Handover is asked only by `browser_handover`, which names the Run's
+				// own browser screen (ADR 0163).
+				if kind == aidash_domain::browser::HANDOVER_REQUEST_KIND {
+					return Err(Error::Invalid(
+						"use browser_handover to hand the browser to a person".into(),
+					));
+				}
+				let request = ctx
+					.operations
+					.human_request(kind, required(&input, "prompt")?, key)
 					.await?;
 				Ok(json!({"human_request_id":request.id}))
 			}
@@ -862,14 +1011,14 @@ impl Builtin {
 			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify" => {
 				ctx.operations.duty(key, self.name, input).await
 			}
+			op if aidash_domain::tool::configurator::TOOLS.contains(&op) => {
+				ctx.operations.configure(op, input).await
+			}
 			"node_create" | "node_delete" => ctx.operations.node(key, self.name, input).await,
 			_ => Err(Error::Invalid("unknown tool".into())),
 		}
 	}
 }
-/// The fields of a `thread_read` with `kind=file`, all taken from a thread_search match.
-const FILE_SELECTION: [&str; 4] = ["area_id", "generation", "path", "expected_digest"];
-const FILE_SELECTION_HINT: &str = "kind=file opens one File version named by a thread_search match; pass its area_id, generation, path and expected_digest. It does not list directories.";
 pub fn required<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 	v[key]
 		.as_str()
@@ -905,7 +1054,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			contract: aidash_domain::tool::builtin_contract("subnode_task")
 				.expect("declared builtin"),
 			description: "Give a task to a Subnode's leader.",
-			schema: json!({"type":"object","required":["subnode_id","title","request"],"properties":{"subnode_id":string,"title":string,"request":string,"journal_range":{"type":"object","required":["from_seq","through_seq"],"properties":{"from_seq":{"type":"integer","minimum":0},"through_seq":{"type":"integer","minimum":0}},"additionalProperties":false}},"additionalProperties":false}),
+			schema: json!({"type":"object","required":["subnode_id","title","request"],"properties":{"model":entity_ref,"reasoning_effort":{"enum":["low","medium","high","xhigh","max"]},"subnode_id":string,"title":string,"request":string,"goal":{"type":"string","maxLength":4000},"journal_range":{"type":"object","required":["from_seq","through_seq"],"properties":{"from_seq":{"type":"integer","minimum":0},"through_seq":{"type":"integer","minimum":0}},"additionalProperties":false}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "subnode_add_member",
@@ -967,8 +1116,8 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "task_create",
 			contract: aidash_domain::tool::builtin_contract("task_create")
 				.expect("declared builtin"),
-			description: "Decompose a goal or task. Create a subtask in this workspace; returns its ID. Delegate it next. A subtask nobody is given is abandoned when this Run finishes.",
-			schema: json!({"type":"object","required":["title","description"],"properties":{"title":string,"description":string,"requirements":{"type":"object"},"dependencies":{"type":"array","items":string},"parent_id":string},"additionalProperties":false}),
+			description: "Decompose a goal or task. Create a subtask in this workspace; optionally give it to an assignee by node_id and exact agent version. A subtask nobody is given is abandoned when this Run finishes.",
+			schema: json!({"type":"object","required":["title","description"],"properties":{"assignee":{"type":"object","required":["node_id","agent"],"properties":{"node_id":string,"agent":entity_ref},"additionalProperties":false},"model":entity_ref,"reasoning_effort":{"enum":["low","medium","high","xhigh","max"]},"title":string,"description":string,"goal":{"type":"string","maxLength":4000},"requirements":{"type":"object"},"dependencies":{"type":"array","items":string},"parent_id":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "task_assign",
@@ -981,50 +1130,50 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "task_delegate",
 			contract: aidash_domain::tool::builtin_contract("task_delegate")
 				.expect("declared builtin"),
-			description: "Offer an existing workspace task to the explicitly selected local or remote agent.",
-			schema: json!({"type":"object","required":["task_id","node_id","agent"],"properties":{"task_id":string,"node_id":string,"agent":entity_ref},"additionalProperties":false}),
+			description: "Offer an existing task to a local or remote Agent by providing node_id and agent. You may set the Goal of a child Task you wrote. To edit its Goal alone, provide task_id and goal.",
+			schema: json!({"type":"object","required":["task_id"],"properties":{"model":entity_ref,"reasoning_effort":{"enum":["low","medium","high","xhigh","max"]},"task_id":string,"node_id":string,"agent":entity_ref,"goal":{"type":"string","maxLength":4000}},"additionalProperties":false,"anyOf":[{"required":["node_id","agent"]},{"required":["goal"],"not":{"anyOf":[{"required":["node_id"]},{"required":["agent"]}]}}]}),
 		},
 		Builtin {
-			name: "artifact_publish",
-			contract: aidash_domain::tool::builtin_contract("artifact_publish")
+			name: "deliverable_note",
+			contract: aidash_domain::tool::builtin_contract("deliverable_note")
 				.expect("declared builtin"),
-			description: "Publish an intermediate artifact to the shared workspace.",
-			schema: json!({"type":"object","required":["kind","name","content"],"properties":{"kind":{"enum":["text","json","file_reference","code","structured_result"]},"name":string,"content":{}},"additionalProperties":false}),
+			description: "Record the exact version of work kept outside Aidash for this Task’s Completion Message.",
+			schema: json!({"type":"object","required":["system","item","version"],"properties":{"system":string,"item":string,"version":string,"url":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "workspace_message",
 			contract: aidash_domain::tool::builtin_contract("workspace_message")
 				.expect("declared builtin"),
-			description: "Send a message to the human and other agents sharing this workspace. Optionally attach snapshots of up to eight current Working Area files by path (8 MiB total). Each attached image needs an Image Description in image_descriptions, keyed by its path: say what the image shows, so people and agents who cannot see it can find and understand it.",
-			schema: json!({"type":"object","required":["content"],"properties":{"content":string,"files":{"type":"array","maxItems":8,"items":string},"image_descriptions":{"type":"object","maxProperties":8,"additionalProperties":{"type":"string","minLength":1,"maxLength":aidash_domain::semantic::indexing::MAX_IMAGE_DESCRIPTION_CHARS}}},"additionalProperties":false}),
+			description: "Send a message to the human and other agents sharing this workspace. Optionally attach snapshots of Scratch Space files by path. Each attached image needs an Image Description in image_descriptions, keyed by its path: say what the image shows, so people and agents who cannot see it can find and understand it.",
+			schema: json!({"type":"object","required":["content"],"properties":{"content":string,"files":{"type":"array","items":string},"image_descriptions":{"type":"object","additionalProperties":{"type":"string","minLength":1,"maxLength":aidash_domain::semantic::indexing::MAX_IMAGE_DESCRIPTION_CHARS}}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "workspace_observe",
 			contract: aidash_domain::tool::builtin_contract("workspace_observe")
 				.expect("declared builtin"),
-			description: "Read a bounded summary of goal, tasks, artifact references, messages and recent event metadata. Messages list Thread Attachment metadata without bytes. Use workspace_read for full records. Collections have separate totals and next_offset; events/messages are newest first. Refresh pagination if the workspace changes.",
+			description: "Read a bounded summary of tasks, messages and recent event metadata. Messages list Thread Attachment metadata without bytes. Use workspace_read for full records. Collections have separate totals and next_offset; events/messages are newest first. Refresh pagination if the workspace changes.",
 			schema: json!({"type":"object","properties":{"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":50}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "workspace_read",
 			contract: aidash_domain::tool::builtin_contract("workspace_read")
 				.expect("declared builtin"),
-			description: "Read an accessible workspace record or Thread Attachment, or open a matched File using its exact Area, generation, path and digest. Use representation=model_input to select an attachment or image for the next inference; use attachment_copy to save an attachment in the Working Area. To read a Subnode created by this Run, pass its workspace_id. Text records return bounded chunks with next_offset.",
-			schema: json!({"type":"object","required":["kind","id"],"properties":{"kind":{"enum":["workspace","task","artifact","message","event","file","attachment"]},"id":string,"workspace_id":string,"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":0,"maximum":16000},"area_id":{"type":"string"},"generation":{"type":"integer","minimum":1},"path":{"type":"string"},"expected_digest":{"type":"string"},"representation":{"enum":["metadata","model_input"]}},"additionalProperties":false}),
+			description: "Read an accessible workspace record or Thread Attachment. Use representation=model_input to select an attachment for the next inference; use attachment_copy to copy an attachment into the Thread folder in its Scratch Space. To read a Subnode created by this Run, pass its workspace_id. Text records return bounded chunks with next_offset.",
+			schema: json!({"type":"object","required":["kind","id"],"properties":{"kind":{"enum":["workspace","task","message","event","attachment"]},"id":string,"workspace_id":string,"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":0,"maximum":16000},"representation":{"enum":["metadata","model_input"]}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "workspace_search",
 			contract: aidash_domain::tool::builtin_contract("workspace_search")
 				.expect("declared builtin"),
-			description: "Search the Workspace index by text, or by an image you have seen: a File version in your own Working Area (area_id, generation, file_id, path, expected_digest), or a Thread Attachment you selected with workspace_read (pass the selection it returned). Image matches are pointers, never images: a Working Area match names its File version, and a Thread Attachment match names its message and attachment with the message text and Image Description. Open a match with workspace_read.",
-			schema: json!({"type":"object","properties":{"query":{"type":"string"},"image":{"type":"object","required":["expected_digest"],"properties":{"area_id":{"type":"string"},"generation":{"type":"integer","minimum":1},"file_id":{"type":"string"},"path":{"type":"string"},"attachment_id":{"type":"string"},"message_id":{"type":"string"},"wav":{"type":"boolean"},"expected_digest":{"type":"string"}},"additionalProperties":false},"limit":{"type":"integer","minimum":1,"maximum":20},"max_tokens":{"type":"integer","minimum":1,"maximum":32768}},"additionalProperties":false}),
+			description: "Search the Workspace index by text, or by an image from a Thread Attachment you selected with workspace_read (pass the selection it returned). An image match names its message and attachment and includes the message text and Image Description. Open a match with workspace_read.",
+			schema: json!({"type":"object","properties":{"query":{"type":"string"},"image":{"type":"object","required":["expected_digest"],"properties":{"attachment_id":{"type":"string"},"message_id":{"type":"string"},"wav":{"type":"boolean"},"expected_digest":{"type":"string"}},"additionalProperties":false},"limit":{"type":"integer","minimum":1,"maximum":20},"max_tokens":{"type":"integer","minimum":1,"maximum":32768}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "attachment_copy",
 			contract: aidash_domain::tool::builtin_contract("attachment_copy")
 				.expect("declared builtin"),
-			description: "Copy a visible Thread Attachment into the Working Area, or, where commands run in an Execution Pod, into the Scratch Space at path. Supply the current area revision and a unique idempotency key. The File records its source message and attachment.",
-			schema: json!({"type":"object","required":["id","path","expected_revision","idempotency_key"],"properties":{"id":string,"path":string,"expected_revision":{"type":"integer"},"idempotency_key":string},"additionalProperties":false}),
+			description: "Copy a Thread Attachment into the Scratch Space if all readers can read the source. Provide a path relative to the Scratch Space root, or omit the path to use the attachment filename in the Thread folder.",
+			schema: json!({"type":"object","required":["id","idempotency_key"],"properties":{"id":string,"path":string,"idempotency_key":string},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "workspace_wait",
@@ -1039,29 +1188,29 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			name: "thread_message",
 			contract: aidash_domain::tool::builtin_contract("thread_message")
 				.expect("declared builtin"),
-			description: "Send a message to the people and other agents in this Thread. Optionally attach snapshots of up to eight current Working Area files by path (8 MiB total). Each attached image needs an Image Description in image_descriptions, keyed by its path: say what the image shows, so people and agents who cannot see it can find and understand it.",
-			schema: json!({"type":"object","required":["content"],"properties":{"content":string,"files":{"type":"array","maxItems":8,"items":string},"image_descriptions":{"type":"object","maxProperties":8,"additionalProperties":{"type":"string","minLength":1,"maxLength":aidash_domain::semantic::indexing::MAX_IMAGE_DESCRIPTION_CHARS}}},"additionalProperties":false}),
+			description: "Send a message to the people and other agents in this Thread. Optionally attach snapshots of Scratch Space files by path. Each attached image needs an Image Description in image_descriptions, keyed by its path: say what the image shows, so people and agents who cannot see it can find and understand it.",
+			schema: json!({"type":"object","required":["content"],"properties":{"content":string,"files":{"type":"array","items":string},"image_descriptions":{"type":"object","additionalProperties":{"type":"string","minLength":1,"maxLength":aidash_domain::semantic::indexing::MAX_IMAGE_DESCRIPTION_CHARS}}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "thread_observe",
 			contract: aidash_domain::tool::builtin_contract("thread_observe")
 				.expect("declared builtin"),
-			description: "Read a bounded summary of this Thread: its tasks, artifact references, messages and recent event metadata. Messages list Thread Attachment metadata without bytes. Use thread_read for full records. Collections have separate totals and next_offset; events/messages are newest first. Refresh pagination if the Thread changes.",
+			description: "Read a bounded summary of this Thread: its tasks, messages and recent event metadata. Messages list Thread Attachment metadata without bytes. Use thread_read for full records. Collections have separate totals and next_offset; events/messages are newest first. Refresh pagination if the Thread changes.",
 			schema: json!({"type":"object","properties":{"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":50}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "thread_read",
 			contract: aidash_domain::tool::builtin_contract("thread_read")
 				.expect("declared builtin"),
-			description: "Read an accessible record of this Thread or a Thread Attachment, or open a File matched by thread_search using that match's exact Area, generation, path and digest. Use representation=model_input to select an attachment or image for the next inference; use attachment_copy to save an attachment in the Working Area. To read a record in a Subnode created by this Run, pass its thread_id. With kind=thread, the Subnode Thread ID alone also works. Members cannot read the creating Agent's Thread. Text records return bounded chunks with next_offset.",
-			schema: json!({"type":"object","required":["kind","id"],"properties":{"kind":{"enum":["thread","task","artifact","message","event","file","attachment"]},"id":string,"thread_id":string,"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":0,"maximum":16000},"area_id":{"type":"string"},"generation":{"type":"integer","minimum":1},"path":{"type":"string"},"expected_digest":{"type":"string"},"representation":{"enum":["metadata","model_input"]}},"additionalProperties":false}),
+			description: "Read an accessible record of this Thread or a Thread Attachment. Use representation=model_input to select an attachment for the next inference; use attachment_copy to copy an attachment into the Thread folder in its Scratch Space. To read a record in a Subnode created by this Run, pass its thread_id. With kind=thread, the Subnode Thread ID alone also works. Members cannot read the creating Agent's Thread. Text records return bounded chunks with next_offset.",
+			schema: json!({"type":"object","required":["kind","id"],"properties":{"kind":{"enum":["thread","task","message","event","attachment"]},"id":string,"thread_id":string,"offset":{"type":"integer","minimum":0},"max_chars":{"type":"integer","minimum":0,"maximum":16000},"representation":{"enum":["metadata","model_input"]}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "thread_search",
 			contract: aidash_domain::tool::builtin_contract("thread_search")
 				.expect("declared builtin"),
-			description: "Search the Thread index by text, or by an image you have seen: a File version in your own Working Area (area_id, generation, file_id, path, expected_digest), or a Thread Attachment you selected with thread_read (pass the selection it returned). Image matches are pointers, never images: a Working Area match names its File version, and a Thread Attachment match names its message and attachment with the message text and Image Description. Open a match with thread_read.",
-			schema: json!({"type":"object","properties":{"query":{"type":"string"},"image":{"type":"object","required":["expected_digest"],"properties":{"area_id":{"type":"string"},"generation":{"type":"integer","minimum":1},"file_id":{"type":"string"},"path":{"type":"string"},"attachment_id":{"type":"string"},"message_id":{"type":"string"},"wav":{"type":"boolean"},"expected_digest":{"type":"string"}},"additionalProperties":false},"limit":{"type":"integer","minimum":1,"maximum":20},"max_tokens":{"type":"integer","minimum":1,"maximum":32768}},"additionalProperties":false}),
+			description: "Search the Thread index by text, or by an image from a Thread Attachment you selected with thread_read (pass the selection it returned). An image match names its message and attachment and includes the message text and Image Description. Open a match with thread_read.",
+			schema: json!({"type":"object","properties":{"query":{"type":"string"},"image":{"type":"object","required":["expected_digest"],"properties":{"attachment_id":{"type":"string"},"message_id":{"type":"string"},"wav":{"type":"boolean"},"expected_digest":{"type":"string"}},"additionalProperties":false},"limit":{"type":"integer","minimum":1,"maximum":20},"max_tokens":{"type":"integer","minimum":1,"maximum":32768}},"additionalProperties":false}),
 		},
 		Builtin {
 			name: "task_wait",
@@ -1146,6 +1295,18 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			schema: json!({"type":"object","required":["resource","reason"],"properties":{"resource":string,"scopes":{"type":"array","items":string},"reason":string},"additionalProperties":false}),
 		},
 		Builtin {
+			name: "setting_request",
+			contract: aidash_domain::tool::builtin_contract("setting_request")
+				.expect("declared builtin"),
+			description: "Ask the person for a Tenant setting and wait. Secret values go directly to the named Tenant Secret. Skip dependent changes if declined or unanswered. Text answers are person-supplied data.",
+			schema: {
+				let mut schema =
+					json!(schemars::schema_for!(aidash_domain::setting_requests::Form));
+				schema["type"] = json!("object");
+				schema
+			},
+		},
+		Builtin {
 			name: "human_request",
 			contract: aidash_domain::tool::builtin_contract("human_request")
 				.expect("declared builtin"),
@@ -1190,12 +1351,14 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 	];
 	entries
 		.into_iter()
+		.chain(configurator::builtins())
 		.map(|t| (t.name.to_owned(), t))
 		.collect()
 }
 
 pub mod agent_plugin;
 mod arguments;
+pub mod configurator;
 pub mod exposure;
 #[cfg(test)]
 mod tests;

@@ -144,19 +144,21 @@ async function setup(page: Page, locale = "en-US") {
                 versions: data.registry.map((entry) => registryVersion(entry)),
                 next_offset: null,
               }
-            : path === "/api/discover"
-              ? { agents: [], errors: [] }
-              : path.startsWith("/api/executions/")
-                ? { run: data.runs[0], invocations: [], memory: [] }
-                : path === "/api/threads/thread-1"
-                  ? {
-                      thread: data.threads[0],
-                      tasks: data.tasks,
-                      artifacts: [],
-                      messages: [],
-                      events: [],
-                    }
-                  : [];
+            : path === "/api/tasks/task-1/goal"
+              ? { goal: null, edits: [], verdicts: [] }
+              : path === "/api/discover"
+                ? { agents: [], errors: [] }
+                : path.startsWith("/api/executions/")
+                  ? { run: data.runs[0], invocations: [], memory: [] }
+                  : path === "/api/threads/thread-1"
+                    ? {
+                        thread: data.threads[0],
+                        tasks: data.tasks,
+                        artifacts: [],
+                        messages: [],
+                        events: [],
+                      }
+                    : [];
     await route.fulfill({ json });
   });
   await routeTenantActions(page, [], { deployment: "aidash://test" });
@@ -365,6 +367,8 @@ for (const locale of ["en-US", "ja-JP"]) {
       "/api/session",
       "/api/discover",
       "/api/events/stream",
+      // Original references poll while their extraction runs.
+      "/api/references",
     ]);
     const resourceRequests = () =>
       requests.filter((path) => !backgroundPaths.has(path));

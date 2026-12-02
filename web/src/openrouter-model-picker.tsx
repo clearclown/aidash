@@ -57,7 +57,6 @@ export function zdrRefusal(
 }
 
 /** The server's closed list of Token Encodings. */
-export const TOKEN_ENCODINGS = ["o200k_base", "gemma4"] as const;
 
 /** A bundled vendor logo, or a one-letter mark; never fetched (#1173). */
 function VendorLogo({
@@ -532,18 +531,6 @@ export function OpenRouterModelPicker({
       <Hint>{t("modelPromptCacheHelp")}</Hint>
       {/* Chosen in the picker; empty is Default and omits the effort. */}
       <input type="hidden" name="reasoning_effort" value={effort} />
-      {/* Named explicitly, never inferred from the slug (ADR 0017). */}
-      <Field label={t("modelTokenEncoding")}>
-        <NativeSelect name="token_encoding" key={selectedId} defaultValue="">
-          <option value="">{t("modelTokenEncodingNone")}</option>
-          {TOKEN_ENCODINGS.map((encoding) => (
-            <option key={encoding} value={encoding}>
-              {encoding}
-            </option>
-          ))}
-        </NativeSelect>
-      </Field>
-      <Hint>{t("modelTokenEncodingHelp")}</Hint>
       <input type="hidden" name="model_id" value={selected?.id ?? ""} />
       <input
         type="hidden"

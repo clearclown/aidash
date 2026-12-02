@@ -1,0 +1,345 @@
+use super::*;
+use sha2::Digest as _;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+/// A Runner that stages the original, settles at once and serves outputs in
+/// parts of `part` bytes. Each operation answers by its command.
+struct Runner {
+	count: Value,
+	summary: Value,
+	outputs: BTreeMap<&'static str, Vec<u8>>,
+	part: usize,
+	/// The status the extraction (not the count) ends with.
+	status: &'static str,
+	/// Whether the staging of the original is refused.
+	refuse_inputs: bool,
+	calls: Mutex<Vec<String>>,
+	staged: Mutex<Vec<u8>>,
+	commands: Mutex<BTreeMap<String, Value>>,
+}
+
+impl Runner {
+	fn new(summary: Value, outputs: &[(&'static str, Vec<u8>)]) -> Self {
+		Self {
+			count: json!({"state":"counted","units":2}),
+			summary,
+			outputs: outputs.iter().cloned().collect(),
+			part: 3,
+			status: "completed",
+			refuse_inputs: false,
+			calls: Mutex::default(),
+			staged: Mutex::default(),
+			commands: Mutex::default(),
+		}
+	}
+	fn calls(&self) -> Vec<String> {
+		self.calls.lock().unwrap().clone()
+	}
+	fn digest(bytes: &[u8]) -> String {
+		format!("{:x}", sha2::Sha256::digest(bytes))
+	}
+}
+
+#[async_trait]
+impl RunnerTransport for Runner {
+	async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+		self.calls.lock().unwrap().push(format!("{method} {path}"));
+		if path == "/v1/operations" {
+			let body = body.unwrap();
+			assert_eq!(body["usage_tenant"], "acme");
+			assert_eq!(body["files"][0]["path"], "original");
+			assert_eq!(body["release_on_ack"], true);
+			self.commands.lock().unwrap().insert(
+				body["operation_id"].as_str().unwrap().to_owned(),
+				body.clone(),
+			);
+			return Ok(json!({"status":"awaiting_files"}));
+		}
+		if path.contains("/inputs/") {
+			if self.refuse_inputs {
+				return Err(Error::External("staging refused".into()));
+			}
+			let data = STANDARD
+				.decode(body.unwrap()["data"].as_str().unwrap())
+				.unwrap();
+			self.staged.lock().unwrap().extend(data);
+			return Ok(json!({}));
+		}
+		if path.ends_with("/start") {
+			return Ok(json!({"status":"running","termination_confirmed":false}));
+		}
+		if path.ends_with("/ack") {
+			return Ok(json!({"acknowledged":true}));
+		}
+		if path.ends_with("/cancel") {
+			return Ok(json!({"status":"cancelled","termination_confirmed":true}));
+		}
+		if let Some((path, offset)) = path.split_once("?offset=") {
+			let object = path.rsplit('/').next().unwrap();
+			let bytes = self
+				.outputs
+				.values()
+				.find(|bytes| Self::digest(bytes) == object)
+				.unwrap();
+			let offset: usize = offset.parse().unwrap();
+			let end = (offset + self.part).min(bytes.len());
+			return Ok(json!({"data":STANDARD.encode(&bytes[offset..end])}));
+		}
+		let operation = path.rsplit('/').next().unwrap();
+		let command = self.commands.lock().unwrap()[operation].clone();
+		let (summary, status) = if command["code"].as_str().unwrap().ends_with("--count") {
+			(&self.count, "completed")
+		} else {
+			(&self.summary, self.status)
+		};
+		let files = command["outputs"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter_map(|name| {
+				let name = name.as_str().unwrap();
+				self.outputs.get(name).map(|bytes| {
+					let digest = Self::digest(bytes);
+					json!({"path":name,"size":bytes.len(),"object_id":digest,"digest":digest})
+				})
+			})
+			.collect::<Vec<_>>();
+		Ok(json!({"status":status,"termination_confirmed":true,
+			"stdout":STANDARD.encode(summary.to_string()),"truncated":false,"files":files}))
+	}
+}
+
+struct Bytes(Vec<u8>);
+
+#[async_trait]
+impl OriginalSource for Bytes {
+	async fn read_part(&mut self, offset: u64) -> Result<Vec<u8>> {
+		let offset = offset as usize;
+		Ok(self.0[offset..(offset + 4).min(self.0.len())].to_vec())
+	}
+}
+
+fn original(bytes: &[u8]) -> Original {
+	Original {
+		size: bytes.len() as u64,
+		digest: Runner::digest(bytes),
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_extraction_is_counted_first_and_given_30_s_a_page_then_streamed_and_released() {
+	// Arrange
+	let text = "[Page 1]\nfirst\n\x0c[Page 2: no text]\n\n"
+		.as_bytes()
+		.to_vec();
+	let outline = br#"[{"title":"Chapter 1","page":1}]"#.to_vec();
+	let runner = Runner::new(
+		json!({"state":"ready","output":"extracted.txt","outline":"outline.json","bytes":text.len(),
+			"page_count":2,"pages_without_text":[2],"skipped_pages":[]}),
+		&[("extracted.txt", text.clone()), ("outline.json", outline)],
+	);
+	let document = b"%PDF-1.7 a small original".to_vec();
+	let shot = OneShot {
+		transport: &runner,
+		tenant: "acme",
+	};
+	let mut sink = Collected::default();
+
+	// Act
+	let extracted = extract_once(
+		&shot,
+		&mut Bytes(document.clone()),
+		&original(&document),
+		&mut sink,
+	)
+	.await
+	.unwrap();
+
+	// Assert
+	assert!(extracted.text);
+	assert_eq!(extracted.summary.pages_without_text, vec![2]);
+	assert_eq!(
+		extracted.bookmarks,
+		vec![rules::Bookmark {
+			title: "Chapter 1".into(),
+			page: Some(1)
+		}]
+	);
+	assert_eq!(extracted.bookmarks_omitted, None);
+	assert_eq!(sink.bytes, text);
+	// The original was staged twice: once to count, once to extract.
+	assert_eq!(
+		*runner.staged.lock().unwrap(),
+		[document.clone(), document].concat()
+	);
+	let commands = runner.commands.lock().unwrap().clone();
+	let extraction = commands
+		.values()
+		.find(|body| body["work_units"] == 2)
+		.unwrap();
+	assert_eq!(extraction["seconds"], 120 + 2 * 30);
+	let calls = runner.calls();
+	assert_eq!(
+		calls.iter().filter(|call| call.ends_with("/ack")).count(),
+		2
+	);
+	assert!(calls.last().unwrap().ends_with("/ack"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_extraction_keeps_its_text_on_the_runner_until_it_is_streamed() {
+	let text = b"[Page 1]\nbody\n".to_vec();
+	let runner = Runner::new(
+		json!({"state":"ready","output":"extracted.txt","bytes":text.len(),"page_count":1}),
+		&[("extracted.txt", text.clone())],
+	);
+	let document = b"%PDF-1.7".to_vec();
+	let shot = OneShot {
+		transport: &runner,
+		tenant: "acme",
+	};
+	let held = extract_held(&shot, &mut Bytes(document.clone()), &original(&document))
+		.await
+		.unwrap();
+	assert_eq!(held.text_bytes(), Some(text.len() as u64));
+	assert!(!runner.calls().iter().any(|call| call.contains("/files/")));
+	let mut sink = Collected::default();
+	stream_text(&shot, &held, &mut sink).await.unwrap();
+	release(&shot, &held).await;
+	assert_eq!(sink.bytes, text);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_document_the_count_cannot_open_settles_without_an_extraction() {
+	let mut runner = Runner::new(json!({}), &[]);
+	runner.count = json!({"state":"encrypted","units":null});
+	let document = b"%PDF-1.7".to_vec();
+	let shot = OneShot {
+		transport: &runner,
+		tenant: "acme",
+	};
+	let held = extract_held(&shot, &mut Bytes(document.clone()), &original(&document))
+		.await
+		.unwrap();
+	assert_eq!(held.extracted.summary.state, "encrypted");
+	assert_eq!(runner.commands.lock().unwrap().len(), 1);
+}
+
+#[rstest::rstest]
+#[case::failed("failed")]
+#[case::cancelled("cancelled")]
+#[case::uncertain("uncertain")]
+#[tokio::test(start_paused = true)]
+async fn an_operation_the_runner_ended_is_retried_not_settled_as_unreadable(
+	#[case] status: &'static str,
+) {
+	// Arrange
+	let mut runner = Runner::new(json!({"state":"ready","page_count":1}), &[]);
+	runner.status = status;
+	let document = b"%PDF-1.7".to_vec();
+	let shot = OneShot {
+		transport: &runner,
+		tenant: "acme",
+	};
+
+	// Act
+	let error = extract_held(&shot, &mut Bytes(document.clone()), &original(&document))
+		.await
+		.unwrap_err();
+
+	// Assert
+	assert!(
+		matches!(&error, Error::Conflict(message) if message.starts_with("RUNTIME_UNAVAILABLE")),
+		"{error:?}"
+	);
+	assert!(runner.calls().last().unwrap().ends_with("/ack"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_operation_given_up_on_is_cancelled_and_acknowledged() {
+	// Arrange
+	let mut runner = Runner::new(json!({}), &[]);
+	runner.refuse_inputs = true;
+	let document = b"%PDF-1.7".to_vec();
+	let shot = OneShot {
+		transport: &runner,
+		tenant: "acme",
+	};
+
+	// Act
+	let error = extract_held(&shot, &mut Bytes(document.clone()), &original(&document))
+		.await
+		.unwrap_err();
+
+	// Assert
+	assert!(matches!(&error, Error::External(_)), "{error:?}");
+	let calls = runner.calls();
+	let tail = &calls[calls.len() - 2..];
+	assert!(tail[0].ends_with("/cancel"), "{calls:?}");
+	assert!(tail[1].ends_with("/ack"), "{calls:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_outside_the_document_is_refused_by_name_and_still_acknowledged() {
+	let runner = Runner::new(json!({"state":"page_out_of_range","page_count":4}), &[]);
+	let document = b"%PDF-1.7".to_vec();
+	let shot = OneShot {
+		transport: &runner,
+		tenant: "acme",
+	};
+	let error = render_once(
+		&shot,
+		&mut Bytes(document.clone()),
+		&original(&document),
+		9,
+		&mut Collected::default(),
+	)
+	.await
+	.unwrap_err();
+	assert!(
+		matches!(&error, Error::Invalid(message) if message == "PAGE_OUT_OF_RANGE: the document has 4 pages"),
+		"{error:?}"
+	);
+	assert!(runner.calls().last().unwrap().ends_with("/ack"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_image_is_fetched_whole_and_checked_against_its_digest() {
+	let png = b"\x89PNG\r\n\x1a\nimage bytes".to_vec();
+	let runner = Runner::new(
+		json!({"state":"ready","output":"page.png","bytes":png.len(),"page_count":4}),
+		&[("page.png", png.clone())],
+	);
+	let document = b"%PDF-1.7".to_vec();
+	let shot = OneShot {
+		transport: &runner,
+		tenant: "acme",
+	};
+	let mut sink = Collected::default();
+	let summary = render_once(
+		&shot,
+		&mut Bytes(document.clone()),
+		&original(&document),
+		2,
+		&mut sink,
+	)
+	.await
+	.unwrap();
+	assert_eq!(summary.page_count, Some(4));
+	assert_eq!(sink.bytes, png);
+	assert_eq!(sink.digest.unwrap(), Runner::digest(&png));
+	let commands = runner.commands.lock().unwrap().clone();
+	assert_eq!(commands.values().next().unwrap()["seconds"], 150);
+}
+
+#[tokio::test]
+async fn a_changed_output_is_refused() {
+	let mut sink = Collected::default();
+	sink.begin(3).await.unwrap();
+	sink.write(b"abc").await.unwrap();
+	assert!(matches!(
+		sink.finish(&"0".repeat(64)).await,
+		Err(Error::Conflict(message)) if message == "EXTRACTION_OUTPUT_CHANGED"
+	));
+}

@@ -26,26 +26,41 @@ pub trait AuthorizedMediaScope: MediaAttachments {
 	async fn authorize_message(&mut self, thread: Uuid, message: Uuid) -> Result<()>;
 }
 
-/// The native adapter retains its current area, authority and file snapshot through all reads.
+/// The native adapter retains authority and the selected Reference snapshot through all reads.
 #[async_trait]
 pub trait SelectedMediaScope: Send {
 	async fn current_files(&mut self) -> Result<Vec<aidash_domain::media::SelectedFile>>;
-	async fn subnode_file(
+	async fn scratch_image(
 		&mut self,
-		_thread: Uuid,
-		_area: Uuid,
-		_file: Uuid,
-	) -> Result<aidash_domain::media::SelectedFile> {
+		_selection: &aidash_domain::media::ScratchImageSelection,
+		_max_bytes: u64,
+	) -> Result<(String, Vec<u8>)> {
 		Err(crate::Error::Forbidden)
 	}
-	async fn thread_image(
+	/// A selected Drive image and its path. The image is encoded as it is
+	/// read, so the request holds one copy of it (#1168, ADR 0146).
+	async fn drive_file(
 		&mut self,
-		_area: Uuid,
-		_generation: i64,
-		_file: Uuid,
-		_path: &str,
-	) -> Result<Option<aidash_domain::media::SelectedFile>> {
-		Ok(None)
+		_selection: &aidash_domain::media::DriveFileSelection,
+	) -> Result<(String, aidash_domain::provider::ContentPart)> {
+		Err(crate::Error::Forbidden)
+	}
+	/// Whether this Run may see a page drawn from the original `digest` of a
+	/// Reference Document of `source`: only Runs of that Agent version read its
+	/// Reference Documents, and the original must be one of them.
+	async fn reference_document_readable(
+		&mut self,
+		_source: &aidash_domain::media::ReferenceDocumentSource,
+		_digest: &str,
+	) -> Result<bool> {
+		Ok(false)
+	}
+	/// The PNG of a page a `file_read` drew (#1168 decision 8), by its digest.
+	async fn page_image(
+		&mut self,
+		_selection: &aidash_domain::media::PageImageSelection,
+	) -> Result<Vec<u8>> {
+		Err(crate::Error::Forbidden)
 	}
 	async fn read(&mut self, file: Uuid) -> Result<Vec<u8>>;
 	/// Resolve a Thread Attachment under current message authority, or None if deleted.

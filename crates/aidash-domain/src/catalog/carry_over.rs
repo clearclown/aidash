@@ -148,12 +148,14 @@ pub fn compare(old: &Entry, new: &Entry) -> Result<Vec<String>> {
 			match (&a, &b) {
 				(
 					Some(ToolConfig::Http {
+						oauth_connection: ac,
 						endpoint: ae,
 						secret: as_,
 						replay: ar,
 						secret_owner: ao,
 					}),
 					Some(ToolConfig::Http {
+						oauth_connection: bc,
 						endpoint: be,
 						secret: bs,
 						replay: br,
@@ -161,6 +163,7 @@ pub fn compare(old: &Entry, new: &Entry) -> Result<Vec<String>> {
 					}),
 				) => {
 					add(host_changed(ae, be), "endpoint host");
+					add(ac != bc, "OAuth Connection");
 					add(as_ != bs, "secret");
 					add(secret_owner_widened(*ao, *bo), "secret owner");
 					add(
@@ -273,19 +276,8 @@ pub fn compare(old: &Entry, new: &Entry) -> Result<Vec<String>> {
 				"core capabilities",
 			);
 			add(
-				[
-					(ac.allow_task_creation, bc.allow_task_creation),
-					(ac.allow_task_delegation, bc.allow_task_delegation),
-					(ac.allow_memory_write, bc.allow_memory_write),
-					(ac.allow_workspace_retrieval, bc.allow_workspace_retrieval),
-					(
-						ac.allow_cross_conversation_memory,
-						bc.allow_cross_conversation_memory,
-					),
-				]
-				.iter()
-				.any(|(x, y)| *y == Some(true) && *x != Some(true)),
-				"allow flags",
+				!bc.operations.is_subset(&ac.operations),
+				"builtin operations",
 			);
 			add(
 				b.agent_plugins

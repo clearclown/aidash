@@ -5,9 +5,10 @@
 //! no TCP keepalive, so a reply from a server that vanished would be awaited for
 //! ever. The deadline is read from the pool's own connect options, so derived
 //! pools inherit it and a pool without a limit has no deadline either.
+use super::fair_share::{FairShare, Permit, pool_busy};
 use crate::{Error, Result};
 use async_trait::async_trait;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
 use reinhardt::db::backends::error::{PgvectorOperationKind, Result as DriverResult};
 use reinhardt::db::backends::types::{RowLockCapabilities, RowStream};
@@ -74,14 +75,25 @@ fn deadline(options: &PgConnectOptions) -> Option<Duration> {
 	Some(Duration::from_millis(limit) + MARGIN)
 }
 
-/// The Reinhardt backend for `pool`, bounded when the pool has a statement limit.
-pub(super) fn backend(pool: sqlx::PgPool) -> Arc<dyn DatabaseBackend> {
+/// Compose the same Reinhardt backend with acquisition diagnostics, the
+/// Visibility Epoch check and, for Work, a process-wide gate covering
+/// transaction and statement borrows.
+pub(super) fn pool_backend(
+	pool: sqlx::PgPool,
+	name: Option<&'static str>,
+	fair: Option<Arc<FairShare>>,
+) -> Arc<dyn DatabaseBackend> {
 	let deadline = deadline(pool.connect_options().as_ref());
-	let inner = PostgresBackend::new(pool);
-	match deadline {
-		Some(deadline) => Arc::new(Bounded { inner, deadline }),
-		None => Arc::new(inner),
-	}
+	let size = pool.options().get_max_connections() as usize;
+	// Always wrapped, even with no deadline or name: the Visibility Epoch
+	// check (ADR 0153) lives here.
+	Arc::new(Bounded {
+		inner: PostgresBackend::new(pool),
+		deadline,
+		name,
+		size,
+		fair,
+	})
 }
 
 tokio::task_local! {
@@ -89,7 +101,7 @@ tokio::task_local! {
 }
 
 /// Take the limit off the rest of `tx`, for one statement that is long by design:
-/// a wait behind every read lease of the atomic gate, or a delete with no row
+/// a wait for transactions in flight at the atomic gate, or a delete with no row
 /// limit (#744). Run the statement through [`unlimited`], then [`restore`] with
 /// the value this returns.
 pub async fn lift(tx: &mut dyn TransactionExecutor) -> DriverResult<String> {
@@ -141,17 +153,19 @@ fn unanswered() -> reinhardt::core::exception::Error {
 }
 
 async fn timed<T>(
-	deadline: Duration,
+	deadline: impl Into<Option<Duration>>,
 	work: impl Future<Output = DriverResult<T>>,
 ) -> std::result::Result<DriverResult<T>, tokio::time::error::Elapsed> {
-	if UNLIMITED.try_with(|_| ()).is_ok() {
-		return Ok(work.await);
+	match deadline.into() {
+		Some(deadline) if UNLIMITED.try_with(|_| ()).is_err() => {
+			tokio::time::timeout(deadline, work).await
+		}
+		_ => Ok(work.await),
 	}
-	tokio::time::timeout(deadline, work).await
 }
 
 async fn bounded<T>(
-	deadline: Duration,
+	deadline: impl Into<Option<Duration>>,
 	work: impl Future<Output = DriverResult<T>>,
 ) -> DriverResult<T> {
 	timed(deadline, work)
@@ -159,7 +173,7 @@ async fn bounded<T>(
 		.unwrap_or_else(|_| Err(unanswered()))
 }
 
-fn bounded_stream<'a>(deadline: Duration, stream: RowStream<'a>) -> RowStream<'a> {
+fn bounded_stream<'a>(deadline: Option<Duration>, stream: RowStream<'a>) -> RowStream<'a> {
 	Box::pin(futures_util::stream::unfold(
 		Some(stream),
 		move |state| async move {
@@ -173,18 +187,130 @@ fn bounded_stream<'a>(deadline: Duration, stream: RowStream<'a>) -> RowStream<'a
 	))
 }
 
+/// Under a unit of work, an autocommit statement runs in a transaction of its
+/// own, so that it is checked like any other (ADR 0153). A macro rather than a
+/// closure: `async_trait` futures cannot name the closure's lifetimes.
+macro_rules! checked {
+	($self:ident, $tx:ident => $call:expr) => {
+		if super::visibility::current().is_some() {
+			let mut $tx = $self.start($self.inner.begin()).await?;
+			return match $call.await {
+				Ok(value) => {
+					$tx.commit().await?;
+					Ok(value)
+				}
+				Err(error) => {
+					let _ = $tx.rollback().await;
+					Err(error)
+				}
+			};
+		}
+	};
+}
+
 struct Bounded {
 	inner: PostgresBackend,
-	deadline: Duration,
+	deadline: Option<Duration>,
+	name: Option<&'static str>,
+	size: usize,
+	fair: Option<Arc<FairShare>>,
+}
+
+/// Name what ran out (ADR 0152, ADR 0153): a pool that could not hand out a
+/// connection, wherever SQLx's timeout sits in the source chain, or Postgres
+/// refusing a new backend at `max_connections`.
+fn named_acquire_error(
+	name: Option<&str>,
+	size: usize,
+	error: reinhardt::core::exception::Error,
+) -> reinhardt::core::exception::Error {
+	use std::error::Error as _;
+
+	let mut source = error.database_error().and_then(|error| error.source());
+	while let Some(cause) = source {
+		match cause.downcast_ref::<sqlx::Error>() {
+			Some(sqlx::Error::PoolTimedOut) => return pool_busy(name.unwrap_or("unnamed"), size),
+			Some(sqlx::Error::Database(database))
+				if database.code().as_deref() == Some("53300") =>
+			{
+				return connections_exhausted();
+			}
+			_ => source = cause.source(),
+		}
+	}
+	error
+}
+
+pub(crate) const CONNECTIONS_EXHAUSTED_CODE: &str = "database_connections_exhausted";
+
+fn connections_exhausted() -> reinhardt::core::exception::Error {
+	metrics::counter!("aidash_database_connections_exhausted_total").increment(1);
+	DatabaseError::new(
+		DatabaseErrorKind::Connection,
+		"PostgreSQL refused a new connection at max_connections. Retry.",
+	)
+	.with_code(CONNECTIONS_EXHAUSTED_CODE)
+	.into()
 }
 
 impl Bounded {
-	fn transaction(&self, inner: Box<dyn TransactionExecutor>) -> Box<dyn TransactionExecutor> {
-		Box::new(BoundedTransaction {
+	async fn admit(&self) -> DriverResult<Option<Permit>> {
+		match &self.fair {
+			Some(fair) => Ok(Some(fair.borrow().await?)),
+			None => Ok(None),
+		}
+	}
+
+	async fn run<T>(&self, work: impl Future<Output = DriverResult<T>>) -> DriverResult<T> {
+		let _permit = self.admit().await?;
+		bounded(self.deadline, work)
+			.await
+			.map_err(|error| named_acquire_error(self.name, self.size, error))
+	}
+
+	async fn start(
+		&self,
+		work: impl Future<Output = DriverResult<Box<dyn TransactionExecutor>>>,
+	) -> DriverResult<Box<dyn TransactionExecutor>> {
+		let permit = self.admit().await?;
+		let inner = bounded(self.deadline, work)
+			.await
+			.map_err(|error| named_acquire_error(self.name, self.size, error))?;
+		let mut tx = BoundedTransaction {
 			inner,
 			deadline: self.deadline,
 			unanswered: false,
-		})
+			_permit: permit,
+		};
+		// Under a unit of work, the first statements take the gate's shared
+		// lock and compare the epoch (ADR 0153).
+		if let Some((task, label)) = super::visibility::current()
+			&& let Err(error) = super::visibility::check_in(&mut tx, task, label).await
+		{
+			let _ = Box::new(tx).rollback().await;
+			return Err(error);
+		}
+		Ok(Box::new(tx))
+	}
+
+	fn stream<'a>(&'a self, stream: RowStream<'a>) -> RowStream<'a> {
+		debug_assert!(
+			super::visibility::current().is_none(),
+			"an autocommit row stream cannot be checked against a Visibility Epoch; open a transaction"
+		);
+		Box::pin(
+			futures_util::stream::once(async move {
+				let permit = self.admit().await?;
+				Ok::<_, reinhardt::core::exception::Error>(
+					bounded_stream(self.deadline, stream).map(move |result| {
+						// The stream owns admission until terminated or dropped.
+						let _permit = &permit;
+						result.map_err(|error| named_acquire_error(self.name, self.size, error))
+					}),
+				)
+			})
+			.try_flatten(),
+		)
 	}
 }
 
@@ -201,7 +327,7 @@ impl DatabaseBackend for Bounded {
 		let stream = self
 			.inner
 			.fetch_stream_generated(built, chunk_size, context)?;
-		Ok(bounded_stream(self.deadline, stream))
+		Ok(self.stream(stream))
 	}
 	fn database_type(&self) -> DatabaseType {
 		self.inner.database_type()
@@ -229,43 +355,39 @@ impl DatabaseBackend for Bounded {
 		built: (String, Values),
 		context: Option<PgvectorOperationKind>,
 	) -> DriverResult<QueryResult> {
-		bounded(self.deadline, self.inner.execute_generated(built, context)).await
+		checked!(self, tx => tx.execute_generated(built, context));
+		self.run(self.inner.execute_generated(built, context)).await
 	}
 	async fn fetch_one_generated(
 		&self,
 		built: (String, Values),
 		context: Option<PgvectorOperationKind>,
 	) -> DriverResult<Row> {
-		bounded(
-			self.deadline,
-			self.inner.fetch_one_generated(built, context),
-		)
-		.await
+		checked!(self, tx => tx.fetch_one_generated(built, context));
+		self.run(self.inner.fetch_one_generated(built, context))
+			.await
 	}
 	async fn fetch_all_generated(
 		&self,
 		built: (String, Values),
 		context: Option<PgvectorOperationKind>,
 	) -> DriverResult<Vec<Row>> {
-		bounded(
-			self.deadline,
-			self.inner.fetch_all_generated(built, context),
-		)
-		.await
+		checked!(self, tx => tx.fetch_all_generated(built, context));
+		self.run(self.inner.fetch_all_generated(built, context))
+			.await
 	}
 	async fn fetch_optional_generated(
 		&self,
 		built: (String, Values),
 		context: Option<PgvectorOperationKind>,
 	) -> DriverResult<Option<Row>> {
-		bounded(
-			self.deadline,
-			self.inner.fetch_optional_generated(built, context),
-		)
-		.await
+		checked!(self, tx => tx.fetch_optional_generated(built, context));
+		self.run(self.inner.fetch_optional_generated(built, context))
+			.await
 	}
 	async fn execute(&self, sql: &str, params: Vec<QueryValue>) -> DriverResult<QueryResult> {
-		bounded(self.deadline, self.inner.execute(sql, params)).await
+		checked!(self, tx => tx.execute(sql, params));
+		self.run(self.inner.execute(sql, params)).await
 	}
 	async fn execute_with_context(
 		&self,
@@ -273,14 +395,13 @@ impl DatabaseBackend for Bounded {
 		params: Vec<QueryValue>,
 		context: Option<PgvectorOperationKind>,
 	) -> DriverResult<QueryResult> {
-		bounded(
-			self.deadline,
-			self.inner.execute_with_context(sql, params, context),
-		)
-		.await
+		checked!(self, tx => tx.execute_with_context(sql, params, context));
+		self.run(self.inner.execute_with_context(sql, params, context))
+			.await
 	}
 	async fn fetch_one(&self, sql: &str, params: Vec<QueryValue>) -> DriverResult<Row> {
-		bounded(self.deadline, self.inner.fetch_one(sql, params)).await
+		checked!(self, tx => tx.fetch_one(sql, params));
+		self.run(self.inner.fetch_one(sql, params)).await
 	}
 	async fn fetch_one_with_context(
 		&self,
@@ -288,14 +409,13 @@ impl DatabaseBackend for Bounded {
 		params: Vec<QueryValue>,
 		context: Option<PgvectorOperationKind>,
 	) -> DriverResult<Row> {
-		bounded(
-			self.deadline,
-			self.inner.fetch_one_with_context(sql, params, context),
-		)
-		.await
+		checked!(self, tx => tx.fetch_one_with_context(sql, params, context));
+		self.run(self.inner.fetch_one_with_context(sql, params, context))
+			.await
 	}
 	async fn fetch_all(&self, sql: &str, params: Vec<QueryValue>) -> DriverResult<Vec<Row>> {
-		bounded(self.deadline, self.inner.fetch_all(sql, params)).await
+		checked!(self, tx => tx.fetch_all(sql, params));
+		self.run(self.inner.fetch_all(sql, params)).await
 	}
 	async fn fetch_all_with_context(
 		&self,
@@ -303,11 +423,9 @@ impl DatabaseBackend for Bounded {
 		params: Vec<QueryValue>,
 		context: Option<PgvectorOperationKind>,
 	) -> DriverResult<Vec<Row>> {
-		bounded(
-			self.deadline,
-			self.inner.fetch_all_with_context(sql, params, context),
-		)
-		.await
+		checked!(self, tx => tx.fetch_all_with_context(sql, params, context));
+		self.run(self.inner.fetch_all_with_context(sql, params, context))
+			.await
 	}
 	fn fetch_stream<'a>(
 		&'a self,
@@ -316,7 +434,7 @@ impl DatabaseBackend for Bounded {
 		chunk_size: usize,
 	) -> DriverResult<RowStream<'a>> {
 		let stream = self.inner.fetch_stream(sql, params, chunk_size)?;
-		Ok(bounded_stream(self.deadline, stream))
+		Ok(self.stream(stream))
 	}
 	fn fetch_stream_with_context<'a>(
 		&'a self,
@@ -328,14 +446,15 @@ impl DatabaseBackend for Bounded {
 		let stream = self
 			.inner
 			.fetch_stream_with_context(sql, params, chunk_size, context)?;
-		Ok(bounded_stream(self.deadline, stream))
+		Ok(self.stream(stream))
 	}
 	async fn fetch_optional(
 		&self,
 		sql: &str,
 		params: Vec<QueryValue>,
 	) -> DriverResult<Option<Row>> {
-		bounded(self.deadline, self.inner.fetch_optional(sql, params)).await
+		checked!(self, tx => tx.fetch_optional(sql, params));
+		self.run(self.inner.fetch_optional(sql, params)).await
 	}
 	async fn fetch_optional_with_context(
 		&self,
@@ -343,39 +462,36 @@ impl DatabaseBackend for Bounded {
 		params: Vec<QueryValue>,
 		context: Option<PgvectorOperationKind>,
 	) -> DriverResult<Option<Row>> {
-		bounded(
-			self.deadline,
-			self.inner.fetch_optional_with_context(sql, params, context),
-		)
-		.await
+		checked!(self, tx => tx.fetch_optional_with_context(sql, params, context));
+		self.run(self.inner.fetch_optional_with_context(sql, params, context))
+			.await
 	}
 	async fn __execute_generated(&self, sql: &str, values: Values) -> DriverResult<QueryResult> {
-		bounded(self.deadline, self.inner.__execute_generated(sql, values)).await
+		checked!(self, tx => tx.__execute_generated(sql, values, DatabaseType::Postgres, None));
+		self.run(self.inner.__execute_generated(sql, values)).await
 	}
 	async fn __fetch_one_generated(&self, sql: &str, values: Values) -> DriverResult<Row> {
-		bounded(self.deadline, self.inner.__fetch_one_generated(sql, values)).await
+		checked!(self, tx => tx.__fetch_one_generated(sql, values, DatabaseType::Postgres, None));
+		self.run(self.inner.__fetch_one_generated(sql, values))
+			.await
 	}
 	async fn __fetch_all_generated(&self, sql: &str, values: Values) -> DriverResult<Vec<Row>> {
-		bounded(self.deadline, self.inner.__fetch_all_generated(sql, values)).await
+		checked!(self, tx => tx.__fetch_all_generated(sql, values, DatabaseType::Postgres, None));
+		self.run(self.inner.__fetch_all_generated(sql, values))
+			.await
 	}
 	async fn begin(&self) -> DriverResult<Box<dyn TransactionExecutor>> {
-		let inner = bounded(self.deadline, self.inner.begin()).await?;
-		Ok(self.transaction(inner))
+		self.start(self.inner.begin()).await
 	}
 	async fn begin_write(&self) -> DriverResult<Box<dyn TransactionExecutor>> {
-		let inner = bounded(self.deadline, self.inner.begin_write()).await?;
-		Ok(self.transaction(inner))
+		self.start(self.inner.begin_write()).await
 	}
 	async fn begin_with_isolation(
 		&self,
 		isolation_level: IsolationLevel,
 	) -> DriverResult<Box<dyn TransactionExecutor>> {
-		let inner = bounded(
-			self.deadline,
-			self.inner.begin_with_isolation(isolation_level),
-		)
-		.await?;
-		Ok(self.transaction(inner))
+		self.start(self.inner.begin_with_isolation(isolation_level))
+			.await
 	}
 	/// `DatabaseConnection::into_postgres` finds the pool through this.
 	fn as_any(&self) -> &dyn std::any::Any {
@@ -385,15 +501,16 @@ impl DatabaseBackend for Bounded {
 
 struct BoundedTransaction {
 	inner: Box<dyn TransactionExecutor>,
-	deadline: Duration,
+	deadline: Option<Duration>,
 	/// Once the deadline passed, the connection is gone in all but name: nothing
 	/// more is sent on it, and dropping it returns its pool slot.
 	unanswered: bool,
+	_permit: Option<Permit>,
 }
 
 impl BoundedTransaction {
 	async fn call<T>(
-		deadline: Duration,
+		deadline: Option<Duration>,
 		gone: &mut bool,
 		work: impl Future<Output = DriverResult<T>>,
 	) -> DriverResult<T> {

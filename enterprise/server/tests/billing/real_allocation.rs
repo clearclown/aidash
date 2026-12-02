@@ -867,7 +867,7 @@ impl Dispatch {
 			(
 				"agent",
 				"allocation-agent",
-				json!({"schema_version":1,"model":{"id":"allocation-model","version":"1.0.0"},"instructions":"Model-neutral capability acceptance","bindings":bindings,"remove_default":[]}),
+				json!({"model":{"id":"allocation-model","version":"1.0.0"},"instructions":"Model-neutral capability acceptance","bindings":bindings,"remove_default":[]}),
 			),
 		] {
 			f.registry.register(&name, serde_json::from_value(json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"Acceptance"},"schema":{},"config":config})).unwrap()).await.unwrap();

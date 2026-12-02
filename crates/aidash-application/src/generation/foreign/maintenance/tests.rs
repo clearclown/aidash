@@ -33,14 +33,11 @@ pub(crate) struct World {
 }
 struct Visibility {
 	world: Arc<Mutex<World>>,
-	active: bool,
 }
 struct Terminal(Arc<Mutex<World>>);
 impl Drop for Visibility {
 	fn drop(&mut self) {
-		if self.active {
-			self.world.lock().unwrap().visibility -= 1;
-		}
+		self.world.lock().unwrap().visibility -= 1;
 	}
 }
 async fn point(world: &Arc<Mutex<World>>, name: &'static str) -> Result<()> {
@@ -81,16 +78,7 @@ pub(crate) fn repository() -> Repository {
 fn intent() -> Value {
 	json!({"id":Uuid::from_u128(4),"home_node":"aidash://home","source_tenant":"tenant","source_subject":"root","task":{"id":Uuid::from_u128(1),"thread_id":Uuid::from_u128(2),"title":"Task","description":"Work","status":"OPEN","requirements":{},"owner":null,"created_by":"root","dependencies":[],"parent_id":null,"revision":7,"created_at":"1970-01-01T00:16:40Z"},"target_node":"aidash://executor","policy_id":"policy","policy_revision":7,"lineage":[],"reason":"Generate","ttl_seconds":1000,"expires_at":"1970-01-01T00:33:20Z"})
 }
-#[async_trait]
-impl ForeignGenerationVisibility for Visibility {
-	async fn suspend(&mut self) -> Result<()> {
-		point(&self.world, "suspend").await?;
-		assert!(self.active);
-		self.world.lock().unwrap().visibility -= 1;
-		self.active = false;
-		Ok(())
-	}
-}
+impl ForeignGenerationVisibility for Visibility {}
 #[async_trait]
 impl ForeignGenerationMaintenance for Repository {
 	fn now(&self) -> DateTime<Utc> {
@@ -101,29 +89,26 @@ impl ForeignGenerationMaintenance for Repository {
 		self.0.lock().unwrap().visibility += 1;
 		Ok(Box::new(Visibility {
 			world: self.0.clone(),
-			active: true,
 		}))
 	}
 	async fn reserve_retry(&self, id: Uuid) -> Result<u64> {
 		assert_eq!(id, Uuid::from_u128(4));
 		point(&self.0, "reserve").await?;
 		let mut w = self.0.lock().unwrap();
+		assert_eq!(w.visibility, 1);
 		let count = u64::from(!w.claimed);
 		w.claimed = true;
 		Ok(count)
 	}
 	async fn send_cancel(&self, target: &str, id: Uuid) -> Result<bool> {
 		assert_eq!((target, id), ("aidash://executor", Uuid::from_u128(4)));
-		assert_eq!(
-			self.0.lock().unwrap().visibility,
-			0,
-			"network I/O must not hold local visibility"
-		);
+		assert_eq!(self.0.lock().unwrap().visibility, 0);
 		point(&self.0, "send").await?;
 		Ok(self.0.lock().unwrap().acknowledged)
 	}
 	async fn mark_delivered(&self, id: Uuid) -> Result<()> {
 		assert_eq!(id, Uuid::from_u128(4));
+		assert_eq!(self.0.lock().unwrap().visibility, 0);
 		point(&self.0, "delivered").await?;
 		self.0.lock().unwrap().delivered = true;
 		Ok(())
@@ -216,10 +201,7 @@ async fn cancellation_claims_before_rpc_and_records_only_acknowledged_delivery(
 		.await
 		.unwrap();
 	let w = repository.0.lock().unwrap();
-	assert_eq!(
-		w.events,
-		vec!["visibility", "reserve", "suspend", "send", "delivered"]
-	);
+	assert_eq!(w.events, vec!["visibility", "reserve", "send", "delivered"]);
 	assert!(w.claimed);
 	assert!(w.delivered);
 	assert_eq!(w.visibility, 0);
@@ -232,7 +214,7 @@ async fn previously_claimed_retry_slot_skips_duplicate_rpc(repository: Repositor
 		.await
 		.unwrap();
 	let w = repository.0.lock().unwrap();
-	assert_eq!(w.events, vec!["visibility", "reserve", "suspend"]);
+	assert_eq!(w.events, vec!["visibility", "reserve"]);
 	assert!(!w.delivered);
 	assert_eq!(w.visibility, 0);
 }
@@ -250,7 +232,6 @@ async fn rejected_acknowledgement_keeps_the_durable_retry_slot(repository: Repos
 #[rstest]
 #[case("visibility", false)]
 #[case("reserve", false)]
-#[case("suspend", true)]
 #[case("send", true)]
 #[case("delivered", true)]
 #[tokio::test]
@@ -290,7 +271,7 @@ async fn cancelled_rpc_retains_its_claim_and_cannot_hot_loop(repository: Reposit
 }
 #[rstest]
 #[tokio::test]
-async fn reconciliation_continues_failed_cancel_then_reacquires_visibility(repository: Repository) {
+async fn reconciliation_rechecks_visibility_for_jobs_after_failed_cancel(repository: Repository) {
 	{
 		let mut w = repository.0.lock().unwrap();
 		w.pending = vec![(Uuid::from_u128(4), intent())];

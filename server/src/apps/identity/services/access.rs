@@ -32,7 +32,6 @@ pub(super) fn subnode_thread_write(action: &str) -> bool {
 			| "task.execute"
 			| "task.complete"
 			| "task.abandon"
-			| "artifact.create"
 			| "message.create"
 			| "message.update"
 			| "run.message"
@@ -147,6 +146,13 @@ impl AccessTransaction {
 		self.transaction.is_some()
 	}
 
+	/// A lease boundary may hand us a suspended transaction.
+	pub(crate) fn try_native_mut(&mut self) -> Result<&mut crate::database::native::Transaction> {
+		self.transaction
+			.as_mut()
+			.ok_or_else(|| Error::Conflict("authorization transaction is suspended".into()))
+	}
+
 	/// The distribution lock this physical transaction holds, read when asked. A
 	/// suspended transaction holds none.
 	pub(crate) fn distribution_hold(&self) -> crate::database::native::distribution::Hold {
@@ -228,11 +234,7 @@ impl AccessTransaction {
 	}
 
 	async fn require_live_node(&mut self, tenant: &str, node: &str) -> Result<()> {
-		let epoch = self
-			.transaction
-			.as_ref()
-			.ok_or_else(|| Error::Conflict("authorization transaction is suspended".into()))?
-			.lock_epoch();
+		let epoch = self.try_native_mut()?.lock_epoch();
 		if epoch != self.live_nodes_epoch {
 			self.live_nodes.clear();
 			self.live_nodes_epoch = epoch;
@@ -399,6 +401,7 @@ pub(crate) struct Access {
 /// All identity-sensitive caches are isolated across selected-disclosure checks.
 pub(crate) struct PublicationContext {
 	identity: SubjectIdentity,
+	inherited_lease: bool,
 	subjects: Vec<String>,
 	context: Value,
 	environment: Value,
@@ -707,7 +710,9 @@ impl Access {
 			tx: AccessTransaction::new(tx),
 			identity: identity.clone(),
 			snapshot,
-			subjects: vec![identity.subject.clone()],
+			subjects: crate::apps::identity::services::configurator::current(identity)
+				.map(|c| c.subjects())
+				.unwrap_or_else(|| vec![identity.subject.clone()]),
 			delegated_subject: None,
 			durable_audit: false,
 			audit: true,
@@ -774,8 +779,41 @@ impl Access {
 					error => error,
 				})?;
 		}
+		Ok(self.replace_publication_context(identity, subjects))
+	}
+
+	/// Evaluate a Scratch Space member's own read permissions under the same
+	/// held Tenant policy and the current database transaction.
+	pub(crate) async fn scratch_reader_view(
+		&mut self,
+		subject: String,
+	) -> Result<PublicationView<'_>> {
+		super::identity::require_live_subject(&mut *self.tx, &self.snapshot, &subject).await?;
+		let identity = SubjectIdentity {
+			http_session: None,
+			credential_id: Uuid::nil(),
+			tenant: self.identity.tenant.clone(),
+			subject: subject.clone(),
+		};
+		let old = self.replace_publication_context(identity, vec![subject]);
+		// The destination reader uses its own authority. Keeping the Run's
+		// inherited flag after clearing its context would make every Thread
+		// unreachable, even for a reader who owns it.
+		self.inherited_lease = false;
+		Ok(PublicationView {
+			access: self,
+			old: Some(old),
+		})
+	}
+
+	fn replace_publication_context(
+		&mut self,
+		identity: SubjectIdentity,
+		subjects: Vec<String>,
+	) -> PublicationContext {
 		let old = PublicationContext {
 			identity: std::mem::replace(&mut self.identity, identity),
+			inherited_lease: self.inherited_lease,
 			subjects: std::mem::replace(&mut self.subjects, subjects),
 			context: std::mem::replace(&mut self.context, json!({})),
 			environment: std::mem::replace(
@@ -803,7 +841,7 @@ impl Access {
 			read_lookups: std::mem::take(&mut self.read_lookups),
 		};
 		self.worker();
-		Ok(old)
+		old
 	}
 	pub(crate) async fn publisher_view(
 		&mut self,
@@ -819,6 +857,7 @@ impl Access {
 
 	pub(crate) fn leave_publisher(&mut self, old: PublicationContext) {
 		self.identity = old.identity;
+		self.inherited_lease = old.inherited_lease;
 		self.subjects = old.subjects;
 		self.context = old.context;
 		self.environment = old.environment;
@@ -920,8 +959,9 @@ impl Access {
 	/// Commit the completed authorization checks and release their row locks
 	/// while the worker waits on an external provider.
 	pub async fn suspend(&mut self) -> Result<()> {
+		let tx = self.tx.try_native_mut()?;
 		let rows = std::mem::take(&mut self.pending_decisions);
-		Authorization::record_rows(&mut self.tx, &self.identity.tenant, rows).await?;
+		Authorization::record_rows(tx, &self.identity.tenant, rows).await?;
 		let previous = self
 			.tx
 			.take()

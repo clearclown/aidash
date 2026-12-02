@@ -5,10 +5,13 @@ mod isolated;
 #[rstest::fixture]
 fn wait_router(#[from(upstream_fixtures::hits)] calls: Arc<AtomicUsize>) -> Arc<Router> {
 	Arc::new(reinhardt::test::stub::StubRouter::new().route(
-		"/v1/chat/completions", http::Method::POST, reply(move |_request: reinhardt::Request| {
+		"/v1/chat/completions", http::Method::POST, reply(move |request: reinhardt::Request| {
 			let calls = calls.clone();
 			async move {
 				let n = calls.fetch_add(1, Ordering::SeqCst);
+				if n == 3 {
+					assert!(request.json::<Value>().unwrap().to_string().contains("New instruction"));
+				}
 				let message = if n.is_multiple_of(2) {
 					json!({"role":"assistant","content":null,"tool_calls":[{"id":"wait","type":"function","function":{"name":"task_wait","arguments":json!({"seconds":if n == 6 {5} else {300}}).to_string()}}]})
 				} else { json!({"role":"assistant","content":"Awake"}) };
@@ -78,7 +81,7 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 			post_json(
 				&f,
 				&token,
-				&format!("/api/executions/{run}/message"),
+				&format!("/api/threads/{}/channel-messages", parent.thread_id),
 				json!({"content":"New instruction","idempotency_key":Uuid::new_v4()}),
 			)
 			.await;
@@ -303,7 +306,7 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 		.unwrap();
 	let db = f.store.pool.fixture_driver();
 	let credential: Uuid = sqlx::query_scalar("SELECT id FROM authorization_credentials WHERE tenant = 'acme' AND subject = 'alice' ORDER BY created_at DESC LIMIT 1").fetch_one(db).await.unwrap();
-	let (area, epoch, generation, revision): (Uuid, i64, i64, i64) = sqlx::query_as("SELECT a.id, a.epoch, a.generation, a.revision FROM core_areas a JOIN core_runs r ON r.area_id = a.id WHERE r.run_id = $1").bind(run.id).fetch_one(db).await.unwrap();
+	let (area, epoch, generation, revision): (Uuid, i64, i64, i64) = sqlx::query_as("SELECT a.id, a.epoch, a.generation, a.revision FROM core_execution_scopes a JOIN core_run_scopes r ON r.area_id = a.id WHERE r.run_id = $1").bind(run.id).fetch_one(db).await.unwrap();
 	sqlx::query("INSERT INTO core_operations (id, area_id, run_id, credential_id, tenant, principal, request_key, digest, kind, state, epoch, generation, revision, policy_revision, subjects, input, result) VALUES ($1,$2,$3,$4,'acme','alice','wait-fixture','fixture','shell','running',$5,$6,$7,2,'[]'::jsonb,'{\"seconds\":3600}'::jsonb,'{}'::jsonb)").bind(operation).bind(area).bind(run.id).bind(credential).bind(epoch).bind(generation).bind(revision).execute(db).await.unwrap();
 	let harness = aidash_server::harness::Harness {
 		federation: f.clone(),

@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -32,14 +33,34 @@ from execution_pod import (ExecutionPodController, ExecutionPodError, preview_in
                            v2_network_policy, v2_preview_ingress)
 
 TERMINAL = {"completed", "cancelled", "failed", "uncertain"}
+# A document operation's time follows its work (#1168 decision 6): this start-up
+# allowance plus PAGE_SECONDS per page, slide or sheet it declares. The
+# allowance covers opening the document and reading its outline, after the
+# sandbox has started (START_LIMIT_SECONDS bounds that separately). The server
+# computes the same value from the counted pages; see aidash-domain's
+# capabilities::extraction.
+DOCUMENT_START_SECONDS = 120
+PAGE_SECONDS = 30
+DOCUMENT_COMMAND = re.compile(r"python -I /opt/aidash/(extract\.py( --count| [1-9][0-9]*)?|render\.py [1-9][0-9]*)")
+# Staged originals live on the Runner's state volume and in a disk-backed
+# sandbox volume, never in memory; a stage that would pass this share of that
+# volume is refused by name, like an Execution Pod command (runner_disk_full).
+RUNNER_DISK_LIMIT_PERCENT = 90
+# A declared output is one file directly under /work.
+OUTPUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# The collector returns at most this much of a file per read.
+OUTPUT_PART = 4194304
 # The sandbox image's runner/probe.py must emit exactly this evidence contract.
 PROBE_PROTOCOL = "aidash-admission-probe/2"
 ALLOCATION_OBSERVATION_ATTEMPTS = 5
 STOP_WATCH_SECONDS = 1800
-# Bounds the wait for a Pod to be ready and the retries of a start that keeps
-# failing. It does not bound the input upload or the dispatch: a command that
-# is ready to start is not refused for having uploaded many files (#709).
+# Bounds retries of a failing start. Execution Pod readiness has its own
+# 1800 s wait for scheduling and image pull in execution_pod.py. Uploading
+# files before dispatch does not count against the retry window (#709).
 START_LIMIT_SECONDS = 120
+# The longest command one argv string carries: half of Linux MAX_ARG_STRLEN
+# (128 KiB), as the server's COMMAND_BYTES (#1168 decision 11).
+COMMAND_BYTES = 65536
 DEFAULT_UNCERTAIN_RETENTION_SECONDS = 86400
 
 
@@ -54,34 +75,11 @@ class StartupIdentityMismatch(Exception):
     """A different sandbox or input was observed before dispatch."""
 
 
-class StoppedExportRefused(Exception):
-    def __init__(self, refusal):
-        self.refusal = refusal
-
-
 def scratch_resource_name(scratch_space_id):
     """Derive a stable Kubernetes DNS label without exposing the opaque ID."""
     if not isinstance(scratch_space_id, str) or not scratch_space_id:
         raise ValueError("scratch_space_id must be a nonempty string")
     return "scratch-" + hashlib.sha256(scratch_space_id.encode("utf-8")).hexdigest()[:48]
-
-
-# Guidance shown to the model when the collector refuses to export /work.
-EXPORT_GUIDANCE = {
-    'symlink': 'symlinks are not supported in /work: {path}; use npm install --no-bin-links, or keep dependency trees under /tmp',
-    'hard_link': 'hard-link aliases are not supported in /work: {path}; write independent copies, or keep dependency trees under /tmp',
-    'file_count': 'the working area holds at most {limit} files; remove files (first over the limit: {path}), or keep dependency trees under /tmp',
-    'bytes': 'the working area holds at most {limit} bytes; remove files (first over the limit: {path}), or keep large output under /tmp',
-    'unsafe_directory': 'unsupported directory in /work: {path}; rename or remove it, or use /tmp',
-    'unsafe_file': 'unsupported file in /work: {path}; keep only regular files with printable names, or use /tmp',
-}
-
-
-def export_error(refused):
-    """The typed tool error of an export refusal: final, never retried."""
-    message = EXPORT_GUIDANCE[refused['reason']].format(path=refused['path'], limit=refused['limit'])
-    return {'code': 'WORKING_EXPORT_REFUSED', 'message': message, 'details': refused, 'retryable': False}
-
 
 
 def termination_time(terminated, started_at, observed):
@@ -277,12 +275,14 @@ class Runner(AllocationJournal):
         for path in self.operation_files():
             try:
                 record = json.loads(path.read_bytes())
+                if self.release_collected(record):
+                    continue
                 if record.get('startup_cleanup_pending'):
                     self.cleanup_failed_start(record)
                     continue
                 if (record.get('status') != 'uncertain' or not record.get('termination_confirmed')
                         or record.get('output_harvested') or record.get('acknowledged')
-                        or record.get('request', {}).get('kind') not in ('shell', 'verify', 'python', 'journal')):
+                        or record.get('request', {}).get('kind') not in ('shell', 'python', 'journal')):
                     continue
                 operation = record['operation_id']
                 with self.lock:
@@ -301,12 +301,6 @@ class Runner(AllocationJournal):
                     if time.time() < since + self.config.get('uncertain_retention_seconds', DEFAULT_UNCERTAIN_RETENTION_SECONDS):
                         try:
                             self.harvest_stopped_output(record)
-                        except StoppedExportRefused as refusal:
-                            detail = export_error(refusal.refusal)
-                            record = self.update(operation, output_harvested=True, output_discarded=True,
-                                                 files=[], displays=[], error=detail)
-                            self.allocation_harvested(record)
-                            self.close_allocation(record)
                         except Exception:
                             try:
                                 pod = self.pod(record.get('pod_operation', operation))
@@ -315,7 +309,7 @@ class Runner(AllocationJournal):
                             if pod is not None:
                                 raise
                             self.update(operation, output_harvested=True, output_discarded=True, files=[],
-                                        error={'code':'SANDBOX_LOST', 'message':"Sandbox is gone; the command's file changes were not saved."})
+                                        error={'code':'SANDBOX_LOST', 'message':"Sandbox is gone and command output may be incomplete."})
                     else:
                         self.allocation_harvested(record)
                         self.close_allocation(record)
@@ -447,7 +441,7 @@ class Runner(AllocationJournal):
     def ensure_v2_network_policy(self):
         with self.lock:
             config = dict(self.execution_pods.config)
-            for key in ('preview_port', 'preview_namespace', 'preview_selector'):
+            for key in ('preview_port', 'preview_namespace', 'preview_selector', 'handover_port'):
                 config.pop(key, None)
             observed = self.kube(['get', 'networkpolicies', '-o', 'json'])
             preview = preview_ingress_from_legacy(json.loads(observed.stdout)['items'])
@@ -461,7 +455,7 @@ class Runner(AllocationJournal):
                           'spec': {'podSelector': {'matchLabels': {'aidash-sandbox': 'true', 'aidash-v2': 'true'}},
                                    'policyTypes': ['Ingress', 'Egress'], 'ingress': v2_preview_ingress(config), 'egress': []}}
             self.kube(['apply', '-f', '-'], json.dumps(policy).encode())
-            for key in ('preview_port', 'preview_namespace', 'preview_selector'):
+            for key in ('preview_port', 'preview_namespace', 'preview_selector', 'handover_port'):
                 self.execution_pods.config.pop(key, None)
                 if key in config:
                     self.execution_pods.config[key] = config[key]
@@ -523,7 +517,7 @@ class Runner(AllocationJournal):
             try:
                 data = base64.b64decode(record['stdout'], validate=True)
                 if len(data) > 16384:
-                    data = data[-16384:] if record.get('request', {}).get('kind') == 'verify' else data[:16384]
+                    data = data[:16384]
                     public.update(stdout=base64.b64encode(data).decode(), truncated=True)
             except ValueError:
                 pass
@@ -540,7 +534,8 @@ class Runner(AllocationJournal):
         if not self.proven and not admission_probe:
             raise Rejected(503, "runner isolation is not proven; new work is refused")
         kind = request.get("kind")
-        optional = {"session_id", "usage_tenant"} | ({"runner_instance"} if kind == "journal" else set())
+        optional = ({"session_id", "usage_tenant"} | ({"runner_instance"} if kind == "journal" else set())
+                    | ({"outputs", "work_units", "release_on_ack"} if kind == "shell" else set()))
         if set(request) - optional != {"operation_id", "area_id", "epoch", "digest", "kind", "code", "seconds", "files"}:
             raise Rejected(400, "invalid runner contract")
         if not admission_probe and (not isinstance(request.get("usage_tenant"), str) or not request["usage_tenant"] or len(request["usage_tenant"].encode()) > 255):
@@ -548,19 +543,35 @@ class Runner(AllocationJournal):
         operation, area = identity(request["operation_id"]), identity(request["area_id"])
         if kind == "journal" and request.get("runner_instance") != self.instance:
             raise Rejected(409, "Journal Query runner instance changed")
-        # "verify" runs like "shell" but never exports /work: a Completion Gate
-        # Check must not change the Working Area it verifies. Agent commands,
-        # Python cells and Live previews run in Execution Pods through /v2 (#745);
-        # "shell" stays for Reference extraction.
-        if kind not in ("shell", "verify", "journal") or not isinstance(request["code"], str):
+        # Agent commands, Python cells and Live previews run in Execution Pods
+        # through /v2 (#745). "shell" stays for Reference extraction.
+        if kind not in ("shell", "journal") or not isinstance(request["code"], str):
             raise Rejected(400, "invalid command kind")
-        if len(request["code"].encode()) > self.config.get("limits", {}).get("command_bytes", 65536) or len(request["files"]) > 4096:
-            raise Rejected(400, "command or file limit")
+        # Half of Linux MAX_ARG_STRLEN (128 KiB), as the server's COMMAND_BYTES (#1168).
+        if len(request["code"].encode()) > COMMAND_BYTES:
+            raise Rejected(400, "command byte limit")
+        # A shell operation may name files it writes under /work for the caller
+        # to fetch in parts after it ends: extracted text and page images (#1168).
+        outputs = request.get("outputs", [])
+        if (not isinstance(outputs, list) or len(outputs) > 4 or len(set(outputs)) != len(outputs)
+                or not all(isinstance(name, str) and OUTPUT_NAME.fullmatch(name) for name in outputs)):
+            raise Rejected(400, "invalid output names")
         if not isinstance(request["epoch"], int) or request["epoch"] < 1:
             raise Rejected(400, "invalid epoch")
         maximum = self.config["maximum_seconds"]
+        units = request.get("work_units")
+        if units is not None:
+            # Only the fixed extractor and renderer over one staged document may
+            # ask for time by their pages; any other command keeps the maximum.
+            if (type(units) is not int or units < 0 or not DOCUMENT_COMMAND.fullmatch(request["code"])
+                    or [f.get("scope") for f in request["files"]] != ["references"]):
+                raise Rejected(400, "invalid work units")
+            # A document operation is allowed the time its declared work needs.
+            maximum = max(maximum, DOCUMENT_START_SECONDS + units * PAGE_SECONDS)
         if not isinstance(request["seconds"], int) or not 1 <= request["seconds"] <= maximum:
             raise Rejected(400, "operation time limit")
+        if request.get("release_on_ack", False) is not True and "release_on_ack" in request:
+            raise Rejected(400, "invalid release flag")
         session = None
         if request["kind"] == "journal":
             if not self.config.get("node_guard"):
@@ -578,6 +589,7 @@ class Runner(AllocationJournal):
             raise Rejected(400, "Journal Query requires one journal input")
         size = 0
         mounted = 0
+        staged = 0
         identities = set()
         for file in request["files"]:
             if set(file) != {"file_id", "path", "scope", "size", "digest"}:
@@ -588,11 +600,17 @@ class Runner(AllocationJournal):
                     or not re.fullmatch(r"[0-9a-f]{64}", file["digest"])):
                 raise Rejected(400, "invalid input manifest")
             identities.add(file["file_id"])
+            if file["scope"] == "references":
+                # A document is staged on disk, not in the memory-backed area.
+                staged += file["size"]
+                continue
             size += file["size"]
             if file["scope"] != "working":
                 mounted += file["size"]
         if size > self.config["working_bytes"]:
             raise Rejected(413, "working quota")
+        if staged:
+            self.require_disk(staged)
         if self.config["working_bytes"] - mounted <= 0:
             raise Rejected(413, "working quota has no writable space")
         # The transport digest binds the complete request independently of the
@@ -631,7 +649,8 @@ class Runner(AllocationJournal):
                       "digest": request["digest"], "wire_digest": wire_digest, "status": "awaiting_files" if request["files"] and (not session or kind == "journal") else "accepted",
                       "request": request, "created_at": time.time(), "cancel_requested": False,
                       "termination_confirmed": False, "stdout": "", "truncated": False,
-                      "files": [], "error": None, "executed": False}
+                      "files": [], "error": None, "executed": False,
+                      "release_on_ack": request.get("release_on_ack") is True}
             # Only verify_isolation sets this; no request field can claim it.
             if admission_probe:
                 record["admission_probe"] = True
@@ -649,6 +668,15 @@ class Runner(AllocationJournal):
             if not request["files"] or (session and kind != "journal"):
                 self.start(operation)
             return self.public(record)
+
+    def require_disk(self, incoming):
+        """Refuse staging that would pass RUNNER_DISK_LIMIT_PERCENT of the volume
+        holding the Runner's state, naming the volume and its usage."""
+        disk = shutil.disk_usage(self.root)
+        if (disk.used + incoming) * 100 > RUNNER_DISK_LIMIT_PERCENT * disk.total:
+            percent = (disk.used + incoming) * 100 / disk.total
+            raise Rejected(507, f"runner_disk_full: the Runner state volume {self.root} would be "
+                                f"{percent:.2f}% used (limit {RUNNER_DISK_LIMIT_PERCENT}%)")
 
     def input_chunk(self, operation, file_id, offset, data):
         file_id = identity(file_id)
@@ -749,8 +777,39 @@ class Runner(AllocationJournal):
                     for path in directory.iterdir():
                         path.unlink()
                     directory.rmdir()
+            public = self.public(record)
+            self.release_collected(record)
             sync_directory(self.root)
-            return self.public(record)
+            return public
+
+    def drop_inputs(self, operation):
+        directory = self.root / (operation + ".inputs")
+        if directory.exists():
+            for path in directory.iterdir():
+                path.unlink()
+            directory.rmdir()
+
+    def release_collected(self, record):
+        """Remove a one-shot operation's record and area files once its result
+        was collected and its sandbox's allocation is closed. Until then the
+        allocation journal may still read the record; the periodic sweep
+        retries."""
+        if not (record.get('release_on_ack') and record.get('acknowledged')):
+            return False
+        uid = record.get('pod_uid')
+        allocation = self.allocations / (identity(uid) + '.json') if uid else None
+        # The allocation journal reads the record until its usage receipt was
+        # acknowledged; allocation files themselves are kept.
+        if allocation and allocation.exists() and not json.loads(allocation.read_bytes()).get('acknowledged'):
+            return False
+        operation = record['operation_id']
+        with self.lock:
+            area_path = self.root / f"area-{record['area_id']}.json"
+            if area_path.exists() and json.loads(area_path.read_bytes()).get('operation_id') == operation:
+                area_path.unlink()
+            self.path(operation).unlink(missing_ok=True)
+            self.aggregate.unsettled.discard(operation)
+        return True
 
     def start(self, operation):
         with self.lock:
@@ -767,7 +826,9 @@ class Runner(AllocationJournal):
         return "operation-" + operation
 
     def writable_bytes(self, record):
-        mounted = sum(file["size"] for file in record["request"]["files"] if file["scope"] != "working")
+        # References sit on a disk-backed volume; only received files share the
+        # memory-backed working allowance.
+        mounted = sum(file["size"] for file in record["request"]["files"] if file["scope"] == "received")
         remaining = self.config["working_bytes"] - mounted
         if remaining <= 0:
             raise Rejected(413, "working quota has no writable space")
@@ -816,9 +877,15 @@ class Runner(AllocationJournal):
         collector = container("collector", ["python", "-I", "/opt/aidash/collector.py", "serve"], "250m", "256Mi", collector_mounts)
         collector["env"].append({"name": "AIDASH_OUTPUT_BYTES", "value": str(profile["output_bytes"])})
         volumes = [{"name": name, "emptyDir": {"medium": "Memory", "sizeLimit": str(size)}} for name, size in (
-            ("work", self.writable_bytes(record)), ("references", profile["working_bytes"]),
+            ("work", self.writable_bytes(record)),
             ("received", profile["working_bytes"]), ("request", 1048576),
             ("temp", profile["temporary_bytes"]), ("control-temp", profile["output_bytes"] * 4 + 1048576))]
+        # A staged document is read from node disk, so a book never counts
+        # against the sandbox's memory (#1168).
+        references = sum(file["size"] for file in record["request"]["files"] if file["scope"] == "references")
+        # Filesystem blocks round a file up; 1/64 and 1 MiB of slack keep the
+        # staged copy from tripping its own limit.
+        volumes.insert(1, {"name": "references", "emptyDir": {"sizeLimit": str(references + references // 64 + 1048576)}})
         if record["request"]["kind"] == "journal":
             volumes.append({"name": "journal", "emptyDir": {"medium": "Memory", "sizeLimit": str(2 * profile["working_bytes"])}})
         labels = {"aidash-sandbox": "true", "aidash-area": record["area_id"]}
@@ -870,9 +937,9 @@ class Runner(AllocationJournal):
         # Leave evidence unchanged; the next poll can try the provider again.
         return pod
 
-    def exec_collector(self, operation, action, data=None, timeout=45):
+    def exec_collector(self, operation, action, data=None, timeout=45, check=True):
         return self.kube(["exec", "-i", self.pod_name(operation), "-c", "collector", "--",
-                          "python", "-I", "/opt/aidash/collector.py", *action], data=data, timeout=timeout)
+                          "python", "-I", "/opt/aidash/collector.py", *action], data=data, timeout=timeout, check=check)
 
     @staticmethod
     def file_identity(files):
@@ -1003,7 +1070,7 @@ class Runner(AllocationJournal):
                         self.update(operation, status='uncertain', termination_confirmed=True, writer_frozen=False,
                                     output_harvested=True, output_discarded=True, files=[], finished_at=time.time(),
                                     uncertain_at=time.time(), error={'code':'SANDBOX_LOST',
-                                    'message':"Sandbox is gone; the command's file changes were not saved."})
+                                    'message':"Sandbox is gone and command output may be incomplete."})
                     return
                 except Exception as error:
                     record = self.get(operation)
@@ -1021,18 +1088,15 @@ class Runner(AllocationJournal):
                     if stopped_at is not None:
                         if now >= stopped_at + STOP_WATCH_SECONDS:
                             self.update(operation, status='uncertain', uncertain_at=now, finished_at=now,
-                                        error={'code':'OUTPUT_LOST', 'message':"The command's file changes were not saved."})
+                                        error={'code':'OUTPUT_LOST', 'message':"Command output could not be recovered."})
                             return
                         try:
-                            collected = self.collect_stopped_output(record)
-                            if collected is None:
-                                return
-                            exported, captured = collected
+                            captured = self.collect_stopped_output(record)
                             saved = self.update(operation, status=record.get('pending_status', 'failed'), termination_confirmed=True,
-                                                writer_frozen=False, output_harvested=True, finished_at=now, files=exported['files'],
+                                                writer_frozen=False, output_harvested=True, finished_at=now, files=[],
                                                 stdout=captured['stdout'], truncated=True, exit_code=record.get('exit_code', 137),
                                                 deadline_expired=cell_timed_out(record),
-                                                error=record.get('pending_error') or {'code':'SESSION_LOST', 'message':'Interpreter stopped; its saved files were recovered.'})
+                                                error=record.get('pending_error') or {'code':'SESSION_LOST', 'message':'Interpreter stopped during the cell.'})
                             self.allocation_harvested(saved)
                             self.close_allocation(saved)
                             return
@@ -1271,67 +1335,62 @@ class Runner(AllocationJournal):
                                 output_fetched_at=time.time() if memory_live and 'stdout' in result else self.get(operation).get('output_fetched_at'),
                                 stdout=result.get('stdout', ''), displays=result.get('displays', []), truncated=result.get('truncated', False))
         deadline_expired = cell_timed_out(finishing)
-        exported = self.guard(record, "export", working_bytes=self.writable_bytes(record))
-        if 'refused' in exported:
-            if memory_live:
-                self.guard(record, 'terminate')
-            session = dict(session_id=record['session_id'], area_id=record['area_id'], operation_id=operation, kind=record['request']['kind'],
-                           pod_operation=pod_operation, pod_uid=record['pod_uid'], container_id=cid,
-                           status='stopped', last_used=time.time(), manifest=self.file_identity([f for f in record['request']['files'] if f['scope'] != 'journal']))
-            save(self.root / ('session-' + record['session_id'] + '.json'), session)
-            self.refuse_export(operation, exported['refused'], pod_operation, writer_frozen=False,
-                               stdout=result.get('stdout', ''), truncated=result.get('truncated', False),
-                               exit_code=result['exit_code'], deadline_expired=deadline_expired)
-            return
-        directory = self.root / (operation + ".files")
-        directory.mkdir(exist_ok=True, mode=0o700)
-        for file in exported["files"]:
-            digest = hashlib.sha256()
-            with (directory / file["object_id"]).open("wb") as output:
-                offset = 0
-                while offset < file["size"]:
-                    chunk = self.guard(record, "read", path=file["path"], offset=offset)
-                    data = base64.b64decode(chunk["data"], validate=True)
-                    if not data or offset + len(data) > file["size"]:
-                        raise RuntimeError("Python file changed after freeze")
-                    output.write(data)
-                    digest.update(data)
-                    offset += len(data)
-                output.flush()
-                os.fsync(output.fileno())
-            if digest.hexdigest() != file["digest"]:
-                raise RuntimeError("Python file integrity")
-        sync_directory(directory)
-        manifest = [f for f in record["request"]["files"] if f["scope"] not in ("working", "journal")]
-        manifest += [dict(f, scope="working") for f in exported["files"]]
+        manifest = [f for f in record["request"]["files"] if f["scope"] != "journal"]
         session = dict(session_id=record["session_id"], area_id=record["area_id"], operation_id=operation, kind=record["request"]["kind"],
                        pod_operation=pod_operation, pod_uid=record["pod_uid"], container_id=cid,
                        status="frozen" if memory_live else "stopped", last_used=time.time(), manifest=self.file_identity(manifest))
         save(self.root / ("session-" + record["session_id"] + ".json"), session)
         self.update(operation, status=result["status"], writer_frozen=memory_live, termination_confirmed=not memory_live,
                     output_harvested=True, finished_at=time.time(), stdout=result.get("stdout", ""), truncated=result.get("truncated", False),
-                    displays=result.get("displays", []), files=exported["files"], error=result.get("error"), exit_code=result["exit_code"],
+                    displays=result.get("displays", []), files=[], error=result.get("error"), exit_code=result["exit_code"],
                     deadline_expired=deadline_expired)
         self.allocation_harvested(self.get(operation), idle=memory_live)
         if not memory_live:
             self.close_allocation(record)
 
-    def refuse_export(self, operation, refused, _pod_operation, **fields):
-        """End an operation whose Working Area export was refused.
-
-        The refusal is certain and final: nothing is published, so the area
-        keeps its previous revision, and the export is never retried.
-        """
-        fields['output_harvested'] = True
-        record = self.update(operation, status='failed', termination_confirmed=True, finished_at=time.time(),
-                             error=export_error(refused), **fields)
-        self.allocation_harvested(record, idle=False)
-        self.close_allocation(record)
+    def harvest_outputs(self, record):
+        """Copy the files a shell operation declared from its stopped sandbox,
+        in parts, before Kubernetes resources are collected. A file the command
+        did not write is left out; the caller reads its own summary to tell."""
+        operation = record["operation_id"]
+        names = record["request"].get("outputs", [])
+        if not names:
+            return []
+        directory = self.root / (operation + ".files")
+        directory.mkdir(exist_ok=True, mode=0o700)
+        harvested = []
+        for name in names:
+            partial = directory / (name + ".partial")
+            digest = hashlib.sha256()
+            size = 0
+            with partial.open("wb") as output:
+                while True:
+                    result = self.exec_collector(operation, ["read", name, str(size)], timeout=120, check=False)
+                    if result.returncode:
+                        break
+                    data = result.stdout
+                    output.write(data)
+                    digest.update(data)
+                    size += len(data)
+                    if len(data) < OUTPUT_PART:
+                        break
+                output.flush()
+                os.fsync(output.fileno())
+            if result.returncode and size == 0:
+                partial.unlink()
+                continue
+            if result.returncode:
+                raise RuntimeError("declared output changed while it was read")
+            object_id = digest.hexdigest()
+            partial.replace(directory / object_id)
+            harvested.append({"path": name, "size": size, "object_id": object_id, "digest": object_id})
+        sync_directory(directory)
+        return harvested
 
     def recover_stopped_shell(self, record):
         # Collector RPCs can fail before the Sentry's death becomes observable.
         # Wait for exact-bound physical stop evidence; never replay the command
-        # or export files while a writer may still be alive.
+        # while a writer may still be alive.
         deadline = time.monotonic() + 10
         while True:
             try:
@@ -1342,48 +1401,18 @@ class Runner(AllocationJournal):
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(.25)
-        collected = self.collect_stopped_output(record)
-        if collected is None:
-            return
-        exported, captured = collected
+        captured = self.collect_stopped_output(record)
         operation = record['operation_id']
         self.update(operation, status='failed', exit_code=137, termination_confirmed=True,
-                    output_harvested=True, stdout=captured['stdout'], truncated=True, files=exported['files'],
-                    finished_at=time.time(), error={'code':'SANDBOX_LOST', 'message':'Sandbox stopped; saved files were recovered and output may be incomplete.'})
+                    output_harvested=True, stdout=captured['stdout'], truncated=True, files=[],
+                    finished_at=time.time(), error={'code':'SANDBOX_LOST', 'message':'Sandbox stopped and command output may be incomplete.'})
         self.allocation_harvested(self.get(operation))
         self.close_allocation(record)
 
-    def collect_stopped_output(self, record, *, refuse=True):
-        exported = ({'files': []} if record['request']['kind'] == 'verify' else
-                    self.guard(record, 'export', working_bytes=self.writable_bytes(record)))
-        operation = record['operation_id']
-        if 'refused' in exported:
-            if not refuse:
-                raise StoppedExportRefused(exported['refused'])
-            captured = ({'stdout':record.get('stdout', '')} if record['request']['kind'] in ('python', 'journal') else self.guard(record, 'logs'))
-            self.refuse_export(operation, exported['refused'], operation, stdout=captured['stdout'], truncated=True, output_harvested=True,
-                               deadline_expired=record['request']['kind'] in ('python', 'journal') and cell_timed_out(record))
-            return
-        captured = ({'stdout':record.get('stdout', '')} if record['request']['kind'] in ('python', 'journal') else self.guard(record, 'logs'))
-        directory = self.root / (operation + '.files')
-        directory.mkdir(exist_ok=True, mode=0o700)
-        for file in exported['files']:
-            digest, offset = hashlib.sha256(), 0
-            with (directory / file['object_id']).open('wb') as output:
-                while offset < file['size']:
-                    chunk = self.guard(record, 'read', path=file['path'], offset=offset)
-                    data = base64.b64decode(chunk['data'], validate=True)
-                    if not data or offset + len(data) > file['size']:
-                        raise RuntimeError('stopped output length changed')
-                    output.write(data)
-                    digest.update(data)
-                    offset += len(data)
-                output.flush()
-                os.fsync(output.fileno())
-            if digest.hexdigest() != file['digest']:
-                raise RuntimeError('stopped output integrity')
-        sync_directory(directory)
-        return exported, captured
+    def collect_stopped_output(self, record):
+        if record['request']['kind'] in ('python', 'journal'):
+            return {'stdout': record.get('stdout', '')}
+        return self.guard(record, 'logs')
 
     def collector_holds_output(self, record):
         # A finished execution container leaves no runsc state for the guard to
@@ -1399,37 +1428,12 @@ class Runner(AllocationJournal):
         states = {s['name']: s.get('state', {}) for s in pod.get('status', {}).get('containerStatuses', [])}
         return 'terminated' in states.get('execution', {}) and 'running' in states.get('collector', {})
 
-    def read_collector_files(self, operation, exported):
-        directory = self.root / (operation + ".files")
-        directory.mkdir(exist_ok=True, mode=0o700)
-        for file in exported["files"]:
-            output_path = directory / file["object_id"]
-            digest = hashlib.sha256()
-            with output_path.open("wb") as output:
-                offset = 0
-                while offset < file["size"]:
-                    data = self.exec_collector(operation, ["read", file["path"], str(offset)]).stdout
-                    if not data or offset + len(data) > file["size"]:
-                        raise RuntimeError("output file length changed")
-                    output.write(data)
-                    digest.update(data)
-                    offset += len(data)
-                output.flush()
-                os.fsync(output.fileno())
-            if digest.hexdigest() != file["digest"]:
-                raise RuntimeError("output file digest changed")
-        sync_directory(directory)
-
     def collect_through_collector(self, record):
         operation, kind = record['operation_id'], record['request']['kind']
-        captured = json.loads(self.exec_collector(operation, ["logs", str(self.config["output_bytes"]), "final",
-                                                              *(["tail"] if kind == "verify" else [])]).stdout)
-        exported = ({"files": []} if kind == "verify" else
-                    json.loads(self.exec_collector(operation, ["export", str(self.writable_bytes(record))], timeout=120).stdout))
-        if 'refused' in exported:
-            raise StoppedExportRefused(exported['refused'])
-        self.read_collector_files(operation, exported)
-        return exported, captured
+        return json.loads(self.exec_collector(
+            operation, ["logs", str(self.config["output_bytes"]), "final",
+                        *(["tail"] if kind == "verify" else [])],
+        ).stdout)
 
     def harvest_stopped_output(self, record):
         # Never re-run code, reinterpret the semantic outcome, or substitute
@@ -1440,19 +1444,15 @@ class Runner(AllocationJournal):
         if self.collector_holds_output(record):
             try:
                 collected = self.collect_through_collector(record)
-            except StoppedExportRefused:
-                raise
             except Exception as error:
                 print(f"Collector harvest {record['operation_id']}: {error}", file=sys.stderr, flush=True)
         if collected is None:
             if self.guard(record, 'status').get('termination_confirmed') is not True:
                 raise Rejected(409, 'physical termination proof unavailable')
-            collected = self.collect_stopped_output(record, refuse=False)
-            if collected is None:
-                return
-        exported, captured = collected
+            collected = self.collect_stopped_output(record)
+        captured = collected
         self.update(record['operation_id'], output_harvested=True, stdout=captured['stdout'],
-                    files=exported['files'], displays=record.get('displays', []), truncated=True)
+                    files=[], displays=record.get('displays', []), truncated=True)
         self.allocation_harvested(self.get(record['operation_id']), idle=False)
         self.close_allocation(record)
 
@@ -1499,7 +1499,7 @@ class Runner(AllocationJournal):
                         self.update(operation, status='uncertain', termination_confirmed=True,
                                     output_harvested=True, output_discarded=True, files=[], finished_at=time.time(),
                                     uncertain_at=time.time(), error={'code':'SANDBOX_LOST',
-                                    'message':"Sandbox is gone; the command's file changes were not saved."})
+                                    'message':"Sandbox is gone and command output may be incomplete."})
                     return
                 except StartupIdentityMismatch as error:
                     if self.get(operation).get('executed'):
@@ -1519,7 +1519,7 @@ class Runner(AllocationJournal):
                     stopped_at = record.get('stop_confirmed_at')
                     if stopped_at is not None and now >= stopped_at + STOP_WATCH_SECONDS:
                         self.update(operation, status='uncertain', uncertain_at=now, finished_at=now,
-                                    error={'code':'OUTPUT_LOST', 'message':"The command's file changes were not saved."})
+                                    error={'code':'OUTPUT_LOST', 'message':"Command output could not be recovered."})
                         return
                     started = record.get('running_at') or record.get('started_at') or record.get('dispatch_at') or now
                     deadline = started + record['request']['seconds'] + 30
@@ -1638,34 +1638,26 @@ class Runner(AllocationJournal):
                     stamp = json.loads(self.exec_collector(operation, ["prepared"]).stdout).get("started_at")
                     if stamp is not None:
                         current = self.update(operation, started_at=stamp)
-                # A Check is charged until its command stopped, not until
-                # its output and files were harvested below.
                 if "running" not in collector:
                     self.recover_stopped_shell(self.get(operation))
                     break
-                # A Check keeps the end of its output, where the failure is.
-                captured = json.loads(self.exec_collector(operation, ["logs", str(self.config["output_bytes"]), "final",
-                                                                      *(["tail"] if record["request"]["kind"] == "verify" else [])]).stdout)
+                captured = json.loads(self.exec_collector(operation, ["logs", str(self.config["output_bytes"]), "final"]).stdout)
                 self.update(operation, stdout=captured['stdout'], truncated=captured['truncated'], output_fetched_at=time.time())
+                outputs = self.harvest_outputs(self.get(operation))
                 diagnostic = None
                 if terminal["exitCode"] != 0 and not captured["stdout"]:
                     log = self.kube(["logs", self.pod_name(operation), "-c", "execution", "--limit-bytes=16384"]).stdout.decode(errors="replace")
                     # An empty log says nothing: the exit code stands alone.
                     if log.strip():
                         diagnostic = {"code": "COMMAND_FAILED", "message": log}
-                exported = ({"files": []} if record["request"]["kind"] == "verify" else
-                            json.loads(self.exec_collector(operation, ["export", str(self.writable_bytes(record))], timeout=120).stdout))
-                if 'refused' in exported:
-                    self.refuse_export(operation, exported['refused'], operation,
-                                       stdout=captured['stdout'], truncated=captured['truncated'],
-                                       deadline_expired=captured.get("deadline_expired"))
-                    break
-                self.read_collector_files(operation, exported)
                 self.update(operation, status="cancelled" if current["cancel_requested"] else
                             ("completed" if terminal["exitCode"] == 0 else "failed"),
                             output_harvested=True, finished_at=time.time(), stdout=captured["stdout"],
-                            truncated=captured["truncated"], files=exported["files"], error=diagnostic,
+                            truncated=captured["truncated"], files=outputs, error=diagnostic,
                             deadline_expired=captured.get("deadline_expired"))
+                # The staged inputs are no longer needed once the command ended;
+                # removing them now frees the state volume while outputs wait.
+                self.drop_inputs(operation)
                 self.allocation_harvested(self.get(operation))
                 # Retain the terminal journal and files before collecting Kubernetes resources.
                 self.close_allocation(self.get(operation))
@@ -1752,12 +1744,13 @@ class Handler(BaseHTTPRequestHandler):
                 '/v2/commands/submit', '/v2/commands/result', '/v2/commands/refuse', '/v2/commands/stop',
                 '/v2/runs/cancel', '/v2/runs/stop', '/v2/runs/stop_sessions',
                 '/v2/background/ended', '/v2/background/list', '/v2/background/stop', '/v2/background/log', '/v2/changes', '/v2/viewers/heartbeat',
-                '/v2/files/read', '/v2/files/search', '/v2/files/write', '/v2/files/manifest', '/v2/files/patch',
+                '/v2/files/read', '/v2/files/search', '/v2/files/write', '/v2/files/manifest', '/v2/files/patch', '/v2/files/clear-thread', '/v2/files/usage',
                 '/v2/previews/start', '/v2/previews/stop',
                 '/v2/mcp/start', '/v2/mcp/call', '/v2/mcp/stop', '/v2/mcp/stop_run',
+                '/v2/browser/start', '/v2/browser/call', '/v2/browser/state', '/v2/browser/stop', '/v2/browser/address',
                 '/v2/python/start', '/v2/python/cell', '/v2/python/stop'):
             size = int(self.headers.get('Content-Length', '0'))
-            if not 0 < size <= (6 if path == '/v2/mcp/call' else 2) * 1048576:
+            if not 0 < size <= (6 if path in ('/v2/mcp/call', '/v2/browser/call') else 2) * 1048576:
                 raise Rejected(413, 'runner request limit')
             request = json.loads(self.rfile.read(size))
             if not isinstance(request, dict):
@@ -1795,6 +1788,8 @@ class Handler(BaseHTTPRequestHandler):
                 return runner.execution_pods.stop_background(request['operation_id'])
             if path == '/v2/background/log':
                 return runner.execution_pods.background_log(request)
+            if path == '/v2/files/clear-thread':
+                return runner.execution_pods.clear_thread(request)
             if path.startswith('/v2/files/'):
                 return runner.execution_pods.file_operation(path.rsplit('/', 1)[-1], request)
             if path == '/v2/previews/start':
@@ -1809,6 +1804,16 @@ class Handler(BaseHTTPRequestHandler):
                 return runner.execution_pods.stop_mcp(request['operation_id'])
             if path == '/v2/mcp/stop_run':
                 return runner.execution_pods.stop_mcp_run(request['scratch_space_id'], request['run_id'])
+            if path == '/v2/browser/start':
+                return runner.execution_pods.start_browser(request)
+            if path == '/v2/browser/call':
+                return runner.execution_pods.call_browser(request)
+            if path == '/v2/browser/state':
+                return runner.execution_pods.browser_state(request['run_id'])
+            if path == '/v2/browser/address':
+                return runner.execution_pods.browser_address(request['scratch_space_id'], request['run_id'])
+            if path == '/v2/browser/stop':
+                return runner.execution_pods.stop_browser(request['run_id'])
             if path == '/v2/viewers/heartbeat':
                 return runner.execution_pods.viewer_heartbeat(request['scratch_space_id'], request['viewer_id'])
             if path == '/v2/python/start':
@@ -1887,7 +1892,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             data, status = self.handle_request(), 200
         except ExecutionPodError as error:
-            status = (404 if error.code == 'command_not_found' else
+            status = (404 if error.code in ('command_not_found', 'browser_unavailable', 'browser_not_started') else
                       503 if error.code in ('admission_unverified', 'startup_failed', 'pod_unavailable', 'pod_updating',
                                             'change_log_unavailable') else 409)
             data = {'code': error.code, 'message': error.message}

@@ -1,5 +1,8 @@
 //! Every operation borrows the same current authorization and write transaction.
-use crate::{Result, threads::channels::AttachmentUpload};
+use crate::{
+	Result,
+	threads::channels::{AttachmentContent, AttachmentUpload},
+};
 use aidash_domain::{
 	Message,
 	threads::channels::{AttachmentState, ChannelAttachment, ChannelCitation, CitedFileVersion},
@@ -79,7 +82,7 @@ pub trait ChannelScope:
 		principal: &str,
 		input: &AttachmentUpload<'_>,
 		digest: &str,
-		content: &[u8],
+		content: AttachmentContent<'_>,
 	) -> Result<Option<AttachmentState>>;
 	/// Replay lookup must hold a row update lock until the scope finishes.
 	async fn existing_attachment(

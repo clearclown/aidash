@@ -133,7 +133,13 @@ async fn advance_step(
 		tracing::info!(run_id = %run, "worker step failed after another worker took its Run");
 		return Ok(());
 	}
-	scope.resume_visibility().await?;
+	// A commit during the step has already failed it with Stale, or is reported
+	// here: either way the step's own result says what happened, and its
+	// recovery below must run from the fresh epoch (ADR 0153).
+	match scope.resume_visibility().await {
+		Ok(()) | Err(Error::VisibilityChanged) => {}
+		Err(error) => return Err(error),
+	}
 	metrics::counter!("aidash_worker_steps_total", "outcome" => if result.is_ok() { "success" } else { "error" }).increment(1);
 	if let Err(error) = result {
 		let metadata = scope.metadata();
@@ -203,6 +209,13 @@ pub async fn deliver_terminal_until(
 		match terminal_once(repository.as_ref(), leases.as_ref(), seconds).await {
 			Ok(true) => continue,
 			Ok(false) => {}
+			// An Atomic Transaction committed mid-delivery (ADR 0153); the claim's
+			// lease expires and the next pass delivers again.
+			Err(Error::VisibilityChanged) => {
+				tracing::debug!(
+					"an atomic transaction committed during terminal delivery; next pass"
+				)
+			}
 			Err(error) => tracing::warn!(%error, "terminal remote input delivery deferred"),
 		}
 		tokio::select! {

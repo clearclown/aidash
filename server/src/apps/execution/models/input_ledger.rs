@@ -22,6 +22,11 @@ use uuid::Uuid;
 
 const BACKGROUND_EXIT_PREFIX: &str = "background_exit:";
 
+enum Publication {
+	Append { publisher: Option<Uuid> },
+	Existing(Uuid),
+}
+
 impl RunInput {
 	pub(crate) async fn for_run(
 		tx: &mut dyn TransactionExecutor,
@@ -91,7 +96,10 @@ impl RunInput {
 		Ok((inputs, used))
 	}
 
-	async fn locked_run(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<RunContract> {
+	pub(crate) async fn locked_run(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<RunContract> {
 		let (sql, values) = Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("task_executions"))
@@ -111,14 +119,14 @@ impl RunInput {
 			.try_into()
 	}
 
-	pub(crate) async fn admit_with_media(
+	async fn admit_with_media(
 		tx: &mut dyn TransactionExecutor,
 		node: &str,
 		run_id: Uuid,
 		(sender, content, key): (&str, &str, &str),
 		limit: usize,
 		media: bool,
-		publisher: Option<Uuid>,
+		publication: Publication,
 	) -> Result<bool> {
 		if !media {
 			nonempty(content, "message")?;
@@ -201,9 +209,15 @@ impl RunInput {
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
 		if run.is_local(node) {
-			let message =
-				Message::append_in(tx, run.thread_id, sender, content, key, publisher).await?;
-			Self::bind_message(tx, run_id, key, message.id).await?;
+			let message = match publication {
+				Publication::Append { publisher } => {
+					Message::append_in(tx, run.thread_id, sender, content, key, publisher)
+						.await?
+						.id
+				}
+				Publication::Existing(id) => id,
+			};
+			Self::bind_message(tx, run_id, key, message).await?;
 		}
 		Ok(false)
 	}
@@ -265,10 +279,52 @@ impl RunInput {
 		key: &str,
 		limit: usize,
 	) -> Result<()> {
-		Self::admit_with_media(tx, node, run, (sender, content, key), limit, false, None)
-			.await
-			.map(|_| ())
+		Self::admit_with_media(
+			tx,
+			node,
+			run,
+			(sender, content, key),
+			limit,
+			false,
+			Publication::Append { publisher: None },
+		)
+		.await
+		.map(|_| ())
 	}
+	/// Deliver the message already published by the Thread composer in this
+	/// transaction. Its attachments and citations stay on that same record.
+	pub(crate) async fn admit_channel_message(
+		tx: &mut dyn TransactionExecutor,
+		node: &str,
+		run: &RunContract,
+		message: &MessageContract,
+		(media, continuation): (bool, bool),
+		limit: usize,
+	) -> Result<()> {
+		if run.thread_id != message.thread_id || !run.is_local(node) {
+			return Err(Error::Conflict(
+				"execution cannot accept this Thread message".into(),
+			));
+		}
+		let prefix = if continuation {
+			aidash_domain::run_input::THREAD_CONTINUATION_PREFIX
+		} else {
+			aidash_domain::run_input::CHANNEL_MESSAGE_PREFIX
+		};
+		let key = format!("{prefix}{}", message.id);
+		Self::admit_with_media(
+			tx,
+			node,
+			run.id,
+			(&message.sender, &message.content, &key),
+			limit,
+			media,
+			Publication::Existing(message.id),
+		)
+		.await?;
+		Ok(())
+	}
+
 	/// Admit what another Run writes to `run`. Its copy in `run`'s Thread names
 	/// the writing Run, as that Run's own messages do.
 	pub(crate) async fn admit_from_run(
@@ -279,9 +335,19 @@ impl RunInput {
 		input: (&str, &str, &str),
 		limit: usize,
 	) -> Result<()> {
-		Self::admit_with_media(tx, node, run, input, limit, false, Some(publisher))
-			.await
-			.map(|_| ())
+		Self::admit_with_media(
+			tx,
+			node,
+			run,
+			input,
+			limit,
+			false,
+			Publication::Append {
+				publisher: Some(publisher),
+			},
+		)
+		.await
+		.map(|_| ())
 	}
 	/// The Thread of `run` and the message bound to its input `key`, if the
 	/// message was written locally.
@@ -308,9 +374,16 @@ impl RunInput {
 		key: &str,
 		limit: usize,
 	) -> Result<(bool, InputContract)> {
-		let existing =
-			Self::admit_with_media(tx, node, run, (sender, content, key), limit, true, None)
-				.await?;
+		let existing = Self::admit_with_media(
+			tx,
+			node,
+			run,
+			(sender, content, key),
+			limit,
+			true,
+			Publication::Append { publisher: None },
+		)
+		.await?;
 		let input = Self::for_run(tx, run)
 			.await?
 			.into_iter()

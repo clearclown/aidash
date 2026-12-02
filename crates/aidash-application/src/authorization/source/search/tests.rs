@@ -146,6 +146,7 @@ fn message() -> Message {
 		thread_id: task().thread_id,
 		sender: "requester".into(),
 		content: "input text".into(),
+		completion: None,
 		idempotency_key: None,
 		created_at: Utc.timestamp_opt(0, 0).unwrap(),
 		run_id: None,
@@ -202,6 +203,7 @@ fn description() -> Description {
 	let mut agent = crate::test_support::agent("agent");
 	agent.config["model"] = json!({"id":"model","version":"1.0.0"});
 	let inspection = Inspection {
+		task_model: None,
 		node_id: "aidash://receiver".into(),
 		authority_digest: "authority".into(),
 		binding_snapshot: crate::test_support::resolve("aidash://receiver", &agent, true, vec![]),
@@ -700,7 +702,7 @@ impl SemanticSearchScope for Scope {
 			input.agent.as_deref(),
 			Some(aidash_domain::agent_subject("aidash://receiver", "agent", "1.0.0").as_str())
 		);
-		assert_eq!(controls.model.id, "model");
+		assert_eq!(controls.required_model().unwrap().id, "model");
 		self.trace.lock().unwrap().push("candidates");
 		let mut prepared =
 			retrieval::prepare(&mut EmptyRetrieval, thread, input, Some(controls)).await?;

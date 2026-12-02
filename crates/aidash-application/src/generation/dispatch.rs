@@ -106,7 +106,7 @@ pub async fn deliver(
 		result: serde_json::from_value(record.finalization.ok_or(Error::Forbidden)?)?,
 	};
 	let local = settlement.local(&input.usage, &input.result).await;
-	visibility.suspend().await?;
+	drop(visibility);
 	if !record.peer_finalized {
 		let _ = settlement.peer(&record.peer_node, &input).await?;
 		if !matches!(
@@ -128,7 +128,7 @@ pub async fn reconcile(
 	let mut visibility = repository.begin_visibility().await?;
 	visibility.abort_stale_preparations().await?;
 	let ids = visibility.pending().await?;
-	visibility.suspend().await?;
+	drop(visibility);
 	for id in ids {
 		// Each failed delivery remains in the bounded, durable retry outbox.
 		let _ = deliver(repository, settlement, id).await;

@@ -9,13 +9,6 @@ fn file(path: &str, size: u64) -> File {
 		media_type: "text/plain".into(),
 	}
 }
-fn share() -> Limits {
-	Limits {
-		files: 64,
-		file_bytes: 100 * 1024 * 1024,
-		bytes: 256 * 1024 * 1024,
-	}
-}
 fn message(descriptions: &[(&str, &str)]) -> Purpose {
 	Purpose::Message {
 		content: "done".into(),
@@ -27,78 +20,41 @@ fn message(descriptions: &[(&str, &str)]) -> Purpose {
 }
 
 #[rstest]
-fn a_file_share_keeps_the_deployments_share_limits() {
-	let files = vec![
-		file("a.txt", 100 * 1024 * 1024),
-		file("b.txt", 100 * 1024 * 1024),
-	];
-	assert_eq!(
-		validate(&Purpose::FileShare, &files, share()).unwrap(),
-		200 * 1024 * 1024
-	);
-}
-#[rstest]
-#[case::empty(vec![], "SHARE_FILE_LIMIT")]
-#[case::too_large(vec![file("a.txt", 100 * 1024 * 1024 + 1)], "SHARE_FILE_LIMIT")]
-#[case::duplicate(vec![file("a.txt", 1), file("a.txt", 1)], "SHARE_FILE_LIMIT")]
-fn a_file_share_over_a_budget_is_refused(#[case] files: Vec<File>, #[case] code: &str) {
-	assert!(
-		matches!(validate(&Purpose::FileShare, &files, share()), Err(Error::Invalid(got)) if got == code)
-	);
-}
-#[rstest]
-fn more_than_sixty_four_files_are_refused() {
-	let files: Vec<File> = (0..65).map(|i| file(&format!("f{i}.txt"), 1)).collect();
-	assert!(matches!(
-		validate(&Purpose::FileShare, &files, share()),
-		Err(Error::Invalid(_))
-	));
-}
-#[rstest]
-fn the_total_may_not_pass_the_byte_budget() {
-	let files = vec![
-		file("a", 100 * 1024 * 1024),
-		file("b", 100 * 1024 * 1024),
-		file("c", 100 * 1024 * 1024),
-	];
-	assert!(
-		matches!(validate(&Purpose::FileShare, &files, share()), Err(Error::Invalid(got)) if got == "SHARE_BYTE_LIMIT")
-	);
-}
-#[rstest]
 #[case::path("../a.txt")]
 #[case::absolute("/a.txt")]
 #[case::backslash("a\\b")]
 fn a_path_that_leaves_its_directory_is_refused(#[case] path: &str) {
-	assert!(validate(&Purpose::FileShare, &[file(path, 1)], share()).is_err());
+	assert!(validate(&message(&[]), &[file(path, 1)]).is_err());
 }
 #[rstest]
 fn a_digest_must_be_lowercase_sha256_hex() {
 	let mut bad = file("a.txt", 1);
 	bad.digest = "A".repeat(64);
-	assert!(validate(&Purpose::FileShare, &[bad], share()).is_err());
+	assert!(validate(&message(&[]), &[bad]).is_err());
 }
 #[rstest]
-fn a_message_keeps_the_local_attachment_limits() {
-	let nine: Vec<File> = (0..9).map(|i| file(&format!("f{i}.txt"), 1)).collect();
-	assert!(validate(&message(&[]), &nine, share()).is_err());
-	let big = vec![file("a.txt", MESSAGE_BYTES + 1)];
-	assert!(validate(&message(&[]), &big, share()).is_err());
+fn a_message_has_no_file_count_or_size_of_its_own() {
+	// The receiver's Tenant storage bounds them when it stages them (#1168 decision 11).
+	let many: Vec<File> = (0..300).map(|i| file(&format!("f{i}.txt"), 1)).collect();
+	assert_eq!(validate(&message(&[]), &many).unwrap(), 300);
+	let book = 182 * 1024 * 1024;
 	assert_eq!(
-		validate(&message(&[]), &[file("a.txt", MESSAGE_BYTES)], share()).unwrap(),
-		MESSAGE_BYTES
+		validate(&message(&[]), &[file("book.pdf", book)]).unwrap(),
+		book
 	);
+	let duplicate = vec![file("same.txt", 1), file("same.txt", 2)];
+	assert!(validate(&message(&[]), &duplicate).is_err());
+	assert!(validate(&message(&[]), &[]).is_err());
 }
 #[rstest]
 fn a_message_describes_each_image_and_bounds_its_text() {
 	let mut picture = file("p.png", 3);
 	picture.media_type = "image/png".into();
-	assert!(validate(&message(&[]), std::slice::from_ref(&picture), share()).is_err());
+	assert!(validate(&message(&[]), std::slice::from_ref(&picture)).is_err());
 	assert!(
 		validate(
 			&message(&[("p.png", "a chart")]),
-			std::slice::from_ref(&picture),
-			share()
+			std::slice::from_ref(&picture)
 		)
 		.is_ok()
 	);
@@ -107,21 +63,14 @@ fn a_message_describes_each_image_and_bounds_its_text() {
 		content: String::new(),
 		descriptions: BTreeMap::new(),
 	};
-	assert!(validate(&blank, &[file("a.txt", 1)], share()).is_ok());
+	assert!(validate(&blank, &[file("a.txt", 1)]).is_ok());
 	let long = Purpose::Message {
 		content: "x".repeat(64_001),
 		descriptions: BTreeMap::new(),
 	};
-	assert!(validate(&long, &[file("a.txt", 1)], share()).is_err());
+	assert!(validate(&long, &[file("a.txt", 1)]).is_err());
 	// A description of a file that is not attached has nothing to describe.
-	assert!(
-		validate(
-			&message(&[("other.png", "x")]),
-			&[file("a.txt", 1)],
-			share()
-		)
-		.is_err()
-	);
+	assert!(validate(&message(&[("other.png", "x")]), &[file("a.txt", 1)]).is_err());
 }
 #[rstest]
 fn the_same_key_names_the_same_delivery_and_another_admission_names_another() {
@@ -134,31 +83,29 @@ fn the_same_key_names_the_same_delivery_and_another_admission_names_another() {
 	);
 }
 #[rstest]
-fn the_input_digest_binds_the_purpose_the_manifest_and_the_grant() {
+fn the_input_digest_binds_the_message_the_manifest_and_the_grant() {
 	let (grant, admission) = (Uuid::new_v4(), Uuid::new_v4());
 	let files = vec![file("a.txt", 1)];
-	let base = input_digest(grant, admission, "k", &Purpose::FileShare, &files);
+	let base = input_digest(grant, admission, "k", &message(&[]), &files);
 	assert_eq!(
-		base,
-		input_digest(grant, admission, "k", &Purpose::FileShare, &files)
-	);
-	assert_ne!(
 		base,
 		input_digest(grant, admission, "k", &message(&[]), &files)
 	);
+	let different = Purpose::Message {
+		content: "different".into(),
+		descriptions: BTreeMap::new(),
+	};
 	assert_ne!(
 		base,
-		input_digest(
-			grant,
-			admission,
-			"k",
-			&Purpose::FileShare,
-			&[file("b.txt", 1)]
-		)
+		input_digest(grant, admission, "k", &different, &files)
 	);
 	assert_ne!(
 		base,
-		input_digest(Uuid::new_v4(), admission, "k", &Purpose::FileShare, &files)
+		input_digest(grant, admission, "k", &message(&[]), &[file("b.txt", 1)])
+	);
+	assert_ne!(
+		base,
+		input_digest(Uuid::new_v4(), admission, "k", &message(&[]), &files)
 	);
 }
 #[rstest]

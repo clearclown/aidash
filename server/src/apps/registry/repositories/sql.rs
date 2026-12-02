@@ -10,6 +10,16 @@ use async_trait::async_trait;
 pub(crate) struct SqlScope<'a>(pub(crate) &'a mut crate::database::native::Transaction);
 #[async_trait]
 impl DefinitionLookup for SqlScope<'_> {
+	/// Only a Run's admission counts them: previews and registrations of
+	/// other versions are not held up by an extraction (#1168).
+	async fn unsettled_documents(
+		&mut self,
+		entry: &Entry,
+	) -> Result<aidash_domain::registry::knowledge::extraction::Unsettled> {
+		crate::apps::registry::models::extraction_records::unsettled_in(&mut **self.0, entry)
+			.await
+			.map_err(Into::into)
+	}
 	async fn definition(&mut self, id: &str, version: &str) -> Result<Entry> {
 		Ok(Definition::read_in(&mut **self.0, id, version).await?)
 	}

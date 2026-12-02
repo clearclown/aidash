@@ -1,4 +1,4 @@
-//! Public process probes deliberately bypass authentication and visibility locks.
+//! Public process probes bypass authentication and Visibility Epoch checks.
 use super::super::services::lifecycle::ProcessHealth;
 use reinhardt::http::ViewResult;
 use reinhardt::{Depends, Response, StatusCode, get};
