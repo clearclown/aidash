@@ -220,7 +220,7 @@ pub(super) async fn cost_at(
 		.from(Alias::new("inference_usage"))
 		.and_where(Expr::col("run_id").is_in(ids.into_iter().map(Expr::value)));
 	if let Some(at) = at {
-		query.and_where(Expr::col("completed_at").lte(at));
+		query.and_where(Expr::col("completed_at").lte(Expr::value(at)));
 	}
 	let row = native::query(&query.to_string(PostgresQueryBuilder))
 		.fetch_one(&mut **access.tx)

@@ -105,7 +105,7 @@ pub(crate) async fn record(
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(tx)
+	.execute(&mut *tx)
 	.await?;
 	let conducted: bool = native::query_scalar(
 		&Query::select()
@@ -114,7 +114,7 @@ pub(crate) async fn record(
 			.and_where(Expr::col("id").eq(Expr::value(task.thread_id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_one(tx)
+	.scalar_one(&mut *tx)
 	.await?;
 	if conducted && task.parent_id.is_none() {
 		crate::apps::execution::models::event_records::append(tx,Some(task.thread_id),"topology.verdict",serde_json::json!({"task_id":id,"run_id":verdict.run_id,"summary":verdict.judgment.reason,"verdict":verdict})).await?;

@@ -489,7 +489,7 @@ pub(crate) async fn stop_received(
 			.returning_all()
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_optional(tx)
+	.fetch_optional(&mut *tx)
 	.await?;
 	if let Some(task) = task {
 		store
