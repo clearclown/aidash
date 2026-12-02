@@ -4,7 +4,9 @@ use super::{Access, WorkerAuthority};
 use crate::{
 	Error, Result,
 	apps::{
-		identity::repositories::subnodes::{Creation, Management, binding_authority},
+		identity::repositories::subnodes::{
+			Creation, Management, allowance_name, binding_authority, usable_tool_bindings,
+		},
 		registry::repositories::bindings,
 		workspaces::repositories::goals,
 	},
@@ -184,6 +186,7 @@ async fn check(
 			}
 		}
 		let mut allowed = Allowance::default();
+		let mut aliases = std::collections::BTreeMap::new();
 		if let Some(entry) = entry {
 			let deployment = access.node_id.clone();
 			let configured = f.store.provider_credentials.is_some();
@@ -211,40 +214,20 @@ async fn check(
 					"Choose an Agent whose bindings can be limited by a Subnode.",
 				);
 			}
-			let mut usable = snapshot.clone();
-			usable.bindings.clear();
-			for binding in &snapshot.bindings {
-				if binding.definition.kind != "tool" || binding.excluded_reason.is_some() {
-					continue;
-				}
-				match catalog::tool_entry(
-					access,
-					&binding.identity.local(),
-					"tool.invoke",
-					"topology_check",
-				)
-				.await
-				{
-					Ok(entry)
-						if crate::registry::digest(&serde_json::to_value(&entry)?)
-							== binding.digest =>
-					{
-						usable.bindings.push(binding.clone())
-					}
-					Ok(_)
-					| Err(
-						Error::NotFound(_)
-						| Error::Forbidden
-						| Error::AuthorityRefused(_)
-						| Error::Refused(_),
-					) => {}
-					Err(e) => return Err(e),
+			let usable = usable_tool_bindings(access, &snapshot, &config).await?;
+			allowed = binding_authority(&usable, &config)?;
+			for binding in &usable.bindings {
+				if let Some(alias) = &binding.alias {
+					aliases.insert(alias.clone(), allowance_name(binding)?);
 				}
 			}
-			allowed = binding_authority(&usable, &config)?;
 		}
+		let mut granted = Allowance::default();
 		for (idx, tool) in tools.iter().enumerate() {
-			if !allowed.tools.contains(tool) {
+			let canonical = aliases.get(tool).unwrap_or(tool);
+			if allowed.tools.contains(canonical) {
+				granted.tools.insert(canonical.clone());
+			} else {
 				issue(
 					Rule::Authority,
 					"tool_unavailable",
@@ -255,7 +238,9 @@ async fn check(
 		}
 		for (idx, secret) in secrets.iter().enumerate() {
 			let resource = access.resource("secret", secret, json!({"name":secret}));
-			if !allowed.secrets.contains(secret) || !access.decide(&resource, "secret.use").await? {
+			if allowed.secrets.contains(secret) && access.decide(&resource, "secret.use").await? {
+				granted.secrets.insert(secret.clone());
+			} else {
 				issue(
 					Rule::Authority,
 					"secret_unavailable",
@@ -268,10 +253,7 @@ async fn check(
 			team = Some(Team {
 				agent,
 				model: selection,
-				allowance: Allowance {
-					tools: tools.iter().cloned().collect(),
-					secrets: secrets.iter().cloned().collect(),
-				},
+				allowance: granted,
 				role: role.clone(),
 			});
 		}

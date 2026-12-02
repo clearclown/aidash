@@ -42,17 +42,7 @@ pub(crate) fn binding_authority(
 		{
 			continue;
 		}
-		let name = if binding.definition.config.get("provider").is_some() {
-			let descriptor: aidash_domain::tool::providers::ToolDescriptor =
-				serde_json::from_value(binding.definition.config.clone())?;
-			if descriptor.provider.starts_with("core.") {
-				descriptor.operation
-			} else {
-				binding.identity.resource_id()
-			}
-		} else {
-			binding.identity.resource_id()
-		};
+		let name = allowance_name(binding)?;
 		if !aidash_domain::subnodes::COORDINATION_TOOLS.contains(&name.as_str()) {
 			authority.tools.insert(name);
 		}
@@ -62,6 +52,22 @@ pub(crate) fn binding_authority(
 		}
 	}
 	Ok(authority)
+}
+
+pub(crate) fn allowance_name(
+	binding: &aidash_domain::registry::bindings::ResolvedBinding,
+) -> Result<String> {
+	Ok(if binding.definition.config.get("provider").is_some() {
+		let descriptor: aidash_domain::tool::providers::ToolDescriptor =
+			serde_json::from_value(binding.definition.config.clone())?;
+		if descriptor.provider.starts_with("core.") {
+			descriptor.operation
+		} else {
+			binding.identity.resource_id()
+		}
+	} else {
+		binding.identity.resource_id()
+	})
 }
 
 /// Every usable member Binding must be covered by a creator Binding with the
@@ -807,19 +813,29 @@ pub(crate) async fn creator_binding_authority(
 		context: std::mem::replace(&mut access.context, json!({"thread_id":creator.thread_id})),
 		access,
 	};
-	let mut usable = (**snapshot).clone();
-	usable.bindings.clear();
 	let config = aidash_domain::registry::AgentConfig::from_snapshot(snapshot)?;
+	let usable = usable_tool_bindings(&mut view, snapshot, &config).await?;
+	Ok((binding_authority(&usable, &config)?, usable))
+}
+
+/// Resolve tool aliases under the actual caller, including installation revocation.
+pub(crate) async fn usable_tool_bindings(
+	access: &mut Access,
+	snapshot: &BindingSnapshot,
+	config: &aidash_domain::registry::AgentConfig,
+) -> crate::Result<BindingSnapshot> {
+	let mut usable = snapshot.clone();
+	usable.bindings.clear();
 	for binding in &snapshot.bindings {
 		if binding.excluded_reason.is_some()
 			|| binding.definition.kind != "tool"
-			|| !creator_can_use_binding(&config, binding)?
+			|| !creator_can_use_binding(config, binding)?
 		{
 			continue;
 		}
 		let reference = binding.identity.local();
 		match crate::apps::identity::services::catalog::tool_entry(
-			&mut view,
+			access,
 			&reference,
 			"tool.invoke",
 			binding.alias.as_deref().unwrap_or(&reference.id),
@@ -832,7 +848,7 @@ pub(crate) async fn creator_binding_authority(
 				{
 					continue;
 				}
-				match crate::marketplace::check_pinned(&mut view, &entry).await {
+				match crate::marketplace::check_pinned(access, &entry).await {
 					Ok(()) => usable.bindings.push(binding.clone()),
 					Err(
 						crate::Error::Forbidden
@@ -848,7 +864,7 @@ pub(crate) async fn creator_binding_authority(
 			Err(error) => return Err(error),
 		}
 	}
-	Ok((binding_authority(&usable, &config)?, usable))
+	Ok(usable)
 }
 
 /// A Task in a Subnode can only originate from its creator or a current member,
