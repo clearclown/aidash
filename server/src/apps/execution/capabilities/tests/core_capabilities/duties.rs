@@ -3348,3 +3348,122 @@ async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
 	);
 	c.close().await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn malformed_watcher_output_settles_once_and_the_next_poll_can_start_work(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let thread = thread(&c).await;
+	let mut body = definition("Recovering watcher", 3600);
+	body.as_object_mut().unwrap().remove("trigger");
+	body["watcher"] =
+		json!({"script":{"language":"shell","source":"echo '[]'"},"every_seconds":300});
+	let duty = register(&c, thread, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let now = Utc::now();
+	let first = pass(&c.f, now).await.unwrap();
+	let (watcher, _) = script_task(&c, id, "watcher").await;
+	assert_eq!(first.watchers_started, vec![watcher]);
+	finish_script(&c, watcher, r#"{"invalid":"expected an array"}"#).await;
+	assert_eq!(pass(&c.f, now).await.unwrap().scripts_settled, 1);
+	assert_eq!(pass(&c.f, now).await.unwrap().scripts_settled, 0);
+	let events = events_of(&c, id).await;
+	assert_eq!(events.len(), 1);
+	assert_eq!(events[0]["outcome"], "failed");
+	assert!(
+		events[0]["reason"]
+			.as_str()
+			.unwrap()
+			.contains("Watcher: the Watcher's output is not a JSON array")
+	);
+	assert!(ticks(&c, id).await.is_empty());
+
+	let later = now + chrono::Duration::seconds(301);
+	let retry = pass(&c.f, later).await.unwrap();
+	let (next, _) = script_task(&c, id, "watcher").await;
+	assert_ne!(watcher, next);
+	assert_eq!(retry.watchers_started, vec![next]);
+	finish_script(&c, next, r#"[null,{"build":19},false]"#).await;
+	assert_eq!(pass(&c.f, later).await.unwrap().scripts_settled, 1);
+	let events = events_of(&c, id).await;
+	assert_eq!(events.len(), 3, "{events:?}");
+	assert!(events.iter().any(|event| event["outcome"] == "dropped"
+		&& event["reason"] == "Watcher entries dropped: 2 not JSON objects"));
+	assert!(
+		events
+			.iter()
+			.any(|event| event["outcome"] == "started" && event["payload"] == json!({"build":19}))
+	);
+	assert_eq!(ticks(&c, id).await.len(), 1);
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn revoked_requester_prevents_completed_router_and_watcher_scripts_from_starting_work(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let mut c = capability_fixture.await;
+	let thread = thread(&c).await;
+	let mut body = router_duty("Check releases");
+	body["watcher"] =
+		json!({"script":{"language":"shell","source":"echo '[]'"},"every_seconds":300});
+	let duty = register(&c, thread, body).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, id, json!({"kind":"webhook"})).await;
+	let (status, routed) = send_event(
+		&c,
+		trigger["url"].as_str().unwrap(),
+		trigger["secret"].as_str(),
+		br#"{"release":42}"#,
+	)
+	.await;
+	assert_eq!(status, 200, "{routed}");
+	assert_eq!(routed["outcome"], "routing");
+	let now = Utc::now();
+	let report = pass(&c.f, now).await.unwrap();
+	let (watcher, _) = script_task(&c, id, "watcher").await;
+	assert_eq!(report.watchers_started, [watcher]);
+	let (router, _) = script_task(&c, id, "router").await;
+	finish_script(
+		&c,
+		router,
+		r#"{"action":"task","title":"Release","description":"Review release 42"}"#,
+	)
+	.await;
+	finish_script(&c, watcher, r#"[{"release":43}]"#).await;
+	let credential: Uuid = sqlx::query_scalar("SELECT credential_id FROM duties WHERE id = $1")
+		.bind(id)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	// Inspect the Duty with a separate credential for the same person.
+	c.token = common::subject_credential(&c.f.store, "acme", "alice").await;
+	aidash_server::authorization::Authorization {
+		pool: c.f.store.pool.clone(),
+	}
+	.revoke_credential("acme", credential)
+	.await
+	.unwrap();
+	assert_eq!(pass(&c.f, now).await.unwrap().scripts_settled, 2);
+	assert_eq!(pass(&c.f, now).await.unwrap().scripts_settled, 0);
+	let events = events_of(&c, id).await;
+	assert_eq!(events.len(), 2, "{events:?}");
+	for event in events {
+		assert_eq!(event["outcome"], "failed");
+		let role = if event["id"] == routed["event_id"] {
+			"Router"
+		} else {
+			"Watcher"
+		};
+		assert_eq!(
+			event["reason"],
+			format!("{role}: the Requester lost access")
+		);
+		assert!(event["task_id"].is_null());
+	}
+	assert!(ticks(&c, id).await.is_empty());
+	c.close().await;
+}

@@ -2146,3 +2146,70 @@ async fn thread_api_binds_a_selected_existing_scratch_space(
 	drop(world);
 	cleanup(f, &url, &schema).await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn default_space_wipe_requires_confirmation_of_the_claimed_task(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: ApplicationFixture,
+) {
+	let world = world(fixture, false).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, spaces) = request(
+		&world.app,
+		&world.token,
+		"GET",
+		&format!("/api/scratch-spaces?node={node}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{spaces}");
+	let space = spaces
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|s| s["is_default"] == true)
+		.unwrap();
+	let path = format!("/api/scratch-spaces/{}", space["id"].as_str().unwrap());
+	let clear = format!("{path}/clear");
+	let generation = space["wipe_generation"].as_i64().unwrap();
+	let (status, denied) = request(&world.app, &world.token, "POST", &clear, json!({})).await;
+	assert_eq!(status, 403, "{denied}");
+	add_policy(&world, json!({"id":"clear-node-space","effect":"allow","subjects":{"ids":["alice"]},"actions":["node.administer"],"resources":{"kinds":["node"]}})).await;
+	let (status, preview) = request(&world.app, &world.token, "POST", &clear, json!({})).await;
+	assert_eq!(status, 200, "{preview}");
+	assert_eq!(
+		preview,
+		json!({"sent":false,"running_tasks":[world.run.task_id]})
+	);
+	let (status, stale) = request(
+		&world.app,
+		&world.token,
+		"POST",
+		&clear,
+		json!({"confirmed_tasks":[]}),
+	)
+	.await;
+	assert_eq!(status, 409, "{stale}");
+	let (status, unchanged) = request(&world.app, &world.token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{unchanged}");
+	assert_eq!(unchanged["wipe_generation"], generation);
+	let (status, sent) = request(
+		&world.app,
+		&world.token,
+		"POST",
+		&clear,
+		json!({"confirmed_tasks":preview["running_tasks"]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{sent}");
+	assert_eq!(sent["sent"], true);
+	let (status, pending) = request(&world.app, &world.token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{pending}");
+	assert_eq!(pending["wipe_generation"], generation + 1);
+	assert_eq!(pending["state"], "active");
+	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
+	drop(world);
+	cleanup(f, &url, &schema).await;
+}
