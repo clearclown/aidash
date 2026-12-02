@@ -1852,18 +1852,19 @@ async fn version_history_compares_registered_knowledge_to_current_saved_document
 	#[with(change)]
 	registered_document_workbench: Workbench,
 ) {
-	use sha2::{Digest, Sha256};
+	use aidash_domain::registry::{ReferenceDocument, knowledge};
 	let wb = registered_document_workbench;
 	let versions = wb
 		.call("GET", &format!("{}/versions", wb.path()), Value::Null)
 		.await;
+	// The digest covers the documents' canonical form (#1168), not the raw draft.
 	let expected = if change == "remove" {
 		Value::Null
 	} else {
-		json!(format!(
-			"{:x}",
-			Sha256::digest(wb.draft["documents"].to_string().as_bytes())
-		))
+		let documents: Vec<ReferenceDocument> =
+			serde_json::from_value(wb.draft["documents"].clone()).unwrap();
+		let (canonical, _) = knowledge::canonical_documents(&documents).unwrap();
+		json!(knowledge::digest(&serde_json::to_value(canonical).unwrap()))
 	};
 	assert_eq!(versions[0]["draft_knowledge_digest"], expected);
 	assert_eq!(
