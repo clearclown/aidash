@@ -143,7 +143,7 @@ async fn push_duty_card(access: &mut Access, board: &mut Board, row: Candidate) 
 	Ok(false)
 }
 
-fn card_duty() -> reinhardt::query::SimpleExpr {
+fn card_duty() -> Expr {
 	Expr::subquery(
 		Query::select()
 			.column(Alias::new("duty_id"))

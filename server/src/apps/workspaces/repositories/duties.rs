@@ -225,7 +225,7 @@ pub(crate) fn own_duty(
 		.and_where(Expr::col(("creator", "tenant")).eq(tenant.clone()))
 		.limit(1)
 		.to_owned();
-	let card = Func::coalesce(vec![Expr::subquery(parent), thread]);
+	let card = Func::coalesce(vec![Expr::subquery(parent).into(), thread]);
 	let invocation = Query::select()
 		.column(("root", "duty_id"))
 		.from_as(Alias::new("tasks"), Alias::new("root"))
@@ -240,7 +240,10 @@ pub(crate) fn own_duty(
 		.and_where(Expr::col(("card", "conducted")).eq(true))
 		.limit(1)
 		.to_owned();
-	Func::coalesce(vec![Expr::subquery(registered), Expr::subquery(invocation)]).into()
+	Func::coalesce(vec![
+		Expr::subquery(registered).into(),
+		Expr::subquery(invocation).into(),
+	])
 }
 
 /// Records, or clears, the Task whose Run set the Duty up (#1012; see
