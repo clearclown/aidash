@@ -20,16 +20,14 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("kind", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("state", FieldType::Jsonb).with_not_null(true),
 			],
-			constraints: vec![Constraint::ForeignKey {
-				name: "dependency_outages_tenant_fkey".into(),
-				columns: vec!["tenant".into()],
-				referenced_table: "tenants".into(),
-				referenced_columns: vec!["name".into()],
-				on_delete: ForeignKeyAction::NoAction,
-				on_update: ForeignKeyAction::NoAction,
-				deferrable: None,
-			}],
+			constraints: vec![],
 			without_rowid: None, interleave_in_parent: None, partition: None,
+		})
+		// The Tenant root key is raw SQL so the typed state stays identical to
+		// the model, which declares no cross-app relation for its `tenant` column.
+		.add_operation(Operation::RunSQL {
+			sql: "ALTER TABLE public.dependency_outages ADD CONSTRAINT dependency_outages_tenant_fkey FOREIGN KEY (tenant) REFERENCES public.tenants(name) ON DELETE NO ACTION ON UPDATE NO ACTION".into(),
+			reverse_sql: Some("ALTER TABLE public.dependency_outages DROP CONSTRAINT dependency_outages_tenant_fkey".into()),
 		})
 		// Reinhardt has no operation for PostgreSQL row-level security policies.
 		.add_operation(Operation::RunSQL {
