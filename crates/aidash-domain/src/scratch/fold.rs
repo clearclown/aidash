@@ -66,9 +66,59 @@ pub fn file_directory_conflict<T>(files: &BTreeMap<String, T>, path: &str) -> bo
 			.is_some_and(|(k, _)| k.starts_with(&prefix))
 }
 
+/// Rules keyed by the directory containing each .gitignore.
+#[derive(Default)]
+pub struct FoldIgnores(BTreeMap<String, ignore::gitignore::Gitignore>);
+
+impl FoldIgnores {
+	pub fn add(&mut self, dir: &str, bytes: &[u8]) -> Result<(), ignore::Error> {
+		let mut builder = ignore::gitignore::GitignoreBuilder::new("");
+		for line in String::from_utf8_lossy(bytes).lines() {
+			builder.add_line(None, line)?;
+		}
+		self.0.insert(dir.to_owned(), builder.build()?);
+		Ok(())
+	}
+
+	pub fn ignored(&self, path: &str) -> bool {
+		let parts: Vec<_> = path.split('/').collect();
+		for end in 1..=parts.len() {
+			let mut ignored = false;
+			for start in 0..end {
+				if let Some(matcher) = self.0.get(&parts[..start].join("/")) {
+					let matched = matcher.matched(parts[start..end].join("/"), end < parts.len());
+					if !matched.is_none() {
+						ignored = matched.is_ignore();
+					}
+				}
+			}
+			if ignored {
+				return true;
+			}
+		}
+		false
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_nested_ignore_can_override_a_file_but_not_an_excluded_parent() {
+		let mut rules = FoldIgnores::default();
+		rules
+			.add("threads/t", b"*.log\nignored/\n/root-only")
+			.unwrap();
+		rules.add("threads/t/sub", b"!keep.log").unwrap();
+		rules.add("threads/t/ignored", b"!keep.log").unwrap();
+		assert!(rules.ignored("threads/t/a.log"));
+		assert!(rules.ignored("threads/t/root-only"));
+		assert!(rules.ignored("threads/t/ignored/keep.log"));
+		assert!(!rules.ignored("threads/t/sub/keep.log"));
+		assert!(!rules.ignored("threads/t/sub/root-only"));
+		assert!(!rules.ignored("shared/a.log"));
+	}
 
 	#[test]
 	fn fold_uses_exact_directory_and_plugin_owners() {

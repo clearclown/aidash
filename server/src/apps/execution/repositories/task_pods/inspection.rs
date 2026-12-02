@@ -109,7 +109,27 @@ pub(crate) async fn clear(
 	}
 	let tenant = access.identity.tenant.clone();
 	lock_space(&mut **access.tx, &tenant, space).await?;
-	purge(store, &mut **access.tx, &tenant, space, task, true).await
+	use reinhardt::query::{
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let parent = crate::database::native::query_scalar::<Option<Uuid>>(
+		&Query::select()
+			.column("parent_id")
+			.from("tasks")
+			.and_where(Expr::col("id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?
+	.flatten();
+	let preserve = if let Some(parent) = parent {
+		task_info(&mut **access.tx, parent, false)
+			.await?
+			.is_some_and(|(_, status)| !status.is_terminal())
+	} else {
+		false
+	};
+	purge(store, &mut **access.tx, &tenant, space, task, preserve).await
 }
 
 pub(super) async fn purge(

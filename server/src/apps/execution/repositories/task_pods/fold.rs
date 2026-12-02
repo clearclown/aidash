@@ -4,12 +4,12 @@ use super::{
 	*,
 };
 use crate::database::native::Transaction;
+use aidash_domain::scratch::fold::FoldIgnores;
 use aidash_domain::{
 	Task,
 	capabilities::Digest,
 	merge::{self, ContentLoader, Resolution},
 };
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use sha2::{Digest as _, Sha256};
 use std::{collections::BTreeMap, io::Cursor};
 use tokio::io::AsyncReadExt as _;
@@ -82,25 +82,6 @@ fn hidden(entries: &BTreeMap<String, Entry>, path: &str) -> bool {
 	})
 }
 
-fn ignored(rules: &BTreeMap<String, Gitignore>, path: &str) -> bool {
-	let parts: Vec<_> = path.split('/').collect();
-	for end in 1..=parts.len() {
-		let mut ignored = false;
-		for start in 0..end {
-			if let Some(matcher) = rules.get(&parts[..start].join("/")) {
-				let matched = matcher.matched(parts[start..end].join("/"), end < parts.len());
-				if !matched.is_none() {
-					ignored = matched.is_ignore();
-				}
-			}
-		}
-		if ignored {
-			return true;
-		}
-	}
-	false
-}
-
 async fn ignore_rules(
 	store: &Store,
 	tenant: &str,
@@ -108,8 +89,8 @@ async fn ignore_rules(
 	ancestor: &Files,
 	entries: &BTreeMap<String, Entry>,
 	thread: &str,
-) -> Result<BTreeMap<String, Gitignore>> {
-	let mut rules = BTreeMap::new();
+) -> Result<FoldIgnores> {
+	let mut rules = FoldIgnores::default();
 	let names: std::collections::BTreeSet<_> = ancestor
 		.keys()
 		.chain(entries.keys())
@@ -129,17 +110,10 @@ async fn ignore_rules(
 			None if !hidden(entries, path) => blob(store, tenant, ancestor[path], 1 << 20).await?,
 			_ => continue,
 		};
-		let mut builder = GitignoreBuilder::new("");
-		for line in String::from_utf8_lossy(&bytes).lines() {
-			builder
-				.add_line(None, line)
-				.map_err(|e| Error::Invalid(e.to_string()))?;
-		}
 		let (dir, _) = path.rsplit_once('/').unwrap();
-		rules.insert(
-			dir.to_owned(),
-			builder.build().map_err(|e| Error::Invalid(e.to_string()))?,
-		);
+		rules
+			.add(dir, &bytes)
+			.map_err(|e| Error::Invalid(e.to_string()))?;
 	}
 	Ok(rules)
 }
@@ -148,7 +122,7 @@ fn changes(
 	scope: &FoldScope,
 	ancestor: &Files,
 	entries: &BTreeMap<String, Entry>,
-	rules: &BTreeMap<String, Gitignore>,
+	rules: &FoldIgnores,
 ) -> BTreeMap<String, Entry> {
 	let mut changes = BTreeMap::new();
 	for path in ancestor.keys().filter(|p| {
@@ -173,7 +147,7 @@ fn changes(
 			}
 		}
 	}
-	changes.retain(|p, _| !ignored(rules, p));
+	changes.retain(|p, _| !rules.ignored(p));
 	changes
 }
 
@@ -186,12 +160,13 @@ async fn apply(
 	report: &mut String,
 ) -> Result<()> {
 	let binding = &snapshot.binding;
-	let entries: BTreeMap<_, _> = snapshot
-		.entries()
+	let members: BTreeMap<_, _> = snapshot
+		.members()
 		.await?
 		.into_iter()
-		.filter_map(|(p, e)| p.strip_prefix("work/").map(|p| (p.to_owned(), e)))
+		.filter_map(|(path, member)| path.strip_prefix("work/").map(|p| (p.to_owned(), member)))
 		.collect();
+	let entries: BTreeMap<_, _> = members.iter().map(|(p, m)| (p.clone(), m.entry)).collect();
 	let ancestor = load_base(
 		store,
 		tenant,
@@ -329,7 +304,13 @@ async fn apply(
 			)?
 		};
 		if !matches!(result, Resolution::Conflict(_)) {
-			accepted.insert(p.clone(), ours.map(|d| d.to_string()));
+			accepted.insert(
+				p.clone(),
+				serde_json::json!({
+					"digest":ours.map(|d|d.to_string()),
+					"ctime_ns":members.get(&p).and_then(|m|m.metadata["ctime_ns"].as_i64()),
+				}),
+			);
 		}
 		match result {
 			Resolution::TakeOurs => {
@@ -709,14 +690,9 @@ mod tests {
 			("shared/target/item".into(), file),
 			("etc/service".into(), file),
 		]);
-		let mut root = GitignoreBuilder::new("");
-		root.add_line(None, "*.log").unwrap();
-		let mut sub = GitignoreBuilder::new("");
-		sub.add_line(None, "!accepted.log").unwrap();
-		let rules = BTreeMap::from([
-			(dir.clone(), root.build().unwrap()),
-			(format!("{dir}/sub"), sub.build().unwrap()),
-		]);
+		let mut rules = FoldIgnores::default();
+		rules.add(&dir, b"*.log").unwrap();
+		rules.add(&format!("{dir}/sub"), b"!accepted.log").unwrap();
 		let selected = changes(&scope, &ancestor, &entries, &rules);
 		assert!(matches!(
 			selected.get(&format!("{dir}/removed/file")),

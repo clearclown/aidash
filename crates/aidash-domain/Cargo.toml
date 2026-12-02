@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+ignore = "0.4"
 base64 = "0.22"
 chrono.workspace = true
 # Duty time triggers read cron expressions in IANA time zones (#557, #1011).

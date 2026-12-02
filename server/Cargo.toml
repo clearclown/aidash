@@ -27,7 +27,6 @@ name = "local-dev-db"
 path = "src/bin/local-dev-db.rs"
 
 [dependencies]
-ignore = "0.4"
 aes-gcm = "=0.10.3"
 hkdf = "=0.12.4"
 zeroize = "1.9"

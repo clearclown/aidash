@@ -282,6 +282,7 @@ async fn children(
 			continue;
 		}
 		child.result_version_id = None;
+		child.pruned_generation = None;
 		TaskLayer::objects()
 			.save_with_executor(&mut **tx, &child)
 			.await

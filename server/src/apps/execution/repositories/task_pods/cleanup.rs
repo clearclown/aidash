@@ -41,7 +41,6 @@ pub(crate) async fn deliver(store: &Store) -> Result<()> {
 				"FAILED",
 			]))
 			.and_where(Expr::col(("execution_task_pods", "state")).is_in(["stopped", "lost"]))
-			.and_where(Expr::col("result_version_id").is_null())
 			.and_where(
 				Expr::col("pruned_generation")
 					.is_null()
@@ -114,7 +113,6 @@ async fn prune(store: &Store, tx: &mut Transaction, id: Uuid) -> Result<()> {
 		return Ok(());
 	};
 	if !matches!(pod.state.as_str(), "stopped" | "lost")
-		|| layer.result_version_id.is_some()
 		|| layer.pruned_generation == Some(layer.task_generation)
 	{
 		return Ok(());
@@ -132,11 +130,17 @@ async fn prune(store: &Store, tx: &mut Transaction, id: Uuid) -> Result<()> {
 		return Ok(());
 	}
 	let binding = pinned_placement(&mut **tx, &pod).await?;
-	let receipt = layer
-		.cleanup_receipt
-		.take()
-		.map(|r| r.0)
-		.unwrap_or_else(|| serde_json::json!({}));
+	// The parent's next Stint can still refuse a child's paths. Remove only
+	// regenerable trees until it has classified each path.
+	let receipt = if layer.result_version_id.is_some() {
+		serde_json::json!({})
+	} else {
+		layer
+			.cleanup_receipt
+			.take()
+			.map(|r| r.0)
+			.unwrap_or_else(|| serde_json::json!({}))
+	};
 	crate::bootstrap::operation_runner(store)?
 		.prune_layer(&binding, &receipt)
 		.await

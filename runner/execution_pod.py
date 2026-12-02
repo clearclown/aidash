@@ -1084,6 +1084,11 @@ print(json.dumps(r))'''
                 self.stop(settings['scratch_space_id'], reason='pod_lost')
                 raise ExecutionPodError('stale_generation', 'Pod ended; waiting for a new server generation')
         if existing_pod is None:
+            if existing_claim is not None and 'placement' in settings:
+                pruners = self.backend.kube_json(['get', 'pods', '-l',
+                    'aidash.run/layer-pruner=' + settings['placement']['layer_id'], '-o', 'json'])
+                if any(p.get('status', {}).get('phase') not in ('Succeeded', 'Failed') for p in pruners['items']):
+                    raise ExecutionPodError('pod_unavailable', 'Task Layer cleanup is finishing')
             self._terminate_recorded_pod(settings['scratch_space_id'])
             pod['metadata']['annotations']['aidash.run/epoch'] = str(settings['placement']['pod_generation'])
             self.backend.kube(['create', '-f', '-'], json.dumps(pod).encode())

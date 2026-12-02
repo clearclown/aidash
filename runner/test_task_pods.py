@@ -581,14 +581,17 @@ class TaskLayerFoldTests(TestCase):
         from layer_checkpoint import prune_layer
         files = {
             'work/shared/accepted': b'published', 'work/shared/edited': b'later',
-            'work/shared/conflict': b'mine', 'work/threads/t/ignored': b'private',
+            'work/shared/touched': b'published', 'work/shared/conflict': b'mine', 'work/threads/t/ignored': b'private',
             'work/threads/t/build/object': b'regenerable', 'etc/tool': b'installed',
         }
         for name, data in files.items():
             path = self.root / 'upper' / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-        receipt = {'shared/accepted': sha(b'published'), 'shared/edited': sha(b'earlier')}
+        receipt = {'shared/accepted': {'digest': sha(b'published'),
+                                       'ctime_ns': (self.root / 'upper/work/shared/accepted').stat().st_ctime_ns},
+                   'shared/touched': {'digest': sha(b'published'), 'ctime_ns': 1},
+                   'shared/edited': sha(b'earlier')}
         for _ in range(2):
             prune_layer(self.root, io.BytesIO(json.dumps(receipt).encode()))
         for name, data in files.items():

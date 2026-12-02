@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -29,6 +30,7 @@ def archive(root, output):
         item.mode = stat.S_IMODE(info.st_mode)
         item.uid, item.gid = info.st_uid, info.st_gid
         item.mtime = info.st_mtime
+        item.pax_headers['AIDASH.ctime_ns'] = str(info.st_ctime_ns)
         return item
 
     def attributes(item, fd):
@@ -203,6 +205,8 @@ def archive_command(controller, name, stint, action="read-layer"):
             ],
         },
     }
+    if writable:
+        spec['metadata']['labels']['aidash.run/layer-pruner'] = binding['layer_id']
     old = controller._get('pod', reader)
     if old:
         if old['metadata'].get('labels', {}).get('aidash.run/checkpoint') != stint:
@@ -285,6 +289,7 @@ def manifest_page(data, offset):
                     entry['kind'] = 'unsupported'
                 entry['metadata'] = {
                     'mode': member.mode, 'uid': member.uid, 'gid': member.gid,
+                    'ctime_ns': int(member.pax_headers.get('AIDASH.ctime_ns', '0')) or None,
                     'mtime': member.mtime, 'symlink': member.linkname if member.issym() else None,
                     'hardlink': member.linkname.removeprefix('./') if member.islnk() else None,
                     'fifo': member.isfifo(),
@@ -305,6 +310,8 @@ def prune_layer(volume, receipt):
     paths = json.load(receipt)
     if not isinstance(paths, dict):
         raise ValueError('invalid Fold cleanup receipt')
+    checked_links = {}
+
     def visit(parent, prefix):
         for name in os.listdir(parent):
             path = prefix + name
@@ -319,11 +326,22 @@ def prune_layer(volume, receipt):
                 finally:
                     os.close(child)
             elif path in paths:
-                if stat.S_ISCHR(info.st_mode) and info.st_rdev == 0 and paths[path] is None:
+                expected = paths[path]
+                if isinstance(expected, dict):
+                    content = expected['digest']
+                    recorded = expected.get('ctime_ns')
+                    identity = info.st_dev, info.st_ino
+                    if recorded is not None and checked_links.get(identity, info.st_ctime_ns) != recorded:
+                        continue
+                    if info.st_nlink > 1:
+                        checked_links.setdefault(identity, info.st_ctime_ns)
+                else:
+                    content = expected
+                if stat.S_ISCHR(info.st_mode) and info.st_rdev == 0 and content is None:
                     os.unlink(name, dir_fd=parent)
-                elif stat.S_ISREG(info.st_mode) and paths[path] is not None:
+                elif stat.S_ISREG(info.st_mode) and content is not None:
                     with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent), 'rb') as src:
-                        if hashlib.file_digest(src, 'sha256').hexdigest() == paths[path]:
+                        if hashlib.file_digest(src, 'sha256').hexdigest() == content:
                             os.unlink(name, dir_fd=parent)
         os.fsync(parent)
     # A stopped Task can rebuild this read-only lower from its pinned manifest.
@@ -452,7 +470,12 @@ if __name__ == '__main__':
             archive('/task-layer/upper', sys.stdout.buffer)
         else:
             if sys.argv[1] == 'prune-layer':
-                prune_layer(Path('/task-layer'), sys.stdin.buffer)
+                lease = os.open('/task-layer', os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    prune_layer(Path('/task-layer'), sys.stdin.buffer)
+                finally:
+                    os.close(lease)
             stats = os.statvfs('/task-layer')
             print(json.dumps({'bytes': (stats.f_blocks - stats.f_bfree) * stats.f_frsize}))
     else:

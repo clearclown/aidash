@@ -3,6 +3,7 @@
 import base64
 import ctypes
 import filecmp
+import fcntl
 import json
 import os
 import re
@@ -197,6 +198,14 @@ def apply_metadata(path, item):
 
 
 def mount_task_layer(volume, cache, image_root, digest, image, patch=None, inherited=None):
+    # The bootstrap process is PID 1 for the life of the mounted overlay. An
+    # offline pruner holds the same PVC directory exclusively while changing it.
+    lifetime_lock = os.open(volume, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lifetime_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BaseException:
+        os.close(lifetime_lock)
+        raise
     if not re.fullmatch(r'[a-f0-9]{64}', digest):
         raise ValueError('invalid Space Base digest')
     mounts = {
