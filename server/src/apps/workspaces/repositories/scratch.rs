@@ -689,6 +689,7 @@ pub(crate) async fn wipe_pending_space(store: &Store) -> Result<()> {
 pub(crate) async fn request_thread_wipe(access: &mut Access, thread: Uuid) -> Result<()> {
 	access.require_thread(thread, "thread.read").await?;
 	access.require_thread(thread, "message.create").await?;
+	super::conducted::require_open(&mut access.tx, thread).await?;
 	let (sql, values) = Query::update()
 		.table(Alias::new("threads"))
 		.value(Alias::new("scratch_wipe_requested"), true)

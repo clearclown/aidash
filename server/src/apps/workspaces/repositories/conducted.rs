@@ -164,6 +164,18 @@ pub(crate) async fn closed(
 	Ok(row.try_get::<Time>("closed_at")?.is_some())
 }
 
+/// Some metadata writes share the message.create permission. Only the message
+/// itself may be recorded after the Root Task closes.
+pub(crate) async fn require_open(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+) -> Result<()> {
+	if closed(tx, thread).await? {
+		return Err(Error::Conflict("thread is closed".into()));
+	}
+	Ok(())
+}
+
 pub(crate) async fn request_reopen(
 	store: &crate::store::Store,
 	tx: &mut crate::database::native::Transaction,
