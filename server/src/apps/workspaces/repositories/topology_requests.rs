@@ -128,11 +128,74 @@ async fn post_locked(
 				lease.tx(),
 				Some(thread),
 				"topology.requested",
-				json!({"message_id":message.message.id,"summary":edit.summary,"reason":edit.reason}),
+				json!({"message_id":message.message.id,"summary":edit.summary,"reason":edit.reason,"expected_revision":revision,"document":edit.document,"changes":edit.changes}),
 			)
 			.await?;
 	}
 	Ok(PostedRequest {
 		message_id: message.message.id,
 	})
+}
+
+/// Restrict a person's confirmation to the exact proposal, Card and base revision.
+/// A Participant request or another writer's edit still takes the ordinary approval path.
+pub(crate) async fn confirmed(
+	access: &mut crate::authorization::access::Access,
+	run: &aidash_domain::RunMetadata,
+	input: &Value,
+) -> Result<bool> {
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let Some(request) = input["request"]
+		.as_str()
+		.and_then(|s| s.parse::<Uuid>().ok())
+	else {
+		return Ok(false);
+	};
+	let Some(text) = input["document"].as_str() else {
+		return Ok(false);
+	};
+	let Ok(document) = aidash_domain::topology::decode(text) else {
+		return Ok(false);
+	};
+	let Some(message) = crate::authorization::execution::conductor::teams::request_message(
+		access,
+		run.thread_id,
+		request,
+	)
+	.await?
+	else {
+		return Ok(false);
+	};
+	if message.thread_id != run.thread_id
+		|| message.run_id.is_some()
+		|| message.sender != access.identity.subject
+	{
+		return Ok(false);
+	}
+	let data: Option<Value> = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("data"))
+			.from(Alias::new("events"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+			.and_where(Expr::col("kind").eq("topology.requested"))
+			.and_where(Expr::cust("data ->> 'message_id'").eq(request.to_string()))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?;
+	let Some(data) = data else {
+		return Ok(false);
+	};
+	if data["expected_revision"].as_i64() != Some(input["revision"].as_i64().unwrap_or(0)) {
+		return Ok(false);
+	}
+	let Ok(proposed) =
+		serde_json::from_value::<aidash_domain::topology::Topology>(data["document"].clone())
+	else {
+		return Ok(false);
+	};
+	Ok(serde_json::to_value(proposed)? == serde_json::to_value(document)?)
 }

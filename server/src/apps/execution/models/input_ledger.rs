@@ -47,7 +47,12 @@ impl RunInput {
 						.idempotency_key
 						.starts_with(aidash_domain::run_input::NODE_QUESTION_PREFIX)
 					|| record.idempotency_key.starts_with(BACKGROUND_EXIT_PREFIX)
-					|| record.idempotency_key.starts_with("team-notice:") || record.idempotency_key.starts_with("team-context:");
+					|| record
+						.idempotency_key
+						.starts_with(aidash_domain::run_input::TEAM_NOTICE_PREFIX)
+					|| record
+						.idempotency_key
+						.starts_with(aidash_domain::run_input::TEAM_CONTEXT_PREFIX);
 				InputContract {
 					seq: record.seq,
 					sender: record.sender,

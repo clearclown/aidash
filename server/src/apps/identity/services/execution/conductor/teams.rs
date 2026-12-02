@@ -173,7 +173,7 @@ pub(super) async fn conduct(
 	key: &str,
 ) -> Result<Value> {
 	let previous = saved(access, run.thread_id).await?;
-	let signature = crate::registry::digest(&json!([run.id, op, input]));
+
 	if op == "work_handoff" {
 		let mut state = previous.ok_or(Error::Forbidden)?;
 		if state.runtime.conductor != Some(run.id) || needs_restart(access, &state.runtime).await? {
@@ -187,18 +187,9 @@ pub(super) async fn conduct(
 			.map_err(refusal)?;
 		let dispatch = deliver(access, f, &mut state, run, task, key, notices).await?;
 		let result = json!({"team_wait":true,"dispatch":dispatch,"team_tasks":state.runtime.members.values().map(|m|m.task).collect::<Vec<_>>(),"wait_seconds":3600});
-		SubnodeOperationReceipt::save(
-			&mut **access.tx,
-			&access.identity.tenant,
-			run.id,
-			key,
-			&signature,
-			result.clone(),
-		)
-		.await?;
 		persist(access, run.thread_id, &state).await?;
 		record_work(access, f, &state, run, "Work handed to the Entry Points").await?;
-		return Ok(result);
+		return super::record_receipt(access, run, op, input, key, result).await;
 	}
 	if op != "topology_apply" {
 		return Err(Error::Forbidden);
@@ -422,7 +413,7 @@ pub(super) async fn conduct(
 		.scalar_optional(&mut **management.access.tx)
 		.await?;
 		if let Some(run) = receiver {
-			park(management.access, run).await?;
+			park(management.access, f, run).await?;
 		} else if management.draft.is_none() {
 			return Err(Error::Forbidden);
 		}
@@ -462,15 +453,6 @@ pub(super) async fn conduct(
 	runtime.links = links;
 	runtime.conductor = Some(run.id);
 	let result = json!({"revision":revision+1,"violations":[]});
-	SubnodeOperationReceipt::save(
-		&mut **management.access.tx,
-		&management.access.identity.tenant,
-		run.id,
-		key,
-		&signature,
-		result.clone(),
-	)
-	.await?;
 	let mut state = Saved {
 		draft_member: None,
 		document: doc,
@@ -490,7 +472,11 @@ pub(super) async fn conduct(
 			notice,
 			&sender,
 			Some(run.id),
-			format!("team-context:{}:{key}:{i}", run.id),
+			format!(
+				"{}{}:{key}:{i}",
+				aidash_domain::run_input::TEAM_CONTEXT_PREFIX,
+				run.id
+			),
 		)
 		.await?;
 	}
@@ -503,7 +489,7 @@ pub(super) async fn conduct(
 			json!({"run_id":run.id, "links":state.runtime.links, "revision":state.revision,"reasons":reasons,"document":state.document,"runs":state.runtime.members.iter().map(|(id,m)|(id,m.run)).collect::<BTreeMap<_,_>>(),"request":input.get("request")}),
 		)
 		.await?;
-	Ok(result)
+	super::record_receipt(management.access, run, op, input, key, result).await
 }
 
 fn refusal(reason: &str) -> Error {
@@ -516,7 +502,7 @@ fn content<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
 		.ok_or_else(|| Error::Invalid(format!("A nonempty {key} is required.")))
 }
 
-async fn park(access: &mut Access, id: Uuid) -> Result<()> {
+async fn park(access: &mut Access, f: &Federation, id: Uuid) -> Result<()> {
 	use aidash_domain::run_state::{ReadyState, ResumeState, RunState, WaitingState};
 	let waiting = RunState::Waiting(Box::new(WaitingState::TaskWait {
 		wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
@@ -541,6 +527,15 @@ async fn park(access: &mut Access, id: Uuid) -> Result<()> {
 	)
 	.execute(&mut **access.tx)
 	.await?;
+	f.store
+		.run_event(
+			&mut access.tx,
+			id,
+			Some(run.thread_id),
+			"execution.waiting_for_team",
+			json!({"run_id":id, "task_id":run.task_id,"phase":"WAITING"}),
+		)
+		.await?;
 	Ok(())
 }
 
@@ -590,7 +585,11 @@ async fn deliver(
 				.metadata()
 				.executor_subject(f.config.deployment.as_str()),
 			Some(sender.id),
-			format!("team-notice:{}:{key}:{i}", sender.id),
+			format!(
+				"{}{}:{key}:{i}",
+				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+				sender.id
+			),
 		)
 		.await?;
 	}
@@ -738,6 +737,15 @@ pub(super) async fn participate(
 	{
 		let mut output = nodes::reply(access, run, question, text).await?;
 		output["team_wait"] = json!(true);
+		SubnodeOperationReceipt::save(
+			&mut **access.tx,
+			&access.identity.tenant,
+			run.id,
+			&key,
+			&signature,
+			output.clone(),
+		)
+		.await?;
 		return Ok(output);
 	}
 	let written = input["thread"].as_str().unwrap_or("");
@@ -1179,7 +1187,7 @@ pub(crate) async fn generated(
 			Err(Error::Forbidden)
 		};
 	}
-	park(access, id).await?;
+	park(access, f, id).await?;
 	member.run = Some(id);
 	for (message, key) in std::mem::take(&mut member.pending) {
 		let message: aidash_domain::Message = crate::database::query_as(

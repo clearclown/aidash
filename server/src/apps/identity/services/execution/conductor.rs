@@ -544,6 +544,21 @@ async fn invoke(
 			"Agree the Goal with the requester first.".into(),
 		));
 	}
+	if matches!(op, "topology_apply" | "work_handoff") {
+		let signature = crate::registry::digest(&json!([run.id, op, input]));
+		if let Some(result) =
+			crate::apps::execution::models::subnodes::SubnodeOperationReceipt::replay(
+				&mut **access.tx,
+				&access.identity.tenant,
+				run.id,
+				key,
+				&signature,
+			)
+			.await?
+		{
+			return Ok(result);
+		}
+	}
 	if op == "work_handoff"
 		&& let Some(question) = input.get("question")
 	{
@@ -567,22 +582,7 @@ async fn invoke(
 			);
 			output["team_wait"] = json!(true);
 		}
-		return Ok(output);
-	}
-	if matches!(op, "topology_apply" | "work_handoff") {
-		let signature = crate::registry::digest(&json!([run.id, op, input]));
-		if let Some(result) =
-			crate::apps::execution::models::subnodes::SubnodeOperationReceipt::replay(
-				&mut **access.tx,
-				&access.identity.tenant,
-				run.id,
-				key,
-				&signature,
-			)
-			.await?
-		{
-			return Ok(result);
-		}
+		return record_receipt(access, run, op, &input, key, output).await;
 	}
 	let saved = saved(access, run.thread_id).await?;
 	let doc = if op == "work_handoff" {
@@ -596,13 +596,24 @@ async fn invoke(
 			Err(errors) => return Ok(json!({"violations":errors})),
 		}
 	};
+	// Stage-one receipts issued before team operation receipts existed kept the last key on the Card.
+	if op == "topology_apply"
+		&& let Some(old) = &saved
+		&& old.key == key
+	{
+		if serde_json::to_value(&doc)? != serde_json::to_value(&old.document)? {
+			return Err(Error::Conflict(
+				"The Topology call key was reused with another document.".into(),
+			));
+		}
+		return Ok(json!({"revision":old.revision,"violations":[]}));
+	}
 	let (violations, team) = check(access, f, &doc, run, saved.as_ref()).await?;
 	if op == "topology_check" || !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
 	}
 	if op == "topology_apply"
 		&& let Some(old) = &saved
-		&& old.key != key
 	{
 		if input["revision"].as_i64() != Some(old.revision) {
 			return Err(Error::Conflict("The Topology revision changed.".into()));
@@ -642,9 +653,8 @@ async fn invoke(
 				.ok_or_else(|| Error::Invalid("A work instruction is required".into()))?;
 			let (child, selection) =
 				nodes::handoff(access, f, run, &task, &target, key, instruction, role).await?;
-			return Ok(
-				json!({"task_id":child.id,"wait_seconds":3600,"dispatch":[{"task_id":child.id,"node":target,"model":selection}]}),
-			);
+			let result = json!({"task_id":child.id,"wait_seconds":3600,"dispatch":[{"task_id":child.id,"node":target,"model":selection}]});
+			return record_receipt(access, run, op, &input, key, result).await;
 		}
 		if op != "topology_apply" {
 			return Err(Error::Forbidden);
@@ -670,7 +680,8 @@ async fn invoke(
 			aidash_application::subnodes::dissolve(&mut manager, &run.metadata(), old).await?;
 		}
 		nodes::require_idle_on_change(access, &task, saved.as_ref(), &doc).await?;
-		return nodes::apply(access, f, run.thread_id, saved.as_ref(), &input, doc, key).await;
+		let result = nodes::apply(access, f, run, saved.as_ref(), &input, doc, key).await?;
+		return record_receipt(access, run, op, &input, key, result).await;
 	}
 	nodes::require_idle_on_change(access, &task, saved.as_ref(), &doc).await?;
 	if doc
@@ -709,19 +720,14 @@ async fn invoke(
 			team.model,
 		)
 		.await?;
-		return Ok(json!({"task_id":child,"wait_seconds":3600}));
+		let result = json!({"task_id":child,"wait_seconds":3600});
+		return record_receipt(management.access, run, op, &input, key, result).await;
 	}
 	if op != "topology_apply" {
 		return Err(Error::Forbidden);
 	}
 	let mut retained = None;
 	let revision = match saved {
-		Some(ref state)
-			if state.key == key
-				&& serde_json::to_value(&state.document)? == serde_json::to_value(&doc)? =>
-		{
-			return Ok(json!({"revision":state.revision}));
-		}
 		Some(ref state)
 			if state.subnode.is_none() && input["revision"].as_i64() == Some(state.revision) =>
 		{
@@ -771,7 +777,7 @@ async fn invoke(
 			}
 			state.revision + 1
 		}
-		None if input.get("revision").is_none() => 1,
+		None if input.get("revision").is_none() || input["revision"].as_i64() == Some(0) => 1,
 		_ => {
 			return Err(Error::Conflict(
 				"The Topology revision changed; read it before applying.".into(),
@@ -823,8 +829,36 @@ async fn invoke(
 			&mut management.access.tx,
 			Some(run.thread_id),
 			"topology.updated",
-			json!({"run_id":run.id, "revision":revision,"reasons":reasons,"document":value.document,"request":input.get("request")}),
+			json!({"run_id":run.id, "subnode":value.subnode, "revision":revision,"reasons":reasons,"document":value.document,"request":input.get("request")}),
 		)
 		.await?;
-	Ok(json!({"revision":revision,"violations":[]}))
+	record_receipt(
+		management.access,
+		run,
+		op,
+		&input,
+		key,
+		json!({"revision":revision,"violations":[]}),
+	)
+	.await
+}
+
+async fn record_receipt(
+	access: &mut Access,
+	run: &Run,
+	operation: &str,
+	input: &Value,
+	key: &str,
+	result: Value,
+) -> Result<Value> {
+	crate::apps::execution::models::subnodes::SubnodeOperationReceipt::save(
+		&mut **access.tx,
+		&access.identity.tenant,
+		run.id,
+		key,
+		&crate::registry::digest(&json!([run.id, operation, input])),
+		result.clone(),
+	)
+	.await?;
+	Ok(result)
 }

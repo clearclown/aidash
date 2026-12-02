@@ -11,7 +11,7 @@ pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
 		let (description, properties, required) = match name {
 			"goal_propose" => ("Propose the completion conditions for this Root Task.",json!({"goal":{"type":"string","minLength":1,"maxLength":4000}}),"goal"),
 			"topology_check" => ("Check the Topology document against this Node and requester's authority.",json!({"document":{"type":"string"}}),"document"),
-			"topology_apply" => ("Replace the whole team using the checked document. Supply its current revision on replacement.",json!({"document":{"type":"string"},"revision":{"type":"integer","minimum":1},"request":{"type":"string","description":"Message id of the Topology Request behind this replacement."}}),"document"),
+			"topology_apply" => ("Replace the whole team using the checked document. Supply its current revision on replacement.",json!({"document":{"type":"string"},"revision":{"type":"integer","minimum":0},"request":{"type":"string","description":"Message id of the Topology Request behind this replacement."}}),"document"),
 			"work_handoff" => ("Hand work to the Entry Point. To answer a receiving Node, copy the question identifiers it supplied and put the answer in instruction.",json!({"instruction":{"type":"string","minLength":1},"question":node_question()}),"instruction"),
 			_ => unreachable!()
 		};

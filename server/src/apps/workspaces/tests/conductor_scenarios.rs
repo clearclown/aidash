@@ -37,6 +37,13 @@ fn document(tools: &[&str]) -> Value {
 		"shape":{"one":"worker","why":"standard"},"threads":[],"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"})
 }
 
+async fn tick(worker: &Harness) {
+	// A child activation may still be inside the scheduler's coalescing window.
+	if !worker.worker_once().await.unwrap() {
+		tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+	}
+}
+
 impl Scenario {
 	async fn open(
 		fixture: &common::ApplicationFixture,
@@ -167,10 +174,7 @@ impl Scenario {
 				run.phase(),
 				run.error
 			);
-			// Task-return activations coalesce for two seconds before becoming claimable.
-			if !worker.worker_once().await.unwrap() {
-				tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-			}
+			tick(&worker).await;
 		}
 		panic!("Conductor did not reach the expected state");
 	}
@@ -498,7 +502,7 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 		if active["participants"][0]["current_work"].is_null() {
 			break;
 		}
-		assert!(worker.worker_once().await.unwrap());
+		tick(&worker).await;
 	}
 	assert!(
 		answered,
@@ -1314,7 +1318,7 @@ async fn three_participants_return_a_single_handoff(
 			scenario.attempts().await,
 			"Early Conductor inference"
 		);
-		assert!(worker.worker_once().await.unwrap());
+		tick(&worker).await;
 	}
 	scenario.until(RunPhase::Completed).await;
 	assert!(scenario.responses.lock().unwrap().is_empty());
@@ -1433,6 +1437,42 @@ async fn graph_edit_is_a_request_and_history_starts_before_the_team(
 }
 
 #[rstest::rstest]
+#[case::exact_document(false)]
+#[case::different_grants(true)]
+#[tokio::test]
+async fn requester_confirms_only_the_exact_graph_edit(
+	#[case] alter: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(&fixture, false, vec![]).await;
+	let mut doc = document(&["thread_read"]);
+	let (status, posted) = common::post(&scenario.app, &scenario.token,
+        &format!("/api/threads/{}/topology/requests", scenario.thread),
+        json!({"expected_revision":0, "document":doc, "changes":[], "reason":"Read the report.", "summary":"Give the reviewer Thread read access."})).await;
+	assert_eq!(status, 200, "{posted}");
+	if alter {
+		doc["participants"][0]["tools"] = json!(["thread_read", "human_request"]);
+	}
+	scenario.responses.lock().unwrap().extend([
+		call("goal_propose", json!({"goal":"Check the report."})),
+		call(
+			"topology_apply",
+			json!({"document":doc.to_string(),"revision":0,"request":posted["message_id"]}),
+		),
+		call("work_handoff", json!({"instruction":"Check the report."})),
+	]);
+	let waiting = scenario
+		.advance_until(|r| {
+			common::awaited_tool_call(r).is_some() || r.recovery.handoff_task.is_some()
+		})
+		.await;
+	assert_eq!(common::awaited_tool_call(&waiting).is_some(), alter);
+	assert_eq!(scenario.card().await["topology"].is_null(), alter);
+}
+
+#[rstest::rstest]
 #[case::tree("tree")]
 #[case::ring("ring")]
 #[case::mesh("mesh")]
@@ -1496,7 +1536,7 @@ async fn composed_team_returns_to_the_conductor(
 			break;
 		}
 		assert_eq!(scenario.attempts().await, count);
-		assert!(worker.worker_once().await.unwrap());
+		tick(&worker).await;
 	}
 	scenario.until(RunPhase::Completed).await;
 	assert!(scenario.responses.lock().unwrap().is_empty());
@@ -1558,7 +1598,7 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 			break;
 		}
 		assert_eq!(scenario.attempts().await, before);
-		assert!(worker.worker_once().await.unwrap());
+		tick(&worker).await;
 	}
 	let request = request.expect("Participant sent the Conductor its reason");
 	let mut tx = scenario
@@ -1612,7 +1652,7 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 		}) {
 			break;
 		}
-		assert!(worker.worker_once().await.unwrap());
+		tick(&worker).await;
 	}
 	assert!(scenario.attempts().await > before);
 	assert_eq!(scenario.card().await["topology"]["revision"], 1);

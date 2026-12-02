@@ -1204,7 +1204,13 @@ pub async fn tool_call(
 	};
 	// A Read-only operation needs no approval and leaves no record; only the
 	// Tenant's policy can still forbid the call.
-	if request.read_only && !requester_only {
+	if (request.read_only && !requester_only)
+		|| (requester_only
+			&& eligible(scope, scope.principal(), scope.principal(), &target)
+			&& scope
+				.confirmed_team_edit(run, &request.call.arguments)
+				.await?)
+	{
 		return Ok(ToolCallApproval::Approved { approval_id: None });
 	}
 	// A tool grant outlives new user input: the tool's destination is fixed by
