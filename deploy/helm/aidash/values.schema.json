@@ -43,6 +43,10 @@
         "pods": {
           "type": "object",
           "properties": {
+            "storageProfile": {
+              "enum": ["auto", "local", "network"],
+              "default": "auto"
+            },
             "imageSource": {
               "enum": ["auto", "imageVolume", "nodeCache"],
               "default": "auto"

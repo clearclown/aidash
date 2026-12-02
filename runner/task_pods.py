@@ -1,13 +1,23 @@
 """Placement for the server-owned, version 3 Task Pod protocol."""
+
+from collections import defaultdict
 import json
 import re
+import time
 from pathlib import Path
 from uuid import UUID
 
 
 def placement(value, task):
     if not isinstance(value, dict) or set(value) != {
-        'pod_id', 'pod_generation', 'task_id', 'task_generation', 'scratch_space_id', 'layer_id', 'base_manifest', 'manifest_bytes'
+        'pod_id',
+        'pod_generation',
+        'task_id',
+        'task_generation',
+        'scratch_space_id',
+        'layer_id',
+        'base_manifest',
+        'manifest_bytes',
     }:
         raise ValueError('complete Task Pod placement required')
     if type(value['manifest_bytes']) is not int or value['manifest_bytes'] < 2:
@@ -23,29 +33,57 @@ def placement(value, task):
     return value
 
 
+class OCIImageVolume:
+    def volume(self, reference, root):
+        return {'image': {'reference': reference, 'pullPolicy': 'IfNotPresent'}}
+
+    def prepare(self, backend, guard, request):
+        # kubelet mounted the OCI image before starting the execution container.
+        return
+
+
+class NodeImageCache:
+    def volume(self, reference, root):
+        from node_cache import digest
+
+        image = digest(reference.rsplit('@sha256:', 1)[1])
+        return {'hostPath': {'path': str(root / 'images' / image), 'type': 'DirectoryOrCreate'}}
+
+    def prepare(self, backend, guard, request):
+        backend.kube(guard + ['image'], json.dumps(request).encode(), timeout=1800)
+
+
+IMAGE_SOURCES = {'imageVolume': OCIImageVolume(), 'nodeCache': NodeImageCache()}
+
+
 def configure_task_pod(claim, pod, settings, binding, config):
     """Keep the privileged supervisor in the verified helper image."""
-    claim['metadata']['labels'] = {'aidash.run/task-layer': binding['layer_id'],
-                                   'aidash.run/scratch-space': binding['scratch_space_id']}
+    claim['metadata']['labels'] = {
+        'aidash.run/task-layer': binding['layer_id'],
+        'aidash.run/scratch-space': binding['scratch_space_id'],
+    }
     claim['metadata']['name'] = 'task-layer-' + binding['layer_id']
     spec = pod['spec']
-    next(v for v in spec['volumes'] if v['name']=='scratch')['persistentVolumeClaim']['claimName'] = claim['metadata']['name']
-    image_digest = settings['image'].rsplit('@sha256:', 1)[1]
-    node_cache = Path(config.get('node_cache', '/var/lib/aidash-node-cache'))
-    use_cache = config['resolved_image_source'] == 'nodeCache'
-    image_volume = ({'hostPath': {'path': str(node_cache / 'images' / image_digest), 'type': 'DirectoryOrCreate'}}
-                    if use_cache else {'image': {'reference': settings['image'], 'pullPolicy': 'IfNotPresent'}})
+    next(v for v in spec['volumes'] if v['name'] == 'scratch')['persistentVolumeClaim'][
+        'claimName'
+    ] = claim['metadata']['name']
+    node_cache = (
+        Path(config['node_cache']) if 'node_cache' in config else Path('/var/lib/aidash-node-cache')
+    )
+    image_volume = IMAGE_SOURCES[config['resolved_image_source']].volume(
+        settings['image'], node_cache
+    )
     spec['volumes'] += [
         {'name': 'task-image', **image_volume},
         {'name': 'image-env', 'emptyDir': {'medium': 'Memory', 'sizeLimit': '256Ki'}},
-        {'name': 'space-base', 'hostPath': {
-            'path': str(node_cache / 'spaces' / binding['scratch_space_id']),
-            'type': 'DirectoryOrCreate'}},
+        {
+            'name': 'space-base',
+            'hostPath': {
+                'path': str(node_cache / 'spaces' / binding['scratch_space_id']),
+                'type': 'DirectoryOrCreate',
+            },
+        },
     ]
-    init = spec['initContainers'][1]
-    from execution_pod import base_command
-    init['command'] = base_command('image-environment')
-    init['volumeMounts'][0] = {'name': 'image-env', 'mountPath': '/run/aidash-image'}
     container = spec['containers'][0]
     container['securityContext']['readOnlyRootFilesystem'] = True
     container['volumeMounts'] += [
@@ -55,15 +93,18 @@ def configure_task_pod(claim, pod, settings, binding, config):
     ]
     container['env'] += [
         {'name': 'AIDASH_IMAGE_SOURCE', 'value': config['resolved_image_source']},
-
         {'name': 'AIDASH_IMAGE_ID', 'value': settings['image']},
-        {'name': 'AIDASH_POD_PLACEMENT', 'value': json.dumps(pod_identity(binding), sort_keys=True)},
+        {
+            'name': 'AIDASH_POD_PLACEMENT',
+            'value': json.dumps(pod_identity(binding), sort_keys=True),
+        },
     ]
     pod['metadata']['labels'].update(claim['metadata']['labels'])
 
 
 class TaskBackend:
     """Bind all exec transports, including streamed operations, to the accepted generations."""
+
     def __init__(self, runner, binding, root):
         self.runner, self.binding, self.root = runner, binding, root
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -72,6 +113,7 @@ class TaskBackend:
 
     def mark_stopped(self, reason):
         from runner_journal import save
+
         save(self.root / 'stopped.json', {'reason': reason})
 
     def __getattr__(self, name):
@@ -79,21 +121,31 @@ class TaskBackend:
 
     def prepare_helper_exec(self, arguments):
         from execution_pod import base_command
+
         arguments, bundle = self.runner.prepare_helper_exec(arguments)
         if arguments[:1] == ['exec'] and '--' in arguments and '-c' in arguments:
             if arguments[arguments.index('-c') + 1] == 'execution':
                 split = arguments.index('--') + 1
-                guard = base_command('fenced-exec', json.dumps(self.binding, sort_keys=True))
+                deadline = self.runner.task_pods.deadlines.get(
+                    (self.binding['pod_id'], self.binding['pod_generation']), 0
+                )
+                guard = base_command(
+                    'fenced-exec', json.dumps(self.binding, sort_keys=True), str(deadline)
+                )
                 arguments = arguments[:split] + guard + arguments[split:]
         return arguments, bundle
 
     def kube(self, arguments, data=None, timeout=45, check=True):
         arguments, bundle = self.prepare_helper_exec(arguments)
-        return self.runner.kube(arguments, bundle + (data or b'') if bundle else data, timeout=timeout, check=check)
+        return self.runner.kube(
+            arguments, bundle + (data or b'') if bundle else data, timeout=timeout, check=check
+        )
 
 
 def pod_identity(binding):
-    return {key: binding[key] for key in ('pod_id', 'pod_generation', 'layer_id', 'scratch_space_id')}
+    return {
+        key: binding[key] for key in ('pod_id', 'pod_generation', 'layer_id', 'scratch_space_id')
+    }
 
 
 def allocation_key(binding):
@@ -103,58 +155,109 @@ def allocation_key(binding):
 class TaskPods:
     def __init__(self, runner):
         import threading
+
         self.runner = runner
         self.root = runner.root / 'task-pods'
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.locks = [threading.RLock() for _ in range(128)]
+        self.locks = defaultdict(threading.RLock)
         self.controllers = {}
         self.pool_workers = set()
+        self.deadlines = {}
+
+    def confirm(self, key, deadline):
+        from execution_pod import ExecutionPodError
+
+        now = time.time()
+        if type(deadline) is not int or deadline <= now or deadline > now + 31:
+            raise ExecutionPodError('stale_generation', 'Task Pod lease has expired')
+        self.deadlines[key] = max(self.deadlines.get(key, 0), deadline)
 
     def controller(self, binding):
         from execution_pod import ExecutionPodController
+
         key = allocation_key(binding)
         if key not in self.controllers or self.controllers[key].backend.binding != binding:
             backend = TaskBackend(self.runner, binding, self.root / binding['pod_id'] / key)
-            config = dict(self.runner.execution_pods.config, claim_name='task-layer-' + binding['layer_id'])
-            self.controllers[key] = ExecutionPodController(backend, config, admitted=self.runner.execution_pods.admitted)
+            config = dict(
+                self.runner.execution_pods.config, claim_name='task-layer-' + binding['layer_id']
+            )
+            self.controllers[key] = ExecutionPodController(
+                backend, config, admitted=self.runner.execution_pods.admitted
+            )
         return self.controllers[key]
 
     def request(self, task, path, body, dispatch):
         from execution_pod import ExecutionPodError
         from runner_journal import save
+
         binding = placement(body['placement'], task)
         logical = binding['scratch_space_id']
         if body.get('scratch_space_id', logical) != logical:
             raise ValueError('Scratch Space differs from Task placement')
         pod = binding['pod_id']
-        with self.locks[UUID(pod).int % len(self.locks)]:
+        with self.locks[pod]:
             marker = self.root / pod / 'placement.json'
             previous = json.loads(marker.read_bytes()) if marker.exists() else None
+            tombstone = marker.parent / 'retired.json'
+            if tombstone.exists() and json.loads(tombstone.read_bytes()) >= binding['pod_generation']:
+                raise ExecutionPodError('stale_generation', 'Task Pod placement retired')
+            key = (pod, binding['pod_generation'])
             if path in ('/v2/base/has', '/v2/base/chunk'):
-                if previous and previous.get('task_id') and previous != binding and previous['pod_generation'] >= binding['pod_generation']:
+                if (
+                    previous
+                    and previous.get('task_id')
+                    and previous != binding
+                    and previous['pod_generation'] >= binding['pod_generation']
+                ):
                     raise ExecutionPodError('stale_generation', 'Task Pod placement has changed')
                 from base_transfer import receive
+
+                self.confirm(key, body['lease_expires_at'])
                 return receive(self.staging(binding), path, body)
-            claim = (previous and previous.get('task_id') is None and
-                     pod_identity(previous) == pod_identity(binding) and path == '/v2/pods/ensure')
+            claim = (
+                previous
+                and previous.get('task_id') is None
+                and pod_identity(previous) == pod_identity(binding)
+                and path == '/v2/pods/ensure'
+            )
             if previous != binding:
-                if not claim and (path != '/v2/pods/ensure' or (previous and (
-                    binding['pod_generation'] <= previous['pod_generation'] or
-                    binding['scratch_space_id'] != previous['scratch_space_id'] or
-                    binding['layer_id'] != previous['layer_id'] or
-                    binding['task_generation'] < (previous['task_generation'] or 0)))):
+                if not claim and (
+                    path not in ('/v2/pods/ensure', '/v2/pods/delete', '/v2/files/clear-thread')
+                    or (
+                        previous
+                        and (
+                            binding['pod_generation'] <= previous['pod_generation']
+                            or binding['scratch_space_id'] != previous['scratch_space_id']
+                            or binding['layer_id'] != previous['layer_id']
+                            or binding['task_generation'] < (previous['task_generation'] or 0)
+                        )
+                    )
+                ):
                     raise ExecutionPodError('stale_generation', 'Task Pod placement has changed')
+                self.confirm(key, body['lease_expires_at'])
                 if previous and not claim:
                     self.controller(previous).stop(allocation_key(previous), reason='pod_lost')
+                    self.forget(previous)
                 marker.parent.mkdir(exist_ok=True, mode=0o700)
                 save(marker, binding)
+            else:
+                self.confirm(key, body['lease_expires_at'])
             controller = self.controller(binding)
             if path == '/v2/pods/ensure' and (controller.backend.root / 'stopped.json').exists():
-                raise ExecutionPodError('stale_generation', 'Stopped Task Pod requires a new generation')
+                raise ExecutionPodError(
+                    'stale_generation', 'Stopped Task Pod requires a new generation'
+                )
             local = dict(body, scratch_space_id=allocation_key(binding))
-            if path not in ('/v2/pods/ensure','/v2/pods/reset'):
+            if path not in ('/v2/pods/ensure', '/v2/pods/reset'):
                 local.pop('placement')
-            result = dispatch(self.controller(binding), path, local)
+            if path == '/v2/files/clear-thread':
+                settings = local['settings']
+                if settings['scratch_space_id'] != logical:
+                    raise ValueError('thread cleanup Space mismatch')
+                local['settings'] = dict(
+                    settings, placement=binding, scratch_space_id=allocation_key(binding)
+                )
+            result = dispatch(controller, path, local)
             if isinstance(result, dict):
                 result = dict(result)
                 if result.get('scratch_space_id') == allocation_key(binding):
@@ -170,27 +273,48 @@ class TaskPods:
         from task_layer import EMPTY_MANIFEST
         import sys
         import threading
+
         pod = str(UUID(body['pod_id']))
         space = str(UUID(body['scratch_space_id']))
         generation = body['generation']
-        if type(generation) is not int or generation <= 0 or body['action'] not in ('warm', 'retire'):
+        if (
+            type(generation) is not int
+            or generation <= 0
+            or body['action'] not in ('warm', 'retire')
+        ):
             raise ValueError('invalid pool request')
-        binding = dict(pod_id=pod, layer_id=pod, scratch_space_id=space, pod_generation=generation,
-                       task_id=None, task_generation=None, base_manifest=EMPTY_MANIFEST, manifest_bytes=2)
-        settings = dict(body.get('settings') or {}, placement=binding, scratch_space_id=allocation_key(binding))
+        binding = dict(
+            pod_id=pod,
+            layer_id=pod,
+            scratch_space_id=space,
+            pod_generation=generation,
+            task_id=None,
+            task_generation=None,
+            base_manifest=EMPTY_MANIFEST,
+            manifest_bytes=2,
+        )
+        settings = dict(
+            body.get('settings') or {}, placement=binding, scratch_space_id=allocation_key(binding)
+        )
         marker = self.root / pod / 'placement.json'
-        lock = self.locks[UUID(pod).int % len(self.locks)]
+        lock = self.locks[pod]
         job = (pod, generation, body['action'])
         with lock:
             previous = json.loads(marker.read_bytes()) if marker.is_file() else None
-            if previous and (previous['task_id'] or previous['scratch_space_id'] != space or
-                             previous['pod_generation'] > generation):
+            if previous and (
+                previous['task_id']
+                or previous['scratch_space_id'] != space
+                or previous['pod_generation'] > generation
+            ):
                 raise ExecutionPodError('stale_generation', 'pool allocation changed')
             if body['action'] == 'retire':
                 if previous:
                     self.controller(previous).delete(allocation_key(previous))
-                    # Keep a generation tombstone against delayed pool commands.
-                    save(marker.parent / 'retired.json', generation)
+                    self.forget(previous)
+                marker.parent.mkdir(mode=0o700, exist_ok=True)
+                tombstone = marker.parent / 'retired.json'
+                last = json.loads(tombstone.read_bytes()) if tombstone.exists() else 0
+                save(tombstone, max(last, generation))
                 return {'retired': True}
             tombstone = marker.parent / 'retired.json'
             if tombstone.exists() and json.loads(tombstone.read_bytes()) >= generation:
@@ -213,29 +337,41 @@ class TaskPods:
                     save(marker, binding)
                     self.controller(binding).ensure(settings)
             except Exception as error:
-                print('Task Pod pool preparation failed: ' + str(error), file=sys.stderr, flush=True)
+                print(
+                    'Task Pod pool preparation failed: ' + str(error), file=sys.stderr, flush=True
+                )
             finally:
                 with lock:
                     self.pool_workers.discard(job)
+
         threading.Thread(target=prepare, daemon=True, name='task-pod-pool').start()
         return {'accepted': True}
 
+    def forget(self, binding):
+        self.controllers.pop(allocation_key(binding), None)
+        self.deadlines.pop((binding['pod_id'], binding['pod_generation']), None)
+
     def staging(self, binding):
-        return self.root / binding['pod_id'] / allocation_key(binding) / 'base-transfer'
+        return self.root / 'base-transfer' / binding['scratch_space_id'] / binding['base_manifest']
 
     def materialize(self, backend, guard, request):
         from base_transfer import materialize
+
         materialize(backend, guard, request, self.staging(backend.binding))
 
     def renewals(self):
         """Generate a renewal only for the observed, non-terminating Pod incarnation."""
         import time
         from control import scratch_resource_name
+
         live = self.runner.kube_json(['get', 'pods', '-l', 'aidash.run/task-layer', '-o', 'json'])
         rows = []
         for pod in live['items']:
             meta = pod['metadata']
-            if meta.get('deletionTimestamp') or pod.get('status', {}).get('phase') not in ('Running', 'Pending'):
+            if meta.get('deletionTimestamp') or pod.get('status', {}).get('phase') not in (
+                'Running',
+                'Pending',
+            ):
                 continue
             identity = json.loads(meta['annotations']['aidash.run/task-placement'])
             if meta['name'] != scratch_resource_name(allocation_key(identity)):
@@ -246,29 +382,48 @@ class TaskPods:
             binding = json.loads(marker.read_bytes())
             if pod_identity(binding) != pod_identity(identity):
                 continue
-            ready = any(c.get('type') == 'Ready' and c.get('status') == 'True'
-                        for c in pod.get('status', {}).get('conditions', []))
+            ready = any(
+                c.get('type') == 'Ready' and c.get('status') == 'True'
+                for c in pod.get('status', {}).get('conditions', [])
+            )
             if binding['task_id'] is None:
                 warm = marker.parent / allocation_key(binding) / 'pool-ready.json'
                 ready = warm.exists() and json.loads(warm.read_bytes()) == meta['uid']
-            rows.append({'pod_id': binding['pod_id'], 'generation': binding['pod_generation'], 'ready': ready})
+            rows.append(
+                {
+                    'pod_id': binding['pod_id'],
+                    'generation': binding['pod_generation'],
+                    'ready': ready,
+                }
+            )
         for marker in self.root.glob('*/placement.json'):
             binding = json.loads(marker.read_bytes())
             journal = marker.parent / allocation_key(binding)
             if (journal / 'stopped.json').is_file():
-                rows.append({'pod_id': binding['pod_id'], 'generation': binding['pod_generation'],
-                             'ready': False, 'stopped': True})
-        return {'observed_at': int(time.time()), 'pods': rows,
-                'warm_pool_size': self.runner.execution_pods.config.get('warm_pool_size', 2)}
+                rows.append(
+                    {
+                        'pod_id': binding['pod_id'],
+                        'generation': binding['pod_generation'],
+                        'ready': False,
+                        'stopped': True,
+                    }
+                )
+        return {
+            'observed_at': int(time.time()),
+            'pods': rows,
+            'warm_pool_size': self.runner.execution_pods.config.get('warm_pool_size', 2),
+        }
 
     def start_monitor(self):
         import sys
         import time
         from threading import Thread
+
         for marker in self.root.glob('*/placement.json'):
             binding = json.loads(marker.read_bytes())
             self.controller(binding).recover_commands()
         self.last_renewals = {'observed_at': 0, 'pods': []}
+
         def monitor():
             while True:
                 started = time.monotonic()
@@ -276,7 +431,8 @@ class TaskPods:
                     self.last_renewals = self.renewals()
                 except Exception as exc:
                     print('Task Pod lease renewal failed: ' + str(exc), file=sys.stderr, flush=True)
-                time.sleep(max(.1, 10 - (time.monotonic() - started)))
+                time.sleep(max(0.1, 10 - (time.monotonic() - started)))
+
         def idle():
             while True:
                 for controller in list(self.controllers.values()):
@@ -285,8 +441,11 @@ class TaskPods:
                     try:
                         controller.stop_idle()
                     except Exception as exc:
-                        print('Task Pod idle check failed: ' + str(exc), file=sys.stderr, flush=True)
+                        print(
+                            'Task Pod idle check failed: ' + str(exc), file=sys.stderr, flush=True
+                        )
                 time.sleep(30)
+
         Thread(target=monitor, name='task-pod-leases', daemon=True).start()
         Thread(target=idle, name='task-pod-idle', daemon=True).start()
 
@@ -296,35 +455,62 @@ def select_image_source(runner, config):
     requested = config.get('image_source', 'auto')
     if requested == 'nodeCache':
         return requested
-    if requested not in ('auto','imageVolume'):
+    if requested not in ('auto', 'imageVolume'):
         raise ValueError('unknown execution.pods.imageSource')
     from uuid import uuid4
+
     name = 'aidash-image-probe-' + uuid4().hex[:16]
     image = config['helper_image']
-    probe = {'apiVersion':'v1','kind':'Pod','metadata':{'name':name,'labels':{'aidash-sandbox':'true'}},
-             'spec':{'runtimeClassName':config['runtime_class'], 'restartPolicy':'Never','automountServiceAccountToken':False,
-                     'nodeSelector':config.get('node_selector',{}), 'tolerations':config.get('tolerations',[]),
-                     'volumes':[{'name':'image','image':{'reference':image,'pullPolicy':'IfNotPresent'}}],
-                     'containers':[{'name':'probe','image':image,'command':['python3','-I','-c',
-                         'from pathlib import Path; exit(0 if any(x.split()[4]=="/image" and "ro" in x.split()[5].split(",") for x in Path("/proc/self/mountinfo").read_text().splitlines()) else 1)'],
-                         'resources':{'limits':{'memory':'128Mi','cpu':'100m'}},
-                         'securityContext':{'readOnlyRootFilesystem':True,'allowPrivilegeEscalation':False,'capabilities':{'drop':['ALL']}},
-                         'volumeMounts':[{'name':'image','mountPath':'/image','readOnly':True}]}]}}
+    probe = {
+        'apiVersion': 'v1',
+        'kind': 'Pod',
+        'metadata': {'name': name, 'labels': {'aidash-sandbox': 'true'}},
+        'spec': {
+            'runtimeClassName': config['runtime_class'],
+            'restartPolicy': 'Never',
+            'automountServiceAccountToken': False,
+            'nodeSelector': config.get('node_selector', {}),
+            'tolerations': config.get('tolerations', []),
+            'volumes': [
+                {'name': 'image', 'image': {'reference': image, 'pullPolicy': 'IfNotPresent'}}
+            ],
+            'containers': [
+                {
+                    'name': 'probe',
+                    'image': image,
+                    'command': [
+                        'python3',
+                        '-I',
+                        '-c',
+                        'from pathlib import Path; exit(0 if any(x.split()[4]=="/image" and "ro" in x.split()[5].split(",") for x in Path("/proc/self/mountinfo").read_text().splitlines()) else 1)',
+                    ],
+                    'resources': {'limits': {'memory': '128Mi', 'cpu': '100m'}},
+                    'securityContext': {
+                        'readOnlyRootFilesystem': True,
+                        'allowPrivilegeEscalation': False,
+                        'capabilities': {'drop': ['ALL']},
+                    },
+                    'volumeMounts': [{'name': 'image', 'mountPath': '/image', 'readOnly': True}],
+                }
+            ],
+        },
+    }
     import time
-    result = runner.kube(['create','-f','-'],json.dumps(probe).encode(),check=False)
+
+    result = runner.kube(['create', '-f', '-'], json.dumps(probe).encode(), check=False)
     if result.returncode == 0:
         try:
-            deadline=time.monotonic()+90
-            while time.monotonic()<deadline:
-                phase=runner.kube_json(['get','pod',name,'-o','json'])['status'].get('phase')
-                if phase=='Succeeded':
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                phase = runner.kube_json(['get', 'pod', name, '-o', 'json'])['status'].get('phase')
+                if phase == 'Succeeded':
                     return 'imageVolume'
-                if phase=='Failed':
+                if phase == 'Failed':
                     break
-                time.sleep(.5)
+                time.sleep(0.5)
         finally:
-            runner.kube(['delete','pod',name,'--ignore-not-found','--wait=true'])
-    if requested=='imageVolume':
+            runner.kube(['delete', 'pod', name, '--ignore-not-found', '--wait=true'])
+    if requested == 'imageVolume':
         raise RuntimeError('Kubernetes ImageVolume probe failed')
     return 'nodeCache'
 
@@ -333,45 +519,87 @@ def guard_on_node(backend, node):
     guard = backend.config.get('node_guard')
     if not isinstance(guard, dict):
         raise RuntimeError('node-local cache requires the Kubernetes node guard')
-    matches = backend.kube_json(['--namespace',guard['namespace'],'get','pods','-l',guard['selector'],
-                                 '--field-selector','spec.nodeName='+node,'-o','json'])['items']
-    ready = [p['metadata']['name'] for p in matches if not p['metadata'].get('deletionTimestamp')
-             and any(c.get('type')=='Ready' and c.get('status')=='True' for c in p['status'].get('conditions',[]))]
-    if len(ready)!=1:
+    matches = backend.kube_json(
+        [
+            '--namespace',
+            guard['namespace'],
+            'get',
+            'pods',
+            '-l',
+            guard['selector'],
+            '--field-selector',
+            'spec.nodeName=' + node,
+            '-o',
+            'json',
+        ]
+    )['items']
+    ready = [
+        p['metadata']['name']
+        for p in matches
+        if not p['metadata'].get('deletionTimestamp')
+        and any(
+            c.get('type') == 'Ready' and c.get('status') == 'True'
+            for c in p['status'].get('conditions', [])
+        )
+    ]
+    if len(ready) != 1:
         raise RuntimeError('exactly one ready node guard required for the Task cache')
-    return ['--namespace',guard['namespace'],'exec','-i',ready[0],'-c',guard.get('container','guard'),'--',
-            'python3','-I','/opt/aidash/node_cache.py']
+    return [
+        '--namespace',
+        guard['namespace'],
+        'exec',
+        '-i',
+        ready[0],
+        '-c',
+        guard.get('container', 'guard'),
+        '--',
+        'python3',
+        '-I',
+        '/opt/aidash/node_cache.py',
+    ]
 
 
 def prepare_node_cache(backend, config, pod_name, settings):
     """Complete cache preparation after kubelet pulls the authenticated guest image."""
     import time
+
     deadline = time.monotonic() + 1800
     while time.monotonic() < deadline:
-        pod = backend.kube_json(['get','pod',pod_name,'-o','json'])
-        statuses = pod.get('status',{}).get('containerStatuses',[])
-        if any(c['name']=='execution' and 'running' in c.get('state',{}) for c in statuses):
+        pod = backend.kube_json(['get', 'pod', pod_name, '-o', 'json'])
+        statuses = pod.get('status', {}).get('containerStatuses', [])
+        if any(c['name'] == 'execution' and 'running' in c.get('state', {}) for c in statuses):
             break
-        if pod.get('status',{}).get('phase') in ('Failed','Succeeded'):
+        if pod.get('status', {}).get('phase') in ('Failed', 'Succeeded'):
             raise RuntimeError('Task Pod ended before cache preparation')
-        time.sleep(.25)
+        time.sleep(0.25)
     else:
         raise TimeoutError('Task Pod did not start its cache reader')
     node = pod['spec']['nodeName']
-    args = guard_on_node(backend,node)
+    args = guard_on_node(backend, node)
     binding = settings['placement']
-    request = {'uid':pod['metadata']['uid'],'space':binding['scratch_space_id'],'version':binding['base_manifest'],
-               'source':config['resolved_image_source'],'image':settings['image']}
+    request = {
+        'uid': pod['metadata']['uid'],
+        'space': binding['scratch_space_id'],
+        'version': binding['base_manifest'],
+        'source': config['resolved_image_source'],
+        'image': settings['image'],
+    }
     # Mark this Pod's references before allowing a new entry to evict anything.
-    backend.kube(args+['pin'], json.dumps(request).encode())
-    if config['resolved_image_source']=='nodeCache':
-        backend.kube(args+['image'],json.dumps(request).encode(),timeout=1800)
-    if binding['base_manifest'] != '44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a':
+    backend.kube(args + ['pin'], json.dumps(request).encode())
+    IMAGE_SOURCES[config['resolved_image_source']].prepare(backend, args, request)
+    if (
+        binding['base_manifest']
+        != '44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a'
+    ):
         backend.runner.task_pods.materialize(backend, args, request)
     if binding['task_id'] is None:
         from runner_journal import save
+
         save(backend.root / 'pool-ready.json', pod['metadata']['uid'])
         return
     from execution_pod import base_command
-    backend.runner.kube(['exec', pod_name, '-c', 'execution', '--'] +
-                        base_command('claim-task', json.dumps(binding, sort_keys=True)))
+
+    backend.runner.kube(
+        ['exec', pod_name, '-c', 'execution', '--']
+        + base_command('claim-task', json.dumps(binding, sort_keys=True))
+    )

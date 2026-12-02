@@ -262,7 +262,7 @@ rules:
     verbs: [get]
   - apiGroups: [""]
     resources: [persistentvolumeclaims]
-    verbs: [get, list, watch, create, delete]
+    verbs: [get, list, watch, create, delete, patch]
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
     verbs: [get, list, create, patch, delete]
@@ -363,7 +363,7 @@ data:
     {{- $_ := required "execution.pods.proxy.namespace is required" $proxyNamespace -}}
     {{- $_ := required "execution.pods.proxy.podSelector is required" $proxySelector -}}
     {{- $pods := dict "enabled" true "helper_image" $helper "allow_docker" $e.pods.allowDocker
-          "image_source" $e.pods.imageSource "node_cache" $nodeCache "warm_pool_size" (int $e.pods.warmPoolSize)
+          "storage_profile" $e.pods.storageProfile "image_source" $e.pods.imageSource "node_cache" $nodeCache "warm_pool_size" (int $e.pods.warmPoolSize)
           "base_apply_immediately" $e.pods.baseApplyImmediately
           "docker_runtime_class" $dockerRuntime "admission_capacity_bytes" (int64 $e.pods.admissionCapacityBytes)
           "metadata_server_absent" $e.pods.metadataServerAbsent

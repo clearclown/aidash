@@ -1,4 +1,5 @@
 """Mount one Task's persisted upper over its Space Base and pinned image."""
+
 import ctypes
 import json
 import os
@@ -19,8 +20,10 @@ def directory(parent, name):
 
 def mount(source, target, filesystem=None, flags=0, options=None):
     libc = ctypes.CDLL(None, use_errno=True)
+
     def encode(value):
         return os.fsencode(value) if value is not None else None
+
     if libc.mount(encode(source), encode(target), encode(filesystem), flags, encode(options)) != 0:
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code), str(target))
@@ -29,8 +32,11 @@ def mount(source, target, filesystem=None, flags=0, options=None):
 def mount_task_layer(volume, cache, image_root, digest, image):
     if not re.fullmatch(r'[a-f0-9]{64}', digest):
         raise ValueError('invalid Space Base digest')
-    mounts = {parts[4]: parts[5].split(',') for line in Path('/proc/self/mountinfo').read_text().splitlines()
-              if len(parts := line.split()) >= 6}
+    mounts = {
+        parts[4]: parts[5].split(',')
+        for line in Path('/proc/self/mountinfo').read_text().splitlines()
+        if len(parts := line.split()) >= 6
+    }
     if 'ro' not in mounts.get(str(image_root), ()) or 'ro' not in mounts.get(str(cache), ()):
         raise ValueError('read-only image and Space Base mounts required')
     if os.environ.get('AIDASH_IMAGE_SOURCE') == 'nodeCache':
@@ -46,7 +52,9 @@ def mount_task_layer(volume, cache, image_root, digest, image):
     if not stat.S_ISDIR(lower.lstat().st_mode):
         raise ValueError('Space Base has not been materialized')
     layers = str(image_root) if lower == image_root else f'{lower}:{image_root}'
-    mount('overlay', root, 'overlay', options=f'lowerdir={layers},upperdir={upper},workdir={workdir}')
+    mount(
+        'overlay', root, 'overlay', options=f'lowerdir={layers},upperdir={upper},workdir={workdir}'
+    )
     work = directory(root, 'work')
     mount(work, directory(volume, 'scratch'), flags=4096)
     # Both files live outside the guest root. The unprivileged image init may

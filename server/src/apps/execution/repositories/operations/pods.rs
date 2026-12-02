@@ -96,19 +96,26 @@ async fn context(
 		.await?;
 	let binding = crate::apps::execution::repositories::task_pods::place(
 		store,
-		&mut *placement_tx,
+		&mut placement_tx,
 		tenant,
 		space.id,
 		task,
 		&settings,
 	)
 	.await?;
+	let Some(binding) = binding else {
+		placement_tx.commit().await?;
+		return Err(NativeError::QueueLimit);
+	};
+	settings.capacity_bytes = crate::apps::execution::repositories::task_pods::layer_bytes(
+		&mut *placement_tx,
+		binding.layer_id,
+	)
+	.await?;
 	placement_tx.commit().await?;
-	let binding = binding.ok_or(NativeError::QueueLimit)?;
 	let size = aidash_domain::scratch::execution_pod::PodCapacity::default();
 	settings.cpu = size.cpu_millis / 1000;
 	settings.memory_bytes = size.memory_bytes;
-	settings.capacity_bytes = size.storage_bytes;
 	let authority = ScratchAuthority::new(store.clone(), policy.clone());
 	let credential = authority.credential(tenant, space.id, run)?;
 	// Only the Agent Browser needs it; without one, browser tools refuse and every other Pod
@@ -116,12 +123,9 @@ async fn context(
 	let browser_credential = authority
 		.browser_credential(tenant, space.id, run)
 		.unwrap_or_default();
-	let mut runner = crate::bootstrap::operation_runner(store)?;
-	runner.placement = Some(aidash_integrations::runner::BoundTaskPod {
-		placement: binding,
-		tenant: tenant.to_owned(),
-		blobs: store.capabilities.blob_store().await?,
-	});
+	let runner =
+		crate::apps::execution::repositories::task_pods::bound_runner(store, tenant, binding)
+			.await?;
 	let runtime: Arc<dyn ExecutionPodRuntime> = Arc::new(runner);
 	Ok(PodContext {
 		runtime,

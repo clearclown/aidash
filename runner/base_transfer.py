@@ -1,6 +1,8 @@
 """Transfer immutable Space Base blobs to the guard of the scheduled node."""
+
 import base64
 from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -17,7 +19,15 @@ def receive(folder, route, request):
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     checksum = digest(request['digest'])
     target = folder / checksum
-    if route == '/v2/base/has' or target.is_file():
+    if route == '/v2/base/has':
+        return target.is_file()
+    with target.with_suffix('.lock').open('ab') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return append_chunk(folder, target, checksum, request)
+
+
+def append_chunk(folder, target, checksum, request):
+    if target.is_file():
         return target.is_file()
     offset = request['offset']
     data = base64.b64decode(request['data'], validate=True)
@@ -28,12 +38,11 @@ def receive(folder, route, request):
         size = out.tell()
         if offset > size:
             raise ValueError('missing Space Base chunk')
-        if offset < size:
-            out.seek(offset)
-            if out.read(len(data)) != data:
-                raise ValueError('conflicting Space Base chunk')
-        else:
-            out.write(data)
+        overlap = min(len(data), size - offset)
+        out.seek(offset)
+        if out.read(overlap) != data[:overlap]:
+            raise ValueError('conflicting Space Base chunk')
+        out.write(data[overlap:])
         if request['complete'] is True:
             if data or size != offset:
                 raise ValueError('invalid final Space Base chunk')

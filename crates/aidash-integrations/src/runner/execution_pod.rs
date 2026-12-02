@@ -30,6 +30,7 @@ fn pod_timeout(path: &str, body: &Value) -> Duration {
 		// Python start/cell cover Kubernetes lookup via kube() (runner/control.py:420).
 		"/v2/python/start" | "/v2/python/cell" => 60,
 		// Pod creation includes the 1800 s readiness wait (runner/execution_pod.py:1017, ADR 0113).
+		"/v2/layer/checkpoint" => 1900,
 		path if path.starts_with("/v2/pods/") => 1900,
 		// The default covers the 45 s kube() deadline (runner/control.py:420).
 		_ => 60,
@@ -196,6 +197,12 @@ impl RunnerHttp {
 		{
 			return Err(aidash_application::Error::Forbidden.into());
 		}
+		let deadline_at = if let Some(directory) = &self.directory {
+			directory.expires_at(binding.fence).await?
+		} else {
+			(chrono::Utc::now() + chrono::Duration::seconds(30)).timestamp()
+		};
+		fields.insert("lease_expires_at".into(), json!(deadline_at));
 		fields.insert(
 			"placement".into(),
 			serde_json::to_value(binding).map_err(aidash_application::Error::from)?,
@@ -600,12 +607,66 @@ impl RunnerHttp {
 					.read(&mut bytes)
 					.await
 					.map_err(|e| aidash_application::Error::External(e.to_string()))?;
-				let _:bool=self.pod_call("/v2/base/chunk",&json!({"digest":hash,"offset":offset,"data":STANDARD.encode(&bytes[..count]),"complete":count==0})).await?;
+				let chunk = json!({
+					"digest": hash, "offset": offset,
+					"data": STANDARD.encode(&bytes[..count]), "complete": count == 0,
+				});
+				let _: bool = self.pod_call("/v2/base/chunk", &chunk).await?;
 				if count == 0 {
 					break;
 				}
 				offset += count as u64;
 			}
+		}
+		Ok(())
+	}
+}
+
+impl RunnerHttp {
+	/// Checkpoint operations address the original Pod and Task generations throughout.
+	pub async fn checkpoint(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+		stint: uuid::Uuid,
+	) -> Result<Value> {
+		self.at_placement("/v2/layer/checkpoint", &json!({"stint_id":stint}), binding)
+			.await
+	}
+	pub async fn checkpoint_chunk(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+		stint: uuid::Uuid,
+		offset: u64,
+	) -> Result<Vec<u8>> {
+		use base64::{Engine as _, engine::general_purpose::STANDARD};
+		let r = self
+			.at_placement(
+				"/v2/layer/read",
+				&json!({"stint_id":stint,"offset":offset}),
+				binding,
+			)
+			.await?;
+		STANDARD
+			.decode(r["data"].as_str().ok_or_else(|| {
+				aidash_application::Error::External("missing checkpoint bytes".into())
+			})?)
+			.map_err(|_| {
+				aidash_application::Error::External("invalid checkpoint encoding".into()).into()
+			})
+	}
+	pub async fn release_checkpoint(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+		stint: uuid::Uuid,
+	) -> Result<()> {
+		let r = self
+			.at_placement("/v2/layer/release", &json!({"stint_id":stint}), binding)
+			.await?;
+		if r["released"] != true {
+			return Err(aidash_application::Error::External(
+				"checkpoint cleanup unconfirmed".into(),
+			)
+			.into());
 		}
 		Ok(())
 	}

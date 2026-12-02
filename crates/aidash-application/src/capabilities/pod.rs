@@ -576,6 +576,10 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 		"prepared" => {
 			if let Err(error) = ensure(&context).await {
 				return match error {
+					ExecutionPodError::Remote {
+						code: ExecutionPodErrorCode::StaleGeneration,
+						..
+					} => Ok(()),
 					ExecutionPodError::Remote { code, message } => repository
 						.save(
 							operation.id,

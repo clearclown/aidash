@@ -195,6 +195,7 @@ execution:
     # Digest-pinned image built with --target pod-base.
     helperImage: ""
     baseApplyImmediately: false
+    storageProfile: auto
     imageSource: auto
     warmPoolSize: 2
     nodeCacheBytes: 214748364800

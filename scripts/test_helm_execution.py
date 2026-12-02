@@ -678,11 +678,19 @@ class ChartsTest(unittest.TestCase):
         profile = select(objects, 'ConfigMap', '-profile')
         settings = json.loads(profile['data']['execution-pods.json'])
         self.assertEqual(settings['storage_class'], 'bounded')
+        self.assertEqual((settings['image_source'], settings['storage_profile'], settings['warm_pool_size']),
+                         ('auto', 'auto', 2))
+        guard = select(objects, 'DaemonSet', '-guard')['spec']['template']['spec']
+        env = {item['name']: item['value'] for item in guard['containers'][0]['env']}
+        self.assertEqual(int(env['AIDASH_NODE_CACHE_BYTES']), 200 << 30)
+        cache = next(v['hostPath']['path'] for v in guard['volumes'] if v['name'] == 'node-cache')
+        self.assertEqual(cache, settings['node_cache'])
+        self.assertEqual(cache, env['AIDASH_NODE_CACHE'])
         self.assertEqual(settings['proxy_selector'], {'app': 'proxy'})
         self.assertTrue(settings['allow_docker'])
         rules = select(objects, 'Role', '-sandbox')['rules']
         self.assertTrue(any('persistentvolumeclaims' in rule.get('resources', []) and
-                            {'get', 'create', 'delete'} <= set(rule['verbs']) for rule in rules))
+                            {'get', 'create', 'delete', 'patch'} <= set(rule['verbs']) for rule in rules))
         runtime_rules = select(objects, 'ClusterRole', '-runtime')['rules']
         self.assertIn({'apiGroups': [''], 'resources': ['nodes'], 'verbs': ['get']}, runtime_rules)
 

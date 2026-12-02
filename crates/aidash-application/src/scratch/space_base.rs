@@ -54,10 +54,28 @@ pub struct TaskPlacement {
 /// Resolve existing placements for monitoring and cleanup without creating a new Pod.
 #[async_trait::async_trait]
 pub trait TaskPodDirectory: Send + Sync {
+	async fn expires_at(
+		&self,
+		fence: aidash_domain::scratch::execution_pod::ExecutionFence,
+	) -> Result<i64>;
+
 	async fn placements(
 		&self,
 		space: Option<uuid::Uuid>,
 		run: Option<uuid::Uuid>,
 		operation: Option<uuid::Uuid>,
 	) -> Result<Vec<TaskPlacement>>;
+}
+
+/// Publish a manifest only against the current version observed by its author.
+/// Task Layers continue to reference the exact version chosen at placement.
+#[async_trait::async_trait]
+pub trait SpaceBaseRepository: Send + Sync {
+	async fn publish(
+		&self,
+		tenant: &str,
+		space: uuid::Uuid,
+		expected: Option<Digest>,
+		manifest: &SpaceBaseManifest,
+	) -> Result<Digest>;
 }

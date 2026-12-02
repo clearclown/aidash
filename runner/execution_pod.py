@@ -456,12 +456,11 @@ def execution_manifests(settings, config):
                     'volumeMounts': [{'name': 'helpers', 'mountPath': '/helpers'},
                                      {'name': 'scratch', 'mountPath': '/scratch-system'}]},
                    {'name': 'image-root', 'image': settings['image'],
-                    'command': base_command('init'),
+                    'command': base_command('image-environment'),
                     'env': [{'name': key, 'value': ''} for key in ('LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH', 'PYTHONPATH', 'PYTHONHOME')] +
-                           [{'name': 'AIDASH_RESET_SYSTEM', 'value': str(bool(settings.get('_reset_system'))).lower()},
-                            {'name': 'AIDASH_IMAGE_ID', 'value': settings['image']}],
+                           [{'name': 'AIDASH_IMAGE_ID', 'value': settings['image']}],
                     'securityContext': image_security, 'resources': {'limits': limits},
-                    'volumeMounts': [{'name': 'scratch', 'mountPath': '/scratch-image', 'subPath': 'image-root'},
+                    'volumeMounts': [{'name': 'image-env', 'mountPath': '/run/aidash-image'},
                                      {'name': 'helpers', 'mountPath': '/.aidash-helpers', 'readOnly': True}]},
                ],
                'containers': [{'name': 'execution', 'image': config['helper_image'],
@@ -493,9 +492,8 @@ def execution_manifests(settings, config):
         # Loopback (Live previews) and the gateway itself must not be sent through the proxy.
         bypass = 'localhost,127.0.0.1,::1,' + urlsplit(config['proxy_endpoint']).hostname
         podspec['containers'][0]['env'] += [{'name': key, 'value': bypass} for key in ('NO_PROXY', 'no_proxy')]
-    if binding := settings.get('placement'):
-        from task_pods import configure_task_pod
-        configure_task_pod(claim, pod, settings, binding, config)
+    from task_pods import configure_task_pod
+    configure_task_pod(claim, pod, settings, settings['placement'], config)
     return claim, pod
 
 
@@ -1044,9 +1042,6 @@ print(json.dumps(r))'''
         # Attach an immutable digest of the desired manifest. Existing Pods
         # with different settings must never be silently reused.
         fingerprint_spec = json.loads(json.dumps(pod['spec']))
-        for item in fingerprint_spec['initContainers'][1]['env']:
-            if item['name'] == 'AIDASH_RESET_SYSTEM':
-                item['value'] = 'false'
         fingerprint = hashlib.sha256(json.dumps(fingerprint_spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         pod['metadata']['annotations'] = {
             'aidash.run/spec-digest': fingerprint,
@@ -1072,6 +1067,10 @@ print(json.dumps(r))'''
             elif quantity_bytes(current) != settings['capacity_bytes']:
                 raise ExecutionPodError('capacity_mismatch', 'Scratch Space capacity differs from the existing claim')
         existing_pod = self._get('pod', name)
+        admitted = self._admitted_uid(settings['scratch_space_id'])
+        if admitted and (existing_pod or {}).get('metadata', {}).get('uid') != admitted:
+            self.stop(settings['scratch_space_id'], reason='pod_lost')
+            raise ExecutionPodError('stale_generation', 'Admitted Pod disappeared or changed')
         if existing_pod:
             status = existing_pod.get('status', {})
             execution = next((item for item in status.get('containerStatuses', [])
@@ -1079,10 +1078,10 @@ print(json.dumps(r))'''
             if status.get('phase') in ('Failed', 'Succeeded') or 'terminated' in execution.get('state', {}):
                 # Retire the exact guarded writer and interrupt its command journal before replacement.
                 self.stop(settings['scratch_space_id'], reason='pod_lost')
-                existing_pod = None
+                raise ExecutionPodError('stale_generation', 'Pod ended; waiting for a new server generation')
         if existing_pod is None:
             self._terminate_recorded_pod(settings['scratch_space_id'])
-            pod['metadata']['annotations']['aidash.run/epoch'] = str(settings['placement']['pod_generation'] if 'placement' in settings else self.reserve_epoch(settings['scratch_space_id']))
+            pod['metadata']['annotations']['aidash.run/epoch'] = str(settings['placement']['pod_generation'])
             self.backend.kube(['create', '-f', '-'], json.dumps(pod).encode())
             self.touch_space(settings['scratch_space_id'])
         elif self._pod_update_due(settings['scratch_space_id'], existing_pod, time.time()):
@@ -1101,11 +1100,6 @@ print(json.dumps(r))'''
             if previous_base:
                 prior_spec['initContainers'][0]['image'] = previous_base
                 prior_spec['containers'][0]['image'] = previous_base
-            # Pre-streaming Pods used the old mounted helper for bootstrap.
-            if not existing_pod.get('metadata', {}).get('annotations', {}).get('aidash.run/helper-protocol'):
-                prior_spec['initContainers'][1]['command'] = helper_command('init')
-                prior_spec['containers'][0]['command'] = helper_command('bootstrap')
-                prior_spec['containers'][0]['readinessProbe']['exec']['command'] = helper_command('ready')
             prior_digest = hashlib.sha256(json.dumps(prior_spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
             if existing_pod.get('metadata', {}).get('annotations', {}).get('aidash.run/spec-digest') != prior_digest:
                 raise ExecutionPodError('settings_mismatch', 'Existing Execution Pod has different settings')
@@ -3585,23 +3579,6 @@ print(json.dumps(r))'''
                 timestamp = max(timestamp, state.get('last_command_at', timestamp))
             state['last_command_at'] = timestamp
             save(path, state)
-
-    def reserve_epoch(self, scratch_space_id):
-        import json
-        import time
-        from control import save, scratch_resource_name
-        name = scratch_resource_name(scratch_space_id)
-        directory = self.backend.root / 'execution-v2-spaces'
-        with self.lock:
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            path = directory / (name + '.json')
-            state = json.loads(path.read_bytes()) if path.exists() else {
-                'scratch_space_id': scratch_space_id, 'last_command_at': time.time()}
-            state['epoch'] = state.get('epoch', 0) + 1
-            state.pop('guard', None)
-            state.pop('admitted_pod_uid', None)
-            save(path, state)
-            return state['epoch']
 
     def viewer_heartbeat(self, scratch_space_id, viewer_id, *, now=None):
         import time

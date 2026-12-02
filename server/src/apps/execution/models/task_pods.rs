@@ -90,3 +90,28 @@ pub struct TaskPod {
 	#[field]
 	pub last_active_at: DateTime<Utc>,
 }
+
+#[model(app_label = "execution", table_name = "execution_layer_checkpoints")]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LayerCheckpoint {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field]
+	pub scratch_space_id: Uuid,
+	#[field]
+	pub layer_id: Uuid,
+	#[field]
+	pub pod_id: Uuid,
+	#[field]
+	pub pod_generation: i64,
+	#[field]
+	pub task_generation: i64,
+	#[field]
+	pub ended_at: DateTime<Utc>,
+	#[field(field_type = "text")]
+	pub state: String,
+	#[field(field_type = "text", null = true)]
+	pub digest: Option<String>,
+}

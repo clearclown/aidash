@@ -416,7 +416,22 @@ cleanup requires a settled frozen-session handoff. Operation ACK cannot erase it
 An internal durable terminal harvest stamp replays an interrupted handoff after
 restart, and recovered Python dispatch revokes the old handoff before starting.
 
-For v2 Execution Pods, a Runner restart resumes normal commands and Python
+Task Pods use one 20 GiB RWO claim per Task Layer and request one core and
+2 GiB of memory. Every Task operation carries its Task and Pod generations.
+The Runner observes Pods every 10 seconds. The server advances the generation
+after 30 seconds without a renewal. A Pod idles after five minutes and resumes
+with its existing claim. An active time-limited Background process or Live preview
+keeps it running. The warm pool is scoped to a Space and image for 30 minutes
+after Task activity. Set `execution.pods.warmPoolSize` to 0–16 (default 2).
+
+A Stint ending enqueues a Task Layer checkpoint in the same database transaction.
+With `execution.pods.storageProfile: auto`, local volumes, hostPath volumes and
+the TopoLVM and OpenEBS local CSI drivers use blob checkpoints. Other CSI volumes
+use reattachment. Set the profile to `local` for another node-local driver or
+`network` for a reattachable volume. The checkpoint contains the writable upper
+including file metadata, overlay whiteouts and extended attributes.
+
+For Task Execution Pods, a Runner restart resumes normal commands and Python
 sessions in the same Pod. Docker-mode commands become interrupted with an
 unknown outcome and remain stoppable. A Runner update waits for foreground
 commands before replacing the Pod; background processes stop during replacement.

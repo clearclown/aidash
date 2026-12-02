@@ -1,4 +1,5 @@
 """Trusted node-local cache of immutable guest images and per-Space Base versions."""
+
 import contextlib
 import fcntl
 import hashlib
@@ -34,9 +35,12 @@ def manifest_files(data, version):
         raise ValueError('invalid Space Base manifest')
     for path, blob in paths.items():
         parts = path.split('/')
-        if (any(p in ('', '.', '..') for p in parts) or '\\' in path or
-                any(ord(c) < 32 or ord(c) == 127 for c in path) or
-                any('/'.join(parts[:n]) in paths for n in range(1, len(parts)))):
+        if (
+            any(p in ('', '.', '..') for p in parts)
+            or '\\' in path
+            or any(ord(c) < 32 or ord(c) == 127 for c in path)
+            or any('/'.join(parts[:n]) in paths for n in range(1, len(parts)))
+        ):
             raise ValueError('invalid Space Base path')
         digest(blob)
     return paths
@@ -58,7 +62,11 @@ class NodeCache:
     def entries(self):
         for marker in (self.root / 'metadata').glob('*.json'):
             row = json.loads(marker.read_bytes())
-            yield marker, self.root / row['path'], row
+            path = self.root / row['path']
+            if path.is_dir():
+                yield marker, path, row
+            else:
+                marker.unlink()
 
     def reserve(self, size, pinned):
         for record in (self.root / 'pins').glob('*.json'):
@@ -67,15 +75,19 @@ class NodeCache:
                 record.unlink()
                 continue
             pinned.update(json.loads(record.read_bytes()))
-        rows = sorted(self.entries(), key=lambda entry:entry[2]['used_at'])
+        rows = sorted(self.entries(), key=lambda entry: entry[2]['used_at'])
         total = sum(row['size'] for _, _, row in rows)
         for marker, path, row in rows:
             if size + total <= self.limit:
                 break
             if row['path'] in pinned:
                 continue
-            shutil.rmtree(path)
+            trash = self.root / '.evicted'
+            if trash.exists():
+                shutil.rmtree(trash)
+            os.rename(path, trash)
             marker.unlink()
+            shutil.rmtree(trash)
             total -= row['size']
         if size + total > self.limit:
             raise ValueError('node image and Space Base cache capacity exhausted')
@@ -85,31 +97,56 @@ class NodeCache:
         metadata = self.root / 'metadata'
         metadata.mkdir(exist_ok=True)
         marker = metadata / (hashlib.sha256(relative.encode()).hexdigest() + '.json')
+        from runner_journal import save, sync_directory
+
         with self.lock():
+            staging = self.root / '.installing'
+            pending = self.root / '.install.json'
+            trash = self.root / '.evicted'
+            if trash.exists():
+                shutil.rmtree(trash)
+            if pending.exists():
+                # A restart may fall between publishing the directory and indexing it.
+                prior = json.loads(pending.read_bytes())
+                published = self.root / prior['path']
+                if published.exists():
+                    prior_marker = metadata / (
+                        hashlib.sha256(prior['path'].encode()).hexdigest() + '.json'
+                    )
+                    save(prior_marker, prior)
+                pending.unlink()
+            if staging.exists():
+                shutil.rmtree(staging)
             if marker.exists() and target.is_dir():
                 record = json.loads(marker.read_bytes())
             else:
                 target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-                # An interrupted transaction can leave an unindexed published directory.
-                # Its digest-addressed path can be recovered without replacing a mounted inode.
-                if not target.exists():
-                    with tempfile.TemporaryDirectory(prefix='.stage-', dir=target.parent) as staging:
-                        files = Path(staging) / 'files'
-                        files.mkdir()
-                        fill(files)
-                        size = allocated_bytes(files)
-                        self.reserve(size, pinned)
-                        os.rename(files, target)
-                record = {'path': relative, 'size': allocated_bytes(target)}
+                staging.mkdir(mode=0o755)
+                try:
+                    fill(staging)
+                    size = allocated_bytes(staging)
+                    self.reserve(size, pinned)
+                    record = {'path': relative, 'size': size, 'used_at': time.time()}
+                    save(pending, record)
+                    os.rename(staging, target)
+                    sync_directory(target.parent)
+                finally:
+                    if staging.exists():
+                        shutil.rmtree(staging)
             record['used_at'] = time.time()
-            from runner_journal import save
             save(marker, record)
+            pending.unlink(missing_ok=True)
         return target
 
     def image(self, reference, pinned):
-        if not isinstance(reference, str) or reference.startswith('-') or '@sha256:' not in reference:
+        if (
+            not isinstance(reference, str)
+            or reference.startswith('-')
+            or '@sha256:' not in reference
+        ):
             raise ValueError('digest-pinned image required')
         image_digest = digest(reference.rsplit('@sha256:', 1)[1])
+
         def extract(target):
             ctr = os.environ.get('AIDASH_CTR_BINARY', '/usr/bin/ctr')
             with tempfile.TemporaryDirectory(dir=self.root) as source:
@@ -117,17 +154,21 @@ class NodeCache:
                 # containerd's snapshot paths live in the node mount namespace.
                 host = ['/usr/bin/nsenter', '--target', '1', '--mount', '--root', '--wd=/']
                 cmd = [*host, ctr, '--namespace', 'k8s.io', 'images']
-                subprocess.run([*cmd,'mount',reference,source], check=True, stdout=sys.stderr)
+                subprocess.run([*cmd, 'mount', reference, source], check=True, stdout=sys.stderr)
                 try:
                     size = allocated_bytes(Path(source), host)
                     self.reserve(size, pinned)
-                    subprocess.run([*host, 'cp', '-a', '--', source+'/.', str(target)], check=True)
+                    subprocess.run(
+                        [*host, 'cp', '-a', '--', source + '/.', str(target)], check=True
+                    )
                 finally:
-                    subprocess.run([*cmd,'unmount',source],check=True,stdout=sys.stderr)
+                    subprocess.run([*cmd, 'unmount', source], check=True, stdout=sys.stderr)
+
         return self.install(f'images/{image_digest}/rootfs', extract, pinned)
 
     def space(self, space, version, data, read, pinned):
         paths = manifest_files(data, version)
+
         def extract(target):
             work = target / 'work'
             work.mkdir()
@@ -144,18 +185,20 @@ class NodeCache:
                         checksum.update(chunk)
                 if checksum.hexdigest() != file_digest:
                     raise ValueError('Space Base file digest mismatch')
+
         return self.install(f'spaces/{space_id(space)}/{digest(version)}', extract, pinned)
 
 
 def allocated_bytes(path, prefix=()):
     # du uses allocated blocks, counts hard links once and does not follow links.
-    return int(subprocess.check_output([*prefix, 'du','-sk','--',str(path)]).split()[0]) * 1024
+    return int(subprocess.check_output([*prefix, 'du', '-sk', '--', str(path)]).split()[0]) * 1024
 
 
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     if sys.argv[1:] == ['space']:
         from base_transfer import next_blob
+
         stream = sys.stdin.buffer
         request = json.loads(stream.readline(8192))
         size = request['manifest_bytes']
@@ -166,21 +209,28 @@ if __name__ == '__main__':
             raise ValueError('truncated Space Base manifest')
     else:
         request = json.load(sys.stdin)
-    cache = NodeCache(os.environ['AIDASH_NODE_CACHE'], int(os.environ['AIDASH_NODE_CACHE_BYTES']), Path('/var/lib/kubelet/pods'))
+    cache = NodeCache(
+        os.environ['AIDASH_NODE_CACHE'],
+        int(os.environ['AIDASH_NODE_CACHE_BYTES']),
+        Path('/var/lib/kubelet/pods'),
+    )
     if sys.argv[1:] == ['pin']:
         from runner_journal import save
+
         with cache.lock():
             folder = cache.root / 'pins'
-            folder.mkdir(mode=0o700,exist_ok=True)
+            folder.mkdir(mode=0o700, exist_ok=True)
             if not (cache.kubelet_pods / space_id(request['uid'])).is_dir():
                 raise ValueError('Pod cache pin requires a local kubelet Pod directory')
-            references = [f"spaces/{space_id(request['space'])}/{digest(request['version'])}"]
+            references = [f'spaces/{space_id(request["space"])}/{digest(request["version"])}']
             if request['source'] == 'nodeCache':
-                references.append('images/'+digest(request['image'].rsplit('@sha256:',1)[1])+'/rootfs')
-            save(folder / (space_id(request['uid'])+'.json'),references)
+                references.append(
+                    'images/' + digest(request['image'].rsplit('@sha256:', 1)[1]) + '/rootfs'
+                )
+            save(folder / (space_id(request['uid']) + '.json'), references)
     elif sys.argv[1:] == ['unpin']:
         with cache.lock():
-            (cache.root/'pins'/(space_id(request['uid'])+'.json')).unlink(missing_ok=True)
+            (cache.root / 'pins' / (space_id(request['uid']) + '.json')).unlink(missing_ok=True)
     elif sys.argv[1:] == ['image']:
         cache.image(request['image'], set())
     elif sys.argv[1:] == ['space']:

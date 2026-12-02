@@ -1,4 +1,4 @@
-//! Runtime boundary for the long-lived Execution Pod belonging to a Scratch Space.
+//! Runtime boundary for a running Task's fenced Execution Pod.
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -7,6 +7,7 @@ use serde_json::Value;
 pub enum ExecutionPodErrorCode {
 	TerminationUnconfirmed,
 	PodUnavailable,
+	StaleGeneration,
 	CommandConflict,
 	InvalidRequest,
 	Timeout,
@@ -48,6 +49,7 @@ impl From<&str> for ExecutionPodErrorCode {
 		match value {
 			"termination_unconfirmed" => Self::TerminationUnconfirmed,
 			"pod_unavailable" => Self::PodUnavailable,
+			"stale_generation" => Self::StaleGeneration,
 			"command_conflict" => Self::CommandConflict,
 			"invalid_request" => Self::InvalidRequest,
 			"timeout" => Self::Timeout,
@@ -89,6 +91,7 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 		let value = match self {
 			Self::TerminationUnconfirmed => "termination_unconfirmed",
 			Self::PodUnavailable => "pod_unavailable",
+			Self::StaleGeneration => "stale_generation",
 			Self::CommandConflict => "command_conflict",
 			Self::InvalidRequest => "invalid_request",
 			Self::Timeout => "timeout",
