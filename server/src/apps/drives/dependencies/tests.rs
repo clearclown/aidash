@@ -31,7 +31,20 @@ impl Fixture {
 		.await
 		.unwrap();
 		let auth = Authorization { pool };
-		auth.replace("acme",0,serde_json::from_value(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"}},"policies":[{"id":"work","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).unwrap(),"fixture").await.unwrap();
+		let policy = json!({
+			"tenant":"acme",
+			"subjects":{"alice":{"kind":"user"}},
+			"policies":[{"id":"work","effect":"allow","subjects":{"any":true},
+						"actions":["*"],"resources":{"kinds":["*"]}}]
+		});
+		auth.replace(
+			"acme",
+			0,
+			serde_json::from_value(policy).unwrap(),
+			"fixture",
+		)
+		.await
+		.unwrap();
 		let credential = auth
 			.issue_credential("acme", "alice", 3600, "fixture")
 			.await
@@ -77,7 +90,15 @@ impl Fixture {
 
 	async fn read(&self, run: &Run, path: &str, pin: bool, prefix: bool) -> Json {
 		let access = Access::begin(&self.store, &self.identity).await.unwrap();
-		tools::invoke(&self.store,access,run,"file_read",json!({"drive":{"node":self.node,"path":path},"representation":"metadata","pin_snapshot":pin,"snapshot_prefix":prefix}),"read").await.unwrap()
+		let input = json!({
+			"drive":{"node":self.node,"path":path},
+			"representation":"metadata",
+			"pin_snapshot":pin,
+			"snapshot_prefix":prefix
+		});
+		tools::invoke(&self.store, access, run, "file_read", input, "read")
+			.await
+			.unwrap()
 	}
 
 	async fn publish(
@@ -177,7 +198,7 @@ async fn two_tasks_read_each_others_files_before_writing_disjoint_paths(
 	assert_eq!(evidence[0].expected_version, Some(one));
 	assert_eq!(evidence[0].current_version, three);
 	// Replaying the committed operation also succeeds after its input is stale.
-	published(
+	let four = published(
 		f.publish(
 			&seed,
 			BaseVersion::Version(two),
@@ -187,13 +208,18 @@ async fn two_tasks_read_each_others_files_before_writing_disjoint_paths(
 		)
 		.await,
 	);
-	assert_eq!(
-		published(
-			f.publish(&left, BaseVersion::Version(two), "a", Some("b"), op)
-				.await
-		),
-		three
-	);
+	let replay = f
+		.publish(&left, BaseVersion::Version(two), "a", Some("b"), op)
+		.await;
+	let db::Publication::Published { version } = replay else {
+		panic!("{replay:?}")
+	};
+	assert_eq!(version.version, three);
+	assert_eq!(version.paths, ["a"]);
+	let mut access = Access::begin(&f.store, &f.identity).await.unwrap();
+	let (drive, _) = db::drive(&mut access, &f.node, false).await.unwrap();
+	assert_eq!(drive.head, four);
+	access.finish(Ok(())).await.unwrap();
 }
 
 #[rstest::rstest]

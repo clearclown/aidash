@@ -195,9 +195,11 @@ fn csv_merge(texts: [&str; 3], key: Option<&str>) -> Result<Vec<u8>, K> {
 
 fn notebook(texts: [&str; 3]) -> Result<Vec<u8>, K> {
 	fn split(mut doc: Value) -> Result<(Value, Vec<String>, BTreeMap<String, Value>), K> {
-		if doc["nbformat"].as_u64() != Some(4)
-			|| doc["nbformat_minor"].as_u64().is_none_or(|n| n < 5)
-		{
+		let major = doc["nbformat"].as_u64().ok_or(K::FormatParseFailure)?;
+		let minor = doc["nbformat_minor"]
+			.as_u64()
+			.ok_or(K::FormatParseFailure)?;
+		if (major, minor) < (4, 5) {
 			return Err(K::NotebookMissingCellIds);
 		}
 		let cells = doc
