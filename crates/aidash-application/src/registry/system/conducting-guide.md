@@ -34,9 +34,19 @@ The document is JSON. It names the structure in `shape` and also writes it out. 
 ```json
 {
   "participants": [
-    { "id": "dev", "agent": "backend-dev@1.3.0", "role": "Add the export endpoint the request describes, with tests, and report what the tests showed.", "tools": ["shell", "apply_patch", "file_read"], "secrets": [], "why": "It maintains this service and holds the build tools the work needs." }
+    {
+      "id": "dev",
+      "agent": "backend-dev@1.3.0",
+      "role": "Add the export endpoint the request describes, with tests, and report what the tests showed.",
+      "tools": ["shell", "apply_patch", "file_read"],
+      "secrets": [],
+      "why": "It maintains this service and holds the build tools the work needs."
+    }
   ],
-  "shape": { "one": "dev", "why": "One line of thought: every step needs the detail of the one before, and the change touches the same files throughout." },
+  "shape": {
+    "one": "dev",
+    "why": "One line of thought: every step needs the detail of the one before, and the change touches the same files throughout."
+  },
   "threads": [],
   "entry_points": ["dev"],
   "exit_points": ["dev"],
