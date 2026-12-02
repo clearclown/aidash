@@ -371,7 +371,7 @@ pub struct PythonSession {
 	pub run_id: String,
 	pub socket_path: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct ChangeLogChunk {
 	pub data: String,
 	pub next_offset: u64,

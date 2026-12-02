@@ -44,6 +44,12 @@ pub(crate) struct ScratchList {
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
+pub(crate) struct ChangePage {
+	pub generation: i64,
+	pub offset: u64,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
 pub(crate) struct ScratchLimits {
 	pub ceilings: ScratchCeilings,
 	pub tenant_hosts: HostAllowlist,

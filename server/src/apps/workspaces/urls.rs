@@ -62,6 +62,8 @@ pub fn url_patterns() -> UnifiedRouter {
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(scratch::read)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(scratch::changes)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(scratch::settings)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(scratch::add_member)

@@ -158,3 +158,45 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 	}
 	Ok(response)
 }
+
+/// Check membership on both sides of the Runner read, closing each transaction before network I/O.
+pub(crate) async fn changes(
+	f: &Federation,
+	actor: Actor,
+	id: Uuid,
+	page: super::super::serializers::scratch::ChangePage,
+) -> Result<Value> {
+	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
+	let Actor::Subject(identity) = actor else {
+		return Err(Error::Forbidden);
+	};
+	let authorize = || async {
+		let mut access = Access::begin(&f.store, &identity).await?;
+		let mut services = NativeScratchServices {
+			policy: &f.config.scratch_policy,
+		};
+		let mut scope = ScratchAdapter {
+			access: &mut access,
+			services: &mut services,
+			person_override: None,
+		};
+		let result = app::read(&mut scope, id, Utc::now())
+			.await
+			.map_err(Error::from);
+		let space = access.finish(result).await?;
+		if space.wipe_pending() || space.wipe_generation != page.generation {
+			return Err(Error::Conflict(
+				"Scratch Space contents changed; refresh the list".into(),
+			));
+		}
+		Ok(())
+	};
+	authorize().await?;
+	let runner = crate::bootstrap::operation_runner(&f.store)?;
+	let chunk = runner.change_log(&id.to_string(), page.offset, 65536).await;
+	authorize().await?;
+	let chunk = chunk.map_err(|_| {
+		Error::Conflict("System Changes are unavailable while the Execution Pod is offline".into())
+	})?;
+	Ok(serde_json::to_value(chunk)?)
+}

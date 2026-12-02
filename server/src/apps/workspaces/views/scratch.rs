@@ -46,6 +46,19 @@ pub async fn read(
 ) -> ViewResult<Response> {
 	crate::http::json(execute(&runtime, actor, Operation::Read(id)).await)
 }
+#[get(
+	"/api/scratch-spaces/{id}/system-changes",
+	name = "scratch-system-changes",
+	auth = "protected"
+)]
+pub async fn changes(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+	Query(page): Query<super::super::serializers::scratch::ChangePage>,
+) -> ViewResult<Response> {
+	crate::http::json(super::super::services::scratch::changes(&runtime, actor, id, page).await)
+}
 #[put(
 	"/api/scratch-spaces/{id}/settings",
 	name = "scratch-settings",

@@ -1,4 +1,12 @@
 {
+  "systemChanges": "システム変更",
+  "systemChangesRunFilter": "Run ID で絞り込み",
+  "systemChangesUnavailable": "Execution Pod から変更履歴を取得できませんでした。",
+  "systemChangesEmpty": "読み込み済みの履歴に該当する変更はありません。",
+  "systemChangesGap": "記録の欠落",
+  "systemChangesCandidates": "候補の Run",
+  "systemChangesUnknown": "帰属不明",
+  "systemChangesLoad": "続きを読み込む",
   "taskGoal": "ゴール",
   "workingFiles": "作業ファイル",
   "transactionParticipant": "参加ノード",

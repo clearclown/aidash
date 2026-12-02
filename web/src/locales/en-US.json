@@ -1,4 +1,12 @@
 {
+  "systemChanges": "System changes",
+  "systemChangesRunFilter": "Filter by Run ID",
+  "systemChangesUnavailable": "The Execution Pod could not provide its change history.",
+  "systemChangesEmpty": "No matching changes in the loaded records.",
+  "systemChangesGap": "Recording gap",
+  "systemChangesCandidates": "Candidate Runs",
+  "systemChangesUnknown": "Unattributed",
+  "systemChangesLoad": "Load more records",
   "taskGoal": "Goal",
   "workingFiles": "Working files",
   "transactionParticipant": "Participant",
