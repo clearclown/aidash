@@ -272,13 +272,20 @@ async fn end_incarnation(
 	Ok(())
 }
 
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum PodEnd {
+	Lost,
+	Stopped,
+}
+
 pub(crate) async fn renew(
 	tx: &mut dyn TransactionExecutor,
 	pod: Uuid,
 	generation: i64,
 	now: DateTime<Utc>,
 	ready: bool,
-	stopped: bool,
+	ended: Option<PodEnd>,
 ) -> Result<bool> {
 	let Some(mut p) = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(pod))
@@ -294,8 +301,13 @@ pub(crate) async fn renew(
 		return Ok(false);
 	}
 	let live = p.lease_expires_at.is_some_and(|d| d > Utc::now());
-	if !live || stopped {
-		end_incarnation(tx, &mut p, if stopped { "stopped" } else { "lost" }).await?;
+	if !live || ended.is_some() {
+		let state = if live && matches!(ended, Some(PodEnd::Stopped)) {
+			"stopped"
+		} else {
+			"lost"
+		};
+		end_incarnation(tx, &mut p, state).await?;
 		return Ok(false);
 	}
 	p.lease_expires_at = p.lease_expires_at.max(Some(now + LEASE_DURATION));
@@ -327,7 +339,7 @@ struct Renewal {
 	generation: i64,
 	ready: bool,
 	#[serde(default)]
-	stopped: bool,
+	ended: Option<PodEnd>,
 }
 
 pub(crate) async fn maintain(store: &Store) -> Result<()> {
@@ -367,7 +379,7 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 			row.generation,
 			at,
 			row.ready,
-			row.stopped,
+			row.ended,
 		)
 		.await?
 		{
@@ -393,8 +405,14 @@ pub(crate) mod pool;
 
 #[async_trait::async_trait]
 impl aidash_application::scratch::space_base::TaskPodDirectory for Store {
-	async fn expires_at(&self, fence: ExecutionFence) -> aidash_application::Result<i64> {
-		current_deadline(self, fence).await.map_err(Into::into)
+	async fn expires_at(
+		&self,
+		fence: ExecutionFence,
+		cleanup: bool,
+	) -> aidash_application::Result<i64> {
+		current_deadline(self, fence, cleanup)
+			.await
+			.map_err(Into::into)
 	}
 
 	async fn placements(
@@ -472,24 +490,47 @@ async fn lookup(
 		.await
 		.map_err(DbError::from)?
 	{
-		let layer = TaskLayer::objects()
-			.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(DbError::from)?
-			.pop()
-			.ok_or(Error::Forbidden)?;
-		let version = SpaceBaseVersion::objects()
-			.filter(SpaceBaseVersion::field_id().eq(layer.base_version_id))
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(DbError::from)?
-			.pop()
-			.ok_or(Error::Forbidden)?;
-		placements.push(to_binding(&pod, &layer, version)?);
+		placements.push(pinned_placement(&mut *tx, &pod).await?);
 	}
 	tx.commit().await?;
 	Ok(placements)
+}
+
+async fn pinned_placement(
+	tx: &mut dyn TransactionExecutor,
+	pod: &TaskPod,
+) -> Result<TaskPlacement> {
+	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.ok_or(Error::Forbidden)?;
+	let version = SpaceBaseVersion::objects()
+		.filter(SpaceBaseVersion::field_id().eq(layer.base_version_id))
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.ok_or(Error::Forbidden)?;
+	to_binding(pod, &layer, version)
+}
+
+pub(crate) async fn existing(
+	tx: &mut dyn TransactionExecutor,
+	space: Uuid,
+	task: Uuid,
+) -> Result<TaskPlacement> {
+	let pod = TaskPod::objects()
+		.filter(TaskPod::field_scratch_space_id().eq(space))
+		.filter(TaskPod::field_task_id().eq(Some(task)))
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.ok_or_else(|| Error::NotFound("Task Pod".into()))?;
+	pinned_placement(tx, &pod).await
 }
 
 mod bases;
@@ -661,7 +702,7 @@ pub(crate) async fn purge_space(
 	Ok(())
 }
 
-async fn current_deadline(store: &Store, fence: ExecutionFence) -> Result<i64> {
+async fn current_deadline(store: &Store, fence: ExecutionFence, cleanup: bool) -> Result<i64> {
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 	use reinhardt::query::{
 		Expr, ExprTrait as _, JoinType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
@@ -696,7 +737,8 @@ async fn current_deadline(store: &Store, fence: ExecutionFence) -> Result<i64> {
 	let now = Utc::now();
 	let deadline = deadline
 		.ok_or_else(|| Error::Conflict("stale Task Pod generation".into()))?
-		.unwrap_or(now + LEASE_DURATION);
+		.or_else(|| cleanup.then_some(now + LEASE_DURATION))
+		.ok_or_else(|| Error::Conflict("Task Pod lease is inactive".into()))?;
 	if deadline <= now {
 		return Err(Error::Conflict("expired Task Pod lease".into()));
 	}

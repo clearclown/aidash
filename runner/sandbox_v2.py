@@ -12,7 +12,7 @@ from helper_protocol import HELPER_PROTOCOL
 from pod_base import (
     _PR_SET_DUMPABLE, OPERATION_DIRECTORY, OUTPUT_DIRECTORY, SCRATCH_ROOT,
     bootstrap, bootstrap_ready, chroot_command, drop_user_capabilities,
-    enter_user_root, save_image_environment,
+    enter_user_root,
 )
 
 def run_admission_probe(root, docker_enabled, kind, targets):

@@ -199,7 +199,10 @@ class TaskPods:
             marker = self.root / pod / 'placement.json'
             previous = json.loads(marker.read_bytes()) if marker.exists() else None
             tombstone = marker.parent / 'retired.json'
-            if tombstone.exists() and json.loads(tombstone.read_bytes()) >= binding['pod_generation']:
+            if (
+                tombstone.exists()
+                and json.loads(tombstone.read_bytes()) >= binding['pod_generation']
+            ):
                 raise ExecutionPodError('stale_generation', 'Task Pod placement retired')
             key = (pod, binding['pod_generation'])
             if path in ('/v2/base/has', '/v2/base/chunk'):
@@ -399,13 +402,15 @@ class TaskPods:
         for marker in self.root.glob('*/placement.json'):
             binding = json.loads(marker.read_bytes())
             journal = marker.parent / allocation_key(binding)
-            if (journal / 'stopped.json').is_file():
+            stopped = journal / 'stopped.json'
+            if stopped.is_file():
+                reason = json.loads(stopped.read_bytes()).get('reason')
                 rows.append(
                     {
                         'pod_id': binding['pod_id'],
                         'generation': binding['pod_generation'],
                         'ready': False,
-                        'stopped': True,
+                        'ended': 'lost' if reason == 'pod_lost' else 'stopped',
                     }
                 )
         return {
@@ -434,7 +439,17 @@ class TaskPods:
                 time.sleep(max(0.1, 10 - (time.monotonic() - started)))
 
         def idle():
+            from base_transfer import expire_transfers
+
             while True:
+                try:
+                    expire_transfers(self.root / 'base-transfer', time.time() - 3600)
+                except OSError as exc:
+                    print(
+                        'Space Base staging cleanup failed: ' + str(exc),
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 for controller in list(self.controllers.values()):
                     if controller.backend.binding['task_id'] is None:
                         continue
@@ -502,7 +517,14 @@ def select_image_source(runner, config):
         try:
             deadline = time.monotonic() + 90
             while time.monotonic() < deadline:
-                phase = runner.kube_json(['get', 'pod', name, '-o', 'json'])['status'].get('phase')
+                try:
+                    phase = (
+                        runner.kube_json(['get', 'pod', name, '-o', 'json'])
+                        .get('status', {})
+                        .get('phase')
+                    )
+                except (RuntimeError, ValueError, TimeoutError):
+                    break
                 if phase == 'Succeeded':
                     return 'imageVolume'
                 if phase == 'Failed':

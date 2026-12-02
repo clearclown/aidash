@@ -3377,8 +3377,12 @@ print(json.dumps(r))'''
         scratch = settings['scratch_space_id']
         name = scratch_resource_name(scratch)
         with self._space_lock(scratch):
-            if self._get('pvc', self.config.get('claim_name', name)) is None:
+            claim = self._get('pvc', self.config.get('claim_name', name))
+            if claim is None:
                 return {'cleared': True}
+            if 'placement' in settings:
+                settings = dict(settings, capacity_bytes=quantity_bytes(claim['spec']['resources']['requests']['storage']),
+                                cpu=1, memory_bytes=2 << 30)
             self.ensure(settings)
             return self.file_operation('clear_thread', {
                 'scratch_space_id': scratch, 'thread_id': request['thread_id'],

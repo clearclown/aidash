@@ -33,6 +33,7 @@ def binding():
         manifest_bytes=2,
     )
 
+
 class TaskPodTests(TestCase):
     def setUp(self):
         self.folder = TemporaryDirectory()
@@ -43,7 +44,6 @@ class TaskPodTests(TestCase):
         mock = patch(target, value)
         mock.start()
         self.addCleanup(mock.stop)
-
 
     def test_cache_reuses_image_across_spaces_and_evicts_only_after_last_pin(self):
         root = self.root / 'cache'
@@ -91,13 +91,19 @@ class TaskPodTests(TestCase):
             data = json.dumps({name: sha(b'expected')}).encode()
             with self.assertRaises(ValueError):
                 cache.space(
-                    str(uuid4()), sha(data), data, lambda _: nullcontext(io.BytesIO(b'wrong')), set()
+                    str(uuid4()),
+                    sha(data),
+                    data,
+                    lambda _: nullcontext(io.BytesIO(b'wrong')),
+                    set(),
                 )
         assert not list((self.root / 'metadata').glob('*.json'))
 
     def test_staging_retries_and_verifies_before_publication(self):
         data = b'new file'
-        request = dict(digest=sha(data), offset=0, complete=False, data=base64.b64encode(data).decode())
+        request = dict(
+            digest=sha(data), offset=0, complete=False, data=base64.b64encode(data).decode()
+        )
         for _ in range(2):
             assert receive(self.root, '/v2/base/chunk', request)
         assert not receive(self.root, '/v2/base/has', request)
@@ -252,3 +258,66 @@ class TaskPodTests(TestCase):
         assert manager.renewals()['pods'] == [
             {'pod_id': task['pod_id'], 'generation': 1, 'ready': True}
         ]
+
+    def test_pool_retirement_fences_a_delayed_first_warm(self):
+        from execution_pod import ExecutionPodError
+
+        manager = TaskPods(SimpleNamespace(root=self.root))
+        row = dict(pod_id=str(uuid4()), scratch_space_id=str(uuid4()), generation=2)
+        assert manager.pool(dict(row, action='retire')) == {'retired': True}
+        with self.assertRaisesRegex(ExecutionPodError, 'retired'):
+            manager.pool(dict(row, action='warm'))
+
+    def test_lease_confirmation_rejects_expired_and_unbounded_deadlines(self):
+        from execution_pod import ExecutionPodError
+
+        manager = TaskPods(SimpleNamespace(root=self.root))
+        key = (str(uuid4()), 1)
+        with patch('task_pods.time.time', return_value=100):
+            manager.confirm(key, 125)
+            manager.confirm(key, 110)
+            self.assertEqual(manager.deadlines[key], 125)
+            for deadline in (100, 132, None):
+                with self.assertRaises(ExecutionPodError):
+                    manager.confirm(key, deadline)
+
+    def test_storage_profile_follows_the_claim_volume(self):
+        from layer_checkpoint import local_disk
+
+        spec = {'claimRef': {'uid': 'claim'}, 'local': {'path': '/volume'}}
+        controller = SimpleNamespace(config={}, _get=lambda *_: {'spec': spec})
+        claim = {'spec': {'volumeName': 'local-volume'}, 'metadata': {'uid': 'claim'}}
+        self.assertTrue(local_disk(controller, claim))
+        del spec['local']
+        spec['csi'] = {'driver': 'network.csi.test'}
+        self.assertFalse(local_disk(controller, claim))
+        spec['csi']['driver'] = 'topolvm.io'
+        self.assertTrue(local_disk(controller, claim))
+        controller.config['storage_profile'] = 'network'
+        self.assertFalse(local_disk(controller, claim))
+
+    def test_delta_preserves_file_modes_links_and_extended_attributes(self):
+        import os
+        import tarfile
+        from layer_checkpoint import archive
+
+        content = self.root / 'file'
+        content.write_bytes(b'delta')
+        content.chmod(0o640)
+        os.link(content, self.root / 'hard-link')
+        (self.root / 'link').symlink_to('file')
+        data = io.BytesIO()
+        with (
+            patch.object(os, 'listxattr', create=True, return_value=['user.demo']),
+            patch.object(os, 'getxattr', create=True, return_value=b'value'),
+        ):
+            archive(self.root, data)
+        data.seek(0)
+        with tarfile.open(fileobj=data) as tar:
+            self.assertEqual(tar.extractfile('./file').read(), b'delta')
+            self.assertEqual(tar.getmember('./file').mode, 0o640)
+            self.assertTrue(tar.getmember('./hard-link').islnk())
+            self.assertEqual(tar.getmember('./link').linkname, 'file')
+            self.assertEqual(
+                tar.getmember('./file').pax_headers['AIDASH.xattr.user.demo'], 'dmFsdWU='
+            )

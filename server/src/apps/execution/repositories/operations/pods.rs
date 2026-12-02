@@ -81,6 +81,7 @@ async fn context(
 	tenant: &str,
 	run: Uuid,
 	task: Uuid,
+	allocate: bool,
 ) -> NativeResult<PodContext> {
 	let image = &store
 		.capabilities
@@ -94,15 +95,26 @@ async fn context(
 		.control_pool
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
-	let binding = crate::apps::execution::repositories::task_pods::place(
-		store,
-		&mut placement_tx,
-		tenant,
-		space.id,
-		task,
-		&settings,
-	)
-	.await?;
+	let binding = if allocate {
+		crate::apps::execution::repositories::task_pods::place(
+			store,
+			&mut placement_tx,
+			tenant,
+			space.id,
+			task,
+			&settings,
+		)
+		.await?
+	} else {
+		Some(
+			crate::apps::execution::repositories::task_pods::existing(
+				&mut *placement_tx,
+				space.id,
+				task,
+			)
+			.await?,
+		)
+	};
 	let Some(binding) = binding else {
 		placement_tx.commit().await?;
 		return Err(NativeError::QueueLimit);
@@ -142,7 +154,7 @@ pub(crate) async fn tool_context(
 	access: &mut Access,
 	run: &RunMetadata,
 ) -> Result<Option<PodContext>> {
-	context_for_tool(store, access, run).await
+	context_for_tool(store, access, run, true).await
 }
 
 /// A detached file call keeps the Scratch Space membership stable through settlement.
@@ -151,13 +163,14 @@ pub(crate) async fn settle_file_context(
 	access: &mut Access,
 	run: &RunMetadata,
 ) -> Result<Option<PodContext>> {
-	context_for_tool(store, access, run).await
+	context_for_tool(store, access, run, false).await
 }
 
 async fn context_for_tool(
 	store: &Store,
 	access: &mut Access,
 	run: &RunMetadata,
+	allocate: bool,
 ) -> Result<Option<PodContext>> {
 	if store.capabilities.0.runner.is_none() {
 		return Ok(None);
@@ -176,7 +189,16 @@ async fn context_for_tool(
 		return Err(NativeError::Forbidden.into());
 	}
 	Ok(Some(
-		context(store, &policy, &space, &tenant, run.id, run.task_id).await?,
+		context(
+			store,
+			&policy,
+			&space,
+			&tenant,
+			run.id,
+			run.task_id,
+			allocate,
+		)
+		.await?,
 	))
 }
 
@@ -389,6 +411,7 @@ impl PodOperationRepository for Repository<'_> {
 			&operation.tenant,
 			operation.run_id,
 			task,
+			operation.state == "prepared",
 		)
 		.await?;
 		tx.commit().await?;

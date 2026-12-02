@@ -57,6 +57,7 @@ pub trait TaskPodDirectory: Send + Sync {
 	async fn expires_at(
 		&self,
 		fence: aidash_domain::scratch::execution_pod::ExecutionFence,
+		cleanup: bool,
 	) -> Result<i64>;
 
 	async fn placements(

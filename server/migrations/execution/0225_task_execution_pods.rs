@@ -116,7 +116,7 @@ pub(super) fn migration() -> Migration {
 				},
 				Constraint::Unique {
 					name: "execution_task_layers_task_key".into(),
-					columns: vec!["tenant".into(), "scratch_space_id".into(), "task_id".into()],
+					columns: vec!["tenant".into(), "task_id".into()],
 				},
 				Constraint::Unique {
 					name: "execution_task_layers_binding_key".into(),

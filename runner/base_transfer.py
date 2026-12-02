@@ -14,9 +14,50 @@ from node_cache import digest, manifest_files
 from runner_journal import sync_directory
 
 
+@contextmanager
+def active_transfer(folder):
+    while True:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        except FileNotFoundError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            # An expiration may have removed this directory while we waited.
+            if os.fstat(fd).st_nlink == 0:
+                continue
+            os.utime(fd)
+            yield
+            return
+        finally:
+            os.close(fd)
+
+
+def expire_transfers(root, older_than):
+    for folder in root.glob('*/*'):
+        try:
+            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        except FileNotFoundError:
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            if os.fstat(fd).st_mtime < older_than:
+                shutil.rmtree(folder)
+        finally:
+            os.close(fd)
+
+
 def receive(folder, route, request):
+    with active_transfer(folder):
+        return receive_chunk(folder, route, request)
+
+
+def receive_chunk(folder, route, request):
     """A retry may restart a transfer or repeat the last accepted chunk."""
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     checksum = digest(request['digest'])
     target = folder / checksum
     if route == '/v2/base/has':
@@ -60,6 +101,11 @@ def append_chunk(folder, target, checksum, request):
 
 
 def materialize(backend, guard, request, folder):
+    with active_transfer(folder):
+        send_version(backend, guard, request, folder)
+
+
+def send_version(backend, guard, request, folder):
     version = request['version']
     manifest = (folder / version).read_bytes()
     files = manifest_files(manifest, version)

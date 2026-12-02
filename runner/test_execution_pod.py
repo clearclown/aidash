@@ -682,9 +682,9 @@ class ExecutionPodHttpTest(unittest.TestCase):
         pods = SimpleNamespace(ensure=Mock(side_effect=ExecutionPodError('pod_updating', 'retry shortly')))
         from task_pod_fixtures import settings_for_task
         placement = settings_for_task({'scratch_space_id': 'http'})['placement']
-        runner.task_pods = SimpleNamespace(request=lambda _task, path, body, dispatch: dispatch(runner.execution_pods, path, body))
         server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-        server.runner = SimpleNamespace(token='x' * 32, execution_pods=pods)
+        task_pods = SimpleNamespace(request=lambda _task, path, body, dispatch: dispatch(pods, path, body))
+        server.runner = SimpleNamespace(token='x' * 32, execution_pods=pods, task_pods=task_pods)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:

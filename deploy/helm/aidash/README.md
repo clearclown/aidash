@@ -391,7 +391,8 @@ or `nodeCache` to select the cache directly.
 
 The cache backend requires containerd, its node-side `ctr` binary, the privileged
 node guard and writable space under `/var/lib/aidash-node-cache` on each execution
-node. The guard uses the image kubelet pulled with the Pod's image credentials.
+node. Set `execution.paths.ctr` to the absolute path of the node's containerd CLI.
+The guard uses the image kubelet pulled with the Pod's image credentials.
 Images and Space Base versions occupy separate directories under the release's
 cache root. They share `execution.pods.nodeCacheBytes`, which defaults to 200 GiB
 per node. Eviction removes the least recently used unpinned entries first.

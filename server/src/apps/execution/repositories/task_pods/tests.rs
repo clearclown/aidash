@@ -5,6 +5,7 @@ use aidash_domain::{capabilities::Digest, nodes::DeploymentId};
 use reinhardt::query::{
 	Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
+use sha2::Digest as _;
 
 #[rstest::rstest]
 #[tokio::test]
@@ -63,19 +64,26 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	assert!(allocate(Uuid::new_v4()).await.is_none());
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	assert!(
-		!renew(&mut *tx, a.fence.pod_id, 7, Utc::now(), true, false)
+		!renew(&mut *tx, a.fence.pod_id, 7, Utc::now(), true, None)
 			.await
 			.unwrap()
 	);
 	assert!(
-		renew(&mut *tx, a.fence.pod_id, 1, Utc::now(), true, false)
+		renew(&mut *tx, a.fence.pod_id, 1, Utc::now(), true, None)
 			.await
 			.unwrap()
 	);
 	assert!(
-		!renew(&mut *tx, a.fence.pod_id, 1, Utc::now(), false, true)
-			.await
-			.unwrap()
+		!renew(
+			&mut *tx,
+			a.fence.pod_id,
+			1,
+			Utc::now(),
+			false,
+			Some(PodEnd::Stopped)
+		)
+		.await
+		.unwrap()
 	);
 	tx.commit().await.unwrap();
 	let resumed = allocate(first_task).await.unwrap();
@@ -97,4 +105,98 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 			.unwrap(),
 		expected
 	);
+
+	let file = b"pinned file";
+	let hash = Digest::from_bytes(sha2::Sha256::digest(file).into());
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	bases::store_content(
+		&store,
+		&mut tx,
+		"acme",
+		hash,
+		file.len() as u64,
+		Box::pin(std::io::Cursor::new(file)),
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let next = SpaceBaseManifest::new([("dir/file".to_string(), hash)].into()).unwrap();
+	let next_digest = store
+		.publish("acme", space, Some(expected), &next)
+		.await
+		.unwrap();
+	let second_task = Uuid::new_v4();
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let bigger = ExecutionPodSettings {
+		cpu: 2,
+		memory_bytes: 4 << 30,
+		..settings.clone()
+	};
+	let second = place(&store, &mut tx, "acme", space, second_task, &bigger)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(second.base_manifest, next_digest.to_string());
+	assert_ne!(resumed.layer_id, second.layer_id);
+	assert_eq!(
+		existing(&mut *tx, space, first_task)
+			.await
+			.unwrap()
+			.base_manifest,
+		expected.to_string()
+	);
+	assert!(
+		expand(&mut *tx, "acme", space, second_task, 21 << 30, 40 << 30)
+			.await
+			.is_err()
+	);
+	expand(&mut *tx, "acme", space, second_task, 21 << 30, 41 << 30)
+		.await
+		.unwrap();
+	assert_eq!(
+		layer_bytes(&mut *tx, second.layer_id).await.unwrap(),
+		21 << 30
+	);
+	tx.commit().await.unwrap();
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let spare = Uuid::new_v4();
+	let now = Utc::now();
+	let pooled = TaskPod::build()
+		.id(spare)
+		.tenant("acme".into())
+		.scratch_space_id(space)
+		.task_id(None)
+		.layer_id(None)
+		.generation(1)
+		.state("pooled".to_string())
+		.image(settings.image.clone())
+		.cpu_millis(1000)
+		.memory_bytes(2 << 30)
+		.storage_bytes(20 << 30)
+		.lease_expires_at(Some(now + LEASE_DURATION))
+		.last_active_at(now)
+		.finish();
+	TaskPod::objects()
+		.insert_with_executor(&mut *tx, &pooled)
+		.await
+		.unwrap();
+	let third = Uuid::new_v4();
+	let third_settings = ExecutionPodSettings {
+		cpu: 3,
+		memory_bytes: 6 << 30,
+		capacity_bytes: 61 << 30,
+		..settings
+	};
+	let claimed = place(&store, &mut tx, "acme", space, third, &third_settings)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(claimed.fence.pod_id, spare);
+	assert_eq!(claimed.layer_id, spare);
+	assert_eq!(claimed.fence.task_id, third);
+	tx.commit().await.unwrap();
+	let other_scope = db.tenant("other").await;
+	let mut tx = store.control_pool.begin(&other_scope).await.unwrap();
+	assert!(existing(&mut *tx, space, first_task).await.is_err());
+	tx.commit().await.unwrap();
 }
