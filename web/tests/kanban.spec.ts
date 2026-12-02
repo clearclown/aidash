@@ -98,6 +98,7 @@ for (const conducted of [false, true]) {
     context,
   }) => {
     await setup(page, { subject: true, locale: "en-US" });
+    if (!conducted) await page.setViewportSize({ width: 390, height: 844 });
     await context.grantPermissions(["clipboard-read", "clipboard-write"]);
     const empty = { cards: [], next_cursor: null };
     await page.route("**/api/nodes/default-node/kanban", (route) =>
@@ -144,3 +145,28 @@ for (const conducted of [false, true]) {
     ).toBeVisible();
   });
 }
+
+test("the administrator context never requests Node cards", async ({
+  page,
+}) => {
+  await setup(page, { administrator: true, locale: "en-US" });
+  const reads: string[] = [];
+  page.on("request", (request) => {
+    if (
+      new URL(request.url()).pathname.endsWith("/kanban") &&
+      request.resourceType() === "fetch"
+    )
+      reads.push(request.url());
+  });
+  await page.goto("/graph");
+  await expect(page).toHaveURL(/\/kanban$/);
+  await expect(
+    page.getByText(
+      "Tenant content is not available to a Deployment Administrator.",
+    ),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Kanban", exact: true }),
+  ).toHaveCount(0);
+  expect(reads).toEqual([]);
+});

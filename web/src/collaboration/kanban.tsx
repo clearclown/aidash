@@ -1,6 +1,7 @@
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../components/ui/button";
-import { Alert, useI18n } from "../ui";
+import { Alert } from "../components/patterns";
+import { useI18n } from "../ui";
 import { transportGeneration } from "../transport";
 import {
   columns,
@@ -59,6 +60,8 @@ function CardColumn({ node, column, open }: Props & { column: Column }) {
   return (
     <section
       aria-labelledby={`column-${column}`}
+      // Each column is a keyboard destination, including empty columns.
+      // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
       tabIndex={0}
       className="min-w-0 rounded-lg border border-border bg-muted/30 p-3 focus-visible:outline-ring"
     >

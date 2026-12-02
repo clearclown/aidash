@@ -98,7 +98,6 @@ export async function resolveChoice(choice: ModelChoice): Promise<TaskModel> {
         tags: [],
         languages: [],
         capabilities: [],
-        skills: [],
         schema: {},
       },
       { headers: { "Idempotency-Key": choice.registrationKey } },
