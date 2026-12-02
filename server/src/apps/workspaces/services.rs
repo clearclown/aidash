@@ -22,5 +22,7 @@ pub mod migration_backfill;
 pub(crate) mod node_scratch_backfill;
 pub(crate) mod scratch;
 
+pub(crate) mod card_number_backfill;
 pub(crate) mod thread_backfill;
+pub mod thread_retention;
 pub(crate) mod workspace_scratch_backfill;

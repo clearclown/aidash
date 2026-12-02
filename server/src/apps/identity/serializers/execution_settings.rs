@@ -10,6 +10,7 @@ pub struct TenantExecutionSettings {
 	/// Consecutive Lease Recoveries before a Crash Loop Failure: 1 to 20, 5 by
 	/// default.
 	pub lease_recovery_limit: u32,
+	pub archived_thread_retention_days: u32,
 	pub revision: i64,
 	pub updated_at: Option<DateTime<Utc>>,
 	pub updated_by: Option<String>,
@@ -21,6 +22,7 @@ pub struct TenantExecutionSettings {
 #[serde(deny_unknown_fields)]
 pub struct TenantExecutionSettingsUpdate {
 	pub lease_recovery_limit: u32,
+	pub archived_thread_retention_days: Option<u32>,
 	pub expected_revision: i64,
 }
 
@@ -31,6 +33,7 @@ impl From<crate::apps::identity::repositories::execution_settings::Stored>
 		Self {
 			lease_recovery_limit: stored.lease_recovery_limit,
 			revision: stored.revision,
+			archived_thread_retention_days: stored.archived_thread_retention_days,
 			updated_at: stored.updated_at,
 			updated_by: stored.updated_by,
 		}

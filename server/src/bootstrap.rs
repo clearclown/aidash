@@ -704,6 +704,14 @@ impl RuntimeTasks {
 							{
 								tracing::warn!(%error, "Tenant purge sweep failed");
 							}
+							if let Err(error) =
+								crate::apps::workspaces::services::thread_retention::sweep(
+									&retention,
+								)
+								.await
+							{
+								tracing::warn!(%error,"Thread retention sweep failed");
+							}
 							if let Err(error) = crate::apps::identity::services::node_purge::sweep(
 								&retention,
 								audit_retention_days,

@@ -35,6 +35,9 @@ fn subnode_read_only(context: &serde_json::Value, id: &serde_json::Value) -> boo
 /// condition that `/duty_id` exists names exactly the Duty Threads.
 pub fn attributes(id: Uuid, owner: &ThreadOwner) -> serde_json::Value {
 	let mut attributes = json!({"owner":owner.owner,"thread_id":id});
+	if owner.conducted {
+		attributes["conducted"] = true.into();
+	}
 	if let Some(duty) = owner.duty_id {
 		attributes["duty_id"] = json!(duty);
 	}
@@ -111,11 +114,16 @@ pub async fn decision(
 	}
 	let mut allowed = decision.allowed;
 	let person = !scope.inherited() && !scope.reads_for_run();
+	let member_readable = owner.is_some_and(|row| row.conducted);
+	let member_only = member_readable && owner.is_some_and(|row| row.owner != subject);
 	let administrator = owner.is_some() && node_administrator_reads(action, &decision, person);
 	let mut decisions = vec![(input, decision)];
-	if administrator {
+	if administrator || (allowed && member_only) {
 		let node = scope.thread_node_resource(id).await?;
-		let input = node_administer(subject, node, scope.environment().clone());
+		let mut input = node_administer(subject, node, scope.environment().clone());
+		if member_readable {
+			input.action = "node.use".into();
+		}
 		let mut administers = scope.snapshot().bundle.evaluate(&input);
 		administers.revision = scope.snapshot().revision;
 		allowed = administers.allowed;
