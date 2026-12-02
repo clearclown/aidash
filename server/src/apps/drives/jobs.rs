@@ -1,5 +1,6 @@
 //! Scratch Space publication plans and resumable, digest-addressed transfers.
-use super::{repository as db, tools::MAINTENANCE};
+mod reconcile;
+use super::{dependencies, repository as db, tools::MAINTENANCE};
 use crate::apps::execution::repositories::capability_objects::{PendingObject, SealedObject};
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_application::{
@@ -30,6 +31,14 @@ use uuid::Uuid;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Plan {
+	/// Freeze the managed observations when accepting the call. Later reads by
+	/// the same Run belong to its next publication, including during a retry.
+	#[serde(default)]
+	dependencies: Vec<Uuid>,
+	#[serde(default)]
+	control_revision: i64,
+	#[serde(default)]
+	csv_keys: BTreeMap<String, String>,
 	node: String,
 	base: PublishBase,
 	changes: Vec<Change>,
@@ -73,7 +82,7 @@ pub(super) async fn publish(
 		return access.finish(Err(Error::Forbidden)).await;
 	}
 	if let Some(existing) = load(access.tx.as_mut(), &tenant, operation).await? {
-		let value = status_value(access.tx.as_mut(), &existing).await;
+		let value = status_value(&mut access, &existing).await;
 		return access.finish(value).await;
 	}
 	let requester = requester(access.tx.as_mut(), &tenant, run.task_id, &grant.person).await?;
@@ -98,7 +107,7 @@ pub(super) async fn publish(
 		return access.finish(Err(Error::Forbidden)).await;
 	}
 	if let Some(existing) = load(access.tx.as_mut(), &tenant, operation).await? {
-		let value = status_value(access.tx.as_mut(), &existing).await;
+		let value = status_value(&mut access, &existing).await;
 		return access.finish(value).await;
 	}
 	let mut changes = Vec::new();
@@ -150,7 +159,19 @@ pub(super) async fn publish(
 			}
 		}
 	}
+	for (path, key) in &input.csv_keys {
+		if !paths.contains(path) || !path.to_ascii_lowercase().ends_with(".csv") || key.is_empty() {
+			return access
+				.finish(Err(Error::Invalid(
+					"csv_keys must name selected CSV files and nonempty columns".into(),
+				)))
+				.await;
+		}
+	}
 	let plan = Plan {
+		control_revision: run.control_revision,
+		dependencies: dependencies::observations(access.tx.as_mut(), &tenant, run.id).await?,
+		csv_keys: input.csv_keys,
 		node: node.to_string(),
 		base: normalize_base(input.base_version)?,
 		changes,
@@ -408,17 +429,25 @@ pub(super) async fn status(access: &mut Access, run: &Run, id: Uuid) -> Result<V
 	if drive.id != job.drive_id {
 		return Err(Error::Forbidden);
 	}
-	status_value(access.tx.as_mut(), &job).await
+	status_value(access, &job).await
 }
 
-async fn status_value(tx: &mut dyn TransactionExecutor, job: &Job) -> Result<Value> {
+async fn status_value(access: &mut Access, job: &Job) -> Result<Value> {
 	if let Some(result) = &job.result {
-		return Ok(serde_json::from_str(result)?);
+		let value: Value = serde_json::from_str(result)?;
+		if let Some(evidence) = value.get("evidence") {
+			dependencies::authorize_evidence(
+				access,
+				&serde_json::from_value::<Vec<_>>(evidence.clone())?,
+			)
+			.await?;
+		}
+		return Ok(value);
 	}
 	let query = db::select("drive_job_blobs", &job.tenant)
 		.and_where(db::col("job_id").eq(Expr::value(job.id)))
 		.to_owned();
-	let complete = db::rows::<Value>(tx, &query).await?.len();
+	let complete = db::rows::<Value>(access.tx.as_mut(), &query).await?.len();
 	let total = job
 		.plan
 		.files
@@ -533,6 +562,28 @@ async fn claim(tx: &mut dyn TransactionExecutor, job: Uuid) -> Result<bool> {
 		.any(|lock| lock.acquired))
 }
 
+/// A control change while a transactional publication was staging invalidates
+/// its original Run authority. Keep the row lock until the manifest commits.
+async fn check_run_fence(tx: &mut dyn TransactionExecutor, job: &Job) -> Result<()> {
+	let query = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("task_executions"))
+		.and_where(db::col("tenant").eq(Expr::value(job.tenant.as_str())))
+		.and_where(db::col("id").eq(Expr::value(job.run_id)))
+		.and_where(db::col("task_id").eq(Expr::value(job.task_id)))
+		.and_where(db::col("control").eq(Expr::value("ACTIVE")))
+		.and_where(db::col("control_revision").eq(Expr::value(job.plan.control_revision)))
+		.and_where(db::col("phase").is_not_in(["FAILED", "CANCELLED"]))
+		.lock(LockType::Share)
+		.to_owned();
+	if db::rows::<Value>(tx, &query).await?.is_empty() {
+		return Err(Error::Conflict(
+			"Drive publication Run authority changed".into(),
+		));
+	}
+	Ok(())
+}
+
 fn process(
 	store: &Store,
 	job: Job,
@@ -571,19 +622,30 @@ fn process(
 		for batch in files.chunks(100) {
 			stage_batch(store, &scope, &job, &context, batch).await?;
 		}
+		let mut prepared = reconcile::prepare(store, &run, &job).await?;
 		let mut access = recheck(store, &run).await?;
 		let current_node = publishing_node(&mut access, &run.metadata()).await?;
-		let (drive, grant) = db::drive(&mut access, &current_node, true).await?;
+		prepared.recheck_goal(&mut access, &run).await?;
+		if !job.plan.dependencies.is_empty() {
+			check_run_fence(access.tx.as_mut(), &job).await?;
+		}
+		let (drive, grant, mut evidence) =
+			dependencies::lock_and_validate(&mut access, &current_node, &job.plan.dependencies)
+				.await?;
 		let result = async {
-			if drive.id != job.drive_id || grant.person != job.author {
+			if drive.id != job.drive_id || grant.person != job.author || !grant.may_request_work {
 				return Err(Error::Forbidden);
 			}
-			let result = db::publish(
+			prepared
+				.revalidate(&mut access, &run, &drive, &grant)
+				.await?;
+			evidence.append(&mut prepared.evidence);
+			let mut result = db::publish_checked(
 				access.tx.as_mut(),
 				&drive,
 				&grant,
-				&job.plan.base,
-				job.plan.changes,
+				&prepared.base,
+				std::mem::take(&mut prepared.changes),
 				db::Provenance {
 					author: &job.author,
 					requester: &job.plan.requester,
@@ -591,8 +653,15 @@ fn process(
 					run_id: Some(job.run_id),
 					operation_id: Some(job.id),
 				},
+				evidence,
 			)
 			.await?;
+			reconcile::describe_write_conflicts(&mut access, &drive, &grant, &job, &mut result)
+				.await?;
+			if matches!(result, db::Publication::Published { .. }) {
+				reconcile::save_keys(access.tx.as_mut(), &drive, &grant, &job.plan.csv_keys)
+					.await?;
+			}
 			db::update(
 				access.tx.as_mut(),
 				"drive_jobs",
@@ -607,17 +676,20 @@ fn process(
 				],
 			)
 			.await?;
-			db::delete(
-				access.tx.as_mut(),
-				"drive_job_blobs",
-				&job.tenant,
-				db::col("job_id").eq(Expr::value(job.id)),
-			)
-			.await?;
+			if matches!(result, db::Publication::Published { .. }) {
+				db::delete(
+					access.tx.as_mut(),
+					"drive_job_blobs",
+					&job.tenant,
+					db::col("job_id").eq(Expr::value(job.id)),
+				)
+				.await?;
+			}
 			Ok(Some(result))
 		}
 		.await;
 		let result = access.finish(result).await?;
+		drop(prepared);
 		lock.commit().await?;
 		Ok(result)
 	})

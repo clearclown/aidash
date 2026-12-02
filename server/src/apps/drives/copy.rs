@@ -246,14 +246,20 @@ async fn admit(store: &Store, access: &mut Access, run: &Run, input: &Copy) -> R
 	}
 	subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
 	let (drive, grant) = db::drive(access, &NodeName::parse(&input.drive.node)?, false).await?;
-	let entry = db::file(
-		access,
-		&drive,
-		&grant,
-		&input.drive.path,
-		input.drive.version,
-	)
-	.await?;
+	let (version, pinned) =
+		super::dependencies::version(access, run, &drive, &grant, input.drive.version, false)
+			.await?;
+	let managed = pinned || input.drive.version.is_some();
+	let path = aidash_domain::drive::path(&input.drive.path)?;
+	let Some(entry) = db::find_file(access, &drive, &grant, path, Some(version)).await? else {
+		if managed {
+			super::dependencies::record(access, run, &drive, path, version, false, &[]).await?;
+			return Ok(Admission::Answer(
+				json!({"status":"absent","path":path,"version":version}),
+			));
+		}
+		return Err(Error::NotFound("Drive file not found".into()));
+	};
 	let pod = pods::settle_file_context(store, access, &metadata)
 		.await?
 		.ok_or_else(|| Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into()))?;
@@ -289,6 +295,18 @@ async fn admit(store: &Store, access: &mut Access, run: &Run, input: &Copy) -> R
 			}
 			Err(error) => return Err(error),
 		}
+	}
+	if managed {
+		super::dependencies::record(
+			access,
+			run,
+			&drive,
+			&entry.file.path,
+			version,
+			false,
+			std::slice::from_ref(&entry),
+		)
+		.await?;
 	}
 	let path = destination(&entry.file.path)?;
 	let digest = crate::registry::digest(&json!([

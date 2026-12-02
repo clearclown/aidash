@@ -262,20 +262,31 @@ pub(super) async fn file(
 	path: &str,
 	version: Option<i64>,
 ) -> Result<Entry> {
+	find_file(access, drive, grant, path, version)
+		.await?
+		.ok_or_else(|| Error::NotFound("Drive file not found".into()))
+}
+
+pub(super) async fn find_file(
+	access: &mut Access,
+	drive: &Drive,
+	grant: &Grant,
+	path: &str,
+	version: Option<i64>,
+) -> Result<Option<Entry>> {
 	let path = drive::path(path)?;
 	if !grant.authority().reads(drive.closed, path) {
 		return Err(Error::Forbidden);
 	}
 	let mut query = snapshot(drive, &grant.tenant, version.unwrap_or(drive.head))?;
 	query.and_where(col("path").eq(Expr::value(path)));
-	let entry = rows::<Entry>(access.tx.as_mut(), &query)
-		.await?
-		.pop()
-		.ok_or_else(|| Error::NotFound("Drive file not found".into()))?;
+	let Some(entry) = rows::<Entry>(access.tx.as_mut(), &query).await?.pop() else {
+		return Ok(None);
+	};
 	if !producer_readable(access, &grant.tenant, drive.id, entry.file.added_in_version).await? {
 		return Err(Error::Forbidden);
 	}
-	Ok(entry)
+	Ok(Some(entry))
 }
 
 pub(super) async fn versions(
@@ -329,8 +340,14 @@ fn entries_query(drive: &Drive, tenant: &str) -> SelectStatement {
 #[serde(tag = "status", rename_all = "snake_case")]
 #[schemars(rename = "DrivePublication")]
 pub enum Publication {
-	Published { version: VersionRef },
-	Conflict { paths: Vec<String> },
+	Published {
+		version: VersionRef,
+	},
+	Conflict {
+		paths: Vec<String>,
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		evidence: Vec<super::dependencies::Evidence>,
+	},
 }
 
 #[derive(Clone, Copy)]
@@ -354,6 +371,18 @@ pub(super) async fn publish(
 	base: &PublishBase,
 	changes: Vec<Change>,
 	provenance: Provenance<'_>,
+) -> Result<Publication> {
+	publish_checked(tx, drive, grant, base, changes, provenance, Vec::new()).await
+}
+
+pub(super) async fn publish_checked(
+	tx: &mut dyn TransactionExecutor,
+	drive: &Drive,
+	grant: &Grant,
+	base: &PublishBase,
+	changes: Vec<Change>,
+	provenance: Provenance<'_>,
+	evidence: Vec<super::dependencies::Evidence>,
 ) -> Result<Publication> {
 	let mut paths = BTreeSet::new();
 	for change in &changes {
@@ -383,8 +412,30 @@ pub(super) async fn publish(
 			});
 		}
 	}
+	let current = path_states(tx, drive, tenant, &changes).await?;
+	let conflicts = aidash_application::drive::conflicts(drive.head, base, &current, &changes);
+	if !conflicts.is_empty() || !evidence.is_empty() {
+		let paths = conflicts
+			.into_iter()
+			.chain(evidence.iter().map(|e| e.path.clone()))
+			.collect::<BTreeSet<_>>()
+			.into_iter()
+			.collect();
+		return Ok(Publication::Conflict { paths, evidence });
+	}
+	let delta = ManifestDelta { changes, current };
+	let version = write_manifest(tx, drive, tenant, delta, provenance).await?;
+	Ok(Publication::Published { version })
+}
+
+pub(super) async fn path_states(
+	tx: &mut dyn TransactionExecutor,
+	drive: &Drive,
+	tenant: &str,
+	changes: &[Change],
+) -> Result<BTreeMap<String, PathState>> {
 	let mut current = BTreeMap::new();
-	let paths: Vec<_> = paths.into_iter().collect();
+	let paths: Vec<_> = changes.iter().map(Change::path).collect();
 	for batch in paths.chunks(10_000) {
 		let mut query = entries_query(drive, tenant);
 		query
@@ -404,13 +455,7 @@ pub(super) async fn publish(
 			);
 		}
 	}
-	let conflicts = aidash_application::drive::conflicts(drive.head, base, &current, &changes);
-	if !conflicts.is_empty() {
-		return Ok(Publication::Conflict { paths: conflicts });
-	}
-	let delta = ManifestDelta { changes, current };
-	let version = write_manifest(tx, drive, tenant, delta, provenance).await?;
-	Ok(Publication::Published { version })
+	Ok(current)
 }
 
 async fn write_manifest(

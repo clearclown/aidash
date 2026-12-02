@@ -409,6 +409,12 @@ pub enum ReadRepresentation {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, reinhardt::Validate)]
 #[serde(deny_unknown_fields)]
 pub struct ToolFileRead {
+	/// Pin this Drive version (or the current head) for subsequent managed reads by this Run.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub pin_snapshot: Option<bool>,
+	/// Return the authorized manifest below drive.path and track its membership at the pinned version.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub snapshot_prefix: Option<bool>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub drive: Option<aidash_domain::drive::FileLocation>,
 	/// Only `reference_documents`: read one of your Reference Documents by the
