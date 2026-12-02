@@ -83,7 +83,8 @@ test("semantic dashboard configures, searches, reconfigures and deletes persiste
     name: { en: "Semantic fixture embedding", ja: "意味検索の確認用埋め込み" },
     description: { en: "Local semantic provider" },
     config: {
-      provider: "openai",
+      // A Keyless embedding names openai_compatible (#1169).
+      provider: "openai_compatible",
       endpoint,
       model: "semantic-fixture",
       model_version: "v1",

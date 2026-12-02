@@ -21,6 +21,8 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("retry_at", FieldType::TimestampTz).with_not_null(false),
 			],
 			constraints: vec![
+				// Every Tenant-owned table references the Tenant root.
+				Constraint::ForeignKey { name: "drive_index_requests_tenant_fkey".into(), columns: vec!["tenant".into()], referenced_table: "tenants".into(), referenced_columns: vec!["name".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::ForeignKey { name: "drive_index_requests_drives_fkey".into(), columns: vec!["tenant".into(), "drive_id".into()], referenced_table: "drives".into(), referenced_columns: vec!["tenant".into(), "id".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::Unique { name: "drive_index_requests_version_key".into(), columns: vec!["drive_id".into(), "version".into()] },
 			],
@@ -42,6 +44,8 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("vector", FieldType::Jsonb).with_not_null(true),
 			],
 			constraints: vec![
+				// Every Tenant-owned table references the Tenant root.
+				Constraint::ForeignKey { name: "drive_passages_tenant_fkey".into(), columns: vec!["tenant".into()], referenced_table: "tenants".into(), referenced_columns: vec!["name".into()], on_delete: ForeignKeyAction::NoAction, on_update: ForeignKeyAction::NoAction, deferrable: None },
 				Constraint::Unique { name: "drive_passages_content_key".into(), columns: vec!["tenant".into(), "digest".into(), "embedding_key".into(), "ordinal".into()] },
 			],
 			without_rowid: None,

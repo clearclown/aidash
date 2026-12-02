@@ -609,7 +609,7 @@ enum TextSource {
 	/// A Drive text file in the Tenant's blob store.
 	Blob { digest: String, size: u64 },
 	/// A document's extracted text, held on the Runner until released.
-	Held(aidash_application::capabilities::extraction::Held),
+	Held(Box<aidash_application::capabilities::extraction::Held>),
 }
 
 struct Prepared {
@@ -921,7 +921,7 @@ async fn prepare(
 		let held = extraction::extract_held(store, tenant, &mut source).await?;
 		let state = held.extracted.summary.state.clone();
 		return Ok(if held.text_bytes().is_some() {
-			Body::Text(TextSource::Held(held))
+			Body::Text(TextSource::Held(Box::new(held)))
 		} else {
 			extraction::release(store, tenant, &held).await;
 			Body::Skip(format!("its text could not be extracted: {state}"))

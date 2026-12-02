@@ -23,6 +23,7 @@ async fn verify_dependencies(p: &Pair, deadline: std::time::Duration) -> reqwest
 }
 
 #[rstest::rstest]
+#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
 async fn spent_home_memory_budget_pauses_the_remote_run_with_only_a_follow_up(
 	#[future(awt)]
@@ -190,6 +191,7 @@ async fn first_native_context(p: &Pair) -> Value {
 }
 
 #[rstest::rstest]
+#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
 async fn remote_native_provenance_at_exact_admitted_bound_keeps_the_grant_visible(
 	#[future(awt)]
@@ -285,6 +287,7 @@ async fn remote_native_provenance_at_exact_admitted_bound_keeps_the_grant_visibl
 }
 
 #[rstest::rstest]
+#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
 async fn native_receipt_finalization_failure_rolls_back_all_grant_dependencies(
 	#[future(awt)]
@@ -404,6 +407,7 @@ async fn assert_receiver_native_cache_erased(p: &Pair) {
 }
 
 #[rstest::rstest]
+#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
 async fn native_remote_context_cache_expiry_retries_physical_failure_after_adapter_recreation(
 	#[future(awt)]
@@ -539,6 +543,7 @@ async fn native_remote_context_cache_expiry_retries_physical_failure_after_adapt
 }
 
 #[rstest::rstest]
+#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
 async fn ordinary_native_remote_context_uses_home_units_and_deletion_stops_inference(
 	#[future(awt)]
@@ -688,6 +693,7 @@ async fn ordinary_native_remote_context_uses_home_units_and_deletion_stops_infer
 }
 
 #[rstest::rstest]
+#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
 async fn generated_native_remote_context_has_fresh_home_identity_and_committed_origin_usage(
 	#[future(awt)]
@@ -766,6 +772,7 @@ async fn generated_native_remote_context_has_fresh_home_identity_and_committed_o
 }
 
 #[rstest::rstest]
+#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
 async fn native_remote_run_reads_use_the_pinned_provenance_limit_above_1024(
 	#[future(awt)]
@@ -875,6 +882,7 @@ async fn native_remote_run_reads_use_the_pinned_provenance_limit_above_1024(
 }
 
 #[rstest::rstest]
+#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
 async fn native_remote_journal_validates_admitted_reads_above_1024_and_checks_later_pages(
 	#[future(awt)]

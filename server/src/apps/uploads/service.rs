@@ -253,7 +253,7 @@ pub(crate) async fn terminate(access: &mut Access, id: Uuid) -> Result<()> {
 		access.tx.as_mut(),
 		UPLOADS,
 		&tenant,
-		col("id").eq(Expr::value(id)).into(),
+		col("id").eq(Expr::value(id)),
 	)
 	.await
 }
@@ -345,11 +345,6 @@ impl Drop for Registered {
 	fn drop(&mut self) {
 		tasks().remove(&self.0);
 	}
-}
-
-/// Whether an assembly of `id` runs on this replica now.
-pub(crate) fn running(id: Uuid) -> bool {
-	tasks().contains_key(&id)
 }
 
 /// The assembly task of `id`: the one already running here, or a new one.
@@ -511,13 +506,7 @@ async fn assemble_once(store: &Store, tenant: &str, id: Uuid) -> Result<Step> {
 		let object = match pending.seal(Some(&row.sha256)).await {
 			Ok(object) => sealed.insert(object),
 			Err(Error::Conflict(code)) if code == "OBJECT_INTEGRITY" => {
-				db::delete(
-					tx.as_mut(),
-					UPLOADS,
-					tenant,
-					col("id").eq(Expr::value(id)).into(),
-				)
-				.await?;
+				db::delete(tx.as_mut(), UPLOADS, tenant, col("id").eq(Expr::value(id))).await?;
 				return Ok(Step::DigestMismatch);
 			}
 			Err(error) => return Err(error),
@@ -534,7 +523,7 @@ async fn assemble_once(store: &Store, tenant: &str, id: Uuid) -> Result<Step> {
 			tx.as_mut(),
 			PARTS,
 			tenant,
-			col("upload_id").eq(Expr::value(id)).into(),
+			col("upload_id").eq(Expr::value(id)),
 		)
 		.await?;
 		Ok(Step::Verified(Row {
