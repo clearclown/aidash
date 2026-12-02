@@ -265,6 +265,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0102_thread_target_kind_state"),
 	("registry", "0103_reference_document_texts"),
 	("registry", "0104_reference_document_text_state"),
+	("registry", "0105_conductor_tools"),
 ];
 
 /// Exclude the content-store cutover to seed legacy data for its migration test.
@@ -390,6 +391,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0102_thread_target_kind_state"),
 	("registry", "0103_reference_document_texts"),
 	("registry", "0104_reference_document_text_state"),
+	("registry", "0105_conductor_tools"),
 ];
 
 /// Goal and Completion Message migrations depend on the Thread and Model Call
@@ -419,6 +421,7 @@ const REGISTRY_PRUNING_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0102_thread_target_kind_state"),
 	("registry", "0103_reference_document_texts"),
 	("registry", "0104_reference_document_text_state"),
+	("registry", "0105_conductor_tools"),
 ];
 
 const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
@@ -599,7 +602,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0104_reference_document_text_state"]);
+	assert_eq!(head("registry"), ["0105_conductor_tools"]);
 	assert_eq!(head("identity"), ["0132_conductor_model"]);
 	assert_eq!(head("execution"), ["0207_reopen_judge"]);
 	assert_eq!(head("knowledge"), ["0068_drive_index_files_state"]);
@@ -2941,6 +2944,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("registry", "0102_thread_target_kind_state"),
 			("registry", "0103_reference_document_texts"),
 			("registry", "0104_reference_document_text_state"),
+			("registry", "0105_conductor_tools"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -5681,6 +5685,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0201_retire_area_holds"),
 	("registry", "0103_reference_document_texts"),
 	("registry", "0104_reference_document_text_state"),
+	("registry", "0105_conductor_tools"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
