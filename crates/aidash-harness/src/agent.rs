@@ -164,6 +164,15 @@ impl<'a> Executor<'a> {
 					retry_after,
 				})
 			}
+			Err(Error::Port(source))
+				if source
+					.downcast_ref::<aidash_application::ports::capabilities::execution_pod::PodOutage>(
+					)
+					.is_some_and(|outage| !outage.may_have_run) =>
+			{
+				store.invocation_not_delivered(run, token, key).await?;
+				Err(Error::Port(source))
+			}
 			Err(error) if error.answer_may_be_lost() => {
 				store.invocation_answer_lost(run, token, key).await?;
 				Err(error)

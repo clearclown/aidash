@@ -156,9 +156,10 @@ impl RunnerHttp {
 				message: message.into(),
 			});
 		}
-		serde_json::from_value(value)
-			.map_err(aidash_application::Error::from)
-			.map_err(Into::into)
+		serde_json::from_value(value).map_err(|_| ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::RunnerProtocolMismatch,
+			message: format!("Runner response for {path} does not match the expected protocol"),
+		})
 	}
 	/// Stop a Background process through `path` and wait until the Runner shows
 	/// it ended: a stop route answers `stopping` as soon as it signals the

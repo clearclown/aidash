@@ -55,6 +55,7 @@ pub enum ExecutionPodErrorCode {
 	FileTimeLimit,
 	FileIoUnavailable,
 	FileProtocolMismatch,
+	RunnerProtocolMismatch,
 	FileHelperFailed,
 	PatchReceiptUnavailable,
 	PodUpdating,
@@ -108,6 +109,7 @@ impl ExecutionPodErrorCode {
 			| RunnerDiskFull
 			| FileTimeLimit
 			| FileIoUnavailable
+			| RunnerProtocolMismatch
 			| FileProtocolMismatch
 			| FileHelperFailed
 			| PatchReceiptUnavailable
@@ -177,6 +179,7 @@ impl From<&str> for ExecutionPodErrorCode {
 			"scratch_disk_full" => Self::ScratchDiskFull,
 			"file_time_limit" => Self::FileTimeLimit,
 			"file_io_unavailable" => Self::FileIoUnavailable,
+			"runner_protocol_mismatch" => Self::RunnerProtocolMismatch,
 			"file_protocol_mismatch" => Self::FileProtocolMismatch,
 			"file_helper_failed" => Self::FileHelperFailed,
 			"patch_receipt_unavailable" => Self::PatchReceiptUnavailable,
@@ -235,6 +238,7 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 			Self::ScratchDiskFull => "scratch_disk_full",
 			Self::FileTimeLimit => "file_time_limit",
 			Self::FileIoUnavailable => "file_io_unavailable",
+			Self::RunnerProtocolMismatch => "runner_protocol_mismatch",
 			Self::FileProtocolMismatch => "file_protocol_mismatch",
 			Self::FileHelperFailed => "file_helper_failed",
 			Self::PatchReceiptUnavailable => "patch_receipt_unavailable",
