@@ -28,3 +28,47 @@ const base = (id: string) =>
   "/api/threads/" + encodeURIComponent(id) + "/topology";
 export const readTopology = (id: string, signal?: AbortSignal) =>
   apiFetch<Snapshot>(base(id), { signal });
+export type MarkKind =
+  | "topology_update"
+  | "topology_request"
+  | "question"
+  | "failure"
+  | "verdict";
+export type Mark = {
+  id: string;
+  at: string;
+  kind: MarkKind;
+  summary: string;
+  request?: string;
+  reasons?: string[];
+  snapshot: Snapshot;
+};
+export type Replay = { started_at: string; initial: Snapshot; events: Mark[] };
+// The history read must project every frame under the viewer's current authority.
+export async function readReplay(
+  id: string,
+  signal: AbortSignal,
+): Promise<Replay> {
+  const path = base(id) + "/history";
+  type Page = Replay & { next_cursor?: string | null };
+  const first = await apiFetch<Page>(path, { signal });
+  const events = [...first.events],
+    seen = new Set<string>();
+  let cursor = first.next_cursor;
+  while (cursor) {
+    if (seen.has(cursor)) throw new Error("Repeated replay cursor");
+    seen.add(cursor);
+    const page = await apiFetch<Page>(
+      path + "?" + new URLSearchParams({ cursor }),
+      { signal },
+    );
+    events.push(...page.events);
+    cursor = page.next_cursor;
+  }
+  return {
+    ...first,
+    events: [...new Map(events.map((e) => [e.id, e])).values()].sort(
+      (a, b) => Date.parse(a.at) - Date.parse(b.at),
+    ),
+  };
+}

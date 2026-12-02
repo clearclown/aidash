@@ -1,0 +1,156 @@
+import { useState, useEffect } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { transportGeneration } from "../transport";
+import { useI18n } from "../ui";
+import { readReplay } from "./api";
+import { TopologyFrame } from "./picture";
+import type { Topology } from "./document";
+export function changedElements(before?: Topology, after?: Topology) {
+  if (!after) return [];
+  const old = new Map(
+    [...(before?.participants ?? []), ...(before?.threads ?? [])].map((el) => [
+      el.id,
+      el,
+    ]),
+  );
+  const ids = [...after.participants, ...after.threads]
+    .filter((el) => JSON.stringify(old.get(el.id)) !== JSON.stringify(el))
+    .map((el) => el.id);
+  if (JSON.stringify(before?.shape) !== JSON.stringify(after.shape))
+    ids.push("shape");
+  return ids;
+}
+export function ThreadReplay({
+  id,
+  exchange,
+}: {
+  id: string;
+  exchange: () => void;
+}) {
+  const { t, locale } = useI18n();
+  const history = useQuery({
+    queryKey: ["thread-replay", transportGeneration(), id],
+    queryFn: ({ signal }) => readReplay(id, signal),
+    gcTime: 0,
+    refetchInterval: 2000,
+    retry: false,
+  });
+  const [position, seek] = useState({ at: 0, index: Infinity });
+  const [speed, setSpeed] = useState(60);
+  const [playing, play] = useState(false);
+  const data = history.data;
+  const start = Date.parse(data?.started_at ?? "");
+  const events = data?.events ?? [];
+  const end = events.length ? Date.parse(events[events.length - 1].at) : start;
+  const time = Math.max(start, Math.min(end, position.at));
+  const i = events.reduce(
+    (last, e, i) =>
+      Date.parse(e.at) < time ||
+      (Date.parse(e.at) === time && i <= position.index)
+        ? i
+        : last,
+    -1,
+  );
+  useEffect(() => {
+    if (!playing || history.isError || !Number.isFinite(start) || time >= end)
+      return;
+    const timer = window.setInterval(
+      () =>
+        seek((p) => ({
+          at: Math.min(end, Math.max(start, p.at) + 250 * speed),
+          index: Infinity,
+        })),
+      250,
+    );
+    return () => window.clearInterval(timer);
+  }, [playing, speed, start, end, time, history.isError]);
+  if (history.isError) return <p role="alert">{history.error.message}</p>;
+  if (!data) return <p role="status">{t("loading")}</p>;
+  const mark = events[i],
+    snap = mark?.snapshot ?? data.initial;
+  function step(index: number) {
+    play(false);
+    seek({ at: index < 0 ? start : Date.parse(events[index].at), index });
+  }
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-3">
+        <button disabled={i < 0} onClick={() => step(i - 1)}>
+          {t("topPrevious")}
+        </button>
+        <button disabled={i >= events.length - 1} onClick={() => step(i + 1)}>
+          {t("topNext")}
+        </button>
+        <button
+          disabled={start === end}
+          onClick={() => {
+            if (time >= end) {
+              seek({ at: start, index: -1 });
+              play(true);
+            } else play(!playing);
+          }}
+        >
+          {t(playing && time < end ? "topPause" : "topPlay")}
+        </button>
+        <select
+          aria-label={t("topSpeed")}
+          value={speed}
+          onChange={(e) => setSpeed(Number(e.target.value))}
+        >
+          {[10, 60, 600].map((n) => (
+            <option key={n} value={n}>
+              {n}×
+            </option>
+          ))}
+        </select>
+        <time>{new Date(time).toLocaleString(locale)}</time>
+      </div>
+      <input
+        type="range"
+        className="w-full"
+        aria-label={t("topTime")}
+        min={start}
+        max={end}
+        value={time}
+        onChange={(e) => {
+          play(false);
+          seek({ at: Number(e.target.value), index: Infinity });
+        }}
+      />
+      <ol className="flex flex-wrap gap-2">
+        {events.map((m, n) => (
+          <li key={m.id}>
+            <button
+              aria-pressed={i === n}
+              className="rounded border px-1"
+              onClick={() => step(n)}
+            >
+              {t(m.kind)} · {new Date(m.at).toLocaleTimeString(locale)}
+            </button>
+          </li>
+        ))}
+      </ol>
+      {mark && (
+        <div role="status">
+          <strong>{mark.summary}</strong>
+          {mark.request && <p>{mark.request}</p>}
+          {mark.reasons?.map((why, n) => (
+            <p key={n}>{why}</p>
+          ))}
+        </div>
+      )}
+      <TopologyFrame
+        snapshot={snap}
+        exchange={exchange}
+        changed={
+          mark?.kind === "topology_update"
+            ? changedElements(
+                (events[i - 1]?.snapshot ?? data.initial).topology?.document,
+                snap.topology?.document,
+              )
+            : []
+        }
+      />
+    </div>
+  );
+}

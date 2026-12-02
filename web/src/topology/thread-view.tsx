@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { ThreadReplay } from "./replay";
 import { useQuery } from "@tanstack/react-query";
 import { useI18n } from "../ui";
 import { transportGeneration } from "../transport";
@@ -11,17 +13,28 @@ export function ThreadTopology({
   exchange: () => void;
 }) {
   const { t } = useI18n();
+  const [replay, setReplay] = useState(false);
   const live = useQuery({
     queryKey: ["thread-topology", transportGeneration(), id],
     queryFn: ({ signal }) => readTopology(id, signal),
     retry: false,
-    refetchInterval: 2000,
+    refetchInterval: replay ? false : 2000,
   });
   if (live.isError) return <p role="alert">{live.error.message}</p>;
   if (!live.data) return <p role="status">{t("loading")}</p>;
   return (
     <section className="space-y-3 p-3">
-      <TopologyFrame snapshot={live.data} exchange={exchange} />
+      <button
+        className="rounded border px-2"
+        onClick={() => setReplay(!replay)}
+      >
+        {t(replay ? "topLive" : "topReplay")}
+      </button>
+      {replay ? (
+        <ThreadReplay id={id} exchange={exchange} />
+      ) : (
+        <TopologyFrame snapshot={live.data} exchange={exchange} />
+      )}
     </section>
   );
 }
