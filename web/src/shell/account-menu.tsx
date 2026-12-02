@@ -20,6 +20,7 @@ import { CreateTenantForm, type CreatedTenant } from "../tenancy";
 import { DeletedTenants, type DeletedTenant } from "../tenant-deletion";
 import { useNodes } from "../nodes";
 import { AccountEntries } from "@slots/account-menu";
+import { McpClients, mcpClientsIcon } from "./mcp-clients";
 
 export type Account = {
   name: string;
@@ -302,6 +303,13 @@ export function AccountPanel({ account }: { account: Account }) {
           ))}
         </fieldset>
       </Group>
+      <McpClients
+        group={(label, children) => (
+          <Group label={label} icon={mcpClientsIcon}>
+            {children}
+          </Group>
+        )}
+      />
       <AccountEntries
         provider={account.provider}
         context={account.context}

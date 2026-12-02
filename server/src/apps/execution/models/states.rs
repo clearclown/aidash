@@ -25,6 +25,12 @@ pub enum HumanRequestKind {
 	#[model_enum(value = "MCP_CONNECTION")]
 	#[serde(rename = "MCP_CONNECTION")]
 	McpConnection,
+	#[model_enum(value = "SETTING_REQUEST")]
+	#[serde(rename = "SETTING_REQUEST")]
+	SettingRequest,
+	#[model_enum(value = "BROWSER_HANDOVER")]
+	#[serde(rename = "BROWSER_HANDOVER")]
+	BrowserHandover,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, ModelEnum)]

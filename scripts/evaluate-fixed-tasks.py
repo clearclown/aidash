@@ -360,7 +360,7 @@ def memory_matrix_deterministic(api, experiment, corpus, memory_corpus, model_re
             provider = experiment.register("memory", f"{experiment.prefix}-memory-{variant['id']}",
                                            runner.memory_policy(roles, variant))
             agent = experiment.register("agent", f"{experiment.prefix}-memory-agent-{variant['id']}", {
-                "schema_version": 1, "model": roles["model"], "instructions": "Memory scenario participant.",
+                "model": roles["model"], "instructions": "Memory scenario participant.",
                 "bindings": [{"kind": "memory", "target": experiment.ref(provider["id"]), "narrow": {}}],
                 "remove_default": ["file_search", "file_read"]})
             variants.append((variant, provider, agent))

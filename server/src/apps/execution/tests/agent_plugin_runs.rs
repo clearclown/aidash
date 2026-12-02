@@ -282,7 +282,7 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 			"agent",
 			"research",
 			json!({
-				"schema_version":1,"model":{"id":"model","version":"1.0.0"},
+				"model":{"id":"model","version":"1.0.0"},
 				"instructions":"Use the docs server","bindings":[],
 				"remove_default":["file_search","file_read"],
 				"agent_plugins":[reference],
@@ -321,8 +321,8 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 	)
 	.await;
 	assert_eq!(status, 200, "{thread}");
-	// A Thread created without a conversation has a dedicated space before
-	// its Run reaches worker admission.
+	// Threads work in the Node's shared default Scratch Space (ADR 0162),
+	// which exists before any Run reaches worker admission.
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let (status, spaces) = request(
 		&app,
@@ -338,7 +338,7 @@ async fn world_with(fixture: ApplicationFixture, down: bool, secret: Option<Valu
 			.as_array()
 			.unwrap()
 			.iter()
-			.any(|space| space["name"] == "Plugin work" && space["creator"] == "alice")
+			.any(|space| space["is_default"] == true && space["node"] == node.as_str())
 	);
 	let (status, task) = request(
 		&app,
@@ -1517,6 +1517,10 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 	);
 	let digest = format!("sha256:{}", "0".repeat(64));
 	let now = chrono::Utc::now();
+	// This Stint sorts after the first 100 older Stints, but its only call
+	// sorts before the synthetic calls on the first call page.
+	let single_stint = uuid::Uuid::new_v4();
+	let single_call = uuid::Uuid::new_v4();
 	for _ in 0..101 {
 		calls.values_panic([
 			Expr::value(uuid::Uuid::new_v4()),
@@ -1528,7 +1532,7 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 			Expr::value("fixture"),
 			Expr::value("1"),
 			Expr::value(digest.clone()),
-			Expr::value(now),
+			Expr::value(now + chrono::TimeDelta::hours(1)),
 		]);
 		stints.values_panic([
 			Expr::value(uuid::Uuid::new_v4()),
@@ -1542,17 +1546,41 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 			Expr::value("waiting"),
 		]);
 	}
-	sqlx::query(&calls.to_string(PostgresQueryBuilder))
+	stints.values_panic([
+		Expr::value(single_stint),
+		Expr::value(tenant.clone()),
+		Expr::value(world.run.id),
+		Expr::value(agent),
+		Expr::value(version),
+		Expr::value(node.clone()),
+		Expr::value(now),
+		Expr::value(now),
+		Expr::value("waiting"),
+	]);
+	calls.values_panic([
+		Expr::value(single_call),
+		Expr::value(tenant),
+		Expr::value(node),
+		Expr::value(world.run.id),
+		Expr::value(single_stint),
+		Expr::value("mcp_sampling"),
+		Expr::value("fixture"),
+		Expr::value("1"),
+		Expr::value(digest),
+		Expr::value(now),
+	]);
+	// The single call names a Stint inserted here, so Stints go first.
+	sqlx::query(&stints.to_string(PostgresQueryBuilder))
 		.execute(pool)
 		.await
 		.unwrap();
-	sqlx::query(&stints.to_string(PostgresQueryBuilder))
+	sqlx::query(&calls.to_string(PostgresQueryBuilder))
 		.execute(pool)
 		.await
 		.unwrap();
 	let mut seen_stints = std::collections::BTreeSet::new();
 	let mut seen = std::collections::BTreeSet::new();
-	for (offset, expected_calls) in [(0, 100), (100, 3), (200, 0)] {
+	for (offset, expected_calls) in [(0, 100), (100, 4), (200, 0)] {
 		let (status, page) = request(
 			&world.app,
 			&world.token,
@@ -1580,7 +1608,10 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 			.collect();
 		for stint in stints {
 			let id = stint["id"].as_str().unwrap();
-			assert!(seen_stints.insert(id.to_owned()) || retained_owners.contains(id));
+			assert!(
+				seen_stints.insert(id.to_owned()) || retained_owners.contains(id),
+				"Stint {id} reappeared with no calls at offset {offset}"
+			);
 		}
 		assert!(stints.len() <= 100 + retained_owners.len());
 		if offset == 0 {
@@ -1591,6 +1622,66 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 			assert!(seen.insert(call["id"].as_str().unwrap().to_owned()));
 		}
 	}
+	// Each cursor can be advanced by itself. Equal timestamps within both
+	// streams exercise the ID tie-breaker at the page boundary.
+	let path = format!("/api/executions/{}", world.run.id);
+	let (status, first) = request(&world.app, &world.token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{first}");
+	let mut cursor_calls = std::collections::BTreeSet::new();
+	let mut cursor_stints = std::collections::BTreeSet::new();
+	for (parameter, next, expected_stints, expected_calls) in [
+		(None, None, 102, 100),
+		(
+			Some("stints_after"),
+			Some("next_stints_after"),
+			seen_stints.len() - 102,
+			0,
+		),
+		(
+			Some("model_calls_after"),
+			Some("next_model_calls_after"),
+			1,
+			4,
+		),
+	] {
+		let page = if let (Some(parameter), Some(next)) = (parameter, next) {
+			let cursor = first[next].as_str().unwrap();
+			let cursor =
+				percent_encoding::utf8_percent_encode(cursor, percent_encoding::NON_ALPHANUMERIC);
+			let (status, page) = request(
+				&world.app,
+				&world.token,
+				"GET",
+				&format!("{path}?{parameter}={cursor}"),
+				Value::Null,
+			)
+			.await;
+			assert_eq!(status, 200, "{page}");
+			assert!(page.get("next_stints_after").is_none());
+			assert!(page.get("next_model_calls_after").is_none());
+			page
+		} else {
+			first.clone()
+		};
+		let stints = page["stints"].as_array().unwrap();
+		assert_eq!(stints.len(), expected_stints);
+		let mut call_count = 0;
+		for stint in stints {
+			let id = stint["id"].as_str().unwrap();
+			let calls = stint["model_calls"].as_array().unwrap();
+			assert!(cursor_stints.insert(id.to_owned()) || !calls.is_empty());
+			call_count += calls.len();
+			for call in calls {
+				assert_eq!(stint["id"], call["owner"]["stint_id"]);
+				assert!(cursor_calls.insert(call["id"].as_str().unwrap().to_owned()));
+			}
+		}
+		assert_eq!(call_count, expected_calls);
+	}
+	assert_eq!(cursor_stints, seen_stints);
+	assert_eq!(cursor_calls, seen);
+	assert!(cursor_calls.contains(&single_call.to_string()));
+	assert!(cursor_stints.contains(&single_stint.to_string()));
 	let (url, schema, f) = (world.url.clone(), world.schema.clone(), world.f.clone());
 	drop(world);
 	cleanup(f, &url, &schema).await;
@@ -2019,24 +2110,18 @@ async fn thread_api_binds_a_selected_existing_scratch_space(
 
 	let world = world(fixture, false).await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
-	let (status, spaces) = request(
+	// A person creates a named space and selects it when opening a Thread
+	// (ADR 0162).
+	let (status, space) = request(
 		&world.app,
 		&world.token,
-		"GET",
-		&format!("/api/scratch-spaces?node={node}"),
-		Value::Null,
+		"POST",
+		"/api/scratch-spaces",
+		json!({"node":node,"name":"Plugin work"}),
 	)
 	.await;
-	assert_eq!(status, 200, "{spaces}");
-	let spaces = spaces.as_array().unwrap();
-	let selected: uuid::Uuid = serde_json::from_value(
-		spaces
-			.iter()
-			.find(|space| space["name"] == "Plugin work")
-			.unwrap()["id"]
-			.clone(),
-	)
-	.unwrap();
+	assert_eq!(status, 200, "{space}");
+	let selected: uuid::Uuid = serde_json::from_value(space["id"].clone()).unwrap();
 	let (status, thread) = request(
 		&world.app,
 		&world.token,

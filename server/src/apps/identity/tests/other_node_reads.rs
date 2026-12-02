@@ -270,8 +270,22 @@ async fn world(provider: Provider) -> World {
 		let (status, body) = request(&app, &token, "POST", "/api/authorization/acme/catalog", json!({"node":NodeName::derived("acme"),"entry":{"id":"home-embedding","version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
 		assert_eq!(status, 200, "{body}");
 		let thread = f.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
-		let (status, body) = request(&app, &common::tenant_token(&f.store, "acme").await, "POST", &format!("/api/threads/{thread}/semantic/index"), json!({"expected_revision":0,"spec":{"embedding":embedding,"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":true,"max_sources":100,"max_results":10,"max_result_tokens":4096,"max_input_bytes":32768}})).await;
-		assert_eq!(status, 200, "{body}");
+		// Thread indexes take the Tenant embedding over HTTP; this fixture pins
+		// its own model through the service, as the semantic tests do.
+		let actor = aidash_server::authorization::Authorization {
+			pool: f.store.pool.clone(),
+		}
+		.authenticate(&common::tenant_token(&f.store, "acme").await)
+		.await
+		.unwrap();
+		let configured = aidash_server::semantic::service::configure(
+			&f.store,
+			&actor,
+			thread,
+			serde_json::from_value(json!({"expected_revision":0,"spec":{"embedding":embedding,"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":true,"max_sources":100,"max_results":10,"max_result_tokens":4096,"max_input_bytes":32768}})).unwrap(),
+		)
+		.await;
+		assert!(configured.is_ok(), "{configured:?}");
 	}
 	// The second Node comes from the real route, as a Tenant Administrator uses it.
 	let (status, created) = administer_node(
@@ -960,11 +974,38 @@ async fn establish_delegated_read(world: &World, created: usize) -> Task {
 		"{:?}",
 		receiver.error
 	);
-	let revisions: (i64, i64) = sqlx::query_as("SELECT t.revision, e.task_revision FROM tasks t JOIN authorization_remote_execution e ON e.task_id=t.id WHERE t.id=$1")
-        .bind(delegated.id).fetch_one(world.f.store.pool.fixture_driver()).await.unwrap();
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, JoinType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		TableRef,
+	};
+	let query = Query::select()
+		.column((Alias::new("t"), Alias::new("revision")))
+		.column((Alias::new("e"), Alias::new("task_revision")))
+		.column((Alias::new("e"), Alias::new("grant_id")))
+		.from_as(Alias::new("tasks"), Alias::new("t"))
+		.join(
+			JoinType::InnerJoin,
+			TableRef::table_alias(
+				Alias::new("authorization_remote_execution"),
+				Alias::new("e"),
+			),
+			Expr::col((Alias::new("e"), Alias::new("task_id")))
+				.equals((Alias::new("t"), Alias::new("id"))),
+		)
+		.and_where(Expr::col((Alias::new("t"), Alias::new("id"))).eq(Expr::value(delegated.id)))
+		.to_string(PostgresQueryBuilder);
+	let revisions: (i64, i64, Uuid) = sqlx::query_as(&query)
+		.fetch_one(world.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
 	assert_eq!(
 		revisions.0, revisions.1,
 		"the completed Task stays bound to its grant: {revisions:?}"
+	);
+	assert_eq!(
+		json!(revisions.2),
+		prepared["id"],
+		"delegation must reuse the prepared RequiredHome grant, including for a fixed-model Agent"
 	);
 	let remote_outputs: Vec<(String, Uuid)> = sqlx::query_as(
 		"SELECT resource_kind, resource_id FROM authorization_remote_outputs WHERE thread_id = $1",

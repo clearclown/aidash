@@ -39,8 +39,10 @@ fn run() -> RunMetadata {
 }
 fn input() -> NewTask {
 	NewTask {
+		task_model: None,
 		title: "child".into(),
 		description: "delegated work".into(),
+		goal: None,
 		requirements: json!({"preserved":true}),
 		dependencies: vec![id(2)],
 		parent_id: Some(id(2)),
@@ -129,11 +131,13 @@ fn scope() -> Scope {
 			title: "saved child".into(),
 			description: "saved description".into(),
 			status: TaskStatus::Open,
+			goal: None,
 			requirements: json!({}),
 			owner: None,
 			created_by: "producer".into(),
 			dependencies: vec![],
 			parent_id: Some(id(2)),
+			task_model: None,
 			started_by_duty: None,
 			revision: 1,
 			created_at: Utc::now(),

@@ -1,6 +1,7 @@
 use super::*;
 use aidash_application::ports::capabilities::execution_pod::{
-	CommandRequest, ExecutionPodError, ExecutionPodErrorCode, ExecutionPodRuntime, RunStopReason,
+	CommandRequest, ExecutionPodError, ExecutionPodErrorCode, ExecutionPodRuntime, McpCallRequest,
+	RunStopReason, RunnerTimeout,
 };
 use axum::{
 	Json, Router,
@@ -101,6 +102,42 @@ async fn fixture() -> (Server, RunnerHttp, Arc<Keys>) {
 	};
 	(server, client, keys)
 }
+#[tokio::test(start_paused = true)]
+async fn pod_timeout_remains_a_transport_error_with_route_and_deadline() {
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let endpoint = format!("http://{}", listener.local_addr().unwrap());
+	let app = Router::new().route(
+		"/v2/mcp/call",
+		post(|| async {
+			Response::new(Body::from_stream(futures_util::stream::pending::<
+				std::result::Result<axum::body::Bytes, std::io::Error>,
+			>()))
+		}),
+	);
+	let _server = Server(tokio::spawn(async move {
+		axum::serve(listener, app).await.unwrap()
+	}));
+	let client = RunnerHttp {
+		endpoint,
+		credential_env: "RUNNER_KEY".into(),
+		credentials: Arc::new(Keys(RwLock::new(Some("before-rotation".into())))),
+	};
+	let error = client
+		.mcp_call(&McpCallRequest {
+			operation_id: "fixture".into(),
+			message: json!({"jsonrpc":"2.0","id":1,"method":"tools/call"}),
+			timeout_seconds: 1,
+		})
+		.await
+		.unwrap_err();
+	let ExecutionPodError::Transport(Error::Port(source)) = error else {
+		panic!("the call may already have reached the server: {error:?}");
+	};
+	let timeout = source.downcast_ref::<RunnerTimeout>().unwrap();
+	assert_eq!(timeout.route, "/v2/mcp/call");
+	assert_eq!(timeout.seconds, 16);
+}
+
 #[rstest]
 #[tokio::test]
 async fn payload_bearer_header_and_per_request_credential_rotation_are_preserved() {
@@ -305,7 +342,7 @@ async fn execution_pod_routes_exchange_their_v2_wire_contracts() {
 			"/v2/commands/refuse" => { assert_eq!(body, json!({"operation_id":"op","scratch_space_id":"s","run_id":"r"})); json!({"refused":false,"status":"running"}) },
 			"/v2/background/log" => { assert_eq!(body, json!({"operation_id":"op","stream":"stderr","offset":null,"limit":4})); json!({"data":"AP8=","next_offset":2,"eof":true,"size":2}) },
 			"/v2/files/read" => { assert_eq!(body, json!({"scratch_space_id":"s","path":"a","offset":1,"limit":4})); json!({"data":"/w==","size":2,"next_offset":2,"eof":true}) },
-			"/v2/files/search" => { assert_eq!(body, json!({"scratch_space_id":"s","pattern":"needle","path":null,"glob":null,"regex":false,"max_results":5})); json!({"matches":[{"path":"a","line":2,"text":"needle"}],"truncated":false}) },
+			"/v2/files/search" => { assert_eq!(body, json!({"scratch_space_id":"s","pattern":"needle","path":null,"glob":null,"regex":false,"max_results":5,"after":{"path":"a","line":1},"seconds":5})); json!({"matches":[{"path":"a","line":2,"text":"needle"}],"truncated":true,"next":{"path":"a","line":2}}) },
 			"/v2/files/patch" => { assert_eq!(body, json!({"scratch_space_id":"s","run_id":"r","patch":"patch","claim_id":uuid::Uuid::nil(),"apply":true})); json!({"changed":["a"]}) },
 			"/v2/files/manifest" => { assert_eq!(body, json!({"scratch_space_id":"s","root":".","ignore_files":[".gitignore"],"exclude":[],"include":[],"max_files":4})); json!({"files":[{"path":"a","size":2,"sha256":"digest"}],"skipped_symlinks":["b"],"truncated":false}) },
 			"/v2/previews/start" => { assert_eq!(body, json!({"operation_id":"op","scratch_space_id":"s","run_id":"r","code":"serve","port":8080,"proxy_credential":"secret"})); json!({"operation_id":"op","address":"10.0.0.1:8080"}) },
@@ -343,11 +380,11 @@ async fn execution_pod_routes_exchange_their_v2_wire_contracts() {
 		serde_json::from_value(json!({"scratch_space_id":"s","path":"a","offset":1,"limit":4}))
 			.unwrap();
 	assert_eq!(client.file_read(&read).await.unwrap().data, "/w==");
-	let search: FileSearchRequest = serde_json::from_value(json!({"scratch_space_id":"s","pattern":"needle","path":null,"glob":null,"regex":false,"max_results":5})).unwrap();
-	assert_eq!(
-		client.file_search(&search).await.unwrap().matches[0].line,
-		2
-	);
+	// A search slice continues after a position and says where the next one starts (#1168).
+	let search: FileSearchRequest = serde_json::from_value(json!({"scratch_space_id":"s","pattern":"needle","path":null,"glob":null,"regex":false,"max_results":5,"after":{"path":"a","line":1},"seconds":5})).unwrap();
+	let found = client.file_search(&search).await.unwrap();
+	assert_eq!(found.matches[0].line, 2);
+	assert_eq!(found.next.unwrap().line, 2);
 	let patch: FilePatchRequest =
 		serde_json::from_value(json!({"scratch_space_id":"s","run_id":"r","patch":"patch","claim_id":uuid::Uuid::nil(),"apply":true}))
 			.unwrap();

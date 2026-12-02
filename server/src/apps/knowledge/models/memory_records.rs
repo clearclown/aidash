@@ -40,6 +40,8 @@ pub struct MemoryRemoteRead {
 	pub unit_id: Uuid,
 	#[field(primary_key = true)]
 	pub revision: i64,
+	#[field(null = true)]
+	pub deletion_causes: Option<Json<Vec<Uuid>>>,
 }
 #[model(app_label = "knowledge", table_name = "memory_remote_read_gates")]
 #[derive(Serialize, Deserialize)]
@@ -48,6 +50,8 @@ pub struct MemoryRemoteReadGate {
 	pub grant_id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
+	#[field(null = true)]
+	pub deletion_notices: Option<Json<Vec<aidash_domain::memory::DeletionNotice>>>,
 }
 
 #[model(app_label = "knowledge", table_name = "memory_history")]
@@ -252,6 +256,9 @@ pub struct MemoryModelAttempt {
 	pub provider_usage: Option<Json<Value>>,
 	#[field]
 	pub ordinal: i32,
+	/// Whether the first attempt at this ordinal used keyword fallback for Thread index search.
+	#[field(default = false)]
+	pub thread_index_fallback: bool,
 	/// The Retry Cycle the attempt was charged in (ADR 0057).
 	#[field(default = 0)]
 	pub cycle: i32,
@@ -338,6 +345,11 @@ pub struct MemoryRunRead {
 	pub unit_id: Uuid,
 	#[field(primary_key = true)]
 	pub revision: i64,
+	#[field(null = true)]
+	pub source_references:
+		Option<Json<crate::apps::knowledge::repositories::memory_reads::ReadSources>>,
+	#[field(null = true)]
+	pub deletion_causes: Option<Json<Vec<Uuid>>>,
 }
 
 #[model(app_label = "knowledge", table_name = "memory_run_read_gates")]
@@ -347,6 +359,8 @@ pub struct MemoryRunReadGate {
 	pub run_id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
+	#[field(null = true)]
+	pub deletion_notices: Option<Json<Vec<aidash_domain::memory::DeletionNotice>>>,
 }
 
 #[model(app_label = "knowledge", table_name = "memory_candidate_reviews")]

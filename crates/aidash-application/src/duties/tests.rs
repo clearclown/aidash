@@ -101,7 +101,11 @@ impl DutyScope for Fake {
 	async fn mode_allowed(&mut self, mode: ApprovalMode) -> Result<bool> {
 		Ok(mode != ApprovalMode::Bypass || self.bypass)
 	}
-	async fn require_agent(&mut self, agent: &EntityRef) -> Result<()> {
+	async fn require_agent(
+		&mut self,
+		agent: &EntityRef,
+		_selection: Option<&aidash_domain::TaskModel>,
+	) -> Result<()> {
 		if self
 			.agents
 			.get(&agent.id)
@@ -229,9 +233,11 @@ impl DutyScope for Fake {
 
 fn definition() -> Definition {
 	Definition {
+		task_model: None,
 		title: "Weekly dependency check".into(),
 		mission: "List outdated dependencies.".into(),
 		procedure: "1. Check every manifest.".into(),
+		goal: None,
 		agent: EntityRef {
 			id: "reporter".into(),
 			version: "1.0.0".into(),
@@ -252,6 +258,22 @@ fn alice_in(thread: Uuid) -> Fake {
 	let mut fake = Fake::new("alice");
 	fake.threads.insert(thread);
 	fake
+}
+
+#[rstest]
+#[tokio::test]
+async fn no_duty_is_staffed_by_the_tenant_configurator() {
+	// Arrange
+	let thread = Uuid::new_v4();
+	let mut scope = alice_in(thread);
+	let mut on_configurator = definition();
+	on_configurator.agent.id =
+		aidash_domain::identity::tenant_administration::CONFIGURATOR_ID.into();
+	// Act
+	let refused = register(&mut scope, thread, on_configurator, Origin::Person).await;
+	// Assert: recurring work runs on a dedicated Agent, whoever sets it up.
+	assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+	assert!(scope.duties.is_empty());
 }
 
 #[rstest]
@@ -665,7 +687,7 @@ mod templates {
 		let mut scope = Fake::new("bob");
 		scope.threads.insert(thread);
 		// Act
-		let duty = install_template(&mut scope, thread, &template(), None, source("1.0.0"))
+		let duty = install_template(&mut scope, thread, &template(), None, None, source("1.0.0"))
 			.await
 			.unwrap();
 		// Assert: bob's Duty, with the suggested Agent and the time trigger.
@@ -693,6 +715,7 @@ mod templates {
 			thread,
 			&template(),
 			Some(chosen.clone()),
+			None,
 			source("1.0.0"),
 		)
 		.await
@@ -701,11 +724,13 @@ mod templates {
 		// A suggested Agent this Node never approved is refused, as any is.
 		let mut foreign = template();
 		foreign.agent.as_mut().unwrap().id = "unknown".into();
-		let refused = install_template(&mut scope, thread, &foreign, None, source("1.0.0")).await;
+		let refused =
+			install_template(&mut scope, thread, &foreign, None, None, source("1.0.0")).await;
 		assert!(matches!(refused, Err(Error::Forbidden)), "{refused:?}");
 		// No suggestion and no choice: the person must pick one.
 		foreign.agent = None;
-		let unstaffed = install_template(&mut scope, thread, &foreign, None, source("1.0.0")).await;
+		let unstaffed =
+			install_template(&mut scope, thread, &foreign, None, None, source("1.0.0")).await;
 		assert!(matches!(unstaffed, Err(Error::Invalid(_))), "{unstaffed:?}");
 	}
 
@@ -718,7 +743,8 @@ mod templates {
 			scope.threads.insert(thread);
 			scope.refused.insert(action);
 			let result =
-				install_template(&mut scope, thread, &template(), None, source("1.0.0")).await;
+				install_template(&mut scope, thread, &template(), None, None, source("1.0.0"))
+					.await;
 			assert!(matches!(result, Err(Error::Forbidden)), "{action}");
 			assert!(scope.duties.is_empty());
 		}
@@ -731,7 +757,7 @@ mod templates {
 		let thread = Uuid::new_v4();
 		let mut scope = Fake::new("bob");
 		scope.threads.insert(thread);
-		let duty = install_template(&mut scope, thread, &template(), None, source("1.0.0"))
+		let duty = install_template(&mut scope, thread, &template(), None, None, source("1.0.0"))
 			.await
 			.unwrap();
 		let renamed = update(

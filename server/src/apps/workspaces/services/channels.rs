@@ -22,40 +22,48 @@ impl Channels {
 		input: ChannelMessageInput,
 	) -> Result<ChannelMessage> {
 		crate::http::validate(&input)?;
-		// A File version cited from a Run on another Node is retained there, so
-		// its grant's chain is re-evaluated before this message's transaction.
-		crate::apps::execution::capabilities::services::federation_previews::require_cited_chains(
-			&self.runtime,
-			&self.actor,
-			&input.file_versions,
-		)
-		.await?;
 		let mut lease =
 			Lease::begin_message_create(&self.runtime.store, self.actor.clone(), thread).await?;
-		let result = posting::post(
-			&self.runtime.store,
-			Some(&self.runtime),
-			&mut lease,
-			thread,
-			input,
-		)
+		let result = async {
+			// Serialize Root Task selection with concurrent starts and sends.
+			crate::apps::workspaces::models::Thread::lock_existing(&mut **lease.tx(), thread)
+				.await?;
+			// Like direct execution input, lock the execution before appending
+			// any events so finalization can keep the same lock order.
+			let root =
+				crate::apps::workspaces::repositories::channels::root_execution(&mut lease, thread)
+					.await?;
+			let (mut message, inserted) = posting::post(
+				&self.runtime.store,
+				Some(&self.runtime),
+				&mut lease,
+				thread,
+				input,
+			)
+			.await?;
+			let mut attachments: Vec<_> = message.attachments.iter_mut().collect();
+			super::readability::annotate(
+				&mut lease,
+				thread,
+				self.runtime.config.deployment.as_str(),
+				&mut attachments,
+			)
+			.await?;
+			let delivered = if let Some(root) = root.filter(|_| inserted) {
+				posting::deliver(&self.runtime, &mut lease, root, &message).await?
+			} else {
+				false
+			};
+			Ok((message, delivered))
+		}
 		.await;
-		let result = match result {
-			Ok(mut message) => {
-				let mut attachments: Vec<_> = message.attachments.iter_mut().collect();
-				super::readability::annotate(
-					&mut lease,
-					thread,
-					self.runtime.config.deployment.as_str(),
-					&mut attachments,
-				)
-				.await
-				.map(|()| message)
-			}
-			Err(error) => Err(error),
-		};
-		lease.finish(result).await
+		let (message, delivered) = lease.finish(result).await?;
+		if delivered {
+			self.runtime.notify.notify_waiters();
+		}
+		Ok(message)
 	}
+
 	pub async fn history(
 		&self,
 		thread: Uuid,
@@ -91,13 +99,20 @@ impl Channels {
 		};
 		lease.finish(result).await
 	}
-	pub async fn upload(
+	/// Attach a finished upload (ADR 0168). An upload whose last PATCH could
+	/// not assemble it is assembled first.
+	pub async fn attach_upload(
 		&self,
 		thread: Uuid,
-		input: ChannelAttachmentUploadQuery,
-		body: &[u8],
+		input: ChannelAttachmentFromUpload,
 	) -> Result<ChannelAttachment> {
 		crate::http::validate(&input)?;
+		crate::apps::uploads::views::ensure_assembled(
+			&self.runtime,
+			self.actor.clone(),
+			input.upload_id,
+		)
+		.await?;
 		let mut lease = Lease::begin(
 			&self.runtime.store,
 			self.actor.clone(),
@@ -105,8 +120,7 @@ impl Channels {
 			"message.create",
 		)
 		.await?;
-		let result =
-			attachments::upload(&self.runtime.store, &mut lease, thread, input, body).await;
+		let result = attachments::from_upload(&self.runtime.store, &mut lease, thread, input).await;
 		let result = match result {
 			Ok(mut attachment) => super::readability::annotate(
 				&mut lease,
@@ -144,11 +158,11 @@ impl Channels {
 		.await;
 		lease.finish(result).await
 	}
-	pub async fn download(
+	pub(crate) async fn download(
 		&self,
 		thread: Uuid,
 		attachment: Uuid,
-	) -> Result<(ChannelAttachment, Vec<u8>)> {
+	) -> Result<(ChannelAttachment, attachments::Download)> {
 		let mut lease = Lease::begin(
 			&self.runtime.store,
 			self.actor.clone(),

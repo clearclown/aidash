@@ -1,26 +1,88 @@
 //! HTTP regressions using Reinhardt server, API client, DI and database fixtures.
-use crate::channel_fixtures::{ScopedChannel, client_for, decoded, request, scoped_channel};
+use crate::channel_fixtures::{ScopedChannel, client_for, request, scoped_channel};
 use crate::endpoint::{EndpointFixture, endpoint};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-async fn upload(
+/// Uploads `bytes` through tus 1.0 (ADR 0168), in parts of at most 8 MiB,
+/// and returns the upload id.
+pub(crate) async fn tus_upload(
+	app: &EndpointFixture,
+	token: &str,
+	filename: &str,
+	media_type: &str,
+	bytes: &[u8],
+) -> String {
+	use base64::Engine as _;
+	let encode = |value: &str| base64::engine::general_purpose::STANDARD.encode(value);
+	let client = client_for(&app.server.url, token).await;
+	let created = client
+		.request(http::Method::POST, "/api/uploads")
+		.header("Tus-Resumable", "1.0.0")
+		.header("Upload-Length", bytes.len().to_string())
+		.header(
+			"Upload-Metadata",
+			format!(
+				"filename {},filetype {},sha256 {}",
+				encode(filename),
+				encode(media_type),
+				encode(&aidash_server::capabilities::objects::digest(bytes))
+			),
+		)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(
+		created.status_code(),
+		201,
+		"{}",
+		String::from_utf8_lossy(created.body())
+	);
+	let location = created.header("Location").unwrap().to_owned();
+	let mut offset = 0;
+	for part in bytes.chunks(8 * 1024 * 1024) {
+		let sent = client
+			.request(http::Method::PATCH, &location)
+			.header("Tus-Resumable", "1.0.0")
+			.header("Upload-Offset", offset.to_string())
+			.header("Content-Type", "application/offset+octet-stream")
+			.body(bytes::Bytes::copy_from_slice(part))
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(
+			sent.status_code(),
+			204,
+			"{}",
+			String::from_utf8_lossy(sent.body())
+		);
+		offset += part.len();
+	}
+	location.strip_prefix("/api/uploads/").unwrap().to_owned()
+}
+
+/// Attaches a finished upload to the Thread.
+async fn attach(
 	app: &EndpointFixture,
 	token: &str,
 	thread: &str,
-	key: Uuid,
-	bytes: &[u8],
+	upload_id: &str,
+	description: Option<&str>,
 ) -> (u16, Value) {
-	let path = format!(
-		"/api/threads/{thread}/attachments?filename=evidence.txt&media_type=text%2Fplain&idempotency_key={key}"
-	);
-	let client = client_for(&app.server.url, token).await;
-	decoded(
-		client
-			.post_raw(&path, bytes, "application/octet-stream")
-			.await
-			.unwrap(),
+	request(
+		app,
+		token,
+		"POST",
+		&format!("/api/threads/{thread}/attachments"),
+		json!({"upload_id": upload_id, "description": description}),
 	)
+	.await
+}
+
+/// Uploads `bytes` as `evidence.txt` and attaches them to the Thread.
+async fn upload(app: &EndpointFixture, token: &str, thread: &str, bytes: &[u8]) -> (u16, Value) {
+	let upload_id = tus_upload(app, token, "evidence.txt", "text/plain", bytes).await;
+	attach(app, token, thread, &upload_id, None).await
 }
 
 /// Local blob store file holding an attachment object's content-addressed bytes.
@@ -58,15 +120,26 @@ async fn attachment_upload_is_idempotent_and_download_requires_current_message_a
 		thread,
 	} = Box::pin(scoped_channel).await;
 	let deployment_administrator = app.runtime.config.api_token.clone();
-	let key = Uuid::new_v4();
-	let (status, file) = upload(&app, &alice, &thread, key, b"Source evidence").await;
+	let upload_id = tus_upload(
+		&app,
+		&alice,
+		"evidence.txt",
+		"text/plain",
+		b"Source evidence",
+	)
+	.await;
+	let (status, file) = attach(&app, &alice, &thread, &upload_id, None).await;
 	assert_eq!(status, 200, "{file}");
-	let (status, replay) = upload(&app, &alice, &thread, key, b"Source evidence").await;
+	// Taking the same upload again answers with the same attachment.
+	let (status, replay) = attach(&app, &alice, &thread, &upload_id, None).await;
 	assert_eq!(status, 200, "{replay}");
 	assert_eq!(file["id"], replay["id"]);
 	assert_eq!(
-		upload(&app, &alice, &thread, key, b"Changed bytes").await.0,
-		409
+		attach(&app, &alice, &thread, &Uuid::new_v4().to_string(), None)
+			.await
+			.0,
+		404,
+		"an upload nobody started"
 	);
 	let attachment = file["id"].as_str().unwrap();
 	let message_key = Uuid::new_v4();
@@ -232,7 +305,7 @@ async fn attachments_cannot_be_rebound_or_linked_from_another_channel(
 	let (_, b) = request(&app, &token, "POST", "/api/threads", json!({"title":"B"})).await;
 	let a = a["id"].as_str().unwrap();
 	let b = b["id"].as_str().unwrap();
-	let (status, file) = upload(&app, &token, a, Uuid::new_v4(), b"one").await;
+	let (status, file) = upload(&app, &token, a, b"one").await;
 	assert_eq!(status, 200, "{file}");
 	let attachment = file["id"].as_str().unwrap();
 	let body = |key| json!({"content":"File", "idempotency_key":key,"attachment_ids":[attachment]});
@@ -258,7 +331,7 @@ async fn attachments_cannot_be_rebound_or_linked_from_another_channel(
 			.0,
 		409
 	);
-	let (status, _) = upload(&app, &token, a, Uuid::new_v4(), b"").await;
+	let (status, _) = upload(&app, &token, a, b"").await;
 	assert_eq!(status, 400);
 }
 
@@ -280,8 +353,8 @@ async fn media_only_channel_message_preserves_attachment_order_and_retry_identit
 	)
 	.await;
 	let thread = thread["id"].as_str().unwrap();
-	let (_, first) = upload(&app, &token, thread, Uuid::new_v4(), b"first").await;
-	let (_, second) = upload(&app, &token, thread, Uuid::new_v4(), b"second").await;
+	let (_, first) = upload(&app, &token, thread, b"first").await;
+	let (_, second) = upload(&app, &token, thread, b"second").await;
 	let mut ids = [
 		second["id"].as_str().unwrap(),
 		first["id"].as_str().unwrap(),
@@ -398,35 +471,19 @@ use reinhardt::query::SimpleExpr;
 
 #[rstest::rstest]
 #[tokio::test]
-async fn attachment_upload_accepts_large_files_and_rejects_over_limit(
+async fn attachment_upload_accepts_a_file_larger_than_one_part(
 	#[future] scoped_channel: ScopedChannel,
 ) {
+	// Arrange: past the former 8 MiB cap (#1168 decision 12), in two parts.
 	let ScopedChannel {
 		app, token, thread, ..
 	} = Box::pin(scoped_channel).await;
-	let (status, body) = upload(
-		&app,
-		&token,
-		&thread,
-		Uuid::new_v4(),
-		&vec![b'x'; 1_200_000],
-	)
-	.await;
+	let bytes = vec![b'x'; 9 * 1024 * 1024];
+	// Act
+	let (status, body) = upload(&app, &token, &thread, &bytes).await;
+	// Assert
 	assert_eq!(status, 200, "{body}");
-	let path = format!(
-		"/api/threads/{thread}/attachments?filename=evidence.txt&media_type=text%2Fplain&idempotency_key={}",
-		Uuid::new_v4()
-	);
-	let client = client_for(&app.server.url, &token).await;
-	let response = client
-		.post_raw(
-			&path,
-			&vec![b'x'; 8 * 1024 * 1024 + 1],
-			"application/octet-stream",
-		)
-		.await
-		.unwrap();
-	assert_eq!(response.status_code(), 413);
+	assert_eq!(body["size_bytes"], 9 * 1024 * 1024);
 }
 
 #[rstest::rstest]
@@ -437,7 +494,7 @@ async fn startup_backfills_legacy_bytes_and_replay_keeps_the_same_object(
 	let ScopedChannel {
 		app, token, thread, ..
 	} = Box::pin(scoped_channel).await;
-	let (status, uploaded) = upload(&app, &token, &thread, Uuid::new_v4(), b"legacy bytes").await;
+	let (status, uploaded) = upload(&app, &token, &thread, b"legacy bytes").await;
 	assert_eq!(status, 200, "{uploaded}");
 	let id: Uuid = uploaded["id"].as_str().unwrap().parse().unwrap();
 	// Restore the row to its pre-upgrade representation before restarting.
@@ -476,7 +533,7 @@ async fn startup_backfills_legacy_bytes_and_replay_keeps_the_same_object(
 	assert_eq!(first, second);
 
 	// A corrupt legacy digest fails startup without deleting its original bytes.
-	let (status, corrupt) = upload(&app, &token, &thread, Uuid::new_v4(), b"legacy bad").await;
+	let (status, corrupt) = upload(&app, &token, &thread, b"legacy bad").await;
 	assert_eq!(status, 200, "{corrupt}");
 	let corrupt_id: Uuid = corrupt["id"].as_str().unwrap().parse().unwrap();
 	sqlx::query(
@@ -510,7 +567,7 @@ async fn deleting_a_thread_reclaims_its_attachment_object(#[future] scoped_chann
 	let ScopedChannel {
 		app, token, thread, ..
 	} = Box::pin(scoped_channel).await;
-	let (status, file) = upload(&app, &token, &thread, Uuid::new_v4(), b"delete me").await;
+	let (status, file) = upload(&app, &token, &thread, b"delete me").await;
 	assert_eq!(status, 200, "{file}");
 	let id: Uuid = file["id"].as_str().unwrap().parse().unwrap();
 	let (object_id,): (Uuid,) =
@@ -535,7 +592,7 @@ async fn deleting_a_thread_reclaims_its_attachment_object(#[future] scoped_chann
 		&token,
 		"POST",
 		&format!("/api/threads/{thread}/delete"),
-		json!({"idempotency_key":Uuid::new_v4(), "files":[]}),
+		json!({"idempotency_key":Uuid::new_v4()}),
 	)
 	.await;
 	assert_eq!(status, 200, "{deleted}");
@@ -570,27 +627,18 @@ async fn media_upload_validates_decoded_content_and_records_measurements(
 	let ScopedChannel {
 		app, token, thread, ..
 	} = Box::pin(scoped_channel).await;
-	let client = client_for(&app.server.url, &token).await;
 	async fn send(
-		client: &reinhardt::test::APIClient,
+		app: &EndpointFixture,
+		token: &str,
 		thread: &str,
 		mime: &str,
 		bytes: &[u8],
 	) -> (u16, Value) {
-		let path = format!(
-			"/api/threads/{thread}/attachments?filename=sample&media_type={}&idempotency_key={}",
-			mime.replace('/', "%2F"),
-			Uuid::new_v4()
-		);
-		decoded(
-			client
-				.post_raw(&path, bytes, "application/octet-stream")
-				.await
-				.unwrap(),
-		)
+		let upload_id = tus_upload(app, token, "sample", mime, bytes).await;
+		attach(app, token, thread, &upload_id, None).await
 	}
 	let png = include_bytes!("../../execution/tests/support/media/pixel.png");
-	let (status, body) = send(&client, &thread, "image/png", png).await;
+	let (status, body) = send(&app, &token, &thread, "image/png", png).await;
 	assert_eq!(status, 200, "{body}");
 	let id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
 	let dimensions: (Option<i32>, Option<i32>, Option<i64>) =
@@ -601,7 +649,7 @@ async fn media_upload_validates_decoded_content_and_records_measurements(
 			.unwrap();
 	assert_eq!(dimensions, (Some(1), Some(1), None));
 	let wav = include_bytes!("../../execution/tests/support/media/one-second.wav");
-	let (status, body) = send(&client, &thread, "audio/wav", wav).await;
+	let (status, body) = send(&app, &token, &thread, "audio/wav", wav).await;
 	assert_eq!(status, 200, "{body}");
 	let id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
 	let (duration,): (Option<i64>,) =
@@ -616,34 +664,34 @@ async fn media_upload_validates_decoded_content_and_records_measurements(
 	let total = too_long.len() as u32;
 	too_long[4..8].copy_from_slice(&(total - 8).to_le_bytes());
 	too_long[40..44].copy_from_slice(&(total - 44).to_le_bytes());
-	let (status, refusal) = send(&client, &thread, "audio/wav", &too_long).await;
+	let (status, refusal) = send(&app, &token, &thread, "audio/wav", &too_long).await;
 	assert_eq!(status, 400);
 	assert_eq!(refusal["error"], "MEDIA_TOO_LARGE");
 
-	let (status, refusal) = send(&client, &thread, "image/png", b"\x89PNG\r\n\x1a\nbroken").await;
+	let (status, refusal) = send(
+		&app,
+		&token,
+		&thread,
+		"image/png",
+		b"\x89PNG\r\n\x1a\nbroken",
+	)
+	.await;
 	assert_eq!(status, 400);
 	assert_eq!(refusal["error"], "MEDIA_UNDECODABLE");
 	let oversized = include_bytes!("../../execution/tests/support/media/oversized.png");
-	let (status, refusal) = send(&client, &thread, "image/png", oversized).await;
+	let (status, refusal) = send(&app, &token, &thread, "image/png", oversized).await;
 	assert_eq!(status, 400);
 	assert_eq!(refusal["error"], "MEDIA_TOO_LARGE");
-	let (status, refusal) = send(&client, &thread, "audio/wav", b"RIFF\0\0\0\0WAVEbroken").await;
+	let (status, refusal) = send(
+		&app,
+		&token,
+		&thread,
+		"audio/wav",
+		b"RIFF\0\0\0\0WAVEbroken",
+	)
+	.await;
 	assert_eq!(status, 400);
 	assert_eq!(refusal["error"], "MEDIA_UNDECODABLE");
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn attachment_upload_accepts_eight_mib_through_the_http_stack(
-	#[future] scoped_channel: ScopedChannel,
-) {
-	let ScopedChannel {
-		app, token, thread, ..
-	} = Box::pin(scoped_channel).await;
-	let bytes = vec![b'x'; 8 * 1024 * 1024];
-	let (status, body) = upload(&app, &token, &thread, Uuid::new_v4(), &bytes).await;
-	assert_eq!(status, 200, "{body}");
-	assert_eq!(body["size_bytes"], 8 * 1024 * 1024);
 }
 
 #[rstest::rstest]
@@ -654,7 +702,7 @@ async fn startup_grandfathers_legacy_attachments_above_retained_limit(
 	let ScopedChannel {
 		app, token, thread, ..
 	} = Box::pin(scoped_channel).await;
-	let (status, uploaded) = upload(&app, &token, &thread, Uuid::new_v4(), b"original").await;
+	let (status, uploaded) = upload(&app, &token, &thread, b"original").await;
 	assert_eq!(status, 200, "{uploaded}");
 	let id: Uuid = uploaded["id"].as_str().unwrap().parse().unwrap();
 	let legacy = b"legacy content over quota";
@@ -669,7 +717,10 @@ async fn startup_grandfathers_legacy_attachments_above_retained_limit(
 	.execute(app.runtime.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	let limit = app.runtime.store.capabilities.0.retained_bytes as i64;
+	// The Tenant is at its storage limit (#1168: a Deployment Administrator sets it).
+	let limit = 10_i64 << 30;
+	sqlx::query("INSERT INTO core_capacity_limits (tenant, retained_bytes, revision) SELECT tenant, $1, 1 FROM channel_attachments WHERE id=$2")
+        .bind(limit).bind(id).execute(app.runtime.store.pool.fixture_driver()).await.unwrap();
 	sqlx::query("UPDATE core_quotas SET used_bytes=$1 WHERE tenant=(SELECT tenant FROM channel_attachments WHERE id=$2)")
         .bind(limit).bind(id).execute(app.runtime.store.pool.fixture_driver()).await.unwrap();
 	let mut settings = crate::endpoint::settings_for(&app.database.url);
@@ -724,7 +775,7 @@ async fn metered_storage_counts_stored_attachments_once_and_inline_bytes_separat
 	}
 	let before = sampled(&app, &tenant).await;
 	let bytes = b"stored and metered";
-	let (status, uploaded) = upload(&app, &token, &thread, Uuid::new_v4(), bytes).await;
+	let (status, uploaded) = upload(&app, &token, &thread, bytes).await;
 	assert_eq!(status, 200, "{uploaded}");
 	assert_eq!(sampled(&app, &tenant).await, before + bytes.len() as u64);
 	let id: Uuid = uploaded["id"].as_str().unwrap().parse().unwrap();
@@ -761,18 +812,9 @@ async fn upload_image(
 	thread: &str,
 	description: Option<&str>,
 ) -> (u16, Value) {
-	let path = format!(
-		"/api/threads/{thread}/attachments?filename=photo.png&media_type=image%2Fpng&idempotency_key={}",
-		Uuid::new_v4()
-	);
 	let png = include_bytes!("../../execution/tests/support/media/pixel.png");
-	let client = client_for(&app.server.url, token).await;
-	let (status, uploaded) = decoded(
-		client
-			.post_raw(&path, png, "application/octet-stream")
-			.await
-			.unwrap(),
-	);
+	let upload_id = tus_upload(app, token, "photo.png", "image/png", png).await;
+	let (status, uploaded) = attach(app, token, thread, &upload_id, None).await;
 	match description {
 		Some(text) if status == 200 => {
 			let id = uploaded["id"].as_str().unwrap();
@@ -824,18 +866,25 @@ async fn posted_images_enter_the_index_with_the_description_only_their_writer_ed
 	let bob = crate::endpoint::subject_credential(&app.runtime.store, "acme", "bob").await;
 
 	// Act: configure a text-only index, post a second image, and index both.
+	// Over HTTP an index takes the Tenant's embedding; pin a text-only model
+	// through the service, as the semantic tests do.
 	let spec = json!({"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},
 		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256});
-	let (status, index) = request(
-		&app,
-		&alice,
-		"POST",
-		&format!("/api/threads/{thread}/semantic/index"),
-		json!({"expected_revision":0,"spec":spec}),
+	let actor = aidash_server::authorization::Authorization {
+		pool: app.runtime.store.pool.clone(),
+	}
+	.authenticate(&alice)
+	.await
+	.unwrap();
+	let index = aidash_server::semantic::service::configure(
+		&app.runtime.store,
+		&actor,
+		thread.parse().unwrap(),
+		serde_json::from_value(json!({"expected_revision":0,"spec":spec})).unwrap(),
 	)
 	.await;
-	assert_eq!(status, 200, "{index}");
+	assert!(index.is_ok(), "{index:?}");
 	let backfilled = image_entry(&app, early_id).await;
 	let (status, late) = upload_image(&app, &alice, &thread, None).await;
 	assert_eq!(status, 200, "{late}");
@@ -909,8 +958,7 @@ async fn an_image_leaves_the_index_with_its_thread(#[future] scoped_channel: Sco
 	let ScopedChannel {
 		app, token, thread, ..
 	} = Box::pin(scoped_channel).await;
-	let spec = json!({"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},
-		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
+	let spec = json!({"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256});
 	let (status, index) = request(
 		&app,
@@ -944,7 +992,7 @@ async fn an_image_leaves_the_index_with_its_thread(#[future] scoped_channel: Sco
 		&token,
 		"POST",
 		&format!("/api/threads/{thread}/delete"),
-		json!({"idempotency_key":Uuid::new_v4(), "files":[]}),
+		json!({"idempotency_key":Uuid::new_v4()}),
 	)
 	.await;
 
@@ -961,23 +1009,9 @@ async fn only_an_image_takes_a_description(#[future] scoped_channel: ScopedChann
 	let ScopedChannel {
 		app, token, thread, ..
 	} = Box::pin(scoped_channel).await;
-	let client = client_for(&app.server.url, &token).await;
-	let path = format!(
-		"/api/threads/{thread}/attachments?filename=notes.txt&media_type=text%2Fplain&idempotency_key={}",
-		Uuid::new_v4()
-	);
-	let (status, notes) = decoded(
-		client
-			.post_raw(&path, b"plain notes", "application/octet-stream")
-			.await
-			.unwrap(),
-	);
+	let (status, notes) = upload(&app, &token, &thread, b"plain notes").await;
 	assert_eq!(status, 200, "{notes}");
-	let in_url = format!(
-		"/api/threads/{thread}/attachments?filename=photo.png&media_type=image%2Fpng&idempotency_key={}&description=Words",
-		Uuid::new_v4()
-	);
-	let png = include_bytes!("../../execution/tests/support/media/pixel.png");
+	let described = tus_upload(&app, &token, "notes.txt", "text/plain", b"described notes").await;
 
 	// Act
 	let (text_status, text_refusal) = request(
@@ -991,20 +1025,16 @@ async fn only_an_image_takes_a_description(#[future] scoped_channel: ScopedChann
 		json!({"description":"Notes"}),
 	)
 	.await;
-	let (url_status, url_refusal) = decoded(
-		client
-			.post_raw(&in_url, png, "application/octet-stream")
-			.await
-			.unwrap(),
-	);
+	let (body_status, body_refusal) =
+		attach(&app, &token, &thread, &described, Some("Words")).await;
 	let (long_status, long_refusal) =
 		upload_image(&app, &token, &thread, Some(&"画".repeat(2001))).await;
 	let (full_status, full) = upload_image(&app, &token, &thread, Some(&"画".repeat(2000))).await;
 
-	// Assert: only an image is described, never through the URL, and the
-	// limit is 2,000 characters however many bytes they take.
+	// Assert: only an image is described, and the limit is 2,000 characters
+	// however many bytes they take.
 	assert_eq!(text_status, 400, "{text_refusal}");
-	assert_eq!(url_status, 400, "{url_refusal}");
+	assert_eq!(body_status, 400, "{body_refusal}");
 	assert_eq!(long_status, 400, "{long_refusal}");
 	assert_eq!(full_status, 200, "{full}");
 }
@@ -1034,8 +1064,7 @@ async fn posted_images_use_the_image_limit_not_the_text_source_quota(
 		app, token, thread, ..
 	} = Box::pin(scoped_channel).await;
 	let index_path = format!("/api/threads/{thread}/semantic/index");
-	let mut spec = json!({"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},
-		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
+	let mut spec = json!({"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":1,"max_results":5,"max_result_tokens":128,"max_input_bytes":256,"max_images":1});
 	let (status, index) = request(
 		&app,
@@ -1101,8 +1130,7 @@ async fn backfill_pages_past_images_the_configuring_person_cannot_read(
 	let bob = crate::endpoint::subject_credential(&app.runtime.store, "acme", "bob").await;
 	let hidden = post_image(&app, &bob, &thread, "Bob's photo").await;
 	let visible = post_image(&app, &alice, &thread, "Alice's photo").await;
-	let spec = json!({"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},
-		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
+	let spec = json!({"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256,"max_images":1});
 
 	// Act: Alice configures the index.
@@ -1137,8 +1165,7 @@ async fn image_entry_keys_are_reserved_and_text_entries_hold_no_image_slot(
 	let ScopedChannel {
 		app, token, thread, ..
 	} = Box::pin(scoped_channel).await;
-	let spec = json!({"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},
-		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
+	let spec = json!({"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256,"max_images":1});
 	let (status, index) = request(
 		&app,
@@ -1197,8 +1224,7 @@ async fn backfill_admits_the_older_image_when_one_slot_remains(
 		app, token, thread, ..
 	} = Box::pin(scoped_channel).await;
 	let index_path = format!("/api/threads/{thread}/semantic/index");
-	let mut spec = json!({"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},
-		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
+	let mut spec = json!({"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256,"max_images":2});
 	let (status, index) = request(
 		&app,
@@ -1289,8 +1315,7 @@ async fn a_description_edit_requeues_an_image_its_writer_could_not_index(
 	assert_eq!(status, 200, "{changed}");
 	let bob = crate::endpoint::subject_credential(&app.runtime.store, "acme", "bob").await;
 	let image = post_image(&app, &bob, &thread, "Bob's photo").await;
-	let spec = json!({"embedding":{"provider":"openai_compatible","endpoint":"http://localhost:9","model":"fixture","model_version":"1","dimensions":8},
-		"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
+	let spec = json!({"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,
 		"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256});
 	let (status, index) = request(
 		&app,

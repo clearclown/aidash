@@ -279,6 +279,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+// Protect API memory: 128 concurrent requests × 16 MiB largest override = the 2 GiB API memory limit.
 pub const BODY_LIMIT: usize = 1024 * 1024;
 
 fn request_body_limit(method: &http::Method, path: &str) -> usize {
@@ -290,15 +291,16 @@ fn request_body_limit(method: &http::Method, path: &str) -> usize {
 		|| (method == http::Method::PUT && draft)
 	{
 		12 * 1024 * 1024
-	} else if path
-		.strip_prefix("/api/threads/")
-		.and_then(|rest| rest.strip_suffix("/attachments"))
-		.is_some_and(|thread| uuid::Uuid::parse_str(thread).is_ok())
+	} else if method == http::Method::PATCH
+		&& path
+			.strip_prefix("/api/uploads/")
+			.is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
 	{
-		aidash_domain::threads::channels::MAX_ATTACHMENT_BYTES
-	} else if method == http::Method::POST && path == "/api/references/batch" {
-		16 * 1024 * 1024
-	} else if path.contains("/chunks") || path.contains("/scoped/files/") {
+		// One tus part (ADR 0168); its basis is the same 2 GiB above.
+		aidash_application::capabilities::multipart::PATCH_BYTES
+	} else if path == "/federation/v0.1/scoped/execution/deliveries/chunks"
+		|| path.contains("/scoped/files/")
+	{
 		6 * 1024 * 1024
 	} else {
 		BODY_LIMIT
@@ -507,7 +509,7 @@ impl Middleware for Gateway {
 		let response = if request.body().len() > limit {
 			Response::new(StatusCode::PAYLOAD_TOO_LARGE)
 				.with_body(b"request body too large".to_vec())
-		} else if path.starts_with("/auth/")
+		} else if (path.starts_with("/auth/") || path.starts_with("/oauth/"))
 			&& protection.auth_ip(&request).is_some_and(|ip| {
 				// Sign-in discovery, which resolves an email address to a sign-in,
 				// has its own budget, so probing cannot exhaust ordinary sign-in.
@@ -516,7 +518,16 @@ impl Middleware for Gateway {
 				let discovers = context
 					.get_singleton::<crate::federation::Federation>()
 					.is_some_and(|f| f.config.sign_in.is_some());
-				let (key, burst, period) = if discovers
+				// MCP client sign-in (`/oauth/*`) gets the `/auth/*` budget under its
+				// own key, checked here before `/oauth/authorize` fetches client
+				// metadata or holds a pending request.
+				let (key, burst, period) = if path.starts_with("/oauth/") {
+					(
+						format!("oauth:{ip}"),
+						protection.settings.auth_burst,
+						protection.settings.auth_period,
+					)
+				} else if discovers
 					&& request.method == http::Method::POST
 					&& request.uri.path() == "/auth/login"
 				{

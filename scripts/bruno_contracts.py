@@ -35,6 +35,8 @@ ADMIN_ADMITTED = {
     "tenants-label", "tenants-delete", "tenants-list", "tenants-purge",
     "openrouter-models",
     "deployment-status", "marketplace-administration",
+    "capacity-limits", "capacity-limits-deployment", "capacity-limits-tenant",
+    "capacity-limits-tenant-remove",
     "sessions-admin-approve", "sessions-admin-disable-mapping",
     "sessions-admin-erase-display", "sessions-admin-identities", "sessions-admin-identity",
     "sessions-admin-mappings", "sessions-admin-registrations", "sessions-admin-reject",
@@ -153,6 +155,7 @@ TENANT_ROUTES = {
         "path": "/api/tasks/{{task_id}}/delegate",
     },
     "POST /api/executions/{id}/message": {"body": {"content": "Must not persist"}},
+    "POST /api/setting-requests/{id}/answer": {"body": {"action": "decline"}},
     "POST /api/human-requests/{id}/answer": {"body": {"answer": "Must not persist"}},
 }
 # Tenant reads by subjects. Journey 05 gives the contract subject `registry.read`
@@ -339,7 +342,11 @@ def render():
         js = [
             f'test("Exact HTTP {status}", function () {{ expect(res.getStatus()).to.equal({status}); }});'
         ]
-        if status in (401, 403):
+        if status == 401 and route["path"] == "/mcp":
+            js.append(
+                'test("MCP bearer challenge names the protected resource", function () { expect(res.getBody()).to.equal(""); expect(res.getHeader("www-authenticate")).to.equal(\'Bearer resource_metadata="\'+bru.getEnvVar("browser_origin")+\'/.well-known/oauth-protected-resource/mcp"\'); expect(res.getHeader("cache-control")).to.equal("no-store"); });'
+            )
+        elif status in (401, 403):
             message = "unauthorized" if status == 401 else "forbidden"
             envelope = (
                 {
@@ -573,6 +580,77 @@ def render():
         endpoint = key(route)
         path = route["path"]
         method = route["method"]
+        if route["source"] == "server/src/apps/identity/views/mcp_oauth.rs":
+            # HTTP protocol contracts complement the full sign-in/rotation owner
+            # tests. Invalid authorize inputs never fetch external client metadata.
+            if path.startswith("/.well-known/oauth-"):
+                checks = 'expect(res.getHeader("access-control-allow-origin")).to.equal("*");expect(res.getHeader("cache-control")).to.equal("no-store");'
+                if path == "/.well-known/oauth-authorization-server":
+                    checks += 'const origin=bru.getEnvVar("browser_origin");expect(res.getBody().issuer).to.equal(origin);expect(res.getBody().authorization_endpoint).to.equal(origin+"/oauth/authorize");expect(res.getBody().token_endpoint).to.equal(origin+"/oauth/token");expect(res.getBody().revocation_endpoint).to.equal(origin+"/oauth/revoke");expect(res.getBody().code_challenge_methods_supported).to.eql(["S256"]);expect(res.getBody().client_id_metadata_document_supported).to.equal(true);'
+                else:
+                    checks += 'expect(res.getBody().resource).to.equal(bru.getEnvVar("browser_origin")+"/mcp");expect(res.getBody().authorization_servers).to.eql([bru.getEnvVar("browser_origin")]);expect(res.getBody().bearer_methods_supported).to.eql(["header"]);'
+                for label, headers in [
+                    ("Public OAuth discovery", {}),
+                    ("Untrusted bearer cannot restrict discovery", {"Authorization": "Bearer invalid"}),
+                    ("Foreign origin can discover the authorization server", {"Origin": "https://untrusted.example"}),
+                ]:
+                    add(endpoint, label, 200, headers=headers, checks=checks)
+            elif path == "/mcp":
+                for label, headers in [
+                    ("Anonymous client receives the resource challenge", {}),
+                    ("Forged MCP bearer receives the resource challenge", {"Authorization": "Bearer aidash_mcp_unknown"}),
+                    ("Subject Credential cannot substitute for MCP consent", SUBJECT),
+                ]:
+                    add(endpoint, label, 401, headers=headers)
+            elif path == "/oauth/authorize":
+                query = "?client_id=https%3A%2F%2Fclient.example%2Fmetadata.json&redirect_uri=http%3A%2F%2F127.0.0.1%3A43217%2Fcallback&code_challenge=" + "a" * 43
+                add(endpoint, "Authorization requires its query fields", 400)
+                add(endpoint, "Implicit grants cannot start authorization", 400,
+                    path=path + query + "&response_type=token&code_challenge_method=S256",
+                    checks='expect(res.getBody()).to.eql({error:"response_type must be code"});expect(res.getHeader("location")).to.equal(undefined);')
+                add(endpoint, "Plain PKCE cannot start authorization", 400,
+                    path=path + query + "&response_type=code&code_challenge_method=plain",
+                    checks='expect(res.getBody()).to.eql({error:"an S256 code_challenge is required"});expect(res.getHeader("location")).to.equal(undefined);')
+            elif path == "/oauth/consent" and method == "GET":
+                add(endpoint, "Consent requires a request identity", 400)
+                add(endpoint, "Malformed consent identity is refused", 400, path=path + "?request=invalid")
+                add(endpoint, "Unknown authorization reveals no consent", 401, path=path + "?request=" + MISSING)
+            elif path == "/oauth/consent":
+                body = "request=" + MISSING + "&csrf=invalid&decision=allow"
+                add(endpoint, "Consent requires a browser session", 401, body=body, media="application/x-www-form-urlencoded")
+                add(endpoint, "Consent requires a typed request identity", 400,
+                    body="request=invalid&csrf=invalid&decision=allow", media="application/x-www-form-urlencoded")
+                add(endpoint, "Signed-in consent rejects the wrong CSRF proof", 403,
+                    headers=COOKIE, body=body, media="application/x-www-form-urlencoded", seq=55)
+            elif path == "/oauth/token":
+                for label, body, error in [
+                    ("Unsupported grant has an OAuth error", "grant_type=client_credentials", "unsupported_grant_type"),
+                    ("Code exchange requires its proof", "grant_type=authorization_code", "invalid_request"),
+                    ("Foreign refresh credential cannot issue tokens", "grant_type=refresh_token&refresh_token=unknown&client_id=https://client.example/metadata.json", "invalid_grant"),
+                ]:
+                    add(endpoint, label, 400, body=body, media="application/x-www-form-urlencoded",
+                        checks='expect(res.getBody().error).to.equal(' + json.dumps(error) + ');expect(res.getBody().error_description).to.be.a("string").that.is.not.empty;expect(res.getBody()).not.to.have.property("access_token");expect(res.getHeader("cache-control")).to.equal("no-store");')
+            elif path == "/oauth/revoke":
+                for label, token in [
+                    ("Foreign credential revocation is idempotent", "unknown"),
+                    ("Unknown MCP access revocation is idempotent", "aidash_mcp_unknown"),
+                    ("Unknown MCP refresh revocation is idempotent", "aidash_mcpr_unknown"),
+                ]:
+                    add(endpoint, label, 200, body="token=" + token,
+                        media="application/x-www-form-urlencoded", checks='expect(res.getBody()).to.equal("");')
+            elif method == "GET":
+                add(endpoint, "Anonymous callers cannot list MCP clients", 401)
+                add(endpoint, "Subject Credential cannot list browser MCP clients", 401, headers=SUBJECT)
+                add(endpoint, "Signed-in person starts with no MCP clients", 200,
+                    headers=COOKIE, seq=55,
+                    checks='expect(res.getBody()).to.eql([]);expect(res.getHeader("cache-control")).to.equal("no-store");')
+            else:
+                add(endpoint, "Anonymous callers cannot revoke MCP clients", 401)
+                add(endpoint, "Signed-in client revocation requires CSRF", 403,
+                    headers={"Cookie": "{{session_cookie}}", "Origin": "{{browser_origin}}"}, seq=56)
+                add(endpoint, "Unknown client revocation is not found", 404,
+                    headers=COOKIE, seq=57, checks='expect(res.getBody()).to.eql({error:"MCP client not found"});')
+            continue
         if path.startswith("/auth/desktop/"):
             if path == "/auth/desktop/start":
                 for label, body in [
@@ -915,6 +993,65 @@ def render():
                 add(endpoint, "Malformed JSON cannot reach the use case", 400,
                     path=uri, body="{", headers=SUBJECT, node_unchanged=True)
             continue
+        if path.startswith("/api/nodes/{node}/drive"):
+            uri = path.replace("{node}", "{{tenant_node}}")
+            name = route["name"]
+            if name == "drive-download":
+                uri += "?path=bruno-missing-file.txt"
+            valid_body = {
+                "drive-update": {"action": "close", "closed": True},
+                "drive-upload": {"upload_id": MISSING, "path": "bruno.txt", "base_version": "new", "index": True},
+            }.get(name)
+            body = json.dumps(valid_body) if valid_body is not None else None
+            add(endpoint, "Anonymous request is rejected", 401, path=uri, body=body)
+            add(endpoint, "Deployment Administrator cannot access a Node Drive", 403,
+                path=uri, headers=DEPLOYMENT_ADMINISTRATOR, body=body)
+            if name == "drive-browse":
+                add(endpoint, "Tenant member can browse an open Drive", 200, path=uri,
+                    headers=SUBJECT, checks='expect(res.getBody().files).to.be.an("array");expect(res.getBody().drive.node).to.equal(bru.getEnvVar("tenant_node"));')
+            elif name in {"drive-download", "drive-upload"}:
+                add(endpoint, "Unknown file or upload returns not found", 404, path=uri,
+                    headers=SUBJECT, body=body)
+            else:
+                add(endpoint, "Mutation requires its typed Drive input", 422, path=uri,
+                    headers=SUBJECT, body="{}")
+            continue
+        if path.startswith("/api/uploads"):
+            # Resumable uploads speak tus 1.0 (ADR 0168): every request but
+            # OPTIONS names the version, and an upload is its starter's alone.
+            tus = {"Tus-Resumable": "1.0.0"}
+            name = route["name"]
+            if method == "OPTIONS":
+                discovery = ('expect(res.getHeader("tus-version")).to.equal("1.0.0");'
+                             'expect(res.getHeader("tus-extension")).to.equal("creation,termination,expiration");'
+                             'expect(res.getHeader("tus-max-size")).to.equal(undefined);')
+                add(endpoint, "Discovery names the protocol without a credential", 204,
+                    checks=discovery)
+                add(endpoint, "A Subject sees the same protocol", 204, headers=SUBJECT,
+                    checks=discovery)
+                add(endpoint, "A Deployment Administrator sees the same protocol", 204,
+                    headers=DEPLOYMENT_ADMINISTRATOR, checks=discovery)
+                continue
+            add(endpoint, "Anonymous request is rejected", 401, headers=tus,
+                immutable=method != "GET")
+            add(endpoint, "A client of another tus version is refused", 412,
+                headers=SUBJECT, immutable=True)
+            if name == "upload-create":
+                add(endpoint, "Creation requires Upload-Length", 400,
+                    headers={**SUBJECT, **tus}, immutable=True)
+                add(endpoint, "Creation requires the file's name and SHA-256", 400,
+                    headers={**SUBJECT, **tus, "Upload-Length": "5"}, immutable=True)
+            elif name == "upload-append":
+                add(endpoint, "A part says it carries offset bytes", 415,
+                    headers={**SUBJECT, **tus, "Upload-Offset": "0"}, body="bruno",
+                    media="text/plain", immutable=True)
+                add(endpoint, "Someone else's or an unknown upload is not found", 404,
+                    headers={**SUBJECT, **tus, "Upload-Offset": "0"}, body="bruno",
+                    media="application/offset+octet-stream", immutable=True)
+            else:
+                add(endpoint, "Someone else's or an unknown upload is not found", 404,
+                    headers={**SUBJECT, **tus}, immutable=True)
+            continue
         if endpoint == "POST /hooks/duties/{trigger}":
             # A webhook authenticates by the HMAC signature of its body, not a
             # session (#1011): a missing or wrong signature and an unknown
@@ -964,6 +1101,32 @@ def render():
                 headers=SUBJECT, immutable=True)
             add(endpoint, "Only a deleted Tenant can be purged", 409,
                 headers=DEPLOYMENT_ADMINISTRATOR, immutable=True)
+            continue
+        if route["source"] == "server/src/apps/execution/capabilities/views/capacity.rs":
+            # Only a Deployment Administrator reads or sets capacity limits (#1168 decision 1).
+            if method == "GET":
+                add(endpoint, "Subject Credential cannot read capacity limits", 403, headers=SUBJECT)
+                add(endpoint, "Deployment Administrator reads the Deployment row and Tenant overrides", 200,
+                    headers=DEPLOYMENT_ADMINISTRATOR,
+                    checks='expect(res.getBody().deployment).to.be.an("object");expect(res.getBody().tenants).to.be.an("array");')
+            elif method == "PUT":
+                tenant_path = path.replace("{tenant}", "{{tenant}}")
+                body = json.dumps({"retained_bytes": 1 << 40, "expected_revision": 99})
+                add(endpoint, "Subject Credential never sets capacity limits", 403, path=tenant_path,
+                    headers=SUBJECT, body=body, immutable=True)
+                add(endpoint, "A change against an old revision is refused", 409, path=tenant_path,
+                    headers=DEPLOYMENT_ADMINISTRATOR, body=body, immutable=True)
+                add(endpoint, "A zero limit is refused; unset means no limit", 400, path=tenant_path,
+                    headers=DEPLOYMENT_ADMINISTRATOR,
+                    body=json.dumps({"retained_bytes": 0, "expected_revision": 0}), immutable=True)
+                add(endpoint, "Malformed JSON cannot reach the use case", 400, path=tenant_path,
+                    headers=DEPLOYMENT_ADMINISTRATOR, body="{", immutable=True)
+            else:
+                tenant_path = path.replace("{tenant}", "{{tenant}}")
+                add(endpoint, "Subject Credential never removes an override", 403, path=tenant_path,
+                    headers=SUBJECT, immutable=True)
+                add(endpoint, "Removing an absent override leaves the Deployment's limits", 200,
+                    path=tenant_path, headers=DEPLOYMENT_ADMINISTRATOR, immutable=True)
             continue
         if route["source"] == "server/src/apps/identity/views/nodes.rs":
             # Reading Nodes needs node.read; creating or relabelling one needs a
@@ -1334,6 +1497,13 @@ def render():
                 add(endpoint, "Deployment Administrator cannot stop a missing Run", 403,
                     headers=DEPLOYMENT_ADMINISTRATOR)
                 add(endpoint, "Subject bearer cannot stop a missing Run", 404, headers=SUBJECT)
+            elif path.endswith("/handover"):
+                # A Browser Handover screen opens only for the asked person (ADR 0163).
+                add(endpoint, "Anonymous request is rejected", 401)
+                add(endpoint, "Deployment Administrator cannot open a missing handover", 403,
+                    headers=DEPLOYMENT_ADMINISTRATOR)
+                add(endpoint, "Subject bearer cannot open a missing handover", 404,
+                    headers=SUBJECT)
             elif path.endswith("/live-tickets"):
                 ticket = json.dumps({"live_preview_id": MISSING})
                 add(endpoint, "Anonymous request is rejected", 401)
@@ -1460,16 +1630,6 @@ def render():
                 headers={"Authorization": "Bearer invalid"},
                 immutable=True,
             )
-            if path == "/api/threads/{id}/attachments":
-                add(
-                    endpoint,
-                    "Attachment upload requires its typed query",
-                    400,
-                    headers=actor,
-                    body="bruno",
-                    media="application/octet-stream",
-                    immutable=True,
-                )
             continue
         if route["source"] in {
             "server/src/apps/registry/views/management.rs",
@@ -1515,7 +1675,8 @@ def render():
                 checks += 'expect(res.getBody().items).to.be.an("array");expect(res.getBody().next_cursor).to.equal(null);'
         label = "Application read preserves the typed response contract"
         # Authority is checked before disclosing missing resources on these routes.
-        # Sources: identity remote/graph, generation reads, capability run_access,
+        # Sources: identity remote/graph, generation reads, capability run_access (the
+        # Execution Scope and command output downloads),
         # Marketplace subject dispatch, the Tenant Registry (ADR 0029) and workbench
         # inspection of a Tenant's version. Deployment Administrator credentials cannot
         # replace a subject or browser-bound graph grant.
@@ -1527,7 +1688,8 @@ def render():
             "remote-semantic-execution-provenance",
             "remote_execution_list",
             "federated_graph_peers",
-            "execution_working_area",
+            "execution_scope",
+            "command_output_download",
             "core_outbound_history",
             "core_operation_history",
             "generation-usage",
@@ -1555,7 +1717,7 @@ def render():
             checks = ""
             label = "Missing scoped authority cannot disclose application data"
         if route["name"] == "state":
-            checks += 'const c=res.getBody().next_cursors;for(const key of ["threads","tasks","runs","artifacts","human_requests","conversations"])expect(c[key]).to.equal(null);'
+            checks += 'const c=res.getBody().next_cursors;for(const key of ["threads","tasks","runs","human_requests","conversations"])expect(c[key]).to.equal(null);'
         if route["name"] in {"human-requests", "thread-list"}:
             checks += 'expect(res.getBody().items).to.be.an("array");'
         if route["name"] == "file_recipient_list":
@@ -1595,7 +1757,7 @@ def render():
         if path == "/api/tasks":
             checks += 'expect(res.getBody().tasks.map(value=>value.id)).to.include(bru.getVar("task_id"));'
         if path == "/api/events":
-            checks += 'expect(res.getBody().events).to.be.an("array");expect(res.getBody().unconfirmed).to.eql([]);expect(res.getHeader("x-aidash-event-cursor")).to.match(/^\\d+$/);'
+            checks += 'expect(res.getBody().events).to.be.an("array");expect(res.getBody().unconfirmed).to.eql([]);expect(res.getBody().partial).to.be.a("boolean");expect(res.getBody().cursor).to.equal(Number(res.getHeader("x-aidash-event-cursor")));expect(res.getHeader("x-aidash-event-cursor")).to.match(/^\\d+$/);'
         if path == "/api/events/stream":
             add(
                 endpoint,

@@ -216,7 +216,7 @@ impl GenerationProvisionRead for Read {
 		let mut state = self.0.lock().unwrap();
 		assert_eq!(
 			state.visibility, 1,
-			"notification must retain the visibility lease"
+			"notification must retain the Visibility Epoch"
 		);
 		state.calls.push("notify".into());
 	}

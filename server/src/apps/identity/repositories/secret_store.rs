@@ -88,8 +88,8 @@ async fn delete_version(
 		.map_err(db_error)?;
 	Ok(())
 }
-/// Key Material, Plan Tokens and Tenant Secret values share the Store under
-/// their own namespaces (ADR 0008, ADR 0051); each resource is named by its
+/// Key Material, Plan Tokens, Tenant Secret values and Saved Site Sign-ins share
+/// the Store under their own namespaces (ADR 0008, ADR 0051, ADR 0164); each resource is named by its
 /// record's version 7 UUID.
 fn resource_id(resource: &str) -> Result<()> {
 	let id = resource
@@ -98,6 +98,7 @@ fn resource_id(resource: &str) -> Result<()> {
 		.or_else(|| resource.strip_prefix("aidash-store/oauth-connections/"))
 		.or_else(|| resource.strip_prefix("aidash-store/tenant-secrets/"))
 		.or_else(|| resource.strip_prefix("aidash-store/oauth-clients/"))
+		.or_else(|| resource.strip_prefix("aidash-store/site-signins/"))
 		.and_then(|s| Uuid::parse_str(s).ok())
 		.filter(|id| id.get_version_num() == 7);
 	if id.is_none() {
@@ -487,6 +488,10 @@ impl Store for PostgresStore {
 	}
 	async fn create_secret(&self, tenant: &str, id: Uuid) -> Result<()> {
 		self.create_resource(tenant, self.secret_resource(id)).await
+	}
+	async fn create_site_signin(&self, tenant: &str, id: Uuid) -> Result<()> {
+		self.create_resource(tenant, self.site_signin_resource(id))
+			.await
 	}
 	async fn add_version(
 		&self,

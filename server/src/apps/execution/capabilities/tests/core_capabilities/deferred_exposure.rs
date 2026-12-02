@@ -16,8 +16,6 @@ use std::sync::{
 
 const DEFERRED: &str = "2.0.0";
 const LEGACY: &str = "2.0.1";
-/// The legacy twin that also binds a native semantic memory source (#617).
-const NATIVE_MEMORY: &str = "2.0.2";
 const METADATA_BYTES: usize = 16384;
 // Keep the memory-free fixture large enough for eager tools, but small enough
 // that its discoverable tool schemas exceed the exposure budget.
@@ -178,17 +176,8 @@ async fn deferred_fixture(#[future] scripted_core: Deferred) -> Deferred {
 		let entry = json!({"id":id,"version":"1.0.0","kind":"skill","name":{"en":name},"description":{"en":description},"schema":{},"config":{"instructions":instructions,"files":files}});
 		register_approved(&c, entry).await;
 	}
-	register_approved(
-		&c,
-		json!({"id":"native-semantic-memory","version":"1.0.0","kind":"memory","name":{"en":"Native semantic memory"},"description":{"en":"Thread memory entries only"},"schema":{},"config":{"schema_version":1,"source":{"adapter":"semantic_memory"}}}),
-	)
-	.await;
-	for (version, deferred, memory) in [
-		(DEFERRED, true, false),
-		(LEGACY, false, false),
-		(NATIVE_MEMORY, false, true),
-	] {
-		register_agent(&c, version, deferred, memory).await;
+	for (version, deferred) in [(DEFERRED, true), (LEGACY, false)] {
+		register_agent(&c, version, deferred).await;
 		c.policy["subjects"][aidash_server::domain::qualified_agent(
 			&aidash_domain::nodes::NodeAddress::derived(c.f.config.deployment.as_str(), "acme"),
 			"research",
@@ -219,9 +208,8 @@ async fn register_approved(c: &CoreFixture, entry: Value) {
 }
 
 /// Twin Agents with identical Bindings; only the deferred one has an
-/// Exposure policy and an Eager binding. `memory` adds the native semantic
-/// memory source, which is not a memory provider.
-async fn register_agent(c: &CoreFixture, version: &str, deferred: bool, memory: bool) {
+/// Exposure policy and an Eager binding.
+async fn register_agent(c: &CoreFixture, version: &str, deferred: bool) {
 	let node = c.f.config.deployment.as_str();
 	let target = |id: &str| json!({"registry_deployment":node,"id":id,"version":"1.0.0"});
 	let mut plugin = json!({"kind":"tool","target":target("http"),"alias":EAGER,"narrow":{}});
@@ -246,14 +234,7 @@ async fn register_agent(c: &CoreFixture, version: &str, deferred: bool, memory: 
 		{"kind":"skill","target":target("atlas-skill"),"narrow":{}},
 		{"kind":"source","target":target("fixture-skills"),"narrow":{}},
 	]);
-	if memory {
-		agent.config["bindings"]
-			.as_array_mut()
-			.unwrap()
-			.push(json!({"kind":"memory","target":target("native-semantic-memory"),"narrow":{}}));
-	}
 	agent.config["remove_default"] = json!([]);
-	agent.config["max_steps"] = json!(80);
 	if deferred {
 		agent.config["exposure"] = json!({"version":"deferred@1","metadata_bytes":METADATA_BYTES,"schema_bytes":SCHEMA_BYTES,"skill_bytes":SKILL_BYTES});
 	}
@@ -563,34 +544,25 @@ async fn deferred_first_request_exposes_only_mandatory_and_eager_capabilities(
 	d.close().await;
 }
 
-/// A native memory source alone is not a memory provider (#617), so both
-/// twins get Built-in Memory (#852) and the same memory builtins.
+/// Tenants can no longer register memory providers (#1019), so an Agent
+/// without a memory Binding gets Built-in Memory (#852) and its builtins.
 #[rstest::rstest]
 #[tokio::test]
-async fn native_memory_source_alone_falls_back_to_built_in_memory(
+async fn an_agent_without_a_memory_binding_gets_built_in_memory(
 	#[future] deferred_fixture: Deferred,
 ) {
 	let d = Box::pin(deferred_fixture).await;
 	d.script(|_, _| Reply::Text("Done."));
 	let legacy = d.delegate(d.c.task, LEGACY).await;
 	completed(&d.drive(legacy.id).await);
-	let second = d.task(legacy.thread_id).await;
-	let native = d.delegate(second, NATIVE_MEMORY).await;
-	completed(&d.drive(native.id).await);
 	let requests = d.requests();
-	let [legacy, native] = [&requests[0], &requests[requests.len() - 1]].map(tool_names);
+	let legacy = tool_names(&requests[0]);
 	for tool in aidash_domain::registry::bindings::MEMORY_TOOLS {
 		assert!(
 			legacy.contains(*tool),
 			"{tool} missing from Built-in Memory"
 		);
-		assert!(
-			native.contains(*tool),
-			"{tool} missing beside a native source"
-		);
 	}
-	// The native source adds no tool of its own.
-	assert_eq!(legacy, native);
 	d.close().await;
 }
 
@@ -611,9 +583,9 @@ async fn deferred_journey_searches_describes_loads_and_invokes_a_tool(
 			),
 			3 => Reply::Call(
 				"file_search",
-				json!({"query":"東京","mode":"literal","scope":"working"}),
+				json!({"query":"東京","mode":"literal","scope":"references"}),
 			),
-			_ => Reply::Text("Searched the working files."),
+			_ => Reply::Text("Searched the Reference set."),
 		}
 	});
 	let run = d.delegate(d.c.task, DEFERRED).await;
@@ -1116,7 +1088,7 @@ async fn deferred_exposure_survives_fresh_harness_instances_without_duplication(
 			),
 			4 => Reply::Call(
 				"file_search",
-				json!({"query":"release","mode":"literal","scope":"working"}),
+				json!({"query":"release","mode":"literal","scope":"references"}),
 			),
 			_ => Reply::Text("Finished after restarts."),
 		}
@@ -1489,6 +1461,85 @@ async fn provider_context_overflow_recovers_or_pauses_the_run(
 	d.close().await;
 }
 
+/// The first verdict sends the working model back with the judge's reason.
+/// Only the second answer is published, with the Task outcome the judge chose.
+#[rstest::rstest]
+#[case::met("met", RunPhase::Completed)]
+#[case::impossible("impossible", RunPhase::Failed)]
+#[tokio::test]
+async fn goal_feedback_precedes_the_single_judged_completion(
+	#[case] verdict: &'static str,
+	#[case] phase: RunPhase,
+	#[future] scripted_core: Deferred,
+) {
+	let d = Box::pin(scripted_core).await;
+	let task = d.c.f.store.task(&TEST_FIXTURE, d.c.task).await.unwrap();
+	let path = format!("/api/tasks/{}/goal", task.id);
+	let goal = "Explain whether the chart is ready.";
+	let (status, body) = request(
+		&d.c.app,
+		&d.c.token,
+		"PATCH",
+		&path,
+		json!({"expected_revision":task.revision,"goal":goal}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let mut judgments = 0;
+	d.script(move |request, _| {
+		if request["tools"]
+			.as_array()
+			.is_some_and(|tools| !tools.is_empty())
+		{
+			if judgments == 0 {
+				return Reply::Text("First draft.");
+			}
+			assert!(request.to_string().contains("Check the missing chart"));
+			return Reply::Text("Reviewed the chart status.");
+		}
+		judgments += 1;
+		let data = request.to_string();
+		assert!(data.contains(goal));
+		if judgments == 1 {
+			assert!(data.contains("First draft."));
+			Reply::Text(r#"{"verdict":"not_yet","reason":"Check the missing chart"}"#)
+		} else {
+			assert!(data.contains("Reviewed the chart status."));
+			match verdict {
+				"met" => Reply::Text(r#"{"verdict":"met","reason":"Chart verified"}"#),
+				_ => Reply::Text(r#"{"verdict":"impossible","reason":"Chart unavailable"}"#),
+			}
+		}
+	});
+	let run = d.delegate(task.id, "1.1.0").await;
+	let end = d.drive(run.id).await;
+	assert_eq!(end.phase(), phase, "{end:?}");
+	let (status, detail) = request(&d.c.app, &d.c.token, "GET", &path, Value::Null).await;
+	assert_eq!(status, 200, "{detail}");
+	let judgments = detail["verdicts"].as_array().unwrap();
+	assert_eq!(judgments.len(), 2, "{detail}");
+	assert_eq!(judgments[0]["judgment"]["verdict"], "not_yet");
+	assert_eq!(judgments[1]["judgment"]["verdict"], verdict);
+	let snapshot =
+		d.c.f
+			.store
+			.snapshot(&TEST_FIXTURE, run.thread_id)
+			.await
+			.unwrap();
+	let messages: Vec<_> = snapshot
+		.messages
+		.iter()
+		.filter_map(|message| {
+			let details = message.completion.as_ref()?;
+			(details.task_id == task.id).then_some((message.content.as_str(), &details.verdict))
+		})
+		.collect();
+	assert_eq!(messages.len(), 1);
+	assert_eq!(messages[0].0, "Reviewed the chart status.");
+	assert_eq!(json!(messages[0].1), judgments[1]["judgment"]);
+	d.close().await;
+}
+
 /// A spent Budget fences the provider dispatch before it spends an attempt.
 #[rstest::rstest]
 #[case::stop("stop")]
@@ -1638,15 +1689,13 @@ async fn repeated_skill_identity_across_sources_is_refused_at_registration(
 	d.close().await;
 }
 
-/// The registry refuses an Agent version whose Bindings or Completion Policy
+/// The registry refuses an Agent version whose Bindings
 /// break a definition rule, before anything is stored: each case names the
 /// reason the caller sees. One fixture serves the table, because every
 /// refusal leaves the registry unchanged.
 #[rstest::rstest]
 #[tokio::test]
-async fn agent_definitions_breaking_binding_or_completion_rules_are_refused(
-	#[future] scripted_core: Deferred,
-) {
+async fn agent_definitions_breaking_binding_rules_are_refused(#[future] scripted_core: Deferred) {
 	let d = Box::pin(scripted_core).await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let base =
@@ -1676,7 +1725,6 @@ async fn agent_definitions_breaking_binding_or_completion_rules_are_refused(
 		.find(|bundle| bundle.tags.iter().any(|tag| tag == "sandboxed"))
 		.map(|bundle| json!({"registry_deployment":node,"id":bundle.id,"version":bundle.version}))
 		.unwrap();
-	let check = |name: &str, capability: &str, command: &str| json!({"name":name,"capability":capability,"command":command});
 	let cases: Vec<(&str, ConfigEdit<'_>, &str)> = vec![
 		(
 			"exposure without the deferred policy",
@@ -1801,52 +1849,6 @@ async fn agent_definitions_breaking_binding_or_completion_rules_are_refused(
 			}),
 			"Decider requires an execution-node Binding",
 		),
-		(
-			"a Completion Policy without Checks",
-			Box::new(|config: &mut Value| {
-				config["completion"] = json!({"version":"checks/1","checks":[]});
-			}),
-			"Completion Policy requires 1 to 8 Checks",
-		),
-		(
-			"a repair allowance above the ceiling",
-			Box::new(|config: &mut Value| {
-				config["completion"] = json!({"version":"checks/1","checks":[check("tests","shell","true")],"repair_allowance":17});
-			}),
-			"Completion Policy requires 1 to 8 Checks",
-		),
-		(
-			"a Check on another capability",
-			Box::new(|config: &mut Value| {
-				config["completion"] =
-					json!({"version":"checks/1","checks":[check("tests","python","print(1)")]});
-			}),
-			"requires a lowercase name, capability \\\"shell\\\"",
-		),
-		(
-			"a Check name in capitals",
-			Box::new(|config: &mut Value| {
-				config["completion"] =
-					json!({"version":"checks/1","checks":[check("Tests","shell","true")]});
-			}),
-			"requires a lowercase name",
-		),
-		(
-			"a Check timeout above the ceiling",
-			Box::new(|config: &mut Value| {
-				let mut slow = check("tests", "shell", "true");
-				slow["timeout_seconds"] = json!(601);
-				config["completion"] = json!({"version":"checks/1","checks":[slow]});
-			}),
-			"timeout_seconds within 1..=600",
-		),
-		(
-			"two Checks with one name",
-			Box::new(|config: &mut Value| {
-				config["completion"] = json!({"version":"checks/1","checks":[check("tests","shell","true"),check("tests","shell","false")]});
-			}),
-			"duplicate Check name tests",
-		),
 	];
 	for (index, (case, mutate, reason)) in cases.into_iter().enumerate() {
 		let mut agent = base.clone();
@@ -1873,8 +1875,6 @@ async fn agent_definitions_breaking_binding_or_completion_rules_are_refused(
 	let mut agent = base.clone();
 	agent.version = "9.1.0".into();
 	agent.binding_normalization = None;
-	agent.config["completion"] =
-		json!({"version":"checks/1","checks":[check("tests","shell","true")]});
 	let (status, response) =
 		request(&d.c.app, &d.c.token, "POST", "/api/registry", json!(agent)).await;
 	assert_eq!(status, 200, "{response}");

@@ -11,6 +11,7 @@ use crate::apps::identity::serializers::node_registrations::{
 use crate::apps::identity::serializers::peer::{HistoryPage, MappingPage};
 use crate::apps::identity::services::tenant_administration::TenantAdministrations;
 use crate::authorization::identity::Actor;
+use crate::database::visibility::VisibilityEpoch;
 use crate::federation::Federation;
 use crate::{Error, Result};
 use aidash_application::tenancy::TenancyScope;
@@ -170,11 +171,10 @@ impl NodeRegistrations {
 				let (counterpart, preserve_keys) =
 					self.counterpart(&tenant, &node, &input, &requested).await?;
 				// The decision below is audited as an authority write, which exempts
-				// this transaction from the table's atomic write guard. Hold the
-				// visibility lease instead, so a registration changes only while no
-				// atomic transaction is pending (503 otherwise). Take it only for the
-				// write: the counterpart fetch above may wait on another Deployment.
-				let _visibility = crate::transactions::gate::ReadLease::begin(&f.store).await?;
+				// this transaction from the table's atomic write guard. A Visibility
+				// Epoch checks the write against the gate and returns 503 if an Atomic
+				// Transaction is pending. Begin it after fetching the counterpart.
+				let _visibility = VisibilityEpoch::begin_for(&f.store, "registration").await?;
 				f.store
 					.pool
 					.atomic(&administrator.scope()?, async |tx| {
@@ -240,9 +240,8 @@ impl NodeRegistrations {
 						)
 						.await
 				};
-				// Like a registration write, hold the visibility lease so the change
-				// waits for pending atomic transactions.
-				let _visibility = crate::transactions::gate::ReadLease::begin(&f.store).await?;
+				// Check this list change against pending Atomic Transactions.
+				let _visibility = VisibilityEpoch::begin_for(&f.store, "registration").await?;
 				f.store
 					.pool
 					.atomic(&administrator.scope()?, async |tx| {

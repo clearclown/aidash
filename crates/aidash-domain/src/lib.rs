@@ -2,16 +2,20 @@
 pub mod accounts;
 pub mod agent_plugin;
 pub mod approval_rules;
+pub mod browser;
 pub mod budgets;
+pub mod capacity;
 pub mod catalog;
-pub mod completion;
 pub mod context;
 pub mod data_protection;
 pub mod decision;
+pub mod deliverable;
 pub mod deployment;
+pub mod drive;
 pub mod duties;
 pub mod entities;
 pub mod exposure;
+pub mod goal;
 pub mod identity;
 pub mod keyless;
 pub mod media;
@@ -31,10 +35,12 @@ pub mod run_input;
 pub mod run_state;
 pub mod safety_stop;
 pub mod scratch;
+pub mod site_signins;
 pub mod subnodes;
 pub mod unassigned;
 
 pub mod semantic;
+pub mod setting_requests;
 pub mod tenancy;
 pub mod tenant_secrets;
 pub mod unconfirmed;
@@ -44,6 +50,8 @@ pub use entities::*;
 /// An invariant rejected before any external effect is performed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
+	#[error(transparent)]
+	ScratchSettings(Box<scratch::ScratchSettingsRefusal>),
 	#[error("{0}")]
 	Invalid(String),
 	#[error("{0}")]

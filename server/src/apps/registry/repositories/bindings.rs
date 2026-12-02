@@ -19,15 +19,16 @@ pub(crate) async fn snapshot(
 	remote: bool,
 	configured: bool,
 ) -> Result<aidash_domain::registry::bindings::BindingSnapshot> {
-	snapshot_mode(tx, node, agent, remote, true, configured).await
+	snapshot_mode(tx, node, agent, remote, true, configured, None).await
 }
-async fn snapshot_mode(
+pub(crate) async fn snapshot_mode(
 	tx: &mut crate::database::native::Transaction,
 	node: &str,
 	agent: &aidash_domain::registry::Entry,
 	remote: bool,
 	foreign: bool,
 	configured: bool,
+	task_model: Option<&aidash_domain::TaskModel>,
 ) -> Result<aidash_domain::registry::bindings::BindingSnapshot> {
 	let mut definitions = super::sql::SqlScope(tx);
 	let mut catalog = aidash_application::registry::bindings::catalog::LocalCatalog(
@@ -36,7 +37,7 @@ async fn snapshot_mode(
 			node,
 		},
 	);
-	Ok(aidash_application::registry::bindings::resolve(
+	Ok(aidash_application::registry::bindings::resolve_with_model(
 		if foreign {
 			&mut catalog.0
 		} else {
@@ -50,6 +51,7 @@ async fn snapshot_mode(
 		},
 		agent,
 		remote,
+		task_model,
 	)
 	.await?)
 }
@@ -179,13 +181,107 @@ pub(crate) async fn installation_executor(
 	Ok(())
 }
 
+pub(crate) async fn check_task_model(
+	store: &crate::store::Store,
+	remote: bool,
+	access: &mut crate::authorization::access::Access,
+	agent: &aidash_domain::registry::Entry,
+	selection: Option<&aidash_domain::TaskModel>,
+	caller_subjects: &[String],
+) -> Result<()> {
+	use crate::apps::identity::repositories::catalog_approvals;
+	use aidash_domain::TaskModelRefusal::*;
+	// An agent with its own model ignores any supplied or inherited selection
+	// (`resolve_with_model`), so a model it will never run is not checked.
+	if !agent.config["model"].is_null() {
+		return Ok(());
+	}
+	let Some(selection) = selection else {
+		return Err(TaskModelRequired.into());
+	};
+	selection.validate().map_err(|error| TaskModelUnusable {
+		reasons: vec![error.to_string()],
+	})?;
+	let model = match catalog_approvals::definition(&mut access.tx, &selection.model).await {
+		Ok(model) if model.kind == "model" => model,
+		Ok(_) | Err(aidash_application::Error::NotFound(_)) => {
+			return Err(TaskModelNotRegistered.into());
+		}
+		Err(other) => return Err(other.into()),
+	};
+	let node = access.catalog_node().await?;
+	if !catalog_approvals::approved(
+		&mut access.tx,
+		&access.identity.tenant,
+		&node,
+		&selection.model,
+	)
+	.await?
+	{
+		let tenant = access.identity.tenant.clone();
+		let nodes =
+			crate::apps::identity::repositories::nodes::list_live(&mut *access.tx, &tenant).await?;
+		let previous = std::mem::replace(&mut access.subjects, caller_subjects.to_vec());
+		let allowed: Result<bool> = async {
+			for target in nodes {
+				access.set_node(target.name);
+				let resource = access.resource(
+					"registry",
+					format!("model/{}@{}", model.id, model.version),
+					aidash_application::authorization::catalog::attributes(&model),
+				);
+				if !access.decide_hint(&resource, "catalog.approve").await? {
+					return Ok(false);
+				}
+			}
+			Ok(true)
+		}
+		.await;
+		access.set_node(node);
+		access.subjects = previous;
+		return Err(TaskModelNotApproved {
+			model: selection.model.clone(),
+			can_approve: allowed?,
+		}
+		.into());
+	}
+	match crate::authorization::catalog::entry(access, &selection.model, "model.infer").await {
+		Ok(_) => {
+			let config = aidash_domain::model::ModelConfig::from_stored(model.config)?;
+			match crate::apps::identity::repositories::provider_credentials::check_task_route(
+				&mut *access.tx,
+				store,
+				&access.identity.tenant,
+				&access.identity.subject,
+				&config,
+				selection.reasoning_effort,
+				remote,
+			)
+			.await
+			{
+				Err(e @ (Error::Invalid(_) | Error::Plan(_))) => Err(TaskModelUnusable {
+					reasons: vec![e.to_string()],
+				}
+				.into()),
+				result => result,
+			}
+		}
+		Err(Error::Forbidden | Error::AuthorityRefused(_)) => Err(TaskModelUnusable {
+			reasons: vec!["The current authority cannot use this model".into()],
+		}
+		.into()),
+		Err(error) => Err(error),
+	}
+}
+
 pub(crate) async fn authorized(
+	task_model: Option<&aidash_domain::TaskModel>,
 	access: &mut crate::authorization::access::Access,
 	entry: &aidash_domain::registry::Entry,
 	remote: bool,
 	configured: bool,
 ) -> Result<aidash_domain::registry::bindings::BindingSnapshot> {
-	authorized_mode(access, entry, remote, configured, false, None).await
+	authorized_mode(access, entry, remote, configured, false, None, task_model).await
 }
 
 /// [`authorized`] for a child agent's closure prepared under its delegating
@@ -193,21 +289,32 @@ pub(crate) async fn authorized(
 /// chain: the child's own direct dependencies are checked against the child,
 /// not against the delegating agent that still ends the chain.
 pub(crate) async fn authorized_child(
+	selection: Option<&aidash_domain::TaskModel>,
 	access: &mut crate::authorization::access::Access,
 	entry: &aidash_domain::registry::Entry,
 	configured: bool,
 ) -> Result<aidash_domain::registry::bindings::BindingSnapshot> {
-	authorized_mode(access, entry, false, configured, true, None).await
+	authorized_mode(access, entry, false, configured, true, None, selection).await
 }
 
 /// Resolve the receiver closure while retaining the failed dependency for refusal auditing.
 pub(crate) async fn authorized_peer(
+	selection: Option<&aidash_domain::TaskModel>,
 	access: &mut crate::authorization::access::Access,
 	entry: &aidash_domain::registry::Entry,
 	configured: bool,
 	failure: &mut Option<(aidash_domain::registry::EntityRef, u64)>,
 ) -> Result<aidash_domain::registry::bindings::BindingSnapshot> {
-	authorized_mode(access, entry, true, configured, false, Some(failure)).await
+	authorized_mode(
+		access,
+		entry,
+		true,
+		configured,
+		false,
+		Some(failure),
+		selection,
+	)
+	.await
 }
 
 async fn authorized_mode(
@@ -217,9 +324,36 @@ async fn authorized_mode(
 	configured: bool,
 	child: bool,
 	mut failure: Option<&mut Option<(aidash_domain::registry::EntityRef, u64)>>,
+	task_model: Option<&aidash_domain::TaskModel>,
 ) -> Result<aidash_domain::registry::bindings::BindingSnapshot> {
 	let node = access.node_id.clone();
-	let snapshot = snapshot_mode(&mut access.tx, &node, entry, remote, false, configured).await?;
+	let snapshot = snapshot_mode(
+		&mut access.tx,
+		&node,
+		entry,
+		remote,
+		false,
+		configured,
+		task_model,
+	)
+	.await
+	.map_err(|error| match error {
+		Error::Invalid(reason) if entry.config["model"].is_null() && task_model.is_some() => {
+			aidash_domain::TaskModelRefusal::TaskModelUnusable {
+				reasons: vec![reason],
+			}
+			.into()
+		}
+		other => other,
+	})?;
+	if snapshot.task_model.is_some() {
+		crate::bootstrap::registry_validation()
+			.with_provider_credentials(configured)
+			.bound_prompt_headroom(&snapshot, &serde_json::Value::Null)
+			.map_err(|error| aidash_domain::TaskModelRefusal::TaskModelUnusable {
+				reasons: vec![error.to_string()],
+			})?;
+	}
 	// A delegated agent's own dependencies are checked against that agent.
 	let delegated = snapshot.delegated_users()?;
 	let root = [snapshot.agent.local()];
@@ -243,14 +377,25 @@ async fn authorized_mode(
 		};
 		let reference = definition.identity.local();
 		let serial = access.decision_serial;
-		let current = match crate::authorization::catalog::closure_entry(
-			access,
-			&reference,
-			"registry.read",
-			&users,
+		let current = if aidash_application::registry::system::configurator::sandbox_operation(
+			&snapshot.agent,
+			&definition.identity,
 		)
-		.await
+		.is_some()
 		{
+			// Pin readable metadata before the first Catalog Approval. Dispatch
+			// still requires the ordinary approval on each use.
+			crate::authorization::catalog::readable(access, &reference).await
+		} else {
+			crate::authorization::catalog::closure_entry(
+				access,
+				&reference,
+				"registry.read",
+				&users,
+			)
+			.await
+		};
+		let mut current = match current {
 			Ok(current) => current,
 			Err(error) => {
 				if let Some(failure) = failure.as_deref_mut() {
@@ -259,7 +404,12 @@ async fn authorized_mode(
 				return Err(error);
 			}
 		};
-		if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?)
+		// A Built-in agent is stored without binding normalization; admission
+		// normalized the same bindings, so compare it in that form (#1155).
+		if current.binding_normalization.is_none() && definition.identity == snapshot.agent {
+			current.binding_normalization = definition.definition.binding_normalization.clone();
+		}
+		if aidash_domain::registry::rules::digest(&serde_json::to_value(&current)?)
 			!= definition.digest
 		{
 			return Err(Error::Conflict(
@@ -305,47 +455,18 @@ async fn preview_mode(
 	.await
 }
 
-/// A receipt can use only the exact operation of an already admitted Run.
-pub(crate) async fn require_operation(
-	access: &mut crate::authorization::access::Access,
-	run: uuid::Uuid,
-	operation: &str,
-) -> aidash_application::Result<()> {
-	let run: aidash_domain::Run =
-		crate::apps::execution::models::Run::read_in(&mut **access.tx, run, None)
-			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
-	let snapshot =
-		run.context.binding_snapshot.as_ref().ok_or_else(|| {
-			aidash_application::Error::Invalid("Run has no Binding snapshot".into())
-		})?;
-	snapshot.validate()?;
-	if snapshot.agent.registry_deployment != access.node_id {
-		return Err(aidash_application::Error::Forbidden);
-	}
-	let binding = snapshot.operation(operation)?;
-	let current =
-		crate::authorization::catalog::entry(access, &binding.identity.local(), "registry.read")
-			.await?;
-	if aidash_domain::registry::rules::digest(&serde_json::to_value(&current)?) != binding.digest {
-		return Err(aidash_application::Error::Forbidden);
-	}
-	crate::marketplace::check_pinned(access, &current).await?;
-	let resource = access.resource(
-		"tool",
-		binding.identity.resource_id(),
-		serde_json::json!({"version":binding.identity.version}),
-	);
-	access.require(&resource, "tool.invoke").await?;
-	Ok(())
-}
-
 /// System visibility verifies the exact Node-owned bytes and grants no resource permission.
 pub(crate) async fn system_definition(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	node: &str,
 	reference: &aidash_domain::registry::EntityRef,
 ) -> crate::Result<aidash_domain::registry::Entry> {
+	if let Some(definition) = aidash_domain::registry::bindings::memory_defaults::definition(
+		&reference.id,
+		&reference.version,
+	)? {
+		return Ok(definition);
+	}
 	let expected = crate::bootstrap::pinned_system_declaration(node, reference)?
 		.ok_or(crate::Error::Forbidden)?;
 	let saved = crate::apps::registry::models::transaction_records::definition(

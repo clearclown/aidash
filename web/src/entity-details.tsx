@@ -1,3 +1,4 @@
+import { DocumentExtraction } from "./agent-documents";
 import { Badge as Tag } from "./components/ui/badge";
 import { Facts, Hint } from "./components/patterns";
 import { ArrowUpRight } from "lucide-react";
@@ -111,6 +112,11 @@ export function EntityDetails({
           </span>
         </div>
         <ModelSource entry={current} />
+        {current.kind === "agent" && current.config?.model === null && (
+          <Hint>
+            {t("model")}: {t("taskStartModel")}
+          </Hint>
+        )}
         {local(current.description) && (
           <Hint>{local(current.description)}</Hint>
         )}
@@ -127,6 +133,14 @@ export function EntityDetails({
           <Facts items={[[t("toolReplay"), t(`toolReplay_${replay}`)]]} />
         )}
       </header>
+      {current.kind === "agent" && subject && (
+        <DocumentExtraction
+          key={`${current.id}@${current.version}`}
+          id={current.id}
+          version={current.version}
+          quiet
+        />
+      )}
       {version && versions.data && (
         <CatalogApprovalSection
           key={`${version.entry.id}@${version.entry.version}`}

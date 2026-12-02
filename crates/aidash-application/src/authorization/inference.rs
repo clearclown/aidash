@@ -10,7 +10,9 @@ pub async fn authorize(
 	agent: &AgentConfig,
 ) -> Result<()> {
 	if scope.remote() {
-		scope.catalog(&agent.model, "model.infer").await?;
+		scope
+			.catalog(agent.required_model()?, "model.infer")
+			.await?;
 		for skill in &agent.skills {
 			scope.catalog(skill, "skill.use").await?;
 		}
@@ -30,13 +32,15 @@ pub async fn authorize(
 			},
 		)
 		.await?;
-	scope.catalog(&agent.model, "model.infer").await?;
+	scope
+		.catalog(agent.required_model()?, "model.infer")
+		.await?;
 	for skill in &agent.skills {
 		scope.catalog(skill, "skill.use").await?;
 	}
 	if agent.memory.is_none()
 		|| (!agent.conversation_memory && !agent.semantic_memory)
-		|| agent.allow_cross_conversation_memory == Some(false)
+		|| !aidash_domain::tool::contract::AgentFlag::MemoryRead.permitted(agent)
 	{
 		return Ok(());
 	}

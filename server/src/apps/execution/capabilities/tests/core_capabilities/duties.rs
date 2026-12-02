@@ -4,7 +4,7 @@
 use super::deferred_exposure_tests::scripted_core;
 use super::*;
 use aidash_server::apps::workspaces::services::duties::{agent_tool, pass};
-use chrono::{Duration as Span, Utc};
+use chrono::{DateTime, Duration as Span, Utc};
 
 fn definition(title: &str, every_seconds: i64) -> Value {
 	json!({
@@ -43,6 +43,15 @@ pub(super) async fn make_due(c: &CoreFixture, duty: Uuid) {
 		.unwrap();
 }
 
+/// The time to pass to the scheduler when the persisted tick becomes due.
+async fn next_fire_at(c: &CoreFixture, duty: Uuid) -> DateTime<Utc> {
+	sqlx::query_scalar("SELECT next_fire_at FROM duties WHERE id = $1")
+		.bind(duty)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap()
+}
+
 async fn ticks(c: &CoreFixture, duty: Uuid) -> Vec<(String, Option<String>, Option<Uuid>)> {
 	sqlx::query_as(
 		"SELECT status, reason, task_id FROM duty_ticks WHERE duty_id = $1 ORDER BY recorded_at",
@@ -67,6 +76,52 @@ async fn thread(c: &CoreFixture) -> Uuid {
 		.await
 		.unwrap()
 		.thread_id
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn catch_up_writes_one_mark_at_the_first_missed_grid_tick(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let duty = register(&c, thread(&c).await, definition("Catch-up digest", 3600)).await;
+	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
+	let anchor: chrono::DateTime<Utc> = "2026-11-27T00:00:00Z".parse().unwrap();
+	let due = anchor + Span::seconds(1);
+	sqlx::query(
+		"UPDATE duties SET anchor = $1, next_scheduled_at = $2, next_fire_at = $2 WHERE id = $3",
+	)
+	.bind(anchor)
+	.bind(due)
+	.bind(id)
+	.execute(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+
+	let latest = anchor + Span::hours(3);
+	let now = latest + Span::seconds(10);
+	assert_eq!(pass(&c.f, now).await.unwrap().started.len(), 1);
+	assert!(pass(&c.f, now).await.unwrap().started.is_empty());
+
+	type ScheduledDutyTick = (chrono::DateTime<Utc>, String, Option<String>, Option<Uuid>);
+	let recorded: Vec<ScheduledDutyTick> =
+		sqlx::query_as("SELECT scheduled_at, status, reason, task_id FROM duty_ticks WHERE duty_id = $1 ORDER BY scheduled_at")
+			.bind(id)
+			.fetch_all(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(recorded.len(), 2);
+	assert_eq!(
+		recorded[0],
+		(
+			anchor + Span::hours(1),
+			"skipped".into(),
+			Some("catch_up: 2 skipped ticks".into()),
+			None
+		)
+	);
+	assert_eq!((recorded[1].0, recorded[1].1.as_str()), (latest, "started"));
+	assert!(recorded[1].3.is_some());
 }
 
 #[rstest::rstest]
@@ -149,11 +204,12 @@ async fn a_tick_starts_one_run_as_its_requester_across_two_schedulers(
 			task.id,
 			owner,
 			"duty-completion",
-			&aidash_server::domain::ArtifactInput {
-				kind: "text".into(),
-				name: "Digest".into(),
-				content: json!("No changes"),
-			},
+			&aidash_domain::deliverable::Completion::new(
+				task.id,
+				"duty-completion",
+				"No changes".into(),
+				None,
+			),
 		)
 		.await
 		.unwrap();
@@ -279,12 +335,10 @@ async fn a_duty_works_in_its_own_thread_and_stops_when_it_is_deleted(
 	assert_ne!(own, origin, "a Duty opens a Thread of its own");
 	assert_eq!(duty["thread_id"], json!(own));
 	assert_eq!(duty["origin_thread_id"], json!(origin));
-	make_due(&c, id).await;
-	let first = pass(&c.f, Utc::now()).await.unwrap();
+	let first = pass(&c.f, next_fire_at(&c, id).await).await.unwrap();
 	assert_eq!(first.started.len(), 1, "{first:?}");
 	finish_task(&c, first.started[0]).await;
-	make_due(&c, id).await;
-	let second = pass(&c.f, Utc::now()).await.unwrap();
+	let second = pass(&c.f, next_fire_at(&c, id).await).await.unwrap();
 	assert_eq!(second.started.len(), 1, "{second:?}");
 	// Every Task the Duty started lives in its own Thread.
 	for task in [first.started[0], second.started[0]] {
@@ -298,26 +352,13 @@ async fn a_duty_works_in_its_own_thread_and_stops_when_it_is_deleted(
 			.await
 			.unwrap();
 	assert_eq!(threads, vec![own, own]);
-	// The Tasks left Working Areas in the Thread; the person keeps them.
-	let areas: Vec<(Uuid, i64)> =
-		sqlx::query_as("SELECT id, revision FROM core_areas WHERE thread_id = $1")
-			.bind(own)
-			.fetch_all(c.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
-	let files: Vec<Value> = areas
-		.iter()
-		.map(
-			|(area, revision)| json!({"area_id": area, "expected_revision": revision, "choice": "keep"}),
-		)
-		.collect();
 	// Act
 	let (status, deleted) = request(
 		&c.app,
 		&c.token,
 		"POST",
 		&format!("/api/threads/{own}/delete"),
-		json!({"idempotency_key": Uuid::new_v4(), "files": files}),
+		json!({"idempotency_key": Uuid::new_v4()}),
 	)
 	.await;
 	// Assert
@@ -573,7 +614,8 @@ async fn an_agent_registers_for_its_person_and_so_may_a_run_a_duty_started(
 			.unwrap_or_else(|| other["thread"]["id"].clone()),
 	)
 	.unwrap();
-	let foreign = register(&c, elsewhere, definition("Elsewhere", 86_400)).await;
+	// Its first tick stays beyond the Agent's next weekday cron tick.
+	let foreign = register(&c, elsewhere, definition("Elsewhere", 604_800)).await;
 	let reach = agent_tool(
 		&c.f,
 		&run,
@@ -587,8 +629,7 @@ async fn an_agent_registers_for_its_person_and_so_may_a_run_a_duty_started(
 		"{reach:?}"
 	);
 	// A Run a Duty started may set up Duties too (#1012).
-	make_due(&c, id).await;
-	let report = pass(&c.f, Utc::now()).await.unwrap();
+	let report = pass(&c.f, next_fire_at(&c, id).await).await.unwrap();
 	assert_eq!(report.started.len(), 1, "{report:?}");
 	let scheduled =
 		c.f.store
@@ -1202,12 +1243,42 @@ async fn script_task(c: &CoreFixture, duty: Uuid, role: &str) -> (Uuid, String) 
 /// its result. No Execution Pod runs in these tests; the harness side is
 /// covered by `aidash-harness`'s duty_script tests.
 async fn finish_script(c: &CoreFixture, task: Uuid, stdout: &str) {
-	let driver = c.f.store.pool.fixture_driver();
-	sqlx::query("INSERT INTO artifacts (id, tenant, thread_id, task_id, kind, name, content, created_by, idempotency_key) SELECT $1, tenant, thread_id, id, 'text', 'Script result', to_jsonb($2::text), 'test', $1::text FROM tasks WHERE id = $3")
-		.bind(Uuid::new_v4())
-		.bind(stdout)
-		.bind(task)
-		.execute(driver)
+	use aidash_domain::deliverable::{Completion, CompletionDetails, Deliverable};
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let task_record = c.f.store.task(&TEST_FIXTURE, task).await.unwrap();
+	let details = CompletionDetails {
+		task_id: task,
+		verdict: None,
+		attachments: Vec::new(),
+		deliverable: Deliverable::default(),
+	};
+	let insert = Query::insert()
+		.into_table(Alias::new("messages"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"thread_id",
+				"sender",
+				"content",
+				"idempotency_key",
+				"completion",
+			]
+			.map(Alias::new),
+		)
+		.values_expr(vec![
+			Expr::value(Completion::message_id(task, "script")).into(),
+			Expr::value("acme").into(),
+			Expr::value(task_record.thread_id).into(),
+			Expr::value("test").into(),
+			Expr::value(stdout).into(),
+			Expr::value(format!("script:{task}")).into(),
+			Expr::value(serde_json::to_value(details).unwrap()).into(),
+		])
+		.unwrap()
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&insert)
+		.execute(c.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
 	finish_task(c, task).await;
@@ -1285,6 +1356,61 @@ async fn a_router_run_without_bound_python_fails_without_calling_a_model(
 	d.close().await;
 }
 
+const RUNNER_INSTANCE: &str = "76e6941d-07c1-4d01-a3bc-c9a831e13ba6";
+
+/// Expose the real Runner protocol to the operation worker. Only the
+/// sandbox's health and command result are supplied by the test.
+#[rstest::fixture]
+fn duty_runner() -> Shared<BoxFuture<'static, Arc<reinhardt_test::msw::MockServiceWorker>>> {
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+	async move {
+		let runner = MockServiceWorker::new();
+		runner.handle(
+			rest::get("/v1/allocations/receipts").respond(MockResponse::json(json!({
+				"instance":RUNNER_INSTANCE,"receipts":[],"next_after":"","pending_evidence":0
+			}))),
+		);
+		runner.start().await;
+		Arc::new(runner)
+	}
+	.boxed()
+	.shared()
+}
+
+const SHELL_PROFILE_CHILD: &str = "AIDASH_SHELL_PROFILE_TEST_CHILD";
+
+async fn run_with_shell_profile() {
+	// Registry seeding reads the process environment. Use a child process
+	// instead of changing it while other integration tests are running.
+	let directory = tempfile::tempdir().unwrap();
+	let profile = directory.path().join("profile.json");
+	std::fs::write(
+		&profile,
+		json!({
+			"admission":true,"storage":directory.path().join("storage"),
+			"runner":{"endpoint":"http://127.0.0.1:19999","token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+				"image":"stub","runtime_class":"stub","namespace":"stub"}
+		})
+		.to_string(),
+	)
+	.unwrap();
+	let thread = std::thread::current();
+	let test = thread.name().expect("libtest names its test thread");
+	let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+		.args(["--exact", test, "--nocapture"])
+		.env("AIDASH_CAPABILITY_PROFILE", profile)
+		.env(SHELL_PROFILE_CHILD, "1")
+		.output()
+		.await
+		.unwrap();
+	assert!(
+		output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+		"{}{}",
+		String::from_utf8_lossy(&output.stdout),
+		String::from_utf8_lossy(&output.stderr)
+	);
+}
+
 /// What the Runner reports for the script's last command.
 #[derive(Clone, Copy, Debug)]
 enum ScriptReply {
@@ -1300,6 +1426,8 @@ enum ScriptReply {
 	NeverRan,
 	/// The first write of a multi-command script failed before execution.
 	WriteFailed,
+	/// The Runner stopped the command at its deadline.
+	TimedOut,
 }
 
 /// A webhook Router with a bound shell runs as a real script Run. The
@@ -1313,10 +1441,11 @@ enum ScriptReply {
 #[case::exited(ScriptReply::Exited)]
 #[case::never_ran(ScriptReply::NeverRan)]
 #[case::write_failed(ScriptReply::WriteFailed)]
+#[case::timed_out(ScriptReply::TimedOut)]
 #[tokio::test]
 async fn a_bound_router_records_its_script_result_without_model_inference(
 	#[case] reply: ScriptReply,
-	#[from(super::completion_gate_tests::check_runner)] runner: Shared<
+	#[from(duty_runner)] runner: Shared<
 		BoxFuture<'static, Arc<reinhardt_test::msw::MockServiceWorker>>,
 	>,
 	#[from(capability_fixture)]
@@ -1324,9 +1453,6 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 	core: CoreFuture,
 	worker_control: WorkerControl,
 ) {
-	use super::completion_gate_tests::{
-		RUNNER_INSTANCE, SHELL_PROFILE_CHILD, run_with_shell_profile,
-	};
 	use super::deferred_exposure_tests::{CHAT, settled};
 	use aidash_domain::{RunPhase, RunState, WaitingState};
 	use base64::{Engine, engine::general_purpose::STANDARD};
@@ -1358,6 +1484,11 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 			false,
 		),
 		ScriptReply::WriteFailed => ("no space left".to_owned(), 1, false),
+		ScriptReply::TimedOut => (
+			format!("first line\n{}last progress", "界".repeat(520)),
+			-9,
+			false,
+		),
 		ScriptReply::NeverRan => ("base64: command not found".to_owned(), 0, false),
 	};
 	let reason = match reply {
@@ -1367,6 +1498,7 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 		ScriptReply::WriteFailed => {
 			Some("could not be written into the Scratch Space (exit code 1): no space left")
 		}
+		ScriptReply::TimedOut => Some("COMMAND_TIMED_OUT"),
 		ScriptReply::NeverRan => Some("the script did not run: base64: command not found"),
 	};
 	runner.handle(rest::post("/v2/pods/ensure").respond(MockResponse::json(
@@ -1383,8 +1515,13 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 	runner.handle(
 		rest::post("/v2/commands/result").respond_with(move |request| {
 			let body: Value = request.body_json().unwrap();
+			let status = if matches!(reply, ScriptReply::TimedOut) {
+				"timed_out"
+			} else {
+				"completed"
+			};
 			MockResponse::json(json!({
-				"operation_id":body["operation_id"],"status":"completed","exit_code":exit_code,
+				"operation_id":body["operation_id"],"status":status,"exit_code":exit_code,
 				"truncated":truncated,"stdout":STANDARD.encode(&printed)
 			}))
 		}),
@@ -1470,22 +1607,31 @@ async fn a_bound_router_records_its_script_result_without_model_inference(
 			.await
 			.unwrap();
 	let results: Vec<_> = snapshot
-		.artifacts
+		.messages
 		.iter()
-		.filter(|artifact| artifact.task_id == task)
-		.map(|artifact| &artifact.content)
+		.filter(|message| {
+			message
+				.completion
+				.as_ref()
+				.is_some_and(|details| details.task_id == task)
+		})
+		.map(|message| message.content.as_str())
 		.collect();
 	match reason {
 		None => {
 			assert_eq!(finished.phase(), RunPhase::Completed, "{finished:?}");
 			// Paged output is read whole: only the stdout after the mark remains.
-			assert_eq!(results, [&json!(stdout)]);
+			assert_eq!(results, [stdout]);
 		}
 		Some(reason) => {
 			assert_eq!(finished.phase(), RunPhase::Failed, "{finished:?}");
 			let error = finished.error.as_deref().unwrap_or_default();
 			assert!(error.contains(reason), "{error}");
 			assert!(results.is_empty(), "a failed script leaves no result");
+			if matches!(reply, ScriptReply::TimedOut) {
+				assert!(error.contains("last progress"), "{error}");
+				assert!(!error.contains("first line"), "{error}");
+			}
 		}
 	}
 
@@ -2429,23 +2575,11 @@ async fn a_successor_takes_over_the_dutys_thread_and_its_bookings_go(
 		.send("GET", &format!("/api/threads/{own}"), Value::Null)
 		.await;
 	assert_ne!(status, 200, "alice no longer owns the Duty's Thread");
-	let areas: Vec<(Uuid, i64)> =
-		sqlx::query_as("SELECT id, revision FROM core_areas WHERE thread_id = $1")
-			.bind(own)
-			.fetch_all(driver)
-			.await
-			.unwrap();
-	let files: Vec<Value> = areas
-		.iter()
-		.map(
-			|(area, revision)| json!({"area_id": area, "expected_revision": revision, "choice": "keep"}),
-		)
-		.collect();
 	let (status, deleted) = bob
 		.send(
 			"POST",
 			&format!("/api/threads/{own}/delete"),
-			json!({"idempotency_key": Uuid::new_v4(), "files": files}),
+			json!({"idempotency_key": Uuid::new_v4()}),
 		)
 		.await;
 	assert_eq!(status, 200, "{deleted}");
@@ -2540,15 +2674,13 @@ async fn recovery_checks_permissions_on_the_replacements_duty_id(
 	c.close().await;
 }
 
-/// A deleted Thread can only be replaced in an admissible Scratch Space.
+/// A deleted Thread is replaced in the Node's default Scratch Space (ADR
+/// 0162), and only while that space is still admissible: a withdrawn image
+/// approval refuses the replacement and keeps the Duty paused.
 #[rstest::rstest]
-#[case::image_approval_withdrawn(false, "execution policy")]
-#[case::concurrent_deletion(true, "can no longer be used")]
 #[tokio::test]
-async fn recovery_refuses_an_unusable_scratch_space(
+async fn recovery_refuses_a_default_scratch_space_whose_image_was_withdrawn(
 	#[future] capability_fixture: CoreFixture,
-	#[case] deleting: bool,
-	#[case] reason: &str,
 ) {
 	let c = capability_fixture.await;
 	let duty = register(&c, thread(&c).await, definition("Weekly review", 604_800)).await;
@@ -2567,66 +2699,52 @@ async fn recovery_refuses_an_unusable_scratch_space(
 		.execute(driver)
 		.await
 		.unwrap();
-
-	let path = format!("/api/duties/{id}/resume");
-	let resume = request(&c.app, &c.token, "POST", &path, Value::Null);
-	let (status, refused) = if deleting {
-		// Hold the tombstone uncommitted so an unlocked read sees an active
-		// Space. Updating its state takes the same row lock as deletion.
-		let mut deletion = driver.begin().await.unwrap();
-		sqlx::query("UPDATE scratch_spaces SET state = 'cleared' WHERE id = $1")
-			.bind(space)
-			.execute(&mut *deletion)
-			.await
-			.unwrap();
-		let blocker = sqlx::query_scalar("SELECT pg_backend_pid()")
-			.fetch_one(&mut *deletion)
-			.await
-			.unwrap();
-		tokio::pin!(resume);
-		tokio::select! {
-			result = &mut resume => panic!("resume completed before deletion committed: {result:?}"),
-			_ = super::lifecycle_tests::wait_for_blocked_connection(driver, blocker) => {}
-		}
-		deletion.commit().await.unwrap();
-		resume.await
-	} else {
-		// The Space retains a pinned image that is absent from the operator's
-		// current allowlist, just as it would after an approval is withdrawn.
-		let image = format!("registry.example.invalid/retired@sha256:{}", "a".repeat(64));
-		sqlx::query(
-			"UPDATE scratch_space_settings \
-			 SET settings = jsonb_set(settings, '{execution_image}', to_jsonb($2::text)) \
-			 WHERE space_id = $1",
-		)
-		.bind(space)
-		.bind(image)
-		.execute(driver)
-		.await
-		.unwrap();
-		resume.await
-	};
-	assert_eq!(status, 400, "{refused}");
-	assert!(refused.to_string().contains(reason), "{refused}");
-	assert_eq!(halt(&c, id).await.as_deref(), Some("paused"));
-	assert_eq!(duty_thread(&c, id).await, own);
-	let live_threads: i64 = sqlx::query_scalar(
-		"SELECT count(*) FROM threads WHERE scratch_space_id = $1 AND deleted_at IS NULL",
+	// The Space retains a pinned image that is absent from the operator's
+	// current allowlist, just as it would after an approval is withdrawn.
+	let image = format!("registry.example.invalid/retired@sha256:{}", "a".repeat(64));
+	sqlx::query(
+		"UPDATE scratch_space_settings \
+		 SET settings = jsonb_set(settings, '{execution_image}', to_jsonb($2::text)) \
+		 WHERE space_id = $1",
 	)
 	.bind(space)
-	.fetch_one(driver)
+	.bind(image)
+	.execute(driver)
 	.await
 	.unwrap();
-	assert_eq!(live_threads, 1, "only the origin Thread remains live");
+	let live_threads = || {
+		sqlx::query_scalar::<_, i64>(
+			"SELECT count(*) FROM threads WHERE scratch_space_id = $1 AND deleted_at IS NULL",
+		)
+		.bind(space)
+		.fetch_one(driver)
+	};
+	let before = live_threads().await.unwrap();
+
+	let path = format!("/api/duties/{id}/resume");
+	let (status, refused) = request(&c.app, &c.token, "POST", &path, Value::Null).await;
+
+	assert_eq!(status, 400, "{refused}");
+	assert!(
+		refused.to_string().contains("execution policy"),
+		"{refused}"
+	);
+	assert_eq!(halt(&c, id).await.as_deref(), Some("paused"));
+	assert_eq!(duty_thread(&c, id).await, own);
+	assert_eq!(
+		live_threads().await.unwrap(),
+		before,
+		"no replacement Thread"
+	);
 	c.close().await;
 }
 
-/// Taking a Duty over grants no right to the Scratch Space its deleted
-/// Thread was in: a successor who cannot use it is refused a new Thread
-/// there and keeps the Duty paused (#991, ADR 0145).
+/// Taking a Duty over grants no right to a named Scratch Space, but its
+/// deleted Thread is replaced in the Node's default space, which everyone
+/// who may give the Node work may use (ADR 0145, ADR 0162).
 #[rstest::rstest]
 #[tokio::test]
-async fn a_successor_outside_the_scratch_space_gets_no_new_thread_there(
+async fn a_successor_gets_the_new_thread_in_the_nodes_default_scratch_space(
 	#[future] capability_fixture: CoreFixture,
 ) {
 	// Arrange: alice's Duty lost its Thread and its Requester; bob is named.
@@ -2637,11 +2755,13 @@ async fn a_successor_outside_the_scratch_space_gets_no_new_thread_there(
 	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
 	let own = duty_thread(&c, id).await;
 	let driver = c.f.store.pool.fixture_driver();
-	sqlx::query("UPDATE threads SET deleted_at = now() WHERE id = $1")
-		.bind(own)
-		.execute(driver)
-		.await
-		.unwrap();
+	let space: Uuid = sqlx::query_scalar(
+		"UPDATE threads SET deleted_at = now() WHERE id = $1 RETURNING scratch_space_id",
+	)
+	.bind(own)
+	.fetch_one(driver)
+	.await
+	.unwrap();
 	sqlx::query(
 		"UPDATE duties SET halt = 'requester_left', halted_at = now(), successor = 'bob' WHERE id = $1",
 	)
@@ -2656,14 +2776,34 @@ async fn a_successor_outside_the_scratch_space_gets_no_new_thread_there(
 		.await;
 	assert_eq!(status, 200, "{taken}");
 	assert_eq!(taken["thread_deleted"], true, "{taken}");
-	let (status, refused) = bob
-		.send("POST", &format!("/api/duties/{id}/resume"), Value::Null)
-		.await;
-	// Assert
-	assert_ne!(status, 200, "{refused}");
-	assert!(refused.to_string().contains("you cannot use"), "{refused}");
+	// Taking over grants no use of the Node: without it the replacement is
+	// refused and the Duty stays paused (#991).
+	let mut policy = c.policy.clone();
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id": "bob-may-not-use-the-node", "effect": "deny",
+		"subjects": {"ids": ["bob"]}, "actions": ["node.use", "node.administer"],
+		"resources": {"kinds": ["node"]},
+	}));
+	common::replace_policy(&c.f.store, "acme", policy).await;
+	let resume = format!("/api/duties/{id}/resume");
+	let (status, refused) = bob.send("POST", &resume, Value::Null).await;
+	assert_eq!(status, 400, "{refused}");
+	assert!(refused.to_string().contains("Node access"), "{refused}");
 	assert_eq!(halt(&c, id).await.as_deref(), Some("paused"));
 	assert_eq!(duty_thread(&c, id).await, own);
+	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
+	let (status, resumed) = bob.send("POST", &resume, Value::Null).await;
+	// Assert
+	assert_eq!(status, 200, "{resumed}");
+	let replacement = duty_thread(&c, id).await;
+	assert_ne!(replacement, own);
+	let replacement_space: Uuid =
+		sqlx::query_scalar("SELECT scratch_space_id FROM threads WHERE id = $1")
+			.bind(replacement)
+			.fetch_one(driver)
+			.await
+			.unwrap();
+	assert_eq!(replacement_space, space, "the Node's default Scratch Space");
 	c.close().await;
 }
 
@@ -2775,8 +2915,10 @@ async fn stopping_a_flow_cancels_the_tasks_of_a_deleted_duty(
 	.await
 	.unwrap();
 	let duty: Uuid = serde_json::from_value(duty["duty_id"].clone()).unwrap();
-	make_due(&c, duty).await;
-	let started = pass(&c.f, Utc::now()).await.unwrap().started;
+	let started = pass(&c.f, next_fire_at(&c, duty).await)
+		.await
+		.unwrap()
+		.started;
 	assert_eq!(started.len(), 1);
 	let run =
 		c.f.store
@@ -3017,5 +3159,215 @@ async fn a_hard_limit_on_a_duty_stops_the_duty_its_agent_set_up(
 	assert_eq!(receipt["outcome"], "skipped");
 	let events = events_of(&c, child).await;
 	assert_eq!(events[0]["reason"], format!("budget: {budget}"));
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn task_model_admission_refusals_and_duty_ticks_use_the_stored_selection(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let mut c = capability_fixture.await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut agent =
+		c.f.registry
+			.get(&tenant, "research", "1.1.0")
+			.await
+			.unwrap();
+	let original = agent.config["model"].clone();
+	let model: aidash_domain::registry::EntityRef =
+		serde_json::from_value(original.clone()).unwrap();
+	let mut pending =
+		c.f.registry
+			.get(&tenant, &model.id, &model.version)
+			.await
+			.unwrap();
+	pending.id = "task-model-awaiting-approval".into();
+	c.f.registry.register(&tenant, pending).await.unwrap();
+	agent.version = "1.2.0".into();
+	agent.config["model"] = Value::Null;
+	agent.config["context_policy"] = json!({"version":"context-recovery/1","summary":{}});
+	agent.binding_normalization = None;
+	let node = aidash_domain::nodes::NodeAddress::derived(c.f.config.deployment.as_str(), "acme");
+	c.policy["subjects"]
+		[aidash_server::domain::qualified_agent(&node, &agent.id, &agent.version)] =
+		json!({"kind":"agent","node":node.node});
+	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
+	c.f.registry.register(&tenant, agent).await.unwrap();
+	let target = json!({"id":"research","version":"1.2.0"});
+	let (status, body) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/authorization/acme/catalog",
+		json!({"node":node.node,"entry":target,"enabled":true,"expected_revision":0,"scope":"node"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let start = |selection: Value| json!({"title":"Task Model test","request":"Summarize.","target_kind":"agent","target":target,"task_model":selection});
+	let pending = json!({"id":"task-model-awaiting-approval","version":model.version});
+	for (selection, code) in [
+		(Value::Null, "task_model_required"),
+		(
+			json!({"model":{"id":"unknown-task-model","version":"1.0.0"}}),
+			"task_model_not_registered",
+		),
+		(json!({"model":pending}), "task_model_not_approved"),
+		(
+			json!({"model":original,"reasoning_effort":"minimal"}),
+			"task_model_unusable",
+		),
+	] {
+		let (status, body) =
+			request(&c.app, &c.token, "POST", "/api/threads", start(selection)).await;
+		assert_eq!(status, 422, "{body}");
+		assert_eq!(body["code"], code);
+		if code == "task_model_not_approved" {
+			assert_eq!(body["model"], pending);
+			assert_eq!(body["can_approve"], true);
+		}
+		if code == "task_model_unusable" {
+			assert!(!body["reasons"].as_array().unwrap().is_empty());
+		}
+	}
+	// An agent with its own model runs that model, so a selection it inherits
+	// or receives is not checked, even one that is not approved.
+	let fixed = json!({"title":"Fixed model","request":"Summarize.","target_kind":"agent",
+		"target":{"id":"research","version":"1.1.0"},"task_model":{"model":pending}});
+	let (status, body) = request(&c.app, &c.token, "POST", "/api/threads", fixed).await;
+	assert_eq!(status, 200, "{body}");
+	c.policy["policies"].as_array_mut().unwrap().push(json!({
+		"id":"cannot-approve-this-model", "effect":"deny", "subjects":{"ids":["alice"]},
+		"actions":["catalog.approve"], "resources":{"kinds":["registry"],"ids":[
+			format!("model/task-model-awaiting-approval@{}", model.version)
+		]}
+	}));
+	common::replace_policy(&c.f.store, "acme", c.policy.clone()).await;
+	let (status, denied) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/threads",
+		start(json!({"model":pending})),
+	)
+	.await;
+	assert_eq!(status, 422, "{denied}");
+	assert_eq!(denied["code"], "task_model_not_approved");
+	assert_eq!(denied["model"], pending);
+	assert_eq!(denied["can_approve"], false);
+
+	let selected = json!({"model":original,"reasoning_effort":"high"});
+	let (status, created) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/threads",
+		start(selected.clone()),
+	)
+	.await;
+	assert_eq!(status, 200, "{created}");
+	assert_eq!(created["task"]["task_model"], selected);
+	let id: Uuid = serde_json::from_value(created["task"]["id"].clone()).unwrap();
+	let selected_on_run: Value = sqlx::query_scalar(
+		"SELECT context->'binding_snapshot'->'task_model' FROM task_executions WHERE task_id=$1",
+	)
+	.bind(id)
+	.fetch_one(c.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(selected_on_run, selected);
+
+	let (status, delegated) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/tasks/{}/delegate", c.task),
+		json!({"node_id":c.f.config.deployment,"agent":target,"task_model":selected}),
+	)
+	.await;
+	assert_eq!(status, 200, "{delegated}");
+	let assigned = c.f.store.task(&TEST_FIXTURE, c.task).await.unwrap();
+	assert_eq!(json!(assigned.task_model), selected);
+	let (status, enqueued) = request(
+		&c.app, &c.token, "POST",
+		&format!("/api/threads/{}/agents/research/executions", assigned.thread_id),
+		json!({"idempotency_key":Uuid::new_v4(),"agent_version":"1.2.0","title":"Task Model enqueue","description":"Summarize.","task_model":selected}),
+	).await;
+	assert_eq!(status, 200, "{enqueued}");
+	let queued_selection: Value = sqlx::query_scalar(
+		"SELECT e.context->'binding_snapshot'->'task_model' FROM tasks t JOIN task_executions e ON t.id=e.task_id WHERE t.thread_id=$1 AND t.title=$2",
+	).bind(assigned.thread_id).bind("Task Model enqueue").fetch_one(c.f.store.pool.fixture_driver()).await.unwrap();
+	assert_eq!(queued_selection, selected);
+	// Follow-ups queued into the Working Area without a selection keep the
+	// Area's Task Model, so a model-less Agent can take more than one item.
+	let area_id: Uuid = serde_json::from_value(enqueued["id"].clone()).unwrap();
+	for title in ["Inherited follow-up 1", "Inherited follow-up 2"] {
+		let (status, queued) = request(
+			&c.app,
+			&c.token,
+			"POST",
+			&format!("/api/working-areas/{area_id}/queue"),
+			json!({"idempotency_key":Uuid::new_v4(),"agent_version":"1.2.0","title":title,"description":"Summarize again."}),
+		)
+		.await;
+		assert_eq!(status, 200, "{title}: {queued}");
+		let (task_selection, run_selection): (Value, Value) = sqlx::query_as(
+			"SELECT to_jsonb(t.task_model), e.context->'binding_snapshot'->'task_model' FROM tasks t JOIN task_executions e ON t.id=e.task_id WHERE t.thread_id=$1 AND t.title=$2",
+		)
+		.bind(assigned.thread_id)
+		.bind(title)
+		.fetch_one(c.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		assert_eq!(task_selection, selected, "{title}");
+		assert_eq!(run_selection, selected, "{title}");
+	}
+
+	let mut input = definition("Scheduled Task Model", 3600);
+	input["agent"] = target;
+	input["task_model"] = selected.clone();
+	let registered = register(&c, thread(&c).await, input).await;
+	let duty: Uuid = serde_json::from_value(registered["id"].clone()).unwrap();
+	make_due(&c, duty).await;
+	let result = pass(&c.f, Utc::now()).await.unwrap();
+	assert_eq!(result.started.len(), 1, "{result:?}");
+	let task =
+		c.f.store
+			.task(&TEST_FIXTURE, ticks(&c, duty).await[0].2.unwrap())
+			.await
+			.unwrap();
+	assert_eq!(json!(task.task_model), selected);
+	finish_task(&c, task.id).await;
+	let edited = json!({"model":original,"reasoning_effort":"low"});
+	let (status, changed) = request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&format!("/api/duties/{duty}"),
+		json!({"task_model":edited}),
+	)
+	.await;
+	assert_eq!(status, 200, "{changed}");
+	assert_eq!(changed["task_model"], edited);
+	let (status, started) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("/api/duties/{duty}/run-now"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{started}");
+	let manual = serde_json::from_value(started["task_id"].clone()).unwrap();
+	assert_eq!(
+		json!(
+			c.f.store
+				.task(&TEST_FIXTURE, manual)
+				.await
+				.unwrap()
+				.task_model
+		),
+		edited
+	);
 	c.close().await;
 }

@@ -8,6 +8,45 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Explain the live Execution Pod layout in model-facing specs without
+/// changing the declarations already pinned in Binding snapshots.
+pub fn describe_scratch_paths(
+	reference: &crate::registry::bindings::QualifiedRef,
+	spec: &mut crate::provider::ToolSpec,
+) {
+	let guidance = match (reference.id.as_str(), reference.version.as_str()) {
+		("aidash.shell" | "aidash.code_interpreter", "1.0.0") => {
+			if let Some(timeout) = spec
+				.parameters
+				.pointer_mut("/properties/timeout_seconds/description")
+			{
+				*timeout = if reference.id == "aidash.code_interpreter" {
+					"Time limit in seconds after the cell starts. On timeout the cell stops and the session resets."
+				} else {
+					"Time limit in seconds after the command starts. On timeout the command stops."
+				}
+				.into();
+			}
+			"In an Execution Pod, /scratch and /work are two mounts of the same Scratch Space."
+		}
+		("aidash.file_read", "1.0.1") => {
+			"For Scratch Space text, give a path relative to /scratch (also mounted at /work)."
+		}
+		("aidash.file_search", "1.0.1") => {
+			"With scope=scratch, use paths relative to /scratch (also mounted at /work)."
+		}
+		("aidash.file_copy", "1.0.0") => {
+			"A destination is relative to /scratch (also mounted at /work)."
+		}
+		("aidash.apply_patch", "1.0.0") => {
+			"In an Execution Pod, patch paths are relative to /scratch (also mounted at /work)."
+		}
+		_ => return,
+	};
+	spec.description.push(' ');
+	spec.description.push_str(guidance);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum ToolEffect {
 	/// Addressed user resources remain unchanged; audit receipts are allowed.
@@ -66,13 +105,20 @@ pub enum AgentFlag {
 impl AgentFlag {
 	pub fn permitted(self, config: &AgentConfig) -> bool {
 		match self {
-			Self::TaskCreation => config.allow_task_creation != Some(false),
-			Self::Delegation => config.allow_task_delegation != Some(false),
-			Self::MemoryWrite => config.memory.is_some() && config.allow_memory_write == Some(true),
-			Self::MemoryRead => {
-				config.memory.is_some() && config.allow_cross_conversation_memory != Some(false)
+			Self::TaskCreation => config.operations.contains("task_create"),
+			Self::Delegation => ["task_delegate", "task_assign"]
+				.iter()
+				.any(|name| config.operations.contains(*name)),
+			Self::MemoryWrite => {
+				config.memory.is_some() && config.operations.contains("memory_mutate")
 			}
-			Self::WorkspaceRetrieval => config.allow_workspace_retrieval != Some(false),
+			Self::MemoryRead => {
+				config.memory.is_some()
+					&& ["memory_recall", "memory_reflect"]
+						.iter()
+						.any(|name| config.operations.contains(*name))
+			}
+			Self::WorkspaceRetrieval => config.operations.contains("thread_read"),
 		}
 	}
 }
@@ -217,29 +263,51 @@ impl ToolBehavior {
 		input: &Value,
 		output: &Value,
 	) -> Option<crate::media::ModelMedia> {
-		use crate::media::{ModelFileSelection, ModelMedia, WorkingImageSelection};
+		use crate::media::{ModelFileSelection, ModelMedia, ScratchImageSelection};
 		if !(self.yields_model_media
 			|| self.fitting == Some(ResultFitting::ThreadRecord) && input["kind"] == "attachment")
 		{
 			return None;
 		}
-		if input["kind"] == "file"
+		if self.yields_model_media
+			&& input["representation"] == "page_image"
+			&& output["status"] == "completed"
+		{
+			return serde_json::from_value::<crate::media::PageImageSelection>(
+				output["selection"].clone(),
+			)
+			.ok()
+			.filter(|selection| input["page"].as_u64() == Some(u64::from(selection.page)))
+			.map(ModelMedia::PageImage);
+		}
+		if self.yields_model_media
+			&& !input["drive"].is_null()
 			&& input["representation"] == "model_input"
 			&& output["status"] == "completed"
-			&& output["metadata"]["file_id"] == input["id"]
-			&& output["metadata"]["digest"] == input["expected_digest"]
-			&& output["metadata"]["path"] == input["path"]
+			&& input["expected_digest"] == output["selection"]["expected_digest"]
 		{
-			return serde_json::from_value::<WorkingImageSelection>(serde_json::json!({
-				"file_id": input["id"], "area_id": input["area_id"], "generation": input["generation"],
-				"path": input["path"], "expected_digest": input["expected_digest"],
-			}))
+			return serde_json::from_value::<crate::media::DriveFileSelection>(
+				output["selection"].clone(),
+			)
 			.ok()
-			.map(ModelMedia::WorkingImage);
+			.map(ModelMedia::DriveFile);
 		}
-		// `workspace_read` also yields model media for Working Area images, so an
-		// attachment input (no `file_id`) must fall through to its own branch
-		// instead of matching null against null here.
+		if self.yields_model_media
+			&& input["representation"] == "model_input"
+			&& output["status"] == "completed"
+			&& !input["path"].is_null()
+			&& output["metadata"]["scratch_path"] == input["path"]
+		{
+			return serde_json::from_value::<ScratchImageSelection>(output["selection"].clone())
+				.ok()
+				.filter(|selection| {
+					input["path"] == selection.scratch_path
+						&& output["metadata"]["digest"] == selection.expected_digest
+						&& (input["expected_digest"].is_null()
+							|| input["expected_digest"] == selection.expected_digest)
+				})
+				.map(ModelMedia::ScratchImage);
+		}
 		if self.yields_model_media
 			&& input["representation"] == "model_input"
 			&& output["status"] == "completed"
@@ -493,7 +561,7 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "capability_load"
 		| "capability_unload"
 		| "task_wait" => ToolReach::Run,
-		"task_create" | "task_assign" | "artifact_publish" | "thread_message" | "thread_read"
+		"task_create" | "task_assign" | "deliverable_note" | "thread_message" | "thread_read"
 		| "thread_observe" | "thread_search" | "memory_recall" | "memory_reflect"
 		| "memory_mutate" | "file_share" | "attachment_copy" => ToolReach::HomeWorkspace,
 		// A remote Run discovers through its Home and hands a Task on through
@@ -518,8 +586,23 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		// An Agent Plugin's stdio MCP server is never remote (ADR 0100), a Duty acts as one
 		// person of its own Tenant (ADR 0134), which a remote Run cannot be, and Node tools
 		// and node events act as that person too (#1012, #1013).
-		"mcp_stdio" | "duty_create" | "duty_update" | "duty_delete" | "duty_list"
-		| "duty_notify" | "node_create" | "node_delete" => ToolReach::Never,
+		"mcp_stdio"
+		| "duty_create"
+		| "duty_update"
+		| "duty_delete"
+		| "duty_list"
+		| "duty_notify"
+		| "node_create"
+		| "node_delete"
+		| "setting_request"
+		| "drive_publish"
+		| "drive_search"
+		| "drive_copy"
+		| "drive_publish_status" => ToolReach::Never,
+		// The Agent Browser's screen is shown by this Node to the person asked, and a Saved
+		// Site Sign-in is never loaded for a Federation-delegated Run (ADR 0163, 0164).
+		op if crate::browser::is_browser_tool(op) => ToolReach::Never,
+		op if super::configurator::TOOLS.contains(&op) => ToolReach::Never,
 		_ => return None,
 	})
 }
@@ -601,9 +684,9 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 				resource("task.delegate", "task", ArgumentUuid("task_id")),
 			];
 		}
-		"artifact_publish" => {
+		"deliverable_note" => {
 			auth.requirements
-				.push(resource("artifact.create", "artifact", Task));
+				.push(resource("task.complete", "task", Task));
 		}
 		"thread_message" => {
 			auth.requirements
@@ -632,7 +715,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			));
 			behavior.effect = ToolEffect::ReadOnly;
 		}
-		"human_request" | "connection_request" => {
+		"human_request" | "connection_request" | "setting_request" => {
 			auth.requirements
 				.push(resource("human.request", "run", Run));
 			behavior.continuation = Continuation::Human;
@@ -693,6 +776,15 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::ReadOnly;
 			behavior.media_pending = name == "skill_list";
 			behavior.concurrency = Concurrency::SharedRead;
+			contract.disclosure = DisclosureBoundary::Local;
+		}
+		"drive_search" | "drive_publish_status" => {
+			auth.core = Some(CorePermission::Files);
+			behavior.effect = ToolEffect::ReadOnly;
+			contract.disclosure = DisclosureBoundary::Local;
+		}
+		"drive_publish" | "drive_copy" => {
+			auth.core = Some(CorePermission::Files);
 			contract.disclosure = DisclosureBoundary::Local;
 		}
 		"file_read" | "file_search" => {
@@ -757,6 +849,30 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::Unsafe;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
+		// The Agent Browser (ADR 0163): the forwarded Playwright tools act on pages in the Run's
+		// Execution Pod and never replay after an uncertain outcome, except for the ones that
+		// only read the page.
+		op if crate::browser::FORWARDED_TOOLS.contains(&op) => {
+			auth.core = Some(CorePermission::Shell);
+			behavior.effect = if matches!(
+				op,
+				"browser_snapshot" | "browser_take_screenshot" | "browser_wait_for"
+			) {
+				ToolEffect::ReadOnly
+			} else {
+				ToolEffect::Unsafe
+			};
+			contract.disclosure = DisclosureBoundary::External;
+		}
+		// Hands the browser to the person at the root of the Run's chain and waits for them
+		// (Browser Handover). The request and its deadline are the Run's, like any human request.
+		"browser_handover" => {
+			auth.core = Some(CorePermission::Shell);
+			auth.requirements
+				.push(resource("human.request", "run", Run));
+			behavior.continuation = Continuation::Human;
+			contract.disclosure = DisclosureBoundary::Local;
+		}
 		// Duties act as the person at the root of the Run's chain (ADR 0134).
 		// A change passes that person's Approval Mode and Approval Rules as a
 		// Tool call approval; the use case checks `schedule.create` as them.
@@ -773,6 +889,15 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		// approval. Creating a Node copies the Tenant's Catalog Approvals and
 		// their Agent subjects into the policy, and deleting one fences its
 		// admissions, so both are Authority Changes the Run must not block.
+		"aidash_api_catalog" | "tenant_overview" => {
+			behavior.effect = ToolEffect::ReadOnly;
+			behavior.authority_change = true;
+		}
+		op if super::configurator::TOOLS.contains(&op) => {
+			behavior.effect = ToolEffect::Unsafe;
+			behavior.tool_call_approval = true;
+			behavior.authority_change = true;
+		}
 		"node_create" | "node_delete" => {
 			behavior.effect = ToolEffect::Unsafe;
 			behavior.tool_call_approval = true;
@@ -805,7 +930,7 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"task_wait",
 	"task_create",
 	"task_assign",
-	"artifact_publish",
+	"deliverable_note",
 	"thread_message",
 	"thread_read",
 	"thread_observe",
@@ -819,6 +944,10 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"skill_asset_read",
 	"file_read",
 	"file_search",
+	"drive_search",
+	"drive_copy",
+	"drive_publish",
+	"drive_publish_status",
 	"subnode_create",
 	"subnode_task",
 	"subnode_add_member",
@@ -828,6 +957,7 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"subnode_message",
 	"human_request",
 	"connection_request",
+	"setting_request",
 	"outbound_get",
 	"shell",
 	"shell_poll",
@@ -856,11 +986,96 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"duty_notify",
 	"node_create",
 	"node_delete",
+	"aidash_api",
+	"aidash_api_catalog",
+	"tenant_overview",
+	"scratch_space_configure",
+	"node_update",
+	"member_invite",
+	"member_set_groups",
+	"registry_create",
+	"catalog_approve",
+	"catalog_review_approve",
+	"provider_binding_set",
+	"budget_set",
+	"approval_mode_set",
+	"approval_rule_set",
+	"tenant_instructions_set",
+	"data_protection_set",
+	"tenant_secret_set",
+	"stint_start",
+	"marketplace_install",
+	"mcp_server_add",
+	"tool_add",
+	"agent_plugin_add",
+	"skill_add",
+	"reference_upload",
+	"duty_template_install",
+	"agent_create",
+	"generation_policy_set",
+	"node_registration",
+	// The Agent Browser (ADR 0163); `crate::browser::FORWARDED_TOOLS` plus its handover,
+	// checked by a test.
+	"browser_navigate",
+	"browser_navigate_back",
+	"browser_snapshot",
+	"browser_click",
+	"browser_type",
+	"browser_fill_form",
+	"browser_press_key",
+	"browser_select_option",
+	"browser_hover",
+	"browser_drag",
+	"browser_file_upload",
+	"browser_handle_dialog",
+	"browser_wait_for",
+	"browser_tabs",
+	"browser_take_screenshot",
+	"browser_close",
+	"browser_handover",
 ];
 
 #[cfg(test)]
 mod tests {
 	use super::ALL_BUILTINS;
+	#[test]
+	fn browser_tools_are_sandboxed_builtins_with_human_handover() {
+		for name in crate::browser::FORWARDED_TOOLS
+			.iter()
+			.chain([&crate::browser::HANDOVER_TOOL])
+		{
+			assert!(ALL_BUILTINS.contains(name), "{name}");
+			let contract = super::builtin_contract(name).unwrap();
+			assert_eq!(contract.reach, ToolReach::Never, "{name}");
+			assert_eq!(
+				contract.authorization.core,
+				Some(CorePermission::Shell),
+				"{name}"
+			);
+			assert_eq!(
+				crate::tool::providers::core_provider(name),
+				Some(crate::browser::PROVIDER)
+			);
+			assert_eq!(
+				crate::tool::providers::tier(name),
+				Some(crate::tool::providers::ToolTier::Sandboxed)
+			);
+			assert!(crate::tool::providers::requires_runner(name));
+			assert_eq!(
+				contract.behavior.continuation == Continuation::Human,
+				*name == crate::browser::HANDOVER_TOOL,
+				"{name}"
+			);
+		}
+		assert_eq!(
+			ALL_BUILTINS
+				.iter()
+				.filter(|name| crate::browser::is_browser_tool(name))
+				.count(),
+			crate::browser::FORWARDED_TOOLS.len() + 1
+		);
+		assert!(super::builtin_contract("browser_evaluate").is_none());
+	}
 	#[test]
 	fn command_calls_declare_an_operation_continuation() {
 		for name in ["shell", "shell_poll", "code_interpreter", "python_poll"] {
@@ -875,7 +1090,7 @@ mod tests {
 	#[test]
 	fn native_memory_contracts_require_explicit_policy_and_stay_at_home() {
 		let mut config: AgentConfig = serde_json::from_value(serde_json::json!({
-			"schema_version":1, "instructions":"Use native memory", "remove_default":["memory_mutate"], "model": {"id":"model", "version":"1.0.0"}
+			"instructions":"Use native memory", "remove_default":["memory_mutate"], "model": {"id":"model", "version":"1.0.0"}
 		}))
 		.unwrap();
 		assert!(!AgentFlag::MemoryWrite.permitted(&config));
@@ -886,9 +1101,10 @@ mod tests {
 		});
 		assert!(AgentFlag::MemoryRead.permitted(&config));
 		assert!(!AgentFlag::MemoryWrite.permitted(&config));
-		config.allow_memory_write = Some(true);
+		config.operations.insert("memory_mutate".into());
 		assert!(AgentFlag::MemoryWrite.permitted(&config));
-		config.allow_cross_conversation_memory = Some(false);
+		config.operations.remove("memory_recall");
+		config.operations.remove("memory_reflect");
 		assert!(!AgentFlag::MemoryRead.permitted(&config));
 		for (name, action, effect) in [
 			("memory_mutate", "memory.write", ToolEffect::Idempotent),
@@ -1000,7 +1216,7 @@ mod tests {
 			sorted(vec![
 				"task_create",
 				"task_assign",
-				"artifact_publish",
+				"deliverable_note",
 				"thread_message",
 				"thread_read",
 				"thread_observe",
@@ -1067,16 +1283,28 @@ mod tests {
 		);
 		assert_eq!(
 			by_reach(ToolReach::Never),
-			sorted(vec![
-				"mcp_stdio",
-				"duty_create",
-				"duty_update",
-				"duty_delete",
-				"duty_list",
-				"duty_notify",
-				"node_create",
-				"node_delete"
-			])
+			sorted(
+				vec![
+					"mcp_stdio",
+					"duty_create",
+					"duty_update",
+					"duty_delete",
+					"duty_list",
+					"duty_notify",
+					"node_create",
+					"setting_request",
+					"node_delete",
+					"drive_publish",
+					"drive_search",
+					"drive_copy",
+					"drive_publish_status"
+				]
+				.into_iter()
+				.chain(crate::browser::FORWARDED_TOOLS.iter().copied())
+				.chain([crate::browser::HANDOVER_TOOL])
+				.chain(crate::tool::configurator::TOOLS.iter().copied())
+				.collect()
+			)
 		);
 		// A pinned Workspace tool reaches what its Thread tool does (#1008).
 		for (current, former) in crate::tool::thread_tools::RENAMED {
@@ -1099,7 +1327,7 @@ mod tests {
 			"task_create",
 			"task_assign",
 			"task_delegate",
-			"artifact_publish",
+			"deliverable_note",
 			"workspace_message",
 			"memory_mutate",
 			"memory_recall",
@@ -1222,7 +1450,7 @@ mod tests {
 			"task_create",
 			"task_assign",
 			"task_delegate",
-			"artifact_publish",
+			"deliverable_note",
 			"workspace_message",
 			"memory_mutate",
 			"memory_recall",
@@ -1343,18 +1571,19 @@ mod tests {
 		assert_eq!(current.pinned(&old.digest().unwrap()).unwrap(), Some(old));
 	}
 	#[test]
-	fn thread_image_selection_requires_the_exact_returned_file_version() {
-		let behavior = builtin_contract("workspace_read").unwrap().behavior;
-		let id = uuid::Uuid::from_u128(1);
-		let area = uuid::Uuid::from_u128(2);
-		let input = serde_json::json!({"kind":"file", "representation":"model_input", "id":id, "area_id":area, "generation":3, "path":"chart.png", "expected_digest":"abc"});
-		let mut output = serde_json::json!({"status":"completed", "metadata":{"file_id":id, "path":"chart.png", "digest":"abc"}});
+	fn scratch_image_selection_preserves_the_read_path_and_digest() {
+		let behavior = builtin_contract("file_read").unwrap().behavior;
+		let input = serde_json::json!({"representation":"model_input", "path":"shared/chart.png", "expected_digest":"abc"});
+		let mut output = serde_json::json!({
+			"status":"completed",
+			"metadata":{"scratch_path":"shared/chart.png", "digest":"abc"},
+			"selection":{"scratch_path":"shared/chart.png", "expected_digest":"abc"},
+		});
 		assert!(matches!(
 			behavior.model_media_selection(&input, &output),
-			Some(crate::media::ModelMedia::WorkingImage(_))
+			Some(crate::media::ModelMedia::ScratchImage(_))
 		));
-		assert!(behavior.fitting_for(&input).is_none());
-		output["metadata"]["path"] = serde_json::json!("other.png");
+		output["selection"]["scratch_path"] = serde_json::json!("other.png");
 		assert!(behavior.model_media_selection(&input, &output).is_none());
 	}
 	#[test]
@@ -1500,6 +1729,7 @@ mod tests {
 		let digest = crate::registry::rules::digest(&legacy);
 		for config in [
 			ToolConfig::Http {
+				oauth_connection: None,
 				endpoint: "https://example.invalid".into(),
 				replay: "read_only".into(),
 				secret: None,
@@ -1551,6 +1781,7 @@ mod tests {
 		] {
 			for config in [
 				ToolConfig::Http {
+					oauth_connection: None,
 					endpoint: "https://example.invalid".into(),
 					replay: replay.into(),
 					secret: None,

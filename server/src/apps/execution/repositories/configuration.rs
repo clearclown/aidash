@@ -8,10 +8,7 @@ use crate::{
 	registry::{EntityRef, Entry},
 	store::Store,
 };
-use aidash_application::{
-	Result,
-	ports::capabilities::configuration::{ConfigurationScope, Limits},
-};
+use aidash_application::{Result, ports::capabilities::configuration::ConfigurationScope};
 use aidash_domain::capabilities::{configuration::Configure, records::Record};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -35,14 +32,6 @@ impl From<NativeConfigure> for Configure {
 impl ConfigurationScope for Scope<'_> {
 	fn principal(&self) -> &str {
 		&self.access.identity.subject
-	}
-	fn limits(&self) -> Limits {
-		let l = &self.store.capabilities.0.limits;
-		Limits {
-			files: l.reference_files,
-			bytes: l.reference_bytes,
-			text_bytes: l.reference_text_bytes,
-		}
 	}
 	async fn entry(&mut self, reference: &EntityRef, action: &str) -> Result<Entry> {
 		crate::authorization::catalog::entry(self.access, reference, action)

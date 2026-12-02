@@ -2,10 +2,7 @@
 use crate::Result;
 use aidash_domain::{
 	RunMetadata,
-	capabilities::{
-		operations::{FileScope, MountedFile},
-		sessions::Area,
-	},
+	capabilities::{operations::MountedFile, sessions::Area},
 	policy::Resource,
 	registry::{EntityRef, Entry},
 };
@@ -13,20 +10,21 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use uuid::Uuid;
+/// What one file call of a Run may return (#1168 decisions 9 and 10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-	pub working_bytes: u64,
+	/// The most bytes one `file_read` returns, and its default: the Run's
+	/// window rule ([`aidash_domain::capabilities::files::window_read_bytes`]).
 	pub read_bytes: usize,
-	pub search_matches: usize,
+	/// The most bytes of results one search page returns, by the same rule.
 	pub search_bytes: usize,
+	/// How long one search slice runs before it returns what it found so far
+	/// with a cursor. A Deployment setting; it never refuses.
 	pub search_seconds: u64,
 }
 pub enum Action<'a> {
 	Outbound,
-	Share,
 	Skill(&'a str),
-	Patch,
-	/// A Completion Gate Check: shell admission, no file publication (#112).
-	Verify,
 	Control {
 		kind: &'static str,
 		cancel: bool,
@@ -44,26 +42,6 @@ pub trait VerifiedFile: Send {
 	async fn fill_buf(&mut self) -> Result<&[u8]>;
 	fn consume(&mut self, count: usize);
 }
-/// An upload staged without a Run authority transaction.
-#[async_trait]
-pub trait ScratchUpload: Send {
-	type Sealed: Send;
-	async fn write_block(&mut self, bytes: &[u8]) -> Result<()>;
-	async fn seal(self, digest: &str) -> Result<Self::Sealed>;
-}
-
-#[async_trait]
-pub trait ScratchStager: Send {
-	type Upload: ScratchUpload;
-	async fn stage(&mut self, area: Uuid, size: u64) -> Result<Self::Upload>;
-}
-
-#[async_trait]
-pub trait ScratchPublisher: FileScopePort {
-	type Upload: Send;
-	async fn publish_scratch_upload(&mut self, upload: Self::Upload) -> Result<(Uuid, String)>;
-}
-
 #[async_trait]
 pub trait FileScopePort: Send {
 	fn local_node(&self) -> &str;
@@ -73,27 +51,13 @@ pub trait FileScopePort: Send {
 		))
 	}
 	fn limits(&self) -> Result<Limits>;
-	/// Bytes the Area keeps beyond its manifest as Retained versions.
-	async fn retained_bytes(&mut self, _area: &Area) -> Result<u64> {
-		Ok(0)
-	}
 	fn policy_revision(&self) -> i64;
 	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource;
 	async fn entry(&mut self, reference: &EntityRef, action: &str) -> Result<Entry>;
 	async fn check_pinned(&mut self, entry: &Entry) -> Result<()>;
 	async fn effective(&mut self, reference: &EntityRef) -> Result<Entry>;
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()>;
-	async fn serialize_sharing(&mut self) -> Result<()>;
 	async fn for_run(&mut self, run: &RunMetadata) -> Result<Area>;
-	/// Read a creator-owned Subnode Area with the usual file and source checks.
-	async fn subnode_area(
-		&mut self,
-		_run: &RunMetadata,
-		_thread: Uuid,
-		_area: Uuid,
-	) -> Result<Area> {
-		Err(crate::Error::Forbidden)
-	}
 	/// The Execution Pod of the Run's Scratch Space, when this Deployment runs
 	/// Agent tools there (#745). None keeps the tools on the Runner's
 	/// per-command path.
@@ -111,8 +75,6 @@ pub trait FileScopePort: Send {
 		self.pod(run).await
 	}
 	async fn authorize(&mut self, area: &Area, action: &str) -> Result<()>;
-	async fn current_run(&mut self, area: &Area) -> Result<Option<Uuid>>;
-	async fn require_current(&mut self, area: &Area, run: &RunMetadata) -> Result<()>;
 	async fn execute(
 		&mut self,
 		action: Action<'_>,
@@ -128,7 +90,53 @@ pub trait FileScopePort: Send {
 	}
 	/// Of these Reference records, the ids that can no longer be used because the
 	/// file was revoked, expired or removed (ADR 0114). One query however many ids.
+	async fn bound_references(
+		&mut self,
+		_config: &aidash_domain::registry::AgentConfig,
+	) -> Result<Vec<MountedFile>> {
+		Ok(Vec::new())
+	}
 	async fn unusable_references(&mut self, ids: &[Uuid]) -> Result<BTreeSet<Uuid>>;
+	/// Draw `page` of a Reference PDF on the Runner and keep the PNG by its
+	/// digest for the next inference (#1168 decision 8).
+	async fn render_page(
+		&mut self,
+		_file: &MountedFile,
+		_page: u32,
+	) -> Result<aidash_domain::capabilities::extraction::RenderedPage> {
+		Err(crate::Error::Conflict(
+			"RUNTIME_UNAVAILABLE: page images need the Runner".into(),
+		))
+	}
+	/// Draw `page` of the stored original of a Reference Document of the
+	/// Run's own Agent version (#1168 decisions 8, 15).
+	async fn render_reference_document_page(
+		&mut self,
+		_file: &MountedFile,
+		_page: u32,
+	) -> Result<(
+		aidash_domain::registry::DocumentOriginal,
+		aidash_domain::capabilities::extraction::RenderedPage,
+	)> {
+		Err(crate::Error::Conflict(
+			"RUNTIME_UNAVAILABLE: page images need the Runner".into(),
+		))
+	}
+	/// The Reference Documents of the Run's own Agent version, as files in
+	/// scope `reference_documents` (#624). Images are not listed.
+	async fn reference_documents(&mut self, _run: &RunMetadata) -> Result<Vec<MountedFile>> {
+		Ok(Vec::new())
+	}
+	/// Up to `limit` bytes of a Reference Document's text from `offset`,
+	/// without reading the rest of it.
+	async fn reference_document_range(
+		&mut self,
+		_file: &MountedFile,
+		_offset: u64,
+		_limit: u64,
+	) -> Result<Vec<u8>> {
+		Err(crate::Error::NotFound("file unavailable".into()))
+	}
 	async fn cached(&mut self, key: Uuid, digest: &str) -> Result<Option<Value>>;
 	async fn cache(&mut self, key: Uuid, digest: &str, result: &Value) -> Result<()>;
 	/// Replace a pending Scratch patch claim while holding the request lock.
@@ -141,35 +149,6 @@ pub trait FileScopePort: Send {
 	) -> Result<()> {
 		Err(crate::Error::External(
 			"Scratch patch settlement unavailable".into(),
-		))
-	}
-	async fn begin_pending(&mut self, area: Uuid, size: u64) -> Result<()>;
-	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>>;
-	async fn write_pending(&mut self, bytes: &[u8]) -> Result<()>;
-	async fn finish_pending(&mut self, expected: &str) -> Result<(Uuid, String)>;
-	async fn message(&mut self, thread: Uuid, id: Uuid) -> Result<Value>;
-	async fn documents(&mut self, entry: &Entry) -> Result<Value>;
-	async fn text_file(
-		&mut self,
-		area: Uuid,
-		path: String,
-		text: &str,
-		scope: FileScope,
-		provenance: Value,
-	) -> Result<MountedFile>;
-	async fn previous_manifest(&mut self, area: &Area) -> Result<Value>;
-	async fn previous_generation(&mut self, area: &Area) -> Result<i64>;
-	async fn supersede(&mut self, area: &Area, file: Uuid) -> Result<()>;
-	async fn persist_manifest(&mut self, area: &Area) -> Result<()>;
-	async fn event(&mut self, thread: Uuid, kind: &str, data: Value) -> Result<()>;
-	/// Persist ordered image changes in the same transaction as File publication.
-	async fn image_publication(
-		&mut self,
-		_area: &Area,
-		_changes: &[aidash_domain::semantic::indexing::ImageChange],
-	) -> Result<()> {
-		Err(crate::Error::External(
-			"image publication is unavailable".into(),
 		))
 	}
 }

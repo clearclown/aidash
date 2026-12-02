@@ -14,7 +14,11 @@ import { useRef, useState } from "react";
 import { Field, useI18n } from "../ui";
 import { apiFetch } from "../transport";
 import { post, saveFile } from "./client";
-import { pagesWithoutTextNotice } from "./reference-folder-model";
+import { uploadFile } from "../uploads";
+import {
+  pagesWithoutTextNotice,
+  skippedPagesNotice,
+} from "./reference-folder-model";
 export type ReferenceBinding = {
   reference_id: string;
   digest: string;
@@ -25,12 +29,6 @@ export const emptyCore: CoreConfiguration = {
   bindings: [],
   remove_default: [],
 };
-async function hash(bytes: ArrayBuffer) {
-  return Array.from(
-    new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
-    (n) => n.toString(16).padStart(2, "0"),
-  ).join("");
-}
 export function CapabilityConfiguration({
   value,
   change,
@@ -69,8 +67,11 @@ type Reference = Omit<ReferenceBinding, "path"> & {
   name: string;
   state: string;
   revision: number;
+  uploaded_bytes: number;
   extraction_state?: string;
   pages_without_text?: number[];
+  skipped_pages?: number[];
+  extraction_reason?: string | null;
   page_count?: number | null;
 };
 export function OriginalReferences({
@@ -96,13 +97,10 @@ export function OriginalReferences({
     refetchInterval: 2000,
     retry: false,
   });
-  const references = query.data?.pages.flatMap((p) => p.items) ?? [];
+  const references = query.data?.pages.flatMap((p) => p.items ?? []) ?? [];
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const generation = useRef(0);
-  const uploadKey = useRef<{ identity: string; key: string } | undefined>(
-    undefined,
-  );
   const refresh = async () => {
     await query.refetch();
   };
@@ -111,15 +109,11 @@ export function OriginalReferences({
       <h2>{ja ? "参照資料の原本" : "Original references"}</h2>
       <p>
         {ja
-          ? "原本は非公開で保存されます。テキストはそのまま Agent が読み、PDF と Excel は文字を抽出します。抽出に失敗した資料もダウンロードできます。コピーを編集しても原本は変わりません。"
-          : "Originals are private and remain downloadable when extraction fails. Editing a working copy preserves the original."}
+          ? "原本は非公開で保存されます。テキストはそのまま Agent が読み、PDF と Excel は文字を抽出します。抽出に失敗した資料もダウンロードできます。"
+          : "Originals are private and remain downloadable when extraction fails."}
       </p>
       <Field
-        label={
-          ja
-            ? "PDF・Excel・テキストを追加（10 MiB まで）"
-            : "Add PDF, Excel or text (up to 10 MiB)"
-        }
+        label={ja ? "PDF・Excel・テキストを追加" : "Add PDF, Excel or text"}
       >
         <Input
           type="file"
@@ -133,55 +127,17 @@ export function OriginalReferences({
             setBusy(true);
             setError("");
             try {
-              if (file.size === 0 || file.size > 10 * 1024 * 1024)
+              if (file.size === 0)
                 throw new Error(
                   ja
-                    ? "ファイルは 1 byte～10 MiB にしてください。"
-                    : "Files must contain 1 byte to 10 MiB.",
+                    ? "空のファイルは追加できません。"
+                    : "An empty file cannot be added.",
                 );
-              const bytes = await file.arrayBuffer();
-              const digest = await hash(bytes);
-              const media_type = file.name.endsWith(".pdf")
-                ? "application/pdf"
-                : file.name.endsWith(".xlsx")
-                  ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                  : "text/plain";
-              const identity = JSON.stringify([file.name, file.size, digest]);
-              if (uploadKey.current?.identity !== identity)
-                uploadKey.current = { identity, key: crypto.randomUUID() };
-              const reference = await post<Reference>("/references/uploads", {
-                idempotency_key: uploadKey.current.key,
-                name: file.name,
-                media_type,
-                size: file.size,
-                digest,
-              });
-              if (reference.state === "uploading") {
-                for (
-                  let offset =
-                    (reference as Reference & { uploaded_bytes: number })
-                      .uploaded_bytes ?? 0;
-                  offset < bytes.byteLength;
-                  offset += 4194304
-                ) {
-                  let text = "";
-                  for (const byte of new Uint8Array(
-                    bytes.slice(offset, offset + 4194304),
-                  ))
-                    text += String.fromCharCode(byte);
-                  await post(`/references/${reference.reference_id}/chunks`, {
-                    offset,
-                    data: btoa(text),
-                  });
-                }
-                await post<Reference>(
-                  `/references/${reference.reference_id}/commit`,
-                );
-              }
-              if (current === generation.current) {
-                uploadKey.current = undefined;
-                await query.refetch();
-              }
+              // Any size goes in resumable parts (tus 1.0); the server checks
+              // its SHA-256 and makes the finished upload a Reference file.
+              const upload_id = await uploadFile(file);
+              await post("/references", { upload_id });
+              if (current === generation.current) await query.refetch();
             } catch (e) {
               setError(String(e));
             } finally {
@@ -218,6 +174,12 @@ export function OriginalReferences({
               {pagesWithoutTextNotice(r.pages_without_text, r.page_count, ja)}
             </Hint>
           )}
+          {r.extraction_reason && (
+            <Hint role="status">{r.extraction_reason}</Hint>
+          )}
+          {skippedPagesNotice(r.skipped_pages, ja) && (
+            <Hint role="status">{skippedPagesNotice(r.skipped_pages, ja)}</Hint>
+          )}
           <Facts
             items={[
               ["ID", r.reference_id, true],
@@ -238,7 +200,7 @@ export function OriginalReferences({
                 <Button
                   variant="outline"
                   type="button"
-                  disabled={r.state !== "ready" || attached.length >= 256}
+                  disabled={r.state !== "ready"}
                   onClick={() =>
                     onAttach({
                       reference_id: r.reference_id,

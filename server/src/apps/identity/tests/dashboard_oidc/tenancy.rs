@@ -291,7 +291,20 @@ async fn deployment_administrators_create_tenants_under_assigned_names(
 		true
 	);
 	assert_eq!(policy["bundle"]["groups"]["members"]["assignable"], true);
-	assert!(policy["bundle"]["subjects"].as_object().unwrap().is_empty());
+	// A new Tenant holds only its Tenant Configurator, an administrator (#1155).
+	let subjects = policy["bundle"]["subjects"].as_object().unwrap();
+	assert_eq!(subjects.len(), 1, "{subjects:?}");
+	let (id, subject) = subjects.iter().next().unwrap();
+	assert!(
+		id.ends_with(&format!(
+			"/agents/{}@{}",
+			aidash_application::registry::system::configurator::ID,
+			aidash_application::registry::system::configurator::VERSION
+		)),
+		"{id}"
+	);
+	assert_eq!(subject["kind"], "agent");
+	assert_eq!(subject["groups"], json!(["administrators"]));
 	// The revision history is Tenant content: refused over HTTP to an Administrator.
 	let (status, refused) = d
 		.as_deployment_administrator(

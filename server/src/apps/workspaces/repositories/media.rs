@@ -73,8 +73,8 @@ impl MediaAttachments for ScopedMedia<'_> {
 				.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)));
 			let pending = self.pending.as_ref().filter(|(id, _, _)| *id == message);
 			if let Some((_, ids, principal)) = pending {
+				// No count cap (#1168 decision 12): only empty or repeated ids are invalid.
 				if ids.is_empty()
-					|| ids.len() > 8
 					|| ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len()
 				{
 					return Err(crate::Error::Invalid("invalid attachment ids".into()));
@@ -185,7 +185,6 @@ impl MediaAttachments for ScopedMedia<'_> {
 			if let (Some(id), Some(digest), Some(size)) =
 				(row.wav_object_id, row.wav_sha256, row.wav_size_bytes)
 			{
-				check_wav_size(size)?;
 				return read_attachment_object(self.store, self.access, id, &digest, size).await;
 			}
 			// Decode before taking the attachment row lock. Concurrent requests can
@@ -235,7 +234,6 @@ impl MediaAttachments for ScopedMedia<'_> {
 				if let (Some(id), Some(digest), Some(size)) =
 					(row.wav_object_id, row.wav_sha256, row.wav_size_bytes)
 				{
-					check_wav_size(size)?;
 					return read_attachment_object(
 						self.store,
 						&mut cache_access,
@@ -282,14 +280,6 @@ impl AuthorizedMediaScope for ScopedMedia<'_> {
 			.map_err(Into::into)
 	}
 }
-fn check_wav_size(size: i64) -> NativeResult<()> {
-	if size > 8 * 1024 * 1024 {
-		return Err(crate::Error::Invalid(
-			"audio is too long to convert to WAV within the inference byte limit".into(),
-		));
-	}
-	Ok(())
-}
 
 pub(crate) async fn read_attachment_object(
 	store: &Store,
@@ -317,6 +307,65 @@ pub(crate) async fn read_attachment_object(
 	}
 }
 
+/// One range of an attachment's bytes, so a large attachment is sent in parts
+/// without holding it whole (#1168 decision 13). The caller checks the whole
+/// attachment's digest once every part has arrived.
+pub(crate) async fn attachment_range(
+	store: &Store,
+	access: &mut Access,
+	attachment: &aidash_domain::threads::channels::AttachmentState,
+	range: std::ops::Range<u64>,
+) -> NativeResult<Vec<u8>> {
+	use tokio::io::AsyncReadExt as _;
+	let size = u64::try_from(attachment.size_bytes)
+		.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
+	if range.start > range.end || range.end > size {
+		return Err(crate::Error::Invalid("INVALID_READ_RANGE".into()));
+	}
+	let Some(id) = attachment.object_id else {
+		// A legacy attachment keeps its bytes in its row.
+		let content = attachment
+			.content
+			.as_deref()
+			.ok_or_else(|| crate::Error::NotFound("attachment unavailable".into()))?;
+		return content
+			.get(range.start as usize..range.end as usize)
+			.map(<[u8]>::to_vec)
+			.ok_or_else(|| crate::Error::Conflict("OBJECT_INTEGRITY".into()));
+	};
+	if range.is_empty() {
+		return Ok(Vec::new());
+	}
+	let entry = crate::apps::execution::capabilities::contracts::FileEntry {
+		file_id: id,
+		path: String::new(),
+		digest: attachment.sha256.clone(),
+		size,
+		media_type: String::new(),
+		scope: crate::apps::execution::capabilities::contracts::FileScope::Working,
+		provenance: serde_json::Value::Null,
+	};
+	store.capabilities.validate_object(access, &entry).await?;
+	let digest = attachment
+		.sha256
+		.parse()
+		.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
+	let length = range.end - range.start;
+	let reader = store
+		.capabilities
+		.blob_store()
+		.await?
+		.get(&access.identity.tenant, digest, Some(range))
+		.await?
+		.ok_or_else(|| crate::Error::NotFound("attachment unavailable".into()))?;
+	let mut bytes = Vec::new();
+	reader.take(length + 1).read_to_end(&mut bytes).await?;
+	if bytes.len() as u64 != length {
+		return Err(crate::Error::Conflict("OBJECT_INTEGRITY".into()));
+	}
+	Ok(bytes)
+}
+
 fn attachment_unavailable(error: &crate::Error) -> bool {
 	matches!(
 		error,
@@ -338,7 +387,7 @@ fn remote_media_bytes(media_type: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
 	}
 }
 
-use crate::apps::execution::capabilities::{contracts::FileEntry, service, sessions};
+use crate::apps::execution::capabilities::contracts::FileEntry;
 use aidash_domain::{Run, media::SelectedFile};
 use std::sync::Arc;
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
@@ -370,6 +419,24 @@ impl<'a> SelectedMedia<'a> {
 }
 #[async_trait]
 impl aidash_application::ports::execution::media::SelectedMediaScope for SelectedMedia<'_> {
+	async fn drive_file(
+		&mut self,
+		selection: &aidash_domain::media::DriveFileSelection,
+	) -> Result<(String, aidash_domain::provider::ContentPart)> {
+		if !self.run.is_local(self.store.deployment.as_str()) {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		if self.lease.is_none() {
+			self.lease = Some(self.access.clone().write_owned().await);
+		}
+		let access = self
+			.lease
+			.as_mut()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		crate::apps::drives::tools::model_file(self.store, access, selection)
+			.await
+			.map_err(Into::into)
+	}
 	async fn current_files(&mut self) -> Result<Vec<SelectedFile>> {
 		if self.lease.is_none() {
 			self.lease = Some(self.access.clone().write_owned().await);
@@ -378,14 +445,17 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 			.lease
 			.as_mut()
 			.ok_or(aidash_application::Error::Forbidden)?;
-		// A Run without its own Working Area can still open authorized
-		// Thread image matches; it simply has no own Files to select.
-		let Some(area) = sessions::current_own_area(access, self.run).await? else {
-			self.files = Vec::new();
-			return Ok(Vec::new());
+		use aidash_application::{
+			capabilities::files, ports::capabilities::files::FileScopePort as _,
 		};
-		sessions::authorize(access, &area, "file.read").await?;
-		let files = service::files(&area)?;
+		let mut scope = crate::bootstrap::file_scope(Some(self.store), access, Some(self.run));
+		let config = files::settings(&mut scope, &self.run.metadata()).await?;
+		let files: Vec<FileEntry> = scope
+			.bound_references(&config)
+			.await?
+			.into_iter()
+			.map(Into::into)
+			.collect();
 		let selected = files
 			.iter()
 			.map(|file| SelectedFile {
@@ -399,85 +469,98 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		self.files = files;
 		Ok(selected)
 	}
-	async fn subnode_file(&mut self, thread: Uuid, area: Uuid, id: Uuid) -> Result<SelectedFile> {
-		use aidash_application::ports::capabilities::files::FileScopePort;
-		let access = self
-			.lease
-			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
-		let area = crate::bootstrap::file_scope(Some(self.store), access, Some(self.run))
-			.subnode_area(&self.run.metadata(), thread, area)
-			.await?;
-		// A member's Reference set stays inside the member's own Run (ADR 0114).
-		let file = serde_json::from_value::<Vec<FileEntry>>(area.manifest)?
-			.into_iter()
-			.find(|file| {
-				file.file_id == id
-					&& !(matches!(
-						file.scope,
-						crate::apps::execution::capabilities::contracts::FileScope::References
-					) && file.provenance["kind"] == "reference")
-			})
-			.ok_or_else(|| aidash_application::Error::NotFound("file unavailable".into()))?;
-		let selected = SelectedFile {
-			file_id: file.file_id,
-			path: file.path.clone(),
-			digest: file.digest.clone(),
-			size: file.size,
-			media_type: file.media_type.clone(),
-		};
-		self.files.push(file);
-		Ok(selected)
-	}
-	async fn thread_image(
+	async fn scratch_image(
 		&mut self,
-		area_id: Uuid,
-		generation: i64,
-		file_id: Uuid,
-		path: &str,
-	) -> Result<Option<SelectedFile>> {
+		selection: &aidash_domain::media::ScratchImageSelection,
+		max_bytes: u64,
+	) -> Result<(String, Vec<u8>)> {
+		if self.lease.is_none() {
+			self.lease = Some(self.access.clone().write_owned().await);
+		}
 		let access = self
 			.lease
 			.as_mut()
 			.ok_or(aidash_application::Error::Forbidden)?;
-		let area = match sessions::load(access, area_id).await {
-			Ok(area) => area,
-			Err(crate::Error::Forbidden | crate::Error::NotFound(_)) => return Ok(None),
-			Err(error) => return Err(error.into()),
-		};
-		if area.thread_id != self.run.thread_id || area.generation != generation {
-			return Ok(None);
-		}
-		let files = service::files(&area)?;
-		let Some(file) = files.into_iter().find(|file| {
-			file.file_id == file_id
-				&& file.path == path
-				&& matches!(
-					file.scope,
-					crate::apps::execution::capabilities::contracts::FileScope::Working
-						| crate::apps::execution::capabilities::contracts::FileScope::Received
-				)
-		}) else {
-			return Ok(None);
-		};
-		// `read` resolves by File ID, so never let another Area shadow a
-		// different version already in this batch.
-		if self
-			.files
-			.iter()
-			.any(|known| known.file_id == file.file_id && known.digest != file.digest)
-		{
+		let pod = crate::apps::execution::repositories::operations::pods::tool_context(
+			self.store,
+			access,
+			&self.run.metadata(),
+		)
+		.await?
+		.ok_or_else(|| aidash_application::Error::NotFound("Execution Pod".into()))?;
+		let (digest, bytes) = aidash_application::capabilities::pod::files::read_snapshot(
+			&pod,
+			&selection.scratch_path,
+			max_bytes,
+		)
+		.await?;
+		if digest != selection.expected_digest {
 			return Err(aidash_application::Error::Conflict("FILE_CHANGED".into()));
 		}
-		let selected = SelectedFile {
-			file_id: file.file_id,
-			path: file.path.clone(),
-			digest: file.digest.clone(),
-			size: file.size,
-			media_type: file.media_type.clone(),
+		let media_type = aidash_domain::provider::detect_image(&bytes).ok_or_else(|| {
+			aidash_application::Error::Invalid(
+				"Scratch Space file must be a supported image".into(),
+			)
+		})?;
+		Ok((media_type.to_owned(), bytes))
+	}
+	async fn reference_document_readable(
+		&mut self,
+		source: &aidash_domain::media::ReferenceDocumentSource,
+		digest: &str,
+	) -> Result<bool> {
+		// Reference Documents are read only in Runs of their Agent version,
+		// and the page must come from one of that version's originals.
+		let run = self.run.metadata();
+		if run.agent_id != source.agent_id || run.agent_version != source.agent_version {
+			return Ok(false);
+		}
+		let Some(snapshot) = self.run.context.binding_snapshot.as_deref() else {
+			return Ok(false);
 		};
-		self.files.push(file);
-		Ok(Some(selected))
+		if self.lease.is_none() {
+			self.lease = Some(self.access.clone().write_owned().await);
+		}
+		let access = self
+			.lease
+			.as_mut()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		crate::apps::execution::repositories::files::reference_documents::holds_original(
+			access, snapshot, digest,
+		)
+		.await
+		.map_err(Into::into)
+	}
+	async fn page_image(
+		&mut self,
+		selection: &aidash_domain::media::PageImageSelection,
+	) -> Result<Vec<u8>> {
+		// This Run drew the page under its own file authority; the image is
+		// kept by digest in its Tenant's store (#1168 decision 8).
+		if !self.run.is_local(self.store.deployment.as_str()) {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		if self.lease.is_none() {
+			self.lease = Some(self.access.clone().write_owned().await);
+		}
+		let access = self
+			.lease
+			.as_mut()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		// A Drive page is shown only while its source stays visible to the Run.
+		if let Some(entry) = selection.drive_entry
+			&& !crate::apps::drives::repository::source_visible(access, entry).await?
+		{
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let tenant = access.identity.tenant.clone();
+		crate::apps::execution::capabilities::services::extraction::page_image(
+			self.store,
+			&tenant,
+			&selection.page_image,
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn read(&mut self, file: Uuid) -> Result<Vec<u8>> {
 		let access = self

@@ -53,6 +53,41 @@ export function issueSubjectCredential(
   return JSON.parse(output.trim().split("\n").pop()!);
 }
 
+/** Chooses `tenant`'s embedding from the host with `manage
+ *  set-tenant-embedding`. The HTTP route needs a Tenant Administrator browser
+ *  session, which bearer-token specs do not have. A Tenant without Thread
+ *  indexes or indexed Drive files switches at once; otherwise the choice stays
+ *  pending until re-embedding finishes. */
+export function setTenantEmbedding(
+  tenant: string,
+  embedding: { id: string; version: string },
+): {
+  active: { id: string; version: string };
+  pending: { id: string; version: string } | null;
+  revision: number;
+} {
+  const manage = process.env.AIDASH_E2E_MANAGE;
+  const hostEnvironment = process.env.AIDASH_E2E_HOST_ENV;
+  if (!manage || !hostEnvironment)
+    throw new Error("AIDASH_E2E_MANAGE and AIDASH_E2E_HOST_ENV are required");
+  const output = execFileSync(
+    manage,
+    [
+      "set-tenant-embedding",
+      "--tenant",
+      tenant,
+      "--embedding",
+      `${embedding.id}@${embedding.version}`,
+    ],
+    {
+      env: { ...process.env, ...JSON.parse(hostEnvironment) },
+      encoding: "utf8",
+      timeout: 120_000,
+    },
+  );
+  return JSON.parse(output.trim().split("\n").pop()!);
+}
+
 /** The Node a new Tenant starts with. A Catalog Approval names the Node it
  *  applies to, and an approved agent's subject is keyed by the Node's address,
  *  `<address>/agents/<id>@<version>`. */

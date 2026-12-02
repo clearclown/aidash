@@ -137,6 +137,22 @@ pub async fn reclaim(repository: &dyn ReclamationRepository, id: Uuid) -> Result
 					record.data["objects_released"] = json!(!pending);
 				}
 			}
+			"page_images" => {
+				// A page image cache gone unused past its expiry releases its
+				// objects; drawing a page again starts it anew (#1168).
+				if !expired || record.state != "ready" {
+					return Ok(false);
+				}
+				if let Some(images) = record.data["images"].as_object() {
+					for image in images.values() {
+						files.push(serde_json::from_value::<FileEntry>(image.clone())?);
+					}
+				}
+				record.data["images"] = json!({});
+				record.data["objects_released"] = json!(true);
+				record.state = "expired".into();
+				record.expires_at = None;
+			}
 			_ => return Err(Error::Forbidden),
 		}
 		for file in files {
@@ -190,11 +206,6 @@ pub async fn sweep(repository: &dyn ReclamationRepository, cursor: &mut Cursor) 
 	}
 	if let Err(error) = repository.orphans().await {
 		tracing::warn!(%error,"object ownership reconciliation pending");
-	}
-	// An expired Federation hold stops keeping its File versions; the objects
-	// become ordinary superseded versions for the next `working_objects` pass.
-	if let Err(error) = repository.expire_holds().await {
-		tracing::warn!(%error,"retention hold expiry pending");
 	}
 	if let Err(error) = repository.expire_previews().await {
 		tracing::warn!(%error,"preview ticket and session expiry pending");

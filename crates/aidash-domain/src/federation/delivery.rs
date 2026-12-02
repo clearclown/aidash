@@ -1,11 +1,5 @@
 //! Admission-bound delivery of files from a Run executing for another Home back to that Home
-//! (ADR 0139, decision 20).
-//!
-//! `file-transfer/1` identifies its sender by a Peer Mapping and reads its snapshot from a
-//! Thread the sender holds, so it cannot serve a Run whose Thread lives at the Home. A
-//! delivery is named by the Remote Grant, the admission and the Run's own call key instead. The
-//! Home derives everything else (the delegating Run's Working Area, the Thread, the sender)
-//! from the live grant and never from the request.
+//! (ADR 0139, decision 20). The Home resolves the Thread and sender from the live grant.
 use crate::capabilities::operations::{FileScope, MountedFile};
 use crate::capabilities::sharing::Recipient;
 use crate::capabilities::transfer::Description;
@@ -22,18 +16,11 @@ use uuid::Uuid;
 /// The largest chunk a delivery accepts: the chunk size of `/scoped/files/chunk`, which fits the
 /// 6 MiB request body of the chunk routes once base64 encoded.
 pub const CHUNK_BYTES: u64 = 4 * 1024 * 1024;
-/// A message may carry at most this many files, the same as a local `thread_message`.
-pub const MESSAGE_FILES: usize = 8;
-/// A message's files may total at most this many bytes, the same as a local `thread_message`.
-pub const MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
 /// What a delivery arrives for. Which tool the Run called decides what the Home checks in its
 /// Binding and what the Home does with the bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Purpose {
-	/// `file_share` to the Home: the files become a delivered share in the Working Area of the
-	/// Run that delegated.
-	FileShare,
 	/// `thread_message` with files: the files become Thread Attachments of the message the
 	/// Home posts for the Agent. `descriptions` is keyed by path, as in the local tool.
 	Message {
@@ -41,13 +28,16 @@ pub enum Purpose {
 		#[serde(default)]
 		descriptions: BTreeMap<String, String>,
 	},
+	CompletionAttachments {
+		message_id: Uuid,
+	},
 }
 impl Purpose {
 	/// The tool of the Run's Binding the Home checks.
 	pub fn tool(&self) -> &'static str {
 		match self {
-			Self::FileShare => "file_share",
 			Self::Message { .. } => "thread_message",
+			Self::CompletionAttachments { .. } => "completion_attachments",
 		}
 	}
 }
@@ -68,22 +58,30 @@ pub struct Limits {
 	pub bytes: u64,
 }
 impl Limits {
-	/// The Deployment's share limits for a file share, the local message limits for a message.
-	pub fn of(purpose: &Purpose, share: Limits) -> Self {
+	/// No count or size of its own: the receiver's Tenant storage bounds the files when it
+	/// stages them, and refuses with `STORAGE_QUOTA` (#1168 decision 11).
+	pub const STORAGE_BOUND: Self = Self {
+		files: usize::MAX,
+		file_bytes: u64::MAX,
+		bytes: u64::MAX,
+	};
+	/// The receipt budget for the kind of message being delivered. Completion attachments keep
+	/// #1176's own limits; message files are bounded by the receiver's storage.
+	pub fn of(purpose: &Purpose) -> Self {
 		match purpose {
-			Purpose::FileShare => share,
-			Purpose::Message { .. } => Self {
-				files: MESSAGE_FILES.min(share.files),
-				file_bytes: MESSAGE_BYTES.min(share.file_bytes),
-				bytes: MESSAGE_BYTES.min(share.bytes),
+			Purpose::CompletionAttachments { .. } => Self {
+				files: crate::deliverable::MAX_COMPLETION_ATTACHMENTS,
+				file_bytes: crate::deliverable::MAX_COMPLETION_ATTACHMENT_BYTES,
+				bytes: crate::deliverable::MAX_COMPLETION_ATTACHMENT_BYTES,
 			},
+			Purpose::Message { .. } => Self::STORAGE_BOUND,
 		}
 	}
 }
 /// Check a delivery's manifest against its budgets and return the total size. The same checks
 /// run at the receiving Node before anything is sent and at the Home before anything is staged.
-pub fn validate(purpose: &Purpose, files: &[File], share: Limits) -> Result<u64> {
-	let limits = Limits::of(purpose, share);
+pub fn validate(purpose: &Purpose, files: &[File]) -> Result<u64> {
+	let limits = Limits::of(purpose);
 	if files.is_empty() || files.len() > limits.files {
 		return Err(Error::Invalid("SHARE_FILE_LIMIT".into()));
 	}
@@ -106,35 +104,36 @@ pub fn validate(purpose: &Purpose, files: &[File], share: Limits) -> Result<u64>
 	if total > limits.bytes {
 		return Err(Error::Invalid("SHARE_BYTE_LIMIT".into()));
 	}
-	if let Purpose::Message {
+	let Purpose::Message {
 		content,
 		descriptions,
 	} = purpose
+	else {
+		return Ok(total);
+	};
+	// A message that carries files may have no text, as a local one may; its length is
+	// bounded as a message's is.
+	if content.len() > 64_000 {
+		return Err(Error::Invalid(
+			"message must contain 1 to 64000 bytes".into(),
+		));
+	}
+	if descriptions
+		.keys()
+		.any(|path| !paths.contains(path.as_str()))
 	{
-		// A message that carries files may have no text, as a local one may; its length is
-		// bounded as a message's is.
-		if content.len() > 64_000 {
-			return Err(Error::Invalid(
-				"message must contain 1 to 64000 bytes".into(),
-			));
-		}
-		if descriptions
-			.keys()
-			.any(|path| !paths.contains(path.as_str()))
-		{
-			return Err(Error::Invalid(
-				"an image description names a file that is not attached".into(),
-			));
-		}
-		// As the local tool: an Agent describes every image it posts.
-		if let Some(file) = files.iter().find(|file| {
-			file.media_type.starts_with("image/") && !descriptions.contains_key(&file.path)
-		}) {
-			return Err(Error::Invalid(format!(
-				"{} is an image: give it an Image Description in image_descriptions",
-				file.path
-			)));
-		}
+		return Err(Error::Invalid(
+			"an image description names a file that is not attached".into(),
+		));
+	}
+	// As the local tool: an Agent describes every image it posts.
+	if let Some(file) = files.iter().find(|file| {
+		file.media_type.starts_with("image/") && !descriptions.contains_key(&file.path)
+	}) {
+		return Err(Error::Invalid(format!(
+			"{} is an image: give it an Image Description in image_descriptions",
+			file.path
+		)));
 	}
 	Ok(total)
 }

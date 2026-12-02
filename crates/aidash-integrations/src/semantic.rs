@@ -208,7 +208,12 @@ pub async fn embed_input(
 	let tokens = prompt.filter(|count| *count > 0 && Some(*count) == total);
 	let output: Embeddings = serde_json::from_value(value)
 		.map_err(|_| Error::RemoteSemantic(aidash_domain::semantic::Failure::ProviderContract))?;
-	if output.model != config.model || output.data.len() != 1 || output.data[0].index != 0 {
+	// OpenRouter can return Google's native name for this requested model.
+	let model_matches = output.model == config.model
+		|| (config.provider == "openrouter"
+			&& config.model == "google/gemini-embedding-2"
+			&& output.model == "gemini-embedding-2");
+	if !model_matches || output.data.len() != 1 || output.data[0].index != 0 {
 		return Err(Error::RemoteSemantic(
 			aidash_domain::semantic::Failure::ProviderContract,
 		));
