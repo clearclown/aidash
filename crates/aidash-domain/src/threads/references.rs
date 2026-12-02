@@ -50,3 +50,19 @@ impl Reference {
 		}
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn references_preserve_first_mentions_and_limit_each_excerpt_by_character() {
+		assert_eq!(numbers("See @T-9, @T-11 and @T-9.").unwrap(), vec![9, 11]);
+		assert!(numbers("See @T-999999999999999999999999").is_err());
+		let text = "港".repeat(2001);
+		let snapshot = Reference::snapshot(Uuid::nil(), 9, &text, Some(&text), None);
+		assert_eq!(snapshot.title, "港".repeat(2000));
+		assert_eq!(snapshot.request.as_deref(), Some(snapshot.title.as_str()));
+		assert!(snapshot.final_answer.is_none());
+	}
+}
