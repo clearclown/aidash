@@ -377,8 +377,12 @@ pub fn legacy_task_model_entries(
 	Ok(legacy)
 }
 
-/// Keep the original fixed-length Goal tool schemas available to pinned Bindings.
-fn legacy_fixed_goal_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
+/// Keep the original fixed-length Goal tool schemas available to pinned
+/// Bindings: historical Task tools whose Goal field had a 4,000-character limit.
+pub fn legacy_fixed_goal_entries(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<Vec<Entry>> {
 	let mut old = Vec::new();
 	for mut entry in entries(validation, node)? {
 		entry.version = match entry.id.as_str() {
