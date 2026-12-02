@@ -76,6 +76,8 @@ pub enum ExecutionPodErrorCode {
 	SessionInterrupted,
 	/// A completed Python cell published a result the helper could not decode.
 	PythonResultInvalid,
+	/// A file helper hit an unexpected error that is not the caller's to fix.
+	RunnerInternalError,
 	Unknown(String),
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -176,6 +178,7 @@ impl ExecutionPodErrorCode {
 			| McpUnavailable
 			| PurgeInProgress
 			| SessionInterrupted
+			| RunnerInternalError
 			| Unknown(_) => RecoveryOwner::Environment,
 		}
 	}
@@ -262,6 +265,7 @@ impl From<&str> for ExecutionPodErrorCode {
 			"purge_in_progress" => Self::PurgeInProgress,
 			"session_interrupted" => Self::SessionInterrupted,
 			"python_result_invalid" => Self::PythonResultInvalid,
+			"runner_internal_error" => Self::RunnerInternalError,
 			other => Self::Unknown(other.into()),
 		}
 	}
@@ -336,6 +340,7 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 			Self::PurgeInProgress => "purge_in_progress",
 			Self::SessionInterrupted => "session_interrupted",
 			Self::PythonResultInvalid => "python_result_invalid",
+			Self::RunnerInternalError => "runner_internal_error",
 			Self::PodUpdating => "pod_updating",
 			Self::Unknown(value) => value,
 		};

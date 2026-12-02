@@ -418,3 +418,15 @@ def test_manifest_stops_within_the_runner_response_bound(tmp_path, monkeypatch):
 def test_file_error_preserves_the_cause(error, code):
     from files_v2 import file_error
     assert file_error(error)['code'] == code
+
+
+def test_file_errors_split_caller_mistakes_from_real_io_and_runner_bugs():
+    import errno
+    from files_v2 import file_error, parts
+    assert file_error(OSError(errno.EACCES, 'denied'))['code'] == 'invalid_path'
+    assert file_error(OSError(errno.EISDIR, 'a directory'))['code'] == 'invalid_path'
+    assert file_error(OSError(errno.ELOOP, 'a symlink'))['code'] == 'invalid_path'
+    assert file_error(OSError(errno.EIO, 'io'))['code'] == 'file_io_unavailable'
+    assert file_error(RuntimeError('bug'))['code'] == 'runner_internal_error'
+    with pytest.raises(InvalidPath):
+        parts('a' * 256)

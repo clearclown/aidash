@@ -52,6 +52,8 @@ def parts(path, allow_root=False):
         return []
     if not path or any(component in ('', '.', '..') for component in components):
         raise InvalidPath('invalid path component')
+    if any(len(component.encode('utf-8', 'surrogatepass')) > 255 for component in components):
+        raise InvalidPath('path component exceeds 255 bytes; use a shorter file or directory name')
     return components
 
 
@@ -807,10 +809,25 @@ def file_error(error):
     elif isinstance(error, OSError) and error.errno in (errno.ENOSPC, errno.EDQUOT):
         return {'code': 'scratch_disk_full',
                 'message': 'The Scratch Space is full. Remove unneeded files or ask its manager to increase its capacity before retrying.'}
-    elif isinstance(error, OSError):
+    elif isinstance(error, OSError) and error.errno == errno.EACCES:
+        return {'code': 'invalid_path',
+                'message': 'The path is not writable by this command. Choose a path inside the Scratch Space you can write, for example notes/report.txt.'}
+    elif isinstance(error, OSError) and error.errno == errno.EROFS:
+        return {'code': 'invalid_path',
+                'message': 'The path is on a read-only filesystem. Choose a path inside the writable Scratch Space, for example notes/report.txt.'}
+    elif isinstance(error, OSError) and error.errno == errno.ENAMETOOLONG:
+        return {'code': 'invalid_path',
+                'message': 'A path or name is too long. Use names of at most 255 bytes and a shorter total path.'}
+    elif isinstance(error, OSError) and error.errno in (errno.EISDIR, errno.ENOTDIR, errno.ELOOP):
+        return {'code': 'invalid_path',
+                'message': 'The path names a directory, a non-directory or a symlink where a plain file was expected. Choose an existing file, for example notes/report.txt.'}
+    elif isinstance(error, OSError) and error.errno in (errno.EIO, errno.ENOMEM, errno.ENFILE, errno.EMFILE):
         code = 'file_io_unavailable'
+    elif isinstance(error, OSError):
+        # An unexpected errno is a Runner problem, not a caller mistake.
+        code = 'runner_internal_error'
     elif isinstance(error, (TypeError, KeyError)):
         code = 'file_protocol_mismatch'
     else:
-        code = 'invalid_file_request'
+        code = 'runner_internal_error'
     return {'code': code, 'message': str(error)}
