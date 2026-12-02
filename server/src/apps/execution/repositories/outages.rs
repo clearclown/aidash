@@ -31,12 +31,68 @@ struct Open {
 	asked: Option<String>,
 }
 
+/// Members stay parked until their own successful response or a Run control decision.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+struct ProviderRelease {
+	since: Time,
+	members: BTreeSet<Uuid>,
+	// A fixed cohort. A lost worker lease allows only the same member to retry.
+	cohort: BTreeMap<Uuid, Option<(Uuid, Time)>>,
+}
+
+impl ProviderRelease {
+	fn new(since: Time, members: BTreeSet<Uuid>) -> Self {
+		let mut release = Self {
+			since,
+			members,
+			cohort: BTreeMap::new(),
+		};
+		release.select_cohort();
+		release
+	}
+
+	fn select_cohort(&mut self) {
+		if self.cohort.is_empty() {
+			self.cohort
+				.extend(self.members.iter().take(5).map(|id| (*id, None)));
+		}
+	}
+
+	fn remove(&mut self, run: Uuid) {
+		self.members.remove(&run);
+		self.cohort.remove(&run);
+		self.select_cohort();
+	}
+
+	fn holds(&self, run: Uuid, lease: Uuid) -> bool {
+		matches!(self.cohort.get(&run), Some(Some((id, _))) if *id == lease)
+	}
+}
+
+// Read release rows written by the earlier time-window implementation.
+fn read_release<'de, D: serde::Deserializer<'de>>(
+	d: D,
+) -> std::result::Result<Option<ProviderRelease>, D::Error> {
+	#[derive(Deserialize)]
+	#[serde(untagged)]
+	enum Stored {
+		Cohort(ProviderRelease),
+		Window((Time, u8, BTreeSet<Uuid>)),
+	}
+	Ok(
+		Option::<Stored>::deserialize(d)?.map(|stored| match stored {
+			Stored::Cohort(release) => release,
+			Stored::Window((since, _, members)) => ProviderRelease::new(since, members),
+		}),
+	)
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 struct State {
 	generation: u64,
 	open: Option<Open>,
-	// A successful provider probe releases up to five callers per second.
-	release: Option<(Time, u8, BTreeSet<Uuid>)>,
+	#[serde(default, deserialize_with = "read_release")]
+	release: Option<ProviderRelease>,
 }
 
 #[derive(Clone, Copy)]
@@ -179,24 +235,24 @@ impl Gate {
 						lease: Some(lease),
 					});
 				}
-				if let Some((window, count, members)) = &mut state.release {
-					if now >= *window + Duration::seconds(1) {
-						*window = now;
-						*count = 0;
+				if let Some(release) = &mut state.release {
+					release.members.insert(self.run);
+					if let Some(slot) = release.cohort.get_mut(&self.run)
+						&& slot.is_none_or(|(_, until)| until <= now)
+					{
+						let lease = Uuid::new_v4();
+						*slot = Some((lease, now + timeout + Duration::seconds(5)));
+						return Ok(Ticket {
+							generation: state.generation,
+							lease: Some(lease),
+						});
 					}
-					if *count >= 5 {
-						return Err(self.wait(
-							"resuming",
-							*window,
-							*window + Duration::seconds(1),
-							None,
-						));
-					}
-					*count += 1;
-					members.remove(&self.run);
-					if members.is_empty() {
-						state.release = None;
-					}
+					return Err(self.wait(
+						"resuming",
+						release.since,
+						now + Duration::seconds(2),
+						None,
+					));
 				}
 				Ok(Ticket {
 					generation: state.generation,
@@ -229,7 +285,19 @@ impl Gate {
 				if ticket.generation != state.generation {
 					return None;
 				}
-				state.release = None;
+				if let Some(lease) = ticket.lease
+					&& !state
+						.release
+						.as_ref()
+						.is_some_and(|release| release.holds(self.run, lease))
+				{
+					return None;
+				}
+				let members = state
+					.release
+					.take()
+					.map(|release| release.members)
+					.unwrap_or_default();
 				state.generation += 1;
 				state.open = Some(Open {
 					started: now,
@@ -238,7 +306,7 @@ impl Gate {
 					due: now,
 					representative: self.run,
 					lease: None,
-					members: BTreeSet::new(),
+					members,
 					joined: BTreeMap::new(),
 					asked: None,
 				});
@@ -249,9 +317,9 @@ impl Gate {
 				&& ticket.lease == open.lease.map(|(id, _)| id);
 			// An in-flight first attempt may supply a later Retry-After for the
 			// outage it witnessed. A fenced probe cannot change its successor.
-			if !elected
-				&& (ticket.lease.is_some()
-					|| ticket.generation.checked_add(1) != Some(state.generation))
+			if open.attempt > 0
+				&& !elected && (ticket.lease.is_some()
+				|| ticket.generation.checked_add(1) != Some(state.generation))
 			{
 				return None;
 			}
@@ -318,16 +386,26 @@ impl Gate {
 		let Some(lease) = ticket.lease else { return };
 		let result = self
 			.change(|state| {
-				if state.generation != ticket.generation
-					|| state.open.as_ref().and_then(|o| o.lease).map(|v| v.0) != Some(lease)
-				{
+				if state.generation != ticket.generation {
+					return;
+				}
+				if let Some(release) = &mut state.release {
+					if release.holds(self.run, lease) {
+						release.remove(self.run);
+						if release.members.is_empty() {
+							state.release = None;
+						}
+					}
+					return;
+				}
+				if state.open.as_ref().and_then(|o| o.lease).map(|v| v.0) != Some(lease) {
 					return;
 				}
 				let mut open = state.open.take().expect("lease matched");
 				state.generation += 1;
 				open.members.remove(&self.run);
 				if self.kind == "Provider" && !open.members.is_empty() {
-					state.release = Some((Utc::now(), 1, open.members));
+					state.release = Some(ProviderRelease::new(Utc::now(), open.members));
 				}
 			})
 			.await;
@@ -455,6 +533,13 @@ impl Gate {
 		if let Some(lease) = ticket.lease {
 			let result = self
 				.change(|state| {
+					if state.generation == ticket.generation
+						&& let Some(release) = &mut state.release
+						&& release.holds(self.run, lease)
+					{
+						release.cohort.insert(self.run, None);
+						return;
+					}
 					if let Some(open) = &mut state.open
 						&& state.generation == ticket.generation
 						&& open.lease.map(|(id, _)| id) == Some(lease)
@@ -681,7 +766,7 @@ pub(super) async fn detach(
 		.columns(["id", "state"].map(Alias::new))
 		.from(Alias::new(DependencyOutage::table_name()))
 		.and_where(SimpleExpr::CustomWithExpr(
-			"((state->'open'->'members') @> ?::jsonb OR (state->'release'->2) @> ?::jsonb)".into(),
+			"((state->'open'->'members') @> ?::jsonb OR COALESCE(state->'release'->'members', state->'release'->2) @> ?::jsonb)".into(),
 			vec![
 				Expr::value(member.clone()).into(),
 				Expr::value(member).into(),
@@ -709,9 +794,9 @@ pub(super) async fn detach(
 				state.generation += 1;
 			}
 		}
-		if let Some((_, _, members)) = &mut state.release {
-			members.remove(&run);
-			if members.is_empty() {
+		if let Some(release) = &mut state.release {
+			release.remove(run);
+			if release.members.is_empty() {
 				state.release = None;
 			}
 		}

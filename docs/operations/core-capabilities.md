@@ -836,8 +836,9 @@ setting with its manager. With the Prometheus Operator installed, enable
 Deployment Administrators can open **Deployment → Outages** to see the Tenant,
 dependency, number of waiting Runs, representative and next retry. A normal
 dependency call elects the representative. If it stops responding, its lease
-expires and another Run can take over. Provider recovery admits five callers
-per second while parked Runs return. Each resumed step rechecks its authority.
+expires and another Run can take over. A successful Provider retry releases up to five waiting Runs. The next group
+waits until every call in the current group succeeds or its Run leaves the wait.
+A renewed Provider outage parks the remaining Runs again. Each resumed step rechecks its authority.
 
 Use `aidash_outages_open{kind}`, `aidash_outage_runs_waiting{kind,reason}`
 and `aidash_outage_oldest_seconds{kind}` to monitor incidents. Check
