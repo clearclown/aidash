@@ -594,16 +594,31 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 	assert_eq!(repeated, staged);
 
 	use base64::{Engine as _, engine::general_purpose::STANDARD};
+	let chunk_path = "/federation/v0.1/scoped/execution/deliveries/chunks";
+	let chunk = json!({
+		"grant_id":p.grant, "admission_id":p.admission, "key":key,
+		"tool":"thread_message", "file":0, "offset":0, "data":STANDARD.encode(bytes)
+	});
+	for (field, value, error) in [
+		("file", json!(1), "TRANSFER_FILE_INDEX"),
+		("data", json!("%%%"), "INVALID_CHUNK"),
+		("offset", json!(1), "TRANSFER_CHUNK_RANGE"),
+	] {
+		let mut invalid = chunk.clone();
+		invalid[field] = value;
+		let (status, refused) =
+			common::peer_request(&p.aa, (&p.b, "acme"), &destination, "", chunk_path, invalid)
+				.await;
+		assert_eq!(status, 400, "{refused}");
+		assert_eq!(refused["error"], error);
+	}
 	let (status, chunked) = common::peer_request(
 		&p.aa,
 		(&p.b, "acme"),
 		&destination,
 		"",
-		"/federation/v0.1/scoped/execution/deliveries/chunks",
-		json!({
-			"grant_id":p.grant, "admission_id":p.admission, "key":key,
-			"tool":"thread_message", "file":0, "offset":0, "data":STANDARD.encode(bytes)
-		}),
+		chunk_path,
+		chunk.clone(),
 	)
 	.await;
 	assert_eq!(status, 200, "{chunked}");
@@ -621,16 +636,53 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 		common::peer_request(&p.aa, (&p.b, "acme"), &destination, "", path, open).await;
 	assert_eq!(status, 200, "{replayed}");
 	assert_eq!(replayed, committed);
+	let (status, late) =
+		common::peer_request(&p.aa, (&p.b, "acme"), &destination, "", chunk_path, chunk).await;
+	assert_eq!(status, 409, "{late}");
+	assert_eq!(late["error"], "TRANSFER_UNAVAILABLE");
 	let delivery = staged["transfer_id"].as_str().unwrap();
-	let reserved: i64 = sqlx::query_scalar(
-		"SELECT (data->>'reserved')::bigint FROM core_records
+	let record = async || -> Value {
+		sqlx::query_scalar(
+			"SELECT data FROM core_records
 		  WHERE kind='transfer_in' AND data->'description'->>'transfer_id'=$1",
-	)
-	.bind(delivery)
-	.fetch_one(p.a.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(reserved, 0);
+		)
+		.bind(delivery)
+		.fetch_one(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap()
+	};
+	let before = record().await;
+	assert_eq!(before["reserved"], 0);
+	let provisional: Uuid =
+		serde_json::from_value(before["chunks"]["0:0"]["file_id"].clone()).unwrap();
+	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let worker = tokio::spawn(aidash_server::capabilities::reclamation::run(
+		p.a.store.clone(),
+		stopping,
+	));
+	let reclaimed = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+		loop {
+			let data = record().await;
+			if data["objects_released"] == true {
+				break data;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+		}
+	})
+	.await;
+	stop.send(true).unwrap();
+	worker.await.unwrap().unwrap();
+	let after = reclaimed.expect("the receiver's provisional chunks should be reclaimed");
+	assert_eq!(after["chunks"], json!({}));
+	assert_eq!(after["reserved"], 0);
+	assert_eq!(after["receipt"], committed["receipt"]);
+	let exists: bool =
+		sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM core_objects WHERE id = $1)")
+			.bind(provisional)
+			.fetch_one(p.a.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert!(!exists, "reclamation must erase the provisional object");
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
 	let thread = task.thread_id;
 	let (status, history) = common::get(
