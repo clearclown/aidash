@@ -43,12 +43,28 @@ pub fn home_request_timeout(path: &str) -> Option<Duration> {
 	}
 }
 
+/// A peer's discovery read lists the receiver's catalog and decides every
+/// entry, so it is a composite read rather than one leaf call, and gets the
+/// composite budget. The receiver answers within its general HTTP deadline
+/// (30 seconds by default); at the 10-second leaf deadline a loaded receiver
+/// looked unreachable, and discovery silently dropped every Agent it served.
+/// Staying under the outer deadline keeps the caller's own response in time,
+/// and a lost discovery is re-read on the next request.
+pub const PEER_DISCOVERY_TIMEOUT: Duration = HOME_REQUEST_TIMEOUT;
+
+/// The budget a peer discovery read allows, or `None` for every other path,
+/// which stays bounded by its transport.
+pub fn peer_discovery_timeout(path: &str) -> Option<Duration> {
+	(path == "/scoped/discover").then_some(PEER_DISCOVERY_TIMEOUT)
+}
+
 /// The response deadline a receiver must allow for a Federation path, with the
-/// `/federation/v0.1` prefix removed. It mirrors [`home_request_timeout`] so
-/// the receiver does not answer `504` while the sender still waits: a Home
-/// command may take longer than the deployment's general HTTP deadline.
+/// `/federation/v0.1` prefix removed. It mirrors [`home_request_timeout`] and
+/// [`peer_discovery_timeout`] so the receiver does not answer `504` while the
+/// sender still waits: a Home command or a discovery read may take longer than
+/// the deployment's general HTTP deadline.
 pub fn inbound_request_timeout(path: &str) -> Option<Duration> {
-	home_request_timeout(path)
+	home_request_timeout(path).or_else(|| peer_discovery_timeout(path))
 }
 
 fn home_unreachable(node: &str) -> Error {

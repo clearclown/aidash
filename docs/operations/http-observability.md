@@ -12,7 +12,7 @@ No cluster-wide quota or automatic request retry is introduced.
 
 | Variable                               | Default | Meaning                                                                                                     |
 | -------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------- |
-| `AIDASH_HTTP_TIMEOUT_SECONDS`          | `30`    | Deadline for body reception and response headers, except Federation Home commands (1–3600 seconds)          |
+| `AIDASH_HTTP_TIMEOUT_SECONDS`          | `30`    | Deadline for body reception and response headers, except Federation composite reads (1–3600 seconds)        |
 | `AIDASH_POLICY_WAIT_SECONDS`           | `10`    | Longest wait of an Authority Change (1–3600 seconds); must be under half of `AIDASH_HTTP_TIMEOUT_SECONDS`   |
 | `AIDASH_HTTP_CONCURRENCY`              | `128`   | Shared admitted requests, including body reception and responses (1–65536)                                  |
 | `AIDASH_SSE_CONNECTIONS`               | `128`   | Active SSE response bodies (1–65536)                                                                        |
@@ -34,6 +34,9 @@ Reinhardt Gateway shared by the public router.
 A Federation Home command (`/federation/v0.1/scoped/execution/commands`) may
 itself prepare and activate another grant, so its response deadline is at least
 the sender's 75-second command budget even when `AIDASH_HTTP_TIMEOUT_SECONDS` is
+shorter. A peer discovery read (`/federation/v0.1/scoped/discover`) lists the
+receiver's catalog and decides every entry, so the sender allows it the
+25-second composite-read budget and the receiver's response deadline is never
 shorter. Every other route keeps the configured deadline.
 
 The native listener acquires an application admission permit before collecting a

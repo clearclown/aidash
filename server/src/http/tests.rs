@@ -67,6 +67,17 @@ fn federation_commands_keep_the_senders_budget_but_other_routes_keep_the_default
 		super::response_timeout("/federation/v0.1/scoped/execution/commands", longer),
 		longer
 	);
+	// A peer discovery read must be allowed the sender's composite budget even
+	// when the deployment configured a shorter general deadline.
+	let shorter = Duration::from_secs(10);
+	assert_eq!(
+		super::response_timeout("/federation/v0.1/scoped/discover", shorter),
+		aidash_application::federation::authority::PEER_DISCOVERY_TIMEOUT
+	);
+	assert_eq!(
+		super::response_timeout("/federation/v0.1/scoped/task-models", shorter),
+		shorter
+	);
 }
 
 #[tokio::test]

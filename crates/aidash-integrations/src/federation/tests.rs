@@ -459,6 +459,7 @@ async fn oversized_peer_success_is_rejected_before_json_decoding() {
 #[rstest]
 #[case("/scoped/semantic/query", false)]
 #[case("/scoped/execution/admissions/fixture/activate", false)]
+#[case::discover("/scoped/discover", false)]
 #[case("/leaf", true)]
 #[case::inspect("/scoped/execution/inspect", false)]
 #[case::prepare_generation("/scoped/generation/prepare", false)]

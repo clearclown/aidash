@@ -89,8 +89,9 @@ impl HttpTransport {
 			let timeout = if path == "/scoped/semantic/query" {
 				Duration::from_secs(120)
 			} else if let Some(budget) =
-				aidash_application::federation::authority::home_request_timeout(path)
-			{
+				aidash_application::federation::authority::home_request_timeout(path).or_else(
+					|| aidash_application::federation::authority::peer_discovery_timeout(path),
+				) {
 				budget
 			} else if matches!(
 				path,

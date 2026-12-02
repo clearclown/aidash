@@ -376,6 +376,32 @@ fn only_a_home_command_gets_the_command_budget(
 }
 
 #[rstest]
+#[case::discover("/scoped/discover", Some(PEER_DISCOVERY_TIMEOUT))]
+#[case::task_models("/scoped/task-models", None)]
+#[case::command("/scoped/execution/commands", None)]
+fn only_a_peer_discovery_read_gets_the_discovery_budget(
+	#[case] path: &str,
+	#[case] expected: Option<std::time::Duration>,
+) {
+	assert_eq!(peer_discovery_timeout(path), expected);
+}
+
+#[test]
+fn a_receiver_allows_the_discovery_budget_as_well_as_the_home_budgets() {
+	let inbound = |path: &str| inbound_request_timeout(path);
+	assert_eq!(inbound("/scoped/discover"), Some(PEER_DISCOVERY_TIMEOUT));
+	assert_eq!(
+		inbound("/scoped/execution/commands"),
+		Some(HOME_COMMAND_TIMEOUT)
+	);
+	assert_eq!(
+		inbound("/scoped/execution/grants/describe"),
+		Some(HOME_REQUEST_TIMEOUT)
+	);
+	assert_eq!(inbound("/scoped/task-models"), None);
+}
+
+#[rstest]
 #[tokio::test(start_paused = true)]
 async fn a_home_command_outlasts_one_leaf_authority_call() {
 	struct HomePeer;
