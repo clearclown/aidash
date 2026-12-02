@@ -429,6 +429,14 @@
           "participants": ["a", "b"],
           "writers": ["a", "b"],
           "ask": [["a", "b"]],
+          "pass": [],
+          "why": "standard"
+        },
+        {
+          "id": "link-ab-pass",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [],
           "pass": [["a", "b"]],
           "why": "standard"
         }
