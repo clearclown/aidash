@@ -12,7 +12,8 @@ use aidash_domain::context::{
 };
 use aidash_server::{domain::Run, federation::Federation, store::Store};
 use common::{
-	ApplicationFixture, TestApplication, bootstrap, cleanup, native_application, request,
+	ApplicationFixture, TestApplication, bootstrap, bootstrap_subject, cleanup, native_application,
+	request,
 };
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
@@ -141,7 +142,7 @@ async fn saves_journal_original_events_with_their_origin(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (mut run, worker) = leased(&f, &app, &token).await;
 	// Arrange: two events recovered from a legacy projection, one new event.
 	project(&mut run, 3, 2);
@@ -376,7 +377,7 @@ async fn begin_compaction_abandons_open_attempts_and_enforces_the_call_budget(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (mut run, worker) = leased(&f, &app, &token).await;
 	project(&mut run, 3, 0);
 	f.store
@@ -446,7 +447,7 @@ async fn adoption_requires_an_open_attempt_and_its_journaled_range(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (mut run, worker) = leased(&f, &app, &token).await;
 	project(&mut run, 3, 0);
 	f.store
@@ -610,7 +611,7 @@ async fn a_source_checkpoint_is_durable_and_keeps_the_lease(
 	// Arrange
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (mut run, worker) = leased(&f, &app, &token).await;
 	run.recovery.degraded.outage = true;
 	run = f
@@ -667,7 +668,7 @@ async fn provider_tools_activity_remains_inspectable_after_projection_compaction
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (mut run, worker) = leased(&f, &app, &token).await;
 	project(&mut run, 0, 0);
 	let activity = json!({"type":"web_search_call","action":{"query":"test"},"result":{"url":"https://example.com"}});
@@ -749,7 +750,7 @@ async fn provider_container_pin_survives_recovery_and_terminal_state(
 	use reinhardt::db::orm::Model;
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (run, worker) = leased(&f, &app, &token).await;
 	// Provider tools need Data Protection Level No Restriction, and a new
 	// Tenant starts at No Training (#961).
@@ -875,7 +876,7 @@ async fn provider_warning_approval_persists_its_exact_disclosure(
 	use reinhardt::db::orm::Model;
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (run, worker) = leased(&f, &app, &token).await;
 	let mut input = json!({"node":run.node,"entry":{"id":"provider.openrouter.shell","version":"1.0.0"},"enabled":true,"expected_revision":0});
 	let path = "/api/authorization/acme/catalog".to_owned();

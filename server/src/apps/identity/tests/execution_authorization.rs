@@ -9983,7 +9983,7 @@ async fn stopping_carry_prevents_descendants_from_carrying_again(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let (status, body) = request(
 		&app,
@@ -10231,7 +10231,7 @@ async fn registration_without_a_carry_source_keeps_the_policy_lock_shared(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let mut entry = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
 	entry.id = "new-model-without-carry-source".into();
@@ -10267,7 +10267,7 @@ async fn deployment_approval_rejects_another_nodes_stale_revision(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let (status, body) = request(
 		&app,
@@ -10350,7 +10350,7 @@ async fn withdrawal_can_include_transitively_carried_versions(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let node = aidash_domain::nodes::NodeName::derived("acme");
 	let (status, body) = request(
 		&app,

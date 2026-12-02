@@ -9,7 +9,7 @@ mod common;
 
 use aidash_server::{domain::qualified_agent, federation::Home, harness::Harness};
 
-use common::{bootstrap, bootstrap_conducted, cleanup};
+use common::{bootstrap, bootstrap_conducted, bootstrap_subject, cleanup};
 use serde_json::{Value, json};
 use std::sync::{
 	Arc,
@@ -510,7 +510,7 @@ async fn upgraded_worker_reclaims_an_expired_legacy_lease_after_input_backfill(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Reclaim a legacy lease","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
 	.await;
 	assert_eq!(status, 200, "{created}");
@@ -847,7 +847,7 @@ async fn included_reference_can_reach_tool_calls_without_becoming_finalizable(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Read reference","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
 	.await;
 	assert_eq!(status, 200, "{created}");
@@ -916,7 +916,7 @@ async fn the_commit_fence_persists_the_completion_basis(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Verified answer","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
 	.await;
 	assert_eq!(status, 200, "{created}");
@@ -1088,7 +1088,7 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Unassigned child","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
 	.await;
 	assert_eq!(status, 200, "{created}");
@@ -1259,7 +1259,7 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (status, created) = common::post(&app, &token, "/api/threads", json!({
 		"title":"Stale tool response","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
 	})).await;
@@ -1384,7 +1384,7 @@ async fn rejected_catchup_summary_consumes_one_step(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Summary retry","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
 	.await;
 	assert_eq!(status, 200, "{created}");
@@ -1463,7 +1463,7 @@ async fn empty_media_observation_consumes_a_step(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Media observation retry", "request":"Inspect", "target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
 	.await;
 	assert_eq!(status, 200, "{created}");
@@ -1517,7 +1517,7 @@ async fn reference_only_inputs_suppress_uninformed_tool_calls(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Referenced correction","request":"Respond","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
 	.await;
 	assert_eq!(status, 200, "{created}");
@@ -1621,7 +1621,7 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Effect fence","request":"Respond","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
 	.await;
 	assert_eq!(status, 200, "{created}");
@@ -1747,7 +1747,7 @@ async fn channel_messages_a_local_run_publishes_record_that_run(
 	// Arrange
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Channel provenance","request":"Publish","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
 	.await;
 	assert_eq!(status, 200, "{created}");
@@ -1787,7 +1787,7 @@ async fn a_message_key_replayed_for_another_run_is_rejected(
 	// Arrange: a Run has published a message under a key.
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Replay provenance","request":"Publish","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
 	.await;
 	assert_eq!(status, 200, "{created}");
@@ -1838,7 +1838,7 @@ async fn run_message_limit_rejects_oversized_input_before_recording_it(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (status, created) = common::post(&app, &token, "/api/threads", json!({
 		"title":"Run message budget","request":"Respond","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
 	})).await;
@@ -1946,7 +1946,7 @@ async fn queued_terminal_transitions_reject_new_run_messages(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	for (index, terminal) in ["cancel", "failure_pending"].iter().enumerate() {
 		let (status, created) = common::post(&app, &token, "/api/threads", json!({
 			"title":format!("Terminal {index}"),"request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
@@ -2039,7 +2039,7 @@ async fn composer_message_to_a_cancelled_unended_root_task_is_kept_undelivered(
 	// Arrange: the Root Task's Run is cancelled but the Task has not ended yet.
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (status, created) = common::post(&app, &token, "/api/threads", json!({
 		"title":"Cancelling","request":"Reply","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
 	})).await;
@@ -2097,7 +2097,7 @@ async fn expired_worker_lease_cannot_begin_final_completion(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (status, created) = common::post(&app, &token, "/api/threads", json!({
 		"title":"Expired lease", "request":"Reply", "target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
 	})).await;
