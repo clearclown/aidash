@@ -86,6 +86,30 @@ class TaskPodTests(TestCase):
         base()
         assert not first.exists()
 
+    def test_sweep_recovers_an_interrupted_publication_and_reserves_physical_space(self):
+        cache = NodeCache(self.root, 1 << 30)
+        relative = 'images/' + sha(b'image') + '/rootfs'
+        entry = cache.install(
+            relative, lambda target: (target / 'content').write_bytes(b'x' * 8192), set()
+        )
+        marker = next((self.root / 'metadata').glob('*.json'))
+        marker.rename(self.root / '.install.json')
+        for abandoned in ('.evicted', '.installing'):
+            (self.root / abandoned).mkdir()
+        with cache.lock():
+            self.assertTrue(marker.is_file())
+            self.assertFalse((self.root / '.evicted').exists())
+            self.assertFalse((self.root / '.installing').exists())
+            with patch(
+                'node_cache.os.statvfs', return_value=SimpleNamespace(f_bavail=0, f_frsize=4096)
+            ):
+                from node_cache import CacheFull
+
+                with self.assertRaises(CacheFull):
+                    cache.reserve(0, {relative}, free_bytes=1)
+                cache.reserve(0, set(), free_bytes=1)
+        self.assertFalse(entry.exists())
+
     def test_bad_content_never_publishes(self):
         cache = NodeCache(self.root, 16 << 20)
         for name in ('ok', '../outside'):

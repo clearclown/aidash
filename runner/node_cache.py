@@ -60,7 +60,23 @@ class NodeCache:
     def lock(self):
         with (self.root / '.lock').open('ab') as file:
             fcntl.flock(file, fcntl.LOCK_EX)
+            self.recover()
             yield
+
+    def recover(self):
+        from runner_journal import save
+
+        for name in ('.evicted', '.installing'):
+            abandoned = self.root / name
+            if abandoned.exists():
+                shutil.rmtree(abandoned)
+        pending = self.root / '.install.json'
+        if pending.exists():
+            row = json.loads(pending.read_bytes())
+            if (self.root / row['path']).is_dir():
+                marker = hashlib.sha256(row['path'].encode()).hexdigest() + '.json'
+                save(self.root / 'metadata' / marker, row)
+            pending.unlink()
 
     def entries(self):
         for marker in (self.root / 'metadata').glob('*.json'):
@@ -71,7 +87,7 @@ class NodeCache:
             else:
                 marker.unlink()
 
-    def reserve(self, size, pinned):
+    def reserve(self, size, pinned, *, free_bytes=0):
         from runner_journal import save
 
         for record in (self.root / 'pins').glob('*.json'):
@@ -101,8 +117,12 @@ class NodeCache:
             if row['path'].startswith('packages/'):
                 row['size'] = allocated_bytes(path)
         total = sum(row['size'] for _, _, row in rows)
+        filesystem = os.statvfs(self.root)
+        needed = max(
+            size + total - self.limit, free_bytes - filesystem.f_bavail * filesystem.f_frsize
+        )
         for marker, path, row in rows:
-            if size + total <= self.limit:
+            if needed <= 0:
                 break
             if row['path'] in pinned:
                 continue
@@ -112,8 +132,8 @@ class NodeCache:
             os.rename(path, trash)
             marker.unlink()
             shutil.rmtree(trash)
-            total -= row['size']
-        if size + total > self.limit:
+            needed -= row['size']
+        if needed > 0:
             raise CacheFull('node cache full')
 
     def pin(self, request):
@@ -130,6 +150,8 @@ class NodeCache:
                 refs.append(
                     'images/' + digest(request['image'].rsplit('@sha256:', 1)[1]) + '/rootfs'
                 )
+            # Leave room for the pin and package metadata on a full cache filesystem.
+            self.reserve(0, set(refs), free_bytes=4 * os.statvfs(self.root).f_frsize)
             pins = self.root / 'pins'
             pins.mkdir(mode=0o700, exist_ok=True)
             save(pins / (uid + '.json'), refs)
@@ -156,21 +178,6 @@ class NodeCache:
         with self.lock():
             staging = self.root / '.installing'
             pending = self.root / '.install.json'
-            trash = self.root / '.evicted'
-            if trash.exists():
-                shutil.rmtree(trash)
-            if pending.exists():
-                # A restart may fall between publishing the directory and indexing it.
-                prior = json.loads(pending.read_bytes())
-                published = self.root / prior['path']
-                if published.exists():
-                    prior_marker = metadata / (
-                        hashlib.sha256(prior['path'].encode()).hexdigest() + '.json'
-                    )
-                    save(prior_marker, prior)
-                pending.unlink()
-            if staging.exists():
-                shutil.rmtree(staging)
             if marker.exists() and target.is_dir():
                 record = json.loads(marker.read_bytes())
             else:
@@ -214,7 +221,8 @@ class NodeCache:
                 subprocess.run([*cmd, 'unmount', str(source)], check=True, stdout=sys.stderr)
             subprocess.run([*cmd, 'mount', reference, str(source)], check=True, stdout=sys.stderr)
             try:
-                self.reserve(allocated_bytes(source, host), pinned)
+                size = allocated_bytes(source, host)
+                self.reserve(size, pinned, free_bytes=size)
                 copied = subprocess.run(
                     [*host, 'cp', '-a', '--', str(source) + '/.', str(target)],
                     stderr=subprocess.PIPE,
@@ -247,11 +255,11 @@ class NodeCache:
                 with read(file_digest) as source, path.open('xb') as out:
                     size = getattr(source, 'remaining', None)
                     if size is not None:
-                        self.reserve(consumed + size, pinned)
+                        self.reserve(consumed + size, pinned, free_bytes=size)
                     while chunk := source.read(1 << 20):
                         consumed += len(chunk)
                         if size is None:
-                            self.reserve(consumed, pinned)
+                            self.reserve(consumed, pinned, free_bytes=len(chunk))
                         out.write(chunk)
                         checksum.update(chunk)
                 if checksum.hexdigest() != file_digest:
