@@ -244,6 +244,16 @@ pub enum Error {
 }
 
 impl Error {
+	/// The transport stopped answering after dispatch. The invocation journal must
+	/// reconcile this call before another worker considers replay.
+	pub fn answer_may_be_lost(&self) -> bool {
+		match self {
+			Self::External(_) => true,
+			Self::Port(source) => source.is::<ports::capabilities::execution_pod::RunnerTimeout>(),
+			_ => false,
+		}
+	}
+
 	/// Billable usage of a completed provider call, including a terminal one.
 	pub fn terminal_usage(&self) -> Option<&aidash_domain::provider::ModelResponse> {
 		match self {

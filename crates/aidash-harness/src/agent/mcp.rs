@@ -295,7 +295,7 @@ impl Executor<'_> {
 							});
 						}
 					}
-					Err(error @ Error::External(_)) => {
+					Err(error) if error.answer_may_be_lost() => {
 						store.invocation_answer_lost(run, token, &round_key).await?;
 						return Err(error);
 					}

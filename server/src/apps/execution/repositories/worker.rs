@@ -410,6 +410,14 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			ExecutionFailure::ProjectionRetired(reason.clone())
 		}
 		NativeError::DeciderOutage => ExecutionFailure::DeciderOutage,
+		NativeError::RunnerTimeout(_) => ExecutionFailure::ServiceOutage("Runner".into()),
+		NativeError::MediaDecoderBusy | NativeError::MediaDecodeTimeout => {
+			ExecutionFailure::ServiceOutage("Media decoder".into())
+		}
+		NativeError::McpSessionMemoryShort(_)
+		| NativeError::McpListing(aidash_application::ports::tools::ListFailure::ListingTimeout) => {
+			ExecutionFailure::ServiceOutage("MCP endpoint".into())
+		}
 		NativeError::MemoryClosed => ExecutionFailure::ServiceOutage(MEMORY.into()),
 		NativeError::BudgetExhausted { stop, message } => ExecutionFailure::Budget {
 			stop: *stop,

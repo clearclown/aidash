@@ -127,7 +127,7 @@ impl<'a> Executor<'a> {
 					})
 				}
 			}
-			Err(error @ Error::External(_)) => {
+			Err(error) if error.answer_may_be_lost() => {
 				store.invocation_answer_lost(run, token, key).await?;
 				Err(error)
 			}
