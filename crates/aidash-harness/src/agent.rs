@@ -3840,6 +3840,7 @@ connection: None,
 						let observed = match &resume { ResumeState::ToolCall(state) => state.included_input_seq, _ => run.observed_input_seq };
 						let input = inputs.last().is_some_and(|input| input.seq > observed);
 						let ThreadEvents { mut events, dropped } = store.workspace_events(run, cursor).await?;
+						let mut returned = None;
 						if let Some(child) = run.recovery.handoff_task {
 							let latest = events.last().map_or(cursor, |e| e.generation);
 							events.retain(|event| event.task_id == child && matches!(event.status.as_str(),"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
@@ -3852,6 +3853,9 @@ connection: None,
 								run.state = RunState::Waiting(Box::new(WaitingState::TaskWait { wake_at:chrono::Utc::now()+chrono::Duration::hours(1), cursor:latest, resume }));
 								store.save_run(run,token,"execution.waiting_for_handoff").await?;
 								return Ok(());
+							}
+							if !events.is_empty() {
+								returned = home.handoff_answer(child).await?.map(|answer| json!({"kind":"work_return","task_id":child,"answer":answer}));
 							}
 							run.recovery.handoff_task = None;
 						}
@@ -3892,6 +3896,7 @@ connection: None,
 						if let Some(last) = events.last() { run.recovery.thread_event_cursor = Some(last.generation); }
 						// A booked Duty event comes as data, like every tool result (#1011).
 						let mut changes = if home.local() { events.iter().map(|event| event.duty_event.clone().unwrap_or_else(|| json!({"task_id":event.task_id,"status":event.status}))).collect::<Vec<_>>() } else { Vec::new() };
+						if let Some(result) = returned { changes.push(result); }
 						if remote_changed { changes.push(json!({"kind":"terminal_tasks_changed"})); }
 						if let Some(summary) = &remote { run.recovery.remote_task_fingerprint = Some(summary.fingerprint()); }
 						let reason = if input { "input" } else if events.iter().any(|event| event.duty_event.is_some()) { "duty_event" } else if !events.is_empty() || remote_changed { "thread_event" } else { "ceiling" };

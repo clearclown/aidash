@@ -478,7 +478,10 @@ impl WorkerAuthority {
 		crate::apps::workspaces::repositories::conducted::request_references(&mut access, thread)
 			.await
 	}
-	pub(crate) async fn is_subnode_member(&self, run: &Run) -> Result<bool> {
+	pub(crate) async fn subnode_coordination(
+		&self,
+		run: &Run,
+	) -> Result<Option<&'static [&'static str]>> {
 		let mut none = std::collections::BTreeMap::<String, ()>::new();
 		aidash_application::authorization::tools::filter_subnode(
 			&crate::bootstrap::agent_tool_repository(None, &self.access, run),
@@ -3207,7 +3210,7 @@ impl Guard {
 	pub(crate) async fn subnode_tool_filter(
 		&self,
 		tools: &mut aidash_application::ports::execution::Tools,
-	) -> Result<bool> {
+	) -> Result<Option<&'static [&'static str]>> {
 		aidash_application::authorization::tools::filter_subnode(
 			&crate::bootstrap::agent_tool_repository(self.remote.as_ref(), &self.access, &self.run),
 			tools,

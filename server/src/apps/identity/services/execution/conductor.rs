@@ -256,6 +256,43 @@ async fn check(
 }
 
 impl WorkerAuthority {
+	pub(crate) async fn handoff_answer(&self, run: &Run, id: Uuid) -> Result<Option<String>> {
+		if run.agent_id != aidash_domain::tool::conductor::ID {
+			return Err(Error::Forbidden);
+		}
+		let mut access = self.access.write().await;
+		let task = goals::task(&mut **access.tx, id, false).await?;
+		let origin: Option<Uuid> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("source_run_id"))
+				.from(Alias::new("authorization_task_origins"))
+				.and_where(Expr::col("task_id").eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **access.tx)
+		.await?;
+		if origin != Some(run.id) || !access.task_visible(&task).await? {
+			return Ok(None);
+		}
+		let message: Option<aidash_domain::Message> = crate::database::query_as(
+			&Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new("messages"))
+				.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)))
+				.and_where(Expr::cust("completion ->> 'task_id'").eq(Expr::value(id.to_string())))
+				.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **access.tx)
+		.await?;
+		if let Some(message) = message
+			&& access.message_visible(&message).await?
+		{
+			return Ok(Some(message.content));
+		}
+		Ok(None)
+	}
 	pub(crate) async fn conduct(
 		&self,
 		f: &Federation,
@@ -270,7 +307,11 @@ impl WorkerAuthority {
 		{
 			return Err(Error::Forbidden);
 		}
-		let lease = self.access.write().await;
+		let mut lease = self.access.write().await;
+		lease.set_node(run.node.clone());
+		// As for task_assign, pin the requester-visible Catalog before the
+		// nested tool transaction inherits its lock and admission set.
+		catalog::list_in(&mut lease, &Default::default()).await?;
 		let mut access = Access::under_lease(&lease).await?;
 		let result = invoke(&mut access, f, run, op, input, key).await;
 		access.finish(result).await

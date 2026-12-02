@@ -652,10 +652,10 @@ impl ToolOperations for Operations {
 		let Some(authority) = &self.0.home.authority else {
 			return Ok(specifications);
 		};
-		if !authority.is_subnode_member(&self.0.run).await? {
+		let Some(coordination) = authority.subnode_coordination(&self.0.run).await? else {
 			return Ok(specifications);
-		}
-		for name in aidash_domain::subnodes::COORDINATION_TOOLS {
+		};
+		for name in coordination {
 			specifications.insert(
 				(*name).to_owned(),
 				providers

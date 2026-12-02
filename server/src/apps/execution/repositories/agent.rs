@@ -778,6 +778,15 @@ impl ExecutionHome for NativeHome {
 			.await
 			.map_err(Into::into)
 	}
+	async fn handoff_answer(&self, task: Uuid) -> Result<Option<String>> {
+		self.0
+			.authority
+			.as_ref()
+			.ok_or(aidash_application::Error::Forbidden)?
+			.handoff_answer(&self.0.run, task)
+			.await
+			.map_err(Into::into)
+	}
 	async fn child_summary(&self, parent: Uuid) -> Result<ChildTaskSummary> {
 		Home::child_summary(&self.0, parent)
 			.await
@@ -1878,7 +1887,7 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 			run,
 		)
 		.await?;
-		if self
+		if let Some(coordination) = self
 			.authority
 			.as_ref()
 			.expect("checked above")
@@ -1886,7 +1895,7 @@ impl aidash_application::ports::bindings::BindingResolver for Environment<'_> {
 			.subnode_tool_filter(&mut tools)
 			.await?
 		{
-			for name in aidash_domain::subnodes::COORDINATION_TOOLS {
+			for name in coordination {
 				if let Some(existing) = tools.get(*name) {
 					// Only the matching builtin may occupy a mandatory alias.
 					let is_matching = match existing.contract().identity {
