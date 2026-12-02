@@ -467,6 +467,36 @@ mod image_search_tests {
 	}
 }
 
+fn attachment_copy_ids(input: &Value) -> Result<(Uuid, Uuid)> {
+	let attachment_id: Uuid = serde_json::from_value(input["id"].clone())
+		.map_err(|_| Error::Invalid("invalid attachment id".into()))?;
+	let key: Uuid = serde_json::from_value(input["idempotency_key"].clone())
+			.map_err(|_| Error::Invalid("Invalid idempotency_key: use a UUID and keep it for retries of this copy. Example format: 2f402ea2-6d6f-487b-a135-6b1fec5398b0.".into()))?;
+	Ok((attachment_id, key))
+}
+
+#[cfg(test)]
+mod attachment_copy_arguments {
+	use super::*;
+
+	#[test]
+	fn invalid_copy_keys_explain_how_to_retry_the_same_copy() {
+		// Both legacy revisions occurred in the 34 rejected calls.
+		for revision in [1, 5] {
+			let input = json!({"id":Uuid::from_u128(1),"path":"sample.txt",
+                               "idempotency_key":"copy-sample","expected_revision":revision});
+			let error = attachment_copy_ids(&input).unwrap_err().to_string();
+			assert!(error.contains("idempotency_key") && error.contains("UUID"));
+			assert!(error.contains("keep it for retries"));
+			assert!(
+				error
+					.split_whitespace()
+					.any(|word| Uuid::parse_str(word.trim_end_matches('.')).is_ok())
+			);
+		}
+	}
+}
+
 impl WorkerAuthority {
 	pub(crate) async fn is_subnode_member(&self, run: &Run) -> Result<bool> {
 		let mut none = std::collections::BTreeMap::<String, ()>::new();
@@ -931,10 +961,7 @@ impl WorkerAuthority {
 		use aidash_application::{capabilities::pod::files, scratch::copy_would_disclose};
 		use aidash_domain::registry::rules::validate_path;
 
-		let attachment_id: Uuid = serde_json::from_value(input["id"].clone())
-			.map_err(|_| Error::Invalid("invalid attachment id".into()))?;
-		let key: Uuid = serde_json::from_value(input["idempotency_key"].clone())
-			.map_err(|_| Error::Invalid("Invalid idempotency_key: use a UUID and keep it for retries of this copy. Example format: 2f402ea2-6d6f-487b-a135-6b1fec5398b0.".into()))?;
+		let (attachment_id, key) = attachment_copy_ids(&input)?;
 		let mut outer = self.access.write().await;
 		let was_active = outer.tx.is_active();
 		let result = async {

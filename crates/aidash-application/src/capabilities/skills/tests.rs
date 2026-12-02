@@ -332,6 +332,27 @@ mod exposure {
 			denied: BTreeSet::new(),
 		}
 	}
+	#[tokio::test]
+	async fn rejected_skill_pages_keep_the_remaining_skills_reachable() {
+		let mut scope = scope(false, &metadata());
+		let pinned = scope.pinned[0].clone();
+		scope.pinned = json!(vec![pinned; 17]);
+		// All thirteen rejected pages used a null cursor and one of these limits.
+		for limit in [20, 25, 30] {
+			let page = invoke(
+				&mut scope,
+				&run(),
+				"skill_list",
+				json!({"cursor":null,"limit":limit}),
+			)
+			.await
+			.unwrap();
+			assert_eq!(page["skills"].as_array().unwrap().len(), 16);
+			assert_eq!(page["next_cursor"], 16);
+			assert_eq!(page["input_correction"]["requested"], limit);
+		}
+	}
+
 	fn run() -> RunMetadata {
 		RunMetadata {
 			node: "brave-otter-k3m9q2xa".parse().unwrap(),

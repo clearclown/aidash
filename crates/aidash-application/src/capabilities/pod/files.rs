@@ -64,7 +64,8 @@ pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -
 		input.representation,
 		Some(Representation::Metadata | Representation::ModelInput)
 	) {
-		if input.offset.is_some() || input.max_bytes.is_some() {
+		let has_range = input.offset.is_some() || input.max_bytes.is_some();
+		if has_range && matches!(input.representation, Some(Representation::ModelInput)) {
 			return Err(Error::Invalid(
 				"Scratch Space image reads do not accept text ranges".into(),
 			));
@@ -91,10 +92,14 @@ pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -
 		} else {
 			None
 		};
-		return Ok(json!({
+		let mut result = json!({
 			"metadata":{"scratch_path":input.path,"digest":digest,"size":bytes.len(),"media_type":media_type},
 			"selection":selection
-		}));
+		});
+		if has_range {
+			result["input_correction"] = json!({"ignored":{"offset":input.offset,"max_bytes":input.max_bytes},"reason":"metadata has no text range"});
+		}
+		return Ok(result);
 	}
 
 	// A larger request reads the Run's most; `truncated` and `next_offset` say

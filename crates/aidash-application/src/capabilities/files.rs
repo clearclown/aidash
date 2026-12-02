@@ -538,7 +538,7 @@ async fn dispatch(
 			}
 			if selection.scope != FileScope::References {
 				return Err(Error::Invalid(
-					"file_search addresses the Scratch Space, the Run's Reference set or its Reference Documents".into(),
+					"Unsupported search scope. Use scratch, references or reference_documents. For example, {\"scope\":\"scratch\",\"mode\":\"path\",\"query\":\"\"}.".into(),
 				));
 			}
 			let config = settings(scope, run).await?;
