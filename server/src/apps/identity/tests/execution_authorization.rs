@@ -8337,11 +8337,15 @@ async fn a_run_creates_several_subnodes_with_several_members(
 		true,
 	)
 	.await;
-	let (status, body) = BrowserMapping::new(&f, "acme", "alice")
-		.await
+	let administrator = BrowserMapping::new(&f, "acme", "alice").await;
+	let limits_path = "/api/tenants/acme/subnode-limits";
+	let (status, defaults) = administrator.send("GET", limits_path, Value::Null).await;
+	assert_eq!(status, 200, "{defaults}");
+	assert_eq!(defaults, json!({"remote_runs_may_create":false}));
+	let (status, body) = administrator
 		.send(
 			"PUT",
-			"/api/tenants/acme/subnode-limits",
+			limits_path,
 			json!({"members_per_subnode":1,"subnodes_per_run":1,"remote_runs_may_create":false}),
 		)
 		.await;
@@ -8349,6 +8353,17 @@ async fn a_run_creates_several_subnodes_with_several_members(
 		status, 422,
 		"the removed caps are refused as unknown fields: {body}"
 	);
+	for allowed in [true, false] {
+		let expected = json!({"remote_runs_may_create":allowed});
+		let (status, saved) = administrator
+			.send("PUT", limits_path, expected.clone())
+			.await;
+		assert_eq!(status, 200, "{saved}");
+		assert_eq!(saved, expected);
+		let (status, read) = administrator.send("GET", limits_path, Value::Null).await;
+		assert_eq!(status, 200, "{read}");
+		assert_eq!(read, expected);
+	}
 	let allowance = json!({"tools":SUBNODE_TOOLS,"secrets":[]});
 	for (index, leader) in [
 		"subnode-leader@1.0.0",

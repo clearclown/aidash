@@ -6,12 +6,18 @@ use serde_json::json;
 use uuid::Uuid;
 
 #[rstest]
+#[case::reinhardt_runserver(false)]
+#[case::standalone_api_server(true)]
 #[tokio::test]
-async fn manage_runserver_initializes_routes_authentication_and_persistence(
-	#[future] native_server: ManageFixture,
+async fn native_http_server_initializes_routes_authentication_and_persistence(
+	#[case] standalone: bool,
+	#[future]
+	#[from(native_server)]
+	#[with("container", standalone)]
+	server: ManageFixture,
 ) {
 	// Arrange
-	let mut app = native_server.await;
+	let mut app = server.await;
 	let store = aidash_server::store::Store::from_pool(
 		app.database.connection.clone().into_postgres().unwrap(),
 		aidash_domain::nodes::DeploymentId::parse("aidash://manage-fixture").unwrap(),

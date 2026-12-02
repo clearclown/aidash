@@ -485,20 +485,21 @@ async fn setup_roles_provisions_a_server_login_and_is_idempotent(
 ) {
 	let (_container, pool, _, admin_url) = postgres_container.await;
 	let directory = tempfile::tempdir().unwrap();
-	let run = |first: bool| {
+	let run = |passwords: &[&str]| {
 		let mut cmd = crate::deployment::deployment_command(&admin_url, directory.path());
-		cmd.args(["setup-roles", "--superuser-url", &admin_url]);
-		if first {
-			cmd.args([
-				"--owner-password",
-				"owner'pass",
-				"--server-password",
-				"server'pass",
-			]);
-		}
+		cmd.args(["setup-roles", "--superuser-url", &admin_url])
+			.args(passwords);
 		cmd
 	};
-	let first = run(true).output().await.unwrap();
+	let first = run(&[
+		"--owner-password",
+		"owner'pass",
+		"--server-password",
+		"server'pass",
+	])
+	.output()
+	.await
+	.unwrap();
 	assert!(
 		first.status.success(),
 		"{}",
@@ -513,7 +514,7 @@ async fn setup_roles_provisions_a_server_login_and_is_idempotent(
 	assert_eq!(installed, 3);
 	let server_url = with_login(&admin_url, ("aidash_server", "server'pass"));
 	runtime::connect_command(&server_url, 1).await.unwrap();
-	let second = run(false).output().await.unwrap();
+	let second = run(&[]).output().await.unwrap();
 	assert!(
 		second.status.success(),
 		"{}",
@@ -521,6 +522,90 @@ async fn setup_roles_provisions_a_server_login_and_is_idempotent(
 	);
 	assert!(String::from_utf8_lossy(&second.stdout).contains("password unchanged"));
 	runtime::connect_command(&server_url, 1).await.unwrap();
+
+	// Re-provision an existing login that startup can no longer safely use.
+	sqlx::query("ALTER ROLE aidash_server CREATEDB CREATEROLE BYPASSRLS")
+		.execute(pool.as_ref())
+		.await
+		.unwrap();
+	let refused = runtime::connect_command(&server_url, 1)
+		.await
+		.err()
+		.unwrap();
+	assert!(refused.to_string().contains("setup-roles"), "{refused}");
+	let rotated = run(&["--server-password", "new@server:pass"])
+		.output()
+		.await
+		.unwrap();
+	assert!(
+		rotated.status.success(),
+		"{}",
+		String::from_utf8_lossy(&rotated.stderr)
+	);
+	assert!(runtime::connect_command(&server_url, 1).await.is_err());
+	let server_url = with_login(&admin_url, ("aidash_server", "new@server:pass"));
+	assert!(String::from_utf8_lossy(&rotated.stdout).contains(&server_url));
+	runtime::connect_command(&server_url, 1).await.unwrap();
+	let owner_url = with_login(&admin_url, ("aidash_owner", "owner'pass"));
+	runtime::connect_maintenance(&owner_url, 1).await.unwrap();
+}
+
+/// Planning is read-only, and startup requires migrations applied by the owner.
+#[rstest]
+#[tokio::test]
+async fn startup_roles_refuse_a_database_after_a_read_only_migration_plan(
+	#[future] postgres_container: (
+		reinhardt::test::testcontainers::ContainerAsync<
+			reinhardt::test::testcontainers::GenericImage,
+		>,
+		std::sync::Arc<sqlx::PgPool>,
+		u16,
+		String,
+	),
+) {
+	let (_container, pool, _, admin_url) = postgres_container.await;
+	let directory = tempfile::tempdir().unwrap();
+	let command = || crate::deployment::deployment_command(&admin_url, directory.path());
+	let plan = command()
+		.args(["migrate", "--plan"])
+		.output()
+		.await
+		.unwrap();
+	assert!(
+		plan.status.success(),
+		"{}",
+		String::from_utf8_lossy(&plan.stderr)
+	);
+	assert!(String::from_utf8_lossy(&plan.stdout).contains("0000_environment"));
+	for arguments in [
+		&["runserver", "127.0.0.1:0", "--noreload"][..],
+		&["server"],
+		&["preview-gateway"],
+		&["egress-gateway"],
+	] {
+		let refused = tokio::time::timeout(
+			std::time::Duration::from_secs(20),
+			command().args(arguments).output(),
+		)
+		.await
+		.expect("startup should exit when migrations are pending")
+		.unwrap();
+		assert!(!refused.status.success(), "{arguments:?}");
+		let output = String::from_utf8_lossy(&refused.stderr);
+		assert!(
+			output.contains("migrations are not applied"),
+			"{arguments:?}: {output}"
+		);
+	}
+	let ledger_exists: bool =
+		sqlx::query_scalar("SELECT to_regclass('reinhardt_migrations') IS NOT NULL")
+			.fetch_one(pool.as_ref())
+			.await
+			.unwrap();
+	assert!(
+		!ledger_exists,
+		"planning and refused startup must leave the baseline unapplied"
+	);
 }
 
 /// ADR 0113 bounds the time a vanished client can retain a transaction lock.
