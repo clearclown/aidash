@@ -60,7 +60,8 @@ impl Scenario {
 			})).into_server_router();
 		let provider = upstream_fixtures::upstream(Arc::new(router)).await;
 		let app = fixture.application.clone();
-		let (policy, token, _) = common::bootstrap(&runtime, &app, &provider.url).await;
+		let (mut policy, token, _) = common::bootstrap(&runtime, &app, &provider.url).await;
+		policy["subjects"]["bob"] = json!({"kind":"user"});
 		let mut bundle = serde_json::from_value(policy).unwrap();
 		let node = NodeAddress::derived(runtime.config.deployment.as_str(), "acme");
 		aidash_application::registry::system::install_subjects(&mut bundle, &node);
@@ -490,4 +491,97 @@ async fn an_archived_card_refuses_a_message_before_the_judge(
 		.await
 		.unwrap();
 	assert_eq!(scenario.requests.lock().unwrap().len(), before);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn only_a_reader_can_take_the_person_seat_and_receive_a_question(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = document(&[]);
+	team["participants"].as_array_mut().unwrap().push(json!({"id":"reviewer","person":"requester","role":"Approve the report.","why":"The requester must review it."}));
+	team["shape"] = json!({"star":{"hub":"worker","spokes":["reviewer"]},"why":"The worker asks the reviewer."});
+	team["threads"] = json!([{"id":"review","participants":["worker","reviewer"],"writers":["worker","reviewer"],"ask":[],"pass":[],"why":"Review the report."}]);
+	let mut private = team.clone();
+	private["participants"][1]["person"] = json!("bob");
+	let mut draft = document(&[]);
+	draft["participants"][0]
+		.as_object_mut()
+		.unwrap()
+		.remove("agent");
+	draft["participants"][0]["draft"] =
+		json!({"policy":"missing","instructions":"Check the report."});
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the report."})),
+			call("topology_check", json!({"document":private.to_string()})),
+			call("topology_check", json!({"document":draft.to_string()})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call(
+				"human_request",
+				json!({"participant":"reviewer","kind":"QUESTION","prompt":"Is the report complete?"}),
+			),
+			say("The reviewer confirmed the report."),
+			say(r#"{"verdict":"met","reason":"The requester reviewed it."}"#),
+		],
+	)
+	.await;
+	let waiting = scenario.until(RunPhase::Waiting).await;
+	let requests = scenario.requests.lock().unwrap().clone();
+	assert!(
+		requests[2]["messages"]
+			.to_string()
+			.contains("person_unavailable")
+	);
+	assert!(
+		requests[3]["messages"]
+			.to_string()
+			.contains("generation_policy_unavailable")
+	);
+	let aidash_domain::RunState::Waiting(wait) = waiting.state else {
+		panic!("expected the reviewer question")
+	};
+	let request = wait.request_id().unwrap();
+	let card = scenario.card().await;
+	assert!(
+		card["participants"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|p| p["id"] == "reviewer"
+				&& p["state"] == "waiting_on_person"
+				&& p["current_work"].is_null())
+	);
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, board) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/nodes/{node}/kanban"),
+	)
+	.await;
+	assert_eq!(status, 200, "{board}");
+	assert!(
+		board["your_turn"]["cards"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|c| c["thread_id"] == json!(scenario.thread)
+				&& c["open_questions"] == 1
+				&& c["participant_count"] == 2
+				&& c["shape"] == "star")
+	);
+	let (status, answer) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/human-requests/{request}/answer"),
+		json!({"approved":true}),
+	)
+	.await;
+	assert_eq!(status, 200, "{answer}");
+	assert_eq!(answer["answered_by"], "alice");
+	scenario.until(RunPhase::Completed).await;
 }

@@ -219,10 +219,14 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 		children.entry(task.parent_id).or_default().push(task);
 	}
 	let mut work = vec![root.clone()];
+	let mut shape = None;
+	let mut participant_count = None;
 	if row.has_team
 		&& let Some(team) =
 			crate::authorization::execution::conductor::saved(access, row.id).await?
 	{
+		shape = Some(team.document.shape.operator().name().to_owned());
+		participant_count = Some(team.document.participants.len() as u32);
 		let sql = Query::select()
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("tasks"))
@@ -261,6 +265,11 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("human_requests"))
 		.and_where(Expr::col("id").in_subquery(runs))
+		.and_where(
+			Expr::col("participant_recipient")
+				.is_null()
+				.or(Expr::col("participant_recipient").eq(access.identity.subject.as_str())),
+		)
 		.and_where(Expr::col("response").is_null())
 		.to_string(PostgresQueryBuilder);
 	let requests: Vec<HumanRequest> = crate::database::query_as(&sql)
@@ -332,8 +341,8 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 		number: row.card_number,
 		title: row.title,
 		conducted: row.conducted,
-		shape: row.has_team.then(|| "one".into()),
-		participant_count: row.has_team.then_some(1),
+		shape,
+		participant_count,
 		requester: row.created_by,
 		column,
 		ending,

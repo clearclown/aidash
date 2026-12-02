@@ -465,6 +465,12 @@ async fn answer_request(
 		let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
 			.await?
 			.ok_or(Error::Forbidden)?;
+		if HumanRequestRecord::recipient(access.tx.as_mut(), id)
+			.await?
+			.is_some_and(|s| s != identity.subject)
+		{
+			return Err(Error::Forbidden);
+		}
 		let run = access.run_for_interaction(request.run_id).await?;
 		if request.thread_id != run.thread_id {
 			return Err(Error::Forbidden);

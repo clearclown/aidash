@@ -262,13 +262,58 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 				ids.extend(work.into_iter().map(|r| r.id));
 			}
 		}
-		if let Some(person) = saved.document.participants.first() {
+		if let Some(person) = saved
+			.document
+			.participants
+			.iter()
+			.find(|p| matches!(p, aidash_domain::topology::Participant::Agent { .. }))
+		{
 			card.participants.push(Participant {
 				id: person.id().into(),
 				state: latest_state.unwrap_or(State::Asleep),
 				current_work: current,
 				cost_nanocredits: cost(access, ids).await?,
 			});
+		}
+		for p in &saved.document.participants {
+			if let aidash_domain::topology::Participant::Person { id, person, .. } = p {
+				let subject = if person == "requester" {
+					task.created_by.as_str()
+				} else {
+					person.as_str()
+				};
+				let requests: Vec<aidash_domain::HumanRequest> = crate::database::query_as(
+					&Query::select()
+						.column(ColumnRef::Asterisk)
+						.from(Alias::new("human_requests"))
+						.and_where(
+							Expr::col("thread_id")
+								.is_in([Expr::value(task.thread_id), Expr::value(team_thread)]),
+						)
+						.and_where(Expr::col("participant_recipient").eq(subject))
+						.and_where(Expr::col("response").is_null())
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_all(&mut **access.tx)
+				.await?;
+				let mut pending = false;
+				for request in requests {
+					if access.human_visible(&request).await? {
+						pending = true;
+						break;
+					}
+				}
+				card.participants.push(Participant {
+					id: id.clone(),
+					state: if pending {
+						State::WaitingOnPerson
+					} else {
+						State::Asleep
+					},
+					current_work: None,
+					cost_nanocredits: Some(0),
+				});
+			}
 		}
 		card.topology = Some(TeamDocument {
 			revision: saved.revision,

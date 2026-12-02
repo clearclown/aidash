@@ -416,6 +416,15 @@ pub trait ToolOperations: Send + Sync {
 		query: &aidash_domain::memory::RecallQuery,
 		reflect: bool,
 	) -> Result<Value>;
+	async fn ask_participant(
+		&self,
+		_participant: &str,
+		_kind: &str,
+		_prompt: &str,
+		_key: &str,
+	) -> Result<HumanRequest> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest>;
 	/// Model-visible specifications of the Run's aliased tool Bindings, by alias,
 	/// exactly as dispatch advertises them (`bound_specification`).

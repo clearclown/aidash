@@ -1,5 +1,7 @@
 //! Conductor tools execute under the requester's live lease. The Root Task row
 //! serializes Goal edits, team revisions and the creation of Entry Point work.
+mod participants;
+
 use super::{Access, WorkerAuthority};
 use crate::{
 	Error, Result,
@@ -68,10 +70,25 @@ async fn check(
 	access: &mut Access,
 	f: &Federation,
 	doc: &Topology,
+	run: &Run,
 ) -> Result<(Vec<Violation>, Option<Team>)> {
-	let mut violations = topology::validate(doc, &topology::STAGE_ONE);
+	// A star with a single Agent hub gives work only to that Agent. Its
+	// links to people carry questions or approvals. Other multi-Agent
+	// shapes need the team scheduler.
+	let people = matches!(&doc.shape, topology::Shape::Star {star,..}
+		if doc.participants.iter().any(|p| matches!(p, Participant::Agent {id,..} if id == &star.hub))
+		&& doc.participants.iter().all(|p| matches!(p, Participant::Person {..}) || p.id() == star.hub));
+	let mut violations = topology::validate(
+		doc,
+		if people {
+			&topology::STAGE_THREE
+		} else {
+			&topology::STAGE_ONE
+		},
+	);
 	let mut team = None;
 	for (i, p) in doc.participants.iter().enumerate() {
+		participants::check(access, f, run, p, i, &mut violations).await?;
 		let Participant::Agent {
 			agent,
 			model,
@@ -382,7 +399,7 @@ async fn invoke(
 			Err(errors) => return Ok(json!({"violations":errors})),
 		}
 	};
-	let (violations, team) = check(access, f, &doc).await?;
+	let (violations, team) = check(access, f, &doc, run).await?;
 	if op == "topology_check" || !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
 	}
@@ -429,9 +446,8 @@ async fn invoke(
 				.lock(state.subnode)
 				.await?
 				.ok_or(Error::Forbidden)?;
-			let same_member = old.leader == team.agent
-				&& state.document.participants.first().map(Participant::id)
-					== doc.participants.first().map(Participant::id);
+			let same_member =
+				old.leader == team.agent && state.document.entry_points == doc.entry_points;
 			if old.state == aidash_domain::subnodes::State::Active && same_member {
 				let node = management.access.node_resource(&run.node).await?;
 				management

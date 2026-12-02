@@ -595,6 +595,28 @@ impl ToolOperations for Operations {
 		.await;
 		Ok(json!(lease.finish(result).await?))
 	}
+	async fn ask_participant(
+		&self,
+		participant: &str,
+		kind: &str,
+		prompt: &str,
+		key: &str,
+	) -> Result<HumanRequest> {
+		let home = &self.0.home;
+		home.authority
+			.as_ref()
+			.ok_or(aidash_application::Error::Forbidden)?
+			.ask_participant(
+				&home.federation,
+				&self.0.run,
+				participant,
+				kind,
+				prompt,
+				key,
+			)
+			.await
+			.map_err(operation_error)
+	}
 	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest> {
 		// A connection request of a Run executing for another Home asks the Home's person
 		// under the `connection_request` tool, not under `human_request`.
