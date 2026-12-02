@@ -245,6 +245,8 @@ pub(super) async fn collect_versions(tx: &mut dyn TransactionExecutor, space: Uu
 							.equals(("execution_space_base_versions", "id"))
 							.or(Expr::col(("execution_task_layers", "inherited_version_id"))
 								.equals(("execution_space_base_versions", "id")))
+							.or(Expr::col(("execution_task_layers", "retained_version_id"))
+								.equals(("execution_space_base_versions", "id")))
 							.or(Expr::col(("execution_task_layers", "patch_version_id"))
 								.equals(("execution_space_base_versions", "id")))
 							.or(Expr::col(("execution_task_layers", "space_ancestor_id"))

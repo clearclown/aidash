@@ -269,3 +269,5 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	assert!(existing(&mut *tx, space, first_task).await.is_err());
 	tx.commit().await.unwrap();
 }
+
+mod final_completion;

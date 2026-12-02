@@ -18,16 +18,28 @@ pub(crate) async fn list(
 	access: &mut Access,
 	space: Uuid,
 ) -> Result<Vec<LayerUsage>> {
-	let pods = TaskPod::objects()
-		.filter(TaskPod::field_scratch_space_id().eq(space))
-		.filter(TaskPod::field_task_id().is_not_null())
+	let stored = TaskLayer::objects()
+		.filter(TaskLayer::field_scratch_space_id().eq(space))
 		.all_with_executor(&mut **access.tx)
 		.await
 		.map_err(DbError::from)?;
+	let pods = TaskPod::objects()
+		.filter(TaskPod::field_scratch_space_id().eq(space))
+		.filter(TaskPod::field_layer_id().is_not_null())
+		.all_with_executor(&mut **access.tx)
+		.await
+		.map_err(DbError::from)?;
+	let mut pods: std::collections::HashMap<_, _> = pods
+		.into_iter()
+		.filter_map(|p| p.layer_id.map(|id| (id, p)))
+		.collect();
 	let mut layers = Vec::new();
-	for pod in pods {
-		let binding = pinned_placement(&mut **access.tx, &pod).await?;
-		let task_id = binding.fence.task_id;
+	for layer in stored {
+		let binding = match pods.remove(&layer.id) {
+			Some(pod) => Some(pinned_placement(&mut **access.tx, &pod).await?),
+			None => None,
+		};
+		let task_id = layer.task_id;
 		let details = task_info(&mut **access.tx, task_id, false).await?;
 		let may_clear = if let Some((thread, status)) = details {
 			status.is_terminal()
@@ -36,17 +48,20 @@ pub(crate) async fn list(
 		} else {
 			false
 		};
-		layers.push((binding, pod.tenant, may_clear));
+		layers.push((binding, layer, may_clear));
 	}
 	let mut results: Vec<_> = stream::iter(layers)
-		.map(|(binding, tenant, may_clear)| async move {
-			let task_id = binding.fence.task_id;
-			let used_bytes = {
-				bound_runner(store, &tenant, binding)
+		.map(|(binding, layer, may_clear)| async move {
+			let task_id = layer.task_id;
+			let retained = layer.retained_bytes.unwrap_or_default() as u64;
+			let used_bytes = match binding {
+				Some(binding) => bound_runner(store, &layer.tenant, binding)
 					.await?
 					.scratch_bytes(space)
 					.await
 					.ok()
+					.map(|bytes| bytes.saturating_add(retained)),
+				None => Some(retained),
 			};
 			Ok::<_, Error>(LayerUsage {
 				task_id,
@@ -150,15 +165,6 @@ pub(super) async fn purge(
 		.pop();
 	if let Some(pod) = pod {
 		let binding = pinned_placement(&mut *tx, &pod).await?;
-		let layer = binding.layer_id;
-		let pending = TaskLayer::objects()
-			.filter(TaskLayer::field_id().eq(layer))
-			.filter(TaskLayer::field_result_version_id().is_not_null())
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(DbError::from)?;
-		// Clearing the PVC preserves a pending immutable child result.
-		let keep_manifest = preserve_result && !pending.is_empty();
 		bound_runner(store, tenant, binding)
 			.await?
 			.delete(&space.to_string())
@@ -168,29 +174,31 @@ pub(super) async fn purge(
 			.delete_with_executor(&mut *tx, pod.id)
 			.await
 			.map_err(DbError::from)?;
-		if !keep_manifest {
+	}
+	if let Some(mut layer) = TaskLayer::objects()
+		.filter(TaskLayer::field_scratch_space_id().eq(space))
+		.filter(TaskLayer::field_task_id().eq(task))
+		.select_for_update()
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+	{
+		if preserve_result && layer.result_version_id.is_some() && layer.result_parked != Some(true)
+		{
+			layer.retained_version_id = None;
+			layer.retained_bytes = None;
 			TaskLayer::objects()
-				.delete_with_executor(&mut *tx, layer)
+				.save_with_executor(tx, &layer)
 				.await
 				.map_err(DbError::from)?;
-		}
-		bases::collect_versions(tx, space).await?;
-	} else if !preserve_result {
-		if let Some(layer) = TaskLayer::objects()
-			.filter(TaskLayer::field_scratch_space_id().eq(space))
-			.filter(TaskLayer::field_task_id().eq(task))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(DbError::from)?
-			.pop()
-		{
+		} else {
 			TaskLayer::objects()
 				.delete_with_executor(tx, layer.id)
 				.await
 				.map_err(DbError::from)?;
-			bases::collect_versions(tx, space).await?;
 		}
+		bases::collect_versions(tx, space).await?;
 	}
 	Ok(())
 }
@@ -207,7 +215,20 @@ pub(crate) async fn system_changes(
 	space: Uuid,
 	task: Uuid,
 ) -> Result<Vec<SystemChange>> {
-	let binding = existing(&mut **access.tx, space, task).await?;
+	let binding = match existing(&mut **access.tx, space, task).await {
+		Err(Error::NotFound(_))
+			if !TaskLayer::objects()
+				.filter(TaskLayer::field_scratch_space_id().eq(space))
+				.filter(TaskLayer::field_task_id().eq(task))
+				.all_with_executor(&mut **access.tx)
+				.await
+				.map_err(DbError::from)?
+				.is_empty() =>
+		{
+			return Ok(Vec::new());
+		}
+		result => result?,
+	};
 	let snapshot = super::snapshot::Snapshot {
 		runner: crate::bootstrap::operation_runner(store)?,
 		binding,

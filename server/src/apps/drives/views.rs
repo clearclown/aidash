@@ -200,6 +200,27 @@ async fn browse_inner(
 		let index_states = index::file_states(access.tx.as_mut(), &grant.tenant, &files).await?;
 		let (scratch_capacity_bytes, scratch_spaces) =
 			scratch_capacity(&mut access, &drive, &grant).await?;
+		let mut retained_bytes = 0u64;
+		if !scratch_spaces.is_empty() {
+			let query = reinhardt::query::Query::select()
+				.column("retained_bytes")
+				.from("execution_task_layers")
+				.and_where(db::col("tenant").eq(Expr::value(grant.tenant.as_str())))
+				.and_where(
+					db::col("scratch_space_id")
+						.is_in(scratch_spaces.iter().copied().map(Expr::value)),
+				)
+				.and_where(db::col("retained_bytes").is_not_null())
+				.to_owned();
+			#[derive(Deserialize)]
+			struct Retained {
+				retained_bytes: u64,
+			}
+			for layer in db::rows::<Retained>(access.tx.as_mut(), &query).await? {
+				retained_bytes = retained_bytes.saturating_add(layer.retained_bytes);
+			}
+		}
+
 		Ok((
 			Browse {
 				drive,
@@ -216,10 +237,11 @@ async fn browse_inner(
 				index_states,
 			},
 			scratch_spaces,
+			retained_bytes,
 		))
 	}
 	.await;
-	let (mut browse, spaces) = access.finish(result).await?;
+	let (mut browse, spaces, retained_bytes) = access.finish(result).await?;
 	// Ask the Runner after releasing the authority transaction. Missing or
 	// stopped Pods leave the live measurement unavailable.
 	if !spaces.is_empty()
@@ -229,7 +251,7 @@ async fn browse_inner(
 		browse.scratch_bytes =
 			stream::iter(spaces.into_iter().map(|space| runner.scratch_bytes(space)))
 				.buffer_unordered(4)
-				.try_fold(0_u64, |sum, bytes| {
+				.try_fold(retained_bytes, |sum, bytes| {
 					std::future::ready(Ok(sum.saturating_add(bytes)))
 				})
 				.await

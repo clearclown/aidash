@@ -6,6 +6,7 @@ use super::{
 };
 use crate::database::native::Transaction;
 use aidash_application::tenancy::TenancyScope;
+use aidash_domain::scratch::fold::children::{ChildConflict, diff};
 use aidash_domain::{
 	Run,
 	capabilities::Digest,
@@ -17,7 +18,7 @@ use reinhardt::query::{
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-async fn version(tx: &mut Transaction, id: Uuid) -> Result<SpaceBaseVersion> {
+pub(super) async fn version(tx: &mut Transaction, id: Uuid) -> Result<SpaceBaseVersion> {
 	SpaceBaseVersion::objects()
 		.filter(SpaceBaseVersion::field_id().eq(id))
 		.all_with_executor(&mut **tx)
@@ -29,7 +30,33 @@ async fn version(tx: &mut Transaction, id: Uuid) -> Result<SpaceBaseVersion> {
 async fn files(store: &Store, tenant: &str, row: &SpaceBaseVersion) -> Result<Files> {
 	fold::load_base(store, tenant, &row.digest, row.manifest_bytes as u64).await
 }
-async fn pending(tx: &mut Transaction, space: Uuid, parent: Uuid) -> Result<Vec<TaskLayer>> {
+/// Freeze pending results as clearable child leftovers on an unsuccessful ending.
+pub(crate) async fn park_pending(tx: &mut Transaction, task: &aidash_domain::Task) -> Result<()> {
+	let (_, space) = lock_thread_space(tx, task.thread_id).await?;
+	let parent = task.id;
+	let children = Query::select()
+		.column("id")
+		.from("tasks")
+		.and_where(Expr::col("parent_id").eq(Expr::value(parent)))
+		.to_owned();
+	crate::database::native::query(
+		&Query::update()
+			.table("execution_task_layers")
+			.value("result_parked", true)
+			.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.and_where(Expr::col("task_id").in_subquery(children))
+			.and_where(Expr::col("result_version_id").is_not_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(())
+}
+pub(super) async fn pending(
+	tx: &mut Transaction,
+	space: Uuid,
+	parent: Uuid,
+) -> Result<Vec<TaskLayer>> {
 	let children = Query::select()
 		.column("id")
 		.from("tasks")
@@ -42,6 +69,7 @@ async fn pending(tx: &mut Transaction, space: Uuid, parent: Uuid) -> Result<Vec<
 			.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
 			.and_where(Expr::col("task_id").in_subquery(children))
 			.and_where(Expr::col("result_version_id").is_not_null())
+			.and_where(Expr::col("result_parked").is_null())
 			.order_by("last_active_at", reinhardt::query::Order::Asc)
 			.order_by("id", reinhardt::query::Order::Asc)
 			.to_string(PostgresQueryBuilder),
@@ -58,10 +86,34 @@ async fn pending(tx: &mut Transaction, space: Uuid, parent: Uuid) -> Result<Vec<
 			.map_err(DbError::from)?
 			.pop()
 		{
-			result.push(layer);
+			if layer.result_version_id.is_none() || layer.result_parked == Some(true) {
+				continue;
+			}
+			let sequence = if layer.completion_sequence.is_some() {
+				layer.completion_sequence
+			} else {
+				// Results created before the sequence column still have a completion event.
+				crate::database::native::query_scalar::<i64>(
+					&Query::select()
+						.column("sequence")
+						.from("events")
+						.and_where(Expr::col("kind").eq("task.completed"))
+						.and_where(Expr::cust_with_values(
+							"data -> 'task' ->> 'id' = ?",
+							[layer.task_id.to_string()],
+						))
+						.order_by("sequence", reinhardt::query::Order::Desc)
+						.limit(1)
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **tx)
+				.await?
+			};
+			result.push((sequence, layer));
 		}
 	}
-	Ok(result)
+	result.sort_by_key(|(seq, _)| *seq);
+	Ok(result.into_iter().map(|(_, layer)| layer).collect())
 }
 
 async fn reconcile(
@@ -199,31 +251,40 @@ async fn patch(
 	Ok(())
 }
 
-async fn children(
+#[derive(Default)]
+pub(super) struct ChildFolds {
+	pub notices: Vec<String>,
+	pub conflicts: Vec<ChildConflict>,
+}
+
+pub(super) async fn children(
 	store: &Store,
 	tx: &mut Transaction,
 	tenant: &str,
 	pending: Vec<TaskLayer>,
 	current: &mut Files,
 	special: &BTreeSet<String>,
-) -> Result<Vec<String>> {
-	let mut notices = Vec::new();
+	finishing: bool,
+) -> Result<ChildFolds> {
+	let mut folds = ChildFolds::default();
 	for mut child in pending {
 		let before = version(tx, child.base_version_id).await?;
 		let after = version(tx, child.result_version_id.ok_or(Error::Forbidden)?).await?;
+		let incoming = files(store, tenant, &after).await?;
 		let conflicts = reconcile(
 			store,
 			tx,
 			tenant,
 			&files(store, tenant, &before).await?,
-			&files(store, tenant, &after).await?,
+			&incoming,
 			current,
 			true,
 			special,
 		)
 		.await?;
 		if !conflicts.is_empty() {
-			if let Some(receipt) = &mut child.cleanup_receipt
+			if !finishing
+				&& let Some(receipt) = &mut child.cleanup_receipt
 				&& let Some(paths) = receipt.0.as_object_mut()
 			{
 				for (path, _) in &conflicts {
@@ -239,7 +300,16 @@ async fn children(
 					.collect::<Vec<_>>()
 					.join("\n")
 			);
-			notices.push(notice.clone());
+			folds.notices.push(notice.clone());
+			folds
+				.conflicts
+				.extend(conflicts.into_iter().map(|(path, kind)| ChildConflict {
+					child: child.task_id,
+					child_content: incoming.get(&path).copied(),
+					parent_content: current.get(&path).copied(),
+					path,
+					kind,
+				}));
 			// Append once, atomically with consuming the result.
 			let key = Query::select()
 				.column("completion_key")
@@ -268,13 +338,14 @@ async fn children(
 			.execute(&mut **tx)
 			.await?;
 		}
-		if TaskPod::objects()
-			.filter(TaskPod::field_layer_id().eq(Some(child.id)))
-			.limit(1)
-			.all_with_executor(&mut **tx)
-			.await
-			.map_err(DbError::from)?
-			.is_empty()
+		if child.retained_version_id.is_none()
+			&& TaskPod::objects()
+				.filter(TaskPod::field_layer_id().eq(Some(child.id)))
+				.limit(1)
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(DbError::from)?
+				.is_empty()
 		{
 			TaskLayer::objects()
 				.delete_with_executor(&mut **tx, child.id)
@@ -289,7 +360,7 @@ async fn children(
 			.await
 			.map_err(DbError::from)?;
 	}
-	Ok(notices)
+	Ok(folds)
 }
 
 pub(super) async fn first(
@@ -298,6 +369,12 @@ pub(super) async fn first(
 	layer: &mut TaskLayer,
 	lower: &SpaceBaseVersion,
 ) -> Result<()> {
+	if inspection::task_info(&mut **tx, layer.task_id, false)
+		.await?
+		.is_some_and(|(_, s)| s.is_terminal())
+	{
+		return Ok(());
+	}
 	let waiting = pending(tx, layer.scratch_space_id, layer.task_id).await?;
 	if waiting.is_empty() {
 		return Ok(());
@@ -311,18 +388,13 @@ pub(super) async fn first(
 		waiting,
 		&mut view,
 		&BTreeSet::new(),
+		false,
 	)
 	.await?;
-	layer.stint_notices = Some(reinhardt::db::orm::Json(serde_json::to_value(notices)?));
+	layer.stint_notices = Some(reinhardt::db::orm::Json(serde_json::to_value(
+		notices.notices,
+	)?));
 	patch(store, tx, layer, diff(&before, &view)).await
-}
-
-fn diff(a: &Files, b: &Files) -> BTreeMap<String, Option<Digest>> {
-	a.keys()
-		.chain(b.keys())
-		.filter(|p| a.get(*p) != b.get(*p))
-		.map(|p| (p.clone(), b.get(p).copied()))
-		.collect()
 }
 
 pub(crate) async fn start(
@@ -344,6 +416,12 @@ pub(crate) async fn start(
 	};
 	if layer.last_stint_id == Some(stint) {
 		return notices(&layer);
+	}
+	if inspection::task_info(&mut *tx, run.task_id, true)
+		.await?
+		.is_some_and(|(_, s)| s.is_terminal())
+	{
+		return Ok(Vec::new());
 	}
 	let space = layer.scratch_space_id;
 	lock_space(&mut *tx, tenant, space).await?;
@@ -449,7 +527,11 @@ pub(crate) async fn start(
 				.await?
 				.id;
 			}
-			notices.extend(children(store, &mut tx, tenant, waiting, &mut next, &special).await?);
+			notices.extend(
+				children(store, &mut tx, tenant, waiting, &mut next, &special, false)
+					.await?
+					.notices,
+			);
 			let mut projected = next_lower;
 			for (p, d) in diff(&lower, &observed) {
 				if let Some(d) = d {

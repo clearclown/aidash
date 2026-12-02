@@ -58,6 +58,14 @@ pub struct TaskLayer {
 	#[field(null = true)]
 	pub result_version_id: Option<Uuid>,
 	#[field(null = true)]
+	pub result_parked: Option<bool>,
+	#[field(null = true)]
+	pub completion_sequence: Option<i64>,
+	#[field(null = true)]
+	pub retained_version_id: Option<Uuid>,
+	#[field(null = true)]
+	pub retained_bytes: Option<i64>,
+	#[field(null = true)]
 	pub last_stint_id: Option<Uuid>,
 	#[field(null = true)]
 	pub stint_notices: Option<Json<Value>>,

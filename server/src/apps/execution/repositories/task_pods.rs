@@ -142,6 +142,28 @@ async fn lock_space(tx: &mut dyn TransactionExecutor, tenant: &str, space: Uuid)
 	Ok(())
 }
 
+async fn lock_thread_space(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+) -> Result<(String, Uuid)> {
+	use reinhardt::query::{
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let location = crate::database::native::query(
+		&Query::select()
+			.columns(["tenant", "scratch_space_id"])
+			.from("threads")
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut **tx)
+	.await?;
+	let tenant: String = location.try_get("tenant")?;
+	let space: Uuid = location.try_get("scratch_space_id")?;
+	lock_space(&mut **tx, &tenant, space).await?;
+	Ok((tenant, space))
+}
+
 /// Returns None when capacity is occupied. A later worker turn can try again.
 pub(crate) async fn place(
 	store: &Store,
@@ -224,32 +246,16 @@ pub(crate) async fn place(
 		let version = base(store, tx, tenant, space).await?;
 		let (space_ancestor_id, version, inherited) =
 			fold::child_base(store, tx, tenant, space, task, version).await?;
-		let mut l = TaskLayer::build()
-			.id(pooled.map_or_else(Uuid::new_v4, |p| p.id))
-			.tenant(tenant.to_owned())
-			.scratch_space_id(space)
-			.task_id(task)
-			.task_generation(1)
-			.base_version_id(version.id)
-			.inherited_version_id(inherited.as_ref().map(|v| v.id))
-			.inherited_snapshot(inherited.as_ref().map(|v| {
-				reinhardt::db::orm::Json(
-					serde_json::json!({"id":v.id,"digest":v.digest,"manifest_bytes":v.manifest_bytes}),
-				)
-			}))
-			.space_ancestor_id(Some(space_ancestor_id))
-			.result_version_id(None)
-			.last_stint_id(None)
-			.stint_notices(None)
-			.cleanup_receipt(None)
-			.pruned_generation(None)
-			.prune_retry_at(None)
-			.patch_version_id(None)
-			.boot_patch(None)
-			.storage_bytes(size.storage_bytes as i64)
-			.last_active_at(now)
-			.stint_delta(None)
-			.finish();
+		let mut l = new_layer(
+			pooled.map_or_else(Uuid::new_v4, |p| p.id),
+			tenant,
+			space,
+			task,
+			space_ancestor_id,
+			&version,
+			inherited.as_ref(),
+			size.storage_bytes as i64,
+		);
 		stint::first(store, tx, &mut l, &version).await?;
 		TaskLayer::objects()
 			.insert_with_executor(&mut **tx, &l)
@@ -905,4 +911,46 @@ async fn current_deadline(store: &Store, fence: ExecutionFence, cleanup: bool) -
 		return Err(Error::Conflict("expired Task Pod lease".into()));
 	}
 	Ok(deadline.timestamp())
+}
+
+fn new_layer(
+	id: Uuid,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	space_ancestor_id: Uuid,
+	version: &SpaceBaseVersion,
+	inherited: Option<&SpaceBaseVersion>,
+	storage_bytes: i64,
+) -> TaskLayer {
+	TaskLayer::build()
+		.id(id)
+		.tenant(tenant.to_owned())
+		.scratch_space_id(space)
+		.task_id(task)
+		.task_generation(1)
+		.base_version_id(version.id)
+		.inherited_version_id(inherited.map(|v| v.id))
+		.inherited_snapshot(inherited.map(|v| {
+			reinhardt::db::orm::Json(
+				serde_json::json!({"id":v.id,"digest":v.digest,"manifest_bytes":v.manifest_bytes}),
+			)
+		}))
+		.space_ancestor_id(Some(space_ancestor_id))
+		.result_version_id(None)
+		.result_parked(None)
+		.completion_sequence(None)
+		.retained_version_id(None)
+		.retained_bytes(None)
+		.last_stint_id(None)
+		.stint_notices(None)
+		.cleanup_receipt(None)
+		.pruned_generation(None)
+		.prune_retry_at(None)
+		.patch_version_id(None)
+		.boot_patch(None)
+		.storage_bytes(storage_bytes)
+		.last_active_at(Utc::now())
+		.stint_delta(None)
+		.finish()
 }

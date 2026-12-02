@@ -1,4 +1,7 @@
 //! Which Task Layer paths can be published to a Space Base.
+
+pub mod children;
+
 use crate::agent_plugin::{PluginName, stdio_session::saved_data_directory};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
