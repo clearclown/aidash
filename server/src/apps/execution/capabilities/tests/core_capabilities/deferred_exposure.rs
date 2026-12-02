@@ -1938,5 +1938,94 @@ async fn a_run_whose_pinned_bindings_changed_fails_before_any_model_request(
 	let error = failed.error.as_deref().unwrap_or_default();
 	assert!(error.contains(reason), "{error}");
 	assert!(d.requests().is_empty(), "no model request was sent");
+
+#[rstest::rstest]
+#[tokio::test]
+async fn explicit_skill_source_delivers_attributed_data_until_approval_is_withdrawn(
+	#[future] deferred_fixture: Deferred,
+) {
+	let d = Box::pin(deferred_fixture).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let registry = &d.c.f.registry;
+	let mut source = registry
+		.get(&tenant, "fixture-skills", "1.0.0")
+		.await
+		.unwrap();
+	source.version = "1.1.0".into();
+	source.config["context_source"] = json!({
+		"provider":"aidash.native-context/1","operation":"skills","tools":{"read":[],"write":[],"detail":null},
+		"pin":{"policy":"always"},"volatility":"run"
+	});
+	let ids: BTreeSet<String> = source.config["source"]["attachments"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|item| item["skill_id"].as_str().unwrap().to_owned())
+		.collect();
+	register_approved(&d.c, json!(source)).await;
+
+	let mut agent = registry.get(&tenant, "research", LEGACY).await.unwrap();
+	agent.version = "2.1.0".into();
+	agent.binding_normalization = None;
+	let binding = agent.config["bindings"]
+		.as_array_mut()
+		.unwrap()
+		.iter_mut()
+		.find(|binding| binding["target"]["id"] == "fixture-skills")
+		.unwrap();
+	binding["target"]["version"] = json!(source.version);
+	register_approved(&d.c, json!(agent)).await;
+	let mut policy = d.c.policy.clone();
+	let node = aidash_domain::nodes::NodeAddress::derived(d.c.f.config.deployment.as_str(), "acme");
+	policy["subjects"][aidash_server::domain::qualified_agent(&node, "research", &agent.version)] =
+		json!({"kind":"agent","node":node.node});
+	common::replace_policy(&d.c.f.store, "acme", policy).await;
+	d.script(|_, context| {
+		if events(context).is_empty() {
+			Reply::Call("skill_list", json!({}))
+		} else {
+			Reply::Text("Read the available Skills.")
+		}
+	});
+
+	let run = d.delegate(d.c.task, &agent.version).await;
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+	while d.requests().await.is_empty() {
+		d.step().await;
+		assert!(tokio::time::Instant::now() < deadline, "no first inference");
+	}
+	let requests = d.requests().await;
+	assert_eq!(requests.len(), 1);
+	let first = &requests[0];
+	let context = common::captured_context(first);
+	let sources = context["snapshot"]["context_sources"].as_array().unwrap();
+	let mut seen = BTreeSet::new();
+	for item in sources
+		.iter()
+		.filter(|item| item["provenance"]["identity"]["source"]["id"] == source.id)
+	{
+		assert_eq!(
+			item["provenance"]["identity"]["source"]["version"],
+			source.version
+		);
+		assert_eq!(item["trust"], "data");
+		let metadata: Value = serde_json::from_str(item["content"].as_str().unwrap()).unwrap();
+		let id = metadata["skill_id"].as_str().unwrap();
+		assert!(seen.insert(id.to_owned()), "duplicate Skill {id}");
+		assert!(!instructions(first).contains(id));
+	}
+	assert_eq!(seen, ids);
+	assert!(instructions(first).contains(GUIDE_BODY));
+
+	let (status, revoked) = common::post(&d.c.app, &d.c.token, "/api/authorization/acme/catalog",
+		json!({"node":node.node,"entry":{"id":source.id,"version":source.version},"expected_revision":1,"enabled":false})).await;
+	assert_eq!(status, 200, "{revoked}");
+	let ended = d.drive(run.id).await;
+	assert_ne!(ended.phase(), RunPhase::Completed);
+	assert_eq!(
+		d.requests().await.len(),
+		1,
+		"no inference with withdrawn Skill data"
+	);
 	d.close().await;
 }

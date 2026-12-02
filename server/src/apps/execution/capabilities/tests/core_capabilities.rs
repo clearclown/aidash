@@ -722,6 +722,24 @@ async fn only_the_requester_can_steer_with_an_idempotent_request(
 			.is_empty(),
 		"another requester cannot steer a privileged Run"
 	);
+	// The requester may correct a refused input and reuse its idempotency key.
+	let mut invalid = steer.clone();
+	invalid["read_pages"] = json!(["https://example.com/page", "https://example.com/page"]);
+	let (status, denied) = request(&c.app, &c.token, "POST", &steer_path, invalid).await;
+	assert_eq!(status, 400, "{denied}");
+	assert!(
+		denied
+			.to_string()
+			.contains("a page is requested more than once"),
+		"{denied}"
+	);
+	assert!(
+		c.f.store
+			.run_inputs(&TEST_FIXTURE, run.id)
+			.await
+			.unwrap()
+			.is_empty()
+	);
 	let (status, result) = request(&c.app, &c.token, "POST", &steer_path, steer.clone()).await;
 	assert_eq!(status, 200, "{result}");
 	assert_eq!(
