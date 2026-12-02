@@ -180,6 +180,10 @@ name = "research_pdf"
 path = "src/apps/execution/tests/research_pdf.rs"
 
 [[test]]
+name = "page_reading"
+path = "src/apps/execution/tests/page_reading.rs"
+
+[[test]]
 name = "decision_journal"
 path = "src/apps/execution/tests/decision_journal.rs"
 

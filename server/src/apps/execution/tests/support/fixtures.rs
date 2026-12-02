@@ -1337,13 +1337,16 @@ pub fn execution_database(
 pub fn runtime(execution_database: DatabaseFuture, http_client: reqwest::Client) -> RuntimeFuture {
 	async move {
 		let database = execution_database.await;
-		// The deterministic research fixture provider never leaves the Node.
-		aidash_server::research::configure(
-			&serde_json::from_value(json!({"page_reading": false, "fixture": true, "brave": null}))
-				.unwrap(),
-			&reinhardt::conf::settings::profile::Profile::Development,
-		)
-		.unwrap();
+		// Establish the fixture default once. The page-reading target opts in
+		// after its first fixture starts, including when fixtures run concurrently.
+		static RESEARCH_DEFAULT: std::sync::Once = std::sync::Once::new();
+		RESEARCH_DEFAULT.call_once(|| {
+			aidash_server::research::configure(
+				&serde_json::from_value(json!({"page_reading": false})).unwrap(),
+				&reinhardt::conf::settings::profile::Profile::Development,
+			)
+			.unwrap();
+		});
 
 		let store = database
 			.environment

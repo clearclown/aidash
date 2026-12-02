@@ -694,6 +694,94 @@ async fn media_upload_validates_decoded_content_and_records_measurements(
 	assert_eq!(refusal["error"], "MEDIA_UNDECODABLE");
 }
 
+/// Compressed audio is decoded before it is stored: each supported container
+/// records its decoded duration, and bytes that do not decode as the declared
+/// type are refused without a row (#602).
+#[rstest::rstest]
+#[tokio::test]
+async fn compressed_audio_is_decoded_and_measured_and_mislabelled_media_is_refused(
+	#[future] scoped_channel: ScopedChannel,
+) {
+	// Arrange
+	let ScopedChannel {
+		app, token, thread, ..
+	} = Box::pin(scoped_channel).await;
+	let send = async |mime: &str, bytes: &[u8]| {
+		let id = tus_upload(&app, &token, "sample", mime, bytes).await;
+		attach(&app, &token, &thread, &id, None).await
+	};
+	macro_rules! fixture {
+		($name:literal) => {
+			include_bytes!(concat!(
+				"../../../../../crates/aidash-integrations/src/media/fixtures/",
+				$name
+			))
+			.as_slice()
+		};
+	}
+	let supported = [
+		("audio/mpeg", fixture!("short.mp3")),
+		("audio/flac", fixture!("short.flac")),
+		("audio/ogg", fixture!("short.ogg")),
+		("audio/aac", fixture!("short.aac")),
+		("audio/mp4", fixture!("short.m4a")),
+		("audio/ogg", fixture!("short-opus.ogg")),
+		("audio/webm", fixture!("short-opus.webm")),
+	];
+
+	let count = async || -> i64 {
+		sqlx::query_scalar("SELECT count(*) FROM channel_attachments")
+			.fetch_one(app.runtime.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	};
+	let before = count().await;
+
+	// Act
+	let mut stored = Vec::new();
+	for (mime, bytes) in supported {
+		let (status, body) = send(mime, bytes).await;
+		assert_eq!(status, 200, "{mime}: {body}");
+		stored.push((mime, body["id"].as_str().unwrap().parse::<Uuid>().unwrap()));
+	}
+	let refused = [
+		send("audio/flac", fixture!("short.mp3")).await,
+		send("audio/mpeg", b"ID3 but not audio at all").await,
+		send("audio/x-unknown", fixture!("short.mp3")).await,
+		send(
+			"image/jpeg",
+			include_bytes!("../../execution/tests/support/media/pixel.png"),
+		)
+		.await,
+		send("image/bmp", b"BM not supported").await,
+	];
+
+	// Assert
+	for (mime, id) in stored {
+		let (duration, width): (Option<i64>, Option<i32>) =
+			sqlx::query_as("SELECT duration_ms, width FROM channel_attachments WHERE id = $1")
+				.bind(id)
+				.fetch_one(app.runtime.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		// The fixtures contain about 100 ms of audio, with codec padding.
+		assert!(
+			duration.is_some_and(|ms| (80..=160).contains(&ms)),
+			"{mime}: {duration:?}"
+		);
+		assert_eq!(width, None, "{mime}");
+	}
+	for (status, refusal) in refused {
+		assert_eq!(status, 400, "{refusal}");
+		assert_eq!(refusal["error"], "MEDIA_UNDECODABLE", "{refusal}");
+	}
+	assert_eq!(
+		count().await - before,
+		7,
+		"only the decodable uploads are stored"
+	);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn startup_grandfathers_legacy_attachments_above_retained_limit(
