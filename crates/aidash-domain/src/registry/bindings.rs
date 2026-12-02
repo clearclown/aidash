@@ -671,7 +671,7 @@ impl QualifiedRef {
 				| "file_search" | "task_create" | "task_delegate" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "memory_mutate" | "task_assign" | "workspace_wait"
-				| "duty_create" | "duty_update" => "1.1.0",
+				| "duty_create" | "duty_update" | "human_request" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),

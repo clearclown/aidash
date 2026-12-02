@@ -27,6 +27,7 @@ fn compare_develop_builtin_declarations() {
 		.chain(legacy_file_entries(&validation, NODE).unwrap())
 		.chain(pre_scratch_entries(&validation, NODE).unwrap())
 		.chain(legacy_task_model_entries(&validation, NODE).unwrap())
+		.chain(legacy_human_entries(&validation, NODE).unwrap())
 		.collect::<Vec<_>>();
 	let mut seen = std::collections::BTreeSet::new();
 	let mut changed = vec![];
@@ -81,6 +82,7 @@ fn compare_develop_builtin_declarations() {
 		changed,
 		[
 			"aidash.workspace_read",
+			"aidash.human_request",
 			"aidash.workspace_observe",
 			"aidash.workspace_search",
 			"aidash.workspace_wait",

@@ -405,6 +405,22 @@ pub fn legacy_task_model_entries(
 	Ok(legacy)
 }
 
+/// The human request before a Topology could address a person Participant
+/// (stage 3 of #1271). Its schema had no `participant` field.
+pub fn legacy_human_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
+	let mut old = entries(validation, node)?
+		.into_iter()
+		.filter(|entry| entry.id == "aidash.human_request")
+		.collect::<Vec<_>>();
+	for entry in &mut old {
+		entry.version = "1.0.0".into();
+		if let Some(properties) = entry.schema["properties"].as_object_mut() {
+			properties.remove("participant");
+		}
+	}
+	Ok(old)
+}
+
 /// The Node's system definitions, including the private roles used to build
 /// Binding snapshots for built-in Memory.
 pub fn declarations(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
@@ -428,6 +444,7 @@ pub fn pinned_declarations(
 		.chain(legacy_goal_entries(validation, node)?)
 		.chain(legacy_journal_entries(validation, node)?)
 		.chain(legacy_task_model_entries(validation, node)?)
+		.chain(legacy_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?))
 }
@@ -545,6 +562,7 @@ pub async fn seed(
 		.chain(legacy_goal_entries(validation, node)?)
 		.chain(legacy_journal_entries(validation, node)?)
 		.chain(legacy_task_model_entries(validation, node)?)
+		.chain(legacy_human_entries(validation, node)?)
 		.chain(legacy_file_entries(validation, node)?)
 		.chain(pre_scratch_entries(validation, node)?)
 		.chain(offered)
