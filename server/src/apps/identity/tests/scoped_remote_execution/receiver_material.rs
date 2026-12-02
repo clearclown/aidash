@@ -461,7 +461,7 @@ async fn a_list_holder_can_answer_a_real_remote_tool_ask(
 	assert_eq!(ask["side"], if home { "home" } else { "receiver" });
 	assert_eq!(ask["call"], paused.key);
 	let answer = format!("{asks}/{id}/answer");
-	let response = json!({"choice":choice,"key":"thread_message","call":paused.key});
+	let mut response = json!({"choice":choice,"key":"thread_message","call":paused.key});
 
 	let (status, stale) = administrator
 		.send(
@@ -505,6 +505,26 @@ async fn a_list_holder_can_answer_a_real_remote_tool_ask(
 	assert_eq!(p.run().await.control.as_str(), "PAUSED");
 	common::replace_policy(&local.store, "acme", policy.clone()).await;
 
+	if choice == "add" {
+		response["pattern"] = json!("task_*");
+		let (status, refused) = administrator.send("POST", &answer, response.clone()).await;
+		assert_eq!(status, 400, "{refused}");
+		assert_eq!(
+			refused["error"],
+			"the pattern has to match the tool that is asked about"
+		);
+		let still_waiting = p.run().await;
+		assert_eq!(still_waiting.control.as_str(), "PAUSED");
+		assert_eq!(
+			still_waiting.recovery.paused_call,
+			waiting.recovery.paused_call
+		);
+		let (status, unchanged) = administrator.send("GET", &asks, Value::Null).await;
+		assert_eq!(status, 200, "{unchanged}");
+		assert_eq!(unchanged, listed);
+		response["pattern"] = json!("  thread_m*age  ");
+	}
+
 	let (status, answered) = administrator.send("POST", &answer, response).await;
 	assert_eq!(status, 200, "{answered}");
 	assert_eq!(answered["choice"], choice);
@@ -520,7 +540,15 @@ async fn a_list_holder_can_answer_a_real_remote_tool_ask(
 	.unwrap();
 	let list = if home { &request["tools"] } else { &allowance };
 	let key = json!("thread_message");
-	assert_eq!(list.as_array().unwrap().contains(&key), choice == "add");
+	assert!(!list.as_array().unwrap().contains(&key), "{list}");
+	assert!(
+		!list.as_array().unwrap().contains(&json!("task_*")),
+		"{list}"
+	);
+	assert_eq!(
+		list.as_array().unwrap().contains(&json!("thread_m*age")),
+		choice == "add"
+	);
 	assert_eq!(block.as_array().unwrap().contains(&key), choice == "block");
 	let additions_sql = if home {
 		"SELECT COALESCE(tool_request_additions, '[]'::jsonb) FROM authorization_remote_grants WHERE id = $1"
