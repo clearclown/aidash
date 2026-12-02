@@ -87,7 +87,7 @@ async fn a_provider_tool_binding_pins_caps_within_limits_on_an_eligible_openrout
 	// Act + Assert: each refusal names why, and nothing is stored for it.
 	refused(
 		register(&owner, agent("no-caps", "router-chat", "web_search", None)).await,
-		"PROVIDER_TOOL_PARAMETERS",
+		"PROVIDER_TOOL_PARAMETERS: openrouter:web_search: missing provider_tool object",
 	);
 	for (id, narrow) in [
 		("too-many-calls", search(9, valid.clone())),
@@ -333,6 +333,255 @@ async fn a_risky_provider_tool_is_approved_only_with_its_disclosure_acknowledged
 		assert!(
 			row["history"].as_array().unwrap().is_empty(),
 			"the refused {id} approval has no history"
+		);
+	}
+}
+
+/// Configure the fixture's Secret Store so an OpenRouter Provider Credential model is admissible.
+async fn provider_credentials(fixture: &mut EndpointFixture) {
+	let key = tempfile::NamedTempFile::new().unwrap();
+	std::fs::write(key.path(), "11".repeat(32)).unwrap();
+	aidash_server::bootstrap::configure_provider_credentials(
+		&mut fixture.runtime.store,
+		&serde_json::from_value(json!({
+			"store":{"kind":"postgres","master_key":{"file":key.path()}},
+			"fingerprint_key":{"file":key.path()}
+		}))
+		.unwrap(),
+	)
+	.await
+	.unwrap();
+	fixture.runtime.registry = fixture
+		.runtime
+		.registry
+		.clone()
+		.with_provider_credentials(true);
+	fixture.context.set_singleton(fixture.runtime.clone());
+}
+
+#[rstest]
+#[tokio::test]
+async fn every_provider_tool_accepts_only_its_own_bounded_parameters(
+	#[future] endpoint: EndpointFixture,
+) {
+	// Arrange: an OpenRouter Provider Credential model of each wire API.
+	let mut fixture = endpoint.await;
+	provider_credentials(&mut fixture).await;
+	let (owner, _) = tenant(&fixture).await;
+	for (id, config) in [
+		("router-chat", openrouter("chat")),
+		("router-responses", openrouter("responses")),
+	] {
+		let (status, body) = register(&owner, model(id, config)).await;
+		assert_eq!(status, 200, "{body}");
+	}
+
+	// Act + Assert: one valid Binding per Provider tool.
+	let valid = [
+		(
+			"web_fetch",
+			"router-chat",
+			search(
+				3,
+				json!({"engine":"exa","max_content_tokens":8192,"allowed_domains":["docs.example.com"]}),
+			),
+		),
+		(
+			"datetime",
+			"router-chat",
+			search(3, json!({"timezone":"Asia/Tokyo"})),
+		),
+		(
+			"fusion",
+			"router-chat",
+			search(
+				3,
+				json!({"analysis_models":["openai/gpt-4.1-mini"],"model":"openai/gpt-4.1",
+					"max_tool_calls":2,"max_completion_tokens":4096}),
+			),
+		),
+		(
+			"tool_search",
+			"router-responses",
+			search(3, json!({"max_results":5})),
+		),
+		(
+			"experimental__search_models",
+			"router-responses",
+			search(3, json!({"max_results":5})),
+		),
+		(
+			"subagent",
+			"router-responses",
+			search(
+				2,
+				json!({"model":"openai/gpt-4.1-mini","max_completion_tokens":1024,
+					"max_tool_calls":2,"tools":[],"inherit_functions":false}),
+			),
+		),
+		(
+			"shell",
+			"router-responses",
+			search(
+				3,
+				json!({"engine":"openrouter","environment":{"type":"container_reference",
+					"network_policy":{"type":"allowlist","allowed_domains":["example.com"]}}}),
+			),
+		),
+	];
+	for (tool, model, narrow) in valid {
+		let id = format!("valid-{tool}");
+		let (status, body) = register(&owner, agent(&id, model, tool, Some(narrow))).await;
+		assert_eq!(status, 200, "{tool}: {body}");
+	}
+
+	// Each tool refuses fields and bounds it does not declare.
+	for (index, (tool, model, narrow)) in [
+		(
+			"web_fetch",
+			"router-chat",
+			search(3, json!({"engine":"exa"})),
+		),
+		(
+			"web_fetch",
+			"router-chat",
+			search(3, json!({"engine":"google","max_content_tokens":8192})),
+		),
+		(
+			"web_fetch",
+			"router-chat",
+			search(3, json!({"engine":"exa","max_content_tokens":16385})),
+		),
+		(
+			"web_fetch",
+			"router-chat",
+			search(
+				3,
+				json!({"engine":"exa","max_content_tokens":8192,"allowed_domains":[]}),
+			),
+		),
+		(
+			"web_fetch",
+			"router-chat",
+			search(
+				3,
+				json!({"engine":"exa","max_content_tokens":8192,"blocked_domains":["bad/domain"]}),
+			),
+		),
+		(
+			"datetime",
+			"router-chat",
+			search(3, json!({"timezone":"bad timezone"})),
+		),
+		("datetime", "router-chat", search(3, json!({"timezone":""}))),
+		(
+			"fusion",
+			"router-chat",
+			search(
+				3,
+				json!({"analysis_models":[],"model":"openai/gpt-4.1",
+					"max_tool_calls":2,"max_completion_tokens":4096}),
+			),
+		),
+		(
+			"fusion",
+			"router-chat",
+			search(
+				3,
+				json!({"analysis_models":["openai/gpt-4.1-mini"],"model":"openrouter/gpt-4.1",
+					"max_tool_calls":2,"max_completion_tokens":4096}),
+			),
+		),
+		(
+			"fusion",
+			"router-chat",
+			search(
+				3,
+				json!({"analysis_models":["openai/gpt-4.1-mini"],"model":"openai/gpt-4.1",
+					"max_tool_calls":0,"max_completion_tokens":4096}),
+			),
+		),
+		(
+			"tool_search",
+			"router-responses",
+			search(3, json!({"max_results":11})),
+		),
+		(
+			"advisor",
+			"router-responses",
+			search(
+				2,
+				json!({"model":"openai/gpt-4.1-mini","max_completion_tokens":1024,
+					"forward_transcript":false,"stream":true}),
+			),
+		),
+		(
+			"subagent",
+			"router-responses",
+			search(
+				2,
+				json!({"model":"openai/gpt-4.1-mini","max_completion_tokens":1024,
+					"max_tool_calls":2,"tools":["web_search"],"inherit_functions":false}),
+			),
+		),
+		(
+			"shell",
+			"router-responses",
+			search(
+				3,
+				json!({"engine":"anthropic","environment":{"type":"container_reference",
+					"network_policy":{"type":"disabled"}}}),
+			),
+		),
+		(
+			"shell",
+			"router-responses",
+			search(
+				3,
+				json!({"engine":"openrouter","environment":{"type":"container",
+					"network_policy":{"type":"disabled"}}}),
+			),
+		),
+	]
+	.into_iter()
+	.enumerate()
+	{
+		let id = format!("invalid-{index}");
+		refused(
+			register(&owner, agent(&id, model, tool, Some(narrow))).await,
+			"PROVIDER_TOOL_PARAMETERS",
+		);
+	}
+	// The network policy has its own closed shape and exact lowercase hostnames.
+	for (index, policy) in [
+		json!({"type":"disabled","extra":true}),
+		json!({"type":"allowlist","allowed_domains":[]}),
+		json!({"type":"allowlist","allowed_domains":["EXAMPLE.com"]}),
+		json!({"type":"allowlist","allowed_domains":["-bad.example"]}),
+		json!({"type":"allowlist","allowed_domains":(0..33)
+			.map(|index| format!("host{index}.example"))
+			.collect::<Vec<_>>()}),
+	]
+	.into_iter()
+	.enumerate()
+	{
+		let id = format!("invalid-network-{index}");
+		refused(
+			register(
+				&owner,
+				agent(
+					&id,
+					"router-responses",
+					"shell",
+					Some(search(
+						3,
+						json!({"engine":"openrouter","environment":{"type":"container_reference",
+							"network_policy":policy}}),
+					)),
+				),
+			)
+			.await,
+			"PROVIDER_TOOL_NETWORK",
 		);
 	}
 }
