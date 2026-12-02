@@ -383,6 +383,9 @@ fn the_state_names_its_deployment_and_no_node(document: Value) {
 fn openapi_retains_dashboard_component_names(document: Value) {
 	let schemas = &document["components"]["schemas"];
 	for (schema, fields) in [
+		("Thread", &["created_at", "title"][..]),
+		("Draft", &["documents", "entry"][..]),
+		("Participant", &["agent"][..]),
 		(
 			"KanbanCard",
 			&["number", "conducted", "shape", "participant_count"][..],
