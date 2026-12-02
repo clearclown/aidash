@@ -239,12 +239,12 @@ class Runner(AllocationJournal):
         self.recover(resume=self.proven)
         from task_pods import TaskPods
         self.task_pods = TaskPods(self)
-        self.execution_pods.recover_commands()
         if self.proven:
             self.activate_execution_pods()
         else:
             # Execution Pods stay unadmitted: commands already running are watched, none are accepted.
             self.execution_pods.admission_error = 'Runner isolation proof failed: ' + proof_failure
+        self.task_pods.start_monitor()
         threading.Thread(target=self.allocation_loop, daemon=True).start()
         threading.Thread(target=self.uncertain_output_loop, daemon=True).start()
 
@@ -463,7 +463,7 @@ class Runner(AllocationJournal):
                     self.execution_pods.config[key] = config[key]
 
     def activate_execution_pods(self):
-        """Enable v2 only after a disposable Pod passes its complete admission."""
+        """Enable Task Pods after a disposable placement passes admission."""
         config = self.execution_pods.config
         self.execution_pods.admission_error = 'Execution Pods are disabled'
         if not config.get('enabled'):
@@ -1970,8 +1970,6 @@ def main():
         profile = json.loads(Path(os.environ["AIDASH_CAPABILITY_PROFILE"]).read_bytes())
         config = dict(profile, **profile["runner"])
         runner = Runner(config)
-        runner.execution_pods.start_idle_monitor()
-        runner.task_pods.start_monitor()
         server = ThreadingHTTPServer((config["listen_host"], config["listen_port"]), Handler)
         server.runner = runner
         server.serve_forever()

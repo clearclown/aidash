@@ -1,4 +1,4 @@
-//! Operator diagnostic for starting a Scratch Space's Execution Pod.
+//! Operator diagnostic for starting an assigned Task's Execution Pod.
 use crate::apps::{
 	execution::repositories::scope_egress::ScratchAuthority, workspaces::repositories::scratch,
 };
@@ -98,6 +98,26 @@ async fn run(
 	task: Uuid,
 	bytes: Option<u64>,
 ) -> Result<&'static str> {
+	let mut waiting = false;
+	loop {
+		if let Some(result) = try_place(store, policy, id, task, bytes).await? {
+			return Ok(result);
+		}
+		if !waiting {
+			eprintln!("Waiting for Task Pod capacity");
+			waiting = true;
+		}
+		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+	}
+}
+
+async fn try_place(
+	store: &Store,
+	policy: &ScratchOperatorPolicy,
+	id: Uuid,
+	task: Uuid,
+	bytes: Option<u64>,
+) -> Result<Option<&'static str>> {
 	let tenant = scratch::tenant_by_id(&store.pool, id).await?;
 	let mut tx = store.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
 	let space = scratch::read(&mut *tx, &tenant, id)
@@ -140,16 +160,19 @@ async fn run(
 	if let Some(bytes) = bytes {
 		task_pods::expand(&mut *tx, &tenant, id, task, bytes, settings.capacity_bytes).await?;
 	}
-	let binding = task_pods::place(store, &mut tx, &tenant, id, task, &settings)
-		.await?
-		.ok_or(Error::QueueLimit)?;
+	let Some(binding) = task_pods::place(store, &mut tx, &tenant, id, task, &settings).await?
+	else {
+		// Commit any pool retirement or successful PVC expansion before waiting.
+		tx.commit().await?;
+		return Ok(None);
+	};
 	let size = aidash_domain::scratch::execution_pod::PodCapacity::default();
 	settings.cpu = size.cpu_millis / 1000;
 	settings.memory_bytes = size.memory_bytes;
 	settings.capacity_bytes = task_pods::layer_bytes(&mut *tx, binding.layer_id).await?;
 	tx.commit().await?;
 	let runner = task_pods::bound_runner(store, &tenant, binding).await?;
-	ensure_output(&runner, &settings).await
+	ensure_output(&runner, &settings).await.map(Some)
 }
 
 pub(crate) fn pod_settings(
