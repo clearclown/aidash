@@ -310,6 +310,7 @@ def prune_layer(volume, receipt):
     paths = json.load(receipt)
     if not isinstance(paths, dict):
         raise ValueError('invalid Fold cleanup receipt')
+    paths = {'work/' + name: entry for name, entry in paths.items()}
     checked_links = {}
 
     def visit(parent, prefix):
@@ -350,14 +351,7 @@ def prune_layer(volume, receipt):
         shutil.rmtree(inherited)
     upper = os.open(volume / 'upper', os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        try:
-            work = os.open('work', os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=upper)
-        except (FileNotFoundError, NotADirectoryError):
-            return
-        try:
-            visit(work, '')
-        finally:
-            os.close(work)
+        visit(upper, '')
     finally:
         os.close(upper)
 

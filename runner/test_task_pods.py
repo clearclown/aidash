@@ -583,6 +583,7 @@ class TaskLayerFoldTests(TestCase):
             'work/shared/accepted': b'published', 'work/shared/edited': b'later',
             'work/shared/touched': b'published', 'work/shared/conflict': b'mine', 'work/threads/t/ignored': b'private',
             'work/threads/t/build/object': b'regenerable', 'etc/tool': b'installed',
+            'home/agent/.cache/entry': b'regenerable',
         }
         for name, data in files.items():
             path = self.root / 'upper' / name
@@ -596,7 +597,7 @@ class TaskLayerFoldTests(TestCase):
             prune_layer(self.root, io.BytesIO(json.dumps(receipt).encode()))
         for name, data in files.items():
             path = self.root / 'upper' / name
-            if name in ('work/shared/accepted', 'work/threads/t/build/object'):
+            if name in ('work/shared/accepted', 'work/threads/t/build/object', 'home/agent/.cache/entry'):
                 self.assertFalse(path.exists())
             else:
                 self.assertEqual(path.read_bytes(), data)
