@@ -31,11 +31,9 @@ impl ThreadReadPolicy for Requester<'_> {
 		&self.environment
 	}
 	fn person(&self) -> bool {
-		self.policy
-			.bundle
-			.subjects
-			.get(&self.subject)
-			.is_some_and(|s| s.kind == aidash_domain::policy::SubjectKind::User)
+		// This is the Thread requester's direct view. The execution grant
+		// independently authorizes the bank and cannot inherit this fallback.
+		true
 	}
 	async fn node_for_read(&mut self, _: Uuid) -> aidash_application::Result<Resource> {
 		let node = nodes::get_live(self.tx, self.tenant, &self.node).await?;

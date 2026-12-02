@@ -268,7 +268,7 @@ pub(crate) async fn require_unit(
 }
 
 async fn request_scoped(lease: &mut super::access::Lease<'_>, id: Uuid) -> Result<bool> {
-	Ok(native::query_scalar(
+	native::query_scalar(
 		&Query::select()
 			.column(Alias::new("request_scoped"))
 			.from(Alias::new("memory_units"))
@@ -276,7 +276,7 @@ async fn request_scoped(lease: &mut super::access::Lease<'_>, id: Uuid) -> Resul
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_one(&mut **lease.tx())
-	.await?)
+	.await
 }
 
 #[cfg(test)]
