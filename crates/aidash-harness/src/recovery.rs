@@ -61,17 +61,30 @@ fn track_outage<'a>(run: &'a mut Run, service: &str, now: DateTime<Utc>) -> &'a 
 /// and before its step runs. The Run then keeps what it waits for: an Outage
 /// Wait moves its next check and names the service failing now, and any other
 /// wait keeps its state while its wake-up is held until that check.
-async fn wait_outage(
-	store: &dyn ExecutionRecoveryStore,
-	run: &mut Run,
-	token: Uuid,
-	service: &str,
+/// What a caller waits on: the dependency, its cadence, whether the short
+/// retries are spent, and the cause and owner the requester should see.
+struct OutageWait<'a> {
+	service: &'a str,
 	cadence: OutageCadence,
 	short_retries_exhausted: bool,
 	cause: Option<String>,
 	asked: Option<String>,
+}
+
+async fn wait_outage(
+	store: &dyn ExecutionRecoveryStore,
+	run: &mut Run,
+	token: Uuid,
+	wait: OutageWait<'_>,
 	now: DateTime<Utc>,
 ) -> Result<bool> {
+	let OutageWait {
+		service,
+		cadence,
+		short_retries_exhausted,
+		cause,
+		asked,
+	} = wait;
 	let outage = track_outage(run, service, now);
 	let started_at = outage.started_at;
 	let Some(wake_at) = cadence.next_wake(started_at, now) else {
@@ -220,11 +233,13 @@ pub async fn recover(
 				store,
 				&mut current,
 				token,
-				SEMANTIC_CONTEXT_OUTAGE,
-				OutageCadence::Service,
-				true,
-				Some("the semantic context service is unavailable".to_owned()),
-				None,
+				OutageWait {
+					service: SEMANTIC_CONTEXT_OUTAGE,
+					cadence: OutageCadence::Service,
+					short_retries_exhausted: true,
+					cause: Some("the semantic context service is unavailable".to_owned()),
+					asked: None,
+				},
 				now,
 			)
 			.await?
@@ -266,11 +281,13 @@ pub async fn recover(
 				store,
 				&mut current,
 				token,
-				DECIDER,
-				OutageCadence::Service,
-				false,
-				Some("every Decider Route is unavailable".to_owned()),
-				None,
+				OutageWait {
+					service: DECIDER,
+					cadence: OutageCadence::Service,
+					short_retries_exhausted: false,
+					cause: Some("every Decider Route is unavailable".to_owned()),
+					asked: None,
+				},
 				now,
 			)
 			.await?
@@ -301,11 +318,13 @@ pub async fn recover(
 			store,
 			&mut current,
 			token,
-			&service,
-			OutageCadence::Service,
-			false,
-			Some(failure.message()),
-			None,
+			OutageWait {
+				service: &service,
+				cadence: OutageCadence::Service,
+				short_retries_exhausted: false,
+				cause: Some(failure.message()),
+				asked: None,
+			},
 			now,
 		)
 		.await?
@@ -411,11 +430,13 @@ pub async fn recover(
 			store,
 			&mut current,
 			token,
-			service,
-			OutageCadence::Service,
-			true,
-			Some(failure.message()),
-			None,
+			OutageWait {
+				service,
+				cadence: OutageCadence::Service,
+				short_retries_exhausted: true,
+				cause: Some(failure.message()),
+				asked: None,
+			},
 			now,
 		)
 		.await?
@@ -440,11 +461,13 @@ pub async fn recover(
 				store,
 				&mut current,
 				token,
-				BUDGET,
-				OutageCadence::Budget,
-				false,
-				Some(message.clone()),
-				None,
+				OutageWait {
+					service: BUDGET,
+					cadence: OutageCadence::Budget,
+					short_retries_exhausted: false,
+					cause: Some(message.clone()),
+					asked: None,
+				},
 				now,
 			)
 			.await?
@@ -461,11 +484,13 @@ pub async fn recover(
 			store,
 			&mut current,
 			token,
-			PLAN_ALLOWANCE,
-			OutageCadence::PlanAllowance,
-			false,
-			Some(message.clone()),
-			None,
+			OutageWait {
+				service: PLAN_ALLOWANCE,
+				cadence: OutageCadence::PlanAllowance,
+				short_retries_exhausted: false,
+				cause: Some(message.clone()),
+				asked: None,
+			},
 			now,
 		)
 		.await?
