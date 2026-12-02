@@ -763,17 +763,20 @@ pub async fn read(scope: &mut dyn FileScopePort, area: &Area, input: FileRead) -
 			"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Reference files".into(),
 		));
 	}
-	let offset = input.offset.unwrap_or(0);
+	let requested = input.offset.unwrap_or(0);
+	let offset = requested.min(usize::try_from(file.size).unwrap_or(usize::MAX));
+	let read_start = offset.saturating_sub(3);
 	// A larger request reads the Run's most; `truncated` and `next_offset` say
 	// where the rest starts (#1168 decision 9).
 	let read_bytes = scope.limits()?.read_bytes;
 	let limit = input.max_bytes.unwrap_or(read_bytes).min(read_bytes);
-	if limit == 0 || offset as u64 > file.size {
+	if limit == 0 {
 		return Err(Error::Invalid("INVALID_READ_RANGE".into()));
 	}
+	let read_limit = limit.saturating_add(offset - read_start);
 	let bytes = if file.scope == FileScope::ReferenceDocuments {
 		scope
-			.reference_document_range(&file, offset as u64, limit as u64)
+			.reference_document_range(&file, read_start as u64, read_limit as u64)
 			.await?
 	} else {
 		let mut object = tokio::time::timeout(
@@ -782,9 +785,20 @@ pub async fn read(scope: &mut dyn FileScopePort, area: &Area, input: FileRead) -
 		)
 		.await
 		.map_err(|_| Error::Invalid("READ_TIME_LIMIT".into()))??;
-		object.read_range(offset as u64, limit as u64).await?
+		object
+			.read_range(read_start as u64, read_limit as u64)
+			.await?
 	};
-	let text = match std::str::from_utf8(&bytes) {
+	let mut start = offset - read_start;
+	if start > bytes.len() {
+		return Err(Error::Conflict("FILE_CHANGED".into()));
+	}
+	while !super::projection::boundary(&bytes, start) {
+		start -= 1;
+	}
+	let offset = read_start + start;
+	let bytes = &bytes[start..bytes.len().min(start.saturating_add(limit))];
+	let text = match std::str::from_utf8(bytes) {
 		Ok(text) => text,
 		Err(error) if error.error_len().is_none() => {
 			std::str::from_utf8(&bytes[..error.valid_up_to()]).map_err(|_| Error::Forbidden)?
@@ -801,9 +815,11 @@ pub async fn read(scope: &mut dyn FileScopePort, area: &Area, input: FileRead) -
 			"READ_BUDGET: max_bytes cannot contain the next UTF-8 character".into(),
 		));
 	}
-	Ok(
-		json!({"content":text,"metadata":file,"digest":file.digest,"encoding":"utf8","next_offset":((end as u64)<file.size).then_some(end),"truncated":(end as u64)<file.size}),
-	)
+	let mut result = json!({"content":text,"metadata":file,"digest":file.digest,"encoding":"utf8","next_offset":((end as u64)<file.size).then_some(end),"truncated":(end as u64)<file.size});
+	if offset != requested {
+		result["input_correction"] = json!({"field":"offset","requested":requested,"used":offset});
+	}
+	Ok(result)
 }
 pub async fn search(
 	scope: &mut dyn FileScopePort,

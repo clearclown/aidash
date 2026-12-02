@@ -934,7 +934,7 @@ impl WorkerAuthority {
 		let attachment_id: Uuid = serde_json::from_value(input["id"].clone())
 			.map_err(|_| Error::Invalid("invalid attachment id".into()))?;
 		let key: Uuid = serde_json::from_value(input["idempotency_key"].clone())
-			.map_err(|_| Error::Invalid("invalid idempotency key".into()))?;
+			.map_err(|_| Error::Invalid("Invalid idempotency_key: use a UUID and keep it for retries of this copy. Example format: 2f402ea2-6d6f-487b-a135-6b1fec5398b0.".into()))?;
 		let mut outer = self.access.write().await;
 		let was_active = outer.tx.is_active();
 		let result = async {

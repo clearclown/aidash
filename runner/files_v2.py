@@ -184,6 +184,7 @@ class FileService:
         try:
             with os.fdopen(open_file(parent, path[-1]), 'rb') as file:
                 size = os.fstat(file.fileno()).st_size
+                offset = min(offset, size)
                 file.seek(offset)
                 data = file.read(limit)
         finally:

@@ -246,7 +246,7 @@ async fn utf8_output_pages_preserve_complete_character_boundaries() {
 }
 #[rstest::rstest]
 #[tokio::test]
-async fn an_offset_inside_a_character_is_rejected() {
+async fn an_offset_inside_a_character_reads_from_its_start() {
 	let data = json!({"output_file":output_file()});
 	let input = json!({});
 	let mut reader = Reader {
@@ -254,9 +254,11 @@ async fn an_offset_inside_a_character_is_rejected() {
 		limit: 3,
 		reads: 0,
 	};
-	assert!(
-		matches!(result(&mut reader,&view("completed",&input,&data),1).await,Err(Error::Invalid(code)) if code=="INVALID_READ_RANGE")
-	);
+	let page = result(&mut reader, &view("completed", &input, &data), 1)
+		.await
+		.unwrap();
+	assert_eq!(page.corrected_offset, Some(0));
+	assert_eq!(page.output, "é");
 }
 #[rstest::rstest]
 #[case("prepared",json!({}),false)]

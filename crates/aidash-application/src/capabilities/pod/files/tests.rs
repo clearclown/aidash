@@ -26,10 +26,11 @@ async fn a_read_stops_before_a_cut_character_and_continues_from_there() {
 	assert_eq!(first["content"], "ab");
 	assert_eq!(first["next_offset"], 2);
 	assert_eq!(first["truncated"], true);
-	let rest = read(&context, scratch_read("notes/é.txt", Some(2), None), 16)
+	let rest = read(&context, scratch_read("notes/é.txt", Some(3), None), 16)
 		.await
 		.unwrap();
 	assert_eq!(rest["content"], "é");
+	assert_eq!(rest["input_correction"]["used"], 2);
 	assert_eq!(rest["truncated"], false);
 	assert!(rest["next_offset"].is_null());
 }
@@ -113,15 +114,16 @@ async fn a_line_search_runs_one_slice_and_keeps_the_runners_matches() {
 	});
 	let context = context(runtime.clone());
 	// A page holds at most the Runner's page of matches.
-	assert!(matches!(
-		search(&context, line_search(Some(SEARCH_RESULTS + 1), None), limits(32_768)).await,
-		Err(Error::Invalid(code)) if code == "INVALID_SEARCH_BUDGET"
-	));
-	let result = search(&context, line_search(Some(10), None), limits(32_768))
-		.await
-		.unwrap();
+	let result = search(
+		&context,
+		line_search(Some(SEARCH_RESULTS + 1), None),
+		limits(32_768),
+	)
+	.await
+	.unwrap();
+	assert_eq!(result["input_correction"]["used"], SEARCH_RESULTS);
 	let request = runtime.searches.lock().unwrap()[0].clone();
-	assert_eq!(request.max_results, 10);
+	assert_eq!(request.max_results as usize, SEARCH_RESULTS);
 	assert_eq!(request.seconds, 5);
 	assert_eq!(request.after, None);
 	assert!(!request.regex);
