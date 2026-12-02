@@ -1,4 +1,7 @@
 //! Scratch Space settings and authority, independent of storage and execution.
+pub mod execution_pod;
+pub mod space_base;
+
 use std::{collections::BTreeSet, fmt};
 
 use chrono::{DateTime, Utc};
