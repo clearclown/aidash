@@ -2424,6 +2424,8 @@ class CommandJournalTest(unittest.TestCase):
                                 'capabilities': {'add': ['SYS_ADMIN']}}}]}}
                 else:
                     body = {'operation_id': operation, 'run_id': 'run', 'status': 'completed', 'exit_code': 0}
+                    from sandbox_v2 import sign_result
+                    body['auth'] = sign_result(body, controller._read_command(operation)['result_proof_key'].encode())
                 return SimpleNamespace(stdout=json.dumps(body).encode(), returncode=0)
         with tempfile.TemporaryDirectory() as directory:
             controller = ExecutionPodController(Backend(directory), {'output_bytes': 1024}, admitted=True)
@@ -4374,29 +4376,30 @@ class DockerAdmissionTest(unittest.TestCase):
             verify_user_probe(dict(report, raw_socket=False), docker=True, processes=128)
 
 class ReviewRegressionTest(unittest.TestCase):
-    def test_concurrent_intervals_are_ambiguous(self):
+    @unittest.skipUnless(__import__('sys').platform == 'linux', 'requires inotify')
+    def test_changes_preserve_candidates_and_rescan_created_directories(self):
+        import os
         import tempfile
         from pathlib import Path
-        from execution_pod import change_interval, read_change_log
+        from system_changes import Tree
+        from execution_pod import read_change_log
         with tempfile.TemporaryDirectory() as d:
-            root, state = Path(d) / 'root', Path(d) / 'state'
+            root, state = Path(d) / 'root', Path(d)
             root.mkdir()
-            change_interval(root, state, 'one', 'run-one')
-            (root / 'first').write_text('a')
-            change_interval(root, state, 'two', 'run-two')
-            (root / 'second').write_text('b')
-            change_interval(root, state, 'two', 'run-two', finished=True)
-            records = read_change_log(state / 'changes.jsonl')
-            self.assertEqual(records[0]['run_id'], 'run-one')
-            self.assertEqual(records[1]['attribution'], 'ambiguous')
-            self.assertEqual(records[1]['run_ids'], ['run-one', 'run-two'])
-            self.assertIn('second', records[1]['changes']['added'])
-            change_interval(root, state, 'three', 'run-one')
-            (root / 'third').write_text('c')
-            change_interval(root, state, 'three', 'run-one', finished=True)
-            records = read_change_log(state / 'changes.jsonl')
-            self.assertEqual(records[-1]['attribution'], 'ambiguous')
-            self.assertEqual(records[-1]['run_ids'], ['run-one'])
+            tree = Tree(root)
+            try:
+                (root / 'first').write_text('a')
+                tree.drain(state, {1: ('one', 'run-one')})
+                (root / 'new').mkdir()
+                (root / 'new/second').write_text('b')
+                tree.drain(state, {1: ('one', 'run-one'), 2: ('two', 'run-two')})
+                records = read_change_log(state / 'changes.jsonl')
+                self.assertEqual(records[0]['run_id'], 'run-one')
+                found = next(r for r in records if 'new/second' in r['changes']['added'])
+                self.assertEqual(found['run_ids'], ['run-one', 'run-two'])
+                self.assertEqual(found['attribution'], 'ambiguous')
+            finally:
+                os.close(tree.fd)
 
     def test_nul_is_rejected_before_kubernetes_and_journal(self):
         import tempfile

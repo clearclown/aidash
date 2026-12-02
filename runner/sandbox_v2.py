@@ -402,7 +402,8 @@ def supervise_command(operation_id, run_id, cwd, code, timeout, docker_enabled, 
     if not pod_uid or pod_uid != expected_pod_uid:
         raise ValueError('Execution Pod identity changed')
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from execution_pod import change_interval, chroot_helper_command
+    from execution_pod import chroot_helper_command
+    from system_changes import register
 
     state = Path(OPERATION_DIRECTORY)
     state.mkdir(mode=0o700, exist_ok=True)
@@ -458,29 +459,7 @@ def supervise_command(operation_id, run_id, cwd, code, timeout, docker_enabled, 
         adopted = True
         stop_forwarding()
         notify_left(result)
-    interval_stop = threading.Event()
-    interval_errors = []
-    disk_full = threading.Event()
-    tracking_started = False
-    if record_changes:
-        tracking_started = disk_tolerant_track(
-            lambda: change_interval(root, '/scratch-system', operation_id, run_id),
-            '/scratch-system/.space-reserve', disk_full)
-        if not tracking_started:
-            disk_full.set()
-        def track():
-            while not interval_stop.wait(2):
-                try:
-                    if not disk_tolerant_track(lambda: change_interval(root, '/scratch-system'),
-                                               '/scratch-system/.space-reserve', disk_full):
-                        disk_full.set()
-                except Exception as error:
-                    interval_errors.append(error)
-                    stopping.set()
-                    return
-        if tracking_started:
-            tracker = threading.Thread(target=track, daemon=True)
-            tracker.start()
+    observer = register(Path('/scratch-system'), operation_id, run_id) if record_changes else None
     argv = chroot_helper_command('docker' if docker_enabled else 'normal', root, cwd, '/bin/sh', '-c', code)
     try:
         if left_auth:
@@ -493,17 +472,8 @@ def supervise_command(operation_id, run_id, cwd, code, timeout, docker_enabled, 
                                 on_left=adopt if notify_left else None, capture_tail=capture_tail,
                                 on_started=notify_started)
     finally:
-        if tracking_started:
-            interval_stop.set()
-            tracker.join()
-            if not disk_tolerant_track(
-                    lambda: change_interval(root, '/scratch-system', operation_id, run_id, finished=True),
-                    '/scratch-system/.space-reserve', disk_full):
-                disk_full.set()
-    if interval_errors:
-        raise RuntimeError('change tracking failed: ' + str(interval_errors[0]))
-    if disk_full.is_set():
-        result.update(error_code='disk_full', message='System change tracking was incomplete because the Scratch Space is full')
+        if observer is not None:
+            observer.close()
     result.update(operation_id=left_id if adopted else operation_id, run_id=run_id,
                   protocol_version=HELPER_PROTOCOL)
     if left_auth:

@@ -265,49 +265,6 @@ def append_change_log(path, run_id, changes):
         os.fsync(file.fileno())
 
 
-def change_interval(root, state_dir, operation_id=None, run_id=None, *, finished=False):
-    """Attribute changes between active-set transitions under one shared lock."""
-    import fcntl
-    import json
-    import os
-    import time
-    from pathlib import Path
-
-    directory = Path(state_dir)
-    directory.mkdir(parents=True, exist_ok=True)
-    with open(directory / 'changes.lock', 'a+b') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        state_path = directory / 'change-tracker.json'
-        try:
-            state = json.loads(state_path.read_text())
-        except FileNotFoundError:
-            state = {'active': {}, 'index': None}
-        current = {key: list(value) for key, value in system_tree_index(root).items()}
-        if state['index'] is not None and state['active']:
-            diff = system_tree_diff(state['index'], current)
-            if any(diff.values()):
-                active = list(state['active'].values())
-                record = {'changes': diff, 'recorded_at': time.time()}
-                if len(active) == 1:
-                    record['run_id'] = active[0]
-                else:
-                    record.update(attribution='ambiguous', run_ids=sorted(set(active)))
-                fd = os.open(directory / 'changes.jsonl', os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-                with os.fdopen(fd, 'a', encoding='utf-8') as out:
-                    out.write(json.dumps(record, separators=(',', ':')) + '\n')
-                    out.flush()
-                    os.fsync(out.fileno())
-        if operation_id:
-            if finished:
-                state['active'].pop(operation_id, None)
-            else:
-                state['active'][operation_id] = run_id
-        state['index'] = current
-        temporary = directory / 'change-tracker.tmp'
-        temporary.write_text(json.dumps(state, separators=(',', ':')))
-        os.replace(temporary, state_path)
-
-
 def read_change_log(path):
     """Read complete records from a persistent change log."""
     import fcntl

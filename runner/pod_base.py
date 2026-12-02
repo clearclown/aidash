@@ -261,6 +261,11 @@ def bootstrap():
         file.write(uid.encode('utf-8'))
     if os.getpid() == 1:
         signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+        import sys
+        import threading
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from system_changes import serve
+        threading.Thread(target=serve, name='system-changes', daemon=True).start()
     while True:
         signal.pause()
 
