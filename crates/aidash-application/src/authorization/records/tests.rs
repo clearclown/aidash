@@ -239,8 +239,8 @@ impl ChildSummaryScope for Scope {
 			.filter(|row| after.is_none_or(|after| row.0 > after))
 			.take(100)
 			.map(|row| ChildTaskRecord {
-				outcome: row.outcome,
-				outcome_reason: row.outcome_reason.clone(),
+				outcome: None,
+				outcome_reason: None,
 				revision: 0,
 				id: row.0,
 				title: format!("task {}", row.0),
