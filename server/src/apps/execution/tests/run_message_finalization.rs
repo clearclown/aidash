@@ -9,7 +9,7 @@ mod common;
 
 use aidash_server::{domain::qualified_agent, federation::Home, harness::Harness};
 
-use common::{bootstrap, cleanup};
+use common::{bootstrap, bootstrap_conducted, cleanup};
 use serde_json::{Value, json};
 use std::sync::{
 	Arc,

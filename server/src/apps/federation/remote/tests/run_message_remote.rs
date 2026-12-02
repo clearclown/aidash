@@ -4,7 +4,7 @@ mod common;
 
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_server::{domain::NewTask, harness::Harness};
-use common::{bootstrap, cleanup, request};
+use common::{bootstrap_conducted, cleanup, request};
 use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 use serde_json::json;
 use uuid::Uuid;

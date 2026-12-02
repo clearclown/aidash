@@ -18,7 +18,7 @@ use aidash_server::{
 	federation::Federation,
 	sse,
 };
-use common::{bootstrap, cleanup, request};
+use common::{bootstrap_conducted, cleanup, request};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
