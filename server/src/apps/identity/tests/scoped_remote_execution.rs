@@ -4,6 +4,8 @@ use common::upstream_fixtures;
 use futures_util::{FutureExt, future::BoxFuture};
 use reinhardt::ServerRouter as Router;
 use upstream_fixtures::reply;
+#[path = "scoped_remote_execution/command_refusals.rs"]
+mod command_refusals;
 #[path = "../../execution/tests/support/fixtures.rs"]
 mod common;
 #[path = "scoped_remote_execution/connections.rs"]
@@ -3756,11 +3758,16 @@ impl Pair {
 	/// different Deployments, so a hop through the Home needs both lists, and
 	/// neither tool is a default. Both sides read these rows live.
 	async fn list_onward_tools(&self) {
-		let mut tools: Vec<String> = aidash_domain::federation::tool_lists::DEFAULT_TOOLS
-			.iter()
-			.map(|tool| (*tool).to_owned())
-			.collect();
-		tools.extend(["task_delegate".to_owned(), "agent_discover".to_owned()]);
+		self.list_forwarded_tools(&["task_delegate", "agent_discover"])
+			.await;
+	}
+
+	async fn list_forwarded_tools(&self, additional: &[&str]) {
+		let tools = [
+			aidash_domain::federation::tool_lists::DEFAULT_TOOLS,
+			additional,
+		]
+		.concat();
 		let updated =
 			sqlx::query("UPDATE node_registrations SET tool_request = $1 WHERE source_node = $2")
 				.bind(json!({"tools": tools, "hosts": []}))

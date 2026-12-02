@@ -712,3 +712,9 @@ async fn an_agent_that_bound_a_removed_package_index_starts_after_the_migrations
 		"admission queues a Run"
 	);
 }
+
+#[path = "support/authentication_peer.rs"]
+mod authentication_peer;
+
+#[path = "run_control/suspension_resume.rs"]
+mod suspension_resume;
