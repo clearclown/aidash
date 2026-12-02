@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use aidash_capability::Failure;
-use aidash_domain::provider::{ContentPart, ModelRequest};
+use aidash_domain::provider::ContentPart;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
@@ -193,10 +193,9 @@ pub(crate) fn embedding_input(input: Option<&Value>) -> Result<(), Failure> {
 	{
 		return Err(Failure::ClaimViolation);
 	}
-	let part = media(part)?;
-	if !ModelRequest::media_within_limits(&[part]) {
-		return Err(Failure::ClaimViolation);
-	}
+	// Media count and size are not capped (#1168 decision 12); the provider
+	// names an input it refuses as too large.
+	media(part)?;
 	Ok(())
 }
 
@@ -225,7 +224,6 @@ fn chat_messages(
 		return Ok(());
 	};
 	let messages = messages.as_array().ok_or(Failure::ClaimViolation)?;
-	let mut parts = Vec::new();
 	for message in messages {
 		match message.get("content") {
 			None | Some(Value::Null | Value::String(_)) => {}
@@ -246,11 +244,7 @@ fn chat_messages(
 						}
 						continue;
 					}
-					parts.push(media(part)?);
-					// Count and decoded bytes are bounded across every message.
-					if !ModelRequest::media_within_limits(&parts) {
-						return Err(Failure::ClaimViolation);
-					}
+					media(part)?;
 				}
 			}
 			_ => return Err(Failure::ClaimViolation),
@@ -291,7 +285,6 @@ pub(crate) fn responses_input(
 	}
 	routing_fields(value)?;
 	let mut breakpoints = 0;
-	let mut parts = Vec::new();
 	match value.get("input") {
 		None | Some(Value::Null) => {}
 		Some(Value::String(_)) => {}
@@ -320,7 +313,7 @@ pub(crate) fn responses_input(
 								item, container,
 							) => {}
 					Some("message") | None if item.get("role").is_some() => {
-						response_message(item, cache_breakpoints, &mut breakpoints, &mut parts)?
+						response_message(item, cache_breakpoints, &mut breakpoints)?
 					}
 					_ => return Err(Failure::ClaimViolation),
 				}
@@ -338,7 +331,6 @@ fn response_message(
 	item: &Value,
 	cache_breakpoints: bool,
 	breakpoints: &mut usize,
-	parts: &mut Vec<ContentPart>,
 ) -> Result<(), Failure> {
 	match item.get("content") {
 		None | Some(Value::Null | Value::String(_)) => Ok(()),
@@ -360,10 +352,7 @@ fn response_message(
 						}
 					}
 					Some("input_image") => {
-						parts.push(response_media(part)?);
-						if !ModelRequest::media_within_limits(parts) {
-							return Err(Failure::ClaimViolation);
-						}
+						response_media(part)?;
 					}
 					_ => return Err(Failure::ClaimViolation),
 				}

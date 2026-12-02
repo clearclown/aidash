@@ -427,16 +427,32 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		.unwrap();
 	assert_eq!(reset["error"]["code"], "SESSION_RESET");
 	assert_ne!(reset["session_id"], session_id);
-	let resumed = tool
-		.invoke(&context, input.clone(), "journal-after-reset")
+	// A completed cell leaves its receipt pending until the worker commits the
+	// invocation; commit it as the worker does, so the next call may proceed.
+	let key = "journal-after-reset";
+	c.f.store
+		.invocation_start(
+			&TEST_FIXTURE,
+			&run,
+			worker,
+			key,
+			"journal_query",
+			&input,
+			true,
+		)
 		.await
 		.unwrap();
+	let resumed = tool.invoke(&context, input.clone(), key).await.unwrap();
 	assert!(
 		resumed["stdout"]
 			.as_str()
 			.unwrap()
 			.contains("call-withdrawn")
 	);
+	c.f.store
+		.invocation_finish(&TEST_FIXTURE, &run, worker, key, &resumed)
+		.await
+		.unwrap();
 	let requests = calls.lock().unwrap().clone();
 	let ack_index = requests
 		.iter()

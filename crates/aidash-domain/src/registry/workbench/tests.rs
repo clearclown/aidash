@@ -47,7 +47,8 @@ fn release_note_limit_counts_utf8_bytes(entry: Entry) {
 }
 #[rstest]
 fn malformed_agent_config_is_invalid(mut entry: Entry) {
-	entry.config = json!({});
+	// An empty config is a valid Agent now that the model is optional (#1154).
+	entry.config = json!({"instructions": "Work", "unknown_field": true});
 	assert!(matches!(
 		check_content(&entry, &[], ""),
 		Err(Error::Invalid(_))

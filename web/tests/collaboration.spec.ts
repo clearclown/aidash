@@ -481,7 +481,6 @@ for (const locale of ["en-US", "ja-JP"] as const) {
             });
           return route.fulfill({
             json: {
-              task_model_required: failure === "transport",
               intent_id: body.id,
               node_id: body.node_id,
               request_id: "receiver-request",
@@ -497,6 +496,13 @@ for (const locale of ["en-US", "ja-JP"] as const) {
             node_id: "aidash://remote",
             agent: { id: "prepared-agent", version: "1.0.0" },
           });
+          // Only a model-less prepared agent lists Task Models; a fixed-model
+          // agent refuses model discovery, so no model is asked for.
+          if (failure !== "transport")
+            return route.fulfill({
+              status: 403,
+              json: { error: { message: "Model discovery is not allowed" } },
+            });
           return route.fulfill({
             json: [
               {
@@ -2511,10 +2517,8 @@ test("shared files can be inspected without leaving the thread", async ({
     files.getByRole("button", { name: "Download attachment: evidence.txt" }),
   ).toBeVisible();
   await files.getByRole("button", { name: "Preview: evidence.txt" }).click();
-  const dialog = page.getByRole("complementary", { name: "File preview" });
-  await expect(
-    dialog.getByRole("heading", { name: "evidence.txt" }),
-  ).toBeVisible();
+  // An attachment previews in a dialog over the thread (#1176).
+  const dialog = page.getByRole("dialog", { name: "evidence.txt" });
   await expect(dialog.locator("pre")).toHaveText("Source evidence");
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
@@ -2522,7 +2526,7 @@ test("shared files can be inspected without leaving the thread", async ({
   expect(errors).toEqual([]);
 });
 
-test("the progress sheet previews shared files in its own pane", async ({
+test("the progress sheet previews shared files over the sheet", async ({
   page,
 }) => {
   const { errors } = await setup(page, { messageAttachment: true });
@@ -2531,15 +2535,15 @@ test("the progress sheet previews shared files in its own pane", async ({
     .getByRole("button", { name: "Show channel status", exact: true })
     .click();
   const sheet = page.getByRole("dialog", { name: "Request progress" });
-  await sheet.getByRole("tab", { name: "Artifacts", exact: true }).click();
+  await sheet.getByRole("tab", { name: "Files", exact: true }).click();
   const files = sheet.getByRole("region", { name: "Shared channel files" });
   await files.getByRole("button", { name: "Preview: evidence.txt" }).click();
-  // The sheet is outside the Thread's preview provider, so it hosts the pane.
-  const preview = page.getByRole("complementary", { name: "File preview" });
-  await expect(
-    preview.getByRole("heading", { name: "evidence.txt" }),
-  ).toBeVisible();
+  // The preview dialog opens over the sheet, and closing it returns there.
+  const preview = page.getByRole("dialog", { name: "evidence.txt" });
   await expect(preview.locator("pre")).toHaveText("Source evidence");
+  await page.keyboard.press("Escape");
+  await expect(preview).toHaveCount(0);
+  await expect(files).toBeVisible();
   expect(errors).toEqual([]);
 });
 
