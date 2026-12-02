@@ -46,8 +46,10 @@ fn parse(text: &str) -> Option<Judgment> {
 
 pub async fn sweep(f: &Federation) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::ThreadReopening);
-	let sql = Query::select()
-		.columns(["id", "thread_id", "tenant"].map(Alias::new))
+	let until = Utc::now();
+	let mut query = Query::select();
+	query
+		.columns(["id", "thread_id", "tenant", "created_at"].map(Alias::new))
 		.from(Alias::new("messages"))
 		.and_where(Expr::col("reopen_status").eq("pending"))
 		.and_where(
@@ -70,17 +72,36 @@ pub async fn sweep(f: &Federation) -> Result<()> {
 					.to_owned(),
 			),
 		)
+		.and_where(Expr::col("created_at").lte(Expr::value(until)))
 		.order_by(Alias::new("created_at"), Order::Asc)
-		.limit(32)
-		.to_string(PostgresQueryBuilder);
-	let rows = native::query(&sql)
-		.fetch_all(f.store.pool.in_scope(&scope))
-		.await?;
-	for row in rows {
-		let id: Uuid = row.try_get("id")?;
-		let tenant: String = row.try_get("tenant")?;
-		if let Err(error) = judge(f, &tenant, row.try_get("thread_id")?, id).await {
-			tracing::warn!(message_id=%id,%error,"could not settle the request to reopen");
+		.order_by(Alias::new("id"), Order::Asc)
+		.limit(32);
+	let mut cursor = None;
+	loop {
+		let mut page = query.clone();
+		if let Some((at, id)) = cursor {
+			page.and_where(
+				Expr::col("created_at")
+					.gt(Expr::value(at))
+					.or(Expr::col("created_at")
+						.eq(Expr::value(at))
+						.and(Expr::col("id").gt(Expr::value(id)))),
+			);
+		}
+		let rows = native::query(&page.to_string(PostgresQueryBuilder))
+			.fetch_all(f.store.pool.in_scope(&scope))
+			.await?;
+		let more = rows.len() == 32;
+		for row in rows {
+			let id: Uuid = row.try_get("id")?;
+			let tenant: String = row.try_get("tenant")?;
+			cursor = Some((row.try_get::<chrono::DateTime<Utc>>("created_at")?, id));
+			if let Err(error) = judge(f, &tenant, row.try_get("thread_id")?, id).await {
+				tracing::warn!(message_id=%id,%error,"could not settle the request to reopen");
+			}
+		}
+		if !more {
+			break;
 		}
 	}
 	Ok(())
@@ -201,7 +222,7 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 		let agent = AgentConfig::from_snapshot(snapshot)?;
 		let model = agent.required_model()?.clone();
 		let entry =
-			crate::authorization::catalog::entry(&mut access, &model, "registry.read").await?;
+			crate::authorization::catalog::entry(&mut access, &model, "model.infer").await?;
 		let config = ModelConfig::from_stored(entry.config)?;
 		let data = json!({
 			"request": task.description, "goal": task.goal,

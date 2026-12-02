@@ -42,6 +42,7 @@ pub(crate) async fn detail(access: &mut Access, snapshot: ThreadSnapshot) -> Res
 
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(rename = "ThreadParticipantState")]
 pub(crate) enum State {
 	Awake,
 	Asleep,
@@ -50,6 +51,7 @@ pub(crate) enum State {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ThreadConductor")]
 pub(crate) struct Conductor {
 	pub model: Option<TaskModel>,
 	pub state: State,
@@ -58,6 +60,7 @@ pub(crate) struct Conductor {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ParticipantWork")]
 pub(crate) struct Work {
 	pub id: Uuid,
 	pub title: String,
@@ -65,6 +68,7 @@ pub(crate) struct Work {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ThreadParticipant")]
 pub(crate) struct Participant {
 	pub id: String,
 	pub state: State,
@@ -73,12 +77,14 @@ pub(crate) struct Participant {
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ThreadTopologyRevision")]
 pub(crate) struct TeamDocument {
 	pub revision: i64,
 	pub document: aidash_domain::topology::Topology,
 }
 
 #[derive(Serialize, JsonSchema)]
+#[schemars(rename = "ThreadCardTopology")]
 pub(crate) struct CardTopology {
 	pub conducted: bool,
 	pub conductor: Option<Conductor>,
