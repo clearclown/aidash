@@ -50,12 +50,11 @@ What can it cost?
 
 ### The structures you can choose
 
-| Structure | Best for | Poor for | What it costs |
-|---|---|---|---|
-| `one` (one Agent) | One line of thought. Steps that each need the full detail of the last. Changes that touch the same files. Small requests. | Many independent items, which it does one after another. | The least. Use it unless a row below clearly fits better. |
-| `chain` | Fixed stages, each consuming the finished output of the one before: draft, review, publish. | Stages that must question earlier stages. Work whose later steps need the earlier steps' reasoning, not just their output. | Context is lost at each stage; an early mistake travels to the end. |
-| `star` | Independent parts that are found only by looking. One Participant splits, hands out, integrates and checks. | Parts whose doers must settle things with each other. Jobs so large the hub cannot hold them. | The hub's context grows with every spoke; everything passes through it. |
-
+| Structure         | Best for                                                                                                                  | Poor for                                                                                                                   | What it costs                                                           |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `one` (one Agent) | One line of thought. Steps that each need the full detail of the last. Changes that touch the same files. Small requests. | Many independent items, which it does one after another.                                                                   | The least. Use it unless a row below clearly fits better.               |
+| `chain`           | Fixed stages, each consuming the finished output of the one before: draft, review, publish.                               | Stages that must question earlier stages. Work whose later steps need the earlier steps' reasoning, not just their output. | Context is lost at each stage; an early mistake travels to the end.     |
+| `star`            | Independent parts that are found only by looking. One Participant splits, hands out, integrates and checks.               | Parts whose doers must settle things with each other. Jobs so large the hub cannot hold them.                              | The hub's context grows with every spoke; everything passes through it. |
 
 ## Write the Topology document
 
@@ -98,7 +97,7 @@ A person already able to read the Card can answer a question or approve a decisi
 
 For an Agent that must be written for the work, name the Node's Generation policy and give the instructions in `draft`. The policy must permit that draft and model. Handing work to the seat requests generation and waits for the policy's approval when it requires one.
 
-For another Node, give its full Node address in `node`. Its Conductor chooses its model and team. The requester approves naming that Node and the Node must consent. Give the receiving team the Goal and only the material it needs. A question from that team arrives as data with a `question` object. Reply with `work_handoff`, copying that object and putting the answer in `instruction`. A receiving Conductor keeps the assigned Goal, asks the Participant who handed over the work, and judges its part before returning the answer. Work can travel onward only to a Node outside its path.
+For another Node, give its full Node address in `node`. Its Conductor chooses its model and team. The requester approves naming that Node and the Node must consent. Give the receiving team the Goal and only the material it needs. A question from that team arrives as data with a `question` object. As Conductor, reply with `work_handoff`, copying that object and putting the answer in `instruction`. A team member answers with `work_return`, using the same `question` object and putting the answer in `content`. A receiving Conductor keeps the assigned Goal, asks the Participant who handed over the work, and judges its part before returning the answer. Work can travel onward only to a Node outside its path.
 
 ## Check before you create
 

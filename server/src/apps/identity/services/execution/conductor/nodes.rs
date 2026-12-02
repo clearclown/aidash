@@ -95,6 +95,7 @@ pub(super) async fn inspect(
 
 pub(super) async fn apply(
 	access: &mut Access,
+	f: &Federation,
 	thread: Uuid,
 	previous: Option<&Saved>,
 	input: &Value,
@@ -122,12 +123,20 @@ pub(super) async fn apply(
 	native::query(
 		&Query::update()
 			.table(Alias::new("threads"))
-			.value(Alias::new("topology"), serde_json::to_value(saved)?)
+			.value(Alias::new("topology"), serde_json::to_value(&saved)?)
 			.and_where(Expr::col("id").eq(Expr::value(thread)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(&mut **access.tx)
 	.await?;
+	f.store
+		.event(
+			&mut access.tx,
+			Some(thread),
+			"topology.updated",
+			json!({"revision":revision,"document":saved.document,"request":input.get("request")}),
+		)
+		.await?;
 	Ok(json!({"revision":revision,"violations":[]}))
 }
 
@@ -199,7 +208,7 @@ pub(super) async fn require_idle_on_change(
 	previous: Option<&Saved>,
 	next: &Topology,
 ) -> Result<()> {
-	let Some(previous) = previous.filter(|s| s.subnode.is_none()) else {
+	let Some(previous) = previous.filter(|s| s.subnode.is_none() && !s.runtime.is_team()) else {
 		return Ok(());
 	};
 	if serde_json::to_value(&previous.document.participants)?

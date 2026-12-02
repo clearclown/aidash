@@ -399,9 +399,8 @@ impl WorkerAuthority {
 	) -> Result<Value> {
 		let participant = aidash_domain::topology::team::TOOLS.contains(&op)
 			&& run.is_local(f.config.deployment.as_str());
-		let settlement = op == "settle_node_completion";
+
 		if !participant
-			&& !settlement
 			&& (run.agent_id != aidash_domain::tool::conductor::ID
 				|| run.agent_version != aidash_domain::tool::conductor::VERSION)
 		{
@@ -417,7 +416,7 @@ impl WorkerAuthority {
 		let local = if run.is_local(f.config.deployment.as_str()) {
 			run
 		} else {
-			if !settlement && !aidash_domain::tool::conductor::TEAM_TOOLS.contains(&op) {
+			if !aidash_domain::tool::conductor::TEAM_TOOLS.contains(&op) {
 				return Err(Error::Forbidden);
 			}
 			let root = crate::apps::workspaces::repositories::conducted::received_root(
@@ -434,9 +433,7 @@ impl WorkerAuthority {
 			};
 			&received
 		};
-		let result = if settlement {
-			teams::settle(&mut access, f, local, serde_json::from_value(input)?).await
-		} else if participant {
+		let result = if participant {
 			teams::participate(&mut access, f, local, op, input, key).await
 		} else {
 			invoke(&mut access, f, local, op, input, key).await
@@ -562,13 +559,20 @@ async fn invoke(
 	if op == "work_handoff"
 		&& let Some(question) = input.get("question")
 	{
-		return nodes::reply(
+		let mut output = nodes::reply(
 			access,
 			run,
 			question,
 			input["instruction"].as_str().ok_or(Error::Forbidden)?,
 		)
-		.await;
+		.await?;
+		if saved(access, run.thread_id)
+			.await?
+			.is_some_and(|s| s.runtime.is_team())
+		{
+			output["team_wait"] = json!(true);
+		}
+		return Ok(output);
 	}
 	let saved = saved(access, run.thread_id).await?;
 	let doc = if op == "work_handoff" {
@@ -629,7 +633,7 @@ async fn invoke(
 			aidash_application::subnodes::dissolve(&mut manager, &run.metadata(), old).await?;
 		}
 		nodes::require_idle_on_change(access, &task, saved.as_ref(), &doc).await?;
-		return nodes::apply(access, run.thread_id, saved.as_ref(), &input, doc, key).await;
+		return nodes::apply(access, f, run.thread_id, saved.as_ref(), &input, doc, key).await;
 	}
 	nodes::require_idle_on_change(access, &task, saved.as_ref(), &doc).await?;
 	if doc

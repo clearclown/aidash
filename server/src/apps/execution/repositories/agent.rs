@@ -778,24 +778,6 @@ impl ExecutionHome for NativeHome {
 			.await
 			.map_err(Into::into)
 	}
-	async fn settle_node_completion(&self, run: &aidash_domain::Run, task: Uuid) -> Result<()> {
-		let authority = self
-			.0
-			.authority
-			.as_ref()
-			.or(self.0.receiver.as_ref())
-			.ok_or(aidash_application::Error::Forbidden)?;
-		authority
-			.conduct(
-				&self.0.federation,
-				run,
-				"settle_node_completion",
-				serde_json::json!(task),
-				&task.to_string(),
-			)
-			.await?;
-		Ok(())
-	}
 	async fn handoff_answer(&self, task: Uuid) -> Result<Option<String>> {
 		self.0
 			.authority

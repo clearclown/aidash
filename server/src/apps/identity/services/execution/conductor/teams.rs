@@ -49,8 +49,8 @@ async fn persist(access: &mut Access, root: Uuid, state: &Saved) -> Result<()> {
 	Ok(())
 }
 
-async fn lock_root(access: &mut Access, root: Uuid) -> Result<()> {
-	native::query(
+async fn lock_open_root(access: &mut Access, root: Uuid) -> Result<bool> {
+	Ok(native::query(
 		&Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("threads"))
@@ -61,8 +61,15 @@ async fn lock_root(access: &mut Access, root: Uuid) -> Result<()> {
 			.lock(LockType::NoKeyUpdate)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(&mut **access.tx)
-	.await?;
+	.fetch_optional(&mut **access.tx)
+	.await?
+	.is_some())
+}
+
+async fn lock_root(access: &mut Access, root: Uuid) -> Result<()> {
+	if !lock_open_root(access, root).await? {
+		return Err(Error::Forbidden);
+	}
 	Ok(())
 }
 
@@ -153,14 +160,16 @@ pub(super) async fn conduct(
 		candidate_authority: Some(Allowance::default()),
 		message_limit: 0,
 	};
-	let node = management.access.node_resource(&run.node).await?;
-	management
-		.access
-		.require(
-			&node,
-			aidash_domain::identity::tenant_administration::SUBNODE_CREATE,
-		)
-		.await?;
+	if !participants.is_empty() {
+		let node = management.access.node_resource(&run.node).await?;
+		management
+			.access
+			.require(
+				&node,
+				aidash_domain::identity::tenant_administration::SUBNODE_CREATE,
+			)
+			.await?;
+	}
 	let mut existing = None;
 	if let Some(state) = previous {
 		runtime = state.runtime;
@@ -405,59 +414,70 @@ async fn deliver(
 			dispatch.push(json!({"task_id":task.id,"node":target,"model":model}));
 			continue;
 		}
-		let (id, source) = match &notice.recipient {
-			Some(who) => {
-				let member = state.runtime.members.get(who).ok_or(Error::Forbidden)?;
-				let task = goals::task(&mut **access.tx, member.task, false).await?;
-				(member.run, task.thread_id)
-			}
-			None => {
-				let id = state.runtime.conductor.ok_or(Error::Forbidden)?;
-				let run = RunInput::locked_run(&mut **access.tx, id).await?;
-				// An admitted Conductor uses its private receiving Card here.
-				let source = if run.is_local(f.config.deployment.as_str()) {
-					run.thread_id
-				} else {
-					crate::apps::workspaces::repositories::conducted::received_root(access, id)
-						.await?
-						.ok_or(Error::Forbidden)?
-						.thread_id
-				};
-				(Some(id), source)
-			}
-		};
-		let content = notice.messages.join("\n\n");
-		let key = format!("team-notice:{}:{key}:{i}", sender.id);
-		let (message, _) = Message::append_keyed(
-			&mut **access.tx,
-			source,
+		deliver_local(
+			access,
+			f,
+			state,
+			notice,
 			&sender
 				.metadata()
 				.executor_subject(f.config.deployment.as_str()),
-			&content,
-			&key,
 			Some(sender.id),
-		)
-		.await?;
-		if let Some(id) = id {
-			admit_notice(access, f, id, &message, &key).await?;
-		} else {
-			let member = notice
-				.recipient
-				.and_then(|who| state.runtime.members.get_mut(&who))
-				.ok_or(Error::Forbidden)?;
-			member.pending.push((message.id, key));
-		}
-		crate::store::Store::insert_output_in(
-			&mut access.tx,
-			sender.id,
-			source,
-			"message",
-			message.id,
+			format!("team-notice:{}:{key}:{i}", sender.id),
 		)
 		.await?;
 	}
 	Ok(dispatch)
+}
+
+async fn deliver_local(
+	access: &mut Access,
+	f: &Federation,
+	state: &mut Saved,
+	notice: Notice,
+	sender: &str,
+	publisher: Option<Uuid>,
+	key: String,
+) -> Result<()> {
+	let (id, source) = match &notice.recipient {
+		Some(who) => {
+			let member = state.runtime.members.get(who).ok_or(Error::Forbidden)?;
+			let task = goals::task(&mut **access.tx, member.task, false).await?;
+			(member.run, task.thread_id)
+		}
+		None => {
+			let id = state.runtime.conductor.ok_or(Error::Forbidden)?;
+			let run = RunInput::locked_run(&mut **access.tx, id).await?;
+			// An admitted Conductor uses its private receiving Card here.
+			let source = if run.is_local(f.config.deployment.as_str()) {
+				run.thread_id
+			} else {
+				crate::apps::workspaces::repositories::conducted::received_root(access, id)
+					.await?
+					.ok_or(Error::Forbidden)?
+					.thread_id
+			};
+			(Some(id), source)
+		}
+	};
+	let content = notice.messages.join("\n\n");
+
+	let (message, _) =
+		Message::append_keyed(&mut **access.tx, source, sender, &content, &key, publisher).await?;
+	if let Some(id) = id {
+		admit_notice(access, f, id, &message, &key).await?;
+	} else {
+		let member = notice
+			.recipient
+			.and_then(|who| state.runtime.members.get_mut(&who))
+			.ok_or(Error::Forbidden)?;
+		member.pending.push((message.id, key));
+	}
+	if let Some(id) = publisher {
+		crate::store::Store::insert_output_in(&mut access.tx, id, source, "message", message.id)
+			.await?;
+	}
+	Ok(())
 }
 
 pub(super) async fn participate(
@@ -507,7 +527,9 @@ pub(super) async fn participate(
 	if op == "work_return"
 		&& let Some(question) = input.get("question")
 	{
-		return nodes::reply(access, run, question, text).await;
+		let mut output = nodes::reply(access, run, question, text).await?;
+		output["team_wait"] = json!(true);
+		return Ok(output);
 	}
 	let written = input["thread"].as_str().unwrap_or("");
 	let link = state.runtime.links.get(written).copied();
@@ -737,76 +759,64 @@ pub(crate) async fn generated(
 	persist(access, root, &state).await
 }
 
-/// Only a completed source child recorded for this exact asking Run can advance work.
-pub(super) async fn settle(
+/// A Node can only be asked or be an Exit Point. Its return wakes the asking
+/// Participant or the Conductor in the same transaction that closes the grant's Task.
+pub(crate) async fn returned(
 	access: &mut Access,
 	f: &Federation,
-	run: &Run,
-	task: Uuid,
-) -> Result<Value> {
-	let empty = || json!({});
-	let asker = crate::apps::identity::repositories::remote_commands::humans::asking_run(
+	child: &Task,
+	owner: &str,
+	text: &str,
+) -> Result<()> {
+	if crate::apps::identity::repositories::remote_commands::humans::asking_run(
 		&mut **access.tx,
-		task,
+		child.id,
 	)
-	.await?;
-	if asker != Some(run.id) {
-		return Ok(empty());
-	}
-	let child = goals::task(&mut **access.tx, task, false).await?;
-	if child.thread_id != run.thread_id
-		|| child.parent_id != Some(run.task_id)
-		|| !child.status.is_terminal()
+	.await?
+	.is_none()
 	{
-		return Ok(empty());
+		return Ok(());
 	}
 	let parent: Option<Uuid> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("card_thread_id"))
 			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
+			.and_where(Expr::col("id").eq(Expr::value(child.thread_id)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_one(&mut **access.tx)
 	.await?;
-	let root = parent.unwrap_or(run.thread_id);
-	lock_root(access, root).await?;
-	let Some(mut state) = saved(access, root).await? else {
-		return Ok(empty());
-	};
-	let key = format!("node-result:{task}");
-	if let Some(receipt) = state.runtime.receipts.get(&key) {
-		return Ok(receipt.clone());
+	let root = parent.unwrap_or(child.thread_id);
+	if !lock_open_root(access, root).await? {
+		return Ok(());
 	}
-	let Some(seat) = state.runtime.node_tasks.get(&task).cloned() else {
-		return Ok(empty());
+	let Some(mut state) = saved(access, root).await? else {
+		return Ok(());
 	};
-	let message: Option<String> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("content"))
-			.from(Alias::new("messages"))
-			.and_where(Expr::col("thread_id").eq(Expr::value(child.thread_id)))
-			.and_where(Expr::cust("completion ->> 'task_id'").eq(Expr::value(task.to_string())))
-			.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **access.tx)
-	.await?;
-	let text =
-		message.unwrap_or_else(|| format!("Node work ended with status {:?}.", child.status));
+	let Some(seat) = state.runtime.node_tasks.get(&child.id).cloned() else {
+		return Ok(());
+	};
+	let key = format!("node-result:{}", child.id);
+	if state.runtime.receipts.contains_key(&key) {
+		return Ok(());
+	}
 	let notices = state
 		.runtime
 		.work
-		.answer(&state.document, &seat, &text)
-		.or_else(|_| state.runtime.work.pass(&state.document, &seat, &text))
+		.answer(&state.document, &seat, text)
 		.map_err(refusal)?;
-	let root_task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
-		.await?
-		.ok_or(Error::Forbidden)?;
-	let dispatch = deliver(access, f, &mut state, run, &root_task, &key, notices).await?;
-	let receipt = json!({"dispatch":dispatch});
-	state.runtime.receipts.insert(key, receipt.clone());
-	persist(access, root, &state).await?;
-	Ok(receipt)
+	for (i, notice) in notices.into_iter().enumerate() {
+		deliver_local(
+			access,
+			f,
+			&mut state,
+			notice,
+			owner,
+			None,
+			format!("team-notice:{key}:{i}"),
+		)
+		.await?;
+	}
+	state.runtime.receipts.insert(key, json!({"returned":true}));
+	persist(access, root, &state).await
 }

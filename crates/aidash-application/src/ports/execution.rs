@@ -501,9 +501,6 @@ pub trait ExecutionHome: Send + Sync {
 		Ok(verdict.clone())
 	}
 	/// The visible completion message from an Entry Point the Conductor started.
-	async fn settle_node_completion(&self, _run: &aidash_domain::Run, _task: Uuid) -> Result<()> {
-		Ok(())
-	}
 	async fn handoff_answer(&self, _task: Uuid) -> Result<Option<String>> {
 		Ok(None)
 	}

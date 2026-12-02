@@ -3843,18 +3843,7 @@ connection: None,
 				run.state = match waiting {
 					WaitingState::Dependencies { resume, .. } => RunState::Ready(resume),
 					WaitingState::TaskWait { wake_at, cursor, mut resume } => {
-						let mut inputs = store.run_inputs(run.id).await?;
-                        if run.recovery.team_wait {
-                            let mut routed=false;
-                            for msg in &inputs {
-                                if msg.seq>run.recovery.routed_node_seq && let Some(task)=msg.idempotency_key.strip_prefix(aidash_domain::run_input::NODE_COMPLETION_PREFIX).and_then(|id|Uuid::parse_str(id).ok()) {
-                                    home.settle_node_completion(run,task).await?;
-                                    run.recovery.routed_node_seq=msg.seq;
-                                    routed=true;
-                                }
-                            }
-                            if routed {inputs=store.run_inputs(run.id).await?;}
-                        }
+						let inputs=store.run_inputs(run.id).await?;
                         let observed = match &resume { ResumeState::ToolCall(state) => state.included_input_seq, _ => run.observed_input_seq };
 						let input = inputs.last().is_some_and(|input| input.seq > observed);
 						let ThreadEvents { mut events, dropped } = store.workspace_events(run, cursor).await?;

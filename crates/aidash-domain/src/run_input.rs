@@ -9,9 +9,6 @@ pub const SUBNODE_RESULT_PREFIX: &str = "subnode-result:";
 /// that Run; the input remains data from an Agent.
 pub const NODE_QUESTION_PREFIX: &str = "node-handoff-question:";
 
-/// A terminal source Task that its asking Run must route through the written team.
-pub const NODE_COMPLETION_PREFIX: &str = "node-handoff-completion:";
-
 /// An ongoing Task's input bound to an existing composer message.
 pub const CHANNEL_MESSAGE_PREFIX: &str = "channel-message:";
 
