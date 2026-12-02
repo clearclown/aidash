@@ -334,8 +334,21 @@ async fn a_page_too_small_for_the_next_character_fails_without_a_stalled_cursor(
 	);
 }
 #[tokio::test]
-async fn an_offset_inside_a_character_cannot_disclose_corrupted_text() {
+async fn an_offset_inside_a_character_snaps_back_and_never_discloses_corrupted_text() {
 	let (mut scope, area, file) = fixture("界".as_bytes());
+	// A budget for the whole character reports the boundary it used.
+	let result = read(
+		&mut scope,
+		&area,
+		selection(&file, Representation::Text, Some(1), Some(3)),
+	)
+	.await
+	.unwrap();
+	assert_eq!(result["content"], "界");
+	assert_eq!(result["input_correction"]["field"], "offset");
+	assert_eq!(result["input_correction"]["requested"], 1);
+	assert_eq!(result["input_correction"]["used"], 0);
+	// A budget too small for the character still fails instead of returning bytes.
 	let error = read(
 		&mut scope,
 		&area,
@@ -345,7 +358,7 @@ async fn an_offset_inside_a_character_cannot_disclose_corrupted_text() {
 	.unwrap_err();
 	assert_eq!(
 		error.to_string(),
-		"REPRESENTATION_UNAVAILABLE_OR_INVALID_UTF8_OFFSET"
+		"READ_BUDGET: max_bytes cannot contain the next UTF-8 character"
 	);
 }
 #[tokio::test]

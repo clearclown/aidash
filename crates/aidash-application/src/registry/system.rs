@@ -237,6 +237,23 @@ pub fn legacy_file_entries(validation: &DefinitionValidation, node: &str) -> Res
 }
 const ATTACHMENT_COPY_1_0_0: &str = "Copy a visible Thread Attachment into the Working Area. Supply the current area revision and a unique idempotency key. The File records its source message and attachment.";
 
+/// The connection request as published before omitted options became nullable
+/// (#1185). Saved Agent definitions may still pin its original bytes.
+pub fn legacy_connection_entries(
+	validation: &DefinitionValidation,
+	node: &str,
+) -> Result<Vec<Entry>> {
+	let mut old = entries(validation, node)?
+		.into_iter()
+		.filter(|entry| entry.id == "aidash.connection_request")
+		.collect::<Vec<_>>();
+	for entry in &mut old {
+		entry.version = "1.0.0".into();
+		entry.schema = json!({"type":"object","required":["resource","reason"],"properties":{"resource":{"type":"string"},"scopes":{"type":"array","items":{"type":"string"}},"reason":{"type":"string"}},"additionalProperties":false});
+	}
+	Ok(old)
+}
+
 /// The declarations deployed before Journal ranges were added to these tools.
 pub fn legacy_journal_entries(validation: &DefinitionValidation, node: &str) -> Result<Vec<Entry>> {
 	let mut old = entries(validation, node)?
@@ -396,6 +413,7 @@ pub fn pinned_declarations(
 	Ok(declarations(validation, node)?
 		.into_iter()
 		.chain(legacy_workspace_entries(validation, node)?)
+		.chain(legacy_connection_entries(validation, node)?)
 		.chain(legacy_goal_entries(validation, node)?)
 		.chain(legacy_journal_entries(validation, node)?)
 		.chain(legacy_task_model_entries(validation, node)?)
@@ -513,6 +531,7 @@ pub async fn seed(
 	let entries: Vec<_> = entries(validation, node)?
 		.into_iter()
 		.chain(legacy_workspace_entries(validation, node)?)
+		.chain(legacy_connection_entries(validation, node)?)
 		.chain(legacy_goal_entries(validation, node)?)
 		.chain(legacy_journal_entries(validation, node)?)
 		.chain(legacy_task_model_entries(validation, node)?)
