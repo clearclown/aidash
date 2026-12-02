@@ -131,6 +131,9 @@ use Classification::{DeploymentWide, TenantOwned};
 pub const TABLES: &[Table] = &[
 	// execution
 	table("execution", "drive_job_blobs", TenantOwned),
+	table("execution", "drive_read_dependencies", TenantOwned),
+	table("execution", "drive_snapshot_pins", TenantOwned),
+	table("execution", "drive_csv_keys", TenantOwned),
 	table("execution", "drive_run_reads", TenantOwned),
 	table("execution", "drive_jobs", TenantOwned),
 	table("execution", "drive_trash", TenantOwned),
