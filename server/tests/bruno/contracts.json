@@ -65610,13 +65610,7 @@
     "method": "GET",
     "name": "node-kanban",
     "path": "/api/nodes/{node}/kanban",
-    "query_parameters": [
-      "doing",
-      "ended",
-      "planning",
-      "stuck",
-      "your_turn"
-    ],
+    "query_parameters": ["doing", "ended", "planning", "stuck", "your_turn"],
     "responses": {
       "200": {
         "definitions": {
@@ -65638,13 +65632,7 @@
                 "$ref": "#/components/schemas/KanbanPage"
               }
             },
-            "required": [
-              "planning",
-              "your_turn",
-              "doing",
-              "stuck",
-              "ended"
-            ],
+            "required": ["planning", "your_turn", "doing", "stuck", "ended"],
             "type": "object"
           },
           "KanbanCard": {
