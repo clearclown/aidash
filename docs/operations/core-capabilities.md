@@ -134,11 +134,15 @@ existing commands. The copied system tree lives separately on the same PVC.
 Installed packages survive Pod restarts. The Runner receipt reports `image_changed`
 when the requested image differs from the image used to initialize the tree;
 unknown legacy image identity also reports a change. Reset replaces the system
-tree from the requested image and preserves `/scratch`. The change log records cheap mtime/size diffs
-at active-command transitions and periodically while commands run. An interval
-with one command is attributed to its Run; overlapping commands produce an
-`ambiguous` record listing the Runs. The index does not capture every possible
-metadata-only change, and a sudden Pod loss can lose the latest interval.
+tree from the requested image and preserves `/scratch`. One inotify watcher
+per Pod records System Changes as they happen: it watches each directory for
+create, delete and close-write events, scans a newly created directory once,
+and walks the whole tree only at Pod start or after an inotify overflow. A
+record with one running command names its Run; overlapping commands produce an
+`ambiguous` record listing the Runs. The log rotates at 64 MiB and keeps four
+files; repeated observer failures write a gap line at most once a minute. The
+observer cannot see metadata-only changes made without a watched event, and a
+sudden Pod loss can lose the latest interval.
 
 Foreground commands queue beyond the Scratch Space's configured command slots
 (32 by default for a Node default space and eight for a named space). Python

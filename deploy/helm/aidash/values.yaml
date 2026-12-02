@@ -275,7 +275,6 @@ execution:
     cpu: 2
     memory_bytes: 2147483648
     processes: 128
-    host_tasks: 512
     working_bytes: 1073741824
     temporary_bytes: 268435456
     output_bytes: 8388608
