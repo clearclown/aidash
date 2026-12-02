@@ -65,6 +65,12 @@ pub struct DeploymentSettings {
 	/// Tenant through the API, which comes first (#1168 decision 4).
 	#[setting(default = "None", leaf)]
 	pub scratch_capacity_bytes: Option<u64>,
+	/// Maximum file count of one Completion Message, before tenant overrides.
+	#[serde(default = "default_completion_attachment_files")]
+	pub completion_attachment_files: u64,
+	/// Maximum total bytes of one Completion Message, before tenant overrides.
+	#[serde(default = "default_completion_attachment_bytes")]
+	pub completion_attachment_bytes: u64,
 	/// How long one file search slice runs before it returns what it found so
 	/// far with a cursor (#1168 decision 10).
 	#[setting(default = "5")]
@@ -202,6 +208,8 @@ impl DeploymentSettings {
 			search_seconds: self.file_search_seconds,
 			object_storage_full_percent: self.object_storage_full_percent,
 			scratch_capacity_bytes: self.scratch_capacity_bytes,
+			completion_attachment_files: self.completion_attachment_files,
+			completion_attachment_bytes: self.completion_attachment_bytes,
 		};
 		capacity
 			.validate()
@@ -377,4 +385,12 @@ mod tests {
 		assert!(problem(json!({"key": {}})).contains("must name a file or a kms"));
 		assert!(problem(json!({"key": {"file": "  "}})).contains("must not be blank"));
 	}
+}
+
+fn default_completion_attachment_files() -> u64 {
+	aidash_domain::capacity::DEFAULT_COMPLETION_ATTACHMENT_FILES
+}
+
+fn default_completion_attachment_bytes() -> u64 {
+	aidash_domain::capacity::DEFAULT_COMPLETION_ATTACHMENT_BYTES
 }

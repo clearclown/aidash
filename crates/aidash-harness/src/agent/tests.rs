@@ -1088,15 +1088,14 @@ impl ExecutionHome for Backend {
 			.lock()
 			.unwrap()
 			.push(completion.text.clone());
-		self.0.task.lock().unwrap().status = if completion
-			.verdict
-			.as_ref()
-			.is_some_and(|verdict| verdict.verdict == aidash_domain::goal::Verdict::Impossible)
-		{
+		let mut task = self.0.task.lock().unwrap();
+		task.status = if completion.failed() {
 			TaskStatus::Failed
 		} else {
 			TaskStatus::Completed
 		};
+		task.outcome = completion.outcome;
+		task.outcome_reason = completion.outcome_reason.clone();
 		Ok(completion.clone())
 	}
 	async fn abandon_unassigned(&self, parent: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>> {
@@ -1877,6 +1876,8 @@ fn fixture() -> Fixture {
 			description: "Fixture task".into(),
 			status: TaskStatus::Open,
 			goal: None,
+			outcome: None,
+			outcome_reason: None,
 			requirements: json!({}),
 			owner: None,
 			created_by: "human".into(),
@@ -5670,6 +5671,8 @@ async fn thread_wait_keeps_a_task_event_that_arrived_before_wait_commit(mut fixt
 		generation: 42,
 		task_id: task,
 		status: "COMPLETED".into(),
+		outcome: None,
+		outcome_reason: None,
 		duty_event: None,
 	});
 	respond(
@@ -5707,6 +5710,8 @@ async fn thread_wait_returns_a_booked_duty_event_as_data(mut fixture: Fixture) {
 		generation: 7,
 		task_id: Uuid::nil(),
 		status: "duty_event".into(),
+		outcome: None,
+		outcome_reason: None,
 		duty_event: Some(
 			json!({"kind":"duty_event","trigger":"webhook","payload":{"conclusion":"success"}}),
 		),
@@ -5898,6 +5903,8 @@ async fn a_wake_says_how_many_older_changes_it_left_out(mut fixture: Fixture) {
 		generation: 42,
 		task_id: task,
 		status: "COMPLETED".into(),
+		outcome: None,
+		outcome_reason: None,
 		duty_event: None,
 	});
 	respond(
@@ -5957,6 +5964,8 @@ async fn remote_wait_result_reports_fingerprint_change_without_task_details(mut 
 		generation: 2,
 		task_id: Uuid::new_v4(),
 		status: "COMPLETED".into(),
+		outcome: None,
+		outcome_reason: None,
 		duty_event: None,
 	});
 	*state.child_summary.lock().unwrap() = Some(ChildTaskSummary::default());

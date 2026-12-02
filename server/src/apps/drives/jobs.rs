@@ -22,7 +22,9 @@ use aidash_domain::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::query::{Alias, Expr, ExprTrait, LockType, Order, Query, SimpleExpr};
+use reinhardt::query::{
+	Alias, BinOper, Expr, ExprTrait, LockType, Order, Query, SimpleExpr, types::PgBinOper,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +32,8 @@ use uuid::Uuid;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Plan {
+	#[serde(default)]
+	destination: String,
 	node: String,
 	base: PublishBase,
 	changes: Vec<Change>,
@@ -151,6 +155,7 @@ pub(super) async fn publish(
 		}
 	}
 	let plan = Plan {
+		destination: destination.to_owned(),
 		node: node.to_string(),
 		base: normalize_base(input.base_version)?,
 		changes,
@@ -192,8 +197,14 @@ pub(super) async fn publish(
 			.await?
 			.ok_or_else(|| Error::NotFound("Drive job disappeared".into()))?;
 		tx.commit().await?;
-		if let Some(result) = process(store, job).await? {
-			return Ok(serde_json::to_value(result)?);
+		match process(store, job).await {
+			Ok(Some(result)) => return Ok(serde_json::to_value(result)?),
+			Ok(None) => {}
+			Err(error) if permanent_failure(&error) => {
+				mark_failed(store, &tenant, operation, &error).await?;
+				return Ok(failed_publication(operation, &error));
+			}
+			Err(error) => return Err(error),
 		}
 	}
 	Ok(json!({"status":"pending","job_id":operation,"estimated_seconds":estimated_seconds}))
@@ -448,10 +459,7 @@ pub(super) async fn tick(store: &Store) -> Result<()> {
 		let tenant = job.tenant.clone();
 		let attempts = job.attempts;
 		if let Err(error) = process(store, job).await {
-			if matches!(
-				error,
-				Error::Forbidden | Error::Conflict(_) | Error::Invalid(_) | Error::NotFound(_)
-			) {
+			if permanent_failure(&error) {
 				mark_failed(store, &tenant, id, &error).await?;
 			} else {
 				tracing::warn!(job = %id, %error, "Drive publication will retry");
@@ -490,7 +498,7 @@ async fn mark_failed(store: &Store, tenant: &str, id: Uuid, error: &Error) -> Re
 	if db::rows::<Job>(tx.as_mut(), &query).await?.is_empty() {
 		return Ok(());
 	}
-	let result = json!({"status":"failed","job_id":id,"error":error.to_string()}).to_string();
+	let result = failed_publication(id, error).to_string();
 	db::update(
 		tx.as_mut(),
 		"drive_jobs",
@@ -734,4 +742,95 @@ async fn upload(
 		offset += bytes.len() as u64;
 	}
 	pending.seal(Some(&file.sha256)).await
+}
+
+fn permanent_failure(error: &Error) -> bool {
+	matches!(
+		error,
+		Error::Forbidden | Error::Conflict(_) | Error::Invalid(_) | Error::NotFound(_)
+	)
+}
+
+fn failed_publication(id: Uuid, error: &Error) -> Value {
+	let code = match error {
+		Error::Forbidden => "forbidden",
+		Error::Conflict(_) => "conflict",
+		Error::NotFound(_) => "not_found",
+		Error::Invalid(_) => "invalid",
+		_ => "drive_publish_failed",
+	};
+	json!({"status":"failed", "job_id":id, "error":error.to_string(), "error_code":code})
+}
+
+pub(crate) async fn publication_attempts(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	task_id: Uuid,
+) -> Result<Vec<aidash_domain::goal::evidence::PublishAttempt>> {
+	use aidash_domain::goal::evidence::{PublishAttempt, PublishFailure};
+	#[derive(Deserialize)]
+	struct Attempt {
+		destination: Option<String>,
+		state: String,
+		result: Option<String>,
+		created_at: chrono::DateTime<chrono::Utc>,
+	}
+	let mut query = Query::select();
+	query
+		.expr_as(
+			Expr::col("plan").binary(
+				BinOper::PgOperator(PgBinOper::JsonGetAsText),
+				Expr::value("destination"),
+			),
+			Alias::new("destination"),
+		)
+		.columns(["state", "result", "created_at"].map(Alias::new))
+		.from(Alias::new("drive_jobs"))
+		.and_where(db::col("tenant").eq(tenant))
+		.and_where(db::col("task_id").eq(Expr::value(task_id)))
+		.and_where(db::col("state").is_in(["failed", "finished"]))
+		.order_by(Alias::new("created_at"), Order::Desc);
+	db::rows::<Attempt>(tx, &query)
+		.await?
+		.into_iter()
+		.map(|attempt| {
+			let result: Value = attempt
+				.result
+				.as_deref()
+				.map(serde_json::from_str)
+				.transpose()?
+				.unwrap_or_default();
+			let at = attempt.created_at;
+			Ok(PublishAttempt {
+				destination: attempt.destination.unwrap_or_default(),
+				at,
+				failure: match result["status"].as_str() {
+					Some("published") => None,
+					Some("conflict") => Some(PublishFailure {
+						code: "conflict".into(),
+						message: format!("Drive base version conflicts at {}", result["paths"])
+							.chars()
+							.take(300)
+							.collect(),
+					}),
+					_ if attempt.state == "failed" => Some(PublishFailure {
+						code: result["error_code"]
+							.as_str()
+							.unwrap_or("drive_publish_failed")
+							.to_owned(),
+						message: result["error"]
+							.as_str()
+							.unwrap_or("Drive publication failed")
+							.chars()
+							.take(300)
+							.collect(),
+					}),
+					_ => Some(PublishFailure {
+						code: "invalid_publication_result".into(),
+						message: "Drive job has no confirmed publication".into(),
+					}),
+				},
+			})
+		})
+		.collect()
 }

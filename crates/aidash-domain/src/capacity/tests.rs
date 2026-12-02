@@ -5,6 +5,7 @@ fn limits(retained: Option<u64>, scratch: Option<u64>) -> CapacityLimits {
 	CapacityLimits {
 		retained_bytes: retained,
 		scratch_capacity_bytes: scratch,
+		..Default::default()
 	}
 }
 
@@ -40,7 +41,11 @@ fn a_tenant_override_comes_first_and_unset_means_no_limit(
 	};
 	assert_eq!(
 		CapacityLimits::effective(&tenant, &deployment, &fallback),
-		expected
+		CapacityLimits {
+			completion_attachment_files: Some(DEFAULT_COMPLETION_ATTACHMENT_FILES),
+			completion_attachment_bytes: Some(DEFAULT_COMPLETION_ATTACHMENT_BYTES),
+			..expected
+		}
 	);
 }
 

@@ -142,6 +142,10 @@ pub struct Context {
 		skip_serializing_if = "crate::goal::JudgingProgress::is_empty"
 	)]
 	pub goal_judging: crate::goal::JudgingProgress,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub task_outcome: Option<crate::goal::OutcomeDeclaration>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub publish_failures: Vec<crate::goal::evidence::PublishAttempt>,
 	// Keep Goal payloads off the stack of every worker step, including steps
 	// that run deep tool calls without ever judging or completing the Task.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -216,6 +220,10 @@ struct StoredContext {
 	exposure: ExposureState,
 	#[serde(default)]
 	goal_judging: crate::goal::JudgingProgress,
+	#[serde(default)]
+	task_outcome: Option<crate::goal::OutcomeDeclaration>,
+	#[serde(default)]
+	publish_failures: Vec<crate::goal::evidence::PublishAttempt>,
 	#[serde(default)]
 	goal_transcript: Option<Box<crate::provider::ModelContext>>,
 	#[serde(default)]
@@ -323,6 +331,8 @@ impl<'de> Deserialize<'de> for Context {
 			message_inference_coverage: stored.message_inference_coverage,
 			exposure: stored.exposure,
 			goal_judging: stored.goal_judging,
+			task_outcome: stored.task_outcome,
+			publish_failures: stored.publish_failures,
 			goal_transcript: stored.goal_transcript,
 			final_completion: stored.final_completion,
 			completion_attempt: stored.completion_attempt,

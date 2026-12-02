@@ -35,11 +35,13 @@ async fn goal_must_be_judged_before_a_task_completes() {
 			aidash_domain::goal::Verdict::Met
 		],
 	);
-	assert!(
-		verdicts
-			.iter()
-			.all(|record| record.cost_nanocredits == Some(123) && record.model.id == "model")
-	);
+	assert!(verdicts.iter().all(|record| {
+		record.cost_nanocredits == Some(123)
+			&& record
+				.model
+				.as_ref()
+				.is_some_and(|model| model.id == "model")
+	}));
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 4);
 	assert!(requests[1].tools.is_empty() && requests[1].provider_tools.is_empty());
@@ -144,6 +146,7 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 		"done",
 		2048,
 		&config(1_000_000),
+		&Default::default(),
 	)
 	.unwrap();
 	let ModelContext::Native(whole) = &whole.context else {
@@ -152,9 +155,15 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 	assert!(!whole.volatile.contains("omitted_earlier_messages"));
 
 	// A smaller window keeps the newest turns and says how many were left out.
-	let request =
-		crate::agent::completion::judge_request(goal, &transcript, "done", 2048, &config(64_000))
-			.unwrap();
+	let request = crate::agent::completion::judge_request(
+		goal,
+		&transcript,
+		"done",
+		2048,
+		&config(64_000),
+		&Default::default(),
+	)
+	.unwrap();
 	request.ensure_fits(64_000).unwrap();
 	let ModelContext::Native(cut) = &request.context else {
 		panic!("native judge context")
@@ -165,4 +174,52 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 	assert!(cut.volatile.contains("turn 199 "));
 	assert!(!cut.volatile.contains("turn 0 "));
 	assert_eq!(data["transcript"]["answer"], "done");
+}
+
+#[tokio::test]
+async fn missing_required_command_vetoes_completion_and_pauses_without_model_calls() {
+	let mut fixture = goal_fixture();
+	fixture.backend.0.task.lock().unwrap().goal = Some("Verify with `cargo test`".into());
+	for _ in 0..6 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	assert!(
+		matches!(fixture.run.state, RunState::Waiting(ref wait) if matches!(**wait, WaitingState::Human { .. }))
+	);
+	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 3);
+	let verdicts = fixture.backend.0.goal_verdicts.lock().unwrap();
+	assert_eq!(verdicts.len(), 3);
+	assert!(verdicts.iter().all(|record| record.model.is_none()
+		&& record.judgment.verdict == aidash_domain::goal::Verdict::NotYet
+		&& record.judgment.reason.contains("cargo test")));
+	assert!(fixture.backend.0.published.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn declared_could_not_publishes_failed_completion_without_judging() {
+	use aidash_domain::goal::{OutcomeDeclaration, TaskOutcome};
+	let mut fixture = goal_fixture();
+	fixture.run.context.task_outcome = Some(OutcomeDeclaration {
+		outcome: TaskOutcome::CouldNot,
+		reason: Some("The requested file is missing.".into()),
+	});
+	for _ in 0..2 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	assert_eq!(fixture.run.phase(), RunPhase::Failed);
+	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
+	assert!(fixture.backend.0.goal_verdicts.lock().unwrap().is_empty());
+	let task = fixture.backend.task_value();
+	assert_eq!(task.status, TaskStatus::Failed);
+	assert_eq!(task.outcome, Some(TaskOutcome::CouldNot));
+	assert_eq!(
+		task.outcome_reason.as_deref(),
+		Some("The requested file is missing.")
+	);
+	let published = fixture.backend.0.published.lock().unwrap();
+	assert_eq!(published.len(), 1);
+	assert!(
+		published[0].contains("could not")
+			&& published[0].contains("The requested file is missing.")
+	);
 }

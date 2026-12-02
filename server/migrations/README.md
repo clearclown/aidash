@@ -1268,3 +1268,10 @@ Issue #1181 adds `registry/0095_browser_tools`, which admits the Agent Browser's
 
 `execution/0187_plugin_data_file_count` (after
 `execution/0186_handover_previews_state`) removes the file count ceiling on saved plugin
+
+`workspaces/0074_task_outcome` adds the optional Agent-declared outcome and
+reason to Tasks. `execution/0207_completion_attachment_limits` adds per-message
+attachment count and byte limits to the Deployment and Tenant capacity rows.
+`registry/0105_task_outcome_tool` extends the descriptor validator to admit
+`task_outcome`. The validator uses PostgreSQL function DDL, which Reinhardt
+cannot express as typed operations.

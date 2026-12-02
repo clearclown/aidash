@@ -560,7 +560,8 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "capability_describe"
 		| "capability_load"
 		| "capability_unload"
-		| "task_wait" => ToolReach::Run,
+		| "task_wait"
+		| "task_outcome" => ToolReach::Run,
 		"task_create" | "task_assign" | "deliverable_note" | "thread_message" | "thread_read"
 		| "thread_observe" | "thread_search" | "memory_recall" | "memory_reflect"
 		| "memory_mutate" | "file_share" | "attachment_copy" => ToolReach::HomeWorkspace,
@@ -928,6 +929,7 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"capability_load",
 	"capability_unload",
 	"task_wait",
+	"task_outcome",
 	"task_create",
 	"task_assign",
 	"deliverable_note",
@@ -1208,7 +1210,8 @@ mod tests {
 				"capability_describe",
 				"capability_load",
 				"capability_unload",
-				"task_wait"
+				"task_wait",
+				"task_outcome"
 			])
 		);
 		assert_eq!(
