@@ -247,6 +247,8 @@ struct AppliedTeam {
 #[derive(Default, Deserialize)]
 struct TeamRuntime {
 	#[serde(default)]
+	conductor: Option<Uuid>,
+	#[serde(default)]
 	work: aidash_domain::topology::team::Work,
 	#[serde(default)]
 	links: BTreeMap<String, Uuid>,
@@ -286,7 +288,8 @@ async fn node_activity(
 	access: &mut Access,
 	root: &Task,
 	node: &str,
-	seats: &[Uuid],
+	runtime: &TeamRuntime,
+	seat: &str,
 ) -> Result<NodeActivity> {
 	// The Home owns the delegated Task and its returned Message. The peer's
 	// internal Thread, Runs and costs are outside the Card's read boundary.
@@ -295,15 +298,23 @@ async fn node_activity(
 		.from(Alias::new("authorization_remote_grants"))
 		.and_where(Expr::col("node_id").eq(node))
 		.to_owned();
+	let handoffs = if runtime.conductor.is_none() {
+		Expr::col("parent_id").eq(Expr::value(root.id))
+	} else {
+		Expr::col("id").is_in(
+			runtime
+				.node_tasks
+				.iter()
+				.filter(|(_, owner)| owner.as_str() == seat)
+				.map(|(id, _)| Expr::value(*id)),
+		)
+	};
 	let matching: Option<Task> = crate::database::query_as(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("tasks"))
-			.and_where(
-				Expr::col("id")
-					.is_in(seats.iter().copied().map(Expr::value))
-					.or(Expr::col("parent_id").eq(Expr::value(root.id))),
-			)
+			.and_where(handoffs)
+			.and_where(Expr::col("node_handoff").is_not_null())
 			.and_where(Expr::col("id").in_subquery(delegated))
 			.order_by(Alias::new("created_at"), Order::Desc)
 			.order_by(Alias::new("id"), Order::Desc)
@@ -530,19 +541,7 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 
 			let id = person.id().to_owned();
 			if let aidash_domain::topology::Participant::Node { node, .. } = person {
-				let activity = node_activity(
-					access,
-					&task,
-					node,
-					&saved
-						.runtime
-						.node_tasks
-						.iter()
-						.filter(|(_, seat)| *seat == person.id())
-						.map(|(task, _)| *task)
-						.collect::<Vec<_>>(),
-				)
-				.await?;
+				let activity = node_activity(access, &task, node, &saved.runtime, &id).await?;
 				card.participants
 					.push(ParticipantActivity::Remote { id, activity });
 				continue;
