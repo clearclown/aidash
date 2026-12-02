@@ -6,7 +6,7 @@ use aidash_application::{recovery::DependencyWait, tenancy::TenancyScope};
 use chrono::{DateTime, Duration, Utc};
 use reinhardt::{
 	core::exception::Error as FrameworkError,
-	db::orm::{Json, Model, execution::convert_values},
+	db::orm::{Model, execution::convert_values},
 	query::{Alias, IntoValue, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder},
 };
 use serde::{Deserialize, Serialize};
@@ -118,13 +118,7 @@ impl Gate {
 		let result = change(&mut state);
 		let updated = serde_json::to_value(state)?;
 		if updated != row.state.0 {
-			DependencyOutage::objects()
-				.filter(DependencyOutage::field_id().eq(self.id.clone()))
-				.update_fields_with_conn(
-					&mut *tx,
-					[(DependencyOutage::field_state(), Json(updated))],
-				)
-				.await?;
+			save_state(&mut *tx, &self.id, updated).await?;
 		}
 		tx.commit().await?;
 		Ok(result)
@@ -650,6 +644,21 @@ impl aidash_application::ports::decision::ApprovalRecovery for Gate {
 	}
 }
 
+async fn save_state(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	id: &str,
+	state: serde_json::Value,
+) -> Result<()> {
+	use reinhardt::query::{Expr, ExprTrait as _};
+	let (sql, values) = Query::update()
+		.table(Alias::new(DependencyOutage::table_name()))
+		.value(Alias::new("state"), state)
+		.and_where(Expr::col("id").eq(id.to_owned()))
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
+	Ok(())
+}
+
 /// Release a paused or cancelled Run in the same transaction as the control
 /// decision. Lock matching dependencies in stable order across cascades.
 pub(super) async fn detach(
@@ -696,16 +705,7 @@ pub(super) async fn detach(
 				state.release = None;
 			}
 		}
-		DependencyOutage::objects()
-			.filter(DependencyOutage::field_id().eq(id))
-			.update_fields_with_conn(
-				&mut *tx,
-				[(
-					DependencyOutage::field_state(),
-					Json(serde_json::to_value(state)?),
-				)],
-			)
-			.await?;
+		save_state(tx, &id, serde_json::to_value(state)?).await?;
 	}
 	Ok(())
 }
