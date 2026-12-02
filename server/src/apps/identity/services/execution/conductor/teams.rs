@@ -488,7 +488,7 @@ pub(super) async fn start_script(
 		recipient: Some(entry.clone()),
 		messages: vec![description.to_owned()],
 	};
-	deliver(access, f, state, run, key, vec![notice]).await?;
+	deliver(access, f, state, run, key, vec![notice], true).await?;
 	Ok(json!({"task_id":task,"wait_seconds":3600}))
 }
 

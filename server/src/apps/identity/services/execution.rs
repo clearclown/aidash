@@ -1,6 +1,7 @@
 #[path = "execution/conductor.rs"]
 pub(crate) mod conductor;
 #[doc(hidden)]
+#[path = "execution/testing.rs"]
 pub mod testing;
 use super::{access::Access, catalog, identity::SubjectIdentity};
 use crate::apps::identity::repositories::execution::Grant;
