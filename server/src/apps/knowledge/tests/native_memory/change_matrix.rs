@@ -558,8 +558,8 @@ async fn impact_lists_visible_dependents_before_and_after_a_change(
 			.iter()
 			.map(|run| (run.id, run.read_revision, run.fenced))
 			.collect::<Vec<_>>(),
-		vec![(run, 1, true)],
-		"the post-change view reports the reader as fenced"
+		vec![(run, 1, false)],
+		"Built-in Memory marks facts instead of fencing readers (#928, #1256)"
 	);
 	assert!(
 		after.units[0].derived.is_empty(),

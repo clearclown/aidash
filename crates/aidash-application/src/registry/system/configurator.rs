@@ -17,11 +17,8 @@ pub(crate) fn sandbox_description(operation: &str) -> Option<&'static str> {
 			"Wait for an interpreter operation. Use next_offset to read later output. wait_seconds defaults to 300, up to 3600."
 		}
 		"python_cancel" => "Cancel an interpreter operation. Earlier file changes may persist.",
-		"file_save" => {
-			"Save selected Scratch Space files or directories to the Working Area. Include deliverables and reusable source files. Exclude installed dependencies and temporary files. Sync removes previously saved files under the selected paths that are now gone."
-		}
 		"apply_patch" => {
-			"Apply file additions, updates and deletions in patch format. Supply the current revision and the expected digest or absence of every affected path. A new area starts at revision 1."
+			"Apply file additions, updates and deletions in patch format to paths relative to the Scratch Space root."
 		}
 		_ => return None,
 	})
@@ -38,18 +35,23 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 	for &operation in ["node_create", "setting_request"]
 		.iter()
 		.chain(aidash_domain::tool::configurator::TOOLS)
-		.chain(SANDBOX)
 	{
 		bindings.push(
 			json!({"kind":"tool","target":QualifiedRef::builtin(node,operation),"alias":operation}),
 		);
+	}
+	// Sandboxed operations pin their group's current declaration.
+	for &operation in SANDBOX {
+		let mut target = QualifiedRef::builtin(node, operation);
+		target.version = aidash_domain::tool::configurator::sandbox_version(operation).into();
+		bindings.push(json!({"kind":"tool","target":target,"alias":operation}));
 	}
 	let agent = json!({"id":ID,"kind":"agent","version":VERSION,
 		"name":{"en":"Tenant Configurator","ja":"テナント設定エージェント"},
 		"description":{"en":"Configure this Tenant at its administrator's request."},
 		"tags":["system"],"languages":[],"capabilities":[],"schema":{},
 		// #1154 supplies the Task Model when this definition is admitted.
-		"config":{"schema_version":1,"instructions":"Respond in the person's language from your first message. Follow the Tenant configuration guide. Build and test missing capabilities in the Scratch Space. For a service that gives keys only on its website, create them yourself in the Agent Browser first: have the person sign in with browser_handover, then save each key with tenant_secret_set. Ask with setting_request only if that fails.",
+		"config":{"instructions":"Respond in the person's language from your first message. Follow the Tenant configuration guide. Build and test missing capabilities in the Scratch Space. For a service that gives keys only on its website, create them yourself in the Agent Browser first: have the person sign in with browser_handover, then save each key with tenant_secret_set. Ask with setting_request only if that fails.",
 			"bindings":bindings}});
 	Ok([
 		serde_json::from_value(guide)?,

@@ -48,6 +48,10 @@ fn refusal(status: StatusCode, code: &str) -> Response {
 
 /// 412 for a client of another tus version; every request except OPTIONS
 /// must name the version it speaks.
+#[allow(
+	clippy::result_large_err,
+	reason = "the refusal is the response itself and is built once per rejected request"
+)]
 fn version(request: &Request) -> std::result::Result<(), Response> {
 	if header(request, "Tus-Resumable") == Some(TUS_VERSION) {
 		Ok(())

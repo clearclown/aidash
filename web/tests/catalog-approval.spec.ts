@@ -7,6 +7,8 @@ import {
   routeRegistryVersions,
   routeTenantActions,
   tenantSubject,
+  isAgentDocuments,
+  noAgentDocuments,
 } from "./registry-fixture";
 
 const entry = (
@@ -58,6 +60,8 @@ async function dashboard(
     const path = new URL(route.request().url()).pathname;
     requests.push(path);
     if (path === "/api/events/stream") return route.abort();
+    if (isAgentDocuments(path))
+      return route.fulfill({ json: noAgentDocuments });
     if (path === "/api/session")
       return route.fulfill({ json: { access, node_id: "aidash://node" } });
     if (path === "/api/state")
