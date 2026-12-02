@@ -662,7 +662,7 @@ async fn journal_pages_and_cells_export_only_the_selected_public_event(
 		refused.to_string().contains("JOURNAL_EXPORT_LIMIT"),
 		"{refused}"
 	);
-	assert!(runner.calls_to("/v1/operations").is_empty());
+	assert_eq!(runner.calls_to("/v1/operations").count(), 0);
 	let result = query.invoke(&context, bounded, "bounded").await.unwrap();
 	assert_eq!(result["stdout"], "東");
 	assert_eq!(result["truncated"], true);

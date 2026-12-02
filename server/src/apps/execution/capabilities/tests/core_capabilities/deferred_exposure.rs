@@ -1992,11 +1992,11 @@ async fn explicit_skill_source_delivers_attributed_data_until_approval_is_withdr
 
 	let run = d.delegate(d.c.task, &agent.version).await;
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-	while d.requests().await.is_empty() {
+	while d.requests().is_empty() {
 		d.step().await;
 		assert!(tokio::time::Instant::now() < deadline, "no first inference");
 	}
-	let requests = d.requests().await;
+	let requests = d.requests();
 	assert_eq!(requests.len(), 1);
 	let first = &requests[0];
 	let context = common::captured_context(first);
@@ -2025,7 +2025,7 @@ async fn explicit_skill_source_delivers_attributed_data_until_approval_is_withdr
 	let ended = d.drive(run.id).await;
 	assert_ne!(ended.phase(), RunPhase::Completed);
 	assert_eq!(
-		d.requests().await.len(),
+		d.requests().len(),
 		1,
 		"no inference with withdrawn Skill data"
 	);
