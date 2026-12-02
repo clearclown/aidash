@@ -96,7 +96,7 @@ async fn frame(
 			roots.order_by(Alias::new("created_at"), Order::Asc);
 		} else {
 			roots
-				.and_where(Expr::col("created_at").lte(at))
+				.and_where(Expr::col("created_at").lte(Expr::value(at)))
 				.order_by(Alias::new("created_at"), Order::Desc);
 		}
 		let root: Option<aidash_domain::Task> =
@@ -237,7 +237,7 @@ async fn frame(
 				.to_owned();
 			query
 				.and_where(Expr::col("thread_id").in_subquery(nested))
-				.and_where(Expr::col("created_at").lte(at))
+				.and_where(Expr::col("created_at").lte(Expr::value(at)))
 				.order_by(Alias::new("created_at"), Order::Desc)
 				.order_by(Alias::new("id"), Order::Desc);
 			true

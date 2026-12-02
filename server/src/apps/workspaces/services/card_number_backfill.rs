@@ -44,7 +44,7 @@ pub(crate) fn forward() -> String {
 /// One-Agent Subnodes created before links existed also belong to their
 /// Conductor's Card. The original top-level sequence is never renumbered.
 pub(crate) fn nest_existing_subnodes() -> String {
-	use reinhardt::query::{ExprTrait, JoinType};
+	use reinhardt::query::{ExprTrait, JoinType, TableRef};
 	let a = Alias::new;
 	let parent = |field: &str| {
 		Query::select()
@@ -55,10 +55,9 @@ pub(crate) fn nest_existing_subnodes() -> String {
 				a("tasks"),
 				Expr::col((a("tasks"), a("id"))).equals((a("subnodes"), a("creator_task_id"))),
 			)
-			.join_as(
+			.join(
 				JoinType::InnerJoin,
-				a("threads"),
-				a("parent"),
+				TableRef::table_alias(a("threads"), a("parent")),
 				Expr::col((a("parent"), a("id"))).equals((a("tasks"), a("thread_id"))),
 			)
 			.and_where(Expr::col((a("subnodes"), a("thread_id"))).equals((a("threads"), a("id"))))
