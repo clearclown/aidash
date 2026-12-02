@@ -612,12 +612,12 @@ impl Threads {
 		policy: &crate::config::ScratchOperatorPolicy,
 	) -> Result<(Thread, Task)> {
 		let mut access = Access::begin(&self.store, &self.identity).await?;
-		if !access
+		if access
 			.snapshot
 			.bundle
 			.subjects
 			.get(&self.identity.subject)
-			.is_some_and(|s| s.kind == aidash_domain::policy::SubjectKind::User)
+			.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
 		{
 			return access.finish(Err(crate::Error::Forbidden)).await;
 		}

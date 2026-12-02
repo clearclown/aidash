@@ -131,17 +131,14 @@ fn column_candidates(column: Column) -> reinhardt::query::SimpleExpr {
 	match column {
 		Column::Ended => Expr::col("closed_at")
 			.is_not_null()
-			.or(Expr::col("conducted").eq(false).and(ended))
-			.into(),
+			.or(Expr::col("conducted").eq(false).and(ended)),
 		Column::Planning => Expr::col("conducted")
 			.eq(true)
-			.and(Expr::col("closed_at").is_null())
-			.into(),
+			.and(Expr::col("closed_at").is_null()),
 		Column::Doing => Expr::col("conducted")
 			.eq(false)
 			.or(root_has_team())
-			.and(ended.not())
-			.into(),
+			.and(ended.not()),
 		Column::YourTurn => root_has_team()
 			.or(Expr::exists(
 				Query::select()
@@ -158,8 +155,7 @@ fn column_candidates(column: Column) -> reinhardt::query::SimpleExpr {
 					.and_where(Expr::col("thread_id").equals(thread_id))
 					.and_where(approval_wait())
 					.to_owned(),
-			))
-			.into(),
+			)),
 		Column::Stuck => Expr::subquery(root_status)
 			.is_in(["BLOCKED", "FAILED"])
 			.or(Expr::exists(
@@ -169,8 +165,7 @@ fn column_candidates(column: Column) -> reinhardt::query::SimpleExpr {
 					.and_where(Expr::col("thread_id").equals(thread_id))
 					.and_where(Expr::col("control").eq("PAUSED"))
 					.to_owned(),
-			))
-			.into(),
+			)),
 	}
 }
 
