@@ -8487,15 +8487,18 @@ async fn card_numbers_follow_creation_order_and_continue_after_upgrade(
 			.unwrap();
 	}
 	fixture.migrate().await;
-	sqlx::query(insert)
-		.bind(tenant)
-		.bind(node.as_str())
-		.bind(scratch)
-		.bind(Uuid::from_u128(4))
-		.bind(0.0_f64)
-		.execute(&pool)
-		.await
-		.unwrap();
+	let insert_next = |id| {
+		sqlx::query(insert)
+			.bind(tenant)
+			.bind(node.as_str())
+			.bind(scratch)
+			.bind(Uuid::from_u128(id))
+			.bind(0.0_f64)
+			.execute(&pool)
+	};
+	let (first, second) = tokio::join!(insert_next(4), insert_next(5));
+	first.unwrap();
+	second.unwrap();
 	let cards: Vec<(Uuid, i64, bool)> = sqlx::query_as(
 		"SELECT id, card_number, conducted FROM threads WHERE tenant = $1 ORDER BY card_number",
 	)
@@ -8504,7 +8507,16 @@ async fn card_numbers_follow_creation_order_and_continue_after_upgrade(
 	.await
 	.unwrap();
 	assert_eq!(
-		cards,
-		[(3, 1), (1, 2), (2, 3), (4, 4)].map(|(id, number)| (Uuid::from_u128(id), number, false))
+		cards[..3],
+		[(3, 1), (1, 2), (2, 3)].map(|(id, number)| (Uuid::from_u128(id), number, false))
+	);
+	let new = &cards[3..];
+	assert_eq!(new.iter().map(|row| row.1).collect::<Vec<_>>(), [4, 5]);
+	assert!(new.iter().all(|row| !row.2));
+	assert_eq!(
+		new.iter()
+			.map(|row| row.0.as_u128())
+			.collect::<BTreeSet<_>>(),
+		BTreeSet::from([4, 5])
 	);
 }
