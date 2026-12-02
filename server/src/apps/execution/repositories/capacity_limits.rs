@@ -13,40 +13,42 @@ fn bytes(value: Option<i64>) -> Option<u64> {
 	value.and_then(|bytes| u64::try_from(bytes).ok())
 }
 
+/// `(tenant, retained_bytes, scratch_capacity_bytes, completion_attachment_files,
+/// completion_attachment_bytes)` as stored.
+type StoredRow = (String, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+
 /// The Deployment's row and the Tenant's override, as stored.
 pub(crate) async fn stored(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 ) -> Result<(CapacityLimits, CapacityLimits)> {
-	let rows: Vec<(String, Option<i64>, Option<i64>, Option<i64>, Option<i64>)> =
-		crate::database::native::query_as(
-			&Query::select()
-				.columns(
-					[
-						"tenant",
-						"retained_bytes",
-						"scratch_capacity_bytes",
-						"completion_attachment_files",
-						"completion_attachment_bytes",
-					]
-					.map(Alias::new),
-				)
-				.from(Alias::new("core_capacity_limits"))
-				.and_where(
-					Expr::col(Alias::new("tenant"))
-						.is_in([DEPLOYMENT_ROW, tenant].map(Expr::value)),
-				)
-				.to_string(PostgresQueryBuilder),
-		)
-		.columns(&[
-			"tenant",
-			"retained_bytes",
-			"scratch_capacity_bytes",
-			"completion_attachment_files",
-			"completion_attachment_bytes",
-		])
-		.fetch_all(tx)
-		.await?;
+	let rows: Vec<StoredRow> = crate::database::native::query_as(
+		&Query::select()
+			.columns(
+				[
+					"tenant",
+					"retained_bytes",
+					"scratch_capacity_bytes",
+					"completion_attachment_files",
+					"completion_attachment_bytes",
+				]
+				.map(Alias::new),
+			)
+			.from(Alias::new("core_capacity_limits"))
+			.and_where(
+				Expr::col(Alias::new("tenant")).is_in([DEPLOYMENT_ROW, tenant].map(Expr::value)),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&[
+		"tenant",
+		"retained_bytes",
+		"scratch_capacity_bytes",
+		"completion_attachment_files",
+		"completion_attachment_bytes",
+	])
+	.fetch_all(tx)
+	.await?;
 	let mut deployment = CapacityLimits::default();
 	let mut own = CapacityLimits::default();
 	for (row, retained, scratch, attachments, attachment_bytes) in rows {
