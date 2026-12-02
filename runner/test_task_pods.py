@@ -260,6 +260,14 @@ class TaskPodTests(TestCase):
             {'pod_id': task['pod_id'], 'generation': 1, 'ready': True}
         ]
 
+    def test_replaced_uid_cannot_renew_the_same_server_generation(self):
+        from task_pods import observe_uid
+
+        uid = str(uuid4())
+        self.assertTrue(observe_uid(self.root, uid))
+        self.assertFalse(observe_uid(self.root, str(uuid4())))
+        self.assertTrue(observe_uid(self.root, uid))
+
     def test_pool_retirement_fences_a_delayed_first_warm(self):
         from execution_pod import ExecutionPodError
 
@@ -296,6 +304,45 @@ class TaskPodTests(TestCase):
         self.assertTrue(local_disk(controller, claim))
         controller.config['storage_profile'] = 'network'
         self.assertFalse(local_disk(controller, claim))
+
+    def test_stopped_layer_checkpoint_uses_a_fenced_read_only_reader(self):
+        from layer_checkpoint import archive_command
+
+        row = binding()
+        calls = []
+        deadline = int(time.time()) + 25
+        backend = SimpleNamespace(
+            binding=row,
+            runner=SimpleNamespace(
+                task_pods=SimpleNamespace(
+                    deadlines={(row['pod_id'], row['pod_generation']): deadline}
+                )
+            ),
+            kube=lambda args, data=None, **_: calls.append((args, data)),
+        )
+        controller = SimpleNamespace(
+            backend=backend,
+            config={
+                'claim_name': 'task-layer-' + row['layer_id'],
+                'helper_image': 'trusted',
+                'runtime_class': 'runsc',
+            },
+            _get=lambda *_: None,
+        )
+        stint = str(uuid4())
+        with archive_command(controller, 'absent', stint) as (command, _):
+            spec = json.loads(calls[0][1])['spec']
+            self.assertTrue(spec['volumes'][0]['persistentVolumeClaim']['readOnly'])
+            self.assertEqual(
+                spec['volumes'][0]['persistentVolumeClaim']['claimName'],
+                controller.config['claim_name'],
+            )
+            reader = spec['containers'][0]
+            self.assertEqual(reader['image'], 'trusted')
+            self.assertTrue(reader['volumeMounts'][0]['readOnly'])
+            self.assertEqual(json.loads(command[-2]), row)
+            self.assertEqual(int(command[-1]), deadline)
+        self.assertEqual(calls[-1][0][:3], ['delete', 'pod', 'layer-read-' + stint])
 
     def test_delta_preserves_file_modes_links_and_extended_attributes(self):
         import os

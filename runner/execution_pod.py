@@ -3545,17 +3545,6 @@ print(json.dumps(r))'''
                     raise ExecutionPodError('stop_failed', 'Could not stop background process: ' + str(error)) from error
                 time.sleep(.1)
 
-    def reset(self, settings):
-        with self._space_lock(settings['scratch_space_id']):
-            return self._reset(settings)
-
-    def _reset(self, settings):
-        if not self.admitted:
-            raise ExecutionPodError('admission_unverified', 'Execution Pod admission has not been verified')
-        self.stop(settings['scratch_space_id'], reason='pod_reset')
-        result = self.ensure(dict(settings, _reset_system=True))
-        return dict(result, reset=True)
-
     def change_log(self, scratch_space_id, offset=0, limit=65536):
         import json
         from control import scratch_resource_name

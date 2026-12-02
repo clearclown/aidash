@@ -231,6 +231,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("pod_generation", FieldType::BigInteger).with_not_null(true),
 				ColumnDefinition::new("task_generation", FieldType::BigInteger).with_not_null(true),
 				ColumnDefinition::new("ended_at", FieldType::TimestampTz).with_not_null(true),
+                ColumnDefinition::new("retry_at", FieldType::TimestampTz).with_not_null(true),
 				ColumnDefinition::new("state", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("digest", FieldType::Text).with_not_null(false),
 			],

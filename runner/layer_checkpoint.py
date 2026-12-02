@@ -1,5 +1,6 @@
 """Stream a Task Layer's upper directory to the trusted Runner journal at Stint end."""
 
+from contextlib import contextmanager
 import base64
 import hashlib
 import json
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from uuid import UUID
 
 
@@ -46,14 +48,112 @@ def local_disk(controller, claim):
     )
 
 
+@contextmanager
+def archive_command(controller, name, stint):
+    from execution_pod import base_command
+
+    backend = controller.backend
+    if controller._get('pod', name):
+        args = ['exec', name, '-c', 'execution', '--'] + base_command('checkpoint-layer')
+        yield backend.prepare_helper_exec(args)
+        return
+
+    # Once idle, the Task has only its PVC. A trusted read-only Pod can still
+    # export the upper on the PVC's node without recreating an execution writer.
+    binding = backend.binding
+    manifest = json.dumps(binding, sort_keys=True)
+    reader = 'layer-read-' + stint
+    claim = controller.config['claim_name']
+    config = controller.config
+    spec = {
+        'apiVersion': 'v1',
+        'kind': 'Pod',
+        'metadata': {
+            'name': reader,
+            'labels': {'aidash-sandbox': 'true', 'aidash.run/checkpoint': stint},
+            'annotations': {'aidash.run/task-placement': manifest},
+        },
+        'spec': {
+            'runtimeClassName': config['runtime_class'],
+            'restartPolicy': 'Never',
+            'activeDeadlineSeconds': 1860,
+            'automountServiceAccountToken': False,
+            'nodeSelector': config.get('node_selector', {}),
+            'tolerations': config.get('tolerations', []),
+            'volumes': [
+                {'name': 'layer', 'persistentVolumeClaim': {'claimName': claim, 'readOnly': True}}
+            ],
+            'containers': [
+                {
+                    'name': 'reader',
+                    'image': config['helper_image'],
+                    'command': ['sleep', '1850'],
+                    'env': [{'name': 'AIDASH_CHECKPOINT_PLACEMENT', 'value': manifest}],
+                    'resources': {'limits': {'cpu': '250m', 'memory': '128Mi'}},
+                    'securityContext': {
+                        'runAsUser': 0,
+                        'readOnlyRootFilesystem': True,
+                        'allowPrivilegeEscalation': False,
+                        'capabilities': {'drop': ['ALL'], 'add': ['DAC_READ_SEARCH']},
+                    },
+                    'volumeMounts': [
+                        {'name': 'layer', 'mountPath': '/task-layer', 'readOnly': True}
+                    ],
+                }
+            ],
+        },
+    }
+    old = controller._get('pod', reader)
+    if old:
+        if old['metadata'].get('labels', {}).get('aidash.run/checkpoint') != stint:
+            raise ValueError('checkpoint reader identity differs')
+        if old['metadata'].get('annotations', {}).get(
+            'aidash.run/task-placement'
+        ) != manifest or old.get('status', {}).get('phase') in ('Failed', 'Succeeded'):
+            backend.kube(['delete', 'pod', reader, '--wait=true'])
+            old = None
+    if not old:
+        backend.kube(['create', '-f', '-'], json.dumps(spec).encode())
+    keep = False
+    try:
+        backend.kube(
+            ['wait', '--for=condition=Ready', 'pod/' + reader, '--timeout=120s'], timeout=125
+        )
+        key = (binding['pod_id'], binding['pod_generation'])
+        deadline = backend.runner.task_pods.deadlines.get(key, 0)
+        if deadline <= time.time() + 1:
+            from execution_pod import ExecutionPodError
+
+            keep = True
+            raise ExecutionPodError('stale_generation', 'renew the checkpoint reader lease')
+        yield (
+            [
+                'exec',
+                reader,
+                '-c',
+                'reader',
+                '--',
+                'python3',
+                '-I',
+                '/opt/aidash/layer_checkpoint.py',
+                'read-layer',
+                manifest,
+                str(deadline),
+            ],
+            b'',
+        )
+    finally:
+        if not keep:
+            backend.kube(['delete', 'pod', reader, '--ignore-not-found', '--wait=true'])
+
+
 def checkpoint(controller, route, request):
     from control import scratch_resource_name
-    from execution_pod import base_command
     from runner_journal import save, sync_directory
 
     stint = str(UUID(request['stint_id']))
     backend = controller.backend
-    directory = backend.root / 'checkpoints'
+    directory = backend.root.parent / 'checkpoints'
     directory.mkdir(mode=0o700, exist_ok=True)
     data = directory / (stint + '.tar')
     marker = directory / (stint + '.json')
@@ -77,12 +177,13 @@ def checkpoint(controller, route, request):
     if not local_disk(controller, claim):
         return {'local': False}
     name = scratch_resource_name(request['scratch_space_id'])
-    args = ['exec', name, '-c', 'execution', '--'] + base_command('checkpoint-layer')
-    args, bundle = backend.prepare_helper_exec(args)
     with tempfile.NamedTemporaryFile(dir=directory, delete=False) as temp:
         temporary = Path(temp.name)
     try:
-        with temporary.open('wb') as out:
+        with (
+            temporary.open('wb') as out,
+            archive_command(controller, name, stint) as (args, bundle),
+        ):
             subprocess.run(
                 backend.command + args,
                 env=backend.environment,
@@ -104,4 +205,11 @@ def checkpoint(controller, route, request):
 
 
 if __name__ == '__main__':
-    archive('/scratch-system/upper', sys.stdout.buffer)
+    if sys.argv[1:2] == ['read-layer']:
+        if json.loads(sys.argv[2]) != json.loads(
+            os.environ['AIDASH_CHECKPOINT_PLACEMENT']
+        ) or time.time() >= int(sys.argv[3]):
+            raise SystemExit('stale checkpoint reader generation')
+        archive('/task-layer/upper', sys.stdout.buffer)
+    else:
+        archive('/scratch-system/upper', sys.stdout.buffer)

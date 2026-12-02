@@ -662,7 +662,13 @@ pub(crate) async fn purge_space(
 				.await
 				.map_err(|e| Error::External(e.to_string()))?;
 		} else {
-			let reply=transport.request("POST","/v3/task-pool/reconcile",Some(&serde_json::json!({"action":"retire","pod_id":pod.id,"generation":pod.generation,"scratch_space_id":space}))).await?;
+			let request = serde_json::json!({
+				"action": "retire", "pod_id": pod.id,
+				"generation": pod.generation, "scratch_space_id": space,
+			});
+			let reply = transport
+				.request("POST", "/v3/task-pool/reconcile", Some(&request))
+				.await?;
 			if reply["retired"] != true {
 				return Err(Error::Conflict("pool retirement unconfirmed".into()));
 			}

@@ -11,18 +11,29 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 
 pub(crate) async fn deliver(store: &Store) -> Result<()> {
-	let mut tx = store
-		.control_pool
-		.begin(&TenancyScope::Deployment(
-			DeploymentScopeReason::CapabilityMaintenance,
-		))
-		.await?;
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	let mut tx = store.control_pool.begin(&scope).await?;
+	let earlier = Query::select()
+		.expr(Expr::value(1))
+		.from_as("execution_layer_checkpoints", "earlier")
+		.and_where(Expr::col(("earlier", "layer_id")).equals(("event", "layer_id")))
+		.and_where(Expr::col(("earlier", "state")).is_in(["pending", "uploaded"]))
+		.and_where(
+			Expr::col(("earlier", "ended_at"))
+				.lt(Expr::col(("event", "ended_at")))
+				.or(Expr::col(("earlier", "ended_at"))
+					.equals(("event", "ended_at"))
+					.and(Expr::col(("earlier", "id")).lt(Expr::col(("event", "id"))))),
+		)
+		.to_owned();
 	let queued = crate::database::native::query_scalar::<Uuid>(
 		&Query::select()
 			.column("id")
-			.from("execution_layer_checkpoints")
+			.from_as("execution_layer_checkpoints", "event")
 			.and_where(Expr::col("state").is_in(["pending", "uploaded"]))
-			.order_by("ended_at", Order::Asc)
+			.and_where(Expr::col("retry_at").lte(Expr::value(Utc::now())))
+			.and_where(Expr::not_exists(earlier))
+			.order_by("retry_at", Order::Asc)
 			.limit(1)
 			.lock(LockType::Update)
 			.lock_behavior(LockBehavior::SkipLocked)
@@ -31,37 +42,60 @@ pub(crate) async fn deliver(store: &Store) -> Result<()> {
 	.scalar_optional(&mut *tx)
 	.await?;
 	let Some(id) = queued else { return Ok(()) };
+	if let Err(error) = deliver_event(store, &mut tx, id).await {
+		tx.rollback().await?;
+		let mut retry = store.control_pool.begin(&scope).await?;
+		crate::database::native::query(
+			&Query::update()
+				.table("execution_layer_checkpoints")
+				.value("retry_at", Utc::now() + chrono::Duration::seconds(10))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::col("state").is_in(["pending", "uploaded"]))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *retry)
+		.await?;
+		retry.commit().await?;
+		return Err(error);
+	}
+	tx.commit().await?;
+	Ok(())
+}
+
+async fn deliver_event(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	id: Uuid,
+) -> Result<()> {
 	let mut event = LayerCheckpoint::objects()
 		.filter(LayerCheckpoint::field_id().eq(id))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or(Error::Forbidden)?;
 	let pod = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(event.pod_id))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or(Error::Forbidden)?;
 	let mut layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(event.layer_id))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or(Error::Forbidden)?;
 	let version = SpaceBaseVersion::objects()
 		.filter(SpaceBaseVersion::field_id().eq(layer.base_version_id))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
 		.ok_or(Error::Forbidden)?;
-	let mut binding = to_binding(&pod, &layer, version)?;
-	binding.fence.pod_generation = generation(event.pod_generation)?;
-	binding.fence.task_generation = generation(event.task_generation)?;
+	let binding = to_binding(&pod, &layer, version)?;
 	let runner = crate::bootstrap::operation_runner(store)?;
 	let external =
 		|e: aidash_application::ports::capabilities::execution_pod::ExecutionPodError| {
@@ -70,14 +104,12 @@ pub(crate) async fn deliver(store: &Store) -> Result<()> {
 	let same_generation =
 		layer.task_generation == event.task_generation && pod.generation == event.pod_generation;
 	if event.state == "uploaded" {
-		if same_generation {
-			runner
-				.release_checkpoint(&binding, id)
-				.await
-				.map_err(external)?;
-		}
+		runner
+			.release_checkpoint(&binding, id)
+			.await
+			.map_err(external)?;
 		event.state = "saved".into();
-	} else if !same_generation {
+	} else if !same_generation && pod.state != "stopped" {
 		event.state = "lost".into();
 	} else {
 		let meta = runner.checkpoint(&binding, id).await.map_err(external)?;
@@ -110,20 +142,19 @@ pub(crate) async fn deliver(store: &Store) -> Result<()> {
 				return Err(Error::Invalid("Task Layer checksum mismatch".into()));
 			}
 			file.rewind().await?;
-			bases::store_content(store, &mut tx, &event.tenant, digest, bytes, Box::pin(file))
-				.await?;
+			bases::store_content(store, tx, &event.tenant, digest, bytes, Box::pin(file)).await?;
 			// Reload under lock so a concurrent lease loss cannot restore an old generation.
 			layer = TaskLayer::objects()
 				.filter(TaskLayer::field_id().eq(event.layer_id))
 				.select_for_update()
-				.all_with_executor(&mut *tx)
+				.all_with_executor(&mut **tx)
 				.await
 				.map_err(DbError::from)?
 				.pop()
 				.ok_or(Error::Forbidden)?;
 			layer.stint_delta = Some(digest.to_string());
 			TaskLayer::objects()
-				.save_with_executor(&mut *tx, &layer)
+				.save_with_executor(&mut **tx, &layer)
 				.await
 				.map_err(DbError::from)?;
 			event.state = "uploaded".into();
@@ -131,9 +162,8 @@ pub(crate) async fn deliver(store: &Store) -> Result<()> {
 		}
 	}
 	LayerCheckpoint::objects()
-		.save_with_executor(&mut *tx, &event)
+		.save_with_executor(&mut **tx, &event)
 		.await
 		.map_err(DbError::from)?;
-	tx.commit().await?;
 	Ok(())
 }

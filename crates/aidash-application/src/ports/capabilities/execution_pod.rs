@@ -634,7 +634,6 @@ pub trait ExecutionPodRuntime: Send + Sync {
 		limit: u32,
 	) -> Result<ChangeLogChunk>;
 	async fn viewer_heartbeat(&self, scratch_space_id: &str, viewer_id: &str) -> Result<()>;
-	async fn reset(&self, settings: &ExecutionPodSettings) -> Result<PodReceipt>;
 	async fn stop(&self, scratch_space_id: &str) -> Result<()>;
 	async fn delete(&self, scratch_space_id: &str) -> Result<()>;
 }

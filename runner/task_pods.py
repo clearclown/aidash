@@ -4,6 +4,7 @@ from collections import defaultdict
 import json
 import re
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from uuid import UUID
@@ -109,6 +110,28 @@ def configure_task_pod(claim, pod, settings, binding, config):
         },
     ]
     pod['metadata']['labels'].update(claim['metadata']['labels'])
+
+
+def observe_uid(folder, uid):
+    """Bind a server generation to the first observed Kubernetes Pod incarnation."""
+    import os
+    from runner_journal import sync_directory
+
+    if not isinstance(uid, str) or not uid:
+        return False
+    marker = folder / 'incarnation'
+    if not marker.exists():
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=folder) as pending:
+            pending.write(uid.encode())
+            pending.flush()
+            os.fsync(pending.fileno())
+            try:
+                os.link(pending.name, marker)
+                sync_directory(folder)
+            except FileExistsError:
+                pass
+    return marker.read_text() == uid
 
 
 class TaskBackend:
@@ -226,6 +249,24 @@ class TaskPods:
 
                 self.confirm(key, body['lease_expires_at'])
                 return receive(self.staging(binding), path, body)
+            if path in ('/v2/layer/read', '/v2/layer/release'):
+                # Reading or releasing an immutable Stint archive needs no live writer.
+                if previous and (
+                    previous['layer_id'] != binding['layer_id']
+                    or previous['task_id'] != task
+                    or previous['scratch_space_id'] != logical
+                    or previous['pod_generation'] > binding['pod_generation']
+                    or previous['task_generation'] > binding['task_generation']
+                ):
+                    raise ExecutionPodError(
+                        'stale_generation', 'Task Layer archive placement has changed'
+                    )
+                self.confirm(key, body['lease_expires_at'])
+                return dispatch(
+                    self.controller(binding),
+                    path,
+                    dict(body, scratch_space_id=allocation_key(binding)),
+                )
             claim = (
                 previous
                 and previous.get('task_id') is None
@@ -234,7 +275,13 @@ class TaskPods:
             )
             if previous != binding:
                 if not claim and (
-                    path not in ('/v2/pods/ensure', '/v2/pods/delete', '/v2/files/clear-thread')
+                    path
+                    not in (
+                        '/v2/pods/ensure',
+                        '/v2/pods/delete',
+                        '/v2/files/clear-thread',
+                        '/v2/layer/checkpoint',
+                    )
                     or (
                         previous
                         and (
@@ -260,7 +307,7 @@ class TaskPods:
                     'stale_generation', 'Stopped Task Pod requires a new generation'
                 )
             local = dict(body, scratch_space_id=allocation_key(binding))
-            if path not in ('/v2/pods/ensure', '/v2/pods/reset'):
+            if path != '/v2/pods/ensure':
                 local.pop('placement')
             if path == '/v2/files/clear-thread':
                 settings = local['settings']
@@ -393,6 +440,8 @@ class TaskPods:
                 continue
             binding = json.loads(marker.read_bytes())
             if pod_identity(binding) != pod_identity(identity):
+                continue
+            if not observe_uid(marker.parent / allocation_key(binding), meta['uid']):
                 continue
             ready = any(
                 c.get('type') == 'Ready' and c.get('status') == 'True'
@@ -632,6 +681,10 @@ def prepare_node_cache(backend, config, pod_name, settings):
         time.sleep(0.25)
     else:
         raise TimeoutError('Task Pod did not start its cache reader')
+    if not observe_uid(backend.root, pod['metadata']['uid']):
+        from execution_pod import ExecutionPodError
+
+        raise ExecutionPodError('stale_generation', 'Kubernetes Pod incarnation changed')
     node = pod['spec']['nodeName']
     args = guard_on_node(backend, node)
     binding = settings['placement']

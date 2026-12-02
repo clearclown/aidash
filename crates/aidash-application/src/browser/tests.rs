@@ -167,9 +167,6 @@ impl ExecutionPodRuntime for Pod {
 	async fn viewer_heartbeat(&self, _: &str, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}
-	async fn reset(&self, _: &ExecutionPodSettings) -> PodResult<PodReceipt> {
-		unimplemented!()
-	}
 	async fn stop(&self, _: &str) -> PodResult<()> {
 		unimplemented!()
 	}

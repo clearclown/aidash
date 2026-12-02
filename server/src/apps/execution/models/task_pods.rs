@@ -110,6 +110,8 @@ pub struct LayerCheckpoint {
 	pub task_generation: i64,
 	#[field]
 	pub ended_at: DateTime<Utc>,
+	#[field]
+	pub retry_at: DateTime<Utc>,
 	#[field(field_type = "text")]
 	pub state: String,
 	#[field(field_type = "text", null = true)]

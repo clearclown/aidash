@@ -446,7 +446,10 @@ With `execution.pods.storageProfile: auto`, local volumes, hostPath volumes and
 the TopoLVM and OpenEBS local CSI drivers use blob checkpoints. Other CSI volumes
 use reattachment. Set the profile to `local` for another node-local driver or
 `network` for a reattachable volume. The checkpoint contains the writable upper
-including file metadata, overlay whiteouts and extended attributes.
+including file metadata, overlay whiteouts and extended attributes. If a Task has
+already stopped, a short-lived trusted reader mounts its PVC read-only to export
+the upper. If the writer is lost before a local checkpoint can be taken, the
+Stint checkpoint records the loss.
 
 For Task Execution Pods, a Runner restart resumes normal commands and Python
 sessions in the same Pod. Docker-mode commands become interrupted with an

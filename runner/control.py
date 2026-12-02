@@ -500,6 +500,7 @@ class Runner(AllocationJournal):
         try:
             if controller:
                 controller.delete(scratch_id)
+                self.task_pods.forget(binding)
         except Exception as failure:
             detail = str(failure) or type(failure).__name__
             error = (error + '; ' if error else '') + 'admission cleanup failed: ' + detail
@@ -1779,7 +1780,7 @@ class Handler(BaseHTTPRequestHandler):
         if task_route:
             path = '/v2/' + task_route[2]
         if self.command == 'POST' and task_route and (path in ('/v2/base/has', '/v2/base/chunk', '/v2/layer/checkpoint', '/v2/layer/read', '/v2/layer/release') or path in (
-                '/v2/pods/ensure', '/v2/pods/stop', '/v2/pods/delete', '/v2/pods/reset',
+                '/v2/pods/ensure', '/v2/pods/stop', '/v2/pods/delete',
                 '/v2/commands/submit', '/v2/commands/result', '/v2/commands/refuse', '/v2/commands/stop',
                 '/v2/runs/cancel', '/v2/runs/stop', '/v2/runs/stop_sessions',
                 '/v2/background/ended', '/v2/background/list', '/v2/background/stop', '/v2/background/log', '/v2/changes', '/v2/viewers/heartbeat',
@@ -1870,8 +1871,6 @@ class Handler(BaseHTTPRequestHandler):
             return controller.stop(request['scratch_space_id'])
         if path == '/v2/pods/delete':
             return controller.delete(request['scratch_space_id'])
-        if path == '/v2/pods/reset':
-            return controller.reset(request)
         if path == '/v2/commands/submit':
             return controller.submit_command(request)
         if path == '/v2/commands/result':

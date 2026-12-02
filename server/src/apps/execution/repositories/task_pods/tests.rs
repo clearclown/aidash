@@ -163,7 +163,7 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	let now = Utc::now();
 	let pooled = TaskPod::build()
 		.id(spare)
-		.tenant("acme".into())
+		.tenant("acme".to_string())
 		.scratch_space_id(space)
 		.task_id(None)
 		.layer_id(None)

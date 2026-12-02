@@ -215,9 +215,19 @@ class NodeCache:
             subprocess.run([*cmd, 'mount', reference, str(source)], check=True, stdout=sys.stderr)
             try:
                 self.reserve(allocated_bytes(source, host), pinned)
-                subprocess.run(
-                    [*host, 'cp', '-a', '--', str(source) + '/.', str(target)], check=True
+                copied = subprocess.run(
+                    [*host, 'cp', '-a', '--', str(source) + '/.', str(target)],
+                    stderr=subprocess.PIPE,
+                    env=dict(os.environ, LC_ALL='C'),
+                    check=False,
                 )
+                if copied.returncode:
+                    if (
+                        b'No space left on device' in copied.stderr
+                        or b'Disk quota exceeded' in copied.stderr
+                    ):
+                        raise CacheFull('node cache full')
+                    copied.check_returncode()
             finally:
                 subprocess.run([*cmd, 'unmount', str(source)], check=True, stdout=sys.stderr)
 

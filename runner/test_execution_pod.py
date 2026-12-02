@@ -2449,23 +2449,6 @@ class AdmissionLifecycleRegressionTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'termination'):
                 controller._require_space_termination_confirmed('s')
 
-    def test_reset_does_not_hold_controller_lock_while_ensuring(self):
-        import threading
-        from unittest.mock import Mock
-        from execution_pod import ExecutionPodController
-        controller = ExecutionPodController(Mock(), {}, admitted=True)
-        controller.stop = Mock()
-        def ensure(settings):
-            obtained = []
-            thread = threading.Thread(target=lambda: (controller.lock.acquire(), obtained.append(True), controller.lock.release()))
-            thread.start()
-            thread.join(.5)
-            self.assertEqual(obtained, [True])
-            return {}
-        controller.ensure = ensure
-        controller.reset({'scratch_space_id': 's'})
-
-
 class ReviewThreadRegressionTest(unittest.TestCase):
     def test_kubernetes_storage_quantities_compare_by_value(self):
         from execution_pod import quantity_bytes

@@ -198,13 +198,14 @@ impl RunnerHttp {
 			return Err(aidash_application::Error::Forbidden.into());
 		}
 		let deadline_at = if let Some(directory) = &self.directory {
-			let cleanup = matches!(
-				path,
-				"/v2/pods/delete"
-					| "/v2/pods/stop"
-					| "/v2/files/clear-thread"
-					| "/v2/layer/release"
-			);
+			let cleanup =
+				matches!(
+					path,
+					"/v2/pods/delete"
+						| "/v2/pods/stop" | "/v2/files/clear-thread"
+						| "/v2/layer/checkpoint"
+						| "/v2/layer/read" | "/v2/layer/release"
+				);
 			directory.expires_at(binding.fence, cleanup).await?
 		} else {
 			(chrono::Utc::now() + chrono::Duration::seconds(30)).timestamp()
@@ -526,9 +527,6 @@ impl ExecutionPodRuntime for RunnerHttp {
 			"active",
 		)
 		.await
-	}
-	async fn reset(&self, settings: &ExecutionPodSettings) -> Result<PodReceipt> {
-		self.pod_call("/v2/pods/reset", settings).await
 	}
 	async fn stop(&self, scratch_space_id: &str) -> Result<()> {
 		self.pod_effect(
