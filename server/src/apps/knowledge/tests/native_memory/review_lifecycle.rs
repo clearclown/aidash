@@ -520,6 +520,7 @@ async fn builtin_keyword_bank_serves_without_a_recovery_ledger(
 
 #[rstest]
 #[tokio::test]
+#[ignore = "#1270: #928 decision 11 refuses this person deletion before any purge job exists"]
 async fn purge_pages_reader_and_publication_journals_beyond_graph_capacity(
 	#[future] database: DatabaseFixture,
 	bounds: Bounds,

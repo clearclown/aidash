@@ -346,6 +346,11 @@ def render():
             js.append(
                 'test("MCP bearer challenge names the protected resource", function () { expect(res.getBody()).to.equal(""); expect(res.getHeader("www-authenticate")).to.equal(\'Bearer resource_metadata="\'+bru.getEnvVar("browser_origin")+\'/.well-known/oauth-protected-resource/mcp"\'); expect(res.getHeader("cache-control")).to.equal("no-store"); });'
             )
+        elif route["method"] == "HEAD" and status >= 400:
+            # A HEAD response never carries the body that states the reason.
+            js.append(
+                'test("A HEAD rejection carries no body", function () { expect(res.getBody()).to.equal(""); });'
+            )
         elif status in (401, 403):
             message = "unauthorized" if status == 401 else "forbidden"
             envelope = (

@@ -1155,6 +1155,15 @@ async fn a_cancelled_finalizing_run_settles_its_saved_abandonment(
 		.unwrap();
 	let mut leased = f.store.lease_run(worker, 30).await.unwrap().unwrap();
 	leased.state.tool_mut().unwrap().abandoning = abandoning.clone();
+	// A final completion saves its Completion Message first (#1176), which
+	// settling the cancelled Run delivers. The harness names the abandoned
+	// Tasks in its text.
+	leased.context.final_completion = Some(Box::new(aidash_domain::deliverable::Completion::new(
+		run.task_id,
+		&leased.completion_key(),
+		aidash_domain::unassigned::completion_answer("Done.", &[], &abandoning),
+		None,
+	)));
 	assert!(
 		f.store
 			.begin_final_completion(&TEST_FIXTURE, &leased, worker)

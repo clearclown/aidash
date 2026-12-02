@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { readFileSync } from "node:fs";
 import type { NodeRecord } from "../src/generated/models";
 import { installBearerDashboard } from "./auth-fixture";
 import { defaultThreadApprovalMode, emptyOrgChart } from "./registry-fixture";
@@ -457,6 +458,65 @@ test("a new Thread is created in the Node chosen in its form", async ({
   ]);
   await openAccountMenu(page);
   await expect(page.getByTestId("node-selector")).toHaveValue("second");
+  expect(errors).toEqual([]);
+});
+
+test("a saved video in the Node's Drive plays in its File preview", async ({
+  page,
+}) => {
+  // Saved files live in the Node's Drive (#1019); the Thread Working Area
+  // and its File preview pane are gone (#1176).
+  const { errors } = await setup(page);
+  const bytes = readFileSync(
+    new URL("./fixtures/preview.mp4", import.meta.url),
+  );
+  const reads: (string | null)[] = [];
+  await page.route(/\/api\/nodes\/first\/drive(\?.*)?$/, (route) =>
+    route.fulfill({
+      json: {
+        drive: { closed: false, head: 3 },
+        files: [
+          {
+            path: "saved.mp4",
+            size: bytes.length,
+            media_type: "video/mp4",
+            added_in_version: 3,
+          },
+        ],
+        versions: [],
+        trash: [],
+        drive_bytes: bytes.length,
+        scratch_capacity_bytes: null,
+        scratch_bytes: null,
+        can_write: false,
+        can_administer: false,
+        next_after: null,
+        index_confirmations: [],
+      },
+    }),
+  );
+  await page.route("**/api/nodes/first/drive/file?*", (route) => {
+    const url = new URL(route.request().url());
+    reads.push(
+      `${url.searchParams.get("path")}@${url.searchParams.get("version")}`,
+    );
+    return route.fulfill({ body: bytes, contentType: "video/mp4" });
+  });
+  await page.goto("/settings?view=nodes");
+  await page.getByRole("button", { name: "Preview", exact: true }).click();
+  const preview = page.getByRole("dialog", { name: "saved.mp4" });
+  const video = preview.locator("video");
+  await expect(video).toBeVisible();
+  await expect(video).toHaveAttribute("aria-label", "saved.mp4");
+  await expect(video).toHaveJSProperty("controls", true);
+  await expect
+    .poll(() =>
+      video.evaluate((element: HTMLVideoElement) => element.readyState),
+    )
+    .toBeGreaterThanOrEqual(1);
+  expect(reads).toEqual(["saved.mp4@3"]);
+  await page.keyboard.press("Escape");
+  await expect(preview).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 
