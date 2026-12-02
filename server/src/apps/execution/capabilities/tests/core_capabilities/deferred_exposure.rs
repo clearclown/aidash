@@ -1938,6 +1938,8 @@ async fn a_run_whose_pinned_bindings_changed_fails_before_any_model_request(
 	let error = failed.error.as_deref().unwrap_or_default();
 	assert!(error.contains(reason), "{error}");
 	assert!(d.requests().is_empty(), "no model request was sent");
+	d.close().await;
+}
 
 #[rstest::rstest]
 #[tokio::test]
