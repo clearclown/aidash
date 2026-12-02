@@ -1,6 +1,8 @@
 //! Aidash's page reader, the one implementation of page reading (#987).
 pub mod page;
 pub mod pdf;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
 use aidash_domain::{capabilities::outbound::public_ip, research::Failure};
 use std::net::IpAddr;
@@ -10,6 +12,15 @@ use url::{Host, Url};
 /// or https on port 443, no credentials, and no name or address that is
 /// non-public by construction. Resolved addresses are checked again at dispatch.
 pub fn admit_public_url(url: &Url) -> Result<(), Failure> {
+	#[cfg(feature = "test-support")]
+	if let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default())
+		&& url.scheme() == "http"
+		&& url.username().is_empty()
+		&& url.password().is_none()
+		&& test_support::permitted(host, port)
+	{
+		return Ok(());
+	}
 	if !matches!(
 		(url.scheme(), url.port_or_known_default()),
 		("http", Some(80)) | ("https", Some(443))

@@ -1027,12 +1027,22 @@ async fn direct_thread_attachment_fetch_checks_mapping_and_grant(#[future(awt)] 
 	p.close().await;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachmentAccess {
+	Accessible,
+	MappingRevoked,
+	MessageHidden,
+	DigestChanged,
+}
+
 #[rstest::rstest]
-#[case::accessible(false)]
-#[case::mapping_revoked(true)]
+#[case::accessible(AttachmentAccess::Accessible)]
+#[case::mapping_revoked(AttachmentAccess::MappingRevoked)]
+#[case::message_hidden(AttachmentAccess::MessageHidden)]
+#[case::digest_changed(AttachmentAccess::DigestChanged)]
 #[tokio::test]
 async fn remote_selected_thread_attachment_reaches_next_inference(
-	#[case] revoke: bool,
+	#[case] access: AttachmentAccess,
 	#[future(awt)]
 	// Select the media Agent and activate its admission.
 	#[with(false, false, false, false, (false, false, 32), false, false, true, true)]
@@ -1063,12 +1073,12 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 			.unwrap();
 	assert_eq!(response.status_code(), 200);
 	let attachment = response.json_value().unwrap();
-	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/channel-messages"), json!({"content":"inspect this", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
-	assert_eq!(status, 200, "{body}");
+	let (status, message) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/channel-messages"), json!({"content":"inspect this", "idempotency_key":Uuid::new_v4(), "attachment_ids":[attachment["id"]]})).await;
+	assert_eq!(status, 200, "{message}");
 	let credential = common::issued_credential(&p.a.store, "acme", "alice").await;
 	assert_eq!(common::set_peer_mapping(&p.a, "acme", "alice", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"source_node":node_of(&p.b),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0})).await.0, 200);
 	*p.model.selected_attachment.lock().await = Some(attachment["id"].as_str().unwrap().to_owned());
-	if revoke {
+	let before_change = if access != AttachmentAccess::Accessible {
 		for _ in 0..8 {
 			if p.peers.attachment_fetches.load(Ordering::Acquire) > 0
 				&& p.requests.lock().await.len() == 2
@@ -1082,35 +1092,151 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 			2,
 			"selection must be admitted before revocation"
 		);
-		assert!(p.peers.attachment_fetches.load(Ordering::Acquire) > 0);
-		assert_eq!(common::set_peer_mapping(&p.a, "acme", "alice", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"source_node":node_of(&p.b),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":false,"expected_revision":1})).await.0, 200);
-	}
-	for _ in 0..8 {
-		if p.requests.lock().await.len() >= 3 {
+		let fetched = p.peers.attachment_fetches.load(Ordering::Acquire);
+		assert!(fetched > 0);
+		match access {
+			AttachmentAccess::MappingRevoked => {
+				assert_eq!(common::set_peer_mapping(&p.a, "acme", "alice", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"source_node":node_of(&p.b),"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":false,"expected_revision":1})).await.0, 200);
+			}
+			AttachmentAccess::MessageHidden => {
+				let (status, mut policy) = request(
+					&p.aa,
+					&p.a.config.api_token,
+					"GET",
+					"/api/authorization/acme",
+					Value::Null,
+				)
+				.await;
+				assert_eq!(status, 200, "{policy}");
+				policy["bundle"]["policies"]
+					.as_array_mut()
+					.unwrap()
+					.push(json!({
+						"id":"hide-attachment-message","effect":"deny","subjects":{"any":true},
+						"actions":["message.read"],
+						"resources":{"kinds":["message"],"ids":[message["message"]["id"]]}
+					}));
+				let (status, body) = request(
+					&p.aa,
+					&p.a.config.api_token,
+					"POST",
+					"/api/authorization/acme",
+					json!({"expected_revision":policy["revision"],"bundle":policy["bundle"]}),
+				)
+				.await;
+				assert_eq!(status, 200, "{body}");
+			}
+			AttachmentAccess::DigestChanged => {
+				let changed = sqlx::query(
+					"UPDATE channel_attachments SET sha256 = repeat('0', 64) WHERE id = $1",
+				)
+				.bind(Uuid::parse_str(attachment["id"].as_str().unwrap()).unwrap())
+				.execute(p.a.store.pool.fixture_driver())
+				.await
+				.unwrap();
+				assert_eq!(changed.rows_affected(), 1);
+			}
+			AttachmentAccess::Accessible => unreachable!(),
+		}
+		Some(fetched)
+	} else {
+		None
+	};
+	let passes = if access == AttachmentAccess::MessageHidden {
+		40
+	} else {
+		8
+	};
+	for _ in 0..passes {
+		let run = p.run().await;
+		// A refused authority check pauses the Run; stepping it again does nothing.
+		if p.requests.lock().await.len() >= 3
+			|| run.phase().is_terminal()
+			|| run.control.as_str() == "PAUSED"
+		{
 			break;
 		}
-		p.step().await;
+		if access == AttachmentAccess::MessageHidden {
+			// The pause can land between worker passes, and `step` waits for
+			// work a paused Run never offers, so take single passes here.
+			Harness {
+				federation: p.b.clone(),
+			}
+			.worker_once()
+			.await
+			.unwrap();
+			tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+		} else {
+			p.step().await;
+		}
 	}
 	let requests = p.requests.lock().await.clone();
-	assert!(requests.len() >= 3, "{requests:?}");
+	assert!(requests.len() >= 2, "{requests:?}");
 	assert!(requests[1].to_string().contains("sample.png"));
-	assert!(p.peers.attachment_fetches.load(Ordering::Acquire) > 0);
-	if revoke {
+	let fetches = p.peers.attachment_fetches.load(Ordering::Acquire);
+	assert!(fetches > 0);
+	let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+	if before_change.is_some() {
 		assert!(
-			requests[2]
-				.to_string()
-				.contains("Thread Attachment unavailable"),
-			"{}",
-			requests[2]
+			requests[2..]
+				.iter()
+				.all(|request| !request.to_string().contains(&encoded))
 		);
-	} else {
-		assert!(
-			requests[2]
-				.to_string()
-				.contains(&base64::engine::general_purpose::STANDARD.encode(bytes)),
-			"{}",
-			requests[2]
-		);
+	}
+	match access {
+		AttachmentAccess::Accessible => {
+			assert!(requests.len() >= 3, "{requests:?}");
+			assert!(
+				requests[2].to_string().contains(&encoded),
+				"{}",
+				requests[2]
+			);
+		}
+		AttachmentAccess::MessageHidden => {
+			// Hiding the message refuses the selected attachment's read at the
+			// authority check: the system pauses the Run before another inference.
+			let run = p.run().await;
+			assert_eq!(run.control.as_str(), "PAUSED", "{:?}", run.error);
+			assert_eq!(run.control_source, aidash_domain::ControlSource::System);
+			assert!(
+				run.error
+					.as_deref()
+					.is_some_and(|error| error.contains("an authority check refused this step")),
+				"{:?}",
+				run.error
+			);
+			assert_eq!(requests.len(), 2, "{requests:?}");
+		}
+		AttachmentAccess::MappingRevoked => {
+			assert!(requests.len() >= 3, "{requests:?}");
+			assert!(
+				requests[2]
+					.to_string()
+					.contains("Thread Attachment unavailable"),
+				"{}",
+				requests[2]
+			);
+		}
+		AttachmentAccess::DigestChanged => {
+			assert_eq!(
+				Some(fetches),
+				before_change,
+				"changed metadata stops the byte fetch"
+			);
+			let run = p.run().await;
+			assert!(
+				requests[2..]
+					.iter()
+					.any(|request| request.to_string().contains("OBJECT_INTEGRITY"))
+					|| serde_json::to_string(&run.context)
+						.unwrap()
+						.contains("OBJECT_INTEGRITY")
+					|| format!("{:?}", run.error).contains("OBJECT_INTEGRITY"),
+				"phase={} error={:?} requests={requests:?}",
+				run.phase().as_str(),
+				run.error
+			);
+		}
 	}
 	for _ in 0..5 {
 		let run = p.run().await;
@@ -1131,7 +1257,7 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 	let run = p.run().await;
 	assert_eq!(run.context.media_inferred_seq, 0);
 	assert!(
-		revoke
+		access != AttachmentAccess::Accessible
 			|| run.context.history.iter().any(|entry| matches!(
 				&entry.event,
 				aidash_domain::context::ContextEvent::ModelMediaObservation {
