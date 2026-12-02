@@ -736,8 +736,7 @@ fn tick_key(duty: Uuid, scheduled_at: DateTime<Utc>, part: &str) -> Uuid {
 	uuid::Builder::from_random_bytes(bytes).into_uuid()
 }
 
-/// Starts a Task of the Duty, as its Requester, in the Duty's own Thread
-/// (#1008, ADR 0140). Returns the Task.
+/// Opens one conducted Thread for this invocation and returns its Root Task.
 async fn start(
 	f: &Federation,
 	lease: &mut Lease,
@@ -857,23 +856,7 @@ pub(crate) async fn start_with(
 			reasoning_effort: None,
 		}
 	};
-	// The procedure is retained in full in the request even when it exceeds the Goal limit.
-	let procedure = definition.procedure.trim();
-	let goal = if procedure.is_empty() {
-		definition.goal.as_deref().unwrap_or(&definition.mission)
-	} else {
-		procedure
-	};
-	let limit = aidash_domain::goal::MAX_GOAL_CHARACTERS;
-	let goal: String = if goal.chars().count() > limit {
-		let suffix = "… (follow the complete procedure in the request)";
-		goal.chars()
-			.take(limit - suffix.chars().count())
-			.collect::<String>()
-			+ suffix
-	} else {
-		goal.to_owned()
-	};
+	let goal = definition.invocation_goal();
 	let task_request = format!("{}\n\nProcedure: {}", description, definition.procedure);
 	access.require_thread(thread, "task.create").await?;
 	let creator = access.identity.subject.clone();
@@ -1685,7 +1668,13 @@ pub async fn agent_tool(
 				if input.saved_topology.is_none() {
 					refuse_configurator_duty(&run.agent_id, input.agent.as_ref())?;
 				}
-				let agent = input.agent.or_else(|| input.saved_topology.is_none().then(||EntityRef{id:run.agent_id.clone(),version:run.agent_version.clone()}));
+				let agent = match (input.agent, &input.saved_topology) {
+					(None, None) => Some(EntityRef {
+						id: run.agent_id.clone(),
+						version: run.agent_version.clone(),
+					}),
+					(agent, _) => agent,
+				};
 				let definition = Definition {
 					saved_topology: input.saved_topology,
 					task_model: input.task_model,

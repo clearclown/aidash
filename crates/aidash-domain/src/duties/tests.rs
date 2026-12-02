@@ -651,3 +651,38 @@ fn deleting_a_duty_never_lifts_a_budget_someone_else_set(
 		),
 	}
 }
+
+#[test]
+fn a_saved_topology_replaces_the_agent_and_ambiguous_edits_fail_validation() {
+	let now = at("2026-11-13T00:00:00Z");
+	let old = definition(cron("0 9 * * *", "UTC"));
+	let topology = EntityRef {
+		id: "report-team".into(),
+		version: "1.0.0".into(),
+	};
+	let mut edit = Patch {
+		saved_topology: Some(topology.clone()),
+		..Default::default()
+	};
+	let (updated, _) = edit.apply(&old);
+	assert_eq!(updated.saved_topology, Some(topology));
+	assert!(updated.agent.is_none());
+	updated.validate(now).unwrap();
+	edit.agent = old.agent.clone();
+	assert!(edit.apply(&old).0.validate(now).is_err());
+}
+
+#[test]
+fn the_procedure_supplies_a_unicode_bounded_duty_goal() {
+	let mut duty = definition(cron("0 9 * * *", "UTC"));
+	assert_eq!(duty.invocation_goal(), duty.mission);
+	duty.goal = Some("Previously configured goal".into());
+	assert_eq!(duty.invocation_goal(), "Previously configured goal");
+	duty.procedure = "Find yesterday's merged requests.".into();
+	assert_eq!(duty.invocation_goal(), duty.procedure);
+	duty.procedure = "調".repeat(crate::goal::MAX_GOAL_CHARACTERS + 1);
+	let goal = duty.invocation_goal();
+	assert!(goal.starts_with("調調"));
+	assert_eq!(goal.chars().count(), crate::goal::MAX_GOAL_CHARACTERS);
+	crate::goal::validate_goal(Some(&goal)).unwrap();
+}

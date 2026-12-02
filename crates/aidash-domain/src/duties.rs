@@ -212,6 +212,25 @@ fn default_pause_after_failures() -> i32 {
 }
 
 impl Definition {
+	/// The complete procedure accompanies the request even if it exceeds the Goal limit.
+	pub fn invocation_goal(&self) -> String {
+		let procedure = self.procedure.trim();
+		let goal = if procedure.is_empty() {
+			self.goal.as_deref().unwrap_or(&self.mission)
+		} else {
+			procedure
+		};
+		let limit = crate::goal::MAX_GOAL_CHARACTERS;
+		if goal.chars().count() <= limit {
+			return goal.to_owned();
+		}
+		let suffix = "… (follow the complete procedure in the request)";
+		goal.chars()
+			.take(limit - suffix.chars().count())
+			.collect::<String>()
+			+ suffix
+	}
+
 	pub fn validate(&self, now: DateTime<Utc>) -> Result<()> {
 		crate::goal::validate_goal(self.goal.as_deref())?;
 		if let Some(model) = &self.task_model {
@@ -516,13 +535,9 @@ impl Patch {
 		if let Some(model) = &self.task_model {
 			next.task_model = Some(model.clone());
 		}
-		if let Some(agent) = &self.agent {
-			next.agent = Some(agent.clone());
-			next.saved_topology = None;
-		}
-		if let Some(reference) = &self.saved_topology {
-			next.saved_topology = Some(reference.clone());
-			next.agent = None;
+		if self.agent.is_some() || self.saved_topology.is_some() {
+			next.agent = self.agent.clone();
+			next.saved_topology = self.saved_topology.clone();
 		}
 		match &self.trigger {
 			Some(TriggerChoice::Set(trigger)) => next.trigger = Some(trigger.clone()),
