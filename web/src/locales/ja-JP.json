@@ -1,4 +1,7 @@
 {
+  "completionAttachmentFileLimit": "完了メッセージの添付ファイル数上限",
+  "completionAttachmentByteLimit": "完了メッセージの添付合計バイト数上限",
+  "taskGoalCommands": "実行が必須のコマンドはバッククォートで囲んでください。",
   "taskGoal": "ゴール",
   "workingFiles": "作業ファイル",
   "transactionParticipant": "参加ノード",

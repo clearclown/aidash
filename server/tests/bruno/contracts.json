@@ -1446,8 +1446,21 @@
                 "type": "string"
               },
               "goal": {
-                "type": ["string", "null"],
-                "maxLength": 4000
+                "description": "Write commands that must run as inline code spans in backticks.",
+                "type": ["string", "null"]
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -1492,6 +1505,10 @@
               "CANCELLED",
               "ABANDONED"
             ],
+            "type": "string"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
             "type": "string"
           }
         },
@@ -10393,8 +10410,21 @@
                 "type": "string"
               },
               "goal": {
-                "type": ["string", "null"],
-                "maxLength": 4000
+                "description": "Write commands that must run as inline code spans in backticks.",
+                "type": ["string", "null"]
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -10500,6 +10530,10 @@
               "semantic_entry",
               "memory_unit"
             ],
+            "type": "string"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
             "type": "string"
           }
         },
@@ -10656,8 +10690,21 @@
                 "type": "string"
               },
               "goal": {
-                "type": ["string", "null"],
-                "maxLength": 4000
+                "description": "Write commands that must run as inline code spans in backticks.",
+                "type": ["string", "null"]
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -10781,6 +10828,10 @@
           },
           "ThreadTargetKind": {
             "enum": ["agent", "node"],
+            "type": "string"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
             "type": "string"
           }
         },
@@ -10972,8 +11023,21 @@
                 "type": "string"
               },
               "goal": {
-                "type": ["string", "null"],
-                "maxLength": 4000
+                "description": "Write commands that must run as inline code spans in backticks.",
+                "type": ["string", "null"]
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -11174,6 +11238,19 @@
                     "type": "null"
                   }
                 ]
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               }
             },
             "required": ["task_id", "verdict", "attachments", "deliverable"],
@@ -11253,6 +11330,10 @@
             },
             "required": ["drive_id", "version", "paths"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           }
         },
         "schema": {
@@ -11408,8 +11489,21 @@
                 "type": "string"
               },
               "goal": {
-                "type": ["string", "null"],
-                "maxLength": 4000
+                "description": "Write commands that must run as inline code spans in backticks.",
+                "type": ["string", "null"]
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -11454,6 +11548,10 @@
               "CANCELLED",
               "ABANDONED"
             ],
+            "type": "string"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
             "type": "string"
           }
         },
@@ -11574,8 +11672,21 @@
                 "type": "string"
               },
               "goal": {
-                "type": ["string", "null"],
-                "maxLength": 4000
+                "description": "Write commands that must run as inline code spans in backticks.",
+                "type": ["string", "null"]
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -11620,6 +11731,10 @@
               "CANCELLED",
               "ABANDONED"
             ],
+            "type": "string"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
             "type": "string"
           }
         },
@@ -11769,6 +11884,19 @@
                     "type": "null"
                   }
                 ]
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               }
             },
             "required": ["task_id", "verdict", "attachments", "deliverable"],
@@ -11896,6 +12024,10 @@
           },
           "Verdict": {
             "enum": ["met", "not_yet", "impossible"],
+            "type": "string"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
             "type": "string"
           }
         },
@@ -12069,6 +12201,19 @@
                     "type": "null"
                   }
                 ]
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               }
             },
             "required": ["task_id", "verdict", "attachments", "deliverable"],
@@ -12233,6 +12378,10 @@
           },
           "Verdict": {
             "enum": ["met", "not_yet", "impossible"],
+            "type": "string"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
             "type": "string"
           }
         },
@@ -30797,8 +30946,21 @@
                 "type": "string"
               },
               "goal": {
-                "type": ["string", "null"],
-                "maxLength": 4000
+                "description": "Write commands that must run as inline code spans in backticks.",
+                "type": ["string", "null"]
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -31876,6 +32038,10 @@
             },
             "required": ["agent_id", "agent_version"],
             "type": "object"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
+            "type": "string"
           }
         },
         "schema": {
@@ -32173,8 +32339,21 @@
                 "type": "string"
               },
               "goal": {
-                "type": ["string", "null"],
-                "maxLength": 4000
+                "description": "Write commands that must run as inline code spans in backticks.",
+                "type": ["string", "null"]
+              },
+              "outcome": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskOutcome"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome_reason": {
+                "type": ["string", "null"]
               }
             },
             "required": [
@@ -32219,6 +32398,10 @@
               "CANCELLED",
               "ABANDONED"
             ],
+            "type": "string"
+          },
+          "TaskOutcome": {
+            "enum": ["done", "could_not"],
             "type": "string"
           }
         },
@@ -36761,7 +36944,14 @@
                 "$ref": "#/components/schemas/Judgment"
               },
               "model": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "response_epoch": {
                 "format": "int64",
@@ -59710,10 +59900,24 @@
               },
               "updated_by": {
                 "type": ["string", "null"]
+              },
+              "completion_attachment_bytes": {
+                "description": "Effective maximum total bytes per Completion Message.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "completion_attachment_files": {
+                "description": "Effective maximum files per Completion Message.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "required": [
               "lease_recovery_limit",
+              "completion_attachment_files",
+              "completion_attachment_bytes",
               "revision",
               "updated_at",
               "updated_by"
@@ -59758,10 +59962,24 @@
               },
               "updated_by": {
                 "type": ["string", "null"]
+              },
+              "completion_attachment_bytes": {
+                "description": "Effective maximum total bytes per Completion Message.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "completion_attachment_files": {
+                "description": "Effective maximum files per Completion Message.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "required": [
               "lease_recovery_limit",
+              "completion_attachment_files",
+              "completion_attachment_bytes",
               "revision",
               "updated_at",
               "updated_by"
@@ -63678,7 +63896,14 @@
                 "$ref": "#/components/schemas/Judgment"
               },
               "model": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "response_epoch": {
                 "format": "int64",
@@ -63801,7 +64026,14 @@
                 "$ref": "#/components/schemas/Judgment"
               },
               "model": {
-                "$ref": "#/components/schemas/EntityRef"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "response_epoch": {
                 "format": "int64",
@@ -64753,12 +64985,24 @@
                   "$ref": "#/components/schemas/CapacityLimitsRow"
                 },
                 "type": "array"
+              },
+              "file_completion_attachment_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "file_completion_attachment_files": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "required": [
               "deployment",
               "tenants",
-              "file_scratch_capacity_bytes"
+              "file_scratch_capacity_bytes",
+              "file_completion_attachment_files",
+              "file_completion_attachment_bytes"
             ],
             "type": "object"
           },
@@ -64782,11 +65026,23 @@
               },
               "tenant": {
                 "type": ["string", "null"]
+              },
+              "completion_attachment_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "completion_attachment_files": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
               }
             },
             "required": [
               "retained_bytes",
               "scratch_capacity_bytes",
+              "completion_attachment_files",
+              "completion_attachment_bytes",
               "revision"
             ],
             "type": "object"
@@ -64829,11 +65085,23 @@
               },
               "tenant": {
                 "type": ["string", "null"]
+              },
+              "completion_attachment_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "completion_attachment_files": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
               }
             },
             "required": [
               "retained_bytes",
               "scratch_capacity_bytes",
+              "completion_attachment_files",
+              "completion_attachment_bytes",
               "revision"
             ],
             "type": "object"
@@ -64876,11 +65144,23 @@
               },
               "tenant": {
                 "type": ["string", "null"]
+              },
+              "completion_attachment_bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
+              },
+              "completion_attachment_files": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": ["integer", "null"]
               }
             },
             "required": [
               "retained_bytes",
               "scratch_capacity_bytes",
+              "completion_attachment_files",
+              "completion_attachment_bytes",
               "revision"
             ],
             "type": "object"

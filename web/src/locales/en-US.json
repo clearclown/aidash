@@ -1,4 +1,7 @@
 {
+  "completionAttachmentFileLimit": "Completion attachment file limit",
+  "completionAttachmentByteLimit": "Completion attachment byte limit",
+  "taskGoalCommands": "Write required commands as inline code spans in backticks.",
   "taskGoal": "Goal",
   "workingFiles": "Working files",
   "transactionParticipant": "Participant",
