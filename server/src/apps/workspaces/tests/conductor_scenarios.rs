@@ -11,7 +11,9 @@ use std::{
 };
 use uuid::Uuid;
 
-enum SavedChoice {
+enum Start {
+	Design,
+	Configurator,
 	Requester(Value),
 	Conductor(Value),
 }
@@ -48,14 +50,14 @@ impl Scenario {
 		tenant_default: bool,
 		script: Vec<Value>,
 	) -> Self {
-		Self::open_with_topology(fixture, tenant_default, script, None).await
+		Self::start(fixture, tenant_default, script, Start::Design).await
 	}
 
-	async fn open_with_topology(
+	async fn start(
 		fixture: &common::ApplicationFixture,
 		tenant_default: bool,
 		script: Vec<Value>,
-		topology: Option<SavedChoice>,
+		topology: Start,
 	) -> Self {
 		let (runtime, _, _) = fixture.runtime.parts();
 		let responses = Arc::new(Mutex::new(VecDeque::from(script)));
@@ -93,11 +95,8 @@ impl Scenario {
 		} else {
 			start["task_model"] = model;
 		}
-		if let Some(choice) = topology {
-			let picked = matches!(choice, SavedChoice::Requester(_));
-			let doc = match choice {
-				SavedChoice::Requester(doc) | SavedChoice::Conductor(doc) => doc,
-			};
+		if let Start::Requester(doc) | Start::Conductor(doc) = &topology {
+			let picked = matches!(topology, Start::Requester(_));
 			let reference = json!({"id":"report-team","version":"1.0.0"});
 			let entry = json!({"id":"report-team","version":"1.0.0","kind":"topology","name":{"en":"Review"},
 				"description":{"en":"Check a report"},"config":doc});
@@ -117,7 +116,31 @@ impl Scenario {
 				start.as_object_mut().unwrap().remove("saved_topology");
 			}
 		}
-		let (status, opened) = common::post(&app, &token, "/api/threads", start).await;
+		let (status, opened) = if matches!(topology, Start::Configurator) {
+			let admin = common::BrowserMapping::new(&runtime, "acme", "alice").await;
+			let reference = json!({"id":"settings-model","version":"1.0.0"});
+			let entry = json!({"id":reference["id"],"version":reference["version"],"kind":"model",
+				"name":{"en":"Settings model"},"description":{"en":"Model for the Configurator"},
+				"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":format!("{}/v1",provider.url),
+					"context_window":262144,"max_output_tokens":4096,"modalities":["text"],"cost":{}}});
+			let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+			runtime
+				.registry
+				.register(&tenant, serde_json::from_value(entry).unwrap())
+				.await
+				.unwrap();
+			let (status, result) = admin.send("POST","/api/authorization/acme/catalog/approvals",
+				json!({"node":node.node,"approvals":[{"entry":reference,"expected_revision":0,"enabled":true}]})).await;
+			assert_eq!(status, 200, "{result}");
+			start["task_model"] = json!({"model":reference});
+			start["request"] = json!("Show the settings for this Tenant.");
+			let path = "/api/tenants/acme/configurator/threads";
+			let (status, denied) = common::post(&app, &token, path, start.clone()).await;
+			assert_eq!(status, 403, "{denied}");
+			admin.send("POST", path, start).await
+		} else {
+			common::post(&app, &token, "/api/threads", start).await
+		};
 		assert_eq!(status, 200, "{opened}");
 		assert_eq!(
 			opened["delegation"]["agent_id"],
@@ -559,14 +582,14 @@ async fn a_saved_parallel_team_receives_the_same_request_and_goal_at_both_entry_
 	doc["shape"] = json!({"parallel":[{"one":"worker","why":"independent review"},{"one":"reviewer","why":"independent review"}],"why":"Check in parallel"});
 	doc["entry_points"] = json!(["worker", "reviewer"]);
 	doc["exit_points"] = doc["entry_points"].clone();
-	let scenario = Scenario::open_with_topology(
+	let scenario = Scenario::start(
 		&fixture,
 		false,
 		vec![call(
 			"goal_propose",
 			json!({"goal":"Identify every inconsistency."}),
 		)],
-		Some(SavedChoice::Requester(doc)),
+		Start::Requester(doc),
 	)
 	.await;
 	let waiting = scenario.advance_until(|run| run.recovery.team_wait).await;
@@ -602,14 +625,14 @@ async fn saved_team_is_approved_then_handed_the_goal_without_a_design_turn(
 	fixture: common::ApplicationFixture,
 ) {
 	let doc = document(&[]);
-	let scenario = Scenario::open_with_topology(
+	let scenario = Scenario::start(
 		&fixture,
 		false,
 		vec![call(
 			"goal_propose",
 			json!({"goal":"Identify every inconsistency."}),
 		)],
-		Some(SavedChoice::Requester(doc.clone())),
+		Start::Requester(doc.clone()),
 	)
 	.await;
 	assert!(scenario.card().await["topology"].is_null());
@@ -655,21 +678,20 @@ async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administra
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let scenario = Scenario::open(&fixture, false, vec![]).await;
-	let path = "/api/tenants/acme/configurator/threads";
-	let input = json!({"request":"Help configure the Tenant.", "task_model":{"model":{"id":"model","version":"1.0.0"}}});
-	let (status, denied) = common::post(&scenario.app, &scenario.token, path, input.clone()).await;
-	assert_eq!(status, 403, "{denied}");
-	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
-	let (status, opened) = admin.send("POST", path, input).await;
-	assert_eq!(status, 200, "{opened}");
-	assert_eq!(
-		opened["delegation"]["agent_id"],
-		aidash_domain::tool::conductor::ID
-	);
-	let card = format!("/api/threads/{}/topology", opened["id"].as_str().unwrap());
-	let (status, team) = admin.send("GET", &card, Value::Null).await;
-	assert_eq!(status, 200, "{team}");
+	let mut scenario = Scenario::start(
+		&fixture,
+		false,
+		vec![
+			call(
+				"goal_propose",
+				json!({"goal":"List the settings for this Tenant."}),
+			),
+			call("tenant_overview", json!({})),
+		],
+		Start::Configurator,
+	)
+	.await;
+	let team = scenario.card().await;
 	let doc = &team["topology"]["document"];
 	let configurator = format!(
 		"{}@{}",
@@ -681,6 +703,49 @@ async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administra
 	assert_eq!(doc["entry_points"], doc["exit_points"]);
 	assert_eq!(doc["shape"]["one"], doc["participants"][0]["id"]);
 	assert!(team["participants"][0]["current_work"].is_null());
+	let root = scenario
+		.advance_until(|run| run.recovery.handoff_task.is_some())
+		.await;
+	let task = root.recovery.handoff_task.unwrap();
+	let member = scenario
+		.runtime
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.task_id == task)
+		.unwrap();
+	assert_eq!(
+		member.agent_id,
+		aidash_application::registry::system::configurator::ID
+	);
+	scenario.run = member.id;
+	use aidash_domain::context::ContextEvent;
+	let checked = scenario
+		.advance_until(|run| {
+			run.context.events().any(
+				|event| matches!(event, ContextEvent::Tool { call, .. } if call.name=="tenant_overview"),
+			)
+		})
+		.await;
+	let overview = checked
+		.context
+		.events()
+		.find_map(|event| match event {
+			ContextEvent::Tool { call, result } if call.name == "tenant_overview" => Some(result),
+			_ => None,
+		})
+		.unwrap();
+	let node = NodeAddress::derived(scenario.runtime.config.deployment.as_str(), "acme");
+	assert!(
+		overview["nodes"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|entry| entry["name"] == json!(node.node)),
+		"{overview}"
+	);
 }
 
 #[rstest::rstest]
@@ -690,7 +755,7 @@ async fn conductor_can_choose_an_approved_search_result_when_it_writes_the_goal(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let scenario = Scenario::open_with_topology(
+	let scenario = Scenario::start(
 		&fixture,
 		false,
 		vec![
@@ -700,7 +765,7 @@ async fn conductor_can_choose_an_approved_search_result_when_it_writes_the_goal(
 				json!({"goal":"Explain the report.","saved_topology":{"id":"report-team","version":"1.0.0"}}),
 			),
 		],
-		Some(SavedChoice::Conductor(document(&[]))),
+		Start::Conductor(document(&[])),
 	)
 	.await;
 	let run = scenario
