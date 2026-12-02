@@ -717,13 +717,27 @@ pub(crate) async fn run_recall(
 	let binding = super::super::repositories::bindings::for_run(store, lease, run)
 		.await?
 		.ok_or(Error::Forbidden)?;
-	if !reflect
-		&& binding.provider.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-		&& binding.provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION
-		&& super::super::repositories::sharing::get(&mut **lease.tx(), &binding.bank.tenant)
+	let builtin = binding.provider.id
+		== aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+		&& binding.provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION;
+	let scope = if builtin {
+		Some(
+			super::super::repositories::sharing::get(&mut **lease.tx(), &binding.bank.tenant)
+				.await?
+				.0,
+		)
+	} else {
+		None
+	};
+	// A Duty's facts cross its Threads even under an explicit per-Thread Tenant
+	// scope; every other cross-Thread recall still requires `tenant_agent`.
+	let duty = if builtin && scope != Some(SharingScope::TenantAgent) {
+		super::super::repositories::sharing::run_duty(lease, &run.metadata(), &binding.bank.tenant)
 			.await?
-			.0 == SharingScope::TenantAgent
-	{
+	} else {
+		None
+	};
+	if !reflect && builtin && (scope == Some(SharingScope::TenantAgent) || duty.is_some()) {
 		return run_shared_recall(store, lease, run, &query, key, None).await;
 	}
 	operate_in(
@@ -800,6 +814,31 @@ async fn run_shared_recall(
 	let scope = super::super::repositories::sharing::get(&mut **lease.tx(), &binding.bank.tenant)
 		.await?
 		.0;
+	let duty =
+		super::super::repositories::sharing::run_duty(lease, &run.metadata(), &binding.bank.tenant)
+			.await?;
+	// Under an explicit per-Thread Tenant scope only the requesting Duty's own
+	// Threads join the recall; under `tenant_agent` every foreign bank does.
+	let duty_threads: Vec<Uuid> = if scope == SharingScope::TenantAgent {
+		Vec::new()
+	} else if let Some(duty) = duty {
+		native::query(
+			&Query::select()
+				.distinct()
+				.column(Alias::new("thread_id"))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+				.and_where(Expr::col("tenant").eq(binding.bank.tenant.as_str()))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **lease.tx())
+		.await?
+		.into_iter()
+		.map(|row| row.try_get("thread_id"))
+		.collect::<Result<Vec<Uuid>>>()?
+	} else {
+		Vec::new()
+	};
 	let start_result_limit = if start_keywords.is_some() {
 		policy(lease, &binding.bank.tenant, &binding.provider)
 			.await?
@@ -810,7 +849,7 @@ async fn run_shared_recall(
 		0
 	};
 	let mut banks = vec![binding.bank.clone()];
-	if scope == SharingScope::TenantAgent {
+	if scope == SharingScope::TenantAgent || duty.is_some() {
 		let rows = native::query(
 			&Query::select()
 				.columns(
@@ -847,12 +886,15 @@ async fn run_shared_recall(
 			));
 		}
 		for row in rows {
-			banks.push(Bank {
+			let bank = Bank {
 				home: row.try_get("home")?,
 				tenant: row.try_get("tenant")?,
 				thread: row.try_get("thread_id")?,
 				participant: row.try_get("participant_id")?,
-			});
+			};
+			if scope == SharingScope::TenantAgent || duty_threads.contains(&bank.thread) {
+				banks.push(bank);
+			}
 		}
 	}
 	let mut selected = Vec::new();

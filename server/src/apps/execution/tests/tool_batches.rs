@@ -1764,6 +1764,58 @@ async fn recall_task(b: &Batching, task: Uuid) -> Vec<Uuid> {
 	start_recall_units(&b.f.store.run(&TEST_FIXTURE, reader.id).await.unwrap())
 }
 
+/// Run the `memory_recall` tool once and return the recalled text it handed
+/// back to the model.
+async fn tool_recall(b: &Batching, task: Uuid, text: &str) -> String {
+	let run = b.delegate(task).await;
+	b.script(&[(
+		"probe",
+		"memory_recall",
+		json!({"text":text,"time":null,"kinds":[],"max_tokens":8192}),
+	)]);
+	let worker = Harness {
+		federation: b.f.clone(),
+	};
+	while b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap().phase() != RunPhase::ToolCall {
+		assert!(worker.worker_once().await.unwrap());
+	}
+	assert!(worker.worker_once().await.unwrap());
+	let run = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let recalled = run
+		.context
+		.history
+		.iter()
+		.filter_map(|entry| match &entry.event {
+			ContextEvent::Tool { call, result } if call.name == "memory_recall" => {
+				Some(result.to_string())
+			}
+			_ => None,
+		})
+		.collect::<Vec<_>>()
+		.join("\n");
+	complete(&b.f, run.id).await;
+	recalled
+}
+
+/// Create a Task in `thread` and place it under `owner`'s Duty.
+async fn duty_task_in(
+	b: &Batching,
+	pool: &sqlx::PgPool,
+	thread: Uuid,
+	owner: Option<Uuid>,
+	title: &str,
+	description: &str,
+) -> Uuid {
+	let task = task_in_thread(b, thread, title, description).await;
+	sqlx::query("UPDATE tasks SET duty_id=$1 WHERE id=$2")
+		.bind(owner)
+		.bind(task)
+		.execute(pool)
+		.await
+		.unwrap();
+	task
+}
+
 /// The execution identity stays the same throughout. Only the requester,
 /// source visibility and Duty of the requesting Task change.
 #[rstest::rstest]
@@ -1828,13 +1880,8 @@ async fn requester_and_duty(runtime: RuntimeFixture, scripted_model: ScriptedMod
 	let source = b.delegate(b.task).await;
 	let title = "Rotate the staging deploy key";
 	let description = "Find the staging deploy key schedule";
-	let fact = learn(
-		&b,
-		&source,
-		&["The staging deploy key rotates every quarter."],
-		"staging deploy key",
-	)
-	.await[0];
+	let fact_text = "The staging deploy key rotates every quarter.";
+	let fact = learn(&b, &source, &[fact_text], "staging deploy key").await[0];
 	let mut policy: Value =
 		sqlx::query_scalar("SELECT document FROM authorization_bundles WHERE tenant='acme'")
 			.fetch_one(&pool)
@@ -1852,17 +1899,16 @@ async fn requester_and_duty(runtime: RuntimeFixture, scripted_model: ScriptedMod
 			.await
 			.unwrap()
 			.id;
+	let duty_task_id = |owner: Option<Uuid>| {
+		let b = &b;
+		let pool = &pool;
+		async move { duty_task_in(b, pool, bob, owner, title, description).await }
+	};
 	let duty_task = |owner: Option<Uuid>| {
 		let b = &b;
 		let pool = &pool;
 		async move {
-			let task = task_in_thread(b, bob, title, description).await;
-			sqlx::query("UPDATE tasks SET duty_id=$1 WHERE id=$2")
-				.bind(owner)
-				.bind(task)
-				.execute(pool)
-				.await
-				.unwrap();
+			let task = duty_task_in(b, pool, bob, owner, title, description).await;
 			recall_task(b, task).await
 		}
 	};
@@ -1881,6 +1927,27 @@ async fn requester_and_duty(runtime: RuntimeFixture, scripted_model: ScriptedMod
 	assert!(!duty_task(Some(duty)).await.contains(&fact));
 	common::replace_policy(&b.f.store, "acme", policy).await;
 	assert!(duty_task(Some(duty)).await.contains(&fact));
+	// Decision 37: a Duty's facts cross its Threads even under an explicit
+	// per-Thread Tenant scope. A non-Duty requester still does not see them.
+	sqlx::query(
+		"INSERT INTO memory_tenant_scope (tenant,scope,revision,updated_at) VALUES ('acme','workspace',1,now())",
+	)
+	.execute(&pool)
+	.await
+	.unwrap();
+	assert!(duty_task(Some(duty)).await.contains(&fact));
+	assert!(!duty_task(None).await.contains(&fact));
+	assert!(!duty_task(Some(other)).await.contains(&fact));
+	assert!(
+		tool_recall(&b, duty_task_id(Some(duty)).await, "staging deploy key")
+			.await
+			.contains(fact_text)
+	);
+	assert!(
+		!tool_recall(&b, duty_task_id(None).await, "staging deploy key")
+			.await
+			.contains(fact_text)
+	);
 	sqlx::query("UPDATE threads SET deleted_at=now() WHERE id=$1")
 		.bind(source.thread_id)
 		.execute(&pool)

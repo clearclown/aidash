@@ -133,18 +133,7 @@ impl<'a> Reader<'a> {
 		let duty: Option<Uuid> = if local {
 			None
 		} else {
-			native::query_scalar(
-				&Query::select()
-					.column(Alias::new("duty_id"))
-					.from(Alias::new("tasks"))
-					.and_where(Expr::col("id").eq(Expr::value(run.task_id)))
-					.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
-					.and_where(Expr::col("tenant").eq(bank.tenant.as_str()))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut **lease.tx())
-			.await?
-			.flatten()
+			run_duty(lease, run, &bank.tenant).await?
 		};
 		Ok(Self {
 			agent: &run.agent_id,
@@ -278,6 +267,27 @@ pub(crate) async fn require_unit(
 		return Err(Error::Forbidden);
 	}
 	Ok(())
+}
+
+/// The Duty that owns the requesting Run's Task, if any. A Duty's facts cross
+/// every Thread of that Duty even where the Tenant keeps memory per Thread.
+pub(crate) async fn run_duty(
+	lease: &mut super::access::Lease<'_>,
+	run: &aidash_domain::RunMetadata,
+	tenant: &str,
+) -> Result<Option<Uuid>> {
+	Ok(native::query_scalar(
+		&Query::select()
+			.column(Alias::new("duty_id"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(run.task_id)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **lease.tx())
+	.await?
+	.flatten())
 }
 
 async fn request_scoped(lease: &mut super::access::Lease<'_>, id: Uuid) -> Result<bool> {
@@ -470,6 +480,178 @@ mod tests {
 				.provenance(&mut lease, &unit, 16, false)
 				.await
 				.unwrap()
+		);
+		lease.finish(Ok(())).await.unwrap();
+	}
+
+	/// A bank with no `memory_bank_settings` row is the initial Built-in
+	/// Memory bank. Rechecking a recalled Unit must still prove that the
+	/// requesting Thread's owner may read the source Thread.
+	#[rstest]
+	#[tokio::test]
+	async fn a_bank_without_settings_still_requires_the_requester_thread_read(
+		#[future] database: DatabaseFixture,
+		bounds: Bounds,
+	) {
+		use chrono::SubsecRound;
+		let database = database.await;
+		let (store, _, source_thread) = setup(&database, bounds).await;
+		let home = aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme")
+			.to_string();
+		let bank = Bank {
+			home: home.clone(),
+			tenant: "acme".into(),
+			thread: source_thread,
+			participant: None,
+		};
+		// The reader is a different, live Thread owned by alice. A deny on the
+		// source Thread makes her read the case the fix must catch. The
+		// deployment lease keeps `scope` (the worker's own authority) out of the
+		// way, so only `require_unit` can refuse.
+		let reader = store
+			.create_thread(
+				&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
+				"alice",
+				"Reader",
+			)
+			.await
+			.unwrap()
+			.id;
+		let authorization = crate::authorization::Authorization {
+			pool: store.pool.clone(),
+		};
+		let current = authorization.snapshot("acme").await.unwrap();
+		let mut bundle: serde_json::Value = serde_json::to_value(&current.bundle).unwrap();
+		bundle["policies"]
+			.as_array_mut()
+			.unwrap()
+			.push(serde_json::json!({
+				"id": "hide-source",
+				"effect": "deny",
+				"subjects": {"ids": ["alice"]},
+				"actions": ["thread.read"],
+				"resources": {"kinds": ["thread"], "ids": [source_thread]},
+			}));
+		authorization
+			.replace(
+				"acme",
+				current.revision,
+				serde_json::from_value(bundle).unwrap(),
+				"fixture",
+			)
+			.await
+			.unwrap();
+		let mut lease = super::super::access::Lease::deployment(
+			&store,
+			aidash_application::tenancy::DeploymentScopeReason::MemoryRecovery,
+		)
+		.await
+		.unwrap();
+		let bank_id = super::super::native_memory::bank_id(&mut lease, &bank, true)
+			.await
+			.unwrap()
+			.unwrap();
+		let mut unit = Unit {
+			id: Uuid::now_v7(),
+			bank: bank.clone(),
+			revision: 1,
+			content: Content {
+				mental_model: None,
+				text: "fact".into(),
+				kind: Kind::World,
+				learning: Learning::Fact,
+				verification: Verification::Recorded,
+				occurred: None,
+				entities: vec![],
+				evidence: vec![Evidence::JournalRange {
+					run_id: Uuid::now_v7(),
+					from_seq: 1,
+					through_seq: 1,
+				}],
+				links: vec![],
+			},
+			learned_at: chrono::Utc::now(),
+			updated_at: chrono::Utc::now(),
+			deleted: false,
+			stale: false,
+			deletion_marks: vec![],
+		};
+		unit.learned_at = unit.learned_at.trunc_subsecs(6);
+		unit.updated_at = unit.updated_at.trunc_subsecs(6);
+		// A bank without settings is not "built-in" to `units::load`, so the
+		// unit also has to be current in this transaction's recovery fence.
+		lease.tx().observe_memory(&unit).unwrap();
+		let mut columns = ["id", "bank_id", "revision"].map(Alias::new).to_vec();
+		columns.extend(super::super::native_memory::content_columns());
+		columns.extend(
+			[
+				"learned_at",
+				"updated_at",
+				"deleted",
+				"stale",
+				"tenant",
+				"request_scoped",
+			]
+			.map(Alias::new),
+		);
+		let mut select = Query::select();
+		select
+			.expr(Expr::value(unit.id))
+			.expr(Expr::value(bank_id))
+			.expr(Expr::value(unit.revision));
+		for value in super::super::native_memory::content_values(&unit.content).unwrap() {
+			select.expr(value);
+		}
+		select
+			.expr(Expr::value(unit.learned_at.trunc_subsecs(6)))
+			.expr(Expr::value(unit.updated_at.trunc_subsecs(6)))
+			.expr(Expr::value(unit.deleted))
+			.expr(Expr::value(unit.stale))
+			.expr(Expr::value(unit.bank.tenant.clone()))
+			.expr(Expr::value(false));
+		native::query(
+			&Query::insert()
+				.into_table(Alias::new("memory_units"))
+				.columns(columns)
+				.from_subquery(select)
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **lease.tx())
+		.await
+		.unwrap();
+		let run = aidash_domain::Run {
+			id: Uuid::now_v7(),
+			task_id: Uuid::now_v7(),
+			thread_id: reader,
+			node: aidash_domain::nodes::NodeName::derived("acme"),
+			home_node: home,
+			agent_id: "a".into(),
+			agent_version: "1.0.0".into(),
+			state_version: Default::default(),
+			state: aidash_domain::run_state::RunState::Completed(
+				aidash_domain::run_state::TerminalState {},
+			),
+			recovery: Default::default(),
+			control: aidash_domain::entities::RunControl::Active,
+			control_revision: 0,
+			control_source: Default::default(),
+			context: Default::default(),
+			step: 0,
+			revision: 1,
+			observed_input_seq: 0,
+			ledger_worker_ready: true,
+			error: None,
+			lease_owner: None,
+			lease_until: None,
+			updated_at: chrono::Utc::now(),
+		};
+		let result = crate::apps::knowledge::services::memory_context::current_unit(
+			&store, &mut lease, &run, &unit,
+		)
+		.await;
+		assert!(
+			matches!(&result, Err(Error::Forbidden)),
+			"an initial built-in bank must still require the requester read: {result:?}"
 		);
 		lease.finish(Ok(())).await.unwrap();
 	}
