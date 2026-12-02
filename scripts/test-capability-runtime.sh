@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${AIDASH_CAPABILITY_PROFILE:?Set AIDASH_CAPABILITY_PROFILE to the verified isolated execution profile.}"
+export AIDASH_COMMAND_CLEANUP_TEST_TOKEN=aidash-command-cleanup-fixture
 export RUSTC_WRAPPER=
 scripts/build-test-postgres.sh
 # Each case owns up to two independent twelve-connection pools.
@@ -37,6 +38,8 @@ def health_check():
 
 if not enterprise:
     print(json.dumps(health_check(), sort_keys=True), flush=True)
+    if sys.argv[1:] == ['--core-capabilities']:
+        os.execvp('cargo', ['cargo', 'test', '--locked', '--features', 'capability-runtime-tests', '--test', 'core_capabilities'])
     os.execvp('cargo', ['cargo','test','--locked','--features','capability-runtime-tests','--lib','--test','core_capabilities','--test','scoped_remote_execution','--test','migrations',*sys.argv[1:]])
 
 # This opt-in gate owns the initial controller. Never attach to somebody else's

@@ -182,6 +182,46 @@ jobs:
           path: |
             web/test-results/
           if-no-files-found: ignore
+  isolated-runner:
+    name: Isolated Runner integration tests
+    needs: scope
+    if: needs.scope.outputs.mode == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - run: scripts/free-ci-runner-disk.sh
+      - run: scripts/install-ci-protoc.sh
+      - name: Repeat concurrent file calls during verification
+        if: github.event_name == 'pull_request'
+        env:
+          RUST_MIN_STACK: "8388608"
+          AIDASH_COMMAND_CLEANUP_TEST_TOKEN: aidash-command-cleanup-fixture
+        run: |
+          # Recheck the cross-database race when its fixture or blob writer changes.
+          if git diff --quiet HEAD^1 HEAD -- server/src/apps/execution/tests/support/fixtures.rs server/src/apps/execution/repositories/capability_objects.rs; then
+            exit 0
+          fi
+          scripts/build-test-postgres.sh
+          export AIDASH_CAPABILITY_PROFILE="$RUNNER_TEMP/attachment-copy-profile.json"
+          jq -n --arg storage "$RUNNER_TEMP/attachment-copy-storage" '{admission:true,storage:$storage}' > "$AIDASH_CAPABILITY_PROFILE"
+          for attempt in {1..20}; do
+            echo "Concurrent attachment copies, pass $attempt"
+            cargo test --locked --test execution_authorization subnode_end_waits_for_a_call_in_progress -- --test-threads=4
+          done
+      - name: Run capability tests against an admitted kind Runner
+        if: ${{ !cancelled() }}
+        run: scripts/test-capability-cluster.sh --core-capabilities
+      - name: Print setup and test failures
+        if: failure()
+        run: tail -n 100 private/core-runtime/*/evidence/{controller-tests,setup,runtime,recovery}.log || true
   rust-tests:
     name: Rust tests (${{ matrix.partition }}, ${{ matrix.shard }}/2)
     needs: scope
@@ -725,6 +765,7 @@ jobs:
         lint,
         rust-lint,
         collaboration-ui,
+        isolated-runner,
         rust-tests,
         rust-coverage,
         infrastructure-tests,

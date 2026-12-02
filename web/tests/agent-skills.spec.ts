@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { test, expect, type Page } from "@playwright/test";
 import { installBearerDashboard } from "./auth-fixture";
 import {
@@ -8,6 +9,7 @@ import {
 
 async function setup(page: Page, models?: Record<string, unknown>[]) {
   const errors: string[] = [];
+  const uploads = new Map<string, number>();
   page.on("pageerror", (error) => errors.push(error.message));
   await installBearerDashboard(page, "fixture-token", {
     tenant: tenantSubject.tenant,
@@ -20,6 +22,29 @@ async function setup(page: Page, models?: Record<string, unknown>[]) {
     const path = new URL(route.request().url()).pathname;
     if (path === "/api/events/stream") {
       await route.abort();
+    } else if (path === "/api/uploads" && route.request().method() === "POST") {
+      const location = `/api/uploads/00000000-0000-4000-8000-${String(uploads.size + 1).padStart(12, "0")}`;
+      uploads.set(location, 0);
+      await route.fulfill({
+        status: 201,
+        headers: { Location: location, "Tus-Resumable": "1.0.0" },
+      });
+    } else if (uploads.has(path) && route.request().method() === "PATCH") {
+      const offset = uploads.get(path)!;
+      expect(Number(route.request().headers()["upload-offset"])).toBe(offset);
+      const received = offset + (route.request().postDataBuffer()?.length ?? 0);
+      uploads.set(path, received);
+      await route.fulfill({
+        status: 204,
+        headers: {
+          "Upload-Offset": String(received),
+          "Tus-Resumable": "1.0.0",
+        },
+      });
+    } else if (path.endsWith("/documents")) {
+      await route.fulfill({
+        json: { documents: [], extracting: 0, cancelled: 0 },
+      });
     } else if (path === "/api/session") {
       await route.fulfill({
         json: {
@@ -98,7 +123,7 @@ async function setup(page: Page, models?: Record<string, unknown>[]) {
       await route.fulfill({
         json:
           path === "/api/agents/personal"
-            ? route.request().postDataJSON().entry
+            ? { ...route.request().postDataJSON().entry, id: "personal-agent" }
             : route.request().postDataJSON(),
       });
     } else {
@@ -212,15 +237,56 @@ function pdfFixture(): Buffer {
   return Buffer.from(pdf);
 }
 
-test("uploads real PDF and Excel reference text separately from registry metadata", async ({
+test("uploads PDF and Excel originals and follows extraction through cancel and retry", async ({
   page,
 }) => {
   const errors = await setup(page);
-  const ExcelJS = (await import("exceljs")).default;
-  const workbook = new ExcelJS.Workbook();
-  const sheet = workbook.addWorksheet("Budget");
-  sheet.getCell("A1").value = "Private Excel reference";
-  sheet.getCell("B2").value = 1234;
+  let state = "extracting";
+  const actions: string[] = [];
+  await page.route(
+    /\/api\/agents\/personal\/personal-agent\/1\.0\.0\/documents(?:\/0\/(?:cancel|retry))?$/,
+    async (route) => {
+      const action = new URL(route.request().url()).pathname.split("/").pop();
+      if (action !== "documents") {
+        expect(route.request().method()).toBe("POST");
+        expect(route.request().url()).toContain("/documents/0/");
+        actions.push(action!);
+        state = action === "cancel" ? "cancelled" : "ready";
+      }
+      await route.fulfill({
+        json: {
+          extracting: Number(state === "extracting"),
+          cancelled: Number(state === "cancelled"),
+          documents: [
+            {
+              id: 0,
+              name: "private.pdf",
+              media_type: "application/pdf",
+              state,
+              reason: state === "extracting" ? "runner unavailable" : null,
+              retry_at: state === "extracting" ? "2030-01-01T08:00:00Z" : null,
+              cancellable: state === "extracting",
+              retriable: state !== "ready",
+              pages: 1,
+              pages_without_text: [],
+              skipped_pages: [],
+            },
+            {
+              id: 1,
+              name: "budget.xlsx",
+              media_type:
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+              state: "ready",
+              cancellable: false,
+              retriable: false,
+              pages_without_text: [],
+              skipped_pages: [],
+            },
+          ],
+        },
+      });
+    },
+  );
   await page.goto("/registry");
   await page
     .getByRole("button", { name: "エンティティを登録", exact: true })
@@ -242,13 +308,14 @@ test("uploads real PDF and Excel reference text separately from registry metadat
       name: "budget.xlsx",
       mimeType:
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      buffer: Buffer.from(await workbook.xlsx.writeBuffer()),
+      buffer: await readFile(
+        new URL("../../tests/fixtures/core-references.xlsx", import.meta.url),
+      ),
     },
   ]);
   await expect(dialog.getByText("private.pdf", { exact: true })).toBeVisible();
   await expect(dialog.getByText("budget.xlsx", { exact: true })).toBeVisible();
-  await dialog.getByText("private.pdf", { exact: true }).click();
-  await expect(dialog.getByText(/Private PDF reference/)).toBeVisible();
+
   const sent = page.waitForRequest(
     (r) => new URL(r.url()).pathname === "/api/agents/personal",
   );
@@ -256,12 +323,26 @@ test("uploads real PDF and Excel reference text separately from registry metadat
     .getByRole("button", { name: "エンティティを登録", exact: true })
     .click();
   const input = (await sent).postDataJSON();
-  expect(input.documents).toHaveLength(2);
-  expect(input.documents[0].text).toContain("Private PDF reference");
-  expect(input.documents[1].text).toContain("[Sheet: Budget]");
-  expect(input.documents[1].text).toContain("B2: 1234");
-  expect(JSON.stringify(input.entry)).not.toContain("Private Excel reference");
-  await expect(dialog).not.toBeVisible();
+  expect(
+    input.documents.map(
+      (doc: { name: string; text: string; upload_id: string }) => [
+        doc.name,
+        doc.text,
+        doc.upload_id,
+      ],
+    ),
+  ).toEqual([
+    ["private.pdf", "", "00000000-0000-4000-8000-000000000001"],
+    ["budget.xlsx", "", "00000000-0000-4000-8000-000000000002"],
+  ]);
+  await expect(dialog.getByText(/runner unavailable/)).toBeVisible();
+  await dialog.getByRole("button", { name: "取り消す", exact: true }).click();
+  await expect(dialog.getByText(/再試行するまで/)).toBeVisible();
+  await dialog.getByRole("button", { name: "今すぐ再試行" }).click();
+  await expect(
+    dialog.getByText("すべての資料の抽出が終わりました。"),
+  ).toBeVisible();
+  expect(actions).toEqual(["cancel", "retry"]);
   expect(errors).toEqual([]);
 });
 
@@ -322,7 +403,7 @@ test("uploads a reference image with its pinned image embedding", async ({
       name: "chart.png",
       media_type: "image/png",
       text: "",
-      data_base64: "iVBORw0KGgo=",
+      upload_id: "00000000-0000-4000-8000-000000000001",
     },
   ]);
   expect(JSON.stringify(input.entry)).not.toContain("iVBORw0KGgo=");

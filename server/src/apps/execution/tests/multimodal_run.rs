@@ -1209,6 +1209,167 @@ fn selected_thread_router(
 	})).into_server_router())
 }
 
+async fn register_image_agents(
+	f: &Federation,
+	app: &common::TestApplication,
+	endpoint: &str,
+) -> String {
+	let (mut policy, token, _) = common::bootstrap_with_area(f, app, endpoint).await;
+	policy["subjects"][aidash_server::domain::qualified_agent(
+		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
+		"research",
+		"1.0.1",
+	)] = json!({"kind":"agent", "node":aidash_domain::nodes::NodeName::derived("acme")});
+	policy["subjects"][aidash_server::domain::qualified_agent(
+		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
+		"research-peer",
+		"1.0.1",
+	)] = json!({"kind":"agent", "node":aidash_domain::nodes::NodeName::derived("acme")});
+	let (status, body) = common::post(
+		app,
+		&f.config.api_token,
+		"/api/authorization/acme",
+		json!({"expected_revision":1,"bundle":policy}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
+	model.version = "1.0.1".into();
+	model.config["modalities"] = json!(["text", "image"]);
+	model.config["media_routes"] = json!([{"tag":"fixture/verified", "formats":["image/png"], "source":"fixture", "verified_at":chrono::Utc::now() - chrono::Duration::hours(1), "expires_at":chrono::Utc::now() + chrono::Duration::hours(1)}]);
+	let (status, body) = common::post(app, &token, "/api/registry", json!(model)).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = common::post(app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"model","version":"1.0.1"},"expected_revision":0,"enabled":true})).await;
+	assert_eq!(status, 200, "{body}");
+	let mut agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
+	agent.version = "1.0.1".into();
+	agent.binding_normalization = None;
+	agent.config["model"]["version"] = json!("1.0.1");
+	let mut peer = agent.clone();
+	peer.id = "research-peer".into();
+	let (status, body) = common::post(app, &token, "/api/registry", json!(agent)).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = common::post(app, &token, "/api/registry", json!(peer)).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = common::post(app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research-peer","version":"1.0.1"},"expected_revision":0,"enabled":true})).await;
+	assert_eq!(status, 200, "{body}");
+	let (status, body) = common::post(app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.1"},"expected_revision":0,"enabled":true})).await;
+	assert_eq!(status, 200, "{body}");
+	token
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn drive_model_input_reaches_inference(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	media_requests: MediaRequests,
+	#[from(media_router)]
+	#[with(media_requests.clone())]
+	_router: Arc<Router>,
+	#[future(awt)]
+	#[from(upstream)]
+	#[with(_router.clone())]
+	server: TestServerGuard,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let token = register_image_agents(&f, &app, &server.url).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let upload = common::tus_upload(&app, &token, "drive.png", "image/png", PNG).await;
+	let (status, body) = common::post(
+		&app,
+		&token,
+		&format!("/api/nodes/{node}/drive/uploads"),
+		json!({"upload_id":upload,"path":"drive.png","base_version":"new","index":false}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Drive image","request":"Inspect the Drive image","target":{"id":"research","version":"1.0.1"},"target_kind":"agent"})).await;
+	assert_eq!(status, 200, "{created}");
+	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let worker = Harness {
+		federation: f.clone(),
+	};
+	assert!(worker.worker_once().await.unwrap());
+	let selected = run_tool(&f,run.id,1,"file_read",json!({"drive":{"node":node,"path":"drive.png"},"expected_digest":aidash_server::capabilities::objects::digest(PNG),"representation":"model_input"})).await;
+	assert_eq!(selected["status"], "completed", "{selected}");
+	let mut received = media_requests.receiver.lock().unwrap().take().unwrap();
+	for _ in 0..4 {
+		assert!(worker.worker_once().await.unwrap());
+		if let Ok(request) = received.try_recv() {
+			let image_url = format!(
+				"data:image/png;base64,{}",
+				base64::engine::general_purpose::STANDARD.encode(PNG)
+			);
+			assert!(
+				current_chat_parts(&request)
+					.iter()
+					.any(|part| part["image_url"]["url"] == image_url),
+				"{request}"
+			);
+			cleanup(f, &url, &schema).await;
+			return;
+		}
+	}
+	panic!("the Drive image did not reach inference");
+}
+
+/// File operations issued by the real attachment-copy and message paths share
+/// this Pod filesystem. The server still owns staging, visibility and replay.
+async fn file_pod(f: &mut Federation) -> TestServerGuard {
+	use base64::engine::general_purpose::STANDARD;
+	use sha2::{Digest, Sha256};
+	let files =
+		std::sync::Mutex::new(std::collections::BTreeMap::<(String, String), Vec<u8>>::new());
+	let router = Router::new().handler("/{*rest}", upstream_fixtures::any_handler(move |request: reinhardt::Request| {
+		let input = request.json::<Value>().unwrap();
+		let space = input["scratch_space_id"].as_str().unwrap().to_owned();
+		let mut files = files.lock().unwrap();
+		let response = match request.uri.path() {
+			"/v2/files/write" => {
+				assert_eq!(input["offset"], 0);
+				assert_eq!(input["final"], true);
+				let bytes = STANDARD.decode(input["data"].as_str().unwrap()).unwrap();
+				let size = bytes.len();
+				files.insert((space, input["path"].as_str().unwrap().to_owned()), bytes);
+				json!({"size":size})
+			}
+			"/v2/files/manifest" => {
+				let path = input["root"].as_str().unwrap();
+				let bytes = &files[&(space, path.to_owned())];
+				json!({"files":[{"path":path,"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}],"skipped_symlinks":[],"truncated":false})
+			}
+			"/v2/files/read" => {
+				let bytes = &files[&(space,input["path"].as_str().unwrap().to_owned())];
+				assert_eq!(input["offset"], 0);
+				json!({"data":STANDARD.encode(bytes),"size":bytes.len(),"next_offset":bytes.len(),"eof":true})
+			}
+			path => panic!("unexpected Pod request {path}"),
+		};
+		async move { reinhardt::Response::ok().with_json(&response).unwrap() }
+	}));
+	let peer = upstream(Arc::new(router)).await;
+	let mut profile = (*f.store.capabilities.0).clone();
+	profile.runner = Some(serde_json::from_value(json!({"endpoint":peer.url,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN","image":"fixture","runtime_class":"fixture","namespace":"fixture"})).unwrap());
+	f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
+	peer
+}
+
+async fn named_space(app: &common::TestApplication, token: &str) -> Value {
+	let (status, body) = common::post(
+		app,
+		token,
+		"/api/scratch-spaces",
+		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"name":"Message files"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	body["id"].clone()
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn visible_thread_attachment_is_selected_for_the_next_model_request(
@@ -1230,51 +1391,11 @@ async fn visible_thread_attachment_is_selected_for_the_next_model_request(
 		.unwrap()
 		.take()
 		.unwrap();
-	let (f, url, schema) = fixture.runtime.parts();
-	let app = fixture.application;
-	let (mut policy, token, _) = common::bootstrap_with_area(&f, &app, &server.url).await;
-	policy["subjects"][aidash_server::domain::qualified_agent(
-		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
-		"research",
-		"1.0.1",
-	)] = json!({"kind":"agent", "node":aidash_domain::nodes::NodeName::derived("acme")});
-	policy["subjects"][aidash_server::domain::qualified_agent(
-		&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),
-		"research-peer",
-		"1.0.1",
-	)] = json!({"kind":"agent", "node":aidash_domain::nodes::NodeName::derived("acme")});
-	let (status, body) = common::post(
-		&app,
-		&f.config.api_token,
-		"/api/authorization/acme",
-		json!({"expected_revision":1,"bundle":policy}),
-	)
-	.await;
-	assert_eq!(status, 200, "{body}");
-	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
-	let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
-	model.version = "1.0.1".into();
-	model.config["modalities"] = json!(["text", "image"]);
-	model.config["media_routes"] = json!([{"tag":"fixture/verified", "formats":["image/png"], "source":"fixture", "verified_at":chrono::Utc::now() - chrono::Duration::hours(1), "expires_at":chrono::Utc::now() + chrono::Duration::hours(1)}]);
-	let (status, body) = common::post(&app, &token, "/api/registry", json!(model)).await;
-	assert_eq!(status, 200, "{body}");
-	let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"model","version":"1.0.1"},"expected_revision":0,"enabled":true})).await;
-	assert_eq!(status, 200, "{body}");
-	let mut agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
-	agent.version = "1.0.1".into();
-	agent.binding_normalization = None;
-	agent.config["model"]["version"] = json!("1.0.1");
-	let mut peer = agent.clone();
-	peer.id = "research-peer".into();
-	let (status, body) = common::post(&app, &token, "/api/registry", json!(agent)).await;
-	assert_eq!(status, 200, "{body}");
-	let (status, body) = common::post(&app, &token, "/api/registry", json!(peer)).await;
-	assert_eq!(status, 200, "{body}");
-	let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research-peer","version":"1.0.1"},"expected_revision":0,"enabled":true})).await;
-	assert_eq!(status, 200, "{body}");
-	let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.0.1"},"expected_revision":0,"enabled":true})).await;
-	assert_eq!(status, 200, "{body}");
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Thread image", "request":"Inspect the image", "target":{"id":"research","version":"1.0.1"}, "target_kind":"agent"})).await;
+	let (mut f, url, schema) = fixture.runtime.parts();
+	let _pod = file_pod(&mut f).await;
+	let app = common::application(f.clone()).await;
+	let token = register_image_agents(&f, &app, &server.url).await;
+	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Thread image", "scratch_space_id":named_space(&app,&token).await, "request":"Inspect the image", "target":{"id":"research","version":"1.0.1"}, "target_kind":"agent"})).await;
 	assert_eq!(status, 200, "{created}");
 	let run = f
 		.store
@@ -1691,8 +1812,9 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 	#[with(_router.clone())]
 	server: TestServerGuard,
 ) {
-	let (f, url, schema) = fixture.runtime.parts();
-	let app = fixture.application;
+	let (mut f, url, schema) = fixture.runtime.parts();
+	let _pod = file_pod(&mut f).await;
+	let app = common::application(f.clone()).await;
 	let (mut policy, token, _) = common::bootstrap_with_area(&f, &app, &server.url).await;
 	policy["subjects"]["bob"] = json!({"kind":"user"});
 	let (status, body) = common::post(
@@ -1705,7 +1827,7 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 	assert_eq!(status, 200, "{body}");
 	let bob = common::issued_credential(&f.store, "acme", "bob").await;
 	let bob = bob["token"].as_str().unwrap();
-	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Report", "request":"Report with a file", "target":{"id":"research","version":"1.0.0"}, "target_kind":"agent"})).await;
+	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Report", "scratch_space_id":named_space(&app,&token).await, "request":"Report with a file", "target":{"id":"research","version":"1.0.0"}, "target_kind":"agent"})).await;
 	assert_eq!(status, 200, "{created}");
 	let thread = created["id"].as_str().unwrap().to_owned();
 	let run = f
@@ -1746,7 +1868,7 @@ async fn an_agents_message_with_files_is_sent_by_the_agent(
 		json!({"id":attachment["id"], "path":"copied.png", "idempotency_key":Uuid::new_v4()}),
 	)
 	.await;
-	assert_eq!(copied["file"]["path"], "copied.png", "{copied}");
+	assert_eq!(copied["path"], "copied.png", "{copied}");
 	// An Agent describes every image it posts (#622 decision 7).
 	let undescribed = run_tool(
 		&f,

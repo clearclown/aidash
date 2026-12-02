@@ -2,6 +2,10 @@
 # Rebuild and verify the real isolation boundary in an owned disposable cluster.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# The focused gate runs the current core_capabilities binary. The full historical
+# acceptance packet additionally checks its mapped test inventory and recovery.
+mode=${1:-full}
+case "$mode" in full|--core-capabilities) ;; *) echo "usage: $0 [--core-capabilities]" >&2; exit 2 ;; esac
 cluster="aidash-core-ci-$(date +%s)-$$"
 state="$PWD/private/core-runtime/$cluster"
 tools_dir="$state/tools"
@@ -13,22 +17,27 @@ cleanup() {
   command_status=$?
   trap - EXIT
   set +e
-  python3 scripts/core-capability-evidence.py finish "$evidence" --exit-code "$command_status"
-  evidence_status=$?
+  evidence_status=0
+  if [[ "$mode" == full ]]; then
+    python3 scripts/core-capability-evidence.py finish "$evidence" --exit-code "$command_status"
+    evidence_status=$?
+  fi
   if [[ -f "$state/private/runner.pid" ]]; then runner_pid=$(cat "$state/private/runner.pid"); fi
   if [[ -n "$runner_pid" ]]; then kill "$runner_pid" 2>/dev/null || true; fi
   if [[ -f "$state/private/owner.json" ]]; then kind delete cluster --name "$cluster"; fi
   if [[ "$command_status" -ne 0 || "$evidence_status" -ne 0 ]]; then exit 1; fi
 }
 trap cleanup EXIT
-python3 scripts/core-capability-evidence.py capture "$evidence"
-# Reject stale acceptance identifiers before provisioning the isolated cluster.
-# Listing tests compiles the same targets but does not execute their fixtures.
-RUSTC_WRAPPER= cargo test --locked --features capability-runtime-tests --lib \
-  --test core_capabilities --test scoped_remote_execution --test migrations \
-  -- --list > "$evidence/tests.list" 2>&1
-python3 scripts/core-capability-evidence.py inventory "$evidence"
-python3 scripts/test-capability-controller.py > "$evidence/controller-tests.log" 2>&1
+if [[ "$mode" == full ]]; then
+  python3 scripts/core-capability-evidence.py capture "$evidence"
+  # Reject stale acceptance identifiers before provisioning the isolated cluster.
+  # Listing tests compiles the same targets but does not execute their fixtures.
+  RUSTC_WRAPPER= cargo test --locked --features capability-runtime-tests --lib \
+    --test core_capabilities --test scoped_remote_execution --test migrations \
+    -- --list > "$evidence/tests.list" 2>&1
+  python3 scripts/core-capability-evidence.py inventory "$evidence"
+  python3 scripts/test-capability-controller.py > "$evidence/controller-tests.log" 2>&1
+fi
 python3 - "$tools_dir" <<'PY'
 import hashlib, io, pathlib, platform, sys, tarfile, urllib.request
 root=pathlib.Path(sys.argv[1]);osname=platform.system().lower()
@@ -76,6 +85,10 @@ for _ in range(180):
     except (urllib.error.URLError, TimeoutError): time.sleep(1)
 else: raise SystemExit('runner admission did not become ready')
 PY
+if [[ "$mode" == --core-capabilities ]]; then
+  RUST_TEST_THREADS=1 scripts/test-capability-runtime.sh --core-capabilities
+  exit
+fi
 python3 scripts/test-capability-recovery.py "$state/private" "$evidence" "$runner_pid" > "$evidence/recovery.log" 2>&1
 # Keep each harness result line intact for the evidence parser, then include
 # captured measurements and fault diagnostics in the successful-test output.

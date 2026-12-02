@@ -246,6 +246,7 @@ async fn scripted_model(
 /// A Node whose research Agent binds the core file Tools, served by the
 /// scripted local model.
 struct Batching {
+	files: Vec<Value>,
 	_runtime: RuntimeFixture,
 	_provider: TestServerGuard,
 	f: Federation,
@@ -263,6 +264,14 @@ const AGENT_VERSION: &str = "1.0.1";
 
 impl Batching {
 	async fn new(runtime: RuntimeFixture, model: ScriptedModel, slots: usize) -> Self {
+		Self::with_files(runtime, model, slots, &[]).await
+	}
+	async fn with_files(
+		runtime: RuntimeFixture,
+		model: ScriptedModel,
+		slots: usize,
+		texts: &[String],
+	) -> Self {
 		let ScriptedModel {
 			server: provider,
 			responses,
@@ -296,6 +305,24 @@ impl Batching {
 			.unwrap();
 		agent.version = AGENT_VERSION.into();
 		agent.binding_normalization = None;
+		let mut files = Vec::new();
+		let mut references = Vec::new();
+		for (index, text) in texts.iter().enumerate() {
+			let name = format!("note-{index}.txt");
+			let (status, added) =
+				common::tus_reference(&app, &token, &name, "text/plain", text.as_bytes()).await;
+			assert_eq!(status, 200, "{added}");
+			files.push(added["reference"]["original"].clone());
+			references.push(added["attachment"].clone());
+		}
+		if !references.is_empty() {
+			let source = json!({"id":"batch-files","version":"1.0.0","kind":"source","name":{"en":"Batch files"},"description":{"en":"Immutable inputs"},"schema":{},"config":{"schema_version":1,"source":{"adapter":"reference_attachments","references":references}}});
+			let (status, body) = common::post(&app, &token, "/api/registry", source).await;
+			assert_eq!(status, 200, "{body}");
+			let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"batch-files","version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
+			assert_eq!(status, 200, "{body}");
+			agent.config["bindings"].as_array_mut().unwrap().push(json!({"kind":"source","target":{"registry_deployment":f.config.deployment,"id":"batch-files","version":"1.0.0"},"narrow":{}}));
+		}
 		let (status, body) = common::post(&app, &token, "/api/registry", json!(agent)).await;
 		assert_eq!(status, 200, "{body}");
 		let (status, body) = common::post(&app, &token, "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":AGENT_VERSION},"expected_revision":0,"enabled":true}))
@@ -308,6 +335,7 @@ impl Batching {
 		)] = json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
 		common::replace_policy(&f.store, "acme", policy.clone()).await;
 		Self {
+			files,
 			_runtime: runtime,
 			_provider: provider,
 			f,
@@ -363,28 +391,6 @@ impl Batching {
 		.await;
 		assert_eq!(status, 200, "{task}");
 		serde_json::from_value(task["id"].clone()).unwrap()
-	}
-	/// Materialize a text file into the Run's Working Area.
-	async fn file(&self, run: &Run, path: &str, text: &str) -> Value {
-		let (status, message) = common::post(
-			&self.app,
-			&self.token,
-			&format!("/api/threads/{}/channel-messages", run.thread_id),
-			json!({"content":text,"idempotency_key":Uuid::new_v4()}),
-		)
-		.await;
-		assert_eq!(status, 200, "{message}");
-		let (status, area) = common::get(
-			&self.app,
-			&self.token,
-			&format!("/api/executions/{}/execution-scope", run.id),
-		)
-		.await;
-		assert_eq!(status, 200, "{area}");
-		let (status, created) = common::post(&self.app, &self.token, &format!("/api/executions/{}/files/materialize", run.id), json!({"idempotency_key":Uuid::new_v4(),"expected_revision":area["revision"],"path":path,"source":{"kind":"message","message_id":message["message"]["id"]}}))
-		.await;
-		assert_eq!(status, 200, "{created}");
-		created["file"].clone()
 	}
 	fn script(&self, calls: &[(&str, &str, Value)]) {
 		let tool_calls = calls
@@ -513,16 +519,14 @@ async fn model_response_reads_run_as_one_batch_and_are_adopted_in_call_order(
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
 	// Arrange: a Node ceiling of two, one text file in the Working Area.
-	let b = Batching::new(runtime, scripted_model, 2).await;
+	let b = Batching::with_files(runtime, scripted_model, 2, &["東京の資料\n".repeat(4)]).await;
 	let run = b.delegate(b.task).await;
-	let file = b
-		.file(&run, "notes/東京.txt", &"東京の資料\n".repeat(4))
-		.await;
+	let file = &b.files[0];
 	b.script(&[
 		(
 			"provider-search",
 			"file_search",
-			json!({"query":"東京","mode":"literal","scope":"working"}),
+			json!({"query":"東京","mode":"literal","scope":"references"}),
 		),
 		(
 			"provider-read",
@@ -634,14 +638,14 @@ async fn batched_reads_share_the_working_area_row(
 		QueryStatementBuilder as _,
 	};
 	// Arrange: a Run positioned at a two-read model response.
-	let b = Batching::new(runtime, scripted_model, 2).await;
+	let b = Batching::with_files(runtime, scripted_model, 2, &["東京\n".to_owned()]).await;
 	let run = b.delegate(b.task).await;
-	let file = b.file(&run, "notes/a.txt", "東京\n").await;
+	let file = &b.files[0];
 	b.script(&[
 		(
 			"provider-search",
 			"file_search",
-			json!({"query":"東京","mode":"literal","scope":"working"}),
+			json!({"query":"東京","mode":"literal","scope":"references"}),
 		),
 		(
 			"provider-read",
@@ -712,7 +716,7 @@ fn batch_calls(run: &Run) -> (Vec<String>, Vec<Value>) {
 		.map(|index| format!("{}:7:{index}", run.id))
 		.collect();
 	let inputs = vec![
-		json!({"query":"東京","mode":"literal","scope":"working"}),
+		json!({"query":"東京","mode":"literal","scope":"references"}),
 		json!({"file_id":Uuid::new_v4(),"representation":"text"}),
 	];
 	(keys, inputs)
@@ -1013,12 +1017,19 @@ async fn tool_batch_latency_benchmark(
 ) {
 	const ITERATIONS: usize = 10;
 	const READS: usize = 4;
-	let b = Batching::new(runtime, scripted_model, 4).await;
+	let texts: Vec<_> = (0..READS)
+		.map(|index| {
+			format!(
+				"{index} {}",
+				"東京の資料 with a few searchable words\n".repeat(16)
+			)
+		})
+		.collect();
+	let b = Batching::with_files(runtime, scripted_model, 4, &texts).await;
 	let first = b.delegate(b.task).await;
 	complete(&b.f, first.id).await;
 	let mut sequential = b.f.clone();
 	sequential.store.tool_slots = ToolSlots::new(1);
-	let text = "東京の資料 with a few searchable words\n".repeat(16);
 	for (workload, writes) in [("reads", false), ("interleaved read/write", true)] {
 		for (label, federation) in [("parallelism 1", &sequential), ("parallelism 4", &b.f)] {
 			let mut tool_phases = Vec::new();
@@ -1027,15 +1038,8 @@ async fn tool_batch_latency_benchmark(
 			for iteration in 0..ITERATIONS {
 				let task = b.new_task().await;
 				let run = b.delegate(task).await;
-				let mut files = Vec::new();
-				for index in 0..READS {
-					files.push(
-						b.file(&run, &format!("bench/{iteration}-{index}.txt"), &text)
-							.await,
-					);
-				}
 				let mut calls = Vec::new();
-				for (index, file) in files.iter().enumerate() {
+				for (index, file) in b.files.iter().enumerate() {
 					if writes && index == READS / 2 {
 						calls.push((
 							"write".to_owned(),
@@ -1203,13 +1207,17 @@ async fn offloaded_result_enqueues_while_the_next_worker_step_runs(
 				.build()
 				.unwrap()
 				.block_on(async move {
-					let b = Batching::new(runtime, scripted_model, 1).await;
+					let b = Batching::with_files(
+						runtime,
+						scripted_model,
+						1,
+						&["\u{0001}".repeat(7000)],
+					)
+					.await;
 					let run = b.delegate(b.task).await;
 					// JSON escaping makes this result exceed a quarter of the model window
 					// while remaining within the file tool's admitted byte limit.
-					let file = b
-						.file(&run, "notes/large.txt", &"\u{0001}".repeat(7000))
-						.await;
+					let file = &b.files[0];
 					b.script(&[(
 						"large-read",
 						"file_read",
@@ -1452,7 +1460,7 @@ async fn a_recalled_builtin_unit_leaving_the_bank_does_not_stop_the_run(
 					b.script(&[(
 						"before",
 						"file_search",
-						json!({"query":"absent","mode":"literal","scope":"working"}),
+						json!({"query":"absent","mode":"literal","scope":"references"}),
 					)]);
 					let worker = Harness {
 						federation: b.f.clone(),
@@ -1501,7 +1509,7 @@ async fn a_recalled_builtin_unit_leaving_the_bank_does_not_stop_the_run(
 					b.script(&[(
 						"after",
 						"file_search",
-						json!({"query":"absent","mode":"literal","scope":"working"}),
+						json!({"query":"absent","mode":"literal","scope":"references"}),
 					)]);
 					complete(&b.f, reader.id).await;
 
@@ -1671,7 +1679,7 @@ async fn narrowing_the_scope_stops_a_run_that_recalled_a_changed_foreign_fact(
 					b.script(&[(
 						"before",
 						"file_search",
-						json!({"query":"absent","mode":"literal","scope":"working"}),
+						json!({"query":"absent","mode":"literal","scope":"references"}),
 					)]);
 					let worker = Harness {
 						federation: b.f.clone(),
@@ -1708,7 +1716,7 @@ async fn narrowing_the_scope_stops_a_run_that_recalled_a_changed_foreign_fact(
 					b.script(&[(
 						"after",
 						"file_search",
-						json!({"query":"absent","mode":"literal","scope":"working"}),
+						json!({"query":"absent","mode":"literal","scope":"references"}),
 					)]);
 					for _ in 0..16 {
 						let phase =
