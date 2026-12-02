@@ -201,14 +201,16 @@ def system_tree_index(root):
     root = Path(root)
     index = {}
     excluded = {'scratch', 'work', 'proc', 'dev', 'tmp', 'sys', '.aidash-helpers'}
+    external_mounts = {Path('var/lib'): 'docker', Path('var/cache'): 'aidash-packages'}
     for directory, dirs, files, fd in os.fwalk(root, follow_symlinks=False):
         relative = Path(directory).relative_to(root)
         if relative == Path('.'):
             dirs[:] = [name for name in dirs if name not in excluded]
             files = [name for name in files if name not in excluded]
-        if relative == Path('var/lib'):
-            dirs[:] = [name for name in dirs if name != 'docker']
-            files = [name for name in files if name != 'docker']
+        external_mount = external_mounts.get(relative)
+        if external_mount:
+            dirs[:] = [name for name in dirs if name != external_mount]
+            files = [name for name in files if name != external_mount]
         for name in sorted(dirs + files):
             try:
                 entry = os.stat(name, dir_fd=fd, follow_symlinks=False)

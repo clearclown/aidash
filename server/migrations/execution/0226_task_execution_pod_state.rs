@@ -89,13 +89,13 @@ pub(super) fn migration() -> Migration {
 			columns: vec![
 				ColumnDefinition::new("digest", FieldType::Text).with_not_null(false),
 				ColumnDefinition::new("ended_at", FieldType::TimestampTz).with_not_null(true),
-				ColumnDefinition::new("retry_at", FieldType::TimestampTz).with_not_null(true),
 				ColumnDefinition::new("id", FieldType::Uuid)
 					.with_not_null(true)
 					.with_primary_key(true),
 				ColumnDefinition::new("layer_id", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("pod_generation", FieldType::BigInteger).with_not_null(true),
 				ColumnDefinition::new("pod_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("retry_at", FieldType::TimestampTz).with_not_null(true),
 				ColumnDefinition::new("scratch_space_id", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("state", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("task_generation", FieldType::BigInteger).with_not_null(true),

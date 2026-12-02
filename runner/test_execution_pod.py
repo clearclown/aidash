@@ -57,6 +57,8 @@ class SystemTreeTest(unittest.TestCase):
             (root / 'etc').mkdir()
             (root / 'scratch').mkdir()
             (root / 'work').mkdir()
+            packages = root / 'var/cache/aidash-packages'
+            packages.mkdir(parents=True)
             (root / 'etc' / 'edited').write_text('old')
             (root / 'etc' / 'removed').write_text('gone')
             before = system_tree_index(root)
@@ -65,6 +67,7 @@ class SystemTreeTest(unittest.TestCase):
             (root / 'etc' / 'added').write_text('new')
             (root / 'scratch' / 'ignored').write_text('ignored')
             (root / 'work' / 'output').write_text('ignored via the other mount')
+            (packages / 'wheel').write_bytes(b'cached')
             after = system_tree_index(root)
             self.assertEqual(system_tree_diff(before, after), {
                 'added': ['etc/added'], 'modified': ['etc', 'etc/edited'],
