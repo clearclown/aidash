@@ -297,12 +297,19 @@ impl Gate {
 			} else if minimum > Duration::zero() {
 				open.due = open.due.max(now + minimum);
 			}
-			Some(self.wait(
-				&open.reason,
-				since,
-				open.due.max(now + Duration::milliseconds(100)),
-				open.asked.as_deref(),
-			))
+			Some(
+				self.wait(
+					&open.reason,
+					since,
+					if open.representative == self.run {
+						open.due
+					} else {
+						open.due.min(now + Duration::seconds(30))
+					}
+					.max(now + Duration::milliseconds(100)),
+					open.asked.as_deref(),
+				),
+			)
 		})
 		.await
 	}

@@ -29,6 +29,7 @@ async fn shared_retry_survives_restart_and_releases_provider_runs_in_waves(
 		.collect();
 	let timeout = Duration::seconds(10);
 	let stale = others[0].admit(timeout).await.unwrap();
+	let concurrent = others[1].admit(timeout).await.unwrap();
 	let initial = first.admit(timeout).await.unwrap();
 	let wait = first
 		.failed(initial, "rate_limit", Duration::seconds(60))
@@ -36,6 +37,12 @@ async fn shared_retry_survives_restart_and_releases_provider_runs_in_waves(
 		.unwrap()
 		.unwrap();
 	assert!(wait.next_try >= wait.started_at + Duration::seconds(60));
+	let member_wait = others[1]
+		.failed(concurrent, "rate_limit", Duration::seconds(60))
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(member_wait.next_try <= Utc::now() + Duration::seconds(30));
 	let joined =
 		futures_util::future::join_all(others.iter().map(|gate| gate.admit(timeout))).await;
 	assert!(joined.into_iter().all(|result| matches!(result, Err(aidash_application::Error::Port(source)) if source.is::<DependencyWait>())));
