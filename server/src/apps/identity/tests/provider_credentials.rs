@@ -3785,5 +3785,159 @@ async fn tenant_secret_http_management_refuses_other_tenants_and_deployment_admi
 	);
 }
 
+/// Tenant Secret management keeps the Tenant quota and the revision contract:
+/// a second name is a conflict, a stale revision cannot replace the value,
+/// an empty change and an unprintable value are invalid, and a missing name
+/// is not found. No response carries the value (ADR 0051).
+#[rstest]
+#[tokio::test]
+async fn tenant_secret_management_enforces_quota_revisions_and_value_rules(
+	#[future] endpoint: EndpointFixture,
+) {
+	let mut f = endpoint.await;
+	authorize_tenant(&f, "alpha").await;
+	let encrypted = postgres_store(&f, &"33".repeat(32), vec![]).await;
+	f.runtime.store.tenant_secrets = Some(Arc::new(aidash_application::tenant_secrets::Service {
+		repository: Arc::new(
+			aidash_server::apps::identity::repositories::tenant_secrets::NativeRepository {
+				pool: f.runtime.store.control_pool.clone(),
+			},
+		),
+		store: encrypted.clone(),
+		reader: Some(encrypted),
+		calls: None,
+		fingerprint_key: "tenant-secret-fingerprint-at-least-32-bytes".into(),
+		max_per_tenant: 1,
+	}));
+	f.context.set_singleton(f.runtime.clone());
+	let auth = aidash_server::authorization::Authorization {
+		pool: f.runtime.store.pool.clone(),
+	};
+	let token = auth
+		.issue_credential("alpha", "actor", 3600, "deployment_administrator")
+		.await
+		.unwrap()
+		.token;
+	let client = reqwest::Client::new();
+	let base = format!("{}/api/tenants/alpha/secrets", f.server.url);
+	let url = |name: &str| format!("{base}/{name}");
+	let body =
+		|value: &str| json!({"expected_revision":0,"value":value,"hosts":["api.example.test"]});
+
+	let response = client
+		.put(url("image-key"))
+		.bearer_auth(&token)
+		.json(&body("first-tenant-secret"))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status().as_u16(), 200);
+	assert_eq!(response.headers()["cache-control"], "no-store");
+	let first: Value = response.json().await.unwrap();
+	assert_eq!(first["revision"], 2);
+	assert_eq!(first["last4"], "cret");
+	assert!(first.get("value").is_none());
+
+	// The Tenant holds one Tenant Secret; a second name is a conflict.
+	let response = client
+		.put(url("second-key"))
+		.bearer_auth(&token)
+		.json(&body("second-tenant-secret"))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status().as_u16(), 409);
+	let refused = response.text().await.unwrap();
+	assert!(refused.contains("quota"), "{refused}");
+
+	// A new name without a value is refused before it counts against the quota.
+	let response = client
+		.put(url("third-key"))
+		.bearer_auth(&token)
+		.json(&json!({"expected_revision":0,"hosts":["api.example.test"]}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status().as_u16(), 400);
+	let refused = response.text().await.unwrap();
+	assert!(refused.contains("needs a value"), "{refused}");
+
+	// A stale revision cannot replace the current value.
+	let response = client
+		.put(url("image-key"))
+		.bearer_auth(&token)
+		.json(&json!({"expected_revision":0,"value":"stale-tenant-secret"}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status().as_u16(), 409);
+	let refused = response.text().await.unwrap();
+	assert!(refused.contains("stale"), "{refused}");
+	let response = client
+		.get(url("image-key"))
+		.bearer_auth(&token)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status().as_u16(), 200);
+	let current: Value = response.json().await.unwrap();
+	assert_eq!(current["last4"], "cret", "the stale value was not stored");
+	assert_eq!(current["revision"], 2);
+
+	// Hosts may change on their own, but an empty change is refused.
+	let response = client
+		.put(url("image-key"))
+		.bearer_auth(&token)
+		.json(&json!({"expected_revision":first["revision"],"hosts":["new.example.test"]}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status().as_u16(), 200);
+	let updated: Value = response.json().await.unwrap();
+	assert_eq!(updated["hosts"], json!(["new.example.test"]));
+	assert_eq!(updated["revision"], 3);
+	let response = client
+		.put(url("image-key"))
+		.bearer_auth(&token)
+		.json(&json!({"expected_revision":updated["revision"]}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status().as_u16(), 400);
+	let refused = response.text().await.unwrap();
+	assert!(refused.contains("nothing to change"), "{refused}");
+
+	// A value outside the printable single-line contract is refused.
+	let response = client
+		.put(url("image-key"))
+		.bearer_auth(&token)
+		.json(&json!({"expected_revision":updated["revision"],"value":"line\nbreak"}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status().as_u16(), 400);
+	let refused = response.text().await.unwrap();
+	assert!(refused.contains("printable ASCII"), "{refused}");
+
+	// A name that does not exist is not found, and the list stays metadata-only.
+	let response = client
+		.get(url("missing-key"))
+		.bearer_auth(&token)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status().as_u16(), 404);
+	let response = client.get(&base).bearer_auth(&token).send().await.unwrap();
+	assert_eq!(response.status().as_u16(), 200);
+	let listed: Value = response.json().await.unwrap();
+	assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+	assert_eq!(listed[0]["name"], "image-key");
+	assert!(!listed.to_string().contains("canary"), "{listed}");
+	assert!(
+		!listed.to_string().contains("first-tenant-secret"),
+		"{listed}"
+	);
+}
+
 #[path = "provider_credentials/host_access.rs"]
 mod host_access;
