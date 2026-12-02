@@ -161,7 +161,7 @@ When the work has come back, compare it with the Goal, condition by condition:
 - Blocked by a decision only the person can make: ask the person.
 - Impossible: say so and why. Do not present a partial result as done.
 
-When something fails, read what failed before acting. A failed environment is not a failed plan: hand the same work over once more, then choose another Agent or report.
+When a Participant execution ends unexpectedly, reapply the current document at its current revision to start fresh executions, then hand the work over again. When something fails, read what failed before acting. A failed environment is not a failed plan: hand the same work over once more, then choose another Agent or report.
 
 ## Change the structure
 

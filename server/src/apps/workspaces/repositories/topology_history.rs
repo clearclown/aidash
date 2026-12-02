@@ -14,6 +14,8 @@ use uuid::Uuid;
 #[derive(Deserialize, JsonSchema)]
 pub(crate) struct HistoryQuery {
 	pub cursor: Option<i64>,
+	#[schemars(range(min = 1, max = 100))]
+	pub limit: Option<u16>,
 }
 #[derive(Serialize, JsonSchema)]
 pub(crate) struct HistoryPage {
@@ -267,6 +269,10 @@ pub(crate) async fn history(
 	id: Uuid,
 	query: HistoryQuery,
 ) -> Result<HistoryPage> {
+	let limit = query.limit.unwrap_or(50);
+	if !(1..=100).contains(&limit) || query.cursor.is_some_and(|cursor| cursor < 0) {
+		return Err(Error::Invalid("Invalid history limit or cursor.".into()));
+	}
 	if !access.allowed(id, "thread.read").await? {
 		return Err(Error::NotFound("Thread".into()));
 	}
@@ -313,13 +319,13 @@ pub(crate) async fn history(
 		)
 		.and_where(Expr::col("sequence").gt(query.cursor.unwrap_or(0)))
 		.order_by(Alias::new("sequence"), Order::Asc)
-		.limit(51)
+		.limit(u64::from(limit) + 1)
 		.to_string(PostgresQueryBuilder);
 	let mut events: Vec<Event> = crate::database::query_as(&sql)
 		.fetch_all(&mut **access.tx)
 		.await?;
-	let more = events.len() > 50;
-	events.truncate(50);
+	let more = events.len() > usize::from(limit);
+	events.truncate(usize::from(limit));
 	let next_cursor = events
 		.last()
 		.filter(|_| more)

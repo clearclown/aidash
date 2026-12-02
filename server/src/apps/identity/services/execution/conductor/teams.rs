@@ -113,6 +113,28 @@ async fn link(access: &mut Access, f: &Federation, run: &Run, name: &str) -> Res
 	Ok(id)
 }
 
+async fn needs_restart(access: &mut Access, runtime: &Runtime) -> Result<bool> {
+	if runtime.members.is_empty() {
+		return Ok(false);
+	}
+	let terminal: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").is_in(runtime.members.values().map(|m| Expr::value(m.run))))
+			.and_where(
+				Expr::col("phase")
+					.is_in(["COMPLETED", "FAILED", "CANCELLED"])
+					.or(Expr::col("control").eq("CANCELLED")),
+			)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?;
+	Ok(terminal.is_some())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn conduct(
 	access: &mut Access,
@@ -129,6 +151,9 @@ pub(super) async fn conduct(
 	let signature = crate::registry::digest(&json!([run.id, op, input]));
 	if op == "work_handoff" {
 		let mut state = previous.ok_or(Error::Forbidden)?;
+		if state.runtime.conductor != Some(run.id) || needs_restart(access, &state.runtime).await? {
+			return Err(Error::Refused("A team execution ended. Reapply the current document and revision before handing work over again.".into()));
+		}
 		let text = content(input, "instruction")?;
 		let notices = state
 			.runtime
@@ -185,11 +210,22 @@ pub(super) async fn conduct(
 	let reasons = topology::team::change_reasons(previous.as_ref().map(|s| &s.document), &doc);
 	let mut existing = None;
 	if let Some(state) = previous {
-		let old = management
+		let mut old = management
 			.lock(state.subnode)
 			.await?
 			.ok_or(Error::Forbidden)?;
 		runtime = state.runtime;
+		if old.state == aidash_domain::subnodes::State::Active
+			&& old.leader.is_none()
+			&& ((serde_json::to_value(&state.document)? == serde_json::to_value(&doc)?
+				&& needs_restart(management.access, &runtime).await?)
+				|| old.creator_run_id != run.id)
+		{
+			management
+				.dissolve(&old, aidash_domain::subnodes::EndReason::Dissolved)
+				.await?;
+			old.state = aidash_domain::subnodes::State::Dissolved;
+		}
 		if old.state == aidash_domain::subnodes::State::Active {
 			let mut removed = Vec::new();
 			for (id, member) in &runtime.members {
@@ -848,7 +884,7 @@ pub(crate) async fn requester_note(
 		let member = state.runtime.members.get(id).ok_or(Error::Forbidden)?;
 		let receiver = RunInput::locked_run(&mut **access.tx, member.run).await?;
 		let limit = f.run_message_limit(&receiver).await?;
-		let key = format!("team-notice:person:{}:{}", message.id, receiver.id);
+		let key = format!("team-person:{}:{}", message.id, receiver.id);
 		let (copy, _) = Message::append_keyed(
 			&mut **access.tx,
 			receiver.thread_id,

@@ -683,6 +683,37 @@ async fn graph_edit_is_a_request_and_history_starts_before_the_team(
 			.count(),
 		1
 	);
+	let (status, _)=common::post(&scenario.app,&scenario.token,&path,json!({
+        "expected_revision":0,"document":document(&[]),"changes":[{"path":"/shape","before":null,"after":{"one":"worker"}}],
+        "reason":"One reviewer is enough.","summary":"Try one reviewer."
+    })).await;
+	assert_eq!(status, 200);
+	let mut ids = std::collections::BTreeSet::new();
+	let mut cursor = None;
+	let mut requests = 0;
+	loop {
+		let suffix = cursor.map_or(String::new(), |v| format!("&cursor={v}"));
+		let (status, page) = common::get(
+			&scenario.app,
+			&scenario.token,
+			&format!("{base}/history?limit=1{suffix}"),
+		)
+		.await;
+		assert_eq!(status, 200);
+		let marks = page["events"].as_array().unwrap();
+		assert!(marks.len() <= 1);
+		for mark in marks {
+			assert!(ids.insert(mark["id"].as_str().unwrap().to_owned()));
+			requests += usize::from(mark["kind"] == "topology_request");
+		}
+		let Some(next) = page["next_cursor"].as_str() else {
+			break;
+		};
+		let next: i64 = next.parse().unwrap();
+		assert!(next > cursor.unwrap_or(0));
+		cursor = Some(next);
+	}
+	assert_eq!(requests, 2);
 }
 
 #[rstest::rstest]

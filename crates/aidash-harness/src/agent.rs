@@ -3849,7 +3849,7 @@ connection: None,
 						let mut returned = None;
                         if run.recovery.team_wait {
                             let failed = events.iter().any(|event| run.recovery.team_tasks.contains(&event.task_id)
-                                && matches!(event.status.as_str(), "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
+                                && matches!(event.status.as_str(), "COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
                             let wake = failed || inputs.iter().any(|msg| msg.seq > observed
                                 && (msg.idempotency_key.starts_with("team-notice:") || !msg.is_data));
                             if !wake {
