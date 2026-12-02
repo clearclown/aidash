@@ -17,27 +17,36 @@ export function CompletionAttachmentLimits({ tenant }: { tenant?: string }) {
     queryFn: () => apiFetch<CapacityLimitsList>("/api/capacity-limits"),
   });
   const data = query.data;
+  // A dashboard fixture or an older server can answer with a different shape.
+  // Treat that as unavailable instead of reading fields it does not have.
+  const list =
+    data &&
+    !Array.isArray(data) &&
+    data.deployment &&
+    Array.isArray(data.tenants)
+      ? data
+      : undefined;
   const row = tenant
-    ? data?.tenants.find((item) => item.tenant === tenant)
-    : data?.deployment;
+    ? list?.tenants.find((item) => item.tenant === tenant)
+    : list?.deployment;
   const files =
-    (tenant ? data?.deployment.completion_attachment_files : undefined) ??
-    data?.file_completion_attachment_files;
+    (tenant ? list?.deployment.completion_attachment_files : undefined) ??
+    list?.file_completion_attachment_files;
   const bytes =
-    (tenant ? data?.deployment.completion_attachment_bytes : undefined) ??
-    data?.file_completion_attachment_bytes;
+    (tenant ? list?.deployment.completion_attachment_bytes : undefined) ??
+    list?.file_completion_attachment_bytes;
   return (
     <Panel
       title={ja ? "完了メッセージの添付上限" : "Completion attachment limits"}
     >
-      {query.isError && (
+      {(query.isError || (data !== undefined && !list)) && (
         <p role="alert">
           {ja
             ? "添付上限を読み込めません。"
             : "Unable to load attachment limits."}
         </p>
       )}
-      {data && (
+      {list && (
         <LimitsForm
           key={`${tenant ?? "deployment"}:${row?.revision ?? 0}`}
           tenant={tenant}
