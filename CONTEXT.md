@@ -337,7 +337,7 @@ _Avoid_: orphan Task, unstarted child, undelegated Task
 
 **Run**:
 One attempt by one agent version at one Task. Authority, budgets, cancellation and recovery all apply per Run. A Task can have several Runs, such as a follow-up after new input or a delegated attempt elsewhere. A Run is not tied to any container: the place its commands execute outlives it.
-_Avoid_: session, job, execution (unqualified), container
+_Avoid_: session, job, execution (unqualified), container, Sprint (considered and rejected in #1271)
 
 **Sandboxed**:
 The tier of tools that act outside Aidash (shell, code, package installs, outbound requests, patches, file sharing). They are built-in definitions, yet each needs a Catalog Approval before a Tenant uses it, through which the Tenant decides where they may be used. The stdio MCP servers of Agent Plugins are Sandboxed too, enabled by approving one built-in group rather than as definitions of their own. They run in an Execution Pod from the Deployment's runner; the Deployment sets the limits, and a Deployment without a runner offers none.
@@ -971,7 +971,7 @@ The ordered exchange inside one Workspace where a person requests work, answers 
 _Avoid_: conversation (starting one creates a Thread), chat, channel
 
 **Thread target**:
-The Agent or Node a person addresses when starting work in a Thread. Work given to a Node starts as an open Root Task.
+The Agent or Node a person addresses when starting a Direct Thread. Work given to a Node starts as an open Root Task. A Conducted Thread has no target, and the Agent target goes at stage 3 of #1271, when a Thread starts from a Saved Topology instead.
 _Avoid_: Cluster (a retired Registry kind), Coordinator (a retired Cluster role)
 
 **Harness Bridge**:
@@ -1101,6 +1101,76 @@ _Avoid_: team (unqualified), sub-Node, child Node
 **Schedule** (superseded, #1011):
 No longer a concept of its own: a Duty with a time trigger replaces it. The Schedules of #557 became Duties; their Registrant is the Duty's requester, and the rule that a Run a Schedule started never registers one is gone (#1012).
 _Avoid_: Schedule, Registrant (say Duty, time trigger, requester)
+
+The entries from here to **Graph View** record the design of #1271 (ADRs 0173 to 0176), which is built in three stages. Each says from which stage it holds; until then the earlier entry of the same name describes the code.
+
+**Thread** (supersedes the earlier entry, #1271; for Conducted Threads from stage 1, nested Threads from stage 2, every Thread from stage 3):
+A board on which its Participants send and receive messages. A top-level Thread records one request, from a person, a Duty or another Node; it holds exactly one Root Task and lives as long as that Root Task. A Thread may hold other Threads, and every link between the Participants of a Subnode is one. Tasks, Runs, approvals and Drive Versions are referred to from a Thread, never copied into it.
+_Avoid_: conversation, chat, channel, Connection (a link to an outside service or machine)
+
+**Conducted Thread**:
+A top-level Thread that has a Conductor: one started from a request alone. From stage 3 of #1271 every top-level Thread is one.
+_Avoid_: managed Thread, orchestrated Thread
+
+**Direct Thread**:
+A top-level Thread without a Conductor: one started with an Agent as its Thread target, a Duty's Thread, or the Tenant Configurator's Thread. It keeps the behaviour of ADR 0140, and exists only until stage 3 of #1271.
+_Avoid_: legacy Thread, plain Thread
+
+**Participant** (Agents from stage 1; people and other Nodes from stage 3):
+A person, an Agent or another Node that takes part in a Thread.
+_Avoid_: member (a Tenant's member), subscriber
+
+**Conductor** (from stage 1):
+The Built-in agent that each top-level Thread has. It settles the request with whoever made it, writes the Goal, designs the Subnode's Topology, and judges what comes back against the Goal. It never does the work itself.
+_Avoid_: Architect (its working name), Coordinator, leader, orchestrator
+
+**Root Task** (supersedes the earlier entry, #1271; for Conducted Threads from stage 1, every Thread from stage 3):
+The one Task of a top-level Thread: the request itself. The Conductor works on it, and the Tasks of its Subnode hang below it and use the Scratch Space it chose.
+_Avoid_: Workspace, goal, project
+
+**Subnode** (supersedes the earlier entries, #1271; one Agent in stage 1, Threads between Participants and no leader from stage 2; a Subnode an Agent creates in a Direct Thread follows the earlier entry until stage 3):
+The team that carries out one Root Task: Participants linked by Threads, as its Topology says. A Root Task has at most one, and the Conductor, which stands outside it, is the only one who creates or changes it. It has no leader. Its Participants may use what the person who made the request may use. It is not a Node: it has no identity or address of its own.
+_Avoid_: team (unqualified), sub-Node, child Node, Crew
+
+**Topology** (from stage 1 for one Agent; star and chain from stage 2; the other shapes and compositions from stage 3):
+The structure of one Subnode: its Participants, the Threads that link them, who may ask or pass work to whom, and its Entry Points and Exit Points. The Conductor writes it as one document, which names a shape and also writes the structure out, and the host validates the whole document.
+_Avoid_: shape (one part of it), team structure, Graph View (the picture of it), Cluster Node topology
+
+**Entry Point** (from stage 1):
+A Participant of a Subnode that receives work from the Conductor. All Entry Points of a Subnode receive their work at the same time.
+_Avoid_: leader, entrypoint
+
+**Exit Point** (from stage 1):
+A Participant of a Subnode that returns results to the Conductor.
+_Avoid_: leader, exitpoint
+
+**Ask** (from stage 2):
+To hand work to a neighbouring Participant and get its result back.
+_Avoid_: delegate (a Remote Grant, or a policy subject's delegation), call
+
+**Pass** (from stage 2):
+To hand work on to a neighbouring Participant and be done with it; the receiver carries it towards an Exit Point.
+_Avoid_: forward, relay
+
+**Topology Request** (from stage 2):
+A request to the Conductor to change a Subnode's Topology, with its reason. A Participant sends one from inside the Subnode; a person sends one by editing the Graph View.
+_Avoid_: request (unqualified), change request
+
+**Saved Topology** (from stage 3):
+A Topology kept in the Registry, which a person approved, so that a Thread or a Duty can start with it.
+_Avoid_: template (a Duty template), Cluster, preset
+
+**Kanban** (from stage 1):
+The view of one Node that shows each top-level Thread a person may read as a Card, in the columns planning, your turn, doing, stuck and ended.
+_Avoid_: board (a Thread with three or more Participants), dashboard
+
+**Card** (from stage 1):
+One top-level Thread as the Kanban shows it, with a number that counts up within its Node (`T-123`).
+_Avoid_: ticket, approval card
+
+**Graph View** (#1271; from stage 1, its editor from stage 2):
+The picture of one top-level Thread's Topology: its Conductor, its Participants and the Threads that link them, with what each is doing now. It opens inside a Card. Its editor sends what a person draws to the Conductor as a Topology Request and changes nothing itself.
+_Avoid_: mesh (its former Node-wide form), topology view, Federation graph, Agent relationship graph (the per-Agent view)
 
 ### Reports
 
