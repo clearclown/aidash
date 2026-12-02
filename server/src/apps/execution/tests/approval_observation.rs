@@ -425,6 +425,16 @@ async fn a_decider_outage_leaves_no_verdict_and_is_never_called_again(
 		"{evidence}"
 	);
 	assert!(!evidence.to_string().contains("private decider response"));
+	let (status, decided) = decide_tool_call(&o.app, &o.token, approval, "deny").await;
+	assert_eq!(status, 200, "{decided}");
+	let (status, report) = o.admin.send("GET", &report_range(), Value::Null).await;
+	assert_eq!(status, 200, "{report}");
+	let metrics = &report["metrics"];
+	assert_eq!(metrics["total_approvals"], 1);
+	assert_eq!(metrics["explicit_labels"], 1);
+	assert_eq!(metrics["exclusions"]["unavailable_observations"], 1);
+	assert_eq!(metrics["comparable"], 0);
+	assert_eq!(metrics["agreement"]["value"], Value::Null);
 	o.close().await;
 }
 
@@ -503,6 +513,38 @@ async fn an_approval_observer_uses_its_next_route_only_on_unavailability(
 		awaited_tool_call(&current).map(|(id, _)| id),
 		Some(approval)
 	);
+	assert_eq!(o.upstream.calls_to("/effect").count(), 0);
+	o.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_human_denial_before_observation_remains_the_label_after_the_worker_runs(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+) {
+	let o = Observed::new(runtime).await;
+	let (status, body) = o.select(0, observer()).await;
+	assert_eq!(status, 200, "{body}");
+	let (_, approval) = o.waiting_run().await;
+
+	let (status, body) = decide_tool_call(&o.app, &o.token, approval, "deny").await;
+	assert_eq!(status, 200, "{body}");
+	let (settlement, evidence) = o.observation(approval).await.unwrap();
+	assert_eq!(settlement, "human_deny");
+	assert!(evidence.is_none());
+
+	assert!(observe_once_for_test(&o.f).await.unwrap());
+	let (status, view) = o.view(&o.token, approval).await;
+	assert_eq!(status, 200, "{view}");
+	assert_eq!(view["human_label"], "deny");
+	assert_eq!(view["outcome"]["status"], "available");
+	let (status, report) = o.admin.send("GET", &report_range(), Value::Null).await;
+	assert_eq!(status, 200, "{report}");
+	assert_eq!(report["metrics"]["comparable"], 1);
+	assert_eq!(report["metrics"]["confusion"]["shadow_block_human_deny"], 1);
+	assert_eq!(o.decider_calls(), 1);
 	assert_eq!(o.upstream.calls_to("/effect").count(), 0);
 	o.close().await;
 }
