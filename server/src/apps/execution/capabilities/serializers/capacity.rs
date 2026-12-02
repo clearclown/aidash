@@ -53,6 +53,9 @@ pub struct OutageRow {
 	pub tenant: String,
 	pub kind: String,
 	pub reason: String,
+	/// Who the representative asked for help, when it did.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub asked: Option<String>,
 	pub since: chrono::DateTime<chrono::Utc>,
 	pub next_try: chrono::DateTime<chrono::Utc>,
 	pub representative: uuid::Uuid,

@@ -1,9 +1,11 @@
 //! What Agent tools that run in the Execution Pod of a Scratch Space need from
 //! their adapters (#745, ADR 0136).
 use super::execution_pod::{
-	CommandResult, EgressCredential, ExecutionPodRuntime, ExecutionPodSettings,
+	CommandResult, EgressCredential, ExecutionPodErrorCode, ExecutionPodRuntime,
+	ExecutionPodSettings,
 };
 use crate::Result;
+use crate::recovery::DependencyWait;
 use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
@@ -15,6 +17,17 @@ pub trait PodAdmission: Send + Sync {
 		&self,
 		context: &PodContext,
 	) -> super::execution_pod::Result<super::execution_pod::PodReceipt>;
+
+	/// Report a refusal that happened outside `ensure` so it joins the shared
+	/// Pod or Runner Outage instead of becoming one wait per Run.
+	async fn refused(
+		&self,
+		_context: &PodContext,
+		_code: ExecutionPodErrorCode,
+		_message: &str,
+	) -> Result<Option<DependencyWait>> {
+		Ok(None)
+	}
 }
 
 /// The Execution Pod a Run's tools reach, as its Scratch Space is now.
@@ -37,6 +50,21 @@ impl PodContext {
 			Some(admission) => admission.ensure(self).await,
 			None => self.runtime.ensure(&self.settings).await,
 		}
+	}
+
+	/// Join the shared dependency wait for a refusal raised before a command was
+	/// sent. Returns `None` when no admission adapter is installed.
+	pub async fn refused(
+		&self,
+		code: ExecutionPodErrorCode,
+		message: &str,
+	) -> Option<DependencyWait> {
+		self.admission
+			.as_ref()?
+			.refused(self, code, message)
+			.await
+			.ok()
+			.flatten()
 	}
 
 	pub fn scratch_space_id(&self) -> &str {

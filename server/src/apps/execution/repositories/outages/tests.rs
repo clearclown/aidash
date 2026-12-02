@@ -161,3 +161,91 @@ fn old_release_rows_resume_in_confirmation_gated_groups() {
 	assert_eq!(release.members, members);
 	assert_eq!(release.cohort.len(), 5);
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_idle_confirmation_slot_and_a_prevented_retry_do_not_stall_the_next_group(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let pool = database.pool().await;
+	let representative = Gate::new(
+		&pool,
+		"acme",
+		"Provider",
+		&["connection-idle"],
+		Uuid::new_v4(),
+	);
+	let timeout = Duration::seconds(10);
+	let opened = representative.admit(timeout).await.unwrap();
+	representative
+		.failed(opened, "rate_limit", Duration::zero())
+		.await
+		.unwrap()
+		.unwrap();
+	let parked: Vec<_> = (0..6)
+		.map(|_| {
+			Gate::new(
+				&pool,
+				"acme",
+				"Provider",
+				&["connection-idle"],
+				Uuid::new_v4(),
+			)
+		})
+		.collect();
+	for member in &parked {
+		assert!(member.admit(timeout).await.is_err());
+	}
+	// The representative's success opens a five-member confirmation group.
+	representative
+		.change(|state| state.open.as_mut().unwrap().due = Utc::now())
+		.await
+		.unwrap();
+	let retry = representative.admit(timeout).await.unwrap();
+	representative.answered(retry).await;
+	let cohort: Vec<Uuid> = representative
+		.change(|state| {
+			state
+				.release
+				.as_ref()
+				.unwrap()
+				.cohort
+				.keys()
+				.copied()
+				.collect()
+		})
+		.await
+		.unwrap();
+	assert_eq!(cohort.len(), 5);
+	let gate = |run: Uuid| parked.iter().find(|gate| gate.run == run).unwrap();
+	let waiting = parked
+		.iter()
+		.find(|gate| !cohort.contains(&gate.run))
+		.unwrap();
+	// Four members claim and settle their slots; one stays idle.
+	let mut tickets = vec![];
+	for run in &cohort[..4] {
+		tickets.push(gate(*run).admit(timeout).await.unwrap());
+	}
+	for (run, ticket) in cohort[..3].iter().zip(tickets.iter()) {
+		gate(*run).answered(*ticket).await;
+	}
+	// The fourth call was prevented by another dependency, so it never became a
+	// provider call and must leave the group instead of holding its slot.
+	gate(cohort[3]).yield_retry(tickets[3]).await;
+	assert!(waiting.admit(timeout).await.is_err());
+	// The idle slot expires after a minute without a call and the next group opens.
+	gate(cohort[4])
+		.change(|state| {
+			state
+				.release
+				.as_mut()
+				.unwrap()
+				.idle
+				.insert(cohort[4], Utc::now() - Duration::seconds(61));
+		})
+		.await
+		.unwrap();
+	assert!(waiting.admit(timeout).await.is_ok());
+}

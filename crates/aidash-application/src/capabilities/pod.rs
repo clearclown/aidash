@@ -314,7 +314,7 @@ pub fn observe(operation: &PodOperation, reply: &CommandResult, now: f64) -> (St
 		"interrupted" => {
 			error = error_value(
 				"EXECUTION_UNVERIFIED",
-				"The Runner lost track of this command; its effects are unknown. Inspect the Scratch Space before running it again.",
+				"The command stopped before its result was saved; its effects are unknown. Inspect the Scratch Space before running it again.",
 			);
 			"uncertain"
 		}
@@ -478,6 +478,20 @@ async fn submit(
 				repository
 					.save(operation.id, &operation.state, "submitted", &result)
 					.await?;
+			}
+			if code == ExecutionPodErrorCode::QueueFull {
+				// Waiting for room in the Scratch Space is a Command Admission wait,
+				// not a dependency Outage: wake at most every ten seconds.
+				let now = chrono::Utc::now();
+				return Err(Error::Port(Box::new(crate::recovery::DependencyWait {
+					service: "Scratch Space".into(),
+					reason: message,
+					started_at: now,
+					next_try: now + chrono::Duration::seconds(10),
+				})));
+			}
+			if let Some(wait) = context.refused(code, &message).await {
+				return Err(Error::Port(Box::new(wait)));
 			}
 			Err(Error::Port(Box::new(PodOutage {
 				code,

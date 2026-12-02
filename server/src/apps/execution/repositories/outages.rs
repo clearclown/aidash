@@ -31,13 +31,17 @@ struct Open {
 	asked: Option<String>,
 }
 
-/// Members stay parked until their own successful response or a Run control decision.
+/// Members stay parked until their first resumed call ends, or their slot
+/// expires when no call started.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct ProviderRelease {
 	since: Time,
 	members: BTreeSet<Uuid>,
 	// A fixed cohort. A lost worker lease allows only the same member to retry.
 	cohort: BTreeMap<Uuid, Option<(Uuid, Time)>>,
+	/// When a cohort slot was granted but its member has not called yet.
+	#[serde(default)]
+	idle: BTreeMap<Uuid, Time>,
 }
 
 impl ProviderRelease {
@@ -46,22 +50,45 @@ impl ProviderRelease {
 			since,
 			members,
 			cohort: BTreeMap::new(),
+			idle: BTreeMap::new(),
 		};
-		release.select_cohort();
+		release.select_cohort(since);
 		release
 	}
 
-	fn select_cohort(&mut self) {
+	fn select_cohort(&mut self, now: Time) {
 		if self.cohort.is_empty() {
-			self.cohort
-				.extend(self.members.iter().take(5).map(|id| (*id, None)));
+			for id in self.members.iter().take(5) {
+				self.cohort.insert(*id, None);
+				self.idle.insert(*id, now);
+			}
 		}
 	}
 
-	fn remove(&mut self, run: Uuid) {
+	fn remove(&mut self, run: Uuid, now: Time) {
 		self.members.remove(&run);
 		self.cohort.remove(&run);
-		self.select_cohort();
+		self.idle.remove(&run);
+		self.select_cohort(now);
+	}
+
+	/// A slot may not hold the next group for more than a minute without a call.
+	fn expire(&mut self, now: Time) {
+		let expired: Vec<Uuid> = self
+			.cohort
+			.iter()
+			.filter_map(|(run, slot)| match slot {
+				Some((_, until)) => (*until <= now).then_some(*run),
+				None => (self.idle.get(run).unwrap_or(&self.since) + Duration::seconds(60) <= now)
+					.then_some(*run),
+			})
+			.collect();
+		for run in expired {
+			self.members.remove(&run);
+			self.cohort.remove(&run);
+			self.idle.remove(&run);
+		}
+		self.select_cohort(now);
 	}
 
 	fn holds(&self, run: Uuid, lease: Uuid) -> bool {
@@ -198,6 +225,17 @@ impl Gate {
 		}
 	}
 
+	/// How long a representative lease survives without a renewal. The probe
+	/// renews it while it runs, so a crashed representative frees the others after
+	/// three cadences instead of the whole probe timeout.
+	fn lease_span(&self) -> Duration {
+		if matches!(self.kind, "Execution Pod" | "Runner") {
+			Duration::seconds(90)
+		} else {
+			Duration::minutes(15)
+		}
+	}
+
 	pub(super) async fn admit(&self, timeout: Duration) -> aidash_application::Result<Ticket> {
 		let decision = self
 			.change(|state| {
@@ -228,7 +266,7 @@ impl Gate {
 						));
 					}
 					let lease = Uuid::new_v4();
-					open.lease = Some((lease, now + timeout + Duration::seconds(5)));
+					open.lease = Some((lease, now + self.lease_span()));
 					open.representative = self.run;
 					return Ok(Ticket {
 						generation: state.generation,
@@ -236,21 +274,32 @@ impl Gate {
 					});
 				}
 				if let Some(release) = &mut state.release {
+					release.expire(now);
+					if release.members.is_empty() {
+						state.release = None;
+						return Ok(Ticket {
+							generation: state.generation,
+							lease: None,
+						});
+					}
 					release.members.insert(self.run);
+					release.select_cohort(now);
 					if let Some(slot) = release.cohort.get_mut(&self.run)
 						&& slot.is_none_or(|(_, until)| until <= now)
 					{
 						let lease = Uuid::new_v4();
 						*slot = Some((lease, now + timeout + Duration::seconds(5)));
+						release.idle.remove(&self.run);
 						return Ok(Ticket {
 							generation: state.generation,
 							lease: Some(lease),
 						});
 					}
+					// Wake on the next group change, or after ten seconds.
 					return Err(self.wait(
 						"resuming",
 						release.since,
-						now + Duration::seconds(2),
+						now + Duration::seconds(10),
 						None,
 					));
 				}
@@ -391,7 +440,9 @@ impl Gate {
 				}
 				if let Some(release) = &mut state.release {
 					if release.holds(self.run, lease) {
-						release.remove(self.run);
+						// The first resumed call answered: this member leaves the
+						// confirmation group whether or not it succeeded.
+						release.remove(self.run, Utc::now());
 						if release.members.is_empty() {
 							state.release = None;
 						}
@@ -443,7 +494,19 @@ impl PodAdmission for PodGates {
 				return Err(error.into());
 			}
 		};
-		let response = pod.runtime.ensure(&pod.settings).await;
+		let response = {
+			let renewal = async {
+				loop {
+					tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+					self.runner.renew(runner_ticket).await;
+					self.pod.renew(pod_ticket).await;
+				}
+			};
+			tokio::select! {
+				response = pod.runtime.ensure(&pod.settings) => response,
+				_ = renewal => unreachable!("the lease renewal loop never finishes"),
+			}
+		};
 		let runner_failure = match &response {
 			Err(ExecutionPodError::Transport(aidash_application::Error::Port(error)))
 				if error.is::<RunnerTimeout>() =>
@@ -492,6 +555,9 @@ impl PodAdmission for PodGates {
 						| Code::StartupFailed
 						| Code::VolumeAttachFailed
 						| Code::VolumeMountFailed
+						| Code::VolumeUnprovisionable
+						| Code::SettingsMismatch
+						| Code::CapacityMismatch
 						| Code::ImagePull
 						| Code::ImageMissing
 						| Code::ImageUnauthorized
@@ -502,16 +568,16 @@ impl PodAdmission for PodGates {
 						| Code::PodUnavailable),
 					message,
 				}) => {
+					let asked = match code {
+						Code::VolumeUnprovisionable => Some("operator"),
+						Code::SettingsMismatch | Code::CapacityMismatch => Some("manager"),
+						_ => ["manager", "operator"]
+							.into_iter()
+							.find(|who| message.ends_with(&format!("{who} action required"))),
+					};
 					if let Some(wait) = self
 						.pod
-						.failed_with_owner(
-							pod_ticket,
-							&code.to_string(),
-							Duration::zero(),
-							["manager", "operator"]
-								.into_iter()
-								.find(|who| message.ends_with(&format!("{who} action required"))),
-						)
+						.failed_with_owner(pod_ticket, &code.to_string(), Duration::zero(), asked)
 						.await
 						.map_err(aidash_application::Error::from)?
 					{
@@ -523,6 +589,24 @@ impl PodAdmission for PodGates {
 			}
 		}
 		response
+	}
+
+	async fn refused(
+		&self,
+		_context: &PodContext,
+		code: Code,
+		_message: &str,
+	) -> aidash_application::Result<Option<DependencyWait>> {
+		let (gate, reason) = match code {
+			Code::RunnerDiskFull => (&self.runner, "runner_disk_full".to_owned()),
+			Code::PodUnavailable | Code::PodUpdating => (&self.pod, code.to_string()),
+			_ => return Ok(None),
+		};
+		Ok(Some(
+			gate.refused(&reason)
+				.await
+				.map_err(aidash_application::Error::from)?,
+		))
 	}
 }
 
@@ -537,7 +621,12 @@ impl Gate {
 						&& let Some(release) = &mut state.release
 						&& release.holds(self.run, lease)
 					{
-						release.cohort.insert(self.run, None);
+						// No provider call happened, so this member does not confirm
+						// the stage and does not hold its slot for the next group.
+						release.remove(self.run, Utc::now());
+						if release.members.is_empty() {
+							state.release = None;
+						}
 						return;
 					}
 					if let Some(open) = &mut state.open
@@ -553,6 +642,55 @@ impl Gate {
 				tracing::warn!(%error, "could not release dependency retry");
 			}
 		}
+	}
+
+	/// Keep the representative lease alive while its probe still runs.
+	pub(super) async fn renew(&self, ticket: Ticket) {
+		let Some(lease) = ticket.lease else { return };
+		let result = self
+			.change(|state| {
+				if state.generation == ticket.generation
+					&& let Some(open) = &mut state.open
+					&& open.lease.map(|(id, _)| id) == Some(lease)
+				{
+					open.lease = Some((lease, Utc::now() + self.lease_span()));
+				}
+			})
+			.await;
+		if let Err(error) = result {
+			tracing::warn!(%error, "could not renew dependency retry lease");
+		}
+	}
+
+	/// Open or join the shared Outage for a refusal raised before a probe.
+	pub(super) async fn refused(&self, reason: &str) -> Result<DependencyWait> {
+		self.change(|state| {
+			let now = Utc::now();
+			if state.open.is_none() {
+				let members = state
+					.release
+					.take()
+					.map(|release| release.members)
+					.unwrap_or_default();
+				state.generation += 1;
+				state.open = Some(Open {
+					started: now,
+					reason: reason.to_owned(),
+					attempt: 1,
+					due: now + Duration::seconds(30),
+					representative: self.run,
+					lease: None,
+					members,
+					joined: BTreeMap::new(),
+					asked: None,
+				});
+			}
+			let open = state.open.as_mut().expect("outage opened");
+			open.members.insert(self.run);
+			let since = *open.joined.entry(self.run).or_insert(now);
+			self.wait(&open.reason, since, open.due, open.asked.as_deref())
+		})
+		.await
 	}
 }
 
@@ -701,6 +839,7 @@ pub(crate) async fn list(
 				tenant,
 				kind,
 				reason: open.reason,
+				asked: open.asked,
 				since: open.started,
 				next_try: open.lease.map_or(open.due, |(_, expiry)| expiry),
 				representative: open.representative,
@@ -795,7 +934,7 @@ pub(super) async fn detach(
 			}
 		}
 		if let Some(release) = &mut state.release {
-			release.remove(run);
+			release.remove(run, Utc::now());
 			if release.members.is_empty() {
 				state.release = None;
 			}
