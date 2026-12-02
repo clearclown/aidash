@@ -654,11 +654,14 @@ async fn a_draft_handoff_reserves_the_policy_and_waits_for_its_approval(
 		team["threads"] = json!([{"id":"review","participants":["worker","reviewer"],"writers":["worker","reviewer"],"ask":[],"pass":[["worker","reviewer"]],"why":"Pass the checked totals."}]);
 		team["exit_points"] = json!(["reviewer"]);
 	}
+	let mut outside = team.clone();
+	outside["participants"][0]["model"] = json!("unlisted@1.0.0");
 	let scenario = Scenario::open(
 		&fixture,
 		false,
 		vec![
 			call("goal_propose", json!({"goal":"Verify the report."})),
+			call("topology_check", json!({"document":outside.to_string()})),
 			call("topology_apply", json!({"document":team.to_string()})),
 			call("work_handoff", json!({"instruction":"Check the totals."})),
 		],
@@ -686,6 +689,11 @@ async fn a_draft_handoff_reserves_the_policy_and_waits_for_its_approval(
 			}
 		})
 		.await;
+	assert!(scenario.requests.lock().unwrap().iter().any(|r| {
+		r["messages"]
+			.to_string()
+			.contains("draft_model_unavailable")
+	}));
 	let (status, jobs) = common::get(
 		&scenario.app,
 		&scenario.token,
@@ -856,6 +864,18 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 			.await;
 		assert_eq!(status, 200, "{body}");
 	}
+	let mut legacy = inspect.clone();
+	legacy["tool_request"] = json!(["subnode_*"]);
+	let (status, denied) = common::peer_request(
+		&ba,
+		(&a, "acme"),
+		&bn,
+		"alice",
+		"/federation/v0.1/scoped/execution/inspect",
+		legacy,
+	)
+	.await;
+	assert_eq!(status, 403, "{denied}");
 	let (status, accepted) = common::peer_request(
 		&ba,
 		(&a, "acme"),
