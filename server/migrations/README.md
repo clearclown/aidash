@@ -1268,3 +1268,5 @@ Issue #1181 adds `registry/0095_browser_tools`, which admits the Agent Browser's
 
 `execution/0187_plugin_data_file_count` (after
 `execution/0186_handover_previews_state`) removes the file count ceiling on saved plugin
+
+Issue #1239 adds `execution/0225_task_execution_pods` and `0226_task_execution_pod_state` for Task placements, generation leases, immutable Space Base versions, and Stint checkpoints. The PostgreSQL row-level policies and the trigger that records a checkpoint when a Stint ends require raw DDL. The migration declares the tables, indexes and foreign keys through Reinhardt.

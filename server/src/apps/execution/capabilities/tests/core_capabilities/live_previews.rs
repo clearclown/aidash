@@ -348,43 +348,54 @@ async fn live_preview_start_requires_termination_proof_after_cancel_or_failure(
 		let (released, dispatched, cancels) =
 			(released.clone(), dispatched.clone(), cancels.clone());
 		reinhardt::test::stub::StubRouter::new()
-			.post("/v2/pods/ensure", |_request| async {
-				Ok(reinhardt::Response::ok()
-					.with_json(&json!({"protocol":"aidash-runner/2","pod":"pod","claim":"claim"}))
-					.unwrap())
-			})
-			.post("/v2/previews/start", move |_request| {
-				let (released, dispatched) = (released.clone(), dispatched.clone());
-				async move {
-					dispatched.fetch_add(1, Ordering::SeqCst);
-					// The Runner answers once the port accepts connections.
-					while !released.load(Ordering::SeqCst) {
-						tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-					}
-					if failed_start {
-						return Ok(reinhardt::Response::new(
-							http::StatusCode::INTERNAL_SERVER_ERROR,
-						));
-					}
+			.post(
+				&format!("/v3/tasks/{}/pods/ensure", run.task_id),
+				|_request| async {
 					Ok(reinhardt::Response::ok()
-						.with_json(&json!({"operation_id":"preview","address":"10.0.0.9:3000"}))
+						.with_json(
+							&json!({"protocol":"aidash-runner/3","pod":"pod","claim":"claim"}),
+						)
 						.unwrap())
-				}
-			})
-			.post("/v2/previews/stop", move |_request| {
-				let cancels = cancels.clone();
-				async move {
-					cancels.fetch_add(1, Ordering::SeqCst);
-					if fail_cancel {
-						return Ok(reinhardt::Response::new(
-							http::StatusCode::INTERNAL_SERVER_ERROR,
-						));
+				},
+			)
+			.post(
+				&format!("/v3/tasks/{}/previews/start", run.task_id),
+				move |_request| {
+					let (released, dispatched) = (released.clone(), dispatched.clone());
+					async move {
+						dispatched.fetch_add(1, Ordering::SeqCst);
+						// The Runner answers once the port accepts connections.
+						while !released.load(Ordering::SeqCst) {
+							tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+						}
+						if failed_start {
+							return Ok(reinhardt::Response::new(
+								http::StatusCode::INTERNAL_SERVER_ERROR,
+							));
+						}
+						Ok(reinhardt::Response::ok()
+							.with_json(&json!({"operation_id":"preview","address":"10.0.0.9:3000"}))
+							.unwrap())
 					}
-					Ok(reinhardt::Response::ok()
-						.with_json(&json!({"operation_id":"preview","status":"stopped"}))
-						.unwrap())
-				}
-			})
+				},
+			)
+			.post(
+				&format!("/v3/tasks/{}/previews/stop", run.task_id),
+				move |_request| {
+					let cancels = cancels.clone();
+					async move {
+						cancels.fetch_add(1, Ordering::SeqCst);
+						if fail_cancel {
+							return Ok(reinhardt::Response::new(
+								http::StatusCode::INTERNAL_SERVER_ERROR,
+							));
+						}
+						Ok(reinhardt::Response::ok()
+							.with_json(&json!({"operation_id":"preview","status":"stopped"}))
+							.unwrap())
+					}
+				},
+			)
 			.into_server_router()
 	};
 	let runner = reinhardt::test::fixtures::server::test_server_guard(router).await;

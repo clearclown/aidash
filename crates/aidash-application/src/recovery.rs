@@ -89,6 +89,7 @@ pub enum ExecutionFailure {
 		message: String,
 	},
 	QueueLimit,
+	TaskPodCapacityPending,
 	Deferred,
 	/// The database could not serve the step. The Run waits and resumes for as
 	/// long as that lasts, spending none of its attempts (#728).
@@ -133,6 +134,7 @@ impl ExecutionFailure {
 			| Self::Inference { message, .. }
 			| Self::Other(message) => message.clone(),
 			Self::ProjectionRetired(reason) => format!("PROJECTION_RETIRED: {reason}"),
+			Self::TaskPodCapacityPending => "Waiting for Task Pod capacity".into(),
 			Self::QueueLimit => aidash_domain::capabilities::sessions::QUEUE_LIMIT.into(),
 			Self::Deferred => "execution state is temporarily unavailable".into(),
 			Self::DatabaseUnavailable => "the database is temporarily unavailable".into(),

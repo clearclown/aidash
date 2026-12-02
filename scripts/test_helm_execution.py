@@ -678,11 +678,27 @@ class ChartsTest(unittest.TestCase):
         profile = select(objects, 'ConfigMap', '-profile')
         settings = json.loads(profile['data']['execution-pods.json'])
         self.assertEqual(settings['storage_class'], 'bounded')
+        self.assertEqual((settings['image_source'], settings['storage_profile'], settings['warm_pool_size']),
+                         ('auto', 'auto', 2))
+        guard = select(objects, 'DaemonSet', '-guard')['spec']['template']['spec']
+        env = {item['name']: item['value'] for item in guard['containers'][0]['env']}
+        self.assertEqual(int(env['AIDASH_NODE_CACHE_BYTES']), 200 << 30)
+        cache = next(v['hostPath']['path'] for v in guard['volumes'] if v['name'] == 'node-cache')
+        self.assertEqual(cache, settings['node_cache'])
+        self.assertEqual(cache, env['AIDASH_NODE_CACHE'])
+        for source in ('imageVolume', 'nodeCache'):
+            pods = dict(execution['pods'], imageSource=source, warmPoolSize=0)
+            rendered = render(self.aidash, dict(self.base, execution=dict(execution, pods=pods)))
+            config = json.loads(select(rendered, 'ConfigMap', '-profile')['data']['execution-pods.json'])
+            self.assertEqual((config['image_source'], config['warm_pool_size']), (source, 0))
+        for invalid in ({'imageSource': 'guess'}, {'warmPoolSize': 17}):
+            with self.subTest(invalid=invalid), self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.base, execution=dict(execution, pods=dict(execution['pods'], **invalid))))
         self.assertEqual(settings['proxy_selector'], {'app': 'proxy'})
         self.assertTrue(settings['allow_docker'])
         rules = select(objects, 'Role', '-sandbox')['rules']
         self.assertTrue(any('persistentvolumeclaims' in rule.get('resources', []) and
-                            {'get', 'create', 'delete'} <= set(rule['verbs']) for rule in rules))
+                            {'get', 'create', 'delete', 'patch'} <= set(rule['verbs']) for rule in rules))
         runtime_rules = select(objects, 'ClusterRole', '-runtime')['rules']
         self.assertIn({'apiGroups': [''], 'resources': ['nodes'], 'verbs': ['get']}, runtime_rules)
 

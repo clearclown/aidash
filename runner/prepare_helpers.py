@@ -62,7 +62,7 @@ def main():
     version = f'python{sys.version_info.major}.{sys.version_info.minor}'
     shutil.copytree(source_lib / version, destination / 'python/lib' / version,
                     symlinks=True, dirs_exist_ok=True)
-    for name in ('pod_base.py', 'helper_launcher.py'):
+    for name in ('pod_base.py', 'task_layer.py', 'layer_checkpoint.py', 'helper_launcher.py'):
         shutil.copy2(Path('/opt/aidash') / name, destination / name)
     Path('/scratch-system/scratch').mkdir(parents=True, exist_ok=True)
     prepare_space_reserve('/scratch-system/.space-reserve')

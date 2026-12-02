@@ -678,6 +678,69 @@ impl RuntimeTasks {
 				},
 			)),
 		);
+		if recovery_runtime.store.capabilities.0.runner.is_some() {
+			let store = recovery_runtime.store.clone();
+			tasks.spawn_service(
+				"Task Pod leases",
+				runtime_task(watched_loop::run(
+					"task-pod-leases",
+					Duration::from_secs(5),
+					move |_| {
+						let store = store.clone();
+						async move {
+							if let Err(error) =
+								crate::apps::execution::repositories::task_pods::maintain(&store)
+									.await
+							{
+								tracing::warn!(%error,"Task Pod lease reconciliation failed");
+							}
+						}
+					},
+				)),
+			);
+			let store = recovery_runtime.store.clone();
+			tasks.spawn_service(
+				"Task Pod warm pool",
+				runtime_task(watched_loop::run(
+					"task-pod-pool",
+					Duration::from_secs(2),
+					move |_| {
+						let store = store.clone();
+						async move {
+							if let Err(error) =
+								crate::apps::execution::repositories::task_pods::pool::reconcile(
+									&store,
+								)
+								.await
+							{
+								tracing::warn!(%error,"Task Pod warm pool reconciliation failed");
+							}
+						}
+					},
+				)),
+			);
+			let store = recovery_runtime.store.clone();
+			tasks.spawn_service(
+				"Task Layer checkpoints",
+				runtime_task(watched_loop::run(
+					"task-layer-checkpoints",
+					Duration::from_secs(2),
+					move |_| {
+						let store = store.clone();
+						async move {
+							if let Err(error) =
+								crate::apps::execution::repositories::task_pods::checkpoints::deliver(
+									&store,
+								)
+								.await
+							{
+								tracing::warn!(%error,"Task Layer checkpoints reconciliation failed");
+							}
+						}
+					},
+				)),
+			);
+		}
 		let retention = recovery_runtime.store.clone();
 		let audit_retention_days = federation.config.tenancy.audit_retention_days;
 		let serving = event_streams.is_some();
@@ -2117,6 +2180,8 @@ pub(crate) fn operation_runner(store: &Store) -> Result<aidash_integrations::run
 		crate::Error::Conflict("RUNTIME_UNAVAILABLE: no isolated runner configured".into())
 	})?;
 	Ok(aidash_integrations::runner::RunnerHttp {
+		directory: Some(Arc::new(store.clone())),
+		placement: None,
 		endpoint: runner.endpoint.clone(),
 		credential_env: runner.token_env.clone(),
 		credentials: Arc::new(RunnerCredentials),

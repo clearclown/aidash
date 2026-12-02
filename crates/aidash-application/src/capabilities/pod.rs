@@ -399,6 +399,21 @@ pub async fn ensure(context: &PodContext) -> std::result::Result<(), ExecutionPo
 	context.runtime.ensure(&context.settings).await.map(|_| ())
 }
 
+async fn waiting_for_capacity(
+	repository: &dyn PodOperationRepository,
+	operation: &PodOperation,
+	reason: &str,
+) -> Result<()> {
+	let mut result = operation.result.as_object().cloned().unwrap_or_default();
+	if result.get("waiting_reason").and_then(Value::as_str) != Some(reason) {
+		result.insert("waiting_reason".into(), json!(reason));
+		repository
+			.save(operation.id, "prepared", "prepared", &Value::Object(result))
+			.await?;
+	}
+	Ok(())
+}
+
 async fn submit(
 	repository: &dyn PodOperationRepository,
 	operation: &PodOperation,
@@ -503,6 +518,9 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 	}
 	let context = match repository.context(&operation).await {
 		Ok(context) => context,
+		Err(Error::TaskPodCapacityPending) if operation.state == "prepared" => {
+			return waiting_for_capacity(repository, &operation, "Task Pod capacity").await;
+		}
 		Err(Error::Forbidden | Error::NotFound(_) | Error::Unauthorized)
 			if operation.state == "prepared" =>
 		{
@@ -552,11 +570,37 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 		}
 		Err(error) => return Err(error),
 	};
+	if operation.state != "prepared"
+		&& let Some(fence) = context.runtime.execution_fence()
+		&& operation.result.get("execution_fence") != Some(&json!(fence))
+	{
+		let mut result = operation.result.clone();
+		if !result.is_object() {
+			result = json!({});
+		}
+		result["outcome"] = json!("unknown");
+		result["error"] = error_value(
+			"POD_INTERRUPTED",
+			"The Task Pod generation changed while the command was in flight. Its effects are unknown.",
+		);
+		repository
+			.save(operation.id, &operation.state, "uncertain", &result)
+			.await?;
+		return Ok(());
+	}
 	let dispatch_pending = operation.result["dispatch_pending"] == true;
 	match operation.state.as_str() {
 		"prepared" => {
-			if let Err(error) = ensure(&context).await {
+			if let Err(error) = context.runtime.try_ensure(&context.settings).await {
 				return match error {
+					ExecutionPodError::Remote {
+						code: ExecutionPodErrorCode::StaleGeneration,
+						..
+					} => Ok(()),
+					ExecutionPodError::Remote {
+						code: ExecutionPodErrorCode::NodeCacheFull,
+						..
+					} => waiting_for_capacity(repository, &operation, "node cache full").await,
 					ExecutionPodError::Remote { code, message } => repository
 						.save(
 							operation.id,
@@ -575,6 +619,13 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 			if !pending.is_object() {
 				pending = json!({});
 			}
+			if let Some(fence) = context.runtime.execution_fence() {
+				pending["execution_fence"] = json!(fence);
+			}
+			pending
+				.as_object_mut()
+				.expect("object")
+				.remove("waiting_reason");
 			pending["dispatch_pending"] = json!(true);
 			pending["runner_acknowledged"] = json!(true);
 			if !repository

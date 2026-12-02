@@ -1239,13 +1239,54 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 	};
 	use wiremock::{
 		Mock, MockServer, ResponseTemplate,
-		matchers::{body_json, method, path},
+		matchers::{body_partial_json, method, path},
 	};
 
 	let mut fixture = fixture(database.await, 1).await;
 	let runner = MockServer::start().await;
 	fixture.use_runner(&runner.uri());
-	let space = Uuid::new_v4().to_string();
+	let mut tx = fixture
+		.store
+		.control_pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	use reinhardt::query::{
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let space_id = crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("scratch_space_id")
+			.from("threads")
+			.and_where(Expr::col("id").eq(Expr::value(fixture.thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	let space = space_id.to_string();
+	let settings = aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings {
+		scratch_space_id: space.clone(),
+		image: format!("sandbox@sha256:{}", "a".repeat(64)),
+		cpu: 1,
+		memory_bytes: 2 << 30,
+		capacity_bytes: 20 << 30,
+		command_slots: 8,
+		docker_enabled: false,
+		tenant_id: Some("acme".to_string()),
+	};
+	let binding = crate::apps::execution::repositories::task_pods::place(
+		&fixture.store,
+		&mut tx,
+		"acme",
+		space_id,
+		fixture.task,
+		&settings,
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	tx.commit().await.unwrap();
 	let phase = |phase: &'static str| {
 		sqlx::query("UPDATE task_executions SET phase=$1 WHERE id=$2")
 			.bind(phase)
@@ -1274,9 +1315,12 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 	phase("COMPLETED").await.unwrap();
 	let stop = || {
 		Mock::given(method("POST"))
-			.and(path("/v2/runs/stop_sessions"))
-			.and(body_json(
-				json!({"scratch_space_id": &space, "run_id": fixture.run}),
+			.and(path(format!(
+				"/v3/tasks/{}/runs/stop_sessions",
+				fixture.task
+			)))
+			.and(body_partial_json(
+				json!({"scratch_space_id": &space, "run_id": fixture.run, "placement":binding}),
 			))
 	};
 	{
@@ -2425,6 +2469,8 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 		.mount(&server)
 		.await;
 	let runner = RunnerHttp {
+		directory: None,
+		placement: None,
 		endpoint: server.uri(),
 		credential_env: "test".into(),
 		credentials: Arc::new(Keys),

@@ -77,6 +77,8 @@ def enter_user_root(root, cwd, docker_enabled):
     os.chroot(root)
     enter_working_directory('/work', cwd)
     drop_user_capabilities(docker_enabled)
+    if 'AIDASH_POD_PLACEMENT' in os.environ:
+        os.environ.update(package_environment())
 
 
 def enter_working_directory(root, cwd):
@@ -140,6 +142,14 @@ def save_image_environment(store, environ):
         temporary.unlink(missing_ok=True)
 
 
+def package_environment():
+    root = '/var/cache/aidash-packages'
+    return {'PIP_CACHE_DIR': root + '/pip', 'UV_CACHE_DIR': root + '/uv',
+            'npm_config_cache': root + '/npm', 'YARN_CACHE_FOLDER': root + '/yarn',
+            'npm_config_store_dir': root + '/pnpm', 'CARGO_HOME': '/var/lib/aidash-cargo',
+            'GOMODCACHE': root + '/go-mod'}
+
+
 def image_environment(root):
     import json
     fd = os.open(os.path.join(os.path.dirname(root), 'environment.json'), os.O_RDONLY | os.O_NOFOLLOW)
@@ -159,6 +169,8 @@ def image_environment(root):
             environment[key] = os.environ[key]
     if 'HTTPS_PROXY' in os.environ:
         environment['NODE_USE_ENV_PROXY'] = '1'
+    if 'AIDASH_POD_PLACEMENT' in os.environ:
+        environment.update(package_environment())
     return environment
 
 
@@ -254,6 +266,15 @@ def bootstrap():
         output.mkdir(mode=0o700)
     except OSError:
         pass
+    if 'AIDASH_POD_PLACEMENT' in os.environ:
+        import json
+        import runpy
+        import time
+        while not Path(TASK_BINDING).is_file():
+            time.sleep(.1)
+        layer = runpy.run_path('/.aidash-helpers/task_layer.py')
+        layer['mount_task_layer'](Path('/scratch-system'), Path('/space-base'), Path('/task-image'),
+                                  json.loads(Path(TASK_BINDING).read_bytes())['base_manifest'], os.environ['AIDASH_IMAGE_ID'])
     mount_rootfs(os.environ.get('AIDASH_DOCKER_ENABLED') == 'true')
     Path(BOOTSTRAP_TRACKER_PATH).unlink(missing_ok=True)
     fd = os.open(BOOTSTRAP_READY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -266,106 +287,25 @@ def bootstrap():
 
 
 
-def initialize_system_root(image_root, store, *, reset=False, image_identity=None):
-    """Copy image contents once, or replace them after the caller stops the Pod.
+TASK_BINDING = '/scratch-system/operations/.task-placement'
 
-    The caller serializes startup and reset and must stop all user processes
-    before reset. The scratch data directory is never touched.
-    """
-    import os
+
+def claim_task(value):
+    import json
+    import tempfile
     from pathlib import Path
-    import shutil
-    import uuid
-
-    image_root, store = Path(image_root), Path(store)
-    store.mkdir(mode=0o700, parents=True, exist_ok=True)
-    root, backup = store / 'rootfs', store / 'rootfs.previous'
-    for stale in store.glob('rootfs.*.new'):
-        if stale.is_symlink() or not stale.is_dir():
-            stale.unlink()
-        else:
-            shutil.rmtree(stale)
-    if root.is_symlink() or backup.is_symlink():
-        raise ValueError('system root must not be a symlink')
-    if not root.exists() and backup.exists():
-        os.replace(backup, root)
-    if root.exists() and not reset:
-        return False
-    # Never leave an old identity attached to a root that may be replaced.
-    (store / 'image-identity.json').unlink(missing_ok=True)
-    directory = os.open(store, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
-    if reset:
-        if root.exists():
-            shutil.rmtree(root)
-        if backup.exists():
-            shutil.rmtree(backup)
-    staging = store / ('rootfs.' + uuid.uuid4().hex + '.new')
-    excluded = {'scratch', 'work', 'scratch-system', 'scratch-image', 'proc', 'sys', 'dev', 'tmp', '.aidash-helpers'}
-    copied_links = {}
-
-    def copy_image_file(source, target):
-        info = os.stat(source, follow_symlinks=False)
-        identity = (info.st_dev, info.st_ino)
-        if info.st_nlink > 1 and identity in copied_links:
-            os.link(copied_links[identity], target)
-            return target
-        result = shutil.copy2(source, target, follow_symlinks=False)
-        if info.st_nlink > 1:
-            copied_links[identity] = target
-        return result
-
-    try:
-        shutil.copytree(image_root, staging, symlinks=True,
-                        copy_function=copy_image_file,
-                        ignore=lambda directory, names: excluded.intersection(names)
-                        if Path(directory) == image_root else set())
-        # copytree preserves modes and timestamps, but does not preserve owner.
-        # Apply ownership without following image symlinks, then restore mode
-        # bits that chown can clear (notably setuid/setgid).
-        for directory, dirs, files in os.walk(staging, followlinks=False):
-            for target in [Path(directory)] + [Path(directory) / name for name in dirs + files]:
-                source = image_root / target.relative_to(staging)
-                info = source.lstat()
-                os.chown(target, info.st_uid, info.st_gid, follow_symlinks=False)
-                shutil.copystat(source, target, follow_symlinks=False)
-        for name in ('scratch', 'work', 'proc', 'sys', 'dev', 'tmp'):
-            (staging / name).mkdir(exist_ok=True)
-        if backup.exists():
-            shutil.rmtree(backup)
-        if root.exists():
-            os.replace(root, backup)
+    identity = json.loads(os.environ['AIDASH_POD_PLACEMENT'])
+    if any(value.get(k) != v for k, v in identity.items()) or not value.get('task_id') or not value.get('task_generation'):
+        raise ValueError('Task placement does not match the Pod')
+    path = Path(TASK_BINDING)
+    with tempfile.NamedTemporaryFile(dir=path.parent) as tmp:
+        tmp.write(json.dumps(value).encode())
+        tmp.flush()
         try:
-            os.replace(staging, root)
-        except OSError:
-            if backup.exists() and not root.exists():
-                os.replace(backup, root)
-            raise
-        if backup.exists():
-            shutil.rmtree(backup)
-        if image_identity is not None:
-            import json
-            marker_tmp = store / ('image-identity.' + uuid.uuid4().hex + '.new')
-            try:
-                with marker_tmp.open('x', encoding='utf-8') as file:
-                    json.dump({'image': image_identity}, file)
-                    file.flush()
-                    os.fsync(file.fileno())
-                os.replace(marker_tmp, store / 'image-identity.json')
-                directory = os.open(store, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
-            finally:
-                marker_tmp.unlink(missing_ok=True)
-    finally:
-        if staging.exists():
-            shutil.rmtree(staging)
-    return True
+            os.link(tmp.name, path)
+        except FileExistsError:
+            if json.loads(path.read_bytes()) != value:
+                raise ValueError('Task Pod already belongs to a different generation') from None
 
 
 if __name__ == '__main__':
@@ -375,12 +315,20 @@ if __name__ == '__main__':
         bootstrap()
     elif sys.argv[1:] == ['ready']:
         raise SystemExit(0 if bootstrap_ready() else 1)
-    elif sys.argv[1:] == ['init']:
-        copied = initialize_system_root('/', '/scratch-image',
-                                        reset=os.environ.get('AIDASH_RESET_SYSTEM') == 'true',
-                                        image_identity=os.environ['AIDASH_IMAGE_ID'])
-        if copied or not (Path('/scratch-image') / 'environment.json').exists():
-            save_image_environment('/scratch-image', os.environ)
+    elif sys.argv[1:] == ['checkpoint-layer']:
+        import runpy
+        runpy.run_path('/.aidash-helpers/layer_checkpoint.py', run_name='__main__')
+    elif len(sys.argv) == 3 and sys.argv[1] == 'claim-task':
+        import json
+        claim_task(json.loads(sys.argv[2]))
+    elif len(sys.argv) >= 5 and sys.argv[1] == 'fenced-exec':
+        import json
+        import time
+        if time.time() >= int(sys.argv[3]) or json.loads(sys.argv[2]) != json.loads(Path(TASK_BINDING).read_bytes()):
+            raise SystemExit('stale Task Pod generation')
+        os.execvp(sys.argv[4], sys.argv[4:])
+    elif sys.argv[1:] == ['image-environment']:
+        save_image_environment('/run/aidash-image', os.environ)
     elif len(sys.argv) >= 6 and sys.argv[1] == 'chroot' and sys.argv[2] in ('docker', 'normal'):
         chroot_command(sys.argv[3], sys.argv[4], sys.argv[5:], sys.argv[2] == 'docker')
     else:

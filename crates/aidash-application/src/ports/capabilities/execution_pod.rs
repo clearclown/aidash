@@ -1,4 +1,4 @@
-//! Runtime boundary for the long-lived Execution Pod belonging to a Scratch Space.
+//! Runtime boundary for a running Task's fenced Execution Pod.
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -7,6 +7,8 @@ use serde_json::Value;
 pub enum ExecutionPodErrorCode {
 	TerminationUnconfirmed,
 	PodUnavailable,
+	StaleGeneration,
+	NodeCacheFull,
 	CommandConflict,
 	InvalidRequest,
 	Timeout,
@@ -48,6 +50,8 @@ impl From<&str> for ExecutionPodErrorCode {
 		match value {
 			"termination_unconfirmed" => Self::TerminationUnconfirmed,
 			"pod_unavailable" => Self::PodUnavailable,
+			"stale_generation" => Self::StaleGeneration,
+			"node_cache_full" => Self::NodeCacheFull,
 			"command_conflict" => Self::CommandConflict,
 			"invalid_request" => Self::InvalidRequest,
 			"timeout" => Self::Timeout,
@@ -89,6 +93,8 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 		let value = match self {
 			Self::TerminationUnconfirmed => "termination_unconfirmed",
 			Self::PodUnavailable => "pod_unavailable",
+			Self::StaleGeneration => "stale_generation",
+			Self::NodeCacheFull => "node_cache_full",
 			Self::CommandConflict => "command_conflict",
 			Self::InvalidRequest => "invalid_request",
 			Self::Timeout => "timeout",
@@ -520,7 +526,15 @@ pub struct CommandRefusal {
 /// an interrupted operation has an unknown outcome and must never be replayed.
 #[async_trait]
 pub trait ExecutionPodRuntime: Send + Sync {
+	fn execution_fence(&self) -> Option<aidash_domain::scratch::execution_pod::ExecutionFence> {
+		None
+	}
+
 	async fn ensure(&self, settings: &ExecutionPodSettings) -> Result<PodReceipt>;
+	/// One admission attempt for a durable operation that can yield its worker.
+	async fn try_ensure(&self, settings: &ExecutionPodSettings) -> Result<PodReceipt> {
+		self.ensure(settings).await
+	}
 	async fn execute(&self, request: &CommandRequest) -> Result<CommandResult>;
 	async fn result(&self, operation_id: &str) -> Result<CommandResult>;
 	/// Refuse an operation id before the Runner accepts it, so a delayed submit
@@ -620,7 +634,6 @@ pub trait ExecutionPodRuntime: Send + Sync {
 		limit: u32,
 	) -> Result<ChangeLogChunk>;
 	async fn viewer_heartbeat(&self, scratch_space_id: &str, viewer_id: &str) -> Result<()>;
-	async fn reset(&self, settings: &ExecutionPodSettings) -> Result<PodReceipt>;
 	async fn stop(&self, scratch_space_id: &str) -> Result<()>;
 	async fn delete(&self, scratch_space_id: &str) -> Result<()>;
 }

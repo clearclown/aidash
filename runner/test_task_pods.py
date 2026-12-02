@@ -1,0 +1,543 @@
+import base64
+from contextlib import nullcontext
+import hashlib
+import io
+import json
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+from base_transfer import receive
+from node_cache import NodeCache
+from task_pods import TaskPods, allocation_key, placement, select_image_source
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def binding():
+    return dict(
+        pod_id=str(uuid4()),
+        pod_generation=1,
+        task_id=str(uuid4()),
+        task_generation=1,
+        layer_id=str(uuid4()),
+        scratch_space_id=str(uuid4()),
+        base_manifest=sha(b'{}'),
+        manifest_bytes=2,
+    )
+
+
+class TaskPodTests(TestCase):
+    def setUp(self):
+        self.folder = TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.root = Path(self.folder.name)
+
+    def replace(self, target, value):
+        mock = patch(target, value)
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def test_cache_reuses_image_across_spaces_and_evicts_only_after_last_pin(self):
+        root = self.root / 'cache'
+        pods = self.root / 'pods'
+        pods.mkdir()
+        cache = NodeCache(root, 64, pods)
+        calls = []
+
+        def run(argv, **_):
+            if 'cp' in argv:
+                calls.append(argv)
+                (Path(argv[-1]) / 'shell').write_bytes(b'image')
+            return SimpleNamespace(returncode=1 if 'mountpoint' in argv else 0)
+
+        self.replace('node_cache.subprocess.run', run)
+        self.replace('node_cache.allocated_bytes', lambda path, *args: 32)
+        first = cache.image('one.test/image@sha256:' + sha(b'image'), set())
+        again = cache.image('other.test/guest@sha256:' + sha(b'image'), set())
+        assert again.stat().st_ino == first.stat().st_ino
+        assert len(calls) == 1
+        pins = root / 'pins'
+        pins.mkdir()
+        users = [str(uuid4()), str(uuid4())]
+        for uid in users:
+            (pods / uid).mkdir()
+            (pins / (uid + '.json')).write_text(json.dumps([str(first.relative_to(root))]))
+        data = json.dumps({'dir/file': sha(b'content')}).encode()
+
+        def base():
+            return cache.space(
+                str(uuid4()), sha(data), data, lambda _: nullcontext(io.BytesIO(b'content')), set()
+            )
+
+        older = base()
+        (pods / users[0]).rmdir()
+        newer = base()
+        assert first.is_dir() and not older.exists()
+        assert (newer / 'work/dir/file').read_bytes() == b'content'
+        (pods / users[1]).rmdir()
+        base()
+        assert not first.exists()
+
+    def test_sweep_recovers_an_interrupted_publication_and_reserves_physical_space(self):
+        cache = NodeCache(self.root, 1 << 30)
+        relative = 'images/' + sha(b'image') + '/rootfs'
+        entry = cache.install(
+            relative, lambda target: (target / 'content').write_bytes(b'x' * 8192), set()
+        )
+        marker = next((self.root / 'metadata').glob('*.json'))
+        marker.rename(self.root / '.install.json')
+        for abandoned in ('.evicted', '.installing'):
+            (self.root / abandoned).mkdir()
+        with cache.lock():
+            self.assertTrue(marker.is_file())
+            self.assertFalse((self.root / '.evicted').exists())
+            self.assertFalse((self.root / '.installing').exists())
+            with patch(
+                'node_cache.os.statvfs', return_value=SimpleNamespace(f_bavail=0, f_frsize=4096)
+            ):
+                from node_cache import CacheFull
+
+                with self.assertRaises(CacheFull):
+                    cache.reserve(0, {relative}, free_bytes=1)
+                cache.reserve(0, set(), free_bytes=1)
+        self.assertFalse(entry.exists())
+
+    def test_bad_content_never_publishes(self):
+        cache = NodeCache(self.root, 16 << 20)
+        for name in ('ok', '../outside'):
+            data = json.dumps({name: sha(b'expected')}).encode()
+            with self.assertRaises(ValueError):
+                cache.space(
+                    str(uuid4()),
+                    sha(data),
+                    data,
+                    lambda _: nullcontext(io.BytesIO(b'wrong')),
+                    set(),
+                )
+        assert not list((self.root / 'metadata').glob('*.json'))
+
+    def test_staging_retries_and_verifies_before_publication(self):
+        data = b'new file'
+        request = dict(
+            digest=sha(data), offset=0, complete=False, data=base64.b64encode(data).decode()
+        )
+        for _ in range(2):
+            assert receive(self.root, '/v2/base/chunk', request)
+        assert not receive(self.root, '/v2/base/has', request)
+        assert receive(
+            self.root, '/v2/base/chunk', dict(request, offset=len(data), complete=True, data='')
+        )
+        assert receive(self.root, '/v2/base/has', request)
+        assert (self.root / sha(data)).read_bytes() == data
+
+    def test_startup_source_requires_real_mount(self):
+        for setting, phase, expected in (
+            ('auto', 'Succeeded', 'imageVolume'),
+            ('auto', 'Failed', 'nodeCache'),
+            ('imageVolume', 'Succeeded', 'imageVolume'),
+            ('nodeCache', None, 'nodeCache'),
+        ):
+            with self.subTest(setting=setting, phase=phase):
+                self.check_probe(setting, phase, expected)
+
+    def check_probe(self, setting, phase, expected):
+        class Probe:
+            created = False
+            deleted = False
+
+            def kube(self, args, data=None, **_):
+                if args[0] == 'create':
+                    spec = json.loads(data)['spec']
+                    assert spec['containers'][0]['volumeMounts'][0]['readOnly']
+                    assert '/proc/self/mountinfo' in spec['containers'][0]['command'][-1]
+                    self.created = True
+                else:
+                    self.deleted = True
+                return SimpleNamespace(returncode=0)
+
+            def kube_json(self, _):
+                return {'status': {'phase': phase}}
+
+        runner = Probe()
+        config = dict(image_source=setting, helper_image='helper', runtime_class='runsc')
+        assert select_image_source(runner, config) == expected
+        assert runner.created == runner.deleted == bool(phase)
+        if phase == 'Failed':
+            with self.assertRaises(RuntimeError):
+                select_image_source(runner, dict(config, image_source='imageVolume'))
+
+    def test_controller_refuses_stale_task_and_pod_before_dispatch(self):
+        from execution_pod import ExecutionPodError
+
+        task = binding()
+        local_root = self.root / 'controller'
+        local_root.mkdir()
+        controller = SimpleNamespace(
+            backend=SimpleNamespace(root=local_root), stop=lambda *_args, **_: None
+        )
+        runner = SimpleNamespace(root=self.root)
+        manager = TaskPods(runner)
+        manager.controller = lambda _: controller
+
+        def dispatch(_controller, _path, body):
+            assert body['scratch_space_id'] == allocation_key(body['placement'])
+            return {}
+
+        manager.request(
+            task['task_id'],
+            '/v2/pods/ensure',
+            {'placement': task, 'lease_expires_at': int(time.time()) + 30},
+            dispatch,
+        )
+        changed = dict(task, pod_generation=2, task_generation=2)
+        manager.request(
+            task['task_id'],
+            '/v2/pods/ensure',
+            {'placement': changed, 'lease_expires_at': int(time.time()) + 30},
+            dispatch,
+        )
+        for bad in [
+            task,
+            dict(changed, task_generation=1),
+            dict(changed, scratch_space_id=str(uuid4())),
+        ]:
+            with self.assertRaisesRegex(ExecutionPodError, 'placement has changed'):
+                manager.request(
+                    task['task_id'],
+                    '/v2/commands/submit',
+                    {'placement': bad, 'lease_expires_at': int(time.time()) + 30},
+                    dispatch,
+                )
+        for wrong in (
+            dict(changed, pod_generation=3),
+            dict(changed, pod_generation=3, task_generation=3, task_id=str(uuid4())),
+        ):
+            with self.assertRaisesRegex(ExecutionPodError, 'placement has changed'):
+                manager.request(
+                    wrong['task_id'],
+                    '/v2/pods/ensure',
+                    {'placement': wrong, 'lease_expires_at': int(time.time()) + 30},
+                    dispatch,
+                )
+        with self.assertRaises(ValueError):
+            placement(changed, str(uuid4()))
+
+    def test_empty_pool_claim_keeps_pod_and_pvc(self):
+        from runner_journal import save
+        from task_pods import pod_identity
+        from pod_base import claim_task
+
+        task = binding()
+        task['layer_id'] = task['pod_id']
+        empty = dict(task, task_id=None, task_generation=None)
+        runner = SimpleNamespace(root=self.root)
+        manager = TaskPods(runner)
+        folder = manager.root / task['pod_id']
+        folder.mkdir()
+        save(folder / 'placement.json', empty)
+        assert allocation_key(task) == allocation_key(empty)
+        assert pod_identity(task) == pod_identity(empty)
+        controller = SimpleNamespace(backend=SimpleNamespace(root=folder))
+        manager.controller = lambda _: controller
+        manager.request(
+            task['task_id'],
+            '/v2/pods/ensure',
+            {'placement': task, 'lease_expires_at': int(time.time()) + 30},
+            lambda *_: {},
+        )
+        assert json.loads((folder / 'placement.json').read_bytes()) == task
+        self.replace('pod_base.TASK_BINDING', str(self.root / 'kernel-claim'))
+        env = patch.dict('os.environ', AIDASH_POD_PLACEMENT=json.dumps(pod_identity(empty)))
+        env.start()
+        self.addCleanup(env.stop)
+        claim_task(task)
+        claim_task(task)
+        with self.assertRaises(ValueError):
+            claim_task(dict(task, task_id=str(uuid4())))
+        with self.assertRaises(ValueError):
+            claim_task(dict(task, pod_generation=2))
+
+    def test_lease_observation_is_bound_to_actual_pod_and_generation(self):
+        from control import scratch_resource_name
+        from runner_journal import save
+
+        task = binding()
+        stale = dict(task, pod_generation=2)
+
+        def pod(b):
+            return {
+                'metadata': {
+                    'uid': str(uuid4()),
+                    'name': scratch_resource_name(allocation_key(b)),
+                    'annotations': {'aidash.run/task-placement': json.dumps(b)},
+                },
+                'status': {'phase': 'Running', 'conditions': [{'type': 'Ready', 'status': 'True'}]},
+            }
+
+        runner = SimpleNamespace(
+            root=self.root,
+            kube_json=lambda _: {'items': [pod(task), pod(stale)]},
+            execution_pods=SimpleNamespace(config={}),
+        )
+        manager = TaskPods(runner)
+        folder = manager.root / task['pod_id']
+        folder.mkdir()
+        save(folder / 'placement.json', task)
+        assert manager.renewals()['pods'] == [
+            {'pod_id': task['pod_id'], 'generation': 1, 'ready': True}
+        ]
+
+    def test_replaced_uid_cannot_renew_the_same_server_generation(self):
+        from task_pods import observe_uid
+
+        uid = str(uuid4())
+        self.assertTrue(observe_uid(self.root, uid))
+        self.assertFalse(observe_uid(self.root, str(uuid4())))
+        self.assertTrue(observe_uid(self.root, uid))
+
+    def test_pool_retirement_fences_a_delayed_first_warm(self):
+        from execution_pod import ExecutionPodError
+
+        manager = TaskPods(SimpleNamespace(root=self.root))
+        row = dict(pod_id=str(uuid4()), scratch_space_id=str(uuid4()), generation=2)
+        assert manager.pool(dict(row, action='retire')) == {'retired': True}
+        with self.assertRaisesRegex(ExecutionPodError, 'retired'):
+            manager.pool(dict(row, action='warm'))
+
+    def test_lease_confirmation_rejects_expired_and_unbounded_deadlines(self):
+        from execution_pod import ExecutionPodError
+
+        manager = TaskPods(SimpleNamespace(root=self.root))
+        key = (str(uuid4()), 1)
+        with patch('task_pods.time.time', return_value=100):
+            manager.confirm(key, 125)
+            manager.confirm(key, 110)
+            self.assertEqual(manager.deadlines[key], 125)
+            for deadline in (100, 132, None):
+                with self.assertRaises(ExecutionPodError):
+                    manager.confirm(key, deadline)
+
+    def test_storage_profile_follows_the_claim_volume(self):
+        from layer_checkpoint import local_disk
+
+        spec = {'claimRef': {'uid': 'claim'}, 'local': {'path': '/volume'}}
+        controller = SimpleNamespace(config={}, _get=lambda *_: {'spec': spec})
+        claim = {'spec': {'volumeName': 'local-volume'}, 'metadata': {'uid': 'claim'}}
+        self.assertTrue(local_disk(controller, claim))
+        del spec['local']
+        spec['csi'] = {'driver': 'network.csi.test'}
+        self.assertFalse(local_disk(controller, claim))
+        spec['csi']['driver'] = 'topolvm.io'
+        self.assertTrue(local_disk(controller, claim))
+        controller.config['storage_profile'] = 'network'
+        self.assertFalse(local_disk(controller, claim))
+
+    def test_thread_wipe_receipt_survives_idle_generation_and_is_scoped_to_one_request(self):
+        from runner_journal import save
+
+        manager = TaskPods(SimpleNamespace(root=self.root))
+        row = binding()
+        folder = manager.root / row['pod_id']
+        folder.mkdir()
+        save(folder / 'placement.json', row)
+        request = dict(
+            placement=row,
+            thread_id=str(uuid4()),
+            wipe_ticket='123',
+            lease_expires_at=int(time.time()) + 25,
+            settings={'scratch_space_id': row['scratch_space_id']},
+        )
+
+        def send(route, dispatch):
+            return manager.request(row['task_id'], '/v2/files/' + route, request, dispatch)
+
+        self.assertFalse(send('clear-status', None))
+        with patch.object(manager, 'controller', return_value=object()):
+            self.assertEqual(send('clear-thread', lambda *_: {'cleared': True}), {'cleared': True})
+        request['placement'] = dict(row, pod_generation=2, task_generation=2)
+        self.assertTrue(send('clear-status', None))
+        request['wipe_ticket'] = '124'
+        self.assertFalse(send('clear-status', None))
+
+    def test_stopped_layer_checkpoint_uses_a_fenced_read_only_reader(self):
+        from layer_checkpoint import archive_command
+
+        row = binding()
+        calls = []
+        deadline = int(time.time()) + 25
+        backend = SimpleNamespace(
+            binding=row,
+            runner=SimpleNamespace(
+                task_pods=SimpleNamespace(
+                    deadlines={(row['pod_id'], row['pod_generation']): deadline}
+                )
+            ),
+            kube=lambda args, data=None, **_: calls.append((args, data)),
+        )
+        controller = SimpleNamespace(
+            backend=backend,
+            config={
+                'claim_name': 'task-layer-' + row['layer_id'],
+                'helper_image': 'trusted',
+                'runtime_class': 'runsc',
+            },
+            _get=lambda *_: None,
+        )
+        stint = str(uuid4())
+        with archive_command(controller, 'absent', stint) as (command, _):
+            spec = json.loads(calls[0][1])['spec']
+            self.assertTrue(spec['volumes'][0]['persistentVolumeClaim']['readOnly'])
+            self.assertEqual(
+                spec['volumes'][0]['persistentVolumeClaim']['claimName'],
+                controller.config['claim_name'],
+            )
+            reader = spec['containers'][0]
+            self.assertEqual(reader['image'], 'trusted')
+            self.assertTrue(reader['volumeMounts'][0]['readOnly'])
+            self.assertEqual(json.loads(command[-2]), row)
+            self.assertEqual(int(command[-1]), deadline)
+        self.assertEqual(calls[-1][0][:3], ['delete', 'pod', 'layer-read-' + stint])
+
+    def test_delta_preserves_file_modes_links_and_extended_attributes(self):
+        import os
+        import tarfile
+        from layer_checkpoint import archive
+
+        content = self.root / 'file'
+        content.write_bytes(b'delta')
+        content.chmod(0o640)
+        os.link(content, self.root / 'hard-link')
+        (self.root / 'link').symlink_to('file')
+        data = io.BytesIO()
+        with (
+            patch.object(os, 'listxattr', create=True, return_value=['user.demo']),
+            patch.object(os, 'getxattr', create=True, return_value=b'value'),
+        ):
+            archive(self.root, data)
+        data.seek(0)
+        with tarfile.open(fileobj=data) as tar:
+            self.assertEqual(tar.extractfile('./file').read(), b'delta')
+            self.assertEqual(tar.getmember('./file').mode, 0o640)
+            self.assertTrue(tar.getmember('./hard-link').islnk())
+            self.assertEqual(tar.getmember('./link').linkname, 'file')
+            self.assertEqual(
+                tar.getmember('./file').pax_headers['AIDASH.xattr.user.demo'], 'dmFsdWU='
+            )
+
+    def test_checkpoint_serializes_whiteout_device_identity_without_opening_it(self):
+        import os
+        import tarfile
+        from layer_checkpoint import archive
+
+        whiteout = self.root / 'removed'
+        whiteout.touch()
+        getinfo = tarfile.TarFile.gettarinfo
+
+        def info(tar, name, *args, **kwargs):
+            item = getinfo(tar, name, *args, **kwargs)
+            if Path(name) == whiteout:
+                item.type, item.devmajor, item.devminor = tarfile.CHRTYPE, 0, 0
+            return item
+
+        def attrs(name, **_):
+            self.assertNotEqual(Path(name), whiteout)
+            return []
+
+        output = io.BytesIO()
+        with (
+            patch.object(tarfile.TarFile, 'gettarinfo', info),
+            patch.object(os, 'listxattr', create=True, side_effect=attrs),
+        ):
+            archive(self.root, output)
+        output.seek(0)
+        with tarfile.open(fileobj=output) as tar:
+            deletion = tar.getmember('./removed')
+            self.assertTrue(deletion.ischr())
+            self.assertEqual((deletion.devmajor, deletion.devminor), (0, 0))
+
+    def test_only_unpinned_space_packages_are_evicted_before_immutable_lowers(self):
+        from node_cache import CacheFull
+        from task_layer import EMPTY_MANIFEST
+
+        pods = self.root / 'kubelet'
+        pods.mkdir()
+        cache = NodeCache(self.root / 'cache', 100, pods)
+        sizes = {}
+
+        def allocated(path, *_):
+            return sizes.get(str(path), 10)
+
+        self.replace('node_cache.allocated_bytes', allocated)
+        lower = cache.install('images/' + sha(b'image') + '/rootfs', lambda _: None, set())
+
+        def pin():
+            space, uid = str(uuid4()), str(uuid4())
+            (pods / uid).mkdir()
+            cache.pin(dict(uid=uid, space=space, source='imageVolume', version=EMPTY_MANIFEST))
+            return pods / uid, cache.root / 'packages' / space / 'data'
+
+        pod_a, packages_a = pin()
+        pod_b, packages_b = pin()
+        sizes[str(packages_a)] = 40
+        sizes[str(packages_b)] = 60
+        with self.assertRaises(CacheFull):
+            cache.reserve(20, {str(lower.relative_to(cache.root))})
+        self.assertTrue(packages_a.exists() and packages_b.exists())
+        pod_a.rmdir()
+        cache.reserve(20, set())
+        self.assertFalse(packages_a.exists())
+        self.assertTrue(packages_b.is_dir() and lower.is_dir())
+        self.assertTrue(pod_b.is_dir())
+
+    def test_package_mount_is_scoped_to_space_and_both_lowers_are_read_only(self):
+        from task_pods import configure_task_pod
+        from pod_base import image_environment
+
+        for pooled in (False, True):
+            task = binding()
+            if pooled:
+                task.update(task_id=None, task_generation=None)
+            pod = {
+                'metadata': {'labels': {}},
+                'spec': {
+                    'volumes': [{'name': 'scratch', 'persistentVolumeClaim': {}}],
+                    'containers': [{'env': [], 'securityContext': {}, 'volumeMounts': []}],
+                },
+            }
+            configure_task_pod(
+                {'metadata': {}},
+                pod,
+                {'image': 'repo@sha256:' + sha(b'image')},
+                task,
+                {'resolved_image_source': 'nodeCache', 'node_cache': '/cache'},
+            )
+            volumes = {v['name']: v for v in pod['spec']['volumes']}
+            mounts = {m['name']: m for m in pod['spec']['containers'][0]['volumeMounts']}
+            self.assertEqual(
+                volumes['package-cache']['hostPath']['path'],
+                '/cache/packages/' + task['scratch_space_id'],
+            )
+            self.assertFalse(mounts['package-cache'].get('readOnly', False))
+            for lower in ('space-base', 'task-image'):
+                self.assertTrue(mounts[lower]['readOnly'])
+        (self.root / 'environment.json').write_text('{}')
+        with patch.dict('os.environ', AIDASH_POD_PLACEMENT='{}'):
+            actual = image_environment(self.root / 'rootfs')
+        for key in (
+            'PIP_CACHE_DIR',
+            'UV_CACHE_DIR',
+            'npm_config_cache',
+            'YARN_CACHE_FOLDER',
+            'npm_config_store_dir',
+            'GOMODCACHE',
+        ):
+            self.assertTrue(actual[key].startswith('/var/cache/aidash-packages/'))
+        self.assertEqual(actual['CARGO_HOME'], '/var/lib/aidash-cargo')

@@ -74,12 +74,14 @@ async fn run_revoked(
 		.is_some())
 }
 
-fn context(
+async fn context(
 	store: &Store,
 	policy: &ScratchOperatorPolicy,
 	space: &ScratchSpace,
 	tenant: &str,
 	run: Uuid,
+	task: Uuid,
+	allocate: bool,
 ) -> NativeResult<PodContext> {
 	let image = &store
 		.capabilities
@@ -88,7 +90,44 @@ fn context(
 		.as_ref()
 		.ok_or_else(|| NativeError::Conflict("RUNTIME_UNAVAILABLE: no isolated runner".into()))?
 		.image;
-	let settings = pod_settings(space, tenant, policy, image)?;
+	let mut settings = pod_settings(space, tenant, policy, image)?;
+	let mut placement_tx = store
+		.control_pool
+		.begin(&TenancyScope::tenant(tenant)?)
+		.await?;
+	let binding = if allocate {
+		crate::apps::execution::repositories::task_pods::place(
+			store,
+			&mut placement_tx,
+			tenant,
+			space.id,
+			task,
+			&settings,
+		)
+		.await?
+	} else {
+		Some(
+			crate::apps::execution::repositories::task_pods::existing(
+				&mut *placement_tx,
+				space.id,
+				task,
+			)
+			.await?,
+		)
+	};
+	let Some(binding) = binding else {
+		placement_tx.commit().await?;
+		return Err(NativeError::TaskPodCapacityPending);
+	};
+	settings.capacity_bytes = crate::apps::execution::repositories::task_pods::layer_bytes(
+		&mut *placement_tx,
+		binding.layer_id,
+	)
+	.await?;
+	placement_tx.commit().await?;
+	let size = aidash_domain::scratch::execution_pod::PodCapacity::default();
+	settings.cpu = size.cpu_millis / 1000;
+	settings.memory_bytes = size.memory_bytes;
 	let authority = ScratchAuthority::new(store.clone(), policy.clone());
 	let credential = authority.credential(tenant, space.id, run)?;
 	// Only the Agent Browser needs it; without one, browser tools refuse and every other Pod
@@ -96,8 +135,10 @@ fn context(
 	let browser_credential = authority
 		.browser_credential(tenant, space.id, run)
 		.unwrap_or_default();
-	let runtime: Arc<dyn ExecutionPodRuntime> =
-		Arc::new(crate::bootstrap::operation_runner(store)?);
+	let runner =
+		crate::apps::execution::repositories::task_pods::bound_runner(store, tenant, binding)
+			.await?;
+	let runtime: Arc<dyn ExecutionPodRuntime> = Arc::new(runner);
 	Ok(PodContext {
 		runtime,
 		settings,
@@ -113,7 +154,7 @@ pub(crate) async fn tool_context(
 	access: &mut Access,
 	run: &RunMetadata,
 ) -> Result<Option<PodContext>> {
-	context_for_tool(store, access, run, false).await
+	context_for_tool(store, access, run, true).await
 }
 
 /// A detached file call keeps the Scratch Space membership stable through settlement.
@@ -122,14 +163,14 @@ pub(crate) async fn settle_file_context(
 	access: &mut Access,
 	run: &RunMetadata,
 ) -> Result<Option<PodContext>> {
-	context_for_tool(store, access, run, true).await
+	context_for_tool(store, access, run, false).await
 }
 
 async fn context_for_tool(
 	store: &Store,
 	access: &mut Access,
 	run: &RunMetadata,
-	settling_file: bool,
+	allocate: bool,
 ) -> Result<Option<PodContext>> {
 	if store.capabilities.0.runner.is_none() {
 		return Ok(None);
@@ -141,16 +182,24 @@ async fn context_for_tool(
 	if run_revoked(&mut **access.tx, &tenant, run.id).await? {
 		return Err(NativeError::Forbidden.into());
 	}
-	let space = if settling_file {
-		scratch::hold_for_use(&mut **access.tx, &tenant, space_id).await?
-	} else {
-		scratch::read(&mut **access.tx, &tenant, space_id).await?
-	}
-	.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
+	let space = scratch::hold_for_use(&mut **access.tx, &tenant, space_id)
+		.await?
+		.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
 	if !space.may_use(&starter) || space.node != run.node {
 		return Err(NativeError::Forbidden.into());
 	}
-	Ok(Some(context(store, &policy, &space, &tenant, run.id)?))
+	Ok(Some(
+		context(
+			store,
+			&policy,
+			&space,
+			&tenant,
+			run.id,
+			run.task_id,
+			allocate,
+		)
+		.await?,
+	))
 }
 
 /// The Run's Task selects the Duty directory when a Duty started it.
@@ -341,16 +390,32 @@ impl PodOperationRepository for Repository<'_> {
 		if run_revoked(&mut *tx, &operation.tenant, operation.run_id).await? {
 			return Err(NativeError::Forbidden.into());
 		}
-		let space = scratch::read(&mut *tx, &operation.tenant, space_id).await?;
-		tx.commit().await?;
-		let space = space.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
-		Ok(context(
+		let task = crate::database::native::query_scalar::<Uuid>(
+			&Query::select()
+				.column("task_id")
+				.from("task_executions")
+				.and_where(Expr::col("tenant").eq(operation.tenant.clone()))
+				.and_where(Expr::col("id").eq(Expr::value(operation.run_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?
+		.ok_or(NativeError::Forbidden)?;
+		let space = scratch::hold_for_use(&mut *tx, &operation.tenant, space_id)
+			.await?
+			.ok_or_else(|| NativeError::NotFound("Scratch Space".into()))?;
+		let result = context(
 			self.store,
 			&policy,
 			&space,
 			&operation.tenant,
 			operation.run_id,
-		)?)
+			task,
+			operation.state == "prepared",
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(result)
 	}
 
 	async fn background_after_context_lost(

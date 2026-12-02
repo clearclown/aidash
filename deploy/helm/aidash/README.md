@@ -380,6 +380,49 @@ provide a storage class and size for its kept claim. Use a class with reclaim
 `Retain` on GCP. Supply its bearer token using `execution.runner.existingSecret`
 and `execution.runner.tokenKey`; never put it in Helm values.
 
+Task Pods mount the digest-pinned execution image read-only below the Space Base and
+the writable Task Layer on its PVC. The Runner chooses the image source at startup.
+With `execution.pods.imageSource: auto` (the default), it starts a probe on the
+execution RuntimeClass and checks the image mount from inside the container.
+A working Kubernetes ImageVolume mount selects the OCI volume. Otherwise the
+node guard extracts the pulled digest into a node-local cache once and later Pods
+mount that directory read-only. Set `imageVolume` to require the probe to pass,
+or `nodeCache` to select the cache directly.
+
+The cache backend requires containerd, its node-side `ctr` binary, the privileged
+node guard and writable space under `/var/lib/aidash-node-cache` on each execution
+node. Set `execution.paths.ctr` to the absolute path of the node's containerd CLI.
+The guard uses the image kubelet pulled with the Pod's image credentials.
+Images and Space Base versions occupy separate directories under the release's
+cache root. They share `execution.pods.nodeCacheBytes`, which defaults to 200 GiB
+per node. For a hard limit on live writes, provision the release cache root on
+a dedicated filesystem or configure a project quota sized to `nodeCacheBytes`.
+The guard measures writable package trees, reclaims unused Spaces' package
+trees in least-recently-used order, then reclaims unused images and base
+versions. If all remaining entries are pinned and the budget is exhausted,
+new placements wait with the reason `node cache full`. Running Pods retain their mounts.
+To find a waiting placement, run this in the sandbox namespace:
+
+```sh
+kubectl get pods -l aidash.run/task-layer -o 'custom-columns=POD:.metadata.name,WAITING:.metadata.annotations.aidash\.run/waiting-reason'
+```
+
+The Runner clears the annotation after the node has space.
+
+Each Task and warm Pod mounts its Space's writable `packages/<space-id>/data`
+at `/var/cache/aidash-packages` inside the guest. pip, uv, npm, Yarn, pnpm and
+Go modules use subdirectories there. Cargo shares its registry and Git cache.
+Its credentials, configuration and installed executables stay on the Task Layer.
+Package contents stay on the execution node and are excluded from Fold and Stint checkpoints.
+Each Pod also mounts its pinned image and its own Space's Base directory read-only.
+
+**Breaking change.** The Runner accepts Task Pod requests under
+`/v3/tasks/<task-id>/` with both server-issued generations. Replacing a Pod
+requires a new generation. Each Task starts on its own Task Layer PVC.
+The previous per-Space `scratch-*` PVCs stay detached. An explicit Space wipe
+or deletion retires the legacy claim. Existing files on a legacy PVC require an
+operator export if they are needed after the upgrade.
+
 Execution usage is one complete Pod allocation per Kubernetes Pod UID, including
 Python cells that reuse a frozen interpreter. `allocations/<uid>.json` in the
 Runner journal retains its native Tenant context and provider evidence separately
@@ -399,7 +442,25 @@ cleanup requires a settled frozen-session handoff. Operation ACK cannot erase it
 An internal durable terminal harvest stamp replays an interrupted handoff after
 restart, and recovered Python dispatch revokes the old handoff before starting.
 
-For v2 Execution Pods, a Runner restart resumes normal commands and Python
+Task Pods use one 20 GiB RWO claim per Task Layer and request one core and
+2 GiB of memory. Every Task operation carries its Task and Pod generations.
+The Runner observes Pods every 10 seconds. The server advances the generation
+after 30 seconds without a renewal. A Pod idles after five minutes and resumes
+with its existing claim. An active time-limited Background process or Live preview
+keeps it running. The warm pool is scoped to a Space and image for 30 minutes
+after Task activity. Set `execution.pods.warmPoolSize` to 0–16 (default 2).
+
+A Stint ending enqueues a Task Layer checkpoint in the same database transaction.
+With `execution.pods.storageProfile: auto`, local volumes, hostPath volumes and
+the TopoLVM and OpenEBS local CSI drivers use blob checkpoints. Other CSI volumes
+use reattachment. Set the profile to `local` for another node-local driver or
+`network` for a reattachable volume. The checkpoint contains the writable upper
+including file metadata, overlay whiteouts and extended attributes. If a Task has
+already stopped, a short-lived trusted reader mounts its PVC read-only to export
+the upper. If the writer is lost before a local checkpoint can be taken, the
+Stint checkpoint records the loss.
+
+For Task Execution Pods, a Runner restart resumes normal commands and Python
 sessions in the same Pod. Docker-mode commands become interrupted with an
 unknown outcome and remain stoppable. A Runner update waits for foreground
 commands before replacing the Pod; background processes stop during replacement.

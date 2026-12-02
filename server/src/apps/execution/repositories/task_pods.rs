@@ -1,0 +1,807 @@
+//! Server-owned placement and lease renewal.
+use super::super::models::task_pods::{SpaceBaseVersion, TaskLayer, TaskPod};
+use crate::{Error, Result, store::Store};
+use aidash_application::{
+	ports::capabilities::execution_pod::ExecutionPodSettings, scratch::space_base::TaskPlacement,
+};
+use aidash_domain::scratch::{
+	execution_pod::{ExecutionFence, LEASE_DURATION, PodCapacity},
+	space_base::SpaceBaseManifest,
+};
+use chrono::{DateTime, Utc};
+use reinhardt::{
+	core::exception::Error as DbError,
+	db::{backends::TransactionExecutor, orm::Model},
+};
+use std::num::NonZeroU64;
+use uuid::Uuid;
+
+fn generation(n: i64) -> Result<NonZeroU64> {
+	u64::try_from(n)
+		.ok()
+		.and_then(NonZeroU64::new)
+		.ok_or_else(|| Error::Invalid("invalid execution generation".into()))
+}
+
+async fn base(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	space: Uuid,
+) -> Result<SpaceBaseVersion> {
+	if let Some(version) = SpaceBaseVersion::objects()
+		.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
+		.filter(SpaceBaseVersion::field_is_current().eq(true))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+	{
+		return Ok(version);
+	}
+	bases::install(store, tx, tenant, space, &SpaceBaseManifest::default()).await
+}
+
+fn to_binding(
+	pod: &TaskPod,
+	layer: &TaskLayer,
+	version: SpaceBaseVersion,
+) -> Result<TaskPlacement> {
+	Ok(TaskPlacement {
+		fence: ExecutionFence {
+			pod_id: pod.id,
+			pod_generation: generation(pod.generation)?,
+			task_id: layer.task_id,
+			task_generation: generation(layer.task_generation)?,
+		},
+		scratch_space_id: pod.scratch_space_id,
+		layer_id: layer.id,
+		base_manifest: version.digest,
+		manifest_bytes: version.manifest_bytes as u64,
+	})
+}
+
+fn occupied(pods: &[TaskPod]) -> PodCapacity {
+	let mut used = PodCapacity {
+		cpu_millis: 0,
+		memory_bytes: 0,
+		storage_bytes: 0,
+	};
+	for p in pods {
+		used.storage_bytes = used.storage_bytes.saturating_add(p.storage_bytes as u64);
+		if !matches!(p.state.as_str(), "stopped" | "lost") {
+			used.cpu_millis = used.cpu_millis.saturating_add(p.cpu_millis as u32);
+			used.memory_bytes = used.memory_bytes.saturating_add(p.memory_bytes as u64);
+		}
+	}
+	used
+}
+
+async fn lock_space(tx: &mut dyn TransactionExecutor, tenant: &str, space: Uuid) -> Result<()> {
+	use reinhardt::query::{
+		Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
+	};
+	crate::database::native::query(
+		&Query::select()
+			.expr(SimpleExpr::CustomWithExpr(
+				"pg_advisory_xact_lock(hashtextextended(?, 0))".into(),
+				vec![Expr::value(format!("task-pods:{tenant}:{space}")).into()],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await?;
+	Ok(())
+}
+
+/// Returns None when capacity is occupied. A later worker turn can try again.
+pub(crate) async fn place(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	settings: &ExecutionPodSettings,
+) -> Result<Option<TaskPlacement>> {
+	lock_space(&mut **tx, tenant, space).await?;
+	let now = Utc::now();
+	let mut pods = TaskPod::objects()
+		.filter(TaskPod::field_scratch_space_id().eq(space))
+		.select_for_update()
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?;
+	for pod in &mut pods {
+		if pod.lease_expires_at.is_some_and(|deadline| deadline <= now) {
+			end_incarnation(&mut **tx, pod, "lost").await?;
+		}
+	}
+	let existing = pods.iter().find(|p| p.task_id == Some(task));
+	let pooled = pods.iter().find(|p| {
+		p.state == "pooled"
+			&& p.task_id.is_none()
+			&& p.image == settings.image
+			&& p.lease_expires_at.is_some_and(|d| d > now)
+	});
+	let size = PodCapacity::default();
+	let budget = PodCapacity {
+		cpu_millis: settings.cpu.saturating_mul(1000),
+		memory_bytes: settings.memory_bytes,
+		storage_bytes: settings.capacity_bytes,
+	};
+	if let Some(p) = existing {
+		if matches!(p.state.as_str(), "lost" | "stopped") {
+			let mut required = size;
+			required.storage_bytes = 0;
+			if !budget.can_place(occupied(&pods), required) {
+				if let Some(mut spare) = pooled.cloned() {
+					spare.state = "draining".into();
+					spare.lease_expires_at = None;
+					TaskPod::objects()
+						.save_with_executor(&mut **tx, &spare)
+						.await
+						.map_err(DbError::from)?;
+				}
+				return Ok(None);
+			}
+		}
+	} else if pooled.is_none() && !budget.can_place(occupied(&pods), size) {
+		return Ok(None);
+	}
+	if let Some(id) = existing.and_then(|p| p.layer_id) {
+		use crate::apps::execution::models::task_pods::LayerCheckpoint;
+		if !LayerCheckpoint::objects()
+			.filter(LayerCheckpoint::field_layer_id().eq(id))
+			.filter(LayerCheckpoint::field_state().eq("pending".to_string()))
+			.limit(1)
+			.all_with_executor(&mut **tx)
+			.await
+			.map_err(DbError::from)?
+			.is_empty()
+		{
+			return Ok(None);
+		}
+	}
+	let prior = existing.or(pooled);
+	let layer = if let Some(id) = prior.and_then(|p| p.layer_id) {
+		TaskLayer::objects()
+			.filter(TaskLayer::field_id().eq(id))
+			.select_for_update()
+			.all_with_executor(&mut **tx)
+			.await
+			.map_err(DbError::from)?
+			.pop()
+			.ok_or_else(|| Error::Conflict("Task Layer missing".into()))?
+	} else {
+		let version = base(store, tx, tenant, space).await?;
+		let l = TaskLayer::build()
+			.id(pooled.map_or_else(Uuid::new_v4, |p| p.id))
+			.tenant(tenant.to_owned())
+			.scratch_space_id(space)
+			.task_id(task)
+			.task_generation(1)
+			.base_version_id(version.id)
+			.storage_bytes(size.storage_bytes as i64)
+			.last_active_at(now)
+			.stint_delta(None)
+			.finish();
+		TaskLayer::objects()
+			.insert_with_executor(&mut **tx, &l)
+			.await
+			.map_err(DbError::from)?;
+		l
+	};
+	let mut p = prior.cloned().unwrap_or_else(|| {
+		TaskPod::build()
+			.id(layer.id)
+			.tenant(tenant.to_owned())
+			.scratch_space_id(space)
+			.task_id(Some(task))
+			.layer_id(Some(layer.id))
+			.generation(1)
+			.state("provisioning".to_string())
+			.image(settings.image.clone())
+			.cpu_millis(size.cpu_millis as i32)
+			.memory_bytes(size.memory_bytes as i64)
+			.storage_bytes(size.storage_bytes as i64)
+			.lease_expires_at(Some(now + LEASE_DURATION))
+			.last_active_at(now)
+			.finish()
+	});
+	if prior.is_none() {
+		TaskPod::objects()
+			.insert_with_executor(&mut **tx, &p)
+			.await
+			.map_err(DbError::from)?;
+	} else {
+		if matches!(p.state.as_str(), "pooled" | "stopped" | "lost") {
+			p.task_id = Some(task);
+			p.layer_id = Some(layer.id);
+			p.state = "provisioning".to_string();
+			p.lease_expires_at = Some(now + LEASE_DURATION);
+		}
+		p.last_active_at = now;
+		TaskPod::objects()
+			.save_with_executor(&mut **tx, &p)
+			.await
+			.map_err(DbError::from)?;
+	}
+	let version = SpaceBaseVersion::objects()
+		.filter(SpaceBaseVersion::field_id().eq(layer.base_version_id))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.ok_or_else(|| Error::Conflict("pinned Space Base missing".into()))?;
+	Ok(Some(to_binding(&p, &layer, version)?))
+}
+
+async fn end_incarnation(
+	tx: &mut dyn TransactionExecutor,
+	pod: &mut TaskPod,
+	state: &str,
+) -> Result<()> {
+	pod.state = state.to_owned();
+	pod.generation = pod
+		.generation
+		.checked_add(1)
+		.ok_or_else(|| Error::Conflict("Pod generation exhausted".into()))?;
+	pod.lease_expires_at = None;
+	TaskPod::objects()
+		.save_with_executor(tx, pod)
+		.await
+		.map_err(DbError::from)?;
+	if let Some(id) = pod.layer_id {
+		let mut layer = TaskLayer::objects()
+			.filter(TaskLayer::field_id().eq(id))
+			.select_for_update()
+			.all_with_executor(tx)
+			.await
+			.map_err(DbError::from)?
+			.pop()
+			.ok_or_else(|| Error::Conflict("Task Layer missing".into()))?;
+		layer.task_generation = layer
+			.task_generation
+			.checked_add(1)
+			.ok_or_else(|| Error::Conflict("Task generation exhausted".into()))?;
+		TaskLayer::objects()
+			.save_with_executor(tx, &layer)
+			.await
+			.map_err(DbError::from)?;
+	}
+	Ok(())
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum PodEnd {
+	Lost,
+	Stopped,
+}
+
+pub(crate) async fn renew(
+	tx: &mut dyn TransactionExecutor,
+	pod: Uuid,
+	generation: i64,
+	now: DateTime<Utc>,
+	ready: bool,
+	ended: Option<PodEnd>,
+) -> Result<bool> {
+	let Some(mut p) = TaskPod::objects()
+		.filter(TaskPod::field_id().eq(pod))
+		.select_for_update()
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+	else {
+		return Ok(false);
+	};
+	if p.generation != generation || p.lease_expires_at.is_none() {
+		return Ok(false);
+	}
+	let live = p.lease_expires_at.is_some_and(|d| d > Utc::now());
+	if !live || ended.is_some() {
+		let state = if live && matches!(ended, Some(PodEnd::Stopped)) {
+			"stopped"
+		} else {
+			"lost"
+		};
+		end_incarnation(tx, &mut p, state).await?;
+		return Ok(false);
+	}
+	p.lease_expires_at = p.lease_expires_at.max(Some(now + LEASE_DURATION));
+	p.state = if !ready {
+		"provisioning"
+	} else if p.task_id.is_some() {
+		"running"
+	} else {
+		"pooled"
+	}
+	.into();
+	TaskPod::objects()
+		.save_with_executor(tx, &p)
+		.await
+		.map_err(DbError::from)?;
+	Ok(live)
+}
+
+#[derive(serde::Deserialize)]
+struct RenewalBatch {
+	#[serde(default)]
+	warm_pool_size: u8,
+	observed_at: i64,
+	pods: Vec<Renewal>,
+}
+#[derive(serde::Deserialize)]
+struct Renewal {
+	pod_id: Uuid,
+	generation: i64,
+	ready: bool,
+	#[serde(default)]
+	ended: Option<PodEnd>,
+}
+
+pub(crate) async fn maintain(store: &Store) -> Result<()> {
+	use aidash_application::{
+		ports::capabilities::runner::RunnerTransport,
+		tenancy::{DeploymentScopeReason, TenancyScope},
+	};
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	let now = Utc::now();
+	let mut tx = store.pool.begin(&scope).await?;
+	let expired = TaskPod::objects()
+		.filter(TaskPod::field_lease_expires_at().lte(Some(now)))
+		.select_for_update()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?;
+	for mut pod in expired {
+		end_incarnation(&mut *tx, &mut pod, "lost").await?;
+	}
+	tx.commit().await?;
+	let reply = crate::bootstrap::operation_runner(store)?
+		.request("GET", "/v3/task-pods/leases", None)
+		.await?;
+	let batch: RenewalBatch = serde_json::from_value(reply)?;
+	let Some(at) = DateTime::<Utc>::from_timestamp(batch.observed_at, 0) else {
+		return Ok(());
+	};
+	if at > Utc::now() + chrono::Duration::seconds(1) || at + LEASE_DURATION <= Utc::now() {
+		return Ok(());
+	}
+	let mut tx = store.pool.begin(&scope).await?;
+	let mut confirmed = Vec::new();
+	for row in batch.pods {
+		if renew(
+			&mut *tx,
+			row.pod_id,
+			row.generation,
+			at,
+			row.ready,
+			row.ended,
+		)
+		.await?
+		{
+			confirmed.push(serde_json::json!({"pod_id":row.pod_id,"generation":row.generation}));
+		}
+	}
+	tx.commit().await?;
+	if !confirmed.is_empty() {
+		crate::bootstrap::operation_runner(store)?
+			.request(
+				"POST",
+				"/v3/task-pods/leases/confirm",
+				Some(
+					&serde_json::json!({"expires_at":(at+LEASE_DURATION).timestamp(),"pods":confirmed}),
+				),
+			)
+			.await?;
+	}
+	Ok(())
+}
+
+pub(crate) mod pool;
+
+#[async_trait::async_trait]
+impl aidash_application::scratch::space_base::TaskPodDirectory for Store {
+	async fn expires_at(
+		&self,
+		fence: ExecutionFence,
+		cleanup: bool,
+	) -> aidash_application::Result<i64> {
+		current_deadline(self, fence, cleanup)
+			.await
+			.map_err(Into::into)
+	}
+
+	async fn placements(
+		&self,
+		space: Option<Uuid>,
+		run: Option<Uuid>,
+		operation: Option<Uuid>,
+	) -> aidash_application::Result<Vec<TaskPlacement>> {
+		lookup(self, space, run, operation)
+			.await
+			.map_err(Into::into)
+	}
+}
+
+async fn lookup(
+	store: &Store,
+	space: Option<Uuid>,
+	run: Option<Uuid>,
+	operation: Option<Uuid>,
+) -> Result<Vec<TaskPlacement>> {
+	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+	use reinhardt::query::{
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let mut tx = store
+		.control_pool
+		.begin(&TenancyScope::Deployment(
+			DeploymentScopeReason::CapabilityMaintenance,
+		))
+		.await?;
+	let run = if let Some(id) = run {
+		Some(id)
+	} else if let Some(id) = operation {
+		let mut owner = None;
+		for table in ["core_operations", "core_live_previews"] {
+			owner = crate::database::native::query_scalar::<Uuid>(
+				&Query::select()
+					.column("run_id")
+					.from(table)
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?;
+			if owner.is_some() {
+				break;
+			}
+		}
+		Some(owner.ok_or_else(|| Error::NotFound("Task Pod operation".into()))?)
+	} else {
+		None
+	};
+	let mut query = TaskPod::objects().filter(TaskPod::field_task_id().is_not_null());
+	if let Some(space) = space {
+		query = query.filter(TaskPod::field_scratch_space_id().eq(space));
+	}
+	if let Some(run) = run {
+		let task = crate::database::native::query_scalar::<Uuid>(
+			&Query::select()
+				.column("task_id")
+				.from("task_executions")
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?
+		.ok_or_else(|| Error::NotFound("Task execution".into()))?;
+		query = query.filter(TaskPod::field_task_id().eq(Some(task)));
+	} else if space.is_none() {
+		return Err(Error::Forbidden);
+	}
+	let mut placements = Vec::new();
+	for pod in query
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+	{
+		placements.push(pinned_placement(&mut *tx, &pod).await?);
+	}
+	tx.commit().await?;
+	Ok(placements)
+}
+
+async fn pinned_placement(
+	tx: &mut dyn TransactionExecutor,
+	pod: &TaskPod,
+) -> Result<TaskPlacement> {
+	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.ok_or(Error::Forbidden)?;
+	let version = SpaceBaseVersion::objects()
+		.filter(SpaceBaseVersion::field_id().eq(layer.base_version_id))
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.ok_or(Error::Forbidden)?;
+	to_binding(pod, &layer, version)
+}
+
+pub(crate) async fn existing(
+	tx: &mut dyn TransactionExecutor,
+	space: Uuid,
+	task: Uuid,
+) -> Result<TaskPlacement> {
+	let pod = TaskPod::objects()
+		.filter(TaskPod::field_scratch_space_id().eq(space))
+		.filter(TaskPod::field_task_id().eq(Some(task)))
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.ok_or_else(|| Error::NotFound("Task Pod".into()))?;
+	pinned_placement(tx, &pod).await
+}
+
+mod bases;
+
+pub(crate) mod checkpoints;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) async fn layer_bytes(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<u64> {
+	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(id))
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.ok_or(Error::Forbidden)?;
+	u64::try_from(layer.storage_bytes)
+		.map_err(|_| Error::Conflict("invalid Task Layer capacity".into()))
+}
+
+/// Reserve expansion under the same Space lock as new claims; the kubelet patch is idempotent.
+pub(crate) async fn expand(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	bytes: u64,
+	limit: u64,
+) -> Result<()> {
+	lock_space(tx, tenant, space).await?;
+	let pods = TaskPod::objects()
+		.filter(TaskPod::field_scratch_space_id().eq(space))
+		.select_for_update()
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?;
+	let mut pod = pods
+		.iter()
+		.find(|p| p.task_id == Some(task))
+		.cloned()
+		.ok_or_else(|| Error::NotFound("Task Pod".into()))?;
+	let current = pod.storage_bytes as u64;
+	if bytes < current {
+		return Err(Error::Invalid(
+			"Task Layer expansion cannot shrink a PVC".into(),
+		));
+	}
+	let total = occupied(&pods).storage_bytes.checked_add(bytes - current);
+	if total.is_none_or(|n| n > limit) {
+		return Err(Error::QueueLimit);
+	}
+	let id = pod.layer_id.ok_or(Error::Forbidden)?;
+	let mut layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(id))
+		.select_for_update()
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.ok_or(Error::Forbidden)?;
+	pod.storage_bytes =
+		i64::try_from(bytes).map_err(|_| Error::Invalid("Task Layer size overflow".into()))?;
+	layer.storage_bytes = pod.storage_bytes;
+	TaskLayer::objects()
+		.save_with_executor(tx, &layer)
+		.await
+		.map_err(DbError::from)?;
+	TaskPod::objects()
+		.save_with_executor(tx, &pod)
+		.await
+		.map_err(DbError::from)?;
+	Ok(())
+}
+
+pub(crate) async fn bound_runner(
+	store: &Store,
+	tenant: &str,
+	binding: TaskPlacement,
+) -> Result<aidash_integrations::runner::RunnerHttp> {
+	let mut runner = crate::bootstrap::operation_runner(store)?;
+	runner.placement = Some(aidash_integrations::runner::BoundTaskPod {
+		placement: binding,
+		tenant: tenant.to_owned(),
+		blobs: store.capabilities.blob_store().await?,
+	});
+	Ok(runner)
+}
+
+/// Resume each retained layer through ordinary placement. Receipts let a wipe
+/// progress across more stopped layers than the Space can run at once.
+pub(crate) async fn wipe_thread(
+	store: &Store,
+	tenant: &str,
+	space: Uuid,
+	thread: Uuid,
+	ticket: &str,
+	budget: &ExecutionPodSettings,
+) -> Result<()> {
+	use aidash_application::{
+		ports::capabilities::execution_pod::ExecutionPodRuntime, tenancy::TenancyScope,
+	};
+	bases::remove_thread(store, tenant, space, thread).await?;
+	let reader = crate::bootstrap::operation_runner(store)?;
+	let external =
+		|error: aidash_application::ports::capabilities::execution_pod::ExecutionPodError| {
+			Error::External(error.to_string())
+		};
+	for prior in lookup(store, Some(space), None, None).await? {
+		if reader
+			.thread_wipe_confirmed(&prior, thread, ticket)
+			.await
+			.map_err(external)?
+		{
+			continue;
+		}
+		let mut tx = store
+			.control_pool
+			.begin(&TenancyScope::tenant(tenant)?)
+			.await?;
+		let Some(binding) =
+			place(store, &mut tx, tenant, space, prior.fence.task_id, budget).await?
+		else {
+			tx.commit().await?;
+			return Err(Error::TaskPodCapacityPending);
+		};
+		let mut settings = budget.clone();
+		settings.capacity_bytes = layer_bytes(&mut *tx, binding.layer_id).await?;
+		tx.commit().await?;
+		let size = PodCapacity::default();
+		settings.cpu = size.cpu_millis / 1000;
+		settings.memory_bytes = size.memory_bytes;
+		let writer = bound_runner(store, tenant, binding).await?;
+		writer.try_ensure(&settings).await.map_err(external)?;
+		writer
+			.wipe_thread_layer(&settings, thread, ticket)
+			.await
+			.map_err(external)?;
+	}
+	Ok(())
+}
+
+/// Called under the Scratch Space wipe transaction. A lost external reply leaves
+/// ownership intact, so the next attempt repeats the same generation and PVC.
+pub(crate) async fn purge_space(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	space: Uuid,
+) -> Result<()> {
+	use aidash_application::ports::capabilities::{
+		execution_pod::ExecutionPodRuntime, runner::RunnerTransport,
+	};
+	lock_space(&mut **tx, tenant, space).await?;
+	let pods = TaskPod::objects()
+		.filter(TaskPod::field_scratch_space_id().eq(space))
+		.select_for_update()
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?;
+	let transport = crate::bootstrap::operation_runner(store)?;
+	for pod in pods {
+		if let Some(layer) = pod.layer_id {
+			let layer = TaskLayer::objects()
+				.filter(TaskLayer::field_id().eq(layer))
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(DbError::from)?
+				.pop()
+				.ok_or(Error::Forbidden)?;
+			let version = SpaceBaseVersion::objects()
+				.filter(SpaceBaseVersion::field_id().eq(layer.base_version_id))
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(DbError::from)?
+				.pop()
+				.ok_or(Error::Forbidden)?;
+			let binding = to_binding(&pod, &layer, version)?;
+			bound_runner(store, tenant, binding)
+				.await?
+				.delete(&space.to_string())
+				.await
+				.map_err(|e| Error::External(e.to_string()))?;
+		} else {
+			let request = serde_json::json!({
+				"action": "retire", "pod_id": pod.id,
+				"generation": pod.generation, "scratch_space_id": space,
+			});
+			let reply = transport
+				.request("POST", "/v3/task-pool/reconcile", Some(&request))
+				.await?;
+			if reply["retired"] != true {
+				return Err(Error::Conflict("pool retirement unconfirmed".into()));
+			}
+		}
+		TaskPod::objects()
+			.delete_with_executor(&mut **tx, pod.id)
+			.await
+			.map_err(DbError::from)?;
+	}
+	// This authenticated cleanup is the only migration operation on #1176 volumes.
+	let reply = transport
+		.request(
+			"POST",
+			"/v3/legacy-spaces/purge",
+			Some(&serde_json::json!({"scratch_space_id":space})),
+		)
+		.await?;
+	if reply["deleted"] != true {
+		return Err(Error::Conflict(
+			"legacy Scratch Space retirement unconfirmed".into(),
+		));
+	}
+	use reinhardt::query::{
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	for table in ["execution_task_layers", "execution_space_base_versions"] {
+		crate::database::native::query(
+			&Query::delete()
+				.from_table(table)
+				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+				.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **tx)
+		.await?;
+	}
+	Ok(())
+}
+
+async fn current_deadline(store: &Store, fence: ExecutionFence, cleanup: bool) -> Result<i64> {
+	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+	use reinhardt::query::{
+		Expr, ExprTrait as _, JoinType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	let mut tx = store.control_pool.begin(&scope).await?;
+	let deadline = crate::database::native::query_scalar::<Option<DateTime<Utc>>>(
+		&Query::select()
+			.column(("execution_task_pods", "lease_expires_at"))
+			.from("execution_task_pods")
+			.join(
+				JoinType::InnerJoin,
+				"execution_task_layers",
+				Expr::col(("execution_task_pods", "layer_id"))
+					.equals(("execution_task_layers", "id")),
+			)
+			.and_where(Expr::col(("execution_task_pods", "id")).eq(Expr::value(fence.pod_id)))
+			.and_where(
+				Expr::col(("execution_task_pods", "generation"))
+					.eq(fence.pod_generation.get() as i64),
+			)
+			.and_where(
+				Expr::col(("execution_task_layers", "task_id")).eq(Expr::value(fence.task_id)),
+			)
+			.and_where(
+				Expr::col(("execution_task_layers", "task_generation"))
+					.eq(fence.task_generation.get() as i64),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	tx.commit().await?;
+	let now = Utc::now();
+	let deadline = deadline
+		.ok_or_else(|| Error::Conflict("stale Task Pod generation".into()))?
+		.or_else(|| cleanup.then_some(now + LEASE_DURATION))
+		.ok_or_else(|| Error::Conflict("Task Pod lease is inactive".into()))?;
+	if deadline <= now {
+		return Err(Error::Conflict("expired Task Pod lease".into()));
+	}
+	Ok(deadline.timestamp())
+}
