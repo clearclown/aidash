@@ -4938,6 +4938,35 @@ class PythonInterpreterStopTest(unittest.TestCase):
 class SavedOutputBudgetTest(unittest.TestCase):
     op = 'e6ded09d-f783-4ce8-98e9-dbfca68884f1'
 
+    def test_signed_output_covers_only_the_saved_parent_prefix(self):
+        import base64
+        import hashlib
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from execution_pod import ExecutionPodController
+        from sandbox_v2 import sign_result
+
+        key = 'receipt-key'
+        with tempfile.TemporaryDirectory() as directory:
+            controller = ExecutionPodController(SimpleNamespace(root=Path(directory), kube=Mock()), {})
+            record = dict(operation_id=self.op, docker_enabled=True, result_proof_key=key,
+                          background=False, pod='pod', pod_uid='uid', stdout='bGl2ZQ==')
+            outcome = dict(status='completed', exit_code=0, saved_output={
+                name: dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+                for name, data in [('stdout', b'parent'), ('stderr', b'')]})
+            outcome['auth'] = sign_result(outcome, key.encode())
+            controller._update_command = Mock()
+            for data, expected, truncated in [(b'parent and later output', b'parent', False),
+                                             (b'edited', b'live', True)]:
+                controller._output_chunk = Mock(return_value=(data, True))
+                controller._finish_command(record, outcome)
+                fields = controller._update_command.call_args.kwargs
+                self.assertEqual(base64.b64decode(fields['stdout']), expected)
+                self.assertEqual(fields['truncated'], truncated)
+                self.assertEqual(fields['exit_code'], 0)
+
     def test_the_retry_budget_restarts_after_every_chunk_that_was_read(self):
         import base64
         import json

@@ -106,6 +106,7 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
     """
     import base64
     import errno
+    import hashlib
     import signal
     import subprocess
     import time
@@ -121,6 +122,12 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
     from pathlib import Path
     streams = {}
     readers = []
+    digests = {name: hashlib.sha256() for name in ('stdout', 'stderr')}
+    lengths = dict.fromkeys(digests, 0)
+
+    def saved_prefixes():
+        return {name: {'bytes': lengths[name], 'sha256': digest.hexdigest()}
+                for name, digest in digests.items()}
     output_state = {'used': 0, 'incomplete': False, 'truncated': False, 'forward_incomplete': False}
     tail = bytearray()
     stderr_tail = bytearray()
@@ -179,6 +186,8 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
                                 count = save.write(view)
                                 if not count:
                                     raise OSError('output save made no progress')
+                                digests[name].update(view[:count])
+                                lengths[name] += count
                                 view = view[count:]
                         except OSError:
                             output_state['incomplete'] = True
@@ -260,6 +269,8 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
                     reader_stop.set()
                     for reader in readers:
                         reader.join(.5)
+            if not unfinished:
+                result['saved_output'] = saved_prefixes()
             result['output_incomplete'] = output_state['incomplete'] or unfinished
             result['output_truncated'] = output_state['truncated']
             result['forward_incomplete'] = output_state['forward_incomplete'] or unfinished
@@ -309,7 +320,7 @@ def run_supervised(argv, timeout, stop_requested=None, *, output_directory=None,
                 return finish({'status': 'completed', 'exit_code': exit_code})
             if on_left is not None and time.monotonic() - exited_at >= 2:
                 with output_lock:
-                    state = dict(output_state)
+                    state = dict(output_state, saved_output=saved_prefixes())
                 on_left(exit_code, stop_forwarding, state)
                 on_left = None
         time.sleep(0.02)
@@ -434,6 +445,9 @@ def supervise_command(operation_id, run_id, cwd, code, timeout, docker_enabled, 
         result = {'operation_id': operation_id, 'run_id': run_id, 'status': 'completed',
                   'exit_code': exit_code, 'left_running': left_id,
                   'output_incomplete': output_state['incomplete'], 'output_truncated': output_state['truncated']}
+        result.update(protocol_version=HELPER_PROTOCOL, saved_output=output_state.get('saved_output'))
+        if left_auth:
+            result['auth'] = sign_result(result, left_auth)
         persist_result(operation_id, result)
         adopted = True
         stop_forwarding()

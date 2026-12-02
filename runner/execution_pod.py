@@ -553,6 +553,7 @@ class ExecutionPodController:
         self.left_result_keys = {}
         self.background_watches = {}
         self.live_output = {}
+        self.saved_previews = {}
         self.foreground_jobs = {}
         self.room_samples = {}
         self.viewers = {}
@@ -1768,6 +1769,8 @@ print(json.dumps(r))'''
                 fields.setdefault('terminal_at', record.get('terminal_at', time.time())
                                   if fields['status'] == record.get('status') else time.time())
             record.update(fields)
+            if record['status'] != 'running':
+                self.saved_previews.pop(operation_id, None)
             path = self._command_path(operation_id)
             save(path, record)
             self.journal_metadata[path.name] = self._prune_metadata(record)
@@ -1778,6 +1781,9 @@ print(json.dumps(r))'''
         import json
         import time
         record = self._read_command(operation_id)
+        if (observe_late and record.get('status') == 'running' and record.get('kind') == 'shell'
+                and not record.get('docker_enabled') and not record.get('background')):
+            self._refresh_saved_preview(record)
         if (observe_late and record.get('status') == 'interrupted' and background_end_pending(record)
                 and (record.get('time_limited') or time.time() - record.get('terminal_at', 0) < LATE_RESULT_SECONDS)):
             try:
@@ -1819,6 +1825,8 @@ print(json.dumps(r))'''
                 result['session_id'] = record['session_operation_id']
             if record['status'] == 'running' and operation_id in self.live_output:
                 result.update(self.live_output[operation_id])
+            if record['status'] == 'running' and operation_id in self.saved_previews:
+                result.update(self.saved_previews[operation_id].get('published', {}))
             if record.get('kind') == 'python_cell' and record['status'] == 'completed' and record.get('exit_code') == 0:
                 try:
                     result['python_result'] = json.loads(base64.b64decode(record['stdout'], validate=True))
@@ -2494,6 +2502,7 @@ print(json.dumps(r))'''
                 outcome = transport.get('framed_result')
                 if isinstance(outcome, dict) and outcome.get('forward_incomplete'):
                     transport['output']['truncated'] = True
+                    recover_output = bool(outcome.get('saved_output'))
             else:
                 outcome = self._await_normal_result(record, result_deadline)
                 if self._read_command(operation_id)['status'] == 'interrupted':
@@ -2524,6 +2533,7 @@ print(json.dumps(r))'''
         finally:
             with self.lock:
                 self.live_output.pop(operation_id, None)
+                self.saved_previews.pop(operation_id, None)
 
     def _partial_output(self, record):
         import base64
@@ -2556,6 +2566,37 @@ print(json.dumps(r))'''
             raise ValueError('invalid saved output chunk')
         return data, chunk['eof']
 
+    def _refresh_saved_preview(self, record):
+        import time
+        operation = record['operation_id']
+        with self.lock:
+            if self._read_command(operation)['status'] != 'running':
+                return
+            state = self.saved_previews.get(operation)
+            if state is None:
+                limit = self.config.get('output_bytes', getattr(self.backend, 'config', {}).get('output_bytes', 8388608))
+                state = self.saved_previews[operation] = dict(output=BoundedOutput(limit),
+                    offsets={'stdout': 0, 'stderr': 0}, next_read=0, busy=False)
+            if state['busy'] or time.monotonic() < state['next_read']:
+                return
+            state['busy'] = True
+        try:
+            for stream in ('stdout', 'stderr'):
+                offset = state['offsets'][stream]
+                if offset >= state['output'].limit:
+                    continue
+                data, _ = self._output_chunk(record, stream, offset, 2)
+                state['output'].add(stream, data)
+                state['offsets'][stream] += len(data)
+            with self.lock:
+                state['published'] = dict(state['output'].public(), output_fetched_at=time.time())
+        except (OSError, ValueError, RuntimeError, TimeoutError, KeyError):
+            pass
+        finally:
+            with self.lock:
+                state['busy'] = False
+                state['next_read'] = time.monotonic() + 2
+
     def _preview_saved_output(self, record, state):
         output, offsets = state['output'], state['offsets']
         for stream in ('stdout', 'stderr'):
@@ -2571,10 +2612,18 @@ print(json.dumps(r))'''
 
     def _saved_output(self, record, outcome, *, tolerate_missing=False):
         import base64
+        import hashlib
         import time
         limit = self.config.get('output_bytes', getattr(self.backend, 'config', {}).get('output_bytes', 8388608))
         output = BoundedOutput(limit)
         fallback = self._partial_output(record) if tolerate_missing else None
+        prefixes = outcome.get('saved_output')
+        if record.get('docker_enabled') and not prefixes:
+            raise ValueError('missing authenticated output lengths and hashes')
+        if prefixes is not None:
+            sizes = [prefixes[name]['bytes'] for name in ('stdout', 'stderr')]
+            if any(type(size) is not int or size < 0 for size in sizes) or sum(sizes) > limit:
+                raise ValueError('invalid saved output size')
         # The supervisor already reported a file it could not fully save: one read is worth trying,
         # but waiting for it to improve is not.
         unusable = bool(outcome.get('output_incomplete'))
@@ -2585,11 +2634,12 @@ print(json.dumps(r))'''
         for stream in ('stdout', 'stderr'):
             data_so_far = bytearray()
             failed = False
-            while True:
+            expected = prefixes[stream]['bytes'] if prefixes is not None else None
+            while expected is None or len(data_so_far) < expected:
                 try:
                     timeout = max(.001, min(15, deadline - time.monotonic()))
                     data, eof = self._output_chunk(record, stream, len(data_so_far), timeout)
-                    data_so_far.extend(data)
+                    data_so_far.extend(data if expected is None else data[:expected - len(data_so_far)])
                     if len(data_so_far) > limit:
                         raise ValueError('saved output exceeds limit')
                     deadline = time.monotonic() + OUTPUT_RETRY_SECONDS
@@ -2603,6 +2653,12 @@ print(json.dumps(r))'''
                         failed = True
                         break
                     time.sleep(min(.5, remaining))
+            if prefixes is not None and (len(data_so_far) != expected or
+                    hashlib.sha256(data_so_far).hexdigest() != prefixes[stream]['sha256']):
+                if not tolerate_missing:
+                    raise ValueError('saved output does not match the command receipt')
+                data_so_far.clear()
+                failed = True
             if failed:
                 incomplete = True
                 try:
@@ -2638,6 +2694,11 @@ print(json.dumps(r))'''
         if (record.get('kind') in ('python_session', 'mcp_session') and proof_key
                 and not verify_adopted_result(outcome, proof_key.encode('ascii'))):
             raise ValueError('unverified session result')
+        if record.get('docker_enabled') and (output is None or recover_output):
+            key = proof_key.encode('ascii') if proof_key else left_auth or self.left_result_keys.get(operation_id)
+            if not verify_adopted_result(outcome, key) or not outcome.get('saved_output'):
+                output = dict(output or self._partial_output(record), truncated=True, output_incomplete=True)
+                recover_output = False
         if output is None:
             try:
                 output = self._saved_output(record, outcome, tolerate_missing=True)
