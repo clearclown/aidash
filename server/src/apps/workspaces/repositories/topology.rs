@@ -311,6 +311,71 @@ async fn open_questions(access: &mut Access, run_ids: &[Uuid]) -> Result<usize> 
 	Ok(count)
 }
 
+async fn person_activity(
+	access: &mut Access,
+	root: &Task,
+	id: &str,
+	person: &str,
+	team: &AppliedTeam,
+	links: &BTreeMap<String, Uuid>,
+) -> Result<ParticipantActivity> {
+	let mut threads: Vec<_> = links.values().copied().collect();
+	threads.push(root.thread_id);
+	let mut scope = reinhardt::query::Condition::any()
+		.add(Expr::col("thread_id").is_in(threads.into_iter().map(Expr::value)));
+	if let Some(subnode) = team.subnode {
+		scope = scope.add(
+			Expr::col("thread_id").in_subquery(
+				Query::select()
+					.column(Alias::new("thread_id"))
+					.from(Alias::new("subnodes"))
+					.and_where(Expr::col("id").eq(Expr::value(subnode.0)))
+					.to_owned(),
+			),
+		);
+	}
+	let recipient = if person == "requester" {
+		root.created_by.as_str()
+	} else {
+		person
+	};
+	// Old question rows predate named recipients. Their absent field never matches.
+	let requests: Vec<aidash_domain::HumanRequest> = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("human_requests"))
+			.cond_where(scope)
+			.and_where(
+				Expr::cust("to_jsonb(human_requests) ->> 'participant_recipient'").eq(recipient),
+			)
+			.and_where(Expr::col("response").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **access.tx)
+	.await?;
+	let mut waiting = false;
+	let mut questions = 0;
+	for req in requests {
+		if access.human_visible(&req).await? {
+			waiting = true;
+			if !matches!(req.kind.as_str(), "APPROVAL_REQUIRED" | "CONFIRMATION") {
+				questions += 1;
+			}
+		}
+	}
+	Ok(ParticipantActivity::Local(Participant {
+		id: id.to_owned(),
+		state: if waiting {
+			State::WaitingOnPerson
+		} else {
+			State::Asleep
+		},
+		current_work: None,
+		open_questions: questions,
+		cost_nanocredits: Some(0),
+	}))
+}
+
 async fn local_activity(
 	access: &mut Access,
 	id: String,
@@ -411,7 +476,7 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 				}
 			}
 		}
-		card.thread_ids = Some(links);
+
 		let mut stage_one = Vec::new();
 		if saved.runtime.members.is_empty()
 			&& let Some(subnode) = saved.subnode
@@ -447,6 +512,11 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 					.push(ParticipantActivity::Remote { id, activity });
 				continue;
 			}
+			if let aidash_domain::topology::Participant::Person { person, .. } = person {
+				card.participants
+					.push(person_activity(access, &task, &id, person, &saved, &links).await?);
+				continue;
+			}
 			let tasks = if let Some(member) = saved.runtime.members.get(&id) {
 				vec![super::goals::task(&mut **access.tx, member.task, false).await?]
 			} else if matches!(person, aidash_domain::topology::Participant::Agent { .. }) {
@@ -457,6 +527,7 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 			card.participants
 				.push(local_activity(access, id, tasks).await?);
 		}
+		card.thread_ids = Some(links);
 		card.topology = Some(TeamDocument {
 			revision: saved.revision,
 			document: saved.document,
