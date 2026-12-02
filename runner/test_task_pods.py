@@ -305,6 +305,33 @@ class TaskPodTests(TestCase):
         controller.config['storage_profile'] = 'network'
         self.assertFalse(local_disk(controller, claim))
 
+    def test_thread_wipe_receipt_survives_idle_generation_and_is_scoped_to_one_request(self):
+        from runner_journal import save
+
+        manager = TaskPods(SimpleNamespace(root=self.root))
+        row = binding()
+        folder = manager.root / row['pod_id']
+        folder.mkdir()
+        save(folder / 'placement.json', row)
+        request = dict(
+            placement=row,
+            thread_id=str(uuid4()),
+            wipe_ticket='123',
+            lease_expires_at=int(time.time()) + 25,
+            settings={'scratch_space_id': row['scratch_space_id']},
+        )
+
+        def send(route, dispatch):
+            return manager.request(row['task_id'], '/v2/files/' + route, request, dispatch)
+
+        self.assertFalse(send('clear-status', None))
+        with patch.object(manager, 'controller', return_value=object()):
+            self.assertEqual(send('clear-thread', lambda *_: {'cleared': True}), {'cleared': True})
+        request['placement'] = dict(row, pod_generation=2, task_generation=2)
+        self.assertTrue(send('clear-status', None))
+        request['wipe_ticket'] = '124'
+        self.assertFalse(send('clear-status', None))
+
     def test_stopped_layer_checkpoint_uses_a_fenced_read_only_reader(self):
         from layer_checkpoint import archive_command
 

@@ -620,6 +620,59 @@ pub(crate) async fn bound_runner(
 	Ok(runner)
 }
 
+/// Resume each retained layer through ordinary placement. Receipts let a wipe
+/// progress across more stopped layers than the Space can run at once.
+pub(crate) async fn wipe_thread(
+	store: &Store,
+	tenant: &str,
+	space: Uuid,
+	thread: Uuid,
+	ticket: &str,
+	budget: &ExecutionPodSettings,
+) -> Result<()> {
+	use aidash_application::{
+		ports::capabilities::execution_pod::ExecutionPodRuntime, tenancy::TenancyScope,
+	};
+	bases::remove_thread(store, tenant, space, thread).await?;
+	let reader = crate::bootstrap::operation_runner(store)?;
+	let external =
+		|error: aidash_application::ports::capabilities::execution_pod::ExecutionPodError| {
+			Error::External(error.to_string())
+		};
+	for prior in lookup(store, Some(space), None, None).await? {
+		if reader
+			.thread_wipe_confirmed(&prior, thread, ticket)
+			.await
+			.map_err(external)?
+		{
+			continue;
+		}
+		let mut tx = store
+			.control_pool
+			.begin(&TenancyScope::tenant(tenant)?)
+			.await?;
+		let Some(binding) =
+			place(store, &mut tx, tenant, space, prior.fence.task_id, budget).await?
+		else {
+			tx.commit().await?;
+			return Err(Error::TaskPodCapacityPending);
+		};
+		let mut settings = budget.clone();
+		settings.capacity_bytes = layer_bytes(&mut *tx, binding.layer_id).await?;
+		tx.commit().await?;
+		let size = PodCapacity::default();
+		settings.cpu = size.cpu_millis / 1000;
+		settings.memory_bytes = size.memory_bytes;
+		let writer = bound_runner(store, tenant, binding).await?;
+		writer.try_ensure(&settings).await.map_err(external)?;
+		writer
+			.wipe_thread_layer(&settings, thread, ticket)
+			.await
+			.map_err(external)?;
+	}
+	Ok(())
+}
+
 /// Called under the Scratch Space wipe transaction. A lost external reply leaves
 /// ownership intact, so the next attempt repeats the same generation and PVC.
 pub(crate) async fn purge_space(

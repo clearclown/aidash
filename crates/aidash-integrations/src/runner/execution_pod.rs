@@ -202,7 +202,8 @@ impl RunnerHttp {
 				matches!(
 					path,
 					"/v2/pods/delete"
-						| "/v2/pods/stop" | "/v2/files/clear-thread"
+						| "/v2/pods/stop" | "/v2/files/clear-status"
+						| "/v2/runs/stop" | "/v2/runs/stop_sessions"
 						| "/v2/layer/checkpoint"
 						| "/v2/layer/read" | "/v2/layer/release"
 				);
@@ -642,6 +643,38 @@ impl RunnerHttp {
 }
 
 impl RunnerHttp {
+	pub async fn thread_wipe_confirmed(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+		thread: uuid::Uuid,
+		ticket: &str,
+	) -> Result<bool> {
+		let reply = self
+			.at_placement(
+				"/v2/files/clear-status",
+				&json!({"thread_id": thread, "wipe_ticket": ticket}),
+				binding,
+			)
+			.await?;
+		reply.as_bool().ok_or_else(|| {
+			aidash_application::Error::External("invalid Thread wipe receipt".into()).into()
+		})
+	}
+
+	pub async fn wipe_thread_layer(
+		&self,
+		settings: &ExecutionPodSettings,
+		thread: uuid::Uuid,
+		ticket: &str,
+	) -> Result<()> {
+		self.pod_effect(
+			"/v2/files/clear-thread",
+			&json!({"settings":settings,"thread_id":thread,"wipe_ticket":ticket}),
+			"cleared",
+		)
+		.await
+	}
+
 	/// Checkpoint operations address the original Pod and Task generations throughout.
 	pub async fn checkpoint(
 		&self,

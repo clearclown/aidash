@@ -198,6 +198,8 @@ execution:
     storageProfile: auto
     imageSource: auto
     warmPoolSize: 2
+    # Provision the release cache root on a dedicated filesystem or a project quota
+    # of this size to enforce a hard limit while Tasks write to their package caches.
     nodeCacheBytes: 214748364800
     storageClassName: ""
     admissionCapacityBytes: 5368709120

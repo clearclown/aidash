@@ -409,7 +409,9 @@ Its credentials, configuration and installed executables stay on the Task Layer.
 Package contents stay on the execution node and are excluded from Fold and Stint checkpoints.
 Each Pod also mounts its pinned image and its own Space's Base directory read-only.
 
-This release changes the Runner protocol and starts each Task on a Task Layer PVC.
+**Breaking change.** The Runner accepts Task Pod requests under
+`/v3/tasks/<task-id>/` with both server-issued generations. Replacing a Pod
+requires a new generation. Each Task starts on its own Task Layer PVC.
 The previous per-Space `scratch-*` PVCs stay detached. An explicit Space wipe
 or deletion retires the legacy claim. Existing files on a legacy PVC require an
 operator export if they are needed after the upgrade.

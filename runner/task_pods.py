@@ -249,19 +249,32 @@ class TaskPods:
 
                 self.confirm(key, body['lease_expires_at'])
                 return receive(self.staging(binding), path, body)
-            if path in ('/v2/layer/read', '/v2/layer/release'):
-                # Reading or releasing an immutable Stint archive needs no live writer.
+            receipt = None
+            if (
+                path in ('/v2/files/clear-status', '/v2/files/clear-thread')
+                and 'wipe_ticket' in body
+            ):
+                ticket = body['wipe_ticket']
+                if not isinstance(ticket, str) or not ticket.isascii() or not ticket.isdigit():
+                    raise ValueError('invalid Thread wipe ticket')
+                receipt = marker.parent / 'thread-clears' / str(UUID(body['thread_id']))
+            if path in ('/v2/layer/read', '/v2/layer/release', '/v2/files/clear-status'):
+                # These durable receipts and archives can be read with the Task stopped.
                 if previous and (
                     previous['layer_id'] != binding['layer_id']
-                    or previous['task_id'] != task
+                    or previous['task_id'] not in (None, task)
                     or previous['scratch_space_id'] != logical
                     or previous['pod_generation'] > binding['pod_generation']
-                    or previous['task_generation'] > binding['task_generation']
+                    or (previous['task_generation'] or 0) > binding['task_generation']
                 ):
                     raise ExecutionPodError(
                         'stale_generation', 'Task Layer archive placement has changed'
                     )
                 self.confirm(key, body['lease_expires_at'])
+                if path == '/v2/files/clear-status':
+                    if receipt is None:
+                        raise ValueError('Thread wipe ticket required')
+                    return receipt.is_file() and json.loads(receipt.read_bytes()) == ticket
                 return dispatch(
                     self.controller(binding),
                     path,
@@ -279,7 +292,8 @@ class TaskPods:
                     not in (
                         '/v2/pods/ensure',
                         '/v2/pods/delete',
-                        '/v2/files/clear-thread',
+                        '/v2/runs/stop',
+                        '/v2/runs/stop_sessions',
                         '/v2/layer/checkpoint',
                     )
                     or (
@@ -317,6 +331,9 @@ class TaskPods:
                     settings, placement=binding, scratch_space_id=allocation_key(binding)
                 )
             result = dispatch(controller, path, local)
+            if receipt and result.get('cleared') is True:
+                receipt.parent.mkdir(mode=0o700, exist_ok=True)
+                save(receipt, ticket)
             if isinstance(result, dict):
                 result = dict(result)
                 if result.get('scratch_space_id') == allocation_key(binding):

@@ -58,6 +58,7 @@
               "default": 2
             },
             "nodeCacheBytes": {
+              "description": "Shared per-node budget for package caches, image digests and Space Bases. A hard limit requires a dedicated filesystem or project quota of this size.",
               "type": "integer",
               "minimum": 1,
               "default": 214748364800

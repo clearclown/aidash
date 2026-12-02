@@ -222,3 +222,56 @@ impl SpaceBaseRepository for Store {
 			.map_err(|_| aidash_application::Error::Invalid("invalid Space Base digest".into()))
 	}
 }
+
+/// A Thread wipe also removes its directory from the base used by future Tasks.
+/// Existing layers keep their immutable base and receive the corresponding whiteout.
+pub(super) async fn remove_thread(
+	store: &Store,
+	tenant: &str,
+	space: Uuid,
+	thread: Uuid,
+) -> Result<()> {
+	let mut tx = store
+		.control_pool
+		.begin(&TenancyScope::tenant(tenant)?)
+		.await?;
+	let version = SpaceBaseVersion::objects()
+		.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
+		.filter(SpaceBaseVersion::field_is_current().eq(true))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+		.pop();
+	tx.commit().await?;
+	let Some(version) = version else {
+		return Ok(());
+	};
+	let digest = version
+		.digest
+		.parse()
+		.map_err(|_| Error::Invalid("invalid Space Base digest".into()))?;
+	let blobs = store.capabilities.blob_store().await?;
+	let manifest = aidash_application::scratch::space_base::read_manifest(
+		blobs.as_ref(),
+		tenant,
+		digest,
+		version.manifest_bytes as u64,
+	)
+	.await?;
+	let directory = format!("threads/{thread}");
+	let prefix = format!("{directory}/");
+	if manifest
+		.files()
+		.any(|(p, _)| p == directory || p.starts_with(&prefix))
+	{
+		let files = manifest
+			.files()
+			.filter(|(p, _)| *p != directory && !p.starts_with(&prefix))
+			.map(|(p, d)| (p.to_owned(), d))
+			.collect();
+		store
+			.publish(tenant, space, Some(digest), &SpaceBaseManifest::new(files)?)
+			.await?;
+	}
+	Ok(())
+}
