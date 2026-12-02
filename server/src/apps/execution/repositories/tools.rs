@@ -185,6 +185,15 @@ impl ToolOperations for Operations {
 		.map_err(Into::into)
 	}
 
+	async fn conduct(&self, op: &str, input: Value, key: &str) -> Result<Value> {
+		let home = &self.0.home;
+		home.authority
+			.as_ref()
+			.ok_or(aidash_application::Error::Forbidden)?
+			.conduct(&home.federation, &self.0.run, op, input, key)
+			.await
+			.map_err(operation_error)
+	}
 	async fn configure(&self, operation: &str, input: Value) -> Result<Value> {
 		configurator::execute(&self.0.home.federation, &self.0.run, operation, input)
 			.await

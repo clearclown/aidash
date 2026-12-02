@@ -89,7 +89,8 @@ impl ExecutionStore for RunStore {
 		use reinhardt::query::{
 			Alias, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 		};
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.columns([Alias::new("generation"), Alias::new("reason")])
 			.from(Alias::new("run_activations"))
 			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
@@ -98,7 +99,11 @@ impl ExecutionStore for RunStore {
 				reinhardt::query::Condition::any()
 					.add(Expr::col("reason").like("thread_task:%"))
 					.add(Expr::col("reason").like("duty_event:%")),
-			)
+			);
+		if let Some(task) = run.recovery.handoff_task {
+			query.and_where(Expr::col("reason").like(format!("thread_task:{task}:%")));
+		}
+		let (sql, values) = query
 			.order_by(Alias::new("generation"), Order::Desc)
 			.limit(THREAD_EVENT_WINDOW)
 			.build(PostgresQueryBuilder);

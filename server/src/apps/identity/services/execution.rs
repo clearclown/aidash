@@ -1,3 +1,5 @@
+#[path = "execution/conductor.rs"]
+pub(crate) mod conductor;
 use super::{access::Access, catalog, identity::SubjectIdentity};
 use crate::apps::identity::repositories::execution::Grant;
 use crate::{

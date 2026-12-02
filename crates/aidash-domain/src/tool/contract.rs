@@ -899,7 +899,10 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::Unsafe;
 			behavior.tool_call_approval = true;
 		}
-		"work_handoff" => behavior.effect = ToolEffect::Idempotent,
+		"work_handoff" => {
+			behavior.effect = ToolEffect::Idempotent;
+			behavior.continuation = Continuation::Wait;
+		}
 		op if super::configurator::TOOLS.contains(&op) => {
 			behavior.effect = ToolEffect::Unsafe;
 			behavior.tool_call_approval = true;

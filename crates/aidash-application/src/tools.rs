@@ -1018,6 +1018,9 @@ impl Builtin {
 			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify" => {
 				ctx.operations.duty(key, self.name, input).await
 			}
+			op if aidash_domain::tool::conductor::TOOLS.contains(&op) => {
+				ctx.operations.conduct(op, input, key).await
+			}
 			op if aidash_domain::tool::configurator::TOOLS.contains(&op) => {
 				ctx.operations.configure(op, input).await
 			}

@@ -42,5 +42,7 @@ pub struct Thread {
 	#[field(null = true)]
 	pub archived_at: Option<DateTime<Utc>>,
 	#[field(null = true)]
+	pub topology: Option<reinhardt::db::orm::Json<serde_json::Value>>,
+	#[field(null = true)]
 	pub reference_snapshots: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 }

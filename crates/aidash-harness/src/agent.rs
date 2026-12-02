@@ -3353,7 +3353,9 @@ connection: None,
 				// Read-only operation needs none, yet only the Tenant's own authority
 				// can tell whether its policy forbids the call outright.
                 let returning_refusal = run.state.tool()?.connection.as_ref().is_some_and(|state|state.refused.is_some());
-                if !returning_refusal && (contract.behavior.tool_call_approval
+                let empty_team_grants = run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply" &&
+					call.arguments["document"].as_str().and_then(|s| aidash_domain::topology::decode(s).ok()).is_some_and(|doc| doc.participants.iter().all(|p| matches!(p,aidash_domain::topology::Participant::Agent {tools,secrets,..} if tools.is_empty() && secrets.is_empty())));
+                if !returning_refusal && !empty_team_grants && (contract.behavior.tool_call_approval
                     || (contract.behavior.read_only_operation && home.local() && guard.is_some()))
                 {
 					let page_reading = page_reading(run, &contract.identity);
@@ -3366,6 +3368,7 @@ connection: None,
 							version: reference.version.clone(),
 						}),
 						ToolIdentity::Registry(reference) => ToolCallTarget::Registry(reference.clone()),
+						ToolIdentity::Builtin(_) if run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(),"goal_propose"|"topology_apply") => ToolCallTarget::Registry(aidash_domain::registry::bindings::QualifiedRef::builtin("",&call.name).local()),
 						ToolIdentity::Builtin(_) => return Err(Error::Invalid("builtin cannot require external tool approval".into())),
 						ToolIdentity::AgentPlugin(tool) => ToolCallTarget::AgentPlugin(tool.clone()),
 					};
@@ -3617,7 +3620,10 @@ connection: None,
 					return Ok(());
 				}
 				if let FrameworkResult::Wait(seconds) = framework && !resumed_operation {
-					let seconds = if call.arguments.get("seconds").is_none() {
+					let seconds = if run.agent_id == aidash_domain::tool::conductor::ID && call.name == "work_handoff" {
+						run.recovery.handoff_task = Some(serde_json::from_value(output["task_id"].clone())?);
+						3600
+					} else if call.arguments.get("seconds").is_none() {
 						// An Unassigned Task is not unfinished work: nobody is on it.
 						let pending = if home.local() { store.unfinished_owned_tasks(run).await? > 0 } else {
 							let children = home.child_summary(run.task_id).await?;
@@ -3833,7 +3839,22 @@ connection: None,
 						let inputs = store.run_inputs(run.id).await?;
 						let observed = match &resume { ResumeState::ToolCall(state) => state.included_input_seq, _ => run.observed_input_seq };
 						let input = inputs.last().is_some_and(|input| input.seq > observed);
-						let ThreadEvents { events, dropped } = store.workspace_events(run, cursor).await?;
+						let ThreadEvents { mut events, dropped } = store.workspace_events(run, cursor).await?;
+						if let Some(child) = run.recovery.handoff_task {
+							let latest = events.last().map_or(cursor, |e| e.generation);
+							events.retain(|event| event.task_id == child && matches!(event.status.as_str(),"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
+							let person_input = inputs.iter().any(|msg| msg.seq > observed && !msg.is_data);
+							if !person_input && events.is_empty() {
+								if let ResumeState::ToolCall(state) = &mut resume {
+									state.included_input_seq = inputs.last().map_or(observed,|last| last.seq.max(observed));
+								}
+								run.recovery.thread_event_cursor = Some(latest);
+								run.state = RunState::Waiting(Box::new(WaitingState::TaskWait { wake_at:chrono::Utc::now()+chrono::Duration::hours(1), cursor:latest, resume }));
+								store.save_run(run,token,"execution.waiting_for_handoff").await?;
+								return Ok(());
+							}
+							run.recovery.handoff_task = None;
+						}
 						let remote = if !home.local() { Some(home.child_summary(run.task_id).await?) } else { None };
 						let remote_changed = remote.as_ref().is_some_and(|summary| run.recovery.remote_task_fingerprint.as_ref().is_some_and(|previous| *previous != summary.fingerprint()));
 						if !home.local() {

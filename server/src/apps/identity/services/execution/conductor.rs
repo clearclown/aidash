@@ -1,0 +1,439 @@
+//! Conductor tools execute under the requester's live lease. The Root Task row
+//! serializes Goal edits, team revisions and the creation of Entry Point work.
+use super::{Access, WorkerAuthority};
+use crate::{
+	Error, Result,
+	apps::{
+		identity::repositories::subnodes::{Creation, Management, binding_authority},
+		registry::repositories::bindings,
+		workspaces::repositories::goals,
+	},
+	authorization::catalog,
+	database::native,
+	federation::Federation,
+};
+use aidash_application::{
+	ports::subnodes::{CreateScope, ManageScope},
+	subnodes::Create,
+};
+use aidash_domain::{
+	Run, TaskModel,
+	registry::{AgentConfig, EntityRef},
+	subnodes::{Allowance, SubnodeId},
+	topology::{self, Participant, Rule, Topology, Violation},
+};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Saved {
+	pub document: Topology,
+	pub revision: i64,
+	pub subnode: SubnodeId,
+	key: String,
+}
+
+pub(crate) async fn saved(access: &mut Access, thread: Uuid) -> Result<Option<Saved>> {
+	let value: Option<Value> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("topology"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await?;
+	Ok(value.map(serde_json::from_value).transpose()?)
+}
+
+fn reference(text: &str) -> Option<EntityRef> {
+	let (id, version) = text.rsplit_once('@')?;
+	(!id.is_empty() && !version.is_empty()).then(|| EntityRef {
+		id: id.into(),
+		version: version.into(),
+	})
+}
+
+struct Team {
+	agent: EntityRef,
+	model: Option<TaskModel>,
+	allowance: Allowance,
+	role: String,
+}
+
+async fn check(
+	access: &mut Access,
+	f: &Federation,
+	doc: &Topology,
+) -> Result<(Vec<Violation>, Option<Team>)> {
+	let mut violations = topology::validate(doc, &topology::STAGE_ONE);
+	let mut team = None;
+	for (i, p) in doc.participants.iter().enumerate() {
+		let Participant::Agent {
+			agent,
+			model,
+			tools,
+			secrets,
+			role,
+			..
+		} = p
+		else {
+			continue;
+		};
+		let base = format!("/participants/{i}");
+		let mut issue = |rule, code, field: &str, msg: &str| {
+			violations.push(Violation::new(rule, code, format!("{base}/{field}"), msg))
+		};
+		let agent_ref = reference(agent);
+		let entry = if let Some(agent) = &agent_ref {
+			match catalog::entry(access, agent, "agent.execute").await {
+				Ok(entry)
+					if entry.kind == "agent" && entry.id != aidash_domain::tool::conductor::ID =>
+				{
+					Some(entry)
+				}
+				Ok(_)
+				| Err(
+					Error::NotFound(_)
+					| Error::Forbidden
+					| Error::AuthorityRefused(_)
+					| Error::Refused(_),
+				) => None,
+				Err(e) => return Err(e),
+			}
+		} else {
+			None
+		};
+		if entry.is_none() {
+			issue(
+				Rule::NamedEntities,
+				"agent_unavailable",
+				"agent",
+				"Choose an approved Agent version on this Node.",
+			);
+		}
+		let pinned = entry
+			.as_ref()
+			.and_then(|e| e.config.get("model"))
+			.filter(|v| !v.is_null());
+		let selection = model.as_deref().and_then(reference).map(|model| TaskModel {
+			model,
+			reasoning_effort: None,
+		});
+		if model.is_some() && selection.is_none() || pinned.is_none() && selection.is_none() {
+			issue(
+				Rule::Models,
+				"model_required",
+				"model",
+				"Name an approved model as id@version.",
+			);
+		}
+		if let (Some(agent), Some(selection)) = (&entry, &selection) {
+			let subjects = access.subjects.clone();
+			if let Err(e) = bindings::check_task_model(
+				&f.store,
+				false,
+				access,
+				agent,
+				Some(selection),
+				&subjects,
+			)
+			.await
+			{
+				match e {
+					Error::TaskModel(_)
+					| Error::Forbidden
+					| Error::Refused(_)
+					| Error::NotFound(_)
+					| Error::AuthorityRefused(_) => issue(
+						Rule::Models,
+						"model_unavailable",
+						"model",
+						"Choose an approved, usable model.",
+					),
+					e => return Err(e),
+				}
+			}
+		}
+		let mut allowed = Allowance::default();
+		if let Some(entry) = entry {
+			let deployment = access.node_id.clone();
+			let configured = f.store.provider_credentials.is_some();
+			let snapshot = bindings::snapshot_mode(
+				&mut access.tx,
+				&deployment,
+				&entry,
+				false,
+				false,
+				configured,
+				None,
+			)
+			.await?;
+			let config = AgentConfig::from_snapshot(&snapshot)?;
+			if !snapshot.agent_plugins.is_empty()
+				|| snapshot
+					.definitions
+					.iter()
+					.any(|d| d.definition.kind == "cluster")
+			{
+				issue(
+					Rule::Authority,
+					"unbounded_member",
+					"agent",
+					"Choose an Agent whose bindings can be limited by a Subnode.",
+				);
+			}
+			let mut usable = snapshot.clone();
+			usable.bindings.clear();
+			for binding in &snapshot.bindings {
+				if binding.definition.kind != "tool" || binding.excluded_reason.is_some() {
+					continue;
+				}
+				match catalog::tool_entry(
+					access,
+					&binding.identity.local(),
+					"tool.invoke",
+					"topology_check",
+				)
+				.await
+				{
+					Ok(entry)
+						if crate::registry::digest(&serde_json::to_value(&entry)?)
+							== binding.digest =>
+					{
+						usable.bindings.push(binding.clone())
+					}
+					Ok(_)
+					| Err(
+						Error::NotFound(_)
+						| Error::Forbidden
+						| Error::AuthorityRefused(_)
+						| Error::Refused(_),
+					) => {}
+					Err(e) => return Err(e),
+				}
+			}
+			allowed = binding_authority(&usable, &config)?;
+		}
+		for (idx, tool) in tools.iter().enumerate() {
+			if !allowed.tools.contains(tool) {
+				issue(
+					Rule::Authority,
+					"tool_unavailable",
+					&format!("tools/{idx}"),
+					"The requester and the Agent must both be able to use this tool.",
+				);
+			}
+		}
+		for (idx, secret) in secrets.iter().enumerate() {
+			let resource = access.resource("secret", secret, json!({"name":secret}));
+			if !allowed.secrets.contains(secret) || !access.decide(&resource, "secret.use").await? {
+				issue(
+					Rule::Authority,
+					"secret_unavailable",
+					&format!("secrets/{idx}"),
+					"The requester and the Agent must both be able to use this Secret.",
+				);
+			}
+		}
+		if let Some(agent) = agent_ref {
+			team = Some(Team {
+				agent,
+				model: selection,
+				allowance: Allowance {
+					tools: tools.iter().cloned().collect(),
+					secrets: secrets.iter().cloned().collect(),
+				},
+				role: role.clone(),
+			});
+		}
+	}
+	Ok((violations, team))
+}
+
+impl WorkerAuthority {
+	pub(crate) async fn conduct(
+		&self,
+		f: &Federation,
+		run: &Run,
+		op: &str,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
+		if run.agent_id != aidash_domain::tool::conductor::ID
+			|| run.agent_version != aidash_domain::tool::conductor::VERSION
+			|| !run.is_local(f.config.deployment.as_str())
+		{
+			return Err(Error::Forbidden);
+		}
+		let lease = self.access.write().await;
+		let mut access = Access::under_lease(&lease).await?;
+		let result = invoke(&mut access, f, run, op, input, key).await;
+		access.finish(result).await
+	}
+}
+
+async fn invoke(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	op: &str,
+	input: Value,
+	key: &str,
+) -> Result<Value> {
+	let thread = access.thread(run.thread_id).await?;
+	if thread.attributes["conducted"] != true
+		|| thread.attributes["owner"] != access.identity.subject
+		|| access.subjects.as_slice() != std::slice::from_ref(&access.identity.subject)
+	{
+		return Err(Error::Forbidden);
+	}
+	access.require(&thread, "thread.read").await?;
+	let task = goals::task(&mut **access.tx, run.task_id, op != "topology_check").await?;
+	if task.thread_id != run.thread_id
+		|| task.parent_id.is_some()
+		|| task.status != aidash_domain::TaskStatus::Running
+	{
+		return Err(Error::Forbidden);
+	}
+	if op == "goal_propose" {
+		let goal = input["goal"]
+			.as_str()
+			.ok_or_else(|| Error::Invalid("A Goal is required".into()))?;
+		let (detail, _) = goals::change(
+			&mut **access.tx,
+			&task,
+			&access.identity.subject,
+			goals::Change {
+				goal: Some(goal.into()),
+				expected_revision: task.revision,
+				resume: false,
+			},
+		)
+		.await?;
+		return Ok(json!({"goal":detail.goal}));
+	}
+	if op != "topology_check" && task.goal.is_none() {
+		return Err(Error::Refused(
+			"Agree the Goal with the requester first.".into(),
+		));
+	}
+	let saved = saved(access, run.thread_id).await?;
+	let doc = if op == "work_handoff" {
+		let state = saved
+			.as_ref()
+			.ok_or_else(|| Error::Refused("Create the team before handing work over.".into()))?;
+		state.document.clone()
+	} else {
+		match topology::decode(input["document"].as_str().unwrap_or("")) {
+			Ok(doc) => doc,
+			Err(errors) => return Ok(json!({"violations":errors})),
+		}
+	};
+	let (violations, team) = check(access, f, &doc).await?;
+	if op == "topology_check" || !violations.is_empty() {
+		return Ok(json!({"violations":violations}));
+	}
+	let team = team.ok_or(Error::Forbidden)?;
+	let mut management = Management {
+		access,
+		federation: f,
+		creator_authority: team.allowance.clone(),
+		candidate_authority: Some(team.allowance.clone()),
+		message_limit: 0,
+	};
+	if op == "work_handoff" {
+		let state = saved.ok_or(Error::Forbidden)?;
+		let instruction = input["instruction"]
+			.as_str()
+			.ok_or_else(|| Error::Invalid("A work instruction is required".into()))?;
+		let request = format!("{}\n\n{}", team.role, instruction);
+		let child = aidash_application::subnodes::task(
+			&mut management,
+			&run.metadata(),
+			state.subnode,
+			key,
+			&task.title,
+			&request,
+			None,
+			team.model,
+		)
+		.await?;
+		return Ok(json!({"task_id":child,"wait_seconds":3600}));
+	}
+	if op != "topology_apply" {
+		return Err(Error::Forbidden);
+	}
+	let revision = match saved {
+		Some(ref state)
+			if state.key == key
+				&& serde_json::to_value(&state.document)? == serde_json::to_value(&doc)? =>
+		{
+			return Ok(json!({"revision":state.revision}));
+		}
+		Some(ref state) if input["revision"].as_i64() == Some(state.revision) => {
+			let old = management
+				.lock(state.subnode)
+				.await?
+				.ok_or(Error::Forbidden)?;
+			if management.member_has_active_work(&old, &old.leader).await? {
+				return Err(Error::Conflict(
+					"Finish the current Participant's work before replacing the team.".into(),
+				));
+			}
+			if old.state == aidash_domain::subnodes::State::Active {
+				aidash_application::subnodes::dissolve(
+					&mut management,
+					&run.metadata(),
+					state.subnode,
+				)
+				.await?;
+			}
+			state.revision + 1
+		}
+		None if input.get("revision").is_none() => 1,
+		_ => {
+			return Err(Error::Conflict(
+				"The Topology revision changed; read it before applying.".into(),
+			));
+		}
+	};
+	let input = Create {
+		leader: team.agent.clone(),
+		members: vec![team.agent],
+		allowance: team.allowance.clone(),
+		title: Some(task.title.clone()),
+	};
+	let node_address = format!("{}/{}", management.access.node_id, run.node);
+	let mut creation = Creation {
+		access: management.access,
+		federation: f,
+		node_address,
+		creator_authority: team.allowance,
+		members: Default::default(),
+	};
+	let subnode = match creation.replay(&run.metadata(), key, &input).await? {
+		Some(node) => node,
+		None => creation.insert(&run.metadata(), key, &input).await?,
+	};
+	let value = Saved {
+		document: doc,
+		revision,
+		subnode: subnode.id,
+		key: key.into(),
+	};
+	native::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("topology"), serde_json::to_value(value)?)
+			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **creation.access.tx)
+	.await?;
+	Ok(json!({"revision":revision,"violations":[]}))
+}
