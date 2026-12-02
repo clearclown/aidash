@@ -684,6 +684,9 @@ fn text_pdf(pages: &[&[&str]]) -> String {
 		kids.join(" "),
 		pages.len()
 	);
+	// UTF-16BE title "実験", encoded as a PDF hexadecimal string.
+	let info = objects.len() + 1;
+	objects.push("<< /Title <FEFF5B9F9A13> >>".to_owned());
 	let mut out = String::from("%PDF-1.7\n");
 	let mut offsets = Vec::new();
 	for (index, object) in objects.iter().enumerate() {
@@ -699,7 +702,7 @@ fn text_pdf(pages: &[&[&str]]) -> String {
 		out.push_str(&format!("{offset:010} 00000 n \n"));
 	}
 	out.push_str(&format!(
-		"trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+		"trailer\n<< /Size {} /Root 1 0 R /Info {info} 0 R >>\nstartxref\n{xref}\n%%EOF\n",
 		objects.len() + 1
 	));
 	out
@@ -722,7 +725,8 @@ async fn a_pdf_is_parsed_only_by_the_bounded_child_and_malformed_or_oversized_on
 	pages.handle(rest::get("/report.pdf").respond(pdf_response(text_pdf(&[
 		&["Page one states the hypothesis."],
 		&[],
-		&["Page three reports the measurements."],
+		&["12345 67890 12345"], // 15 non-whitespace characters
+		&["1234567890abcdef"],  // 16 non-whitespace characters
 	]))));
 	pages.handle(
 		rest::get("/malformed.pdf").respond(pdf_response("%PDF-1.7 not really a document")),
@@ -751,11 +755,12 @@ async fn a_pdf_is_parsed_only_by_the_bounded_child_and_malformed_or_oversized_on
 	if cfg!(target_os = "linux") {
 		assert_eq!(report["status"], "ok", "{report}");
 		assert_eq!(report["data"]["media_type"], "application/pdf");
-		assert_eq!(report["data"]["page_count"], 3);
-		assert_eq!(report["data"]["pages_without_text"], json!([2]));
+		assert_eq!(report["data"]["title"], "実験");
+		assert_eq!(report["data"]["page_count"], 4);
+		assert_eq!(report["data"]["pages_without_text"], json!([2, 3]));
 		assert_eq!(
 			report["data"]["text"],
-			"Page one states the hypothesis.\nPage three reports the measurements.\n"
+			"Page one states the hypothesis.\n1234567890abcdef\n"
 		);
 	} else {
 		// Without an address-space limit the child refuses every job, so the
