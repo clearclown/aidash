@@ -187,24 +187,39 @@ async fn scheduled_backup_revalidates_subject_authority_with_the_actual_read_onl
 		)),
 	)
 	.unwrap();
-	let output = std::process::Command::new(env!("CARGO_BIN_EXE_manage"))
-		.args(["memory-recovery", "status", "--directory"])
-		.arg(database.recovery_directory.path())
-		.arg("--json")
-		.env_clear()
-		.env("REINHARDT_ENV", "local")
-		.env("REINHARDT_SETTINGS_DIR", settings.path())
-		.env(
-			"DATABASE_URL",
-			job.pool.connect_options().to_url_lossy().as_str(),
-		)
-		.env("AIDASH_DEPLOYMENT_ID", job.deployment.as_str())
-		.env(
-			"AIDASH_API_TOKEN",
-			"isolated-maintenance-validation-token-with-no-server-authority",
-		)
-		.output()
-		.unwrap();
+	let command = |action: &str| {
+		let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_manage"));
+		command
+			.args(["memory-recovery", action, "--directory"])
+			.arg(database.recovery_directory.path())
+			.env_clear()
+			.env("REINHARDT_ENV", "local")
+			.env("REINHARDT_SETTINGS_DIR", settings.path())
+			.env("TOKIO_WORKER_THREADS", "2")
+			.env(
+				"DATABASE_URL",
+				job.pool.connect_options().to_url_lossy().as_str(),
+			)
+			.env("AIDASH_DEPLOYMENT_ID", job.deployment.as_str())
+			.env(
+				"AIDASH_API_TOKEN",
+				"isolated-maintenance-validation-token-with-no-server-authority",
+			);
+		if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+			command.env("LLVM_PROFILE_FILE", profile);
+		}
+		command
+	};
+
+	let refused = command("protect").output().unwrap();
+	assert!(!refused.status.success());
+	let diagnostic = String::from_utf8_lossy(&refused.stderr);
+	assert!(
+		diagnostic.contains("requires --writers-fenced after stopping every floor writer"),
+		"{diagnostic}"
+	);
+
+	let output = command("status").arg("--json").output().unwrap();
 	assert!(
 		output.status.success(),
 		"maintenance command startup: {}",

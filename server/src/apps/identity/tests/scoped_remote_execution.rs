@@ -8,6 +8,8 @@ use upstream_fixtures::reply;
 mod common;
 #[path = "scoped_remote_execution/connections.rs"]
 mod connections;
+#[path = "scoped_remote_execution/knowledge_e2e.rs"]
+mod knowledge_e2e;
 #[path = "scoped_remote_execution/native_memory.rs"]
 mod native_memory;
 #[path = "scoped_remote_execution/receiver_material.rs"]
@@ -165,6 +167,7 @@ struct Pair {
 	requests: Arc<Mutex<Vec<Value>>>,
 	servers: Vec<upstream_fixtures::FixedServerGuard>,
 	providers: Vec<Arc<reinhardt::test::fixtures::server::TestServerGuard>>,
+	_msw_provider: Option<reinhardt_test::msw::MockServiceWorker>,
 	au: String,
 	bu: String,
 	aschema: String,
@@ -371,6 +374,7 @@ mod scoped_pair_composition {
 		#[default(false)] media: bool,
 		#[default(true)] activate: bool,
 		#[default(false)] files: bool,
+		#[default(false)] msw: bool,
 		#[future(awt)]
 		#[from(scoped_infrastructure)]
 		#[with(native)]
@@ -417,7 +421,14 @@ mod scoped_pair_composition {
 		};
 		let requests = model_state.requests.clone();
 
-		let endpoint = model_server.url.clone();
+		let msw_provider = if msw {
+			Some(knowledge_e2e::provider(&model_state).await)
+		} else {
+			None
+		};
+		let endpoint = msw_provider
+			.as_ref()
+			.map_or_else(|| model_server.url.clone(), |worker| worker.url());
 		let (mut source_policy, token, mut task) =
 			common::bootstrap_with_context(&a, &aa, &endpoint, semantic).await;
 		let (receiver_policy, _receiver_token, _) = if files {
@@ -467,6 +478,7 @@ mod scoped_pair_composition {
 				thread,
 				&node_of(&b),
 				(native, large_native_journal),
+				msw_provider.as_ref().map(|_| endpoint.as_str()),
 				embedding_provider.await,
 				tenant_embedding.as_ref(),
 			)
@@ -605,6 +617,7 @@ mod scoped_pair_composition {
 			receiver_token: credential["token"].as_str().unwrap().into(),
 			servers,
 			providers,
+			_msw_provider: msw_provider,
 			au,
 			bu,
 			aschema,
@@ -1513,6 +1526,7 @@ async fn configure_semantic(
 	thread: Uuid,
 	executor: &str,
 	memory_mode: (bool, bool),
+	provider_url: Option<&str>,
 	provider: EmbeddingProvider,
 	tenant: Option<&tenant_openrouter::TenantOpenRouter>,
 ) -> (
@@ -1528,7 +1542,7 @@ async fn configure_semantic(
 		response,
 		server,
 	} = provider;
-	let endpoint = format!("{}/v1", server.url);
+	let endpoint = format!("{}/v1", provider_url.unwrap_or(&server.url));
 	let embedding = if let Some(tenant) = tenant {
 		// The catalog base URL is fixed; the fake issuer routes calls here.
 		tenant.connect("acme").await;

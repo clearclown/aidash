@@ -8,7 +8,7 @@ fn registration_path(peer: &Federation) -> String {
 	format!("/api/tenants/acme/nodes/{node}/registrations/{peer}")
 }
 
-async fn set_lists(f: &Federation, peer: &Federation, tools: &[&str], revision: i64) {
+pub(super) async fn set_lists(f: &Federation, peer: &Federation, tools: &[&str], revision: i64) {
 	let administrator = common::BrowserMapping::new(f, "acme", "alice").await;
 	let path = format!("{}/tool-lists", registration_path(peer));
 	let (status, body) = administrator
@@ -174,7 +174,7 @@ fn result(run: &aidash_domain::Run, round: usize) -> Option<Value> {
 		})
 }
 
-async fn read_result(p: &Pair, round: usize) -> Value {
+pub(super) async fn read_result(p: &Pair, round: usize) -> Value {
 	for _ in 0..20 {
 		let run = p.run().await;
 		if let Some(found) = result(&run, round) {
@@ -618,18 +618,34 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 	.unwrap();
 	assert_eq!(reserved, 0);
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
-	let snapshot =
-		p.a.store
-			.snapshot(&TEST_FIXTURE, task.thread_id)
-			.await
-			.unwrap();
-	assert_eq!(
-		snapshot
-			.messages
-			.iter()
-			.filter(|message| message.content == "Report from the remote Run")
-			.count(),
-		1
-	);
+	let thread = task.thread_id;
+	let (status, history) = common::get(
+		&p.aa,
+		&p.token,
+		&format!("/api/threads/{thread}/message-history"),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	let messages = history["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|entry| entry["message"]["content"] == "Report from the remote Run")
+		.collect::<Vec<_>>();
+	assert_eq!(messages.len(), 1, "{history}");
+	let files = messages[0]["attachments"].as_array().unwrap();
+	assert_eq!(files.len(), 1);
+	assert_eq!(files[0]["filename"], "report.txt");
+	let id = files[0]["id"].as_str().unwrap();
+	let download = common::http_response(
+		&p.aa,
+		"GET",
+		&format!("/api/threads/{thread}/attachments/{id}"),
+		&[("authorization", &format!("Bearer {}", p.token))],
+		b"",
+	)
+	.await;
+	assert_eq!(download.status_code(), 200);
+	assert_eq!(download.body().as_ref(), bytes);
 	p.close().await;
 }
