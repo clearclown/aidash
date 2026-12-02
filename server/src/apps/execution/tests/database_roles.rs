@@ -522,3 +522,38 @@ async fn setup_roles_provisions_a_server_login_and_is_idempotent(
 	assert!(String::from_utf8_lossy(&second.stdout).contains("password unchanged"));
 	runtime::connect_command(&server_url, 1).await.unwrap();
 }
+
+/// ADR 0113 bounds the time a vanished client can retain a transaction lock.
+#[rstest]
+#[tokio::test]
+async fn runtime_pools_configure_tcp_keepalive_on_reused_connections(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let pool = runtime::connect(&database.url, 1)
+		.await
+		.unwrap()
+		.into_postgres()
+		.unwrap();
+	// pg_settings.setting reports the numeric value in the GUC's base unit.
+	let settings = "SELECT pg_backend_pid(), ARRAY(
+		SELECT setting::int FROM pg_settings
+		WHERE name IN ('tcp_keepalives_count','tcp_keepalives_idle','tcp_keepalives_interval','tcp_user_timeout')
+		ORDER BY name)";
+	let mut connection = pool.acquire().await.unwrap();
+	let before: (i32, Vec<i32>) = sqlx::query_as(settings)
+		.fetch_one(&mut *connection)
+		.await
+		.unwrap();
+	assert_eq!(before.1, [3, 15, 5, 30_000]);
+	sqlx::query("SET tcp_keepalives_idle = 90")
+		.execute(&mut *connection)
+		.await
+		.unwrap();
+	drop(connection);
+	let after: (i32, Vec<i32>) = sqlx::query_as(settings).fetch_one(&pool).await.unwrap();
+	assert_eq!(
+		after, before,
+		"the same connection regains its login settings"
+	);
+}
