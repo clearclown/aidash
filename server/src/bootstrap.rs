@@ -1729,22 +1729,6 @@ pub(crate) fn execution_grant_scope(
 	crate::apps::identity::repositories::execution::GrantScope { access }
 }
 
-pub(crate) fn graph_projection_scope<'a, 'scope>(
-	f: &'a Federation,
-	authority: &'a mut crate::apps::identity::services::peer::graph::GraphAuthority<'scope>,
-	source_node: &'a str,
-	node: &'a str,
-	revision: &'a str,
-) -> crate::apps::identity::repositories::graph::Projection<'a, 'scope> {
-	crate::apps::identity::repositories::graph::Projection {
-		f,
-		authority,
-		source_node,
-		node,
-		revision,
-	}
-}
-
 pub(crate) fn execution_admission_scope<'a>(
 	f: &'a Federation,
 	access: &'a mut crate::authorization::access::Access,
@@ -2801,14 +2785,6 @@ pub(crate) fn dashboard_login(
 	policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
 ) -> crate::apps::identity::repositories::dashboard::Login {
 	crate::apps::identity::repositories::dashboard::Login(pool, node.into(), policy)
-}
-
-pub(crate) fn graph_visibility<'a, 'scope>(
-	authority: &'a mut crate::apps::identity::repositories::graph::persistence::GraphAuthority<
-		'scope,
-	>,
-) -> crate::apps::identity::repositories::graph::Visibility<'a, 'scope> {
-	crate::apps::identity::repositories::graph::Visibility(authority)
 }
 
 /// Assemble the desktop broker's native persistence behind its application port.

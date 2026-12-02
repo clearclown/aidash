@@ -512,21 +512,20 @@ async fn failed_conducted_root_stays_open_and_direct_card_follows_the_latest_roo
 	assert_eq!(child.parent_id, Some(root.id));
 }
 
-// The signed peer fixture exercises the receiving Node's production graph projection.
-use crate::common as graph_fixture;
+// Full Tenant fixture for the authorized dashboard projection.
+use crate::common as state_fixture;
 
 #[rstest::rstest]
 #[tokio::test]
-async fn peer_graph_hides_a_private_card_and_its_root_before_pagination(
+async fn dashboard_state_hides_a_private_card_and_its_root(
 	#[future(awt)]
-	#[from(graph_fixture::native_application)]
-	fixture: graph_fixture::ApplicationFixture,
+	#[from(state_fixture::native_application)]
+	fixture: state_fixture::ApplicationFixture,
 ) {
 	let (runtime, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
 	let (_, token, visible_task) =
-		graph_fixture::bootstrap(&runtime, &app, "http://localhost:1").await;
-	let source = graph_fixture::register_source(&runtime, &app, "aidash://card-peer", "acme").await;
+		state_fixture::bootstrap(&runtime, &app, "http://localhost:1").await;
 	replace_policy(&runtime.store, "acme", json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"}},"policies":[{"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).await;
 	let Actor::Subject(identity) = (Authorization {
 		pool: runtime.store.pool.clone(),
@@ -551,41 +550,15 @@ async fn peer_graph_hides_a_private_card_and_its_root_before_pagination(
 		.unwrap();
 	let issued = crate::endpoint::issued_credential(&runtime.store, "acme", "bob").await;
 	// Dashboard state also projects the Registry. Use this seeded Tenant to
-	// compare local and signed-peer disclosure for the same mapped Subject.
+	// check local disclosure for another Subject.
 	let (status, state) =
-		graph_fixture::get(&app, issued["token"].as_str().unwrap(), "/api/state").await;
+		state_fixture::get(&app, issued["token"].as_str().unwrap(), "/api/state").await;
 	assert_eq!(status, 200, "{state}");
 	let state = state.to_string();
 	assert!(state.contains(&visible_task.to_string()), "{state}");
 	assert!(!state.contains(&private.id.to_string()));
 	assert!(!state.contains(&root.id.to_string()));
-	let (status, mapping) = graph_fixture::set_peer_mapping(
-		&runtime,
-		"acme",
-		"alice",
-		json!({
-			"node":source.receiver.node, "source_node":source.address(), "source_subject":"viewer",
-			"credential_id":issued["credential"]["id"], "enabled":true, "expected_revision":0
-		}),
-	)
-	.await;
-	assert_eq!(status, 200, "{mapping}");
-	let (status, page) = graph_fixture::post_graph(
-		&app,
-		&source,
-		"viewer",
-		&json!({
-			"subject":"viewer","scope_thread":null,"mode":"mesh","kinds":["thread","task"],
-			"relations":["contains"],"hours":0,"limit":80,"cursor":null
-		}),
-	)
-	.await;
-	assert_eq!(status, 200, "{page}");
-	let page = page.to_string();
-	assert!(page.contains(&visible_task.to_string()), "{page}");
-	assert!(!page.contains(&private.id.to_string()));
-	assert!(!page.contains(&root.id.to_string()));
-	graph_fixture::cleanup(runtime, &url, &schema).await;
+	state_fixture::cleanup(runtime, &url, &schema).await;
 }
 
 #[rstest::rstest]

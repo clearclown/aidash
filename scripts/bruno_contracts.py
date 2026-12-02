@@ -993,6 +993,18 @@ def render():
                 add(endpoint, "Malformed JSON cannot reach the use case", 400,
                     path=uri, body="{", headers=SUBJECT, node_unchanged=True)
             continue
+        if route["name"] in {"tenant-conductor-model", "tenant-conductor-model-update"}:
+            uri = path.replace("{tenant}", "{{tenant}}")
+            body = '{"task_model":null}' if method == "PUT" else None
+            add(endpoint, "Anonymous settings request is rejected", 401, path=uri, body=body)
+            add(endpoint, "A subject credential cannot administer Tenant settings", 403,
+                path=uri, headers=SUBJECT, body=body)
+            continue
+        if route["name"] == "thread-topology":
+            uri = path.replace("{id}", MISSING)
+            add(endpoint, "Anonymous Card read is rejected", 401, path=uri)
+            add(endpoint, "An unavailable Thread has no visible Card", 404, path=uri, headers=SUBJECT)
+            continue
         if route["name"] in {"node-kanban", "node-thread-visibility-update"}:
             uri = path.replace("{node}", "{{tenant_node}}")
             body = '{"node_readable":false}' if method == "PUT" else None
@@ -1700,7 +1712,6 @@ def render():
             "remote-semantic-home-provenance",
             "remote-semantic-execution-provenance",
             "remote_execution_list",
-            "federated_graph_peers",
             "execution_scope",
             "command_output_download",
             "core_outbound_history",

@@ -31,6 +31,10 @@ fn openapi_describes_authenticated_management_routes_and_streams(document: Value
 		("/api/marketplace/administration", "get"),
 		("/api/marketplace/publication-access", "post"),
 		("/api/threads", "post"),
+		("/api/threads/{id}/topology", "get"),
+		("/api/nodes/{node}/kanban", "get"),
+		("/api/tenants/{tenant}/conductor-model", "get"),
+		("/api/tenants/{tenant}/conductor-model", "put"),
 		("/api/threads/{id}/channel-messages", "post"),
 		("/api/threads/{id}/message-history", "get"),
 		("/api/threads/{id}/attachments", "post"),
@@ -56,6 +60,13 @@ fn openapi_describes_authenticated_management_routes_and_streams(document: Value
 		("/api/tasks/{task}/remote-grants/{id}/messages", "post"),
 	] {
 		assert!(document["paths"][path][method].is_object());
+	}
+	for retired in [
+		"/api/federation/graph",
+		"/api/federation/graph/peers",
+		"/federation/v0.1/scoped/graph",
+	] {
+		assert!(!paths.contains_key(retired), "{retired}");
 	}
 	let mut operation_ids = BTreeSet::new();
 	for (path, operations) in paths {
@@ -313,7 +324,6 @@ fn openapi_separates_the_subject_and_safety_stop_management_contracts(document: 
 /// are part of the contract, so the generated web client sends them.
 #[rstest]
 #[case("/api/discover", "post", &[("node", false)])]
-#[case("/api/federation/graph/peers", "get", &[("node", false)])]
 #[case("/api/authorization/{tenant}/catalog", "get", &[("node", true)])]
 #[case("/api/registry/versions", "get", &[("node", true), ("offset", false)])]
 #[case(
