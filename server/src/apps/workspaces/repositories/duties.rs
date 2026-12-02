@@ -606,7 +606,7 @@ pub(crate) async fn list(
 				.eq(thread)
 				.or(DutyRecord::field_origin_thread_id().eq(Some(thread)));
 			let related = match owner {
-				Some(id) => related.or(DutyRecord::field_id().eq(id)),
+				Some(id) => DutyRecord::field_id().eq(id).or(related),
 				None => related,
 			};
 			query.filter(related)
@@ -1054,7 +1054,7 @@ pub(crate) enum Stop<'a> {
 	/// and only their Requester resumes them.
 	Flow(&'a [Uuid]),
 	/// Their fixed Thread was deleted.
-	Thread(Uuid, Option<Uuid>),
+	Thread(Uuid),
 	/// The Tenant was deleted.
 	Tenant,
 }
