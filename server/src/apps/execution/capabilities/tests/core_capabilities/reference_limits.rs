@@ -15,7 +15,7 @@ async fn a_reference_set_has_no_aggregate_cap_and_configuring_never_rewrites_ver
 	let stop = worker.stop.clone();
 	let mut bindings = vec![];
 	for index in 0..2 {
-		let bytes = "東京".repeat(5).into_bytes();
+		let bytes = format!("東京資料 {index}").into_bytes();
 		let (status, added) = tus_reference(
 			&c.app,
 			&c.token,
@@ -40,7 +40,7 @@ async fn a_reference_set_has_no_aggregate_cap_and_configuring_never_rewrites_ver
 		};
 		assert_eq!(ready["extraction_state"], "ready");
 		assert!(ready["extraction"].is_null());
-		bindings.push(json!({"reference_id":added["reference"]["reference_id"],"digest":added["reference"]["digest"],"path":format!("fixture-{index}.txt")}));
+		bindings.push(added["attachment"].clone());
 	}
 	let before =
 		c.f.registry
