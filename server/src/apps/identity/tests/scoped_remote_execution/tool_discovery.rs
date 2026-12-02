@@ -53,6 +53,53 @@ fn keys(discovery: &Value) -> Vec<String> {
 
 #[rstest::rstest]
 #[tokio::test]
+async fn receiver_block_removes_a_tool_from_the_peer_agent_card_until_restored(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let receiver = node_of(&p.b).parse().unwrap();
+	let discover = async || {
+		let (status, body) = common::peer_request(
+			&p.ba,
+			(&p.a, "acme"),
+			&receiver,
+			"alice",
+			"/federation/v0.1/scoped/discover",
+			json!({"search":{}}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+		body.as_array()
+			.unwrap()
+			.iter()
+			.find(|entry| entry["id"] == "research")
+			.unwrap_or_else(|| panic!("research Agent is missing: {body}"))
+			.clone()
+	};
+	let mut revision = 1;
+	let original = discover().await;
+	let mut filtered = original.clone();
+	let bindings = filtered["config"]["bindings"].as_array_mut().unwrap();
+	let original_count = bindings.len();
+	bindings.retain(|binding| binding["kind"] != "tool" || binding["target"]["id"] != "http");
+	assert_eq!(bindings.len() + 1, original_count);
+
+	set_lists(
+		&p.b,
+		&p.a,
+		&mut revision,
+		&["registry:http/*"],
+		&["registry:http/invoke"],
+	)
+	.await;
+	assert_eq!(discover().await, filtered);
+	set_lists(&p.b, &p.a, &mut revision, &["registry:http/*"], &[]).await;
+	assert_eq!(discover().await, original);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn a_peer_discovers_the_allowance_minus_the_block_and_cannot_tell_blocked_from_unlisted(
 	#[future(awt)] scoped_pair: Pair,
 ) {
