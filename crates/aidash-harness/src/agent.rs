@@ -198,8 +198,10 @@ impl<'a> Executor<'a> {
 			) => {
 				tracing::info!(run_id = %run.id, tool = tool.name, %message, "tool call refused");
 				let message =
-					aidash_application::capabilities::input_correction::guidance(&message)
-						.map_or(message, |guidance| format!("{message}. {guidance}"));
+					match aidash_application::capabilities::input_correction::guidance(&message) {
+						Some(guidance) => format!("{message}. {guidance}"),
+						None => message,
+					};
 				return Ok(Err(message));
 			}
 			// Arguments that do not deserialize are the model's to fix, not a
