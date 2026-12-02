@@ -555,7 +555,7 @@ async fn invoke(
 		)
 		.await?;
 		if let Some(state) = saved(access, run.thread_id).await?
-			&& state.runtime.is_team()
+			&& state.is_team()
 		{
 			output["team_tasks"] = json!(
 				state
@@ -633,7 +633,7 @@ async fn invoke(
 		.filter(|p| !matches!(p, Participant::Person { .. }))
 		.collect();
 	if let [Participant::Node { node, role, .. }] = workers.as_slice()
-		&& saved.as_ref().is_none_or(|s| !s.runtime.is_team())
+		&& saved.as_ref().is_none_or(|s| !s.is_team())
 	{
 		if op == "work_handoff" {
 			let target = aidash_domain::nodes::NodeAddress::parse(node)?;
@@ -678,7 +678,7 @@ async fn invoke(
 		.iter()
 		.filter(|seat| !matches!(seat, Participant::Person { .. }))
 		.count()
-		> 1 || saved.as_ref().is_some_and(|s| s.runtime.is_team())
+		> 1 || saved.as_ref().is_some_and(|s| s.is_team())
 	{
 		return teams::conduct(access, f, run, &task, doc, team, op, &input, key).await;
 	}

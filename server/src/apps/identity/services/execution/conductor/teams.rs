@@ -20,9 +20,10 @@ pub(crate) struct Runtime {
 	conductor: Option<Uuid>,
 }
 
-impl Runtime {
+impl Saved {
 	pub(super) fn is_team(&self) -> bool {
-		self.conductor.is_some()
+		!self.runtime.members.is_empty()
+			|| (self.subnode.is_none() && self.runtime.conductor.is_some())
 	}
 }
 
@@ -184,7 +185,7 @@ pub(super) async fn conduct(
 			.work
 			.handoff(&state.document, text)
 			.map_err(refusal)?;
-		let dispatch = deliver(access, f, &mut state, run, task, key, notices, true).await?;
+		let dispatch = deliver(access, f, &mut state, run, task, key, notices).await?;
 		let result = json!({"team_wait":true,"dispatch":dispatch,"team_tasks":state.runtime.members.values().map(|m|m.task).collect::<Vec<_>>(),"wait_seconds":3600});
 		SubnodeOperationReceipt::save(
 			&mut **access.tx,
@@ -478,17 +479,21 @@ pub(super) async fn conduct(
 		key: key.into(),
 		runtime,
 	};
-	deliver(
-		management.access,
-		f,
-		&mut state,
-		run,
-		task,
-		key,
-		updates,
-		false,
-	)
-	.await?;
+	let sender = run
+		.metadata()
+		.executor_subject(f.config.deployment.as_str());
+	for (i, notice) in updates.into_iter().enumerate() {
+		deliver_local(
+			management.access,
+			f,
+			&mut state,
+			notice,
+			&sender,
+			Some(run.id),
+			format!("team-context:{}:{key}:{i}", run.id),
+		)
+		.await?;
+	}
 	persist(management.access, run.thread_id, &state).await?;
 	f.store
 		.event(
@@ -547,7 +552,6 @@ async fn deliver(
 	root: &Task,
 	key: &str,
 	notices: Vec<Notice>,
-	wake: bool,
 ) -> Result<Vec<Value>> {
 	let mut dispatch = vec![];
 	for (i, notice) in notices.into_iter().enumerate() {
@@ -586,11 +590,7 @@ async fn deliver(
 				.metadata()
 				.executor_subject(f.config.deployment.as_str()),
 			Some(sender.id),
-			format!(
-				"{}:{}:{key}:{i}",
-				if wake { "team-notice" } else { "team-context" },
-				sender.id
-			),
+			format!("team-notice:{}:{key}:{i}", sender.id),
 		)
 		.await?;
 	}
@@ -693,7 +693,8 @@ pub(super) async fn participate(
 		state
 			.document
 			.participants
-			.first()
+			.iter()
+			.find(|p| matches!(p, Participant::Agent { .. } | Participant::Draft { .. }))
 			.ok_or(Error::Forbidden)?
 			.id()
 			.to_owned()
@@ -861,7 +862,10 @@ pub(super) async fn participate(
 				_ => Vec::new(),
 			};
 			for reader in readers {
-				if reader != who && !members.contains(&reader) {
+				if reader != who
+					&& state.runtime.members.contains_key(&reader)
+					&& !members.contains(&reader)
+				{
 					members.push(reader.clone());
 					if !notices
 						.iter()
@@ -918,7 +922,7 @@ pub(super) async fn participate(
 	let task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
 		.await?
 		.ok_or(Error::Forbidden)?;
-	let dispatch = deliver(access, f, &mut state, run, &task, &key, notices, true).await?;
+	let dispatch = deliver(access, f, &mut state, run, &task, &key, notices).await?;
 	let result = if matches!(op, "ask" | "pass" | "work_return") {
 		json!({"team_wait":true,"wait_seconds":3600,"dispatch":dispatch})
 	} else {

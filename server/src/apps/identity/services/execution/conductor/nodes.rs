@@ -208,7 +208,7 @@ pub(super) async fn require_idle_on_change(
 	previous: Option<&Saved>,
 	next: &Topology,
 ) -> Result<()> {
-	let Some(previous) = previous.filter(|s| s.subnode.is_none() && !s.runtime.is_team()) else {
+	let Some(previous) = previous.filter(|s| s.subnode.is_none() && !s.is_team()) else {
 		return Ok(());
 	};
 	if serde_json::to_value(&previous.document.participants)?
