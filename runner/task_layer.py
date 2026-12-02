@@ -150,7 +150,7 @@ def inherited_lower(volume, cache, version, base, image_root, image_reference):
         return output
     source = cache / digest / 'work'
     layout = json.loads((source / 'layout.json').read_bytes())
-    for name, item in layout.items():
+    for name in layout:
         parts = name.split('/')
         if any(part in ('', '.', '..') for part in parts):
             raise ValueError('invalid inherited path')

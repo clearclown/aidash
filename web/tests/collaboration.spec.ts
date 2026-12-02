@@ -3101,40 +3101,64 @@ const namedLimits = {
   tenant_hosts: { kind: "hosts", hosts: [] },
 };
 
-test("Scratch Space shows Task layer usage, attributed changes and shared Pod refusal", async ({ page }) => {
+test("Scratch Space shows Task layer usage, attributed changes and shared Pod refusal", async ({
+  page,
+}) => {
   await setup(page, { subject: true, locale: "en-US" });
   const ended = "22222222-2222-4222-8222-222222222222";
   const running = "33333333-3333-4333-8333-333333333333";
   let cleared = false;
   await page.route("**/api/scratch-spaces**", (route) => {
     const path = new URL(route.request().url()).pathname;
-    if (path.endsWith("/limits")) return route.fulfill({ json: {
-      ...namedLimits,
-      ceilings: { ...namedLimits.ceilings, shared_pod_refusal: "isolation_unverified" },
-    } });
+    if (path.endsWith("/limits"))
+      return route.fulfill({
+        json: {
+          ...namedLimits,
+          ceilings: {
+            ...namedLimits.ceilings,
+            shared_pod_refusal: "isolation_unverified",
+          },
+        },
+      });
     if (path === boundSpace) return route.fulfill({ json: namedSpace });
-    if (path === boundSpace + "/layers") return route.fulfill({ json: [
-      ...(cleared ? [] : [{ task_id: ended, used_bytes: 1024, may_clear: true }]),
-      { task_id: running, used_bytes: null, may_clear: false },
-    ] });
+    if (path === boundSpace + "/layers")
+      return route.fulfill({
+        json: [
+          ...(cleared
+            ? []
+            : [{ task_id: ended, used_bytes: 1024, may_clear: true }]),
+          { task_id: running, used_bytes: null, may_clear: false },
+        ],
+      });
     if (path === boundSpace + "/layers/" + ended + "/system-changes")
-      return route.fulfill({ json: [{ path: "/etc/task-config", removed: false }] });
-    if (path === boundSpace + "/layers/" + ended && route.request().method() === "DELETE") {
+      return route.fulfill({
+        json: [{ path: "/etc/task-config", removed: false }],
+      });
+    if (
+      path === boundSpace + "/layers/" + ended &&
+      route.request().method() === "DELETE"
+    ) {
       cleared = true;
       return route.fulfill({ json: { sent: true } });
     }
     return route.fulfill({ json: [namedSpace] });
   });
-  await page.goto(`/settings?view=node&channel=thread-one&focus=${boundSpaceId}`);
+  await page.goto(
+    `/settings?view=node&channel=thread-one&focus=${boundSpaceId}`,
+  );
   const retained = page.getByText(ended, { exact: true }).locator("..");
   const active = page.getByText(running, { exact: true }).locator("..");
   await expect(retained).toContainText("1,024 bytes");
   await expect(active).toContainText("Size unavailable");
-  await expect(active.getByRole("button", { name: "Clear layer" })).toHaveCount(0);
+  await expect(active.getByRole("button", { name: "Clear layer" })).toHaveCount(
+    0,
+  );
   await retained.getByRole("button", { name: "System Changes" }).click();
   await expect(retained.getByText("/etc/task-config")).toBeVisible();
   await expect(page.getByLabel("Share a Pod across Tasks")).toBeDisabled();
-  await expect(page.getByText(/Shared Pods are unavailable until Task isolation/)).toBeVisible();
+  await expect(
+    page.getByText(/Shared Pods are unavailable until Task isolation/),
+  ).toBeVisible();
   await expect(page.getByText(/several Tasks can stop/)).toBeVisible();
   page.once("dialog", (dialog) => dialog.accept());
   await retained.getByRole("button", { name: "Clear layer" }).click();
