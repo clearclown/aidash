@@ -219,10 +219,12 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 		children.entry(task.parent_id).or_default().push(task);
 	}
 	let mut work = vec![root.clone()];
-	if row.has_team
-		&& let Some(team) =
-			crate::authorization::execution::conductor::saved(access, row.id).await?
-	{
+	let team = if row.has_team {
+		crate::authorization::execution::conductor::saved(access, row.id).await?
+	} else {
+		None
+	};
+	if let Some(team) = &team {
 		let sql = Query::select()
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("tasks"))
@@ -332,8 +334,13 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 		number: row.card_number,
 		title: row.title,
 		conducted: row.conducted,
-		shape: row.has_team.then(|| "one".into()),
-		participant_count: row.has_team.then_some(1),
+		shape: team
+			.as_ref()
+			.map(|t| t.document.shape.operator().name().to_owned()),
+		why: team.as_ref().map(|t| t.document.shape.why().to_owned()),
+		participant_count: team
+			.as_ref()
+			.map(|t| u32::try_from(t.document.participants.len()).unwrap_or(u32::MAX)),
 		requester: row.created_by,
 		column,
 		ending,
