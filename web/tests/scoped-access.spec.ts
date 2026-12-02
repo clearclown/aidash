@@ -11,7 +11,6 @@ import {
 import { createServer } from "node:http";
 import { KeylessFixture, serveKeyless } from "./keyless-ports";
 import { randomUUID } from "node:crypto";
-import { nativeUserData } from "./native-request";
 
 test("subject dashboard completes a conversation and clears expired access", async ({
   page,
@@ -20,39 +19,44 @@ test("subject dashboard completes a conversation and clears expired access", asy
   // The dashboard session's credential expires on its own (below), so the
   // test waits for that after its last step.
   test.setTimeout(150000);
+  const call = (name: string, args: Record<string, string>) => ({
+    role: "assistant",
+    content: null,
+    tool_calls: [
+      {
+        id: name,
+        type: "function",
+        function: { name, arguments: JSON.stringify(args) },
+      },
+    ],
+  });
+  const responses = [
+    call("human_request", { kind: "QUESTION", prompt: "Scoped confirmation" }),
+    call("goal_propose", { goal: "Deliver the confirmed answer." }),
+    { role: "assistant", content: "Scoped task completed" },
+    {
+      role: "assistant",
+      content: JSON.stringify({
+        verdict: "met",
+        reason: "The confirmed answer was delivered.",
+      }),
+    },
+  ];
   const provider = createServer(async (req, res) => {
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(Buffer.from(chunk));
-    const body = JSON.parse(Buffer.concat(chunks).toString());
-    const answered = nativeUserData(body.messages).some(
-      (entry) => entry.in_reply_to?.source === "human_request",
-    );
-    const message = answered
-      ? { role: "assistant", content: "Scoped task completed" }
-      : {
-          role: "assistant",
-          content: null,
-          tool_calls: [
-            {
-              id: "ask",
-              type: "function",
-              function: {
-                name: "human_request",
-                arguments: JSON.stringify({
-                  kind: "QUESTION",
-                  prompt: "Scoped confirmation",
-                }),
-              },
-            },
-          ],
-        };
+    for await (const chunk of req) void chunk;
+    const message = responses.shift();
+    if (!message) {
+      res.writeHead(500);
+      res.end("Unexpected model call");
+      return;
+    }
     res.writeHead(200, { "content-type": "application/json" });
     res.end(
       JSON.stringify({
         choices: [
           {
             index: 0,
-            finish_reason: answered ? "stop" : "tool_calls",
+            finish_reason: "tool_calls" in message ? "tool_calls" : "stop",
             message,
           },
         ],
@@ -207,7 +211,7 @@ test("subject dashboard completes a conversation and clears expired access", asy
     // The request becomes the description of the Thread's Root Task (#1008).
     await dialog
       .getByLabel("依頼", { exact: true })
-      .fill("Complete a tenant conversation");
+      .fill(id + "\nComplete a tenant conversation");
     await dialog.getByText("コンダクターのモデル（任意）").click();
     await dialog
       .getByRole("combobox", { name: "プロバイダーのモデルID" })
@@ -248,7 +252,10 @@ test("subject dashboard completes a conversation and clears expired access", asy
       tenant,
       subject: "alice",
     });
-    expect(scoped.conversations[0].created_by).toBe("alice");
+    expect(
+      scoped.threads.find((thread: { title: string }) => thread.title === id)
+        ?.created_by,
+    ).toBe("alice");
     // /api/state lists only pending Human Requests (#664); answered ones are paged.
     const answeredRequests = await (
       await request.get("/api/human-requests?state=answered", {
