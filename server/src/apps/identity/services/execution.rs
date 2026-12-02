@@ -2221,6 +2221,7 @@ impl WorkerAuthority {
 		};
 		let mut access = Access::under_lease(&lease).await?;
 		let mut scope = Management {
+			draft: None,
 			access: &mut access,
 			federation: f,
 			creator_authority,

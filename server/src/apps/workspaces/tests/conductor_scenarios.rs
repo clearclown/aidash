@@ -585,3 +585,75 @@ async fn only_a_reader_can_take_the_person_seat_and_receive_a_question(
 	assert_eq!(answer["answered_by"], "alice");
 	scenario.until(RunPhase::Completed).await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_draft_handoff_reserves_the_policy_and_waits_for_its_approval(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut team = document(&[]);
+	team["participants"][0]
+		.as_object_mut()
+		.unwrap()
+		.remove("agent");
+	team["participants"][0]["draft"] =
+		json!({"policy":"review","instructions":"Review totals against the receipts."});
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Verify the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the totals."})),
+		],
+	)
+	.await;
+	let (status, mut template) = common::get(
+		&scenario.app,
+		&scenario.token,
+		"/api/registry/research/1.0.0",
+	)
+	.await;
+	assert_eq!(status, 200, "{template}");
+	template["id"] = json!("review-template");
+	let (status, policy) = common::post(&scenario.app,&scenario.token,"/api/generation/acme/policies/review",json!({"expected_revision":0,"spec":{
+		"enabled":true,"template":template,"permissions":{"roles":[],"groups":[],"attributes":{}},"free_form":{},"approval_required":true,
+		"limits":{"max_agents":1,"max_concurrent":1,"max_depth":1,"token_budget":200000,"tokens_per_agent":200000,"lifetime_seconds":3600}
+	}})).await;
+	assert_eq!(status, 200, "{policy}");
+	let waiting = scenario
+		.advance_until(|r| r.recovery.handoff_task.is_some())
+		.await;
+	let (status, jobs) = common::get(
+		&scenario.app,
+		&scenario.token,
+		"/api/generation/acme/requests",
+	)
+	.await;
+	assert_eq!(status, 200, "{jobs}");
+	let jobs = jobs.as_array().unwrap();
+	assert_eq!(jobs.len(), 1);
+	let job = &jobs[0];
+	assert_eq!(
+		job["task_id"],
+		json!(waiting.recovery.handoff_task.unwrap())
+	);
+	assert_eq!(job["status"], "PENDING_APPROVAL");
+	assert_eq!(job["policy_id"], "review");
+	assert_eq!(
+		job["definition"]["config"]["instructions"],
+		"Review totals against the receipts."
+	);
+	assert_eq!(
+		scenario
+			.runtime
+			.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.len(),
+		1
+	);
+}

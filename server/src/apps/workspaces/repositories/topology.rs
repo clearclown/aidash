@@ -262,12 +262,13 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 				ids.extend(work.into_iter().map(|r| r.id));
 			}
 		}
-		if let Some(person) = saved
-			.document
-			.participants
-			.iter()
-			.find(|p| matches!(p, aidash_domain::topology::Participant::Agent { .. }))
-		{
+		if let Some(person) = saved.document.participants.iter().find(|p| {
+			matches!(
+				p,
+				aidash_domain::topology::Participant::Agent { .. }
+					| aidash_domain::topology::Participant::Draft { .. }
+			)
+		}) {
 			card.participants.push(Participant {
 				id: person.id().into(),
 				state: latest_state.unwrap_or(State::Asleep),

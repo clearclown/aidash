@@ -1449,6 +1449,7 @@ pub(crate) fn generation_assignment_scope<'a>(
 	access: &'a mut crate::authorization::access::Access,
 ) -> crate::apps::execution::generation::repositories::assignment::NativeAssignment<'a> {
 	crate::apps::execution::generation::repositories::assignment::NativeAssignment {
+		reserved_id: None,
 		runtime,
 		access,
 	}

@@ -3,6 +3,11 @@ use super::{Access, Error, Federation, Participant, Result, Rule, Violation};
 use aidash_domain::{nodes::NodeAddress, policy::SubjectKind};
 use uuid::Uuid;
 
+pub(crate) struct DraftSeat {
+	pub policy: String,
+	pub definition: aidash_domain::generation::policy::Draft,
+}
+
 async fn reader(access: &mut Access, f: &Federation, thread: Uuid, person: &str) -> Result<bool> {
 	let subject = if person == "requester" {
 		&access.identity.subject
@@ -39,7 +44,8 @@ pub(super) async fn check(
 	p: &Participant,
 	i: usize,
 	violations: &mut Vec<Violation>,
-) -> Result<()> {
+) -> Result<Option<aidash_domain::registry::Entry>> {
+	let mut template = None;
 	let mut issue = |field: &str, code, message| {
 		violations.push(Violation::new(
 			Rule::NamedEntities,
@@ -100,7 +106,16 @@ pub(super) async fn check(
 					"Choose an enabled Generation policy that permits writing an Agent.",
 				);
 			}
-			if draft.instructions.trim().is_empty()
+			if let Some(policy) = policy {
+				let mut entry = policy.spec.template;
+				entry.config["instructions"] = serde_json::json!(draft.instructions);
+				if let Some(model) = model.as_deref().and_then(super::reference) {
+					entry.config["model"] = serde_json::json!(model);
+				}
+				template = Some(entry);
+			}
+
+			if aidash_domain::nonempty(&draft.instructions, "draft instructions").is_err()
 				|| draft.instructions.len() > 65_536
 				|| draft.instructions.contains('\0')
 			{
@@ -126,7 +141,7 @@ pub(super) async fn check(
 		},
 		Participant::Agent { .. } => {}
 	}
-	Ok(())
+	Ok(template)
 }
 
 impl super::WorkerAuthority {
