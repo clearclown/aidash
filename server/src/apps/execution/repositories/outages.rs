@@ -409,6 +409,9 @@ impl PodAdmission for PodGates {
 				Err(ExecutionPodError::Remote {
 					code:
 						code @ (Code::StartupTimeout
+						| Code::AdmissionUnverified
+						| Code::AdmissionFailed
+						| Code::StartupFailed
 						| Code::VolumeAttachFailed
 						| Code::VolumeMountFailed
 						| Code::ImagePull

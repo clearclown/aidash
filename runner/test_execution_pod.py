@@ -557,7 +557,7 @@ class PodManifestTest(unittest.TestCase):
         self.assertEqual(pod['spec']['tolerations'], tolerations)
 
     def test_docker_requires_operator_authority_and_dedicated_tenant(self):
-        from execution_pod import execution_manifests
+        from execution_pod import ExecutionPodController, ExecutionPodError, execution_manifests
 
         settings = {'scratch_space_id': 'id', 'image': 'image@sha256:' + 'a' * 64, 'cpu': 2,
                     'memory_bytes': 1 << 30, 'capacity_bytes': 1 << 30, 'docker_enabled': True,
@@ -568,14 +568,14 @@ class PodManifestTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             execution_manifests(settings, config)
         config['allow_docker'] = True
-        with self.assertRaisesRegex(ValueError, 'node guard'):
+        with self.assertRaisesRegex(ExecutionPodError, 'node guard'):
             execution_manifests(settings, config)
         from unittest.mock import Mock
-        from execution_pod import ExecutionPodController
         backend = Mock()
         controller = ExecutionPodController(backend, config, admitted=True)
-        with self.assertRaisesRegex(ValueError, 'node guard'):
+        with self.assertRaisesRegex(ExecutionPodError, 'operator action required') as refused:
             controller.ensure(settings)
+        self.assertEqual(refused.exception.code, 'admission_unverified')
         backend.kube.assert_not_called()
         config['node_guard_enabled'] = True
         _, pod = execution_manifests(settings, config)

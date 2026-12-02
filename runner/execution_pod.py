@@ -358,7 +358,7 @@ def execution_manifests(settings, config):
     if docker and not config.get('allow_docker', False):
         raise ValueError('Docker execution is not permitted by the Deployment')
     if docker and not config.get('node_guard_enabled'):
-        raise ValueError('Docker execution requires the Sentry node guard')
+        raise ExecutionPodError('admission_unverified', 'Docker execution requires the Sentry node guard; operator action required')
     if docker and (not config.get('docker_runtime_class') or
                    config['docker_runtime_class'] == config['runtime_class']):
         raise ValueError('Docker requires a separate raw-socket RuntimeClass')
