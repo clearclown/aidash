@@ -41,6 +41,14 @@ struct Mark {
 	snapshot: CardTopology,
 }
 
+async fn readable(access: &mut Access, thread: Uuid) -> Result<bool> {
+	match access.allowed(thread, "thread.read").await {
+		Ok(allowed) => Ok(allowed),
+		Err(Error::Forbidden | Error::NotFound(_)) => Ok(false),
+		Err(error) => Err(error),
+	}
+}
+
 fn initial(conducted: bool) -> CardTopology {
 	CardTopology {
 		conducted,
@@ -161,7 +169,7 @@ async fn frame(
 	if let Some(links) = update["links"].as_object() {
 		for (name, value) in links {
 			if let Some(id) = value.as_str().and_then(|s| s.parse::<Uuid>().ok())
-				&& access.allowed(id, "thread.read").await?
+				&& readable(access, id).await?
 			{
 				frame
 					.thread_ids
@@ -342,7 +350,7 @@ pub(crate) async fn history(
 	if !(1..=100).contains(&limit) || query.cursor.is_some_and(|cursor| cursor < 0) {
 		return Err(Error::Invalid("Invalid history limit or cursor.".into()));
 	}
-	if !access.allowed(id, "thread.read").await? {
+	if !readable(access, id).await? {
 		return Err(Error::NotFound("Thread".into()));
 	}
 	let thread = crate::database::native::query(
@@ -358,6 +366,14 @@ pub(crate) async fn history(
 	.ok_or_else(|| Error::NotFound("Thread".into()))?;
 	let conducted = thread.try_get::<bool>("conducted")?;
 	let started_at = thread.try_get::<DateTime<Utc>>("created_at")?;
+	if !conducted {
+		return Ok(HistoryPage {
+			started_at,
+			initial: initial(false),
+			events: Vec::new(),
+			next_cursor: None,
+		});
+	}
 	if let Some(task) = super::conducted::latest_root(access, id).await?
 		&& !access.task_visible(&task).await?
 	{
@@ -408,7 +424,7 @@ pub(crate) async fn history(
 		let Some(source) = event.thread_id else {
 			continue;
 		};
-		if !access.allowed(source, "thread.read").await? {
+		if !readable(access, source).await? {
 			continue;
 		}
 		// Person-authored edits are authorized by their message below. Other

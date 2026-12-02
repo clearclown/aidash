@@ -37,6 +37,13 @@ fn document(tools: &[&str]) -> Value {
 		"shape":{"one":"worker","why":"standard"},"threads":[],"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"standard"})
 }
 
+async fn tick(worker: &Harness) {
+	// A child activation may still be inside the scheduler's coalescing window.
+	if !worker.worker_once().await.unwrap() {
+		tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+	}
+}
+
 impl Scenario {
 	async fn open(
 		fixture: &common::ApplicationFixture,
@@ -139,10 +146,7 @@ impl Scenario {
 				run.phase(),
 				run.error
 			);
-			// Task-return activations coalesce for two seconds before becoming claimable.
-			if !worker.worker_once().await.unwrap() {
-				tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-			}
+			tick(&worker).await;
 		}
 		panic!("Conductor did not reach the expected state");
 	}
@@ -470,7 +474,7 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 		if active["participants"][0]["current_work"].is_null() {
 			break;
 		}
-		assert!(worker.worker_once().await.unwrap());
+		tick(&worker).await;
 	}
 	assert!(
 		answered,
@@ -677,7 +681,7 @@ async fn three_participants_return_a_single_handoff(
 			scenario.attempts().await,
 			"Early Conductor inference"
 		);
-		assert!(worker.worker_once().await.unwrap());
+		tick(&worker).await;
 	}
 	scenario.until(RunPhase::Completed).await;
 	assert!(scenario.responses.lock().unwrap().is_empty());
@@ -895,7 +899,7 @@ async fn composed_team_returns_to_the_conductor(
 			break;
 		}
 		assert_eq!(scenario.attempts().await, count);
-		assert!(worker.worker_once().await.unwrap());
+		tick(&worker).await;
 	}
 	scenario.until(RunPhase::Completed).await;
 	assert!(scenario.responses.lock().unwrap().is_empty());
@@ -957,7 +961,7 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 			break;
 		}
 		assert_eq!(scenario.attempts().await, before);
-		assert!(worker.worker_once().await.unwrap());
+		tick(&worker).await;
 	}
 	let request = request.expect("Participant sent the Conductor its reason");
 	let mut tx = scenario
@@ -1011,7 +1015,7 @@ async fn participant_request_wakes_conductor_but_busy_member_and_undeclared_pair
 		}) {
 			break;
 		}
-		assert!(worker.worker_once().await.unwrap());
+		tick(&worker).await;
 	}
 	assert!(scenario.attempts().await > before);
 	assert_eq!(scenario.card().await["topology"]["revision"], 1);
