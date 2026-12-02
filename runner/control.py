@@ -1907,7 +1907,9 @@ class Handler(BaseHTTPRequestHandler):
             data, status = self.handle_request(), 200
         except ExecutionPodError as error:
             status = (404 if error.code in ('command_not_found', 'browser_unavailable', 'browser_not_started') else
-                      503 if error.code in ('admission_unverified', 'startup_failed', 'pod_unavailable', 'pod_updating',
+                      503 if error.code in ('queue_full', 'startup_timeout', 'volume_attach_failed', 'volume_mount_failed',
+                                            'image_missing', 'image_unauthorized', 'image_pull', 'crash_loop',
+                                            'unschedulable', 'node_lost', 'admission_unverified', 'startup_failed', 'pod_unavailable', 'pod_updating',
                                             'change_log_unavailable') else 409)
             data = {'code': error.code, 'message': error.message}
         except Rejected as error:

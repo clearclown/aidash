@@ -503,6 +503,48 @@ class ExecutionPodError(RuntimeError):
         self.message = message
 
 
+class PodStartupWait(ExecutionPodError):
+    """The allocation can still recover; retain the Pod and its Kubernetes backoff."""
+
+
+def startup_problem(pod, events):
+    """Use only evidence belonging to the current UID. Never expose container logs or image credentials."""
+    status = pod.get('status', {})
+    uid = pod['metadata']['uid']
+    events = sorted((e for e in events if e.get('involvedObject', {}).get('uid') == uid and e.get('type') == 'Warning'),
+                    key=lambda e: e.get('lastTimestamp') or e.get('eventTime') or e.get('metadata', {}).get('creationTimestamp', ''),
+                    reverse=True)
+    if status.get('reason') == 'NodeLost' or any(
+            c.get('type') == 'Ready' and c.get('reason') == 'NodeStatusUnknown' for c in status.get('conditions', [])):
+        return 'node_lost', 'Waiting for node recovery or eviction', 900, 'operator', 1
+    for container in [*status.get('initContainerStatuses', []), *status.get('containerStatuses', [])]:
+        waiting = container.get('state', {}).get('waiting', {})
+        if waiting.get('reason') in ('ImagePullBackOff', 'ErrImagePull', 'InvalidImageName'):
+            for event in events:
+                if event.get('reason') != 'Failed':
+                    continue
+                message = event.get('message', '').lower()
+                count = event.get('count', 1)
+                if any(w in message for w in ('unauthorized', 'access denied', 'authentication required')):
+                    return 'image_unauthorized', 'Registry authorization failed', 0, 'operator', count
+                if any(w in message for w in ('not found', 'manifest unknown', 'invalid reference format')):
+                    return 'image_missing', 'The configured image is unavailable', 0, 'manager', count
+            return 'image_pull', 'Kubernetes is retrying the image pull', 86400, 'operator', 1
+        if waiting.get('reason') == 'CrashLoopBackOff':
+            return 'crash_loop', 'Container startup repeatedly failed', 0, 'operator', container.get('restartCount', 1)
+    for event in events:
+        reason = event.get('reason')
+        count = event.get('count', 1)
+        if reason == 'FailedAttachVolume' or 'multi-attach' in event.get('message', '').lower():
+            return 'volume_attach_failed', 'Waiting for Kubernetes to attach the volume', 900, 'operator', count
+        if reason == 'FailedMount':
+            return 'volume_mount_failed', 'Kubernetes could not mount the Scratch Space volume', 600, 'operator', count
+    if any(c.get('type') == 'PodScheduled' and c.get('reason') == 'Unschedulable'
+           for c in status.get('conditions', [])):
+        return 'unschedulable', 'Waiting for a node with capacity', 1800, 'operator', 1
+    return None
+
+
 class ExecutionPodController:
     """Serialize scratch Pod and persistent claim creation on the control node."""
 
@@ -656,6 +698,7 @@ class ExecutionPodController:
         with self.lock:
             state = json.loads(path.read_bytes())
             state['admitted_pod_uid'] = uid
+            state.pop('startup_problem', None)
             save(path, state)
 
     def _clear_admitted_uid(self, scratch_space_id, expected_uid=None):
@@ -680,6 +723,86 @@ class ExecutionPodController:
         result = self.backend.kube(['get', kind, name, '-o', 'json', '--ignore-not-found'])
         return json.loads(result.stdout) if result.stdout.strip() else None
 
+    def _crash_capacity(self, settings, pod, slots):
+        """Carry OOM pressure across replacement allocations, counting each Pod exit once."""
+        import json
+        import time
+        from control import save, scratch_resource_name
+
+        name = scratch_resource_name(settings['scratch_space_id'])
+        path = self.backend.root / 'execution-v2-spaces' / (name + '.json')
+        now = time.time()
+        with self.lock:
+            if not path.exists():
+                return {}
+            state = json.loads(path.read_bytes())
+            history = [e for e in state.get('pod_crashes', []) if e['at'] >= now - 3600]
+            capacity = state.get('oom_capacity', {})
+            metadata = (pod or {}).get('metadata', {})
+            status = (pod or {}).get('status', {})
+            terminated = next((c.get('state', {}).get('terminated') for c in status.get('containerStatuses', [])
+                               if c.get('name') == 'execution'), None)
+            uid = metadata.get('uid')
+            if (uid and terminated and (terminated.get('exitCode') != 0 or terminated.get('reason') == 'OOMKilled')
+                    and state.get('last_crashed_uid') != uid):
+                reason = 'oom' if terminated.get('reason') == 'OOMKilled' else 'container_exit'
+                history.append(dict(at=now, cause=reason, uid=uid, exit_code=terminated.get('exitCode')))
+                if reason == 'oom':
+                    prior = min(slots, capacity.get('slots', slots) + int(max(0, now - capacity.get('at', now)) // 300))
+                    capacity = dict(at=now, slots=max(1, prior // 2))
+                    state['oom_capacity'] = capacity
+                state.update(last_crashed_uid=uid, pod_crashes=history)
+                if sum(e['cause'] == reason for e in history) >= 3:
+                    state['crash_action'] = {'cause': reason, 'asked': 'manager' if reason == 'oom' else 'operator',
+                                             'at': now}
+                save(path, state)
+            if capacity and capacity['slots'] + int(max(0, now - capacity['at']) // 300) < slots:
+                return {'aidash.run/oom-slots': str(capacity['slots']), 'aidash.run/oom-at': str(capacity['at'])}
+            return {}
+
+    def _check_startup_problem(self, name, pod, settings):
+        import json
+        import time
+        from control import save, scratch_resource_name
+
+        uid = pod.get('metadata', {}).get('uid')
+        if not uid:
+            return
+        reply = self.backend.kube(['get', 'events', '-o', 'json', '--field-selector',
+                                   'involvedObject.kind=Pod,involvedObject.uid=' + uid], check=False)
+        events = json.loads(reply.stdout or b'{}').get('items', []) if not reply.returncode else []
+        problem = startup_problem(pod, events)
+        if problem is None:
+            return
+        cause, message, threshold, owner, count = problem
+        scratch = settings['scratch_space_id']
+        path = self.backend.root / 'execution-v2-spaces' / (scratch_resource_name(scratch) + '.json')
+        now = time.time()
+        with self.lock:
+            state = json.loads(path.read_bytes())
+            prior = state.get('startup_problem', {})
+            since = prior.get('since', now) if prior.get('cause') == cause else now
+            ask = now >= since + threshold and count >= {
+                'image_missing': 2, 'image_unauthorized': 2, 'crash_loop': 3}.get(cause, 1)
+            problem = dict(uid=uid, cause=cause, since=since, asked=owner if ask else None, count=count,
+                           recreate_uid=prior.get('recreate_uid') if prior.get('cause') == cause else None)
+            recreate = (cause == 'volume_mount_failed' and count >= 2 and problem['recreate_uid'] in (None, uid)
+                        and not pod['metadata'].get('deletionTimestamp')
+                        and not state.get('guard') and not state.get('admitted_pod_uid'))
+            if recreate:
+                problem['recreate_uid'] = uid
+            state['startup_problem'] = problem
+            save(path, state)
+        if recreate:
+            # Delete only a Pod that never passed its guard. The UID precondition
+            # also fences a lost API reply from deleting a later replacement.
+            endpoint = '/api/v1/namespaces/' + self.config['namespace'] + '/pods/' + name
+            self.backend.kube(['delete', '--raw', endpoint, '-f', '-'],
+                              json.dumps({'preconditions': {'uid': uid}}).encode())
+        if ask:
+            message += '; ' + owner + ' action required'
+        raise PodStartupWait(cause, message)
+
     def _admit_pod(self, name, settings):
         import time
 
@@ -687,6 +810,7 @@ class ExecutionPodController:
             gate = self.admit_locks.setdefault(name, Lock())
         with gate:
             deadline = time.monotonic() + 120
+            next_diagnosis = 0
             while time.monotonic() < deadline:
                 pod = self._get('pod', name)
                 if not pod:
@@ -698,6 +822,10 @@ class ExecutionPodController:
                 metadata = pod.get('metadata', {})
                 epoch = int(metadata.get('annotations', {}).get('aidash.run/epoch', '0'))
                 node = pod.get('spec', {}).get('nodeName')
+                if status.get('phase') == 'Pending' and time.monotonic() >= next_diagnosis:
+                    if not any('running' in c.get('state', {}) for c in status.get('initContainerStatuses', [])):
+                        self._check_startup_problem(name, pod, settings)
+                    next_diagnosis = time.monotonic() + 5
                 if not metadata.get('uid') or not node or epoch < 1:
                     time.sleep(.2)
                     continue
@@ -729,7 +857,10 @@ class ExecutionPodController:
                                            "from pathlib import Path;Path('/helpers/.guard-ready').touch()"])
                     return
                 time.sleep(.2)
-            raise ExecutionPodError('startup_timeout', 'Execution Pod did not reach the admission gate')
+            refusal = self._claim_refusal(name)
+            if refusal:
+                raise ExecutionPodError('volume_unprovisionable', volume_refusal(settings, refusal))
+            raise PodStartupWait('startup_timeout', 'Waiting for the Execution Pod admission gate')
 
     def _verify_running_pod(self, name, settings):
         import json
@@ -1029,8 +1160,13 @@ print(json.dumps(r))'''
             if quantity_bytes(current) != settings['capacity_bytes']:
                 raise ExecutionPodError('capacity_mismatch', 'Scratch Space capacity differs from the existing claim')
         existing_pod = self._get('pod', name)
+        pod['metadata']['annotations'].update(self._crash_capacity(settings, existing_pod,
+            int(pod['metadata']['annotations']['aidash.run/command-slots'])))
         if existing_pod:
             status = existing_pod.get('status', {})
+            if status.get('reason') == 'NodeLost' or any(c.get('reason') == 'NodeStatusUnknown'
+                                                        for c in status.get('conditions', [])):
+                self._check_startup_problem(name, existing_pod, settings)
             execution = next((item for item in status.get('containerStatuses', [])
                               if item.get('name') == 'execution'), {})
             if status.get('phase') in ('Failed', 'Succeeded') or 'terminated' in execution.get('state', {}):
@@ -1077,14 +1213,22 @@ print(json.dumps(r))'''
             return self._pod_receipt(name, settings['image'])
         try:
             self._admit_pod(name, settings)
-            # Readiness includes scheduling and image pull. START_LIMIT_SECONDS bounds failed-start retries.
-            self.backend.kube(['wait', '--for=condition=Ready', 'pod/' + name, '--timeout=1800s'], timeout=1810)
+            try:
+                self.backend.kube(['wait', '--for=condition=Ready', 'pod/' + name, '--timeout=5s'], timeout=15)
+            except RuntimeError:
+                waiting = self._get('pod', name)
+                if waiting and waiting.get('status', {}).get('phase') in ('Pending', 'Running'):
+                    self._check_startup_problem(name, waiting, settings)
+                    raise PodStartupWait('startup_timeout', 'Waiting for Execution Pod readiness') from None
+                raise
             admitted_uid = self._verify_running_pod(name, settings)
             verified = self._get('pod', name)
             uid = verified.get('metadata', {}).get('uid') if verified else None
             if not uid or uid != admitted_uid:
                 raise ExecutionPodError('admission_failed', 'Verified Pod identity changed')
             self._set_admitted_uid(settings['scratch_space_id'], uid)
+        except PodStartupWait:
+            raise
         except ExecutionPodError:
             try:
                 self.stop(settings['scratch_space_id'])
@@ -1715,6 +1859,9 @@ print(json.dumps(r))'''
                 raise ExecutionPodError('admission_unverified', 'Waiting for a current Execution Pod usage sample') from error
             self.room_samples[scratch_id] = uid, time.monotonic() + 1, sample
         limit = int(annotations['aidash.run/command-slots'])
+        if 'aidash.run/oom-at' in annotations:
+            recovered = int(max(0, time.time() - float(annotations['aidash.run/oom-at'])) // 300)
+            limit = min(limit, int(annotations['aidash.run/oom-slots']) + recovered)
         running = self.foreground_jobs.get(scratch_id, 0)
         memory = 100 * sample['memory_bytes'] // sample['memory_limit']
         threads = 100 * sample['threads'] // sample['process_limit']

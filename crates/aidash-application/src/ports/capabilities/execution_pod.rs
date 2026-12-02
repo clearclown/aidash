@@ -27,6 +27,14 @@ pub enum ExecutionPodErrorCode {
 	SettingsMismatch,
 	StartupFailed,
 	StartupTimeout,
+	VolumeAttachFailed,
+	VolumeMountFailed,
+	ImageMissing,
+	ImageUnauthorized,
+	ImagePull,
+	CrashLoop,
+	Unschedulable,
+	NodeLost,
 	StopFailed,
 	CommandInterrupted,
 	RequestRejected,
@@ -81,6 +89,14 @@ impl ExecutionPodErrorCode {
 			| PodInterrupted
 			| PurgeUnconfirmed
 			| StartupFailed
+			| VolumeAttachFailed
+			| VolumeMountFailed
+			| ImageMissing
+			| ImageUnauthorized
+			| ImagePull
+			| CrashLoop
+			| Unschedulable
+			| NodeLost
 			| StartupTimeout
 			| StopFailed
 			| CommandInterrupted
@@ -134,6 +150,14 @@ impl From<&str> for ExecutionPodErrorCode {
 			"purge_unsupported" => Self::PurgeUnsupported,
 			"settings_mismatch" => Self::SettingsMismatch,
 			"startup_failed" => Self::StartupFailed,
+			"volume_attach_failed" => Self::VolumeAttachFailed,
+			"volume_mount_failed" => Self::VolumeMountFailed,
+			"image_missing" => Self::ImageMissing,
+			"image_unauthorized" => Self::ImageUnauthorized,
+			"image_pull" => Self::ImagePull,
+			"crash_loop" => Self::CrashLoop,
+			"unschedulable" => Self::Unschedulable,
+			"node_lost" => Self::NodeLost,
 			"startup_timeout" => Self::StartupTimeout,
 			"stop_failed" => Self::StopFailed,
 			"command_interrupted" => Self::CommandInterrupted,
@@ -184,6 +208,14 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 			Self::PurgeUnsupported => "purge_unsupported",
 			Self::SettingsMismatch => "settings_mismatch",
 			Self::StartupFailed => "startup_failed",
+			Self::VolumeAttachFailed => "volume_attach_failed",
+			Self::VolumeMountFailed => "volume_mount_failed",
+			Self::ImageMissing => "image_missing",
+			Self::ImageUnauthorized => "image_unauthorized",
+			Self::ImagePull => "image_pull",
+			Self::CrashLoop => "crash_loop",
+			Self::Unschedulable => "unschedulable",
+			Self::NodeLost => "node_lost",
 			Self::StartupTimeout => "startup_timeout",
 			Self::StopFailed => "stop_failed",
 			Self::CommandInterrupted => "command_interrupted",

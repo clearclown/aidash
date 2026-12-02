@@ -875,6 +875,55 @@ class ScratchCapacityTest(unittest.TestCase):
         controller._verify_running_pod = Mock()
         return controller
 
+    def test_mount_recovery_uses_one_uid_fenced_recreate_and_persists_the_escalation(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from execution_pod import PodStartupWait
+
+        issued = []
+        pod = {'metadata': {'uid': 'first'}, 'status': {'phase': 'Pending'}}
+        def kube(args, data=None, **kwargs):
+            if args[:2] == ['get', 'events']:
+                event = {'involvedObject': {'uid': pod['metadata']['uid']}, 'type': 'Warning',
+                         'reason': 'FailedMount', 'message': 'Mount failed', 'count': 2}
+                return SimpleNamespace(stdout=json.dumps({'items': [event]}).encode(), returncode=0)
+            issued.append(json.loads(data))
+            return SimpleNamespace(stdout=b'', returncode=0)
+
+        controller = self._controller(kube)
+        controller.touch_space('s')
+        name = scratch_resource_name('s')
+        for uid, now, asked in [('first', 1, False), ('replacement', 602, True)]:
+            pod['metadata']['uid'] = uid
+            with patch('time.time', return_value=now), self.assertRaises(PodStartupWait) as caught:
+                controller._check_startup_problem(name, pod, self.SETTINGS)
+            self.assertEqual(caught.exception.code, 'volume_mount_failed')
+            self.assertEqual('operator' in caught.exception.message, asked)
+        self.assertEqual(issued, [{'preconditions': {'uid': 'first'}}])
+
+    def test_oom_recovery_halves_the_live_cap_once_per_allocation(self):
+        from unittest.mock import patch
+        controller = self._controller(None)
+        controller.touch_space('s')
+        pod = {'metadata': {'uid': 'one'}, 'status': {'containerStatuses': [
+            {'name': 'execution', 'state': {'terminated': {'reason': 'OOMKilled', 'exitCode': 137}}}]}}
+        with patch('time.time', return_value=100):
+            for _ in range(2):
+                reduced = controller._crash_capacity(self.SETTINGS, pod, 8)
+                self.assertEqual(reduced['aidash.run/oom-slots'], '4')
+        with patch('time.time', return_value=700):
+            pod['metadata']['uid'] = 'two'
+            reduced = controller._crash_capacity(self.SETTINGS, pod, 8)
+            self.assertEqual(reduced['aidash.run/oom-slots'], '3')
+        with patch('time.time', return_value=2200):
+            self.assertEqual(controller._crash_capacity(self.SETTINGS, None, 8), {})
+
+    def test_admission_ignores_events_for_an_old_allocation(self):
+        from execution_pod import startup_problem
+        stale = [{'type': 'Warning', 'involvedObject': {'uid': 'old'}, 'reason': 'FailedMount'}]
+        self.assertIsNone(startup_problem({'metadata': {'uid': 'new'}, 'status': {'phase': 'Pending'}}, stale))
+
     def test_a_claim_over_the_cluster_quota_is_refused_with_its_reason(self):
         from types import SimpleNamespace
         from execution_pod import ExecutionPodError
