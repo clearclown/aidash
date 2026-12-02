@@ -587,7 +587,7 @@ pub(crate) async fn deleted_threads(
 
 /// Which Duties a list reads.
 pub(crate) enum Filter<'a> {
-	Thread(Uuid),
+	Thread(Uuid, Option<Uuid>),
 	/// The person's own Duties, and those waiting for them to take over
 	/// as the named successor.
 	Mine(&'a str),
@@ -601,11 +601,16 @@ pub(crate) async fn list(
 ) -> Result<Vec<Duty>> {
 	let query = DutyRecord::objects().filter(DutyRecord::field_tenant().eq(tenant.to_owned()));
 	let query = match filter {
-		Filter::Thread(thread) => query.filter(
-			DutyRecord::field_thread_id()
+		Filter::Thread(thread, owner) => {
+			let related = DutyRecord::field_thread_id()
 				.eq(thread)
-				.or(DutyRecord::field_origin_thread_id().eq(Some(thread))),
-		),
+				.or(DutyRecord::field_origin_thread_id().eq(Some(thread)));
+			let related = match owner {
+				Some(id) => related.or(DutyRecord::field_id().eq(id)),
+				None => related,
+			};
+			query.filter(related)
+		}
 		Filter::Mine(subject) => query.filter(
 			DutyRecord::field_requester()
 				.eq(subject.to_owned())
@@ -1049,7 +1054,7 @@ pub(crate) enum Stop<'a> {
 	/// and only their Requester resumes them.
 	Flow(&'a [Uuid]),
 	/// Their fixed Thread was deleted.
-	Thread(Uuid),
+	Thread(Uuid, Option<Uuid>),
 	/// The Tenant was deleted.
 	Tenant,
 }

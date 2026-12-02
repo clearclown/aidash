@@ -519,7 +519,13 @@ impl DutyScope for Adapter<'_> {
 	async fn list(&mut self, listing: Listing) -> aidash_application::Result<Vec<Duty>> {
 		let (tenant, subject) = (tenant(self.access), self.subject().to_owned());
 		let filter = match listing {
-			Listing::Thread(thread) => Filter::Thread(thread),
+			Listing::Thread(thread) => {
+				let resource = self.access.thread(thread).await?;
+				Filter::Thread(
+					thread,
+					serde_json::from_value(resource.attributes["duty_id"].clone())?,
+				)
+			}
 			Listing::Mine => Filter::Mine(&subject),
 			Listing::Tenant => Filter::Tenant,
 		};
@@ -1627,6 +1633,7 @@ pub async fn agent_tool(
 	};
 	let mut access = Access::begin(store, &identity).await?;
 	let result: Result<Value> = async {
+		let run_thread = access.thread(run.thread_id).await?;
 		let mut scope = Adapter {
 			access: &mut access,
 			store,
@@ -1652,7 +1659,8 @@ pub async fn agent_tool(
 		let own = |duty: &Duty| -> Result<()> {
 			if duty.requester == requester
 				&& (duty.thread_id == run.thread_id
-					|| duty.origin_thread_id == Some(run.thread_id))
+					|| duty.origin_thread_id == Some(run.thread_id)
+					|| run_thread.attributes["duty_id"] == json!(duty.id))
 			{
 				Ok(())
 			} else {

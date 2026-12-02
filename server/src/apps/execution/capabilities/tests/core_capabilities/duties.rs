@@ -482,6 +482,24 @@ async fn a_policy_on_a_duty_id_answers_the_same_on_a_read_and_in_lists(
 	let hidden_card: Uuid = serde_json::from_value(started["thread_id"].clone()).unwrap();
 	let hidden_root: Uuid = serde_json::from_value(started["task_id"].clone()).unwrap();
 	let participant_thread = entry_run(&c, hidden_root).await.thread_id;
+	for thread in [hidden_card, participant_thread] {
+		let (status, rows) = request(
+			&c.app,
+			&c.token,
+			"GET",
+			&format!("/api/threads/{thread}/duties"),
+			Value::Null,
+		)
+		.await;
+		assert_eq!(status, 200, "{rows}");
+		assert!(
+			rows.as_array()
+				.unwrap()
+				.iter()
+				.any(|row| row["id"] == json!(hidden)),
+			"{rows}"
+		);
+	}
 	let mut policy = c.policy.clone();
 	policy["policies"].as_array_mut().unwrap().push(json!({
 		"id": "hide-one-duty",
