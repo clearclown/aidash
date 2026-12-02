@@ -100,6 +100,7 @@ impl<'a> Wire<'a> {
 pub(crate) struct Expansion<'a> {
 	wires: Vec<Wire<'a>>,
 	pub(crate) members: Names<'a>,
+	pub(crate) replaced_slots: Names<'a>,
 	pub(crate) entries: Names<'a>,
 	pub(crate) exits: Names<'a>,
 	// A declaration survives even when a substitution removes its only pair.
@@ -110,11 +111,16 @@ fn names(v: &[String]) -> Names<'_> {
 	v.iter().map(String::as_str).collect()
 }
 impl<'a> Expansion<'a> {
+	#[cfg(test)]
+	pub(crate) fn round_sources(&self) -> impl Iterator<Item = &Rc<str>> {
+		self.rounds.keys()
+	}
 	pub(crate) fn edges(&self) -> impl Iterator<Item = &Edge<'a>> {
 		self.wires.iter().flat_map(|w| &w.edges)
 	}
 	fn absorb(&mut self, other: Self) {
 		self.members.extend(other.members);
+		self.replaced_slots.extend(other.replaced_slots);
 		self.wires.extend(other.wires);
 		self.rounds.extend(other.rounds);
 	}
@@ -143,7 +149,7 @@ impl<'a> Expansion<'a> {
 			.collect()
 	}
 	#[cfg(test)]
-	pub(super) fn from_threads(threads: &'a [Thread]) -> Self {
+	pub(crate) fn from_threads(threads: &'a [Thread], back: Option<Endpoints<'_>>) -> Self {
 		let wires = threads
 			.iter()
 			.map(|t| {
@@ -160,7 +166,13 @@ impl<'a> Expansion<'a> {
 							source: "/shape".into(),
 							via: vec![],
 							traffic,
-							class: Class::Ordinary,
+							class: if traffic == Traffic::Pass
+								&& back == Some([a.as_str(), b.as_str()])
+							{
+								Class::Back(1)
+							} else {
+								Class::Ordinary
+							},
 						});
 					}
 				}
@@ -209,6 +221,12 @@ impl<'a> Expansion<'a> {
 
 pub(crate) fn expand<'a>(doc: &'a Topology, c: &mut Check<'_>) -> Expansion<'a> {
 	let e = Builder { doc, c }.shape(&doc.shape, "/shape");
+	for (i, p) in doc.participants.iter().enumerate() {
+		if e.replaced_slots.contains(p.id()) {
+			c.error(Rule::Form,"replaced_slot_declared",format!("/participants/{i}/id"),
+				format!("Remove {:?} from participants. This substitute place is replaced and its replacement does not use that identifier.",p.id()));
+		}
+	}
 	let mut backs: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
 	for edge in e.edges().filter(|e| matches!(e.class, Class::Back(_))) {
 		backs.entry(&edge.source).or_default().insert(edge.pair);
@@ -621,14 +639,16 @@ impl<'a> Builder<'a, '_, '_> {
 		e
 	}
 
-	fn replace(&mut self, base: &mut Expansion<'a>, id: &str, child: Expansion<'a>, path: &str) {
+	fn replace(&mut self, base: &mut Expansion<'a>, id: &'a str, child: Expansion<'a>, path: &str) {
 		if !base.members.remove(id) {
 			self.c.error(
 				Rule::Form,
 				"missing_slot",
 				format!("{path}/replace"),
-				"Replace a Participant occurring inside the in shape.",
+				"Choose a place that occurs inside the in shape.",
 			);
+		} else if !child.members.contains(id) {
+			base.replaced_slots.insert(id);
 		}
 		if child.entries.is_empty() || child.exits.is_empty() {
 			self.c.error(

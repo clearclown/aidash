@@ -12,7 +12,7 @@ use crate::topology::{
 };
 use proptest::prelude::*;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 fn s(key: &str, value: Value) -> Value {
 	json!({key:value,"why":"standard"})
@@ -34,7 +34,7 @@ fn wire(d: &mut Topology) {
 		d,
 		&mut Check {
 			kinds,
-			errors: vec![],
+			..Check::default()
 		},
 	);
 	d.threads = e.threads();
@@ -309,13 +309,7 @@ fn substituted_edges_keep_the_original_region_and_the_rewrite_path() {
 		&["a"],
 		&["c"],
 	));
-	let e = expand(
-		&d,
-		&mut Check {
-			kinds: BTreeMap::new(),
-			errors: vec![],
-		},
-	);
+	let e = expand(&d, &mut Check::default());
 	let back = e
 		.edges()
 		.find(|e| matches!(e.class, Class::Back(2)))
@@ -329,7 +323,7 @@ fn substituted_edges_keep_the_original_region_and_the_rewrite_path() {
 }
 
 #[test]
-fn known_gap_claim_one_overlay_can_create_an_ordinary_ask_cycle() {
+fn overlay_that_creates_an_ordinary_ask_cycle_is_refused() {
 	let d1 = checked(doc(star("a", "b"), &["a", "b"], &["a"], &["a"]));
 	let d2 = checked(doc(star("b", "a"), &["a", "b"], &["b"], &["b"]));
 	let mut d = doc(
@@ -345,7 +339,7 @@ fn known_gap_claim_one_overlay_can_create_an_ordinary_ask_cycle() {
 }
 
 #[test]
-fn known_gap_claim_two_a_terminal_fork_returns_before_any_participant_join() {
+fn conductor_joins_copies_returned_from_separate_exits() {
 	let ends = s("parallel", json!([one_at("b"), one_at("c")]));
 	let d = checked(doc(
 		s("series", json!([one_at("a"), ends])),
@@ -359,7 +353,7 @@ fn known_gap_claim_two_a_terminal_fork_returns_before_any_participant_join() {
 }
 
 #[test]
-fn known_gap_claim_one_a_fully_replaced_slot_must_be_declared_but_cannot_be_reached() {
+fn a_fully_replaced_slot_is_not_a_participant() {
 	let mut d = doc(
 		s(
 			"substitute",
@@ -370,16 +364,20 @@ fn known_gap_claim_one_a_fully_replaced_slot_must_be_declared_but_cannot_be_reac
 		&["b"],
 	);
 	wire(&mut d);
-	assert!(
-		validate(&d, &STAGE_THREE)
-			.iter()
-			.any(|e| e.rule == Rule::Reachability)
+	let errors = validate(&d, &STAGE_THREE);
+	assert_eq!(errors.len(), 1);
+	assert_eq!(
+		(errors[0].rule, errors[0].code, errors[0].path.as_str()),
+		(Rule::Form, "replaced_slot_declared", "/participants/0/id")
 	);
+	assert!(errors[0].message.contains("Remove"));
 	d.participants.remove(0);
+	assert!(parse(&serde_json::to_string(&d).unwrap(), &STAGE_THREE).is_ok());
+	d.participants.clear();
 	assert!(
 		validate(&d, &STAGE_THREE)
 			.iter()
-			.any(|e| e.code == "unknown_participant")
+			.any(|e| e.path == "/shape/substitute/with/one" && e.code == "unknown_participant")
 	);
 }
 
@@ -454,7 +452,7 @@ fn people_receive_notes_and_nodes_stay_in_two_party_threads() {
 }
 
 #[test]
-fn known_gap_claim_two_asked_work_can_start_a_fresh_round_budget() {
+fn asked_work_cannot_pass_around_a_ring_to_its_asker() {
 	let mut d = doc(
 		s("overlay", json!([ring(&["a", "b"], 1), star("a", "b")])),
 		&["a", "b"],
@@ -462,7 +460,10 @@ fn known_gap_claim_two_asked_work_can_start_a_fresh_round_budget() {
 		&["a"],
 	);
 	wire(&mut d);
-	assert!(validate(&d, &STAGE_THREE).is_empty());
+	let errors = validate(&d, &STAGE_THREE);
+	assert_eq!(errors.len(), 1);
+	assert_eq!(errors[0].code, "ask_passes_to_asker");
+	assert!(errors[0].message.contains("b → a"));
 	let r = run(&d, 1, 1);
 	assert!(!r.all_returned);
 	assert!(r.recursive_asks.contains(&("a".to_owned(), "b".to_owned())));
@@ -534,7 +535,7 @@ fn parse_reports_the_first_failing_stage_when_expansion_finds_errors_for_several
 }
 
 #[test]
-fn known_gap_claim_two_a_loop_continuation_can_return_its_copies_separately() {
+fn conductor_joins_copies_from_a_loop_continuation() {
 	// Shrunk by the nested generator. Replacing the first stage makes the
 	// loop exit both pass back and pass to c on each enabled traversal.
 	let shape = s(
@@ -551,14 +552,155 @@ fn known_gap_claim_two_a_loop_continuation_can_return_its_copies_separately() {
 }
 
 #[test]
-fn known_gap_claim_two_a_loop_can_repeat_an_outstanding_ask() {
+fn asked_work_cannot_pass_around_a_loop_to_its_asker() {
 	// Shrunk by the nested generator. Asked work passes from b back to
 	// a, which starts another ask while the original invocation waits.
 	let shape = lp(s("overlay", json!([chain(&["a", "b"]), star("a", "b")])), 2);
-	let d = checked(doc(shape, &["a", "b"], &["a"], &["b"]));
+	let mut d = doc(shape, &["a", "b"], &["a"], &["b"]);
+	wire(&mut d);
+	assert!(
+		validate(&d, &STAGE_THREE)
+			.iter()
+			.any(|e| e.code == "ask_passes_to_asker")
+	);
 	let early = run(&d, 0, 1);
 	assert!(early.all_returned && early.waiting.is_empty());
 	let r = run(&d, 2, 1);
 	assert!(!r.all_returned && r.waiting.contains("a"));
 	assert!(r.recursive_asks.contains(&("a".to_owned(), "b".to_owned())));
+}
+
+fn expanded_agent_document(shape: Value) -> Topology {
+	let mut d = doc(shape, &[], &[], &[]);
+	let e = expand(&d, &mut Check::default());
+	let participants = e
+		.members
+		.iter()
+		.map(|id| serde_json::from_value(agent(id)).unwrap())
+		.collect();
+	let entries = e.entries.iter().map(|id| id.to_string()).collect();
+	let exits = e.exits.iter().map(|id| id.to_string()).collect();
+	d.threads = e.threads();
+	d.participants = participants;
+	d.entry_points = entries;
+	d.exit_points = exits;
+	d
+}
+
+#[test]
+fn all_saved_round_stalls_are_rejected_and_the_simulator_reproduces_them() {
+	let saved = include_str!("compositions/ask-return-wirings.jsonl");
+	assert_eq!(saved.lines().count(), 21);
+	for line in saved.lines() {
+		let d = expanded_agent_document(serde_json::from_str(line).unwrap());
+		let v = validate(&d, &STAGE_THREE);
+		assert!(
+			v.iter().any(|v| v.code == "ask_passes_to_asker"),
+			"{v:?} {line}"
+		);
+		let r = run(&d, 2, 1);
+		assert!(
+			!r.all_returned && !r.waiting.is_empty() && !r.passed_to_asker.is_empty(),
+			"{r:?} {line}"
+		);
+	}
+}
+
+#[test]
+fn a_round_can_take_asked_work_to_a_join_waiting_for_the_asker() {
+	let base = s(
+		"series",
+		json!([
+			s("parallel", json!([ring(&["a", "d"], 1), one_at("b")])),
+			one_at("c")
+		]),
+	);
+	let d = expanded_agent_document(s("overlay", json!([base, star("b", "d")])));
+	let errors = validate(&d, &STAGE_THREE);
+	assert_eq!(errors.len(), 1, "{errors:?}");
+	assert_eq!(errors[0].code, "ask_round_join_stall");
+	for name in ["\"b\"", "\"d\"", "\"c\""] {
+		assert!(errors[0].message.contains(name));
+	}
+	let r = run(&d, 1, 1);
+	assert!(!r.all_returned && r.waiting.contains("c") && r.passed_to_asker.is_empty());
+}
+
+#[test]
+fn a_round_can_repeat_an_ancestor_ask_without_passing_to_the_immediate_asker() {
+	let base = s(
+		"substitute",
+		json!({"in":ring(&["a","c"],1),"replace":"a","with":star("a","b")}),
+	);
+	let d = expanded_agent_document(s("overlay", json!([base, star("b", "c")])));
+	let errors = validate(&d, &STAGE_THREE);
+	assert!(
+		errors.iter().all(|v| v.code == "recursive_round_ask"),
+		"{errors:?}"
+	);
+	assert!(
+		errors
+			.iter()
+			.any(|v| v.message.contains("b asks c passes back to a"))
+	);
+	let r = run(&d, 1, 1);
+	assert!(!r.all_returned && !r.recursive_asks.is_empty() && r.passed_to_asker.is_empty());
+}
+
+#[test]
+fn the_pass_witness_names_each_hop_even_through_a_bounded_back_pair() {
+	let d = expanded_agent_document(s(
+		"overlay",
+		json!([ring(&["x", "y", "p"], 1), star("x", "y")]),
+	));
+	let errors = validate(&d, &STAGE_THREE);
+	assert!(
+		errors
+			.iter()
+			.any(|v| v.code == "ask_passes_to_asker" && v.message.contains("y → p → x"))
+	);
+}
+
+#[test]
+fn a_peer_can_finish_after_passing_to_its_asker_but_the_handoff_is_forbidden() {
+	let d = expanded_agent_document(s(
+		"overlay",
+		json!([
+			ring(&["a", "b"], 1),
+			s("mesh", json!({"members":["a","b"]}))
+		]),
+	));
+	let errors = validate(&d, &STAGE_THREE);
+	assert!(errors.iter().any(|v| v.code == "ask_passes_to_asker"));
+	let r = run(&d, 1, 1);
+	assert!(r.all_returned && r.waiting.is_empty() && !r.passed_to_asker.is_empty());
+}
+
+#[test]
+fn substitution_places_are_scoped_to_the_input_and_live_replacements_require_declaration() {
+	let inner = s(
+		"substitute",
+		json!({"in":chain(&["a","b"]),"replace":"a","with":one_at("c")}),
+	);
+	let outer = s(
+		"substitute",
+		json!({"in":inner,"replace":"c","with":one_at("d")}),
+	);
+	let d = expanded_agent_document(outer);
+	assert_eq!(
+		d.participants.iter().map(|p| p.id()).collect::<Vec<_>>(),
+		["b", "d"]
+	);
+	assert!(parse(&serde_json::to_string(&d).unwrap(), &STAGE_THREE).is_ok());
+	let mut kept = expanded_agent_document(s(
+		"substitute",
+		json!({"in":one_at("a"),"replace":"a","with":one_at("a")}),
+	));
+	assert!(validate(&kept, &STAGE_THREE).is_empty());
+	kept.participants.clear();
+	assert!(
+		validate(&kept, &STAGE_THREE)
+			.iter()
+			.any(|v| v.code == "unknown_participant" && v.path == "/shape/substitute/with/one")
+	);
 }

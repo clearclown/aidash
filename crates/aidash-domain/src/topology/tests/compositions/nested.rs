@@ -1,5 +1,5 @@
 //! Generate the expression independently of the expander. Materialize its
-//! Threads for the composition conjectures; the fixed examples check the
+//! Threads to compare admission with execution; the fixed examples check the
 //! expander against hand-written expectations.
 use super::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
@@ -32,28 +32,18 @@ fn plans() -> impl Strategy<Value = Plan> {
 struct Part {
 	shape: Value,
 	ids: BTreeSet<String>,
-	valid: bool,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Claim {
-	Closure,
-	Completion,
-	Copies,
 }
 #[derive(Default, Debug)]
 struct Audit {
-	seek: Option<Claim>,
-	disagreements: BTreeSet<(String, String)>,
 	depth: usize,
 	kinds: BTreeSet<String>,
-	composed: BTreeMap<String, usize>,
-	rejected: BTreeMap<(String, String), usize>,
 	accepted: usize,
-	terminal_fork: usize,
-	recursive: usize,
-	stalled: usize,
-	clause_refused_but_finished: usize,
-	clause_refused_and_stalled: usize,
+	refused: usize,
+	accepted_stalled: usize,
+	refused_completed: usize,
+	refused_legal: usize,
+	structural_completed: usize,
+	disagreements: BTreeSet<String>,
 }
 impl Audit {
 	fn build(
@@ -68,7 +58,7 @@ impl Audit {
 			*next += 1;
 			format!("p{next}")
 		}
-		let (shape, ids, eligible): (Value, BTreeSet<String>, bool) = match p {
+		let (shape, ids): (Value, BTreeSet<String>) = match p {
 			Plan::Leaf(k) => {
 				let b = fresh(next);
 				let c = fresh(next);
@@ -96,12 +86,12 @@ impl Audit {
 						vec![&id, &b, &c],
 					),
 				};
-				(shape, ids.into_iter().cloned().collect(), true)
+				(shape, ids.into_iter().cloned().collect())
 			}
 			Plan::Series(left, right)
 			| Plan::Parallel(left, right)
 			| Plan::Substitute(left, right, _) => {
-				let l = self.build(left, id.clone(), next, depth + 1)?;
+				let mut l = self.build(left, id.clone(), next, depth + 1)?;
 				let slot = l.ids.iter().nth(*next % l.ids.len()).unwrap().clone();
 				let r_id = if matches!(p, Plan::Substitute(_, _, true)) {
 					slot.clone()
@@ -117,15 +107,15 @@ impl Audit {
 						json!({"in":l.shape,"replace":slot,"with":r.shape}),
 					),
 				};
-				(
-					shape,
-					l.ids.union(&r.ids).cloned().collect(),
-					l.valid && r.valid,
-				)
+				if matches!(p, Plan::Substitute(..)) {
+					l.ids.remove(&slot);
+				}
+				l.ids.extend(r.ids);
+				(shape, l.ids)
 			}
 			Plan::Loop(body) => {
 				let b = self.build(body, id, next, depth + 1)?;
-				(lp(b.shape, 2), b.ids, b.valid)
+				(lp(b.shape, 2), b.ids)
 			}
 			Plan::Overlay(body, layer_kind) => {
 				let b = self.build(body, id.clone(), next, depth + 1)?;
@@ -147,7 +137,7 @@ impl Audit {
 						json!({"members":[a,z],"entry_points":[a],"exit_points":[a]}),
 					),
 				};
-				(s("overlay", json!([b.shape, layer])), b.ids, b.valid)
+				(s("overlay", json!([b.shape, layer])), b.ids)
 			}
 		};
 		let key = shape
@@ -160,13 +150,7 @@ impl Audit {
 		self.kinds.insert(key.clone());
 		let ids_ref: Vec<_> = ids.iter().map(String::as_str).collect();
 		let mut d = doc(shape.clone(), &ids_ref, &[], &[]);
-		let e = expand(
-			&d,
-			&mut Check {
-				kinds: BTreeMap::new(),
-				errors: vec![],
-			},
-		);
+		let e = expand(&d, &mut Check::default());
 		let entries = e.entries.iter().map(|id| id.to_string()).collect();
 		let exits = e.exits.iter().map(|id| id.to_string()).collect();
 		d.threads = e.threads();
@@ -174,80 +158,57 @@ impl Audit {
 		d.exit_points = exits;
 		let errors = validate(&d, &STAGE_THREE);
 		let valid = errors.is_empty();
-		if eligible {
-			*self.composed.entry(key.clone()).or_default() += 1;
-			for code in errors.iter().map(|e| e.code).collect::<BTreeSet<_>>() {
-				*self
-					.rejected
-					.entry((key.clone(), code.to_owned()))
-					.or_default() += 1;
-			}
-			if self.seek == Some(Claim::Closure) {
-				prop_assert!(
-					errors
-						.iter()
-						.all(|v| v.rule == Rule::SimplePassing || v.code == "ask_join_stall"),
-					"composition of valid inputs: {shape}, failures: {errors:?}"
-				);
-			}
+		let mut completes = true;
+		let mut legal = true;
+		let mut schedules = Vec::new();
+		for rounds in [0, 2] {
+			let r = run(&d, rounds, 1);
+			let finished = r.all_returned && r.waiting.is_empty();
+			completes &= finished;
+			legal &= finished && r.passed_to_asker.is_empty() && r.invalid_rounds.is_empty();
+			schedules.push(
+				json!({"rounds":rounds, "complete":finished, "passed_to_asker":r.passed_to_asker,"invalid_rounds":r.invalid_rounds}),
+			);
 		}
-		if !valid && errors.iter().all(|e| e.code == "ask_join_stall") {
-			for round_limit in [0, 2] {
-				let r = run(&d, round_limit, 1);
-				if r.all_returned && r.waiting.is_empty() {
-					self.clause_refused_but_finished += 1;
-					self.disagreements.insert((
-						format!("refused_complete_rounds_{round_limit}"),
-						shape.to_string(),
-					));
-				} else {
-					self.clause_refused_and_stalled += 1;
-				}
-			}
-		}
+		let codes: BTreeSet<_> = errors.iter().map(|e| e.code).collect();
 		if valid {
 			self.accepted += 1;
-			for round_limit in [0, 2] {
-				let r = run(&d, round_limit, 1);
-				if self.seek == Some(Claim::Completion) {
-					prop_assert!(
-						r.all_returned && r.waiting.is_empty(),
-						"accepted {shape}, rounds {round_limit}, outcome {r:?}"
-					);
+			if !legal {
+				self.accepted_stalled += 1;
+			}
+		} else {
+			self.refused += 1;
+			if completes {
+				self.refused_completed += 1;
+				if legal {
+					self.refused_legal += 1;
 				}
-				if self.seek == Some(Claim::Copies) {
-					prop_assert_eq!(
-						r.unjoined_forks,
-						0,
-						"accepted {}, rounds {}",
-						shape,
-						round_limit
-					);
+				if errors
+					.iter()
+					.any(|e| !matches!(e.rule, Rule::Carriers | Rule::Cycles))
+				{
+					self.structural_completed += 1;
 				}
-				if r.unjoined_forks > 0 {
-					self.terminal_fork += 1;
-				}
-				if !r.all_returned || !r.waiting.is_empty() {
-					self.disagreements.insert((
-						format!("accepted_stalled_rounds_{round_limit}"),
-						shape.to_string(),
-					));
-					if !r.recursive_asks.is_empty() {
-						self.recursive += 1;
-					} else {
-						self.stalled += 1;
-					}
-				}
-				// Every unreturned hand-over must have an observable holder.
-				prop_assert!(r.all_returned || !r.waiting.is_empty(), "{d:?} {r:?}");
 			}
 		}
-		Ok(Part { shape, ids, valid })
+		if valid != completes || (valid && !legal) {
+			self.disagreements
+				.insert(json!({"shape":shape,"codes":codes,"schedules":schedules}).to_string());
+		}
+		prop_assert_eq!(
+			valid,
+			legal,
+			"wiring {}, validator {:?}, simulations {:?}",
+			shape,
+			codes,
+			schedules
+		);
+		Ok(Part { shape, ids })
 	}
 }
 
 #[test]
-fn audit_both_composition_conjectures_on_reproducible_nested_inputs() {
+fn compare_every_generated_composition_against_work_and_copy_returns() {
 	let report = RefCell::new(Audit::default());
 	let mut runner = TestRunner::new_with_rng(
 		Config {
@@ -266,42 +227,10 @@ fn audit_both_composition_conjectures_on_reproducible_nested_inputs() {
 		})
 		.unwrap();
 	let mut audit = report.into_inner();
-	for (class, wiring) in std::mem::take(&mut audit.disagreements) {
-		eprintln!(
-			"TOPOLOGY_DISAGREEMENT {}",
-			json!({"outcome":class,"shape":serde_json::from_str::<Value>(&wiring).unwrap()})
-		);
+	for wiring in std::mem::take(&mut audit.disagreements) {
+		eprintln!("COMPOSITION_COMPARISON {wiring}");
 	}
-	eprintln!("Nested composition audit {audit:?}");
+	eprintln!("Nested comparison {audit:?}");
 	assert!(audit.depth >= 4 && audit.kinds.len() == 12 && audit.accepted > 512);
-	assert!(audit.terminal_fork > 0);
-}
-
-#[test]
-fn shrink_counterexamples_to_the_unrestricted_conjectures() {
-	use proptest::test_runner::TestError;
-	for claim in [Claim::Closure, Claim::Copies, Claim::Completion] {
-		let mut runner = TestRunner::new_with_rng(
-			Config {
-				cases: 1024,
-				failure_persistence: None,
-				..Config::default()
-			},
-			TestRng::deterministic_rng(RngAlgorithm::ChaCha),
-		);
-		let result = runner.run(&plans(), |plan| {
-			Audit {
-				seek: Some(claim),
-				..Audit::default()
-			}
-			.build(&plan, "root".into(), &mut 0, 1)?;
-			Ok(())
-		});
-		match result {
-			Err(TestError::Fail(reason, smallest)) => {
-				eprintln!("Shrunk {claim:?}: {smallest:?} -> {reason}")
-			}
-			other => panic!("Expected a concrete counterexample for {claim:?}, got {other:?}"),
-		}
-	}
+	assert_eq!(audit.accepted_stalled, 0);
 }

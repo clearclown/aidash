@@ -128,12 +128,14 @@ pub fn parse(input: &str, host: &Support<'_>) -> Result<Topology, Vec<Violation>
 	}
 }
 
+#[derive(Default)]
 pub(super) struct Check<'a> {
 	pub kinds: BTreeMap<&'a str, ParticipantKind>,
+	pub(super) slots: BTreeSet<&'a str>,
 	pub errors: Vec<Violation>,
 }
 
-impl Check<'_> {
+impl<'a> Check<'a> {
 	pub fn error(
 		&mut self,
 		rule: Rule,
@@ -163,7 +165,7 @@ impl Check<'_> {
 		}
 	}
 	fn reference(&mut self, name: &str, path: String) {
-		if !self.kinds.contains_key(name) {
+		if !self.kinds.contains_key(name) && !self.slots.contains(name) {
 			self.error(
 				Rule::Form,
 				"unknown_participant",
@@ -197,7 +199,7 @@ impl Check<'_> {
 			self.reference(id, format!("{path}/moderator"));
 		}
 	}
-	fn shape(&mut self, shape: &Shape, path: &str, host: &Support<'_>) {
+	fn shape(&mut self, shape: &'a Shape, path: &str, host: &Support<'_>) {
 		self.why(shape.why(), format!("{path}/why"));
 		let op = shape.operator();
 		if !host.operators.contains(&op) {
@@ -283,8 +285,11 @@ impl Check<'_> {
 				}
 			}
 			Shape::Substitute { substitute, .. } => {
+				let introduced = self.slots.insert(&substitute.replace);
 				self.shape(&substitute.r#in, &format!("{path}/substitute/in"), host);
-				self.reference(&substitute.replace, format!("{path}/substitute/replace"));
+				if introduced {
+					self.slots.remove(substitute.replace.as_str());
+				}
 				self.shape(&substitute.with, &format!("{path}/substitute/with"), host);
 			}
 			Shape::Loop { r#loop: body, .. } => {
@@ -305,10 +310,7 @@ pub fn validate(doc: &Topology, host: &Support<'_>) -> Vec<Violation> {
 }
 
 fn form<'a>(doc: &'a Topology, host: &Support<'_>) -> Check<'a> {
-	let mut c = Check {
-		kinds: BTreeMap::new(),
-		errors: vec![],
-	};
+	let mut c = Check::default();
 	let mut ids = BTreeSet::new();
 	for (i, p) in doc.participants.iter().enumerate() {
 		let path = format!("/participants/{i}");
@@ -445,11 +447,8 @@ fn every_missing_thread_has_its_own_complete_repair() {
         {"id":"a-b","participants":["a","b"],"writers":["b","a"],"ask":[["a","b"]],"pass":[],"why":"x"},
         {"id":"board","participants":["b","c","d"],"writers":["b"],"ask":[],"pass":[["b","d"]],"wake":{"moderator":"b"},"why":"x"}
     ])).unwrap();
-	let expected = Expansion::from_threads(&threads);
-	let mut check = Check {
-		kinds: BTreeMap::new(),
-		errors: vec![],
-	};
+	let expected = Expansion::from_threads(&threads, None);
+	let mut check = Check::default();
 	expected.compare(&doc, &mut check);
 	let repairs: Vec<Value> = check
 		.errors

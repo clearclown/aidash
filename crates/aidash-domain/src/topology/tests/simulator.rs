@@ -47,6 +47,8 @@ struct Invocation {
 #[derive(Debug)]
 pub(super) struct Outcome {
 	pub(super) all_returned: bool,
+	pub(super) invalid_rounds: BTreeSet<String>,
+	pub(super) passed_to_asker: BTreeSet<(String, String)>,
 	pub(super) waiting: BTreeSet<String>,
 	pub(super) recursive_asks: BTreeSet<(String, String)>,
 	pub(super) unjoined_forks: usize,
@@ -59,6 +61,7 @@ struct Simulation<'a> {
 	doc: &'a Topology,
 	max_rounds: u64,
 	peer_budget: usize,
+	passed_to_asker: BTreeSet<(String, String)>,
 	recursive_asks: BTreeSet<(String, String)>,
 	peer_uses: BTreeMap<(usize, usize), usize>,
 	notices: BTreeMap<String, usize>,
@@ -240,6 +243,14 @@ impl Simulation<'_> {
 					self.tickets[piece.ticket].copies += targets.len() - 1;
 				}
 				for (to, back) in targets {
+					if let Some(caller) = self.tickets[piece.ticket].asker
+						&& self.active[caller].holder == to
+					{
+						self.passed_to_asker.insert((
+							self.doc.participants[holder].id().to_owned(),
+							self.doc.participants[to].id().to_owned(),
+						));
+					}
 					let mut copy = piece.clone();
 					for path in back {
 						*copy.rounds.entry(path.clone()).or_default() += 1;
@@ -283,7 +294,7 @@ pub(super) fn run(doc: &Topology, max_rounds: u64, peer_budget: usize) -> Outcom
 		doc,
 		&mut Check {
 			kinds,
-			errors: vec![],
+			..Check::default()
 		},
 	);
 	let mut classes: BTreeMap<_, Vec<_>> = BTreeMap::new();
@@ -335,9 +346,26 @@ pub(super) fn run(doc: &Topology, max_rounds: u64, peer_budget: usize) -> Outcom
 			}
 		}
 	}
+	// A budget can drive a round only if the written routes give that
+	// region one distinct return transition. Keep this separate from
+	// whether executing the remaining transitions happens to terminate.
+	let mut backs: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+	for (from, r) in routes.iter().enumerate() {
+		for (to, class, region) in &r.passes {
+			if matches!(class, Class::Back(_)) {
+				backs.entry(region).or_default().insert((from, *to));
+			}
+		}
+	}
+	let invalid_rounds = expanded
+		.round_sources()
+		.filter(|p| backs.get(p).map_or(0, BTreeSet::len) != 1)
+		.map(ToString::to_string)
+		.collect();
 	let mut s = Simulation {
 		max_rounds,
 		peer_budget,
+		passed_to_asker: BTreeSet::new(),
 		recursive_asks: BTreeSet::new(),
 		peer_uses: BTreeMap::new(),
 		notices: BTreeMap::new(),
@@ -379,6 +407,8 @@ pub(super) fn run(doc: &Topology, max_rounds: u64, peer_budget: usize) -> Outcom
 		.map(|i| doc.participants[i].id().to_owned())
 		.collect();
 	Outcome {
+		invalid_rounds,
+		passed_to_asker: s.passed_to_asker,
 		recursive_asks: s.recursive_asks,
 		unjoined_forks: s.forks.iter().filter(|&&n| n != 0).count(),
 		notices: s.notices,
