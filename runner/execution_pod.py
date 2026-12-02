@@ -1817,6 +1817,7 @@ print(json.dumps(r))'''
             record = self._read_command(operation_id)
             result = {key: record[key] for key in ('operation_id', 'scratch_space_id', 'run_id',
                       'status', 'background', 'pod_uid', 'outcome', 'exit_code', 'stdout', 'stderr', 'truncated',
+                      'accepted_at', 'running_at', 'terminal_at',
                       'error_code', 'message', 'session_replaced', 'output_fetched_at', 'left_running', 'stop_reason', 'output_tail',
                       'stop_pending') if key in record}
             if record.get('time_limited') and record['status'] == 'interrupted' and background_end_pending(record):

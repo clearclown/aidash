@@ -845,3 +845,8 @@ and `aidash_outage_oldest_seconds{kind}` to monitor incidents. Check
 With `executionAlerts.enabled`, a shared Outage lasting thirty minutes
 also raises an alert. The metrics carry aggregate counts, and the
 administrator endpoint carries the per-incident details.
+
+The histogram `aidash_command_admission_wait_seconds` measures the first
+queue-full refusal through the first journaled admission receipt. Commands
+admitted immediately contribute zero. Runner journal times `running_at` and
+`terminal_at` measure execution separately.

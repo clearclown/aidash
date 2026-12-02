@@ -461,8 +461,16 @@ async fn submit(
 					| ExecutionPodErrorCode::AdmissionUnverified
 					| ExecutionPodErrorCode::PodUpdating
 			);
-			if !unsent {
-				let mut result = operation.result.clone();
+			if code == ExecutionPodErrorCode::QueueFull
+				&& current.result["admission_wait_since"].is_null()
+			{
+				let mut result = current.result.clone();
+				result["admission_wait_since"] = json!(now());
+				repository
+					.save(operation.id, &current.state, &current.state, &result)
+					.await?;
+			} else if !unsent {
+				let mut result = current.result.clone();
 				result
 					.as_object_mut()
 					.expect("submitted operation")

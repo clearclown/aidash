@@ -15,7 +15,13 @@ pub(crate) fn initialize_recorder() -> Result<PrometheusHandle> {
 	RECORDER
 		.get_or_init(|| {
 			PrometheusBuilder::new()
-				.install_recorder()
+				.set_buckets_for_metric(
+					metrics_exporter_prometheus::Matcher::Full(
+						"aidash_command_admission_wait_seconds".into(),
+					),
+					&[0.01, 0.1, 0.5, 1.0, 3.0, 10.0, 30.0, 60.0, 300.0, 1800.0],
+				)
+				.and_then(PrometheusBuilder::install_recorder)
 				.map_err(|error| format!("metrics recorder: {error}"))
 		})
 		.clone()
