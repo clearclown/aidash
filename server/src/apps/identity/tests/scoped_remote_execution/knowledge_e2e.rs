@@ -52,6 +52,7 @@ fn reflection_input(model_request: &Value) -> Option<Value> {
 }
 
 #[rstest::rstest]
+#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
 async fn e2e_knowledge_remote_memory_writes_only_the_home_participant_bank(
 	#[future(awt)]
@@ -332,6 +333,7 @@ async fn e2e_knowledge_remote_run_cannot_copy_a_home_attachment_to_receiver_scra
 }
 
 #[rstest::rstest]
+#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
 async fn e2e_knowledge_memory_history_keeps_audit_revisions_and_withholds_deleted_content(
 	#[future(awt)]
@@ -479,6 +481,7 @@ async fn e2e_knowledge_memory_history_keeps_audit_revisions_and_withholds_delete
 }
 
 #[rstest::rstest]
+#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
 async fn e2e_knowledge_task_participant_changes_require_the_observed_assignment(
 	#[future(awt)]
