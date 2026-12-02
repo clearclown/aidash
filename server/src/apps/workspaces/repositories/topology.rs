@@ -267,7 +267,10 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 					if latest_state.is_none() || (current.is_none() && !task.status.is_terminal()) {
 						latest_state = Some(state(access, work.first()).await?);
 					}
-					if current.is_none() && !task.status.is_terminal() {
+					if current.is_none()
+						&& !task.status.is_terminal()
+						&& (member.is_none() || saved.runtime.work.unfinished(person.id()))
+					{
 						current = Some(Work {
 							id: task.id,
 							title: task.title.clone(),

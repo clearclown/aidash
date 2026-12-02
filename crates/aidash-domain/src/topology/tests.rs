@@ -433,3 +433,39 @@ fn routed_star_returns_to_each_asker_and_chain_keeps_the_conductors_address() {
 		}
 	}
 }
+
+#[test]
+fn routed_fixtures_deliver_every_copy_and_join_once() {
+	use std::collections::VecDeque;
+	let cases: Vec<Value> = serde_json::from_str(include_str!("tests/runtime_cases.json")).unwrap();
+	for case in cases {
+		let name = case["name"].as_str().unwrap();
+		let doc = parse(&case["document"].to_string(), &STAGE_THREE)
+			.unwrap_or_else(|v| panic!("{name}: {v:?}"));
+		let mut work = team::Work::default();
+		let mut ready: VecDeque<_> = work.handoff(&doc, "Check the report.").unwrap().into();
+		for step in case["steps"].as_array().unwrap() {
+			let from = ready
+				.pop_front()
+				.unwrap_or_else(|| panic!("{name}: no ready participant at {step}"))
+				.recipient
+				.unwrap();
+			let fields: Vec<_> = step.as_str().unwrap().split(':').collect();
+			let notices = match fields.as_slice() {
+				["ask", link, to] => work.ask(&doc, &from, &format!("link-{link}"), to, "Review"),
+				["pass"] => work.pass(&doc, &from, "Draft"),
+				["return"] => {
+					if name == "ring" {
+						assert!(work.pass(&doc, &from, "extra round").is_err());
+					}
+					work.answer(&doc, &from, "Checked")
+				}
+				_ => panic!("Invalid step {step}"),
+			}
+			.unwrap_or_else(|error| panic!("{name} {step}: {error}"));
+			ready.extend(notices);
+		}
+		assert_eq!(ready.len(), 1, "{name}");
+		assert!(ready[0].recipient.is_none(), "{name}");
+	}
+}

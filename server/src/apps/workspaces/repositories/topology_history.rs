@@ -1,6 +1,6 @@
 //! Replay pages use the event sequence as their cursor. Every Frame is
 //! projected under the current reader's lease, including historical members.
-use super::topology::{CardTopology, Participant, State, TeamDocument};
+use super::topology::{CardTopology, Conductor, Participant, State, TeamDocument};
 use crate::{Error, Result, authorization::access::Access, database::native};
 use aidash_domain::{Event, RunMetadata, Thread};
 use chrono::{DateTime, Utc};
@@ -37,7 +37,16 @@ struct Mark {
 fn initial(conducted: bool) -> CardTopology {
 	CardTopology {
 		conducted,
-		conductor: None,
+		conductor: conducted.then(|| Conductor {
+			model: None,
+			state: State::Awake,
+			goal: super::goals::Detail {
+				goal: None,
+				edits: vec![],
+				verdicts: vec![],
+			},
+			cost_nanocredits: None,
+		}),
 		topology: None,
 		participants: vec![],
 		thread_ids: Default::default(),
@@ -57,9 +66,54 @@ async fn frame(
 	access: &mut Access,
 	id: Uuid,
 	sequence: i64,
+	at: DateTime<Utc>,
 	conducted: bool,
 ) -> Result<CardTopology> {
 	let mut frame = initial(conducted);
+	if let Some(conductor) = &mut frame.conductor {
+		let root: Option<aidash_domain::Task> = crate::database::query_as(
+			&Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("thread_id").eq(Expr::value(id)))
+				.and_where(Expr::col("parent_id").is_null())
+				.and_where(Expr::col("created_at").lte(at))
+				.order_by(Alias::new("created_at"), Order::Desc)
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **access.tx)
+		.await?;
+		if let Some(task) = root
+			&& access.task_visible(&task).await?
+		{
+			conductor.model = task.task_model.clone();
+			let mut goal = super::goals::detail(&mut **access.tx, &task).await?;
+			goal.edits.retain(|e| e.edited_at <= at);
+			goal.verdicts.retain(|v| v.judged_at <= at);
+			goal.goal = goal.edits.last().and_then(|e| e.goal.clone());
+			conductor.goal = goal;
+			let event: Option<Event> = crate::database::query_as(
+				&Query::select()
+					.column(ColumnRef::Asterisk)
+					.from(Alias::new("events"))
+					.and_where(Expr::col("thread_id").eq(Expr::value(id)))
+					.and_where(Expr::col("sequence").lte(sequence))
+					.and_where(Expr::cust("data ->> 'task_id'").eq(task.id.to_string()))
+					.and_where(Expr::cust("data ->> 'phase'").is_not_null())
+					.order_by(Alias::new("sequence"), Order::Desc)
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut **access.tx)
+			.await?;
+			if let Some(e) = event
+				&& access.event_visible(&e).await?
+			{
+				conductor.state = member_state(e.data["phase"].as_str().unwrap_or(""), &e.kind);
+			}
+		}
+	}
 	let update: Option<Value> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("data"))
@@ -76,6 +130,15 @@ async fn frame(
 	let Some(update) = update else {
 		return Ok(frame);
 	};
+	if let Some(links) = update["links"].as_object() {
+		for (name, value) in links {
+			if let Some(id) = value.as_str().and_then(|s| s.parse::<Uuid>().ok())
+				&& access.allowed(id, "thread.read").await?
+			{
+				frame.thread_ids.insert(name.clone(), id);
+			}
+		}
+	}
 	let doc: aidash_domain::topology::Topology =
 		serde_json::from_value(update["document"].clone())?;
 	for person in &doc.participants {
@@ -199,7 +262,15 @@ pub(crate) async fn history(
 		let Some(source) = event.thread_id else {
 			continue;
 		};
-		if !access.allowed(source, "thread.read").await? || !access.event_visible(&event).await? {
+		if !access.allowed(source, "thread.read").await? {
+			continue;
+		}
+		// Person-authored edits are authorized by their message below. Other
+		// events inherit the run and its recorded sources.
+		let person_edit = event.kind == "topology.requested"
+			&& event.data["run_id"].is_null()
+			&& event.data["message_id"].is_string();
+		if !person_edit && !access.event_visible(&event).await? {
 			continue;
 		}
 		if let Some(message) = event.data["message_id"]
@@ -231,7 +302,7 @@ pub(crate) async fn history(
 			_ if event.data["phase"] == "FAILED" => "failure",
 			_ => "participant_state",
 		};
-		let snapshot = frame(access, id, event.sequence, conducted).await?;
+		let snapshot = frame(access, id, event.sequence, event.created_at, conducted).await?;
 		let reasons = if kind == "topology_update" {
 			snapshot
 				.topology
@@ -246,6 +317,22 @@ pub(crate) async fn history(
 		} else {
 			vec![]
 		};
+		let request = if kind == "topology_update" {
+			if let Some(request_id) = event.data["request"]
+				.as_str()
+				.and_then(|v| v.parse::<Uuid>().ok())
+			{
+				crate::authorization::execution::conductor::teams::request_message(
+					access, id, request_id,
+				)
+				.await?
+				.map(|message| message.content)
+			} else {
+				None
+			}
+		} else {
+			event.data["reason"].as_str().map(str::to_owned)
+		};
 		let summary = event.data["summary"]
 			.as_str()
 			.or_else(|| event.data["prompt"].as_str())
@@ -256,17 +343,14 @@ pub(crate) async fn history(
 			at: event.created_at,
 			kind: kind.into(),
 			summary,
-			request: event.data["request"]
-				.as_str()
-				.or_else(|| event.data["reason"].as_str())
-				.map(str::to_owned),
+			request,
 			reasons,
 			snapshot,
 		});
 	}
 	Ok(HistoryPage {
 		started_at: thread.created_at,
-		initial: initial(conducted),
+		initial: frame(access, id, 0, thread.created_at, conducted).await?,
 		events: marks,
 		next_cursor,
 	})

@@ -25,6 +25,11 @@ impl Channels {
 		let mut lease =
 			Lease::begin_message_create(&self.runtime.store, self.actor.clone(), thread).await?;
 		let result = async {
+			let card = crate::authorization::execution::conductor::teams::link_root(
+				lease.access_mut(),
+				thread,
+			)
+			.await?;
 			// Serialize Root Task selection with concurrent starts and sends.
 			let root =
 				if crate::apps::workspaces::repositories::conducted::closed(lease.tx(), thread)
@@ -58,7 +63,15 @@ impl Channels {
 				&mut attachments,
 			)
 			.await?;
-			let delivered = if let Some(root) = root.filter(|_| inserted) {
+			let delivered = if let Some(card) = card.filter(|_| inserted) {
+				crate::authorization::execution::conductor::teams::requester_note(
+					lease.access_mut(),
+					&self.runtime,
+					card,
+					&message.message,
+				)
+				.await?
+			} else if let Some(root) = root.filter(|_| inserted) {
 				posting::deliver(&self.runtime, &mut lease, root, &message).await?
 			} else {
 				false

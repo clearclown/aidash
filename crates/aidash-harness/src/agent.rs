@@ -3621,7 +3621,10 @@ connection: None,
 				}
 				if let FrameworkResult::Wait(seconds) = framework && !resumed_operation {
 					let seconds = if output["team_wait"] == true && (call.name=="work_handoff" || aidash_domain::topology::team::TOOLS.contains(&call.name.as_str())) {
-                        run.recovery.team_wait=true;
+                        run.recovery.team_wait = true;
+                        if call.name == "work_handoff" {
+                            run.recovery.team_tasks = serde_json::from_value(output["team_tasks"].clone())?;
+                        }
                         3600
                     } else if run.agent_id == aidash_domain::tool::conductor::ID && call.name == "work_handoff" {
 						run.recovery.handoff_task = Some(serde_json::from_value(output["task_id"].clone())?);
@@ -3845,14 +3848,18 @@ connection: None,
 						let ThreadEvents { mut events, dropped } = store.workspace_events(run, cursor).await?;
 						let mut returned = None;
                         if run.recovery.team_wait {
-                            let wake=inputs.iter().any(|msg| msg.seq>observed && (msg.idempotency_key.starts_with("team-notice:") || !msg.is_data));
+                            let failed = events.iter().any(|event| run.recovery.team_tasks.contains(&event.task_id)
+                                && matches!(event.status.as_str(), "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
+                            let wake = failed || inputs.iter().any(|msg| msg.seq > observed
+                                && (msg.idempotency_key.starts_with("team-notice:") || !msg.is_data));
                             if !wake {
                                 let latest=events.last().map_or(cursor,|e|e.generation);
                                 run.state=RunState::Waiting(Box::new(WaitingState::TaskWait {wake_at:chrono::Utc::now()+chrono::Duration::hours(1),cursor:latest,resume}));
                                 store.save_run(run,token,"execution.waiting_for_team").await?;
                                 return Ok(());
                             }
-                            run.recovery.team_wait=false;
+                            run.recovery.team_wait = false;
+                            run.recovery.team_tasks.clear();
                         }
 						if let Some(child) = run.recovery.handoff_task {
 							let latest = events.last().map_or(cursor, |e| e.generation);

@@ -22,6 +22,8 @@ struct Piece {
 	holder: String,
 	// None is the Conductor. A Participant may ask once per waiting turn.
 	asker: Option<String>,
+	#[serde(default)]
+	ask_thread: Option<String>,
 	rounds: BTreeMap<String, u64>,
 	message: String,
 }
@@ -38,19 +40,23 @@ impl Work {
 	}
 
 	pub fn handoff(&mut self, doc: &Topology, text: &str) -> Result<Vec<Notice>, &'static str> {
-		if !self.pieces.is_empty() {
-			return Err("A hand-over is still running.");
-		}
 		for id in &doc.entry_points {
-			self.receive(id, None, text);
+			self.receive(id, None, None, text);
 		}
 		Ok(self.wake(doc))
 	}
 
-	fn receive(&mut self, holder: &str, asker: Option<String>, text: &str) {
+	fn receive(
+		&mut self,
+		holder: &str,
+		asker: Option<String>,
+		ask_thread: Option<String>,
+		text: &str,
+	) {
 		self.pieces.push(Piece {
 			holder: holder.into(),
 			asker,
+			ask_thread,
 			rounds: BTreeMap::new(),
 			message: text.into(),
 		});
@@ -87,7 +93,7 @@ impl Work {
 			return Err("The Thread does not declare this ask pair.");
 		}
 		self.waiting.insert(from.into());
-		self.receive(to, Some(from.into()), text);
+		self.receive(to, Some(from.into()), Some(thread.into()), text);
 		Ok(self.wake(doc))
 	}
 
@@ -146,6 +152,23 @@ impl Work {
 			.retain(|p| p.holder != from || !p.message.is_empty());
 		self.pieces.extend(next);
 		Ok(self.wake(doc))
+	}
+
+	pub fn return_links(&self, holder: &str) -> BTreeMap<String, BTreeSet<String>> {
+		let mut links = BTreeMap::<String, BTreeSet<String>>::new();
+		for p in self
+			.pieces
+			.iter()
+			.filter(|p| p.holder == holder && p.message.is_empty())
+		{
+			if let (Some(thread), Some(asker)) = (&p.ask_thread, &p.asker) {
+				links
+					.entry(thread.clone())
+					.or_default()
+					.insert(asker.clone());
+			}
+		}
+		links
 	}
 
 	pub fn answer(
@@ -362,4 +385,83 @@ pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 		}
 	}
 	names
+}
+
+/// Identify an edited unit whose rationale was carried over verbatim. Shape
+/// children have their own rationale and are compared independently.
+pub fn stale_reason(old: &Topology, new: &Topology) -> Option<String> {
+	fn shape_units(
+		value: &serde_json::Value,
+		path: &str,
+		out: &mut BTreeMap<String, (serde_json::Value, String)>,
+	) -> serde_json::Value {
+		use serde_json::Value;
+		match value {
+			Value::Array(items) => Value::Array(
+				items
+					.iter()
+					.enumerate()
+					.map(|(i, item)| shape_units(item, &format!("{path}/{i}"), out))
+					.collect(),
+			),
+			Value::Object(fields) => {
+				let local: serde_json::Map<_, _> = fields
+					.iter()
+					.filter(|(k, _)| *k != "why")
+					.map(|(k, v)| (k.clone(), shape_units(v, &format!("{path}/{k}"), out)))
+					.collect();
+				if let Some(why) = fields.get("why").and_then(Value::as_str) {
+					let operator = local.keys().next().cloned();
+					out.insert(path.into(), (Value::Object(local), why.into()));
+					serde_json::json!(operator)
+				} else {
+					Value::Object(local)
+				}
+			}
+			other => other.clone(),
+		}
+	}
+	fn units(doc: &Topology) -> BTreeMap<String, (serde_json::Value, String)> {
+		use serde_json::json;
+		let mut units = BTreeMap::new();
+		shape_units(&json!(doc.shape), "shape", &mut units);
+		for (group, items) in [
+			("participants", json!(doc.participants)),
+			("threads", json!(doc.threads)),
+		] {
+			if let Some(items) = items.as_array() {
+				for item in items {
+					let mut value = item.clone();
+					let Some(fields) = value.as_object_mut() else {
+						continue;
+					};
+					let Some(why) = fields.remove("why") else {
+						continue;
+					};
+					let Some(id) = fields.get("id").and_then(|v| v.as_str()) else {
+						continue;
+					};
+					units.insert(
+						format!("{group}/{id}"),
+						(value, why.as_str().unwrap_or_default().into()),
+					);
+				}
+			}
+		}
+		units.insert(
+			"why_entry_exit".into(),
+			(
+				json!([doc.entry_points, doc.exit_points]),
+				doc.why_entry_exit.clone(),
+			),
+		);
+		units
+	}
+	let before = units(old);
+	units(new).into_iter().find_map(|(path, (value, reason))| {
+		before
+			.get(&path)
+			.is_some_and(|(v, r)| v != &value && r == &reason)
+			.then_some(path)
+	})
 }

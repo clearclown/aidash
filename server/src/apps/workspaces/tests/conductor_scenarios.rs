@@ -648,3 +648,73 @@ async fn graph_edit_is_a_request_and_history_starts_before_the_team(
 		1
 	);
 }
+
+#[rstest::rstest]
+#[case::tree("tree")]
+#[case::ring("ring")]
+#[case::mesh("mesh")]
+#[case::board("board")]
+#[case::parallel("parallel")]
+#[case::parallel_into_one_critic("series")]
+#[case::substituted_spoke("substitute")]
+#[case::loop_body("loop")]
+#[case::overlay("overlay")]
+#[tokio::test]
+async fn composed_team_returns_to_the_conductor(
+	#[case] name: &str,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let cases: Vec<Value> = serde_json::from_str(include_str!(concat!(
+		env!("CARGO_MANIFEST_DIR"),
+		"/../crates/aidash-domain/src/topology/tests/runtime_cases.json"
+	)))
+	.unwrap();
+	let case = cases.iter().find(|c| c["name"] == name).unwrap();
+	let mut script = vec![
+		call("goal_propose", json!({"goal":"Check the report."})),
+		call(
+			"topology_apply",
+			json!({"document":case["document"].to_string()}),
+		),
+		call("work_handoff", json!({"instruction":"Check the report."})),
+	];
+	for step in case["steps"].as_array().unwrap() {
+		let fields: Vec<_> = step.as_str().unwrap().split(':').collect();
+		script.push(match fields.as_slice() {
+			["ask", link, to] => call(
+				"ask",
+				json!({"thread":format!("link-{link}"),"to":to,"content":"Check this section."}),
+			),
+			["pass"] => call("pass", json!({"content":"Section checked."})),
+			["return"] => call("work_return", json!({"content":"Results checked."})),
+			_ => panic!("Unknown fixture step {step}"),
+		});
+	}
+	script.extend([
+		say("Results checked."),
+		say(r#"{"verdict":"met","reason":"Results checked."}"#),
+	]);
+	let scenario = Scenario::open(&fixture, false, script).await;
+	scenario.advance_until(|r| r.recovery.team_wait).await;
+	let count = scenario.attempts().await;
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	for _ in 0..200 {
+		let run = scenario
+			.runtime
+			.store
+			.run(&TEST_FIXTURE, scenario.run)
+			.await
+			.unwrap();
+		if !run.recovery.team_wait {
+			break;
+		}
+		assert_eq!(scenario.attempts().await, count);
+		assert!(worker.worker_once().await.unwrap());
+	}
+	scenario.until(RunPhase::Completed).await;
+	assert!(scenario.responses.lock().unwrap().is_empty());
+}
