@@ -7,7 +7,7 @@
 mod native_database;
 use aidash_server::apps::identity::models::{
 	AuthorizationBundle, AuthorizationCatalog, AuthorizationCatalogHistory, DemoDataLoad,
-	DemoTenant, Node, Tenant,
+	DemoReservation, DemoTenant, Node, Tenant,
 };
 use aidash_server::apps::identity::services::tenant_purge;
 use aidash_server::registry::Search;
@@ -49,10 +49,21 @@ enabled = {enabled}
 }
 
 async fn command(f: &DatabaseFixture, directory: &Path, structure: &Path) -> std::process::Output {
-	tokio::process::Command::new(env!("CARGO_BIN_EXE_manage"))
-		.arg("demo-data")
-		.arg("--from")
-		.arg(structure)
+	command_with_people(f, directory, structure, None).await
+}
+
+async fn command_with_people(
+	f: &DatabaseFixture,
+	directory: &Path,
+	structure: &Path,
+	people: Option<&Path>,
+) -> std::process::Output {
+	let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_manage"));
+	command.arg("demo-data").arg("--from").arg(structure);
+	if let Some(path) = people {
+		command.arg("--people").arg(path);
+	}
+	command
 		// The migration Job's login: it owns every table.
 		.env("DATABASE_URL", &f.owner_url)
 		.env("REINHARDT_SETTINGS_DIR", directory)
@@ -63,6 +74,157 @@ async fn command(f: &DatabaseFixture, directory: &Path, structure: &Path) -> std
 		.output()
 		.await
 		.expect("spawn manage demo-data")
+}
+
+#[rstest]
+#[tokio::test]
+async fn demo_inputs_are_validated_before_writes_and_people_load_additively(
+	#[future] database: DatabaseFixture,
+) {
+	let f = database.await;
+	let directory = tempfile::tempdir().unwrap();
+	settings(directory.path(), true);
+	let structure = write(
+		directory.path(),
+		"structure.json",
+		&json!({"tenants":[{"key":"team","label":"Demo Team"}]}),
+	);
+	let person = json!({
+		"email":"  Reserved@Example.com  ","tenant":"team","subject":"owner","role":"administrator"
+	});
+	let colleague = json!({
+		"email":"member@example.com","tenant":"team","subject":"colleague","role":"member"
+	});
+	let duplicate = json!({
+		"email":"reserved@example.com","tenant":"team","subject":"colleague","role":"member"
+	});
+	let empty = rows(&f).await;
+	let reservations = async || {
+		f.fixture(async |tx| {
+			let records = DemoReservation::objects().all().all_with_db(tx).await?;
+			Ok(records
+				.into_iter()
+				.map(|row| (row.email, (row.tenant, row.subject, row.spent_by)))
+				.collect::<BTreeMap<_, _>>())
+		})
+		.await
+	};
+	let tenant = json!({"key":"team","label":"Demo Team"});
+	for (tenants, reason) in [
+		(
+			json!([tenant, {"key":"team","label":"Other Team"}]),
+			"appears twice",
+		),
+		(
+			json!([{"key":"UpperCase","label":"Demo Team"}]),
+			"must match [a-z]",
+		),
+		(
+			json!([tenant, {"key":"other","label":"Other Team",
+				"subjects":[{"id":"guest","groups":["operators"]}]}]),
+			"group \"operators\" must be",
+		),
+		(
+			json!([tenant, {"key":"other","label":"Other Team","approvals":[
+				{"entry":{"id":"example-tool","version":"1.0.0"},"groups":[]}
+			]}]),
+			"approval of example-tool@1.0.0 names no group",
+		),
+	] {
+		let invalid = write(
+			directory.path(),
+			"invalid.json",
+			&json!({"tenants":tenants}),
+		);
+		let refused = command(&f, directory.path(), &invalid).await;
+		assert!(!refused.status.success());
+		assert!(stderr(&refused).contains(reason), "{}", stderr(&refused));
+		assert_eq!(rows(&f).await, empty);
+		assert!(reservations().await.is_empty());
+	}
+	for (override_value, field, reason) in [
+		(json!("other"), "tenant", "is not a structure key"),
+		(
+			json!("private address@example.com"),
+			"email",
+			"must have one @",
+		),
+		(json!("operator"), "role", "unknown variant"),
+	] {
+		let mut invalid = person.clone();
+		invalid[field] = override_value;
+		let people = write(
+			directory.path(),
+			"people.json",
+			&json!({"people":[colleague, invalid]}),
+		);
+		let refused = command_with_people(&f, directory.path(), &structure, Some(&people)).await;
+		let diagnostic = stderr(&refused);
+		assert!(!refused.status.success());
+		assert!(diagnostic.contains(reason), "{diagnostic}");
+		assert!(!diagnostic.contains("private address@example.com"));
+		assert_eq!(rows(&f).await, empty);
+		assert!(reservations().await.is_empty());
+	}
+	let people = write(
+		directory.path(),
+		"people.json",
+		&json!({"people":[person, duplicate]}),
+	);
+	let refused = command_with_people(&f, directory.path(), &structure, Some(&people)).await;
+	let diagnostic = stderr(&refused);
+	assert!(!refused.status.success());
+	assert!(
+		diagnostic.contains("record 2 reserves the same address twice"),
+		"{diagnostic}"
+	);
+	assert!(!diagnostic.to_lowercase().contains("reserved@example.com"));
+	assert_eq!(rows(&f).await, empty);
+	assert!(reservations().await.is_empty());
+
+	let people = write(
+		directory.path(),
+		"people.json",
+		&json!({"people":[person, colleague]}),
+	);
+	let loaded = command_with_people(&f, directory.path(), &structure, Some(&people)).await;
+	assert!(loaded.status.success(), "{}", stderr(&loaded));
+	let initial = rows(&f).await;
+	assert_eq!(initial.loads, 1);
+	let tenant = &initial.tenants["team"];
+	assert_eq!(
+		initial.policies[tenant].1["owner"]["groups"],
+		json!(["administrators"])
+	);
+	assert_eq!(
+		initial.policies[tenant].1["colleague"]["groups"],
+		json!(["members"])
+	);
+	let reserved = reservations().await;
+	assert_eq!(reserved.len(), 2);
+	assert_eq!(
+		reserved["reserved@example.com"],
+		(tenant.clone(), "owner".into(), None)
+	);
+	assert_eq!(
+		reserved["member@example.com"],
+		(tenant.clone(), "colleague".into(), None)
+	);
+
+	// Reformatting either input keeps the digest. Dropping a person from a
+	// later input must preserve the existing reservation and its subject.
+	std::fs::write(&people, json!({"people":[person, colleague]}).to_string()).unwrap();
+	let replay = command_with_people(&f, directory.path(), &structure, Some(&people)).await;
+	assert!(replay.status.success(), "{}", stderr(&replay));
+	assert!(stdout(&replay).contains("Demo data unchanged"));
+	assert_eq!(rows(&f).await, initial);
+	let smaller = write(directory.path(), "people.json", &json!({"people":[person]}));
+	let changed = command_with_people(&f, directory.path(), &structure, Some(&smaller)).await;
+	assert!(changed.status.success(), "{}", stderr(&changed));
+	let latest = rows(&f).await;
+	assert_eq!(latest.loads, 2);
+	assert_eq!(latest.policies, initial.policies);
+	assert_eq!(reservations().await, reserved);
 }
 
 fn stdout(output: &std::process::Output) -> String {
