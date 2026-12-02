@@ -317,7 +317,7 @@ async fn a_patch_whose_helper_failed_on_a_running_pod_is_never_repeated() {
 	)
 	.await;
 	assert!(
-		matches!(&result, Err(Error::Conflict(message)) if message.starts_with("FILE_HELPER_FAILED")),
+		matches!(&result, Err(error) if error.answer_may_be_lost()),
 		"{result:?}"
 	);
 	assert_eq!(runtime.calls(), ["file_patch"]);

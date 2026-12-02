@@ -844,7 +844,7 @@ if __name__ == '__main__':
         if os.environ.get('AIDASH_POD_UID') != sys.argv[3]:
             raise ValueError('Execution Pod identity changed')
         sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from files_v2 import FileService, InvalidPath, PatchReceiptUnavailable, run_bounded
+        from files_v2 import FileService, file_error, run_bounded
         try:
             request = json.loads(sys.stdin.buffer.read(2 * 1048576 + 1))
             service = FileService(SCRATCH_ROOT, '/scratch-system/file-writes')
@@ -852,12 +852,8 @@ if __name__ == '__main__':
             if operation not in ('read', 'search', 'write', 'manifest', 'patch', 'clear_thread', 'usage'):
                 raise ValueError('invalid file operation')
             result = {'result': run_bounded(service, operation, request)}
-        except PatchReceiptUnavailable as error:
-            result = {'error': {'code': 'patch_receipt_unavailable', 'message': str(error)}}
-        except InvalidPath as error:
-            result = {'error': {'code': 'invalid_path', 'message': str(error)}}
         except (ValueError, KeyError, TypeError, OSError) as error:
-            result = {'error': {'code': 'file_error', 'message': str(error)}}
+            result = {'error': file_error(error)}
         print(json.dumps(result, separators=(',', ':')))
         raise SystemExit(0)
     if len(sys.argv) == 4 and sys.argv[1] == 'python-check' and sys.argv[2] in ('docker', 'normal'):

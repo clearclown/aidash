@@ -41,8 +41,76 @@ pub enum ExecutionPodErrorCode {
 	PodProcessLimit,
 	/// The operation id was refused before the Runner accepted it.
 	CommandRefused,
+	FileNotFound,
+	InvalidFileRequest,
+	ScratchDiskFull,
+	FileTimeLimit,
+	FileIoUnavailable,
+	FileProtocolMismatch,
+	FileHelperFailed,
+	PatchReceiptUnavailable,
+	PodUpdating,
 	Unknown(String),
 }
+#[derive(Debug, PartialEq, Eq)]
+pub enum RecoveryOwner {
+	Agent,
+	Environment,
+	Person,
+}
+
+impl ExecutionPodErrorCode {
+	pub fn recovery_owner(&self) -> RecoveryOwner {
+		use ExecutionPodErrorCode::*;
+		match self {
+			InvalidPath | InvalidRequest | InvalidFileRequest | FileNotFound | ScratchDiskFull
+			| RequestRejected | CommandConflict | CommandNotFound | NotBackground
+			| PodProcessLimit | CommandRefused | PythonUnavailable => RecoveryOwner::Agent,
+			SettingsMismatch | CapacityMismatch | VolumeUnprovisionable | PurgeUnsupported => {
+				RecoveryOwner::Person
+			}
+			TerminationUnconfirmed
+			| PodUnavailable
+			| Timeout
+			| Interrupted
+			| QueueFull
+			| AdmissionFailed
+			| AdmissionUnverified
+			| ChangeLogUnavailable
+			| PodIdentityMissing
+			| PodInterrupted
+			| PurgeUnconfirmed
+			| StartupFailed
+			| StartupTimeout
+			| StopFailed
+			| CommandInterrupted
+			| RunnerUnavailable
+			| SessionReset
+			| PreviewStartFailed
+			| WatcherStartFailed
+			| WheelDiskFull
+			| RunnerDiskFull
+			| FileTimeLimit
+			| FileIoUnavailable
+			| FileProtocolMismatch
+			| FileHelperFailed
+			| PatchReceiptUnavailable
+			| PodUpdating
+			| Unknown(_) => RecoveryOwner::Environment,
+		}
+	}
+}
+
+/// A Runner dependency prevented the request from completing. A failure seen
+/// after dispatch must reconcile the durable invocation before retry.
+#[derive(Debug, thiserror::Error)]
+#[error("{code}: {message}")]
+pub struct PodOutage {
+	pub code: ExecutionPodErrorCode,
+	pub message: String,
+	pub may_have_run: bool,
+}
+
 impl From<&str> for ExecutionPodErrorCode {
 	fn from(value: &str) -> Self {
 		match value {
@@ -80,6 +148,15 @@ impl From<&str> for ExecutionPodErrorCode {
 			"wheel_disk_full" => Self::WheelDiskFull,
 			"watcher_start_failed" => Self::WatcherStartFailed,
 			"command_refused" => Self::CommandRefused,
+			"file_not_found" => Self::FileNotFound,
+			"invalid_file_request" => Self::InvalidFileRequest,
+			"scratch_disk_full" => Self::ScratchDiskFull,
+			"file_time_limit" => Self::FileTimeLimit,
+			"file_io_unavailable" => Self::FileIoUnavailable,
+			"file_protocol_mismatch" => Self::FileProtocolMismatch,
+			"file_helper_failed" => Self::FileHelperFailed,
+			"patch_receipt_unavailable" => Self::PatchReceiptUnavailable,
+			"pod_updating" => Self::PodUpdating,
 			other => Self::Unknown(other.into()),
 		}
 	}
@@ -121,6 +198,15 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 			Self::WheelDiskFull => "wheel_disk_full",
 			Self::WatcherStartFailed => "watcher_start_failed",
 			Self::CommandRefused => "command_refused",
+			Self::FileNotFound => "file_not_found",
+			Self::InvalidFileRequest => "invalid_file_request",
+			Self::ScratchDiskFull => "scratch_disk_full",
+			Self::FileTimeLimit => "file_time_limit",
+			Self::FileIoUnavailable => "file_io_unavailable",
+			Self::FileProtocolMismatch => "file_protocol_mismatch",
+			Self::FileHelperFailed => "file_helper_failed",
+			Self::PatchReceiptUnavailable => "patch_receipt_unavailable",
+			Self::PodUpdating => "pod_updating",
 			Self::Unknown(value) => value,
 		};
 		f.write_str(value)

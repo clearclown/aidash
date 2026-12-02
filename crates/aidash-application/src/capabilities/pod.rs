@@ -9,7 +9,8 @@ use crate::{
 	ports::capabilities::{
 		AcceptedOperation, OperationAdmissionScope,
 		execution_pod::{
-			CommandRequest, CommandResult, ExecutionPodError, ExecutionPodErrorCode, RunStopReason,
+			CommandRequest, CommandResult, ExecutionPodError, ExecutionPodErrorCode, PodOutage,
+			RecoveryOwner, RunStopReason,
 		},
 		pod_operations::{PodContext, PodOperation, PodOperationRepository},
 	},
@@ -375,18 +376,18 @@ pub fn tool_error(error: ExecutionPodError) -> Error {
 	match error {
 		ExecutionPodError::Remote { code, message } => {
 			let text = format!("{}: {message}", agent_code(&code.to_string()));
+			if code.recovery_owner() != RecoveryOwner::Agent {
+				return Error::Port(Box::new(PodOutage {
+					code,
+					message,
+					may_have_run: true,
+				}));
+			}
 			match code {
-				ExecutionPodErrorCode::InvalidPath
-				| ExecutionPodErrorCode::InvalidRequest
-				| ExecutionPodErrorCode::RequestRejected => Error::Invalid(text),
-				ExecutionPodErrorCode::CommandNotFound | ExecutionPodErrorCode::NotBackground => {
-					Error::NotFound(text)
-				}
-				// A file the Agent named is missing, or is not a regular file.
-				ExecutionPodErrorCode::Unknown(ref code) if code == "file_error" => {
-					Error::Invalid(text)
-				}
-				_ => Error::Conflict(text),
+				ExecutionPodErrorCode::CommandNotFound
+				| ExecutionPodErrorCode::FileNotFound
+				| ExecutionPodErrorCode::NotBackground => Error::NotFound(text),
+				_ => Error::Invalid(text),
 			}
 		}
 		ExecutionPodError::Transport(error) => error,
@@ -445,6 +446,36 @@ async fn submit(
 				.save(operation.id, &operation.state, "cancelled", &result)
 				.await?;
 			Ok(())
+		}
+		Err(ExecutionPodError::Remote { code, message })
+			if code.recovery_owner() != RecoveryOwner::Agent
+				&& code != ExecutionPodErrorCode::SessionReset =>
+		{
+			// Pre-dispatch refusals can retry the existing operation id. For
+			// any other failure, poll the receipt before another dispatch.
+			let unsent = matches!(
+				code,
+				ExecutionPodErrorCode::QueueFull
+					| ExecutionPodErrorCode::PodUnavailable
+					| ExecutionPodErrorCode::RunnerDiskFull
+					| ExecutionPodErrorCode::AdmissionUnverified
+					| ExecutionPodErrorCode::PodUpdating
+			);
+			if !unsent {
+				let mut result = operation.result.clone();
+				result
+					.as_object_mut()
+					.expect("submitted operation")
+					.remove("dispatch_pending");
+				repository
+					.save(operation.id, &operation.state, "submitted", &result)
+					.await?;
+			}
+			Err(Error::Port(Box::new(PodOutage {
+				code,
+				message,
+				may_have_run: !unsent,
+			})))
 		}
 		Err(ExecutionPodError::Remote { code, message }) => {
 			// The Runner answered, so it holds nothing for this operation.
@@ -557,6 +588,15 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 		"prepared" => {
 			if let Err(error) = ensure(&context).await {
 				return match error {
+					ExecutionPodError::Remote { code, message }
+						if code.recovery_owner() != RecoveryOwner::Agent =>
+					{
+						Err(Error::Port(Box::new(PodOutage {
+							code,
+							message,
+							may_have_run: false,
+						})))
+					}
 					ExecutionPodError::Remote { code, message } => repository
 						.save(
 							operation.id,

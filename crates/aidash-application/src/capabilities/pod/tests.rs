@@ -176,7 +176,7 @@ impl ExecutionPodRuntime for Runtime {
 		let bytes = files
 			.get(&request.path)
 			.ok_or_else(|| ExecutionPodError::Remote {
-				code: ExecutionPodErrorCode::Unknown("file_error".into()),
+				code: ExecutionPodErrorCode::FileNotFound,
 				message: "No such file".into(),
 			})?;
 		let start = (request.offset.unwrap_or(0) as usize).min(bytes.len());
@@ -592,29 +592,37 @@ async fn a_lost_submit_reply_is_resent_unchanged() {
 }
 
 #[tokio::test]
-async fn a_refused_submit_fails_without_effects() {
+async fn a_full_queue_keeps_the_operation_available_for_retry() {
 	let (repository, runtime) = repository(operation(SHELL, "prepared"));
 	runtime.reply(Err(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::QueueFull,
 		message: "too many commands".into(),
 	}));
-	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	assert!(matches!(
+		drive(&repository, Uuid::from_u128(7)).await,
+		Err(Error::Port(_))
+	));
 	let saved = repository.operation.lock().unwrap().clone();
-	assert_eq!(saved.state, "failed");
-	assert_eq!(saved.result["error"]["code"], "QUEUE_FULL");
-	assert_eq!(saved.result["effects_may_have_occurred"], false);
+	assert_eq!(saved.state, "submitted");
+	assert_eq!(saved.result["dispatch_pending"], true);
+	runtime.reply(Ok(reply("running")));
+	drive(&repository, saved.id).await.unwrap();
+	assert_eq!(repository.operation.lock().unwrap().state, "running");
 }
 
 #[tokio::test]
-async fn a_pod_that_cannot_start_fails_the_command_before_it_is_sent() {
+async fn a_pod_that_cannot_start_keeps_its_command_prepared() {
 	let (repository, runtime) = repository(operation(SHELL, "prepared"));
 	*runtime.ensure_error.lock().unwrap() = Some(ExecutionPodError::Remote {
 		code: ExecutionPodErrorCode::StartupFailed,
 		message: "image pull failed".into(),
 	});
-	drive(&repository, Uuid::from_u128(7)).await.unwrap();
+	assert!(matches!(
+		drive(&repository, Uuid::from_u128(7)).await,
+		Err(Error::Port(_))
+	));
 	assert_eq!(runtime.calls(), ["ensure"]);
-	assert_eq!(repository.operation.lock().unwrap().state, "failed");
+	assert_eq!(repository.operation.lock().unwrap().state, "prepared");
 }
 
 #[tokio::test]

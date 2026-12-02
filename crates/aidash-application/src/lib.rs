@@ -249,7 +249,12 @@ impl Error {
 	pub fn answer_may_be_lost(&self) -> bool {
 		match self {
 			Self::External(_) => true,
-			Self::Port(source) => source.is::<ports::capabilities::execution_pod::RunnerTimeout>(),
+			Self::Port(source) => {
+				source.is::<ports::capabilities::execution_pod::RunnerTimeout>()
+					|| source
+						.downcast_ref::<ports::capabilities::execution_pod::PodOutage>()
+						.is_some_and(|outage| outage.may_have_run)
+			}
 			_ => false,
 		}
 	}

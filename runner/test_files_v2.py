@@ -406,3 +406,15 @@ def test_manifest_stops_within_the_runner_response_bound(tmp_path, monkeypatch):
 
     assert manifest['truncated']
     assert 1 <= len(manifest['files']) < 10
+
+
+@pytest.mark.parametrize('error,code', [
+    (FileNotFoundError(), 'file_not_found'),
+    (OSError(28, 'full'), 'scratch_disk_full'),
+    (OSError(5, 'I/O'), 'file_io_unavailable'),
+    (KeyError('limit'), 'file_protocol_mismatch'),
+    (ValueError('invalid patch'), 'invalid_file_request'),
+])
+def test_file_error_preserves_the_cause(error, code):
+    from files_v2 import file_error
+    assert file_error(error)['code'] == code

@@ -19,6 +19,10 @@ class InvalidPath(ValueError):
     pass
 
 
+class FileTimeLimit(ValueError):
+    pass
+
+
 class PatchReceiptUnavailable(ValueError):
     pass
 
@@ -778,7 +782,7 @@ def run_bounded(service, operation, request, seconds=FILE_OPERATION_SECONDS):
     import signal
 
     def over_budget(*_):
-        raise ValueError(f'file operation exceeded its {seconds} s time budget')
+        raise FileTimeLimit(f'file operation exceeded its {seconds} s time budget')
 
     previous = signal.signal(signal.SIGALRM, over_budget)
     signal.alarm(seconds)
@@ -787,3 +791,26 @@ def run_bounded(service, operation, request, seconds=FILE_OPERATION_SECONDS):
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
+
+
+def file_error(error):
+    """Report the cause at the helper, where the filesystem errno is available."""
+    if isinstance(error, PatchReceiptUnavailable):
+        code = 'patch_receipt_unavailable'
+    elif isinstance(error, FileTimeLimit):
+        code = 'file_time_limit'
+    elif isinstance(error, InvalidPath):
+        code = 'invalid_path'
+    elif isinstance(error, FileNotFoundError):
+        return {'code': 'file_not_found',
+                'message': 'The named file does not exist. Choose an existing Scratch Space path, for example sample.txt.'}
+    elif isinstance(error, OSError) and error.errno in (errno.ENOSPC, errno.EDQUOT):
+        return {'code': 'scratch_disk_full',
+                'message': 'The Scratch Space is full. Remove unneeded files or ask its manager to increase its capacity before retrying.'}
+    elif isinstance(error, OSError):
+        code = 'file_io_unavailable'
+    elif isinstance(error, (TypeError, KeyError)):
+        code = 'file_protocol_mismatch'
+    else:
+        code = 'invalid_file_request'
+    return {'code': code, 'message': str(error)}

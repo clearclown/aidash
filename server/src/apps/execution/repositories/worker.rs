@@ -410,6 +410,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			ExecutionFailure::ProjectionRetired(reason.clone())
 		}
 		NativeError::DeciderOutage => ExecutionFailure::DeciderOutage,
+		NativeError::PodOutage(_) => ExecutionFailure::ServiceOutage("Execution Pod".into()),
 		NativeError::RunnerTimeout(_) => ExecutionFailure::ServiceOutage("Runner".into()),
 		NativeError::MediaDecoderBusy | NativeError::MediaDecodeTimeout => {
 			ExecutionFailure::ServiceOutage("Media decoder".into())
