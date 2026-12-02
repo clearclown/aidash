@@ -35,7 +35,7 @@ pub(crate) struct DutyView {
 	/// The checklist its Agent follows on every Task.
 	pub procedure: String,
 	pub goal: Option<String>,
-	pub agent: EntityRef,
+	pub agent: Option<EntityRef>,
 	pub saved_topology: Option<EntityRef>,
 	pub task_model: Option<aidash_domain::TaskModel>,
 	/// When it wakes by the clock, if it does.

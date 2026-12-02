@@ -18,6 +18,16 @@ Model Call. `registry/0105_conductor_tools` extends the PostgreSQL descriptor
 validator with the four Conductor operations. Defining a validation function
 requires SQL DDL. Reversal is refused while their descriptors are in use.
 
+For #1274, `registry/0106_saved_topologies` admits approved Topology versions
+and the Conductor's search operation. PostgreSQL requires SQL DDL to replace
+the descriptor function and the active-kind check with its historical rows
+exempt from validation. `registry/0107_saved_topology_state` records the ORM
+enum. `workspaces/0077_saved_topology` pins the choice on a conducted Thread.
+`workspaces/0078_duty_topology` adds the Duty's version reference and
+`workspaces/0079_duty_team_choice` allows a Duty with a saved Topology to omit
+the legacy Agent columns. Existing Duty rows keep their pinned Agent version,
+which the host uses to build their one-Agent team on each invocation.
+
 `knowledge/0062_thread_index_fallback` (after `knowledge/0061_keyless_openai_compatible`)
 adds `thread_index_fallback` to `memory_model_attempts` (#1132). The first
 required model attempt at each ordinal records whether optional Thread index

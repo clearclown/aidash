@@ -310,6 +310,18 @@ async fn duty_thread(c: &CoreFixture, duty: Uuid) -> Uuid {
 		.unwrap()
 }
 
+async fn entry_run(c: &CoreFixture, root: Uuid) -> aidash_domain::Run {
+	let runs = c.f.store.runs(&TEST_FIXTURE).await.unwrap();
+	let entry = runs
+		.iter()
+		.find(|run| run.task_id == root)
+		.unwrap()
+		.recovery
+		.handoff_task
+		.unwrap();
+	runs.into_iter().find(|run| run.task_id == entry).unwrap()
+}
+
 /// Ends a Duty's open Task so its next tick is not skipped as an overlap.
 async fn finish_task(c: &CoreFixture, task: Uuid) {
 	sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
@@ -340,9 +352,11 @@ async fn a_duty_works_in_its_own_thread_and_stops_when_it_is_deleted(
 	let second = pass(&c.f, next_fire_at(&c, id).await).await.unwrap();
 	assert_eq!(second.started.len(), 1, "{second:?}");
 	// Every Task the Duty started lives in its own Thread.
+	let mut cards = std::collections::BTreeSet::new();
 	for task in [first.started[0], second.started[0]] {
 		let task = c.f.store.task(&TEST_FIXTURE, task).await.unwrap();
-		assert_eq!(task.thread_id, own, "{task:?}");
+		assert_ne!(task.thread_id, own, "{task:?}");
+		assert!(cards.insert(task.thread_id));
 	}
 	let threads: Vec<Uuid> =
 		sqlx::query_scalar("SELECT thread_id FROM duty_ticks WHERE duty_id = $1")
@@ -531,7 +545,13 @@ async fn a_duty_set_back_to_the_default_mode_clears_its_threads_mode(
 	make_due(&c, id).await;
 	let first = pass(&c.f, Utc::now()).await.unwrap();
 	assert_eq!(first.started.len(), 1, "{first:?}");
-	let thread = json!({"id": duty_thread(&c, id).await});
+	let first_card =
+		c.f.store
+			.task(&TEST_FIXTURE, first.started[0])
+			.await
+			.unwrap()
+			.thread_id;
+	let thread = json!({"id":first_card});
 	assert_eq!(thread_mode(&c, &thread).await.as_deref(), Some("dont_ask"));
 	sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
 		.bind(first.started[0])
@@ -559,7 +579,14 @@ async fn a_duty_set_back_to_the_default_mode_clears_its_threads_mode(
 	let second = pass(&c.f, Utc::now()).await.unwrap();
 	// Assert: the next tick runs in the person's default, not the old mode.
 	assert_eq!(second.started.len(), 1, "{second:?}");
-	assert_eq!(thread_mode(&c, &thread).await, None);
+	let next_card =
+		c.f.store
+			.task(&TEST_FIXTURE, second.started[0])
+			.await
+			.unwrap()
+			.thread_id;
+	assert_ne!(first_card, next_card);
+	assert_eq!(thread_mode(&c, &json!({"id":next_card})).await, None);
 	c.close().await;
 }
 
@@ -630,14 +657,7 @@ async fn an_agent_registers_for_its_person_and_so_may_a_run_a_duty_started(
 	// A Run a Duty started may set up Duties too (#1012).
 	let report = pass(&c.f, next_fire_at(&c, id).await).await.unwrap();
 	assert_eq!(report.started.len(), 1, "{report:?}");
-	let scheduled =
-		c.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|candidate| candidate.task_id == report.started[0])
-			.unwrap();
+	let scheduled = entry_run(&c, report.started[0]).await;
 	let mut again = input;
 	again["title"] = json!("Set up by a Duty");
 	let created = agent_tool(&c.f, &scheduled, "call-4", "duty_create", again).await;
@@ -750,7 +770,7 @@ async fn three_failed_runs_in_a_row_pause_a_duty_and_the_bell_says_so(
 		if round == 0 {
 			// The Duty's mode is its Thread's mode for the Requester.
 			let mode: String = sqlx::query_scalar(
-				"SELECT m.mode FROM identity_thread_approval_modes m JOIN duty_ticks k ON k.thread_id = m.thread_id WHERE k.task_id = $1",
+				"SELECT m.mode FROM identity_thread_approval_modes m JOIN tasks t ON t.thread_id = m.thread_id WHERE t.id = $1",
 			)
 			.bind(task)
 			.fetch_one(c.f.store.pool.fixture_driver())
@@ -2745,14 +2765,7 @@ async fn a_hard_limit_on_a_duty_stops_the_duty_its_agent_set_up(
 	make_due(&c, parent).await;
 	let report = pass(&c.f, Utc::now()).await.unwrap();
 	assert_eq!(report.started.len(), 1, "{report:?}");
-	let run =
-		c.f.store
-			.runs(&TEST_FIXTURE)
-			.await
-			.unwrap()
-			.into_iter()
-			.find(|candidate| candidate.task_id == report.started[0])
-			.unwrap();
+	let run = entry_run(&c, report.started[0]).await;
 	let created = agent_tool(
 		&c.f,
 		&run,

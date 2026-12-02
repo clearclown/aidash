@@ -191,11 +191,20 @@ impl DutyScope for Adapter<'_> {
 		Ok(true)
 	}
 	async fn require_topology(&mut self, reference: &EntityRef) -> aidash_application::Result<()> {
-		let document =
-			crate::authorization::execution::conductor::approved_document(self.access, reference)
-				.await?;
-		if document.participants.iter().any(|p| matches!(p, aidash_domain::topology::Participant::Agent {agent,..} if agent.rsplit_once('@').is_some_and(|(id,_)| aidash_domain::identity::tenant_administration::duty_agent_refusal("",Some(id)).is_some()))) {
-			return Err(aidash_application::Error::Invalid("The Tenant Configurator cannot staff a Duty.".into()));
+		let document = crate::authorization::execution::conductor::validated_document(
+			self.access,
+			self.store,
+			reference,
+		)
+		.await?;
+		for participant in &document.participants {
+			if let aidash_domain::topology::Participant::Agent { agent, .. } = participant
+				&& let Some((id, _)) = agent.rsplit_once('@')
+				&& let Some(reason) =
+					aidash_domain::identity::tenant_administration::duty_agent_refusal("", Some(id))
+			{
+				return Err(aidash_application::Error::Invalid(reason.into()));
+			}
 		}
 		Ok(())
 	}
@@ -808,12 +817,15 @@ pub(crate) async fn start_with(
 	}
 	let access = lease.access_mut();
 	let document = match &definition.saved_topology {
-		Some(reference) => conductor::approved_document(access, reference).await?,
+		Some(reference) => conductor::pin(access, f, thread, reference).await?,
 		None => {
 			conductor::agent_document(
 				access,
 				f,
-				&definition.agent,
+				definition
+					.agent
+					.as_ref()
+					.ok_or_else(|| Error::Invalid("Duty has no team".into()))?,
 				definition.task_model.as_ref(),
 				"This Agent is registered to carry out the Duty.",
 			)
@@ -829,7 +841,15 @@ pub(crate) async fn start_with(
 	let model = if let Some(model) = model {
 		model
 	} else {
-		let agent = catalog::entry(access, &definition.agent, "agent.execute").await?;
+		let agent = catalog::entry(
+			access,
+			definition
+				.agent
+				.as_ref()
+				.ok_or(aidash_domain::TaskModelRefusal::TaskModelRequired)?,
+			"agent.execute",
+		)
+		.await?;
 		let model = serde_json::from_value::<Option<EntityRef>>(agent.config["model"].clone())?
 			.ok_or(aidash_domain::TaskModelRefusal::TaskModelRequired)?;
 		aidash_domain::TaskModel {
@@ -893,6 +913,9 @@ pub(crate) async fn start_with(
 	let handoff =
 		conductor::handoff_document(access, f, &run, &task, &document, goal, &thread.to_string())
 			.await?;
+	if scheduled && let Some(mode) = definition.approval_mode {
+		conductor::set_participant_mode(access, thread, mode).await?;
+	}
 	run.recovery.handoff_task = Some(serde_json::from_value(handoff["task_id"].clone())?);
 	run.suspend(|resume| WaitingState::TaskWait {
 		wake_at: Utc::now() + Duration::hours(1),
@@ -1295,20 +1318,23 @@ async fn fire(
 			}
 			Err(error) => return Err(error),
 		}
-		match crate::apps::identity::services::catalog::entry(
-			lease.access_mut(),
-			&duty.definition.agent,
-			"agent.execute",
-		)
-		.await
+		let (target, action, kind) = match (&duty.definition.saved_topology, &duty.definition.agent)
 		{
+			(Some(reference), _) => (reference, "registry.read", "Topology"),
+			(_, Some(agent)) => (agent, "agent.execute", "Agent"),
+			_ => return Err(Error::Invalid("Duty has no team".into())),
+		};
+		match crate::authorization::catalog::entry(lease.access_mut(), target, action).await {
 			Ok(_) => {}
 			Err(error @ (Error::NotFound(_) | Error::Forbidden)) => {
-				let reason = format!(
-					"Agent {}@{} can no longer be started",
-					duty.definition.agent.id, duty.definition.agent.version
-				);
-				stopping = Some((Halt::AgentVersionUnusable, reason, TickStatus::Failed));
+				stopping = Some((
+					Halt::AgentVersionUnusable,
+					format!(
+						"{kind} {}@{} can no longer be started",
+						target.id, target.version
+					),
+					TickStatus::Failed,
+				));
 				return Err(error);
 			}
 			Err(error) => return Err(error),
@@ -1624,6 +1650,7 @@ pub async fn agent_tool(
 				"trigger": duty.definition.trigger,
 				"thread_id": duty.thread_id,
 				"agent": duty.definition.agent,
+				"saved_topology": duty.definition.saved_topology,
 				"acts_as_you": duty.requester == requester,
 			})
 		};
@@ -1646,7 +1673,10 @@ pub async fn agent_tool(
 			"duty_create" => {
 				let input: tool::Create =
 					serde_json::from_value(input).map_err(|e| Error::Invalid(e.to_string()))?;
-				refuse_configurator_duty(&run.agent_id, input.agent.as_ref())?;
+				if input.saved_topology.is_none() {
+					refuse_configurator_duty(&run.agent_id, input.agent.as_ref())?;
+				}
+				let agent = input.agent.or_else(|| input.saved_topology.is_none().then(||EntityRef{id:run.agent_id.clone(),version:run.agent_version.clone()}));
 				let definition = Definition {
 					saved_topology: input.saved_topology,
 					task_model: input.task_model,
@@ -1654,10 +1684,7 @@ pub async fn agent_tool(
 					mission: input.mission,
 					procedure: input.procedure.unwrap_or_default(),
 					goal: input.goal,
-					agent: input.agent.unwrap_or_else(|| EntityRef {
-						id: run.agent_id.clone(),
-						version: run.agent_version.clone(),
-					}),
+					agent,
 					trigger: input.trigger,
 					approval_mode: input.approval_mode,
 					max_lateness_seconds: input

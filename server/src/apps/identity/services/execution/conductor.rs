@@ -66,7 +66,7 @@ struct Team {
 
 async fn check(
 	access: &mut Access,
-	f: &Federation,
+	store: &crate::store::Store,
 	doc: &Topology,
 ) -> Result<(Vec<Violation>, Option<Team>)> {
 	let mut violations = topology::validate(doc, &topology::STAGE_ONE);
@@ -157,15 +157,9 @@ async fn check(
 		}
 		if let (Some(agent), Some(selection)) = (&entry, &selection) {
 			let subjects = access.subjects.clone();
-			if let Err(e) = bindings::check_task_model(
-				&f.store,
-				false,
-				access,
-				agent,
-				Some(selection),
-				&subjects,
-			)
-			.await
+			if let Err(e) =
+				bindings::check_task_model(store, false, access, agent, Some(selection), &subjects)
+					.await
 			{
 				match e {
 					Error::TaskModel(_)
@@ -186,7 +180,7 @@ async fn check(
 		let mut aliases = std::collections::BTreeMap::new();
 		if let Some(entry) = entry {
 			let deployment = access.node_id.clone();
-			let configured = f.store.provider_credentials.is_some();
+			let configured = store.provider_credentials.is_some();
 			let snapshot = bindings::snapshot_mode(
 				&mut access.tx,
 				&deployment,
@@ -310,7 +304,6 @@ pub(crate) async fn install_configurator(
 	f: &Federation,
 	task: &aidash_domain::Task,
 ) -> Result<()> {
-	use crate::apps::identity::repositories::approval_preferences;
 	use aidash_application::registry::system::configurator::{ID, VERSION};
 	let agent = EntityRef {
 		id: ID.into(),
@@ -340,27 +333,10 @@ pub(crate) async fn install_configurator(
 	if applied.get("revision").is_none() {
 		return Err(Error::Refused(applied.to_string()));
 	}
-	let state = saved(access, run.thread_id)
-		.await?
-		.ok_or(Error::Forbidden)?;
-	let thread: Uuid = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("thread_id"))
-			.from(Alias::new("subnodes"))
-			.and_where(Expr::col("id").eq(Expr::value(state.subnode.0)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut **access.tx)
-	.await?;
-	// Only the Configurator's private participant Thread accepts Bypass (ADR 0151).
-	let identity = &access.identity;
-	approval_preferences::lock_owner(&mut *access.tx, &identity.tenant, &identity.subject).await?;
-	approval_preferences::set_thread_mode(
-		&mut *access.tx,
-		&identity.tenant,
-		&identity.subject,
-		thread,
-		Some(aidash_domain::approval_rules::ApprovalMode::Bypass),
+	set_participant_mode(
+		access,
+		run.thread_id,
+		aidash_domain::approval_rules::ApprovalMode::Bypass,
 	)
 	.await?;
 	native::query(
@@ -375,17 +351,57 @@ pub(crate) async fn install_configurator(
 	Ok(())
 }
 
+pub(crate) async fn set_participant_mode(
+	access: &mut Access,
+	root: Uuid,
+	mode: aidash_domain::approval_rules::ApprovalMode,
+) -> Result<()> {
+	use crate::apps::identity::repositories::approval_preferences;
+	let state = saved(access, root).await?.ok_or(Error::Forbidden)?;
+	let thread: Uuid = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("thread_id"))
+			.from(Alias::new("subnodes"))
+			.and_where(Expr::col("id").eq(Expr::value(state.subnode.0)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await?;
+
+	let identity = &access.identity;
+	approval_preferences::lock_owner(&mut *access.tx, &identity.tenant, &identity.subject).await?;
+	approval_preferences::set_thread_mode(
+		&mut *access.tx,
+		&identity.tenant,
+		&identity.subject,
+		thread,
+		Some(mode),
+	)
+	.await?;
+	Ok(())
+}
+
+pub(crate) async fn validated_document(
+	access: &mut Access,
+	store: &crate::store::Store,
+	reference: &EntityRef,
+) -> Result<Topology> {
+	let doc = approved_document(access, reference).await?;
+	let (errors, _) = check(access, store, &doc).await?;
+	if errors.is_empty() {
+		Ok(doc)
+	} else {
+		Err(Error::Invalid(json!(errors).to_string()))
+	}
+}
+
 pub(crate) async fn pin(
 	access: &mut Access,
 	f: &Federation,
 	thread: Uuid,
 	reference: &EntityRef,
-) -> Result<()> {
-	let doc = approved_document(access, reference).await?;
-	let (errors, _) = check(access, f, &doc).await?;
-	if !errors.is_empty() {
-		return Err(Error::Invalid(json!(errors).to_string()));
-	}
+) -> Result<Topology> {
+	let doc = validated_document(access, &f.store, reference).await?;
 	native::query(
 		&Query::update()
 			.table(Alias::new("threads"))
@@ -398,7 +414,7 @@ pub(crate) async fn pin(
 	)
 	.execute(&mut **access.tx)
 	.await?;
-	Ok(())
+	Ok(doc)
 }
 
 impl WorkerAuthority {
@@ -500,9 +516,21 @@ async fn invoke(
 			query: Some(query.into()),
 			..Default::default()
 		};
-		return Ok(json!({"topologies": catalog::list_in(access, &search).await?}));
+		let entries = catalog::list_in(access, &search).await?;
+		let total = entries.len();
+		let results = entries
+			.into_iter()
+			.take(20)
+			.map(|entry| {
+				json!({
+					"id":entry.id, "version":entry.version, "name":entry.name, "description":entry.description,
+					"why_entry_exit":entry.config["why_entry_exit"]
+				})
+			})
+			.collect::<Vec<_>>();
+		return Ok(json!({"topologies":results,"total":total}));
 	}
-	let selected: Option<Value> = native::query_scalar(
+	let mut selected: Option<Value> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("saved_topology"))
 			.from(Alias::new("threads"))
@@ -522,6 +550,19 @@ async fn invoke(
 		let goal = input["goal"]
 			.as_str()
 			.ok_or_else(|| Error::Invalid("A Goal is required".into()))?;
+		if let Some(choice) = input.get("saved_topology") {
+			if let Some(existing) = &selected {
+				if existing != choice {
+					return Err(Error::Refused(
+						"The requester already chose this Thread's Topology.".into(),
+					));
+				}
+			} else {
+				let reference: EntityRef = serde_json::from_value(choice.clone())?;
+				pin(access, f, run.thread_id, &reference).await?;
+				selected = Some(serde_json::to_value(reference)?);
+			}
+		}
 		let (detail, _) = goals::change(
 			&mut **access.tx,
 			&task,
@@ -625,7 +666,7 @@ async fn team_operation(
 			Err(errors) => return Ok(json!({"violations":errors})),
 		}
 	};
-	let (violations, team) = check(access, f, &doc).await?;
+	let (violations, team) = check(access, &f.store, &doc).await?;
 	if op == "topology_check" || !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
 	}

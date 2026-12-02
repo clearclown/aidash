@@ -179,7 +179,8 @@ pub struct Definition {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub goal: Option<String>,
 	/// The Agent of the Duty's Tenant and the version it is pinned to.
-	pub agent: EntityRef,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub agent: Option<EntityRef>,
 	/// When the Duty wakes by the clock, if it does.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub trigger: Option<Trigger>,
@@ -240,9 +241,15 @@ impl Definition {
 				"pause_after_failures must be from 0 (never) to {MAX_PAUSE_AFTER_FAILURES}"
 			)));
 		}
-		if self.agent.id.trim().is_empty() || self.agent.version.trim().is_empty() {
+		if self.agent.is_some() == self.saved_topology.is_some()
+			|| self
+				.agent
+				.as_ref()
+				.or(self.saved_topology.as_ref())
+				.is_none_or(|r| r.id.trim().is_empty() || r.version.trim().is_empty())
+		{
 			return Err(Error::Invalid(
-				"a Duty names one Agent and its version".into(),
+				"a Duty names one version of an Agent or a saved Topology".into(),
 			));
 		}
 		if !MAX_LATENESS_SECONDS.contains(&self.max_lateness_seconds) {
@@ -511,11 +518,12 @@ impl Patch {
 			next.task_model = Some(model.clone());
 		}
 		if let Some(agent) = &self.agent {
-			next.agent = agent.clone();
+			next.agent = Some(agent.clone());
 			next.saved_topology = None;
 		}
 		if let Some(reference) = &self.saved_topology {
 			next.saved_topology = Some(reference.clone());
+			next.agent = None;
 		}
 		match &self.trigger {
 			Some(TriggerChoice::Set(trigger)) => next.trigger = Some(trigger.clone()),

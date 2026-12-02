@@ -23,9 +23,6 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 	// `task_wait` (as the harness leaves it).
 	let c = capability_fixture.await;
 	let node = NodeAddress::derived(c.f.config.deployment.as_str(), "acme");
-	let mut policy = serde_json::from_value(c.policy.clone()).unwrap();
-	aidash_application::registry::system::install_subjects(&mut policy, &node);
-	common::replace_policy(&c.f.store, "acme", json!(policy)).await;
 	let origin =
 		c.f.store
 			.task(&TEST_FIXTURE, c.task)
@@ -87,6 +84,32 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 			.description
 			.contains("Goal: Read the latest CI result.")
 	);
+	// The next invocation can use a registered version while the first keeps its team.
+	let reference = json!({"id":"ci-team","version":"1.0.0"});
+	let document = json!({"participants":[{"id":"reviewer","agent":"research@1.1.0","role":"Review CI","why":"Read CI results"}],
+		"shape":{"one":"reviewer","why":"One reviewer is enough"},"threads":[],"entry_points":["reviewer"],"exit_points":["reviewer"],"why_entry_exit":"Review CI changes"});
+	let (status,registered) = request(&c.app,&c.token,"POST","/api/registry",json!({"id":"ci-team","version":"1.0.0","kind":"topology","name":{"en":"CI team"},"description":{"en":"Review CI"},"config":document})).await;
+	assert_eq!(status, 200, "{registered}");
+	let (status, approved) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/authorization/acme/catalog",
+		json!({"node":node.node,"entry":reference,"expected_revision":0,"enabled":true,"scope":"node"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+	let (status, updated) = request(
+		&c.app,
+		&c.token,
+		"PATCH",
+		&format!("/api/duties/{id}"),
+		json!({"saved_topology":reference,"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{updated}");
+	assert!(updated["agent"].is_null());
+	assert_eq!(updated["saved_topology"], reference);
 	// Act: the Duty is run again while its Task sleeps.
 	let (status, second) = request(
 		&c.app,
@@ -126,6 +149,19 @@ async fn a_duty_task_asleep_on_task_wait_does_not_hold_back_the_next(
 	}
 	let second_root = c.f.store.run(&TEST_FIXTURE, next).await.unwrap();
 	assert_ne!(second_root.thread_id, root.thread_id);
+	let (status, team) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/threads/{}/topology", second_root.thread_id),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{team}");
+	assert_eq!(
+		team["topology"]["document"]["entry_points"],
+		document["entry_points"]
+	);
 	let participant = execution(&c, second_root.recovery.handoff_task.unwrap()).await;
 	assert!(leased.contains(&participant), "{leased:?}");
 	let (status, board) = request(

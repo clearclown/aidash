@@ -11,6 +11,11 @@ use std::{
 };
 use uuid::Uuid;
 
+enum SavedChoice {
+	Requester(Value),
+	Conductor(Value),
+}
+
 struct Scenario {
 	runtime: Federation,
 	app: common::TestApplication,
@@ -50,7 +55,7 @@ impl Scenario {
 		fixture: &common::ApplicationFixture,
 		tenant_default: bool,
 		script: Vec<Value>,
-		topology: Option<Value>,
+		topology: Option<SavedChoice>,
 	) -> Self {
 		let (runtime, _, _) = fixture.runtime.parts();
 		let responses = Arc::new(Mutex::new(VecDeque::from(script)));
@@ -88,7 +93,11 @@ impl Scenario {
 		} else {
 			start["task_model"] = model;
 		}
-		if let Some(doc) = topology {
+		if let Some(choice) = topology {
+			let picked = matches!(choice, SavedChoice::Requester(_));
+			let doc = match choice {
+				SavedChoice::Requester(doc) | SavedChoice::Conductor(doc) => doc,
+			};
 			let reference = json!({"id":"report-team","version":"1.0.0"});
 			let entry = json!({"id":"report-team","version":"1.0.0","kind":"topology","name":{"en":"Review"},
 				"description":{"en":"Check a report"},"config":doc});
@@ -104,6 +113,9 @@ impl Scenario {
 				common::get(&app, &token, "/api/registry?kind=topology&query=standard").await;
 			assert_eq!(status, 200, "{found}");
 			assert_eq!(found[0]["id"], "report-team");
+			if !picked {
+				start.as_object_mut().unwrap().remove("saved_topology");
+			}
 		}
 		let (status, opened) = common::post(&app, &token, "/api/threads", start).await;
 		assert_eq!(status, 200, "{opened}");
@@ -533,7 +545,7 @@ async fn saved_team_is_approved_then_handed_the_goal_without_a_design_turn(
 			"goal_propose",
 			json!({"goal":"Identify every inconsistency."}),
 		)],
-		Some(doc.clone()),
+		Some(SavedChoice::Requester(doc.clone())),
 	)
 	.await;
 	assert!(scenario.card().await["topology"].is_null());
@@ -599,4 +611,36 @@ async fn settings_open_the_configurators_fixed_team_only_for_a_mapped_administra
 	assert_eq!(doc["entry_points"], doc["exit_points"]);
 	assert_eq!(doc["shape"]["one"], doc["participants"][0]["id"]);
 	assert!(team["participants"][0]["current_work"].is_null());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn conductor_can_choose_an_approved_search_result_when_it_writes_the_goal(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open_with_topology(
+		&fixture,
+		false,
+		vec![
+			call("topology_search", json!({"query":"standard"})),
+			call(
+				"goal_propose",
+				json!({"goal":"Explain the report.","saved_topology":{"id":"report-team","version":"1.0.0"}}),
+			),
+		],
+		Some(SavedChoice::Conductor(document(&[]))),
+	)
+	.await;
+	let run = scenario
+		.advance_until(|r| r.recovery.handoff_task.is_some())
+		.await;
+	assert_eq!(scenario.attempts().await, 2);
+	assert_eq!(
+		scenario.card().await["participants"][0]["current_work"]["id"],
+		json!(run.recovery.handoff_task.unwrap())
+	);
+	let requests = scenario.requests.lock().unwrap();
+	assert!(requests[1]["messages"].to_string().contains("report-team"));
 }

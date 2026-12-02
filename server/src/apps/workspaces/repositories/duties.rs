@@ -47,10 +47,10 @@ pub(crate) fn domain(row: DutyRecord) -> Result<Duty> {
 			mission: row.mission,
 			procedure: row.procedure,
 			goal: row.goal,
-			agent: EntityRef {
-				id: row.agent_id,
-				version: row.agent_version,
-			},
+			agent: row
+				.agent_id
+				.zip(row.agent_version)
+				.map(|(id, version)| EntityRef { id, version }),
 			trigger: row
 				.trigger
 				.map(|trigger| serde_json::from_value(trigger.0))
@@ -106,8 +106,8 @@ fn write(row: &mut DutyRecord, duty: &Duty) -> Result<()> {
 		.clone()
 		.map(reinhardt::db::orm::Json);
 	row.task_model = definition.task_model.clone().map(reinhardt::db::orm::Json);
-	row.agent_id = definition.agent.id.clone();
-	row.agent_version = definition.agent.version.clone();
+	row.agent_id = definition.agent.as_ref().map(|agent| agent.id.clone());
+	row.agent_version = definition.agent.as_ref().map(|agent| agent.version.clone());
 	row.trigger = definition
 		.trigger
 		.as_ref()
@@ -163,8 +163,8 @@ pub(crate) async fn insert(
 		.mission(String::new())
 		.procedure(String::new())
 		.goal(None)
-		.agent_id(String::new())
-		.agent_version(String::new())
+		.agent_id(None)
+		.agent_version(None)
 		.task_model(None)
 		.saved_topology(None)
 		.trigger(None)

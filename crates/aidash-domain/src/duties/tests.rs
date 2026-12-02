@@ -22,10 +22,10 @@ fn definition(trigger: Trigger) -> Definition {
 		mission: "Summarize yesterday's merged pull requests.".into(),
 		procedure: String::new(),
 		goal: None,
-		agent: EntityRef {
+		agent: Some(EntityRef {
 			id: "reporter".into(),
 			version: "1.0.0".into(),
-		},
+		}),
 		trigger: Some(trigger),
 		approval_mode: None,
 		max_lateness_seconds: DEFAULT_MAX_LATENESS_SECONDS,
@@ -328,7 +328,7 @@ fn a_definition_is_checked_whole() {
 	let mut late = definition(cron("0 9 * * *", "UTC"));
 	late.max_lateness_seconds = 10;
 	let mut agentless = definition(cron("0 9 * * *", "UTC"));
-	agentless.agent.version = String::new();
+	agentless.agent.as_mut().unwrap().version = String::new();
 	let mut negative = definition(cron("0 9 * * *", "UTC"));
 	negative.pause_after_failures = -1;
 	let mut nul = definition(cron("0 9 * * *", "UTC"));
@@ -339,7 +339,16 @@ fn a_definition_is_checked_whole() {
 			.validate(Utc::now())
 			.is_ok()
 	);
-	for invalid in [long, late, agentless, negative, nul] {
+	let mut saved = definition(cron("0 9 * * *", "UTC"));
+	saved.saved_topology = Some(EntityRef {
+		id: "team".into(),
+		version: "1".into(),
+	});
+	let both = saved.clone();
+	saved.agent = None;
+	assert!(saved.validate(Utc::now()).is_ok());
+	saved.saved_topology = None;
+	for invalid in [long, late, agentless, negative, nul, both, saved] {
 		assert!(matches!(
 			invalid.validate(Utc::now()),
 			Err(Error::Invalid(_))
