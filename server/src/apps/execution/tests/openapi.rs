@@ -327,6 +327,11 @@ fn openapi_separates_the_subject_and_safety_stop_management_contracts(document: 
 #[case("/api/authorization/{tenant}/catalog", "get", &[("node", true)])]
 #[case("/api/registry/versions", "get", &[("node", true), ("offset", false)])]
 #[case(
+	"/api/nodes/{node}/kanban",
+	"get",
+	&[("planning", false), ("your_turn", false), ("doing", false), ("stuck", false), ("ended", false)]
+)]
+#[case(
 	"/api/tenants/{tenant}/nodes/{node}/registrations",
 	"get",
 	&[("offset", false), ("limit", false)]
@@ -377,6 +382,25 @@ fn the_state_names_its_deployment_and_no_node(document: Value) {
 #[rstest]
 fn openapi_retains_dashboard_component_names(document: Value) {
 	let schemas = &document["components"]["schemas"];
+	for (schema, fields) in [
+		(
+			"KanbanCard",
+			&["number", "conducted", "shape", "participant_count"][..],
+		),
+		("KanbanPage", &["cards", "next_cursor"][..]),
+		("ThreadDetail", &["card_number", "conducted"][..]),
+		(
+			"ThreadCardTopology",
+			&["conducted", "conductor", "topology", "participants"][..],
+		),
+	] {
+		for field in fields {
+			assert!(
+				schemas[schema]["properties"][*field].is_object(),
+				"{schema}.{field}"
+			);
+		}
+	}
 	for name in [
 		"ReferenceDocument",
 		"Evaluation",
