@@ -580,17 +580,38 @@ mod timeout_tests {
 
 impl RunnerHttp {
 	async fn stage_base(&self) -> Result<()> {
-		use base64::{Engine as _, engine::general_purpose::STANDARD};
-		use std::collections::BTreeSet;
-		use tokio::io::AsyncReadExt as _;
 		let Some(bound) = &self.placement else {
 			return Ok(());
 		};
-		let digest =
-			bound.placement.base_manifest.parse().map_err(|_| {
-				aidash_application::Error::Invalid("invalid Space Base digest".into())
-			})?;
-		if bound.placement.manifest_bytes == 2 {
+		self.stage_version(
+			bound,
+			&bound.placement.base_manifest,
+			bound.placement.manifest_bytes,
+		)
+		.await?;
+		for patch in [&bound.placement.patch, &bound.placement.inherited]
+			.into_iter()
+			.flatten()
+		{
+			self.stage_version(bound, &patch.digest, patch.manifest_bytes)
+				.await?;
+		}
+		Ok(())
+	}
+
+	async fn stage_version(
+		&self,
+		bound: &super::BoundTaskPod,
+		hash: &str,
+		size: u64,
+	) -> Result<()> {
+		use base64::{Engine as _, engine::general_purpose::STANDARD};
+		use std::collections::BTreeSet;
+		use tokio::io::AsyncReadExt as _;
+		let digest = hash
+			.parse()
+			.map_err(|_| aidash_application::Error::Invalid("invalid Space Base digest".into()))?;
+		if size == 2 {
 			// The canonical empty manifest has no files. Validate its content address.
 			let empty = aidash_domain::scratch::space_base::SpaceBaseManifest::read(b"{}", digest)
 				.map_err(aidash_application::Error::from)?;
@@ -601,7 +622,7 @@ impl RunnerHttp {
 			bound.blobs.as_ref(),
 			&bound.tenant,
 			digest,
-			bound.placement.manifest_bytes,
+			size,
 		)
 		.await?;
 		let mut unique = BTreeSet::from([digest.to_string()]);
@@ -685,6 +706,16 @@ impl RunnerHttp {
 		self.at_placement("/v2/layer/checkpoint", &json!({"stint_id":stint}), binding)
 			.await
 	}
+	pub async fn quiesce_layer(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+	) -> Result<bool> {
+		let reply = self
+			.at_placement("/v2/layer/quiesce", &json!({}), binding)
+			.await?;
+		Ok(reply["quiescent"] == true)
+	}
+
 	pub async fn layer_snapshot(
 		&self,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,

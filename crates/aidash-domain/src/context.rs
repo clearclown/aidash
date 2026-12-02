@@ -883,6 +883,9 @@ pub enum ContextEvent {
 		tasks: Vec<ToldTask>,
 		instruction: String,
 	},
+	TaskLayerNotice {
+		instruction: String,
+	},
 	GoalFeedback {
 		instruction: String,
 	},

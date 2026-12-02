@@ -40,6 +40,14 @@ pub async fn read_manifest(
 	Ok(SpaceBaseManifest::read(&bytes, digest)?)
 }
 
+/// A committed change to apply to a retained upper before starting commands.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LayerPatch {
+	pub id: uuid::Uuid,
+	pub digest: String,
+	pub manifest_bytes: u64,
+}
+
 /// Immutable inputs for one Task Layer at its current execution generation.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TaskPlacement {
@@ -48,6 +56,10 @@ pub struct TaskPlacement {
 	pub scratch_space_id: uuid::Uuid,
 	pub layer_id: uuid::Uuid,
 	pub base_manifest: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub patch: Option<LayerPatch>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub inherited: Option<LayerPatch>,
 	pub manifest_bytes: u64,
 }
 

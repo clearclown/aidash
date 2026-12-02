@@ -111,30 +111,68 @@ pub(crate) async fn clear(
 	}
 	let tenant = access.identity.tenant.clone();
 	lock_space(&mut **access.tx, &tenant, space).await?;
+	purge(store, &mut **access.tx, &tenant, space, task, true).await
+}
+
+pub(super) async fn purge(
+	store: &Store,
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	preserve_result: bool,
+) -> Result<()> {
 	let pod = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.filter(TaskPod::field_task_id().eq(Some(task)))
 		.select_for_update()
-		.all_with_executor(&mut **access.tx)
+		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
 		.pop();
 	if let Some(pod) = pod {
-		let binding = pinned_placement(&mut **access.tx, &pod).await?;
+		let binding = pinned_placement(&mut *tx, &pod).await?;
 		let layer = binding.layer_id;
-		bound_runner(store, &tenant, binding)
+		let pending = TaskLayer::objects()
+			.filter(TaskLayer::field_id().eq(layer))
+			.filter(TaskLayer::field_result_version_id().is_not_null())
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(DbError::from)?;
+		// Clearing the PVC preserves a pending immutable child result.
+		let keep_manifest = preserve_result && !pending.is_empty();
+		bound_runner(store, tenant, binding)
 			.await?
 			.delete(&space.to_string())
 			.await
 			.map_err(|e| Error::External(e.to_string()))?;
 		TaskPod::objects()
-			.delete_with_executor(&mut **access.tx, pod.id)
+			.delete_with_executor(&mut *tx, pod.id)
 			.await
 			.map_err(DbError::from)?;
-		TaskLayer::objects()
-			.delete_with_executor(&mut **access.tx, layer)
+		if !keep_manifest {
+			TaskLayer::objects()
+				.delete_with_executor(&mut *tx, layer)
+				.await
+				.map_err(DbError::from)?;
+		}
+		bases::collect_versions(tx, space).await?;
+	} else if !preserve_result {
+		if let Some(layer) = TaskLayer::objects()
+			.filter(TaskLayer::field_scratch_space_id().eq(space))
+			.filter(TaskLayer::field_task_id().eq(task))
+			.select_for_update()
+			.all_with_executor(tx)
 			.await
-			.map_err(DbError::from)?;
+			.map_err(DbError::from)?
+			.pop()
+		{
+			TaskLayer::objects()
+				.delete_with_executor(tx, layer.id)
+				.await
+				.map_err(DbError::from)?;
+			bases::collect_versions(tx, space).await?;
+		}
 	}
 	Ok(())
 }

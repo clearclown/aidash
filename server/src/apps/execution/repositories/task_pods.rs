@@ -80,6 +80,16 @@ fn to_binding(
 		scratch_space_id: pod.scratch_space_id,
 		layer_id: layer.id,
 		base_manifest: version.digest,
+		inherited: layer
+			.inherited_snapshot
+			.as_ref()
+			.map(|p| serde_json::from_value(p.0.clone()))
+			.transpose()?,
+		patch: layer
+			.boot_patch
+			.as_ref()
+			.map(|p| serde_json::from_value(p.0.clone()))
+			.transpose()?,
 		manifest_bytes: version.manifest_bytes as u64,
 	})
 }
@@ -197,17 +207,32 @@ pub(crate) async fn place(
 			.ok_or_else(|| Error::Conflict("Task Layer missing".into()))?
 	} else {
 		let version = base(store, tx, tenant, space).await?;
-		let l = TaskLayer::build()
+		let (space_ancestor_id, version, inherited) =
+			fold::child_base(store, tx, tenant, space, task, version).await?;
+		let mut l = TaskLayer::build()
 			.id(pooled.map_or_else(Uuid::new_v4, |p| p.id))
 			.tenant(tenant.to_owned())
 			.scratch_space_id(space)
 			.task_id(task)
 			.task_generation(1)
 			.base_version_id(version.id)
+			.inherited_version_id(inherited.as_ref().map(|v| v.id))
+			.inherited_snapshot(inherited.as_ref().map(|v| {
+				reinhardt::db::orm::Json(
+					serde_json::json!({"id":v.id,"digest":v.digest,"manifest_bytes":v.manifest_bytes}),
+				)
+			}))
+			.space_ancestor_id(Some(space_ancestor_id))
+			.result_version_id(None)
+			.last_stint_id(None)
+			.cleanup_receipt(None)
+			.patch_version_id(None)
+			.boot_patch(None)
 			.storage_bytes(size.storage_bytes as i64)
 			.last_active_at(now)
 			.stint_delta(None)
 			.finish();
+		stint::first(store, tx, &mut l, &version).await?;
 		TaskLayer::objects()
 			.insert_with_executor(&mut **tx, &l)
 			.await
@@ -560,6 +585,7 @@ mod bases;
 pub(crate) mod fold;
 pub(crate) mod inspection;
 mod snapshot;
+pub(crate) mod stint;
 
 pub(crate) mod checkpoints;
 
@@ -654,11 +680,41 @@ pub(crate) async fn wipe_thread(
 	space: Uuid,
 	thread: Uuid,
 	ticket: &str,
+	deleted: bool,
 	budget: &ExecutionPodSettings,
 ) -> Result<()> {
 	use aidash_application::{
 		ports::capabilities::execution_pod::ExecutionPodRuntime, tenancy::TenancyScope,
 	};
+	if deleted {
+		use reinhardt::query::{
+			Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		};
+		let mut tx = store
+			.control_pool
+			.begin(&TenancyScope::tenant(tenant)?)
+			.await?;
+		lock_space(&mut *tx, tenant, space).await?;
+		let tasks = Query::select()
+			.column("id")
+			.from("tasks")
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.to_owned();
+		let owned = crate::database::native::query_scalar::<Uuid>(
+			&Query::select()
+				.column("task_id")
+				.from("execution_task_layers")
+				.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
+				.and_where(Expr::col("task_id").in_subquery(tasks))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut *tx)
+		.await?;
+		for task in owned {
+			inspection::purge(store, &mut *tx, tenant, space, task, false).await?;
+		}
+		tx.commit().await?;
+	}
 	bases::remove_thread(store, tenant, space, thread).await?;
 	let reader = crate::bootstrap::operation_runner(store)?;
 	let external =

@@ -1,10 +1,14 @@
 """Mount one Task's persisted upper over its Space Base and pinned image."""
 
+import base64
 import ctypes
 import json
 import os
 import re
 import stat
+import shutil
+import tempfile
+from uuid import UUID, uuid4
 from pathlib import Path
 
 EMPTY_MANIFEST = '44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a'
@@ -29,7 +33,159 @@ def mount(source, target, filesystem=None, flags=0, options=None):
         raise OSError(code, os.strerror(code), str(target))
 
 
-def mount_task_layer(volume, cache, image_root, digest, image):
+def apply_patch(volume, work, cache, patch):
+    """Apply committed parent changes once, before the supervisor admits a command."""
+    ident = str(UUID(patch['id']))
+    if not re.fullmatch('[0-9a-f]{64}', patch['digest']):
+        raise ValueError('invalid patch digest')
+    marker = volume / 'applied-patch'
+    if marker.is_file() and marker.read_text() == ident:
+        return
+    source = cache / patch['digest'] / 'work'
+    operations = json.loads((source / 'paths.json').read_bytes())
+    for name, digest in sorted(operations.items(), key=lambda op: (op[1] is not None, -op[0].count('/'))):
+        parts = name.split('/')
+        if any(part in ('', '.', '..') for part in parts):
+            raise ValueError('invalid patch path')
+        if digest is not None and not re.fullmatch('[0-9a-f]{64}', digest):
+            raise ValueError('invalid patch member')
+        fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for part in parts[:-1]:
+                try:
+                    child = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                except FileNotFoundError:
+                    if digest is None:
+                        break
+                    os.mkdir(part, dir_fd=fd)
+                    child = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            else:
+                leaf = parts[-1]
+                if digest is None:
+                    try:
+                        os.unlink(leaf, dir_fd=fd)
+                    except FileNotFoundError:
+                        pass
+                else:
+                    tmp = '.aidash-write-' + uuid4().hex
+                    new = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=fd)
+                    try:
+                        with os.fdopen(new, 'wb') as out, (source / 'files' / digest).open('rb') as content:
+                            shutil.copyfileobj(content, out, 1 << 20)
+                            out.flush()
+                            os.fsync(out.fileno())
+                        try:
+                            os.replace(tmp, leaf, src_dir_fd=fd, dst_dir_fd=fd)
+                        except IsADirectoryError:
+                            os.rmdir(leaf, dir_fd=fd)
+                            os.replace(tmp, leaf, src_dir_fd=fd, dst_dir_fd=fd)
+                    finally:
+                        try:
+                            os.unlink(tmp, dir_fd=fd)
+                        except FileNotFoundError:
+                            pass
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+    temporary = marker.with_suffix('.tmp')
+    with temporary.open('w') as out:
+        out.write(ident)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(temporary, marker)
+    fd = os.open(volume, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def inherited_lower(volume, cache, version, base):
+    """Recreate the parent's immutable upper inside the sandbox, off the host cache."""
+    digest = version['digest']
+    if not re.fullmatch('[0-9a-f]{64}', digest):
+        raise ValueError('invalid inherited manifest')
+    cache_root = directory(volume, 'inherited')
+    output = cache_root / (digest + '-' + base)
+    if output.exists():
+        if not stat.S_ISDIR(output.lstat().st_mode):
+            raise ValueError('invalid inherited directory')
+        return output
+    source = cache / digest / 'work'
+    layout = json.loads((source / 'layout.json').read_bytes())
+    for name, item in layout.items():
+        parts = name.split('/')
+        if any(part in ('', '.', '..') for part in parts):
+            raise ValueError('invalid inherited path')
+        for end in range(1, len(parts)):
+            ancestor = layout.get('/'.join(parts[:end]))
+            if ancestor is not None and ancestor['kind'] not in ('directory', 'opaque'):
+                raise ValueError('inherited path descends through a non-directory')
+    stage = Path(tempfile.mkdtemp(dir=cache_root))
+    try:
+        directories = []
+        for name, item in sorted(layout.items()):
+            path = stage / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            kind = item['kind']
+            if kind in ('directory', 'opaque'):
+                path.mkdir(exist_ok=True)
+                directories.append((path, item))
+                continue
+            if kind == 'file':
+                blob = item['digest']
+                if not re.fullmatch('[0-9a-f]{64}', blob):
+                    raise ValueError('invalid inherited file digest')
+                content = source / 'files' / blob
+                # The work manifest includes rebases since the initial child snapshot.
+                if name.startswith('work/'):
+                    content = cache / base / name
+                    if not content.is_file():
+                        continue
+                first = item.get('hardlink')
+                if (first in layout and layout[first].get('kind') == 'file'
+                        and layout[first].get('digest') == blob and (stage / first).is_file()
+                        and not name.startswith('work/')):
+                    os.link(stage / first, path, follow_symlinks=False)
+                else:
+                    shutil.copyfile(content, path)
+            elif kind == 'deleted':
+                if name.startswith('work/') and (cache / base / name).is_file():
+                    continue
+                os.mknod(path, stat.S_IFCHR, os.makedev(0, 0))
+                continue
+            elif kind == 'symlink':
+                path.symlink_to(item['symlink'])
+            elif kind == 'fifo':
+                os.mkfifo(path)
+            else:
+                raise ValueError('unsupported inherited file type')
+            apply_metadata(path, item)
+        for path, item in reversed(directories):
+            apply_metadata(path, item)
+            if item['kind'] == 'opaque' and path != stage / 'work' and stage / 'work' not in path.parents:
+                os.setxattr(path, 'trusted.overlay.opaque', b'y', follow_symlinks=False)
+        os.rename(stage, output)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+    return output
+
+
+def apply_metadata(path, item):
+    os.chown(path, item['uid'], item['gid'], follow_symlinks=False)
+    if item['kind'] != 'symlink':
+        os.chmod(path, item['mode'] & 0o7777)
+        for key, value in item['xattrs'].items():
+            if not key.startswith('user.') or key.startswith('user.overlay.'):
+                raise ValueError('invalid inherited file attribute')
+            os.setxattr(path, key, base64.b64decode(value, validate=True), follow_symlinks=False)
+    os.utime(path, (item['mtime'], item['mtime']), follow_symlinks=False)
+
+
+def mount_task_layer(volume, cache, image_root, digest, image, patch=None, inherited=None):
     if not re.fullmatch(r'[a-f0-9]{64}', digest):
         raise ValueError('invalid Space Base digest')
     mounts = {
@@ -52,10 +208,14 @@ def mount_task_layer(volume, cache, image_root, digest, image):
     if not stat.S_ISDIR(lower.lstat().st_mode):
         raise ValueError('Space Base has not been materialized')
     layers = str(image_root) if lower == image_root else f'{lower}:{image_root}'
+    if inherited:
+        layers = f'{inherited_lower(volume, cache, inherited, digest)}:{layers}'
     mount(
         'overlay', root, 'overlay', options=f'lowerdir={layers},upperdir={upper},workdir={workdir}'
     )
     work = directory(root, 'work')
+    if patch:
+        apply_patch(volume, work, cache, patch)
     mount(work, directory(volume, 'scratch'), flags=4096)
     # Both files live outside the guest root. The unprivileged image init may
     # supply environment values but never receives the Task PVC.

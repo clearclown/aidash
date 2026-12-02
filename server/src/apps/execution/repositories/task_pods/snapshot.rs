@@ -29,14 +29,25 @@ fn external(
 	Error::External(error.to_string())
 }
 
+#[derive(Deserialize)]
+pub(super) struct Member {
+	pub path: String,
+	#[serde(flatten)]
+	pub entry: Entry,
+	pub metadata: serde_json::Value,
+}
+
 impl Snapshot {
 	pub async fn entries(&self) -> Result<BTreeMap<String, Entry>> {
-		#[derive(Deserialize)]
-		struct Member {
-			path: String,
-			#[serde(flatten)]
-			entry: Entry,
-		}
+		Ok(self
+			.members()
+			.await?
+			.into_iter()
+			.map(|(p, m)| (p, m.entry))
+			.collect())
+	}
+
+	pub async fn members(&self) -> Result<BTreeMap<String, Member>> {
 		#[derive(Deserialize)]
 		struct Page {
 			entries: Vec<Member>,
@@ -56,7 +67,7 @@ impl Snapshot {
 					.map_err(external)?,
 			)?;
 			for member in page.entries {
-				if entries.insert(member.path, member.entry).is_some() {
+				if entries.insert(member.path.clone(), member).is_some() {
 					return Err(Error::Invalid("duplicate Task Layer path".into()));
 				}
 			}

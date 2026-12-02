@@ -800,7 +800,7 @@ pub(crate) async fn wipe_pending_thread(store: &Store) -> Result<()> {
 				}
 			}
 			crate::apps::execution::repositories::task_pods::wipe_thread(
-				store, &tenant, space_id, thread, &ticket, &settings,
+				store, &tenant, space_id, thread, &ticket, deleted, &settings,
 			)
 			.await
 		}

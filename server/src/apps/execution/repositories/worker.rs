@@ -135,14 +135,36 @@ impl Step {
 			.from_subquery(execution)
 			.on_conflict(OnConflict::new().do_nothing().to_owned())
 			.to_string(PostgresQueryBuilder);
-		self.federation
+		let stint = self
+			.federation
 			.store
 			.pool
 			.atomic(&claimed(), async |tx| {
-				crate::database::native::query(&insert).execute(tx).await?;
-				Ok(())
+				crate::database::native::query(&insert)
+					.execute(&mut *tx)
+					.await?;
+				Ok(crate::database::native::query_scalar::<Uuid>(
+					&Query::select()
+						.column("id")
+						.from("stints")
+						.and_where(Expr::col("run_id").eq(Expr::value(self.run.id)))
+						.and_where(Expr::col("ended_at").is_null())
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut *tx)
+				.await?)
 			})
 			.await?;
+		if let (Some(stint), Some(tenant)) = (stint, self.tenant.as_deref()) {
+			for instruction in
+				super::task_pods::stint::start(&self.federation.store, &self.run, tenant, stint)
+					.await?
+			{
+				self.run
+					.context
+					.push(aidash_domain::context::ContextEvent::TaskLayerNotice { instruction });
+			}
+		}
 		Ok(())
 	}
 }

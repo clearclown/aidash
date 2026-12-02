@@ -222,6 +222,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0221_drive_read_dependencies_state"),
 	("execution", "0225_task_execution_pods"),
 	("execution", "0226_task_execution_pod_state"),
+	("execution", "0235_task_layer_fold"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -358,6 +359,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0221_drive_read_dependencies_state"),
 	("execution", "0225_task_execution_pods"),
 	("execution", "0226_task_execution_pod_state"),
+	("execution", "0235_task_layer_fold"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -434,6 +436,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0221_drive_read_dependencies_state"),
 	("execution", "0225_task_execution_pods"),
 	("execution", "0226_task_execution_pod_state"),
+	("execution", "0235_task_layer_fold"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -596,7 +599,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0104_reference_document_text_state"]);
 	assert_eq!(head("identity"), ["0130_goal_judge_model"]);
-	assert_eq!(head("execution"), ["0226_task_execution_pod_state"]);
+	assert_eq!(head("execution"), ["0235_task_layer_fold"]);
 	assert_eq!(head("knowledge"), ["0068_drive_index_files_state"]);
 	assert_eq!(head("workspaces"), ["0073_thread_scratch_wipes"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
@@ -891,14 +894,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0227_policy_probe")
+		.get_migration("execution", "0236_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0226_task_execution_pod_state".to_owned()
+			"0235_task_layer_fold".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -1029,6 +1032,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0221_drive_read_dependencies_state"),
 			("execution", "0225_task_execution_pods"),
 			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -2908,6 +2912,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0221_drive_read_dependencies_state"),
 			("execution", "0225_task_execution_pods"),
 			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -5697,6 +5702,7 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0221_drive_read_dependencies_state"),
 	("execution", "0225_task_execution_pods"),
 	("execution", "0226_task_execution_pod_state"),
+	("execution", "0235_task_layer_fold"),
 ];
 
 struct SourceLifetimeMigration {
@@ -6299,6 +6305,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0221_drive_read_dependencies_state"),
 			("execution", "0225_task_execution_pods"),
 			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6449,6 +6456,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0221_drive_read_dependencies_state"),
 			("execution", "0225_task_execution_pods"),
 			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6607,6 +6615,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0221_drive_read_dependencies_state"),
 			("execution", "0225_task_execution_pods"),
 			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -7105,6 +7114,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0221_drive_read_dependencies_state"),
 			("execution", "0225_task_execution_pods"),
 			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -7207,6 +7217,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0221_drive_read_dependencies_state"),
 			("execution", "0225_task_execution_pods"),
 			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -7291,6 +7302,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0221_drive_read_dependencies_state"),
 			("execution", "0225_task_execution_pods"),
 			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -7375,6 +7387,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0221_drive_read_dependencies_state"),
 			("execution", "0225_task_execution_pods"),
 			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -7571,6 +7584,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0221_drive_read_dependencies_state"),
 			("execution", "0225_task_execution_pods"),
 			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
 		])
 		.await;
 
@@ -7682,6 +7696,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0221_drive_read_dependencies_state"),
 			("execution", "0225_task_execution_pods"),
 			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -8318,6 +8333,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0221_drive_read_dependencies_state"),
 			("execution", "0225_task_execution_pods"),
 			("execution", "0226_task_execution_pod_state"),
+			("execution", "0235_task_layer_fold"),
 		])
 		.await;
 	let tenant = "call-owner";

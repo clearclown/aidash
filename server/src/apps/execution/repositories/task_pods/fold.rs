@@ -14,7 +14,7 @@ use sha2::{Digest as _, Sha256};
 use std::{collections::BTreeMap, io::Cursor};
 use tokio::io::AsyncReadExt as _;
 
-type Files = BTreeMap<String, Digest>;
+pub(super) type Files = BTreeMap<String, Digest>;
 const MAX_BYTES: u64 = 2 << 30;
 const MAX_FILES: usize = 50_000;
 
@@ -27,7 +27,12 @@ fn regenerable(path: &str) -> bool {
 	})
 }
 
-async fn load_base(store: &Store, tenant: &str, digest: &str, size: u64) -> Result<Files> {
+pub(super) async fn load_base(
+	store: &Store,
+	tenant: &str,
+	digest: &str,
+	size: u64,
+) -> Result<Files> {
 	let blobs = store.capabilities.blob_store().await?;
 	let manifest = aidash_application::scratch::space_base::read_manifest(
 		blobs.as_ref(),
@@ -41,7 +46,12 @@ async fn load_base(store: &Store, tenant: &str, digest: &str, size: u64) -> Resu
 	Ok(manifest.files().map(|(p, d)| (p.to_owned(), d)).collect())
 }
 
-async fn blob(store: &Store, tenant: &str, digest: Digest, limit: u64) -> Result<Vec<u8>> {
+pub(super) async fn blob(
+	store: &Store,
+	tenant: &str,
+	digest: Digest,
+	limit: u64,
+) -> Result<Vec<u8>> {
 	let store = store.capabilities.blob_store().await?;
 	let mut bytes = Vec::new();
 	store
@@ -57,7 +67,7 @@ async fn blob(store: &Store, tenant: &str, digest: Digest, limit: u64) -> Result
 	Ok(bytes)
 }
 
-struct Loaded(BTreeMap<String, Vec<u8>>);
+pub(super) struct Loaded(pub(super) BTreeMap<String, Vec<u8>>);
 impl ContentLoader for Loaded {
 	type Error = Error;
 	fn load(&self, digest: &str) -> Result<&[u8]> {
@@ -72,7 +82,7 @@ fn hidden(entries: &BTreeMap<String, Entry>, path: &str) -> bool {
 	path.match_indices('/').any(|(i, _)| {
 		matches!(
 			entries.get(&path[..i]),
-			Some(Entry::Opaque | Entry::Deleted | Entry::File { .. })
+			Some(Entry::Opaque | Entry::Deleted | Entry::Unsupported | Entry::File { .. })
 		)
 	})
 }
@@ -226,7 +236,12 @@ async fn apply(
 		return Ok(());
 	}
 	let prior = base(store, tx, tenant, binding.scratch_space_id).await?;
-	let mut current = load_base(store, tenant, &prior.digest, prior.manifest_bytes as u64).await?;
+	let mut current = if task.parent_id.is_some() {
+		ancestor.clone()
+	} else {
+		load_base(store, tenant, &prior.digest, prior.manifest_bytes as u64).await?
+	};
+	let mut accepted = BTreeMap::new();
 	// Apply deletions before file/directory replacements.
 	let mut changes: Vec<_> = changes.into_iter().collect();
 	changes.sort_by_key(|(_, e)| !matches!(e, Entry::Deleted));
@@ -303,6 +318,9 @@ async fn apply(
 				&loaded,
 			)?
 		};
+		if !matches!(result, Resolution::Conflict(_)) {
+			accepted.insert(p.clone(), ours.map(|d| d.to_string()));
+		}
 		match result {
 			Resolution::TakeOurs => {
 				if let (Some(d), Some((size, file))) = (ours, input) {
@@ -335,15 +353,42 @@ async fn apply(
 		}
 	}
 	let manifest = SpaceBaseManifest::new(current)?;
-	bases::replace(
-		store,
-		tx,
-		tenant,
-		binding.scratch_space_id,
-		Some(prior),
-		&manifest,
-	)
-	.await?;
+	let mut layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(binding.layer_id))
+		.select_for_update()
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.ok_or(Error::Forbidden)?;
+	if task.parent_id.is_some() {
+		let version = bases::version(
+			store,
+			tx,
+			tenant,
+			binding.scratch_space_id,
+			&manifest,
+			false,
+		)
+		.await?;
+		layer.result_version_id = Some(version.id);
+		layer.last_active_at = Utc::now();
+	} else {
+		bases::replace(
+			store,
+			tx,
+			tenant,
+			binding.scratch_space_id,
+			Some(prior),
+			&manifest,
+		)
+		.await?;
+	}
+	layer.cleanup_receipt = Some(reinhardt::db::orm::Json(serde_json::to_value(accepted)?));
+	TaskLayer::objects()
+		.save_with_executor(&mut **tx, &layer)
+		.await
+		.map_err(DbError::from)?;
 	Ok(())
 }
 
@@ -353,7 +398,7 @@ pub(crate) async fn complete(
 	task: &Task,
 	report: &mut String,
 ) -> Result<()> {
-	if task.parent_id.is_some() {
+	if remote(store, tx, task.id).await? {
 		return Ok(());
 	}
 	let Some(pod) = TaskPod::objects()
@@ -374,4 +419,226 @@ pub(crate) async fn complete(
 	let result = apply(store, tx, task, &pod.tenant, &snapshot, report).await;
 	let release = snapshot.release().await;
 	result.and(release)
+}
+
+/// Build the private work manifest over the parent's pinned ancestor. New Tasks
+/// reference this detached version and never promote it to current for the Space.
+pub(super) async fn child_base(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	base: SpaceBaseVersion,
+) -> Result<(Uuid, SpaceBaseVersion, Option<SpaceBaseVersion>)> {
+	use reinhardt::query::{
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let parent = crate::database::native::query_scalar::<Option<Uuid>>(
+		&Query::select()
+			.column("parent_id")
+			.from("tasks")
+			.and_where(Expr::col("id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?
+	.flatten();
+	let Some(parent) = parent else {
+		return Ok((base.id, base, None));
+	};
+	if remote(store, tx, task).await? {
+		return Ok((base.id, base, None));
+	}
+	let Some(pod) = TaskPod::objects()
+		.filter(TaskPod::field_scratch_space_id().eq(space))
+		.filter(TaskPod::field_task_id().eq(Some(parent)))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+	else {
+		return Ok((base.id, base, None));
+	};
+	let parent_layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.ok_or(Error::Forbidden)?;
+	let space_ancestor = parent_layer
+		.space_ancestor_id
+		.unwrap_or(parent_layer.base_version_id);
+	let binding = pinned_placement(&mut **tx, &pod).await?;
+	let snapshot = Snapshot {
+		runner: crate::bootstrap::operation_runner(store)?,
+		binding,
+		id: Uuid::new_v4(),
+	};
+	let result = capture_parent(store, tx, tenant, &snapshot).await;
+	let release = snapshot.release().await;
+	let (work, inherited) = result?;
+	release?;
+	lock_generation(&mut **tx, tenant, snapshot.binding.fence).await?;
+	Ok((
+		space_ancestor,
+		bases::version(
+			store,
+			tx,
+			tenant,
+			space,
+			&SpaceBaseManifest::new(work)?,
+			false,
+		)
+		.await?,
+		Some(inherited),
+	))
+}
+
+async fn capture_parent(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	snapshot: &Snapshot,
+) -> Result<(Files, SpaceBaseVersion)> {
+	use serde_json::Value;
+	let b = &snapshot.binding;
+	let mut work = load_base(store, tenant, &b.base_manifest, b.manifest_bytes).await?;
+	let mut layout: BTreeMap<String, Value> = BTreeMap::new();
+	if let Some(inherited) = &b.inherited {
+		let members = load_base(store, tenant, &inherited.digest, inherited.manifest_bytes).await?;
+		let id = members
+			.get("layout.json")
+			.ok_or_else(|| Error::Invalid("missing child snapshot layout".into()))?;
+		layout = serde_json::from_slice(&blob(store, tenant, *id, MAX_BYTES).await?)?;
+	}
+	let members = snapshot.members().await?;
+	let entries: BTreeMap<_, _> = members.iter().map(|(p, m)| (p.clone(), m.entry)).collect();
+	layout.retain(|p, _| !hidden(&entries, p) && !entries.contains_key(p));
+	work.retain(|p, _| {
+		let key = format!("work/{p}");
+		!hidden(&entries, &key) && !entries.contains_key(&key)
+	});
+	for (p, member) in members {
+		aidash_domain::registry::rules::validate_path(&p)?;
+		let mut meta = member.metadata;
+		let kind = match member.entry {
+			Entry::File { offset, size } => {
+				let (d, f) = snapshot.file(offset, size).await?;
+				bases::store_content(store, tx, tenant, d, size, Box::pin(f)).await?;
+				meta["digest"] = serde_json::json!(d.to_string());
+				if let Some(path) = p.strip_prefix("work/") {
+					work.insert(path.to_string(), d);
+				}
+				"file"
+			}
+			Entry::Directory => "directory",
+			Entry::Opaque => "opaque",
+			Entry::Deleted => "deleted",
+			Entry::Unsupported if meta["symlink"].is_string() => "symlink",
+			Entry::Unsupported if meta["fifo"] == true => "fifo",
+			Entry::Unsupported => {
+				return Err(Error::Conflict(format!(
+					"Child snapshot cannot represent {p}"
+				)));
+			}
+		};
+		meta["kind"] = serde_json::json!(kind);
+		layout.insert(p, meta);
+	}
+	let mut objects = Files::new();
+	for member in layout.values() {
+		if let Some(d) = member["digest"].as_str() {
+			objects.insert(
+				format!("files/{d}"),
+				d.parse()
+					.map_err(|_| Error::Invalid("invalid inherited blob digest".into()))?,
+			);
+		}
+	}
+	let bytes = serde_json::to_vec(&layout)?;
+	let d = Digest::from_bytes(Sha256::digest(&bytes).into());
+	bases::store_content(
+		store,
+		tx,
+		tenant,
+		d,
+		bytes.len() as u64,
+		Box::pin(Cursor::new(bytes)),
+	)
+	.await?;
+	objects.insert("layout.json".into(), d);
+	let inherited = bases::version(
+		store,
+		tx,
+		tenant,
+		b.scratch_space_id,
+		&SpaceBaseManifest::new(objects)?,
+		false,
+	)
+	.await?;
+	Ok((work, inherited))
+}
+
+pub(super) async fn effective_work(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	snapshot: &Snapshot,
+) -> Result<Files> {
+	let binding = &snapshot.binding;
+	let mut files = load_base(
+		store,
+		tenant,
+		&binding.base_manifest,
+		binding.manifest_bytes,
+	)
+	.await?;
+	let entries: BTreeMap<_, _> = snapshot
+		.entries()
+		.await?
+		.into_iter()
+		.filter_map(|(p, e)| p.strip_prefix("work/").map(|p| (p.to_owned(), e)))
+		.collect();
+	files.retain(|p, _| !hidden(&entries, p) && !entries.contains_key(p));
+	for (p, entry) in entries {
+		if let Entry::File { offset, size } = entry {
+			aidash_domain::registry::rules::validate_path(&p)?;
+			let (digest, input) = snapshot.file(offset, size).await?;
+			bases::store_content(store, tx, tenant, digest, size, Box::pin(input)).await?;
+			files.insert(p, digest);
+		}
+	}
+	Ok(files)
+}
+
+async fn remote(store: &Store, tx: &mut Transaction, task: Uuid) -> Result<bool> {
+	use reinhardt::query::{
+		Expr, ExprTrait as _, JoinType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let Some(node) =
+		crate::apps::federation::remote::models::Delegation::node_for_task(&mut **tx, task).await?
+	else {
+		return Ok(false);
+	};
+	let thread_node = crate::database::native::query_scalar::<String>(
+		&Query::select()
+			.column(("threads", "node"))
+			.from("tasks")
+			.join(
+				JoinType::InnerJoin,
+				"threads",
+				Expr::col(("threads", "id")).equals(("tasks", "thread_id")),
+			)
+			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **tx)
+	.await?;
+	Ok(!aidash_domain::nodes::is_home(
+		&node,
+		store.deployment.as_str(),
+		&thread_node,
+	))
 }

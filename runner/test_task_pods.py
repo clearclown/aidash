@@ -439,26 +439,27 @@ class TaskPodTests(TestCase):
 
         whiteout = self.root / 'removed'
         whiteout.touch()
-        getinfo = tarfile.TarFile.gettarinfo
+        from types import SimpleNamespace
+        import stat
+        original = os.stat
 
-        def info(tar, name, *args, **kwargs):
-            item = getinfo(tar, name, *args, **kwargs)
-            if Path(name) == whiteout:
-                item.type, item.devmajor, item.devminor = tarfile.CHRTYPE, 0, 0
-            return item
-
-        def attrs(name, **_):
-            self.assertNotEqual(Path(name), whiteout)
-            return []
+        def info(path, *args, **kwargs):
+            entry = original(path, *args, **kwargs)
+            if path == 'removed' and 'dir_fd' in kwargs:
+                return SimpleNamespace(st_mode=stat.S_IFCHR, st_uid=entry.st_uid, st_gid=entry.st_gid,
+                                       st_mtime=entry.st_mtime, st_ctime_ns=entry.st_ctime_ns,
+                                       st_dev=entry.st_dev, st_ino=entry.st_ino, st_size=0, st_rdev=0)
+            return entry
 
         output = io.BytesIO()
         with (
-            patch.object(tarfile.TarFile, 'gettarinfo', info),
-            patch.object(os, 'listxattr', create=True, side_effect=attrs),
+            patch.object(os, 'stat', side_effect=info),
+            patch.object(os, 'listxattr', create=True, return_value=[]) as attrs,
         ):
             archive(self.root, output)
         output.seek(0)
         with tarfile.open(fileobj=output) as tar:
+            self.assertEqual(attrs.call_count, 1)  # Only the upper directory was opened.
             deletion = tar.getmember('./removed')
             self.assertTrue(deletion.ischr())
             self.assertEqual((deletion.devmajor, deletion.devminor), (0, 0))
@@ -562,7 +563,8 @@ def test_layer_manifest_pages_preserve_snapshot_ranges_and_whiteouts(tmp_path):
     last = manifest_page(data, page['next'])
     assert len(page['entries']) == 512
     assert last['next'] is None
-    assert last['entries'][1] == {'path': 'work/shared/removed', 'kind': 'deleted'}
+    assert last['entries'][1]['path'] == 'work/shared/removed'
+    assert last['entries'][1]['kind'] == 'deleted'
     with data.open('rb') as source:
         for i, entry in enumerate(page['entries'] + last['entries'][:1]):
             source.seek(entry['offset'])

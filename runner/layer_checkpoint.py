@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tarfile
@@ -16,23 +17,88 @@ from uuid import UUID
 
 def archive(root, output):
     """PAX keeps file metadata and xattrs; overlay whiteouts are device entries."""
+    links = {}
+
+    def version(info):
+        return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
+
+    def header(path, info):
+        item = tarfile.TarInfo(path)
+        item.mode = stat.S_IMODE(info.st_mode)
+        item.uid, item.gid = info.st_uid, info.st_gid
+        item.mtime = info.st_mtime
+        return item
+
+    def attributes(item, fd):
+        for name in os.listxattr(fd):
+            value = os.getxattr(fd, name)
+            item.pax_headers['AIDASH.xattr.' + name] = base64.b64encode(value).decode('ascii')
+
+    # Pin each ancestor with a directory fd. Concurrent guest renames must
+    # never redirect a privileged snapshot read through a different parent.
+    def visit(tar, parent, name, path):
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        item = header(path, info)
+        if stat.S_ISREG(info.st_mode):
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(name, flags, dir_fd=parent), 'rb') as source:
+                if version(os.fstat(source.fileno())) != version(info):
+                    raise ValueError('Task Layer changed during snapshot')
+                key = info.st_dev, info.st_ino
+                first = links.get(key)
+                if first is not None:
+                    item.type = tarfile.LNKTYPE
+                    item.linkname, offset, prior = first
+                    if prior != version(info):
+                        raise ValueError('Task Layer hard link changed during snapshot')
+                    item.pax_headers.update({'AIDASH.file_offset': str(offset),
+                                             'AIDASH.file_size': str(info.st_size)})
+                    tar.addfile(item)
+                else:
+                    item.size = info.st_size
+                    attributes(item, source.fileno())
+                    tar.addfile(item, source)
+                    if info.st_nlink > 1:
+                        offset = tar.offset - ((item.size + 511) // 512) * 512
+                        links[key] = path, offset, version(info)
+                if version(os.fstat(source.fileno())) != version(info):
+                    raise ValueError('Task Layer changed during snapshot')
+        elif stat.S_ISDIR(info.st_mode):
+            fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            try:
+                if version(os.fstat(fd)) != version(info):
+                    raise ValueError('Task Layer changed during snapshot')
+                item.type = tarfile.DIRTYPE
+                attributes(item, fd)
+                tar.addfile(item)
+                for child in sorted(os.listdir(fd)):
+                    visit(tar, fd, child, path + '/' + child)
+                if version(os.fstat(fd)) != version(info):
+                    raise ValueError('Task Layer changed during snapshot')
+            finally:
+                os.close(fd)
+        else:
+            if stat.S_ISLNK(info.st_mode):
+                item.type = tarfile.SYMTYPE
+                item.linkname = os.readlink(name, dir_fd=parent)
+            elif stat.S_ISCHR(info.st_mode) or stat.S_ISBLK(info.st_mode):
+                item.type = tarfile.CHRTYPE if stat.S_ISCHR(info.st_mode) else tarfile.BLKTYPE
+                item.devmajor, item.devminor = os.major(info.st_rdev), os.minor(info.st_rdev)
+            elif stat.S_ISFIFO(info.st_mode):
+                item.type = tarfile.FIFOTYPE
+            else:
+                return
+            tar.addfile(item)
+        if version(os.stat(name, dir_fd=parent, follow_symlinks=False)) != version(info):
+            raise ValueError('Task Layer changed during snapshot')
+
     root = Path(root)
-
-    def attributes(info):
-        # Overlay deletion markers are identified by their device number. The
-        # sandbox cannot open the 0:0 character device to enumerate attributes.
-        if info.ischr() and (info.devmajor, info.devminor) == (0, 0):
-            return info
-        path = root / info.name
-        for name in os.listxattr(path, follow_symlinks=False):
-            value = os.getxattr(path, name, follow_symlinks=False)
-            info.pax_headers['AIDASH.xattr.' + name] = base64.b64encode(value).decode('ascii')
-        return info
-
-    with tarfile.open(
-        fileobj=output, mode='w|', format=tarfile.PAX_FORMAT, dereference=False
-    ) as tar:
-        tar.add(str(root), arcname='.', filter=attributes)
+    parent = os.open(root.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        with tarfile.open(fileobj=output, mode='w|', format=tarfile.PAX_FORMAT) as tar:
+            visit(tar, parent, root.name, '.')
+    finally:
+        os.close(parent)
 
 
 def local_disk(controller, claim):
@@ -172,6 +238,12 @@ def manifest_page(data, offset):
                 entry = {'path': path}
                 if member.isfile():
                     entry.update(kind='file', size=member.size, offset=member.offset_data)
+                elif member.islnk() and 'AIDASH.file_offset' in member.pax_headers:
+                    pos = int(member.pax_headers['AIDASH.file_offset'])
+                    size = int(member.pax_headers['AIDASH.file_size'])
+                    if not 0 <= pos <= pos + size <= member.offset:
+                        raise ValueError('invalid hard link snapshot range')
+                    entry.update(kind='file', offset=pos, size=size)
                 elif member.ischr() and (member.devmajor, member.devminor) == (0, 0):
                     entry['kind'] = 'deleted'
                 elif member.isdir():
@@ -180,6 +252,14 @@ def manifest_page(data, offset):
                     entry['kind'] = 'opaque' if opaque else 'directory'
                 else:
                     entry['kind'] = 'unsupported'
+                entry['metadata'] = {
+                    'mode': member.mode, 'uid': member.uid, 'gid': member.gid,
+                    'mtime': member.mtime, 'symlink': member.linkname if member.issym() else None,
+                    'hardlink': member.linkname.removeprefix('./') if member.islnk() else None,
+                    'fifo': member.isfifo(),
+                    'xattrs': {key.removeprefix('AIDASH.xattr.'): val for key, val in member.pax_headers.items()
+                               if key.startswith('AIDASH.xattr.user.') and not key.startswith('AIDASH.xattr.user.overlay.')},
+                }
                 entries.append(entry)
                 if len(entries) == 512:
                     return {'entries': entries, 'next': tar.offset}
@@ -190,6 +270,18 @@ def checkpoint(controller, route, request):
     from control import scratch_resource_name
     from runner_journal import save, sync_directory
 
+    if route == '/v2/layer/quiesce':
+        space = request['scratch_space_id']
+        now = time.time()
+        with controller._space_lock(space):
+            controller._ensure_journal_index()
+            with controller.lock:
+                active = controller.foreground_jobs.get(space, 0)
+                viewed = any(end > now for end in controller.viewers.get(space, {}).values())
+            if active or viewed or controller._background_hold(space, now):
+                return {'quiescent': False}
+            controller.stop(space, reason='stint_rebase')
+            return {'quiescent': True}
     stint = str(UUID(request['stint_id']))
     backend = controller.backend
     directory = backend.root.parent / 'checkpoints'

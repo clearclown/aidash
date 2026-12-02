@@ -146,6 +146,9 @@ class NodeCache:
             if not (self.kubelet_pods / uid).is_dir():
                 raise ValueError('Pod cache pin requires a local kubelet Pod directory')
             refs = [f'spaces/{space}/{digest(request["version"])}', package]
+            for key in ('patch_version', 'inherited_version'):
+                if key in request:
+                    refs.append(f'spaces/{space}/{digest(request[key])}')
             if request['source'] == 'nodeCache':
                 refs.append(
                     'images/' + digest(request['image'].rsplit('@sha256:', 1)[1]) + '/rootfs'
