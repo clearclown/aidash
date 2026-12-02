@@ -44,6 +44,8 @@ pub struct Message {
 	pub run_id: Option<uuid::Uuid>,
 	#[field(null = true)]
 	pub completion: Option<reinhardt::db::orm::Json<serde_json::Value>>,
+	#[field(field_type = "text", null = true)]
+	pub reopen_status: Option<String>,
 }
 
 impl Message {
@@ -118,6 +120,19 @@ impl Message {
 		key: &str,
 		run: Option<Uuid>,
 	) -> Result<MessageContract> {
+		Ok(Self::append_keyed(tx, thread, sender, content, key, run)
+			.await?
+			.0)
+	}
+
+	pub(crate) async fn append_keyed(
+		tx: &mut dyn TransactionExecutor,
+		thread: Uuid,
+		sender: &str,
+		content: &str,
+		key: &str,
+		run: Option<Uuid>,
+	) -> Result<(MessageContract, bool)> {
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new("messages"))
 			.columns([
@@ -150,7 +165,7 @@ impl Message {
 			let message: MessageContract =
 				serde_json::from_value(QueryRow::from_backend_row(row).data)?;
 			event_records::append(tx, Some(thread), "message.created", json!(message)).await?;
-			Ok(message)
+			Ok((message, true))
 		} else {
 			let message = Self::objects()
 				.filter(Self::field_idempotency_key().eq(Some(key.to_owned())))
@@ -168,7 +183,7 @@ impl Message {
 			{
 				return Err(Error::Conflict("message idempotency key reused".into()));
 			}
-			Ok(message.into())
+			Ok((message.into(), false))
 		}
 	}
 }
@@ -181,6 +196,7 @@ impl crate::database::Record for Message {
 	fn decode(row: &crate::database::native::Row) -> crate::Result<Self> {
 		Ok(Self {
 			id: row.try_get("id")?,
+			reopen_status: row.try_get("reopen_status")?,
 			tenant: row.try_get("tenant")?,
 			thread_id: row.try_get("thread_id")?,
 			thread: ForeignKeyField::new(),

@@ -31,4 +31,18 @@ pub struct Thread {
 	pub scratch_wipe_requested: bool,
 	#[field(auto_now_add = true)]
 	pub created_at: DateTime<Utc>,
+	#[field(default = false)]
+	pub conducted: bool,
+	#[field(default = false)]
+	pub node_readable: bool,
+	#[field(default = 0)]
+	pub card_number: i64,
+	#[field(null = true)]
+	pub closed_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub archived_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub topology: Option<reinhardt::db::orm::Json<serde_json::Value>>,
+	#[field(null = true)]
+	pub reference_snapshots: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 }

@@ -146,6 +146,22 @@ impl ChannelScope for NativeChannels<'_> {
 		content: &str,
 		key: &str,
 	) -> Result<Message> {
+		if super::conducted::closed(self.lease.tx(), thread).await? {
+			if self.run_id.is_some() {
+				return Err(aidash_application::Error::Conflict(
+					"thread is closed".into(),
+				));
+			}
+			return Ok(super::conducted::request_reopen(
+				self.store,
+				self.lease.tx(),
+				thread,
+				sender,
+				content,
+				key,
+			)
+			.await?);
+		}
 		if let Some(run) = self.run_id {
 			let message = MessageRecord::append_in(
 				self.lease.tx().as_mut(),

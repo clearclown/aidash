@@ -147,6 +147,58 @@ impl Access {
 	}
 }
 
+/// Start the Conductor and persist the requester, snapshots and Task Model in
+/// the same transaction. A refused model cannot leave an empty Card.
+pub(crate) async fn conducted(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	title: &str,
+	request: &str,
+	node: Option<&aidash_domain::nodes::NodeName>,
+	explicit: Option<aidash_domain::TaskModel>,
+) -> Result<aidash_domain::threads::ThreadOpened> {
+	use aidash_application::registry::system::conductor;
+	let mut access = Access::begin(&f.store, identity).await?;
+	let result = async {
+		let selection = match explicit {
+			Some(model) => model,
+			None => crate::apps::identity::repositories::conductor_model::read(
+				&mut **access.tx,
+				&identity.tenant,
+			)
+			.await?
+			.ok_or(aidash_domain::TaskModelRefusal::TaskModelRequired)?,
+		};
+		selection.validate()?;
+		let mut mutations = crate::bootstrap::thread_mutations(&mut access, &f.store);
+		mutations.scratch_policy = Some(&f.config.scratch_policy);
+		let (thread, task) = aidash_application::threads::mutations::open_conducted(
+			&mut mutations,
+			title,
+			request,
+			node,
+		)
+		.await?;
+		super::execution::set_task_model(&mut access, task.id, Some(&selection)).await?;
+		let agent = aidash_domain::registry::EntityRef {
+			id: conductor::ID.into(),
+			version: conductor::VERSION.into(),
+		};
+		let delegation = super::execution::delegate_in(f, &mut access, task.id, &agent).await?;
+		let task = access.task_read(task.id).await?;
+		Ok(aidash_domain::threads::ThreadOpened {
+			thread,
+			task: Some(task),
+			conversation: None,
+			delegation: Some(delegation),
+		})
+	}
+	.await;
+	let response = access.finish(result).await?;
+	f.notify.notify_waiters();
+	Ok(response)
+}
+
 pub async fn conversation(
 	f: &Federation,
 	identity: &SubjectIdentity,

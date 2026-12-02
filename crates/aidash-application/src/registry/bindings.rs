@@ -150,7 +150,11 @@ pub async fn resolve_with_model(
 			));
 		}
 	}
-	let normalized = agent_definition.normalized_bindings(&agent.registry_deployment)?;
+	let conductor = agent.id == super::system::conductor::ID;
+	let mut normalized = agent_definition.normalized_bindings(&agent.registry_deployment)?;
+	if conductor {
+		normalized.retain(|item| item.binding.kind != BindingKind::Memory);
+	}
 	let overrides = NormalizedBinding::member_overrides(&normalized);
 	let mut pending: Vec<_> = normalized
 		.into_iter()
@@ -232,7 +236,7 @@ pub async fn resolve_with_model(
 		}
 	}
 	let remote_without_mounted_skills = remote && !source_skill_support;
-	if !memory_provider {
+	if !memory_provider && !conductor {
 		pending.push(Pending {
 			normalized: aidash_domain::registry::bindings::memory_defaults::binding(
 				&agent.registry_deployment,
@@ -427,6 +431,13 @@ pub async fn resolve_with_model(
 				return Err(Error::Invalid(
 					"mandatory tools retain their canonical aliases".into(),
 				));
+			}
+			if !aidash_domain::tool::conductor::permits(
+				&agent.id,
+				&agent.version,
+				&descriptor.operation,
+			) {
+				return Err(Error::Forbidden);
 			}
 			if aidash_domain::tool::configurator::TOOLS.contains(&descriptor.operation.as_str())
 				&& (remote

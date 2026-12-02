@@ -1,0 +1,347 @@
+//! Conducted admission and reference disclosure share the caller's transaction.
+use super::mutations::NativeMutations;
+use crate::{Error, Result, authorization::access::Access};
+use aidash_domain::{
+	Message, Task, Thread,
+	threads::{
+		kanban::Ending,
+		references::{Reference, numbers},
+	},
+};
+use reinhardt::query::{
+	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use uuid::Uuid;
+
+pub(crate) async fn latest_root(access: &mut Access, id: Uuid) -> Result<Option<Task>> {
+	let sql = Query::select()
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("tasks"))
+		.and_where(Expr::col("thread_id").eq(Expr::value(id)))
+		.and_where(Expr::col("parent_id").is_null())
+		.order_by(Alias::new("created_at"), Order::Desc)
+		.order_by(Alias::new("id"), Order::Desc)
+		.limit(1)
+		.to_string(PostgresQueryBuilder);
+	crate::database::query_as(&sql)
+		.fetch_optional(&mut **access.tx)
+		.await
+}
+
+async fn reference(access: &mut Access, thread: &Thread, number: i64) -> Result<Reference> {
+	let absent = || Error::NotFound("referenced Thread".into());
+	let sql = Query::select()
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("node").eq(Expr::value(thread.node.as_str())))
+		.and_where(Expr::col("tenant").eq(Expr::value(&access.identity.tenant)))
+		.and_where(Expr::col("card_number").eq(Expr::value(number)))
+		.and_where(Expr::col("deleted_at").is_null())
+		.and_where(Expr::col("id").ne(Expr::value(thread.id)))
+		.and_where(
+			Expr::col("id").not_in_subquery(
+				Query::select()
+					.column(Alias::new("thread_id"))
+					.from(Alias::new("subnodes"))
+					.to_owned(),
+			),
+		)
+		.to_string(PostgresQueryBuilder);
+	let target: Thread = crate::database::query_as(&sql)
+		.fetch_optional(&mut **access.tx)
+		.await?
+		.ok_or_else(absent)?;
+	if !access.allowed(target.id, "thread.read").await? {
+		return Err(absent());
+	}
+	let task = latest_root(access, target.id).await?;
+	if let Some(task) = &task
+		&& !access.task_visible(task).await?
+	{
+		return Err(absent());
+	}
+	let answer = if let Some(task) = &task
+		&& Ending::from_root(task.status).is_some()
+	{
+		let sql = Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("messages"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(target.id)))
+			.and_where(Expr::cust("completion ->> 'task_id'").eq(Expr::value(task.id.to_string())))
+			.order_by(Alias::new("created_at"), Order::Desc)
+			.order_by(Alias::new("id"), Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder);
+		let message: Option<Message> = crate::database::query_as(&sql)
+			.fetch_optional(&mut **access.tx)
+			.await?;
+		if let Some(message) = message {
+			if !access.message_visible(&message).await? {
+				return Err(absent());
+			}
+			Some(message.content)
+		} else {
+			None
+		}
+	} else {
+		None
+	};
+	Ok(Reference::snapshot(
+		target.id,
+		number,
+		&target.title,
+		task.as_ref().map(|t| t.description.as_str()),
+		answer.as_deref(),
+	))
+}
+
+#[async_trait::async_trait]
+impl aidash_application::threads::mutations::ConductedAdmission for NativeMutations<'_> {
+	async fn seal_root(
+		&mut self,
+		thread: &Thread,
+		request: &str,
+	) -> aidash_application::Result<()> {
+		let mut snapshots = vec![];
+		for number in numbers(request)
+			.map_err(|_| aidash_application::Error::NotFound("referenced Thread".into()))?
+		{
+			snapshots.push(reference(self.access, thread, number).await?);
+		}
+		let readable: bool = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("threads_node_readable"))
+				.from(Alias::new("nodes"))
+				.and_where(Expr::col("tenant").eq(Expr::value(&self.access.identity.tenant)))
+				.and_where(Expr::col("name").eq(Expr::value(thread.node.as_str())))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **self.access.tx)
+		.await?;
+		let sql = Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("conducted"), true)
+			.value(Alias::new("node_readable"), readable)
+			.value(
+				Alias::new("reference_snapshots"),
+				serde_json::json!(snapshots),
+			)
+			.and_where(Expr::col("id").eq(Expr::value(thread.id)))
+			.to_string(PostgresQueryBuilder);
+		crate::database::native::query(&sql)
+			.execute(&mut **self.access.tx)
+			.await?;
+		self.access.tx.forget_thread_owner(thread.id);
+		Ok(())
+	}
+}
+
+/// Lock only conducted Threads here. Existing direct writers retain their
+/// original lock modes. Archive and reopening serialize on this same row.
+pub(crate) async fn closed(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+) -> Result<bool> {
+	let sql = Query::select()
+		.columns(["closed_at", "archived_at", "deleted_at"].map(Alias::new))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(thread)))
+		.and_where(Expr::col("conducted").eq(true))
+		.lock(reinhardt::query::LockType::NoKeyUpdate)
+		.to_string(PostgresQueryBuilder);
+	let Some(row) = crate::database::native::query(&sql)
+		.fetch_optional(&mut **tx)
+		.await?
+	else {
+		return Ok(false);
+	};
+	type Time = Option<chrono::DateTime<chrono::Utc>>;
+	if row.try_get::<Time>("deleted_at")?.is_some() {
+		return Err(Error::NotFound("thread".into()));
+	}
+	if row.try_get::<Time>("archived_at")?.is_some() {
+		return Err(Error::Conflict("thread is archived".into()));
+	}
+	Ok(row.try_get::<Time>("closed_at")?.is_some())
+}
+
+/// Some metadata writes share the message.create permission. Only the message
+/// itself may be recorded after the Root Task closes.
+pub(crate) async fn require_open(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+) -> Result<()> {
+	if closed(tx, thread).await? {
+		return Err(Error::Conflict("thread is closed".into()));
+	}
+	Ok(())
+}
+
+pub(crate) async fn request_reopen(
+	store: &crate::store::Store,
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+	sender: &str,
+	content: &str,
+	key: &str,
+) -> Result<Message> {
+	let (message, inserted) = crate::apps::workspaces::models::Message::append_keyed(
+		&mut **tx, thread, sender, content, key, None,
+	)
+	.await?;
+	if !inserted {
+		return Ok(message);
+	}
+	let sql = Query::update()
+		.table(Alias::new("messages"))
+		.value(Alias::new("reopen_status"), "pending")
+		.and_where(Expr::col("id").eq(Expr::value(message.id)))
+		.and_where(Expr::col("reopen_status").is_null())
+		.to_string(PostgresQueryBuilder);
+	if crate::database::native::query(&sql)
+		.execute(&mut **tx)
+		.await?
+		.rows_affected()
+		== 1
+	{
+		store
+			.event(
+				tx,
+				Some(thread),
+				"thread.reopen_requested",
+				serde_json::json!({"message_id":message.id}),
+			)
+			.await?;
+	}
+	Ok(message)
+}
+
+/// Called by the Conductor in its admission transaction. A decision names the
+/// exact pending message, so an earlier decision cannot reopen a later closure.
+pub(crate) async fn decide_reopen(
+	store: &crate::store::Store,
+	access: &mut Access,
+	thread: Uuid,
+	message: Uuid,
+	decline: Option<&str>,
+) -> Result<()> {
+	access.require_thread(thread, "thread.read").await?;
+	if !access.allowed(thread, "thread.update").await? {
+		return Err(Error::Forbidden);
+	}
+	settle_pending(store, access, thread, message, decline).await
+}
+
+pub(crate) async fn settle_pending(
+	store: &crate::store::Store,
+	access: &mut Access,
+	thread: Uuid,
+	message: Uuid,
+	decline: Option<&str>,
+) -> Result<()> {
+	if !closed(&mut access.tx, thread).await? {
+		return Err(Error::Conflict("thread is open".into()));
+	}
+	if let Some(reason) = decline {
+		aidash_domain::nonempty(reason, "reason")?;
+	}
+	let sql = Query::update()
+		.table(Alias::new("messages"))
+		.value(
+			Alias::new("reopen_status"),
+			if decline.is_some() {
+				"declined"
+			} else {
+				"accepted"
+			},
+		)
+		.and_where(Expr::col("id").eq(Expr::value(message)))
+		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+		.and_where(Expr::col("reopen_status").eq("pending"))
+		.to_string(PostgresQueryBuilder);
+	if crate::database::native::query(&sql)
+		.execute(&mut **access.tx)
+		.await?
+		.rows_affected()
+		!= 1
+	{
+		return Err(Error::Conflict("no pending request to reopen".into()));
+	}
+	let kind = if decline.is_some() {
+		"thread.reopen_declined"
+	} else {
+		let task = latest_root(access, thread)
+			.await?
+			.ok_or_else(|| Error::Conflict("missing Root Task".into()))?;
+		if Ending::from_root(task.status).is_none() {
+			return Err(Error::Conflict("Root Task has not ended".into()));
+		}
+		let sql = Query::update()
+			.table(Alias::new("threads"))
+			.value_expr(Alias::new("closed_at"), Expr::cust("NULL"))
+			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder);
+		crate::database::native::query(&sql)
+			.execute(&mut **access.tx)
+			.await?;
+		let sql = Query::update()
+			.table(Alias::new("tasks"))
+			.value(Alias::new("status"), "OPEN")
+			.value_expr(Alias::new("owner"), Expr::cust("NULL"))
+			.value_expr(Alias::new("completion_key"), Expr::cust("NULL"))
+			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+			.and_where(Expr::col("id").eq(Expr::value(task.id)))
+			.and_where(Expr::col("revision").eq(task.revision))
+			.to_string(PostgresQueryBuilder);
+		if crate::database::native::query(&sql)
+			.execute(&mut **access.tx)
+			.await?
+			.rows_affected()
+			!= 1
+		{
+			return Err(Error::Conflict("Root Task changed".into()));
+		}
+		let sql = Query::update()
+			.table(Alias::new("messages"))
+			.value(Alias::new("reopen_status"), "superseded")
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+			.and_where(Expr::col("reopen_status").eq("pending"))
+			.to_string(PostgresQueryBuilder);
+		crate::database::native::query(&sql)
+			.execute(&mut **access.tx)
+			.await?;
+		"thread.reopened"
+	};
+	store
+		.event(
+			&mut access.tx,
+			Some(thread),
+			kind,
+			serde_json::json!({"message_id":message,"reason":decline}),
+		)
+		.await?;
+	Ok(())
+}
+
+/// Supply the requester's captured context to the Conductor on their behalf.
+pub(crate) async fn request_references(
+	access: &mut Access,
+	thread: Uuid,
+) -> Result<Vec<Reference>> {
+	access.require_thread(thread, "thread.read").await?;
+	let sql = Query::select()
+		.column(Alias::new("reference_snapshots"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(thread)))
+		.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+		.and_where(Expr::col("created_by").eq(access.identity.subject.as_str()))
+		.and_where(Expr::col("conducted").eq(true))
+		.and_where(Expr::col("deleted_at").is_null())
+		.to_string(PostgresQueryBuilder);
+	let value: serde_json::Value = crate::database::native::query_scalar(&sql)
+		.scalar_optional(&mut **access.tx)
+		.await?
+		.ok_or_else(|| Error::NotFound("conducted Thread".into()))?;
+	serde_json::from_value(value).map_err(|error| Error::External(error.to_string()))
+}

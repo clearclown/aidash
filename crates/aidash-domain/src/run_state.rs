@@ -566,6 +566,9 @@ pub struct RecoveryState {
 		alias = "workspace_event_cursor"
 	)]
 	pub thread_event_cursor: Option<i64>,
+	/// The single Entry Point Task whose return may wake this Conductor.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub handoff_task: Option<uuid::Uuid>,
 	/// Fingerprint of remote terminal child Tasks observed before inference.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub remote_task_fingerprint: Option<String>,

@@ -100,7 +100,9 @@ impl Scope<'_> {
 }
 #[async_trait]
 impl AgentToolScope for Scope<'_> {
-	async fn subnode_allowance(&mut self) -> Result<Option<aidash_domain::subnodes::Allowance>> {
+	async fn subnode_allowance(
+		&mut self,
+	) -> Result<Option<aidash_application::ports::authorization::tools::MemberAuthority>> {
 		use crate::apps::execution::models::subnodes::{SubnodeMemberRecord, SubnodeRecord};
 		use reinhardt::db::orm::Model;
 		let tenant = self.access.identity.tenant.clone();
@@ -129,7 +131,12 @@ impl AgentToolScope for Scope<'_> {
 		if members.is_empty() {
 			return Err(aidash_application::Error::Forbidden);
 		}
-		Ok(Some(serde_json::from_value(row.allowance.0)?))
+		Ok(Some(
+			aidash_application::ports::authorization::tools::MemberAuthority {
+				allowance: serde_json::from_value(row.allowance.0)?,
+				conducted: row.creator_agent_id == aidash_domain::tool::conductor::ID,
+			},
+		))
 	}
 	fn transaction_active(&self) -> bool {
 		self.access.tx.is_active()

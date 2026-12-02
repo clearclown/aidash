@@ -93,7 +93,9 @@ impl BindingSnapshot {
 			.ok_or_else(|| Error::Invalid("snapshot lacks Agent".into()))?
 			.definition
 			.normalized_bindings(&self.agent.registry_deployment)?;
-		if !normalized.iter().any(|binding| {
+		if self.agent.id == crate::tool::conductor::ID {
+			normalized.retain(|item| item.binding.kind != BindingKind::Memory);
+		} else if !normalized.iter().any(|binding| {
 			binding.binding.kind == BindingKind::Memory
 				&& definitions
 					.get(&binding.binding.target)

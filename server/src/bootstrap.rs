@@ -678,6 +678,24 @@ impl RuntimeTasks {
 				},
 			)),
 		);
+		let reopening = recovery_runtime.clone();
+		tasks.spawn_service(
+			"thread-reopening",
+			runtime_task(watched_loop::run(
+				"thread-reopening",
+				Duration::from_secs(10),
+				move |_| {
+					let runtime = reopening.clone();
+					async move {
+						if let Err(error) =
+							crate::apps::workspaces::services::reopening::sweep(&runtime).await
+						{
+							tracing::warn!(%error, "Thread reopening sweep failed");
+						}
+					}
+				},
+			)),
+		);
 		let retention = recovery_runtime.store.clone();
 		let audit_retention_days = federation.config.tenancy.audit_retention_days;
 		let serving = event_streams.is_some();
@@ -703,6 +721,14 @@ impl RuntimeTasks {
 								.await
 							{
 								tracing::warn!(%error, "Tenant purge sweep failed");
+							}
+							if let Err(error) =
+								crate::apps::workspaces::services::thread_retention::sweep(
+									&retention,
+								)
+								.await
+							{
+								tracing::warn!(%error,"Thread retention sweep failed");
 							}
 							if let Err(error) = crate::apps::identity::services::node_purge::sweep(
 								&retention,
@@ -1701,22 +1727,6 @@ pub(crate) fn execution_grant_scope(
 	access: &mut crate::authorization::access::Access,
 ) -> crate::apps::identity::repositories::execution::GrantScope<'_> {
 	crate::apps::identity::repositories::execution::GrantScope { access }
-}
-
-pub(crate) fn graph_projection_scope<'a, 'scope>(
-	f: &'a Federation,
-	authority: &'a mut crate::apps::identity::services::peer::graph::GraphAuthority<'scope>,
-	source_node: &'a str,
-	node: &'a str,
-	revision: &'a str,
-) -> crate::apps::identity::repositories::graph::Projection<'a, 'scope> {
-	crate::apps::identity::repositories::graph::Projection {
-		f,
-		authority,
-		source_node,
-		node,
-		revision,
-	}
 }
 
 pub(crate) fn execution_admission_scope<'a>(
@@ -2775,14 +2785,6 @@ pub(crate) fn dashboard_login(
 	policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
 ) -> crate::apps::identity::repositories::dashboard::Login {
 	crate::apps::identity::repositories::dashboard::Login(pool, node.into(), policy)
-}
-
-pub(crate) fn graph_visibility<'a, 'scope>(
-	authority: &'a mut crate::apps::identity::repositories::graph::persistence::GraphAuthority<
-		'scope,
-	>,
-) -> crate::apps::identity::repositories::graph::Visibility<'a, 'scope> {
-	crate::apps::identity::repositories::graph::Visibility(authority)
 }
 
 /// Assemble the desktop broker's native persistence behind its application port.

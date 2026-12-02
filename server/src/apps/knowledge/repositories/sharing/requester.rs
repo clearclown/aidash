@@ -83,7 +83,7 @@ pub(crate) async fn may_read(
 		Err(Error::Forbidden | Error::NotFound(_)) => return Ok(false),
 		Err(error) => return Err(error),
 	}
-	let Some(owner) = locked_thread_owner(&mut **tx, tenant, source.thread).await? else {
+	let Some(owner) = locked_thread_owner(&mut **tx, tenant, source.thread, &subject).await? else {
 		return Ok(false);
 	};
 	let node: Option<String> = native::query_scalar(

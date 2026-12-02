@@ -26,13 +26,22 @@ impl Channels {
 			Lease::begin_message_create(&self.runtime.store, self.actor.clone(), thread).await?;
 		let result = async {
 			// Serialize Root Task selection with concurrent starts and sends.
-			crate::apps::workspaces::models::Thread::lock_existing(&mut **lease.tx(), thread)
-				.await?;
-			// Like direct execution input, lock the execution before appending
-			// any events so finalization can keep the same lock order.
 			let root =
-				crate::apps::workspaces::repositories::channels::root_execution(&mut lease, thread)
+				if crate::apps::workspaces::repositories::conducted::closed(lease.tx(), thread)
+					.await?
+				{
+					None
+				} else {
+					crate::apps::workspaces::models::Thread::lock_existing(
+						&mut **lease.tx(),
+						thread,
+					)
 					.await?;
+					crate::apps::workspaces::repositories::channels::root_execution(
+						&mut lease, thread,
+					)
+					.await?
+				};
 			let (mut message, inserted) = posting::post(
 				&self.runtime.store,
 				Some(&self.runtime),

@@ -126,6 +126,19 @@ impl ThreadMutations for NativeMutations<'_> {
 		content: &str,
 		key: &str,
 	) -> Result<()> {
+		if super::conducted::closed(&mut self.access.tx, thread).await? {
+			aidash_domain::nonempty(content, "message")?;
+			super::conducted::request_reopen(
+				self.store,
+				&mut self.access.tx,
+				thread,
+				sender,
+				content,
+				key,
+			)
+			.await?;
+			return Ok(());
+		}
 		self.store
 			.message_in(&mut self.access.tx, thread, sender, content, Some(key))
 			.await

@@ -641,9 +641,9 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	// thread observation Source and the default embedding. Built-in Memory is
 	// composed by the Node, not stored as Registry rows (#1022). Legacy
 	// versions are preserved for pinned Runs but are not automatically listed.
-	// The Tenant Configurator and its configuration guide add two
-	// release-pinned definitions.
-	assert_eq!(catalog.as_array().unwrap().len(), 7 + builtin_count);
+	// The Tenant Configurator and its configuration guide, and the Conductor
+	// and its conducting guide, each add two release-pinned definitions.
+	assert_eq!(catalog.as_array().unwrap().len(), 9 + builtin_count);
 	for (id, version) in [
 		("aidash.workspace_read", "1.3.0"),
 		("aidash.workspace_search", "1.2.0"),
@@ -655,6 +655,14 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 		(
 			aidash_application::registry::system::configurator::GUIDE,
 			aidash_application::registry::system::configurator::VERSION,
+		),
+		(
+			aidash_application::registry::system::conductor::ID,
+			aidash_application::registry::system::conductor::VERSION,
+		),
+		(
+			aidash_application::registry::system::conductor::GUIDE,
+			aidash_application::registry::system::conductor::VERSION,
 		),
 	] {
 		assert!(

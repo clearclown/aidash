@@ -182,6 +182,9 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0071_node_scratch_spaces"),
 	("workspaces", "0072_default_scratch_index"),
 	("workspaces", "0073_thread_scratch_wipes"),
+	("workspaces", "0074_conducted_threads"),
+	("workspaces", "0075_thread_card_number_index"),
+	("workspaces", "0076_thread_topology"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -218,6 +221,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0204_drive_copy_contract"),
 	("execution", "0205_capacity_limits"),
 	("execution", "0206_capacity_limits_state"),
+	("execution", "0207_reopen_judge"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -261,6 +265,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0102_thread_target_kind_state"),
 	("registry", "0103_reference_document_texts"),
 	("registry", "0104_reference_document_text_state"),
+	("registry", "0105_conductor_tools"),
 ];
 
 /// Exclude the content-store cutover to seed legacy data for its migration test.
@@ -314,6 +319,9 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0071_node_scratch_spaces"),
 	("workspaces", "0072_default_scratch_index"),
 	("workspaces", "0073_thread_scratch_wipes"),
+	("workspaces", "0074_conducted_threads"),
+	("workspaces", "0075_thread_card_number_index"),
+	("workspaces", "0076_thread_topology"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -350,6 +358,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0204_drive_copy_contract"),
 	("execution", "0205_capacity_limits"),
 	("execution", "0206_capacity_limits_state"),
+	("execution", "0207_reopen_judge"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -382,6 +391,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0102_thread_target_kind_state"),
 	("registry", "0103_reference_document_texts"),
 	("registry", "0104_reference_document_text_state"),
+	("registry", "0105_conductor_tools"),
 ];
 
 /// Goal and Completion Message migrations depend on the Thread and Model Call
@@ -394,6 +404,11 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("federation", "0033_retire_artifact_reads"),
 	("federation", "0034_completion_settlement_v2"),
 	("identity", "0130_goal_judge_model"),
+	("identity", "0131_thread_card_defaults"),
+	("identity", "0132_conductor_model"),
+	("workspaces", "0074_conducted_threads"),
+	("workspaces", "0075_thread_card_number_index"),
+	("workspaces", "0076_thread_topology"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -406,6 +421,7 @@ const REGISTRY_PRUNING_MIGRATIONS: &[(&str, &str)] = &[
 	("registry", "0102_thread_target_kind_state"),
 	("registry", "0103_reference_document_texts"),
 	("registry", "0104_reference_document_text_state"),
+	("registry", "0105_conductor_tools"),
 ];
 
 const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
@@ -417,11 +433,15 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0071_node_scratch_spaces"),
 	("workspaces", "0072_default_scratch_index"),
 	("workspaces", "0073_thread_scratch_wipes"),
+	("workspaces", "0074_conducted_threads"),
+	("workspaces", "0075_thread_card_number_index"),
+	("workspaces", "0076_thread_topology"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
 	("execution", "0205_capacity_limits"),
 	("execution", "0206_capacity_limits_state"),
+	("execution", "0207_reopen_judge"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -585,11 +605,11 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0104_reference_document_text_state"]);
-	assert_eq!(head("identity"), ["0130_goal_judge_model"]);
-	assert_eq!(head("execution"), ["0206_capacity_limits_state"]);
+	assert_eq!(head("registry"), ["0105_conductor_tools"]);
+	assert_eq!(head("identity"), ["0132_conductor_model"]);
+	assert_eq!(head("execution"), ["0207_reopen_judge"]);
 	assert_eq!(head("knowledge"), ["0069_memory_request_scope"]);
-	assert_eq!(head("workspaces"), ["0073_thread_scratch_wipes"]);
+	assert_eq!(head("workspaces"), ["0076_thread_topology"]);
 	// Assert: retain the physical graph, model snapshots, and all supported tables.
 	assert!(
 		migrations
@@ -882,15 +902,12 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0207_policy_probe")
+		.get_migration("execution", "0208_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![(
-			"execution".to_owned(),
-			"0206_capacity_limits_state".to_owned()
-		)]
+		vec![("execution".to_owned(), "0207_reopen_judge".to_owned())]
 	);
 	assert!(generated.operations.is_empty());
 }
@@ -980,6 +997,9 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0071_node_scratch_spaces"),
 			("workspaces", "0072_default_scratch_index"),
 			("workspaces", "0073_thread_scratch_wipes"),
+			("workspaces", "0074_conducted_threads"),
+			("workspaces", "0075_thread_card_number_index"),
+			("workspaces", "0076_thread_topology"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -1016,6 +1036,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_reopen_judge"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -1229,15 +1250,12 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 	let generated = after
 		.iter()
 		.find(|migration| {
-			migration.app_label == "workspaces" && migration.name == "0074_task_description_probe"
+			migration.app_label == "workspaces" && migration.name == "0077_task_description_probe"
 		})
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![(
-			"workspaces".to_owned(),
-			"0073_thread_scratch_wipes".to_owned()
-		)]
+		vec![("workspaces".to_owned(), "0076_thread_topology".to_owned())]
 	);
 	assert_eq!(generated.operations.len(), 1);
 	let reinhardt::db::migrations::Operation::AlterColumn {
@@ -1747,6 +1765,27 @@ async fn remove_agent_cluster_migrates_registry_drafts_requests_and_generation_t
 	tx.rollback().await.unwrap();
 }
 
+fn direct_thread(scratch_space_id: Uuid, title: &str) -> Thread {
+	Thread::build()
+		.scratch_space(scratch_space_id)
+		.created_by("alice")
+		.id(Uuid::new_v4())
+		.tenant("acme")
+		.node(aidash_domain::nodes::NodeName::derived("acme").to_string())
+		.title(title)
+		.revision(0)
+		.deleted_at(None)
+		.scratch_wipe_requested(false)
+		.conducted(false)
+		.node_readable(false)
+		.card_number(0)
+		.closed_at(None)
+		.archived_at(None)
+		.topology(None)
+		.reference_snapshots(None)
+		.finish()
+}
+
 #[rstest]
 #[tokio::test]
 async fn native_migrations_build_a_fresh_schema_and_preserve_records_on_replay(
@@ -1772,17 +1811,7 @@ async fn native_migrations_build_a_fresh_schema_and_preserve_records_on_replay(
 	let mut connection = lease.handle();
 	fixture.tenant_root("acme").await;
 	let scratch_space_id = fixture.scratch_space("acme").await;
-	let workspace = Thread::build()
-		.scratch_space(scratch_space_id)
-		.created_by("alice")
-		.id(Uuid::new_v4())
-		.tenant("acme")
-		.node(aidash_domain::nodes::NodeName::derived("acme").to_string())
-		.title("After native migration")
-		.revision(0)
-		.deleted_at(None)
-		.scratch_wipe_requested(false)
-		.finish();
+	let workspace = direct_thread(scratch_space_id, "After native migration");
 	Thread::objects()
 		.create_with_conn(&mut connection, &workspace)
 		.await
@@ -2363,17 +2392,7 @@ async fn management_refuses_fake_baseline_rollback_without_changing_data_or_hist
 	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
 	fixture.tenant_root("acme").await;
 	let scratch_space_id = fixture.scratch_space("acme").await;
-	let workspace = Thread::build()
-		.scratch_space(scratch_space_id)
-		.created_by("alice")
-		.id(Uuid::new_v4())
-		.tenant("acme")
-		.node(aidash_domain::nodes::NodeName::derived("acme").to_string())
-		.title("Retained")
-		.revision(0)
-		.deleted_at(None)
-		.scratch_wipe_requested(false)
-		.finish();
+	let workspace = direct_thread(scratch_space_id, "Retained");
 	Thread::objects()
 		.create_with_conn(&mut lease.handle(), &workspace)
 		.await
@@ -2551,17 +2570,7 @@ async fn escaped_whitespace_checks_still_reject_blank_content(
 	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
 	fixture.tenant_root("acme").await;
 	let scratch_space_id = fixture.scratch_space("acme").await;
-	let workspace = Thread::build()
-		.scratch_space(scratch_space_id)
-		.created_by("alice")
-		.id(Uuid::new_v4())
-		.tenant("acme")
-		.node(aidash_domain::nodes::NodeName::derived("acme").to_string())
-		.title(whitespace)
-		.revision(0)
-		.deleted_at(None)
-		.scratch_wipe_requested(false)
-		.finish();
+	let workspace = direct_thread(scratch_space_id, whitespace);
 	// Act
 	let error = Thread::objects()
 		.create_with_conn(&mut lease.handle(), &workspace)
@@ -2855,6 +2864,9 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0071_node_scratch_spaces"),
 			("workspaces", "0072_default_scratch_index"),
 			("workspaces", "0073_thread_scratch_wipes"),
+			("workspaces", "0074_conducted_threads"),
+			("workspaces", "0075_thread_card_number_index"),
+			("workspaces", "0076_thread_topology"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -2891,6 +2903,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_reopen_judge"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -2934,6 +2947,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("registry", "0102_thread_target_kind_state"),
 			("registry", "0103_reference_document_texts"),
 			("registry", "0104_reference_document_text_state"),
+			("registry", "0105_conductor_tools"),
 		])
 		.await;
 	fixture.tenant_root("acme").await;
@@ -5608,6 +5622,9 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0071_node_scratch_spaces"),
 	("workspaces", "0072_default_scratch_index"),
 	("workspaces", "0073_thread_scratch_wipes"),
+	("workspaces", "0074_conducted_threads"),
+	("workspaces", "0075_thread_card_number_index"),
+	("workspaces", "0076_thread_topology"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("identity", "0110_threads"),
@@ -5671,11 +5688,13 @@ const THREAD_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0201_retire_area_holds"),
 	("registry", "0103_reference_document_texts"),
 	("registry", "0104_reference_document_text_state"),
+	("registry", "0105_conductor_tools"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
 	("execution", "0205_capacity_limits"),
 	("execution", "0206_capacity_limits_state"),
+	("execution", "0207_reopen_judge"),
 ];
 
 struct SourceLifetimeMigration {
@@ -6274,6 +6293,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_reopen_judge"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6308,6 +6328,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0071_node_scratch_spaces"),
 			("workspaces", "0072_default_scratch_index"),
 			("workspaces", "0073_thread_scratch_wipes"),
+			("workspaces", "0074_conducted_threads"),
+			("workspaces", "0075_thread_card_number_index"),
+			("workspaces", "0076_thread_topology"),
 		])
 		.await;
 	fixture.tenant_root("scratch-upgrade").await;
@@ -6420,6 +6443,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_reopen_judge"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6454,6 +6478,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0071_node_scratch_spaces"),
 			("workspaces", "0072_default_scratch_index"),
 			("workspaces", "0073_thread_scratch_wipes"),
+			("workspaces", "0074_conducted_threads"),
+			("workspaces", "0075_thread_card_number_index"),
+			("workspaces", "0076_thread_topology"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -6574,6 +6601,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_reopen_judge"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -6608,6 +6636,9 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0071_node_scratch_spaces"),
 			("workspaces", "0072_default_scratch_index"),
 			("workspaces", "0073_thread_scratch_wipes"),
+			("workspaces", "0074_conducted_threads"),
+			("workspaces", "0075_thread_card_number_index"),
+			("workspaces", "0076_thread_topology"),
 		])
 		.await;
 	fixture.tenant_root("scratch-workspace-upgrade").await;
@@ -6754,6 +6785,9 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0071_node_scratch_spaces"),
 			("workspaces", "0072_default_scratch_index"),
 			("workspaces", "0073_thread_scratch_wipes"),
+			("workspaces", "0074_conducted_threads"),
+			("workspaces", "0075_thread_card_number_index"),
+			("workspaces", "0076_thread_topology"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -7068,6 +7102,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_reopen_judge"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -7166,6 +7201,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_reopen_judge"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -7246,6 +7282,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_reopen_judge"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -7326,6 +7363,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_reopen_judge"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -7518,6 +7556,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_reopen_judge"),
 		])
 		.await;
 
@@ -7625,6 +7664,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_reopen_judge"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -8257,6 +8297,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0204_drive_copy_contract"),
 			("execution", "0205_capacity_limits"),
 			("execution", "0206_capacity_limits_state"),
+			("execution", "0207_reopen_judge"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -8446,4 +8487,67 @@ async fn task_model_approval_migration_widens_only_within_the_tenant(
 	);
 	let changed:i64=sqlx::query_scalar("SELECT count(*) FROM authorization_catalog_history WHERE entry_id='task-model-test' AND actor='migration:identity/0119_model_approval_scope'").fetch_one(&mut *tx).await.unwrap();
 	assert_eq!(changed, 2);
+}
+
+#[rstest]
+#[tokio::test]
+async fn card_numbers_follow_creation_order_and_continue_after_upgrade(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("identity", "0131_thread_card_defaults")])
+		.await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let tenant = "card-upgrade";
+	fixture.tenant_root(tenant).await;
+	let scratch = fixture.scratch_space(tenant).await;
+	let node = aidash_domain::nodes::NodeName::derived(tenant);
+	let insert =
+		"INSERT INTO threads (tenant, node, title, scratch_space_id, created_by, id, created_at)
+                  VALUES ($1, $2, 'Card', $3, 'alice', $4, to_timestamp($5))";
+	for (id, at) in [(2, 1.0_f64), (3, 0.0), (1, 1.0)] {
+		sqlx::query(insert)
+			.bind(tenant)
+			.bind(node.as_str())
+			.bind(scratch)
+			.bind(Uuid::from_u128(id))
+			.bind(at)
+			.execute(&pool)
+			.await
+			.unwrap();
+	}
+	fixture.migrate().await;
+	let insert_next = |id| {
+		sqlx::query(insert)
+			.bind(tenant)
+			.bind(node.as_str())
+			.bind(scratch)
+			.bind(Uuid::from_u128(id))
+			.bind(0.0_f64)
+			.execute(&pool)
+	};
+	let (first, second) = tokio::join!(insert_next(4), insert_next(5));
+	first.unwrap();
+	second.unwrap();
+	let cards: Vec<(Uuid, i64, bool)> = sqlx::query_as(
+		"SELECT id, card_number, conducted FROM threads WHERE tenant = $1 ORDER BY card_number",
+	)
+	.bind(tenant)
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		cards[..3],
+		[(3, 1), (1, 2), (2, 3)].map(|(id, number)| (Uuid::from_u128(id), number, false))
+	);
+	let new = &cards[3..];
+	assert_eq!(new.iter().map(|row| row.1).collect::<Vec<_>>(), [4, 5]);
+	assert!(new.iter().all(|row| !row.2));
+	assert_eq!(
+		new.iter()
+			.map(|row| row.0.as_u128())
+			.collect::<BTreeSet<_>>(),
+		BTreeSet::from([4, 5])
+	);
 }
