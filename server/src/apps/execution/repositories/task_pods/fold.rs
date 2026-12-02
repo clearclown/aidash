@@ -72,7 +72,7 @@ fn hidden(entries: &BTreeMap<String, Entry>, path: &str) -> bool {
 	path.match_indices('/').any(|(i, _)| {
 		matches!(
 			entries.get(&path[..i]),
-			Some(Entry::Opaque | Entry::Deleted | Entry::Unsupported | Entry::File { .. })
+			Some(Entry::Opaque | Entry::Deleted | Entry::File { .. })
 		)
 	})
 }
@@ -163,9 +163,33 @@ async fn apply(
 	.await?;
 	let thread = format!("threads/{}/", task.thread_id);
 	let duty = task.started_by_duty.map(|id| format!("duties/{id}/"));
+	use reinhardt::query::{
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let agents = crate::database::native::query_scalar::<String>(
+		&Query::select()
+			.distinct()
+			.column("agent_id")
+			.from("task_executions")
+			.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **tx)
+	.await?;
+	let plugin_dirs: std::collections::BTreeSet<_> = agents
+		.iter()
+		.map(|a| aidash_domain::agent_plugin::stdio_session::saved_data_directory(a))
+		.collect();
+	let plugin_path = |p: &str| {
+		p.rsplit_once('/').is_some_and(|(dir, file)| {
+			plugin_dirs.contains(dir)
+				&& aidash_domain::agent_plugin::PluginName::try_from(file.to_owned()).is_ok()
+		})
+	};
 	let eligible = |p: &str| {
 		(p.starts_with(&thread)
 			|| p.starts_with("shared/")
+			|| plugin_path(p)
 			|| duty.as_ref().is_some_and(|prefix| p.starts_with(prefix)))
 			&& !regenerable(p)
 	};
@@ -223,7 +247,23 @@ async fn apply(
 					report.push_str(&format!("\nFold conflict: {p} (file_directory)"));
 					continue;
 				}
-				let (d, f) = snapshot.file(offset, size).await?;
+				if plugin_path(&p)
+					&& size > aidash_domain::agent_plugin::stdio_session::MAX_PACKED_DATA_BYTES
+				{
+					report.push_str(&format!("\nFold conflict: {p} (plugin_data_too_large)"));
+					continue;
+				}
+				let (d, mut f) = snapshot.file(offset, size).await?;
+				if plugin_path(&p) {
+					let mut bytes = Vec::new();
+					f.read_to_end(&mut bytes).await?;
+					if aidash_domain::agent_plugin::stdio_session::unpack_data(&bytes).is_none() {
+						report.push_str(&format!("\nFold conflict: {p} (invalid_plugin_data)"));
+						continue;
+					}
+					use tokio::io::AsyncSeekExt as _;
+					f.rewind().await?;
+				}
 				input = Some((size, f));
 				Some(d)
 			}
@@ -234,7 +274,7 @@ async fn apply(
 			}
 		};
 		let mut loaded = Loaded(BTreeMap::new());
-		let last_writer = p.starts_with("shared/");
+		let last_writer = p.starts_with("shared/") || plugin_path(&p);
 		if !last_writer
 			&& base != ours
 			&& theirs != base

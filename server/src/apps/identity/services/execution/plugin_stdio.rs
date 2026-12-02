@@ -2,9 +2,8 @@
 //! own authority: its Execution Pod with the Run credential, the Tenant's approval of the
 //! built-in `mcp_stdio` group, the plugin copy's files and `${PLUGIN_DATA}`.
 //!
-//! `${PLUGIN_DATA}` is kept in `agent_plugin_data`, one current version per Tenant, Scratch
-//! Space, Agent and plugin, read and replaced in the Run's Tenant scope. Everyone who may use the
-//! Scratch Space already shares its Pod, so the saved data follows the same boundary.
+//! Validated plugin data is saved on the Run's Task Layer. Older database snapshots
+//! are used until a Task first Folds a layered version for that Agent and plugin.
 use super::{Access, Guard};
 use crate::apps::execution::models::agent_plugin_data::AgentPluginData;
 use crate::{apps::registry::repositories::agent_plugins, domain::Run, store::Store};
@@ -18,11 +17,8 @@ use aidash_domain::agent_plugin::{
 	stdio_session::{self, mcp_stdio_bundle},
 };
 use async_trait::async_trait;
-use chrono::Utc;
-use reinhardt::db::orm::{Model as _, execution::convert_values};
-use reinhardt::query::{
-	Alias, Expr, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-};
+
+use reinhardt::db::orm::Model as _;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
@@ -95,13 +91,19 @@ impl StdioHost {
 		.map_err(Into::into)
 	}
 
-	fn tenant(&self) -> Result<String> {
-		Ok(self
-			.tenancy
-			.tenant_name()
-			.ok_or(Error::Forbidden)?
-			.as_str()
-			.to_owned())
+	async fn authorize_data(&self, pod: &StdioPod) -> Result<()> {
+		let outer = self.access.read().await;
+		let mut access = Access::under_lease(&outer).await?;
+		let result = async {
+			self.gate(&mut access).await?;
+			let space = self.space(&mut access).await?;
+			if space.to_string() != pod.settings.scratch_space_id {
+				return Err(crate::Error::Forbidden);
+			}
+			Ok(())
+		}
+		.await;
+		Ok(access.finish(result).await?)
 	}
 }
 
@@ -175,7 +177,20 @@ impl StdioPluginHost for StdioHost {
 		Ok(access.finish(result).await?)
 	}
 
-	async fn load_data(&self, plugin: &PluginName) -> Result<Option<Vec<PluginFile>>> {
+	async fn load_data(
+		&self,
+		pod: &StdioPod,
+		plugin: &PluginName,
+	) -> Result<Option<Vec<PluginFile>>> {
+		let path = format!(
+			"{}/{}",
+			stdio_session::saved_data_directory(&self.run.agent_id),
+			plugin.as_str()
+		);
+		self.authorize_data(pod).await?;
+		if let Some(files) = aidash_application::plugin_stdio::read_layer_data(pod, &path).await? {
+			return Ok(Some(files));
+		}
 		// Read under the Run's lease, after the same checks as a call.
 		let outer = self.access.read().await;
 		let mut access = Access::under_lease(&outer).await?;
@@ -207,74 +222,19 @@ impl StdioPluginHost for StdioHost {
 			.ok_or_else(|| Error::Conflict("PLUGIN_DATA_CORRUPT".into()))
 	}
 
-	async fn save_data(&self, plugin: &PluginName, files: Vec<PluginFile>) -> Result<()> {
-		stdio_session::check_data(
-			files
-				.iter()
-				.map(|file| (file.path.as_str(), file.bytes.len() as u64)),
-			false,
-		)
-		.map_err(|cause| Error::Invalid(cause.into()))?;
-		let size: u64 = files.iter().map(|file| file.bytes.len() as u64).sum();
-		let count = files.len();
-		let data = stdio_session::pack_data(&files);
-		let digest = hex(&Sha256::digest(&data));
-		let tenant = self.tenant()?;
-		// Written under the Run's lease, after the same checks as a call: a Run that lost its
-		// lease or authority keeps the previous version.
-		let outer = self.access.read().await;
-		let mut access = Access::under_lease(&outer).await?;
-		let result = async {
-			self.gate(&mut access).await?;
-			let space = self.space(&mut access).await?;
-			let (sql, values) = Query::insert()
-				.into_table(Alias::new(AgentPluginData::table_name()))
-				.columns(
-					[
-						"id",
-						"tenant",
-						"scratch_space_id",
-						"agent_id",
-						"plugin",
-						"data",
-						"size",
-						"files",
-						"sha256",
-						"saved_at",
-					]
-					.map(Alias::new),
-				)
-				.from_subquery(
-					Query::select()
-						.expr(Expr::value(Uuid::new_v4()))
-						.expr(Expr::value(tenant))
-						.expr(Expr::value(space))
-						.expr(Expr::value(self.run.agent_id.clone()))
-						.expr(Expr::value(plugin.as_str().to_owned()))
-						.expr(Expr::value(data))
-						.expr(Expr::value(i64::try_from(size).unwrap_or(i64::MAX)))
-						.expr(Expr::value(i32::try_from(count).unwrap_or(i32::MAX)))
-						.expr(Expr::value(digest))
-						.expr(Expr::value(Utc::now()))
-						.to_owned(),
-				)
-				// One current version: a save replaces the previous one whole.
-				.on_conflict(
-					OnConflict::columns(
-						["tenant", "scratch_space_id", "agent_id", "plugin"].map(Alias::new),
-					)
-					.update_columns(["data", "size", "files", "sha256", "saved_at"].map(Alias::new))
-					.to_owned(),
-				)
-				.build(PostgresQueryBuilder);
-			let tx: &mut dyn reinhardt::db::backends::TransactionExecutor = &mut **access.tx;
-			tx.execute(&sql, convert_values(values))
-				.await
-				.map_err(crate::Error::from)?;
-			crate::Result::Ok(())
-		}
-		.await;
-		Ok(access.finish(result).await?)
+	async fn save_data(
+		&self,
+		pod: &StdioPod,
+		plugin: &PluginName,
+		files: Vec<PluginFile>,
+	) -> Result<()> {
+		self.authorize_data(pod).await?;
+		let path = format!(
+			"{}/{}",
+			stdio_session::saved_data_directory(&self.run.agent_id),
+			plugin.as_str()
+		);
+		aidash_application::plugin_stdio::save_layer_data(pod, self.run.id, &path, &files).await
 	}
 
 	async fn data_not_saved(&self, plugin: &PluginName, cause: &str) {

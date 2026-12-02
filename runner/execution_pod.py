@@ -290,6 +290,10 @@ def change_interval(root, state_dir, operation_id=None, run_id=None, *, finished
             if any(diff.values()):
                 active = list(state['active'].values())
                 record = {'changes': diff, 'recorded_at': time.time()}
+                placement = directory / 'operations' / '.task-placement'
+                if placement.exists():
+                    binding = json.loads(placement.read_bytes())
+                    record.update(task_id=binding['task_id'], task_generation=binding['task_generation'])
                 if len(active) == 1:
                     record['run_id'] = active[0]
                 else:
