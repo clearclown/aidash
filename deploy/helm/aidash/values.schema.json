@@ -13,6 +13,12 @@
     "sse"
   ],
   "properties": {
+    "executionAlerts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "enabled": { "type": "boolean" } },
+      "required": ["enabled"]
+    },
     "metadataServerEgress": {
       "type": "object",
       "properties": {

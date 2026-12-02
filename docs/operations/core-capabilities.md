@@ -810,3 +810,25 @@ thread tool set; core working-area capabilities require an explicitly
 admitted local thread. Use the scoped file-transfer protocol to exchange files
 between those local threads. Cross-node Bindings do not manufacture a local
 conversation or authorize private working data.
+
+### Execution Pod capacity and startup failures
+
+The server reads the Runner's capacity metrics every 15 seconds. Use
+`aidash_runner_capacity_sample_available` to check that the scrape succeeded.
+`aidash_execution_pods_sampled` counts allocations with a fresh Command Admission
+observation. `aidash_execution_pods_over_memory_threshold` counts those at or
+above 80% memory. Idle Pods without recent commands have no admission observation.
+
+`aidash_scratch_space_unavailable{reason}` counts spaces with a recorded startup
+failure. `aidash_scratch_space_unavailable_seconds{reason}` reports the age of
+the oldest failure of each kind. For mount or attach failures, inspect the PVC
+and Kubernetes events for the current Pod UID. For an unauthorized image,
+check the registry credentials. For a missing image, ask the Scratch Space
+manager to select an available digest. A normal mount retry preserves the PVC.
+
+`aidash_execution_pod_crashes_last_hour{cause}` counts observed exits.
+After an OOM the next allocation starts with half the effective foreground
+command cap, rounded down to at least one. It regains a slot every five
+OOM-free minutes. After three OOMs in one hour, review the Space's memory
+setting with its manager. With the Prometheus Operator installed, enable
+`executionAlerts.enabled` for startup and repeated-crash alerts.

@@ -760,6 +760,38 @@ class ExecutionPodController:
                 return {'aidash.run/oom-slots': str(capacity['slots']), 'aidash.run/oom-at': str(capacity['at'])}
             return {}
 
+    def capacity_metrics(self):
+        """Read allocation evidence without launching a command or waking an idle Pod."""
+        import json
+        import time
+
+        now = time.time()
+        unavailable = Counter()
+        oldest = {}
+        crashes = Counter()
+        worst = 0
+        for path in (self.backend.root / 'execution-v2-spaces').glob('*.json'):
+            try:
+                state = json.loads(path.read_bytes())
+            except FileNotFoundError:
+                continue
+            problem = state.get('startup_problem')
+            if problem:
+                cause = problem['cause']
+                unavailable[cause] += 1
+                oldest[cause] = max(oldest.get(cause, 0), max(0, now - problem['since']))
+            recent = [e for e in state.get('pod_crashes', []) if e['at'] >= now - 3600]
+            crashes.update(e['cause'] for e in recent)
+            worst = max(worst, len(recent))
+        with self.lock:
+            # The observer includes a sample timestamp and allocation UID.
+            # Stopped, replaced and stale allocations contribute no observations.
+            samples = [sample for _, _, sample in self.room_samples.values()
+                       if 0 <= now - sample.get('sampled_at', 0) <= 15]
+        return dict(unavailable=unavailable, oldest_seconds=oldest, crashes_last_hour=crashes,
+                    max_crashes_last_hour=worst, sampled=len(samples),
+                    over_memory=sum(s['memory_bytes'] * 100 >= 80 * s['memory_limit'] for s in samples))
+
     def _check_startup_problem(self, name, pod, settings):
         import json
         import time
@@ -1857,7 +1889,8 @@ print(json.dumps(r))'''
                     raise ValueError('invalid room sample')
             except (OSError, RuntimeError, ValueError, TypeError, KeyError, TimeoutExpired) as error:
                 raise ExecutionPodError('admission_unverified', 'Waiting for a current Execution Pod usage sample') from error
-            self.room_samples[scratch_id] = uid, time.monotonic() + 1, sample
+            with self.lock:
+                self.room_samples[scratch_id] = uid, time.monotonic() + 1, sample
         limit = int(annotations['aidash.run/command-slots'])
         if 'aidash.run/oom-at' in annotations:
             recovered = int(max(0, time.time() - float(annotations['aidash.run/oom-at'])) // 300)

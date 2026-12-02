@@ -321,3 +321,7 @@ preview:
 activation:
   namespace: default
   replicas: 1
+
+# Requires the monitoring.coreos.com PrometheusRule CRD.
+executionAlerts:
+  enabled: false
