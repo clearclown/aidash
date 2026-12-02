@@ -565,7 +565,6 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		// cannot silently become an environment Outage.
 		NativeError::TaskModel(_)
 		| NativeError::Connection(_)
-		| NativeError::Framework(_)
 		| NativeError::Invalid(_)
 		| NativeError::ScratchSettings(_)
 		| NativeError::Conflict(_)
@@ -589,7 +588,10 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		| NativeError::ToolNotDelivered { .. } => ExecutionFailure::Other(error.to_string()),
 		// The database, not the Run, could not continue. The Run waits and resumes
 		// from its last persisted phase, however long the outage lasts (#728).
-		NativeError::Database(_) | NativeError::Json(_) | NativeError::Io(_) => {
+		NativeError::Framework(_)
+		| NativeError::Database(_)
+		| NativeError::Json(_)
+		| NativeError::Io(_) => {
 			if error.is_transient_database() {
 				ExecutionFailure::DatabaseUnavailable
 			} else {
