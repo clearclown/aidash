@@ -63,13 +63,11 @@ pub fn merge<L: ContentLoader>(
 		.collect::<BTreeSet<_>>()
 		.into_iter()
 		.map(|path| {
-			let digest = |m: &Manifest| m.get(path).cloned();
-			let (b, o, t) = (digest(base), digest(ours), digest(theirs));
 			let result = merge_path(
 				path,
-				b.as_deref(),
-				o.as_deref(),
-				t.as_deref(),
+				base.get(path).map(String::as_str),
+				ours.get(path).map(String::as_str),
+				theirs.get(path).map(String::as_str),
 				csv_keys.get(path).map(String::as_str),
 				loader,
 			)?;
@@ -96,9 +94,6 @@ pub fn merge_path<L: ContentLoader>(
 	if base == theirs {
 		return Ok(TakeOurs);
 	}
-	if ours == theirs {
-		return Ok(Identical);
-	}
 	let result = match (base, ours, theirs) {
 		_ if matches!(
 			path.rsplit('/').next(),
@@ -115,6 +110,7 @@ pub fn merge_path<L: ContentLoader>(
 		{
 			Err(ConflictKind::Lockfile)
 		}
+		_ if ours == theirs => return Ok(Identical),
 		(None, Some(_), Some(_)) => Err(ConflictKind::AddAdd),
 		(Some(b), Some(o), Some(t)) => formats::merge(
 			path,

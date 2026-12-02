@@ -3,13 +3,12 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn merge(path: &str, bytes: [&[u8]; 3], key: Option<&str>) -> Result<Vec<u8>, K> {
-	let decode = |b| {
-		if std::str::from_utf8(b).is_ok() && !b.contains(&0) {
-			Ok(std::str::from_utf8(b).unwrap())
-		} else {
-			Err(K::Binary)
+	fn decode(b: &[u8]) -> Result<&str, K> {
+		if b.contains(&0) {
+			return Err(K::Binary);
 		}
-	};
+		std::str::from_utf8(b).map_err(|_| K::Binary)
+	}
 	let [b, o, t] = bytes;
 	let texts = [decode(b)?, decode(o)?, decode(t)?];
 	match path
@@ -53,7 +52,7 @@ fn parse3<'a, T, E>(
 }
 fn lines(texts: [&str; 3]) -> Result<Vec<u8>, K> {
 	let [b, o, t] = texts.map(|s| s.split_inclusive('\n').collect::<Vec<_>>());
-	Ok(sequence::merge(&b, &o, &t)?.concat().into_bytes())
+	Ok(sequence::merge(&b, &o, &t, false)?.concat().into_bytes())
 }
 
 fn choose<'a, T: PartialEq>(
@@ -148,13 +147,19 @@ fn csv_merge(texts: [&str; 3], key: Option<&str>) -> Result<Vec<u8>, K> {
 	writer
 		.write_record(&header)
 		.map_err(|_| K::FormatParseFailure)?;
+	for id in &bo {
+		if choose(b.get(id), o.get(id), t.get(id)).is_err()
+			&& (!o.contains_key(id) || !t.contains_key(id))
+		{
+			return Err(K::CsvCellChanged);
+		}
+	}
+	let order = sequence::merge(&bo, &oo, &to, true)?;
 	let mut visited = BTreeSet::new();
-	for id in bo
-		.iter()
-		.chain(&oo)
-		.chain(&to)
-		.filter(|id| visited.insert(*id))
-	{
+	for id in &order {
+		if !visited.insert(id) {
+			return Err(K::CsvCellChanged);
+		}
 		let (b, o, t) = (b.get(id), o.get(id), t.get(id));
 		let row = match choose(b, o, t) {
 			Ok(None) => continue,
@@ -229,7 +234,7 @@ fn notebook(texts: [&str; 3]) -> Result<Vec<u8>, K> {
 		};
 		cells.insert(id.clone(), cell);
 	}
-	let order = sequence::merge(&bo, &oo, &to)?;
+	let order = sequence::merge(&bo, &oo, &to, true)?;
 	doc["cells"] = Value::Array(
 		order
 			.iter()

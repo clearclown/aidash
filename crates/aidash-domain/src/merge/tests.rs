@@ -127,6 +127,21 @@ fn conflicting_content_never_falls_back_to_overwrite() {
 		content("x", ["a\0", "b", "c"], None),
 		Err(ConflictKind::Binary)
 	);
+	assert!(matches!(
+		merge_path(
+			"Cargo.lock",
+			Some("old"),
+			Some("new"),
+			Some("new"),
+			None,
+			&Bytes
+		)
+		.unwrap(),
+		Resolution::Conflict(super::Conflict {
+			kind: ConflictKind::Lockfile,
+			..
+		})
+	));
 	for name in [
 		"Cargo.lock",
 		"package-lock.json",
@@ -185,5 +200,32 @@ fn notebook_keeps_outputs_with_winning_source() {
 	assert_eq!(
 		content("x.ipynb", [&b, &o, &t.replace("\"id\":\"x\",", "")], None),
 		Err(ConflictKind::NotebookMissingCellIds)
+	);
+}
+
+#[test]
+fn independent_notebook_insertions_at_the_same_position_keep_both_cell_ids() {
+	let doc = |ids: &[&str]| {
+		serde_json::json!({"nbformat":4,"nbformat_minor":5,"cells":ids.iter().map(|id|serde_json::json!({"id":id,"source":id})).collect::<Vec<_>>()}).to_string()
+	};
+	let merged = content(
+		"file.ipynb",
+		[
+			&doc(&["first"]),
+			&doc(&["first", "left"]),
+			&doc(&["first", "right"]),
+		],
+		None,
+	)
+	.unwrap();
+	let merged: serde_json::Value = serde_json::from_str(&merged).unwrap();
+	assert_eq!(
+		merged["cells"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|c| c["id"].as_str().unwrap())
+			.collect::<Vec<_>>(),
+		["first", "left", "right"]
 	);
 }

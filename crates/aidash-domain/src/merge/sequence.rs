@@ -7,6 +7,7 @@ pub(super) fn merge<T: Eq + Ord + Hash + Clone>(
 	base: &[T],
 	ours: &[T],
 	theirs: &[T],
+	keyed: bool,
 ) -> Result<Vec<T>, ConflictKind> {
 	let mut edits = Vec::new();
 	for side in [ours, theirs] {
@@ -23,7 +24,7 @@ pub(super) fn merge<T: Eq + Ord + Hash + Clone>(
 	let mut insertion = None;
 	let mut result = Vec::new();
 	for (start, end, replacement) in edits {
-		if start < cursor || start == end && insertion == Some(start) {
+		if start < cursor || (!keyed && start == end && insertion == Some(start)) {
 			return Err(ConflictKind::BothModified);
 		}
 		result.extend_from_slice(&base[cursor..start]);
