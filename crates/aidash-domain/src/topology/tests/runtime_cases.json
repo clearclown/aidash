@@ -82,10 +82,15 @@
           "participants": ["a", "b"],
           "writers": ["a", "b"],
           "ask": [],
-          "pass": [
-            ["a", "b"],
-            ["b", "a"]
-          ],
+          "pass": [["a", "b"]],
+          "why": "standard"
+        },
+        {
+          "id": "link-ba",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [],
+          "pass": [["b", "a"]],
           "why": "standard"
         }
       ],
@@ -374,10 +379,15 @@
           "participants": ["a", "b"],
           "writers": ["a", "b"],
           "ask": [],
-          "pass": [
-            ["a", "b"],
-            ["b", "a"]
-          ],
+          "pass": [["a", "b"]],
+          "why": "standard"
+        },
+        {
+          "id": "link-ba",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [],
+          "pass": [["b", "a"]],
           "why": "standard"
         }
       ],
@@ -419,6 +429,14 @@
           "participants": ["a", "b"],
           "writers": ["a", "b"],
           "ask": [["a", "b"]],
+          "pass": [],
+          "why": "standard"
+        },
+        {
+          "id": "link-pass",
+          "participants": ["a", "b"],
+          "writers": ["a", "b"],
+          "ask": [],
           "pass": [["a", "b"]],
           "why": "standard"
         }
