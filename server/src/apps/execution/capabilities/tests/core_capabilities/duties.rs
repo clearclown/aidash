@@ -1924,13 +1924,20 @@ async fn a_duty_task_works_under_its_procedure_however_it_starts(
 		pinned_brief(&c, manual).await.as_deref(),
 		Some(expected.as_str())
 	);
-	// Every one records its Duty, for Budgets.
-	let marked: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE duty_id = $1")
-		.bind(id)
-		.fetch_one(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-	assert_eq!(marked, 3);
+	// The three invocation roots and all three participants share the Duty budget.
+	let mut expected_tasks = Vec::new();
+	for root in [ticked.started[0], event_task, manual] {
+		expected_tasks.push(root);
+		expected_tasks.push(entry_run(&c, root).await.task_id);
+	}
+	expected_tasks.sort();
+	let marked: Vec<Uuid> =
+		sqlx::query_scalar("SELECT id FROM tasks WHERE duty_id = $1 ORDER BY id")
+			.bind(id)
+			.fetch_all(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(marked, expected_tasks);
 	c.close().await;
 }
 

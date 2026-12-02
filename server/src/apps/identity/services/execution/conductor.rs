@@ -132,7 +132,7 @@ async fn check(
 			model,
 			reasoning_effort: None,
 		});
-		if model.is_some() && selection.is_none() || pinned.is_none() && selection.is_none() {
+		if selection.is_none() && (model.is_some() || pinned.is_none()) {
 			issue(
 				Rule::Models,
 				"model_required",

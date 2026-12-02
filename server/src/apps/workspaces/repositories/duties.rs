@@ -691,11 +691,8 @@ pub(crate) async fn installed(
 	}
 }
 
-/// The mission and procedure of the Duty that started `task`, if one did;
-/// its Run works under them (#1011). The Task records its Duty before its Run
-/// is claimed. Tasks its Runs create record the Duty too, for Budgets, but
-/// only the Task the Duty started itself, at the root of the Duty's own
-/// Thread and created by no Run, works under its brief.
+/// Only the invocation root receives the Duty's standing brief. Its participants
+/// receive the procedure with their handoff and inherit the Duty's budget.
 pub(crate) async fn brief_of_task(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -715,12 +712,8 @@ pub(crate) async fn brief_of_task(
 							.equals((tasks.clone(), Alias::new("duty_id"))),
 					)
 					.add(
-						Expr::col((duties.clone(), Alias::new("tenant")))
+						Expr::col((duties, Alias::new("tenant")))
 							.equals((tasks.clone(), Alias::new("tenant"))),
-					)
-					.add(
-						Expr::col((duties, Alias::new("thread_id")))
-							.equals((tasks.clone(), Alias::new("thread_id"))),
 					),
 			)
 			.and_where(Expr::col((tasks.clone(), Alias::new("tenant"))).eq(tenant.to_owned()))
