@@ -111,10 +111,14 @@ fn vocabulary_is_decoded_before_host_support_is_checked() {
 }
 
 #[test]
-fn rounds_are_unbounded_and_references_include_nested_shapes() {
+fn rounds_fit_u64_and_references_include_nested_shapes() {
 	let mut doc = one();
 	doc["shape"] = json!({"loop":{"body":{"ring":{"order":["x"],"rounds":0},"why":" "},"rounds":12345},"why":"standard"});
-	let raw = doc.to_string().replace("12345", &"9".repeat(400));
+	let raw = doc.to_string().replace("12345", &u64::MAX.to_string());
+	assert!(decode(&raw).is_ok());
+	for invalid in ["18446744073709551616", "-1", "1.5"] {
+		assert!(decode(&doc.to_string().replace("12345", invalid)).is_err());
+	}
 	let e = parse(&raw, &STAGE_ONE).unwrap_err();
 	has(
 		&e,
@@ -325,4 +329,26 @@ fn a_host_cannot_admit_an_operator_before_its_expansion_exists() {
 		"no_expansion",
 		"/shape",
 	);
+}
+
+#[test]
+fn composition_arity_matches_the_guide_and_schema() {
+	let schema = schemars::schema_for!(Topology);
+	let validator = jsonschema::validator_for(schema.as_value()).unwrap();
+	for key in ["series", "parallel", "overlay"] {
+		for n in 0..=4 {
+			let mut doc = one();
+			doc["shape"] = json!({key:vec![one()["shape"].clone();n],"why":"standard"});
+			let valid = n >= 2 && (key != "overlay" || n == 2);
+			assert_eq!(validator.is_valid(&doc), valid);
+			if key == "overlay" {
+				assert_eq!(decode(&doc.to_string()).is_ok(), valid);
+			} else {
+				assert_eq!(
+					errors(&doc).iter().any(|e| e.code == "composition_arity"),
+					!valid
+				);
+			}
+		}
+	}
 }

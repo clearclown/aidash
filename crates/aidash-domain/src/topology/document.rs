@@ -104,41 +104,12 @@ pub struct Tree {
 	pub children: BTreeMap<String, Vec<String>>,
 }
 
-#[derive(Clone, Debug, Serialize, JsonSchema)]
-#[serde(transparent)]
-pub struct RoundCount(#[schemars(schema_with = "integer_schema")] Box<serde_json::value::RawValue>);
-
-fn integer_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-	schemars::json_schema!({"type":"integer", "minimum":1})
-}
-
-impl<'de> Deserialize<'de> for RoundCount {
-	fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-		let raw = Box::<serde_json::value::RawValue>::deserialize(d)?;
-		let digits = raw.get().strip_prefix('-').unwrap_or(raw.get());
-		if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-			return Err(de::Error::custom(
-				"use a whole number of rounds, at least 1",
-			));
-		}
-		Ok(Self(raw))
-	}
-}
-
-impl RoundCount {
-	pub fn digits(&self) -> &str {
-		self.0.get()
-	}
-	pub(super) fn positive(&self) -> bool {
-		self.digits() != "0" && !self.digits().starts_with('-')
-	}
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Ring {
 	pub order: Vec<String>,
-	pub rounds: RoundCount,
+	#[schemars(range(min = 1, max = u64::MAX))]
+	pub rounds: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -167,13 +138,14 @@ pub struct Substitute {
 #[serde(deny_unknown_fields)]
 pub struct Loop {
 	pub body: Box<Shape>,
-	pub rounds: RoundCount,
+	#[schemars(range(min = 1, max = u64::MAX))]
+	pub rounds: u64,
 }
 
 // Read the operator and its reason in either order without buffering a
 // subtree or dropping duplicate keys. Derive the schema from the same list.
 macro_rules! shapes {
-    ($($op:ident($key:ident: $ty:ty)),+) => {
+    ($($op:ident($(#[$constraint:meta])* $key:ident: $ty:ty)),+) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
         #[serde(rename_all = "snake_case")]
         pub enum Operator { $($op),+ }
@@ -186,7 +158,7 @@ macro_rules! shapes {
 
         #[derive(Clone, Debug, Serialize, JsonSchema)]
         #[serde(untagged, deny_unknown_fields)]
-        pub enum Shape { $($op { $key: $ty, #[schemars(length(min = 1, max = 500))] why: String }),+ }
+        pub enum Shape { $($op { $(#[$constraint])* $key: $ty, #[schemars(length(min = 1, max = 500))] why: String }),+ }
         impl Shape {
             pub fn operator(&self) -> Operator {
                 match self { $(Self::$op { .. } => Operator::$op),+ }
@@ -232,6 +204,6 @@ macro_rules! shapes {
 }
 
 shapes!(One(one: String), Chain(chain: Vec<String>), Star(star: Star), Tree(tree: Tree),
-        Ring(ring: Ring), Mesh(mesh: Mesh), Board(board: Board), Series(series: [Box<Shape>; 2]),
-        Parallel(parallel: [Box<Shape>; 2]), Substitute(substitute: Substitute),
+        Ring(ring: Ring), Mesh(mesh: Mesh), Board(board: Board), Series(#[schemars(length(min = 2))] series: Vec<Shape>),
+        Parallel(#[schemars(length(min = 2))] parallel: Vec<Shape>), Substitute(substitute: Substitute),
         Loop(r#loop: Loop), Overlay(overlay: [Box<Shape>; 2]));

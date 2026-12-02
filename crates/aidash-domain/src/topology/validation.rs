@@ -144,8 +144,8 @@ impl Check<'_> {
 			self.names(pair, &format!("{path}/{i}"));
 		}
 	}
-	fn rounds(&mut self, count: &RoundCount, path: String) {
-		if !count.positive() {
+	fn rounds(&mut self, count: u64, path: String) {
+		if count == 0 {
 			self.error(
 				Rule::Form,
 				"round_count",
@@ -183,7 +183,7 @@ impl Check<'_> {
 			}
 			Shape::Ring { ring, .. } => {
 				self.names(&ring.order, &format!("{path}/ring/order"));
-				self.rounds(&ring.rounds, format!("{path}/ring/rounds"));
+				self.rounds(ring.rounds, format!("{path}/ring/rounds"));
 			}
 			Shape::Mesh { mesh, .. } => {
 				self.names(&mesh.members, &format!("{path}/mesh/members"));
@@ -198,13 +198,23 @@ impl Check<'_> {
 			Shape::Series { series, .. }
 			| Shape::Parallel {
 				parallel: series, ..
-			}
-			| Shape::Overlay {
-				overlay: series, ..
 			} => {
+				if series.len() < 2 {
+					self.error(
+						Rule::Form,
+						"composition_arity",
+						format!("{path}/{}", op.name()),
+						"List at least two parts in this composition.",
+					);
+				}
 				let key = op.name();
 				for (i, child) in series.iter().enumerate() {
 					self.shape(child, &format!("{path}/{key}/{i}"), host);
+				}
+			}
+			Shape::Overlay { overlay, .. } => {
+				for (i, child) in overlay.iter().enumerate() {
+					self.shape(child, &format!("{path}/overlay/{i}"), host);
 				}
 			}
 			Shape::Substitute { substitute, .. } => {
@@ -213,7 +223,7 @@ impl Check<'_> {
 				self.shape(&substitute.with, &format!("{path}/substitute/with"), host);
 			}
 			Shape::Loop { r#loop: body, .. } => {
-				self.rounds(&body.rounds, format!("{path}/loop/rounds"));
+				self.rounds(body.rounds, format!("{path}/loop/rounds"));
 				self.shape(&body.body, &format!("{path}/loop/body"), host);
 			}
 		}
@@ -359,12 +369,14 @@ fn compare(doc: &Topology, host: &Support<'_>, c: &mut Check<'_>) {
 
 // IDs and explanations identify and describe a Thread; they do not change
 // what work can flow over it.
-#[derive(Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Eq, PartialEq, Ord, PartialOrd, Serialize)]
 struct Link<'a> {
+	#[serde(rename = "participants")]
 	members: BTreeSet<&'a String>,
 	writers: BTreeSet<&'a String>,
 	ask: BTreeSet<&'a Pair>,
 	pass: BTreeSet<&'a Pair>,
+	#[serde(skip_serializing_if = "Option::is_none")]
 	wake: Option<&'a Wake>,
 }
 impl<'a> From<&'a Thread> for Link<'a> {
@@ -402,12 +414,15 @@ impl Expansion<'_> {
 				c.error(Rule::Expansion,"unexpected_thread",format!("/threads/{i}"),format!("Thread {:?} is absent from this shape's expansion. Remove it or choose the shape that includes it.",t.id));
 			}
 		}
-		if self.links.difference(&links).next().is_some() {
+		for missing in self.links.difference(&links) {
+			let fields = serde_json::to_string(missing).expect("Thread fields serialize as JSON");
 			c.error(
 				Rule::Expansion,
 				"missing_thread",
 				"/threads",
-				"Add the Threads specified by the shape.",
+				format!(
+					"Add a Thread with a unique id, a why, and these fields (omit wake when absent): {fields}"
+				),
 			);
 		}
 		for (key, points, expected) in [
@@ -424,4 +439,44 @@ impl Expansion<'_> {
 			}
 		}
 	}
+}
+
+#[cfg(test)]
+#[test]
+fn every_missing_thread_has_its_own_complete_repair() {
+	use serde_json::{Value, json};
+	let doc:Topology=serde_json::from_value(json!({"participants":[],"shape":{"one":"a","why":"x"},"threads":[],"entry_points":[],"exit_points":[],"why_entry_exit":"x"})).unwrap();
+	let threads:Vec<Thread>=serde_json::from_value(json!([
+        {"id":"a-b","participants":["a","b"],"writers":["b","a"],"ask":[["a","b"]],"pass":[],"why":"x"},
+        {"id":"board","participants":["b","c","d"],"writers":["b"],"ask":[],"pass":[["b","d"]],"wake":{"moderator":"b"},"why":"x"}
+    ])).unwrap();
+	let links = threads.iter().map(Link::from).collect();
+	let expected = Expansion {
+		links,
+		entries: BTreeSet::new(),
+		exits: BTreeSet::new(),
+	};
+	let mut check = Check {
+		kinds: BTreeMap::new(),
+		errors: vec![],
+	};
+	expected.compare(&doc, &mut check);
+	let repairs: Vec<Value> = check
+		.errors
+		.iter()
+		.map(|v| {
+			assert_eq!(
+				(v.rule, v.code, v.path.as_str()),
+				(Rule::Expansion, "missing_thread", "/threads")
+			);
+			serde_json::from_str(v.message.split_once(": ").unwrap().1).unwrap()
+		})
+		.collect();
+	assert_eq!(
+		repairs,
+		vec![
+			json!({"participants":["a","b"],"writers":["a","b"],"ask":[["a","b"]],"pass":[]}),
+			json!({"participants":["b","c","d"],"writers":["b"],"ask":[],"pass":[["b","d"]],"wake":{"moderator":"b"}})
+		]
+	);
 }

@@ -79,9 +79,10 @@ fn cycles(graph: &Graph, doc: &Topology, c: &mut Check<'_>) {
 fn needs_cycle_expansion(s: &Shape) -> bool {
 	match s {
 		Shape::Ring { .. } | Shape::Loop { .. } | Shape::Mesh { .. } | Shape::Board { .. } => true,
-		Shape::Parallel { parallel: p, .. }
-		| Shape::Series { series: p, .. }
-		| Shape::Overlay { overlay: p, .. } => p.iter().any(|x| needs_cycle_expansion(x)),
+		Shape::Parallel { parallel: p, .. } | Shape::Series { series: p, .. } => {
+			p.iter().any(needs_cycle_expansion)
+		}
+		Shape::Overlay { overlay: p, .. } => p.iter().any(|x| needs_cycle_expansion(x)),
 		Shape::Substitute { substitute: s, .. } => {
 			needs_cycle_expansion(&s.r#in) || needs_cycle_expansion(&s.with)
 		}
