@@ -1,6 +1,7 @@
 """Scheduling primitives for commands sharing an Execution Pod."""
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
+from subprocess import TimeoutExpired
 from threading import Lock, RLock, Thread
 from helper_protocol import HELPER_PROTOCOL, LEGACY_HELPER_PROTOCOL, protocol_supported
 
@@ -886,7 +887,7 @@ class ExecutionPodController:
         if not guard.get('terminated'):
             try:
                 proof = self.backend.terminate_execution_pod(guard)
-            except (OSError, RuntimeError, ValueError, TimeoutError):
+            except (OSError, RuntimeError, ValueError, TimeoutExpired):
                 return
             if proof.get('termination_confirmed') is not True:
                 return
@@ -2087,7 +2088,6 @@ print(json.dumps(r))'''
         """The caller holds this allocation's lifecycle lock only until submit returns."""
         import json
         import time
-        from subprocess import TimeoutExpired
         metadata = pod['metadata']
         uid = metadata['uid']
         annotations = metadata['annotations']
@@ -2803,7 +2803,7 @@ print(json.dumps(r))'''
                 state['offsets'][stream] += len(data)
             with self.lock:
                 state['published'] = dict(state['output'].public(), output_fetched_at=time.time())
-        except (OSError, ValueError, RuntimeError, TimeoutError, KeyError):
+        except (OSError, ValueError, RuntimeError, TimeoutExpired, KeyError):
             pass
         finally:
             with self.lock:

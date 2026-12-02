@@ -5018,6 +5018,24 @@ class PythonInterpreterStopTest(unittest.TestCase):
 class SavedOutputBudgetTest(unittest.TestCase):
     op = 'e6ded09d-f783-4ce8-98e9-dbfca68884f1'
 
+    def test_kube_preview_timeout_keeps_the_running_receipt_and_offsets(self):
+        import tempfile
+        from pathlib import Path
+        from subprocess import TimeoutExpired
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from execution_pod import ExecutionPodController
+
+        with tempfile.TemporaryDirectory() as directory:
+            controller = ExecutionPodController(SimpleNamespace(root=Path(directory)), {}, admitted=False)
+            record = dict(operation_id=self.op, status='running', kind='shell')
+            controller._read_command = Mock(return_value=record)
+            controller._output_chunk = Mock(side_effect=TimeoutExpired('kubectl', 2))
+            self.assertEqual(controller.command_result(self.op)['status'], 'running')
+            self.assertEqual(controller.saved_previews[self.op]['offsets'], {'stdout': 0, 'stderr': 0})
+            controller.command_result(self.op)
+            controller._output_chunk.assert_called_once()
+
     def test_signed_output_covers_only_the_saved_parent_prefix(self):
         import base64
         import hashlib
