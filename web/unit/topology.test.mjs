@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { layout, backRounds } from "../src/topology/layout.ts";
+import { layout, roundLabels } from "../src/topology/layout.ts";
 test("nested regions contain each Participant once, including shared overlay members", () => {
   const ring = {
     ring: { order: ["a", "b", "c"], rounds: 3 },
@@ -14,8 +14,8 @@ test("nested regions contain each Participant once, including shared overlay mem
   assert.equal(drawn.positions.size, 3);
   assert.equal(drawn.regions[0].shape.name, "overlay");
   assert.equal(drawn.regions[1].y > drawn.regions[0].y, true);
-  assert.equal(backRounds(shape, "c", "a"), 3);
-  assert.equal(backRounds(shape, "a", "c"), undefined);
+  assert.equal(roundLabels({ shape })("c", "a"), 3);
+  assert.equal(roundLabels({ shape })("a", "c"), undefined);
 });
 import { checkDocument, reapply } from "../src/topology/edit-model.ts";
 const one = {
@@ -101,4 +101,22 @@ test("board notes make a non-carrier reachable from an entering writer", () => {
       JSON.stringify({ ...doc, threads: [{ ...doc.threads[0], writers: [] }] }),
     ).some((v) => v.includes("Unreachable")),
   );
+});
+
+test("a substituted ring returns at the replacement's local exit", () => {
+  const shape = {
+    substitute: {
+      in: { ring: { order: ["a", "slot"], rounds: 3 }, why: "repeat" },
+      replace: "slot",
+      with: { chain: ["writer", "checker"], why: "review" },
+    },
+    why: "Specialists",
+  };
+  const rounds = roundLabels({
+    shape,
+    entry_points: ["a"],
+    exit_points: ["a"],
+  });
+  assert.equal(rounds("checker", "a"), 3);
+  assert.equal(rounds("writer", "a"), undefined);
 });

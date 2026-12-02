@@ -4,7 +4,7 @@ import { Bot, Boxes, NotebookPen, UserRound } from "lucide-react";
 import { useI18n } from "../ui";
 import type { MemberState, Snapshot } from "./api";
 import { memberKind, wakeName, type Member, type Topology } from "./document";
-import { layout, backRounds, type Point } from "./layout";
+import { layout, roundLabels, type Point } from "./layout";
 const icons = {
   agent: Bot,
   draft: NotebookPen,
@@ -62,6 +62,7 @@ export function TopologyPicture({
   const [selected, select] = useState("");
   const [selectedLink, selectLink] = useState("");
   const drawn = layout(doc);
+  const roundsFor = roundLabels(doc);
   const state = new Map(states.map((p) => [p.id, p]));
   const p = doc.participants.find((p) => p.id === selected);
   const detail = doc.threads.find((l) => l.id === selectedLink);
@@ -123,8 +124,10 @@ export function TopologyPicture({
               </marker>
             </defs>
             {doc.threads.map((l, i) => {
+              if (l.participants.every((id) => !drawn.positions.has(id)))
+                return null;
               const points = l.participants
-                .map((id) => drawn.positions.get(id))
+                .map((id) => drawn.positionFor(id))
                 .filter((v): v is Point => !!v);
               if (!points.length) return null;
               const center = {
@@ -153,8 +156,8 @@ export function TopologyPicture({
                   ))}
                   {(["ask", "pass"] as const).flatMap((kind, k) =>
                     l[kind].map(([a, b], j) => {
-                      const start = drawn.positions.get(a),
-                        end = drawn.positions.get(b);
+                      const start = drawn.positionFor(a),
+                        end = drawn.positionFor(b);
                       if (!start || !end) return null;
                       const dx = end.x - start.x,
                         dy = end.y - start.y,
@@ -171,7 +174,8 @@ export function TopologyPicture({
                           (dx / len) * (k === 0 ? 32 : 56);
                       const labelX = (start.x + end.x + 2 * cx) / 4,
                         labelY = (start.y + end.y + 2 * cy) / 4;
-                      const rounds = backRounds(doc.shape, a, b);
+                      const rounds =
+                        kind === "pass" ? roundsFor(a, b) : undefined;
                       return (
                         <g key={kind + j}>
                           <path
@@ -305,7 +309,7 @@ export function TopologyPicture({
               {(["ask", "pass"] as const)
                 .flatMap((k) =>
                   l[k].map(([a, b]) => {
-                    const n = backRounds(doc.shape, a, b);
+                    const n = k === "pass" ? roundsFor(a, b) : undefined;
                     return `${k} ${a} → ${b}` + (n ? ` ×${n}` : "");
                   }),
                 )

@@ -19,8 +19,22 @@ export type Shape = { why: string } & (
   | { star: { hub: string; spokes: string[] } }
   | { tree: { root: string; children: Record<string, string[]> } }
   | { ring: { order: string[]; rounds: number } }
-  | { mesh: { members: string[]; pairs?: Pair[] | null } }
-  | { board: { members: string[]; wake: Wake } }
+  | {
+      mesh: {
+        members: string[];
+        pairs?: Pair[] | null;
+        entry_points?: string[];
+        exit_points?: string[];
+      };
+    }
+  | {
+      board: {
+        members: string[];
+        wake: Wake;
+        entry_points?: string[];
+        exit_points?: string[];
+      };
+    }
   | { series: Shape[] }
   | { parallel: Shape[] }
   | { overlay: [Shape, Shape] }
