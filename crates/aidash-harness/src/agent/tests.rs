@@ -7722,3 +7722,68 @@ async fn arguments_outside_the_schema_are_a_rejected_call(
 	assert!(fixture.backend.0.invocations.lock().unwrap().is_empty());
 	assert_ne!(fixture.run.phase(), RunPhase::Failed);
 }
+
+#[rstest]
+#[tokio::test]
+async fn handoff_waits_for_its_entry_point_without_inference(mut fixture: Fixture) {
+	let child = Uuid::new_v4();
+	let handoff = Scripted::new(
+		ToolSpec {
+			name: "work_handoff".into(),
+			description: "Hand work to the Entry Point".into(),
+			parameters: json!({"type":"object"}),
+		},
+		"work_handoff",
+	);
+	*handoff.outputs.lock().unwrap() = [json!({"task_id":child,"wait_seconds":3600})].into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert("work_handoff".into(), handoff);
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"handoff",
+			"work_handoff",
+			json!({"instruction":"prepare the report"}),
+		)],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.recovery.handoff_task, Some(child));
+	fixture
+		.backend
+		.0
+		.workspace_events
+		.lock()
+		.unwrap()
+		.push(ThreadEvent {
+			generation: 1,
+			task_id: Uuid::new_v4(),
+			status: "COMPLETED".into(),
+			duty_event: None,
+		});
+	if let RunState::Waiting(wait) = &mut fixture.run.state
+		&& let WaitingState::TaskWait { wake_at, .. } = wait.as_mut()
+	{
+		*wake_at = chrono::Utc::now();
+	}
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(matches!(&fixture.run.state, RunState::Waiting(_)));
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+	fixture
+		.backend
+		.0
+		.workspace_events
+		.lock()
+		.unwrap()
+		.push(ThreadEvent {
+			generation: 2,
+			task_id: child,
+			status: "COMPLETED".into(),
+			duty_event: None,
+		});
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(fixture.run.recovery.handoff_task, None);
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}

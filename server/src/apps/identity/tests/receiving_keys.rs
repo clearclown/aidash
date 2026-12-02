@@ -1,6 +1,42 @@
 //! Receiving trust is owned by actual HTTP admission and PostgreSQL CAS. Crypto
 //! details are covered by capability; this fixture owns persistence/lifecycle.
-use super::*;
+#![allow(clippy::disallowed_methods)] // This fixture verifies persisted key transitions.
+#[path = "../../execution/tests/support/fixtures.rs"]
+mod common;
+use aidash_server::federation::Federation;
+use common::{bootstrap, cleanup};
+use serde_json::{Value, json};
+use uuid::Uuid;
+const SOURCE: &str = "aidash://source";
+async fn credential(f: &Federation, _app: &common::TestApplication, tenant: &str) -> Uuid {
+	let issued = common::issued_credential(&f.store, tenant, "alice").await;
+	issued["credential"]["id"]
+		.as_str()
+		.unwrap()
+		.parse()
+		.unwrap()
+}
+
+async fn viewer(
+	f: &Federation,
+	app: &common::TestApplication,
+) -> (&'static str, Uuid, common::Source) {
+	let source = common::register_source(f, app, SOURCE, "acme").await;
+	let id = credential(f, app, "acme").await;
+	let (status, mapping) = common::set_peer_mapping(
+		f,
+		"acme",
+		"alice",
+		json!({
+			"node":source.receiver.node,"source_node":source.address(),"source_subject":"source-subject",
+			"credential_id":id,"enabled":true,"expected_revision":0,
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{mapping}");
+	("source-subject", id, source)
+}
+
 use aidash_application::federation::key::{DeploymentKey, Signing};
 use aidash_application::{
 	federation::inbound::{self, RequestDigest},
@@ -80,17 +116,13 @@ async fn token(
 	.to_owned()
 }
 
-fn graph(subject: &str, limit: u64, cursor: Value) -> Value {
-	json!({"subject":subject,"scope_thread":null,"mode":"mesh","kinds":["thread"],"relations":[],"hours":0,"limit":limit,"cursor":cursor})
-}
-
 async fn post(app: &common::TestApplication, raw: &str, body: &Value) -> (u16, Value) {
 	let response = common::peering::post_as(
 		&app.client(),
 		"unused",
 		common::peering::Bearer::Raw(raw),
 		"unused",
-		"/federation/v0.1/scoped/graph",
+		"/federation/v0.1/scoped/discover",
 		body,
 	)
 	.await;
@@ -100,32 +132,21 @@ async fn post(app: &common::TestApplication, raw: &str, body: &Value) -> (u16, V
 	)
 }
 
-#[path = "../../../execution/tests/support/federation_clock.rs"]
+#[path = "../../execution/tests/support/federation_clock.rs"]
 mod federation_clock;
 use federation_clock::Clock;
 
 #[rstest::rstest]
 #[tokio::test]
-async fn receiving_rollover_survives_discovery_outage_restart_and_cursor_continuation(
+async fn receiving_rollover_survives_discovery_outage_restart(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (_, local_token, _) = bootstrap(&f, &app, "http://localhost:1").await;
-	let (subject, _, source) = viewer(&f, &app).await;
-	for title in ["second", "third"] {
-		let (status, body) = request(
-			&app,
-			&local_token,
-			"POST",
-			"/api/threads",
-			json!({"title":title}),
-		)
-		.await;
-		assert_eq!(status, 200, "{body}");
-	}
+	bootstrap(&f, &app, "http://localhost:1").await;
+	let (_, _, source) = viewer(&f, &app).await;
 	let predecessor = FileDeploymentKey::load(&source.remote.key.path).unwrap();
 	let sender = NodeAddress::parse(&source.address()).unwrap();
 	let receiver = source.receiver.clone();
@@ -146,7 +167,7 @@ async fn receiving_rollover_survives_discovery_outage_restart_and_cursor_continu
 		node: receiver.node.clone(),
 		source_node: sender.clone(),
 	};
-	let subject_first = graph(subject, 2, Value::Null);
+	let subject_first = json!({"search":{}});
 	let pred = token(
 		&Signing(&predecessor),
 		&sender.to_string(),
@@ -154,7 +175,7 @@ async fn receiving_rollover_survives_discovery_outage_restart_and_cursor_continu
 		"source-subject",
 		&RequestDigest {
 			method: "POST",
-			path: "/scoped/graph",
+			path: "/scoped/discover",
 			body: subject_first.to_string().as_bytes(),
 		},
 		None,
@@ -163,8 +184,7 @@ async fn receiving_rollover_survives_discovery_outage_restart_and_cursor_continu
 	.await;
 	let (status, first) = post(&app, &pred, &subject_first).await;
 	assert_eq!(status, 200, "{first}");
-	assert!(first["next_cursor"].is_string(), "{first}");
-	let body = graph(subject, 2, first["next_cursor"].clone());
+	let body = subject_first;
 
 	let before = f.receiving_keys(&owner).await.unwrap().unwrap();
 
@@ -175,7 +195,7 @@ async fn receiving_rollover_survives_discovery_outage_restart_and_cursor_continu
 		"source-subject",
 		&RequestDigest {
 			method: "DELETE",
-			path: "/scoped/graph",
+			path: "/scoped/discover",
 			body: body.to_string().as_bytes(),
 		},
 		Some(proof.clone()),
@@ -191,7 +211,7 @@ async fn receiving_rollover_survives_discovery_outage_restart_and_cursor_continu
 		"source-subject",
 		&RequestDigest {
 			method: "POST",
-			path: "/scoped/graph",
+			path: "/scoped/discover",
 			body: body.to_string().as_bytes(),
 		},
 		Some(proof.clone()),
@@ -222,7 +242,7 @@ async fn receiving_rollover_survives_discovery_outage_restart_and_cursor_continu
 		"source-subject",
 		&RequestDigest {
 			method: "POST",
-			path: "/scoped/graph",
+			path: "/scoped/discover",
 			body: body.to_string().as_bytes(),
 		},
 		Some(proof.clone()),
@@ -256,7 +276,7 @@ async fn receiving_rollover_survives_discovery_outage_restart_and_cursor_continu
 		"source-subject",
 		&RequestDigest {
 			method: "POST",
-			path: "/scoped/graph",
+			path: "/scoped/discover",
 			body: body.to_string().as_bytes(),
 		},
 		None,
@@ -266,7 +286,7 @@ async fn receiving_rollover_survives_discovery_outage_restart_and_cursor_continu
 	let body_bytes = body.to_string();
 	let digest = RequestDigest {
 		method: "POST",
-		path: "/scoped/graph",
+		path: "/scoped/discover",
 		body: body_bytes.as_bytes(),
 	};
 	let admitted = inbound::accept(
@@ -289,7 +309,7 @@ async fn receiving_rollover_survives_discovery_outage_restart_and_cursor_continu
 		"source-subject",
 		&RequestDigest {
 			method: "POST",
-			path: "/scoped/graph",
+			path: "/scoped/discover",
 			body: body.to_string().as_bytes(),
 		},
 		None,

@@ -74,5 +74,9 @@ mod peer_registration;
 #[path = "../../federation/peer/tests/journals.rs"]
 mod peer_journals;
 
+#[allow(dead_code)]
+#[path = "support/fixtures.rs"]
+mod common;
+
 #[path = "../../workspaces/tests/conducted_threads.rs"]
 mod conducted_threads;

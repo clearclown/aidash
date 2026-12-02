@@ -29,20 +29,7 @@ A token is bound to one request, so a captured token reaches no other endpoint. 
 | Endpoint                   | Purpose                                                                            |
 | -------------------------- | ---------------------------------------------------------------------------------- |
 | `POST /discover`           | Search locally registered agent metadata; does not recursively broadcast           |
-| `POST /scoped/graph`       | Return a bounded, receiver-authorized Graph View projection for one mapped Subject |
 | `POST /scoped/duty-events` | Send an event to a `node_event` Duty Trigger of the receiving Node (#1013)         |
-
-The scoped graph endpoint authenticates the source Node before resolving its
-exact Subject mapping. The request body names that `subject`, which the receiving Node resolves through its Peer Mapping; protocol `0.4` bodies, which chose a viewer, are refused. It returns display metadata and
-evidence-backed edges for B-owned resources after B's current read decisions;
-it never returns raw State. Requests bound the mode, kinds, relations, activity
-window, page size and traversal depth. Depth is exactly one direct Node hop; a
-larger value is rejected. Each opaque cursor is tied to that source, viewer, scope
-and projection generation, and the receiver rechecks authority per page. A can
-expand C only through its own separately authorized direct Node connection;
-B's connection to C is not included in B's graph projection. See the
-[authorization contract](authorization.md#federated-graph-view-authority) and
-[Graph View controls](agent-relationship-graph.md#thread-graph-view).
 
 ### Remote Grants that sleep and hand work on
 
@@ -488,7 +475,7 @@ A list, search or Agent tool result that leaves out an item because a Node holdi
 ]
 ```
 
-`kind` is one of `task`, `run`, `artifact`, `event`, `message`, `human_request`, `semantic_entry` and `memory_unit`. `count` is the number of rows this response scanned and could not confirm, so a later page can report more. It is not a total, and it is not "you should see these": the Node can still refuse an item once it answers. A row counts once, under the first silent Node its check reached, only after the reader's own permission to read that kind in that Thread and `federation.discover` on that Node have passed. A real refusal is never counted: where a check that can meet a silent Node is followed by others in a chain (a Run's `run.read`, `memory.read` and Human Requests after its Task, an artifact's provenance after its Task, the other evidence of a memory unit), the rest of the chain is judged too, and a row any of them refuses is not counted. An event that sits in no Thread is never counted. A peer's `503 node_unreachable` for a call a Run made through its Home (`{"code": "node_unreachable", "node", "after_effect"}`) stays typed and is retried or paused like a local one. `/api/events`, `semantic/entries` and `memory/units/query` were bare arrays and are now `{events, unconfirmed}`, `{entries, unconfirmed}` and `{units, unconfirmed}`. `ThreadSnapshot` has the field with a default, because peers read it. The federated graph also returns `unconfirmed`, but attributes every count to the answering Node rather than naming the silent Node. It never forwards that third Node’s address. Counts describe scanned rows, not guaranteed visible items; its warning is separate from the display-limit notice.
+`kind` is one of `task`, `run`, `artifact`, `event`, `message`, `human_request`, `semantic_entry` and `memory_unit`. `count` is the number of rows this response scanned and could not confirm, so a later page can report more. It is not a total, and it is not "you should see these": the Node can still refuse an item once it answers. A row counts once, under the first silent Node its check reached, only after the reader's own permission to read that kind in that Thread and `federation.discover` on that Node have passed. A real refusal is never counted: where a check that can meet a silent Node is followed by others in a chain (a Run's `run.read`, `memory.read` and Human Requests after its Task, an artifact's provenance after its Task, the other evidence of a memory unit), the rest of the chain is judged too, and a row any of them refuses is not counted. An event that sits in no Thread is never counted. A peer's `503 node_unreachable` for a call a Run made through its Home (`{"code": "node_unreachable", "node", "after_effect"}`) stays typed and is retried or paused like a local one. `/api/events`, `semantic/entries` and `memory/units/query` were bare arrays and are now `{events, unconfirmed}`, `{entries, unconfirmed}` and `{units, unconfirmed}`. `ThreadSnapshot` has the field with a default, because peers read it.
 
 `GET /api/tasks/{id}/executions` with a parent Task that cannot be confirmed stays `503 node_unreachable`, and so does a message-history `before` message that cannot be confirmed; both are the read of one thing. Only their rows are counted.
 

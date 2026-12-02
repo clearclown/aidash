@@ -521,6 +521,13 @@ impl Builtin {
 	}
 
 	pub async fn invoke(&self, ctx: &ToolContext<'_>, input: Value, key: &str) -> Result<Value> {
+		if !aidash_domain::tool::conductor::permits(
+			&ctx.run.agent_id,
+			&ctx.run.agent_version,
+			self.name,
+		) {
+			return Err(Error::Forbidden);
+		}
 		validate_arguments(&self.schema, &input)?;
 		// A Workspace tool a saved Agent pins runs as the Thread tool that
 		// replaced it (#1008, ADR 0140).
@@ -1011,6 +1018,9 @@ impl Builtin {
 			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify" => {
 				ctx.operations.duty(key, self.name, input).await
 			}
+			op if aidash_domain::tool::conductor::TOOLS.contains(&op) => {
+				ctx.operations.conduct(op, input, key).await
+			}
 			op if aidash_domain::tool::configurator::TOOLS.contains(&op) => {
 				ctx.operations.configure(op, input).await
 			}
@@ -1352,12 +1362,14 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 	entries
 		.into_iter()
 		.chain(configurator::builtins())
+		.chain(conductor::builtins())
 		.map(|t| (t.name.to_owned(), t))
 		.collect()
 }
 
 pub mod agent_plugin;
 mod arguments;
+mod conductor;
 pub mod configurator;
 pub mod exposure;
 #[cfg(test)]

@@ -394,6 +394,9 @@ pub trait ToolOperations: Send + Sync {
 	/// A Node tool call (#1012, ADR 0143). The Home acts for the person at the
 	/// root of the Run's chain and refuses a federated Run and a Run whose
 	/// chain starts at no person.
+	async fn conduct(&self, _operation: &str, _input: Value, _key: &str) -> Result<Value> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn configure(&self, _operation: &str, _input: Value) -> Result<Value> {
 		Err(crate::Error::Forbidden)
 	}

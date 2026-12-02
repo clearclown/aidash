@@ -131,6 +131,7 @@ impl aidash_application::threads::mutations::ConductedAdmission for NativeMutati
 		crate::database::native::query(&sql)
 			.execute(&mut **self.access.tx)
 			.await?;
+		self.access.tx.forget_thread_owner(thread.id);
 		Ok(())
 	}
 }
@@ -162,6 +163,18 @@ pub(crate) async fn closed(
 		return Err(Error::Conflict("thread is archived".into()));
 	}
 	Ok(row.try_get::<Time>("closed_at")?.is_some())
+}
+
+/// Some metadata writes share the message.create permission. Only the message
+/// itself may be recorded after the Root Task closes.
+pub(crate) async fn require_open(
+	tx: &mut crate::database::native::Transaction,
+	thread: Uuid,
+) -> Result<()> {
+	if closed(tx, thread).await? {
+		return Err(Error::Conflict("thread is closed".into()));
+	}
+	Ok(())
 }
 
 pub(crate) async fn request_reopen(
@@ -216,6 +229,16 @@ pub(crate) async fn decide_reopen(
 	if !access.allowed(thread, "thread.update").await? {
 		return Err(Error::Forbidden);
 	}
+	settle_pending(store, access, thread, message, decline).await
+}
+
+pub(crate) async fn settle_pending(
+	store: &crate::store::Store,
+	access: &mut Access,
+	thread: Uuid,
+	message: Uuid,
+	decline: Option<&str>,
+) -> Result<()> {
 	if !closed(&mut access.tx, thread).await? {
 		return Err(Error::Conflict("thread is open".into()));
 	}

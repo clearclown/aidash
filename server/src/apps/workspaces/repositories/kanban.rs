@@ -11,6 +11,7 @@ use uuid::Uuid;
 struct Candidate {
 	id: Uuid,
 	title: String,
+	created_by: String,
 	card_number: i64,
 	created_at: DateTime<Utc>,
 	closed_at: Option<DateTime<Utc>>,
@@ -20,6 +21,7 @@ struct Candidate {
 crate::native_record!(Candidate {
 	id,
 	title,
+	created_by,
 	card_number,
 	created_at,
 	closed_at,
@@ -40,6 +42,7 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 				[
 					"id",
 					"title",
+					"created_by",
 					"card_number",
 					"created_at",
 					"closed_at",
@@ -102,7 +105,13 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 
 // The Conductor stage supplies the team for the latest Root Task here.
 fn root_has_team() -> reinhardt::query::SimpleExpr {
-	Expr::value(false).into()
+	Expr::col("topology").is_not_null()
+}
+
+pub(super) fn approval_wait() -> reinhardt::query::SimpleExpr {
+	Expr::col("phase")
+		.eq("WAITING")
+		.and(Expr::cust("COALESCE(pending #>> '{data,reason}', '')").eq("approval"))
 }
 
 // Narrow each independent cursor to possible matches before applying the
@@ -122,26 +131,31 @@ fn column_candidates(column: Column) -> reinhardt::query::SimpleExpr {
 	match column {
 		Column::Ended => Expr::col("closed_at")
 			.is_not_null()
-			.or(Expr::col("conducted").eq(false).and(ended))
-			.into(),
+			.or(Expr::col("conducted").eq(false).and(ended)),
 		Column::Planning => Expr::col("conducted")
 			.eq(true)
-			.and(Expr::col("closed_at").is_null())
-			.into(),
+			.and(Expr::col("closed_at").is_null()),
 		Column::Doing => Expr::col("conducted")
 			.eq(false)
 			.or(root_has_team())
-			.and(ended.not())
-			.into(),
-		Column::YourTurn => Expr::exists(
-			Query::select()
-				.expr(Expr::value(1))
-				.from(Alias::new("human_requests"))
-				.and_where(Expr::col("thread_id").equals(thread_id))
-				.and_where(Expr::col("response").is_null())
-				.to_owned(),
-		)
-		.into(),
+			.and(ended.not()),
+		Column::YourTurn => root_has_team()
+			.or(Expr::exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from(Alias::new("human_requests"))
+					.and_where(Expr::col("thread_id").equals(thread_id.clone()))
+					.and_where(Expr::col("response").is_null())
+					.to_owned(),
+			))
+			.or(Expr::exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("thread_id").equals(thread_id))
+					.and_where(approval_wait())
+					.to_owned(),
+			)),
 		Column::Stuck => Expr::subquery(root_status)
 			.is_in(["BLOCKED", "FAILED"])
 			.or(Expr::exists(
@@ -151,8 +165,7 @@ fn column_candidates(column: Column) -> reinhardt::query::SimpleExpr {
 					.and_where(Expr::col("thread_id").equals(thread_id))
 					.and_where(Expr::col("control").eq("PAUSED"))
 					.to_owned(),
-			))
-			.into(),
+			)),
 	}
 }
 
@@ -206,6 +219,28 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 		children.entry(task.parent_id).or_default().push(task);
 	}
 	let mut work = vec![root.clone()];
+	if row.has_team
+		&& let Some(team) =
+			crate::authorization::execution::conductor::saved(access, row.id).await?
+	{
+		let sql = Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("tasks"))
+			.and_where(
+				Expr::col("thread_id").in_subquery(
+					Query::select()
+						.column(Alias::new("thread_id"))
+						.from(Alias::new("subnodes"))
+						.and_where(Expr::col("id").eq(Expr::value(team.subnode.0)))
+						.to_owned(),
+				),
+			)
+			.to_string(PostgresQueryBuilder);
+		let tasks: Vec<Task> = crate::database::query_as(&sql)
+			.fetch_all(&mut **access.tx)
+			.await?;
+		work.extend(tasks);
+	}
 	let mut ids = HashSet::new();
 	let mut counts = BTreeMap::new();
 	while let Some(task) = work.pop() {
@@ -220,7 +255,7 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 	let runs = Query::select()
 		.column(Alias::new("pending_human_request_id"))
 		.from(Alias::new("task_executions"))
-		.and_where(Expr::col("task_id").is_in(ids.into_iter().map(Expr::value)))
+		.and_where(Expr::col("task_id").is_in(ids.iter().copied().map(Expr::value)))
 		.to_owned();
 	let sql = Query::select()
 		.column(ColumnRef::Asterisk)
@@ -232,6 +267,21 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 		.fetch_all(&mut **access.tx)
 		.await?;
 	let (mut questions, mut approvals) = (0, 0);
+	let sql = Query::select()
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("task_id").is_in(ids.into_iter().map(Expr::value)))
+		.and_where(approval_wait())
+		.and_where(Expr::col("pending_human_request_id").is_null())
+		.to_string(PostgresQueryBuilder);
+	let waiting: Vec<crate::domain::RunMetadata> = crate::database::query_as(&sql)
+		.fetch_all(&mut **access.tx)
+		.await?;
+	for run in waiting {
+		if access.run_visible(&run).await? {
+			approvals += 1;
+		}
+	}
 	for req in requests {
 		if access.human_visible(&req).await? {
 			if req.kind == "APPROVAL_REQUIRED" || req.kind == "CONFIRMATION" {
@@ -282,7 +332,9 @@ async fn card(access: &mut Access, row: Candidate, cutoff: DateTime<Utc>) -> Res
 		number: row.card_number,
 		title: row.title,
 		conducted: row.conducted,
-		requester: root.created_by,
+		shape: row.has_team.then(|| "one".into()),
+		participant_count: row.has_team.then_some(1),
+		requester: row.created_by,
 		column,
 		ending,
 		open_questions: questions,

@@ -69,6 +69,10 @@ pub struct Card {
 	pub number: i64,
 	pub title: String,
 	pub conducted: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub shape: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub participant_count: Option<u32>,
 	pub requester: String,
 	pub column: Column,
 	pub ending: Option<Ending>,

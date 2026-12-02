@@ -16,3 +16,4 @@ pub(crate) mod duty_scripts;
 pub(crate) mod goals;
 pub(crate) mod kanban;
 pub(crate) mod scratch;
+pub(crate) mod topology;
