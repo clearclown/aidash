@@ -511,14 +511,25 @@ async fn revoking_one_file_refuses_new_runs_and_names_its_path(
 	assert_eq!(status, 200, "{added}");
 	bind_agent(&mut c, &[("revocable-docs", added["references"].clone())]).await;
 	let revoked = &added["files"][1]["reference"];
+	let revoke = format!(
+		"/api/references/{}/revoke",
+		revoked["reference_id"].as_str().unwrap()
+	);
+	let (status, stale) = request(
+		&c.app,
+		&token,
+		"POST",
+		&revoke,
+		json!({"expected_revision":revoked["revision"].as_i64().unwrap()+1}),
+	)
+	.await;
+	assert_eq!(status, 409, "{stale}");
+	assert!(stale.to_string().contains("REFERENCE_CHANGED"), "{stale}");
 	let (status, result) = request(
 		&c.app,
 		&token,
 		"POST",
-		&format!(
-			"/api/references/{}/revoke",
-			revoked["reference_id"].as_str().unwrap()
-		),
+		&revoke,
 		json!({"expected_revision":revoked["revision"]}),
 	)
 	.await;

@@ -1177,7 +1177,10 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(
 				.find(|(call, _)| call["name"] == "thread_read" && call["arguments"]["id"] == id);
 			match last {
 				None => {
-					return Reply::Call("thread_read", json!({"kind":"message","id":id}));
+					return Reply::Call(
+						"thread_read",
+						json!({"kind":"message","id":id,"max_chars":40}),
+					);
 				}
 				Some((_, result)) if result["next_offset"].is_u64() => {
 					return Reply::Call(
@@ -1194,7 +1197,7 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(
 	let limit = d.c.f.run_message_limit(&run).await.unwrap();
 	for content in [
 		"Please include the rollback steps.",
-		"Also name the release owner.",
+		"担当者も教えてください。Also name the release owner.",
 	] {
 		let key = format!("human:{}:{}", run.id, Uuid::new_v4());
 		d.c.f
@@ -1223,6 +1226,21 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(
 		.unwrap();
 	let finished = d.drive(run.id).await;
 	completed(&finished);
+	let context = durable(&finished);
+	let reads = results(&context, "thread_read");
+	let mut record = String::new();
+	for page in reads {
+		assert_eq!(page["offset"], record.chars().count());
+		record.push_str(page["content"].as_str().unwrap());
+		if !page["next_offset"].is_null() {
+			assert_eq!(page["next_offset"], record.chars().count());
+		}
+	}
+	let message: Value = serde_json::from_str(&record).unwrap();
+	assert_eq!(
+		message["content"],
+		"担当者も教えてください。Also name the release owner."
+	);
 	let requests = d.requests().await;
 	let (catch_up, ordinary): (Vec<_>, Vec<_>) = requests.iter().partition(|body| {
 		common::captured_context(body)["snapshot"]["turn_instructions"]
