@@ -80,13 +80,19 @@ async fn history_offloading_cannot_fit_is_summarized_on_the_agents_own_model(
 	);
 	// The folded assistant turns leave the history. Step state outside the
 	// history may still quote the Thread, so only history messages count.
-	let folded = inferences.last().unwrap()["messages"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.filter(|message| message["role"] == "assistant")
-		.any(|message| message.to_string().contains("reasoning0 reasoning0"));
-	assert!(!folded, "folded history reached the provider");
+	let carries_first_turn = |body: &Value| {
+		body["messages"].as_array().unwrap().iter().any(|message| {
+			message["role"] == "assistant" && message.to_string().contains("reasoning0 reasoning0")
+		})
+	};
+	assert!(
+		inferences.iter().any(carries_first_turn),
+		"first turn missing before compaction"
+	);
+	assert!(
+		!carries_first_turn(inferences.last().unwrap()),
+		"folded history reached the provider"
+	);
 	let journal = l.journal(run.id).await;
 	assert!(
 		journal
