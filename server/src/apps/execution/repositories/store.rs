@@ -4787,8 +4787,10 @@ impl Store {
 		self.finish_invocation(scope, run, worker, key, result, None, false)
 			.await
 	}
+	/// Record one invocation's terminal result. Integration tests exercise the
+	/// refusal-classification path through this entry point.
 	#[allow(clippy::too_many_arguments)]
-	pub(crate) async fn finish_invocation(
+	pub async fn finish_invocation(
 		&self,
 		scope: &TenancyScope,
 		run: &Run,
