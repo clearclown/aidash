@@ -1083,12 +1083,16 @@ The order in which a model resolves conflicting directions: the Harness Contract
 _Avoid_: priority, override order, trust order
 
 **Goal**:
-The completion condition of one Task, supplied by its requester, its Duty's procedure or the Agent that created it. When the Agent stops with an answer, the Goal judge returns met, not yet met or impossible. A Task without a Goal completes when its Agent says it is done.
+The completion condition of one Task, supplied by its requester, its Duty's procedure or the Agent that created it. Required shell commands appear as inline code spans in backticks. Aidash checks the publications and newest matching command results when the Agent stops. If those checks pass and the Agent did not declare `could_not`, the Goal judge uses the Aidash record and the transcript to return met, not yet met or impossible.
 _Avoid_: Completion Condition, Duty Goal, Completion Policy, acceptance criteria
 
 **Completion Message**:
-The Thread message that records a Task's final answer, its verdict when it had a Goal, and its Deliverable. The Task posts it after a met or impossible verdict, or when its Agent finishes a Task that has no Goal.
+The Thread message that records a Task's final answer, Deliverable, any declared outcome and reason, and any terminal Goal verdict. A `could_not` declaration produces a Completion Message with the Agent's reason.
 _Avoid_: completion report, Report, artifact, result message
+
+**Agent-declared outcome**:
+The Agent's optional declaration of `done` or `could_not` for its Task. The last declaration applies when the Agent stops. A `could_not` declaration includes a reason and fails the Task without a judge call. The Task lifecycle records Harness failures, Budget stops, and human waits independently of the declaration.
+_Avoid_: status, Goal verdict
 
 **Outside Version**:
 One exact version of something kept outside Aidash, such as a commit, a document revision or a sent message, that a Deliverable names. Aidash records it without asking the outside system whether it exists.
