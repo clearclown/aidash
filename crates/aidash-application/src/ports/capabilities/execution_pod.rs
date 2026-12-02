@@ -124,6 +124,9 @@ impl ExecutionPodErrorCode {
 			PythonResultInvalid => RecoveryOwner::Agent(
 				"Allowed: a cell result that fits the output budget. Example: print at most 100 lines, then rerun the cell.",
 			),
+			FileHelperFailed => RecoveryOwner::Agent(
+				"Allowed: retry the same patch with the same idempotency key to read the helper's receipt. Example: inspect the files before sending a different patch.",
+			),
 
 			SettingsMismatch | CapacityMismatch | VolumeUnprovisionable | PurgeUnsupported => {
 				RecoveryOwner::Person
@@ -161,7 +164,6 @@ impl ExecutionPodErrorCode {
 			| FileIoUnavailable
 			| RunnerProtocolMismatch
 			| FileProtocolMismatch
-			| FileHelperFailed
 			| PatchReceiptUnavailable
 			| PodUpdating
 			| BrowserBusy

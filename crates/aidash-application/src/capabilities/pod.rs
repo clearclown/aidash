@@ -387,6 +387,10 @@ pub fn tool_error(error: ExecutionPodError) -> Error {
 				ExecutionPodErrorCode::CommandNotFound
 				| ExecutionPodErrorCode::FileNotFound
 				| ExecutionPodErrorCode::NotBackground => Error::NotFound(text),
+				// The helper may have changed files, but its receipt lets the same
+				// idempotency key recover the result. That is a conflict the caller
+				// resolves, not an environment outage.
+				ExecutionPodErrorCode::FileHelperFailed => Error::Conflict(text),
 				_ => Error::Invalid(text),
 			}
 		}
