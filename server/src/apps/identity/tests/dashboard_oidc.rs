@@ -2867,3 +2867,6 @@ mod common_auth_settings;
 
 #[path = "support/personal_credentials.rs"]
 mod personal_credentials;
+
+#[path = "dashboard_oidc/browser_callback.rs"]
+mod browser_callback;
