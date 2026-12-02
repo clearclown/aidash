@@ -603,7 +603,8 @@ async fn upstream_media_rejection_keeps_its_status_and_safe_reason(
 		.await
 		.unwrap_err();
 	assert!(
-		matches!(error, aidash_application::Error::ProviderRejected { status: 413, reason } if reason == "Audio exceeds the provider limit")
+		matches!(error, aidash_application::Error::ProviderRejected { status: 413, ref reason } if reason == "provider_input_too_large: openrouter refused the input to vendor/fixture-model as too large: Audio exceeds the provider limit"),
+		"{error:?}"
 	);
 	drop(server);
 }

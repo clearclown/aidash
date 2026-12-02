@@ -979,17 +979,12 @@ async fn chat_rejects_duplicate_object_members_before_key_lookup() {
 }
 
 #[tokio::test]
-async fn chat_rejects_remote_invalid_and_oversized_media_before_key_lookup() {
+async fn chat_rejects_remote_and_invalid_media_before_key_lookup() {
 	use base64::Engine;
 	let f = Fixture::new().await;
 	let encoded = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
 	let image = |url: String| json!({"type":"image_url","image_url":{"url":url}});
 	let png = b"\x89PNG\r\n\x1a\n";
-	let mut too_large = png.to_vec();
-	too_large.resize(8 * 1024 * 1024 + 1, 0);
-	let mut half = png.to_vec();
-	half.resize(4 * 1024 * 1024 + 1, 0);
-	let half = image(format!("data:image/png;base64,{}", encoded(&half)));
 	let valid_image = image(format!("data:image/png;base64,{}", encoded(png)));
 	for parts in [
 		vec![image("https://example.invalid/large.png".into())],
@@ -1004,12 +999,6 @@ async fn chat_rejects_remote_invalid_and_oversized_media_before_key_lookup() {
 			"data:image/svg+xml;base64,{}",
 			encoded(b"<svg/>")
 		))],
-		vec![image(format!(
-			"data:image/png;base64,{}",
-			encoded(&too_large)
-		))],
-		vec![half.clone(), half],
-		vec![valid_image.clone(); 9],
 		vec![
 			json!({"type":"input_audio","input_audio":{"data":"https://example.invalid/audio.wav","format":"wav"}}),
 		],

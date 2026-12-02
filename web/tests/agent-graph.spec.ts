@@ -6,6 +6,8 @@ import {
   registryVersion,
   routeTenantActions,
   tenantSubject,
+  isAgentDocuments,
+  noAgentDocuments,
 } from "./registry-fixture";
 
 const nodeAddress = `aidash://test/${defaultNode.name}`;
@@ -134,6 +136,8 @@ async function setup(page: Page, locale = "en-US") {
     const path = new URL(route.request().url()).pathname;
     requests.push(path);
     if (path === "/api/events/stream") return route.abort();
+    if (isAgentDocuments(path))
+      return route.fulfill({ json: noAgentDocuments });
     const json =
       path === "/api/session"
         ? { access: data.access, node_id: data.deployment.id }
@@ -225,7 +229,13 @@ test("shows typed version-pinned relationships and opens existing details", asyn
       .getByRole("dialog")
       .getByRole("heading", { name: "Pinned model", exact: true }),
   ).toBeVisible();
-  expect(requests.some((path) => /knowledge|documents/.test(path))).toBe(false);
+  // Agent details follow the version's own document extraction (#1168); the
+  // graph itself reads no knowledge or documents.
+  expect(
+    requests.filter(
+      (path) => /knowledge|documents/.test(path) && !isAgentDocuments(path),
+    ),
+  ).toEqual([]);
   expect(errors).toEqual([]);
 });
 
