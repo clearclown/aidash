@@ -206,6 +206,9 @@ def mount_rootfs(docker_enabled):
                 pass
             if not stat.S_ISDIR(os.lstat(target).st_mode):
                 raise ValueError('mount target must be a directory: ' + target)
+        # A retried bootstrap keeps the mounts that already succeeded.
+        if os.path.ismount(target):
+            continue
         # /dev contains the nested devpts mount; a plain bind omits it.
         flags = 4096 | (16384 if source in ('/dev', '/proc') else 0)  # MS_BIND | MS_REC
         if libc.mount(os.fsencode(source), os.fsencode(target), None, flags, None) != 0:
@@ -254,7 +257,17 @@ def bootstrap():
         output.mkdir(mode=0o700)
     except OSError:
         pass
-    mount_rootfs(os.environ.get('AIDASH_DOCKER_ENABLED') == 'true')
+    # A busy gVisor node can refuse one bind mount while the same target
+    # succeeds a moment later; an already mounted target is kept.
+    import time
+    for attempt in range(3):
+        try:
+            mount_rootfs(os.environ.get('AIDASH_DOCKER_ENABLED') == 'true')
+            break
+        except OSError:
+            if attempt == 2:
+                raise
+            time.sleep(1)
     Path(BOOTSTRAP_TRACKER_PATH).unlink(missing_ok=True)
     fd = os.open(BOOTSTRAP_READY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'wb') as file:
