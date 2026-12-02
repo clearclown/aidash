@@ -208,6 +208,28 @@ async fn e2e_knowledge_remote_memory_writes_only_the_home_participant_bank(
 		operate(json!({"action":"usage","after":charged.last().unwrap()["id"]})).await;
 	assert_eq!(status, 200, "{tail}");
 	assert_eq!(tail["value"], json!({"items":[], "next":null}));
+	let provider = p._msw_provider.as_ref().unwrap();
+	let calls = provider.all_calls().len();
+	let (status, empty_budget) = operate(json!({
+		"action":"recall", "query":{"text":"Rhodium","time":null,"kinds":[],"max_tokens":0}
+	}))
+	.await;
+	assert_eq!(status, 200, "{empty_budget}");
+	assert_eq!(
+		empty_budget,
+		json!({"result":"recall","value":{"status":"no_space"}})
+	);
+	let (status, invalid) = operate(json!({
+		"action":"recall", "query":{"text":"  ","time":null,"kinds":[],"max_tokens":32}
+	}))
+	.await;
+	assert_eq!(status, 400, "{invalid}");
+	assert_eq!(invalid["error"], "invalid bounded memory query");
+	assert_eq!(
+		provider.all_calls().len(),
+		calls,
+		"refused or empty-budget recall must dispatch no model calls"
+	);
 
 	let on_home: bool = sqlx::query_scalar("SELECT NOT deleted FROM memory_units WHERE id = $1")
 		.bind(unit)
@@ -226,7 +248,6 @@ async fn e2e_knowledge_remote_memory_writes_only_the_home_participant_bank(
 		.await
 		.unwrap();
 	assert_eq!(receiver, 0);
-	let provider = p._msw_provider.as_ref().unwrap();
 	let reflection = provider
 		.all_calls()
 		.iter()

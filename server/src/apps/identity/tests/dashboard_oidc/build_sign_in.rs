@@ -31,10 +31,14 @@ impl Issuers for FixtureIssuers {
 /// The provider's account status: an account is active unless its subject
 /// was disabled at the provider.
 #[derive(Clone, Default)]
-struct Status(Arc<std::sync::Mutex<Vec<String>>>);
+struct Status {
+	disabled: Arc<std::sync::Mutex<Vec<String>>>,
+	unavailable: Arc<std::sync::atomic::AtomicBool>,
+	lookups: Arc<AtomicUsize>,
+}
 impl Status {
 	fn disable(&self, subject: &str) {
-		self.0.lock().unwrap().push(subject.to_owned());
+		self.disabled.lock().unwrap().push(subject.to_owned());
 	}
 }
 #[async_trait::async_trait]
@@ -44,8 +48,12 @@ impl AccountStatus for Status {
 		_: &str,
 		subject: &str,
 	) -> aidash_application::Result<aidash_domain::identity::dashboard::AccountState> {
+		self.lookups.fetch_add(1, Ordering::SeqCst);
+		if self.unavailable.load(Ordering::SeqCst) {
+			return Err(aidash_application::Error::IdentityStatusUnavailable);
+		}
 		Ok(aidash_domain::identity::dashboard::AccountState {
-			disabled: self.0.lock().unwrap().iter().any(|s| s == subject),
+			disabled: self.disabled.lock().unwrap().iter().any(|s| s == subject),
 			valid_since: None,
 		})
 	}
@@ -533,4 +541,60 @@ async fn an_account_the_build_provider_disabled_signs_nobody_in(
 		200,
 		"the disabled identity's session ends"
 	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn browser_status_outage_has_a_bounded_grace_period_and_recovers_in_place(
+	#[future(awt)]
+	#[from(google_browser)]
+	fixture: GoogleBrowser,
+) {
+	let b = build(&fixture).await;
+	let login = b.begin().await;
+	let subject = "status-check-person";
+	let finished = b
+		.exchange(ORIGIN, Some(&login.cookie), &login.state, subject)
+		.await
+		.unwrap();
+	assert_eq!(finished.status.as_u16(), 200);
+	let session = set_cookie(&finished, "aidash-session").unwrap();
+	let (identity, disabled, sessions) = b.identity(subject).await.unwrap();
+	assert!(!disabled);
+	assert_eq!(sessions, 1);
+	let pool = b.federation.store.pool.fixture_driver();
+	let age_status = async |minutes: i64| {
+		sqlx::query("UPDATE dashboard_identities SET last_valid_at = clock_timestamp() - ($2::bigint * interval '1 minute') WHERE id = $1")
+			.bind(identity)
+			.bind(minutes)
+			.execute(pool)
+			.await
+			.unwrap();
+	};
+
+	b.status.unavailable.store(true, Ordering::SeqCst);
+	let baseline = b.status.lookups.load(Ordering::SeqCst);
+	assert_eq!(b.session(&session).await, 200);
+	assert_eq!(b.status.lookups.load(Ordering::SeqCst), baseline);
+	// Within fifteen minutes the last success can stand in for the provider.
+	age_status(8).await;
+	assert_eq!(b.session(&session).await, 200);
+	assert_eq!(b.status.lookups.load(Ordering::SeqCst), baseline + 1);
+	age_status(16).await;
+	assert_eq!(b.session(&session).await, 503);
+	assert_eq!(b.status.lookups.load(Ordering::SeqCst), baseline + 2);
+	assert_eq!(b.identity(subject).await, Some((identity, false, 1)));
+
+	b.status.unavailable.store(false, Ordering::SeqCst);
+	assert_eq!(b.session(&session).await, 200);
+	assert_eq!(b.status.lookups.load(Ordering::SeqCst), baseline + 3);
+	assert_eq!(b.session(&session).await, 200);
+	assert_eq!(b.status.lookups.load(Ordering::SeqCst), baseline + 3);
+
+	// A positive disablement signal ends the session even within the outage grace period.
+	age_status(8).await;
+	b.status.disable(subject);
+	assert_eq!(b.session(&session).await, 403);
+	assert_eq!(b.identity(subject).await, Some((identity, true, 1)));
+	assert_eq!(b.session(&session).await, 401);
 }
