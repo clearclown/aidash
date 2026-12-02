@@ -295,24 +295,7 @@ impl WorkerAuthority {
 		if origin != Some(run.id) || !access.task_visible(&task).await? {
 			return Ok(None);
 		}
-		let message: Option<aidash_domain::Message> = crate::database::query_as(
-			&Query::select()
-				.column(reinhardt::query::ColumnRef::Asterisk)
-				.from(Alias::new("messages"))
-				.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)))
-				.and_where(Expr::cust("completion ->> 'task_id'").eq(Expr::value(id.to_string())))
-				.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
-				.limit(1)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_optional(&mut **access.tx)
-		.await?;
-		if let Some(message) = message
-			&& access.message_visible(&message).await?
-		{
-			return Ok(Some(message.content));
-		}
-		Ok(None)
+		crate::apps::workspaces::repositories::topology::visible_return(&mut access, &task).await
 	}
 	pub(crate) async fn conduct(
 		&self,

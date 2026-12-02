@@ -388,13 +388,20 @@ fn openapi_retains_dashboard_component_names(document: Value) {
 		("Participant", &["agent"][..]),
 		(
 			"KanbanCard",
-			&["number", "conducted", "shape", "participant_count"][..],
+			&["number", "conducted", "shape", "why", "participant_count"][..],
 		),
 		("KanbanPage", &["cards", "next_cursor"][..]),
 		("ThreadDetail", &["card_number", "conducted"][..]),
 		(
 			"ThreadCardTopology",
-			&["conducted", "conductor", "topology", "participants"][..],
+			&[
+				"conducted",
+				"conductor",
+				"topology",
+				"participants",
+				"thread_ids",
+				"can_write",
+			][..],
 		),
 	] {
 		for field in fields {

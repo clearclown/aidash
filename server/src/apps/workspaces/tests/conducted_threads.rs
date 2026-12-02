@@ -213,7 +213,7 @@ async fn private_card_is_absent_to_another_member_and_defaults_apply_at_creation
 ) {
 	let app = endpoint.await;
 	let token = node_owner(&app).await;
-	replace_policy(&app.runtime.store,"acme",json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"},"outsider":{"kind":"user"}},"policies":[{"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"no-node","effect":"deny","subjects":{"ids":["outsider"]},"actions":["node.use"],"resources":{"kinds":["node"]}}]})).await;
+	replace_policy(&app.runtime.store,"acme",json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"},"reader":{"kind":"user"},"outsider":{"kind":"user"}},"policies":[{"id":"all","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}},{"id":"read-only","effect":"deny","subjects":{"ids":["reader"]},"actions":["message.create"],"resources":{"kinds":["thread"]}},{"id":"no-node","effect":"deny","subjects":{"ids":["outsider"]},"actions":["node.use"],"resources":{"kinds":["node"]}}]})).await;
 	let bob = subject_credential(&app.runtime.store, "acme", "bob").await;
 	let alice = service(&app, &token).await;
 	let threads = service(&app, &bob).await;
@@ -241,6 +241,8 @@ async fn private_card_is_absent_to_another_member_and_defaults_apply_at_creation
 	let (status, topology) = request(&app, &token, "GET", &path_topology, Value::Null).await;
 	assert_eq!(status, 200, "{topology}");
 	assert_eq!(topology["conducted"], true);
+	assert_eq!(topology["can_write"], true);
+	assert!(topology.get("thread_ids").is_none());
 	assert!(topology["topology"].is_null() && topology["participants"] == json!([]));
 	let (status, _) = request(&app, &bob, "GET", &path_topology, Value::Null).await;
 	assert_eq!(status, 404);
@@ -308,6 +310,17 @@ async fn private_card_is_absent_to_another_member_and_defaults_apply_at_creation
 	let cards = board["planning"]["cards"].as_array().unwrap();
 	assert_eq!(cards.len(), 1);
 	assert_eq!(cards[0]["thread_id"], json!(public.id));
+	let reader = subject_credential(&app.runtime.store, "acme", "reader").await;
+	let (status, view) = request(
+		&app,
+		&reader,
+		"GET",
+		&format!("/api/threads/{}/topology", public.id),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{view}");
+	assert_eq!(view["can_write"], false);
 	let outsider = subject_credential(&app.runtime.store, "acme", "outsider").await;
 	let outsider_threads = service(&app, &outsider).await;
 	assert!(outsider_threads.snapshot(public.id).await.is_err());
@@ -604,6 +617,7 @@ async fn a_node_target_opened_over_http_is_a_direct_card(#[future] endpoint: End
 	assert_eq!(status, 200, "{board}");
 	let card = &board["doing"]["cards"][0];
 	assert_eq!(card["thread_id"], opened["id"]);
+	assert!(card.get("why").is_none());
 	let id = opened["id"].as_str().unwrap();
 	let (status, view) = request(
 		&app,
@@ -615,6 +629,8 @@ async fn a_node_target_opened_over_http_is_a_direct_card(#[future] endpoint: End
 	.await;
 	assert_eq!(status, 200, "{view}");
 	assert_eq!(view["conducted"], false);
+	assert_eq!(view["can_write"], true);
+	assert!(view.get("thread_ids").is_none());
 	assert!(view["conductor"].is_null());
 	let (status, detail) = request(
 		&app,

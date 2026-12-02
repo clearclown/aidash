@@ -1,6 +1,8 @@
 //! Replay pages use the event sequence as their cursor. Every Frame is
 //! projected under the current reader's lease, including historical members.
-use super::topology::{CardTopology, Conductor, Participant, State, TeamDocument};
+use super::topology::{
+	CardTopology, Conductor, Participant, ParticipantActivity, State, TeamDocument,
+};
 use crate::{Error, Result, authorization::access::Access};
 use aidash_domain::{Event, RunMetadata, Thread};
 use chrono::{DateTime, Utc};
@@ -156,7 +158,10 @@ async fn frame(
 			if let Some(id) = value.as_str().and_then(|s| s.parse::<Uuid>().ok())
 				&& access.allowed(id, "thread.read").await?
 			{
-				frame.thread_ids.insert(name.clone(), id);
+				frame
+					.thread_ids
+					.get_or_insert_with(Default::default)
+					.insert(name.clone(), id);
 			}
 		}
 	}
@@ -196,6 +201,7 @@ async fn frame(
 		let mut state = State::Asleep;
 		let mut current_work = None;
 		let mut cost = None;
+		let mut open_questions = 0;
 		if let Some(id) = update["runs"][person.id()]
 			.as_str()
 			.and_then(|s| s.parse::<Uuid>().ok())
@@ -213,6 +219,32 @@ async fn frame(
 				&& access.run_visible(&run).await?
 			{
 				cost = super::topology::cost_at(access, vec![id], Some(at)).await?;
+				let last_question: Option<Event> = crate::database::query_as(
+					&Query::select()
+						.column(ColumnRef::Asterisk)
+						.from(Alias::new("events"))
+						.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+						.and_where(Expr::col("sequence").lte(sequence))
+						.and_where(Expr::cust("data ->> 'run_id'").eq(id.to_string()))
+						.and_where(Expr::col("kind").is_in(["human.requested", "human.answered"]))
+						.order_by(Alias::new("sequence"), Order::Desc)
+						.limit(1)
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_optional(&mut **access.tx)
+				.await?;
+				if let Some(event) = last_question
+					&& event.kind == "human.requested"
+					&& access.event_visible(&event).await?
+				{
+					let question: aidash_domain::HumanRequest = serde_json::from_value(event.data)?;
+					if !matches!(question.kind.as_str(), "APPROVAL_REQUIRED" | "CONFIRMATION")
+						&& access.human_visible(&question).await?
+					{
+						open_questions = 1;
+					}
+				}
+
 				if held.iter().any(|p| p == person.id()) {
 					let task = super::goals::task(&mut **access.tx, run.task_id, false).await?;
 					if access.task_visible(&task).await? {
@@ -248,12 +280,15 @@ async fn frame(
 				}
 			}
 		}
-		frame.participants.push(Participant {
-			id: person.id().into(),
-			state,
-			current_work,
-			cost_nanocredits: cost,
-		});
+		frame
+			.participants
+			.push(ParticipantActivity::Local(Participant {
+				open_questions,
+				id: person.id().into(),
+				state,
+				current_work,
+				cost_nanocredits: cost,
+			}));
 	}
 	frame.topology = Some(TeamDocument {
 		revision: update["revision"]
@@ -312,6 +347,7 @@ pub(crate) async fn history(
 					"topology.verdict",
 					"topology.work",
 					"human.requested",
+					"human.answered",
 				])
 				.or(Expr::col("kind")
 					.like("execution.%")

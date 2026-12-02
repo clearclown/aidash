@@ -139,11 +139,10 @@ impl Scenario {
 				run.phase(),
 				run.error
 			);
-			assert!(
-				worker.worker_once().await.unwrap(),
-				"Run stopped at {:?}",
-				run.state
-			);
+			// Task-return activations coalesce for two seconds before becoming claimable.
+			if !worker.worker_once().await.unwrap() {
+				tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+			}
 		}
 		panic!("Conductor did not reach the expected state");
 	}
@@ -335,7 +334,7 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let team = document(&["thread_read"]);
+	let team = document(&["thread_read", "human_request"]);
 	let mut bad = document(&["not_bound"]);
 	bad["participants"][0]["secrets"] = json!(["not_available"]);
 	bad["shape"]["why"] = json!("");
@@ -349,6 +348,10 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 			call(
 				"work_handoff",
 				json!({"instruction":"Check the report for errors."}),
+			),
+			call(
+				"human_request",
+				json!({"kind":"QUESTION","prompt":"Which edition?"}),
 			),
 			say("No errors found."),
 			say("The report is correct."),
@@ -427,19 +430,52 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 			.iter()
 			.any(|c| c["thread_id"] == json!(scenario.thread)
 				&& c["shape"] == "one"
+				&& c["why"] == "standard"
 				&& c["participant_count"] == 1),
 		"{board}"
 	);
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
+	let mut answered = false;
 	for _ in 0..50 {
 		let active = scenario.card().await;
+		if !answered && active["participants"][0]["open_questions"] == 1 {
+			assert_eq!(active["participants"][0]["state"], "waiting_on_person");
+			let mut tx = scenario
+				.runtime
+				.store
+				.pool
+				.fixture_driver()
+				.begin()
+				.await
+				.unwrap();
+			sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+				.execute(&mut *tx)
+				.await
+				.unwrap();
+			let q:Uuid=sqlx::query_scalar("SELECT pending_human_request_id FROM task_executions WHERE task_id = $1 AND pending_human_request_id IS NOT NULL")
+                .bind(child).fetch_one(&mut *tx).await.unwrap();
+			tx.commit().await.unwrap();
+			let (status, body) = common::post(
+				&scenario.app,
+				&scenario.token,
+				&format!("/api/human-requests/{q}/answer"),
+				json!({"edition":"current"}),
+			)
+			.await;
+			assert_eq!(status, 200, "{body}");
+			answered = true;
+		}
 		if active["participants"][0]["current_work"].is_null() {
 			break;
 		}
 		assert!(worker.worker_once().await.unwrap());
 	}
+	assert!(
+		answered,
+		"The participant question was not visible on the Card"
+	);
 	assert!(scenario.card().await["participants"][0]["current_work"].is_null());
 	assert_eq!(
 		scenario.attempts().await,
@@ -450,6 +486,48 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 	let card = scenario.card().await;
 	assert_eq!(card["topology"]["revision"], 1);
 	assert_eq!(card["participants"][0]["id"], "worker");
+	assert_eq!(card["participants"][0]["open_questions"], 0);
+	assert_eq!(card["thread_ids"], json!({}));
+	// Later team runtimes publish the readable nested links and remote returns on the
+	// revision. Exercise the read contract independently of a cross-Node execution.
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let (mut stored, nested): (Value, Uuid) = sqlx::query_as(
+        "SELECT t.topology, s.thread_id FROM threads t JOIN subnodes s ON s.id = (t.topology->>'subnode')::uuid WHERE t.id = $1")
+        .bind(scenario.thread).fetch_one(&mut *tx).await.unwrap();
+	stored["document"]["participants"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({"id":"peer","node":"remote","role":"Check","why":"External service"}));
+	let thread = |name: &str| json!({"id":name,"participants":["worker","peer"],"writers":["worker"],"ask":[],"pass":[],"why":"Updates"});
+	stored["document"]["threads"] = json!([thread("exchange"), thread("missing")]);
+	stored["runtime"] = json!({});
+	stored["runtime"]["links"] =
+		json!({"exchange":nested,"missing":Uuid::new_v4(),"removed":Uuid::new_v4()});
+
+	sqlx::query("UPDATE threads SET topology = $1 WHERE id = $2")
+		.bind(stored)
+		.bind(scenario.thread)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let projection = scenario.card().await;
+	assert_eq!(projection["thread_ids"], json!({"exchange":nested}));
+	assert_eq!(
+		projection["participants"][1],
+		json!({"id":"peer","state":"asleep","result":null})
+	);
 	assert_eq!(
 		card["conductor"]["goal"]["verdicts"]
 			.as_array()
@@ -492,6 +570,7 @@ async fn an_archived_card_refuses_a_message_before_the_judge(
 	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
 		.await
 		.unwrap();
+	assert_eq!(scenario.card().await["can_write"], false);
 	let before = scenario.requests.lock().unwrap().len();
 	let (status, msg) = common::post(
 		&scenario.app,
