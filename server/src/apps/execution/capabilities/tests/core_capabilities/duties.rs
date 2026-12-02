@@ -2459,6 +2459,63 @@ async fn a_booking_goes_when_its_run_ends(#[future] capability_fixture: CoreFixt
 	c.close().await;
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn deleting_a_duty_trigger_invalidates_its_webhook_and_drops_its_bookings(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = capability_fixture.await;
+	let thread = thread(&c).await;
+	let duty = register(&c, thread, definition("Release watcher", 3600)).await;
+	let other = register(&c, thread, definition("Other Duty", 3600)).await;
+	let duty_id = serde_json::from_value(duty["id"].clone()).unwrap();
+	let trigger = add_trigger(&c, duty_id, json!({"kind":"webhook"})).await;
+	let trigger_id: Uuid = serde_json::from_value(trigger["id"].clone()).unwrap();
+	let url = trigger["url"].as_str().unwrap();
+	let secret = trigger["secret"].as_str().unwrap();
+	let run = admit(&c).await;
+	aidash_server::apps::workspaces::services::duty_events::book(&c.f.store, &run, trigger_id)
+		.await
+		.unwrap();
+	let bookings = async || -> i64 {
+		sqlx::query_scalar("SELECT count(*) FROM duty_bookings WHERE trigger_id = $1")
+			.bind(trigger_id)
+			.fetch_one(c.f.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	};
+	assert_eq!(bookings().await, 1);
+	let remove = async |duty: &Value| {
+		request(
+			&c.app,
+			&c.token,
+			"DELETE",
+			&format!(
+				"/api/duties/{}/triggers/{trigger_id}",
+				duty["id"].as_str().unwrap()
+			),
+			Value::Null,
+		)
+		.await
+	};
+	assert_eq!(remove(&other).await.0, 404);
+	assert_eq!(bookings().await, 1);
+
+	let (status, removed) = remove(&duty).await;
+	assert_eq!(status, 200, "{removed}");
+	assert_eq!(removed, json!({"deleted":trigger_id}));
+	assert_eq!(bookings().await, 0);
+	assert_eq!(remove(&duty).await.0, 404);
+	assert_eq!(
+		send_event(&c, url, Some(secret), br#"{"released":true}"#)
+			.await
+			.0,
+		404
+	);
+	assert!(events_of(&c, duty_id).await.is_empty());
+	c.close().await;
+}
+
 /// The fixture's policy where each person holds the Thread actions, and
 /// starts Tasks and Duties, only in Threads they own.
 fn owners_only(c: &CoreFixture) -> Value {

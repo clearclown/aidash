@@ -11,13 +11,15 @@ use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use serde_json::{Value, json};
 
 #[rstest::rstest]
-#[case::fallback_allows(503, 0.05, true, None)]
-#[case::fallback_blocks(503, 0.9, true, Some("destructive"))]
-#[case::account_refusal(402, 0.05, false, Some("unavailable"))]
+#[case::fallback_allows(503, 0.05, "Cloudflare", true, None)]
+#[case::fallback_blocks(503, 0.9, "Cloudflare", true, Some("destructive"))]
+#[case::account_refusal(402, 0.05, "Cloudflare", false, Some("unavailable"))]
+#[case::fallback_reports_an_unlisted_host(503, 0.0, "Unlisted host", true, Some("unavailable"))]
 #[tokio::test]
 async fn the_auto_judge_settles_the_tool_call_using_eligible_routes(
 	#[case] status: u16,
 	#[case] risk: f64,
+	#[case] reported_host: &'static str,
 	#[case] fallback_expected: bool,
 	#[case] block_reason: Option<&str>,
 	#[future(awt)]
@@ -67,7 +69,7 @@ async fn the_auto_judge_settles_the_tool_call_using_eligible_routes(
 				})
 				.collect();
 			MockResponse::json(
-				json!({"model":"cloudflare/clef","provider":"Cloudflare","answers":answers}),
+				json!({"model":"cloudflare/clef","provider":reported_host,"answers":answers}),
 			)
 		}),
 	);
@@ -156,6 +158,7 @@ async fn the_auto_judge_settles_the_tool_call_using_eligible_routes(
 		assert_eq!(upstream.calls_to("/effect").count(), 1);
 	}
 	assert!(!cards.to_string().contains("private route failure"));
+	assert!(!cards.to_string().contains("Unlisted host"));
 	upstream.stop().await;
 	common::cleanup(f, &url, &schema).await;
 }

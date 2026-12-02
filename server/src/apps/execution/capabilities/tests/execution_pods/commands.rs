@@ -80,6 +80,22 @@ async fn a_command_ensures_the_pod_and_records_what_the_runner_ran(#[future] pod
 	let (status, conflict) = p.shell(run.id, changed).await;
 	assert_eq!(status, 409, "{conflict}");
 	assert_eq!(conflict["error"]["code"], "IDEMPOTENCY_CONFLICT");
+	// A command's download endpoint only exposes artifacts listed in its receipt.
+	let unlisted_file = Uuid::new_v4();
+	let (status, denied) = request(
+		&p.app,
+		&p.token,
+		"GET",
+		&format!(
+			"/api/executions/{}/core-operations/{}/files/{unlisted_file}/download",
+			run.id,
+			operation.as_str().unwrap()
+		),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 404, "{denied}");
+	assert_eq!(denied["error"]["message"], "command output unavailable");
 	assert_eq!(p.runner.calls("/v2/commands/submit"), 1);
 	p.close().await;
 }

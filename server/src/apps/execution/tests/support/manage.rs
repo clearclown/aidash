@@ -20,9 +20,10 @@ pub struct ManageFixture {
 #[fixture]
 pub async fn native_server(
 	#[default("container")] _profile: &str,
+	#[default(false)] standalone: bool,
 	#[future]
 	#[from(native_process)]
-	#[with(false, _profile)]
+	#[with(false, _profile, standalone)]
 	process: ManageFixture,
 ) -> ManageFixture {
 	process.await
@@ -70,6 +71,7 @@ fn manage_client(
 async fn native_process(
 	#[default(false)] worker: bool,
 	#[default("container")] profile: &str,
+	#[default(false)] standalone: bool,
 	#[future] database: DatabaseFixture,
 	temp_dir: TempDir,
 	management_addresses: ManagementAddresses,
@@ -103,6 +105,10 @@ async fn native_process(
 	drop(management_addresses);
 	if worker {
 		command.args(["runworker", &address.to_string()]);
+	} else if standalone {
+		command
+			.arg("server")
+			.env("AIDASH_LISTEN", address.to_string());
 	} else {
 		command.args(["runserver", &address.to_string(), "--noreload"]);
 	}

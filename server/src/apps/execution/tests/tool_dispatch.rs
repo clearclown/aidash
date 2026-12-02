@@ -14,7 +14,7 @@ mod native_database;
 mod personal_credentials;
 
 use aidash_application::tenancy::TenancyScope;
-use aidash_application::tenant_secrets::Put;
+use aidash_application::tenant_secrets::{Put, SecretCallGrant, SecretCalls, SecretRoute};
 use aidash_server::{
 	domain::{NewTask, Run},
 	federation::Home,
@@ -24,6 +24,7 @@ use endpoint_fixtures::{EndpointFixture, endpoint};
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use rstest::rstest;
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -311,6 +312,137 @@ async fn an_unavailable_tenant_secret_fails_the_call_before_any_request(
 		0,
 		"no request leaves before the secret resolves"
 	);
+}
+
+struct BrokerRoute(reqwest::Url);
+
+const ROUTE_TOKEN: &str = "broker-route-token-test-only";
+
+#[async_trait::async_trait]
+impl SecretCalls for BrokerRoute {
+	async fn route(&self, _: SecretCallGrant) -> aidash_application::Result<SecretRoute> {
+		Ok(SecretRoute {
+			base: self.0.clone(),
+			token: ROUTE_TOKEN.into(),
+		})
+	}
+}
+
+/// ADR 0095 keeps broker refusals separate from a tool's response.
+#[rstest]
+#[tokio::test]
+async fn brokered_run_calls_never_fall_back_and_only_expose_public_error_details(
+	#[future] endpoint: EndpointFixture,
+) {
+	let mut d = Dispatch::new(endpoint.await).await;
+	d.secret("tool-key", &["127.0.0.1"]).await;
+	let upstream = MockServiceWorker::new();
+	upstream.start().await;
+	let cases = [
+		(
+			"secret-refusal",
+			"secret_destination_refused",
+			403,
+			"secret_destination_refused",
+		),
+		(
+			"secret-unavailable",
+			"secret_unavailable",
+			404,
+			"secret_unavailable",
+		),
+		(
+			"admin-refusal",
+			"broker_rejected",
+			401,
+			"Tenant Secret calls were refused because of a Deployment Administrator issue (correlation: broker-fixture)",
+		),
+		(
+			"admin-outage",
+			"broker_unavailable",
+			503,
+			"Tenant Secret calls are unavailable because of a Deployment Administrator issue (correlation: broker-fixture)",
+		),
+		(
+			"unknown",
+			"private-new-broker-code",
+			500,
+			"Tenant Secret calls are unavailable because of a Deployment Administrator issue (correlation: broker-fixture)",
+		),
+		(
+			"tool-outage",
+			"upstream_unreachable",
+			502,
+			"Tenant Secret broker could not reach the tool endpoint",
+		),
+		(
+			"throttled",
+			"rate_limited",
+			429,
+			"Tenant Secret broker rate limited the call",
+		),
+	];
+	for (path, code, status, _) in cases {
+		upstream.handle(
+			rest::post(format!("/v1/forward/{path}")).once().respond(
+				MockResponse::text("private broker body")
+					.with_status(status)
+					.with_header("x-aidash-broker-error", code)
+					.with_header("x-aidash-correlation", "broker-fixture"),
+			),
+		);
+	}
+	upstream.handle(
+		rest::post("/v1/forward/tool-refusal")
+			.once()
+			.respond(MockResponse::json(json!({"message":"order missing"})).with_status(422)),
+	);
+	let secrets = d.context.store.tenant_secrets.as_ref().unwrap();
+	d.context.store.tenant_secrets = Some(Arc::new(aidash_application::tenant_secrets::Service {
+		repository: secrets.repository.clone(),
+		store: secrets.store.clone(),
+		reader: secrets.reader.clone(),
+		calls: Some(Arc::new(BrokerRoute(
+			format!("{}/v1/forward", upstream.url()).parse().unwrap(),
+		))),
+		fingerprint_key: secrets.fingerprint_key.clone(),
+		max_per_tenant: secrets.max_per_tenant,
+	}));
+
+	for (path, _, _, expected) in cases {
+		let mut transport = http(format!("{}/tool/{path}", upstream.url()), "idempotent");
+		transport["secret"] = json!("tool-key");
+		let tool = d.tool("brokered_tool", transport);
+		let error = d.call(&tool, json!({}), path).await.unwrap_err();
+		match error {
+			aidash_server::Error::Invalid(message) | aidash_server::Error::External(message) => {
+				assert_eq!(message.as_str(), expected);
+			}
+			other => panic!("unexpected refusal for {path}: {other:?}"),
+		}
+		let row = d.invocation(path).await;
+		assert_eq!(row["tenant_secret_host"], "127.0.0.1");
+		assert!(row["tenant_secret_version"].is_string());
+		for private in [ROUTE_TOKEN, CANARY, "private broker body"] {
+			assert!(!row.to_string().contains(private), "{row}");
+		}
+	}
+	let mut transport = http(
+		format!("{}/tool/tool-refusal", upstream.url()),
+		"idempotent",
+	);
+	transport["secret"] = json!("tool-key");
+	let tool = d.tool("brokered_tool", transport);
+	failed_status(d.call(&tool, json!({}), "tool-refusal").await, 422);
+	let calls = upstream.all_calls();
+	assert_eq!(calls.len(), cases.len() + 1);
+	for call in calls {
+		assert!(call.url.starts_with("/v1/forward/"), "{}", call.url);
+		assert_eq!(call.headers["x-aidash-secret-call"], ROUTE_TOKEN);
+		assert!(!call.headers.contains_key("authorization"));
+	}
+	upstream.verify();
+	upstream.stop().await;
 }
 
 #[rstest]
