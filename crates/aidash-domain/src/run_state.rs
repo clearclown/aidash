@@ -553,6 +553,8 @@ impl HomePollBackoff {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryState {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub repeated_refusal: Option<RepeatedRefusal>,
 	#[serde(default, skip_serializing_if = "HomePollBackoff::is_initial")]
 	pub home_poll: HomePollBackoff,
 	/// Start of the current external-service outage, retained across wake-ups.
@@ -700,10 +702,35 @@ pub struct DeclinedCall {
 fn is_zero(value: &u32) -> bool {
 	*value == 0
 }
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RepeatedRefusal {
+	pub digest: String,
+	pub count: u8,
+}
+
 impl RecoveryState {
+	/// Observe a refusal classified by the tool adapter, before projecting it into model output.
+	pub fn record_agent_refusal(
+		&mut self,
+		name: &str,
+		arguments: &serde_json::Value,
+		reason: &str,
+	) -> u8 {
+		let digest = crate::registry::rules::digest(&serde_json::json!([name, arguments, reason]));
+		let count = self
+			.repeated_refusal
+			.as_ref()
+			.filter(|old| old.digest == digest)
+			.map_or(1, |old| old.count.saturating_add(1));
+		self.repeated_refusal = Some(RepeatedRefusal { digest, count });
+		count
+	}
+
 	/// What people read of a Run's recovery: the call it paused on and the calls declined are
 	/// offered separately, only to someone who may use them.
 	pub fn hide_declines(mut self) -> Self {
+		self.repeated_refusal = None;
 		self.paused_call = None;
 		self.declined_calls.clear();
 		self.standing_declines.clear();

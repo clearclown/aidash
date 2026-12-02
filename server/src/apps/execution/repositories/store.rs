@@ -20,6 +20,7 @@ use crate::{
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::ControlSource;
 use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::ColumnRef;
 use reinhardt::query::OnConflict;
 use reinhardt::query::SimpleExpr;
@@ -3401,6 +3402,25 @@ impl Store {
 	) -> Result<(Run, Vec<aidash_domain::provider::progress::ProgressOutcome>)> {
 		let aidash_domain::run_state::persistence::WorkerSnapshot { pending, error } =
 			run.worker_snapshot(kind)?;
+		if kind == "execution.repeat_paused" {
+			let (sql, values) = Query::update()
+				.table(Alias::new("task_executions"))
+				.value(Alias::new("control"), "PAUSED")
+				.and_where(Expr::col("id").eq(run.id))
+				.and_where(Expr::col("lease_owner").eq(worker))
+				.and_where(Expr::col("control").eq("ACTIVE"))
+				.build(PostgresQueryBuilder);
+			if tx
+				.execute(&sql, convert_values(values))
+				.await?
+				.rows_affected
+				!= 1
+			{
+				return Err(Error::Conflict(
+					"worker lease or Run control changed".into(),
+				));
+			}
+		}
 		if kind == "model.completed" {
 			// Message admission takes this same row lock. A response is durable only
 			// when every accepted input was present in its provider request.
