@@ -381,12 +381,36 @@ async fn e2e_knowledge_memory_history_keeps_audit_revisions_and_withholds_delete
 	assert_eq!(past.len(), 1, "{past:?}");
 	assert_eq!(past[0]["content"], initial["value"][0]["content"]);
 
+	// The deletion preview in #928 applies only to Built-in Memory. An owner
+	// can still inspect an ordinary bank's readable revision before and after deletion.
+	let impact = async || {
+		let (status, body) = common::post(
+			&p.aa,
+			&p.token,
+			&format!("{base}/units/impact"),
+			json!({"provider":native["provider"],"bank":native["bank"],"units":[unit]}),
+		)
+		.await;
+		assert_eq!(status, 200, "{body}");
+		assert_eq!(body["units"].as_array().unwrap().len(), 1, "{body}");
+		let row = &body["units"][0];
+		assert_eq!(row["id"], unit, "{row}");
+		assert!(row.get("person_deletion").is_none(), "{row}");
+		assert!(
+			!body.to_string().contains("Corrected research claim"),
+			"{body}"
+		);
+		row["readable_revision"].clone()
+	};
+	assert_eq!(impact().await, 2);
+
 	let (status, deleted) = mutate(
 		Uuid::new_v4(),
 		json!({"operation":"delete","id":unit,"expected_revision":2}),
 	)
 	.await;
 	assert_eq!(status, 200, "{deleted}");
+	assert_eq!(impact().await, Value::Null);
 	let (status, obsolete) = mutate(corrected, correction).await;
 	assert_eq!(status, 409, "{obsolete}");
 	assert!(
