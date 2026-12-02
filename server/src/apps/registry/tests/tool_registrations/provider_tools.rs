@@ -29,7 +29,7 @@ fn agent(id: &str, model: &str, tool: &str, narrow: Option<Value>) -> Value {
 		binding["narrow"] = json!({"provider_tool":narrow});
 	}
 	json!({"id":id,"version":"1.0.0","kind":"agent","name":{"en":id},"description":{"en":"Provider tools"},"schema":{},
-		"config":{"schema_version":1,"model":{"id":model,"version":"1.0.0"},"instructions":"Help","bindings":[binding],"remove_default":[]}})
+		"config":{"model":{"id":model,"version":"1.0.0"},"instructions":"Help","bindings":[binding],"remove_default":[]}})
 }
 
 fn search(max_tool_calls: u32, parameters: Value) -> Value {
@@ -87,7 +87,7 @@ async fn a_provider_tool_binding_pins_caps_within_limits_on_an_eligible_openrout
 	// Act + Assert: each refusal names why, and nothing is stored for it.
 	refused(
 		register(&owner, agent("no-caps", "router-chat", "web_search", None)).await,
-		"requires parameters",
+		"PROVIDER_TOOL_PARAMETERS",
 	);
 	for (id, narrow) in [
 		("too-many-calls", search(9, valid.clone())),

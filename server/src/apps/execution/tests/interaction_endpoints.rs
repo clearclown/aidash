@@ -618,16 +618,17 @@ async fn a_worker_leaves_future_run_state_intact_until_the_person_cancels(
 	};
 	assert!(!harness.worker_once().await.unwrap());
 	let path = format!("/api/executions/{}", run.id);
-	let detail = assert_json(execution.subject.get(&path).await.unwrap(), 200);
-	assert_eq!(detail["run"]["control"], "ACTIVE");
-	assert_eq!(detail["run"]["phase"], "READY");
-	assert!(detail["run"]["state"].is_null(), "{detail}");
+	// A detail read derives the Run's media input routes from its state, so a
+	// state a newer worker wrote is reported as the capability gap instead of
+	// being rendered. The Run itself stays untouched.
+	let refused = execution.subject.get(&path).await.unwrap();
+	let refused = assert_json(refused, 409);
 	assert!(
-		detail["run"]["state_error"]
+		refused["error"]
 			.as_str()
 			.unwrap()
 			.contains("run state version 2"),
-		"{detail}"
+		"{refused}"
 	);
 	let still_pending = app
 		.database
@@ -658,8 +659,10 @@ async fn a_worker_leaves_future_run_state_intact_until_the_person_cancels(
 	assert_eq!(cancelled["control"], "CANCELLED");
 	for _ in 0..4 {
 		harness.worker_once().await.unwrap();
-		let detail = assert_json(execution.subject.get(&path).await.unwrap(), 200);
-		if detail["run"]["phase"] == "CANCELLED" {
+		// Cancelling an unloadable Run records a Failure Delivery, which makes
+		// the state readable again.
+		let saved = execution.app.runtime.store.run(&TEST_FIXTURE, run.id).await;
+		if saved.is_ok_and(|saved| saved.phase().as_str() == "CANCELLED") {
 			break;
 		}
 	}

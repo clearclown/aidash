@@ -3025,7 +3025,7 @@ async fn native_context_policy_sql_matches_rust(#[future] fresh_database: Migrat
 		json!({"version":"context-recovery/1","reread_summary_threshold":1}),
 		json!({"version":"context-recovery/1","summary":{"model":{"id":"model","version":"1.0.0"}}}),
 	] {
-		let config = json!({"schema_version":1,"model":{"id":"model","version":"1.0.0"},"instructions":"Work","context_policy":policy});
+		let config = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work","context_policy":policy});
 		let rust = serde_json::from_value::<aidash_domain::registry::bindings::AgentBindings>(
 			config.clone(),
 		)

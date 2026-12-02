@@ -476,7 +476,7 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 	let agent: aidash_server::registry::Entry = serde_json::from_value(json!({
 		"id":"allowance-agent","version":"1.0.0","kind":"agent",
 		"name":{"en":"Plan agent"},"description":{"en":"Allowance journey"},
-		"config":{"schema_version":1,"model":{"id":"allowance-model","version":"1.0.0"},
+		"config":{"model":{"id":"allowance-model","version":"1.0.0"},
 			"projection_version":"native","instructions":"Answer","bindings":[],
 			"remove_default":["file_search","file_read"]}
 	}))

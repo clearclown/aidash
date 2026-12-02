@@ -92,25 +92,13 @@ async fn registry_validation_and_query_filters_are_applied_before_persistence(
 
 #[rstest]
 #[tokio::test]
-async fn decider_registration_requires_pinned_routes_and_no_approval_state_retention(
+async fn decider_registration_is_refused_because_the_kind_was_removed(
 	#[future] endpoint: EndpointFixture,
 ) {
-	let mut app = endpoint.await;
-	let key = tempfile::NamedTempFile::new().unwrap();
-	std::fs::write(key.path(), "11".repeat(32)).unwrap();
-	aidash_server::bootstrap::configure_provider_credentials(
-		&mut app.runtime.store,
-		&serde_json::from_value(json!({
-			"store":{"kind":"postgres","master_key":{"file":key.path()}},
-			"fingerprint_key":{"file":key.path()}
-		}))
-		.unwrap(),
-	)
-	.await
-	.unwrap();
-	app.runtime.registry = app.runtime.registry.clone().with_provider_credentials(true);
-	app.context.set_singleton(app.runtime.clone());
+	let app = endpoint.await;
 	let registrar = crate::endpoint::tenant_subject(&app, "registrar").await;
+	// `decider` is a retired Registry kind (#1019): the refusal precedes any
+	// validation of the old route and state-retention fields.
 	let entry = json!({
 		"id":"route-validation", "version":"1.0.0", "kind":"decider",
 		"name":{"en":"Route validation"}, "description":{"en":"Judge approval requests"},
@@ -123,86 +111,31 @@ async fn decider_registration_requires_pinned_routes_and_no_approval_state_reten
 			"routes":[
 				{"provider_contract":"typesafe.jev/1","model":"typesafe/jev-1.13","threshold":0.3},
 				{"provider_contract":"openrouter.decisions/1","model":"cloudflare/clef",
-					"hosts":["cloudflare","deepinfra"],"threshold":0.3,
-					"state_budget":{"default_request_bytes":16000,"default_state_bytes":12000,
-						"long_context_request_bytes":null,"long_context_state_bytes":null,
-						"input_stages":[null,200,60]}}
+					"hosts":["cloudflare","deepinfra"],"threshold":0.3}
 			]
 		}
 	});
-	let route = &entry["config"]["routes"][1];
-	for (pointer, invalid, reason) in [
-		(
-			"/provider_credential",
-			json!("chatgpt"),
-			"only through the OpenRouter Provider Credential",
-		),
-		(
-			"/state_retention/enabled",
-			json!(true),
-			"an approval Decider does not retain its state",
-		),
-		(
-			"/routes/0/model",
-			json!("typesafe/jev-1.013"),
-			"requires an exact OpenRouter model version",
-		),
-		(
-			"/routes/1/model",
-			json!("cloudflare/clef:free"),
-			"requires an exact OpenRouter model ID",
-		),
-		(
-			"/routes/1/hosts",
-			json!(["cloudflare", "cloudflare"]),
-			"distinct OpenRouter host slugs",
-		),
-		(
-			"/routes/1/hosts",
-			json!(["host--slug"]),
-			"distinct OpenRouter host slugs",
-		),
-		(
-			"/routes/1/threshold",
-			json!(0.6),
-			"threshold above 0 and at most 0.5",
-		),
-		(
-			"/routes/1/state_budget/input_stages",
-			json!([null, 60, 200]),
-			"unsupported Decider state budget",
-		),
-		(
-			"/routes/1/state_budget/long_context_state_bytes",
-			json!(14000),
-			"unsupported Decider state budget",
-		),
-		("/routes/0", route.clone(), "lists the same Route twice"),
-	] {
-		let mut candidate = entry.clone();
-		*candidate["config"].pointer_mut(pointer).unwrap() = invalid;
-		let rejected = registrar
-			.post("/api/registry", &candidate, "json")
-			.await
-			.unwrap();
-		let body = assert_json(rejected, 400);
-		assert!(
-			body["error"].as_str().unwrap().contains(reason),
-			"{pointer}: {body}"
-		);
-	}
-	let mut db = app.database.lease.handle();
-	let matching = || Definition::objects().filter(Definition::field_id().eq("route-validation"));
-	assert!(matching().all_with_db(&mut db).await.unwrap().is_empty());
-
-	let created = registrar
+	let rejected = registrar
 		.post("/api/registry", &entry, "json")
 		.await
 		.unwrap();
-	assert_eq!(assert_json(created, 200)["id"], "route-validation");
-	let saved = matching().all_with_db(&mut db).await.unwrap();
-	assert_eq!(saved.len(), 1);
-	assert_eq!(saved[0].metadata.0["config"], entry["config"]);
+	let body = assert_json(rejected, 400);
+	assert!(
+		body["error"]
+			.as_str()
+			.unwrap()
+			.contains("unsupported Registry kind decider"),
+		"{body}"
+	);
+	let mut db = app.database.lease.handle();
+	assert!(
+		Definition::objects()
+			.filter(Definition::field_id().eq("route-validation"))
+			.all_with_db(&mut db)
+			.await
+			.unwrap()
+			.is_empty()
+	);
 }
 
 #[rstest]

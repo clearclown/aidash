@@ -1410,9 +1410,11 @@ async fn connection_slots_bound_unsigned_clients_and_each_preview(
 	assert_eq!(headers["connection"], "close");
 	let unknown = format!("{}.localhost", PreviewLabel::generate().unwrap().as_str());
 	let (status, _, body) = on_connection(&mut fourth, &unknown, "/slot", Some(&cookie)).await;
+	// File previews are retired, so an unknown host resolves to no viewable
+	// preview: the gateway answers 404 before it takes a slot.
 	assert_eq!(
 		(status, body.as_str()),
-		(403, "preview forbidden"),
+		(404, "preview unavailable"),
 		"an unknown preview is refused before any slot"
 	);
 	drop((second, third, fourth, fresh));

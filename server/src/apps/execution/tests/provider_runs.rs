@@ -318,7 +318,7 @@ async fn start_agent(
 	let entry: aidash_server::registry::Entry = serde_json::from_value(json!({
 		"id":agent,"version":"1.0.0","kind":"agent",
 		"name":{"en":agent},"description":{"en":"provider fixture"},
-		"config":{"schema_version":1,"model":{"id":model_id,"version":"1.0.0"},
+		"config":{"model":{"id":model_id,"version":"1.0.0"},
 			"projection_version":"native","instructions":"Use the tool, then answer",
 			"bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"http","version":"1.0.0"},"alias":"plugin_0","narrow":{}}],
 			"remove_default":["file_search","file_read"]}

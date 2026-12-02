@@ -193,15 +193,42 @@ async fn deferred_fixture(#[future] scripted_core: Deferred) -> Deferred {
 	}
 }
 
+/// The revision the Catalog holds for `id`@`version`, or 0 when it holds none.
+async fn catalog_revision(c: &CoreFixture, id: &Value, version: &Value) -> i64 {
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, catalog) = request(
+		&c.app,
+		&c.token,
+		"GET",
+		&format!("/api/authorization/acme/catalog?node={node}"),
+		Value::Null,
+	)
+	.await;
+	assert_eq!(status, 200, "{catalog}");
+	catalog
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|row| {
+			row["entry_id"].as_str() == id.as_str()
+				&& row["entry_version"].as_str() == version.as_str()
+		})
+		.map_or(0, |row| row["revision"].as_i64().unwrap())
+}
+
 async fn register_approved(c: &CoreFixture, entry: Value) {
 	let (status, result) = request(&c.app, &c.token, "POST", "/api/registry", entry.clone()).await;
 	assert_eq!(status, 200, "{result}");
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	// Registration may already carry an Approval over to this version, so the
+	// write must fence the revision the Catalog currently holds (ADR 0029).
+	let revision = catalog_revision(c, &entry["id"], &entry["version"]).await;
 	let (status, result) = request(
 		&c.app,
 		&c.token,
 		"POST",
 		"/api/authorization/acme/catalog",
-		json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":entry["id"],"version":entry["version"]},"expected_revision":0,"enabled":true}),
+		json!({"node":node,"entry":{"id":entry["id"],"version":entry["version"]},"expected_revision":revision,"enabled":true}),
 	)
 	.await;
 	assert_eq!(status, 200, "{result}");
@@ -1769,7 +1796,7 @@ async fn agent_definitions_breaking_binding_rules_are_refused(#[future] scripted
 			Box::new(|config: &mut Value| {
 				config["bindings"] = json!([{"kind":"source","target":target("fixture-skills"),"alias":"named","narrow":{}}]);
 			}),
-			"invalid Binding alias or member selection",
+			"Only Tool Bindings accept an alias. Only Bundle Bindings accept members, with at most 128 unique names",
 		),
 		(
 			"members on a Tool",
@@ -1778,7 +1805,7 @@ async fn agent_definitions_breaking_binding_rules_are_refused(#[future] scripted
 				binding["members"] = json!(["one"]);
 				config["bindings"] = json!([binding]);
 			}),
-			"invalid Binding alias or member selection",
+			"Only Tool Bindings accept an alias. Only Bundle Bindings accept members, with at most 128 unique names",
 		),
 		(
 			"an alias with a space",
@@ -2019,8 +2046,9 @@ async fn explicit_skill_source_delivers_attributed_data_until_approval_is_withdr
 	assert_eq!(seen, ids);
 	assert!(instructions(first).contains(GUIDE_BODY));
 
+	let revision = catalog_revision(&d.c, &json!(source.id), &json!(source.version)).await;
 	let (status, revoked) = common::post(&d.c.app, &d.c.token, "/api/authorization/acme/catalog",
-		json!({"node":node.node,"entry":{"id":source.id,"version":source.version},"expected_revision":1,"enabled":false})).await;
+		json!({"node":node.node,"entry":{"id":source.id,"version":source.version},"expected_revision":revision,"enabled":false})).await;
 	assert_eq!(status, 200, "{revoked}");
 	let ended = d.drive(run.id).await;
 	assert_ne!(ended.phase(), RunPhase::Completed);
