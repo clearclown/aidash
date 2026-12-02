@@ -244,7 +244,7 @@ async fn export_tracks_cross_run_reads_and_refuses_them_without_run_read(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (mut policy, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (mut policy, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (reader, reader_worker) = leased(&f, &app, &token).await;
 	let (target, target_worker) = leased(&f, &app, &token).await;
 	let (other, other_worker) = leased(&f, &app, &token).await;
@@ -328,7 +328,7 @@ async fn a_remote_run_reads_only_its_own_journal(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application.clone();
-	let (_policy, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (_policy, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (remote, remote_worker) = leased(&f, &app, &token).await;
 	let (other, other_worker) = leased(&f, &app, &token).await;
 	sqlx::query("UPDATE task_executions SET home_node=$1 WHERE id=$2")

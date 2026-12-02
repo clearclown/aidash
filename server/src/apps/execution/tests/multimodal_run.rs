@@ -10,7 +10,7 @@ mod common;
 use aidash_server::{federation::Federation, harness::Harness};
 
 use base64::Engine;
-use common::{bootstrap, cleanup, current_chat_parts, request};
+use common::{bootstrap_subject, cleanup, current_chat_parts, request};
 use serde_json::{Value, json};
 use std::sync::{
 	Arc,
@@ -589,7 +589,7 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	let endpoint = server.url.clone();
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (mut policy, token, _) = bootstrap(&f, &app, &endpoint).await;
+	let (mut policy, token) = bootstrap_subject(&f, &app, &endpoint).await;
 	for version in ["1.0.1", "1.0.4"] {
 		policy["subjects"][aidash_server::domain::qualified_agent(
 			&aidash_domain::nodes::NodeAddress::derived(f.config.deployment.as_str(), "acme"),

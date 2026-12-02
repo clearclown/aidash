@@ -586,7 +586,7 @@ async fn messages_accepted_during_and_after_inference_are_seen_before_completion
 	let endpoint = server.url.clone();
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (policy, token, _) = bootstrap(&f, &app, &endpoint).await;
+	let (policy, token) = bootstrap_subject(&f, &app, &endpoint).await;
 	let (status, created) = common::post(&app, &token, "/api/threads", json!({"title":"Finalization race","request":"Give a short answer","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"}))
 	.await;
 	assert_eq!(status, 200, "{created}");
@@ -1888,7 +1888,7 @@ async fn scoped_run_never_infers_from_an_unreadable_message(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (mut policy, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (mut policy, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (status, created) = common::post(&app, &token, "/api/threads", json!({
 		"title":"Private correction","request":"Respond","target":{"id":"research","version":"1.0.0"},"target_kind":"agent"
 	})).await;

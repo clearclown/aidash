@@ -526,7 +526,7 @@ async fn a_generated_agent_serves_its_persons_chains_and_retires_when_none_uses_
 	let app = fixture.application.application;
 	let server = fixture.server;
 	let endpoint = server.url.clone();
-	let (mut policy, token, _) = bootstrap(&f, &app, &endpoint).await;
+	let (mut policy, token) = bootstrap_subject(&f, &app, &endpoint).await;
 	policy["subjects"]["bob"] = json!({"kind":"user"});
 	common::replace_policy(&f.store, "acme", policy).await;
 	let bob = common::subject_credential(&f.store, "acme", "bob").await;
@@ -1206,7 +1206,7 @@ async fn generation_reads_and_events_respect_denial_and_tenant_boundaries(
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (mut policy, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (mut policy, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let spec = definition(&app, &token).await;
 	assert_eq!(
 		request(
@@ -2097,7 +2097,7 @@ async fn generated_permission_attributes_deny_tools_without_losing_the_pending_c
 	let server = fixture.server;
 	let endpoint = server.url.clone();
 	let effects = fixture.effects;
-	let (mut bundle, token, _) = bootstrap(&f, &app, &endpoint).await;
+	let (mut bundle, token) = bootstrap_subject(&f, &app, &endpoint).await;
 	bundle["policies"].as_array_mut().unwrap().push(json!({"id":"deny-research-tools","effect":"deny","subjects":{"kinds":["agent"]},"actions":["tool.invoke"],"resources":{"kinds":["tool"]},"condition":{"op":"eq","left":{"source":"subject","path":"/team"},"right":{"source":"literal","value":"research"}}}));
 	assert_eq!(
 		request(
