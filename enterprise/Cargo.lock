@@ -443,7 +443,6 @@ dependencies = [
  "mime_guess",
  "openidconnect",
  "percent-encoding",
- "quick-xml 0.42.0",
  "regex",
  "reinhardt-web",
  "reqwest 0.13.5",
@@ -465,7 +464,6 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "zeroize",
- "zip",
 ]
 
 [[package]]

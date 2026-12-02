@@ -353,18 +353,14 @@ async fn builtin_memory_failures_are_tool_data(mut fixture: Fixture) {
 #[tokio::test]
 async fn memory_argument_errors_are_rejected_before_dispatch(
 	mut fixture: Fixture,
-	#[values(true, false)] builtin: bool,
 	#[case] tool: &str,
 	#[case] input: Value,
 	#[case] field: &str,
 ) {
+	// Memory is built in; an explicit memory Binding is refused at admission.
 	let node = "aidash://fixture";
-	let mut agent = crate::test_support::agent("agent");
-	let mut entries = crate::test_support::builtin_entries(node);
-	if !builtin {
-		agent.config["bindings"] = json!([crate::test_support::binding("memory", node, "native")]);
-		entries.extend(crate::test_support::native_memory_entries());
-	}
+	let agent = crate::test_support::agent("agent");
+	let entries = crate::test_support::builtin_entries(node);
 	fixture.run.context.binding_snapshot = Some(Box::new(crate::test_support::resolve(
 		node, &agent, false, entries,
 	)));
