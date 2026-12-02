@@ -3411,8 +3411,8 @@ impl Store {
 					Alias::new("control_revision"),
 					Expr::col("control_revision").add(Expr::value(1_i64)),
 				)
-				.and_where(Expr::col("id").eq(run.id))
-				.and_where(Expr::col("lease_owner").eq(worker))
+				.and_where(Expr::col("id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
 				.and_where(Expr::col("control").eq("ACTIVE"))
 				.build(PostgresQueryBuilder);
 			if tx
