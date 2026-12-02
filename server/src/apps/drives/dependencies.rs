@@ -291,7 +291,7 @@ pub(super) async fn lock_and_validate(
 	let mut deps = Vec::new();
 	for batch in observation_ids.chunks(10_000) {
 		let query = db::select("drive_read_dependencies", &tenant)
-			.and_where(db::col("id").is_in(batch.iter().copied()))
+			.and_where(db::col("id").is_in(batch.iter().copied().map(Expr::value)))
 			.to_owned();
 		deps.extend(db::rows::<Dependency>(access.tx.as_mut(), &query).await?);
 	}
@@ -303,7 +303,8 @@ pub(super) async fn lock_and_validate(
 	if !ids.is_empty() {
 		for drive in db::rows::<Drive>(
 			access.tx.as_mut(),
-			db::select("drives", &tenant).and_where(db::col("id").is_in(ids)),
+			db::select("drives", &tenant)
+				.and_where(db::col("id").is_in(ids.into_iter().map(Expr::value))),
 		)
 		.await?
 		{
