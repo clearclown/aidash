@@ -56,7 +56,13 @@ pub(super) async fn check(
 	};
 	match p {
 		Participant::Person { person, .. } => {
-			if !reader(access, f, run.thread_id, person).await? {
+			if !run.is_local(f.config.deployment.as_str()) {
+				issue(
+					"person",
+					"node_question_recipient",
+					"The receiving Conductor asks the Participant who handed it the work.",
+				);
+			} else if !reader(access, f, run.thread_id, person).await? {
 				issue(
 					"person",
 					"person_unavailable",
@@ -116,16 +122,25 @@ pub(super) async fn check(
 			}
 
 			if aidash_domain::nonempty(&draft.instructions, "draft instructions").is_err()
-				|| draft.instructions.len() > 65_536
 				|| draft.instructions.contains('\0')
 			{
 				issue(
 					"draft/instructions",
 					"invalid_draft_instructions",
-					"Write nonempty instructions within the Generation policy's 65536 byte limit.",
+					"Write nonempty instructions of at most 64000 bytes without null characters.",
 				);
 			}
 		}
+		Participant::Node {
+			model,
+			tools,
+			secrets,
+			..
+		} if model.is_some() || !tools.is_empty() || !secrets.is_empty() => issue(
+			"node",
+			"receiving_authority",
+			"The receiving Node chooses its own model, tools and Secrets.",
+		),
 		Participant::Node { node, .. } => match NodeAddress::parse(node) {
 			Ok(address) if address == f.config.deployment.node(run.node.clone()) => issue(
 				"node",
@@ -137,7 +152,34 @@ pub(super) async fn check(
 				"invalid_node",
 				"Name the receiving Node by its full Node address.",
 			),
-			_ => {}
+			Ok(target) => {
+				let prior = super::nodes::arrival(access, run.thread_id).await?;
+				if prior.is_some_and(|r| r.path.contains(&target)) {
+					issue(
+						"node",
+						"node_cycle",
+						"Work cannot return to a Node it has passed through.",
+					);
+				} else {
+					match super::nodes::inspect(access, f, run, &target).await {
+						Ok(_) => (),
+						Err(
+							Error::Forbidden
+							| Error::Refused(_)
+							| Error::AuthorityRefused(_)
+							| Error::RemoteExecutionRefused(_)
+							| Error::NodeUnreachable { .. }
+							| Error::FederationDisabled
+							| Error::NotFound(_),
+						) => issue(
+							"node",
+							"node_consent_required",
+							"Choose a Node that consents to receive this work.",
+						),
+						Err(e) => return Err(e),
+					}
+				}
+			}
 		},
 		Participant::Agent { .. } => {}
 	}
@@ -226,9 +268,26 @@ async fn ask(
 		.scalar_optional(&mut **access.tx)
 		.await?;
 		let caller = format!("{}@{}", run.agent_id, run.agent_version);
-		if active != Some(saved.subnode.0) || !saved.document.participants.iter().any(|p| matches!(p, Participant::Agent{id,agent,..} if agent == &caller && saved.document.threads.iter().any(|t| t.writers.contains(id) && t.participants.iter().any(|id|id==participant)))) {
-					return Err(Error::Forbidden);
-				}
+		let permitted = saved.document.participants.iter().any(|seat| {
+			let matches_member = match seat {
+				Participant::Agent { agent, .. } => agent == &caller,
+				Participant::Draft { .. } => saved.draft_member.as_ref().is_some_and(|agent| {
+					agent.id == run.agent_id && agent.version == run.agent_version
+				}),
+				_ => false,
+			};
+			matches_member
+				&& saved.document.threads.iter().any(|thread| {
+					thread.writers.iter().any(|writer| writer == seat.id())
+						&& thread
+							.participants
+							.iter()
+							.any(|recipient| recipient == participant)
+				})
+		});
+		if active.is_none() || active != saved.subnode.map(|s| s.0) || !permitted {
+			return Err(Error::Forbidden);
+		}
 	}
 	let Some(Participant::Person { person, .. }) = saved
 		.document
@@ -249,8 +308,11 @@ async fn ask(
 	subnodes::require_writable(access.tx.as_mut(), run.thread_id).await?;
 	human_interaction::validate_request(kind, prompt, run.id)?;
 	let (request, created) =
-		Record::admit(access.tx.as_mut(), run.thread_id, run.id, kind, prompt, key).await?;
+		Record::admit(access.tx.as_mut(), root, run.id, kind, prompt, key).await?;
 	human_interaction::validate_replay(&request, run, kind, prompt)?;
+	if request.thread_id != root {
+		return Err(Error::Conflict("Question belongs to another Card.".into()));
+	}
 	if created {
 		crate::database::native::query(
 			&Query::update()
@@ -264,7 +326,7 @@ async fn ask(
 		crate::apps::execution::models::event_records::append_run(
 			access.tx.as_mut(),
 			run.id,
-			Some(run.thread_id),
+			Some(root),
 			"human.requested",
 			serde_json::json!(request),
 		)

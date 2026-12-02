@@ -5,6 +5,10 @@ use uuid::Uuid;
 /// Reserved executor key prefix for results sent by a Subnode member.
 pub const SUBNODE_RESULT_PREFIX: &str = "subnode-result:";
 
+/// A question sent back to the Run that handed work to another Node. Its reserved key wakes
+/// that Run; the input remains data from an Agent.
+pub const NODE_QUESTION_PREFIX: &str = "node-handoff-question:";
+
 /// An ongoing Task's input bound to an existing composer message.
 pub const CHANNEL_MESSAGE_PREFIX: &str = "channel-message:";
 

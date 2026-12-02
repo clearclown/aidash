@@ -3439,12 +3439,12 @@ connection: None,
 							tool_step!(*call, guard.action("human.request", "run", run.id));
 						}
 						// The person who can approve is at the Node the Run executes for.
-						let prompt = format!(
-							"Approve this exact external tool action once? Tool: {}; call: {}",
-							target.label(),
-							serde_json::to_string(call)?
-						);
-						let request = tool_step!(*call, home.human_request(
+						let prompt = if run.agent_id == aidash_domain::tool::conductor::ID && call.name == "topology_apply" {
+                            aidash_domain::tool::conductor::approval_summary(&call.arguments)
+                        } else {
+                            format!("Approve this exact external tool action once? Tool: {}; call: {}",target.label(),serde_json::to_string(call)?)
+                        };
+                        let request = tool_step!(*call, home.human_request(
 								run,
 								"APPROVAL_REQUIRED",
 								&prompt,
@@ -3830,7 +3830,11 @@ connection: None,
 								} else { answer_for_model(response) },
 							)
 						};
-						run.context.push(ContextEvent::Human { response, request, request_kind: h.kind });
+						if run.agent_id == aidash_domain::tool::conductor::ID && !home.local() {
+                            run.context.push(ContextEvent::Evidence { items: vec![aidash_domain::context::EvidenceItem::new("run_messages", None,true,json!({"kind":"answer_from_asking_participant","request":request,"response":response,"is_data":true}))] });
+                        } else {
+                            run.context.push(ContextEvent::Human { response, request, request_kind: h.kind });
+                        }
 					}
 				}
 				run.state = match waiting {
@@ -3844,8 +3848,8 @@ connection: None,
 						if let Some(child) = run.recovery.handoff_task {
 							let latest = events.last().map_or(cursor, |e| e.generation);
 							events.retain(|event| event.task_id == child && matches!(event.status.as_str(),"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
-							let person_input = inputs.iter().any(|msg| msg.seq > observed && !msg.is_data);
-							if !person_input && events.is_empty() {
+							let addressed = inputs.iter().any(|msg| msg.seq > observed && (!msg.is_data || msg.idempotency_key.starts_with(aidash_domain::run_input::NODE_QUESTION_PREFIX)));
+                            if !addressed && events.is_empty() {
 								if let ResumeState::ToolCall(state) = &mut resume {
 									state.included_input_seq = inputs.last().map_or(observed,|last| last.seq.max(observed));
 								}

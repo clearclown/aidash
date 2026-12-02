@@ -3471,6 +3471,13 @@ impl Store {
 			// Closing an open attempt appends an event, so lock first; see `lock_end`.
 			super::subnodes::lock_for_end(tx, saved.id).await?;
 			HumanRequestRecord::close_for_run(tx.as_mut(), saved.id).await?;
+			crate::apps::workspaces::repositories::conducted::stop_received(
+				tx.as_mut(),
+				self,
+				&saved.metadata(),
+				saved.phase(),
+			)
+			.await?;
 		}
 		if kind == "model.completed" {
 			super::source_delivery::accept(self, tx, &saved, worker).await?;
@@ -3950,6 +3957,13 @@ impl Store {
 		})?;
 		if action == RunControlAction::Cancel {
 			HumanRequestRecord::close_for_run(tx, id).await?;
+			crate::apps::workspaces::repositories::conducted::stop_received(
+				tx,
+				self,
+				&r.metadata,
+				RunPhase::Cancelled,
+			)
+			.await?;
 			crate::apps::execution::repositories::live_previews::mark_stopped_for_run(
 				tx,
 				id,

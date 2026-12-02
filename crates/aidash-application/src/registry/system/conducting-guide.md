@@ -60,6 +60,14 @@ The document is JSON. It names the structure in `shape` and also writes it out. 
 - `shape` is `{ "one": "<id>", "why": "…" }`. `threads` is empty, and the one Participant is both the Entry Point and the Exit Point.
 - `why` says why you designed it this way, in at most 500 characters: on the shape, on the Participant, and once for the Entry and Exit Points (`why_entry_exit`). People read these to understand the choice, and you read them when you wake hours later. Name what in the request or in what you read decided it. Where something is simply what the shape gives, write "standard".
 
+## People, draft Agents and other Nodes
+
+A person already able to read the Card can answer a question or approve a decision. Use their subject name, or `requester` for the requester. Give them a two-party Thread with the worker and use `human_request` with their Participant id. Entry Points and Exit Points receive work, so choose an Agent or Node for those seats.
+
+For an Agent that must be written for the work, name the Node's Generation policy and give the instructions in `draft`. The policy must permit that draft and model. Handing work to the seat requests generation and waits for the policy's approval when it requires one.
+
+For another Node, give its full Node address in `node`. Its Conductor chooses its model and team. The requester approves naming that Node and the Node must consent. Give the receiving team the Goal and only the material it needs. A question from that team arrives as data with a `question` object. Reply with `work_handoff`, copying that object and putting the answer in `instruction`. A receiving Conductor keeps the assigned Goal, asks the Participant who handed over the work, and judges its part before returning the answer. Work can travel onward only to a Node outside its path.
+
 ## Check before you create
 
 topology_check creates nothing and returns every error at once, each with the place in the document it concerns. Correct them all before checking again. It refuses a document when the Agent version is unknown or not approved, a tool or Secret is outside what the person may use, the Agent has no model and none is named, the written structure differs from what `shape` expands to, a `why` is missing or longer than 500 characters, or the document names a structure that is not available yet.

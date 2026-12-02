@@ -20,6 +20,7 @@ pub(crate) struct ThreadDetail {
 	#[serde(flatten)]
 	pub snapshot: ThreadSnapshot,
 	pub card_number: i64,
+	pub from_another_node: bool,
 	pub conducted: bool,
 }
 
@@ -27,6 +28,10 @@ pub(crate) async fn detail(access: &mut Access, snapshot: ThreadSnapshot) -> Res
 	let row = native::query(
 		&Query::select()
 			.columns(["card_number", "conducted"].map(Alias::new))
+			.expr_as(
+				Expr::col("incoming_admission").is_not_null(),
+				Alias::new("from_another_node"),
+			)
 			.from(Alias::new("threads"))
 			.and_where(Expr::col("id").eq(Expr::value(snapshot.thread.id)))
 			.to_string(PostgresQueryBuilder),
@@ -36,6 +41,7 @@ pub(crate) async fn detail(access: &mut Access, snapshot: ThreadSnapshot) -> Res
 	Ok(ThreadDetail {
 		snapshot,
 		card_number: row.try_get("card_number")?,
+		from_another_node: row.try_get("from_another_node")?,
 		conducted: row.try_get("conducted")?,
 	})
 }
@@ -92,11 +98,31 @@ pub(crate) struct CardTopology {
 	pub participants: Vec<Participant>,
 }
 
+pub(super) fn root_execution(task: Uuid) -> reinhardt::query::SimpleExpr {
+	Expr::col("task_id")
+		.eq(Expr::value(task))
+		.or(Expr::col("id").in_subquery(
+			Query::select()
+				.column(Alias::new("incoming_admission"))
+				.from(Alias::new("threads"))
+				.and_where(
+					Expr::col("id").in_subquery(
+						Query::select()
+							.column(Alias::new("thread_id"))
+							.from(Alias::new("tasks"))
+							.and_where(Expr::col("id").eq(Expr::value(task)))
+							.and_where(Expr::col("parent_id").is_null())
+							.to_owned(),
+					),
+				)
+				.to_owned(),
+		))
+}
 async fn runs(access: &mut Access, task: Uuid) -> Result<Vec<RunMetadata>> {
 	let sql = Query::select()
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("task_executions"))
-		.and_where(Expr::col("task_id").eq(Expr::value(task)))
+		.and_where(root_execution(task))
 		.order_by(Alias::new("created_at"), Order::Desc)
 		.order_by(Alias::new("id"), Order::Desc)
 		.to_string(PostgresQueryBuilder);
@@ -227,11 +253,12 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 			&Query::select()
 				.column(Alias::new("thread_id"))
 				.from(Alias::new("subnodes"))
-				.and_where(Expr::col("id").eq(Expr::value(saved.subnode.0)))
+				.and_where(Expr::col("id").eq(Expr::value(saved.subnode.map(|s| s.0))))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_one(&mut **access.tx)
-		.await?;
+		.scalar_optional(&mut **access.tx)
+		.await?
+		.unwrap_or(id);
 		let tasks: Vec<Task> = crate::database::query_as(
 			&Query::select()
 				.column(ColumnRef::Asterisk)
@@ -247,7 +274,9 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		let mut latest_state = None;
 		let mut ids = Vec::new();
 		for task in tasks {
-			if access.task_visible(&task).await? {
+			if (saved.subnode.is_some() || task.parent_id.is_some())
+				&& access.task_visible(&task).await?
+			{
 				let work = runs(access, task.id).await?;
 				if latest_state.is_none() || (current.is_none() && !task.status.is_terminal()) {
 					latest_state = Some(state(access, work.first()).await?);
@@ -267,6 +296,7 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 				p,
 				aidash_domain::topology::Participant::Agent { .. }
 					| aidash_domain::topology::Participant::Draft { .. }
+					| aidash_domain::topology::Participant::Node { .. }
 			)
 		}) {
 			card.participants.push(Participant {

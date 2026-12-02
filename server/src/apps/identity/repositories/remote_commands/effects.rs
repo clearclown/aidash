@@ -201,11 +201,21 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 						key,
 					)
 					.await?;
-					store
-						.event(
-							&mut self.access.tx,
-							Some(task.thread_id),
-							"task.remote_human_requested",
+					if kind != "APPROVAL_REQUIRED" && let Some(asking)=super::humans::asking_run(&mut **self.access.tx,task.id).await? {
+                        if !matches!(kind, "QUESTION" | "INFORMATION_REQUEST" | "CONFIRMATION") {
+                            return Err(crate::Error::Forbidden);
+                        }
+                        let sender=store.run(&self.access.tenancy()?,asking).await?;
+                        let limit=self.runtime.run_message_limit(&sender).await?;
+                        let key=format!("{}{grant}:{}", aidash_domain::run_input::NODE_QUESTION_PREFIX,request.id);
+                        let note=json!({"kind":"node_question","prompt":prompt,"question":{"task":task.id,"grant":grant,"request":request.id},"reply_tool":"work_handoff"});
+                        store.accept_run_message_in(self.access.tx.as_mut(),asking,owner,&note.to_string(),&key,limit).await?;
+                    }
+                    store
+                        .event(
+                            &mut self.access.tx,
+                            Some(task.thread_id),
+                            "task.remote_human_requested",
 							json!({"task_id":task.id,"grant_id":grant,"request_id":request.id,"execution_node":owner}),
 						)
 						.await?;

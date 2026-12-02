@@ -448,6 +448,12 @@ pub async fn resolve_with_model(
 				return Err(Error::Forbidden);
 			}
 			excluded_reason = memory_exclusion(origin, &descriptor.operation, memory_provider)?;
+			if remote
+				&& agent.id == aidash_domain::tool::conductor::ID
+				&& descriptor.operation == "goal_propose"
+			{
+				excluded_reason = Some("The receiving Conductor keeps the agreed Goal.".into());
+			}
 			if remote && excluded_reason.is_none() {
 				excluded_reason = remote_exclusion(origin, &contract).map_err(|error| {
 					use aidash_domain::federation::execution::{

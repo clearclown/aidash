@@ -274,6 +274,8 @@ pub async fn prepare<R: GrantRepository>(
 	let result=async {
   scope.inherit_task_origin(task_id).await?;
   let task=scope.task_read(task_id).await?;
+  let node_handoff=scope.node_handoff(task.id).await?;
+  aidash_domain::federation::execution::node_handoff::require_target(node_handoff.as_ref(), &input.agent, &scope.home_address(), &input.node_id, task.goal.as_deref())?;
   require_remote_delegation(&mut scope, task.thread_id, &input.node_id).await?;
   if task.status!=TaskStatus::Open {return Err(Error::Conflict("task is already assigned".into()));}
   let executor=aidash_domain::agent_subject(&input.node_id,&input.agent.id,&input.agent.version);
@@ -595,6 +597,7 @@ async fn description_pass<R: GrantRepository>(
 		Ok(Pass::Ready(
 			(),
 			Box::new(Description {
+				node_handoff: scope.node_handoff(task.id).await?,
 				grant_id: current.id,
 				source_node: scope.home_address(),
 				target_node: current.node_id,

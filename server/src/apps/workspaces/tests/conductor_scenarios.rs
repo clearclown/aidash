@@ -44,6 +44,15 @@ impl Scenario {
 		script: Vec<Value>,
 	) -> Self {
 		let (runtime, _, _) = fixture.runtime.parts();
+		Self::open_on(runtime, fixture.application.clone(), tenant_default, script).await
+	}
+
+	async fn open_on(
+		runtime: Federation,
+		app: common::TestApplication,
+		tenant_default: bool,
+		script: Vec<Value>,
+	) -> Self {
 		let responses = Arc::new(Mutex::new(VecDeque::from(script)));
 		let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
 		let capture = requests.clone();
@@ -59,7 +68,6 @@ impl Scenario {
 				}
 			})).into_server_router();
 		let provider = upstream_fixtures::upstream(Arc::new(router)).await;
-		let app = fixture.application.clone();
 		let (mut policy, token, _) = common::bootstrap(&runtime, &app, &provider.url).await;
 		policy["subjects"]["bob"] = json!({"kind":"user"});
 		let mut bundle = serde_json::from_value(policy).unwrap();
@@ -655,5 +663,211 @@ async fn a_draft_handoff_reserves_the_policy_and_waits_for_its_approval(
 			.unwrap()
 			.len(),
 		1
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
+	#[future(awt)]
+	#[from(common::native_peer)]
+	home: common::PeerFixture,
+	#[future(awt)]
+	#[from(common::native_peer)]
+	#[with("aidash://receiving-node")]
+	receiver: common::PeerFixture,
+) {
+	use aidash_domain::tool::conductor;
+	let (a, _, _) = home.runtime.parts();
+	let (b, _, _) = receiver.runtime.parts();
+	let aa = home.application;
+	let ba = receiver.application;
+	let an = NodeAddress::derived(a.config.deployment.as_str(), "acme");
+	let bn = NodeAddress::derived(b.config.deployment.as_str(), "acme");
+	let goal = "Review only the twelve receipts.";
+	let doc = |node: &NodeAddress| json!({"participants":[{"id":"auditor","node":node,"role":"Audit the receipts.","why":"The supplier keeps the receipts."}],"shape":{"one":"auditor","why":"One supplier owns the records."},"threads":[],"entry_points":["auditor"],"exit_points":["auditor"],"why_entry_exit":"Return the audit."});
+	let scenario = Scenario::open_on(
+		a.clone(),
+		aa.clone(),
+		false,
+		vec![
+			call("goal_propose", json!({"goal":goal})),
+			call("topology_apply", json!({"document":doc(&bn).to_string()})),
+			call(
+				"work_handoff",
+				json!({"instruction":"Check the twelve receipts."}),
+			),
+		],
+	)
+	.await;
+	let (policy, bt, _) = common::bootstrap(&b, &ba, &scenario._provider.url).await;
+	let mut policy = serde_json::from_value(policy).unwrap();
+	aidash_application::registry::system::install_subjects(&mut policy, &bn);
+	common::replace_policy(&b.store, "acme", json!(policy)).await;
+	let admin = common::BrowserMapping::new(&b, "acme", "alice").await;
+	let (status, body) = admin
+		.send(
+			"PUT",
+			"/api/tenants/acme/conductor-model",
+			json!({"task_model":{"model":{"id":"model","version":"1.0.0"}}}),
+		)
+		.await;
+	assert_eq!(status, 200, "{body}");
+	common::register_pair((&a, &aa, "acme"), (&b, &ba, "acme")).await;
+	let credential = common::issued_credential(&b.store, "acme", "alice").await;
+	let (status,body)=common::set_peer_mapping(&b,"acme","alice",json!({"node":bn.node,"source_node":an,"source_subject":"alice","credential_id":credential["credential"]["id"],"enabled":true,"expected_revision":0})).await;
+	assert_eq!(status, 200, "{body}");
+	let inspect = json!({"agent":{"id":conductor::ID,"version":conductor::VERSION},"requirements":{},"tool_request":["*"]});
+	let (status, refused) = common::peer_request(
+		&ba,
+		(&a, "acme"),
+		&bn,
+		"alice",
+		"/federation/v0.1/scoped/execution/inspect",
+		inspect.clone(),
+	)
+	.await;
+	assert_eq!(status, 403, "{refused}");
+	for (f, local, other) in [(&a, &an, &bn), (&b, &bn, &an)] {
+		let admin = common::BrowserMapping::new(f, "acme", "alice").await;
+		let other = other.to_string().replace(':', "%3A").replace('/', "%2F");
+		let path = format!(
+			"/api/tenants/acme/nodes/{}/registrations/{other}/tool-lists",
+			local.node
+		);
+		let (status, body) = admin
+			.send(
+				"PUT",
+				&path,
+				json!({"revision":1,"request":{"tools":["*"],"hosts":[]},"allowance":["*"],"block":[]}),
+			)
+			.await;
+		assert_eq!(status, 200, "{body}");
+	}
+	let (status, accepted) = common::peer_request(
+		&ba,
+		(&a, "acme"),
+		&bn,
+		"alice",
+		"/federation/v0.1/scoped/execution/inspect",
+		inspect,
+	)
+	.await;
+	assert_eq!(status, 200, "{accepted}");
+	let waiting = scenario.until(RunPhase::Waiting).await;
+	let (approval, _) =
+		common::awaited_tool_call(&waiting).expect("the requester must approve a Node seat");
+	assert!(scenario.card().await["topology"].is_null());
+	let (status, decision) =
+		common::decide_tool_call(&aa, &scenario.token, approval, "allow_once").await;
+	assert_eq!(status, 200, "{decision}");
+	let handed = scenario
+		.advance_until(|run| run.recovery.handoff_task.is_some())
+		.await;
+	let child = handed.recovery.handoff_task.unwrap();
+	let runs = b.store.runs(&TEST_FIXTURE).await.unwrap();
+	let received = runs
+		.iter()
+		.find(|run| run.task_id == child)
+		.expect("receiver starts its Conductor");
+	assert_eq!(received.agent_id, conductor::ID);
+	let run_id = received.id;
+	let (status, board) = common::get(&ba, &bt, &format!("/api/nodes/{}/kanban", bn.node)).await;
+	assert_eq!(status, 200, "{board}");
+	let card = board["planning"]["cards"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|c| c["from_another_node"] == true)
+		.expect("marked receiving Card");
+	let thread = card["thread_id"].as_str().unwrap();
+	assert_ne!(thread, scenario.thread.to_string());
+	let (status, detail) = common::get(&ba, &bt, &format!("/api/threads/{thread}/topology")).await;
+	assert_eq!(status, 200, "{detail}");
+	assert_eq!(detail["conductor"]["goal"]["goal"], goal);
+	let (status, absent) = common::get(
+		&aa,
+		&scenario.token,
+		&format!("/api/threads/{thread}/topology"),
+	)
+	.await;
+	assert!(matches!(status, 403 | 404), "{absent}");
+	let (status, denied) = common::get(
+		&ba,
+		&scenario.token,
+		&format!("/api/threads/{thread}/topology"),
+	)
+	.await;
+	assert!(matches!(status, 401 | 403 | 404), "{denied}");
+	scenario.responses.lock().unwrap().extend([
+		call("topology_check", json!({"document":doc(&an).to_string()})),
+		call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Which currency applies?"}),
+		),
+	]);
+	let worker = Harness {
+		federation: b.clone(),
+	};
+	let mut asked = false;
+	for _ in 0..30 {
+		let run = b.store.run(&TEST_FIXTURE, run_id).await.unwrap();
+		if run.phase() == RunPhase::Waiting {
+			asked = true;
+			break;
+		}
+		assert!(worker.worker_once().await.unwrap(), "{:?}", run.state);
+	}
+	assert!(asked);
+	assert!(
+		scenario.requests.lock().unwrap().last().unwrap()["messages"]
+			.to_string()
+			.contains("node_cycle")
+	);
+	let inputs = a
+		.store
+		.run_inputs(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	let question = inputs
+		.iter()
+		.find(|i| {
+			i.idempotency_key
+				.starts_with(aidash_domain::run_input::NODE_QUESTION_PREFIX)
+		})
+		.expect("question in the asking Participant's inbox");
+	assert!(question.is_data);
+	let note: Value = serde_json::from_str(&question.content).unwrap();
+	assert_eq!(note["prompt"], "Which currency applies?");
+	assert_eq!(note["question"]["task"], json!(child));
+	scenario.responses.lock().unwrap().push_back(call(
+		"work_handoff",
+		json!({"instruction":"Use yen.","question":note["question"]}),
+	));
+	let asker = Harness {
+		federation: a.clone(),
+	};
+	let request: Uuid = serde_json::from_value(note["question"]["request"].clone()).unwrap();
+	let mut answered = false;
+	for _ in 0..20 {
+		let journal: Value = sqlx::query_scalar(
+			"SELECT human_requests FROM authorization_remote_execution WHERE task_id=$1",
+		)
+		.bind(child)
+		.fetch_one(a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		if journal.as_array().unwrap().iter().any(|record| {
+			record["request"]["id"] == json!(request)
+				&& record["request"]["response"]["answer"] == "Use yen."
+		}) {
+			answered = true;
+			break;
+		}
+		assert!(asker.worker_once().await.unwrap());
+	}
+	assert!(
+		answered,
+		"the asking Participant answered the receiving Conductor"
 	);
 }

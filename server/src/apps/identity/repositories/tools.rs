@@ -243,51 +243,24 @@ impl AgentToolScope for Scope<'_> {
 			.map_err(Into::into)
 	}
 	async fn human_request(&mut self, run: &RunMetadata, id: Uuid) -> Result<Option<HumanRequest>> {
-		let result: NativeResult<Option<HumanRequest>> = async {
-			Ok({
-				let query_bind_1 = id;
-				let query_bind_2 = run.id;
-				let query_bind_3 = run.thread_id;
-				aidash_server::database::query_as(
-					&Query::select()
-						.column(ColumnRef::Asterisk)
-						.from(Alias::new("human_requests"))
-						.and_where(
-							Condition::all()
-								.add(
-									reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id")))
-										.eq(SimpleExpr::CustomWithExpr(
-											"(?)".to_owned(),
-											vec![Expr::value(query_bind_1.to_owned()).into()],
-										)),
-								)
-								.add(
-									reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(
-										"run_id",
-									)))
-									.eq(SimpleExpr::CustomWithExpr(
-										"(?)".to_owned(),
-										vec![Expr::value(query_bind_2.to_owned()).into()],
-									)),
-								)
-								.add(
-									reinhardt::query::SimpleExpr::from(Expr::col(Alias::new(
-										"thread_id",
-									)))
-									.eq(SimpleExpr::CustomWithExpr(
-										"(?)".to_owned(),
-										vec![Expr::value(query_bind_3.to_owned()).into()],
-									)),
-								),
-						)
-						.to_string(PostgresQueryBuilder),
+		// A member's addressed question is stored on its top-level Card. The
+		// immutable Run id binds the question even across that Thread boundary.
+		let result: Option<HumanRequest> = crate::database::query_as(
+			&Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("human_requests"))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.and_where(
+					Expr::col("thread_id")
+						.eq(Expr::value(run.thread_id))
+						.or(Expr::col("participant_recipient").is_not_null()),
 				)
-				.fetch_optional(&mut **self.access.tx)
-				.await?
-			})
-		}
-		.await;
-		result.map_err(Into::into)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **self.access.tx)
+		.await?;
+		Ok(result)
 	}
 	async fn human_resource(&mut self, request: &HumanRequest) -> Result<Resource> {
 		self.access
@@ -298,6 +271,5 @@ impl AgentToolScope for Scope<'_> {
 }
 
 use reinhardt::query::{
-	Alias, ColumnRef, Condition, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _, SimpleExpr,
+	Alias, ColumnRef, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
