@@ -4,6 +4,8 @@
 // The Run fixtures and the adapter fixtures each load the shared upstream
 // server module; both copies are independent and stateless.
 #![allow(clippy::duplicate_mod)]
+#[path = "agent_turns.rs"]
+mod agent_turns;
 #[path = "support/fixtures.rs"]
 mod common;
 #[path = "provider_fixtures.rs"]
