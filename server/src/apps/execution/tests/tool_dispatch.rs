@@ -57,8 +57,10 @@ impl Dispatch {
 				&scope,
 				thread.id,
 				&NewTask {
+					task_model: None,
 					title: "Call tools".into(),
 					description: "Dispatch fixture".into(),
+					goal: None,
 					requirements: json!({}),
 					dependencies: vec![],
 					parent_id: None,

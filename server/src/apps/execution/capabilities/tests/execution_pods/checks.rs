@@ -157,7 +157,7 @@ async fn a_passing_check_is_journaled_dispatched_once_and_completes_the_run(#[fu
 			tokio::time::Instant::now() < deadline,
 			"Run did not complete: {:?} {:?}",
 			current.error,
-			current.context.completion
+			current.context.final_completion
 		);
 		tokio::time::sleep(Duration::from_millis(100)).await;
 	}
