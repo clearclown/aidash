@@ -18,7 +18,9 @@ docker exec "$node" ctr -n k8s.io images tag "$image" "$helper"
 docker exec "$node" sh -eu -c '
   apt-get install -y --no-install-recommends lvm2
   echo "activation { udev_sync = 0 udev_rules = 0 }" > /etc/lvm/lvmlocal.conf
-  truncate -s 24G /var/lib/aidash-test-volumes.img
+  # Sparse: only the image copies actually write, but the volume group must
+  # hold every 5 GiB test volume at once, so the loop is sized for nine.
+  truncate -s 48G /var/lib/aidash-test-volumes.img
   loop=$(losetup --find --show /var/lib/aidash-test-volumes.img)
   echo "$loop" > /var/lib/aidash-test-loop
   vgcreate "$1" "$loop"

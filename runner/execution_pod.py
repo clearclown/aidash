@@ -723,7 +723,11 @@ class ExecutionPodController:
         with self.lock:
             gate = self.admit_locks.setdefault(name, Lock())
         with gate:
-            deadline = time.monotonic() + 120
+            # The gate includes PV provisioning and the first image-root copy.
+            # A busy single-node CI cluster can take longer than two minutes
+            # for the first Pod of a run, and the caller's 600 s operation
+            # poll still covers one attempt.
+            deadline = time.monotonic() + 300
             while time.monotonic() < deadline:
                 pod = self._get('pod', name)
                 if not pod:
@@ -766,7 +770,15 @@ class ExecutionPodController:
                                            "from pathlib import Path;Path('/helpers/.guard-ready').touch()"])
                     return
                 time.sleep(.2)
-            raise ExecutionPodError('startup_timeout', 'Execution Pod did not reach the admission gate')
+            detail = self._failure_detail(name)
+            claim = self._get('pvc', name) or {}
+            state = claim.get('status', {})
+            phase = state.get('phase') or 'unknown'
+            bound = 'bound' if claim.get('spec', {}).get('volumeName') else 'unbound'
+            message = 'Execution Pod did not reach the admission gate (claim ' + phase + '/' + bound + ')'
+            if detail:
+                message = message + ': ' + detail
+            raise ExecutionPodError('startup_timeout', message)
 
     def _verify_running_pod(self, name, settings):
         import json
