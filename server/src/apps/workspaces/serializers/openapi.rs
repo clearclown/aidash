@@ -254,6 +254,14 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
+	contracts.request_header::<_, uuid::Uuid>(
+		document,
+		views::management::topology_request,
+		"Idempotency-Key",
+	)?;
+	for status in [400, 403, 404, 409] {
+		contracts.empty(document, views::management::topology_request, status)?;
+	}
 	contracts.path(document, views::management::topology, &["Uuid"])?;
 	contracts.response::<_, CardTopology>(
 		document,

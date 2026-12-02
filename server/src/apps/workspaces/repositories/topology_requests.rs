@@ -11,10 +11,24 @@ use uuid::Uuid;
 #[serde(deny_unknown_fields)]
 pub(crate) struct EditChange {
 	path: String,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(
+		default,
+		deserialize_with = "present_value",
+		skip_serializing_if = "Option::is_none"
+	)]
 	before: Option<Value>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(
+		default,
+		deserialize_with = "present_value",
+		skip_serializing_if = "Option::is_none"
+	)]
 	after: Option<Value>,
+}
+
+fn present_value<'de, D: serde::Deserializer<'de>>(
+	source: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+	Value::deserialize(source).map(Some)
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -61,7 +75,7 @@ async fn post_locked(
 	if conducted::closed(lease.tx(), thread).await? {
 		return Err(Error::Conflict("The Thread is closed.".into()));
 	}
-	let (run, task) = channels::root_execution(lease, thread)
+	let (run, _) = channels::root_execution(lease, thread)
 		.await?
 		.filter(|(r, _)| r.agent_id == aidash_domain::tool::conductor::ID)
 		.ok_or(Error::Forbidden)?;
@@ -104,21 +118,91 @@ async fn post_locked(
 	)
 	.await?;
 	if inserted {
-		if !posting::deliver(f, lease, (run, task), &message).await? {
-			return Err(Error::Conflict(
-				"The Conductor cannot receive the request.".into(),
-			));
-		}
+		// The Card selects its own Conductor. Writing here does not grant this
+		// person permission to message a Run of their choosing or see its inputs.
+		let limit = f.run_message_limit(&run).await?;
+		crate::apps::execution::models::RunInput::admit_channel_message(
+			&mut **lease.tx(),
+			f.config.deployment.as_str(),
+			&run,
+			&message.message,
+			(false, false),
+			limit,
+		)
+		.await?;
 		f.store
 			.event(
 				lease.tx(),
 				Some(thread),
 				"topology.requested",
-				json!({"message_id":message.message.id,"summary":edit.summary,"reason":edit.reason}),
+				json!({"message_id":message.message.id,"summary":edit.summary,"reason":edit.reason,"expected_revision":revision,"document":edit.document,"changes":edit.changes}),
 			)
 			.await?;
 	}
 	Ok(PostedRequest {
 		message_id: message.message.id,
 	})
+}
+
+/// Restrict a person's confirmation to the exact proposal, Card and base revision.
+/// A Participant request or another writer's edit still takes the ordinary approval path.
+pub(crate) async fn confirmed(
+	access: &mut crate::authorization::access::Access,
+	run: &aidash_domain::RunMetadata,
+	input: &Value,
+) -> Result<bool> {
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let Some(request) = input["request"]
+		.as_str()
+		.and_then(|s| s.parse::<Uuid>().ok())
+	else {
+		return Ok(false);
+	};
+	let Some(text) = input["document"].as_str() else {
+		return Ok(false);
+	};
+	let Ok(document) = aidash_domain::topology::decode(text) else {
+		return Ok(false);
+	};
+	let Some(message) = crate::authorization::execution::conductor::teams::request_message(
+		access,
+		run.thread_id,
+		request,
+	)
+	.await?
+	else {
+		return Ok(false);
+	};
+	if message.thread_id != run.thread_id
+		|| message.run_id.is_some()
+		|| message.sender != access.identity.subject
+	{
+		return Ok(false);
+	}
+	let data: Option<Value> = crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("data"))
+			.from(Alias::new("events"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+			.and_where(Expr::col("kind").eq("topology.requested"))
+			.and_where(Expr::cust("data ->> 'message_id'").eq(request.to_string()))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?;
+	let Some(data) = data else {
+		return Ok(false);
+	};
+	if data["expected_revision"].as_i64() != Some(input["revision"].as_i64().unwrap_or(0)) {
+		return Ok(false);
+	}
+	let Ok(proposed) =
+		serde_json::from_value::<aidash_domain::topology::Topology>(data["document"].clone())
+	else {
+		return Ok(false);
+	};
+	Ok(serde_json::to_value(proposed)? == serde_json::to_value(document)?)
 }

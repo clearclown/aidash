@@ -23,7 +23,7 @@ impl MemberAuthority {
 		if let Some(tools) = &self.routed {
 			tools
 		} else if self.conducted {
-			&["subnode_message", "thread_message"]
+			&["topology_request"]
 		} else {
 			aidash_domain::subnodes::COORDINATION_TOOLS
 		}

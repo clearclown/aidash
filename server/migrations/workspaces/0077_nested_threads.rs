@@ -17,6 +17,19 @@ pub(super) fn migration() -> Migration {
             new_definition: ColumnDefinition::new("card_number", FieldType::BigInteger),
             mysql_options: None,
         })
+        .add_operation(Operation::CreateIndex {
+            table:"threads".into(),columns:vec!["card_thread_id".into()],unique:false,index_type:Some(IndexType::BTree),
+            where_clause:None,concurrently:false,expressions:None,mysql_options:None,operator_class:None,
+        })
+        .add_operation(Operation::AddConstraintDefinition {
+            table:"threads".into(),
+            constraint:Constraint::ForeignKey{name:"threads_card_fkey".into(),columns:vec!["card_thread_id".into()],referenced_table:"threads".into(),
+                referenced_columns:vec!["id".into()],on_delete:ForeignKeyAction::Cascade,on_update:ForeignKeyAction::NoAction,deferrable:None},
+        })
+        .add_operation(Operation::RunSQL {
+            sql:include_str!("sql/forward/0077_existing_card_links.sql").into(),
+            reverse_sql:Some("".into()),
+        })
         // Reinhardt has no PostgreSQL trigger operation.
         .add_operation(Operation::RunSQL {
             sql: include_str!("sql/forward/0077_nested_threads.sql").into(),

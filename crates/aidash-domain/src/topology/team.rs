@@ -177,6 +177,11 @@ impl Work {
 		from: &str,
 		text: &str,
 	) -> Result<Vec<Notice>, &'static str> {
+		// A Participant woken only to read a note can finish that turn without
+		// publishing a result to the Conductor or consuming a pending ask.
+		if !self.unfinished(from) && doc.participants.iter().any(|p| p.id() == from) {
+			return Ok(Vec::new());
+		}
 		self.can_act(from)?;
 		let held = |p: &Piece| p.holder == from && p.message.is_empty();
 		if !doc.exit_points.iter().any(|id| id == from)
@@ -387,76 +392,76 @@ pub fn tools(doc: &Topology, id: &str) -> Vec<&'static str> {
 	names
 }
 
+fn shape_units(
+	value: &serde_json::Value,
+	path: &str,
+	out: &mut BTreeMap<String, (serde_json::Value, String)>,
+) -> serde_json::Value {
+	use serde_json::Value;
+	match value {
+		Value::Array(items) => Value::Array(
+			items
+				.iter()
+				.enumerate()
+				.map(|(i, item)| shape_units(item, &format!("{path}/{i}"), out))
+				.collect(),
+		),
+		Value::Object(fields) => {
+			let local: serde_json::Map<_, _> = fields
+				.iter()
+				.filter(|(k, _)| *k != "why")
+				.map(|(k, v)| (k.clone(), shape_units(v, &format!("{path}/{k}"), out)))
+				.collect();
+			if let Some(why) = fields.get("why").and_then(Value::as_str) {
+				let operator = local.keys().next().cloned();
+				out.insert(path.into(), (Value::Object(local), why.into()));
+				serde_json::json!(operator)
+			} else {
+				Value::Object(local)
+			}
+		}
+		other => other.clone(),
+	}
+}
+fn units(doc: &Topology) -> BTreeMap<String, (serde_json::Value, String)> {
+	use serde_json::json;
+	let mut units = BTreeMap::new();
+	shape_units(&json!(doc.shape), "shape", &mut units);
+	for (group, items) in [
+		("participants", json!(doc.participants)),
+		("threads", json!(doc.threads)),
+	] {
+		if let Some(items) = items.as_array() {
+			for item in items {
+				let mut value = item.clone();
+				let Some(fields) = value.as_object_mut() else {
+					continue;
+				};
+				let Some(why) = fields.remove("why") else {
+					continue;
+				};
+				let Some(id) = fields.get("id").and_then(|v| v.as_str()) else {
+					continue;
+				};
+				units.insert(
+					format!("{group}/{id}"),
+					(value, why.as_str().unwrap_or_default().into()),
+				);
+			}
+		}
+	}
+	units.insert(
+		"why_entry_exit".into(),
+		(
+			json!([doc.entry_points, doc.exit_points]),
+			doc.why_entry_exit.clone(),
+		),
+	);
+	units
+}
 /// Identify an edited unit whose rationale was carried over verbatim. Shape
 /// children have their own rationale and are compared independently.
 pub fn stale_reason(old: &Topology, new: &Topology) -> Option<String> {
-	fn shape_units(
-		value: &serde_json::Value,
-		path: &str,
-		out: &mut BTreeMap<String, (serde_json::Value, String)>,
-	) -> serde_json::Value {
-		use serde_json::Value;
-		match value {
-			Value::Array(items) => Value::Array(
-				items
-					.iter()
-					.enumerate()
-					.map(|(i, item)| shape_units(item, &format!("{path}/{i}"), out))
-					.collect(),
-			),
-			Value::Object(fields) => {
-				let local: serde_json::Map<_, _> = fields
-					.iter()
-					.filter(|(k, _)| *k != "why")
-					.map(|(k, v)| (k.clone(), shape_units(v, &format!("{path}/{k}"), out)))
-					.collect();
-				if let Some(why) = fields.get("why").and_then(Value::as_str) {
-					let operator = local.keys().next().cloned();
-					out.insert(path.into(), (Value::Object(local), why.into()));
-					serde_json::json!(operator)
-				} else {
-					Value::Object(local)
-				}
-			}
-			other => other.clone(),
-		}
-	}
-	fn units(doc: &Topology) -> BTreeMap<String, (serde_json::Value, String)> {
-		use serde_json::json;
-		let mut units = BTreeMap::new();
-		shape_units(&json!(doc.shape), "shape", &mut units);
-		for (group, items) in [
-			("participants", json!(doc.participants)),
-			("threads", json!(doc.threads)),
-		] {
-			if let Some(items) = items.as_array() {
-				for item in items {
-					let mut value = item.clone();
-					let Some(fields) = value.as_object_mut() else {
-						continue;
-					};
-					let Some(why) = fields.remove("why") else {
-						continue;
-					};
-					let Some(id) = fields.get("id").and_then(|v| v.as_str()) else {
-						continue;
-					};
-					units.insert(
-						format!("{group}/{id}"),
-						(value, why.as_str().unwrap_or_default().into()),
-					);
-				}
-			}
-		}
-		units.insert(
-			"why_entry_exit".into(),
-			(
-				json!([doc.entry_points, doc.exit_points]),
-				doc.why_entry_exit.clone(),
-			),
-		);
-		units
-	}
 	let before = units(old);
 	units(new).into_iter().find_map(|(path, (value, reason))| {
 		before
@@ -464,4 +469,14 @@ pub fn stale_reason(old: &Topology, new: &Topology) -> Option<String> {
 			.is_some_and(|(v, r)| v != &value && r == &reason)
 			.then_some(path)
 	})
+}
+
+pub fn change_reasons(old: Option<&Topology>, new: &Topology) -> Vec<String> {
+	let before = old.map(units).unwrap_or_default();
+	units(new)
+		.into_iter()
+		.filter_map(|(path, unit)| {
+			(before.get(&path) != Some(&unit)).then(|| format!("{path}: {}", unit.1))
+		})
+		.collect()
 }

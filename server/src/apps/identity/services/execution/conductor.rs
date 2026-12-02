@@ -133,7 +133,7 @@ async fn check(
 			model,
 			reasoning_effort: None,
 		});
-		if selection.is_none() && (model.is_some() || pinned.is_none()) {
+		if model.is_some() && selection.is_none() || pinned.is_none() && selection.is_none() {
 			issue(
 				Rule::Models,
 				"model_required",
@@ -455,24 +455,7 @@ impl WorkerAuthority {
 		if origin != Some(run.id) || !access.task_visible(&task).await? {
 			return Ok(None);
 		}
-		let message: Option<aidash_domain::Message> = crate::database::query_as(
-			&Query::select()
-				.column(reinhardt::query::ColumnRef::Asterisk)
-				.from(Alias::new("messages"))
-				.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)))
-				.and_where(Expr::cust("completion ->> 'task_id'").eq(Expr::value(id.to_string())))
-				.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
-				.limit(1)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_optional(&mut **access.tx)
-		.await?;
-		if let Some(message) = message
-			&& access.message_visible(&message).await?
-		{
-			return Ok(Some(message.content));
-		}
-		Ok(None)
+		crate::apps::workspaces::repositories::topology::visible_return(&mut access, &task).await
 	}
 	pub(crate) async fn conduct(
 		&self,
@@ -618,6 +601,7 @@ async fn invoke(
 			"Agree the Goal with the requester first.".into(),
 		));
 	}
+
 	team_operation(access, f, run, &task, TeamCall::Tool(op), input, key).await
 }
 
@@ -729,6 +713,23 @@ async fn team_operation(
 		TeamCall::Tool(op) => (op, None),
 		TeamCall::Handoff(model) => ("work_handoff", model),
 	};
+
+	if matches!(op, "topology_apply" | "work_handoff") {
+		let signature = crate::registry::digest(&json!([run.id, op, input]));
+		if let Some(result) =
+			crate::apps::execution::models::subnodes::SubnodeOperationReceipt::replay(
+				&mut **access.tx,
+				&access.identity.tenant,
+				run.id,
+				key,
+				&signature,
+			)
+			.await?
+		{
+			return Ok(result);
+		}
+	}
+
 	let saved = saved(access, run.thread_id).await?;
 	let doc = if op == "work_handoff" {
 		let state = saved
@@ -741,13 +742,26 @@ async fn team_operation(
 			Err(errors) => return Ok(json!({"violations":errors})),
 		}
 	};
+
+	// Stage-one receipts issued before team operation receipts existed kept the last key on the Card.
+	if op == "topology_apply"
+		&& let Some(old) = &saved
+		&& old.key == key
+	{
+		if serde_json::to_value(&doc)? != serde_json::to_value(&old.document)? {
+			return Err(Error::Conflict(
+				"The Topology call key was reused with another document.".into(),
+			));
+		}
+		return Ok(json!({"revision":old.revision,"violations":[]}));
+	}
 	let (violations, team) = check(access, &f.store, &doc).await?;
+
 	if op == "topology_check" || !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
 	}
 	if op == "topology_apply"
 		&& let Some(old) = &saved
-		&& old.key != key
 	{
 		if input["revision"].as_i64() != Some(old.revision) {
 			return Err(Error::Conflict("The Topology revision changed.".into()));
@@ -804,19 +818,14 @@ async fn team_operation(
 			agent_model.cloned().or(team.model),
 		)
 		.await?;
-		return Ok(json!({"task_id":child,"wait_seconds":3600}));
+		let result = json!({"task_id":child,"wait_seconds":3600});
+		return record_receipt(management.access, run, op, &input, key, result).await;
 	}
 	if op != "topology_apply" {
 		return Err(Error::Forbidden);
 	}
 	let mut retained = None;
 	let revision = match saved {
-		Some(ref state)
-			if state.key == key
-				&& serde_json::to_value(&state.document)? == serde_json::to_value(&doc)? =>
-		{
-			return Ok(json!({"revision":state.revision}));
-		}
 		Some(ref state) if input["revision"].as_i64() == Some(state.revision) => {
 			let old = management
 				.lock(state.subnode)
@@ -865,7 +874,7 @@ async fn team_operation(
 			}
 			state.revision + 1
 		}
-		None if input.get("revision").is_none() => 1,
+		None if input.get("revision").is_none() || input["revision"].as_i64() == Some(0) => 1,
 		_ => {
 			return Err(Error::Conflict(
 				"The Topology revision changed; read it before applying.".into(),
@@ -894,6 +903,7 @@ async fn team_operation(
 			.await?
 			.id
 	};
+	let reasons = topology::team::change_reasons(saved.as_ref().map(|s| &s.document), &doc);
 	let value = Saved {
 		document: doc,
 		revision,
@@ -915,8 +925,36 @@ async fn team_operation(
 			&mut management.access.tx,
 			Some(run.thread_id),
 			"topology.updated",
-			json!({"run_id":run.id, "revision":revision,"document":value.document,"request":input.get("request")}),
+			json!({"run_id":run.id, "subnode":value.subnode, "revision":revision,"reasons":reasons,"document":value.document,"request":input.get("request")}),
 		)
 		.await?;
-	Ok(json!({"revision":revision,"violations":[]}))
+	record_receipt(
+		management.access,
+		run,
+		op,
+		&input,
+		key,
+		json!({"revision":revision,"violations":[]}),
+	)
+	.await
+}
+
+async fn record_receipt(
+	access: &mut Access,
+	run: &Run,
+	operation: &str,
+	input: &Value,
+	key: &str,
+	result: Value,
+) -> Result<Value> {
+	crate::apps::execution::models::subnodes::SubnodeOperationReceipt::save(
+		&mut **access.tx,
+		&access.identity.tenant,
+		run.id,
+		key,
+		&crate::registry::digest(&json!([run.id, operation, input])),
+		result.clone(),
+	)
+	.await?;
+	Ok(result)
 }

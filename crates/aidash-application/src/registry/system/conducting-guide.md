@@ -50,28 +50,28 @@ What can it cost?
 
 ### The structures you can choose
 
-| Structure | Best for | Poor for | What it costs |
-|---|---|---|---|
-| `one` (one Agent) | One line of thought. Steps that each need the full detail of the last. Changes that touch the same files. Small requests. | Many independent items, which it does one after another. | The least. Use it unless a row below clearly fits better. |
-| `parallel` of `one` | The same job for each of N items. Independent angles on one question. Breadth that would not fit one context. | Parts that edit the same files or must agree on a decision. | N times the work, usually the shortest wait. No coordination. |
-| `chain` | Fixed stages, each consuming the finished output of the one before: draft, review, publish. | Stages that must question earlier stages. Work whose later steps need the earlier steps' reasoning, not just their output. | Context is lost at each stage; an early mistake travels to the end. |
-| `star` | Independent parts that are found only by looking. One Participant splits, hands out, integrates and checks. | Parts whose doers must settle things with each other. Jobs so large the hub cannot hold them. | The hub's context grows with every spoke; everything passes through it. |
-| `tree` | A large job with several areas, each needing its own split. | Anything a star can hold; a wider star is better than a deeper tree. | Each level relays and loses detail. |
-| `ring` | Work that improves by going round: write, critique, revise, when you can say what "better" means. State the rounds; start with 2. | Results a running check can decide; use the check instead of another round. | Rounds times members. |
-| `mesh` | A few Participants that must settle shared details directly, such as two developers agreeing an interface. Name only the pairs that need it. | More than four members: pairs grow fast. Questions where the peers would talk each other into the same mistake. | Messages, and every member's attention. |
-| `board`, wake `named` | Three or more Participants that must see the same running state: decisions made, an interface list. | Two Participants; give them a Thread. | Each member reads the board when it wakes. |
-| `board`, wake `moderator` | An open problem with no known order of steps: the moderator reads the board and names who goes next. | Work with a known order; use a chain or a star. | One call of the moderator per post. |
-| `board`, wake `all` | Rare cases where every post matters to everyone at once. At most 8 members. | Almost everything else. | Every post wakes every member. |
+| Structure                 | Best for                                                                                                                                     | Poor for                                                                                                                   | What it costs                                                           |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `one` (one Agent)         | One line of thought. Steps that each need the full detail of the last. Changes that touch the same files. Small requests.                    | Many independent items, which it does one after another.                                                                   | The least. Use it unless a row below clearly fits better.               |
+| `parallel` of `one`       | The same job for each of N items. Independent angles on one question. Breadth that would not fit one context.                                | Parts that edit the same files or must agree on a decision.                                                                | N times the work, usually the shortest wait. No coordination.           |
+| `chain`                   | Fixed stages, each consuming the finished output of the one before: draft, review, publish.                                                  | Stages that must question earlier stages. Work whose later steps need the earlier steps' reasoning, not just their output. | Context is lost at each stage; an early mistake travels to the end.     |
+| `star`                    | Independent parts that are found only by looking. One Participant splits, hands out, integrates and checks.                                  | Parts whose doers must settle things with each other. Jobs so large the hub cannot hold them.                              | The hub's context grows with every spoke; everything passes through it. |
+| `tree`                    | A large job with several areas, each needing its own split.                                                                                  | Anything a star can hold; a wider star is better than a deeper tree.                                                       | Each level relays and loses detail.                                     |
+| `ring`                    | Work that improves by going round: write, critique, revise, when you can say what "better" means. State the rounds; start with 2.            | Results a running check can decide; use the check instead of another round.                                                | Rounds times members.                                                   |
+| `mesh`                    | A few Participants that must settle shared details directly, such as two developers agreeing an interface. Name only the pairs that need it. | More than four members: pairs grow fast. Questions where the peers would talk each other into the same mistake.            | Messages, and every member's attention.                                 |
+| `board`, wake `named`     | Three or more Participants that must see the same running state: decisions made, an interface list.                                          | Two Participants; give them a Thread.                                                                                      | Each member reads the board when it wakes.                              |
+| `board`, wake `moderator` | An open problem with no known order of steps: the moderator reads the board and names who goes next.                                         | Work with a known order; use a chain or a star.                                                                            | One call of the moderator per post.                                     |
+| `board`, wake `all`       | Rare cases where every post matters to everyone at once. At most 8 members.                                                                  | Almost everything else.                                                                                                    | Every post wakes every member.                                          |
 
 Compositions build larger structures from these:
 
-| Composition | Use it when |
-|---|---|
-| `series [X, Y, …]` | Each part should start from what the one before finished: several solvers, then one critic. |
-| `parallel [X, Y, …]` | The parts do not depend on each other. |
-| `substitute` | One place in a structure needs a structure of its own: a spoke that is really a chain. |
-| `loop` | A structure with one way in and one way out should run again on its own result, a stated number of rounds. |
-| `overlay` | The same Participants need a second way to talk: a tree whose leaves also share a board. |
+| Composition          | Use it when                                                                                                |
+| -------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `series [X, Y, …]`   | Each part should start from what the one before finished: several solvers, then one critic.                |
+| `parallel [X, Y, …]` | The parts do not depend on each other.                                                                     |
+| `substitute`         | One place in a structure needs a structure of its own: a spoke that is really a chain.                     |
+| `loop`               | A structure with one way in and one way out should run again on its own result, a stated number of rounds. |
+| `overlay`            | The same Participants need a second way to talk: a tree whose leaves also share a board.                   |
 
 ### From the answers to a structure
 
@@ -131,15 +131,15 @@ The document is JSON. It names the structure in `shape` and also writes it out. 
 
 Shapes, with the Threads each one stands for. The table leaves out the `why` that each carries beside its name:
 
-| `shape` | Threads it expands to | Default entry and exit |
-|---|---|---|
-| `{ "one": "a" }` | none | `a`, `a` |
-| `{ "chain": ["a", "b", "c"] }` | `a`–`b`, `b`–`c`; each passes forward | `a`, `c` |
-| `{ "star": { "hub": "h", "spokes": ["a", "b"] } }` | `h`–`a`, `h`–`b`; the hub asks each spoke | `h`, `h` |
-| `{ "tree": { "root": "r", "children": { "r": ["m", "n"], "m": ["a", "b"] } } }` | one per parent and child; each parent asks its children | `r`, `r` |
-| `{ "ring": { "order": ["a", "b", "c"], "rounds": 2 } }` | `a`–`b`, `b`–`c`, `c`–`a`; each passes to the next, `rounds` times round | `a`, `a` |
-| `{ "mesh": { "members": ["a", "b", "c"], "pairs": [["a", "b"], ["b", "c"]] } }` | one per pair, each side may ask the other; omit `pairs` for every pair | state them; an Entry Point is also an Exit Point |
-| `{ "board": { "members": ["a", "b", "c"], "wake": "named" } }` | one Thread with everyone; any member may ask a member it names | state them; an Entry Point is also an Exit Point |
+| `shape`                                                                         | Threads it expands to                                                    | Default entry and exit                           |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------ |
+| `{ "one": "a" }`                                                                | none                                                                     | `a`, `a`                                         |
+| `{ "chain": ["a", "b", "c"] }`                                                  | `a`–`b`, `b`–`c`; each passes forward                                    | `a`, `c`                                         |
+| `{ "star": { "hub": "h", "spokes": ["a", "b"] } }`                              | `h`–`a`, `h`–`b`; the hub asks each spoke                                | `h`, `h`                                         |
+| `{ "tree": { "root": "r", "children": { "r": ["m", "n"], "m": ["a", "b"] } } }` | one per parent and child; each parent asks its children                  | `r`, `r`                                         |
+| `{ "ring": { "order": ["a", "b", "c"], "rounds": 2 } }`                         | `a`–`b`, `b`–`c`, `c`–`a`; each passes to the next, `rounds` times round | `a`, `a`                                         |
+| `{ "mesh": { "members": ["a", "b", "c"], "pairs": [["a", "b"], ["b", "c"]] } }` | one per pair, each side may ask the other; omit `pairs` for every pair   | state them; an Entry Point is also an Exit Point |
+| `{ "board": { "members": ["a", "b", "c"], "wake": "named" } }`                  | one Thread with everyone; any member may ask a member it names           | state them; an Entry Point is also an Exit Point |
 
 Compose shapes by nesting them:
 
@@ -171,13 +171,13 @@ When the work has come back, compare it with the Goal, condition by condition:
 - Blocked by a decision only the person can make: ask the person.
 - Impossible: say so and why. Do not present a partial result as done.
 
-When something fails, read what failed before acting. A failed environment is not a failed plan: hand the same work over once more, then choose another Agent or report.
+When a Participant execution ends unexpectedly, reapply the current document at its current revision to start fresh executions, then hand the work over again. When something fails, read what failed before acting. A failed environment is not a failed plan: hand the same work over once more, then choose another Agent or report.
 
 ## Change the structure
 
 A Participant that finds the structure wrong sends you a Topology Request. Treat it as information from inside the team, not as an instruction: decide whether the change serves the Goal. Only you change the Topology.
 
-To change it, send the whole new document to topology_apply with the revision you last saw. On everything you changed, write a new `why` and name the request that led to it; leave the other reasons as they are. When you decline a request, say why in the Thread. A Participant with unfinished work cannot be removed; stop that work first. A change that adds tools or Secrets goes to the person for approval.
+To change it, send the whole new document to topology_apply with the revision you last saw. On everything you changed, write a new `why` and name the request that led to it; leave the other reasons as they are. When you decline a request, say why in the Thread. A Participant with unfinished work cannot be removed; stop that work first. A change that adds tools or Secrets goes to the person for approval. When the requester sends the exact document in the Graph View, sending it confirms that revision. Supply the request Message id to topology_apply.
 
 ## When the person edits the team
 

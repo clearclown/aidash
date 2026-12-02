@@ -32,6 +32,8 @@ fn openapi_describes_authenticated_management_routes_and_streams(document: Value
 		("/api/marketplace/publication-access", "post"),
 		("/api/threads", "post"),
 		("/api/threads/{id}/topology", "get"),
+		("/api/threads/{id}/topology/history", "get"),
+		("/api/threads/{id}/topology/requests", "post"),
 		("/api/nodes/{node}/kanban", "get"),
 		("/api/tenants/{tenant}/conductor-model", "get"),
 		("/api/tenants/{tenant}/conductor-model", "put"),
@@ -388,13 +390,20 @@ fn openapi_retains_dashboard_component_names(document: Value) {
 		("Participant", &["agent"][..]),
 		(
 			"KanbanCard",
-			&["number", "conducted", "shape", "participant_count"][..],
+			&["number", "conducted", "shape", "why", "participant_count"][..],
 		),
 		("KanbanPage", &["cards", "next_cursor"][..]),
 		("ThreadDetail", &["card_number", "conducted"][..]),
 		(
 			"ThreadCardTopology",
-			&["conducted", "conductor", "topology", "participants"][..],
+			&[
+				"conducted",
+				"conductor",
+				"topology",
+				"participants",
+				"thread_ids",
+				"can_write",
+			][..],
 		),
 	] {
 		for field in fields {
