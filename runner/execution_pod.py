@@ -1178,7 +1178,21 @@ print(json.dumps(r))'''
         then exists only in its log. Keep a bounded copy so the typed refusal
         says why instead of losing it when the Pod is deleted.
         """
+        import json
         parts = []
+        # Statuses first: they say which init process ended and how.
+        try:
+            result = self.backend.kube(['get', 'pod', name, '-o', 'json'], check=False)
+            status = json.loads((getattr(result, 'stdout', b'') or b'') or b'{}').get('status', {})
+            for key in ('initContainerStatuses', 'containerStatuses'):
+                for container in status.get(key, []) or []:
+                    if not isinstance(container, dict):
+                        continue
+                    parts.append('%s %s ready=%s state=%s last=%s' % (
+                        key, container.get('name'), container.get('ready'),
+                        json.dumps(container.get('state')), json.dumps(container.get('lastState'))))
+        except Exception:
+            pass
         for arguments in (['describe', 'pod', name],
                           ['logs', name, '-c', 'helpers', '--tail=40'],
                           ['logs', name, '-c', 'image-root', '--tail=40'],
@@ -1196,13 +1210,13 @@ print(json.dumps(r))'''
             stdout = str(stdout).strip()
             stderr = str(stderr).strip()
             if arguments[0] == 'logs':
-                label = 'logs ' + arguments[2]
+                label = 'logs ' + arguments[3]
             else:
                 label = 'describe'
             text = (stdout + ('\n' + stderr if stderr and not stdout else '')).strip()
             if text:
                 parts.append(label + ': ' + text[-1200:])
-        return ' | '.join(parts)[-4000:]
+        return ' | '.join(parts)[-6000:]
 
     def stop(self, scratch_space_id, *, reason='stopped'):
         with self._space_lock(scratch_space_id):

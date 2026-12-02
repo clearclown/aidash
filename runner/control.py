@@ -482,10 +482,11 @@ class Runner(AllocationJournal):
         error = None
         # A fresh node can abort a container start while the first image copy
         # still saturates the disk (``containerManager.WaitPID`` ends the
-        # sandbox with EOF before the container logs its own reason). One
-        # retry with a fresh Pod and volume separates that transient startup
-        # failure from a real admission refusal.
-        for attempt in range(2):
+        # sandbox with EOF before the container logs its own reason). Two
+        # retries with a fresh Pod and volume, spaced so the previous
+        # sandbox has left the node, separate that transient startup failure
+        # from a real admission refusal.
+        for attempt in range(3):
             scratch_id = 'admission-' + str(uuid.uuid4())
             error = None
             admission_failed = False
@@ -511,6 +512,8 @@ class Runner(AllocationJournal):
             # leave the first one's unfenced volume behind.
             if error is None or not admission_failed:
                 break
+            if attempt < 2:
+                time.sleep(10)
         self.execution_pods.admitted = error is None
         self.execution_pods.admission_error = error
         if error:
