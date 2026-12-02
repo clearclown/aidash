@@ -56,6 +56,7 @@ class TaskPodTests(TestCase):
             if 'cp' in argv:
                 calls.append(argv)
                 (Path(argv[-1]) / 'shell').write_bytes(b'image')
+            return SimpleNamespace(returncode=1 if 'mountpoint' in argv else 0)
 
         self.replace('node_cache.subprocess.run', run)
         self.replace('node_cache.allocated_bytes', lambda path, *args: 32)
@@ -321,3 +322,82 @@ class TaskPodTests(TestCase):
             self.assertEqual(
                 tar.getmember('./file').pax_headers['AIDASH.xattr.user.demo'], 'dmFsdWU='
             )
+
+    def test_only_unpinned_space_packages_are_evicted_before_immutable_lowers(self):
+        from node_cache import CacheFull
+        from task_layer import EMPTY_MANIFEST
+
+        pods = self.root / 'kubelet'
+        pods.mkdir()
+        cache = NodeCache(self.root / 'cache', 100, pods)
+        sizes = {}
+
+        def allocated(path, *_):
+            return sizes.get(str(path), 10)
+
+        self.replace('node_cache.allocated_bytes', allocated)
+        lower = cache.install('images/' + sha(b'image') + '/rootfs', lambda _: None, set())
+
+        def pin():
+            space, uid = str(uuid4()), str(uuid4())
+            (pods / uid).mkdir()
+            cache.pin(dict(uid=uid, space=space, source='imageVolume', version=EMPTY_MANIFEST))
+            return pods / uid, cache.root / 'packages' / space / 'data'
+
+        pod_a, packages_a = pin()
+        pod_b, packages_b = pin()
+        sizes[str(packages_a)] = 40
+        sizes[str(packages_b)] = 60
+        with self.assertRaises(CacheFull):
+            cache.reserve(20, {str(lower.relative_to(cache.root))})
+        self.assertTrue(packages_a.exists() and packages_b.exists())
+        pod_a.rmdir()
+        cache.reserve(20, set())
+        self.assertFalse(packages_a.exists())
+        self.assertTrue(packages_b.is_dir() and lower.is_dir())
+        self.assertTrue(pod_b.is_dir())
+
+    def test_package_mount_is_scoped_to_space_and_both_lowers_are_read_only(self):
+        from task_pods import configure_task_pod
+        from pod_base import image_environment
+
+        for pooled in (False, True):
+            task = binding()
+            if pooled:
+                task.update(task_id=None, task_generation=None)
+            pod = {
+                'metadata': {'labels': {}},
+                'spec': {
+                    'volumes': [{'name': 'scratch', 'persistentVolumeClaim': {}}],
+                    'containers': [{'env': [], 'securityContext': {}, 'volumeMounts': []}],
+                },
+            }
+            configure_task_pod(
+                {'metadata': {}},
+                pod,
+                {'image': 'repo@sha256:' + sha(b'image')},
+                task,
+                {'resolved_image_source': 'nodeCache', 'node_cache': '/cache'},
+            )
+            volumes = {v['name']: v for v in pod['spec']['volumes']}
+            mounts = {m['name']: m for m in pod['spec']['containers'][0]['volumeMounts']}
+            self.assertEqual(
+                volumes['package-cache']['hostPath']['path'],
+                '/cache/packages/' + task['scratch_space_id'],
+            )
+            self.assertFalse(mounts['package-cache'].get('readOnly', False))
+            for lower in ('space-base', 'task-image'):
+                self.assertTrue(mounts[lower]['readOnly'])
+        (self.root / 'environment.json').write_text('{}')
+        with patch.dict('os.environ', AIDASH_POD_PLACEMENT='{}'):
+            actual = image_environment(self.root / 'rootfs')
+        for key in (
+            'PIP_CACHE_DIR',
+            'UV_CACHE_DIR',
+            'npm_config_cache',
+            'YARN_CACHE_FOLDER',
+            'npm_config_store_dir',
+            'GOMODCACHE',
+        ):
+            self.assertTrue(actual[key].startswith('/var/cache/aidash-packages/'))
+        self.assertEqual(actual['CARGO_HOME'], '/var/lib/aidash-cargo')

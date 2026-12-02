@@ -199,7 +199,7 @@ impl SpaceBaseRepository for Store {
 		crate::database::native::query(
 			&Query::delete()
 				.from_table("execution_space_base_versions")
-				.and_where(Expr::col("scratch_space_id").eq(space))
+				.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
 				.and_where(Expr::col("is_current").eq(false))
 				.and_where(Expr::not_exists(
 					Query::select()

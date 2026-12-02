@@ -59,6 +59,16 @@ def mount_task_layer(volume, cache, image_root, digest, image):
     mount(work, directory(volume, 'scratch'), flags=4096)
     # Both files live outside the guest root. The unprivileged image init may
     # supply environment values but never receives the Task PVC.
+    packages = directory(directory(directory(root, 'var'), 'cache'), 'aidash-packages')
+    mount('/task-packages/data', packages, flags=4096)
+    # Cargo credentials, installed binaries and config stay on the Task Layer.
+    cargo = directory(directory(directory(root, 'var'), 'lib'), 'aidash-cargo')
+    for part in ('registry', 'git'):
+        link = cargo / part
+        try:
+            link.symlink_to('/var/cache/aidash-packages/cargo-' + part)
+        except FileExistsError:
+            pass
     environment = Path('/run/aidash-image/environment.json').read_bytes()
     if len(environment) > 131072 or not isinstance(json.loads(environment), dict):
         raise ValueError('invalid execution image environment')

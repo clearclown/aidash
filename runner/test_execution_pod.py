@@ -402,7 +402,7 @@ class PodManifestTest(unittest.TestCase):
         self.assertTrue(any(v.get('persistentVolumeClaim', {}).get('claimName') == pvc['metadata']['name']
                             for v in pod['spec']['volumes']))
         host_paths = [v for v in pod['spec']['volumes'] if 'hostPath' in v]
-        self.assertEqual([v['name'] for v in host_paths], ['space-base'])
+        self.assertEqual({v['name'] for v in host_paths}, {'space-base', 'package-cache'})
         mounts = pod['spec']['containers'][0]['volumeMounts']
         self.assertTrue(next(m for m in mounts if m['name'] == 'space-base')['readOnly'])
 
@@ -705,7 +705,7 @@ class ExecutionPodHttpTest(unittest.TestCase):
         import tempfile
         from pathlib import Path
         from types import SimpleNamespace
-        from unittest.mock import Mock
+        from unittest.mock import Mock, patch
         from execution_pod import ExecutionPodController, ExecutionPodError
 
         class Backend:
@@ -729,7 +729,7 @@ class ExecutionPodHttpTest(unittest.TestCase):
         controller = ExecutionPodController(backend, config, admitted=True)
         controller._admit_pod = Mock()
         controller._verify_running_pod = Mock()
-        with self.assertRaises(ExecutionPodError) as caught:
+        with patch('task_pods.prepare_node_cache'), self.assertRaises(ExecutionPodError) as caught:
             controller.ensure(settings)
         self.assertEqual(caught.exception.code, 'startup_failed')
         self.assertIn('image pull failed', caught.exception.message)
@@ -761,7 +761,10 @@ class ScratchCapacityTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         backend = SimpleNamespace(root=Path(temporary.name), kube=kube)
-        controller = ExecutionPodController(backend, dict(self.CONFIG), admitted=True)
+        from task_pod_fixtures import settings_for_task
+        self.SETTINGS = settings_for_task(self.SETTINGS)
+        config = dict(self.CONFIG, resolved_image_source='imageVolume', claim_name='task-layer-' + self.SETTINGS['placement']['layer_id'])
+        controller = ExecutionPodController(backend, config, admitted=True)
         controller._admit_pod = Mock()
         controller._verify_running_pod = Mock()
         return controller
@@ -778,7 +781,7 @@ class ScratchCapacityTest(unittest.TestCase):
                                    'requested: requests.storage=4Ti, limited: requests.storage=1Ti')
             return SimpleNamespace(stdout=b'{}', returncode=0)
         with self.assertRaises(ExecutionPodError) as caught:
-            self._controller(kube).ensure(dict(self.SETTINGS))
+            self._controller(kube).ensure(self.SETTINGS)
         self.assertEqual(caught.exception.code, 'volume_unprovisionable')
         self.assertIn('exceeded quota', caught.exception.message)
         self.assertIn(str(4 << 40), caught.exception.message)
@@ -798,7 +801,7 @@ class ScratchCapacityTest(unittest.TestCase):
                 raise RuntimeError('timed out waiting for the condition')
             return SimpleNamespace(stdout=b'{}', returncode=0)
         with self.assertRaises(ExecutionPodError) as caught:
-            self._controller(kube).ensure(dict(self.SETTINGS))
+            self._controller(kube).ensure(self.SETTINGS)
         self.assertEqual(caught.exception.code, 'volume_unprovisionable')
         self.assertIn('insufficient capacity', caught.exception.message)
 

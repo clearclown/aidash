@@ -117,7 +117,7 @@ async fn context(
 	};
 	let Some(binding) = binding else {
 		placement_tx.commit().await?;
-		return Err(NativeError::QueueLimit);
+		return Err(NativeError::TaskPodCapacityPending);
 	};
 	settings.capacity_bytes = crate::apps::execution::repositories::task_pods::layer_bytes(
 		&mut *placement_tx,
@@ -395,7 +395,7 @@ impl PodOperationRepository for Repository<'_> {
 				.column("task_id")
 				.from("task_executions")
 				.and_where(Expr::col("tenant").eq(operation.tenant.clone()))
-				.and_where(Expr::col("id").eq(operation.run_id))
+				.and_where(Expr::col("id").eq(Expr::value(operation.run_id)))
 				.to_string(PostgresQueryBuilder),
 		)
 		.scalar_optional(&mut *tx)

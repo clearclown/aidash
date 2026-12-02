@@ -441,15 +441,20 @@ pub async fn recover(
 		return Ok(true);
 	} else if matches!(
 		failure,
-		ExecutionFailure::Deferred | ExecutionFailure::DatabaseUnavailable
+		ExecutionFailure::Deferred
+			| ExecutionFailure::DatabaseUnavailable
+			| ExecutionFailure::TaskPodCapacityPending
 	) {
-		let database = matches!(failure, ExecutionFailure::DatabaseUnavailable);
+		let waiting = matches!(
+			failure,
+			ExecutionFailure::DatabaseUnavailable | ExecutionFailure::TaskPodCapacityPending
+		);
 		current.recovery.retry = Some(RetryState {
-			// A database outage spends none of the attempts that bound a real failure.
-			count: if database { attempts - 1 } else { attempts },
+			// Waiting for a resource spends none of the attempts that bound a step failure.
+			count: if waiting { attempts - 1 } else { attempts },
 			at: now + chrono::Duration::seconds(1),
 		});
-		if database {
+		if waiting {
 			// Say what the Run waits for instead of showing the error of an earlier step.
 			current.error = Some(failure.message());
 		}

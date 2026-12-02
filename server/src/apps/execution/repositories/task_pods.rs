@@ -452,7 +452,7 @@ async fn lookup(
 				&Query::select()
 					.column("run_id")
 					.from(table)
-					.and_where(Expr::col("id").eq(id))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
 					.to_string(PostgresQueryBuilder),
 			)
 			.scalar_optional(&mut *tx)
@@ -474,7 +474,7 @@ async fn lookup(
 			&Query::select()
 				.column("task_id")
 				.from("task_executions")
-				.and_where(Expr::col("id").eq(run))
+				.and_where(Expr::col("id").eq(Expr::value(run)))
 				.to_string(PostgresQueryBuilder),
 		)
 		.scalar_optional(&mut *tx)
@@ -693,7 +693,7 @@ pub(crate) async fn purge_space(
 			&Query::delete()
 				.from_table(table)
 				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-				.and_where(Expr::col("scratch_space_id").eq(space))
+				.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut **tx)
@@ -719,12 +719,14 @@ async fn current_deadline(store: &Store, fence: ExecutionFence, cleanup: bool) -
 				Expr::col(("execution_task_pods", "layer_id"))
 					.equals(("execution_task_layers", "id")),
 			)
-			.and_where(Expr::col(("execution_task_pods", "id")).eq(fence.pod_id))
+			.and_where(Expr::col(("execution_task_pods", "id")).eq(Expr::value(fence.pod_id)))
 			.and_where(
 				Expr::col(("execution_task_pods", "generation"))
 					.eq(fence.pod_generation.get() as i64),
 			)
-			.and_where(Expr::col(("execution_task_layers", "task_id")).eq(fence.task_id))
+			.and_where(
+				Expr::col(("execution_task_layers", "task_id")).eq(Expr::value(fence.task_id)),
+			)
 			.and_where(
 				Expr::col(("execution_task_layers", "task_generation"))
 					.eq(fence.task_generation.get() as i64),

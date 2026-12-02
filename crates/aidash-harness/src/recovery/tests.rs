@@ -1446,10 +1446,13 @@ fn only_a_plain_tool_name_is_shown_as_the_stage(#[case] name: &str, #[case] plai
 	assert_eq!(plain_tool_name(name), plain);
 }
 
-/// #728: a Run waiting on the database spends none of its attempts.
+/// Database and Pod capacity waits spend no attempts.
 #[rstest]
+#[case::database(false)]
+#[case::pod_capacity(true)]
 #[tokio::test]
-async fn waiting_on_the_database_spends_no_retry_allowance(
+async fn waiting_for_resources_spends_no_retry_allowance(
+	#[case] capacity: bool,
 	repository: Repository,
 	now: DateTime<Utc>,
 ) {
@@ -1463,7 +1466,11 @@ async fn waiting_on_the_database_spends_no_retry_allowance(
 		recover(
 			&repository,
 			repository.token,
-			ExecutionFailure::DatabaseUnavailable,
+			if capacity {
+				ExecutionFailure::TaskPodCapacityPending
+			} else {
+				ExecutionFailure::DatabaseUnavailable
+			},
 			now,
 		)
 		.await

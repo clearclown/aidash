@@ -8,6 +8,7 @@ pub enum ExecutionPodErrorCode {
 	TerminationUnconfirmed,
 	PodUnavailable,
 	StaleGeneration,
+	NodeCacheFull,
 	CommandConflict,
 	InvalidRequest,
 	Timeout,
@@ -50,6 +51,7 @@ impl From<&str> for ExecutionPodErrorCode {
 			"termination_unconfirmed" => Self::TerminationUnconfirmed,
 			"pod_unavailable" => Self::PodUnavailable,
 			"stale_generation" => Self::StaleGeneration,
+			"node_cache_full" => Self::NodeCacheFull,
 			"command_conflict" => Self::CommandConflict,
 			"invalid_request" => Self::InvalidRequest,
 			"timeout" => Self::Timeout,
@@ -92,6 +94,7 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 			Self::TerminationUnconfirmed => "termination_unconfirmed",
 			Self::PodUnavailable => "pod_unavailable",
 			Self::StaleGeneration => "stale_generation",
+			Self::NodeCacheFull => "node_cache_full",
 			Self::CommandConflict => "command_conflict",
 			Self::InvalidRequest => "invalid_request",
 			Self::Timeout => "timeout",
@@ -528,6 +531,10 @@ pub trait ExecutionPodRuntime: Send + Sync {
 	}
 
 	async fn ensure(&self, settings: &ExecutionPodSettings) -> Result<PodReceipt>;
+	/// One admission attempt for a durable operation that can yield its worker.
+	async fn try_ensure(&self, settings: &ExecutionPodSettings) -> Result<PodReceipt> {
+		self.ensure(settings).await
+	}
 	async fn execute(&self, request: &CommandRequest) -> Result<CommandResult>;
 	async fn result(&self, operation_id: &str) -> Result<CommandResult>;
 	/// Refuse an operation id before the Runner accepts it, so a delayed submit

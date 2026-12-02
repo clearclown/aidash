@@ -3,6 +3,7 @@
 from collections import defaultdict
 import json
 import re
+import subprocess
 import time
 from pathlib import Path
 from uuid import UUID
@@ -50,7 +51,7 @@ class NodeImageCache:
         return {'hostPath': {'path': str(root / 'images' / image), 'type': 'DirectoryOrCreate'}}
 
     def prepare(self, backend, guard, request):
-        backend.kube(guard + ['image'], json.dumps(request).encode(), timeout=1800)
+        cache_action(backend, guard, 'image', request, timeout=1800)
 
 
 IMAGE_SOURCES = {'imageVolume': OCIImageVolume(), 'nodeCache': NodeImageCache()}
@@ -75,6 +76,13 @@ def configure_task_pod(claim, pod, settings, binding, config):
     )
     spec['volumes'] += [
         {'name': 'task-image', **image_volume},
+        {
+            'name': 'package-cache',
+            'hostPath': {
+                'path': str(node_cache / 'packages' / binding['scratch_space_id']),
+                'type': 'DirectoryOrCreate',
+            },
+        },
         {'name': 'image-env', 'emptyDir': {'medium': 'Memory', 'sizeLimit': '256Ki'}},
         {
             'name': 'space-base',
@@ -88,6 +96,7 @@ def configure_task_pod(claim, pod, settings, binding, config):
     container['securityContext']['readOnlyRootFilesystem'] = True
     container['volumeMounts'] += [
         {'name': 'task-image', 'mountPath': '/task-image', 'readOnly': True},
+        {'name': 'package-cache', 'mountPath': '/task-packages'},
         {'name': 'image-env', 'mountPath': '/run/aidash-image', 'readOnly': True},
         {'name': 'space-base', 'mountPath': '/space-base', 'readOnly': True},
     ]
@@ -539,8 +548,13 @@ def select_image_source(runner, config):
 
 def guard_on_node(backend, node):
     guard = backend.config.get('node_guard')
+    if isinstance(guard, list):
+        local = backend.runner.execution_pods.config
+        if local.get('cache_node') != node or not local.get('cache_command'):
+            raise RuntimeError('no cache command configured for the scheduled node')
+        return local['cache_command']
     if not isinstance(guard, dict):
-        raise RuntimeError('node-local cache requires the Kubernetes node guard')
+        raise RuntimeError('node-local cache requires the node guard')
     matches = backend.kube_json(
         [
             '--namespace',
@@ -558,7 +572,8 @@ def guard_on_node(backend, node):
     ready = [
         p['metadata']['name']
         for p in matches
-        if not p['metadata'].get('deletionTimestamp')
+        if p['spec'].get('nodeName') == node
+        and not p['metadata'].get('deletionTimestamp')
         and any(
             c.get('type') == 'Ready' and c.get('status') == 'True'
             for c in p['status'].get('conditions', [])
@@ -566,7 +581,7 @@ def guard_on_node(backend, node):
     ]
     if len(ready) != 1:
         raise RuntimeError('exactly one ready node guard required for the Task cache')
-    return [
+    return backend.command + [
         '--namespace',
         guard['namespace'],
         'exec',
@@ -579,6 +594,27 @@ def guard_on_node(backend, node):
         '-I',
         '/opt/aidash/node_cache.py',
     ]
+
+
+def cache_action(backend, guard, action, request, timeout=45):
+    result = subprocess.run(
+        guard + [action],
+        input=json.dumps(request).encode(),
+        env=backend.environment,
+        stdout=subprocess.DEVNULL,
+        check=False,
+        timeout=timeout,
+    )
+    check_cache_exit(result.returncode)
+
+
+def check_cache_exit(code):
+    from execution_pod import ExecutionPodError
+
+    if code == 75:
+        raise ExecutionPodError('node_cache_full', 'node cache full')
+    if code:
+        raise RuntimeError('node cache guard failed (exit ' + str(code) + ')')
 
 
 def prepare_node_cache(backend, config, pod_name, settings):
@@ -607,7 +643,7 @@ def prepare_node_cache(backend, config, pod_name, settings):
         'image': settings['image'],
     }
     # Mark this Pod's references before allowing a new entry to evict anything.
-    backend.kube(args + ['pin'], json.dumps(request).encode())
+    cache_action(backend, args, 'pin', request)
     IMAGE_SOURCES[config['resolved_image_source']].prepare(backend, args, request)
     if (
         binding['base_manifest']

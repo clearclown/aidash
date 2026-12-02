@@ -418,10 +418,6 @@ def execution_manifests(settings, config):
     security = {'runAsUser': 0, 'allowPrivilegeEscalation': False,
                 'capabilities': {'drop': ['ALL'], 'add': capabilities},
                 'seccompProfile': {'type': 'RuntimeDefault'}}
-    image_security = {'runAsUser': 0, 'allowPrivilegeEscalation': False,
-                     'capabilities': {'drop': ['ALL'],
-                                      'add': ['CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID']},
-                     'seccompProfile': {'type': 'RuntimeDefault'}}
     init_security = {'runAsUser': 0, 'allowPrivilegeEscalation': False,
                      'capabilities': {'drop': ['ALL']},
                      'seccompProfile': {'type': 'RuntimeDefault'}}
@@ -459,7 +455,7 @@ def execution_manifests(settings, config):
                     'command': base_command('image-environment'),
                     'env': [{'name': key, 'value': ''} for key in ('LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH', 'PYTHONPATH', 'PYTHONHOME')] +
                            [{'name': 'AIDASH_IMAGE_ID', 'value': settings['image']}],
-                    'securityContext': image_security, 'resources': {'limits': limits},
+                    'securityContext': init_security, 'resources': {'limits': limits},
                     'volumeMounts': [{'name': 'image-env', 'mountPath': '/run/aidash-image'},
                                      {'name': 'helpers', 'mountPath': '/.aidash-helpers', 'readOnly': True}]},
                ],
@@ -1117,6 +1113,8 @@ print(json.dumps(r))'''
             if 'placement' in settings:
                 from task_pods import prepare_node_cache
                 prepare_node_cache(self.backend, self.config, name, settings)
+                if (existing_pod or {}).get('metadata', {}).get('annotations', {}).get('aidash.run/waiting-reason'):
+                    self.backend.kube(['annotate', 'pod', name, 'aidash.run/waiting-reason-'], check=False)
                 if settings['placement']['task_id'] is None:
                     return {'pooled': True}
             # Readiness includes scheduling and image pull. START_LIMIT_SECONDS bounds failed-start retries.
@@ -1127,7 +1125,11 @@ print(json.dumps(r))'''
             if not uid or uid != admitted_uid:
                 raise ExecutionPodError('admission_failed', 'Verified Pod identity changed')
             self._set_admitted_uid(settings['scratch_space_id'], uid)
-        except ExecutionPodError:
+        except ExecutionPodError as error:
+            if error.code == 'node_cache_full':
+                self.backend.kube(['annotate', 'pod', name, 'aidash.run/waiting-reason=node cache full',
+                                   '--overwrite'], check=False)
+                raise
             try:
                 self.stop(settings['scratch_space_id'])
             except Exception as cleanup:

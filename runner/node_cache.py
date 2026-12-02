@@ -10,9 +10,12 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from uuid import UUID
+
+
+class CacheFull(Exception):
+    pass
 
 
 def digest(value):
@@ -69,13 +72,34 @@ class NodeCache:
                 marker.unlink()
 
     def reserve(self, size, pinned):
+        from runner_journal import save
+
         for record in (self.root / 'pins').glob('*.json'):
             # Kubelet removes the Pod directory after tearing down its mounts.
+            refs = json.loads(record.read_bytes())
             if self.kubelet_pods and not (self.kubelet_pods / space_id(record.stem)).exists():
+                for ref in refs:
+                    if ref.startswith('packages/'):
+                        marker = (
+                            self.root
+                            / 'metadata'
+                            / (hashlib.sha256(ref.encode()).hexdigest() + '.json')
+                        )
+                        if marker.is_file():
+                            row = json.loads(marker.read_bytes())
+                            row['used_at'] = time.time()
+                            save(marker, row)
                 record.unlink()
                 continue
-            pinned.update(json.loads(record.read_bytes()))
-        rows = sorted(self.entries(), key=lambda entry: entry[2]['used_at'])
+            pinned.update(refs)
+        rows = sorted(
+            self.entries(),
+            key=lambda entry: (not entry[2]['path'].startswith('packages/'), entry[2]['used_at']),
+        )
+        # Unlike the immutable lowers, package trees grow while Pods use them.
+        for _, path, row in rows:
+            if row['path'].startswith('packages/'):
+                row['size'] = allocated_bytes(path)
         total = sum(row['size'] for _, _, row in rows)
         for marker, path, row in rows:
             if size + total <= self.limit:
@@ -90,7 +114,37 @@ class NodeCache:
             shutil.rmtree(trash)
             total -= row['size']
         if size + total > self.limit:
-            raise ValueError('node image and Space Base cache capacity exhausted')
+            raise CacheFull('node cache full')
+
+    def pin(self, request):
+        from runner_journal import save
+
+        uid = space_id(request['uid'])
+        space = space_id(request['space'])
+        package = f'packages/{space}/data'
+        with self.lock():
+            if not (self.kubelet_pods / uid).is_dir():
+                raise ValueError('Pod cache pin requires a local kubelet Pod directory')
+            refs = [f'spaces/{space}/{digest(request["version"])}', package]
+            if request['source'] == 'nodeCache':
+                refs.append(
+                    'images/' + digest(request['image'].rsplit('@sha256:', 1)[1]) + '/rootfs'
+                )
+            pins = self.root / 'pins'
+            pins.mkdir(mode=0o700, exist_ok=True)
+            save(pins / (uid + '.json'), refs)
+            tree = self.root / package
+            tree.mkdir(parents=True, exist_ok=True)
+            for name in ('cargo-registry', 'cargo-git'):
+                try:
+                    (tree / name).mkdir()
+                except FileExistsError:
+                    pass
+            metadata = self.root / 'metadata'
+            metadata.mkdir(exist_ok=True)
+            marker = metadata / (hashlib.sha256(package.encode()).hexdigest() + '.json')
+            save(marker, {'path': package, 'size': 0, 'used_at': time.time()})
+            self.reserve(0, set())
 
     def install(self, relative, fill, pinned):
         target = self.root / relative
@@ -149,20 +203,23 @@ class NodeCache:
 
         def extract(target):
             ctr = os.environ.get('AIDASH_CTR_BINARY', '/usr/bin/ctr')
-            with tempfile.TemporaryDirectory(dir=self.root) as source:
-                # Kubelet authenticated and pulled this pinned image for the environment init.
-                # containerd's snapshot paths live in the node mount namespace.
-                host = ['/usr/bin/nsenter', '--target', '1', '--mount', '--root', '--wd=/']
-                cmd = [*host, ctr, '--namespace', 'k8s.io', 'images']
-                subprocess.run([*cmd, 'mount', reference, source], check=True, stdout=sys.stderr)
-                try:
-                    size = allocated_bytes(Path(source), host)
-                    self.reserve(size, pinned)
-                    subprocess.run(
-                        [*host, 'cp', '-a', '--', source + '/.', str(target)], check=True
-                    )
-                finally:
-                    subprocess.run([*cmd, 'unmount', source], check=True, stdout=sys.stderr)
+            # The node-wide cache lock gives the guard exclusive use of this mount.
+            # Recover it after a guard restart before opening a different image.
+            source = self.root / '.image-source'
+            source.mkdir(mode=0o700, exist_ok=True)
+            host = ['/usr/bin/nsenter', '--target', '1', '--mount', '--root', '--wd=/']
+            cmd = [*host, ctr, '--namespace', 'k8s.io', 'images']
+            mounted = subprocess.run([*host, 'mountpoint', '-q', '--', str(source)], check=False)
+            if mounted.returncode == 0:
+                subprocess.run([*cmd, 'unmount', str(source)], check=True, stdout=sys.stderr)
+            subprocess.run([*cmd, 'mount', reference, str(source)], check=True, stdout=sys.stderr)
+            try:
+                self.reserve(allocated_bytes(source, host), pinned)
+                subprocess.run(
+                    [*host, 'cp', '-a', '--', str(source) + '/.', str(target)], check=True
+                )
+            finally:
+                subprocess.run([*cmd, 'unmount', str(source)], check=True, stdout=sys.stderr)
 
         return self.install(f'images/{image_digest}/rootfs', extract, pinned)
 
@@ -178,9 +235,13 @@ class NodeCache:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 checksum = hashlib.sha256()
                 with read(file_digest) as source, path.open('xb') as out:
+                    size = getattr(source, 'remaining', None)
+                    if size is not None:
+                        self.reserve(consumed + size, pinned)
                     while chunk := source.read(1 << 20):
                         consumed += len(chunk)
-                        self.reserve(consumed, pinned)
+                        if size is None:
+                            self.reserve(consumed, pinned)
                         out.write(chunk)
                         checksum.update(chunk)
                 if checksum.hexdigest() != file_digest:
@@ -194,7 +255,7 @@ def allocated_bytes(path, prefix=()):
     return int(subprocess.check_output([*prefix, 'du', '-sk', '--', str(path)]).split()[0]) * 1024
 
 
-if __name__ == '__main__':
+def main():
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     if sys.argv[1:] == ['space']:
         from base_transfer import next_blob
@@ -207,7 +268,7 @@ if __name__ == '__main__':
         data = stream.read(size)
         if len(data) != size:
             raise ValueError('truncated Space Base manifest')
-    else:
+    elif sys.argv[1:] != ['sweep']:
         request = json.load(sys.stdin)
     cache = NodeCache(
         os.environ['AIDASH_NODE_CACHE'],
@@ -215,19 +276,10 @@ if __name__ == '__main__':
         Path('/var/lib/kubelet/pods'),
     )
     if sys.argv[1:] == ['pin']:
-        from runner_journal import save
-
+        cache.pin(request)
+    elif sys.argv[1:] == ['sweep']:
         with cache.lock():
-            folder = cache.root / 'pins'
-            folder.mkdir(mode=0o700, exist_ok=True)
-            if not (cache.kubelet_pods / space_id(request['uid'])).is_dir():
-                raise ValueError('Pod cache pin requires a local kubelet Pod directory')
-            references = [f'spaces/{space_id(request["space"])}/{digest(request["version"])}']
-            if request['source'] == 'nodeCache':
-                references.append(
-                    'images/' + digest(request['image'].rsplit('@sha256:', 1)[1]) + '/rootfs'
-                )
-            save(folder / (space_id(request['uid']) + '.json'), references)
+            cache.reserve(0, set())
     elif sys.argv[1:] == ['unpin']:
         with cache.lock():
             (cache.root / 'pins' / (space_id(request['uid']) + '.json')).unlink(missing_ok=True)
@@ -237,3 +289,16 @@ if __name__ == '__main__':
         cache.space(request['space'], request['version'], data, lambda _: next_blob(stream), set())
     else:
         raise SystemExit('unknown node cache command')
+
+
+if __name__ == '__main__':
+    import errno
+
+    try:
+        main()
+    except CacheFull:
+        sys.exit(75)
+    except OSError as error:
+        if error.errno in (errno.ENOSPC, errno.EDQUOT):
+            sys.exit(75)
+        raise

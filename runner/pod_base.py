@@ -77,6 +77,8 @@ def enter_user_root(root, cwd, docker_enabled):
     os.chroot(root)
     enter_working_directory('/work', cwd)
     drop_user_capabilities(docker_enabled)
+    if 'AIDASH_POD_PLACEMENT' in os.environ:
+        os.environ.update(package_environment())
 
 
 def enter_working_directory(root, cwd):
@@ -140,6 +142,14 @@ def save_image_environment(store, environ):
         temporary.unlink(missing_ok=True)
 
 
+def package_environment():
+    root = '/var/cache/aidash-packages'
+    return {'PIP_CACHE_DIR': root + '/pip', 'UV_CACHE_DIR': root + '/uv',
+            'npm_config_cache': root + '/npm', 'YARN_CACHE_FOLDER': root + '/yarn',
+            'npm_config_store_dir': root + '/pnpm', 'CARGO_HOME': '/var/lib/aidash-cargo',
+            'GOMODCACHE': root + '/go-mod'}
+
+
 def image_environment(root):
     import json
     fd = os.open(os.path.join(os.path.dirname(root), 'environment.json'), os.O_RDONLY | os.O_NOFOLLOW)
@@ -159,6 +169,8 @@ def image_environment(root):
             environment[key] = os.environ[key]
     if 'HTTPS_PROXY' in os.environ:
         environment['NODE_USE_ENV_PROXY'] = '1'
+    if 'AIDASH_POD_PLACEMENT' in os.environ:
+        environment.update(package_environment())
     return environment
 
 

@@ -110,7 +110,7 @@ def send_version(backend, guard, request, folder):
     manifest = (folder / version).read_bytes()
     files = manifest_files(manifest, version)
     header = dict(request, manifest_bytes=len(manifest))
-    command = backend.command + guard + ['space']
+    command = guard + ['space']
     with subprocess.Popen(command, stdin=subprocess.PIPE, env=backend.environment) as process:
         timer = threading.Timer(1800, process.kill)
         timer.start()
@@ -126,8 +126,9 @@ def send_version(backend, guard, request, folder):
             except BrokenPipeError:
                 # A guard that already has this version returns without reading the body.
                 pass
-            if process.wait():
-                raise RuntimeError('node guard could not materialize the Space Base')
+            from task_pods import check_cache_exit
+
+            check_cache_exit(process.wait())
         finally:
             timer.cancel()
 

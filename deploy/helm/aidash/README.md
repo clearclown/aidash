@@ -395,8 +395,24 @@ node. Set `execution.paths.ctr` to the absolute path of the node's containerd CL
 The guard uses the image kubelet pulled with the Pod's image credentials.
 Images and Space Base versions occupy separate directories under the release's
 cache root. They share `execution.pods.nodeCacheBytes`, which defaults to 200 GiB
-per node. Eviction removes the least recently used unpinned entries first.
-Task Pods mount only their pinned image and their own Space's base directory.
+per node. For a hard limit on live writes, provision the release cache root on
+a dedicated filesystem or configure a project quota sized to `nodeCacheBytes`.
+The guard measures writable package trees, reclaims unused Spaces' package
+trees in least-recently-used order, then reclaims unused images and base
+versions. If all remaining entries are pinned and the budget is exhausted,
+new placements wait with the reason `node cache full`. Running Pods retain their mounts.
+
+Each Task and warm Pod mounts its Space's writable `packages/<space-id>/data`
+at `/var/cache/aidash-packages` inside the guest. pip, uv, npm, Yarn, pnpm and
+Go modules use subdirectories there. Cargo shares its registry and Git cache.
+Its credentials, configuration and installed executables stay on the Task Layer.
+Package contents stay on the execution node and are excluded from Fold and Stint checkpoints.
+Each Pod also mounts its pinned image and its own Space's Base directory read-only.
+
+This release changes the Runner protocol and starts each Task on a Task Layer PVC.
+The previous per-Space `scratch-*` PVCs stay detached. An explicit Space wipe
+or deletion retires the legacy claim. Existing files on a legacy PVC require an
+operator export if they are needed after the upgrade.
 
 Execution usage is one complete Pod allocation per Kubernetes Pod UID, including
 Python cells that reuse a frozen interpreter. `allocations/<uid>.json` in the

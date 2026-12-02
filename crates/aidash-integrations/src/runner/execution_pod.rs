@@ -330,6 +330,20 @@ impl ExecutionPodRuntime for RunnerHttp {
 	}
 
 	async fn ensure(&self, settings: &ExecutionPodSettings) -> Result<PodReceipt> {
+		loop {
+			match self.try_ensure(settings).await {
+				Err(ExecutionPodError::Remote {
+					code: ExecutionPodErrorCode::NodeCacheFull,
+					..
+				}) => {
+					tokio::time::sleep(Duration::from_secs(2)).await;
+				}
+				result => return result,
+			}
+		}
+	}
+
+	async fn try_ensure(&self, settings: &ExecutionPodSettings) -> Result<PodReceipt> {
 		self.stage_base().await?;
 		self.pod_call("/v2/pods/ensure", settings).await
 	}
