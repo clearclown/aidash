@@ -125,14 +125,14 @@ impl CapacityLimits {
 			&& count as u64 > limit
 		{
 			return Err(Error::Invalid(format!(
-				"A Completion Message can attach at most {limit} files; requested {count}"
+				"A Completion Message can attach at most {limit} files (completion_attachment_files); requested {count}"
 			)));
 		}
 		if let Some(limit) = self.completion_attachment_bytes
 			&& bytes > limit
 		{
 			return Err(Error::Invalid(format!(
-				"Completion Message attachments would total {bytes} bytes, exceeding the limit of {limit} bytes"
+				"Completion Message attachments would total {bytes} bytes, exceeding the limit of {limit} bytes (completion_attachment_bytes)"
 			)));
 		}
 		Ok(())
