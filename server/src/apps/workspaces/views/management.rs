@@ -160,3 +160,36 @@ pub async fn topology(
 ) -> ViewResult<Response> {
 	crate::http::json(service.topology(actor, id).await)
 }
+
+#[post(
+	"/api/threads/{id}/topology/requests",
+	name = "thread-topology-request",
+	auth = "protected"
+)]
+pub async fn topology_request(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+	request: Request,
+	Json(input): Json<super::super::repositories::topology_requests::EditRequest>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		service
+			.topology_request(actor, id, request.headers.clone(), input)
+			.await,
+	)
+}
+
+#[get(
+	"/api/threads/{id}/topology/history",
+	name = "thread-topology-history",
+	auth = "protected"
+)]
+pub async fn topology_history(
+	#[inject] service: Depends<CollaborationManagement>,
+	#[inject] actor: Actor,
+	Path(id): Path<Uuid>,
+	Query(query): Query<super::super::repositories::topology_history::HistoryQuery>,
+) -> ViewResult<Response> {
+	crate::http::json(service.topology_history(actor, id, query).await)
+}

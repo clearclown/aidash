@@ -421,6 +421,21 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 		.await;
 	let attempts = scenario.attempts().await;
 	let child = waiting.recovery.handoff_task.unwrap();
+	let nested = scenario
+		.runtime
+		.store
+		.task(&TEST_FIXTURE, child)
+		.await
+		.unwrap()
+		.thread_id;
+	let (status, detail) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{nested}"),
+	)
+	.await;
+	assert_eq!(status, 200, "{detail}");
+	assert_eq!(detail.get("card_number"), Some(&Value::Null));
 	let active = scenario.card().await;
 	assert_eq!(
 		active["participants"][0]["current_work"]["id"],
@@ -981,4 +996,146 @@ async fn the_addressed_reader_can_answer_on_the_card_without_control_of_the_work
 	let (status, answer) = common::post(&scenario.app, token, &path, json!({"answer":"Yes"})).await;
 	assert_eq!(status, 200, "{answer}");
 	assert_eq!(answer["answered_by"], "bob");
+}
+
+#[rstest::rstest]
+#[case::star(true)]
+#[case::chain(false)]
+#[tokio::test]
+async fn three_participants_return_a_single_handoff(
+	#[case] star: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let ids = ["lead", "writer", "reviewer"];
+	let mut doc = document(&[]);
+	let member = doc["participants"][0].clone();
+	doc["participants"] = json!(ids.map(|id| {
+		let mut p = member.clone();
+		p["id"] = json!(id);
+		p
+	}));
+	doc["shape"] = if star {
+		json!({"star":{"hub":"lead","spokes":["writer","reviewer"]},"why":"independent checks"})
+	} else {
+		json!({"chain":ids,"why":"ordered checks"})
+	};
+	doc["entry_points"] = json!(["lead"]);
+	doc["exit_points"] = json!([if star { "lead" } else { "reviewer" }]);
+	doc["threads"]=json!((1..3).map(|i|{
+        let a=if star {"lead"}else{ids[i-1]};let b=ids[i];
+        let mut link=json!({"id":format!("to-{b}"),"participants":[a,b],"writers":[a,b],"ask":[],"pass":[],"why":"standard"});
+        link[if star {"ask"}else{"pass"}]=json!([[a,b]]);
+        link
+    }).collect::<Vec<_>>());
+	let mut script = vec![
+		call("goal_propose", json!({"goal":"Check the report."})),
+		call("topology_apply", json!({"document":doc.to_string()})),
+		call("work_handoff", json!({"instruction":"Check the report."})),
+	];
+	if star {
+		for to in &ids[1..] {
+			script.push(call(
+				"ask",
+				json!({"thread":format!("to-{to}"),"to":to,"content":"Review your section."}),
+			));
+			script.push(call(
+				"work_return",
+				json!({"content":format!("Checked by {to}.")}),
+			));
+		}
+	} else {
+		script.push(call("pass", json!({"content":"The draft is ready."})));
+		script.push(call("pass", json!({"content":"The edit is ready."})));
+	}
+	script.extend([
+		call("work_return", json!({"content":"Both sections checked."})),
+		say("Both sections checked."),
+		say(r#"{"verdict":"met","reason":"Both checks completed."}"#),
+	]);
+	let scenario = Scenario::open(&fixture, false, script).await;
+	scenario.advance_until(|r| r.recovery.team_wait).await;
+	let count = scenario.attempts().await;
+	assert_eq!(
+		scenario.card().await["participants"]
+			.as_array()
+			.unwrap()
+			.len(),
+		3
+	);
+	assert_eq!(
+		scenario.card().await["thread_ids"]
+			.as_object()
+			.unwrap()
+			.len(),
+		2
+	);
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	for _ in 0..120 {
+		let run = scenario
+			.runtime
+			.store
+			.run(&TEST_FIXTURE, scenario.run)
+			.await
+			.unwrap();
+		if !run.recovery.team_wait {
+			break;
+		}
+		assert_eq!(
+			count,
+			scenario.attempts().await,
+			"Early Conductor inference"
+		);
+		assert!(worker.worker_once().await.unwrap());
+	}
+	scenario.until(RunPhase::Completed).await;
+	assert!(scenario.responses.lock().unwrap().is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn graph_edit_is_a_request_and_history_starts_before_the_team(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(&fixture, false, vec![]).await;
+	let base = format!("/api/threads/{}/topology", scenario.thread);
+	let mut edit = json!({"expected_revision":1,"document":document(&[]),"changes":[],"reason":"Use the reviewer.","summary":"Add review."});
+	let path = format!("{base}/requests");
+	assert_eq!(
+		common::post(&scenario.app, &scenario.token, &path, edit.clone())
+			.await
+			.0,
+		409
+	);
+	edit["expected_revision"] = json!(0);
+	edit["reason"] = json!(" ");
+	assert!(
+		(400..500).contains(
+			&common::post(&scenario.app, &scenario.token, &path, edit.clone())
+				.await
+				.0
+		)
+	);
+	edit["reason"] = json!("Use the reviewer.");
+	let (status, posted) = common::post(&scenario.app, &scenario.token, &path, edit).await;
+	assert_eq!(status, 200, "{posted}");
+	assert!(scenario.card().await["topology"].is_null());
+	let (status, page) =
+		common::get(&scenario.app, &scenario.token, &format!("{base}/history")).await;
+	assert_eq!(status, 200, "{page}");
+	assert!(page["initial"]["topology"].is_null());
+	assert_eq!(
+		page["events"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|m| m["kind"] == "topology_request")
+			.count(),
+		1
+	);
 }

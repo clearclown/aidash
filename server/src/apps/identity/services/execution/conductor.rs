@@ -5,6 +5,8 @@ mod nodes;
 #[path = "conductor/participants.rs"]
 pub(crate) mod participants;
 
+#[path = "conductor/teams.rs"]
+pub(crate) mod teams;
 use super::{Access, WorkerAuthority};
 use crate::{
 	Error, Result,
@@ -31,6 +33,7 @@ use reinhardt::query::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 #[derive(Serialize, Deserialize)]
@@ -41,6 +44,8 @@ pub(crate) struct Saved {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	draft_member: Option<EntityRef>,
 	key: String,
+	#[serde(default)]
+	pub runtime: teams::Runtime,
 }
 
 pub(crate) async fn saved(access: &mut Access, thread: Uuid) -> Result<Option<Saved>> {
@@ -78,27 +83,9 @@ async fn check(
 	doc: &Topology,
 	run: &Run,
 	previous: Option<&Saved>,
-) -> Result<(Vec<Violation>, Option<Team>)> {
-	// A star with a single Agent hub gives work only to that Agent. Its
-	// links to people carry questions or approvals. Other multi-Agent
-	// shapes need the team scheduler.
-	let people = matches!(&doc.shape, topology::Shape::Star {star,..}
-		if doc.participants.iter().any(|p| matches!(p, Participant::Agent {id,..} | Participant::Draft {id,..} if id == &star.hub))
-		&& doc.participants.iter().all(|p| matches!(p, Participant::Person {..}) || p.id() == star.hub));
-	let mut violations = topology::validate(
-		doc,
-		if people
-			|| matches!(
-				doc.participants.as_slice(),
-				[Participant::Draft { .. } | Participant::Node { .. }]
-			) && matches!(doc.shape, topology::Shape::One { .. })
-		{
-			&topology::STAGE_THREE
-		} else {
-			&topology::STAGE_ONE
-		},
-	);
-	let mut team = None;
+) -> Result<(Vec<Violation>, BTreeMap<String, Team>)> {
+	let mut violations = topology::validate(doc, &topology::STAGE_THREE);
+	let mut team = BTreeMap::new();
 	for (i, p) in doc.participants.iter().enumerate() {
 		let template = participants::check(access, f, run, p, i, &mut violations).await?;
 		let (agent_ref, model, tools, secrets, role, draft) = match p {
@@ -138,7 +125,13 @@ async fn check(
 					})
 				});
 				let member = unchanged
-					.and_then(|s| s.draft_member.as_ref())
+					.and_then(|s| {
+						s.runtime
+							.members
+							.get(id)
+							.map(|m| &m.agent)
+							.or(s.draft_member.as_ref())
+					})
 					.filter(|m| m.version == entry.version)
 					.cloned()
 					.unwrap_or_else(|| EntityRef {
@@ -302,7 +295,9 @@ async fn check(
 		let mut granted = Allowance::default();
 		for (idx, tool) in tools.iter().enumerate() {
 			let canonical = aliases.get(tool).unwrap_or(tool);
-			if allowed.tools.contains(canonical) {
+			if allowed.tools.contains(canonical)
+				&& !aidash_domain::topology::team::prohibited_tool(canonical)
+			{
 				granted.tools.insert(canonical.clone());
 			} else {
 				issue(
@@ -327,13 +322,16 @@ async fn check(
 			}
 		}
 		if let Some(agent) = agent_ref {
-			team = Some(Team {
-				agent,
-				model: selection,
-				allowance: granted,
-				role: role.clone(),
-				draft,
-			});
+			team.insert(
+				p.id().to_owned(),
+				Team {
+					agent,
+					model: selection,
+					allowance: granted,
+					role: role.clone(),
+					draft,
+				},
+			);
 		}
 	}
 	Ok((violations, team))
@@ -399,8 +397,13 @@ impl WorkerAuthority {
 		input: Value,
 		key: &str,
 	) -> Result<Value> {
-		if run.agent_id != aidash_domain::tool::conductor::ID
-			|| run.agent_version != aidash_domain::tool::conductor::VERSION
+		let participant = aidash_domain::topology::team::TOOLS.contains(&op)
+			&& run.is_local(f.config.deployment.as_str());
+		let settlement = op == "settle_node_completion";
+		if !participant
+			&& !settlement
+			&& (run.agent_id != aidash_domain::tool::conductor::ID
+				|| run.agent_version != aidash_domain::tool::conductor::VERSION)
 		{
 			return Err(Error::Forbidden);
 		}
@@ -414,7 +417,7 @@ impl WorkerAuthority {
 		let local = if run.is_local(f.config.deployment.as_str()) {
 			run
 		} else {
-			if !aidash_domain::tool::conductor::TEAM_TOOLS.contains(&op) {
+			if !settlement && !aidash_domain::tool::conductor::TEAM_TOOLS.contains(&op) {
 				return Err(Error::Forbidden);
 			}
 			let root = crate::apps::workspaces::repositories::conducted::received_root(
@@ -431,16 +434,29 @@ impl WorkerAuthority {
 			};
 			&received
 		};
-		let result = invoke(&mut access, f, local, op, input, key).await;
+		let result = if settlement {
+			teams::settle(&mut access, f, local, serde_json::from_value(input)?).await
+		} else if participant {
+			teams::participate(&mut access, f, local, op, input, key).await
+		} else {
+			invoke(&mut access, f, local, op, input, key).await
+		};
 		let mut output = access.finish(result).await?;
-		if let Some(dispatch) = output.as_object_mut().and_then(|o| o.remove("dispatch")) {
+		let dispatches: Vec<Value> = serde_json::from_value(
+			output
+				.as_object_mut()
+				.and_then(|o| o.remove("dispatch"))
+				.unwrap_or_else(|| json!([])),
+		)?;
+		for dispatch in dispatches {
 			let node = dispatch["node"].as_str().ok_or(Error::Forbidden)?;
 			let model = serde_json::from_value(dispatch["model"].clone())?;
-			let child = serde_json::from_value(output["task_id"].clone())?;
+			let child = serde_json::from_value(dispatch["task_id"].clone())?;
 			if run.is_local(f.config.deployment.as_str()) {
 				drop(lease);
 				self.delegate_selected(f, run, child, node, &nodes::executor(), Some(&model))
 					.await?;
+				lease = self.access.write().await;
 			} else {
 				let repository = crate::apps::identity::repositories::home_execution::Repository {
 					runtime: f.clone(),
@@ -570,7 +586,14 @@ async fn invoke(
 	if op == "topology_check" || !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
 	}
-	if let [Participant::Node { node, role, .. }] = doc.participants.as_slice() {
+	let workers: Vec<_> = doc
+		.participants
+		.iter()
+		.filter(|p| !matches!(p, Participant::Person { .. }))
+		.collect();
+	if let [Participant::Node { node, role, .. }] = workers.as_slice()
+		&& saved.as_ref().is_none_or(|s| !s.runtime.is_team())
+	{
 		if op == "work_handoff" {
 			let target = aidash_domain::nodes::NodeAddress::parse(node)?;
 			let instruction = input["instruction"]
@@ -579,7 +602,7 @@ async fn invoke(
 			let (child, selection) =
 				nodes::handoff(access, f, run, &task, &target, key, instruction, role).await?;
 			return Ok(
-				json!({"task_id":child.id,"wait_seconds":3600,"dispatch":{"node":target,"model":selection}}),
+				json!({"task_id":child.id,"wait_seconds":3600,"dispatch":[{"task_id":child.id,"node":target,"model":selection}]}),
 			);
 		}
 		if op != "topology_apply" {
@@ -596,7 +619,7 @@ async fn invoke(
 			};
 			let prior = manager.lock(old).await?.ok_or(Error::Forbidden)?;
 			if manager
-				.member_has_active_work(&prior, &prior.leader)
+				.member_has_active_work(&prior, prior.leader.as_ref().ok_or(Error::Forbidden)?)
 				.await? || prior_has_pending_draft(&mut manager, &prior, saved.as_ref()).await?
 			{
 				return Err(Error::Conflict(
@@ -609,7 +632,16 @@ async fn invoke(
 		return nodes::apply(access, run.thread_id, saved.as_ref(), &input, doc, key).await;
 	}
 	nodes::require_idle_on_change(access, &task, saved.as_ref(), &doc).await?;
-	let team = team.ok_or(Error::Forbidden)?;
+	if doc
+		.participants
+		.iter()
+		.filter(|seat| !matches!(seat, Participant::Person { .. }))
+		.count()
+		> 1 || saved.as_ref().is_some_and(|s| s.runtime.is_team())
+	{
+		return teams::conduct(access, f, run, &task, doc, team, saved, op, &input, key).await;
+	}
+	let team = team.into_values().next().ok_or(Error::Forbidden)?;
 	let draft_member = team.draft.as_ref().map(|_| team.agent.clone());
 	let mut management = Management {
 		draft: team.draft,
@@ -657,8 +689,8 @@ async fn invoke(
 		Some(ref state) if input["revision"].as_i64() == Some(state.revision) => {
 			let old_id = state.subnode.ok_or(Error::Forbidden)?;
 			let old = management.lock(old_id).await?.ok_or(Error::Forbidden)?;
-			let same_member =
-				old.leader == team.agent && state.document.entry_points == doc.entry_points;
+			let same_member = old.leader.as_ref() == Some(&team.agent)
+				&& state.document.entry_points == doc.entry_points;
 			if old.state == aidash_domain::subnodes::State::Active && same_member {
 				let node = management.access.node_resource(&run.node).await?;
 				management
@@ -684,7 +716,11 @@ async fn invoke(
 			} else if old.state == aidash_domain::subnodes::State::Active {
 				let pending_draft =
 					prior_has_pending_draft(&mut management, &old, Some(state)).await?;
-				if pending_draft || management.member_has_active_work(&old, &old.leader).await? {
+				if pending_draft
+					|| management
+						.member_has_active_work(&old, old.leader.as_ref().ok_or(Error::Forbidden)?)
+						.await?
+				{
 					return Err(Error::Conflict(
 						"A Participant with unfinished work cannot be removed.".into(),
 					));
@@ -705,13 +741,13 @@ async fn invoke(
 		id
 	} else {
 		let input = Create {
-			leader: team.agent.clone(),
-			members: vec![team.agent],
+			leader: Some(team.agent.clone()),
+			members: vec![team.agent.clone()],
 			allowance: team.allowance.clone(),
 			title: Some(task.title.clone()),
 		};
 		let node_address = format!("{}/{}", management.access.node_id, run.node);
-		let member = format!("{}@{}", input.leader.id, input.leader.version);
+		let member = format!("{}@{}", team.agent.id, team.agent.version);
 		let mut creation = Creation {
 			access: &mut *management.access,
 			federation: f,
@@ -729,15 +765,24 @@ async fn invoke(
 		revision,
 		subnode: Some(subnode),
 		key: key.into(),
+		runtime: Default::default(),
 	};
 	native::query(
 		&Query::update()
 			.table(Alias::new("threads"))
-			.value(Alias::new("topology"), serde_json::to_value(value)?)
+			.value(Alias::new("topology"), serde_json::to_value(&value)?)
 			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(&mut **management.access.tx)
 	.await?;
+	f.store
+		.event(
+			&mut management.access.tx,
+			Some(run.thread_id),
+			"topology.updated",
+			json!({"revision":revision,"document":value.document,"request":input.get("request")}),
+		)
+		.await?;
 	Ok(json!({"revision":revision,"violations":[]}))
 }

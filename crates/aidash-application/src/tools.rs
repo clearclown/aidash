@@ -637,7 +637,7 @@ impl Builtin {
 				let allowance = serde_json::from_value(input["allowance"].clone())
 					.map_err(|error| Error::Invalid(error.to_string()))?;
 				let create = crate::subnodes::Create {
-					leader,
+					leader: Some(leader),
 					members,
 					allowance,
 					title: input["title"].as_str().map(str::to_owned),
@@ -1029,7 +1029,9 @@ impl Builtin {
 			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify" => {
 				ctx.operations.duty(key, self.name, input).await
 			}
-			op if aidash_domain::tool::conductor::TOOLS.contains(&op) => {
+			op if aidash_domain::tool::conductor::TOOLS.contains(&op)
+				|| aidash_domain::topology::team::TOOLS.contains(&op) =>
+			{
 				ctx.operations.conduct(op, input, key).await
 			}
 			op if aidash_domain::tool::configurator::TOOLS.contains(&op) => {
@@ -1374,6 +1376,7 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 		.into_iter()
 		.chain(configurator::builtins())
 		.chain(conductor::builtins())
+		.chain(conductor::team_tools())
 		.map(|t| (t.name.to_owned(), t))
 		.collect()
 }

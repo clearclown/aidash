@@ -3620,7 +3620,10 @@ connection: None,
 					return Ok(());
 				}
 				if let FrameworkResult::Wait(seconds) = framework && !resumed_operation {
-					let seconds = if run.agent_id == aidash_domain::tool::conductor::ID && call.name == "work_handoff" {
+					let seconds = if output["team_wait"] == true && (call.name=="work_handoff" || aidash_domain::topology::team::TOOLS.contains(&call.name.as_str())) {
+                        run.recovery.team_wait=true;
+                        3600
+                    } else if run.agent_id == aidash_domain::tool::conductor::ID && call.name == "work_handoff" {
 						run.recovery.handoff_task = Some(serde_json::from_value(output["task_id"].clone())?);
 						3600
 					} else if call.arguments.get("seconds").is_none() {
@@ -3840,11 +3843,32 @@ connection: None,
 				run.state = match waiting {
 					WaitingState::Dependencies { resume, .. } => RunState::Ready(resume),
 					WaitingState::TaskWait { wake_at, cursor, mut resume } => {
-						let inputs = store.run_inputs(run.id).await?;
-						let observed = match &resume { ResumeState::ToolCall(state) => state.included_input_seq, _ => run.observed_input_seq };
+						let mut inputs = store.run_inputs(run.id).await?;
+                        if run.recovery.team_wait {
+                            let mut routed=false;
+                            for msg in &inputs {
+                                if msg.seq>run.recovery.routed_node_seq && let Some(task)=msg.idempotency_key.strip_prefix(aidash_domain::run_input::NODE_COMPLETION_PREFIX).and_then(|id|Uuid::parse_str(id).ok()) {
+                                    home.settle_node_completion(run,task).await?;
+                                    run.recovery.routed_node_seq=msg.seq;
+                                    routed=true;
+                                }
+                            }
+                            if routed {inputs=store.run_inputs(run.id).await?;}
+                        }
+                        let observed = match &resume { ResumeState::ToolCall(state) => state.included_input_seq, _ => run.observed_input_seq };
 						let input = inputs.last().is_some_and(|input| input.seq > observed);
 						let ThreadEvents { mut events, dropped } = store.workspace_events(run, cursor).await?;
 						let mut returned = None;
+                        if run.recovery.team_wait {
+                            let wake=inputs.iter().any(|msg| msg.seq>observed && (msg.idempotency_key.starts_with("team-notice:") || msg.idempotency_key.starts_with(aidash_domain::run_input::NODE_QUESTION_PREFIX) || !msg.is_data));
+                            if !wake {
+                                let latest=events.last().map_or(cursor,|e|e.generation);
+                                run.state=RunState::Waiting(Box::new(WaitingState::TaskWait {wake_at:chrono::Utc::now()+chrono::Duration::hours(1),cursor:latest,resume}));
+                                store.save_run(run,token,"execution.waiting_for_team").await?;
+                                return Ok(());
+                            }
+                            run.recovery.team_wait=false;
+                        }
 						if let Some(child) = run.recovery.handoff_task {
 							let latest = events.last().map_or(cursor, |e| e.generation);
 							events.retain(|event| event.task_id == child && matches!(event.status.as_str(),"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));

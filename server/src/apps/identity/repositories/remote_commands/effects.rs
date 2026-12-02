@@ -16,6 +16,30 @@ use reinhardt::query::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 impl Scope<'_> {
+	async fn notify_node_completion(&mut self, task: Uuid, owner: &str) -> NativeResult<()> {
+		let Some(asking) = super::humans::asking_run(&mut **self.access.tx, task).await? else {
+			return Ok(());
+		};
+		let sender = self
+			.runtime
+			.store
+			.run(&self.access.tenancy()?, asking)
+			.await?;
+		let limit = self.runtime.run_message_limit(&sender).await?;
+		let key = format!("{}{task}", aidash_domain::run_input::NODE_COMPLETION_PREFIX);
+		self.runtime
+			.store
+			.accept_run_message_in(
+				self.access.tx.as_mut(),
+				asking,
+				owner,
+				"Node work ended.",
+				&key,
+				limit,
+			)
+			.await?;
+		Ok(())
+	}
 	/// Lock the Task before closing its journal, as requester and lifecycle cancels do.
 	async fn close_run_questions(
 		&mut self,
@@ -208,7 +232,8 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
                         let sender=store.run(&self.access.tenancy()?,asking).await?;
                         let limit=self.runtime.run_message_limit(&sender).await?;
                         let key=format!("{}{grant}:{}", aidash_domain::run_input::NODE_QUESTION_PREFIX,request.id);
-                        let note=json!({"kind":"node_question","prompt":prompt,"question":{"task":task.id,"grant":grant,"request":request.id},"reply_tool":"work_handoff"});
+                        let reply_tool=if sender.agent_id==aidash_domain::tool::conductor::ID {"work_handoff"} else {"work_return"};
+ let note=json!({"kind":"node_question","prompt":prompt,"question":{"task":task.id,"grant":grant,"request":request.id},"reply_tool":reply_tool});
                         store.accept_run_message_in(self.access.tx.as_mut(),asking,owner,&note.to_string(),&key,limit).await?;
                     }
                     store
@@ -264,7 +289,8 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 							.transition_in(&mut self.access.tx, task.id, revision, owner, next)
 							.await?
 					};
-					if let Some(reason) = reason {
+					if next.is_terminal(){self.notify_node_completion(task.id,owner).await?;}
+ if let Some(reason) = reason {
 						store
 							.event(
 								&mut self.access.tx,
@@ -330,7 +356,8 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 						self.record_output(grant, task.thread_id, "attachment", *attachment)
 							.await?;
 					}
-					(json!(message), Some(message.message_id))
+					self.notify_node_completion(task.id,owner).await?;
+                    (json!(message), Some(message.message_id))
 				}
 				Effect::CreateTask { task: new } => {
 					let value = store

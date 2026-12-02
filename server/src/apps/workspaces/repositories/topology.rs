@@ -19,7 +19,8 @@ use uuid::Uuid;
 pub(crate) struct ThreadDetail {
 	#[serde(flatten)]
 	pub snapshot: ThreadSnapshot,
-	pub card_number: i64,
+	#[schemars(required)]
+	pub card_number: Option<i64>,
 	pub from_another_node: bool,
 	pub conducted: bool,
 }
@@ -96,6 +97,8 @@ pub(crate) struct CardTopology {
 	pub conductor: Option<Conductor>,
 	pub topology: Option<TeamDocument>,
 	pub participants: Vec<Participant>,
+	pub thread_ids: std::collections::BTreeMap<String, Uuid>,
+	pub can_write: bool,
 }
 
 pub(super) fn root_execution(task: Uuid) -> reinhardt::query::SimpleExpr {
@@ -231,6 +234,8 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		conductor: None,
 		topology: None,
 		participants: vec![],
+		thread_ids: Default::default(),
+		can_write: access.allowed(id, "message.create").await?,
 	};
 	if !conducted {
 		return Ok(card);
@@ -263,42 +268,61 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 			&Query::select()
 				.column(ColumnRef::Asterisk)
 				.from(Alias::new("tasks"))
-				.and_where(Expr::col("thread_id").eq(Expr::value(team_thread)))
+				.and_where(
+					Expr::col("thread_id")
+						.eq(Expr::value(team_thread))
+						.or(Expr::col("id")
+							.is_in(saved.runtime.node_tasks.keys().copied().map(Expr::value))),
+				)
 				.order_by(Alias::new("created_at"), Order::Desc)
 				.order_by(Alias::new("id"), Order::Desc)
 				.to_string(PostgresQueryBuilder),
 		)
 		.fetch_all(&mut **access.tx)
 		.await?;
-		let mut current = None;
-		let mut latest_state = None;
-		let mut ids = Vec::new();
-		for task in tasks {
-			if (saved.subnode.is_some() || task.parent_id.is_some())
-				&& access.task_visible(&task).await?
-			{
-				let work = runs(access, task.id).await?;
-				if latest_state.is_none() || (current.is_none() && !task.status.is_terminal()) {
-					latest_state = Some(state(access, work.first()).await?);
-				}
-				if current.is_none() && !task.status.is_terminal() {
-					current = Some(Work {
-						id: task.id,
-						title: task.title,
-						status: task.status,
-					});
-				}
-				ids.extend(work.into_iter().map(|r| r.id));
+		for (name, thread) in &saved.runtime.links {
+			if access.allowed(*thread, "thread.read").await? {
+				card.thread_ids.insert(name.clone(), *thread);
 			}
 		}
-		if let Some(person) = saved.document.participants.iter().find(|p| {
-			matches!(
-				p,
-				aidash_domain::topology::Participant::Agent { .. }
-					| aidash_domain::topology::Participant::Draft { .. }
-					| aidash_domain::topology::Participant::Node { .. }
-			)
-		}) {
+		for person in saved
+			.document
+			.participants
+			.iter()
+			.filter(|p| !matches!(p, aidash_domain::topology::Participant::Person { .. }))
+		{
+			let member = saved.runtime.members.get(person.id());
+			let mut current = None;
+			let mut latest_state = None;
+			let mut ids = Vec::new();
+			for task in
+				tasks.iter().filter(
+					|task| match (member, saved.runtime.node_tasks.get(&task.id)) {
+						(Some(m), _) => m.task == task.id,
+						(None, Some(id)) => id == person.id(),
+						(None, None) => {
+							saved.runtime.members.is_empty() && saved.runtime.node_tasks.is_empty()
+						}
+					},
+				) {
+				if (saved.subnode.is_some() || task.parent_id.is_some())
+					&& access.task_visible(task).await?
+				{
+					let work = runs(access, task.id).await?;
+					if latest_state.is_none() || (current.is_none() && !task.status.is_terminal()) {
+						latest_state = Some(state(access, work.first()).await?);
+					}
+					if current.is_none() && !task.status.is_terminal() {
+						current = Some(Work {
+							id: task.id,
+							title: task.title.clone(),
+							status: task.status,
+						});
+					}
+					ids.extend(work.into_iter().map(|r| r.id));
+				}
+			}
+
 			card.participants.push(Participant {
 				id: person.id().into(),
 				state: latest_state.unwrap_or(State::Asleep),

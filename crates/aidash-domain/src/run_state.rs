@@ -569,6 +569,10 @@ pub struct RecoveryState {
 	/// The single Entry Point Task whose return may wake this Conductor.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub handoff_task: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub team_wait: bool,
+	#[serde(default)]
+	pub routed_node_seq: i64,
 	/// Fingerprint of remote terminal child Tasks observed before inference.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub remote_task_fingerprint: Option<String>,

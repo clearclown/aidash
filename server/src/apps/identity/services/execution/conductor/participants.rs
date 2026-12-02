@@ -282,12 +282,16 @@ async fn ask(
 		.await?;
 		let caller = format!("{}@{}", run.agent_id, run.agent_version);
 		let permitted = saved.document.participants.iter().any(|seat| {
-			let matches_member = match seat {
-				Participant::Agent { agent, .. } => agent == &caller,
-				Participant::Draft { .. } => saved.draft_member.as_ref().is_some_and(|agent| {
-					agent.id == run.agent_id && agent.version == run.agent_version
-				}),
-				_ => false,
+			let matches_member = if let Some(m) = saved.runtime.members.get(seat.id()) {
+				m.run == Some(run.id) && m.task == run.task_id
+			} else {
+				match seat {
+					Participant::Agent { agent, .. } => agent == &caller,
+					Participant::Draft { .. } => saved.draft_member.as_ref().is_some_and(|agent| {
+						agent.id == run.agent_id && agent.version == run.agent_version
+					}),
+					_ => false,
+				}
 			};
 			matches_member
 				&& saved.document.threads.iter().any(|thread| {

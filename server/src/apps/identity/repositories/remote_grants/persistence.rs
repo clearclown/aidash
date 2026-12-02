@@ -158,10 +158,16 @@ impl GrantScope for Scope {
 			&& route.path.len() > 2
 		{
 			// An onward Grant is usable only while the receiving Run that issued it still holds its parent Grant.
+			let parent_run =
+				crate::apps::execution::repositories::operations::remote_tools::bounding_run(
+					self.access.tx.as_mut(),
+					route.asking_run,
+				)
+				.await?;
 			let run = self
 				.runtime
 				.store
-				.run(&self.access.tenancy()?, route.asking_run)
+				.run(&self.access.tenancy()?, parent_run)
 				.await?;
 			let (parent, _) = Box::pin(crate::authorization::peer::admission::worker_lease(
 				&self.runtime,

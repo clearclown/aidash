@@ -354,3 +354,82 @@ fn composition_arity_matches_the_guide_and_schema() {
 		}
 	}
 }
+
+#[test]
+fn routed_star_returns_to_each_asker_and_chain_keeps_the_conductors_address() {
+	for star in [true, false] {
+		let ids = ["lead", "second", "third"];
+		let mut doc = one();
+		doc["participants"] = json!(ids.map(agent));
+		doc["entry_points"] = json!(["lead"]);
+		doc["exit_points"] = if star {
+			json!(["lead"])
+		} else {
+			json!(["third"])
+		};
+		doc["shape"] = if star {
+			json!({"star":{"hub":"lead","spokes":["second","third"]},"why":"standard"})
+		} else {
+			json!({"chain":ids,"why":"standard"})
+		};
+		doc["threads"] = json!(
+			(1..3)
+				.map(|i| {
+					let a = if star { "lead" } else { ids[i - 1] };
+					let b = ids[i];
+					let mut l = link();
+					l["id"] = json!(format!("to-{b}"));
+					l["participants"] = json!([a, b]);
+					l["writers"] = json!([a, b]);
+					l[if star { "ask" } else { "pass" }] = json!([[a, b]]);
+					l
+				})
+				.collect::<Vec<_>>()
+		);
+		let doc = parse(&doc.to_string(), &STAGE_TWO).unwrap();
+		let mut work = team::Work::default();
+		let wake = work.handoff(&doc, "request").unwrap();
+		assert_eq!(wake[0].recipient.as_deref(), Some("lead"));
+		assert!(work.ask(&doc, "lead", "absent", "third", "bypass").is_err());
+		if star {
+			for id in &ids[1..] {
+				assert_eq!(
+					work.ask(&doc, "lead", &format!("to-{id}"), id, "research")
+						.unwrap()[0]
+						.recipient
+						.as_deref(),
+					Some(*id)
+				);
+				assert!(work.answer(&doc, "lead", "too early").is_err());
+				assert_eq!(
+					work.answer(&doc, id, "found").unwrap()[0]
+						.recipient
+						.as_deref(),
+					Some("lead")
+				);
+			}
+			assert_eq!(
+				work.answer(&doc, "lead", "combined").unwrap()[0].recipient,
+				None
+			);
+		} else {
+			assert!(work.answer(&doc, "lead", "too early").is_err());
+			assert_eq!(
+				work.pass(&doc, "lead", "draft").unwrap()[0]
+					.recipient
+					.as_deref(),
+				Some("second")
+			);
+			assert_eq!(
+				work.pass(&doc, "second", "edited").unwrap()[0]
+					.recipient
+					.as_deref(),
+				Some("third")
+			);
+			assert_eq!(
+				work.answer(&doc, "third", "complete").unwrap()[0].recipient,
+				None
+			);
+		}
+	}
+}

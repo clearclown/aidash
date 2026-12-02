@@ -115,6 +115,7 @@ pub(super) async fn apply(
 		document,
 		revision,
 		subnode: None,
+		runtime: Default::default(),
 		draft_member: None,
 		key: key.into(),
 	};
@@ -130,6 +131,7 @@ pub(super) async fn apply(
 	Ok(json!({"revision":revision,"violations":[]}))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handoff(
 	access: &mut Access,
 	f: &Federation,
@@ -141,7 +143,7 @@ pub(super) async fn handoff(
 	role: &str,
 ) -> Result<(Task, TaskModel)> {
 	let model = inspect(access, f, run, target).await?;
-	let prior = arrival(access, run.thread_id).await?;
+	let prior = arrival(access, root.thread_id).await?;
 	let goal = root.goal.as_deref().ok_or(Error::Forbidden)?;
 	let route = NodeHandoff::to_node(
 		prior.as_ref(),
@@ -157,7 +159,7 @@ pub(super) async fn handoff(
 		goal: Some(goal.into()),
 		requirements: json!({}),
 		dependencies: vec![],
-		parent_id: Some(root.id),
+		parent_id: Some(run.task_id),
 	};
 	let task = aidash_application::authorization::worker_tasks::create_task(
 		&mut crate::bootstrap::worker_task_scope(f, access),

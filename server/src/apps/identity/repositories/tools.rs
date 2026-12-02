@@ -131,9 +131,37 @@ impl AgentToolScope for Scope<'_> {
 		if members.is_empty() {
 			return Err(aidash_application::Error::Forbidden);
 		}
+		let mut allowance = serde_json::from_value(row.allowance.0)?;
+		let mut routed = None;
+		if row.creator_agent_id == aidash_domain::tool::conductor::ID {
+			let root: Option<Uuid> = crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("card_thread_id"))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col("id").eq(Expr::value(self.run.thread_id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut **self.access.tx)
+			.await?;
+			if let Some(root) = root
+				&& let Some(saved) =
+					crate::authorization::execution::conductor::saved(&mut self.access, root)
+						.await? && !saved.runtime.members.is_empty()
+			{
+				let (id, member) = saved
+					.runtime
+					.members
+					.iter()
+					.find(|(_, m)| m.run == Some(self.run.id) && m.task == self.run.task_id)
+					.ok_or(aidash_application::Error::Forbidden)?;
+				allowance = member.allowance.clone();
+				routed = Some(aidash_domain::topology::team::tools(&saved.document, id));
+			}
+		}
 		Ok(Some(
 			aidash_application::ports::authorization::tools::MemberAuthority {
-				allowance: serde_json::from_value(row.allowance.0)?,
+				allowance,
+				routed,
 				conducted: row.creator_agent_id == aidash_domain::tool::conductor::ID,
 			},
 		))
