@@ -369,7 +369,7 @@ pub(super) async fn conduct(
 		)
 		.scalar_one(&mut **management.access.tx)
 		.await?;
-		park(management.access, receiver).await?;
+		park(management.access, f, receiver).await?;
 		members.insert(
 			id,
 			Member {
@@ -444,7 +444,7 @@ fn content<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
 		.ok_or_else(|| Error::Invalid(format!("A nonempty {key} is required.")))
 }
 
-async fn park(access: &mut Access, id: Uuid) -> Result<()> {
+async fn park(access: &mut Access, f: &Federation, id: Uuid) -> Result<()> {
 	use aidash_domain::run_state::{ReadyState, ResumeState, RunState, WaitingState};
 	let waiting = RunState::Waiting(Box::new(WaitingState::TaskWait {
 		wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
@@ -469,6 +469,15 @@ async fn park(access: &mut Access, id: Uuid) -> Result<()> {
 	)
 	.execute(&mut **access.tx)
 	.await?;
+	f.store
+		.run_event(
+			&mut access.tx,
+			id,
+			Some(run.thread_id),
+			"execution.waiting_for_team",
+			json!({"run_id":id, "task_id":run.task_id,"phase":"WAITING"}),
+		)
+		.await?;
 	Ok(())
 }
 
@@ -489,8 +498,12 @@ async fn deliver(
 		let receiver = RunInput::locked_run(&mut **access.tx, id).await?;
 		let limit = f.run_message_limit(&receiver).await?;
 		let content = notice.messages.join("\n\n");
-		let prefix = if wake { "team-notice" } else { "team-context" };
-		let key = format!("{prefix}:{}:{key}:{i}", sender.id);
+		let prefix = if wake {
+			aidash_domain::run_input::TEAM_NOTICE_PREFIX
+		} else {
+			aidash_domain::run_input::TEAM_CONTEXT_PREFIX
+		};
+		let key = format!("{prefix}{}:{key}:{i}", sender.id);
 		let source = receiver.thread_id;
 		let (message, _) = Message::append_keyed(
 			&mut **access.tx,

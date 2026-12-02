@@ -3851,11 +3851,21 @@ connection: None,
                             let failed = events.iter().any(|event| run.recovery.team_tasks.contains(&event.task_id)
                                 && matches!(event.status.as_str(), "COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
                             let wake = failed || inputs.iter().any(|msg| msg.seq > observed
-                                && (msg.idempotency_key.starts_with("team-notice:") || !msg.is_data));
+                                && msg.wakes_team());
                             if !wake {
-                                let latest=events.last().map_or(cursor,|e|e.generation);
-                                run.state=RunState::Waiting(Box::new(WaitingState::TaskWait {wake_at:chrono::Utc::now()+chrono::Duration::hours(1),cursor:latest,resume}));
-                                store.save_run(run,token,"execution.waiting_for_team").await?;
+                                let latest = events.last().map_or(cursor, |e| e.generation);
+                                let scanned = inputs.last().map_or(observed, |last| last.seq.max(observed));
+                                if let ResumeState::ToolCall(state) = &mut resume {
+                                    state.included_input_seq = scanned;
+                                }
+                                run.observed_input_seq = run.observed_input_seq.max(scanned);
+                                run.recovery.thread_event_cursor = Some(latest);
+                                run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+                                    wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+                                    cursor: latest,
+                                    resume,
+                                }));
+                                store.save_run(run, token, "execution.waiting_for_team").await?;
                                 return Ok(());
                             }
                             run.recovery.team_wait = false;
@@ -3864,7 +3874,7 @@ connection: None,
 						if let Some(child) = run.recovery.handoff_task {
 							let latest = events.last().map_or(cursor, |e| e.generation);
 							events.retain(|event| event.task_id == child && matches!(event.status.as_str(),"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
-							let person_input = inputs.iter().any(|msg| msg.seq > observed && (!msg.is_data || msg.idempotency_key.starts_with("team-notice:")));
+							let person_input = inputs.iter().any(|msg| msg.seq > observed && msg.wakes_team());
 							if !person_input && events.is_empty() {
 								if let ResumeState::ToolCall(state) = &mut resume {
 									state.included_input_seq = inputs.last().map_or(observed,|last| last.seq.max(observed));
