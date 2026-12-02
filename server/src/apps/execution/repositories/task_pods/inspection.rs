@@ -8,7 +8,7 @@ use futures_util::{StreamExt as _, stream};
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct LayerUsage {
 	pub task_id: Uuid,
-	/// The filesystem measurement is unavailable while its Pod is stopped.
+	/// Allocated PVC bytes, absent if the measurement could not be obtained.
 	pub used_bytes: Option<u64>,
 	pub may_clear: bool,
 }
@@ -36,19 +36,17 @@ pub(crate) async fn list(
 		} else {
 			false
 		};
-		layers.push((binding, pod.tenant, pod.state == "running", may_clear));
+		layers.push((binding, pod.tenant, may_clear));
 	}
 	let mut results: Vec<_> = stream::iter(layers)
-		.map(|(binding, tenant, running, may_clear)| async move {
+		.map(|(binding, tenant, may_clear)| async move {
 			let task_id = binding.fence.task_id;
-			let used_bytes = if running {
+			let used_bytes = {
 				bound_runner(store, &tenant, binding)
 					.await?
 					.scratch_bytes(space)
 					.await
 					.ok()
-			} else {
-				None
 			};
 			Ok::<_, Error>(LayerUsage {
 				task_id,
@@ -65,7 +63,7 @@ pub(crate) async fn list(
 	Ok(results)
 }
 
-async fn task_info(
+pub(super) async fn task_info(
 	tx: &mut dyn TransactionExecutor,
 	task: Uuid,
 	lock: bool,

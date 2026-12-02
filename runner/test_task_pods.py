@@ -569,3 +569,76 @@ def test_layer_manifest_pages_preserve_snapshot_ranges_and_whiteouts(tmp_path):
         for i, entry in enumerate(page['entries'] + last['entries'][:1]):
             source.seek(entry['offset'])
             assert int.from_bytes(source.read(entry['size']), 'big') == i
+
+
+class TaskLayerFoldTests(TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+
+    def test_prune_uses_completion_content_and_keeps_private_and_system_data(self):
+        from layer_checkpoint import prune_layer
+        files = {
+            'work/shared/accepted': b'published', 'work/shared/edited': b'later',
+            'work/shared/conflict': b'mine', 'work/threads/t/ignored': b'private',
+            'work/threads/t/build/object': b'regenerable', 'etc/tool': b'installed',
+        }
+        for name, data in files.items():
+            path = self.root / 'upper' / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        receipt = {'shared/accepted': sha(b'published'), 'shared/edited': sha(b'earlier')}
+        for _ in range(2):
+            prune_layer(self.root, io.BytesIO(json.dumps(receipt).encode()))
+        for name, data in files.items():
+            path = self.root / 'upper' / name
+            if name in ('work/shared/accepted', 'work/threads/t/build/object'):
+                self.assertFalse(path.exists())
+            else:
+                self.assertEqual(path.read_bytes(), data)
+
+    def test_parent_patch_replay_preserves_later_edits(self):
+        from task_layer import apply_patch
+        cache, volume, work = [self.root / path for path in ('cache', 'volume', 'merged')]
+        volume.mkdir()
+        work.mkdir()
+        (work / 'removed').touch()
+        data = b'child result'
+        content = sha(data)
+        version = {'id': str(uuid4()), 'digest': sha(b'patch')}
+        source = cache / version['digest'] / 'work'
+        (source / 'files').mkdir(parents=True)
+        (source / 'files' / content).write_bytes(data)
+        (source / 'paths.json').write_text(json.dumps({'threads/t/new': content, 'removed': None}))
+        apply_patch(volume, work, cache, version)
+        output = work / 'threads/t/new'
+        self.assertEqual(output.read_bytes(), data)
+        self.assertFalse((work / 'removed').exists())
+        output.write_bytes(b'parent edit')
+        apply_patch(volume, work, cache, version)
+        self.assertEqual(output.read_bytes(), b'parent edit')
+
+    def test_child_keeps_frozen_system_files_and_uses_its_pinned_work_manifest(self):
+        import os
+        from task_layer import inherited_lower
+        cache, volume = self.root / 'cache', self.root / 'volume'
+        volume.mkdir()
+        base, inherited = sha(b'base'), sha(b'parent snapshot')
+        source = cache / inherited / 'work'
+        (source / 'files').mkdir(parents=True)
+        (cache / base / 'work').mkdir(parents=True)
+        data = b'frozen system'
+        content = sha(data)
+        (source / 'files' / content).write_bytes(data)
+        (cache / base / 'work' / 'readme').write_bytes(b'current work')
+        meta = dict(mode=0o640, uid=os.getuid(), gid=os.getgid(), mtime=12, xattrs={})
+        layout = {
+            'etc/setting': dict(meta, kind='file', digest=content),
+            'work/readme': dict(meta, kind='file', digest=content),
+        }
+        (source / 'layout.json').write_text(json.dumps(layout))
+        result = inherited_lower(volume, cache, {'digest': inherited}, base)
+        self.assertEqual((result / 'etc/setting').read_bytes(), data)
+        self.assertEqual((result / 'work/readme').read_bytes(), b'current work')
+        self.assertEqual((result / 'etc/setting').stat().st_mode & 0o777, 0o640)

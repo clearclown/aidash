@@ -69,6 +69,10 @@ pub struct TaskLayer {
 	pub boot_patch: Option<Json<Value>>,
 	#[field(null = true)]
 	pub cleanup_receipt: Option<Json<Value>>,
+	#[field(null = true)]
+	pub pruned_generation: Option<i64>,
+	#[field(null = true)]
+	pub prune_retry_at: Option<DateTime<Utc>>,
 	#[field]
 	pub storage_bytes: i64,
 	#[field(field_type = "text", null = true)]

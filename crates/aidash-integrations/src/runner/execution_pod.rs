@@ -30,7 +30,7 @@ fn pod_timeout(path: &str, body: &Value) -> Duration {
 		// Python start/cell cover Kubernetes lookup via kube() (runner/control.py:420).
 		"/v2/python/start" | "/v2/python/cell" => 60,
 		// Pod creation includes the 1800 s readiness wait (runner/execution_pod.py:1017, ADR 0113).
-		"/v2/layer/checkpoint" => 1900,
+		"/v2/layer/checkpoint" | "/v2/layer/prune" | "/v2/files/usage" => 1900,
 		path if path.starts_with("/v2/pods/") => 1900,
 		// The default covers the 45 s kube() deadline (runner/control.py:420).
 		_ => 60,
@@ -207,6 +207,9 @@ impl RunnerHttp {
 						| "/v2/layer/checkpoint"
 						| "/v2/layer/read" | "/v2/layer/manifest"
 						| "/v2/layer/release"
+						| "/v2/layer/prune"
+						| "/v2/layer/prune-chunk"
+						| "/v2/files/usage"
 				);
 			directory.expires_at(binding.fence, cleanup).await?
 		} else {
@@ -706,6 +709,26 @@ impl RunnerHttp {
 		self.at_placement("/v2/layer/checkpoint", &json!({"stint_id":stint}), binding)
 			.await
 	}
+	pub async fn prune_layer(
+		&self,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+		receipt: &Value,
+	) -> Result<()> {
+		use base64::{Engine as _, engine::general_purpose::STANDARD};
+		use sha2::{Digest as _, Sha256};
+		let bytes = serde_json::to_vec(receipt).map_err(aidash_application::Error::from)?;
+		let digest = format!("{:x}", Sha256::digest(&bytes));
+		let mut offset = 0;
+		for chunk in bytes.chunks(1 << 20).chain(std::iter::once(&[][..])) {
+			self.at_placement("/v2/layer/prune-chunk",
+                &json!({"digest": digest, "offset":offset, "data":STANDARD.encode(chunk),"complete":chunk.is_empty()}),binding).await?;
+			offset += chunk.len();
+		}
+		self.at_placement("/v2/layer/prune", &json!({"digest": digest}), binding)
+			.await?;
+		Ok(())
+	}
+
 	pub async fn quiesce_layer(
 		&self,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,

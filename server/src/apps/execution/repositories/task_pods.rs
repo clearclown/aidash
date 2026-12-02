@@ -226,6 +226,8 @@ pub(crate) async fn place(
 			.result_version_id(None)
 			.last_stint_id(None)
 			.cleanup_receipt(None)
+			.pruned_generation(None)
+			.prune_retry_at(None)
 			.patch_version_id(None)
 			.boot_patch(None)
 			.storage_bytes(size.storage_bytes as i64)
@@ -582,6 +584,7 @@ pub(crate) async fn existing(
 }
 
 mod bases;
+pub(crate) mod cleanup;
 pub(crate) mod fold;
 pub(crate) mod inspection;
 mod snapshot;

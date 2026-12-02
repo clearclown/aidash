@@ -6,13 +6,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
-from uuid import UUID
+from uuid import UUID, uuid5
 
 
 def archive(root, output):
@@ -119,11 +120,14 @@ def local_disk(controller, claim):
 
 
 @contextmanager
-def archive_command(controller, name, stint):
+def archive_command(controller, name, stint, action="read-layer"):
     from execution_pod import base_command
 
     backend = controller.backend
+    writable = action == 'prune-layer'
     if controller._get('pod', name):
+        if action != 'read-layer':
+            raise ValueError('offline Task Layer is still mounted')
         args = ['exec', name, '-c', 'execution', '--'] + base_command('checkpoint-layer')
         yield backend.prepare_helper_exec(args)
         return
@@ -151,7 +155,7 @@ def archive_command(controller, name, stint):
             'nodeSelector': config.get('node_selector', {}),
             'tolerations': config.get('tolerations', []),
             'volumes': [
-                {'name': 'layer', 'persistentVolumeClaim': {'claimName': claim, 'readOnly': True}}
+                {'name': 'layer', 'persistentVolumeClaim': {'claimName': claim, 'readOnly': not writable}}
             ],
             'containers': [
                 {
@@ -164,10 +168,10 @@ def archive_command(controller, name, stint):
                         'runAsUser': 0,
                         'readOnlyRootFilesystem': True,
                         'allowPrivilegeEscalation': False,
-                        'capabilities': {'drop': ['ALL'], 'add': ['DAC_READ_SEARCH']},
+                        'capabilities': {'drop': ['ALL'], 'add': ['DAC_OVERRIDE', 'FOWNER'] if writable else ['DAC_READ_SEARCH']},
                     },
                     'volumeMounts': [
-                        {'name': 'layer', 'mountPath': '/task-layer', 'readOnly': True}
+                        {'name': 'layer', 'mountPath': '/task-layer', 'readOnly': not writable}
                     ],
                 }
             ],
@@ -199,6 +203,7 @@ def archive_command(controller, name, stint):
         yield (
             [
                 'exec',
+                '-i',
                 reader,
                 '-c',
                 'reader',
@@ -206,7 +211,7 @@ def archive_command(controller, name, stint):
                 'python3',
                 '-I',
                 '/opt/aidash/layer_checkpoint.py',
-                'read-layer',
+                action,
                 manifest,
                 str(deadline),
             ],
@@ -266,10 +271,77 @@ def manifest_page(data, offset):
     return {'entries': entries, 'next': None}
 
 
+REGENERABLE = frozenset(('node_modules', 'target', '.venv', '__pycache__', 'dist', 'build', '.cache'))
+
+
+def prune_layer(volume, receipt):
+    """Called with the Task stopped and the exclusive layer mounted by this helper."""
+    paths = json.load(receipt)
+    if not isinstance(paths, dict):
+        raise ValueError('invalid Fold cleanup receipt')
+    def visit(parent, prefix):
+        for name in os.listdir(parent):
+            path = prefix + name
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                if name in REGENERABLE:
+                    shutil.rmtree(name, dir_fd=parent)
+                    continue
+                child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                try:
+                    visit(child, path + '/')
+                finally:
+                    os.close(child)
+            elif path in paths:
+                if stat.S_ISCHR(info.st_mode) and info.st_rdev == 0 and paths[path] is None:
+                    os.unlink(name, dir_fd=parent)
+                elif stat.S_ISREG(info.st_mode) and paths[path] is not None:
+                    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent), 'rb') as src:
+                        if hashlib.file_digest(src, 'sha256').hexdigest() == paths[path]:
+                            os.unlink(name, dir_fd=parent)
+        os.fsync(parent)
+    upper = os.open(volume / 'upper', os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            work = os.open('work', os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=upper)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        try:
+            visit(work, '')
+        finally:
+            os.close(work)
+    finally:
+        os.close(upper)
+
+
+def offline_operation(controller, route, request):
+    from control import scratch_resource_name
+    from base_transfer import active_transfer
+    from node_cache import digest
+
+    backend = controller.backend
+    binding = backend.binding
+    name = scratch_resource_name(request['scratch_space_id'])
+    action = 'prune-layer' if route == '/v2/layer/prune' else 'usage-layer'
+    ident = str(uuid5(UUID(binding['layer_id']), action + str(binding['task_generation'])))
+    with archive_command(controller, name, ident, action) as (args, _):
+        if action == 'prune-layer':
+            folder = backend.runner.task_pods.staging(binding)
+            with active_transfer(folder), (folder / digest(request['digest'])).open('rb') as receipt:
+                result = subprocess.run(backend.command + args, env=backend.environment,
+                                        stdin=receipt, capture_output=True, timeout=1800, check=True)
+        else:
+            result = subprocess.run(backend.command + args, env=backend.environment,
+                                    capture_output=True, timeout=60, check=True)
+    return json.loads(result.stdout)
+
+
 def checkpoint(controller, route, request):
     from control import scratch_resource_name
     from runner_journal import save, sync_directory
 
+    if route in ('/v2/layer/prune', '/v2/layer/usage'):
+        return offline_operation(controller, route, request)
     if route == '/v2/layer/quiesce':
         space = request['scratch_space_id']
         now = time.time()
@@ -341,11 +413,17 @@ def checkpoint(controller, route, request):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:2] == ['read-layer']:
+    if sys.argv[1:2] and sys.argv[1] in ('read-layer', 'prune-layer', 'usage-layer'):
         if json.loads(sys.argv[2]) != json.loads(
             os.environ['AIDASH_CHECKPOINT_PLACEMENT']
         ) or time.time() >= int(sys.argv[3]):
             raise SystemExit('stale checkpoint reader generation')
-        archive('/task-layer/upper', sys.stdout.buffer)
+        if sys.argv[1] == 'read-layer':
+            archive('/task-layer/upper', sys.stdout.buffer)
+        else:
+            if sys.argv[1] == 'prune-layer':
+                prune_layer(Path('/task-layer'), sys.stdin.buffer)
+            stats = os.statvfs('/task-layer')
+            print(json.dumps({'bytes': (stats.f_blocks - stats.f_bfree) * stats.f_frsize}))
     else:
         archive('/scratch-system/upper', sys.stdout.buffer)

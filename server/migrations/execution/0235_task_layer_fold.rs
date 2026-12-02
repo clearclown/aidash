@@ -44,6 +44,16 @@ pub(super) fn migration() -> Migration {
 			column: ColumnDefinition::new("inherited_snapshot", FieldType::Jsonb),
 			mysql_options: None,
 		})
+		.add_operation(Operation::AddColumn {
+			table: "execution_task_layers".into(),
+			column: ColumnDefinition::new("pruned_generation", FieldType::BigInteger),
+			mysql_options: None,
+		})
+		.add_operation(Operation::AddColumn {
+			table: "execution_task_layers".into(),
+			column: ColumnDefinition::new("prune_retry_at", FieldType::TimestampTz),
+			mysql_options: None,
+		})
 		.add_operation(Operation::AddConstraintDefinition {
 			table: "execution_task_layers".into(),
 			constraint: Constraint::ForeignKey {

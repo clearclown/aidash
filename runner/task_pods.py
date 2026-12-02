@@ -261,11 +261,21 @@ class TaskPods:
                 )
                 if not same_layer or not (next_generation or pool_claim):
                     raise ExecutionPodError('stale_generation', 'Task Pod placement has changed')
-            if path in ('/v2/base/has', '/v2/base/chunk'):
+            if path in ('/v2/base/has', '/v2/base/chunk', '/v2/layer/prune-chunk'):
                 from base_transfer import receive
 
                 self.confirm(key, body['lease_expires_at'])
                 return receive(self.staging(binding), path, body)
+            if path in ('/v2/files/usage', '/v2/layer/prune'):
+                from control import scratch_resource_name
+                controller = self.controller(binding)
+                allocation = allocation_key(binding)
+                if not controller._get('pod', scratch_resource_name(allocation)):
+                    self.confirm(key, body['lease_expires_at'])
+                    route = '/v2/layer/usage' if path == '/v2/files/usage' else path
+                    return dispatch(controller, route, dict(body, scratch_space_id=allocation))
+                if path == '/v2/layer/prune':
+                    raise ValueError('Task Pod must stop before pruning')
             receipt = None
             if (
                 path in ('/v2/files/clear-status', '/v2/files/clear-thread')

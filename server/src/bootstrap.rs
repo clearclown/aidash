@@ -735,6 +735,14 @@ impl RuntimeTasks {
 								.await
 							{
 								tracing::warn!(%error,"Task Layer checkpoints reconciliation failed");
+                            }
+							if let Err(error) =
+								crate::apps::execution::repositories::task_pods::cleanup::deliver(
+									&store,
+								)
+								.await
+							{
+								tracing::warn!(%error,"Ended Task Layer cleanup failed");
 							}
 						}
 					},
