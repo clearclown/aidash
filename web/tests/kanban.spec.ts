@@ -43,6 +43,7 @@ test("five named columns show Card facts and page independently", async ({
     requests.push(search);
     return route.fulfill({
       json: {
+        duty_stacks: { "daily-report": [card(20, "Daily report", "doing")] },
         planning: { cards: [], next_cursor: null },
         your_turn: { cards: [], next_cursor: null },
         doing: searchParams.has("doing")
@@ -70,6 +71,10 @@ test("five named columns show Card facts and page independently", async ({
     await region.focus();
     await expect(region).toBeFocused();
   }
+  await page.getByText(/daily-report \(1\)/).click();
+  await expect(
+    page.getByRole("button", { name: "T-20 Daily report" }),
+  ).toBeVisible();
   const doing = page.getByRole("region", { name: "Doing" });
   for (const text of [
     "T-12",

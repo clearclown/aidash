@@ -1,5 +1,3 @@
-import { TopologyPicture } from "../topology/picture";
-import type { Topology } from "../topology/document";
 import { uploadFile } from "../uploads";
 import { ProviderToolActivity } from "../provider-tools";
 import { SafetyStopPanel } from "./safety-stop";
@@ -362,15 +360,6 @@ export function OperationsDialog({
                       void submit(() => humanAnswer(request.id, response));
                     }}
                   >
-                    {request.kind === "APPROVAL_REQUIRED" &&
-                      (request as { topology?: Topology }).topology && (
-                        <TopologyPicture
-                          doc={
-                            (request as unknown as { topology: Topology })
-                              .topology
-                          }
-                        />
-                      )}
                     <div className="grid min-w-0 justify-items-start gap-2">
                       <Badge value={request.kind} />
                       <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-foreground [overflow-wrap:anywhere]">

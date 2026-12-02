@@ -279,3 +279,35 @@ test("Registry authoring previews a saved topology and registers the document fo
     .poll(() => body)
     .toMatchObject({ kind: "topology", config: doc });
 });
+test("the Duty history previews its pinned Registry topology", async ({
+  page,
+}) => {
+  await setup(page, { subject: true, locale: "en-US" });
+  const duty = {
+    id: "daily",
+    title: "Daily report",
+    thread_id: "thread-one",
+    mission: "Check reports",
+    procedure: "Review",
+    agent: { id: "researcher", version: "1.0.0" },
+    status: "active",
+    requester: "alice",
+    mine: true,
+    trigger: null,
+    saved_topology: { id: "review", version: "1.0.0" },
+  };
+  await page.route("**/api/duties?scope=mine", (r) =>
+    r.fulfill({ json: [duty] }),
+  );
+  await page.route("**/api/duties/daily", (r) =>
+    r.fulfill({ json: { duty, ticks: [] } }),
+  );
+  await page.route("**/api/registry/review/1.0.0", (r) =>
+    r.fulfill({ json: { kind: "topology", config: doc } }),
+  );
+  await page.goto("/settings?view=schedules");
+  await page.getByRole("button", { name: "Daily report", exact: true }).click();
+  await expect(
+    page.getByRole("list", { name: "Participant lanes" }),
+  ).toContainText("reviewer");
+});
