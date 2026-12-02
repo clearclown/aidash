@@ -391,6 +391,8 @@ class PodManifestTest(unittest.TestCase):
                     'docker_enabled': False}
         config = {'runtime_class': 'aidash-gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64,
                   'namespace': 'aidash-sandbox', 'storage_class': 'fast'}
+        with self.assertRaisesRegex(ValueError, 'Shared Task Pod isolation'):
+            execution_manifests(dict(settings, shared_pod=True), config)
         pvc, pod = execution_manifests(settings, config)
         self.assertEqual(pvc['spec']['resources']['requests']['storage'], str(100 << 30))
         self.assertEqual(pvc['spec']['storageClassName'], 'fast')

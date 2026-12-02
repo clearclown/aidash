@@ -662,6 +662,18 @@ class ChartsTest(unittest.TestCase):
                 with self.subTest(chart=chart, invalid=invalid), self.assertRaises(subprocess.CalledProcessError):
                     render(chart, dict(values, **invalid))
 
+    def test_shared_task_pod_switch_defaults_off_on_server_and_worker(self):
+        for enabled in (False, True):
+            values = dict(self.base)
+            if enabled:
+                values['execution'] = {'pods': {'allowSharedTaskPods': True}}
+            objects = render(self.aidash, values)
+            for role in ('server', 'worker'):
+                env = select(objects, 'Deployment', '-aidash-' + role)['spec']['template']['spec']['containers'][0]['env']
+                with self.subTest(role=role, enabled=enabled):
+                    self.assertEqual(next(v['value'] for v in env if v['name'] == 'AIDASH_SHARED_TASK_PODS_ALLOWED'),
+                                     str(enabled).lower())
+
     def test_execution_pod_v2_configures_separate_docker_runtime_and_claim_permissions(self):
         execution = {'createNamespaces': True, 'sandboxImage': 'sandbox' + DIGEST,
                      'runtimeClass': {'create': True},

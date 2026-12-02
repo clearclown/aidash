@@ -189,6 +189,9 @@ pub(crate) fn pod_settings(
 	}
 	let (ceilings, hosts) = scratch::effective_policy(policy, tenant);
 	let settings = space.settings.effective_for(&ceilings, &hosts);
+	if let Some(reason) = settings.shared_pod_refusal(&ceilings) {
+		return Err(Error::Conflict(reason.to_string()));
+	}
 	if settings.docker_enabled && !ceilings.docker_allowed {
 		return Err(Error::Forbidden);
 	}
@@ -309,6 +312,12 @@ mod tests {
 		assert_eq!(settings.cpu, 2);
 		assert_eq!(settings.memory_bytes, 99);
 		assert_eq!(settings.image, "default-image");
+		space.settings.shared_pod = true;
+		assert!(matches!(
+			pod_settings(&space, "acme", &policy, "default-image"),
+			Err(Error::Conflict(_))
+		));
+		space.settings.shared_pod = false;
 		space.settings.cpu_millis = 999;
 		assert_eq!(
 			pod_settings(&space, "acme", &policy, "default-image")

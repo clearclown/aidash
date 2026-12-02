@@ -381,6 +381,8 @@ def execution_manifests(settings, config):
     from urllib.parse import urlsplit
     from control import scratch_resource_name
 
+    if settings.get('shared_pod', False) is not False:
+        raise ValueError('Shared Task Pod isolation has not been verified')
     name = scratch_resource_name(settings['scratch_space_id'])
     for image in (settings['image'], config['helper_image']):
         if not isinstance(image, str) or not re.search(r'@sha256:[0-9a-f]{64}$', image):

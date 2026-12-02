@@ -186,6 +186,11 @@ impl Config {
 					memory_bytes: node.scratch_memory_bytes,
 					daily_sent_bytes: node.scratch_daily_sent_bytes,
 					daily_received_bytes: node.scratch_daily_received_bytes,
+					shared_pod_refusal: if node.scratch_shared_pods_allowed {
+						aidash_domain::scratch::SharedPodRefusal::IsolationUnverified
+					} else {
+						aidash_domain::scratch::SharedPodRefusal::DeploymentDisabled
+					},
 					docker_allowed: node.scratch_docker_allowed,
 					all_hosts_allowed: node.scratch_all_hosts_allowed,
 				},

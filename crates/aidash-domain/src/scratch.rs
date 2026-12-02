@@ -83,6 +83,8 @@ pub struct ScratchSettings {
 	pub cpu_millis: u32,
 	pub memory_bytes: u64,
 	pub docker_enabled: bool,
+	#[serde(default)]
+	pub shared_pod: bool,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub daily_sent_bytes: Option<u64>,
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -99,6 +101,7 @@ impl Default for ScratchSettings {
 			cpu_millis: 4000,
 			memory_bytes: 16 * GIB,
 			docker_enabled: false,
+			shared_pod: false,
 			daily_sent_bytes: None,
 			daily_received_bytes: None,
 		}
@@ -117,6 +120,8 @@ pub struct ScratchCeilings {
 	pub daily_sent_bytes: u64,
 	pub daily_received_bytes: u64,
 	pub docker_allowed: bool,
+	#[serde(default)]
+	pub shared_pod_refusal: SharedPodRefusal,
 	pub all_hosts_allowed: bool,
 }
 
@@ -129,9 +134,34 @@ impl Default for ScratchCeilings {
 			daily_sent_bytes: 1024 * GIB,
 			daily_received_bytes: 1024 * GIB,
 			docker_allowed: false,
+			shared_pod_refusal: SharedPodRefusal::DeploymentDisabled,
 			all_hosts_allowed: true,
 		}
 	}
+}
+
+/// Deployment policy and isolation qualification are independent requirements.
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	Default,
+	PartialEq,
+	Eq,
+	Serialize,
+	Deserialize,
+	schemars::JsonSchema,
+	thiserror::Error,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedPodRefusal {
+	#[default]
+	#[error("The Deployment operator has disabled shared Task Pods.")]
+	DeploymentDisabled,
+	#[error("Task isolation has not been verified for shared Pods.")]
+	IsolationUnverified,
+	#[error("Docker-mode Scratch Spaces require dedicated Task Pods.")]
+	DockerMode,
 }
 
 impl ScratchCeilings {
@@ -168,6 +198,9 @@ pub enum ScratchSettingsViolation {
 		min: u64,
 		max: u64,
 		deployment_admin_can_raise: bool,
+	},
+	SharedPodUnavailable {
+		reason: SharedPodRefusal,
 	},
 	DockerNotAllowed,
 	InvalidExecutionImage,
@@ -223,6 +256,7 @@ impl fmt::Display for ScratchSettingsRefusal {
 						)?;
 					}
 				}
+				V::SharedPodUnavailable { reason } => write!(f, "{reason}")?,
 				V::DockerNotAllowed => write!(
 					f,
 					"Docker is disabled for this Tenant. Turn it off for this Scratch Space or ask a Deployment Administrator to enable it for the Tenant."
@@ -238,6 +272,14 @@ impl fmt::Display for ScratchSettingsRefusal {
 }
 
 impl ScratchSettings {
+	pub fn shared_pod_refusal(&self, ceilings: &ScratchCeilings) -> Option<SharedPodRefusal> {
+		self.shared_pod.then_some(if self.docker_enabled {
+			SharedPodRefusal::DockerMode
+		} else {
+			ceilings.shared_pod_refusal
+		})
+	}
+
 	/// Default public destinations narrowed by the Tenant's host policy.
 	pub fn for_tenant(tenant_hosts: &HostAllowlist) -> Self {
 		let defaults = default_public_hosts();
@@ -381,6 +423,9 @@ impl ScratchSettings {
 					deployment_admin_can_raise: value > max && value <= hard_max,
 				});
 			}
+		}
+		if let Some(reason) = self.shared_pod_refusal(ceilings) {
+			violations.push(V::SharedPodUnavailable { reason });
 		}
 		if self.docker_enabled && !ceilings.docker_allowed {
 			violations.push(V::DockerNotAllowed);

@@ -285,6 +285,16 @@ function Edit({
         />{" "}
         {t("scratchDocker")}
       </label>
+      <label>
+        <input type="checkbox" disabled checked={false} />{" "}
+        {t("scratchSharedPod")}
+      </label>
+      <Hint>
+        {t(settings.docker_enabled ? "scratchSharedPodDocker"
+          : limits.ceilings.shared_pod_refusal === "isolation_unverified"
+            ? "scratchSharedPodUnverified" : "scratchSharedPodDisabled")}
+        {" "}{t("scratchSharedPodMemory")}
+      </Hint>
       {!limits.ceilings.docker_allowed && (
         <Hint>{t("scratchDockerUnavailable")}</Hint>
       )}
