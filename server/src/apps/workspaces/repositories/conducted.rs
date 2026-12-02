@@ -144,10 +144,14 @@ pub(crate) async fn closed(
 	thread: Uuid,
 ) -> Result<bool> {
 	let sql = Query::select()
-		.columns(["closed_at", "archived_at", "deleted_at"].map(Alias::new))
+		.columns(["closed_at", "archived_at", "deleted_at", "card_thread_id"].map(Alias::new))
 		.from(Alias::new("threads"))
 		.and_where(Expr::col("id").eq(Expr::value(thread)))
-		.and_where(Expr::col("conducted").eq(true))
+		.and_where(
+			Expr::col("conducted")
+				.eq(true)
+				.or(Expr::col("card_thread_id").is_not_null()),
+		)
 		.lock(reinhardt::query::LockType::NoKeyUpdate)
 		.to_string(PostgresQueryBuilder);
 	let Some(row) = crate::database::native::query(&sql)
@@ -163,7 +167,11 @@ pub(crate) async fn closed(
 	if row.try_get::<Time>("archived_at")?.is_some() {
 		return Err(Error::Conflict("thread is archived".into()));
 	}
-	Ok(row.try_get::<Time>("closed_at")?.is_some())
+	let closed = row.try_get::<Time>("closed_at")?.is_some();
+	if closed && row.try_get::<Option<Uuid>>("card_thread_id")?.is_some() {
+		return Err(Error::Conflict("This nested Thread is read-only.".into()));
+	}
+	Ok(closed)
 }
 
 /// Some metadata writes share the message.create permission. Only the message

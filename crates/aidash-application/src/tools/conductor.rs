@@ -7,10 +7,25 @@ pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
 		let (description, properties, required) = match name {
 			"goal_propose" => ("Propose the completion conditions for this Root Task.",json!({"goal":{"type":"string","minLength":1,"maxLength":4000}}),"goal"),
 			"topology_check" => ("Check the Topology document against this Node and requester's authority.",json!({"document":{"type":"string"}}),"document"),
-			"topology_apply" => ("Replace the whole team using the checked document. Supply its current revision on replacement.",json!({"document":{"type":"string"},"revision":{"type":"integer","minimum":1}}),"document"),
+			"topology_apply" => ("Replace the whole team using the checked document. Supply its current revision on replacement.",json!({"document":{"type":"string"},"revision":{"type":"integer","minimum":1},"request":{"type":"string","description":"Message id of the Topology Request behind this replacement."}}),"document"),
 			"work_handoff" => ("Hand the instruction to the team's Entry Point and wait for its return.",json!({"instruction":{"type":"string","minLength":1}}),"instruction"),
 			_ => unreachable!()
 		};
 		Builtin{name,description,contract:aidash_domain::tool::builtin_contract(name).expect("declared Conductor tool"),schema:json!({"type":"object","properties":properties,"required":[required],"additionalProperties":false})}
 	})
+}
+
+pub(super) fn team_tools() -> impl Iterator<Item = Builtin> {
+	aidash_domain::topology::team::TOOLS.iter().map(|&name|{
+        let text=json!({"type":"string","minLength":1});
+        let (description,properties,required)=match name {
+            "ask"=>("Ask a Participant on a declared Thread and wait for the result.",json!({"thread":text,"to":text,"content":text}),vec!["thread","to","content"]),
+            "pass"=>("Pass every piece held to all available pass targets.",json!({"content":text}),vec!["content"]),
+            "work_return"=>("Return the result for every piece held to its return address.",json!({"content":text}),vec!["content"]),
+            "write_note"=>("Write in a team Thread. Name the recipients on a named board.",json!({"thread":text,"named":{"type":"array","items":text},"content":text}),vec!["thread","content"]),
+            "topology_request"=>("Ask the Conductor to change the Topology and give the reason.",json!({"reason":text}),vec!["reason"]),
+            _=>unreachable!()
+        };
+        Builtin{name,description,contract:aidash_domain::tool::builtin_contract(name).expect("team operation"),schema:json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})}
+    })
 }

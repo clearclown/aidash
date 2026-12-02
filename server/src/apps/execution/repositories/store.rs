@@ -3127,7 +3127,7 @@ impl Store {
 		}
 		Self::insert_output_in(tx, member, thread, "message", message).await
 	}
-	async fn insert_output_in(
+	pub(crate) async fn insert_output_in(
 		tx: &mut crate::database::native::Transaction,
 		run: Uuid,
 		thread: Uuid,

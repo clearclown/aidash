@@ -223,6 +223,26 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		"application/json",
 	)?;
 	contracts.request::<_, ThreadInput>(document, views::management::thread_create)?;
+	use super::super::repositories::{
+		topology_history::{HistoryPage, HistoryQuery},
+		topology_requests::{EditRequest, PostedRequest},
+	};
+	contracts.path(document, views::management::topology_history, &["Uuid"])?;
+	contracts.query::<_, HistoryQuery>(document, views::management::topology_history)?;
+	contracts.response::<_, HistoryPage>(
+		document,
+		views::management::topology_history,
+		200,
+		"application/json",
+	)?;
+	contracts.path(document, views::management::topology_request, &["Uuid"])?;
+	contracts.request::<_, EditRequest>(document, views::management::topology_request)?;
+	contracts.response::<_, PostedRequest>(
+		document,
+		views::management::topology_request,
+		200,
+		"application/json",
+	)?;
 	contracts.path(document, views::management::topology, &["Uuid"])?;
 	contracts.response::<_, CardTopology>(
 		document,

@@ -107,6 +107,7 @@ pub(crate) async fn record(
 	)
 	.execute(tx)
 	.await?;
+	crate::apps::execution::models::event_records::append(tx,Some(task.thread_id),"topology.verdict",serde_json::json!({"task_id":id,"run_id":verdict.run_id,"summary":verdict.judgment,"verdict":verdict})).await?;
 	Ok(verdict.clone())
 }
 

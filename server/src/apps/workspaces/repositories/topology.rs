@@ -91,6 +91,8 @@ pub(crate) struct CardTopology {
 	pub conductor: Option<Conductor>,
 	pub topology: Option<TeamDocument>,
 	pub participants: Vec<Participant>,
+	pub thread_ids: std::collections::BTreeMap<String, Uuid>,
+	pub can_write: bool,
 }
 
 async fn runs(access: &mut Access, task: Uuid) -> Result<Vec<RunMetadata>> {
@@ -206,6 +208,8 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		conductor: None,
 		topology: None,
 		participants: vec![],
+		thread_ids: Default::default(),
+		can_write: access.allowed(id, "message.create").await?,
 	};
 	if !conducted {
 		return Ok(card);
@@ -244,26 +248,36 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		)
 		.fetch_all(&mut **access.tx)
 		.await?;
-		let mut current = None;
-		let mut latest_state = None;
-		let mut ids = Vec::new();
-		for task in tasks {
-			if access.task_visible(&task).await? {
-				let work = runs(access, task.id).await?;
-				if latest_state.is_none() || (current.is_none() && !task.status.is_terminal()) {
-					latest_state = Some(state(access, work.first()).await?);
-				}
-				if current.is_none() && !task.status.is_terminal() {
-					current = Some(Work {
-						id: task.id,
-						title: task.title,
-						status: task.status,
-					});
-				}
-				ids.extend(work.into_iter().map(|r| r.id));
+		for (name, thread) in &saved.runtime.links {
+			if access.allowed(*thread, "thread.read").await? {
+				card.thread_ids.insert(name.clone(), *thread);
 			}
 		}
-		if let Some(person) = saved.document.participants.first() {
+		for person in &saved.document.participants {
+			let member = saved.runtime.members.get(person.id());
+			let mut current = None;
+			let mut latest_state = None;
+			let mut ids = Vec::new();
+			for task in tasks
+				.iter()
+				.filter(|task| member.is_none_or(|m| m.task == task.id))
+			{
+				if access.task_visible(task).await? {
+					let work = runs(access, task.id).await?;
+					if latest_state.is_none() || (current.is_none() && !task.status.is_terminal()) {
+						latest_state = Some(state(access, work.first()).await?);
+					}
+					if current.is_none() && !task.status.is_terminal() {
+						current = Some(Work {
+							id: task.id,
+							title: task.title.clone(),
+							status: task.status,
+						});
+					}
+					ids.extend(work.into_iter().map(|r| r.id));
+				}
+			}
+
 			card.participants.push(Participant {
 				id: person.id().into(),
 				state: latest_state.unwrap_or(State::Asleep),
