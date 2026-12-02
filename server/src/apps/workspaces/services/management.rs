@@ -191,3 +191,58 @@ impl CollaborationManagement {
 		interaction::task_goal(&self.runtime, &identity, id, change).await
 	}
 }
+
+impl CollaborationManagement {
+	pub(crate) async fn kanban(
+		&self,
+		actor: Actor,
+		node: String,
+		cursors: aidash_domain::threads::kanban::Cursors,
+	) -> Result<aidash_domain::threads::kanban::Board> {
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		let mut access =
+			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
+		access.lists = true;
+		let result = crate::apps::workspaces::repositories::kanban::board(
+			&mut access,
+			aidash_domain::nodes::NodeName::parse(&node)?,
+			&cursors,
+		)
+		.await;
+		access.finish(result).await
+	}
+	pub(crate) async fn set_thread_visibility(
+		&self,
+		actor: Actor,
+		node: String,
+		input: super::super::serializers::management::ThreadVisibility,
+	) -> Result<super::super::serializers::management::ThreadVisibility> {
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+		let Actor::Subject(identity) = actor else {
+			return Err(Error::Forbidden);
+		};
+		let mut access =
+			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
+		let result = async {
+			let name = aidash_domain::nodes::NodeName::parse(&node)?;
+			let resource = access.node_resource(&name).await?;
+			access.require(&resource, "node.administer").await?;
+			let sql = Query::update()
+				.table(Alias::new("nodes"))
+				.value(Alias::new("threads_node_readable"), input.node_readable)
+				.and_where(Expr::col("tenant").eq(identity.tenant))
+				.and_where(Expr::col("name").eq(node))
+				.to_string(PostgresQueryBuilder);
+			crate::database::native::query(&sql)
+				.execute(&mut **access.tx)
+				.await?;
+			Ok(input)
+		}
+		.await;
+		access.finish(result).await
+	}
+}

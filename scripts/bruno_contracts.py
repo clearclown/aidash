@@ -993,6 +993,19 @@ def render():
                 add(endpoint, "Malformed JSON cannot reach the use case", 400,
                     path=uri, body="{", headers=SUBJECT, node_unchanged=True)
             continue
+        if route["name"] in {"node-kanban", "node-thread-visibility-update"}:
+            uri = path.replace("{node}", "{{tenant_node}}")
+            body = '{"node_readable":false}' if method == "PUT" else None
+            add(endpoint, "Anonymous request is rejected", 401, path=uri, body=body)
+            add(endpoint, "Deployment credentials cannot read Tenant content or change its visibility",
+                403, path=uri, headers=DEPLOYMENT_ADMINISTRATOR, body=body)
+            if method == "GET":
+                add(endpoint, "Members can read a page in every column", 200, path=uri, headers=SUBJECT,
+                    checks='for(const column of ["planning","your_turn","doing","stuck","ended"]){expect(res.getBody()[column].cards).to.be.an("array");}')
+            else:
+                add(endpoint, "An incomplete visibility setting is refused", 422,
+                    path=uri, headers=SUBJECT, body="{}")
+            continue
         if path.startswith("/api/nodes/{node}/drive"):
             uri = path.replace("{node}", "{{tenant_node}}")
             name = route["name"]

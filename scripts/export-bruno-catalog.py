@@ -26,6 +26,8 @@ REGISTRATION_KEYS = NODE_PATH + "/registration-keys"
 # Only reviewed dispatch metadata for source-defined additions.
 # These entries cannot include a route absent from the saved native inventory.
 ADDITIONS = {
+    ("GET", "/api/nodes/{node}/kanban"): ("node-kanban", "workspaces/management"),
+    ("PUT", "/api/nodes/{node}/thread-visibility"): ("node-thread-visibility-update", "workspaces/management"),
     ("GET", "/api/tenants/{tenant}/embedding-settings"): ("tenant-embedding-settings", "embedding_settings"),
     ("PUT", "/api/tenants/{tenant}/embedding-settings"): ("tenant-embedding-settings-update", "embedding_settings"),
     ("GET", DRIVE_PATH): ("drive-browse", DRIVE_SOURCE),
