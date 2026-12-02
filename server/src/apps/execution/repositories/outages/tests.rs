@@ -28,6 +28,7 @@ async fn shared_retry_survives_restart_and_releases_provider_runs_in_waves(
 		})
 		.collect();
 	let timeout = Duration::seconds(10);
+	let stale = others[0].admit(timeout).await.unwrap();
 	let initial = first.admit(timeout).await.unwrap();
 	let wait = first
 		.failed(initial, "rate_limit", Duration::seconds(60))
@@ -61,9 +62,40 @@ async fn shared_retry_survives_restart_and_releases_provider_runs_in_waves(
 		.change(|state| state.open.as_mut().unwrap().due = Utc::now())
 		.await
 		.unwrap();
-	let elected = first.admit(timeout).await.unwrap();
-	assert!(first.admit(timeout).await.is_err());
-	first.answered(elected).await;
+	// A cancelled representative releases its lease immediately, even if the
+	// outstanding caller is still finishing network I/O.
+	let cancelled = first.admit(timeout).await.unwrap();
+	let mut tx = pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	detach(&mut *tx, first.run).await.unwrap();
+	tx.commit().await.unwrap();
+	let rows = list(&pool, DeploymentScopeReason::DeploymentAdministratorList)
+		.await
+		.unwrap();
+	assert_eq!(rows[0].waiting, 27);
+	let next = others
+		.iter()
+		.find(|gate| gate.run == rows[0].representative)
+		.unwrap();
+	let elected = next.admit(timeout).await.unwrap();
+	assert!(
+		first
+			.failed(cancelled, "unavailable", Duration::hours(8))
+			.await
+			.unwrap()
+			.is_none()
+	);
+	assert!(next.admit(timeout).await.is_err());
+	next.answered(elected).await;
+	assert!(
+		others[0]
+			.failed(stale, "unavailable", Duration::hours(1))
+			.await
+			.unwrap()
+			.is_none()
+	);
 	assert!(
 		list(&pool, DeploymentScopeReason::DeploymentAdministratorList)
 			.await

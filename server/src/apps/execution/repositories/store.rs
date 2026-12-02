@@ -3489,6 +3489,7 @@ impl Store {
 			// Closing an open attempt appends an event, so lock first; see `lock_end`.
 			super::subnodes::lock_for_end(tx, saved.id).await?;
 			HumanRequestRecord::close_for_run(tx.as_mut(), saved.id).await?;
+			super::outages::detach(tx.as_mut(), saved.id).await?;
 		}
 		if kind == "model.completed" {
 			super::source_delivery::accept(self, tx, &saved, worker).await?;
@@ -5789,6 +5790,7 @@ impl Store {
 		if changed == 0 {
 			return Err(Error::Conflict("worker lease lost".into()));
 		}
+		super::outages::detach(tx.as_mut(), run.id).await?;
 		self.run_event(
 			&mut tx,
 			run.id,

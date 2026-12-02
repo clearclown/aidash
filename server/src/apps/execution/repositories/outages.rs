@@ -11,7 +11,7 @@ use reinhardt::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 type Time = DateTime<Utc>;
@@ -25,6 +25,10 @@ struct Open {
 	representative: Uuid,
 	lease: Option<(Uuid, Time)>,
 	members: BTreeSet<Uuid>,
+	#[serde(default)]
+	joined: BTreeMap<Uuid, Time>,
+	#[serde(default)]
+	asked: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -126,10 +130,19 @@ impl Gate {
 		Ok(result)
 	}
 
-	fn wait(&self, reason: &str, started_at: Time, next_try: Time) -> DependencyWait {
+	fn wait(
+		&self,
+		reason: &str,
+		started_at: Time,
+		next_try: Time,
+		asked: Option<&str>,
+	) -> DependencyWait {
 		DependencyWait {
 			service: self.kind.into(),
-			reason: reason.into(),
+			reason: asked.map_or_else(
+				|| reason.to_owned(),
+				|who| format!("{reason}, asked the {who}"),
+			),
 			started_at,
 			next_try,
 		}
@@ -140,6 +153,13 @@ impl Gate {
 			.change(|state| {
 				let now = Utc::now();
 				if let Some(open) = &mut state.open {
+					let since = *open.joined.entry(self.run).or_insert(
+						if open.members.contains(&self.run) {
+							open.started
+						} else {
+							now
+						},
+					);
 					open.members.insert(self.run);
 					let due = open.lease.map_or(open.due, |(_, expiry)| expiry);
 					// Give the elected Run two seconds to claim a due retry. A cancelled
@@ -152,8 +172,9 @@ impl Gate {
 					if now < eligible {
 						return Err(self.wait(
 							&open.reason,
-							open.started,
+							since,
 							eligible.min(now + Duration::seconds(30)),
+							open.asked.as_deref(),
 						));
 					}
 					let lease = Uuid::new_v4();
@@ -170,7 +191,12 @@ impl Gate {
 						*count = 0;
 					}
 					if *count >= 5 {
-						return Err(self.wait("resuming", *window, *window + Duration::seconds(1)));
+						return Err(self.wait(
+							"resuming",
+							*window,
+							*window + Duration::seconds(1),
+							None,
+						));
 					}
 					*count += 1;
 					members.remove(&self.run);
@@ -193,6 +219,16 @@ impl Gate {
 		reason: &str,
 		minimum: Duration,
 	) -> Result<Option<DependencyWait>> {
+		self.failed_with_owner(ticket, reason, minimum, None).await
+	}
+
+	async fn failed_with_owner(
+		&self,
+		ticket: Ticket,
+		reason: &str,
+		minimum: Duration,
+		asked: Option<&str>,
+	) -> Result<Option<DependencyWait>> {
 		self.change(|state| {
 			let now = Utc::now();
 			if state.open.is_none() {
@@ -209,6 +245,8 @@ impl Gate {
 					representative: self.run,
 					lease: None,
 					members: BTreeSet::new(),
+					joined: BTreeMap::new(),
+					asked: None,
 				});
 			}
 			let open = state.open.as_mut().expect("outage opened");
@@ -223,11 +261,34 @@ impl Gate {
 			{
 				return None;
 			}
+			let since =
+				*open
+					.joined
+					.entry(self.run)
+					.or_insert(if open.members.contains(&self.run) {
+						open.started
+					} else {
+						now
+					});
 			open.members.insert(self.run);
 			if open.attempt == 0 || elected {
 				open.attempt = open.attempt.saturating_add(1);
 				open.lease = None;
 				open.reason = reason.to_owned();
+				let threshold = match (self.kind, reason) {
+					("Runner", "version_skew") => Some(Duration::minutes(30)),
+					("Runner", "timeout" | "transport" | "runner_unavailable") => {
+						Some(Duration::minutes(10))
+					}
+					_ => None,
+				};
+				open.asked = asked
+					.or_else(|| {
+						threshold
+							.filter(|limit| now >= open.started + *limit)
+							.map(|_| "operator")
+					})
+					.map(str::to_owned);
 				let seconds = if reason == "plan_allowance" {
 					3600
 				} else if open.attempt <= 5 {
@@ -244,8 +305,9 @@ impl Gate {
 			}
 			Some(self.wait(
 				&open.reason,
-				open.started,
+				since,
 				open.due.max(now + Duration::milliseconds(100)),
+				open.asked.as_deref(),
 			))
 		})
 		.await
@@ -356,11 +418,18 @@ impl PodAdmission for PodGates {
 						| Code::Unschedulable
 						| Code::PodUpdating
 						| Code::PodUnavailable),
-					..
+					message,
 				}) => {
 					if let Some(wait) = self
 						.pod
-						.failed(pod_ticket, &code.to_string(), Duration::zero())
+						.failed_with_owner(
+							pod_ticket,
+							&code.to_string(),
+							Duration::zero(),
+							["manager", "operator"]
+								.into_iter()
+								.find(|who| message.ends_with(&format!("{who} action required"))),
+						)
 						.await
 						.map_err(aidash_application::Error::from)?
 					{
@@ -610,6 +679,7 @@ pub(super) async fn detach(
 		let mut state: State = serde_json::from_value(value)?;
 		if let Some(open) = &mut state.open {
 			open.members.remove(&run);
+			open.joined.remove(&run);
 			if let Some(next) = open.members.first().copied() {
 				if open.representative == run {
 					open.representative = next;
