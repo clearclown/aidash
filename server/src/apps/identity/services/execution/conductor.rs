@@ -14,10 +14,7 @@ use crate::{
 	database::native,
 	federation::Federation,
 };
-use aidash_application::{
-	ports::subnodes::{CreateScope, ManageScope},
-	subnodes::Create,
-};
+use aidash_application::{ports::subnodes::ManageScope, subnodes::Create};
 use aidash_domain::{
 	Run, TaskModel,
 	registry::{AgentConfig, EntityRef},
@@ -432,6 +429,14 @@ async fn invoke(
 				&& state.document.participants.first().map(Participant::id)
 					== doc.participants.first().map(Participant::id);
 			if old.state == aidash_domain::subnodes::State::Active && same_member {
+				let node = management.access.node_resource(&run.node).await?;
+				management
+					.access
+					.require(
+						&node,
+						aidash_domain::identity::tenant_administration::SUBNODE_CREATE,
+					)
+					.await?;
 				native::query(
 					&Query::update()
 						.table(Alias::new("subnodes"))
@@ -477,17 +482,17 @@ async fn invoke(
 			title: Some(task.title.clone()),
 		};
 		let node_address = format!("{}/{}", management.access.node_id, run.node);
+		let member = format!("{}@{}", input.leader.id, input.leader.version);
 		let mut creation = Creation {
 			access: &mut *management.access,
 			federation: f,
 			node_address,
-			creator_authority: team.allowance,
-			members: Default::default(),
+			creator_authority: team.allowance.clone(),
+			members: [(member, team.allowance)].into(),
 		};
-		match creation.replay(&run.metadata(), key, &input).await? {
-			Some(node) => node.id,
-			None => creation.insert(&run.metadata(), key, &input).await?.id,
-		}
+		aidash_application::subnodes::create(&mut creation, &run.metadata(), key, &input)
+			.await?
+			.id
 	};
 	let value = Saved {
 		document: doc,

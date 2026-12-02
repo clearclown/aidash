@@ -191,6 +191,36 @@ async fn a_member_agent_creates_a_subnode_without_a_named_grant() {
 }
 
 #[tokio::test]
+async fn conductor_creates_a_team_only_while_the_requester_may_create_a_subnode() {
+	let mut run = run();
+	run.agent_id = aidash_domain::tool::conductor::ID.into();
+	run.agent_version = aidash_domain::tool::conductor::VERSION.into();
+	let mut scope = scope();
+	scope.subjects.truncate(1);
+	create(&mut scope, &run, "first", &input()).await.unwrap();
+	assert_eq!(scope.decisions[0].0.subject, tenancy::OWNER);
+	scope.snapshot.bundle.policies.push(Policy {
+		id: "refuse-team".into(),
+		effect: Effect::Deny,
+		subjects: SubjectSelector {
+			ids: [tenancy::OWNER.to_owned()].into(),
+			..Default::default()
+		},
+		actions: [admin::SUBNODE_CREATE.into()].into(),
+		resources: ResourceSelector {
+			kinds: ["node".into()].into(),
+			ids: Default::default(),
+		},
+		condition: None,
+	});
+	assert!(matches!(
+		create(&mut scope, &run, "next", &input()).await,
+		Err(Error::Forbidden)
+	));
+	assert_eq!(scope.inserted, 1);
+}
+
+#[tokio::test]
 async fn creation_refuses_uncovered_members_but_admits_the_creator_agent() {
 	// Nesting and the number of Subnodes are not limited (#1012, ADR 0143), and a
 	// remote Run's consent comes from the Federation tool lists (ADR 0139).
