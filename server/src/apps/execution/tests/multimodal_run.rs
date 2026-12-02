@@ -1371,15 +1371,13 @@ async fn named_space(app: &common::TestApplication, token: &str) -> Value {
 }
 
 /// A named Scratch Space is private to its creator, so another person who
-/// writes into its Thread must be given membership first.
+/// writes into its Thread must be given membership first. `space` is the id
+/// [`named_space`] returned.
 async fn share_space(app: &common::TestApplication, token: &str, space: &Value, subject: &str) {
 	let (status, body) = common::post(
 		app,
 		token,
-		&format!(
-			"/api/scratch-spaces/{}/members",
-			space["id"].as_str().unwrap()
-		),
+		&format!("/api/scratch-spaces/{}/members", space.as_str().unwrap()),
 		json!({"subject":subject}),
 	)
 	.await;
