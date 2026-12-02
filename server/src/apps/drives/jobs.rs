@@ -689,7 +689,6 @@ fn process(
 		}
 		.await;
 		let result = access.finish(result).await?;
-		drop(prepared);
 		lock.commit().await?;
 		Ok(result)
 	})

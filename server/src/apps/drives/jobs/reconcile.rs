@@ -16,8 +16,6 @@ pub(super) struct Prepared {
 	sources: BTreeSet<Uuid>,
 	changed_proposals: Vec<dependencies::Evidence>,
 	observed_keys: Vec<(Option<String>, dependencies::Evidence)>,
-	// Reservations keep merged objects alive until manifest commit.
-	reservations: Vec<SealedObject>,
 }
 
 impl Prepared {
@@ -139,7 +137,6 @@ pub(super) async fn prepare(store: &Store, run: &Run, job: &Job) -> Result<Prepa
 		sources: BTreeSet::new(),
 		changed_proposals: Vec::new(),
 		observed_keys: Vec::new(),
-		reservations: Vec::new(),
 	};
 	if job.plan.dependencies.is_empty() {
 		return Ok(prepared);
@@ -287,6 +284,11 @@ pub(super) async fn prepare(store: &Store, run: &Run, job: &Job) -> Result<Prepa
 			}
 			Resolution::Merged(bytes) => {
 				let size = bytes.len() as u64;
+				let _slot = store
+					.scratch_upload_slots
+					.acquire()
+					.await
+					.map_err(|error| Error::External(error.to_string()))?;
 				let mut tx = store
 					.scratch_upload_pool
 					.begin(&TenancyScope::tenant(&grant.tenant)?)
@@ -307,8 +309,24 @@ pub(super) async fn prepare(store: &Store, run: &Run, job: &Job) -> Result<Prepa
 				};
 				*digest = sealed.digest().to_owned();
 				*len = size as i64;
+				// Transfer the reservation to the same durable job ownership as
+				// the original candidate before releasing the staging transaction.
+				dependencies::put(
+					tx.as_mut(),
+					"drive_job_blobs",
+					["id", "tenant", "job_id", "digest"],
+					[
+						Uuid::new_v4().into(),
+						grant.tenant.clone().into(),
+						job.id.into(),
+						sealed.digest().into(),
+					],
+					OnConflict::columns(["job_id", "digest"].map(Alias::new))
+						.do_nothing()
+						.to_owned(),
+				)
+				.await?;
 				tx.commit().await?;
-				prepared.reservations.push(sealed);
 			}
 			Resolution::TakeTheirs | Resolution::Identical | Resolution::Unchanged => {
 				let requested_index = matches!(change, Change::Put { index: true, .. });
