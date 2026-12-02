@@ -235,8 +235,10 @@ impl Build {
 		self.admit(offering)?;
 		if settings.has_path(&["plan_connections"]) {
 			return Err(BuildError::Validation(
-                "[plan_connections] was removed. Remove the table and use [deployment] forbid_plan_connections to forbid plan usage.".into()
-            ));
+				"[plan_connections] was removed. Remove the table and use \
+				 [deployment] forbid_plan_connections to forbid plan usage."
+					.into(),
+			));
 		}
 		let _ = OFFERING.set(offering);
 		Ok(())
