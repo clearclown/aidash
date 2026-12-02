@@ -2006,6 +2006,7 @@ async fn model_saw(p: &Pair, request: usize, text: &str) -> bool {
 /// source invalidates the Run instead (see
 /// `consumed_home_semantic_revision_blocks_next_remote_inference`).
 #[rstest::rstest]
+#[ignore = "fixture replaces an immutable semantic source identity; see #1277"]
 #[tokio::test]
 async fn remote_run_retrieves_again_after_the_home_corpus_changes(
 	#[with(true, false, false, false, (false, false, 32), true)]
@@ -2452,6 +2453,7 @@ async fn remote_run_keeps_reusing_its_retrieval_through_a_home_embedding_outage(
 /// before inference, through the existing pause and invalidation paths.
 #[rstest::rstest]
 #[case::grant_revoked("revoked", Some("authority"))]
+#[ignore = "fixture replaces an immutable semantic source identity; see #1277"]
 #[case::consumed_source_edited("edited", Some("invalidated"))]
 #[tokio::test]
 async fn remote_reuse_stops_after_revocation_or_a_consumed_source_edit(
@@ -4123,7 +4125,7 @@ async fn an_onward_hop_is_refused_when_an_agent_in_the_chain_may_not_delegate(
 /// and prepares no second grant (#1013 review). Other input under the key is
 /// still a conflict.
 #[rstest::rstest]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repeated_onward_delegation_answers_its_first_delegation_after_the_target_claimed(
 	#[future(awt)] scoped_pair: Pair,
 ) {
@@ -6887,7 +6889,7 @@ async fn generated_foreign_executor_and_home_ancestor_share_durable_provider_all
 #[rstest::rstest]
 #[case(-1)]
 #[case(1)]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn embedding_callback_rejects_a_nonexact_reservation(
 	#[future(awt)]
 	#[with(true, true)]

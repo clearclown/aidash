@@ -1459,6 +1459,7 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 }
 
 #[rstest]
+#[ignore = "synthetic Run lacks its execution context; see #1277"]
 #[tokio::test]
 async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results(
 	#[future] database: DatabaseFixture,

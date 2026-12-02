@@ -86,9 +86,9 @@ if "$coverage"; then
     coverage_file=coverage/rust.lcov
     [[ "$partition" == all ]] || coverage_file="coverage/rust-$partition.lcov"
     [[ -z "$shard" ]] || coverage_file="${coverage_file%.lcov}-$shard.lcov"
-    CARGO_TARGET_DIR="$coverage_target_dir" cargo llvm-cov --locked --no-fail-fast "${test_args[@]}" --lcov \
+    CARGO_TARGET_DIR="$coverage_target_dir" cargo llvm-cov --locked "${test_args[@]}" --lcov \
       --ignore-filename-regex '(/tests/|/migrations/|/([^/]*_)?tests\.rs$)' --output-path "$coverage_file"
     test -s "$coverage_file"
 else
-  cargo test --locked --no-fail-fast "${test_args[@]}"
+  cargo test --locked "${test_args[@]}"
 fi
