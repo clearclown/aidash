@@ -5,20 +5,34 @@ import { useI18n } from "../ui";
 import { readReplay } from "./api";
 import { TopologyFrame } from "./picture";
 import type { Topology } from "./document";
-export function changedElements(before?: Topology, after?: Topology) {
-  if (!after) return [];
+function changedElements(before?: Topology, after?: Topology) {
   const old = new Map(
     [...(before?.participants ?? []), ...(before?.threads ?? [])].map((el) => [
       el.id,
       el,
     ]),
   );
-  const ids = [...after.participants, ...after.threads]
+  const elements = [...(after?.participants ?? []), ...(after?.threads ?? [])];
+  const ids = elements
     .filter((el) => JSON.stringify(old.get(el.id)) !== JSON.stringify(el))
     .map((el) => el.id);
-  if (JSON.stringify(before?.shape) !== JSON.stringify(after.shape))
+  if (JSON.stringify(before?.shape) !== JSON.stringify(after?.shape))
     ids.push("shape");
-  return ids;
+  if (
+    JSON.stringify([
+      before?.entry_points,
+      before?.exit_points,
+      before?.why_entry_exit,
+    ]) !==
+    JSON.stringify([
+      after?.entry_points,
+      after?.exit_points,
+      after?.why_entry_exit,
+    ])
+  )
+    ids.push("entry_exit");
+  const remaining = new Set(elements.map((el) => el.id));
+  return { ids, removed: [...old.keys()].filter((id) => !remaining.has(id)) };
 }
 export function ThreadReplay({
   id,
@@ -35,7 +49,7 @@ export function ThreadReplay({
     refetchInterval: 2000,
     retry: false,
   });
-  const [position, seek] = useState({ at: 0, index: Infinity });
+  const [position, seek] = useState({ at: 0, index: -1 });
   const [speed, setSpeed] = useState(60);
   const [playing, play] = useState(false);
   const data = history.data;
@@ -68,6 +82,13 @@ export function ThreadReplay({
   if (!data) return <p role="status">{t("loading")}</p>;
   const mark = events[i],
     snap = mark?.snapshot ?? data.initial;
+  const changes =
+    mark?.kind === "topology_update"
+      ? changedElements(
+          (events[i - 1]?.snapshot ?? data.initial).topology?.document,
+          snap.topology?.document,
+        )
+      : undefined;
   function laneHistory(id: string) {
     const span = Math.max(1, end - start);
     const position = (at: number) => (100 * (at - start)) / span + "%";
@@ -165,6 +186,11 @@ export function ThreadReplay({
       {mark && (
         <div role="status">
           <strong>{mark.summary}</strong>
+          {changes?.removed.map((id) => (
+            <p className="text-destructive" key={id}>
+              {t("topRemoved")} · {id}
+            </p>
+          ))}
           {mark.request && <p>{mark.request}</p>}
           {mark.reasons?.map((why, n) => (
             <p key={n}>{why}</p>
@@ -175,14 +201,7 @@ export function ThreadReplay({
         snapshot={snap}
         laneHistory={laneHistory}
         exchange={exchange}
-        changed={
-          mark?.kind === "topology_update"
-            ? changedElements(
-                (events[i - 1]?.snapshot ?? data.initial).topology?.document,
-                snap.topology?.document,
-              )
-            : []
-        }
+        changed={changes?.ids}
       />
     </div>
   );

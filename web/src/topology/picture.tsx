@@ -290,7 +290,13 @@ export function TopologyPicture({
           })}
         </div>
       </div>
-      <p className="text-xs">
+      <p
+        className={
+          changed.includes("entry_exit")
+            ? "rounded bg-accent p-1 text-xs"
+            : "text-xs"
+        }
+      >
         {t("topPoints")} · {doc.why_entry_exit}
       </p>
       <ul className="space-y-1 text-sm">

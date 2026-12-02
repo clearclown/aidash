@@ -308,6 +308,9 @@ export function Channel({
     ? []
     : (query.data?.tasks ??
       data.tasks.filter((task) => task.thread_id === thread.id));
+  const exchangeGoal = card?.conducted
+    ? tasks.find((task) => task.parent_id == null)?.goal
+    : undefined;
   const liveRuns = useQuery({
     queryKey: ["thread-live-runs", thread.id],
     queryFn: async ({ signal }) => {
@@ -849,6 +852,11 @@ export function Channel({
               forceMount
               className="flex min-h-0 flex-1 flex-col data-[state=inactive]:hidden"
             >
+              {exchangeGoal && (
+                <p className="border-b px-3 py-2 text-sm">
+                  <strong>{t("taskGoal")}</strong> · {exchangeGoal}
+                </p>
+              )}
               {conversation}
             </TabsContent>
             <TabsContent value="tasks" className="flex min-h-0 flex-1 flex-col">
