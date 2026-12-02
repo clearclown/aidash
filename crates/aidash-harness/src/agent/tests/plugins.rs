@@ -168,7 +168,14 @@ async fn oversized_plugin_tool_definitions_stop_before_inference(mut fixture: Fi
 		.iter_mut()
 		.find(|definition| definition.identity == snapshot.agent)
 		.unwrap();
-	agent.definition.config["exposure"] = json!({"version": "legacy@1"});
+	// Without an Exposure policy every bound tool is mandatory (legacy@1 is
+	// no longer written; registry 0098 removed it).
+	agent
+		.definition
+		.config
+		.as_object_mut()
+		.unwrap()
+		.remove("exposure");
 
 	advance(&mut fixture).await.unwrap();
 	let Err(Error::Context(failure)) = advance(&mut fixture).await else {

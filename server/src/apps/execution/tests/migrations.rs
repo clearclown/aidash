@@ -460,7 +460,8 @@ async fn reverse_task_executions(
 		"0169_auxiliary_dispatch_deployment",
 		"0170_setting_requests",
 		"0171_setting_requests_state",
-		"0172_artifact_file_retention",
+		// 0172's artifacts trigger and function left with the table in
+		// workspaces/0070, which stays applied here, so 0172 is not reversed.
 		"0185_handover_previews",
 		"0186_handover_previews_state",
 		"0187_plugin_data_file_count",
