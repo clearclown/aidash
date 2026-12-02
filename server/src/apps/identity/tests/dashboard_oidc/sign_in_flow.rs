@@ -301,3 +301,45 @@ async fn an_unavailable_issuer_begins_no_login(#[future(awt)] rig: Rig) {
 	assert!(response.status().is_server_error(), "{}", response.status());
 	assert_eq!(rig.count("dashboard_login_transactions").await, 0);
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn provider_logout_ends_only_the_named_browser_session(#[future(awt)] rig: Rig) {
+	let sign_in = |sid: &'static str| {
+		let rig = &rig;
+		async move {
+			let login = rig.begin().await;
+			let response = rig
+				.finish(
+					&login,
+					Answer::Token(json!({"sub": "one-user", "sid": sid})),
+				)
+				.await;
+			assert_eq!(response.status(), 303);
+			cookie(&response, "aidash-session").unwrap()
+		}
+	};
+	let first = sign_in("first").await;
+	let second = sign_in("second").await;
+	assert_eq!(rig.session(&first).await.0, 200);
+	assert_eq!(rig.session(&second).await.0, 200);
+
+	let now = chrono::Utc::now().timestamp();
+	let token = oidc_provider::sign(&json!({
+		"iss": rig.provider.issuer(), "aud": oidc_provider::CLIENT_ID,
+		"sid": "first", "jti": Uuid::new_v4(), "iat": now, "exp": now + 300,
+		"events": {"http://schemas.openid.net/event/backchannel-logout": {}}
+	}));
+	let logout = || {
+		rig.app
+			.api_http
+			.request(Method::POST, &rig.app.url("/auth/backchannel-logout"))
+			.header("content-type", "application/x-www-form-urlencoded")
+			.body(format!("logout_token={token}"))
+			.send()
+	};
+	assert_eq!(logout().await.unwrap().status(), 200);
+	assert_eq!(rig.session(&first).await.0, 401);
+	assert_eq!(logout().await.unwrap().status(), 400);
+	assert_eq!(rig.session(&second).await.0, 200);
+}
