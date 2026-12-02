@@ -486,6 +486,7 @@ async fn submit(
 				return Err(Error::Port(Box::new(crate::recovery::DependencyWait {
 					service: "Scratch Space".into(),
 					reason: message,
+					asked: None,
 					started_at: now,
 					next_try: now + chrono::Duration::seconds(10),
 				})));

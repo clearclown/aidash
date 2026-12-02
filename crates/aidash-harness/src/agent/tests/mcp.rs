@@ -199,10 +199,26 @@ async fn a_dependency_wait_before_the_round_is_never_marked_uncertain(mut fixtur
 			if source.is::<aidash_application::recovery::DependencyWait>()
 	));
 	let key = format!("{KEY}:mcp:round:0");
-	let journal = fixture.backend.0.journal.lock().unwrap();
-	let entry = journal.get(&key).expect("round invocation journaled");
-	assert_eq!(entry.delivery_failures, 1);
-	assert!(entry.delivery_pending);
+	assert!(
+		fixture
+			.backend
+			.0
+			.invocation_delivery_pending
+			.lock()
+			.unwrap()
+			.contains(&key)
+	);
+	assert_eq!(
+		fixture
+			.backend
+			.0
+			.invocation_delivery_counts
+			.lock()
+			.unwrap()
+			.get(&key)
+			.copied(),
+		Some(1)
+	);
 }
 
 #[rstest]

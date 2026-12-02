@@ -4,7 +4,7 @@ use super::super::{
 	repositories::scratch::{NativeScratchServices, ScratchAdapter, running_tasks_in_default},
 	serializers::scratch::{
 		ScratchClear, ScratchClearResult, ScratchCreate, ScratchLimits, ScratchSettingsUpdate,
-		ScratchView,
+		ScratchView, SystemChangeRow, SystemChangeRun, SystemChangesPage,
 	},
 };
 use crate::{
