@@ -123,6 +123,11 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 	.fetch_optional(f.store.pool.in_scope(&scope))
 	.await?;
 	let Some(m) = metadata else { return Ok(()) };
+	let limit = aidash_application::execution::headroom::message_limit(
+		&crate::bootstrap::execution_headroom(f),
+		&m,
+	)
+	.await?;
 	for index in 0..=2 {
 		let mut access = execution::access_for_run(&f.store, &m, true)
 			.await?
@@ -171,7 +176,6 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 		if let Some(data) = recorded {
 			let verdict: Judgment = serde_json::from_value(data["judgment"].clone())?;
 			let reason = (!verdict.continues).then_some(verdict.reason.as_str());
-			let limit = f.run_message_limit(&run).await?;
 			let result = settle(f, &mut access, &task, &run, &message, reason, limit).await;
 			access.finish(result).await?;
 			f.notify.notify_waiters();
