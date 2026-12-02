@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { transportGeneration } from "../transport";
 import { useI18n } from "../ui";
@@ -42,9 +42,20 @@ export function ThreadReplay({
   exchange: () => void;
 }) {
   const { t, locale } = useI18n();
+  const replayIds = useRef<Set<string> | null>(null);
   const history = useQuery({
     queryKey: ["thread-replay", transportGeneration(), id],
-    queryFn: ({ signal }) => readReplay(id, signal),
+    queryFn: async ({ signal }) => {
+      const page = await readReplay(id, signal);
+      // Freeze the recorded interval while fresh reads may withdraw any frame.
+      const allowedAtStart =
+        replayIds.current ?? new Set(page.events.map((e) => e.id));
+      replayIds.current = allowedAtStart;
+      return {
+        ...page,
+        events: page.events.filter((e) => allowedAtStart.has(e.id)),
+      };
+    },
     gcTime: 0,
     refetchInterval: 2000,
     retry: false,

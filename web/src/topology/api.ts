@@ -33,13 +33,14 @@ export type MarkKind =
   | "topology_request"
   | "question"
   | "failure"
-  | "verdict";
+  | "verdict"
+  | "participant_state";
 export type Mark = {
   id: string;
   at: string;
   kind: MarkKind;
   summary: string;
-  request?: string;
+  request?: string | null;
   reasons?: string[];
   snapshot: Snapshot;
 };
@@ -80,7 +81,7 @@ export type EditRequest = {
   changes: import("./edit-model").Change[];
 };
 export const sendRequest = (id: string, request: EditRequest, key: string) =>
-  apiFetch<unknown>(base(id) + "/requests", {
+  apiFetch<{ message_id: string }>(base(id) + "/requests", {
     method: "POST",
     headers: { "Idempotency-Key": key },
     body: JSON.stringify(request),
