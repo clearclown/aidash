@@ -14,7 +14,7 @@ type Props = { node: string; open: (card: KanbanCard) => void };
 export function Kanban({ node, open }: Props) {
   const { t } = useI18n();
   return (
-    <main className="flex min-h-0 flex-1 flex-col overflow-auto px-4 py-5 md:px-6">
+    <div className="flex min-h-0 flex-1 flex-col overflow-auto px-4 py-5 md:px-6">
       <h1 className="mb-4 text-xl font-semibold">{t("kanban")}</h1>
       {node ? (
         <div className="grid gap-3 md:grid-cols-[repeat(5,minmax(13rem,1fr))]">
@@ -25,7 +25,7 @@ export function Kanban({ node, open }: Props) {
       ) : (
         <p role="status">{t("nodeUnavailable")}</p>
       )}
-    </main>
+    </div>
   );
 }
 
@@ -42,6 +42,7 @@ function CardColumn({ node, column, open }: Props & { column: Column }) {
         pageParam === null
           ? await client.fetchQuery({
               queryKey: ["kanban-first-page", ...scope],
+              staleTime: 0,
               queryFn: ({ signal }) => readKanban(node, signal),
             })
           : await readKanban(node, signal, { column, number: pageParam });

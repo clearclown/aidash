@@ -1,3 +1,4 @@
+import type { KanbanCard } from "./kanban-api";
 import { useWindowPages } from "../use-window-pages";
 import { ThreadCapabilities } from "../capabilities/thread";
 import { ReferenceName, RecordView } from "../record-view";
@@ -202,6 +203,7 @@ const channelState = {
 const noEvents: MeshEvent[] = [];
 
 export function Channel({
+  card,
   thread,
   data,
   discovery,
@@ -210,6 +212,7 @@ export function Channel({
   open,
   tools,
 }: {
+  card?: Pick<KanbanCard, "number" | "conducted">;
   discovery?: Discovery;
   thread: Thread;
   data: State;
@@ -227,8 +230,23 @@ export function Channel({
   const client = useQueryClient();
   const desktop = useDesktop();
   const [tab, setTab] = useState<
-    "conversation" | "canvas" | "tasks" | "results" | "schedules"
+    "conversation" | "canvas" | "graph" | "tasks" | "results" | "schedules"
   >("conversation");
+  const [copyStatus, setCopyStatus] = useState("");
+  const graphNote = card && (
+    <p className="p-5 text-sm">
+      {t(card.conducted ? "kanbanGraphPending" : "kanbanNoConductor")}
+    </p>
+  );
+  const copyReference = async () => {
+    if (!card) return;
+    try {
+      await navigator.clipboard.writeText(`@T-${card.number}`);
+      setCopyStatus(t("kanbanCopied"));
+    } catch {
+      setCopyStatus(`${t("kanbanCopyFailed")} @T-${card.number}`);
+    }
+  };
   const [dockOpen, setDockOpen] = useState(true);
   const [sheetTab, setSheetTab] = useState<
     "overview" | "work" | "results" | "activity"
@@ -398,7 +416,8 @@ export function Channel({
     setStatusOpen(false);
     open(selection);
   };
-  const shownTab = desktop && tab === "canvas" ? "conversation" : tab;
+  const shownTab =
+    desktop && (tab === "canvas" || tab === "graph") ? "conversation" : tab;
   const unavailable = query.isError && (
     <Alert
       className="mx-5 mt-3"
@@ -584,7 +603,21 @@ export function Channel({
       <header className="flex shrink-0 flex-wrap items-center gap-x-6 gap-y-2 border-b border-border px-4 py-2.5 md:px-5 md:py-3">
         <div className="min-w-0 flex-1 basis-60">
           <div className="flex items-center gap-1.5 text-[11px]">
-            <span className="truncate font-mono text-faint">{thread.id}</span>
+            <span className="truncate font-mono text-faint">
+              {card ? `T-${card.number}` : thread.id}
+            </span>
+            {card && (
+              <>
+                <button
+                  type="button"
+                  className="text-muted-foreground underline"
+                  onClick={() => void copyReference()}
+                >
+                  {t("kanbanCopyReference")}
+                </button>
+                <span role="status">{copyStatus}</span>
+              </>
+            )}
             <span aria-hidden className="text-faint">
               ·
             </span>
@@ -701,6 +734,9 @@ export function Channel({
                 {view.conversation}
               </TabsTrigger>
               <TabsTrigger value="canvas">{view.canvas}</TabsTrigger>
+              {card && (
+                <TabsTrigger value="graph">{t("kanbanGraph")}</TabsTrigger>
+              )}
               <TabsTrigger value="tasks">
                 {view.tasks}
                 {count(tasks.length)}
@@ -712,7 +748,26 @@ export function Channel({
           {desktop ? (
             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
               {unavailable}
-              {canvas}
+              {card ? (
+                <Tabs
+                  defaultValue="canvas"
+                  className="flex min-h-0 flex-1 flex-col"
+                >
+                  <TabsList>
+                    <TabsTrigger value="canvas">{view.canvas}</TabsTrigger>
+                    <TabsTrigger value="graph">{t("kanbanGraph")}</TabsTrigger>
+                  </TabsList>
+                  <TabsContent
+                    value="canvas"
+                    className="flex min-h-0 flex-1 flex-col"
+                  >
+                    {canvas}
+                  </TabsContent>
+                  <TabsContent value="graph">{graphNote}</TabsContent>
+                </Tabs>
+              ) : (
+                canvas
+              )}
             </div>
           ) : (
             <TabsContent
@@ -723,6 +778,9 @@ export function Channel({
               {canvas}
             </TabsContent>
           )}
+          {!desktop && card && (
+            <TabsContent value="graph">{graphNote}</TabsContent>
+          )}
           {preview && shownTab === "conversation" && (
             <LivePreviewPane
               key={`${preview.run}:${preview.livePreviewId}`}
@@ -732,7 +790,7 @@ export function Channel({
           )}
           <aside
             aria-label={view.details}
-            hidden={desktop ? !dockOpen : tab === "canvas"}
+            hidden={desktop ? !dockOpen : tab === "canvas" || tab === "graph"}
             className="flex min-h-0 flex-1 flex-col bg-surface md:w-[400px] md:flex-none md:border-l md:border-border"
           >
             {desktop && (
@@ -949,7 +1007,7 @@ export function Channel({
               className="grid min-h-0 flex-1 content-start gap-4 overflow-y-auto px-5 py-4"
             >
               <p className="text-xs text-muted-foreground">
-                {copy.limitedHistory}
+                {t("threadActivityHistory")}
               </p>
               <UnconfirmedNotice lines={missingRuns} />
               {scopedRuns.length > 0 && (

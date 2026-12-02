@@ -44,6 +44,7 @@ import {
 import { ConnectionGate } from "./connection-gate";
 import { LocaleContext, useI18n, type Locale } from "./ui";
 import { TENANT_CONFIGURATOR } from "./tenant-administration";
+import type { KanbanCard } from "./collaboration/kanban-api";
 import { Kanban } from "./collaboration/kanban";
 import { Channel } from "./collaboration/channel";
 import { ThreadDashboard } from "./collaboration/request/dashboard";
@@ -855,6 +856,7 @@ function Dashboard({
               "human-request",
               "thread",
               "channel-history",
+              "kanban",
               "run",
               "marketplace",
               "generation",
@@ -1391,6 +1393,11 @@ function Dashboard({
                   <Channel
                     key={thread.id}
                     thread={thread}
+                    card={
+                      location.state.kanbanCard?.thread_id === thread.id
+                        ? location.state.kanbanCard
+                        : undefined
+                    }
                     data={data}
                     discovery={discovery.isError ? undefined : discovery.data}
                     tools={(view) => {
@@ -1422,7 +1429,18 @@ function Dashboard({
                 <Kanban
                   node={current?.name ?? ""}
                   open={(card) =>
-                    go("collaboration", { channel: card.thread_id })
+                    void navigate({
+                      to: "/$section",
+                      params: { section: "collaboration" },
+                      search: { channel: card.thread_id },
+                      state: {
+                        kanbanCard: {
+                          thread_id: card.thread_id,
+                          number: card.number,
+                          conducted: card.conducted,
+                        },
+                      },
+                    })
                   }
                 />
               )}
@@ -1593,6 +1611,9 @@ const router = createRouter({
   stringifySearch: stringifyQuery,
 });
 declare module "@tanstack/react-router" {
+  interface HistoryState {
+    kanbanCard?: Pick<KanbanCard, "thread_id" | "number" | "conducted">;
+  }
   interface Register {
     router: typeof router;
   }

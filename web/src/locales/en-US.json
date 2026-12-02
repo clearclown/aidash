@@ -1,4 +1,11 @@
 {
+  "threadActivityHistory": "Activity from the available Thread history.",
+  "kanbanGraph": "Graph View",
+  "kanbanGraphPending": "The graph for this conducted Thread will be available in the next stage.",
+  "kanbanNoConductor": "This Thread has no Conductor.",
+  "kanbanCopyReference": "Copy reference",
+  "kanbanCopied": "Copied",
+  "kanbanCopyFailed": "Copy this reference manually:",
   "kanban_planning": "Planning",
   "kanban_your_turn": "Your turn",
   "kanban_doing": "Doing",

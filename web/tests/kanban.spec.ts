@@ -91,3 +91,56 @@ test("five named columns show Card facts and page independently", async ({
   await expect(doing).toContainText("Second page");
   expect(requests).toEqual(["", "?doing=12", "?ended=13"]);
 });
+
+for (const conducted of [false, true]) {
+  test(`opening a ${conducted ? "conducted" : "direct"} Card keeps its Thread exchange and reference`, async ({
+    page,
+    context,
+  }) => {
+    await setup(page, { subject: true, locale: "en-US" });
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    const empty = { cards: [], next_cursor: null };
+    await page.route("**/api/nodes/default-node/kanban", (route) =>
+      route.fulfill({
+        json: {
+          planning: empty,
+          your_turn: empty,
+          stuck: empty,
+          ended: empty,
+          doing: {
+            cards: [
+              {
+                ...card(24, "Research", "doing"),
+                thread_id: "thread-one",
+                conducted,
+              },
+            ],
+            next_cursor: null,
+          },
+        },
+      }),
+    );
+    await page.goto("/kanban");
+    await page.getByRole("button", { name: "T-24 Research" }).click();
+    await expect(page).toHaveURL(/collaboration\?channel=thread-one/);
+    await expect(
+      page.getByText("Evidence is ready to review.", { exact: true }).first(),
+    ).toBeVisible();
+    await page.getByRole("tab", { name: "Graph View" }).click();
+    await expect(
+      page.getByText(
+        conducted
+          ? "The graph for this conducted Thread will be available in the next stage."
+          : "This Thread has no Conductor.",
+      ),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Copy reference" }).click();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+      "@T-24",
+    );
+    await page.reload();
+    await expect(
+      page.getByRole("button", { name: "Copy reference" }),
+    ).toBeVisible();
+  });
+}

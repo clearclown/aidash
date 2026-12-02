@@ -1,4 +1,11 @@
 {
+  "threadActivityHistory": "取得できたスレッド履歴のアクティビティを表示します。",
+  "kanbanGraph": "Graph View",
+  "kanbanGraphPending": "このスレッドの Conductor とエージェントの図は次の段階で表示されます。",
+  "kanbanNoConductor": "このスレッドには Conductor がいません。",
+  "kanbanCopyReference": "参照をコピー",
+  "kanbanCopied": "コピーしました",
+  "kanbanCopyFailed": "この参照を手動でコピーしてください。",
   "kanban_planning": "計画中",
   "kanban_your_turn": "あなたの対応待ち",
   "kanban_doing": "進行中",
