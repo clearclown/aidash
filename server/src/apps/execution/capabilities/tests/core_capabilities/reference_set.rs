@@ -436,6 +436,27 @@ async fn text_that_is_not_utf8_keeps_its_original_and_says_why_it_cannot_be_read
 		added["files"][0]["reference"]["extraction_state"],
 		"unsupported"
 	);
+	// The metadata survives a storage outage, but a short or missing original
+	// must never be returned as a successful download.
+	let reference = &added["files"][0]["reference"];
+	let path = format!(
+		"/api/references/{}/download",
+		reference["reference_id"].as_str().unwrap()
+	);
+	let blob = super::lifecycle_tests::blob_path(&c, reference["digest"].as_str().unwrap());
+	let retained = c.root.join("retained-original");
+	tokio::fs::rename(&blob, &retained).await.unwrap();
+	let (status, missing) = common::get(&c.app, &c.token, &path).await;
+	assert_eq!(status, 404, "{missing}");
+	assert!(missing.get("data").is_none());
+	tokio::fs::write(&blob, [0x93]).await.unwrap();
+	let (status, short) = common::get(&c.app, &c.token, &path).await;
+	assert_eq!(status, 409, "{short}");
+	assert!(short.to_string().contains("OBJECT_INTEGRITY"), "{short}");
+	tokio::fs::rename(&retained, &blob).await.unwrap();
+	let (status, recovered) = common::get(&c.app, &c.token, &path).await;
+	assert_eq!(status, 200, "{recovered}");
+	assert_eq!(recovered["data"], shift_jis);
 	c.close().await;
 }
 
@@ -738,6 +759,23 @@ async fn a_subject_the_policy_grants_reference_delete_revokes_a_file_it_did_not_
 	)
 	.await;
 	assert_eq!(status, 409, "{stale}");
+	// The failed revision check leaves the original downloadable. Offsets
+	// count bytes, including the final newline in "gone\n".
+	let download = format!("/api/references/{id}/download");
+	for (offset, expected) in [(2, "ne\n"), (5, "")] {
+		let (status, chunk) =
+			common::get(&c.app, &token, &format!("{download}?offset={offset}")).await;
+		assert_eq!(status, 200, "{chunk}");
+		assert_eq!(chunk["offset"], offset);
+		assert_eq!(chunk["data"], STANDARD.encode(expected));
+		assert!(chunk["next_offset"].is_null(), "{chunk}");
+	}
+	let (status, invalid) = common::get(&c.app, &token, &format!("{download}?offset=6")).await;
+	assert_eq!(status, 400, "{invalid}");
+	assert!(
+		invalid.to_string().contains("INVALID_READ_RANGE"),
+		"{invalid}"
+	);
 	let (status, result) = request(
 		&c.app,
 		bob,
@@ -748,6 +786,9 @@ async fn a_subject_the_policy_grants_reference_delete_revokes_a_file_it_did_not_
 	.await;
 	assert_eq!(status, 200, "{result}");
 
+	let (status, withdrawn) = common::get(&c.app, &token, &format!("{download}?offset=2")).await;
+	assert_eq!(status, 404, "{withdrawn}");
+	assert!(withdrawn.get("data").is_none(), "{withdrawn}");
 	let (status, refused) = start(&c, &token, c.task).await;
 	assert_eq!(status, 404, "{refused}");
 	assert!(refused.to_string().contains("gone/plan.md"), "{refused}");
