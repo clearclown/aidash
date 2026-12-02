@@ -148,7 +148,7 @@ pub(super) async fn conduct(
 	key: &str,
 ) -> Result<Value> {
 	let previous = saved(access, run.thread_id).await?;
-	let signature = crate::registry::digest(&json!([run.id, op, input]));
+
 	if op == "work_handoff" {
 		let mut state = previous.ok_or(Error::Forbidden)?;
 		if state.runtime.conductor != Some(run.id) || needs_restart(access, &state.runtime).await? {
@@ -162,18 +162,9 @@ pub(super) async fn conduct(
 			.map_err(refusal)?;
 		deliver(access, f, &state, run, key, notices, true).await?;
 		let result = json!({"team_wait":true,"team_tasks":state.runtime.members.values().map(|m|m.task).collect::<Vec<_>>(),"wait_seconds":3600});
-		SubnodeOperationReceipt::save(
-			&mut **access.tx,
-			&access.identity.tenant,
-			run.id,
-			key,
-			&signature,
-			result.clone(),
-		)
-		.await?;
 		persist(access, run.thread_id, &state).await?;
 		record_work(access, f, &state, run, "Work handed to the Entry Points").await?;
-		return Ok(result);
+		return super::record_receipt(access, run, op, input, key, result).await;
 	}
 	if op != "topology_apply" {
 		return Err(Error::Forbidden);
@@ -405,15 +396,6 @@ pub(super) async fn conduct(
 	runtime.links = links;
 	runtime.conductor = Some(run.id);
 	let result = json!({"revision":revision+1,"violations":[]});
-	SubnodeOperationReceipt::save(
-		&mut **management.access.tx,
-		&management.access.identity.tenant,
-		run.id,
-		key,
-		&signature,
-		result.clone(),
-	)
-	.await?;
 	let state = Saved {
 		document: doc,
 		revision: revision + 1,
@@ -431,7 +413,7 @@ pub(super) async fn conduct(
 			json!({"run_id":run.id, "links":state.runtime.links, "revision":state.revision,"reasons":reasons,"document":state.document,"runs":state.runtime.members.iter().map(|(id,m)|(id,m.run)).collect::<BTreeMap<_,_>>(),"request":input.get("request")}),
 		)
 		.await?;
-	Ok(result)
+	super::record_receipt(management.access, run, op, input, key, result).await
 }
 
 fn refusal(reason: &str) -> Error {

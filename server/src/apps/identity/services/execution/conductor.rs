@@ -405,13 +405,24 @@ async fn invoke(
 			Err(errors) => return Ok(json!({"violations":errors})),
 		}
 	};
+	// Stage-one receipts issued before team operation receipts existed kept the last key on the Card.
+	if op == "topology_apply"
+		&& let Some(old) = &saved
+		&& old.key == key
+	{
+		if serde_json::to_value(&doc)? != serde_json::to_value(&old.document)? {
+			return Err(Error::Conflict(
+				"The Topology call key was reused with another document.".into(),
+			));
+		}
+		return Ok(json!({"revision":old.revision,"violations":[]}));
+	}
 	let (violations, team) = check(access, f, &doc).await?;
 	if op == "topology_check" || !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
 	}
 	if op == "topology_apply"
 		&& let Some(old) = &saved
-		&& old.key != key
 	{
 		if input["revision"].as_i64() != Some(old.revision) {
 			return Err(Error::Conflict("The Topology revision changed.".into()));
@@ -468,19 +479,14 @@ async fn invoke(
 			team.model,
 		)
 		.await?;
-		return Ok(json!({"task_id":child,"wait_seconds":3600}));
+		let result = json!({"task_id":child,"wait_seconds":3600});
+		return record_receipt(management.access, run, op, &input, key, result).await;
 	}
 	if op != "topology_apply" {
 		return Err(Error::Forbidden);
 	}
 	let mut retained = None;
 	let revision = match saved {
-		Some(ref state)
-			if state.key == key
-				&& serde_json::to_value(&state.document)? == serde_json::to_value(&doc)? =>
-		{
-			return Ok(json!({"revision":state.revision}));
-		}
 		Some(ref state) if input["revision"].as_i64() == Some(state.revision) => {
 			let old = management
 				.lock(state.subnode)
@@ -583,5 +589,33 @@ async fn invoke(
 			json!({"run_id":run.id, "subnode":value.subnode, "revision":revision,"reasons":reasons,"document":value.document,"request":input.get("request")}),
 		)
 		.await?;
-	Ok(json!({"revision":revision,"violations":[]}))
+	record_receipt(
+		management.access,
+		run,
+		op,
+		&input,
+		key,
+		json!({"revision":revision,"violations":[]}),
+	)
+	.await
+}
+
+async fn record_receipt(
+	access: &mut Access,
+	run: &Run,
+	operation: &str,
+	input: &Value,
+	key: &str,
+	result: Value,
+) -> Result<Value> {
+	crate::apps::execution::models::subnodes::SubnodeOperationReceipt::save(
+		&mut **access.tx,
+		&access.identity.tenant,
+		run.id,
+		key,
+		&crate::registry::digest(&json!([run.id, operation, input])),
+		result.clone(),
+	)
+	.await?;
+	Ok(result)
 }
