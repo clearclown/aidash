@@ -941,3 +941,353 @@ async fn a_run_handles_missing_consent_according_to_its_approval_mode(
 	assert!(!last.to_string().contains("canary"), "{last}");
 	t.cleanup().await;
 }
+
+/// A consent the person refuses, or that the issuer refuses to exchange, is
+/// reported in the popup and stores no token; authorizing an already active
+/// Connection says it reconnected and keeps one row with the new revision.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_denied_or_failed_consent_stores_nothing_and_reauthorization_reconnects(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let t = Lifecycle::new(fixture, None).await;
+	// The person declines at the authorization server.
+	let (query, cookie) = t.start().await;
+	let denied = t
+		.callback(
+			Some(&cookie),
+			&format!("state={}&error=access_denied", query["state"]),
+		)
+		.await;
+	assert_eq!(denied.status(), 200);
+	assert_eq!(denied.headers()["cache-control"], "no-store");
+	let page = String::from_utf8_lossy(denied.body()).into_owned();
+	assert!(page.contains("connection=denied"), "{page}");
+	assert!(t.forms("/token").is_empty(), "a refusal exchanges nothing");
+	let (status, listed) = t
+		.browser
+		.send("GET", "/api/tenants/acme/connections", Value::Null)
+		.await;
+	assert_eq!(status, 200, "{listed}");
+	assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+	assert_eq!(listed[0]["state"], "pending");
+	assert_eq!(listed[0]["revision"], 1);
+	let id: uuid::Uuid = listed[0]["id"].as_str().unwrap().parse().unwrap();
+	let service = t.f.store.oauth_connections.as_ref().unwrap();
+	assert!(
+		service
+			.store
+			.versions("acme", &service.store.connection_resource(id))
+			.await
+			.unwrap()
+			.is_empty(),
+		"a refused consent stores no token version"
+	);
+
+	// The issuer refuses the code the browser returns.
+	let (query, cookie) = t.start().await;
+	let failed = t
+		.callback(
+			Some(&cookie),
+			&format!("state={}&code=refused-code", query["state"]),
+		)
+		.await;
+	assert_eq!(failed.status(), 200);
+	let page = String::from_utf8_lossy(failed.body()).into_owned();
+	assert!(page.contains("connection=failed"), "{page}");
+	assert_eq!(t.forms("/token").len(), 1, "one exchange was attempted");
+	let (_, listed) = t
+		.browser
+		.send("GET", "/api/tenants/acme/connections", Value::Null)
+		.await;
+	assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+	assert_eq!(listed[0]["state"], "pending");
+	assert_eq!(listed[0]["revision"], 1, "a failure keeps the pending row");
+	assert!(
+		service
+			.store
+			.versions("acme", &service.store.connection_resource(id))
+			.await
+			.unwrap()
+			.is_empty(),
+		"a failed exchange stores no token version"
+	);
+
+	// A later consent succeeds, and repeating it reconnects the same row.
+	let connected = t.connect().await;
+	assert_eq!(connected["state"], "active");
+	assert_eq!(connected["revision"], 2);
+	let (query, cookie) = t.start().await;
+	let reconnected = t
+		.callback(
+			Some(&cookie),
+			&format!("state={}&code={CODE}", query["state"]),
+		)
+		.await;
+	assert_eq!(reconnected.status(), 200);
+	let page = String::from_utf8_lossy(reconnected.body()).into_owned();
+	assert!(page.contains("connection=reconnected"), "{page}");
+	let (_, listed) = t
+		.browser
+		.send("GET", "/api/tenants/acme/connections", Value::Null)
+		.await;
+	assert_eq!(
+		listed.as_array().unwrap().len(),
+		1,
+		"reauthorizing reuses the Connection"
+	);
+	assert_eq!(listed[0]["state"], "active");
+	assert_eq!(listed[0]["revision"], 3);
+	t.cleanup().await;
+}
+
+/// Starting from an MCP tool is bounded by that tool: its kind, its exact
+/// resource and the scopes it declares. A refused start registers no client;
+/// a permitted one sends only the declared scope to the authorization server.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_tool_scoped_start_is_bounded_by_the_tool_and_registers_only_when_permitted(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let t = Lifecycle::new(fixture, None).await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let tool = |id: &str, transport: Value| -> aidash_server::registry::Entry {
+		serde_json::from_value(json!({
+			"id":id,"version":"1.0.0","kind":"tool",
+			"name":{"en":"Tool-scoped MCP"},"description":{"en":"tool-scoped connection fixture"},
+			"config":{"registry_deployment":t.f.config.deployment,"provider":"integration.mcp@1",
+				"operation":"invoke","default_alias":"lookup","tier":"integration","transport":transport}
+		}))
+		.unwrap()
+	};
+	let model: aidash_server::registry::Entry = serde_json::from_value(json!({
+		"id":"not-a-tool","version":"1.0.0","kind":"model",
+		"name":{"en":"Model"},"description":{"en":"not a tool"},
+		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1",
+			"context_window":8192,"max_output_tokens":4096,"modalities":["text"],"cost":{}}
+	}))
+	.unwrap();
+	t.f.registry.register(&tenant, model).await.unwrap();
+	t.f.registry
+		.register(
+			&tenant,
+			tool(
+				"other-resource",
+				json!({"transport":"mcp","endpoint":format!("{}/not-this-mcp", t.issuer.url()),
+					"tool_name":"lookup","replay":"read_only","idempotency_argument":null,
+					"scopes":["read"]}),
+			),
+		)
+		.await
+		.unwrap();
+	t.f.registry
+		.register(
+			&tenant,
+			tool(
+				"this-resource",
+				json!({"transport":"mcp","endpoint":t.resource,"tool_name":"lookup",
+					"replay":"read_only","idempotency_argument":null,"scopes":["read"]}),
+			),
+		)
+		.await
+		.unwrap();
+	let start = async |body: Value| {
+		t.browser
+			.send("POST", "/api/tenants/acme/connections/authorizations", body)
+			.await
+	};
+
+	for (id, expected) in [
+		("not-a-tool", "must name an MCP tool"),
+		("other-resource", "does not name this MCP resource"),
+	] {
+		let (code, refused) = start(json!({
+			"resource": t.resource, "scopes": ["read"],
+			"tool": {"id": id, "version": "1.0.0"}
+		}))
+		.await;
+		assert_eq!(code, 400, "{refused}");
+		assert!(refused.to_string().contains(expected), "{refused}");
+	}
+	let (code, refused) = start(json!({
+		"resource": t.resource, "scopes": ["read"],
+		"tool": {"id": "unknown-tool", "version": "1.0.0"}
+	}))
+	.await;
+	assert_eq!(code, 404, "an unknown tool is not found: {refused}");
+	let (code, refused) = start(json!({
+		"resource": t.resource, "scopes": ["write"],
+		"tool": {"id": "this-resource", "version": "1.0.0"}
+	}))
+	.await;
+	assert_eq!(code, 400, "{refused}");
+	assert!(
+		refused.to_string().contains("is not permitted by the tool"),
+		"{refused}"
+	);
+	assert_eq!(
+		t.issuer.calls_to("/register").count(),
+		0,
+		"a refused start registers no client"
+	);
+
+	let (code, started) = start(json!({
+		"resource": t.resource, "scopes": ["read"],
+		"tool": {"id": "this-resource", "version": "1.0.0"}
+	}))
+	.await;
+	assert_eq!(code, 200, "{started}");
+	let authorization =
+		reqwest::Url::parse(started["authorization_url"].as_str().unwrap()).unwrap();
+	assert_eq!(
+		authorization
+			.query_pairs()
+			.find(|(key, _)| key == "scope")
+			.map(|(_, value)| value.into_owned()),
+		Some("read".to_owned())
+	);
+	assert_eq!(t.issuer.calls_to("/register").count(), 1);
+	t.cleanup().await;
+}
+
+/// A start refuses an ambiguous client choice, an unregistered Scratch Space
+/// Client and an unsafe return destination before it probes the MCP server;
+/// a Subject Credential has no browser session to bind the consent to.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_start_refuses_ambiguous_clients_and_unsafe_return_destinations(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let t = Lifecycle::new(fixture, None).await;
+	let path = "/api/tenants/acme/connections/authorizations";
+	let (status, body) = t
+		.browser
+		.send(
+			"POST",
+			path,
+			json!({"resource":t.resource,"issuer":"https://issuer.example",
+				"tool":{"id":"lookup","version":"1.0.0"}}),
+		)
+		.await;
+	assert_eq!(status, 400, "{body}");
+	assert!(body.to_string().contains("issuer or an MCP tool"), "{body}");
+	let (status, body) = t
+		.browser
+		.send(
+			"POST",
+			path,
+			json!({"resource":t.resource,"scratch_space":uuid::Uuid::now_v7()}),
+		)
+		.await;
+	assert_eq!(status, 400, "{body}");
+	assert!(
+		body.to_string().contains("registered OAuth Client"),
+		"{body}"
+	);
+	for return_to in [
+		"//evil.example/settings",
+		"/settings\nx",
+		"https://evil.example/",
+	] {
+		let (status, body) = t
+			.browser
+			.send(
+				"POST",
+				path,
+				json!({"resource":t.resource,"scopes":["read"],"return_to":return_to}),
+			)
+			.await;
+		assert_eq!(status, 400, "{body}");
+		assert!(
+			body.to_string().contains("invalid return destination"),
+			"{body}"
+		);
+	}
+	let (status, body) = common::post(
+		&t.browser.app,
+		&t.token,
+		path,
+		json!({"resource":t.resource,"scopes":["read"]}),
+	)
+	.await;
+	assert_eq!(
+		status, 403,
+		"a Subject Credential cannot start the browser flow: {body}"
+	);
+	assert_eq!(
+		t.issuer
+			.calls_to("/.well-known/oauth-protected-resource/mcp")
+			.count(),
+		0,
+		"every refusal happened before discovery"
+	);
+	t.cleanup().await;
+}
+
+/// A probe needs authority to create definitions or use Tenant Secrets, and
+/// its resource must be a canonical absolute URL; neither a refusal nor an
+/// invalid URL reaches the MCP server (ADR 0100).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_probe_requires_registry_or_secret_authority_and_a_canonical_resource(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let t = Lifecycle::new(fixture, None).await;
+	let invalid = format!(
+		"/api/tenants/acme/connections/probe?resource={}",
+		url_escape("not-a-url")
+	);
+	let (status, body) = t.browser.send("GET", &invalid, Value::Null).await;
+	assert_eq!(status, 400, "{body}");
+	assert!(body.to_string().contains("OAuth resource URL"), "{body}");
+	assert_eq!(
+		t.issuer
+			.calls_to("/.well-known/oauth-protected-resource/mcp")
+			.count(),
+		0,
+		"an invalid resource is never probed"
+	);
+
+	// With only a read permission, neither registry.create nor secret.use
+	// admits a probe.
+	let auth = aidash_server::authorization::Authorization {
+		pool: t.f.store.pool.clone(),
+	};
+	let snapshot = auth.snapshot("acme").await.unwrap();
+	let mut bundle = serde_json::to_value(snapshot.bundle).unwrap();
+	bundle["policies"] = json!([{"id":"read-only","effect":"allow",
+		"subjects":{"any":true},"actions":["thread.read"],"resources":{"kinds":["thread"]}}]);
+	auth.replace(
+		"acme",
+		snapshot.revision,
+		serde_json::from_value(bundle).unwrap(),
+		"deployment_administrator",
+	)
+	.await
+	.unwrap();
+	let valid = format!(
+		"/api/tenants/acme/connections/probe?resource={}",
+		url_escape(&t.resource)
+	);
+	let (status, body) = t.browser.send("GET", &valid, Value::Null).await;
+	assert_eq!(
+		status, 403,
+		"a probe needs registry.create or secret.use: {body}"
+	);
+	assert_eq!(
+		t.issuer
+			.calls_to("/.well-known/oauth-protected-resource/mcp")
+			.count(),
+		0,
+		"a refused probe never reaches the MCP server"
+	);
+	t.cleanup().await;
+}
