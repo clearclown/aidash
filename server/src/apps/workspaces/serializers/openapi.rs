@@ -134,13 +134,12 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		)?;
 	contracts.path(document, views::scratch::changes, &["Uuid"])?;
 	contracts.query::<_, super::scratch::ChangePage>(document, views::scratch::changes)?;
-	contracts
-		.response::<_, aidash_application::ports::capabilities::execution_pod::ChangeLogChunk>(
-			document,
-			views::scratch::changes,
-			200,
-			"application/json",
-		)?;
+	contracts.response::<_, super::scratch::SystemChangesPage>(
+		document,
+		views::scratch::changes,
+		200,
+		"application/json",
+	)?;
 	contracts.path(document, views::scratch::read, &["Uuid"])?;
 	contracts
 		.request::<_, super::scratch::ScratchSettingsUpdate>(document, views::scratch::settings)?;

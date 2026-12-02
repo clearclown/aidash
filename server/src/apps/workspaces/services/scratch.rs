@@ -165,20 +165,158 @@ pub(crate) async fn changes(
 	actor: Actor,
 	id: Uuid,
 	page: super::super::serializers::scratch::ChangePage,
-) -> Result<Value> {
+) -> Result<SystemChangesPage> {
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime;
+	use base64::Engine as _;
+	use std::collections::{BTreeMap, BTreeSet};
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::Forbidden);
 	};
 
 	authorize_generation(f, &identity, id, page.generation).await?;
 	let runner = crate::bootstrap::operation_runner(&f.store)?;
-	let chunk = runner.change_log(&id.to_string(), page.offset, 65536).await;
+	let limit = page.limit.unwrap_or(25).clamp(1, 100);
+	let mut offset = page.offset;
+	let mut rows = Vec::new();
+	let mut names = BTreeSet::new();
+	let mut eof = false;
+	let mut chunk_limit = 65536u32;
+	let strings = |value: Option<&Value>| -> BTreeSet<String> {
+		value
+			.and_then(Value::as_array)
+			.map(|items| {
+				items
+					.iter()
+					.filter_map(Value::as_str)
+					.map(str::to_owned)
+					.collect()
+			})
+			.unwrap_or_default()
+	};
+	for _ in 0..8 {
+		let chunk = runner
+			.change_log(&id.to_string(), offset, chunk_limit)
+			.await
+			.map_err(|_| {
+				Error::Conflict(
+					"System Changes are unavailable while the Execution Pod is offline".into(),
+				)
+			})?;
+		let bytes = base64::engine::general_purpose::STANDARD
+			.decode(chunk.data.as_bytes())
+			.map_err(|_| Error::Invalid("invalid System Change log".into()))?;
+		let mut consumed = 0usize;
+		for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+			if !line.ends_with(b"\n") {
+				break;
+			}
+			consumed += line.len();
+			let Ok(record) = serde_json::from_slice::<Value>(line) else {
+				continue;
+			};
+			let runs: BTreeSet<Uuid> = record
+				.get("run_ids")
+				.and_then(Value::as_array)
+				.map(|items| {
+					items
+						.iter()
+						.filter_map(Value::as_str)
+						.filter_map(|raw| Uuid::parse_str(raw).ok())
+						.collect()
+				})
+				.unwrap_or_else(|| {
+					record
+						.get("run_id")
+						.and_then(Value::as_str)
+						.and_then(|raw| Uuid::parse_str(raw).ok())
+						.into_iter()
+						.collect()
+				});
+			let changes = record.get("changes");
+			let gap = changes.is_none() || record.get("gap").is_some_and(|gap| !gap.is_null());
+			if page.run.is_some_and(|run| !runs.contains(&run)) {
+				continue;
+			}
+			if gap && page.run.is_some() {
+				continue;
+			}
+			names.extend(runs.iter().copied());
+			let mut operations = strings(record.get("operation_ids"));
+			if operations.is_empty()
+				&& let Some(operation) = record.get("operation_id").and_then(Value::as_str)
+			{
+				operations.insert(operation.to_owned());
+			}
+			rows.push(SystemChangeRow {
+				time: record
+					.get("recorded_at")
+					.and_then(Value::as_f64)
+					.unwrap_or(0.0),
+				runs: runs
+					.into_iter()
+					.map(|id| SystemChangeRun { id, name: None })
+					.collect(),
+				operations: operations.into_iter().collect(),
+				ambiguous: record.get("attribution").and_then(Value::as_str) == Some("ambiguous"),
+				gap,
+				added: changes
+					.map(|changes| strings(changes.get("added")))
+					.unwrap_or_default()
+					.into_iter()
+					.collect(),
+				modified: changes
+					.map(|changes| strings(changes.get("modified")))
+					.unwrap_or_default()
+					.into_iter()
+					.collect(),
+				removed: changes
+					.map(|changes| strings(changes.get("removed")))
+					.unwrap_or_default()
+					.into_iter()
+					.collect(),
+			});
+			if rows.len() >= limit {
+				break;
+			}
+		}
+		offset += consumed as u64;
+		eof = chunk.eof && consumed == bytes.len();
+		if rows.len() >= limit || eof {
+			break;
+		}
+		if consumed == 0 {
+			if chunk_limit < 262144 {
+				chunk_limit = 262144;
+				continue;
+			}
+			eof = chunk.eof;
+			break;
+		}
+	}
 	authorize_generation(f, &identity, id, page.generation).await?;
-	let chunk = chunk.map_err(|_| {
-		Error::Conflict("System Changes are unavailable while the Execution Pod is offline".into())
-	})?;
-	Ok(serde_json::to_value(chunk)?)
+	// Resolve names after the page is fixed, so the cursor stays stable.
+	let mut resolved: BTreeMap<Uuid, Option<String>> = BTreeMap::new();
+	for run in names {
+		if let Ok(scope) = f.store.run_tenancy(run).await
+			&& let Ok(record) = f.store.run(&scope, run).await
+		{
+			let name = match f.store.task(&scope, record.task_id).await {
+				Ok(task) if !task.title.trim().is_empty() => Some(task.title),
+				_ => Some(format!("{}@{}", record.agent_id, record.agent_version)),
+			};
+			resolved.insert(run, name);
+		}
+	}
+	for row in &mut rows {
+		for run in &mut row.runs {
+			run.name = resolved.get(&run.id).cloned().flatten();
+		}
+	}
+	Ok(SystemChangesPage {
+		rows,
+		next_offset: offset,
+		eof,
+	})
 }
 
 async fn authorize_generation(

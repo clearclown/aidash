@@ -65,8 +65,7 @@ function serviceReasonKey(reason: string | null | undefined) {
 function SystemChanges({ space }: { space: Space }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const [filter, setFilter] = useState("");
-  const [page, setPage] = useState(0);
+  const [run, setRun] = useState("");
   const log = useInfiniteQuery({
     queryKey: [
       "system-changes",
@@ -74,13 +73,19 @@ function SystemChanges({ space }: { space: Space }) {
       transportGeneration(),
       space.id,
       space.wipe_generation,
+      run.trim(),
     ],
     enabled: open,
     initialPageParam: 0,
     queryFn: ({ pageParam, signal }) =>
       scratchSystemChanges(
         space.id,
-        { generation: space.wipe_generation, offset: pageParam },
+        {
+          generation: space.wipe_generation,
+          offset: pageParam,
+          run: run.trim() || undefined,
+          limit: 25,
+        },
         { signal },
       ),
     getNextPageParam: (last) => (last.eof ? undefined : last.next_offset),
@@ -90,9 +95,6 @@ function SystemChanges({ space }: { space: Space }) {
     () => systemChangeRows(log.data?.pages ?? []),
     [log.data],
   );
-  const visible = rows.filter(
-    (row) => !filter || row.runs.some((id) => id.includes(filter.trim())),
-  );
   return (
     <details onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>{t("systemChanges")}</summary>
@@ -100,21 +102,19 @@ function SystemChanges({ space }: { space: Space }) {
         <div className="grid gap-2 py-2">
           <Field label={t("systemChangesRunFilter")}>
             <Input
-              value={filter}
-              onChange={(event) => {
-                setFilter(event.target.value);
-                setPage(0);
-              }}
+              value={run}
+              placeholder={t("systemChangesRunFilterPlaceholder")}
+              onChange={(event) => setRun(event.target.value)}
             />
           </Field>
           {log.isFetching && <Hint>{t("loading")}</Hint>}
           {log.isError && (
             <Notice role="alert">{t("systemChangesUnavailable")}</Notice>
           )}
-          {log.isSuccess && !visible.length && (
+          {log.isSuccess && !rows.length && (
             <Hint>{t("systemChangesEmpty")}</Hint>
           )}
-          {visible.slice(page * 25, (page + 1) * 25).map((row) => (
+          {rows.map((row) => (
             <details key={row.key}>
               <summary className="break-words">
                 {row.time > 0 && new Date(row.time * 1000).toLocaleString()}
@@ -124,7 +124,8 @@ function SystemChanges({ space }: { space: Space }) {
                   : row.runs.length
                     ? (row.ambiguous
                         ? t("systemChangesCandidates") + " "
-                        : "") + row.runs.join(", ")
+                        : "") +
+                      row.runs.map((item) => item.name || item.id).join(", ")
                     : t("systemChangesUnknown")}
                 {!row.gap &&
                   ` · +${row.added.size} ~${row.modified.size} −${row.removed.size}`}
@@ -145,16 +146,6 @@ function SystemChanges({ space }: { space: Space }) {
             </details>
           ))}
           <div className="flex flex-wrap gap-2">
-            {page > 0 && (
-              <Button type="button" onClick={() => setPage(page - 1)}>
-                {t("previous")}
-              </Button>
-            )}
-            {(page + 1) * 25 < visible.length && (
-              <Button type="button" onClick={() => setPage(page + 1)}>
-                {t("next")}
-              </Button>
-            )}
             {log.hasNextPage && (
               <Button
                 type="button"
@@ -167,10 +158,7 @@ function SystemChanges({ space }: { space: Space }) {
             <Button
               type="button"
               disabled={log.isFetching}
-              onClick={() => {
-                setPage(0);
-                void log.refetch();
-              }}
+              onClick={() => void log.refetch()}
             >
               {t("refresh")}
             </Button>
@@ -198,6 +186,7 @@ function Edit({
       transportGeneration(),
       space.id,
       space.wipe_generation,
+      run.trim(),
     ],
     queryFn: ({ signal }) =>
       scratchAllocation(

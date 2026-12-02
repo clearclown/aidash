@@ -47,7 +47,43 @@ pub(crate) struct ScratchList {
 #[derive(Deserialize, Serialize, JsonSchema)]
 pub(crate) struct ChangePage {
 	pub generation: i64,
+	#[serde(default)]
 	pub offset: u64,
+	/// Only rows attributed to this Run.
+	#[serde(default)]
+	pub run: Option<Uuid>,
+	#[serde(default)]
+	pub limit: Option<u32>,
+}
+
+/// One Run named in a System Change record.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct SystemChangeRun {
+	pub id: Uuid,
+	/// The Task title, or the Agent and version when the Task has no title.
+	pub name: Option<String>,
+}
+
+/// One parsed System Change record, in log order.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct SystemChangeRow {
+	pub time: f64,
+	pub runs: Vec<SystemChangeRun>,
+	pub operations: Vec<String>,
+	pub ambiguous: bool,
+	pub gap: bool,
+	pub added: Vec<String>,
+	pub modified: Vec<String>,
+	pub removed: Vec<String>,
+}
+
+/// A stable page of System Change records. `next_offset` is a byte cursor into
+/// the append-only log, so appended records never shift an earlier page.
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct SystemChangesPage {
+	pub rows: Vec<SystemChangeRow>,
+	pub next_offset: u64,
+	pub eof: bool,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]

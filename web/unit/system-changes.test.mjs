@@ -2,43 +2,75 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { systemChangeRows } from "../src/system-changes.ts";
 
-test("reads split UTF-8 and groups paths without assigning concurrent work to a command", () => {
-  const rows = [
+test("keeps the server page order, names and path sets", () => {
+  const pages = [
     {
-      recorded_at: 1,
-      operation_ids: ["a"],
-      run_id: "r",
-      changes: { added: ["日本"] },
+      rows: [
+        {
+          time: 2,
+          operations: ["a"],
+          runs: [{ id: "r", name: "Report run" }],
+          ambiguous: false,
+          gap: false,
+          added: ["q"],
+          modified: [],
+          removed: [],
+        },
+        {
+          time: 1,
+          operations: ["a"],
+          runs: [{ id: "r", name: "Report run" }],
+          ambiguous: false,
+          gap: false,
+          added: ["日本"],
+          modified: [],
+          removed: [],
+        },
+      ],
     },
     {
-      recorded_at: 2,
-      operation_ids: ["a"],
-      run_id: "r",
-      changes: { modified: ["p", "p"] },
+      rows: [
+        {
+          time: 3,
+          operations: ["a", "b"],
+          runs: [
+            { id: "r", name: "Report run" },
+            { id: "s", name: null },
+          ],
+          ambiguous: true,
+          gap: false,
+          added: [],
+          modified: ["p", "p"],
+          removed: [],
+        },
+        {
+          time: 4,
+          operations: [],
+          runs: [],
+          ambiguous: false,
+          gap: true,
+          added: [],
+          modified: [],
+          removed: [],
+        },
+      ],
     },
-    {
-      recorded_at: 3,
-      operation_ids: ["b", "a"],
-      run_ids: ["r", "s"],
-      attribution: "ambiguous",
-      changes: { removed: ["q"] },
-    },
-    { recorded_at: 4, gap: "overflow" },
-    { recorded_at: 5, run_id: "legacy", changes: { added: ["q"] } },
   ];
-  const bytes = Buffer.from(
-    rows.map((row) => JSON.stringify(row)).join("\n") + "\n",
+  const rows = systemChangeRows(pages);
+  assert.deepEqual(
+    rows.map((row) => row.time),
+    [2, 1, 3, 4],
   );
-  const cut = bytes.indexOf("日") + 1;
-  const pages = [bytes.subarray(0, cut), bytes.subarray(cut)].map((chunk) => ({
-    data: chunk.toString("base64"),
-  }));
-  assert.equal(systemChangeRows(pages.slice(0, 1)).length, 0);
-  const [legacy, gap, concurrent, command] = systemChangeRows(pages);
-  assert.deepEqual(legacy.runs, ["legacy"]);
-  assert.ok(gap.gap);
-  assert.ok(concurrent.ambiguous);
-  assert.deepEqual(concurrent.operations, ["a", "b"]);
-  assert.deepEqual([...command.added], ["日本"]);
-  assert.deepEqual([...command.modified], ["p"]);
+  assert.deepEqual(rows[0].runs, [{ id: "r", name: "Report run" }]);
+  assert.ok(rows[3].gap);
+  assert.ok(rows[2].ambiguous);
+  assert.deepEqual(rows[2].operations, ["a", "b"]);
+  assert.deepEqual([...rows[0].added], ["q"]);
+  assert.deepEqual([...rows[1].added], ["日本"]);
+  assert.deepEqual([...rows[2].modified], ["p"]);
+  // Keys are stable across refreshes because they do not include a mutable row index.
+  assert.deepEqual(
+    systemChangeRows(pages).map((row) => row.key),
+    rows.map((row) => row.key),
+  );
 });

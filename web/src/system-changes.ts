@@ -1,8 +1,10 @@
+export type ChangeRun = { id: string; name?: string | null };
+
 export type ChangeRow = {
   key: string;
   time: number;
   operations: string[];
-  runs: string[];
+  runs: ChangeRun[];
   ambiguous: boolean;
   gap: boolean;
   added: Set<string>;
@@ -10,56 +12,32 @@ export type ChangeRow = {
   removed: Set<string>;
 };
 
-const strings = (value: unknown): string[] =>
-  Array.isArray(value)
-    ? value.filter((v): v is string => typeof v === "string")
-    : [];
+type ApiRow = {
+  time: number;
+  operations: string[];
+  runs: ChangeRun[];
+  ambiguous: boolean;
+  gap: boolean;
+  added: string[];
+  modified: string[];
+  removed: string[];
+};
 
+/** Flatten the server's stable pages in the order the server returned them. */
 export function systemChangeRows(
-  pages: readonly { data: string }[],
+  pages: readonly { rows: ApiRow[] }[],
 ): ChangeRow[] {
-  const decoder = new TextDecoder();
-  const rows = new Map<string, ChangeRow>();
-  let tail = "";
-  let number = 0;
-  for (const page of pages) {
-    const bytes = Uint8Array.from(atob(page.data), (c) => c.charCodeAt(0));
-    const lines = (tail + decoder.decode(bytes, { stream: true })).split("\n");
-    tail = lines.pop() ?? "";
-    for (const line of lines) {
-      number++;
-      let item;
-      try {
-        item = JSON.parse(line);
-      } catch {
-        item = null;
-      }
-      const changes = item?.changes;
-      const gap = !changes || Boolean(item.gap);
-      const operations = strings(
-        item?.operation_ids ?? [item?.operation_id],
-      ).sort();
-      const runs = strings(item?.run_ids ?? [item?.run_id]).sort();
-      const key =
-        !gap && operations.length
-          ? JSON.stringify([item.pod_uid, operations, runs])
-          : String(number);
-      const row = rows.get(key) ?? {
-        key,
-        operations,
-        runs,
-        gap,
-        time: Number(item?.recorded_at ?? 0),
-        ambiguous: item?.attribution === "ambiguous",
-        added: new Set<string>(),
-        modified: new Set<string>(),
-        removed: new Set<string>(),
-      };
-      for (const kind of ["added", "modified", "removed"] as const) {
-        for (const path of strings(changes?.[kind])) row[kind].add(path);
-      }
-      rows.set(key, row);
-    }
-  }
-  return [...rows.values()].sort((a, b) => b.time - a.time);
+  return pages.flatMap((page, pageIndex) =>
+    page.rows.map((row, rowIndex) => ({
+      key: `${pageIndex}:${rowIndex}:${row.time}`,
+      time: row.time,
+      operations: row.operations,
+      runs: row.runs,
+      ambiguous: row.ambiguous,
+      gap: row.gap,
+      added: new Set(row.added),
+      modified: new Set(row.modified),
+      removed: new Set(row.removed),
+    })),
+  );
 }
