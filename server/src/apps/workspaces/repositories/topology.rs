@@ -113,16 +113,20 @@ async fn state(access: &mut Access, run: Option<&RunMetadata>) -> Result<State> 
 	Ok(match run.phase {
 		RunPhase::Failed | RunPhase::Cancelled => State::Failed,
 		RunPhase::Waiting => {
-			let pending: Option<Uuid> = native::query_scalar(
+			let waiting: bool = native::query_scalar(
 				&Query::select()
-					.column(Alias::new("pending_human_request_id"))
+					.expr(
+						Expr::col("pending_human_request_id")
+							.is_not_null()
+							.or(super::kanban::approval_wait()),
+					)
 					.from(Alias::new("task_executions"))
 					.and_where(Expr::col("id").eq(Expr::value(run.id)))
 					.to_string(PostgresQueryBuilder),
 			)
 			.scalar_one(&mut **access.tx)
 			.await?;
-			if pending.is_some() {
+			if waiting {
 				State::WaitingOnPerson
 			} else {
 				State::Asleep
@@ -234,13 +238,15 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		.fetch_all(&mut **access.tx)
 		.await?;
 		let mut current = None;
-		let mut latest_state = State::Asleep;
+		let mut latest_state = None;
 		let mut ids = Vec::new();
 		for task in tasks {
 			if access.task_visible(&task).await? {
 				let work = runs(access, task.id).await?;
-				if current.is_none() {
-					latest_state = state(access, work.first()).await?;
+				if latest_state.is_none() || (current.is_none() && !task.status.is_terminal()) {
+					latest_state = Some(state(access, work.first()).await?);
+				}
+				if current.is_none() && !task.status.is_terminal() {
 					current = Some(Work {
 						id: task.id,
 						title: task.title,
@@ -253,7 +259,7 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 		if let Some(person) = saved.document.participants.first() {
 			card.participants.push(Participant {
 				id: person.id().into(),
-				state: latest_state,
+				state: latest_state.unwrap_or(State::Asleep),
 				current_work: current,
 				cost_nanocredits: cost(access, ids).await?,
 			});

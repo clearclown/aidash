@@ -38,7 +38,11 @@ fn document(tools: &[&str]) -> Value {
 }
 
 impl Scenario {
-	async fn open(fixture: &common::ApplicationFixture, script: Vec<Value>) -> Self {
+	async fn open(
+		fixture: &common::ApplicationFixture,
+		tenant_default: bool,
+		script: Vec<Value>,
+	) -> Self {
 		let (runtime, _, _) = fixture.runtime.parts();
 		let responses = Arc::new(Mutex::new(VecDeque::from(script)));
 		let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -61,16 +65,21 @@ impl Scenario {
 		let node = NodeAddress::derived(runtime.config.deployment.as_str(), "acme");
 		aidash_application::registry::system::install_subjects(&mut bundle, &node);
 		common::replace_policy(&runtime.store, "acme", json!(bundle)).await;
-		let (status, opened) = common::post(
-			&app,
-			&token,
-			"/api/threads",
-			json!({
-				"request":"Check the report.","node":node.node,
-				"task_model":{"model":{"id":"model","version":"1.0.0"}}
-			}),
-		)
-		.await;
+		let mut start = json!({"request":"Check the report.", "node":node.node});
+		let model = json!({"model":{"id":"model","version":"1.0.0"}});
+		if tenant_default {
+			let admin = common::BrowserMapping::new(&runtime, "acme", "alice").await;
+			let path = "/api/tenants/acme/conductor-model";
+			let (status, initial) = admin.send("GET", path, Value::Null).await;
+			assert_eq!(status, 200, "{initial}");
+			assert!(initial["task_model"].is_null());
+			let (status, saved) = admin.send("PUT", path, json!({"task_model":model})).await;
+			assert_eq!(status, 200, "{saved}");
+			assert_eq!(saved["task_model"]["model"], model["model"]);
+		} else {
+			start["task_model"] = model;
+		}
+		let (status, opened) = common::post(&app, &token, "/api/threads", start).await;
 		assert_eq!(status, 200, "{opened}");
 		assert_eq!(
 			opened["delegation"]["agent_id"],
@@ -159,6 +168,7 @@ async fn words_only_closes_without_team_and_reopening_uses_the_same_run(
 ) {
 	let scenario = Scenario::open(
 		&fixture,
+		true,
 		vec![
 			call("goal_propose", json!({"goal":"Explain the report."})),
 			say("The report is ready."),
@@ -176,6 +186,23 @@ async fn words_only_closes_without_team_and_reopening_uses_the_same_run(
 		card["conductor"]["goal"]["verdicts"][0]["judgment"]["verdict"],
 		"met"
 	);
+	let store = &scenario.runtime.store;
+	aidash_server::semantic::worker::sweep(store).await.unwrap();
+	let mut tx = store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let learned: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM memory_engine_jobs WHERE input->>'run' = $1 OR input->>'origin_run' = $1)")
+		.bind(scenario.run.to_string()).fetch_one(&mut *tx).await.unwrap();
+	let bound: bool =
+		sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM memory_run_bindings WHERE run_id = $1)")
+			.bind(scenario.run)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+	tx.commit().await.unwrap();
+	assert!(!learned && !bound);
 	for (text, answers) in [
 		(
 			"An unrelated project",
@@ -220,6 +247,7 @@ async fn no_handoff_before_goal_and_question_goes_to_the_requester(
 ) {
 	let scenario = Scenario::open(
 		&fixture,
+		false,
 		vec![
 			call("work_handoff", json!({"instruction":"Start now"})),
 			call(
@@ -268,6 +296,7 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 	bad["shape"]["why"] = json!("");
 	let scenario = Scenario::open(
 		&fixture,
+		false,
 		vec![
 			call("goal_propose", json!({"goal":"Check the report."})),
 			call("topology_check", json!({"document":bad.to_string()})),
@@ -287,6 +316,25 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 	let waiting = scenario.until(RunPhase::Waiting).await;
 	let (id, _) = common::awaited_tool_call(&waiting).expect("Tool grant needs the requester");
 	assert!(scenario.card().await["topology"].is_null());
+	assert_eq!(
+		scenario.card().await["conductor"]["state"],
+		"waiting_on_person"
+	);
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, board) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/nodes/{node}/kanban"),
+	)
+	.await;
+	assert_eq!(status, 200, "{board}");
+	assert!(
+		board["your_turn"]["cards"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|c| c["thread_id"] == json!(scenario.thread) && c["open_approvals"] == 1)
+	);
 	let checked = scenario.requests.lock().unwrap()[2]["messages"].to_string();
 	assert!(
 		checked.contains("tool_unavailable") && checked.contains("secret_unavailable"),
@@ -306,4 +354,52 @@ async fn applied_team_waits_for_the_person_before_granting_a_tool(
 			.len(),
 		2
 	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_archived_card_refuses_a_message_before_the_judge(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Explain the report."})),
+			say("The report is ready."),
+			say(r#"{"verdict":"met","reason":"Answered."}"#),
+		],
+	)
+	.await;
+	scenario.until(RunPhase::Completed).await;
+	let store = &scenario.runtime.store;
+	let mut tx = store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	sqlx::query("UPDATE threads SET closed_at = now() - interval '32 days' WHERE id = $1")
+		.bind(scenario.thread)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
+		.await
+		.unwrap();
+	let before = scenario.requests.lock().unwrap().len();
+	let (status, msg) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{}/channel-messages", scenario.thread),
+		json!({"content":"Please correct the report.","idempotency_key":Uuid::new_v4()}),
+	)
+	.await;
+	assert_eq!(status, 409, "{msg}");
+	aidash_server::apps::workspaces::services::reopening::sweep(&scenario.runtime)
+		.await
+		.unwrap();
+	assert_eq!(scenario.requests.lock().unwrap().len(), before);
 }
