@@ -388,6 +388,10 @@ name = "core_capabilities"
 path = "src/apps/execution/capabilities/tests/core_capabilities.rs"
 
 [[test]]
+name = "execution_pods"
+path = "src/apps/execution/capabilities/tests/execution_pods.rs"
+
+[[test]]
 name = "http_protection"
 path = "src/apps/execution/tests/http_protection.rs"
 
