@@ -27,6 +27,12 @@ pub fn allows(operation: &str) -> bool {
 		)
 }
 
+/// A grant-free document can be applied without requesting an approval.
+pub fn grants_nothing(document: &str) -> bool {
+	crate::topology::decode(document).is_ok_and(|doc| doc.participants.iter().all(|p| matches!(p,
+		crate::topology::Participant::Agent { tools, secrets, .. } if tools.is_empty() && secrets.is_empty())))
+}
+
 /// Check the resolved operation, independent of the name advertised to a model.
 pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 	if agent == ID {

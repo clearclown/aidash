@@ -132,6 +132,30 @@ async fn check(
 				"Name an approved model as id@version.",
 			);
 		}
+		let actual_model: Option<EntityRef> = match pinned {
+			Some(pinned) => Some(serde_json::from_value(pinned.clone())?),
+			None => selection.as_ref().map(|selection| selection.model.clone()),
+		};
+		if let Some(reference) = actual_model {
+			match catalog::entry(access, &reference, "registry.read").await {
+				Ok(model) if model.kind == "model" => {}
+				Ok(_)
+				| Err(
+					Error::NotFound(_)
+					| Error::Forbidden
+					| Error::AuthorityRefused(_)
+					| Error::Refused(_),
+				) => {
+					issue(
+						Rule::Models,
+						"model_unavailable",
+						"model",
+						"The model must be approved on this Node.",
+					);
+				}
+				Err(error) => return Err(error),
+			}
+		}
 		if let (Some(agent), Some(selection)) = (&entry, &selection) {
 			let subjects = access.subjects.clone();
 			if let Err(e) = bindings::check_task_model(
@@ -409,6 +433,7 @@ async fn invoke(
 	if op != "topology_apply" {
 		return Err(Error::Forbidden);
 	}
+	let mut retained = None;
 	let revision = match saved {
 		Some(ref state)
 			if state.key == key
@@ -421,12 +446,29 @@ async fn invoke(
 				.lock(state.subnode)
 				.await?
 				.ok_or(Error::Forbidden)?;
-			if management.member_has_active_work(&old, &old.leader).await? {
-				return Err(Error::Conflict(
-					"Finish the current Participant's work before replacing the team.".into(),
-				));
-			}
-			if old.state == aidash_domain::subnodes::State::Active {
+			let same_member = old.leader == team.agent
+				&& state.document.participants.first().map(Participant::id)
+					== doc.participants.first().map(Participant::id);
+			if old.state == aidash_domain::subnodes::State::Active && same_member {
+				native::query(
+					&Query::update()
+						.table(Alias::new("subnodes"))
+						.value(
+							Alias::new("allowance"),
+							serde_json::to_value(&team.allowance)?,
+						)
+						.and_where(Expr::col("id").eq(Expr::value(state.subnode.0)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **management.access.tx)
+				.await?;
+				retained = Some(state.subnode);
+			} else if old.state == aidash_domain::subnodes::State::Active {
+				if management.member_has_active_work(&old, &old.leader).await? {
+					return Err(Error::Conflict(
+						"A Participant with unfinished work cannot be removed.".into(),
+					));
+				}
 				aidash_application::subnodes::dissolve(
 					&mut management,
 					&run.metadata(),
@@ -443,28 +485,32 @@ async fn invoke(
 			));
 		}
 	};
-	let input = Create {
-		leader: team.agent.clone(),
-		members: vec![team.agent],
-		allowance: team.allowance.clone(),
-		title: Some(task.title.clone()),
-	};
-	let node_address = format!("{}/{}", management.access.node_id, run.node);
-	let mut creation = Creation {
-		access: management.access,
-		federation: f,
-		node_address,
-		creator_authority: team.allowance,
-		members: Default::default(),
-	};
-	let subnode = match creation.replay(&run.metadata(), key, &input).await? {
-		Some(node) => node,
-		None => creation.insert(&run.metadata(), key, &input).await?,
+	let subnode = if let Some(id) = retained {
+		id
+	} else {
+		let input = Create {
+			leader: team.agent.clone(),
+			members: vec![team.agent],
+			allowance: team.allowance.clone(),
+			title: Some(task.title.clone()),
+		};
+		let node_address = format!("{}/{}", management.access.node_id, run.node);
+		let mut creation = Creation {
+			access: &mut *management.access,
+			federation: f,
+			node_address,
+			creator_authority: team.allowance,
+			members: Default::default(),
+		};
+		match creation.replay(&run.metadata(), key, &input).await? {
+			Some(node) => node.id,
+			None => creation.insert(&run.metadata(), key, &input).await?.id,
+		}
 	};
 	let value = Saved {
 		document: doc,
 		revision,
-		subnode: subnode.id,
+		subnode,
 		key: key.into(),
 	};
 	native::query(
@@ -474,7 +520,7 @@ async fn invoke(
 			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(&mut **creation.access.tx)
+	.execute(&mut **management.access.tx)
 	.await?;
 	Ok(json!({"revision":revision,"violations":[]}))
 }
