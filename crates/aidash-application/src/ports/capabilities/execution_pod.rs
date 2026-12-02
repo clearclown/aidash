@@ -59,11 +59,26 @@ pub enum ExecutionPodErrorCode {
 	FileHelperFailed,
 	PatchReceiptUnavailable,
 	PodUpdating,
+	BrowserBusy,
+	BrowserCallFailed,
+	BrowserNotStarted,
+	BrowserStartFailed,
+	BrowserStarting,
+	BrowserStateFailed,
+	BrowserUnavailable,
+	ImageStatusUnavailable,
+	LogUnavailable,
+	McpBusy,
+	McpCallFailed,
+	McpStartFailed,
+	McpUnavailable,
+	PurgeInProgress,
+	SessionInterrupted,
 	Unknown(String),
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum RecoveryOwner {
-	Agent,
+	Agent(&'static str),
 	Environment,
 	Person,
 }
@@ -72,9 +87,34 @@ impl ExecutionPodErrorCode {
 	pub fn recovery_owner(&self) -> RecoveryOwner {
 		use ExecutionPodErrorCode::*;
 		match self {
-			InvalidPath | InvalidRequest | InvalidFileRequest | FileNotFound | ScratchDiskFull
-			| RequestRejected | CommandConflict | CommandNotFound | NotBackground
-			| PodProcessLimit | CommandRefused | PythonUnavailable => RecoveryOwner::Agent,
+			InvalidPath => RecoveryOwner::Agent(
+				"Choose a relative Scratch Space path, for example notes/report.txt.",
+			),
+			FileNotFound => RecoveryOwner::Agent(
+				"Select an existing file. List the parent directory first, for example with shell command ls -la .",
+			),
+			InvalidRequest | RequestRejected | InvalidFileRequest => RecoveryOwner::Agent(
+				"Use the tool schema and the field limit above. For a file read, for example, start with offset 0.",
+			),
+			ScratchDiskFull => RecoveryOwner::Agent(
+				"Free enough Scratch Space for the proposed write. For example, inspect usage with du -sh ./build before deciding what to keep.",
+			),
+			CommandConflict => RecoveryOwner::Agent(
+				"An operation ID accepts one set of arguments. Poll the existing command ID before requesting different work.",
+			),
+			CommandNotFound | NotBackground => RecoveryOwner::Agent(
+				"Use an operation ID from this Run and of the required kind. For example, select the ID from your background process list.",
+			),
+			CommandRefused => RecoveryOwner::Agent(
+				"This operation was stopped before it started. Check Run control before requesting a new command.",
+			),
+			PodProcessLimit => {
+				RecoveryOwner::Agent("Use fewer simultaneous processes, for example make -j2.")
+			}
+			PythonUnavailable => RecoveryOwner::Agent(
+				"Use an installed interpreter. For example, check command -v python3 in the Scratch Space.",
+			),
+
 			SettingsMismatch | CapacityMismatch | VolumeUnprovisionable | PurgeUnsupported => {
 				RecoveryOwner::Person
 			}
@@ -114,6 +154,21 @@ impl ExecutionPodErrorCode {
 			| FileHelperFailed
 			| PatchReceiptUnavailable
 			| PodUpdating
+			| BrowserBusy
+			| BrowserCallFailed
+			| BrowserNotStarted
+			| BrowserStartFailed
+			| BrowserStarting
+			| BrowserStateFailed
+			| BrowserUnavailable
+			| ImageStatusUnavailable
+			| LogUnavailable
+			| McpBusy
+			| McpCallFailed
+			| McpStartFailed
+			| McpUnavailable
+			| PurgeInProgress
+			| SessionInterrupted
 			| Unknown(_) => RecoveryOwner::Environment,
 		}
 	}
@@ -184,6 +239,21 @@ impl From<&str> for ExecutionPodErrorCode {
 			"file_helper_failed" => Self::FileHelperFailed,
 			"patch_receipt_unavailable" => Self::PatchReceiptUnavailable,
 			"pod_updating" => Self::PodUpdating,
+			"browser_busy" => Self::BrowserBusy,
+			"browser_call_failed" => Self::BrowserCallFailed,
+			"browser_not_started" => Self::BrowserNotStarted,
+			"browser_start_failed" => Self::BrowserStartFailed,
+			"browser_starting" => Self::BrowserStarting,
+			"browser_state_failed" => Self::BrowserStateFailed,
+			"browser_unavailable" => Self::BrowserUnavailable,
+			"image_status_unavailable" => Self::ImageStatusUnavailable,
+			"log_unavailable" => Self::LogUnavailable,
+			"mcp_busy" => Self::McpBusy,
+			"mcp_call_failed" => Self::McpCallFailed,
+			"mcp_start_failed" => Self::McpStartFailed,
+			"mcp_unavailable" => Self::McpUnavailable,
+			"purge_in_progress" => Self::PurgeInProgress,
+			"session_interrupted" => Self::SessionInterrupted,
 			other => Self::Unknown(other.into()),
 		}
 	}
@@ -242,6 +312,21 @@ impl std::fmt::Display for ExecutionPodErrorCode {
 			Self::FileProtocolMismatch => "file_protocol_mismatch",
 			Self::FileHelperFailed => "file_helper_failed",
 			Self::PatchReceiptUnavailable => "patch_receipt_unavailable",
+			Self::BrowserBusy => "browser_busy",
+			Self::BrowserCallFailed => "browser_call_failed",
+			Self::BrowserNotStarted => "browser_not_started",
+			Self::BrowserStartFailed => "browser_start_failed",
+			Self::BrowserStarting => "browser_starting",
+			Self::BrowserStateFailed => "browser_state_failed",
+			Self::BrowserUnavailable => "browser_unavailable",
+			Self::ImageStatusUnavailable => "image_status_unavailable",
+			Self::LogUnavailable => "log_unavailable",
+			Self::McpBusy => "mcp_busy",
+			Self::McpCallFailed => "mcp_call_failed",
+			Self::McpStartFailed => "mcp_start_failed",
+			Self::McpUnavailable => "mcp_unavailable",
+			Self::PurgeInProgress => "purge_in_progress",
+			Self::SessionInterrupted => "session_interrupted",
 			Self::PodUpdating => "pod_updating",
 			Self::Unknown(value) => value,
 		};

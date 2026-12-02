@@ -602,7 +602,10 @@ fn not_delivered(cause: &str) -> Error {
 
 /// Runner codes that prove a call never reached the server.
 fn unsent(code: &ExecutionPodErrorCode) -> bool {
-	matches!(code, ExecutionPodErrorCode::Unknown(code) if code == "mcp_unavailable" || code == "mcp_busy")
+	matches!(
+		code,
+		ExecutionPodErrorCode::McpUnavailable | ExecutionPodErrorCode::McpBusy
+	)
 }
 
 /// A JSON-RPC answer to `tools/call` as [`PluginSessions`](crate::ports::tools::PluginSessions)

@@ -375,14 +375,14 @@ fn now() -> f64 {
 pub fn tool_error(error: ExecutionPodError) -> Error {
 	match error {
 		ExecutionPodError::Remote { code, message } => {
-			let text = format!("{}: {message}", agent_code(&code.to_string()));
-			if code.recovery_owner() != RecoveryOwner::Agent {
+			let RecoveryOwner::Agent(guidance) = code.recovery_owner() else {
 				return Error::Port(Box::new(PodOutage {
 					code,
 					message,
 					may_have_run: true,
 				}));
-			}
+			};
+			let text = format!("{}: {message}. {guidance}", agent_code(&code.to_string()));
 			match code {
 				ExecutionPodErrorCode::CommandNotFound
 				| ExecutionPodErrorCode::FileNotFound
@@ -448,7 +448,7 @@ async fn submit(
 			Ok(())
 		}
 		Err(ExecutionPodError::Remote { code, message })
-			if code.recovery_owner() != RecoveryOwner::Agent
+			if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_))
 				&& code != ExecutionPodErrorCode::SessionReset =>
 		{
 			// Pre-dispatch refusals can retry the existing operation id. For
@@ -487,6 +487,10 @@ async fn submit(
 		}
 		Err(ExecutionPodError::Remote { code, message }) => {
 			// The Runner answered, so it holds nothing for this operation.
+			let message = match code.recovery_owner() {
+				RecoveryOwner::Agent(guidance) => format!("{message}. {guidance}"),
+				_ => message,
+			};
 			let mut result = refused(operation, &code.to_string(), &message);
 			if code == ExecutionPodErrorCode::SessionReset {
 				result["session_reset"] = json!(true);
@@ -597,7 +601,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 			if let Err(error) = ensure(&context).await {
 				return match error {
 					ExecutionPodError::Remote { code, message }
-						if code.recovery_owner() != RecoveryOwner::Agent =>
+						if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_)) =>
 					{
 						Err(Error::Port(Box::new(PodOutage {
 							code,

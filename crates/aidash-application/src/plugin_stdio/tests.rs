@@ -641,7 +641,7 @@ async fn a_lost_answer_is_uncertain_and_the_next_call_starts_a_new_session_witho
 	// Arrange
 	let (pod, _, _, sessions) = setup();
 	pod.answer(Err(ExecutionPodError::Remote {
-		code: ExecutionPodErrorCode::Unknown("mcp_call_failed".into()),
+		code: ExecutionPodErrorCode::McpCallFailed,
 		message: "MCP call outcome is unknown".into(),
 	}));
 
@@ -686,7 +686,7 @@ async fn a_session_that_is_gone_proves_the_call_was_not_delivered() {
 	// Arrange
 	let (pod, _, _, sessions) = setup();
 	pod.answer(Err(ExecutionPodError::Remote {
-		code: ExecutionPodErrorCode::Unknown("mcp_unavailable".into()),
+		code: ExecutionPodErrorCode::McpUnavailable,
 		message: "MCP session is not running".into(),
 	}));
 
@@ -1168,7 +1168,7 @@ async fn a_session_whose_pod_was_replaced_is_accounted_for_by_the_runs_stop() {
 	bound.list(run(), &server(), &node()).await.unwrap();
 	*pod.stop_fails.lock().unwrap() = true;
 	pod.answer(Err(ExecutionPodError::Remote {
-		code: ExecutionPodErrorCode::Unknown("mcp_call_failed".into()),
+		code: ExecutionPodErrorCode::McpCallFailed,
 		message: "MCP call outcome is unknown".into(),
 	}));
 	let lost = bound
