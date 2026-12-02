@@ -566,44 +566,6 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 			stage_one = tasks;
 		}
 		for person in &saved.document.participants {
-			if let aidash_domain::topology::Participant::Person { id, person, .. } = person {
-				let subject = if person == "requester" {
-					task.created_by.as_str()
-				} else {
-					person.as_str()
-				};
-				let questions: Vec<aidash_domain::HumanRequest> = crate::database::query_as(
-					&Query::select()
-						.column(ColumnRef::Asterisk)
-						.from(Alias::new("human_requests"))
-						.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)))
-						.and_where(Expr::col("participant_recipient").eq(subject))
-						.and_where(Expr::col("response").is_null())
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_all(&mut **access.tx)
-				.await?;
-				let mut open = 0;
-				for q in questions {
-					if access.human_visible(&q).await? {
-						open += 1;
-					}
-				}
-				card.participants
-					.push(ParticipantActivity::Local(Participant {
-						id: id.clone(),
-						state: if open > 0 {
-							State::WaitingOnPerson
-						} else {
-							State::Asleep
-						},
-						current_work: None,
-						open_questions: open,
-						cost_nanocredits: Some(0),
-					}));
-				continue;
-			}
-
 			let id = person.id().to_owned();
 			if let aidash_domain::topology::Participant::Node { node, .. } = person {
 				let activity = node_activity(access, &task, node, &saved.runtime, &id).await?;
