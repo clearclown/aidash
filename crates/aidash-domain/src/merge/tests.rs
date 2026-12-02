@@ -101,18 +101,19 @@ fn nonoverlapping_lines_and_structured_keys_merge() {
 		),
 		("toml", "[s]\na=1\nb=2", "[s]\na=3\nb=2", "[s]\na=1\nb=4"),
 	] {
-		let result = content(ext, [b, o, t], None).unwrap();
+		let path = format!("data.{ext}");
+		let result = content(&path, [b, o, t], None).unwrap();
 		let doc: serde_json::Value = match ext {
 			"toml" => toml::from_str(&result).unwrap(),
 			_ => serde_yaml::from_str(&result).unwrap(),
 		};
 		assert_eq!(doc, serde_json::json!({"s":{"a":3,"b":4}}));
 		assert_eq!(
-			content(ext, [b, o, "[["], None),
+			content(&path, [b, o, "[["], None),
 			Err(ConflictKind::FormatParseFailure)
 		);
 		assert_eq!(
-			content(ext, [b, o, &o.replace('3', "7")], None),
+			content(&path, [b, o, &o.replace('3', "7")], None),
 			Err(ConflictKind::BothModified)
 		);
 	}
@@ -142,6 +143,14 @@ fn conflicting_content_never_falls_back_to_overwrite() {
 			..
 		})
 	));
+	assert_eq!(
+		content("diagram.pdf", ["%PDF-a", "%PDF-b", "%PDF-c"], None),
+		Err(ConflictKind::Binary)
+	);
+	assert_eq!(
+		content("json", ["x\ny", "X\ny", "x\nY"], None).unwrap(),
+		"X\nY"
+	);
 	for name in [
 		"Cargo.lock",
 		"package-lock.json",

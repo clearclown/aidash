@@ -4,16 +4,21 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn merge(path: &str, bytes: [&[u8]; 3], key: Option<&str>) -> Result<Vec<u8>, K> {
 	fn decode(b: &[u8]) -> Result<&str, K> {
-		if b.contains(&0) {
+		if b.iter()
+			.any(|byte| byte.is_ascii_control() && !matches!(*byte, b'\n' | b'\r' | b'\t' | 0x0c))
+			|| [b"%PDF-".as_slice(), b"GIF87a", b"GIF89a"]
+				.iter()
+				.any(|magic| b.starts_with(magic))
+		{
 			return Err(K::Binary);
 		}
 		std::str::from_utf8(b).map_err(|_| K::Binary)
 	}
 	let [b, o, t] = bytes;
 	let texts = [decode(b)?, decode(o)?, decode(t)?];
-	match path
-		.rsplit('.')
-		.next()
+	match std::path::Path::new(path)
+		.extension()
+		.and_then(|ext| ext.to_str())
 		.unwrap_or_default()
 		.to_ascii_lowercase()
 		.as_str()

@@ -17,7 +17,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("path", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("prefix", FieldType::Boolean).with_not_null(true),
 				ColumnDefinition::new("observation_hash", FieldType::Text).with_not_null(true),
-                ColumnDefinition::new("members", FieldType::Jsonb).with_not_null(true),
+				ColumnDefinition::new("members", FieldType::Jsonb).with_not_null(true),
 			],
 			constraints: vec![
 				Constraint::Unique { name: "drive_read_dependencies_key".into(), columns: vec!["tenant".into(), "run_id".into(), "observation_hash".into()] },

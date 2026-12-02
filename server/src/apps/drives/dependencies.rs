@@ -24,6 +24,7 @@ pub enum Reason {
 	WriteBaseChanged,
 	CsvKeyChanged,
 	AncestorDisconnected,
+	ContentUnavailable,
 	GoalEvidenceRequired,
 	#[serde(untagged)]
 	Content(aidash_domain::merge::ConflictKind),

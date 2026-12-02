@@ -250,14 +250,25 @@ pub(super) async fn prepare(store: &Store, run: &Run, job: &Job) -> Result<Prepa
 			observation.proposed_digest.as_deref(),
 			observation.current_digest.as_deref(),
 		];
-		let result = resolve(
+		let result = match resolve(
 			store,
 			&grant.tenant,
 			&path,
 			digests,
 			candidate.csv_key.as_deref(),
 		)
-		.await?;
+		.await
+		{
+			Ok(resolution) => resolution,
+			Err(Error::NotFound(_)) => {
+				prepared.evidence.push(dependencies::Evidence {
+					kind: Reason::ContentUnavailable,
+					..observation
+				});
+				continue;
+			}
+			Err(error) => return Err(error),
+		};
 		if matches!(result, Resolution::Merged(_) | Resolution::TakeTheirs) {
 			prepared.changed_proposals.push(dependencies::Evidence {
 				kind: Reason::GoalEvidenceRequired,
