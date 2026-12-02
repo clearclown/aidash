@@ -1034,6 +1034,8 @@ print(json.dumps(r))'''
         import time
 
         if not self.admitted:
+            if getattr(getattr(self.backend, 'runner', None), 'task_admission_waiting', False):
+                raise ExecutionPodError('node_cache_full', 'node cache full')
             raise ExecutionPodError('admission_unverified', 'Execution Pod admission has not been verified')
         claim, pod = execution_manifests(settings, self.config)
         name = pod['metadata']['name']

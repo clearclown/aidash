@@ -4186,6 +4186,29 @@ class StartupAdmissionTest(unittest.TestCase):
         self.assertIn('network probe failed', runner.execution_pods.admission_error)
         runner.execution_pods.delete.assert_called_once()
 
+    def test_startup_cache_pressure_retries_only_the_disposable_admission(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from control import Runner
+        from execution_pod import ExecutionPodError
+
+        runner = object.__new__(Runner)
+        runner.config = {'image': 'image@sha256:' + 'a' * 64}
+        runner.execution_pods = SimpleNamespace(config={'enabled': True, 'image_source': 'nodeCache'},
+                                                admitted=False, sweep_canaries=Mock())
+        runner.task_pods = Mock()
+        runner.task_pods.deadlines = {}
+        probe = runner.task_pods.controller.return_value
+        probe.ensure.side_effect = [ExecutionPodError('node_cache_full', 'node cache full'), {}]
+        runner.activate_execution_pods()
+        self.assertTrue(runner.task_admission_waiting)
+        self.assertFalse(runner.execution_pods.admitted)
+        with patch('control.time.sleep'):
+            runner.retry_task_admission()
+        self.assertFalse(runner.task_admission_waiting)
+        self.assertTrue(runner.execution_pods.admitted)
+        self.assertEqual(probe.delete.call_count, 2)
+
     def test_self_test_enables_only_after_success_and_cleanup(self):
         from types import SimpleNamespace
         from unittest.mock import Mock

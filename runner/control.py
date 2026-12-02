@@ -239,8 +239,11 @@ class Runner(AllocationJournal):
         self.recover(resume=self.proven)
         from task_pods import TaskPods
         self.task_pods = TaskPods(self)
+        self.task_admission_waiting = False
         if self.proven:
             self.activate_execution_pods()
+            if self.task_admission_waiting:
+                threading.Thread(target=self.retry_task_admission, daemon=True).start()
         else:
             # Execution Pods stay unadmitted: commands already running are watched, none are accepted.
             self.execution_pods.admission_error = 'Runner isolation proof failed: ' + proof_failure
@@ -462,6 +465,11 @@ class Runner(AllocationJournal):
                 if key in config:
                     self.execution_pods.config[key] = config[key]
 
+    def retry_task_admission(self):
+        while self.task_admission_waiting:
+            time.sleep(10)
+            self.activate_execution_pods()
+
     def activate_execution_pods(self):
         """Enable Task Pods after a disposable placement passes admission."""
         config = self.execution_pods.config
@@ -477,7 +485,7 @@ class Runner(AllocationJournal):
         scratch_id = allocation_key(binding)
         controller = None
         error = None
-        self.execution_pods.admitted = True  # startup is not serving requests yet
+        cache_full = False
         try:
             from task_pods import select_image_source
             config['resolved_image_source'] = select_image_source(self, config)
@@ -494,16 +502,20 @@ class Runner(AllocationJournal):
             # The disposable startup admission precedes the server's lease loop.
             self.task_pods.deadlines[(allocation, 1)] = int(time.time()) + 1900
             controller = self.task_pods.controller(binding)
+            controller.admitted = True  # Only the disposable probe may run before admission.
             controller.ensure(dict(settings, placement=binding))
         except Exception as failure:
             error = str(failure) or type(failure).__name__
+            cache_full = isinstance(failure, ExecutionPodError) and failure.code == 'node_cache_full'
         try:
             if controller:
                 controller.delete(scratch_id)
                 self.task_pods.forget(binding)
         except Exception as failure:
+            cache_full = False
             detail = str(failure) or type(failure).__name__
             error = (error + '; ' if error else '') + 'admission cleanup failed: ' + detail
+        self.task_admission_waiting = cache_full
         self.execution_pods.admitted = error is None
         self.execution_pods.admission_error = error
         if error:

@@ -216,6 +216,7 @@ class TaskPods:
             self.controllers[key] = ExecutionPodController(
                 backend, config, admitted=self.runner.execution_pods.admitted
             )
+        self.controllers[key].admitted = self.runner.execution_pods.admitted
         return self.controllers[key]
 
     def request(self, task, path, body, dispatch):
