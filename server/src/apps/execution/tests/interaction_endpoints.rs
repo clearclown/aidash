@@ -592,6 +592,93 @@ async fn control_rotates_credentials_atomically_and_cancellation_remains_termina
 
 #[rstest]
 #[tokio::test]
+async fn a_worker_leaves_future_run_state_intact_until_the_person_cancels(
+	#[future] execution: ExecutionFixture,
+) {
+	use aidash_server::apps::execution::models::Run as RunRow;
+
+	let execution = Box::pin(execution).await;
+	let run = claim(&execution).await;
+	let app = &execution.app;
+	let future_pending = app
+		.database
+		.fixture(async |tx| {
+			let mut row = RunRow::objects()
+				.filter(RunRow::field_id().eq(run.id))
+				.get_with_db(tx)
+				.await?;
+			row.pending.0["state_version"] = json!(2);
+			RunRow::objects().update_with_conn(tx, &row).await?;
+			Ok(row.pending.0)
+		})
+		.await;
+
+	let harness = Harness {
+		federation: app.runtime.clone(),
+	};
+	assert!(!harness.worker_once().await.unwrap());
+	let path = format!("/api/executions/{}", run.id);
+	let detail = assert_json(execution.subject.get(&path).await.unwrap(), 200);
+	assert_eq!(detail["run"]["control"], "ACTIVE");
+	assert_eq!(detail["run"]["phase"], "READY");
+	assert!(detail["run"]["state"].is_null(), "{detail}");
+	assert!(
+		detail["run"]["state_error"]
+			.as_str()
+			.unwrap()
+			.contains("run state version 2"),
+		"{detail}"
+	);
+	let still_pending = app
+		.database
+		.fixture(async |tx| {
+			let row = RunRow::objects()
+				.filter(RunRow::field_id().eq(run.id))
+				.get_with_db(tx)
+				.await?;
+			assert_eq!(row.revision, run.revision);
+			assert_eq!(row.lease_owner, run.lease_owner);
+			Ok(row.pending.0)
+		})
+		.await;
+	assert_eq!(still_pending, future_pending);
+
+	let cancelled = assert_json(
+		execution
+			.subject
+			.post(
+				&format!("{path}/control"),
+				&json!({"action":"cancel"}),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	assert_eq!(cancelled["control"], "CANCELLED");
+	for _ in 0..4 {
+		harness.worker_once().await.unwrap();
+		let detail = assert_json(execution.subject.get(&path).await.unwrap(), 200);
+		if detail["run"]["phase"] == "CANCELLED" {
+			break;
+		}
+	}
+	let saved = app.runtime.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	assert_eq!(saved.phase().as_str(), "CANCELLED");
+	assert_eq!(saved.step, run.step);
+	assert_eq!(
+		app.runtime
+			.store
+			.task(&TEST_FIXTURE, run.task_id)
+			.await
+			.unwrap()
+			.status,
+		aidash_server::domain::TaskStatus::Cancelled
+	);
+}
+
+#[rstest]
+#[tokio::test]
 async fn human_answers_replay_once_and_enforce_live_read_and_write_authority(
 	#[from(crate::endpoint::endpoint)] _endpoint: crate::endpoint::EndpointFuture,
 	#[future]
