@@ -30,3 +30,15 @@ reason = "Test-only fakes behind cfg(test) or the test-support feature"
 [[exclude]]
 glob = "server/src/bin/local-dev-db.rs"
 reason = "Developer tool that starts a local database; not part of the server"
+
+[[exclude]]
+glob = "server/src/database/policy/checks.rs"
+reason = "Test source shared by #[path] from the policy tests, not part of the library"
+
+[[exclude]]
+glob = "crates/aidash-capability/src/tenant_secret/sealed.rs"
+reason = "Sealed Tenant Secret envelopes; only the Enterprise Secret Store and Broker use them"
+
+[[exclude]]
+glob = "crates/aidash-capability/src/connection/sealed.rs"
+reason = "Sealed Connection envelopes; only the Enterprise Secret Store and Broker use them"
