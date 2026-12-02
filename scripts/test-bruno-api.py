@@ -548,6 +548,8 @@ def main():
                     "AIDASH_ENDPOINT": base,
                     "AIDASH_LISTEN": f"127.0.0.1:{port}",
                     "AIDASH_API_TOKEN": deployment_administrator,
+                    "AIDASH_PROVIDER_STORE_MASTER_KEY": secrets.token_hex(32),
+                    "AIDASH_PROVIDER_FINGERPRINT_KEY": secrets.token_hex(32),
                     "AIDASH_API_RATE_BURST": "10000",
                     "AIDASH_WEB_DIR": str(web),
                     **oidc_environment(provider, browser_origin),

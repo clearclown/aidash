@@ -45,6 +45,7 @@ COPY server/settings/base.example.toml /app/server/settings/base.toml
 # Aidash's Environments run the Cloud Offering; a Dedicated Deployment
 # overrides the setting.
 RUN sed -i '/^\[core\]$/a base_dir = "/app/server"' /app/server/settings/base.toml && \
+    sed -i '/^\[provider_credentials\]$/,/^master_key = /d' /app/server/settings/base.toml && \
     sed -i 's/^offering = "self-hosted"$/offering = "cloud"/' /app/server/settings/base.toml && \
     grep -qx 'offering = "cloud"' /app/server/settings/base.toml
 COPY --from=web /build/enterprise/web/dist /app/web
