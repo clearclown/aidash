@@ -20,6 +20,7 @@ import {
   Play,
   Plus,
 } from "lucide-react";
+import { ThreadTopology } from "../topology/thread-view";
 import { threadGet, threadExecutions } from "../generated/aidash";
 import type {
   Discovery,
@@ -203,7 +204,7 @@ const channelState = {
 const noEvents: MeshEvent[] = [];
 
 export function Channel({
-  card,
+  card: initialCard,
   thread,
   data,
   discovery,
@@ -233,11 +234,6 @@ export function Channel({
     "conversation" | "canvas" | "graph" | "tasks" | "results" | "schedules"
   >("conversation");
   const [copyStatus, setCopyStatus] = useState("");
-  const graphNote = card && (
-    <p className="p-5 text-sm">
-      {t(card.conducted ? "kanbanGraphPending" : "kanbanNoConductor")}
-    </p>
-  );
   const copyReference = async () => {
     if (!card) return;
     try {
@@ -284,6 +280,27 @@ export function Channel({
     refetchInterval: 2000,
     retry: false,
   });
+  const detail = query.data as typeof query.data & {
+    card_number?: number;
+    conducted?: boolean;
+  };
+  const card = query.isError
+    ? undefined
+    : detail?.card_number != null && detail.conducted != null
+      ? { number: detail.card_number, conducted: detail.conducted }
+      : initialCard;
+  const graphNote = card?.conducted ? (
+    <ThreadTopology
+      key={thread.id}
+      id={thread.id}
+      exchange={() => {
+        setDockOpen(true);
+        setTab("conversation");
+      }}
+    />
+  ) : (
+    <p className="p-5 text-sm">{t("kanbanNoConductor")}</p>
+  );
   const tasks: Task[] = query.isError
     ? []
     : (query.data?.tasks ??
@@ -763,7 +780,9 @@ export function Channel({
                   >
                     {canvas}
                   </TabsContent>
-                  <TabsContent value="graph">{graphNote}</TabsContent>
+                  <TabsContent value="graph" className="min-h-0 overflow-auto">
+                    {graphNote}
+                  </TabsContent>
                 </Tabs>
               ) : (
                 canvas
@@ -779,7 +798,9 @@ export function Channel({
             </TabsContent>
           )}
           {!desktop && card && (
-            <TabsContent value="graph">{graphNote}</TabsContent>
+            <TabsContent value="graph" className="min-h-0 overflow-auto">
+              {graphNote}
+            </TabsContent>
           )}
           {preview && shownTab === "conversation" && (
             <LivePreviewPane

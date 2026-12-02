@@ -121,6 +121,16 @@ for (const conducted of [false, true]) {
         },
       }),
     );
+    await page.route("**/api/threads/thread-one/topology", (route) =>
+      route.fulfill({
+        json: {
+          conducted: true,
+          conductor: null,
+          topology: null,
+          participants: [],
+        },
+      }),
+    );
     await page.goto("/kanban");
     await page.getByRole("button", { name: "T-24 Research" }).click();
     await expect(page).toHaveURL(/collaboration\?channel=thread-one/);
@@ -129,11 +139,7 @@ for (const conducted of [false, true]) {
     ).toBeVisible();
     await page.getByRole("tab", { name: "Graph View" }).click();
     await expect(
-      page.getByText(
-        conducted
-          ? "The graph for this conducted Thread will be available in the next stage."
-          : "This Thread has no Conductor.",
-      ),
+      page.getByText(conducted ? "Conductor" : "This Thread has no Conductor."),
     ).toBeVisible();
     await page.getByRole("button", { name: "Copy reference" }).click();
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
