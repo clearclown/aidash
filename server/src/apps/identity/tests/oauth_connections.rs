@@ -578,6 +578,8 @@ async fn oauth_connections_subject_credentials_manage_only_their_persons_connect
 	common::cleanup(f, &url, &schema).await;
 }
 
+#[path = "oauth_connections/lifecycle.rs"]
+mod lifecycle;
 mod mcp_connection_owner;
 
 #[rstest::rstest]
