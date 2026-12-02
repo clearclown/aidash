@@ -116,5 +116,38 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		"application/json",
 	)?;
 	contracts.request::<_, PersonalAgent>(document, views::personal_agents::create)?;
+	contracts.path(
+		document,
+		views::personal_agents::documents,
+		&["String", "String"],
+	)?;
+	contracts.response::<_, crate::apps::registry::serializers::knowledge::PersonalDocuments>(
+		document,
+		views::personal_agents::documents,
+		200,
+		"application/json",
+	)?;
+	contracts.path(
+		document,
+		views::personal_agents::cancel_document,
+		&["String", "String", "usize"],
+	)?;
+	contracts.response::<_, crate::apps::registry::serializers::knowledge::PersonalDocuments>(
+		document,
+		views::personal_agents::cancel_document,
+		200,
+		"application/json",
+	)?;
+	contracts.path(
+		document,
+		views::personal_agents::retry_document,
+		&["String", "String", "usize"],
+	)?;
+	contracts.response::<_, crate::apps::registry::serializers::knowledge::PersonalDocuments>(
+		document,
+		views::personal_agents::retry_document,
+		200,
+		"application/json",
+	)?;
 	Ok(())
 }

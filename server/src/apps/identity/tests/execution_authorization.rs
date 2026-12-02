@@ -345,7 +345,7 @@ async fn scoped_worker_recovers_from_a_missing_skill_path_and_reads_an_approved_
 		(
 			"agent",
 			"skilled",
-			json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Read the guide","schema_version":1,"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"guide","version":"1.0.0"},"narrow":{}}],"remove_default":[]}),
+			json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Read the guide","bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"guide","version":"1.0.0"},"narrow":{}}],"remove_default":[]}),
 		),
 	] {
 		let entry = json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id},"description":{"en":"fixture"},"capabilities":[],"languages":["en"],"schema":{"type":"object"},"config":config});
@@ -611,7 +611,10 @@ async fn scoped_worker_preserves_pending_tool_across_revocation_and_resumes_with
 			.snapshot(&TEST_FIXTURE, run.thread_id)
 			.await
 			.unwrap()
-			.artifacts
+			.messages
+			.into_iter()
+			.filter(|message| message.completion.is_some())
+			.collect::<Vec<_>>()
 			.len(),
 		1
 	);
@@ -630,19 +633,29 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	use std::time::Duration;
 	let (f, url, schema) = fixture.runtime.parts();
 	let app = fixture.application;
-	let (mut policy, token, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let (policy, token, task_id) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	let builtin_count = aidash_application::registry::system::operations().count();
 	let (status, catalog) = request(&app, &token, "GET", "/api/registry", Value::Null).await;
 	assert_eq!(status, 200, "{catalog}");
 	// The Tenant's three approved definitions, current built-in declarations,
-	// thread observation Source, the approval Decider, and Built-in
-	// Memory's provider, reranker and tokenizer (#852). Legacy versions are
-	// preserved for pinned Runs but are not automatically listed.
-	assert_eq!(catalog.as_array().unwrap().len(), 8 + builtin_count);
+	// thread observation Source and the default embedding. Built-in Memory is
+	// composed by the Node, not stored as Registry rows (#1022). Legacy
+	// versions are preserved for pinned Runs but are not automatically listed.
+	// The Tenant Configurator and its configuration guide add two
+	// release-pinned definitions.
+	assert_eq!(catalog.as_array().unwrap().len(), 7 + builtin_count);
 	for (id, version) in [
-		("aidash.workspace_read", "1.1.0"),
-		("aidash.workspace_search", "1.1.0"),
-		("aidash.attachment_copy", "1.0.1"),
+		("aidash.workspace_read", "1.3.0"),
+		("aidash.workspace_search", "1.2.0"),
+		("aidash.attachment_copy", "1.1.0"),
+		(
+			aidash_application::registry::system::configurator::ID,
+			aidash_application::registry::system::configurator::VERSION,
+		),
+		(
+			aidash_application::registry::system::configurator::GUIDE,
+			aidash_application::registry::system::configurator::VERSION,
+		),
 	] {
 		assert!(
 			catalog
@@ -658,13 +671,13 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 			.as_array()
 			.unwrap()
 			.iter()
-			.any(|entry| entry["id"] == "aidash.approval-decider")
+			.any(|entry| entry["id"] == "aidash.embedding")
 	);
 	let (status, _) = request(
 		&app,
 		&token,
 		"GET",
-		"/api/registry/aidash.approval-decider/1.0.0",
+		"/api/registry/aidash.embedding/1.0.0",
 		Value::Null,
 	)
 	.await;
@@ -703,9 +716,9 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 	assert_eq!(status, 200, "{other_catalog}");
 	let other_catalog = other_catalog.as_array().unwrap();
 	// The current declarations are listed for every Tenant: the built-in
-	// tools, the approval Decider, the thread observation Source and
-	// Built-in Memory's three definitions.
-	assert_eq!(other_catalog.len(), builtin_count + 5);
+	// tools, the thread observation Source, the default embedding, the
+	// Configurator and its guide.
+	assert_eq!(other_catalog.len(), builtin_count + 4);
 	assert!(
 		other_catalog
 			.iter()
@@ -926,6 +939,15 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 		)
 		.await
 		.unwrap();
+	// Catalog reads may have installed the Configurator's subject. Preserve it
+	// and use the resulting revision when narrowing the Run's read policy.
+	let snapshot = aidash_server::authorization::Authorization {
+		pool: f.store.pool.clone(),
+	}
+	.snapshot("acme")
+	.await
+	.unwrap();
+	let mut policy = serde_json::to_value(&snapshot.bundle).unwrap();
 	policy["policies"].as_array_mut().unwrap().push(json!({"id":"deny-run-read","effect":"deny","subjects":{"any":true},"actions":["run.read"],"resources":{"kinds":["run"],"ids":[run.id.to_string()]}}));
 	assert_eq!(
 		request(
@@ -933,7 +955,7 @@ async fn catalog_approval_and_run_read_denials_cover_search_collections_and_even
 			&f.config.api_token,
 			"POST",
 			"/api/authorization/acme",
-			json!({"expected_revision":1,"bundle":policy})
+			json!({"expected_revision":snapshot.revision,"bundle":policy})
 		)
 		.await
 		.0,
@@ -1674,25 +1696,6 @@ async fn worker_effect_boundary_serializes_revocation_and_persists_audit_before_
 	assert_eq!(call.id, "effect");
 	let (status, decided) = decide_tool_call(&app, &token, approval, "allow_once").await;
 	assert_eq!(status, 200, "{decided}");
-	let label: String = sqlx::query_scalar(
-		&reinhardt::query::Query::select()
-			.column(reinhardt::query::Alias::new("settlement"))
-			.from(reinhardt::query::Alias::new(
-				"approval_observation_population",
-			))
-			.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
-				"approval = ?".into(),
-				vec![reinhardt::query::Expr::value(approval).into()],
-			))
-			.to_string(reinhardt::query::PostgresQueryBuilder),
-	)
-	.fetch_one(f.store.pool.fixture_driver())
-	.await
-	.unwrap();
-	assert_eq!(
-		label, "human_allow",
-		"the explicit capability decision records its typed label atomically"
-	);
 
 	harness.worker_once().await.unwrap();
 	assert!(matches!(
@@ -3216,7 +3219,6 @@ async fn worker_inference_reads_the_runs_provider_credential_pin_in_the_steps_te
 		"id":"byok-agent","version":"1.0.0","kind":"agent",
 		"name":{"en":"BYOK agent"},"description":{"en":"BYOK fixture"},
 		"config":{
-			"schema_version":1,
 			"model":{"id":"byok-model","version":"1.0.0"},
 			"instructions":"Complete the task",
 			"bindings":[],
@@ -4557,9 +4559,6 @@ mod approval_modes {
 		cleanup(f, &url, &schema).await;
 	}
 
-	/// The id of the built-in approval Decider every Tenant Registry holds.
-	const BUILT_IN: &str = aidash_application::registry::system::APPROVAL_DECIDER_ID;
-
 	type Federation = aidash_server::federation::Federation;
 
 	/// Lets alice use Auto: the Tenant's policy names it.
@@ -4576,77 +4575,7 @@ mod approval_modes {
 		.await;
 	}
 
-	/// Gives the Tenant's Catalog Approval to version 1.0.0 of `id`.
-	async fn approve(f: &Federation, id: &str) {
-		aidash_server::authorization::Authorization {
-			pool: f.store.pool.clone(),
-		}
-		.set_catalog(
-			"acme",
-			&common::default_node(&f.store, "acme").await.node,
-			&aidash_domain::registry::EntityRef {
-				id: id.into(),
-				version: "1.0.0".into(),
-			},
-			0,
-			true,
-			"deployment_administrator",
-		)
-		.await
-		.expect("the Decider is approved");
-	}
-
-	/// Registers a copy of the built-in approval Decider under `id`, with only
-	/// the Jev Route, and approves it.
-	async fn register_decider(f: &Federation, id: &str, mode: &str, max_calls: u64) {
-		let mut entry = aidash_application::registry::system::approval_decider().unwrap();
-		entry.id = id.into();
-		entry.tags.clear();
-		entry.config["mode"] = json!(mode);
-		entry.config["max_calls_per_run"] = json!(max_calls);
-		entry.config["routes"] = json!([entry.config["routes"][0].clone()]);
-		f.registry
-			.register(
-				&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-				entry,
-			)
-			.await
-			.expect("the Decider is registered");
-		approve(f, id).await;
-	}
-
-	/// The Tenant names `id` as its approval Decider.
-	async fn choose(f: &Federation, id: &str) {
-		execute(
-			f,
-			Query::insert()
-				.into_table(Alias::new("identity_tenant_approval_settings"))
-				.columns(
-					[
-						"tenant",
-						"decider_id",
-						"decider_version",
-						"revision",
-						"updated_at",
-					]
-					.map(Alias::new),
-				)
-				.from_subquery(
-					Query::select()
-						.expr(Expr::val("acme"))
-						.expr(Expr::val(id))
-						.expr(Expr::val("1.0.0"))
-						.expr(Expr::val(1_i64))
-						.expr(Expr::cust("clock_timestamp()"))
-						.to_owned(),
-				)
-				.to_string(PostgresQueryBuilder),
-		)
-		.await;
-	}
-
-	/// Alice's Run in Auto, with Jev reachable at the fixture. The Tenant still
-	/// has to approve a Decider.
+	/// Alice's Run in Auto, with Jev reachable at the fixture.
 	async fn auto_ready(
 		t: &ToolCallApprovals,
 		f: &Federation,
@@ -4658,8 +4587,8 @@ mod approval_modes {
 		prefer(f, "auto", false).await;
 	}
 
-	/// A Tenant whose people may use Auto, and whose approval Decider is the
-	/// built-in one, approved.
+	/// A Tenant whose people may use Auto. The approval Decider is Aidash's
+	/// built-in judge, defined in code, so no Catalog Approval names it (#1022).
 	async fn auto_run(
 		t: &ToolCallApprovals,
 		f: &mut Federation,
@@ -4668,7 +4597,6 @@ mod approval_modes {
 		t.application.application.context.set_singleton(f.clone());
 		let (token, run) = claimed_run(t, f, |_| {}).await;
 		auto_ready(t, f, &openrouter).await;
-		approve(f, BUILT_IN).await;
 		(token, run)
 	}
 
@@ -4862,127 +4790,6 @@ mod approval_modes {
 
 	#[rstest::rstest]
 	#[tokio::test]
-	async fn shadow_leaves_the_call_waiting_for_a_person_and_records_only_evidence(
-		#[future(awt)] tool_call_approvals: ToolCallApprovals,
-	) {
-		// Arrange: the Tenant runs its own approval Decider in Shadow mode.
-		let t = tool_call_approvals;
-		let (mut f, url, schema) = t.application.runtime.parts();
-		let (token, run) = auto_run(&t, &mut f).await;
-		register_decider(&f, "shadow-approval", "shadow", 20).await;
-		choose(&f, "shadow-approval").await;
-		t.judge.flag("injected", 0.9);
-		let harness = Harness {
-			federation: f.clone(),
-		};
-
-		// Act
-		let waiting =
-			step_until(&harness, &f, run.id, |run| awaited_tool_call(run).is_some()).await;
-
-		// Assert
-		assert_eq!(t.effects.load(Ordering::SeqCst), 0);
-		assert_eq!(t.judge.states().len(), 1, "the Decider was asked");
-		let (approval, _) = awaited_tool_call(&waiting).unwrap();
-		let records = records(&f).await;
-		assert_eq!(records[0].1, "pending");
-		assert!(records[0].2.get("refused_by").is_none(), "{records:?}");
-		let (status, decided) =
-			decide_tool_call(&t.application.application, &token, approval, "allow_once").await;
-		assert_eq!(status, 200, "{decided}");
-		drop(t.server);
-		cleanup(f, &url, &schema).await;
-	}
-
-	#[rstest::rstest]
-	#[tokio::test]
-	async fn a_decider_without_the_tenants_catalog_approval_leaves_auto_to_a_person(
-		#[future(awt)] tool_call_approvals: ToolCallApprovals,
-	) {
-		// Auto is allowed and Jev is reachable. Only a sibling Node approved
-		// the Decider, so this Run still needs a person.
-		let t = tool_call_approvals;
-		let (mut f, url, schema) = t.application.runtime.parts();
-		let openrouter = tenant_openrouter::install(&mut f);
-		t.application.application.context.set_singleton(f.clone());
-		let (_, run) = claimed_run(&t, &f, |_| {}).await;
-		auto_ready(&t, &f, &openrouter).await;
-		let sibling = common::second_node_in(f.store.pool.fixture_driver(), "acme").await;
-		aidash_server::authorization::Authorization {
-			pool: f.store.pool.clone(),
-		}
-		.set_catalog(
-			"acme",
-			&sibling,
-			&aidash_domain::registry::EntityRef {
-				id: BUILT_IN.into(),
-				version: "1.0.0".into(),
-			},
-			0,
-			true,
-			"deployment_administrator",
-		)
-		.await
-		.unwrap();
-		let harness = Harness {
-			federation: f.clone(),
-		};
-
-		// Act
-		let waiting =
-			step_until(&harness, &f, run.id, |run| awaited_tool_call(run).is_some()).await;
-
-		// Assert
-		assert!(awaited_tool_call(&waiting).is_some());
-		assert_eq!(t.effects.load(Ordering::SeqCst), 0);
-		assert!(t.judge.states().is_empty(), "the Decider was never asked");
-		drop(t.server);
-		cleanup(f, &url, &schema).await;
-	}
-
-	#[rstest::rstest]
-	#[tokio::test]
-	async fn a_spent_call_allowance_leaves_the_next_call_to_a_person_and_refuses_nothing(
-		#[future(awt)] tool_call_approvals: ToolCallApprovals,
-	) {
-		// Arrange: a Decider that may be called once per Run, and two calls.
-		let t = tool_call_approvals;
-		t.script.store(2, Ordering::SeqCst);
-		let (mut f, url, schema) = t.application.runtime.parts();
-		let (token, run) = auto_run(&t, &mut f).await;
-		register_decider(&f, "one-call-approval", "enforce", 1).await;
-		choose(&f, "one-call-approval").await;
-		let harness = Harness {
-			federation: f.clone(),
-		};
-
-		// Act
-		let waiting =
-			step_until(&harness, &f, run.id, |run| awaited_tool_call(run).is_some()).await;
-
-		// Assert: the first call was judged and ran, the second waits.
-		assert_eq!(t.effects.load(Ordering::SeqCst), 1);
-		assert_eq!(t.judge.states().len(), 1);
-		let (approval, _) = awaited_tool_call(&waiting).unwrap();
-		let records = records(&f).await;
-		assert_eq!(records.len(), 2, "{records:?}");
-		let second = records.iter().find(|record| record.0 == approval).unwrap();
-		assert_eq!(second.1, "pending");
-		assert!(second.2.get("refused_by").is_none(), "{second:?}");
-		let (status, decided) =
-			decide_tool_call(&t.application.application, &token, approval, "allow_once").await;
-		assert_eq!(status, 200, "{decided}");
-		step_until(&harness, &f, run.id, |run| {
-			run.phase().as_str() == "COMPLETED"
-		})
-		.await;
-		assert_eq!(t.effects.load(Ordering::SeqCst), 2);
-		drop(t.server);
-		cleanup(f, &url, &schema).await;
-	}
-
-	#[rstest::rstest]
-	#[tokio::test]
 	async fn three_blocks_in_a_row_return_the_run_to_asking_until_a_person_approves(
 		#[future(awt)] tool_call_approvals: ToolCallApprovals,
 	) {
@@ -5136,13 +4943,17 @@ async fn node_closure_fences_existing_authority_and_preserves_the_sibling(
 	assert_eq!(status, 200, "{thread}");
 	let thread = Uuid::parse_str(thread["id"].as_str().unwrap()).unwrap();
 	policy["subjects"]["node-service"] = json!({"kind":"service", "node":target});
+	// Adding the sibling installed its Tenant Configurator subject, a new policy revision.
+	let (status, current) =
+		request(&app, admin, "GET", "/api/authorization/acme", Value::Null).await;
+	assert_eq!(status, 200, "{current}");
 	assert_eq!(
 		request(
 			&app,
 			admin,
 			"POST",
 			"/api/authorization/acme",
-			json!({"expected_revision":1,"bundle":policy})
+			json!({"expected_revision":current["revision"],"bundle":policy})
 		)
 		.await
 		.0,
@@ -5429,18 +5240,8 @@ async fn catalog_restrictions_are_persisted_with_their_history_and_fenced_by_rev
 		.unwrap();
 	assert_eq!(approval["restriction"]["groups"], json!(["members"]));
 
-	let (status, versions) = request(
-		&app,
-		&token,
-		"GET",
-		&format!("/api/registry/versions?node={node}"),
-		Value::Null,
-	)
-	.await;
-	assert_eq!(status, 200, "{versions}");
-	let version = versions["versions"]
-		.as_array()
-		.unwrap()
+	let versions = registry_versions(&app, &token, &node).await;
+	let version = versions
 		.iter()
 		.find(|version| version["entry"]["id"] == "research")
 		.unwrap();
@@ -5763,7 +5564,7 @@ async fn approval_review_creates_root_agent_with_selected_groups(
 	.await;
 	assert_eq!(status, 200, "{body}");
 	let node = aidash_domain::nodes::NodeName::derived("acme");
-	let entry = json!({"id":"review-groups","version":"1.0.0","kind":"agent","name":{"en":"Review groups"},"description":{"en":"fixture"},"config":{"schema_version":1,"model":{"id":"model","version":"1.0.0"},"instructions":"Write","bindings":[],"remove_default":[]}});
+	let entry = json!({"id":"review-groups","version":"1.0.0","kind":"agent","name":{"en":"Review groups"},"description":{"en":"fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Write","bindings":[],"remove_default":[]}});
 	let (status, body) = request(&app, &alice, "POST", "/api/registry", entry).await;
 	assert_eq!(status, 200, "{body}");
 	let path = format!(
@@ -5813,9 +5614,9 @@ async fn approval_review_approves_a_delegated_model_first_and_the_delegator_then
 	// delegator → agent tool `delegation` → delegate → delegated-model.
 	let definitions = [
 		json!({"id":"delegated-model","version":"1.0.0","kind":"model","name":{"en":"Delegated model"},"description":{"en":"fixture"},"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1","context_window":128000,"max_output_tokens":4096,"modalities":["text"],"cost":{}}}),
-		json!({"id":"delegate","version":"1.0.0","kind":"agent","name":{"en":"Delegate"},"description":{"en":"fixture"},"config":{"schema_version":1,"model":{"id":"delegated-model","version":"1.0.0"},"instructions":"Answer","bindings":[],"remove_default":["file_search","file_read"]}}),
+		json!({"id":"delegate","version":"1.0.0","kind":"agent","name":{"en":"Delegate"},"description":{"en":"fixture"},"config":{"model":{"id":"delegated-model","version":"1.0.0"},"instructions":"Answer","bindings":[],"remove_default":["file_search","file_read"]}}),
 		json!({"id":"delegation","version":"1.0.0","kind":"tool","name":{"en":"Delegation"},"description":{"en":"fixture"},"config":{"registry_deployment":deployment,"provider":"integration.agent@1","operation":"invoke","default_alias":"delegate_peer","tier":"integration","narrow":{},"transport":{"transport":"agent","node_id":deployment,"agent":{"id":"delegate","version":"1.0.0"}}}}),
-		json!({"id":"delegator","version":"1.0.0","kind":"agent","name":{"en":"Delegator"},"description":{"en":"fixture"},"config":{"schema_version":1,"model":{"id":"model","version":"1.0.0"},"instructions":"Delegate","bindings":[{"kind":"tool","target":{"registry_deployment":deployment,"id":"delegation","version":"1.0.0"},"alias":"delegate_peer","narrow":{}}],"remove_default":["file_search","file_read"]}}),
+		json!({"id":"delegator","version":"1.0.0","kind":"agent","name":{"en":"Delegator"},"description":{"en":"fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Delegate","bindings":[{"kind":"tool","target":{"registry_deployment":deployment,"id":"delegation","version":"1.0.0"},"alias":"delegate_peer","narrow":{}}],"remove_default":["file_search","file_read"]}}),
 	];
 	for definition in definitions {
 		let (status, body) = request(&app, &alice, "POST", "/api/registry", definition).await;
@@ -6183,7 +5984,7 @@ async fn approval_review_approves_local_items_and_activates_marketplace_on_a_non
 	// A new agent version depends on the local model and the installed copy.
 	let agent = json!({"id":"research","version":"2.0.0","kind":"agent",
 		"name":{"en":"Research"},"description":{"en":"Review root"},
-		"config":{"schema_version":1,"model":{"id":"model","version":"1.0.0"},
+		"config":{"model":{"id":"model","version":"1.0.0"},
 			"instructions":"Use the installed tool",
 			"bindings":[{"kind":"tool","target":{"registry_deployment":deployment,
 				"id":installed_id,"version":"1.0.0"},"narrow":{}}],"remove_default":[]}});
@@ -6914,7 +6715,7 @@ async fn catalog_request_fulfilled_by_an_ordinary_approval_stays_final(
 		"id":"later","version":"1.0.0"},"narrow":{}});
 	let unreviewable = json!({"id":"unreviewable","version":"1.0.0","kind":"agent",
 		"name":{"en":"Unreviewable"},"description":{"en":"Invalid bindings"},
-		"config":{"schema_version":1,"model":{"id":"model","version":"1.0.0"},
+		"config":{"model":{"id":"model","version":"1.0.0"},
 			"instructions":"Wait","bindings":[twice.clone(),twice],"remove_default":[]}});
 	{
 		use reinhardt::query::{Alias, IntoValue, PostgresQueryBuilder, Query};
@@ -6998,7 +6799,7 @@ async fn catalog_request_turns_stale_after_a_missing_dependency_is_registered(
 	// A root that names a dependency the Tenant has not registered yet.
 	let broken = json!({"id":"broken","version":"1.0.0","kind":"agent",
 		"name":{"en":"Broken"},"description":{"en":"Missing dependency"},
-		"config":{"schema_version":1,"model":{"id":"model","version":"1.0.0"},
+		"config":{"model":{"id":"model","version":"1.0.0"},
 			"instructions":"Wait","bindings":[{"kind":"tool","target":{
 				"registry_deployment":deployment,"id":"later","version":"1.0.0"},
 				"narrow":{}}],"remove_default":[]}});
@@ -7352,9 +7153,17 @@ impl SubnodeRig {
 					.or_insert_with(|| json!([]))
 					.as_array_mut()
 					.unwrap();
-				// Keep member defaults within the deliberately narrow test allowance.
+				// Keep member defaults within the deliberately narrow test allowance,
+				// including `drive_search`, a default tool since Node Drives (#1021).
 				let narrow: &[&str] = if files {
-					&["skill_list", "skill_load", "skill_read", "thread_search"]
+					&[
+						"skill_list",
+						"skill_load",
+						"skill_read",
+						"thread_search",
+						"drive_search",
+						"drive_copy",
+					]
 				} else {
 					&[
 						"skill_list",
@@ -7362,6 +7171,8 @@ impl SubnodeRig {
 						"skill_read",
 						"attachment_copy",
 						"thread_search",
+						"drive_search",
+						"drive_copy",
 					]
 				};
 				for name in narrow
@@ -7766,6 +7577,15 @@ async fn a_run_can_delegate_its_new_task_after_reading_a_failed_delegate_and_a_s
 	.await;
 	let evidence = rig.create_task(leader, "Gather evidence", &[]).await;
 	let member = rig.delegate(leader, evidence, "subnode-second").await;
+	// Reading a Task does not read its Run. Give the leader actual member
+	// output so the authorization dependency comes from delivered content.
+	rig.call(
+		member,
+		"thread_message",
+		json!({"content":"Evidence gathered by the member"}),
+		"member-evidence",
+	)
+	.await;
 	rig.call(
 		leader,
 		"thread_observe",
@@ -8449,7 +8269,7 @@ const SUBNODE_TOOLS: [&str; 6] = [
 	"thread_read",
 	"thread_observe",
 	"task_wait",
-	"artifact_publish",
+	"deliverable_note",
 	"human_request",
 	"connection_request",
 ];
@@ -8746,7 +8566,7 @@ async fn subnode_member_cannot_read_the_creating_runs_thread(
 			"lead-copies-creator-attachment",
 			"attachment_copy",
 			json!({
-				"id":attachment,"path":"copied.png","expected_revision":0,"idempotency_key":Uuid::new_v4()
+				"id":attachment,"path":"copied.png","idempotency_key":Uuid::new_v4()
 			}),
 		),
 	]);
@@ -8872,6 +8692,33 @@ async fn a_paused_subnode_member_run_can_be_cancelled(
 	cleanup(f, &url, &schema).await;
 }
 
+/// Every row of `GET /api/registry/versions` for `node`. The list is paged
+/// (100 rows) in id order, so built-in tools fill the first page.
+async fn registry_versions(
+	app: &common::TestApplication,
+	token: &str,
+	node: &impl std::fmt::Display,
+) -> Vec<Value> {
+	let mut rows = Vec::new();
+	let mut offset = 0;
+	loop {
+		let (status, page) = request(
+			app,
+			token,
+			"GET",
+			&format!("/api/registry/versions?node={node}&offset={offset}"),
+			Value::Null,
+		)
+		.await;
+		assert_eq!(status, 200, "{page}");
+		rows.extend(page["versions"].as_array().unwrap().iter().cloned());
+		match page["next_offset"].as_u64() {
+			Some(next) => offset = next,
+			None => return rows,
+		}
+	}
+}
+
 /// A pixel a person posts in the Subnode's Thread for a member to copy.
 const LATE_PIXEL: &[u8] = include_bytes!("../../execution/tests/support/media/pixel.png");
 
@@ -8881,7 +8728,7 @@ const SUBNODE_FILE_TOOLS: [&str; 9] = [
 	"thread_read",
 	"thread_observe",
 	"task_wait",
-	"artifact_publish",
+	"deliverable_note",
 	"human_request",
 	"connection_request",
 	"file_read",
@@ -8957,23 +8804,16 @@ async fn end_subnode(rig: &SubnodeRig) -> (u16, Value) {
 }
 
 async fn post_pixel(rig: &SubnodeRig, thread: Uuid, content: &str) -> (Uuid, Uuid) {
-	let path = format!(
-		"/api/threads/{}/attachments?filename=pixel.png&media_type=image%2Fpng&idempotency_key={}",
-		thread,
-		Uuid::new_v4()
-	);
-	let response = rig
-		.app
-		.api_http
-		.request(Method::POST, &path)
-		.body(bytes::Bytes::copy_from_slice(LATE_PIXEL))
-		.header(http::header::CONTENT_TYPE, "application/octet-stream")
-		.header("authorization", format!("Bearer {}", rig.token))
-		.send()
-		.await
-		.unwrap();
-	let attachment = response.json_value().unwrap();
-	assert_eq!(response.status_code(), 200, "upload: {attachment}");
+	let (status, attachment) = common::tus_attach(
+		&rig.app,
+		&rig.token,
+		&thread.to_string(),
+		"pixel.png",
+		"image/png",
+		LATE_PIXEL,
+	)
+	.await;
+	assert_eq!(status, 200, "upload: {attachment}");
 	let attachment_id = attachment["id"].clone();
 	let (status, posted) = request(
 		&rig.app,
@@ -8990,51 +8830,111 @@ async fn post_pixel(rig: &SubnodeRig, thread: Uuid, content: &str) -> (Uuid, Uui
 	)
 }
 
-/// A member Run that holds a copy of a Thread Attachment in its Working Area.
+/// A member Run using a named Scratch Space and an owned Runner protocol peer.
 struct LateFiles {
 	late: LateSubnode,
-	area: Uuid,
+	space: Uuid,
 	attachment: Uuid,
+	files: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
+	_runner: reinhardt::test::fixtures::server::TestServerGuard,
 }
 
 impl LateFiles {
-	async fn new(rig: &SubnodeRig) -> Self {
+	async fn new(rig: &mut SubnodeRig) -> Self {
+		use base64::{Engine as _, engine::general_purpose::STANDARD};
+		use reinhardt::query::{PostgresQueryBuilder, Query};
+		use sha2::{Digest as _, Sha256};
+
 		let late = late_subnode(rig, &SUBNODE_FILE_TOOLS).await;
-		let (status, area) = request(
+		// A named space has the same human reader as the private Subnode. The
+		// Node's default space would disclose its attachments to other Agents.
+		let (status, space) = request(
 			&rig.app,
 			&rig.token,
-			"GET",
-			&format!("/api/executions/{}/working-area", late.member.id),
-			Value::Null,
+			"POST",
+			"/api/scratch-spaces",
+			json!({"node":rig.node.node,"name":"Late Subnode files"}),
 		)
 		.await;
-		assert_eq!(status, 200, "working area: {area}");
-		let area = Uuid::parse_str(area["id"].as_str().unwrap()).unwrap();
+		assert_eq!(status, 200, "scratch space: {space}");
+		let space: Uuid = serde_json::from_value(space["id"].clone()).unwrap();
+		sqlx::query(
+			&Query::update()
+				.table("threads")
+				.value("scratch_space_id", space)
+				.and_where(Expr::col("id").eq(Expr::value(late.thread)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(rig.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		let files = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
+			String,
+			Vec<u8>,
+		>::new()));
+		let saved = files.clone();
+		let run = late.member.id;
+		let router = reinhardt::ServerRouter::new().handler("/{*rest}", upstream_fixtures::any_handler(move |request: reinhardt::Request| {
+			let input = request.json::<Value>().unwrap();
+			assert_eq!(input["scratch_space_id"], json!(space));
+			let mut files = saved.lock().unwrap();
+			let response = match request.uri.path() {
+				"/v2/files/write" => {
+					assert_eq!(input["run_id"], json!(run));
+					assert_eq!(input["offset"], 0);
+					assert_eq!(input["final"], true);
+					let bytes = STANDARD.decode(input["data"].as_str().unwrap()).unwrap();
+					assert_eq!(bytes, LATE_PIXEL);
+					let size = bytes.len();
+					files.insert(input["path"].as_str().unwrap().to_owned(), bytes);
+					json!({"size":size})
+				}
+				"/v2/files/manifest" => {
+					let path = input["root"].as_str().unwrap();
+					let bytes = files.get(path).expect("a copied file");
+					json!({"files":[{"path":path,"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}],"skipped_symlinks":[],"truncated":false})
+				}
+				"/v2/files/read" => {
+					let bytes = files.get(input["path"].as_str().unwrap()).expect("a copied file");
+					assert_eq!(input["offset"], 0);
+					json!({"data":STANDARD.encode(bytes),"size":bytes.len(),"next_offset":bytes.len(),"eof":true})
+				}
+				path => panic!("unexpected Runner request: {path}"),
+			};
+			async move { reinhardt::Response::ok().with_json(&response).unwrap() }
+		}));
+		let runner = upstream_fixtures::upstream(Arc::new(router)).await;
+		let mut profile = (*rig.f.store.capabilities.0).clone();
+		profile.runner = Some(
+			serde_json::from_value(json!({
+				"endpoint":runner.url,"token_env":"AIDASH_COMMAND_CLEANUP_TEST_TOKEN",
+				"image":"fixture","runtime_class":"fixture","namespace":"fixture"
+			}))
+			.unwrap(),
+		);
+		rig.f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
 		let (_, attachment) = post_pixel(rig, late.thread, "A pixel").await;
 		Self {
 			late,
-			area,
+			space,
 			attachment,
+			files,
+			_runner: runner,
 		}
 	}
 
-	async fn area_revision(&self, rig: &SubnodeRig) -> i64 {
-		sqlx::query_scalar("SELECT revision FROM core_areas WHERE id = $1")
-			.bind(self.area)
-			.fetch_one(rig.f.store.pool.fixture_driver())
-			.await
-			.unwrap()
+	fn write_count(&self) -> usize {
+		self.files.lock().unwrap().len()
 	}
 
 	/// Copy the attachment to `sent.png` while the Subnode is active, so that
-	/// the Working Area holds a file to send.
+	/// the Scratch Space holds a file to send.
 	async fn copy_before_the_end(&self, rig: &SubnodeRig) {
-		let revision = self.area_revision(rig).await;
 		assert!(
 			rig.script(
 				self.late.member.id,
 				"attachment_copy",
-				json!({"id":self.attachment,"path":"sent.png","expected_revision":revision,"idempotency_key":Uuid::new_v4()}),
+				json!({"id":self.attachment,"path":"sent.png","idempotency_key":Uuid::new_v4()}),
 				"copy-before-the-end",
 			)
 			.await
@@ -9043,7 +8943,8 @@ impl LateFiles {
 			.result_of(self.late.member.id, "copy-before-the-end")
 			.await
 			.expect("the copy ran");
-		assert_eq!(copied["file"]["path"], "sent.png", "copy: {copied}");
+		assert_eq!(copied["status"], "completed", "copy: {copied}");
+		assert_eq!(copied["path"], "sent.png", "copy: {copied}");
 	}
 
 	/// Record the member's late call, as the model would have chosen it before
@@ -9056,7 +8957,7 @@ impl LateFiles {
 			),
 			LateCall::Copy => (
 				"attachment_copy",
-				json!({"id":self.attachment,"path":"late.png","expected_revision":self.area_revision(rig).await,"idempotency_key":Uuid::new_v4()}),
+				json!({"id":self.attachment,"path":"late.png","idempotency_key":Uuid::new_v4()}),
 			),
 		};
 		rig.stage(self.late.member.id, name, arguments, "late-call")
@@ -9064,8 +8965,8 @@ impl LateFiles {
 	}
 
 	/// What the call left behind: a message from the member, an attachment that
-	/// it posted, or a new Working Area revision.
-	async fn written(&self, rig: &SubnodeRig, call: LateCall, revision: i64) -> bool {
+	/// it posted, or a file written to the Runner.
+	async fn written(&self, rig: &SubnodeRig, call: LateCall, writes_before: usize) -> bool {
 		let driver = rig.f.store.pool.fixture_driver();
 		match call {
 			LateCall::Message => {
@@ -9087,7 +8988,7 @@ impl LateFiles {
 				// The person's attachment is the only one before a send.
 				messages > 0 || attachments > 1
 			}
-			LateCall::Copy => self.area_revision(rig).await != revision,
+			LateCall::Copy => self.write_count() != writes_before,
 		}
 	}
 }
@@ -9100,18 +9001,41 @@ enum LateCall {
 	Copy,
 }
 
-/// Hold `Working Area` row `area` in a test transaction, as a send or copy that
-/// has passed the tool's entrance and not yet written would wait on it.
-async fn hold_area(
+/// Block publication after its Subnode lock: a copy settles its Scratch Space,
+/// while a message inserts an attachment. The Thread itself is read earlier
+/// during authorization and cannot serve as this publication barrier.
+async fn hold_file_write(
 	rig: &SubnodeRig,
-	area: Uuid,
+	files: &LateFiles,
+	call: LateCall,
 ) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
+	use reinhardt::query::{LockType, PostgresQueryBuilder, Query};
+
 	let mut tx = rig.f.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SELECT id FROM core_areas WHERE id = $1 FOR UPDATE")
-		.bind(area)
-		.fetch_one(&mut *tx)
-		.await
-		.unwrap();
+	match call {
+		LateCall::Copy => {
+			sqlx::query(
+				&Query::select()
+					.column("id")
+					.from("scratch_spaces")
+					.and_where(Expr::col("id").eq(Expr::value(files.space)))
+					.lock(LockType::Update)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_one(&mut *tx)
+			.await
+			.unwrap();
+		}
+		LateCall::Message => {
+			// Reinhardt Query has no table-lock statement. This fixture-only
+			// lock blocks INSERT without blocking earlier authorization reads.
+			sqlx::query("LOCK TABLE channel_attachments IN SHARE MODE")
+				.execute(&mut *tx)
+				.await
+				.unwrap();
+		}
+	}
+
 	let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
 		.fetch_one(&mut *tx)
 		.await
@@ -9244,23 +9168,28 @@ async fn the_end_waits_for_a_call_in_progress(
 	ending: Ending,
 ) {
 	let (f, url, schema) = fixture.runtime.parts();
-	let rig =
+	let mut rig =
 		SubnodeRig::with_working_areas(&f, &fixture.application, &["subnode-leader"], true).await;
-	let files = LateFiles::new(&rig).await;
+	let files = LateFiles::new(&mut rig).await;
 	if matches!(call, LateCall::Message) {
 		files.copy_before_the_end(&rig).await;
 	}
-	let revision = files.area_revision(&rig).await;
-	let (hold, holder) = hold_area(&rig, files.area).await;
+	let writes_before = files.write_count();
+	let (hold, holder) = hold_file_write(&rig, &files, call).await;
 	files.stage(&rig, call).await;
-	let worker = start_worker(&rig);
-	until_waiting(
-		&rig,
-		holder,
-		"the call to wait on the Working Area",
-		|(direct, _)| direct >= 1,
-	)
-	.await;
+	let mut worker = start_worker(&rig);
+	tokio::select! {
+		_ = until_waiting(
+			&rig,
+			holder,
+			"the file call to wait before publication",
+			|(direct, _)| direct >= 1,
+		) => {},
+		result = &mut worker => panic!(
+			"the held call finished early: {result:?}; receipt: {:?}",
+			rig.result_of(files.late.member.id, "late-call").await
+		),
+	}
 	let end = start_end(&rig, ending, files.late.subnode);
 	// Wait until the end queues behind the call, or finishes without waiting.
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -9275,13 +9204,13 @@ async fn the_end_waits_for_a_call_in_progress(
 		!end.is_finished(),
 		"the end must wait for the call in progress"
 	);
-	assert!(!files.written(&rig, call, revision).await);
+	assert!(!files.written(&rig, call, writes_before).await);
 	hold.rollback().await.unwrap();
 	worker.await.unwrap();
 	let (status, body) = end.await.unwrap();
 	assert_eq!(status, 200, "end: {body}");
 	assert!(
-		files.written(&rig, call, revision).await,
+		files.written(&rig, call, writes_before).await,
 		"the call committed before the end"
 	);
 	assert_eq!(subnode_state(&rig, files.late.subnode).await, "dissolved");
@@ -9292,13 +9221,13 @@ async fn the_end_waits_for_a_call_in_progress(
 /// and the Run ends as cancelled.
 async fn a_call_after_the_end_is_refused(fixture: common::ApplicationFixture, call: LateCall) {
 	let (f, url, schema) = fixture.runtime.parts();
-	let rig =
+	let mut rig =
 		SubnodeRig::with_working_areas(&f, &fixture.application, &["subnode-leader"], true).await;
-	let files = LateFiles::new(&rig).await;
+	let files = LateFiles::new(&mut rig).await;
 	if matches!(call, LateCall::Message) {
 		files.copy_before_the_end(&rig).await;
 	}
-	let revision = files.area_revision(&rig).await;
+	let writes_before = files.write_count();
 	let attachments_before: i64 =
 		sqlx::query_scalar("SELECT count(*) FROM channel_attachments WHERE thread_id = $1")
 			.bind(files.late.thread)
@@ -9354,7 +9283,7 @@ async fn a_call_after_the_end_is_refused(fixture: common::ApplicationFixture, ca
 	ending.commit().await.unwrap();
 	worker.await.unwrap();
 	assert!(
-		!files.written(&rig, call, revision).await,
+		!files.written(&rig, call, writes_before).await,
 		"a call after the end must write nothing"
 	);
 	let attachments_after: i64 =
@@ -9729,7 +9658,7 @@ async fn withdrawing_a_deployment_approval_reaches_every_node_unless_kept_to_one
 		assert_eq!(status, 201, "{node}");
 		node["name"].as_str().unwrap().parse().unwrap()
 	};
-	let model = async |node: &aidash_domain::nodes::NodeName| -> Option<Value> {
+	let tool = async |node: &aidash_domain::nodes::NodeName| -> Option<Value> {
 		let (status, catalog) = request(
 			&app,
 			&alice,
@@ -9743,13 +9672,13 @@ async fn withdrawing_a_deployment_approval_reaches_every_node_unless_kept_to_one
 			.as_array()
 			.unwrap()
 			.iter()
-			.find(|row| row["entry_id"] == "model" && row["entry_version"] == "1.0.0")
+			.find(|row| row["entry_id"] == "http" && row["entry_version"] == "1.0.0")
 			.cloned()
 	};
 	let withdraw = async |node: &aidash_domain::nodes::NodeName, scope: Option<&str>| {
-		let revision = model(node).await.unwrap()["revision"].clone();
+		let revision = tool(node).await.unwrap()["revision"].clone();
 		let mut body = json!({
-			"node": node, "entry": {"id": "model", "version": "1.0.0"},
+			"node": node, "entry": {"id": "http", "version": "1.0.0"},
 			"enabled": false, "expected_revision": revision,
 		});
 		if let Some(scope) = scope {
@@ -9771,29 +9700,29 @@ async fn withdrawing_a_deployment_approval_reaches_every_node_unless_kept_to_one
 		"POST",
 		"/api/authorization/acme/catalog",
 		json!({
-			"node": source, "entry": {"id": "model", "version": "1.0.0"}, "enabled": true,
+			"node": source, "entry": {"id": "http", "version": "1.0.0"}, "enabled": true,
 			"expected_revision": 1, "carry_over": false, "scope": "deployment",
 		}),
 	)
 	.await;
 	assert_eq!(status, 200, "{result}");
 	let sibling = add_node("Sibling").await;
-	assert_eq!(model(&sibling).await.unwrap()["enabled"], true);
+	assert_eq!(tool(&sibling).await.unwrap()["enabled"], true);
 
 	// "This Node only" keeps the others and leaves the row out of new copies.
 	withdraw(&sibling, Some("node")).await;
-	assert_eq!(model(&sibling).await.unwrap()["enabled"], false);
-	assert_eq!(model(&source).await.unwrap()["enabled"], true);
+	assert_eq!(tool(&sibling).await.unwrap()["enabled"], false);
+	assert_eq!(tool(&source).await.unwrap()["enabled"], true);
 	let third = add_node("Third").await;
-	assert_eq!(model(&third).await.unwrap()["enabled"], true);
+	assert_eq!(tool(&third).await.unwrap()["enabled"], true);
 
 	// By default the withdrawal follows the approval's Deployment scope.
 	withdraw(&source, None).await;
-	assert_eq!(model(&source).await.unwrap()["enabled"], false);
-	assert_eq!(model(&third).await.unwrap()["enabled"], false);
+	assert_eq!(tool(&source).await.unwrap()["enabled"], false);
+	assert_eq!(tool(&third).await.unwrap()["enabled"], false);
 	let fourth = add_node("Fourth").await;
 	assert!(
-		model(&fourth)
+		tool(&fourth)
 			.await
 			.is_none_or(|row| row["enabled"] == false)
 	);
@@ -9918,16 +9847,7 @@ async fn stopping_and_withdrawing_carried_versions_reach_partial_carries_on_othe
 	let (_, alice, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
 	let source = aidash_domain::nodes::NodeName::derived("acme");
 	let rows = async |node: &aidash_domain::nodes::NodeName| -> Vec<Value> {
-		let (status, versions) = request(
-			&app,
-			&alice,
-			"GET",
-			&format!("/api/registry/versions?node={node}"),
-			Value::Null,
-		)
-		.await;
-		assert_eq!(status, 200, "{versions}");
-		versions["versions"].as_array().unwrap().clone()
+		registry_versions(&app, &alice, node).await
 	};
 	let approval = async |node: &aidash_domain::nodes::NodeName, id: &str, version: &str| {
 		rows(node)
@@ -9970,16 +9890,17 @@ async fn stopping_and_withdrawing_carried_versions_reach_partial_carries_on_othe
 		true
 	);
 
-	// The model is withdrawn on the source only, so 1.1.0 carries on the
-	// sibling alone and its row there is Node-scoped.
-	let revision = approval(&source, "model", "1.0.0").await["revision"].clone();
+	// The http tool is withdrawn on the source only (a model approval now
+	// spans every Node, #1154), so 1.1.0 carries on the sibling alone and
+	// its row there is Node-scoped.
+	let revision = approval(&source, "http", "1.0.0").await["revision"].clone();
 	let (status, body) = request(
 		&app,
 		&alice,
 		"POST",
 		"/api/authorization/acme/catalog",
 		json!({
-			"node": source, "entry": {"id": "model", "version": "1.0.0"}, "enabled": false,
+			"node": source, "entry": {"id": "http", "version": "1.0.0"}, "enabled": false,
 			"expected_revision": revision, "scope": "node",
 		}),
 	)
@@ -10126,18 +10047,9 @@ async fn stopping_carry_prevents_descendants_from_carrying_again(
 			.any(|r| r["node"] == node.as_str() && r["carried"] == false),
 		"{body}"
 	);
-	let (_, versions) = request(
-		&app,
-		&token,
-		"GET",
-		&format!("/api/registry/versions?node={node}"),
-		Value::Null,
-	)
-	.await;
+	let versions = registry_versions(&app, &token, &node).await;
 	for version in ["1.0.0", "1.1.0"] {
-		let approval = &versions["versions"]
-			.as_array()
-			.unwrap()
+		let approval = &versions
 			.iter()
 			.find(|row| row["entry"]["id"] == "research" && row["entry"]["version"] == version)
 			.unwrap()["approval"];
@@ -10363,7 +10275,7 @@ async fn deployment_approval_rejects_another_nodes_stale_revision(
 		"POST",
 		"/api/authorization/acme/catalog",
 		json!({
-			"node":node,"entry":{"id":"model","version":"1.0.0"},"enabled":true,
+			"node":node,"entry":{"id":"http","version":"1.0.0"},"enabled":true,
 			"expected_revision":1,"carry_over":false,"scope":"node"
 		}),
 	)
@@ -10378,7 +10290,7 @@ async fn deployment_approval_rejects_another_nodes_stale_revision(
 	.await;
 	assert_eq!(status, 201, "{sibling}");
 	let other = sibling["name"].as_str().unwrap();
-	let decide_other = |revision| json!({"node":other,"entry":{"id":"model","version":"1.0.0"},"enabled":true,"expected_revision":revision,"carry_over":false,"scope":"node"});
+	let decide_other = |revision| json!({"node":other,"entry":{"id":"http","version":"1.0.0"},"enabled":true,"expected_revision":revision,"carry_over":false,"scope":"node"});
 	let (status, body) = request(
 		&app,
 		&token,
@@ -10392,7 +10304,7 @@ async fn deployment_approval_rejects_another_nodes_stale_revision(
 		&app,
 		&token,
 		"GET",
-		&format!("/api/authorization/acme/catalog/review?node={node}&entry=model@1.0.0"),
+		&format!("/api/authorization/acme/catalog/review?node={node}&entry=http@1.0.0"),
 		Value::Null,
 	)
 	.await;
@@ -10401,7 +10313,7 @@ async fn deployment_approval_rejects_another_nodes_stale_revision(
 		.as_array()
 		.unwrap()
 		.iter()
-		.find(|item| item["reference"]["id"] == "model")
+		.find(|item| item["reference"]["id"] == "http")
 		.unwrap()["expected_node_revisions"]
 		.clone();
 	assert_eq!(revisions[other], 1);
@@ -10420,7 +10332,7 @@ async fn deployment_approval_rejects_another_nodes_stale_revision(
 		"POST",
 		"/api/authorization/acme/catalog",
 		json!({
-			"node":node,"entry":{"id":"model","version":"1.0.0"},"enabled":true,
+			"node":node,"entry":{"id":"http","version":"1.0.0"},"enabled":true,
 			"expected_revision":2,"carry_over":true,"scope":"deployment","expected_node_revisions":revisions
 		}),
 	)
@@ -10487,19 +10399,9 @@ async fn withdrawal_can_include_transitively_carried_versions(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	let (status, versions) = request(
-		&app,
-		&token,
-		"GET",
-		&format!("/api/registry/versions?node={node}"),
-		Value::Null,
-	)
-	.await;
-	assert_eq!(status, 200, "{versions}");
+	let versions = registry_versions(&app, &token, &node).await;
 	for version in ["1.0.0", "1.1.0", "1.2.0"] {
-		let row = versions["versions"]
-			.as_array()
-			.unwrap()
+		let row = versions
 			.iter()
 			.find(|row| row["entry"]["id"] == "research" && row["entry"]["version"] == version)
 			.unwrap();
@@ -10654,17 +10556,8 @@ async fn registering_a_compatible_agent_carries_its_groups_and_dependency_restri
 			.unwrap()["enabled"],
 		false
 	);
-	let (_, versions) = request(
-		&app,
-		&alice,
-		"GET",
-		&format!("/api/registry/versions?node={node}"),
-		Value::Null,
-	)
-	.await;
-	let original = versions["versions"]
-		.as_array()
-		.unwrap()
+	let versions = registry_versions(&app, &alice, &node).await;
+	let original = versions
 		.iter()
 		.find(|row| row["entry"]["id"] == "research" && row["entry"]["version"] == "1.0.0")
 		.unwrap();

@@ -135,6 +135,7 @@ reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "b19
   "msw",
 ] }
 rcgen = "0.14"
+tokio-rustls = "0.26"
 tokio-stream = { version = "0.1", features = ["net"] }
 flate2 = "1"
 # Test-only Provider Credential write port and fake-provider constructors
@@ -229,6 +230,10 @@ path = "src/apps/identity/tests/provider_authorizations.rs"
 [[test]]
 name = "oauth_connections"
 path = "src/apps/identity/tests/oauth_connections.rs"
+
+[[test]]
+name = "site_signins"
+path = "src/apps/identity/tests/site_signins.rs"
 
 [[test]]
 name = "plan_connections"

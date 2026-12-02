@@ -11,7 +11,9 @@ mod native_database;
 #[path = "../../execution/tests/provider_fixtures.rs"]
 mod provider_fixtures;
 
-use aidash_server::apps::registry::models::{AgentKnowledge, AgentKnowledgeImage};
+use aidash_server::apps::registry::models::{
+	AgentKnowledge, AgentKnowledgeImage, AgentKnowledgeText,
+};
 use aidash_server::{context, harness::Harness, knowledge, registry::Entry, tool};
 use endpoint::assert_json;
 use execution_fixtures::{ExecutionFixture, execution};
@@ -81,6 +83,494 @@ async fn admitted_large_private_documents_fit_the_execution_soft_window(
 	personal_agent_roundtrip(Box::pin(execution).await, true).await;
 }
 
+/// Upload `bytes` through tus 1.0 (ADR 0168) in one part and return its id.
+async fn upload(client: &APIClient, filename: &str, bytes: &[u8]) -> String {
+	use base64::Engine as _;
+	let encode = |value: &str| base64::engine::general_purpose::STANDARD.encode(value);
+	let created = client
+		.request(http::Method::POST, "/api/uploads")
+		.header("Tus-Resumable", "1.0.0")
+		.header("Upload-Length", bytes.len().to_string())
+		.header(
+			"Upload-Metadata",
+			format!(
+				"filename {},filetype {},sha256 {}",
+				encode(filename),
+				encode("text/markdown"),
+				encode(&aidash_server::capabilities::objects::digest(bytes))
+			),
+		)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(created.status_code(), 201, "{:?}", created.body());
+	let location = created.header("Location").unwrap().to_owned();
+	let sent = client
+		.request(http::Method::PATCH, &location)
+		.header("Tus-Resumable", "1.0.0")
+		.header("Upload-Offset", "0")
+		.header("Content-Type", "application/offset+octet-stream")
+		.body(bytes::Bytes::copy_from_slice(bytes))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(sent.status_code(), 204, "{:?}", sent.body());
+	location.rsplit('/').next().unwrap().to_owned()
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn uploaded_documents_are_extracted_after_registration_and_settle_by_their_cause(
+	#[future] execution: ExecutionFixture,
+) {
+	use aidash_domain::registry::knowledge::extraction::Attempt;
+	use aidash_server::apps::registry::services::reference_documents::{extract, work_once};
+	// Arrange: two originals go up through tus; the browser extracts nothing
+	// (#1168 decision 16).
+	let execution = Box::pin(execution).await;
+	let app = &execution.app;
+	let f = &app.runtime;
+	let subject = &execution.subject;
+	let skill = json!({"id":"notes","version":"1.0.0","kind":"skill","name":{"en":"Notes"},"description":{"en":"Notes"},"config":{"instructions":"Use the provided reference documents."}});
+	assert_eq!(
+		subject
+			.post("/api/registry", &skill, "json")
+			.await
+			.unwrap()
+			.status_code(),
+		200
+	);
+	let plan = "# Plan\nUPLOADED-REFERENCE-456\n";
+	let notes = "# Notes\nSECOND-UPLOADED-DOCUMENT\n";
+	let plan_upload = upload(subject, "plan.md", plan.as_bytes()).await;
+	let notes_upload = upload(subject, "notes.md", notes.as_bytes()).await;
+	let entry = json!({"id":"","version":"1.0.0","kind":"agent","name":{"en":"Uploaded"},"description":{"en":"Uploaded documents"},"config":{"model":{"id":"model","version":"1.0.0"},"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"notes","version":"1.0.0"},"narrow":{}}],"remove_default":[]}});
+	let input = json!({"entry":entry,"documents":[
+		{"name":"plan.md","media_type":"text/plain","upload_id":plan_upload},
+		{"name":"notes.md","media_type":"text/plain","upload_id":notes_upload}
+	]});
+	// Act: registration answers at once; nothing is extracted yet.
+	let key = Uuid::new_v4();
+	let first = personal(subject, key, input.clone()).await;
+	assert_eq!(first.0, 200, "{first:?}");
+	assert_replay(&first, personal(subject, key, input.clone()).await);
+	let registered = registered_entry(first.1);
+	let status_path = format!(
+		"/api/agents/personal/{}/{}/documents",
+		registered.id, registered.version
+	);
+	let status = |path: String| async move {
+		let response = subject.get(&path).await.unwrap();
+		(
+			response.status_code(),
+			response.json_value().unwrap_or_default(),
+		)
+	};
+	let (code, waiting) = status(status_path.clone()).await;
+	assert_eq!(code, 200, "{waiting}");
+	assert_eq!(waiting["extracting"], 2, "{waiting}");
+	assert_eq!(waiting["documents"][0]["name"], "plan.md");
+	// Only the person who registered the Agent sees its documents' names.
+	let refused = app
+		.deployment_administrator
+		.get(&status_path)
+		.await
+		.unwrap()
+		.status_code();
+	assert!([403, 404].contains(&refused), "{refused}");
+	let source = registered.config["bindings"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|b| b["kind"] == "source")
+		.unwrap()["target"]
+		.clone();
+	let documents = AgentKnowledge::objects()
+		.filter(AgentKnowledge::field_agent_key().eq(source["id"].as_str().unwrap()))
+		.filter(AgentKnowledge::field_agent_version().eq(source["version"].as_str().unwrap()))
+		.get_with_db(&mut app.database.lease.handle())
+		.await
+		.unwrap();
+	// The pinned record names its original only; the text comes later.
+	assert_eq!(documents.documents[0]["upload_id"], Value::Null);
+	assert_eq!(documents.documents[0]["text"], "");
+	assert_eq!(
+		documents.documents[0]["original"],
+		json!({"digest": aidash_server::capabilities::objects::digest(plan.as_bytes()), "size": plan.len()})
+	);
+	// No Run of the version starts while its documents are extracted; the
+	// Task stays open to be claimed again.
+	let approvals: Vec<Value> = [
+		json!({"id":"notes","version":"1.0.0"}),
+		source.clone(),
+		json!({"id":registered.id,"version":registered.version}),
+	]
+	.into_iter()
+	.map(|reference| json!({"entry":{"id":reference["id"],"version":reference["version"]},"enabled":true,"expected_revision":0}))
+	.collect();
+	assert_json(
+		subject
+			.post(
+				"/api/authorization/acme/catalog/approvals",
+				&json!({"node":aidash_domain::nodes::NodeName::derived("acme"), "approvals": approvals }),
+				"json",
+			)
+			.await
+			.unwrap(),
+		200,
+	);
+	let claim = || async {
+		let response = subject
+			.post(
+				&format!("/api/tasks/{}/claim", execution.task),
+				&json!({"revision":0,"agent":{"id":registered.id,"version":registered.version}}),
+				"json",
+			)
+			.await
+			.unwrap();
+		(
+			response.status_code(),
+			response.json_value().unwrap_or_default(),
+		)
+	};
+	let (code, waiting_run) = claim().await;
+	assert_eq!(code, 409, "{waiting_run}");
+	assert!(
+		waiting_run
+			.to_string()
+			.contains("REFERENCE_DOCUMENTS_EXTRACTING"),
+		"{waiting_run}"
+	);
+	// A Runner that cannot work leaves each extraction waiting, showing why
+	// and when it is tried again.
+	for _ in 0..2 {
+		assert!(
+			work_once(&f.store, async |_| Attempt::Unavailable(
+				"runner_disk_full".into()
+			))
+			.await
+			.unwrap()
+		);
+	}
+	assert!(
+		!work_once(&f.store, async |_| -> Attempt {
+			unreachable!("both wait for their next try")
+		})
+		.await
+		.unwrap()
+	);
+	let (_, after_outage) = status(status_path.clone()).await;
+	assert_eq!(after_outage["extracting"], 2, "{after_outage}");
+	for document in after_outage["documents"].as_array().unwrap() {
+		assert_eq!(document["reason"], "runner_disk_full", "{after_outage}");
+		assert!(document["retry_at"].is_string(), "{after_outage}");
+		assert_eq!(document["cancellable"], true, "{after_outage}");
+		assert_eq!(document["retriable"], true, "{after_outage}");
+	}
+	// The waits double: 60 s after the first, 120 s after the second in a row.
+	let waits = || async {
+		sqlx::query_as::<_, (i32, i32, Option<f64>)>(
+			"SELECT document_index, waits, EXTRACT(EPOCH FROM retry_at - updated_at)::float8 FROM agent_knowledge_extractions ORDER BY document_index",
+		)
+		.fetch_all(f.store.pool.fixture_driver())
+		.await
+		.unwrap()
+	};
+	for (_, count, delay) in waits().await {
+		assert_eq!((count, delay.map(f64::round)), (1, Some(60.0)));
+	}
+	sqlx::query("UPDATE agent_knowledge_extractions SET retry_at = now() - interval '1 second' WHERE document_index = 0")
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert!(
+		work_once(&f.store, async |_| Attempt::Unavailable(
+			"runner_disk_full".into()
+		))
+		.await
+		.unwrap()
+	);
+	let doubled = waits().await;
+	assert_eq!(
+		(doubled[0].1, doubled[0].2.map(f64::round)),
+		(2, Some(120.0)),
+		"{doubled:?}"
+	);
+	// The person who registered the version cancels one; its Runs are
+	// refused with that reason, and a cancelled extraction is never claimed.
+	let document = |position: usize, action: &str| format!("{status_path}/{position}/{action}");
+	let act = |path: String| async move {
+		let response = subject.post(&path, &json!({}), "json").await.unwrap();
+		(
+			response.status_code(),
+			response.json_value().unwrap_or_default(),
+		)
+	};
+	let refused = app
+		.deployment_administrator
+		.post(&document(0, "cancel"), &json!({}), "json")
+		.await
+		.unwrap()
+		.status_code();
+	assert!([403, 404].contains(&refused), "{refused}");
+	let (code, cancelled) = act(document(0, "cancel")).await;
+	assert_eq!(code, 200, "{cancelled}");
+	assert_eq!(
+		cancelled["documents"][0]["state"], "cancelled",
+		"{cancelled}"
+	);
+	assert_eq!(cancelled["documents"][0]["retry_at"], Value::Null);
+	assert_eq!(cancelled["cancelled"], 1, "{cancelled}");
+	assert_eq!(cancelled["extracting"], 1, "{cancelled}");
+	let (code, again) = act(document(0, "cancel")).await;
+	assert_eq!(code, 409, "{again}");
+	let (code, unknown) = act(document(9, "retry")).await;
+	assert_eq!(code, 404, "{unknown}");
+	let (code, waiting_run) = claim().await;
+	assert_eq!(code, 409, "{waiting_run}");
+	assert!(
+		waiting_run
+			.to_string()
+			.contains("REFERENCE_DOCUMENTS_CANCELLED"),
+		"{waiting_run}"
+	);
+	sqlx::query("UPDATE agent_knowledge_extractions SET retry_at = now() - interval '1 second'")
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert!(
+		work_once(&f.store, async |_| Attempt::Unavailable(
+			"runner_disk_full".into()
+		))
+		.await
+		.unwrap()
+	);
+	assert!(
+		!work_once(&f.store, async |_| -> Attempt {
+			unreachable!("the cancelled one is not claimed")
+		})
+		.await
+		.unwrap()
+	);
+	// Retrying now resumes both at once, their waits counted from the first.
+	for position in [0, 1] {
+		let (code, retried) = act(document(position, "retry")).await;
+		assert_eq!(code, 200, "{retried}");
+		assert_eq!(retried["documents"][position]["state"], "extracting");
+		assert_eq!(retried["documents"][position]["retry_at"], Value::Null);
+	}
+	for (_, count, delay) in waits().await {
+		assert_eq!((count, delay), (0, None));
+	}
+	// One document cannot be read; it fails with its own reason.
+	assert!(
+		work_once(&f.store, async |_| Attempt::Unreadable("encrypted".into()))
+			.await
+			.unwrap()
+	);
+	// The other is read without a Runner, as text.
+	assert!(
+		work_once(&f.store, async |claimed| extract(&f.store, claimed).await)
+			.await
+			.unwrap()
+	);
+	assert!(
+		!work_once(&f.store, async |_| -> Attempt {
+			unreachable!("nothing waits")
+		})
+		.await
+		.unwrap()
+	);
+	// Assert
+	let (_, settled) = status(status_path).await;
+	assert_eq!(settled["extracting"], 0, "{settled}");
+	let states = settled["documents"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|document| document["state"].as_str().unwrap().to_owned())
+		.collect::<std::collections::BTreeSet<_>>();
+	assert_eq!(
+		states,
+		["failed".to_owned(), "ready".to_owned()]
+			.into_iter()
+			.collect()
+	);
+	assert!(settled.to_string().contains("encrypted"), "{settled}");
+	// Every document settled, a failure included: the Run starts.
+	let (code, started) = claim().await;
+	assert_eq!(code, 200, "{started}");
+	// Each original is an object its extraction names. Object reclamation
+	// keeps a named one and removes one no row names any more, as after its
+	// version is purged (#1168).
+	let originals = || async {
+		sqlx::query_scalar::<_, uuid::Uuid>(
+			"SELECT id FROM core_objects WHERE kind = 'reference_document' ORDER BY id",
+		)
+		.fetch_all(f.store.pool.fixture_driver())
+		.await
+		.unwrap()
+	};
+	let kept = originals().await;
+	assert_eq!(kept.len(), 2, "{kept:?}");
+	let named: Vec<uuid::Uuid> =
+		sqlx::query_scalar("SELECT object_id FROM agent_knowledge_extractions ORDER BY object_id")
+			.fetch_all(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(named, kept);
+	sqlx::query("DELETE FROM agent_knowledge_extractions WHERE object_id = $1")
+		.bind(kept[0])
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let sweep = tokio::spawn(aidash_server::capabilities::reclamation::run(
+		f.store.clone(),
+		stopping,
+	));
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+	while originals().await.len() != 1 {
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"an original no extraction names was not reclaimed"
+		);
+		tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+	}
+	stop.send(true).unwrap();
+	sweep.await.unwrap().unwrap();
+	assert_eq!(originals().await, [kept[1]]);
+	let stored = AgentKnowledgeText::objects()
+		.filter(AgentKnowledgeText::field_agent_key().eq(source["id"].as_str().unwrap()))
+		.filter(AgentKnowledgeText::field_agent_version().eq(source["version"].as_str().unwrap()))
+		.all_with_db(&mut app.database.lease.handle())
+		.await
+		.unwrap();
+	assert_eq!(stored.len(), 1);
+	assert!(stored[0].bytes == plan.as_bytes() || stored[0].bytes == notes.as_bytes());
+	// Only the server records an original; a submitted one is refused.
+	let forged = json!({"entry":entry,"documents":[{"name":"forged.pdf","media_type":"application/pdf","text":"forged","original":{"digest":"a".repeat(64),"size":1}}]});
+	let refused = personal(subject, Uuid::new_v4(), forged).await;
+	assert_eq!(refused.0, 400, "{refused:?}");
+	assert!(refused.1.to_string().contains("read-only"), "{refused:?}");
+}
+
+/// A registration refused before its uploads are taken keeps no original,
+/// and the upload stays free for the next one (#1168). Two versions of the
+/// same bytes each keep their own object: reclaiming one, once no extraction
+/// names it, leaves the other's bytes readable.
+#[rstest::rstest]
+#[tokio::test]
+async fn reference_document_originals_are_kept_per_version_and_none_for_a_refusal(
+	#[future] execution: ExecutionFixture,
+) {
+	use aidash_domain::registry::knowledge::extraction::Attempt;
+	use aidash_server::apps::registry::services::reference_documents::{extract, work_once};
+	// Arrange
+	let execution = Box::pin(execution).await;
+	let app = &execution.app;
+	let f = &app.runtime;
+	let subject = &execution.subject;
+	let skill = json!({"id":"notes","version":"1.0.0","kind":"skill","name":{"en":"Notes"},"description":{"en":"Notes"},"config":{"instructions":"Use the provided reference documents."}});
+	assert_eq!(
+		subject
+			.post("/api/registry", &skill, "json")
+			.await
+			.unwrap()
+			.status_code(),
+		200
+	);
+	let plan = "# Plan\nKEPT-PER-VERSION\n";
+	let plan_upload = upload(subject, "plan.md", plan.as_bytes()).await;
+	let entry = |name: &str| json!({"id":"","version":"1.0.0","kind":"agent","name":{"en":name},"description":{"en":"Uploaded documents"},"config":{"model":{"id":"model","version":"1.0.0"},"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"notes","version":"1.0.0"},"narrow":{}}],"remove_default":[]}});
+	let originals = || async {
+		sqlx::query_scalar::<_, uuid::Uuid>(
+			"SELECT id FROM core_objects WHERE kind = 'reference_document' ORDER BY id",
+		)
+		.fetch_all(f.store.pool.fixture_driver())
+		.await
+		.unwrap()
+	};
+	// Act: the second document names an upload that does not exist.
+	let failed = personal(
+		subject,
+		Uuid::new_v4(),
+		json!({"entry":entry("Refused"),"documents":[
+			{"name":"plan.md","media_type":"text/plain","upload_id":plan_upload},
+			{"name":"gone.md","media_type":"text/plain","upload_id":Uuid::new_v4()}
+		]}),
+	)
+	.await;
+	// Assert
+	assert!((400..500).contains(&failed.0), "{failed:?}");
+	assert!(originals().await.is_empty());
+	// The same upload goes into two versions, each with an object of its own.
+	for name in ["First", "Second"] {
+		let registered = personal(
+			subject,
+			Uuid::new_v4(),
+			json!({"entry":entry(name),"documents":[
+				{"name":"plan.md","media_type":"text/plain","upload_id":plan_upload}
+			]}),
+		)
+		.await;
+		assert_eq!(registered.0, 200, "{registered:?}");
+	}
+	let kept = originals().await;
+	assert_eq!(kept.len(), 2, "{kept:?}");
+	// One version's extraction goes, as when its version is purged; its
+	// object is reclaimed and the other's bytes stay.
+	sqlx::query("DELETE FROM agent_knowledge_extractions WHERE object_id = $1")
+		.bind(kept[0])
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let sweep = tokio::spawn(aidash_server::capabilities::reclamation::run(
+		f.store.clone(),
+		stopping,
+	));
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+	while originals().await.len() != 1 {
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"an original no extraction names was not reclaimed"
+		);
+		tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+	}
+	stop.send(true).unwrap();
+	sweep.await.unwrap().unwrap();
+	assert_eq!(originals().await, [kept[1]]);
+	// The sweep's process also runs the extraction worker, which may have read
+	// the document already; read it again now that the other object is gone.
+	sqlx::query("DELETE FROM agent_knowledge_texts")
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	sqlx::query("UPDATE agent_knowledge_extractions SET state = 'extracting', reason = NULL, text_size = NULL, text_sha256 = NULL, claimed_until = NULL, retry_at = NULL, waits = 0")
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert!(
+		work_once(&f.store, async |claimed| extract(&f.store, claimed).await)
+			.await
+			.unwrap()
+	);
+	let states: Vec<(String, Option<String>)> =
+		sqlx::query_as("SELECT state, reason FROM agent_knowledge_extractions")
+			.fetch_all(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(states, [("ready".to_owned(), None)]);
+	assert!(
+		!work_once(&f.store, async |_| -> Attempt {
+			unreachable!("nothing waits")
+		})
+		.await
+		.unwrap()
+	);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn reference_image_replay_uses_saved_binary_without_another_provider_call(
@@ -125,7 +615,7 @@ async fn reference_image_replay_uses_saved_binary_without_another_provider_call(
 		)
 		.await
 		.unwrap();
-	let input = json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Image agent"},"description":{"en":"Fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"schema_version":1,"instructions":"Use the reference images.","reference_embedding":{"id":"reference-image-test","version":"1.0.0"},"remove_default":[]}},"documents":[{"name":"chart.png","media_type":"image/png","data_base64":"iVBORw0KGgo="}]});
+	let input = json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Image agent"},"description":{"en":"Fixture"},"config":{"model":{"id":"model","version":"1.0.0"},"instructions":"Use the reference images.","reference_embedding":{"id":"reference-image-test","version":"1.0.0"},"remove_default":[]}},"documents":[{"name":"chart.png","media_type":"image/png","data_base64":"iVBORw0KGgo="}]});
 	let key = Uuid::new_v4();
 	let first = personal(&execution.subject, key, input.clone()).await;
 	assert_eq!(first.0, 200, "{first:?}");
@@ -217,12 +707,13 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 			.status_code(),
 		200
 	);
-	let mut input = json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Personal"},"description":{"en":"Skills first"},"config":{"model":{"id":"model","version":"1.0.0"},"schema_version":1,"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"writing","version":"1.0.0"},"narrow":{}}],"remove_default":[]}},"documents":[{"name":"private.pdf","media_type":"application/pdf","text":"PRIVATE-REFERENCE-123"}]});
+	let mut input = json!({"entry":{"id":"","version":"1.0.0","kind":"agent","name":{"en":"Personal"},"description":{"en":"Skills first"},"config":{"model":{"id":"model","version":"1.0.0"},"bindings":[{"kind":"skill","target":{"registry_deployment":f.config.deployment,"id":"writing","version":"1.0.0"},"narrow":{}}],"remove_default":[]}},"documents":[{"name":"private.pdf","media_type":"application/pdf","text":"PRIVATE-REFERENCE-123"}]});
 	if large_documents {
 		let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
 		model.id = "small-model".into();
-		// The default tools include the Schedule tools (#557), which outgrow 32,768.
-		model.config["context_window"] = json!(65536);
+		// The default tools include the Schedule tools (#557) and the Tenant
+		// Configurator's tools (#1155), which outgrow 65,536.
+		model.config["context_window"] = json!(131072);
 		f.registry.register(&tenant, model).await.unwrap();
 		input["entry"]["config"]["model"]["id"] = json!("small-model");
 		let tools = tool::builtins()
@@ -231,7 +722,7 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 			.collect::<Vec<_>>();
 		let budget = context::RequestBudget {
 			input_format: Default::default(),
-			window: 65536,
+			window: 131072,
 			instructions: "",
 			tools: &tools,
 			max_output_tokens: 4096,
@@ -283,7 +774,19 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 		.get_with_db(&mut app.database.lease.handle())
 		.await
 		.unwrap();
-	assert_eq!(documents.documents[0]["text"], expected_text);
+	// The record keeps the text's size and digest; the text is stored apart (#624).
+	assert_eq!(documents.documents[0]["text"], "");
+	assert_eq!(
+		documents.documents[0]["text_size"],
+		expected_text.as_str().unwrap().len()
+	);
+	let stored = AgentKnowledgeText::objects()
+		.filter(AgentKnowledgeText::field_agent_key().eq(source["id"].as_str().unwrap()))
+		.filter(AgentKnowledgeText::field_agent_version().eq(source["version"].as_str().unwrap()))
+		.get_with_db(&mut app.database.lease.handle())
+		.await
+		.unwrap();
+	assert_eq!(stored.bytes, expected_text.as_str().unwrap().as_bytes());
 	let mut changed = input.clone();
 	changed["documents"][0]["text"] = json!("Different");
 	assert_eq!(personal(subject, key, changed).await.0, 409);
@@ -306,7 +809,9 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 			.unwrap(),
 		knowledge::load(&f.registry, &tenant, &entry).await.unwrap()
 	);
+	// A text document needs text; a PDF without a text layer registers (#1168).
 	let mut invalid = input;
+	invalid["documents"][0]["media_type"] = json!("text/plain");
 	invalid["documents"][0]["text"] = json!(" ");
 	assert_eq!(personal(subject, Uuid::new_v4(), invalid).await.0, 400);
 	let model = &entry.config["model"];
@@ -354,10 +859,15 @@ async fn personal_agent_roundtrip(mut execution: ExecutionFixture, large_documen
 		.try_recv()
 		.unwrap_or_else(|error| panic!("no inference ({error}): {}", diagnostic_state["runs"]));
 	let context: Value = crate::native_request::captured_context(&body);
-	assert_eq!(
-		context["snapshot"]["reference_documents"][0]["text"],
-		expected_text
-	);
+	let delivered = &context["snapshot"]["reference_documents"];
+	if large_documents {
+		// Too large to send whole: the request carries a table of contents.
+		let line = delivered["table_of_contents"][0].as_str().unwrap();
+		assert!(line.contains("| private.pdf |"), "{delivered}");
+		assert!(!delivered.to_string().contains("PRIVATE-REFERENCE-123"));
+	} else {
+		assert_eq!(delivered[0]["text"], expected_text);
+	}
 	let instructions = body["messages"][0]["content"].as_str().unwrap();
 	assert!(instructions.contains("Use the provided reference documents."));
 	assert!(!instructions.contains("PRIVATE-REFERENCE-123"));

@@ -40,7 +40,9 @@ pub struct DeploymentSettings {
 	#[setting(default = "30")]
 	#[validate(range(min = 3, max = 3600))]
 	pub lease_seconds: i32,
-	#[setting(default = "4")]
+	/// Worker slots: an upper bound. How many steps run at once is decided by
+	/// Step Admission against the Work pool (ADR 0153), and startup logs it.
+	#[setting(default = "64")]
 	#[validate(range(min = 0, max = 64))]
 	pub worker_count: usize,
 	#[setting(default = "true")]
@@ -52,12 +54,28 @@ pub struct DeploymentSettings {
 	/// its key. Exchange between Nodes of this Deployment never depends on it.
 	#[setting(default = "true")]
 	pub federation: bool,
-	/// Effective Scratch Space capacity ceiling, in bytes.
-	#[setting(default = "1099511627776")]
-	pub scratch_capacity_bytes: u64,
-	#[setting(default = "4000")]
+	/// How long an unfinished upload is kept after its last part, in seconds
+	/// (ADR 0168). Until it is removed it counts against Tenant storage, so a
+	/// shorter time frees an abandoned upload's bytes sooner.
+	#[setting(default = "86400")]
+	#[validate(range(min = 60))]
+	pub upload_expiry_seconds: u64,
+	/// The Deployment's Scratch Space capacity ceiling, in bytes. Unset is no
+	/// ceiling; a Deployment Administrator may set one for the Deployment or a
+	/// Tenant through the API, which comes first (#1168 decision 4).
+	#[setting(default = "None", leaf)]
+	pub scratch_capacity_bytes: Option<u64>,
+	/// How long one file search slice runs before it returns what it found so
+	/// far with a cursor (#1168 decision 10).
+	#[setting(default = "5")]
+	pub file_search_seconds: u64,
+	/// How full the volume of Local object storage may become before a write
+	/// is refused with `object_storage_full` (#1168 decision 3).
+	#[setting(default = "90")]
+	pub object_storage_full_percent: u8,
+	#[setting(default = "8000")]
 	pub scratch_cpu_millis: u32,
-	#[setting(default = "17179869184")]
+	#[setting(default = "34359738368")]
 	pub scratch_memory_bytes: u64,
 	#[setting(default = "1099511627776")]
 	pub scratch_daily_sent_bytes: u64,
@@ -75,10 +93,10 @@ pub struct DeploymentSettings {
 	/// Operator-approved Tenants that may enable Docker.
 	#[setting(default = "Vec::new()", leaf)]
 	pub scratch_docker_tenants: Vec<String>,
-	/// Whether this Offering permits selecting all hosts.
-	#[setting(default = "false")]
+	/// Whether this Deployment permits selecting all hosts.
+	#[setting(default = "true")]
 	pub scratch_all_hosts_allowed: bool,
-	/// Per-Tenant allowed hosts; a single `*` denotes all hosts.
+	/// Per-Tenant allowed hosts. An absent entry or a single `*` permits all hosts.
 	#[setting(default = "BTreeMap::new()", leaf)]
 	pub scratch_tenant_hosts: BTreeMap<String, Vec<String>>,
 	/// Execution image references approved for each Tenant.
@@ -177,13 +195,29 @@ impl fmt::Debug for DeploymentSettings {
 	}
 }
 
+impl DeploymentSettings {
+	/// The Deployment-wide capacity values (#1168).
+	pub fn capacity(&self) -> crate::Result<aidash_domain::capacity::DeploymentCapacity> {
+		let capacity = aidash_domain::capacity::DeploymentCapacity {
+			search_seconds: self.file_search_seconds,
+			object_storage_full_percent: self.object_storage_full_percent,
+			scratch_capacity_bytes: self.scratch_capacity_bytes,
+		};
+		capacity
+			.validate()
+			.map_err(aidash_application::Error::from)?;
+		Ok(capacity)
+	}
+}
+
 impl SettingsValidation for DeploymentSettings {
 	fn validate(&self, _profile: &Profile) -> ValidationResult {
 		ValidateRules::validate(self)
 			.map_err(|error| ValidationError::Constraint(error.to_string()))?;
-		if !(107374182400..=1099511627776).contains(&self.scratch_capacity_bytes)
-			|| self.scratch_cpu_millis < 4000
-			|| self.scratch_memory_bytes < 17179869184
+		self.capacity()
+			.map_err(|error| ValidationError::Constraint(error.to_string()))?;
+		if self.scratch_cpu_millis < 8000
+			|| self.scratch_memory_bytes < 34359738368
 			|| self.scratch_daily_sent_bytes == 0
 			|| self.scratch_daily_received_bytes == 0
 		{
@@ -271,13 +305,15 @@ mod tests {
 
 	#[test]
 	fn scratch_ceilings_and_tenant_host_policies_are_validated() {
-		check(&settings(json!({}))).unwrap();
-		assert!(
-			check(&settings(
-				json!({"scratch_capacity_bytes": 1099511627777_u64})
-			))
-			.is_err()
-		);
+		let defaults = settings(json!({}));
+		check(&defaults).unwrap();
+		assert!(defaults.scratch_all_hosts_allowed);
+		assert!(defaults.scratch_tenant_hosts.is_empty());
+		assert!(!settings(json!({"scratch_all_hosts_allowed": false})).scratch_all_hosts_allowed);
+		// No upper bound: a Deployment may give a Scratch Space more than 1 TiB (#1168).
+		check(&settings(json!({"scratch_capacity_bytes": 10_u64 << 40}))).unwrap();
+		assert!(check(&settings(json!({"scratch_capacity_bytes": 0}))).is_err());
+		assert_eq!(defaults.scratch_capacity_bytes, None);
 		assert!(check(&settings(json!({"scratch_cpu_millis": 1000}))).is_err());
 		check(&settings(json!({"scratch_daily_sent_bytes": 1}))).unwrap();
 		assert!(check(&settings(json!({"scratch_daily_sent_bytes": 0}))).is_err());
@@ -299,6 +335,19 @@ mod tests {
 			json!({"scratch_tenant_hosts": {"example": ["*"]}}),
 		))
 		.unwrap();
+	}
+
+	#[test]
+	fn capacity_settings_default_and_stay_inside_their_resources() {
+		let capacity = settings(json!({})).capacity().unwrap();
+		assert_eq!(capacity.search_seconds, 5);
+		assert_eq!(capacity.object_storage_full_percent, 90);
+		check(&settings(json!({"file_search_seconds": 20}))).unwrap();
+		assert!(check(&settings(json!({"file_search_seconds": 21}))).is_err());
+		assert!(check(&settings(json!({"file_search_seconds": 0}))).is_err());
+		check(&settings(json!({"object_storage_full_percent": 100}))).unwrap();
+		assert!(check(&settings(json!({"object_storage_full_percent": 0}))).is_err());
+		assert!(check(&settings(json!({"object_storage_full_percent": 101}))).is_err());
 	}
 
 	#[test]

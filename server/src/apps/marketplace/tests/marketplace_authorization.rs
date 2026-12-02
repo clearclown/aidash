@@ -530,7 +530,7 @@ async fn hidden_typed_dependency_and_denial_leave_no_installation(
 		)
 		.await
 		.unwrap();
-	let agent:Entry=serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Visible agent"},"description":{"en":"Public summary"},"config":{"model":reference("hidden-model"),"instructions":"hello","schema_version":1,"bindings":[],"remove_default":[]}})).unwrap();
+	let agent:Entry=serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Visible agent"},"description":{"en":"Public summary"},"config":{"model":reference("hidden-model"),"instructions":"hello","bindings":[],"remove_default":[]}})).unwrap();
 	f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
@@ -1379,7 +1379,7 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 		)
 		.await
 		.unwrap();
-	let agent:Entry=serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"fixture"},"config":{"model":reference("model"),"instructions":"Original instructions","schema_version":1,"bindings":[],"remove_default":[]}})).unwrap();
+	let agent:Entry=serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"fixture"},"config":{"model":reference("model"),"instructions":"Original instructions","bindings":[],"remove_default":[]}})).unwrap();
 	f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
@@ -1470,7 +1470,7 @@ async fn new_runs_select_active_revision_and_restarted_runs_keep_exact_old_refer
 	let authorization = Authorization {
 		pool: f.store.pool.clone(),
 	};
-	let area_path = format!("/api/executions/{}/working-area", run.id);
+	let area_path = format!("/api/executions/{}/execution-scope", run.id);
 	let available = request(&app, &a, "GET", &area_path, Value::Null).await;
 	assert_eq!(
 		available.0, 200,
@@ -1744,7 +1744,7 @@ async fn readable_distribution_precedes_dependency_preparation_and_bindings_pin_
 		)
 		.await
 		.unwrap();
-	let agent: Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"fixture"},"config":{"model":reference("model"),"schema_version":1,"bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"dependency","version":"1.0.0"},"narrow":{}}],"remove_default":[],"instructions":"Use the exact tool"}})).unwrap();
+	let agent: Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"fixture"},"config":{"model":reference("model"),"bindings":[{"kind":"tool","target":{"registry_deployment":f.config.deployment,"id":"dependency","version":"1.0.0"},"narrow":{}}],"remove_default":[],"instructions":"Use the exact tool"}})).unwrap();
 	f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("a").unwrap(),
@@ -2059,9 +2059,13 @@ async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_re
 		"replay admitted before withdrawal must not newly queue a protected frame"
 	);
 	drop(frames);
+	let polled = request(&app, &b, "GET", "/api/events", Value::Null).await;
 	assert_eq!(
-		request(&app, &b, "GET", "/api/events", Value::Null).await.1,
-		json!({"events": [], "unconfirmed": []})
+		polled,
+		(
+			200,
+			json!({"cursor": 0, "partial": false, "events": [], "unconfirmed": []})
+		)
 	);
 	assert_eq!(
 		request(
@@ -2835,20 +2839,23 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 		response.headers["x-aidash-event-cursor"],
 		denied_cursor.to_string()
 	);
-	let bytes = finite_body(response).await;
+	let first: Value = serde_json::from_slice(&finite_body(response).await).unwrap();
 	assert_eq!(
-		serde_json::from_slice::<Value>(&bytes).unwrap(),
-		json!({"events": [], "unconfirmed": []})
+		first,
+		json!({"cursor": denied_cursor, "partial": true, "events": [], "unconfirmed": []})
 	);
+	let cursor = first["cursor"].as_i64().unwrap();
 	let page = request(
 		&app,
 		&a,
 		"GET",
-		&format!("/api/events?after={denied_cursor}"),
+		&format!("/api/events?after={cursor}"),
 		Value::Null,
 	)
 	.await;
 	assert_eq!(page.0, 200, "{page:?}");
+	assert_eq!(page.1["cursor"], visible.sequence);
+	assert_eq!(page.1["partial"], false);
 	assert_eq!(page.1["events"][0]["sequence"], visible.sequence);
 	let (events, cursor) = reader.poll_events(after, None, 1000).await.unwrap();
 	assert!(
@@ -3400,7 +3407,7 @@ async fn transitive_bindings_cannot_claim_to_rewrite_immutable_dependencies(
 		)
 		.await
 		.unwrap();
-	let agent:Entry=serde_json::from_value(json!({"id":"nested","version":"1.0.0","kind":"agent","name":{"en":"Nested"},"description":{"en":"fixture"},"config":{"model":reference("model"),"instructions":"Nested agent","schema_version":1,"bindings":[],"remove_default":[]}})).unwrap();
+	let agent:Entry=serde_json::from_value(json!({"id":"nested","version":"1.0.0","kind":"agent","name":{"en":"Nested"},"description":{"en":"fixture"},"config":{"model":reference("model"),"instructions":"Nested agent","bindings":[],"remove_default":[]}})).unwrap();
 	f.registry
 		.register(
 			&aidash_domain::tenancy::TenantName::new("a").unwrap(),

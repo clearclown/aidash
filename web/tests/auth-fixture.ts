@@ -81,6 +81,11 @@ export async function installBearerDashboard(
       },
     }),
   );
+  // Like /auth/session, this list belongs to the simulated browser session.
+  // The legacy Bearer supplies Tenant API authority, not its cookie.
+  await page.route("**/api/mcp-clients", (route) =>
+    route.fulfill({ json: [] }),
+  );
   return {
     setToken(value: string) {
       currentToken = value;

@@ -174,6 +174,10 @@ async fn reconcile_jobs(
 	let jobs = visibility.jobs().await?;
 	let count = jobs.len();
 	for job in jobs {
+		// One unit of work per job (ADR 0153): an Atomic Transaction that
+		// commits mid-pass fails only the job it interrupts.
+		drop(visibility);
+		visibility = repository.begin_read().await?;
 		let result = if job.expires_at <= repository.now() {
 			terminal(repository, &job, "EXPIRED", "generation lifetime elapsed").await
 		} else if job.status == "QUEUED" {
@@ -200,11 +204,17 @@ async fn reconcile_jobs(
 	Ok(count)
 }
 
-/// A job whose Tenant refused its Authority Change waits for the next pass, and
-/// the jobs of other Tenants go on without it.
+/// A job whose Tenant refused its Authority Change, or that an Atomic
+/// Transaction's commit interrupted, waits for the next pass, and the other
+/// jobs go on without it.
 fn next_pass_if_busy(result: Result<()>) -> Result<()> {
 	match result {
 		Err(Error::PolicyBusy { .. }) => Ok(()),
+		// A commit interrupted the job; the next pass sees its fresh state.
+		Err(Error::VisibilityChanged) => {
+			tracing::debug!("an atomic transaction committed during provisioning; next pass");
+			Ok(())
+		}
 		result => result,
 	}
 }

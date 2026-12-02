@@ -77,6 +77,16 @@ pub struct UnitImpact {
 	pub readable_revision: Option<i64>,
 	pub runs: Vec<AffectedRun>,
 	pub derived: Vec<DerivedUnit>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub person_deletion: Option<DeletionImpact>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "MemoryDeletionImpact")]
+pub struct DeletionImpact {
+	pub facts_to_mark: usize,
+	pub runs_to_notify: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

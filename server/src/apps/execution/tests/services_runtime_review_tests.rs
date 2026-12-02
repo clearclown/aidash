@@ -47,6 +47,24 @@ async fn inference_interruption_poll_errors_do_not_signal_interruption(
 	}
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn a_store_hands_the_deployment_capacity_to_its_object_runtime(
+	#[future(awt)] interruption_store: crate::store::Store,
+) {
+	// Without `[deployment]` the object store volume is not measured; startup
+	// passes the Deployment's values to both (#1168 decision 3).
+	assert_eq!(interruption_store.capabilities.2, None);
+	let capacity = aidash_domain::capacity::DeploymentCapacity {
+		search_seconds: 7,
+		object_storage_full_percent: 80,
+		scratch_capacity_bytes: Some(1 << 40),
+	};
+	let store = interruption_store.with_capacity(capacity);
+	assert_eq!(store.capacity, capacity);
+	assert_eq!(store.capabilities.2, Some(capacity));
+}
+
 #[rstest::fixture]
 async fn interruption_store(
 	#[from(reinhardt::test::fixtures::http_client)] http_client: reqwest::Client,
@@ -66,6 +84,7 @@ async fn interruption_store(
 		scratch_upload_pool: pool.clone().into(),
 		scratch_upload_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
 		control_pool: pool.into(),
+		process_recovery_pool: None,
 		deployment: aidash_domain::nodes::DeploymentId::parse("aidash://interruption-poll-test")
 			.unwrap(),
 		semantic_client: http_client.clone(),
@@ -73,6 +92,7 @@ async fn interruption_store(
 		tool_clients: tool_clients.clone(),
 		plugin_sessions: crate::store::plugin_sessions(&keyless, &tool_clients),
 		stdio_sessions: Default::default(),
+		browser_sessions: Default::default(),
 		keyless,
 		egress: Default::default(),
 		data_protection_floor: aidash_domain::data_protection::Level::LOWEST,
@@ -80,21 +100,25 @@ async fn interruption_store(
 		duty_poll: std::time::Duration::from_secs(15),
 		schedule_tier: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
 		preview_limits: Default::default(),
+		capacity: Default::default(),
 		preview_domain: None,
 		preview_pod_port: None,
 		recovery_cursors: Default::default(),
 		tenancies: Default::default(),
 		tool_slots: aidash_application::ports::execution::ToolSlots::new(1),
+		step_admission: std::sync::Arc::new(crate::database::admission::StepAdmission::new(8, 1)),
 		cache_salt: None,
 		usage: std::sync::Arc::new(aidash_application::usage::NoUsage),
 		admission: std::sync::Arc::new(aidash_application::usage::AlwaysAdmit),
 		provider_credentials: None,
 		tenant_secrets: None,
 		oauth_connections: None,
+		site_signins: None,
 		plan_connections: None,
 		plan_connections_enabled: false,
 		provider_key_material_reader: None,
 		capability_issuer: None,
+		http_services: Default::default(),
 		in_process: Default::default(),
 		grant_peer_cache: Default::default(),
 		silent_nodes: Default::default(),

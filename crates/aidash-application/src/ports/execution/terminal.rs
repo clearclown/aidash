@@ -20,7 +20,7 @@ pub trait FailureScope: Send {
 
 #[async_trait]
 pub trait TerminalRepository: Send + Sync {
-	/// Claim failure responsibility under a retained ordinary-state visibility lease.
+	/// Claim failure responsibility and retain the Visibility Epoch for delivery.
 	async fn claim_failure(
 		&self,
 		token: Uuid,

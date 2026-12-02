@@ -274,41 +274,6 @@ test("agent tool uses fixed task arguments", async ({ page }) => {
   });
 });
 
-test("cluster chooses an exact agent version", async ({ page }) => {
-  const dialog = page.getByRole("dialog");
-  await dialog.getByLabel("Entity type").selectOption("cluster");
-  await dialog
-    .getByLabel("Coordinator agent")
-    .selectOption("coordinator@2.0.0");
-  const posted = page.waitForRequest(
-    (request) =>
-      request.url().endsWith("/api/registry") && request.method() === "POST",
-  );
-  await dialog
-    .getByRole("button", { name: "Register entity", exact: true })
-    .click();
-  expect((await posted).postDataJSON().config).toEqual({
-    coordinator: { id: "coordinator", version: "2.0.0" },
-  });
-});
-
-test("context sources are explicit immutable definitions", async ({ page }) => {
-  const dialog = page.getByRole("dialog");
-  await dialog.getByLabel("Entity type").selectOption("memory");
-  await dialog.getByLabel("Context source").selectOption("conversation_memory");
-  const posted = page.waitForRequest(
-    (request) =>
-      request.url().endsWith("/api/registry") && request.method() === "POST",
-  );
-  await dialog
-    .getByRole("button", { name: "Register entity", exact: true })
-    .click();
-  expect((await posted).postDataJSON().config).toEqual({
-    schema_version: 1,
-    source: { adapter: "conversation_memory" },
-  });
-});
-
 test("MCP settings and nested arguments serialize without JSON input", async ({
   page,
 }, testInfo) => {
@@ -715,28 +680,49 @@ test("a folder of documents fills a Reference Source after a person reviews its 
   writeFileSync(join(folder, "scan.pdf"), "%PDF-1.7\n");
   writeFileSync(join(folder, ".git", "config"), "hidden\n");
   writeFileSync(join(folder, "empty.md"), "");
-  let sent: { path: string; data: string }[] = [];
-  await page.route("**/api/references/batch", (route) => {
-    sent = route.request().postDataJSON().files;
+  // Each file goes as a resumable upload (tus 1.0, ADR 0168), then becomes
+  // a Reference file at its path in the folder.
+  const parts = new Map<string, string>();
+  await page.route("**/api/uploads**", (route) => {
+    const request = route.request();
+    if (request.method() === "POST") {
+      const id = `00000000-0000-4000-8000-${String(parts.size + 1).padStart(12, "0")}`;
+      parts.set(id, "");
+      return route.fulfill({
+        status: 201,
+        headers: { "Tus-Resumable": "1.0.0", Location: `/api/uploads/${id}` },
+      });
+    }
+    const id = new URL(request.url()).pathname.split("/")[3];
+    parts.set(id, parts.get(id) + (request.postDataBuffer()?.toString() ?? ""));
+    return route.fulfill({
+      status: 204,
+      headers: {
+        "Tus-Resumable": "1.0.0",
+        "Upload-Offset": String(parts.get(id)!.length),
+      },
+    });
+  });
+  const sent: { path: string; data: string }[] = [];
+  await page.route("**/api/references", (route) => {
+    const { upload_id, path } = route.request().postDataJSON();
+    const index = sent.length;
+    sent.push({ path, data: parts.get(upload_id)! });
+    const reference = {
+      reference_id: `reference-${index}`,
+      state: "ready",
+      page_count: path.endsWith(".pdf") ? 2 : null,
+      pages_without_text: path.endsWith(".pdf") ? [1, 2] : [],
+    };
     return route.fulfill({
       json: {
-        files: sent.map(({ path }, index) => ({
-          path,
-          reused: false,
-          duplicate_of: null,
-          error: null,
-          reference: {
-            reference_id: `reference-${index}`,
-            state: "ready",
-            page_count: path.endsWith(".pdf") ? 2 : null,
-            pages_without_text: path.endsWith(".pdf") ? [1, 2] : [],
-          },
-        })),
-        references: sent.map(({ path }, index) => ({
-          reference_id: `reference-${index}`,
+        reference,
+        reused: false,
+        attachment: {
+          reference_id: reference.reference_id,
           digest: "a".repeat(64),
           path,
-        })),
+        },
       },
     });
   });
@@ -760,7 +746,7 @@ test("a folder of documents fills a Reference Source after a person reviews its 
 
   await expect(dialog.getByText("None of the 2 pages has text")).toBeVisible();
   expect(sent.map(({ path }) => path)).toEqual(["backend/api.md", "scan.pdf"]);
-  expect(sent[0].data).toBe(Buffer.from("# API\n").toString("base64"));
+  expect(sent[0].data).toBe("# API\n");
   const settings = JSON.parse(
     await dialog.getByLabel("Source settings (JSON)").inputValue(),
   );
@@ -826,12 +812,6 @@ test("source declarations preserve exact tools and prevent mandatory Home filter
   await expect(
     dialog.getByLabel("Pin policy").locator('option[value="on_demand"]'),
   ).toBeDisabled();
-  await dialog.getByLabel("Pin policy").selectOption("scored");
-  await expect(
-    dialog.getByLabel("Selection mode").locator('option[value="enforce"]'),
-  ).toBeDisabled();
-  await expect(dialog.getByLabel("Selection mode")).toHaveValue("shadow");
-  await dialog.getByLabel("Pin policy").selectOption("always");
   await dialog
     .getByLabel("Query policy")
     .selectOption("accepted-inputs-first@1");
@@ -865,75 +845,5 @@ test("source declarations preserve exact tools and prevent mandatory Home filter
     query: "accepted-inputs-first@1",
     volatility: "step",
     required_home: true,
-  });
-});
-
-test("ordinary Agents can bind the exact context-selection Decider", async ({
-  page,
-}) => {
-  const dialog = page.getByRole("dialog");
-  await dialog.getByLabel("Entity type").selectOption("agent");
-  await dialog
-    .getByLabel("Model", { exact: true })
-    .selectOption("fixture-model@1.0.0");
-  await dialog
-    .getByLabel("Additional instructions (optional)")
-    .fill("Select relevant context for the task.");
-  await expect(
-    dialog
-      .getByLabel("Item to add")
-      .locator('option[value="decider:source-selector@2.0.0"]'),
-  ).toHaveCount(1);
-  await dialog
-    .getByLabel("Item to add")
-    .selectOption("decider:source-selector@2.0.0");
-  await dialog
-    .getByRole("button", { name: "Add to this Agent", exact: true })
-    .click();
-  await dialog
-    .getByLabel("Description", { exact: true })
-    .fill("Agent with scored context");
-  const posted = page.waitForRequest(
-    (request) =>
-      request.url().endsWith("/api/registry") && request.method() === "POST",
-  );
-  await dialog
-    .getByRole("button", { name: "Register entity", exact: true })
-    .click();
-  expect((await posted).postDataJSON().config.bindings).toContainEqual({
-    kind: "decider",
-    target: {
-      registry_deployment: "aidash://test",
-      id: "source-selector",
-      version: "2.0.0",
-    },
-    narrow: {},
-  });
-});
-
-test("new observation Deciders pin their own contract and remain Shadow", async ({
-  page,
-}) => {
-  const dialog = page.getByRole("dialog");
-  await dialog.getByLabel("Entity type").selectOption("decider");
-  await dialog.getByLabel("Decision hook").selectOption("approval_observation");
-  await expect(dialog.locator('[name="decider_mode"]')).toHaveValue("shadow");
-  await expect(dialog.locator('[name="decider_mode"]')).toBeDisabled();
-  await dialog.getByLabel("Jev Route threshold").fill("0.2");
-  const posted = page.waitForRequest(
-    (request) =>
-      request.url().endsWith("/api/registry") && request.method() === "POST",
-  );
-  await dialog
-    .getByRole("button", { name: "Register entity", exact: true })
-    .click();
-  expect((await posted).postDataJSON().config).toMatchObject({
-    hook: "approval_observation",
-    mode: "shadow",
-    builder: "aidash.approval-observation/1",
-    option_source: "pending_action/1",
-    rule: "approval.observe/1",
-    state_retention: { enabled: false },
-    routes: [{ threshold: "3fc999999999999a" }],
   });
 });

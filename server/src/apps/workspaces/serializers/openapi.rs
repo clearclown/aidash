@@ -3,7 +3,7 @@ use super::super::views;
 use crate::apps::federation::remote::serializers::actions::SentResponse;
 use crate::apps::workspaces::serializers::channels::ChannelAttachment;
 use crate::apps::workspaces::serializers::channels::ChannelAttachmentDescription;
-use crate::apps::workspaces::serializers::channels::ChannelAttachmentUploadQuery;
+use crate::apps::workspaces::serializers::channels::ChannelAttachmentFromUpload;
 use crate::apps::workspaces::serializers::channels::ChannelHistoryQuery;
 use crate::apps::workspaces::serializers::channels::ChannelMessage;
 use crate::apps::workspaces::serializers::channels::ChannelMessageInput;
@@ -17,7 +17,7 @@ use crate::apps::workspaces::serializers::management::MessageInput;
 use crate::apps::workspaces::serializers::management::ThreadInput;
 use crate::apps::workspaces::serializers::management::TitleInput;
 use crate::apps::workspaces::serializers::scratch::{
-	ScratchCreate, ScratchLimits, ScratchList, ScratchMember, ScratchView,
+	ScratchCreate, ScratchLimits, ScratchList, ScratchMember, ScratchSettingsError, ScratchView,
 };
 use crate::apps::workspaces::serializers::tasks::PageQuery;
 use crate::apps::workspaces::serializers::tasks::TaskPage;
@@ -89,6 +89,12 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
+	contracts.response::<_, ScratchSettingsError<'_>>(
+		document,
+		views::scratch::create,
+		400,
+		"application/json",
+	)?;
 	contracts.query::<_, ScratchList>(document, views::scratch::limits)?;
 	contracts.response::<_, ScratchLimits>(
 		document,
@@ -121,10 +127,23 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
+	contracts.response::<_, ScratchSettingsError<'_>>(
+		document,
+		views::scratch::settings,
+		400,
+		"application/json",
+	)?;
 	contracts.path(document, views::scratch::add_member, &["Uuid"])?;
 	contracts.response::<_, SentResponse>(
 		document,
 		views::scratch::add_member,
+		200,
+		"application/json",
+	)?;
+	contracts.path(document, views::scratch::clear_thread, &["Uuid"])?;
+	contracts.response::<_, SentResponse>(
+		document,
+		views::scratch::clear_thread,
 		200,
 		"application/json",
 	)?;
@@ -136,7 +155,8 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		"application/json",
 	)?;
 	contracts.path(document, views::scratch::clear, &["Uuid"])?;
-	contracts.response::<_, SentResponse>(
+	contracts.request::<_, super::scratch::ScratchClear>(document, views::scratch::clear)?;
+	contracts.response::<_, super::scratch::ScratchClearResult>(
 		document,
 		views::scratch::clear,
 		200,
@@ -162,6 +182,22 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
+	use crate::apps::workspaces::repositories::goals::{Change, Detail};
+	contracts.path(document, views::management::task_goal, &["Uuid"])?;
+	contracts.path(document, views::management::task_goal_change, &["Uuid"])?;
+	contracts.request::<_, Change>(document, views::management::task_goal_change)?;
+	contracts.response::<_, Detail>(
+		document,
+		views::management::task_goal,
+		200,
+		"application/json",
+	)?;
+	contracts.response::<_, Detail>(
+		document,
+		views::management::task_goal_change,
+		200,
+		"application/json",
+	)?;
 	contracts.request::<_, ThreadInput>(document, views::management::thread_create)?;
 	contracts.response::<_, ThreadSnapshot>(
 		document,
@@ -170,6 +206,10 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		"application/json",
 	)?;
 	contracts.path(document, views::management::thread_get, &["Uuid"])?;
+	contracts.query::<_, super::management::ThreadSnapshotQuery>(
+		document,
+		views::management::thread_get,
+	)?;
 	contracts.response::<_, Thread>(
 		document,
 		views::management::thread_update,
@@ -230,8 +270,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
-	contracts.binary_request(document, views::channels::channel_attachment_upload)?;
-	contracts.query::<_, ChannelAttachmentUploadQuery>(
+	contracts.request::<_, ChannelAttachmentFromUpload>(
 		document,
 		views::channels::channel_attachment_upload,
 	)?;

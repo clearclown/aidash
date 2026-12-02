@@ -145,10 +145,8 @@ test("subject dashboard completes a conversation and clears expired access", asy
         {
           model: { id: `${id}-model`, version: "1.0.0" },
           instructions: "Ask the human once, then complete the task.",
-          schema_version: 1,
           bindings: [],
           remove_default: ["file_search", "file_read"],
-          max_steps: 8,
         },
       ],
     ] as const) {
@@ -254,7 +252,21 @@ test("subject dashboard completes a conversation and clears expired access", asy
     ).json();
     expect(scoped.human_requests).toHaveLength(0);
     expect(answeredRequests.items[0].answered_by).toBe("alice");
-    expect(scoped.artifacts).toHaveLength(1);
+    const completedTask = scoped.tasks.find(
+      (task: { title: string }) => task.title === id,
+    );
+    const completionThread = await request.get(
+      `/api/threads/${completedTask.thread_id}`,
+      { headers: { authorization: `Bearer ${credential.token}` } },
+    );
+    expect(completionThread.ok()).toBe(true);
+    const snapshot = await completionThread.json();
+    expect(
+      snapshot.messages.filter(
+        (message: { completion?: { task_id: string } }) =>
+          message.completion?.task_id === completedTask.id,
+      ),
+    ).toHaveLength(1);
     await page.goto("/settings");
     await expect(page.getByText(tenant, { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Peerを追加" })).toHaveCount(

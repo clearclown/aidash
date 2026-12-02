@@ -215,9 +215,11 @@ async fn demo_data_loads_once_and_adds_only_what_is_missing(#[future] database: 
 					| "summarizer" | "support-triage"
 			);
 			assert_eq!(binding.carry_over, carries, "{}", binding.entry_key);
+			// A model approval spans every Node (#1154).
+			let deployment = carries || binding.entry_key.starts_with("demo-gpt");
 			assert_eq!(
 				binding.scope,
-				if carries { "deployment" } else { "node" },
+				if deployment { "deployment" } else { "node" },
 				"{}",
 				binding.entry_key
 			);

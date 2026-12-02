@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 // Serializable core contracts.
-use crate::apps::execution::capabilities::services::core::*;
 use std::path::PathBuf;
 
 /// Backend for Tenant-owned content-addressed blobs. `storage` remains the
@@ -24,13 +23,22 @@ pub enum BlobStorage {
 pub struct Profile {
 	pub mcp: aidash_domain::agent_plugin::interaction::InteractionLimits,
 	pub egress: Option<EgressSettings>,
-	pub limits: limits::ContentLimits,
+	/// `ContentLimits`, removed by #1168 (decision 11): its limits follow the
+	/// model's window, the kernel or storage now. An old profile still parses
+	/// and startup warns once that the key is ignored.
+	#[serde(rename = "limits", skip_serializing)]
+	#[schemars(skip)]
+	pub legacy_limits: Option<serde_json::Value>,
 	pub admission: bool,
 	pub outbound_origins: Vec<String>,
 	pub storage: PathBuf,
 	pub blob_storage: BlobStorage,
 	pub working_bytes: u64,
-	pub retained_bytes: u64,
+	/// Tenant storage, removed by #1168 (decision 2): it is a Deployment
+	/// setting with per-Tenant overrides (`/api/capacity-limits`) now.
+	#[serde(rename = "retained_bytes", skip_serializing)]
+	#[schemars(skip)]
+	pub legacy_retained_bytes: Option<serde_json::Value>,
 	pub temporary_bytes: u64,
 	pub cpu: u32,
 	pub memory_bytes: u64,

@@ -184,12 +184,67 @@ pub struct Thread {
 	pub created_at: DateTime<Utc>,
 }
 
+/// Structured admission refusals shared by local starts and federation.
+#[derive(
+	Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, thiserror::Error,
+)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum TaskModelRefusal {
+	#[error("This agent needs a Task Model")]
+	TaskModelRequired,
+	#[error("The selected model is not registered")]
+	TaskModelNotRegistered,
+	#[error("The selected model needs Catalog Approval")]
+	TaskModelNotApproved {
+		model: crate::registry::EntityRef,
+		can_approve: bool,
+	},
+	#[error("The selected model cannot be used: {reasons:?}")]
+	TaskModelUnusable { reasons: Vec<String> },
+}
+
+/// The exact model and optional reasoning effort selected for a Task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskModel {
+	pub model: crate::registry::EntityRef,
+	#[serde(default)]
+	#[schemars(schema_with = "task_reasoning_effort_schema")]
+	pub reasoning_effort: Option<crate::model::ReasoningEffort>,
+}
+
+// Deserialize the provider's full enum so admission can return a structured
+// refusal, while generated clients offer only levels a Task can actually select.
+fn task_reasoning_effort_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+	schemars::json_schema!({
+		"type": ["string", "null"],
+		"enum": ["low", "medium", "high", "xhigh", "max", null]
+	})
+}
+
+impl TaskModel {
+	pub fn validate(&self) -> crate::Result<()> {
+		use crate::model::ReasoningEffort::{Minimal, None};
+		if matches!(self.reasoning_effort, Some(None | Minimal)) {
+			return Err(crate::Error::Invalid(
+				"Task Model reasoning effort must be at least low".into(),
+			));
+		}
+		Ok(())
+	}
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Task {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub task_model: Option<TaskModel>,
 	pub id: Uuid,
 	pub thread_id: Uuid,
 	pub title: String,
 	pub description: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[schemars(length(max = 4000))]
+	pub goal: Option<String>,
 	pub status: TaskStatus,
 
 	pub requirements: Value,
@@ -286,56 +341,18 @@ impl ChildTaskSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NewTask {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub task_model: Option<TaskModel>,
 	pub title: String,
 	pub description: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[schemars(length(max = 4000))]
+	pub goal: Option<String>,
 	#[serde(default = "empty_object")]
 	pub requirements: Value,
 	#[serde(default)]
 	pub dependencies: Vec<Uuid>,
 	pub parent_id: Option<Uuid>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Artifact {
-	pub id: Uuid,
-	pub thread_id: Uuid,
-	pub task_id: Uuid,
-	pub kind: String,
-	pub name: String,
-	pub content: Value,
-	pub created_by: String,
-	pub idempotency_key: String,
-	pub created_at: DateTime<Utc>,
-	/// The Run that published this Artifact on this Node. Only the Run's own
-	/// publication writes it; Artifacts that people or other Nodes deliver have
-	/// none.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub run_id: Option<Uuid>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ArtifactInput {
-	pub kind: String,
-	pub name: String,
-	pub content: Value,
-}
-
-impl ArtifactInput {
-	pub fn validate(&self) -> Result<()> {
-		nonempty(&self.name, "artifact name")?;
-		if !matches!(
-			self.kind.as_str(),
-			"text" | "json" | "file_reference" | "code" | "structured_result"
-		) {
-			return Err(Error::Invalid("unsupported artifact kind".into()));
-		}
-		if matches!(self.kind.as_str(), "text" | "code" | "file_reference")
-			&& !self.content.is_string()
-		{
-			return Err(Error::Invalid("artifact content must be a string".into()));
-		}
-		Ok(())
-	}
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -374,6 +391,8 @@ pub struct Conversation {
 	pub id: Uuid,
 	pub thread_id: Uuid,
 	pub target: String,
+	#[serde(deserialize_with = "crate::threads::ThreadTargetKind::deserialize_name")]
+	#[schemars(with = "crate::threads::ThreadTargetKind")]
 	pub target_kind: String,
 	pub created_at: DateTime<Utc>,
 }
@@ -433,8 +452,12 @@ pub struct Run {
 pub struct ThreadSnapshot {
 	pub thread: Thread,
 	pub tasks: Vec<Task>,
-	pub artifacts: Vec<Artifact>,
 	pub events: Vec<Event>,
+	/// Exclusive sequence boundary for older events, when the page is partial.
+	#[serde(default)]
+	pub next_event_cursor: Option<String>,
+	#[serde(default)]
+	pub partial: bool,
 	pub messages: Vec<Message>,
 	/// Rows this read scanned and could not confirm because a Node did not
 	/// answer (#770). Peers on an older build omit it.
@@ -494,6 +517,8 @@ mod tests {
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Message {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub completion: Option<crate::deliverable::CompletionDetails>,
 	pub id: Uuid,
 	pub thread_id: Uuid,
 	pub sender: String,
@@ -513,4 +538,32 @@ pub fn required_json<'de, D: serde::Deserializer<'de>>(
 	deserializer: D,
 ) -> std::result::Result<Value, D::Error> {
 	Value::deserialize(deserializer)
+}
+
+#[cfg(test)]
+mod task_model_tests {
+	use super::*;
+	#[test]
+	fn task_model_effort_range_includes_unspecified_and_excludes_none_and_minimal() {
+		use crate::model::ReasoningEffort::*;
+		for (effort, valid) in [
+			(Option::None, true),
+			(Some(None), false),
+			(Some(Minimal), false),
+			(Some(Low), true),
+			(Some(Medium), true),
+			(Some(High), true),
+			(Some(Xhigh), true),
+			(Some(Max), true),
+		] {
+			let choice = TaskModel {
+				model: crate::registry::EntityRef {
+					id: "reasoner".into(),
+					version: "1.0.0".into(),
+				},
+				reasoning_effort: effort,
+			};
+			assert_eq!(choice.validate().is_ok(), valid, "{choice:?}");
+		}
+	}
 }

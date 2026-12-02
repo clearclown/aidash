@@ -2,9 +2,9 @@ use super::*;
 use crate::{
 	authorization::{identity::Actor, thread::Threads},
 	dashboard_auth::BrowserOrigin,
+	database::visibility::VisibilityEpoch,
 	domain::Event,
 	federation::Federation,
-	transactions::gate::ReadLease,
 };
 use futures_util::{Stream, StreamExt, stream::BoxStream};
 use http::{HeaderMap, Method};
@@ -124,7 +124,7 @@ trait Watch<T: Send + Sync + 'static>: Clone + Send + Sync + 'static {
 	async fn idle_authority(&self) -> Result<()>;
 	/// Browser session and slower resource checks, every `BROWSER_INTERVAL`.
 	async fn periodic_authority(&self) -> std::result::Result<(), Closed>;
-	/// Authorize and render one item under a live visibility lease.
+	/// Authorize and render one item under a Visibility Epoch.
 	async fn frame(
 		&self,
 		item: &T,
@@ -270,35 +270,48 @@ impl Watch<Event> for Context {
 	) -> std::result::Result<Option<Frame>, Closed> {
 		loop {
 			self.service.gate_check();
-			match ReadLease::begin(&self.f.store).await {
-				Ok(visibility) => {
+			match VisibilityEpoch::begin_for(&self.f.store, "sse").await {
+				Ok(mut visibility) => {
 					control.waiting_for_gate(&self.service, false);
-					if !self
-						.browser_authorized(aidash_application::ports::accounts::Recheck::WithinT)
-						.await
-					{
-						return Err(Closed::Browser);
+					let outcome = async {
+						if !self
+							.browser_authorized(
+								aidash_application::ports::accounts::Recheck::WithinT,
+							)
+							.await
+						{
+							return Err(Closed::Browser);
+						}
+						let scope = &self.scope;
+						if event.kind.starts_with("marketplace.") {
+							// The Marketplace boundary serializes and queues the frame
+							// while distribution and browser-session leases are held.
+							crate::marketplace::events::frame(&scope.store, &scope.identity, event)
+								.await
+								.map_err(|_| Closed::Authority)
+						} else {
+							Ok(scope
+								.can_emit_listing(event)
+								.await
+								.map_err(|_| Closed::Authority)?
+								.then(|| {
+									event
+										.cloud_event(self.f.store.deployment.as_str())
+										.to_string()
+								}))
+						}
 					}
-					let scope = &self.scope;
-					let payload = if event.kind.starts_with("marketplace.") {
-						// The Marketplace boundary serializes and queues the frame
-						// while distribution and browser-session leases are held.
-						crate::marketplace::events::frame(&scope.store, &scope.identity, event)
-							.await
-							.map_err(|_| Closed::Authority)?
-					} else {
-						scope
-							.can_emit_listing(event)
-							.await
-							.map_err(|_| Closed::Authority)?
-							.then(|| {
-								event
-									.cloud_event(self.f.store.deployment.as_str())
-									.to_string()
-							})
-					};
+					.await;
+					// A commit during the frame may have refused one of its checks:
+					// decide again from fresh state instead of closing (ADR 0153).
+					if matches!(
+						visibility.resume(&self.f.store).await,
+						Err(Error::StaleInference)
+					) {
+						continue;
+					}
 					drop(visibility);
-					return Ok(payload.map(|payload| {
+					return Ok(outcome?.map(|payload| {
 						Frame::default()
 							.id(event.sequence.to_string())
 							.event("mesh")
@@ -361,7 +374,7 @@ impl Service {
 		context.authority(true).await?;
 		context.admitted();
 		if cursor < 0 {
-			let _visibility = ReadLease::begin(&context.f.store).await?;
+			let _visibility = VisibilityEpoch::begin_for(&context.f.store, "sse").await?;
 			self.record_read(Reasons::INITIAL);
 			cursor = crate::database::native::query_scalar(
 				&reinhardt::query::Query::select()
@@ -498,8 +511,8 @@ async fn read(
 			&context.scope.identity.tenant,
 		)
 		.await;
-		let visibility = match ReadLease::begin(&context.f.store).await {
-			Ok(lease) => lease,
+		let visibility = match VisibilityEpoch::begin_for(&context.f.store, "sse").await {
+			Ok(visibility) => visibility,
 			Err(Error::TransactionPending) => {
 				control.waiting_for_gate(&context.service, true);
 				reasons.add(Reasons::GATE);
@@ -509,13 +522,18 @@ async fn read(
 			Err(error) => return Err(error),
 		};
 		control.waiting_for_gate(&context.service, false);
-		let (events, scanned, more) = context
+		let page = context
 			.scope
 			.stream_page(cursor, context.thread, || {
 				context.service.record_read(reasons)
 			})
-			.await?;
+			.await;
 		drop(visibility);
+		let (events, scanned, more) = match page {
+			// A commit during the page: read it again from the same cursor (ADR 0153).
+			Err(Error::StaleInference) => continue,
+			page => page?,
+		};
 		context.service.reconciled();
 		// Reads can satisfy a due reconciliation but hints cannot postpone it.
 		if Instant::now() >= deadline {

@@ -19,5 +19,7 @@ pub fn validate(entry: &Entry) -> Result<()> {
 
 #[path = "knowledge.rs"]
 pub mod knowledge;
+#[path = "reference_documents.rs"]
+pub mod reference_documents;
 #[path = "skill_import.rs"]
 pub mod skill_import;

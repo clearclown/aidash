@@ -144,6 +144,7 @@ fn media_only_estimate_keeps_transmitted_array_framing_without_encoded_payload(
 					.encode(bytes)
 					.len()
 			}
+			ContentPart::EncodedImage { base64, .. } => base64.len(),
 			ContentPart::Text(_) => 0,
 		})
 		.sum();

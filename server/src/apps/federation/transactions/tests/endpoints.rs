@@ -333,19 +333,16 @@ async fn participant_list_reads_persisted_orm_state(#[future] endpoint: Endpoint
 async fn visibility_lock_blocks_protected_reads_but_leaves_recovery_routes_available(
 	#[future] endpoint: EndpointFixture,
 ) {
-	use reinhardt::query::{Alias, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder};
 	// Arrange
 	let app = endpoint.await;
 	let member = crate::endpoint::tenant_subject(&app, "member").await;
 	let created = thread(&member, "Visibility barrier").await;
 	let path = format!("/api/threads/{}", created["id"].as_str().unwrap());
+	// A participant holding the gate's exclusive lock (ADR 0153).
 	let mut held = app.database.connection.begin().await.unwrap();
-	let sql = Query::select()
-		.column(Alias::new("singleton"))
-		.from(Alias::new("atomic_gate"))
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	held.fetch_one(&sql, vec![]).await.unwrap();
+	held.fetch_one("SELECT pg_advisory_xact_lock(71153001)", vec![])
+		.await
+		.unwrap();
 	// Act
 	let hidden = member.get(&path).await.unwrap();
 	let recovery = member.get("/api/transactions").await.unwrap();
@@ -368,7 +365,7 @@ async fn pending_visibility_and_commit_epoch_prevent_stale_inference(
 	use aidash_server::apps::federation::transactions::models::{
 		AtomicGate, AtomicParticipant, states::AtomicParticipantPhase,
 	};
-	use aidash_server::{Error, transactions::gate::ReadLease};
+	use aidash_server::{Error, database::visibility::VisibilityEpoch};
 	use reinhardt::db::orm::execution::convert_values;
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -379,8 +376,9 @@ async fn pending_visibility_and_commit_epoch_prevent_stale_inference(
 	let created = thread(&member, "Pending visibility").await;
 	let path = format!("/api/threads/{}", created["id"].as_str().unwrap());
 	let mut db = app.database.lease.handle();
-	let mut lease = ReadLease::begin(&app.runtime.store).await.unwrap();
-	lease.suspend().await.unwrap();
+	let mut visibility = VisibilityEpoch::begin_for(&app.runtime.store, "test")
+		.await
+		.unwrap();
 	let participant = AtomicParticipant::build()
 		.coordinator(node(&app).await.as_str())
 		.digest("visibility-fixture")
@@ -417,7 +415,7 @@ async fn pending_visibility_and_commit_epoch_prevent_stale_inference(
 		.execute(&sql, convert_values(values))
 		.await
 		.unwrap();
-	let resumed = lease.resume(&app.runtime.store).await;
+	let resumed = visibility.resume(&app.runtime.store).await;
 	// Assert
 	assert_json(hidden, 503);
 	assert!(matches!(resumed, Err(Error::StaleInference)));

@@ -217,7 +217,7 @@ def tool_config(experiment, endpoint, alias):
 
 def agent_config(corpus, task, model_ref, tool_refs, fields):
     bindings = [{"kind": "tool", "target": ref, "alias": alias, "narrow": {}} for alias, ref in tool_refs]
-    config = {"schema_version": 1, "model": {"id": model_ref["id"], "version": model_ref["version"]},
+    config = {"model": {"id": model_ref["id"], "version": model_ref["version"]},
               "instructions": corpus["instructions"], "bindings": bindings,
               "remove_default": task.get("remove_default", ["file_search", "file_read"]),
               "max_steps": task.get("max_steps", corpus["max_steps"])}

@@ -6,18 +6,19 @@ use crate::{
 	ports::capabilities::{
 		execution_pod::{
 			ExecutionPodError, ExecutionPodErrorCode, FileManifestRequest, FilePatchRequest,
-			FileReadRequest, FileSearchRequest, FileWriteRequest,
+			FileReadRequest, FileSearchRequest, FileWriteRequest, ManifestFile, SearchPosition,
 		},
 		pod_operations::PodContext,
 	},
 };
-use aidash_domain::capabilities::files::{ScratchRead, ScratchSearch, SearchMode};
+use aidash_domain::capabilities::files::{Representation, ScratchRead, ScratchSearch, SearchMode};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
 /// The most a Runner file route moves in one call.
 pub const CHUNK_BYTES: usize = 1024 * 1024;
-/// The most matches one Runner search returns.
+/// The most matches one Runner search page returns. It bounds the Runner's
+/// response, not the search: the next page continues with the cursor.
 pub const SEARCH_RESULTS: usize = 500;
 
 pub(crate) fn unavailable(error: &ExecutionPodError) -> bool {
@@ -53,8 +54,53 @@ pub(crate) use in_pod;
 /// character stops before it, and `next_offset` continues from there.
 pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -> Result<Value> {
 	aidash_domain::registry::rules::validate_path(&input.path)?;
-	let limit = input.max_bytes.unwrap_or(read_bytes);
-	if limit == 0 || limit > read_bytes {
+	if matches!(input.representation, Some(Representation::PageImage)) || input.page.is_some() {
+		return Err(Error::Invalid(
+			"PAGE_IMAGE_UNSUPPORTED: page images are drawn from Reference, Reference Document and Drive PDF files"
+				.into(),
+		));
+	}
+	if matches!(
+		input.representation,
+		Some(Representation::Metadata | Representation::ModelInput)
+	) {
+		if input.offset.is_some() || input.max_bytes.is_some() {
+			return Err(Error::Invalid(
+				"Scratch Space image reads do not accept text ranges".into(),
+			));
+		}
+		// No size is checked beforehand (#1168 decision 12).
+		let (digest, bytes) = read_snapshot(context, &input.path, u64::MAX).await?;
+		if input
+			.expected_digest
+			.is_some_and(|expected| expected != digest)
+		{
+			return Err(Error::Conflict("FILE_CHANGED".into()));
+		}
+		let media_type = aidash_domain::provider::detect_image(&bytes);
+		let selection = if matches!(input.representation, Some(Representation::ModelInput)) {
+			if media_type.is_none() {
+				return Err(Error::Invalid(
+					"Scratch Space file must be a supported image".into(),
+				));
+			}
+			Some(aidash_domain::media::ScratchImageSelection {
+				scratch_path: input.path.clone(),
+				expected_digest: digest.clone(),
+			})
+		} else {
+			None
+		};
+		return Ok(json!({
+			"metadata":{"scratch_path":input.path,"digest":digest,"size":bytes.len(),"media_type":media_type},
+			"selection":selection
+		}));
+	}
+
+	// A larger request reads the Run's most; `truncated` and `next_offset` say
+	// where the rest starts (#1168 decision 9).
+	let limit = input.max_bytes.unwrap_or(read_bytes).min(read_bytes);
+	if limit == 0 {
 		return Err(Error::Invalid("INVALID_READ_RANGE".into()));
 	}
 	let offset = input.offset.unwrap_or(0);
@@ -97,19 +143,90 @@ pub async fn read(context: &PodContext, input: ScratchRead, read_bytes: usize) -
 	}))
 }
 
+/// Snapshot a single named file. Verify the bytes after the chunked read
+/// against the Runner's manifest so edits during a read cannot mix versions.
+pub async fn read_snapshot(
+	context: &PodContext,
+	path: &str,
+	max_bytes: u64,
+) -> Result<(String, Vec<u8>)> {
+	use sha2::{Digest as _, Sha256};
+	let file = snapshot_file(context, path).await?;
+	if file.size > max_bytes {
+		return Err(Error::Invalid(
+			"Scratch Space file read exceeds its byte limit".into(),
+		));
+	}
+	let mut bytes = Vec::with_capacity(file.size as usize);
+	while (bytes.len() as u64) < file.size {
+		let block = read_part(context, &file, bytes.len() as u64).await?;
+		bytes.extend(block);
+	}
+	let digest = format!("{:x}", Sha256::digest(&bytes));
+	if digest != file.sha256 {
+		return Err(Error::Conflict("FILE_CHANGED".into()));
+	}
+	Ok((digest, bytes))
+}
+
+/// The size and SHA-256 of one Scratch Space file, without reading it. Read
+/// it with [`read_part`] and check the digest of what arrives: a file that
+/// changes while it is read is refused with `FILE_CHANGED`.
+pub async fn snapshot_file(context: &PodContext, path: &str) -> Result<ManifestFile> {
+	aidash_domain::registry::rules::validate_path(path)?;
+	let manifest = FileManifestRequest {
+		scratch_space_id: context.scratch_space_id().to_owned(),
+		root: path.to_owned(),
+		ignore_files: Vec::new(),
+		include: Vec::new(),
+		exclude: Vec::new(),
+		max_files: Some(1),
+		after: None,
+		missing_ok: false,
+	};
+	let discovered = in_pod!(context, context.runtime.file_manifest(&manifest))?;
+	let [file] = discovered.files.as_slice() else {
+		return Err(Error::NotFound(format!(
+			"Scratch Space file unavailable: {path}"
+		)));
+	};
+	if file.path != path || discovered.truncated {
+		return Err(Error::Invalid(format!("Path must name one file: {path}")));
+	}
+	Ok(file.clone())
+}
+
+/// The bytes of `file` from `offset`, at most [`CHUNK_BYTES`]; never empty
+/// before the end. A file whose size changed is refused with `FILE_CHANGED`.
+pub async fn read_part(context: &PodContext, file: &ManifestFile, offset: u64) -> Result<Vec<u8>> {
+	let input = FileReadRequest {
+		scratch_space_id: context.scratch_space_id().to_owned(),
+		path: file.path.clone(),
+		offset: Some(offset),
+		limit: file.size.saturating_sub(offset).min(CHUNK_BYTES as u64) as u32,
+	};
+	let chunk = in_pod!(context, context.runtime.file_read(&input))?;
+	let block = STANDARD
+		.decode(chunk.data)
+		.map_err(|_| Error::External("invalid Runner file encoding".into()))?;
+	if chunk.size != file.size || block.is_empty() || block.len() as u64 > u64::from(input.limit) {
+		return Err(Error::Conflict("FILE_CHANGED".into()));
+	}
+	Ok(block)
+}
+
 /// Search Scratch Space files. In `path` mode the query matches paths, listed
 /// from the selection `.gitignore` files leave; otherwise it matches lines.
-/// `max_matches` and `max_bytes` are the Deployment's search ceilings, as for
-/// the Working Area: a larger `limit` is refused, and matches stop before
-/// their JSON exceeds `max_bytes`.
+/// A page holds at most `limits.search_bytes` of results (#1168 decision 10).
+/// A line search runs for one slice of `limits.search_seconds` and then
+/// answers with what it found and a `next_cursor`; it never refuses for time.
 pub async fn search(
 	context: &PodContext,
 	input: ScratchSearch,
-	max_matches: usize,
-	max_bytes: usize,
+	limits: crate::ports::capabilities::files::Limits,
 ) -> Result<Value> {
-	let limit = input.limit.unwrap_or(max_matches);
-	if !(1..=max_matches.min(SEARCH_RESULTS)).contains(&limit)
+	let limit = input.limit.unwrap_or(SEARCH_RESULTS);
+	if !(1..=SEARCH_RESULTS).contains(&limit)
 		|| input.query.len() > 1024
 		|| (input.query.is_empty() && !matches!(input.mode, SearchMode::Path))
 	{
@@ -118,27 +235,62 @@ pub async fn search(
 	if let Some(path) = &input.path {
 		aidash_domain::registry::rules::validate_path(path)?;
 	}
+	let max_bytes = limits.search_bytes;
+	let query = search_digest(&input);
+	let after = input
+		.cursor
+		.as_deref()
+		.map(|cursor| decode_cursor(cursor, &query))
+		.transpose()?;
 	if matches!(input.mode, SearchMode::Path) {
+		// Paths are listed in the manifest's path order, so a cursor is the last
+		// path a page reached; each call looks at the next 10,000 files.
 		let request = FileManifestRequest {
 			scratch_space_id: context.scratch_space_id().to_owned(),
 			root: input.path.clone().unwrap_or_else(|| ".".into()),
 			ignore_files: aidash_domain::capabilities::files::default_ignore_files(),
 			exclude: vec![],
 			include: vec![],
-			max_files: 10_000,
+			max_files: Some(10_000),
+			after: after.map(|position| position.path),
 			missing_ok: false,
 		};
 		let manifest = in_pod!(context, context.runtime.file_manifest(&request))?;
 		let glob = input.glob.as_deref().map(glob_matcher).transpose()?;
-		let mut matches = manifest
+		let found: Vec<_> = manifest
 			.files
 			.iter()
 			.filter(|file| file.path.contains(&input.query))
 			.filter(|file| glob.as_ref().is_none_or(|glob| glob.is_match(&file.path)))
-			.map(|file| json!({"path": file.path, "size": file.size}));
-		let (page, cut) = within_bytes(matches.by_ref().take(limit), max_bytes);
-		let truncated = cut || manifest.truncated || matches.next().is_some();
-		return Ok(json!({"matches": page, "truncated": truncated}));
+			.collect();
+		let (page, cut) = within_bytes(
+			found
+				.iter()
+				.take(limit)
+				.map(|file| json!({"path": file.path, "size": file.size})),
+			max_bytes,
+		);
+		let cut = cut || found.len() > page.len();
+		if cut && page.is_empty() {
+			return Err(Error::Invalid(
+				"SEARCH_RESULT_LIMIT: one path exceeds the page budget".into(),
+			));
+		}
+		// A cut page continues after its last path; a full manifest after the
+		// last file it looked at.
+		let next = if cut {
+			Some(found[page.len() - 1].path.clone())
+		} else if manifest.truncated {
+			manifest.files.last().map(|file| file.path.clone())
+		} else {
+			None
+		};
+		let next_cursor = next.map(|path| encode_cursor(&query, SearchPosition { path, line: 0 }));
+		return Ok(json!({
+			"matches": page,
+			"truncated": next_cursor.is_some(),
+			"next_cursor": next_cursor,
+		}));
 	}
 	let request = FileSearchRequest {
 		scratch_space_id: context.scratch_space_id().to_owned(),
@@ -147,15 +299,91 @@ pub async fn search(
 		glob: input.glob,
 		regex: matches!(input.mode, SearchMode::Regex),
 		max_results: u32::try_from(limit).expect("bounded search"),
+		after,
+		seconds: limits.search_seconds,
 	};
 	let found = in_pod!(context, context.runtime.file_search(&request))?;
 	let (page, cut) = within_bytes(
-		found.matches.iter().map(
-			|item| json!({"path": item.path, "location": {"line": item.line}, "snippet": item.text}),
-		),
+		found.matches.iter().map(|item| {
+			let mut result =
+				json!({"path": item.path, "location": {"line": item.line}, "snippet": item.text});
+			if item.truncated {
+				result["truncated"] = json!(true);
+			}
+			result
+		}),
 		max_bytes,
 	);
-	Ok(json!({"matches": page, "truncated": cut || found.truncated}))
+	// A page cut by its bytes continues at the first match it left out.
+	let next = if cut {
+		let first_left = &found.matches[page.len()];
+		Some(SearchPosition {
+			path: first_left.path.clone(),
+			line: first_left.line.saturating_sub(1),
+		})
+	} else {
+		found.next
+	};
+	if page.is_empty() && cut {
+		return Err(Error::Invalid(
+			"SEARCH_RESULT_LIMIT: one match exceeds the page budget".into(),
+		));
+	}
+	let next_cursor = next.map(|position| encode_cursor(&query, position));
+	Ok(json!({
+		"matches": page,
+		"truncated": cut || found.truncated || next_cursor.is_some(),
+		"next_cursor": next_cursor,
+	}))
+}
+
+/// What a Scratch Space cursor is bound to: the same query over the same selection.
+fn search_digest(input: &ScratchSearch) -> String {
+	aidash_domain::registry::rules::digest(&json!([
+		"scratch_search",
+		input.query,
+		input.mode,
+		input.path,
+		input.glob
+	]))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ScratchCursor {
+	query: String,
+	path: String,
+	line: u64,
+}
+
+fn encode_cursor(query: &str, position: SearchPosition) -> String {
+	use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+	URL_SAFE_NO_PAD.encode(
+		serde_json::to_vec(&ScratchCursor {
+			query: query.to_owned(),
+			path: position.path,
+			line: position.line,
+		})
+		.expect("cursor serialization"),
+	)
+}
+
+fn decode_cursor(cursor: &str, query: &str) -> Result<SearchPosition> {
+	use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+	let invalid = || Error::Invalid("INVALID_CURSOR".into());
+	if cursor.len() > 8192 {
+		return Err(invalid());
+	}
+	let decoded: ScratchCursor =
+		serde_json::from_slice(&URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?)
+			.map_err(|_| invalid())?;
+	if decoded.query != query {
+		return Err(Error::Conflict("STALE_CURSOR".into()));
+	}
+	aidash_domain::registry::rules::validate_path(&decoded.path)?;
+	Ok(SearchPosition {
+		path: decoded.path,
+		line: decoded.line,
+	})
 }
 
 /// The leading matches whose JSON fits `max_bytes`, and whether any was left out.
@@ -235,6 +463,55 @@ pub async fn write(
 		};
 		let written = in_pod!(context, context.runtime.file_write(&request))?;
 		if end == bytes.len() {
+			return Ok(written.size);
+		}
+		offset = end;
+	}
+}
+
+/// Write `size` bytes from `reader` to a Scratch Space path, one chunk in
+/// memory at a time. The file appears whole, under its final name, only after
+/// the last chunk, and only when the reader gave exactly `size` bytes.
+pub async fn write_stream<R: tokio::io::AsyncRead + Unpin + Send>(
+	context: &PodContext,
+	run_id: &str,
+	path: &str,
+	mut reader: R,
+	size: u64,
+	mode: Option<u32>,
+) -> Result<u64> {
+	use tokio::io::AsyncReadExt as _;
+	aidash_domain::registry::rules::validate_path(path)?;
+	let mut buffer = vec![0_u8; CHUNK_BYTES];
+	let mut offset = 0_u64;
+	loop {
+		let mut filled = 0;
+		while filled < buffer.len() {
+			let read = reader
+				.read(&mut buffer[filled..])
+				.await
+				.map_err(|error| Error::External(error.to_string()))?;
+			if read == 0 {
+				break;
+			}
+			filled += read;
+		}
+		let end = offset + filled as u64;
+		let final_chunk = filled < buffer.len() || end >= size;
+		if end > size || (final_chunk && end != size) {
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		let request = FileWriteRequest {
+			scratch_space_id: context.scratch_space_id().to_owned(),
+			run_id: run_id.to_owned(),
+			path: path.to_owned(),
+			data: STANDARD.encode(&buffer[..filled]),
+			offset,
+			final_chunk,
+			mode,
+		};
+		let written = in_pod!(context, context.runtime.file_write(&request))?;
+		if final_chunk {
 			return Ok(written.size);
 		}
 		offset = end;

@@ -143,7 +143,7 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 	let agent: aidash_server::registry::Entry = serde_json::from_value(json!({
 		"id":"journey-agent","version":"1.0.0","kind":"agent",
 		"name":{"en":"Native plan agent"},"description":{"en":"Admission journey"},
-		"config":{"schema_version":1,"model":{"id":"journey-model","version":"1.0.0"},
+		"config":{"model":{"id":"journey-model","version":"1.0.0"},
 			"projection_version":"native","instructions":"Read both files","bindings":[],"remove_default":[]}
 	}))
 	.unwrap();

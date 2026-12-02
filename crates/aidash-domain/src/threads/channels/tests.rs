@@ -18,17 +18,14 @@ fn invalid_attachment_is_rejected(
 	);
 }
 #[rstest]
-fn attachment_size_limit_accepts_exactly_eight_mib() {
-	let exact = vec![1; 8 * 1024 * 1024];
+fn an_attachment_has_no_size_cap_of_its_own() {
+	// Tenant storage bounds it (#1168 decision 12).
+	let large = vec![1; 8 * 1024 * 1024 + 1];
 	assert_eq!(
-		validate_attachment("evidence.bin", "application/octet-stream", &exact),
+		validate_attachment("evidence.bin", "application/octet-stream", &large),
 		Ok(())
 	);
-	let too_large = vec![1; exact.len() + 1];
-	assert_eq!(
-		validate_attachment("evidence.bin", "application/octet-stream", &too_large),
-		Err(Error::Invalid("attachment exceeds 8 MiB".into()))
-	);
+	assert!(validate_attachment("evidence.bin", "application/octet-stream", &[]).is_err());
 }
 #[rstest]
 fn attachment_identity_preserves_order_and_rejects_duplicates() {

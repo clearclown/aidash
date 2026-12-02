@@ -107,13 +107,7 @@ test(
       .click();
     await expect(page.locator(".mesh-canvas svg > g")).toHaveCount(1);
     await expect(page.locator(".collab-run-grid button")).not.toHaveCount(0);
-    for (const view of [
-      "agents",
-      "clusters",
-      "registry",
-      "marketplace",
-      "node",
-    ]) {
+    for (const view of ["agents", "registry", "marketplace", "node"]) {
       await page.goto(`/settings?view=${view}`);
       await expect(page.locator(".collab-settings-select select")).toHaveValue(
         view,

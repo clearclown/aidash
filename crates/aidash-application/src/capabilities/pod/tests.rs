@@ -200,6 +200,7 @@ impl ExecutionPodRuntime for Runtime {
 			.unwrap_or(FileSearchResult {
 				matches: vec![],
 				truncated: false,
+				next: None,
 			}))
 	}
 	async fn file_patch(&self, request: &FilePatchRequest) -> PodResult<FilePatchResult> {
@@ -237,14 +238,20 @@ impl ExecutionPodRuntime for Runtime {
 					|| **path == request.root
 					|| path.starts_with(&format!("{}/", request.root))
 			})
+			// Paths after the earlier page's last one, in this fake's path order.
+			.filter(|(path, _)| request.after.as_ref().is_none_or(|after| *path > after))
 			.map(|(path, bytes)| ManifestFile {
 				path: path.clone(),
 				size: bytes.len() as u64,
 				sha256: format!("{:x}", sha2::Sha256::digest(bytes)),
 			})
 			.collect();
-		let truncated = listed.len() > request.max_files as usize;
-		listed.truncate(request.max_files as usize);
+		let truncated = request
+			.max_files
+			.is_some_and(|limit| listed.len() > limit as usize);
+		if let Some(limit) = request.max_files {
+			listed.truncate(limit as usize);
+		}
 		Ok(FileManifestResult {
 			files: listed,
 			skipped_symlinks: vec![],
@@ -302,6 +309,7 @@ pub(crate) fn context(runtime: Arc<Runtime>) -> PodContext {
 	PodContext {
 		runtime,
 		settings: ExecutionPodSettings {
+			command_slots: 8,
 			scratch_space_id: "space".into(),
 			image: "image".into(),
 			cpu: 1,
@@ -311,6 +319,7 @@ pub(crate) fn context(runtime: Arc<Runtime>) -> PodContext {
 			tenant_id: Some("acme".into()),
 		},
 		credential: Some(EgressCredential("run-credential".into())),
+		browser_credential: "browser-credential".into(),
 	}
 }
 
@@ -399,6 +408,7 @@ pub(crate) fn reply(status: &str) -> CommandResult {
 		stop_reason: None,
 		output_tail: None,
 		session_replaced: None,
+		stop_pending: None,
 	}
 }
 
@@ -522,6 +532,19 @@ fn a_lost_command_is_uncertain_and_never_confirmed() {
 	assert_eq!(state, "uncertain");
 	assert_eq!(result["termination_confirmed"], false);
 	assert_eq!(result["error"]["code"], "EXECUTION_UNVERIFIED");
+}
+
+#[test]
+fn a_failed_background_start_with_a_pending_stop_is_not_confirmed_ended() {
+	let mut failed = reply("failed");
+	failed.error_code = Some("watcher_start_failed".into());
+	failed.stop_pending = Some(true);
+	let (state, result) = observe(&operation(SHELL, "running"), &failed, 1.0);
+	assert_eq!(state, "failed");
+	assert_eq!(result["termination_confirmed"], false);
+	failed.stop_pending = Some(false);
+	let (_, result) = observe(&operation(SHELL, "running"), &failed, 1.0);
+	assert_eq!(result["termination_confirmed"], true);
 }
 
 #[tokio::test]
