@@ -1,4 +1,7 @@
 {
+  "topRemoved": "Removed",
+  "topAdded": "Added",
+  "topChanged": "Updated",
   "topSaveVersion": "Save a new version",
   "topSaveDraft": "Save topology as draft",
   "topology": "Topology",
@@ -48,7 +51,6 @@
   "person": "Person",
   "threadActivityHistory": "Activity from the available Thread history.",
   "kanbanGraph": "Graph View",
-  "kanbanGraphPending": "The graph for this conducted Thread will be available in the next stage.",
   "kanbanNoConductor": "This Thread has no Conductor.",
   "kanbanCopyReference": "Copy reference",
   "kanbanCopied": "Copied",

@@ -311,3 +311,32 @@ test("the Duty history previews its pinned Registry topology", async ({
     page.getByRole("list", { name: "Participant lanes" }),
   ).toContainText("reviewer");
 });
+test("large parallel teams stack equivalent shapes and keep every Participant lane", async ({
+  page,
+}) => {
+  await open(page);
+  const members = Array.from({ length: 81 }, (_, i) => ({
+    ...member("reviewer"),
+    id: "slot" + i,
+  }));
+  const parallel = {
+    ...doc,
+    participants: members,
+    threads: [],
+    entry_points: members.map((p) => p.id),
+    exit_points: members.map((p) => p.id),
+    shape: {
+      parallel: members.map((p) => ({ one: p.id, why: "Independent review" })),
+      why: "Compare all batches",
+    },
+  };
+  await page.route("**/api/threads/thread-one/topology", (r) =>
+    r.fulfill({
+      json: { ...snapshot, topology: { revision: 2, document: parallel } },
+    }),
+  );
+  await expect(page.getByText("one ×81", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("list", { name: "Participant lanes" }).getByRole("listitem"),
+  ).toHaveCount(81);
+});

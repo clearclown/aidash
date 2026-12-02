@@ -1,4 +1,7 @@
 {
+  "topRemoved": "削除",
+  "topAdded": "追加",
+  "topChanged": "更新",
   "topSaveVersion": "新しいバージョンとして保存",
   "topSaveDraft": "トポロジーをドラフトとして保存",
   "topology": "トポロジー",
@@ -48,7 +51,6 @@
   "person": "人",
   "threadActivityHistory": "取得できたスレッド履歴のアクティビティを表示します。",
   "kanbanGraph": "Graph View",
-  "kanbanGraphPending": "このスレッドの Conductor とエージェントの図は次の段階で表示されます。",
   "kanbanNoConductor": "このスレッドには Conductor がいません。",
   "kanbanCopyReference": "参照をコピー",
   "kanbanCopied": "コピーしました",

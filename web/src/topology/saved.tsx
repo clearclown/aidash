@@ -85,6 +85,7 @@ export function SaveDraft({ id, revision }: { id: string; revision: number }) {
     client = useQueryClient();
   const [busy, setBusy] = useState(false),
     [notice, setNotice] = useState("");
+  const attempt = useRef<{ signature: string; key: string }>(undefined);
   return (
     <details>
       <summary>{t("topSaveDraft")}</summary>
@@ -97,11 +98,20 @@ export function SaveDraft({ id, revision }: { id: string; revision: number }) {
           setBusy(true);
           setNotice("");
           try {
+            const signature = JSON.stringify([
+              id,
+              revision,
+              data.get("name"),
+              data.get("description"),
+            ]);
+            if (attempt.current?.signature !== signature)
+              attempt.current = { signature, key: crypto.randomUUID() };
             const saved = await saveDraft(
               id,
               revision,
               String(data.get("name")),
               String(data.get("description")),
+              attempt.current.key,
             );
             setNotice(t("saved") + " · " + saved.id + "@" + saved.version);
             void client.invalidateQueries({ queryKey: ["registry-versions"] });

@@ -79,9 +79,10 @@ export type EditRequest = {
   summary: string;
   changes: import("./edit-model").Change[];
 };
-export const sendRequest = (id: string, request: EditRequest) =>
+export const sendRequest = (id: string, request: EditRequest, key: string) =>
   apiFetch<unknown>(base(id) + "/requests", {
     method: "POST",
+    headers: { "Idempotency-Key": key },
     body: JSON.stringify(request),
   });
 export const startThread = (
@@ -113,8 +114,10 @@ export const saveDraft = (
   revision: number,
   name: string,
   description: string,
+  key: string,
 ) =>
   apiFetch<{ id: string; version: string }>(base(id) + "/drafts", {
     method: "POST",
+    headers: { "Idempotency-Key": key },
     body: JSON.stringify({ revision, name, description }),
   });

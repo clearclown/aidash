@@ -1,5 +1,5 @@
 import { DocumentField } from "./saved";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { ApiError } from "../transport";
 import { useI18n } from "../ui";
 import { changesTo, emptyDocument, reapply } from "./edit-model";
@@ -23,6 +23,7 @@ export function ThreadEditor({
     [notice, setNotice] = useState(""),
     [busy, setBusy] = useState(false);
 
+  const attempt = useRef<{ signature: string; key: string }>(undefined);
   async function send() {
     if (busy || !reason.trim()) return;
     setBusy(true);
@@ -54,13 +55,29 @@ export function ThreadEditor({
         return;
       }
       try {
-        await sendRequest(id, {
+        const request = {
           expected_revision: base?.revision ?? 0,
           document: edited,
           reason: reason.trim(),
-          summary: changes.map((c) => c.path).join(", "),
+          summary: changes
+            .map((c) => {
+              const action =
+                c.after === undefined
+                  ? "topRemoved"
+                  : c.before === undefined
+                    ? "topAdded"
+                    : "topChanged";
+              return (
+                t(action) + " " + c.path.split("/").filter(Boolean).join(" › ")
+              );
+            })
+            .join("\n"),
           changes,
-        });
+        };
+        const signature = JSON.stringify(request);
+        if (attempt.current?.signature !== signature)
+          attempt.current = { signature, key: crypto.randomUUID() };
+        await sendRequest(id, request, attempt.current.key);
       } catch (e) {
         if (e instanceof ApiError && e.status === 409 && (await review()))
           return;

@@ -317,25 +317,40 @@ export function checkDocument(text: string): string[] {
       if (!(k === "person" ? notified : work).has(id))
         errors.push(id + ": Unreachable from Entry Points.");
     if (["one", "star", "chain"].includes(root.name)) {
-      const expectedAsk: Pair[] =
-        "star" in d.shape
-          ? d.shape.star.spokes.map((p) => [root.ids[0], p])
-          : [];
-      const expectedPass: Pair[] =
-        "chain" in d.shape
-          ? d.shape.chain.slice(1).map((p, i) => [root.ids[i], p])
-          : [];
-      const matches = (actual: Pair[], expected: Pair[]) =>
-        same(
-          [...new Set(actual.map((p) => JSON.stringify(p)))].sort(),
-          [...new Set(expected.map((p) => JSON.stringify(p)))].sort(),
+      const sorted = (values: string[]) => [...new Set(values)].sort();
+      const fingerprint = (
+        members: string[],
+        writers: string[],
+        ask: Pair[],
+        pass: Pair[],
+        wake: unknown = null,
+      ) =>
+        JSON.stringify([
+          sorted(members),
+          sorted(writers),
+          sorted(ask.map((p) => JSON.stringify(p))),
+          sorted(pass.map((p) => JSON.stringify(p))),
+          wake,
+        ]);
+      const wires: string[] = [];
+      const link = (a: string, b: string, ask: boolean) => {
+        const traffic: Pair[] = kinds.get(b) === "person" ? [] : [[a, b]];
+        wires.push(
+          fingerprint([a, b], [a, b], ask ? traffic : [], ask ? [] : traffic),
         );
+      };
+      if ("star" in d.shape)
+        for (const b of d.shape.star.spokes) link(d.shape.star.hub, b, true);
+      if ("chain" in d.shape)
+        for (let i = 1; i < d.shape.chain.length; i++)
+          link(d.shape.chain[i - 1], d.shape.chain[i], false);
+      const written = d.threads.map((t) =>
+        fingerprint(t.participants, t.writers, t.ask, t.pass, t.wake),
+      );
       if (
-        !matches(asks, expectedAsk) ||
-        !matches(passes, expectedPass) ||
+        !same(sorted(wires), sorted(written)) ||
         !root.ids.length ||
         root.ids.some((id) => !kinds.has(id)) ||
-        kinds.size !== root.ids.length ||
         !same(d.entry_points, [root.ids[0]]) ||
         !same(d.exit_points, [
           root.name === "chain" ? root.ids.at(-1) : root.ids[0],
