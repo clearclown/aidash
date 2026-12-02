@@ -2879,3 +2879,6 @@ mod wrong_tenant;
 
 #[path = "dashboard_oidc/build_sign_in.rs"]
 mod build_sign_in;
+
+#[path = "dashboard_oidc/browser_callback.rs"]
+mod browser_callback;

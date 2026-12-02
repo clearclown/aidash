@@ -1157,6 +1157,17 @@ async fn data_protection_settings_are_tenant_admin_only_and_apply_before_the_nex
 			.iter()
 			.any(|item| item["id"] == "private-model")
 	);
+	let preview_path = format!(
+		"{path}/impact?level=no_training&forbid_keyless_endpoints=true&forbid_plan_connections=false"
+	);
+	assert_eq!(
+		send("GET", &preview_path, Value::Null).await,
+		(200, preview)
+	);
+	assert_eq!(
+		send("GET", &path, Value::Null).await,
+		(200, defaults.clone())
+	);
 	let access = AdmittedAccess {
 		store: team.d.federation.store.clone(),
 	};
@@ -2923,3 +2934,6 @@ async fn configurator_reports_data_protection_floor(
 	assert_eq!(saved["revision"], 0);
 	t.finish().await;
 }
+
+#[path = "tenant_authority/administration.rs"]
+mod administration;

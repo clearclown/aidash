@@ -3784,3 +3784,6 @@ async fn tenant_secret_http_management_refuses_other_tenants_and_deployment_admi
 			.contains("http-tenant-secret-canary-296")
 	);
 }
+
+#[path = "provider_credentials/host_access.rs"]
+mod host_access;

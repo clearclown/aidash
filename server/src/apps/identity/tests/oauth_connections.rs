@@ -385,6 +385,7 @@ async fn oauth_connections_subject_credentials_manage_only_their_persons_connect
 	policy["policies"].as_array_mut().unwrap().extend([
         json!({"id":"alice-registry-only", "effect":"deny", "subjects":{"ids":["alice"]}, "actions":["secret.use"], "resources":{"kinds":["secret"]}}),
         json!({"id":"bob-secret-only", "effect":"deny", "subjects":{"ids":["bob"]}, "actions":["registry.create"], "resources":{"kinds":["registry"]}}),
+        json!({"id":"charlie-cannot-administer", "effect":"deny", "subjects":{"ids":["charlie"]}, "actions":["connection.administer"], "resources":{"kinds":["connection"]}}),
         json!({"id":"charlie-cannot-probe", "effect":"deny", "subjects":{"ids":["charlie"]}, "actions":["registry.create", "secret.use"], "resources":{"kinds":["registry", "secret"]}}),
     ]);
 	let authorization = aidash_server::authorization::Authorization {
@@ -575,6 +576,41 @@ async fn oauth_connections_subject_credentials_manage_only_their_persons_connect
 	assert_eq!(listed[0]["id"], json!(ids[1]));
 	let (status, _) = common::get(&app, &bot, base).await;
 	assert_eq!(status, 403);
+	let members = "/api/tenants/acme/members/bob/connections";
+	assert_eq!(common::get(&app, &charlie, members).await.0, 403);
+	assert_eq!(common::get(&app, &alice, members).await, (200, listed));
+	let member_connection = format!("{members}/{}", ids[1]);
+	assert_eq!(
+		common::request(&app, &charlie, "DELETE", &member_connection, Value::Null)
+			.await
+			.0,
+		403
+	);
+	let (status, removed) =
+		common::request(&app, &alice, "DELETE", &member_connection, Value::Null).await;
+	assert_eq!(status, 200, "{removed}");
+	assert_eq!(removed, json!({"revoked":true}));
+	assert_eq!(common::get(&app, &bob, base).await, (200, json!([])));
+
+	let browser = common::BrowserMapping::new(&f, "acme", "alice").await;
+	let (status, started) = browser
+		.send(
+			"POST",
+			&format!("{base}/authorizations"),
+			json!({"resource":"https://mcp.example/mcp","scopes":["read"]}),
+		)
+		.await;
+	assert_eq!(status, 200, "{started}");
+	let authorization_url =
+		reqwest::Url::parse(started["authorization_url"].as_str().unwrap()).unwrap();
+	assert_eq!(
+		authorization_url.origin().ascii_serialization(),
+		"https://auth.example"
+	);
+	let params: std::collections::HashMap<_, _> = authorization_url.query_pairs().collect();
+	assert_eq!(params["code_challenge_method"], "S256");
+	assert_eq!(params["scope"], "read");
+	assert_eq!(params["resource"], "https://mcp.example/mcp");
 	common::cleanup(f, &url, &schema).await;
 }
 

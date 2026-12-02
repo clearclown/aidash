@@ -373,6 +373,19 @@ async fn an_explicit_never_remote_tool_is_refused_with_its_public_name(
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
+	let inspect = async |agent: Value| {
+		request(
+			&p.aa,
+			&p.token,
+			"POST",
+			&format!("/api/tasks/{}/remote-grants/inspect", p.task),
+			json!({"node_id":node_of(&p.b),"agent":agent}),
+		)
+		.await
+	};
+	let (status, requirements) = inspect(json!({"id":"research","version":"1.0.0"})).await;
+	assert_eq!(status, 200, "{requirements}");
+	assert_eq!(requirements["native_required"], false);
 	let mut entry = receiver_agent(&p).await;
 	let tool = aidash_domain::registry::bindings::QualifiedRef::builtin(
 		p.b.config.deployment.as_str(),
@@ -393,6 +406,7 @@ async fn an_explicit_never_remote_tool_is_refused_with_its_public_name(
 		body["error"],
 		"the receiving Node cannot run duty_list, which this Agent uses, remotely"
 	);
+	assert_eq!(inspect(json!(agent)).await, (403, body));
 	let receiver = common::default_node(&p.b.store, "acme").await;
 	let (status, wire) = common::peer_request(
 		&p.ba,
@@ -647,5 +661,131 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 	.await;
 	assert_eq!(download.status_code(), 200);
 	assert_eq!(download.body().as_ref(), bytes);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn completion_attachment_retries_keep_one_planned_file_for_the_admitted_message(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+	let p = scoped_pair;
+	let destination = common::default_node(&p.a.store, "acme").await;
+	let send = async |operation: &str, input: Value| {
+		common::peer_request(
+			&p.aa,
+			(&p.b, "acme"),
+			&destination,
+			"",
+			&format!("/federation/v0.1/scoped/execution/deliveries/{operation}"),
+			input,
+		)
+		.await
+	};
+	let bytes = b"completed report";
+	let digest = aidash_server::capabilities::objects::digest(bytes);
+	let message = Uuid::now_v7();
+	let key = "completion-report";
+	let open = json!({
+		"grant_id":p.grant,"admission_id":p.admission,"key":key,
+		"purpose":{"kind":"completion_attachments","message_id":message},
+		"files":[{"path":"report.txt","digest":digest,"size":bytes.len(),"media_type":"text/plain"}]
+	});
+	let (status, staged) = send("prepare", open.clone()).await;
+	assert_eq!(status, 200, "{staged}");
+	assert_eq!(staged["state"], "staging");
+	let mut changed = open.clone();
+	changed["purpose"]["message_id"] = json!(Uuid::now_v7());
+	let (status, body) = send("prepare", changed.clone()).await;
+	assert_eq!(status, 409, "{body}");
+	let (status, body) = send("commit", changed).await;
+	assert_eq!(status, 403, "{body}");
+	let (status, body) = send("commit", open.clone()).await;
+	assert_eq!(status, 409, "{body}");
+	let chunk = json!({
+		"grant_id":p.grant,"admission_id":p.admission,"key":key,
+		"tool":"completion_attachments","file":0,"offset":0,"data":STANDARD.encode(bytes)
+	});
+	let (status, first) = send("chunks", chunk.clone()).await;
+	assert_eq!(status, 200, "{first}");
+	let mut changed = chunk.clone();
+	changed["data"] = json!(STANDARD.encode(vec![0; bytes.len()]));
+	let (status, body) = send("chunks", changed).await;
+	assert_eq!(status, 409, "{body}");
+	let (status, replayed) = send("chunks", chunk).await;
+	assert_eq!(status, 200, "{replayed}");
+	assert_eq!(replayed, first);
+	let (status, stored) = send("commit", open.clone()).await;
+	assert_eq!(status, 200, "{stored}");
+	assert_eq!(stored["state"], "committed");
+	let attachment = Uuid::new_v5(&message, b"report.txt");
+	assert_eq!(stored["receipt"]["message_id"], json!(message));
+	assert_eq!(
+		stored["receipt"]["files"],
+		json!([{"attachment_id":attachment,"path":"report.txt","digest":digest,"size":bytes.len()}])
+	);
+	let (status, replayed) = send("commit", open.clone()).await;
+	assert_eq!(status, 200, "{replayed}");
+	assert_eq!(replayed["receipt"], stored["receipt"]);
+	let (status, revoked) = request(
+		&p.aa,
+		&p.token,
+		"POST",
+		&format!("/api/tasks/{}/remote-grants/{}/revoke", p.task, p.grant),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{revoked}");
+	let (status, denied) = send("commit", open).await;
+	assert_eq!(status, 403, "{denied}");
+	let planned: Vec<Uuid> = sqlx::query_scalar(
+		"SELECT id FROM channel_attachments WHERE planned_completion = $1 AND message_id IS NULL",
+	)
+	.bind(message)
+	.fetch_all(p.a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(planned, vec![attachment]);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn peer_tool_discovery_reads_the_receivers_current_allowance_and_block(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	let home = common::BrowserMapping::new(&p.a, "acme", "alice").await;
+	let receiver = common::BrowserMapping::new(&p.b, "acme", "alice").await;
+	let configure = format!("{}/tool-lists", registration_path(&p.a));
+	let offered = format!("{}/tools", registration_path(&p.b));
+	for (revision, block) in [(1, json!([])), (2, json!(["thread_message"]))] {
+		let (status, changed) = receiver
+			.send(
+				"PUT",
+				&configure,
+				json!({
+					"revision":revision,"request":{"tools":DEFAULT_TOOLS,"hosts":[]},
+					"allowance":["thread_read","thread_message"],"block":block
+				}),
+			)
+			.await;
+		assert_eq!(status, 200, "{changed}");
+		let (status, discovered) = home.send("GET", &offered, Value::Null).await;
+		assert_eq!(status, 200, "{discovered}");
+		let keys: Vec<_> = discovered["tools"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|tool| tool["key"].as_str().unwrap())
+			.collect();
+		if revision == 1 {
+			assert_eq!(keys, ["thread_message", "thread_read"]);
+		} else {
+			assert_eq!(keys, ["thread_read"]);
+		}
+	}
 	p.close().await;
 }
