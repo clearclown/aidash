@@ -1841,6 +1841,17 @@ async fn postgres_store_service_lifecycle_resolves_pins_and_never_leaks_canary(
 		)
 		.await
 		.unwrap();
+	let versions = store.versions("alpha", &resource).await.unwrap();
+	let stale = service
+		.rotate("alpha", row.id, 2, "stale-provider-key-157".into(), "actor")
+		.await;
+	assert!(matches!(
+		stale,
+		Err(aidash_application::Error::Domain(
+			aidash_domain::Error::Conflict(_)
+		))
+	));
+	assert_eq!(store.versions("alpha", &resource).await.unwrap(), versions);
 	assert!(store.read("alpha", &resource, &old).await.is_err());
 	assert_eq!(
 		access
@@ -3691,6 +3702,51 @@ async fn tenant_secret_http_management_refuses_other_tenants_and_deployment_admi
 		response.json::<Value>().await.unwrap()["hosts"],
 		json!(["api.example.test"])
 	);
+	for value in [alpha.clone(), format!("Bearer {alpha}")] {
+		let refused = client
+			.put(&url)
+			.bearer_auth(&alpha)
+			.json(&json!({
+				"expected_revision": metadata["revision"], "value": value
+			}))
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(refused.status().as_u16(), 400);
+		let reason = refused.text().await.unwrap();
+		assert!(reason.contains("cannot hold an Aidash Subject Credential"));
+		assert!(!reason.contains(&alpha));
+	}
+	let updated = client
+		.put(&url)
+		.bearer_auth(&alpha)
+		.json(&json!({
+			"expected_revision": metadata["revision"], "hosts":["new.example.test"]
+		}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(updated.status().as_u16(), 200);
+	let updated: Value = updated.json().await.unwrap();
+	assert_eq!(updated["fingerprint"], metadata["fingerprint"]);
+	assert_eq!(updated["hosts"], json!(["new.example.test"]));
+	let secrets = f.runtime.store.tenant_secrets.as_ref().unwrap();
+	assert_eq!(
+		secrets
+			.resolve_value("alpha", "image-key", "https://new.example.test/path")
+			.await
+			.unwrap()
+			.expose_secret(),
+		"http-tenant-secret-canary-296"
+	);
+	assert!(
+		secrets
+			.resolve_value("alpha", "image-key", "https://api.example.test/path")
+			.await
+			.unwrap_err()
+			.to_string()
+			.contains("secret_unavailable")
+	);
 	let snapshot = auth.snapshot("alpha").await.unwrap();
 	let mut bundle = serde_json::to_value(snapshot.bundle).unwrap();
 	bundle["policies"] = json!([{"id":"use-only","effect":"allow","subjects":{"any":true},"actions":["secret.use"],"resources":{"kinds":["secret"]}}]);
@@ -3712,7 +3768,7 @@ async fn tenant_secret_http_management_refuses_other_tenants_and_deployment_admi
 		let response = client
 			.request(method, &url)
 			.bearer_auth(&alpha)
-			.json(&json!({"expected_revision":metadata["revision"]}))
+			.json(&json!({"expected_revision":updated["revision"]}))
 			.send()
 			.await
 			.unwrap();

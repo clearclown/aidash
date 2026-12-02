@@ -5818,14 +5818,8 @@ async fn a_run_message_from_the_home_cannot_reach_a_run_the_receiver_has_paused(
 	assert_eq!(paused.0, 200, "{}", paused.1);
 	// The receiver's callback to the Home is refused while the Run is not active, so nothing is
 	// queued for a paused Run on another Node (`home_commands::require_in`).
-	let sent = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&path,
-		json!({"id":Uuid::new_v4(),"content":"while paused"}),
-	)
-	.await;
+	let correction = json!({"id":Uuid::new_v4(),"content":"resend this correction after resume"});
+	let sent = request(&p.aa, &p.token, "POST", &path, correction.clone()).await;
 	assert_eq!(sent.0, 403, "{}", sent.1);
 	assert!(
 		p.b.store
@@ -5843,15 +5837,72 @@ async fn a_run_message_from_the_home_cannot_reach_a_run_the_receiver_has_paused(
 	)
 	.await;
 	assert_eq!(resumed.0, 200, "{}", resumed.1);
-	let sent = request(
-		&p.aa,
-		&p.token,
-		"POST",
-		&path,
-		json!({"id":Uuid::new_v4(),"content":"after resuming"}),
-	)
-	.await;
+	let sent = request(&p.aa, &p.token, "POST", &path, correction.clone()).await;
 	assert_eq!(sent.0, 200, "{}", sent.1);
+	assert_eq!(
+		request(&p.aa, &p.token, "POST", &path, correction.clone()).await,
+		sent
+	);
+	let inputs =
+		p.b.store
+			.run_inputs(&TEST_FIXTURE, p.admission)
+			.await
+			.unwrap();
+	assert_eq!(inputs.len(), 1);
+	assert_eq!(inputs[0].content, correction["content"].as_str().unwrap());
+	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
+	let history =
+		p.a.store
+			.snapshot(&TEST_FIXTURE, task.thread_id)
+			.await
+			.unwrap();
+	assert_eq!(
+		history
+			.messages
+			.iter()
+			.filter(|m| m.content == correction["content"])
+			.count(),
+		1
+	);
+	p.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn the_executor_recovers_all_pages_of_admitted_home_messages(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	p.step().await;
+	let path = format!("/api/tasks/{}/remote-grants/{}/messages", p.task, p.grant);
+	let mut expected = Vec::new();
+	for index in 0..5 {
+		let content = format!("Review correction {index}");
+		let (status, accepted) = request(
+			&p.aa,
+			&p.token,
+			"POST",
+			&path,
+			json!({"id":Uuid::new_v4(),"content": content}),
+		)
+		.await;
+		assert_eq!(status, 200, "{accepted}");
+		expected.push(content);
+	}
+	let run = p.run().await;
+	let home = aidash_server::federation::Home::new(p.b.clone(), run.clone());
+	let delivered = home.historical_run_messages().await.unwrap();
+	assert_eq!(
+		delivered.iter().map(|m| &m.content).collect::<Vec<_>>(),
+		expected.iter().collect::<Vec<_>>()
+	);
+	p.b.reconcile_run_messages(&run).await.unwrap();
+	let inputs = p.b.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap();
+	assert_eq!(inputs.len(), expected.len());
+	for (input, message) in inputs.iter().zip(delivered) {
+		assert_eq!(input.message_id, Some(message.id));
+		assert_eq!(input.content, message.content);
+	}
 	p.close().await;
 }
 

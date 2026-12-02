@@ -753,6 +753,28 @@ async fn direct_skills_are_pinned_and_loaded_progressively(
 	assert_ne!(skills[0]["skill_id"], skills[1]["skill_id"]);
 	assert_ne!(skills[0]["origin"], skills[1]["origin"]);
 	assert!(!list.to_string().contains("Load this only"));
+	let (status, page) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("{base}/list"),
+		json!({"limit":1}),
+	)
+	.await;
+	assert_eq!(status, 200, "{page}");
+	assert_eq!(page["skills"], json!([skills[0]]));
+	assert_eq!(page["next_cursor"], 1);
+	let (status, last) = request(
+		&c.app,
+		&c.token,
+		"POST",
+		&format!("{base}/list"),
+		json!({"cursor":page["next_cursor"],"limit":1}),
+	)
+	.await;
+	assert_eq!(status, 200, "{last}");
+	assert_eq!(last["skills"], json!([skills[1]]));
+	assert_eq!(last["next_cursor"], Value::Null);
 	let skill = &skills[0];
 	let (status, loaded) = request(
 		&c.app,
@@ -774,6 +796,10 @@ async fn direct_skills_are_pinned_and_loaded_progressively(
 	assert_eq!(status, 200, "{read}");
 	assert_eq!(read["content"], "東");
 	assert_eq!(read["next_offset"], 1);
+	let (status, tail) = request(&c.app,&c.token,"POST",&format!("{base}/read"),json!({"skill_id":skill["skill_id"],"digest":skill["digest"],"path":"references/guide.md","offset":read["next_offset"],"max_chars":2})).await;
+	assert_eq!(status, 200, "{tail}");
+	assert_eq!(tail["content"], "京\n");
+	assert_eq!(tail["truncated"], false);
 	for (path, digest, expected) in [
 		("references/guide.md", "stale", 409),
 		(

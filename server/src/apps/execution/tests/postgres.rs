@@ -1842,7 +1842,7 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 		.register(&aidash_domain::tenancy::TenantName::new("acme").unwrap(), entry(
 			"skill",
 			"bundled-skill",
-			json!({"instructions":"Read references/guide.md","files":[{"path":"references/guide.md","content":"界".repeat(3000)}]}),
+			json!({"instructions":"Read references/guide.md","files":[{"path":"references/guide.md","content":format!("前置き{}", "界".repeat(3000))}]}),
 		))
 		.await
 		.unwrap();
@@ -1866,7 +1866,7 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 		tool_calls: vec![aidash_server::provider::ToolCall {
 			id: "read-guide".into(),
 			name: "skill_read".into(),
-			arguments: json!({"skill":{"id":"bundled-skill","version":"1.0.0"},"path":"references/guide.md","offset":0,"max_chars":8000}),
+			arguments: json!({"skill":{"id":"bundled-skill","version":"1.0.0"},"path":"references/guide.md","offset":3,"max_chars":8000}),
 		}],
 		..Default::default()
 	};
@@ -1921,7 +1921,9 @@ async fn skill_reads_fit_the_pending_request_budget_before_recording(
 	let text = result["text"].as_str().unwrap();
 	assert!(!text.is_empty() && text.len() < 8000);
 	assert_eq!(result["budget_limited"], true);
-	assert_eq!(result["next_offset"], text.chars().count());
+	assert_eq!(text, "界".repeat(text.chars().count()));
+	assert_eq!(result["offset"], 3);
+	assert_eq!(result["next_offset"], 3 + text.chars().count());
 	assert!(json!(run.state)["data"]["request_tokens"].as_u64().unwrap() <= 10000);
 	cleanup(store, &url, &schema).await;
 }

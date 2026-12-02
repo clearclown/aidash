@@ -10367,7 +10367,7 @@ async fn withdrawal_can_include_transitively_carried_versions(
 	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 	let mut entry = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
 	entry.binding_normalization = None;
-	for version in ["1.1.0", "1.2.0"] {
+	for (version, source) in [("1.1.0", "1.0.0"), ("1.2.0", "1.1.0"), ("1.1.1", "1.1.0")] {
 		entry.version = version.into();
 		let (status, body) = request(
 			&app,
@@ -10383,7 +10383,9 @@ async fn withdrawal_can_include_transitively_carried_versions(
 				.as_array()
 				.unwrap()
 				.iter()
-				.any(|r| r["node"] == node.as_str() && r["carried"] == true),
+				.any(|r| r["node"] == node.as_str()
+					&& r["carried"] == true
+					&& r["source_version"] == source),
 			"{body}"
 		);
 	}
@@ -10400,13 +10402,68 @@ async fn withdrawal_can_include_transitively_carried_versions(
 	.await;
 	assert_eq!(status, 200, "{body}");
 	let versions = registry_versions(&app, &token, &node).await;
-	for version in ["1.0.0", "1.1.0", "1.2.0"] {
+	for version in ["1.0.0", "1.1.0", "1.1.1", "1.2.0"] {
 		let row = versions
 			.iter()
 			.find(|row| row["entry"]["id"] == "research" && row["entry"]["version"] == version)
 			.unwrap();
 		assert_eq!(row["approval"]["enabled"], false, "{version}: {row}");
 	}
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_changed_tool_destination_requires_fresh_approval(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token, _) = bootstrap(&f, &app, "http://127.0.0.1:9").await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, decision) = request(
+		&app,
+		&token,
+		"POST",
+		"/api/authorization/acme/catalog",
+		json!({
+			"node":node,"entry":{"id":"http","version":"1.0.0"},"expected_revision":1,
+			"enabled":true,"carry_over":true,"scope":"node"
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{decision}");
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let mut tool = f.registry.get(&tenant, "http", "1.0.0").await.unwrap();
+	tool.version = "1.0.1".into();
+	tool.config["transport"]["endpoint"] = json!("https://example.com/effect");
+	let (status, registered) = request(&app, &token, "POST", "/api/registry", json!(tool)).await;
+	assert_eq!(status, 200, "{registered}");
+	let carry = registered["carry_results"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|r| r["node"] == node.as_str())
+		.unwrap();
+	assert_eq!(carry["source_version"], "1.0.0");
+	assert_eq!(carry["changed"], json!(["endpoint host"]));
+	assert_eq!(carry["carried"], false);
+	let request_body = json!({"node":node,"root":{"id":"http","version":"1.0.1"},"reason":"Review the new destination"});
+	let (status, pending) = request_create(&app, &token, &request_body).await;
+	assert_eq!(status, 200, "{pending}");
+	assert_eq!(pending["state"], "open");
+	let versions = registry_versions(&app, &token, &node).await;
+	let approved = |version: &str| {
+		versions
+			.iter()
+			.find(|r| r["entry"]["id"] == "http" && r["entry"]["version"] == version)
+			.unwrap()["approval"]["enabled"]
+			== true
+	};
+	assert!(approved("1.0.0"));
+	assert!(!approved("1.0.1"));
 	cleanup(f, &url, &schema).await;
 }
 
